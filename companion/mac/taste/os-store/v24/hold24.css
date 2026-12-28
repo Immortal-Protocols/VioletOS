@@ -1,0 +1,8 @@
+/* version 24: a tile that is held (hold24.js) */
+.zhome.hm23 { inset: 0; } .hm23 .zt { will-change: transform; transition: background-color .2s, opacity .2s; }
+/* the one in the hand is a step darker (on a dark page: lighter), one that goes under others paler: no edge round either */
+.hm23 .zt.mv { z-index: 1; } .hm23 .zt.low { z-index: -1; opacity: .6; } .hm23 .zt.up { z-index: 3; background-color: color-mix(in srgb, var(--box), var(--ink, #000) 6.5%); }
+/* a sign and its word under it, as they stand in the liquid */
+.it23 { width: 92px; height: 50px; display: grid; justify-items: center; align-content: center; color: #fff; white-space: nowrap; font: 400 14px/20px var(--taste-sans); letter-spacing: -.0095em; pointer-events: none; } .it23 .zsv { margin-bottom: -2px; }
+.in19 .ky23 { width: 92px; height: 72px; border-radius: 36px; touch-action: none; } .ky23:focus-visible { outline: 2px solid #8a8a8a; outline-offset: -4px; }
+.ky23 .it23 { position: absolute; left: 0; top: 11px; opacity: 0; transition: opacity .16s; } .ky23 .it23.on { opacity: 1; transition-delay: .08s; }

@@ -1,0 +1,18 @@
+/* ================ version 11. What is new for every phone: colours for what lies in the liquid, sliders as boxes, no haze, no ring */
+.in7 { --box: #1c1c1c; --ink: #fff; --soft: rgb(255 255 255 / .6); --down: #2a2a2a; --deep: #333; --full: #fff; --on: #000; } .dk .in7 { --box: #383838; --down: #444; --deep: #474747; }
+.sl11 { position: relative; width: 100%; cursor: grab; touch-action: pan-y; outline: none; } .sl11:active { cursor: grabbing; } .sl11:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 26px; } .sl11 svg { display: block; overflow: visible; font: 400 14px/20px var(--taste-sans); letter-spacing: -.006em; font-variant-numeric: tabular-nums; } .sl11 .i11 { fill: none; stroke: var(--ink); stroke-width: 2.040; stroke-linecap: round; stroke-linejoin: round; }
+.sl11 .box { fill: var(--box); } .sl11 text { fill: var(--ink); } .sl11 .n11 { fill: var(--soft); } .sl11 .ful { fill: var(--full); } .sl11 .inv text { fill: var(--on); } .sl11 .inv .i11 { stroke: var(--on); } .sl11 .grp { stroke: var(--on); opacity: .5; }
+.sl11 .way { stroke: #d4d4d4; } .in7 .sl11 .way, .s.dk .sl11 .way { stroke: rgb(255 255 255 / .2); } .sl11 .wfl { stroke: var(--full); } .sl11 .blk path { fill: #fff; } .sl11 .blk line { stroke: rgb(0 0 0 / .34); stroke-width: 2; stroke-linecap: round; }
+.sl11 .tth { stroke: #c9c9c9; } .in7 .sl11 .tth, .s.dk .sl11 .tth { stroke: rgb(255 255 255 / .22); } .sl11 .tth.on { stroke: var(--full); }
+.sv11 { position: absolute; left: 45px; top: 42px; width: 270px !important; pointer-events: none; } .edge .card7.here .sl11, .panel7.here .sl11 { pointer-events: auto; } .edge .in7 .sls { gap: 4px; }
+/* on a dark page the liquid is grey: it ends where the glass ends */
+.dev.dk .edge { overflow: hidden; border-radius: 49.5px; corner-shape: var(--sq); }
+.pg10.base { height: auto; margin: 0; border-radius: 0; background: var(--bg); }
+/* labels over groups, in every page */
+.lb11 { margin: 28px 20px 10px; color: var(--soft); } .in10 > .nm10 + .lb11, .in10 > .nm10 + * > .lb11:first-child, .in10 > .nm10 + section > div > .lb11:first-child { margin-top: 12px; }
+/* on the canvas: far away a picture of the piece, near it is alive */
+.far11 { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: none; pointer-events: none; } :host(.far) .far11 { display: block; } :host(.far) > :not(.far11) { content-visibility: hidden; }
+.big11.md { font: 300 104px/126px var(--taste-sans); letter-spacing: -.045em; color: rgb(31 31 30 / .56); } .big11:not(.md) { font: 300 210px/230px var(--taste-sans); letter-spacing: -.055em; } .big11 { color: #1f1f1e; white-space: nowrap; -webkit-font-smoothing: antialiased; }
+.vol11 { position: relative; width: 464px; height: 824px; }
+/* ---------------- the older pieces, put right: no haze, no strip, no ring */
+.v12 .band::before { content: none !important; } .v12 .over8 { display: none; } .v12 .bk9 { background: linear-gradient(transparent, #fff 75px); top: -36px; } .v12 .cp9.rg { display: none; } .cut .in7 .sv11 { left: 45px; } .mc7 .pr12 { width: 324px; height: 198px; margin: 0 auto; } .ag7 .pop8.dk8 { background: #2b2b2b; color: #fff; z-index: 9; } .ag7 .pop8.dk8 p { color: rgb(255 255 255 / .6); } .ag7 .pop8.dk8 .key { background: #3d3d3d; color: #fff; } .ag7 .pop8.dk8 .key.dark { background: #fff; color: #000; } .ag7 .veil7 { z-index: 8; }

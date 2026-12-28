@@ -1,0 +1,16 @@
+/* ================ version 18: My Violet and the stores */
+.zh13 > .in18 { padding: 96px 8px 116px; } .zh13 > .m18 { padding: 96px 8px 40px; } .zh13 > .ad18 { padding: 96px 8px 116px; }
+.ft18 { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 5; } .ft18 .zk { display: grid; width: 100%; height: 63px; border-radius: 29.3px; corner-shape: var(--kq); } .ft18 .zf { gap: 10px; } .ft18 .zin { place-items: center; } .zf > .rg16 { flex: none; }
+/* the versions, whole phones; the one in the middle is the key that opens it */
+.st18 { position: relative; height: 394px; margin: 4px -8px 0; touch-action: pan-y; } .st18 .it { position: absolute; left: 94px; top: 6px; width: 172px; outline: none; } .st18 .it > i { position: absolute; inset: -5px; border-radius: 28px; corner-shape: var(--sq); background: var(--bg); opacity: 0; pointer-events: none; }
+.vn18 { display: grid; justify-items: center; gap: 2px; margin: 10px 0 0; text-align: center; align-content: start; } .vn18 > span { display: grid; }
+.bd18 { position: absolute; z-index: 11; visibility: hidden; background: #000; corner-shape: var(--sq); pointer-events: none; }
+/* what is known */
+.bg18 { display: grid; justify-items: center; text-align: center; margin-top: 40px; } .bg18 b > i { font-style: normal; color: var(--hint); white-space: pre; } .bg18 .z64 { margin-bottom: 4px; } .bg18.t18 { margin-top: 34px; }
+.us18 { display: grid; justify-items: center; text-align: center; margin-top: 24px; touch-action: pan-y; } .us18 + .us18 { margin-top: 40px; } .us18 b, .us18 > span { display: grid; } .us18 canvas { margin-top: 8px; display: block; } .dy18 { display: grid; margin-top: 4px; color: var(--hint); } .dy18 span { transition: color 140ms; } .dy18 .on { color: var(--ink); }
+.gr18 { display: grid; grid-template-columns: 170px 170px; gap: 4px; margin-top: 28px; } .bx18 { display: grid; place-content: center; justify-items: center; height: 116px; border-radius: 29.2px; corner-shape: var(--sq); background: var(--box); text-align: center; } .bx18.wide { grid-column: 1 / -1; }
+/* storage */
+.mo18 { position: relative; } .mt18 { position: absolute; border-radius: 29.2px; corner-shape: var(--sq); background: var(--box); text-align: left; touch-action: pan-y; } .mt18 .a, .mt18 .b, .mt18 .c { position: absolute; } .mt18 .a { left: 20px; top: 16px; right: 12px; } .mt18 .b { right: 20px; bottom: 16px; color: var(--second); } .mt18 .c { left: 18px; bottom: 14px; } .ap18 { display: flex; justify-content: space-between; margin-top: 40px !important; }
+.sn18 { font: 300 28px/36px var(--taste-sans); letter-spacing: -.02em; color: var(--hint); margin: 34px 24px 0; text-align: center; text-wrap: balance; } .sn18 b { font-weight: 300; color: var(--ink); }
+/* adding an app, and the store's first page under it */
+.zr.mr18 { min-height: 92px; padding: 8px 16px 8px 22px; gap: 20px; } .mr18 .ph { flex: none; } .pl18 { margin-left: auto; height: 40px; padding: 0 16px; background: var(--key); font-size: 14px; } .pl18s { position: absolute !important; right: 12px; top: 36px; z-index: 4; } .g218 { display: grid; grid-template-columns: 150px 150px; gap: 32px 22px; padding: 4px 11px; text-align: center; } .g218 > div > span:not(.ph) { display: block; } .g218 .ph + span { margin-top: 12px; }

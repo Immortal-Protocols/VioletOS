@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OS Store, App Store, the agent and the liquid top · version 8</title>
+<style>
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  @font-face { font-family: "Inter"; font-weight: 400; src: url("Inter-Regular.ttf"); }
+  @font-face { font-family: "Inter"; font-weight: 300; src: url("Inter-Light.ttf"); }
+  /* The values of the base Studio skin, and the one new one: the corner. */
+  :root {
+    --taste-ground: #ffffff; --taste-tile: #f0f0f0; --taste-ink: #000000; --taste-ink-soft: rgb(0 0 0 / .56); --taste-night: #1c1c1c;
+    --taste-sans: "Inter", system-ui, sans-serif; --taste-ease: cubic-bezier(.16, 1, .3, 1); --taste-corner: superellipse(1.4);
+  }
+  /* the phones stand free on the canvas: no frame round a piece */
+  .tc-frame { background: transparent !important; box-shadow: none !important; overflow: visible !important; }
+</style>
+<!-- Every part of the screens, one sheet for all of them (adopted by each piece). -->
+<style id="parts" media="not all">
+/* Version 8: every part of the screens, one sheet for all pieces.
+   Corners, one rule, as Apple does it (measured on iOS 27): what stands inside something has its corner less the gap, and the
+   same curve. A curve here is a superellipse of 2.64; its css radius is 1.268 x the corner it looks like. The screen looks like
+   39 (49.5). 8 in from it: 31 (39.3), a pop-up. 8 in from that: 23 (29.2), a tile, a pop-up's key. 12 in from the screen: 27, the foot.
+   Type, only what the system has: 17/22 names, 15/20 on keys, 14/20 all else, thin 26, 34, 64 for figures; the agent 16/24 and 28/34.
+   Room: tiles 8 from the sides, the foot 12 from all three, 4 between things of a kind, words 20 in. */
+:host { display: block; background: transparent; --sq: superellipse(1.4); --kq: superellipse(1.1375); --c31: 39.3px; --c27: 34.2px; --c23: 29.2px; --c19: 24.1px; }
+*, *::before, *::after { box-sizing: border-box; }
+button { all: unset; box-sizing: border-box; cursor: default; -webkit-tap-highlight-color: transparent; }
+button:focus-visible, [tabindex]:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+p, h1, h2, h3 { margin: 0; padding: 0; font: inherit; }
+.i { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; display: block; flex: none; }
+.mk { fill: none; stroke: #1c1c1c; stroke-linecap: round; stroke-linejoin: round; overflow: visible; display: block; flex: none; pointer-events: none; }
+.dk .mk, .in7 .mk, .key.dark .mk { stroke: #fff; } .mk.on { fill: #1c1c1c; } .dk .mk.on { fill: #fff; }
+os-ring { display: block; color: inherit; }
+
+/* the phone: black, the screen in it, the camera */
+.dev { position: relative; width: 384px; height: 824px; background: #000; border-radius: 64.7px; corner-shape: var(--sq); overflow: hidden; font: 400 14px/20px var(--taste-sans); letter-spacing: -.006em; color: #000; user-select: none; -webkit-user-select: none; -webkit-font-smoothing: antialiased; }
+.s { position: absolute; left: 12px; top: 12px; width: 360px; height: 800px; overflow: hidden; background: #fff; border-radius: 49.5px; corner-shape: var(--sq); transition: filter 520ms var(--taste-ease); }
+.s.dk { background: #000; color: #ececec; }
+.lower7 > .s { filter: brightness(.66); }
+.edge { position: absolute; left: 12px; top: 12px; width: 360px; height: 800px; z-index: 20; pointer-events: none; }
+.cam { position: absolute; z-index: 30; left: 182px; top: 14px; width: 20px; height: 20px; border-radius: 50%; background: radial-gradient(circle at 38% 34%, #3a4260 0, #161a2b 26%, #07070b 58%); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .04); pointer-events: none; }
+.band { position: absolute; inset: 0 0 auto; height: 25px; z-index: 6; display: flex; align-items: center; justify-content: space-between; padding: 0 27px 0 29px; font-size: 12.5px; line-height: 16px; pointer-events: none; transition: opacity 160ms; }
+.band > span { display: flex; align-items: center; gap: 7px; }
+.bat { position: relative; display: grid; place-items: center; width: 23px; height: 12px; border-radius: 4px; background: currentColor; } .bat b { font: 400 9.5px/12px var(--taste-sans); color: #fff; letter-spacing: 0; } .dk .bat b { color: #000; } .bat::after { content: ''; position: absolute; right: -3px; top: 4px; width: 2px; height: 4px; border-radius: 1px; background: currentColor; opacity: .35; }
+.s:has(> .scroll) > .band::before { content: ''; position: absolute; inset: 0 0 -14px; z-index: -1; background: linear-gradient(#fff 58%, rgb(255 255 255 / 0)); } .s.dk:has(> .scroll) > .band::before { background: linear-gradient(#000 58%, rgb(0 0 0 / 0)); }
+.busy .band { opacity: 0; }
+
+/* text */
+.soft { color: rgb(0 0 0 / .56); } .dk .soft, .in7 .soft { color: rgb(255 255 255 / .6); }
+.w { flex: 1; min-width: 0; display: grid; text-align: left; } .w > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; } .w > span + span { color: rgb(0 0 0 / .56); } .dk .w > span + span, .in7 .w > span + span { color: rgb(255 255 255 / .6); }
+.h17 { font-size: 17px; line-height: 22px; letter-spacing: -.012em; } .q28 { font: 300 28px/34px var(--taste-sans); letter-spacing: -.02em; } .fig { font: 300 26px/30px var(--taste-sans); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.face { display: block; border-radius: 50%; flex: none; object-fit: cover; } .face.ini { display: grid; place-items: center; background: #2b2b2b; color: #fff; font-weight: 300; line-height: 1; } .s:not(.dk) .face.ini { background: #e6e6e6; color: #000; }
+
+/* keys, discs, tiles, places */
+.key { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; height: 63px; font-size: 15px; line-height: 20px; letter-spacing: -.008em; border-radius: 29.3px; corner-shape: var(--kq); background: #f0f0f0; color: #000; position: relative; overflow: hidden; transition: background-color 160ms, transform 160ms; }
+.key:active { background: #e4e4e4; transform: scale(.985); } .key.dark { background: #000; color: #fff; } .key.dark:active { background: #262626; }
+.dk .key { background: #1c1c1c; color: #ececec; } .dk .key:active { background: #2a2a2a; } .dk .key.dark { background: #fff; color: #000; } .dk .key.dark:active { background: #dadada; } .dk .key.dark .mk { stroke: #1c1c1c; }
+.keys { display: grid; gap: 4px; } .key .i, .key os-ring { margin-left: -6px; }
+.disc { position: absolute; z-index: 5; top: 36px; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; background: #f0f0f0; transition: background-color 160ms, transform 160ms; } .disc:active { background: #e0e0e0; transform: scale(.94); } .disc.l { left: 12px; } .disc.r { right: 12px; } .dk .disc { background: #1c1c1c; } .dk .disc:active { background: #2c2c2c; }
+.tile { border-radius: var(--c23); corner-shape: var(--sq); background: #f0f0f0; } .dk .tile { background: #1c1c1c; }
+.places { position: relative; display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); height: 56px; padding: 4px; border-radius: 28px; background: #f0f0f0; } .places i { position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / var(--n)); border-radius: 24px; background: #fff; transform: translateX(calc(var(--at) * 100%)); transition: transform 460ms cubic-bezier(.3, 1.25, .4, 1); } .places button { position: relative; text-align: center; line-height: 48px; color: rgb(0 0 0 / .56); transition: color 200ms; } .places button[aria-current="page"] { color: #000; }
+.places.dk7 { background: #1c1c1c; } .places.dk7 i { background: #fff; } .places.dk7 button { color: rgb(255 255 255 / .6); } .places.dk7 button[aria-current="page"] { color: #000; }
+.head { position: absolute; left: 70px; right: 70px; top: 47px; text-align: center; z-index: 4; pointer-events: none; font-size: 17px; line-height: 22px; letter-spacing: -.012em; } .head span { display: block; font-size: 14px; line-height: 20px; letter-spacing: -.006em; color: rgb(0 0 0 / .56); } .dk .head span { color: rgb(255 255 255 / .6); }
+.foot { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 5; display: grid; gap: 4px; }
+.scroll { position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; padding: 0 8px 40px; } .scroll::-webkit-scrollbar { display: none; }
+.field { display: flex; align-items: center; gap: 10px; height: 56px; padding: 0 20px; border-radius: 28px; background: #f0f0f0; color: rgb(0 0 0 / .56); } .dk .field { background: #1c1c1c; color: rgb(255 255 255 / .56); }
+.car { display: inline-block; width: 2px; height: 1.15em; margin: 0 1px; vertical-align: -.2em; border-radius: 1px; background: currentColor; animation: blink 1.1s steps(1) infinite; } @keyframes blink { 50% { opacity: 0 } }
+.capsule { height: 44px; padding: 0 20px; border-radius: 22px; background: #f0f0f0; font-size: 15px; line-height: 44px; letter-spacing: -.008em; transition: background-color 160ms, transform 160ms; } .capsule:active { transform: scale(.95); } .capsule.blk { background: #000; color: #fff; }
+
+/* a picture of a phone, small: the same body, the same corners */
+.ph { position: relative; display: block; flex: none; width: var(--w); aspect-ratio: 360 / 800; border-radius: calc(var(--w) * .1375); corner-shape: var(--sq); background: #000; overflow: hidden; box-shadow: 0 0 0 calc(var(--w) * .021 + 1px) #000; } .ph img, .ph canvas { display: block; width: 100%; height: 100%; object-fit: cover; } .dk .ph { box-shadow: 0 0 0 calc(var(--w) * .021 + 1px) #000, 0 0 0 calc(var(--w) * .021 + 2.500px) #3a3a3a; }
+
+/* the keyboard: only its keys. They stand on the page itself, so there is no panel, no edge and nothing cut */
+.kb { position: absolute; left: 0; right: 0; bottom: 20px; padding: 0 6px; display: grid; gap: 9px; z-index: 6; } .kb > div { display: flex; justify-content: center; gap: 5.300px; } .kb span { flex: none; width: 30px; height: 42px; border-radius: 15.200px; corner-shape: var(--sq); background: #f0f0f0; display: grid; place-items: center; font-size: 18px; } .kb .g { width: 41px; background: #e2e2e2; } .kb .g:first-child { margin-right: 6.600px; } .kb .g:last-child { margin-left: 6.600px; } .kb .n { width: 82px; background: #e2e2e2; font-size: 15px; } .kb .sp { flex: 1; } .kb .go { width: 82px; background: #000; color: #fff; font-size: 15px; } .kb.dk span { background: #262626; } .kb.dk .g, .kb.dk .n { background: #171717; } .kb.dk .go { background: #fff; color: #000; }
+.kb::before { content: ''; position: absolute; left: 0; right: 0; top: -40px; bottom: -20px; z-index: -1; background: linear-gradient(rgb(255 255 255 / 0), #fff 40px); pointer-events: none; } .kb.dk::before { background: linear-gradient(rgb(0 0 0 / 0), #000 40px); }
+
+/* ---------------- the liquid top. One measure for all that stands in it: a row is 44 high and its middle lies at 56. What is round stands as far
+   from the side as from the foot (a key of 38: 14, a sign of 42: 12), so the corner round it is its own plus the gap. Words begin 24 in */
+.in7 { position: absolute; left: 0; top: 0; width: 360px; height: 800px; z-index: 2; color: #fff; clip-path: inset(50%); overflow: hidden; }
+.card7 { position: absolute; inset: 0; opacity: 0; filter: blur(9px); transform: translateY(-9px) scale(.96); transform-origin: 180px 12px; transition: opacity 150ms ease-out, filter 200ms ease-out, transform 240ms ease-in; pointer-events: none; } .card7.here { opacity: 1; filter: none; transform: none; transition: opacity 240ms ease-out, filter 300ms ease-out, transform 480ms cubic-bezier(.2, 1.1, .3, 1); } .card7.gone { opacity: 0; filter: blur(7px); transform: translateY(-7px) scale(.97); }
+.wd { position: absolute; left: 97px; right: 97px; top: 4px; height: 20px; display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; line-height: 16px; letter-spacing: 0; } .wd > :last-child { min-width: 22px; text-align: right; font-variant-numeric: tabular-nums; }
+.bars { display: inline-flex; align-items: center; justify-content: flex-end; gap: 2.500px; height: 14px; } .bars i { width: 2.500px; height: 100%; border-radius: 2px; background: currentColor; transform: scaleY(.3); }
+.dots7 { display: inline-flex; gap: 3.500px; justify-content: flex-end; align-items: center; } .dots7 i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; animation: dt7 1.2s ease-in-out infinite; } .dots7 i:nth-child(2) { animation-delay: .16s; } .dots7 i:nth-child(3) { animation-delay: .32s; } @keyframes dt7 { 0%, 60%, 100% { opacity: .3; transform: none } 30% { opacity: 1; transform: translateY(-2px) } }
+.mrow { position: absolute; left: 55px; right: 55px; top: 34px; height: 44px; display: flex; align-items: center; gap: 12px; } .mrow.sg { left: 43px; } .mrow.ky { right: 45px; } .mrow .box { width: 42px; height: 42px; display: grid; place-items: center; flex: none; }
+.cap { flex: none; height: 38px; padding: 0 16px; border-radius: 19px; background: #2b2b2b; color: #fff; display: grid; place-items: center; font-size: 14px; transition: background-color 160ms, transform 160ms; } .cap:active { background: #444; transform: scale(.96); } .cap.white { background: #fff; color: #000; } .cap.white:active { background: #d6d6d6; }
+.cap.round { width: 38px; padding: 0; }
+.fig7 { font: 300 34px/38px var(--taste-sans); letter-spacing: -.025em; font-variant-numeric: tabular-nums; } .pc7 { font-variant-numeric: tabular-nums; color: rgb(255 255 255 / .6); }
+.ask8 { position: absolute; left: 45px; right: 45px; top: 36px; display: grid; justify-items: center; text-align: center; } .ask8 .sign { height: 30px; display: grid; place-items: center; } .ask8 h2 { font-size: 17px; line-height: 22px; letter-spacing: -.012em; margin-top: 8px; } .ask8 p { color: rgb(255 255 255 / .6); } .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%; margin-top: 16px; } .two .cap { width: 100%; height: 46px; border-radius: 23px; font-size: 15px; }
+.bg { position: absolute; inset: 0; width: 360px; height: 800px; display: block; } .bgtop { position: absolute; left: 0; right: 0; top: 0; height: 27px; background: #fff; } .dk .bgtop { background: #000; }
+.grip7 { position: absolute; left: 0; width: 360px; z-index: 1; pointer-events: auto; cursor: grab; } .grip7:active { cursor: grabbing; } .edge .in7 { pointer-events: none; } .edge .card7.here button, .edge .card7.here .sl8, .panel7.here .pan button, .panel7.here [data-sl] { pointer-events: auto; }
+
+/* the sliders. As the system has them: the full part lies in the empty one with 4 round it, as the chosen place does in the places */
+.sl8 { position: relative; height: 56px; border-radius: 28px; background: #262626; --v: .5; cursor: grab; touch-action: none; transition: transform 320ms cubic-bezier(.3, 1.3, .4, 1); } .sl8.held { transform: scale(1.018, 1.05); cursor: grabbing; } .sl8 > i { position: absolute; left: 4px; top: 4px; bottom: 4px; width: calc(48px + (100% - 56px) * var(--v)); border-radius: 24px; background: #fff; } .sl8 .i { position: absolute; left: 18px; top: 18px; color: #000; } .sl8 b { position: absolute; right: 20px; top: 18px; font-weight: 400; color: rgb(255 255 255 / .6); font-variant-numeric: tabular-nums; } .sl8 b.in { color: #000; }
+.card7 .sl8 { position: absolute; left: 45px; right: 45px; top: 34px; }
+.tl8 { position: relative; width: 62px; height: 132px; border-radius: 31px; background: #262626; overflow: hidden; --v: .5; cursor: grab; touch-action: none; transition: transform 320ms cubic-bezier(.3, 1.3, .4, 1); } .tl8.held { transform: scale(1.05, 1.018); cursor: grabbing; } .tl8 > i { position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--v) * 100%); background: #fff; } .tl8 .i { position: absolute; left: 21px; bottom: 20px; color: var(--ink, #000); }
+.ln8 { position: relative; display: grid; grid-template-columns: 20px 1fr 28px; align-items: center; gap: 14px; height: 44px; padding: 0 4px 0 6px; --v: .5; cursor: grab; touch-action: none; } .ln8 u { position: relative; height: 6px; border-radius: 3px; background: #333; transition: height 260ms cubic-bezier(.3, 1.3, .4, 1); text-decoration: none; } .ln8.held u { height: 12px; border-radius: 6px; } .ln8 u::after { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: max(6px, calc(var(--v) * 100%)); border-radius: inherit; background: #fff; } .ln8 b { font-weight: 400; color: rgb(255 255 255 / .6); text-align: right; font-variant-numeric: tabular-nums; }
+
+/* all of it, pulled down: the same 14 to the sides and to the foot */
+.panel7 { position: absolute; left: 28px; right: 28px; top: 0; height: 800px; opacity: 0; filter: blur(14px); transform: translateY(-40px); transition: opacity 180ms, filter 240ms, transform 300ms ease-in; transform-origin: 50% 0; } .panel7.here { filter: none; transition: filter 420ms 40ms; }
+.pan { position: absolute; left: 14px; right: 14px; top: 46px; display: grid; } .clock7 { text-align: center; font: 300 64px/64px var(--taste-sans); letter-spacing: -.04em; font-variant-numeric: tabular-nums; } .day7 { text-align: center; margin-top: 4px; color: rgb(255 255 255 / .6); }
+.four7 { display: grid; grid-template-columns: repeat(4, 60px); justify-content: space-between; margin-top: 24px; } .four7 button, .fr8 button { width: 60px; height: 60px; border-radius: 50%; display: grid; place-items: center; background: #262626; transition: background-color 200ms, color 200ms, transform 160ms; } .four7 button:active, .fr8 button:active { transform: scale(.93); } .four7 .on, .fr8 .on { background: #fff; color: #000; }
+.sls { display: grid; gap: 4px; margin-top: 16px; } .sls.side { grid-template-columns: 1fr 1fr; gap: 8px; } .fr8 { display: flex; justify-content: space-between; margin-top: 24px; } .fr8 > div { display: grid; grid-template-columns: 60px 60px; gap: 12px; } .fr8 .tls { grid-template-columns: 60px 60px; } .fr8 .tl8 { width: 60px; border-radius: 30px; } .fr8 .tl8 .i { left: 20px; }
+.notes7 { display: grid; gap: 4px; margin-top: 16px; } .note7 { height: 66px; border-radius: var(--c27); corner-shape: var(--sq); background: #1c1c1c; display: flex; align-items: center; gap: 12px; padding: 0 20px 0 12px; } .note7 .box { width: 42px; height: 42px; display: grid; place-items: center; flex: none; } .note7 em { font-style: normal; color: rgb(255 255 255 / .6); font-variant-numeric: tabular-nums; } .grab7 { position: absolute; left: 50%; width: 36px; height: 4px; margin-left: -18px; border-radius: 2px; background: rgb(255 255 255 / .3); }
+.dk .in7 .face.ini, .dk .in7 .cap:not(.white) { background: #474747; } .dk .in7 .sl8, .dk .in7 .tl8, .dk .in7 .four7 button:not(.on) { background: #404040; } .dk .in7 .note7 { background: #383838; }
+
+/* ---------------- on the canvas */
+.dev.cut { height: 330px; border-radius: 64.7px 64.7px 0 0; -webkit-mask-image: linear-gradient(#000 78%, transparent); mask-image: linear-gradient(#000 78%, transparent); }
+.ttl7 { width: 384px; height: 824px; display: flex; flex-direction: column; justify-content: center; font: 400 14px/20px var(--taste-sans); color: #1f1f1e; -webkit-font-smoothing: antialiased; } .ttl7.low { height: 330px; } .ttl7 h2 { font: 300 60px/62px var(--taste-sans); letter-spacing: -.045em; text-wrap: balance; } .ttl7 p { margin-top: 20px; font: 300 23px/31px var(--taste-sans); letter-spacing: -.02em; color: #6e6e73; max-width: 340px; } .ttl7.low h2 { font-size: 46px; line-height: 49px; } .ttl7.low p { margin-top: 14px; font-size: 20px; line-height: 27px; }
+.live7 { display: flex; gap: 44px; align-items: flex-start; width: 780px; height: 824px; } .say77 { flex: 1; padding-top: 26px; font: 400 15px/22px var(--taste-sans); letter-spacing: -.01em; color: #1f1f1e; -webkit-font-smoothing: antialiased; display: grid; gap: 22px; align-content: start; } .say77 h2 { font: 300 34px/40px var(--taste-sans); letter-spacing: -.035em; } .say77 > p { color: #6e6e73; margin-top: -10px; } .say77 div > span { color: #6e6e73; font-size: 14px; } .say77 div > p { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; } .say77 button { height: 38px; padding: 0 15px; border-radius: 19px; background: #fff; line-height: 38px; font-size: 14px; transition: background-color 160ms, color 160ms, transform 160ms; } .say77 button:active { transform: scale(.96); } .say77 .sel { background: #000; color: #fff; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+/* ---------------- the agent: a black page, the ring, words */
+.ag7 { position: absolute; inset: 0; opacity: 0; filter: blur(10px); transform: scale(.985); transition: opacity 200ms ease-out, filter 260ms ease-out, transform 300ms ease-out; pointer-events: none; } .ag7.here { opacity: 1; filter: none; transform: none; transition: opacity 320ms 60ms ease-out, filter 380ms 40ms ease-out, transform 520ms var(--taste-ease); pointer-events: auto; } .ag7.gone { opacity: 0; filter: blur(8px); transform: scale(1.012); }
+.qr b { position: absolute; right: 2px; top: 2px; width: 9px; height: 9px; border-radius: 50%; background: #5a5a5a; box-shadow: 0 0 0 3px #000; } .qr b.on { background: #fff; }
+.mid7 { position: absolute; left: 0; right: 0; } .two-drops { display: block; width: 360px; height: 220px; fill: #fff; } .two-drops .holes { fill: #000; }
+.mc7 .two-drops { width: 324px; height: 198px; margin: 0 auto; }
+.say7 { position: absolute; left: 38px; right: 38px; text-align: center; text-wrap: balance; } .say7 p { margin-top: 4px; color: rgb(255 255 255 / .6); text-wrap: balance; }
+/* the camera reads the Mac's code */
+.finder { background: #0c0b0a; } .desk { position: absolute; inset: 0; background: radial-gradient(120% 50% at 50% 38%, #4a4038 0, #2a241f 46%, #100e0c 100%); overflow: hidden; } .desk::before { content: ''; position: absolute; left: -10%; right: -10%; top: 446px; height: 400px; background: linear-gradient(#5b4a3a, #231b14 60%); transform: rotate(-3.200deg); filter: blur(3px); }
+.lap { position: absolute; left: 62px; top: 208px; width: 250px; transform: rotate(-3.200deg); filter: blur(.35px); } .scr { position: relative; height: 200px; border-radius: 14px 14px 4px 4px; background: #f7f7f7; box-shadow: 0 0 0 8px #17171a, 0 0 70px 10px rgb(255 240 220 / .2); text-align: center; color: #000; } .scr i { position: absolute; left: 11px; top: 10px; width: 6px; height: 6px; border-radius: 50%; background: #cfcfcf; } .scr i:nth-child(2) { left: 21px; } .scr i:nth-child(3) { left: 31px; } .scr span { position: absolute; left: 50%; top: 40px; margin-left: -46px; } .scr p { position: absolute; left: 0; right: 0; bottom: 34px; font-size: 11px; } .base { height: 12px; margin: 8px -30px 0; border-radius: 3px 3px 14px 14px; background: linear-gradient(#c9c9cc, #77777c); } .finder .foot .key { background: rgb(255 255 255 / .16); backdrop-filter: blur(18px); } .finder .disc { background: rgb(0 0 0 / .42); }
+.aim { pointer-events: none; position: absolute; inset: 0; width: 360px; height: 800px; fill: none; stroke: #fff; stroke-width: 3.500; } .aim .dim { fill: rgb(0 0 0 / .52); fill-rule: evenodd; stroke: none; } .finder .say7 { text-shadow: 0 1px 14px rgb(0 0 0 / .6); } .finder .say7 p { color: rgb(255 255 255 / .74); }
+.code7 { position: absolute; left: 38px; top: 120px; width: 284px; height: 284px; border-radius: 47px; corner-shape: var(--sq); background: #fff; display: grid; place-items: center; } .code7 > * { grid-area: 1 / 1; } .code7 os-ring { color: #000; }
+/* the first page */
+.orb { position: absolute; left: 90px; top: 164px; width: 180px; height: 180px; border-radius: 50%; transition: transform 200ms; } .orb:active { transform: scale(.95); } .orb.sm { left: 120px; top: 112px; width: 120px; height: 120px; } .orb.big { left: 94px; top: 196px; width: 172px; height: 172px; }
+.q7 { position: absolute; left: 0; right: 0; top: 364px; text-align: center; } .q7.up { top: 248px; }
+.tips { position: absolute; left: 24px; right: 24px; bottom: 84px; display: grid; } .tips button { display: flex; align-items: center; gap: 14px; height: 44px; font-size: 14px; color: rgb(255 255 255 / .62); } .tips button:active { color: #fff; }
+/* what you write */
+.comp { position: absolute; left: 12px; right: 12px; bottom: 12px; min-height: 56px; border-radius: 28px; background: #1c1c1c; font-size: 16px; line-height: 24px; z-index: 7; } .comp .ct { padding: 16px 104px 16px 56px; } .comp .ct span { color: rgb(255 255 255 / .46); } .comp .car { background: #fff; } .cb { position: absolute; bottom: 6px; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; transition: background-color 160ms, transform 160ms; } .cb:active { transform: scale(.92); } .cb.plus { left: 6px; } .cb.mic { right: 52px; color: rgb(255 255 255 / .7); } .cb.go { right: 6px; background: #fff; color: #000; }
+.comp.up { bottom: 228px; } .comp.full { border-radius: 35.5px; corner-shape: var(--sq); } .comp.full .ct { padding: 16px 20px 54px; } .comp.withsub .ct { padding-top: 68px; } .when7 { position: absolute; left: 6px; top: 6px; display: flex; gap: 4px; } .when7 .cap { height: 44px; padding: 0 20px; border-radius: 22px; }
+.menu7 { position: absolute; left: 12px; bottom: 76px; width: 268px; padding: 8px; border-radius: var(--c31); corner-shape: var(--sq); background: #1c1c1c; z-index: 7; } .menu7 button { display: flex; align-items: center; gap: 14px; width: 100%; height: 48px; padding: 0 14px; border-radius: 23px; } .menu7 button:active { background: #2c2c2c; } .veil { position: absolute; inset: 0; background: rgb(0 0 0 / .62); z-index: 6; } .veil ~ .comp { z-index: 8; }
+.comp.dict { height: 56px; } .wave7 { position: absolute; left: 60px; right: 60px; top: 12px; height: 32px; display: flex; align-items: center; justify-content: space-between; } .wave7 i { width: 2.500px; height: 100%; border-radius: 2px; background: #fff; }
+/* talking */
+.heard { position: absolute; left: 28px; right: 28px; top: 412px; text-align: center; font: 300 28px/34px var(--taste-sans); letter-spacing: -.02em; text-wrap: balance; color: #fff; } .heard span:not(.new) { color: rgb(255 255 255 / .55); } .heard.its span:not(.new) { color: #fff; }
+.trio7 { position: absolute; left: 0; right: 0; bottom: 44px; display: flex; justify-content: center; align-items: center; gap: 22px; } .trio7 button { width: 64px; height: 64px; border-radius: 50%; background: #1c1c1c; display: grid; place-items: center; transition: transform 160ms, background-color 160ms; } .trio7 button:active { transform: scale(.93); background: #2c2c2c; } .trio7 .end { width: 76px; height: 76px; background: #fff; color: #000; } .trio7 .end:active { background: #d6d6d6; }
+/* a conversation */
+.talk7 { position: absolute; left: 0; right: 0; top: 104px; bottom: 84px; padding: 0 12px 0 24px; display: flex; flex-direction: column; gap: 24px; overflow: hidden; font-size: 16px; line-height: 24px; letter-spacing: -.008em; } .talk7.cut { bottom: 358px; justify-content: flex-end; -webkit-mask-image: linear-gradient(transparent, #000 60px); mask-image: linear-gradient(transparent, #000 60px); }
+.you { align-self: flex-end; max-width: 276px; padding: 12px 18px; border-radius: 27.9px; corner-shape: var(--sq); background: #1c1c1c; overflow-wrap: anywhere; } .you .lk { color: rgb(255 255 255 / .5); } .vi { display: grid; gap: 12px; padding-right: 12px; } .vi os-ring { margin-left: -5px; } .ol7 { margin: 10px 0 12px; padding: 0; list-style: none; counter-reset: n; display: grid; gap: 8px; } .ol7 li { counter-increment: n; display: grid; grid-template-columns: 22px 1fr; } .ol7 li::before { content: counter(n); color: rgb(255 255 255 / .5); }
+.acts { display: flex; gap: 2px; margin: -12px 0 0 -9px; color: rgb(255 255 255 / .6); } .acts button { width: 38px; height: 38px; display: grid; place-items: center; } .shim { background: linear-gradient(100deg, rgb(255 255 255 / .46) 38%, #fff 50%, rgb(255 255 255 / .46) 62%) 0 0 / 260% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shim 2.200s linear infinite; } @keyframes shim { from { background-position: 130% 0 } to { background-position: -130% 0 } }
+.fold7, .go7 { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; } .fold7 { margin-bottom: -4px; color: rgb(255 255 255 / .6); font-size: 14px; line-height: 20px; } .wait7 { align-self: flex-end; margin: -16px 6px 0 0; color: rgb(255 255 255 / .6); }
+.over7 { bottom: 12px; }
+.ask7 { display: flex; align-items: center; justify-content: space-between; padding: 0 8px 12px 12px; color: rgb(255 255 255 / .6); } .sw7 { position: relative; width: 50px; height: 30px; border-radius: 15px; background: #333; flex: none; transition: background-color 220ms; } .sw7::after { content: ''; position: absolute; left: 3px; top: 3px; width: 24px; height: 24px; border-radius: 50%; background: #fff; transition: transform 380ms cubic-bezier(.3, 1.3, .4, 1), background-color 220ms; } .sw7[aria-checked="true"] { background: #fff; } .sw7[aria-checked="true"]::after { transform: translateX(20px); background: #000; }
+/* what it makes */
+.made7 { position: absolute; left: 0; right: 0; top: 116px; display: grid; justify-items: center; text-align: center; } .made7 h2 { margin-top: 32px; } .made7 .go7 { margin-top: 5px; align-self: auto; } .seed { --w: var(--pw); background: #fff !important; display: grid; place-items: center; } .seed .mk { stroke: #1c1c1c !important; margin-top: 30px; } .made7.sm7 { top: 96px; --pw: 104px !important; } .made7.sm7 h2 { margin-top: 18px; } .back7 { opacity: .5; }
+.pop7 { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 8; padding: 28px 8px 8px; border-radius: var(--c31); corner-shape: var(--sq); background: #1c1c1c; } .tall7 { padding: 24px 20px 20px; } .tall7 h2 { margin-bottom: 10px; } .st { display: flex; align-items: center; gap: 14px; min-height: 44px; color: rgb(255 255 255 / .46); } .st.done, .st.now { color: #ececec; } .st > .i, .st > os-ring, .st > i { width: 22px; flex: none; } .st > i { height: 6px; background: radial-gradient(circle, rgb(255 255 255 / .3) 3px, transparent 3.500px); } .st span { flex: 1; } .st em { font-style: normal; color: rgb(255 255 255 / .6); font-variant-numeric: tabular-nums; }
+.src7 { margin: 2px 0 10px 36px; padding: 14px 16px; border-radius: 15.2px; corner-shape: var(--sq); background: #101010; overflow: hidden; -webkit-mask-image: linear-gradient(90deg, #000 78%, transparent); mask-image: linear-gradient(90deg, #000 78%, transparent); } .src7 pre { margin: 0; font: 400 11px/18px ui-monospace, "SF Mono", Menlo, monospace; color: rgb(255 255 255 / .72); }
+.ba7 { position: absolute; left: 0; right: 0; top: 96px; display: grid; justify-items: center; } .wipe7 { position: relative; width: 204px; height: 453px; cursor: grab; } .wipe7:active { cursor: grabbing; } .aft { position: absolute; inset: 0; } .aft .ph { box-shadow: none !important; } .cutl { position: absolute; inset: 0; width: 204px; height: 453px; fill: none; stroke: #000; stroke-width: 3; overflow: hidden; border-radius: 28px; corner-shape: var(--sq); pointer-events: none; } .ba8 { position: absolute; left: 78px; right: 78px; top: 566px; } .ba8 .places { height: 48px; border-radius: 24px; } .ba8 .places i { border-radius: 20px; } .ba8 .places button { line-height: 40px; } .dr7 { position: absolute; inset: 0; width: 100%; height: 100%; fill: #000; } .pair7 { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+/* many at once, and the Mac */
+.list7 { position: absolute; left: 0; right: 0; top: 96px; padding: 0 24px 0 28px; } .list7 button { display: flex; align-items: center; gap: 14px; width: 100%; height: 68px; } .list7 em { font-style: normal; color: rgb(255 255 255 / .6); } .list7 .want { font-weight: 400; height: 38px; padding: 0 16px; border-radius: 19px; background: #fff; color: #000; line-height: 38px; }
+.set7 { position: absolute; left: 28px; right: 24px; top: 336px; display: grid; } .set7 label { display: flex; align-items: center; justify-content: space-between; height: 56px; } .set7 em { font-style: normal; color: rgb(255 255 255 / .6); display: flex; align-items: center; gap: 4px; } .go8 { display: flex; align-items: center; justify-content: space-between; height: 56px; }
+.who7 { position: absolute; left: 8px; right: 8px; top: 96px; display: grid; gap: 4px; } .who7 button { display: flex; align-items: center; gap: 12px; height: 72px; padding: 0 20px; border-radius: var(--c23); corner-shape: var(--sq); background: #1c1c1c; transition: background-color 200ms; } .who7 .i { opacity: 0; transition: opacity 200ms; } .who7 .sel { background: #fff; color: #000; } .who7 .sel .w > span + span { color: rgb(0 0 0 / .56); } .who7 .sel .i { opacity: 1; }
+/* ---------------- the stores. Names of parts are 17/22 on a first page and 14/20 on the page of one thing; nothing larger */
+.pg7 { padding: 96px 8px 48px; } .pg7 > .head, .ch7 > .head { position: absolute; } .pg7 > .disc, .ch7 > .disc { position: absolute; }
+.fd7 { margin: 0; }
+.ap { display: block; text-align: center; transition: transform 200ms; } .ap:active { transform: scale(.97); } .ap > span:not(.ph) { display: block; margin: 0 -6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .ap > .ph { margin: 0 auto 12px; }
+.gr { display: grid; grid-template-columns: repeat(var(--n), 1fr); row-gap: 32px; padding: 4px 0; } .gr .ap { justify-self: center; } .gr[style*="3"] { padding: 4px 4px; } .gr[style*="3"] .ap > span:not(.ph) { margin: 0 -8px; }
+/* a chapter: its name in the size of every name, black, with air above it */
+.sec7 { display: flex; align-items: center; justify-content: space-between; height: 44px; margin: 28px 12px 8px 20px; } .fd7 + .sec7 { margin-top: 20px; } .sec7 h2 { font-size: 17px; line-height: 22px; letter-spacing: -.012em; } .sec7 button { display: flex; align-items: center; gap: 4px; height: 44px; padding: 0 0 0 14px; }
+/* the kinds always in sight */
+.over8 { position: absolute; inset: 0 0 auto; height: var(--oh, 92px); background: linear-gradient(#fff calc(100% - 22px), rgb(255 255 255 / 0)); z-index: 4; } .sfoot::before, .soft8::before { content: ''; position: absolute; left: -12px; right: -12px; bottom: -12px; height: 104px; background: linear-gradient(rgb(255 255 255 / 0), #fff 72%); z-index: -1; pointer-events: none; }
+.wall7 { padding-top: 0; } .places .i { margin: 14px auto; } .places button:has(.i) { color: #000; }
+.signs8 { position: absolute; left: 8px; right: 8px; top: 92px; height: 88px; --n: 5; z-index: 5; border-radius: var(--c27); corner-shape: var(--sq); } .signs8 i { border-radius: var(--c23); corner-shape: var(--sq); } .signs8 button { display: grid; justify-items: center; align-content: center; gap: 6px; line-height: 20px; } .signs8 .mk { transition: opacity 200ms; opacity: .56; } .signs8 [aria-current] .mk { opacity: 1; }
+.kt7 { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; } .kt7 .tile { position: relative; height: 132px; padding: 18px 20px; display: grid; align-content: start; justify-items: start; } .kt7 .wide { grid-column: span 2; } .kt7 .mk { position: absolute; left: 16px; bottom: 16px; }
+/* the page of one thing */
+.ch7 { padding: 104px 8px 48px; } .on7 { display: grid; justify-items: center; padding: 4px 0; } .fg7 { display: grid; grid-template-columns: repeat(3, 1fr); margin: 24px 0 20px; text-align: center; } .fg7 b { display: block; font: 300 26px/30px var(--taste-sans); letter-spacing: -.02em; font-variant-numeric: tabular-nums; } .fg7 span { color: rgb(0 0 0 / .56); }
+.act8 { display: grid; grid-template-columns: 72px 1fr; gap: 4px; } .st7 .mk { margin: 0; transition: transform 200ms; }
+.tx7 { padding: 0 20px; margin-top: 20px; text-wrap: pretty; } .mk7 { display: flex; align-items: center; gap: 14px; width: 100%; height: 72px; padding: 0 20px 0 14px; margin-top: 24px; } .sub7 { margin: 32px 20px 12px; color: rgb(0 0 0 / .56); } .fc7 { padding: 10px 20px; } .fc7 div { display: flex; justify-content: space-between; height: 40px; align-items: center; } .fc7 span:first-child { color: rgb(0 0 0 / .56); }
+/* the forks, drawn with the marker as before; Mod stands under them, a key of its own */
+.tree8 { position: relative; padding: 4px 0; } .tree8 > svg { position: absolute; left: 0; top: 4px; width: 90px; overflow: visible; pointer-events: none; fill: none; stroke: #1c1c1c; stroke-width: 3; stroke-linecap: round; } .fr7 { position: relative; display: flex; align-items: center; width: 100%; height: 64px; padding: 0 20px 0 64px; } .fr7.d2 { padding-left: 94px; } .fr7:active { opacity: .6; }
+.mod8 { margin: 12px 0 0; } .fr7 .rg8 { position: absolute; left: 43px; top: 17px; } .fr7.me { padding-left: 86px; }
+.cut7 { width: 384px; padding: 6px 20px 24px; background: #fff; border-radius: 49.5px; corner-shape: var(--sq); font: 400 14px/20px var(--taste-sans); letter-spacing: -.006em; color: #000; -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none; } .cut7 .sub7 { margin-top: 22px; }
+/* yours: the page as people see it, and the page where you say what is on it */
+.ed7 { position: absolute; z-index: 5; right: 12px; top: 36px; }
+.yo7 { position: absolute; left: 0; right: 0; top: 104px; } .yt7 { position: absolute; left: 8px; right: 8px; top: 526px; margin: 0; }
+.edp8 { position: absolute; left: 8px; right: 8px; top: 96px; bottom: 0; display: grid; gap: 4px; align-content: start; } .phs8 { display: flex; gap: 14px; padding: 8px 12px 20px; } .phs8 > span { position: relative; } .phs8 .bx { position: absolute; right: -8px; top: -8px; width: 26px; height: 26px; border-radius: 50%; background: #000; color: #fff; display: grid; place-items: center; box-shadow: 0 0 0 3px #fff; } .phs8 .add8 { width: var(--w); aspect-ratio: 360 / 800; border-radius: calc(var(--w) * .1375); corner-shape: var(--sq); background: #f0f0f0; display: grid; place-items: center; }
+.ef8 { position: relative; display: grid; align-content: start; width: 100%; min-height: 72px; padding: 16px 20px; border-radius: var(--c23); corner-shape: var(--sq); background: #f0f0f0; transition: background-color 200ms, opacity 200ms; } .ef8 > span:first-child { color: rgb(0 0 0 / .56); } .ef8 > .i { position: absolute; right: 18px; top: 26px; } .ef8.on { background: #e8e8e8; } .edp8.typing > :not(.on) { opacity: .36; }
+.pick8 { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px -6px 0; } .pick8 .cap { background: #fff; color: #000; } .pick8 .cap.blk { background: #000; color: #fff; }
+/* installed */
+.in77 { padding: 104px 8px 110px; } .hv7 { display: grid; gap: 4px; } .hv7 .tile { display: flex; align-items: center; gap: 14px; height: 72px; padding: 0 16px 0 20px; } .rm7 { height: 40px; padding: 0 16px; border-radius: 20px; background: #dfdfdf; line-height: 40px; transition: background-color 160ms, transform 160ms; } .rm7:active { background: #cfcfcf; transform: scale(.95); }
+/* ---------------- Time Machine: solid phones on black, a wheel of the changes under them */
+.key.off { background: #1c1c1c !important; color: rgb(255 255 255 / .5) !important; }
+.tp7 { position: absolute; left: 0; top: 0; will-change: transform; pointer-events: none; } .tp7 .sh { position: absolute; inset: -5px; border-radius: 27px; corner-shape: var(--sq); background: #000; opacity: 0; pointer-events: none; } .dk .tp7 .ph { box-shadow: 0 0 0 4.500px #000, 0 0 0 6px #4a4a4a; }
+.well7 { position: absolute; left: 0; right: 0; top: 92px; height: 416px; cursor: grab; outline: none; overflow: hidden; } .well7:active { cursor: grabbing; } .well7 .tp7 { left: 102px; top: 58px; transform-origin: 50% 0; }
+/* the wheel lies in the free ground between the phone and the key, 16 from both */
+.wh77 { position: absolute; left: 12px; right: 12px; top: 516px; height: 192px; overflow: hidden; cursor: ns-resize; outline: none; background: #000; -webkit-mask-image: linear-gradient(transparent, #000 30%, #000 70%, transparent); mask-image: linear-gradient(transparent, #000 30%, #000 70%, transparent); } .wr77 { position: absolute; left: 24px; right: 24px; top: 76px; height: 40px; display: flex; align-items: center; justify-content: space-between; font-size: 17px; line-height: 22px; letter-spacing: -.012em; will-change: transform; } .wr77 em { font-style: normal; font-size: 14px; line-height: 20px; letter-spacing: -.006em; color: rgb(255 255 255 / .6); font-variant-numeric: tabular-nums; } .sel77 { position: absolute; left: 0; right: 0; top: 68px; height: 56px; border-radius: 28px; background: #1c1c1c; }
+/* a pop-up floats: 8 from the left, the right and below, its keys 8 inside it */
+.veil7 { position: absolute; inset: 0; background: rgb(0 0 0 / .34); z-index: 80; } .dk .veil7 { background: rgb(0 0 0 / .5); } .pop8 { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 81; padding: 28px 8px 8px; border-radius: var(--c31); corner-shape: var(--sq); background: #fff; color: #000; text-align: center; } .pop8 p { margin: 4px 24px 24px; color: rgb(0 0 0 / .56); text-wrap: balance; } .pop8 .key { border-radius: var(--c23); corner-shape: var(--sq); } .dk .pop8 .key { background: #f0f0f0; color: #000; } .dk .pop8 .key.dark { background: #000; color: #fff; }
+.corn8 { width: 760px; padding: 40px 44px 40px; display: grid; grid-template-columns: 1fr 1fr; gap: 46px; background: #000; color: #fff; border-radius: 64.7px; corner-shape: var(--sq); font: 400 14px/20px var(--taste-sans); letter-spacing: -.006em; -webkit-font-smoothing: antialiased; } .corn8 h2 { font-size: 17px; line-height: 22px; letter-spacing: -.012em; } .corn8 svg { display: block; margin: 16px 0 18px; border-radius: 0; } .corn8 p { color: rgb(255 255 255 / .6); max-width: 300px; }
+.s:has(> .veil7) > .foot { visibility: hidden; }
+</style>
+<script src="marks.js"></script>
+<script src="marks-more.js"></script>
+<script src="scribbles.js"></script>
+<script src="faces.js"></script>
+<script src="ring.js"></script>
+<script src="liquid.js"></script>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+OS STORE, APP STORE, THE AGENT and THE LIQUID TOP · version 8
+From: v7
+Change: the owner's notes on 60 to 139: new sliders; a timer that is its number and Stop; one measure in every message; corners that are truly
+        concentric, as Apple's; no name larger than 17; no What's new; Mod under the forks again; Edit shows only what is yours; the phones
+        of 108 with the wheel of 111; the App Store's categories always in sight; the ring over its words; a keyboard without a panel
+Feels:  quiet white pages in a black phone whose edge is alive: one thing said at a time, and all of it moves under the finger
+Rules:  - Corner inside = corner outside less the gap, same curve: glass 39, pop-up 31 (8 in), its key 23 (8 in), foot 27 (12 in)
+        - A pop-up floats 8 from the left, the right and below; measured on iOS 27, and even to 0.1 along the whole bend
+        - Type is 17/22 for names, 15/20 on keys, 14/20 for the rest; thin 26, 34 and 64 only for figures; the agent 16/24, 28/34
+        - In the liquid a row is 44 high with its middle at 56; a key of 38 has 14 round it, a sign of 42 has 12, words begin 24 in
+        - Tiles stand 8 from the sides, the foot 12 from all three, 4 between things of a kind; words 20 inside their tile
+        - The liquid falls with a spring of .42 s at .7 and rises at .44 s and .8; pulled past 190 all of it comes; pushed up 26 it goes
+Avoid:  names above 17, gaps that change round a corner, black shapes in the fork tree, a panel behind the keyboard, two things said at once
+Sample: Mara, the timer, stars, installs, forks and their makers, the texts of the agent. Real: the pictures of applications and changes (taken
+        in the emulator), their makers, what the agent can do, the camera of the phone. The corner of the glass is still to be checked on it.
+-->
+<script>const FACES = window.FACES || {}</script>
+<script src="v8/parts.js"></script>
+<script src="v8/top.js"></script>
+<script src="v8/stores.js"></script>
+<script src="v8/agent.js"></script>
+<script src="v8/time.js"></script>
+<script src="v8/canvas8.js"></script>
+</body>
+</html>

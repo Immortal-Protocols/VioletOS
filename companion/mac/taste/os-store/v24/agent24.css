@@ -1,0 +1,22 @@
+/* version 24: a plan in the talk (860 to 869), what else she shows (870 to 879) */
+.tk24 { position: absolute; inset: 0; overflow: hidden; color: #ececec; font: 400 16px/24px var(--taste-sans); letter-spacing: -.008em; background: #000; }
+.tk24 button { border: 0; margin: 0; padding: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit; text-align: left; outline: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.tk24 button:focus-visible { box-shadow: 0 0 0 2px #8a8a8a; border-radius: 14px; }
+.me24 { position: absolute; right: 12px; top: 116px; max-width: 280px; padding: 10px 16px; border-radius: 22px; background: #171717; }
+.an24 { position: absolute; left: 24px; width: 312px; text-wrap: pretty; }
+.so24 { color: #9a9a9a; font-size: 14px; line-height: 20px; letter-spacing: -.0065em; } .t20 { font-size: 20px; line-height: 26px; letter-spacing: -.014em; }
+.ky24 { position: absolute; left: 12px; width: 336px; display: flex; gap: 4px; } .ky24 button { display: grid; place-items: center; flex: 1; height: 52px; border-radius: 26px; text-align: center; background: #232323; transition: background .16s; } .ky24 button.wh24 { background: #fff; color: #000; } .ky24 button:active { background: #3a3a3a; } .ky24 button.wh24:active { background: #d9d9d9; }
+/* a step: its mark in a column of 20, its words 12 beside it */
+.st24 { position: absolute; left: 24px; width: 312px; display: block; } .st24 > i { position: absolute; left: 0; top: 2px; width: 20px; height: 20px; font-style: normal; display: grid; place-items: center; color: #9a9a9a; font-size: 14px; line-height: 20px; }
+.st24 > span { display: block; margin-left: 32px; transition: color .3s; } .st24.ok > span { color: #9a9a9a; } .st24 svg { display: block; }
+.st24 circle, .st24 path { transition: stroke-dashoffset .32s cubic-bezier(.3, 0, .2, 1), opacity .2s; }
+/* the light that runs through a word: a band half as wide as it, full in the fifth in its middle, two seconds from outside to outside */
+.sh24 { color: transparent !important; background: linear-gradient(90deg, transparent 0%, #fff 40%, #fff 60%, transparent 100%) no-repeat -100% 0 / 50% 200%, linear-gradient(#8c8c8c, #8c8c8c); -webkit-background-clip: text; background-clip: text; animation: sh24 2s linear infinite; }
+@keyframes sh24 { from { background-position: -100% 0, 0 0; } to { background-position: 250% 0, 0 0; } }
+.fl24 { position: absolute; pointer-events: none; display: block; }
+.fo24 { position: absolute; left: 24px; right: 24px; display: flex; justify-content: space-between; } .fo24 b { font-weight: 400; }
+.go24 { transition: opacity .22s, filter .28s; } .go24.off { opacity: 0; filter: blur(4px); pointer-events: none; }
+.li24 { position: absolute; left: 12px; width: 336px; height: 64px; border-radius: 22px; } .li24:active { background: #171717 !important; }
+.bar24 { position: absolute; left: 24px; height: 4px; border-radius: 2px; background: #fff; transform-origin: 0 50%; }
+.un24 { position: absolute; right: 24px; color: #fff; padding: 10px 0 10px 20px !important; font-size: 14px !important; line-height: 20px !important; }
+@media (prefers-reduced-motion: reduce) { .sh24 { animation: none; color: #ececec !important; background: none; } }

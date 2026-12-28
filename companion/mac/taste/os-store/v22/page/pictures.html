@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8"><title>hills, leaf and moon, drawn here</title>
+<!-- The three pictures of 730 (hills.webp, leaf.webp, moon.webp) are ours: this page draws them, one shader, 828 x 384, 276 each. Nothing in them was taken from anywhere. To make it again: a picture of this
+     page, 828 x 384, cut in three and saved as webp at 86. -->
+<style>body{margin:0;background:#000}canvas{display:block}</style><canvas id="c" width="828" height="384"></canvas>
+<script>
+const c=document.getElementById('c'),g=c.getContext('webgl2',{preserveDrawingBuffer:true,antialias:false});
+const fs=`#version 300 es
+precision highp float; out vec4 o;
+float h1(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*f*(f*(f*6.-15.)+10.);return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<7;i++){s+=a*vn(p);p=mat2(1.6,1.2,-1.2,1.6)*p+3.1;a*=.5;}return s;}
+vec3 hills(vec2 u){ vec3 sky=mix(vec3(.93,.76,.60),vec3(.52,.63,.72),smoothstep(.45,1.05,u.y)); vec2 s=vec2(.62,.735); float d=length((u-s)*vec2(.72,1.)); sky+=vec3(1.,.72,.42)*exp(-d*9.)*.38; sky=mix(sky,vec3(1.,.95,.84),smoothstep(.052,.047,d)); vec3 c=sky;
+  for(int i=0;i<7;i++){float k=float(i);float h=.70-.092*k+(fbm(vec2(u.x*(1.5+k*.34)+k*5.7,k*3.3))-.5)*(.24+.02*k)+(fbm(vec2(u.x*(9.+k*6.)+k,k*7.))-.5)*(.012+.007*k);float in_=smoothstep(h+.0035,h-.0035,u.y);vec3 far=mix(vec3(.80,.70,.63),vec3(.055,.105,.125),pow(k/6.,.82));float fog=smoothstep(h-.17,h,u.y);vec3 col=mix(mix(far,vec3(.90,.78,.68),.50*(1.-k/7.)),far,fog);if(k>4.)col*=.85+.4*fbm(u*vec2(40.,70.)+k);c=mix(c,col,in_);} return c;}
+vec3 leaf(vec2 u){ vec2 p=(u-vec2(.5,.5))*vec2(.72,1.); vec3 pap=vec3(.90,.875,.835)*(.95+.07*fbm(u*vec2(3.,240.))+.03*fbm(u*14.)); pap*=1.02-.16*length(p-vec2(-.1,.14)); float a=.42; mat2 r=mat2(cos(a),-sin(a),sin(a),cos(a)); vec3 c=pap;
+  for(int q=0;q<2;q++){vec2 w=q==0?p-vec2(.022,-.026):p;vec2 l=r*w;l.x+=.05*sin(l.y*3.2+.4);float t=(l.y+.36)/.74;float hw=t>0.&&t<1.?.205*pow(sin(3.14159*pow(t,.80)),.86)*(1.+.028*sin(t*64.)*smoothstep(0.,.2,t)):0.;float e=abs(l.x)-hw;float stem=max(abs(l.x)-.0052,abs(l.y+.395)-.055);
+    if(q==0){float s=min(e,stem);if(t<-.02||t>1.02)s=stem;c*=1.-.46*smoothstep(.034,-.018,s);continue;}
+    float in_=(t>0.&&t<1.)?smoothstep(.002,-.002,e):0.;float side=l.x>0.?1.:-1.;float v=t*11.-abs(l.x)*13.5+side*.18;float vein=abs(fract(v)-.5);vein=smoothstep(.055,.0,vein-.0)*smoothstep(0.,.03,-e)*.8;float fine=smoothstep(.10,.0,abs(fract(v*3.7+fbm(l*30.)*1.6)-.5))*.16;float mid=smoothstep(.0058,.0018,abs(l.x));vec3 gr=mix(vec3(.12,.30,.12),vec3(.25,.47,.17),fbm(l*7.+2.));gr*=side>0.?.86:1.08;gr=mix(gr,vec3(.50,.66,.32),clamp(vein*.62+fine,0.,1.));gr=mix(gr,vec3(.66,.76,.44),mid);float puff=sin((fract(v)-.5)*3.14159);gr*=1.+.12*puff*side;gr*=.93+.16*smoothstep(-.3,.3,l.y);gr+=.10*pow(max(0.,1.-length((l-vec2(-.07,.10))*vec2(3.2,1.8))),2.);c=mix(c,gr,in_);if(t<.04)c=mix(c,vec3(.38,.52,.24),smoothstep(.0015,-.0015,stem));}
+  return c;}
+vec3 moon(vec2 u){ float hz=.40; vec2 m=vec2(.60,.755); float d=length((u-m)*vec2(.72,1.)); vec3 sky=mix(vec3(.115,.20,.265),vec3(.014,.030,.062),smoothstep(hz,1.,u.y)); sky+=vec3(.52,.62,.70)*(exp(-d*13.)*.42+exp(-d*3.6)*.13); float cl=fbm(u*vec2(2.3,8.)+2.); sky=mix(sky,sky*1.5+vec3(.03,.045,.055),smoothstep(.52,.78,cl)*.8); vec2 q=(u-m)*vec2(.72,1.)/.056; float md=length(q); vec3 mo=vec3(.965,.955,.90)*(.86+.17*fbm(q*1.6+4.)-.14*smoothstep(.5,.62,fbm(q*1.1+9.))); sky=mix(sky,mo,smoothstep(1.02,.97,md)); sky+=vec3(.75)*step(.9988,fract(sin(dot(floor(u*vec2(276.,384.)),vec2(12.9898,78.233)))*43758.5453))*smoothstep(hz+.12,1.,u.y)*.6*smoothstep(.1,.2,d);
+  if(u.y<hz){float z=(hz-u.y)/hz;float per=1./(z+.045);vec2 w=vec2((u.x-.5)*per*1.4,per*2.6);float n=fbm(w*vec2(1.6,5.)+3.);float n2=fbm(w*vec2(4.,14.));vec3 s=mix(vec3(.10,.175,.225),vec3(.008,.02,.036),smoothstep(0.,1.,z));s*=.72+.62*n;float path=exp(-pow((u.x-m.x)/(.045+.17*z),2.));float gl=smoothstep(.50,.66,n2*.72+n*.34);s+=vec3(.86,.89,.84)*path*gl*(1.05-.35*z);s+=vec3(.20,.26,.29)*path*.20;return s;}
+  float r=hz-.003+(.034+.050*fbm(vec2(u.x*4.2,1.)))*smoothstep(.60,.16,u.x);sky=mix(sky,vec3(.012,.022,.030),smoothstep(r+.002,r-.002,u.y)*step(u.x,.60)); return sky;}
+void main(){vec3 a=vec3(0.);for(int i=0;i<4;i++){vec2 f=gl_FragCoord.xy+vec2(i&1,i>>1)*.5-.25;float n=floor(gl_FragCoord.x/276.);vec2 u=vec2((f.x-n*276.)/276.,f.y/384.);a+=n<1.?hills(u):n<2.?leaf(u):moon(u);}a/=4.;a=mix(a,a*a*(3.-2.*a),.22);a+=(h1(gl_FragCoord.xy*1.7)-.5)*.02;o=vec4(clamp(a,0.,1.),1.);}`;
+const vs=`#version 300 es
+in vec2 p;void main(){gl_Position=vec4(p,0,1);}`;
+const mk=(t,s)=>{const x=g.createShader(t);g.shaderSource(x,s);g.compileShader(x);if(!g.getShaderParameter(x,g.COMPILE_STATUS))document.title='ERR '+g.getShaderInfoLog(x);return x},pr=g.createProgram();g.attachShader(pr,mk(g.VERTEX_SHADER,vs));g.attachShader(pr,mk(g.FRAGMENT_SHADER,fs));g.linkProgram(pr);g.useProgram(pr);const b=g.createBuffer();g.bindBuffer(g.ARRAY_BUFFER,b);g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),g.STATIC_DRAW);g.enableVertexAttribArray(0);g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);g.drawArrays(g.TRIANGLES,0,3);
+if(document.title.startsWith('ERR'))document.body.innerHTML='<pre style="color:#fff;font:14px monospace">'+document.title+'</pre>';
+</script>

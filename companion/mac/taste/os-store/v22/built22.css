@@ -1,0 +1,3 @@
+/* the glass in its phone */
+.fm22 { border-radius: 51px; corner-shape: var(--sq); background: #000; }
+.fm22 canvas { position: absolute; left: 12px; top: 12px; width: 360px; height: 800px; border-radius: 39px; corner-shape: var(--sq); }

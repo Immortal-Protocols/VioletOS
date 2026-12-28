@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · Violet Studio, the base skin on the phone</title>
+<style>
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  @font-face { font-family: "Inter"; font-weight: 400; src: url("Inter-Regular.ttf"); }
+  @font-face { font-family: "Inter"; font-weight: 300; src: url("Inter-Light.ttf"); }
+  :root {
+    --taste-ground: #ffffff;
+    --taste-tile: #f0f0f0;
+    --taste-press: #e8e8e8;
+    --taste-chosen: #e0e0e0;
+    --taste-ink: #000000;
+    --taste-ink-soft: rgb(0 0 0 / .56);
+    --taste-ink-faint: rgb(0 0 0 / .44);
+    --taste-tile-ink: #5c5c5c;
+    --taste-sans: "Inter", system-ui, sans-serif;
+    --taste-row: 23px;
+    --taste-key: 19px;
+    --taste-ease: cubic-bezier(.16, 1, .3, 1);
+  }
+</style>
+<script src="marks.js"></script>
+<script src="ring.js"></script>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+TASTE · Violet Studio, the base skin
+Source:   VioletOS origin/main d9f05704 (os-v20 and after): docs/design/studio (studio.md, screens/*.jpg) and the values the phone
+          draws with, apps/lib/violet/src/faceplate/studio.rs, store/src/studio.rs, settings/src/studio.rs · 22 December 2026
+Feels:    a white page of soft grey tiles and one black key; plain words in one size, one thin number, pictures drawn by hand
+Rules:    - Ground #ffffff ≈ 46% of a page, one tile grey #f0f0f0 ≈ 41%; tiles 4 apart; no line, border or shadow anywhere
+          - One reading size, 400 at 14/20; a page's name 17/22 centred; emphasis is ink at 100, 56 or 44%, never weight
+          - At most one figure a page: 300 at 64/64, -0.01em, centred, its unit as large in 44%, what it counts under it in 56%
+          - Corners 23 on rows and containers, 19 on keys and the chosen place; rows 86 high, 64 with one line, words 26 in
+          - One black key a page, 63 high, full width; the page and its foot stand 12 in from every edge of the screen
+          - A press shows at once and fades over 250ms; the chosen place slides 380ms cubic-bezier(.16,1,.3,1)
+Swaps:    none. Inter is the phone's own face; pictures are the phone's own frames (marks.bin), drawn as paths.
+Avoid:    colour (but a quiet red #b04a3c for a problem, green #3d7a4e for a goal), bold, icons in boxes, hero cards, two figures
+Note:     source.jpg is the reference: not committed, remove it before sharing.
+-->
+
+<template id="source" data-name="Source · eight screens of the base skin, 360 × 800 each" data-w="720">
+  <style>:host { display: block; background: #e9e9ec; } img { display: block; width: 100%; }</style>
+  <img src="source.jpg" alt="Home, Missions, Leaderboard, a mission, Store, Settings, an app's page and a question from the system">
+</template>
+
+<template id="palette" data-name="Palette · white, one grey, one black" data-w="640">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); }
+    .in { padding: 28px; } .strip { display: flex; height: 148px; border-radius: var(--taste-row); overflow: hidden; background: #fafafa; }
+    .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px 12px; margin-top: 24px; }
+    i { display: block; width: 44px; height: 44px; border-radius: 50%; margin-bottom: 10px; } .g { background: #fff; box-shadow: inset 0 0 0 1px #e4e4e4; }
+    p { margin: 0; color: var(--taste-ink-soft); }
+  </style>
+  <div class="in"><div class="strip"><b style="flex:46;background:#fff"></b><b style="flex:41;background:#f0f0f0"></b><b style="flex:2;background:#e8e8e8"></b><b style="flex:2;background:#e0e0e0"></b><b style="flex:4.5;background:#5c5c5c"></b><b style="flex:4.5;background:#000"></b></div>
+  <div class="keys"><div><i class="g"></i>#ffffff<p>the page, 46%</p></div><div><i style="background:#f0f0f0"></i>#f0f0f0<p>every surface, 41%</p></div><div><i style="background:#e8e8e8"></i>#e8e8e8<p>pressed; the search</p></div><div><i style="background:#e0e0e0"></i>#e0e0e0<p>chosen; your own row</p></div>
+  <div><i style="background:#000"></i>#000000<p>ink; the one key</p></div><div><i style="background:#5c5c5c"></i>#5c5c5c<p>a name on Home</p></div><div><i style="background:#b04a3c"></i>#b04a3c<p>a problem’s label</p></div><div><i style="background:#3d7a4e"></i>#3d7a4e<p>a goal’s label</p></div></div></div>
+</template>
+
+<template id="fonts" data-name="Fonts · Inter, 400 to read and 300 for numbers" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); }
+    .in { padding: 28px; display: grid; grid-template-columns: auto 1fr; gap: 0 32px; align-items: end; } .aa { font: 300 144px/112px var(--taste-sans); letter-spacing: -.04em; }
+    .set { color: var(--taste-ink-soft); word-break: break-all; } .w { grid-column: 1 / -1; display: grid; gap: 4px; margin-top: 28px; } .w div { display: flex; justify-content: space-between; align-items: center; height: 64px; padding: 0 26px; border-radius: var(--taste-row); background: var(--taste-tile); } .w span { color: var(--taste-ink-soft); }
+  </style>
+  <div class="in"><div class="aa">Aa</div><div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ<br>abcdefghijklmnopqrstuvwxyz<br>0123456789 + % · “ ” ’ …</div>
+  <div class="w"><div>Inter 400<span>every word, 14, 15 and 17</span></div><div style="font:300 24px/28px var(--taste-sans)">Inter 300<span style="font:400 14px/20px var(--taste-sans)">numbers only, 22 to 96</span></div></div></div>
+</template>
+
+<template id="type" data-name="Type scale · seven styles, most of them 14" data-w="620">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); }
+    .in { padding: 28px; display: grid; gap: 22px; } .in > div { display: flex; justify-content: space-between; align-items: baseline; gap: 20px; } small { font-size: 14px; color: var(--taste-ink-faint); white-space: nowrap; }
+  </style>
+  <div class="in"><div><span style="font:300 64px/64px var(--taste-sans);letter-spacing:-.01em">8,240<span style="color:var(--taste-ink-faint)">km</span></span><small>figure · 300 · 64/64 · -0.01em</small></div>
+  <div><span style="font:300 34px/38px var(--taste-sans)">12</span><small>place · 300 · 34/38 · 0</small></div><div><span style="font:300 24px/28px var(--taste-sans);letter-spacing:-.005em">3,275 steps</span><small>points · 300 · 24/28 · -0.005em</small></div>
+  <div><span style="font-size:17px;line-height:22px;letter-spacing:-.005em">Morning walks</span><small>page name · 400 · 17/22 · -0.005em</small></div><div><span style="font-size:15px;letter-spacing:-.022em">Start walking</span><small>key · 400 · 15/20 · -0.022em</small></div>
+  <div><span>Along the river, 40 minutes</span><small>everything read · 400 · 14/20 · 0</small></div><div><span style="color:var(--taste-ink-soft)">walked since the first of March</span><small>what it counts · 400 · 14/20 · 56%</small></div></div>
+</template>
+
+<template id="home" data-name="Signature · Home, its pictures drawn by hand and alive" data-w="360">
+  <style>
+    :host { display: block; background: var(--taste-ground); font: 400 15px/20px var(--taste-sans); color: var(--taste-tile-ink); }
+    .h { padding: 12px; display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 81px; gap: 4px; } button { all: unset; box-sizing: border-box; position: relative; display: flex; justify-content: space-between; align-items: center; padding: 0 26px 0 24px; border-radius: var(--taste-row); background: var(--taste-tile); transition: background-color 250ms cubic-bezier(.42, 0, .58, 1); }
+    button:active { background: var(--taste-press); transition: none; } button:focus-visible { outline: 2px solid var(--taste-ink); } .w { grid-column: span 2; } .b { grid-row: span 2; } .b span { position: absolute; left: 24px; top: 24px; } .b svg { position: absolute; left: 24px; bottom: 24px; }
+    svg { fill: none; stroke: #2a2a2a; stroke-linecap: round; stroke-linejoin: round; overflow: visible; } @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="h"><button class="w b"><span>Missions</span><svg data-mk="missions" width="48" viewBox="0 0 100 100"></svg></button><button class="b"><span>Music</span><svg data-mk="music" width="48" viewBox="0 0 100 100"></svg></button><button class="b"><span>Recorder</span><svg data-mk="recorder" width="48" viewBox="0 0 100 100"></svg></button>
+  <button><span>Compass</span><svg data-mk="compass" width="30" viewBox="0 0 100 100"></svg></button><button><span>Calculator</span><svg data-mk="calculator" width="30" viewBox="0 0 100 100"></svg></button><button><span>Notes</span><svg data-mk="notes" width="30" viewBox="0 0 100 100"></svg></button><button><span>Arcade</span><svg data-mk="arcade" width="30" viewBox="0 0 100 100"></svg></button></div>
+</template>
+
+<template id="rows" data-name="Row · rest, pressed, yours, one line with a value, with a switch" data-w="384">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); }
+    .r { display: grid; gap: 4px; padding: 24px 24px; } .r > * { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: space-between; min-height: 86px; padding: 0 22px 0 26px; border-radius: var(--taste-row); background: var(--taste-tile); transition: background-color 250ms cubic-bezier(.42, 0, .58, 1); }
+    .r > button:active, .p { background: var(--taste-press) !important; transition: none; } .r > *:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; } .y { background: var(--taste-chosen) !important; } .o { min-height: 64px !important; } .v { color: var(--taste-ink-soft); } .n { font: 300 24px/28px var(--taste-sans); } .k { font: 300 34px/38px var(--taste-sans); width: 46px; }
+    .f { width: 44px; height: 44px; border-radius: 50%; background: #000; color: #fff; display: grid; place-items: center; font: 300 20px/1 var(--taste-sans); } .g { flex: 1; } svg { fill: none; stroke: #000; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
+    .s { width: 48px; height: 28px; border-radius: 14px; background: #1c1c1c; position: relative; } .s::after { content: ''; position: absolute; right: 4px; top: 4px; width: 20px; height: 20px; border-radius: 50%; background: #fff; } @media (prefers-reduced-motion: reduce) { .r > * { transition: none; } }
+  </style>
+  <div class="r"><button><span>Night walk<br>+80 pt · Small</span><svg width="30" height="30" viewBox="0 0 24 24"><path d="M19 14.500A7.500 7.500 0 0 1 9.500 5 7.500 7.500 0 1 0 19 14.500z"/></svg></button><button class="p"><span>River loop<br>+120 pt · Medium</span><svg width="30" height="30" viewBox="0 0 24 24"><path d="M3 8c3-3 6 3 9 0s6 3 9 0M3 15c3-3 6 3 9 0s6 3 9 0"/></svg></button>
+  <button class="y"><span class="k">9</span><span class="g">Ines · you<br><span class="n">630 pt</span></span><span class="f">I</span></button><button class="o"><span>Time zone</span><span class="v">Berlin&nbsp; ›</span></button><button class="o" role="switch" aria-checked="true"><span>Count my steps</span><span class="s"></span></button></div>
+</template>
+
+<template id="keys" data-name="Key · the black one, grey, pressed, disabled, and handing to the agent" data-w="384">
+  <style>
+    :host { display: block; background: var(--taste-ground); font: 400 15px/20px var(--taste-sans); letter-spacing: -.022em; }
+    .k { display: grid; gap: 4px; padding: 24px; } button { all: unset; box-sizing: border-box; height: 63px; border-radius: var(--taste-key); background: var(--taste-tile); color: #000; display: flex; align-items: center; justify-content: center; gap: 10px; transition: background-color 250ms cubic-bezier(.42, 0, .58, 1); }
+    button:active, .p { background: var(--taste-press); transition: none; } .d { background: #000; color: #fff; } .d:active, .d.p { background: #262626; } button:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; } [aria-disabled] { color: var(--taste-ink-faint); } os-ring { width: 28px; height: 28px; } svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="k"><button class="d"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>Add a walk</button><button class="d p">Add a walk, pressed</button><button class="d"><os-ring></os-ring>Hand to agent</button><button>Not now</button><button class="p">Not now, pressed</button><button aria-disabled="true">Nothing to save</button></div>
+</template>
+
+<template id="places" data-name="Places and search · the chosen one is white and slides" data-w="384">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); }
+    .in { display: grid; gap: 16px; padding: 24px; } button { all: unset; box-sizing: border-box; } .f { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 18px; border-radius: var(--taste-key); background: var(--taste-press); color: var(--taste-tile-ink); } svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; opacity: .6; }
+    .p { position: relative; display: grid; grid-template-columns: repeat(3, 1fr); height: 56px; padding: 4px; border-radius: var(--taste-row); background: var(--taste-tile); } i { position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 3); border-radius: var(--taste-key); background: #fff; transform: translateX(calc(var(--at, 0) * 100%)); transition: transform 380ms var(--taste-ease); }
+    .p button { position: relative; text-align: center; line-height: 48px; color: var(--taste-ink-soft); transition: color 250ms; } .p [aria-current] { color: #000; } button:focus-visible { outline: 2px solid var(--taste-ink); border-radius: 19px; } @media (prefers-reduced-motion: reduce) { i, .p button { transition: none; } }
+  </style>
+  <div class="in"><div class="f"><svg width="18" height="18" viewBox="0 0 24 24"><circle cx="10.500" cy="10.500" r="6"/><path d="M15 15l5 5"/></svg>Search your walks</div><div class="p"><i></i><button aria-current="page">Walks</button><button>Friends</button><button>Done</button></div></div>
+</template>
+
+<template id="controls" data-name="Controls · capsules, switch, slider, round keys" data-w="384">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); }
+    .in { display: grid; gap: 20px; padding: 24px; } .l { display: flex; align-items: center; gap: 12px; } button { all: unset; box-sizing: border-box; text-align: center; } button:focus-visible, input:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; } .g { min-width: 58px; height: 36px; padding: 0 14px; border-radius: 18px; background: #e2e2e2; line-height: 36px; } .g:active { background: #d6d6d6; } .d { background: #000; color: #fff; }
+    .s { position: relative; width: 48px; height: 28px; border-radius: 14px; background: #d6d6d6; transition: background-color 250ms var(--taste-ease); } .s::after { content: ''; position: absolute; left: 4px; top: 4px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform 250ms var(--taste-ease); } .s[aria-checked="true"] { background: #1c1c1c; } .s[aria-checked="true"]::after { transform: translateX(20px); }
+    .c { width: 44px; height: 44px; border-radius: 50%; background: var(--taste-tile); display: grid; place-items: center; } .c.d { background: #000; } svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .t { position: relative; height: 56px; border-radius: var(--taste-row); background: var(--taste-tile); display: flex; align-items: center; justify-content: flex-end; padding: 0 22px; color: var(--taste-ink-soft); touch-action: none; overflow: hidden; } .t b { position: absolute; left: 4px; top: 4px; bottom: 4px; width: calc(48px + var(--t, .6) * (100% - 56px)); border-radius: var(--taste-key); background: #000; } .t input { position: absolute; inset: 0; opacity: 0; width: 100%; margin: 0; } .t span { position: relative; mix-blend-mode: difference; color: #8f8f8f; }
+    @media (prefers-reduced-motion: reduce) { .s, .s::after { transition: none; } }
+  </style>
+  <div class="in"><div class="l"><button class="g">Get</button><button class="g d">Open</button><button class="s" role="switch" aria-checked="true" aria-label="On"></button><button class="s" role="switch" aria-checked="false" aria-label="Off"></button><button class="c" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><button class="c d" aria-label="Go"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div>
+  <div class="t"><b></b><span>60</span><input type="range" min="0" max="100" value="60" aria-label="Brightness"></div></div>
+</template>
+
+<template id="corners" data-name="Corners and depth · tone, never a line or a shadow" data-w="480">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); } .in { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 24px; } .in div { height: 104px; background: var(--taste-tile); padding: 16px 0 0 18px; }
+    .n { position: relative; grid-column: span 4; height: 72px !important; border-radius: 23px; padding: 4px !important; } .n b { display: grid; place-items: center; height: 64px; width: 50%; border-radius: 19px; background: #fff; font-weight: 400; }
+  </style>
+  <div class="in"><div style="border-radius:27px">27<br>sheet</div><div style="border-radius:23px">23<br>row</div><div style="border-radius:19px">19<br>key</div><div style="border-radius:52px;background:#000;color:#fff;display:grid;place-items:center;padding:0">round</div><div class="n"><b>white 4 inside grey: 23 − 4 = 19</b></div></div>
+</template>
+
+<template id="pictures" data-name="Pictures · marker for apps, a 1.5 line for the system" data-w="480">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); } .in { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; padding: 24px; } .in div { height: 84px; border-radius: var(--taste-row); background: var(--taste-tile); display: grid; place-items: center; } svg { fill: none; stroke-linecap: round; stroke-linejoin: round; stroke: #2a2a2a; overflow: visible; } .l svg { stroke: #000; stroke-width: 1.3; }
+  </style>
+  <div class="in"><div><svg data-mk="weather" width="44" viewBox="0 0 100 100"></svg></div><div><svg data-mk="camera" width="44" viewBox="0 0 100 100"></svg></div><div><svg data-mk="browser" width="44" viewBox="0 0 100 100"></svg></div><div><svg data-mk="health" width="44" viewBox="0 0 100 100"></svg></div><div><svg data-mk="messages" width="44" viewBox="0 0 100 100"></svg></div>
+  <div class="l"><svg width="28" height="28" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="3"/><path d="M7 10h.01M10.300 10h.01M13.700 10h.01M17 10h.01M8.500 14h7"/></svg></div><div class="l"><svg width="28" height="28" viewBox="0 0 24 24"><path d="M4 9.500h4L12 6v12l-4-3.500H4zM15.200 8.800a4.500 4.500 0 0 1 0 6.400M17.700 6.300a8 8 0 0 1 0 11.400"/></svg></div><div class="l"><svg width="28" height="28" viewBox="0 0 24 24"><rect x="5" y="10.500" width="14" height="10" rx="2.500"/><path d="M8 10.500V8a4 4 0 0 1 8 0v2.500"/></svg></div><div class="l"><svg width="28" height="28" viewBox="0 0 24 24"><path d="M6 16.500V11a6 6 0 0 1 12 0v5.500M4 17h16M11.300 20.300h1.400"/></svg></div><div class="l"><svg width="28" height="28" viewBox="0 0 24 24"><path d="M8 6.100a7.500 7.500 0 1 0 8 0M12 3v8"/></svg></div></div>
+</template>
+
+<template id="motion" data-name="Motion · a press lets go, a place slides, a page comes from the right" data-w="480">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); } .in { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 24px 24px 12px; } .c { position: relative; height: 148px; border-radius: var(--taste-row); background: var(--taste-tile); overflow: hidden; }
+    .a { position: absolute; inset: 42px 16px auto; height: 63px; border-radius: 19px; background: #000; animation: press 3.600s infinite; } @keyframes press { 0%, 20% { background: #000 } 20.1%, 30% { background: #5a5a5a } 37%, 100% { background: #000 } }
+    .b { position: absolute; left: 16px; right: 16px; top: 46px; height: 56px; border-radius: 23px; background: #dedede; } .b i { position: absolute; left: 4px; top: 4px; bottom: 4px; width: calc(50% - 4px); border-radius: 19px; background: #fff; animation: slide 3.600s var(--taste-ease) infinite; } @keyframes slide { 0%, 20% { transform: none; animation-timing-function: cubic-bezier(.16, 1, .3, 1) } 30.500%, 70% { transform: translateX(100%); animation-timing-function: cubic-bezier(.16, 1, .3, 1) } 80.500%, 100% { transform: none } }
+    .p { position: absolute; inset: 20px 34px 0; border-radius: 16px 16px 0 0; background: #fff; overflow: hidden; } .p i { position: absolute; inset: 0; background: #000; animation: page 3.600s infinite; } @keyframes page { 0%, 20% { transform: translateX(100%); animation-timing-function: cubic-bezier(.2, .9, .25, 1) } 32%, 70% { transform: none; animation-timing-function: cubic-bezier(.2, .9, .25, 1) } 82%, 100% { transform: translateX(100%) } }
+    button { all: unset; display: block; margin: 0 24px 20px; height: 36px; padding: 0 14px; width: fit-content; border-radius: 18px; background: #e2e2e2; line-height: 36px; } button:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; } .stop * { animation-play-state: paused !important; } @media (prefers-reduced-motion: reduce) { .in * { animation: none !important; } }
+  </style>
+  <div class="in"><div class="c"><div class="a"></div></div><div class="c"><div class="b"><i></i></div></div><div class="c"><div class="p"><i></i></div></div></div><button>Pause</button>
+</template>
+
+<template id="ticket" data-name="Application · a train ticket, which the phone does not have" data-w="384">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); } .in { padding: 28px 12px 12px; text-align: center; } h1 { margin: 0; font-size: 17px; line-height: 22px; font-weight: 400; letter-spacing: -.005em; } .f { margin: 40px 0 6px; font: 300 64px/64px var(--taste-sans); letter-spacing: -.01em; } .f span { color: var(--taste-ink-faint); } p { margin: 0 0 40px; color: var(--taste-ink-soft); }
+    .r { display: grid; gap: 4px; text-align: left; } .r div { display: flex; justify-content: space-between; align-items: center; min-height: 64px; padding: 0 26px; border-radius: var(--taste-row); background: var(--taste-tile); } .r span { color: var(--taste-ink-soft); } button { all: unset; box-sizing: border-box; width: 100%; height: 63px; border-radius: var(--taste-key); background: #000; color: #fff; font-size: 15px; letter-spacing: -.022em; text-align: center; line-height: 63px; } button:active { background: #262626; } button:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+  </style>
+  <div class="in"><h1>Hamburg to Berlin</h1><div class="f">14:32</div><p>leaves in 18 minutes, on time</p><div class="r"><div>Platform<span>7</span></div><div>Coach and seat<span>23 · 61</span></div><div>Arrives<span>16:21</span></div><button>Show the code</button></div></div>
+</template>
+
+<script>
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+// the phone's pictures: each frame as paths, at the film's own speed
+const draw = (root) => { const all = [...root.querySelectorAll('[data-mk]')].map((el) => ({ el, m: MARKS[el.dataset.mk] })), put = (el, f) => (el.innerHTML = f.map(([w, d]) => `<path d="${d}" stroke-width="${w}"/>`).join('')); all.forEach((a) => put(a.el, a.m.loop.at(-1))); if (still) return; const t0 = performance.now(); const id = setInterval(() => all.forEach((a) => { const k = Math.floor(((performance.now() - t0) / 1000) * a.m.fps) % a.m.loop.length; if (k !== a.k) put(a.el, a.m.loop[(a.k = k)]) }), 60); return () => clearInterval(id) }
+taste.setup('home', draw); taste.setup('pictures', draw)
+taste.setup('places', (root) => { const p = root.querySelector('.p'), b = [...p.querySelectorAll('button')]; const go = (i) => { p.style.setProperty('--at', i); b.forEach((x, k) => (k === i ? x.setAttribute('aria-current', 'page') : x.removeAttribute('aria-current'))) }; b.forEach((x, i) => (x.onclick = () => { clearInterval(id); go(i) })); let i = 0; const id = still ? 0 : setInterval(() => go((i = (i + 1) % 3)), 2400); return () => clearInterval(id) })
+taste.setup('controls', (root) => { root.querySelectorAll('.s').forEach((s) => (s.onclick = () => s.setAttribute('aria-checked', s.getAttribute('aria-checked') !== 'true'))); const t = root.querySelector('.t'); t.querySelector('input').oninput = (e) => { t.style.setProperty('--t', e.target.value / 100); t.querySelector('span').textContent = e.target.value } })
+taste.setup('motion', (root) => { const b = root.querySelector('button'), i = root.querySelector('.in'); b.onclick = () => (b.textContent = i.classList.toggle('stop') ? 'Play' : 'Pause') })
+</script>
+</body>
+</html>

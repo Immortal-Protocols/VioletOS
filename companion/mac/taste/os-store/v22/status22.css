@@ -1,0 +1,5 @@
+/* version 22: the time, the signal, Wi-Fi and the charge */
+.sb22 { position: absolute; left: 0; top: 0; width: 360px; height: 44px; display: block; overflow: visible; } .sb22 text { font-family: var(--taste-sans); font-feature-settings: "tnum"; }
+.lp22 { position: absolute; left: 0; width: 384px; height: 176px; border-radius: 40px; overflow: hidden; } .lp22.w { background: #fff; } .lp22.b { background: #000; } .lp22 svg { position: absolute; }
+.tp22 { position: absolute; left: 0; top: 200px; width: 384px; height: 624px; overflow: hidden; } .tp22 .fade { position: absolute; left: 0; right: 0; bottom: 0; height: 200px; background: linear-gradient(transparent, #e9e9ec); }
+.band-off .zband, .band-off .band { display: none; }

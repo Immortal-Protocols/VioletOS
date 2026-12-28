@@ -1,0 +1,11 @@
+/* version 23, the top edge: the volume and its keys, the slim one pulled on, Violet at the thumb */
+.sd23 { position: absolute; left: 0; top: 0; width: 384px; height: 824px; pointer-events: none; z-index: 30; } .sd23 > button { pointer-events: auto; }
+.sk23 { position: absolute; left: 385px; width: 7px; height: 52px; padding: 0; border: 0; border-radius: 0 3.5px 3.5px 0; background: #1c1c1c; touch-action: none; outline: none; transition: left .12s; } .sk23.dn { left: 383px; }
+.sk23::before { content: ''; position: absolute; inset: -3px -16px -3px -34px; } .sk23:focus-visible { background: #6a6a6a; }
+.vc23 { width: 360px; height: 120px; pointer-events: none; } .vc23.up { height: 400px; } .vc23 svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.vc23 text { font: 400 14px/20px var(--taste-sans); letter-spacing: -.006em; font-variant-numeric: tabular-nums; }
+.cc23 { inset: 0; width: 360px; height: 360px; } .cc23 > *, .cc23 button { pointer-events: auto; }
+.in19 .cc23 .zk { background: var(--key); color: var(--ink); } .in19 .cc23 .zk.w { background: var(--full); color: var(--on); }
+.in19 .fd23 { position: absolute; display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 22px 0 14px; border-radius: 22px; background: #171717; color: #9a9a9a; font: 400 15px/20px var(--taste-sans); letter-spacing: -.008em; } .fd23 .zsv { color: #ececec; }
+.in19 .rg23 { width: 80px; height: 80px; color: #fff; touch-action: none; } .gr23 { position: absolute; top: 0; width: 76px; height: 44px; left: 142px !important; pointer-events: auto; touch-action: none; } .gr23.all { left: 0 !important; width: 360px; height: 800px; } .ft23 { width: 360px; height: 48px; top: 752px !important; pointer-events: auto; touch-action: none; }
+.in19 .hd23 { width: 74px; height: 64px; display: grid; justify-items: center; align-content: start; padding: 9px 0 0; gap: 2px; font: 400 14px/20px var(--taste-sans); letter-spacing: -.006em; color: #ececec; touch-action: none; }

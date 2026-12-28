@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OS Store · every screen</title>
+<style>
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  @font-face { font-family: "Inter"; font-weight: 400; src: url("Inter-Regular.ttf"); }
+  @font-face { font-family: "Inter"; font-weight: 300; src: url("Inter-Light.ttf"); }
+  /* The values of the base Studio skin (taste/violet-studio, apps/lib/violet/src/faceplate/studio.rs). */
+  :root {
+    --taste-ground: #ffffff; --taste-tile: #f0f0f0; --taste-press: #e8e8e8; --taste-chosen: #e0e0e0;
+    --taste-ink: #000000; --taste-ink-soft: rgb(0 0 0 / .56); --taste-ink-faint: rgb(0 0 0 / .44); --taste-tile-ink: #5c5c5c;
+    --taste-sans: "Inter", system-ui, sans-serif; --taste-ease: cubic-bezier(.16, 1, .3, 1);
+  }
+</style>
+<!-- Every part of the screens, one sheet for all of them (adopted by each piece). -->
+<style id="parts" media="not all">
+  :host { display: block; background: #fff; }
+  *, *::before, *::after { box-sizing: border-box; }
+  button { all: unset; box-sizing: border-box; cursor: default; -webkit-tap-highlight-color: transparent; }
+  button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+  p, h1, h2, ul { margin: 0; padding: 0; font: inherit; }
+  .s { position: relative; width: 360px; height: 800px; overflow: hidden; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); user-select: none; -webkit-user-select: none; }
+  /* the status band and the home line */
+  .band { position: absolute; inset: 0 0 auto; height: 32px; z-index: 6; display: flex; align-items: center; justify-content: space-between; padding: 0 24px; font-size: 14px; pointer-events: none; }
+  .band > span { display: flex; align-items: center; gap: 8px; }
+  .bat { display: grid; place-items: center; width: 24px; height: 13px; border-radius: 4.5px; background: currentColor; font-size: 10px; line-height: 13px; position: relative; }
+  .bat b { font-weight: 400; color: #fff; } .bat::after { content: ''; position: absolute; right: -3px; top: 4px; width: 2px; height: 5px; border-radius: 1px; background: #b8b8b8; }
+  .line { position: absolute; left: 50%; bottom: 5px; width: 48px; height: 2px; margin-left: -24px; border-radius: 1px; background: #b3b3b3; z-index: 7; pointer-events: none; }
+  /* what scrolls: runs on under the foot and fades into the ground */
+  .scroll { position: absolute; inset: 0; overflow-y: auto; scrollbar-width: none; padding: 0 12px calc(var(--foot, 68px) + 40px); -webkit-mask-image: linear-gradient(to bottom, transparent 30px, #000 48px, #000 calc(100% - var(--foot, 68px) - 28px), transparent calc(100% - var(--foot, 68px) + 14px)); mask-image: linear-gradient(to bottom, transparent 30px, #000 48px, #000 calc(100% - var(--foot, 68px) - 28px), transparent calc(100% - var(--foot, 68px) + 14px)); }
+  .scroll::-webkit-scrollbar { display: none; }
+  .foot { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 3; display: grid; gap: 4px; }
+  /* a page: name, figure, what it counts */
+  .name { padding-top: 60px; text-align: center; font-size: 17px; line-height: 22px; letter-spacing: -.005em; }
+  .name.sub { padding-top: 92px; }
+  .back { position: absolute; left: 12px; top: 40px; z-index: 4; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; background: var(--taste-tile); }
+  .back:active { background: var(--taste-press); }
+  .fig { padding-top: 56px; text-align: center; font: 300 64px/64px var(--taste-sans); letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+  .fig i { font-style: normal; color: var(--taste-ink-faint); }
+  .say { padding-top: 6px; text-align: center; color: var(--taste-ink-soft); }
+  .group { display: flex; justify-content: space-between; padding: 0 28px; margin: 24px 0 12px; color: var(--taste-ink-faint); }
+  .group button { color: var(--taste-ink); }
+  .note { padding: 16px 28px 0; color: var(--taste-ink-soft); text-wrap: pretty; }
+  /* rows */
+  .rows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .row { display: flex; align-items: center; gap: 14px; width: 100%; min-height: 86px; padding: 0 22px 0 26px; border-radius: 23px; background: var(--taste-tile); transition: background-color 250ms cubic-bezier(.42, 0, .58, 1); }
+  .row.one { min-height: 64px; }
+  .row:has(> .get) { padding-right: 16px; gap: 12px; } /* the Store's own: a capsule stands 16 from the end */
+  button.row:active, .row:has(> .hit:active) { background: var(--taste-press); transition: none; }
+  .row.is-you { background: var(--taste-chosen); }
+  .w { flex: 1; min-width: 0; display: grid; }
+  .w > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .hit { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; }
+  .val { color: var(--taste-ink-soft); }
+  .soft { color: var(--taste-ink-soft); }
+  .off, .off .val { color: var(--taste-ink-faint); }
+  .box { display: grid; gap: 8px; padding: 22px 26px; border-radius: 23px; background: var(--taste-tile); text-wrap: pretty; }
+  .red { color: #b04a3c; } .green { color: #3d7a4e; }
+  .rank { width: 34px; font: 300 34px/38px var(--taste-sans); }
+  .pts { font: 300 24px/28px var(--taste-sans); letter-spacing: -.005em; word-spacing: -.08em; }
+  .face { flex: none; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; background: #fff; font: 300 20px/1 var(--taste-sans); }
+  .is-you .face { background: #000; color: #fff; }
+  .done { flex: none; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; background: #000; color: #fff; }
+  .pick { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: #dcdcdc; color: transparent; transition: background-color 250ms var(--taste-ease); }
+  [aria-pressed="true"] > .pick { background: #000; color: #fff; }
+  .get { flex: none; min-width: 58px; height: 36px; padding: 0 14px; border-radius: 18px; background: #e2e2e2; text-align: center; line-height: 36px; }
+  .get:active { background: #d6d6d6; } .get.dark { background: #000; color: #fff; }
+  .sw { position: relative; flex: none; width: 48px; height: 28px; border-radius: 14px; background: #d6d6d6; transition: background-color 250ms var(--taste-ease); }
+  .sw::before { content: ''; position: absolute; inset: -18px -14px; }
+  .sw::after { content: ''; position: absolute; left: 4px; top: 4px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform 250ms var(--taste-ease); }
+  .sw[aria-checked="true"] { background: #1c1c1c; } .sw[aria-checked="true"]::after { transform: translateX(20px); }
+  /* keys, field, places */
+  .key { height: 63px; border-radius: 19px; background: var(--taste-tile); display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 15px; letter-spacing: -.022em; transition: background-color 250ms cubic-bezier(.42, 0, .58, 1); position: relative; overflow: hidden; }
+  .key:active { background: var(--taste-press); transition: none; }
+  .key.dark { background: #000; color: #fff; } .key.dark:active { background: #262626; }
+  .key[aria-disabled="true"] { background: var(--taste-tile); color: var(--taste-ink-faint); }
+  .key.lead { justify-content: space-between; padding: 0 22px 0 26px; }
+  .key os-ring { width: 28px; height: 28px; color: #fff; }
+  .field { display: flex; align-items: center; gap: 10px; height: 52px; margin-top: 32px; padding: 0 16px 0 18px; border-radius: 19px; background: var(--taste-press); color: var(--taste-tile-ink); }
+  .field svg { opacity: .6; } .field b { flex: 1; font-weight: 400; color: #000; }
+  .clear { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; background: #b3b3b3; color: #fff; } .clear svg { opacity: 1; }
+  .places { position: relative; display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); height: 56px; padding: 4px; border-radius: 23px; background: var(--taste-tile); }
+  .places i { position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / var(--n)); border-radius: 19px; background: #fff; transform: translateX(calc(var(--at) * 100%)); transition: transform 380ms var(--taste-ease); }
+  .places button { position: relative; text-align: center; line-height: 48px; color: var(--taste-ink-soft); }
+  .places button[aria-current="page"] { color: #000; }
+  /* a shelf that runs off the edge */
+  .shelf { display: flex; gap: 4px; margin: 0 -12px; padding: 0 12px; overflow-x: auto; scrollbar-width: none; }
+  .shelf::-webkit-scrollbar { display: none; }
+  .card { flex: none; position: relative; width: 148px; height: 196px; overflow: hidden; border-radius: 23px; background: var(--taste-tile); padding: 16px 0 0 18px; display: flex; flex-direction: column; }
+  .card:active { background: var(--taste-press); }
+  .card > span { display: block; } .card .mini { position: absolute; left: 18px; top: 72px; }
+  /* the phone, small */
+  .mini { width: 180px; height: 400px; border-radius: 26px; background: #fff; transform-origin: 0 0; padding: 10px; display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 44px; align-content: start; gap: 4px; font-size: 11px; line-height: 14px; color: #5c5c5c; text-align: left; }
+  .mini > div { border-radius: 14px; background: #ededed; display: flex; align-items: center; justify-content: space-between; padding: 0 10px; min-width: 0; }
+  .mini > .b { grid-row: span 2; align-items: flex-start; padding: 10px; flex-direction: column; } .mini > .wide { grid-column: span 2; } .mini > .huge { grid-column: span 2; grid-row: span 3; align-items: flex-start; flex-direction: column; padding: 14px; font-size: 15px; }
+  .mini.on-white { background: #f0f0f0; } .mini.on-white > div { background: #fff; }
+  .mini.night { background: #000; color: #a8a8a8; } .mini.night > div { background: #1c1c1c; }
+  .mini.words { font: 300 25px/38px var(--taste-sans); color: #000; grid-auto-rows: 38px; padding: 24px 18px; gap: 0; } .mini.words > div { grid-column: span 2; background: none; padding: 0; }
+  .mini.thumb { align-content: end; }
+  .trio .mini { position: absolute; top: 28px; left: 100px; } .trio .mini:first-child { left: -46px; } .trio .mini:last-child { left: 246px; }
+  .mini.asleep { display: block; background: #000; color: #fff; text-align: center; } .mini.asleep b { display: block; padding-top: 92px; font: 300 60px/60px var(--taste-sans); letter-spacing: -.03em; } .mini.asleep span { color: #9a9a9a; font-size: 13px; }
+  .mini.type { display: block; padding: 0; } .mini.type b { display: block; padding: 34px 16px 0; font: 300 30px/36px var(--taste-sans); color: #000; } .mini.type > .kb { display: grid; border-radius: 0; position: absolute; left: 0; right: 0; top: 150px; padding: 8px; background: #dcdcdc; grid-template-columns: repeat(4, 1fr); gap: 4px; } .mini.type .kb span { height: 40px; border-radius: 12px; font-size: 19px; color: #000; }
+  .mini > .gap { background: none !important; }
+  .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .facts div { height: 84px; border-radius: 23px; background: var(--taste-tile); padding: 0 0 0 20px; display: grid; align-content: center; gap: 2px; }
+  .facts b { font: 300 22px/26px var(--taste-sans); letter-spacing: -.015em; } .facts span { color: var(--taste-ink-soft); }
+  /* the stage: the change itself, running, before you have it */
+  .stage { position: relative; height: 248px; margin-top: 20px; border-radius: 23px; overflow: hidden; background: var(--taste-tile); touch-action: none; }
+  .stage .hint { position: absolute; left: 0; right: 0; top: 20px; text-align: center; color: var(--taste-ink-soft); }
+  .stage .big { position: absolute; inset: 0; display: grid; place-items: center; font: 300 96px/1 var(--taste-sans); letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+  .stage canvas, .over canvas { position: absolute; inset: 0; width: 100%; height: 100%; mix-blend-mode: difference; pointer-events: none; }
+  .typed { position: absolute; left: 24px; right: 24px; top: 30px; font: 300 28px/34px var(--taste-sans); letter-spacing: -.02em; white-space: nowrap; overflow: hidden; }
+  .typed i { display: inline-block; width: 1.5px; height: 28px; margin-left: 2px; vertical-align: -5px; background: #000; animation: blink 1.1s steps(1) infinite; } @keyframes blink { 50% { opacity: 0 } }
+  /* keyboards, 336 across */
+  .kb { display: grid; gap: 6px; padding: 0 8px; } .kb > div { display: flex; justify-content: center; gap: 5px; }
+  .kb button, .kb span { flex: 1 1 0; height: 38px; display: grid; place-items: center; background: #fff; border-radius: 11px; font-size: 15px; }
+  .kb button:active { background: #d6d6d6; } .kb .ink { background: #000 !important; color: #fff; } .kb .dim { background: #dedede; } .kb .sp { flex: 5; } .kb .mid { flex: 1.6; }
+  .kb.round button, .kb.round span { flex: none; width: 28.5px; height: 28.5px; border-radius: 50%; } .kb.round > div { gap: 3.8px; } .kb.round { gap: 8px; } .kb.round .sp { width: 158px; border-radius: 15px; }
+  .kb.nine { grid-template-columns: repeat(3, 1fr); gap: 4px; } .kb.nine span { height: 34px; border-radius: 12px; }
+  .kb.split > div { justify-content: space-between; } .kb.split b { flex: 2.4; } .kb.split span { border-radius: 9px; font-size: 12px; } .kb.split .sp { flex: 2.6; }
+  .kcard { display: block; width: 100%; padding: 20px 0 0; border-radius: 23px; background: var(--taste-tile); } .kcard .row { background: none; min-height: 72px; }
+  .kview { padding: 0 18px; pointer-events: none; } .kview .kb { padding: 0; } .kview .kb.round span { width: 26.5px; height: 26.5px; } .kview .kb.round .sp { width: 146px; }
+  /* the parts of the phone, laid out as the phone is */
+  .map { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; margin-top: 32px; }
+  .map button { position: relative; border-radius: 19px; background: var(--taste-tile); padding: 16px 18px; color: var(--taste-tile-ink); display: flex; justify-content: space-between; align-items: flex-start; min-width: 0; font-size: 14px; }
+  .map button:active { background: var(--taste-press); } .map em { font-style: normal; color: #000; } .map .col { flex-direction: column; align-items: center; padding: 16px 0; color: #000; }
+  .map .mid { align-items: center; } .map small { display: block; font-size: 14px; color: #000; }
+  .dots { position: absolute; left: 18px; right: 18px; bottom: 16px; display: grid; grid-template-columns: repeat(10, 1fr); gap: 5px; } .dots i { height: 13px; border-radius: 4.5px; background: #dcdcdc; }
+  .tiles { position: absolute; left: 18px; right: 18px; bottom: 18px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; } .tiles i { height: 30px; border-radius: 10px; background: #dfdfdf; } .tiles i:first-child { grid-column: span 2; height: 44px; }
+  /* Home */
+  .home { position: absolute; inset: 40px 12px 0; display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 81px; gap: 4px; align-content: start; overflow: hidden; }
+  .home > button:not(.live) { position: relative; border-radius: 23px; background: var(--taste-tile); color: var(--taste-tile-ink); padding: 0 26px 0 24px; display: flex; align-items: center; justify-content: space-between; font-size: 14px; } .home > .wide > span { font-size: 16px; }
+  .home > .b { grid-row: span 2; } .home > .b > span { position: absolute; left: 24px; top: 24px; } .home > .b > svg { position: absolute; left: 24px; bottom: 24px; } .home > .wide { grid-column: span 2; }
+  .live { grid-column: span 2; border-radius: 23px; background: #000; color: #fff; padding: 18px 8px 8px; display: grid; align-content: space-between; gap: 14px; grid-row: span 2; }
+  .live .w { padding: 0 18px; } .live .w span + span { color: rgb(255 255 255 / .6); }
+  .live .two { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; } .live .two .key { height: 56px; background: #1f1f1f; color: #fff; border-radius: 17px; } .live .two .key:first-child { background: #fff; color: #000; } .live .two .key:active { opacity: .8; }
+  .live.low { grid-row: auto; height: 81px; margin: 0; padding: 0 22px 0 26px; display: flex; align-items: center; } .live.low .w { padding: 0; }
+  /* what the system asks: over everything, the band black */
+  .s:has(> .sys) > .foot { visibility: hidden; } /* nothing dark shows round the sheet's corners */
+  .sys { position: absolute; inset: 0; z-index: 8; background: rgb(0 0 0 / .18); display: flex; align-items: flex-end; padding: 12px; }
+  .sys .sband { position: absolute; inset: 8px 0 auto; height: 16px; padding: 0 24px; display: flex; justify-content: space-between; align-items: center; background: #111; color: #d8d8d8; font-size: 13px; }
+  .sys .sband .bat { background: #c4c4c4; } .sys .sband .bat b { color: #000; }
+  .sheet { position: relative; width: 100%; border-radius: 27px; background: #fff; padding: 8px; display: grid; gap: 4px; }
+  .sheet .pic { display: grid; place-items: center; height: 112px; padding-top: 18px; } .sheet h2 { text-align: center; font-size: 17px; line-height: 22px; } .sheet p { text-align: center; color: var(--taste-ink-soft); padding: 4px 18px 24px; text-wrap: balance; }
+  .ticks { list-style: none; padding: 40px 28px 0; } .ticks li { display: flex; justify-content: space-between; align-items: center; min-height: 40px; }
+  .ticks li.wait { color: var(--taste-ink-faint); } .ticks .bad { color: #b04a3c; }
+  .arc { width: 20px; height: 20px; animation: turn 1.6s linear infinite; } @keyframes turn { to { transform: rotate(1turn) } }
+  .who { padding-top: 60px; display: grid; justify-items: center; gap: 6px; } .who .face { width: 96px; height: 96px; font-size: 40px; background: var(--taste-tile); margin-bottom: 10px; } .who h1 { font-size: 17px; line-height: 22px; }
+  .ask { position: absolute; left: 28px; right: 28px; text-align: center; color: var(--taste-ink-soft); text-wrap: balance; }
+  .mk { fill: none; stroke: #2a2a2a; stroke-linecap: round; stroke-linejoin: round; overflow: visible; display: block; flex: none; }
+  .i { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; display: block; flex: none; }
+  /* time machine */
+  .stack { position: relative; height: 262px; margin: 18px 0 14px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 calc(100% - 40px), transparent); mask-image: linear-gradient(#000 calc(100% - 40px), transparent); } .stack > div { position: absolute; left: 50%; top: 44px; transform-origin: 50% 0; }
+  .stack .mini { box-shadow: 0 0 0 2px #fff; }
+  .when { text-align: center; } .when b { display: block; font-weight: 400; font-size: 17px; line-height: 22px; } .when span { color: var(--taste-ink-soft); }
+  .ruler { position: relative; height: 56px; margin-top: 18px; border-radius: 23px; background: var(--taste-tile); touch-action: none; }
+  .ruler u { position: absolute; top: 23px; width: 1.5px; height: 10px; margin-left: -.75px; border-radius: 1px; background: #bdbdbd; } .ruler u.m { top: 18px; height: 20px; background: #000; }
+  .ruler s { position: absolute; top: 4px; width: 48px; height: 48px; margin-left: -24px; border-radius: 19px; background: #000; display: grid; place-items: center; color: #fff; }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+<script src="marks.js"></script>
+<script src="ring.js"></script>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+OS STORE · every screen, in the base Studio skin
+Built with: taste/violet-studio (values, rules, parts), VioletOS os-v20 + origin/main d9f05704.
+Model:      - A CHANGE takes one place in the phone (keyboard, volume, lock screen …). One change per place, so nothing collides.
+            - A SYSTEM is several changes pushed together. Same page, same key, same way back.
+            - Everything starts as a TRY: one restart puts it in, the next restart takes it out, unless you tap Keep.
+Sample:     people, counts and most changes are examples to design with. Droplets, Loupe, Button Sleep, Raise to wake and
+            Torch are real branches in the repository.
+-->
+<script>
+/* ------------------------------------------------------------------ pictures */
+const P = {
+  keyboard: '<rect x="3" y="6" width="18" height="12" rx="3"/><path d="M7 10h.01M10.3 10h.01M13.7 10h.01M17 10h.01M8.5 14h7"/>',
+  volume: '<path d="M4 9.5h4L12 6v12l-4-3.5H4zM15.2 8.8a4.5 4.5 0 0 1 0 6.4M17.7 6.3a8 8 0 0 1 0 11.4"/>',
+  home: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',
+  lock: '<rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>',
+  bell: '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5M4 17h16M11.3 20.3h1.4"/>',
+  text: '<path d="M4 6h9M8.500 6v12M18 4v16M16.200 4h3.600M16.200 20h3.600"/>',
+  motion: '<path d="M4 18C11 18 9 6 18 6"/><circle cx="20" cy="6" r="1.600"/>',
+  power: '<path d="M8 6.100a7.500 7.500 0 1 0 8 0M12 3v8"/>',
+  back: '<path d="M4.600 12.500a7.500 7.500 0 1 0 2.300-5.900M4.500 4v3.800h3.800M12 8.300v4.200l2.900 1.700"/>',
+  check: '<path d="M5 12.500l5 5L19 7"/>', right: '<path d="M9 5l7 7-7 7"/>', left: '<path d="M15 5l-7 7 7 7"/>', plus: '<path d="M12 4.500v15M4.500 12h15"/>',
+  x: '<path d="M7 7l10 10M17 7L7 17"/>', search: '<circle cx="10.500" cy="10.500" r="6"/><path d="M15 15l5 5"/>', go: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  code: '<path d="M8.500 7l-5 5 5 5M15.500 7l5 5-5 5"/>', layers: '<path d="M12 4l8.500 4.500L12 13 3.500 8.500zM3.500 12.500L12 17l8.500-4.500M3.500 16.500L12 21l8.500-4.500"/>', torch: '<path d="M8 4h8v4l-2 3v9h-4v-9L8 8zM8 7.500h8"/>',
+}
+const I = (n, s = 24, w = 1.5) => `<svg class="i" width="${s}" height="${s}" viewBox="0 0 24 24" style="stroke-width:${(w * 24) / s}" aria-hidden="true">${P[n]}</svg>`
+const ARC = '<svg class="i arc" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 0 1 9 9"/><path d="M12 3a9 9 0 1 0 9 9" opacity=".18"/></svg>'
+
+// a marker picture of our own for the OS Store, drawn the way the phone's are: rough, and boiling through six frames
+;(() => {
+  let seed = 7; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - .5)
+  const layers = [[[50, 14], [88, 33], [50, 52], [12, 33], [50, 14]], [[13, 51], [50, 70], [87, 51]], [[13, 69], [50, 88], [87, 69]]], up = [[[50, 66], [50, 14]], [[30, 34], [50, 13], [70, 34]], [[14, 58], [14, 86], [86, 86], [86, 58]]]
+  const frame = (polys) => [[7, polys.map((p) => { const out = []; for (let i = 0; i < p.length - 1; i++) for (let t = 0; t < 1; t += .14) out.push([p[i][0] + (p[i + 1][0] - p[i][0]) * t + rnd() * 2.6, p[i][1] + (p[i + 1][1] - p[i][1]) * t + rnd() * 2.6]); out.push(p.at(-1)); return 'M' + out.map((q) => q.map((v) => v.toFixed(1)).join(' ')).join('L') }).join('')]]
+  const film = (p) => ({ fps: 9, draw: [], loop: Array.from({ length: 6 }, () => frame(p)) })
+  MARKS.osstore = film(layers); MARKS.push = film(up)
+})()
+const M = (n, s = 48) => `<svg class="mk" data-mk="${n}" width="${s}" height="${s}" viewBox="0 0 100 100" aria-hidden="true"></svg>`
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+const marks = new Set()
+const paint = (el, f) => { el.innerHTML = `<defs><filter id="torn" x="-10%" y="-10%" width="120%" height="120%"><feTurbulence type="fractalNoise" baseFrequency=".11" numOctaves="2" seed="4"/><feDisplacementMap in="SourceGraphic" scale="4.200" xChannelSelector="R" yChannelSelector="G"/></filter></defs><g filter="url(#torn)">` + f.map(([w, d]) => `<path d="${d}" stroke-width="${w}"/>`).join('') + '</g>' }
+const mountMarks = (root) => root.querySelectorAll('.mk').forEach((el) => { const m = MARKS[el.dataset.mk]; paint(el, m.loop.at(-1)); if (!still && !el.closest('.mini')) marks.add({ el, m, t0: performance.now(), k: -1 }) })
+if (!still) setInterval(() => { const t = performance.now(); for (const a of marks) { if (!a.el.isConnected) { marks.delete(a); continue } const n = Math.floor(((t - a.t0) / 1000) * a.m.fps); const k = n < a.m.draw.length ? n : a.m.draw.length + ((n - a.m.draw.length) % a.m.loop.length); if (k !== a.k) { a.k = k; paint(a.el, k < a.m.draw.length ? a.m.draw[k] : a.m.loop[k - a.m.draw.length]) } } }, 60)
+
+/* ------------------------------------------------------------------ parts */
+const band = (dark) => `<div class="band"${dark ? ' style="color:#fff"' : ''}><span>14:02</span><span><svg width="17" height="13" viewBox="0 0 24 18" fill="none" stroke="currentColor" stroke-width="2.600" stroke-linecap="round"><path d="M2 6.500a14.500 14.500 0 0 1 20 0M6 11a8.800 8.800 0 0 1 12 0"/><circle cx="12" cy="15.500" r="1.200" fill="currentColor" stroke-width="1.600"/></svg><span class="bat"><b${dark ? ' style="color:#000"' : ''}>91</b></span></span></div>`
+const PLACES = [['store', 'Store'], ['my-os', 'My OS'], ['pushed', 'Pushed'], ['leaders', 'Leaders']]
+const places = (id) => { const at = PLACES.findIndex((p) => p[0] === id); return `<nav class="places" style="--n:4;--at:${at}"><i></i>${PLACES.map(([g, t], i) => `<button data-place="${i}" data-go="${g}"${i === at ? ' aria-current="page"' : ''}>${t}</button>`).join('')}</nav>` }
+const key = (t, a = '', c = '') => `<button class="key ${c}" ${a}>${t}</button>`
+const words = (t, d) => `<span class="w"><span>${t}</span>${d ? `<span>${d}</span>` : ''}</span>`
+const row = (t, d, right = '', a = '', left = '', c = '') => `<button class="row ${d ? '' : 'one'} ${c}" ${a}>${left}${words(t, d)}${right}</button>`
+const val = (v) => `<span class="val">${v}</span><span class="soft">${I('right', 16)}</span>`
+const back = (to) => `<button class="back" data-back="${to}" aria-label="Back">${I('left', 18, 1.6)}</button>`
+const sw = (id, on) => `<button class="sw" role="switch" aria-checked="${on}" data-sw="${id}" aria-label="${C[id].name}"></button>`
+const page = (body, foot, room, extra = '', dark) => `<div class="s">${band(dark)}${extra}<div class="scroll" style="--foot:${room}px">${body}</div><div class="foot">${foot}</div><i class="line"></i></div>`
+const getRow = (id, st) => { const c = C[id], on = st?.on[id]; return `<div class="row">${I(c.icon, 28)}<button class="hit" data-go="${c.page || 'change'}">${words(c.name, `${c.place} · ${c.n} phones`)}</button><button class="get ${on ? 'dark' : ''}" data-go="${on ? 'my-os' : c.page || 'change'}">${on ? 'On' : 'Get'}</button></div>` }
+const sheet = (icon, h, p, keys, over) => `${over}<div class="sys"><div class="sband"><span>14:02&nbsp; System</span><span class="bat"><b>91</b></span></div><div class="sheet"><div class="pic">${I(icon, 52, 2)}</div><h2>${h}</h2><p>${p}</p>${keys}</div></div>`
+const over = (html, s) => html.replace(/<i class="line"><\/i><\/div>$/, '') + s + '<i class="line"></i></div>'
+
+const C = {
+  tide: { name: 'Tide', place: 'Volume', icon: 'volume', by: '@kaito-n', n: 731, was: 'Violet’s own volume' },
+  keys: { name: 'Round Keys', place: 'Keyboard', icon: 'keyboard', by: '@okonkwo-e', n: 588, page: 'change-keys', was: 'Violet’s own keyboard' },
+  clock: { name: 'Big Clock', place: 'Lock screen', icon: 'lock', by: '@tovalind', n: 391, was: 'Violet’s own lock screen' },
+  drop: { name: 'Droplets', place: 'Volume', icon: 'volume', by: '@Leanderlorenzo', n: 412 },
+  fold: { name: 'Slow Fold', place: 'Motion', icon: 'motion', by: '@tovalind', n: 274 },
+  hush: { name: 'Hush', place: 'Notifications', icon: 'bell', by: '@kaito-n', n: 266 },
+}
+const mini = (kind, w, white) => {
+  const t = (n, c = '', m = 18) => `<div class="${c}">${n ? `<span>${n}</span>` : ''}${m && n ? M({ Missions: 'missions', Music: 'music', Recorder: 'recorder', Compass: 'compass', Notes: 'notes', Camera: 'camera', Weather: 'weather', Settings: 'settings', Browser: 'browser', Clock: 'clock', Draw: 'orbit', Sums: 'calculator', Messages: 'messages', Arcade: 'arcade', Store: 'store', Health: 'health' }[n], m) : ''}</div>`
+  const K = {
+    violet: t('Missions', 'wide b', 24) + t('Music', 'b', 24) + t('Recorder', 'b', 24) + t('Compass') + t('Notes') + t('Arcade') + t('Health') + t('Settings') + t('Browser'),
+    mine: t('Music', 'wide b', 24) + t('Camera', 'b', 24) + t('Notes', 'b', 24) + t('Missions') + t('Compass') + t('Weather') + t('Store') + t('Settings') + t('Browser'),
+    hands: t('Draw', 'huge', 56) + t('Music', 'huge', 56) + t('Clock') + t('Sums'),
+    night: t('Clock', 'wide b', 24) + t('Music', 'b', 24) + t('Notes', 'b', 24) + t('Weather') + t('Camera') + t('Messages') + t('Settings'),
+    words: ['Call', 'Write', 'Music', 'Camera', 'Notes', 'Maps', 'Browse'].map((x) => `<div>${x}</div>`).join(''),
+    thumb: t('Camera') + t('Notes') + t('Music', 'b', 24) + t('Messages', 'b', 24) + t('Browser') + t('Settings') + t('Missions'),
+  }
+  if (kind === 'asleep') return `<div class="mini asleep" style="transform:scale(${w / 180})" aria-hidden="true"><b>7:00</b><span>Good night</span></div>`
+  if (kind === 'type') return `<div class="mini type" style="transform:scale(${w / 180})" aria-hidden="true"><b>Dear<br>Grandma</b><div class="kb">${[...'abcdefghijklmnopqrst'].map((c) => `<span>${c}</span>`).join('')}</div></div>`
+  return `<div class="mini ${kind === 'night' || kind === 'words' || kind === 'thumb' ? kind : ''} ${white ? 'on-white' : ''}" style="${w ? `transform:scale(${w / 180})` : ''}" aria-hidden="true">${K[kind]}</div>`
+}
+const sysCard = (kind, name, n) => `<button class="card" data-go="system"><span>${name}</span><span>${n} changes</span>${mini(kind, 112)}</button>`
+const L = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm']
+const board = (kind, live) => {
+  const k = (c, cls = '') => (live ? `<button data-k="${c}" class="${cls}">${c}</button>` : `<span class="${cls}">${c}</span>`)
+  if (kind === 'nine') return `<div class="kb nine">${['.,?', 'abc', 'def', 'ghi', 'jkl', 'mno', 'pqrs', 'tuv', 'wxyz'].map((x) => `<span>${x}</span>`).join('')}</div>`
+  if (kind === 'split') return `<div class="kb split">${[['qwert', 'yuiop'], ['asdfg', 'hjkl'], ['zxcv', 'bnm']].map(([a, b], i) => `<div>${[...a].map((c) => k(c)).join('')}<b></b>${[...b].map((c) => k(c)).join('')}${i ? k('', 'dim') : ''}</div>`).join('')}<div>${k('', 'sp')}<b></b>${k('', 'sp')}</div></div>`
+  return `<div class="kb ${kind === 'round' ? 'round' : ''}">${L.map((r, i) => `<div>${i === 2 ? k('↑', 'dim') : ''}${[...r].map((c) => k(c)).join('')}${i === 2 ? k('←', 'dim') : ''}</div>`).join('')}<div>${k('1', 'dim mid')}${kind === 'round' ? k(',') : ''}${k(' ', 'sp')}${kind === 'round' ? k('.') : ''}${k('↵', 'ink mid')}</div></div>`
+}
+const homeTiles = (first) => `<div class="home">${first}<button class="wide b"><span>Missions</span>${M('missions')}</button><button class="b"><span>Music</span>${M('music')}</button><button class="b"><span>Recorder</span>${M('recorder')}</button><button data-go="store"><span>OS Store</span>${M('osstore', 30)}</button><button><span>Store</span>${M('store', 30)}</button><button><span>Notes</span>${M('notes', 30)}</button><button><span>Arcade</span>${M('arcade', 30)}</button><button><span>Settings</span>${M('settings', 30)}</button><button><span>Browser</span>${M('browser', 30)}</button><button><span>Camera</span>${M('camera', 30)}</button><button><span>Messages</span>${M('messages', 30)}</button></div>`
+const facts = (...f) => `<div class="facts">${f.map(([b, s]) => `<div><b>${b}</b><span>${s}</span></div>`).join('')}</div>`
+const doneTick = `<span class="done">${I('check', 18, 1.6)}</span>`
+
+/* ------------------------------------------------------------------ the screens */
+const S = {}
+S.store = (st) => page(`<h1 class="name">OS Store</h1>
+  <button class="field" data-go="search-none" style="width:100%">${I('search', 18)}Search changes and systems</button>
+  <div class="group"><span>Whole systems</span><button data-go="system">See all</button></div>
+  <div class="shelf">${sysCard('hands', 'Small Hands', 9)}${sysCard('words', 'Only Words', 4)}${sysCard('night', 'After Dark', 5)}${sysCard('thumb', 'One Thumb', 6)}</div>
+  <div class="group"><span>Single changes</span><button data-go="parts">By part</button></div>
+  <div class="rows">${['tide', 'keys', 'drop', 'clock', 'fold', 'hush'].map((k) => getRow(k, st)).join('')}</div>`, places('store'), 68)
+
+S.parts = (st) => { const b = (span, h, t, n, c = '', more = '', go = 'place') => `<button class="${c}" style="grid-column:span ${span};height:${h}px" data-go="${go}">${t}<em>${n}</em>${more}</button>`
+  return page(`<h1 class="name sub">Parts of the phone</h1><div class="map">
+  ${b(12, 52, 'Status bar', 6, 'mid')}${b(12, 64, 'Notifications', 11, 'mid')}
+  <div style="grid-column:span 10;display:grid">${b(10, 236, 'Home', 31, '', '<span class="tiles"><i></i><i></i><i></i><i></i><i></i></span>')}</div>
+  <div style="grid-column:span 2;display:grid;gap:4px;align-content:start">${b(2, 156, I('volume', 22), 9, 'col')}${b(2, 76, I('power', 20), 3, 'col')}</div>
+  ${b(6, 72, 'Lock screen', 12, 'mid')}${b(6, 72, 'Text', 5, 'mid')}${b(6, 64, 'Motion', 17, 'mid')}${b(6, 64, 'Agent', 4, 'mid')}
+  ${b(12, 118, '<span>Keyboard<small>Round Keys is on</small></span>', 14, '', `<span class="dots">${'<i></i>'.repeat(20)}</span>`)}</div>`, '', -40, back('store')) }
+
+S.place = (st) => { const c = (kind, n, d, a) => `<div class="kcard"><div class="kview">${board(kind)}</div><div class="row"><button class="hit" data-go="change-keys">${words(n, d)}</button>${a}</div></div>`; const g = (t, x = '', go = 'change-keys') => `<button class="get ${x}" data-go="${go}">${t}</button>`
+  return page(`<h1 class="name sub">Keyboard</h1><p class="say">14 changes, one at a time</p><div class="rows" style="margin-top:24px">
+  ${c('round', 'Round Keys', '@okonkwo-e · 588 phones', g('On', 'dark'))}${c('nine', 'Nine', '@marisol-v · 203 phones', g('Get'))}${c('split', 'Two Thumbs', '@jonas-b · 121 phones', g('Get'))}${c('own', 'Violet’s own', 'Always here', g('Use', '', 'my-os'))}</div>`, '', -40, back('parts')) }
+
+const changePage = (o) => page(`<div class="stage">${o.stage}</div>
+  <h1 class="name" style="padding-top:20px">${o.name}</h1><p class="say" style="padding-top:2px">${o.place} · <button data-go="person" style="color:#000">${o.by}</button></p>
+  <div class="rows" style="margin-top:24px"><div class="box">${o.what}</div>${facts([o.n, 'phones'], [o.size, 'size'], ['20', 'works with'])}${o.warn || ''}</div>
+  <div class="group"><span>What it does to your phone</span></div>
+  <div class="rows">${row('Takes the place of', o.was, I(o.icon, 28))}${row('Can reach', o.reach, I('lock', 28))}${row('The code', o.code, I('code', 28))}</div>`,
+  key(o.key || 'Try it', o.act, 'dark'), 75, back(o.from)).replace('class="scroll"', 'class="scroll" data-stage').replace('<div class="stage">', '<div style="height:96px"></div><div class="stage" ' + (o.tide ? 'data-tide ' : '') + 'style="margin:0">')
+
+S.change = (st) => changePage({ ...C.tide, tide: 1, from: 'store', size: '0.2 MB', what: 'The volume rises from the bottom of the screen like water. Louder is higher.', reach: 'The volume, nothing else', code: 'github.com/kaito-n/tide', act: 'data-go="ask"', stage: '<span class="hint">Drag it up and down</span><span class="big">62</span><canvas></canvas>' })
+S['change-keys'] = (st) => changePage({ ...C.keys, from: 'place', size: '0.6 MB', what: 'Every letter is a round key, spaced for the thumb.', reach: 'What you type. Not the internet', code: 'github.com/okonkwo-e/round-keys', act: 'data-go="ask-keys"', stage: `<span class="typed">Try it here<i></i></span><div style="position:absolute;left:0;right:0;bottom:16px">${board('round', true)}</div>`, warn: '<div class="box"><span class="red">Worth knowing</span>A keyboard sees everything you type. This one is built by Violet from its open code and can’t go online.</div>' })
+
+S.system = (st) => { const r = (i, n, d) => `<div class="row">${I(i, 28)}<button class="hit" data-go="change">${words(n, d)}</button><button class="get" data-go="ask">Get</button></div>`
+  return page(`<div style="height:96px"></div><div class="stage trio" style="margin:0;height:284px">${mini('asleep', 136)}${mini('hands', 136)}${mini('type', 136)}</div>
+  <h1 class="name" style="padding-top:20px">Small Hands</h1><p class="say" style="padding-top:2px">Whole system · <button data-go="person" style="color:#000">@tovalind</button></p>
+  <div class="rows" style="margin-top:24px"><div class="box">A phone for a child. Big tiles, no browser, no store, and it sleeps at seven.</div>${facts(['318', 'phones'], ['9', 'changes'], ['20', 'works with'])}</div>
+  <div class="group"><span>What is in it</span><span>9</span></div>
+  <div class="rows">${r('home', 'Two Tiles', 'Home')}${r('lock', 'Sleep at Seven', 'Lock screen')}${r('keyboard', 'Big Letters', 'Keyboard')}${r('volume', 'Not So Loud', 'Volume')}${r('bell', 'Only Family', 'Notifications')}</div><p class="note">Take all of it, or get one change from it.</p>`, key('Try the whole system', 'data-go="ask-system"', 'dark'), 75, back('store')) }
+
+S['search-none'] = (st) => page(`<h1 class="name">OS Store</h1><div class="field">${I('search', 18)}<b>Louder at night</b><button class="clear" data-go="store" aria-label="Clear">${I('x', 14, 1.4)}</button></div>
+  <div class="group"><span>Nobody has pushed this yet</span></div>
+  <div class="rows"><button class="row one" style="padding:0 10px 0 18px" data-go="push-pick"><os-ring style="width:30px;height:30px;color:#000"></os-ring>${words('<span><span class="soft">Build</span> “Louder at night”</span>')}<span class="done">${I('go', 18, 1.6)}</span></button></div>
+  <div class="group"><span>Close to it</span></div><div class="rows">${getRow('tide', st)}${getRow('drop', st)}${getRow('hush', st)}</div>`, places('store'), 68)
+
+/* getting it */
+const askKeys = (yes, go, no) => key(yes, `data-do="${go}"`, 'dark') + key('Not now', `data-go="${no}"`)
+S.ask = (st) => over(S.change(st), sheet('volume', 'Try Tide?', 'It takes the place of Violet’s own volume. Restart to go back.', askKeys('Try it', 'getting', 'change'), ''))
+S['ask-keys'] = (st) => over(S['change-keys'](st), sheet('keyboard', 'Try Round Keys?', 'It will see what you type. Restart to go back.', askKeys('Try it', 'getting', 'change-keys'), ''))
+S['ask-system'] = (st) => over(S.system(st), sheet('layers', 'Try Small Hands?', 'It takes the place of your 3 changes. They are kept in Time Machine.', askKeys('Try all 9', 'getting', 'system'), ''))
+S.getting = (st) => { const p = st.p ?? 64, li = (t, s) => `<li class="${s === 2 ? 'wait' : ''}">${t}${s === 0 ? I('check', 18) : s === 1 ? ARC : ''}</li>`, at = (a, b) => (p >= b ? 0 : p >= a ? 1 : 2)
+  return page(`<h1 class="name">Tide</h1><p class="fig">${p}<i>%</i></p><p class="say">${p < 100 ? 'putting it in your system' : 'ready when you are'}</p>
+  <ul class="ticks">${li('Your phone as it is now, saved', at(0, 20))}${li('Works with Violet 20', at(20, 45))}${li('Building your system', at(45, 90))}${li('Checked and signed', at(90, 100))}</ul>`, key('Restart to try it', p < 100 ? 'aria-disabled="true"' : 'data-do="restart"', p < 100 ? '' : 'dark') + key('Cancel', 'data-go="change"'), 142) }
+S.trying = (st) => `<div class="s">${band()}${homeTiles(`<div class="live">${words('Trying Tide', 'Restart to go back')}<div class="two">${key('Keep', 'data-do="keep"')}${key('Go back', 'data-do="goback"')}</div></div>`)}<i class="line"></i></div>`
+const newest = (st) => ORDER.find((k) => st.run[k])
+S.power = (st) => { const u = st.under && !/^(power|ask|remove|plain|time-ask)/.test(st.under) ? st.under : 'trying', k = newest(st); return over(S[u](st), `<div class="sys"><div class="sband"><span>14:02&nbsp; System</span><span class="bat"><b>91</b></span></div><div class="sheet">${k ? key(`Go back to before ${C[k].name}${I('back', 24)}`, 'data-do="goback"', 'dark lead') : ''}${key(`Hold to power off${I('power', 24)}`, '', 'lead')}${key('Cancel', `data-go="${u}"`)}</div></div>`) }
+S['went-back'] = (st) => `<div class="s">${band()}${homeTiles(`<button class="live low" data-go="change">${words('Back on your system from before', st.asked ? `${st.asked} is out` : 'Tide stopped early')}${I('right', 16)}</button>`)}<i class="line"></i></div>`
+
+/* my os */
+const ORDER = ['tide', 'keys', 'clock']
+S['my-os'] = (st) => { const on = ORDER.filter((k) => st.on[k]).length, off = ORDER.filter((k) => st.had[k] && !st.on[k] !== !st.run[k])
+  return page(`<h1 class="name">My OS</h1><p class="fig" data-count>${on}</p><p class="say" data-say>${on === 1 ? 'change' : 'changes'} on Violet 20</p>
+  <div class="rows" style="margin-top:56px">${ORDER.filter((k) => st.had[k]).map((k) => `<div class="row"><button class="hit" data-go="mine">${words(C[k].name, `<span data-line="${k}">${st.on[k] ? `${C[k].place} · ${C[k].by}` : `Off · ${C[k].was}`}</span>`)}</button>${sw(k, !!st.on[k])}</div>`).join('')}</div>
+  <div class="group"><span>Go back</span></div><div class="rows">${row('Time Machine', '', val('Today, 14:02'), 'data-go="time"')}${row('Violet 20 as it came', '', val('All off'), 'data-go="plain"')}</div>`,
+  (off.length ? key(off.length === 1 ? `Restart ${st.on[off[0]] ? 'with' : 'without'} ${C[off[0]].name}` : `Restart with ${on} ${on === 1 ? 'change' : 'changes'}`, 'data-do="apply"', 'dark') : '') + places('my-os'), off.length ? 135 : 68) }
+S.mine = (st) => page(`<div style="height:96px"></div><div class="stage" data-tide style="margin:0"><span class="hint">Drag it up and down</span><span class="big">62</span><canvas></canvas></div>
+  <h1 class="name" style="padding-top:20px">Tide</h1><p class="say" style="padding-top:2px">On since today · <button data-go="person" style="color:#000">@kaito-n</button></p>
+  <div class="rows" style="margin-top:24px">${row('Version 3', 'Calmer when you let go', '<span class="get">Update</span>')}<div class="row one"><span class="hit">${words('Update by itself')}</span><button class="sw" role="switch" aria-checked="false" aria-label="Update by itself" data-self></button></div>${row('The code', '', val('GitHub'))}${row('Report a problem', '', val('To @kaito-n'))}</div>`, key('Remove Tide', 'data-go="remove"'), 75, back('my-os'))
+S.remove = (st) => over(S.mine(st), sheet('volume', 'Remove Tide?', 'Violet’s own volume comes back after a restart.', key('Remove it', 'data-do="remove"', 'dark') + key('Keep it', 'data-go="mine"'), ''))
+S.plain = (st) => over(S['my-os'](st), sheet('back', 'Back to Violet 20 as it came?', 'All your changes go off. They stay in My OS, and your notes, photos and apps stay too.', key('Turn them all off', 'data-do="plain"', 'dark') + key('Cancel', 'data-go="my-os"'), ''))
+
+const T = [
+  { d: 'Now', s: 'Your phone as it is', look: 'mine', diff: [] },
+  { d: 'Today, 14:02', s: 'Before Tide', look: 'mine', diff: [['Tide goes', 'Violet’s own volume comes back']] },
+  { d: 'Yesterday, 21:40', s: 'Before Round Keys', look: 'violet', diff: [['Tide goes', 'Violet’s own volume comes back'], ['Round Keys goes', 'Violet’s own keyboard comes back']] },
+  { d: 'Friday 19 December, 09:12', s: 'While you had Small Hands', look: 'hands', diff: [['Small Hands comes back', '9 changes by @tovalind'], ['Your 3 changes go', 'Kept in My OS, off']] },
+  { d: 'Thursday 17 December, 18:05', s: 'Before Small Hands', look: 'thumb', diff: [['One Thumb comes back', '6 changes by @jonas-b'], ['Your 3 changes go', 'Kept in My OS, off']] },
+  { d: 'Monday 14 December, 08:30', s: 'Violet 20 as it came', look: 'violet', diff: [['Your 3 changes go', 'Kept in My OS, off']] },
+]
+S.time = (st) => page(`<h1 class="name sub" style="padding-top:51px">Time Machine</h1><div data-time><div class="stack">${T.map((m, i) => `<div data-i="${i}">${mini(m.look, 0, 1)}</div>`).reverse().join('')}</div>
+  <div class="when"><b></b><span></span></div><div class="ruler" tabindex="0" role="slider" aria-label="Moment" aria-valuemin="0" aria-valuemax="5"></div><div class="rows" data-diff style="margin-top:16px"></div></div>`, key('Go back to this', 'data-go="time-ask"', 'dark'), 75, back('my-os'))
+S['time-ask'] = (st) => over(S.time(st), sheet('back', `Go back to ${T[st.t ?? 2].d.replace(/^(Today|Yesterday)/, (w) => w.toLowerCase())}?`, `${T[st.t ?? 2].diff.map((d) => d[0]).join('. ')}. Your notes, photos and apps stay as they are now.`, key('Go back', 'data-do="timeback"', 'dark') + key('Cancel', 'data-go="time"'), ''))
+S.update = (st) => page(`<h1 class="name">Violet 21 is ready.</h1><p class="fig">2<i>/3</i></p><p class="say">of your changes work with it today</p>
+  <div class="rows" style="margin-top:56px">${row('Tide', 'Works with 21', doneTick)}${row('Round Keys', 'Works with 21', doneTick)}${row('Big Clock', 'Off until @tovalind updates it', `<span class="soft">${I('lock', 28)}</span>`)}</div><p class="note">Big Clock comes back by itself when it is ready. Until then you have Violet’s own lock screen.</p>`, key('Update now', 'data-go="my-os"', 'dark') + key('Wait for all 3', 'data-go="my-os"'), 142)
+S['my-os-empty'] = (st) => page(`<h1 class="name">My OS</h1><div style="position:absolute;left:132px;top:300px">${M('osstore', 96)}</div><p class="ask" style="top:560px">This is Violet 20 as it came. What you try shows up here, each with a switch.</p>`, key('See what people made', 'data-go="store"', 'dark') + places('my-os'), 135)
+
+/* pushed */
+S.pushed = (st) => page(`<h1 class="name">Pushed</h1><p class="fig">450</p><p class="say">phones run what you pushed</p>
+  <div class="rows" style="margin-top:56px">${row('Droplets', 'Volume · 412 phones', I('volume', 28), 'data-go="change"')}${row('Button Sleep', 'Power · 38 phones', I('power', 28))}${row('Loupe', 'Text · being checked', ARC.replace('class="i arc"', 'class="i arc" style="width:28px;height:28px"'), 'data-go="push-check"')}</div>`, key(`${I('plus', 18, 1.6)}Push a change`, 'data-go="push-pick"', 'dark') + places('pushed'), 135)
+const DIFF = [['loupe', 'Loupe', 'Text · changed today'], ['space', 'Space Trackpad', 'Keyboard · changed today'], ['raise', 'Raise to Wake', 'Lock screen · yesterday'], ['torch', 'Torch', 'Lock screen · yesterday'], ['pills', 'Live Pills', 'Notifications · yesterday']]
+const pushWord = (st) => { const s = DIFF.filter(([k]) => st.sel[k]); return s.length === 0 ? 'Pick something' : s.length === 1 ? `Push ${s[0][1]}` : `Push ${s.length} as a system` }
+S['push-pick'] = (st) => page(`<h1 class="name">What do you want to push?</h1><p class="say">You changed 5 things in Violet 20.</p><div class="rows" style="margin-top:32px">${DIFF.map(([k, n, d]) => `<button class="row" data-pick="${k}" aria-pressed="${!!st.sel[k]}">${words(n, d)}<span class="pick">${I('check', 16, 1.6)}</span></button>`).join('')}</div>`,
+  key(pushWord(st), Object.values(st.sel).some(Boolean) ? 'data-go="push-say"' : 'aria-disabled="true"', Object.values(st.sel).some(Boolean) ? 'dark' : '') + key('Not now', 'data-go="pushed"'), 142)
+S['push-say'] = (st) => page(`<h1 class="name">Push Loupe</h1><p class="note" style="text-align:center;padding:26px 32px 0">Its code goes to GitHub under your name, for anyone to try and build on.</p>
+  <div class="rows" style="margin-top:32px">${[['Name', 'Loupe', 'Change'], ['What it does', 'Shows the words larger', 'Change'], ['Takes the place of', 'Text selection', ''], ['Code', 'github.com/Leanderlorenzo/loupe', ''], ['Licence', 'MIT', 'Change']].map(([a, b, c]) => `<div class="row">${`<span class="w"><span class="soft">${a}</span><span>${b}</span></span>`}${c ? `<button class="get">${c}</button>` : ''}</div>`).join('')}</div>`, key('Push it', 'data-go="push-check"', 'dark') + key('Not now', 'data-go="pushed"'), 142)
+S['push-check'] = (st) => page(`<h1 class="name">Loupe</h1><p class="fig">3<i>/5</i></p><p class="say">checks passed</p><ul class="ticks">
+  <li>Builds on Violet 20${I('check', 18)}</li><li>Starts and stays up${I('check', 18)}</li><li>Only touches text${I('check', 18)}</li><li>Goes back cleanly${ARC}</li><li class="wait">Same as the code on GitHub</li></ul>`, key('Leave it running', 'data-go="pushed"'), 75)
+S['push-fail'] = (st) => page(`<h1 class="name">Loupe is not in the Store yet.</h1><div class="rows" style="margin-top:56px"><div class="box"><span class="red">The problem</span>After going back, the caret stays hidden in Notes until the next restart.</div><div class="box"><span class="green">What has to be true</span>Take Loupe out, and text selection is exactly Violet’s own again.</div></div><ul class="ticks" style="padding-top:28px">
+  <li>Builds on Violet 20${I('check', 18)}</li><li>Starts and stays up${I('check', 18)}</li><li>Only touches text${I('check', 18)}</li><li><span class="bad">Goes back cleanly</span><span class="bad">${I('x', 18)}</span></li></ul>`, key('<os-ring></os-ring>Hand to agent', 'data-go="push-check"', 'dark') + key('Not now', 'data-go="pushed"'), 142)
+S['pushed-empty'] = (st) => page(`<h1 class="name">Pushed</h1><div style="position:absolute;left:132px;top:300px">${M('push', 96)}</div><p class="ask" style="top:560px">Change something in your Violet, then push it here for everyone.</p>`, key(`${I('plus', 18, 1.6)}Push a change`, 'data-go="push-pick"', 'dark') + places('pushed'), 135)
+
+/* leaders */
+const who = (n, h, p, you) => `<button class="row ${you ? 'is-you' : ''}" data-go="${you ? 'pushed' : 'person'}"><span class="rank">${n}</span><span class="w" style="padding-left:12px"><span>${h}${you ? ' · you' : ''}</span><span class="pts">${p}</span></span><span class="face">${h[1].toUpperCase()}</span></button>`
+S.leaders = (st) => page(`<h1 class="name">Leaderboard</h1><p class="fig">413</p><p class="say">more phones to pass @okonkwo-e</p><div class="rows" style="margin-top:56px">${who(1, '@kaito-n', '1,204 phones')}${who(2, '@okonkwo-e', '862 phones')}${who(3, '@Leanderlorenzo', '450 phones', 1)}${who(4, '@tovalind', '391 phones')}${who(5, '@marisol-v', '203 phones')}${who(6, '@jonas-b', '121 phones')}</div>`, places('leaders'), 68)
+S.person = (st) => page(`<div class="who"><span class="face">K</span><h1>@kaito-n</h1><span class="soft">First of 38</span></div><p class="fig" style="padding-top:40px">1,204</p><p class="say">phones run what they pushed</p>
+  <div class="rows" style="margin-top:56px">${getRow('tide', st)}${getRow('hush', st)}</div>`, key('Back to the leaderboard', 'data-back="leaders"'), 75)
+
+/* ------------------------------------------------------------------ life */
+const base = () => ({ run: { tide: true, keys: true, clock: true }, on: { tide: true, keys: true, clock: true }, had: { tide: true, keys: true, clock: true }, sel: { loupe: true } })
+// The tide: a surface with its own spring, poured over whatever is there; difference turns white to black and ink to white.
+function tide(cv, onLevel, start = .62) {
+  const c = cv.getContext('2d'); let level = start, v = 0, target = start, amp = 5, t = 0, last = 0, raf = 0, seen = true
+  const draw = (now) => {
+    const dt = Math.min(.033, (now - last) / 1000 || .016); last = now; t += dt
+    v += ((target - level) * 90 - v * 11) * dt; level += v * dt; amp += ((still ? 0 : 1.6) + Math.min(16, Math.abs(v) * 26) - amp) * Math.min(1, dt * 5)
+    const W = cv.clientWidth, H = cv.clientHeight, r = 2
+    if (cv.width !== W * r || cv.height !== H * r) { cv.width = W * r; cv.height = H * r }
+    c.setTransform(r, 0, 0, r, 0, 0); c.clearRect(0, 0, W, H); c.fillStyle = '#fff'
+    if (level > .002) { c.beginPath(); c.moveTo(0, H); for (let x = 0; x <= W; x += 4) c.lineTo(x, H * (1 - level) + Math.sin(x / 47 + t * 3.1) * amp + Math.sin(x / 23 - t * 4.3) * amp * .45); c.lineTo(W, H); c.fill() }
+    onLevel?.(Math.max(0, Math.min(100, Math.round(target * 100))))
+    if (cv.isConnected && seen && !still) raf = requestAnimationFrame(draw)
+  }
+  const kick = () => { cancelAnimationFrame(raf); if (still) { level = target; v = 0 } raf = requestAnimationFrame(draw) }
+  new IntersectionObserver((e) => { seen = e[0].isIntersecting; if (seen) kick() }).observe(cv)
+  return { set(x) { target = Math.max(0, Math.min(1, x)); kick() }, get: () => target }
+}
+function wire(root, st, live) {
+  mountMarks(root)
+  root.querySelectorAll('[data-tide]').forEach((box) => {
+    const num = box.querySelector('.big'), w = tide(box.querySelector('canvas'), (n) => (num.textContent = n))
+    let from = null, touched = false
+    if (!still) { const demo = [.78, .4, .62]; let i = 0; const id = setInterval(() => (touched || !box.isConnected ? clearInterval(id) : w.set(demo[i++ % 3])), 2600) }
+    box.addEventListener('pointerdown', (e) => { touched = true; e.stopPropagation(); box.setPointerCapture(e.pointerId); from = [e.clientY, w.get(), box.getBoundingClientRect().height] })
+    box.addEventListener('pointermove', (e) => from && w.set(from[1] + (from[0] - e.clientY) / from[2]))
+    box.addEventListener('pointerup', () => (from = null)); box.addEventListener('pointercancel', () => (from = null))
+  })
+  const typed = root.querySelector('.typed')
+  if (typed) { let s = ''; root.querySelectorAll('[data-k]').forEach((b) => b.addEventListener('click', () => { const k = b.dataset.k; s = k === '←' ? s.slice(0, -1) : /[↑↵1]/.test(k) ? s : s + k; typed.firstChild.data = s ? s.slice(-20) : 'Try it here' })) }
+  root.querySelectorAll('[data-self]').forEach((b) => b.addEventListener('click', () => b.setAttribute('aria-checked', b.getAttribute('aria-checked') !== 'true')))
+  root.querySelectorAll('[data-sw]').forEach((b) => b.addEventListener('click', () => { const k = b.dataset.sw; st.on[k] = !st.on[k]; b.setAttribute('aria-checked', st.on[k]); live(null, 'soft') }))
+  root.querySelectorAll('[data-pick]').forEach((b) => b.addEventListener('click', () => { const k = b.dataset.pick; st.sel[k] = !st.sel[k]; b.setAttribute('aria-pressed', st.sel[k]); live(null, 'soft') }))
+  const tm = root.querySelector('[data-time]')
+  if (tm) {
+    const cards = [...tm.querySelectorAll('[data-i]')], ruler = tm.querySelector('.ruler'), n = T.length - 1, X = (i) => 28 + ((n - i) / n) * 280
+    ruler.innerHTML = Array.from({ length: n * 4 + 1 }, (_, i) => `<u class="${i % 4 ? '' : 'm'}" style="left:${X(i / 4)}px"></u>`).join('') + `<s>${I('back', 20)}</s>`
+    const knob = ruler.querySelector('s'), when = tm.querySelector('.when'), diff = tm.querySelector('[data-diff]'), k = root.querySelector('.foot .key')
+    let pos = st.t ?? 2, to = pos, v = 0, shown = -1, raf = 0, last = 0
+    const show = () => {
+      for (const c of cards) { const d = +c.dataset.i - pos, f = Math.max(0, d), z = 1 / (1 + f * .125), gone = Math.min(0, d); c.style.transform = `translate(-50%, ${-f * 13 - gone * 190}px) scale(${z})`; c.style.opacity = d < -.95 || d > 3.6 ? 0 : 1; c.style.zIndex = 20 - +c.dataset.i }
+      knob.style.left = X(pos) + 'px'
+      const i = Math.round(pos); if (i === shown) return; shown = i; st.t = i; const m = T[i]
+      when.children[0].textContent = m.d; when.children[1].textContent = m.s; ruler.setAttribute('aria-valuenow', i); ruler.setAttribute('aria-valuetext', m.d)
+      diff.innerHTML = m.diff.map(([a, b]) => `<div class="row one" style="min-height:70px">${words(a, b)}</div>`).join('')
+      k.classList.toggle('dark', i > 0); k.setAttribute('aria-disabled', i === 0); i ? k.setAttribute('data-go', 'time-ask') : k.removeAttribute('data-go')
+    }
+    const run = (now) => { const dt = Math.min(.033, (now - last) / 1000 || .016); last = now; v += ((to - pos) * 246 - v * 25) * dt; pos += v * dt; if (still || (Math.abs(to - pos) < .002 && Math.abs(v) < .02)) { pos = to; v = 0; return show() } show(); raf = requestAnimationFrame(run) }
+    const go = (x) => { to = x; cancelAnimationFrame(raf); raf = requestAnimationFrame(run) }
+    let drag = false
+    const at = (e) => { const r = ruler.getBoundingClientRect(); return Math.max(0, Math.min(n, n - (((e.clientX - r.left) / r.width) * 336 - 28) / 280 * n)) }
+    ruler.addEventListener('pointerdown', (e) => { drag = true; e.stopPropagation(); ruler.setPointerCapture(e.pointerId); go(at(e)) })
+    ruler.addEventListener('pointermove', (e) => drag && go(at(e)))
+    for (const x of ['pointerup', 'pointercancel']) ruler.addEventListener(x, () => { if (drag) { drag = false; go(Math.round(to)) } })
+    ruler.addEventListener('keydown', (e) => { const s = { ArrowLeft: 1, ArrowRight: -1 }[e.key]; if (s) { e.preventDefault(); e.stopPropagation(); go(Math.max(0, Math.min(n, Math.round(to) + s))) } })
+    show()
+  }
+}
+const sheetOf = new CSSStyleSheet(); sheetOf.replaceSync(document.getElementById('parts').textContent)
+// one screen, on its own: switches, the ruler, the tide and the keyboard work; keys that lead elsewhere only do in the live phone
+function mountScreen(root, id, st) {
+  root.adoptedStyleSheets = [sheetOf]
+  const host = document.createElement('div'); root.append(host)
+  const draw = () => { const y = host.querySelector('.scroll')?.scrollTop || 0; host.innerHTML = S[id](st); const sc = host.querySelector('.scroll'); if (sc) sc.scrollTop = y; wire(host, st, draw) }
+  draw()
+}
+function mountPhone(root) {
+  root.adoptedStyleSheets = [sheetOf]
+  const st = { ...base(), run: { keys: true, clock: true }, on: { keys: true, clock: true }, had: { keys: true, clock: true } }
+  const css = document.createElement('style')
+  css.textContent = `:host { background: #e9e9ec; } .rig { position: relative; width: 440px; height: 880px; display: grid; place-items: center; } .body { position: relative; padding: 11px; border-radius: 47px; background: #0b0b0b; } .glass { isolation: isolate; position: relative; width: 360px; height: 800px; border-radius: 36px; overflow: hidden; background: #fff; } .glass > .v { position: absolute; inset: 0; will-change: transform; }
+  .side { position: absolute; right: -4px; width: 5px; border-radius: 0 3px 3px 0; background: #0b0b0b; } .side::before { content: ''; position: absolute; inset: -4px -18px -4px -8px; } .side:active { right: -2px; } .over { position: absolute; inset: 0; z-index: 20; pointer-events: none; } .over.water { mix-blend-mode: difference; } .over.water canvas { mix-blend-mode: normal; } .own { position: absolute; right: 12px; top: 230px; width: 44px; height: 180px; border-radius: 19px; background: #e8e8e8; overflow: hidden; opacity: 0; transition: opacity 250ms; } .own i { position: absolute; inset: auto 4px 4px; border-radius: 15px; background: #000; min-height: 36px; transition: height 250ms var(--taste-ease); }
+  .boot { position: absolute; inset: 0; background: #000; color: #fff; display: grid; place-items: center; font: 400 15px/20px var(--taste-sans); }`
+  const rig = document.createElement('div'); rig.className = 'rig'
+  rig.innerHTML = '<div class="body"><button class="side" style="top:206px;height:62px" data-vol=".125" aria-label="Volume up"></button><button class="side" style="top:276px;height:62px" data-vol="-.125" aria-label="Volume down"></button><button class="side" style="top:372px;height:76px" data-power aria-label="Power"></button><div class="glass"><div class="over water"><canvas></canvas></div><div class="over"><div class="own"><i></i></div></div></div></div>'
+  root.append(css, rig)
+  const glass = rig.querySelector('.glass'), overEl = rig.querySelector('.over'), own = rig.querySelector('.own'), wave = tide(overEl.querySelector('canvas'), null, 0)
+  let cur = null, at = 'store', timer = 0, vol = .5, volT = 0
+  const EASE = 'cubic-bezier(.2, .9, .25, 1)'
+  const show = (id, how) => {
+    if (how === 'soft') { const y = cur.querySelector('.scroll')?.scrollTop || 0; cur.innerHTML = S[at](st); const sc = cur.querySelector('.scroll'); if (sc) sc.scrollTop = y; return wire(cur, st, show) }
+    clearInterval(timer)
+    const old = cur, was = at, v = document.createElement('div'); v.className = 'v'; v.innerHTML = S[id](st); at = id; cur = v
+    how === 'back' && old ? glass.insertBefore(v, old) : glass.insertBefore(v, overEl)
+    wire(v, st, show)
+    const pi = (x) => PLACES.findIndex((p) => p[0] === x), a = pi(was), b = pi(id), sheetIn = v.querySelector('.sheet')
+    if (old && !still) {
+      if (how === 'back') old.animate([{ transform: 'none' }, { transform: 'translateX(100%)' }], { duration: 380, easing: EASE }).onfinish = () => old.remove()
+      else if (sheetIn) { sheetIn.animate([{ transform: 'translateY(110%)' }, { transform: 'none' }], { duration: 380, easing: EASE }); v.querySelector('.sys').animate([{ backgroundColor: 'transparent' }, {}], 250); const y = old.querySelector('.scroll')?.scrollTop; if (y) v.querySelector('.scroll').scrollTop = y; old.remove() }
+      else if (old.querySelector('.sheet') || how === 'cut') old.remove()
+      else if (a >= 0 && b >= 0) { const i = v.querySelector('.places i'); i?.animate([{ transform: `translateX(${a * 100}%)` }, { transform: `translateX(${b * 100}%)` }], { duration: 380, easing: 'cubic-bezier(.16,1,.3,1)' }); old.remove() }
+      else { v.animate([{ transform: 'translateX(100%)' }, { transform: 'none' }], { duration: 380, easing: EASE }).onfinish = () => old.remove() }
+    } else old?.remove()
+    if (id === 'getting') { st.p = 0; const step = () => { st.p = Math.min(100, st.p + 4 + Math.round(Math.random() * 5)); show(null, 'soft'); if (st.p >= 100) clearInterval(timer) }; show(null, 'soft'); timer = setInterval(step, 170) }
+  }
+  const boot = (words, then) => { const b = document.createElement('div'); b.className = 'boot'; b.textContent = words; glass.insertBefore(b, overEl); setTimeout(() => { then(); b.animate([{ opacity: 1 }, { opacity: 0 }], 350).onfinish = () => b.remove() }, 1500) }
+  const DO = {
+    getting: () => show('getting'), restart: () => boot('Starting with Tide', () => { st.on.tide = st.had.tide = true; st.run = { ...st.on }; show('trying', 'cut') }),
+    keep: () => show('my-os'), goback: () => boot('Going back', () => { const k = newest(st); delete st.on[k]; if (k === 'tide') delete st.had.tide; st.run = { ...st.on }; st.asked = C[k].name; show('went-back', 'cut') }),
+    apply: () => boot('Starting your system', () => { st.run = { ...st.on }; show('my-os', 'cut') }),
+    remove: () => boot('Starting without Tide', () => { delete st.on.tide; delete st.had.tide; st.run = { ...st.on }; show(Object.keys(st.had).length ? 'my-os' : 'my-os-empty', 'cut') }),
+    plain: () => boot('Starting Violet 20', () => { st.on = {}; st.run = {}; show('my-os', 'cut') }), timeback: () => boot('Going back', () => { st.on = st.t === 1 ? { keys: true, clock: true } : st.t === 2 ? { clock: true } : {}; st.run = { ...st.on }; show('my-os', 'cut') }),
+  }
+  glass.addEventListener('click', (e) => { const b = e.target.closest('[data-go],[data-do],[data-back]'); if (!b || b.getAttribute('aria-disabled') === 'true') return; const d = b.dataset; if (d.do) DO[d.do]?.(); else if (d.back) show(d.back, 'back'); else if (d.go !== at) show(d.go === 'my-os' && !Object.keys(st.had).length ? 'my-os-empty' : d.go) })
+  rig.addEventListener('click', (e) => { const b = e.target.closest('[data-vol],[data-power]'); if (!b) return; if ('power' in b.dataset) { if (at === 'power') return show(st.under); if (at !== 'getting') { st.under = at; show('power') } return }; vol = Math.max(0, Math.min(1, vol + +b.dataset.vol)); clearTimeout(volT); if (st.on.tide) { own.style.opacity = 0; wave.set(vol) } else { own.style.opacity = 1; own.firstChild.style.height = Math.max(20, vol * 95) + '%' } volT = setTimeout(() => { wave.set(0); own.style.opacity = 0 }, 1450) })
+  show('store')
+}
+
+/* ------------------------------------------------------------------ the canvas: one line per way through */
+const LINES = [
+  ['Store', [['store', 'the first page'], ['parts', 'by part, laid out as the phone is'], ['place', 'all keyboards, side by side'], ['change', 'a single change, running on its page'], ['change-keys', 'a keyboard you can type on first'], ['system', 'a whole system'], ['search-none', 'nothing found, so build it']]],
+  ['Try', [['ask', 'the system asks'], ['ask-system', 'a whole system asks'], ['getting', 'being put in'], ['trying', 'on Home, keep or go back'], ['power', 'the way out when Home is broken'], ['went-back', 'it went back by itself']]],
+  ['My OS', [['my-os', 'every change has a switch'], ['my-os@off', 'one switched off'], ['mine', 'a change you have'], ['remove', 'remove it'], ['time', 'Time Machine'], ['time-ask', 'go back to a moment'], ['update', 'a new Violet arrives'], ['my-os-empty', 'before the first change']]],
+  ['Pushed', [['pushed', 'what you pushed'], ['push-pick', 'pick one'], ['push-pick@three', 'pick three and it is a system'], ['push-say', 'say what it is'], ['push-check', 'being checked'], ['push-fail', 'a check failed'], ['pushed-empty', 'before the first push']]],
+  ['Leaders', [['leaders', 'the leaderboard'], ['person', 'a person']]],
+]
+const add = (id, name, w, h, x, y, mount) => { const t = document.createElement('template'); t.id = id; Object.assign(t.dataset, { name, w, h, x, y }); document.body.append(t); taste.setup(id, mount) }
+add('live', 'Live phone · tap through it, press its volume and power keys', 440, 880, -560, 0, mountPhone)
+LINES.forEach(([line, list], r) => list.forEach(([k, n], c) => {
+  const [id, v] = k.split('@'), st = base(); if (line === 'Store' || line === 'Leaders') delete st.on.tide; if (v === 'off') st.on.clock = false; if (v === 'three') st.sel = { loupe: true, space: true, raise: true }
+  add(k.replace('@', '-'), `${line} · ${n}`, 360, 800, c * 408, r * 900, (root) => mountScreen(root, id, st))
+}))
+</script>
+</body>
+</html>
