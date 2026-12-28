@@ -128,10 +128,72 @@ fn completed(response: &Value, partial: String) -> Result<Reply> {
     }
     Ok(Reply::Text(text))
 }
+// A completed event may contain only a summary. Keep the completed items
+// from the stream until the terminal event authorizes using them.
+#[derive(Default)]
+struct StreamOutput(Vec<(Option<u64>, Value)>);
+impl StreamOutput {
+    fn push(&mut self, index: Option<u64>, item: Value) -> Result<()> {
+        let same_identity = |old: &Value| {
+            ["call_id", "id"].iter().any(|key| {
+                item[*key]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|s| old[*key].as_str() == Some(s))
+            })
+        };
+        if let Some((old_index, old)) = self
+            .0
+            .iter_mut()
+            .find(|(i, old)| index.is_some() && *i == index || same_identity(old))
+        {
+            if old["type"] != item["type"] {
+                return Err("Conflicting response items from OpenAI.");
+            }
+            if item["type"] == "function_call" {
+                let arguments = |v: &Value| {
+                    v["arguments"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                };
+                if old["call_id"] != item["call_id"]
+                    || old["name"] != item["name"]
+                    || old["namespace"] != item["namespace"]
+                    || arguments(old) != arguments(&item)
+                {
+                    return Err("Conflicting tool calls from OpenAI.");
+                }
+            }
+            *old_index = old_index.or(index);
+            *old = item;
+        } else {
+            self.0.push((index, item));
+        }
+        Ok(())
+    }
+    fn finish(mut self, response: &Value, partial: String) -> Result<Reply> {
+        if response["status"] != "completed" {
+            return Err(INTERRUPTED);
+        }
+        if let Some(items) = response["output"].as_array() {
+            for (index, item) in items.iter().enumerate() {
+                self.push(Some(index as u64), item.clone())?;
+            }
+        } else if !response["output"].is_null() {
+            return Err(INTERRUPTED);
+        }
+        self.0.sort_by_key(|(index, _)| index.unwrap_or(u64::MAX));
+        let mut final_response = response.clone();
+        final_response["output"] = Value::Array(self.0.into_iter().map(|(_, item)| item).collect());
+        completed(&final_response, partial)
+    }
+}
+
 fn stream(r: impl Read, mut delta: impl FnMut(&str)) -> Result<Reply> {
     let mut lines = BufReader::new(r.take(8 * 1024 * 1024)).lines();
     let mut data = String::new();
     let mut partial = String::new();
+    let mut output = StreamOutput::default();
     loop {
         let line = lines.next().ok_or(INTERRUPTED)?.map_err(|_| INTERRUPTED)?;
         if let Some(value) = line.strip_prefix("data:") {
@@ -154,7 +216,14 @@ fn stream(r: impl Read, mut delta: impl FnMut(&str)) -> Result<Reply> {
                     partial.push_str(s);
                     delta(s);
                 }
-                Some("response.completed") => return completed(&ev["response"], partial),
+                Some("response.output_item.done") => {
+                    let item = ev
+                        .get("item")
+                        .filter(|v| v.is_object())
+                        .ok_or(INTERRUPTED)?;
+                    output.push(ev["output_index"].as_u64(), item.clone())?;
+                }
+                Some("response.completed") => return output.finish(&ev["response"], partial),
                 Some("response.failed" | "response.incomplete" | "error") => {
                     return Err(INTERRUPTED)
                 }
@@ -259,5 +328,87 @@ mod tests {
         assert_eq!(model(&json!({"models":[{"slug":"no","visibility":"hidden"},{"slug":"ok","visibility":"list"}]})).unwrap(),"ok");
         let bad = json!({"status":"completed","output":[{"type":"function_call","name":"shell"}]});
         assert!(completed(&bad, String::new()).is_err());
+    }
+    fn events(items: &[Value], terminal: Option<Value>) -> String {
+        let mut s = items
+            .iter()
+            .map(|item| {
+                format!(
+                    "data: {}\n\n",
+                    json!({
+                        "type":"response.output_item.done", "output_index":0, "item":item
+                    })
+                )
+            })
+            .collect::<String>();
+        if let Some(response) = terminal {
+            s.push_str(&format!(
+                "data: {}\n\n",
+                json!({"type":"response.completed","response":response})
+            ));
+        }
+        s
+    }
+    fn read_call() -> Value {
+        json!({"type":"function_call","namespace":"violet","name":"python_api","call_id":"r1","arguments":"{}"})
+    }
+    #[test]
+    fn streamed_items_survive_an_empty_terminal_output() {
+        let item = json!({"type":"function_call","namespace":"violet","name":"open_app","call_id":"o1","arguments":"{\"app\":\"Calculator\"}"});
+        let s = events(&[item], Some(json!({"status":"completed","output":[]})));
+        assert!(matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Open(name)) if name=="Calculator"));
+        let s = events(&[read_call()], Some(json!({"status":"completed"})));
+        assert!(
+            matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Read{results,..}) if results.len()==1 && results[0]["call_id"]=="r1")
+        );
+    }
+    #[test]
+    fn duplicate_items_produce_one_tool_result() {
+        let i = read_call();
+        let s = events(
+            &[i.clone(), i.clone()],
+            Some(json!({"status":"completed","output":[i]})),
+        );
+        assert!(
+            matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Read{output,results}) if output.len()==1 && results.len()==1)
+        );
+    }
+    #[test]
+    fn conflicting_duplicates_and_unfinished_streams_do_not_dispatch() {
+        let i = read_call();
+        let mut changed = i.clone();
+        changed["arguments"] = json!("{\"different\":true}");
+        let s = events(
+            &[i.clone(), changed],
+            Some(json!({"status":"completed","output":[]})),
+        );
+        assert!(stream(s.as_bytes(), |_| {}).is_err());
+        for terminal in [
+            None,
+            Some(json!({"status":"incomplete","output":[]})),
+            Some(json!({"status":"failed","output":[]})),
+        ] {
+            let s = events(&[i.clone()], terminal);
+            assert!(stream(s.as_bytes(), |_| {}).is_err());
+        }
+        let s = format!(
+            "{}data: {{\"type\":\"response.failed\"}}\n\n",
+            events(&[i], None)
+        );
+        assert!(stream(s.as_bytes(), |_| {}).is_err());
+    }
+    #[test]
+    fn read_then_prepare_keeps_source_identity_and_approval() {
+        let s = events(
+            &[read_call()],
+            Some(json!({"status":"completed","output":[]})),
+        );
+        let Reply::Read { results, .. } = stream(s.as_bytes(), |_| {}).unwrap() else {
+            panic!("expected read")
+        };
+        assert_eq!(results[0]["call_id"], "r1");
+        let p = json!({"type":"function_call","namespace":"violet","name":"prepare_python_app","call_id":"p1","arguments":json!({"name":"qaorbit","title":"Counter","source":"#!/bin/python3\nimport violet\n","capabilities":[]}).to_string()});
+        let s = events(&[p], Some(json!({"status":"completed","output":[]})));
+        assert!(matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Project(p)) if p.name=="qaorbit"));
     }
 }
