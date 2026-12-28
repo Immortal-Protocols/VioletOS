@@ -2,6 +2,7 @@
 //! internet), the clock's city, the applications Violet Agent built, the
 //! passcode, power off, and About. Everything but Wi-Fi, Bluetooth and Updates
 //! is a page of the Faceplate menu (faceplate.rs).
+mod battery;
 mod bluetooth;
 mod fingerprint;
 mod memory;
@@ -34,28 +35,35 @@ fn new_code() -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
-/// The page another app asked Settings to open at ("ui.settings", an in-RAM
-/// setting; Home sets "wifi", "updates", or "updates-start"), taken once.
-/// Returns `(section, auto_start_update)`.
-fn requested_section() -> Option<(Section, bool)> {
+/// Consume a recognized, in-memory Settings shortcut once.
+fn requested_section(menu: &mut faceplate::Menu) -> Option<(Section, bool)> {
     let asked = violet::sys("get ui.settings");
+    let res = requested_page(&asked, menu)?;
+    let _ = violet::sys("set ui.settings -");
+    Some(res)
+}
+
+/// Returns `(section, auto_start_update)`.
+fn requested_page(asked: &str, menu: &mut faceplate::Menu) -> Option<(Section, bool)> {
     let res = match asked.trim() {
         "wifi" => (Section::Wifi, false),
         "fingerprint" => (Section::Fingerprint, false),
         "updates" => (Section::Updates, false),
         "updates-start" => (Section::Updates, true),
+        "battery" => { menu.open_shortcut(faceplate::Page::Battery); (Section::Menu, false) }
         _ => return None,
     };
-    let _ = violet::sys("set ui.settings -");
     Some(res)
 }
 
-fn status() -> Status {
+fn status(mut history: battery::History) -> Status {
     let sh = violet::fields(&violet::sys("shield"));
     let bt = violet::fields(&violet::sys("bluetooth"));
     let st = violet::fields(&violet::sys("status"));
     let pw = violet::fields(&violet::sys("power"));
-    let percent = |v: Option<&String>| v.and_then(|v| v.parse().ok()).filter(|b| (0..=100).contains(b));
+    let battery = battery::level(&st, &pw);
+    let visible = st.get("focused").is_some_and(|s| s == "1") && !pw.get("screen").is_some_and(|s| s == "0");
+    history.record(Instant::now(), if visible { battery } else { -1 });
     // what the shield does is asked only while it is on: the page shows it then alone
     let on = sh.get("on").is_some_and(|v| v == "1");
     let screen = violet::fields(&violet::sys("screen-access status"));
@@ -79,7 +87,9 @@ fn status() -> Status {
         relay_failure: 0,
         relay_on: false,
         code: String::new(),
-        battery: percent(st.get("battery")).or_else(|| percent(pw.get("battery"))).unwrap_or(-1),
+        battery,
+        readings: battery::Readings::parse(&st, &pw),
+        history,
         charge: pw.get("charge").cloned().unwrap_or_default(),
         volume: st.get("volume").and_then(|v| v.parse().ok()).unwrap_or(-1),
         brightness: violet::sys("brightness").trim().parse::<u8>().ok().filter(|&b| b <= 100).unwrap_or(100),
@@ -171,7 +181,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        self.status = status();
+        self.status = status(std::mem::take(&mut self.status.history));
         if self.status.screen_save_failed {
             self.menu.tell("Screen access stayed off", "The permission could not be saved");
         }
@@ -667,8 +677,7 @@ fn touch_event(app: &mut App, p: Pages, fonts: &Fonts, c: &mut Canvas, (kind, ex
         let tapped = p.edge.caught && !p.edge.moved;
         *p.edge = EdgeDrag::default();
         // a page caught on its way and let go where it was caught was tapped, not drawn: it goes
-        // on arriving, and the tap is the page's, where the finger is on it (CI's QEMU taps the
-        // back key while Wi-Fi still slides in; on the phone a key is tapped as the page comes)
+        // on arriving, and the tap is the page's, where the finger is on it
         if tapped {
             *p.slide = Some(Slide::arrive(at, 0.0, now));
             let x = ex - at.round() as i32;
@@ -757,7 +766,7 @@ fn main() {
     let mut app = App {
         menu: faceplate::Menu::new(),
         section: Section::Menu,
-        status: status(),
+        status: status(Default::default()),
         wifi: wifi::App::new(),
         bt: bluetooth::App::new(),
         updates: updates::App::new(),
@@ -773,7 +782,7 @@ fn main() {
         app.keep_relay();
     }
     app.refresh();
-    if let Some((section, auto_start)) = requested_section() {
+    if let Some((section, auto_start)) = requested_section(&mut app.menu) {
         app.go(section);
         if auto_start && section == Section::Updates {
             app.updates.start();
@@ -856,6 +865,10 @@ fn main() {
                     dirty = !s.x.moving();
                     others = true;
                     if dirty {
+                        // The scan can finish before the Back key reaches its final position.
+                        if s.on_top && app.section == Section::Wifi {
+                            println!("settings: Wi-Fi shown");
+                        }
                         slide = None;
                     }
                 }
@@ -948,6 +961,7 @@ fn main() {
         while let Some(e) = next {
             if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
                 behind = true;
+                app.status.history.set_behind(behind);
                 app.menu.cancel_emoji_touch();
                 if app.section == Section::Fingerprint {
                     app.fp.set_behind(true, app.status.passcode);
@@ -956,8 +970,9 @@ fn main() {
                 dirty |= violet::frame::refresh_appearance(&e);
             } else if e.focus_gained() {
                 behind = false;
+                app.status.history.set_behind(behind);
                 violet::frame::refresh_appearance(&e);
-                let requested = requested_section();
+                let requested = requested_section(&mut app.menu);
                 if std::mem::take(&mut app.screen_access_asked) && requested.is_none() {
                     app.refresh();
                 } else if let Some((section, auto_start)) = requested {
@@ -1127,6 +1142,25 @@ mod swipe_back {
     }
 
     #[test]
+    fn battery_swipes_back_to_settings_in_both_forms() {
+        use violet::faceplate::look;
+        let _held = look::hold_worn();
+        for form in ["faceplate", "studio"] {
+            look::wear(look::settings_from(&[("form", form)]));
+            let fonts = Fonts::faceplate();
+            let mut app = app();
+            app.menu.open("battery");
+            assert!(app.can_go_back());
+            let mut lp = Lp::new(&app);
+            let got = the_phones_swipe(&mut app, &mut lp, &fonts, 24);
+            assert!(got[2..].iter().all(|t| *t == Touched::Shown), "{got:?}");
+            assert_eq!(lp.touch(&mut app, &fonts, TOUCH_UP, 300, 800, 320), Touched::LetGo);
+            assert!(!app.menu.deep());
+        }
+        look::wear(look::Settings::default());
+    }
+
+    #[test]
     fn a_page_of_the_menu_is_drawn_back_the_same_way() {
         let fonts = Fonts::faceplate();
         let mut app = app();
@@ -1157,7 +1191,7 @@ mod swipe_back {
         }
     }
 
-    /// CI's QEMU test taps Wi-Fi's back key while the page still slides in: the finger lands on
+    /// A tap on Wi-Fi's back key while the page still slides in: the finger lands on
     /// the page's strip, is not moved, and the tap is the page's: back to the menu, and the page
     /// that was arriving turns back.
     #[test]

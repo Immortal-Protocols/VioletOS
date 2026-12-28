@@ -14,7 +14,11 @@ const PAGES: &[Page] = &[
     Page { title: "Wi-Fi", aliases: &["wireless", "network", "settings wifi"], command: "set ui.settings wifi" },
     Page { title: "Fingerprint", aliases: &["biometrics", "settings fingerprint"], command: "set ui.settings fingerprint" },
     Page { title: "Updates", aliases: &["software update", "system update", "settings updates"], command: "set ui.settings updates" },
+    Page { title: "Battery", aliases: &["charge", "charging", "settings battery"], command: "set ui.settings battery" },
 ];
+
+#[cfg(test)]
+pub const PAGE_COUNT: usize = PAGES.len();
 
 // These hit indices occupy the low end of the fixed (non-tile) range.
 fn page(id: usize) -> Option<&'static Page> {
@@ -174,6 +178,8 @@ mod tests {
             ("wi‑fi", vec!["set ui.settings wifi", "open /apps/settings"]),
             ("fngprt", vec!["set ui.settings fingerprint", "open /apps/settings"]),
             ("software update", vec!["set ui.settings updates", "open /apps/settings"]),
+            ("battery", vec!["set ui.settings battery", "open /apps/settings"]),
+            ("charging", vec!["set ui.settings battery", "open /apps/settings"]),
         ] {
             let id = rank(&apps, &names, q, 8)[0];
             let target = Target::resolve(&apps, id).unwrap();

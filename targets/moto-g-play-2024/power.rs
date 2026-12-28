@@ -432,7 +432,9 @@ pub fn battery_percent() -> i32 {
     gauge::sample().map_or(-1, |r| i32::from(r.soc))
 }
 pub fn read() -> Message {
-    gauge::sample().map_or_else(|| Message::error(OFFLINE), |r| Message::result(r.soc.into()).with_arg(r.mv.into()))
+    gauge::sample().map_or_else(|| Message::error(OFFLINE), |r| {
+        Message::result(r.soc.into()).with_arg(r.mv.into()).with_battery_current(r.ma)
+    })
 }
 pub fn radio_rails(_: bool) -> Message {
     Message::error(OFFLINE)

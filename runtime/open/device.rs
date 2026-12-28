@@ -4988,9 +4988,10 @@ impl Runtime {
     #[inline(never)]
     fn sys_status(&mut self, i: usize) -> String {
         let power = request(GET, POWER, 0);
+        let (percent, millivolts) = super::powerctl::battery(&power);
         let volume = request(GET, VOLUME, 0);
         let mut s = String::new();
-        push_kv_i(&mut s, "battery=", if power.op == OK { i64::from(power.value as i32) } else { -1 });
+        push_kv_i(&mut s, "battery=", percent.map(i64::from).unwrap_or(-1));
         push_kv_i(&mut s, " volume=", if volume.op == OK { i64::from(volume.value as i32) } else { -1 });
         push_kv_list(&mut s, &[
             (" headphones=", (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u64),
@@ -5001,6 +5002,14 @@ impl Runtime {
         ]);
         if cfg!(band_over_app) {
             s.push_str(" band=over");
+        }
+        // Only the authenticated Settings image while visible may see the
+        // detailed readings. No synthetic values when the board lacks a gauge.
+        if let Some(mv) = millivolts.filter(|_| super::sysui::battery_detail_allowed(&self.caller(i))) {
+            push_kv_u(&mut s, " battery_mv=", u64::from(mv));
+            if let Some(ma) = power.battery_current() {
+                push_kv_i(&mut s, " battery_ma=", i64::from(ma));
+            }
         }
         #[cfg(fogona_usb_status)]
         push_kv_u(&mut s, " usb_phase=", u64::from(unsafe { (0x09b10000 as *const u32).read_volatile() }));

@@ -1850,7 +1850,8 @@ mod tests {
             assert_eq!(home.hit_with(&state, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2), Some(id));
             home.query = "settings".into();
             let results = home.results(&state.apps);
-            assert_eq!(results.len(), 4);
+            let count = (crate::search::PAGE_COUNT + 1).min(if fp::studio::on() { S_ROWS } else { 8 });
+            assert_eq!(results.len(), count);
             for (row, id) in results.into_iter().enumerate() {
                 let rect = home.result_at(row);
                 assert_eq!(home.hit_with(&state, (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2), Some(id));
@@ -1858,7 +1859,7 @@ mod tests {
             let mut cv = Canvas::new(violet::W, violet::H);
             let all = cv.bounds();
             home.draw(&mut cv, &violet::Fonts::faceplate(), &state, all);
-            for row in 0..4 {
+            for row in 0..count {
                 let r = home.result_at(row).inset(fp::px(12.0));
                 let bg = cv.get(r.x0, r.y0);
                 assert!((r.y0..r.y1).any(|y| (r.x0..r.x1).any(|x| cv.get(x, y) != bg)), "{form} row {row} blank");

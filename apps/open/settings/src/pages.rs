@@ -187,6 +187,8 @@ pub struct Status {
     pub relay_on: bool,
     pub code: String,
     pub battery: i32,
+    pub readings: super::battery::Readings,
+    pub history: super::battery::History,
     /// Charger state from `power` ("charging", "full", "too-hot", ...; empty or "none" without one).
     pub charge: String,
     pub volume: i32,
