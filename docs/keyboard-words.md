@@ -10,9 +10,30 @@ Over the keys stand up to three words. The keyboard completes the word one is wr
 - **Delete right after** a correction brings back what was typed, and it stays: that correction is not made again. A tap on the word in quotes says the same.
 - Letters are never late for it. A key is drawn first; what the word may be is worked out a moment (28 ms) after that picture. Whoever types on sees the row change with the next letter. The words change letter by letter ([said.rs](../apps/lib/violet/src/keyboard/said.rs)): those that are the same from the beginning on stay and glide along as the word gets longer or shorter; new ones come from the left to the right, 30 ms apart, each in 0.2 s from three quarters of its size; those that are no more get pale in 0.15 s, the last one first, and another word begins once the old one is nearly gone. Whoever types on finds every letter where it is. All of it stands within half a second, and at rest it is a line like every other, to the pixel. With less movement it is there at once. (As the iPhone does it, measured picture by picture.)
 - With the caret in the middle of a word it keeps still.
-- **Liquid words** (`fp.words` = `liquid`, from the OS Store; off as the phone comes): the tray's upper edge sinks round the word a space would write, in the tone of the keys ([liquid.rs](../apps/lib/violet/src/keyboard/liquid.rs)). It comes for a
+- **Liquid words** (`fp.words` = `liquid`, from the OS Store; off as the phone comes): the tray's upper edge sinks round the word a space would write, and what comes down there is the page: it has the colour of what is right over the keyboard, white on white, black on black
+  ([liquid.rs](../apps/lib/violet/src/keyboard/liquid.rs)). That is the tone most of a band 2 to 20 pixels over the tray has, so text that scrolls by there does not change it; of a picture it is the average. As the page changes it follows in 0.2 s. One sees
+  where it ends by the tray round it and by nothing else (on a page as grey as the tray it is 18 of 255 apart from that). Its word is in the tray's ink, or in black or white where that would be less than 4.5 to 1; a letter half on it has both. It comes for a
   correction that stays for 1.6 times as long as a letter takes whoever types (0.16 to 0.32 s), or that is still right with the next letter, and goes 0.12 s after there is none. A finger on another word calls it there at once. At the space, or a
   tap, it goes back into the edge, the word goes up with it, and the next words begin when that is gone. At rest nothing is drawn.
+
+## Languages
+
+The setting `fp.lang` says what is written ([tongue.rs](../apps/lib/violet/src/keyboard/tongue.rs)), `fp.langs` which languages can be chosen (as the phone comes: English and German). The globe under the keys chooses, Settings switches on and off.
+
+| | Keys | Words |
+| --- | --- | --- |
+| English and Deutsch (as the phone comes) | as they always were | both at once |
+| English | the same | only English ones |
+| Deutsch | z and y in their German places, and keys for ü, ö and ä | only German ones |
+| Français, Español, Italiano, Português, Nederlands, Svenska, Dansk, Norsk | as they are there | none: what is typed stays as it is |
+
+A letter that is held for 0.42 s offers its marked ones, the language's own first ([offers.rs](../apps/lib/violet/src/keyboard/offers.rs)): the finger goes along them and lifts on one. Signs do so too ($ has €). A code, a password or an address has only a to z, and nothing is offered. There is no Polish, Czech or Turkish: the phone's font is cut to the letters of Western Europe.
+
+## The two signs under the keys
+
+Both open the same card ([menu.rs](../apps/lib/violet/src/faceplate/menu.rs), what stands in it: [choose.rs](../apps/lib/violet/src/keyboard/choose.rs)). A finger rests on the sign, slides to a row and lets go there; or it taps the sign, and then a row. The globe has the languages, the emoji and the way to Settings' page "Languages"; the keyboard sign has the keyboards on this phone and the way to "Keyboard".
+
+`fp.boards` says which keyboards were got ([boards.rs](../apps/lib/violet/src/keyboard/boards.rs)): the OS Store writes one down when it puts it on, and strikes it out when it takes it off or the change is taken back. One that rests has "Use" and "Remove" on its page in the store. A new keyboard is a `Board` in [keyboard.rs](../apps/lib/violet/src/keyboard.rs), a value of `keyboard` in [look.rs](../apps/lib/violet/src/faceplate/look.rs), a line in `boards::KEYS`, and an entry with its picture in [ships.rs](../apps/open/osstore/src/ships.rs); tests ask for all four.
 
 ## Where it does what
 
