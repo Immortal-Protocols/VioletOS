@@ -29,8 +29,14 @@ const NOTICE_TTL: Duration = Duration::from_secs(3);
 // Only the bundled catalog supplies mission descriptions, prompts and points.
 // Keep this resource in main.rs for the Mac's ModSource resource rewrite.
 fn bundled_missions() -> Vec<model::Mission> {
-    github::parse_issues_json(include_bytes!("../../../../docs/missions.json"))
-        .unwrap_or_default()
+    let mut missions = github::parse_issues_json(include_bytes!("../../../../docs/missions.json"))
+        .unwrap_or_default();
+    for mission in &mut missions {
+        if mission.closed {
+            mission.points = None;
+        }
+    }
+    missions
 }
 
 /// Studio is the form: Missions is drawn by studio.rs.

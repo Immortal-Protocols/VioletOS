@@ -500,10 +500,12 @@ fn parse_index(bytes: &[u8], version: &str) -> Result<Vec<Mission>, String> {
             return Err("Invalid mission number or duplicate".into());
         }
     }
-    if version == "1.0.0" && states.is_empty() {
-        return Err("Empty legacy missions index".into());
+    let missions = apply_states(crate::bundled_missions(), &states);
+    // Only a complete Pages listing can remove the last bundled card.
+    if version == "1.0.0" && missions.is_empty() {
+        return Err("No known missions in legacy index".into());
     }
-    Ok(apply_states(crate::bundled_missions(), &states))
+    Ok(missions)
 }
 
 // ---------------------------------------------------------------- Leaderboard & Contributors parsing
@@ -1140,6 +1142,22 @@ mod tests {
         assert_eq!(result.len(), crate::bundled_missions().len());
         assert!(result.iter().filter(|m| m.closed).all(|m| m.points.is_none()));
         assert!(fetch_missions(false, |_| Err("offline".into())).is_err());
+    }
+
+    #[test]
+    fn offline_start_keeps_local_cards_without_reviving_closed_rewards() {
+        let catalog = crate::bundled_missions();
+        assert!(catalog.iter().any(|m| m.closed));
+        assert!(catalog.iter().filter(|m| m.closed).all(|m| m.points.is_none()));
+        assert!(catalog.iter().any(|m| !m.closed && m.points.is_some()));
+
+        let unrelated = INDEX.replace("2.0.0", "1.0.0").replace("178", "1000").replace("179", "1001");
+        assert!(fetch_missions(false, |url| {
+            if url == MISSIONS_INDEX_URL {
+                return Err("offline".into());
+            }
+            Ok(unrelated.as_bytes().to_vec())
+        }).is_err());
     }
 
     #[test]
