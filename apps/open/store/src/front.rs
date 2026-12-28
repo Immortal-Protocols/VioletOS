@@ -1,17 +1,15 @@
 //! The App Store in Studio, the OS Store's sibling (the owner's canvas: companion/mac/taste/os-store, version 11, "App Store" and
 //! "My apps"; the same parts: violet::shop). The first page: whole phones two in a row, a category for each page, side by side
-//! under a finger (strip.rs); over them stands one row, the search and the four words (head.rs). Behind the phone key: what is installed,
+//! under a finger (strip.rs); at the foot stands one bar, the search and the four words (bar.rs). Behind the phone key: what is installed,
 //! what its owner made, and the leaderboard. An application has one page, whoever made it (own.rs), and its versions one of their own.
 //! This file is what stands on the pages and what a touch does; how they are drawn and move is show.rs. What a key does in the end is the Store's own (main.rs `Store`): fetching a release, installing, updating,
 //! taking off, asking the Agent.
 use crate::board::Person;
 use crate::catalogue::Entry;
 use crate::github::InstallStage;
-use crate::head::{self, Head, Part};
 use crate::looks::{self, About, Got, Looks};
 use crate::made::{self, Clock, Copy, Kept, Why};
 use crate::shelf::{self, App, KINDS};
-use crate::strip::Strip;
 use crate::{board, pic, Store};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -22,34 +20,56 @@ use violet::{
     keyboard::{self, Key, Keyboard},
     shop::{
         arrival::{Arrival, Goal},
+        bar::{self, Bar, Part, Words},
+        find::{Find, SAYS_NONE},
         page::{self, Card},
         parts::{self as p, Says, SOFT, TW, TX, W, X},
         pics::{self, Picture},
         product::From,
+        sift::Sift,
         stars::{self, Stars},
+        strip::Strip,
         turn::Origin,
         versions::Opens,
     },
-    select::{self, Did, Field},
+    select::{Did, Field},
     top::{self, Say},
 };
 
 /// What is said of one application, and what one made oneself.
 #[path = "own.rs"]
 pub mod own;
+/// An app by its link.
+#[path = "link.rs"]
+pub mod link;
 
 /// How much of the glass a first page has: all of it, since nothing stands at its foot any more.
 const VIEW: f32 = 800.0;
 /// Where a page's first phones or words begin, under its name.
 const TOP: f32 = 104.0;
-/// How far under its last row a page goes on.
+/// How far under its last row a page goes on; and a first page, so that it comes to stand clear of the bar at the foot.
 const REST: f32 = 40.0;
+const OVER_BAR: f32 = VIEW - bar::TOP + bar::CLEAR;
+/// What lies behind the phone key, as the bar says it; and how wide the kinds are in it (a test holds them to the typeface).
+const SIDES: [&str; 2] = ["My apps", "Leaderboard"];
+const KINDS_W: [f32; 4] = [48.7, 38.5, 42.8, 38.9];
+/// All that stands at the head of the first pages ends here, its name and its round keys: so far down nothing of it is to be seen. What follows begins under it.
+pub const LOW: f32 = st::HEAD_END;
+const FIRST: f32 = st::BELOW;
+/// So far under the bar's upper edge nothing of a page is seen.
+pub const HIDES: f32 = 16.0;
+/// So many pictures are asked for before anybody sees them, those on the page among them.
+const AHEAD: usize = 26;
+/// What was found begins where the name and the round keys stand, which give way to it: so one row of it with its names is free over the bar on the keyboard.
+const FOUND: f32 = st::HEAD_TOP;
 /// How far under the upper edge of its line the one large figure of a page begins (a test holds it to the typeface).
 const OVER_FIGURE: f32 = 8.0;
 /// A row of one line (as a slider's box).
 pub const LINE_H: f32 = st::LINE_H;
 /// The key that has Violet make one.
 const MAKE: &str = "Make a new app";
+/// A finger pushes the page to the side only where it goes so much further across than up or down: a thumb goes up in a bow, and the page went to the side with it instead of up.
+const ACROSS: f32 = 1.6;
 /// A pull that begins so near to the screen's side is not this page's: Back at the left, Violet at the right.
 const SIDE: f32 = 24.0;
 
@@ -91,9 +111,10 @@ pub enum Hit {
     /// Its address on GitHub, to be pasted somewhere else.
     Link(u16),
     Make,
-    /// An application by its address on GitHub: the page for it, the address that was copied, and get it.
+    /// An app by its link on GitHub (link.rs): the field for it, the one that was copied, nothing in it again, and get it.
     Address,
     Paste,
+    Empty,
     Go,
     Retry,
 }
@@ -109,7 +130,6 @@ pub enum Scr {
     Versions(u16),
     Full,
     Add,
-    Address,
     Person(u16),
 }
 
@@ -125,10 +145,19 @@ pub enum Own {
     Signed { sign: String, name: String, end: f32 },
     /// The word at the end of such a row.
     Pill(&'static str),
+    /// The same as the one thing to do here: black, as every such key.
+    Black(&'static str),
+    /// The field for a link, and how much room what stands at its end takes; and the sign that empties it.
+    Write { end: f32 },
+    Empties,
+    /// What comes out from under that field: so far down in it the field ends, and nothing of it is seen over that.
+    Under(f32, Box<Own>),
+    /// The app a link leads to, how much of it is there, and what is missing in a link.
+    Found(link::Found),
+    Share(f32),
+    Says(&'static str),
     /// A row that closes: so much of it has gone into the page.
     Gone(f32),
-    /// A phone that is coming up goes so far into the page.
-    Pale(f32),
 }
 pub type El = page::El<Hit, Own>;
 pub type Trail = page::Trail<Hit>;
@@ -141,26 +170,6 @@ pub struct Over {
     pub by: Option<Hit>,
 }
 
-/// The search: open or not, what is typed, and what was found with `said`, the last thing that was typed. `left` is what stood in
-/// the field when it was closed: it is to be seen until the field has gone.
-pub struct Find {
-    pub open: bool,
-    pub typed: String,
-    left: String,
-    said: String,
-    pub found: Vec<String>,
-    /// Nothing was found since it was opened.
-    fresh: bool,
-    pub list: Scroller,
-    pub keyboard: Keyboard,
-    /// The keyboard was asked up.
-    pub up: bool,
-    /// What was found has its place again with the keyboard that goes.
-    pub room: keyboard::Rides,
-    /// The caret of what is typed, and what is taken of it.
-    pub field: Field,
-}
-
 /// What a finger that is down took hold of.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum Hold {
@@ -170,10 +179,10 @@ enum Hold {
     List,
     /// The page, to the side.
     Side,
-    /// The white shape at the head: this far from its middle.
+    /// The white shape in the bar: this far from its middle.
     Tile(f32),
-    /// The search at the head, or a word there.
-    Head(Part),
+    /// The bar: the search, or a word there.
+    Bar(Part),
 }
 
 #[derive(Default)]
@@ -214,8 +223,11 @@ pub struct Front<'a> {
     pub behind: bool,
     pub find: Find,
     pub stack: Vec<Over>,
-    /// When each of what the search found began to come up; None for what stood there before.
-    pub rose: Vec<Option<Instant>>,
+    /// What was found stands there, or did in the last picture; and what goes for it, and comes (violet's shop/sift.rs).
+    finds: bool,
+    pub sift: Sift<Hit, Own>,
+    /// The words in the bar: the kinds, and the two behind the phone key.
+    words: [Words; 2],
     pub stars: Stars,
     /// What the Agent's counter said last, and when it was asked.
     news: (Option<u64>, Instant),
@@ -226,8 +238,8 @@ pub struct Front<'a> {
     pub press: Touch<Hit>,
     pub quiet: bool,
     down: Option<Down>,
-    looks: Looks,
-    looked: Option<(Scr, i32)>,
+    pub(super) looks: Looks,
+    looked: Option<(Scr, i32, String)>,
     pub pics: HashMap<String, Picture>,
     /// Those of which no picture was found: their sign stands for them.
     pub none: HashSet<String>,
@@ -236,6 +248,11 @@ pub struct Front<'a> {
     pub link: String,
     pub link_keys: Keyboard,
     pub link_field: Field,
+    /// One writes there: its keyboard is up, or comes. And how much room there is under the field (points), or how far that is on its way.
+    pub links: bool,
+    pub link_room: Motion,
+    /// What stood there when it was emptied: what that led to goes back behind the field.
+    link_left: String,
     pub faces: pic::Faces,
     /// Whose faces these are.
     faced: Vec<String>,
@@ -263,12 +280,10 @@ pub struct Front<'a> {
     bringing: Option<(String, String)>,
     /// Which row of that page is open.
     pub opens: Opens,
-    /// The address that was copied somewhere else, when the page for a new one was opened.
+    /// The link that was copied somewhere else, when the page for a new one was opened, or the store was seen again.
     pub pasted: Option<String>,
-    /// When the store came up: its signs draw themselves then, once. And when something was typed last: the caret stands until it
-    /// has been a while.
+    /// When the store came up: its signs draw themselves then, once.
     pub since: Instant,
-    pub caret: Instant,
     pub still: bool,
     /// Counts up with everything that changes on a page, and the moment the last frame was drawn for.
     pub version: u32,
@@ -301,11 +316,6 @@ const WRONG: Duration = Duration::from_millis(2600);
 /// Installing is said when it takes longer than this; mostly it does not.
 const LANDS: Duration = Duration::from_millis(700);
 
-/// What was found comes up on a spring that does not swing, one phone a little after the other; all are there after RISES.
-const RISE: f32 = 0.28;
-const LATER: f32 = 0.02;
-pub const RISE_FROM: f32 = 18.0;
-const RISES: Duration = Duration::from_millis(380);
 /// By then every sign has drawn itself.
 pub const SIGNS: Duration = Duration::from_millis(1100);
 /// "Copied" stands there so long.
@@ -328,11 +338,13 @@ impl<'a> Front<'a> {
             names: RefCell::default(),
             shop: Strip::new(KINDS.len(), VIEW),
             order: Default::default(),
-            phone: Strip::new(head::SIDES.len(), VIEW),
+            phone: Strip::new(SIDES.len(), VIEW),
             behind: false,
-            find: Find { open: false, room: keyboard::Rides::default(), typed: String::new(), left: String::new(), said: String::new(), fresh: true, found: Vec::new(), list: Scroller::new(VIEW, 0.0), keyboard: Keyboard::with_action("search").without_emoji().leading(), up: false, field: Default::default() },
+            find: Find::new(VIEW),
             stack: Vec::new(),
-            rose: Vec::new(),
+            finds: false,
+            sift: Sift::default(),
+            words: [Words::of(&std::array::from_fn::<_, { KINDS.len() }, _>(|n| (KINDS[n].0, KINDS_W[n])), bar::FROM), Words::halves(SIDES)],
             stars: Stars::load(&looks::kept("stars").unwrap_or_default()),
             news: (None, Instant::now()),
             pressed: None,
@@ -346,8 +358,11 @@ impl<'a> Front<'a> {
             none: HashSet::new(),
             about: HashMap::new(),
             link: String::new(),
-            link_keys: Keyboard::with_action("done").without_emoji().leading(),
+            link_keys: Keyboard::with_action("done").without_emoji().without_words().leading().travels(keyboard::FOOT_WAY),
             link_field: Field::new(120),
+            links: false,
+            link_room: Motion::at(0.0),
+            link_left: String::new(),
             faces: pic::Faces::new(std::iter::empty::<&str>()),
             faced: Vec::new(),
             people: looks::kept("board").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| board::parse(&t)).unwrap_or_else(board::first),
@@ -369,7 +384,6 @@ impl<'a> Front<'a> {
             opens: Opens::default(),
             pasted: None,
             since: Instant::now(),
-            caret: Instant::now(),
             still: false,
             version: 0,
             now: violet::frame::time(),
@@ -436,13 +450,17 @@ impl<'a> Front<'a> {
 
     /// Which of the apps here one made oneself, and their signs, said to the phone (`fp.mine.ID`, one each: a value of the shared settings has 64 letters at
     /// most). My Violet lists them, and of an app that came before the phone kept a diary, or was taken from the store again, only the
-    /// store knows it. What GitHub says of those that are there goes with it (`fp.mine.ID.out`, `.by`): My Violet has no network. And which version
+    /// store knows it. Which of them are on GitHub (`fp.mine.ID.open`), and what that says of those that are there, goes with it (`.out`, `.by`): My Violet has no network. And which version
     /// the phone has (`.is`). (Of so many of them, the newest first: all the shared settings together have 16 KB.)
-    fn tells_whose(&mut self) {
+    pub fn whose(&self) -> Vec<(String, String)> {
         const FIGURES: usize = 12;
         let mut mine: Vec<(String, String)> = Vec::new();
         for a in shelf::made(&self.apps, &self.me).into_iter().filter(|a| a.here && a.removable) {
             mine.push((a.id.clone(), self.sign(a)));
+            // (it is open to everybody already: Home does not offer that for it, home/src/hold.rs)
+            if !a.own && !a.repo.is_empty() {
+                mine.push((format!("{}.open", a.id), "yes".into()));
+            }
             let room = mine.iter().filter(|m| m.0.ends_with(".out")).count() < FIGURES;
             let figures = self.kept.get(&a.repo).filter(|_| room && !a.own && !a.repo.is_empty());
             if let Some([out, by]) = figures.and_then(|f| f.told(self.stars.count(&a.repo, a.stars), a.forks)) {
@@ -452,6 +470,10 @@ impl<'a> Front<'a> {
                 mine.push((format!("{}.is", a.id), is));
             }
         }
+        mine
+    }
+    fn tells_whose(&mut self) {
+        let mine = self.whose();
         self.tells_known();
         if self.told_mine.as_ref() == Some(&mine) {
             return;
@@ -500,7 +522,20 @@ impl<'a> Front<'a> {
                 order.extend(more);
             }
         }
-        self.look_for();
+        // (what is found among them is another as well, and nobody typed: it stands there)
+        if self.finding() && self.seek() {
+            self.sift.stands();
+        }
+    }
+    /// What fits what is typed. True: that is something else than before.
+    fn seek(&mut self) -> bool {
+        self.find.said = self.find.typed.trim().to_string();
+        let mut found: Vec<String> = shelf::search(&self.apps, &self.find.said).into_iter().map(|a| a.key.clone()).collect();
+        if found.is_empty() && self.find.said.chars().count() < SAYS_NONE {
+            // (nobody is told after a letter that there is nothing: what stood there stays)
+            found.clone_from(&self.order[self.shop.goal()]);
+        }
+        self.find.finds(found)
     }
 
     /// All of them anew (tests lay out a store of their own).
@@ -510,35 +545,23 @@ impl<'a> Front<'a> {
         self.stock();
     }
 
-    /// What the search finds with what is typed. What stands where it stood stays as it is; what is new there comes up.
-    fn look_for(&mut self) {
-        if self.find.typed.trim().is_empty() {
+    /// What the search finds with what is typed, or that there is none any more: what is on the page and fits goes to its new place, the rest goes, and what else fits comes.
+    fn look_for(&mut self, f: &Typography) {
+        let (is, stood) = (self.finding(), self.finds);
+        let kind = Scr::Kind(self.shop.goal() as u8);
+        let of = |finds: bool| if finds { Scr::Found } else { kind };
+        let (was, off) = (self.page(f, of(stood)), self.down_of(of(stood)));
+        let new = is && self.seek() || is != stood;
+        self.finds = is;
+        if !new {
             return;
         }
-        self.find.said = self.find.typed.trim().to_string();
-        let found: Vec<String> = shelf::search(&self.apps, &self.find.said).into_iter().map(|a| a.key.clone()).collect();
-        let fresh = std::mem::take(&mut self.find.fresh);
-        if fresh || found != self.find.found {
-            let (now, was) = (self.time(), std::mem::take(&mut self.rose));
-            if !self.still {
-                let stood = |n: usize, key: &String| !fresh && self.find.found.get(n) == Some(key);
-                self.rose = found.iter().enumerate().map(|(n, key)| if stood(n, key) { was.get(n).copied().flatten() } else { Some(now) }).collect();
-            }
-            self.find.found = found;
-            self.find.list.set(0.0);
-            self.changed();
+        self.changed();
+        if self.still || self.behind || !self.stack.is_empty() {
+            return self.sift.stands();
         }
-    }
-
-    /// How much of the `n`th phone that was found has come: 0 to 1, without passing it.
-    pub fn come(&self, n: usize) -> f32 {
-        let Some(at) = self.rose.get(n).copied().flatten() else { return 1.0 };
-        let t = self.now.saturating_duration_since(at).as_secs_f32() - LATER * n.min(4) as f32;
-        let w = std::f32::consts::TAU / RISE;
-        if t <= 0.0 { 0.0 } else { 1.0 - (1.0 + w * t) * (-w * t).exp() }
-    }
-    pub fn coming(&self) -> bool {
-        self.rose.iter().flatten().any(|at| self.now.saturating_duration_since(*at) < RISES)
+        let (page, foot, now) = (self.page(f, of(is)), self.bar_top() + HIDES, self.time());
+        self.sift.turns(was, off, &page, self.down_of(of(is)), foot, now);
     }
 
     // ------------------------------------------------------------ who is who
@@ -634,7 +657,6 @@ impl<'a> Front<'a> {
             Scr::Versions(n) => self.past(f, n),
             Scr::Full => Page { full: true, ..Page::new(800.0, false) },
             Scr::Add => self.adding(f),
-            Scr::Address => self.address(f),
             Scr::Person(n) => self.person(n),
         }
     }
@@ -654,8 +676,8 @@ impl<'a> Front<'a> {
     }
 
     fn kind(&self, f: &Typography, kind: usize) -> Page {
-        let mut page = Page { stands: head::LOW, ..Page::new(VIEW, false) };
-        page.height = head::FIRST;
+        let mut page = Page::new(VIEW, false);
+        page.height = FIRST;
         let apps: Vec<&App> = self.order[kind].iter().filter_map(|k| self.apps.iter().find(|a| a.key == *k)).collect();
         self.phones(&mut page, &apps);
         if apps.is_empty() {
@@ -668,43 +690,29 @@ impl<'a> Front<'a> {
                 page.violet(24.0, "Make one", Hit::Make);
             }
         }
-        page.height += REST;
+        page.height += OVER_BAR;
         page
     }
 
     /// What was found, under the field: the same phones.
     fn found(&self, f: &Typography) -> Page {
         let view = if self.find.up { keyboard::TOP as f32 / violet::faceplate::SCALE } else { VIEW };
-        let mut page = Page { stands: head::LOW, ..Page::new(view, false) };
-        page.height = head::FOUND;
+        let mut page = Page::new(view, false);
+        page.height = FOUND;
         let apps: Vec<&App> = self.find.found.iter().filter_map(|k| self.apps.iter().find(|a| a.key == *k)).collect();
         self.phones(&mut page, &apps);
         if apps.is_empty() {
             page.height = 220.0;
             page.middle(f, 0.0, &format!("No results for “{}”", self.find.said));
             page.violet(24.0, "Make it with Violet", Hit::Make);
-        } else if self.coming() {
-            // (nothing moves but what can be seen)
-            let mut pale = Vec::new();
-            for (n, put) in page.put.iter_mut().filter(|q| matches!(q.el, El::Phone { .. })).take(4).enumerate() {
-                let there = self.come(n);
-                if there > 0.999 {
-                    continue;
-                }
-                put.y += RISE_FROM * (1.0 - there);
-                pale.push(([put.x - 10.0, put.y - 6.0, put.w + 20.0, put.h + 8.0], 1.0 - there));
-            }
-            for ([x, y, w, h], share) in pale {
-                page.at(x, y, w, h, El::Own(Own::Pale(share)), None);
-            }
         }
-        page.height += REST;
+        page.height += OVER_BAR;
         page
     }
 
     /// The name over a group of rows.
     fn label(page: &mut Page, text: &str) {
-        let first = page.height <= head::FIRST;
+        let first = page.height <= FIRST;
         page.add(if first { st::UNDER } else { st::APART }, 20.0, El::Sub(text.into()), None);
         page.height += st::UNDER;
     }
@@ -714,13 +722,17 @@ impl<'a> Front<'a> {
     }
     /// The word at the end of the row that was added last.
     fn pill(page: &mut Page, h: f32, word: &'static str, hit: Hit) {
-        page.at(TX + TW - 116.0, page.height - h, 116.0, h, El::Own(Own::Pill(word)), Some(hit));
+        Self::key_in(page, h, Own::Pill(word), hit);
+    }
+    /// A key at the end of the row that was put on the page last.
+    fn key_in(page: &mut Page, h: f32, key: Own, hit: Hit) {
+        page.at(TX + TW - 116.0, page.height - h, 116.0, h, El::Own(key), Some(hit));
     }
 
     fn my(&self, f: &Typography) -> Page {
         // (which of the two pages this is the head says)
-        let mut page = Page { stands: head::LOW, ..Page::new(VIEW, false) };
-        page.height = head::FIRST - 12.0;
+        let mut page = Page::new(VIEW, false);
+        page.height = FIRST - 12.0;
         Self::label(&mut page, "Installed");
         let from = page.height;
         // (each with the room under it: so what goes takes all of its own along, wherever it stood)
@@ -747,7 +759,7 @@ impl<'a> Front<'a> {
             Self::row(&mut page, true, LINE_H, El::Line { name: "No apps yet".into(), value: "Get one".into(), leads: false }, Some(Hit::Shop));
         }
         self.made_by_me(&mut page, f);
-        page.height += REST;
+        page.height += OVER_BAR;
         page
     }
     /// What the list of what is installed holds: first what is on its way.
@@ -768,7 +780,7 @@ impl<'a> Front<'a> {
         page.height = y + step * (1.0 - gone);
     }
     fn board(&self) -> Page {
-        let mut page = Page { stands: head::LOW, ..Page::new(VIEW, false) };
+        let mut page = Page::new(VIEW, false);
         let at = self.people.iter().position(|p| p.name.eq_ignore_ascii_case(&self.me));
         let points = |i: usize| self.people.get(i).map_or(0, |p| p.points);
         let (figure, say) = match at {
@@ -777,14 +789,14 @@ impl<'a> Front<'a> {
             None => (points(0), self.people.first().map_or("Loading".into(), |p| format!("@{} leads", p.name))),
         };
         // (what one sees of the figure begins where the phones of the first page do: its line has so much over it)
-        let top = head::FIRST - OVER_FIGURE;
+        let top = FIRST - OVER_FIGURE;
         page.at(X, top, W, 64.0, El::Big(count(figure as u64), " pt"), None);
         page.at(X, top + 68.0, W, 20.0, El::Centre(say, SOFT), None);
         page.height = top + st::FIGURE_H + st::APART;
         for (i, who) in self.people.iter().enumerate() {
             Self::row(&mut page, i == 0, 86.0, El::Own(Own::Board(i, Some(i) == at)), Some(Hit::Person(self.who(&who.name))));
         }
-        page.height += REST;
+        page.height += OVER_BAR;
         page
     }
 
@@ -834,15 +846,6 @@ impl<'a> Front<'a> {
             false => key(Says::icon("Install", "get"), Hit::Do),
         }
     }
-    /// The key of the page for an address.
-    fn goal_of_address(&self) -> Goal {
-        match self.comes(crate::SHEET_KEY).or_else(|| self.wrong(crate::SHEET_KEY)) {
-            Some(goal) => goal,
-            None if self.store.sheet_no_release.is_some() => Goal::Key(Says::violet("Build it with Violet")),
-            None => Goal::Key(Says::icon("Install", "get")),
-        }
-    }
-
     /// How much of something that is on its way to the phone is there. Nobody knows how long the phone takes then to put it into its place. It is an update if it takes the place of an older one;
     /// one that is asked for among the versions of an application is installed, wherever it stands among them.
     pub fn comes(&self, key: &str) -> Option<Goal> {
@@ -872,7 +875,6 @@ impl<'a> Front<'a> {
     fn key_on(&self, scr: Scr) -> Option<(String, Goal)> {
         match scr {
             Scr::App(n) => self.app(n).map(|a| (a.key.clone(), self.goal(a).0)),
-            Scr::Address => Some((crate::SHEET_KEY.to_string(), self.goal_of_address())),
             _ => None,
         }
     }
@@ -885,9 +887,14 @@ impl<'a> Front<'a> {
             self.arrivals.entry(key).and_modify(|a| a.again(&goal)).or_insert_with(|| Arrival::new(&goal));
         }
     }
-    /// Something is on its way to the phone, and My apps is in front, where a light runs through the row of each.
+    /// Something is on its way to the phone, and My apps is in front, where a light runs through the row of each; or the page on which its link is.
     fn rows_go(&self) -> bool {
-        !self.still && self.scr() == Scr::My && self.store.downloading.keys().any(|k| k != crate::SHEET_KEY)
+        let link = |k: &String| k == crate::SHEET_KEY;
+        !self.still && match self.scr() {
+            Scr::My => self.store.downloading.keys().any(|k| !link(k)),
+            Scr::Add => self.store.downloading.keys().any(link),
+            _ => false,
+        }
     }
     /// The first application of the category that stands in front, when nothing else does.
     pub fn first_in_sight(&self) -> Option<u16> {
@@ -918,53 +925,6 @@ impl<'a> Front<'a> {
     /// Whether it does, or is about to.
     pub fn flows(&self) -> bool {
         self.rows_go() || self.key_in_front().is_some_and(|(key, _)| self.arrivals.get(&key).is_some_and(Arrival::moving))
-    }
-
-    // ------------------------------------------------------------ into the store
-
-    fn adding(&self, f: &Typography) -> Page {
-        let mut page = Page::new(800.0, true);
-        page.at(X, p::NAME_Y, W, 22.0, El::Title("Add an app".into()), None);
-        page.height = TOP;
-        // (one row first: what one made may be a long list)
-        Self::label(&mut page, "From GitHub");
-        let there = self.pasted.is_some();
-        Self::row(&mut page, true, LINE_H, El::Line { name: "Link".into(), value: if there { "" } else { "github.com" }.into(), leads: false }, Some(Hit::Address));
-        if there {
-            Self::pill(&mut page, LINE_H, "Paste", Hit::Paste);
-        }
-        let own: Vec<&App> = shelf::made(&self.apps, &self.me).into_iter().filter(|a| a.own).collect();
-        if !own.is_empty() {
-            Self::label(&mut page, "On this phone");
-            // (each by the sign it has on Home and in My apps. The owner, 26 December: "on 'On this phone' I want the icons of the apps, not the screens
-            // of the phone"; 575 of the canvas)
-            let end = p::pill_width(f, "Add") + 8.0;
-            for (i, app) in own.iter().enumerate() {
-                let n = self.no(app);
-                Self::row(&mut page, i == 0, LINE_H, El::Own(Own::Signed { sign: self.marked(app), name: app.name.clone(), end }), Some(Hit::App(n)));
-                Self::pill(&mut page, LINE_H, "Add", Hit::Add(n));
-            }
-        }
-        // (the key for a new one stands at the foot of the glass, however long the list is: what scrolls goes behind it. The owner, 26 December:
-        // "should be sticky to the bottom and also be black and more present"; 488 of the canvas)
-        page.foot = Some((El::Key { says: Says::violet(MAKE), look: p::Look::DARK }, Some(Hit::Make)));
-        page.height += 800.0 - page::FOOT_KEY + 28.0;
-        page
-    }
-
-    fn address(&self, f: &Typography) -> Page {
-        let mut page = Page::new(800.0 - keyboard::HEIGHT, true);
-        page.head("From GitHub", "");
-        let lines = select::wrap(f, p::body(), &self.link, 304.0);
-        page.add(0.0, page::field_height(lines.len()), El::Box("github.com/", lines, true), None);
-        if !self.store.message.is_empty() {
-            page.text(f, 14.0, &self.store.message);
-        }
-        page.height = page.view - st::KEY_H - 12.0;
-        let goal = self.goal_of_address();
-        page.arrival(0.0, self.arrival(crate::SHEET_KEY, &goal), Hit::Go, matches!(goal, Goal::Key(_)));
-        page.height = page.view;
-        page
     }
 
     // ------------------------------------------------------------ the question
@@ -1004,12 +964,26 @@ impl<'a> Front<'a> {
     // ------------------------------------------------------------ touch
 
     /// What stands at the head as it is to be drawn, over a page that is `off` down; `glass` and `cross` are how far those are pressed.
-    pub fn head(&self, open: f32, behind: f32) -> Head<'_> {
-        Head { open, behind, kind: self.shop.at().clamp(0.0, 3.0), side: self.phone.at().clamp(0.0, 1.0), typed: if self.find.open { &self.find.typed } else { &self.find.left }, glass: self.press.of(&Hit::Glass), cross: self.press.of(&Hit::Cross) }
+    pub fn bar(&self, open: f32, behind: f32) -> Bar<'_> {
+        Bar {
+            y: self.bar_top(),
+            open,
+            behind,
+            sides: Some(&self.words[1]),
+            kind: self.shop.at().clamp(0.0, 3.0),
+            side: self.phone.at().clamp(0.0, 1.0),
+            typed: self.find.shows(),
+            glass: self.press.of(if self.behind { &Hit::Back } else { &Hit::Glass }),
+            cross: self.press.of(&Hit::Cross),
+            ..Bar::new(&self.words[0])
+        }
+    }
+    pub fn bar_top(&self) -> f32 {
+        bar::top(&self.find.keyboard, self.find.open)
     }
     /// What of it is at (x, y), as it is or will be.
-    fn at_head(&self, x: f32, y: f32) -> Option<Part> {
-        Head::at(x, y, self.find.open, self.behind)
+    fn at_bar(&self, x: f32, y: f32) -> Option<Part> {
+        self.bar(0.0, 0.0).at([x, y], self.find.open, self.behind)
     }
 
     /// Whether what is at (x, y) takes a finger sideways itself: the head with its white tile and its field, the leaderboard, which is pushed
@@ -1022,38 +996,42 @@ impl<'a> Front<'a> {
             return true;
         }
         match self.stack.last() {
-            None => self.behind && self.phone.goal() > 0 || self.at_head(x, y).is_some(),
-            Some(o) => o.scr == Scr::Address && self.page(f, o.scr).put.iter().any(|q| matches!(q.el, El::Box(..)) && (q.y..q.y + q.h).contains(&y)),
+            None => self.behind && self.phone.goal() > 0 || self.at_bar(x, y).is_some(),
+            Some(_) => self.typing() && self.page(f, Scr::Add).put.iter().any(|q| matches!(q.el, El::Own(Own::Write { .. })) && (q.y..q.y + q.h).contains(&(y + self.list_ref().shown()))),
         }
     }
 
     pub fn hit(&self, f: &Typography, x: f32, y: f32) -> Option<(Hit, bool)> {
-        let scr = self.scr();
-        if self.stack.is_empty() {
-            let near = |left: f32| (x - left - 22.0).hypot(y - p::DISC_Y - 22.0) < 28.0;
+        let (scr, off) = (self.scr(), self.list_ref().shown());
+        // (what was found has no head)
+        if self.stack.is_empty() && scr != Scr::Found {
+            // (they are the page's: one pushes that from them as well)
+            let near = |left: f32| (x - left - 22.0).hypot(y + off - p::DISC_Y - 22.0) < 28.0;
             if near(X) {
-                return Some((if self.behind { Hit::Back } else { Hit::Phone }, false));
+                return Some((if self.behind { Hit::Back } else { Hit::Phone }, true));
             }
             if near(304.0) && !self.behind {
-                return Some((Hit::Plus, false));
+                return Some((Hit::Plus, true));
             }
         }
-        self.page(f, scr).hit(x, y, self.list_ref().shown(), Hit::Back)
+        self.page(f, scr).hit(x, y, off, Hit::Back)
     }
     /// Where on the screen the key is that `hit` presses. None: it is a row, or a phone.
     pub fn key_of(&self, f: &Typography, hit: Hit) -> Option<[f32; 4]> {
-        let disc = |x: f32| Some([x, p::DISC_Y, 44.0, 44.0]);
+        let up = self.list_ref().shown();
+        let disc = |x: f32| Some([x, p::DISC_Y - up, 44.0, 44.0]);
+        let part = |part: Part| Some(self.bar(0.0, 0.0).place(part));
         match hit {
             Hit::Back | Hit::Phone if self.stack.is_empty() => return disc(X),
             Hit::Plus if self.stack.is_empty() => return disc(304.0),
-            Hit::Glass => return Some(Head::place(Part::Glass)),
-            Hit::Cross => return Some(Head::place(Part::Cross)),
+            Hit::Glass => return part(Part::Glass),
+            Hit::Cross => return part(Part::Cross),
             _ => {}
         }
         let (page, off) = (self.page(f, self.scr()), self.list_ref().shown());
         page.key_of(f, hit, off, Hit::Back).or_else(|| {
-            page.put.iter().rev().find_map(|q| match &q.el {
-                El::Own(Own::Pill(word)) if q.hit == Some(hit) => {
+            page.put.iter().rev().find_map(|q| match word_of(&q.el) {
+                Some(word) if q.hit == Some(hit) => {
                     let w = p::pill_width(f, word);
                     Some([q.x + q.w - p::end_of(q.h) - w, q.y - off + p::end_of(q.h), w, 40.0])
                 }
@@ -1086,7 +1064,7 @@ impl<'a> Front<'a> {
     /// Whether the keyboard is up for what is typed on this page.
     pub fn typing(&self) -> bool {
         match self.stack.last() {
-            Some(o) => o.scr == Scr::Address,
+            Some(o) => o.scr == Scr::Add && self.links,
             None => self.find.open && self.find.up && !self.behind,
         }
     }
@@ -1097,7 +1075,7 @@ impl<'a> Front<'a> {
     /// The field one writes in, what stands in it, and its keyboard.
     pub fn written(&self) -> Option<(&Field, &str, &Keyboard)> {
         match self.stack.last() {
-            Some(o) => (o.scr == Scr::Address).then_some((&self.link_field, self.link.as_str(), &self.link_keys)),
+            Some(_) => self.typing().then_some((&self.link_field, self.link.as_str(), &self.link_keys)),
             None => (self.find.open && !self.behind).then_some((&self.find.field, self.find.typed.as_str(), &self.find.keyboard)),
         }
     }
@@ -1119,12 +1097,9 @@ impl<'a> Front<'a> {
                 self.cancel_touch();
                 self.quiet = !matches!(did, Did::Caret(_) | Did::Put { .. });
                 match did {
-                    Did::Caret(_) if self.stack.is_empty() => self.asks_keys(true),
-                    Did::Put { .. } if self.stack.is_empty() => self.look_for(),
-                    Did::Put { .. } => {
-                        self.store.sheet_no_release = None;
-                        self.store.message.clear();
-                    }
+                    Did::Caret(_) if self.stack.is_empty() => self.find.keys(true),
+                    Did::Put { .. } if self.stack.is_empty() => self.look_for(f),
+                    Did::Put { .. } => self.link_forgets(),
                     _ => {}
                 }
                 self.fit(f);
@@ -1139,15 +1114,10 @@ impl<'a> Front<'a> {
                 let mut d = Down { at: (x, y), ..Down::default() };
                 d.trail.start(t_us, x, y);
                 if self.stack.is_empty() {
-                    if let Some(part) = self.at_head(x, y) {
+                    if let Some(part) = self.at_bar(x, y) {
                         // (a finger on the white shape holds it; anywhere else among the words it chooses the one it leaves)
-                        let on_it = matches!(part, Part::Kind(_) | Part::Side(_)).then(|| self.head(0.0, if self.behind { 1.0 } else { 0.0 }).on_shape(x)).flatten();
-                        d.hold = on_it.map_or(Hold::Head(part), Hold::Tile);
-                        // (one that goes up or down takes the page along from there, too. What still goes on by itself is left to itself)
-                        d.in_list = !self.find.open && !self.list_ref().moving();
-                        if d.in_list {
-                            self.list().down(y, t_us, now);
-                        }
+                        let on_it = matches!(part, Part::Kind(_) | Part::Side(_)).then(|| self.bar(0.0, if self.behind { 1.0 } else { 0.0 }).on_shape(x)).flatten();
+                        d.hold = on_it.map_or(Hold::Bar(part), Hold::Tile);
                         d.key = match part {
                             Part::Glass => self.press(f, Hit::Glass),
                             Part::Cross => self.press(f, Hit::Cross),
@@ -1163,9 +1133,13 @@ impl<'a> Front<'a> {
                 d.in_list = y < view && !matches!(hit, Some((_, false)));
                 d.may_push = d.in_list && self.stack.is_empty() && !self.find.open && (SIDE..360.0 - SIDE).contains(&x);
                 let caught = d.in_list && self.list().down(y, t_us, now);
+                // (whoever stops a page that runs means that page, and not the one beside it)
+                d.may_push &= !caught;
                 if let Some((hit, _)) = hit.filter(|_| !caught) {
                     d.key = self.press(f, hit);
                 }
+                // (a thumb may roll on a round key, as on one of any other page)
+                d.may_push &= !matches!(hit, Some((Hit::Phone | Hit::Plus | Hit::Back, _)));
                 self.quiet = !caught;
                 self.down = Some(d);
                 None
@@ -1179,22 +1153,19 @@ impl<'a> Front<'a> {
                 // (a key goes a little way with the finger, so only up and down is a list pulled from under it)
                 let far = if d.key.is_some() && !d.may_push { dy.abs() > gesture::SLOP && !side } else { dx.hypot(dy) > gesture::SLOP };
                 match d.hold {
-                    Hold::Tile(_) | Hold::Head(_) if d.in_list && !d.moved && dy.abs() > gesture::SLOP && !side => {
-                        (d.hold, d.key) = (Hold::List, None);
-                        self.lets_go();
-                        self.list().moved(y, t_us);
-                    }
                     Hold::Tile(from) => {
-                        d.moved |= dx.abs() >= 6.0;
+                        if !d.moved && dx.abs() >= 6.0 {
+                            d.moved = true;
+                        }
                         if d.moved {
-                            let to = Head::held_at(x, from, self.behind);
+                            let to = self.bar(0.0, 0.0).held_at(x, from, self.behind);
                             self.strip().hold(to);
                         }
                     }
-                    Hold::Head(_) => self.stays_on(&d, x, y),
+                    Hold::Bar(_) => self.stays_on(&d, x, y),
                     Hold::Side => self.strip().pull(dx),
                     // (there is nothing at the left of My apps: that way the page is swiped back, show.rs)
-                    Hold::Open if d.may_push && far && side && !(self.behind && self.phone.goal() == 0 && dx > 0.0) => {
+                    Hold::Open if d.may_push && far && dx.abs() > dy.abs() * ACROSS && !(self.behind && self.phone.goal() == 0 && dx > 0.0) => {
                         // (one to one from here on, what it took to know that taken out)
                         d.hold = Hold::Side;
                         d.at.0 += dx.signum() * gesture::SLOP;
@@ -1212,8 +1183,11 @@ impl<'a> Front<'a> {
                         self.lets_go();
                         // (what was found is looked at: the keyboard makes room)
                         if self.stack.is_empty() && self.find.open && self.find.up {
-                            self.asks_keys(false);
+                            self.find.keys(false);
                             self.fit(f);
+                        }
+                        if self.typing() {
+                            self.writes_link(false);
                         }
                         self.list().moved(y, t_us);
                     }
@@ -1243,21 +1217,18 @@ impl<'a> Front<'a> {
                         return None;
                     }
                     Hold::Tile(_) if d.moved => {
-                        self.list().cancel(now);
                         let to = self.strip().at().round().max(0.0) as usize;
                         self.turn_to(f, to);
                         return None;
                     }
                     // (touched where it is open already: back to its top)
                     Hold::Tile(_) => {
-                        self.list().cancel(now);
                         return (self.list_ref().offset() > 0.0).then_some(Ask::Glide(0.0));
                     }
-                    Hold::Head(part) => {
-                        if d.in_list {
-                            self.list().cancel(now);
-                        }
-                        self.at_the_head(f, part, pressed.is_some(), x, y);
+                    // (behind the phone key the way back stands in the place of the glass)
+                    Hold::Bar(Part::Glass) if self.behind => return self.act(f, pressed.map(|_| Hit::Back)?),
+                    Hold::Bar(part) => {
+                        self.at_the_bar(f, part, pressed.is_some(), x, y);
                         return None;
                     }
                     _ => {}
@@ -1267,8 +1238,11 @@ impl<'a> Front<'a> {
                 }
                 // (a tap beside the phones: the keyboard goes)
                 if pressed.is_none() && d.in_list && d.hold == Hold::Open && self.stack.is_empty() && self.find.up && !self.list_ref().moving() {
-                    self.asks_keys(false);
+                    self.find.keys(false);
                     self.fit(f);
+                }
+                if pressed.is_none() && d.hold == Hold::Open && self.typing() && self.scr() == Scr::Add {
+                    self.writes_link(false);
                 }
                 // (what leads to Violet becomes her page: faceplate/leads.rs)
                 if let Some((_, at)) = d.key {
@@ -1324,14 +1298,14 @@ impl<'a> Front<'a> {
         }
     }
 
-    /// A finger lifted from the head where it came down; `on`: it is still on the key there.
-    fn at_the_head(&mut self, f: &Typography, part: Part, on: bool, x: f32, y: f32) {
-        if !on && (matches!(part, Part::Glass | Part::Cross) || self.at_head(x, y) != Some(part)) {
+    /// A finger lifted from the bar where it came down; `on`: it is still on the key there.
+    fn at_the_bar(&mut self, f: &Typography, part: Part, on: bool, x: f32, y: f32) {
+        if !on && (matches!(part, Part::Glass | Part::Cross) || self.at_bar(x, y) != Some(part)) {
             return;
         }
         match part {
             Part::Glass => self.search(f, true),
-            Part::Field => self.asks_keys(true),
+            Part::Field => self.find.keys(true),
             Part::Cross => self.search(f, false),
             Part::Kind(n) | Part::Side(n) => self.turn_to(f, n),
         }
@@ -1346,31 +1320,13 @@ impl<'a> Front<'a> {
             let at = self.shop.list_ref().offset().max(0.0);
             self.shop.list().set(at);
         }
-        self.find.open = open;
-        self.asks_keys(open);
-        self.caret = Instant::now();
-        self.find.field.clear();
+        self.find.opens(open);
         if open {
-            self.find.fresh = true;
             self.shop.put(self.shop.goal());
-        } else {
-            self.find.left = std::mem::take(&mut self.find.typed);
         }
+        self.look_for(f);
         self.fit(f);
     }
-    /// The keyboard comes up, or goes.
-    fn asks_keys(&mut self, up: bool) {
-        self.find.up = up;
-        let keys = &mut self.find.keyboard;
-        if up {
-            (keys.page, keys.shift) = (keyboard::Page::Letters, keyboard::Shift::Off);
-            keys.show()
-        } else {
-            keys.cancel();
-            keys.hide()
-        }
-    }
-
     pub fn cancel_touch(&mut self) {
         self.lets_go();
         if let Some((_, ask)) = &mut self.question {
@@ -1463,18 +1419,24 @@ impl<'a> Front<'a> {
                 let what = if self.finding() { self.find.typed.trim().to_string() } else { String::new() };
                 self.ask(&format!("Make an app for my phone: {what}"));
             }
-            Hit::Address | Hit::Paste => {
-                self.link = self.pasted.clone().filter(|_| hit == Hit::Paste).unwrap_or_default();
+            Hit::Address => {
+                self.writes_link(true);
+                // (the field is seen while one writes in it)
+                if self.list_ref().offset() > 0.0 {
+                    return Some(Ask::Glide(0.0));
+                }
+            }
+            Hit::Paste => {
+                self.link = self.pasted.clone().unwrap_or_default();
                 self.link_field.clear();
-                self.store.message.clear();
-                self.store.sheet_no_release = None;
-                (self.link_keys.page, self.link_keys.shift) = (keyboard::Page::Letters, keyboard::Shift::Off);
-                return Some(Ask::Open(Scr::Address, hit));
+                self.link_forgets();
             }
-            Hit::Go => {
-                self.store.address = self.link.trim().trim_start_matches("https://").to_string();
-                self.store.hand_over();
+            Hit::Empty => {
+                self.link_left = std::mem::take(&mut self.link);
+                self.link_field.clear();
+                self.link_forgets();
             }
+            Hit::Go => self.gets_link(),
             Hit::Retry => self.store.start_refresh(),
         }
         self.fit(f);
@@ -1495,11 +1457,10 @@ impl<'a> Front<'a> {
                 }
             }
             Scr::Versions(_) => self.opens = Opens::default(),
-            Scr::Add => self.pasted = violet::clip::paste().and_then(|t| crate::repository(&t)),
+            Scr::Add => self.link_begins(),
             _ => {}
         }
         self.stack.push(Over { scr, scroll: Scroller::new(800.0, 0.0), by });
-        self.caret = Instant::now();
         self.stands(scr);
         self.ask_github();
         self.fit(f);
@@ -1584,33 +1545,19 @@ impl<'a> Front<'a> {
 
     /// The lists know how far they scroll (after something on the page changed).
     pub fn fit(&mut self, f: &Typography) {
+        if self.scr() == Scr::Add {
+            self.link_fits(f);
+        }
         let page = self.page(f, self.scr());
         let (view, max) = (page.view, page.max());
-        // (the keyboard goes, and what was found stood further up than it can without it: it comes down with it, `step`)
-        let find = &mut self.find;
-        if self.stack.is_empty() && find.open && !find.up && find.keyboard.moving() {
-            let at = find.list.offset();
-            if at > max && !find.room.goes() && !find.list.moving() && !find.list.tracking() {
-                find.room.sends(at, max, &find.keyboard);
-            }
-            return self.list().resize(view, max.max(at));
+        if self.stack.is_empty() && self.finding() && !self.behind {
+            return self.find.fit(view, max);
         }
         self.list().resize(view, max);
     }
     /// One picture further: the keyboard of the search, and what goes with it.
     pub fn keys_go_on(&mut self, f: &Typography, now: Instant) {
-        if !self.find.keyboard.moving() {
-            return;
-        }
-        let find = &mut self.find;
-        find.keyboard.advance(now);
-        if find.list.tracking() || find.up {
-            find.room.stops();
-        }
-        if let Some(at) = find.room.now(&find.keyboard) {
-            find.list.set(at);
-        }
-        if !find.keyboard.moving() {
+        if self.find.step(now) {
             self.fit(f);
         }
     }
@@ -1654,11 +1601,12 @@ impl<'a> Front<'a> {
     /// The pictures of the phones that are to be seen now or next. (Worked out when another page, or another part of one, is in
     /// front, and when something came; not for every frame.)
     pub fn pictures(&mut self, f: &Typography) {
-        let here = (self.scr(), (self.list_ref().offset() / 100.0) as i32);
-        if self.looked == Some(here) {
+        let here = Some((self.scr(), (self.list_ref().offset() / 100.0) as i32, if self.finding() { self.find.said.clone() } else { String::new() }));
+        // (while phones go to their places for a letter nothing is asked for and nothing let go of: nobody would unpack it before they stand)
+        if self.looked == here || self.sift.moving() && !self.list_ref().moving() && !self.list_ref().tracking() {
             return;
         }
-        self.looked = Some(here);
+        self.looked = here;
         let mut near: Vec<String> = Vec::new();
         let mut see = |page: Page, off: f32, over: f32, under: f32| {
             near.extend(page.put.iter().filter(|p| p.y < off + under && p.y + p.h > off - over).filter_map(|p| match &p.el {
@@ -1684,6 +1632,17 @@ impl<'a> Front<'a> {
             see(self.page(f, self.first()), self.down_of(self.first()), 0.0, 800.0);
         }
         near.extend(self.shown().map(|a| a.key.clone()));
+        // (and what a letter in the search may bring in stands there with its picture on it: asked for after those, and unpacked while nothing moves, shop/pics.rs `gives_way`)
+        if self.stack.is_empty() && !self.behind {
+            let here = self.shop.goal();
+            for key in self.order[here].iter().chain(self.order.iter().flatten()) {
+                if near.len() >= AHEAD {
+                    break;
+                } else if !near.contains(key) {
+                    near.push(key.clone());
+                }
+            }
+        }
         let far = pics::trim(&mut self.pics, &near);
         self.looks.gone(&far);
         for key in near {
@@ -1760,6 +1719,7 @@ impl<'a> Front<'a> {
     /// What the installer and the list of the store have done since. True when they did something.
     fn worked(&mut self, f: &Typography) -> bool {
         let asked = self.store.refreshing;
+        let by_link = self.scr() == Scr::Add && self.store.sheet_busy;
         let on_its_way: Vec<String> = self.store.fetching.keys().chain(self.store.downloading.keys()).cloned().collect();
         let deleting: Vec<(String, Closes)> = self.installed().iter().enumerate().filter(|(_, a)| self.store.removing.contains(&a.key)).map(|(at, a)| (a.key.clone(), Closes { at, sign: self.marked(a), first: a.name.clone(), second: self.under_its_name(f, a), gone: Motion::at(0.0) })).collect();
         // (the page it is installed from says itself when it is there)
@@ -1771,7 +1731,7 @@ impl<'a> Front<'a> {
         if asked && !self.store.refreshing {
             self.stars.listed();
         }
-        let sheet = self.scr() == Scr::Address && !self.store.sheet_busy && self.store.sheet_no_release.is_none() && self.store.message.is_empty() && self.store.address.is_empty();
+        let by_link = by_link && !self.store.sheet_busy && self.store.sheet_no_release.is_none() && self.store.message.is_empty() && self.store.address.is_empty();
         self.landing(now);
         if self.store.renewed { violet::shop::meter::part("learn", || self.learn()) } else { self.changed() }
         for (key, row) in deleting {
@@ -1808,11 +1768,13 @@ impl<'a> Front<'a> {
         }
         // (it came by its address: its own page has the rest to say)
         let came = self.store.came.take();
-        if sheet {
-            self.stack.pop();
+        if by_link {
+            self.link.clear();
             if let Some(n) = came.and_then(|id| self.apps.iter().find(|a| a.here && a.id == id)).map(|a| self.no(a)) {
+                self.stack.pop();
                 self.open(f, Scr::App(n), None);
             }
+            self.fit(f);
         }
         true
     }
@@ -1913,6 +1875,8 @@ impl<'a> Front<'a> {
         self.brought = None;
         self.store.enter();
         self.clock = Clock::read();
+        // (whoever left to copy a link comes back with it)
+        self.pasted = self.copied();
         // (whatever stood in the way of GitHub may be gone)
         if !matches!(self.why, Some(Why::Limit(_))) {
             self.why = None;
@@ -1949,24 +1913,25 @@ impl<'a> Front<'a> {
     }
 
     pub fn key(&mut self, f: &Typography, key: Key) {
-        self.caret = Instant::now();
         if key == Key::Go {
-            if self.scr() == Scr::Address {
-                let _ = self.act(f, Hit::Go);
+            if self.scr() == Scr::Add {
+                // (what it leads to is seen, with its key)
+                self.writes_link(false);
             } else {
                 // (what was found has the whole screen)
-                self.asks_keys(false);
+                self.find.keys(false);
                 self.fit(f);
             }
             return;
         }
         if self.stack.is_empty() {
-            self.find.field.press(&mut self.find.keyboard, key, &mut self.find.typed, 40);
-            self.look_for();
+            // (what a letter moves, moves from now on: counted from the first of several, pictures were unpacked in the middle of the third)
+            pics::begins();
+            self.find.press(key);
+            self.look_for(f);
         } else {
             self.link_field.press(&mut self.link_keys, key, &mut self.link, 120);
-            self.store.sheet_no_release = None;
-            self.store.message.clear();
+            self.link_forgets();
         }
         self.fit(f);
     }
@@ -1974,7 +1939,7 @@ impl<'a> Front<'a> {
     /// What was touched on `scr`, which stands `off` down: its box on the screen, and the phone in it where there is one.
     pub fn origin(&self, f: &Typography, scr: Scr, off: f32, hit: Hit) -> Option<(Origin, Option<Phone>)> {
         if hit == Hit::Plus {
-            return Some((Origin { at: [304.0, p::DISC_Y, 44.0, 44.0], corner: 22.0, fill: st::TILE }, None));
+            return Some((Origin { at: [304.0, p::DISC_Y - off, 44.0, 44.0], corner: 22.0, fill: st::TILE }, None));
         }
         let page = self.page(f, scr);
         let put = page.put.iter().rev().find_map(|q| {
@@ -1990,9 +1955,10 @@ impl<'a> Front<'a> {
                 El::Bring(_) => Some((Origin::pill([x, y, w, h]), None)),
                 // (a figure stands on the page itself: there is no box to come out of)
                 El::Figure(..) => Some((Origin { fill: st::GROUND, ..Origin::row([x, y, w, h]) }, None)),
-                El::Own(Own::Pill(word)) => {
+                El::Own(own @ (Own::Pill(word) | Own::Black(word))) => {
                     let wide = p::pill_width(f, word);
-                    Some((Origin::pill([x + w - p::end_of(h) - wide, y + p::end_of(h), wide, 40.0]), None))
+                    let key = Origin::pill([x + w - p::end_of(h) - wide, y + p::end_of(h), wide, 40.0]);
+                    Some((if let Own::Black(_) = own { Origin { fill: p::Look::DARK.rest, ..key } } else { key }, None))
                 }
                 El::Own(Own::Board(_, true)) => Some((Origin { fill: st::CHOSEN, ..Origin::row([x, y, w, h]) }, None)),
                 El::Key { look, .. } => Some((Origin { at: [x, y, w, h], corner: st::FOOT_CORNER, fill: look.rest }, None)),
@@ -2023,6 +1989,14 @@ pub struct Phone {
 }
 
 /// What went wrong, in as few words as a key has room for.
+/// The word a key at the end of a row says, if `el` is one.
+fn word_of(el: &El) -> Option<&'static str> {
+    match el {
+        El::Own(Own::Pill(word) | Own::Black(word)) => Some(word),
+        El::Own(Own::Under(_, what)) => if let Own::Pill(word) | Own::Black(word) = **what { Some(word) } else { None },
+        _ => None,
+    }
+}
 pub fn in_short(why: &str) -> &'static str {
     let why = why.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| why.contains(w));

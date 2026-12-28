@@ -155,7 +155,7 @@ impl Shop {
     /// What of the glass is another when that is pressed.
     pub fn room(&self, f: &Typography, hit: &Hit, off: f32) -> Option<Rect> {
         let (at, _) = self.place(f, hit, off)?;
-        Some(self.page.edges(off).reach(page::room(at)))
+        Some(page::room(at))
     }
 }
 

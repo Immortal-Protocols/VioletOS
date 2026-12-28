@@ -2,7 +2,7 @@
 //! phone reads itself (hub.rs), or from a service that has read it already (tools/os-store/worker.mjs), where there is one.
 //! What came last is kept in /data, so the store opens at once and without a network.
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{mpsc::{channel, Receiver, Sender}, Arc, Mutex};
 use violet::shop::pics::{self, Picture};
 
 /// A service of the store's, unless the shared setting `osstore.url` names another (a store of one's own, tests).
@@ -29,11 +29,35 @@ enum Want {
     Installed(String),
 }
 
+/// The pictures the store brings itself, waiting to be read: one after the other, on one thread. The small ones of a list come before the large ones that only a page shows. (Each had a thread of its own: with twenty things that come with the
+/// phone the first page asked for a dozen at once, and on the one core the store has they all came late together, those one looks at too.)
+#[derive(Default)]
+struct Waits {
+    small: std::collections::VecDeque<String>,
+    large: std::collections::VecDeque<String>,
+    /// What nobody sees yet but may soon: read only while nothing moves, as each takes that one core for as long as five pictures of a movement. (With a first letter in the search one was read in the middle of it: 80 ms, the owner's
+    /// phone, 28 December.)
+    later: std::collections::VecDeque<String>,
+    reads: bool,
+}
+impl Waits {
+    fn put(&mut self, path: String) {
+        if path.ends_with(crate::ships::LARGE) { self.large.push_back(path) } else { self.small.push_back(path) }
+    }
+    /// The next one; Some(None): one waits until nothing moves.
+    fn next(&mut self) -> Option<Option<String>> {
+        let next = self.small.pop_front().or_else(|| self.large.pop_front()).or_else(|| if pics::something_moves() { None } else { self.later.pop_front() });
+        self.reads = next.is_some() || !self.later.is_empty();
+        self.reads.then_some(next)
+    }
+}
+
 pub struct Net {
     ask: Sender<Want>,
     tell: Sender<Got>,
     pub got: Receiver<Got>,
     asked: HashSet<String>,
+    own: Arc<Mutex<Waits>>,
     pub busy: bool,
 }
 
@@ -88,6 +112,7 @@ impl Net {
         let (tell, got) = channel();
         let mine = tell.clone();
         std::thread::spawn(move || {
+            pics::gives_way();
             for w in wants {
                 let base = base();
                 let answer = match w {
@@ -119,13 +144,15 @@ impl Net {
                     }
                     Want::Picture(p) => {
                         // (what was made on the Mac comes over the Agent's link, into a file)
-                        let raw = if p.starts_with("/tmp/.osstore.p.") {
-                            std::fs::read(&p).map_err(|e| e.to_string())
+                        let (from, size) = crate::ships::sized(&p);
+                        let raw = if from.starts_with("/tmp/.osstore.p.") {
+                            std::fs::read(from).map_err(|e| e.to_string())
                         } else {
-                            get(&if p.starts_with("https://") { p.clone() } else { format!("{base}{p}") })
+                            get(&if from.starts_with("https://") { from.to_string() } else { format!("{base}{from}") })
                         };
-                        match raw.and_then(|b| pics::png(&b).ok_or("it is no picture this phone reads".into())) {
-                            Ok(px) => Got::Picture(p, Picture::ready(px)),
+                        let pic = |b: Vec<u8>| crate::ships::made(&b, size);
+                        match raw.and_then(|b| pic(b).ok_or("it is no picture this phone reads".into())) {
+                            Ok(pic) => Got::Picture(p, pic),
                             Err(why) => {
                                 println!("osstore: {p}: {why}");
                                 Got::NoPicture
@@ -157,7 +184,7 @@ impl Net {
                 }
             }
         });
-        Net { ask, tell: mine, got, asked: HashSet::new(), busy: false }
+        Net { ask, tell: mine, got, asked: HashSet::new(), own: Arc::default(), busy: false }
     }
 
     pub fn list(&mut self) {
@@ -171,16 +198,54 @@ impl Net {
 
     /// Ask for a picture once; the page draws it when it is there.
     pub fn picture(&mut self, path: &str) {
-        if path.is_empty() || path == "home" || !self.asked.insert(path.to_string()) {
+        self.wants(path, false);
+    }
+    /// The same for one that may be seen soon.
+    pub fn soon(&mut self, path: &str) {
+        self.wants(path, true);
+    }
+    fn wants(&mut self, path: &str, soon: bool) {
+        if path.is_empty() || path == "home" {
+            return;
+        }
+        if !self.asked.insert(path.to_string()) {
+            // (it is seen now, and still waits among those that may be)
+            if !soon {
+                let mut waits = self.own.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(at) = waits.later.iter().position(|p| p == path) {
+                    let path = waits.later.remove(at).unwrap_or_default();
+                    waits.put(path);
+                }
+            }
             return;
         }
         if crate::ships::brings(path) {
             // (it came with the store, and waits for no network)
-            let (tell, path) = (self.tell.clone(), path.to_string());
-            std::thread::spawn(move || tell.send(crate::ships::picture(&path).map_or(Got::NoPicture, |pic| Got::Picture(path, pic))));
+            let (tell, own) = (self.tell.clone(), self.own.clone());
+            let mut waits = own.lock().unwrap_or_else(|e| e.into_inner());
+            if soon { waits.later.push_back(path.to_string()) } else { waits.put(path.to_string()) }
+            if !std::mem::replace(&mut waits.reads, true) {
+                drop(waits);
+                std::thread::spawn(move || {
+                    pics::gives_way();
+                    while let Some(next) = { let next = own.lock().unwrap_or_else(|e| e.into_inner()).next(); next } {
+                        let Some(path) = next else {
+                            std::thread::sleep(std::time::Duration::from_millis(16));
+                            continue;
+                        };
+                        let _ = tell.send(crate::ships::picture(&path).map_or(Got::NoPicture, |pic| Got::Picture(path, pic)));
+                    }
+                });
+            }
         } else {
             let _ = self.ask.send(Want::Picture(path.to_string()));
         }
+    }
+
+    /// Of the large ones that still wait only these are wanted: whoever types goes past what the letters before brought.
+    pub fn only(&mut self, paths: &[String]) {
+        let asked = &mut self.asked;
+        self.own.lock().unwrap_or_else(|e| e.into_inner()).large.retain(|p| paths.contains(p) || !asked.remove(p));
     }
 
     /// Pictures the store let go of: they are asked for again when their phones come by.
@@ -220,5 +285,87 @@ pub fn keep(list: &str) {
     let part = format!("{LIST}.new");
     if std::fs::write(&part, list).is_ok() {
         let _ = std::fs::rename(part, LIST);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What comes with the phone is read one after the other: what the list shows first, in the order it was asked for, and then what only a page shows; each once, and something asked for later still comes.
+    #[test]
+    fn the_pictures_of_the_list_are_read_first() {
+        let mut net = Net::start();
+        let small: Vec<String> = crate::ships::items().into_iter().map(|i| i.picture).collect();
+        let large: Vec<String> = small.iter().take(4).map(|p| crate::ships::large(p)).collect();
+        {
+            // (nothing is read until all of them wait: as when the first page asks)
+            let own = net.own.clone();
+            let mut waits = own.lock().unwrap();
+            waits.reads = true;
+            drop(waits);
+            large.iter().chain(&small).chain(&small).for_each(|p| net.picture(p));
+            own.lock().unwrap().reads = false;
+        }
+        net.picture(&crate::ships::large("own.control/hill.png"));
+        let wait = std::time::Duration::from_secs(60);
+        let mut came = |n: usize| (0..n).map(|_| if let Ok(Got::Picture(path, _)) = net.got.recv_timeout(wait) { path } else { panic!("a picture did not come") }).collect::<Vec<_>>();
+        assert_eq!(came(small.len()), small);
+        assert_eq!(came(4), large);
+        assert_eq!(came(1), ["own.control/hill.png+"]);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!net.own.lock().unwrap().reads);
+        net.asked.clear();
+        net.picture(&small[3]);
+        assert!(matches!(net.got.recv_timeout(wait), Ok(Got::Picture(path, _)) if path == small[3]));
+    }
+
+    /// Pictures are unpacked while nothing moves: those that are seen first, then what may be; one that is seen now goes before the others.
+    #[test]
+    fn what_may_be_seen_soon_is_read_while_nothing_moves() {
+        let mut net = Net::start();
+        let all: Vec<String> = crate::ships::items().into_iter().map(|i| i.picture).take(5).collect();
+        let wait = std::time::Duration::from_secs(60);
+        let come = |net: &Net, long: std::time::Duration| if let Ok(Got::Picture(path, _)) = net.got.recv_timeout(long) { Some(path) } else { None };
+        pics::moves(true, false);
+        all[..3].iter().for_each(|p| net.soon(p));
+        net.picture(&all[3]);
+        assert_eq!(come(&net, std::time::Duration::from_millis(200)), None, "nothing is unpacked beside a movement, not even what is seen");
+        net.picture(&all[1]);
+        pics::moves(false, false);
+        assert_eq!([0; 4].map(|_| come(&net, wait).unwrap()), [3, 1, 0, 2].map(|n| all[n].clone()), "what is seen comes first, and one that is seen now");
+        assert_eq!(come(&net, std::time::Duration::from_millis(80)), None);
+        // (a finger that rests on what moves is not waited for)
+        pics::moves(true, false);
+        net.picture(&crate::ships::large(&all[0]));
+        let begin = std::time::Instant::now();
+        assert!(come(&net, wait).is_some() && begin.elapsed() > std::time::Duration::from_millis(500));
+        pics::moves(false, false);
+        net.soon(&all[4]);
+        assert_eq!(come(&net, wait).as_ref(), Some(&all[4]));
+        // (large ones that were wanted for what is not in sight any more are not read, and may be asked for again)
+        let large: Vec<String> = all[1..4].iter().map(|p| crate::ships::large(p)).collect();
+        pics::moves(true, false);
+        while net.own.lock().unwrap().reads {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // (as if one were being read)
+        net.own.lock().unwrap().reads = true;
+        large.iter().for_each(|p| net.picture(p));
+        net.only(&large[2..]);
+        assert!(net.own.lock().unwrap().large.iter().eq(&large[2..]) && !net.asked.contains(&large[0]) && net.asked.contains(&large[2]));
+        pics::moves(false, false);
+    }
+
+    /// How long one takes: `cargo test --release -p osstore -- --ignored how_long_a_picture_takes --nocapture`.
+    #[test]
+    #[ignore]
+    fn how_long_a_picture_takes() {
+        for (what, name) in [("in the list", |p: &str| p.to_string()), ("on the wall", |p: &str| format!("{p}{}", crate::ships::THREE)), ("on its page", |p: &str| crate::ships::large(p))] as [(&str, fn(&str) -> String); 3] {
+            let all = crate::ships::items();
+            let begin = std::time::Instant::now();
+            all.iter().for_each(|i| drop(crate::ships::picture(&name(&i.picture)).unwrap()));
+            println!("{what}: {:.1} ms each, of {}", begin.elapsed().as_secs_f64() * 1000.0 / all.len() as f64, all.len());
+        }
     }
 }

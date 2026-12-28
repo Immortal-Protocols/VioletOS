@@ -3,6 +3,7 @@
 //! maker wrote about it. Nothing here draws or asks the network, so all of it can be checked.
 use crate::catalogue::Entry;
 use crate::github::RemoteRepo;
+use violet::shop::find;
 
 /// The four categories, each with the sign that stands for an application of it that has no picture.
 pub const KINDS: [(&str, &str); 4] = [("Games", "arcade"), ("Tools", "calculator"), ("Media", "music"), ("Other", "myviolet")];
@@ -260,19 +261,11 @@ pub fn made<'a>(apps: &'a [App], me: &str) -> Vec<&'a App> {
     v
 }
 
-/// The applications a search finds: the names that begin with it first, then those with a word that does, those it is in, their
-/// makers', and at last what is said of them. One letter finds only names and words that begin with it: it is in nearly everything.
+/// The applications a search finds, the best first (violet's shop/find.rs): by their names, what is said of them in a line and who made them; and from three letters on by the words of what is said at length.
 pub fn search<'a>(apps: &'a [App], words: &str) -> Vec<&'a App> {
-    let q = words.trim().to_lowercase();
-    let long = q.chars().count();
-    let begins = |text: &str| text.to_lowercase().split([' ', '-', ',', '.']).any(|w| w.starts_with(&q));
-    let rank = |a: &App| {
-        let (name, by) = (a.name.to_lowercase(), a.by.to_lowercase());
-        [name.starts_with(&q), begins(&name) || name.contains(&format!(" {q}")), long > 1 && name.contains(&q), long > 1 && by.starts_with(&q), long > 2 && (begins(&a.line) || begins(&a.text) || by.contains(&q))].iter().position(|hit| *hit)
-    };
-    if q.is_empty() {
-        return Vec::new();
-    }
+    let long = words.trim().chars().count() > 2;
+    let begins = |text: &str| words.split_whitespace().all(|w| text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(&w.to_lowercase())));
+    let rank = |a: &App| find::fits(words, &a.name, &[&a.line, &a.by], KINDS[a.kind as usize].0).or_else(|| (long && begins(&a.text)).then_some(5));
     let mut v: Vec<(usize, &App)> = apps.iter().filter_map(|a| Some((rank(a)?, a))).collect();
     v.sort_by_key(|(at, _)| *at);
     v.into_iter().map(|(_, a)| a).collect()
@@ -354,8 +347,8 @@ mod tests {
         assert_eq!((names(of(&apps, 0)), names(of(&apps, 1)), names(of(&apps, 2))), (vec!["Dead West".to_string()], vec!["Planiko".into()], vec!["Metronome".into()]));
         assert!(here(&apps).is_empty(), "part of Violet, both");
         assert_eq!(names(search(&apps, "wes")), ["Dead West"]);
-        // a letter: what begins with it; more: also a maker, and what is said of it
-        assert_eq!((names(search(&apps, "M")), names(search(&apps, "w")), names(search(&apps, "e"))), (vec!["Metronome".to_string(), "Music".into()], vec!["Dead West".into()], vec![]));
+        // what begins with it, then what has a word that does, then what has it anywhere; and from three letters on what is said of it at length
+        assert_eq!((names(search(&apps, "M"))[..2].to_vec(), names(search(&apps, "w"))[0].as_str(), names(search(&apps, "e")).len()), (vec!["Metronome".to_string(), "Music".into()], "Dead West", 5));
         assert_eq!((names(search(&apps, "leander")), names(search(&apps, "offline")), names(search(&apps, " ")), names(search(&apps, "wx"))), (vec!["Dead West".to_string()], vec!["Dead West".into()], vec![], vec![]));
         assert_eq!((names(by(&apps, "leanderlorenzo")), day("2026-12-20").as_str(), day("x").as_str()), (vec!["Dead West".to_string()], "20 December", ""));
     }

@@ -5,12 +5,10 @@
 //! (tools/os_store.py). So it is right after a restart, a removal or a way back, whoever did it. What comes with the phone and is only put
 //! on (ships.rs) is a setting and no part of its system: it stands in the same list, and is left out of every list the Mac builds.
 use crate::ships;
-use violet::{agent::Json, shop::worn::Tried};
+use violet::{agent::Json, shop::{find, worn::Tried}};
 
 pub const CATEGORIES: [(&str, &str); 5] = [("Looks", "look"), ("Animations", "motion"), ("Gestures", "gesture"), ("Fun", "smile"), ("Other", "dots")];
 pub const SYSTEMS: &str = "Full systems";
-/// All changes, the newest first.
-pub const NEW: &str = "New";
 pub const INSTALLED: &str = "/etc/violet-changes.json";
 
 /// A change, or a whole system, as the store knows it.
@@ -146,20 +144,6 @@ impl Index {
         self.items.iter().find(|i| i.repo.eq_ignore_ascii_case(repo))
     }
 
-    /// The newest first (changes, not whole systems).
-    pub fn newest(&self) -> Vec<&Item> {
-        let mut v: Vec<&Item> = self.items.iter().filter(|i| !i.system).collect();
-        v.sort_by_key(|i| std::cmp::Reverse(i.date));
-        v
-    }
-
-    /// All of a category, or all whole systems, the most installed first, then what most people starred.
-    pub fn of(&self, category: &str) -> Vec<&Item> {
-        let mut v: Vec<&Item> = self.items.iter().filter(|i| if category == SYSTEMS { i.system } else { !i.system && i.category == category }).collect();
-        v.sort_by(|a, b| b.installs.cmp(&a.installs).then_with(|| b.stars.total_cmp(&a.stars)).then_with(|| b.date.cmp(&a.date)));
-        v
-    }
-
     pub fn forks_of(&self, repo: &str) -> Vec<&Item> {
         let mut v: Vec<&Item> = self.items.iter().filter(|i| i.from.eq_ignore_ascii_case(repo)).collect();
         v.sort_by_key(|i| std::cmp::Reverse(i.installs));
@@ -177,23 +161,11 @@ impl Index {
         out
     }
 
-    /// What somebody typed: every word begins a word of its name, its line, its category or its maker.
-    pub fn search(&self, typed: &str) -> Vec<&Item> {
-        let words: Vec<String> = typed.split_whitespace().map(|w| w.to_lowercase()).collect();
-        if words.is_empty() {
-            return Vec::new();
-        }
-        let mut hits: Vec<&Item> = self
-            .items
-            .iter()
-            .filter(|i| {
-                let all = format!("{} {} {} {}", i.name, i.line, if i.system { "system" } else { &i.category }, i.by).to_lowercase();
-                let parts: Vec<&str> = all.split(|c: char| !c.is_alphanumeric()).collect();
-                words.iter().all(|w| parts.iter().any(|p| p.starts_with(w.as_str())))
-            })
-            .collect();
-        hits.sort_by_key(|i| std::cmp::Reverse(i.installs));
-        hits
+    /// Of `all` what fits what is typed, the best first, and those that fit as well as each other in their own order (violet's shop/find.rs).
+    pub fn search<'a>(all: Vec<&'a Item>, typed: &str) -> Vec<&'a Item> {
+        let mut hits: Vec<(usize, &Item)> = all.into_iter().filter_map(|i| Some((find::fits(typed, &i.name, &[&i.line, &i.by], if i.system { "system" } else { &i.category })?, i))).collect();
+        hits.sort_by_key(|h| h.0);
+        hits.into_iter().map(|h| h.1).collect()
     }
 }
 
@@ -400,9 +372,6 @@ pub mod tests {
     fn the_list_is_read_and_what_cannot_be_read_is_left_out() {
         let x = index();
         assert_eq!(x.items.len(), 5);
-        assert_eq!(x.newest().iter().map(|i| i.name.as_str()).collect::<Vec<_>>()[..2], ["Snowfall", "Warm paper"]);
-        assert_eq!(x.of("Looks").iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Night", "Warm paper"]);
-        assert_eq!(x.of(SYSTEMS)[0].name, "Night Phone");
         assert_eq!(x.tree("ann/snow").iter().map(|(i, d)| (i.name.as_str(), *d)).collect::<Vec<_>>(), [("Big snow", 1)]);
         assert!(Index::parse("{}").is_none() && Index::parse("no").is_none());
     }
@@ -416,13 +385,14 @@ pub mod tests {
     }
 
     #[test]
-    fn a_search_finds_words_by_how_they_begin() {
+    fn a_search_finds_the_best_first() {
         let x = index();
-        let names = |q: &str| x.search(q).iter().map(|i| i.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names("sno"), ["Snowfall", "Big snow"]);
+        let names = |q: &str| Index::search(x.items.iter().collect(), q).iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names("sno"), ["Snowfall", "Big snow"], "its name, then a word of it");
         assert_eq!(names("big sn"), ["Big snow"]);
-        assert_eq!(names("dee"), ["Night", "Night Phone"]);
-        assert!(names("now").is_empty() && names(" ").is_empty());
+        assert_eq!(names("dee"), ["Night", "Night Phone"], "a maker");
+        assert_eq!(names("now"), ["Snowfall", "Big snow"], "and anywhere in it");
+        assert!(names(" ").is_empty() && names("xyz").is_empty());
     }
 
     #[test]

@@ -179,20 +179,27 @@ fn shown(repo: &str, readme: &str) -> Vec<String> {
 
 /// The picture of an application from its repository.
 fn far(repo: &str) -> Option<(Vec<u8>, Vec<u32>)> {
-    let one = |url: &str| get(url).and_then(|raw| pics::phone_in(&raw).map(|px| (raw, px)));
+    let one = |url: &str| get(url).and_then(|raw| one_at_a_time(|| pics::phone_in(&raw)).map(|px| (raw, px)));
     one(&format!("{RAW}/{repo}/HEAD/phone.png")).or_else(|| {
         let readme = String::from_utf8(get(&format!("{RAW}/{repo}/HEAD/README.md"))?).ok()?;
         shown(repo, &readme).iter().take(4).find_map(|u| one(u))
     })
 }
 
+/// Pictures are read one at a time, however many are asked for: a phone has one core for all of this and the page that scrolls, and three that were read at once left it a quarter of that.
+fn one_at_a_time<R>(reads: impl FnOnce() -> R) -> R {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    reads()
+}
+
 fn look(id: &str, repo: &str, anew: bool) -> Option<Vec<u32>> {
     if own(id) {
-        return picture(id);
+        return one_at_a_time(|| picture(id));
     }
     let kept = file(id);
     if !anew {
-        if let Some(px) = kept.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|raw| pics::phone_in(&raw)) {
+        if let Some(px) = kept.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|raw| one_at_a_time(|| pics::phone_in(&raw))) {
             return Some(px);
         }
     }
@@ -237,37 +244,40 @@ impl Looks {
         let wants = Arc::new(Mutex::new(wants));
         for _ in 0..AT_ONCE {
             let (wants, tell) = (wants.clone(), tell.clone());
-            std::thread::spawn(move || loop {
-                let Ok(want) = wants.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
-                let answer = match want {
-                    Want::Look { key, id, repo, anew } => {
-                        let px = look(&id, &repo, anew);
-                        // (looked for again and not found: the one that is shown stays)
-                        if anew && px.is_none() {
-                            continue;
+            std::thread::spawn(move || {
+                pics::gives_way();
+                loop {
+                    let Ok(want) = wants.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
+                    let answer = match want {
+                        Want::Look { key, id, repo, anew } => {
+                            let px = look(&id, &repo, anew);
+                            // (looked for again and not found: the one that is shown stays)
+                            if anew && px.is_none() {
+                                continue;
+                            }
+                            Got::Look(key, px.map(|px| one_at_a_time(|| Picture::ready_at(px, &[TWO]))))
                         }
-                        Got::Look(key, px.map(|px| Picture::ready_at(px, &[TWO])))
+                        Want::About { key, id, repo, figures, forks: asked } => {
+                            let figures = match figures.then(|| github(&repo, RELEASES)) {
+                                Some(Ok(r)) => made::releases(&r.body, &id),
+                                Some(Err(_)) => continue,
+                                None => None,
+                            };
+                            let forks = if asked { github(&repo, &format!("forks?sort=stargazers&per_page={FORKS}")).map_or(Vec::new(), |r| forks(&r.body)) } else { Vec::new() };
+                            Got::About(key, About { figures, forks })
+                        }
+                        Want::Made { id, repo } => {
+                            let said = github(&repo, RELEASES).and_then(|r| Ok((made::releases(&r.body, &id).ok_or(Why::Answer(0))?, number(&r, "x-ratelimit-remaining").map(|n| n.max(0) as u32))));
+                            Got::Made(repo, said)
+                        }
+                        Want::Board => match get(crate::board::URL).and_then(|b| String::from_utf8(b).ok()) {
+                            Some(raw) => Got::Board(raw),
+                            None => continue,
+                        },
+                    };
+                    if tell.send(answer).is_err() {
+                        return;
                     }
-                    Want::About { key, id, repo, figures, forks: asked } => {
-                        let figures = match figures.then(|| github(&repo, RELEASES)) {
-                            Some(Ok(r)) => made::releases(&r.body, &id),
-                            Some(Err(_)) => continue,
-                            None => None,
-                        };
-                        let forks = if asked { github(&repo, &format!("forks?sort=stargazers&per_page={FORKS}")).map_or(Vec::new(), |r| forks(&r.body)) } else { Vec::new() };
-                        Got::About(key, About { figures, forks })
-                    }
-                    Want::Made { id, repo } => {
-                        let said = github(&repo, RELEASES).and_then(|r| Ok((made::releases(&r.body, &id).ok_or(Why::Answer(0))?, number(&r, "x-ratelimit-remaining").map(|n| n.max(0) as u32))));
-                        Got::Made(repo, said)
-                    }
-                    Want::Board => match get(crate::board::URL).and_then(|b| String::from_utf8(b).ok()) {
-                        Some(raw) => Got::Board(raw),
-                        None => continue,
-                    },
-                };
-                if tell.send(answer).is_err() {
-                    return;
                 }
             });
         }
@@ -304,6 +314,11 @@ impl Looks {
     /// The leaderboard as it is today. No answer: the one that is there stays.
     pub fn board(&self) {
         let _ = self.ask.send(Want::Board);
+    }
+
+    #[cfg(test)]
+    pub fn asks(&self) -> &HashSet<String> {
+        &self.asked
     }
 
     /// Pictures the store let go of: they are asked for again when their phones come by.

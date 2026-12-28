@@ -1,10 +1,10 @@
-//! The OS Store's pages (companion/mac/taste/os-store, version 8 and 656 of version 22): the store with what is new, the categories and
-//! whole systems, and Time Machine as one black key at its foot; one page for a change and for a system, a phone in its middle, which says
+//! The OS Store's pages (companion/mac/taste/os-store, 956 of version 26): the store with all there is and Time Machine's key at its foot (front.rs); one page for a change and for a system, a phone in its middle, which says
 //! whether it is on the phone and takes it off; what you made, on its way into the store. There is no place for what is installed (the owner,
 //! 27 December: "I don't particularly like the Installed section"): all of it stands in one list behind Time Machine. Each page is laid out in points from the top of what scrolls and drawn from that; a touch is looked
 //! up in the same layout.
-use crate::data::{self, Index, Installed, Item, Ref, CATEGORIES, NEW, SYSTEMS};
+use crate::data::{self, Index, Installed, Item, Ref, SYSTEMS};
 use crate::edit::{self, Edit, Sheet};
+use crate::front::Front;
 use crate::job::{Job, Mine, State};
 use crate::time::{Moment, Time};
 use crate::seam::Seam;
@@ -16,15 +16,15 @@ use violet::{
     keyboard::Keyboard,
     select::Field,
     shop::{
-        head::Head,
         arrival::{self, Arrival, Goal},
+        bar, foot,
         page::{self, Card, Pen},
         parts::{self as p, Says, INK, SOFT, TW, TX, W, X},
         pics::{self, Picture},
         stars::Stars,
         worn::{Form, Tried},
     },
-    Canvas, Fonts, Rect,
+    Canvas, Color, Fonts, Rect,
 };
 
 /// What a touch can press. A change by its place in the store's list, what was made by its place in that list.
@@ -32,11 +32,13 @@ use violet::{
 pub enum Hit {
     Back,
     Plus,
-    Cols,
+    /// The first page's foot: the kinds rise out of the round key, and sink into it again; the search, and the cross that ends it; one of the kinds.
+    Kinds,
+    Fold,
     Search,
     Clear,
+    Of(u8),
     Item(u16),
-    Cat(u8),
     /// The page's one key.
     Do,
     /// The other way to do it, when two changes do not fit.
@@ -57,6 +59,8 @@ pub enum Hit {
     /// Time Machine; and from there all that is on the phone.
     Time,
     Had,
+    /// The owner's own phone on the first page (wall.rs).
+    Yours,
     Board,
     /// What was there before a new Violet came, built into it.
     Again,
@@ -85,11 +89,8 @@ pub enum Hit {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Scr {
     Main,
-    /// A category, all whole systems (5) or all that is new (6).
-    Cat(u8),
     Item(u16),
     Full,
-    Search,
     Add,
     Working,
     /// What was made, as people will see it.
@@ -102,10 +103,9 @@ pub enum Scr {
     Person(u16),
 }
 
-/// What only this store draws: Time Machine's key, a line of the leaderboard (its place, whether it is the owner's), a person's face, large,
+/// What only this store draws: a line of the leaderboard (its place, whether it is the owner's), a person's face, large,
 /// and the parts of the page that edits yours (edit.rs `draw`).
 pub enum Own {
-    Machine,
     Board(usize, bool),
     Face(String),
     Cross,
@@ -129,7 +129,6 @@ pub type Page = page::Page<Hit, Own>;
 pub struct Over {
     pub scr: Scr,
     pub scroll: Scroller,
-    head: Head,
     leaf: Option<Leaf>,
 }
 
@@ -189,7 +188,6 @@ pub enum Ask {
     Shoot(usize),
     Refresh,
     Violet,
-    Cols,
     /// The list goes there.
     Glide(f32),
 }
@@ -204,11 +202,8 @@ struct Leaves {
 }
 
 pub struct App {
-    /// How far the first page is up, and so much of its head is (shop/head.rs); and the pages over it.
-    pub front: Scroller,
-    head: Head,
-    /// So far the page in front scrolls (`fit`).
-    most: f32,
+    /// The first page; and the pages over it.
+    pub front: Front,
     pub stack: Vec<Over>,
     pub pressed: Option<Hit>,
     /// The rows a finger is on or has just left; the keys, which give in under it; the keys that fetch something, by what they are about,
@@ -237,12 +232,6 @@ pub struct App {
     /// What another application leads to, as long as the store does not know it yet.
     lead: Option<String>,
     pub paired: bool,
-    pub three: bool,
-    pub typed: String,
-    /// The search's.
-    pub keyboard: Keyboard,
-    /// The caret of what is typed, and what is taken of it.
-    pub field: Field,
     /// What is yours on the page of what you made, and the page that changes it.
     pub sheet: Sheet,
     pub edit: Edit,
@@ -288,22 +277,12 @@ fn beside(repo: &str) -> String {
 const CAME: &str = "It came with Violet";
 /// What a key says while the phone's own question is up.
 pub const ALLOW: &str = "Allow it on your phone";
-/// Whether that is the store's first page, with Time Machine's key at its foot.
-fn leads_to_time(page: &Page) -> bool {
-    matches!(page.foot, Some((El::Own(Own::Machine), _)))
-}
 /// The key about `about` as it is to be: on Time Machine's black page it is white.
 fn first(about: &str, goal: &Goal) -> Arrival {
     let arrival = Arrival::new(goal);
     if about == TIME { arrival.night() } else { arrival }
 }
 
-/// So many phones are on the first page under New.
-const FIRST: usize = 4;
-/// Where the search stands, 8 under the round keys and 8 from the glass, and how high it is; what scrolls begins 20 under it. All of that head goes away with the page, and is back as soon as one scrolls up (the owner,
-/// 28 December: "dont like that being sticky, it should just reappear when scrolling up"; in the App Store it stands).
-const FIELD: f32 = p::DISC_Y + 44.0 + 8.0;
-const FIELD_H: f32 = st::FIELD_H;
 /// Where the screen of the phone on a change's page begins; how two keys turn into one.
 const PHONE: f32 = p::BELOW + 4.0;
 /// The phone of what comes with this one begins so much lower: the message that says that it is on now is 106 deep and as black as the phone's own frame, and there is white between them.
@@ -312,7 +291,7 @@ const LOWER: f32 = 12.0;
 const NEAR: usize = 12;
 /// Its key at the foot of the store: what it says, how large its sign is, and from where to where across that one sees something of it.
 const MACHINE: &str = "Time Machine";
-const PAST: f32 = 28.0;
+pub const PAST: f32 = 28.0;
 const PAST_INK: [f32; 2] = [3.0, 25.0];
 const KEYS: violet::faceplate::tokens::Spring = violet::faceplate::spring::spring(0.30, 1.0);
 
@@ -344,9 +323,7 @@ pub const STEPS: [&str; 4] = ["Read the code", "Build it", "Try it on a test pho
 impl App {
     pub fn new(index: Index, installed: Installed) -> App {
         App {
-            front: Scroller::new(800.0, 0.0),
-            head: Head::default(),
-            most: 0.0,
+            front: Front::new(),
             stack: Vec::new(),
             pressed: None,
             fading: Default::default(),
@@ -369,10 +346,6 @@ impl App {
             leaves: None,
             lead: None,
             paired: false,
-            three: false,
-            typed: String::new(),
-            keyboard: Keyboard::with_action("search").without_emoji().leading(),
-            field: Default::default(),
             sheet: Sheet::default(),
             edit: Edit::default(),
             keeping: None,
@@ -436,49 +409,24 @@ impl App {
     pub fn list(&mut self) -> &mut Scroller {
         match self.stack.last_mut() {
             Some(o) => &mut o.scroll,
-            None => &mut self.front,
+            None => self.front.list(),
         }
     }
     pub fn list_ref(&self) -> &Scroller {
         match self.stack.last() {
             Some(o) => &o.scroll,
-            None => &self.front,
+            None => self.front.list_ref(),
         }
     }
-    /// How high the head of a page is that goes away with what scrolls and comes back. (One that is written on keeps its keys, and the search its field.)
-    fn head_of(scr: Scr) -> Option<f32> {
-        match scr {
-            Scr::Main => Some(FIELD + FIELD_H),
-            Scr::Had | Scr::Board | Scr::Cat(_) => Some(page::HEAD),
-            Scr::Page => Some(page::HEAD_2),
-            _ => None,
-        }
-    }
-    /// A page whose head goes, as that stands now.
-    fn goes(&self, scr: Scr, back: bool) -> Page {
-        let head = if scr == Scr::Main { &self.head } else { self.stack.iter().rev().find(|o| o.scr == scr).map_or(&self.head, |o| &o.head) };
-        Page { fixed: App::head_of(scr).unwrap_or(0.0), goes: Some(head.up()), ..Page::new(800.0, back) }
-    }
-    /// So much of the head of a page is out of sight.
-    pub fn up(&self) -> f32 {
-        self.stack.last().map_or(&self.head, |o| &o.head).up()
-    }
-    /// One frame of the head of the page in front, after its list's own. True: it, or the page with it, stands elsewhere.
-    pub fn heads(&mut self, now: Instant) -> bool {
-        let Some(high) = App::head_of(self.scr()) else { return false };
-        let rests = self.down.is_none() && !self.list_ref().moving() && !self.list_ref().tracking();
-        let (most, still) = (self.most, self.still);
-        let (head, list) = self.stack.last_mut().map_or((&mut self.head, &mut self.front), |o| (&mut o.head, &mut o.scroll));
-        head.follow(list, most, high, rests, still, now)
-    }
-    pub fn heads_move(&self) -> bool {
-        self.stack.last().map_or(&self.head, |o| &o.head).moving()
+    /// A page whose head goes with what scrolls, and is there again at the top. (One that is written on keeps its keys.)
+    pub(super) fn goes(back: bool) -> Page {
+        Page { along: true, ..Page::new(800.0, back) }
     }
 
     pub fn item(&self, i: u16) -> Option<&Item> {
         self.index.items.get(i as usize)
     }
-    fn number(&self, item: &Item) -> u16 {
+    pub(super) fn number(&self, item: &Item) -> u16 {
         self.index.items.iter().position(|i| i.repo == item.repo).unwrap_or(0) as u16
     }
 
@@ -541,7 +489,7 @@ impl App {
         }
     }
     /// Whether a change is on this phone. (What the phone came with is, as long as nothing else is on for its part.)
-    fn on(&self, item: &Item) -> bool {
+    pub(super) fn on(&self, item: &Item) -> bool {
         if ships::came(&item.repo) { !self.installed.own().any(|c| c.part == item.part) } else { self.installed.has(&item.repo) }
     }
     /// Whether it is only tried.
@@ -549,7 +497,7 @@ impl App {
         self.tried.as_ref().is_some_and(|t| ships::form(&item.repo) == Some(t.form))
     }
     /// The picture of Home as it looks now: of the newest thing on the phone that changes how it looks, or as it came.
-    fn home_now(&self) -> String {
+    pub(super) fn home_now(&self) -> String {
         let own: Vec<_> = self.installed.own().collect();
         let seen = |c: &&data::Kept| self.index.find(&c.at.repo).filter(|i| i.shows_home() && !i.picture.is_empty()).map(|i| i.picture.clone());
         own.iter().rev().find_map(seen).unwrap_or_else(|| "home".into())
@@ -597,7 +545,7 @@ impl App {
                 self.open(f, if self.job.state == State::Page { Scr::Page } else { Scr::Working });
             }
             _ => {
-                self.front.set(0.0);
+                self.front.list().set(0.0);
                 if self.time.lost(&self.installed).is_none() {
                     self.time.start(0);
                     self.open(f, Scr::Time);
@@ -630,19 +578,22 @@ impl App {
         });
         self.loading = false;
         self.lets_go();
+        // (what is found among them is another as well, and nobody typed: it stands there)
+        if self.front.find.finding() && self.seek() {
+            self.front.sift.stands();
+        }
+        self.front.spoilt();
     }
 
     // ------------------------------------------------------------ the pages
 
     pub fn page(&self, f: &Typography, scr: Scr) -> Page {
         match scr {
-            Scr::Main => self.store(f),
+            Scr::Main => self.first_page(f),
             Scr::Had => self.had(f),
             Scr::Board => self.board(),
-            Scr::Cat(k) => self.category(f, k),
             Scr::Item(i) => self.about(f, i),
             Scr::Full => Page { full: true, ..Page::new(800.0, false) },
-            Scr::Search => self.search(),
             Scr::Add => self.adding(f),
             Scr::Working => self.working(f),
             Scr::Page => self.yours(f),
@@ -674,76 +625,17 @@ impl App {
         }
     }
 
-    fn phones(&self, page: &mut Page, f: &Typography, items: &[&Item], three: bool) {
-        let card = |item: &&Item| {
-            let second = if self.on(item) { "On your phone".into() } else if item.checked { format!("@{}", item.by) } else { "Being checked".into() };
-            let [first, second] = if three { page::small(f, &item.name, &second) } else { [item.name.clone(), second] };
-            Card { pic: item.picture.clone(), sign: String::new(), first, second, hit: Some(Hit::Item(self.number(item))) }
-        };
-        page.phones(items.iter().map(card).collect(), three);
-    }
-
-    /// What this phone may see of the store, the newest first: checked, or its owner's own.
-    fn newest(&self) -> Vec<&Item> {
-        self.index.newest().into_iter().filter(|i| i.checked || i.by.eq_ignore_ascii_case(&self.me)).collect()
-    }
-
-    #[cfg(test)]
-    pub fn newest_for_test(&self) -> String {
-        self.newest()[1].name.clone()
-    }
-
-    fn store(&self, f: &Typography) -> Page {
-        let mut page = Page { foot: Some((El::Own(Own::Machine), Some(Hit::Time))), ..self.goes(Scr::Main, false) };
-        page.at(X, p::DISC_Y, 44.0, 44.0, El::Disc("ranks"), Some(Hit::Board));
-        page.at(304.0, p::DISC_Y, 44.0, 44.0, El::Disc("plus"), Some(Hit::Plus));
-        page.at(X, p::NAME_Y, W, 22.0, El::Title("OS Store".into()), None);
-        page.at(TX, FIELD, TW, FIELD_H, El::Search(None), Some(Hit::Search));
-        page.height = FIELD + FIELD_H;
-        self.news(&mut page, f);
-        let new = self.newest();
-        if new.is_empty() {
-            page.middle(f, 64.0, if self.loading { "The store is on its way" } else if self.error.is_empty() { "Nothing is in the store yet" } else { &self.error });
-            if !self.loading {
-                page.key(24.0, "Try again", "turn", false, Some(Hit::Retry));
-            }
-            page.height += 28.0;
-        } else {
-            // (whole phones, two in a row: one sees at once what each of them changes. As names they were a page of grey boxes, and the owner, 26
-            // December: "so the OS Store is not as empty")
-            page.part(20.0, NEW, (new.len() > FIRST).then_some(Hit::Cat(6)));
-            self.phones(&mut page, f, &new[..new.len().min(FIRST)], false);
-            // (only what comes with the phone, or was made on the Mac: the store's own list is not there)
-            if !self.index.items.iter().any(Item::public) {
-                if self.loading {
-                    page.say(16.0, "Loading more");
-                } else if !self.error.is_empty() {
-                    page.text(f, 16.0, &self.error);
-                    page.key(16.0, "Try again", "turn", false, Some(Hit::Retry));
-                }
-            }
-        }
-        page.part(28.0, "Categories", None);
-        let top = page.height;
-        for (n, (name, sign)) in CATEGORIES.iter().enumerate() {
-            let half = (p::TW - p::GAP) / 2.0;
-            let (x, y, w) = if n == 0 { (TX, top, p::TW) } else { (TX + (half + p::GAP) * ((n - 1) % 2) as f32, top + (132.0 + p::GAP) * (1 + (n - 1) / 2) as f32, half) };
-            page.at(x, y, w, 132.0, El::Tile(name, sign), Some(Hit::Cat(n as u8)));
-        }
-        page.height = top + (132.0 + p::GAP) * 3.0 - p::GAP;
-        let systems: Vec<&Item> = self.index.of(SYSTEMS).into_iter().filter(|i| i.checked).collect();
-        if !systems.is_empty() {
-            page.part(28.0, SYSTEMS, (systems.len() > 2).then_some(Hit::Cat(5)));
-            self.phones(&mut page, f, &systems[..systems.len().min(2)], false);
-        }
-        // (the last of it comes to stand clear of the key at the foot)
-        page.height += 800.0 - page::FOOT_KEY + 24.0;
-        page
+    /// A look as a phone two across: its name, and who made it.
+    pub(super) fn card(&self, f: &Typography, item: &Item) -> Card<Hit> {
+        let second = if self.on(item) { "On your phone".into() } else if item.checked { format!("@{}", item.by) } else { "Being checked".into() };
+        // (nearly every name has room: a page is laid out for every picture of a movement, and measuring them all took longer than drawing it)
+        let first = if item.name.len() < 14 { item.name.clone() } else { p::short(f, &item.name, page::under(page::TWO)) };
+        Card { pic: crate::wall::listed(item, ships::TWO), sign: String::new(), first, second, hit: Some(Hit::Item(self.number(item))) }
     }
 
     /// What is said before anything else in the store, and mostly there is nothing: what a new Violet came without, what the Mac works on, that one restart is
     /// missing, and what there is a newer one of.
-    fn news(&self, page: &mut Page, f: &Typography) {
+    pub(super) fn news(&self, page: &mut Page, f: &Typography) {
         let from = page.height;
         self.lost(page, f);
         if self.job.going() && !matches!(self.job.how.as_str(), "publish" | AGAIN) {
@@ -797,24 +689,6 @@ impl App {
         } else if self.job.state == State::Leaving {
             page.off(gap, "Restarting", "");
         }
-    }
-
-    fn category(&self, f: &Typography, k: u8) -> Page {
-        let name = CATEGORIES.get(k as usize).map_or(if k == 6 { NEW } else { SYSTEMS }, |c| c.0);
-        let items: Vec<&Item> = if k == 6 { self.newest() } else { self.index.of(name).into_iter().filter(|i| i.checked || i.by.eq_ignore_ascii_case(&self.me)).collect() };
-        let mut page = self.goes(Scr::Cat(k), true);
-        page.head(name, "");
-        if items.is_empty() {
-            page.say(60.0, "Nothing here yet. Be the first.");
-            page.violet(28.0, "Make one with Violet", Hit::Make);
-        } else if k == 0 || k == 5 {
-            page.right = Some((if self.three { "two" } else { "three" }, Hit::Cols));
-            self.phones(&mut page, f, &items, self.three);
-        } else {
-            self.rows(&mut page, &items);
-        }
-        page.height += 40.0;
-        page
     }
 
     /// Whether the phone has it, and its maker a newer one since.
@@ -956,7 +830,7 @@ impl App {
     pub fn flow(&mut self, now: Instant) -> bool {
         self.frame = now;
         // (a light runs through the row of what the Mac works on, on a page that has rows)
-        let mut moves = !self.still && self.job.going() && matches!(self.scr(), Scr::Main | Scr::Had | Scr::Cat(_) | Scr::Item(_) | Scr::Search);
+        let mut moves = !self.still && self.job.going() && matches!(self.scr(), Scr::Main | Scr::Had | Scr::Item(_));
         for (about, goal) in self.goals(self.scr()) {
             let new = first(&about, &goal);
             let arrival = self.arrivals.entry(about).or_insert(new);
@@ -1003,26 +877,28 @@ impl App {
         self.press.step(now) || moves || self.fading.moving() || self.stars.moving() || self.pics.values().any(|p| p.there() < 1.0)
     }
     /// What a phone does the first time takes many times as long. So the key that would fetch something goes once through what it will say
-    /// where nobody sees it (on `cv`), and what its picture is out of focus with is made, a small part a turn, as long as nothing moves.
-    pub fn rehearse(&mut self, cv: &mut Canvas, f: &Typography) {
+    /// where nobody sees it (on `cv`), and what its picture is out of focus with is made, a small part a turn, as long as nothing moves. True: something was drawn there.
+    pub fn rehearse(&mut self, cv: &mut Canvas, f: &Typography) -> bool {
         let page = self.scr();
         let pics: Vec<String> = match page {
             Scr::Time => self.time.moments().get(self.time.chosen()).map(|m| self.picture_of(m)).into_iter().collect(),
             _ => self.pictures(page),
         };
         if matches!(page, Scr::Main | Scr::Time) && self.time.write(f, self) {
-            return;
+            return false;
         }
         if page == Scr::Main && self.timed < Time::PARTS {
             self.time.rehearse(cv, f, self.timed);
             self.timed += 1;
-            return;
+            return true;
         }
-        let Some((_, Goal::Key(says) | Goal::Back(says))) = self.goals(page).pop().filter(|_| !self.still && !self.job.going()) else { return };
+        let Some((_, Goal::Key(says) | Goal::Back(says))) = self.goals(page).pop().filter(|_| !self.still && !self.job.going()) else { return false };
         let more = pics.get(self.turn.target.max(0.0) as usize).and_then(|p| self.pics.get(p)).is_some_and(Picture::soften);
-        if !more && !std::mem::replace(&mut self.rehearsed, true) {
-            arrival::rehearse(cv, f, [88.0, 604.0, 264.0], &says, &Says::word("Installing"));
+        if more || std::mem::replace(&mut self.rehearsed, true) {
+            return false;
         }
+        arrival::rehearse(cv, f, [88.0, 604.0, 264.0], &says, &Says::word("Installing"));
+        true
     }
     /// A picture came. If somebody sees its phone, empty until now, it fades in there.
     pub fn came(&mut self, f: &Typography, path: String, pic: Picture) {
@@ -1203,7 +1079,7 @@ impl App {
 
     /// All that is on the phone, one row each. (Black as Time Machine, behind which it stands.)
     fn had(&self, f: &Typography) -> Page {
-        let mut page = self.goes(Scr::Had, true);
+        let mut page = App::goes(true);
         page.head("On your phone", "");
         let mut any = false;
         // the newest first
@@ -1313,7 +1189,7 @@ impl App {
     }
 
     fn board(&self) -> Page {
-        let mut page = self.goes(Scr::Board, true);
+        let mut page = App::goes(true);
         page.head("Leaderboard", "");
         let at = self.people.iter().position(|p| p.name.eq_ignore_ascii_case(&self.me));
         let (figure, say) = match at {
@@ -1366,30 +1242,6 @@ impl App {
             page.row(if n > 0 { p::GAP } else { 0.0 }, El::Row { sign: item.sign.clone(), face: false, first: item.name.clone(), second, trail: Trail::Arrow }, Some(Hit::Item(self.number(item))));
         }
         page.height += 40.0;
-        page
-    }
-
-    fn search(&self) -> Page {
-        let mut page = Page { fixed: p::FIELD_Y + FIELD_H, ..Page::new(800.0 - violet::keyboard::HEIGHT, false) };
-        page.at(TX, p::FIELD_Y, TW, FIELD_H, El::Search(Some(self.typed.clone())), Some(Hit::Clear));
-        page.height = p::FIELD_Y + FIELD_H;
-        if self.typed.trim().is_empty() {
-            let w = (p::TW - 3.0 * p::GAP) / 4.0;
-            for (n, (name, sign)) in [("Systems", "system"), CATEGORIES[0], CATEGORIES[1], CATEGORIES[2]].into_iter().enumerate() {
-                page.at(TX + (w + p::GAP) * n as f32, page.height + 8.0, w, 88.0, El::Tile(name, sign), Some(Hit::Cat(if n == 0 { 5 } else { n as u8 - 1 })));
-            }
-            page.height += 96.0;
-            return page;
-        }
-        let hits: Vec<&Item> = self.index.search(&self.typed).into_iter().filter(|i| i.checked).take(8).collect();
-        page.height += 8.0;
-        self.rows(&mut page, &hits);
-        if hits.is_empty() {
-            page.at(X, 204.0, W, 20.0, El::Centre(format!("Nobody has made “{}” yet.", self.typed.trim()), SOFT), None);
-            page.height = page.view - st::KEY_H - 12.0;
-            page.violet(0.0, "Make it with Violet", Hit::Make);
-            page.height = page.view;
-        }
         page
     }
 
@@ -1501,7 +1353,7 @@ impl App {
 
     /// What you made as people will see it, before it is in the store: Edit in its corner, one key at the foot.
     fn yours(&self, f: &Typography) -> Page {
-        let mut page = self.goes(Scr::Page, true);
+        let mut page = App::goes(true);
         if self.job.page.is_none() {
             return page;
         }
@@ -1562,17 +1414,17 @@ impl App {
     pub fn draw_at_rest(&self, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         self.draw_scr(cv, f, fonts, self.scr(), self.list_ref().shown(), false);
     }
-    /// The page under the one in front, how far down it is, and how much of its head is away.
-    pub fn below(&self) -> Option<(Scr, f32, f32)> {
+    /// The page under the one in front, and how far down it is.
+    pub fn below(&self) -> Option<(Scr, f32)> {
         let n = self.stack.len();
         match n {
             0 => None,
-            1 => Some((Scr::Main, self.front.shown(), self.head.up())),
-            _ => Some((self.stack[n - 2].scr, self.stack[n - 2].scroll.shown(), self.stack[n - 2].head.up())),
+            1 => Some((Scr::Main, self.front.list_ref().shown())),
+            _ => Some((self.stack[n - 2].scr, self.stack[n - 2].scroll.shown())),
         }
     }
     pub fn draw_under(&self, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
-        if let Some((scr, off, _)) = self.below() {
+        if let Some((scr, off)) = self.below() {
             self.draw_scr(cv, f, fonts, scr, off, false);
         }
     }
@@ -1584,13 +1436,8 @@ impl App {
             _ => false,
         }
     }
-    /// The field of the search, on its page.
-    pub fn on_field(&self, y: f32) -> bool {
-        (p::FIELD_Y..p::FIELD_Y + FIELD_H).contains(&y)
-    }
-
     /// The pen a page is drawn with, handed to `then`.
-    fn with_pen<R>(&self, f: &Typography, front: bool, then: impl FnOnce(&Pen<Hit, Own>) -> R) -> R {
+    pub(super) fn with_pen<R>(&self, f: &Typography, front: bool, then: impl FnOnce(&Pen<Hit, Own>) -> R) -> R {
         let t = self.t();
         then(&Pen {
             f,
@@ -1601,7 +1448,7 @@ impl App {
             tone: &|h: Hit| if front { self.fading.tone(h) } else { 0.0 },
             pressed: &|h: Hit| if front { self.press.of(&h) } else { Pressed::default() },
             star: self.stars.look(),
-            ask: "Search the OS Store",
+            ask: "",
             face: &|cv: &mut Canvas, name: &str, x, y| self.faces.draw(cv, name, x, y),
             own: &|cv: &mut Canvas, what: &Own, at: [f32; 4], down, pressed| self.own(cv, f, what, at, (down, pressed), t),
             moves: &|what| matches!(what, Own::More(true)),
@@ -1611,7 +1458,7 @@ impl App {
     /// The field one writes in, what stands in it, and its keyboard.
     pub fn written(&self) -> Option<(&Field, &str, &Keyboard)> {
         match self.scr() {
-            Scr::Search => Some((&self.field, &self.typed, &self.keyboard)),
+            Scr::Main if self.front.find.open => Some((&self.front.find.field, &self.front.find.typed, &self.front.find.keyboard)),
             Scr::Edit if self.edit.typing() => Some((&self.edit.field, self.edit.context(), self.edit.keyboard.as_ref()?)),
             _ => None,
         }
@@ -1633,6 +1480,10 @@ impl App {
         if scr == Scr::Time {
             return self.draw_time(cv, f, front);
         }
+        if scr == Scr::Main {
+            self.draw_front(cv, f, fonts, front);
+            return fp::home_indicator(cv);
+        }
         let page = self.page(f, scr);
         if page.full {
             self.draw_full(cv, pressed(Hit::Back));
@@ -1640,7 +1491,6 @@ impl App {
         }
         self.paint(cv, f, &page, off, front);
         match scr {
-            Scr::Search => self.keyboard.draw_grey(cv, fonts),
             Scr::Edit => {
                 self.edit.draw_keys(cv, fonts);
                 if self.edit.ask.value > 0.001 {
@@ -1651,35 +1501,26 @@ impl App {
             }
             _ => {}
         }
-        if !matches!(scr, Scr::Search) {
-            fp::home_indicator(cv);
-        }
+        fp::home_indicator(cv);
     }
 
     /// What moves on the page by itself (its signs, the ring in a key, the caret), drawn again and nothing else; where that was.
-    pub fn breathe(&self, cv: &mut Canvas, f: &Typography) -> Rect {
+    pub fn breathe(&self, cv: &mut Canvas, f: &Typography, fonts: &Fonts) -> Rect {
         let scr = self.scr();
         let mut all = Rect::new(0, 0, 0, 0);
-        if matches!(scr, Scr::Time | Scr::Full) {
+        if matches!(scr, Scr::Time | Scr::Full) || scr == Scr::Main && self.front.moving() {
             return all;
         }
         let (page, off) = (self.page(f, scr), self.list_ref().shown());
         // (nothing under the keyboard)
         let view = st::rect(0.0, 0.0, 360.0, page.view + if page.view < 800.0 { -st::FOOT_EDGE } else { 0.0 });
-        // (the sign in the key at the foot draws itself, as those of the page do)
-        let key = leads_to_time(&page) && !self.still && self.t() < p::RESTS;
-        let [x, y] = Self::machine_sign(f, [X, page::FOOT_KEY, W]);
+        // (the signs in the keys at the foot draw themselves, as those of the page do)
+        let keys = if scr == Scr::Main { self.foot_signs(f) } else { Vec::new() };
         self.with_pen(f, true, |pen| {
             let field = self.written().map_or(Vec::new(), |(field, text, _)| field.lives(text));
-            let key = key.then(|| st::rect(x - 3.0, y - 3.0, PAST + 6.0, PAST + 6.0));
-            if page.half_gone() {
-                self.paint(cv, f, &page, off, true);
-                all = cv.bounds();
-                return;
-            }
-            for part in pen.lively(&page, off).into_iter().chain(field).chain(key).map(|r| r.intersect(view)).filter(|r| !r.is_empty()) {
+            for part in pen.lively(&page, off).into_iter().chain(field).chain(keys).map(|r| r.intersect(view)).filter(|r| !r.is_empty()) {
                 cv.set_clip(part);
-                self.paint(cv, f, &page, off, true);
+                if scr == Scr::Main { self.draw_front(cv, f, fonts, true) } else { self.paint(cv, f, &page, off, true) }
                 all = all.union(part);
             }
         });
@@ -1732,7 +1573,13 @@ impl App {
     }
 
     /// Where on the screen something is drawn otherwise than in the frame before, or than at rest because of a finger; None: all of the
-    /// page, a question is up.
+    /// page, a question is up. `calm`: all of the first page was drawn, and no key on it is touched: then it is only the caret's place.
+    pub fn rooms_if(&self, f: &Typography, calm: bool) -> Option<Vec<Rect>> {
+        if calm && self.scr() == Scr::Main {
+            return Some(self.written().and_then(|(field, text, _)| field.covers(text)).into_iter().collect());
+        }
+        self.rooms(f)
+    }
     pub fn rooms(&self, f: &Typography) -> Option<Vec<Rect>> {
         let scr = self.scr();
         if scr == Scr::Time {
@@ -1742,13 +1589,13 @@ impl App {
             return None;
         }
         let page = self.page(f, scr);
-        if page.half_gone() {
-            return None;
-        }
         let off = self.list_ref().shown();
         let mut out = self.with_pen(f, true, |pen| pen.touched(&page, off, Hit::Back));
         if let Some((seam, [x, y])) = self.seam() {
             out.extend(seam.rooms(x, y));
+        }
+        if scr == Scr::Main {
+            out.extend(self.foot_rooms());
         }
         for q in &page.put {
             match &q.el {
@@ -1764,7 +1611,6 @@ impl App {
 
     fn own(&self, cv: &mut Canvas, f: &Typography, what: &Own, [x, y, w, h]: [f32; 4], (down, pressed): (f32, Pressed), t: f64) {
         match what {
-            Own::Machine => self.machine(cv, f, [x, y, w], pressed, t),
             Own::Board(i, you) => {
                 let Some(who) = self.people.get(*i) else { return };
                 st::tile(cv, x, y, w, h, st::pressed_fill(if *you { st::CHOSEN } else { st::TILE }, st::PRESSED, down));
@@ -1792,17 +1638,17 @@ impl App {
 
     /// The key that leads to Time Machine (841 of the canvas): black, and white on a black page, as every key there that matters. Its sign is a clock that is turned back, drawn with the marker. (The owner, 27
     /// December, of the three small phones that stood in it: "I don't want the icon for the Time Machine to be the phone … I want that to be in our Tell-Violet scribble, rough sketched marker".)
-    fn machine(&self, cv: &mut Canvas, f: &Typography, at: [f32; 3], pressed: Pressed, t: f64) {
-        let look = p::Look::DARK;
-        p::key_ground(cv, at, st::FOOT_CORNER, look, pressed);
+    /// What it says, in this ink, so much of it: the black round it is the foot's (violet's shop/foot.rs).
+    pub(super) fn machine(&self, cv: &mut Canvas, f: &Typography, at: [f32; 3], t: f64, ink: Color, there: f32) {
+        let Some(ink) = p::faint(ink, there) else { return };
         let [left, top] = Self::machine_sign(f, at);
-        p::sign(cv, "time", left, top, PAST, t, self.still, look.ink);
-        f.label(cv, p::key_style(), MACHINE, left + PAST_INK[1] + 12.0, at[1] + (st::KEY_H - p::key_style().line) / 2.0, look.ink);
+        p::sign(cv, "time", left, top, PAST, t, self.still, ink);
+        f.label(cv, p::key_style(), MACHINE, left + PAST_INK[1] + 12.0, at[1] + (bar::HIGH - p::key_style().line) / 2.0, ink);
     }
     /// Where that sign stands in the key: what one sees of it and the word, 12 after it, are together in the middle.
-    fn machine_sign(f: &Typography, [x, y, w]: [f32; 3]) -> [f32; 2] {
+    pub(super) fn machine_sign(f: &Typography, [x, y, w]: [f32; 3]) -> [f32; 2] {
         let both = PAST_INK[1] - PAST_INK[0] + 12.0 + f.width(p::key_style(), MACHINE);
-        [(x + (w - both) / 2.0 - PAST_INK[0]).round(), y + (st::KEY_H - PAST) / 2.0]
+        [(x + (w - both) / 2.0 - PAST_INK[0]).round(), y + (bar::HIGH - PAST) / 2.0]
     }
 
     // ------------------------------------------------------------ touch
@@ -1840,8 +1686,16 @@ impl App {
             let Some(list) = choice.build else { return Some(Ask::WearAgain(choice.worn)) };
             return Some(Ask::Build { how: "back", about: format!("{}", m.at), title: crate::time::title(self, self.time.chosen()), list });
         }
-        // the words of the search or of the field that is open, and what is taken of them
-        if self.scr() == Scr::Search && self.field.touch(&mut self.typed, kind, x, y).is_some() || self.scr() == Scr::Edit && self.edit.touch(kind, x, y) {
+        if self.scr() == Scr::Main {
+            if let Some(hit) = self.touch_front(f, kind, x, y, t_us) {
+                return self.act(f, hit?);
+            }
+            let ask = self.touch_page(f, kind, x, y, t_us, now);
+            self.touched_front(f, kind, ask.is_none());
+            return ask;
+        }
+        // the words of the field that is open, and what is taken of them
+        if self.scr() == Scr::Edit && self.edit.touch(kind, x, y) {
             self.cancel_touch();
             self.quiet = kind != TOUCH_UP;
             return None;
@@ -1852,6 +1706,10 @@ impl App {
             self.down = None;
             return None;
         }
+        self.touch_page(f, kind, x, y, t_us, now)
+    }
+    /// A finger on what scrolls, and on what stands over that.
+    fn touch_page(&mut self, f: &Typography, kind: u16, x: f32, y: f32, t_us: u64, now: Instant) -> Option<Ask> {
         match kind {
             TOUCH_DOWN => {
                 self.lead = None;
@@ -2032,6 +1890,7 @@ impl App {
     }
     pub fn cancel_touch(&mut self) {
         self.lets_go();
+        self.front.lifted();
         if self.down.take().is_some_and(|d| d.turns.is_some_and(|t| t.1)) {
             self.turn.to(self.turn.value.round(), 0.0);
         }
@@ -2058,22 +1917,18 @@ impl App {
             Hit::Back => Ask::Close,
             Hit::Do | Hit::Try | Hit::Done | Hit::Go | Hit::Instead | Hit::Remove(_) | Hit::Renew(_) | Hit::Again | Hit::Own(_) if self.job.state == State::Leaving => return None,
             Hit::Plus => Ask::Open(Scr::Add),
-            Hit::Cols => Ask::Cols,
-            Hit::Search => {
-                self.typed.clear();
-                self.keyboard = Keyboard::with_action("search").without_emoji().leading();
-                self.field.clear();
-                Ask::Open(Scr::Search)
-            }
-            Hit::Clear => {
-                if self.typed.is_empty() {
-                    return Some(Ask::Close);
+            Hit::Kinds | Hit::Fold | Hit::Search | Hit::Clear | Hit::Of(_) => {
+                match hit {
+                    Hit::Kinds => self.grows(true),
+                    // (the way back is out of the search first)
+                    Hit::Fold if !self.front.find.open => self.grows(false),
+                    Hit::Search => self.searches(f, true),
+                    Hit::Of(n) => self.turns_to(f, n as usize),
+                    _ => self.searches(f, false),
                 }
-                self.typed.clear();
                 return None;
             }
             Hit::Item(i) => Ask::Open(Scr::Item(i)),
-            Hit::Cat(k) => Ask::Open(Scr::Cat(k)),
             Hit::Person(i) => Ask::Open(Scr::Person(i)),
             Hit::Maker => match page {
                 Scr::Item(i) => Ask::Open(Scr::Person(i)),
@@ -2159,7 +2014,7 @@ impl App {
                 self.stars.turn(&item.repo, if self.index.github { item.stars as u32 } else { 0 });
                 return None;
             }
-            Hit::Time => {
+            Hit::Time | Hit::Yours => {
                 self.time.start(0);
                 Ask::Open(Scr::Time)
             }
@@ -2213,7 +2068,7 @@ impl App {
                 Ask::Shoot(n as usize)
             }
             Hit::Done => return None,
-            Hit::Make => Ask::Make(if page == Scr::Search { self.typed.trim().to_string() } else { String::new() }),
+            Hit::Make => Ask::Make(if page == Scr::Main && self.front.find.finding() { self.front.find.typed.trim().to_string() } else { String::new() }),
             Hit::Retry => Ask::Refresh,
             Hit::Violet => Ask::Violet,
         })
@@ -2227,7 +2082,10 @@ impl App {
             Scr::Item(i) => self.item(i).map(|item| self.new_leaf(item)),
             _ => None,
         };
-        self.stack.push(Over { scr, scroll: Scroller::new(800.0, 0.0), head: Head::default(), leaf });
+        if self.stack.is_empty() {
+            self.front.settle();
+        }
+        self.stack.push(Over { scr, scroll: Scroller::new(800.0, 0.0), leaf });
         self.since = Instant::now();
         self.stands(scr);
         self.fit(f);
@@ -2235,9 +2093,10 @@ impl App {
 
     /// The lists know how far they scroll (after something on the page changed).
     pub fn fit(&mut self, f: &Typography) {
+        self.front.laid_anew();
+        self.stock();
         let page = self.page(f, self.scr());
         let (view, max) = (page.view, page.max());
-        self.most = max;
         // (the keyboard goes, and the page stood further up than it can without it: it comes down with it)
         let (at, held) = (self.list_ref().offset(), self.list_ref().moving() || self.list_ref().tracking());
         if self.scr() == Scr::Edit && self.edit.goes_down() && at > max {
@@ -2245,6 +2104,9 @@ impl App {
                 self.edit.rides(at, max);
             }
             return self.list().resize(view, at);
+        }
+        if self.scr() == Scr::Main && self.front.find.finding() {
+            return self.front.find.fit(view, max);
         }
         self.list().resize(view, max);
     }
@@ -2272,7 +2134,7 @@ mod tests {
         assert_eq!(shown(&app), ["made/snow", "made/night"], "what was never built is not there; what is in the store and not in its list yet is");
         assert!(app.loading, "the list itself is still on its way");
         // its page stays open while the store's list comes in, and the store's own takes the place of the Mac's
-        app.stack.push(Over { scr: Scr::Item(0), scroll: Scroller::new(800.0, 0.0), head: Head::default(), leaf: None });
+        app.stack.push(Over { scr: Scr::Item(0), scroll: Scroller::new(800.0, 0.0), leaf: None });
         let there = Item { repo: "Ann/violet-night".into(), commit, name: "night".into(), checked: true, ..Item::default() };
         app.learn(Index { items: vec![there], github: true });
         assert_eq!(shown(&app), ["Ann/violet-night", "made/snow"]);
@@ -2287,7 +2149,7 @@ mod tests {
         let shot = |n: &str| crate::job::Shot { name: n.into(), at: format!("/tmp/{n}") };
         let page = Mine { id: "snow".into(), name: "Snow".into(), line: "It snows".into(), text: "Slowly.".into(), category: "Fun".into(), shots: vec![shot("phone.png")], ..Mine::default() };
         app.heard(Job { state: State::Page, how: "publish".into(), about: "snow".into(), page: Some(page), ..Job::default() });
-        app.stack.push(Over { scr: Scr::Page, scroll: Scroller::new(800.0, 0.0), head: Head::default(), leaf: None });
+        app.stack.push(Over { scr: Scr::Page, scroll: Scroller::new(800.0, 0.0), leaf: None });
         app
     }
 
@@ -2544,7 +2406,7 @@ mod tests {
                 s.t += std::time::Duration::from_micros(16_667);
                 violet::frame::stands_at(Some(s.t));
                 s.app.flow(s.t);
-                s.app.breathe(&mut s.cv, &f);
+                s.app.breathe(&mut s.cv, &f, &fonts);
             }
             let whole = s.whole();
             // (the arc of the step that goes on turns by the computer's own clock)
@@ -2574,10 +2436,10 @@ mod tests {
     fn in_a_list_a_light_runs_through_how_much_of_it_is_there() {
         let _look = violet::faceplate::look::hold_worn();
         let (f, fonts) = (Typography::load(), Fonts::load());
-        let mut s = Stage::new(&f, &fonts, |a| a.open(&f, Scr::Cat(6)));
+        let mut s = Stage::new(&f, &fonts, |_| {});
         s.job(State::Working, "install", "ann/Snow", 47);
-        let shares = |a: &App| a.page(&f, a.scr()).put.iter().filter_map(|q| if let El::Row { trail: Trail::Share(share), first, .. } = &q.el { Some((first.clone(), *share)) } else { None }).collect::<Vec<_>>();
-        assert_eq!(shares(&s.app), [("Snow".to_string(), 0.47)]);
+        let shares = |a: &App| a.page(&f, a.scr()).put.iter().filter_map(|q| if let El::Row { trail: Trail::Share(share), second, .. } = &q.el { Some((second.clone(), *share)) } else { None }).collect::<Vec<_>>();
+        assert_eq!(shares(&s.app), [("Installing".to_string(), 0.47)]);
         let (mut lit, mut rest) = (0, 0);
         for _ in 0..240 {
             match &s.go(1)[..] {
@@ -2723,7 +2585,7 @@ mod tests {
         app.now = 90_000_000;
         app.time.fill((0..4).map(|n| Moment { at: 90_000_000 - 3600 * n as i64, list: vec![(Ref { repo: format!("a/{n}"), commit: "c".into() }, names[n].into(), "dots".into())] }).collect());
         app.deepen(true);
-        app.stack.push(Over { scr: Scr::Time, scroll: Scroller::new(800.0, 0.0), head: Head::default(), leaf: None });
+        app.stack.push(Over { scr: Scr::Time, scroll: Scroller::new(800.0, 0.0), leaf: None });
         let shot = |app: &App| {
             let mut cv = Canvas::new(violet::W, violet::H);
             app.draw(&mut cv, &f, &Fonts::load());
@@ -2781,7 +2643,7 @@ mod tests {
         // they are in the store while its list is still on its way, and the list does not take them out
         let firsts = |a: &App, scr| a.page(&f, scr).put.into_iter().filter_map(|q| if let El::Row { first, .. } = q.el { Some(first) } else { None }).collect::<Vec<_>>();
         let phones: Vec<_> = app.page(&f, Scr::Main).put.into_iter().filter_map(|q| if let El::Phone { first, .. } = q.el { Some(first) } else { None }).collect();
-        assert_eq!(phones, newest(&["Smoke", "Hill", "Slim", "At your thumb"])[..4]);
+        assert_eq!(phones, ships::items().into_iter().map(|i| i.name).collect::<Vec<_>>());
         let snow = Item { repo: "ann/snow".into(), commit: "c".repeat(40), name: "Snow".into(), checked: true, ..Item::default() };
         app.learn(Index { items: vec![snow.clone()], github: true });
         assert!(app.index.items.len() == ships::items().len() + 1 && app.knows(&Index { items: vec![snow], github: true }), "the same list again is nothing new");
@@ -2879,10 +2741,6 @@ mod tests {
         app
     }
     /// The keys on the page in front, each by its word, where it is and what presses it.
-    /// Those that are there on every phone, and before them the round keys, and the volume in its card where the look has a setting for it (ships.rs).
-    fn newest(all: &[&'static str]) -> Vec<&'static str> {
-        ["Round keys"].into_iter().chain(ships::form("own.volume/card").map(|_| "Volume card")).chain(all.iter().copied()).collect()
-    }
     fn keys(app: &App, f: &Typography) -> Vec<(String, [f32; 2], Option<Hit>)> {
         let word = |q: &page::Put<Hit, Own>| match &q.el {
             El::Key { says, .. } if !says.ring => Some(says.word.clone()),
@@ -2905,30 +2763,33 @@ mod tests {
         let mut app = shop("", &f);
         let page = app.page(&f, Scr::Main);
         let phones: Vec<_> = page.put.iter().filter_map(|q| if let El::Phone { first, second, .. } = &q.el { Some((first.as_str(), second.as_str(), q.x, q.y)) } else { None }).collect();
-        assert_eq!(phones.iter().map(|p| p.0).collect::<Vec<_>>(), newest(&["Smoke", "Hill", "Slim", "At your thumb"])[..4]);
+        // (28 December: "in the New section add not just the four but let's add all that we have there")
+        assert_eq!(phones.iter().map(|p| p.0).collect::<Vec<_>>(), ships::items().iter().map(|i| i.name.as_str()).collect::<Vec<_>>());
+        assert_eq!(phones.iter().map(|p| p.0).skip_while(|n| *n != "Smoke").take(3).collect::<Vec<_>>(), ["Smoke", "Hill", "Slim"]);
         assert!(phones.iter().all(|p| p.1 == if p.0 == "Hill" { "On your phone" } else { "@Leanderlorenzo" }), "{phones:?}");
         assert!(phones[0].3 == phones[1].3 && phones[2].3 == phones[3].3 && phones[2].3 > phones[0].3 && phones[0].2 < phones[1].2, "two in a row: {phones:?}");
         assert!(!page.put.iter().any(|q| matches!(q.el, El::Row { .. })), "and nothing has to be said before them");
         // Time Machine is a key at the foot of the glass, wherever the page is
         for off in [0.0, 300.0, page.max()] {
-            app.front.set(off);
-            assert_eq!(app.hit(&f, 180.0, 756.0), Some((Hit::Time, false)), "{off}");
+            app.front.list().set(off);
+            assert_eq!(app.touch(&f, TOUCH_DOWN, 180.0, 756.0, 1_000), None);
+            assert_eq!((app.pressed, app.touch(&f, TOUCH_UP, 180.0, 756.0, 60_000)), (Some(Hit::Time), Some(Ask::Open(Scr::Time))), "{off}");
         }
         assert_eq!(app.act(&f, Hit::Time), Some(Ask::Open(Scr::Time)));
-        app.front.set(0.0);
+        app.front.list().set(0.0);
         assert_eq!((app.hit(&f, 34.0, 66.0), app.act(&f, Hit::Board)), (Some((Hit::Board, true)), Some(Ask::Open(Scr::Board))));
-        // and its head, when it is there: both keys and the search are where they are wherever the page is, what is under them is not touched there, and one can push the page from them
-        for off in [0.0, 300.0, page.max()] {
-            app.front.set(off);
-            assert_eq!([(34.0, 66.0), (326.0, 66.0), (180.0, 122.0)].map(|(x, y)| app.hit(&f, x, y)), [Hit::Board, Hit::Plus, Hit::Search].map(|h| Some((h, true))), "{off}");
+        // and its head at the page's: both keys go with it, and one can push the page from them
+        for off in [0.0f32, 30.0] {
+            app.front.list().set(off);
+            assert_eq!([(34.0, 66.0), (326.0, 66.0)].map(|(x, y)| app.hit(&f, x, y - off)), [Hit::Board, Hit::Plus].map(|h| Some((h, true))), "{off}");
         }
-        app.front.set(0.0);
-        // New, then the categories; and each category that has something of it
-        let parts: Vec<String> = page.put.iter().filter_map(|q| if let El::Part(name, _) = &q.el { Some(name.clone()) } else { None }).collect();
-        assert_eq!(parts, ["New", "Categories"]);
-        let in_ = |k: u8| app.page(&f, Scr::Cat(k)).put.into_iter().filter_map(|q| if let El::Phone { first, .. } | El::Row { first, .. } = q.el { Some(first) } else { None }).collect::<Vec<_>>();
-        assert_eq!([in_(0), in_(1), in_(2)], [newest(&["Smoke", "Hill", "Slim", "Loop", "Crayon", "Pebble", "Thread"]), vec![], vec!["At your thumb", "From below", "At the side"]]);
-        assert_eq!(in_(6).len(), ships::items().len(), "all that is new");
+        for off in [300.0, page.max()] {
+            app.front.list().set(off);
+            assert!([(34.0, 66.0), (326.0, 66.0)].iter().all(|(x, y)| !matches!(app.hit(&f, *x, *y), Some((Hit::Board | Hit::Plus, _)))), "{off}: nothing of it stays");
+        }
+        app.front.list().set(0.0);
+        // no word over them (the owner, 28 December), and no page of names; the kinds that have something in them stand in the bar (`the_kinds_stand_in_a_bar_that_folds`)
+        assert!(!page.put.iter().any(|q| matches!(q.el, El::Part(..) | El::Sub(_) | El::Tile(..) | El::Search(_))));
     }
 
     /// (The owner, 27 December: "I want that to be in our Tell-Violet scribble, rough sketched marker".) The clock in Time Machine's key draws itself as the store comes, moves a little and rests; it and the word are
@@ -2943,9 +2804,9 @@ mod tests {
             let mut cv = Canvas::new(violet::W, violet::H);
             app.draw(&mut cv, &f, &fonts);
             app.since = Instant::now() - std::time::Duration::from_secs_f32(t);
-            (cv, app.breathe(&mut Canvas::new(violet::W, violet::H), &f))
+            (cv, app.breathe(&mut Canvas::new(violet::W, violet::H), &f, &fonts))
         };
-        let [left, top] = App::machine_sign(&f, [X, page::FOOT_KEY, W]);
+        let [left, top] = App::machine_sign(&f, [X, bar::TOP, foot::OTHER]);
         let sign = st::rect(left, top, PAST, PAST);
         let ink = |cv: &Canvas| (sign.y0..sign.y1).flat_map(|y| (sign.x0..sign.x1).map(move |x| (x, y))).map(|(x, y)| cv.get(x, y) & 255).sum::<u32>();
         let drawn: Vec<u32> = [0.05, 0.25, 0.45, 0.8].map(|t| ink(&at(t).0)).into();
@@ -2953,8 +2814,8 @@ mod tests {
         assert!(at(0.3).1.contains(sign.x0 + 20, sign.y0 + 20) && at(6.0).1.is_empty(), "drawn again while it moves, and not after that");
         let rests = at(6.0).0;
         assert!(rests.px[..] == at(9.0).0.px[..]);
-        let lit: Vec<i32> = (40..680).filter(|x| (sign.y0 - 4..sign.y1 + 4).any(|y| rests.get(*x, y) & 255 > 100)).collect();
-        let (a, b) = (lit[0] - 24, 696 - lit[lit.len() - 1]);
+        let lit: Vec<i32> = (40..540).filter(|x| (sign.y0 - 4..sign.y1 + 4).any(|y| rests.get(*x, y) & 255 > 100)).collect();
+        let (a, b) = (lit[0] - 24, 552 - lit[lit.len() - 1]);
         assert!((a - b).abs() <= 3, "in the middle: {a} and {b} from its ends");
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
     }
@@ -2969,13 +2830,18 @@ mod tests {
         let long = "Droplets on every page"; // (22 letters; 24 is the most a name has)
         let item = |name: &str, by: &str| Item { repo: format!("{by}/{name}"), commit: "c".repeat(40), name: name.into(), by: by.into(), category: "Looks".into(), checked: true, ..Item::default() };
         app.index.items.extend([item(long, "ann"), item("Snow", "ann"), item("Night", "somebody-with-a-long-name")]);
-        app.three = true;
-        let looks: Vec<[String; 2]> = app.page(&f, Scr::Cat(0)).put.into_iter().filter_map(|q| if let El::Phone { first, second, .. } = q.el { Some([first, second]) } else { None }).collect();
+        app.mine = app.index.items.iter().map(|i| Mine { id: i.name.clone(), name: i.name.clone(), ..Mine::default() }).collect();
+        let looks: Vec<[String; 2]> = app.page(&f, Scr::Add).put.into_iter().filter_map(|q| if let El::Phone { first, second, .. } = q.el { Some([first, second]) } else { None }).collect();
         for line in looks.iter().flatten().flat_map(|l| l.split('\n')) {
             assert_eq!(f.fit(p::body(), line, page::under(page::THREE)), *line, "cut");
         }
-        let says = |name: &str| looks.iter().find(|l| l[0].replace('\n', " ") == name).map(|l| l[1].as_str());
-        assert_eq!([says("Hill"), says("Slim"), says(long), says("Snow"), says("Night")], [Some("On your phone"), Some(""), Some(""), Some("@ann"), Some("")]);
+        assert!(looks.iter().any(|l| l[0].contains('\n') && l[0].replace('\n', " ") == long), "{looks:?}");
+        // and of the store's own, two across, a name has one line, as wide as the phone
+        for q in app.page(&f, Scr::Main).put {
+            if let El::Phone { first, .. } = q.el {
+                assert!(!first.contains('\n') && f.width(p::body(), &first) <= page::under(page::TWO), "{first}");
+            }
+        }
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
     }
 
@@ -2988,9 +2854,10 @@ mod tests {
         let mut app = shop("", &f);
         let said = |a: &App| -> Vec<String> {
             let page = a.page(&f, Scr::Main);
-            let new = page.put.iter().find(|q| matches!(&q.el, El::Part(n, _) if n == "New")).unwrap().y;
-            assert!(new == 168.0 || page.put.iter().filter(|q| q.y + q.h <= new && q.y > 148.0).all(|q| q.y >= 168.0 && new >= q.y + q.h + 28.0), "with room over and under it");
-            page.put.into_iter().filter(|q| q.y > 148.0 && q.y < new).filter_map(|q| match q.el {
+            // (where the first phone's edge begins)
+            let new = page.put.iter().find(|q| matches!(q.el, El::Phone { .. })).unwrap().y - 4.0;
+            assert!((new - st::BELOW).abs() < 0.51 || page.put.iter().filter(|q| q.y + q.h <= new && q.y > 88.0).all(|q| q.y >= 108.0 && new >= q.y + q.h + 31.5), "with room over and under it: {new}");
+            page.put.into_iter().filter(|q| q.y > 88.0 && q.y < new).filter_map(|q| match q.el {
                 El::Row { first, second, trail, .. } => Some(format!("{first} | {second} | {}", match trail { Trail::Pill(w, _) => w.to_string(), Trail::Share(s) => format!("{:.0}%", s * 100.0), _ => String::new() })),
                 El::Text(lines, _) => Some(lines.join(" ")),
                 El::Key { says, .. } => Some(format!("[{}]", says.word)),
@@ -3004,7 +2871,7 @@ mod tests {
         app.learn(Index { items: vec![snow], github: true });
         app.job = Job { state: State::Working, how: "install".into(), about: "ann/snow".into(), title: "Snow".into(), pct: 40, ..Job::default() };
         assert_eq!(said(&app), ["Snow | Installing | 40%"]);
-        assert!(matches!(app.hit(&f, 100.0, 210.0), Some((Hit::Item(n), true)) if app.item(n).unwrap().name == "Snow"));
+        assert!(matches!(app.hit(&f, 100.0, 150.0), Some((Hit::Item(n), true)) if app.item(n).unwrap().name == "Snow"));
         app.job.state = State::Restart;
         assert_eq!(said(&app), ["Snow | There after the restart | ", "[Restart]"]);
         assert_eq!(app.act(&f, Hit::Done), Some(Ask::Restart));
@@ -3130,81 +2997,83 @@ mod tests {
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
     }
 
-    /// (The owner, 28 December: "search bar, leaderboard, plus button etc changes color on scroll and at the same time don't like that being sticky, it should just reappear when scrolling up".) A finger on the store's first page, and on a
-    /// category's: the head goes with it and is away, comes with it as soon as it turns, wherever the page is, and stops when it is whole; let go half way it goes on to the nearer side. All of it as the loop runs it.
+    /// (The owner, 28 December, of a head that came back over the page as soon as one scrolled up: "it comes down but not the way I wanted and also I dont really like that either we make it smoothly or we don't have it come down
+    /// at all".) A finger on the store's first page, and on a maker's, down, up again a little, and thrown back to the top, as the loop runs it: in every picture all of the glass under the soft edge is the page as it lies at
+    /// rest, moved up by as far as it is. So nothing comes over it, and at the top the head is there again.
     #[test]
-    fn the_head_goes_with_the_page_and_comes_back_when_one_scrolls_up() {
+    fn the_head_goes_with_the_page_and_never_comes_down_over_it() {
         let _look = violet::faceplate::look::hold_worn();
         fp::look::exchange(std::env::var_os("DARK").is_some());
         let (f, fonts) = (Typography::load(), Fonts::load());
-        for (name, scr, high) in [("store", Scr::Main, FIELD + FIELD_H), ("looks", Scr::Cat(0), page::HEAD)] {
+        for (name, scr) in [("store", Scr::Main), ("a maker", Scr::Person(0))] {
             let mut s = Stage::new(&f, &fonts, |a| {
                 *a = shop("", &f);
+                a.people = vec![board::Person { name: "Leanderlorenzo".into(), points: 9 }];
                 if scr != Scr::Main {
                     a.open(&f, scr);
                 }
                 for pic in a.index.items.iter().map(|i| i.picture.clone()).collect::<Vec<_>>() {
                     a.pics.insert(pic.clone(), ships::picture(&pic).unwrap());
                 }
+                a.since -= std::time::Duration::from_secs(20);
             });
             s.app.fit(&f);
             let shots = std::env::var_os("OSSTORE_SHOTS");
             let shot = std::cell::Cell::new(0);
-            // one frame, with what a finger does in it
-            let frame = |s: &mut Stage, touch: Option<(u16, f32)>| -> [f32; 2] {
+            let first = s.whole();
+            let low = fp::px(fp::edges::TIME_LOW) as usize;
+            // (what stands at the foot is not the page's)
+            let foot = fp::px(bar::TOP - fp::edges::BEFORE) as usize;
+            let mut frame = |s: &mut Stage, touch: Option<(u16, f32)>| -> f32 {
                 s.t += std::time::Duration::from_micros(16_667);
                 violet::frame::stands_at(Some(s.t));
                 if let Some((kind, y)) = touch {
-                    s.app.touch(&f, kind, 300.0, y, violet::faceplate::scroll::stamp(0, s.t));
+                    s.app.touch(&f, kind, 180.0, y, violet::faceplate::scroll::stamp(0, s.t));
                 }
-                // (whether it still moves is asked of the clock on the wall, which has nothing to do with the time of these frames)
                 if s.app.list_ref().moving() || s.app.list_ref().tracking() {
                     s.app.list().step(s.t);
                 }
-                s.app.heads(s.t);
                 s.app.flow(s.t);
+                s.app.pressed = None;
+                s.app.fading.clear();
                 s.cv = s.whole();
                 if let Some(dir) = &shots {
                     crate::shot(&s.cv, std::path::Path::new(dir), &format!("head-{name}-{:03}", shot.replace(shot.get() + 1)));
                 }
-                [s.app.up(), s.app.list_ref().shown()]
-            };
-            // a finger that goes from y by dy, rests there, and is lifted
-            let push = |s: &mut Stage, y: f32, dy: f32, frames: usize| -> Vec<[f32; 2]> {
-                let mut all = vec![[s.app.up(), s.app.list_ref().shown()]];
-                all.push(frame(s, Some((TOUCH_DOWN, y))));
-                for k in 1..=frames {
-                    all.push(frame(s, Some((TOUCH_MOVE, y + dy * k as f32 / frames as f32))));
-                }
-                (0..14).for_each(|_| all.push(frame(s, Some((TOUCH_MOVE, y + dy)))));
-                all
-            };
-            // (from the search field too, which is a part of the page)
-            let down = push(&mut s, if scr == Scr::Main { 122.0 } else { 400.0 }, -90.0, 10);
-            assert!(s.app.pressed.is_none() && down.iter().all(|p| p[0] == p[1]), "{name}: with the page: {down:?}");
-            assert!(down.last().unwrap()[0] > 70.0);
-            let away = push(&mut s, 700.0, -500.0, 20);
-            assert_eq!(away.last().unwrap()[0], high, "{name}: away: {away:?}");
-            let turns = push(&mut s, 300.0, 60.0, 12);
-            let far = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0] - (a[1] - b[1])).abs();
-            assert!(turns.windows(2).filter(|w| w[0][0] < high).all(|w| far(w[0], w[1]) < 0.01) && far(turns[0], *turns.last().unwrap()) <= 4.5, "{name}: it comes as the page does: {turns:?}");
-            let whole = push(&mut s, 300.0, 170.0, 20);
-            let last = *whole.last().unwrap();
-            assert!(last[0] == 0.0 && last[1] > 200.0, "{name}: whole, far down the page: {last:?}");
-            assert_eq!(s.app.hit(&f, 34.0, 66.0).map(|h| h.0), Some(if scr == Scr::Main { Hit::Board } else { Hit::Back }));
-            // half way, and let go
-            for (dy, to) in [(-0.3 * high, 0.0), (-0.7 * high, high)] {
-                let half = push(&mut s, 400.0, dy - 10.0, 12).last().unwrap()[0];
-                assert!(half > 0.0 && half < high, "{name}: {half}");
-                let mut way = vec![half, frame(&mut s, Some((TOUCH_UP, 400.0 + dy - 10.0)))[0]];
                 let off = s.app.list_ref().shown();
-                while s.app.heads_move() {
-                    way.push(frame(&mut s, None)[0]);
-                    assert!(way.len() < 50);
+                let up = fp::px(off);
+                for y in (low..foot.min(foot.saturating_add_signed(-up as isize))).step_by(3) {
+                    let of = y as i32 + up;
+                    if (0..violet::H as i32).contains(&of) {
+                        assert!(s.cv.px[y * violet::W..(y + 1) * violet::W] == first.px[of as usize * violet::W..(of as usize + 1) * violet::W], "{name}: {off} down, row {y}: the page as it is");
+                    }
                 }
-                assert!(way.windows(2).all(|w| (w[1] - w[0]) * (to - half) >= 0.0) && *way.last().unwrap() == to && s.app.list_ref().shown() == off, "{name}: {way:?}");
+                off
+            };
+            let mut push = |s: &mut Stage, y: f32, dy: f32, frames: usize| {
+                frame(s, Some((TOUCH_DOWN, y)));
+                (1..=frames).for_each(|k| drop(frame(s, Some((TOUCH_MOVE, y + dy * k as f32 / frames as f32)))));
+            };
+            // (from its head too, which is a part of the page)
+            push(&mut s, if scr == Scr::Main { 66.0 } else { 400.0 }, -90.0, 10);
+            assert!(s.app.pressed.is_none() && s.app.list_ref().shown() > 70.0);
+            push(&mut s, 700.0, -500.0, 20);
+            let down = s.app.list_ref().shown();
+            // up again, and nothing of the head is there: what is touched is the page
+            push(&mut s, 300.0, 90.0, 12);
+            assert!(down - s.app.list_ref().shown() > 70.0 && s.app.list_ref().shown() > 300.0);
+            assert!(!s.app.hit(&f, 34.0, 66.0).is_some_and(|h| matches!(h.0, Hit::Board | Hit::Back)), "{name}");
+            // all the way up
+            push(&mut s, 100.0, 600.0, 14);
+            s.app.touch(&f, TOUCH_UP, 180.0, 700.0, violet::faceplate::scroll::stamp(0, s.t));
+            for _ in 0..120 {
+                s.t += std::time::Duration::from_micros(16_667);
+                violet::frame::stands_at(Some(s.t));
+                s.app.list().step(s.t);
             }
-            assert!(!s.app.list_ref().moving() && s.app.rooms(&f).is_some_and(|r| r.is_empty()), "and nothing is drawn any more");
+            assert_eq!(s.app.list_ref().shown(), 0.0);
+            assert_eq!(s.app.hit(&f, 34.0, 66.0).map(|h| h.0), Some(if scr == Scr::Main { Hit::Board } else { Hit::Back }), "{name}: there again");
+            assert!(s.whole().px[..] == first.px[..]);
         }
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
     }
@@ -3224,7 +3093,7 @@ mod tests {
                 (x, t) = (x + step, t + 16_667);
                 s.app.touch(&f, TOUCH_MOVE, x, 300.0, t);
                 let wide = s.go(1).iter().map(|r| r.width()).max().unwrap_or(0);
-                assert!(step.abs() > 60.0 || wide <= 468, "{wide}");
+                assert!(step.abs() > 60.0 || wide <= 408, "{wide}");
                 assert!(s.cv.px[..] == s.whole().px[..], "{step} {x}");
             }
             s.app.touch(&f, TOUCH_UP, x, 300.0, t + 16_667);
@@ -3336,14 +3205,14 @@ mod tests {
         let f = Typography::load();
         let mut app = shop("", &f);
         app.still = true;
-        let wide: Vec<f32> = app.page(&f, Scr::Main).put.iter().filter(|q| q.hit.is_some() && q.w > 250.0 && q.y < 700.0).map(|q| q.y + q.h / 2.0).collect();
+        let wide: Vec<f32> = app.page(&f, Scr::Main).put.iter().filter(|q| q.hit.is_some() && q.w > 100.0 && q.y + q.h / 2.0 < 700.0).map(|q| q.y + q.h / 2.0).collect();
         assert!(!wide.is_empty());
         for y in wide {
             app.touch(&f, TOUCH_DOWN, 90.0, y, 1_000);
             for k in 1..=10 {
                 app.touch(&f, TOUCH_MOVE, 90.0 + 14.0 * k as f32, y + 0.4 * k as f32, 1_000 + 12_000 * k);
             }
-            assert_eq!((app.touch(&f, TOUCH_UP, 230.0, y + 4.0, 140_000), app.scr()), (None, Scr::Main), "at {y}");
+            assert_eq!((app.touch(&f, TOUCH_UP, 230.0, y + 4.0, 140_000), app.scr(), app.front.kind()), (None, Scr::Main, crate::front::Kind::All), "at {y}");
             app.list().set(0.0);
             app.touch(&f, TOUCH_DOWN, 90.0, y, 900_000);
             assert!(app.pressed.is_some(), "a finger on it at {y} presses it");
@@ -3586,28 +3455,31 @@ mod tests {
         let (f, fonts) = (Typography::load(), Fonts::faceplate());
         violet::clip::own("bright");
         let mut app = App::new(Index::default(), Installed::default());
-        app.open(&f, Scr::Search);
-        for c in "dark nights".chars() {
-            app.field.press(&mut app.keyboard, Key::Typed(c), &mut app.typed, 40);
-        }
+        app.fit(&f);
+        app.act(&f, Hit::Search);
+        app.front.find.keyboard.stand();
+        app.front.settle();
+        "dark nights".chars().for_each(|c| app.typed_key(&f, Key::Typed(c)));
         let runs = |app: &mut App, ms: u64| goes(app, &f, &fonts, ms, "osstore-taken");
         let tap = |app: &mut App, x: f32, y: f32| touched(app, &f, x, y);
         runs(&mut app, 20);
-        let line = p::FIELD_Y + FIELD_H / 2.0;
+        // (the field stands on the keyboard)
+        let line = bar::TOP - violet::keyboard::FOOT_WAY + bar::HIGH / 2.0;
         for _ in 0..2 {
-            tap(&mut app, X + 56.0, line);
+            tap(&mut app, 68.0 + 14.0, line);
             runs(&mut app, 40);
         }
         runs(&mut app, 400);
-        assert_eq!(app.field.taken(&app.typed), "dark");
-        let paste = app.field.word_at(Word::Paste).expect("it can be put in");
+        let find = |app: &App| (app.front.find.field.taken(&app.front.find.typed).to_string(), app.front.find.typed.clone());
+        assert_eq!(find(&app).0, "dark");
+        let paste = app.front.find.field.word_at(Word::Paste).expect("it can be put in");
         tap(&mut app, paste.0, paste.1);
-        assert_eq!((app.typed.as_str(), app.scr()), ("bright nights", Scr::Search));
-        app.field.press(&mut app.keyboard, Key::Typed('!'), &mut app.typed, 40);
-        assert_eq!(app.typed, "bright! nights", "one writes where the caret is");
-        // the cross still empties it
+        assert_eq!((find(&app).1.as_str(), app.scr()), ("bright nights", Scr::Main));
+        app.typed_key(&f, Key::Typed('!'));
+        assert_eq!(find(&app).1, "bright! nights", "one writes where the caret is");
+        // the cross ends it
         runs(&mut app, 20);
-        tap(&mut app, TX + TW - FIELD_H / 2.0, line);
-        assert_eq!(app.typed, "");
+        tap(&mut app, 316.0, line);
+        assert_eq!((find(&app).1.as_str(), app.front.find.open, app.front.whole), ("", false, false), "and there are the two keys again");
     }
 }

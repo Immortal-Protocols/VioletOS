@@ -12,15 +12,15 @@ use violet::{
     Canvas, Fonts,
 };
 
-/// All that says how the page under the one in front looks: which it is, how far down and how much of its head is away, as of when, in which light.
-type Under = (usize, [i32; 2], u32, bool);
+/// All that says how the page under the one in front looks: which it is, how far down, as of when, in which light.
+type Under = (usize, i32, u32, bool);
 
 pub struct Turns {
     pub pages: Pages<Under>,
     /// How often something on the pages became another: a picture of one is as of then.
     pub asof: u32,
-    /// How far down the page that will be there in the end is on its picture, and how much of its head is away; and where the one on its way was shown last.
-    off: [f32; 2],
+    /// How far down the page that will be there in the end is on its picture; and where the one on its way was shown last.
+    off: f32,
     shown: Option<f32>,
 }
 
@@ -35,7 +35,7 @@ pub struct Touched {
 
 impl Turns {
     pub fn begin() -> Turns {
-        Turns { pages: Pages::begin(), asof: 0, off: [0.0; 2], shown: None }
+        Turns { pages: Pages::begin(), asof: 0, off: 0.0, shown: None }
     }
 
     /// Whether a finger that comes down at (x, y) may swipe the page back.
@@ -46,15 +46,15 @@ impl Turns {
     /// The page in front has been opened just now; `glass` shows the one it opened from.
     pub fn opens(&mut self, app: &App, f: &Typography, fonts: &Fonts, glass: &Canvas, now: Instant) {
         self.pages.opens(glass, now, |c| app.draw(c, f, fonts));
-        (self.off, self.shown) = (stands(app), None);
+        (self.off, self.shown) = (app.list_ref().shown(), None);
     }
     /// The page in front is about to go off the one under it.
     pub fn takes(&mut self, app: &mut App, f: &Typography, fonts: &Fonts, glass: &Canvas, now: Instant) {
         let pressed = app.rooms(f);
         app.rests();
-        let Some((scr, off, up)) = app.below() else { return };
+        let Some((scr, off)) = app.below() else { return };
         app.stands(scr);
-        (self.off, self.shown) = (stands(app), None);
+        (self.off, self.shown) = (app.list_ref().shown(), None);
         let app = &*app;
         let rest = |c: &mut Canvas| {
             for part in pressed.unwrap_or_else(|| vec![c.bounds()]) {
@@ -62,7 +62,7 @@ impl Turns {
                 app.draw_at_rest(c, f, fonts);
             }
         };
-        self.pages.takes(Some(glass), rest, self.what(app, [off, up]), |c| app.draw_under(c, f, fonts), now);
+        self.pages.takes(Some(glass), rest, self.what(app, off), |c| app.draw_under(c, f, fonts), now);
     }
     /// It goes, and is none any more; `speed`: the finger's.
     pub fn leaves(&mut self, app: &mut App, f: &Typography, speed: f32, now: Instant) {
@@ -72,11 +72,18 @@ impl Turns {
         }
         app.stands(app.scr());
         app.fit(f);
-        self.off = stands(app);
+        self.off = app.list_ref().shown();
         self.pages.leaves(speed, now);
     }
-    fn what(&self, app: &App, off: [f32; 2]) -> Under {
-        (app.stack.len(), off.map(fp::px), self.asof, fp::look::exchanged())
+    /// The first page stands another way, or is kept so: whoever is on the page that did it is led there (wall.rs).
+    pub fn shows_the_front(&mut self, app: &mut App, f: &Typography, fonts: &Fonts, glass: &Canvas, now: Instant) {
+        if app.shows_the_front() {
+            self.takes(app, f, fonts, glass, now);
+            self.leaves(app, f, 0.0, now);
+        }
+    }
+    fn what(&self, app: &App, off: f32) -> Under {
+        (app.stack.len(), fp::px(off), self.asof, fp::look::exchanged())
     }
 
     /// Time Machine is opened out of what is on the `glass`.
@@ -85,16 +92,16 @@ impl Turns {
     }
     /// The page Time Machine was opened from is wanted, all of it, before another frame: it was drawn ahead, mostly.
     pub fn under(&mut self, app: &mut App, f: &Typography, fonts: &Fonts) {
-        let Some((scr, off, up)) = app.below() else { return };
+        let Some((scr, off)) = app.below() else { return };
         app.stands(scr);
-        let (what, app) = (self.what(app, [off, up]), &*app);
+        let (what, app) = (self.what(app, off), &*app);
         self.pages.whole(what, |c| app.draw_under(c, f, fonts));
     }
 
     /// While nothing moves: a part of the page under the one in front. True: there may be more of it.
     pub fn ahead(&mut self, app: &mut App, f: &Typography, fonts: &Fonts) -> bool {
-        let Some((scr, off, up)) = app.below().filter(|_| !app.asks()) else { return false };
-        let what = self.what(app, [off, up]);
+        let Some((scr, off)) = app.below().filter(|_| !app.asks()) else { return false };
+        let what = self.what(app, off);
         if self.pages.has(&what) {
             return false;
         }
@@ -132,8 +139,8 @@ impl Turns {
     pub fn frame(&mut self, app: &App, f: &Typography, fonts: &Fonts, c: &mut Canvas, now: Instant) -> bool {
         self.pages.step(now);
         // (a finger scrolls the page already that will be there in the end)
-        let off = stands(app);
-        if off.map(fp::px) != self.off.map(fp::px) {
+        let off = app.list_ref().shown();
+        if fp::px(off) != fp::px(self.off) {
             app.draw(self.pages.last(), f, fonts);
             (self.off, self.shown) = (off, None);
         }
@@ -146,11 +153,6 @@ impl Turns {
     }
 }
 
-/// How far down the page in front is, and how much of its head is away.
-fn stands(app: &App) -> [f32; 2] {
-    [app.list_ref().shown(), app.up()]
-}
-
 fn takes_sideways(app: &App, f: &Typography, x: f32, y: f32) -> bool {
     let on_keys = y * SCALE >= keyboard::TOP as f32;
     // (what is taken of the words, and what stands over them)
@@ -158,7 +160,6 @@ fn takes_sideways(app: &App, f: &Typography, x: f32, y: f32) -> bool {
         return true;
     }
     match app.scr() {
-        Scr::Search => on_keys || app.on_field(y),
         Scr::Edit if app.edit.typing() && on_keys => true,
         Scr::Item(_) if app.on_seam(f, x, y) => true,
         scr => match app.hit(f, x, y) {
@@ -196,6 +197,7 @@ mod tests {
             app.index.items = (0..24)
                 .map(|n| Item { repo: format!("ann/one-{n}"), name: format!("One {n}"), line: "A change".into(), text: "What it does. ".repeat(40), category: "Looks".into(), picture: "https://x/phone.png".into(), more: if n == 1 { 2 } else { 0 }, by: "ann".into(), checked: true, ..Item::default() })
                 .collect();
+            app.people = vec![crate::board::Person { name: "ann".into(), points: 9 }];
             app.time.fill((0..9).map(|n| Moment { at: 90_000_000 - 3600 * n as i64, list: vec![(Ref { repo: format!("ann/one-{n}"), commit: "c".into() }, format!("{n}"), "dots".into())] }).collect());
             for scr in open {
                 app.open(&f, *scr);
@@ -246,7 +248,7 @@ mod tests {
     #[test]
     fn a_page_is_swiped_back_from_anywhere() {
         let _look = fp::look::hold_worn();
-        for (open, x, y) in [(vec![Scr::Item(0)], 180.0, 700.0), (vec![Scr::Cat(0), Scr::Item(0)], 90.0, 660.0), (vec![Scr::Cat(0)], 200.0, 400.0), (vec![Scr::Item(0), Scr::Full], 180.0, 300.0), (vec![Scr::Item(0)], 6.0, 300.0)] {
+        for (open, x, y) in [(vec![Scr::Item(0)], 180.0, 700.0), (vec![Scr::Person(0), Scr::Item(0)], 90.0, 660.0), (vec![Scr::Person(0)], 200.0, 400.0), (vec![Scr::Item(0), Scr::Full], 180.0, 300.0), (vec![Scr::Item(0)], 6.0, 300.0)] {
             let mut p = Phone::new(&open);
             let n = p.app.stack.len();
             assert_eq!(p.rests(), 8, "{open:?}: in eight parts");
@@ -281,10 +283,10 @@ mod tests {
     #[test]
     fn what_scrolls_scrolls_and_what_is_touched_is_touched() {
         let _look = fp::look::hold_worn();
-        let mut p = Phone::new(&[Scr::Cat(0)]);
+        let mut p = Phone::new(&[Scr::Person(0)]);
         p.rests();
         p.turns.pages.top.px.fill(0xFF12_3456);
-        let far = p.app.page(&p.f, Scr::Cat(0)).max().min(200.0);
+        let far = p.app.page(&p.f, Scr::Person(0)).max().min(200.0);
         assert!(far > 40.0, "{far}");
         p.goes(180.0, 500.0, 12.0, -far);
         assert!(!p.turns.pages.on_its_way() && (p.app.list_ref().offset() - far).abs() < 12.0, "{} of {far}", p.app.list_ref().offset());
@@ -292,7 +294,7 @@ mod tests {
         p.app.list().set(0.0);
         p.frame();
         // a tap whose finger rolls a little
-        let page = p.app.page(&p.f, Scr::Cat(0));
+        let page = p.app.page(&p.f, Scr::Person(0));
         let q = page.put.iter().find(|q| matches!(q.hit, Some(Hit::Item(_)))).unwrap();
         let (x, y) = (q.x + q.w / 2.0, q.y + q.h / 2.0);
         p.touch(TOUCH_DOWN, x, y);
@@ -308,11 +310,11 @@ mod tests {
         assert!(!p.turns.pages.on_its_way());
     }
 
-    /// The pictures of a change, the keyboard and the search's field: a finger that goes across those is theirs, but for one from the glass's edge.
+    /// The pictures of a change: a finger that goes across those is theirs, but for one from the glass's edge.
     #[test]
     fn what_takes_a_finger_sideways_keeps_it() {
         let _look = fp::look::hold_worn();
-        for (scr, x, y) in [(Scr::Item(1), 180.0, 300.0), (Scr::Search, 180.0, 700.0)] {
+        for (scr, x, y) in [(Scr::Item(1), 180.0, 300.0)] {
             let mut p = Phone::new(&[scr]);
             p.goes(x, y, 130.0, 4.0);
             assert!(!p.turns.pages.on_its_way(), "{scr:?} at {y}");
@@ -338,7 +340,7 @@ mod tests {
     #[test]
     fn a_page_that_is_not_there_yet_is_not_touched() {
         let _look = fp::look::hold_worn();
-        let mut p = Phone::new(&[Scr::Cat(0)]);
+        let mut p = Phone::new(&[Scr::Person(0)]);
         p.app.open(&p.f, Scr::Item(0));
         p.turns.opens(&p.app, &p.f, &p.fonts, &p.glass, p.now);
         p.frame();
@@ -350,7 +352,7 @@ mod tests {
         p.goes(180.0, 690.0, 130.0, 4.0);
         p.touch(TOUCH_UP, 310.0, 694.0);
         (0..3).for_each(|_| p.frame());
-        assert!(p.turns.pages.on_its_way() && p.app.scr() == Scr::Cat(0));
+        assert!(p.turns.pages.on_its_way() && p.app.scr() == Scr::Person(0));
         p.goes(180.0, 500.0, 130.0, 4.0);
         p.touch(TOUCH_UP, 310.0, 504.0);
         assert_eq!(p.app.scr(), Scr::Main);

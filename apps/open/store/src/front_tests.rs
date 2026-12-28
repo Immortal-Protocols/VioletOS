@@ -2,14 +2,14 @@
 //! DIR/out, and every movement frame by frame into DIR/film (DIR/search.json as GitHub answers the topic, DIR/p/KEY.png the
 //! pictures there are). ONLY=my,40 draws those whose names begin so; CLOCK=1 says how long the slowest frames of each took.
 use crate::catalogue;
-use crate::front::{version, Ask, Front, Hit, Own, Page, Scr};
+use crate::front::{version, Ask, Front, Hit, Own, Page, Scr, HIDES};
 use crate::github::InstallStage;
 use crate::looks::{self, About, Fork};
 use crate::made::{Copy, Figures, Release, Why};
 use crate::shelf::{App, KINDS};
 use crate::show::Show;
 use crate::Store;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use violet::{
@@ -112,6 +112,16 @@ fn words(page: &Page) -> Vec<String> {
             El::Version(row) => out.push(format!("{}{} | {} | {}{}", row.name, if row.here { " *" } else { "" }, row.day, row.got, if row.there > 0.0 { format!(" | {}", row.news.join(" ")) } else { String::new() })),
             El::Bring(key) => out.push(format!("({})", key.word)),
             El::Own(Own::Pill(word)) => out.push(format!("({word})")),
+            El::Own(Own::Black(word)) => out.push(format!("({word}, black)")),
+            El::Own(Own::Write { .. }) => out.push("the field".into()),
+            El::Own(Own::Under(_, what)) => out.push(match &**what {
+                Own::Found(it) => format!("{} | {}", it.name, it.second),
+                Own::Pill(word) => format!("({word})"),
+                Own::Black(word) => format!("({word}, black)"),
+                Own::Share(share) => format!("{:.0}%", share * 100.0),
+                Own::Says(why) => (*why).into(),
+                _ => String::new(),
+            }),
             _ => {}
         }
     }
@@ -163,7 +173,7 @@ fn a_finger_pushes_the_page_to_the_next_category() {
     let from = app.shop.at();
     app.touch(&f, TOUCH_MOVE, 208.0, 430.0, 50_000);
     assert!((app.shop.at() - from - 0.2).abs() < 1e-4 && app.shop.held());
-    assert_eq!(app.head(0.0, 0.0).kind, app.shop.at());
+    assert_eq!(app.bar(0.0, 0.0).kind, app.shop.at());
     assert_eq!(app.shop.lists[0].offset(), 120.0, "it does not scroll meanwhile");
     app.touch(&f, TOUCH_MOVE, 90.0, 430.0, 66_000);
     app.touch(&f, TOUCH_UP, 90.0, 430.0, 200_000);
@@ -181,12 +191,14 @@ fn a_finger_pushes_the_page_to_the_next_category() {
     }
 }
 
-/// Where the words of the row at the head stand, wherever the page under it is.
-const WORDS: [f32; 4] = [97.0, 171.0, 241.0, 312.0];
-const LINE: f32 = 122.0;
+/// Where the words of the bar at the foot stand, wherever the page over it is; and its glass, as far from its end as the cross is from the other.
+const WORDS: [f32; 4] = [103.0, 173.0, 240.0, 308.0];
+const LINE: f32 = 756.0;
+const GLASS: f32 = 44.0;
+const CROSS: f32 = 316.0;
 
 #[test]
-fn a_word_at_the_head_leads_there_and_its_white_tile_can_be_held() {
+fn a_word_in_the_bar_leads_there_and_its_white_tile_can_be_held() {
     let (mut store, f) = (world(), Typography::load());
     let mut app = front(&mut store, &f);
     for kind in [3, 1, 0, 2] {
@@ -207,51 +219,85 @@ fn a_word_at_the_head_leads_there_and_its_white_tile_can_be_held() {
     assert_eq!(app.scr(), Scr::Kind(2));
 }
 
-/// The row at the head stands, and the page can be taken along from there all the same: a finger that goes up or down on it has chosen nothing.
+/// The round keys at the head are the page's: that can be taken along from them, and nothing was pressed then. The bar is not: a finger that goes up or down on it moves nothing.
 #[test]
 fn the_page_can_be_pulled_by_what_stands_at_its_head() {
     let (mut store, f) = (world(), Typography::load());
     let mut app = front(&mut store, &f);
-    for (x, y) in [(WORDS[3], LINE), (WORDS[0], LINE), (34.0, LINE)] {
+    for (x, y, goes) in [(34.0, 66.0, true), (326.0, 66.0, true), (180.0, 66.0, true), (WORDS[3], LINE, false), (WORDS[0], LINE, false), (GLASS, LINE, false)] {
         app.shop.list().set(0.0);
-        finger(&mut app, &f, &[(x, y), (x, y - 20.0), (x, y - 50.0)]);
-        assert!(app.shop.list_ref().offset() > 30.0, "{x}: {}", app.shop.list_ref().offset());
+        finger(&mut app, &f, &[(x, y), (x, y - 20.0), (x, y - 80.0)]);
+        assert_eq!(app.shop.list_ref().offset() > 30.0, goes, "{x}: {}", app.shop.list_ref().offset());
         assert_eq!((app.scr(), app.find.open, app.pressed), (Scr::Kind(0), false, None), "{x}");
         app.shop.list().cancel(Instant::now());
     }
+    // a thumb goes up in a bow: that is up, and not the category beside this one; and a finger that stops a page that runs has that page
+    app.shop.list().set(0.0);
+    finger(&mut app, &f, &[(250.0, 600.0), (238.0, 592.0), (214.0, 570.0), (190.0, 530.0)]);
+    assert!(app.shop.list_ref().offset() > 40.0 && app.shop.at() == 0.0, "{} {}", app.shop.list_ref().offset(), app.shop.at());
 }
 
-/// Whatever is scrolled, the name, the round keys and the row are where they were, and each category is where it was left: nothing of one goes over into the next.
+/// (The owner, 28 December: "First of all I dont like the category switches and everyhtign beign sticky like thaht".) The name and the round keys go with what scrolls, dot for dot as it does, and are there again at the top; the bar at
+/// the foot stands where it is. And each category is where it was left: nothing of one goes over into the next.
 #[test]
-fn what_stands_at_the_head_stands_and_each_category_keeps_its_place() {
+fn nothing_sticks_at_the_head_and_each_category_keeps_its_place() {
     let (f, fonts) = (Typography::load(), Fonts::load());
     let mut store = world();
     let mut s = Stage::new(&mut store, &f, &fonts);
     s.app.since -= Duration::from_secs(5);
     let first = |app: &Front| phones(&app.page(&f, app.scr()))[0].1 - 4.0 - app.list_ref().offset();
-    assert_eq!(first(&s.app), 168.0, "20 under the row");
-    // (in the same grey too: the owner, 28 December, of what "changes color on scroll")
-    let head = |s: &mut Stage, off: f32| {
+    assert_eq!(first(&s.app), 112.0, "24 under the round keys");
+    let at = |s: &mut Stage, off: f32| {
         s.app.shop.list().set(off);
         s.show.dirty = true;
         s.go(16);
-        let on = |x: f32, y: f32, w: f32, h: f32| violet::still::cut(&s.c, st::rect(x, y, w, h));
-        [on(24.0, 52.0, 20.0, 28.0), on(316.0, 52.0, 20.0, 28.0), on(26.0, 98.0, 308.0, 48.0)]
+        let mut c = Canvas::new(violet::W, violet::H);
+        c.copy_rows(&s.c, 0, violet::H as i32);
+        c
     };
-    let at = head(&mut s, 0.0);
-    for off in [6.0, 61.0, 200.5, 433.0, 700.0] {
-        assert!(head(&mut s, off) == at, "{off}: it stands");
+    let top = at(&mut s, 0.0);
+    // (clear of both soft edges, and of the bar)
+    let (low, foot) = (2 * 62, 2 * 690);
+    for off in [0.5, 6.0, 30.0, 61.0, 88.0, 200.5, 433.0, 61.0, 6.0] {
+        let (now, up) = (at(&mut s, off), (off * 2.0) as usize);
+        for y in (low..foot - up).step_by(5) {
+            assert!(now.px[y * violet::W..(y + 1) * violet::W] == top.px[(y + up) * violet::W..(y + up + 1) * violet::W], "{off} down, row {y}: one piece with the page");
+        }
+        let bar = |c: &Canvas| violet::still::cut(c, st::rect(40.0, 726.0, 280.0, 60.0));
+        assert!(bar(&now) == bar(&top), "{off}: the bar stands");
     }
+    at(&mut s, 700.0);
     s.app.shop.lists[1].set(0.0);
     s.app.turn_to(&f, 1);
     s.settles();
-    assert_eq!((s.app.shop.lists[0].offset(), s.app.list_ref().offset(), first(&s.app)), (700.0, 0.0, 168.0));
+    assert_eq!((s.app.shop.lists[0].offset(), s.app.list_ref().offset(), first(&s.app)), (700.0, 0.0, 112.0));
     s.app.turn_to(&f, 0);
     s.settles();
     assert_eq!(s.app.list_ref().offset(), 700.0);
 }
 
-/// The large figure of the leaderboard stands whole under the row, with as much room over it as the phones have on the first page; and in the same place when one comes to it from My apps far down.
+/// Between two pages that have the head it is there once, and stands. (Where it has gone from one of them it comes and goes with the other: `a_category_goes_softly_out_of_sight…` holds every row to that.)
+#[test]
+fn the_head_stands_between_two_pages_that_have_it() {
+    let (f, fonts) = (Typography::load(), Fonts::load());
+    let mut store = world();
+    let mut s = Stage::new(&mut store, &f, &fonts);
+    s.app.since -= Duration::from_secs(5);
+    s.show.dirty = true;
+    s.go(16);
+    let head = |s: &Stage| violet::still::cut(&s.c, st::rect(0.0, 40.0, 360.0, 56.0));
+    let there = head(&s);
+    s.app.turn_to(&f, 1);
+    let mut n = 0;
+    while s.app.shop.moving() {
+        s.go(16);
+        assert!(head(&s) == there, "{}", s.app.shop.at());
+        n += 1;
+    }
+    assert!(n > 8);
+}
+
+/// The large figure of the leaderboard stands whole under the head, with as much room over it as the phones have on the first page; and in the same place when one comes to it from My apps far down.
 #[test]
 fn the_leaderboards_figure_stands_whole_under_the_head() {
     let (f, fonts) = (Typography::load(), Fonts::load());
@@ -260,8 +306,8 @@ fn the_leaderboards_figure_stands_whole_under_the_head() {
     s.app.since -= Duration::from_secs(5);
     made_here(&mut s.app, 9);
     // (the first row under the head with something dark in it, points)
-    let begins = |s: &Stage| (298..violet::H).find(|y| (24..700).any(|x| s.c.px[y * violet::W + x] & 255 < 64)).unwrap() as f32 / 2.0;
-    assert_eq!(begins(&s), 168.0, "the phones of the first page");
+    let begins = |s: &Stage| (190..violet::H).find(|y| (24..700).any(|x| s.c.px[y * violet::W + x] & 255 < 64)).unwrap() as f32 / 2.0;
+    assert_eq!(begins(&s), 112.0, "the phones of the first page");
     s.app.go_behind(&f, true);
     s.app.phone.put(0);
     s.stands();
@@ -273,17 +319,17 @@ fn the_leaderboards_figure_stands_whole_under_the_head() {
     s.app.turn_to(&f, 1);
     s.settles();
     let came = begins(&s);
-    assert!((came - 168.0).abs() <= 0.5 && s.app.list_ref().offset() == 0.0, "{came}");
-    let cut = violet::still::cut(&s.c, st::rect(20.0, 160.0, 320.0, 120.0));
+    assert!((came - 112.0).abs() <= 0.5 && s.app.list_ref().offset() == 0.0, "{came}");
+    let cut = violet::still::cut(&s.c, st::rect(20.0, 104.0, 320.0, 120.0));
     s.app.phone.put(0);
     s.app.list().set(0.0);
     s.app.phone.put(1);
     s.stands();
-    assert!(cut == violet::still::cut(&s.c, st::rect(20.0, 160.0, 320.0, 120.0)), "from the top of My apps it is the same picture");
+    assert!(cut == violet::still::cut(&s.c, st::rect(20.0, 104.0, 320.0, 120.0)), "from the top of My apps it is the same picture");
 }
 
 /// (The owner, 27 December, late: "when switching between categories the blur disappears at the top edge for a few secs, weird".) From one that is scrolled to another that is, by a word or
-/// under a finger: in every picture of the way each of the two pages is, column for column, what it is at rest, moved to the side; so under the row it is as softly out of sight as at
+/// under a finger: in every picture of the way each of the two pages is, column for column, what it is at rest, moved to the side; so under the time it is as softly out of sight as at
 /// rest, all the way, in the picture in which it has come, and in those after it.
 #[test]
 fn a_category_goes_softly_out_of_sight_under_the_head_all_the_way_to_the_next() {
@@ -305,13 +351,15 @@ fn a_category_goes_softly_out_of_sight_under_the_head_all_the_way_to_the_next() 
         c.copy_rows(&s.c, 0, violet::H as i32);
         c
     };
-    // where nothing stands over the page: under the row, and between it and the round keys
-    let free = |y: usize| (296..460).contains(&y) || (180..190).contains(&y);
+    // where nothing stands over the page: at the head if all of that has gone from both, and under it
+    let free = |y: usize| y < 460;
+    // (so far down the edge reaches)
+    let low = 124;
     for (from, to) in [(300.0, 210.0), (300.0, 0.0), (37.0, 500.0)] {
         let two = [rest(&mut s, 0, from), rest(&mut s, 1, to)];
-        // (what is to be seen of a phone that goes under the row is paler there than it is a little lower)
+        // (what is to be seen of a phone that goes under the time is paler there than it is a little lower)
         let pale = |c: &Canvas, y: usize| (24..700).map(|x| 255 - (c.px[y * violet::W + x] & 255) as u64).sum::<u64>();
-        assert!(to == 0.0 || pale(&two[1], 300) < pale(&two[1], 420) * 19 / 20, "there is an edge: {} {}", pale(&two[1], 300), pale(&two[1], 420));
+        assert!(to == 0.0 || pale(&two[1], 60) < pale(&two[1], 180) * 19 / 20, "there is an edge: {} {}", pale(&two[1], 60), pale(&two[1], 180));
         for finger in [false, true] {
             s.app.shop.put(0);
             s.show.dirty = true;
@@ -328,8 +376,16 @@ fn a_category_goes_softly_out_of_sight_under_the_head_all_the_way_to_the_next() 
                 s.go(16);
                 let x = (s.app.shop.at() * violet::W as f32).round() as usize;
                 let same = |y: usize, on: std::ops::Range<usize>, page: &Canvas, of: usize| s.c.px[y * violet::W + on.start..y * violet::W + on.end] == page.px[y * violet::W + of..y * violet::W + of + on.len()];
-                for y in (0..violet::H).filter(|y| free(*y)) {
-                    assert!(same(y, 0..violet::W - x, &two[0], x) && same(y, violet::W - x..violet::W, &two[1], 0), "{from} to {to}, finger {finger}, picture {n}: row {y}, {x} to the side");
+                // (where the page goes out of focus it does so over both of them, and what is beside their border has something of each)
+                for y in (0..violet::H).filter(|y| free(*y) && (to > 0.0 || *y >= low)) {
+                    let (a, b) = if y < low { ((violet::W - x).saturating_sub(32), (violet::W - x + 32).min(violet::W)) } else { (violet::W - x, violet::W - x) };
+                    // (and it is worked out in cells of four pixels, so these pictures of hard edges are not the same in it dot for dot, but they are as pale)
+                    let near = |on: std::ops::Range<usize>, page: &Canvas, of: usize| {
+                        let far: u32 = on.clone().map(|i| (s.c.px[y * violet::W + i] & 255).abs_diff(page.px[y * violet::W + of + i - on.start] & 255)).sum();
+                        on.len() < 60 || far <= 10 * on.len() as u32
+                    };
+                    let two_ = [(0..a, &two[0], x), (b..violet::W, &two[1], b + x - violet::W)];
+                    assert!(two_.into_iter().all(|(on, page, of)| if y < low { near(on, page, of) } else { same(y, on, page, of) }), "{from} to {to}, finger {finger}, picture {n}: row {y}, {x} to the side");
                 }
                 seen += usize::from(x > 0 && x < violet::W);
             }
@@ -343,12 +399,24 @@ fn the_search_finds_while_one_types_and_leaves_everything_as_it_was() {
     let (mut store, f) = (world(), Typography::load());
     let mut app = front(&mut store, &f);
     app.shop.list().set(140.0);
-    assert_eq!((tap(&mut app, &f, 34.0, LINE), app.find.open, app.typing(), app.scr()), (None, true, true, Scr::Kind(0)), "nothing typed: the category stays");
+    assert_eq!((tap(&mut app, &f, GLASS, LINE), app.find.open, app.typing(), app.scr()), (None, true, true, Scr::Kind(0)), "nothing typed: the category stays");
     let found = |app: &Front| phones(&app.page(&f, app.scr())).into_iter().map(|p| p.2).collect::<Vec<_>>();
     app.key(&f, Key::Typed('d'));
-    assert_eq!((app.scr(), found(&app)), (Scr::Found, vec!["Dead Air".to_string(), "Dead West".into(), "Dunes".into()]));
+    // (what begins with it is the first; 28 December, the owner's phone: with a letter nearly nothing was found, though most have it in them)
+    assert_eq!((app.scr(), found(&app)[..3].to_vec()), (Scr::Found, vec!["Dead Air".to_string(), "Dead West".into(), "Dunes".into()]));
+    assert!(found(&app).len() > 3 && found(&app).contains(&"Rounds".to_string()));
+    // a letter nothing has in it: nobody is told so before the third, and what stood there stays
+    app.key(&f, Key::Back);
+    let here = app.order[0].len();
+    app.key(&f, Key::Typed('ß'));
+    app.key(&f, Key::Typed('ß'));
+    assert_eq!((app.scr(), found(&app).len()), (Scr::Found, here));
+    app.key(&f, Key::Typed('ß'));
+    assert_eq!(found(&app).len(), 0);
+    (0..3).for_each(|_| app.key(&f, Key::Back));
+    app.key(&f, Key::Typed('d'));
     "ead a".chars().for_each(|c| app.key(&f, Key::Typed(c)));
-    assert_eq!(found(&app), ["Dead Air"]);
+    assert_eq!(found(&app)[0], "Dead Air", "the best is the first");
     "bcdef".chars().for_each(|c| app.key(&f, Key::Typed(c)));
     assert!(said(&app, &f).contains(&"No results for “dead abcdef”".to_string()) && said(&app, &f).contains(&"[Make it with Violet]".to_string()));
     for _ in 0..7 {
@@ -362,28 +430,109 @@ fn the_search_finds_while_one_types_and_leaves_everything_as_it_was() {
     finger(&mut app, &f, &[(180.0, 400.0), (180.0, 380.0), (180.0, 330.0)]);
     assert!(!app.typing() && app.find.open);
     // the cross ends it: the category is where it was, and the field keeps its words until it is gone
-    tap(&mut app, &f, 326.0, LINE);
-    assert_eq!((app.find.open, app.scr(), app.list_ref().offset(), app.head(0.5, 0.0).typed), (false, Scr::Kind(0), 140.0, "dead"));
-    tap(&mut app, &f, 34.0, LINE);
-    assert_eq!(app.head(1.0, 0.0).typed, "", "the next one begins with nothing");
+    tap(&mut app, &f, CROSS, LINE);
+    assert_eq!((app.find.open, app.scr(), app.list_ref().offset(), app.bar(0.5, 0.0).typed), (false, Scr::Kind(0), 140.0, "dead"));
+    tap(&mut app, &f, GLASS, LINE);
+    assert_eq!(app.bar(1.0, 0.0).typed, "", "the next one begins with nothing");
 }
 
+/// As one types, what fits and was there goes to its new place, over the page as it is; what does not fit goes. Nothing is seen twice, and nothing jumps, with any letter and with the cross in the middle of it.
 #[test]
-fn what_stood_there_stays_while_one_types_on() {
-    let (mut store, f) = (world(), Typography::load());
-    let mut app = front(&mut store, &f);
-    app.still = false;
-    app.search(&f, true);
-    app.key(&f, Key::Typed('d'));
-    assert!(app.rose.len() == 3 && app.rose.iter().all(Option::is_some) && app.coming(), "all of it is new");
-    app.now += Duration::from_secs(1);
-    app.rose.clear();
-    "ead".chars().for_each(|c| app.key(&f, Key::Typed(c)));
-    assert_eq!(app.rose, [None, None], "both stood there, in these places");
-    app.key(&f, Key::Typed(' '));
-    app.key(&f, Key::Typed('w'));
-    assert!(app.rose.len() == 1 && app.rose[0].is_some(), "it stands somewhere else now");
-    assert!(app.come(0) < 0.5 && app.come(5) == 1.0);
+fn only_what_does_not_fit_goes_while_one_types() {
+    let _held = hold_worn();
+    let (mut store, f, fonts) = (world(), Typography::load(), Fonts::faceplate());
+    let mut s = Stage::new(&mut store, &f, &fonts);
+    s.stand();
+    s.app.search(&f, true);
+    s.stand();
+    // (every phone that is seen: whose, where, and how much of it)
+    let seen = |s: &Stage| -> Vec<(String, [f32; 2], f32)> {
+        let (scr, off) = (s.app.scr(), s.app.list_ref().shown());
+        let page = s.app.page(&f, scr);
+        let of = |q: &violet::shop::page::Put<Hit, Own>| if let El::Phone { first, .. } = &q.el { Some(first.clone()) } else { None };
+        let mut all: Vec<_> = s.app.sift.out().filter_map(|(q, y, there)| Some((of(q)?, [q.x, y], there))).collect();
+        all.extend(page.put.iter().filter_map(|q| Some((of(q)?, q, s.app.sift.of(q)))).map(|(n, q, (by, there))| (n, [q.x + by[0], q.y - off + by[1]], there)));
+        all.retain(|a| a.2 > 0.0 && a.1[1] < 700.0 && a.1[1] > -380.0);
+        all
+    };
+    let mut was = seen(&s);
+    let here = was.iter().find(|a| a.0 == "Dead Air").unwrap().1;
+    let first = phones(&s.app.page(&f, Scr::Kind(0)))[0].clone();
+    assert_eq!((here, first.2.as_str()), ([first.0, first.1], "Dead Air"), "the page stays as the search opens");
+    let mut goes = |s: &mut Stage, n: usize| {
+        for _ in 0..n {
+            s.go(16);
+            let now = seen(s);
+            for (n, a) in now.iter().enumerate() {
+                assert!(!now[..n].iter().any(|b| b.0 == a.0), "{} is seen twice: {now:?}", a.0);
+                // (one that stood under the field and the keyboard was seen by nobody, and is simply there: `look_for`)
+                if let Some(b) = was.iter().find(|b| b.0 == a.0 && b.1[1] < s.app.bar_top() + HIDES) {
+                    assert!((a.1[0] - b.1[0]).hypot(a.1[1] - b.1[1]) < 60.0 && (a.2 - b.2).abs() < 0.35, "{} jumps: {b:?} {a:?}", a.0);
+                }
+            }
+            was = now;
+        }
+        was.clone()
+    };
+    s.app.key(&f, Key::Typed('d'));
+    let all = goes(&mut s, 80);
+    assert_eq!(all.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), phones(&s.app.page(&f, Scr::Found)).iter().filter(|p| p.1 < 700.0).map(|p| p.2.as_str()).collect::<Vec<_>>());
+    assert!(!s.app.sift.moving() && all.iter().all(|a| a.2 == 1.0));
+    // (only the first row is seen over the keyboard.) With "dead w" both still fit, for a word may have the letter anywhere: the better one is the first now, and they change places; with "dead wes" "Dead Air" does not fit any more, and is
+    // seen going
+    let found = |s: &Stage| phones(&s.app.page(&f, Scr::Found)).into_iter().map(|p| p.2).collect::<Vec<_>>();
+    "ead".chars().for_each(|c| {
+        s.app.key(&f, Key::Typed(c));
+        goes(&mut s, 3);
+    });
+    goes(&mut s, 80);
+    assert_eq!(found(&s)[..2], ["Dead Air", "Dead West"]);
+    " w".chars().for_each(|c| s.app.key(&f, Key::Typed(c)));
+    assert_eq!((found(&s)[..2].to_vec(), goes(&mut s, 8).iter().filter(|a| a.0.starts_with("Dead")).all(|a| a.2 == 1.0)), (vec!["Dead West".to_string(), "Dead Air".into()], true));
+    goes(&mut s, 80);
+    "es".chars().for_each(|c| s.app.key(&f, Key::Typed(c)));
+    assert_eq!(found(&s), ["Dead West"]);
+    let air = goes(&mut s, 3).into_iter().find(|a| a.0 == "Dead Air").expect("it is still seen");
+    assert!(air.1[1] < s.app.bar_top() && air.2 > 0.0 && air.2 < 1.0, "what does not fit is on its way out, where one sees it: {air:?}");
+    // the cross in the middle of it, and the page is what it was
+    s.app.search(&f, false);
+    let all = goes(&mut s, 120);
+    assert_eq!((s.app.scr(), all.iter().find(|a| a.0 == "Dead Air").unwrap().1, s.app.sift.moving()), (Scr::Kind(0), here, false));
+}
+
+/// (28 December, the owner's phone: with a letter each picture of the movement took 20 to 38 ms, twice what there is.) Only what is over the keyboard is drawn as phones come and go, that is to the pixel what all of it would be, and each picture is made of
+/// less than two and a half times the pixels there are to be seen. (All of the glass once is 1.15 million; it was four to seven million.)
+#[test]
+fn a_letter_is_no_more_than_the_phone_can_do() {
+    let _held = hold_worn();
+    let (mut store, f, fonts) = (world(), Typography::load(), Fonts::faceplate());
+    let mut s = Stage::new(&mut store, &f, &fonts);
+    s.app.since -= Duration::from_secs(9);
+    s.app.search(&f, true);
+    s.stands();
+    let (seen, meter) = (violet::W * violet::keyboard::TOP as usize, violet::shop::meter::since);
+    let (mut most, mut parts) = (0, 0);
+    for (key, wait) in [(Key::Typed('d'), 40), (Key::Back, 40), (Key::Typed('d'), 3), (Key::Typed('e'), 3), (Key::Back, 5), (Key::Back, 40), (Key::Typed('p'), 6), (Key::Typed('u'), 40)] {
+        s.app.key(&f, key);
+        s.show.dirty = true;
+        for _ in 0..wait {
+            meter();
+            let (high, made) = (s.go(16), meter());
+            if high == 0 {
+                continue;
+            }
+            if high < violet::H as i32 && s.app.sift.moving() {
+                (most, parts) = (most.max(made), parts + 1);
+            }
+            let mut part = Canvas::new(violet::W, violet::H);
+            part.copy_rows(&s.c, 0, violet::H as i32);
+            s.show.dirty = true;
+            s.go(0);
+            assert!(part.px[..] == s.c.px[..], "{key:?}: a part is what all of it is");
+        }
+    }
+    println!("clock: at the most {:.2} of what is seen, in {parts} pictures", most as f32 / seen as f32);
+    assert!(parts > 60 && most < seen * 5 / 2, "{parts}: {:.2}", most as f32 / seen as f32);
 }
 
 #[test]
@@ -411,6 +560,9 @@ fn behind_the_phone_key_is_what_is_installed_and_what_one_made() {
     finger(&mut app, &f, &[(60.0, 400.0), (120.0, 400.0), (290.0, 400.0)]);
     assert_eq!(app.scr(), Scr::My);
     assert_eq!(tap(&mut app, &f, 34.0, 66.0), Some(Ask::Behind(false)));
+    // (and by the way back in the bar, wherever the page is)
+    app.list().set(200.0);
+    assert_eq!(tap(&mut app, &f, GLASS, LINE), Some(Ask::Behind(false)));
 }
 
 /// Where the two keys of the box are that asks (violet::faceplate::ask): the one that keeps it, and the one that deletes it.
@@ -974,11 +1126,7 @@ fn one_that_is_only_on_this_phone_can_be_put_into_the_store() {
     app.stack.clear();
     app.open(&f, Scr::Add, Some(Hit::Plus));
     app.pasted = None;
-    assert_eq!(said(&app, &f), ["Add an app", "From GitHub", "Link: github.com", "On this phone", "(app:rounds:letter/R) Rounds", "(Add)", "[Make a new app] at the foot"]);
-    // an address was copied: it is put in with one touch
-    app.pasted = Some("ann/x".into());
-    assert_eq!(said(&app, &f)[1..4], ["From GitHub", "Link: ", "(Paste)"]);
-    assert_eq!((app.act(&f, Hit::Paste), app.link.as_str()), (Some(Ask::Open(Scr::Address, Hit::Paste)), "ann/x"));
+    assert_eq!(said(&app, &f), ["Add an app", "From GitHub", "the field", "On this phone", "(app:rounds:letter/R) Rounds", "(Add, black)", "[Make a new app] at the foot"]);
     // it was taken off somewhere else: it has no page any more
     app.stack.clear();
     app.open(&f, Scr::App(n), None);
@@ -1066,7 +1214,7 @@ fn whatever_can_be_pressed_is_found_where_it_stands_and_does_something() {
             a.about.insert(key, About { figures: Some(fits(figures(&[4, 5], &[]))), forks: vec![Fork { repo: "a/b".into(), name: "Other".into(), by: "a".into(), stars: 1 }] });
         }
     };
-    let pages: [Set; 13] = [
+    let pages: [Set; 14] = [
         ("a category", &|_| {}),
         ("nothing in it", &|a| a.order[0].clear()),
         ("no connection", &|a| {
@@ -1098,6 +1246,11 @@ fn whatever_can_be_pressed_is_found_where_it_stands_and_does_something() {
         ("an application", &app("Dead West")),
         ("somebody else's", &app("Dunes")),
         ("adding one", &|a| a.open(&f, Scr::Add, None)),
+        ("adding one by its link", &|a| {
+            a.open(&f, Scr::Add, None);
+            a.link = "ann/tide".into();
+            a.store.sheet_no_release = Some("ann/tide".into());
+        }),
         ("a person", &|a| {
             let n = a.who("wonderdawg");
             a.open(&f, Scr::Person(n), None);
@@ -1126,7 +1279,7 @@ fn whatever_can_be_pressed_is_found_where_it_stands_and_does_something() {
         hits.dedup();
         for hit in hits {
             put(&mut world(), &mut |a| {
-                let state = |a: &Front| (said(a, &f), a.store.message.clone(), a.store.fetching.len(), a.store.refreshing, a.find.open, a.question.is_some());
+                let state = |a: &Front| (said(a, &f), a.store.message.clone(), a.store.fetching.len(), a.store.refreshing, a.find.open, a.typing(), a.question.is_some());
                 let was = state(a);
                 let asked = a.act(&f, hit);
                 // (a star without a Mac leads to the agent, and Open to the application: the test sees neither)
@@ -1296,7 +1449,6 @@ fn no_movement_ends_with_a_jump() {
         ("it closes with something found", &|s| {
             s.app.search(s.f, true);
             s.app.key(s.f, Key::Typed('d'));
-            s.app.rose.clear();
             s.stand();
         }, &|s| s.app.search(s.f, false)),
         ("something is found", &|s| {
@@ -1458,13 +1610,11 @@ fn whatever_is_in_front_is_swiped_back_from_anywhere() {
         ("the search with something found", &|s| {
             s.app.search(s.f, true);
             s.app.key(s.f, Key::Typed('d'));
-            s.app.rose.clear();
             s.stands();
         }, Scr::Kind(0)),
         ("a page from the search", &|s| {
             s.app.search(s.f, true);
             s.app.key(s.f, Key::Typed('d'));
-            s.app.rose.clear();
             s.stands();
             let n = no(&s.app, "Dead West");
             open(s, Scr::App(n), Hit::App(n));
@@ -1555,11 +1705,11 @@ fn a_finger_that_scrolls_taps_or_pushes_swipes_nothing() {
     s.touch(TOUCH_UP, 156.0, 405.0);
     s.settles();
     assert!(!s.app.behind);
-    // on the white tile at the head, and on the keyboard, a finger is theirs
+    // on the white tile in the bar, and on the keyboard, a finger is theirs
     s.app.go_behind(&f, true);
     s.app.phone.put(0);
     s.stands();
-    s.goes(96.0, LINE, 150.0, 2.0);
+    s.goes(120.0, LINE, 150.0, 2.0);
     assert!(s.left().is_none() && s.app.phone.at() > 0.5, "{}", s.app.phone.at());
     s.app.cancel_touch();
     s.app.go_behind(&f, false);
@@ -1636,7 +1786,7 @@ fn a_key_answers_by_itself_and_leaves_nothing_behind() {
     type Place<'a> = (&'a str, Option<Scr>, (f32, f32), bool);
     let places: [Place; 6] = [
         ("the plus", None, (326.0, 66.0), true),
-        ("the search", None, (34.0, LINE), true),
+        ("the search", None, (GLASS, LINE), true),
         ("a phone", None, (100.0, 300.0), false),
         ("install", Some(Scr::App(n)), (240.0, 0.0), true),
         ("the star", Some(Scr::App(n)), (40.0, 0.0), true),
@@ -1707,6 +1857,50 @@ fn stage_of<'a>(store: &'a mut Store, f: &'a Typography, fonts: &'a Fonts, name:
 fn blur(app: &Front, f: &Typography) -> f32 {
     app.page(f, app.scr()).put.iter().find_map(|q| if let El::Phone { focus, .. } = &q.el { Some(focus.blur) } else { None }).unwrap()
 }
+/// (The owner's phone, 28 December: from 0.9 s after the first letter on pictures were unpacked in the middle of quick typing.) A letter after a letter is a movement of its own, and while phones go to their places for one nothing is asked for and
+/// nothing let go of, however fast letters come; once they stand, all that the page needs is asked for.
+#[test]
+fn nothing_is_asked_for_while_phones_make_room_for_a_letter() {
+    let _held = hold_worn();
+    let (mut store, f, fonts) = (world(), Typography::load(), Fonts::faceplate());
+    let mut s = Stage::new(&mut store, &f, &fonts);
+    let loops = |s: &mut Stage, frames: usize| {
+        for _ in 0..frames {
+            s.go(16);
+            s.app.pictures(s.f);
+        }
+    };
+    loops(&mut s, 4);
+    s.app.search(&f, true);
+    loops(&mut s, 90);
+    // (none of them is there yet, so whatever is looked for wants its own)
+    let has = |s: &Stage| (s.app.looks.asks().len(), s.app.pics.len());
+    let mut moved = 0;
+    for (key, wait) in [('d', 38), ('e', 12), ('a', 12), ('d', 38), ('<', 9), ('<', 9), ('<', 20), ('<', 38), ('m', 38)] {
+        violet::shop::pics::moves(false, false);
+        s.app.key(&f, if key == '<' { Key::Back } else { Key::Typed(key) });
+        assert!(violet::shop::pics::something_moves(), "{key}: from the letter on, not from the first picture after it");
+        let before = has(&s);
+        for _ in 0..wait {
+            loops(&mut s, 1);
+            if s.app.sift.moving() {
+                moved += 1;
+                assert_eq!(has(&s), before, "{key}");
+            }
+        }
+    }
+    assert!(moved > 100, "{moved}");
+    s.app.pics.clear();
+    s.app.looks.again(&|_| false);
+    s.app.key(&f, Key::Back);
+    s.app.key(&f, Key::Typed('d'));
+    loops(&mut s, 1);
+    assert_eq!((has(&s), s.app.sift.moving()), ((0, 0), true));
+    loops(&mut s, 80);
+    assert!(s.app.find.found.iter().take(4).all(|k| s.app.looks.asks().contains(k)) && has(&s).0 > 4, "{:?}", has(&s));
+    violet::shop::pics::moves(false, false);
+}
+
 /// What is on the screen is what the page drawn anew would be.
 fn is_whole(s: &mut Stage) -> bool {
     let mut kept = Canvas::new(violet::W, violet::H);
@@ -1867,14 +2061,21 @@ fn in_my_apps_a_light_runs_through_what_comes() {
 fn a_finger_that_leaves_a_key_has_not_pressed_it_and_may_come_back() {
     let (mut store, f) = (world(), Typography::load());
     let mut app = front(&mut store, &f);
-    // the plus: off by more than 24 it is at rest, near it again it is pressed again
-    app.touch(&f, TOUCH_DOWN, 326.0, 66.0, 1_000);
-    app.touch(&f, TOUCH_MOVE, 326.0, 120.0, 20_000);
+    // the glass in the bar: off by more than 24 it is at rest, near it again it is pressed again
+    app.touch(&f, TOUCH_DOWN, GLASS, LINE, 1_000);
+    app.touch(&f, TOUCH_MOVE, GLASS, 690.0, 20_000);
     assert_eq!(app.pressed, None);
-    app.touch(&f, TOUCH_MOVE, 320.0, 90.0, 40_000);
-    assert_eq!(app.pressed, Some(Hit::Plus));
-    assert_eq!(app.touch(&f, TOUCH_UP, 320.0, 90.0, 60_000), Some(Ask::Open(Scr::Add, Hit::Plus)));
-    assert_eq!(finger(&mut app, &f, &[(326.0, 66.0), (326.0, 120.0)]), None);
+    app.touch(&f, TOUCH_MOVE, GLASS - 6.0, 716.0, 40_000);
+    assert_eq!(app.pressed, Some(Hit::Glass));
+    app.touch(&f, TOUCH_UP, GLASS - 6.0, 690.0, 60_000);
+    assert!(app.find.open, "as it stood when the finger lifted");
+    app.search(&f, false);
+    finger(&mut app, &f, &[(GLASS, LINE), (GLASS, 690.0)]);
+    assert!(!app.find.open);
+    // a thumb that rolls on the plus has pressed it; one that goes up from there has the page
+    assert_eq!(finger(&mut app, &f, &[(326.0, 66.0), (314.0, 70.0)]), Some(Ask::Open(Scr::Add, Hit::Plus)));
+    assert_eq!(finger(&mut app, &f, &[(326.0, 66.0), (326.0, 30.0)]), None);
+    app.list().set(0.0);
     // the one on a page that scrolls: to the side it stays pressed, up it is the list's
     let n = no(&app, "Dunes");
     app.open(&f, Scr::App(n), None);
@@ -2296,15 +2497,21 @@ mod preview {
             nobody(a);
             a.open(&f, Scr::Add, None);
         });
-        b.go("41-address", &|a| {
-            a.link = "klarus/violetos-capta".into();
-            a.open(&f, Scr::Address, None);
-        });
-        b.go("41b-address-getting", &|a| {
-            a.link = "klarus/violetos-capta".into();
-            a.store.downloading.insert(crate::SHEET_KEY.into(), InstallStage::Downloading(35));
-            a.open(&f, Scr::Address, None);
-        });
+        for (name, copied, link, writes) in [("41a-link-copied", true, "", false), ("41b-link-touched", true, "", true), ("41c-link-missing", false, "https://github.com/ann", true), ("41d-link-known", false, "github.com/klarus/violetos-capta", true),
+            ("41e-link-new", false, "https://github.com/ann/violetos-tide-table", false), ("41f-link-comes", false, "ann/tide-table", false), ("41g-link-no-build", false, "ann/tide-table", false)] {
+            b.go(name, &|a| {
+                a.open(&f, Scr::Add, None);
+                a.pasted = copied.then(|| "ann/tide-table".into());
+                if writes { drop(a.act(&f, Hit::Address)) }
+                a.link = link.into();
+                match &name[2..3] {
+                    "f" => drop(a.store.downloading.insert(crate::SHEET_KEY.into(), InstallStage::Downloading(35))),
+                    "g" => (a.store.message, a.store.sheet_no_release) = ("No release binary yet".into(), Some("ann/tide-table".into())),
+                    _ => {}
+                }
+                a.fit(&f);
+            });
+        }
         b.go("50-person", &|a| {
             let n = a.who("nskpaun");
             a.open(&f, Scr::Person(n), None);
@@ -2317,6 +2524,58 @@ mod preview {
         // ---------------------------------------------------------------- what moves
         let nothing = |_: usize, _: &mut Show, _: &mut Front| {};
         let ms = |i: usize| i as u64 * 16_667 + 1_000;
+        // (943 and 946 of the canvas: a finger on the first page, and on the plus. Each touch, when it comes, from where to where, and how long it goes)
+        let hand = |way: &'static [(usize, [f32; 4], usize)]| {
+            let (f, fonts) = (&f, &fonts);
+            let glass = &b.glass;
+            move |i: usize, s: &mut Show, a: &mut Front| {
+                let us = violet::faceplate::scroll::stamp(0, Instant::now());
+                for (at, [x0, y0, x1, y1], n) in way.iter().filter(|(at, _, n)| (*at..=at + n).contains(&i)) {
+                    let k = (i - at) as f32 / (*n).max(1) as f32;
+                    let k = k * k * (3.0 - 2.0 * k);
+                    let (x, y) = (x0 + (x1 - x0) * k, y0 + (y1 - y0) * k);
+                    let kind = if i == *at { TOUCH_DOWN } else if i == at + n { TOUCH_UP } else { TOUCH_MOVE };
+                    if s.touched(a, f, fonts, &glass.borrow(), kind, x, y, us) {
+                        continue;
+                    }
+                    let asked = a.touch(f, kind, x, y, us);
+                    if a.quiet { s.touched = true } else { s.dirty = true }
+                    s.leads(a, f, fonts, asked);
+                }
+            }
+        };
+        let shown = |a: &mut Front| {
+            let there: HashSet<String> = a.pics.keys().cloned().collect();
+            a.apps.retain(|x| there.contains(&x.key));
+            a.stock_all();
+        };
+        // (and what is typed at which picture, the caret with it)
+        let types = |what: &'static str, from: usize, each: usize, i: usize, s: &mut Show, a: &mut Front| {
+            if let Some(c) = i.checked_sub(from).filter(|k| k % each == 0).and_then(|k| what.chars().nth(k / each)) {
+                a.key(&f, Key::Typed(c));
+                s.dirty = true;
+            }
+            if let Some((field, text, keys)) = a.written() {
+                s.touched |= field.step(text, keys);
+            }
+        };
+        let shop = hand(&[
+            (30, [200.0, 620.0, 190.0, 250.0], 22), (96, [180.0, 240.0, 186.0, 640.0], 18), (170, [173.0, 756.0, 173.0, 756.0], 5), (230, [300.0, 420.0, 90.0, 426.0], 16), (290, [103.0, 756.0, 103.0, 756.0], 5),
+            (350, [34.0, 66.0, 34.0, 66.0], 6), (410, [272.0, 756.0, 272.0, 756.0], 5), (470, [44.0, 756.0, 44.0, 756.0], 6), (540, [44.0, 756.0, 44.0, 756.0], 5), (680, [316.0, 486.0, 316.0, 486.0], 5),
+        ]);
+        b.film("canvas-store", 750, 1, &shown, &|_, _| {}, &|i, s, a| {
+            shop(i, s, a);
+            types("dead", 590, 12, i, s, a);
+        });
+        let plus = hand(&[(30, [326.0, 66.0, 326.0, 66.0], 6), (100, [120.0, 180.0, 120.0, 180.0], 5), (400, [324.0, 180.0, 324.0, 180.0], 5), (460, [120.0, 420.0, 330.0, 430.0], 20)]);
+        b.film("canvas-plus", 530, 1, &shown, &|_, _| {}, &|i, s, a| {
+            plus(i, s, a);
+            types("github.com/ann/tide-table", 160, 5, i, s, a);
+            if i == 320 {
+                a.key(&f, Key::Go);
+                s.dirty = true;
+            }
+        });
         b.film("a-search-opens", 42, 5, &|_| {}, &|_, a| a.search(&f, true), &nothing);
         b.film("b-search-closes", 42, 5, &|a| word(a, "dead"), &|_, a| a.search(&f, false), &nothing);
         b.film("c-search-types", 60, 6, &|a| word(a, ""), &|_, _| {}, &|i, s, a| {
@@ -2718,11 +2977,11 @@ fn what_scrolling_costs() {
     }
     let mut cv = Canvas::new(violet::W, violet::H);
     let t = Instant::now();
-    (0..400).for_each(|_| s.app.head(0.0, 0.0).draw(&mut cv, &f));
-    println!("  the head: {:.3} ms", t.elapsed().as_secs_f64() * 2.5);
+    (0..400).for_each(|_| s.app.bar(0.0, 0.0).draw(&mut cv, &f));
+    println!("  the bar: {:.3} ms", t.elapsed().as_secs_f64() * 2.5);
     let t = Instant::now();
-    (0..400).for_each(|_| violet::faceplate::edges::head(&mut cv, crate::head::LOW, 100.0));
-    println!("  the edge under it: {:.3} ms", t.elapsed().as_secs_f64() * 2.5);
+    (0..400).for_each(|_| violet::faceplate::edges::head(&mut cv, violet::faceplate::edges::TIME, 100.0));
+    println!("  the edge at the head: {:.3} ms", t.elapsed().as_secs_f64() * 2.5);
     let t = Instant::now();
     (0..400).for_each(|_| drop(s.app.page(&f, Scr::Kind(0))));
     println!("  the page laid out: {:.3} ms", t.elapsed().as_secs_f64() * 2.5);
@@ -2821,6 +3080,18 @@ fn the_phone_is_told_whose_its_apps_are() {
     assert_eq!(crate::front::told_whose("fp.mine.drive30=arcade\nfp.mine.drive30.out=3|0|0\nfp.mine.rounds=clock\nfp.mine.rounds.out=11|1|0\nfp.mine.rounds.by=1.0:4,1.1:8\n", &mine), ["set fp.mine.rounds.out 12|1|0", "set fp.mine.drive30 -", "set fp.mine.drive30.out -"]);
 }
 
+/// And Home hears which of those are open to everybody already, so that it offers that only for one that is nowhere but here (home/src/hold.rs).
+#[test]
+fn the_phone_is_told_which_are_open_already() {
+    let (mut store, f) = (world(), Typography::load());
+    let mut app = front(&mut store, &f);
+    app.store.me = ME.into();
+    app.learn();
+    let told: Vec<(String, String)> = app.whose().into_iter().filter(|(k, _)| !k.contains('.') || k.ends_with(".open")).collect();
+    let keys: Vec<&str> = told.iter().map(|t| t.0.as_str()).collect();
+    assert_eq!(keys, ["rounds", "dead-west", "dead-west.open"], "Rounds is only on this phone; Dead West is in the store");
+}
+
 /// What My Violet is told of an app that is on GitHub fits a shared setting, and the newest versions come first in that.
 #[test]
 fn what_github_says_fits_a_setting() {
@@ -2897,8 +3168,11 @@ fn what_one_looks_for_can_be_taken_and_typed_over() {
             s.go(8);
         }
     };
+    // (the bar stands on the keyboard)
+    let line = s.app.bar_top() + 32.0;
+    assert_eq!(line, 800.0 - violet::keyboard::HEIGHT - 12.0 - 32.0, "12 over the keyboard");
     for _ in 0..2 {
-        assert_eq!(tap(&mut s.app, &f, 52.0 + 40.0, LINE), None);
+        assert_eq!(tap(&mut s.app, &f, 62.0 + 40.0, line), None);
         runs(&mut s, 40);
     }
     runs(&mut s, 400);
@@ -2911,7 +3185,7 @@ fn what_one_looks_for_can_be_taken_and_typed_over() {
     // an end in the hand: what is drawn again for it is the field and what stands over it, not the page with its phones; and that is all
     // (left, top, right, bottom of what differs)
     let differs = |a: &Canvas, b: &Canvas| (0..a.px.len()).filter(|i| a.px[*i] != b.px[*i]).map(|i| (i % a.w, i / a.w)).fold(None, |r: Option<[usize; 4]>, (x, y)| Some(r.map_or([x, y, x, y], |r| [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)])));
-    let end = (52.0 + f.width(violet::shop::parts::body(), "dead west") + 2.0, LINE + 16.0);
+    let end = (62.0 + f.width(violet::shop::parts::body(), "dead west") + 2.0, line + 16.0);
     assert_eq!(s.app.touch(&f, TOUCH_DOWN, end.0, end.1, 5_000), None);
     for n in 1..40u16 {
         s.app.touch(&f, TOUCH_MOVE, end.0 - f32::from(n) * 0.4, end.1, 5_000 + u64::from(n) * 8_000);
@@ -2934,32 +3208,34 @@ fn what_one_looks_for_can_be_taken_and_typed_over() {
     assert_eq!((s.app.find.typed.as_str(), s.app.stack.len()), ("dead air st", 0), "a word keeps its space");
     // a finger beside it is the page's again, and the cross is still the cross
     runs(&mut s, 300);
-    tap(&mut s.app, &f, 326.0, LINE);
+    tap(&mut s.app, &f, CROSS, line);
     assert!(!s.app.find.open);
 }
 
 #[test]
-fn an_address_can_be_taken_and_typed_over() {
+fn a_link_can_be_taken_and_typed_over() {
     use violet::select::Word;
     let _held = hold_worn();
     let (f, fonts, mut store) = (Typography::load(), Fonts::faceplate(), world());
     violet::clip::own("tide-table");
     let mut s = Stage::new(&mut store, &f, &fonts);
+    s.app.open(&f, Scr::Add, None);
+    assert_eq!((s.app.pasted.as_deref(), s.app.typing()), (None, false), "what was copied is no link");
     s.app.act(&f, Hit::Address);
-    s.app.open(&f, Scr::Address, None);
+    assert!(s.app.typing());
     "klarus/violetos-capta".chars().for_each(|c| s.app.key(&f, Key::Typed(c)));
     s.stand();
     let runs = |s: &mut Stage, ms: u64| {
         for _ in 0..ms.div_ceil(8) {
-            let (field, text, keys) = s.app.written().expect("an address is typed");
+            let (field, text, keys) = s.app.written().expect("a link is typed");
             s.show.touched |= field.step(text, keys);
             s.go(8);
         }
     };
     runs(&mut s, 60);
-    let put = s.app.page(&f, Scr::Address).put.iter().find_map(|q| matches!(q.el, El::Box(..)).then_some((q.x, q.y))).unwrap();
+    let put = s.app.page(&f, Scr::Add).put.iter().find_map(|q| matches!(q.el, El::Own(Own::Write { .. })).then_some((q.x, q.y))).unwrap();
     // a hyphen ends a word
-    let at = (put.0 + 20.0 + f.width(violet::shop::parts::body(), "klarus/violetos-") + 8.0, put.1 + 46.0);
+    let at = (put.0 + 24.0 + f.width(violet::shop::parts::body(), "klarus/violetos-") + 8.0, put.1 + 32.0);
     for _ in 0..2 {
         assert_eq!(tap(&mut s.app, &f, at.0, at.1), None);
         runs(&mut s, 40);
@@ -2969,11 +3245,113 @@ fn an_address_can_be_taken_and_typed_over() {
     if let Ok(dir) = std::env::var("SELECT_SHOTS") {
         let mut out = format!("P6 {} {} 255\n", s.c.w, s.c.h).into_bytes();
         out.extend(s.c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
-        std::fs::write(format!("{dir}/store-address.ppm"), out).unwrap();
+        std::fs::write(format!("{dir}/store-link.ppm"), out).unwrap();
     }
     let paste = s.app.link_field.word_at(Word::Paste).unwrap();
     assert_eq!(tap(&mut s.app, &f, paste.0, paste.1), None);
     assert_eq!(s.app.link, "klarus/violetos-tide-table");
+}
+
+/// (The owner, 28 December: "tapping at the top on the link, instead of it saying link, make it more accessible and intuitive, and let people when they click already type it in there".) The first touch on the field has
+/// the caret in it and brings the keyboard, on the page it is on. With every letter it says what is missing until it leads to an app, whose name, maker and key come out from under the field; and nothing on the page jumps for that.
+#[test]
+fn a_link_is_typed_where_it_is_touched_and_what_it_leads_to_comes_out_under_it() {
+    let _held = hold_worn();
+    let (f, fonts, mut store) = (Typography::load(), Fonts::faceplate(), world());
+    violet::clip::own("");
+    let mut s = Stage::new(&mut store, &f, &fonts);
+    s.app.open(&f, Scr::Add, None);
+    s.stand();
+    (0..4).for_each(|_| drop(s.go(16)));
+    let field = |a: &Front| a.page(&f, Scr::Add).put.iter().find(|q| matches!(q.el, El::Own(Own::Write { .. }))).map(|q| (q.y, q.hit)).unwrap();
+    let below = |a: &Front| a.page(&f, Scr::Add).put.iter().filter(|q| matches!(&q.el, El::Sub(t) if t == "On this phone")).map(|q| q.y).next().unwrap();
+    let (y, free) = (field(&s.app).0, below(&s.app));
+    assert!((s.app.typing(), y + 64.0 < 300.0) == (false, true), "{y}: over the keyboard");
+    assert_eq!(tap(&mut s.app, &f, 120.0, y + 32.0), None, "no other page comes");
+    assert!(s.app.typing() && s.app.scr() == Scr::Add && s.app.link_keys.moving());
+    let mut up = vec![s.app.link_keys.up()];
+    (0..60).for_each(|_| {
+        s.go(16);
+        up.push(s.app.link_keys.up());
+    });
+    assert!(up[1] < 0.3 && up.windows(2).all(|w| w[1] >= w[0]) && *up.last().unwrap() == 1.0, "it comes up from the foot: {up:?}");
+    let (mut last, mut seen) = (below(&s.app), Vec::new());
+    assert_eq!(last, free);
+    for c in "https://github.com/ann/violetos-tide-table".chars() {
+        s.app.key(&f, Key::Typed(c));
+        for _ in 0..4 {
+            s.go(16);
+            let now = below(&s.app);
+            assert!((now - last).abs() < 24.0 && now >= last, "{c}: what is under it goes from {last} to {now}");
+            last = now;
+        }
+        seen.push(said(&s.app, &f)[3].clone());
+    }
+    seen.dedup();
+    assert_eq!(seen[..3], ["On this phone", "The maker and the app are missing.", "The name of the app is missing."], "{seen:?}");
+    (0..60).for_each(|_| drop(s.go(16)));
+    assert_eq!((seen.last().unwrap().as_str(), below(&s.app)), ("Tide Table | @ann", free + 84.0));
+    assert_eq!(field(&s.app).0, y, "the field stands");
+    // done: the keyboard goes, and what it leads to stands there with its key
+    s.app.key(&f, Key::Go);
+    assert!(!s.app.typing() && s.app.scr() == Scr::Add && !s.app.store.sheet_busy, "nothing is got yet");
+    (0..60).for_each(|_| drop(s.go(16)));
+    assert!(!s.app.link_keys.in_view());
+    // the sign at its end empties it, and what came out goes back
+    assert_eq!(s.app.hit(&f, 330.0, y + 32.0).map(|h| h.0), Some(Hit::Empty));
+    tap(&mut s.app, &f, 330.0, y + 32.0);
+    assert_eq!((s.app.link.as_str(), s.app.typing()), ("", false));
+    s.go(16);
+    assert!(said(&s.app, &f)[3] == "Tide Table | @ann" && !s.app.page(&f, Scr::Add).put.iter().any(|q| q.hit == Some(Hit::Go)), "it goes back behind the field, and is nobody's any more");
+    (0..60).for_each(|_| drop(s.go(16)));
+    assert_eq!(below(&s.app), free);
+    // a finger that goes on with the page, or touches nothing, puts the keyboard away
+    for (dx, dy) in [(0.0, 0.0), (2.0, -40.0)] {
+        tap(&mut s.app, &f, 120.0, y + 32.0);
+        (0..60).for_each(|_| drop(s.go(16)));
+        assert!(s.app.typing());
+        s.app.touch(&f, TOUCH_DOWN, 180.0, y - 24.0, 5_000_000);
+        s.app.touch(&f, TOUCH_MOVE, 180.0 + dx, y - 24.0 + dy, 5_050_000);
+        s.app.touch(&f, TOUCH_UP, 180.0 + dx, y - 24.0 + dy, 5_100_000);
+        assert!(!s.app.typing(), "{dy}");
+        (0..90).for_each(|_| drop(s.go(16)));
+    }
+}
+
+/// One that was copied is put in by one touch, with no keyboard. An app of the store's list is called what it is called there and leads to its page; what comes says how much of it is there; and what GitHub says of it stands
+/// in its row: with no build for the phone it can be made with Violet.
+#[test]
+fn a_copied_link_needs_one_touch_and_its_row_says_how_it_stands() {
+    let _held = hold_worn();
+    let (f, mut store) = (Typography::load(), world());
+    violet::clip::own(" https://github.com/klarus/violetos-capta?tab=readme ");
+    let mut app = front(&mut store, &f);
+    app.open(&f, Scr::Add, Some(Hit::Plus));
+    assert_eq!(said(&app, &f)[1..4], ["From GitHub", "the field", "(Paste)"]);
+    assert_eq!((app.act(&f, Hit::Paste), app.typing()), (None, false));
+    app.link_room.set(app.link_room.target);
+    let capta = no(&app, "Capta");
+    let row = |app: &Front| said(app, &f)[3..5].to_vec();
+    assert_eq!(row(&app)[0], "Capta | @klarus");
+    let page = app.page(&f, Scr::Add);
+    assert!(page.put.iter().any(|q| q.hit == Some(Hit::App(capta)) && matches!(&q.el, El::Own(Own::Under(d, _)) if *d < 0.0)), "all of it is out");
+    app.apps.iter_mut().find(|a| a.name == "Capta").unwrap().here = false;
+    assert_eq!(row(&app)[1], "(Add, black)");
+    app.apps.iter_mut().find(|a| a.name == "Capta").unwrap().here = true;
+    assert_eq!(row(&app)[1], "(Open)");
+    app.link = "ann/tide".into();
+    assert_eq!(row(&app), ["Tide | @ann", "(Add, black)"]);
+    app.store.downloading.insert(crate::SHEET_KEY.into(), InstallStage::Downloading(40));
+    app.store.sheet_busy = true;
+    assert_eq!(row(&app), ["Tide | Installing", "40%"]);
+    assert!(!app.page(&f, Scr::Add).put.iter().any(|q| matches!(q.hit, Some(Hit::Address | Hit::Empty | Hit::Paste | Hit::Go))), "it stands as long as it comes");
+    app.store.downloading.clear();
+    (app.store.sheet_busy, app.store.sheet_no_release, app.store.message) = (false, Some("ann/tide".into()), "No release binary yet".into());
+    assert_eq!(row(&app), ["Tide | No build yet", "(Build, black)"]);
+    // (another link: nothing of that holds for it)
+    app.act(&f, Hit::Address);
+    app.key(&f, Key::Typed('s'));
+    assert_eq!(row(&app), ["Tides | @ann", "(Add, black)"]);
 }
 
 /// Adding one: each app there is only on this phone in a row of its own, by the sign it has everywhere, and no phone on it.
@@ -2994,65 +3372,45 @@ fn what_is_only_on_this_phone_is_told_apart_by_its_sign() {
     assert_eq!((from.at, small.is_none()), ([row.x, row.y, row.w, row.h], true));
 }
 
-/// The key with the plus, from the moment a finger comes down on it until the page that came out of it has gone back into it: the middle of the plus stays on its
-/// pixel, and when the page has landed nothing of the key goes by a step. (The owner, 26 December, of 488: "has a pixel shift on the plus icon when going
-/// back, closing the window".) Its sign went to one side by half a pixel under the finger, and the window had the corners of a box round a key that is a circle.
+/// (The owner, 28 December: "i dotn really liek hwo the screne opens when you click plus icon on the app store". It grew out of that key as a white sheet over a white page, and what is on it came when that was nearly as large as the
+/// glass.) The page behind the plus comes from the right as every other page does, with all that is on it, evenly and never back; and goes back there, by its key and under a finger alike. At its end nothing jumps.
 #[test]
-fn the_plus_stands_still_while_a_page_comes_out_of_it_and_goes_back() {
-    // the key and a little round it, in pixels, and its middle
-    const KEY: (i32, i32, i32, i32) = (596, 76, 708, 188);
-    const MIDDLE: (f32, f32) = (652.0, 132.0);
+fn the_page_behind_the_plus_comes_from_the_right_whole() {
     let (f, fonts) = (Typography::load(), Fonts::load());
     let mut store = world();
     let mut s = Stage::new(&mut store, &f, &fonts);
-    let look = |c: &Canvas| -> Vec<i32> { (KEY.1..KEY.3).flat_map(|y| (KEY.0..KEY.2).map(move |x| (x, y))).map(|(x, y)| (c.get(x, y) & 255) as i32).collect() };
-    // where the middle of what is darker than the ground is, as far as there is anything
-    let sign = |c: &Canvas| {
-        let ground = (c.get(630, 110) & 255) as f32;
-        let ink: Vec<(f32, f32, f32)> = (112..152).flat_map(|y| (632..672).map(move |x| (x, y))).map(|(x, y)| (x as f32 + 0.5, y as f32 + 0.5, ground - (c.get(x, y) & 255) as f32)).filter(|p| p.2 > 12.0).collect();
-        let all: f32 = ink.iter().map(|p| p.2).sum();
-        (all > 0.0).then(|| (ink.iter().map(|p| p.0 * p.2).sum::<f32>() / all, ink.iter().map(|p| p.1 * p.2).sum::<f32>() / all))
-    };
-    let stands = |c: &Canvas, when: &str| {
-        let at = sign(c);
-        at.iter().for_each(|(x, y)| assert!((x - MIDDLE.0).abs() < 0.05 && (y - MIDDLE.1).abs() < 0.05, "{when}: {x} {y}"));
-        at.is_some()
-    };
-    let rest = look(&s.c);
-    assert!(stands(&s.c, "at rest"));
-    s.touch(TOUCH_DOWN, 326.0, 66.0);
-    for k in 0..8 {
-        s.go(16);
-        assert!(stands(&s.c, &format!("under a finger, frame {k}")));
-    }
+    s.app.since -= Duration::from_secs(5);
+    s.stand();
+    s.go(16);
+    let copy = |c: &Canvas| { let mut o = Canvas::new(violet::W, violet::H); o.copy_rows(c, 0, violet::H as i32); o };
+    let rest = copy(&s.c);
+    assert_eq!(s.touch(TOUCH_DOWN, 326.0, 66.0), None);
+    (0..8).for_each(|_| drop(s.go(16)));
     let Some(Ask::Open(scr, hit)) = s.touch(TOUCH_UP, 326.0, 66.0) else { panic!("the plus leads to the page") };
-    let was = look(&s.c);
+    assert_eq!((scr, hit), (Scr::Add, Hit::Plus));
     s.show.opens(&mut s.app, &f, &fonts, scr, hit);
-    // (nor does the key jump back to how it looks at rest before the page has grown out of it)
-    s.go(4);
-    let far: Vec<i32> = look(&s.c).iter().zip(&was).map(|(a, b)| *a - *b).filter(|d| d.abs() > 12).collect();
-    assert!(far.len() < 40, "it goes on from how it stood under the finger: {far:?}");
-    let seen = (0..60).filter(|k| { s.go(16); stands(&s.c, &format!("the page opens, frame {k}")) }).count();
-    assert!(seen >= 1 && !s.show.on_its_way());
-    s.settles();
-    assert_eq!(s.app.scr(), Scr::Add);
-
-    s.show.closes(&mut s.app, &f, &fonts);
-    let mut looks = Vec::new();
+    let mut way = Vec::new();
+    let mut films = Vec::new();
     while s.show.on_its_way() {
         s.go(16);
-        stands(&s.c, &format!("the page goes, frame {}", looks.len()));
-        looks.push(look(&s.c));
+        way.push(s.left());
+        films.push(copy(&s.c));
+        assert!(way.len() < 60);
     }
+    let end = films.pop().unwrap();
+    let at: Vec<f32> = way.into_iter().flatten().collect();
+    assert!(at.len() > 8 && at.windows(2).all(|w| w[1] <= w[0]) && at[0] > 200.0, "{at:?}");
+    // in every picture what is seen of it is the page as it will stand, so far to the right: the row for the link, in the middle of it
+    for (x, c) in at.iter().zip(&films).filter(|(x, _)| **x < 330.0) {
+        let px = (x * 2.0).round() as usize;
+        let row = 2 * 180 * violet::W;
+        let near = |k: usize| (0..720 - px - 60).step_by(7).all(|i| (c.px[row + px + 50 + i - k] & 255).abs_diff(end.px[row + 50 + i] & 255) < 40);
+        assert!(near(0) || near(1), "{x}: all of it is there");
+    }
+    s.show.closes(&mut s.app, &f, &fonts);
     s.settles();
-    let end = look(&s.c);
-    let most = |a: &[i32], b: &[i32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).max().unwrap();
-    assert_eq!(most(&end, &rest), 0, "the page has gone, and the key is as it was");
-    // the last frames of the way are the key already, to a shade of grey nobody sees
-    let n = looks.len();
-    assert!((25..60).contains(&n), "{n}");
-    assert!(looks[n - 2..].iter().all(|l| most(l, &rest) <= 5) && looks[n - 6..].iter().all(|l| most(l, &rest) <= 16), "{:?}", looks[n - 8..].iter().map(|l| most(l, &rest)).collect::<Vec<_>>());
-    assert!(looks[n - 12..].windows(2).all(|w| most(&w[0], &w[1]) <= 16), "{:?}", looks[n - 12..].windows(2).map(|w| most(&w[0], &w[1])).collect::<Vec<_>>());
+    s.stands();
+    assert!(s.c.px[..] == rest.px[..], "and the key is as it was: {:?}", violet::still::differs(&rest, violet::Rect::new(0, 0, 720, 1600), &s.c, (0, 0)));
 }
 
 /// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). What was found stands further up than it can without the keyboard, and that goes: it comes down with it, as far on its way as that

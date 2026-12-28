@@ -86,7 +86,7 @@ fn page(hub: &Hub, n: usize, cv: &mut Canvas, f: &Typography, old: &Fonts, now: 
 fn rooms(hub: &Hub, f: &Typography, now: Instant, pressed: &[Hit]) -> Vec<Rect> {
     let o = hub.top();
     let n = hub.open.len() - 1;
-    let mut all = hub.pen(f, n, now).rooms(&o.page, o.list.shown(), &edges_of(hub, n), &draw::Moves::default(), pressed);
+    let mut all = hub.pen(f, n, now).rooms(&o.page, o.list.shown(), &draw::Moves::default(), pressed);
     all.extend(back_room(pressed));
     all
 }
@@ -259,7 +259,7 @@ impl Show {
             if fp::px(off) != fp::px(self.off) {
                 page(hub, n, to, f, old, now);
             } else if comes {
-                for part in hub.pen(f, n, now).rooms(&o.page, off, &edges_of(hub, n), &moves, &[]) {
+                for part in hub.pen(f, n, now).rooms(&o.page, off, &moves, &[]) {
                     to.set_clip(part);
                     page(hub, n, to, f, old, now);
                 }
@@ -299,9 +299,9 @@ impl Show {
         let o = hub.top();
         let pen = hub.pen(f, n, now);
         let soft = edges_of(hub, n);
-        let mut rooms = pen.rooms(&o.page, o.list.shown(), &soft, &moves, &hub.keys);
+        let mut rooms = pen.rooms(&o.page, o.list.shown(), &moves, &hub.keys);
         rooms.extend(back_room(&hub.keys));
-        let (mut live, often) = pen.lively(&o.page, o.scr.app().unwrap_or(""), o.list.shown(), &soft);
+        let (mut live, often) = pen.lively(&o.page, o.scr.app().unwrap_or(""), o.list.shown());
         live.extend(hub.typing.iter().filter(|t| !t.done).flat_map(|t| t.field.lives(&t.text)));
         self.lives = !live.is_empty();
         if std::mem::take(&mut self.dirty) || all {

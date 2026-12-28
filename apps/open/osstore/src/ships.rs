@@ -1,5 +1,5 @@
 //! What comes with the phone and stands in the store as every other change does, beside what people made: four icon sets, the control center
-//! as a hill and as a slim one, Violet at one's thumb, the menu over a word like smoke, the volume in a card, and a rounder keyboard. Each has a page, a picture of a phone with it, and a place in Time Machine. Only nothing has to be built for one: all of it is on the phone already, and one setting says which
+//! as a hill and as a slim one, Violet at one's thumb, the menu over a word like smoke, the volume in a card, a rounder keyboard, ivory pages, firm sliders, two batteries, a shade when she looks and her ring first. Each has a page, a picture of a phone with it, and a place in Time Machine. Only nothing has to be built for one: all of it is on the phone already, and one setting says which
 //! form of a part is worn (violet::shop::worn). So Install puts it on at once, for the whole phone, and no Mac and no restart is needed. Of
 //! each part one form is on at a time. The store never asks GitHub about them, and nobody counts their stars.
 //!
@@ -7,12 +7,13 @@
 //! as empty: bring in the control center variation, as main the one we have now, and then the one that is having space left and right", "as a
 //! thing to download: the 503 variant of the agent". 27 December: "in the OS Store I don't want the card, I want the other variant available, with
 //! more edge space, that we liked, like 391"; "the at your thumb is not really working, because I don't see the agent there"; and in the evening, of the menu over a word: "black, as it is, refined, default, and put
-//! 630 Smoke, one with the words, in the OS Store".)
+//! 630 Smoke, one with the words, in the OS Store". 28 December: "all variations we liked, put them in the OS Store so we have more variations there": what they liked once and the phone is not any more.)
 use crate::data::{Item, Kept, Ref};
 use crate::time::Part as Change;
 use violet::{
     faceplate::{self, look, sets},
     shop::{
+        page,
         pics::{self, Picture},
         worn::{self, Form, Tried, Word},
     },
@@ -39,7 +40,7 @@ struct Part {
     /// The application one sees it in, where that is not Home: tried, it is there one is led to.
     seen_in: &'static str,
 }
-const PARTS: [Part; 7] = [
+const PARTS: [Part; 18] = [
     Part { at: "icons/", key: "iconTheme", category: 0, came: "home", back: ("Your old icons are back", "home"), asks: "Make my own icon set out of NAME and change this: ", dark: false, seen_in: "" },
     Part { at: "own.control/", key: "control", category: 0, came: "own.control/hill.png", back: ("Your control center is back", "pill"), asks: "Make my own control center out of NAME and change this: ", dark: true, seen_in: "" },
     Part { at: "own.violet/", key: "violet", category: 2, came: "own.violet/side.png", back: ("Violet comes as before", "thumb"), asks: "Change where you sit on Home and how you open. Start from NAME and change this: ", dark: true, seen_in: "" },
@@ -47,6 +48,17 @@ const PARTS: [Part; 7] = [
     Part { at: "own.text/", key: "textmenu", category: 0, came: "own.text/black.png", back: ("Your text menu is back", "words"), asks: "Make my own text menu out of NAME and change this: ", dark: true, seen_in: "faceplate-notes" },
     Part { at: "own.volume/", key: "volume", category: 0, came: "own.volume/side.png", back: ("Volume is at the side again", "volume"), asks: "Make my own volume bar out of NAME and change this: ", dark: true, seen_in: "" },
     Part { at: "own.keys/", key: "keyboard", category: 0, came: "own.keys/own.png", back: ("Your keyboard is back", "keyboard"), asks: "Make my own keyboard out of NAME and change this: ", dark: false, seen_in: "faceplate-notes" },
+    Part { at: "own.pages/", key: "pages", category: 0, came: "home", back: ("Your pages are white again", "look"), asks: "Make my own page colours out of NAME and change this: ", dark: false, seen_in: "" },
+    Part { at: "own.sliders/", key: "sliders", category: 1, came: "own.sliders/weight.png", back: ("Your sliders swing again", "pill"), asks: "Change how my sliders move. Start from NAME and change this: ", dark: true, seen_in: "" },
+    Part { at: "own.battery/", key: "battery", category: 0, came: "home", back: ("Your battery is back", "look"), asks: "Make my own battery sign out of NAME and change this: ", dark: false, seen_in: "" },
+    Part { at: "own.sees/", key: "sees", category: 1, came: "own.sees/focus.png", back: ("Pages blur again", "motion"), asks: "Change what a page does when you look at it. Start from NAME and change this: ", dark: false, seen_in: "" },
+    Part { at: "own.word/", key: "herword", category: 0, came: "own.side/called.png", back: ("Your word is first again", "words"), asks: "Change how your word stands at the top. Start from NAME and change this: ", dark: true, seen_in: "" },
+    Part { at: "own.work/", key: "work", category: 1, came: "own.work/ring.png", back: ("Violet works as a ring again", "round"), asks: "Change what I see while you make an app. Start from NAME and change this: ", dark: false, seen_in: "" },
+    Part { at: "own.lens/", key: "lens", category: 0, came: "own.lens/glass.png", back: ("Your glass is back", "lens"), asks: "Change what stands over my finger in a text. Start from NAME and change this: ", dark: false, seen_in: "faceplate-notes" },
+    Part { at: "own.talk/", key: "talk", category: 0, came: "own.talk/left.png", back: ("Words begin at the left", "letters"), asks: "Change how your words stand while we talk. Start from NAME and change this: ", dark: true, seen_in: "" },
+    Part { at: "own.store/", key: "osfront", category: 0, came: "own.store/all.png", back: ("Your store is back", "system"), asks: "Change the first page of my OS Store. Start from NAME and change this: ", dark: false, seen_in: "osstore" },
+    Part { at: "own.button/", key: "button", category: 0, came: "own.button/plain.png", back: ("Violet\u{2019}s button is plain again", "round"), asks: "Change the button you sit in on Home. Start from NAME and change this: ", dark: false, seen_in: "" },
+    Part { at: "own.words/", key: "words", category: 0, came: "own.words/plain.png", back: ("Words are plain again", "letters"), asks: "Change the words over my keyboard. Start from NAME and change this: ", dark: false, seen_in: "faceplate-notes" },
 ];
 /// Those the look of this phone has a setting for.
 fn parts() -> impl Iterator<Item = &'static Part> {
@@ -80,14 +92,33 @@ const LATE: i64 = 1_798_405_200;
 const CARD: i64 = 1_798_448_400;
 /// And of the keyboard. ("Put 897 Keyboard: rounder, closer in the store.")
 const KEYS: i64 = 1_798_452_000;
-const ALL: [One; 12] = [
+/// And the rest of that morning, all of it on one day, so what one sees at once stands before what is small. ("Pls all variations we liked put them in the OS Store so we have more variations there." "I like 436, a wide wave, … make that also
+/// available in the OS Store.")
+const LIKED: i64 = 1_798_455_600;
+const ALL: [One; 28] = [
+    One { part: 1, id: "wave", name: "Wave", line: "Control center, a wide wave", text: "The control center from side to side, and its lower edge one wide wave that runs out level at both sides. All that stands in it is as you know it.", sign: "pill", made: LIKED + 12, cut: MIDDLE },
+    One { part: 7, id: "ivory", name: "Ivory", line: "Warm, light pages", text: "Pages in ivory and boxes a shade lighter, on Home and in every app. In the dark everything stays black, and in the morning it is ivory again.", sign: "look", made: LIKED + 11, cut: MIDDLE },
+    One { part: 12, id: "flower", name: "Flower", line: "A hand-drawn flower grows", text: "While Violet makes an app for you a seed goes to work, drawn by hand: it peeps out, looks round, jumps up, stretches its leaves and holds its breath. When your app is done it bursts into bloom. You see it on Home, at the top and on her page.", sign: "sprout", made: LIKED + 10, cut: [0.0, 0.5] },
+    One { part: 12, id: "blossom", name: "Blossom", line: "A hand-drawn bud opens", text: "While Violet makes an app for you a bud opens, drawn by hand, and turns its face to you. In full bloom your app is done. You see it on Home, at the top and on her page.", sign: "sprout", made: LIKED + 9, cut: [0.0, 0.5] },
+    One { part: 12, id: "dots", name: "Dots", line: "Dots draw your new app", text: "While Violet makes an app for you the dots leave her ring one by one and set down as the outline of the app. How far that is closed is how far she is.", sign: "dots", made: LIKED + 8, cut: [0.0, 0.5] },
+    One { part: 14, id: "middle", name: "In the middle", line: "Talk with centered words", text: "While you talk to Violet every line stands in the middle of the screen, and glides a little as the next word comes.", sign: "letters", made: LIKED + 7, cut: [0.0, 0.5] },
+    One { part: 10, id: "shade", name: "A shade", line: "The page darkens, no blur", text: "When Violet begins to listen, or looks at a page, the page gets a little darker for a moment. It is not blurred.", sign: "motion", made: LIKED + 6, cut: MIDDLE },
+    One { part: 11, id: "ring", name: "Ring first", line: "Violet\u{2019}s ring, then her word", text: "At the top Violet\u{2019}s ring stands before the camera and her word behind it: Listening, Thinking, Building.", sign: "round", made: LIKED + 5, cut: [0.0, 0.5] },
+    One { part: 13, id: "letter", name: "Plain lens", line: "Large letters, no glass", text: "Move an end of marked text, and the words under your finger stand over it, large, on plain grey and not under glass. Touch a word twice, then pull a black dot.", sign: "lens", made: LIKED + 4, cut: [0.0, 0.5] },
+    One { part: 16, id: "lit", name: "Her own light", line: "Violet lights her button", text: "Violet\u{2019}s ring lights the black button it sits in, and the light goes round with it. You see it at the foot of Home, if you have At your thumb. Touch the button and it gets brighter.", sign: "round", made: LIKED + 3, cut: [0.0, 0.5] },
+    One { part: 8, id: "firm", name: "Firm sliders", line: "Sliders that do not swing", text: "Volume, brightness and every other slider go where you leave them and stand there. At their ends they stop, and nothing gives.", sign: "pill", made: LIKED + 2, cut: MIDDLE },
+    One { part: 9, id: "both", name: "Small bolt", line: "Number stays while charging", text: "The battery keeps its number while it charges, with a small bolt beside it.", sign: "look", made: LIKED + 1, cut: [0.0, 0.5] },
+    One { part: 9, id: "plain", name: "Plain battery", line: "No number in it", text: "The battery at the top without its number. How full it is you still see, and while it charges the bolt is there as ever.", sign: "look", made: LIKED, cut: [0.0, 0.5] },
+    One { part: 15, id: "wall", name: "Wall", line: "The OS Store, three across", text: "The first page of the OS Store has three phones beside each other and only their names under them, so you see twice as many at once.", sign: "system", made: LIKED - 1, cut: MIDDLE },
+    One { part: 15, id: "parts", name: "By part", line: "The OS Store in groups", text: "The first page of the OS Store begins with your phone as it is now. Under it stands what you can change, part by part: the control center, the icons, Violet, the keyboard.", sign: "system", made: LIKED - 2, cut: MIDDLE },
+    One { part: 17, id: "liquid", name: "Liquid words", line: "See what a space will write", text: "As you type, the edge of the keyboard sinks round the word a space will write, in the color of the keys. Slide along the words and it follows your finger. Press space, and the word goes up into your text.", sign: "letters", made: LIKED - 3, cut: [0.0, 0.5] },
     One { part: 6, id: "round", name: "Round keys", line: "A rounder keyboard", text: "The keys of the keyboard are rounder, a little larger and closer to each other. Touch the text of a note to see them.", sign: "keyboard", made: KEYS, cut: MIDDLE },
-    One { part: 5, id: "card", name: "Volume card", line: "Volume at the top", text: "The volume shows itself in a card at the top of the glass, and not at the side by its keys. Press a volume key to see it.", sign: "volume", made: CARD, cut: [0.0, 0.5] },
+    One { part: 5, id: "card", name: "Volume card", line: "Volume at the top", text: "The volume shows itself in a card at the top of the screen, and not at the side by its keys. Press a volume key to see it.", sign: "volume", made: CARD, cut: [0.0, 0.5] },
     One { part: 4, id: "smoke", name: "Smoke", line: "The text menu, see-through", text: "The menu over a word is like dark glass: what lies under it shows through. Touch a word twice to see it.", sign: "words", made: LATE, cut: MIDDLE },
     One { part: 1, id: "hill", name: "Hill", line: "Control center, side to side", text: "The control center as Violet comes with it: from side to side, and its lower edge one soft hill.", sign: "pill", made: NEW + 4, cut: MIDDLE },
     One { part: 1, id: "slim", name: "Slim", line: "A narrow control center", text: "The control center with room at both sides. Pull on it, and it becomes all of the screen, and Violet.", sign: "pill", made: NEW + 3, cut: MIDDLE },
     One { part: 2, id: "thumb", name: "At your thumb", line: "Violet at the foot of Home", text: "Violet sits at the foot of Home, right at your thumb. Touch her and slide to Talk, Build, Mod or Other. In an app you hold the side key.", sign: "thumb", made: NEW + 2, cut: [0.0, 0.5] },
-    One { part: 2, id: "below", name: "From below", line: "Pull Violet up on Home", text: "On Home, swipe up from the lower edge. Violet comes up with your finger and lets go of the glass, and you slide on to Talk, Build, Mod or Other. In an app you hold the side key.", sign: "gesture", made: NEW + 1, cut: [0.0, 0.5] },
+    One { part: 2, id: "below", name: "From below", line: "Pull Violet up on Home", text: "On Home, swipe up from the lower edge. Violet comes up with your finger, and you slide on to Talk, Build, Mod or Other. In an app you hold the side key.", sign: "gesture", made: NEW + 1, cut: [0.0, 0.5] },
     One { part: 3, id: "stays", name: "At the side", line: "Violet stays at the side", text: "While Violet listens her black stays at the side, by the side key, wherever you called her. Pull on it and her page opens, push it back and she goes.", sign: "edge", made: NEW, cut: MIDDLE },
     One { part: ICONS, id: "loop", name: "Loop", line: "Icons in one thin line", text: "Every icon on your phone, each drawn in one go with a small loop where the line turns.", sign: "", made: SETS + 3, cut: MIDDLE },
     One { part: ICONS, id: "crayon", name: "Crayon", line: "Icons in thick crayon", text: "Every icon on your phone, drawn with a thick crayon.", sign: "", made: SETS + 2, cut: MIDDLE },
@@ -96,9 +127,9 @@ const ALL: [One; 12] = [
 ];
 const MAKER: &str = "Leanderlorenzo";
 
-/// Their pictures, drawn by the applications themselves, 468 by 1040 (tools/osstore_pictures.py). What is in `stand-in` is drawn on the canvas,
+/// Their pictures, drawn by the applications themselves, 408 by 907, dot for dot what a page shows (tools/osstore_pictures.py). What is in `stand-in` is drawn on the canvas,
 /// until an application can.
-const PICTURES: [(&str, &[u8]); 18] = [
+const PICTURES: [(&str, &[u8]); 42] = [
     ("home", include_bytes!("ships/home.png")),
     ("icons/loop.png", include_bytes!("ships/loop.png")),
     ("icons/crayon.png", include_bytes!("ships/crayon.png")),
@@ -106,6 +137,7 @@ const PICTURES: [(&str, &[u8]); 18] = [
     ("icons/thread.png", include_bytes!("ships/thread.png")),
     ("own.control/hill.png", include_bytes!("ships/hill.png")),
     ("own.control/slim.png", include_bytes!("ships/slim.png")),
+    ("own.control/wave.png", include_bytes!("ships/wave.png")),
     ("own.violet/side.png", include_bytes!("ships/side.png")),
     ("own.violet/thumb.png", include_bytes!("ships/thumb.png")),
     ("own.violet/below.png", include_bytes!("ships/below.png")),
@@ -118,11 +150,37 @@ const PICTURES: [(&str, &[u8]); 18] = [
     ("own.volume/card.png", include_bytes!("ships/volcard.png")),
     ("own.keys/own.png", include_bytes!("ships/ownkeys.png")),
     ("own.keys/round.png", include_bytes!("ships/roundkeys.png")),
+    ("own.pages/ivory.png", include_bytes!("ships/ivory.png")),
+    ("own.sliders/weight.png", include_bytes!("ships/weight.png")),
+    ("own.sliders/firm.png", include_bytes!("ships/firm.png")),
+    ("own.battery/plain.png", include_bytes!("ships/plain.png")),
+    ("own.battery/both.png", include_bytes!("ships/both.png")),
+    ("own.sees/focus.png", include_bytes!("ships/focus.png")),
+    ("own.sees/shade.png", include_bytes!("ships/shade.png")),
+    ("own.word/ring.png", include_bytes!("ships/ringfirst.png")),
+    ("own.work/ring.png", include_bytes!("ships/ring.png")),
+    ("own.work/flower.png", include_bytes!("ships/flower.png")),
+    ("own.work/blossom.png", include_bytes!("ships/blossom.png")),
+    ("own.work/dots.png", include_bytes!("ships/dots.png")),
+    ("own.lens/glass.png", include_bytes!("ships/glass.png")),
+    ("own.lens/letter.png", include_bytes!("ships/letter.png")),
+    ("own.talk/left.png", include_bytes!("ships/left.png")),
+    ("own.talk/middle.png", include_bytes!("ships/middle.png")),
+    ("own.store/all.png", include_bytes!("ships/storeall.png")),
+    ("own.store/wall.png", include_bytes!("ships/storewall.png")),
+    ("own.store/parts.png", include_bytes!("ships/storeparts.png")),
+    ("own.button/plain.png", include_bytes!("ships/plainbutton.png")),
+    ("own.button/lit.png", include_bytes!("ships/litbutton.png")),
+    ("own.words/plain.png", include_bytes!("ships/plainwords.png")),
+    ("own.words/liquid.png", include_bytes!("ships/liquidwords.png")),
 ];
-/// How wide the page of one shows its phone (points): as large as it has room for over the two keys and the line under them. (It was 234 while the keys stood side by side; its pictures have as many dots as that takes.)
+/// How wide the page of one shows its phone (points): as large as it has room for over the two keys and the line under them. (Its pictures have as many dots as that takes and no more: tools/osstore_pictures.py `SIZE`.)
 pub const WIDE: f32 = 204.0;
-/// What the name of a picture ends in where it is wanted that large.
-const LARGE: &str = "+";
+/// What the name of a picture ends in where it is wanted that large; only as small as a list shows it, two across and three; and where it is the owner's own phone that wears it, which may stand on a page beside the look itself.
+pub const LARGE: &str = "+";
+pub const TWO: &str = "~";
+pub const THREE: &str = "-";
+pub const YOURS: &str = "=";
 
 /// The icons that were there before the first set, to come back when the last one goes.
 const BEFORE: &str = "/data/osstore.icons";
@@ -149,7 +207,8 @@ fn all() -> impl Iterator<Item = &'static One> {
     ALL.iter().filter(|o| Form::of(PARTS[o.part].key, o.id).is_some())
 }
 fn at(repo: &str) -> Option<&'static One> {
-    all().find(|o| repo.strip_prefix(PARTS[o.part].at) == Some(o.id))
+    // (which it is first, and only of that one whether it can be had: a page asks this of every look, in every picture of a movement)
+    ALL.iter().find(|o| repo.strip_prefix(PARTS[o.part].at) == Some(o.id)).filter(|o| Form::of(PARTS[o.part].key, o.id).is_some())
 }
 fn of_form(form: Form) -> Option<&'static One> {
     all().find(|o| PARTS[o.part].key == form.key && o.id == form.value)
@@ -160,23 +219,38 @@ fn part_of(repo: &str) -> Option<&'static Part> {
 
 /// Whether this is the address of one. (Of one that is no more, too: the Mac builds none of them.)
 pub fn is(repo: &str) -> bool {
-    part_of(repo).is_some() || gone(repo)
+    part_of(repo).is_some() || gone(repo) || repo.starts_with(CONTROLS)
+}
+/// The control center as somebody has put it together: its address says what stands in it (violet::shop::worn `CONTROLS`). It is no look of the store's and has no page; it is among what is on the phone, and Time Machine puts it back.
+const CONTROLS: &str = "own.controls/";
+fn arranged() -> Option<Kept> {
+    let now = Form::on(worn::CONTROLS).filter(|f| f.value != look::USUAL)?;
+    Some(Kept { at: Ref { repo: format!("{CONTROLS}{}", now.value), commit: String::new() }, name: "Your controls".into(), line: "What stands in the control center".into(), sign: "pill".into(), part: worn::CONTROLS.into(), ..Kept::default() })
+}
+/// As the phone comes.
+fn usual() -> Form {
+    Form::of(worn::CONTROLS, look::USUAL).expect("the usual one")
 }
 /// Whether that is a set of icons, or its picture.
 pub fn icons(at: &str) -> bool {
     at.starts_with(PARTS[ICONS].at)
 }
-/// What the store had once and the phone has no more: what grew while Violet made something. (27 December, the owner, of the plant: "not needed".)
+/// What the store had once and the phone has no more: what grew while Violet made something. (27 December, the owner, of the plant: "not needed"; 28 December, of the text menu as a liquid: "not a fan of". Whoever has that on gets the phone's own back: faceplate/look.rs `WITHDRAWN`. And clear pages: nothing is out of focus where a page ends any more, on any phone, so it was no other form.)
 pub fn gone(repo: &str) -> bool {
-    repo.starts_with("own.makes/")
+    repo.starts_with("own.makes/") || matches!(repo, "own.text/liquid" | "own.edges/clear")
 }
 /// What puts the one at this address on.
 pub fn form(repo: &str) -> Option<Form> {
-    at(repo).map(One::form)
+    match repo.strip_prefix(CONTROLS) {
+        Some(what) => Form::of(worn::CONTROLS, what),
+        None => at(repo).map(One::form),
+    }
 }
 /// Whether the one at this address is the phone's own.
 pub fn came(repo: &str) -> bool {
-    at(repo).is_some_and(One::came)
+    // (looked up once: a page asks it of every look it shows, in every picture)
+    static CAME: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CAME.get_or_init(|| all().filter(|o| o.came()).map(|o| o.at().repo).collect()).iter().any(|r| r == repo)
 }
 /// Where the line stands on its phone at first (`One::cut`).
 pub fn cut(repo: &str) -> [f32; 2] {
@@ -207,7 +281,7 @@ pub fn items() -> Vec<Item> {
         picture: format!("{}.png", o.at().repo),
         repo: o.at().repo,
         checked: true,
-        at_home: Some(o.part == ICONS),
+        at_home: Some(PARTS[o.part].came == "home"),
         ..Item::default()
     };
     all().map(item).collect()
@@ -215,13 +289,32 @@ pub fn items() -> Vec<Item> {
 
 /// The picture of one, of the phone as it came ("home"), or of what a part shows then; it comes with the store.
 pub fn picture(path: &str) -> Option<Picture> {
-    let (name, large) = path.strip_suffix(LARGE).map_or((path, false), |name| (name, true));
+    let (name, size) = sized(path);
     let raw = PICTURES.iter().find(|p| p.0 == name)?.1;
-    if large { Picture::large(raw, WIDE) } else { pics::png(raw).map(Picture::ready) }
+    made(raw, size)
+}
+/// One out of a PNG, as large as the end of its name says.
+pub fn made(raw: &[u8], size: &str) -> Option<Picture> {
+    match size {
+        LARGE => Picture::large(raw, WIDE),
+        THREE => Picture::listed(raw, page::THREE),
+        TWO | YOURS => Picture::listed(raw, page::TWO),
+        _ => pics::png(raw).map(Picture::ready),
+    }
+}
+/// Whose picture it is, and what its name ends in.
+pub fn sized(path: &str) -> (&str, &str) {
+    let end = [LARGE, TWO, THREE, YOURS].into_iter().find(|end| path.ends_with(end)).map_or(path.len(), |end| path.len() - end.len());
+    path.split_at(end)
+}
+/// The file of one of them.
+#[cfg(test)]
+pub fn raw(name: &str) -> &'static [u8] {
+    PICTURES.iter().find(|p| p.0 == name).unwrap().1
 }
 /// Whether that comes with the store.
 pub fn brings(path: &str) -> bool {
-    is(path) || path.trim_end_matches(LARGE) == "home"
+    is(path) || sized(path).0 == "home"
 }
 /// The same picture for a page that shows it `WIDE` points wide, dot for dot. (Somebody else's has no more dots than 360 by 800.)
 pub fn large(path: &str) -> String {
@@ -235,7 +328,7 @@ fn on(tried: Option<&Tried>) -> impl Iterator<Item = Form> + '_ {
 /// Those that are on the phone and were not there from the start, as a system says of its changes.
 pub fn kept(tried: Option<&Tried>) -> Vec<Kept> {
     let kept = |o: &One| Kept { at: o.at(), name: o.name.into(), line: o.line.into(), sign: o.sign(), part: PARTS[o.part].key.into(), ..Kept::default() };
-    on(tried).filter_map(of_form).filter(|o| !o.came()).map(kept).collect()
+    on(tried).filter_map(of_form).filter(|o| !o.came()).map(kept).chain(arranged()).collect()
 }
 /// What the phone shows for the part the one at `repo` is of, as it is now (`tried` is not counted): the picture of what is on, or of what it
 /// came with. None: that is Home as it looks now (an icon set, with whatever else changes how Home looks).
@@ -247,7 +340,8 @@ pub fn shown(repo: &str, tried: Option<&Tried>) -> Option<String> {
 
 /// What of the things that come with the phone was on in a moment whose changes are `list`: a form for every part.
 pub fn of(list: &[Change]) -> Vec<Form> {
-    parts().map(|p| list.iter().rev().filter_map(|c| at(&c.0.repo)).find(|o| PARTS[o.part].key == p.key).map_or_else(|| before(p), One::form)).collect()
+    let controls = list.iter().rev().filter(|c| c.0.repo.starts_with(CONTROLS)).find_map(|c| form(&c.0.repo)).unwrap_or_else(usual);
+    parts().map(|p| list.iter().rev().filter_map(|c| at(&c.0.repo)).find(|o| PARTS[o.part].key == p.key).map_or_else(|| before(p), One::form)).chain([controls]).collect()
 }
 /// What of a list the Mac builds: none of these is a part of a system.
 pub fn built(list: &[Change]) -> Vec<Change> {
@@ -262,12 +356,17 @@ fn before(p: &Part) -> Form {
 }
 /// What is there once the one at `repo` is taken off.
 pub fn without(repo: &str) -> Option<Form> {
-    part_of(repo).map(before)
+    if repo.starts_with(CONTROLS) { Some(usual()) } else { part_of(repo).map(before) }
 }
 
 /// What is said when `form` is put on where there was `was`, or (`off`) what was there is taken off: that, with the way back, and what is said
 /// once that was gone.
 fn told(form: Form, was: Form, off: bool) -> Option<Word> {
+    if form.key == worn::CONTROLS {
+        let (line, key) = if off { ("Removed", "Undo") } else { ("On your phone", "Go back") };
+        let (said, back) = (Say::note("Your controls", line).sign("pill").undo(key, UNDO), Say::note("Your controls are back", "").sign("pill"));
+        return (form != was).then_some(Word::Put { before: was, said, back });
+    }
     let (new, old) = (of_form(form), of_form(was));
     let said = match (new, old) {
         // (in two lines, as when it is put on: "At your thumb removed" was cut before its key)
@@ -289,6 +388,9 @@ fn note(form: Form, was: Form) {
     }
 }
 fn was(form: Form, tried: Option<&Tried>) -> Option<Form> {
+    if form.key == worn::CONTROLS {
+        return Form::on(form.key);
+    }
     on(tried).find(|f| f.key == form.key)
 }
 
@@ -313,6 +415,8 @@ pub fn tries(repo: &str, tried: Option<&Tried>) {
     look::again();
     let there = match PARTS[o.part].seen_in {
         "" => violet::sys("home") == "ok",
+        // (the store itself: it goes back to its first page as soon as that is another, main.rs)
+        "osstore" => true,
         app => faceplate::request_open(app).is_ok(),
     };
     if !there {
@@ -339,7 +443,7 @@ mod tests {
     #[test]
     fn each_of_them_is_in_the_store_with_its_own_sign_and_picture() {
         let all = items();
-        assert_eq!(all.iter().map(|i| i.name.as_str()).filter(|n| *n != "Volume card").collect::<Vec<_>>(), ["Round keys", "Smoke", "Hill", "Slim", "At your thumb", "From below", "At the side", "Loop", "Crayon", "Pebble", "Thread"]);
+        assert_eq!(all.iter().map(|i| i.name.as_str()).filter(|n| *n != "Volume card").collect::<Vec<_>>(), ["Wave", "Ivory", "Flower", "Blossom", "Dots", "In the middle", "A shade", "Ring first", "Plain lens", "Her own light", "Firm sliders", "Small bolt", "Plain battery", "Wall", "By part", "Liquid words", "Round keys", "Smoke", "Hill", "Slim", "At your thumb", "From below", "At the side", "Loop", "Crayon", "Pebble", "Thread"]);
         assert_eq!(all.iter().filter(|i| i.repo.starts_with("icons/")).filter_map(|i| form(&i.repo)).map(|f| f.value).collect::<Vec<_>>(), sets::NAMES, "every set of the phone");
         let mut signs = violet::Canvas::new(120, 120);
         for i in &all {
@@ -352,6 +456,11 @@ mod tests {
             assert!(i.stars == 0.0 && i.installs == 0 && i.checked && i.by == MAKER && !i.public(), "{i:?}");
             assert_eq!(i.size > 3_000, i.repo.starts_with("icons/"), "{}", i.name);
             assert!(form(&i.repo).is_some() && asks(&i.repo).unwrap().contains(&i.name));
+        }
+        // (a page shows them dot for dot, and the Mac app, which carries them, gets no dot more: tools/osstore_pictures.py `SIZE`)
+        for (name, png) in PICTURES {
+            let dots = [16, 20].map(|at| u32::from_be_bytes(png[at..at + 4].try_into().unwrap()));
+            assert_eq!(dots, [WIDE, violet::shop::pics::tall(WIDE)].map(|v| (v * violet::faceplate::SCALE).round() as u32), "{name}");
         }
         for part in parts() {
             assert!(brings(part.came) && picture(part.came).is_some() && picture(&large(part.came)).is_some(), "{}", part.came);
@@ -416,6 +525,16 @@ mod tests {
             assert!(part.seen_in.is_empty() || violet::phone::own_name(part.seen_in).is_some(), "{}", part.seen_in);
         }
         assert_eq!(part_of("own.text/smoke").map(|p| p.seen_in), Some("faceplate-notes"));
+        // (Liquid was one more of the same part for a morning: "not a fan of, don't want these". Whoever still has it on has the phone's own, and nothing says a word of it; in Time Machine it is no change)
+        for (key, value) in [("textmenu", "smoke"), ("textmenu", "liquid")] {
+            look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), (key, value)]));
+            assert_eq!((menu(), kept(None).len()), if value == "smoke" { ("smoke", 1) } else { ("black", 0) });
+        }
+        assert!(gone("own.text/liquid") && is("own.text/liquid") && form("own.text/liquid").is_none() && picture("own.text/liquid.png").is_none() && !items().iter().any(|i| i.repo == "own.text/liquid"));
+        // (clear pages as well: a phone that has them on, or in its Time Machine, is as every phone, and the Mac is asked for nothing)
+        assert!(gone("own.edges/clear") && is("own.edges/clear") && form("own.edges/clear").is_none() && without("own.edges/clear").is_none() && !items().iter().any(|i| i.repo == "own.edges/clear"));
+        assert!(built(&[(Ref { repo: "own.edges/clear".into(), commit: String::new() }, String::new(), String::new())]).is_empty());
+        assert!(of(&[(Ref { repo: "own.text/liquid".into(), commit: String::new() }, String::new(), String::new())]).iter().any(|f| (f.key, f.value) == ("textmenu", "black")));
         look::wear(look::Settings::default());
     }
 
@@ -427,7 +546,7 @@ mod tests {
         plain();
         let (repo, has) = ("own.volume/card", look::OPTIONS.iter().any(|o| o.0 == "volume"));
         assert!(is(repo) && dark(repo) && ["own.volume/side.png", "own.volume/card.png"].iter().all(|p| brings(p) && picture(p).is_some() && picture(&large(p)).is_some()));
-        assert!(violet::shop::parts::has_sign("volume") && ALL[1].name == "Volume card" && ALL.windows(2).all(|w| w[0].made > w[1].made), "what came last stands first");
+        assert!(violet::shop::parts::has_sign("volume") && ALL.windows(2).all(|w| w[0].made > w[1].made), "what came last stands first");
         assert_eq!((form(repo).is_some(), items().iter().any(|i| i.repo == repo), Form::on("volume").map(|f| f.value)), (has, has, has.then_some("side")));
         if let Some(card) = form(repo) {
             assert_eq!((cut(repo), shown(repo, None).as_deref(), came(repo)), ([0.0, 0.5], Some("own.volume/side.png"), false), "all of the card is seen at first");
@@ -446,11 +565,201 @@ mod tests {
         let _look = look::hold_worn();
         plain();
         let (repo, on) = ("own.keys/round", || look::look().settings.get("keyboard"));
-        assert_eq!((on(), shown(repo, None).as_deref(), came(repo), ALL[0].name), ("own", Some("own.keys/own.png"), false, "Round keys"));
+        assert_eq!((on(), shown(repo, None).as_deref(), came(repo)), ("own", Some("own.keys/own.png"), false));
         wear(form(repo).unwrap(), false, false, None);
         assert_eq!((on(), kept(None).into_iter().map(|k| (k.name, k.line, k.sign)).collect::<Vec<_>>()), ("round", vec![("Round keys".to_string(), "A rounder keyboard".to_string(), "keyboard".to_string())]));
         wear(without(repo).unwrap(), false, true, None);
         assert_eq!((on(), kept(None).len(), part_of(repo).map(|p| p.seen_in)), ("own", 0, Some("faceplate-notes")));
+        look::wear(look::Settings::default());
+    }
+
+    /// (The owner, 28 December, of the button at the foot of Home: "it feels a bit 2D flat".) Her own light is off until somebody puts it on; that and taking it off changes this one setting and nothing else, least of all the way she sits there.
+    #[test]
+    fn her_button_is_lit_with_one_setting_of_its_own() {
+        let _look = look::hold_worn();
+        plain();
+        look::put_on("violet", "thumb");
+        let (repo, on) = ("own.button/lit", || (look::look().is("button", "lit"), look::look().is("violet", "thumb")));
+        assert_eq!((on(), shown(repo, None).as_deref(), came(repo), without(repo)), ((false, true), Some("own.button/plain.png"), false, Some(f("button", "plain"))));
+        let has = kept(None).len();
+        wear(form(repo).unwrap(), false, false, None);
+        assert!(on() == (true, true) && kept(None).len() == has + 1 && kept(None).iter().any(|k| k.name == "Her own light"));
+        wear(without(repo).unwrap(), false, true, None);
+        assert!(on() == (false, true) && kept(None).len() == has);
+        look::wear(look::Settings::default());
+    }
+
+    /// (The owner, 28 December, of the word a space writes: "use our liquid design but in the color of the keyboard tones".) It is off until somebody puts it on; that and taking it off changes this one setting, and the keyboard stays the one it is.
+    #[test]
+    fn the_words_over_the_keys_lie_in_liquid_with_one_setting_of_its_own() {
+        let _look = look::hold_worn();
+        plain();
+        look::put_on("keyboard", "round");
+        let (repo, on) = ("own.words/liquid", || (look::look().is("words", "liquid"), look::look().is("keyboard", "round")));
+        assert_eq!((on(), shown(repo, None).as_deref(), came(repo), without(repo)), ((false, true), Some("own.words/plain.png"), false, Some(f("words", "plain"))));
+        let has = kept(None).len();
+        wear(form(repo).unwrap(), false, false, None);
+        assert!(on() == (true, true) && kept(None).len() == has + 1 && kept(None).iter().any(|k| k.name == "Liquid words"));
+        wear(without(repo).unwrap(), false, true, None);
+        assert!(on() == (false, true) && kept(None).len() == has);
+        look::wear(look::Settings::default());
+    }
+
+    /// (The owner, 28 December: "I don't want the flower as the base … I want our well designed, not wobbly ring".) An app that is made is Violet's ring on every phone. Her dots (752), a flower that grows and a blossom that opens (both drawn anew
+    /// that evening: "a beautiful, hand-drawn Zeitraffer") can be had: whoever puts one on sees it everywhere at once, for whatever shows such an app asks one place (faceplate/made.rs), and taken off, her ring is back.
+    #[test]
+    fn what_one_sees_while_she_works_is_put_on_with_one_setting() {
+        use violet::faceplate::made::{self, Form as Size, Made, What};
+        let _look = look::hold_worn();
+        plain();
+        // (they make the outline of a tile, which reaches further into the corners than a ring; and nothing stands in the middle of either)
+        let drawn = || {
+            let (mut large, mut small) = (violet::Canvas::new(240, 240), violet::Canvas::new(240, 240));
+            Made::at(What::App, Size::Large, 100.0, 1.0).draw(&mut large, 60.0, 60.0, 100.0, 0xFFFF_FFFF);
+            made::small(&mut small, (60.0, 60.0), 100.0, What::App, 1.0, 5.0, 0xFFFF_FFFF);
+            [large, small].map(|cv| {
+                assert!((90..150).all(|y| (90..150).all(|x| cv.get(x, y) & 0xFF < 60)));
+                (0..240 * 240).filter(|i: &i32| cv.get(i % 240, i / 240) & 0xFF > 60).map(|i| (i % 240 - 120).abs().min((i / 240 - 120).abs())).max().unwrap()
+            })
+        };
+        let (repo, ring) = ("own.work/dots", drawn());
+        assert_eq!((shown(repo, None).as_deref(), came(repo), without(repo)), (Some("own.work/ring.png"), false, Some(f("work", "ring"))));
+        wear(form(repo).unwrap(), false, false, None);
+        let dots = drawn();
+        assert_eq!(kept(None).into_iter().map(|k| k.name).collect::<Vec<_>>(), ["Dots"]);
+        assert!(dots.iter().zip(ring).all(|(d, r)| *d > r + 2), "{ring:?} {dots:?}");
+        wear(without(repo).unwrap(), false, true, None);
+        assert_eq!((drawn(), kept(None).len()), (ring, 0));
+        // (a flower has her heart where a ring has nothing; the two are not the same one; and nothing of it is there once it is taken off)
+        let sums = |share: f32| {
+            let (mut large, mut small) = (violet::Canvas::new(240, 240), violet::Canvas::new(240, 240));
+            Made::at(What::App, Size::Large, 100.0, share).draw(&mut large, 60.0, 60.0, 100.0, 0xFFFF_FFFF);
+            made::small(&mut small, (60.0, 60.0), 100.0, What::App, share, 5.0, 0xFFFF_FFFF);
+            [large, small].map(|cv| cv.px.iter().map(|p| u64::from(p & 0xFF)).sum::<u64>())
+        };
+        let mut all = vec![sums(1.0)];
+        for (id, name) in [("flower", "Flower"), ("blossom", "Blossom")] {
+            let repo = format!("own.work/{id}");
+            assert_eq!((shown(&repo, None).as_deref(), came(&repo), without(&repo)), (Some("own.work/ring.png"), false, Some(f("work", "ring"))));
+            wear(form(&repo).unwrap(), false, false, None);
+            assert!(made::flower() && kept(None).into_iter().map(|k| k.name).collect::<Vec<_>>() == [name]);
+            assert!(sums(0.1).iter().zip(sums(1.0)).all(|(young, bloom)| *young > 0 && young * 2 < bloom), "it has grown");
+            all.push(sums(1.0));
+            wear(without(&repo).unwrap(), false, true, None);
+            assert!(!made::flower() && sums(1.0) == all[0]);
+        }
+        assert!(all[0] != all[1] && all[1] != all[2] && all[0] != all[2]);
+        look::wear(look::Settings::default());
+    }
+
+    /// What a phone keeps in its settings (`fp.*`), and what it asks of them: the runtime's own rules for a value (one word, at most 64 letters: runtime/open/device.rs `sys_set`).
+    #[derive(Default, Clone, PartialEq, Debug)]
+    struct Stored(std::collections::BTreeMap<String, String>);
+    impl Stored {
+        fn sys(&mut self, c: &str) -> String {
+            let words: Vec<&str> = c.split_whitespace().collect();
+            match words[..] {
+                ["set", key, value] if value.len() <= 64 => {
+                    self.0.insert(key.into(), value.into());
+                    "ok".into()
+                }
+                ["get", key] => self.0.get(key).cloned().unwrap_or_else(|| "error".into()),
+                ["get-prefix", with] => self.0.iter().filter(|(k, _)| k.starts_with(with)).map(|(k, v)| format!("{k}={v}\n")).collect(),
+                _ => panic!("{c}"),
+            }
+        }
+        /// It is put on, by an application that wears what `drawn` makes of the settings.
+        fn puts(&mut self, form: Form) {
+            let worn = look::read_by(&mut |c| self.sys(c));
+            drop(look::put_on_by(worn, form.key, form.value, &mut |c| self.sys(c)));
+        }
+        /// The phone starts again, and this is what it wears.
+        fn starts(&mut self) -> look::Settings {
+            let was = self.clone();
+            let worn = look::read_by(&mut |c| self.sys(c));
+            assert_eq!(*self, was, "a start changes nothing");
+            worn
+        }
+    }
+
+    /// (The owner, 28 December: "all variations we liked, put them in the OS Store".) Each one of them is real: put on, by day or at night, it is another setting, and the phone that starts again still has it and nothing else that
+    /// is another; taken off, everything is as it was before, to the letter. So it is with all of them on at once.
+    #[test]
+    fn each_of_them_is_put_on_taken_off_and_outlives_a_restart_by_day_and_at_night() {
+        let _look = look::hold_worn();
+        look::wear(look::settings_from(look::PHONE_BASE));
+        for (when, more) in [("by day", &[][..]), ("at night", &[("appearance", "dark"), ("ground", "950"), ("box", "850"), ("day", "studio_theme_theme")])] {
+            let mut phone = Stored::default();
+            for (key, value) in look::PHONE_BASE.iter().chain(more).chain(&[("v", "21")]) {
+                phone.sys(&format!("set fp.{key} {value}"));
+            }
+            // (each has been the phone's own once: then it is stored, and not only what nobody said)
+            parts().filter_map(|p| without(p.at)).for_each(|own| {
+                phone.sys(&format!("set fp.{} {}", own.key, own.value));
+            });
+            let (first, plain) = (phone.clone(), phone.starts());
+            for one in all() {
+                let (form, own) = (one.form(), without(&one.at().repo).unwrap());
+                phone.puts(form);
+                let worn = phone.starts();
+                assert_eq!(worn.get(form.key), form.value, "{} {when}", one.name);
+                assert_eq!(worn == plain, one.came(), "{} {when}: it is another phone, if it is not the phone's own", one.name);
+                for part in parts().filter(|p| p.key != form.key) {
+                    assert_eq!(worn.get(part.key), plain.get(part.key), "{} {when}: nothing of {}", one.name, part.key);
+                }
+                assert_eq!((worn.look.as_str(), worn.dark_appearance()), (plain.look.as_str(), plain.dark_appearance()), "{} {when}", one.name);
+                phone.puts(own);
+                assert_eq!(phone, first, "{} {when}: and off", one.name);
+            }
+            let last: Vec<&One> = parts().filter_map(|p| all().filter(|o| PARTS[o.part].key == p.key && !o.came()).last()).collect();
+            last.iter().for_each(|o| phone.puts(o.form()));
+            let worn = phone.starts();
+            assert!(last.len() == parts().count() && last.iter().all(|o| worn.get(PARTS[o.part].key) == o.id), "all at once {when}");
+            last.iter().for_each(|o| phone.puts(without(&o.at().repo).unwrap()));
+            assert_eq!(phone, first, "and all off {when}");
+            // (what somebody has put into the control center, which is none of these: stored, read by the phone that starts, and gone again)
+            phone.puts(form("own.controls/w+nd-L-S").unwrap());
+            let worn = phone.starts();
+            assert!(worn.controls == "w+nd-L-S" && worn != plain && plain.controls == look::USUAL, "{when}");
+            phone.puts(without("own.controls/w+nd-L-S").unwrap());
+            assert!(phone.starts() == plain, "{when}");
+        }
+        look::wear(look::Settings::default());
+    }
+
+    /// Ivory is the one whose picture is Home, and it is compared with Home as it is. Firm sliders are felt by the next finger.
+    #[test]
+    fn ivory_and_firm_sliders_are_what_they_say() {
+        let _look = look::hold_worn();
+        plain();
+        look::wear(look::settings_from(look::PHONE_BASE));
+        // (what every application that is drawn on white has for its white, this store too: `look::by_day`)
+        let ground = || look::of_day(0xFFFF_FFFF) & 0xFF_FFFF;
+        let item = items().into_iter().find(|i| i.repo == "own.pages/ivory").unwrap();
+        assert!(item.shows_home() && shown(&item.repo, None).is_none() && ground() == 0xFF_FFFF);
+        wear(form(&item.repo).unwrap(), false, false, None);
+        assert_eq!((ground(), look::look().ground.chassis & 0xFF_FFFF, look::look().boxes.key & 0xFF_FFFF), (0xE0_DFD8, 0xE0_DFD8, 0xF3_F2ED), "the owner's picture of it");
+        wear(without(&item.repo).unwrap(), false, true, None);
+        assert_eq!((ground(), look::look().settings.clone()), (0xFF_FFFF, look::settings_from(look::PHONE_BASE)));
+        // a line pulled past its end, before and after
+        use violet::faceplate::slider::{Slider, LINE};
+        let gives = |s: &mut Slider| {
+            s.down(100.0);
+            s.pull(150.0);
+            // (what stands beside it keeps its place: the line itself gets longer)
+            let out = s.stretch()[1];
+            s.up(0.0);
+            for _ in 0..120 {
+                s.step(1.0 / 60.0, false);
+            }
+            out
+        };
+        let (mut line, repo) = (Slider::new(LINE, 226.0, 0, 1.0), "own.sliders/firm");
+        assert!(gives(&mut line) > 2.0 && shown(repo, None).as_deref() == Some("own.sliders/weight.png"));
+        wear(form(repo).unwrap(), false, false, None);
+        assert_eq!(gives(&mut line), 0.0);
+        wear(without(repo).unwrap(), false, true, None);
+        assert!(gives(&mut line) > 2.0);
         look::wear(look::Settings::default());
     }
 

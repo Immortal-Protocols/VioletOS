@@ -350,8 +350,8 @@ fn a_finger_that_goes_across_swipes_it_back() {
 /// No step on the way is much larger than those beside it, and it sets off and lands softly.
 fn even(steps: &[f32], what: &str) {
     for (n, w) in steps.windows(3).enumerate() {
-        // (one part in 256 of all the light is a step of its own)
-        assert!(w[1] < 1.7 * w[0].max(w[2]) + 0.85, "{what}, step {n}: {w:?} of {steps:?}");
+        // (one part in 256 of all the light is a step of its own, on a light page nearly 1)
+        assert!(w[1] < 1.7 * w[0].max(w[2]) + 0.95, "{what}, step {n}: {w:?} of {steps:?}");
     }
     let most = steps.iter().fold(0.0f32, |a, b| a.max(*b));
     assert!(steps.last().unwrap() < &0.4 && steps[0] < most / 2.0, "{what}: {steps:?}");

@@ -310,7 +310,7 @@ impl Edit {
     /// The keyboard, and over it what of the page goes on under it, going into the white.
     pub fn draw_keys(&self, cv: &mut Canvas, fonts: &violet::Fonts) {
         let Some(keys) = self.keyboard.as_ref().filter(|k| k.in_view()) else { return };
-        let top = keys.edge();
+        let top = keys.top();
         st::foot_edge_between(cv, top - st::FOOT_EDGE, top, 1.0);
         cv.fill(st::rect(0.0, top, 360.0, keyboard::TRAY_CORNER as f32 / SCALE), st::GROUND);
         keys.draw_grey(cv, fonts);

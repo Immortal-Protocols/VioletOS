@@ -397,9 +397,8 @@ impl Pen<'_> {
         select::words(cv, f, body(), text, fp::snap(right - f.width(body(), text).min(most)), top, most + 3.0, t.ink);
     }
 
-    /// Where on the glass something moves in this frame: what goes down under a finger or swings back (`keys`), and what `moves` says. (`soft`: an edge
-    /// spreads what moves under it.)
-    pub fn rooms(&self, page: &Page, off: f32, soft: &edges::Page, moves: &Moves, keys: &[Hit]) -> Vec<Rect> {
+    /// Where on the glass something moves in this frame: what goes down under a finger or swings back (`keys`), and what `moves` says.
+    pub fn rooms(&self, page: &Page, off: f32, moves: &Moves, keys: &[Hit]) -> Vec<Rect> {
         let glass = st::rect(0.0, 0.0, 360.0, 800.0);
         if let Some(shop) = &page.shop {
             // (a picture that fades in is on its phone)
@@ -421,7 +420,7 @@ impl Pen<'_> {
             let [x, y, w, h] = self.on_glass(put, off);
             st::rect(x - 12.0, y - 12.0, w + 24.0, h + 24.0).intersect(glass)
         };
-        let mut all: Vec<Rect> = page.put.iter().filter(|q| moved(q)).map(room).filter(|r| !r.is_empty()).map(|r| soft.reach(r)).collect();
+        let mut all: Vec<Rect> = page.put.iter().filter(|q| moved(q)).map(room).filter(|r| !r.is_empty()).collect();
         if page.foot.as_ref().is_some_and(|k| keys.contains(&k.hit)) {
             all.push(p_room(KEY));
         }
@@ -429,7 +428,7 @@ impl Pen<'_> {
     }
     /// Where something moves by itself, and how often it is drawn: Violet's ring, the one that closes, the phone and its Mac thirty times a
     /// second, the marker's signs ten times, as long as they move.
-    pub fn lively(&self, page: &Page, id: &str, off: f32, soft: &edges::Page) -> (Vec<Rect>, Duration) {
+    pub fn lively(&self, page: &Page, id: &str, off: f32) -> (Vec<Rect>, Duration) {
         if let Some(shop) = &page.shop {
             // (her ring in the key that has her change it, as long as that is in sight; else only the sign on the phone)
             let ring = shop.does(Act::Mod).and_then(|hit| shop.place(self.f, hit, off)).is_some_and(|(at, _)| at[1] < 800.0);
@@ -452,7 +451,6 @@ impl Pen<'_> {
         }
         for all in [&mut rings, &mut signs] {
             all.retain(|r| !r.is_empty());
-            all.iter_mut().for_each(|r| *r = soft.reach(*r));
         }
         if let Some(foot) = page.foot.as_ref().filter(|k| k.hers && !calm) {
             rings.push(self.foot_ring(foot));

@@ -23,7 +23,6 @@ mod front;
 #[cfg(test)]
 mod front_tests;
 mod github;
-mod head;
 mod looks;
 mod made;
 mod motion;
@@ -32,7 +31,6 @@ mod motion;
 mod pic;
 mod shelf;
 mod show;
-mod strip;
 mod studio;
 /// (8 Dec) Your own applications, as My Violet keeps them (its list and the shared settings).
 #[path = "../../myviolet/src/mine.rs"]
@@ -1277,7 +1275,7 @@ impl Store {
     /// edge while the keyboard is up or on its way (it rides on it), 12 over the screen's foot
     /// when it is down; lower by the way it has still to come.
     fn card_top(&self) -> f32 {
-        let floor = if self.typing.is_some() || self.keyboard.moving() { self.keyboard.edge().min(H) } else { H };
+        let floor = if self.typing.is_some() || self.keyboard.moving() { self.keyboard.top().min(H) } else { H };
         studio::card_top(floor) + self.sheet.value
     }
 
@@ -1621,7 +1619,7 @@ impl Store {
             // (Studio) the card comes with the keyboard, its field typed in at once (store.js
             // `addSheet` focuses it), and rides on the keyboard
             self.typing = Some(Field::Address);
-            self.keyboard = Keyboard::with_action("done").travels(violet::keyboard::FOOT_WAY);
+            self.keyboard = Keyboard::with_action("done").without_words().travels(violet::keyboard::FOOT_WAY);
         }
         // round 27: the sheet rises on the one glide (tau 0.085 s), never past its place
         self.sheet.set(self.sheet_travel());
@@ -1819,7 +1817,7 @@ impl Store {
             Target::SheetField => {
                 if !self.sheet_busy && self.typing != Some(Field::Address) {
                     self.typing = Some(Field::Address);
-                    self.keyboard = Keyboard::with_action("done").travels(violet::keyboard::FOOT_WAY);
+                    self.keyboard = Keyboard::with_action("done").without_words().travels(violet::keyboard::FOOT_WAY);
                 }
             }
             Target::SheetKey => {
@@ -1836,7 +1834,7 @@ impl Store {
                 self.sheet_no_release = None;
                 if !self.sheet_busy && self.typing != Some(Field::Address) {
                     self.typing = Some(Field::Address);
-                    self.keyboard = Keyboard::with_action("done").travels(violet::keyboard::FOOT_WAY);
+                    self.keyboard = Keyboard::with_action("done").without_words().travels(violet::keyboard::FOOT_WAY);
                 }
             }
             Target::Scrim => self.hide_sheet(0.0),
@@ -2467,9 +2465,9 @@ impl Store {
             // ring, as search's Ask Violet: the words it builds from in it
             let _ = frame;
             let style = fp::Style { mono: false, size: 15.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
-            let words = fp::parts::one_line_text(f, style, &format!("Build with Violet: {}", self.query.trim()), studio::W - 48.0 - 38.0);
+            let words = fp::parts::one_line_text(f, style, &format!("Build with Violet: {}", self.query.trim()), studio::W - 48.0 - fp::ring::KEY_AHEAD);
             let t = 0.0;
-            fp::studio::key(cv, f, studio::X, self.row_top(0), studio::W, 63.0, &words, true, self.pressed == Some(Target::Build), 28.0, |cv, x, top, side, ink| {
+            fp::studio::key(cv, f, studio::X, self.row_top(0), studio::W, 63.0, &words, true, self.pressed == Some(Target::Build), fp::ring::KEY_BOX, |cv, x, top, side, ink| {
                 fp::ring::draw(cv, x + side / 2.0, top + side / 2.0, side, fp::ring::Mode::Hand, t, ink);
             });
         } else {
@@ -3462,16 +3460,16 @@ mod tests {
     #[test]
     fn the_key_that_adds_follows_the_keyboard_in_the_same_frame_and_nothing_else() {
         // (9 Dec) Studio's dark key "Add an app" (owner-store-add): 63 high, 12 over the edge; with
-        // the keyboard up a control high, 8 over the keyboard's top edge (the 9 Dec keyboard)
+        // the keyboard up a control high, 12 over the keyboard's tray
         assert_eq!(studio::add_key(0.0), (725.0, 63.0));
         let kb = keyboard::TOP as f32 / fp::SCALE;
         let (top, h) = studio::add_key(1.0);
         assert_eq!(h, size::CONTROL_MD);
-        assert!((top + h + 8.0 - kb).abs() < 0.5, "8 over the keyboard: {top} + {h} against {kb}");
+        assert!((top + h + 12.0 - kb).abs() < 0.5, "12 over the keyboard: {top} + {h} against {kb}");
         // halfway, the same movement: height and place in the same frame
         let (mid, mh) = studio::add_key(0.5);
         assert!(mid > top && mid < 725.0 && mh > h && mh < 63.0);
-        // the default look's key: a module, and over the keyboard a control high, 8 above it
+        // the default look's key: a module, and over the keyboard a control high, 12 above it
         let mut s = store();
         assert_eq!(s.add_key(), (707.0, 81.0));
         // text in the field no longer lowers it (the design, 2 December: the Store has no rule of its own)
@@ -3481,7 +3479,7 @@ mod tests {
         s.keyboard.stand();
         let (top, h) = s.add_key();
         assert_eq!(h, size::CONTROL_MD);
-        assert!((top + h + 8.0 - kb).abs() < 0.5, "8 over the keyboard: {top} + {h} against {kb}");
+        assert!((top + h + 12.0 - kb).abs() < 0.5, "12 over the keyboard: {top} + {h} against {kb}");
     }
 
 

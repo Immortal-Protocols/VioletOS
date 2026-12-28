@@ -372,6 +372,40 @@ pub mod tests {
         assert!(t.lost(&kept("e3b0c44298fc1c14", &[])).is_none());
     }
 
+    /// The control center as somebody has put it together is a step of its own too, and going back puts back what stood in it then. (28 December 2026: "customize this bar by adding or removing controls from it".)
+    #[test]
+    fn what_stands_in_the_control_center_can_be_had_back() {
+        use violet::{faceplate::look, shop::worn::CONTROLS};
+        let _look = look::hold_worn();
+        let wears = |what: &str| look::wear(look::settings_from(&[("controls", what)]));
+        let now = |had: &mut Installed| had.wear(ships::kept(None));
+        let (mut t, mut had) = (Time::default(), Installed::default());
+        wears(look::USUAL);
+        now(&mut had);
+        t.learn(&had, 100, 100);
+        assert!(had.own().next().is_none(), "as the phone comes it is no change");
+        for (at, what) in [(500, "w+nd-L-S"), (900, "w+n-S")] {
+            wears(what);
+            now(&mut had);
+            assert!(t.turned(&had, at) && had.own().map(|c| (c.name.as_str(), c.at.repo.as_str())).eq([("Your controls", format!("own.controls/{what}").as_str())]));
+        }
+        assert_eq!(t.moments().iter().map(|m| m.at).collect::<Vec<_>>(), [900, 500, 100]);
+        // written down and read again, it is that still
+        assert_eq!(read(line(&t.moments()[1]).trim()).as_ref(), Some(&t.moments()[1]));
+        // there and back: nothing is built, and it is on
+        for (n, what) in [(1, "w+nd-L-S"), (2, look::USUAL)] {
+            t.start(n);
+            let choice = t.choice().unwrap().0;
+            let form = *choice.worn.iter().find(|f| f.key == CONTROLS).unwrap();
+            assert_eq!((choice.build, form.value), (None, what));
+            assert_eq!(look::put_on_by(look::look().settings.clone(), form.key, form.value, &mut |c| { assert_eq!(c, format!("set fp.controls {what}")); String::new() }).unwrap().controls, what);
+        }
+        // taken off in the list it is as the phone comes; and nothing that is no arrangement gets there
+        assert_eq!(ships::without(&had.own().next().unwrap().at.repo).map(|f| f.value), Some(look::USUAL));
+        assert!(ships::form("own.controls/no word").is_none() && ships::form("own.controls/").is_none() && ships::is("own.controls/w") && ships::built(&t.moments()[0].list).is_empty());
+        look::wear(look::Settings::default());
+    }
+
     /// An icon set is put on while the system runs: a moment of its own, which a restart, a new system and a new Violet leave where it is.
     #[test]
     fn an_icon_set_is_a_step_of_its_own_and_outlives_the_system() {
@@ -401,7 +435,7 @@ pub mod tests {
             t.start(n);
             t.choice().unwrap().0
         };
-        let worn = |icons: &str| violet::shop::worn::parts().map(|(k, own)| Form::of(k, if k == "iconTheme" { icons } else { own }).unwrap()).collect::<Vec<_>>();
+        let worn = |icons: &str| violet::shop::worn::parts().map(|(k, own)| Form::of(k, if k == "iconTheme" { icons } else { own }).unwrap()).chain([ships::without("own.controls/w").unwrap()]).collect::<Vec<_>>();
         assert_eq!(choice(&mut t, 2), Choice { build: Some(Vec::new()), worn: worn("loop") });
         assert_eq!((t.worn_at("500"), t.worn_at("100"), t.worn_at("1")), (Some(worn("loop")), Some(worn("rough")), None));
         had.wear(Vec::new());
@@ -442,7 +476,7 @@ pub mod tests {
             t.start(n);
             let c = t.choice().unwrap().0;
             assert!(c.build.is_none(), "nothing for the Mac");
-            c.worn.iter().filter(|f| !matches!(f.key, "volume" | "keyboard")).map(|f| f.value).collect::<Vec<_>>()
+            c.worn.iter().take(5).map(|f| f.value).collect::<Vec<_>>()
         };
         assert_eq!([on(&mut t, 1), on(&mut t, 2), on(&mut t, 3)], [["loop", "slim", "side", "called", "black"], ["rough", "slim", "side", "called", "black"], ["rough", "hill", "side", "called", "black"]]);
         assert_eq!((t.since("own.control/slim"), t.since("icons/loop"), t.means(1)), (None, Some(300), "slim comes back.".into()));

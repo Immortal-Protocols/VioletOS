@@ -1,12 +1,12 @@
 //! How the App Store's pages are drawn and move (companion/mac/taste/os-store/v11, book.js and store.js). What stands still is drawn
 //! as it is. What moves is put together, frame for frame, from the pictures of the two pages it goes between, each of them
 //! drawn once: the categories side by side under a finger, what lies behind the phone key, a page that opens out of what was
-//! touched. The name, the round keys and the row with the search and the kinds stand over the first pages (head.rs), whatever goes on under them. A key under a finger, and one
+//! touched. The name and the round keys are the head of the first pages and go with what scrolls; they are drawn once for two of those side by side, so nothing of them stands there twice (`Stands`). The bar with the search
+//! and the kinds stands at the foot, over all of it (bar.rs). A key under a finger, and one
 //! that fetches something with the picture that comes into focus over it, are drawn again by themselves, and nothing else is: so they answer
 //! at once. Every movement hangs on a spring that does not swing and is worked out for the frame's own instant, so any of them can be turned
 //! round wherever it is.
-use crate::head;
-use crate::front::{Ask, Front, Hit, Own, Page, Phone, Scr, RISE_FROM, SIGNS};
+use crate::front::{link, Ask, El, Front, Hit, Own, Page, Phone, Scr, LOW, SIGNS};
 use crate::Store;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -15,14 +15,16 @@ use violet::{
     faceplate::{self as fp, back, edges, scroll, spring::{spring, Motion}, studio as st, tokens::Spring, touch::Pressed, Typography, SCALE},
     keyboard,
     shop::{
-        arrival, meter,
+        arrival, bar, meter,
         page::{self, Pen},
         pages,
-        parts::{self as p, Says, INK, SOFT_TILE, X},
+        parts::{self as p, Says, INK, SOFT, SOFT_TILE, X},
         pics::{self, Picture},
         ready::Ready,
+        sift,
         turn::{self, ramp, Edge, Origin, Slide, Window},
     },
+    select,
     Canvas, Color, Fonts, Rect, Screen,
 };
 
@@ -31,7 +33,7 @@ const OPENS: Spring = spring(0.42, 1.0);
 const CLOSES: Spring = spring(0.38, 1.0);
 const SEARCH: Spring = spring(0.35, 1.0);
 const BEHIND: Spring = spring(0.42, 1.0);
-const ROW: Spring = spring(0.34, 1.0);
+pub const ROW: Spring = spring(0.34, 1.0);
 /// What is carried by whole pixels does not creep to its place: what has `far` points to go comes there by a pixel in every picture at the least (`Motion::advance_evenly`). So nothing on a page stands, and then goes on by one.
 fn even(far: f32) -> f32 {
     30.0 / far
@@ -42,8 +44,6 @@ const PAGE: f32 = 360.0;
 const UP: f32 = p::ROW_H + p::GAP;
 /// A page that opens and the phone that flies to it are drawn between the pixels, and have as much as a screen to go: they are there within a third of one.
 const CLOSE: f32 = 0.0004;
-/// And one that goes back into the key with the plus: a third of a pixel is seen on the rim of a circle that small. A tenth is not.
-const ON_KEY: f32 = 0.00008;
 /// Violet's ring, the caret and the marker's signs are drawn again thirty times a second (the light in the ring needs it), as long as there is
 /// one that moves.
 const BREATH: Duration = Duration::from_micros(33_333);
@@ -77,11 +77,11 @@ impl Fly {
 /// One page on its way over another.
 enum Way {
     /// From the right, or back to it: it came out of nothing on the page under it; or a finger swipes it back, whatever it came out of, one to
-    /// one, as every page on the phone (turn.rs `Edge`).
+    /// one, as every page on the phone (turn.rs `Edge`). So does the page behind the plus. (It grew out of that key, a white sheet over a white page with what is on it coming late. The owner, 28 December: "i dotn really liek hwo
+    /// the screne opens when you click plus icon on the app store"; 946 of the canvas.)
     Side(Slide),
-    /// Out of what was touched, or back into it. `full`: it is the picture alone. `plus`: that is the key with the plus, which stays where it is and is
-    /// drawn over it.
-    Out { p: Motion, by: Spring, from: Origin, fly: Option<Fly>, full: bool, plus: bool },
+    /// Out of what was touched, or back into it. `full`: it is the picture alone.
+    Out { p: Motion, by: Spring, from: Origin, fly: Option<Fly>, full: bool },
 }
 impl Way {
     /// Whether the page comes, or goes.
@@ -93,18 +93,27 @@ impl Way {
     }
 }
 
-/// What is not on a page because it is on its way over it: the phone of an application; the key with the plus.
-#[derive(Clone, Copy, Default)]
-struct Gone<'a> {
-    phone: Option<&'a str>,
-    plus: bool,
+/// One of the first pages as a picture: which, how far down, as of when, and whether its head is on it.
+type Sheet = (Scr, i32, u32, bool);
+/// How the head of the first pages stands: how far the search is open, what it found is there, and one is behind the phone key (0 to 1).
+///
+/// Between two pages side by side it is there once, and goes from as high as it stands on the one to as high as it stands on the other. Where it has gone out of sight on one of them it is the other's alone, and comes and goes to the
+/// side with that (`side`): it never comes down over a page one is looking at.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Stands {
+    open: f32,
+    finds: f32,
+    behind: f32,
+    /// So far it is up with the page, and all of it where something was found: that has its place; and so far down the page is that goes out of sight under the line of the time.
+    up: f32,
+    off: f32,
+    /// It belongs to this one of the pages side by side, and is on that one's picture.
+    side: Option<usize>,
 }
-
-/// One of the first pages as a picture: which, how far down, and as of when.
-type Sheet = (Scr, i32, u32);
-/// How what lies over the first pages stands: how far the search is open, what it found is there, and one is behind the phone key (0 to 1); and how far what is under it
-/// is scrolled.
-type Stands = [f32; 4];
+/// Nothing of the head is to be seen of a page that is so far down.
+fn away(off: f32) -> bool {
+    off >= LOW
+}
 /// All that says how the page under the one in front looks: how many are open, which it is, how far down, as of when, in which light, and how
 /// what lies over it stands.
 type Under = (usize, Scr, i32, u32, bool, [bool; 3]);
@@ -203,7 +212,11 @@ impl Show {
     pub fn settle(&mut self, app: &mut Front) {
         let on = |b: bool| if b { 1.0 } else { 0.0 };
         app.stands(app.scr());
-        if app.find.up { app.find.keyboard.stand() } else { app.find.keyboard.advance(Instant::now() + Duration::from_secs(9)) }
+        for (up, keys) in [(app.find.up, &mut app.find.keyboard), (app.links, &mut app.link_keys)] {
+            if up { keys.stand() } else { keys.advance(Instant::now() + Duration::from_secs(9)) }
+        }
+        app.link_room.set(app.link_room.target);
+        app.sift.stands();
         self.way = None;
         (self.edge, self.drawn) = (None, false);
         self.glide = None;
@@ -225,13 +238,19 @@ impl Show {
             || app.list_ref().moving()
             || app.opens.moving()
             || app.find.keyboard.moving()
+            || app.link_moves()
             || app.question.is_some() && self.asking
             || app.closes.is_some() && app.question.as_ref().is_none_or(|(_, q)| q.falls())
-            || !app.rose.is_empty()
+            || app.sift.moving()
             || self.touched
             || app.stars.moving()
             || app.flows()
             || app.question.is_none() && app.then.is_some()
+    }
+
+    /// Pages or phones are on their way (and not only a light in a key): nothing else is to take the time of that.
+    pub fn carries(&self, app: &Front) -> bool {
+        self.way.is_some() || self.glide.is_some() || [&self.open, &self.finds, &self.behind].iter().any(|m| m.moving()) || app.shop.moving() || app.phone.moving() || app.sift.moving() || app.find.keyboard.moving() || app.link_moves()
     }
 
     // ------------------------------------------------------------ one frame
@@ -252,6 +271,7 @@ impl Show {
     pub fn frame(&mut self, app: &mut Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) -> Option<Rect> {
         let whole = c.bounds();
         c.in_the_dark(fp::look::exchanged());
+        let rests = !self.dirty;
         let moves = meter::part("step", || self.step(app, f, now));
         if moves == Moves::Nothing {
             return None;
@@ -274,9 +294,13 @@ impl Show {
             // (what comes goes on slowly: in many a frame nothing of it is another than in the one before)
             return Some(meter::part("keys", || self.again(app, c, f, fonts))).filter(|part| !part.is_empty());
         }
+        // (what was found comes and goes over a keyboard that stands: only what is over that is drawn)
+        let over = (rests && self.lives && app.stack.is_empty() && !app.behind && !self.behind.moving() && !self.open.moving() && !app.shop.moving() && !app.shop.held() && app.find.open && app.find.keys_rest()).then(|| Rect::new(0, 0, violet::W as i32, keyboard::TOP));
+        c.set_clip(over.unwrap_or(whole));
         meter::part("whole", || self.live(app, c, f, fonts));
+        c.reset_clip();
         (self.lives, self.rooms) = (true, self.rooms_of(app, f));
-        Some(whole)
+        Some(over.unwrap_or(whole))
     }
 
     /// The page that is on its way over the other; where something changed. `flew`: the page stood already in the last frame, and
@@ -306,19 +330,16 @@ impl Show {
                 }
                 turn::fade(c, &self.a, &self.b, p);
                 phone(app, c, &fly.to.key, [x, y, w], blur);
-                // (what lies over the page it leaves lies over it as well, as long as that page is to be seen)
-                let under = at.y0 < fp::px(head::LOW + edges::RUN);
-                if under && app.stack.len() == way.comes() as usize {
+                // (on the page it leaves it goes out of sight at the head and at the foot, and lies under the bar, as long as that page is to be seen)
+                if app.stack.len() == way.comes() as usize {
                     let mut was = std::mem::take(&mut self.was);
-                    turn::laid(c, &mut was, at, 1.0 - there, |c| over(app, c, f, fonts, self.stand(app), true));
+                    turn::laid(c, &mut was, at, 1.0 - there, |c| {
+                        edge(app, self.stand(app)).over(c);
+                        foot(app, c, f, fonts, self.stand(app));
+                    });
                     self.was = was;
                 }
                 key(c);
-            }
-            Some(Way::Out { p, plus: true, .. }) => {
-                let p = p.value.clamp(0.0, 1.0);
-                Window::key(plus(app), p).draw(c, &self.a, &self.b);
-                sign(c, "plus", [PLUS_X, p::DISC_Y], app.press.of(&Hit::Plus), Window::sign_of_key(p));
             }
             Some(Way::Out { p, from, .. }) => Window::page(*from, p.value.clamp(0.0, 1.0)).draw(c, &self.a, &self.b),
             None => {}
@@ -336,9 +357,8 @@ impl Show {
             return false;
         }
         self.offs[n] = off;
-        let (mut gone, mut key) = (None, false);
-        if let Some(Way::Out { from, fly, plus, .. }) = &mut self.way {
-            key = *plus;
+        let mut gone = None;
+        if let Some(Way::Out { from, fly, .. }) = &mut self.way {
             if !comes {
                 from.at[1] -= by;
             }
@@ -347,7 +367,7 @@ impl Show {
                 gone = Some(fly.to.key.clone());
             }
         }
-        if comes { still(app, &mut self.a, f, fonts, app.scr(), off, false, gone.as_deref()) } else { self.under(app, f, fonts, (app.scr(), off), Gone { phone: gone.as_deref(), plus: key }) }
+        if comes { still(app, &mut self.a, f, fonts, app.scr(), off, false, gone.as_deref()) } else { self.under(app, f, fonts, (app.scr(), off), gone.as_deref()) }
         true
     }
 
@@ -377,8 +397,8 @@ impl Show {
                     s.x.advance(now);
                     !s.x.moving()
                 }
-                Way::Out { p, by, plus, .. } => {
-                    p.advance(now, by, if *plus { ON_KEY } else { CLOSE });
+                Way::Out { p, by, .. } => {
+                    p.advance(now, by, CLOSE);
                     !p.moving()
                 }
             };
@@ -392,7 +412,7 @@ impl Show {
             other |= strip.moving() || strip.held();
             strip.advance(now);
         }
-        for (m, by, far) in [(&mut self.finds, &SEARCH, SHAPE), (&mut self.behind, &BEHIND, PAGE)] {
+        for (m, by, far) in [(&mut self.finds, &sift::GOES, SHAPE), (&mut self.behind, &BEHIND, PAGE)] {
             other |= m.moving();
             m.advance_evenly(now, by, even(far));
         }
@@ -419,12 +439,10 @@ impl Show {
                 app.fit(f);
             }
         }
-        if !app.rose.is_empty() {
-            // (once more when all have come)
+        if app.sift.moving() {
+            // (once more when all of it stands)
+            app.sift.step(now);
             other = true;
-            if !app.coming() {
-                app.rose.clear();
-            }
         }
         if let Some((from, to, at)) = self.glide {
             let t = if app.still { 1.0 } else { (now.saturating_duration_since(at).as_secs_f32() / 0.45).min(1.0) };
@@ -442,11 +460,12 @@ impl Show {
         let flows = self.way.is_none() && meter::part("flow", || app.flow(now));
         let (pressed, still) = (app.press.step(now), std::mem::replace(&mut self.touched, false));
         self.touched = pressed || flows || app.fading.moving() || app.stars.moving();
-        other |= self.open.moving() || app.find.keyboard.moving();
+        other |= self.open.moving() || app.find.keyboard.moving() || app.link_moves();
         if self.open.moving() {
             self.open.advance_evenly(now, &SEARCH, even(SHAPE));
         }
         app.keys_go_on(f, now);
+        app.link_goes_on(f, now);
         match (other, still || self.touched) {
             (true, _) => Moves::All,
             (_, true) => Moves::Keys,
@@ -465,6 +484,8 @@ impl Show {
                 out.extend(app.key_of(f, hit).map(page::room));
             }
         }
+        // (what a link leads to comes: a light runs through how much of it is there)
+        out.extend(page.put.iter().filter(|q| matches!(&q.el, El::Own(Own::Under(_, what)) if matches!(**what, Own::Share(_)))).map(|q| page::room([q.x, q.y - app.list_ref().shown(), q.w, q.h])));
         out.extend(app.written().and_then(|(field, text, _)| field.covers(text)));
         out
     }
@@ -483,12 +504,19 @@ impl Show {
             c.set_clip(part);
             if scr == Scr::Full {
                 still(app, c, f, fonts, scr, off, true, None);
+            } else if first {
+                let stands = self.stand(app);
+                let soft = edge(app, stands).under(c);
+                leaf(app, c, f, scr, true);
+                begins(app, c, f, stands);
+                soft.lay(c);
+                foot(app, c, f, fonts, stands);
             } else {
                 written(app, c, f, true, |c| pen(app, f, true, |pen| pen.page(c, &page, off, Hit::Back, (&[], 0.0))));
             }
             match scr {
-                _ if first => over(app, c, f, fonts, self.stand(app), true),
-                Scr::Address => app.link_keys.draw_grey(c, fonts),
+                _ if first => {}
+                Scr::Add if app.link_keys.in_view() => app.link_keys.draw_grey(c, fonts),
                 Scr::Full => {}
                 _ => fp::home_indicator(c),
             }
@@ -512,11 +540,11 @@ impl Show {
     /// The first pages: a category, what was found, or what is behind the phone key, and what lies over them.
     fn first(&mut self, app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts) {
         let all = [0, violet::H];
-        let (b, found) = (self.behind.value, self.finds.value);
+        let (b, stands) = (self.behind.value, self.stand(app));
         if b > 0.0 && b < 1.0 {
             // the pages behind the phone key lie at the left of the others
-            self.sheet(app, f, 0, side_by_side(true, app.phone.goal()));
-            self.sheet(app, f, 1, if found > 0.0 { Scr::Found } else { Scr::Kind(app.shop.goal() as u8) });
+            self.sheet(app, f, 0, side_by_side(true, app.phone.goal()), false);
+            self.sheet(app, f, 1, if app.finding() { Scr::Found } else { Scr::Kind(app.shop.goal() as u8) }, false);
             turn::beside(c, Some(&self.a), Some(&self.b), (violet::W as f32 * (1.0 - b)).round() as i32, all, st::GROUND);
         } else {
             let strip = if b >= 1.0 { &app.phone } else { &app.shop };
@@ -524,47 +552,56 @@ impl Show {
             let (left, right, x) = strip.pair();
             if x != 0.0 {
                 // (two beside each other are in different places: what was there stays there when a finger goes on to the next)
-                self.sheet(app, f, left % 2, of(left));
+                self.sheet(app, f, left % 2, of(left), stands.side == Some(left));
                 if let Some(right) = right {
-                    self.sheet(app, f, right % 2, of(right));
+                    self.sheet(app, f, right % 2, of(right), stands.side == Some(right));
                 }
                 let at = |n: usize| if n % 2 == 0 { &self.a } else { &self.b };
                 turn::beside(c, Some(at(left)), right.map(at), (x * violet::W as f32).round() as i32, all, st::GROUND);
-            } else if b <= 0.0 && found > 0.0 && found < 1.0 {
-                self.sheet(app, f, 0, Scr::Kind(app.shop.goal() as u8));
-                // (what comes up is somewhere else in every frame)
-                if app.coming() {
-                    self.holds[1] = None;
-                }
-                self.sheet(app, f, 1, Scr::Found);
-                turn::change(c, &self.a, &self.b, found, (RISE_FROM * SCALE) as i32, [0, page_to(keys_at(app, self.stand(app))) as usize]);
             } else {
-                let scr = if b <= 0.0 && found >= 1.0 { Scr::Found } else { of(left) };
-                // (what is under the keyboard is not drawn)
-                c.set_clip(Rect::new(0, 0, violet::W as i32, page_to(keys_at(app, self.stand(app)))));
+                let scr = if b <= 0.0 && app.finding() { Scr::Found } else { of(left) };
+                // (what is behind the bar and the keyboard is not drawn)
+                let clip = c.clip();
+                c.set_clip(clip.intersect(Rect::new(0, 0, violet::W as i32, seen_to(app))));
                 leaf(app, c, f, scr, true);
-                c.reset_clip();
+                c.set_clip(clip);
             }
         }
-        over(app, c, f, fonts, self.stand(app), true);
+        over(app, c, f, fonts, stands);
     }
 
-    /// How what lies over the first pages stands now.
+    /// How the head of the first pages stands now.
     fn stand(&self, app: &Front) -> Stands {
         let [open, finds, behind] = [&self.open, &self.finds, &self.behind].map(|m| m.value.clamp(0.0, 1.0));
-        [open, finds, behind, between(between(app.shop.down(), app.find.list.shown(), finds), app.phone.down(), behind)]
+        let up = |off: f32| off.min(LOW);
+        // of pages side by side: how high it stands, how far down they are, and whose it is alone
+        let of = |strip: &violet::shop::strip::Strip| {
+            let (left, right, x) = strip.pair();
+            let (a, b) = (strip.lists[left].shown(), right.map(|n| strip.lists[n].shown()));
+            let side = b.filter(|b| away(a) != away(*b)).and_then(|_| if away(a) { right } else { Some(left) });
+            (b.map_or(up(a), |b| between(up(a), up(b), x)), strip.down(), side)
+        };
+        let ((shop, down, a), (phone, far, b)) = (of(&app.shop), of(&app.phone));
+        let found = app.find.list.shown();
+        let side = if behind >= 1.0 { b } else if behind <= 0.0 && finds <= 0.0 { a } else { None };
+        // (where something was found the head gives way, and goes out of sight under the time as it would with a page)
+        let passes = 4.0 * LOW * finds * (1.0 - finds);
+        Stands { open, finds, behind, up: between(between(shop, LOW, finds), phone, behind), off: between(between(down, found, finds).max(passes), far, behind), side }
     }
 
-    /// Have the picture of one of the first pages in place `n`: drawn when it is not there.
-    fn sheet(&mut self, app: &Front, f: &Typography, n: usize, scr: Scr) {
+    /// Have the picture of one of the first pages in place `n`, alone or with its `head`: drawn when it is not there.
+    fn sheet(&mut self, app: &Front, f: &Typography, n: usize, scr: Scr, head: bool) {
         self.have();
-        let holds = Some((scr, fp::px(app.down_of(scr)), app.version));
+        let holds = Some((scr, fp::px(app.down_of(scr)), app.version, head));
         if self.holds[n] == holds {
             return;
         }
         self.holds[n] = holds;
         let c = if n == 0 { &mut self.a } else { &mut self.b };
         leaf(app, c, f, scr, false);
+        if head {
+            begins(app, c, f, stood((scr, app.down_of(scr), [false, false, app.behind])));
+        }
     }
 
     // ------------------------------------------------------------ one page out of another
@@ -577,7 +614,7 @@ impl Show {
         self.have();
         if self.pressed && app.question.is_some() && self.way.is_none() && !self.moving(app) {
             self.pressed = false;
-            self.under(app, f, fonts, (app.scr(), app.list_ref().shown()), Gone::default());
+            self.under(app, f, fonts, (app.scr(), app.list_ref().shown()), None);
             return true;
         }
         if app.still || self.way.is_some() || self.moving(app) || app.question.is_some() {
@@ -630,23 +667,19 @@ impl Show {
         let (under, off) = (app.scr(), app.list_ref().shown());
         let from = meter::part("origin", || app.origin(f, under, off, by));
         app.pressed = None;
-        // (the key with the plus is drawn as it is while the page comes out of it: it springs back, and does not jump)
-        let plus = by == Hit::Plus;
-        if !plus {
-            app.press.rest();
-        }
+        app.press.rest();
         meter::part("open", || app.open(f, to, Some(by)));
         meter::part("pictures", || app.pictures(f));
         if app.still {
             return self.arrive();
         }
         let fly = Fly::between(from.as_ref().and_then(|(_, small)| small.clone()), app.large(f, to, 0.0));
-        meter::part("two", || self.two(app, f, fonts, (to, 0.0), (under, off), fly.as_ref(), plus));
+        meter::part("two", || self.two(app, f, fonts, (to, 0.0), (under, off), fly.as_ref()));
         self.way = Some(match from {
-            Some((from, _)) => {
+            Some((from, _)) if by != Hit::Plus => {
                 let mut p = Motion::at(0.0);
                 p.to(1.0, 0.0);
-                Way::Out { p, by: OPENS, from, fly, full: to == Scr::Full, plus }
+                Way::Out { p, by: OPENS, from, fly, full: to == Scr::Full }
             }
             _ => Way::Side(Slide::arrive(violet::W as f32, 0.0, app.time())),
         });
@@ -665,11 +698,11 @@ impl Show {
         let (under, down) = if n >= 2 { (app.stack[n - 2].scr, app.stack[n - 2].scroll.shown()) } else { (app.first(), app.down_of(app.first())) };
         app.stands(under);
         let by = app.stack.last().and_then(|o| o.by);
-        let (from, plus) = (by.and_then(|by| app.origin(f, under, down, by)), by == Some(Hit::Plus));
+        let from = by.filter(|by| *by != Hit::Plus).and_then(|by| app.origin(f, under, down, by));
         let fly = Fly::between(from.as_ref().and_then(|(_, small)| small.clone()), app.large(f, scr, off));
-        self.two(app, f, fonts, (scr, off), (under, down), fly.as_ref(), plus);
+        self.two(app, f, fonts, (scr, off), (under, down), fly.as_ref());
         match from {
-            Some((from, _)) if !app.still => Way::Out { p: Motion::at(1.0), by: CLOSES, from, fly, full: scr == Scr::Full, plus },
+            Some((from, _)) if !app.still => Way::Out { p: Motion::at(1.0), by: CLOSES, from, fly, full: scr == Scr::Full },
             _ => Way::Side(Slide::leave(0.0, 0.0, app.time())),
         }
     }
@@ -706,7 +739,7 @@ impl Show {
         self.offs = [front.1; 2];
         self.way = Some(Way::Side(if app.stack.len() < pages {
             self.a.copy_rows(c, 0, violet::H as i32);
-            self.under(app, f, fonts, front, Gone::default());
+            self.under(app, f, fonts, front, None);
             Slide::leave(0.0, 0.0, now)
         } else {
             self.b.copy_rows(c, 0, violet::H as i32);
@@ -716,15 +749,15 @@ impl Show {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn two(&mut self, app: &Front, f: &Typography, fonts: &Fonts, over: (Scr, f32), under: (Scr, f32), fly: Option<&Fly>, plus: bool) {
+    fn two(&mut self, app: &Front, f: &Typography, fonts: &Fonts, over: (Scr, f32), under: (Scr, f32), fly: Option<&Fly>) {
         self.have();
         let phone = fly.map(|f| f.to.key.as_str());
         still(app, &mut self.a, f, fonts, over.0, over.1, false, phone);
-        self.under(app, f, fonts, under, Gone { phone, plus });
+        self.under(app, f, fonts, under, phone);
         self.offs = [over.1, under.1];
     }
     /// The page that lies under another one, as it stands there: a first page with all that lies over it.
-    fn under(&mut self, app: &Front, f: &Typography, fonts: &Fonts, (scr, off): (Scr, f32), gone: Gone) {
+    fn under(&mut self, app: &Front, f: &Typography, fonts: &Fonts, (scr, off): (Scr, f32), gone: Option<&str>) {
         self.have();
         self.holds = [None; 2];
         let stands = self.stand(app);
@@ -736,6 +769,7 @@ impl Show {
         self.way = None;
         self.drawn = false;
         self.glide = None;
+        app.sift.stands();
         if app.shop.moving() {
             app.shop.put(app.shop.goal());
         }
@@ -792,7 +826,7 @@ impl Show {
         self.have();
         app.stands(under.0);
         let app = &*app;
-        self.ready.more(&mut self.c, what, |c| whole(app, c, f, fonts, (under.0, under.1), stood(under), Gone::default()))
+        self.ready.more(&mut self.c, what, |c| whole(app, c, f, fonts, (under.0, under.1), stood(under), None))
     }
 
     /// What is in front is about to go to the right with a finger (`glass`: what is seen now). It is copied from there; what lies under it is
@@ -819,7 +853,7 @@ impl Show {
                 let stands = self.stand(app);
                 for part in pressed {
                     self.a.set_clip(part);
-                    whole(app, &mut self.a, f, fonts, front, stands, Gone::default());
+                    whole(app, &mut self.a, f, fonts, front, stands, None);
                 }
                 self.a.reset_clip();
             }
@@ -827,13 +861,13 @@ impl Show {
             _ => {
                 self.finish(app);
                 let stands = self.stand(app);
-                whole(app, &mut self.a, f, fonts, front, stands, Gone::default());
+                whole(app, &mut self.a, f, fonts, front, stands, None);
             }
         }
         if !both {
             app.stands(under.0);
             let (what, app) = (Show::what(app, under), &*app);
-            self.ready.whole(&mut self.c, what, |c| whole(app, c, f, fonts, (under.0, under.1), stood(under), Gone::default()));
+            self.ready.whole(&mut self.c, what, |c| whole(app, c, f, fonts, (under.0, under.1), stood(under), None));
             std::mem::swap(&mut self.b, &mut self.c);
         }
         self.ready.gone();
@@ -944,7 +978,7 @@ impl Show {
             (self.holds, self.asked, self.pressed) = ([None; 2], Some(app.version), true);
         } else if app.closes.is_some() || self.asked != Some(app.version) {
             self.pressed = false;
-            self.under(app, f, fonts, (app.scr(), app.list_ref().shown()), Gone::default());
+            self.under(app, f, fonts, (app.scr(), app.list_ref().shown()), None);
             self.asked = Some(app.version);
         }
         ask.draw_over(&self.b, c, f);
@@ -976,7 +1010,9 @@ impl Show {
         let here = strip.goal();
         let beside = if here + 1 < strip.lists.len() { here + 1 } else { here - 1 };
         for n in [here, beside] {
-            self.sheet(app, f, n % 2, side_by_side(app.behind, n));
+            // (with its head where the other one has none: `stand`)
+            let far = |n: usize| away(strip.lists[n].shown());
+            self.sheet(app, f, n % 2, side_by_side(app.behind, n), !far(n) && far(if n == here { beside } else { here }));
         }
     }
 
@@ -1005,58 +1041,76 @@ impl Show {
     }
 }
 
-/// What stands over the first pages: the store's name, the round keys, the row under them, and the keyboard. None of it moves; behind the phone key the sign of that turns into the way
-/// back, and the plus goes. `plus`: that key is among them, and not on its way.
-fn over(app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, at: Stands, plus: bool) {
-    let ([open, finds, behind, _], keys) = (at, keys_at(app, at));
-    p::mid(c, f, p::title(), "App Store", 180.0, p::NAME_Y, INK);
+/// The head of the first pages: the store's name and the round keys, as high as the page is that it is part of. Behind the phone key the sign of that turns into the way back, and the plus goes.
+fn begins(app: &Front, c: &mut Canvas, f: &Typography, at: Stands) {
+    if away(at.up) {
+        return;
+    }
+    let (up, behind) = (-fp::px(at.up), at.behind);
+    let o = up as f32 / SCALE;
+    let y = p::DISC_Y + o;
+    c.shifted(up, |c| p::mid(c, f, p::title(), "App Store", 180.0, p::NAME_Y + o, INK));
     let pressed = app.press.of(if app.behind { &Hit::Back } else { &Hit::Phone });
-    disc(c, [X, p::DISC_Y], pressed, 1.0);
-    sign(c, "screen", [X, p::DISC_Y], pressed, 1.0 - ramp(behind, 0.1, 0.5));
-    sign(c, "left", [X, p::DISC_Y], pressed, ramp(behind, 0.5, 0.9));
-    if plus {
-        round_key(c, [PLUS_X, p::DISC_Y], "plus", app.press.of(&Hit::Plus), 1.0 - ramp(behind, 0.0, 0.6));
-    }
-    if let Some(top) = keys {
-        st::foot_edge_between(c, top - between(KEYS_EDGE[0], KEYS_EDGE[1], finds), top, 1.0);
-        c.fill(Rect::new(0, page_to(keys), violet::W as i32, violet::H as i32), st::GROUND);
-    }
-    let head = app.head(open, behind);
+    disc(c, [X, y], pressed, 1.0);
+    sign(c, "screen", [X, y], pressed, 1.0 - ramp(behind, 0.1, 0.5));
+    sign(c, "left", [X, y], pressed, ramp(behind, 0.5, 0.9));
+    round_key(c, [PLUS_X, y], "plus", app.press.of(&Hit::Plus), 1.0 - ramp(behind, 0.0, 0.6));
+}
+/// The first pages go out of sight under the line of the time, their head with them, as every page does; and under the bar at the foot, wherever that is, to the glass; what lies under a keyboard is not drawn.
+fn edge(app: &Front, at: Stands) -> edges::Page {
+    let before = BEFORE * (1.0 - app.find.keyboard.up() * on(app.find.open || app.find.keyboard.moving()));
+    edges::Page::new().head(edges::TIME, at.off).foot_to(app.bar_top() - before, app.bar_top() + deep(app), f32::MAX)
+}
+/// The bar, and what is free under it.
+fn deep(app: &Front) -> f32 {
+    bar::deep(&app.find.keyboard, app.find.open)
+}
+/// The bar is as grey as the rows of My apps: so they are a little further gone where they reach it, and it is told from them. (Not on the keyboard, where one row of phones stands free over it with its names.)
+const BEFORE: f32 = 14.0;
+/// What stands at their foot: the bar, and the keyboard, if any of it is to be seen.
+fn foot(app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, at: Stands) {
+    // (under a keyboard nothing is to be seen)
+    let keys = app.find.keyboard.in_view() && at.behind < 1.0 && at.open > 0.0;
+    c.fill(Rect::new(0, fp::px(app.bar_top() + deep(app)), violet::W as i32, if keys { fp::px(app.find.keyboard.top()) + 80 } else { violet::H as i32 }), st::GROUND);
+    let bar = app.bar(at.open, at.behind);
     if app.find.open {
         // (its caret comes with the field, not among the words that still stand there)
-        app.find.field.awake(app.find.up && open > 0.5);
-        app.find.field.around(c, f, &app.find.typed, |c| head.draw(c, f));
+        app.find.field.awake(app.find.up && at.open > 0.5);
+        app.find.field.around(c, f, &app.find.typed, |c| bar.draw(c, f));
     } else {
-        head.draw(c, f);
+        bar.draw(c, f);
     }
-    match keys {
-        Some(_) => app.find.keyboard.draw_grey(c, fonts),
-        None => fp::home_indicator(c),
+    if keys && c.clip().y1 <= fp::px(app.find.keyboard.top()) {
+        // (only what is over it is drawn, and the letter over a pressed key reaches up there)
+        app.find.keyboard.draw_letter(c, false);
+    } else if keys {
+        app.find.keyboard.draw_grey(c, fonts);
     }
 }
-/// The page goes into the ground over the last bit before the keyboard: the category one still looks at, and what was found, of which one row with its names stands free over the keys. (That is
-/// looked through without the keyboard.)
-const KEYS_EDGE: [f32; 2] = [26.0, 8.0];
-/// The keyboard, if any of it is to be seen: where it begins.
-fn keys_at(app: &Front, [open, _, b, _]: Stands) -> Option<f32> {
-    (app.find.keyboard.in_view() && b < 1.0 && open > 0.0).then(|| app.find.keyboard.edge())
+/// All that belongs to the first pages beside what is on them, over those as they are drawn already: their head (where none of them has it on its own picture), their soft edges, and what stands at their foot.
+fn over(app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, at: Stands) {
+    if at.side.is_none() {
+        begins(app, c, f, at);
+    }
+    edge(app, at).over(c);
+    foot(app, c, f, fonts, at);
 }
-/// From this row on nothing of the page is seen (device px).
-fn page_to(keys: Option<f32>) -> i32 {
-    keys.map_or(violet::H as i32, |top| fp::px(top).clamp(0, violet::H as i32))
+/// So far down a first page has to be drawn: its soft edge at the foot looks a little further than it reaches.
+fn seen_to(app: &Front) -> i32 {
+    fp::px(app.bar_top() + deep(app)).min(violet::H as i32)
 }
 /// How it stands over a page that lies under another one.
 fn stood((_, off, on_): (Scr, f32, [bool; 3])) -> Stands {
     let [open, finds, behind] = on_.map(on);
-    [open, finds, behind, off]
+    Stands { open, finds, behind, up: if finds > 0.0 { LOW } else { off.min(LOW) }, off, side: None }
 }
 
-/// Any page as it stands, with all that lies over it but what is `gone` from it.
+/// Any page as it stands, with its head and all that lies over it but what is `gone` from it.
 #[allow(clippy::too_many_arguments)]
-fn whole(app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, (scr, off): (Scr, f32), stands: Stands, gone: Gone) {
-    still(app, c, f, fonts, scr, off, false, gone.phone);
+fn whole(app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, (scr, off): (Scr, f32), stands: Stands, gone: Option<&str>) {
+    still(app, c, f, fonts, scr, off, false, gone);
     if matches!(scr, Scr::Kind(_) | Scr::Found | Scr::My | Scr::Board) {
-        over(app, c, f, fonts, stands, !gone.plus);
+        over(app, c, f, fonts, stands);
     }
 }
 fn three() -> [Canvas; 3] {
@@ -1084,13 +1138,8 @@ fn disc(c: &mut Canvas, [x, y]: [f32; 2], pressed: Pressed, there: f32) {
 fn ground(pressed: Pressed) -> violet::Color {
     st::pressed_fill(st::TILE, st::CHOSEN, pressed.tone)
 }
-/// Where the key with the plus begins, and that key as it stands now: a page comes out of it and goes back into it.
+/// Where the key with the plus begins.
 const PLUS_X: f32 = 304.0;
-fn plus(app: &Front) -> Origin {
-    let pressed = app.press.of(&Hit::Plus);
-    let (cx, cy, r) = pressed.circle(PLUS_X + 22.0, p::DISC_Y + 22.0, 22.0);
-    Origin { at: [cx - r, cy - r, 2.0 * r, 2.0 * r], corner: r, fill: ground(pressed) }
-}
 fn sign(c: &mut Canvas, name: &str, [x, y]: [f32; 2], pressed: Pressed, there: f32) {
     if let Some(ink) = p::faint(INK, there) {
         let (cx, cy, _) = pressed.circle(x + 22.0, y + 22.0, 22.0);
@@ -1099,13 +1148,13 @@ fn sign(c: &mut Canvas, name: &str, [x, y]: [f32; 2], pressed: Pressed, there: f
     }
 }
 
-/// One of the first pages as it stands, and nothing that lies over it.
+/// One of the first pages as it stands, without its head and its soft edges (`over`).
 fn leaf(app: &Front, c: &mut Canvas, f: &Typography, scr: Scr, front: bool) {
-    let page = app.page(f, scr);
-    pen(app, f, front, |pen| pen.page(c, &page, app.down_of(scr), Hit::Back, (&[], 0.0)));
+    let page = Page { bare: true, ..app.page(f, scr) };
+    pen(app, f, front, |pen| if front { pen.sifted(c, &page, app.down_of(scr), Hit::Back, &app.sift) } else { pen.page(c, &page, app.down_of(scr), Hit::Back, (&[], 0.0)) });
 }
 
-/// Any page as it stands. `gone`: the application whose phone is on its way and not on it.
+/// Any page as it stands, a first page without its head and its soft edges. `gone`: the application whose phone is on its way and not on it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn still(app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, scr: Scr, off: f32, front: bool, gone: Option<&str>) {
     if scr == Scr::Full {
@@ -1117,21 +1166,22 @@ pub(super) fn still(app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, 
         }
         return;
     }
-    let mut page = app.page(f, scr);
+    let first = matches!(scr, Scr::Kind(_) | Scr::Found | Scr::My | Scr::Board);
+    let mut page = Page { bare: first, ..app.page(f, scr) };
     if let Some(key) = gone {
         without(&mut page, key);
     }
     written(app, c, f, front, |c| pen(app, f, front, |pen| pen.page(c, &page, off, Hit::Back, (&[], 0.0))));
     match scr {
-        Scr::Address => app.link_keys.draw_grey(c, fonts),
-        Scr::Kind(_) | Scr::Found | Scr::My | Scr::Board => {}
+        Scr::Add if app.link_keys.in_view() => app.link_keys.draw_grey(c, fonts),
+        _ if first => {}
         _ => fp::home_indicator(c),
     }
 }
 
-/// A page on which an address is typed, and over it what is taken of that.
+/// A page on which a link is typed, and over it what is taken of that.
 fn written(app: &Front, c: &mut Canvas, f: &Typography, front: bool, draw: impl FnOnce(&mut Canvas)) {
-    match app.written().filter(|_| front && app.scr() == Scr::Address) {
+    match app.written().filter(|_| front && app.scr() == Scr::Add) {
         Some((field, text, _)) => field.around(c, f, text, draw),
         None => draw(c),
     }
@@ -1156,8 +1206,7 @@ fn phone(app: &Front, c: &mut Canvas, key: &str, [x, y, w]: [f32; 3], blur: f32)
 
 /// The pen a page is drawn with, handed to `then`.
 fn pen<R>(app: &Front, f: &Typography, front: bool, then: impl FnOnce(&Pen<Hit, Own>) -> R) -> R {
-    // (where one types an address there is a caret and no sign)
-    let from = if app.scr() == Scr::Address { app.caret } else { app.since };
+    let from = app.since;
     // (the picture of a page that is to move is kept: its signs have drawn themselves by then)
     let t = if app.still { 0.0 } else { from.elapsed().as_secs_f64().max(if front { 0.0 } else { SIGNS.as_secs_f64() }) };
     then(&Pen {
@@ -1216,8 +1265,42 @@ fn own(app: &Front, cv: &mut Canvas, f: &Typography, what: &Own, [x, y, w, h]: [
         Own::Pill(word) => {
             p::pill(cv, f, x + w - p::end_of(h), mid - 20.0, word, pressed);
         }
+        Own::Write { end } => {
+            // (one that is written in is a little darker, as every field is; it gets so with the keyboard)
+            let on = if app.link_keys.in_view() { app.link_keys.up() } else { 0.0 };
+            tile(cv, violet::mix(st::TILE, st::FIELD, on));
+            let (left, line, room) = (x + st::IN, mid - 10.0, w - st::IN - end);
+            if app.link.is_empty() {
+                select::hint(cv, f, p::body(), link::HINT, left, line, room, SOFT_TILE);
+            }
+            select::words(cv, f, p::body(), &app.link, left, line, room, INK);
+        }
+        Own::Empties => {
+            let side = (20.0 * pressed.scale(44.0, 44.0) * 4.0).round() / 4.0;
+            p::icon_about(cv, "x", [x + w / 2.0, fp::snap(mid)], side, 1.7, violet::mix(INK, SOFT_TILE, pressed.tone));
+        }
+        Own::Under(from, what) => {
+            let clip = cv.clip();
+            cv.set_clip(clip.intersect(st::rect(0.0, y + from, 360.0, 800.0)));
+            own(app, cv, f, what, [x, y, w, h], (down, pressed), t);
+            cv.set_clip(clip);
+        }
+        Own::Found(it) => {
+            tile(cv, st::TILE);
+            p::sign(cv, &it.sign, x + st::IN, mid - p::ROW_SIGN / 2.0, p::ROW_SIGN, t, true, p::MARK);
+            let left = x + p::BY_SIGN;
+            let room = x + w - it.end - 12.0 - left;
+            p::words(cv, f, &it.name, left, mid - 20.0, room, INK);
+            p::words(cv, f, &it.second, left, mid, room, SOFT_TILE);
+        }
+        Own::Share(share) => {
+            let lit = if app.still { 0.0 } else { app.now.saturating_duration_since(app.since).as_secs_f64() };
+            p::pill_share(cv, f, x + w - p::end_of(h), mid - 20.0, *share, lit);
+        }
+        Own::Says(words) => p::words(cv, f, words, p::IN, y, x + w - p::IN, SOFT),
+        // (the owner, 28 December: "make the add button black")
+        Own::Black(word) => p::pill_black(cv, f, x + w - p::end_of(h), mid - 20.0, word, pressed),
         Own::Gone(share) => p::pale(cv, st::rect(x, y, w, h), st::ROW_RADIUS, *share),
-        Own::Pale(share) => p::pale(cv, st::rect(x, y, w, h), 0.0, *share),
     }
 }
 
@@ -1290,6 +1373,7 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fo
                 // (its letters are read from their files once: not in the frame in which it comes up)
                 if !std::mem::replace(&mut warm, true) {
                     app.find.keyboard.draw_grey(&mut Canvas::new(violet::W, violet::H), fonts);
+                    turn::warms();
                 }
                 if !meter::part("rehearsal", || show.rehearse(&app, f, fonts)) {
                     meter::part("ready", || show.ready(&mut app, f));
@@ -1298,6 +1382,7 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fo
                 more = meter::part("ahead", || show.ahead(&mut app, f, fonts));
             }
         }
+        pics::moves(active && show.carries(&app), app.list_ref().moving() || app.list_ref().tracking());
         let busy = app.store.refreshing || !app.store.downloading.is_empty() || app.store.sheet_busy;
         let timeout = if let Some(wait) = wait {
             wait
@@ -1365,7 +1450,10 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fo
             let t_us = scroll::stamp(e.t_us, Instant::now());
             let (x, y) = (e.x as f32 / SCALE, e.y as f32 / SCALE);
             if show.touched(&mut app, f, fonts, &c, e.kind, x, y, t_us) {
-                on_keys = false;
+                // (a page is pushed aside with the finger that was on a key: the keyboard hears nothing more of it)
+                if std::mem::take(&mut on_keys) {
+                    app.keyboard().cancel();
+                }
                 continue;
             }
             // a touch that begins on the keyboard is the keyboard's until it lifts
@@ -1374,8 +1462,10 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fo
                 let context = app.typed().to_string();
                 for k in app.keyboard().touch(e.kind, e.x, e.y, &context) {
                     app.key(f, k);
+                    show.dirty = true;
                 }
-                show.dirty = true;
+                // (a finger that only rests there changes nothing one could see)
+                show.dirty |= !app.keyboard().is_drawn();
                 continue;
             }
             let asked = meter::part("touch", || app.touch(f, e.kind, x, y, t_us));
@@ -1410,7 +1500,6 @@ fn scene(app: &mut Front, show: &mut Show, f: &Typography) {
                 }
             }
             "add" => app.open(f, Scr::Add, None),
-            "address" => app.open(f, Scr::Address, None),
             "search" => {
                 app.search(f, true);
                 what.chars().for_each(|c| app.key(f, keyboard::Key::Typed(c)));

@@ -11,6 +11,7 @@ mod app;
 mod board;
 mod data;
 mod edit;
+mod front;
 mod hub;
 mod job;
 mod net;
@@ -21,14 +22,17 @@ mod seam;
 mod ships;
 mod time;
 mod turns;
+mod wall;
+mod wants;
 
-use app::{App, Ask, El, Scr};
+use app::{App, Ask, Scr};
 use data::{Index, Installed};
 use job::State;
 use net::{Got, Net};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use turns::{Touched, Turns};
+use wants::Wants;
 use violet::{
     device::{self, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
     faceplate::{self as fp, scroll, tokens::spring, Typography, SCALE},
@@ -54,6 +58,8 @@ struct Live {
     left: Instant,
     /// Pictures that came while one page slid over another: both are drawn already, so they wait until it stands.
     late: Vec<(String, pics::Picture)>,
+    /// Which pictures the pages want.
+    wants: Wants,
 }
 
 /// A restart takes no longer; if none came until then, the page offers it again.
@@ -84,7 +90,8 @@ impl Live {
                 }
                 got => got,
             };
-            new = true;
+            // (a large picture is on none of the phones of the first page: that is not drawn again for it)
+            new |= !matches!(&got, Got::Picture(path, _) if app.scr() == Scr::Main && path.ends_with(ships::LARGE));
             match got {
                 Got::List(Ok(list)) => {
                     self.net.busy = false;
@@ -171,34 +178,24 @@ impl Live {
     }
 
     /// The pictures of the phones on the page, and of the moments behind them.
-    fn pictures(&mut self, app: &mut App, f: &Typography) {
-        let page = app.page(f, app.scr());
-        let off = app.list_ref().shown();
-        let mut near: Vec<String> = page
-            .put
-            .iter()
-            .filter(|p| p.y < off + 1100.0 && p.y + p.h > off - 200.0)
-            .filter_map(|p| if let El::Phone { pic, .. } = &p.el { Some(pic.clone()) } else { None })
-            .collect();
-        // (and of the changes that are in sight, as names or as phones: a page comes in with its pictures on it)
-        let seen: Vec<u16> = page.put.iter().filter(|p| p.y < off + 800.0 && p.y + p.h > off).filter_map(|p| if let (El::Row { .. } | El::Phone { .. }, Some(app::Hit::Item(n))) = (&p.el, p.hit) { Some(n) } else { None }).collect();
-        near.extend(app.wanted(&seen));
-        if app.scr() == Scr::Time {
-            // (those that can be seen, and as many more as a flick brings: a phone may have been sixty things)
-            near.extend(app.time.moments().iter().skip(app.time.chosen().saturating_sub(4)).take(14).flat_map(|m| [app.picture_of(m), app.home_of(m)]));
-        }
-        if app.scr() == Scr::Main {
-            // (the three in Time Machine's key, and those it opens on)
-            near.extend(app.time.moments().iter().take(6).map(|m| app.picture_of(m)));
-        }
-        near.push("home".into());
-        if app.scr() == Scr::Time || app.scr() == Scr::Main && self.settled() {
+    fn pictures(&mut self, app: &mut App, f: &Typography, asof: u32) {
+        if app.scr() == Scr::Main && self.settled() && !app.front.moving() {
             app.deepen(false);
         }
-        let far = pics::trim(&mut app.pics, &near);
+        if app.scr() == Scr::Time {
+            app.deepen(false);
+        }
+        // (of the first page worked out when something of it is another, not for every picture of a movement)
+        let Some([near, soon]) = self.wants.now(app, f, asof, violet::frame::time()) else { return };
+        let all: Vec<String> = near.iter().chain(&soon).cloned().collect();
+        let far = pics::trim(&mut app.pics, &all);
         self.net.gone(&far);
+        self.net.only(&near);
         for p in &near {
             self.net.picture(p);
+        }
+        for p in &soon {
+            self.net.soon(p);
         }
     }
 
@@ -294,7 +291,7 @@ fn main() {
         app.pics.insert("home".into(), home);
     }
     let said = job::Said::now();
-    let mut live = Live { net: Net::start(), watch: job::Watch::start(&said), said, heard: false, opened: Instant::now(), asked: None, failed: None, left: Instant::now(), late: Vec::new() };
+    let mut live = Live { net: Net::start(), watch: job::Watch::start(&said), said, heard: false, opened: Instant::now(), asked: None, failed: None, left: Instant::now(), late: Vec::new(), wants: Wants::default() };
     live.seen(&mut app, &f);
     faces(&mut app);
     #[cfg(target_os = "macos")]
@@ -308,27 +305,35 @@ fn main() {
 #[cfg(target_os = "macos")]
 fn scene(app: &mut App, f: &Typography) {
     let Ok(all) = std::env::var("OSSTORE_SCENE") else { return };
+    fn n_of(s: &str) -> &str {
+        s.split_once(':').map_or("", |s| s.1)
+    }
+    app.fit(f);
     for s in all.split(',') {
         let (name, n) = s.split_once(':').unwrap_or((s, "0"));
         let n: u16 = n.parse().unwrap_or(0);
         match name {
             "board" => app.open(f, Scr::Board),
             "had" => app.open(f, Scr::Had),
-            "cat" => app.open(f, Scr::Cat(n as u8)),
+            "kind" => app.front.strip.put(n as usize),
+            "bar" => drop(app.act(f, app::Hit::Kinds)),
             "item" => app.open(f, Scr::Item(n)),
             "person" => app.open(f, Scr::Person(n)),
             "add" => app.open(f, Scr::Add),
             "working" => app.open(f, Scr::Working),
             "page" => app.open(f, Scr::Page),
             "edit" => app.open(f, Scr::Edit),
-            "search" => app.open(f, Scr::Search),
-            "typed" => app.typed = s[6..].to_string(),
+            "search" => {
+                drop(app.act(f, app::Hit::Search));
+                n_of(s).chars().for_each(|c| app.typed_key(f, Key::Typed(c)));
+                app.front.find.keyboard.stand();
+                app.front.settle();
+            }
             "time" => {
                 app.time.start(n as usize);
                 app.open(f, Scr::Time);
             }
             "ask" => drop(app.act(f, app::Hit::Go)),
-            "three" => app.three = true,
             "off" => {
                 app.fit(f);
                 app.list().set(n as f32);
@@ -357,13 +362,13 @@ fn alive(app: &App) -> bool {
 }
 
 fn typing(app: &App) -> bool {
-    app.scr() == Scr::Search || app.scr() == Scr::Edit && app.edit.typing()
+    app.scr() == Scr::Main && app.front.typing() || app.scr() == Scr::Edit && app.edit.typing()
 }
 
 /// The keyboard that is up.
 fn keys(app: &mut App) -> Option<&mut keyboard::Keyboard> {
     match app.scr() {
-        Scr::Search => Some(&mut app.keyboard),
+        Scr::Main => Some(&mut app.front.find.keyboard),
         Scr::Edit => app.edit.keyboard.as_mut(),
         _ => None,
     }
@@ -371,10 +376,10 @@ fn keys(app: &mut App) -> Option<&mut keyboard::Keyboard> {
 
 /// A key that was typed; where the list has to go for what is written to stay in sight.
 fn typed(app: &mut App, f: &Typography, key: Key) -> Option<Ask> {
-    if app.scr() == Scr::Search {
-        if key != Key::Go {
-            app.field.press(&mut app.keyboard, key, &mut app.typed, 40);
-        }
+    if app.scr() == Scr::Main {
+        // (what a letter moves, moves from now on)
+        pics::begins();
+        app.typed_key(f, key);
         return None;
     }
     app.edit.key(key);
@@ -407,8 +412,10 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
     let mut began = Instant::now();
     // the next frame was said to be due as the loop went to sleep (`due` says "now" once for each)
     let mut said = false;
+    // whether the keyboard of the search was drawn where nobody saw it
+    let mut warm = false;
     loop {
-        if meter::part("poll", || live.poll(app, f, turns.pages.on_its_way())) {
+        if meter::part("poll", || live.poll(app, f, turns.pages.on_its_way() || app.front.beside())) {
             draw = Draw::All;
             turns.asof += 1;
         }
@@ -417,13 +424,9 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
         let said_so = std::mem::take(&mut said);
         let now = violet::frame::time();
         if active {
-            meter::part("pictures", || live.pictures(app, f));
+            meter::part("pictures", || live.pictures(app, f, turns.asof));
             if app.list_ref().moving() {
                 app.list().step(now);
-                draw = Draw::All;
-            }
-            // (its head goes and comes with it, and on to a side by itself)
-            if app.heads(now) {
                 draw = Draw::All;
             }
             // (on a page that is on its way its keys are part of its picture; once more when they have come to rest)
@@ -435,6 +438,11 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
             }
             if app.closes() {
                 app.fit(f);
+                draw = Draw::All;
+            }
+            // (`rests`: nothing asks for a picture but what moves on the first page by itself)
+            let rests = draw == Draw::Nothing;
+            if app.scr() == Scr::Main && !turns.pages.on_its_way() && app.goes_on(f, now) {
                 draw = Draw::All;
             }
             if app.turn.moving() {
@@ -496,9 +504,22 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                 if !turns.pages.on_its_way() {
                     draw = Draw::All;
                 }
+            } else if draw != Draw::Nothing && app.scr() == Scr::Main && app.front.beside() && !app.time.through() {
+                // (two of the first pages side by side: each is drawn once, where the pages over them are drawn otherwise)
+                turns.pages.have();
+                meter::part("beside", || app.draw_beside(&mut c, f, fonts, [&mut turns.pages.top, &mut turns.pages.under], turns.asof));
+                fp::home_indicator(&mut c);
+                turns.pages.spoilt();
+                rooms.clear();
+                scr.show_all(&c);
+                draw = Draw::Nothing;
+                breath = Instant::now() + again(app);
             } else if draw != Draw::Nothing {
-                let (now_in, glass) = (app.rooms(f), c.bounds());
+                let (now_in, glass) = (app.rooms_if(f, draw == Draw::All && !keyed), c.bounds());
+                // (what moves in the first page over a keyboard that stands, or at its foot: only that)
+                let over = (app.scr() == Scr::Main && !app.time.through() && draw == Draw::All && rests).then(|| app.front.part()).flatten();
                 let parts = match (draw, &now_in) {
+                    (Draw::All, _) if over.is_some() => over.map(|[y0, y1]| violet::Rect::new(0, y0, violet::W as i32, y1)).into_iter().collect(),
                     (Draw::Wheel, _) => vec![app.time.part().unwrap_or(glass)],
                     (Draw::Keys, Some(now)) => now.iter().chain(&rooms).copied().collect(),
                     _ => vec![glass],
@@ -527,7 +548,7 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                 breath = Instant::now() + again(app);
             } else if Instant::now() >= breath {
                 if alive(app) {
-                    let part = meter::part("signs", || app.breathe(&mut c, f));
+                    let part = meter::part("signs", || app.breathe(&mut c, f, fonts));
                     if !part.is_empty() {
                         violet::frame::paced();
                         scr.show(&c, part);
@@ -537,7 +558,17 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                 if live.settled() {
                     meter::part("rehearsal", || {
                         turns.pages.have();
-                        app.rehearse(&mut turns.pages.top, f);
+                        // (its letters are read from their files once: not in the picture in which it comes up)
+                        if app.scr() == Scr::Main && !std::mem::replace(&mut warm, true) {
+                            app.front.find.keyboard.draw_grey(&mut turns.pages.top, fonts);
+                            violet::shop::turn::warms();
+                            app.front.spoilt();
+                        } else if app.rehearse(&mut turns.pages.top, f) {
+                            app.front.spoilt();
+                        } else if app.scr() == Scr::Main && app.stack.is_empty() {
+                            turns.pages.spoilt();
+                            app.ready(f, [&mut turns.pages.top, &mut turns.pages.under], turns.asof);
+                        }
                     });
                 }
                 breath = Instant::now() + again(app);
@@ -545,7 +576,9 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                 more = meter::part("ahead", || turns.ahead(app, f, fonts));
             }
         }
-        let moving = turns.pages.on_its_way() || draw != Draw::Nothing || glide.is_some() || app.turn.moving() || app.list_ref().moving() || app.heads_move() || keyed || goes_through_time(app) || (app.scr() == Scr::Edit && app.edit.moving());
+        let moving = turns.pages.on_its_way() || draw != Draw::Nothing || glide.is_some() || app.turn.moving() || app.list_ref().moving() || keyed || goes_through_time(app) || app.scr() == Scr::Main && app.front.moving() || (app.scr() == Scr::Edit && app.edit.moving());
+        // (`moving` is also a light that runs through a row for as long as the Mac works)
+        pics::moves(active && (turns.pages.on_its_way() || app.scr() == Scr::Main && app.front.moving() || app.turn.moving() || goes_through_time(app)), app.list_ref().moving() || app.list_ref().tracking());
         let timeout = if !active {
             Duration::from_secs(2)
         } else if !waits.is_zero() {
@@ -594,6 +627,10 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                 app.fit(f);
                 draw = Draw::All;
                 turns.asof += 1;
+                // (another first page is tried, or gone back from: it is seen there)
+                if app.another_front() {
+                    turns.shows_the_front(app, f, fonts, &c, violet::frame::time());
+                }
                 continue;
             }
             if !active {
@@ -612,7 +649,10 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                     continue;
                 }
                 if turns.touched(app, f, fonts, &c, Touched { kind: e.kind, x, y, t_us }, violet::frame::time()) {
-                    on_keys = false;
+                    // (a page is pushed aside with the finger that was on a key: the keyboard hears nothing more of it)
+                    if std::mem::take(&mut on_keys) {
+                        keys(app).into_iter().for_each(|k| k.cancel());
+                    }
                     continue;
                 }
                 // a touch that begins on the keyboard is the keyboard's until it lifts
@@ -620,10 +660,17 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                     on_keys = e.kind != TOUCH_UP;
                     let context = app.written().map_or(String::new(), |(field, text, _)| field.before(text).to_string());
                     let pressed = keys(app).map_or(Vec::new(), |k| k.touch(e.kind, e.x, e.y, &context));
+                    // (a finger that only rests there changes nothing one could see)
+                    if pressed.is_empty() && keys(app).is_some_and(|k| k.is_drawn()) {
+                        continue;
+                    }
                     for k in pressed {
                         ask = typed(app, f, k).or(ask);
                     }
-                    app.fit(f);
+                    // (the first page has fitted itself as something was typed)
+                    if app.scr() != Scr::Main {
+                        app.fit(f);
+                    }
                     draw = Draw::All;
                 } else {
                     let was = (app.pressed, app.scr());
@@ -651,7 +698,7 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                 Ask::Open(Scr::Time) => {
                     turns.enters(&c);
                     app.open(f, Scr::Time);
-                    live.pictures(app, f);
+                    live.pictures(app, f, turns.asof);
                     app.time.enters(app.still);
                     draw = Draw::All;
                 }
@@ -671,7 +718,7 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                             live.net.about(&repo);
                         }
                     }
-                    live.pictures(app, f);
+                    live.pictures(app, f, turns.asof);
                     turns.opens(app, f, fonts, &c, now);
                 }
                 Ask::Close | Ask::Keep => {
@@ -699,6 +746,9 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                     app.wear(f, &[form], off, true);
                     fp::feel::haptic("success");
                     draw = Draw::All;
+                    if app.another_front() {
+                        turns.shows_the_front(app, f, fonts, &c, now);
+                    }
                 }
                 Ask::WearAgain(forms) => {
                     app.time.becomes_the_glass(forms, app.still);
@@ -706,9 +756,14 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                 }
                 Ask::Try(repo) => ships::tries(&repo, app.tried.as_ref()),
                 Ask::Ends(stays) => {
+                    // (one that goes goes as Home has done it: then the look is another, above)
+                    let front = stays && app.tries_a_front();
                     app.ends(f, stays);
                     fp::feel::haptic(if stays { "success" } else { "tick" });
                     draw = Draw::All;
+                    if front {
+                        turns.shows_the_front(app, f, fonts, &c, now);
+                    }
                 }
                 Ask::Restart => {
                     if job::ask("restart", "") {
@@ -762,11 +817,6 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                     app.loading = true;
                     app.error.clear();
                     live.net.list();
-                    app.fit(f);
-                }
-                Ask::Cols => {
-                    app.three = !app.three;
-                    app.list().set(0.0);
                     app.fit(f);
                 }
                 Ask::Glide(to) => {
@@ -868,7 +918,7 @@ mod preview {
     fn pictures(app: &mut App, dir: &str, f: &Typography) {
         static READ: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u32>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
         let page = app.page(f, app.scr());
-        let mut want: Vec<String> = page.put.iter().filter_map(|p| if let El::Phone { pic, .. } = &p.el { Some(pic.clone()) } else { None }).collect();
+        let mut want: Vec<String> = page.put.iter().filter_map(|p| if let app::El::Phone { pic, .. } = &p.el { Some(pic.clone()) } else { None }).collect();
         if app.scr() == Scr::Time {
             want.extend(app.time.moments().iter().flat_map(|m| [app.picture_of(m), app.home_of(m)]));
         }
@@ -1127,9 +1177,9 @@ mod preview {
                 job(a, "Droplet volume", "install", state, pct);
             }
         });
-        film("rows", 130, &|a| a.open(&f, Scr::Cat(6)), &|n, a| {
+        film("rows", 130, &|_| {}, &|n, a| {
             let (state, pct) = goes(n + 32);
-            let new = a.newest_for_test();
+            let new = a.of_kind(front::Kind::All)[1].name.clone();
             job(a, &new, "install", state, pct);
         });
         film("back", 500, &|a| {
@@ -1160,6 +1210,11 @@ mod preview {
         let _look = hold_worn();
         wear(settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4")]));
         fp::look::exchange(std::env::var_os("DARK").is_some());
+        // (IVORY=1: in ivory pages)
+        if std::env::var_os("IVORY").is_some() {
+            fp::look::by_day();
+            wear(settings_from(&[fp::look::PHONE_BASE, &[("theme", "ivory"), ("ground", "100"), ("box", "0")]].concat()));
+        }
         let (f, fonts) = (Typography::load(), Fonts::load());
         // (HALF=1: twice twelve hours)
         if std::env::var_os("HALF").is_none() {
@@ -1177,7 +1232,7 @@ mod preview {
             a.list().set(end);
         };
         go("01-store", &|_| {});
-        go("01-store-mid", &|a| a.front.set(380.0));
+        go("01-store-mid", &|a| a.front.list().set(380.0));
         go("01b-store-foot", &foot);
         go("01c-only-yours", &|a| {
             made(a);
@@ -1197,14 +1252,22 @@ mod preview {
             a.index = Index::default();
             a.loading = true;
         });
-        go("02-new", &|a| a.open(&f, Scr::Cat(6)));
-        go("03-looks-two", &|a| a.open(&f, Scr::Cat(0)));
-        go("04-looks-three", &|a| {
-            a.three = true;
-            a.open(&f, Scr::Cat(0));
+        let kind = |a: &mut App, n: usize| {
+            a.fit(&f);
+            a.front.strip.put(n);
+            a.fit(&f);
+            a.front.settle();
+            a.goes_on(&f, Instant::now());
+            a.front.settle();
+        };
+        go("03-looks", &|a| kind(a, 1));
+        go("05-animations", &|a| kind(a, 2));
+        go("06-bar", &|a| {
+            kind(a, 1);
+            a.act(&f, Hit::Kinds);
+            a.goes_on(&f, Instant::now());
+            a.front.settle();
         });
-        go("05-animations", &|a| a.open(&f, Scr::Cat(1)));
-        go("09-systems", &|a| a.open(&f, Scr::Cat(5)));
         let drops = |a: &App| at(a, "Droplet volume");
         go("11-change", &|a| a.open(&f, Scr::Item(drops(a))));
         go("11b-starred", &|a| {
@@ -1212,6 +1275,30 @@ mod preview {
             a.act(&f, Hit::Star);
             std::thread::sleep(Duration::from_millis(500));
         });
+        // what comes with the phone, and the page of each
+        let shelf = |a: &mut App| {
+            a.index = Index { github: true, ..Index::default() };
+            a.bring(ships::items());
+            a.pics.insert("home".into(), ships::picture("home").unwrap());
+        };
+        go("10-shelf", &|a| shelf(a));
+        go("10b-shelf-looks", &|a| {
+            shelf(a);
+            kind(a, 1);
+        });
+        for item in ships::items() {
+            let name = item.repo.replace('/', "-");
+            go(&format!("ship-{name}"), &|a| {
+                shelf(a);
+                a.open(&f, Scr::Item(at(a, &item.name)));
+            });
+            // (and as it fills the screen at a touch)
+            go(&format!("full-{name}"), &|a| {
+                shelf(a);
+                a.open(&f, Scr::Item(at(a, &item.name)));
+                a.open(&f, Scr::Full);
+            });
+        }
         go("12-forks", &|a| {
             a.open(&f, Scr::Item(drops(a)));
             a.list().set(560.0);
@@ -1398,7 +1485,7 @@ mod preview {
         });
         go("61-sets-looks", &|a| {
             sets(a, &["Loop"]);
-            a.open(&f, Scr::Cat(0));
+            kind(a, 1);
         });
         for name in ["Loop", "Crayon", "Pebble", "Thread"] {
             go(&format!("62-{}", name.to_lowercase()), &|a| {
@@ -1413,15 +1500,11 @@ mod preview {
         });
         go("60d-store-mid", &|a| {
             sets(a, &[]);
-            a.front.set(434.0);
+            a.front.list().set(434.0);
         });
         go("60e-store-foot", &|a| {
             sets(a, &[]);
             foot(a);
-        });
-        go("60f-new", &|a| {
-            sets(a, &[]);
-            a.open(&f, Scr::Cat(6));
         });
         for (name, what, at) in [("70-hill", "Hill", None), ("71-slim", "Slim", None), ("71b-slim-left", "Slim", Some(-4.0)), ("71c-slim-right", "Slim", Some(217.0)), ("71d-slim-near", "Slim", Some(34.0)), ("72-thumb", "At your thumb", None), ("73-smoke", "Smoke", None), ("73b-smoke-right", "Smoke", Some(196.0)), ("74c-volume", "Volume card", None), ("74d-volume-half", "Volume card", Some(102.0))] {
             // (one that this phone has no setting for is not in the store: ships.rs)
@@ -1465,12 +1548,7 @@ mod preview {
         }
         go("74-looks", &|a| {
             sets(a, &["Slim"]);
-            a.open(&f, Scr::Cat(0));
-        });
-        go("74b-looks-three", &|a| {
-            sets(a, &["Slim"]);
-            a.three = true;
-            a.open(&f, Scr::Cat(0));
+            kind(a, 1);
         });
         go("75-installed", &|a| {
             sets(a, &["Loop", "Slim"]);
@@ -1507,15 +1585,18 @@ mod preview {
             a.open(&f, Scr::Item(at(a, "Loop")));
             a.open(&f, Scr::Person(at(a, "Loop")));
         });
-        go("46-search", &|a| {
-            a.typed = "clo".into();
-            a.open(&f, Scr::Search);
-        });
-        go("46b-search-empty", &|a| a.open(&f, Scr::Search));
-        go("47-nobody", &|a| {
-            a.typed = "rain".into();
-            a.open(&f, Scr::Search);
-        });
+        let looks_for = |a: &mut App, what: &str| {
+            sets(a, &[]);
+            a.fit(&f);
+            a.act(&f, Hit::Search);
+            what.chars().for_each(|c| a.typed_key(&f, Key::Typed(c)));
+            a.front.find.keyboard.stand();
+            a.goes_on(&f, Instant::now());
+            a.front.settle();
+        };
+        go("46-search", &|a| looks_for(a, "lo"));
+        go("46b-search-empty", &|a| looks_for(a, ""));
+        go("47-nobody", &|a| looks_for(a, "zebra"));
         go("48-board", &|a| a.open(&f, Scr::Board));
         go("49-person", &|a| {
             a.open(&f, Scr::Board);
