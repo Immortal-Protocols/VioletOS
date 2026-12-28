@@ -807,6 +807,20 @@ struct MissionPage: Equatable {
 
     static func pageCount(_ count: Int) -> Int { max(1, (count + size - 1) / size) }
 
+    static func historyLine(name: String, points: Int) -> String {
+        points > 0 ? "\(name) · \(points) pt" : name
+    }
+
+    static func pointsToEarn(_ rewards: [Int]) -> Int? {
+        var total = 0
+        for reward in rewards where reward > 0 {
+            let (sum, overflow) = total.addingReportingOverflow(reward)
+            guard !overflow else { return nil }
+            total = sum
+        }
+        return total > 0 ? total : nil
+    }
+
     /// The keys under a page of choices, each there only when it leads somewhere: back when a page comes before
     /// this one, and on when there is more than one page (from the last page it leads to the first, and says so).
     static func keys(page: Int, of pages: Int) -> (back: Bool, on: String?) {
