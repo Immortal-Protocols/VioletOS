@@ -4,7 +4,7 @@ This opt-in developer image lets the built-in Agent connect to OpenAI over Wi-Fi
 
 Use Settings → Agent → ChatGPT or your Mac → Continue with ChatGPT. With an existing Mac pairing the row reads Open Violet Agent. Always check the host shown in the separate browser before signing in. Cancel returns to Agent. In this trial the account is bound to one verified subject on this installation. Sign out clears local credentials and requests revocation. Reconnect using that same account. The Mac option starts the regular client for that Agent process. Restart Agent to return to the trial.
 
-The trial keeps the current conversation in RAM, sending up to eight turns of context to [Responses](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference). New chat clears it. ChatGPT history is separate. The phone selects the first visible model offered by the plan. Opening an app needs an explicit tap on a matching Home title. The [preview limits](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) exclude transcription. This trial has no microphone, live voice, remote control or app building in direct mode.
+The trial keeps the current conversation in RAM, sending up to eight turns of context to [Responses](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference). New chat clears it. ChatGPT history is separate. The phone selects the first visible model offered by the plan. Opening an app needs an explicit tap on a matching Home title. The [preview limits](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) exclude transcription. This branch adds direct web search and phone-owned Python project tools. ChatGPT can read the shipped Python API, inspect its saved project source and prepare an app for the Install button. Installation uses the same verified, disk-backed bundles as Mac-built apps. Updating a phone-owned project keeps its package name. An unrelated installed app cannot be replaced. Rust/C compilation, Store source import and local voice remain incomplete.
 
 ## Build
 
@@ -17,11 +17,11 @@ bundle="$port/out/violet-auth.vbdl"
 export VIOLET_AUTH_BROWSER_SHA256="$(python3 tools/chatgpt-trial/pin.py "$bundle")"
 export VIOLET_CHATGPT_TRIAL=1 VIOLET_OPEN_LDSO=1
 # Emulator only. Keep this patch out of both phone builds and the regular test images.
-git apply tools/chatgpt-trial/preview.patch
+tools/chatgpt-trial/build-preview.sh "$bundle"
 umask 077
 export VIOLET_EMULATOR_DISK="$PWD/build/violet-chat.disk"
 VIOLET_EMULATOR_BUNDLE="violet-auth:Violet Sign In=$bundle" make emulator
-git apply -R tools/chatgpt-trial/preview.patch
+
 ```
 
 The default emulator exhausted its 384 MiB pool on the sign-in page. The optional AArch64 preview patch allocates another 512 MiB and increases the process manager’s capability table. It is for a private emulator checkout only. Restore the original files after closing Preview. The ChatGPT login page and keyboard worked with this larger pool. Account verification and live replies still require a user sign-in.

@@ -9,7 +9,7 @@
  #elif !VM_AARCH64
  enum { PROCMGR_BITS = 17 };
  #elif defined(VIOLET_MOTO)
-@@ -1933,6 +1933,7 @@
+@@ -1970,6 +1970,7 @@
                          seL4_CanRead));
  #endif
    give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
@@ -19,7 +19,7 @@
    // The loader leaves "OPEN" at 0x43ffffec after staging the image at
 --- a/runtime/open/pages.rs
 +++ b/runtime/open/pages.rs
-@@ -24,11 +24,11 @@
+@@ -24,13 +24,13 @@
  /// found reserved on a unit arrives as an empty slot, and its pages are left
  /// out. Fogona's are the 6 pieces of targets/moto-g-play-2024/fogona_supervisor.h
  /// (`fg_pool`).
@@ -28,6 +28,8 @@
  pub const BOARD_POOL_BITS_MOTO64: &[u32] =
      &[27, 27, 28, 28, 25, 28, 27, 26, 25, 24, 23, 24, 25, 26, 27, 27, 26, 25, 24, 23, 28];
  pub const BOARD_POOL_BITS_FOGONA: &[u32] = &[28, 29, 27, 27, 29, 29];
+ /// A Vulkan image lends 160 MiB of them to the GPU service: 1888 MiB stay.
+ pub const BOARD_POOL_BITS_FOGONA_VULKAN: &[u32] = &[28, 29, 26, 25, 29, 29];
 -pub const BOARD_POOL_BITS: [&[u32]; 4] = [&[27, 28], &[28], BOARD_POOL_BITS_MOTO64, BOARD_POOL_BITS_FOGONA];
 +pub const BOARD_POOL_BITS: [&[u32]; 4] = [&[27, 28, 29], &[28], BOARD_POOL_BITS_MOTO64, BOARD_POOL_BITS_FOGONA];
  const BOARD: usize = if cfg!(fogona_board) {
@@ -53,7 +55,7 @@
             "-monitor", "none", "-global","virtio-mmio.force-legacy=false",
             "-netdev","user,id=wifi,restrict=on","-device",
             f"virtio-net-device,netdev={network},bus=virtio-mmio-bus.8,mac=52:54:00:56:00:01", "-no-reboot"]
-@@ -266,7 +266,7 @@
+@@ -268,7 +268,7 @@
 
      with endpoint_peer() as peer:
          cmd = machine(watchdog=watchdog, disk=disk, catalogs=catalogs, peer=peer, accel=accel) + [

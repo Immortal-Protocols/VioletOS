@@ -1,6 +1,7 @@
 //! Developer trial, entered before any Mac relay, microphone or speaker starts.
 //! Nothing here changes the phone's existing Mac pairing or forwards a queued request.
 mod auth;
+mod projects;
 mod responses;
 use std::{
     sync::{
@@ -31,6 +32,7 @@ enum Update {
     Delta(String),
     Reply(Result<responses::Reply>, Option<String>),
     Logout(Result<()>),
+    Installed(std::result::Result<(), String>, String, String),
 }
 #[derive(PartialEq, Clone, Copy)]
 enum Busy {
@@ -38,8 +40,13 @@ enum Busy {
     Login,
     Logout,
     Reply,
+    Install,
 }
 
+enum Action {
+    Open(String, String),
+    Install(projects::Project),
+}
 struct Page {
     account: Option<String>,
     settings: bool,
@@ -51,7 +58,7 @@ struct Page {
     partial: String,
     model: Option<String>,
     retry: bool,
-    action: Option<(String, String)>,
+    action: Option<Action>,
     offset: i32,
     max_offset: i32,
     keyboard: Keyboard,
@@ -269,8 +276,12 @@ impl Page {
                 .centered(c, "What’s on your mind?", 0, 720, 492, INK);
             small.centered(c, "Text chat · No Mac needed", 0, 720, 558, MUTED);
         }
-        if let Some((_, title)) = &self.action {
-            button(c, f, ACTION, &format!("Open {title}"), true);
+        if let Some(action) = &self.action {
+            let label = match action {
+                Action::Open(_, title) => format!("Open {title}"),
+                Action::Install(p) => format!("Install {}", p.title),
+            };
+            button(c, f, ACTION, &label, true);
             button(c, f, CANCEL, "Cancel", false);
         } else {
             let msg = if self.busy == Busy::Reply {
@@ -358,7 +369,8 @@ impl Page {
                         self.action = app(
                             &std::fs::read_to_string("/apps/.home").unwrap_or_default(),
                             &wanted,
-                        );
+                        )
+                        .map(|(n, t)| Action::Open(n, t));
                         self.lines.push((
                             false,
                             if self.action.is_some() {
@@ -368,6 +380,17 @@ impl Page {
                             }
                             .into(),
                         ));
+                    }
+                    Ok(responses::Reply::Project(p)) => {
+                        self.lines.push((
+                            false,
+                            format!("{} is ready. Tap Install to put it on this phone.", p.title),
+                        ));
+                        self.action = Some(Action::Install(p));
+                    }
+                    Ok(responses::Reply::Read { .. }) => {
+                        self.notice = "Tool request did not complete.";
+                        self.retry = true;
                     }
                     Err(e) => {
                         self.notice = e;
@@ -383,6 +406,13 @@ impl Page {
                 self.notice = r
                     .err()
                     .unwrap_or("Connected. ChatGPT plan usage is enabled.");
+            }
+            Update::Installed(r, name, title) => {
+                let message = match r {
+                    Ok(()) => format!("Installed {title} ({name}) on this phone."),
+                    Err(e) => format!("Couldn’t install {title}: {e}"),
+                };
+                self.lines.push((false, message));
             }
             Update::Logout(r) => {
                 *self = Self::new(auth::account(), self.paired);
@@ -530,13 +560,28 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool) {
             page.send(tx.clone(), false);
         } else if page.action.is_some() {
             if hit(ACTION) {
-                let (name, _) = page.action.take().unwrap();
-                let ok = violet::sys(&format!("open /apps/{name}")).starts_with("ok");
-                page.notice = if ok {
-                    "Open requested."
-                } else {
-                    "Couldn’t open that app."
-                };
+                match page.action.take().unwrap() {
+                    Action::Open(name, _) => {
+                        let ok = violet::sys(&format!("open /apps/{name}")).starts_with("ok");
+                        page.lines.push((
+                            false,
+                            if ok {
+                                format!("Opened {name}.")
+                            } else {
+                                format!("Couldn’t open {name}.")
+                            },
+                        ));
+                    }
+                    Action::Install(p) => {
+                        page.busy = Busy::Install;
+                        page.notice = "Installing…";
+                        let updates = tx.clone();
+                        std::thread::spawn(move || {
+                            let r = projects::install(&p);
+                            let _ = updates.send(Update::Installed(r, p.name, p.title));
+                        });
+                    }
+                }
             } else if hit(CANCEL) {
                 page.action = None;
             }

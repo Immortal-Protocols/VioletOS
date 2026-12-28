@@ -1,6 +1,6 @@
 //! Direct Responses stream. Conversation context is scoped to the current
 //! on-device chat. A suggested action never executes in the network thread.
-use super::{auth, Result};
+use super::{auth, projects, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use violet::http;
@@ -8,6 +8,11 @@ use violet::http;
 pub enum Reply {
     Text(String),
     Open(String),
+    Project(projects::Project),
+    Read {
+        output: Vec<Value>,
+        results: Vec<Value>,
+    },
 }
 const NETWORK: &str = "Can’t reach OpenAI. Check your connection.";
 const INTERRUPTED: &str = "Reply interrupted. Tap Retry to send again.";
@@ -37,15 +42,21 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         .collect();
     let mut v = json!({"model":model,"store":false,"stream":true,"input":input,
         "instructions":"You are Violet, a concise text assistant on a Violet phone. You can suggest opening an app when explicitly asked. The phone asks the user first. Never claim a device action has succeeded. You cannot use a Mac, build apps or access personal files."});
-    // Keep ordinary text conversations independent of tool availability.
-    if lines.last().is_some_and(|(_, s)| {
-        s.split_whitespace()
-            .any(|w| w.eq_ignore_ascii_case("open") || w.eq_ignore_ascii_case("launch"))
-    }) {
-        v["tools"] = json!([{"type":"namespace","name":"violet","description":"Request a phone action with user approval.",
-            "tools":[{"type":"function","name":"open_app","description":"Suggest opening an app by its visible name.",
-            "strict":true,"parameters":{"type":"object","properties":{"app":{"type":"string"}},"required":["app"],"additionalProperties":false}}]}]);
-    }
+    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Rust/C compilation and voice transcription are unavailable in this trial.");
+    let no_args =
+        json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
+    let named = json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false});
+    v["tools"] = json!([
+        {"type":"web_search"},
+        {"type":"namespace","name":"violet","description":"VioletOS phone tools. Installation and opening require a tap on the phone.","tools":[
+            {"type":"function","name":"list_apps","description":"List installed app names and titles.","strict":true,"parameters":no_args},
+            {"type":"function","name":"list_projects","description":"List source projects created on this phone.","strict":true,"parameters":no_args},
+            {"type":"function","name":"read_project","description":"Read exact Python source for a phone-owned project.","strict":true,"parameters":named},
+            {"type":"function","name":"python_api","description":"Read the shipped Violet Python API and examples.","strict":true,"parameters":no_args},
+            {"type":"function","name":"prepare_python_app","description":"Prepare an app install or update for approval. Source starts with #!/bin/python3 and newline. Use a unique lowercase name up to 12 characters. Existing project names update that app.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"},"capabilities":{"type":"array","items":{"type":"string","enum":["net","mic","camera","audio-out","llm"]}}},"required":["name","title","source","capabilities"],"additionalProperties":false}},
+            {"type":"function","name":"open_app","description":"Suggest opening an app by its visible name. The user approves on the phone.","strict":true,"parameters":{"type":"object","properties":{"app":{"type":"string"}},"required":["app"],"additionalProperties":false}}
+        ]}
+    ]);
     v
 }
 fn completed(response: &Value, partial: String) -> Result<Reply> {
@@ -54,17 +65,37 @@ fn completed(response: &Value, partial: String) -> Result<Reply> {
     }
     let mut text = String::new();
     let mut action = None;
-    for item in response["output"].as_array().ok_or(INTERRUPTED)? {
+    let mut reads = vec![];
+    let output = response["output"].as_array().ok_or(INTERRUPTED)?;
+    for item in output {
         match item["type"].as_str() {
             Some("function_call")
-                if item["name"] == "open_app"
-                    && action.is_none()
-                    && (item["namespace"].is_null() || item["namespace"] == "violet") =>
+                if item["namespace"].is_null() || item["namespace"] == "violet" =>
             {
                 let args: Value =
                     serde_json::from_str(item["arguments"].as_str().ok_or(INTERRUPTED)?)
                         .map_err(|_| INTERRUPTED)?;
-                action = Some(auth::field(&args, "app")?.to_string());
+                let name = item["name"].as_str().ok_or(INTERRUPTED)?;
+                let result = match name {
+                    "open_app" if action.is_none() => {
+                        action = Some(Reply::Open(auth::field(&args, "app")?.into()));
+                        continue;
+                    }
+                    "prepare_python_app" if action.is_none() => {
+                        action = Some(Reply::Project(projects::Project::from_args(&args)?));
+                        continue;
+                    }
+                    "list_projects" => projects::list(),
+                    "list_apps" => {
+                        json!({"apps":std::fs::read_to_string("/apps/.home").unwrap_or_default()})
+                    }
+                    "read_project" => projects::read(auth::field(&args, "name")?),
+                    "python_api" => {
+                        json!({"source":include_str!("../../../../lib/python/violet.py")})
+                    }
+                    _ => return Err("Unsupported phone action."),
+                };
+                reads.push(json!({"type":"function_call_output","call_id":auth::field(item,"call_id")?,"output":result.to_string()}));
             }
             Some("function_call") => return Err("Unsupported phone action."),
             Some("message") => {
@@ -77,8 +108,17 @@ fn completed(response: &Value, partial: String) -> Result<Reply> {
             _ => (),
         }
     }
-    if let Some(name) = action {
-        return Ok(Reply::Open(name));
+    if action.is_some() && !reads.is_empty() {
+        return Err("Read project details before preparing its install.");
+    }
+    if let Some(action) = action {
+        return Ok(action);
+    }
+    if !reads.is_empty() {
+        return Ok(Reply::Read {
+            output: output.clone(),
+            results: reads,
+        });
     }
     if text.is_empty() {
         text = partial;
@@ -126,7 +166,7 @@ fn stream(r: impl Read, mut delta: impl FnMut(&str)) -> Result<Reply> {
 pub fn ask(
     lines: &[(bool, String)],
     cached: &mut Option<String>,
-    delta: impl FnMut(&str),
+    mut delta: impl FnMut(&str),
 ) -> Result<Reply> {
     let token = auth::access()?;
     let bearer = format!("Bearer {token}");
@@ -144,22 +184,32 @@ pub fn ask(
         let catalog = serde_json::from_slice(&r.body).map_err(|_| NETWORK)?;
         *cached = Some(model(&catalog)?.to_owned());
     }
-    let body = request(cached.as_deref().ok_or(NETWORK)?, lines);
-    let (code, reader) = http::post_stream(
-        "https://api.openai.com/v1/responses",
-        &[
-            header,
-            ("Content-Type", "application/json"),
-            ("Accept", "text/event-stream"),
-        ],
-        body.to_string().as_bytes(),
-    )
-    .map_err(|_| NETWORK)?;
-    if code != 200 {
-        *cached = None;
+    let mut body = request(cached.as_deref().ok_or(NETWORK)?, lines);
+    for _ in 0..12 {
+        let (code, reader) = http::post_stream(
+            "https://api.openai.com/v1/responses",
+            &[
+                header,
+                ("Content-Type", "application/json"),
+                ("Accept", "text/event-stream"),
+            ],
+            body.to_string().as_bytes(),
+        )
+        .map_err(|_| NETWORK)?;
+        if code != 200 {
+            *cached = None;
+        }
+        status(code)?;
+        match stream(reader, &mut delta)? {
+            Reply::Read { output, results } => {
+                let input = body["input"].as_array_mut().ok_or(INTERRUPTED)?;
+                input.extend(output);
+                input.extend(results);
+            }
+            reply => return Ok(reply),
+        }
     }
-    status(code)?;
-    stream(reader, delta)
+    Err("Too many tool steps. Try a smaller request.")
 }
 
 #[cfg(test)]
@@ -180,7 +230,20 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn only_offer_actions_explicitly_requested() {
+    fn preparation_waits_for_ui_and_read_tools_keep_their_call_identity() {
+        let response = json!({"status":"completed","output":[{"type":"function_call","namespace":"violet","name":"prepare_python_app","call_id":"p1","arguments":json!({"name":"counter","title":"Counter","source":"#!/bin/python3\nimport violet\n","capabilities":[]}).to_string()}]});
+        assert!(
+            matches!(completed(&response,String::new()),Ok(Reply::Project(p)) if p.name=="counter")
+        );
+        let read = json!({"status":"completed","output":[{"type":"function_call","name":"list_projects","call_id":"read7","arguments":"{}"}]});
+        assert!(
+            matches!(completed(&read,String::new()),Ok(Reply::Read{results,..}) if results[0]["call_id"]=="read7")
+        );
+        let unfinished = json!({"status":"incomplete","output":response["output"]});
+        assert!(completed(&unfinished, String::new()).is_err());
+    }
+    #[test]
+    fn tools_preserve_phone_approval_and_shared_source() {
         let lines = vec![
             (true, "Hello".to_owned()),
             (false, "Hi".to_owned()),
@@ -190,9 +253,9 @@ mod tests {
         assert_eq!(r["input"][1]["role"], "assistant");
         assert_eq!(r["store"], false);
         assert_eq!(r["stream"], true);
-        assert!(r.get("tools").is_none());
+        assert_eq!(r["tools"][0]["type"], "web_search");
         let r = request("test", &[(true, String::from("Open Settings"))]);
-        assert_eq!(r["tools"][0]["type"], "namespace");
+        assert_eq!(r["tools"][1]["type"], "namespace");
         assert_eq!(model(&json!({"models":[{"slug":"no","visibility":"hidden"},{"slug":"ok","visibility":"list"}]})).unwrap(),"ok");
         let bad = json!({"status":"completed","output":[{"type":"function_call","name":"shell"}]});
         assert!(completed(&bad, String::new()).is_err());
