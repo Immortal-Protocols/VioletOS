@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -64,5 +65,27 @@ def ensure(dest: Path) -> None:
             staged.rename(dest)
 
 
+def prepare_app_registry(repo: Path, tools: Path) -> None:
+    """Refresh the source checkout's offline seed even when the pinned DMG predates apps/Cargo.lock."""
+    home = repo / "build/cargo-home"
+    # Start from the pinned registry so existing (including yanked) versions
+    # remain available. Keep the verified compiler tree read-only.
+    with (home.parent / "app-registry.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=home.parent) as tmp:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        seed = home if home.exists() else Path(tmp) / "cargo-home"
+        if seed != home:
+            for part in ("index", "cache"):
+                shutil.copytree(tools / "cargo-home/registry" / part, seed / "registry" / part)
+        # Cargo uses its cache locally when complete and checks fetched archives
+        # against the lockfile. Only Xcode setup can fetch. Chat stays offline.
+        subprocess.run([str(tools / "bin/cargo"), "fetch", "--locked",
+                        "--manifest-path", str(repo / "apps/Cargo.toml")],
+                       cwd=repo, check=True,
+                       env={**os.environ, "CARGO_HOME": str(seed), "RUSTC": str(tools / "bin/rustc")})
+        if seed != home:
+            seed.rename(home)
+
+
 if __name__ == "__main__":
     ensure(bt.DEFAULT_STAGE_DIR)
+    prepare_app_registry(bt.REPO_ROOT, bt.DEFAULT_STAGE_DIR)
