@@ -22,6 +22,16 @@
 #define FG_WLAN_EFS_BYTES      (2 * FG_WLAN_FS_BYTES + FG_WLAN_FSC_BYTES)
 #define FG_WLAN_FIRMWARE       0xc7000000u
 #define FG_WLAN_FW_BYTES       0x800000u
+/* The last 512 KiB of the firmware window hold the Bluetooth controller's
+ * files (bt_firmware.py, bt_qca.rs Pack); Wi-Fi's stay below them. */
+#define FG_BT_PACK_BYTES       0x80000u
+#define FG_WLAN_FW_FILES       (FG_WLAN_FW_BYTES - FG_BT_PACK_BYTES)
+#define FG_BT_PACK             (FG_WLAN_FIRMWARE + FG_WLAN_FW_FILES)
+/* Its last 16 bytes: "BTA1" and this phone's Bluetooth address (bt_address.h). */
+#define FG_BT_ADDRESS          (FG_BT_PACK + FG_BT_PACK_BYTES - 16u)
+/* Radio's Bluetooth pages (bt.rs): the UART's engine, and its SW_CTRL pin. */
+#define FG_RADIO_BT_UART_VA    0x0c010000u
+#define FG_RADIO_BT_SW_CTRL_VA 0x0c011000u
 #define FG_WLAN_PREPARED       0x50524550u
 #define FG_WLAN_READY          0x574c414eu
 /* Every service was started again, but the modem, the DSP and the power
