@@ -41,6 +41,8 @@ use vma::Va;
 mod policy { #[derive(Clone)] pub struct Cap; }
 mod trusted_ui { pub const RESTART: i32 = i32::MIN; }
 mod memory { pub fn new_call() {} }
+mod device { pub struct OpenFile; }
+type FileRef = Rc<RefCell<device::OpenFile>>;
 mod contain { pub struct S; pub static STATE: S = S; impl S { pub fn serve(&self, i: usize) { super::did(format!("serve {i}")) } pub fn done(&self) {} } }
 mod syscall { pub const EFAULT: i32 = -14; }
 mod gpu {
