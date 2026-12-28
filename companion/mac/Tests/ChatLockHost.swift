@@ -157,16 +157,17 @@ enum ChatLockHost {
         check(arguments.contains("shell_environment_policy.inherit=\"core\"")
               && arguments.contains("shell_environment_policy.set={ GIT_CONFIG_GLOBAL = \"/dev/null\", TMPDIR = \"\(folders.temporary.path)\", TMPPREFIX = \"\(folders.temporary.path)/zsh\" }"),
               "its commands are handed what they need, not the app's whole environment: \(arguments.filter { $0.hasPrefix("shell_") })")
-        for locked in [arguments, ChatLock.writer.arguments] {
-            check(locked.contains("web_search=\"disabled\"") && locked.contains("features.skip_host_skill_discovery=true")
-                  && locked.contains("skills.include_instructions=false"), "no search of the web, no skills from the owner's home")
+        for (locked, search) in [(arguments, "live"), (ChatLock.writer.arguments, "disabled")] {
+            check(locked.contains("web_search=\"\(search)\"") && locked.contains("features.skip_host_skill_discovery=true")
+                  && locked.contains("skills.include_instructions=false"), "only direct chat searches the web, no skills from the owner's home")
         }
         // what Codex runs outside the profile on the model's word is off: a helper agent can be handed any picture by its
         // path, and hooks, memories, skills and goals come from the owner's own Codex folders
         for feature in ["multi_agent", "apps", "plugins", "browser_use", "browser_use_external", "in_app_browser", "in_app_local_automation",
-                        "computer_use", "image_generation", "code_mode", "code_mode_host", "hooks", "memories", "skill_search", "goals"] {
+                        "computer_use", "image_generation", "code_mode", "hooks", "memories", "skill_search", "goals"] {
             check(arguments.contains("features.\(feature)=false") && ChatLock.writer.arguments.contains("features.\(feature)=false"), "\(feature) is off")
         }
+        check(arguments.contains("features.code_mode_host=true") && ChatLock.writer.arguments.contains("features.code_mode_host=false"), "only chat uses the search helper")
         check(!arguments.contains("features.shell_tool=false") && !arguments.contains("features.view_image=false"), "the chat keeps its commands and looks at pictures in its folder")
         check(ChatLock.writer.arguments.contains("features.shell_tool=false") && ChatLock.writer.arguments.contains("features.view_image=false"), "the writer has neither")
         check(arguments[2] == "default_permissions=\"violet_chat\"", "the profile is the default too")
@@ -220,7 +221,7 @@ enum ChatLockHost {
         changed("built on another profile", config: { profile(&$0) { $0["extends"] = ":workspace" } })
         changed("no such profile", config: { $0["permissions"] = [String: Any]() })
         changed("helper agents on", config: { var f = $0["features"] as! [String: Any]; f["multi_agent"] = true; $0["features"] = f })
-        for feature in ["hooks", "memories", "skill_search", "goals", "in_app_browser", "code_mode_host"] {
+        for feature in ["hooks", "memories", "skill_search", "goals", "in_app_browser"] {
             changed("\(feature) on", config: { var f = $0["features"] as! [String: Any]; f[feature] = true; $0["features"] = f })
             changed("\(feature) unsaid", config: { var f = $0["features"] as! [String: Any]; f[feature] = nil; $0["features"] = f })
         }
@@ -228,7 +229,9 @@ enum ChatLockHost {
         changed("skills unsaid", config: { var f = $0["features"] as! [String: Any]; f["skip_host_skill_discovery"] = nil; $0["features"] = f })
         changed("the owner's skills listed", config: { $0["skills"] = ["include_instructions": true] })
         changed("skills' listing unsaid", config: { $0["skills"] = nil })
-        changed("the web searched", config: { $0["web_search"] = "live" })
+        changed("missing search helper", config: { var f = $0["features"] as! [String: Any]; f["code_mode_host"] = false; $0["features"] = f })
+        changed("the web disabled", config: { $0["web_search"] = "disabled" })
+        changed("cached search", config: { $0["web_search"] = "cached" })
         changed("the web unsaid", config: { $0["web_search"] = nil })
         changed("a login shell", config: { $0["allow_login_shell"] = true })
         changed("a login shell unsaid", config: { $0["allow_login_shell"] = nil })

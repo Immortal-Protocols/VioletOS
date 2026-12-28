@@ -3,7 +3,7 @@ import Foundation
 
 /// ChatGPT's catalog marks its models `"tool_mode": "code_mode_only"`: Codex then hides every tool (the
 /// chat's emulator tools, the builder's shell and patches) inside one JavaScript `exec` tool, run by a
-/// `codex-code-mode-host` the app does not ship and that the chat's lock turns off (ChatLock.swift). Every
+/// `codex-code-mode-host` now bundled for chat. Before bundling it, every
 /// call then failed ("code-mode host is disabled", "failed to spawn code-mode host"), so the chat said
 /// Preview wasn't responding and a ChatGPT build wrote nothing. Codex 0.167.1 has no setting for the
 /// tool mode alone; `model_catalog_json` replaces the catalog, so it is given the account's own catalog

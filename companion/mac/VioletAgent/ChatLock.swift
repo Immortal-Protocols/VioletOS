@@ -119,8 +119,7 @@ struct ChatLock: Equatable {
                            "in_app_local_automation", "computer_use", "image_generation", "code_mode", "code_mode_host",
                            "hooks", "memories", "skill_search", "goals"]
 
-    /// Settings every locked thread has: no search of the web (a way out for what it read, and a way in for
-    /// words that steer it), and no skills. Codex lists the skills it finds in the owner's home and in its own
+    /// Locked defaults. Only direct conversation opts into live web search. No host skills. Codex lists the skills it finds in the owner's home and in its own
     /// folder to the model by name and description whatever the features say, unless that list is left out.
     /// No AGENTS.md of its folder is read either: one a chat wrote there would steer every chat after it, and
     /// under a profile that cannot read the folder (the writer's) Codex refuses to start the thread at all
@@ -152,6 +151,9 @@ struct ChatLock: Equatable {
         rules[own[2]] = "write"
         let temporary = real(folders.temporary)
         var settings = closedSettings
+        settings["web_search"] = .word("live")
+        // The native tool catalog needs the bundled helper for web search and Preview.
+        settings["features.code_mode_host"] = .flag(true)
         // a login shell would put /usr/bin first again, and has no settings of the owner's to read here anyway
         settings["allow_login_shell"] = .flag(false)
         // git reads no settings of the owner's, and temporary files stay in the chat's folder: zsh, which runs the
@@ -166,7 +168,7 @@ struct ChatLock: Equatable {
                         // /usr/bin/git and python3 only forward to the developer tools, and need the temporary
                         // folder to do it: the tools themselves come first
                         path: developer,
-                        without: reaching,
+                        without: reaching.filter { $0 != "code_mode_host" },
                         settings: settings)
     }
 

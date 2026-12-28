@@ -820,7 +820,7 @@ enum ChatLockProbeHost {
         check(!last(asked[5]).contains(secret) && last(asked[5]).lowercased().contains("reject"), "nor may a command leave the lock by asking: \(last(asked[5]).prefix(300))")
         check(last(asked[6]).contains("login shell is disabled"), "nor run a login shell, which puts /usr/bin first again: \(last(asked[6]).prefix(300))")
         check(last(asked[7]).contains("from the lines that follow") && !last(asked[7]).contains("temp file"), "a file is written from the lines that follow, in a thread too: \(last(asked[7]).suffix(300))")
-        check(!names.contains { $0.contains("web_search") || $0.contains("skill") }, "no search of the web is offered: \(names)")
+        check(names.contains { $0.hasPrefix("web_search") } && !names.contains { $0.contains("skill") }, "live web search without skills: \(names)")
         check(!asked.joined().contains(skill), "none of the owner's skills is offered to it")
         print("a whole turn in the real app server, with a stand-in for the model:")
         for (index, body) in asked.enumerated().dropFirst() { print("  \(steps[index - 1]["call"] ?? "") -> \(last(body).prefix(260))") }
