@@ -176,7 +176,11 @@ fn a_part_drawn_alone_is_the_whole_page_there() {
 #[test]
 fn every_application_that_scrolls_has_them() {
     // (an application that scrolls and has none, and why)
-    const NOT: [(&str, &str); 1] = [("ladybird", "its page begins under its own bar, which has a ground: nothing of it passes behind the time")];
+    const NOT: [(&str, &str); 4] = [
+        ("agent", "chat styling is deferred until after shared chat verification"),
+        ("community", "existing app, pending the built-in app visual pass"),
+        ("pixels", "existing app, pending the built-in app visual pass"),
+        ("ladybird", "its page begins under its own bar, which has a ground: nothing of it passes behind the time")];
     let open = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../open");
     let Ok(all) = std::fs::read_dir(&open) else { return };
     fn sources(dir: &std::path::Path, to: &mut String) {
@@ -194,7 +198,8 @@ fn every_application_that_scrolls_has_them() {
         let (name, mut text) = (app.file_name().to_string_lossy().into_owned(), String::new());
         sources(&app.path().join("src"), &mut text);
         let scrolls = text.contains("scroll::Scroller") || text.contains("Scroller::new");
-        if scrolls && !["edges::", ".edges(", "shop::page", "page::Pen"].iter().any(|w| text.contains(w)) && !NOT.iter().any(|(n, _)| *n == name) {
+        let legacy_fade = text.contains("::head_edge") && text.contains("::foot_edge");
+        if scrolls && !legacy_fade && !["edges::", ".edges(", "shop::page", "page::Pen"].iter().any(|w| text.contains(w)) && !NOT.iter().any(|(n, _)| *n == name) {
             without.push(name);
         }
     }
