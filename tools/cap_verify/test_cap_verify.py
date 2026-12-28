@@ -157,6 +157,19 @@ class TestRealFogonaExtraction(unittest.TestCase):
         for report in (self.daily_report,self.minimal_report):
             self.assertFalse(any(e.obj_id == 'tk_page_gpu' for e in report.graph.edges))
 
+    def test_fingerprint_sleeps_on_a_timekeeper_page_of_its_own(self) -> None:
+        # Without one its delay_ms is a loop of yields and its core never idles.
+        graph = self.full_report.graph
+        kicks = [e for e in graph.edges if e.obj_id == 'ntfn_tk' and e.badge == (1 << 21)]
+        self.assertEqual([(e.subject,e.slot,e.rights) for e in kicks], [('FINGERPRINT',30,Rights.WRITE)])
+        waits = [e for e in graph.edges if e.subject == 'FINGERPRINT' and e.slot == 29]
+        self.assertEqual([(e.obj_id,e.rights) for e in waits], [('ntfn_tk_fingerprint',Rights.READ)])
+        mappings = [e for e in graph.edges if e.obj_id == 'tk_page_fingerprint' and e.vaddr is not None]
+        self.assertEqual({e.subject for e in mappings}, {'FINGERPRINT','SUPERVISOR'})
+        self.assertTrue(all(not e.executable for e in mappings))
+        for report in (self.daily_report,self.minimal_report):
+            self.assertFalse(any(e.obj_id == 'tk_page_fingerprint' for e in report.graph.edges))
+
     def test_conditional_profiles_exclude_disabled_services(self) -> None:
         daily = self.daily_report.graph
         self.assertNotIn("FINGERPRINT", daily.components)

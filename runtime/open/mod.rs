@@ -2677,8 +2677,11 @@ impl Runtime {
             let t2 = sys::now_ns();
             self.stats.step(1, t2.wrapping_sub(t1));
             // Runtime answers 0 while the phone sleeps: the screen is off, so lock.
+            // Once: Display is told again by `ui_tick` ten times a second.
             if focus.op == OK && focus.value == 0 {
-                trusted_ui::screen_off();
+                if !trusted_ui::asleep() {
+                    trusted_ui::screen_off();
+                }
             } else if focus.op == OK && !self.power.asleep {
                 trusted_ui::screen_on();
             }
@@ -2821,7 +2824,10 @@ impl Runtime {
         if btlink::streaming() {
             return 4_000_000;
         }
-        if !busy {
+        // The screen off: nobody touches it and Runtime's answer is known
+        // (0 until `screen_on`), so the idle rate; the power key keeps its
+        // own (`next_wake`).
+        if !busy || self.power.asleep {
             return 50_000_000;
         }
         if self.ring.live() {
@@ -3278,6 +3284,9 @@ impl Runtime {
         let busy = self.focused || self.apps.iter().any(|a| a.is_some());
         let mut wake = self.last_poll + self.poll_interval(busy);
         wake = wake.min(self.last_sentinel + 100_000_000);
+        if self.power.asleep {
+            wake = wake.min(self.key_wake(now)); // the press that turns the screen on
+        }
         if let Some(b) = self.frames.bench {
             wake = wake.min(b.next_ns);
         }
@@ -3441,7 +3450,8 @@ impl Runtime {
                 // A connection offered or bytes sent to it lately (sockets.rs), so a server's clients do not hang.
                 ref k => self.socket_wakes(k, now),
             });
-        lifecycle::Facts { front: self.foreground == Some(i), home: self.home == Some(i), reason, shield: app.frozen.is_some(), left_ns }
+        let front = lifecycle::in_front(self.foreground == Some(i), self.power.asleep);
+        lifecycle::Facts { front, home: self.home == Some(i), reason, shield: app.frozen.is_some(), left_ns }
     }
 
     /// Its own facts, or for a child process those it takes from the app
@@ -3605,7 +3615,8 @@ impl Runtime {
     /// is nearly gone.
     fn lifecycle_tick(&mut self, now: u64) {
         use lifecycle::{Pressure, State};
-        if let Some(f) = self.foreground {
+        // (Not while the screen is off: lifecycle.rs `in_front`.)
+        if let Some(f) = self.foreground.filter(|_| lifecycle::in_front(true, self.power.asleep)) {
             match self.apps[f].as_ref().map(|a| a.life.state) {
                 Some(State::Frozen) => self.unpark(f, State::Foreground),
                 Some(s) if s != State::Foreground => self.apps[f].as_mut().unwrap().life.state = State::Foreground,

@@ -2,6 +2,7 @@
 #include "reset_trace.h"
 #include "gpu_handoff.h"
 #include "usb_schedule.h"
+#include "cpu_rest.h"
 #include "usb_access.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
@@ -821,10 +822,10 @@ static void fg_gc_tick(void) {
 }
 #endif
 
+/* Power's word (cpu_rest.h): the screen is off and no wake lock is held. */
+static unsigned fg_cpu_rest;
 static unsigned fg_osm_target_for_level(unsigned lut_len, unsigned level) {
-  if (lut_len <= 1u || level >= 2u) return 0u;
-  if (level == 1u) return lut_len / 2u;
-  return lut_len - 1u;
+  return fg_osm_target(lut_len, level, fg_cpu_rest);
 }
 
 static void fg_thermal_update_domain(const char *tag, unsigned long base, unsigned lut_len,
@@ -855,6 +856,7 @@ static void fogona_osm_init(void) {
   fg_therm_little = 0;
   fg_therm_big = 0;
   fg_therm_last_tick = 0;
+  fg_cpu_rest = 0;
   fg_osm_lut_little = fg_osm_lut_len(FG_VA_OSM_LITTLE);
   fg_osm_lut_big = fg_osm_lut_len(FG_VA_OSM_BIG);
 
@@ -885,8 +887,10 @@ static void fogona_thermal_guard(void) {
   unsigned long long hz = vm_counter_frequency();
   if (!hz) hz = 19200000ull;
   unsigned long long now = vm_counter();
-  if (fg_therm_last_tick && now - fg_therm_last_tick < hz / 2u) return;
+  unsigned rest = fg_power_sample && fg_power_sample[FG_POWER_REST] == 1u;
+  if (!fg_cpu_guard_due(fg_therm_last_tick, now, hz, fg_cpu_rest, rest)) return;
   fg_therm_last_tick = now;
+  fg_cpu_rest = rest;
 
   int big_mc = 0, little_mc = 0;
   if (fg_tsens_big_max_mc(&big_mc))
@@ -1130,6 +1134,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     if (fg_tsens_read_mc(12u, &little_mc))
       p = fg_append_kv(dst, p, cap, "tsens_little_mc ", (unsigned)little_mc);
     p = fg_append_kv(dst, p, cap, "therm_state    ", (fg_therm_big << 8) | fg_therm_little);
+    p = fg_append_kv(dst, p, cap, "cpu_rest       ", fg_cpu_rest);
   }
 #ifdef FOGONA_GPU
   if (fg_gpu_mapped) {

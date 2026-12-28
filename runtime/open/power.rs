@@ -18,6 +18,9 @@ use crate::log;
 use crate::protocol::*;
 
 const KEY_POLL_NS: u64 = 40_000_000;
+/// How soon the loop looks for Power's answer with the screen off (awake,
+/// its next pass is at most 16 ms away).
+const KEY_ANSWER_NS: u64 = 8_000_000;
 
 #[derive(Default)]
 pub struct Power {
@@ -74,6 +77,20 @@ impl Runtime {
         }
     }
 
+    /// When the loop must run next for the key (`next_wake`, while the
+    /// screen is off and its other polls are slow): soon for Power's answer
+    /// to the question that is out, else when the next one is due. Power
+    /// latches no press on the handsets, so a tap shorter than the time
+    /// between two readings is lost; and Audio reads the volume keys from
+    /// the same reading (targets/moto-g-play-2024/power.rs `key`).
+    pub(super) fn key_wake(&self, now: u64) -> u64 {
+        if super::key_pending() {
+            now + KEY_ANSWER_NS
+        } else {
+            self.power.polled_ns + if self.power.quiet { 2_000_000_000 } else { KEY_POLL_NS }
+        }
+    }
+
     /// Poll the isolated Fingerprint service's shared state page for Level 1
     /// capacitive Finger-ID button transitions and deliver KEY_FINGER events
     /// to the foreground app when unlocked and uncovered.
@@ -119,6 +136,11 @@ impl Runtime {
                 self.lifecycle(i, LIFECYCLE_FOCUS_LOST);
             }
         }
+        // The app in front left the screen now (lifecycle.rs `in_front`): its
+        // grace period starts here, not when it came to the front.
+        if let Some(app) = self.foreground.and_then(|i| self.apps[i].as_mut()) {
+            app.used_ns = sys::now_ns();
+        }
         // Off the screen before Runtime says so, so nothing is drawn after the blank.
         self.focused = false;
         super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);
@@ -131,6 +153,9 @@ impl Runtime {
     /// the app in front, or the lock screen over it.
     pub(super) fn screen_on(&mut self) {
         self.power.asleep = false;
+        // The app in front thaws on this pass; its other processes on the
+        // next, not at the lifecycle's next second.
+        self.life.last_ns = 0;
         trusted_ui::screen_on();
         super::device::fp::sync_lock_sensor(
             self.fp,

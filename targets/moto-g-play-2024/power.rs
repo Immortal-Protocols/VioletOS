@@ -459,9 +459,13 @@ const ACCEL_MAGIC: u32 = 0x4343_4156;
 #[cfg(daily_audio)]
 const ACCEL_PAGE: usize = 0x0901_a000;
 
-// No programmable operating points on this board yet. Keep the boot clocks.
+// No operating points for Power's governor on this board: the supervisor
+// holds the clusters' points itself (fogona_supervisor.h `fogona_thermal_guard`)
+// and takes them down while the phone rests (`publish`, cpu_rest.h).
 impl Hardware {
     pub fn start() -> Self {
+        // A Power that starts again starts awake.
+        unsafe { gauge::telemetry::rest(gauge::TELEMETRY_BASE as *mut u32, false) };
         Self {
             charger: Charger::new(),
             se1: Se1Bus::new(),
@@ -512,7 +516,13 @@ impl Board for Hardware {
         command(value).op == OK
     }
     fn screen_peripherals(&mut self, _: bool) {}
-    fn publish(&mut self, _: &Snapshot) {}
+    /// After every request and deadline: whether the phone rests (the screen
+    /// off, no wake lock), for the supervisor's hold on the CPU clusters.
+    fn publish(&mut self, s: &Snapshot) {
+        unsafe {
+            gauge::telemetry::rest(gauge::TELEMETRY_BASE as *mut u32, gauge::telemetry::rests(s.screen_on, s.locks));
+        }
+    }
     fn accel_sample(&mut self) -> Option<AccelSample> {
         #[cfg(daily_audio)]
         {

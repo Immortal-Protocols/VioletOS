@@ -61,6 +61,8 @@ static seL4_CPtr tk_ntfn, tk_irq, tk_thread, tk_root_ntfn, tk_root_kick, tk_noti
 static seL4_CPtr tk_guard, tk_guard_kick;
 static unsigned tk_per_ms, tk_guard_looks;
 static volatile unsigned tk_ready;
+// Fogona: Fingerprint holds the USB Diagnostics client index (timekeeper_attach_all).
+static bool tk_fingerprint;
 static char tk_stack[4096] __attribute__((aligned(16)));
 static char tk_guard_stack[1024] __attribute__((aligned(16)));
 
@@ -241,6 +243,7 @@ static void timekeeper_start(void) {
   memset(tk_notify, 0, sizeof(tk_notify));
   memset(&tk_watch, 0, sizeof(tk_watch));
   tk_ready = 0;
+  tk_fingerprint = false;
   tk_ntfn = tk_irq = tk_thread = tk_root_ntfn = tk_root_kick = tk_guard = tk_guard_kick = 0;
   tk_guard_looks = 0;
   // A kernel that does not export the physical timer to user level
@@ -343,6 +346,13 @@ static void timekeeper_attach_all(void) {
   if (gpu_timer_note && tk_attach_client(GPU, SENTINEL, gpu_timer_note))
     // Only root grants this exemption. Clients cannot change it via pages.
     tk.urgent_mask |= 1u << SENTINEL;
+  // Fingerprint's ID30 exceeds the kick bits as well, and it polls its sensor
+  // between delay_ms calls: without a page each delay is a loop of yields
+  // (runtime/transport.c), so its core never reached the idle thread, screen
+  // on or off. Fogona has no USB Diagnostics process (the supervisor serves
+  // USB itself), so that index is free; where one is attached this refuses.
+  _Static_assert(USB_DIAG < TK_CLIENTS && FINGERPRINT >= TK_CLIENTS, "review Fingerprint timer client alias");
+  tk_fingerprint = procs[FINGERPRINT].task.pd && tk_attach_client(FINGERPRINT, USB_DIAG, 0);
 #endif
 }
 
@@ -351,6 +361,8 @@ static unsigned timekeeper_token(unsigned id) {
 #ifdef VIOLET_FOGONA
   if (id == SENTINEL) return 0;
   if (id == GPU) id = SENTINEL;
+  if (id == USB_DIAG && tk_fingerprint) return 0;
+  if (id == FINGERPRINT) return tk_ready && tk_fingerprint ? TK_LIVE : 0;
 #endif
   return tk_ready && id < TK_CLIENTS && tk.c[id].page ? TK_LIVE : 0;
 }
