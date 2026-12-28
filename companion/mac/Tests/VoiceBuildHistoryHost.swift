@@ -328,7 +328,61 @@ import Foundation
             "Inkling checkpoints the selected project workspace and preserves identity")
         try check(target.matches(selectedLocal, data: bytes), "selected Inkling output passes physical install binding")
         try originalForeground(history, root: root)
+        try pendingImport(history, root: root)
         print("VoiceBuildHistoryHost: \(checks) checks passed")
+    }
+
+    static func pendingImport(_ history: BuildCardHistory, root: URL) throws {
+        let fm = FileManager.default
+        let scratch = root.appendingPathComponent("pending-chat/scratch")
+        let package = "mod998abcdef", original = "nestedgame"
+        let digest = String(repeating: "b", count: 64)
+        let folder = scratch.appendingPathComponent("projects/" + package)
+        let leaf = folder.appendingPathComponent("apps/" + package)
+        let nested = leaf.appendingPathComponent("client/scene.rs")
+        try fm.createDirectory(at: nested.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("fn main() {}".utf8).write(to: nested)
+        let marker = ["originalPackage": original, "originalArtifactSHA256": digest, "title": "Nested Mod",
+                      "privateDerivative": "true", "package": package]
+        try JSONEncoder().encode(marker).write(to: leaf.appendingPathComponent(".violet-mod.json"))
+        try history.prepareMod(workspace: folder, leaf: leaf, package: package, original: original,
+            title: "Nested Mod", origin: .init(attribution: "fixture", repository: "fixture/nested",
+                release: "v1", sourceRevision: digest), parentWorkspace: nil, requiresPreparation: true)
+        guard let pending = try history.pendingMod(identity: package, chatScratch: scratch) else {
+            throw BuildCardHistory.Failure.missingSource
+        }
+        let source = VoiceAppEdit.Source(pending)
+        try check(source.package == package && source.folder.path == folder.path && source.checkpoint == nil &&
+                  source.language == "undetermined", "voice can describe pending source without inventing language")
+        try check(try history.pendingModCandidates(original: original, sourceDigest: digest,
+            chatScratch: scratch).map(\.id) == [source.project], "voice retry reuses the exact pending import")
+        let target = VoiceAppEdit.Target(peer: "phone", project: source.project, package: source.package,
+            folder: source.folder, language: source.language, title: source.title,
+            original: original, originalDigest: digest, base: "base")
+        try target.verifyDestination(base: "base", originalDigests: [digest], destinationDigests: [],
+                                     outputCheckpoint: "not-built", history: history)
+        try stale {
+            try target.verifyDestination(base: "base", originalDigests: [digest], destinationDigests: [digest],
+                                         outputCheckpoint: "not-built", history: history)
+        }
+        try BuildCardSource(language: .rust, package: package).write("fn main() {}", title: source.title,
+            caps: [], in: folder)
+        guard let build = try history.beginToolBuild(workspace: folder, package: package) else {
+            throw BuildCardHistory.Failure.missingSource
+        }
+        let artifact = folder.appendingPathComponent("target/program")
+        try fm.createDirectory(at: artifact.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let bytes = Data("compiled nested game".utf8)
+        try bytes.write(to: artifact)
+        let receipt = try history.completeToolBuild(build, artifact: artifact, toolchain: "fixture")
+        let output = PreviewToolBuild(buildID: receipt.buildID, projectID: receipt.projectID, package: package,
+            checkpoint: receipt.checkpoint, artifactSHA256: receipt.artifactSHA256,
+            workspace: folder, artifact: artifact)
+        try check(target.matches(output, data: bytes), "pending voice target accepts only its reserved project receipt")
+        try check(try target.sourceDirectory(output, data: bytes).path == leaf.path,
+                  "pending target resolves prepared source only after matching the registered output")
+        try check(try history.projectForBuild(buildID: receipt.buildID).creation == .fork,
+                  "pending voice import registers as a private derivative on first build")
     }
 
     static func stale(_ body: () throws -> Void) throws {

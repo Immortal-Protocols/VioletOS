@@ -73,18 +73,18 @@ final class ProjectCoordinator {
     /// The caller supplies a distinct authorized source folder containing the selected
     /// release's source; no publisher update trust, installs or saves are copied.
     @discardableResult
-    func fork(projectID: UUID, title: String, sourceFolder: URL) throws -> ProjectCatalog.Project {
+    func fork(projectID: UUID, title: String, sourceFolder: URL, reservedID: UUID? = nil) throws -> ProjectCatalog.Project {
         try synchronized {
             guard active[projectID] == nil else { throw Failure.busy }
-            return try catalog.fork(from: projectID, title: title, sourceFolder: sourceFolder)
+            return try catalog.fork(from: projectID, title: title, sourceFolder: sourceFolder, reservedID: reservedID)
         }
     }
 
     /// Mod works without Get or installing the publisher's app first.
     @discardableResult
     func fork(title: String, sourceFolder: URL, language: ProjectCatalog.Language,
-              origin: ProjectCatalog.Origin) throws -> ProjectCatalog.Project {
-        try synchronized { try catalog.fork(title: title, sourceFolder: sourceFolder, language: language, origin: origin) }
+              origin: ProjectCatalog.Origin, reservedID: UUID? = nil) throws -> ProjectCatalog.Project {
+        try synchronized { try catalog.fork(title: title, sourceFolder: sourceFolder, language: language, origin: origin, reservedID: reservedID) }
     }
 
     @discardableResult

@@ -30,6 +30,45 @@ fn phone() -> (World, usize) {
 }
 
 #[test]
+fn home_and_notes_exchange_only_titles_and_the_selected_slot() {
+    let manifest = include_str!("../../../apps/open/notes/manifest.txt");
+    let mut w = World::boot(Image::new().app("notes", manifest));
+    let notes = w.open_app("notes");
+    let index = "/data/violet-note-titles";
+    let request = "/tmp/.notes-open";
+    let snapshot = "/data/notes.faceplate.1";
+    let staging = "/data/violet-note-titles.new";
+    let mut n = w.app(notes);
+    n.write_file(snapshot, b"private body").unwrap();
+    n.write_file(staging, br#"[1,[[0,"Radio"]]]"#).unwrap();
+    n.rename(staging, index).unwrap();
+    n.sys("home");
+
+    let home = w.rt.home.unwrap();
+    let mut h = w.app(home);
+    assert_eq!(h.read_file(snapshot), Err(ENOENT));
+    assert!(HIDDEN.contains(&h.write_file(staging, b"x").unwrap_err()));
+    assert_eq!(h.read_file(index).unwrap(), br#"[1,[[0,"Radio"]]]"#);
+    h.write_file("/tmp/.notes-open.new", b"[1,0]").unwrap();
+    h.rename("/tmp/.notes-open.new", request).unwrap();
+    assert_eq!(h.sys("open /apps/notes"), "ok");
+    assert_eq!(w.app(notes).read_file(request).unwrap(), b"[1,0]");
+
+    // Even copying the image manifest gives an installed app no share.
+    w.install("copy", manifest);
+    for app in ["settings", "copy"] {
+        let i = w.open_app(app);
+        let mut other = w.app(i);
+        for path in [snapshot, index, request, "/tmp/.notes-open.new"] {
+            assert_eq!(other.read_file(path), Err(ENOENT), "{app} reads {path}");
+            assert!(HIDDEN.contains(&other.write_file(path, b"change").unwrap_err()), "{app} writes {path}");
+        }
+    }
+    w.app(notes).unlink(request).unwrap();
+    assert_eq!(w.app(home).read_file(request), Err(ENOENT));
+}
+
+#[test]
 fn an_app_reaches_only_its_own_data() {
     let (mut w, probe) = phone();
     let mut p = w.app(probe);

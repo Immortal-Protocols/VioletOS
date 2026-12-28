@@ -5,6 +5,9 @@
 //! In the phone's own look (Studio) both are made of the parts every application has (violet::faceplate::kit). A note opens to be read: the keyboard comes with a touch on its
 //! words, or by itself to a new one. (It came up over half of every note one only wanted to read.)
 
+mod note_search;
+
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -101,6 +104,19 @@ fn when(time: i64) -> String {
 // ---------------------------------------------------------------- measures
 
 const BASE: &str = "/data/notes.faceplate";
+
+/// The shared file lives beside the two private snapshots.
+fn titles_path(base: &str) -> std::path::PathBuf {
+    Path::new(base).with_file_name(note_search::TITLES_FILE)
+}
+
+/// Only the name Notes shows, never a preview or text from a later line.
+fn title(text: &str) -> Option<&str> {
+    let first = text.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']).next()?.trim();
+    let name = &first[..first.floor_char_boundary(note_search::MAX_TITLE_BYTES.min(first.len()))];
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+}
+
 const NOTE_MAX: usize = 65536;
 const SEARCH_MAX: usize = 96;
 /// A notice stays this long (`duration: 4000` of os.notify in the reference).
@@ -357,6 +373,7 @@ struct Notes {
     legacy: Fonts,
     base: String,
     book: Book,
+    index: Option<note_search::Index>,
     page: Page,
     search: String,
     /// The caret in what is written, and what is taken of it: in the search, and in the note in hand.
@@ -416,11 +433,12 @@ impl Notes {
         let (find, body) = (Field::new(SEARCH_MAX), Field::new(NOTE_MAX));
         find.awake(false);
         body.awake(false);
-        Self {
+        let mut notes = Self {
             fonts: Rc::new(Typography::load()),
             legacy: Fonts::faceplate(),
             base: base.into(),
             book,
+            index: note_search::read_index(&titles_path(base)),
             page: Page::List,
             search: String::new(),
             find,
@@ -451,7 +469,9 @@ impl Notes {
             flow: fp::scroll::Scroller::new(1.0, 0.0),
             spare: None,
             spare_ready: false,
-        }
+        };
+        notes.publish_titles();
+        notes
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
@@ -506,6 +526,13 @@ impl Notes {
 
     fn save(&mut self) {
         let lost = self.book.save(&self.base).is_err();
+        if lost {
+            // (Home finds nothing that is not kept)
+            self.index = None;
+            let _ = fs::remove_file(titles_path(&self.base));
+        } else {
+            self.publish_titles();
+        }
         // (said once, not with every letter)
         if lost && !std::mem::replace(&mut self.lost, lost) {
             if studio_on() {
@@ -516,6 +543,62 @@ impl Notes {
             }
         }
         self.lost = lost;
+    }
+
+    /// Newest first, with the actual book slot even when untitled notes are skipped.
+    /// Keep the published generation over body edits that leave the list unchanged.
+    fn publish_titles(&mut self) {
+        let mut rows: Vec<_> = self.book.notes.iter().enumerate()
+            .filter_map(|(i, (_, _, text))| Some((i, title(text)?))).collect();
+        rows.sort_by_key(|&(i, _)| std::cmp::Reverse(self.book.notes[i].1));
+        rows.truncate(note_search::MAX_TITLES);
+        if let Some((revision, titles)) = &self.index {
+            if *revision <= self.book.revision && rows.iter().copied().eq(titles.iter().map(|(i, s)| (*i, s.as_str()))) {
+                return;
+            }
+        }
+        let index: note_search::Index = (self.book.revision, rows.into_iter().map(|(i, s)| (i, s.to_owned())).collect());
+        let path = titles_path(&self.base);
+        // VioletFS permits rename only within one owner (the name before the dot).
+        let stage = path.with_extension("new");
+        if serde_json::to_vec(&index).is_ok_and(|bytes| note_search::replace(&path, &stage, &bytes).is_ok()) {
+            self.index = Some(index);
+        } else {
+            self.index = None;
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// A request is consumed once, on cold launch or return to the foreground.
+    /// Reject stale slots before leaving the current editor or changing the book.
+    fn open_requested(&mut self, path: &Path) {
+        let bytes = note_search::read_limit(path, 64);
+        if fs::remove_file(path).is_err() { return; }
+        let Some((revision, mut slot)) = bytes.and_then(|b| serde_json::from_slice::<note_search::Request>(&b).ok()) else { return };
+        let Some((published, rows)) = &self.index else { return };
+        if revision != *published || !rows.iter().any(|(i, _)| *i == slot) { return; }
+        // Leaving an empty editor has the same effect as Back. Account for a
+        // removed slot before the selected note. Keep any non-empty draft.
+        if let Page::Edit(i) = self.page {
+            if self.book.notes[i].2.trim().is_empty() {
+                self.book.notes.remove(i);
+                if i < slot { slot -= 1; }
+                self.save();
+            }
+        }
+        self.search.clear();
+        self.find.clear();
+        self.scroll = 0.0;
+        self.flow.set(0.0);
+        self.pane = None;
+        self.back.none();
+        self.drawn_foot = None;
+        self.kb_on = false;
+        self.open(slot);
+        // (in Studio the note stands there as Notes comes to the front: that is the movement, and a page that came from the right inside of it was a second one. It is there to be read, as every note that is opened)
+        if let Some(pane) = self.pane.take_if(|_| studio_on()) {
+            self.spare = Some(pane.shot);
+        }
     }
 
     /// Delete a note. It can be had back for as long as the notice says so.
@@ -564,7 +647,12 @@ impl Notes {
 
     fn undo(&mut self) {
         if let Some(Notice { said: Said::Deleted(at, note), .. }) = self.notice.take() {
-            self.book.notes.insert(at.min(self.book.notes.len()), note);
+            let at = at.min(self.book.notes.len());
+            self.book.notes.insert(at, note);
+            // Undo can still be on screen after Home opens a different note.
+            if let Page::Edit(i) = &mut self.page {
+                if at <= *i { *i += 1; }
+            }
             self.save();
         }
     }
@@ -1087,9 +1175,10 @@ impl Notes {
 
     /// Open a note: it arrives from the right; the keyboard comes once it is there.
     fn open(&mut self, i: usize) {
-        let made = self.book.notes[i].0;
+        let (made, n) = (self.book.notes[i].0, self.book.notes.len());
         self.takes_leave();
-        let Some(i) = self.book.notes.iter().position(|n| n.0 == made) else { return };
+        // (one that was on its way out may have stood before it)
+        let Some(i) = Some(i).filter(|_| self.book.notes.len() == n).or_else(|| self.book.notes.iter().position(|n| n.0 == made)) else { return };
         self.page = Page::Edit(i);
         self.typing = false;
         self.pressed = None;
@@ -1642,6 +1731,8 @@ fn main() {
     let mut notes = match Book::load(BASE) {
         Ok(book) => Notes::new(book, BASE),
         Err(_) => {
+            let _ = fs::remove_file(titles_path(BASE));
+            let _ = fs::remove_file(note_search::REQUEST);
             parts::ground(&mut cv);
             Typography::load().label(&mut cv, fp::t().body, "Unable to read saved notes", layout::INSET, parts::title_top(false), fp::g().ink_1);
             screen.show_all(&cv);
@@ -1649,6 +1740,7 @@ fn main() {
             return;
         }
     };
+    notes.open_requested(Path::new(note_search::REQUEST));
     notes.draw(&mut cv);
     screen.show_all(&cv);
     println!("notes: ready");
@@ -1688,6 +1780,9 @@ fn main() {
                                 pane.shot = shot;
                             }
                         }
+                    }
+                    if e.focus_gained() {
+                        notes.open_requested(Path::new(note_search::REQUEST));
                     }
                     dirty = true;
                 }
@@ -1794,6 +1889,100 @@ mod tests {
             notes.relay();
             notes.draw(cv);
         });
+    }
+
+    #[test]
+    fn home_gets_only_first_lines_and_reuses_the_generation_for_body_edits() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("titles");
+        let path = titles_path(&notes.base);
+        assert_eq!(note_search::read_index(&path).unwrap().1[0], (0, "Water".into()));
+        notes.book.notes = vec![
+            (0, 4, "\nbody only".into()),
+            (0, 3, "  Élan [*]  \r\nsecret".into()),
+            (0, 1, "Map\u{2028}private".into()),
+            (0, 2, "first\nsecond".into()),
+        ];
+        notes.save();
+        let published = note_search::read_index(&path).unwrap();
+        assert_eq!(published, (1, vec![(1, "Élan [*]".into()), (3, "first".into()), (2, "Map".into())]));
+        notes.book.notes[1].2.push_str(" more body");
+        notes.save();
+        assert_eq!(note_search::read_index(&path).unwrap(), published);
+        notes.book.notes[1].2 = "Rename\nsecret".into();
+        notes.save();
+        assert_eq!(note_search::read_index(&path).unwrap().1[0], (1, "Rename".into()));
+        notes.erase(1);
+        assert_eq!(note_search::read_index(&path).unwrap().1, [(2, "first".into()), (1, "Map".into())]);
+        notes.undo();
+        assert_eq!(note_search::read_index(&path).unwrap().1[0], (1, "Rename".into()));
+        // A missing or broken projection is rebuilt from the private snapshot.
+        fs::write(&path, b"broken").unwrap();
+        let _reopened = Notes::new(Book::load(&notes.base).unwrap(), &notes.base);
+        assert_eq!(note_search::read_index(&path).unwrap().1[0], (1, "Rename".into()));
+    }
+
+    #[test]
+    fn home_index_bounds_newest_titles_on_character_boundaries() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("bounds");
+        let count = note_search::MAX_TITLES;
+        let long = "水".repeat(100);
+        notes.book.notes = (0..=count).map(|i| (0, i as i64, long.clone())).collect();
+        notes.save();
+        let (_, rows) = note_search::read_index(&titles_path(&notes.base)).unwrap();
+        assert_eq!(rows.len(), count);
+        assert_eq!(rows[0], (count, "水".repeat(note_search::MAX_TITLE_BYTES / 3)));
+        assert_eq!(rows.last().unwrap().0, 1);
+    }
+
+    #[test]
+    fn home_opens_the_requested_note_once_on_launch_and_again_while_warm() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("selection");
+        notes.book.notes.push((1, 1, "Radio\nanother body".into()));
+        notes.save();
+        let request = notes.1.join(".notes-open");
+        let mut cold = Notes::new(Book::load(&notes.base).unwrap(), &notes.base);
+        fs::write(&request, b"[1,3]").unwrap();
+        cold.open_requested(&request);
+        assert_eq!(cold.page, Page::Edit(3));
+        // (where one writes in it is at its end; here a note opens to be read, and the keyboard comes with a touch)
+        assert_eq!(cold.body.before(&cold.book.notes[3].2), "Radio\nanother body");
+        assert!(!cold.typing);
+        assert!(!request.exists());
+        cold.write_new();
+        cold.open_requested(&request);
+        assert_eq!(cold.page, Page::Edit(4), "no replay");
+        cold.search = "old search".into();
+        cold.scroll = 90.0;
+        fs::write(&request, b"[1,1]").unwrap();
+        cold.open_requested(&request);
+        assert_eq!(cold.page, Page::Edit(1));
+        assert_eq!(cold.book.notes.len(), 4);
+        assert!(cold.search.is_empty() && cold.scroll == 0.0);
+        assert_eq!(cold.book.notes[3].2, "Radio\nanother body");
+    }
+
+    #[test]
+    fn deleted_stale_and_malformed_home_requests_cannot_open_a_different_slot() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("stale");
+        let request = notes.1.join(".notes-open");
+        notes.erase(0);
+        for bad in ["[0,0]", "[1,2]", "[1,-1]", "../notes", &" ".repeat(80)] {
+            fs::write(&request, bad).unwrap();
+            notes.open_requested(&request);
+            assert!(!request.exists());
+            assert_eq!(notes.page, Page::List);
+        }
+        assert_eq!(notes.book.notes[0].2, SAMPLE[1].1);
+        fs::write(&request, b"[1,0]").unwrap();
+        notes.open_requested(&request);
+        assert_eq!(notes.page, Page::Edit(0));
+        notes.undo();
+        assert_eq!(notes.page, Page::Edit(1), "undo keeps the selected note");
+        assert_eq!(notes.book.notes[1].2, SAMPLE[1].1);
     }
 
     #[test]

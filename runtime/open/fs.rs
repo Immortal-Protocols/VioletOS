@@ -6,7 +6,7 @@
 //! Storage service's filesystem at start and writes back every path noted in
 //! `changed` (files, folders and removals, at any depth). The rest of the
 //! layer (/tmp, copies of image files) lasts until the restart.
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -41,24 +41,103 @@ pub struct BundleBacking {
     pub mode: u32,
 }
 
+/// A set of paths, in the tree `Paths` uses (its places unused).
+pub struct PathSet(BTreeMap<String, u32>);
+impl PathSet {
+    pub const fn new() -> Self {
+        PathSet(BTreeMap::new())
+    }
+    /// Whether `path` was not there yet.
+    pub fn insert(&mut self, path: String) -> bool {
+        self.0.insert(path, 0).is_none()
+    }
+    pub fn remove(&mut self, path: &str) -> bool {
+        self.0.remove(path).is_some()
+    }
+    pub fn contains(&self, path: &str) -> bool {
+        self.0.contains_key(path)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    /// In order.
+    pub fn iter(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+}
+
+/// A BTreeMap by path. The tree holds only each row's place, so every table
+/// here shares one copy of BTreeMap's code (about 6 KB a copy).
+pub struct Paths<V> {
+    at: BTreeMap<String, u32>,
+    rows: Vec<Option<V>>,
+    /// Places in `rows` that hold nothing.
+    free: Vec<u32>,
+}
+impl<V> Paths<V> {
+    pub const fn new() -> Self {
+        Paths { at: BTreeMap::new(), rows: Vec::new(), free: Vec::new() }
+    }
+    pub fn len(&self) -> usize {
+        self.at.len()
+    }
+    pub fn contains_key(&self, path: &str) -> bool {
+        self.at.contains_key(path)
+    }
+    pub fn get(&self, path: &str) -> Option<&V> {
+        self.rows[*self.at.get(path)? as usize].as_ref()
+    }
+    pub fn get_mut(&mut self, path: &str) -> Option<&mut V> {
+        self.rows[*self.at.get(path)? as usize].as_mut()
+    }
+    /// The row `path` had.
+    pub fn insert(&mut self, path: String, row: V) -> Option<V> {
+        if let Some(&i) = self.at.get(path.as_str()) {
+            return self.rows[i as usize].replace(row);
+        }
+        let i = self.free.pop().unwrap_or_else(|| {
+            self.rows.push(None);
+            self.rows.len() as u32 - 1
+        });
+        self.rows[i as usize] = Some(row);
+        self.at.insert(path, i);
+        None
+    }
+    pub fn remove(&mut self, path: &str) -> Option<V> {
+        let i = self.at.remove(path)?;
+        self.free.push(i);
+        self.rows[i as usize].take()
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.at.keys()
+    }
+    /// In order of path.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
+        self.at.iter().filter_map(|(p, &i)| Some((p, self.rows[i as usize].as_ref()?)))
+    }
+}
+
 pub struct Fs {
-    image: BTreeMap<String, ImageEntry>,
-    layer: BTreeMap<String, Layer>,
+    image: Paths<ImageEntry>,
+    layer: Paths<Layer>,
     /// Demand-paged read-only files from installed VBDL1 app bundles (`/apps/<name>/...`),
     /// kept sorted by path for binary search without extra BTreeMap monomorphizations.
     bundles: Vec<(String, BundleBacking)>,
     /// Maps `/apps/<name>` to `/apps/<name>/<entrypoint>` for installed bundles.
     bundle_entries: Vec<(String, String)>,
-    hidden: BTreeSet<String>,
+    hidden: PathSet,
     /// Paths under /data written, made, removed or renamed since the last save.
-    pub changed: BTreeSet<String>,
+    pub changed: PathSet,
     /// What Storage holds for each small file in /data, to write only what differs.
-    pub stored: BTreeMap<String, Vec<u8>>,
+    pub stored: Paths<Vec<u8>>,
     /// Names under /data a rename took a file from, until their removal is
     /// saved: it waits for the new name (services/storage/writeback.rs).
-    pub moved: BTreeSet<String>,
+    pub moved: PathSet,
     /// Every directory, from the image, the layer and the parents of files.
-    dirs: BTreeSet<String>,
+    dirs: PathSet,
 }
 
 #[derive(Clone, Copy)]
@@ -88,7 +167,7 @@ fn keepable(path: &str) -> bool {
 }
 /// Put a path under /data (one that is kept) into `set`.
 #[inline(never)]
-fn note(set: &mut BTreeSet<String>, path: &str) {
+fn note(set: &mut PathSet, path: &str) {
     if path.starts_with("/data/") {
         set.insert(String::from(path));
     }
@@ -132,15 +211,15 @@ pub fn normalize(cwd: &str, path: &str) -> String {
 impl Fs {
     pub fn new(image: &'static [u8]) -> Fs {
         let mut fs = Fs {
-            image: BTreeMap::new(),
-            layer: BTreeMap::new(),
+            image: Paths::new(),
+            layer: Paths::new(),
             bundles: Vec::new(),
             bundle_entries: Vec::new(),
-            hidden: BTreeSet::new(),
-            changed: BTreeSet::new(),
-            stored: BTreeMap::new(),
-            moved: BTreeSet::new(),
-            dirs: BTreeSet::new(),
+            hidden: PathSet::new(),
+            changed: PathSet::new(),
+            stored: Paths::new(),
+            moved: PathSet::new(),
+            dirs: PathSet::new(),
         };
         for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/data", "/dev", "/dev/dri", "/dev/violet", "/proc", "/proc/self", "/proc/self/fd", "/proc/self/task"] {
             fs.dirs.insert(String::from(d));
@@ -439,7 +518,7 @@ impl Fs {
         if dir != "/" {
             prefix.push('/');
         }
-        let mut out: BTreeMap<String, bool> = BTreeMap::new();
+        let mut out: Paths<bool> = Paths::new();
         let mut consider = |path: &String, is_dir: bool| {
             if let Some(rest) = path.strip_prefix(prefix.as_str()) {
                 if !rest.is_empty() && !rest.contains('/') && !self.hidden.contains(path) {
@@ -459,7 +538,7 @@ impl Fs {
         for (p, l) in self.layer.iter() {
             consider(p, l.mode & S_IFMT == S_IFDIR);
         }
-        out.into_iter().collect()
+        out.iter().map(|(p, d)| (p.clone(), *d)).collect()
     }
     /// If `path` is a disk-backed file whose bytes live on Storage, its byte size.
     pub fn remote_size(&self, path: &str) -> Option<u64> {

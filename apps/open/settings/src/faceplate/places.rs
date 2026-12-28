@@ -25,7 +25,7 @@ pub struct Seen {
 }
 
 /// The pages the search looks through, in the order of the first page.
-const PAGES: [Page; 15] = [Page::Cellular, Page::Display, Page::Night, Page::Sound, Page::Home, Page::Agent, Page::Mac, Page::Model, Page::Apps, Page::Battery, Page::Storage, Page::Memory, Page::About, Page::Time, Page::Dev];
+const PAGES: [Page; 16] = [Page::Cellular, Page::Display, Page::Night, Page::Sound, Page::Home, Page::Agent, Page::Mac, Page::Model, Page::Apps, Page::Battery, Page::Measured, Page::Storage, Page::Memory, Page::About, Page::Time, Page::Dev];
 
 /// Where a name in a deep link leads ("ui.settings battery"): a page of the menu, and what of it is meant. (Names of pages that are part of another one now still lead there.)
 pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
@@ -41,6 +41,7 @@ pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
         "permissions" => (Page::Apps, MAY_USE),
         "shield" => (Page::Shield, ""),
         "battery" => (Page::Battery, ""),
+        "battery-details" => (Page::Measured, ""),
         "storage" => (Page::Storage, ""),
         "memory" => (Page::Memory, ""),
         "time" => (Page::Time, ""),
@@ -72,6 +73,7 @@ pub fn title(page: Page) -> &'static str {
         Page::Apps | Page::Sizes => "Apps",
         Page::Shield => "Violet Shield",
         Page::Battery => "Battery",
+        Page::Measured => "Battery details",
         Page::Storage => "Storage",
         Page::Memory => "Memory",
         Page::Time => "Date and time",
@@ -366,6 +368,7 @@ pub fn page(page: Page, st: &Status, seen: &Seen) -> Vec<P> {
         Page::Shield => shield(st),
         Page::Sizes => sizes(st),
         Page::Battery => battery(st),
+        Page::Measured => measured(st),
         Page::Storage => storage(st),
         Page::Memory => memory(st),
         Page::Time => time(st),
@@ -649,6 +652,7 @@ fn grant(p: &pages::Power, name: String) -> R {
 }
 
 pub const MAY_USE: &str = "What they may use";
+const DETAILS: &str = "Details";
 /// Everything somebody asked for, with how many have it; behind each, who that is.
 fn uses(st: &Status) -> Vec<P> {
     let Some(all) = &st.powers else { return Vec::new() };
@@ -688,6 +692,20 @@ fn battery(st: &Status) -> Vec<P> {
     let mut out = vec![Piece::Level { percent }, Piece::Say { name, line }];
     if percent.is_some() {
         out.push(leads("What used it", "My Violet", Act::Start("myviolet")));
+    }
+    out.push(leads(DETAILS, "", Act::Open(Page::Measured)));
+    out
+}
+/// What of it is measured, for whoever wants to know that: how it went in the last half hour, and what the phone reads now. (It has a page of its own: on the first one stand two things, how full it is and how long that lasts, and here every
+/// figure is another one three seconds later.)
+fn measured(st: &Status) -> Vec<P> {
+    let r = &st.readings;
+    let mut out = vec![label("The last half hour")];
+    out.push(st.history.course().map_or_else(|| note("The level cannot be read now."), Piece::Course));
+    let from = r.comes_from().map(|from| ("Charged from".to_string(), from.to_string()));
+    out.extend([label("Measured now"), Piece::Facts(r.rows().into_iter().map(|(name, value)| (name.to_string(), value)).chain(from).collect())]);
+    if r.made_up() {
+        out.push(note("This is an emulator: its battery is made up."));
     }
     out
 }
@@ -850,6 +868,7 @@ const WORDS: &[(&str, &str)] = &[
     (BREAKS, "violet shield protection monitor enforce strict"),
     ("Battery", "charge charging power per cent percent"),
     ("What used it", "battery apps drain"),
+    (DETAILS, "battery voltage volts current temperature warm charge history measured mah ma"),
     ("Storage", "space memory disk used free full room size files"),
     ("Memory", "ram running apps free closed pressure"),
     ("System", "about phone device information version violetos"),

@@ -149,6 +149,8 @@ pub enum Page {
     /// The Mac Violet is paired with; and who answers.
     Mac,
     Model,
+    /// What of the battery is measured (Studio: behind "Details").
+    Measured,
     /// Who may use one of the things applications ask for (`places::Seen::about`).
     May,
     /// The Mac that watches what applications do.
@@ -300,6 +302,8 @@ enum Part {
     Themes { label: &'static str },
     Slider { key: &'static str, glyph: &'static str },
     Note(&'static str),
+    /// The bounded series of battery levels sampled while Settings is visible.
+    History,
     /// A search that found nothing: the bar that hands it to the agent (os.offer).
     Offer,
     /// The pairing code of Phone internet: three groups of four on a key (.hs-code4).
@@ -420,7 +424,7 @@ fn title(page: Page) -> &'static str {
         Page::NetTest => "Connection test",
         Page::Privacy => "Privacy",
         Page::Usb => "USB access",
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::NoBluetooth | Page::Hotspot | Page::Flight => "",
+        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight => "",
     }
 }
 
@@ -624,9 +628,14 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         Page::NetTest => nettest_page(st),
         Page::Privacy => privacy_page(st),
         Page::Battery => {
-            let charge = if st.battery >= 0 { format!("{}%", st.battery) } else { "Unavailable".into() };
-            let source = if st.charge.is_empty() || st.charge == "none" { "Battery".to_string() } else { st.charge.clone() };
-            vec![rows(None, vec![info("Charge", &charge), info("Power source", &source)])]
+            let known = (0..=100).contains(&st.battery);
+            let figure = Part::Figure {
+                value: if known { st.battery.to_string() } else { "\u{2013}".into() },
+                unit: if known { "%".into() } else { String::new() },
+                say: st.readings.caption(&st.charge),
+            };
+            let details = st.readings.rows().into_iter().map(|(label, value)| info_row(label, &value)).collect();
+            vec![figure, Part::History, rows(None, details)]
         }
         Page::Memory => memory_page(st),
         Page::Link => link(st),
@@ -717,7 +726,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             parts
         },
         Page::App => app_page(st),
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::NoBluetooth | Page::Hotspot | Page::Flight => Vec::new(),
+        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight => Vec::new(),
     }
 }
 
@@ -1314,7 +1323,7 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                 Part::Code { label, .. } => out.push((label.to_string(), at)),
                 Part::Key { word, .. } => out.push((word.to_string(), at)),
                 Part::Quiet { label, .. } => out.push((label.to_string(), at)),
-                Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } => {}
+                Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History => {}
             }
         }
     }
@@ -1911,7 +1920,14 @@ impl Menu {
 
     /// Open the page another application asked for ("ui.settings battery"); false: there is none of that name here.
     pub fn show(&mut self, name: &str, st: &Status) -> bool {
-        let Some((page, light)) = places::by_name(name).filter(|_| studio::on()) else { return false };
+        if !studio::on() {
+            // (before Studio Home's search leads to one page, by exactly this name)
+            if name == "battery" {
+                self.open_shortcut(Page::Battery);
+            }
+            return name == "battery";
+        }
+        let Some((page, light)) = places::by_name(name) else { return false };
         self.rooms.show(page, st, light);
         true
     }
@@ -2033,6 +2049,14 @@ impl Menu {
         if let Some((_, then)) = self.closing.take() {
             self.answered = then.or(self.answered.take());
         }
+    }
+
+    /// A Home shortcut replaces any old Settings path. Back goes to the root.
+    pub fn open_shortcut(&mut self, page: Page) {
+        self.stack = vec![(Page::Root, 0.0), (page, 0.0)];
+        self.list.set(0.0);
+        self.slide = None;
+        self.keys_go_with_the_page();
     }
 
     /// Open a page by its name, for the tests that draw the reference's scenes.
@@ -2241,6 +2265,7 @@ impl Menu {
             }
             Part::Empty(_) => fp::t().readout_sm.line,
             Part::Figure { .. } => fp::t().readout_xl.line + space::S4 + parts::caption_style().line,
+            Part::History => super::battery::HEIGHT,
             Part::Quiet { line, .. } => labelled(parts::note_height(f, line, FULL)),
             Part::Key { .. } => fp::look().key,
             Part::Seg { caption, .. } => labelled(size::CONTROL_MD) + caption.map_or(0.0, |c| LABEL_GAP + parts::note_height(f, c, FULL)),
@@ -2421,6 +2446,7 @@ impl Menu {
                 Part::Empty(text) => {
                     f.label(cv, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1);
                 }
+                Part::History => super::battery::draw(cv, f, y, &st.history),
                 Part::Figure { value, unit, say } => {
                     // (Faceplate: the readout's figure, its unit and its caption under it)
                     let g = fp::g();
@@ -2643,7 +2669,7 @@ impl Menu {
                 }
                 Part::Offer => Some((n, 0, Act::Ask)),
                 Part::Key { act, .. } => Some((n, 0, act.clone())),
-                Part::Slider { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::Quiet { .. } => None,
+                Part::Slider { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History | Part::Quiet { .. } => None,
             };
         }
         None
@@ -2955,6 +2981,7 @@ impl Menu {
                 match page {
                     Page::Time => println!("settings: Time"),
                     Page::Apps => println!("settings: AgentApps"),
+                    Page::Battery => println!("settings: Battery"),
                     Page::Memory => println!("settings: Memory"),
                     _ => {}
                 }
@@ -2962,7 +2989,7 @@ impl Menu {
                 // Memory reads the runtime's pool and per-app memory report)
                 match page {
                     Page::NetTest => Some(Action::NetTest),
-                    Page::Privacy | Page::Memory => Some(Action::App),
+                    Page::Privacy | Page::Memory | Page::Battery => Some(Action::App),
                     _ => None,
                 }
             }
@@ -4414,6 +4441,91 @@ mod tests {
         let (_, max_time) = menu.range(&st);
         menu.stack.last_mut().unwrap().1 = max_time;
         assert!(matches!(menu.hit(&st, 180.0, 1122.0 / fp::SCALE), Some((_, _, Act::City(16)))));
+    }
+
+    #[test]
+    fn home_battery_shortcut_replaces_a_previous_page_and_accepts_only_the_fixed_name() {
+        let mut menu = Menu::new();
+        menu.open("display");
+        // (what is asked for is read in `crate::asked`, and a page of the menu is opened by its name here)
+        let at = |word: &str| match crate::asked(word) { Some(crate::Asked::Page(name)) => name, other => panic!("{word}: {other:?}") };
+        assert!(!menu.show(&at("battery updates-start"), &Status::default()));
+        assert_eq!(menu.page(), Page::Display);
+        assert!(menu.show(&at("battery\n"), &Status::default()));
+        menu.reset();
+        assert_eq!(menu.stack, [(Page::Root, 0.0), (Page::Battery, 0.0)]);
+    }
+
+    #[test]
+    fn battery_opens_with_live_details_and_fits_both_forms() {
+        use super::super::battery;
+        use std::time::Duration;
+        use violet::fields;
+        let _held = look::hold_worn();
+        // (in Studio the same is told by pages of its own: faceplate/rooms_tests.rs `what_of_the_battery_is_measured_stands_behind_details`)
+        {
+            let form = "faceplate";
+            for appearance in ["light", "dark"] {
+                look::wear(look::settings_from(&[("form", form), ("appearance", appearance)]));
+                let mut st = Status {
+                    battery: 68,
+                    charge: "unplugged".into(),
+                    readings: battery::Readings::parse(&fields("battery_mv=3910 battery_ma=-382"), &fields("sensor=1 temp_mc=28700")),
+                    ..Status::default()
+                };
+                let now = Instant::now();
+                for (i, pct) in [76, 76, 75, 74, 74, 74, 73, 72, 72, 71, 70, 70, 70, 69, 68, 68].into_iter().enumerate() {
+                    st.history.record(now + Duration::from_secs(60 * i as u64), pct);
+                }
+                assert!(names(&st).contains(&("Battery".into(), Page::Battery)));
+                let mut menu = Menu::new();
+                menu.search = "Battery".into();
+                let (_, _, y) = row_middle(&menu, &st, |_, _, act| matches!(act, Act::Open(Page::Battery)));
+                assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_DOWN, 100.0, y), None);
+                assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_UP, 100.0, y), Some(Action::App));
+                assert_eq!(menu.page(), Page::Battery);
+                let list = page(Page::Battery, &st);
+                assert!(matches!(&list[0], Part::Figure { value, unit, say } if value == "68" && unit == "%" && say == "on battery"));
+                assert!(matches!(&list[1], Part::History));
+                assert_eq!(row_value(&list, "Voltage").as_deref(), Some("3.910 V"));
+                assert_eq!(row_value(&list, "Current out").as_deref(), Some("382 mA"));
+                assert_eq!(row_value(&list, "Temperature").as_deref(), Some("28.7 °C"));
+                let (top, bottom) = menu.window(&st);
+                assert!(menu.place(&list).1 - space::S32 <= bottom - top, "{form} {appearance}");
+                let f = &menu.fonts;
+                for (left, right) in [("Charge history", "Down 100 points"), ("Temperature", "Unavailable")] {
+                    assert!(f.width(fp::t().label, left) + 24.0 + f.width(fp::t().label, right) <= 284.0, "{left} / {right}");
+                }
+                let render = |name: &str, st: &Status| {
+                    let mut cv = Canvas::new(violet::W, violet::H);
+                    menu.draw(&mut cv, st, &Fonts::faceplate());
+                    if let Ok(dir) = std::env::var("SETTINGS_PREVIEW") {
+                        let rgba: Vec<u8> = cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                        std::fs::write(format!("{dir}/battery-{form}-{appearance}-{name}.rgba"), rgba).unwrap();
+                    }
+                };
+                render("discharge", &st);
+                st.charge = "charging".into();
+                st.readings = battery::Readings::parse(&fields("battery_mv=4241 battery_ma=1080"), &fields("source=usb sensor=1 temp_mc=32200"));
+                st.history = Default::default();
+                for (i, pct) in [85, 86, 86, 88, 89, 89, 90, 91, 92, 93, 93, 94].into_iter().enumerate() {
+                    st.battery = pct;
+                    st.history.record(now + Duration::from_secs(60 * i as u64), pct);
+                }
+                render("charging", &st);
+                st.battery = 68;
+                st.readings = battery::Readings::parse(&fields("emulator=1"), &fields("sensor=0 temp_mc=0"));
+                st.charge = "none".into();
+                st.history = Default::default();
+                st.history.record(now, st.battery);
+                assert_eq!(row_value(&page(Page::Battery, &st), "Current").as_deref(), Some("Unavailable"));
+                render("simulated", &st);
+                st = Status { battery: -1, ..Status::default() };
+                assert!(matches!(&page(Page::Battery, &st)[0], Part::Figure { unit, .. } if unit.is_empty()));
+                render("unavailable", &st);
+            }
+        }
+        look::wear(Settings::default());
     }
 
     #[test]

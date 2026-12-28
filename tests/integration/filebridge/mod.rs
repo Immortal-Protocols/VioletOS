@@ -19,6 +19,8 @@ pub mod fileops;
 pub mod data;
 #[path = "../../../runtime/open/mapsync.rs"]
 pub mod mapsync;
+#[path = "../../../runtime/open/small.rs"]
+pub mod small;
 #[path = "../../../runtime/open/twin.rs"]
 pub mod twin;
 #[path = "../../../runtime/open/vfs.rs"]

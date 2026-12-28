@@ -32,7 +32,7 @@ pub struct GaugeReading {
     pub mv: u16,
     pub temp_mc: Option<i32>,
     /// Battery net current in mA (positive = charging into the cell).
-    pub ma: i32,
+    pub ma: Option<i32>,
     /// 1 = CW2217B, 2 = RT9426A, 3 = SM5602.
     pub vendor: u8,
 }
@@ -52,7 +52,9 @@ pub fn sample() -> Option<GaugeReading> {
     let reading = measure();
     let packed = reading.map_or(u32::MAX, |r| (u32::from(r.soc) << 16) | u32::from(r.mv));
     let temp = reading.and_then(|r| r.temp_mc).unwrap_or(i32::MIN) as u32;
-    let ma = reading.map_or(0, |r| r.ma) as u32;
+    // Keep the USB telemetry format. Settings must distinguish a missing
+    // current sensor from a measured zero, so retain the option in the reply.
+    let ma = reading.and_then(|r| r.ma).unwrap_or(0) as u32;
     let vendor = reading.map_or(0, |r| u32::from(r.vendor));
     unsafe { telemetry::battery(TELEMETRY_BASE as *mut u32, [packed, temp, ma, vendor]) };
     reading
@@ -103,7 +105,7 @@ fn read_cw2217() -> Option<GaugeReading> {
     let ma = BUS
         .be_word(0x64, 0x0e)
         .filter(|&raw| !matches!(raw, 0x7fff | 0x8000 | 0x8001))
-        .map_or(0, |raw| (i32::from(raw as i16) * 320) / 1000);
+        .map(|raw| (i32::from(raw as i16) * 320) / 1000);
     Some(GaugeReading { soc, mv, temp_mc, ma, vendor: 1 })
 }
 
@@ -118,7 +120,7 @@ fn read_rt9426a() -> Option<GaugeReading> {
         .word(0x55, 0x06)
         .map(|raw| (i32::from(raw) - 2732) * 100)
         .filter(|&mc| (-20_000..=85_000).contains(&mc));
-    Some(GaugeReading { soc, mv, temp_mc, ma: 0, vendor: 2 })
+    Some(GaugeReading { soc, mv, temp_mc, ma: None, vendor: 2 })
 }
 
 /// Silicon Mitus SM5602 at 0x71 (Motorola `sm5602_fg.c`).
@@ -142,7 +144,7 @@ fn read_sm5602() -> Option<GaugeReading> {
             deg * 1000
         })
         .filter(|&mc| (-20_000..=85_000).contains(&mc));
-    Some(GaugeReading { soc, mv, temp_mc, ma: 0, vendor: 3 })
+    Some(GaugeReading { soc, mv, temp_mc, ma: None, vendor: 3 })
 }
 
 #[cfg(daily_audio)]

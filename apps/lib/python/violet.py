@@ -273,11 +273,17 @@ class Screen:
 
     def pixels(self, x, y, w, h, data):
         """Copy raw pixels (w*h*4 bytes, 0xAARRGGBB little-endian) to x, y."""
-        for row in range(h):
-            yy = y + row
-            if 0 <= yy < H:
-                at = (yy * W + x) * 4
-                self.fb[at:at + w * 4] = data[row * w * 4:(row + 1) * w * 4]
+        x, y, w, h = int(x), int(y), int(w), int(h)
+        c0, c1 = max(0, -x), min(w, W - x)
+        r0, r1 = max(0, -y), min(h, H - y)
+        if c1 <= c0 or r1 <= r0:
+            return
+        fb = self.fb
+        span = (c1 - c0) * 4
+        for row in range(r0, r1):
+            at = ((y + row) * W + x + c0) * 4
+            src = (row * w + c0) * 4
+            fb[at:at + span] = data[src:src + span]
 
     # Text
     def text(self, x, y, s, size=40, color=INK, bold=False, bg=None):
@@ -304,11 +310,11 @@ class Screen:
                 for i, color_index in enumerate(record[n:]):
                     if color_index:
                         at = 1 + 3 * (color_index - 1)
-                        color = rgb(*record[at:at+3])
+                        px_color = rgb(*record[at:at+3])
                         col, row = i % 12, i // 12
                         x0, y0 = col * f.size // 12, row * f.size // 12
                         self.rect(gx + x0, gy + y0, (col+1) * f.size // 12 - x0,
-                                  (row+1) * f.size // 12 - y0, color)
+                                  (row+1) * f.size // 12 - y0, px_color)
                 pen += f.size
                 continue
             g = f.glyphs.get(ch) or unknown
@@ -993,12 +999,12 @@ class _UI:
         """Run a declarative VioletOS Python app with automatic layout, header, and hit-testing."""
         scr = Screen()
         hits = []
-        data = state.data if isinstance(state, Journal) else state
 
         def draw():
             hits.clear()
             scr.fill(bg)
             scr.header(title)
+            data = state.data if isinstance(state, Journal) else state
             root = view_fn(data)
             if root is not None:
                 _render_widget(scr, root, 40, 260, W - 80, bg, hits)

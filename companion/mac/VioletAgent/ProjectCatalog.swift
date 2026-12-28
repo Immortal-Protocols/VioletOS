@@ -109,17 +109,17 @@ final class ProjectCatalog {
 
     /// New private project; attribution survives, but the publisher cannot update this fork.
     @discardableResult
-    func fork(from id: UUID, title: String, sourceFolder: URL) throws -> Project {
+    func fork(from id: UUID, title: String, sourceFolder: URL, reservedID: UUID? = nil) throws -> Project {
         let original = try edit(id: id)
         return try add(title: title, sourceFolder: sourceFolder, language: original.language, existingPackageName: nil,
-                       creation: .fork, parent: id, origin: original.origin, trustedUpdateSource: nil)
+                       creation: .fork, parent: id, origin: original.origin, trustedUpdateSource: nil, reservedID: reservedID)
     }
 
     /// Mod a selected publisher release without first installing or cataloging the original.
     @discardableResult
-    func fork(title: String, sourceFolder: URL, language: Language, origin: Origin) throws -> Project {
+    func fork(title: String, sourceFolder: URL, language: Language, origin: Origin, reservedID: UUID? = nil) throws -> Project {
         try add(title: title, sourceFolder: sourceFolder, language: language, existingPackageName: nil,
-                creation: .fork, parent: nil, origin: origin, trustedUpdateSource: nil)
+                creation: .fork, parent: nil, origin: origin, trustedUpdateSource: nil, reservedID: reservedID)
     }
 
     /// A second editable project; no successful build or installed-device state is copied.
@@ -193,12 +193,13 @@ final class ProjectCatalog {
     }
 
     private func add(title: String, sourceFolder: URL, language: Language, existingPackageName: String?,
-                     creation: Creation, parent: UUID?, origin: Origin?, trustedUpdateSource: TrustedUpdateSource?) throws -> Project {
+                     creation: Creation, parent: UUID?, origin: Origin?, trustedUpdateSource: TrustedUpdateSource?, reservedID: UUID? = nil) throws -> Project {
         let title = try checkedTitle(title)
         try requireSource(sourceFolder)
         let source = try Self.canonical(sourceFolder)
         guard !state.projects.contains(where: { $0.sourceFolder == source }) else { throw Failure.sourceAlreadyUsed }
-        let id = UUID()
+        let id = reservedID ?? UUID()
+        guard !state.projects.contains(where: { $0.id == id }) else { throw Failure.invalidCatalog }
         let package: String
         if creation == .fork, let staged = try stagedModPackage(in: source) {
             guard !state.reservedPackageNames.contains(staged),

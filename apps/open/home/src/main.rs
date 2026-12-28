@@ -17,6 +17,8 @@ mod hold;
 mod key;
 mod land;
 mod mac_offer;
+#[path = "../../notes/src/note_search.rs"]
+mod note_search;
 #[cfg(test)]
 mod phone;
 mod piece;
@@ -374,6 +376,9 @@ fn unblur_if_touched(c: &mut Canvas, r: Rect) {
 /// rows never become the pull's picture.
 fn begin_pull(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fonts) -> pull::Pull {
     unblur(c);
+    if !home.searching {
+        home.notes = search::NoteIndex::load(&s.apps);
+    }
     pull::Pull::begin(home, s, fonts, c)
 }
 
@@ -626,7 +631,7 @@ fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>
             if let Some(w) = violet::top::wish(&home.query, true) {
                 start_wish(w);
                 home.wished = true;
-            } else if let Some(target) = home.first_result(&s.apps).and_then(|id| search::Target::resolve(&s.apps, id)) {
+            } else if let Some(target) = home.first_result(&s.apps).and_then(|id| search::Target::resolve(&s.apps, &home.notes, id)) {
                 if open_found(&target, s, None) {
                     home.layout.used(&target.name);
                     home.layout.opened(&target.name);
@@ -738,7 +743,7 @@ fn wont_open(id: &str, title: &str, answer: &str) {
 }
 /// What was found is opened, a page of Settings where it is one. False: it does not open, and that is said.
 fn open_found(target: &search::Target, s: &ui::State, origin: Option<Rect>) -> bool {
-    let answer = target.open(origin, violet::sys);
+    let answer = target.open(&s.apps, origin, violet::sys);
     if answer.trim() != "ok" {
         let title = s.apps.iter().find(|a| a.name == target.name).map_or_else(|| "Settings".into(), called);
         wont_open(&target.name, &title, &answer);
@@ -1752,6 +1757,8 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                         home.searching = false;
                         home.query.clear();
                         home.field.clear();
+                        home.notes = Default::default();
+                        let _ = std::fs::remove_file(note_search::REQUEST);
                         home.editing = false;
                         // (an application installed in edit mode, or under a finger, arrives now)
                         if std::mem::take(&mut deferred_layout_reload) {
@@ -1937,6 +1944,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                     home.arrange_for(&s.apps, &s);
                 }
                 home.keyboard.cancel_emoji_touch();
+                pending_open = None;
                 // (Home stands at rest in its surface, which the runtime shows round what is opening
                 // now, and again when that goes home or the screen comes on: without the
                 // sheet or the half open search that lay over it, what waits at the foot, or
@@ -3090,7 +3098,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                         break 'up_arm;
                     }
                     if home.searching {
-                        let Some(target) = search::Target::resolve(&s.apps, i) else { break 'up_arm; };
+                        let Some(target) = search::Target::resolve(&s.apps, &home.notes, i) else { break 'up_arm; };
                         violet::haptic("press");
                         close_search(&mut pull, &mut c, &mut home, &s, &fonts);
                         pull_needs_draw = true;

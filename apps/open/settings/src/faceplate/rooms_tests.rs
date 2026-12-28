@@ -68,6 +68,8 @@ pub fn full() -> Status {
         &mut st,
         "available=1 enabled=1 probe=0 default=1 state=online sim=ready reg=home ps=1 rat=lte bars=3 rsrp=-84 rssi=-70 plmn=310-260 carrier=56696f6c6574204d6f62696c65 apn= ip=v6 wds=2 clat=1 mtu=1420 v4=192.0.0.4 wds_err=0 iccid=89012600001234\n",
     );
+    st.readings = crate::battery::Readings::parse(&violet::fields("battery_mv=3910 battery_ma=-382"), &violet::fields("sensor=1 temp_mc=28700"));
+    st.history = went(&[70, 70, 69, 68, 68, 68, 67, 66, 66, 65, 64, 64, 64, 63, 62, 62]);
     st.powers = pages::parse_powers("compass location=allow\nmaps location=allow\nrecorder mic=allow\nagent mic=allow camera=allow net=allow\nstore net=allow\nmusic net=allow\nrounds net=allow location=ask\n", &st.installed);
     st.on_home = pages::parse_home("/apps/music 8 48 170 170\n/apps/calculator 182 48 170 170\n/apps/compass 8 222 170 170\n/apps/arcade 182 222 170 170\n/apps/recorder 8 396 170 170\n/apps/tide 1 1 1 1\n/apps/rounds 1 1 1 1\n", "");
     st.models = pages::parse_models(r#"{"groups":[{"label":"On your Mac","rows":[{"id":"local","name":"Violet","can":true}]},{"label":"ChatGPT","rows":[{"id":"sol","name":"GPT-6.2 Sol","on":true,"can":true},{"id":"terra","name":"GPT-6.1 Terra","can":true}]},{"label":"Thinking","rows":[{"id":"sol/low","name":"Low","can":true},{"id":"sol/medium","name":"Medium","on":true,"can":true},{"id":"sol/high","name":"High","can":true}]},{"label":"Bro","rows":[{"id":"bro","name":"Bro","line":"Not paired","can":false}]}]}"#);
@@ -76,6 +78,13 @@ pub fn full() -> Status {
 /// A phone on which there is nothing, and that says nothing.
 pub fn bare() -> Status {
     Status { battery: -1, volume: -1, brightness: 100, relay: "unavailable".into(), relay_at: "relay.chariots.sh".into(), powers: Some(Vec::new()), ..Status::default() }
+}
+
+/// A reading of the charge a minute; -1: it could not be read then.
+fn went(levels: &[i32]) -> crate::battery::History {
+    let (mut history, now) = (crate::battery::History::default(), Instant::now());
+    levels.iter().enumerate().for_each(|(n, level)| history.record(now + Duration::from_secs(60 * n as u64), *level));
+    history
 }
 
 fn still_frame(rooms: &Rooms, st: &Status) -> Canvas {
@@ -120,7 +129,7 @@ fn at(name: &str, st: &Status) -> Rooms {
     rooms
 }
 /// All of them.
-const EVERY: [&str; 21] = ["root", "mobile", "display", "night", "home", "sound", "agent", "mac", "model", "apps", "app rounds", "app maps", "may location", "shield", "battery", "storage", "sizes", "about", "time", "developers", "no-bluetooth"];
+const EVERY: [&str; 22] = ["root", "mobile", "display", "night", "home", "sound", "agent", "mac", "model", "apps", "app rounds", "app maps", "may location", "shield", "battery", "battery-details", "storage", "sizes", "about", "time", "developers", "no-bluetooth"];
 
 /// Every page, light and dark, with everything there is and with nothing: drawn without a word that runs into another or out of its box
 /// (which is looked at in the pictures it writes).
@@ -290,6 +299,60 @@ fn answer(rooms: &mut Rooms, st: &Status, yes: bool) -> Option<Action> {
     }
     let _ = press(rooms, st, if yes { 264.0 } else { 96.0 }, 752.0);
     rest(rooms, st)
+}
+
+/// (#421 of the main project: "Show battery diagnostics and charge history in Settings".) Home's search and every link lead to the battery's page; behind Details stand what is measured now and how the charge went in the last half hour, with
+/// everything their page says, light and dark: also while it charges, with the first reading alone, across what was missed, in the emulator, and where nothing can be read.
+#[test]
+fn what_of_the_battery_is_measured_stands_behind_details() {
+    use crate::battery::Readings;
+    let _held = look::hold_worn();
+    let read = |status: &str, power: &str| Readings::parse(&violet::fields(status), &violet::fields(power));
+    for dark in [false, true] {
+        calm(dark);
+        let mut st = full();
+        let mut rooms = at("battery", &st);
+        assert_eq!(rooms.page(), Page::Battery);
+        shot(&still_frame(&rooms, &st), &format!("battery-{dark}"));
+        assert_eq!(tap(&mut rooms, &st, |a| *a == Act::Open(Page::Measured)), Some(Action::App), "it is read anew as one comes there");
+        rest(&mut rooms, &st);
+        assert_eq!(rooms.page(), Page::Measured);
+        let facts = |st: &Status| places::page(Page::Measured, st, &Default::default()).into_iter().find_map(|p| if let Piece::Facts(all) = p { Some(all) } else { None }).unwrap();
+        let of = |all: &[(&str, &str)]| all.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        assert_eq!(facts(&st), of(&[("Voltage", "3.910 V"), ("Current out", "382 mA"), ("Temperature", "28.7 °C")]));
+        let ink = |cv: &Canvas, y: std::ops::Range<f32>| {
+            let ground = cv.get(40, fp::px(y.start)) & 255;
+            (fp::px(y.start)..fp::px(y.end)).flat_map(|y| (60..660).map(move |x| (x, y))).filter(|(x, y)| (cv.get(*x, *y) & 255).abs_diff(ground) > 120).count()
+        };
+        let mut sees = |st: &Status, name: &str, line: bool| {
+            let sheet = rooms.sheet(st);
+            assert!(sheet.max() == 0.0, "{name}: all of it is seen at once");
+            let cv = still_frame(&rooms, st);
+            if let Some(q) = sheet.put.iter().find(|q| matches!(q.piece, Piece::Course(_))) {
+                assert!(ink(&cv, q.y + 58.0..q.y + 126.0) > if line { 1200 } else { 60 }, "{name}, dark {dark}: the line is seen");
+            } else {
+                assert!(!line, "{name}");
+            }
+            shot(&cv, &format!("battery-details-{name}-{dark}"));
+        };
+        sees(&st, "out", true);
+        st.charge = "charging".into();
+        st.readings = read("battery_mv=4241 battery_ma=1080", "source=usb sensor=1 temp_mc=32200");
+        st.history = went(&[85, 86, 86, 88, 89, 89, 90, 91, 92, 93, 93, 94]);
+        assert_eq!(facts(&st)[1..], of(&[("Current in", "1080 mA"), ("Temperature", "32.2 °C"), ("Charged from", "USB")]));
+        sees(&st, "in", true);
+        st.history = went(&[70, 70, 69, -1, 66, -1, 61, 60, 60]);
+        sees(&st, "missed", true);
+        st.history = went(&[62]);
+        sees(&st, "first", false);
+        st.readings = read("emulator=1", "sensor=0 temp_mc=0");
+        assert!(facts(&st).iter().all(|f| f.1 == "Unavailable") && facts(&st).len() == 3);
+        sees(&st, "emulator", false);
+        st.history = went(&[62, 62, -1]);
+        st.readings = Readings::default();
+        sees(&st, "none", false);
+    }
+    look::wear(look::Settings::default());
 }
 
 /// A row answers the finger at once and does what it does when that is lifted; not when it went off it, but when it came back. The row

@@ -241,6 +241,8 @@ pub enum Piece<A> {
     Scene { picture: Picture, name: String, line: String },
     /// The way of the night light through the day, from noon to noon (night.rs).
     Sky(crate::pages::Night),
+    /// The charge through the last half hour (battery/course.rs).
+    Course(crate::battery::Course),
     /// There is nothing: two lines, under the ring where a page has nothing else.
     Nothing { ring: bool, name: String, line: String },
 }
@@ -436,12 +438,13 @@ impl<A> Piece<A> {
             Piece::Pad { acts, .. } => tile_at(acts.len().max(1) - 1, 3, DIGIT)[1] + DIGIT,
             Piece::Scene { line, .. } => signs::LARGE + SCENE_GAP + 24.0 + 20.0 * line.lines().count() as f32,
             Piece::Sky(_) => crate::night::H,
+            Piece::Course(_) => crate::battery::COURSE_H,
             Piece::Nothing { ring, .. } => TWO_LINES + if *ring { RING + 16.0 } else { 0.0 },
         }
     }
     /// One box as wide as the page's, with their corners: what is over its outline is not the page's.
     pub fn boxed(&self) -> bool {
-        matches!(self, Piece::Row(_) | Piece::Slider(_) | Piece::Choice { .. } | Piece::Field { .. } | Piece::Code { .. } | Piece::Level { .. } | Piece::Facts(_) | Piece::Sky(_))
+        matches!(self, Piece::Row(_) | Piece::Slider(_) | Piece::Choice { .. } | Piece::Field { .. } | Piece::Code { .. } | Piece::Level { .. } | Piece::Facts(_) | Piece::Sky(_) | Piece::Course(_))
     }
     /// Its parts a finger can find, while it is `h` high.
     pub fn spots(&self, h: f32) -> Vec<Spot<'_, A>> {
@@ -735,6 +738,7 @@ impl Pen<'_> {
                     p::mid(cv, f, s::body(), &fit(f, s::body(), line, 304.0), 180.0, top + 24.0 + 20.0 * n as f32, t.quiet);
                 }
             }
+            Piece::Course(course) => course.draw(cv, f, y),
             Piece::Sky(night) => {
                 if let Some(sky) = self.sky {
                     // (filled with the light the slider over it is at)

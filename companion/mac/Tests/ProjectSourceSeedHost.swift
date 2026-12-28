@@ -14,7 +14,64 @@ import Foundation
         let git = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/usr/bin/git")
         for language in AppLanguagePolicy.Language.allCases { try exercise(language, git: git) }
         try largeProject(git: git)
+        try pendingImports(git: git)
         print("ProjectSourceSeedHost: all tests passed")
+    }
+
+    static func pendingImports(git: URL) throws {
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("pending-import-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let workspace = root.appendingPathComponent("builds"), scratch = root.appendingPathComponent("scratch")
+        try fm.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let history = BuildCardHistory(support: root, workspace: workspace, gitExecutable: git)
+        let digest = String(repeating: "c", count: 64)
+        func stage(_ package: String, scratch: URL) throws -> URL {
+            let folder = scratch.appendingPathComponent("projects/" + package)
+            let leaf = folder.appendingPathComponent("apps/" + package)
+            try fm.createDirectory(at: leaf.appendingPathComponent("nested"), withIntermediateDirectories: true)
+            try Data("original code".utf8).write(to: leaf.appendingPathComponent("nested/entry.rs"))
+            let marker = ["package": package, "originalPackage": "example", "privateDerivative": "true",
+                          "title": "Example Mod", "originalArtifactSHA256": digest]
+            try JSONEncoder().encode(marker).write(to: leaf.appendingPathComponent(".violet-mod.json"))
+            try history.prepareMod(workspace: folder, leaf: leaf, package: package, original: "example", title: "Example Mod",
+                origin: .init(attribution: "Owner", repository: "owner/example", release: "v1", sourceRevision: "revision"),
+                parentWorkspace: nil, requiresPreparation: true)
+            return folder
+        }
+        let package = "mod123456789", folder = try stage(package, scratch: scratch)
+        let pending = try history.pendingMod(identity: package, chatScratch: scratch)!
+        try check(pending.payload["pendingRegistration"] as? Bool == true, "unknown source is exposed without a language guess")
+        try refused { _ = try history.beginToolBuild(workspace: folder, package: package) }
+        try check(try history.pendingMod(identity: pending.id.uuidString, chatScratch: scratch)?.id == pending.id, "failed preparation preserves pending identity")
+        try refused { _ = try history.pendingMod(identity: pending.id.uuidString, chatScratch: root.appendingPathComponent("other")) }
+        let staleScratch = root.appendingPathComponent("old-chat")
+        let stale = try stage("mod987654321", scratch: staleScratch)
+        try fm.removeItem(at: stale)
+        try check(try history.pendingMod(identity: pending.id.uuidString, chatScratch: scratch)?.id == pending.id, "unrelated stale pending source does not block lookup")
+        try check(try history.pendingModCandidates(original: "example", sourceDigest: digest, chatScratch: scratch).map(\.id) == [pending.id], "only the originating chat can reuse pending source")
+        let source = BuildCardSource(language: .rust, package: package)
+        try source.write("fn main() {}", title: "Example Mod", caps: [], in: folder)
+        let cargo = folder.appendingPathComponent(source.directory + "/Cargo.toml")
+        let correct = try Data(contentsOf: cargo)
+        try Data(String(decoding: correct, as: UTF8.self).replacingOccurrences(of: package, with: "example").utf8).write(to: cargo)
+        try refused { _ = try history.beginToolBuild(workspace: folder, package: package) }
+        try correct.write(to: cargo)
+        let build = try history.beginToolBuild(workspace: folder, package: package)!
+        try check(build.projectID == pending.id, "first build keeps reserved project identity")
+        history.cancelToolBuild(build)
+        try check(try history.pendingMod(identity: package, chatScratch: scratch) == nil, "registered source leaves pending lookup")
+        let retry = try history.beginToolBuild(workspace: folder, package: package)!
+        try check(retry.projectID == pending.id, "compile retry keeps original project")
+        history.cancelToolBuild(retry)
+        let pythonPackage = "modabcdef123", pythonFolder = try stage(pythonPackage, scratch: scratch)
+        let python = BuildCardSource(language: .python, package: pythonPackage)
+        try python.write("print('hello')", title: "Example Mod", caps: [], in: pythonFolder)
+        let pythonBuild = try history.beginToolBuild(workspace: pythonFolder, package: pythonPackage)!
+        try check(pythonBuild.inputs.language == .python, "first build can discover a language in another supported leaf")
+        history.cancelToolBuild(pythonBuild)
+        let forged = scratch.appendingPathComponent("projects/mod111111111")
+        try fm.createDirectory(at: forged, withIntermediateDirectories: true)
+        try refused { _ = try history.beginToolBuild(workspace: forged, package: "mod111111111") }
     }
 
     static func largeProject(git: URL) throws {

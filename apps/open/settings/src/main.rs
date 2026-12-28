@@ -5,6 +5,7 @@
 //! is a page of the menu (faceplate.rs; in Studio its pages are
 //! faceplate/places.rs, made of sheet.rs and studio.rs, under the finger
 //! leaf.rs). What stands where, and why: docs/design/os-store/settings.md.
+mod battery;
 mod before;
 mod bluetooth;
 mod carry;
@@ -104,12 +105,14 @@ fn built_in() -> Vec<pages::Installed> {
     all
 }
 
-fn status() -> Status {
+fn status(mut history: battery::History) -> Status {
     let sh = violet::fields(&violet::sys("shield"));
     let bt = violet::fields(&violet::sys("bluetooth"));
     let st = violet::fields(&violet::sys("status"));
     let pw = violet::fields(&violet::sys("power"));
-    let percent = |v: Option<&String>| v.and_then(|v| v.parse().ok()).filter(|b| (0..=100).contains(b));
+    let battery = battery::level(&st, &pw);
+    let visible = st.get("focused").is_some_and(|s| s == "1") && !pw.get("screen").is_some_and(|s| s == "0");
+    history.record(Instant::now(), if visible { battery } else { -1 });
     // what the shield does is asked only while it is on: the page shows it then alone
     let on = sh.get("on").is_some_and(|v| v == "1");
     let screen = violet::fields(&violet::sys("screen-access status"));
@@ -134,7 +137,9 @@ fn status() -> Status {
         relay_failure: 0,
         relay_on: false,
         code: String::new(),
-        battery: percent(st.get("battery")).or_else(|| percent(pw.get("battery"))).unwrap_or(-1),
+        battery,
+        readings: battery::Readings::parse(&st, &pw),
+        history,
         charge: pw.get("charge").cloned().unwrap_or_default(),
         volume: st.get("volume").and_then(|v| v.parse().ok()).unwrap_or(-1),
         brightness: violet::sys("brightness").trim().parse::<u8>().ok().filter(|&b| b <= 100).unwrap_or(100),
@@ -277,7 +282,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        self.status = status();
+        self.status = status(std::mem::take(&mut self.status.history));
         if self.status.screen_save_failed {
             self.menu.tell("Screen access stayed off", "The permission could not be saved");
         }
@@ -1062,8 +1067,7 @@ fn touch_event(app: &mut App, p: &mut Pages, fonts: &Fonts, (kind, ex, ey): (u16
     }
     if let Some(held) = if kind == TOUCH_UP { p.swipe.up(lx, ly, t_us, now) } else { None } {
         // a page caught on its way and let go where it was caught was tapped, not drawn: it goes
-        // on arriving, and the tap is the page's, where the finger is on it (CI's QEMU taps the
-        // back key while Wi-Fi still slides in; on the phone a key is tapped as the page comes)
+        // on arriving, and the tap is the page's, where the finger is on it
         if held.tapped {
             p.slide = Some(arrive(held.at, 0.0, now));
             let x = ex - held.at.round() as i32;
@@ -1132,8 +1136,13 @@ fn turn(app: &mut App, p: &mut Pages, fonts: &Fonts, c: &mut Canvas, dirty: bool
         _ => {}
     }
     p.section = app.section;
+    let comes = p.slide.as_ref().is_some_and(Slide::comes);
     let there = p.picture(c, now);
     if there == Some(true) {
+        // (what a network was asked for can be there before its page is: the emulator's test waits for both)
+        if comes && app.section == Section::Wifi {
+            println!("settings: Wi-Fi shown");
+        }
         app.came();
     }
     there
@@ -1167,7 +1176,7 @@ fn main() {
     let mut app = App {
         menu: faceplate::Menu::new(),
         section: Section::Menu,
-        status: status(),
+        status: status(Default::default()),
         wifi: wifi::App::new(),
         bt: bluetooth::App::new(),
         updates: updates::App::new(),
@@ -1316,6 +1325,7 @@ fn main() {
         while let Some(e) = next {
             if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
                 behind = true;
+                app.status.history.set_behind(behind);
                 // (a page the finger had as it went is in its place)
                 dirty |= pages.let_go();
                 app.menu.cancel_emoji_touch();
@@ -1329,6 +1339,7 @@ fn main() {
                 (dirty, others) = (true, true);
             } else if e.focus_gained() {
                 behind = false;
+                app.status.history.set_behind(behind);
                 pages.ready = false;
                 violet::frame::refresh_appearance(&e);
                 let screen_asked = std::mem::take(&mut app.screen_access_asked);
@@ -1834,6 +1845,25 @@ mod swipe_back {
     }
 
     #[test]
+    fn battery_swipes_back_to_settings_in_both_forms() {
+        use violet::faceplate::look;
+        let _held = look::hold_worn();
+        for form in ["faceplate", "studio"] {
+            look::wear(look::settings_from(&[("form", form)]));
+            let fonts = Fonts::faceplate();
+            let mut app = app();
+            app.menu.open("battery");
+            assert!(app.can_go_back());
+            let mut lp = Lp::new(&app);
+            let got = the_phones_swipe(&mut app, &mut lp, &fonts, 24);
+            assert!(got[2..].iter().all(|t| *t == Touched::Held), "{got:?}");
+            assert_eq!(lp.touch(&mut app, &fonts, TOUCH_UP, 300, 800, 320), Touched::LetGo);
+            assert!(!app.menu.deep());
+        }
+        look::wear(look::Settings::default());
+    }
+
+    #[test]
     fn a_page_of_the_menu_is_drawn_back_the_same_way() {
         let _look = violet::faceplate::look::hold_worn();
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
@@ -1895,7 +1925,7 @@ mod swipe_back {
         }
     }
 
-    /// CI's QEMU test taps Wi-Fi's back key while the page still slides in: the finger lands on
+    /// A tap on Wi-Fi's back key while the page still slides in: the finger lands on
     /// the page's strip, is not moved, and the tap is the page's: back to the menu, and the page
     /// that was arriving turns back.
     #[test]
