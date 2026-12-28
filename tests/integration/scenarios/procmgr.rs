@@ -2014,3 +2014,21 @@ fn home_launch_perf_composes_with_31_app_catalog_and_surface_pool() {
     memory::surface_trim();
     assert_eq!(phone.borrow().server.pool.available(), free, "zero leaked pages after combined pool + static demand-paging");
 }
+
+#[test]
+fn cached_file_reads_stop_at_logical_eof() {
+    let _phone = manager(PAGES);
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let len = page + 37;
+    let bytes: &'static [u8] = Box::leak(vec![0xa5; len as usize].into_boxed_slice());
+    let object = memory::FileObj::new("/apps/counter/program\0short".into(), len, memory::Source::Bytes(bytes)).unwrap();
+    let mut padded = bytes.to_vec();
+    padded.resize((2 * page) as usize, 0);
+    object.fill(0, &padded[..page as usize]).unwrap();
+    object.fill(1, &padded[page as usize..]).unwrap();
+    assert_eq!(object.read_cached(page - 4, page as usize), Some(vec![0xa5; 41]), "read exposed page padding as executable bytes");
+    assert_eq!(object.read_cached(len, 1), Some(vec![]));
+    assert_eq!(object.read_cached(len + 1, 1), Some(vec![]));
+    assert_eq!(object.read_cached(u64::MAX, 1), Some(vec![]));
+    assert_eq!(object.read_cached(0, 0), Some(vec![]));
+}

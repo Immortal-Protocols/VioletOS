@@ -792,6 +792,8 @@ pub struct FileObj {
     pub id: u32,
     /// The process manager's page size.
     pub page: u64,
+    /// Logical file bytes; the last cached page includes zero padding.
+    bytes: u64,
     /// The file's length in pages.
     pub pages: u64,
     /// Which file it holds (syscall.rs `file_object`): later mappings of
@@ -812,13 +814,13 @@ impl FileObj {
         status(&r)?;
         let page = words(&r)[0].max(1);
         let filled = core::cell::RefCell::new(alloc::vec![0; pages.div_ceil(64) as usize]);
-        Ok(FileObj { id: r.value, page, pages, key, source, filled, count: core::cell::Cell::new(0), failed: Default::default() })
+        Ok(FileObj { id: r.value, page, pages, bytes: len, key, source, filled, count: core::cell::Cell::new(0), failed: Default::default() })
     }
     /// `len` bytes at `off` from the page cache (FILE_READ), if every page
     /// they lie in is filled already: a read(2) of the file costs no Storage
     /// read then. None: some page is not, or the process manager refused.
     pub fn read_cached(&self, off: u64, len: usize) -> Option<Vec<u8>> {
-        let end = off.checked_add(len as u64)?.min(self.pages * self.page);
+        let end = off.saturating_add(len as u64).min(self.bytes);
         if off >= end {
             return Some(Vec::new());
         }
