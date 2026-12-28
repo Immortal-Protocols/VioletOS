@@ -1,8 +1,9 @@
-//! All of them move (773 of the canvas): Home while its tiles can be moved, thrown away and opened to everybody. The owner, 27 December: "hold long and then all widgets wiggling, plus maybe at the bottom then a trash and an
-//! open source that you can drag it in".
+//! Home while its tiles can be moved, thrown away and opened to everybody (773 of the canvas). The owner, 27 December: "hold long and then all widgets wiggling, plus maybe at the bottom then a trash and an open source that you can
+//! drag it in"; and on the 28th, when they saw every tile turn to and fro: "what is this wiggling, that's super weird, that's not the wiggle I meant, also I think without the wiggle it's just better". So nothing moves here but what a
+//! finger moves and what makes room for it. That they can be moved is seen by the foot, and by Done. While nobody touches Home it is not drawn at all (`rests`).
 //!
-//! It begins with the tile that is held (hold.rs): that lifts under the finger and is in the hand (`lifts`). Let go without having gone anywhere it lies down again, and the others go on moving. Every tile turns a little to and fro,
-//! each in its own time (tremble.rs), and is picked up by a finger that goes on from it, which it then follows exactly. A tap on its name gives it another one; Done at the phone's top edge, or a touch where nothing is, ends it.
+//! It begins with the tile that is held (hold.rs): that lifts under the finger and is in the hand (`lifts`). Let go without having gone anywhere it lies down again, and all of them can still be moved. Every
+//! tile is picked up by a finger that goes on from it, which it then follows exactly. A tap on its name gives it another one; Done at the phone's top edge, or a touch where nothing is, ends it.
 //!
 //! **The others make room** once the finger rests over a new place (`RESTS`), and not for one that only passes. They go one after the other from the gap on, and as few as can be change their column (`moved`). One that goes
 //! to another row goes under those that stay in theirs: so never more than two lie over each other, the carried one not counted. While they still go nothing else is asked of them.
@@ -11,7 +12,7 @@
 //! trash it goes in, and can be had back for a while (app_remove.rs): touched, or pulled out again. Let go over Open source it leads to its page in the App Store, and goes back into its place. What a finger is on already as it takes a
 //! tile low on the glass is not meant until it has gone from there (`WAY`): one that is held and let go stays.
 //!
-//! After all of this the trash is still there for as long as it has something. That comes out of it in the same way (`calm`): nothing turns then, and it is over once everything stands.
+//! After all of this the trash is still there for as long as it has something. That comes out of it in the same way (`calm`), and it is over once everything stands.
 //!
 //! What it costs: every tile is one picture (piece.rs), drawn once; a frame is those laid where they are now, and the foot. Nothing of Home is drawn anew while it goes on, and at the end the last frame is Home at rest, to
 //! the pixel.
@@ -27,28 +28,27 @@ use crate::trail::Trail;
 use crate::ui::{App, State};
 use violet::faceplate::{
     self as fp,
-    branch::smooth,
     spring::{self, Motion},
     tokens::{gesture, Spring},
     SCALE,
 };
 use violet::{Canvas, Rect, H, W};
 
-/// Others make room; one that was let go comes down; into the trash and out of it; larger in the hand; how much it turns.
+/// Others make room; one that was let go comes down; into the trash and out of it; larger in the hand; how fast Home goes on under it.
 const GIVES: Spring = spring::spring(0.34, 1.0);
 const LANDS: Spring = spring::spring(0.38, 1.0);
 const INTO: Spring = spring::spring(0.36, 1.0);
 const BACK: Spring = spring::spring(0.44, 1.0);
 const LIFTS: Spring = spring::spring(0.20, 1.0);
-const SWAYS: Spring = spring::spring(0.30, 1.0);
+const RUNS: Spring = spring::spring(0.30, 1.0);
 /// As large in the hand, and as small in the trash.
 const LIFT: f32 = 1.04;
 const SMALL: f32 = 0.16;
 /// A finger rests once it has stayed within so much (points) for so long; then they give way.
 const STAYS: f32 = 10.0;
 const RESTS: Duration = Duration::from_millis(120);
-/// So much later than the one before it each of them sets off (seconds); the last of them so much later than the first at the most.
-const EACH: f32 = 0.025;
+/// So much later than the one before it each of them sets off (seconds), so that the one before has begun to leave the place it goes to: all of them set off softly. The last of them so much later than the first at the most.
+const EACH: f32 = 0.05;
 const LAST: f32 = 0.2;
 /// The gap one leaves by going into the trash closes a moment later; and then the trash has it.
 const CLOSES: Duration = Duration::from_millis(90);
@@ -88,12 +88,9 @@ struct Tile {
     look: Option<Look>,
     /// Something of it is another than its picture shows.
     old: bool,
-    /// Its number among those that turn, which it keeps.
-    no: usize,
-    /// Its left upper corner on Home's page (device px), its size, and how much of all it can turn it does.
+    /// Its left upper corner on Home's page (device px), and its size.
     at: [Motion; 2],
     size: Motion,
-    turns: Motion,
     /// Its own tone (0), the one it has in the hand (1), or the one it has under others (-1).
     tone: Motion,
     goal: [f32; 2],
@@ -106,7 +103,7 @@ struct Tile {
 }
 impl Tile {
     fn moves(&self) -> bool {
-        self.waits.is_some() || self.at.iter().chain([&self.size, &self.turns, &self.tone]).any(|m| m.moving())
+        self.waits.is_some() || self.at.iter().chain([&self.size, &self.tone]).any(|m| m.moving())
     }
     /// How far it is from its place (device px).
     fn far(&self) -> f32 {
@@ -187,10 +184,10 @@ pub struct Board {
     pub done_here: bool,
     hand: Option<Hand>,
     down: Option<Down>,
-    /// How much all of them turn, and the time they have done it for (seconds).
-    sways: Motion,
-    clock: f64,
     seen: Option<Instant>,
+    /// Something of it may be another than on the glass; and how the foot is there.
+    owes: bool,
+    laid: u64,
     /// It is over once everything stands.
     ends: bool,
     /// How fast Home goes on under the hand (points a second), since when that is wanted, and exactly how far it has.
@@ -245,25 +242,21 @@ fn moved(columns: &[usize], i: usize, to: Option<usize>) -> Vec<usize> {
 impl Board {
     // ---- its beginning and its end
 
-    /// It begins: every tile stands in its place. `calm`: nothing turns, and it is over once everything stands. (Those pictures that are not made yet are made now: main.rs has them made while a finger rests.)
-    pub fn begins(&mut self, home: &Home, s: &State, calm: bool, now: Instant) {
+    /// It begins: every tile stands in its place. `calm`: it is over once everything stands. (Those pictures that are not made yet are made now: main.rs has them made while a finger rests.)
+    pub fn begins(&mut self, home: &Home, s: &State, calm: bool) {
         self.tiles.retain(|t| s.apps.iter().any(|a| a.name == t.name));
         for (i, app) in s.apps.iter().enumerate() {
             let Some(at) = spot(home, i) else { continue };
             let k = self.tile(&app.name).unwrap_or_else(|| self.comes_new(&app.name));
             let t = &mut self.tiles[k];
-            (t.at, t.goal, t.size, t.turns, t.tone) = (at.map(Motion::at), at, Motion::at(1.0), Motion::at(1.0), Motion::at(0.0));
+            (t.at, t.goal, t.size, t.tone) = (at.map(Motion::at), at, Motion::at(1.0), Motion::at(0.0));
             (t.waits, t.over, t.goes) = (None, Over::Rest, false);
         }
         (self.hand, self.down, self.rolls, self.ends, self.seen) = (None, None, None, calm, None);
         (self.closes, self.has_it) = (None, None);
-        self.sways = Motion::at(0.0);
         self.runs = Motion::at(0.0);
         self.page = None;
-        if !calm && !still() {
-            self.clock = 0.0;
-            self.sways.aim_at(1.0, now);
-        }
+        self.owes = true;
         while self.prepare(home, s, true) {}
     }
     /// It ends once everything stands.
@@ -279,7 +272,7 @@ impl Board {
         } else {
             home.bins.falls(now);
         }
-        aims(&mut self.sways, 0.0, now);
+        self.owes = true;
     }
     /// What waits at the foot comes up, or is another now: the trash, and while the tiles can be moved what is beside it.
     pub fn foot(&self, home: &mut Home, s: &State, now: Instant) {
@@ -301,7 +294,23 @@ impl Board {
         self.carries(home, now);
     }
     pub fn over(&self) -> bool {
-        self.ends && self.hand.is_none() && self.down.is_none() && self.closes.is_none() && self.has_it.is_none() && !self.sways.moving() && !self.tiles.iter().any(Tile::moves)
+        self.ends && self.hand.is_none() && self.down.is_none() && self.closes.is_none() && self.has_it.is_none() && !self.tiles.iter().any(Tile::moves)
+    }
+    /// Nothing of it goes on, nobody touches it, and what is on the glass is what it is: no picture is to be drawn. (It was drawn sixty times a second for as long as the tiles could be moved, as long as they turned.)
+    pub fn rests(&self, home: &Home) -> bool {
+        !self.owes
+            && self.hand.is_none()
+            && self.down.is_none()
+            && self.rolls.is_none()
+            && self.closes.is_none()
+            && self.has_it.is_none()
+            && !home.bins.moving()
+            && home.bins.stamp() == self.laid
+            && !self.tiles.iter().any(Tile::moves)
+    }
+    /// What is on the glass is not its any more (something else stood over it).
+    pub fn again(&mut self) {
+        self.owes = true;
     }
     /// It is over as soon as everything stands: nobody edits Home (any more).
     pub fn ending(&self) -> bool {
@@ -368,6 +377,7 @@ impl Board {
     /// What stands on Home's page beside its tiles is another.
     pub fn page_changed(&mut self) {
         self.page = None;
+        self.owes = true;
     }
 
     // ---- the tiles
@@ -376,9 +386,7 @@ impl Board {
         self.tiles.iter().position(|t| t.name == name)
     }
     fn comes_new(&mut self, name: &str) -> usize {
-        // (the numbers of those that went are free again)
-        let no = (0..).find(|n| self.tiles.iter().all(|t| t.no != *n)).unwrap_or(0);
-        self.tiles.push(Tile { name: name.into(), look: None, old: false, no, at: [Motion::at(0.0); 2], size: Motion::at(1.0), turns: Motion::at(1.0), tone: Motion::at(0.0), goal: [0.0; 2], waits: None, how: &GIVES, over: Over::Rest, goes: false });
+        self.tiles.push(Tile { name: name.into(), look: None, old: false, at: [Motion::at(0.0); 2], size: Motion::at(1.0), tone: Motion::at(0.0), goal: [0.0; 2], waits: None, how: &GIVES, over: Over::Rest, goes: false });
         self.tiles.len() - 1
     }
     /// Every tile that has another place now goes there, one after the other from the gap at `gap` on.
@@ -420,14 +428,13 @@ impl Board {
             let t = &mut self.tiles[k];
             (t.at, t.goal, t.over) = (at.map(Motion::at), at, Over::Held);
             // (it grows out of its place)
-            (t.size, t.turns) = (Motion::at(if still() { 1.0 } else { 0.7 }), Motion::at(0.0));
+            t.size = Motion::at(if still() { 1.0 } else { 0.7 });
             t.size.aim_at(1.0, now);
-            aims(&mut t.turns, 1.0, now);
         }
         if let Some(h) = self.hand.as_mut().filter(|_| others) {
             h.was = s.apps.clone();
         }
-        self.page = None;
+        self.page_changed();
         self.flows(home, s, 0, now);
     }
     /// They stand in the order `apps`.
@@ -451,7 +458,6 @@ impl Board {
         (t.waits, t.over, t.how) = (None, Over::Held, &LANDS);
         let grab = (from.0 - t.at[0].value.round() as i32, from.1 - (t.at[1].value.round() as i32 - scroll));
         aims(&mut t.size, LIFT, now);
-        aims(&mut t.turns, 0.0, now);
         aims(&mut t.tone, 1.0, now);
         let name = t.name.clone();
         self.holds(name, grab, finger, home, s, now);
@@ -544,7 +550,6 @@ impl Board {
         t.aim(&LANDS, now);
         aims(&mut t.size, 1.0, now);
         aims(&mut t.tone, 0.0, now);
-        aims(&mut t.turns, 1.0, now);
     }
 
     // ---- the trash
@@ -564,7 +569,6 @@ impl Board {
             (t.over, t.goes) = (Over::Held, true);
             t.aim(&INTO, now);
             aims(&mut t.size, SMALL, now);
-            aims(&mut t.turns, 0.0, now);
         }
         self.closes = Some((now + if still() { Duration::ZERO } else { CLOSES }, gap));
         self.has_it = Some(now + if still() { Duration::ZERO } else { HAS_IT });
@@ -582,7 +586,7 @@ impl Board {
         let t = &mut self.tiles[k];
         if !t.goes {
             let at = [mouth[0] * SCALE - w as f32 / 2.0, mouth[1] * SCALE + px(home.scroll) as f32 - h as f32 / 2.0];
-            (t.at, t.size, t.turns, t.tone) = (at.map(Motion::at), Motion::at(SMALL), Motion::at(0.0), Motion::at(1.0));
+            (t.at, t.size, t.tone) = (at.map(Motion::at), Motion::at(SMALL), Motion::at(1.0));
         }
         (t.goal, t.goes, t.over) = (to, false, Over::Held);
         (self.closes, self.has_it) = (None, None);
@@ -602,7 +606,6 @@ impl Board {
                 t.aim(&BACK, now);
                 aims(&mut t.size, 1.0, now);
                 aims(&mut t.tone, 0.0, now);
-                aims(&mut t.turns, 1.0, now);
             }
         }
         self.flows(home, s, s.apps.len(), now);
@@ -619,7 +622,7 @@ impl Board {
         }
         let (scroll, size) = (px(home.scroll) as f32, self.shape.as_ref().map_or((0, 0), |s| s.size()));
         let on = |t: &&Tile| {
-            let [x0, y0, x1, y1] = Pose { x: t.at[0].value, y: t.at[1].value - scroll, turn: 0.0, size: t.size.value }.bounds(size);
+            let [x0, y0, x1, y1] = Pose { x: t.at[0].value, y: t.at[1].value - scroll, size: t.size.value }.bounds(size);
             !t.goes && (x0..x1).contains(&(x as f32)) && (y0..y1).contains(&(y as f32))
         };
         self.tiles.iter().filter(on).max_by_key(|t| t.over).map_or(On::Nothing, |t| On::Tile(t.name.clone()))
@@ -637,6 +640,7 @@ impl Board {
     /// A finger on the glass. `t_us`: the touch's own time.
     pub fn touch(&mut self, kind: u16, at: (i32, i32), t_us: u64, home: &mut Home, s: &mut State, now: Instant) -> Option<Out> {
         use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+        self.owes = true;
         match kind {
             TOUCH_DOWN => {
                 self.lets_go(home, s, (0.0, 0.0), now);
@@ -804,7 +808,7 @@ impl Board {
         self.edge = if deep == 0.0 { None } else { self.edge.or(Some(now)) };
         let wants = if self.edge.is_some_and(|since| now.saturating_duration_since(since) >= BEFORE_IT_RUNS) { deep * FASTEST } else { 0.0 };
         self.runs.aim_at(wants, now);
-        self.runs.advance(now, &SWAYS, 0.5);
+        self.runs.advance(now, &RUNS, 0.5);
         if self.runs.value == 0.0 {
             self.exact = home.scroll;
             return;
@@ -829,7 +833,6 @@ impl Board {
     /// One picture further.
     pub fn step(&mut self, home: &mut Home, s: &mut State, now: Instant) {
         let dt = self.seen.replace(now).map_or(0.0, |was| now.saturating_duration_since(was).as_secs_f32().min(0.05));
-        self.clock += f64::from(dt);
         if let Some(h) = self.hand.as_mut().filter(|h| h.behind.iter().any(|m| m.moving())) {
             h.behind.iter_mut().for_each(|m| m.advance(now, &LIFTS, 0.1));
             let at = h.at;
@@ -856,7 +859,6 @@ impl Board {
             home.bins.has = true;
             self.foot(home, s, now);
         }
-        self.sways.advance(now, &SWAYS, 0.002);
         let held = self.hand.as_ref().map(|h| h.name.clone());
         for t in &mut self.tiles {
             if t.waits.is_some_and(|at| now >= at) {
@@ -865,7 +867,6 @@ impl Board {
             }
             t.at.iter_mut().for_each(|m| m.advance(now, t.how, 0.04));
             t.size.advance(now, if t.how.response == LANDS.response { &LIFTS } else { t.how }, 0.0004);
-            t.turns.advance(now, &SWAYS, 0.004);
             if t.over == Over::Low && t.waits.is_none() {
                 let pale = if t.far() > PALE.1 * SCALE { -1.0 } else { 0.0 };
                 aims(&mut t.tone, pale, now);
@@ -880,9 +881,6 @@ impl Board {
 
     /// Where a tile is on the glass, and in which tone.
     fn pose(&self, t: &Tile, scroll: f32) -> (Pose, Tone) {
-        let wide = self.shape.as_ref().map_or(332, |s| s.size().0) as f32;
-        // (a row in a list is twice as wide: its ends would go twice as far)
-        let turn = if self.sways.value == 0.0 || t.turns.value == 0.0 { 0.0 } else { crate::tremble::angle(t.no, self.clock * 1000.0) as f32 * self.sways.value * t.turns.value * (332.0 / wide).min(1.0) };
         let part = |v: f32| (v.clamp(0.0, 1.0) * 256.0).round() as u32;
         let tone = if t.tone.value < 0.0 {
             Tone(fp::g().chassis, part(-t.tone.value * PALE.0))
@@ -892,7 +890,7 @@ impl Board {
             let end = if pressed < own { 0.0 } else { 255.0 };
             Tone(if end == 0.0 { 0xFF00_0000 } else { 0xFFFF_FFFF }, part((HELD * t.tone.value * (pressed - own) / (end - own)).min(0.5)))
         };
-        (Pose { x: t.at[0].value, y: t.at[1].value - scroll, turn, size: t.size.value }, tone)
+        (Pose { x: t.at[0].value, y: t.at[1].value - scroll, size: t.size.value }, tone)
     }
     /// The tiles as they are now, into `c`.
     pub fn draw(&mut self, c: &mut Canvas, home: &mut Home, s: &State, fonts: &violet::Fonts) {
@@ -928,7 +926,8 @@ impl Board {
         home.bins.step(now);
         self.draw(c, home, s, fonts);
         home.bins.lay(c);
-        self.prepare(home, s, false);
+        self.laid = home.bins.stamp();
+        self.owes = self.prepare(home, s, false);
     }
 }
 fn saves(home: &Home) {
@@ -952,9 +951,9 @@ mod tests {
         fn boxes(&self) -> Vec<(String, [f32; 4], Over)> {
             let (scroll, size) = (px(self.home.scroll) as f32, self.board.shape.as_ref().unwrap().size());
             let carried = self.board.hand.as_ref().map(|h| h.name.clone());
-            self.board.tiles.iter().filter(|t| Some(&t.name) != carried.as_ref() && !t.goes).map(|t| (t.name.clone(), Pose { turn: 0.0, ..self.board.pose(t, scroll).0 }.bounds(size), t.over)).collect()
+            self.board.tiles.iter().filter(|t| Some(&t.name) != carried.as_ref() && !t.goes).map(|t| (t.name.clone(), self.board.pose(t, scroll).0.bounds(size), t.over)).collect()
         }
-        /// Every tile stands in its place, straight and in its own size.
+        /// Every tile stands in its place, in its own size.
         fn stands(&self) -> bool {
             self.board.tiles.iter().all(|t| !t.moves() && t.over == Over::Rest && t.at[0].value == t.goal[0] && t.at[1].value == t.goal[1])
                 && self.s.apps.iter().enumerate().all(|(i, a)| self.board.tile(&a.name).is_some_and(|k| Some(self.board.tiles[k].goal) == spot(&self.home, i)))
@@ -1145,8 +1144,8 @@ mod tests {
             sim.board.does(Out::Thrown("weather".into()), &mut sim.home, &mut sim.s, &mut sim.throws, &sim.installed, 0, sim.now);
             sim.frames(120, |_| {});
             assert!(sim.board.over() && sim.home.bins.has && !sim.home.bins.falling() && sim.names().len() == 9, "{how}");
-            // (a finger comes down on it: main.rs has the board begin again, and nothing turns)
-            sim.board.begins(&sim.home, &sim.s, true, sim.now);
+            // (a finger comes down on it: main.rs has the board begin again)
+            sim.board.begins(&sim.home, &sim.s, true);
             match how {
                 "touched" => sim.tap(180.0, 752.0),
                 "pulled" => {
@@ -1182,7 +1181,7 @@ mod tests {
         fp::look::wear(fp::look::Settings::default());
     }
 
-    /// Held by a finger that was on it already: it lifts from as small as its press has left it, without a step, is in the hand and follows; let go where it was it lies down again, nothing is done, and the others go on. (Low on the
+    /// Held by a finger that was on it already: it lifts from as small as its press has left it, without a step, is in the hand and follows; let go where it was it lies down again, nothing is done, and all of them can still be moved. (Low on the
     /// glass too, where the trash comes up under the finger: nothing is thrown away by holding it.)
     #[test]
     fn one_that_is_held_lifts_and_let_go_lies_down_again() {
@@ -1190,7 +1189,7 @@ mod tests {
         for (i, off) in [(2, (10.0, 30.0)), (4, (0.0, 0.0)), (8, (20.0, 55.0)), (9, (-60.0, -20.0))] {
             for goes in [false, true] {
                 let mut sim = Sim::new(&[], false);
-                sim.board.begins(&sim.home, &sim.s, false, sim.now);
+                sim.board.begins(&sim.home, &sim.s, false);
                 let (mid, before) = (sim.middle(i), sim.names().join(" "));
                 let at = (px(mid.0 + off.0), px((mid.1 + off.1).min(790.0)));
                 fp::feel::record(true);
@@ -1204,7 +1203,7 @@ mod tests {
                     assert!((now.0, now.1) == (first.0, first.1) && now.2 >= size - 0.004 && now.2 - size < 0.02, "it lifts where it is: {now:?} after {size}");
                     size = now.2;
                 });
-                assert!(size == LIFT && sim.home.bins.shown() && sim.home.scroll == 0.0 && sim.board.sways.value == 1.0);
+                assert!(size == LIFT && sim.home.bins.shown() && sim.home.scroll == 0.0);
                 let (x, y) = (at.0 as f32 / SCALE, at.1 as f32 / SCALE);
                 if goes {
                     for k in 1..=12 {
@@ -1221,7 +1220,7 @@ mod tests {
                 }
                 fp::feel::record(false);
                 sim.frames(60, never_three);
-                assert!(sim.did.is_empty() && sim.stands() && sim.names().join(" ") == before && !sim.board.ending() && sim.board.sways.value == 1.0, "{i} {goes}: {:?}", sim.did);
+                assert!(sim.did.is_empty() && sim.stands() && sim.names().join(" ") == before && !sim.board.ending(), "{i} {goes}: {:?}", sim.did);
             }
         }
         fp::look::wear(fp::look::Settings::default());
@@ -1233,7 +1232,6 @@ mod tests {
         let _held = fp::look::hold_worn();
         for looks in [&[][..], &[("appearance", "dark")]] {
             let mut sim = Sim::new(looks, false);
-            sim.board.sways = Motion::at(0.0);
             let (x, y) = sim.middle(2);
             sim.board.lifts(2, (0.976, 0.0), (px(x), px(y)), Trail::new(px(x), px(y), 0), &mut sim.home, &sim.s, sim.now);
             let plate = |sim: &Sim| sim.c.get(px(x) + 60, px(y)) & 255;
@@ -1435,8 +1433,6 @@ mod tests {
     fn nothing_shifts_as_it_comes_to_rest() {
         let _held = fp::look::hold_worn();
         let mut sim = Sim::new(&[], false);
-        // (what turns would be all there is to be seen)
-        sim.board.sways = Motion::at(0.0);
         let (a, b) = (sim.middle(2), sim.middle(5));
         sim.drags(&[a, b], 10, |_| {});
         sim.rests(b, 60, |_| {});
@@ -1465,9 +1461,9 @@ mod tests {
         fp::look::wear(fp::look::Settings::default());
     }
 
-    /// After all of it (`calm`): nothing turns, the foot has the trash alone, and it is over once everything stands.
+    /// After all of it (`calm`): the foot has the trash alone, and it is over once everything stands.
     #[test]
-    fn one_goes_and_comes_back_without_the_others_turning() {
+    fn one_goes_and_comes_back_and_it_is_over() {
         let _held = fp::look::hold_worn();
         let mut sim = Sim::new(&[], true);
         let before: Vec<String> = sim.names().iter().map(|n| n.to_string()).collect();
@@ -1475,37 +1471,80 @@ mod tests {
             sim.board.does(out, &mut sim.home, &mut sim.s, &mut sim.throws, &sim.installed, 0, sim.now);
             let mut k = 0;
             while !sim.board.over() {
-                sim.frames(1, |sim| {
-                    never_three(sim);
-                    assert!(sim.board.tiles.iter().all(|t| sim.board.pose(t, 0.0).0.turn == 0.0));
-                });
+                sim.frames(1, never_three);
                 k += 1;
                 assert!(k < 90, "it is over");
             }
         };
         does(&mut sim, Out::Thrown("weather".into()));
         assert!(!sim.names().contains(&"weather") && sim.home.bins.has);
-        sim.board.begins(&sim.home, &sim.s, true, sim.now);
+        sim.board.begins(&sim.home, &sim.s, true);
         does(&mut sim, Out::Back(None));
         assert_eq!(sim.names(), before);
         fp::look::wear(fp::look::Settings::default());
     }
 
-    /// Somebody who wants nothing to move: nothing turns, and everything is where it belongs with the next picture.
+    /// Somebody who wants nothing to move: everything is where it belongs with the next picture.
     #[test]
     fn without_movement_all_of_it_is_there_at_once() {
         let _held = fp::look::hold_worn();
         let mut sim = Sim::new(&[("reduce", "on")], false);
         sim.frames(2, |_| {});
-        let still = |sim: &Sim| sim.board.tiles.iter().all(|t| sim.board.pose(t, 0.0).0.turn == 0.0);
-        assert!(still(&sim) && !sim.home.bins.moving() && sim.home.bins.shown());
+        assert!(!sim.home.bins.moving() && sim.home.bins.shown());
         let (a, b) = (sim.middle(2), sim.middle(5));
         sim.drags(&[a, b], 3, |_| {});
         sim.rests(b, 14, |_| {});
         assert!(sim.names()[5] == "weather" && sim.boxes().iter().all(|t| t.2 == Over::Rest));
         sim.finger(TOUCH_UP, b.0, b.1);
         sim.frames(2, |_| {});
-        assert!(sim.stands() && still(&sim));
+        assert!(sim.stands() && sim.board.rests(&sim.home));
+        fp::look::wear(fp::look::Settings::default());
+    }
+
+    /// The owner, 28 December: "what is this wiggling, that's super weird". While nobody touches it every picture is the one before it, to the pixel, and none is asked for (`rests`): held and let go, carried, thrown away and back,
+    /// with a name or a look that is another; light, dark and as a list. And nothing is left undrawn for that: once it rests, one more picture would be the same.
+    #[test]
+    fn nothing_moves_and_nothing_is_drawn_while_nobody_touches_it() {
+        let _held = fp::look::hold_worn();
+        for looks in [&[][..], &[("appearance", "dark")], &[("home", "index")], &[("reduce", "on")], &[("searchBar", "always")]] {
+            let mut sim = Sim::new(looks, false);
+            let rests = |sim: &mut Sim, what: &str| {
+                let mut k = 0;
+                while !sim.board.rests(&sim.home) {
+                    sim.frames(1, |_| {});
+                    k += 1;
+                    assert!(k < 90, "{looks:?}, {what}: it comes to rest");
+                }
+                let was = sim.c.px.to_vec();
+                sim.frames(40, |sim| assert!(sim.board.rests(&sim.home) && sim.c.px[..] == was[..], "{looks:?}, {what}: nothing moves"));
+            };
+            rests(&mut sim, "it has begun");
+            let (a, b) = (sim.middle(2), sim.middle(1));
+            sim.finger(TOUCH_DOWN, a.0, a.1);
+            assert!(!sim.board.rests(&sim.home), "a finger is on it");
+            sim.finger(TOUCH_UP, a.0, a.1);
+            rests(&mut sim, "touched");
+            sim.drags(&[a, b], 10, |sim| assert!(!sim.board.rests(&sim.home)));
+            sim.rests(b, 30, |_| {});
+            sim.finger(TOUCH_UP, b.0, b.1);
+            rests(&mut sim, "carried");
+            sim.board.does(Out::Thrown("weather".into()), &mut sim.home, &mut sim.s, &mut sim.throws, &sim.installed, 0, sim.now);
+            rests(&mut sim, "thrown away");
+            sim.board.does(Out::Back(None), &mut sim.home, &mut sim.s, &mut sim.throws, &sim.installed, 0, sim.now);
+            rests(&mut sim, "back again");
+            let was = sim.c.px.to_vec();
+            sim.home.layout.rename("missions", "Work", "Missions");
+            sim.board.renew(Some("missions"));
+            assert!(!sim.board.rests(&sim.home));
+            rests(&mut sim, "with another name");
+            assert!(sim.c.px[..] != was[..], "{looks:?}: the name is there");
+            sim.home.layout.rename("missions", "Missions", "Missions");
+            // (and it ends from there)
+            sim.board.does(Out::Ends, &mut sim.home, &mut sim.s, &mut sim.throws, &sim.installed, 0, sim.now);
+            assert!(!sim.board.rests(&sim.home));
+            sim.frames(60, |_| {});
+            assert!(sim.board.over());
+        }
         fp::look::wear(fp::look::Settings::default());
     }
 
@@ -1522,7 +1561,7 @@ mod tests {
         sim.home.draw(&mut rest, &sim.fonts, &sim.s, all);
         sim.home.bare = false;
         let field = bento::field();
-        // (the corners of the tiles under it turn a little way into it)
+        // (the first row of tiles begins two points over its end)
         for y in (field.y0..field.y1 - 8).step_by(3) {
             for x in (field.x0..field.x1).step_by(3) {
                 assert_eq!(sim.c.get(x, y), rest.get(x, y), "{x} {y} of {field:?}");
@@ -1584,7 +1623,7 @@ mod tests {
             }
             println!("{what}: {:.3} ms a picture, at most {most:.3}", all / f64::from(n));
         };
-        took(&mut sim, "they turn", 120);
+        took(&mut sim, "they stand", 120);
         let (a, b) = (sim.middle(2), sim.middle(7));
         sim.drags(&[a, b], 10, |_| {});
         sim.finger(TOUCH_MOVE, b.0, b.1);

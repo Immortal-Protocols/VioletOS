@@ -430,7 +430,7 @@ impl Recorder {
             name: String::new(),
             search: String::new(),
             typing: false,
-            keyboard: Keyboard::with_action("done"),
+            keyboard: Keyboard::with_action("done").travels(violet::keyboard::FOOT_WAY),
             on_keys: false,
             notice: None,
             scroll: fp::scroll::Scroller::new(1.0, 0.0),
@@ -544,7 +544,7 @@ impl Recorder {
 
     fn set_typing(&mut self, on: bool) {
         if on && !self.typing {
-            self.keyboard = Keyboard::with_action("search");
+            self.keyboard = Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY);
         }
         // the keyboard rises and falls by itself; the deck's key rides on it (round 18)
         if on { self.keyboard.show() } else if self.typing { self.keyboard.hide() }
@@ -2085,7 +2085,7 @@ impl Recorder {
                         self.sheet = Sheet::Rename;
                         self.set_typing(false);
                         self.name = self.book.clips[i].title.clone();
-                        self.keyboard = Keyboard::with_action("save");
+                        self.keyboard = Keyboard::with_action("save").travels(violet::keyboard::FOOT_WAY);
                         if studio::on() {
                             // (it rises with the box over it)
                             self.keyboard.show();

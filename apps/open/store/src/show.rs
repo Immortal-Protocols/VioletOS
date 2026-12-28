@@ -446,7 +446,7 @@ impl Show {
         if self.open.moving() {
             self.open.advance_evenly(now, &SEARCH, even(SHAPE));
         }
-        app.find.keyboard.advance(now);
+        app.keys_go_on(f, now);
         match (other, still || self.touched) {
             (true, _) => Moves::All,
             (_, true) => Moves::Keys,
@@ -1039,7 +1039,7 @@ fn over(app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, at: Stands, 
 const KEYS_EDGE: [f32; 2] = [26.0, 8.0];
 /// The keyboard, if any of it is to be seen: where it begins.
 fn keys_at(app: &Front, [open, _, b, _]: Stands) -> Option<f32> {
-    (app.find.keyboard.in_view() && b < 1.0 && open > 0.0).then(|| app.find.keyboard.top())
+    (app.find.keyboard.in_view() && b < 1.0 && open > 0.0).then(|| app.find.keyboard.edge())
 }
 /// From this row on nothing of the page is seen (device px).
 fn page_to(keys: Option<f32>) -> i32 {

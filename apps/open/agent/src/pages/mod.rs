@@ -1514,7 +1514,7 @@ impl Agent {
     fn page_keys(&mut self, kind: u16, x: f32, y: f32) -> Vec<Key> {
         let edit = &mut self.composer;
         let up = if edit.view.seeking { edit.view.seeks.get().value() } else { edit.kb.get().value() };
-        let (x, y) = (fp::px(x), fp::px(y - (1. - up).clamp(0., 1.) * violet::keyboard::HEIGHT));
+        let (x, y) = (fp::px(x), fp::px(y - (1. - up).clamp(0., 1.) * compose::keys_go()));
         let View { seeking, search, search_keys, .. } = &mut edit.view;
         if *seeking { search_keys.touch(kind, x, y, search) } else { edit.keys.touch(kind, x, y, &edit.draft) }
     }

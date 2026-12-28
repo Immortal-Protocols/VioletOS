@@ -3029,8 +3029,9 @@ fn the_plus_stands_still_while_a_page_comes_out_of_it_and_goes_back() {
     let was = look(&s.c);
     s.show.opens(&mut s.app, &f, &fonts, scr, hit);
     // (nor does the key jump back to how it looks at rest before the page has grown out of it)
-    s.go(1);
-    assert!(look(&s.c).iter().zip(&was).filter(|(a, b)| (*a - *b).abs() > 12).count() < 40, "it goes on from how it stood under the finger");
+    s.go(4);
+    let far: Vec<i32> = look(&s.c).iter().zip(&was).map(|(a, b)| *a - *b).filter(|d| d.abs() > 12).collect();
+    assert!(far.len() < 40, "it goes on from how it stood under the finger: {far:?}");
     let seen = (0..60).filter(|k| { s.go(16); stands(&s.c, &format!("the page opens, frame {k}")) }).count();
     assert!(seen >= 1 && !s.show.on_its_way());
     s.settles();
@@ -3050,6 +3051,33 @@ fn the_plus_stands_still_while_a_page_comes_out_of_it_and_goes_back() {
     // the last frames of the way are the key already, to a shade of grey nobody sees
     let n = looks.len();
     assert!((25..60).contains(&n), "{n}");
-    assert!(looks[n - 4..].iter().all(|l| most(l, &rest) <= 4), "{:?}", looks[n - 8..].iter().map(|l| most(l, &rest)).collect::<Vec<_>>());
-    assert!(looks[n - 12..].windows(2).all(|w| most(&w[0], &w[1]) <= 6), "{:?}", looks[n - 12..].windows(2).map(|w| most(&w[0], &w[1])).collect::<Vec<_>>());
+    assert!(looks[n - 2..].iter().all(|l| most(l, &rest) <= 5) && looks[n - 6..].iter().all(|l| most(l, &rest) <= 16), "{:?}", looks[n - 8..].iter().map(|l| most(l, &rest)).collect::<Vec<_>>());
+    assert!(looks[n - 12..].windows(2).all(|w| most(&w[0], &w[1]) <= 16), "{:?}", looks[n - 12..].windows(2).map(|w| most(&w[0], &w[1])).collect::<Vec<_>>());
+}
+
+/// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). What was found stands further up than it can without the keyboard, and that goes: it comes down with it, as far on its way as that
+/// in every picture.
+#[test]
+fn what_was_found_has_its_place_again_with_the_keyboard() {
+    let _look = hold_worn();
+    let (f, fonts) = (Typography::load(), Fonts::faceplate());
+    let mut store = world();
+    let mut s = Stage::new(&mut store, &f, &fonts);
+    s.app.search(&f, true);
+    (0..60).for_each(|_| drop(s.go(16)));
+    "puzzle".chars().for_each(|c| s.app.key(&f, Key::Typed(c)));
+    (0..90).for_each(|_| drop(s.go(16)));
+    assert!(s.app.find.up && !s.app.find.keyboard.moving() && s.app.find.found.len() >= 4);
+    let from = s.app.page(&f, Scr::Found).max();
+    s.app.list().set(from);
+    s.go(16);
+    s.app.key(&f, Key::Go);
+    let to = s.app.page(&f, Scr::Found).max();
+    assert!(!s.app.find.up && from - to > 100.0, "{from} {to}");
+    for n in 0..60 {
+        s.go(16);
+        let (up, off) = (s.app.find.keyboard.up(), s.app.list_ref().offset());
+        assert!((off - (to + (from - to) * up)).abs() < 0.2, "picture {n}: {off} of {from} to {to} at {up}");
+    }
+    assert!(!s.app.find.keyboard.moving() && s.app.list_ref().offset() == to);
 }

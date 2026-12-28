@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use crate::dress;
-use violet::faceplate::{self as fp, spring::Glide, studio as st, Typography};
+use violet::faceplate::{self as fp, studio as st, Typography};
 use violet::keyboard::{Key, Keyboard};
 use violet::select::{self, Did, Field};
 use violet::{Canvas, Fonts, Rect, H, W};
@@ -49,7 +49,6 @@ pub struct Rename {
     pub field: Field,
     pub keyboard: Keyboard,
     pub pressed: Option<Hit>,
-    pub y: Glide,
     pub closing: bool,
     /// Home as it stood under it
     pub under: Canvas,
@@ -66,8 +65,6 @@ fn field() -> Rect {
 
 impl Rename {
     pub fn open(id: &str, title: &str, shown: &str, under: Canvas, now: Instant) -> Rename {
-        let mut y = Glide::at(1.0);
-        y.to(0.0, true, 0.0, now);
         let mut keyboard = Keyboard::with_action("done").leading();
         keyboard.show();
         let field = Field::new(MAX);
@@ -80,31 +77,29 @@ impl Rename {
             field,
             keyboard,
             pressed: None,
-            y,
             closing: false,
             under,
             drawn: now,
         }
     }
 
-    pub fn close(&mut self, now: Instant) {
+    pub fn close(&mut self) {
         self.closing = true;
         self.pressed = None;
-        self.y.to(1.0, false, 0.0, now);
         self.keyboard.hide();
     }
 
     pub fn moving(&self) -> bool {
-        self.y.moving() || self.keyboard.moving()
+        self.keyboard.moving()
     }
 
     pub fn gone(&self) -> bool {
         self.closing && !self.moving()
     }
 
-    /// How far below its place the page is (device px).
+    /// How far below its place the page is (device px): it and its keyboard are one thing on one movement.
     fn drop_px(&self) -> i32 {
-        (self.y.value.clamp(0.0, 1.0) * H as f32).round() as i32
+        ((1.0 - self.keyboard.up()) * H as f32).round() as i32
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
@@ -245,7 +240,6 @@ mod tests {
             let (f, fonts) = (Typography::load(), Fonts::faceplate());
             let mut r = Rename::open("notes", "Notes", "My good Notes", Canvas::new(W, H), Instant::now() - Duration::from_secs(2));
             r.keyboard.stand();
-            r.y.set(0.0);
             let mut c = Canvas::new(W, H);
             let all = c.bounds();
             r.draw(&mut c, &f, &fonts, all);

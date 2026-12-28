@@ -879,7 +879,7 @@ impl Face {
             detail: None,
             launch: None,
             profile: None,
-            keyboard: Keyboard::with_action("done"),
+            keyboard: Keyboard::with_action("done").travels(violet::keyboard::FOOT_WAY),
             kb_on: false,
             on_keys: false,
             down: None,

@@ -684,7 +684,7 @@ impl Icons {
             resume: None,
             notice: None,
             // the fields hand words to the agent: the keyboard's black key says send
-            keyboard: Keyboard::with_action("send"),
+            keyboard: Keyboard::with_action("send").travels(violet::keyboard::FOOT_WAY),
             kb_on: false,
             kb_of: Field::Front,
             on_keys: false,
@@ -781,7 +781,7 @@ impl Icons {
         self.pane_picture();
         self.leaves = true;
         if self.keys_on_builder() {
-            (self.keyboard, self.kb_on) = (Keyboard::with_action("send"), false);
+            (self.keyboard, self.kb_on) = (Keyboard::with_action("send").travels(violet::keyboard::FOOT_WAY), false);
         }
         self.typing = None;
         if let Some(e) = self.editor.as_mut() {

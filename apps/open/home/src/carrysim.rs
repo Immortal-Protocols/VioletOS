@@ -80,13 +80,13 @@ pub struct Sim {
     pub film: Option<(&'static str, String, u32)>,
 }
 impl Sim {
-    /// It begins at once. `calm`: nothing turns.
+    /// It begins at once. `calm`: it is over once everything stands.
     pub fn new(looks: &[(&str, &str)], calm: bool) -> Sim {
         let (home, s, fonts) = home(looks);
         let mut sim = Sim { installed: s.apps.clone(), home, s, fonts, board: Board::default(), throws: Throws::default(), c: Canvas::new(W, H), now: Instant::now(), t_us: 1_000_000, did: Vec::new(), film: None };
         sim.board.knows = knows();
         sim.home.editing = true;
-        sim.board.begins(&sim.home, &sim.s, calm, sim.now);
+        sim.board.begins(&sim.home, &sim.s, calm);
         sim.board.foot(&mut sim.home, &sim.s, sim.now);
         sim
     }
@@ -194,7 +194,6 @@ mod tests {
             };
             let mut r = crate::rename::Rename::open("compass", "Compass", "Compass", Canvas::new(violet::W, violet::H), Instant::now() - Duration::from_secs(2));
             r.keyboard.stand();
-            r.y.set(0.0);
             r.draw(&mut c, &home.fonts, &fonts, all);
             look_at(&c, "rename");
             for (n, query) in ["", "no", "timer 5 minutes"].into_iter().enumerate() {

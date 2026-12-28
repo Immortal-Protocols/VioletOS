@@ -110,6 +110,8 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // Settings › Agent › Installing › Install apps when ready: on unless turned off (an app or
     // a change to one installs once built and checked). System changes still require approval.
     ("agentAutoApps", &["on", "off"]),
+    // (28 Dec, later) the keyboard: the phone's own, or rounder with its keys closer to each other (keyboard.rs `OWN`, `ROUND`)
+    ("keyboard", &["own", "round"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in

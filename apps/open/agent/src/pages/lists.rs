@@ -102,7 +102,7 @@ pub fn places(a: &Agent) -> (Vec<(Of, f32)>, f32) {
 
 pub fn chats(p: &mut Pen, a: &Agent) {
     let v = p.view;
-    let up = v.slide(&v.seeks, v.seeking, p.now);
+    let up = v.slide_at(&v.seeks, violet::keyboard::pace(v.seeking), v.seeking, p.now);
     let floor = compose::floor(up);
     let bar = floor - compose::LOW;
     let groups = groups(a);

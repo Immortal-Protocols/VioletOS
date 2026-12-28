@@ -272,7 +272,7 @@ pub fn scaled_in(out: &mut Canvas, sprite: &Canvas, rect: Rect, k: f32, ground: 
                 if let Some((top, bottom)) = rows.filter(|_| sx >= 0 && sx + 1 < w) {
                     let (sxu, c) = (sx as usize, top[sx as usize]);
                     if top[sxu + 1] == c && bottom[sxu] == c && bottom[sxu + 1] == c {
-                        let last = sxu + 1 + crate::tremble::same_run(&top[sxu + 2..], &bottom[sxu + 2..], c);
+                        let last = sxu + 1 + same_run(&top[sxu + 2..], &bottom[sxu + 2..], c);
                         let mut m = n + 1;
                         while m < len && (cols[m] >> 8) as usize + 1 <= last {
                             m += 1;
@@ -301,6 +301,27 @@ pub fn scaled_in(out: &mut Canvas, sprite: &Canvas, rect: Rect, k: f32, ground: 
             }
         }
     });
+}
+
+/// How many pixels from the start of `top` and `bottom` (as long as each other) are both `c`.
+#[inline(always)]
+fn same_run(top: &[u32], bottom: &[u32], c: u32) -> usize {
+    let n = top.len().min(bottom.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let mut all = true;
+        for j in 0..8 {
+            all &= (top[i + j] == c) & (bottom[i + j] == c);
+        }
+        if !all {
+            break;
+        }
+        i += 8;
+    }
+    while i < n && top[i] == c && bottom[i] == c {
+        i += 1;
+    }
+    i
 }
 
 #[cfg(test)]

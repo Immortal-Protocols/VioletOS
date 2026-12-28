@@ -205,6 +205,8 @@ pub struct Layer<'a> {
     pub rows: i32,
     /// From this row of it on there is only so much of it (of 256) yet: the keys of a question.
     pub foot: (i32, u32),
+    /// From this row on the black reaches so much lower than what is straight of its edge: what stands there hangs in a hill.
+    pub hill: (i32, i32),
 }
 /// All of a picture is there.
 pub const ALL_ROWS: (i32, u32) = (i32::MAX, 256);
@@ -334,9 +336,13 @@ fn lay(dst: &mut [Color], [near, far]: [&[Color]; 2], k: u32, much: u32) {
 /// A picture of its own, drawn once where nothing was (its pixels are 0 there), its left top at `at` (device pixels, between two of them, too) and `much` of it (of 256): what is on its way goes there without a step, and where it
 /// rests it is what was drawn. (`carried::Picture` for one that is drawn on black: a tile is as wide as the glass, and four of them move at once.)
 pub fn carry(cv: &mut Canvas, own: &Canvas, at: [f32; 2], much: u32) {
+    carry_part(cv, own, own.bounds(), at, much);
+}
+/// The same with a part of a picture.
+pub fn carry_part(cv: &mut Canvas, own: &Canvas, part: Rect, at: [f32; 2], much: u32) {
     let whole = at.map(|v| (v * 256.0).round() as i32);
     let ([x, y], [fx, fy]) = (whole.map(|v| v.div_euclid(256)), whole.map(|v| v.rem_euclid(256) as u32));
-    let on = Rect::new(x, y, x + own.w as i32 + i32::from(fx > 0), y + own.h as i32 + i32::from(fy > 0)).intersect(cv.clip()).intersect(cv.bounds());
+    let on = Rect::new(x, y, x + part.width() + i32::from(fx > 0), y + part.height() + i32::from(fy > 0)).intersect(cv.clip()).intersect(cv.bounds());
     if on.is_empty() || much == 0 {
         return;
     }
@@ -345,10 +351,11 @@ pub fn carry(cv: &mut Canvas, own: &Canvas, at: [f32; 2], much: u32) {
         let two = |a: u32, b: u32| (a * (256 - k) + b * k + 0x0080_0080) >> 8 & 0x00ff_00ff;
         two(a >> 8 & 0x00ff_00ff, b >> 8 & 0x00ff_00ff) << 8 | two(a & 0x00ff_00ff, b & 0x00ff_00ff)
     };
-    let none = vec![0; own.w];
-    let mut line = vec![0; own.w];
+    let wide = part.width() as usize;
+    let none = vec![0; wide];
+    let mut line = vec![0; wide];
     for py in on.y0..on.y1 {
-        let row = |n: i32| if (0..own.h as i32).contains(&n) { &own.px[n as usize * own.w..][..own.w] } else { &none[..] };
+        let row = |n: i32| if (0..part.height()).contains(&n) { &own.px[(part.y0 + n) as usize * own.w + part.x0 as usize..][..wide] } else { &none[..] };
         // (it goes down by a part of a pixel: so much of the row over it is in each)
         let (upper, lower) = (row(py - y - 1), row(py - y));
         if fy == 0 {
@@ -398,6 +405,7 @@ pub fn compose(rows: &Rows, edge: f32, layers: &[Layer], low: Option<i32>, out: 
                     continue;
                 }
                 let much = if y < l.foot.0 { l.much } else { l.much * l.foot.1 >> 8 };
+                let low = low.map(|low| if y < l.hill.0 { low } else { low + l.hill.1 });
                 if much > 0 {
                     let (dst, src) = (&mut row[a..b], &l.cv.px[at + a..at + b]);
                     let (far, k) = l.soft.filter(|(cv, _)| y < cv.h as i32).map_or((src, 0), |(cv, k)| (&cv.px[at + a..at + b], k));

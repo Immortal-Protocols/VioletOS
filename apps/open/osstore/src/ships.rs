@@ -1,5 +1,5 @@
 //! What comes with the phone and stands in the store as every other change does, beside what people made: four icon sets, the control center
-//! as a hill and as a slim one, Violet at one's thumb, and the menu over a word like smoke. Each has a page, a picture of a phone with it, and a place in Time Machine. Only nothing has to be built for one: all of it is on the phone already, and one setting says which
+//! as a hill and as a slim one, Violet at one's thumb, the menu over a word like smoke, the volume in a card, and a rounder keyboard. Each has a page, a picture of a phone with it, and a place in Time Machine. Only nothing has to be built for one: all of it is on the phone already, and one setting says which
 //! form of a part is worn (violet::shop::worn). So Install puts it on at once, for the whole phone, and no Mac and no restart is needed. Of
 //! each part one form is on at a time. The store never asks GitHub about them, and nobody counts their stars.
 //!
@@ -39,13 +39,14 @@ struct Part {
     /// The application one sees it in, where that is not Home: tried, it is there one is led to.
     seen_in: &'static str,
 }
-const PARTS: [Part; 6] = [
+const PARTS: [Part; 7] = [
     Part { at: "icons/", key: "iconTheme", category: 0, came: "home", back: ("Your old icons are back", "home"), asks: "Make my own icon set out of NAME and change this: ", dark: false, seen_in: "" },
     Part { at: "own.control/", key: "control", category: 0, came: "own.control/hill.png", back: ("Your control center is back", "pill"), asks: "Make my own control center out of NAME and change this: ", dark: true, seen_in: "" },
     Part { at: "own.violet/", key: "violet", category: 2, came: "own.violet/side.png", back: ("Violet comes as before", "thumb"), asks: "Change where you sit on Home and how you open. Start from NAME and change this: ", dark: true, seen_in: "" },
     Part { at: "own.side/", key: "side", category: 2, came: "own.side/called.png", back: ("Nothing stays at the side", "edge"), asks: "Change how you stand at the side of the glass while you listen. Start from NAME and change this: ", dark: true, seen_in: "" },
     Part { at: "own.text/", key: "textmenu", category: 0, came: "own.text/black.png", back: ("Your text menu is back", "words"), asks: "Make my own text menu out of NAME and change this: ", dark: true, seen_in: "faceplate-notes" },
     Part { at: "own.volume/", key: "volume", category: 0, came: "own.volume/side.png", back: ("Volume is at the side again", "volume"), asks: "Make my own volume bar out of NAME and change this: ", dark: true, seen_in: "" },
+    Part { at: "own.keys/", key: "keyboard", category: 0, came: "own.keys/own.png", back: ("Your keyboard is back", "keyboard"), asks: "Make my own keyboard out of NAME and change this: ", dark: false, seen_in: "faceplate-notes" },
 ];
 /// Those the look of this phone has a setting for.
 fn parts() -> impl Iterator<Item = &'static Part> {
@@ -77,7 +78,10 @@ const NEW: i64 = 1_798_362_000;
 const LATE: i64 = 1_798_405_200;
 /// The next morning. (The owner, 28 December, of the volume in its card at the top: "can add to the OS store".)
 const CARD: i64 = 1_798_448_400;
-const ALL: [One; 11] = [
+/// And of the keyboard. ("Put 897 Keyboard: rounder, closer in the store.")
+const KEYS: i64 = 1_798_452_000;
+const ALL: [One; 12] = [
+    One { part: 6, id: "round", name: "Round keys", line: "A rounder keyboard", text: "The keys of the keyboard are rounder, a little larger and closer to each other. Touch the text of a note to see them.", sign: "keyboard", made: KEYS, cut: MIDDLE },
     One { part: 5, id: "card", name: "Volume card", line: "Volume at the top", text: "The volume shows itself in a card at the top of the glass, and not at the side by its keys. Press a volume key to see it.", sign: "volume", made: CARD, cut: [0.0, 0.5] },
     One { part: 4, id: "smoke", name: "Smoke", line: "The text menu, see-through", text: "The menu over a word is like dark glass: what lies under it shows through. Touch a word twice to see it.", sign: "words", made: LATE, cut: MIDDLE },
     One { part: 1, id: "hill", name: "Hill", line: "Control center, side to side", text: "The control center as Violet comes with it: from side to side, and its lower edge one soft hill.", sign: "pill", made: NEW + 4, cut: MIDDLE },
@@ -94,7 +98,7 @@ const MAKER: &str = "Leanderlorenzo";
 
 /// Their pictures, drawn by the applications themselves, 468 by 1040 (tools/osstore_pictures.py). What is in `stand-in` is drawn on the canvas,
 /// until an application can.
-const PICTURES: [(&str, &[u8]); 16] = [
+const PICTURES: [(&str, &[u8]); 18] = [
     ("home", include_bytes!("ships/home.png")),
     ("icons/loop.png", include_bytes!("ships/loop.png")),
     ("icons/crayon.png", include_bytes!("ships/crayon.png")),
@@ -112,6 +116,8 @@ const PICTURES: [(&str, &[u8]); 16] = [
     // (stand-ins: Home, and what the canvas shows of the two)
     ("own.volume/side.png", include_bytes!("ships/volside.png")),
     ("own.volume/card.png", include_bytes!("ships/volcard.png")),
+    ("own.keys/own.png", include_bytes!("ships/ownkeys.png")),
+    ("own.keys/round.png", include_bytes!("ships/roundkeys.png")),
 ];
 /// How wide the page of one shows its phone (points): as large as it has room for over the two keys and the line under them. (It was 234 while the keys stood side by side; its pictures have as many dots as that takes.)
 pub const WIDE: f32 = 204.0;
@@ -333,7 +339,7 @@ mod tests {
     #[test]
     fn each_of_them_is_in_the_store_with_its_own_sign_and_picture() {
         let all = items();
-        assert_eq!(all.iter().map(|i| i.name.as_str()).filter(|n| *n != "Volume card").collect::<Vec<_>>(), ["Smoke", "Hill", "Slim", "At your thumb", "From below", "At the side", "Loop", "Crayon", "Pebble", "Thread"]);
+        assert_eq!(all.iter().map(|i| i.name.as_str()).filter(|n| *n != "Volume card").collect::<Vec<_>>(), ["Round keys", "Smoke", "Hill", "Slim", "At your thumb", "From below", "At the side", "Loop", "Crayon", "Pebble", "Thread"]);
         assert_eq!(all.iter().filter(|i| i.repo.starts_with("icons/")).filter_map(|i| form(&i.repo)).map(|f| f.value).collect::<Vec<_>>(), sets::NAMES, "every set of the phone");
         let mut signs = violet::Canvas::new(120, 120);
         for i in &all {
@@ -421,7 +427,7 @@ mod tests {
         plain();
         let (repo, has) = ("own.volume/card", look::OPTIONS.iter().any(|o| o.0 == "volume"));
         assert!(is(repo) && dark(repo) && ["own.volume/side.png", "own.volume/card.png"].iter().all(|p| brings(p) && picture(p).is_some() && picture(&large(p)).is_some()));
-        assert!(violet::shop::parts::has_sign("volume") && ALL[0].name == "Volume card" && ALL.windows(2).all(|w| w[0].made > w[1].made), "what came last stands first");
+        assert!(violet::shop::parts::has_sign("volume") && ALL[1].name == "Volume card" && ALL.windows(2).all(|w| w[0].made > w[1].made), "what came last stands first");
         assert_eq!((form(repo).is_some(), items().iter().any(|i| i.repo == repo), Form::on("volume").map(|f| f.value)), (has, has, has.then_some("side")));
         if let Some(card) = form(repo) {
             assert_eq!((cut(repo), shown(repo, None).as_deref(), came(repo)), ([0.0, 0.5], Some("own.volume/side.png"), false), "all of the card is seen at first");
@@ -430,6 +436,21 @@ mod tests {
             wear(without(repo).unwrap(), false, true, None);
             assert_eq!((look::look().settings.text("volume").as_str(), kept(None).len()), ("side", 0));
         }
+        look::wear(look::Settings::default());
+    }
+
+    /// (The owner, 28 December: "Is good: 896 Keyboard: one tone, larger letters and put 897 Keyboard: rounder, closer in the store".) The phone has its own; whoever puts Round keys on has them in every application at once, and taken off its
+    /// own are back. Tried, they lead to Notes: nothing of them is seen on Home.
+    #[test]
+    fn round_keys_are_put_on_with_one_setting_and_shown_where_one_writes() {
+        let _look = look::hold_worn();
+        plain();
+        let (repo, on) = ("own.keys/round", || look::look().settings.get("keyboard"));
+        assert_eq!((on(), shown(repo, None).as_deref(), came(repo), ALL[0].name), ("own", Some("own.keys/own.png"), false, "Round keys"));
+        wear(form(repo).unwrap(), false, false, None);
+        assert_eq!((on(), kept(None).into_iter().map(|k| (k.name, k.line, k.sign)).collect::<Vec<_>>()), ("round", vec![("Round keys".to_string(), "A rounder keyboard".to_string(), "keyboard".to_string())]));
+        wear(without(repo).unwrap(), false, true, None);
+        assert_eq!((on(), kept(None).len(), part_of(repo).map(|p| p.seen_in)), ("own", 0, Some("faceplate-notes")));
         look::wear(look::Settings::default());
     }
 

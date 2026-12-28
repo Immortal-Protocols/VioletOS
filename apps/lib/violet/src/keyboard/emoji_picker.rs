@@ -1,4 +1,4 @@
-use super::{tray_top, Key, Page, HEIGHT, SIDE, SIDE_KEY};
+use super::{tray_top, Key, Page, HEIGHT, SIDE};
 use std::time::Instant;
 use crate::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use crate::emoji::{self, Entry};
@@ -99,12 +99,13 @@ impl Picker {
                 (Target::Back, 276.0, BOTTOM - 31.0, 76.0, 28.0)]);
         } else {
             // Match the alphabet keyboard's side margins and function-key widths.
-            let cell = (WIDTH - 2.0 * (SIDE + SIDE_KEY)) / ICONS.len() as f32;
-            keys.push((Target::Letters, SIDE, BOTTOM - 40.0, SIDE_KEY, 40.0));
+            let side_key = super::board().side_key;
+            let cell = (WIDTH - 2.0 * (SIDE + side_key)) / ICONS.len() as f32;
+            keys.push((Target::Letters, SIDE, BOTTOM - 40.0, side_key, 40.0));
             for (i, group) in std::iter::once(RECENT).chain(0..9).enumerate() {
-                keys.push((Target::Group(group), SIDE + SIDE_KEY + i as f32 * cell, BOTTOM - 40.0, cell, 40.0));
+                keys.push((Target::Group(group), SIDE + side_key + i as f32 * cell, BOTTOM - 40.0, cell, 40.0));
             }
-            keys.push((Target::Back, WIDTH - SIDE - SIDE_KEY, BOTTOM - 40.0, SIDE_KEY, 40.0));
+            keys.push((Target::Back, WIDTH - SIDE - side_key, BOTTOM - 40.0, side_key, 40.0));
         }
         keys
     }

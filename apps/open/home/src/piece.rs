@@ -1,8 +1,8 @@
-//! A tile as a picture of its own, for as long as tiles are moved (board.rs): it can be turned a little, stand between two pixels, and be made larger or smaller, and what is round its corners stays what it is. It is
-//! drawn once, as it stands on Home; where it stands straight on whole pixels, at its own size, it is that picture to the pixel, so nothing jumps as it comes to rest.
+//! A tile as a picture of its own, for as long as tiles are moved (board.rs): it can stand between two pixels, and be made larger or smaller, and what is round its corners stays what it is. It is
+//! drawn once, as it stands on Home; where it stands on whole pixels, at its own size, it is that picture to the pixel, so nothing jumps as it comes to rest.
 //!
-//! What it costs: most of a tile is its plate, one colour, and is filled. Which columns of each row are more than that (its name, its sign) is found once. Only those and its edge are worked out pixel by pixel. (27 December, the
-//! optimized build of the tests on a Mac that was throttled: ten tiles that all turn, 0.7 to 0.8 ms in one thread; the way before, 1.2 ms for fourteen, and that ran in three. Not measured on the phone yet.)
+//! What it costs: most of a tile is its plate, one colour, and is filled. Which columns of each row are more than that (its name, its sign) is found once. Only those and its edge are worked out pixel by pixel.
+//! (Until 28 December a tile could be turned as well, for the wiggle.)
 use std::rc::Rc;
 
 use crate::black;
@@ -42,22 +42,21 @@ pub struct Look {
     print: Vec<(i32, i32)>,
 }
 
-/// Where a tile is, and how: its left upper corner as if it stood straight at its own size (device px), how far it is turned (radians) and how large it is, both about its middle.
+/// Where a tile is, and how: its left upper corner as if it were in its own size (device px), and how large it is about its middle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
     pub x: f32,
     pub y: f32,
-    pub turn: f32,
     pub size: f32,
 }
 impl Pose {
     pub fn at(x: f32, y: f32) -> Pose {
-        Pose { x, y, turn: 0.0, size: 1.0 }
+        Pose { x, y, size: 1.0 }
     }
     /// The box a tile of this size takes then.
     pub fn bounds(&self, (w, h): (i32, i32)) -> [f32; 4] {
-        let (w, h, (s, c)) = (w as f32 / 2.0, h as f32 / 2.0, self.turn.sin_cos());
-        let (ex, ey) = ((w * c.abs() + h * s.abs()) * self.size, (w * s.abs() + h * c.abs()) * self.size);
+        let (w, h) = (w as f32 / 2.0, h as f32 / 2.0);
+        let (ex, ey) = (w * self.size, h * self.size);
         [self.x + w - ex, self.y + h - ey, self.x + w + ex, self.y + h + ey]
     }
 }
@@ -101,19 +100,19 @@ impl Look {
         if on.is_empty() || at.size <= 0.01 {
             return;
         }
-        if tone.1 == 0 && at.turn == 0.0 && at.size == 1.0 && at.x.fract() == 0.0 && at.y.fract() == 0.0 {
+        if tone.1 == 0 && at.size == 1.0 && at.x.fract() == 0.0 && at.y.fract() == 0.0 {
             return self.put(out, at.x as i32, at.y as i32, on);
         }
-        let (s, c) = (at.turn.sin() / at.size, at.turn.cos() / at.size);
+        // (the place in the tile goes on by `c` with each pixel to the right)
+        let c = 1.0 / at.size;
         let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
         let (cx, cy) = (at.x + hw, at.y + hh);
-        // (the place in the tile goes on by (c, -s) with each pixel to the right)
-        let (step_x, step_y) = ((c * ONE) as i32, (-s * ONE) as i32);
+        let step_x = (c * ONE) as i32;
         let (n, plate) = (on.width(), tone.of(self.plate));
         for y in on.y0..on.y1 {
             let (dx, dy) = (on.x0 as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            let sx = ((c * dx + s * dy + hw - 0.5) * ONE) as i32;
-            let sy = ((-s * dx + c * dy + hh - 0.5) * ONE) as i32;
+            let sx = ((c * dx + hw - 0.5) * ONE) as i32;
+            let sy = ((c * dy + hh - 0.5) * ONE) as i32;
             let row = y as usize * out.w;
             let row = &mut out.px[row + on.x0 as usize..row + on.x1 as usize];
             // which of its rows this one touches where it is over it
@@ -121,8 +120,7 @@ impl Look {
             if a >= b {
                 continue;
             }
-            let ends = [a, b - 1].map(|k| (sy + step_y * k) >> 16);
-            let (top, low) = (ends[0].min(ends[1]), ends[0].max(ends[1]) + 1);
+            let (top, low) = (sy >> 16, (sy >> 16) + 1);
             if low < 0 || top >= h {
                 continue;
             }
@@ -136,18 +134,17 @@ impl Look {
                 print = if from < to { (reaches(sx, step_x, from - 1, n).clamp(all.0, all.1), reaches(sx, step_x, to, n).clamp(all.0, all.1)) } else { (all.0, all.0) };
             }
             for k in (a..all.0).chain(all.1..b) {
-                self.edge(&mut row[k as usize], sx + step_x * k, sy + step_y * k, tone);
+                self.edge(&mut row[k as usize], sx + step_x * k, sy, tone);
             }
             row[all.0 as usize..print.0 as usize].fill(plate);
             row[print.1 as usize..all.1 as usize].fill(plate);
-            let (mut u, mut v) = (sx + step_x * print.0, sy + step_y * print.0);
+            let (mut u, line, fy) = (sx + step_x * print.0, (sy >> 16) as usize * w as usize, (sy >> 8 & 255) as u32);
             for p in &mut row[print.0 as usize..print.1 as usize] {
                 // (between these two columns every sample and those beside it are in the tile)
-                let at = (v >> 16) as usize * w as usize + (u >> 16) as usize;
+                let at = line + (u >> 16) as usize;
                 let (p00, p10, p01, p11) = (self.cv.px[at], self.cv.px[at + 1], self.cv.px[at + w as usize], self.cv.px[at + w as usize + 1]);
-                *p = tone.of(if p00 == p10 && p00 == p01 && p00 == p11 { p00 } else { between(p00, p10, p01, p11, (u >> 8 & 255) as u32, (v >> 8 & 255) as u32) });
+                *p = tone.of(if p00 == p10 && p00 == p01 && p00 == p11 { p00 } else { between(p00, p10, p01, p11, (u >> 8 & 255) as u32, fy) });
                 u += step_x;
-                v += step_y;
             }
         }
     }
@@ -165,7 +162,7 @@ impl Look {
         }
     }
 
-    /// It stands straight on whole pixels, at its own size: it is what it is.
+    /// It stands on whole pixels, at its own size: it is what it is.
     fn put(&self, out: &mut Canvas, x: i32, y: i32, on: Rect) {
         let w = self.shape.w;
         for py in on.y0.max(y)..on.y1.min(y + self.shape.h as i32) {
@@ -209,9 +206,6 @@ fn between(p00: Color, p10: Color, p01: Color, p11: Color, fx: u32, fy: u32) -> 
 mod tests {
     use super::*;
     use violet::{H, W};
-
-    /// As far as a tile turns while Home is edited (tremble.rs).
-    const TURNS: f32 = 0.7 * std::f32::consts::PI / 180.0;
 
     const GROUND: Color = 0xFFFF_FFFF;
     /// A tile with a name and a sign, as Home draws it on its ground.
@@ -262,7 +256,7 @@ mod tests {
         assert_eq!((on.get(24, 436), on.get(190, 700)), (0xFF30_5080, 0xFFF0_F0F0));
     }
 
-    /// Every pose near to rest is near to the picture at rest, and the nearer the more: nothing jumps as it comes to rest, wherever between two pixels it is and however it is turned.
+    /// Every pose near to rest is near to the picture at rest, and the nearer the more: nothing jumps as it comes to rest, wherever between two pixels it is.
     #[test]
     fn it_comes_to_rest_without_a_step() {
         let _held = fp::look::hold_worn();
@@ -274,16 +268,9 @@ mod tests {
         for k in 1..=12 {
             let k = k as f32 / 12.0;
             let mut c = paper(GROUND);
-            look.lay(&mut c, Pose { x: 200.0 + 1.5 * k, y: 600.0 - 0.8 * k, turn: 0.0, size: 1.0 }, Tone::OWN, all);
+            look.lay(&mut c, Pose { x: 200.0 + 1.5 * k, y: 600.0 - 0.8 * k, size: 1.0 }, Tone::OWN, all);
             let m = middle(&c);
             assert!((m[0] - still[0] - f64::from(1.5 * k)).abs() < 0.03 && (m[1] - still[1] + f64::from(0.8 * k)).abs() < 0.03, "{k}: {m:?} {still:?}");
-        }
-        for turn in [0.0002, 0.001, TURNS] {
-            let mut c = paper(GROUND);
-            look.lay(&mut c, Pose { turn, ..Pose::at(200.0, 600.0) }, Tone::OWN, all);
-            // (its middle stays; what is far from that goes on by as much as it is turned)
-            let m = middle(&c);
-            assert!((m[0] - still[0]).hypot(m[1] - still[1]) < f64::from(turn) * 60.0 + 0.03, "{turn}: {m:?} {still:?}");
         }
     }
 
@@ -294,15 +281,15 @@ mod tests {
         let look = Look::of(tile(332, 162), &Shape::of(332, 162), GROUND);
         let (w, h) = look.size();
         let all = Rect::new(0, 0, 720, 1600);
-        for (at, tone) in [Pose { x: 100.3, y: 300.7, turn: TURNS, size: 1.0 }, Pose { x: 100.0, y: 300.0, turn: -TURNS, size: 1.04 }, Pose { x: 90.5, y: 310.25, turn: 0.004, size: 0.41 }, Pose { x: -120.0, y: 1500.0, turn: -0.003, size: 1.0 }].into_iter().flat_map(|at| [(at, Tone::OWN), (at, Tone(0xFF00_0000, 17))]) {
+        for (at, tone) in [Pose { x: 100.3, y: 300.7, size: 1.0 }, Pose { x: 100.0, y: 300.0, size: 1.04 }, Pose { x: 90.5, y: 310.25, size: 0.41 }, Pose { x: -120.0, y: 1500.25, size: 1.0 }].into_iter().flat_map(|at| [(at, Tone::OWN), (at, Tone(0xFF00_0000, 17))]) {
             let (mut one, mut two) = (paper(0xFFFF_FFFF), paper(0xFFFF_FFFF));
             look.lay(&mut one, at, tone, all);
-            let (s, c) = (at.turn.sin() / at.size, at.turn.cos() / at.size);
+            let c = 1.0 / at.size;
             let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
             for y in 0..1600 {
                 for x in 0..720 {
                     let (dx, dy) = (x as f32 + 0.5 - at.x - hw, y as f32 + 0.5 - at.y - hh);
-                    let (u, v) = (c * dx + s * dy + hw - 0.5, -s * dx + c * dy + hh - 0.5);
+                    let (u, v) = (c * dx + hw - 0.5, c * dy + hh - 0.5);
                     if u > -1.0 && v > -1.0 && u < w as f32 && v < h as f32 {
                         look.edge(&mut two.px[y * 720 + x], (u * ONE) as i32, (v * ONE) as i32, tone);
                     }
@@ -316,7 +303,7 @@ mod tests {
     /// cargo test --release … piece -- --ignored --nocapture
     #[test]
     #[ignore = "a measurement"]
-    fn what_ten_tiles_that_turn_cost() {
+    fn what_ten_tiles_that_move_cost() {
         let _held = fp::look::hold_worn();
         let shape = Shape::of(332, 332);
         let looks: Vec<Look> = (0..10).map(|_| Look::of(tile(332, 332), &shape, GROUND)).collect();
@@ -325,9 +312,9 @@ mod tests {
         let t = std::time::Instant::now();
         for f in 0..120 {
             for (i, look) in looks.iter().enumerate() {
-                look.lay(&mut c, Pose { turn: crate::tremble::angle(i, f64::from(f) * 1000.0 / 60.0) as f32, ..Pose::at(24.0 + (i % 2) as f32 * 340.0, 96.0 + (i / 2) as f32 * 340.0) }, Tone::OWN, all);
+                look.lay(&mut c, Pose::at(24.3 + (i % 2) as f32 * 340.0, 96.4 + (i / 2) as f32 * 340.0 + f as f32), Tone::OWN, all);
             }
         }
-        println!("ten tiles that turn: {:.3} ms a picture", t.elapsed().as_secs_f64() * 1000.0 / 120.0);
+        println!("ten tiles that move: {:.3} ms a picture", t.elapsed().as_secs_f64() * 1000.0 / 120.0);
     }
 }

@@ -599,7 +599,7 @@ pub struct Music {
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: None, carry: Glide::at(0.), carry_right: false, hold: Swipe::default(), presses: Default::default(), notches: Default::default(), st: Default::default() }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY), on_keys: false, stale: false, kept: Vec::new(), thrown: None, carry: Glide::at(0.), carry_right: false, hold: Swipe::default(), presses: Default::default(), notches: Default::default(), st: Default::default() }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
@@ -776,7 +776,7 @@ impl Music {
 
     fn set_typing(&mut self, on: bool) {
         if on && !self.typing {
-            self.keys = Keyboard::with_action("search");
+            self.keys = Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY);
         }
         // the keyboard rises and falls by itself; the deck's key rides on it (round 18)
         if on { self.keys.show() } else if self.typing { self.keys.hide() }

@@ -409,7 +409,7 @@ impl Cloth {
         }
         if self.base.moving() {
             let was = self.base.value;
-            self.base.step(dt, &CLOSES_UP, 0.05);
+            self.base.step_evenly(dt, &CLOSES_UP, crate::liquid::PACE);
             if self.stop == Stop::Keys && !self.held {
                 self.gets_longer(self.base.value - was);
             }

@@ -21,6 +21,8 @@ pub struct Head {
     seen: f32,
     /// How much of `SLACK` a finger that turned has used up.
     slack: f32,
+    /// How far the page went in its last picture, the way it was going: a finger that stops all at once was thought to go on for a moment, and is taken back by no more than three quarters of that.
+    ran: f32,
     /// On its way to a side, and whether the page goes with it.
     way: Motion,
     along: bool,
@@ -41,11 +43,16 @@ impl Head {
         let was = (self.up(), list.shown());
         let at = list.offset().min(max);
         let mut by = at - self.seen;
+        // (it stopped all at once: it is taken back, and has not turned)
+        let ran = std::mem::replace(&mut self.ran, by);
+        if self.up >= high && by < 0.0 && ran > 0.0 {
+            by += by.abs().min(0.75 * ran);
+        }
         if self.up >= high && by < 0.0 || self.up <= 0.0 && by > 0.0 && self.seen > 0.0 {
             let takes = by.abs().min(SLACK - self.slack);
             self.slack += takes;
             by -= takes.copysign(by);
-        } else {
+        } else if by != 0.0 {
             self.slack = 0.0;
         }
         self.up = (self.up + by).clamp(0.0, high).min(at);
@@ -108,7 +115,12 @@ mod tests {
             Page { list: Scroller::new(800.0, max), head: Head::default(), max, now: Instant::now() }
         }
         /// The finger has it there.
+        /// (A finger stands for a picture before it turns; one that stops all at once is `stops`.)
         fn at(&mut self, off: f32) -> f32 {
+            self.head.follow(&mut self.list, self.max, HIGH, false, false, self.now);
+            self.stops(off)
+        }
+        fn stops(&mut self, off: f32) -> f32 {
             self.list.set(off);
             self.head.follow(&mut self.list, self.max, HIGH, false, false, self.now);
             self.head.up()
@@ -147,9 +159,10 @@ mod tests {
             let way = p.rests();
             assert_eq!(way.last(), Some(&[to, 900.0 - back]), "the page stays");
             assert!(way.windows(2).all(|w| (w[1][0] - w[0][0]) * (to - (HIGH - back)) >= 0.0), "never back: {way:?}");
-            // (no step of a single pixel after a pause at its end)
-            let steps: Vec<bool> = way.windows(2).skip(2).map(|w| w[0][0] != w[1][0]).collect();
-            assert!(steps.iter().rev().skip(1).all(|s| *s), "it comes to rest evenly: {way:?}");
+            // (it slows down for its last pixels, and never stands for two pictures before it is there)
+            let mut steps: Vec<bool> = way.windows(2).skip(2).map(|w| w[0][0] != w[1][0]).collect();
+            while steps.pop_if(|s| !*s).is_some() {}
+            assert!(steps.windows(2).all(|w| w[0] || w[1]), "it comes to rest evenly: {way:?}");
         }
         // it is the page's own first part: both go
         for (off, to) in [(30.0, 0.0), (110.0, HIGH)] {
@@ -164,6 +177,14 @@ mod tests {
         assert_eq!(p.rests(), [[50.0, 50.0]]);
         p.at(20.0);
         assert_eq!(p.rests().last(), Some(&[0.0, 0.0]));
+    }
+
+    /// A finger that stops all at once was thought to go on for one picture, and is taken back: that brings no head. (28 December: a strip of it came, as wide as the page had been fast.)
+    #[test]
+    fn a_finger_that_stops_has_not_turned() {
+        let mut p = Page::new(3000.0);
+        assert_eq!([300.0, 325.0, 350.0, 334.5, 334.5, 334.5].map(|o| p.stops(o)), [140.0; 6]);
+        assert_eq!([330.5, 320.5, 310.5].map(|o| p.stops(o)), [140.0, 130.0, 120.0], "and turned after that it comes as ever");
     }
 
     #[test]

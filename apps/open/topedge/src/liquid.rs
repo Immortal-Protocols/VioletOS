@@ -66,6 +66,9 @@ const LEANS_OUT: f32 = 0.8;
 const PARTS: [Spring; 2] = [spring(0.46, 0.94), spring(0.40, 1.0)];
 const JOINS: [Spring; 2] = [spring(0.22, 1.0), spring(0.24, 1.0)];
 
+/// What moves by points says so to its spring, which then brakes over the last of them and ends without a pause (faceplate/spring.rs `step_evenly`).
+pub const PACE: f32 = 30.0;
+
 pub struct Liquid {
     pub x: Motion,
     pub w: Motion,
@@ -82,7 +85,7 @@ pub struct Liquid {
     pub night: bool,
     /// What is pulled down (cloth.rs). While it is no lower than what hangs from the edge by itself both are one liquid; further down it is all.
     pub cloth: Cloth,
-    /// The word beside the camera, opened (isle.rs): as far as that is, what hangs here is on its way to all of the edge.
+    /// The word beside the camera, opened (isle.rs): as far as that is, what hangs here is on its way to beside the glass.
     pub isle: Isle,
 }
 
@@ -178,7 +181,7 @@ impl Liquid {
         let with = self.with;
         for (m, (response, damping)) in self.each().into_iter().zip(with) {
             if m.moving() {
-                m.step(dt, &spring(response, damping), 0.02);
+                m.step_evenly(dt, &spring(response, damping), PACE);
             }
         }
         if self.bow.moving() {
@@ -187,7 +190,7 @@ impl Liquid {
         let by = if self.drop[1].target > 0.0 { &PARTS } else { &JOINS };
         for (m, s) in self.drop.iter_mut().zip(by) {
             if m.moving() {
-                m.step(dt, s, 0.02);
+                m.step_evenly(dt, s, PACE);
             }
         }
         // the underside is heavy: it runs ahead when the body falls and stays behind when it rises, so it is always round
@@ -218,7 +221,11 @@ impl Liquid {
 
     /// What hangs from the edge by itself, as it is at this moment.
     pub fn shape(&self) -> Shape {
-        self.isle.shape(Shape { x: self.x.value, w: self.w.value + LEANS_OUT * self.leans, h: self.h.value + self.leans, r: self.r.value, k: self.k.value })
+        self.isle.shape(self.word())
+    }
+    /// The same before any of it is opened.
+    pub fn word(&self) -> Shape {
+        Shape { x: self.x.value, w: self.w.value + LEANS_OUT * self.leans, h: self.h.value + self.leans, r: self.r.value, k: self.k.value }
     }
 
     /// The lowest point it reaches.
@@ -400,7 +407,7 @@ impl Field {
     /// How long a step along a row may be, as a share of what the field says: it is a distance, but steeper where the underside slopes,
     /// and along what is pulled down. A step too long lands beyond the outline, and the row ends in a tooth.
     fn stride(&self) -> f32 {
-        let slope = 2.0 * self.bow.abs() / self.w + 1.5 * self.hill.0 / self.hill.1;
+        let slope = 2.0 * self.bow.abs() / self.w + isle::STEEPEST * self.hill.0 / self.hill.1;
         (if self.belly.is_some() { 0.5 } else if self.corners { 0.8 } else if self.sheet.is_some() { 0.6 } else { 1.0 }) / (1.0 + slope * slope).sqrt()
     }
 

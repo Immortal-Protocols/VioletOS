@@ -185,6 +185,7 @@ Added while building, not drawn and not seen by the owner yet:
 - My Violet is 381, "looks good". Your apps are rows, never phones with pictures of apps in them (410). 386 "looks good". Battery and storage are one
   shape each (411, 412) instead of 387, which was "weird".
 - A pressed letter of the keyboard is one soft shape over the finger, with more room round the letter (396).
+- The keyboard is 896 (one tone, larger letters); 897 is Round keys in the OS Store. It comes in 0.40 s and goes in 0.36, one thing with what stands on it (907).
 - Nothing Violet says of itself stands at the top of its own page.
 
 25 December, at night (version 15 of the canvas, 414 to 434, and the same in the phone):
@@ -339,7 +340,7 @@ Added while building, not drawn and not seen by the owner yet:
   not opinionated and unsmooth.)
 - **Behind a box, a menu, what is opened at the thumb**: "only a shade" (764). "The blurred background on the phone is too much."
 - **The charge has its figure in it** (765, "good"), also while it charges; "I don't like the white charging bolt with the black corner".
-- **On Home a hold makes all of them move** (773). No body over a held tile (770 is out); at the foot Remove and Open source, "don't say delete, just remove".
+- **On Home, once one tile is held, all of them can be moved** (773), and nothing wiggles (28 December, of 885: "without the wiggle it's just better"). No body over a held tile (770 is out); at the foot Remove and Open source, "don't say delete, just remove".
 - **The volume** stands upright where its keys are (791); in its card (790) it is in the OS Store. No round thing at the lower edge of Violet when the slim control center is pulled on (792).
 - **What slides under the edge** slides under "the black liquid", never under grey.
 - **Marked text has square ends**: "that box is rounded when fully selected" makes no sense.

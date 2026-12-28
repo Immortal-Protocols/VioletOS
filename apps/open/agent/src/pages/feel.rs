@@ -141,6 +141,57 @@ fn a_key_answers_the_finger_as_it_comes_down() {
     assert!(look(&h) == rest && h.frame(16) != Drew::Whole && h.a.composer.view.stirs.get() == 0, "then nothing of it moves");
 }
 
+/// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). The field and the keyboard are one thing: seen on the glass, the first row of keys begins 12 under the field in every picture
+/// of coming, going and turning round in the middle, in a talk and where one looks for a chat, with both keyboards. (KEYS_FILM=1 with AGENT_SCREEN_OUT: every picture of it.)
+#[test]
+fn the_field_and_the_keyboard_are_one_thing_all_the_way() {
+    let _look = studio();
+    let film = std::env::var("KEYS_FILM").is_ok();
+    for (which, scene) in [("own", "talk"), ("round", "talk"), ("own", "chats")] {
+        fp::look::put_on("keyboard", which);
+        let (a, ..) = shown(scene, &Typography::load());
+        let mut h = Hand::new(a);
+        h.frame(16);
+        let seeks = scene == "chats";
+        // (where the field's ground ends in its middle, and where the first key under it begins, on the row of its middle: device px)
+        let see = |h: &Hand, foot: f32| {
+            let light = |x: i32, y: i32| h.cv.get(x, y) & 0xff > 0x10;
+            let end = (fp::px(foot) - 8..1600).find(|y| !light(fp::px(180.), *y)).unwrap_or(1600);
+            // (a key is light all the way down; a line of the page, which is seen for a little under the field, is not)
+            let key = |y: &i32| (*y..(*y + 30).min(1600)).all(|y| light(fp::px(21.), y));
+            (end, (end..1600).find(key).filter(|y| *y < 1570 || y - end == 24))
+        };
+        let (mut n, mut seen, mut stood) = (0, 0, Vec::new());
+        for (up, pictures) in [(true, 9), (false, 6), (true, 40), (false, 40)] {
+            if seeks { h.a.composer.view.seeking = up } else { h.a.composer.typing = up }
+            h.a.dirty = true;
+            for _ in 0..pictures {
+                h.now += Duration::from_micros(16_667);
+                draw(&h.a, &mut h.cv, &h.f, h.now);
+                let is = if seeks { h.a.composer.view.seeks.get().value() } else { h.a.composer.kb.get().value() };
+                let (end, key) = see(&h, compose::floor(is));
+                assert_eq!(end, fp::px(compose::floor(is)), "{which} {scene}, picture {n}: the field's foot");
+                if let Some(key) = key {
+                    assert_eq!(key - end, 24, "{which} {scene}, picture {n}: the keys are as far from the field as they were");
+                    seen += 1;
+                } else {
+                    assert!(end > 1600 - 26 - 30, "{which} {scene}, picture {n}: no keys under the field at {end}");
+                }
+                stood.push(end);
+                if film && !seeks && which == "own" {
+                    picture(&h.cv, &format!("keys-{n:03}"));
+                }
+                n += 1;
+            }
+        }
+        // (it goes all the way, never past its place, and softly at both ends)
+        assert!(seen > 60 && stood[54] == fp::px(compose::floor(1.)) && stood[94] == 1576, "{which} {scene}: {seen} {stood:?}");
+        let last: Vec<i32> = stood[54..].windows(2).map(|w| w[1] - w[0]).filter(|d| *d != 0).collect();
+        assert!(last.iter().all(|d| *d > 0) && last[last.len() - 1] <= 3 && last[0] <= 12, "{which} {scene}: {last:?}");
+    }
+    fp::look::put_on("keyboard", "own");
+}
+
 /// Every key of every page, down and up again: each frame is right, and nothing goes on after it.
 #[test]
 fn every_key_of_every_page_can_be_pressed_and_rests_again() {

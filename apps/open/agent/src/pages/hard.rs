@@ -672,7 +672,7 @@ mod tests {
             assert!(last == sol.1 + sol.3 && first > last, "{ways:?}");
             let steps: Vec<f32> = ways.windows(2).map(|w| w[0] - w[1]).collect();
             let rests = steps.iter().rposition(|s| *s != 0.).unwrap();
-            assert!(rests < 28 && steps[..=rests].iter().all(|s| *s > 0.), "one way, and no pause before it is there: {steps:?}");
+            assert!(rests < 28 && steps[..=rests].windows(2).all(|w| w[0] + w[1] > 0. && w[0] >= 0.), "one way, and no pause before it is there: {steps:?}");
             assert_eq!((h.a.composer.view.hard.borrow().all.len(), word(&h).as_str()), (1, "Medium"));
             // and its level is set in the same list
             let (x, y) = h.down_on(&Hit::Level);
@@ -713,7 +713,7 @@ mod tests {
             let way = if more > 0. { -1. } else { 1. };
             let steps: Vec<f32> = tops.windows(2).map(|w| (w[1] - w[0]) * way).collect();
             let rests = steps.iter().rposition(|s| *s != 0.).unwrap();
-            assert!(steps[..=rests].iter().all(|s| *s > 0.), "{model}: one way, and no pause: {steps:?}");
+            assert!(steps[..=rests].windows(2).all(|w| w[0] + w[1] > 0. && w[0] >= 0.), "{model}: one way, and no pause: {steps:?}");
             assert_eq!(h.there(&Hit::Level), more > 0.);
         }
     }

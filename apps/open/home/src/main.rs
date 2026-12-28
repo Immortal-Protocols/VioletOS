@@ -29,8 +29,6 @@ mod sits;
 mod stage;
 mod tile;
 mod trail;
-#[allow(dead_code)] // (all but how a tile turns is the Arcade's)
-mod tremble;
 mod ui;
 mod update_card;
 mod whats_new;
@@ -771,7 +769,7 @@ fn apply_reloaded_layout(
     if !external {
         let _ = record_home_installations(&mut home.layout, installed);
     }
-    s.apps = home.layout.visible(installed, visit);
+    s.apps = shown_once(home, s, installed, visit);
     names_loader(&mut home.layout, &s.apps);
     if snap.differs_from(home, s, false) {
         home.clear_tile_cache();
@@ -980,11 +978,31 @@ fn take_build(home: &mut bento::Home, s: &mut ui::State, build: Option<violet::f
 fn has_come(home: &mut bento::Home, s: &mut ui::State, build: Option<&violet::faceplate::building::Build>, installed: &[ui::App]) {
     let Some(title) = build.filter(|b| s.build.is_some() && matches!(b.stage, violet::faceplate::building::Stage::Ready | violet::faceplate::building::Stage::Installing)).map(|b| b.title.clone()) else { return };
     let among = |apps: &[ui::App]| apps.iter().any(|a| a.title == title);
-    if among(installed) && !among(&s.apps) {
+    if among(installed) && !among(&s.apps) && home.tried.as_ref() != Some(&title) {
         build::arrives(&title);
         s.built = Some((title.clone(), Instant::now()));
         home.come = Some(title);
     }
+}
+
+/// The apps that have a tile. One that came while it was still being made was only tried there (her Mac's own preview does that, on the phone it shows): it has no tile beside that of its build
+/// until it is installed.
+fn shown_once(home: &mut bento::Home, s: &ui::State, installed: &[ui::App], visit: usize) -> Vec<ui::App> {
+    let mut apps = home.layout.visible(installed, visit);
+    match &s.build {
+        None => home.tried = None,
+        Some(b) => {
+            let there = |apps: &[ui::App]| apps.iter().any(|a| a.title == b.title);
+            if home.tried.as_ref() != Some(&b.title) {
+                let made = matches!(b.stage, violet::faceplate::building::Stage::Building | violet::faceplate::building::Stage::Queued);
+                home.tried = (made && there(&apps) && !there(&s.apps)).then(|| b.title.clone());
+            }
+        }
+    }
+    if let Some(title) = &home.tried {
+        apps.retain(|a| a.title != *title);
+    }
+    apps
 }
 
 /// The same from a poll. One read before Home itself read it again (an app was installed since: `epochs`, the poll's
@@ -1343,7 +1361,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
     let mut stage = stage::Stage::default();
     let mut ahead = true;
     // frames, the time drawing them, the first and the last: for the log
-    let mut tremble_meter = (0u32, Duration::ZERO, Instant::now(), Instant::now());
+    let mut edit_meter = (0u32, Duration::ZERO, Instant::now(), Instant::now());
     // the tiles' physics: thrown, and past the foot it gives and comes back (the top is the
     // way to search, so the tiles stop there)
     let mut grid = violet::faceplate::scroll::Scroller::new(grid_view(), 0.0).hard_start(true);
@@ -1416,7 +1434,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                 Some(app_remove::Came::Stays { id, title, why }) => {
                     println!("home: {id} stays: {why}");
                     violet::top::say("stays", &violet::top::Say::note(&format!("{title} could not be removed"), &why).sign(&format!("app:{id}")));
-                    s.apps = home.layout.visible(&installed, visit);
+                    s.apps = shown_once(&mut home, &s, &installed, visit);
                     home.arrange_for(&s.apps, &s);
                     if home.editing { board.changes(&home, &s, now) } else { owe_draw = true }
                 }
@@ -1448,7 +1466,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
         let need_paced = focused
             && ((pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.gliding() && !p.held())))
                 || grid.moving()
-                || (home.editing && renaming.is_none())
+                || (home.editing && renaming.is_none() && !board.rests(&home))
                 || home.bins.moving()
                 || drag_was_scroll.is_some()
                 || landing.is_some()
@@ -1717,7 +1735,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                     home.scroll = 0.0;
                     grid.set(0.0);
                 }
-                s.apps = home.layout.visible(&installed, visit);
+                s.apps = shown_once(&mut home, &s, &installed, visit);
                 if let Some(n) = &news {
                     // (the names given here (rename.rs) or in My Violet)
                     home.layout.names = n.found.names_of(&s.apps);
@@ -2019,7 +2037,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                     home.scroll = 0.0;
                     grid.set(0.0);
                 }
-                s.apps = home.layout.visible(&installed, visit);
+                s.apps = shown_once(&mut home, &s, &installed, visit);
                 if moved || prev_snap.apps != s.apps {
                     slid = Some(Instant::now());
                 }
@@ -2065,7 +2083,6 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
             }
             // the Rename sheet: its keyboard, Save and Cancel (nothing while it rises or falls)
             Ok(e) if renaming.is_some() && (matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) || violet::keyboard::from_event(&e).is_some()) => {
-                let now = Instant::now();
                 let Some(r) = renaming.as_mut() else { continue };
                 if r.moving() || r.closing {
                     rename_keys = false;
@@ -2141,7 +2158,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                                 home.draw(&mut r.under, &fonts, &s, t);
                             }
                         }
-                        r.close(now);
+                        r.close();
                         rename_keys = false;
                     }
                 }
@@ -2295,7 +2312,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                     unblur(&mut c);
                     s.pressed = None;
                     home.editing = true;
-                    board.begins(&home, &s, true, now);
+                    board.begins(&home, &s, true);
                 }
                 // (a finger that is not at the foot is Home's, once that is over)
                 if board.ending() && !board.has_finger(&home, &e) {
@@ -3246,7 +3263,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
             s.pressed = None;
             home.editing = true;
             home.arrange_for(&s.apps, &s);
-            board.begins(&home, &s, false, now);
+            board.begins(&home, &s, false);
             if let (Some(i), Some(d)) = (lifts, drag.take()) {
                 println!("home: {} is held", s.apps[i].name);
                 let size = press_was.filter(|p| p.0 == s.apps[i].name).map_or((1.0, 0.0), |p| p.1);
@@ -3265,7 +3282,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
             }
         }
         // the tiles can be moved: each of them where it is now, and the foot over them
-        if home.editing && renaming.is_none() && frame_due {
+        if home.editing && renaming.is_none() && frame_due && !board.rests(&home) {
             let (now, drawing) = (frame_now, Instant::now());
             home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
             board.frame(&mut c, &mut home, &mut s, &fonts, now);
@@ -3280,15 +3297,15 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
             let all = c.bounds();
             show(&mut c, &mut screen, all, &home, &s);
             showed_frame = true;
-            if tremble_meter.0 == 0 {
-                tremble_meter.2 = drawing;
+            if edit_meter.0 == 0 {
+                edit_meter.2 = drawing;
             }
-            tremble_meter = (tremble_meter.0 + 1, tremble_meter.1 + drawing.elapsed(), tremble_meter.2, Instant::now());
+            edit_meter = (edit_meter.0 + 1, edit_meter.1 + drawing.elapsed(), edit_meter.2, Instant::now());
         }
-        if !home.editing && tremble_meter.0 > 0 {
-            let (n, drew, first, last) = tremble_meter;
-            println!("home: tremble {} frames, drawn avg {:.1} ms, a frame every {:.1} ms", n, drew.as_secs_f64() * 1000.0 / n as f64, last.duration_since(first).as_secs_f64() * 1000.0 / (n.max(2) - 1) as f64);
-            tremble_meter = (0, Duration::ZERO, Instant::now(), Instant::now());
+        if !home.editing && edit_meter.0 > 0 {
+            let (n, drew, first, last) = edit_meter;
+            println!("home: edit mode {} frames, drawn avg {:.1} ms, a frame every {:.1} ms", n, drew.as_secs_f64() * 1000.0 / n as f64, last.duration_since(first).as_secs_f64() * 1000.0 / (n.max(2) - 1) as f64);
+            edit_meter = (0, Duration::ZERO, Instant::now(), Instant::now());
         }
         if foot_moves && !showed_frame && !home.editing {
             // (nothing of Home was drawn: where the foot lay it is still in `c`. Said to be drawn anew, that was kept as Home's own, and once the foot had gone half of it stood there and went along with the tiles)
@@ -3299,7 +3316,6 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
         if let Some(r) = renaming.as_mut().filter(|r| r.moving() && frame_due) {
             let now = frame_now;
             r.drawn = now;
-            r.y.advance(now);
             r.keyboard.advance(now);
             let all = c.bounds();
             if r.gone() {
@@ -3307,6 +3323,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                 unblur(&mut c);
                 c.copy_rows(&r.under, 0, c.h as i32);
                 stage.keep_screen(r.under);
+                board.again();
                 if throws.keeps() && !home.editing {
                     board.foot(&mut home, &s, frame_now);
                 }
@@ -3610,7 +3627,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                 moved |= take_polled_build(&mut home, &mut s, update.build, (snap_epoch, apps_epoch), boot_at);
                 if snap_epoch == apps_epoch {
                     installed = update.apps;
-                    s.apps = home.layout.visible(&installed, visit);
+                    s.apps = shown_once(&mut home, &s, &installed, visit);
                 } else {
                     last_status = Instant::now() - STATUS_PERIOD;
                 }
@@ -3775,7 +3792,7 @@ mod preview {
         let mut under = Canvas::new(W, H);
         under.copy_rows(&page, 0, H as i32);
         let mut name = super::rename::Rename::open("calculator", "Calculator", "Calculator", under, t0);
-        (0..120).for_each(|n| { name.y.advance(t0 + Duration::from_millis(16 * n)); });
+        (0..120).for_each(|n| { name.keyboard.advance(t0 + Duration::from_millis(16 * n)); });
         let mut cv = Canvas::new(W, H);
         std::thread::sleep(Duration::from_millis(700));
         let all = cv.bounds();
@@ -4581,11 +4598,12 @@ mod preview {
             home.draw(&mut rest, &fonts, &s, all);
             let (mut board, t0) = (super::board::Board::default(), Instant::now());
             home.editing = true;
-            board.begins(&home, &s, false, t0);
+            board.begins(&home, &s, false);
             board.foot(&mut home, &s, t0);
             let at = |f: u32| t0 + Duration::from_micros(u64::from(f) * 16_667);
             (0..60).for_each(|f| board.frame(&mut c, &mut home, &mut s, &fonts, at(f)));
-            assert!(c.px[..] != rest.px[..], "they turn");
+            assert!(c.px[..] != rest.px[..], "the foot is there");
+            assert!(board.rests(&home), "and nothing moves");
             board.end(&mut home, &s, at(60));
             let mut f = 60;
             while !board.over() {

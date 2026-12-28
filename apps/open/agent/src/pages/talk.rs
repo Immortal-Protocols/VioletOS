@@ -900,7 +900,7 @@ fn talk<'a>(p: &mut Pen, a: &'a Agent, title: &str, items: Vec<Item<'a>>, bar: f
             let mut seen = 1.;
             if let Some((_, at)) = came.filter(|c| c.0 == n) {
                 let t = p.now.saturating_duration_since(at).as_secs_f32();
-                (y, seen) = (y + motion::evenly(t, |t| 18. * (1. - comes(t))), comes(t));
+                (y, seen) = (y + motion::left(t, &COMES_UP, 18.), comes(t));
             }
             if matches!(it.item, Item::Its(_, Some(_)) | Item::Thinks(..) | Item::Works { .. }) {
                 from = Some(y - off);
@@ -937,6 +937,9 @@ fn talk<'a>(p: &mut Pen, a: &'a Agent, title: &str, items: Vec<Item<'a>>, bar: f
         v.stood.set(from);
     }
 }
+
+/// A line that comes gets its light and goes up to its place as one.
+const COMES_UP: fp::tokens::Spring = fp::spring::spring(0.34, 1.);
 
 /// How far something new has come after `t` seconds.
 pub(super) fn comes(t: f32) -> f32 {

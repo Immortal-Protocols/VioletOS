@@ -70,6 +70,8 @@ pub struct Say {
     pub taps: Option<(u16, u16)>,
 }
 
+/// As long as what is said may be, all of it (bytes): 600 with its key.
+const LINE: usize = 560;
 impl Say {
     fn of(what: What) -> Self {
         Say { what, sign: String::new(), stay_s: 0, open: String::new(), taps: None }
@@ -182,7 +184,7 @@ impl Say {
                     With::Share(p) => put("p", p.to_string()),
                 }
             }
-            What::Note { title, line, key, light, share, then, runs, steps } => {
+            What::Note { title, line, key, light, share, then, runs, .. } => {
                 put("t", q(title));
                 put("l", q(line));
                 if !key.is_empty() {
@@ -194,18 +196,6 @@ impl Say {
                 }
                 if *runs {
                     put("r", "true".into());
-                }
-                if !steps.is_empty() {
-                    // ("x Reading|> Writing|. Trying")
-                    let all: Vec<String> = steps.iter().map(|(w, s)| {
-                        let mark = match s {
-                            Step::Done => 'x',
-                            Step::Now => '>',
-                            Step::Next => '.',
-                        };
-                        format!("{mark} {}", w.chars().take(36).collect::<String>())
-                    }).collect();
-                    put("st", quote(&all.join("|")));
                 }
             }
             What::Ask { title, line, no, yes } => {
@@ -241,6 +231,25 @@ impl Say {
         if let Some((x, y)) = self.taps {
             put("x", x.to_string());
             put("y", y.to_string());
+        }
+        // ("x Reading|> Writing|. Trying": last, and all of them as long as there is room for. The top edge has two lines for one; at 36 letters no second line ever came there)
+        if let What::Note { steps, .. } = &self.what {
+            let all = |most: usize| {
+                let each = steps.iter().map(|(w, s)| {
+                    let mark = match s {
+                        Step::Done => 'x',
+                        Step::Now => '>',
+                        Step::Next => '.',
+                    };
+                    let word: String = w.chars().take(most).collect();
+                    if word.len() < w.len() { format!("{mark} {}…", word.trim_end()) } else { format!("{mark} {word}") }
+                });
+                quote(&each.collect::<Vec<_>>().join("|"))
+            };
+            let room = LINE.saturating_sub(out.len());
+            if let Some(all) = (12..=80).rev().map(all).find(|all| all.len() <= room).filter(|_| !steps.is_empty()) {
+                out.push_str(&format!(",\"st\":{all}"));
+            }
         }
         out + "}"
     }
@@ -531,6 +540,12 @@ mod tests {
         }
         assert_eq!(Say::read("Thinking"), None);
         assert_eq!(Say::read("{\"s\":\"ring\"}"), None);
+        // a step has room for two lines of the top edge; where four long ones have not, each is as long as the others, and says that there was more
+        let step = "Choose one die or two, and keep that for the next time somebody throws";
+        assert!(Say::note("Dice", "Violet makes it").share(4, "Building").steps(&[(step, Step::Now); 4]).wire().contains(&format!("> {step}|> {step}")));
+        let long = Say::note(&"t".repeat(80), "Violet makes it").sign("made").opens("/apps/agent").share(4, "Building").steps(&[(&"\"ü".repeat(60), Step::Now), ("Short", Step::Next), (&"b".repeat(200), Step::Next), (&"c".repeat(200), Step::Next)]).wire();
+        let Some(Say { what: What::Note { steps, .. }, .. }) = Say::read(&long) else { panic!("{long}") };
+        assert!(long.len() < 580 && long.len() > 500 && steps.len() == 4 && steps[1].0 == "Short" && [0, 2, 3].iter().all(|i| steps[*i].0.ends_with('…')), "{} {long}", long.len());
         let long = Say::note(&"ä\n".repeat(400), &"\"".repeat(400)).sign("ring").key("Open").wire();
         assert!(!long.contains('\n') && long.len() < 560, "{}", long.len());
     }

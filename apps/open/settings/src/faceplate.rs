@@ -1782,7 +1782,7 @@ impl Menu {
         Self {
             stamp: 0,
             fonts: Typography::load(),
-            keys: Keyboard::with_action("search"),
+            keys: Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY),
             search: String::new(),
             typing: false,
             stack: vec![(Page::Root, 0.0)],
@@ -1831,7 +1831,7 @@ impl Menu {
     /// away under the new one, rather than falling over the page that arrives.
     fn keys_go_with_the_page(&mut self) {
         self.typing = false;
-        self.keys = Keyboard::with_action("search");
+        self.keys = Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY);
     }
 
     pub fn cancel_emoji_touch(&mut self) {
@@ -2924,7 +2924,7 @@ impl Menu {
             if !self.typing {
                 // the keyboard rises from the bottom edge
                 if !self.keys.moving() {
-                    self.keys = Keyboard::with_action("search");
+                    self.keys = Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY);
                 }
                 self.keys.show();
             }

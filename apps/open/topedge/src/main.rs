@@ -121,6 +121,9 @@ struct Pictures {
     sign_at: Option<[i32; 4]>,
     isle: Canvas,
     isle_of: String,
+    /// The same as it goes along with the edge, and how far off its place that is.
+    isle_on: Canvas,
+    isle_off: [f32; 2],
     /// What stands in the volume at the side, and what that took of the glass in the last frame.
     loud: (Canvas, Rect),
     /// What the mark of a touch took in the last frame, and how far down anything reaches.
@@ -133,21 +136,19 @@ struct Pictures {
 /// a word at rest is only half there.
 #[derive(Default)]
 struct Aside([bool; 3]);
-/// From where on each of the three stands, from the middle of the glass (system/compositor/status_band.rs `signs`): the time, which ends at 58 at the latest (the charge begins further out, at 129), the signal, Wi-Fi.
+/// From where on each of the three stands, from the middle of the glass (system/compositor/status_band.rs `signs`): the time, which ends at 58 at the latest (the charge begins further out, at 129), the signal, Wi-Fi. (While it charges the charge is
+/// a little shorter and the last two stand 2 further out: the black is no nearer to them then.)
 const STANDS: [f32; 3] = [122.0, 79.5, 102.0];
-/// While it charges there is a bolt in the charge, which is wider by as much, and the signal and Wi-Fi stand so much further in.
-const BOLT: f32 = 6.0;
 /// The black comes no nearer to one that stays than this. And over so much of its way one that goes gets paler, down to that far from it.
 const CLEAR: f32 = 6.5;
 const PALER: (f32, f32) = (22.0, 4.0);
 impl Aside {
-    /// `reaches`: how far from the middle the black goes now, and will; `tip`: how far down what is pulled goes, and `deep` how far it is down at a place, to both sides of the middle; `charges`: the bolt is there.
-    fn band(&mut self, (reaches, will): (f32, f32), charges: bool, tip: f32, deep: impl Fn(f32) -> f32) -> i32 {
+    /// `reaches`: how far from the middle the black goes now, and will; `tip`: how far down what is pulled goes, and `deep` how far it is down at a place, to both sides of the middle.
+    fn band(&mut self, (reaches, will): (f32, f32), tip: f32, deep: impl Fn(f32) -> f32) -> i32 {
         use cloth::belly::smooth;
         let part = |a: f32, b: f32, v: f32| (15.0 * smooth(a, b, v)).round() as i32;
         let mut gone = [0; 3];
-        for (i, ((away, at), gone)) in self.0.iter_mut().zip(STANDS).zip(&mut gone).enumerate() {
-            let at = if charges && i > 0 { at - BOLT } else { at };
+        for ((away, at), gone) in self.0.iter_mut().zip(STANDS).zip(&mut gone) {
             *away = will > at - CLEAR || *away && reaches > at - PALER.0;
             *gone = if *away { part(at - PALER.0, at - PALER.1, reaches) } else { 0 }.max(part(0.0, 15.0, deep(at)));
         }
@@ -176,6 +177,8 @@ const BEHIND: (f32, f32, f32) = (740.0, 76.0, 18.0);
 const READ: u32 = 8;
 const COMES: f32 = 9.0;
 
+/// There is no hill under what stands there.
+const FLAT: (i32, i32) = (i32::MAX, 0);
 /// How a picture is seen: whose it is (since when it stands there), how much of it, how far out of focus (how much of the soft picture of it is laid, of 256; what is pulled down has its own way with that); how many rows of it are
 /// its own; and how much there is yet of its foot (`card::answers_yet`).
 #[derive(Clone, Copy, PartialEq)]
@@ -245,8 +248,10 @@ impl Pictures {
             thumb: None,
             sign: Canvas::new((her::ROOM * SCALE) as usize, (her::ROOM * SCALE) as usize),
             sign_at: None,
-            isle: Canvas::new(720, 720),
+            isle: Canvas::new(720, isle::ROWS),
             isle_of: String::new(),
+            isle_on: Canvas::new(720, isle::ROWS),
+            isle_off: [0.0; 2],
             loud: (beside::Beside::picture(), Rect::new(0, 0, 0, 0)),
             seen: Rect::new(0, 0, 0, 0),
             reach: 0,
@@ -268,10 +273,11 @@ impl Pictures {
         // the shape
         let l = &e.liquid;
         let low = if e.resting() { 0 } else { ((l.low() * SCALE).ceil() as i32 + 3).clamp(0, 1600) };
-        let q = |v: f32| (v * 64.0).round() as i32;
+        // (to the bit: what comes to rest softly gets there with less than a sixty-fourth of a point, which was taken for nothing and never drawn)
+        let q = |v: f32| v.to_bits() as i32;
         let (c, b) = (&l.cloth, l.cloth.belly());
         let (drop_x, drop_r) = l.drop().unwrap_or((0.0, 0.0));
-        let shape = [q(l.x.value), q(l.w.value), q(l.h.value), q(l.r.value), q(l.k.value), q(l.bow.value), i32::from(l.night), low, i32::from(l.moving()), i32::from(c.on()), q(b.tip), q(b.off), q(b.more), q(drop_x), q(drop_r), l.leans.to_bits() as i32, q(100.0 * l.isle.at()), q(l.shape().h)];
+        let shape = [q(l.x.value), q(l.w.value), q(l.h.value), q(l.r.value), q(l.k.value), q(l.bow.value), i32::from(l.night), low, i32::from(l.moving()), i32::from(c.on()), q(b.tip), q(b.off), q(b.more), q(drop_x), q(drop_r), l.leans.to_bits() as i32, q(l.isle.at()), q(l.shape().h)];
         if self.shape != Some(shape) || l.moving() {
             self.shape = Some(shape);
             self.rows.of(l, low as usize);
@@ -333,6 +339,10 @@ impl Pictures {
                 isle.draw(&mut self.isle, f, &t, &e.panel.ring, now - e.card.as_ref().map_or(0.0, |c| c.shines));
                 self.isle_of = of;
                 add(Rect::new(0, 100, 720, low));
+            }
+            self.isle_off = isle.off(e.liquid.word());
+            if self.isle_off != [0.0; 2] {
+                isle.carried(&mut self.isle_on, &self.isle, self.isle_off);
             }
         }
         // what is pulled down
@@ -461,7 +471,7 @@ impl Pictures {
         let l = &e.liquid;
         // (beside a word the signal steps aside, beside a wider one Wi-Fi too; where the time has no room either, all of it)
         let deep = |from: f32| l.cloth.at(liquid::HALF_W - from).max(l.cloth.at(liquid::HALF_W + from));
-        let band = if low == 0 { 0 } else { self.aside.band(l.reaches(), e.facts.plugged, if l.cloth.on() { b.tip } else { 0.0 }, deep) };
+        let band = if low == 0 { 0 } else { self.aside.band(l.reaches(), if l.cloth.on() { b.tip } else { 0.0 }, deep) };
         // (all of it down, the page goes out of focus in so many steps, not with every frame: each is the whole screen composed again)
         // (behind her at the thumb there is only a shade)
         let keep = e.thumb.keeps(e.liquid.night).min(e.liquid.isle.keeps(e.liquid.night));
@@ -630,17 +640,18 @@ impl Pictures {
         // (the word's own rows lie over it)
         let isle = &e.liquid.isle;
         if isle.light() > 0.0 {
-            layers.push(Layer { cv: &self.isle, much: (256.0 * isle.light()) as u32, soft: None, rim: None, rows: 720, foot: draw::ALL_ROWS });
+            let cv = if self.isle_off == [0.0; 2] { &self.isle } else { &self.isle_on };
+            layers.push(Layer { cv, much: (256.0 * isle.light()) as u32, soft: None, rim: None, rows: isle::ROWS as i32, foot: draw::ALL_ROWS, hill: (isle.hangs_from(), (isle.hill().0 * SCALE) as i32) });
         }
         let n = self.looks.len();
         for (i, &Look { since, much, soft, rows, foot }) in self.looks.iter().enumerate() {
             if i + 1 == n {
                 if much > 0 {
                     let (cv, soft) = self.between();
-                    layers.push(Layer { cv, much, soft, rim: self.rim.as_ref(), rows, foot });
+                    layers.push(Layer { cv, much, soft, rim: self.rim.as_ref(), rows, foot, hill: FLAT });
                 }
             } else if let Some((_, _, cv)) = self.cards.iter().find(|(s, ..)| *s == since) {
-                layers.push(Layer { cv, much, soft: (soft > 0).then(|| (&self.soft[i], soft)), rim: None, rows, foot });
+                layers.push(Layer { cv, much, soft: (soft > 0).then(|| (&self.soft[i], soft)), rim: None, rows, foot, hill: FLAT });
             }
         }
         if self.revealed.is_some() {

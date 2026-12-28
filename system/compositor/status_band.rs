@@ -45,7 +45,7 @@ const fn byte(i: usize) -> usize {
 const fn half(i: usize) -> u32 {
     ATLAS[i] as u32 | (ATLAS[i + 1] as u32) << 8
 }
-const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'B' && ATLAS[2] == b'A' && ATLAS[3] == b'6', "faceplate-band.alpha: run tools/build_faceplate_band.py");
+const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'B' && ATLAS[2] == b'A' && ATLAS[3] == b'7', "faceplate-band.alpha: run tools/build_faceplate_band.py");
 /// The time is set in the size of the system's own words (14/20), each figure as wide as it is (27 December, late, the owner, of a figure 1 with a foot: "why is it always in this mono font"): a figure's cell, and how
 /// far the pen goes on after each and after the colon (the eleventh), in sixteenths of a device px.
 const TYPE_W: usize = byte(4);
@@ -53,7 +53,7 @@ const TYPE_H: usize = byte(5);
 const fn advance(c: usize) -> u32 {
     half(16 + 2 * c)
 }
-/// Wi-Fi: a dot and two bows; the words (their strips end where their advance ends, "LTE"'s in sixteenths); the bolt; the figures in the charge.
+/// Wi-Fi: a dot and two bows; the words (their strips end where their advance ends, "LTE"'s in sixteenths); the bolt, which is not how much of a pixel it covers but how far that lies from its outline; the figures in the charge.
 const WIFI_W: usize = byte(6);
 const WIFI_H: usize = byte(7);
 const LTE_W: usize = byte(8);
@@ -79,11 +79,13 @@ const RIGHT: u32 = W - INSET;
 const SOFT: f32 = 0.24;
 const EMPTY: f32 = 0.40;
 /// The charge is a body so wide and so high, round at its corners, full as far as it goes, with its figure in it (27 December, late: "having the percentage inside the bar would be better, … and then obviously lines, not this
-/// weird thing with blobs"; 765 of the canvas), while it charges too: then it is wider, and a plain bolt stands right of the figure, in its ink, the two as one in the middle (28 December: "the charging bolt should be inside, right side of the number, like on iOS").
+/// weird thing with blobs"; 765 of the canvas).
 pub const CHARGE: (u32, u32) = (54, 26);
-pub const CHARGING_W: u32 = 66;
-/// From the figure to the bolt.
-const BOLT_GAP: u32 = 2;
+/// While it charges there is no figure in it but a plain bolt over its middle, a little higher than the body, with a gap cut round it down to what lies behind; and the body is a little shorter (28 December: "for charging actually this icon that the Mac
+/// uses while charging is good", and of a longer one "too elongated"; 904 of the canvas). The figure is said by the phone's top edge as the cable goes in, by My Violet and by Settings.
+pub const CHARGING_W: u32 = 50;
+/// How wide that gap is (device px).
+const BOLT_GAP: f32 = 2.2;
 const CHARGE_ROUND: f32 = 9.4;
 /// The lines of the signal: so wide, one so far from the next, so high.
 const BARS: (u32, u32, [u32; 4]) = (5, 8, [8, 13, 18, 23]);
@@ -307,7 +309,7 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
     (0.5 - outside).clamp(0.0, 1.0).min((edge + 0.5).clamp(0.0, 1.0))
 }
 
-/// The charge: its body full in the ink as far as it goes (at LOW and under all of it in the one red), the rest of it there but not lit, and in it, in the other ink, its figure, and while it charges the bolt behind that.
+/// The charge: its body full in the ink as far as it goes (at LOW and under all of it in the one red), the rest of it there but not lit, and in it, in the other ink, its figure; or while it charges the bolt, in the same ink as the body, and what is cut out round that.
 fn charge(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, charging: bool) {
     let (at, wide) = if charging { (CHARGING_AT, CHARGING_W) } else { (CHARGE_AT, CHARGE.0) };
     let top = MIDDLE - CHARGE.1 / 2;
@@ -316,27 +318,31 @@ fn charge(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, charging: bool) {
     let full = x + w * pct.clamp(4, 100) as f32 / 100.0;
     let ink = ink & 0x00ff_ffff;
     let fill = if pct <= LOW && !charging { tokens::color::RED_BASE & 0x00ff_ffff } else { ink };
-    let other = if luma(ink) < 128 { 0xffff_ffff } else { 0xff00_0000 };
-    for py in top.max(p.clip.y0)..(top + CHARGE.1).min(p.clip.y1) {
+    let over = if charging { (BOLT_H as u32 - CHARGE.1) / 2 } else { 0 };
+    for py in (top - over).max(p.clip.y0)..(top + CHARGE.1 + over).min(p.clip.y1) {
         let Some((first, d)) = p.span(py, at, at + wide) else { continue };
         for (px, col) in d.iter_mut().zip(first..) {
             let (cx, cy) = (col as f32 + 0.5, py as f32 + 0.5);
-            let body = round_cover(x, y, w, h, CHARGE_ROUND, CHARGE_ROUND, cx, cy);
+            let mut body = round_cover(x, y, w, h, CHARGE_ROUND, CHARGE_ROUND, cx, cy);
+            // (how far from the bolt's outline: beside its cell there is nothing of it, and nothing cut)
+            let (bx, by) = (col.wrapping_sub(at + (wide - BOLT_W as u32) / 2) as usize, (py + over - top) as usize);
+            let away = if charging && bx < BOLT_W { (ATLAS[BOLT_AT + by * BOLT_W + bx] as f32 - 128.0) / 32.0 } else { 99.0 };
+            body *= (away - BOLT_GAP + 0.5).clamp(0.0, 1.0);
             let lit = (full - col as f32).clamp(0.0, 1.0);
-            *px = mix(mix(*px, fill, body * (1.0 - lit) * EMPTY), fill, body * lit);
+            *px = mix(mix(mix(*px, fill, body * (1.0 - lit) * EMPTY), fill, body * lit), fill, (0.5 - away).clamp(0.0, 1.0));
         }
     }
+    if charging {
+        return;
+    }
+    let other = if luma(ink) < 128 { 0xffff_ffff } else { 0xff00_0000 };
     let n = pct.min(100) as usize;
     let figures = [n / 100, n / 10 % 10, n % 10].into_iter().skip(if n >= 100 { 0 } else if n >= 10 { 1 } else { 2 });
     // (in its middle by what one sees of it: the room each figure has at its right belongs to the next)
-    let bolt = if charging { (BOLT_GAP + BOLT_W as u32) * 16 } else { 0 };
-    let mut pen = (at * 2 + wide) * 8 - (figures.clone().map(small_advance).sum::<u32>() + bolt) / 2;
+    let mut pen = (at * 2 + wide) * 8 - figures.clone().map(small_advance).sum::<u32>() / 2;
     for c in figures {
         glyph_over(p, SMALL_AT + c * SMALL_W * SMALL_H, SMALL_W, SMALL_H, (pen + 8) / 16, MIDDLE - SMALL_H as u32 / 2, other, 256);
         pen += small_advance(c);
-    }
-    if charging {
-        glyph_over(p, BOLT_AT, BOLT_W, BOLT_H, (pen + 8) / 16 + BOLT_GAP, MIDDLE - BOLT_H as u32 / 2, other, 256);
     }
 }
 
@@ -436,7 +442,7 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
     }
 }
 
-/// Where the signs left of the charge stand: Wi-Fi 10 before it, the signal 8 before that; all of it further in while the charge is wider, because it charges. "LTE" and "No SIM" are said only while
+/// Where the signs left of the charge stand: Wi-Fi 10 before it, the signal 8 before that; all of it as much further out as the charge is shorter while it charges. "LTE" and "No SIM" are said only while
 /// there is no Wi-Fi: with it nobody asks, and beside the camera there is no room for both.
 struct Signs {
     wifi: Option<u32>,

@@ -85,6 +85,9 @@ pub struct Edit {
     pub pale: Motion,
     /// There while something is written, and on its way up or down.
     pub keyboard: Option<Keyboard>,
+    /// The page makes room for it, on its movement; and where that has it now.
+    pub room: keyboard::Rides,
+    pub went: Option<f32>,
     /// The caret of the open field, and what is taken of its words.
     pub field: Field,
     /// The question which application to take a picture of, 0 away to 1 up.
@@ -100,7 +103,7 @@ pub struct Edit {
 
 impl Default for Edit {
     fn default() -> Edit {
-        Edit { sheet: Sheet::default(), on: None, was: None, pale: Motion::at(0.0), keyboard: None, field: Field::default(), ask: Motion::at(0.0), taking: None, why: String::new(), system: false }
+        Edit { sheet: Sheet::default(), on: None, was: None, pale: Motion::at(0.0), keyboard: None, room: keyboard::Rides::default(), went: None, field: Field::default(), ask: Motion::at(0.0), taking: None, why: String::new(), system: false }
     }
 }
 
@@ -123,10 +126,21 @@ impl Edit {
         self.pale.aim(if field.is_some() { 1.0 } else { 0.0 });
         match field {
             Some(n) if n != KIND => {
-                let mut keys = Keyboard::with_action(if n == TEXT { "return" } else { "next" }).without_emoji().leading();
-                // (from one field to the next it stays where it is)
-                if self.keyboard.is_some() { keys.stand() } else { keys.show() }
-                self.keyboard = Some(keys);
+                let says = if n == TEXT { "return" } else { "next" };
+                match self.keyboard.as_mut().filter(|k| k.moving()) {
+                    // (on its way already it goes on, or turns round where it is)
+                    Some(keys) => {
+                        keys.cancel();
+                        keys.acts(says);
+                        keys.show();
+                    }
+                    None => {
+                        let mut keys = Keyboard::with_action(says).without_emoji().leading();
+                        // (from one field to the next it stays where it is)
+                        if self.keyboard.is_some() { keys.stand() } else { keys.show() }
+                        self.keyboard = Some(keys);
+                    }
+                }
             }
             _ => {
                 if let Some(keys) = &mut self.keyboard {
@@ -144,6 +158,7 @@ impl Edit {
         }
         if let Some(keys) = &mut self.keyboard {
             keys.advance(now);
+            self.went = self.room.now(keys);
         }
         if self.on.is_none_or(|n| n == KIND) && self.keyboard.as_ref().is_some_and(|k| !k.moving() && !k.in_view()) {
             self.keyboard = None;
@@ -209,6 +224,17 @@ impl Edit {
 
     pub fn moving(&self) -> bool {
         self.pale.moving() || self.ask.moving() || self.keyboard.as_ref().is_some_and(Keyboard::moving)
+    }
+
+    /// The page goes from `off` to `to` with the keyboard, which is on its way. False: that stands.
+    pub fn rides(&mut self, off: f32, to: f32) -> bool {
+        let Some(keys) = self.keyboard.as_ref().filter(|k| k.moving()) else { return false };
+        self.room.sends(off, to, keys);
+        true
+    }
+    /// The keyboard goes, and the page has its place again with it.
+    pub fn goes_down(&self) -> bool {
+        !self.typing() && self.keyboard.as_ref().is_some_and(Keyboard::moving)
     }
 
     /// Where the page ends for what stands on it: over the keyboard while that is up.
@@ -284,7 +310,7 @@ impl Edit {
     /// The keyboard, and over it what of the page goes on under it, going into the white.
     pub fn draw_keys(&self, cv: &mut Canvas, fonts: &violet::Fonts) {
         let Some(keys) = self.keyboard.as_ref().filter(|k| k.in_view()) else { return };
-        let top = keys.top();
+        let top = keys.edge();
         st::foot_edge_between(cv, top - st::FOOT_EDGE, top, 1.0);
         cv.fill(st::rect(0.0, top, 360.0, keyboard::TRAY_CORNER as f32 / SCALE), st::GROUND);
         keys.draw_grey(cv, fonts);

@@ -15,7 +15,8 @@ DIR/NAME.ppm (or .png), 720 by 1600, one for each:
     called, stays   what is at the side while she listens, called from somewhere else: nothing, or her drop at the power key (`fp.side` = stays):
                                          cd apps && TOPEDGE_STORE=DIR cargo test --release -p topedge what_the_os_store_shows
     volside, volcard  the volume as its keys are pressed: beside them, and in a card at the camera (`fp.volume` = card), with the above
-    black, smoke    the menu over a word that is taken, black and like smoke (`fp.textmenu` = smoke). Notes draws them:
+    black, smoke    the menu over a word that is taken, black and like smoke (`fp.textmenu` = smoke). Notes draws these and
+    ownkeys, roundkeys  the keyboard under a note, the phone's own and the rounder one (`fp.keyboard` = round):
                                          cd apps && NOTES_STORE=DIR cargo test --release -p faceplate-notes what_the_os_store_shows
 
 The phone's own line (time, camera, charge) is Display's and in none of them; it is put on from ships/line.png, the same on every picture, so
@@ -41,6 +42,7 @@ WHAT = {
     "rough": ("home", True), "loop": ("loop", True), "crayon": ("crayon", True), "pebble": ("pebble", True), "thread": ("thread", True),
     "hill": ("hill", False), "slim": ("slim", False), "side": ("side", False), "thumb": ("thumb", True), "below": ("below", True), "called": ("called", False), "stays": ("stays", False),
     "black": ("black", True), "smoke": ("smoke", True), "volside": ("volside", True), "volcard": ("volcard", False),
+    "ownkeys": ("ownkeys", True), "roundkeys": ("roundkeys", True),
 }
 
 
@@ -48,7 +50,7 @@ def phones_line() -> None:
     """The time, Wi-Fi and the charge out of Display's own letters and signs, where it puts them (system/compositor/status_band.rs), and the drop
     round the camera as it was; and that line on every picture here that has one."""
     atlas = (REPO / "system/compositor/faceplate-band.alpha").read_bytes()
-    assert atlas[:4] == b"FBA6", "faceplate-band.alpha has another layout: see status_band.rs"
+    assert atlas[:4] == b"FBA7", "faceplate-band.alpha has another layout: see status_band.rs"
     w, h, wifi_w, wifi_h, lte_w, none_w, bolt_w, bolt_h, small_w, small_h = atlas[4:14]
     half = lambda i: int.from_bytes(atlas[i:i + 2], "little")
     figures = 60

@@ -365,7 +365,7 @@ impl Composer {
     fn keyboard_at(&self, now: Instant) -> f32 {
         let mut kb = self.kb.get();
         if self.kb_on.get() != self.typing {
-            kb.go(self.typing, now);
+            kb.go_at(violet::keyboard::pace(self.typing), self.typing, now);
             self.kb_on.set(self.typing);
         }
         let up = kb.at_now(now);

@@ -369,6 +369,8 @@ struct Notes {
     /// How far the list is scrolled, and how far the note in hand.
     scroll: f32,
     text_scroll: f32,
+    /// The text makes room for the keyboard, on its movement.
+    room: keyboard::Rides,
     hits: Vec<(usize, Rect)>,
     /// The lines of the note in hand, as byte ranges of its text.
     lines: Vec<(usize, usize)>,
@@ -428,6 +430,7 @@ impl Notes {
             on_keys: false,
             scroll: 0.0,
             text_scroll: 0.0,
+            room: keyboard::Rides::default(),
             hits: Vec::new(),
             lines: Vec::new(),
             binned: None,
@@ -818,13 +821,28 @@ impl Notes {
 
     /// The line one writes in stays in view, and the note where it is if that is seen already.
     fn follow(&mut self) {
-        let Page::Edit(i) = self.page else { return };
-        let (at, high, (_, top, foot)) = (self.body.at(&self.book.notes[i].2), note_style().line, page(self.up()));
-        let line = self.lines.partition_point(|l| l.0 <= at).saturating_sub(1) as f32 * high;
-        self.text_scroll = self.text_scroll.min(line).max(line + high - (foot - top)).clamp(0.0, self.most_text_scroll());
+        if !matches!(self.page, Page::Edit(_)) {
+            return;
+        }
+        // (the keyboard is on its way: it will be there with that)
+        if self.keys.moving() {
+            return self.room.sends(self.text_scroll, self.text_stands(if self.typing { 1.0 } else { 0.0 }), &self.keys);
+        }
+        self.text_scroll = self.text_stands(self.up());
         if !self.flow.tracking() {
             self.flow.set(self.text_scroll);
         }
+    }
+    /// Where the text stands with the keyboard `up`: the line one writes in is seen, and it goes no further than it has to.
+    fn text_stands(&self, up: f32) -> f32 {
+        let Page::Edit(i) = self.page else { return self.text_scroll };
+        let (high, (_, top, foot)) = (note_style().line, page(up));
+        let most = (self.lines.len() as f32 * high - (foot - top)).max(0.0);
+        if !self.typing {
+            return self.text_scroll.clamp(0.0, most);
+        }
+        let line = self.lines.partition_point(|l| l.0 <= self.body.at(&self.book.notes[i].2)).saturating_sub(1) as f32 * high;
+        self.text_scroll.min(line).max(line + high - (foot - top)).clamp(0.0, most)
     }
     /// The note in hand was changed: it is kept as it is now.
     fn written(&mut self, i: usize) {
@@ -956,6 +974,10 @@ impl Notes {
         self.kb_on = self.typing;
         self.find.awake(self.typing && self.page == Page::List);
         self.body.awake(self.typing && self.page != Page::List);
+        // (what is written makes room with it, and has its place again with it)
+        if !self.flow.moving() {
+            self.follow();
+        }
         true
     }
 
@@ -969,7 +991,7 @@ impl Notes {
             Page::Edit(_) => page(self.up()).2,
         };
         let was = self.drawn_foot.replace(foot);
-        let alone = self.keys.moving() && !self.find.moving() && !self.body.moving() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && self.down.is_none() && !self.presses.moving();
+        let alone = self.keys.moving() && !self.find.moving() && !self.body.moving() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && !self.room.goes() && self.down.is_none() && !self.presses.moving();
         let was = was.filter(|_| alone)?;
         // (from a little above, for the caret and the last line's descenders)
         let top = fp::px(was.min(foot) - note_style().line - if studio_on() { fp::edges::RUN } else { 0.0 }).max(0);
@@ -1192,8 +1214,13 @@ impl Notes {
         }
         if self.keys.moving() {
             self.keys.advance(now);
-            if self.typing {
-                self.follow();
+            // (a finger that scrolls has the text)
+            if self.flow.moving() || self.flow.tracking() || self.down.as_ref().is_some_and(|d| d.scrolling) {
+                self.room.stops();
+            }
+            if let Some(at) = self.room.now(&self.keys) {
+                self.text_scroll = at;
+                self.flow.set(at);
             }
             dirty = true;
         }
@@ -1992,6 +2019,67 @@ mod tests {
             out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
             fs::write(format!("{dir}/{menu}.ppm"), out).unwrap();
         }
+    }
+
+    /// The same of the keyboard: the phone's own, and Round keys (`fp.keyboard`). DIR/ownkeys.ppm and DIR/roundkeys.ppm.
+    #[test]
+    fn what_the_os_store_shows_of_the_keyboard() {
+        let Ok(dir) = std::env::var("NOTES_STORE") else { return };
+        for keys in ["own", "round"] {
+            let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("keyboard", keys)]);
+            let mut notes = fresh(keys);
+            let mut cv = Canvas::new(violet::W, violet::H);
+            notes.book.notes[0].2 = "Saturday\nThe pump behind the school works again. Bring the blue barrel and two cups. Ada has the key and is there from nine.\n\nWe need gloves, rope and the long ladder.".into();
+            notes.open(0);
+            goes(&mut notes, &mut cv, 1300);
+            tap(&mut notes, 180.0, 480.0);
+            goes(&mut notes, &mut cv, 900);
+            assert!(notes.typing);
+            let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+            out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            fs::write(format!("{dir}/{keys}keys.ppm"), out).unwrap();
+        }
+    }
+
+    /// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). What is written makes room for the keyboard on its movement: in every picture of
+    /// coming, going and turning round it has done as much of its way as that, the line one writes in is never under the keys, and it is back where it was. (NOTES_SHOTS=DIR KEYS_FILM=1: every picture.)
+    #[test]
+    fn the_text_makes_room_with_the_keyboard_and_has_its_place_again_with_it() {
+        let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]);
+        let mut notes = fresh("room");
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let mut now = violet::frame::time();
+        violet::frame::stands_at(Some(now));
+        notes.book.notes[0].2 = (1..=22).map(|n| format!("Line {n} of what is written")).collect::<Vec<_>>().join("\n");
+        notes.open(0);
+        let mut goes = |notes: &mut Notes, cv: &mut Canvas| {
+            now += Duration::from_micros(16_667);
+            violet::frame::stands_at(Some(now));
+            notes.step();
+            notes.draw(cv);
+        };
+        (0..60).for_each(|_| goes(&mut notes, &mut cv));
+        notes.body.at_end();
+        let (rest, high) = (notes.text_scroll, note_style().line);
+        let (_, top, foot) = page(1.0);
+        let room = notes.lines.len() as f32 * high - (foot - top);
+        assert!(room > rest + 60.0, "there is something to make room for: {rest} {room}");
+        let mut n = 0;
+        for (up, pictures) in [(true, 9), (false, 6), (true, 40), (false, 40)] {
+            notes.typing = up;
+            for _ in 0..pictures {
+                goes(&mut notes, &mut cv);
+                let is = notes.keys.up();
+                assert!((notes.text_scroll - (rest + (room - rest) * is)).abs() < 0.6, "picture {n}: {} of {rest} to {room} at {is}", notes.text_scroll);
+                let line = top + notes.lines.len() as f32 * high - notes.text_scroll;
+                assert!(line <= H - keyboard_height(is) + 0.6, "picture {n}: the line one writes in ends at {line}, under the keys");
+                if std::env::var("KEYS_FILM").is_ok() { shot(&cv, &format!("keys-{n:03}")) }
+                n += 1;
+            }
+            assert!(pictures < 20 || !notes.keys.moving());
+        }
+        assert_eq!((notes.text_scroll, notes.keys.up()), (rest, 0.0));
+        violet::frame::stands_at(None);
     }
 
     /// Of a long note the line is seen in which one writes, whatever is above it and below.

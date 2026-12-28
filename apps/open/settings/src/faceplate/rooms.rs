@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use violet::{
     device::*,
     faceplate as fp,
-    keyboard::{Key, Keyboard},
+    keyboard::{self, Key, Keyboard},
     mix, select, Canvas, Fonts, Rect,
 };
 
@@ -168,8 +168,8 @@ impl Rooms {
     }
     /// The top of the field: at the foot, or over the keyboard (which brings the city's along).
     fn field_y(&self) -> f32 {
-        let over = self.find.keys_top() - OVER - s::FOOT_H;
-        if self.find.city { over + (1.0 - self.find.keys.up()) * (s::FOOT_H + 2.0 * OVER) } else { over.min(s::FOOT_Y) }
+        // (it stands on the keys, and they go as far as it does: `search`)
+        self.find.keys_top() - OVER - s::FOOT_H
     }
     /// What was found, its end over the field; None: nothing is asked.
     fn results(&self, st: &Status) -> Option<Sheet<Act>> {
@@ -292,7 +292,12 @@ impl Rooms {
         self.find.on = on;
         if on {
             self.find.text.clear();
-            self.find.keys = Keyboard::with_action(if self.find.city { "done" } else { "search" }).leading();
+            // (one that still goes turns round where it is)
+            if !self.find.keys.moving() {
+                let keys = Keyboard::with_action(if self.find.city { "done" } else { "search" }).leading();
+                // (the field rests at the page's foot, and goes up with them; a city's comes up from under the glass with them)
+                self.find.keys = if self.find.city { keys.carrying(OVER + s::FOOT_H) } else { keys.travels(s::FOOT_Y + s::FOOT_H + OVER - (800.0 - keyboard::HEIGHT)) };
+            }
             self.find.field.clear();
             self.find.keys.show();
         } else {
@@ -845,7 +850,7 @@ impl Find {
         (self.on || self.keys.moving()) && self.keys.in_view()
     }
     fn keys_top(&self) -> f32 {
-        if self.keys_seen() { self.keys.top() } else { 800.0 }
+        if self.keys_seen() { self.keys.top() } else { s::FOOT_Y + s::FOOT_H + OVER }
     }
 }
 

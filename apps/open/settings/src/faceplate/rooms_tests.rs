@@ -536,7 +536,7 @@ fn a_night_that_comes_again_is_at_its_hours() {
     st.night.when = pages::When::Never;
     (0..40).for_each(|_| picture(&st, &mut cv));
     st.night.when = pages::When::Sun;
-    (0..6).for_each(|_| picture(&st, &mut cv));
+    (0..10).for_each(|_| picture(&st, &mut cv));
     // (where its light is under the horizon, in one line of it: from here to there)
     let y = rooms.sheet(&st).put.iter().find(|q| matches!(q.piece, Piece::Sky(_))).expect("it is there again").y;
     let lit = |cv: &Canvas| { let row = fp::px(y + 64.0) as usize * violet::W; let l: Vec<usize> = (0..violet::W).filter(|x| { let p = cv.px[row + x]; (p >> 16 & 255) as i32 - (p & 255) as i32 > 12 }).collect(); (l[0], l[l.len() - 1]) };
@@ -602,6 +602,44 @@ fn a_frame_of_the_signs_alone_is_the_whole_frame() {
             assert_eq!(off(&cv), 0, "{page}, dark {dark}: pixels that a whole frame has otherwise");
         }
     }
+    look::wear(look::Settings::default());
+}
+
+/// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). The search and the keyboard are one thing: it sets off from its place at the foot with the first of the keys, keeps its distance to
+/// them in every picture of coming, going and turning round, and is back with the last. The field for a city comes up from under the glass with them in the same way.
+#[test]
+fn the_search_and_its_keyboard_are_one_thing_all_the_way() {
+    let _held = look::hold_worn();
+    studio(false);
+    let (st, fonts) = (Status::default(), Fonts::faceplate());
+    let mut now = violet::frame::time();
+    for city in [false, true] {
+        let mut rooms = Rooms::new();
+        rooms.find.city = city;
+        let mut cv = Canvas::new(violet::W, violet::H);
+        // (a city's field is not there at all once its keys have gone)
+        let rests = if city { 800.0 + OVER } else { s::FOOT_Y };
+        let place = |rooms: &Rooms| if rooms.find.keys_seen() || !city { rooms.field_y() } else { rests };
+        let (mut was, mut went) = (rests, 0.0f32);
+        violet::frame::stands_at(Some(now));
+        for (up, pictures) in [(true, 9), (false, 6), (true, 40), (false, 40)] {
+            rooms.search(up);
+            for k in 0..pictures {
+                now += Duration::from_micros(16_667);
+                violet::frame::stands_at(Some(now));
+                rooms.tick(&st);
+                rooms.draw(&mut cv, &st, &fonts);
+                let y = place(&rooms);
+                assert!(!rooms.find.keys_seen() || rooms.find.keys.top() - y == OVER + s::FOOT_H, "{city} {up} {k}: {y}");
+                // (from rest it sets off by a small step, it does not wait for the keys and jump to them; and sent the other way it goes on, slower, and turns: no picture goes by much more or less than the one before)
+                assert!((y - was - went).abs() <= 16.0, "{city} {up} {k}: by {went}, and then from {was} to {y}");
+                (was, went) = (y, y - was);
+            }
+            let there = if up { 800.0 - violet::keyboard::HEIGHT - OVER - s::FOOT_H } else { rests };
+            assert!(pictures < 40 || !rooms.find.keys.moving() && (was - there).abs() < 0.01, "{city} {up}: {was} {there}");
+        }
+    }
+    violet::frame::stands_at(None);
     look::wear(look::Settings::default());
 }
 

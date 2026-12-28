@@ -159,27 +159,32 @@ struct Spr {
     x: f32,
     v: f32,
     to: f32,
+    /// How hard it is pushed: that takes a moment to build up, so it sets off from nothing (the law of
+    /// apps/lib/violet/src/faceplate/spring.rs, which says why; `LAW` is so much stiffer that it is there as soon as before).
+    push: f32,
 }
+
+const LAW: f32 = 1.368;
+const LAW_SWINGS: f32 = 1.28;
 
 impl Spr {
     const fn at(x: f32) -> Self {
-        Spr { x, v: 0.0, to: x }
+        Spr { x, v: 0.0, to: x, push: 0.0 }
     }
     fn step(&mut self, dt: f32, (response, ratio): (f32, f32), (near, slow): (f32, f32)) -> bool {
         if self.x == self.to && self.v == 0.0 {
             return false;
         }
-        let w = core::f32::consts::TAU / response;
-        let (k, c) = (w * w, 2.0 * ratio * w);
-        let h = dt / 4.0;
-        for _ in 0..4 {
-            let a = -k * (self.x - self.to) - c * self.v;
-            self.v += a * h;
+        let w = core::f32::consts::TAU / response * if ratio < 1.0 { LAW_SWINGS } else { LAW };
+        let h = dt / 8.0;
+        for _ in 0..8 {
+            let less = (1.0 + 2.0 * ratio) * w * self.push + (1.0 + 2.0 * ratio) * w * w * self.v + w * w * w * (self.x - self.to);
+            self.push -= less * h;
+            self.v += self.push * h;
             self.x += self.v * h;
         }
         if (self.x - self.to).abs() < near && self.v.abs() < slow {
-            self.x = self.to;
-            self.v = 0.0;
+            (self.x, self.v, self.push) = (self.to, 0.0, 0.0);
         }
         true
     }
@@ -514,7 +519,7 @@ impl Droplet {
         self.key = true;
         if self.leaves.take().is_none() {
             // (with the liquid edge it comes out at its own length on the calm spring: no bulge gathering in)
-            self.plateau = if self.calm { Spr::at(g.plateau) } else { Spr { x: g.plateau * 1.7, v: 0.0, to: g.plateau } };
+            self.plateau = if self.calm { Spr::at(g.plateau) } else { Spr { x: g.plateau * 1.7, v: 0.0, to: g.plateau, push: 0.0 } };
             self.cy = Spr::at(g.mid);
         }
         (self.out.to, self.plateau.to, self.cy.to) = (g.out, g.plateau, g.mid);
@@ -537,7 +542,7 @@ impl Droplet {
         let (o, half, _, _) = self.drop_shape();
         self.key = false;
         (self.wobble, self.hint) = (Spr::at(0.0), Spr::at(0.0));
-        self.plateau = Spr { x: half * 2.0, v: 0.0, to: self.g().plateau * 0.6 };
+        self.plateau = Spr { x: half * 2.0, v: 0.0, to: self.g().plateau * 0.6, push: 0.0 };
         if o > 0.3 && !self.whole() {
             self.out = Spr::at(o);
             self.leaves = Some(Glide::new(o, -3.0, -push, 0.0, LEAVES));
@@ -684,7 +689,7 @@ impl Droplet {
     /// Whether she has answered. When she has, with her page closed, the drop swells once by HINT_BY and back and beckons.
     pub fn set_answered(&mut self, on: bool) {
         if on && !self.answered && self.key && matches!(self.phase, SHOWN | HELD) {
-            self.hint = Spr { x: self.hint.x, v: self.hint.v, to: HINT_BY };
+            self.hint = Spr { to: HINT_BY, ..self.hint };
             self.wobble.v += BECKON;
         }
         self.answered = on;

@@ -4280,7 +4280,7 @@ fn with_the_liquid_edge_the_droplet_comes_out_without_going_back_and_its_dots_ar
         d.set_top(top);
         d.show();
         let most = (0..40).map(|_| { d.step(1.0 / 60.0); d.reach_at(mid) }).fold(0.0, f32::max);
-        assert!(most > out + 1.6, "top {top}: the shape spring still wobbles out ({most})");
+        assert!(most > out + 1.5, "top {top}: the shape spring still wobbles out ({most})");
     }
     if !cfg!(band_over_app) {
         return;

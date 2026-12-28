@@ -334,6 +334,8 @@ pub struct Home {
     pub build_began: f64,
     /// The app that has just come, whose build the agent still says goes on (its title).
     pub come: Option<String>,
+    /// The app that was only tried while it is being made (its title): `main.rs` `shown_once`.
+    pub tried: Option<String>,
     /// Where the app that is being made stands among the tiles.
     making: Option<Cell>,
     /// (9 Dec) How the agent's key moves (key.rs `Motion`): told what the agent does and each
@@ -369,6 +371,7 @@ impl Home {
             bins: Default::default(),
             build_began: 0.0,
             come: None,
+            tried: None,
             making: None,
             key_motion: Default::default(),
             tile_cache: RefCell::new(TileCache::default()),

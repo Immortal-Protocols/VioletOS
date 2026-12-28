@@ -236,7 +236,7 @@ fn black(px: &[u32], at: (f32, f32)) -> bool {
     px[(at.1 * 2.0) as usize * W + (at.0 * 2.0) as usize] & 0xFF < 0x30
 }
 
-/// A tile is held: with that it lifts and all of them move, and nothing else is asked. Let go it lies down again and the others go on; Done at the phone's top edge ends it, and Home stands there as it did.
+/// A tile is held: with that it lifts and all of them can be moved, and nothing else is asked. Let go it lies down again, and until a finger comes nothing moves and nothing is drawn; Done at the phone's top edge ends it, and Home stands there as it did.
 #[test]
 fn a_tile_that_is_held_lifts_and_let_go_lies_down_again() {
     let mut p = Phone::on(true, &[]);
@@ -247,7 +247,8 @@ fn a_tile_that_is_held_lifts_and_let_go_lies_down_again() {
     assert!(p.asked("top say edit").is_empty(), "not yet");
     let before = p.shown();
     p.until("the phone's top edge says Done", |p| !p.asked("top say edit").is_empty());
-    p.until("they move", |p| p.shown() > before + 25);
+    p.until("it lifts", |p| p.shown() > before + 15);
+    p.waits(400);
     p.shot("loop-1-held");
     assert!(p.asked("installed").len() == 1, "asked once");
     let held = p.picture();
@@ -257,8 +258,9 @@ fn a_tile_that_is_held_lifts_and_let_go_lies_down_again() {
     p.up();
     p.waits(700);
     let (a, n) = (p.picture(), p.shown());
-    p.waits(200);
-    assert!(p.shown() > n + 3 && other(&a, &p.picture(), WHOLE) > 200, "the others go on moving");
+    p.waits(600);
+    assert!(p.shown() == n && other(&a, &p.picture(), WHOLE) == 0, "nothing moves: {} pictures", p.shown() - n);
+    assert!(other(&a, &home, WHOLE) > 200, "and it can be seen that they can be moved: the foot is there");
     let hushed = |p: &Phone| p.asked("top say edit").last().is_some_and(|a| a == "top say edit");
     assert!(!hushed(&p));
     p.answered("edit tap\n");
@@ -408,4 +410,36 @@ fn becomes_its_sign(on_its_way: &str) {
     p.rests();
     p.shot("made-2-anew");
     assert_eq!(other(&looked_on, &p.picture(), place), 0, "it is its sign, and the tile is as on every other day");
+}
+
+/// An app that is tried on this phone while it is still being made (her Mac does that in its preview) stands on Home once: as its build, and as itself from the moment it is installed.
+#[test]
+fn an_app_that_is_only_tried_stands_there_once() {
+    let mut p = Phone::on(true, &[]);
+    p.sets("agent.build", "building|Coin~Flip|60");
+    p.until("it is being made", |p| p.tile("music").0 < 180.0);
+    has().as_mut().unwrap().apps.push(("coin".into(), "Coin Flip".into()));
+    has().as_mut().unwrap().installed.push("coin".into());
+    p.event(LIFECYCLE, 0, 0, violet::device::APPS_CHANGED);
+    p.waits(1500);
+    let stood = p.tile("music");
+    assert!(!p.on_home().iter().any(|n| n == "coin"), "it is only tried");
+    for says in ["ready|Coin~Flip|88", "installing|Coin~Flip|92"] {
+        p.sets("agent.build", says);
+        p.event(LIFECYCLE, 0, 0, violet::device::APPS_CHANGED);
+        p.waits(1300);
+        assert!(!p.on_home().iter().any(|n| n == "coin") && p.tile("music") == stood, "{says}: once");
+    }
+    p.sets("agent.build", "installed|Coin~Flip");
+    p.event(LIFECYCLE, 0, 0, violet::device::APPS_CHANGED);
+    p.until("it is there", |p| p.on_home().iter().any(|n| n == "coin"));
+    p.waits(4200);
+    assert_eq!(p.tile("music"), stood, "in the place it was made in");
+    let looked_on = p.picture();
+    let place = has().as_ref().unwrap().tiles["coin"];
+    p.sets("fp.rev", "4713");
+    p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
+    p.waits(400);
+    p.rests();
+    assert_eq!(other(&looked_on, &p.picture(), place), 0, "and it is its sign");
 }

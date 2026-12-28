@@ -685,7 +685,7 @@ impl Store {
             query: String::new(),
             address: String::new(),
             typing: None,
-            keyboard: Keyboard::with_action("search"),
+            keyboard: Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY),
             on_keys: false,
             scroll: 0.0,
             list: fp::scroll::Scroller::new(1.0, 0.0),
@@ -1277,7 +1277,7 @@ impl Store {
     /// edge while the keyboard is up or on its way (it rides on it), 12 over the screen's foot
     /// when it is down; lower by the way it has still to come.
     fn card_top(&self) -> f32 {
-        let floor = if self.typing.is_some() || self.keyboard.moving() { self.keyboard.top().min(H) } else { H };
+        let floor = if self.typing.is_some() || self.keyboard.moving() { self.keyboard.edge().min(H) } else { H };
         studio::card_top(floor) + self.sheet.value
     }
 
@@ -1621,7 +1621,7 @@ impl Store {
             // (Studio) the card comes with the keyboard, its field typed in at once (store.js
             // `addSheet` focuses it), and rides on the keyboard
             self.typing = Some(Field::Address);
-            self.keyboard = Keyboard::with_action("done");
+            self.keyboard = Keyboard::with_action("done").travels(violet::keyboard::FOOT_WAY);
         }
         // round 27: the sheet rises on the one glide (tau 0.085 s), never past its place
         self.sheet.set(self.sheet_travel());
@@ -1711,7 +1711,7 @@ impl Store {
                 }
                 if self.typing != Some(Field::Search) {
                     self.typing = Some(Field::Search);
-                    self.keyboard = Keyboard::with_action("search");
+                    self.keyboard = Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY);
                 }
             }
             Target::Add => self.show_sheet(),
@@ -1819,7 +1819,7 @@ impl Store {
             Target::SheetField => {
                 if !self.sheet_busy && self.typing != Some(Field::Address) {
                     self.typing = Some(Field::Address);
-                    self.keyboard = Keyboard::with_action("done");
+                    self.keyboard = Keyboard::with_action("done").travels(violet::keyboard::FOOT_WAY);
                 }
             }
             Target::SheetKey => {
@@ -1836,7 +1836,7 @@ impl Store {
                 self.sheet_no_release = None;
                 if !self.sheet_busy && self.typing != Some(Field::Address) {
                     self.typing = Some(Field::Address);
-                    self.keyboard = Keyboard::with_action("done");
+                    self.keyboard = Keyboard::with_action("done").travels(violet::keyboard::FOOT_WAY);
                 }
             }
             Target::Scrim => self.hide_sheet(0.0),

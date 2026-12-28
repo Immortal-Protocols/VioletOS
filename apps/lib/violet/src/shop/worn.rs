@@ -1,4 +1,4 @@
-//! What comes with the phone in more than one form: the icon sets, the control center, the way Violet comes, the menu over a word and the volume. Each is one setting of the look (`fp.KEY`, `PARTS`), one form of it is on at a time, and the OS Store puts one on at once, with
+//! What comes with the phone in more than one form: the icon sets, the control center, the way Violet comes, the menu over a word, the volume and the keyboard. Each is one setting of the look (`fp.KEY`, `PARTS`), one form of it is on at a time, and the OS Store puts one on at once, with
 //! no Mac and no restart (apps/open/osstore/src/ships.rs). One can also try it, until the phone is locked.
 //!
 //! The store may not speak at the phone's top edge, and it may be closed when somebody answers there. Home speaks for it, and does what is
@@ -13,7 +13,7 @@ use crate::faceplate::look::{self, look};
 use crate::top::Say;
 
 /// Each part by its setting, and the form of it that is the phone's own.
-pub const PARTS: [(&str, &str); 6] = [("iconTheme", "rough"), ("control", "hill"), ("violet", "side"), ("side", "called"), ("textmenu", "black"), ("volume", "side")];
+pub const PARTS: [(&str, &str); 7] = [("iconTheme", "rough"), ("control", "hill"), ("violet", "side"), ("side", "called"), ("textmenu", "black"), ("volume", "side"), ("keyboard", "own")];
 
 /// All of them that the look has a setting for.
 pub fn parts() -> impl Iterator<Item = (&'static str, &'static str)> {

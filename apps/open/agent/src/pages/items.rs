@@ -216,8 +216,7 @@ pub const LIFT: fp::tokens::Spring = fp::spring::spring(0.42, 1.);
 /// The room of a ring that has gone on to something new goes in the same movement: what stood under it goes one way, whichever way the page goes. How much of it is left after `t` seconds,
 /// and how long that takes.
 fn room_left(t: f32) -> f32 {
-    let w = std::f32::consts::TAU / LIFT.response;
-    motion::evenly(t, |t| (RING + UNDER) * (1. + w * t) * (-w * t).exp()) / (RING + UNDER)
+    motion::left(t, &LIFT, RING + UNDER) / (RING + UNDER)
 }
 pub const ROOM_GOES: f32 = 0.65;
 

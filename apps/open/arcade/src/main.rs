@@ -2,7 +2,7 @@
 //!
 //!   the games     Home's own tiles (home/src/tile.rs): the game played last across the full
 //!                 width (4 × 2), the others half as wide (2 × 2). A touch opens the game
-//!   hold a game   the tiles tremble as on Home (home/src/tremble.rs) and each carries one key
+//!   hold a game   each tile carries one key
 //!                 in its corner, where Home's size key is: a plus, "Add to Home". Touched, the
 //!                 game also has a tile on Home (`homeGames`, home/src/games.rs), the key is
 //!                 strong with a check and a notice says so; touched again it is taken off
@@ -10,12 +10,12 @@
 //!   make a game   the key at the foot, in the accent: the agent is asked (in Studio the key that
 //!                 hands work to the agent: black, the agent's ring turning beside its word)
 //!
-//! Home's tiles, its tremble and the list of games are Home's files, taken in here as they are.
+//! Home's tiles and the list of games are Home's files, taken in here as they are.
 //!
 //! (9 Dec, the owner: "the Arcade app is still looking weird, redesign it") In Studio the Arcade is made of the parts
 //! every application has (violet::faceplate::kit): its name, the number of games as the page's figure and the one played
 //! last under it; that game as one card (Last played, its name, its picture, a black Play); all games, each a row with its
-//! picture, a line about it and a grey Play. Held, the rows tremble and the pill says Add to Home, or On Home. All of it
+//! picture, a line about it and a grey Play. Held, the pill says Add to Home, or On Home. All of it
 //! scrolls, softly out of sight at both ends.
 //!
 //! (9 Dec, the owner: "if you open the Arcade there's a glitch where the Make a game button
@@ -32,8 +32,6 @@
 mod games;
 #[path = "../../home/src/tile.rs"]
 mod tile;
-#[path = "../../home/src/tremble.rs"]
-mod tremble;
 
 use std::time::{Duration, Instant};
 use violet::{
@@ -193,29 +191,7 @@ fn key_frame(i: usize, scroll: f32) -> (f32, f32, f32, f32) {
     (x + w - space::S8 - size::CONTROL_SM, y + space::S8, size::CONTROL_SM, size::CONTROL_SM)
 }
 
-/// Edit mode's tremble is Home's (tremble.rs), and every second tile of the Arcade turns the
-/// other way first and a little slower (os/apps/arcade.js: `.ar-cell:nth-child(even)` is
-/// `alternate-reverse` over 0.16 s).
-const EVEN_WAY_S: f64 = 0.16;
-
-/// The turn of game `i`'s tile `t_ms` after edit mode began, in radians. In Studio every row
-/// turns the same way (`.ar-editing .ag-row`, no rule for every second one); with motion reduced
-/// nothing turns (`prefers-reduced-motion: reduce`).
-fn turn(i: usize, t_ms: f64) -> f64 {
-    if reduced() {
-        return 0.0;
-    }
-    if studio_on() {
-        return tremble::angle(i, t_ms);
-    }
-    if i % 2 == 1 {
-        tremble::turn(i, t_ms, EVEN_WAY_S, true)
-    } else {
-        tremble::angle(i, t_ms)
-    }
-}
-
-/// Motion reduced (Settings): the held rows stand still.
+/// Motion reduced (Settings): the agent's ring stands still.
 fn reduced() -> bool {
     fp::look().settings.is("reduce", "on")
 }
@@ -306,8 +282,6 @@ struct Arcade {
     on_home: Vec<String>,
     scroll: Scroller,
     editing: bool,
-    /// when edit mode began (the tremble's own time)
-    edit_began: Instant,
     pressed: Option<Hit>,
     /// How far the key at the foot has gone down: on the spring `press`, down under the
     /// finger and back after it (fp-button, gesture.js `pressable`), not in one frame.
@@ -320,10 +294,6 @@ struct Arcade {
     /// it comes to the front again (its arc does not jump back to where it began)
     began: Instant,
     stamp: u64,
-    /// edit mode's screen without the tremble (each frame turns its tiles): one buffer for as
-    /// long as edit mode lasts, drawn again only when `stale`
-    flat: Option<Canvas>,
-    stale: bool,
 }
 
 impl Arcade {
@@ -336,7 +306,6 @@ impl Arcade {
             on_home: Vec::new(),
             scroll: Scroller::new(b - a, 0.0),
             editing: false,
-            edit_began: Instant::now(),
             pressed: None,
             presses: parts::Presses::default(),
             down: None,
@@ -344,8 +313,6 @@ impl Arcade {
             shown: Instant::now(),
             began: Instant::now(),
             stamp: 0,
-            flat: None,
-            stale: true,
         }
     }
 
@@ -356,7 +323,6 @@ impl Arcade {
         self.on_home = games::read();
         let (a, b) = window();
         self.scroll.resize(b - a, self.reach());
-        self.stale = true;
     }
 
     fn reach(&self) -> f32 {
@@ -413,12 +379,6 @@ impl Arcade {
             self.editing = on;
             // edit mode begins with a commit and ends with a tick (arcade.js `edit`)
             fp::feel::haptic(if on { "commit" } else { "tick" });
-            self.edit_began = Instant::now();
-            self.stale = true;
-            if !on {
-                // (the still screen's buffer is let go with edit mode)
-                self.flat = None;
-            }
         }
     }
 
@@ -432,7 +392,6 @@ impl Arcade {
             return;
         }
         self.on_home = next;
-        self.stale = true;
         // a game put on Home is a success; taken off, a tick
         fp::feel::haptic(if on { "success" } else { "tick" });
         if studio_on() {
@@ -474,7 +433,6 @@ impl Arcade {
                 }
             }
         }
-        self.stale = true;
     }
 
     fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
@@ -499,7 +457,6 @@ impl Arcade {
                 if self.pressed == Some(Hit::Foot) {
                     fp::feel::key_down(if self.editing { Tone::Strong } else { Tone::Accent }, false);
                 }
-                self.stale = true;
                 true
             }
             device::TOUCH_MOVE => {
@@ -516,11 +473,6 @@ impl Arcade {
                     if on_list {
                         self.scroll.moved(y, t_us);
                     }
-                    // (edit mode's still screen is drawn again only when something on it
-                    // changed: not for each move of a finger that moves nothing)
-                    if on_list || was.is_some() {
-                        self.stale = true;
-                    }
                     return was.is_some() || (on_list && self.reach() > 0.0);
                 }
                 if d.on_list {
@@ -530,7 +482,6 @@ impl Arcade {
             }
             device::TOUCH_UP => {
                 let Some(d) = self.down.take() else { return false };
-                self.stale = true;
                 if d.held {
                     self.pressed = None;
                     return true;
@@ -595,23 +546,20 @@ impl Arcade {
     }
 
     fn moving(&self) -> bool {
-        self.presses.moving() || (self.editing && !reduced()) || self.scroll.moving() || self.notice.is_some() || (!studio_on() && self.shown.elapsed() < Duration::from_secs(4))
+        self.presses.moving() || self.scroll.moving() || self.notice.is_some() || (!studio_on() && self.shown.elapsed() < Duration::from_secs(4))
     }
 
     /// One frame of what moves by itself. True when the screen changed.
     fn advance(&mut self, drawn: &[usize]) -> bool {
         // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
         let now = violet::frame::time();
-        let mut changed = self.editing && !reduced();
+        let mut changed = false;
         if self.presses.moving() {
-            // the key at the foot on its way down or back (in edit mode the still screen it
-            // stands on is drawn again)
-            self.stale = true;
+            // the key at the foot on its way down or back
             changed = true;
         }
         if self.scroll.moving() {
             self.scroll.step(now);
-            self.stale = true;
             changed = true;
         }
         if let Some(n) = self.notice.as_mut() {
@@ -622,17 +570,14 @@ impl Arcade {
             }
             if n.drop.moving() {
                 n.drop.advance(now);
-                self.stale = true;
                 changed = true;
             }
             if n.leaving && !n.drop.moving() {
                 self.notice = None;
-                self.stale = true;
                 changed = true;
             }
         }
         if self.frames() != drawn {
-            self.stale = true;
             changed = true;
         }
         changed
@@ -640,8 +585,7 @@ impl Arcade {
 
     // ------------------------------------------------------------ drawing
 
-    /// The ground, the title and the tiles, each with its key in edit mode: what trembles, and
-    /// what stands still round it. (In Studio: the page without its edges, `studio_edges`.)
+    /// The ground, the title and the tiles, each with its key in edit mode. (In Studio: the page without its edges, `studio_edges`.)
     fn draw_tiles(&self, cv: &mut Canvas, frames: &[usize]) {
         if studio_on() {
             return self.draw_studio(cv, frames);
@@ -705,8 +649,8 @@ impl Arcade {
     }
 
     /// (Studio) The page as it scrolls: its name, the figure and what it counts, the
-    /// card of the game played last, all games and every game's row. No edge is drawn here: what
-    /// trembles is turned from this picture, and the edges go over it once (`studio_edges`).
+    /// card of the game played last, all games and every game's row. No edge is drawn here: they go
+    /// over it once (`studio_edges`).
     fn draw_studio(&self, cv: &mut Canvas, frames: &[usize]) {
         cv.in_the_dark(look::exchanged());
         st::page(cv);
@@ -842,83 +786,14 @@ impl Arcade {
     }
 
     /// Draw the screen; returns the films' frames it shows.
-    fn draw(&mut self, cv: &mut Canvas) -> Vec<usize> {
+    fn draw(&self, cv: &mut Canvas) -> Vec<usize> {
         let frames = self.frames();
-        if self.editing && !reduced() {
-            // (the tremble at the frame's own instant, on the panel's grid: diag-perf M1)
-            let t_ms = violet::frame::time().saturating_duration_since(self.edit_began).as_secs_f64() * 1000.0;
-            self.draw_held(cv, &frames, |i| turn(i, t_ms));
-        } else {
-            self.stale = true;
-            self.flat = None;
-            self.draw_tiles(cv, &frames);
-            if studio_on() {
-                self.studio_edges(cv);
-            }
-            self.draw_over(cv, true);
+        self.draw_tiles(cv, &frames);
+        if studio_on() {
+            self.studio_edges(cv);
         }
+        self.draw_over(cv, true);
         frames
-    }
-
-    /// Edit mode's frame: the still picture, every row (tile) turned by `angle` of its index.
-    fn draw_held(&mut self, cv: &mut Canvas, frames: &[usize], angle: impl Fn(usize) -> f64) {
-        let studio = studio_on();
-        {
-            // edit mode: the screen drawn once still (what stands over the tiles too), every
-            // tile turned on its middle each frame. (The canvas is the screen's own surface:
-            // only the tiles' window is drawn again each frame, so nothing over or under it is
-            // ever seen half drawn.)
-            // (one buffer for the whole of edit mode: a scroll or a touch draws it again, it is
-            // not made anew each frame)
-            let mut flat = match self.flat.take() {
-                Some(flat) if flat.w == cv.w && flat.h == cv.h => flat,
-                _ => {
-                    self.stale = true;
-                    Canvas::new(cv.w, cv.h)
-                }
-            };
-            if studio {
-                [&mut *cv, &mut flat].into_iter().for_each(|c| drop(c.in_the_dark(look::exchanged())));
-            }
-            if self.stale {
-                // (9 Dec, the owner: "the Arcade still glitches") in Studio the still picture has
-                // no edges and no notice: they were turned with the rows (a notice over a row
-                // trembled with it) and the foot's soft edge went over itself a second time each
-                // frame. They are laid over the turned picture, once, below
-                self.draw_tiles(&mut flat, frames);
-                if !studio {
-                    self.draw_over(&mut flat, true);
-                }
-                cv.px.copy_from_slice(&flat.px);
-                self.stale = false;
-            }
-            // (Studio: the rows run on under the key at the foot, so they turn there too; the key
-            // is laid over them after, below)
-            let (a, b) = if studio { (window().0, H) } else { window() };
-            let area = fp::bounds(0.0, a, parts::W, b - a).intersect(cv.bounds());
-            let at = fp::snap(self.scroll.offset());
-            let n = self.games.len();
-            let rects: Vec<Rect> = (0..n)
-                .map(|i| {
-                    let (x, y, w, h) = if studio { row_frame(n, i, at) } else { tile_frame(i, at) };
-                    fp::bounds(x, y, w, h)
-                })
-                .collect();
-            // what a turn uncovers is the ground the rows stand on: Studio's white page
-            let ground = if studio { cv.toned(st::GROUND) } else { look().ground.chassis };
-            tremble::compose_with(cv, &flat, &rects, area, ground, angle);
-            self.flat = Some(flat);
-            if studio {
-                let clip = cv.clip();
-                cv.set_clip(clip.intersect(area));
-                self.studio_edges(cv);
-                cv.set_clip(clip);
-                self.draw_over(cv, true);
-            } else {
-                // (the window's corners stay round over the turning tiles)
-                parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
-            }
-        }
     }
 }
 
@@ -1116,8 +991,7 @@ mod tests {
     }
 
     /// The key at the foot goes down on the spring `press` (not 2 px in one frame) and comes
-    /// back on it: frames run while it moves (in edit mode the still screen under the tiles is
-    /// drawn again for it), none once it rests (the films of the tiles played out).
+    /// back on it: frames run while it moves, none once it rests (the films of the tiles played out).
     #[test]
     fn the_key_at_the_foot_goes_down_and_back_on_the_press_spring_and_then_rests() {
         let _look = hold_look();
@@ -1135,8 +1009,7 @@ mod tests {
         arcade.touch(device::TOUCH_DOWN, x, y);
         assert_eq!(arcade.pressed, Some(Hit::Foot));
         arcade.draw(&mut cv);
-        assert!(!arcade.stale);
-        assert!(arcade.advance(&drawn) && arcade.stale, "Done goes down: the still screen is drawn again");
+        assert!(arcade.advance(&drawn), "Done goes down");
         std::thread::sleep(Duration::from_millis(30));
         let part = arcade.presses.travel(0, true);
         assert!(part > 0.0 && part < fp::tokens::press::TRAVEL, "part of the way down: {part}");
@@ -1181,15 +1054,13 @@ mod tests {
         assert_eq!(arcade.pressed, Some(Hit::Foot));
         let mut changed = false;
         for step in 1..=15 {
-            if arcade.pressed.is_none() {
-                // (slid off the key: the moves after it change nothing on the screen)
-                arcade.stale = false;
-            }
-            changed |= arcade.touch(device::TOUCH_MOVE, x, fp::px(foot - 10.0 * step as f32));
+            let slid = arcade.pressed.is_none();
+            let draws = arcade.touch(device::TOUCH_MOVE, x, fp::px(foot - 10.0 * step as f32));
+            assert!(!(slid && draws), "nothing is drawn again for the moves that change nothing");
+            changed |= draws;
             assert_eq!(arcade.scroll.offset(), scrolled, "the list stays where it is");
         }
         assert!(changed, "the key it slid off is drawn again");
-        assert!(!arcade.stale, "and nothing is drawn again for the moves that change nothing");
         assert_eq!(arcade.pressed, None, "it pressed nothing");
         arcade.touch(device::TOUCH_UP, x, fp::px(foot - 150.0));
         assert!(!arcade.scroll.moving() && arcade.scroll.offset() == scrolled, "and nothing springs back");
@@ -1239,43 +1110,25 @@ mod tests {
         fp::feel::record(false);
     }
 
-    /// os/apps/arcade.js: the tiles tremble as Home's, every second one (`nth-child(even)`, the
-    /// second, fourth ... game) `alternate-reverse` over 0.16 s.
+    /// The owner, 28 December, of Home: "what is this wiggling, that's super weird … without the wiggle it's just better". Held, nothing moves here either: every picture is the one before it, and none is asked for.
     #[test]
-    fn every_second_tile_trembles_the_other_way_first_and_slower() {
-        // (the turn reads the look: Studio's rows all turn one way, and motion reduced none. Read
-        // unheld it raced the tests that wear one: the first read of the process put the stored
-        // look in place under a test that had just worn Studio, 1 run in 5)
+    fn held_nothing_moves_and_nothing_is_drawn() {
         let _look = hold_look();
+        for looks in [&[][..], &[("form", "studio"), ("look", "Studio"), ("theme", "studio")], &[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("reduce", "on")]] {
+            wear(settings_from(looks));
+            let mut arcade = Arcade::new();
+            arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
+            arcade.shown -= Duration::from_secs(10);
+            let (mut rest, mut one, mut two) = (Canvas::new(violet::W, violet::H), Canvas::new(violet::W, violet::H), Canvas::new(violet::W, violet::H));
+            arcade.draw(&mut rest);
+            arcade.edit(true);
+            let drawn = arcade.draw(&mut one);
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(!arcade.moving() && !arcade.advance(&drawn), "{looks:?}: no picture is asked for");
+            arcade.draw(&mut two);
+            assert!(one.px[..] == two.px[..] && one.px[..] != rest.px[..], "{looks:?}: it stands, and it can be seen that it is held");
+        }
         wear(settings_from(&[]));
-        assert_eq!(turn(0, 50.0), tremble::angle(0, 50.0));
-        assert_eq!(turn(2, 50.0), tremble::angle(2, 50.0));
-        let deg = |i, t: f64| turn(i, t).to_degrees();
-        // (each tile is 37 ms ahead of the one before: the second starts its first way at −37 ms)
-        assert!((deg(1, -37.0) - 0.7).abs() < 1e-6, "from 0.7°");
-        assert!((deg(1, 160.0 - 37.0) + 0.7).abs() < 1e-6, "to −0.7° in 0.16 s");
-        assert!((deg(3, 320.0 - 3.0 * 37.0) - 0.7).abs() < 1e-6);
-    }
-
-    /// Edit mode draws its still screen into one buffer and turns the tiles from it: a frame
-    /// that has to draw it again (a scroll, a touch) does not make a new one.
-    #[test]
-    fn edit_mode_keeps_one_still_buffer_and_lets_it_go_when_it_ends() {
-        let _look = hold_look();
-        wear(settings_from(&[]));
-        let mut arcade = Arcade::new();
-        arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
-        let mut cv = Canvas::new(violet::W, violet::H);
-        arcade.edit(true);
-        arcade.draw(&mut cv);
-        let first = arcade.flat.as_ref().map(|f| f.px.as_ptr()).expect("the still screen");
-        assert!(!arcade.stale);
-        arcade.touch(device::TOUCH_DOWN, fp::px(100.0), fp::px(350.0));
-        assert!(arcade.stale);
-        arcade.draw(&mut cv);
-        assert_eq!(arcade.flat.as_ref().map(|f| f.px.as_ptr()), Some(first), "the same buffer, drawn again");
-        arcade.edit(false);
-        assert!(arcade.flat.is_none());
     }
 
     /// The key at the foot is the accent ("Make a game") and, held, the strong "Done"; held,
@@ -1301,7 +1154,6 @@ mod tests {
             arcade.draw(&mut cv);
             assert_eq!(at(&cv, 30.0, 720.0), look().ground.strong | 0xff00_0000);
         }
-        // (the keys' corners, which the tremble barely moves)
         assert_eq!(at(&cv, 324.0, 117.0), look().ground.chassis | 0xff00_0000);
         assert_eq!(at(&cv, 154.0, 287.0), look().ground.strong | 0xff00_0000);
     }
@@ -1519,64 +1371,6 @@ mod tests {
         arcade.touch(device::TOUCH_DOWN, fp::px(180.0), fp::px(LAST_TOP + 60.0));
         assert_eq!(arcade.hold_due(), None);
         arcade.touch(device::TOUCH_UP, fp::px(180.0), fp::px(LAST_TOP + 60.0));
-    }
-
-    /// (9 Dec, the owner: "the Arcade still glitches") Held, the rows are turned from the still
-    /// page and the page's edges and the notice are laid over the turned picture once: a frame
-    /// with every row at rest is the held page drawn still, pixel for pixel (before, the foot's
-    /// soft edge went over itself and a notice turned with the rows under it).
-    #[test]
-    fn studio_s_held_frame_at_rest_is_the_still_page() {
-        let _look = hold_look();
-        let mut arcade = studio_arcade();
-        arcade.games = (0..9).map(|i| Game { id: if i == 0 { "chess".into() } else { format!("g{i}") }, name: format!("Game {i}") }).collect();
-        let (a, b) = window();
-        arcade.scroll.resize(b - a, arcade.reach());
-        arcade.scroll.set(120.0);
-        arcade.edit(true);
-        let now = Instant::now();
-        let mut drop = Glide::at(1.0);
-        drop.set(1.0);
-        arcade.notice = Some(Notice { heading: "Game 3".into(), message: "is on Home as well", until: now + NOTICE, drop, leaving: false });
-        let frames = arcade.frames();
-        let mut held = Canvas::new(violet::W, violet::H);
-        arcade.stale = true;
-        arcade.draw_held(&mut held, &frames, |_| 0.0);
-        let mut still = Canvas::new(violet::W, violet::H);
-        arcade.draw_tiles(&mut still, &frames);
-        arcade.studio_edges(&mut still);
-        arcade.draw_over(&mut still, true);
-        let differ = held.px.iter().zip(&still.px).filter(|(a, b)| (*a | 0xff00_0000) != (*b | 0xff00_0000)).count();
-        assert_eq!(differ, 0, "{differ} pixels differ");
-        // and turned, only the rows' rooms change: the head and the foot's key stand still
-        let mut turned = Canvas::new(violet::W, violet::H);
-        arcade.stale = true;
-        arcade.draw_held(&mut turned, &frames, |_| 0.7f64.to_radians());
-        let row = |y: f32| fp::px(y) as usize * violet::W;
-        assert_eq!(turned.px[row(60.0)..row(100.0)], still.px[row(60.0)..row(100.0)], "the head");
-        // (9 Dec, evening: the rows run on under the key at the foot and turn there too, so what
-        // its round corners let through moves; the key itself, inside its corners, stands still)
-        let (x0, x1) = (fp::px(layout::MARGIN + st::FOOT_CORNER) as usize, fp::px(layout::MARGIN + FULL - st::FOOT_CORNER) as usize);
-        for y in fp::px(730.0) as usize..fp::px(780.0) as usize {
-            assert_eq!(turned.px[y * violet::W + x0..y * violet::W + x1], still.px[y * violet::W + x0..y * violet::W + x1], "the key at the foot, row {y}");
-        }
-    }
-
-    /// Motion reduced: held, the rows stand still (`prefers-reduced-motion`): no frame is asked
-    /// for, and the page is drawn as it stands.
-    #[test]
-    fn studio_s_rows_stand_still_with_motion_reduced() {
-        let _look = hold_look();
-        wear(settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("reduce", "on")]));
-        let mut arcade = Arcade::new();
-        arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
-        arcade.shown -= Duration::from_secs(10);
-        arcade.edit(true);
-        let mut cv = Canvas::new(violet::W, violet::H);
-        let drawn = arcade.draw(&mut cv);
-        assert!(!arcade.moving() && !arcade.advance(&drawn), "nothing moves");
-        assert!(arcade.flat.is_none());
-        assert_eq!(turn(1, 50.0), 0.0);
     }
 
     #[test]

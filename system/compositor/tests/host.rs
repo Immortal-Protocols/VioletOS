@@ -1823,36 +1823,50 @@ fn the_charge_is_a_body_lit_as_far_as_it_goes_with_its_figure_in_it() {
 }
 
 #[test]
-fn a_low_charge_is_red_and_one_that_charges_has_a_bolt_behind_its_figure() {
+fn a_low_charge_is_red_and_one_that_charges_has_a_bolt_over_its_middle() {
     let pixel = |hw: &Fake, x: u32| hw.screen[((ui::LINE_ROWS.0 + 20) * W + x) as usize];
     let x = ui::CHARGE_AT;
     let low = band_over_white(band_word(false, 0, ui::LOW, 0), true);
     assert_eq!(pixel(&low, x + 5), 0xffb8_402f, "15 % is red");
     let ok = band_over_white(band_word(false, 0, ui::LOW + 1, 0), true);
     assert_eq!(pixel(&ok, x + 5), ui::STUDIO_INK, "16 % in the ink");
-    // (28 December, the owner: "the charging bolt should be inside, right side of the number, like on iOS") The body is wider while it charges, and the figure and the bolt stand in it as one, in the middle, in the figure's
-    // ink; nothing stands beside it, and what stands before it is as far from it as ever.
+    // (28 December, the owner, of the Mac's: "for charging actually this icon that the Mac uses while charging is good") The body is a little shorter while it charges, and says how far it is full; there is no figure in it, but a bolt in the same
+    // ink over its middle, a little higher than the body, and round the bolt a gap one sees the ground through. Nothing stands beside it, and what stands before it is as far from it as ever.
+    let from = ui::CHARGING_AT;
+    let middle = from + 25;
+    assert!(from == x + 4 && RIGHT - from == 50);
     for pct in [4, 30, 47, 88, 100] {
         let (on, off) = (band_over_white(band_word(true, 5, pct, ui::ST_CHARGING), true), band_over_white(band_word(true, 5, pct, 0), true));
-        let from = ui::CHARGING_AT;
-        assert!(from < x && RIGHT - from == 66 && dark(&on, from + 1, 0) > 60 && dark(&on, from - 1, 0) == 0);
-        // (what is lighter than the paler half of the body: figures and bolt; as columns that belong together)
-        let light = |hw: &Fake, x: u32| (-9..9).any(|y| dark(hw, x, y) < 40);
-        let lit = |hw: &Fake, a: u32| (a + 4..RIGHT - 4).filter(|&x| light(hw, x)).collect::<Vec<u32>>();
-        let (with, without) = (lit(&on, from), lit(&off, x));
-        let (left, right) = (with[0] - from, RIGHT - 1 - with[with.len() - 1]);
-        assert!(left.abs_diff(right) <= 3 && left >= 6, "{pct}: {left} and {right} beside the two");
-        // the bolt is the last of them: 13 wide, 2 to 5 from the figure, and in the middle of its height
-        let end = *with.last().unwrap();
-        let begins = with.windows(2).rev().find(|w| w[1] > w[0] + 1).map(|w| w[1]).unwrap();
-        assert!((11..=14).contains(&(end + 1 - begins)), "{pct}: a bolt of {}", end + 1 - begins);
-        let figure = without[without.len() - 1] - without[0];
-        assert!(((begins - with[0]) as i32 - figure as i32 - 1 - 4).abs() <= 3, "{pct}: {} from the figure", begins as i32 - with[0] as i32 - figure as i32 - 1);
-        let rows: Vec<i32> = (-13..13).filter(|&y| (begins..=end).any(|x| dark(&on, x, y) < 90)).collect();
-        assert!((rows[0] + rows[rows.len() - 1] + 1).abs() <= 1 && (15..=18).contains(&rows.len()), "{rows:?}");
+        assert!(dark(&on, from + 1, 0) > 60 && dark(&on, from - 1, 0) == 0 && (-28..28).all(|y| dark(&on, RIGHT, y) == 0), "{pct}");
+        // the bolt is whole and in the ink, however little there is in the body
+        assert!(about(dark(&on, middle, 0), 1.0) && about(dark(&on, middle - 1, -1), 1.0), "{pct}");
+        // it reaches out of the body at both ends, by less than 2
+        let rows: Vec<i32> = (-20..20).filter(|&y| (from..RIGHT).any(|x| dark(&on, x, y) > 100)).collect();
+        assert_eq!((rows[0], rows[rows.len() - 1]), (-14, 13), "{pct}");
+        // along the middle: the body, nothing, the bolt, nothing, the body
+        let gaps = |y: i32| {
+            let line: Vec<bool> = (from + 3..RIGHT - 3).map(|x| dark(&on, x, y) < 40).collect();
+            (line.windows(2).filter(|w| w[1] && !w[0]).count(), line.iter().filter(|g| **g).count())
+        };
+        for y in [-8, -4, 4, 8] {
+            let (n, wide) = gaps(y);
+            assert!(n == 2 && (2..=14).contains(&wide), "{pct}, row {y}: {n} gaps, {wide} wide");
+        }
+        // how far it is full is seen left and right of the bolt; nothing of a figure
+        let share = |at: u32| if at + 1 <= from + (50 * pct.max(4)) / 100 { 1.0 } else { 0.40 };
+        assert!([8, 40].iter().all(|&at| about(dark(&on, from + at, 0), share(from + at))), "{pct}: {} {}", dark(&on, from + 8, 0), dark(&on, from + 40, 0));
         // Wi-Fi
         let last = |hw: &Fake, a: u32| (a - 60..a).rev().find(|&x| (-20..20).any(|y| dark(hw, x, y) > 60)).unwrap();
         assert_eq!(from - last(&on, from), x - last(&off, x));
+    }
+    // on black it is all of it in white, and over a picture that is seen in the gap
+    for ground in [0xff00_0000u32, 0xff30_6090] {
+        let mut hw = Fake::new();
+        hw.screen[..(trusted::BAND_H * W) as usize].fill(ground);
+        let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+        ui::paint_over(&mut pen, band_word(true, 5, 80, ui::ST_CHARGING), 0, &ui::VoiceRender::ZERO, 0xffff_ffff, true);
+        let row = |y: i32| (from + 3..RIGHT - 3).map(move |x| (((ui::LINE_ROWS.0 + 20) as i32 + y) as u32 * W + x) as usize).collect::<Vec<_>>();
+        assert!(hw.screen[row(0)[22]] == 0xffff_ffff && [-6, 6].iter().all(|&y| row(y).iter().filter(|&&at| hw.screen[at] == ground).count() >= 2), "{ground:#x}");
     }
 }
 
@@ -1899,7 +1913,7 @@ fn how_the_line_looks() {
         ui::paint_over(&mut pen, (1 << 31 | 14 * 60 + 2) | band_word(s.0, s.1, s.2, s.3) & !46, 0, &ui::VoiceRender::ZERO, if night { 0xffff_ffff } else { ui::STUDIO_INK }, true);
         for y in 0..h * k / 2 {
             for x in 0..w * k {
-                let p = hw.screen[(y / k + h / 2 - 4) * w + x / k];
+                let p = hw.screen[(y / k + ui::LINE_ROWS.0 as usize) * w + x / k];
                 let at = ((n * (h * k / 2 + 6) + y) * w * k + x) * 3;
                 out[at..at + 3].copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
             }

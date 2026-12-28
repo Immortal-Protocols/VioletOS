@@ -582,10 +582,10 @@ impl Slider {
             // (on its way to its step it goes as it would without a hand; past that the hand stops it, and it stays there until it runs)
             let to_its_step = spring(SETTLES.0, SETTLES.1);
             match (k.off.value * k.out >= 0.0, k.off.velocity * k.out > 0.0) {
-                (false, _) => k.off.step(dt, &to_its_step, 0.002),
-                (true, true) => k.off.step(dt, &STOPS, 0.002),
+                (false, _) => k.off.step_loose(dt, &to_its_step, 0.002),
+                (true, true) => k.off.step_loose(dt, &STOPS, 0.002),
                 (true, false) if k.t < HOLDS => k.off.velocity = 0.0,
-                (true, false) => k.off.step(dt, &CATCHES_UP, 0.002),
+                (true, false) => k.off.step_loose(dt, &CATCHES_UP, 0.002),
             }
             let at = self.runs(k.t);
             self.is_pulled(k.pulls(at));
@@ -603,7 +603,7 @@ impl Slider {
         let before = self.end.value - self.end.target;
         for (m, s, near) in [(&mut self.held, &HELD, 0.003), (&mut self.end, &by, 0.02)].into_iter().chain(self.gives.iter_mut().map(|g| (g, &GIVES, 0.01))) {
             if m.moving() {
-                m.step(dt, s, near);
+                m.step_loose(dt, s, near);
             }
         }
         self.came |= before * (self.end.value - self.end.target) <= 0.0;

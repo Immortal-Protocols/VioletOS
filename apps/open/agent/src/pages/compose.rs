@@ -76,11 +76,15 @@ pub fn keys_top(up: f32) -> f32 {
 }
 /// Where the keyboard's first row of keys begins, standing.
 pub fn keys_from() -> f32 {
-    kb::TOP as f32 / fp::SCALE + kb::PAD_TOP
+    kb::TOP as f32 / fp::SCALE + kb::over()
+}
+/// How far the keyboard and the field go, from where they rest to where one writes: both as far, so they are one thing (canvas 907). The keys are just off the glass at rest.
+pub fn keys_go() -> f32 {
+    FLOOR + 12. - keys_from()
 }
 /// Where the field ends: over the screen's foot, or 12 over the first row of keys with the keyboard up. (On whole pixels of the glass, on its way too: what stands in it goes with it dot for dot.)
 pub fn floor(up: f32) -> f32 {
-    fp::snap(FLOOR + (keys_from() - 12. - FLOOR) * up)
+    keys_from() - 12. + fp::snap((1. - up) * keys_go())
 }
 
 /// What the field's round key does now.
@@ -866,10 +870,11 @@ pub fn keyboard(p: &mut Pen, a: &Agent, keys: &Keyboard, up: f32) {
         return keys.draw_dark_keys(p.cv);
     }
     // drawn as it stands into a canvas of its own, then put as far down as it still is
-    let down = fp::px((1. - up) * kb::HEIGHT);
+    // (what of its ground is over the keys comes in as they do: nothing of the page is cut at the glass's foot before there is a key)
+    let (down, ground) = (fp::px((1. - up) * keys_go()), fp::px((1. - up) * (kb::HEIGHT - keys_go())));
     let mut s = a.composer.scratch(p.cv.w, p.cv.h);
     keys.draw_dark_keys(&mut s);
-    motion::lowered(p.cv, &s, kb::TOP, down);
+    motion::lowered(p.cv, &s, kb::TOP + ground, down);
 }
 
 /// The letter over a pressed key, large: over everything, the field above the keys too.

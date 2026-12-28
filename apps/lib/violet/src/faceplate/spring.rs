@@ -2,9 +2,12 @@
 //! rotation and scale move on it, start from where they are with the speed they have, and
 //! can be caught mid-flight. It does not depend on the frame rate.
 //!
-//! **What is carried by whole pixels comes to rest evenly.** By its own law a spring creeps over the last of them, in single steps with pauses between: something that stood goes on by a pixel. So a page, a row that
-//! makes room, a box, the keyboard go by `Motion::advance_evenly` or `Glide::evenly`: never less than a pixel in a picture (30 points a second, over how many points the whole way is), and then they are there.
-//! What is carried between the pixels (carried.rs, the rim of a window, a phone that flies) does not need it: a third of a pixel is seen as that.
+//! **It sets off from nothing, and it comes to rest** (version 25; the owner, 28 December: "often the settling on them is too harsh and not really smooth. smooth doesn't mean longer or less easing it
+//! means more precise and adjusted easing curves"). A spring pushes hardest in its very first picture: a third of its top speed was there at once. Here the push itself needs a moment to build up,
+//! a third pole beside the spring's two (`LAW`), and the spring is stiffer by so much that nine tenths of the way are done at the very moment they were before: 8 % of the top speed in the first
+//! picture, not 34, and nothing takes longer. Taken up on its way it keeps its speed and its push, so a turn has no corner either. At the other end a spring creeps: its last pixels came in single
+//! steps with pauses between, or, since 27 December, at an even pace that stopped dead (up to 46 % of the top speed on a way of 20 points). Now, from where a steady braking is there sooner than
+//! the law's own tail (`NEAR`), it brakes steadily, and stands with next to no speed left (`ENDS`). Canvas 900 has both beside each other.
 use super::tokens::Spring;
 use std::time::Instant;
 
@@ -13,11 +16,36 @@ pub const fn spring(response: f32, damping_ratio: f32) -> Spring {
     Spring { response, damping_ratio, stiffness: 0.0, damping: 0.0 }
 }
 
+/// So much stiffer than its two poles alone a spring with a third one is, to have nine tenths of its way behind it at the same moment (5.322 / 3.890: where 1 - e^-x (1 + x + x²/2) and
+/// 1 - e^-x (1 + x) are at 0.9); and one that swings.
+pub const LAW: f32 = 1.368;
+pub const LAW_SWINGS: f32 = 1.28;
+/// A spring this short (s) answers a touch: a key that goes down, a finger that is followed. That is there at once, or it is felt as late; it keeps its two poles.
+const QUICK: f32 = 0.2;
+/// So near to its place (points) a movement brakes steadily; and where nobody says how long a point is, this share of the way, or so many times what counts as being there.
+const NEAR: f32 = 2.5;
+const NEAR_WAY: f32 = 0.006;
+const NEAR_PRECISION: f32 = 20.0;
+/// And it is there with a pixel in every picture or with this share of its top speed, whichever is less: with no speed at all the very last pixel would come after a pause, which is seen
+/// ("before settling, icons and text shift position"), and with more than this it stops dead.
+const ENDS: f32 = 0.06;
+/// What `evenly` is told is a pace of so many points a second.
+const PACE: f32 = 30.0;
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Motion {
     pub value: f32,
     pub velocity: f32,
     pub target: f32,
+    /// How hard it is pushed now (units a second, a second).
+    push: f32,
+    /// The speed its last step left it with: another one is a hand's. And a hand threw it: it has its speed from the beginning, and goes on by the spring's two poles, which never pass its place.
+    own: f32,
+    thrown: bool,
+    /// The fastest it has been since it was sent there.
+    top: f32,
+    /// It brakes steadily, so hard, down to that pace, for the place it is told here.
+    brakes: Option<(f32, f32, f32)>,
     at: Option<Instant>,
 }
 
@@ -35,6 +63,8 @@ impl Motion {
     /// being drawn (`frame::time`: it is advanced on the same clock).
     pub fn to(&mut self, target: f32, velocity: f32) {
         self.target = target;
+        self.thrown = velocity != self.velocity;
+        self.top = 0.0;
         self.velocity = velocity;
         self.at = Some(crate::frame::time());
     }
@@ -51,6 +81,7 @@ impl Motion {
     pub fn aim_at(&mut self, target: f32, now: Instant) {
         if self.target != target {
             self.target = target;
+            (self.thrown, self.top) = (false, 0.0);
             self.at = Some(self.at.unwrap_or(now));
         }
     }
@@ -61,6 +92,12 @@ impl Motion {
 
     /// Where it is `dt` seconds on.
     pub fn step(&mut self, dt: f32, preset: &Spring, precision: f32) {
+        self.goes(dt, preset, precision, precision * NEAR_PRECISION, 0.0);
+    }
+
+    /// The same by the spring's own two poles: for what a finger pushes and throws, and swings by its weight (slider.rs).
+    pub fn step_loose(&mut self, dt: f32, preset: &Spring, precision: f32) {
+        self.brakes = None;
         let w = std::f32::consts::TAU / preset.response;
         let d = self.value - self.target;
         let a = w * preset.damping_ratio;
@@ -76,8 +113,72 @@ impl Motion {
         };
         self.value = self.target + x * decay;
         self.velocity = v * decay;
+        // (so that it goes on from this if it is sent elsewhere)
+        (self.own, self.push) = (self.velocity, -w * w * x * decay - 2. * a * self.velocity);
         if (self.value - self.target).abs() < precision && self.velocity.abs() < precision * 10. {
             self.set(self.target);
+        }
+    }
+
+    fn goes(&mut self, dt: f32, preset: &Spring, precision: f32, near: f32, point: f32) {
+        if let Some((hard, least, _)) = self.brakes.filter(|b| b.2 == self.target) {
+            let (pace, left, way) = (self.velocity.abs(), self.target - self.value, self.velocity.signum());
+            // (so long it still brakes, and goes on at its last pace after that)
+            let slows = if hard > 0.0 { ((pace - least) / hard).clamp(0.0, dt) } else { 0.0 };
+            let goes = (pace - hard * slows / 2.0) * slows + least * (dt - slows);
+            if left * self.velocity <= 0.0 || goes >= left.abs() || pace <= hard * dt && least <= 0.0 {
+                return self.set(self.target);
+            }
+            self.value += way * goes;
+            self.velocity = way * (pace - hard * slows);
+            self.own = self.velocity;
+            return;
+        }
+        self.brakes = None;
+        self.thrown |= self.velocity != self.own;
+        if preset.response <= QUICK || self.thrown {
+            self.step_loose(dt, preset, precision);
+            return self.may_brake(near, point, preset);
+        }
+        let swings = preset.damping_ratio < 1.;
+        let w = std::f32::consts::TAU / preset.response * if swings { LAW_SWINGS } else { LAW };
+        let (d, v, a) = (self.value - self.target, self.velocity, self.push);
+        let decay = (-w * dt).exp();
+        let (x, speed, push) = if swings {
+            // one pole at w, two that swing about it
+            let (near, turn) = (w * preset.damping_ratio, w * (1. - preset.damping_ratio.powi(2)).sqrt());
+            let p = (a + 2. * near * v + w * w * d) / ((w - near).powi(2) + turn * turn);
+            let q = d - p;
+            let r = (v + w * p + near * q) / turn;
+            let (sin, cos) = (turn * dt).sin_cos();
+            let soft = (-near * dt).exp();
+            let (y, y1) = (soft * (q * cos + r * sin), soft * ((r * turn - near * q) * cos - (q * turn + near * r) * sin));
+            // (what swings alone: y'' = -2 near y' - w² y)
+            let p = p * decay;
+            (p + y, y1 - w * p, w * w * p - 2. * near * y1 - w * w * y)
+        } else {
+            let (b, c) = (v + w * d, (a + 2. * w * v + w * w * d) / 2.);
+            let (at, slope) = (d + b * dt + c * dt * dt, b + 2. * c * dt);
+            (at * decay, (slope - w * at) * decay, (2. * c - 2. * w * slope + w * w * at) * decay)
+        };
+        (self.value, self.velocity, self.push) = (self.target + x, speed, push);
+        if x.abs() < precision && speed.abs() < precision * 10. {
+            return self.set(self.target);
+        }
+        self.own = speed;
+        self.may_brake(near, point, preset);
+    }
+
+    /// Near its place, and on its way there, it brakes steadily from here on.
+    fn may_brake(&mut self, near: f32, point: f32, preset: &Spring) {
+        let (left, pace) = (self.target - self.value, self.velocity.abs());
+        self.top = self.top.max(pace);
+        if preset.damping_ratio >= 1. && left.abs() <= near && left * self.velocity > 0.0 && pace > near {
+            // (what is drawn between the pixels, and a light, has no pixel to wait for)
+            let least = if point > 0.0 { (ENDS * self.top).min(point * PACE).min(pace) } else { 0.0 };
+            let hard = (pace * pace - least * least) / (2. * left.abs());
+            // (its push is that of the brakes: sent on by a place that goes on itself, it has no corner there)
+            (self.brakes, self.push) = (Some((hard, least, self.target)), -hard * self.velocity.signum());
         }
     }
 
@@ -87,33 +188,21 @@ impl Motion {
         self.at = Some(now);
         self.step(dt, preset, precision);
     }
-    /// The same for something that is carried by whole pixels: once it slows down it never gets slower than `least` (units a second), and is there. (By its own law a spring creeps on for a
-    /// tenth of a second and more at less than a pixel a picture, which is seen as single steps with pauses between them. A list that is thrown comes to rest evenly for the same reason: scroll.rs.)
-    pub fn advance_evenly(&mut self, now: Instant, preset: &Spring, least: f32) {
+    /// The same for something that is carried by whole pixels and says how long a point is: `pace` is 30 of them a second in its units. (It came to its place at that pace once, and stopped
+    /// dead: see above. What it says is where it begins to brake.)
+    pub fn advance_evenly(&mut self, now: Instant, preset: &Spring, pace: f32) {
         let Some(last) = self.at else { return };
         self.at = Some(now);
-        self.step_evenly(now.saturating_duration_since(last).as_secs_f32(), preset, least);
+        self.step_evenly(now.saturating_duration_since(last).as_secs_f32(), preset, pace);
     }
     /// The same for whoever counts the time itself.
-    pub fn step_evenly(&mut self, dt: f32, preset: &Spring, least: f32) {
-        let was = self.value;
+    pub fn step_evenly(&mut self, dt: f32, preset: &Spring, pace: f32) {
         // (sent away and back before a picture was drawn: it stands where it is to be, and nothing would ever end that)
-        if was == self.target && self.velocity == 0.0 {
+        if self.value == self.target && self.velocity == 0.0 {
             return self.set(self.target);
         }
-        self.step(dt, preset, 0.0);
-        let (w, had, left) = (std::f32::consts::TAU / preset.response, self.target - was, self.target - self.value);
-        let slows = (w * w * left - 2.0 * preset.damping_ratio * w * self.velocity) * had <= 0.0 && self.velocity * had > 0.0;
-        // (one that is thrown passes its place by the spring, and comes back to it)
-        if !slows || self.velocity.abs() > least {
-            return;
-        }
-        // (at that pace it would be there or past it)
-        if had.abs() <= least * dt || left * had <= 0.0 {
-            return self.set(self.target);
-        }
-        let way = had.signum();
-        (self.value, self.velocity) = (was + way * (least * dt).max((self.value - was) * way), way * least);
+        let point = pace / PACE;
+        self.goes(dt, preset, point * 0.02, point * NEAR, point);
     }
 }
 
@@ -136,6 +225,8 @@ pub struct Glide {
     /// where it stood, less the target, and its speed, when it set off
     d: f32,
     v0: f32,
+    /// how hard it was pushed as it set off
+    a0: f32,
     /// the spring's angular frequency, 2π / response (or shorter, for a fast hand)
     w: f32,
     /// the farthest it gets from its place on this movement (|d|, or more when it set off
@@ -147,13 +238,16 @@ pub struct Glide {
     ends: Option<f32>,
     /// It sets off from rest, and nobody has seen it on its way yet: it counts from its first picture on (`frame::sets_off`).
     unseen: bool,
-    /// Slower than this it does not come to its place (`evenly`), and since when and from where it goes on at that pace.
+    /// It is carried by whole pixels, and 30 points a second are so much in its units (`evenly`); since when it brakes steadily, how much was left then, how fast it was, and how fast it is as it gets there.
     least: f32,
-    even: Option<(Instant, f32)>,
+    brakes: Option<(Instant, f32, f32, f32)>,
 }
 
 /// What leaves the glass is aimed this share of the glass past its edge.
 const PAST: f32 = 0.16;
+
+/// So much of its spring's own pace (w times the way) a hand may give a movement without its passing its place.
+const HAND: f32 = 0.55;
 
 /// The response of the glide, seconds: opening and closing (the design's interactions.glide, the
 /// owner's choice on the phone, 3 December).
@@ -179,18 +273,18 @@ impl Glide {
             target: value,
             d: 0.0,
             v0: 0.0,
-            w: std::f32::consts::TAU / GLIDE_OPEN,
+            a0: 0.0,
+            w: std::f32::consts::TAU / GLIDE_OPEN * LAW,
             reach: 0.0,
             side: 1.0,
             at: None,
             ends: None,
             unseen: false,
             least: 0.0,
-            even: None,
+            brakes: None,
         }
     }
-    /// It comes to its place at no less than so much a second: for what is carried by whole pixels, a pixel in every picture. (Left to itself the last two pixels take it a tenth of a second, in single steps with
-    /// pauses between them. The owner, 27 December: "before settling, icons and text shift position by a few pixels".)
+    /// For what is carried by whole pixels: 30 points a second are so much in its units, so it knows how long a point is, and brakes for its place as soon as it is near (`NEAR`).
     pub fn evenly(mut self, least: f32) -> Self {
         self.least = least;
         self
@@ -208,7 +302,7 @@ impl Glide {
     /// taken here: a part a finger let go goes on `release`.
     pub fn to(&mut self, target: f32, opening: bool, speed: f32, now: Instant) {
         self.advance(now);
-        let own = self.speed_now(now);
+        let own = (self.speed_now(now), self.push_now(now));
         self.go(target, opening, speed, own, now);
     }
 
@@ -224,9 +318,9 @@ impl Glide {
         self.advance(now);
         let d = self.value - target;
         if speed != 0.0 && (d.abs() <= f32::EPSILON || speed.signum() == d.signum()) {
-            self.go(target, opening, 0.0, speed, now);
+            self.go(target, opening, 0.0, (speed, 0.0), now);
         } else {
-            let own = self.speed_now(now);
+            let own = (self.speed_now(now), self.push_now(now));
             self.go(target, opening, speed, own, now);
         }
     }
@@ -241,14 +335,15 @@ impl Glide {
 
     /// Set off for `target` from where it is, with `now_speed` its own speed (kept whichever way
     /// it goes) and `speed` a hand's (taken only toward the target).
-    fn go(&mut self, target: f32, opening: bool, speed: f32, now_speed: f32, now: Instant) {
+    fn go(&mut self, target: f32, opening: bool, speed: f32, (now_speed, now_push): (f32, f32), now: Instant) {
         let d = self.value - target;
         if d.abs() <= f32::EPSILON && now_speed.abs() <= f32::EPSILON {
             self.set(target);
             return;
         }
-        let mut w = std::f32::consts::TAU / if opening { GLIDE_OPEN } else { GLIDE_CLOSE };
+        let mut w = std::f32::consts::TAU / if opening { GLIDE_OPEN } else { GLIDE_CLOSE } * LAW;
         let way = d.abs();
+        let mut push = now_push;
         // (an f32 hair from its place counts as at it: the side it stays on is then the one its
         // speed carries it to, never the hair's, which would hold it still while it moves)
         let d = if way <= f32::EPSILON { 0.0 } else { d };
@@ -261,32 +356,33 @@ impl Glide {
             let (hand, own) = (speed * toward, now_speed * toward);
             // a hand helps only toward the target; its own speed is kept either way
             let mut along = if hand > 0.0 { hand.max(own) } else { own };
-            if along > w * way {
+            // (nothing but a hand: it does not push)
+            if along > own {
+                push = 0.0;
+            }
+            if along > HAND * w * way {
                 // faster than the spring takes without passing its place: shorten the response
-                // for this movement so the curve begins at that speed (x = d·e^(−w·t)), with
-                // the design's floor (glideTo: ω ≤ 1 / interactions.glide.least)
-                w = (along / way).min(1.0 / super::interactions::glide::LEAST).max(w);
-                along = along.min(w * way);
+                // for this movement so the curve begins at that speed, with the design's floor
+                // (glideTo: ω ≤ 1 / interactions.glide.least)
+                w = (along / (HAND * way)).min(1.0 / (HAND * super::interactions::glide::LEAST)).max(w);
+                along = along.min(HAND * w * way);
+                push = 0.0;
             }
             along * toward
         };
-        self.d = d;
-        self.v0 = v0;
-        self.w = w;
+        (self.d, self.v0, self.a0, self.w) = (d, v0, push, w);
         self.side = if d > 0.0 || (d == 0.0 && v0 > 0.0) { 1.0 } else { -1.0 };
-        // a speed away from the place (in the frame where x keeps the sign of `side`) carries
-        // it out to a peak before it turns: x(t) = (|d| + c·t)·e^(−w·t), c = s + w·|d|
-        let s = v0 * self.side;
-        self.reach = if s > 0.0 {
-            let c = s + w * way;
-            let t = s / (w * c);
-            (way + c * t) * (-w * t).exp()
-        } else {
-            way
-        };
+        // a speed (or a push) away from the place carries it out to a peak before it turns: where
+        // its speed is nought, in the frame where x keeps the sign of `side`
+        // x'(t) = (v + (2c - w b) t - w c t²)·e^(−w·t), with x(t) = (|d| + b·t + c·t²)·e^(−w·t)
+        let (v, a) = (v0 * self.side, push * self.side);
+        let (b, c) = (v + w * way, (a + 2.0 * w * v + w * w * way) / 2.0);
+        let (p, q, r) = (-w * c, 2.0 * c - w * b, v);
+        let root = (q * q - 4.0 * p * r).max(0.0).sqrt();
+        self.reach = [(-q + root) / (2.0 * p), (-q - root) / (2.0 * p)].into_iter().filter(|t| t.is_finite() && *t > 0.0).map(|t| (way + b * t + c * t * t) * (-w * t).exp()).fold(way, f32::max);
         self.target = target;
         self.at = Some(now);
-        (self.ends, self.even) = (None, None);
+        (self.ends, self.brakes) = (None, None);
         self.unseen = v0 == 0.0;
     }
 
@@ -304,12 +400,23 @@ impl Glide {
     }
 
     fn speed_at(&self, t: f32) -> f32 {
-        if self.even.is_some() {
-            return -self.side * self.least;
+        if let (Some((since, left, pace, least)), Some(from)) = (self.brakes, self.at) {
+            let t = (t - since.saturating_duration_since(from).as_secs_f32()).max(0.0);
+            return -self.side * (pace - (pace * pace - least * least) / (2.0 * left) * t).max(least);
         }
+        let (b, c) = self.law();
+        (b + 2.0 * c * t - self.w * (self.d + b * t + c * t * t)) * (-self.w * t).exp()
+    }
+    /// How hard it is pushed at `now`.
+    fn push_now(&self, now: Instant) -> f32 {
+        let Some(from) = self.at.filter(|_| self.brakes.is_none()) else { return 0.0 };
+        let (t, w, (b, c)) = (now.saturating_duration_since(from).as_secs_f32(), self.w, self.law());
+        (2.0 * c - 2.0 * w * (b + 2.0 * c * t) + w * w * (self.d + b * t + c * t * t)) * (-w * t).exp()
+    }
+    /// x(t) = (d + b·t + c·t²)·e^(−w·t): b and c.
+    fn law(&self) -> (f32, f32) {
         let (w, d, v0) = (self.w, self.d, self.v0);
-        let c = v0 + w * d;
-        (c - w * (d + c * t)) * (-w * t).exp()
+        (v0 + w * d, (self.a0 + 2.0 * w * v0 + w * w * d) / 2.0)
     }
 
     pub fn moving(&self) -> bool {
@@ -325,14 +432,19 @@ impl Glide {
             t0 = crate::frame::sets_off(t0, now);
             self.at = Some(t0);
         }
-        if let Some((since, left)) = self.even {
-            let left = left - self.least * now.saturating_duration_since(since).as_secs_f32();
-            if left > 0.0 { self.value = self.target + self.side * left } else { self.set(self.target) }
+        if let Some((since, left, pace, least)) = self.brakes {
+            // (all of what is left it brakes, and has its last pace as it gets there)
+            let (t, whole) = (now.saturating_duration_since(since).as_secs_f32(), 2.0 * left / (pace + least));
+            if t < whole {
+                self.value = self.target + self.side * (left - (pace - (pace - least) / whole * t / 2.0) * t);
+            } else {
+                self.set(self.target);
+            }
             return self.value;
         }
         let t = now.saturating_duration_since(t0).as_secs_f32();
-        let (w, d, v0) = (self.w, self.d, self.v0);
-        let x = (d + (v0 + w * d) * t) * (-w * t).exp();
+        let (w, d, (b, c)) = (self.w, self.d, self.law());
+        let x = (d + b * t + c * t * t) * (-w * t).exp();
         // (never past its place, nor farther out than its peak: an f32 ulp of the closed
         // form in the first microseconds would otherwise be)
         let x = self.side * (x * self.side).clamp(0.0, self.reach);
@@ -341,10 +453,13 @@ impl Glide {
             self.set(edge);
             return edge;
         }
-        // (it gets slower, and is as slow as it may get)
-        let speed = self.speed_at(t) * -self.side;
-        if self.least > 0.0 && self.ends.is_none() && speed < self.least && t * w > 1.0 && x != 0.0 {
-            self.even = Some((now, x.abs()));
+        // (near its place it brakes for it)
+        let pace = self.speed_at(t) * -self.side;
+        let near = if self.least > 0.0 { self.least / PACE * NEAR } else { self.reach * NEAR_WAY };
+        if self.ends.is_none() && x != 0.0 && x.abs() <= near && pace > near && t * w > 1.0 {
+            // (0.271: the top speed of such a movement, over its way and its spring)
+            let least = (ENDS * 0.271 * w * self.reach).min(if self.least > 0.0 { self.least } else { f32::MAX }).min(pace);
+            self.brakes = Some((now, x.abs(), pace, least));
             return self.value;
         }
         let way = self.reach.max(1e-6);
@@ -610,6 +725,50 @@ mod tests {
     use super::*;
     use crate::faceplate::tokens::spring as named;
 
+    /// How a movement sets off and settles, over a key's way, a menu's and a page's, 60 pictures a second: softly (the owner, 28 December: "often the settling on them is too harsh"), as soon as
+    /// before at nine tenths of its way, and with no jolt: from the middle on its speed changes by less than an eighth of its top speed from one picture to the next, the last one included.
+    #[test]
+    fn it_sets_off_softly_and_settles_without_a_jolt() {
+        for way in [12.0f32, 20.0, 60.0, 218.0, 360.0, 800.0] {
+            let (mut m, mut was, mut speeds) = (Motion::at(0.0), 0.0, Vec::new());
+            m.aim(way);
+            let mut most = 0;
+            while m.moving() && speeds.len() < 90 {
+                m.step_evenly(1.0 / 60.0, &spring(0.35, 1.0), PACE);
+                speeds.push(m.value - was);
+                was = m.value;
+                most += usize::from(was < 0.9 * way);
+            }
+            let top = speeds.iter().fold(0.0, |a: f32, b| b.max(a));
+            let half = speeds.len() / 2;
+            let ends: Vec<f32> = speeds[half..].iter().copied().chain([0.0]).collect();
+            assert!(speeds[0] < 0.12 * top && ends.windows(2).all(|w| (w[1] - w[0]).abs() < 0.125 * top), "{way}: {speeds:?}");
+            assert!((12..=14).contains(&most) && speeds.len() <= 33, "{way}: nine tenths after {most}, there after {}", speeds.len());
+        }
+    }
+
+    /// Whatever it is told, it is there some time, and is a number: steps of any length, ways of any size, from any speed.
+    #[test]
+    fn it_always_comes_to_rest() {
+        for preset in [spring(0.12, 1.0), spring(0.35, 1.0), spring(0.9, 1.0), spring(0.42, 1.1), spring(0.34, 0.62)] {
+            for dt in [0.002, 1.0 / 60.0, 0.05] {
+                for (way, speed) in [(1e-4, 0.0), (0.01, 0.0), (1.0, 0.0), (1.0, 30.0), (1.0, -4.0), (300.0, 0.0), (300.0, 2500.0), (0.0, 5.0)] {
+                    for by_pixels in [false, true] {
+                        let mut m = Motion::at(0.0);
+                        m.to(way, speed);
+                        let mut n = 0;
+                        while m.moving() && n < 6000 {
+                            if by_pixels { m.step_evenly(dt, &preset, PACE * (way / 100.0).max(1e-4)) } else { m.step(dt, &preset, (way / 1000.0).max(1e-4)) }
+                            assert!(m.value.is_finite() && m.velocity.is_finite(), "{} {dt} {way} {speed}: {m:?}", preset.response);
+                            n += 1;
+                        }
+                        assert!(!m.moving() && m.value == way && n as f32 * dt < 6.0, "{} {dt} {way} {speed}: {m:?} after {n}", preset.response);
+                    }
+                }
+            }
+        }
+    }
+
     /// Carried by whole pixels it goes on in every picture until it is there: no pause, and no step longer than those before it. (By the spring alone the last pixels took ten pictures, most of them empty.)
     #[test]
     fn what_goes_by_whole_pixels_comes_to_rest_without_pauses() {
@@ -654,7 +813,7 @@ mod tests {
         assert!(!m.moving() && m.value == 1.0);
     }
 
-    /// A page from the right (720 device pixels), as it goes picture by picture: it never stands before it is there, and the last picture takes it on by a pixel, as the ones before. Caught and turned round meanwhile it goes
+    /// A page from the right (720 device pixels), as it goes picture by picture: it slows down for its last pixels, never stands for two pictures before it is there, and stands with no speed left. Caught and turned round meanwhile it goes
     /// on from there; and a throw past its place is still a throw.
     #[test]
     fn a_page_comes_to_its_place_without_pauses() {
@@ -683,13 +842,15 @@ mod tests {
         steps.pop_if(|s| *s == 0.0);
         assert_eq!((there.value, there.speed_now(picture(begin, 99))), (0.0, 0.0));
         let last = &steps[steps.len() - 6..];
-        assert!(last.iter().all(|s| (1.0..=4.0).contains(s)) && steps.len() + 4 < by_itself.len(), "{steps:?} and by itself {by_itself:?}");
+        assert!(last.iter().all(|s| *s <= 4.0) && last.windows(2).all(|w| w[0] + w[1] >= 1.0 && w[1] <= w[0] + 1.0) && steps.len() < by_itself.len(), "{steps:?} and by itself {by_itself:?}");
+        // (it sets off softly, and gets faster from picture to picture)
+        assert!(steps[0] <= 0.1 * steps.iter().fold(0.0, |a: f32, b| b.max(a)), "{steps:?}");
         assert!(by_itself.contains(&0.0) && steps[..steps.len() - 6] == by_itself[..steps.len() - 6], "until then it is the same movement");
         // turned round while it is on its last pixels
         let mut g = page(60.0);
         (1..steps.len() as u64 - 1).for_each(|n| drop(g.advance(picture(begin, n))));
         let (at, now) = (g.value, picture(begin, steps.len() as u64 - 1));
-        assert!(g.moving() && at > 0.0 && g.speed_now(now) == -60.0);
+        assert!(g.moving() && at > 0.0 && g.speed_now(now) < 0.0);
         g.to(720.0, false, 0.0, now);
         g.advance(now + Duration::from_millis(1));
         assert!((g.value - at).abs() < 3.0, "{at} {}", g.value);
@@ -843,7 +1004,7 @@ mod tests {
         // and from rest the 0.35 s spring is what it was
         let mut g = Glide::at(0.0);
         g.to(360.0, true, 0.0, t0);
-        assert!((g.w - std::f32::consts::TAU / GLIDE_OPEN).abs() < 1e-4 && g.speed_now(t0) == 0.0);
+        assert!((g.w - std::f32::consts::TAU / GLIDE_OPEN * LAW).abs() < 1e-3 && g.speed_now(t0) == 0.0);
     }
 
     /// What leaves the glass goes over its edge at a pace and is over there, however it was let go: no last sliver of it stays.
@@ -908,10 +1069,10 @@ mod tests {
         // the side its speed leaves behind
         let mut g = Glide::at(0.0);
         g.to(1.0, true, 0.0, t0);
-        let t2 = t0 + Duration::from_micros(10);
+        let t2 = t0 + Duration::from_millis(1);
         let v = g.advance(t2);
         let s = g.speed_now(t2);
-        assert!(v > 0.0 && v < 1e-7 && s > 1e-3, "{v} {s}");
+        assert!(v > 0.0 && v < 1e-5 && s > 1e-3, "{v} {s}");
         g.to(v + 5e-8, true, 0.0, t2);
         assert!(g.advance(t2 + Duration::from_millis(20)) > v + 5e-8 + 1e-5, "it stood still");
     }

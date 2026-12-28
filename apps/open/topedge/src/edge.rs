@@ -45,7 +45,7 @@ const CHARGE_STAYS: f64 = 2.4;
 /// The cable is out only once it has been for so long: a plug that is moved is not plugged in anew.
 const UNPLUGGED: f64 = 5.0;
 const VOLUME_STAYS: f64 = 1.2;
-/// The app is built: its flower grows to its end, three times as fast as it did, stands whole for so long, and then what came of it is said. (It is not waited for longer than this.)
+/// The app is built: its flower is drawn to its end, fast (her.rs), stands whole for so long, and then what came of it is said. (It is not waited for longer than this.)
 const STANDS_WHOLE: f64 = 0.8;
 const BLOOMS_AT_MOST: f64 = 3.0;
 const HASTE: f32 = 3.0;
@@ -1968,7 +1968,7 @@ impl Edge {
     fn isle_says(&mut self) {
         if let Some(s) = self.card.as_ref().and_then(|c| card::opens(&c.stands)) {
             let s = s.clone();
-            self.liquid.isle.says(&s, self.liquid.h.target);
+            self.liquid.isle.says(&s, (self.liquid.w.target, self.liquid.h.target), &self.f);
         }
     }
     /// Her ring in it was touched: the black goes on down over all of the glass, and her page comes out of it.
@@ -2077,13 +2077,13 @@ impl Edge {
                 t.y.set(t.y.target);
                 t.comes.set(1.0);
             } else {
-                t.y.step(dt, &cloth::CLOSES_UP, 0.05);
+                t.y.step_evenly(dt, &cloth::CLOSES_UP, liquid::PACE);
                 t.comes.step(dt, &TILE_COMES, 0.004);
             }
         }
         if let Some(t) = &mut self.thrown {
             all |= t.y.moving();
-            t.y.step(dt, &cloth::CLOSES_UP, 0.05);
+            t.y.step_evenly(dt, &cloth::CLOSES_UP, liquid::PACE);
         }
         // (as the others close up over one, or make room for it, the black's lower edge goes along, in the same picture; only as one is gone for good it gets shorter by itself)
         let base = self.full();
@@ -2412,6 +2412,7 @@ impl Edge {
         if let (Some((her::Sign::Made(_), _)), Some(c)) = (&sign, &self.card) {
             self.her.grown = c.grown.is();
         }
+        (self.her.loops, self.her.built) = (!self.still, self.blooms.is_some());
         self.her.stands(sign, now + self.panel.ahead, if first { 0.09 } else { 0.0 }, self.still);
         self.her.step(dt, now + self.panel.ahead, self.level);
         self.shows_itself();
@@ -2451,10 +2452,10 @@ impl Edge {
                 (None, Some(share)) => _ = c.grown.step(share, if share - c.grown.is() > BEHIND { dt * HASTE } else { dt }),
                 _ => {}
             }
-            self.grows = c.grown.is() - was > SLOW * dt;
+            self.grows = self.her.flower().map_or(c.grown.is() - was > SLOW * dt, |f| f.0);
         }
         if let Some((since, whole)) = self.blooms {
-            let whole = whole.or(self.card.as_ref().is_some_and(|c| c.grown.is() > 0.985).then_some(now));
+            let whole = whole.or(self.her.flower().map_or(self.card.as_ref().is_some_and(|c| c.grown.is() > 0.985), |f| f.1).then_some(now));
             self.blooms = Some((since, whole));
             if self.builds().is_none() || whole.is_some_and(|t| now >= t + STANDS_WHOLE) || now > since + BLOOMS_AT_MOST {
                 self.blooms = None;

@@ -1,5 +1,5 @@
 //! A tile that is held. The owner, 28 December, of the black body with Edit, Open source and Delete that came out of it (770): "I don't want to have this hold on the home widget. When on the home, widget shaking with the bottom
-//! remove and open source button" (773). So nothing is asked: after `HOLDS` the tile lifts under the finger, is felt, and is in the hand; all the others begin to move (board.rs), and at the foot stand Remove and Open source (bins.rs).
+//! remove and open source button" (773). So nothing is asked: after `HOLDS` the tile lifts under the finger, is felt, and is in the hand; the others can be moved too from then on (board.rs; they do not wiggle, the owner found that "super weird"), and at the foot stand Remove and Open source (bins.rs).
 //!
 //! It lifts with the next picture. What that wants is made while the finger rests, from `ASKS` on: the pictures of all tiles in sight, one or two for every picture of the panel, and what the phone says of its apps (`Knows`), asked
 //! beside all that. (Made all at once as it lifted they took 30 to 48 ms on the phone, and Home stood still for that.)

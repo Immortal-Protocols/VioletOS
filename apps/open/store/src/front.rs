@@ -155,6 +155,8 @@ pub struct Find {
     pub keyboard: Keyboard,
     /// The keyboard was asked up.
     pub up: bool,
+    /// What was found has its place again with the keyboard that goes.
+    pub room: keyboard::Rides,
     /// The caret of what is typed, and what is taken of it.
     pub field: Field,
 }
@@ -328,7 +330,7 @@ impl<'a> Front<'a> {
             order: Default::default(),
             phone: Strip::new(head::SIDES.len(), VIEW),
             behind: false,
-            find: Find { open: false, typed: String::new(), left: String::new(), said: String::new(), fresh: true, found: Vec::new(), list: Scroller::new(VIEW, 0.0), keyboard: Keyboard::with_action("search").without_emoji().leading(), up: false, field: Default::default() },
+            find: Find { open: false, room: keyboard::Rides::default(), typed: String::new(), left: String::new(), said: String::new(), fresh: true, found: Vec::new(), list: Scroller::new(VIEW, 0.0), keyboard: Keyboard::with_action("search").without_emoji().leading(), up: false, field: Default::default() },
             stack: Vec::new(),
             rose: Vec::new(),
             stars: Stars::load(&looks::kept("stars").unwrap_or_default()),
@@ -1584,7 +1586,33 @@ impl<'a> Front<'a> {
     pub fn fit(&mut self, f: &Typography) {
         let page = self.page(f, self.scr());
         let (view, max) = (page.view, page.max());
+        // (the keyboard goes, and what was found stood further up than it can without it: it comes down with it, `step`)
+        let find = &mut self.find;
+        if self.stack.is_empty() && find.open && !find.up && find.keyboard.moving() {
+            let at = find.list.offset();
+            if at > max && !find.room.goes() && !find.list.moving() && !find.list.tracking() {
+                find.room.sends(at, max, &find.keyboard);
+            }
+            return self.list().resize(view, max.max(at));
+        }
         self.list().resize(view, max);
+    }
+    /// One picture further: the keyboard of the search, and what goes with it.
+    pub fn keys_go_on(&mut self, f: &Typography, now: Instant) {
+        if !self.find.keyboard.moving() {
+            return;
+        }
+        let find = &mut self.find;
+        find.keyboard.advance(now);
+        if find.list.tracking() || find.up {
+            find.room.stops();
+        }
+        if let Some(at) = find.room.now(&find.keyboard) {
+            find.list.set(at);
+        }
+        if !find.keyboard.moving() {
+            self.fit(f);
+        }
     }
 
     /// How far the page has to go so that the first of `what` stands `under` from its top.

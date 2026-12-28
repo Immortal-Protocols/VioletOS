@@ -29,6 +29,7 @@ use crate::{
     ui::State,
 };
 use std::time::Instant;
+use violet::keyboard::Time;
 use violet::{
     canvas::mix_w,
     faceplate::{
@@ -195,7 +196,7 @@ enum Way {
     /// At rest, or the finger's.
     Still,
     /// The one movement: closing, and anything a touch opens or closes.
-    Glide(Glide),
+    Glide(Glide, Time),
     /// Let go below the field, opening: a damped spring to `to` from `x0` with the speed `v0`
     /// (heights of `reach` a second) since `at`, `response` s and `damping` its ratio.
     Spring { to: f32, x0: f32, v0: f32, at: Instant, response: f32, damping: f32 },
@@ -248,9 +249,9 @@ impl Sp {
         let r = reach();
         match self.way {
             Way::Still => (self.value, 0.0, true),
-            Way::Glide(g) => {
+            Way::Glide(g, time) => {
                 let mut g = g;
-                let v = g.advance(now);
+                let v = g.advance(time.own(now));
                 (v, 0.0, !g.moving())
             }
             Way::Spring { to, x0, v0, at, response, damping } => {
@@ -293,9 +294,9 @@ impl Sp {
                 self.way = Way::Spring { to, x0: to, v0: vx / reach(), at: then, response, damping };
             }
         }
-        if let Way::Glide(mut g) = self.way {
-            self.value = g.advance(now);
-            self.way = if g.moving() { Way::Glide(g) } else { Way::Still };
+        if let Way::Glide(mut g, time) = self.way {
+            self.value = g.advance(time.own(now));
+            self.way = if g.moving() { Way::Glide(g, time) } else { Way::Still };
             return;
         }
         let (v, _, done) = self.sample(now);
@@ -309,11 +310,11 @@ impl Sp {
     #[cfg(test)]
     fn velocity(&self, now: Instant) -> f32 {
         match self.way {
-            Way::Glide(g) => {
+            Way::Glide(g, time) => {
                 let (mut a, mut b) = (g, g);
                 let dt = 0.001;
-                let v0 = a.advance(now);
-                let v1 = b.advance(now + std::time::Duration::from_secs_f32(dt));
+                let v0 = a.advance(time.own(now));
+                let v1 = b.advance(time.own(now + std::time::Duration::from_secs_f32(dt)));
                 (v1 - v0) / dt
             }
             _ => self.sample(now).1,
@@ -323,22 +324,19 @@ impl Sp {
     /// Sent to `to` on the one movement (critically damped, never past its place), with a
     /// hand's speed (`speed`), or the speed it has when it was moving otherwise.
     fn glide(&mut self, to: f32, opening: bool, speed: f32, now: Instant) {
-        let mut g = match self.way {
-            Way::Glide(g) => g,
+        // (what moves already goes on from there, a glide by itself, anything else with the speed it has; in the keyboard's own time, so that the field is there with it. Its clock may go slower than ours: then a hand is faster by it)
+        let (mut g, mut time, moves, speed) = match self.way {
+            Way::Glide(g, time) => (g, time, true, speed),
             _ => {
                 let (at, v, _) = self.sample(now);
-                let speed_now = if speed == 0.0 { v } else { speed };
-                let mut g = Glide::at(at);
-                // (with the finger's speed whichever way it goes: spring::Glide::release)
-                g.release(to, opening, speed_now, now);
-                self.value = g.value;
-                self.way = if g.moving() { Way::Glide(g) } else { Way::Still };
-                return;
+                (Glide::at(at), Time::default(), false, if speed == 0.0 { v } else { speed })
             }
         };
-        g.release(to, opening, speed, now);
+        let own = time.begins(opening, moves, now);
+        // (with the finger's speed whichever way it goes: spring::Glide::release)
+        g.release(to, opening, speed / violet::keyboard::pace(opening), own);
         self.value = g.value;
-        self.way = if g.moving() { Way::Glide(g) } else { Way::Still };
+        self.way = if g.moving() { Way::Glide(g, time) } else { Way::Still };
     }
 
     /// Let go at `v` (heights of `reach` a second) toward `to`, opening: from the rubber band
@@ -649,6 +647,8 @@ pub struct Pull {
     sp: Sp,
     go: Glide,
     keyboard: Glide,
+    /// Both go in the keyboard's own time (violet::keyboard `Time`).
+    time: Time,
     /// Where search is going: Some(1.0) open, Some(0.0) Home; None while the finger leads.
     pub target: Option<f32>,
     /// The finger's travel (through the rubber band) where it took hold of Home.
@@ -710,7 +710,8 @@ impl Pull {
             results,
             sp: Sp::at(sp),
             go: Glide::at(go),
-            keyboard: Glide::at(go),
+            keyboard: Glide::at(go).evenly(30.0 / violet::keyboard::HEIGHT),
+            time: Time::default(),
             target: None,
             from: 0.0,
             over: false,
@@ -1020,8 +1021,7 @@ impl Pull {
             Some(v) => self.sp.fling(rest(), v, now),
             None => self.sp.glide(rest(), true, 0.0, now),
         }
-        self.go.to(1.0, true, 0.0, now);
-        self.keyboard.to(1.0, true, 0.0, now);
+        self.keys_go(true, now);
     }
 
     /// Search closes (`closeSearch`: the same glides, closing).
@@ -1037,8 +1037,13 @@ impl Pull {
         });
         let velocity = if velocity == 0.0 { carried.unwrap_or(0.0) } else { velocity };
         self.sp.glide(0.0, false, velocity, now);
-        self.go.to(0.0, false, 0.0, now);
-        self.keyboard.to(0.0, false, 0.0, now);
+        self.keys_go(false, now);
+    }
+    /// The keyboard comes or goes, and the page of what was found with it.
+    fn keys_go(&mut self, comes: bool, now: Instant) {
+        let (to, own) = (f32::from(u8::from(comes)), self.time.begins(comes, self.go.moving() || self.keyboard.moving(), now));
+        self.go.to(to, comes, 0.0, own);
+        self.keyboard.to(to, comes, 0.0, own);
     }
 
     /// Open or close without a pull (a touch on the field, a touch beside the results, a
@@ -1104,8 +1109,8 @@ impl Pull {
                 None => self.sp.advance(now),
             }
         }
-        self.go.advance(now);
-        self.keyboard.advance(now);
+        self.go.advance(self.time.own(now));
+        self.keyboard.advance(self.time.own(now));
         self.target.is_some() && !(self.sp_moving() || self.go.moving() || self.keyboard.moving())
     }
 
@@ -1238,7 +1243,7 @@ impl Pull {
             let by = (fy - 0.5).floor();
             let mut row_is_chassis = false;
             if tile_alpha >= SMOOTH_FROM && scale < 1.0 && by >= 0.0 && by < H as f32 - 1.0 {
-                // stepping back, well seen: between pixels (tremble.rs's way, two channels at once)
+                // stepping back, well seen: between pixels (two channels at once)
                 let by = by as usize;
                 let (r0, r1) = (runs.of(tiles, by, chassis), runs.of(tiles, by + 1, chassis));
                 if opt && r0 == PLAIN && r1 == PLAIN {
@@ -1953,12 +1958,31 @@ pub(crate) mod tests {
         }
     }
 
+    /// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). Search, its field and its keyboard are one thing: none of them
+    /// is further on its way than another in any picture of coming, going and turning round.
+    #[test]
+    fn search_and_its_keyboard_come_and_go_as_one() {
+        let _look = violet::faceplate::look::hold_worn();
+        wear(settings_from(&[]));
+        let (mut p, mut now) = (pull_at(0.0, 0.0), Instant::now());
+        for (up, pictures) in [(true, 9), (false, 6), (true, 60), (false, 60)] {
+            if up { p.open(None, now) } else { p.close(0.0, now) }
+            for k in 0..pictures {
+                now += Duration::from_micros(16_667);
+                p.step_at(now);
+                let (field, page, keys) = (p.sp.value / rest(), p.go.value, p.keyboard.value);
+                assert!((page - keys).abs() < 0.012 && (field - keys).abs() < 0.012, "{up} {k}: {field} {page} {keys}");
+            }
+        }
+        assert_eq!((p.sp.value, p.go.value, p.kb_shift()), (0.0, 0.0, H as i32 - violet::keyboard::TOP));
+    }
+
     /// A touch that opens or closes search (the field's key, a touch beside) is the one
     /// movement: from rest, critically damped, never past its place.
     #[test]
     fn a_touch_opens_and_shuts_search_on_the_glide() {
         let _look = violet::faceplate::look::hold_worn();
-        use violet::faceplate::spring::{GLIDE_CLOSE, GLIDE_OPEN};
+        use violet::keyboard::{COMES, GOES};
         wear(settings_from(&[]));
         let mut p = pull_at(0.0, 0.0);
         let t0 = Instant::now();
@@ -1968,7 +1992,7 @@ pub(crate) mod tests {
         let mut first = None;
         let mut at_response = None;
         let mut rest = None;
-        let open = (GLIDE_OPEN * 1000.0).round() as u64;
+        let open = (COMES * 1000.0).round() as u64;
         for ms in (5..1000).step_by(5) {
             let done = p.step_at(t0 + Duration::from_millis(ms));
             assert!(p.sp.value >= last.0 && p.go.value >= last.1 && p.keyboard.value >= last.2);
@@ -1994,7 +2018,7 @@ pub(crate) mod tests {
         p.close(0.0, t1);
         p.step_at(t1 + Duration::from_millis(15));
         assert!(p.go.value > 0.9 && p.go.value < 1.0, "{}", p.go.value);
-        p.step_at(t1 + Duration::from_secs_f32(GLIDE_CLOSE));
+        p.step_at(t1 + Duration::from_secs_f32(GOES));
         assert!((0.0..=0.1).contains(&p.go.value), "{}", p.go.value);
         p.step_at(t1 + Duration::from_secs(2));
         assert_eq!((p.sp.value, p.go.value, p.keyboard.value), (0.0, 0.0, 0.0));

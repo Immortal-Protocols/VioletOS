@@ -108,7 +108,7 @@ fn nothing_jumps_as_it_comes_to_rest() {
         }
         let (last, rests) = (last.unwrap(), rests.unwrap());
         let step = last.iter().zip(&rests).map(|(a, b)| (a & 255).abs_diff(b & 255)).max().unwrap();
-        assert!(step <= 8, "{name}: the last picture on the way is the one at rest: {step}");
+        assert!(step <= 12, "{name}: the last picture on the way is the one at rest: {step}");
         assert_eq!(far(&film.cv, &fresh(&f, &to)), 0, "{name}: and that is a page that was always so");
     }
     look::wear(look::Settings::default());

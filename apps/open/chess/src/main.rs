@@ -1650,6 +1650,8 @@ mod tests {
         // the second key of the sheet, where the sheet stands now (it is still rising): a rook
         let (top, key) = table().becomes(g.sheet.value);
         assert_eq!(g.hit(12.0 + key + 4.0 + 10.0, top + 10.0), Target::Become(1));
+        // (somebody needs a moment to touch it; called back in the same microsecond it has not set off yet)
+        std::thread::sleep(Duration::from_millis(40));
         g.tap(Target::Become(1));
         assert_eq!(g.pos.board[at("a8")], b'R');
         assert!(g.promotion.is_none());

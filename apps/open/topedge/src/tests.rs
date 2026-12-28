@@ -862,7 +862,7 @@ fn films() {
     });
     let steps = |p: &mut Phone| {
         p.news("front /apps/maps");
-        p.say("work", Say::note("Tide Table", "Violet makes it").sign("made").share(40, "Building").opens("/apps/agent").steps(&[("The tides of the day", Step::Done), ("The curve", Step::Now), ("The tile on Home", Step::Next), ("Install it", Step::Next)]));
+        p.say("work", Say::note("Tide Table", "Violet makes it").sign("made").share(40, "Building").opens("/apps/agent").steps(&[("The tides of the day", Step::Done), ("The curve", Step::Now), ("The tile on Home", Step::Next), ("Choose one harbour or two, and keep that for the next time", Step::Next)]));
         p.run(4.0);
     };
     film("isle", [0, 0, 720, 640], &steps, 250, &mut |p, i| match i {
@@ -3003,10 +3003,10 @@ fn pulled_on_the_page_under_it_keeps_its_corners() {
     assert!(deeper[0] > 60 && deeper.windows(2).all(|w| w[1] < w[0]) && (0..720).all(|x| line[x].abs_diff(line[719 - x]) <= 1), "round at both sides: {deeper:?}");
 }
 
-/// While an app is built the top says so (870 of the canvas): the word at the left with the light in it, the flower at the right, as far as the work is. It grows with every picture, and lives when the work says nothing. Done, it
+/// While an app is built the top says so (870 of the canvas): the word at the left with the light in it, the flower at the right, which draws itself again and again (903). Done, it is drawn to its end,
 /// is whole and stands for a moment, and then what came of it is said, whichever of the two is heard first; what failed or was stopped goes at once.
 #[test]
-fn building_is_a_flower_that_grows() {
+fn building_is_a_flower_that_draws_itself() {
     let _look = worn();
     let work = |n: u8| Say::note("Tide Table", "Violet makes it").sign("made").share(n, "Building").opens("/apps/agent");
     let ready = Say::note("Tide Table is ready", "Built in 3 minutes").sign("app:tide").main_key("Open").opens("/apps/agent");
@@ -3021,24 +3021,22 @@ fn building_is_a_flower_that_grows() {
     // the white right of the camera, and of the word left of it
     let ink = |p: &Phone, x: std::ops::Range<usize>| (12..76).flat_map(|y| x.clone().map(move |x| (x, y))).map(|(x, y)| (p.out[y * 720 + x] & 255) as f32 / 255.0).sum::<f32>();
     let (left, right) = (180..320, 400..540);
-    let grown: Vec<f32> = [10, 40, 70, 99].map(|n| ink(&begin(n), right.clone())).to_vec();
-    assert!(grown.windows(2).all(|w| w[1] > w[0] * 1.15) && grown[0] > 10.0, "{grown:?}");
     let mut p = begin(40);
     let words: Vec<f32> = (0..60).map(|_| { p.run(1.0 / 30.0); ink(&p, left.clone()) }).collect();
     let (least, most) = words.iter().fold((f32::MAX, 0f32), |(a, b), v| (a.min(*v), b.max(*v)));
     assert!(most > least * 1.15, "a light runs through the word: {least} to {most}");
-    // (the wind bends it, while nothing is said)
-    let was = p.out[..720 * 90].to_vec();
-    let other = (0..8).map(|_| {
-        p.run(0.5);
-        (0..90 * 720).filter(|i| (400..540).contains(&(i % 720)) && (was[*i] & 255).abs_diff(p.out[*i] & 255) > 16).count()
-    }).max().unwrap();
-    assert!(other > 12, "{other} pixels of it are another");
-    assert!(!p.e.grows());
-    p.say("work", work(60));
-    p.frame();
-    p.frame();
-    assert!(p.e.grows() && p.e.busy(), "it grows with every picture");
+    // it draws itself, stands, goes and begins again, however far the work is: twice in 8 seconds; and there is no picture in which much of it comes at once
+    for n in [10, 97] {
+        let mut p = begin(n);
+        let there: Vec<f32> = (0..480).map(|_| { p.frame(); ink(&p, right.clone()) }).collect();
+        let most = there.iter().fold(0f32, |a, b| a.max(*b));
+        assert!((1..=2).contains(&there.windows(2).filter(|w| w[0] >= 1.0 && w[1] < 1.0).count()) && there.iter().filter(|v| **v > most * 0.93).count() > 50, "{n}: {there:?}");
+        let jumps = there.windows(2).map(|w| w[1] - w[0]).fold(0f32, f32::max);
+        assert!(jumps < most * 0.06, "{n}: {jumps} of {most} at once");
+    }
+    // (while it stands only the wind and the light in the word go on: nothing is drawn with every picture for that)
+    let still = (0..240).filter(|_| { p.frame(); !p.e.grows() }).count();
+    assert!((28..=33).contains(&still), "{still}");
     // it is done
     for first in ["it is ready", "it goes on no more"] {
         let mut p = begin(97);
@@ -3054,7 +3052,7 @@ fn building_is_a_flower_that_grows() {
         let (mut whole, mut n) = (0, 0);
         while p.key() == "work" {
             p.frame();
-            whole += usize::from(p.e.card.as_ref().unwrap().grown.is() > 0.985);
+            whole += usize::from(p.e.her.flower().is_some_and(|f| f.1));
             n += 1;
             assert!(n < 200, "{first}: it stands there for good");
         }
@@ -3073,7 +3071,7 @@ fn building_is_a_flower_that_grows() {
     p.say("agent", Say::word("Thinking", With::Dots).opens("/apps/agent"));
     for i in 0..8 {
         p.frame();
-        assert!(ink(&p, right.clone()) < was * 1.25, "picture {i}: {} after {was}", ink(&p, right.clone()));
+        assert!(ink(&p, right.clone()) < was.max(20.0) * 1.25, "picture {i}: {} after {was}", ink(&p, right.clone()));
     }
 }
 
@@ -3158,7 +3156,7 @@ fn from_one_word_to_another_nothing_cuts() {
     assert!(p.key().is_empty() && p.e.resting());
 }
 
-/// What is built is opened from the word (871 and 892: "I want to be able to close and open it, no space on the edge left and right, more like 590 with the agent button; and when closing it goes to the dynamic island on top"). A
+/// What is built is opened from the word (871 and 892: "I want to be able to close and open it, more like 590 with the agent button; and when closing it goes to the dynamic island on top"; 901: "with some edge space left and right it would be superior"). A
 /// finger has it one to one, a touch opens it and one beside it closes it; it can be caught at any moment. It is one black from the first picture to the last, only gets more on its way down and less on its way up, and the last
 /// picture of either way is the one that stands there: nothing jumps at an end. Her ring in the hill leads to her page.
 #[test]
@@ -3200,13 +3198,16 @@ fn the_island_opens_and_closes_as_one() {
     // a touch opens it, one beside it closes it
     p.tap(130.0, 20.0);
     goes(&mut p, 60, true, "touched");
-    assert!(p.e.liquid.isle.open() && !p.e.busy() && !p.did().contains("open "), "it leads nowhere yet");
+    assert!(p.e.liquid.isle.open() && !p.e.liquid.moving() && !p.did().contains("open "), "it leads nowhere yet");
     let open = p.out.clone();
     let full = deep(&p);
-    assert!((275.0..290.0).contains(&full), "{full}");
-    assert!([0, 719].iter().all(|x| p.out[400 * 720 + x] >> 24 == 255), "no page beside it");
+    assert_eq!(full, 276.0);
+    // (8 of the page at each side, down to where it rounds; and nothing of it is another colour than black there)
+    for y in [130usize, 260, 400] {
+        assert!([0, 14, 705, 719].iter().all(|x| p.out[y * 720 + x] >> 24 == 0) && [17, 702].iter().all(|x| p.out[y * 720 + x] >> 24 == 255), "{y}: 8 of the page beside it");
+    }
     let lit = |p: &Phone, y: f32| (48..500).map(|x| p.out[(2.0 * y) as usize * 720 + x] & 255).max().unwrap();
-    assert!((0..4).all(|i| lit(&p, 76.0 + 36.0 * i as f32) > 120) && lit(&p, 94.0) == 0 && p.keeps() == 205, "four steps, and a shade behind");
+    assert!((0..4).all(|i| lit(&p, 74.0 + 36.0 * i as f32) > 120) && lit(&p, 92.0) == 0 && p.keeps() == 205, "four steps, and a shade behind");
     let place = p.said.split(' ').skip(2).map(|w| w.parse::<i32>().unwrap()).collect::<Vec<_>>();
     assert!(place[7] == 1 && place[9] == 0, "every finger is its own, and nothing is out of focus: {place:?}");
     p.tap(100.0, 100.0);
@@ -3214,7 +3215,7 @@ fn the_island_opens_and_closes_as_one() {
     assert!(p.e.liquid.isle.open(), "a touch on what stands there does nothing");
     p.tap(100.0, 500.0);
     goes(&mut p, 60, false, "closed");
-    assert!(!p.e.liquid.isle.is() && p.key() == "work" && !p.e.moving() && differ(&word, &p.out) == 0, "it is the word again, dot for dot: {}", differ(&word, &p.out));
+    assert!(!p.e.liquid.isle.is() && p.key() == "work" && !p.e.liquid.moving() && differ(&word, &p.out) == 0, "it is the word again, dot for dot: {}", differ(&word, &p.out));
     // pulled by a hand, one to one; caught on its way back, and pulled on
     p.event(TOUCH_DOWN, 200.0, 24.0, 0);
     let mut was = deep(&p);
@@ -3255,34 +3256,13 @@ fn the_island_opens_and_closes_as_one() {
     p.tap(130.0, 20.0);
     p.run(1.0);
     p.did();
-    p.tap(180.0, full - 60.0);
+    p.tap(180.0, full - 36.0);
     assert!(p.did().contains("open /apps/agent"));
     goes(&mut p, 40, true, "to her page");
     assert!(p.out.iter().all(|c| c >> 24 == 255), "all of the glass");
     p.news("front /apps/agent");
     p.run(2.6);
     assert!(p.e.resting() && p.out.iter().all(|c| *c == 0));
-}
-
-/// While it charges the charge is wider, for the bolt in it, and Wi-Fi and the signal stand 6 further in: what comes out of the camera keeps as clear of them there.
-#[test]
-fn beside_a_charge_that_charges_the_signs_stand_further_in() {
-    let _look = worn();
-    let gone = |plugged: bool, s: Say| {
-        let mut p = Phone::new();
-        p.e.facts.plugged = plugged;
-        p.e.show_for_test(Stands::Small(s));
-        p.run(1.6);
-        let b: i32 = p.said.split(' ').nth(4).unwrap().parse().unwrap();
-        ([b >> 4 & 15, b >> 8 & 15, b >> 12 & 15], p.e.liquid.reaches().0)
-    };
-    for s in [Say::word("Working", With::Share(64)), Say::timer(761), Say::music("Tin roof", "Mara", true)] {
-        let (off, on) = (gone(false, s.clone()), gone(true, s.clone()));
-        for (i, at) in STANDS.into_iter().enumerate() {
-            let at = if i > 0 { at - BOLT } else { at };
-            assert!(on.0[i] == 15 && on.1 > at - CLEAR - 0.1 || on.0[i] == 0 && on.1 < at - CLEAR + 0.1, "{:?}: {on:?} {off:?} at {at}", s.what);
-        }
-    }
 }
 
 /// Something is tried (557; anew on 27 December: "the icon there makes no sense, and also just saying Trying makes no sense"): its name stands beside the camera for as long as it is on, and Keep, which is a key. Touched

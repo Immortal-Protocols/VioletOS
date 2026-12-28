@@ -610,7 +610,7 @@ mod tests {
         h.look();
         h.goes(600);
         // (the space bar: the lowest row, in its middle)
-        let bar = (180., 800. - fp::tokens::device::HANDSET.safe_bottom - violet::keyboard::PAD_BOTTOM - 21.);
+        let bar = (180., 800. - fp::tokens::device::HANDSET.safe_bottom - 34.);
         h.comes_down(bar);
         h.goes(64);
         h.t_us += 64_000;

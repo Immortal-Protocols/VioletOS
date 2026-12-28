@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn it_can_be_turned_round_wherever_it_is() {
         let now = Instant::now();
-        let later = now + Duration::from_millis(66);
+        let later = now + Duration::from_millis(90);
         let mut p: Pages<u32> = Pages::begin();
         p.opens(&flat(FIRST), now, paint(SECOND));
         p.step(later);

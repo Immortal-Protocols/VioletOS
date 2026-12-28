@@ -110,6 +110,8 @@ Of each part one form is on:
 | How Violet comes | out of the side, as the phone comes; **At your thumb** (she sits at the foot of Home; touched, four things to choose); **From below** (nothing sits there: a finger pulls her up out of the glass's lower edge) | `fp.violet`: `side`, `thumb`, `below` | [topedge](../apps/open/topedge/README.md) |
 | Her black at the side | only where she is called there, by the side key or a pull, as the phone comes; **At the side** (it stays there while she listens, wherever she was called) | `fp.side`: `called`, `stays` | Display ([Violet from the right side](../system/compositor/README.md#violet-from-the-right-side)) |
 | The menu over a word | black, as the phone comes; **Smoke** (like dark glass: what lies under it shows through) | `fp.textmenu`: `black`, `smoke` | every application, with the toolkit's own words ([select](../apps/lib/violet/src/select/mod.rs)) |
+| The volume | beside its keys, as the phone comes; **Volume card** (in a card at the camera) | `fp.volume`: `side`, `card` | [topedge](../apps/open/topedge/README.md) |
+| The keyboard | the phone's own; **Round keys** (rounder, a little larger, closer to each other, in the same room) | `fp.keyboard`: `own`, `round` | every application, with the toolkit's keyboard ([keyboard.rs](../apps/lib/violet/src/keyboard.rs)) |
 
 They are by Leanderlorenzo, made in this repository, which not everybody can read, so there is nothing to star, fork or count, and their pages
 show none of that. The store never asks GitHub about them. Hill is "On your phone" from the start: it is there whenever no other control center

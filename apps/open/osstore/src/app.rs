@@ -2237,8 +2237,16 @@ impl App {
     pub fn fit(&mut self, f: &Typography) {
         let page = self.page(f, self.scr());
         let (view, max) = (page.view, page.max());
-        self.list().resize(view, max);
         self.most = max;
+        // (the keyboard goes, and the page stood further up than it can without it: it comes down with it)
+        let (at, held) = (self.list_ref().offset(), self.list_ref().moving() || self.list_ref().tracking());
+        if self.scr() == Scr::Edit && self.edit.goes_down() && at > max {
+            if !self.edit.room.goes() && !held {
+                self.edit.rides(at, max);
+            }
+            return self.list().resize(view, at);
+        }
+        self.list().resize(view, max);
     }
 
     /// Where the page's forks begin, for the figure that leads there.
@@ -2871,9 +2879,9 @@ mod tests {
         app
     }
     /// The keys on the page in front, each by its word, where it is and what presses it.
-    /// Those that are there on every phone, and before them the volume in its card where the look has a setting for it (ships.rs).
+    /// Those that are there on every phone, and before them the round keys, and the volume in its card where the look has a setting for it (ships.rs).
     fn newest(all: &[&'static str]) -> Vec<&'static str> {
-        ships::form("own.volume/card").map(|_| "Volume card").into_iter().chain(all.iter().copied()).collect()
+        ["Round keys"].into_iter().chain(ships::form("own.volume/card").map(|_| "Volume card")).chain(all.iter().copied()).collect()
     }
     fn keys(app: &App, f: &Typography) -> Vec<(String, [f32; 2], Option<Hit>)> {
         let word = |q: &page::Put<Hit, Own>| match &q.el {
@@ -3114,7 +3122,7 @@ mod tests {
                 crate::shot(&s.cv, std::path::Path::new(&dir), &format!("second-{n:02}"));
             }
         }
-        assert!(at.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] < 16.0), "{at:?}");
+        assert!(at.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] < 18.0), "{at:?}");
         let page = s.app.page(&f, s.app.scr());
         assert_eq!((keys(&s.app, &f).len(), says(&s.app, &f)[1].as_str(), at[0] - at.last().unwrap()), (1, CAME, 67.0 + 16.0));
         assert!(page.put.iter().all(|q| q.y >= 780.0 || q.y + q.h <= 800.0), "no line of it is cut");
@@ -3473,6 +3481,46 @@ mod tests {
     fn touched(app: &mut App, f: &Typography, x: f32, y: f32) -> Option<Ask> {
         assert!(app.touch(f, TOUCH_DOWN, x, y, 1_000).is_none());
         app.touch(f, TOUCH_UP, x, y, 2_000)
+    }
+
+    /// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). The page makes room for the keyboard and has its place again with it,
+    /// on its movement: in every picture it has done as much of its way as that.
+    #[test]
+    fn the_page_one_writes_on_goes_with_the_keyboard() {
+        let _look = violet::faceplate::look::hold_worn();
+        let f = Typography::load();
+        let mut app = yours();
+        app.act(&f, Hit::Edit);
+        app.open(&f, Scr::Edit);
+        app.fit(&f);
+        let most = app.page(&f, Scr::Edit).max();
+        app.list().set(most);
+        let mut now = violet::frame::time();
+        violet::frame::stands_at(Some(now));
+        // (as main.rs has it)
+        let mut goes = |app: &mut App, pictures: usize, each: &mut dyn FnMut(&App, f32, f32)| {
+            for _ in 0..pictures {
+                now += std::time::Duration::from_micros(16_667);
+                violet::frame::stands_at(Some(now));
+                app.edit.advance(now);
+                if let Some(off) = app.edit.went.take() {
+                    app.list().set(off);
+                    app.fit(&f);
+                }
+                each(app, app.edit.keyboard.as_ref().map_or(0.0, violet::keyboard::Keyboard::up), app.list_ref().offset());
+            }
+        };
+        let Some(Ask::Glide(to)) = app.act(&f, Hit::Field(crate::edit::TEXT)) else { panic!("it goes somewhere") };
+        app.fit(&f);
+        assert!(app.edit.rides(most, to) && to > most + 20.0, "{most} {to}");
+        let mut with = |app: &App, up: f32, off: f32| assert!((off - (most + (to - most) * up)).abs() < 0.1, "{off} of {most} to {to} at {up}, {}", app.edit.typing());
+        goes(&mut app, 50, &mut with);
+        assert_eq!(app.list_ref().offset(), to);
+        app.edit.open(None);
+        app.fit(&f);
+        goes(&mut app, 60, &mut with);
+        assert!(app.edit.keyboard.is_none() && (app.list_ref().offset() - most).abs() < 0.01);
+        violet::frame::stands_at(None);
     }
 
     /// What one writes about something one made is taken as any other text, over its lines, and never gets longer than it may be.

@@ -442,7 +442,7 @@ pub mod tests {
             t.start(n);
             let c = t.choice().unwrap().0;
             assert!(c.build.is_none(), "nothing for the Mac");
-            c.worn.iter().filter(|f| f.key != "volume").map(|f| f.value).collect::<Vec<_>>()
+            c.worn.iter().filter(|f| !matches!(f.key, "volume" | "keyboard")).map(|f| f.value).collect::<Vec<_>>()
         };
         assert_eq!([on(&mut t, 1), on(&mut t, 2), on(&mut t, 3)], [["loop", "slim", "side", "called", "black"], ["rough", "slim", "side", "called", "black"], ["rough", "hill", "side", "called", "black"]]);
         assert_eq!((t.since("own.control/slim"), t.since("icons/loop"), t.means(1)), (None, Some(300), "slim comes back.".into()));

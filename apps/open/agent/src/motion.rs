@@ -24,19 +24,19 @@ pub fn reduced() -> bool {
 pub const EVENLY: f32 = 30.0;
 /// The same for a slide, in thousandths of its way: for the keyboard, whose way is the longest.
 const SLIDES_EVENLY: f32 = 1000.0 * EVENLY / violet::keyboard::HEIGHT;
-/// The same for what goes by a law of its own: `left` says how many points of its way there are after so many seconds. From the moment on when it would get slower than that it goes on evenly.
-pub fn evenly(t: f32, left: impl Fn(f32) -> f32) -> f32 {
-    const DT: f32 = 1.0 / 120.0;
-    let (mut was, mut fastest, mut at) = (left(0.0), 0f32, 0.0);
-    while at + DT <= t {
-        let is = left(at + DT);
-        let speed = (was - is) / DT;
-        if speed < EVENLY.min(fastest) {
-            return (was - EVENLY * (t - at)).max(0.0);
-        }
-        (was, fastest, at) = (is, fastest.max(speed), at + DT);
+/// How many of its `way` points are left of a movement on `by` that set off `t` seconds ago, for what is only told when it began: by the law of all movements (faceplate/spring.rs), so it sets off
+/// softly and comes to rest without a jolt.
+pub fn left(t: f32, by: &fp::tokens::Spring, way: f32) -> f32 {
+    const DT: f32 = 1.0 / 240.0;
+    let mut m = fp::spring::Motion::at(way);
+    m.aim(0.0);
+    let mut at = 0.0;
+    while m.moving() && at < t {
+        let dt = DT.min(t - at);
+        m.step_evenly(dt, by, EVENLY);
+        at += DT;
     }
-    left(t)
+    m.value
 }
 
 /// The glides here run in thousandths of their way. `Glide` comes to rest once less than 0.01

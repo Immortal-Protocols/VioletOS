@@ -43,7 +43,7 @@ pub const NAMED: f32 = 26.;
 
 pub fn apps(p: &mut Pen, a: &Agent) {
     let v = p.view;
-    let up = v.slide(&v.seeks, v.seeking, p.now);
+    let up = v.slide_at(&v.seeks, violet::keyboard::pace(v.seeking), v.seeking, p.now);
     let floor = compose::floor(up);
     let bar = floor - compose::LOW;
     let found: Vec<&App> = v.apps.iter().filter(|app| app.is_called(&v.search)).collect();

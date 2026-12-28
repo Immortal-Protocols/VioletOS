@@ -107,8 +107,9 @@ pub struct Keyboard {
     shown: Option<(Key, Instant)>,
     /// The key under the finger, for applications that draw a press themselves.
     pub pressed: Option<Key>,
-    /// How far the tray is still down, 1 to 0 (0: up, where a new keyboard stands).
+    /// How far the tray is still down, 1 to 0 (0: up, where a new keyboard stands); and its own time, which goes `pace` as fast as everybody's.
     sunk: fp::spring::Glide,
+    time: Time,
     /// `show` or `hide` has been called: the application moves it.
     shown_once: bool,
     emoji: Picker,
@@ -116,6 +117,8 @@ pub struct Keyboard {
     /// What rides on the tray's top edge, logical px (`carrying`): the tray travels that much
     /// further, so what stands on it comes up from under the bottom edge with it.
     carry: f32,
+    /// How far what stands on the keys goes, from its rest at the foot of the page (`travels`); None: as far as the tray is high.
+    goes: Option<f32>,
     /// When the space just written was written: a second one soon after ends the sentence.
     last_space: Option<Instant>,
     /// Shift is on because a sentence ended, not because it was pressed: delete lets it go.
@@ -149,17 +152,49 @@ pub struct Keyboard {
 // (the numbers are the generated `fp::interactions::keyboard`)
 // (28 December, the owner: "look at the iPhone's keyboard and refine ours: roundness, spacing, padding, all of that". Measured again in iOS 27, at 360: keys 30 x 38.4, corners 8, rows 9.9 apart, every key
 // in one tone, letters 22.4. Ours are that and rounder, higher, and closer to each other: 897 of the canvas)
-const GAP: f32 = 4.6;
+// (28 December, later, of these: "Is good: 896 Keyboard: one tone, larger letters and put 897 Keyboard: rounder, closer in the store". So the phone's own is the iPhone's measures with every key in one tone and
+// letters of 22 (`OWN`), and what was built that morning is Round keys, for whoever has that from the OS Store (`ROUND`; `fp.keyboard` = round))
 const SIDE: f32 = ik::SIDE;
-const KEY_W: f32 = (device::HANDSET.width - 2.0 * SIDE - 9.0 * GAP) / 10.0;
-const KEY_H: f32 = 42.0;
-const ROW_GAP: f32 = 8.0;
-/// Over the first row, and under the last.
-pub const PAD_TOP: f32 = 14.0;
-pub const PAD_BOTTOM: f32 = 12.0;
-const SIDE_KEY: f32 = 42.5;
-/// (the third row's letters stand a column and a half in)
-const SIDE_GAP: f32 = 1.5 * (KEY_W + GAP) - SIDE_KEY;
+/// One of the phone's keyboards: how its keys stand.
+struct Board {
+    gap: f32,
+    key_h: f32,
+    row_gap: f32,
+    corner: f32,
+    /// Over the first row, and under the last (over the glass's own foot).
+    over: f32,
+    under: f32,
+    /// Shift and delete.
+    side_key: f32,
+    /// The tone of a key on black.
+    dark: u32,
+}
+const OWN: Board = Board { gap: 5.35, key_h: 41.0, row_gap: 10.0, corner: 9.0, over: 10.0, under: 14.0, side_key: 43.4, dark: 0xFF2B_2B2B };
+const ROUND: Board = Board { gap: 4.6, key_h: 42.0, row_gap: 8.0, corner: 13.0, over: 14.0, under: 12.0, side_key: 42.5, dark: 0xFF26_2626 };
+impl Board {
+    const fn key_w(&self) -> f32 {
+        (device::HANDSET.width - 2.0 * SIDE - 9.0 * self.gap) / 10.0
+    }
+    /// From one column to the next.
+    const fn column(&self) -> f32 {
+        self.key_w() + self.gap
+    }
+    const fn height(&self) -> f32 {
+        self.over + 4.0 * self.key_h + 3.0 * self.row_gap + self.under + device::HANDSET.safe_bottom
+    }
+    /// From shift to the third row's letters: they stand a column and a half in.
+    const fn side_gap(&self) -> f32 {
+        1.5 * self.column() - self.side_key
+    }
+}
+/// How far under the tray's top the first row of keys begins.
+pub fn over() -> f32 {
+    board().over
+}
+/// The one this phone wears.
+fn board() -> &'static Board {
+    if fp::look().is("keyboard", "round") { &ROUND } else { &OWN }
+}
 /// The letters, and the words and figures on the other keys.
 pub const LETTER: f32 = 22.0;
 pub const WORD: f32 = ik::FN_LETTER;
@@ -176,12 +211,14 @@ const HEAD_LETTER: f32 = 30.0;
 const EDGE: f32 = 5.0;
 /// A pressed key, and the shape over it: one tone darker than the keys (lighter on the agent's black).
 const PRESSED: u32 = 0xFFDE_DEDE;
-pub const HEIGHT: f32 = PAD_TOP + 4.0 * KEY_H + 3.0 * ROW_GAP + PAD_BOTTOM + device::HANDSET.safe_bottom;
+/// How high it is, whichever of the two it is: they stand in the same room, so no page is laid out anew and nothing over the keys moves when one puts on the other.
+pub const HEIGHT: f32 = OWN.height();
+const _: () = assert!(OWN.height() == ROUND.height());
 pub const TOP: i32 = ((device::HANDSET.height - HEIGHT) * fp::SCALE) as i32;
 /// The tray's two top corners (device px): a key's corner plus the room between the keys and
-/// the tray's edge (Faceplate c4a31a6). What is under them is whatever the keyboard is drawn
+/// the tray's edge (Faceplate c4a31a6), of the rounder one. What is under them is whatever the keyboard is drawn
 /// over: a keyboard drawn apart and put in place must have that under its corners first.
-pub const TRAY_CORNER: i32 = ((CORNER + PAD_TOP) * fp::SCALE) as i32;
+pub const TRAY_CORNER: i32 = ((ROUND.corner + ROUND.over) * fp::SCALE) as i32;
 /// A thumb lands a little under what it aims at: a touch is read this much higher than it fell.
 const LIFT: f32 = 2.0;
 /// A finger that has travelled this far since it came down is aiming again.
@@ -222,7 +259,7 @@ const DOUBLE_SPACE: Duration = Duration::from_millis(500);
 /// The handset's touch reports one finger. A second thumb that comes down while the first
 /// is still there shows as one jump of the point: farther than this in one step is taken as
 /// a second finger (two columns of keys; no finger slides that far between two reports).
-const SECOND_FINGER: f32 = 2.0 * (KEY_W + GAP);
+const SECOND_FINGER: f32 = 2.0 * OWN.column();
 const WORDS: &str = include_str!("faceplate/keyboard_words.txt");
 
 fn tray_top() -> f32 {
@@ -238,51 +275,53 @@ fn keys(page: Page, address: bool, emoji: bool) -> Vec<(Key, f32, f32, f32, f32)
         Page::Emoji => return Vec::new(),
     };
     let width = device::HANDSET.width;
-    let row_y = |row: usize| tray_top() + PAD_TOP + row as f32 * (KEY_H + ROW_GAP);
+    let b = board();
+    let (key_w, key_h, gap) = (b.key_w(), b.key_h, b.gap);
+    let row_y = |row: usize| tray_top() + b.over + row as f32 * (key_h + b.row_gap);
     let mut out = Vec::new();
     for (row, line) in letters.iter().enumerate().take(2) {
         let count = line.chars().count() as f32;
-        let mut x = (width - count * KEY_W - (count - 1.0) * GAP) / 2.0;
+        let mut x = (width - count * key_w - (count - 1.0) * gap) / 2.0;
         for c in line.chars() {
-            out.push((Key::Char(c), x, row_y(row), KEY_W, KEY_H));
-            x += KEY_W + GAP;
+            out.push((Key::Char(c), x, row_y(row), key_w, key_h));
+            x += key_w + gap;
         }
     }
     // shift and delete: what the third row leaves, less twice the gap towards the letters
-    let side = SIDE_KEY;
+    let side = b.side_key;
     let left = match page {
         Page::Letters => Key::Shift,
         Page::Numbers => Key::Page(Page::Symbols),
         Page::Symbols => Key::Page(Page::Numbers),
         Page::Emoji => unreachable!(),
     };
-    out.push((left, SIDE, row_y(2), side, KEY_H));
-    let mut x = SIDE + side + SIDE_GAP;
+    out.push((left, SIDE, row_y(2), side, key_h));
+    let mut x = SIDE + side + b.side_gap();
     for c in letters[2].chars() {
-        out.push((Key::Char(c), x, row_y(2), KEY_W, KEY_H));
-        x += KEY_W + GAP;
+        out.push((Key::Char(c), x, row_y(2), key_w, key_h));
+        x += key_w + gap;
     }
-    out.push((Key::Back, width - SIDE - side, row_y(2), side, KEY_H));
+    out.push((Key::Back, width - SIDE - side, row_y(2), side, key_h));
     // the bottom row is symmetric: two and a half columns, what is left, two and a half
-    let wide = 2.5 * KEY_W + 1.5 * GAP;
+    let wide = 2.5 * key_w + 1.5 * gap;
     let layer = Key::Page(if page == Page::Letters { Page::Numbers } else { Page::Letters });
     if emoji && !address {
         // (both as wide)
-        let each = (wide - GAP) / 2.0;
-        out.push((layer, SIDE, row_y(3), each, KEY_H));
-        out.push((Key::Page(Page::Emoji), SIDE + each + GAP, row_y(3), each, KEY_H));
+        let each = (wide - gap) / 2.0;
+        out.push((layer, SIDE, row_y(3), each, key_h));
+        out.push((Key::Page(Page::Emoji), SIDE + each + gap, row_y(3), each, key_h));
     } else {
-        out.push((layer, SIDE, row_y(3), wide, KEY_H));
+        out.push((layer, SIDE, row_y(3), wide, key_h));
     }
-    let (space_x, mut space_w) = (SIDE + wide + GAP, width - 2.0 * SIDE - 2.0 * wide - 2.0 * GAP);
+    let (space_x, mut space_w) = (SIDE + wide + gap, width - 2.0 * SIDE - 2.0 * wide - 2.0 * gap);
     if address {
         // a field for an address has the point and the stroke beside the space bar
-        space_w -= 2.0 * (KEY_W + GAP);
-        out.push((Key::Char('.'), space_x + space_w + GAP, row_y(3), KEY_W, KEY_H));
-        out.push((Key::Char('/'), space_x + space_w + 2.0 * GAP + KEY_W, row_y(3), KEY_W, KEY_H));
+        space_w -= 2.0 * (key_w + gap);
+        out.push((Key::Char('.'), space_x + space_w + gap, row_y(3), key_w, key_h));
+        out.push((Key::Char('/'), space_x + space_w + 2.0 * gap + key_w, row_y(3), key_w, key_h));
     }
-    out.push((Key::Space, space_x, row_y(3), space_w, KEY_H));
-    out.push((Key::Go, width - SIDE - wide, row_y(3), wide, KEY_H));
+    out.push((Key::Space, space_x, row_y(3), space_w, key_h));
+    out.push((Key::Go, width - SIDE - wide, row_y(3), wide, key_h));
     out
 }
 
@@ -388,12 +427,6 @@ fn delete_word(text: &mut String) -> bool {
     true
 }
 
-// The tray rises and falls on the one movement (round 27, `glide`): x(t) = 1 − e^(−t / tau),
-// tau 0.085 s up and 0.07 s down; full speed at once, a long soft end, never past its place.
-// (Round 18's springs, 0.4 up and 0.32 down from standstill, are gone.)
-/// The keys keep their own corner whatever the look says: "round" does not reach the keyboard.
-const CORNER: f32 = 13.0;
-
 /// The room under a screen's deck while the keyboard is `up` (0 to 1): the bottom safe area
 /// closes to one small step, so the large key rides on the keyboard's top edge.
 pub fn foot(up: f32) -> f32 {
@@ -405,6 +438,70 @@ pub fn foot(up: f32) -> f32 {
 /// at rest, a control's height with the keyboard up, and between the two the same movement.
 pub fn key_height(module: f32, up: f32) -> f32 {
     module - (module - size::CONTROL_MD) * up.clamp(0.0, 1.0)
+}
+
+/// How it comes and how it goes (seconds; canvas 907). The owner, 28 December: "for closing the keyboard the animation in your preview is feeling rigid and not smooth, the easing though". It, and whatever stands on it or makes
+/// room for it, are one thing on one movement: critically damped, nothing passes its place, nothing arrives later than another; asked the other way in the middle it turns round with the speed it has.
+pub const COMES: f32 = 0.40;
+pub const GOES: f32 = 0.36;
+/// So many times as fast as everything else that opens and closes (`Glide`) that is: for what moves with a keyboard it draws itself.
+pub fn pace(comes: bool) -> f32 {
+    if comes { fp::spring::GLIDE_OPEN / COMES } else { fp::spring::GLIDE_CLOSE / GOES }
+}
+/// The keyboard's own time, for a `Glide` that is to be as long as it: what that is at a moment.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Time(Option<(Instant, Instant, f32)>);
+impl Time {
+    pub fn own(&self, now: Instant) -> Instant {
+        self.0.map_or(now, |(own, at, pace)| own + now.saturating_duration_since(at).mul_f32(pace))
+    }
+    /// It comes (or goes) from `now` on, and `moves` already: the moment in its own time it does that at.
+    pub fn begins(&mut self, comes: bool, moves: bool, now: Instant) -> Instant {
+        let own = if moves { self.own(now) } else { now };
+        self.0 = Some((own, now, pace(comes)));
+        own
+    }
+}
+/// How far a thing goes that stands on the glass's foot at rest and 8 over the keys' tray then (`foot`).
+pub const FOOT_WAY: f32 = HEIGHT - (device::HANDSET.safe_bottom - space::S8);
+
+/// What makes room for the keyboard but does not stand on it, a page or the text of a note, goes from one place to another with it: it sets off with the keyboard, is as far as that is at every moment, turns with it, and is
+/// there with it.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Rides {
+    on: bool,
+    from: f32,
+    to: f32,
+    /// How far the keyboard was up as this set off, and how far it will be.
+    at: f32,
+    goal: f32,
+}
+impl Rides {
+    /// From where it is to `to`, with the way `keys` have just been sent (`show`, `hide`).
+    pub fn sends(&mut self, from: f32, to: f32, keys: &Keyboard) {
+        // (on its way already it is as far as the keys are now, which were told a moment ago: `from` is where it was in the last picture)
+        let from = if self.on { self.with(keys.up()) } else { from };
+        *self = Rides { on: from != to, from, to, at: keys.up(), goal: 1.0 - keys.sunk.target };
+    }
+    /// Somebody else has it now: a finger.
+    pub fn stops(&mut self) {
+        self.on = false;
+    }
+    pub fn goes(&self) -> bool {
+        self.on
+    }
+    /// Where it is now. None: it does not go with them.
+    pub fn now(&mut self, keys: &Keyboard) -> Option<f32> {
+        if !self.on {
+            return None;
+        }
+        self.on = keys.moving() && (self.goal - self.at).abs() > 1e-3;
+        Some(if self.on { self.with(keys.up()) } else { self.to })
+    }
+    fn with(&self, up: f32) -> f32 {
+        let way = self.goal - self.at;
+        if way.abs() > 1e-3 { self.from + (self.to - self.from) * (up - self.at) / way } else { self.to }
+    }
 }
 
 impl Keyboard {
@@ -428,15 +525,28 @@ impl Keyboard {
     /// Up (0) opens, down (1) closes; asked again for where it is already going, it goes on.
     fn glide(&mut self, to: f32) {
         if self.sunk.target != to || (!self.sunk.moving() && self.sunk.value != to) {
-            // (a pixel in every picture at the least: `Glide::evenly`)
-            self.sunk = self.sunk.evenly(30.0 / (HEIGHT + self.carry));
-            self.sunk.to(to, to == 0.0, 0.0, crate::frame::time());
+            if fp::look().is("reduce", "on") {
+                return self.sunk.set(to);
+            }
+            // (it says how long a point is: `Glide::evenly`)
+            let own = self.time.begins(to == 0.0, self.sunk.moving(), crate::frame::time());
+            self.sunk = self.sunk.evenly(30.0 / (self.way() * pace(to == 0.0)));
+            self.sunk.to(to, to == 0.0, 0.0, own);
         }
+    }
+
+    /// What stands on the keys goes so far (points), so they do too: then both keep the same distance all the way. (The keys are off the glass at rest from `HEIGHT` less what is over their first row on.)
+    pub fn travels(mut self, px: f32) -> Self {
+        self.goes = Some(px);
+        self
+    }
+    fn way(&self) -> f32 {
+        self.goes.unwrap_or(HEIGHT) + self.carry
     }
 
     /// (9 Dec) A part `px` high (logical) rides on the tray's top edge, as Settings › Wi-Fi's
     /// password card does 12 over the keys: the tray rises from that much further under the
-    /// bottom edge and falls as far, on its own movement (the glide, 0.35 s up and 0.32 down),
+    /// bottom edge and falls as far, on its own movement (`COMES`, `GOES`),
     /// so the part comes and goes with it and never stands on the screen before the tray comes
     /// (iOS: the card and the keyboard rise together). `up` is the share of that way.
     pub fn carrying(mut self, px: f32) -> Self {
@@ -448,6 +558,11 @@ impl Keyboard {
     /// device pixels as it is drawn: `TOP` when it is up, lower while it rises or falls.
     pub fn top(&self) -> f32 {
         TOP as f32 / fp::SCALE + fp::snap(self.drop())
+    }
+
+    /// Where its own ground begins now, which is the page's: what goes on under it ends there.
+    pub fn edge(&self) -> f32 {
+        TOP as f32 / fp::SCALE + fp::snap(self.sunk.value.max(0.0) * (HEIGHT + self.carry))
     }
 
     /// Stand up at once, with no movement.
@@ -472,12 +587,12 @@ impl Keyboard {
 
     /// One frame of its rise or fall.
     pub fn advance(&mut self, now: Instant) {
-        self.sunk.advance(now);
+        self.sunk.advance(self.time.own(now));
     }
 
     /// How far it is drawn below its place, in logical pixels.
     fn drop(&self) -> f32 {
-        self.sunk.value.max(0.0) * (HEIGHT + self.carry)
+        self.sunk.value.max(0.0) * self.way()
     }
 
     pub fn address() -> Self {
@@ -487,6 +602,9 @@ impl Keyboard {
     pub fn with_action(label: &'static str) -> Self {
         Self { action: Some(label), ..Self::default() }
     }
+
+    /// What the key at its foot says from now on.
+    pub fn acts(&mut self, label: &'static str) { self.action = Some(label); }
 
     /// Keep the original keyboard layout for fields which only accept ordinary text.
     pub fn without_emoji(mut self) -> Self { self.emoji_disabled = true; self }
@@ -975,7 +1093,7 @@ impl Keyboard {
         // the top edge instead of just a straight hard edge"): a key's corner plus the room
         // between the keys and the tray's edge, so the tray's corner and the first key's corner
         // are concentric
-        let top = TOP + (drop * fp::SCALE) as i32;
+        let top = fp::px(self.edge().min(TOP as f32 / fp::SCALE + drop));
         let r = TRAY_CORNER;
         // (9 Dec, night, the owner: "on the agent screen the keyboard should have a darker tone, because the
         // agent is dark"; faceplate a9811ff) under the agent's screen, the iPhone's dark keyboard
@@ -986,7 +1104,7 @@ impl Keyboard {
         c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, tray);
         c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), tray);
         if self.emoji_open() {
-            let (ink, field, pressed, muted) = if dark { (0xffffffff, DARK.key, DARK.pressed, 0xffb8b8b8) }
+            let (ink, field, pressed, muted) = if dark { (0xffffffff, board().dark, DARK.pressed, 0xffb8b8b8) }
                 else if studio { (0xff000000, crate::faceplate::studio::TILE, 0xffdcdcdc, 0xff707070) }
                 else { (boxes.ink_1, boxes.key, boxes.key_pressed, boxes.ink_2) };
             self.emoji.draw(c, fonts, drop, ink, field, pressed, muted);
@@ -996,6 +1114,7 @@ impl Keyboard {
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
         let page = if self.page == Page::Emoji { Page::Letters } else { self.page };
         let all = keys(page, self.address, self.emoji_allowed());
+        let board = board();
         let bare = self.bare.value.clamp(0.0, 1.0);
         for &(key, x, y, w, h) in &all {
             let y = y + drop;
@@ -1009,7 +1128,7 @@ impl Keyboard {
                     (true, true, true) => 0xFFD4D4D4,
                     (true, false, true) => 0xFFFFFFFF,
                     (false, true, true) => DARK.pressed,
-                    (false, false, true) => DARK.key,
+                    (false, false, true) => board.dark,
                     (true, true, _) => 0xFF262626,
                     (true, false, _) => 0xFF000000,
                     (false, true, _) => PRESSED,
@@ -1031,7 +1150,7 @@ impl Keyboard {
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down && !studio { 0.94 } else { 1.0 }; // (Studio: no shrink, the callout says it)
             let place = fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k);
-            if studio { c.soft_rect(place, CORNER * fp::SCALE, bg) } else { c.round_rect(place, ik::CORNER * fp::SCALE, bg) }
+            if studio { c.soft_rect(place, board.corner * fp::SCALE, bg) } else { c.round_rect(place, ik::CORNER * fp::SCALE, bg) }
             // (while the space bar leads the caret the keys are bare)
             // (a picture goes by its opacity)
             let ink = match key {
@@ -1089,10 +1208,10 @@ impl Keyboard {
                 return;
             }
             if let Some(&(_, x, y, w, _)) = all.iter().find(|k| k.0 == key) {
-                let (pw, ph) = (KEY_H, size::TARGET + grid::SEAM);
+                let (pw, ph) = (board.key_h, size::TARGET + grid::SEAM);
                 let px = (x + w / 2.0 - pw / 2.0).clamp(SIDE, device::HANDSET.width - pw - SIDE);
-                let py = y + drop - GAP - ph;
-                c.round_rect(fp::bounds(px, py, pw, ph), CORNER * fp::SCALE, ground.strong);
+                let py = y + drop - board.gap - ph;
+                c.round_rect(fp::bounds(px, py, pw, ph), board.corner * fp::SCALE, ground.strong);
                 if let Key::Char(ch) = key {
                     let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
                     fonts.label_mid(c, fp::t().title, &text, px, px + pw, py + (ph - fp::t().title.line) / 2.0, ground.on_strong);
@@ -1160,8 +1279,9 @@ fn delete_glyph(c: &mut Canvas, mx: f32, my: f32, ink: crate::canvas::Color) {
 }
 
 /// (9 Dec, night) The iPhone's dark keyboard under the agent's screen (faceplate a9811ff).
-struct Dark { tray: u32, key: u32, pressed: u32 }
-const DARK: Dark = Dark { tray: 0xFF000000, key: 0xFF262626, pressed: 0xFF3E3E3E };
+/// (The keys' own tone is the board's.)
+struct Dark { tray: u32, pressed: u32 }
+const DARK: Dark = Dark { tray: 0xFF000000, pressed: 0xFF3E3E3E };
 
 /// The key and the letter over it, one shape in one tone: the head, the two curves into the key, and the key's own foot.
 #[allow(clippy::too_many_arguments)]
@@ -1177,7 +1297,7 @@ fn balloon(c: &mut Canvas, fonts: &Typography, kx: f32, ky: f32, kw: f32, kh: f3
     c.set_clip(Rect { y1: y0, ..clip }.intersect(clip));
     c.soft_rect(fp::bounds(hx, ht, bw, bh + 2.0 * HEAD_R), HEAD_R * s, tone);
     c.set_clip(Rect { y0: y1, ..clip }.intersect(clip));
-    c.soft_rect(fp::bounds(kx, ky, kw, kh), CORNER * s, tone);
+    c.soft_rect(fp::bounds(kx, ky, kw, kh), board().corner * s, tone);
     c.set_clip(clip);
     for y in y0..y1 {
         // 0 at the head, 1 at the key: it leaves the one and meets the other without a bend
@@ -1297,7 +1417,7 @@ mod tests {
         assert!(kb.press(Key::BackWord, &mut text, 128));
         assert_eq!(text, "a");
         assert!(kb.emoji_search_input(Key::Go));
-        let (back_x, back_y) = (fp::px(device::HANDSET.width - SIDE - SIDE_KEY / 2.0), fp::px(tray_top() + PAD_TOP + 3.0 * (KEY_H + ROW_GAP) + KEY_H / 2.0));
+        let (back_x, back_y) = (fp::px(device::HANDSET.width - SIDE - OWN.side_key / 2.0), fp::px(tray_top() + OWN.over + 3.0 * (OWN.key_h + OWN.row_gap) + OWN.key_h / 2.0));
         assert_eq!(kb.touch(TOUCH_DOWN, back_x, back_y, "a"), vec![Key::Back]);
         let next = kb.next_tick().unwrap();
         assert_eq!(kb.tick_at(next).0, vec![Key::Back]);
@@ -1313,23 +1433,111 @@ mod tests {
         assert_eq!(text, "❤");
     }
 
+    /// (The owner, 28 December: "Is good: 896 Keyboard: one tone, larger letters and put 897 Keyboard: rounder, closer in the store".) Both stand in the same room, so nothing over the keys moves when one puts on the other.
     #[test]
     fn the_keys_measure_as_the_canvas_says() {
-        // (897: 30.66 x 42, 4.6 apart, 6 at the sides, rows 8 apart, 14 over them and 12 under them)
-        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.02 && (a.1 - b.1).abs() < 0.02;
-        assert!((KEY_W - 30.66).abs() < 0.01 && KEY_H == 42.0 && SIDE == 6.0);
-        assert!((HEIGHT - (14.0 + 4.0 * 42.0 + 3.0 * 8.0 + 12.0 + device::HANDSET.safe_bottom)).abs() < 0.01);
-        let all = keys(Page::Letters, false, true);
-        let x_of = |key| all.iter().find(|k| k.0 == key).map(|k| (k.1, k.3)).unwrap();
-        for (key, want) in [(Key::Char('q'), (6.0, 30.66)), (Key::Char('a'), (23.63, 30.66)), (Key::Shift, (6.0, 42.5)), (Key::Char('z'), (58.89, 30.66)),
-            (Key::Back, (311.5, 42.5)), (Key::Page(Page::Numbers), (6.0, 39.47)), (Key::Page(Page::Emoji), (50.07, 39.47)), (Key::Space, (94.15, 171.7)), (Key::Go, (270.45, 83.55))] {
-            assert!(near(x_of(key), want), "{key:?}: {:?} {want:?}", x_of(key));
+        let _look = fp::look::hold_worn();
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.03 && (a.1 - b.1).abs() < 0.03;
+        let own = [(Key::Char('q'), (6.0, 29.985)), (Key::Char('a'), (23.67, 29.985)), (Key::Shift, (6.0, 43.4)), (Key::Char('z'), (59.0, 29.985)), (Key::Back, (310.6, 43.4)), (Key::Page(Page::Numbers), (6.0, 38.82)),
+            (Key::Page(Page::Emoji), (50.17, 38.82)), (Key::Space, (94.34, 171.33)), (Key::Go, (271.01, 82.99))];
+        let round = [(Key::Char('q'), (6.0, 30.66)), (Key::Char('a'), (23.63, 30.66)), (Key::Shift, (6.0, 42.5)), (Key::Char('z'), (58.89, 30.66)), (Key::Back, (311.5, 42.5)), (Key::Page(Page::Numbers), (6.0, 39.47)),
+            (Key::Page(Page::Emoji), (50.07, 39.47)), (Key::Space, (94.15, 171.7)), (Key::Go, (270.45, 83.55))];
+        // (the first row begins so far under the tray's top, the last ends so far over the glass's end; from row to row)
+        for (looks, want, rows) in [(&[][..], own, [10.0, 26.0, 51.0]), (&[("keyboard", "round")], round, [14.0, 24.0, 50.0])] {
+            fp::look::wear(fp::look::settings_from(looks));
+            let all = keys(Page::Letters, false, true);
+            let of = |key| *all.iter().find(|k| k.0 == key).unwrap();
+            let x_of = |key| (of(key).1, of(key).3);
+            for (key, want) in want {
+                assert!(near(x_of(key), want), "{looks:?} {key:?}: {:?} {want:?}", x_of(key));
+            }
+            let (top, end) = (of(Key::Char('q')).2, of(Key::Space).2 + of(Key::Space).4);
+            assert!(near((top - tray_top(), 800.0 - end), (rows[0], rows[1])) && (of(Key::Char('a')).2 - top - rows[2]).abs() < 0.01, "{looks:?}: {top} {end}");
+            // the third row is as far from shift as from delete
+            let end = |c| { let (x, w) = x_of(Key::Char(c)); x + w };
+            assert!((x_of(Key::Char('z')).0 - end_of(x_of(Key::Shift)) - (x_of(Key::Back).0 - end('m'))).abs() < 0.02);
+            // and every touch on it is a key, as on the other
+            assert!((0..360).step_by(7).all(|x| (tray_top() as i32 + 1..800).step_by(7).all(|y| nearest(&all, x as f32, y as f32, |_| true).is_some())));
         }
-        // the third row is as far from shift as from delete
-        let end = |c| { let (x, w) = x_of(Key::Char(c)); x + w };
-        assert!((x_of(Key::Char('z')).0 - 6.0 - 42.5 - (311.5 - end('m'))).abs() < 0.02);
+        fp::look::wear(fp::look::Settings::default());
+    }
+    fn end_of((x, w): (f32, f32)) -> f32 {
+        x + w
     }
 
+    /// For the eye: KEYBOARD_SHOTS=DIR writes both keyboards, light and dark, at rest and with a letter under the finger.
+    #[test]
+    fn pictures_of_both() {
+        let Ok(dir) = std::env::var("KEYBOARD_SHOTS") else { return };
+        let _look = fp::look::hold_worn();
+        for which in ["own", "round"] {
+            fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("keyboard", which)]));
+            for dark in [false, true] {
+                let mut c = Canvas::new(720, 2 * HEIGHT as usize * 2 + 200);
+                c.fill(c.bounds(), if dark { 0xFF00_0000 } else { 0xFFFF_FFFF });
+                let mut own = Canvas::new(720, 1600);
+                for (n, page) in [Page::Letters, Page::Numbers].into_iter().enumerate() {
+                    let mut kb = Keyboard { page, action: Some("send"), ..Keyboard::default() };
+                    if n == 0 {
+                        kb.shown = Some((Key::Char('g'), Instant::now()));
+                        kb.pressed = Some(Key::Char('g'));
+                    }
+                    own.fill(own.bounds(), if dark { 0xFF00_0000 } else { 0xFFFF_FFFF });
+                    if dark { kb.draw_dark(&mut own, &Fonts::faceplate()) } else { kb.draw(&mut own, &Fonts::faceplate()) }
+                    let (from, high) = (TOP as usize - 80, HEIGHT as usize * 2 + 80);
+                    let to = n * (high + 20);
+                    c.px[to * 720..(to + high) * 720].copy_from_slice(&own.px[from * 720..(from + high) * 720]);
+                }
+                let mut raw = format!("P6 {} {} 255\n", c.w, c.h).into_bytes();
+                raw.extend(c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                std::fs::write(format!("{dir}/{which}-{}.ppm", if dark { "dark" } else { "light" }), raw).unwrap();
+            }
+        }
+        fp::look::wear(fp::look::Settings::default());
+    }
+
+    /// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth". Coming, going and turned round in the middle, what stands on it keeps its distance to it in every picture, what makes room for it has
+    /// done as much of its way as it, nothing passes its place, and turning it keeps the speed it had: from picture to picture that changes little.
+    #[test]
+    fn what_stands_on_it_and_what_makes_room_for_it_go_with_it() {
+        let _look = fp::look::hold_worn();
+        for way in [HEIGHT, FOOT_WAY, HEIGHT - 10.0] {
+            let mut kb = Keyboard::default().travels(way);
+            let (mut now, mut page) = (crate::frame::time(), Rides::default());
+            crate::frame::stands_at(Some(now));
+            let mut off = 0.0;
+            // (up; and before it is there down; and before that is done up again; then down to the end)
+            for (up, pictures) in [(true, 9), (false, 7), (true, 90), (false, 90)] {
+                if up { kb.show() } else { kb.hide() }
+                page.sends(off, if up { 120.0 } else { 0.0 }, &kb);
+                let (mut last, mut speed) = (kb.up(), None::<f32>);
+                for k in 0..pictures {
+                    now += Duration::from_micros(16_667);
+                    crate::frame::stands_at(Some(now));
+                    kb.advance(now);
+                    off = page.now(&kb).unwrap_or(off);
+                    // (a key that stands 12 over the glass's foot at rest)
+                    let field = 788.0 - way * kb.up();
+                    assert!((kb.top() - field - (TOP as f32 / fp::SCALE - (788.0 - way))).abs() <= 0.26, "{way} {up} {k}: {} {field}", kb.top());
+                    assert!((off - 120.0 * kb.up()).abs() < 0.05, "{way} {up} {k}: {off} at {}", kb.up());
+                    assert!((0.0..=1.0).contains(&kb.up()) && kb.edge() >= kb.top() - 0.26 - (HEIGHT - way).max(0.0));
+                    let goes = kb.up() - last;
+                    if let Some(was) = speed {
+                        assert!((goes - was).abs() < 0.05, "{way} {up} {k}: from {was} to {goes} in one picture");
+                    }
+                    (last, speed) = (kb.up(), Some(goes));
+                }
+            }
+            assert!(!kb.moving() && kb.up() == 0.0 && page.now(&kb).is_none());
+        }
+        crate::frame::stands_at(None);
+        // (somebody who wants nothing to move)
+        fp::look::wear(fp::look::settings_from(&[("reduce", "on")]));
+        let mut kb = Keyboard::default();
+        kb.show();
+        assert!(!kb.moving() && kb.up() == 1.0);
+        fp::look::wear(fp::look::Settings::default());
+    }
 
     #[test]
     fn it_rises_on_the_glide_without_a_bounce_and_the_large_key_moves_with_it() {
@@ -1341,7 +1549,7 @@ mod tests {
         let t0 = crate::frame::time();
         kb.show();
         assert!(kb.up() < 0.01);
-        let (open, close) = (fp::spring::GLIDE_OPEN, fp::spring::GLIDE_CLOSE);
+        let (open, close) = (COMES, GOES);
         let (mut last, mut t) = (0.0, 0.0);
         let (mut first, mut at_response) = (None, None);
         while kb.moving() && t < 2.0 {
@@ -1357,11 +1565,11 @@ mod tests {
             last = kb.up();
         }
         // from rest: under a tenth of the way at the first frame, nine tenths or more after one
-        // response (0.35 s), all of it within two
+        // response (0.40 s), all of it within two
         assert!(first.is_some_and(|v| v < 0.1), "{first:?}");
         assert!(at_response.is_some_and(|v| v >= 0.9), "{at_response:?}");
         assert!(kb.up() == 1.0 && t < 2.0 * open, "{t}");
-        // down on the closing glide, on its own response (0.32 s); from the instant the glide
+        // down on the closing glide, on its own response (0.36 s); from the instant the glide
         // begins at, the frame clock's (it is on the panel's grid, up to a frame before now: from
         // `Instant::now()` the first 16 ms were up to 32 and it was under 0.9 now and then)
         let t1 = crate::frame::time();
@@ -1885,11 +2093,11 @@ mod tests {
 
         let Ok(file) = std::env::var("SHIFT_PICTURE") else { return };
         let mut c = Canvas::new(7 * 96, 2 * 92);
-        for (row, (key, ink)) in [(crate::faceplate::studio::TILE, 0xFF0F_0F0F), (DARK.key, 0xFFFF_FFFF)].into_iter().enumerate() {
+        for (row, (key, ink)) in [(crate::faceplate::studio::TILE, 0xFF0F_0F0F), (OWN.dark, 0xFFFF_FFFF)].into_iter().enumerate() {
             c.fill(Rect::new(0, 92 * row as i32, 7 * 96, 92 * (row as i32 + 1)), if row == 0 { 0xFFFF_FFFF } else { 0xFF00_0000 });
             for (n, (full, size)) in [(0.0, 1.0), (0.25, 0.86), (0.5, 0.94), (0.8, 1.02), (1.0, 1.05), (1.0, 1.0), (0.4, 1.0)].into_iter().enumerate() {
                 let (x, y) = (3.5 + 48.0 * n as f32, 4.0 + 46.0 * row as f32);
-                c.soft_rect(fp::bounds(x, y, SIDE_KEY, KEY_H), CORNER * fp::SCALE, key);
+                c.soft_rect(fp::bounds(x, y, OWN.side_key, OWN.key_h), OWN.corner * fp::SCALE, key);
                 shift_glyph(&mut c, x + 20.5, y + 19.25, full, size, ink);
             }
         }

@@ -347,7 +347,7 @@ mod tests {
         a.poll_edge(now);
         let said = news(&all);
         assert!(said[0].starts_with(r#"top say work {"t":"Tide Table","l":"Violet makes it","p":"#), "{said:?}");
-        assert!(said[0].contains(r#""w":"Building","st":"x Setting up the page|x Drawing the curve|> Trying it|. Install it","s":"made","open":"/apps/agent""#), "{said:?}");
+        assert!(said[0].contains(r#""w":"Building","s":"made","open":"/apps/agent","st":"x Setting up the page|x Drawing the curve|> Trying it|. Install it""#), "{said:?}");
         assert_eq!(said[1..], ["top say agent"], "and no word beside it");
         // (it writes one file after the other: that is one step in the card, and no name of a file is in it)
         a.on_json(json!({"t": "builds", "sequence": 3, "builds": [{"id": 1, "title": "Tide Table", "stage": "building", "steps": [{"text": "Drawing the curve", "s": 30}, {"text": "Writing main.rs", "s": 2}, {"text": "Writing curve.rs", "s": 2}, {"text": "Building it", "s": 2}]}]}));

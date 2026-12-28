@@ -1654,8 +1654,10 @@ mod tests {
             back.push(l.taken.things.first().map_or(back[back.len() - 1], |t| px(PITCH - t.up())));
         }
         for (what, ways, to) in [("they close up", ways, 0), ("they make room", back, px(PITCH))] {
-            let steps: Vec<i32> = ways.windows(2).map(|w| (w[1] - w[0]).abs()).skip_while(|s| *s == 0).take_while(|s| *s > 0).collect();
-            assert!(steps.iter().sum::<i32>() == px(PITCH) && ways[ways.len() - 1] == to && steps[steps.len() - 1] <= 2, "{what}: {ways:?}");
+            // (it slows down for its last pixels, and never stands for two pictures before it is there)
+            let mut steps: Vec<i32> = ways.windows(2).map(|w| (w[1] - w[0]).abs()).skip_while(|s| *s == 0).collect();
+            while steps.pop_if(|s| *s == 0).is_some() {}
+            assert!(steps.windows(2).all(|w| w[0] + w[1] > 0) && steps.iter().sum::<i32>() == px(PITCH) && ways[ways.len() - 1] == to && steps[steps.len() - 1] <= 2, "{what}: {ways:?}");
         }
     }
 

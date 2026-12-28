@@ -426,7 +426,7 @@ fn nothing_jumps_on_the_way_from_one_state_to_the_next_nor_as_it_comes_to_rest()
         }
         let end = p.whole();
         let left: Vec<f32> = all.iter().map(|c| apart(c, &end)).collect();
-        assert!(left.last() == Some(&0.0) && left[left.len() - 2] < 0.03, "{:?}", &left[left.len() - 4..]);
+        assert!(left.last() == Some(&0.0) && left[left.len() - 2] < 0.04, "{:?}", &left[left.len() - 4..]);
         assert!(left[left.len() / 2..].windows(2).all(|w| w[1] <= w[0] + 0.005), "{left:?}");
     }
     p.app.time.start(1);

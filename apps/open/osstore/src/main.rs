@@ -455,6 +455,10 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
             }
             if app.scr() == Scr::Edit && app.edit.moving() {
                 app.edit.advance(now);
+                if let Some(off) = app.edit.went.take() {
+                    app.list().set(off);
+                    app.fit(f);
+                }
                 draw = Draw::All;
             }
             if let Some((from, to, at)) = glide {
@@ -601,6 +605,7 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                 let (x, y) = (e.x as f32 / SCALE, e.y as f32 / SCALE);
                 if e.kind == TOUCH_DOWN {
                     glide = None;
+                    app.edit.room.stops();
                 }
                 // (the page that comes out of Time Machine is not there yet)
                 if app.scr() != Scr::Time && app.time.through() && app.time.early() {
@@ -766,7 +771,9 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                 }
                 Ask::Glide(to) => {
                     app.fit(f);
-                    glide = Some((app.list_ref().offset(), to, now));
+                    let off = app.list_ref().offset();
+                    // (a page that makes room for the keyboard goes with it)
+                    glide = if app.scr() == Scr::Edit && app.edit.rides(off, to) { None } else { Some((off, to, now)) };
                 }
             }
         }

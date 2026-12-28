@@ -1,44 +1,52 @@
-//! The island opened (892 of the canvas): what is being built, with its steps under it.
+//! The island opened (901 of the canvas): what is being built, with its steps under it.
 //!
-//! (28 December 2026, the owner, of a card that came down: "it just looks like a block coming down. I want to be able to close and open it, it should have no space on the edge left and right and should be more like 590 with the agent
-//! button; when pulling down it has the full edge left and right, and when closing it goes to the dynamic island on top".) So it is one shape from the word beside the camera to all of the glass's edge, and one number says where it is
-//! on that way, `k`: a finger has it one to one, at any moment, and let go of it goes on by itself on one spring that does not swing. It gets wider and lower together, reaches both sides of the glass a little before half of the way,
-//! and gets its hill from there on; closing is the same way back. At 0 it is the very shape of the word (`shape` gives that back as it is), so nothing jumps at either end.
+//! (28 December 2026, the owner, of one that ran to all of the glass's edge: "easing and animation not smooth here ... with some edge space left and right it would be superior, and then when a text line is too long to work with ... also agent
+//! ring too close to the plan text".) So it is one shape from the word beside the camera to one that stands 8 from the glass at each side and hangs from its upper edge, and one number says where it is on that way, `k`: a finger has it one
+//! to one, at any moment, and let go of it goes on by itself on one spring that does not swing. **It gets wider and lower together, all the way**: what came first wide and then low, then got a hill and then its light, was four movements
+//! one after the other. Closing is the same way back. At 0 it is the very shape of the word (`shape` gives that back as it is), so nothing jumps at either end.
 //!
-//! The word and the sign beside it go to the two ends of their row as it gets wider. What else stands in it lies still in its place, is uncovered by the edge, and gets its light as one.
+//! The word and the sign beside it go to the two ends of their row as it gets wider. What else stands in it goes along with its left edge, and gets its light on the way.
 use crate::{
-    draw::{words, Tones, BLACK, T14, WHITE},
-    liquid::{Shape, HALF_W},
+    draw::{carry_part, Tones, BLACK, T14, WHITE},
+    liquid::{Shape, HALF_W, PACE, SQ},
 };
 use violet::{
-    faceplate::{afar, dark, glint, ring, spring::{bezier, spring, Motion}, tokens::Spring, Typography, SCALE},
+    faceplate::{afar, dark, glint, parts::wrap, ring, spring::{bezier, spring, Motion}, tokens::Spring, Typography, SCALE},
     top::{Say, Step, What},
-    Canvas,
+    Canvas, Rect,
 };
 
-/// Where the first step stands, how far it is from one to the next, and how much there is under the last: her ring, and the hill.
-const FIRST: f32 = 66.0;
-const PITCH: f32 = 36.0;
-const UNDER: f32 = 72.0;
-/// How far in from the glass a row begins, where its words do, and where the middle of the sign at the other end is.
-pub const IN: f32 = 24.0;
+/// It stands so far from the glass at each side; its lower corners go round the same middle as the glass's own (39), and so softly it runs into the upper edge.
+const HALF: f32 = HALF_W - 8.0;
+const CORNER: f32 = 31.0 * SQ;
+const RUNS: f32 = 10.0;
+/// The hill in the middle of its foot, for her ring: how deep, and how far to each side; never nearer to its corners than this.
+const HILL: (f32, f32) = (22.0, 122.0);
+const BESIDE_HILL: f32 = 40.0;
+/// So much of its width comes softly, the rest in step with its depth.
+const SOFTLY: f32 = 0.35;
+/// From where to where of the way it gets its hill, and what stands in it gets its light; that comes down with it by so much.
+const BOWS: (f32, f32) = (0.2, 1.0);
+const LIGHTS: (f32, f32) = (0.25, 0.9);
+const DOWN: f32 = 10.0;
+/// Where the first step stands; a line of one; what is between two of them.
+const FIRST: f32 = 64.0;
+const LINE: f32 = 20.0;
+const APART: f32 = 16.0;
+/// Her ring: its box, so far under the last line, and how far over the lowest point its middle is.
+const RING: f32 = 40.0;
+const UNDER: f32 = 28.0;
+const RING_UP: f32 = 36.0;
+/// How far in from the glass a row begins, where its words do and how wide they may be, and where the middle of the sign at the other end is.
+pub const IN: f32 = 28.0;
 const WORDS: f32 = IN + 32.0;
-pub const SIGN: f32 = 2.0 * HALF_W - 38.0;
-/// Her ring: its box, and how far over the lowest point its middle is.
-const RING: f32 = 44.0;
-const RING_UP: f32 = 60.0;
-/// It is as wide as this then (so that its round corners are beyond the glass), its corners, and how softly it runs into the edge; the hill, how deep and how far to each side.
-const HALF: f32 = 230.0;
-const CORNER: f32 = 48.0;
-const RUNS: f32 = 2.0;
-const HILL: (f32, f32) = (30.0, 150.0);
-/// From where to where of the way it gets as wide as the glass, gets its hill, and what stands in it gets its light.
-const WIDENS: (f32, f32) = (0.0, 0.46);
-const BOWS: (f32, f32) = (0.22, 0.95);
-const LIGHTS: (f32, f32) = (0.35, 0.78);
-const OPENS: Spring = spring(0.46, 1.0);
-/// All of the glass is hers.
+const ROOM: f32 = 260.0;
+pub const SIGN: f32 = HALF_W + HALF - 30.0;
+const OPENS: Spring = spring(0.50, 1.0);
+const CLOSES: Spring = spring(0.44, 1.0);
+/// All of the glass is hers: it is as wide as this then (its corners are beyond the glass), and so deep.
 const HERS: Spring = spring(0.52, 1.0);
+const BEYOND: f32 = 240.0;
 const DEEPEST: f32 = 880.0;
 /// Pulled past its place it gives by no more than this share of the way; let go it goes where the finger would have been so long after that (s), if that is more than half of it.
 const GIVES: f32 = 0.05;
@@ -47,7 +55,23 @@ const GOES_ON: f32 = 0.12;
 const MARK: f32 = 18.0;
 const THICK: f32 = 1.7;
 const CHECKS: Spring = spring(0.34, 1.0);
-pub const MOST: usize = 5;
+/// So many steps are said of a work at the most (violet::top `Say::steps`).
+pub const MOST: usize = 4;
+/// As many rows (device pixels) as its picture has at the most: every step there can be on two lines.
+pub const ROWS: usize = ((FIRST + MOST as f32 * (2.0 * LINE + APART) - APART + UNDER + RING / 2.0 + RING_UP) * SCALE) as usize;
+
+/// A step: its words, on one line or two, how it stands, and how much of its check is drawn.
+struct Row {
+    word: String,
+    lines: Vec<String>,
+    step: Step,
+    done: Motion,
+}
+impl Row {
+    fn high(&self) -> f32 {
+        LINE * self.lines.len() as f32
+    }
+}
 
 pub struct Isle {
     k: Motion,
@@ -57,14 +81,13 @@ pub struct Isle {
     all: Motion,
     /// So far down it reaches when it is open.
     full: Motion,
-    /// The steps there are, by their words, and how much of each one's check is drawn.
-    steps: Vec<(String, Step, Motion)>,
-    /// How deep the word's own black is.
-    bead: f32,
+    steps: Vec<Row>,
+    /// Half the width of the word's own black, and how deep that is.
+    word: (f32, f32),
 }
 impl Default for Isle {
     fn default() -> Self {
-        Isle { k: Motion::at(0.0), open: false, held: false, all: Motion::at(0.0), full: Motion::at(FIRST + PITCH + UNDER), steps: Vec::new(), bead: 44.0 }
+        Isle { k: Motion::at(0.0), open: false, held: false, all: Motion::at(0.0), full: Motion::at(foot_of(FIRST + LINE)), steps: Vec::new(), word: (100.0, 44.0) }
     }
 }
 
@@ -74,6 +97,16 @@ fn smooth((a, b): (f32, f32), x: f32) -> f32 {
 }
 fn mix(a: f32, b: f32, k: f32) -> f32 {
     a + (b - a) * k
+}
+/// How far down it reaches when its last line ends there.
+fn foot_of(last: f32) -> f32 {
+    last + UNDER + RING / 2.0 + RING_UP
+}
+/// The words of a step: on a second line what the first has no room for, and no more than that.
+fn lines_of(f: &Typography, word: &str) -> Vec<String> {
+    let all = wrap(f, T14, word, ROOM);
+    let rest = all[1..].join(" ");
+    [all[0].as_str(), &rest].into_iter().filter(|l| !l.is_empty()).map(|l| f.fit(T14, l, ROOM)).collect()
 }
 /// What it shows of `s`: its steps, or where nobody told any, what it says of itself.
 fn steps_of(s: &Say) -> Vec<(String, Step)> {
@@ -87,27 +120,35 @@ impl Isle {
         self.k.value > 0.0 || self.open || self.held
     }
     pub fn moving(&self) -> bool {
-        self.k.moving() || self.all.moving() || self.full.moving() || self.held || self.steps.iter().any(|s| s.2.moving())
+        self.k.moving() || self.all.moving() || self.full.moving() || self.held || self.steps.iter().any(|s| s.done.moving())
     }
     pub fn open(&self) -> bool {
         self.open
     }
-    /// What it is about is so now.
-    pub fn says(&mut self, s: &Say, bead: f32) {
-        self.bead = bead;
+    /// What it is about is so now. `word`: half the width and the depth of the word it comes out of.
+    pub fn says(&mut self, s: &Say, word: (f32, f32), f: &Typography) {
+        self.word = word;
         let there = self.k.value > 0.3;
         let was = std::mem::take(&mut self.steps);
         self.steps = steps_of(s).into_iter().map(|(word, step)| {
             let to = if step == Step::Done { 1.0 } else { 0.0 };
-            let mut done = was.iter().find(|w| w.0 == word).map_or(Motion::at(to), |w| w.2);
+            let mut done = was.iter().find(|w| w.word == word).map_or(Motion::at(to), |w| w.done);
             if !there { done.set(to) } else if done.target != to { done.aim(to) }
-            (word, step, done)
+            Row { lines: lines_of(f, &word), word, step, done }
         }).collect();
-        let full = FIRST + PITCH * self.steps.len().max(1) as f32 + UNDER;
+        let full = foot_of(self.rows().last().map_or(FIRST + LINE, |(y, row)| y + row.high()));
         if !there { self.full.set(full) } else if self.full.target != full { self.full.aim(full) }
     }
+    /// Every step, and where it stands.
+    fn rows(&self) -> impl Iterator<Item = (f32, &Row)> {
+        self.steps.iter().scan(FIRST, |y, row| {
+            let at = *y;
+            *y += row.high() + APART;
+            Some((at, row))
+        })
+    }
     fn way(&self) -> f32 {
-        self.full.value - self.bead
+        self.full.value - self.word.1
     }
     /// A finger takes it where it is, and pulls it so many points from there. (`from`: where that was, as `at` said it.)
     pub fn at(&self) -> f32 {
@@ -142,16 +183,16 @@ impl Isle {
     }
     pub fn step(&mut self, dt: f32) {
         if !self.held && self.k.moving() {
-            self.k.step(dt, &OPENS, 0.0004);
+            self.k.step_evenly(dt, if self.open { &OPENS } else { &CLOSES }, PACE / self.way());
             // (back at the word it is that: past it there is nothing)
-            if self.k.value < 0.0 || !self.open && self.k.value < 0.002 {
+            if self.k.value < 0.0 {
                 self.k.set(0.0);
             }
         }
-        self.all.step(dt, &HERS, 0.001);
-        self.full.step(dt, &OPENS, 0.05);
+        self.all.step_evenly(dt, &HERS, PACE / (DEEPEST - self.full.value));
+        self.full.step_evenly(dt, &OPENS, PACE);
         for s in &mut self.steps {
-            s.2.step(dt, &CHECKS, 0.004);
+            s.done.step(dt, &CHECKS, 0.004);
         }
     }
 
@@ -165,15 +206,16 @@ impl Isle {
     }
     /// All that its picture is made of, but for the light and her ring.
     pub fn made_of(&self) -> String {
-        format!("{:?} {:.2}", self.steps.iter().map(|s| (&s.0, s.1, (s.2.value * 100.0) as i32)).collect::<Vec<_>>(), self.full.value)
+        format!("{:?} {:.2}", self.steps.iter().map(|s| (&s.word, s.step, (s.done.value * 100.0) as i32)).collect::<Vec<_>>(), self.full.value)
     }
-    /// How much of the way to both sides of the glass it has gone.
+    /// How much of the way to both sides it has gone.
     pub fn wide(&self) -> f32 {
-        smooth(WIDENS, self.k.value)
+        let k = self.k.value.clamp(0.0, 1.0);
+        SOFTLY * smooth((0.0, 1.0), k) + (1.0 - SOFTLY) * k
     }
     /// How far its middle hangs under the straight part of its edge, and so far to each side of that.
     pub fn hill(&self) -> (f32, f32) {
-        (HILL.0 * smooth(BOWS, self.k.value) * (1.0 - self.all.value.clamp(0.0, 1.0)), HILL.1)
+        (HILL.0 * smooth(BOWS, self.k.value) * (1.0 - self.all.value.clamp(0.0, 1.0)), HILL.1.min(mix(self.word.0, HALF, self.wide()) - BESIDE_HILL).max(20.0))
     }
     /// How much of its light what stands in it has.
     pub fn light(&self) -> f32 {
@@ -188,9 +230,14 @@ impl Isle {
         if self.k.value <= 0.0 {
             return s;
         }
-        let (k, wide) = (self.k.value, self.wide());
-        let foot = mix(mix(s.h, self.full.value, k), DEEPEST, self.all.value.max(0.0));
-        Shape { x: mix(s.x, HALF_W, wide), w: mix(s.w, HALF, wide), h: foot - self.hill().0, r: mix(s.r, CORNER, wide), k: mix(s.k, RUNS, wide) }
+        let (k, wide, all) = (self.k.value, self.wide(), self.all.value.max(0.0));
+        let (on, foot) = (k.min(1.0), mix(mix(s.h, self.full.value, k), DEEPEST, all));
+        Shape { x: mix(s.x, HALF_W, wide), w: mix(mix(s.w, HALF, wide), BEYOND, smooth((0.0, 0.5), all)), h: foot - self.hill().0, r: mix(s.r, CORNER, on), k: mix(s.k, RUNS, on) }
+    }
+    /// How far what stands in it is from its place: it goes along with the left edge, and comes down a little with the foot.
+    pub fn off(&self, s: Shape) -> [f32; 2] {
+        let k = self.k.value.clamp(0.0, 1.0);
+        [mix(s.x - s.w - (HALF_W - HALF), 0.0, self.wide()), -DOWN * (1.0 - k)]
     }
     /// How deep it is in a column when it is open.
     fn foot(&self, x: f32) -> f32 {
@@ -200,23 +247,52 @@ impl Isle {
     /// A touch there is on her ring, in the black, or beside it.
     pub fn hit(&self, x: f32, y: f32) -> Hit {
         let ring = (HALF_W, self.full.value - RING_UP);
-        if (x - ring.0).abs() < 60.0 && (y - ring.1).abs() < 30.0 { Hit::Ring } else if y > self.foot(x) + 6.0 { Hit::Beside } else { Hit::Within }
+        if (x - ring.0).abs() < 60.0 && (y - ring.1).abs() < 30.0 { Hit::Ring } else if y > self.foot(x) + 6.0 || y > 48.0 && (x - HALF_W).abs() > HALF { Hit::Beside } else { Hit::Within }
     }
 
-    /// What else stands in it: the steps, and her ring in the hill. `t`: the light's clock.
+    /// What else stands in it, all of it in its place: the steps, and her ring in the hill. `t`: the light's clock.
     pub fn draw(&self, cv: &mut Canvas, f: &Typography, t: &Tones, her: &ring::Ring, clock: f64) {
         let rows = (((self.full.value.max(self.full.target)) * SCALE) as i32).min(cv.h as i32);
-        cv.fill(violet::Rect::new(0, 0, cv.w as i32, rows), BLACK);
-        for (i, (word, step, done)) in self.steps.iter().enumerate() {
-            let (y, done) = (FIRST + PITCH * i as f32, done.value.clamp(0.0, 1.0));
-            mark(cv, IN, y + 10.0 - MARK / 2.0, done, *step == Step::Now);
-            let room = 2.0 * HALF_W - IN - WORDS;
-            match step {
-                Step::Now => glint::draw(cv, f, T14, &f.fit(T14, word, room), WORDS, y, dark::SECOND, WHITE, clock),
-                _ => words(cv, f, T14, word, WORDS, y, room, violet::mix(WHITE, t.soft, done)),
+        cv.fill(Rect::new(0, 0, cv.w as i32, rows), BLACK);
+        for (y, row) in self.rows() {
+            // (one that comes while it is open gets its light as her ring makes room for it)
+            let there = smooth((4.0, UNDER - 2.0), self.ring_top() - y - row.high());
+            if there <= 0.0 {
+                continue;
+            }
+            let ink = |c| violet::mix(BLACK, c, there);
+            let done = row.done.value.clamp(0.0, 1.0);
+            mark(cv, IN, y + (LINE - MARK) / 2.0, done, row.step == Step::Now, there);
+            // (one light goes through both lines, first the one and then the other)
+            let long: f32 = row.lines.iter().map(|l| f.width(T14, l)).sum();
+            let mut before = 0.0;
+            for (i, line) in row.lines.iter().enumerate() {
+                let y = y + LINE * i as f32;
+                match row.step {
+                    Step::Now => glint::draw_part(cv, f, T14, line, WORDS, y, ink(dark::SECOND), ink(WHITE), clock, (WORDS - before, long)),
+                    _ => f.label(cv, T14, line, WORDS, y, ink(violet::mix(WHITE, t.soft, done))),
+                }
+                before += f.width(T14, line);
             }
         }
         her.draw(cv, HALF_W, self.full.value - RING_UP, RING, WHITE);
+    }
+    fn ring_top(&self) -> f32 {
+        self.full.value - RING_UP - RING / 2.0
+    }
+    /// From this row of its picture on there is only what hangs in the hill (device pixels).
+    pub fn hangs_from(&self) -> i32 {
+        ((self.ring_top() - DOWN - 4.0) * SCALE) as i32
+    }
+    /// The same picture while it is on its way, `off` its place: the steps go along with the edge, her ring stays in the middle. It is carried, between two dots.
+    pub fn carried(&self, cv: &mut Canvas, from: &Canvas, [x, y]: [f32; 2]) {
+        let rows = (((self.full.value.max(self.full.target)) * SCALE) as i32).min(cv.h as i32);
+        cv.fill(Rect::new(0, 0, cv.w as i32, rows), BLACK);
+        let part = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::new((x0 * SCALE) as i32, (y0 * SCALE) as i32, (x1 * SCALE) as i32, (y1 * SCALE) as i32).intersect(from.bounds());
+        let (top, half) = (self.ring_top() - 1.0, RING / 2.0 + 1.0);
+        for (r, x) in [(part(IN - 1.0, FIRST - 1.0, WORDS + ROOM + 2.0, top), x), (part(HALF_W - half, top, HALF_W + half, top + 2.0 * half), 0.0)] {
+            carry_part(cv, from, r, [r.x0 as f32 + x * SCALE, r.y0 as f32 + y * SCALE], 256);
+        }
     }
 }
 /// What a touch meets.
@@ -229,16 +305,18 @@ pub enum Hit {
 /// The hill's own form: 1 in its middle, 0 from its ends on, flat at both.
 pub fn bow(u: f32) -> f32 {
     let u = u.abs().min(1.0);
-    1.0 - u * u * (3.0 - 2.0 * u)
+    1.0 - u * u * u * (u * (6.0 * u - 15.0) + 10.0)
 }
+/// The steepest it is.
+pub const STEEPEST: f32 = 1.875;
 /// A circle for what comes, with a dot in it where she is, and the check it becomes, which draws itself as the circle goes. (As in the talk: apps/open/agent/src/pages/steps.rs.)
-fn mark(cv: &mut Canvas, x: f32, y: f32, done: f32, here: bool) {
+fn mark(cv: &mut Canvas, x: f32, y: f32, done: f32, here: bool, there: f32) {
     let (cx, cy, s) = (x + MARK / 2.0, y + MARK / 2.0, SCALE);
     let circle = 1.0 - (done * 2.0).min(1.0);
     if circle > 0.0 {
-        cv.ring(cx * s, cy * s, 7.2 * s, THICK * s, violet::mix(BLACK, dark::HINT, circle));
+        cv.ring(cx * s, cy * s, 7.2 * s, THICK * s, violet::mix(BLACK, dark::HINT, circle * there));
         if here {
-            cv.circle(cx * s, cy * s, 2.6 * s, violet::mix(BLACK, WHITE, circle));
+            cv.circle(cx * s, cy * s, 2.6 * s, violet::mix(BLACK, WHITE, circle * there));
         }
     }
     let way = [(4.2f32, 9.6f32), (7.6, 12.8), (14.0, 5.6)];
@@ -248,7 +326,7 @@ fn mark(cv: &mut Canvas, x: f32, y: f32, done: f32, here: bool) {
         let k = (left / long[i]).clamp(0.0, 1.0);
         if k > 0.0 {
             let (a, b) = (way[i], way[i + 1]);
-            cv.line((x + a.0) * s, (y + a.1) * s, (x + a.0 + (b.0 - a.0) * k) * s, (y + a.1 + (b.1 - a.1) * k) * s, THICK * s, dark::WORDS);
+            cv.line((x + a.0) * s, (y + a.1) * s, (x + a.0 + (b.0 - a.0) * k) * s, (y + a.1 + (b.1 - a.1) * k) * s, THICK * s, violet::mix(BLACK, dark::WORDS, there));
         }
         left -= long[i];
     }
@@ -262,14 +340,14 @@ mod tests {
         let all: Vec<(String, Step)> = (0..steps).map(|i| (format!("Step {i}"), if i == 0 { Step::Done } else if i == 1 { Step::Now } else { Step::Next })).collect();
         let all: Vec<(&str, Step)> = all.iter().map(|(w, s)| (w.as_str(), *s)).collect();
         let mut isle = Isle::default();
-        isle.says(&Say::note("Birdsong", "Violet makes it").share(30, "Building").steps(&all), 44.0);
+        isle.says(&Say::note("Birdsong", "Violet makes it").share(30, "Building").steps(&all), (WORD.w, WORD.h), &Typography::load());
         isle
     }
     const WORD: Shape = Shape { x: HALF_W, w: 101.0, h: 44.0, r: 22.0, k: 28.0 };
 
-    /// One shape all the way: it begins as the word's own, only gets wider and lower, is at both sides of the glass before half of it, and nothing of it ever jumps. Up is down backwards.
+    /// One shape all the way: it begins as the word's own and gets wider and lower together, neither before the other, and nothing of it ever jumps. At the end it stands 8 from the glass. Up is down backwards.
     #[test]
-    fn it_is_one_shape_from_the_word_to_the_whole_edge() {
+    fn it_is_one_shape_from_the_word_to_beside_the_glass() {
         let mut isle = opened(4);
         assert_eq!(isle.shape(WORD), WORD);
         let way = isle.way();
@@ -280,8 +358,10 @@ mod tests {
             let (s, hill) = (isle.shape(WORD), isle.hill().0);
             // (the finger has it: its lowest point goes one to one)
             assert!((s.h + hill - 44.0 - i as f32).abs() < 0.01, "{i}: {} and {hill}", s.h);
-            assert!(s.w >= was.0.w && s.w - was.0.w < 2.6 && s.h >= was.0.h - 0.01 && hill >= was.1 && hill - was.1 < 0.6, "{i}: from {was:?} to {s:?} {hill}");
-            assert!(isle.at() < 0.46 || s.w - s.r >= HALF_W, "{i}: at {} it is {} wide", isle.at(), s.w);
+            assert!(s.w > was.0.w && s.w - was.0.w < 0.5 && s.h > was.0.h && hill >= was.1 && hill - was.1 < 0.3, "{i}: from {was:?} to {s:?} {hill}");
+            let (wide, low) = ((s.w - WORD.w) / (HALF - WORD.w), i as f32 / way);
+            assert!((wide - low).abs() < 0.04, "{i}: {wide} of its width at {low} of its depth");
+            assert!((isle.off(WORD)[0] - (s.x - s.w - 8.0)).abs() < 0.01, "what stands in it goes along with its edge");
             was = (s, hill);
             down.push(s);
         }
@@ -289,6 +369,29 @@ mod tests {
             isle.follows(0.0, i as f32);
             assert_eq!(isle.shape(WORD), down[i as usize - 1]);
         }
+        isle.goes(true, 0.0, true);
+        let s = isle.shape(WORD);
+        assert_eq!((s.x - s.w, s.x + s.w, isle.off(WORD)), (8.0, 352.0, [0.0, 0.0]));
+    }
+
+    /// A step has one line or two, and what is too long for those ends with an ellipsis; those under it stand so much lower, and her ring is as far under the last line whatever that is.
+    #[test]
+    fn a_long_step_has_two_lines() {
+        let f = Typography::load();
+        let long = "Choose one die or two, and keep that for the next time";
+        let longer = format!("{long}, whoever throws it and wherever it falls down");
+        let mut isle = Isle::default();
+        isle.says(&Say::note("Dice", "").share(30, "Building").steps(&[("One", Step::Done), (long, Step::Now), (&longer, Step::Next), ("Last", Step::Next)]), (WORD.w, WORD.h), &f);
+        assert_eq!(isle.steps.iter().map(|s| s.lines.len()).collect::<Vec<_>>(), [1, 2, 2, 1]);
+        assert_eq!(isle.steps[1].lines.join(" "), long);
+        assert!(isle.steps[2].lines[1].ends_with('…') && isle.steps.iter().flat_map(|s| &s.lines).all(|l| f.width(T14, l) <= ROOM), "{:?}", isle.steps[2].lines);
+        assert_eq!(isle.rows().map(|r| r.0).collect::<Vec<_>>(), [64.0, 100.0, 156.0, 212.0]);
+        assert_eq!((isle.full.value, isle.ring_top() - 232.0), (316.0, UNDER));
+        // (one word that never ends; and as much as there can be has room in its picture)
+        assert_eq!(lines_of(&f, &"a".repeat(200)).len(), 1);
+        let all: Vec<(&str, Step)> = vec![(longer.as_str(), Step::Next); MOST + 2];
+        isle.says(&Say::note("Dice", "").share(30, "Building").steps(&all), (WORD.w, WORD.h), &f);
+        assert!(isle.steps.len() == MOST && isle.full.value * SCALE <= ROWS as f32);
     }
 
     /// Let go it goes on by itself, at the hand's speed, and does not swing; caught on its way it is where it is. At the end it is the word again, and nothing of it moves.
@@ -318,10 +421,10 @@ mod tests {
         let mut isle = opened(2);
         isle.goes(true, 0.0, true);
         let full = isle.full.value;
-        isle.says(&Say::note("Birdsong", "").share(60, "Building").steps(&[("Step 0", Step::Done), ("Step 1", Step::Done), ("Step 2", Step::Now)]), 44.0);
-        assert!(isle.steps[0].2.value == 1.0 && isle.steps[1].2.value == 0.0 && isle.full.value == full && isle.moving());
+        isle.says(&Say::note("Birdsong", "").share(60, "Building").steps(&[("Step 0", Step::Done), ("Step 1", Step::Done), ("Step 2", Step::Now)]), (WORD.w, WORD.h), &Typography::load());
+        assert!(isle.steps[0].done.value == 1.0 && isle.steps[1].done.value == 0.0 && isle.full.value == full && isle.moving());
         (0..60).for_each(|_| isle.step(1.0 / 60.0));
-        assert!(isle.steps[1].2.value == 1.0 && isle.full.value == full + PITCH && !isle.moving());
-        assert_eq!([isle.hit(180.0, isle.full.value - 60.0), isle.hit(80.0, 90.0), isle.hit(80.0, isle.full.value + 20.0)], [Hit::Ring, Hit::Within, Hit::Beside]);
+        assert!(isle.steps[1].done.value == 1.0 && isle.full.value == full + LINE + APART && !isle.moving());
+        assert_eq!([isle.hit(180.0, isle.full.value - RING_UP), isle.hit(80.0, 90.0), isle.hit(80.0, isle.full.value - 4.0), isle.hit(3.0, 120.0)], [Hit::Ring, Hit::Within, Hit::Beside, Hit::Beside]);
     }
 }
