@@ -112,6 +112,27 @@ fn stream(host: &mut Host) {
     assert!(host.audio_active());
 }
 
+/// Beats ask what this side can do as soon as the link is up, and leave its
+/// audio channel half configured until they are told.
+#[test]
+fn a_question_before_encryption_is_answered_and_opens_nothing() {
+    let saved = format!("violet-bt 1\naudio {PEER} {} 0 42756473\n", "56".repeat(16));
+    let mut host = start(saved.as_bytes());
+    host.line_in(0, CONNECT, 100);
+    page(&mut host);
+    command(&mut host, 0x40b, &ADDR);
+    // Extended features, then a channel nobody may have yet.
+    acl(&mut host, 1, &[10, 1, 2, 0, 2, 0]);
+    let told = host.out.pop_front().expect("no answer");
+    assert_eq!(told[5..], [12, 0, 1, 0, 11, 1, 8, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    acl(&mut host, 1, &[2, 2, 4, 0, 0x17, 0, 0x50, 0]);
+    acl(&mut host, 1, &[&[10, 3, 2, 0, 2, 0][..], &[2, 4, 4, 0, 0x19, 0, 0x51, 0]].concat());
+    acl(&mut host, 0x40, &[1, 2, 3]);
+    assert!(host.out.is_empty() && !host.audio_active(), "only a question alone is answered");
+    encrypt(&mut host);
+    stream(&mut host);
+}
+
 #[test]
 fn classic_audio_needs_confirmation_and_encryption_then_an_acknowledged_start() {
     let mut host = start(&[]);

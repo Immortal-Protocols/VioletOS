@@ -102,6 +102,19 @@ fn options(mut data: &[u8], mut mtu: Option<u16>) -> Result<Option<u16>, (u8, Ve
     if unknown.is_empty() { Ok(mtu) } else { Err((3, unknown)) }
 }
 
+/// The answer to a peer that asks what this side supports before the link is
+/// encrypted, as Beats headphones do; they open nothing until they are told.
+/// It is the same for everybody. Only an Information Request that stands
+/// alone in its PDU is answered here, so no channel can come of it.
+pub fn early_answer(p: &[u8]) -> Option<Vec<u8>> {
+    if p.len() != 6 || p[0] != INFORMATION_REQUEST || p[1] == 0 || le16(p, 2) != 2 {
+        return None;
+    }
+    let mut s = Signalling::new(&[]);
+    s.receive(p);
+    s.out.pop()
+}
+
 impl Signalling {
     pub fn new(accepts: &[u16]) -> Signalling {
         Signalling { chans: Vec::new(), next: 0x40, ident: 0, accepts: accepts.to_vec(), out: Vec::new() }

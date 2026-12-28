@@ -2,7 +2,7 @@
 //! Display owns confirmation (including Just Works), and the existing
 //! service seals Classic link keys beside, never in place of, LE bonds.
 //! Core Vol 4 Part E §§7.1 and 7.7. All BD_ADDRs are in controller order.
-use super::super::classic::source::Source;
+use super::super::classic::{l2cap, source::Source};
 use super::*;
 use alloc::boxed::Box;
 
@@ -553,8 +553,16 @@ impl Host {
     }
     pub(super) fn audio_acl(&mut self, pb: u16, data: &[u8]) {
         let link = self.audio.link.as_mut().unwrap();
-        let Some(src) = link.source.as_mut() else { return };
         let Some(pdu) = reassemble(&mut link.rx, &mut link.need, pb, data) else { return };
+        let Some(src) = link.source.as_mut() else {
+            // Not encrypted yet: say what this side supports, and no more.
+            if let (Some(h), l2cap::SIGNALLING) = (link.handle, le16(&pdu, 2)) {
+                if let Some(answer) = l2cap::early_answer(&pdu[4..]) {
+                    self.fragment(h, l2cap::SIGNALLING, &answer, self.audio.acl_len.max(27), 0x2000);
+                }
+            }
+            return;
+        };
         let ready = src.ready;
         src.receive(le16(&pdu, 2), &pdu[4..]);
         let addr = link.addr;
