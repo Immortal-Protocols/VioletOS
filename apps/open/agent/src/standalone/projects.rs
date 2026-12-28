@@ -136,7 +136,7 @@ impl InstallPlan {
         Ok(())
     }
 }
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     crate::secure_name(name)
         && name.len() <= 12
         && !matches!(
@@ -251,14 +251,39 @@ pub fn install(plan: &InstallPlan) -> std::result::Result<(), String> {
     let pending = Path::new(ROOT).join("pending");
     save_at(&pending, p).map_err(str::to_owned)?;
     let raw = p.bundle().map_err(str::to_owned)?;
+    install_payload(&p.name, &p.title, &raw)?;
+    if fs::read(format!("/apps/{}/main.py", p.name))
+        .map_err(|_| "Couldn’t verify installed source.")?
+        != p.source.as_bytes()
+    {
+        return Err("Installed source verification failed.".into());
+    }
+    fs::rename(path(&pending, &p.name)?, path(Path::new(ROOT), &p.name)?)
+        .map_err(|_| "App installed; source is preserved in pending recovery.")?;
+    super::history::record(
+        &repo,
+        old.as_ref(),
+        p,
+        plan.head.as_deref(),
+        plan.restored.as_deref(),
+    )
+    .map_err(|_| "App installed; Git history could not be saved. Keep the source and retry.")?;
+    Ok(())
+}
+
+pub(super) fn install_payload(
+    name: &str,
+    title: &str,
+    raw: &[u8],
+) -> std::result::Result<(), String> {
     let id = secure::hex(&secure::random::<8>());
     let spec = bundle_install::Spec::checked(
-        &p.name,
-        &p.title,
+        name,
+        title,
         &id,
         raw.len() as u64,
         raw.len() as u64,
-        &secure::hex(&secure::sha256(&[&raw])),
+        &secure::hex(&secure::sha256(&[raw])),
     )?;
     let mut sys = |cmd: &str| violet::sys(cmd);
     let mut backend = crate::RuntimeBundle {
@@ -277,22 +302,6 @@ pub fn install(plan: &InstallPlan) -> std::result::Result<(), String> {
     transfer
         .finish(Instant::now(), &mut backend)
         .map_err(|(_, e)| e)?;
-    if fs::read(format!("/apps/{}/main.py", p.name))
-        .map_err(|_| "Couldn’t verify installed source.")?
-        != p.source.as_bytes()
-    {
-        return Err("Installed source verification failed.".into());
-    }
-    fs::rename(path(&pending, &p.name)?, path(Path::new(ROOT), &p.name)?)
-        .map_err(|_| "App installed; source is preserved in pending recovery.")?;
-    super::history::record(
-        &repo,
-        old.as_ref(),
-        p,
-        plan.head.as_deref(),
-        plan.restored.as_deref(),
-    )
-    .map_err(|_| "App installed; Git history could not be saved. Keep the source and retry.")?;
     Ok(())
 }
 

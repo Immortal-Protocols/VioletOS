@@ -21,6 +21,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "violet",
+ "violet-native-build",
  "webpki-roots 0.26.11",
 ]
 
@@ -781,6 +782,15 @@ dependencies = [
  "ring",
  "rustls",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "violet-native-build"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

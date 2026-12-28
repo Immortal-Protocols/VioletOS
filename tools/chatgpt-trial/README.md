@@ -55,3 +55,7 @@ cargo test --manifest-path apps/Cargo.toml -p agent standalone::auth::tests::pub
 ```
 
 The last check connects to public endpoints without an account. For a handset check, confirm the running build, start at Settings, approve browser network access, sign in, send a short question and a follow-up, clear the chat, cancel a proposed app launch, then sign out. Confirm failure paths with a missing browser and cancelled consent. Automated checks cannot establish successful consent or a real reply.
+
+### Direct native C proof
+
+Direct chat now exposes `native_c_api` and `prepare_c_app` for one new single-file C app. It invokes the separate `native-tools` worker, verifies the returned AArch64 ELF and hash, and requires Install approval. Both preparation and approval refuse an existing package. The phone packages and installs the verified output; source remains in its bundle and Agent-owned native registry. On SGL3, Color Squares compiled through signed-in chat, launched from Home and swapped colors on touch. Native editing/history, Rust chat tools, multi-file builds and OS builds remain out of scope. See `PARITY.md` for caveats.

@@ -2,6 +2,7 @@
 //! Nothing here changes the phone's existing Mac pairing or forwards a queued request.
 mod auth;
 mod history;
+mod native;
 mod projects;
 mod responses;
 use std::{
@@ -47,6 +48,7 @@ enum Busy {
 enum Action {
     Open(String, String),
     Install(projects::InstallPlan),
+    Native(native::Plan),
 }
 struct Page {
     account: Option<String>,
@@ -280,6 +282,7 @@ impl Page {
         if let Some(action) = &self.action {
             let label = match action {
                 Action::Open(_, title) => format!("Open {title}"),
+                Action::Native(p) => format!("Install {}", p.source.title),
                 Action::Install(p) => format!(
                     "{} {}",
                     if p.restored.is_some() {
@@ -412,6 +415,13 @@ impl Page {
                             }
                             .into(),
                         ));
+                    }
+                    Ok(responses::Reply::Native(p)) => {
+                        self.lines.push((
+                            false,
+                            format!("{} compiled on this phone. Tap Install.", p.source.title),
+                        ));
+                        self.action = Some(Action::Native(p));
                     }
                     Ok(responses::Reply::Project(p)) => self.offer(projects::prepare(p)),
                     Ok(responses::Reply::Restore(name, revision)) => {
@@ -602,6 +612,19 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool) {
                                 format!("Couldn’t open {name}.")
                             },
                         ));
+                    }
+                    Action::Native(p) => {
+                        page.busy = Busy::Install;
+                        page.notice = "Installing…";
+                        let updates = tx.clone();
+                        std::thread::spawn(move || {
+                            let result = native::install(&p);
+                            let _ = updates.send(Update::Installed(
+                                result,
+                                p.source.name,
+                                p.source.title,
+                            ));
+                        });
                     }
                     Action::Install(p) => {
                         page.busy = Busy::Install;

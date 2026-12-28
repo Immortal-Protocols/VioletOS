@@ -1,6 +1,6 @@
 //! Direct Responses stream. Conversation context is scoped to the current
 //! on-device chat. A suggested action never executes in the network thread.
-use super::{auth, projects, Result};
+use super::{auth, native, projects, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use violet::http;
@@ -9,6 +9,7 @@ pub enum Reply {
     Text(String),
     Open(String),
     Project(projects::Project),
+    Native(native::Plan),
     Restore(String, String),
     Read {
         output: Vec<Value>,
@@ -43,13 +44,15 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         .collect();
     let mut v = json!({"model":model,"store":false,"stream":true,"input":input,
         "instructions":"You are Violet, a concise text assistant on a Violet phone. You can suggest opening an app when explicitly asked. The phone asks the user first. Never claim a device action has succeeded. You cannot use a Mac, build apps or access personal files."});
-    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Rust/C compilation and voice transcription are unavailable in this trial.");
+    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Read native_c_api before creating a new single-file C app with prepare_c_app. It compiles on this phone and requires an Install tap. It cannot replace existing apps. Rust compilation and voice transcription are unavailable through chat in this trial.");
     let no_args =
         json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
     let named = json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false});
     v["tools"] = json!([
         {"type":"web_search"},
         {"type":"namespace","name":"violet","description":"VioletOS phone tools. Installation and opening require a tap on the phone.","tools":[
+            {"type":"function","name":"native_c_api","description":"Read the exact C screen/touch API and native worker limits.","strict":true,"parameters":no_args},
+            {"type":"function","name":"prepare_c_app","description":"Compile one complete C source on the phone and prepare an Install card for a NEW app. No arbitrary build flags or command paths are accepted.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"}},"required":["name","title","source"],"additionalProperties":false}},
             {"type":"function","name":"list_apps","description":"List installed app names and titles.","strict":true,"parameters":no_args},
             {"type":"function","name":"list_project_history","description":"List Git versions of a phone-owned installed project, newest first. Returns full revision IDs.","strict":true,"parameters":named},
             {"type":"function","name":"prepare_project_restore","description":"Prepare exact historical source, title and permissions for user approval. Saved app data is retained. Use a full revision returned by list_project_history.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"revision":{"type":"string"}},"required":["name","revision"],"additionalProperties":false}},
@@ -96,6 +99,16 @@ fn completed(response: &Value, partial: String) -> Result<Reply> {
                         continue;
                     }
                     "list_project_history" => projects::list_history(auth::field(&args, "name")?),
+                    "native_c_api" => json!({"source":include_str!("native-c-api.md")}),
+                    "prepare_c_app" if action.is_none() => {
+                        match native::prepare(native::Source::from_args(&args)?) {
+                            Ok(p) => {
+                                action = Some(Reply::Native(p));
+                                continue;
+                            }
+                            Err(error) => json!({"error":error}),
+                        }
+                    }
                     "list_projects" => projects::list(),
                     "list_apps" => {
                         json!({"apps":std::fs::read_to_string("/apps/.home").unwrap_or_default()})

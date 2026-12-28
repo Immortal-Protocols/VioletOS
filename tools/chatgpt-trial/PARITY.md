@@ -12,7 +12,7 @@ This developer branch starts from current main and restores the previous direct-
 | Install | Approved disk-backed bundle installation verified on SGL3 | Broader failure and recovery qualification |
 | Project history | Local Git objects store exact Python source and project metadata after verified install; listing and approved restore available | Broader projects, interruptions and recovery qualification |
 | Original protection | Only matching phone-owned installed source can be replaced | Store source import and private fork setup |
-| Native games | Existing apps run; isolated native C and Rust compilation probes passed | Integrate compilers, platform SDK, dependencies and build/install tools |
+| Native games | Signed-in phone chat generated, compiled, approved, installed and launched a new single-file C touch app on SGL3 | Native editing/history, Rust through chat, multi-file projects and dependencies |
 | Voice input | Prior Whisper Tiny/Base emulator probes exist | Microphone, model packaging and dictation integration |
 | Spoken replies | Existing phone audio output | Local TTS engine and model integration |
 | Device actions | Explicit Open card | Other shared phone tools and app APIs |
@@ -59,3 +59,11 @@ The direct response parser had ignored completed tool calls delivered through ou
 Local Git history uses the existing SHA-1 and compression libraries to write standard bare Git objects. Host tests verify desktop Git fsck/show interoperability, exact source and metadata recovery, parentage, stale/locked references and corruption handling. Restore preparation is separate from installation and requires a Restore tap. It validates the current project digest and history head before replacing the same package. Saved app data is excluded from history. Native build tools and Git network operations remain outside the direct chat tool set.
 
 On SGL3, a confirmed update recorded the existing counter baseline and edited version as real Git commits. Both survived a temporary reboot with sign-in preserved. Canceling Restore recorded no version. Approving Restore reinstated the original exact source and title while keeping count six. A second temporary reboot retained all three commits, with matching original/restored source hashes. Home reopened the same package at six, and its restored Add One button produced seven. All 262 Agent host tests passed, with two existing tests ignored. These results cover the disposable single-file Python counter.
+
+## Signed-in native C follow-up
+
+The native build worker now connects to direct phone chat through `native_c_api` and `prepare_c_app`. A separate capless Native Tools package owns the compiler and its private working files. No model-selected paths or build flags are accepted. The worker only compiles; Agent verifies its ELF/hash receipt and shows an Install card. Approval rechecks that the package is new, uses the existing disk bundle installer, and compares installed program bytes to the prepared ELF.
+
+On SGL3, ChatGPT created Color Squares (`qacnext`), the phone compiled and installed it, Home launched it, and touching swapped its blue/green squares. Orbit Counter still reopened at saved count seven. The first C sample installed but exited at launch; explicit framebuffer field indices were missing from the supplied SDK wording. The wording was corrected and a fresh sample succeeded. The exact first generated-code fault was not independently read back.
+
+Native support is create-only single-file C for this proof. Native source is preserved in its bundle and a separate Agent-owned registry, not yet in Python Git history. Rust, native editing/restore and arbitrary OS development remain outside this tool set. The Mac initially provisioned the separate compiler package, but did not compile or package the generated C app. Agent host tests: 263 passed, two existing ignored.
