@@ -1,5 +1,5 @@
-// Host test of strings.c's memmove against the C library's: every length to 40
-// at every alignment, overlapping both ways and not at all.
+// Host test of strings.c's memcpy, memmove and memset against the C library's:
+// every length to 40 at every alignment, the moves overlapping both ways too.
 #include <stdio.h>
 #include <string.h>
 #define memcpy own_memcpy
@@ -13,7 +13,9 @@
 #define strrchr own_strrchr
 #include "strings.c"
 #undef memcmp
+#undef memcpy
 #undef memmove
+#undef memset
 
 int main(void) {
   _Alignas(16) unsigned char want[128], got[128];
@@ -27,7 +29,19 @@ int main(void) {
           printf("memmove(%u, %u, %u) is wrong\n", to, from, n);
           return 1;
         }
+        if (to < from + n && from < to + n)
+          continue;
+        memset(want + to, (int)(from + 0x1a5), n);
+        if (own_memset(got + to, (int)(from + 0x1a5), n) != got + to || memcmp(want, got, sizeof(want))) {
+          printf("memset(%u, %u) is wrong\n", to, n);
+          return 1;
+        }
+        memcpy(want + to, want + from, n);
+        if (own_memcpy(got + to, got + from, n) != got + to || memcmp(want, got, sizeof(want))) {
+          printf("memcpy(%u, %u, %u) is wrong\n", to, from, n);
+          return 1;
+        }
       }
-  puts("memmove passed");
+  puts("memcpy, memmove and memset passed");
   return 0;
 }
