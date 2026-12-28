@@ -58,6 +58,23 @@ CACHED = {
 }
 
 
+def vulkan_game_fixtures():
+    """Load the reviewed GPU command buffers shipped with this board."""
+    for name, digest in (
+        ("neon", "ae4cd0b94a9bc3ec545ae049cc22dedef25e1de97b0b61c77b694afbd0c7fb12"),
+        ("prism", "8c46b0c0b2f3ccd67cffed690fb266cdc9943df9d6cc7bef7ef8b61dc3c14a66"),
+        ("moon", "04a02ac63958a421502cdc7b899eff11f82689988fdaf3e7eb8f25117c8dcb4b"),
+        ("sunset", "0483e32e8d874fcfb6f6a19910d028a469c50d6b360860c16739f3b2d2de4ae8"),
+    ):
+        source = HERE / "vulkan" / f"{name}.fixed"
+        if not source.is_file():
+            raise SystemExit(f"Missing Vulkan fixture {source}. Restore it from Git.")
+        fixture = source.read_bytes()
+        if hashlib.sha256(fixture).hexdigest() != digest:
+            raise SystemExit(f"Unexpected Vulkan fixture {source}. Restore it from Git.")
+        yield name, fixture
+
+
 def daily_inputs(args):
     """Fill the daily image's inputs from the shared cache; exit if any is missing."""
     cache = firmware_cache()
@@ -901,20 +918,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             gpu_inc += (f'.balign 16\n.global vk_{name},vk_{name}_end\n'
                         f'vk_{name}: .incbin "{fixtures}/{name}.fixed"\nvk_{name}_end:\n')
     if play:
-        for name, path, digest in [
-            ("neon", "vulkan-template/neon.fixed", "ae4cd0b94a9bc3ec545ae049cc22dedef25e1de97b0b61c77b694afbd0c7fb12"),
-            ("prism", "vulkan-multi/prism-bounce/game.fixed", "8c46b0c0b2f3ccd67cffed690fb266cdc9943df9d6cc7bef7ef8b61dc3c14a66"),
-            ("moon", "vulkan-multi/moon-lander-vk/game.fixed", "04a02ac63958a421502cdc7b899eff11f82689988fdaf3e7eb8f25117c8dcb4b"),
-            ("sunset", "vulkan-sunset/sunset-prism/game.fixed", "0483e32e8d874fcfb6f6a19910d028a469c50d6b360860c16739f3b2d2de4ae8"),
-        ]:
-            source = REPO / "build" / path
-            if not source.is_file():
-                source = firmware_cache().parent / path
-            if not source.is_file():
-                raise SystemExit(f"Missing Vulkan fixture {path} in the local or shared build directory.")
-            fixture = source.read_bytes()
-            if hashlib.sha256(fixture).hexdigest() != digest:
-                raise SystemExit(f"Unexpected Turnip game fixture {name}")
+        for name, fixture in vulkan_game_fixtures():
             # Embed checked bytes without reopening the recorder output during assembly.
             gpu_inc += f'.balign 16\n.global vk_{name},vk_{name}_end\nvk_{name}:\n'
             for off in range(0, len(fixture), 32):

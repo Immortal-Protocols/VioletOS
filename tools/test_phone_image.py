@@ -216,6 +216,20 @@ class FogonaBootV4Tests(unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod
 
+    def test_vulkan_games_use_reviewed_board_files_without_build_cache(self):
+        fb = self._load_fogona_build()
+        with tempfile.TemporaryDirectory() as d:
+            fb.REPO = Path(d)
+            games = dict(fb.vulkan_game_fixtures())
+            self.assertEqual(list(games), ["neon", "prism", "moon", "sunset"])
+            fb.HERE = Path(d)
+            with self.assertRaisesRegex(SystemExit, "Missing Vulkan fixture"):
+                list(fb.vulkan_game_fixtures())
+            (fb.HERE / "vulkan").mkdir()
+            (fb.HERE / "vulkan/neon.fixed").write_bytes(b"corrupt")
+            with self.assertRaisesRegex(SystemExit, "Unexpected Vulkan fixture"):
+                list(fb.vulkan_game_fixtures())
+
     def test_pack_boot_v4_with_ramdisk_and_empty_init_boot_stub(self):
         fb = self._load_fogona_build()
         kernel = b"K" * 5000
