@@ -14,6 +14,30 @@ use violet::faceplate::{
 };
 use violet::{Canvas, Color};
 
+#[cfg(test)]
+#[path = "../../../tests/live_appearance.rs"]
+mod live_appearance;
+
+#[test]
+fn live_appearance_settings_look() {
+    let _held = fp::look::hold_worn();
+    let st = crate::pages::Status::default();
+    let fonts = violet::Fonts::faceplate();
+    let typography = Typography::load();
+    let sizes = fp::look::OPTIONS.iter().find(|(key, _)| *key == "typeScale").unwrap().1;
+    let mut classic = crate::faceplate::Menu::new();
+    classic.open("look");
+    let mut studio = crate::faceplate::Menu::new();
+    studio.open("type");
+    live_appearance::verify("settings", |cv| {
+        // Each label must fit its own segment, including the largest size in Studio.
+        let cell = (W - 8.0) / sizes.len() as f32;
+        assert!(sizes.iter().all(|name| typography.width(fp::t().label, name) <= cell));
+        let menu = if on() { &mut studio } else { &mut classic };
+        menu.draw(cv, &st, &fonts);
+    });
+}
+
 /// The rows' column: 12 in from the screen's edges, 336 wide.
 pub const X: f32 = 12.0;
 pub const W: f32 = 336.0;

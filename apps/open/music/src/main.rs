@@ -748,11 +748,15 @@ fn main() {
         };
         while let Some(e) = first_ev.take().or_else(|| events.try_recv().ok()) {
             touched = true;
+            if e.config_changed() {
+                dirty |= violet::frame::refresh_appearance(&e);
+                continue;
+            }
             if e.focus_gained() {
                 focused = true;
                 volume = read_volume();
                 // a setting may have changed while another application was in front
-                violet::faceplate::refresh();
+                violet::frame::refresh_appearance(&e);
                 dirty = true;
                 continue;
             }

@@ -4857,6 +4857,10 @@ impl Runtime {
     }
 
     pub(super) fn sync_trusted_ui_setting(key: &str, value: &str) {
+        // Faceplate writes this last, after all parts of a look or preset are stored.
+        if key == "fp.rev" {
+            super::trusted_ui::appearance_committed();
+        }
         if key == "fp.edgeRows" {
             super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
         }
@@ -4905,7 +4909,6 @@ impl Runtime {
             }
             return String::from("ok\n");
         }
-        Self::sync_trusted_ui_setting(key, value);
         let prev_raw = self.settings_text();
         let mut text = String::new();
         for l in prev_raw.lines() {
@@ -4919,6 +4922,7 @@ impl Runtime {
         text.push_str(value);
         text.push('\n');
         if text.len() <= super::twin::MAX_PREFS_BYTES && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+            Self::sync_trusted_ui_setting(key, value);
             self.sync_twin_dirty();
             String::from("ok\n")
         } else {
@@ -5309,6 +5313,10 @@ impl Runtime {
                 let expected = super::appstore::parse_hex32(digest).ok_or("bad download digest")?;
                 if !self.can_install_name(name) {
                     return Err("invalid app details");
+                }
+                // Preserve the Store's create-only check at commit time.
+                if words.next() == Some("new") && self.store.entries.iter().any(|e| e.name == name) {
+                    return Err("remove existing version first");
                 }
                 let refresh = self.refresh_candidate(i, name);
                 self.store.push_bundle_finish_verified(self.fs.local_mut(), &mut super::data::AppWindow, name, total_len, expected, now)?;

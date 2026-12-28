@@ -86,6 +86,29 @@ import Foundation
         var bad = data; bad[44] ^= 1
         let badProof = AppBundleDelivery.VerifiedDeviceBuild(package: "dead-west", artifactSHA256: AppBundleDelivery.hash(bad), architecture: "aarch64", profile: "release")
         refusal { _ = try AppBundleDelivery.plan(bad, package: "dead-west", supportsStreaming: true, proof: badProof, piece: 14_336) }
+        // Ordinary Rust/C game outputs and Python use the same immutable bundle
+        // layout as Preview, retaining the executable and its VMF1 permissions.
+        var elf = Data(repeating: 0, count: 128)
+        elf.replaceSubrange(0..<6, with: [127, 69, 76, 70, 2, 1]); elf[18] = 183
+        let manifest = Data("caps: audio-out\n".utf8)
+        var enveloped = elf; enveloped.append(manifest)
+        enveloped.append(UInt8(manifest.count)); enveloped.append(0); enveloped.append(Data("VMF1".utf8))
+        for (name, program) in [("flowerpod", enveloped), ("game", elf), ("tally", Data("#!/bin/python3\nprint('hello')\n".utf8))] {
+            let packaged = try AppBundleDelivery.packageProgram(program, package: name, architecture: "aarch64")
+            let expected = try EmulatorVBDL1.packSingleApp(name: name, binaryData: program)
+            precondition(packaged.archive == expected)
+            precondition(packaged.proof.artifactSHA256 == AppBundleDelivery.hash(packaged.archive))
+            precondition(packaged.archive.range(of: Data(("bin/" + name).utf8)) != nil)
+            let (payload, permissions) = EmulatorVBDL1.stripVMF1Trailer(program)
+            precondition(packaged.archive.range(of: payload) != nil)
+            if let permissions { precondition(packaged.archive.range(of: Data(permissions.utf8)) != nil) }
+            _ = try AppBundleDelivery.plan(packaged.archive, package: name, supportsStreaming: true, proof: packaged.proof, piece: 14_336)
+        }
+        refusal { _ = try AppBundleDelivery.packageProgram(data, package: "archive", architecture: "aarch64") }
+        refusal { _ = try AppBundleDelivery.packageProgram(elf, package: "oldphone", architecture: "aarch32") }
+        var elf32 = elf; elf32[4] = 1; elf32[18] = 40
+        let oldPhone = try AppBundleDelivery.packageProgram(elf32, package: "oldphone", architecture: "aarch32")
+        _ = try AppBundleDelivery.plan(oldPhone.archive, package: "oldphone", supportsStreaming: true, proof: oldPhone.proof, piece: 14_336)
         print("AppBundleDeliveryHost: \(data.count) exact bytes, SHA256 \(digest), \(acknowledgements) bounded chunks; stale/duplicate/target/identity/provenance/capability/cancel guards passed")
     }
 }

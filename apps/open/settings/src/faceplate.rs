@@ -287,6 +287,10 @@ fn seg(key: &'static str, label: &'static str, caption: Option<&'static str>) ->
     Part::Seg { key, label, options: options(key), caption }
 }
 
+fn text_size() -> Part {
+    seg("typeScale", "Text size", Some("Small and Large use preset styles. Percentages adjust reading text while keeping large figures the same size."))
+}
+
 /// A row with a switch on a setting of the look: on while it stands at `on`.
 fn switch(label: &'static str, caption: Option<&'static str>, key: &'static str, on: &'static str, off: &'static str) -> (Row, Act) {
     let row = Row::new(label).trail(Trail::Switch(if fp::look().settings.is(key, on) { 1.0 } else { 0.0 }));
@@ -484,7 +488,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             vec![
                 pick("look", "Looks", names.into_iter(), &look_name(s)),
                 seg("corner", "Corners", None),
-                seg("typeScale", "Type", Some("Small: every style one step down, the name of a screen a little less. Large: very large beside very small.")),
+                text_size(),
                 seg("keys", "Large keys", Some("Centre: icon and word in the middle. Split: the word at the left, the icon at the right.")),
                 seg("density", "Keys and rows inside applications", Some("Compact: the large keys at the foot of a screen are a third lower. Home stays as it is.")),
                 rows(None, vec![(Row::new("Colours").value(preset_name(s)).trail(Trail::Chevron), Act::Open(Page::Colours))]),
@@ -746,6 +750,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         // (round 40, settings.js `studioType`) the faces of the design system: the phone carries
         // one, Inter, and its big figures are thin and round
         Page::Type => vec![
+            text_size(),
             rows(Some("Figures"), vec![(Row::new("Rounded").caption("The big numbers: thin and round.").small().trail(Trail::Check(true)), Act::None)]),
             rows(Some("Sans"), vec![(Row::new("Inter").caption(INTER).small().trail(Trail::Check(true)), Act::None)]),
             Part::Note("The phone carries one face. Others come with a system update."),
@@ -1386,6 +1391,8 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                     out.extend(label.map(|l| (l.to_string(), at)));
                     out.extend(rows.into_iter().map(|(r, _)| (r.label, at)));
                 }
+                // Studio already lists this control on its top-level Type page.
+                Part::Seg { key: "typeScale", .. } if studio && at == Page::Look => {}
                 Part::Seg { label, options, .. } => {
                     out.push((label.to_string(), at));
                     out.extend(options.iter().map(|o| (o.to_string(), at)));
@@ -2380,6 +2387,11 @@ impl Menu {
     fn seg_at(&self, key: &'static str, chosen: usize) -> f32 {
         let mut moving = self.moving.borrow_mut();
         let m = moving.entry(key).or_insert_with(|| Motion::at(chosen as f32));
+        // With reduced motion, show the selected size on the same frame as the new text.
+        if key == "typeScale" && fp::look().is("reduce", "on") {
+            m.set(chosen as f32);
+            return m.value;
+        }
         m.aim(chosen as f32);
         m.advance(violet::frame::time(), &spring::SNAP, 0.002);
         m.value
@@ -2805,7 +2817,8 @@ impl Menu {
             let inner = cy - at;
             let under_label = inner - parts::caption_style().line - LABEL_GAP;
             let studio = studio::on();
-            let seg_h = if studio { studio::SEG_H } else { size::CONTROL_MD };
+            // Studio lays its segment below a padded label, not a single caption line.
+            let (seg_y, seg_h) = if studio { (inner - studio::label_height(), studio::SEG_H) } else { (under_label, size::CONTROL_MD) };
             let segment = |count| if studio { studio::seg_at(x, layout::MARGIN, FULL, count) } else { parts::segment_at(x, layout::MARGIN, FULL, count) };
             return match part {
                 Part::Rows { label, rows, .. } if studio => {
@@ -2831,11 +2844,11 @@ impl Menu {
                     }
                     None
                 }
-                Part::Seg { key, options, .. } => (0.0..seg_h).contains(&under_label).then(|| {
+                Part::Seg { key, options, .. } => (0.0..seg_h).contains(&seg_y).then(|| {
                     let i = segment(options.len());
                     (n, i, Act::Set(key, options[i].to_string()))
                 }),
-                Part::Choice { id, options, .. } => (0.0..seg_h).contains(&under_label).then(|| {
+                Part::Choice { id, options, .. } => (0.0..seg_h).contains(&seg_y).then(|| {
                     let i = if studio { segment(options.len()) } else { choice_segment_at(f, x, layout::MARGIN, FULL, options) };
                     (n, i, Act::Choose(id, i))
                 }),
@@ -3603,6 +3616,36 @@ mod tests {
             assert_eq!(&keys_of(*at, &st), keys, "{at:?}");
         }
         assert_eq!(title(Page::Home), "Home screen");
+    }
+
+    #[test]
+    fn text_size_is_searchable_and_tappable_in_each_design() {
+        use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let _held = look::hold_worn();
+        let st = Status::default();
+        for (form, target) in [("faceplate", Page::Look), ("studio", Page::Type)] {
+            look::wear(look::settings_from(&[("form", form), ("reduce", "on")]));
+            let hits: Vec<_> = names(&st).into_iter().filter_map(|(name, page)| (name == "Text size").then_some(page)).collect();
+            assert_eq!(hits, [target]);
+            let mut menu = Menu::new();
+            menu.open(title(target));
+            let sizes = options("typeScale");
+            for value in ["90%", "100%", "125%", "90%"] {
+                let i = sizes.iter().position(|&v| v == value).unwrap();
+                let x = layout::MARGIN + FULL * (i as f32 + 0.5) / sizes.len() as f32;
+                let list = menu.parts(&st);
+                let n = list.iter().position(|part| matches!(part, Part::Seg { key: "typeScale", .. })).unwrap();
+                let top = menu.window(&st).0 + menu.place(&list).0[n];
+                let (label, height) = if studio::on() { (studio::label_height(), studio::SEG_H) } else { (parts::caption_style().line + LABEL_GAP, size::CONTROL_MD) };
+                let y = top + label + height - 2.0;
+                assert!(matches!(menu.hit(&st, x, top + label + 2.0), Some((_, _, Act::Set("typeScale", _)))));
+                touch_at(&mut menu, &st, TOUCH_DOWN, x, y);
+                touch_at(&mut menu, &st, TOUCH_UP, x, y);
+                assert_eq!(fp::look().settings.get("typeScale"), value);
+                assert_eq!(menu.seg_at("typeScale", i), i as f32);
+            }
+        }
+        look::wear(Settings::default());
     }
 
     /// design-parity-9: the accent key (withdrawn in round 29) and the island (round 31) are

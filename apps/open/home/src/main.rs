@@ -1601,7 +1601,7 @@ fn main() {
                 visit=visit.wrapping_add(1);
                 edit::invalidate_image_apps();
                 apps_epoch = apps_epoch.wrapping_add(1);
-                let look_changed = violet::faceplate::refresh();
+                let look_changed = violet::frame::refresh_appearance(&e);
                 pull::read_spring();
                 home.index=violet::faceplate::look().is("home","index");
                 on_keys = false;
@@ -1805,6 +1805,21 @@ fn main() {
             // an application closing has landed in its tile (the runtime's frame): the tile
             // gives way under it and comes back (land.rs)
             // (taken back: the app was caught again before it arrived)
+            Ok(e) if e.config_changed() => {
+                if violet::frame::refresh_appearance(&e) {
+                    home.index = violet::faceplate::look().is("home", "index");
+                    home.clear_tile_cache();
+                    pull::forget();
+                    drop_landing(&mut landing, &mut stage);
+                    drop_still(&mut flat, &mut stage);
+                    drop_still(&mut was_flat, &mut stage);
+                    art.prepare(&fonts, &s.apps);
+                    home.arrange_for(&s.apps, &s);
+                    home.scroll = bento::snap_within(home.scroll, home.max_scroll_for(&s));
+                    land::publish(&home, &s);
+                    owe_draw = true;
+                }
+            }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
                 edit::invalidate_image_apps();
                 apps_epoch = apps_epoch.wrapping_add(1);
@@ -1859,6 +1874,7 @@ fn main() {
                         drop_still(&mut was_flat, &mut stage);
                         owe_draw = true;
                     } else if !home.searching
+                        && pull.is_none()
                         && s.sheet.is_none()
                         && hold.is_none()
                         && renaming.is_none()
@@ -3233,6 +3249,17 @@ fn main() {
         let had_deadline = frame_due_at.is_some();
         let frame_due = focused && frame_due_at.is_none_or(|d| timed_out || Instant::now() >= d);
         if focused {
+            // Catalog and layout changes also affect the open drawer. Refresh the same
+            // results that a tap or Return will use before taking the next input.
+            if home.searching && std::mem::take(&mut owe_draw) {
+                if let Some(p) = pull.as_mut() {
+                    p.redraw_results(&mut home, &s, &fonts, pull::area());
+                    pull_needs_draw = true;
+                } else {
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    showed_frame = true;
+                }
+            }
             if let Some(p) = pull.as_mut() {
                 // Keep motion_ms current while pulling so post-dismiss doesn't trigger a
                 // simultaneous burst of stale film frames across all tiles.
@@ -3268,13 +3295,7 @@ fn main() {
                         PULLING.store(false, std::sync::atomic::Ordering::Relaxed);
                         if owe_draw {
                             owe_draw = false;
-                            if home.searching {
-                                let all = c.bounds();
-                                home.draw(&mut c, &fonts, &s, all);
-                                show(&mut c, &mut screen, all, &home, &s);
-                            } else {
-                                draw(&mut c, &mut s, &home, &glance, &mut screen);
-                            }
+                            draw(&mut c, &mut s, &home, &glance, &mut screen);
                         }
                         // its last frame is already Home at rest (or search without caret):
                         // no redundant post-close full redraw; in search, add the caret alone
@@ -4069,7 +4090,10 @@ fn main() {
                 s.notice = update.notice;
                 s.can_lock = update.can_lock;
                 s.setup = update.setup;
-                if apps != s.apps { art.prepare(&fonts, &s.apps); }
+                if apps != s.apps {
+                    s.pressed = s.pressed.and_then(|i| still_the_tile(i, &apps, &s.apps));
+                    art.prepare(&fonts, &s.apps);
+                }
             }
             if apps != s.apps || moved {
                 home.arrange_for(&s.apps, &s);
@@ -4168,8 +4192,25 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/live_appearance.rs"]
+mod live_appearance;
+
+#[cfg(test)]
 mod preview {
     use super::ui;
+
+    #[test]
+    fn live_appearance_home_grid() {
+        let _look = violet::faceplate::look::hold_worn();
+        let fonts = violet::Fonts::faceplate();
+        let s = crate::pull::tests::state();
+        let mut home = super::bento::Home::new();
+        super::live_appearance::verify("home", |cv| {
+            home.clear_tile_cache();
+            home.arrange_for(&s.apps, &s);
+            home.draw(cv, &fonts, &s, cv.bounds());
+        });
+    }
 
     #[test]
     fn the_glass_is_on_home_once_scrolled_and_frost_alone_lays_the_tone() {

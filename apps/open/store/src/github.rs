@@ -10,6 +10,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 pub mod versions;
+mod single_app;
 
 pub const SEARCH_URL: &str =
     "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100";
@@ -626,7 +627,7 @@ impl Sha256 {
         }
     }
 
-    pub fn finish_hex(mut self) -> String {
+    fn finish(mut self) -> [u8; 32] {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -640,9 +641,18 @@ impl Sha256 {
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
         let block = self.buf;
         self.compress(&block);
+        let mut digest = [0; 32];
+        for (slot, word) in digest.chunks_exact_mut(4).zip(self.state) {
+            slot.copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    pub fn finish_hex(self) -> String {
+        use std::fmt::Write;
         let mut out = String::with_capacity(64);
-        for word in self.state {
-            out.push_str(&format!("{word:08x}"));
+        for byte in self.finish() {
+            write!(&mut out, "{byte:02x}").unwrap();
         }
         out
     }
@@ -1344,6 +1354,7 @@ fn stream_vbdl_with_ops<R: Read>(
     protected: Option<&str>,
     pkg_id: &str,
     title: &str,
+    replace: bool,
     write_chunk: &mut impl FnMut(&[u8]) -> Result<(), String>,
     sys_cmd: &mut impl FnMut(&str) -> String,
     receipt: &mut impl FnMut(ReceiptStage) -> Result<(), String>,
@@ -1434,7 +1445,10 @@ fn stream_vbdl_with_ops<R: Read>(
     }
     let mut reply = match protected {
         Some(details) => sys_cmd(&format!("install-app .protected-end {pkg_id} {offset} {sha256} {details}")),
-        None => sys_cmd(&format!("install-app .bundle-end {pkg_id} {offset} {sha256}")),
+        None => {
+            let guard = if replace { "" } else { " new" };
+            sys_cmd(&format!("install-app .bundle-end {pkg_id} {offset} {sha256}{guard}"))
+        }
     };
     if protected.is_some() && reply.trim() == "error credential migration pending" {
         for _ in 0..480 {
@@ -1583,18 +1597,7 @@ fn install_or_update_from_github(
                 Err(e) => return failed(format!("Network error: {e}")),
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
-            let result = stream_vbdl_with_ops(
-                &mut stream, content_len, Some(asset), protected.as_deref(), &pkg_id, &title,
-                &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
-                &mut |cmd| violet::sys(cmd),
-                &mut |stage| match stage {
-                    ReceiptStage::BeforeCommit => versions::begin_receipt(&pkg_id),
-                    ReceiptStage::RestorePrevious => versions::restore_previous_receipt(&pkg_id),
-                },
-                &progress,
-            );
-            let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
-            result
+            install_stream(&mut stream, content_len, Some(asset), protected.as_deref(), &pkg_id, &title, replace, &progress)
         }
         _ => {
             let payload = match asset {
@@ -1637,27 +1640,32 @@ fn install_or_update_from_github(
     }
 }
 
+// Native bundles and wrapped downloads use the same staging and commit path.
+fn install_stream(reader: &mut impl Read, size: Option<u64>, asset: Option<&ReleaseAsset>,
+                  protected: Option<&str>, pkg_id: &str, title: &str, replace: bool,
+                  progress: &impl Fn(InstallStage)) -> Result<(String, u64), String> {
+    let result = stream_vbdl_with_ops(
+        reader, size, asset, protected, pkg_id, title, replace,
+        &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
+        &mut |cmd| violet::sys(cmd),
+        &mut |stage| match stage {
+            ReceiptStage::BeforeCommit => versions::begin_receipt(pkg_id),
+            ReceiptStage::RestorePrevious => versions::restore_previous_receipt(pkg_id),
+        },
+        progress,
+    );
+    let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
+    result
+}
+
 fn install_payload(pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool) -> Result<(String, u64), String> {
     ensure_install_consent()?;
     if fresh_only { versions::persist_update_guard(pkg_id)?; }
     let digest = sha256_hex(payload);
-    let staged_path = format!("/tmp/get-{digest}");
-    if let Err(e) = fs::write(&staged_path, payload) {
-        let _ = fs::remove_file(&staged_path);
-        return Err(format!("Staging failed: {e}"));
-    }
-    if let Err(error) = versions::begin_receipt(pkg_id) {
-        let _ = fs::remove_file(&staged_path);
-        return Err(error);
-    }
-    let cmd = if replace {
-        format!("install-app .update {pkg_id} {digest} {title}")
-    } else {
-        format!("install-app {pkg_id} {digest} {title}")
-    };
-    let result = violet::sys(&cmd);
-    let _ = fs::remove_file(&staged_path);
-    if result.trim() == "ok" { Ok((digest, payload.len() as u64)) } else { Err(format_install_error(&result)) }
+    let (mut bundle, size) = single_app::stream(pkg_id, payload)?;
+    let result = install_stream(&mut bundle, Some(size), None, None, pkg_id, title, replace, &|_| {});
+    // The receipt identifies the original download, not its local container.
+    result.map(|_| (digest, payload.len() as u64))
 }
 
 pub fn install_from_github(
@@ -2149,7 +2157,7 @@ mod tests {
             Some(bundle.len() as u64),
             None, None,
             "ladybird",
-            "Browser",
+            "Browser", true,
             &mut |chunk| {
                 staged.extend_from_slice(chunk);
                 Ok(())
@@ -2181,7 +2189,7 @@ mod tests {
             None,
             None, None,
             "ladybird",
-            "Browser",
+            "Browser", true,
             &mut |_| Ok(()),
             &mut |cmd| {
                 abort_cmds.push(cmd.to_string());
@@ -2202,7 +2210,7 @@ mod tests {
             None,
             None, None,
             "ladybird",
-            "Browser",
+            "Browser", true,
             &mut |_| Ok(()),
             &mut |cmd| {
                 bad_cmds.push(cmd.to_string());
@@ -2222,7 +2230,7 @@ mod tests {
             let mut commands = Vec::new();
             let mut reader = std::io::Cursor::new(&bundle);
             let error = stream_vbdl_with_ops(
-                &mut reader, Some(bundle.len() as u64), None, protected, "example", "Example",
+                &mut reader, Some(bundle.len() as u64), None, protected, "example", "Example", true,
                 &mut |_| Ok(()),
                 &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
                 &mut |_| Err("pending marker could not be stored".into()),
@@ -2265,7 +2273,7 @@ mod tests {
             let mut installed = "1.0.0";
             let mut reader = std::io::Cursor::new(&bundle);
             let error = stream_vbdl_with_ops(
-                &mut reader, Some(bundle.len() as u64), None, Some(metadata), "example", "Example",
+                &mut reader, Some(bundle.len() as u64), None, Some(metadata), "example", "Example", true,
                 &mut |_| Ok(()),
                 &mut |command| {
                     commands.push(command.to_string());
@@ -2323,7 +2331,7 @@ mod tests {
         let commits = std::cell::Cell::new(0);
         let mut reader = std::io::Cursor::new(&bundle);
         let success = stream_vbdl_with_ops(
-            &mut reader, Some(bundle.len() as u64), Some(&asset), None, "example", "Example",
+            &mut reader, Some(bundle.len() as u64), Some(&asset), None, "example", "Example", true,
             &mut |chunk| { bytes.set(bytes.get() + chunk.len()); Ok(()) },
             &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         );
@@ -2335,7 +2343,7 @@ mod tests {
         let mut reader = std::io::Cursor::new(&bundle);
         let metadata = "1 2 3 1.2.3 0000000000000000000000000000000000000001 account,messages";
         let protected = stream_vbdl_with_ops(
-            &mut reader, Some(bundle.len() as u64), Some(&asset), Some(metadata), "example", "Example",
+            &mut reader, Some(bundle.len() as u64), Some(&asset), Some(metadata), "example", "Example", true,
             &mut |_| Ok(()), &mut |cmd| {
                 cmds.push(cmd.to_string());
                 if cmd.starts_with("install-app .protected-end") {
@@ -2355,7 +2363,7 @@ mod tests {
         let mut reader = std::io::Cursor::new(&bundle);
         cmds.clear();
         let failure = stream_vbdl_with_ops(
-            &mut reader, None, Some(&asset), None, "example", "Example",
+            &mut reader, None, Some(&asset), None, "example", "Example", true,
             &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         ).unwrap_err();
         assert_eq!(commits.get(), 2);

@@ -1170,6 +1170,8 @@ def add_swift_test(
         dependencies += ["West3DPhoneBuild", "AppBundleDelivery", "EmulatorCPIO", "AgentIsolation"]
     elif "PromotionService.swift" in owned:
         dependencies += ["AppBundleDelivery"]
+    if "AppBundleDelivery.swift" in owned or "GitHubApps.swift" in owned or "AppBundleDelivery" in dependencies:
+        dependencies += ["AppBundleDelivery", "EmulatorCPIO"]
     for dependency in dependencies:
         file = va / (dependency + ".swift")
         if file not in srcs: srcs = [*srcs, file]

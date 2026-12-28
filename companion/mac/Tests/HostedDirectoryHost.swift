@@ -107,7 +107,9 @@ final class CatalogHTTP: URLProtocol {
         try JSONEncoder().encode(curated).write(to:root.appendingPathComponent("catalog-selection.json"))
         let selected=AppDirectoryStore(cache:cache,hosted:{good},bundled:bundle)
         await selected.refresh(now:now)
-        precondition(selected.apps.isEmpty,"hosted results respect curated selection")
+        precondition(selected.apps == apps, "eligible apps survive an unrelated selection")
+        let reloaded = AppDirectoryStore(cache:cache,hosted:{throw URLError(.notConnectedToInternet)},bundled:nil)
+        precondition(reloaded.apps == apps, "unlisted releases survive offline restarts")
         try FileManager.default.removeItem(at: root.appendingPathComponent("catalog-selection.json"))
         let removed = AppDirectoryStore(cache:cache,hosted:{catalog([])},bundled:bundle)
         await removed.refresh(now:now)
@@ -117,6 +119,6 @@ final class CatalogHTTP: URLProtocol {
         let bundled = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("VioletAgent/catalog-snapshot.json")
         let production=try HostedDirectory.parse(Data(contentsOf:bundled),allowOld:true)
         precondition(!production.apps.isEmpty)
-        print("Hosted catalog validation, freshness, retry pacing, offline/relaunch, curated filtering and production snapshot passed")
+        print("Hosted catalog validation, freshness, retry pacing, offline/relaunch, curated presentation and production snapshot passed")
     }
 }

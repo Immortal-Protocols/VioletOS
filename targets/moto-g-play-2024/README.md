@@ -65,6 +65,12 @@ The two speaker files come from the factory `vendor_a` partition. `extract_speak
 
 ## Reproduce the image
 
+Use the shared board builder for every ordinary handset build, including linked checkouts. Old per-checkout shell recipes are for reference only.
+
+The default requires fingerprint unlock, Vulkan graphics and cellular IPA firmware. Under `build/moto-fogona` in this checkout or the primary checkout, supply `radio-assets/radio.raw` (or a prepared `fp-ta/fpctzapp.fpta` in the output directory), `ipa-firmware.tar`, `gpu-firmware/a630_sqe.fw` and `gpu-zap/a610_zap.{mdt,b02}`. The fingerprint extractor needs `dissect.extfs`. The four pinned Vulkan files live under `build/vulkan-template/neon.fixed`, `build/vulkan-multi/{prism-bounce,moon-lander-vk}/game.fixed` and `build/vulkan-sunset/sunset-prism/game.fixed`. The builder checks the local build directory before the primary checkout and verifies the file hashes.
+
+For a development test without these requirements, use `python3 targets/moto-g-play-2024/build.py --lightweight`. Releases reject this option.
+
 For the daily image, prepare the [factory firmware](#factory-zip-and-extracted-firmware) and run `python3 targets/moto-g-play-2024/build.py`. With no firmware arguments it builds the [daily Music and Wi-Fi image](#daily-music-playback-with-wi-fi), reading the Wi-Fi and audio DSP firmware and both speaker files from the shared cache, and stops with the extraction command for any that are missing. A Wi-Fi image cannot leave the audio DSP out: the microphone, speakers and headphones all run on it, and an image without it boots normally but sends Violet silence. The default timeout of zero keeps the system running.
 
 From the repository root, follow the AArch64 prerequisites and run

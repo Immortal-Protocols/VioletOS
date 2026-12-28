@@ -41,6 +41,8 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
         let artifactSHA256: String
         /// Distinct from the full build/transfer digest when VMF1 metadata is present.
         var twinProgramSHA256: String? = nil
+        /// Deterministic phone packaging of this same compiler output.
+        var phoneBundleSHA256: String? = nil
         let preservedPendingSource: Bool
         var sourceFolderIdentity: String?
         var deviceBuild: DeviceBuild? = nil
@@ -366,7 +368,10 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
             metadata: .init(artifactSHA256: artifactHash, toolchain: toolchain, dependencies: dependencies))
         let dirty = try updateCanonicalSource(project: project, buildID: buildID, files: snapshot.files.filter { $0.key != "Cargo.lock" })
         let receipt = Receipt(buildID: buildID, projectID: project.id, package: snapshot.package,
-            checkpoint: revision.commit, artifactSHA256: artifactHash, twinProgramSHA256: twinProgramHash, preservedPendingSource: dirty,
+            checkpoint: revision.commit, artifactSHA256: artifactHash, twinProgramSHA256: twinProgramHash,
+            phoneBundleSHA256: artifactBytes.starts(with: AppBundleDelivery.magic) ? artifactHash :
+                Self.hash(try EmulatorVBDL1.packSingleApp(name: snapshot.package, binaryData: artifactBytes)),
+            preservedPendingSource: dirty,
             sourceFolderIdentity: sourceFolderIdentity)
         let destination = receiptURL(buildID)
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
@@ -474,7 +479,7 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
             try requirePrivate(url)
             let receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: url))
             guard receipt.projectID == project.id, receipt.package == package, receipt.checkpoint == checkpoint,
-                  (receipt.twinProgramSHA256 ?? receipt.artifactSHA256) == digest, receiptURL(receipt.buildID).lastPathComponent == url.lastPathComponent else { continue }
+                  [(receipt.twinProgramSHA256 ?? receipt.artifactSHA256), receipt.phoneBundleSHA256].contains(digest), receiptURL(receipt.buildID).lastPathComponent == url.lastPathComponent else { continue }
             return project
         }
         throw Failure.staleBuild
@@ -528,23 +533,37 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
     }
 
     /// Called only by an actual installer success, not a build result or sent card.
-    func recordInstalled(buildID: UUID, device: String) throws {
+    func recordInstalled(buildID: UUID, device: String, artifact: Data? = nil) throws {
         Self.lock.lock(); defer { Self.lock.unlock() }
         let file = receiptURL(buildID)
         try requirePrivate(file)
-        let receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: file))
+        var receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: file))
         guard receipt.buildID == buildID else { throw Failure.unsafePath }
+        try bindPhoneBundle(&receipt, artifact: artifact, file: file)
         try makeCoordinator().recordInstalled(projectID: receipt.projectID, device: device, packageName: receipt.package,
             checkpoint: receipt.checkpoint, artifactSHA256: receipt.artifactSHA256)
     }
 
+    /// Enrich receipts created before automatic packaging when their exact old
+    /// compiler output is sent again. The original build digest stays intact.
+    private func bindPhoneBundle(_ receipt: inout Receipt, artifact: Data?, file: URL) throws {
+        guard let artifact else { return }
+        guard Self.hash(artifact) == receipt.artifactSHA256 else { throw Failure.staleBuild }
+        let digest = artifact.starts(with: AppBundleDelivery.magic) ? receipt.artifactSHA256 :
+            Self.hash(try EmulatorVBDL1.packSingleApp(name: receipt.package, binaryData: artifact))
+        if receipt.phoneBundleSHA256 != digest {
+            receipt.phoneBundleSHA256 = digest
+            try JSONEncoder().encode(receipt).write(to: file, options: .atomic)
+        }
+    }
+
     /// Only after an exact phone ACK. Keep the installed pointer truthful
     /// even when the phone workspace contains edits we must leave alone.
-    func recordPromotedInstall(buildID: UUID, digest: String, device: String) throws -> Bool {
+    func recordPromotedInstall(buildID: UUID, digest: String, device: String, artifact: Data? = nil) throws -> Bool {
         Self.lock.lock(); defer { Self.lock.unlock() }
         let file = receiptURL(buildID)
         try requirePrivate(file)
-        let receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: file))
+        var receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: file))
         let coordinator = try makeCoordinator()
         let project = try allocated(buildID, coordinator: coordinator)
         guard !device.isEmpty, !device.contains("/"), device != ".", device != "..",
@@ -552,6 +571,7 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
               receipt.artifactSHA256 == digest, receipt.checkpoint == project.currentCheckpoint else {
             throw Failure.staleBuild
         }
+        try bindPhoneBundle(&receipt, artifact: artifact, file: file)
         let previous = project.installedRevisions[device]
         try coordinator.recordInstalled(projectID: project.id, device: device, packageName: receipt.package,
             checkpoint: receipt.checkpoint, artifactSHA256: digest)
