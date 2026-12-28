@@ -222,15 +222,15 @@ The boot history now tells which loader got how far: the AArch64 loader records 
 
 ### Building an image that fits (December 22, 2026)
 
-Three limits bound the 64-bit image. Service sizes below are from December 27, 2026 (Rust 1.91.1):
+Three limits bound the 64-bit image. Service sizes below are from December 28, 2026 (Rust 1.91.1):
 
 | Limit | Default build | With `VIOLET_OPEN_OPT=z` |
 | --- | --- | --- |
-| Open Runtime in memory: 786,432 bytes | 778,240: fits | 638,976: fits |
-| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,634,612: over, single installs are refused | 1,496,684: fits |
+| Open Runtime in memory: 786,432 bytes | 753,664: fits | 622,592: fits |
+| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,625,416: over, single installs are refused | 1,492,480: fits |
 | Compressed apps image, before the storage marker: 16 MiB | over with every app | the same |
 
-`VIOLET_OPEN_OPT=z` serves the same load more slowly: about a quarter fewer round trips in QEMU (`tools/loop_bench.py`), not measured on the phone. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
+`VIOLET_OPEN_OPT=z` serves the same load with about 2% more instructions (QEMU counting them, `-icount`, under the load of `tools/loop_bench.py`: 277 round trips a second against 282). QEMU's ordinary timings make it look slower than that. Not measured on the phone. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
 
 ```sh
 VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_OPT=z VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto
