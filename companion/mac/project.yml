@@ -34,6 +34,11 @@ targets:
         script: |
           if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
           /usr/bin/python3 "$SRCROOT/scripts/sparkle_framework.py" stage "$SRCROOT/../../build/sparkle" --fetch
+      - name: Stage compiler tools for chat builds
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
+          /usr/bin/python3 "$SRCROOT/scripts/source_toolchain.py"
     postBuildScripts:
       - name: Bundle emulator supervisor
         basedOnDependencyAnalysis: false

@@ -10,7 +10,7 @@ xcodebuild -scheme VioletAgent -configuration Release -derivedDataPath ../../bui
 cp -R "../../build/mac-agent/Build/Products/Release/Violet Agent.app" ~/Applications/   # launch it from Finder
 ```
 
-An app built directly in Xcode uses this checkout for its local tools.
+An app built directly in Xcode uses this checkout for its local tools. Keep the checkout and its `build/toolchain/staged` directory after copying the app. On the first build, Xcode downloads a pinned Violet Agent disk image (764 MiB), checks its SHA-256 and the app signature, and extracts only the compiler toolchain. Later builds verify and reuse it. To supply your own tools or build without this download, run `/usr/bin/python3 scripts/bundle_toolchain.py stage` from `companion/mac` first. Release packaging stages its own tools separately.
 Install Python 3.12 on the Mac before installing Speech from the app.
 See [the release guide](UPDATER.md) to assemble a distributable app with its own interpreter.
 
