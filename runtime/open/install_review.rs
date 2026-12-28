@@ -15,6 +15,13 @@ pub enum Origin {
 }
 
 impl Origin {
+    pub(super) fn check_update(self, incoming: Self) -> Result<(), &'static str> {
+        if self != Self::Legacy && self != incoming {
+            return Err("different install origin, remove first");
+        }
+        Ok(())
+    }
+
     pub(super) fn from_release(r: &Release) -> Self {
         Self::Github {
             owner: r.provenance.publisher,
@@ -101,9 +108,7 @@ impl Store {
         let Some(old) = self.entries.iter().find(|old| old.name == e.name) else {
             return Ok(());
         };
-        if old.origin != Origin::Legacy && old.origin != e.origin {
-            return Err("different install origin, remove first");
-        }
+        old.origin.check_update(e.origin)?;
         // Protected upgrades already require the stronger trusted migration
         // question, with the same manifest delta. Packages have no app data.
         if e.protected.is_some() || e.package {
@@ -192,8 +197,7 @@ impl Store {
             &[],
             time,
             Some(expected),
-            Origin::Github { owner, repo },
-            Some(artifact),
+            super::BundleSource::Github { owner, repo, artifact },
         )
         .map(|_| ())
     }

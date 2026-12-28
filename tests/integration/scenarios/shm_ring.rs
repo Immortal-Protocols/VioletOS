@@ -65,6 +65,22 @@ fn ring_write_wrapped_wraps_and_truncates_oversized_writes() {
 }
 
 #[test]
+fn lost_begin_reply_allows_retry_without_displacing_a_live_upload() {
+    let began = 1_000_000_000;
+    let deadline = began + 15_000_000_000;
+    assert!(install_in_progress(began, 0, deadline - 1));
+    assert!(!install_in_progress(began, 0, deadline));
+
+    // The sender discarded a reply arriving at 15.2 s. A fresh BEGIN can
+    // replace the empty one, but cannot restart a 512-byte partial transfer.
+    let retry = deadline + 200_000_000;
+    assert!(!install_in_progress(began, 0, retry));
+    assert!(install_in_progress(retry, 0, retry + 1));
+    assert!(install_in_progress(began, 512, retry));
+    assert!(install_in_progress(began, 512, u64::MAX));
+}
+
+#[test]
 fn large_reply_holds_next_result_until_the_host_copies_it() {
     use crate::app_api::{Api, Caller};
 
