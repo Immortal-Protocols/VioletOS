@@ -15,6 +15,8 @@ mod hold;
 mod key;
 mod land;
 mod mac_offer;
+#[path = "../../notes/src/note_search.rs"]
+mod note_search;
 mod press;
 mod pull;
 mod remove;
@@ -462,6 +464,9 @@ fn unblur_if_touched(c: &mut Canvas, r: Rect) {
 /// rows never become the pull's picture.
 fn begin_pull(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fonts) -> pull::Pull {
     unblur(c);
+    if !home.searching {
+        home.notes = search::NoteIndex::load(&s.apps);
+    }
     pull::Pull::begin(home, s, fonts, c)
 }
 
@@ -654,8 +659,8 @@ fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>
     for key in keys {
         if home.keyboard.emoji_search_input(key) { continue; }
         if key == violet::keyboard::Key::Go {
-            if let Some(target) = home.first_result(&s.apps).and_then(|id| search::Target::resolve(&s.apps, id)) {
-                if target.open(None, violet::sys) == "ok" {
+            if let Some(target) = home.first_result(&s.apps).and_then(|id| search::Target::resolve(&s.apps, &home.notes, id)) {
+                if target.open(&s.apps, None, violet::sys) == "ok" {
                     home.layout.used(&target.name);
                     home.layout.opened(&target.name);
                 }
@@ -1598,6 +1603,8 @@ fn main() {
                 last_status = Instant::now() - Duration::from_secs(2);
                 home.searching = false;
                 home.query.clear();
+                home.notes = Default::default();
+                let _ = std::fs::remove_file(note_search::REQUEST);
                 visit=visit.wrapping_add(1);
                 edit::invalidate_image_apps();
                 apps_epoch = apps_epoch.wrapping_add(1);
@@ -1760,6 +1767,7 @@ fn main() {
                 focused = false;
                 violet::frame::end_movement();
                 home.keyboard.cancel_emoji_touch();
+                pending_open = None;
                 pull = None;
                 drag = None;
                 drag_was_scroll = None;
@@ -3176,7 +3184,7 @@ fn main() {
                         break 'up_arm;
                     }
                     if home.searching {
-                        let Some(target) = search::Target::resolve(&s.apps, i) else { break 'up_arm; };
+                        let Some(target) = search::Target::resolve(&s.apps, &home.notes, i) else { break 'up_arm; };
                         violet::haptic("press");
                         close_search(&mut pull, &mut c, &mut home, &s, &fonts);
                         pull_needs_draw = true;
@@ -3236,7 +3244,7 @@ fn main() {
         if pending_open.as_ref().is_some_and(|o| Instant::now() >= o.1) {
             let (target, _) = pending_open.take().unwrap();
             let origin = s.apps.iter().position(|a| a.name == target.name).and_then(|i| home.tile_rect(i));
-            let answer = target.open(origin, violet::sys);
+            let answer = target.open(&s.apps, origin, violet::sys);
             if answer != "ok" {
                 println!("home: open {} -> {}", target.name, answer);
                 let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
