@@ -1015,3 +1015,51 @@ fn signed_support_aliases_keep_browser_permissions_and_worker_identity() {
     assert!(store.entry_for_owner_with("violet-auth", &wrong).is_none(), "wrong sealed digest must not resolve");
     assert!(store.entry_for_owner_with("notes", &pins).is_none());
 }
+
+#[test]
+fn chunked_bundle_retry_returns_false_for_add_and_update() {
+    let mut medium = HostMedium::new(2048);
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("tmp", &[], 0o040777)]);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+
+    let raw = bundle::encode_with(
+        "bin/app",
+        "data: count\n",
+        &[("bin/app", 0o755, b"#!/bin/python3\nprint(1)\n".as_slice())],
+        true,
+    )
+    .expect("chunked bundle");
+    let digest: String = sha256(&raw).iter().map(|b| format!("{b:02x}")).collect();
+    let stage = format!("/tmp/get-{digest}");
+
+    *fs.writable(&stage, true, true, 1).unwrap() = raw.clone();
+    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 1), Ok(true));
+    let first_sector = store.twin_bundle("counter", &fs).unwrap().first_sector;
+    let first_gen = medium.sealed_gen;
+
+    *fs.writable(&stage, true, true, 2).unwrap() = raw.clone();
+    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 2), Ok(false));
+    assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 3), Ok(false));
+    assert_eq!(store.twin_bundle("counter", &fs).unwrap().first_sector, first_sector);
+    assert_eq!(medium.sealed_gen, first_gen);
+
+    let updated = bundle::encode_with(
+        "bin/app",
+        "data: count\n",
+        &[("bin/app", 0o755, b"#!/bin/python3\nprint(2)\n".as_slice())],
+        true,
+    )
+    .expect("updated chunked bundle");
+    let updated_digest: String = sha256(&updated).iter().map(|b| format!("{b:02x}")).collect();
+    let updated_stage = format!("/tmp/get-{updated_digest}");
+    *fs.writable(&updated_stage, true, true, 4).unwrap() = updated;
+    assert_eq!(
+        store.add_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, 4),
+        Err("remove existing version first")
+    );
+    assert_eq!(
+        store.update_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, 5),
+        Ok(true)
+    );
+}

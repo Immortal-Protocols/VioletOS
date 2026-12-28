@@ -1181,28 +1181,38 @@ impl Store {
     ) -> Result<bool, &'static str> {
         self.check_target(fs, name)?;
         let hash = parse_hex32(digest).ok_or("bad download digest")?;
-        if let Some(entry) = self.entries.iter().find(|e| e.name == name) {
-            if entry.package {
-                return Err("cannot replace package");
-            }
-            if entry.origin == Origin::Local && entry.bundle && entry.hash == hash {
-                return Ok(false);
-            }
-            if !allow_replace {
-                return Err("remove existing version first");
-            }
-        } else if fs.stat(&app_path(name)).is_some() {
-            return Err("name already in use");
-        }
+        let existing_bundle_hash = match self.entries.iter().find(|e| e.name == name) {
+            Some(entry) if entry.package => return Err("cannot replace package"),
+            Some(entry) if entry.origin == Origin::Local && entry.bundle && entry.hash == hash => return Ok(false),
+            Some(entry) if entry.origin == Origin::Local && entry.bundle => Some(entry.hash),
+            Some(_) if !allow_replace => return Err("remove existing version first"),
+            Some(_) => None,
+            None if fs.stat(&app_path(name)).is_some() => return Err("name already in use"),
+            None => None,
+        };
         let mut path = String::from("/tmp/get-");
         path.push_str(digest);
-        let data = fs.contents(&path).ok_or("download missing")?;
+        let Some(data) = fs.contents(&path) else {
+            return Err(if existing_bundle_hash.is_some() && !allow_replace {
+                "remove existing version first"
+            } else {
+                "download missing"
+            });
+        };
         let limit = if super::bundle::is_bundle(data) { super::bundle::MAX_BUNDLE as usize } else { MAX_PROGRAM };
         if data.is_empty() || data.len() > limit || is_package(data) {
             return Err("expected an app program or bundle");
         }
         if super::sha256(data) != hash {
             return Err("download changed");
+        }
+        if let Some(entry_hash) = existing_bundle_hash {
+            if entry_hash == sealed_hash(data, hash) {
+                return Ok(false);
+            }
+            if !allow_replace {
+                return Err("remove existing version first");
+            }
         }
         // Hand the staged allocation to the installer. A failed commit returns
         // the same bytes to staging so the caller can retry a storage failure.
