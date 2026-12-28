@@ -545,7 +545,14 @@ private struct TestPhonePanelAXView: View {
     }
 }
 
+/// Each element once: with the Mac's screen locked, macOS 27 names an application as its own child.
 private func collectAXIdentifiers(from element: AXUIElement) -> [String] {
+    var seen = Set<AXUIElement>()
+    return collectAXIdentifiers(from: element, seen: &seen)
+}
+
+private func collectAXIdentifiers(from element: AXUIElement, seen: inout Set<AXUIElement>) -> [String] {
+    guard seen.insert(element).inserted else { return [] }
     var ids: [String] = []
     var idRef: CFTypeRef?
     if AXUIElementCopyAttributeValue(element, kAXIdentifierAttribute as CFString, &idRef) == .success,
@@ -556,7 +563,7 @@ private func collectAXIdentifiers(from element: AXUIElement) -> [String] {
     if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &kidsRef) == .success,
        let kids = kidsRef as? [AXUIElement] {
         for child in kids {
-            ids.append(contentsOf: collectAXIdentifiers(from: child))
+            ids.append(contentsOf: collectAXIdentifiers(from: child, seen: &seen))
         }
     }
     return ids
@@ -1062,8 +1069,14 @@ struct PhoneTwinSyncHost {
                 window.close()
                 return found
             }
-            for requiredID in ["phone_panel", "promotion.send", "promotion.revert", "phone_twin.refresh", "phone_twin.reset_stock"] {
-                try expect(axIDs.contains(requiredID), "AX tree must expose '\(requiredID)' without shadowing (found: \(axIDs.sorted()))")
+            // (a locked Mac shows no window's elements to anybody: nothing to check there)
+            let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+            if locked && axIDs.isEmpty {
+                print("PhoneTwinSyncHost: the screen is locked, the AX tree was not checked")
+            } else {
+                for requiredID in ["phone_panel", "promotion.send", "promotion.revert", "phone_twin.refresh", "phone_twin.reset_stock"] {
+                    try expect(axIDs.contains(requiredID), "AX tree must expose '\(requiredID)' without shadowing (found: \(axIDs.sorted()))")
+                }
             }
 
             // 13. Latency & Dedup Benchmarks (2 MiB total across 5 opaque apps)

@@ -295,6 +295,9 @@ fn dispatch_open(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
                 Err(code) => Message::error(code),
             }
         }
+        // The two that compose Home's motion on the GPU. Not in an image whose Open Runtime draws applications that open and close
+        // by itself (image/packages/build.py `cpu_motion`).
+        #[cfg(not(cpu_motion))]
         proto::OP_STAGE_SURFACE => {
             let y0 = req.arg >> 16;
             let h = req.arg & 0xffff;
@@ -303,6 +306,7 @@ fn dispatch_open(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
                 Err(code) => Message::error(code),
             }
         }
+        #[cfg(not(cpu_motion))]
         proto::OP_MOTION_COMPOSIT => {
             let cmd = unsafe {
                 core::ptr::read_unaligned(window().as_ptr() as *const proto::MotionGpuCmd)

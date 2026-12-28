@@ -1,0 +1,23 @@
+/* ================ version 12: talking and writing */
+.zring { position: absolute; left: 0; top: 0; width: 340px; height: 340px; pointer-events: none; z-index: 3; }
+.zag .zdl { position: absolute; left: 12px; top: 48px; z-index: 5; } .zag .zdr { position: absolute; right: 12px; top: 48px; z-index: 5; } .zttl { position: absolute; left: 70px; right: 70px; top: 59px; text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ztalk { position: absolute; inset: 0; } .zheard { position: absolute; left: 28px; top: 364px; width: 304px; height: 280px; overflow: visible; } .ztalk .zwords.talk > span { color: #fff; }
+.ztk > * { position: absolute; } .zmic .strk { stroke-dasharray: 1; stroke-dashoffset: 1; transition: stroke-dashoffset 220ms cubic-bezier(.3, .6, .2, 1); } .zmic .cutl { stroke-dasharray: 1; stroke-dashoffset: 1; transition: stroke-dashoffset 220ms cubic-bezier(.3, .6, .2, 1); } .off .zmic .strk, .off .zmic .cutl { stroke-dashoffset: 0; }
+.ztb { position: absolute; left: 24px; top: 682px; width: 312px; height: 72px; padding: 8px; border-radius: 36px; background: var(--box); display: flex; align-items: center; justify-content: space-between; } .ztb .zline { width: 168px; height: 40px; }
+.ztouch { position: absolute; left: 98px; top: 200px; width: 164px; height: 164px; border-radius: 50%; z-index: 4; touch-action: none; outline: none; } .zsay { position: absolute; left: 24px; right: 24px; bottom: 34px; text-align: center; }
+/* the chat */
+.zchat { position: absolute; inset: 0; } .zpick { position: absolute; left: 12px; right: 12px; bottom: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.zchat .scroll { position: absolute; inset: 0; padding: 0; overflow: hidden auto; scrollbar-width: none; clip-path: inset(0 0 62px 0); } .zms { padding: 108px 12px 150px; display: grid; gap: 22px; }
+.zyou { position: relative; justify-self: end; max-width: 276px; padding: 12px 18px; font-size: 16px; line-height: 24px; letter-spacing: -.008em; z-index: 0; } .zyou::before { content: ''; position: absolute; inset: 0; z-index: -1; border-radius: 28px; corner-shape: var(--sq); background: var(--box); opacity: var(--o, 1); }
+.zhers { padding: 0 12px; display: grid; gap: 8px; } .zhers .r { display: block; width: 30px; height: 30px; margin-left: -5px; } .zhers .r.was { display: none; } .zhers .t { min-height: 24px; }
+/* the field */
+.zfd { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 8; } .zfb { position: relative; height: 100px; border-radius: 35.5px; corner-shape: var(--sq); background: var(--box); overflow: hidden; } .zft { position: absolute; left: 20px; right: 20px; bottom: 60px; height: 24px; overflow: visible; cursor: text; } .zfb .zft { top: 16px; bottom: auto; } .zft .h { position: absolute; inset: 0; } .zft em { position: absolute; left: 0; top: 0; font-style: normal; font-size: 16px; line-height: 24px; letter-spacing: -.008em; color: var(--hint); transition: opacity 140ms; }
+.zcar { position: absolute; left: -1px; top: 2px; width: 2.5px; height: 20px; border-radius: 2px; background: #fff; pointer-events: none; } .zcar.big { top: 3px; height: 28px; left: -2px; }
+.zfk { position: absolute; left: 0; right: 0; bottom: 0; height: 56px; } .zfk > * { position: absolute; bottom: 6px; } .zfk [data-plus] { left: 6px; } .zfk .pill { left: 52px; height: 36px; bottom: 10px; padding: 0 12px 0 14px; display: flex; gap: 6px; font-size: 14px; background: var(--key); } .zfk .pill svg { color: var(--second); } .zfk [data-dict] { right: 62px; overflow: visible; } .zfk [data-go] { right: 6px; } .zk.no { background-color: transparent; } .zk.pill.no { background-color: var(--key); } .rot { display: block; }
+.zmr { position: absolute; left: -16px; top: -16px; pointer-events: none; fill: none; stroke: #fff; }
+.zlarge { position: absolute; left: 28px; top: 124px; width: 304px; height: 520px; pointer-events: none; } .zfd.big .zft { display: none; }
+/* a list that comes out of its key */
+.zmenu { position: absolute; left: 0; top: 0; width: 264px; padding: 8px; background: var(--box); z-index: 22; } .zveil { position: absolute; inset: 0; background: #000; opacity: 0; z-index: 21; }
+/* 320 */
+.zw3 { position: absolute; left: 28px; right: 28px; } .zlbl { position: absolute; left: 28px; color: var(--hint); }
+.zq { position: absolute; left: 0; right: 0; top: 344px; text-align: center; color: #ececec; }

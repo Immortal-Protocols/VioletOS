@@ -347,6 +347,151 @@ fn uninstalling_an_app_removes_its_data_and_answers() {
     assert_eq!(w.app(fresh).sys("consent mic"), "pending", "asked again");
 }
 
+// ---- an app that is deleted and may come back (manifest.rs `note_removed`) ----
+
+/// A phone with an app that has kept something and was allowed the microphone.
+fn with_notes() -> World {
+    let mut w = World::boot(Image::new().app("other", ""));
+    w.install("notes", "caps: mic\n");
+    let notes = w.open_app("notes");
+    w.app(notes).write_file("/data/notes", b"mine").unwrap();
+    w.app(notes).write_file("/data/notes.cache", b"c").unwrap();
+    assert_eq!(w.app(notes).sys("consent mic"), "pending");
+    w.answer_prompt(true);
+    w.rt.end(notes, 0);
+    w.front(None);
+    w
+}
+fn kept(w: &World) -> bool {
+    let all = ["/data/notes", "/data/notes.cache"].map(|p| w.rt.fs.contents(p).is_some());
+    assert_eq!(all[0], all[1]);
+    all[0]
+}
+
+#[test]
+fn a_deleted_app_comes_back_with_its_data_once_and_within_two_minutes() {
+    let mut w = with_notes();
+    assert!(w.uninstall_for_now("notes", false));
+    assert!(kept(&w));
+    w.advance_secs(100);
+    assert!(w.take_back("notes", false));
+    assert!(!w.take_back("notes", false), "it is there already");
+    w.advance_secs(200);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).read_file("/data/notes"), Ok(b"mine".to_vec()));
+    assert_eq!(w.app(notes).sys("consent mic"), "pending", "what it may do is asked again");
+    w.rt.end(notes, 0);
+    // two minutes, and it is gone with all it kept
+    assert!(w.uninstall_for_now("notes", false));
+    w.advance_secs(119);
+    assert!(kept(&w));
+    w.advance_secs(3);
+    assert!(!kept(&w) && w.rt.fs.stat("/data/.removed").is_none());
+    assert!(!w.take_back("notes", false));
+}
+
+#[test]
+fn what_a_deleted_app_kept_is_nobody_elses() {
+    // another app is deleted: the first does not come back
+    let mut w = with_notes();
+    w.install("tide", "");
+    assert!(w.uninstall_for_now("notes", false));
+    assert!(w.uninstall_for_now("tide", false));
+    assert!(!kept(&w) && !w.take_back("notes", false));
+    // another app of its name is installed: it starts with nothing
+    let mut w = with_notes();
+    assert!(w.uninstall_for_now("notes", false));
+    w.install("notes", "caps: mic\n");
+    assert!(!kept(&w) && !w.take_back("notes", false));
+    assert!(w.rt.store.entries.iter().any(|e| e.name == "notes"));
+    // it cannot be noted (the disk): it goes for good at once
+    let mut w = with_notes();
+    crate::open::data::fail_next_sync();
+    assert!(!w.uninstall_for_now("notes", false));
+    assert!(!kept(&w) && w.rt.fs.stat("/data/.removed").is_none());
+}
+
+#[test]
+fn a_start_knows_whose_data_is_left_over() {
+    let after = |w: World| {
+        let mut w = w.reboot();
+        w.advance_secs(2);
+        assert!(w.rt.fs.stat("/data/.removed").is_none());
+        (w.rt.store.entries.iter().any(|e| e.name == "notes"), kept(&w), w.take_back("notes", false))
+    };
+    // deleted: a restart ends the time in which it could come back
+    let mut w = with_notes();
+    w.uninstall_for_now("notes", false);
+    assert_eq!(after(w), (false, false, false));
+    // the power went when it was noted and still installed: nothing happened to it
+    let mut w = with_notes();
+    w.uninstall_for_now("notes", true);
+    assert_eq!(after(w), (true, true, false));
+    // the power went when it was installed again and still noted
+    let mut w = with_notes();
+    w.uninstall_for_now("notes", false);
+    assert!(w.take_back("notes", true));
+    assert_eq!(after(w), (true, true, false));
+}
+
+#[test]
+fn what_an_app_keeps_is_counted_and_cleared_and_the_app_stays() {
+    let mut w = with_notes();
+    w.install("tide", "");
+    let tide = w.open_app("tide");
+    w.app(tide).write_file("/data/tide", b"another").unwrap();
+    w.rt.end(tide, 0);
+    let notes = w.open_app("notes");
+    w.app(notes).mkdir("/data/notes.d").unwrap();
+    w.app(notes).mkdir("/data/notes.d/deep").unwrap();
+    w.app(notes).write_file("/data/notes.d/deep/page", b"0123456789").unwrap();
+    w.rt.end(notes, 0);
+    w.front(None);
+    // ("mine", "c" and the page; not what the other one keeps)
+    assert_eq!((w.rt.keeps("notes"), w.rt.keeps("tide"), w.rt.keeps("nobody")), (Some(15), Some(7), Some(0)));
+    assert!(w.rt.clear_data("notes"));
+    assert_eq!((w.rt.keeps("notes"), w.rt.keeps("tide"), kept(&w), w.rt.fs.is_dir("/data/notes.d")), (Some(0), Some(7), false, false));
+    // it is there, begins anew, and may what it might before
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).read_file("/data/notes"), Err(ENOENT));
+    assert_eq!(w.app(notes).sys("consent mic"), "allow");
+    // so many files that everything would wait for them: nobody says how much that is
+    w.app(notes).mkdir("/data/notes.d").unwrap();
+    for n in 0..620 {
+        w.app(notes).write_file(&format!("/data/notes.d/{n}"), b"x").unwrap();
+    }
+    assert_eq!(w.rt.keeps("notes"), None);
+}
+
+// ---- what the phone was used for (diary.rs) ----
+
+#[test]
+fn the_diary_is_one_apps_to_read_and_never_one_with_the_network() {
+    let image = Image::new().app("myviolet", "caps: phone-data install-apps\n").app("leaky", "caps: phone-data net\n").app("plain", "").app("notes", "").app("settings", "caps: net system\n");
+    let mut w = World::boot(image);
+    crate::open::trusted_ui::with(|s| (s.wall, s.charge, s.paired) = (Some(1_798_200_000), Some(64), Some(false)));
+    w.install("made", "caps: phone-data\n");
+    let notes = w.open_app("notes");
+    w.advance_secs(61);
+    w.rt.end(notes, 0);
+    for name in ["leaky", "plain", "made", "settings"] {
+        let i = w.open_app(name);
+        assert_eq!(w.app(i).sys("diary"), "error not allowed (needs phone-data)", "{name}");
+        assert_eq!(w.app(i).read_file("/data/.diary"), Err(ENOENT));
+        w.rt.end(i, 0);
+    }
+    let mine = w.open_app("myviolet");
+    let said = w.app(mine).sys("diary");
+    assert!(said.starts_with("today 20812 "), "{said}");
+    assert!(said.contains(" notes:6") && said.contains("a made c c 1 ") && !said.contains("home"), "{said}");
+    // the screen goes off: it is on the disk, and there after a restart
+    crate::open::trusted_ui::with(|s| s.asleep = true);
+    w.advance_secs(2);
+    let mut w = w.reboot();
+    let mine = w.open_app("myviolet");
+    assert!(w.app(mine).sys("diary").contains(" notes:6"), "{}", w.app(mine).sys("diary"));
+}
+
 // ---- the Sentinel (system/sentinel): the process that decides ----
 
 use crate::open::policy::port::{set_fault, Fault};

@@ -182,6 +182,19 @@ impl Record {
         format!("{year:04}.{month:02}.{day:02}")
     }
 
+    /// Its day in words.
+    pub fn day_said(&self) -> String {
+        const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        match violet::time::now_utc().div_euclid(86_400) - self.day {
+            0 => "Today".into(),
+            1 => "Yesterday".into(),
+            _ => {
+                let (_, month, day) = violet::time::civil(self.day);
+                format!("{day} {}", MONTHS[(month as usize).clamp(1, 12) - 1])
+            }
+        }
+    }
+
     pub fn pgn(&self) -> String {
         let result = self.result.pgn();
         let mut text = format!(

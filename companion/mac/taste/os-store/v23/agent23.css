@@ -1,0 +1,28 @@
+/* version 23: her field (810 to 819) */
+.pg23 { position: absolute; inset: 0; background: #000; } .pg23 img { position: absolute; left: 0; top: 0; width: 360px; height: 800px; user-select: none; -webkit-user-drag: none; }
+.fd23 { position: absolute; left: 12px; width: 336px; height: 100px; border-radius: 28px; corner-shape: superellipse(1.4); background: #171717; color: #ececec; }
+.fd23 button { position: absolute; border: 0; padding: 0; margin: 0; background: none; color: inherit; font: 400 14px/20px var(--taste-sans); letter-spacing: -.006em; touch-action: manipulation; outline: none; -webkit-tap-highlight-color: transparent; }
+.fd23 button:focus-visible { box-shadow: 0 0 0 2px #8a8a8a; }
+.fd23 .wr23 { position: absolute; left: 20px; top: 16px; width: 296px; height: 24px; font: 400 16px/24px var(--taste-sans); letter-spacing: -.006em; white-space: pre; overflow: hidden; } .fd23 .wr23 em { position: absolute; left: 0; top: 0; font-style: normal; color: #737373; }
+.fd23 .wr23 span { position: relative; } .fd23 .wr23 i { display: inline-block; width: 2px; height: 21px; margin: 0 0 -5px 2px; border-radius: 1px; background: #9a9a9a; opacity: 0; }
+.fd23 .pl23 { left: 16px; top: 60px; width: 24px; height: 24px; display: grid; place-items: center; }
+.fd23 .k23 { top: 54px; height: 36px; border-radius: 18px; background: #232323; padding: 0 16px; white-space: nowrap; } .fd23 .who23 { padding: 0 12px 0 16px; display: flex; align-items: center; gap: 4px; }
+.fd23 .mi23 { left: 238px; top: 50px; width: 44px; height: 44px; border-radius: 50%; background: #232323; display: grid; place-items: center; } .fd23 .go23 { left: 286px; top: 50px; width: 44px; height: 44px; border-radius: 50%; background: #fff; transition: background .16s; } .fd23 .go23:active { background: #d9d9d9; }
+.ht23 { position: absolute; height: 56px; touch-action: none; cursor: default; z-index: 3; }
+
+/* 811: the list, with how hard in the row of the one that answers */
+.vl23 { position: absolute; inset: 0; z-index: 5; pointer-events: none; } .ls23 { position: absolute; z-index: 6; color: #ececec; } .who23 em { font-style: normal; color: #9a9a9a; margin-left: 2px; }
+.lb23 { position: absolute; left: 0; bottom: 0; height: 36px; padding: 0 12px 0 16px; display: flex; align-items: center; gap: 4px; font: 400 14px/20px var(--taste-sans); letter-spacing: -.006em; white-space: nowrap; } .lb23 em { font-style: normal; color: #9a9a9a; margin-left: 2px; }
+.rw23 { position: absolute; left: 0; top: 0; width: 100%; } .rw23 > button { position: absolute; left: 8px; top: 0; right: 8px; height: 56px; border: 0; margin: 0; padding: 8px 20px; background: none; color: inherit; text-align: left; border-radius: 20px; font: 400 14px/20px var(--taste-sans); letter-spacing: -.006em; outline: none; touch-action: manipulation; }
+.rw23 > button:active { background: #232323; } .rw23 > button:focus-visible { box-shadow: inset 0 0 0 2px #8a8a8a; } .rw23 span, .rw23 small { display: block; font-size: 14px; } .rw23 small { color: #9a9a9a; } .rw23 i { font-style: normal; }
+.rw23 > button > i { position: absolute; right: 18px; top: 18px; width: 20px; height: 20px; opacity: 0; } .rw23.on > button > i { opacity: 1; }
+.hs23 { position: absolute; left: 0; top: 54px; width: 100%; height: 52px; } .hi23 { position: absolute; left: 12px; right: 12px; top: 0; height: 52px; touch-action: none; }
+/* 812: a phone, and its key five times as large */
+.two23 { display: flex; gap: 24px; width: 792px; height: 824px; } .ph23 { position: relative; width: 384px; height: 824px; flex: none; } .bg23 { flex: 1; border-radius: 60px; corner-shape: superellipse(1.4); background: #171717; display: grid; place-items: center; }
+.lg23 { width: 220px; height: 220px; border: 0; border-radius: 50%; padding: 0; background: #fff; display: grid; place-items: center; outline: none; transition: background .16s; touch-action: manipulation; } .lg23:active { background: #d9d9d9; } .lg23:focus-visible { box-shadow: 0 0 0 3px #171717, 0 0 0 5px #8a8a8a; }
+.kb23 { position: absolute; border: 0; padding: 4px 2px; background: none; outline: none; z-index: 4; touch-action: none; } .kb23 i { display: block; width: 100%; height: 100%; border-radius: 9px; background: rgb(255 255 255 / 0); transition: background .12s; } .kb23.dn i { background: rgb(255 255 255 / .16); transition: none; }
+.pg23 { transition: clip-path 0s; } .pg23::after { content: ""; position: absolute; left: 0; right: 0; top: 296px; height: 60px; background: #000; opacity: 0; transition: opacity .16s; } .pg23.gone::after { opacity: 1; }
+.tk23 { position: absolute; inset: 0; pointer-events: none; font: 400 16px/24px var(--taste-sans); letter-spacing: -.008em; color: #ececec; } .tk23 > * { opacity: 0; filter: blur(4px); transition: opacity .22s, filter .28s; } .tk23.on .me23, .tk23.told .an23 { opacity: 1; filter: none; }
+.me23 { position: absolute; right: 12px; top: 112px; padding: 10px 16px; border-radius: 22px; background: #171717; } .an23 { position: absolute; left: 24px; top: 220px; width: 312px; text-wrap: pretty; }
+/* 813: two pages, one after the other */
+.co23 { opacity: 0; } .ky23 { position: absolute; border: 0; margin: 0; padding: 0; background: transparent; outline: none; z-index: 4; transition: background .16s; touch-action: none; } .ky23.dn { background: rgb(255 255 255 / .07); transition: none; } .ky23:focus-visible { box-shadow: 0 0 0 2px #8a8a8a; }

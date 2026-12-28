@@ -1410,7 +1410,7 @@ mod responsiveness_tests {
             let (mut agent, rx, mut mac, _, _, _) = crate::tests::connected_agent();
             let (backend, entered) = backend(false);
             let gate = backend.gate.clone();
-            agent.twin_worker = Some(TwinWorker::with_backend(backend, agent.phone_epoch.clone()));
+            agent.twin_worker = Some(TwinWorker::with_backend(backend, agent.session_epoch.clone()));
             let request = json!({"t":kind,"id":7,"path":"/apps/game"});
             let started = Instant::now();
             agent.on_json(request);
@@ -1448,7 +1448,7 @@ mod responsiveness_tests {
         let (mut agent, rx, mut mac, _, _, _) = crate::tests::connected_agent();
         let (backend, entered) = backend(false);
         let gate = backend.gate.clone();
-        agent.twin_worker = Some(TwinWorker::with_backend(backend, agent.phone_epoch.clone()));
+        agent.twin_worker = Some(TwinWorker::with_backend(backend, agent.session_epoch.clone()));
         agent.on_json(json!({"t":"twin_manifest", "id":77}));
         entered.recv_timeout(Duration::from_secs(1)).unwrap();
         agent.bundle_stage_path = std::env::temp_dir().join(format!("combined-bundle-{}.stage", std::process::id())).display().to_string();
@@ -1482,7 +1482,7 @@ mod responsiveness_tests {
         let (mut agent, rx, mut mac, _, _, _) = crate::tests::connected_agent();
         let (backend, entered) = backend(false);
         let gate = backend.gate.clone();
-        let epoch = agent.phone_epoch.clone();
+        let epoch = agent.session_epoch.clone();
         agent.twin_worker=Some(TwinWorker::with_backend(backend,epoch.clone()));
         let worker=agent.twin_worker.as_ref().unwrap();
         assert!(worker.submit(0,json!({"t":"twin_manifest","id":1})));

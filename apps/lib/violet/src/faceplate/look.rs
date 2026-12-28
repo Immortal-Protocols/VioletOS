@@ -8,6 +8,7 @@
 //! Applications check it on Display's change event and again on return to the front.
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
+use super::dark;
 use super::looks::{self, Style, Type, LOOKS, LOOK_BASE, PRESETS};
 use super::themes::{Roles, Theme, RAMP, THEMES};
 use super::tokens::{self, radius, size};
@@ -27,7 +28,7 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("tones", &["one", "lead"]),
     ("appearance", &["light", "dark"]),
     // (8 Dec) the design's marker sets: the rough pictures the owner chose (faceplate::marks)
-    ("iconTheme", &["dots", "pixel", "rough", "marker", "sketch", "scrawl"]),
+    ("iconTheme", &["dots", "pixel", "rough", "marker", "sketch", "scrawl", "loop", "crayon", "pebble", "thread"]),
     // (8 Dec) the design system: Faceplate as it was, or Studio (white, grey tiles, one black),
     // the owner's choice for the whole phone (faceplate docs/studio.md)
     ("form", &["faceplate", "studio"]),
@@ -64,9 +65,11 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // round 34: the black liquid the agent's screen is pulled out of, beside the power key or at
     // the top edge over the front camera (`interactions::droplet::top`)
     ("agentDrop", &["side", "top"]),
-    // round 26: Home's top edge is glass (a real blur, nothing laid over it, the default) or
-    // frost (the same glass with the ground's tone thinly over it); round 24's "blur" is glass
-    ("topEdge", &["glass", "frost"]),
+    // Home's top edge: free (25 December, the owner: "the top white edge is bad … I want free flow":
+    // what scrolls runs sharp to the glass's own edge; the default), or as round 26 had it, glass (a
+    // real blur, nothing laid over it) or frost (the same glass with the ground's tone thinly over
+    // it); round 24's "blur" is glass
+    ("topEdge", &["free", "glass", "frost"]),
     ("switchStyle", &["ink", "tight", "slim", "soft"]),
     ("recKeys", &["words", "icons"]),
     // round 25: the accent key flat, lit from its corner with a grain, or that grain never
@@ -89,12 +92,26 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // black capsule in the middle, a round key under the right thumb, or a bar the width of Home
     // (Home's key.rs)
     ("agentKey", &["off", "capsule", "thumb", "bar"]),
-    // Settings › Agent › Speak replies to Mac messages: off by default for new and existing
-    // installs so typed Mac messages (and their delayed build updates) stay text-only on the phone.
-    ("agentSpeakMac", &["off", "on"]),
+    // Settings, Agent: how the agent is opened. Off, a hold of the power key is a press like any other (runtime/open/power.rs),
+    // and a finger that comes in from the right edge is the app's (Display's `side_pull`).
+    ("agentHold", &["on", "off"]),
+    ("agentEdge", &["on", "off"]),
+    // (26 Dec) what comes with the phone in more than one form and is had in the OS Store (shop/worn.rs), the phone's own first: the
+    // control center from side to side or as a card, and Violet out of the side, at one's thumb or pulled up from below. (What grew while she made something, `grows`, was a third one until 27 December: a
+    // phone that still has it stored takes no notice of it)
+    ("control", &["hill", "slim"]),
+    ("violet", &["side", "thumb", "below"]),
+    // (27 Dec) her black at the right side: where she is called there, or as long as she listens (runtime/open/places.rs `Side`)
+    ("side", &["called", "stays"]),
+    // (27 Dec, late) the menu over what is taken of a text: black, or like smoke (select/draw.rs)
+    ("textmenu", &["black", "smoke"]),
+    // (28 Dec) the volume as its keys are pressed: beside them at the right side, or in a card at the camera (apps/open/topedge/src/beside.rs, card.rs)
+    ("volume", &["side", "card"]),
     // Settings › Agent › Installing › Install apps when ready: on unless turned off (an app or
     // a change to one installs once built and checked). System changes still require approval.
     ("agentAutoApps", &["on", "off"]),
+    // (28 Dec, later) the keyboard: the phone's own, or rounder with its keys closer to each other (keyboard.rs `OWN`, `ROUND`)
+    ("keyboard", &["own", "round"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in
@@ -291,6 +308,11 @@ impl Settings {
         ground.is_some() || boxes.is_some()
     }
 
+    /// A ground or boxes chosen step by step, whatever the theme says.
+    fn dressed_by_hand(&self) -> bool {
+        self.ground.is_some() || self.boxes.is_some()
+    }
+
     /// The looks the handset can wear: those of the reference whose typeface is installed.
     pub fn looks() -> impl Iterator<Item = &'static str> {
         LOOKS.iter().filter(|(_, parts)| parts.iter().all(|(k, v)| *k != "typeface" || *v == TYPEFACE)).map(|(name, _)| *name)
@@ -313,7 +335,7 @@ impl Settings {
         });
         // on the phone its two first: its light (Elfenbein) and its dark default (the Mac build
         // keeps the reference's list, which its scenes are compared with)
-        let phone: Vec<Preset> = if cfg!(target_os = "macos") { Vec::new() } else { vec![elfenbein(), night()] };
+        let phone: Vec<Preset> = if cfg!(not(target_env = "musl")) { Vec::new() } else { vec![elfenbein(), night()] };
         phone.into_iter().chain(fixed).chain(self.own.iter().cloned()).collect()
     }
 
@@ -451,6 +473,15 @@ fn opposite(theme: &Theme, dark: bool, grey: bool) -> Roles {
     Roles { chassis: ash.key_well, key: ash.level_soft, key_pressed: ash.level, ..ash }
 }
 
+/// Studio in the dark as `dress` puts it on, boxes on black, is the system's one scale (dark.rs): the ramp of the theme has its boxes a
+/// step lighter, and other inks on them.
+fn on_the_scale(ground: &mut Roles, boxes: &mut Roles) {
+    for roles in [&mut *ground, &mut *boxes] {
+        (roles.ink_1, roles.ink_2, roles.ink_3) = (dark::WORDS, dark::SECOND, dark::HINT);
+    }
+    (boxes.key, boxes.key_pressed, boxes.key_quiet) = (dark::BOX, dark::KEY, dark::KEY);
+}
+
 /// Scale reading text within the existing control line boxes. The large figures
 /// (clocks, counters and readouts) have their own fixed geometry.
 fn type_for(settings: &Settings) -> Type {
@@ -475,7 +506,10 @@ impl Look {
     pub fn of(settings: Settings) -> Self {
         let theme = &THEMES[settings.theme];
         let (chosen_ground, chosen_boxes) = settings.chosen();
-        let (ground, boxes, dark) = colours(theme, settings.dark_appearance(), settings.is("depth", "lifted"), chosen_ground, chosen_boxes);
+        let (mut ground, mut boxes, dark) = colours(theme, settings.dark_appearance(), settings.is("depth", "lifted"), chosen_ground, chosen_boxes);
+        if settings.studio() && dark && (chosen_ground, chosen_boxes) == (step("950"), step("850")) {
+            on_the_scale(&mut ground, &mut boxes);
+        }
         let round = settings.is("corner", "round");
         let compact = settings.is("density", "compact");
         Self {
@@ -521,11 +555,12 @@ impl Look {
 static CURRENT: AtomicPtr<Look> = AtomicPtr::new(std::ptr::null_mut());
 static REVISION: AtomicU32 = AtomicU32::new(0);
 
-fn install(rev: u32, look: Look) -> &'static Look {
-    // The public getters return static references. Share an immutable snapshot when
-    // switching back to an earlier look, regardless of how often its revision changes.
-    static SNAPSHOTS: std::sync::Mutex<Vec<&'static Look>> = std::sync::Mutex::new(Vec::new());
-    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+static SNAPSHOTS: std::sync::Mutex<Vec<&'static Look>> = std::sync::Mutex::new(Vec::new());
+
+/// Shown from now on, and the number it was read at. The public getters return static references: a look that was worn before is the same one again
+/// (a few hundred bytes each, however often the revision changes), so that a reference taken before a change stays good.
+fn worn_from_now(snapshots: &mut Vec<&'static Look>, rev: u32, look: Look) -> &'static Look {
+    crate::dusk::by_day(BY_DAY.load(Ordering::Relaxed).then(|| day_parts(&look)).flatten().as_ref());
     if current().is_some_and(|old| old.text.body != look.text.body || old.text.heading != look.text.heading) {
         crate::text::clear_sizes();
     }
@@ -540,6 +575,17 @@ fn install(rev: u32, look: Look) -> &'static Look {
     CURRENT.store(std::ptr::from_ref(fresh).cast_mut(), Ordering::Release);
     REVISION.store(rev, Ordering::Release);
     fresh
+}
+
+fn install(rev: u32, look: Look) -> &'static Look {
+    worn_from_now(&mut SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()), rev, look)
+}
+
+/// The same for the first one of all, which is read when somebody asks for it: reading takes a moment, and a look that another thread
+/// put on meanwhile is newer and stays.
+fn install_first(rev: u32, look: Look) -> &'static Look {
+    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    current().unwrap_or_else(|| worn_from_now(&mut snapshots, rev, look))
 }
 
 fn current() -> Option<&'static Look> {
@@ -560,7 +606,7 @@ fn revision() -> u32 {
 /// parts the owner wants alike everywhere follow Studio whatever an app has read.
 pub fn on_phone() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cfg!(not(target_os = "macos")) && crate::sys("device").starts_with("Moto"))
+    *ON.get_or_init(|| cfg!(target_env = "musl") && crate::sys("device").starts_with("Moto"))
 }
 
 fn read_prefixed_with(prefix: &str, sys_fn: &mut impl FnMut(&str) -> String) -> Option<std::collections::HashMap<String, String>> {
@@ -608,11 +654,25 @@ fn store_in(key: &str, value: &str, sys_fn: &mut impl FnMut(&str) -> String) {
 
 fn is_qemu_cached(cache: &mut Option<bool>, sys_fn: &mut impl FnMut(&str) -> String) -> bool {
     *cache.get_or_insert_with(|| {
-        cfg!(not(target_os = "macos")) && {
+        cfg!(target_env = "musl") && {
             let device = sys_fn("device");
             device.is_empty() || device.starts_with("QEMU")
         }
     })
+}
+
+/// Studio's own white and grey, now, or in the light if it is dark now. `keep`: what is stored for it.
+fn in_white(settings: &mut Settings, keep: &mut impl FnMut(&str, &str)) {
+    if !settings.studio() {
+        return;
+    }
+    if settings.dark_appearance() {
+        return keep("day", "studio_theme_theme");
+    }
+    for (key, value) in [("theme", "studio"), ("ground", "theme"), ("box", "theme")] {
+        settings.put(key, value);
+        keep(key, value);
+    }
 }
 
 fn studio_preview_is_fresh(schema: u32, has_choices: bool) -> bool {
@@ -672,7 +732,7 @@ fn read_with_profile(sys_fn: &mut impl FnMut(&str) -> String, emulator_studio: b
     // (9 Dec) QEMU takes the phone's defaults as they were before Studio (CI's tests tap that look); the phone
     // takes Studio's
     // (no runtime answers on a test machine: `sys` is empty there, as main's tests had it, the classic defaults)
-    if cfg!(not(target_os = "macos")) && schema_v < 15 {
+    if cfg!(target_env = "musl") && schema_v < 15 {
         let qemu = is_qemu_cached(&mut qemu_cached, sys_fn);
         let base = if qemu && !emulator_studio {
             CLASSIC_PHONE_BASE
@@ -691,7 +751,7 @@ fn read_with_profile(sys_fn: &mut impl FnMut(&str) -> String, emulator_studio: b
     // version 18 (8 December): every phone once takes Studio, the owner's design (PHONE_BASE)
     // (9 Dec) only on the phone itself: QEMU (the runtime says "QEMU" for `device`) keeps the look the CI's tests
     // are written for, as it was before Studio
-    if cfg!(not(target_os = "macos")) && schema_v < 18 && !is_qemu_cached(&mut qemu_cached, sys_fn) {
+    if cfg!(target_env = "musl") && schema_v < 18 && !is_qemu_cached(&mut qemu_cached, sys_fn) {
         for (key, value) in PHONE_BASE {
             settings.put(key, value);
             store_in(key, value, sys_fn);
@@ -702,7 +762,7 @@ fn read_with_profile(sys_fn: &mut impl FnMut(&str) -> String, emulator_studio: b
     // version 19 (9 December, evening): Studio's own colours back on a phone whose theme an unseen
     // list in Settings › Display had changed (Ivory under Studio's parts); a phone not in Studio keeps
     // what it has
-    if cfg!(not(target_os = "macos")) && schema_v < 19 && !is_qemu_cached(&mut qemu_cached, sys_fn) {
+    if cfg!(target_env = "musl") && schema_v < 19 && !is_qemu_cached(&mut qemu_cached, sys_fn) {
         if settings.get("form") == "studio" {
             for (key, value) in [("theme", "studio"), ("ground", "theme"), ("box", "theme")] {
                 settings.put(key, value);
@@ -710,6 +770,13 @@ fn read_with_profile(sys_fn: &mut impl FnMut(&str) -> String, emulator_studio: b
             }
         }
         store_in("v", "19", sys_fn);
+        schema_v = 19;
+    }
+    // version 21 (25 December, late): white pages with grey boxes, as in every drawing, on a phone that still wore Elfenbein from the
+    // beginning of the month ("why is the background on my Moto G not white? It should be white, and the boxes grey, like in the mockups")
+    if cfg!(target_env = "musl") && schema_v < 21 && !is_qemu_cached(&mut qemu_cached, sys_fn) {
+        in_white(&mut settings, &mut |key, value| store_in(key, value, sys_fn));
+        store_in("v", "21", sys_fn);
     }
     for slot in 1..=OWN_PRESETS {
         let value = stored_in(&bulk, &format!("preset{slot}"), sys_fn);
@@ -783,16 +850,21 @@ pub fn look() -> &'static Look {
         Some(look) => look,
         None => {
             crate::frame::start_mark("look begin");
-            let look = install(revision(), Look::of(read()));
+            let look = install_first(revision(), Look::of(worn()));
             crate::frame::start_mark("look");
             look
         }
     }
 }
 
+/// The number the settings had when the look in use was read (`fp.rev`); None before the first.
+pub fn number() -> Option<u32> {
+    current().map(|_| REVISION.load(Ordering::Acquire))
+}
+
 /// Check a config event or return to the front against this process's last revision.
 pub fn refresh() -> bool {
-    refresh_with(revision(), read)
+    refresh_with(revision(), worn)
 }
 
 fn refresh_with(rev: u32, read_settings: impl FnOnce() -> Settings) -> bool {
@@ -801,6 +873,96 @@ fn refresh_with(rev: u32, read_settings: impl FnOnce() -> Settings) -> bool {
     }
     install(rev, Look::of(read_settings()));
     true
+}
+
+static DARK_TOO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Said first thing in `main` by an application whose pages are drawn for the dark too.
+pub fn dark_too() {
+    DARK_TOO.store(true, Ordering::Relaxed);
+}
+
+static EXCHANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EXCHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Said first thing in `main` by an application that is drawn on white, in Violet's own greys and in nothing else of the look: in the
+/// dark it draws as it does in the light, and its canvases exchange each grey for the dark's (dusk.rs).
+pub fn dark_by_exchange() {
+    EXCHANGES.store(true, Ordering::Relaxed);
+}
+/// Whether they do so now: what `Canvas::in_the_dark` is told before a page is drawn.
+pub fn exchanged() -> bool {
+    EXCHANGED.load(Ordering::Relaxed)
+}
+/// The pages of this application are dark now, in tones of their own or by exchange.
+pub fn dark() -> bool {
+    look().settings.dark_appearance() || exchanged()
+}
+/// For a test or a picture of a page: as if the phone had dark pages on, or not.
+pub fn exchange(on: bool) {
+    EXCHANGED.store(on, Ordering::Relaxed);
+}
+
+static BY_DAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Said first thing in `main` by an application that is drawn on white, in Violet's own greys: in the light it wears them in the tones of the
+/// look that is chosen (its page the ground of that look, its boxes the boxes). Home does, and a page that stayed white beside an ivory
+/// Home looked like another phone's.
+pub fn by_day() {
+    BY_DAY.store(true, Ordering::Relaxed);
+}
+/// Which of Studio's greys is what of this look, the darkest first; None: they are the look's own, or it is dark.
+fn day_parts(look: &Look) -> Option<[(u8, Color); 11]> {
+    let s = &look.settings;
+    if !s.studio() || s.dark_appearance() || look.dark || s.text("theme") == "studio" && !s.dressed_by_hand() {
+        return None;
+    }
+    let (g, b) = (&look.ground, &look.boxes);
+    // words and keys stay black, as what runs out of the glass's top is
+    let black = 0xFF00_0000;
+    Some([
+        (0x00, black),
+        (0x26, crate::mix(black, b.ink_1, 0.9)),
+        (0x5C, b.ink_2),
+        (0x7A, b.ink_3),
+        (0xA6, b.ink_4),
+        (0xC8, b.recess),
+        (0xDF, g.chassis),
+        (0xE8, b.key_pressed),
+        (0xF0, b.key),
+        (0xF4, crate::mix(b.key, g.chassis, 0.3)),
+        (0xFF, g.chassis),
+    ])
+}
+
+/// One of Studio's greys in the tone of the look that is worn; any other colour, and all of them in Studio's own white and in the dark, as it is.
+pub fn of_day(c: Color) -> Color {
+    let grey = c & 255;
+    if c >> 8 & 255 != grey || c >> 16 & 255 != grey {
+        return c;
+    }
+    let Some(parts) = day_parts(look()) else { return c };
+    let at = parts.partition_point(|p| u32::from(p.0) < grey).max(1);
+    let ((a, x), (b, y)) = (parts[at - 1], parts[at]);
+    c & 0xFF00_0000 | (if grey == u32::from(b) { y } else { crate::canvas::mix_w(x, y, (grey - u32::from(a)) * 256 / u32::from(b - a)) }) & 0xFF_FFFF
+}
+
+/// The settings as they are stored, as this application wears them.
+fn worn() -> Settings {
+    let all = read();
+    exchange(EXCHANGES.load(Ordering::Relaxed) && all.studio() && all.dark_appearance());
+    as_drawn(all, DARK_TOO.load(Ordering::Relaxed))
+}
+
+/// The settings as an application wears them. In Studio most applications are drawn on white, in colours of their own: in the
+/// dark they had half of each, white words on light boxes (25 December: the Recorder, the Compass). They stay light, all of
+/// them, until they are drawn for it and say so (`dark_too`).
+fn as_drawn(mut settings: Settings, dark_too: bool) -> Settings {
+    if settings.studio() && settings.dark_appearance() && !dark_too {
+        settings.put("appearance", "light");
+        (settings.ground, settings.boxes) = (None, None);
+    }
+    settings
 }
 
 fn store(key: &str, value: &str) {
@@ -837,10 +999,67 @@ pub fn set(key: &str, value: &str) {
         }
     }
     commit(settings);
-    // light dresses the phone in Elfenbein, dark in its dark default
-    if key == "appearance" {
+    // light dresses the phone in Elfenbein, dark in its dark default; Studio is white with grey boxes, and has a dark of its own (`dress`)
+    if key == "appearance" && !look().settings.studio() {
         use_preset(&if value == "light" { elfenbein() } else { night() });
     }
+}
+
+/// Light pages or dark ones, as Settings and the control center put them on: in the dark Studio's black ground and its boxes, in the light
+/// what was worn before it got dark (`fp.day`: theme, ground, boxes). (On the owner's phone, which wears Elfenbein, one evening of dark
+/// pages had left it plain white.) All of it as one change, so that what is in front turns once.
+pub fn dress(to: &str) {
+    let mut settings = look().settings.clone();
+    if (to == "dark") == settings.dark_appearance() {
+        return;
+    }
+    if to == "dark" {
+        store("day", &day(&settings));
+    }
+    let [theme, ground, boxes] = dress_of(to, &stored("day"));
+    for (key, value) in [("appearance", to), ("theme", &theme), ("ground", &ground), ("box", &boxes)] {
+        if settings.text(key) != value && settings.put(key, value) {
+            store(key, value);
+        }
+    }
+    if settings.look != "own" {
+        settings.look = "own".into();
+        store("look", "own");
+    }
+    commit(settings);
+}
+/// What is worn in the light. (One word: the phone keeps the first word of a setting and no more.)
+fn day(settings: &Settings) -> String {
+    ["theme", "ground", "box"].map(|key| settings.text(key)).join("_")
+}
+/// The theme, the ground and the boxes that light or dark pages put on. `day` was worn before it got dark; what of it nobody knows is Studio's.
+fn dress_of(to: &str, day: &str) -> [String; 3] {
+    if to == "dark" {
+        return ["studio", "950", "850"].map(String::from);
+    }
+    let words: Vec<&str> = day.split('_').collect();
+    match words[..] {
+        [theme, ground, boxes] if THEMES.iter().any(|t| t.name == theme) => [theme, ground, boxes].map(String::from),
+        _ => ["studio", "theme", "theme"].map(String::from),
+    }
+}
+
+/// Put an icon set on, or the icons that were there before it (the OS Store does): it goes on top of the look that is worn, which stays
+/// the look it is.
+pub fn icons(theme: &str) {
+    put_on("iconTheme", theme);
+}
+/// The same for anything that comes with the phone in more than one form (shop/worn.rs).
+pub fn put_on(key: &str, value: &str) {
+    let mut settings = look().settings.clone();
+    if settings.text(key) != value && settings.put(key, value) {
+        store(key, value);
+        commit(settings);
+    }
+}
+/// Nothing of the look is another, but whoever wears it is to look again: Home, and the application in front, hear of it as of a change.
+pub fn again() {
+    commit(look().settings.clone());
 }
 
 /// Dress the system in a preset: its ground and box, and its theme if it keeps one.
@@ -906,6 +1125,17 @@ pub fn settings_from(pairs: &[(&str, &str)]) -> Settings {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_application_drawn_on_white_stays_light_in_the_dark() {
+        let dark = settings_from(&[("form", "studio"), ("theme", "studio"), ("appearance", "dark"), ("ground", "950"), ("box", "900")]);
+        assert!(Look::of(as_drawn(dark.clone(), true)).dark);
+        let light = Look::of(as_drawn(dark, false));
+        let white = Look::of(settings_from(&[("form", "studio"), ("theme", "studio"), ("appearance", "light")]));
+        assert!(!light.dark && light.ground.chassis == white.ground.chassis && light.boxes.key == white.boxes.key && light.boxes.ink_1 == white.boxes.ink_1);
+        // (the looks before Studio have a dark of their own in every application)
+        assert!(Look::of(as_drawn(settings_from(&[("appearance", "dark")]), false)).dark);
+    }
 
     #[test]
     fn the_edge_is_the_agents_form_and_motes_are_gone() {
@@ -1078,9 +1308,9 @@ mod round26_tests {
     }
 
     #[test]
-    fn the_top_edge_is_glass_or_frost_and_round_24s_blur_reads_as_glass() {
+    fn the_top_edge_is_free_glass_or_frost_and_round_24s_blur_reads_as_glass() {
         let mut s = Settings::default();
-        assert_eq!(s.get("topEdge"), "glass");
+        assert_eq!(s.get("topEdge"), "free");
         assert!(s.put("topEdge", "frost") && s.is("topEdge", "frost"));
         assert!(s.put("topEdge", "blur") && s.is("topEdge", "glass"));
         assert!(!s.put("topEdge", "fog") && s.is("topEdge", "glass"));
@@ -1167,6 +1397,79 @@ mod round26_tests {
 #[cfg(test)]
 mod elfenbein_tests {
     use super::*;
+
+    #[test]
+    fn light_and_dark_pages_are_worn_whole() {
+        let _one = hold_worn();
+        let was = look().settings.clone();
+        wear(settings_from(PHONE_BASE));
+        dress("dark");
+        let s = &look().settings;
+        assert_eq!((s.dark_appearance(), s.text("theme").as_str(), s.text("ground").as_str(), s.text("box").as_str(), s.look.as_str()), (true, "studio", "950", "850", "own"));
+        let l = look();
+        assert_eq!([l.ground.chassis, l.boxes.key, l.boxes.key_pressed, l.boxes.ink_1, l.ground.ink_2], [dark::BLACK, dark::BOX, dark::KEY, dark::WORDS, dark::SECOND], "the one scale of dark");
+        dress("light");
+        let s = &look().settings;
+        assert_eq!((s.dark_appearance(), s.text("theme").as_str(), s.text("ground").as_str(), s.text("box").as_str()), (false, "studio", "theme", "theme"));
+        wear(was);
+    }
+
+    /// What is drawn on white, in Violet's own greys, stands beside an ivory Home in ivory: its page is Home's ground, its boxes are Home's.
+    #[test]
+    fn studios_greys_are_worn_in_the_tones_of_the_look() {
+        let look_now = || look().settings.clone();
+        let look = |theme: &str, ground: &str, boxes: &str, appearance: &str| {
+            let mut s = settings_from(PHONE_BASE);
+            for (key, value) in [("theme", theme), ("ground", ground), ("box", boxes), ("appearance", appearance)] {
+                assert!(s.put(key, value));
+            }
+            Look::of(s)
+        };
+        let ivory = look("ivory", "100", "0", "light");
+        let parts = day_parts(&ivory).expect("ivory is worn");
+        let of = |grey: u8| parts.iter().find(|p| p.0 == grey).unwrap().1 & 0xFF_FFFF;
+        assert_eq!([of(0xFF), of(0xF0), of(0xE8), of(0xDF), of(0x5C), of(0)], [0xE0DFD8, 0xF3F2ED, 0xEBEAE4, 0xE0DFD8, 0x5F5F59, 0]);
+        assert!(parts.windows(2).all(|w| w[0].0 < w[1].0) && parts[0].0 == 0 && parts[10].0 == 0xFF, "from the darkest to the page");
+        // asked for one by one they are the same
+        let _one = hold_worn();
+        let was = look_now();
+        wear(ivory.settings.clone());
+        assert_eq!([0xFFFF_FFFF, 0xFFF0_F0F0, 0xFF5C_5C5C, 0x8F00_0000, 0xFFA0_D4E7].map(of_day), [0xFFE0_DFD8, 0xFFF3_F2ED, 0xFF5F_5F59, 0x8F00_0000, 0xFFA0_D4E7]);
+        wear(settings_from(PHONE_BASE));
+        assert_eq!([0xFFFF_FFFF, 0xFFF0_F0F0].map(of_day), [0xFFFF_FFFF, 0xFFF0_F0F0]);
+        wear(was);
+        // Studio's own white needs nothing, and in the dark the dark has its own scale
+        assert!(day_parts(&look("studio", "theme", "theme", "light")).is_none());
+        assert!(day_parts(&look("studio", "950", "850", "dark")).is_none());
+        assert!(day_parts(&look("ivory", "100", "0", "dark")).is_none());
+        // on any ground a name can be read, and a box can be told from the page
+        for theme in ["sand", "grey", "navy", "print", "internet", "plan"] {
+            let l = look(theme, "theme", "theme", "light");
+            if let Some(parts) = day_parts(&l) {
+                let light = |grey: u8| parts.iter().find(|p| p.0 == grey).map(|p| (p.1 >> 8 & 255) as i32).unwrap();
+                assert!(light(0xF0) - light(0) > 90 && light(0xF0) != light(0xFF), "{theme}");
+            }
+        }
+    }
+
+    /// One evening of dark pages left the owner's phone, which wears Elfenbein, plain white.
+    #[test]
+    fn after_the_dark_the_light_is_the_one_that_was_worn_before() {
+        let mut worn = settings_from(PHONE_BASE);
+        assert_eq!(day(&worn), "studio_theme_theme");
+        for (key, value) in [("theme", "ivory"), ("ground", "100"), ("box", "0")] {
+            assert!(worn.put(key, value));
+        }
+        assert_eq!(day(&worn), "ivory_100_0", "Elfenbein");
+        // (kept as three words only the first came back, and the phone was white again)
+        assert!(THEMES.iter().all(|t| !t.name.contains(['_', ' '])) && RAMP.iter().all(|s| !s.contains(['_', ' '])), "one word, and it comes apart where it was put together");
+        assert_eq!(dress_of("dark", &day(&worn)), ["studio", "950", "850"]);
+        assert_eq!(dress_of("light", &day(&worn)), ["ivory", "100", "0"]);
+        // nobody ever turned it dark here, or a later Violet did and calls it otherwise
+        for unknown in ["", "ivory", "nobody_100_0", "ivory_100_0_more"] {
+            assert_eq!(dress_of("light", unknown), ["studio", "theme", "theme"], "{unknown:?}");
+        }
+    }
 
     #[test]
     fn elfenbein_is_the_owners_picture() {

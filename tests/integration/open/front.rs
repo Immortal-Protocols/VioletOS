@@ -884,20 +884,106 @@ impl Runtime {
         match verb {
             "home" => {
                 if self.foreground == Some(i) {
-                    self.set_foreground(self.home.filter(|&h| h != i));
+                    // (device.rs: it wants something of Home, which has to be in front for it)
+                    let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
+                    if self.fs.stat("/tmp/.faceplate-open").is_some() {
+                        self.places.over(pid);
+                    }
+                    // moving.rs `hand_to_home`, `moved`: back onto the page it came out of, or home
+                    let page = if let super::places::Way::Page { of, .. } = self.way_of(i) { self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.pid == of)) } else { None };
+                    if page.is_some() {
+                        self.places.over(pid);
+                    }
+                    self.set_foreground(page.or(self.home.filter(|&h| h != i)));
                 }
                 String::from("ok\n")
             }
-            "open" | "launch" => match words.next() {
-                Some(path) => match self.launch(path, Some(i)) {
+            // device.rs `picture_of`: the same tests; what the application looks like is one colour here.
+            "picture" => {
+                let (Some(name), None) = (words.next(), words.next()) else { return String::from("error usage: picture NAME\n") };
+                let path = alloc::format!("/apps/{name}");
+                let runs = (0..super::MAX_APPS).find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == path));
+                // (`put_here`; no system brings an application of the image anew here)
+                let put_here = |n: usize| self.apps[n].as_ref().is_some_and(|a| self.fs.from_layer(&a.path));
+                if self.path_allowed(i, "/tmp/.app-picture", false).is_err() || runs.is_some_and(|n| !put_here(n)) {
+                    return String::from("error not allowed\n");
+                }
+                let _ = self.fs.unlink("/tmp/.app-picture", false);
+                match runs.map(|n| self.apps[n].as_ref().unwrap().frame_color) {
+                    None => String::from("error it does not run\n"),
+                    Some(None) => String::from("error it has drawn nothing\n"),
+                    Some(Some(color)) => {
+                        self.fs.replace("/tmp/.app-picture", &color.to_le_bytes().repeat(360 * 800), 0);
+                        String::from("ok 360 800\n")
+                    }
+                }
+            }
+            // device.rs `open-here`: the same tests, and then as Home opens it.
+            "open-here" => {
+                let (name, here) = (words.next().unwrap_or(""), super::places::Spot::read(&mut words));
+                let (Some(_), Some(here), None) = (self.home.filter(|&h| h != i), here, words.next()) else { return String::from("error usage: open-here NAME X Y W H CORNER EDGE\n") };
+                let listed = String::from_utf8_lossy(self.fs.contents("/apps/.home").unwrap_or(&[])).lines().any(|l| l.split_once('\t').is_some_and(|(n, _)| n == name));
+                if self.path_allowed(i, "/tmp/.faceplate-open", true).is_err() || !listed && name != "agent" {
+                    return String::from("error not allowed\n");
+                }
+                let (path, of) = (alloc::format!("/apps/{name}"), self.apps[i].as_ref().map_or(0, |a| a.pid));
+                let runs = (0..super::MAX_APPS).find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == path));
+                match runs.map_or_else(|| self.launch(&path, None), Ok) {
                     Ok(n) => {
+                        let owner = self.apps[n].as_ref().unwrap().pid;
+                        self.places.opens(owner, super::places::Asks { pid: of, front: true, here: Some(here), ..Default::default() }, clock::now_ns());
                         self.set_foreground(Some(n));
                         String::from("ok\n")
                     }
                     Err(e) => alloc::format!("error {}\n", e),
-                },
+                }
+            }
+            "open" | "launch" => match words.next() {
+                Some(path) => {
+                    // (device.rs: one that runs is only brought to the front)
+                    let runs = (0..super::MAX_APPS).find(|&n| verb == "open" && self.apps[n].as_ref().is_some_and(|a| a.path == path));
+                    let front = self.foreground == Some(i) && self.focused;
+                    let sign = if self.home == Some(i) && front { super::app_motion::Tile::read(&mut words) } else { None };
+                    let (pid, edge) = self.apps[i].as_ref().map_or((0, false), |a| (a.pid, a.path == "/apps/topedge"));
+                    // (what is opened runs as itself, whoever asks: only an execve does not, manifest.rs `exec_identity`)
+                    match runs.map_or_else(|| self.launch(path, None), Ok) {
+                        Ok(n) if self.foreground == Some(n) => String::from("ok\n"),
+                        Ok(n) => {
+                            // moving.rs `bring_moving`
+                            let owner = self.apps[n].as_ref().unwrap().pid;
+                            if verb == "open" {
+                                self.places.opens(owner, super::places::Asks { pid, front, edge, sign, here: None }, clock::now_ns());
+                            }
+                            self.set_foreground(Some(n));
+                            String::from("ok\n")
+                        }
+                        Err(e) => alloc::format!("error {}\n", e),
+                    }
+                }
                 None => String::from("error\n"),
             },
+            // topedge.rs `top_command`: what is said there, and what a person answers to it.
+            "top" if words.clone().next() == Some("copied") => {
+                let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
+                match self.said.copied(pid, &words.skip(1).collect::<Vec<_>>().join(" "), clock::now_ns()) {
+                    Ok(line) => {
+                        self.told.extend(line);
+                        String::from("ok\n")
+                    }
+                    Err(e) => String::from(e),
+                }
+            }
+            "top" if matches!(words.clone().next(), Some("say" | "tell")) => {
+                let (say, text) = (words.next() == Some("say"), words.collect::<Vec<_>>().join(" "));
+                let (pid, key) = (self.apps[i].as_ref().map_or(0, |a| a.pid), text.split(' ').next().unwrap_or(""));
+                if say {
+                    self.said.say(pid, key, &text);
+                    return String::from("ok\n");
+                }
+                let Some(who) = self.said.of(key) else { return String::from("error nobody\n") };
+                self.places.answered(who, text.split(' ').nth(1).unwrap_or(""), clock::now_ns());
+                String::from("ok\n")
+            }
             "get" => match words.next().filter(|k| setting_key(k)) {
                 Some(key) => alloc::format!("{}\n", self.setting(key).unwrap_or_default()),
                 None => String::from("error\n"),
@@ -943,7 +1029,7 @@ impl Runtime {
             "screen-access" => {
                 let app = self.apps[i].as_ref().unwrap();
                 let image = !app.new_hash && !self.fs.from_layer(&app.path);
-                self.screen_access_command(app.pid, image && app.path == super::SETTINGS_APP, image && app.path == super::INSTALLER, words)
+                self.screen_access_command(app.pid, [super::SETTINGS_APP, "/apps/myviolet", super::INSTALLER].map(|p| image && app.path == p), words)
             }
             "screen-share" => match words.next() {
                 Some("stop") => {
@@ -1050,6 +1136,7 @@ impl Runtime {
                 let replaced = self.fs.from_layer(&path);
                 super::update::command(&path, replaced, &mut self.fs, words)
             }
+            "diary" => self.diary_text(),
             "memory" => {
                 let mut out = self.lifecycle_report((!self.holds(i, Cap::System)).then_some(i));
                 out.push('\n');

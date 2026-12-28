@@ -70,6 +70,24 @@ class InstallationStorageCheck(unittest.TestCase):
                 return events, error
         return events, None
 
+    def test_the_question_for_super_is_no_failure_and_hides_none(self):
+        """fastboot 37.0.3 on a Moto G Play 2024: the image was written, and the installer stopped before it chose the slot."""
+        probe = ("Fetching super (offset=0, size=100000)             FAILED (fetch:super:0x00000000:0x00100000 request failed: "
+                 "remote: 'unknown command')\nFailed to fetch first 1048576 bytes of super partition\n")
+        sent = "Sending 'boot_b' (26528 KB)                        OKAY [  0.608s]\n"
+        written = "Writing 'boot_b'                                   OKAY [  0.500s]\nFinished. Total time: 1.115s\n"
+        flash = ("-s", "TEST", "flash", "boot_b", "image")
+        with patch.object(moto.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=probe + sent + written)):
+            self.assertIn("Writing", moto.fastboot(*flash).stdout)
+        for code, said in ((1, probe + sent + written),
+                           (0, probe + sent + "Writing 'boot_b' FAILED (remote: 'refused')\n"),
+                           (0, probe + sent), (0, probe),
+                           (0, probe.replace("unknown command", "device error") + sent + written)):
+            with self.subTest(said=said, code=code), \
+                    patch.object(moto.subprocess, "run", return_value=SimpleNamespace(returncode=code, stdout=said)), \
+                    self.assertRaises(moto.CliError):
+                moto.fastboot(*flash)
+
     def test_fastboot_write_failure_with_success_exit_never_continues(self):
         result = SimpleNamespace(returncode=0, stdout="FAILED (remote: 'write error')")
         with patch.object(moto.subprocess, "run", return_value=result):

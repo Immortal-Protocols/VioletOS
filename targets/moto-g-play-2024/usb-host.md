@@ -46,7 +46,7 @@ VIOLET_RELEASE=0 VIOLET_FOGONA_USB_HOST=1 python3 targets/moto-g-play-2024/build
 Declare `caps: usb-serial` in the manifest. Open
 `/dev/violet/usb-serial` with `O_RDWR` in the foreground. The trusted UI asks
 for per-app consent, including for apps built into the image. Manage
-answers under Settings › Privacy › USB serial port. This permission permits
+answers under Settings › App permissions › USB devices. This permission permits
 binary reads **and writes**. No application protocol is interpreted by
 the driver.
 

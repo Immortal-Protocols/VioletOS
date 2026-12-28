@@ -484,7 +484,7 @@ CLOSES = {
 def _close_check(label, open_at, points, want, pause=0.0, hold_end=0.0):
     """Open the application at `open_at` from its tile, then close it with the gesture; the
     runtime's meter lines (`close: movement ...`, its second line `close: longest gap ...
-    landed in its tile, which gave N %`, or `back: movement ...`) and Home's `home: landing`."""
+    landed in its tile`, or `back: movement ...`)."""
     before = log_lines(status())
     cmd_tap(*open_at)
     opened = _watch(1.5, ("open: movement",), before)
@@ -493,7 +493,7 @@ def _close_check(label, open_at, points, want, pause=0.0, hold_end=0.0):
     time.sleep(0.6)
     before = log_lines(status())
     _gesture(points, pause, hold_end)
-    lines = _watch(2.0, (f"{want}: ", "home: landing", "close: ", "back: "), before)
+    lines = _watch(2.0, (f"{want}: ", "close: ", "back: "), before)
     if want == "back":
         # the app is in front again: home for the next check, by a plain swipe
         time.sleep(0.5)
@@ -515,7 +515,7 @@ def _close_check(label, open_at, points, want, pause=0.0, hold_end=0.0):
     if want == "close":
         ok = ok and second is not None and "landed in its tile" in second
     out = [(label, movement or f"no {want} measured ({'; '.join(lines[-3:]) or 'nothing'})", ok)]
-    out += [(label, l, None) for l in lines if l is not movement and (l is second or "home: landing" in l or l is wrong)]
+    out += [(label, l, None) for l in lines if l is not movement and (l is second or l is wrong)]
     return out
 
 

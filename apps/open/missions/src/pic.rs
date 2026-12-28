@@ -204,7 +204,7 @@ static FACE_PIXELS_BIG: &[u8] = include_bytes!("faces96.rgb");
 
 /// Builder `i`'s own picture, `side` pixels square, from `pixels`.
 fn own(pixels: &[u8], i: usize, side: usize) -> Vec<u32> {
-    pixels[i * side * side * 3..(i + 1) * side * side * 3].chunks(3).map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect()
+    pixels[i * side * side * 3..(i + 1) * side * side * 3].chunks(3).map(|c| violet::canvas::PICTURE | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect()
 }
 
 /// `pic` (`side` pixels square) in a circle as wide at (x, y) (logical; `border-radius: 50%`).

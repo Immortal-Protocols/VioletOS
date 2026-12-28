@@ -1,11 +1,13 @@
-use super::{dust, motion, Activity, Agent};
-#[path = "studio.rs"]
-mod studio;
+use super::{motion, Activity, Agent};
+use violet::faceplate::ring;
+/// The agent's pages in Studio, the design in use (24 Dec, version 8 of the canvas). What follows here is the look before it.
+#[path = "pages/mod.rs"]
+pub mod pages;
 /// (9 Dec) the first run's card that pairs the phone with a Mac, over Home (os/pairsheet.js)
 #[path = "pairsheet.rs"]
 mod pairsheet;
 pub use pairsheet::Sheet;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::time::Instant;
 use violet::{
     faceplate::{
@@ -22,13 +24,7 @@ const TIPS: [(&str, &str); 4] = [
     ("Where is the", "nearest water?"),
     ("Go dark when the", "sun sets"),
 ];
-pub struct Dictation {
-    pub token: u32,
-    pub ready: bool,
-    pub finishing: bool,
-    pub heard: String,
-    pub began: std::time::Instant,
-}
+pub use crate::dictate::Dictation;
 const ATTACHMENTS: [(&str, &str, &str); 4] = [
     ("A photo", "Photo", "image"),
     ("Take a picture", "Picture", "camera"),
@@ -38,51 +34,37 @@ const ATTACHMENTS: [(&str, &str, &str); 4] = [
 /// The plus menu: its rows' height in all, and how far above the composer's keys it begins.
 const ATTACH_MENU_H: f32 = 44. * ATTACHMENTS.len() as f32;
 const ATTACH_MENU_ABOVE: f32 = ATTACH_MENU_H + 4.;
-/// The agent on its own screen (round 25): the ring of fine dust, when it was last moved on,
-/// and whether it stood on the screen then (a ring that comes again starts afresh, as
-/// agent.js makes a new one each time).
+/// The agent on its own screen (round 25): the ring, when it was last moved on, and whether it stood on the screen then (a
+/// ring that comes again starts afresh, as agent.js makes a new one each time).
 pub struct Ring {
-    pub dust: dust::Dust,
-    points: usize,
-    /// (8 Dec) In Studio the ring is the companion's (violet::faceplate::ring, os/ring.js), of
-    /// these points.
-    pub glow: fp::ring::Ring,
-    glow_points: usize,
+    pub dust: ring::Ring,
     drawn: std::time::Instant,
     shown: bool,
 }
 impl Ring {
-    pub fn new(points: usize) -> Self {
-        Self::with_glow(points, fp::ring::POINTS)
+    pub fn new() -> Self {
+        Ring { dust: ring::Ring::new(ring::POINTS), drawn: std::time::Instant::now(), shown: false }
     }
-    pub fn with_glow(points: usize, glow_points: usize) -> Self {
-        Ring { dust: dust::Dust::new(points), points, glow: fp::ring::Ring::new(glow_points), glow_points, drawn: std::time::Instant::now(), shown: false }
-    }
-    /// Draw it in a box `side` across whose top left is (x, y): Studio's ring, else the dust.
-    fn paint(&self, cv: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
-        if studio::on() {
-            self.glow.draw(cv, x + side / 2., y + side / 2., side, ink)
-        } else {
-            self.dust.draw(cv, x, y, side, ink)
-        }
+    /// Draw it in a box whose left top is (x, y), and cut at it.
+    fn draw(&self, cv: &mut Canvas, x: f32, y: f32, side: f32, ink: violet::Color) {
+        let was = cv.clip();
+        cv.set_clip(was.intersect(fp::bounds(x, y, side, side)));
+        self.dust.draw(cv, x + side / 2., y + side / 2., side, ink);
+        cv.set_clip(was);
     }
     /// Move it on to `now` (the frame's time) in `mode` with the voice at `level`; it is about
     /// to be drawn. (Stepped on the frame's own time, a frame that draws only the ring and one
     /// that draws the screen whole at the same time draw the same ring.)
-    fn step(&mut self, mode: dust::Mode, level: f32, now: Instant) {
+    fn step(&mut self, mode: ring::Mode, level: f32, now: Instant) {
         if !self.shown {
-            self.dust = dust::Dust::new(self.points);
-            self.glow = fp::ring::Ring::new(self.glow_points);
+            self.dust = ring::Ring::new(ring::POINTS);
             self.drawn = now;
         }
         self.shown = true;
         let dt = now.saturating_duration_since(self.drawn).as_secs_f32();
-        self.dust.mode = mode;
+        self.dust.set(mode);
         self.dust.push(level);
-        self.dust.advance(dt);
-        self.glow.set(studio::mode(mode));
-        self.glow.push(level);
-        self.glow.step(dt);
+        self.dust.step(dt);
         self.drawn = now;
     }
     /// It is not on the screen: it rests until it comes again (with nothing of a voice left in
@@ -90,12 +72,10 @@ impl Ring {
     fn hide(&mut self) {
         self.shown = false;
         self.dust.rest();
-        self.glow.rest();
     }
-    /// It is on the screen and moves without news (`Dust::lively`; Studio's ring always turns
-    /// and breathes, as os/ring.js does, unless motion is reduced while it rests).
+    /// It is on the screen and moves without news (`Dust::lively`).
     fn lively(&self) -> bool {
-        self.shown && if studio::on() { self.glow.lively() } else { self.dust.lively() }
+        self.shown && self.dust.lively()
     }
 }
 /// The ring over the first words of an empty conversation: 128 across (`.ag-first`).
@@ -148,15 +128,9 @@ pub struct Touch {
     scrolling: bool,
     caught: bool,
     moved: bool,
-    /// (Studio) on the suggestions: how far they were scrolled sideways when it came down, and
-    /// whether it has taken them sideways.
-    tips: Option<f32>,
-    sideways: bool,
     /// It came down on the keyboard: the shared keyboard has it, down to the lift (a held
     /// delete repeats, then takes words).
     keys: bool,
-    /// It came down on send: the message goes as it lifts there, and sliding off holds it back.
-    send: bool,
 }
 pub struct Composer {
     /// The ring over the first words of an empty conversation (round 25: the grille and the
@@ -175,10 +149,17 @@ pub struct Composer {
     sides_off: Cell<bool>,
     pub press: Option<Press>,
     pub touch: Option<Touch>,
+    /// The pages in Studio: where one is, what floats over it and how it moves; and what of them is under a finger.
+    pub view: pages::View,
+    pub held: Option<pages::Hit>,
     pub attachment_menu: bool,
     pub attachments: Vec<usize>,
     pub dictation: Option<Dictation>,
+    /// One that ended with words still on their way.
+    pub late: Option<crate::dictate::Late>,
+    /// What is written before the place where one writes, and what stands after it (nothing, as long as nobody touched the text).
     pub draft: String,
+    pub rest: String,
     pub typing: bool,
     pub menu: bool,
     pub keys: Keyboard,
@@ -214,8 +195,6 @@ pub struct Composer {
     /// only their squares are drawn (`parts`).
     pending_drawn: Cell<Option<RingDrawn>>,
     first_drawn: Cell<Option<RingDrawn>>,
-    /// (Studio) how far the suggestions are scrolled sideways (they snap to a suggestion's start).
-    tips: Cell<fp::spring::Glide>,
 }
 /// Where a ring of the conversation stood in the last whole frame: its box's top left and side,
 /// and the window that cuts it (logical px: x, y, w, h), whose corners are painted back over it
@@ -227,73 +206,66 @@ struct RingDrawn {
     side: f32,
     window: (f32, f32, f32, f32),
     corners: bool,
-    /// (Studio) "Thinking" stands beside it, and moves with it.
-    word: bool,
 }
 impl RingDrawn {
     /// Its square as the window cuts it (device px).
     fn square(&self) -> violet::Rect {
         let (wx, wy, ww, wh) = self.window;
-        let w = self.side + if self.word { 16. + studio::THINKING_W } else { 0. };
-        fp::bounds(self.x, self.y, w, self.side).intersect(fp::bounds(wx, wy, ww, wh))
+        fp::bounds(self.x, self.y, self.side, self.side).intersect(fp::bounds(wx, wy, ww, wh))
     }
 }
-/// What moves on the pairing screen (round 26): the code arriving ring by ring since it was
-/// shown, and the agent's ring of fine dust in the plate while it pairs.
+/// What moves on the pairing screen (round 26): the agent's ring of fine dust in the plate while it pairs.
 pub struct PairView {
     ring: std::cell::RefCell<Ring>,
-    /// When the code was last shown (another state in between shows it anew).
-    code_shown: std::cell::Cell<Option<std::time::Instant>>,
     /// The code's modules for the address they were made from: encoded once, not at every
-    /// frame (its square is drawn at every frame of the panel while the code arrives, and
-    /// choosing a code's mask is the costly part on the phone).
+    /// frame (choosing a code's mask is the costly part on the phone).
     code: RefCell<Option<(String, Option<super::code::Code>)>>,
+    /// The code as it is seen on the pages of the agent and on the first run's card.
+    shown: RefCell<super::code::Shown>,
     /// Where the screen's moving parts stood when it was last drawn whole on the screen (None:
     /// it was not, or something else was drawn since): what a frame that draws only them needs.
     drawn: Cell<Option<PairDrawn>>,
-    /// (Studio, item 45) the step on the screen and its crossing over, and where its turning rings
-    /// stood when it was last drawn whole (pairsheet.rs).
-    steps: pairsheet::Steps,
-    studio_drawn: Cell<Option<pairsheet::Drawn>>,
 }
 impl PairView {
     fn new() -> Self {
-        PairView { ring: std::cell::RefCell::new(Ring::new(dust::PAIRING_POINTS)), code_shown: std::cell::Cell::new(None), code: RefCell::new(None), drawn: Cell::new(None), steps: pairsheet::Steps::new(), studio_drawn: Cell::new(None) }
+        PairView { ring: std::cell::RefCell::new(Ring::new()), code: RefCell::new(None), shown: Default::default(), drawn: Cell::new(None) }
     }
     /// The code for `url`, made again only when the address changes.
     fn code(&self, url: &str) -> std::cell::Ref<'_, Option<super::code::Code>> {
-        if self.code.borrow().as_ref().is_none_or(|(made, _)| made != url) {
-            *self.code.borrow_mut() = Some((url.to_string(), super::code::Code::new(url)));
-        }
+        self.ready(url);
         std::cell::Ref::map(self.code.borrow(), |c| &c.as_ref().unwrap().1)
     }
-    /// How long ago the code was shown at `now`, as it is drawn (None: it stands whole, as with
-    /// reduced motion).
-    fn code_age(&self, now: Instant) -> Option<f32> {
-        if fp::look().is("reduce", "on") {
-            return None;
+    /// It is made, if it is not yet. True: it was not.
+    fn ready(&self, url: &str) -> bool {
+        let new = self.code.borrow().as_ref().is_none_or(|(made, _)| made != url);
+        if new {
+            *self.code.borrow_mut() = Some((url.to_string(), super::code::Code::new(url)));
         }
-        self.code_shown.get().map(|t| now.saturating_duration_since(t).as_secs_f32())
+        new
     }
 }
 impl Composer {
     pub fn new() -> Self {
         Self {
-            first_ring: std::cell::RefCell::new(Ring::with_glow(dust::FIRST_POINTS, fp::ring::FIRST_POINTS)),
-            pending_ring: std::cell::RefCell::new(Ring::new(dust::PENDING_POINTS)),
+            first_ring: std::cell::RefCell::new(Ring::new()),
+            pending_ring: std::cell::RefCell::new(Ring::new()),
             log: std::cell::RefCell::new(Log { scroll: fp::scroll::Scroller::new(1., 0.), height: 0., view: 0., at_end: true }),
             sides: std::cell::RefCell::new(Sides { edge: fp::edge::Edge::new(tokens::device::HANDSET.width), stepped: std::time::Instant::now(), was: fp::edge::Phase::Idle }),
             edge_by_display: false,
             sides_off: Cell::new(false),
             press: None,
             touch: None,
+            view: pages::View::new(),
+            held: None,
             attachment_menu: false,
             attachments: Vec::new(),
             dictation: None,
+            late: None,
             draft: String::new(),
+            rest: String::new(),
             typing: false,
             menu: false,
-            keys: Keyboard::with_action("send"),
+            keys: Keyboard::with_action("send").leading(),
             emoji_gesture: false,
             message: String::new(),
             grain_drawn: std::cell::Cell::new(0),
@@ -312,20 +284,37 @@ impl Composer {
             key_pop: Cell::new(("", None)),
             pending_drawn: Cell::new(None),
             first_drawn: Cell::new(None),
-            tips: Cell::new(fp::spring::Glide::at(0.)),
         }
+    }
+    /// All that is written.
+    pub fn whole(&self) -> String {
+        format!("{}{}", self.draft, self.rest)
+    }
+    /// One writes at the letter `at` of it from now on.
+    pub fn place(&mut self, at: usize) {
+        let whole = self.whole();
+        let at = (0..=at.min(whole.len())).rev().find(|&i| whole.is_char_boundary(i)).unwrap_or(0);
+        (self.draft, self.rest) = (whole[..at].into(), whole[at..].into());
+    }
+    /// One writes at its end again.
+    pub fn gather(&mut self) {
+        let rest = std::mem::take(&mut self.rest);
+        self.draft.push_str(&rest);
+    }
+    /// Nothing is written any more.
+    pub fn wipe(&mut self) {
+        self.draft.clear();
+        self.rest.clear();
     }
     /// The live grain of the orange key has stepped on since it was drawn (eight times a
     /// second): the screen is drawn again then, not at every frame.
     pub fn grain_due(&self) -> bool {
         fp::parts::grain_live() && fp::parts::grain_step() != self.grain_drawn.get()
     }
-    pub fn receive(&mut self) {
-        self.receive_from("/tmp/.faceplate-ask");
-    }
     pub(crate) fn receive_from(&mut self, path: &str) {
         if let Ok(request) = std::fs::read_to_string(path) {
             if !request.is_empty() && request.len() <= 4096 {
+                self.wipe();
                 self.draft = request;
                 self.typing = true
             }
@@ -376,7 +365,7 @@ impl Composer {
     fn keyboard_at(&self, now: Instant) -> f32 {
         let mut kb = self.kb.get();
         if self.kb_on.get() != self.typing {
-            kb.go(self.typing, now);
+            kb.go_at(violet::keyboard::pace(self.typing), self.typing, now);
             self.kb_on.set(self.typing);
         }
         let up = kb.at_now(now);
@@ -385,14 +374,7 @@ impl Composer {
     }
     /// Something on the agent's screens opens or closes now: it is drawn again at every frame.
     pub fn moving(&self) -> bool {
-        self.menu_pop.get().moving() || self.attach_pop.get().moving() || self.kb.get().moving() || self.kb_on.get() != self.typing || self.pane.get().moving() || self.entering() || self.tips.get().moving()
-    }
-    /// How far the suggestions are scrolled sideways at `now` (Studio).
-    fn tips_at(&self, now: Instant) -> f32 {
-        let mut g = self.tips.get();
-        let v = if g.moving() { g.advance(now) } else { g.value };
-        self.tips.set(g);
-        v
+        self.menu_pop.get().moving() || self.attach_pop.get().moving() || self.kb.get().moving() || self.kb_on.get() != self.typing || self.pane.get().moving() || self.entering()
     }
     /// An entrance of the conversation is under way: drawn on every frame.
     fn entering(&self) -> bool {
@@ -413,16 +395,13 @@ impl Composer {
     /// keyboard while it is up, and its keys 8 above its foot.
     fn tool_y(&self) -> f32 {
         let floor = tokens::device::HANDSET.height - violet::keyboard::HEIGHT * self.kb.get().value();
-        if studio::on() {
-            return studio::tool_y(floor);
-        }
         floor - tokens::layout::MARGIN - tokens::space::S8 - tokens::size::CONTROL_SM
     }
     fn field_rows(&self, f: &Typography) -> Vec<String> {
         if self.draft.is_empty() || self.dictation.is_some() {
             return vec![String::new()];
         }
-        let (style, width) = if studio::on() { (studio::body(), studio::FIELD_W) } else { (fp::t().body, FIELD_W) };
+        let (style, width) = (fp::t().body, FIELD_W);
         let mut rows = Vec::new();
         let mut row = String::new();
         for ch in self.draft.chars() {
@@ -455,19 +434,13 @@ impl Composer {
         tokens::layout::MARGIN + tokens::space::S16
     }
     fn field_y(&self, rows: usize) -> f32 {
-        if studio::on() {
-            return studio::field_y(self.tool_y(), rows);
-        }
         self.tool_y() - 8. - 24. * rows.max(1) as f32
     }
     fn plate_y(&self, rows: usize) -> f32 {
-        if studio::on() {
-            return studio::plate_y(self.field_y(rows), !self.attachments.is_empty());
-        }
         self.field_y(rows) - 12. - if self.attachments.is_empty() { 0. } else { 32. }
     }
     fn chips(&self, f: &Typography) -> Vec<(usize, f32, f32)> {
-        let mut x = if studio::on() { studio::FIELD_X - 4. } else { 24. };
+        let mut x = 24.;
         self.attachments
             .iter()
             .map(|&i| {
@@ -667,13 +640,13 @@ impl<'a> MissionCard<'a> {
 
     fn status(&self, a: &Agent, queued: bool, latest: bool) -> &'static str {
         if queued {
-            return "Connecting to Violet Agent…";
+            return "Connecting to your Mac";
         }
         if self.app {
             a.builds.label(self.number, std::time::Instant::now()).unwrap_or(
-                if a.session.is_none() && a.builds.unknown() { violet::faceplate::building::WAITING } else { "App creation requested" })
+                if a.session.is_none() && a.builds.unknown() { violet::faceplate::building::WAITING } else { "Sent to your Mac" })
         } else {
-            "Mission sent to Violet Agent"
+            "Sent to your Mac"
         }
     }
 
@@ -814,9 +787,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             let e = motion::ring_in(now.saturating_duration_since(came).as_secs_f32());
             let ry = ry + 12. * (1. - e);
             if e > 0. && ry + PENDING_SIDE > WINDOW_TOP && ry < foot {
-                ring.dust.draw(cv, x + pad, ry, PENDING_SIDE, violet::mix(dress.chassis, dress.accent, e));
+                ring.draw(cv, x + pad, ry, PENDING_SIDE, violet::mix(dress.chassis, dress.accent, e));
                 if e >= 1. {
-                    a.composer.pending_drawn.set(Some(RingDrawn { x: x + pad, y: ry, side: PENDING_SIDE, window: (x, WINDOW_TOP, w, view), corners: true, word: false }));
+                    a.composer.pending_drawn.set(Some(RingDrawn { x: x + pad, y: ry, side: PENDING_SIDE, window: (x, WINDOW_TOP, w, view), corners: true }));
                 }
             }
         }
@@ -832,9 +805,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
 
 /// The ring where the answer will stand: its comet while the agent thinks (or has not begun to
 /// speak), the agent's voice in it while it speaks.
-fn pending_state(a: &Agent) -> (dust::Mode, f32) {
+fn pending_state(a: &Agent) -> (ring::Mode, f32) {
     let speaking = a.speaking || a.activity == Activity::Speaking;
-    if a.activity == Activity::Thinking || !speaking { (dust::Mode::Think, 0.) } else { (dust::Mode::Speak, a.out_level) }
+    if a.activity == Activity::Thinking || !speaking { (ring::Mode::Think, 0.) } else { (ring::Mode::Speak, a.out_level) }
 }
 
 /// What moves on the conversation now. Only its rings (the one where the answer will stand while
@@ -866,14 +839,9 @@ fn conversation_motion(a: &Agent) -> Motion {
 fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
     let edit = &a.composer;
     let dress = &fp::look().opposite;
-    let in_studio = studio::on();
-    let (first_mode, first_level, accent) = if in_studio { let (m, l) = studio::first_state(a); (m, l, false) } else { first_state(a) };
-    let (pending_mode, pending_level) = if in_studio { studio::pending_state(a) } else { pending_state(a) };
-    let (first_ink, pending_ink, ground) = if in_studio {
-        (studio::WHITE, studio::WHITE, studio::BLACK)
-    } else {
-        (if accent { dress.accent } else { dress.ink_1 }, dress.accent, dress.chassis)
-    };
+    let (first_mode, first_level, accent) = first_state(a);
+    let (pending_mode, pending_level) = pending_state(a);
+    let (first_ink, pending_ink, ground) = (if accent { dress.accent } else { dress.ink_1 }, dress.accent, dress.chassis);
     let rings = [
         (&edit.first_ring, edit.first_drawn.get(), first_mode, first_level, first_ink),
         (&edit.pending_ring, edit.pending_drawn.get(), pending_mode, pending_level, pending_ink),
@@ -893,10 +861,7 @@ fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) 
         cv.fill(square, ground);
         let mut ring = ring.borrow_mut();
         ring.step(mode, level, now);
-        ring.paint(cv, at.x, at.y, at.side, ink);
-        if at.word {
-            studio::thinking_word(cv, f, at.y, now);
-        }
+        ring.draw(cv, at.x, at.y, at.side, ink);
         let (wx, wy, ww, wh) = at.window;
         // (only when the square reaches a corner's rows; its columns are the ring's anyway)
         if at.corners && (at.y < wy + corner || at.y + at.side > wy + wh - corner) {
@@ -913,12 +878,18 @@ pub fn motion(a: &Agent) -> Motion {
     if let Some(s) = a.sheet.as_ref() {
         return pairsheet::motion(a, s);
     }
+    if pages::on() {
+        return pages::motion(a, Instant::now());
+    }
     if a.paired() { conversation_motion(a) } else { pairing_motion(a) }
 }
 
 /// Draw only what moves (`motion` said Parts) over the last whole frame the canvas still holds,
 /// and say which rectangles to present (device px); None: draw the screen whole instead.
 pub fn parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
+    if a.sheet.is_none() && pages::on() {
+        return pages::parts(a, cv, f, now);
+    }
     if motion(a) != Motion::Parts {
         return None;
     }
@@ -1032,9 +1003,6 @@ fn pair_theme() -> &'static fp::themes::Theme {
 /// The pairing screen's dress (os/apps/handset.js `pairing`): the other appearance of the
 /// agent's theme, as a pane of its own (no grey shade over it).
 fn pair_dress() -> fp::Roles {
-    if studio::on() {
-        return studio::pair_dress();
-    }
     let theme = pair_theme();
     if fp::look().dark { theme.light } else { theme.dark }
 }
@@ -1060,14 +1028,6 @@ fn pair_mode(a: &Agent) -> Pairing {
 /// The key at the foot (`fp-button shape="block" size="key"`): the margin at the sides, a
 /// module high, 12 above the bottom edge.
 fn foot_key() -> (f32, f32, f32, f32) {
-    foot_key_in(studio::on())
-}
-fn foot_key_in(in_studio: bool) -> (f32, f32, f32, f32) {
-    if in_studio {
-        // (Studio: the black key, 63 high)
-        let h = studio::FOOT_H;
-        return (tokens::layout::MARGIN, tokens::device::HANDSET.height - tokens::layout::MARGIN - h, FULL, h);
-    }
     let h = tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT);
     (tokens::layout::MARGIN, tokens::device::HANDSET.height - tokens::layout::MARGIN - h, FULL, h)
 }
@@ -1086,21 +1046,6 @@ fn local_word(a: &Agent) -> &'static str {
 /// What a finger on the pairing screen is on.
 pub fn pair_hit(a: &Agent, f: &Typography, x: f32, y: f32) -> Option<Press> {
     let mode = pair_mode(a);
-    if studio::on() {
-        // (Studio, item 45: the close key where Settings has its back key; the grey key at the
-        // foot while there is one)
-        let (kx, ky, kw, kh) = studio_foot_key();
-        let (lx, ly, lw, lh) = local_key(f, a);
-        return if in_box(studio_close_key(), x, y) {
-            Some(Press::Close)
-        } else if mode != Pairing::Pairing && x >= kx && x < kx + kw && y >= ky && y < ky + kh {
-            Some(Press::Foot)
-        } else if a.emulator && mode == Pairing::Code && x >= lx && x < lx + lw && y >= ly && y < ly + lh {
-            Some(Press::Local)
-        } else {
-            None
-        };
-    }
     let (kx, ky, kw, kh) = foot_key();
     let (lx, ly, lw, lh) = local_key(f, a);
     if in_key(HEAD_KEY, x, y) {
@@ -1139,19 +1084,13 @@ struct PairDrawn {
     cut: Option<f32>,
     /// The relay was being reached: the small ring turned in its row.
     spinning: bool,
-    /// The code stood whole (it had arrived, or motion is reduced).
-    code_whole: bool,
 }
 
 impl PairDrawn {
     /// The small ring's own square in the relay's row: fp-spinner sm, 20 across, centred 16 in
     /// from the row's right edge, with a point of room round its stroke's caps.
     fn spinner(&self) -> (f32, f32, violet::Rect) {
-        let (cx, cy) = if studio::on() {
-            studio::relay_trail(self.relay, SPINNER)
-        } else {
-            (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - SPINNER / 2., self.relay + self.row / 2.)
-        };
+        let (cx, cy) = (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - SPINNER / 2., self.relay + self.row / 2.);
         let half = SPINNER / 2. + 1.;
         (cx, cy, fp::bounds(cx - half, cy - half, 2. * half, 2. * half))
     }
@@ -1184,16 +1123,13 @@ const SPINNER: f32 = tokens::size::ICON_SM;
 /// The agent's ring of fine dust in the plate while it pairs (handset.js: `.hs-ringing`, 96).
 const PAIRING_RING: f32 = tokens::space::S96;
 
-/// What moves on the pairing screen now: the code arriving, the agent's ring while it pairs and
+/// What moves on the pairing screen now: the agent's ring while it pairs and
 /// the small ring while the relay is being reached are its parts; the two sides along the top
 /// edge (drawn by this screen only where Display's edge is not there) move the screen whole, as
 /// on the conversation. News the screen has not drawn yet (its mode, the relay reached or lost)
 /// asks for it whole.
 fn pairing_motion(a: &Agent) -> Motion {
     let edit = &a.composer;
-    if studio::on() {
-        return pairing_studio_motion(a);
-    }
     if !edit.sides_off.get() && edit.sides.borrow().edge.phase != fp::edge::Phase::Idle {
         return Motion::Whole;
     }
@@ -1204,7 +1140,7 @@ fn pairing_motion(a: &Agent) -> Motion {
     if fp::look().is("reduce", "on") {
         return Motion::Still;
     }
-    if d.mode == Pairing::Pairing || d.spinner_seen() || (d.mode == Pairing::Code && !d.code_whole) {
+    if d.mode == Pairing::Pairing || d.spinner_seen() {
         Motion::Parts
     } else {
         Motion::Still
@@ -1217,23 +1153,13 @@ fn pairing_motion(a: &Agent) -> Motion {
 /// a part).
 fn pairing_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
     let view = &a.composer.pair;
-    if studio::on() {
-        let d = view.studio_drawn.get()?;
-        let rects: Vec<violet::Rect> = [d.ring, d.big].iter().flatten().map(|&(cx, cy)| fp::bounds(cx - 30., cy - 30., 60., 60.)).collect();
-        if notice_over(a, f, &rects) {
-            return None;
-        }
-        return Some(pairsheet::ring_parts(cv, d.ring, d.big, now));
-    }
-    let mut laid = view.drawn.get()?;
+    let laid = view.drawn.get()?;
     let d = pair_dress();
     let clip = laid.clip();
     let ring = (laid.mode == Pairing::Pairing).then(|| laid.ring());
-    let code = (laid.mode == Pairing::Code && !laid.code_whole).then(|| laid.code());
     let spinner = laid.spinner_seen().then(|| laid.spinner());
-    let mut parts: Vec<violet::Rect> = Vec::with_capacity(3);
+    let mut parts: Vec<violet::Rect> = Vec::with_capacity(2);
     parts.extend(ring);
-    parts.extend(code.map(|(x, y, side)| fp::bounds(x, y, side, side)));
     parts.extend(spinner.map(|(_, _, r)| r));
     let parts: Vec<violet::Rect> = parts.into_iter().map(|r| r.intersect(clip)).filter(|r| !r.is_empty()).collect();
     if notice_over(a, f, &parts) {
@@ -1244,19 +1170,8 @@ fn pairing_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Op
         cv.fill(r, d.key);
         let mut dust = view.ring.borrow_mut();
         let (x, y) = laid.ring_at();
-        dust.step(dust::Mode::Think, 0., now);
-        dust.dust.draw(cv, x, y, PAIRING_RING, d.accent);
-    }
-    if let Some((x, y, side)) = code {
-        let (ink, paper) = code_tones(pair_theme());
-        let square = fp::bounds(x, y, side, side);
-        cv.set_clip(square.intersect(clip));
-        cv.fill(square, paper);
-        let shown = view.code_age(now);
-        if let Some(code) = view.code(&a.pairing_url()).as_ref() {
-            code.draw(cv, x, y, side, ink, paper, shown);
-        }
-        laid.code_whole = shown.is_none_or(|t| t >= super::code::arrival());
+        dust.step(ring::Mode::Think, 0., now);
+        dust.draw(cv, x, y, PAIRING_RING, d.accent);
     }
     if let Some((cx, cy, r)) = spinner {
         cv.set_clip(r.intersect(clip));
@@ -1383,26 +1298,20 @@ struct PairLayout {
 }
 
 fn pair_layout(f: &Typography, mode: Pairing, secondary: &str, list: &[&str]) -> PairLayout {
-    pair_layout_in(studio::on(), f, mode, secondary, list)
-}
-/// `pair_layout` in Studio (`in_studio`) or not, whichever look is in use.
-fn pair_layout_in(in_studio: bool, f: &Typography, mode: Pairing, secondary: &str, list: &[&str]) -> PairLayout {
-    let head = if in_studio { studio::pair_head() } else { fp::t().readout_md };
+    let head = fp::t().readout_md;
     let top = PAIR_TOP + tokens::layout::STACK_MD;
     let rows = balanced(f, head, secondary, tokens::device::HANDSET.width - 2. * tokens::layout::INSET);
     let plate = top + head.line * (1 + rows.len()) as f32 + tokens::layout::STACK_MD;
     // square, but for the code: 3.6 modules high
-    // (Studio: the tiles are 344 across, so the square plates too)
-    let square = if in_studio { studio::PAIR_W } else { FULL };
-    let high = if mode == Pairing::Code { tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) * super::code::PLATE_MODULES } else { square };
+    let high = if mode == Pairing::Code { tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) * super::code::PLATE_MODULES } else { FULL };
     let steps = plate + high + tokens::layout::STACK_MD;
-    let step_rows = if in_studio { studio::step_rows(f, list) } else { step_rows(f, list) };
-    let steps_high = step_rows.iter().map(|r| if in_studio { studio::step_height(r) } else { step_height(r) }).sum::<f32>();
+    let step_rows = step_rows(f, list);
+    let steps_high = step_rows.iter().map(|r| step_height(r)).sum::<f32>();
     let relay = steps + steps_high + tokens::layout::STACK_MD;
     // the display ends a seam over the deck's key (fp-screen no-scroll: what does not fit is cut
     // there, as the relay's row is while the camera's view stands)
-    let cut = (mode != Pairing::Pairing).then(|| foot_key_in(in_studio).1 - tokens::layout::SEAM);
-    let row = if in_studio { studio::RELAY_H } else { fp::look().row };
+    let cut = (mode != Pairing::Pairing).then(|| foot_key().1 - tokens::layout::SEAM);
+    let row = fp::look().row;
     PairLayout { head: top, rows, plate, high, steps, step_rows, steps_high, relay, row, cut }
 }
 
@@ -1428,6 +1337,9 @@ fn pair_words(mode: Pairing, name: &str) -> (&'static str, String, [String; 2]) 
 /// it, so it must be the page's own tone, not the island's (which is out of use) and never a
 /// light grey over a dark page (round 4: "the screen flashes as if it were broken").
 pub fn page_ground(paired: bool) -> u32 {
+    if pages::on() {
+        return 0xFF00_0000;
+    }
     if paired { fp::look().opposite.chassis } else { pair_dress().chassis }
 }
 
@@ -1465,119 +1377,19 @@ fn corner_marks(cv: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
     }
 }
 
-/// (Studio, item 45) The close key (interactions.pairMac.page: 44 square at (12, 38), as
-/// Settings' back key) and the grey key at the foot (12 from the screen's sides and foot, 63).
-fn studio_close_key() -> (f32, f32, f32, f32) {
-    use violet::faceplate::interactions::pair_mac::page;
-    (page::CLOSE_AT[0], page::CLOSE_AT[1], page::CLOSE, page::CLOSE)
-}
-fn studio_foot_key() -> (f32, f32, f32, f32) {
-    let h = fp::studio::KEY_H;
-    (fp::studio::FOOT_SIDE, tokens::device::HANDSET.height - fp::studio::FOOT_BOTTOM - h, tokens::device::HANDSET.width - 2. * fp::studio::FOOT_SIDE, h)
-}
-fn in_box((x0, y0, w, h): (f32, f32, f32, f32), x: f32, y: f32) -> bool {
-    x >= x0 && x < x0 + w && y >= y0 && y < y0 + h
-}
-
-/// The agent's pairing step as the shared parts name it.
-fn studio_step(mode: Pairing) -> pairsheet::Mode {
-    match mode {
-        Pairing::Code => pairsheet::Mode::Code,
-        Pairing::Scan => pairsheet::Mode::Scan,
-        Pairing::NoCamera => pairsheet::Mode::NoCamera,
-        Pairing::Pairing => pairsheet::Mode::Pairing,
-    }
-}
-
-/// Pair with your Mac in Studio (item 45; Faceplate os/apps/handset.js `pairPage`, `.pm` of
-/// os/looks.css, interactions.pairMac; handoff/screens/studio-pair, -scan, -pairing): a white page
-/// of the system's own in the order of every Studio page. The close key where Settings has its back
-/// key; the name on one line 92 from the top and 4 under it one sentence at 56 %; the code itself,
-/// 288 across, black on the white with its quiet zone (no plate, and it does not arrive on its
-/// own), 236 from the top; 16 under it how it stands in words with the small turning ring (no
-/// lamp); one grey key at the foot, the other way round. Code, scan and pairing fill the same
-/// slots: the square's content crosses over in 0.25 s and the key fades where it stood.
-fn pairing_studio(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairDrawn {
-    use violet::faceplate::interactions::pair_mac::page;
-    let d = pair_dress();
-    let mode = pair_mode(a);
-    let step = studio_step(mode);
-    let view = &a.composer.pair;
-    cv.fill(cv.bounds(), fp::studio::GROUND);
-    let press = a.composer.press;
-    studio::pair_close(cv, (page::CLOSE_AT[0], page::CLOSE_AT[1], page::CLOSE), &d, press == Some(Press::Close));
-    if a.emulator && mode == Pairing::Code {
-        let (x, y, w, h) = local_key(f, a);
-        fp::plate(cv, fp::bounds(x, y, w, h), if press == Some(Press::Local) { d.key_pressed } else { d.key });
-        f.label_mid(cv, fp::t().label, local_word(a), x, x + w, y + (h - fp::t().label.line) / 2., d.ink_1);
-    }
-    let mac = pairsheet::mac_of(a);
-    let up = a.relay_shown();
-    let w = pairsheet::words(step, &mac, up);
-    pairsheet::head(cv, f, page::NAME, &w);
-    let from = view.steps.at(step, now);
-    let sq = ((360. - page::CODE) / 2., page::CODE_TOP, page::CODE);
-    let big = match from {
-        Some((was, k)) => {
-            pairsheet::crossed(cv, fp::bounds(sq.0, sq.1, sq.2, sq.2), k, |cv| { pairsheet::square(a, f, cv, was, sq, page::VIEW_IN, now); }, |cv| { pairsheet::square(a, f, cv, step, sq, page::VIEW_IN, now); });
-            None
-        }
-        None => pairsheet::square(a, f, cv, step, sq, page::VIEW_IN, now),
-    };
-    let ring = pairsheet::status(cv, f, page::CODE_TOP + page::CODE + page::STATUS, &w, now);
-    // the key: there while it waits, fading where it stands when it pairs
-    let keyed = |m: pairsheet::Mode| if pairsheet::keyed(m) { 1. } else { 0. };
-    let seen = from.map_or(keyed(step), |(was, k)| keyed(was) + (keyed(step) - keyed(was)) * k);
-    let word = if w.swap.is_empty() { from.map_or("", |(was, _)| pairsheet::words(was, &mac, up).swap) } else { w.swap };
-    pairsheet::grey_key(cv, f, studio_foot_key(), word, press == Some(Press::Foot), seen);
-    draw_sides(a, cv, &d);
-    draw_notice(a, cv, f, &d, !fp::look().dark);
-    view.studio_drawn.set(from.is_none().then_some(pairsheet::Drawn { mode: step, relay: up, press: None, ring, big }));
-    PairDrawn { mode, plate: 0., high: 0., relay: 0., row: 0., cut: None, spinning: !up, code_whole: true }
-}
-
-/// What moves on the Studio page now: a step crossing over and news it has not drawn yet move it
-/// whole; its turning rings are its parts.
-fn pairing_studio_motion(a: &Agent) -> Motion {
-    let edit = &a.composer;
-    if !edit.sides_off.get() && edit.sides.borrow().edge.phase != fp::edge::Phase::Idle {
-        return Motion::Whole;
-    }
-    if edit.pair.steps.crossing(Instant::now()) {
-        return Motion::Whole;
-    }
-    let (Some(d), Some(_)) = (edit.pair.studio_drawn.get(), edit.pair.drawn.get()) else { return Motion::Whole };
-    if d.mode != studio_step(pair_mode(a)) || d.relay != a.relay_shown() {
-        return Motion::Whole;
-    }
-    if fp::look().is("reduce", "on") {
-        return Motion::Still;
-    }
-    if d.ring.is_some() || d.big.is_some() { Motion::Parts } else { Motion::Still }
-}
-
 /// Pairing the agent with a Mac (HANDOFF round 26, os/apps/handset.js `pairing`): the key that
 /// closes, a two-line heading, the plate (the code in dots on a light plate 3.6 modules high,
 /// the camera's view, or the agent's ring while it pairs), the steps counted in a box, the
 /// relay's state in a list of one row, and at the foot one key. Drawn whole at `now`; what it
 /// drew where is returned for the frames that draw only its moving parts (`pairing_parts`).
 fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairDrawn {
-    if studio::on() {
-        return pairing_studio(a, cv, f, now);
-    }
     let d = pair_dress();
     let theme = pair_theme();
     let mode = pair_mode(a);
-    // (9 Dec) in Studio a white page of the system's own (round 42, studio.rs)
-    let in_studio = studio::on();
     cv.fill(cv.bounds(), d.chassis);
     let press = a.composer.press;
     let tone = |p: Press| if press == Some(p) { d.key_pressed } else { d.key };
-    if in_studio {
-        studio::pair_close(cv, HEAD_KEY, &d, press == Some(Press::Close));
-    } else {
-        square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-down", tone(Press::Close), d.ink_1, press == Some(Press::Close));
-    }
+    square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-down", tone(Press::Close), d.ink_1, press == Some(Press::Close));
     if a.emulator && mode == Pairing::Code {
         let (x, y, w, h) = local_key(f, a);
         fp::plate(cv, fp::bounds(x, y, w, h), tone(Press::Local));
@@ -1587,33 +1399,18 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     let (primary, secondary, list) = pair_words(mode, &name);
     let laid = pair_layout(f, mode, &secondary, &[list[0].as_str(), list[1].as_str()]);
     // the heading (fp-heading size lg) 16 under the key, at the inset
-    if in_studio {
-        // (Studio: centred, 17/22)
-        studio::pair_heading(cv, f, &d, primary, &laid.rows, laid.head);
-    } else {
-        let head = fp::t().readout_md;
-        f.label(cv, head, primary, tokens::layout::INSET, laid.head, d.ink_1);
-        for (i, row) in laid.rows.iter().enumerate() {
-            f.label(cv, head, row, tokens::layout::INSET, laid.head + head.line * (i + 1) as f32, d.ink_3);
-        }
+    let head = fp::t().readout_md;
+    f.label(cv, head, primary, tokens::layout::INSET, laid.head, d.ink_1);
+    for (i, row) in laid.rows.iter().enumerate() {
+        f.label(cv, head, row, tokens::layout::INSET, laid.head + head.line * (i + 1) as f32, d.ink_3);
     }
     // the plate: as wide as the boxes, corner 8; square, but for the code 3.6 modules high
-    // (Studio: a grey tile 8 in, 344 across, corner 23)
-    let (px, py, side) = if in_studio { (studio::PAIR_X, laid.plate, studio::PAIR_W) } else { (tokens::layout::MARGIN, laid.plate, FULL) };
-    let corner = if in_studio { fp::studio::ROW_RADIUS } else { fp::look().corner.tile };
-    let plate = |cv: &mut Canvas, h: f32, fill: u32| {
-        if in_studio { fp::studio::tile(cv, px, py, side, h, fill) } else { fp::tile(cv, fp::bounds(px, py, side, h), fill) }
-    };
+    let (px, py, side) = (tokens::layout::MARGIN, laid.plate, FULL);
+    let corner = fp::look().corner.tile;
+    let plate = |cv: &mut Canvas, h: f32, fill: u32| fp::tile(cv, fp::bounds(px, py, side, h), fill);
     let view = &a.composer.pair;
-    if mode == Pairing::Code {
-        if view.code_shown.get().is_none() {
-            view.code_shown.set(Some(now));
-        }
-    } else {
-        view.code_shown.set(None);
-    }
     let up = a.relay_shown();
-    let mut drawn = PairDrawn { mode, plate: py, high: laid.high, relay: laid.relay, row: laid.row, cut: laid.cut, spinning: !up, code_whole: true };
+    let drawn = PairDrawn { mode, plate: py, high: laid.high, relay: laid.relay, row: laid.row, cut: laid.cut, spinning: !up };
     let mut ring = view.ring.borrow_mut();
     if mode != Pairing::Pairing {
         ring.hide();
@@ -1624,17 +1421,14 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
             // always light, whatever the screen's colours: a scanner needs dark on light
             let (ink, paper) = code_tones(theme);
             plate(cv, laid.high, paper);
-            let shown = view.code_age(now);
             if let Some(code) = view.code(&a.pairing_url()).as_ref() {
                 let (x, y, high) = drawn.code();
-                code.draw(cv, x, y, high, ink, paper, shown);
+                code.draw(cv, x, y, high, ink, paper);
             }
-            drawn.code_whole = shown.is_none_or(|t| t >= super::code::arrival());
         }
         Pairing::Scan | Pairing::NoCamera => {
-            // (Studio: the camera's view on the grey tile, the marks and the words in its inks)
-            let dark = if in_studio { d } else { theme.dark };
-            plate(cv, side, if in_studio { d.key } else { dark.recess });
+            let dark = theme.dark;
+            plate(cv, side, dark.recess);
             if mode == Pairing::Scan {
                 draw_camera(cv, a.preview.as_ref(), px, py, side);
                 round_corners(cv, px, py, side, side, corner, d.chassis);
@@ -1649,30 +1443,21 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
             // the agent's ring of fine dust, 96 across, in the accent, its brighter part
             // running round (`createOrb(…, { points: 640, form: 'ring', fine: true })`, think)
             let (x, y) = drawn.ring_at();
-            ring.step(dust::Mode::Think, 0., now);
-            ring.dust.draw(cv, x, y, PAIRING_RING, d.accent);
+            ring.step(ring::Mode::Think, 0., now);
+            ring.draw(cv, x, y, PAIRING_RING, d.accent);
         }
     }
     drop(ring);
     // the steps, counted
-    if in_studio {
-        studio::pair_steps(cv, f, &d, laid.steps, &laid.step_rows);
-    } else {
-        steps(cv, f, &d, laid.steps, &laid.step_rows);
-    }
+    steps(cv, f, &d, laid.steps, &laid.step_rows);
     // the relay's state: a list of one row with a lamp, or a small ring while it is reached
     let label = fp::t().label;
     let (ry, rh) = (laid.relay, laid.row);
     let said = if up { "Relay connected" } else { "Connecting to the relay" };
     let lamp = tokens::size::LAMP_MD;
-    let lamp_at = if in_studio {
-        studio::pair_relay(cv, f, &d, ry, said);
-        studio::relay_trail(ry, lamp)
-    } else {
-        fp::tile(cv, fp::bounds(tokens::layout::MARGIN, ry, FULL, rh), d.key);
-        f.label(cv, label, said, tokens::layout::MARGIN + tokens::layout::PAD_LG, ry + (rh - label.line) / 2., d.ink_1);
-        (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - lamp / 2., ry + rh / 2.)
-    };
+    fp::tile(cv, fp::bounds(tokens::layout::MARGIN, ry, FULL, rh), d.key);
+    f.label(cv, label, said, tokens::layout::MARGIN + tokens::layout::PAD_LG, ry + (rh - label.line) / 2., d.ink_1);
+    let lamp_at = (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - lamp / 2., ry + rh / 2.);
     if up {
         fp::parts::lamp(cv, lamp_at.0, lamp_at.1, lamp, d.active);
     } else {
@@ -1682,11 +1467,7 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     cv.reset_clip();
     if laid.cut.is_some() {
         let (word, glyph) = if mode == Pairing::Code { ("Scan the Mac’s code", "camera") } else { ("Show my code instead", "qr") };
-        if in_studio {
-            studio::pair_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot));
-        } else {
-            large_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot), &d);
-        }
+        large_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot), &d);
     }
     draw_sides(a, cv, &d);
     draw_notice(a, cv, f, &d, !fp::look().dark);
@@ -1694,9 +1475,9 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
 }
 
 /// The code's dots and its paper: always dark on light, whatever the screen's colours (a scanner
-/// needs dark on light); in Studio black on the grey tile (looks.css `.hs-plate`: #F0F0F0, #000).
+/// needs dark on light).
 fn code_tones(theme: &fp::themes::Theme) -> (u32, u32) {
-    if studio::on() { (fp::studio::INK, fp::studio::TILE) } else { (theme.light.ink_1, theme.light.key) }
+    (theme.light.ink_1, theme.light.key)
 }
 
 /// The large key of a deck in a dress of its own (parts::large_key takes the phone's boxes):
@@ -1725,9 +1506,6 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
 }
 /// The conversation as it stands at `now` (the frame's time).
 fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
-    if studio::on() {
-        return studio::draw(a, cv, f, fonts, now);
-    }
     cv.fill(cv.bounds(), fp::look().opposite.chassis);
     let edit = &a.composer;
     // (the log and the first screen say again where their rings stand, if they stand)
@@ -1759,8 +1537,8 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
             ring.step(mode, level, now);
             let dress = &fp::look().opposite;
             let x = tokens::layout::MARGIN + FIRST_INSET;
-            ring.dust.draw(cv, x, first.ring, FIRST_SIDE, if accent { dress.accent } else { dress.ink_1 });
-            edit.first_drawn.set(Some(RingDrawn { x, y: first.ring, side: FIRST_SIDE, window, corners: false, word: false }));
+            ring.draw(cv, x, first.ring, FIRST_SIDE, if accent { dress.accent } else { dress.ink_1 });
+            edit.first_drawn.set(Some(RingDrawn { x, y: first.ring, side: FIRST_SIDE, window, corners: false }));
         } else {
             ring.hide();
         }
@@ -1911,7 +1689,7 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
     if !edit.message.is_empty() {
         f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., fp::look().opposite.ink_2)
     }
-    a.models.draw(cv,f,tools_y,false);
+    a.models.draw(cv, f, tools_y);
     if !edit.typing {
         fp::home_indicator(cv)
     }
@@ -2000,13 +1778,17 @@ fn popped(edit: &Composer, cv: &mut Canvas, plates: &[(violet::Rect, f32, u32)],
 /// round 27: on the glide). Pairing done, it goes down off the conversation (the last picture
 /// of it); unpaired, it comes up over the conversation, both drawn as they are.
 pub fn frame(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
-    frame_at(a, cv, f, fonts, Instant::now())
+    // (at the picture's own instant on the panel's grid, not at the moment the loop woke: what goes with a finger is to go as even as the pictures come)
+    frame_at(a, cv, f, fonts, violet::frame::time())
 }
 
 fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
     if let Some(s) = a.sheet.as_ref() {
         edit_drawn_clear(a);
         return pairsheet::draw(a, s, cv, f, now);
+    }
+    if pages::on() {
+        return pages::draw(a, cv, f, now);
     }
     let edit = &a.composer;
     let paired = a.paired();
@@ -2018,11 +1800,6 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
                 let mut last = Canvas::new(cv.w, cv.h);
                 last.copy_rows(cv, 0, cv.h as i32);
                 *edit.pane_under.borrow_mut() = Some(last);
-            }
-            if !paired {
-                // a new pane: its code arrives anew, ring by ring (Studio: its first step whole)
-                edit.pair.code_shown.set(None);
-                edit.pair.steps.reset();
             }
             pane.go(!paired, now);
         }
@@ -2051,9 +1828,6 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
         pairing_at(a, &mut s, f, now);
         motion::lowered(cv, &s, 0, down);
     }
-    if drawn.is_none() {
-        edit.pair.studio_drawn.set(None);
-    }
     edit.pair.drawn.set(drawn);
     if !(alone && paired) {
         edit.pending_drawn.set(None);
@@ -2078,13 +1852,13 @@ fn talking(a: &Agent) -> bool {
 /// The ring over the first words: ink while it listens, the accent while it thinks and speaks.
 /// The screen open, the agent is with you: at rest it listens (agent.js `set('listening')`),
 /// with your voice in it only while you talk here.
-fn first_state(a: &Agent) -> (dust::Mode, f32, bool) {
+fn first_state(a: &Agent) -> (ring::Mode, f32, bool) {
     if a.activity == Activity::Thinking {
-        (dust::Mode::Think, 0., true)
+        (ring::Mode::Think, 0., true)
     } else if a.speaking || a.activity == Activity::Speaking {
-        (dust::Mode::Speak, a.out_level, true)
+        (ring::Mode::Speak, a.out_level, true)
     } else {
-        (dust::Mode::Listen, if talking(a) { a.level } else { 0. }, false)
+        (ring::Mode::Listen, if talking(a) { a.level } else { 0. }, false)
     }
 }
 
@@ -2129,7 +1903,8 @@ impl Agent {
     /// The picker uses the shared keyboard's complete gesture handling, including paging.
     pub fn emoji_touch(&mut self, event: &violet::Event) -> bool {
         use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
-        if !matches!(event.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) { return false; }
+        // (on the pages the keyboard has what lands on it, whichever of its layers is open: pages/mod.rs)
+        if pages::on() || !matches!(event.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) { return false; }
         if event.kind == TOUCH_DOWN {
             self.composer.emoji_gesture = self.paired() && self.composer.typing &&
                 self.composer.keys.emoji_open() && event.y >= violet::keyboard::TOP &&
@@ -2149,6 +1924,9 @@ impl Agent {
         if self.sheet.is_some() {
             return self.sheet_down(f, x, y);
         }
+        if pages::on() {
+            return self.page_down(x, y, t_us);
+        }
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let now = std::time::Instant::now();
         let talk = has_talk(self);
@@ -2167,12 +1945,8 @@ impl Agent {
         let caught = scrolling && edit.log.borrow_mut().scroll.down(ly, fp::scroll::stamp(t_us, now), now);
         // the composer's three keys, where compose_tap takes them
         let tools_y = edit.tool_y();
-        let in_studio = studio::on();
-        let key_h = if in_studio { studio::KEY_SIDE } else { 40. };
-        let tool = (paired && !on_keys && (tools_y..tools_y + key_h).contains(&ly)).then(|| {
-            if in_studio {
-                studio::tool_at(lx)
-            } else if lx >= 306. {
+        let tool = (paired && !on_keys && (tools_y..tools_y + 40.).contains(&ly)).then(|| {
+            if lx >= 306. {
                 Some(Press::Send)
             } else if lx >= 268. {
                 Some(Press::Mic)
@@ -2189,22 +1963,10 @@ impl Agent {
             fp::feel::haptic(feel);
         }
         // the keyboard's touches go to the shared keyboard, which feels and draws the key down and
-        // returns what it writes: delete and space at once, a letter as the finger lifts. Send it
-        // returns at once too; here it waits for the lift, so sliding off still holds it back.
+        // returns what it writes: delete at once, a letter and send as the finger lifts.
         let keys = on_keys && paired && !edit.menu && !edit.attachment_menu && edit.dictation.is_none();
-        let mut typed = if keys { edit.keys.touch(violet::device::TOUCH_DOWN, x, y, &edit.draft) } else { Vec::new() };
-        let send = typed.contains(&Key::Go);
-        typed.retain(|k| *k != Key::Go);
-        // (Studio) the suggestions scroll sideways under the finger
-        let top = edit.plate_y(edit.field_rows(f).len());
-        let tips = (in_studio && paired && !talk && !on_keys && !edit.attachment_menu && studio::tip_at(edit, top, lx, ly).is_some()).then(|| {
-            let mut g = edit.tips.get();
-            let v = if g.moving() { g.advance(now) } else { g.value };
-            g.set(v);
-            edit.tips.set(g);
-            v
-        });
-        edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false, keys, send });
+        let typed = if keys { edit.keys.touch(violet::device::TOUCH_DOWN, x, y, &edit.draft) } else { Vec::new() };
+        edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, keys });
         for key in typed {
             self.typed_key(key);
         }
@@ -2214,17 +1976,15 @@ impl Agent {
     /// The finger moved: off a key it lets the key go; in the window, past the slop and more
     /// up and down than across, the conversation follows it one to one.
     pub fn touch_move(&mut self, x: i32, y: i32, t_us: u64) {
+        if pages::on() && self.sheet.is_none() {
+            return self.page_move(x, y, t_us);
+        }
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let edit = &mut self.composer;
         let Some(touch) = edit.touch.as_mut() else { return };
         if touch.keys {
             // (sliding from key to key, a second thumb: the keyboard's own model)
             let typed = edit.keys.touch(violet::device::TOUCH_MOVE, x, y, &edit.draft);
-            // off send, it is let go and sends nothing, even if the finger comes back
-            touch.send &= edit.keys.key_at(x, y) == Some(Key::Go);
-            if !touch.send && edit.keys.pressed == Some(Key::Go) {
-                edit.keys.pressed = None;
-            }
             for key in typed {
                 self.typed_key(key);
             }
@@ -2234,22 +1994,6 @@ impl Agent {
         let (dx, dy) = (lx - touch.x, ly - touch.y);
         if dx.abs().max(dy.abs()) > tokens::press::CANCEL_DISTANCE && (edit.press.take().is_some() | edit.keys.pressed.take().is_some()) {
             self.dirty = true;
-        }
-        if let Some(from) = touch.tips {
-            if !touch.sideways && dx.abs() > tokens::gesture::SLOP && dx.abs() >= dy.abs() {
-                touch.sideways = true;
-            }
-            if touch.sideways {
-                // one to one, and past either end a third as far
-                let most = studio::tips_most();
-                let want = from - dx;
-                let at = if want < 0. { want / 3. } else if want > most { most + (want - most) / 3. } else { want };
-                let mut g = edit.tips.get();
-                g.set(at);
-                edit.tips.set(g);
-                self.dirty = true;
-            }
-            return;
         }
         if !touch.scrolling {
             return;
@@ -2276,8 +2020,11 @@ impl Agent {
             }
             return false;
         }
+        if pages::on() {
+            return self.page_up(t_us);
+        }
         let edit = &mut self.composer;
-        if let Some(touch) = edit.touch.filter(|t| t.keys) {
+        if edit.touch.is_some_and(|t| t.keys) {
             // the letter under the finger is written as it lifts, and send goes if it is still on
             // it; the touch is the keyboard's, so it is no tap
             edit.touch = None;
@@ -2286,9 +2033,6 @@ impl Agent {
             for key in typed {
                 self.typed_key(key);
             }
-            if touch.send {
-                self.typed_key(Key::Go);
-            }
             self.dirty = true;
             return true;
         }
@@ -2296,16 +2040,6 @@ impl Agent {
             self.dirty = true;
         }
         let Some(touch) = edit.touch.take() else { return false };
-        if let (Some(from), true) = (touch.tips, touch.sideways) {
-            // let go: to the nearest suggestion's start, leaning the way it was moved
-            let now = std::time::Instant::now();
-            let mut g = edit.tips.get();
-            let at = g.value;
-            g.to(studio::tips_rest(at, at - from), true, 0., now);
-            edit.tips.set(g);
-            self.dirty = true;
-            return true;
-        }
         if touch.scrolling {
             let now = std::time::Instant::now();
             let mut log = edit.log.borrow_mut();
@@ -2325,6 +2059,7 @@ impl Agent {
     /// conversation is let go as by a lift with no speed (it comes back from past an end), so the
     /// screen is not found pressed or held when it comes back.
     pub fn let_go(&mut self) {
+        self.page_let_go();
         let edit = &mut self.composer;
         edit.keys.cancel_emoji_touch();
         if edit.emoji_gesture {
@@ -2345,74 +2080,180 @@ impl Agent {
         }
     }
 
+    /// It is taken back: what was written before stands there alone again.
+    /// What was dictated is not wanted.
     pub fn cancel_dictation(&mut self) {
-        if let Some(d) = self.composer.dictation.take() {
-            self.send_json(serde_json::json!({"t":"dictation","action":"cancel","id":d.token}));
+        let late = self.composer.late.take().map(|l| l.it);
+        let now = self.composer.dictation.take();
+        for d in late.iter().chain(&now) {
+            self.tell_dictation(d.cancel());
+        }
+        if now.is_some() {
+            self.composer.view.dictation_undone(&self.composer.draft);
+            self.update_mic();
+        }
+    }
+    /// It ends here with what was understood by now: that stays in the field. The words that are still on their way come in at their place
+    /// (`dictate::Late`), also when somebody types already or looks at another page.
+    pub(crate) fn take_dictation(&mut self) {
+        let Some(mut d) = self.composer.dictation.take() else { return };
+        let before = self.composer.draft.clone();
+        self.keep_dictated(&d.heard);
+        if d.owes() && self.session.is_some() && self.composer.late.is_none() {
+            d.finish(crate::dictate::now());
+            self.composer.late = Some(crate::dictate::Late { it: d, before, with: self.composer.draft.clone() });
+        } else {
+            self.tell_dictation(d.cancel());
+        }
+    }
+    fn keep_dictated(&mut self, heard: &str) {
+        let edit = &mut self.composer;
+        edit.draft = crate::dictate::joined(&edit.draft, heard, crate::chat::MOST_WRITTEN.saturating_sub(edit.rest.len()));
+        if !heard.trim().is_empty() {
+            edit.draft.push_str(crate::dictate::between(&edit.draft, &edit.rest));
+        }
+        self.composer.view.dictation_left(&self.composer.draft);
+        self.update_mic();
+        self.dirty = true;
+    }
+    /// The last words of a dictation that ended earlier are there, or never will be.
+    fn late_is_there(&mut self) {
+        let Some(late) = self.composer.late.take() else { return };
+        let most = crate::chat::MOST_WRITTEN.saturating_sub(self.composer.rest.len());
+        if let Some(text) = late.put(&self.composer.draft, most) {
+            self.composer.draft = text;
+            self.dirty = true;
+        }
+        if late.it.sends {
+            self.page_send();
+        }
+    }
+    /// What the Mac is to hear of a dictation, and be told of it.
+    fn tell_dictation(&mut self, all: impl IntoIterator<Item = crate::dictate::Tell>) {
+        use crate::dictate::Tell;
+        let of = |action: &str, id: u32| serde_json::json!({"t":"dictation","action":action,"id":id});
+        for tell in all {
+            match tell {
+                Tell::Start(id) => self.send_json_sure(of("start", id)),
+                Tell::Sound(id, pcm) => self.send(0x25, &[&id.to_le_bytes()[..], &pcm].concat()),
+                // (by the same way as the sound, which it may not overtake)
+                Tell::Finish(id, false) => self.send_json(of("finish", id)),
+                Tell::Finish(id, true) => self.send_json_sure(of("finish", id)),
+                Tell::Cancel(id) => self.send_json(of("cancel", id)),
+            }
+        }
+    }
+    /// Sound from the microphone while one dictates, its loudest sample `peak`.
+    pub(crate) fn dictated(&mut self, pcm: Vec<u8>, peak: u16) {
+        let Some(d) = self.composer.dictation.as_mut().filter(|_| self.focused) else { return };
+        if !d.finishing {
+            // (the pages draw what hears a voice in every frame: no news)
+            self.level = (f32::from(peak) / 4800.).clamp(0., 1.);
+            self.dirty |= !pages::on();
+        }
+        let tell = d.sound(pcm, peak, crate::dictate::now());
+        self.tell_dictation(tell);
+    }
+    /// Once a pass of the loop: what is dictated goes on (dictate.rs), also when the Mac says nothing.
+    pub(crate) fn step_dictation(&mut self, now: Instant) {
+        use crate::dictate::Now;
+        let here = self.session.is_some();
+        let number = || u32::from_le_bytes(super::secure::random());
+        // (one after the other: the Mac writes down one thing at a time)
+        if let Some(late) = self.composer.late.as_mut() {
+            let (tell, then) = late.it.step(here, now, number);
+            self.tell_dictation(tell);
+            if then != Now::GoesOn {
+                self.late_is_there();
+            }
+        } else if let Some(d) = self.composer.dictation.as_mut() {
+            let (tell, then) = d.step(here, now, number);
+            self.tell_dictation(tell);
+            match then {
+                Now::GoesOn => self.update_mic(),
+                Now::Take => self.dictation_is_there(),
+                Now::Broke(why) => self.dictation_broke(why),
+            }
+        }
+    }
+    /// All of it is there: it stays in the field, or goes.
+    fn dictation_is_there(&mut self) {
+        let Some(d) = self.composer.dictation.take() else { return };
+        self.keep_dictated(&d.heard);
+        if !pages::on() {
+            self.composer.typing = true;
+        }
+        if d.sends {
+            self.page_send();
+        }
+    }
+    /// It cannot go on: what was understood stays, and one reads why.
+    fn dictation_broke(&mut self, why: &str) {
+        let Some(d) = self.composer.dictation.take() else { return };
+        self.tell_dictation(d.cancel());
+        self.keep_dictated(&d.heard);
+        self.composer.message = why.chars().take(100).collect();
+        self.dirty = true;
+    }
+    /// Nobody listens any more; the last words may still come.
+    pub(crate) fn finish_dictation(&mut self) {
+        if let Some(d) = self.composer.dictation.as_mut() {
+            d.finish(crate::dictate::now());
             self.update_mic();
         }
     }
     fn dictate(&mut self) {
         // the microphone key (agent.js: felt as it is let go, too)
         fp::feel::haptic("press");
-        if let Some(d) = self.composer.dictation.as_mut() {
-            if !d.finishing {
-                d.ready = false;
-                d.finishing = true;
-                let token = d.token;
-                self.update_mic();
-                self.send_json(serde_json::json!({"t":"dictation","action":"finish","id":token}));
+        match self.composer.dictation.as_mut() {
+            // (one that waits for its last word goes on: that comes first)
+            Some(d) if d.finishing => {
+                d.goes_on();
+                return self.update_mic();
             }
-            return;
+            Some(_) => return self.finish_dictation(),
+            None => {}
         }
         if self.session.is_none() {
-            self.composer.message = "Waiting for the paired Mac".into();
+            self.composer.message = if pages::on() { "Your Mac writes it down, and it is not there right now." } else { "Waiting for the paired Mac" }.into();
             return;
         }
-        let token = u32::from_le_bytes(super::secure::random());
-        self.end_voice_session(true);
-        self.composer.typing = false;
+        // (one hears one or the other; an answer that is being written goes on)
+        if self.home_session || self.speaking {
+            self.end_voice_session(true);
+        }
+        // (the keyboard stays where it is: nothing moves but what is said)
+        if !pages::on() {
+            self.composer.typing = false;
+        }
         self.composer.message.clear();
-        self.composer.dictation = Some(Dictation {
-            token,
-            ready: false,
-            finishing: false,
-            heard: String::new(),
-            began: std::time::Instant::now(),
-        });
-        self.send_json(serde_json::json!({"t":"dictation","action":"start","id":token}));
+        let now = crate::dictate::now();
+        self.composer.dictation = Some(Dictation::new(u32::from_le_bytes(super::secure::random()), now));
+        self.step_dictation(now);
+        self.update_mic();
     }
     pub fn dictation_reply(&mut self, packet: &serde_json::Value) {
-        let Some(d) = self.composer.dictation.as_mut() else {
-            return;
-        };
-        if packet["id"].as_u64() != Some(u64::from(d.token)) {
-            return;
-        }
-        if let Some(text) = packet["text"].as_str() {
-            d.heard = text.chars().take(1024).collect();
-        }
-        if packet["ready"] == true && !d.finishing {
-            d.ready = true;
-        }
+        let now = crate::dictate::now();
+        let id = packet["id"].as_u64();
+        let late = self.composer.late.as_ref().is_some_and(|l| Some(u64::from(l.it.token)) == id);
+        let of = if late { self.composer.late.as_mut().map(|l| &mut l.it) } else { self.composer.dictation.as_mut() };
+        let Some(d) = of.filter(|d| Some(u64::from(d.token)) == id) else { return };
+        let text: String = packet["text"].as_str().unwrap_or("").chars().take(crate::chat::MOST_WRITTEN).collect();
+        let tell = if packet["ready"] == true { d.opens(now) } else { Vec::new() };
+        let mut over = false;
         if packet["final"] == true {
-            let text = std::mem::take(&mut d.heard);
-            self.composer.dictation = None;
-            self.composer.typing = true;
-            if !text.trim().is_empty() {
-                let draft = &mut self.composer.draft;
-                if !draft.is_empty() && draft.len() < 1024 {
-                    draft.push(' ')
-                }
-                for ch in text.trim().chars() {
-                    if draft.len() + ch.len_utf8() > 1024 {
-                        break;
-                    }
-                    draft.push(ch)
-                }
-            }
-            if let Some(error) = packet["error"].as_str() {
-                self.composer.message = error.chars().take(100).collect();
-            }
+            over = d.ends(&text, now);
+        } else {
+            d.hears(&text, false, now);
+        }
+        // (it cannot write anything down, and says why; or nobody said anything, and nobody waits for it any more)
+        let why = packet["error"].as_str().filter(|_| !d.ready || over && d.heard.is_empty()).map(String::from);
+        self.tell_dictation(tell);
+        match (late, why) {
+            (true, _) if over => self.late_is_there(),
+            (false, Some(why)) => self.dictation_broke(&why),
+            (false, None) if over => self.dictation_is_there(),
+            _ => {}
         }
         self.update_mic();
         self.dirty = true;
@@ -2420,6 +2261,7 @@ impl Agent {
     /// The keyboard's own time, as at `now`: a held delete repeats (letters, then words, #181)
     /// and the letter over a lifted finger goes.
     pub fn tick_keys(&mut self, now: Instant) {
+        self.page_keys_tick(now);
         if !self.composer.typing {
             return;
         }
@@ -2432,19 +2274,27 @@ impl Agent {
 
     pub fn typed_key(&mut self, key: Key) {
         if self.composer.dictation.is_some() {
-            return;
+            if !pages::on() {
+                return;
+            }
+            if key == Key::Go {
+                return self.send_dictated();
+            }
+            // whoever types has said what there was to say
+            self.take_dictation();
         }
         if self.composer.keys.emoji_search_input(key) { self.dirty = true; return; }
         if key == Key::Go {
             self.send_draft()
         } else {
-            self.composer
-                .keys
-                .press(key, &mut self.composer.draft, 1024);
+            self.hold_key(key);
         }
         self.dirty = true
     }
     fn send_draft(&mut self) {
+        if pages::on() {
+            return self.page_send();
+        }
         if self.models.blocks_send() {
             self.composer.message = if self.models.selected.as_deref() == Some("bro") { "Choose another model to send." } else { "Wait for the model change to finish." }.into();
             return;
@@ -2473,65 +2323,138 @@ impl Agent {
     }
     /// Receive any foreground draft (`/tmp/.faceplate-ask`) or one-tap auto-send
     /// (`/tmp/.faceplate-send`) handoff from built-in image apps.
-    pub fn receive_handoff(&mut self) {
-        self.composer.receive();
-        self.receive_send();
+    /// True: there was one.
+    pub fn receive_handoff(&mut self) -> bool {
+        self.receive_ask_from(&self.handed[0].clone()) | self.receive_send()
+    }
+    pub(crate) fn receive_ask_from(&mut self, path: &str) -> bool {
+        let typed = std::mem::take(&mut self.composer.typing);
+        self.composer.receive_from(path);
+        let some = self.composer.typing;
+        if some {
+            self.type_here();
+            self.composer.view.home();
+            // (which app it is about is read out of the words, and what is missing is asked for: wish.rs)
+            if pages::on() {
+                let apps = self.phone_apps();
+                if let Some((about, wish)) = crate::wish::read(&self.composer.whole(), &apps) {
+                    self.wish_for(about, &wish);
+                }
+            }
+        }
+        self.composer.typing |= typed;
+        some
     }
     /// Pick up `/tmp/.faceplate-send` and immediately submit it (or queue until the Mac session is up).
-    pub fn receive_send(&mut self) {
-        self.receive_send_from(fp::AGENT_SEND);
+    pub fn receive_send(&mut self) -> bool {
+        self.receive_send_from(&self.handed[1].clone())
     }
-    pub(crate) fn receive_send_from(&mut self, path: &str) {
-        let Some(request) = Composer::take_send_from(path) else { return };
+    /// The same between two pictures. While another application is in front whoever left them mostly opens this one with them: they are for the page that comes then, and are not taken a
+    /// moment before that. What still lies there after half a second is taken all the same.
+    pub fn receive_send_later(&mut self) {
+        let lies = !self.focused && std::path::Path::new(&self.handed[1]).exists();
+        self.lies = if lies { self.lies + 1 } else { 0 };
+        if !lies || self.lies > 5 {
+            self.receive_send();
+        }
+    }
+    pub(crate) fn receive_send_from(&mut self, path: &str) -> bool {
+        let Some(request) = Composer::take_send_from(path) else { return false };
         self.submit_handoff(request);
+        true
     }
-    fn submit_handoff(&mut self, request: String) {
-        self.cancel_dictation();
+    pub(crate) fn submit_handoff(&mut self, request: String) {
+        self.submit_as(request.clone(), request);
+    }
+    /// Send `request` to the Mac; in the talk it stands as `shown`, the words the person wrote. False: it was not taken, and one reads why.
+    /// (What stands in the field, or is being dictated, is left alone: it may be something else.)
+    pub(crate) fn submit_as(&mut self, shown: String, request: String) -> bool {
+        let picture = self.composer.view.picture.take();
+        let shown = picture.as_ref().map_or(shown.clone(), |p| format!("{shown}\nWith {}.", p.what));
+        self.take_dictation();
         let previous_chat = self.chat.clone();
         let previous_lines = self.lines.clone();
         if let Err(error) = self.chat.enqueue(request.clone()) {
+            self.composer.view.picture = picture;
             self.composer.message = error.into();
             self.dirty = true;
-            return;
+            return false;
         }
-        self.lines.push((true, request.clone()));
-        if self.lines.len() > crate::chat::CACHE_LINES { self.lines.remove(0); }
+        if let (Some(p), Some(turn)) = (picture, self.chat.pending.last_mut()) {
+            turn.picture = Some(p.path);
+        }
+        self.say_line(true, shown);
         self.chat.error.clear();
         if !self.persist_chat() {
             self.chat = previous_chat;
             self.lines = previous_lines;
             self.composer.message = "Could not save your message. Try Send again.".into();
             self.dirty = true;
-            return;
+            return false;
         }
         fp::feel::haptic("press");
         self.composer.typing = false;
-        self.composer.draft.clear();
+        if !pages::on() {
+            self.composer.wipe();
+        }
         self.composer.attachments.clear();
         self.composer.log.borrow_mut().at_end = true;
+        // something new was asked, here or in another app: it stands on the page of the talk, and what came of the last
+        // thing is no longer the question
+        self.composer.view.home();
+        self.composer.view.outcome = None;
+        self.stopped = false;
+        self.work = Default::default();
         self.pending_send = Some(request);
         self.typed_retry_at = None;
         self.flush_pending_send();
         self.dirty = true;
+        true
     }
     /// A build that failed shows in the chat also when its card is no longer there (scrolled away, a new chat, or
     /// asked for on the Mac): Home only says that it is over.
     pub(crate) fn tell_failed_builds(&mut self) {
         let mut added = false;
         for (number, title) in self.builds.failed() {
+            // (a plan that was built stands in the talk already)
+            if self.asked_here(number) {
+                continue;
+            }
             if self.lines.iter().any(|(user, text)| {
                 *user && MissionCard::from_brief(text).is_some_and(|card| card.number == number)
             }) {
                 continue;
             }
-            self.lines.push((true, format!("VioletOS Mission #{number}: {title}\nCategory: Apps | Tier: \nIssue: https://github.com/Immortal-Protocols/VioletOS/issues/{number}")));
-            if self.lines.len() > 12 {
-                self.lines.remove(0);
-            }
+            self.say_line(true, format!("VioletOS Mission #{number}: {title}\nCategory: Apps | Tier: \nIssue: https://github.com/Immortal-Protocols/VioletOS/issues/{number}"));
             added = true;
         }
         if added {
             self.persist_chat();
+        }
+    }
+    /// A line of the talk, yours or its. Twelve are kept; the first words that were written stay the name of the chat. (While one reads further up the oldest stay a while longer: what one
+    /// reads is not taken away. They go with the first line that is said once the end is seen again.)
+    pub(crate) fn say_line(&mut self, you: bool, text: String) {
+        // (the same words from Violet twice in a row, with nothing between them, are one thing said)
+        if !you && self.lines.last().is_some_and(|l| !l.0 && l.1 == text) {
+            return;
+        }
+        self.lines.push((you, text));
+        self.dirty = true;
+        // (who pulls the page in while a talk goes on finds it as it is)
+        self.behind |= !self.focused && self.composer.view.reads;
+        if self.chat.name.is_empty() {
+            self.chat.name = crate::chats::title(&self.lines);
+        }
+        self.chat.at = violet::time::now_utc();
+        let reads = pages::on() && !self.composer.log.borrow().at_end;
+        let over = self.lines.len().saturating_sub(if reads { crate::chat::CACHE_LINES } else { 48 });
+        self.lines.drain(..over);
+    }
+    pub(crate) fn save_chats(&mut self) {
+        let pairing = self.saved.screenshot_pairing().unwrap_or_default();
+        if let Err(error) = self.chats.save(&pairing) {
+            println!("agent: could not save the chats: {error}");
         }
     }
     pub(crate) fn persist_chat(&mut self) -> bool {
@@ -2569,7 +2492,7 @@ impl Agent {
             *timeline = crate::chat::Timeline::new(timeline.id.clone(), total);
             self.lines.clear();
         }
-        timeline.total = total;
+        (timeline.total, timeline.ours) = (total, false);
         self.typed_status_supported = true;
         let need = timeline.request(true);
         if !self.persist_chat() {
@@ -2661,6 +2584,10 @@ impl Agent {
         self.dirty = true;
     }
     fn update_chat_message(&mut self) {
+        if pages::on() {
+            // (it stands under the message itself: pages/talk.rs)
+            return self.composer.message.clear();
+        }
         self.composer.message = if !self.chat.error.is_empty() {
             self.chat.error.clone()
         } else if !self.chat.pending.is_empty() {
@@ -2671,7 +2598,8 @@ impl Agent {
     }
     /// Retry stable IDs only after the Mac advertises acknowledgement support.
     pub fn flush_pending_send(&mut self) {
-        if self.models.blocks_send() { return }
+        // (a message goes after a change of model on the same way, so the Mac has the change first)
+        if self.models.blocks_send() && (!pages::on() || self.models.selected.as_deref() == Some("bro")) { return }
         if self.session.is_some() {
             let need = self.chat.timeline.as_mut().and_then(|t| t.request(false));
             if let Some(need) = need { self.send_json_sure(need); }
@@ -2679,13 +2607,16 @@ impl Agent {
         if self.chat.pending.is_empty() && !self.chat.reset_pending { return }
         self.update_chat_message();
         // Wait for the Mac's authoritative timeline before sending a queued ID.
-        if self.chat.timeline.is_none() { return }
+        if self.chat.timeline.is_none() && self.mac_chats { return }
         if self.session.is_none() || !self.typed_status_supported { return }
         if self.typed_retry_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) { return }
         self.typed_retry_at = Some(Instant::now());
         if self.chat.timeline.is_some() {
             if let Some(turn) = self.chat.pending.first().cloned() {
-                self.send_json_sure(serde_json::json!({"t":"chat_say","id":self.chat.conversation,"mid":turn.id,"text":turn.text}));
+                let mut say = serde_json::json!({"t":"chat_say","id":self.chat.conversation,"mid":turn.id,"text":turn.text});
+                // (one that began here: the Mac makes it with its first line)
+                if self.chat.timeline.as_ref().is_some_and(|t| t.ours) { say["new"] = true.into(); }
+                self.send_json_sure(say);
             }
             return;
         }
@@ -2694,7 +2625,20 @@ impl Agent {
             return;
         }
         if let Some(turn) = self.chat.pending.first().cloned() {
-            self.send_json_sure(serde_json::json!({"t":"typed","text":turn.text,"message_id":turn.id,"conversation_id":self.chat.conversation}));
+            self.halt.asked();
+            let mut typed = serde_json::json!({"t":"typed","text":turn.text,"message_id":turn.id,"conversation_id":self.chat.conversation});
+            // its picture goes first, once a connection; a Mac that has only a part of it says so
+            if let Some(data) = turn.picture.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|_| self.mac_tells) {
+                let number = crate::look::number(&turn.id);
+                if self.picture_sent != turn.id {
+                    for piece in crate::look::pieces(number, &data) {
+                        self.send(0x42, &piece);
+                    }
+                    self.picture_sent = turn.id.clone();
+                }
+                typed["picture"] = number.into();
+            }
+            self.send_json_sure(typed);
         }
         self.dirty = true;
     }
@@ -2705,33 +2649,47 @@ impl Agent {
         self.start_conversation(Some(id));
     }
     /// A new conversation (the reference draws the log anew).
-    fn new_conversation(&mut self) { self.start_conversation(None); }
-    fn start_conversation(&mut self, scope: Option<&str>) {
+    pub(crate) fn new_conversation(&mut self) { self.start_conversation(None); }
+    /// False when it could not be written down, and then the old one goes on.
+    fn start_conversation(&mut self, scope: Option<&str>) -> bool {
         let old_chat = self.chat.clone();
         let old_lines = self.lines.clone();
         self.chat.reset();
         if let Some(scope) = scope { self.chat.conversation = scope.into(); }
+        if self.chat.timeline.is_some() { self.chat.timeline = Some(crate::chat::Timeline::begun(self.chat.conversation.clone())); }
         self.lines.clear();
         if !self.persist_chat() {
             self.chat = old_chat; self.lines = old_lines;
             self.composer.message = "Could not save the new chat. Try again.".into();
             self.dirty = true;
-            return;
+            return false;
         }
+        // the one that went on is kept
+        self.chats.keep(&old_chat.conversation, &old_chat.name, old_chat.at, &old_lines);
+        self.chats.had(&old_chat.conversation, &old_chat.was);
+        self.save_chats();
+        self.work = Default::default();
+        self.worked.clear();
+        self.stopped = false;
         let edit = &mut self.composer;
+        edit.view.outcome = None;
         edit.log.borrow_mut().at_end = true;
-        edit.draft.clear();
-        edit.attachments.clear();
         edit.message.clear();
-        edit.typing = false;
+        // (one that the Mac began takes nothing out of the field: somebody may be writing there, or saying it)
+        if scope.is_none() || !pages::on() {
+            edit.wipe();
+            edit.attachments.clear();
+            edit.typing = false;
+            self.cancel_dictation();
+        }
         self.pending_send = None;
-        self.cancel_dictation();
         self.lines.clear();
         self.partial = None;
         self.stop_speaking(true);
         self.activity = Activity::Listening;
         self.typed_retry_at = None;
         self.flush_pending_send();
+        true
     }
 
     /// Handle a tap on the orange voice/stop key when no draft or attachments are queued.
@@ -2745,7 +2703,10 @@ impl Agent {
     }
 
     pub fn compose_tap(&mut self, x: i32, y: i32, f: &Typography) {
-        if self.model_tap(x as f32/2.,y as f32/2.,self.composer.tool_y(),studio::on()) { return }
+        if pages::on() {
+            return; // (a page did it as the finger lifted: `page_up`)
+        }
+        if self.model_tap(x as f32 / 2., y as f32 / 2., self.composer.tool_y()) { return }
         let edit = &mut self.composer;
         let (lx, ly) = (x as f32 / 2., y as f32 / 2.);
         if edit.attachment_menu {
@@ -2782,46 +2743,6 @@ impl Agent {
         }
         let tools_y = edit.tool_y();
         let top = edit.plate_y(edit.field_rows(f).len());
-        if studio::on() {
-            let talk = has_talk(self);
-            let edit = &mut self.composer;
-            let bottom = tools_y + studio::KEY_SIDE + tokens::space::S8;
-            let key = if (tools_y..tools_y + studio::KEY_SIDE).contains(&ly) { studio::tool_at(lx) } else { None };
-            let mut tip = None;
-            if edit.typing && y >= violet::keyboard::TOP {
-                if let Some(k) = edit.keys.key_for_text(x, y, &edit.draft) {
-                    self.typed_key(k)
-                }
-            } else if ly >= top && ly < bottom {
-                let chip = (!edit.attachments.is_empty() && ly < top + 34.).then(|| edit.chips(f).into_iter().find(|(_, x, w)| lx >= *x && lx < *x + *w)).flatten();
-                if let Some((index, _, _)) = chip {
-                    edit.attachments.retain(|i| *i != index);
-                } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
-                    self.send_draft()
-                } else if key == Some(Press::Send) && edit.dictation.is_none() {
-                    self.toggle_voice();
-                    if self.home_session {
-                        violet::home();
-                    }
-                } else if key == Some(Press::Mic) {
-                    self.dictate()
-                } else if key == Some(Press::Plus) {
-                    edit.attachment_menu = true
-                } else {
-                    edit.typing = true;
-                    edit.message.clear()
-                }
-            } else if !talk {
-                tip = studio::tip_at(edit, top, lx, ly);
-            }
-            if let Some(i) = tip {
-                let tip = TIPS[i];
-                self.composer.draft = format!("{} {}", tip.0, tip.1);
-                self.send_draft()
-            }
-            self.dirty = true;
-            return;
-        }
         if edit.typing && y >= violet::keyboard::TOP {
             if let Some(k) = edit.keys.key_for_text(x, y, &edit.draft) {
                 self.typed_key(k)
@@ -2882,6 +2803,14 @@ impl Agent {
 pub(crate) fn classic() -> std::sync::MutexGuard<'static, ()> {
     let held = violet::faceplate::look::hold_worn();
     violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+    held
+}
+
+/// Studio, the design in use, worn for the whole of a test in the same way.
+#[cfg(test)]
+pub(crate) fn studio() -> std::sync::MutexGuard<'static, ()> {
+    let held = violet::faceplate::look::hold_worn();
+    violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
     held
 }
 
@@ -2950,18 +2879,18 @@ mod tests {
         assert_eq!(first.tips, 494.);
         assert_eq!(first.ring, 254.);
         assert_eq!(first.heading - first.ring, 147.5);
-        // (9 Dec: the iPhone's keyboard, 5.55 taller than 8 Dec's, so the text box rides at 518.45)
+        // (the keyboard's own height: 14 + 4 x 42 + 3 x 8 + 12 and the foot)
         c.typing = true;
         // the keyboard glides up; once there, the text box rides on it
         let now = Instant::now();
         assert_eq!(c.keyboard_at(now), 0.);
         let rising = c.keyboard_at(now + std::time::Duration::from_millis(16));
-        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 518.45, "{rising}");
+        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 518., "{rising}");
         // nine tenths of the way or more after one response, not yet at rest
         let most = c.keyboard_at(now + std::time::Duration::from_secs_f32(fp::spring::GLIDE_OPEN));
-        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 518.45, "{most}");
+        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 518., "{most}");
         c.keyboard_at(now + std::time::Duration::from_secs(2));
-        assert!((c.tool_y() - 518.45).abs() < 0.01, "{}", c.tool_y());
+        assert!((c.tool_y() - 518.).abs() < 0.01, "{}", c.tool_y());
         let up = c.first(&f);
         // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing;
         // round 35, no row of keys over it: the ring at 64)
@@ -3031,56 +2960,6 @@ mod tests {
         assert!((port - design).abs() <= 0.501, "{what}: the port has {port}, the design {design}");
     }
 
-    /// (9 Dec) Studio's white pairing page (studio.rs) where the design has it: studio-pair.json,
-    /// but for the code's tile 291.6 high, as the owner's settings (gaps 4) make it on localhost,
-    /// where the picture (no gap set) has 294.3; everything under it is 2.7 higher.
-    #[test]
-    fn the_studio_pairing_page_stands_where_the_design_has_it() {
-        let _look = classic();
-        let f = Typography::load();
-        let (primary, secondary, list) = pair_words(Pairing::Code, "Studio Mac");
-        let laid = pair_layout_in(true, &f, Pairing::Code, &secondary, &[list[0].as_str(), list[1].as_str()]);
-        let lower = 294.3 - 291.6;
-        near(laid.head, 112., "Pair");
-        assert_eq!(laid.rows, ["with your Mac"]);
-        near(laid.plate, 172., "the code's tile");
-        near(laid.high, 291.6, "its height");
-        near(laid.steps, 482.3 - lower, "the steps");
-        near(laid.steps_high, 112., "their height");
-        near(laid.relay, 610.3 - lower, "the relay's row");
-        near(laid.row, 64., "its height");
-        assert_eq!(foot_key_in(true), (12., 725., 336., 63.));
-        let (lx, ly) = studio::relay_trail(laid.relay, tokens::size::LAMP_MD);
-        near(lx - 5., 312., "the lamp");
-        near(ly - 5., 637.3 - lower, "the lamp");
-        let Some(design) = reference("studio-pair") else { return };
-        let (x, y, w, h) = part(&design, "div.hs-plate", None);
-        assert_eq!((x, w), (studio::PAIR_X, studio::PAIR_W));
-        near(laid.plate, y, "the code's tile");
-        near(laid.high + lower, h, "its height");
-        let (x, y, w, h) = part(&design, "div.hs-steps", None);
-        assert_eq!((x, w), (studio::PAIR_X, studio::PAIR_W));
-        near(laid.steps + lower, y, "the steps");
-        near(laid.steps_high, h, "their height");
-        let (x, y, w, h) = part(&design, "fp-row.row", None);
-        assert_eq!((x, w, h), (studio::RELAY_X, studio::RELAY_W, studio::RELAY_H));
-        near(laid.relay + lower, y, "the relay's row");
-        // (a text's box in Studio's pictures is its glyphs' 20 or 17, inside its line: the line's
-        // top is half the difference over it)
-        let top = |text: &str| {
-            let p = design["parts"].as_array().unwrap().iter().find(|p| p["text"] == text).unwrap();
-            let n = |k: &str| p[k].as_f64().unwrap() as f32;
-            (n("x"), n("y") - (n("line") - n("h")) / 2.)
-        };
-        near(laid.head, top(primary).1, primary);
-        near(laid.head + studio::pair_head().line, top(&secondary).1, &secondary);
-        let (x, y) = top(&list[0]);
-        near(studio::STEP_WORDS_X, x, &list[0]);
-        near(laid.steps + lower + (studio::STEP_H - 20.) / 2., y, &list[0]);
-        let (x, y, w, h) = part(&design, "fp-button.press", Some(336.));
-        assert_eq!((x, y, w, h), foot_key_in(true));
-    }
-
     #[test]
     fn the_pairing_screen_stands_where_the_design_has_it() {
         let _look = classic();
@@ -3141,7 +3020,7 @@ mod tests {
             near(laid.relay + (laid.row - fp::t().label.line) / 2., y, &format!("{scene}: {said}"));
             if scene != "pair-relay" {
                 let (x, y, w, h) = part(&design, "fp-lamp", None);
-                let drawn = PairDrawn { mode, plate: laid.plate, high: laid.high, relay: laid.relay, row: laid.row, cut: laid.cut, spinning: false, code_whole: true };
+                let drawn = PairDrawn { mode, plate: laid.plate, high: laid.high, relay: laid.relay, row: laid.row, cut: laid.cut, spinning: false };
                 let (cx, cy, _) = drawn.spinner();
                 // the lamp stands where the small ring turns: 16 in from the row's right edge
                 near(cx + SPINNER / 2. - tokens::size::LAMP_MD / 2., x + w / 2., &format!("{scene}: lamp"));
@@ -3152,7 +3031,7 @@ mod tests {
                 assert_eq!(foot_key(), (x, y, w, h), "{scene}: the deck's key");
             }
             if mode == Pairing::Pairing {
-                let ring = PairDrawn { mode, plate: laid.plate, high: laid.high, relay: laid.relay, row: laid.row, cut: None, spinning: false, code_whole: true };
+                let ring = PairDrawn { mode, plate: laid.plate, high: laid.high, relay: laid.relay, row: laid.row, cut: None, spinning: false };
                 let (x, y) = ring.ring_at();
                 let p = design["parts"].as_array().unwrap().iter().find(|p| p["w"] == 96 && p["h"] == 96).expect("the ring's canvas");
                 assert_eq!((x, y), (p["x"].as_f64().unwrap() as f32, p["y"].as_f64().unwrap() as f32), "{scene}: the ring");
@@ -3190,7 +3069,6 @@ mod tests {
         let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
-        let long_ago = Instant::now() - Duration::from_secs(5);
         let scenes: [(&str, fn(&mut crate::Agent)); 5] = [
             ("pair-code", |a| a.relay_up = true),
             ("pair-relay", |_| {}),
@@ -3211,7 +3089,6 @@ mod tests {
         for (scene, set) in scenes {
             let mut a = crate::test_agent();
             set(&mut a);
-            a.composer.pair.code_shown.set(Some(long_ago));
             let mut cv = screen();
             frame_at(&a, &mut cv, &f, &fonts, Instant::now());
             let d = pair_dress();
@@ -3245,9 +3122,8 @@ mod tests {
         let fonts = Fonts::load();
         let mut a = crate::test_agent();
         let t0 = Instant::now() + Duration::from_secs(10);
-        // the code shown long ago, the relay reached: nothing moves, no frame is asked for
+        // the code stands, the relay is reached: nothing moves, no frame is asked for
         a.relay_up = true;
-        a.composer.pair.code_shown.set(Some(t0 - Duration::from_secs(5)));
         let mut cv = screen();
         frame_at(&a, &mut cv, &f, &fonts, t0);
         assert_eq!(motion(&a), Motion::Still);
@@ -3277,35 +3153,6 @@ mod tests {
         assert_eq!(motion(&a), Motion::Whole);
         frame_at(&a, &mut cv, &f, &fonts, t1);
         assert_eq!(motion(&a), Motion::Still);
-    }
-
-    #[test]
-    fn the_code_arrives_in_its_square_and_then_stands() {
-        let _look = classic();
-        let f = Typography::load();
-        let fonts = Fonts::load();
-        let mut a = crate::test_agent();
-        a.relay_up = true;
-        let t0 = Instant::now() + Duration::from_secs(10);
-        let mut cv = screen();
-        // shown now: it arrives ring by ring (handset.js `.hs-ring`)
-        frame_at(&a, &mut cv, &f, &fonts, t0);
-        assert_eq!(motion(&a), Motion::Parts);
-        let t1 = t0 + Duration::from_millis(300);
-        let mut parts = copy(&cv);
-        let shown = super::parts(&a, &mut parts, &f, t1).unwrap();
-        let side = tokens::module(360., 4.) * super::super::code::PLATE_MODULES;
-        assert_eq!(shown, vec![fp::bounds(tokens::layout::MARGIN + (FULL - side) / 2., 204., side, side)]);
-        let mut whole = screen();
-        frame_at(&a, &mut whole, &f, &fonts, t1);
-        assert_eq!(differ(&parts, &whole), None, "the parts are the whole frame");
-        // arrived: drawn once more whole in its square, then nothing
-        let t2 = t0 + Duration::from_secs_f32(super::super::code::arrival() + 0.05);
-        assert!(super::parts(&a, &mut parts, &f, t2).is_some());
-        assert_eq!(motion(&a), Motion::Still);
-        let mut rest = screen();
-        frame_at(&a, &mut rest, &f, &fonts, t2 + Duration::from_secs(1));
-        assert_eq!(differ(&parts, &rest), None, "it stands as it arrived");
     }
 
     #[test]
@@ -3416,7 +3263,7 @@ mod tests {
         let ground = fp::look().opposite.chassis;
         let ring = fp::bounds(tokens::layout::MARGIN + FIRST_INSET, 64., FIRST_SIDE, FIRST_SIDE);
         let dust = (ring.y0..ring.y1).flat_map(|y| (ring.x0..ring.x1).map(move |x| (x, y))).filter(|&(x, y)| cv.get(x, y) != ground).count();
-        assert!(dust > 1000, "{dust} grains' pixels");
+        assert!(dust > 300, "{dust} dots' pixels");
         // nothing over the window's top
         assert!((0..fp::px(WINDOW_TOP)).all(|y| (0..720).all(|x| cv.get(x, y) == ground)));
     }
@@ -3430,7 +3277,6 @@ mod tests {
         let f = Typography::load();
         let fonts = Fonts::load();
         let waiting = crate::test_agent();
-        waiting.composer.pair.code_shown.set(Some(Instant::now() - Duration::from_secs(5)));
         let mut thinking = crate::test_agent();
         thinking.saved.peer = Some([9; 32]);
         thinking.composer.edge_by_display = true;
@@ -3555,9 +3401,9 @@ mod tests {
         a.touch_down(x, y, 1_000, &f);
         assert_eq!(a.composer.draft, "one two three four five six seven eight nine te", "one letter as it goes down");
         // (each check falls midway between two repeats, so a slow machine has room)
-        a.tick_keys(t0 + Duration::from_millis(1590));
+        a.tick_keys(t0 + Duration::from_millis(1690));
         assert_eq!(a.composer.draft, "one two three four five six", "twenty letters, one every 60 ms");
-        a.tick_keys(t0 + Duration::from_millis(1820));
+        a.tick_keys(t0 + Duration::from_millis(1920));
         assert_eq!(a.composer.draft, "one two three four ", "then a word every 150 ms");
         assert!(a.touch_up(2_000), "the keyboard's touch is no tap");
         a.tick_keys(t0 + Duration::from_secs(10));
@@ -3630,7 +3476,7 @@ mod tests {
         let _look = classic();
         // its square, not its row's top, decides: a row that begins over the cut but whose ring
         // stands under it asks for no frames
-        let at = |relay: f32| PairDrawn { mode: Pairing::Code, plate: 204., high: 291.59, relay, row: 56., cut: Some(703.), spinning: true, code_whole: true };
+        let at = |relay: f32| PairDrawn { mode: Pairing::Code, plate: 204., high: 291.59, relay, row: 56., cut: Some(703.), spinning: true };
         assert!(at(623.59).spinner_seen());
         assert!(!at(690.).spinner_seen());
         assert!(!at(706.).spinner_seen());
@@ -3727,14 +3573,14 @@ mod tests {
         a.submit_handoff(brief.into());
         assert!(has_talk(&a));
         assert_eq!(queued_mission(&a), Some(brief));
-        assert_eq!(card.status(&a, true, true), "Connecting to Violet Agent…");
+        assert_eq!(card.status(&a, true, true), "Connecting to your Mac");
 
         let (phone, _) = paired_sessions();
         a.session = Some(phone);
         a.flush_pending_send();
         a.on_json(serde_json::json!({"t": "transcript", "who": "user", "text": brief,"message_id":a.chat.pending[0].id,"conversation_id":a.chat.conversation}));
         assert_eq!(a.lines, vec![(true, brief.into())]);
-        assert_eq!(card.status(&a, false, true), "App creation requested");
+        assert_eq!(card.status(&a, false, true), "Sent to your Mac");
         let mut cv = screen();
         frame_at(&a, &mut cv, &Typography::load(), &Fonts::load(), Instant::now());
         picture(&cv, "agent-mission-build-card");
@@ -3751,12 +3597,12 @@ mod tests {
         a.lines.extend((0..10).map(|n| (n % 2 == 0, format!("line {n}"))));
         let before = a.lines.clone();
         for (n, (stage, label)) in [
-            ("queued", "App build queued"),
-            ("building", "Creating app…"),
-            ("ready", "App built · awaiting delivery"),
-            ("installing", "Installing app…"),
-            ("installed", "Installed on this phone"),
-            ("failed", "Didn’t finish · retry on your Mac"),
+            ("queued", "Waiting its turn"),
+            ("building", "Making it"),
+            ("ready", "Ready on your Mac"),
+            ("installing", "Putting it on your phone"),
+            ("installed", "On your phone"),
+            ("failed", "It did not work. Try again on your Mac"),
         ].into_iter().enumerate() {
             let mut rows = vec![serde_json::json!({"id": 178, "title": "Focus Timer", "stage": stage})];
             rows.extend((1..=20).map(|id| serde_json::json!({"id": id, "title": "Focus Timer", "stage": "failed"})));
@@ -3773,11 +3619,11 @@ mod tests {
             assert_eq!(a.lines.len(), if n == 7 { 11 } else { 12 });
         }
         let card = MissionCard::from_brief(&a.lines[11].1).unwrap();
-        assert_eq!((card.number, card.status(&a, false, true)), (178, "Didn’t finish · retry on your Mac"));
+        assert_eq!((card.number, card.status(&a, false, true)), (178, "It did not work. Try again on your Mac"));
         a.lines = before.clone();
         // an older Mac's word for one build does the same
         a.on_json(serde_json::json!({"t": "mission_build", "number": 178, "title": "Focus Timer", "stage": "building"}));
-        assert_eq!(MissionCard::from_brief(&a.lines[0].1).unwrap().status(&a, false, true), "Creating app…");
+        assert_eq!(MissionCard::from_brief(&a.lines[0].1).unwrap().status(&a, false, true), "Making it");
         assert_eq!(a.lines, before);
     }
 
@@ -3866,7 +3712,8 @@ mod tests {
             assert_eq!(a.lines.last().unwrap().1, "Harmless message 13");
             assert_eq!(a.chat.pending.len(), 14);
             assert!(a.composer.draft.is_empty());
-            assert_eq!(a.composer.message, "Connecting to send…");
+            // (Studio's page says that it waits, under the message itself)
+            assert_eq!(a.composer.message, if form == "studio" { "" } else { "Connecting to send…" });
             let mut cv = screen();
             frame_at(&a, &mut cv, &Typography::load(), &Fonts::load(), Instant::now());
             picture(&cv, &format!("agent-send-local-echo-{form}"));
@@ -3875,30 +3722,34 @@ mod tests {
 
     #[test]
     fn model_picker_one_tap_fits_above_keyboard_and_keeps_draft() {
+        // (in Studio it is a page of its own: pages/tests.rs)
         let _look = classic();
-        let f=Typography::load(); let fonts=Fonts::load();
-        for form in ["faceplate","studio"] {
-            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form",form)]));
-            let mut a=crate::test_agent();a.saved.peer=Some([9;32]);
-            let (phone,_) = paired_sessions();a.session=Some(phone);
-            a.composer.draft="Keep this unsent draft".into();a.composer.typing=true;
-            a.models.receive(&serde_json::json!({"selected":"local","revision":"r1","options":[{"id":"local","available":true},{"id":"bro","available":false,"reason":"Sign in on Mac"},{"id":"codex","available":true}]}));
-            let mut cv=screen();let now=Instant::now();
-            frame_at(&a,&mut cv,&f,&fonts,now);
-            frame_at(&a,&mut cv,&f,&fonts,now+Duration::from_secs(2));
-            a.models.open=true;
-            frame_at(&a,&mut cv,&f,&fonts,now+Duration::from_secs(2));
-            picture(&cv,&format!("agent-model-picker-{form}-typing"));
-            let tools=a.composer.tool_y();let top=tools-246.;
-            assert!(a.model_tap(100.,top+100.,tools,form=="studio"));
-            assert!(a.models.pending() && !a.models.open);
-            assert_eq!(a.composer.draft,"Keep this unsent draft");
-            assert!(top>=32. && top+236.<violet::keyboard::TOP as f32/2.);
-            let (_,width)=crate::models::ModelPicker::button(form=="studio");
-            for id in crate::models::IDS {
-                let text=crate::models::label(id);
-                assert_eq!(f.fit(fp::t().caption,text,width-30.),text);
-            }
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        let (phone, _) = paired_sessions();
+        a.session = Some(phone);
+        a.composer.draft = "Keep this unsent draft".into();
+        a.composer.typing = true;
+        a.models.receive(&serde_json::json!({"selected":"local","revision":"r1","options":[{"id":"local","available":true},{"id":"bro","available":false,"reason":"Sign in on Mac"},{"id":"codex","available":true}]}));
+        let mut cv = screen();
+        let now = Instant::now();
+        frame_at(&a, &mut cv, &f, &fonts, now);
+        frame_at(&a, &mut cv, &f, &fonts, now + Duration::from_secs(2));
+        a.models.open = true;
+        frame_at(&a, &mut cv, &f, &fonts, now + Duration::from_secs(2));
+        picture(&cv, "agent-model-picker-faceplate-typing");
+        let tools = a.composer.tool_y();
+        let top = tools - 246.;
+        assert!(a.model_tap(100., top + 100., tools));
+        assert!(a.models.pending() && !a.models.open);
+        assert_eq!(a.composer.draft, "Keep this unsent draft");
+        assert!(top >= 32. && top + 236. < violet::keyboard::TOP as f32 / 2.);
+        let (_, width) = crate::models::ModelPicker::button();
+        for id in crate::models::IDS {
+            let text = crate::models::label(id);
+            assert_eq!(f.fit(fp::t().caption, text, width - 30.), text);
         }
     }
 

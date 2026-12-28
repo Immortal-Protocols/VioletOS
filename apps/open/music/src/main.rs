@@ -14,6 +14,7 @@ mod marks;
 mod marks_data;
 mod tapes;
 mod tapes_data;
+mod turns;
 
 use library::{Track, STATIONS};
 use std::collections::HashSet;
@@ -108,6 +109,9 @@ fn max_scroll_for(view: &View, filtered_len: usize, gen_picker: Option<Picker>, 
 }
 
 fn main() {
+    // (white in the light, in the tones of the look that is worn; in the dark every grey for the dark's)
+    violet::faceplate::look::dark_by_exchange();
+    violet::faceplate::look::by_day();
     println!("music: Locomo Music starting");
     library::ensure_dirs();
 
@@ -140,24 +144,8 @@ fn main() {
     // there, the sound stopped, so the same moment can be drawn every time.
     let hold_ms: Option<u64> = std::env::var("VIOLET_MUSIC_HOLD").ok().and_then(|ms| ms.parse().ok());
     let mut held: Option<(u64, [f32; player::BANDS], f32, Instant)> = None;
-    // A screen is drawn here first when it arrives over the one before it (os/pane.js).
-    let mut stage = violet::Canvas::new(frame.w, frame.h);
-    let mut shown_view: Option<View> = None;
-    // A screen that arrives or leaves: where the moving one stands (device px from its place),
-    // from the right or from below, arriving or leaving, and the screen it came from. The
-    // picture it moves over (or the one leaving) is kept in `shot`, one buffer for every slide.
-    struct Slide {
-        pos: violet::faceplate::spring::Glide,
-        from_right: bool,
-        opening: bool,
-        from: View,
-    }
-    let mut sliding: Option<Slide> = None;
-    let mut shot: Vec<u32> = Vec::new();
-    // The player pulled down, or a page drawn back by its edge: the screen in view is drawn
-    // here, and the one under it into `stage` once, while the finger carries it.
-    let mut pane_cv: Option<violet::Canvas> = None;
-    let mut carry_shown = false;
+    // The screens that move: one that arrives or leaves, or that a finger has (os/pane.js).
+    let mut turns = turns::Turns::new();
     // where the live grain of the accent key stood when the screen was last drawn (round 25)
     let mut grain = violet::faceplate::parts::grain_step();
     let mut view = View::Stations;
@@ -207,8 +195,10 @@ fn main() {
     let mut dirty = true;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     let mut momentum_at = Instant::now();
-    // whether the last pass drew its frame (one that waits is drawn when it is due)
+    // whether the last pass drew its frame (one that waits is drawn when it is due), and whether
+    // there is more to draw ahead
     let mut drew = true;
+    let mut ahead = false;
     // an event was handled since the last frame was drawn
     let mut touched = true;
 
@@ -285,6 +275,7 @@ fn main() {
         }
     };
 
+    let mut at_the_edge: Option<(String, String, bool)> = None;
     // Where the track is shown to be: a clock locked to the frames while it plays (the
     // player's position steps with each chunk it writes; perf-9), and its last report.
     let mut play_clock = violet::frame::Readout::default();
@@ -525,9 +516,10 @@ fn main() {
         };
     }
 
-    loop {
-        // 0. What moves by itself on the Faceplate screens: a list that runs on, a grille thrown aside.
-        if face.native {
+    // What moves by itself on the Faceplate screens goes on to this moment, what a finger carries with
+    // it: a list that runs on, a grille thrown aside, where the track is.
+    macro_rules! bring_on {
+        () => {
             for action in face.tick() {
                 carry_out!(action);
                 dirty = true;
@@ -551,6 +543,16 @@ fn main() {
                     play_clock.reset(raw as f64 / 1000.0);
                     play_ms = raw;
                 }
+            }
+        };
+    }
+
+    loop {
+        // 0. What moves by itself. (While a picture waits for its moment it is brought on for that,
+        // just before it is drawn, not for the touches that come in between.)
+        if face.native {
+            if !focused || !dirty && !face.animating() {
+                bring_on!();
             }
             dirty |= face.stale() || face.animating() || held.is_some_and(|(.., since)| since.elapsed() < Duration::from_millis(2500));
         }
@@ -713,7 +715,10 @@ fn main() {
         let wait = if !focused {
             // behind another application: thirty times a second while it plays, for Home's tile
             Duration::from_millis(if is_playing { 33 } else { 500 })
-        } else if face.native && (face.animating() || face.live_due() || sliding.is_some() || ((is_playing || held.is_some()) && view == View::NowPlaying) || (dirty && !drew)) {
+        } else if ahead {
+            // (nothing moves: the screen under the one in view is drawn, a part a turn)
+            Duration::ZERO
+        } else if face.native && (face.animating() || face.live_due() || turns.sliding() || ((is_playing || held.is_some()) && view == View::NowPlaying) || (dirty && !drew)) {
             // what moves, the player's reels and scale included, on the panel's grid (perf-9:
             // a fixed 16 ms beat against it, frames came 16 ms plus the drawing apart)
             let due = violet::frame::due();
@@ -749,7 +754,10 @@ fn main() {
         while let Some(e) = first_ev.take().or_else(|| events.try_recv().ok()) {
             touched = true;
             if e.config_changed() {
-                dirty |= violet::frame::refresh_appearance(&e);
+                if violet::frame::refresh_appearance(&e) {
+                    turns.forget();
+                    dirty = true;
+                }
                 continue;
             }
             if e.focus_gained() {
@@ -757,6 +765,19 @@ fn main() {
                 volume = read_volume();
                 // a setting may have changed while another application was in front
                 violet::frame::refresh_appearance(&e);
+                turns.forget();
+                face.seen();
+                dirty = true;
+                continue;
+            }
+            if e.kind == violet::device::TOP {
+                for (key, what) in violet::top::answers() {
+                    match (key.as_str(), what.as_str()) {
+                        ("music", "key") => carry_out!(Action::Toggle),
+                        ("music", "next") => carry_out!(Action::Step(1)),
+                        _ => {}
+                    }
+                }
                 dirty = true;
                 continue;
             }
@@ -1144,6 +1165,13 @@ fn main() {
             }
         }
 
+        // (24 Dec) what plays, for the phone's top edge and what is pulled out of it (violet::top): said when it is
+        // another song or another state, never in between, and above all while another application is in front
+        let plays = player.as_ref().and_then(|p| p.playing_id.as_ref()).and_then(|id| tracks.iter().find(|t| t.id == *id)).map(|t| (t.title.clone(), tapes::tape_of(t).to_string(), player.as_ref().is_some_and(|p| p.is_playing())));
+        if plays != at_the_edge {
+            violet::top::playing(plays.as_ref().map(|(a, b, on)| (a.as_str(), b.as_str(), *on)));
+            at_the_edge = plays;
+        }
         if !focused {
             // Home's tile for Music moves with the sound (HANDOFF round 15)
             let level = player.as_ref().filter(|p| p.is_playing()).map(|_| faceplate::level_now(player.as_ref()));
@@ -1174,7 +1202,7 @@ fn main() {
             }
         }
         let player_interval = if faceplate_drawn && view == View::NowPlaying { 0 } else { 80 };
-        let animate_only = !dirty && faceplate_drawn && view == View::NowPlaying && is_playing && sliding.is_none() && !face.animating();
+        let animate_only = !dirty && faceplate_drawn && view == View::NowPlaying && is_playing && !turns.sliding() && !face.animating();
         if is_playing && last_draw.elapsed() >= Duration::from_millis(player_interval) {
             // (the old screens' record and meter turn with the track's own time, not by the
             // frames drawn: one radian a second, a step of the meter every 80 ms; perf-9)
@@ -1186,121 +1214,38 @@ fn main() {
             }
         }
 
-        // what the screen in view shows has changed (a slide alone does not change it: the
-        // arriving screen is drawn once, and again only while something on it is live)
-        let page_dirty = dirty;
-        dirty |= sliding.is_some();
-        // the Faceplate screens draw what changed by itself when the panel's next frame is due
-        // (asked once a pass), not after a fixed 16 ms
+        dirty |= turns.sliding();
+        // the Faceplate screens draw what changed when the panel's next frame is due (asked once a
+        // pass), not after a fixed 16 ms, and not for every touch that comes
         let due_now = dirty && face.native && (grid_due || violet::frame::due().is_zero());
         drew = false;
-        if dirty && (dragging || velocity.abs() > 0.4 || sliding.is_some() || face.animating() || due_now || (!face.native && last_draw.elapsed() >= Duration::from_millis(33))) {
+        ahead = false;
+        if dirty && (due_now || !face.native && (dragging || velocity.abs() > 0.4 || last_draw.elapsed() >= Duration::from_millis(33))) {
             drew = true;
             if faceplate_drawn {
-                // going deeper arrives from the right, the player from the bottom; leaving retraces it
-                let depth = |v: &View| match v {
-                    View::Stations => 0,
-                    View::Playlist(PlaylistKind::Genre(_)) => 1,
-                    View::Playlist(_) => 2,
-                    View::Generate => 3,
-                    View::NowPlaying => 4,
-                };
-                let mut fresh = false;
-                if let Some(before) = shown_view.as_ref().filter(|before| **before != view) {
-                    let from_right = !(view == View::NowPlaying || *before == View::NowPlaying);
-                    let opening = depth(&view) > depth(before);
-                    let far = if from_right { frame.w } else { frame.h } as f32;
-                    // the player thrown shut, or a page drawn back and let go, leaves from where
-                    // the finger left it at the hand's speed (device px, a second)
-                    let (speed, carried_to) = face.take_thrown();
-                    let (speed, carried_to) = (speed * violet::faceplate::SCALE, carried_to * violet::faceplate::SCALE);
-                    // (the frame's instant on the panel's grid, as it is advanced: diag-perf M1)
-                    let now = violet::frame::time();
-                    match sliding.as_mut().filter(|sl| sl.from == view && sl.from_right == from_right) {
-                        // sent back while it still moves: the same movement turns, with the
-                        // speed it has; the screen that was drawn live becomes the picture
-                        Some(sl) => {
-                            shot.copy_from_slice(&stage.px);
-                            sl.opening = !sl.opening;
-                            sl.from = before.clone();
-                            sl.pos.to(if sl.opening { 0. } else { far }, sl.opening, 0., now);
-                        }
-                        None => {
-                            // the picture of what was shown: the screen alone if a finger carried it
-                            let was = match pane_cv.as_ref().filter(|_| carry_shown) {
-                                Some(pane) => &pane.px,
-                                None => &frame.px,
-                            };
-                            shot.resize(was.len(), 0);
-                            shot.copy_from_slice(was);
-                            let mut pos = violet::faceplate::spring::Glide::at(if opening { far } else { carried_to.clamp(0., far) });
-                            pos.release(if opening { 0. } else { far }, opening, if opening { 0. } else { speed }, now);
-                            sliding = Some(Slide { pos, from_right, opening, from: before.clone() });
-                        }
-                    }
-                    carry_shown = false;
-                    fresh = true;
-                }
-                shown_view = Some(view.clone());
+                bring_on!();
+                // (the screen that lies under the one in view, as going back finds it)
+                let under = if view == View::NowPlaying { prev_view.clone() } else { trail.last().cloned().unwrap_or(View::Stations) };
                 let scene = scene!();
-                let carried = face.carried().filter(|_| sliding.is_none());
-                match &mut sliding {
-                    Some(sl) => {
-                        if fresh || page_dirty {
-                            face.draw(&mut stage, &scene);
-                        }
-                        // (at the frame's instant on the panel's grid: a page moving 4000 px a
-                        // second moved 12 px more or less with the wake's jitter, diag-perf M1)
-                        sl.pos.advance(violet::frame::time());
-                        if sl.opening {
-                            kit::slide(&mut frame, &shot, &stage.px, sl.pos.value.round() as i32, sl.from_right)
-                        } else {
-                            kit::slide(&mut frame, &stage.px, &shot, sl.pos.value.round() as i32, sl.from_right)
-                        }
-                        if !sl.pos.moving() {
-                            frame.px.copy_from_slice(&stage.px);
-                            sliding = None;
-                        }
-                        screen.show_all(&frame);
-                    }
-                    // the player pulled down by its top, or a page drawn back by its edge: the
-                    // screen in view over the one under it, where the finger has it
-                    None if carried.is_some() => {
-                        let (off, from_right) = carried.unwrap_or_default();
-                        let pane = pane_cv.get_or_insert_with(|| violet::Canvas::new(frame.w, frame.h));
-                        face.draw(pane, &scene);
-                        if !carry_shown {
-                            let under = if from_right { trail.last().cloned().unwrap_or(View::Stations) } else { prev_view.clone() };
-                            let mut below = scene!();
-                            below.view = &under;
-                            face.draw_under(&mut stage, &below, from_right);
-                            carry_shown = true;
-                        }
-                        kit::slide(&mut frame, &stage.px, &pane.px, (off * violet::faceplate::SCALE).round() as i32, from_right);
-                        screen.show_all(&frame);
-                    }
+                let below = faceplate::Scene { view: &under, ..scene!() };
+                if turns.picture(&mut face, &scene, &below, &mut frame, violet::frame::time()) {
+                    screen.show_all(&frame);
+                } else if !touched && face.live_only(&scene) {
                     // (Studio) only the drawings' boil, the ring, the pictures of what plays have a new frame
-                    None if !touched && face.live_only(&scene) => {
-                        carry_shown = false;
-                        face.live_frame(&mut frame, &scene, &mut screen)
+                    face.live_frame(&mut frame, &scene, &mut screen);
+                } else if animate_only {
+                    face.playback_frame(&mut frame, &scene, &mut screen);
+                } else {
+                    if !touched && face.film_only() {
+                        // (the offer's film alone, at its own 12 a second: not a movement
+                        // for the meter)
+                        violet::frame::paced();
                     }
-                    None if animate_only => {
-                        carry_shown = false;
-                        face.playback_frame(&mut frame, &scene, &mut screen)
-                    }
-                    None => {
-                        carry_shown = false;
-                        if !touched && face.film_only() {
-                            // (the offer's film alone, at its own 12 a second: not a movement
-                            // for the meter)
-                            violet::frame::paced();
-                        }
-                        face.draw(&mut frame, &scene);
-                        screen.show_all(&frame);
-                    }
+                    face.draw(&mut frame, &scene);
+                    screen.show_all(&frame);
                 }
             } else {
-                shown_view = None;
+                turns.leave();
                 let cur_track = current_id.as_ref().and_then(|cid| tracks.iter().find(|t| &t.id == cid));
                 let pos_ms = player.as_ref().map(|p| p.position_ms()).unwrap_or(0);
                 let bands = player.as_ref().map(|p| p.bands()).unwrap_or([0.0; player::BANDS]);
@@ -1341,6 +1286,12 @@ fn main() {
             dirty = false;
             touched = false;
             last_draw = Instant::now();
+        }
+        if faceplate_drawn && !dirty && !turns.sliding() && !face.animating() {
+            let under = if view == View::NowPlaying { prev_view.clone() } else { trail.last().cloned().unwrap_or(View::Stations) };
+            let scene = scene!();
+            let below = faceplate::Scene { view: &under, ..scene!() };
+            ahead = turns.ahead(&mut face, &scene, &below);
         }
     }
 }

@@ -111,6 +111,7 @@ def main():
             if os.environ.get("FAKE_CLAUDE_LATE_SESSION"):
                 emit({"type": "system", "subtype": "init", "session_id": "late-claude-session"})
             turn_count += 1
+            emit({"type": "system", "subtype": "init", "session_id": "fake-claude-session-1"})
             content = ((msg.get("message") or {}).get("content")) or []
             text = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
             if "TRIGGER_EXIT" in text:
@@ -190,6 +191,10 @@ def main():
                 continue
             if "TRIGGER_TOOL" in text and violet_mcp:
                 emit({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "name": "mcp__violet__find_apps"}}})
+                # The real one (2.1.301) asks the host only when it is told to; else nobody has granted anything.
+                if parse_arg("--permission-prompt-tool") != "stdio":
+                    emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["Claude requested permissions to use mcp__violet__find_apps, but you haven't granted it yet."]})
+                    continue
                 # Ask host permission via can_use_tool
                 emit({
                     "type": "control_request",

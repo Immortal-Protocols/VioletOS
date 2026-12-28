@@ -358,6 +358,8 @@ pub fn is_excluded_pref_entry(key: &str, value: &str) -> bool {
         "cellular.",
         "sim.",
         "twin.",
+        // what the OS Store put on this one phone, and since when (apps/open/home/src/changed.rs)
+        "osstore.",
     ];
     for p in EXCLUDED_PREFIXES {
         if key_lower.starts_with(p) {

@@ -142,6 +142,9 @@ fn old_display(screen: &mut [u32], surface: &[u32], first: usize, end: usize) {
 
 // ---- rectangles and damage ----
 
+/// How much lower the band's line stands where a camera is beside it.
+const L: u32 = ui::LOWER;
+
 #[test]
 fn rect_basics() {
     let a = Rect::new(10, 10, 20, 20);
@@ -1771,7 +1774,8 @@ fn band_word(wifi: bool, cell: u32, percent: u32, words: u32) -> u32 {
 }
 /// How many pixels of x0..x1 x y0..y1 are not white.
 fn inked(hw: &Fake, x0: u32, x1: u32, y0: u32, y1: u32) -> usize {
-    (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| hw.screen[(y * W + x) as usize] != 0xffff_ffff).count()
+    // (rows as the line stands without a camera beside it: ui::LOWER)
+    (y0 + L..(y1 + L).min(trusted::BAND_H)).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| hw.screen[(y * W + x) as usize] != 0xffff_ffff).count()
 }
 
 #[test]
@@ -1781,93 +1785,143 @@ fn the_band_status_bits_are_the_protocols() {
     assert_eq!((ui::ST_LTE | ui::ST_CHARGING | ui::ST_NO_SIM) & (7 << 25 | 1 << 31 | 0x7f << 18 | 3 << 16 | 0xffff), 0);
 }
 
+/// How dark pixel (x, y) is, y counted from the middle of the line (0 white, 255 black).
+fn dark(hw: &Fake, x: u32, y: i32) -> u32 {
+    let row = (ui::LINE_ROWS.0 + 20) as i32 + y;
+    255 - (hw.screen[(row as u32 * W + x) as usize] & 0xff)
+}
+/// So much of the ink (Studio's, 0x0f) is `share` of it on white.
+fn about(is: u32, share: f32) -> bool {
+    (is as f32 - 240.0 * share).abs() <= 6.0
+}
+const RIGHT: u32 = W - 48;
+
+/// (27 December, late, the owner: "having the percentage inside the bar would be better") The charge is a body, lit as far as it goes, the rest of it there but not lit, round at its corners, with its figure in it; it
+/// stands at the same place whatever that is.
 #[test]
-fn lte_stands_after_the_bars_only_while_the_data_goes_over_the_mobile_network() {
-    // owner-band-cell (e5e53c9) with Studio's battery 25 wide (9 Dec, the owner: "more sleek"):
-    // the bars from 525 to 558, "LTE" from 566 to 602, the battery at 618
-    let lte = band_over_white(band_word(false, 5, 91, ui::ST_LTE), true);
-    assert!(inked(&lte, 568, 602, 20, 44) > 100, "LTE printed");
-    assert!(inked(&lte, 525, 558, 22, 42) > 300, "the four bars");
-    assert_eq!(inked(&lte, 478, 525, 0, 64), 0, "nothing left of the bars");
-    let bars_only = band_over_white(band_word(false, 5, 91, 0), true);
-    assert_eq!(inked(&bars_only, 525, 558, 0, 64), 0, "without LTE the bars move to its place");
-    assert!(inked(&bars_only, 569, 602, 22, 42) > 300, "the bars end 8 left of the battery");
-    // the bars stand on row 42, the tallest 20 high, each 6 wide, crisp at whole logical px
-    assert_eq!(lte.screen[(41 * W + 554) as usize], ui::STUDIO_INK);
-    assert_eq!(lte.screen[(42 * W + 554) as usize], 0xffff_ffff);
-    assert_eq!(lte.screen[(30 * W + 525) as usize], 0xffff_ffff);
-    assert_eq!(lte.screen[(30 * W + 551) as usize], 0xffff_ffff);
+fn the_charge_is_a_body_lit_as_far_as_it_goes_with_its_figure_in_it() {
+    let half = band_over_white(band_word(false, 0, 50, 0), true);
+    let x = ui::CHARGE_AT;
+    assert_eq!(x + ui::CHARGE.0, RIGHT);
+    // (11 under its middle nothing of a figure is)
+    assert!(about(dark(&half, x + 14, 11), 1.0) && about(dark(&half, x + 40, 11), 0.40), "{} {}", dark(&half, x + 14, 11), dark(&half, x + 40, 11));
+    assert!(about(dark(&half, x + 26, 11), 1.0) && about(dark(&half, x + 27, 11), 0.40), "half of it");
+    assert!(dark(&half, x + 14, 12) > 200 && dark(&half, x + 14, 13) == 0 && dark(&half, x, -13) < 40 && dark(&half, x + 1, 0) > 200, "26 high, round");
+    assert!((-28..28).all(|y| dark(&half, RIGHT, y) == 0 && dark(&half, x - 1, y) == 0), "and nothing beside it");
+    // its figure is of the other ink, on both halves, and in the middle
+    let figure = |pct: u32| {
+        let hw = band_over_white(band_word(false, 0, pct, 0), true);
+        let light: Vec<u32> = (x + 3..RIGHT - 3).filter(|&x| (-8..8).filter(|&y| dark(&hw, x, y) < 40).count() > 1).collect();
+        (light[0] - x, RIGHT - 1 - light[light.len() - 1])
+    };
+    for pct in [7, 11, 38, 50, 74, 100] {
+        let (left, right) = figure(pct);
+        assert!(left.abs_diff(right) <= 3 && left >= 6, "{pct}: {left} {right}");
+    }
+    let full = band_over_white(band_word(false, 0, 100, 0), true);
+    assert!(about(dark(&full, RIGHT - 5, 10), 1.0), "all of it is all of it");
 }
 
 #[test]
-fn unlit_bars_are_a_quarter_of_the_ink() {
-    let one = band_over_white(band_word(false, 2, 50, ui::ST_LTE), true);
-    let lit = one.screen[(38 * W + 528) as usize] & 0xff;
-    let ghost = one.screen[(38 * W + 554) as usize] & 0xff;
-    assert_eq!(lit, 0x0f);
-    assert!((185..=200).contains(&ghost), "ghost {ghost}");
-}
-
-#[test]
-fn no_sim_is_said_in_words_where_the_bars_stand_and_wifi_stands_beside_it() {
-    let w = band_over_white(band_word(true, 0, 45, ui::ST_NO_SIM), true);
-    // "No SIM" ends 8 left of Wi-Fi (574..604), in the ink at 56 %: no pixel of it darker than that
-    assert!(inked(&w, 486, 558, 20, 44) > 150, "No SIM printed");
-    let darkest = (20..44).flat_map(|y| (486..558).map(move |x| (x, y))).map(|(x, y)| w.screen[(y * W + x) as usize] & 0xff).min().unwrap();
-    assert!((105..=125).contains(&darkest), "the words at 56 %: {darkest}");
-    assert!(inked(&w, 574, 604, 22, 44) > 100, "Wi-Fi's arcs");
-    // no bars even with a signal in the cell bits (the words win): nothing in the full ink
-    let w = band_over_white(band_word(false, 5, 45, ui::ST_NO_SIM), true);
-    let darkest = (0..64).flat_map(|y| (440..604).map(move |x| (x, y))).map(|(x, y)| w.screen[(y * W + x) as usize] & 0xff).min().unwrap();
-    assert!(darkest >= 105, "no bar: {darkest}");
-}
-
-#[test]
-fn a_low_battery_fills_in_the_red_and_a_charging_one_shows_its_bolt() {
-    let red = 0xffb8_402f;
-    // (Studio's battery, 25 wide whatever the figure: ui::battery_box_in)
-    let at = ui::battery_box_in(ui::LOW, false, true).0 as u32 + 2;
+fn a_low_charge_is_red_and_one_that_charges_has_a_bolt_over_its_middle() {
+    let pixel = |hw: &Fake, x: u32| hw.screen[((ui::LINE_ROWS.0 + 20) * W + x) as usize];
+    let x = ui::CHARGE_AT;
     let low = band_over_white(band_word(false, 0, ui::LOW, 0), true);
-    assert_eq!(low.screen[(32 * W + at) as usize], red, "15 % fills in red");
+    assert_eq!(pixel(&low, x + 5), 0xffb8_402f, "15 % is red");
     let ok = band_over_white(band_word(false, 0, ui::LOW + 1, 0), true);
-    assert_eq!(ok.screen[(32 * W + at) as usize], ui::STUDIO_INK, "16 % in the ink");
-    // (9 Dec, the owner: charging shows the charging icon only, not the percentage) the bolt alone,
-    // in the middle of the pill, in the number's white; no figures beside it
-    let bolt = band_over_white(band_word(false, 0, 45, ui::ST_CHARGING), true);
-    let (left, _, w, _) = ui::battery_box_in(45, true, true);
-    let mid = (left + w / 2.0).round() as u32;
-    let white = |hw: &Fake, x0: u32, x1: u32| (26..40).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| hw.screen[(y * W + x) as usize] == 0xffff_ffff).count();
-    assert!(white(&bolt, mid - 6, mid + 6) > 12, "the bolt in the middle");
-    let edge = left.round() as u32;
-    assert_eq!(white(&bolt, edge + 2, mid - 8) + white(&bolt, mid + 8, edge + w as u32 - 2), 0, "no figures while it charges");
+    assert_eq!(pixel(&ok, x + 5), ui::STUDIO_INK, "16 % in the ink");
+    // (28 December, the owner, of the Mac's: "for charging actually this icon that the Mac uses while charging is good") The body is a little shorter while it charges, and says how far it is full; there is no figure in it, but a bolt in the same
+    // ink over its middle, a little higher than the body, and round the bolt a gap one sees the ground through. Nothing stands beside it, and what stands before it is as far from it as ever.
+    let from = ui::CHARGING_AT;
+    let middle = from + 25;
+    assert!(from == x + 4 && RIGHT - from == 50);
+    for pct in [4, 30, 47, 88, 100] {
+        let (on, off) = (band_over_white(band_word(true, 5, pct, ui::ST_CHARGING), true), band_over_white(band_word(true, 5, pct, 0), true));
+        assert!(dark(&on, from + 1, 0) > 60 && dark(&on, from - 1, 0) == 0 && (-28..28).all(|y| dark(&on, RIGHT, y) == 0), "{pct}");
+        // the bolt is whole and in the ink, however little there is in the body
+        assert!(about(dark(&on, middle, 0), 1.0) && about(dark(&on, middle - 1, -1), 1.0), "{pct}");
+        // it reaches out of the body at both ends, by less than 2
+        let rows: Vec<i32> = (-20..20).filter(|&y| (from..RIGHT).any(|x| dark(&on, x, y) > 100)).collect();
+        assert_eq!((rows[0], rows[rows.len() - 1]), (-14, 13), "{pct}");
+        // along the middle: the body, nothing, the bolt, nothing, the body
+        let gaps = |y: i32| {
+            let line: Vec<bool> = (from + 3..RIGHT - 3).map(|x| dark(&on, x, y) < 40).collect();
+            (line.windows(2).filter(|w| w[1] && !w[0]).count(), line.iter().filter(|g| **g).count())
+        };
+        for y in [-8, -4, 4, 8] {
+            let (n, wide) = gaps(y);
+            assert!(n == 2 && (2..=14).contains(&wide), "{pct}, row {y}: {n} gaps, {wide} wide");
+        }
+        // how far it is full is seen left and right of the bolt; nothing of a figure
+        let share = |at: u32| if at + 1 <= from + (50 * pct.max(4)) / 100 { 1.0 } else { 0.40 };
+        assert!([8, 40].iter().all(|&at| about(dark(&on, from + at, 0), share(from + at))), "{pct}: {} {}", dark(&on, from + 8, 0), dark(&on, from + 40, 0));
+        // Wi-Fi
+        let last = |hw: &Fake, a: u32| (a - 60..a).rev().find(|&x| (-20..20).any(|y| dark(hw, x, y) > 60)).unwrap();
+        assert_eq!(from - last(&on, from), x - last(&off, x));
+    }
+    // on black it is all of it in white, and over a picture that is seen in the gap
+    for ground in [0xff00_0000u32, 0xff30_6090] {
+        let mut hw = Fake::new();
+        hw.screen[..(trusted::BAND_H * W) as usize].fill(ground);
+        let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+        ui::paint_over(&mut pen, band_word(true, 5, 80, ui::ST_CHARGING), 0, &ui::VoiceRender::ZERO, 0xffff_ffff, true);
+        let row = |y: i32| (from + 3..RIGHT - 3).map(move |x| (((ui::LINE_ROWS.0 + 20) as i32 + y) as u32 * W + x) as usize).collect::<Vec<_>>();
+        assert!(hw.screen[row(0)[22]] == 0xffff_ffff && [-6, 6].iter().all(|&y| row(y).iter().filter(|&&at| hw.screen[at] == ground).count() >= 2), "{ground:#x}");
+    }
 }
 
-/// (9 Dec, faceplate e5e53c9: owner-band-cell, owner-band-nosim) the pill is as wide as its
-/// figure and 4 each side, never under 28, its right end where it stands: two figures 28, three
-/// wider, the bolt alone 28.
 #[test]
-fn the_battery_is_as_wide_as_its_figure_and_room_each_side() {
-    let (x, _, w, _) = ui::battery_box(91, false);
-    assert_eq!((x, w), (612.0, 56.0), "owner-band-cell: 306, 28 wide");
-    // charging: the bolt alone, so the least pill (owner-band-nosim, 9 Dec b81749f)
-    let (x, _, w, _) = ui::battery_box(45, true);
-    assert!((w - 56.0).abs() < 0.01 && (x + w - 668.0).abs() < 0.01, "charging: 28 wide: {x} {w}");
-    let (x, _, w, _) = ui::battery_box(100, false);
-    assert!(w > 56.0 && x + w == 668.0, "three figures: {w}");
-    let (_, _, w, _) = ui::battery_box(7, false);
-    assert_eq!(w, 56.0, "never under 28");
+fn the_signal_is_four_lines_that_stand_on_the_words_line() {
+    let two = band_over_white(band_word(true, 3, 50, 0), true);
+    let right = ui::CHARGE_AT - 20 - 34 - 16;
+    let bar = |k: u32| right - 29 + 8 * k + 2;
+    assert!(about(dark(&two, bar(0), 8), 1.0) && about(dark(&two, bar(1), 8), 1.0) && about(dark(&two, bar(2), 8), 0.24) && about(dark(&two, bar(3), 8), 0.24));
+    assert!((0..4).all(|k| dark(&two, bar(k), 11) == 0), "they stand on one line");
+    assert!(dark(&two, bar(3), -11) > 0 && dark(&two, bar(2), -11) == 0 && dark(&two, bar(0), 0) == 0, "each higher than the last");
+    assert_eq!((dark(&two, right + 4, 8), dark(&two, bar(0) + 5, 8)), (0, 0), "room between them");
 }
 
+/// "LTE" and "No SIM" are said only where there is no Wi-Fi: beside the camera there is no room for both, and with Wi-Fi nobody asks.
 #[test]
-fn studio_s_battery_is_round_at_its_ends_and_its_number_white() {
-    let (x, y, _, h) = ui::BATTERY;
-    let studio = band_over_white(band_word(false, 0, 91, 0), true);
-    let old = band_over_white(band_word(false, 0, 91, 0), false);
-    // one px in from the corner: inside the old look's corner of 6, outside Studio's of 12
-    assert_ne!(old.screen[((y + 2) * W + x + 2) as usize], 0xffff_ffff);
-    assert_eq!(studio.screen[((y + 2) * W + x + 2) as usize], 0xffff_ffff);
-    let whites = |hw: &Fake| (y..y + h).flat_map(|r| (x..x + 48).map(move |c| (c, r))).filter(|&(c, r)| hw.screen[(r * W + c) as usize] == 0xffff_ffff).count();
-    assert!(whites(&studio) > whites(&old) + 40, "the figures in white");
+fn what_network_it_is_is_said_only_without_wifi() {
+    let end = ui::CHARGE_AT - 20;
+    let ink = |hw: &Fake, x0: u32, x1: u32, over: u32| (x0..x1).flat_map(|x| (-14..14).map(move |y| (x, y))).filter(|&(x, y)| dark(hw, x, y) > over).count();
+    let lte = band_over_white(band_word(false, 5, 50, ui::ST_LTE), true);
+    assert!(ink(&lte, end - 48, end, 200) > 150, "LTE");
+    assert!(ink(&lte, end - 48 - 10 - 29, end - 48 - 9, 200) > 250, "the bars before it");
+    let wifi = band_over_white(band_word(true, 5, 50, ui::ST_LTE), true);
+    assert!(ink(&wifi, end - 34, end, 200) > 120 && ink(&wifi, end - 34 - 16 - 29, end - 34 - 15, 200) > 250, "Wi-Fi, and the bars before it");
+    assert_eq!(ink(&wifi, W / 2, end - 34 - 16 - 30, 0), 0, "and nothing else");
+    let none = band_over_white(band_word(false, 5, 50, ui::ST_NO_SIM), true);
+    let words = (end - 95..end).flat_map(|x| (-14..14).map(move |y| (x, y))).map(|(x, y)| dark(&none, x, y)).max().unwrap();
+    assert!((120..=145).contains(&words), "No SIM at 56 %, and no bars: {words}");
+    let none = band_over_white(band_word(true, 0, 50, ui::ST_NO_SIM), true);
+    assert_eq!(ink(&none, W / 2, end - 35, 0), 0, "with Wi-Fi it is not said");
+}
+
+/// BAND_SHOT=FILE.ppm: the line in its states, on white and on black, each three times as large as it is.
+#[test]
+fn how_the_line_looks() {
+    let Ok(file) = std::env::var("BAND_SHOT") else { return };
+    let states = [(true, 5, 62, 0), (true, 3, 100, 0), (false, 4, 38, ui::ST_LTE), (true, 0, 9, ui::ST_NO_SIM), (true, 5, 47, ui::ST_CHARGING), (true, 5, 100, ui::ST_CHARGING), (false, 4, 12, ui::ST_LTE | ui::ST_CHARGING), (false, 0, 74, ui::ST_NO_SIM | ui::ST_CHARGING)];
+    let (w, h, k) = (W as usize, trusted::BAND_H as usize, 3);
+    let mut out = vec![0x80u8; w * k * states.len() * 2 * (h * k / 2 + 6) * 3];
+    for (n, (night, s)) in [false, true].into_iter().flat_map(|n| states.map(|s| (n, s))).enumerate() {
+        let mut hw = Fake::new();
+        hw.screen[..w * h].fill(if night { 0xff00_0000 } else { 0xffff_ffff });
+        let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+        ui::paint_over(&mut pen, (1 << 31 | 14 * 60 + 2) | band_word(s.0, s.1, s.2, s.3) & !46, 0, &ui::VoiceRender::ZERO, if night { 0xffff_ffff } else { ui::STUDIO_INK }, true);
+        for y in 0..h * k / 2 {
+            for x in 0..w * k {
+                let p = hw.screen[(y / k + ui::LINE_ROWS.0 as usize) * w + x / k];
+                let at = ((n * (h * k / 2 + 6) + y) * w * k + x) * 3;
+                out[at..at + 3].copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+            }
+        }
+    }
+    let mut all = format!("P6 {} {} 255\n", w * k, states.len() * 2 * (h * k / 2 + 6)).into_bytes();
+    all.extend(out);
+    std::fs::write(file, all).unwrap();
 }
 
 // ---- the system's questions (Faceplate 7be4554: os/system.js `allow`) ----
@@ -1897,6 +1951,21 @@ fn every_question_is_a_sentence_as_the_design_asks_it() {
     }
 }
 
+/// No line of a question is one word alone under a full one: its lines are about as long as each other, and never more of them than it needs.
+#[cfg(band_over_app)]
+#[test]
+fn the_lines_of_a_question_are_about_as_long_as_each_other() {
+    for (words, lines) in [
+        (&b"Allow Compass to use where you are?"[..], &[&b"Allow Compass to"[..], b"use where you are?"][..]),
+        (b"Allow Maps to use where you are?", &[b"Allow Maps to use where you are?"]),
+        (b"Install a system from Wilhelmina's MacBook Pro?", &[b"Install a system from", b"Wilhelmina's MacBook Pro?"]),
+        (b"", &[]),
+    ] {
+        let (at, n) = ui::question_lines(words);
+        assert_eq!(at[..n].iter().map(|&(a, b)| &words[a..b]).collect::<Vec<_>>(), lines);
+    }
+}
+
 #[test]
 fn credential_migration_words_fit_the_classic_prompt() {
     let words = trusted::cap_words(trusted::CAP_CREDENTIAL_MIGRATION).unwrap();
@@ -1906,13 +1975,12 @@ fn credential_migration_words_fit_the_classic_prompt() {
 }
 
 /// (9 Dec) In Studio a pairing prompt is the Allow card (Faceplate owner-pair): Pair is tapped
-/// where Allow is (40, 1300, 640 x 126) and Cancel where Don't allow is (1434); the keys of the
-/// old pairing card (24, 1312 and 1448, 672 wide) are no keys at their edges any more.
+/// where Allow is (32, 1308, 656 x 126) and Cancel where Don't allow is (1442).
 #[test]
 fn in_studio_a_pairing_is_answered_on_the_allow_card_s_keys() {
     use trusted::*;
-    assert_eq!(studio_rect(ALLOW), [40, 1300, 640, 126]);
-    assert_eq!(studio_rect(DENY), [40, 1434, 640, 126]);
+    assert_eq!(studio_rect(ALLOW), [32, 1308, 656, 126]);
+    assert_eq!(studio_rect(DENY), [32, 1442, 656, 126]);
     let answer = |x: i32, y: i32| {
         let mut ui = Ui::new();
         ui.studio = true;
@@ -1927,10 +1995,45 @@ fn in_studio_a_pairing_is_answered_on_the_allow_card_s_keys() {
     assert_eq!(answer(60, 1310), Some((7, true)), "Pair, near its corner");
     assert_eq!(answer(360, 1497), Some((7, false)), "Cancel");
     assert_eq!(answer(670, 1550), Some((7, false)), "Cancel, near its corner");
-    // beside the keys, in the card's margin (the old pairing keys reached there)
+    // beside the keys, in the card's margin
     assert_eq!(answer(30, 1363), None);
     assert_eq!(answer(690, 1497), None);
-    assert_eq!(answer(360, 1430), None, "between the keys");
+    assert_eq!(answer(360, 1438), None, "between the keys");
+}
+
+/// (24 Dec) The question stands 8 in from the glass on three sides and its keys 8 in from it, and so is the gap between the
+/// two along the whole bend: one curve inside the other, as Apple's sheets have it.
+#[cfg(band_over_app)]
+#[test]
+fn the_question_s_bends_are_the_phone_s_and_stand_evenly_inside_each_other() {
+    use ui::bend::{CARD, CURVE, KEY, KEY_CURVE};
+    let stretch = |n: f32| (1.0 - 0.5f32.sqrt()) / (1.0 - 0.5f32.powf(1.0 / n));
+    for (table, look, n) in [(&CARD[..], 62.0, CURVE), (&KEY[..], 46.0, KEY_CURVE)] {
+        let r = look * stretch(n);
+        for (k, &v) in table.iter().enumerate() {
+            let u = ((r - k as f32) / r).clamp(0.0, 1.0);
+            let x = r * (1.0 - (1.0 - u.powf(n)).max(0.0).powf(1.0 / n));
+            assert!((x - v as f32 / 16.0).abs() < 0.04, "row {k}: {x} and {}", v as f32 / 16.0);
+        }
+        // (at 45 degrees it cuts as much off as a circle of that radius)
+        let at = (0..table.len()).find(|&k| table[k] as f32 / 16.0 <= k as f32).unwrap() as f32;
+        assert!((at - look * (1.0 - 0.5f32.sqrt())).abs() < 1.0, "{at}");
+    }
+    // from the key's bend to the card's, along the key's own bend: 16 device px, a little more or less
+    let point = |t: &[u16], k: usize| (t[k] as f32 / 16.0, k as f32);
+    for k in 0..KEY.len() {
+        let (x, y) = point(&KEY, k);
+        let gap = (1..CARD.len())
+            .map(|c| {
+                // (to the piece of the card's bend between two rows)
+                let ((ax, ay), (bx, by)) = (point(&CARD, c - 1), point(&CARD, c));
+                let (px, py, dx, dy) = (x + 16.0 - ax, y + 16.0 - ay, bx - ax, by - ay);
+                let t = ((px * dx + py * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                ((px - t * dx).powi(2) + (py - t * dy).powi(2)).sqrt()
+            })
+            .fold(f32::MAX, f32::min);
+        assert!((15.0..=16.8).contains(&gap), "row {k}: {gap}");
+    }
 }
 
 #[test]
@@ -1968,7 +2071,7 @@ fn closing_mask_matches_the_full_painter() {
 }
 
 #[test]
-fn alpha_overlay_porter_duff_and_head_fade() {
+fn alpha_overlay_porter_duff_and_what_keeps_clear() {
     let mut hw = Fake::new();
     // Transparent DMA0 canvas (`0x0000_0000` background).
     hw.screen[..PIXELS].fill(0x0000_0000);
@@ -1990,163 +2093,427 @@ fn alpha_overlay_porter_duff_and_head_fade() {
     }
     assert!(saw_semi && saw_opaque, "expected both anti-aliased and opaque ink pixels");
 
-    // Verify `head_fade` followed by dark Studio ink over transparent buffer composites via `overlay_blend`.
+    // A letter of the app's behind the time: the overlay lays the page's own colour over it and over nothing else, so what
+    // the app shows is seen everywhere round it, up to the glass (no haze under the band any more: 25 December).
+    let (page, letter) = (0xffe0_dfd8u32, 0xff19_1620u32);
+    let mut app = vec![page; PIXELS];
+    for x in [70, 300] {
+        paint(&mut app, Rect::new(x, 4, x + 4, 76), letter);
+        paint(&mut app, Rect::new(x, 4, x + 20, 8), letter);
+    }
+    // (and the side of a phone's frame, longer than any letter)
+    paint(&mut app, Rect::new(98, 0, 104, 160), letter);
+    let mut clear = Box::new(ui::Clear::NONE);
+    clear.read(&app, ui::stands(status, 0));
     hw.screen[..(trusted::BAND_H * W) as usize].fill(0x0000_0000);
     for y in 0..trusted::BAND_H {
         let mut p = ui::Pen::new(&mut hw, Rect::new(0, y, W, y + 1));
-        ui::head_fade(&mut p, y);
-        ui::paint_over(&mut p, status, 0, &ui::VoiceRender::ZERO, ui::LIGHT_INK, true);
+        clear.lay(&mut p, y);
     }
-    let fade_only = hw.screen[360];
-    assert_eq!(fade_only & 0x00ff_ffff, 0x00ff_ffff, "top fade holds white color");
-    assert!((fade_only >> 24) >= 200, "top edge fade near 94%");
-    let fade_foot = hw.screen[((trusted::BAND_H - 1) * W + 360) as usize];
-    assert!((fade_foot >> 24) < 16, "bottom of band fades to near zero");
-    // Straight-alpha hardware blend over a dark blue app pixel at row 0 must lighten strongly.
-    let app_bg = 0xff10_2040;
-    let shown_top = ui::overlay_blend(app_bg, fade_only);
-    assert!(((shown_top >> 16) & 255) > 200);
-    let shown_foot = ui::overlay_blend(app_bg, fade_foot);
-    assert!(((shown_foot >> 16) & 255) < 32);
+    let shown = |x: u32, y: u32| ui::overlay_blend(app[(y * W + x) as usize], hw.screen[(y * W + x) as usize]);
+    for y in [4, 20, ui::LINE_ROWS.1 - 8] {
+        assert!(near(shown(72, y), page), "row {y}: {:#x}", shown(72, y));
+        assert_eq!(hw.screen[(y * W + 94) as usize], 0, "beside the letter nothing is laid");
+        assert_eq!(shown(302, y), letter, "a letter away from the time stays, row {y}");
+        assert_eq!(shown(100, y), letter, "a frame passes whole, row {y}");
+    }
+    // it goes softly, not at a line
+    let foot = (ui::LINE_ROWS.1 - 8..trusted::BAND_H).map(|y| ui::luma(shown(72, y))).collect::<Vec<_>>();
+    assert!(foot.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] <= 40), "{foot:?}");
+    assert!(ui::luma(shown(72, trusted::BAND_H - 1)) < 40);
 }
 
-#[cfg(band_over_app)]
-#[test]
-fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
-    use scene::Damage;
+/// Two colours no eye tells apart.
+fn near(a: u32, b: u32) -> bool {
+    [0, 8, 16].iter().all(|s| ((a >> s) & 255u32).abs_diff((b >> s) & 255) <= 3)
+}
 
-    struct ZcAlphaBoard {
-        fb: [Vec<u32>; 2],
-        open: [Vec<u32>; 2],
-        fb_front: usize,
-        fb_back: usize,
-        fb_pending: Option<(usize, u32)>,
-        fb_dirty: bool,
-        fb_stale: [Damage; 2],
-        alpha_clean_h: [u32; 2],
-        copied_pixels: u64,
-        /// A game's draw is on the GPU: the service answers a copy BUSY.
-        gpu_busy: bool,
-        zc_hw_active: bool,
-        zc_vig0_rect: Option<Rect>,
-        zc_vig0_buf: usize,
-        zc_target: Option<(Rect, usize)>,
-        zc_dirty: bool,
-        zc_pending: Option<(usize, u32)>,
-        zc_dma_want_h: u32,
-        zc_dma_hw_h: u32,
-        open_ro_stale: [Damage; 2],
-        ro_invalidations: Vec<(usize, u32, u32)>,
-        open_rows_calls: usize,
-        blit_open_calls: usize,
-        cleaned_open: Vec<(usize, Rect)>,
-        clock: u32,
-        now: u64,
-        key_win: [u8; 4096],
-        pin: Option<([u8; 32], [u8; 16], u32)>,
-        pin_failures: u32,
-        next_tap: Option<(i32, i32, bool)>,
+/// `r` of a picture as wide as the screen.
+fn paint(px: &mut [u32], r: Rect, c: u32) {
+    for y in r.y0..r.y1 {
+        px[(y * W + r.x0) as usize..(y * W + r.x1) as usize].fill(c);
     }
-    impl ZcAlphaBoard {
-        fn new() -> Self {
-            let mut s1 = Damage::new();
-            s1.add(SCREEN);
-            Self {
-                fb: [vec![0xffff_00ff; PIXELS + TAIL_WORDS], vec![0xffff_00ff; PIXELS + TAIL_WORDS]],
-                open: [vec![0; PIXELS], vec![0; PIXELS]],
-                fb_front: 0,
-                fb_back: 1,
-                fb_pending: None,
-                fb_dirty: false,
-                fb_stale: [Damage::new(), s1],
-                alpha_clean_h: [0; 2],
-                copied_pixels: 0,
-                gpu_busy: false,
-                zc_hw_active: false,
-                zc_vig0_rect: None,
-                zc_vig0_buf: 0,
-                zc_target: None,
-                zc_dirty: false,
-                zc_pending: None,
-                zc_dma_want_h: trusted::BAND_H,
-                zc_dma_hw_h: 0,
-                open_ro_stale: [Damage::new(), Damage::new()],
-                ro_invalidations: Vec::new(),
-                open_rows_calls: 0,
-                blit_open_calls: 0,
-                cleaned_open: Vec::new(),
-                clock: 0,
-                now: 1_000_000_000,
-                key_win: [0; 4096],
-                pin: None,
-                pin_failures: 0,
-                next_tap: None,
-            }
-        }
-        fn fill_open_gpu(&mut self, buf: usize, r: Rect, px: u32) {
-            for y in r.y0..r.y1 {
-                let a = (y * W + r.x0) as usize;
-                let b = (y * W + r.x1) as usize;
-                self.open[buf & 1][a..b].fill(px);
-            }
-        }
-        fn shown_pixel(&self, x: u32, y: u32) -> u32 {
-            if self.zc_hw_active {
-                let bg = self.open[self.zc_vig0_buf & 1][(y * W + x) as usize];
-                if y < self.zc_dma_hw_h {
-                    let ov = self.fb[self.fb_front & 1][(y * W + x) as usize];
-                    ui::overlay_blend(bg, ov)
-                } else {
-                    bg
+}
+
+/// Display's stack is two pages: what keeps clear of the time is worked out in static memory and never lies on it whole
+/// (it did once: Display faulted at the first black key under the time).
+#[test]
+fn what_keeps_clear_needs_no_more_than_display_s_stack() {
+    let status = 0x8000_0000u32 | (1 << 16) | (1 << 17) | (85 << 18) | (9 * 60 + 41);
+    let mut app = vec![0xffff_ffffu32; PIXELS];
+    let edge = ui::LINE_ROWS.0 + 16;
+    paint(&mut app, Rect::new(0, edge, W, 300), 0xff00_0000);
+    paint(&mut app, Rect::new(60, edge - 10, 64, edge - 4), 0xff00_0000);
+    let mut clear = Box::new(ui::Clear::NONE);
+    let run = move || {
+        let at = ui::stands(status, 0);
+        clear.read(&app, at);
+        clear.inks(&app, at, ui::HeaderColors::INITIAL);
+        assert!(clear.both(edge + 6) && clear.other(60, edge + 6) && !clear.other(60, edge - 6));
+        std::mem::forget((app, clear));
+    };
+    // (the least a thread can have: a side of it is 23 KB)
+    std::thread::Builder::new().stack_size(20 * 1024).spawn(run).unwrap().join().unwrap();
+}
+
+/// Whatever the band prints lies where it says it does: only there the app's letters are kept clear of it, and only what is
+/// there says which ink it is printed in.
+#[test]
+fn the_band_prints_where_it_says() {
+    let base = 0x8000_0000u32 | (1 << 17) | (85 << 18);
+    for studio in [false, true] {
+        for minute in [0u32, 9 * 60 + 41, 23 * 60 + 59] {
+            for more in [0, 1 << 16, 1 << 16 | ui::ST_CHARGING, 1 << 16 | ui::ST_NO_SIM, 1 << 16 | 5 << 25, 1 << 16 | 5 << 25 | ui::ST_LTE, 3 << 25] {
+                for lamps in [0u32, 1, 2, 3, 4, 5, 7] {
+                    if lamps != 0 && !cfg!(band_over_app) {
+                        continue; // (elsewhere the lamps have places of their own, beside the camera)
+                    }
+                    let status = base | minute | more;
+                    let mut hw = Fake::new();
+                    hw.screen.fill(0xff00_ff00);
+                    let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+                    ui::paint_over(&mut pen, status, lamps, &ui::VoiceRender::ZERO, 0xff19_1620, studio);
+                    let at = ui::stands(status, lamps);
+                    let (mut least, mut most) = ([W; 2], [0; 2]);
+                    for y in 0..trusted::BAND_H {
+                        for x in 0..W {
+                            if hw.screen[(y * W + x) as usize] != 0xff00_ff00 {
+                                let side = (x >= W / 2) as usize;
+                                (least[side], most[side]) = (least[side].min(x), most[side].max(x + 1));
+                            }
+                        }
+                    }
+                    for side in 0..2 {
+                        let (a, b) = at[side];
+                        assert!(least[side] >= a && most[side] <= b, "{status:#x} lamps {lamps} studio {studio}: printed {}..{}, said {a}..{b}", least[side], most[side]);
+                        assert!(least[side] <= a + 6 && most[side] + 8 >= b, "{status:#x} lamps {lamps} studio {studio}: printed {}..{}, said {a}..{b}", least[side], most[side]);
+                    }
                 }
+            }
+        }
+    }
+}
+
+/// (25 December, the owner: "the top white edge is bad … I want free flow") A page's boxes, pictures and colours run to the
+/// glass's own edge under the time and the charge; only the strokes of its letters and signs keep clear of these.
+#[test]
+fn letters_keep_clear_of_the_time_and_all_else_flows_to_the_glass() {
+    let status = 0x8000_0000u32 | (1 << 16) | (1 << 17) | (85 << 18) | (9 * 60 + 41);
+    let at = ui::stands(status, 0);
+    let (page, tile, ink, orange) = (0xffff_ffffu32, 0xfff5_f5f5u32, 0xff14_1414u32, 0xffff_5a14u32);
+    let seen = |app: &[u32]| -> Vec<u32> {
+        let mut clear = Box::new(ui::Clear::NONE);
+        clear.read(app, at);
+        let mut hw = Fake::new();
+        hw.screen[..PIXELS].copy_from_slice(&app[..PIXELS]);
+        for y in 0..trusted::BAND_H {
+            let mut p = ui::Pen::new(&mut hw, Rect::new(0, y, W, y + 1));
+            clear.lay(&mut p, y);
+        }
+        // (and what the ink is chosen by is what is seen)
+        for y in 0..trusted::BAND_H {
+            for x in 0..W {
+                let i = (y * W + x) as usize;
+                assert_eq!(clear.behind(app[i], x, y) & 0xff_ffff, hw.screen[i] & 0xff_ffff, "({x}, {y})");
+            }
+        }
+        hw.screen[..PIXELS].to_vec()
+    };
+    // a grey box from 24 px on, its corner round, a gap over it, words and a dotted sign in it, whichever way it has come
+    for up in 0..280u32 {
+        let mut app = vec![page; PIXELS];
+        // (what has gone over the glass's edge is not there)
+        let put = |app: &mut [u32], x0: u32, y0: u32, x1: u32, y1: u32, c: u32| {
+            let row = |y: u32| (y + 90).saturating_sub(up);
+            if row(y1) > 0 {
+                paint(app, Rect::new(x0, row(y0), x1, row(y1)), c);
+            }
+        };
+        for y in 8..200u32 {
+            // (a corner of 40, its edge softened: a pixel of it is of neither colour)
+            let d = (48 - y.min(48)).max(y.saturating_sub(159)).min(40);
+            let reach = 40.0 - ((1600 - d * d) as f32).sqrt();
+            let cut = reach as u32;
+            put(&mut app, 24 + cut, y, 696 - cut, y + 1, tile);
+            for x in [24 + cut, 695 - cut] {
+                put(&mut app, x, y, x + 1, y + 1, 0xff00_0000 | (0xff - (10.0 * (1.0 - reach.fract())) as u32) * 0x01_0101);
+            }
+        }
+        let boxes = app.clone();
+        for (x, y, w, h, c) in [
+            (52, 40, 4, 24, ink),   // an upright stroke
+            (62, 40, 26, 4, ink),   // the bar of a T
+            (73, 40, 4, 24, ink),   // and its stem
+            (92, 48, 5, 5, orange), // two dots of a sign
+            (100, 48, 5, 5, orange),
+            (640, 44, 20, 4, ink),  // a word at the right end
+            (640, 44, 4, 20, ink),
+            (302, 40, 4, 24, ink),  // and one in the middle
+            (52, 130, 4, 24, ink),  // the last line, over the box's lower corner
+            (60, 150, 26, 4, ink),
+        ] {
+            put(&mut app, x, y, x + w, y + h, c);
+        }
+        let shown = seen(&app);
+        for y in 0..trusted::BAND_H {
+            for x in 0..W {
+                let i = (y * W + x) as usize;
+                let stands = at.iter().any(|&(a, b)| (a..b).contains(&x)) && y < ui::LINE_ROWS.1 - 8;
+                if boxes[i] == app[i] {
+                    assert_eq!(shown[i], app[i], "{up}: the box and the page as they are at ({x}, {y})");
+                } else if stands {
+                    assert!(near(shown[i], boxes[i]), "{up}: a stroke behind the print at ({x}, {y}): {:#x}", shown[i]);
+                } else if (200..500).contains(&x) {
+                    assert_eq!(shown[i], app[i], "{up}: a word away from both stays at ({x}, {y})");
+                }
+            }
+        }
+    }
+    // a word goes whole or not at all: of a short line all its words, of one that runs on under the camera only those that
+    // come near the time
+    for (long, words) in [(false, vec![(40u32, 60u32), (70, 112), (122, 200), (240, 300)]), (true, vec![(40, 60), (70, 112), (152, 200), (210, 280), (290, 360)])] {
+        let mut app = vec![page; PIXELS];
+        for &(x0, x1) in &words {
+            for x in (x0..x1).step_by(8) {
+                paint(&mut app, Rect::new(x, 20, x + 4, 48), ink);
+            }
+        }
+        let shown = seen(&app);
+        for (n, &(x0, x1)) in words.iter().enumerate() {
+            let left = (x0..x1).filter(|x| shown[(30 * W + x) as usize] == ink).count() as u32;
+            let gone = if long { n < 2 } else { n < 3 };
+            assert_eq!(left, if gone { 0 } else { (x0..x1).step_by(8).count() as u32 * 4 }, "long {long}: the word {n}");
+        }
+    }
+    // a star in a grey box, a black key beside it: the star goes, the box and the key stay (three grounds in a row)
+    let mut app = vec![page; PIXELS];
+    paint(&mut app, Rect::new(24, 0, 168, 110), tile);
+    paint(&mut app, Rect::new(176, 0, 696, 110), ink);
+    let bare = app.clone();
+    for (x, y, w, h) in [(76, 10, 4, 30), (76, 10, 40, 4), (112, 10, 4, 30), (76, 36, 40, 4)] {
+        paint(&mut app, Rect::new(x, y, x + w, y + h), ink);
+    }
+    let shown = seen(&app);
+    assert!((0..((ui::LINE_ROWS.1 - 8) * W) as usize).all(|i| near(shown[i], bare[i])), "the star stands behind the time");
+    // the side of a phone's frame, a piece of it over a round key that floats: a frame, no letter
+    let mut app = vec![page; PIXELS];
+    paint(&mut app, Rect::new(652, 0, 660, 64), ink);
+    paint(&mut app, Rect::new(80, 0, 88, 200), ink);
+    assert!(seen(&app) == app, "a phone's frame passes whole");
+    // a word on a key in a box: it takes the key's colour, and the key stays, its softened edge as well; so does a white
+    // word on a black key, and what stands on no one colour (a photograph in the box) is left alone
+    let mut app = vec![tile; PIXELS];
+    let half = |y: u32| (900.0 - (y as f32 - 39.5) * (y as f32 - 39.5)).max(0.0).sqrt();
+    for y in 10..70u32 {
+        let reach = 30.0 - half(y);
+        let cut = reach as u32;
+        paint(&mut app, Rect::new(560 + cut, y, 672 - cut, y + 1), 0xffdf_dfdf);
+        for x in [560 + cut, 671 - cut] {
+            paint(&mut app, Rect::new(x, y, x + 1, y + 1), 0xff00_0000 | (0xdf + (0x16 as f32 * reach.fract()) as u32) * 0x01_0101);
+        }
+    }
+    paint(&mut app, Rect::new(24, 0, 300, 100), ink);
+    for y in 0..100u32 {
+        for x in 380..500u32 {
+            app[(y * W + x) as usize] = 0xff00_0000 | (x * 7 + y * 13) % 256 << 16 | (x * 3 + y * 29) % 256 << 8 | (x * 11 + y * 5) % 256;
+        }
+    }
+    let bare = app.clone();
+    for (x, y, w, h, c) in [(596, 28, 4, 22, ink), (596, 28, 14, 4, ink), (616, 34, 4, 16, ink), (628, 28, 4, 22, ink), (60, 24, 4, 24, page), (70, 24, 20, 4, page), (78, 24, 4, 24, page)] {
+        paint(&mut app, Rect::new(x, y, x + w, y + h), c);
+    }
+    let shown = seen(&app);
+    let unlike: Vec<_> = (0..PIXELS).filter(|&i| !near(shown[i], bare[i])).map(|i| (i as u32 % W, i as u32 / W)).collect();
+    assert!(unlike.is_empty(), "the words on both keys go, nothing else: {} pixels, {:?}", unlike.len(), &unlike[..unlike.len().min(6)]);
+    // the arcs of the Wi-Fi sign, wide and flat, are a sign's all the same
+    let mut app = vec![page; PIXELS];
+    for x in 0..44u32 {
+        let d = x as f32 - 21.5;
+        let y = 4 + (30.0 - (900.0 - d * d).sqrt()) as u32 * 2 / 3;
+        paint(&mut app, Rect::new(86 + x, y, 87 + x, y + 4), ink);
+    }
+    let shown = seen(&app);
+    assert!((0..(30 * W) as usize).all(|i| shown[i] == page), "an arc goes");
+    // a sign as large as those in the boxes, whichever way it has come, never half of it
+    for up in 0..150u32 {
+        let mut app = vec![tile; PIXELS];
+        // (a ring of 88)
+        for y in 70.max(up)..158 {
+            let d = (y as f32 - 113.5).abs();
+            let (out, inside) = ((44.0f32 * 44.0 - d * d).max(0.0).sqrt() as u32, (39.0f32 * 39.0 - d * d).max(0.0).sqrt() as u32);
+            paint(&mut app, Rect::new(100 - out, y - up, 100 - inside, y - up + 1), ink);
+            paint(&mut app, Rect::new(100 + inside, y - up, 100 + out, y - up + 1), ink);
+        }
+        let shown = seen(&app);
+        assert!((0..((ui::LINE_ROWS.1 - 8) * W) as usize).all(|i| shown[i] == tile), "a sign {up} up");
+    }
+    // the last rows of a large figure go together: no crumbs under the time
+    let last = ui::LINE_ROWS.1 - 1;
+    let mut app = vec![page; PIXELS];
+    paint(&mut app, Rect::new(70, last - 40, 74, last), ink);
+    paint(&mut app, Rect::new(94, last - 40, 98, last), ink);
+    paint(&mut app, Rect::new(70, last - 4, 98, last), ink);
+    let shown = seen(&app);
+    assert!((0..(last * W) as usize).all(|i| ui::luma(shown[i]) > 215), "{:?}", (last - 6..last).map(|y| ui::luma(shown[(y * W + 72) as usize])).collect::<Vec<_>>());
+    // a small round key, black: a shape, not a letter
+    let mut app = vec![page; PIXELS];
+    for y in 0..48u32 {
+        let d = (y as f32 - 23.5).abs();
+        let half = (24.0f32 * 24.0 - d * d).max(0.0).sqrt() as u32;
+        paint(&mut app, Rect::new(80 - half, 20 + y, 80 + half, 21 + y), ink);
+    }
+    assert!(seen(&app) == app, "a round key passes whole");
+    // a round picture 44 pt across under the time, and one of many colours: both as they are
+    let mut app = vec![page; PIXELS];
+    for y in 0..88u32 {
+        let d = (y as f32 - 43.5).abs();
+        let half = (44.0f32 * 44.0 - d * d).max(0.0).sqrt() as u32;
+        paint(&mut app, Rect::new(92 - half, y, 92 + half, y + 1), 0xff30_60a0);
+    }
+    for y in 0..90u32 {
+        for x in 440..W {
+            app[(y * W + x) as usize] = 0xff00_0000 | (x * 7 + y * 13) % 256 << 16 | (x * 3 + y * 29) % 256 << 8 | (x * 11 + y * 5) % 256;
+        }
+    }
+    let shown = seen(&app);
+    let unlike = (0..(trusted::BAND_H * W) as usize).filter(|&i| shown[i] != app[i]).count();
+    assert!(unlike <= 40, "pictures pass as they are: {unlike} pixels changed");
+}
+
+/// The Moto G Play as Display has it: scanout is a transparent plane of two buffers (DMA0), over the plane that reads the application's surface
+/// (VIG0); both are changed at the panel's refresh. What is written is counted.
+#[cfg(band_over_app)]
+struct ZcAlphaBoard {
+    fb: [Vec<u32>; 2],
+    open: [Vec<u32>; 2],
+    fb_front: usize,
+    fb_back: usize,
+    fb_pending: Option<(usize, u32)>,
+    fb_dirty: bool,
+    fb_stale: [Damage; 2],
+    alpha_clean_h: [u32; 2],
+    copied_pixels: u64,
+    /// A game's draw is on the GPU: the service answers a copy BUSY.
+    gpu_busy: bool,
+    written: u64,
+    plane_switches: u32,
+    zc_hw_active: bool,
+    zc_vig0_rect: Option<Rect>,
+    zc_vig0_buf: usize,
+    zc_target: Option<(Rect, usize)>,
+    zc_dirty: bool,
+    zc_pending: Option<(usize, u32)>,
+    zc_dma_want_h: u32,
+    zc_dma_hw_h: u32,
+    /// The plane's height as the panel has it by now.
+    latched_h: u32,
+    open_ro_stale: [Damage; 2],
+    ro_invalidations: Vec<(usize, u32, u32)>,
+    open_rows_calls: usize,
+    blit_open_calls: usize,
+    cleaned_open: Vec<(usize, Rect)>,
+    clock: u32,
+    now: u64,
+    key_win: [u8; 4096],
+    pin: Option<([u8; 32], [u8; 16], u32)>,
+    pin_failures: u32,
+    next_tap: Option<(i32, i32, bool)>,
+    /// Touch's reports with the controller's own times, where it has any.
+    ring: std::collections::VecDeque<(i32, i32, bool, u64)>,
+}
+#[cfg(band_over_app)]
+impl ZcAlphaBoard {
+    fn new() -> Self {
+        let mut s1 = Damage::new();
+        s1.add(SCREEN);
+        Self {
+            fb: [vec![0xffff_00ff; PIXELS + TAIL_WORDS], vec![0xffff_00ff; PIXELS + TAIL_WORDS]],
+            open: [vec![0; PIXELS], vec![0; PIXELS]],
+            fb_front: 0,
+            fb_back: 1,
+            fb_pending: None,
+            fb_dirty: false,
+            fb_stale: [Damage::new(), s1],
+            alpha_clean_h: [0; 2],
+            copied_pixels: 0,
+            gpu_busy: false,
+            written: 0,
+            plane_switches: 0,
+            zc_hw_active: false,
+            zc_vig0_rect: None,
+            zc_vig0_buf: 0,
+            zc_target: None,
+            zc_dirty: false,
+            zc_pending: None,
+            zc_dma_want_h: trusted::BAND_H,
+            zc_dma_hw_h: 0,
+            latched_h: 0,
+            open_ro_stale: [Damage::new(), Damage::new()],
+            ro_invalidations: Vec::new(),
+            open_rows_calls: 0,
+            blit_open_calls: 0,
+            cleaned_open: Vec::new(),
+            clock: 0,
+            now: 1_000_000_000,
+            key_win: [0; 4096],
+            pin: None,
+            pin_failures: 0,
+            next_tap: None,
+            ring: Default::default(),
+        }
+    }
+    fn fill_open_gpu(&mut self, buf: usize, r: Rect, px: u32) {
+        for y in r.y0..r.y1 {
+            let a = (y * W + r.x0) as usize;
+            let b = (y * W + r.x1) as usize;
+            self.open[buf & 1][a..b].fill(px);
+        }
+    }
+    fn shown_pixel(&self, x: u32, y: u32) -> u32 {
+        if self.zc_hw_active {
+            let bg = self.open[self.zc_vig0_buf & 1][(y * W + x) as usize];
+            if y < self.zc_dma_hw_h {
+                let ov = self.fb[self.fb_front & 1][(y * W + x) as usize];
+                ui::overlay_blend(bg, ov)
             } else {
-                self.fb[self.fb_front & 1][(y * W + x) as usize]
+                bg
             }
+        } else {
+            self.fb[self.fb_front & 1][(y * W + x) as usize]
         }
-        fn sync_fb_back(&mut self, max_h: u32) {
-            let (front, back) = (self.fb_front & 1, self.fb_back & 1);
-            let max_h = max_h.min(H);
-            if self.zc_target.is_some() {
-                let copy_limit = self.alpha_clean_h[front].min(max_h);
-                if max_h > copy_limit {
-                    let y0 = planes::alpha_clear_start(trusted::BAND_H, copy_limit, self.alpha_clean_h[back], self.fb_dirty);
-                    if y0 < max_h {
-                        let clear_r = Rect::new(0, y0, W, max_h);
-                        self.fb[back][(y0 * W) as usize..(max_h * W) as usize].fill(0);
-                        self.fb_stale[back].subtract(clear_r);
-                        self.fb_stale[front].add(clear_r);
-                    }
+    }
+    fn sync_fb_back(&mut self, max_h: u32) {
+        let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+        let max_h = max_h.min(H);
+        if self.zc_target.is_some() {
+            let copy_limit = self.alpha_clean_h[front].min(max_h);
+            if max_h > copy_limit {
+                let y0 = planes::alpha_clear_start(trusted::BAND_H, copy_limit, self.alpha_clean_h[back], self.fb_dirty);
+                if y0 < max_h {
+                    let clear_r = Rect::new(0, y0, W, max_h);
+                    self.fb[back][(y0 * W) as usize..(max_h * W) as usize].fill(0);
+                    self.fb_stale[back].subtract(clear_r);
+                    self.fb_stale[front].add(clear_r);
                 }
-                let back_clean = self.alpha_clean_h[back];
-                if back_clean < copy_limit {
-                    let dirty_y0 = back_clean.max(trusted::BAND_H.min(copy_limit));
-                    if dirty_y0 < copy_limit {
-                        self.fb_stale[back].add(Rect::new(0, dirty_y0, W, copy_limit));
-                    }
-                }
-                let copy_rect = Rect::new(0, 0, W, copy_limit);
-                let mut sync = Damage::new();
-                for p in self.fb_stale[back].rects() {
-                    let hit = p.intersect(&copy_rect);
-                    if !hit.is_empty() {
-                        sync.add(hit);
-                    }
-                }
-                self.fb_stale[back].subtract(copy_rect);
-                for p in sync.rects() {
-                    self.copied_pixels += p.area();
-                    for y in p.y0..p.y1 {
-                        let a = (y * W + p.x0) as usize;
-                        let b = (y * W + p.x1) as usize;
-                        let s = self.fb[front][a..b].to_vec();
-                        self.fb[back][a..b].copy_from_slice(&s);
-                    }
-                }
-                self.alpha_clean_h[back] = max_h;
-                return;
             }
-            let sync = self.fb_stale[back].take();
+            let back_clean = self.alpha_clean_h[back];
+            if back_clean < copy_limit {
+                let dirty_y0 = back_clean.max(trusted::BAND_H.min(copy_limit));
+                if dirty_y0 < copy_limit {
+                    self.fb_stale[back].add(Rect::new(0, dirty_y0, W, copy_limit));
+                }
+            }
+            let copy_rect = Rect::new(0, 0, W, copy_limit);
+            let mut sync = Damage::new();
+            for p in self.fb_stale[back].rects() {
+                let hit = p.intersect(&copy_rect);
+                if !hit.is_empty() {
+                    sync.add(hit);
+                }
+            }
+            self.fb_stale[back].subtract(copy_rect);
             for p in sync.rects() {
+                self.copied_pixels += p.area();
                 for y in p.y0..p.y1 {
                     let a = (y * W + p.x0) as usize;
                     let b = (y * W + p.x1) as usize;
@@ -2154,295 +2521,721 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
                     self.fb[back][a..b].copy_from_slice(&s);
                 }
             }
+            self.alpha_clean_h[back] = max_h;
+            return;
         }
-        fn vsync(&mut self, d: &mut server::Display) -> bool {
-            let fb_done = self.fb_pending.take();
-            let zc_done = self.zc_pending.take();
-            if fb_done.is_none() && zc_done.is_none() {
-                return false;
+        let sync = self.fb_stale[back].take();
+        for p in sync.rects() {
+            for y in p.y0..p.y1 {
+                let a = (y * W + p.x0) as usize;
+                let b = (y * W + p.x1) as usize;
+                let s = self.fb[front][a..b].to_vec();
+                self.fb[back][a..b].copy_from_slice(&s);
             }
-            if let Some((buf, _)) = fb_done {
-                self.fb_front = buf;
-                self.fb_back = 1 - buf;
-            }
-            let mut comp_done = false;
-            if let Some((open_buf, _)) = zc_done {
-                if open_buf != 0xff {
-                    self.zc_vig0_buf = open_buf & 1;
-                    comp_done = d.comp.latched(self, open_buf);
-                }
-            }
-            if !comp_done {
-                d.comp.flips = d.comp.flips.wrapping_add(1);
-            }
-            d.tick(self);
-            true
         }
     }
-    impl Hardware for ZcAlphaBoard {
-        fn classic_row(&mut self, _: u32, _: usize, _: &mut [u32; CLASSIC_W]) {}
-        fn scanout(&mut self) -> &mut [u32] {
-            &mut self.fb[self.fb_back & 1]
+    fn vsync(&mut self, d: &mut server::Display) -> bool {
+        let some = self.latch(d);
+        if some {
+            d.tick(self);
         }
-        fn scanout_row(&mut self, y: usize) -> &[u32] {
-            let at = y * W as usize;
-            &self.fb[self.fb_front & 1][at..at + W as usize]
+        some
+    }
+    /// The panel's refresh: it takes over what was committed. (Display's pass comes after it.)
+    fn latch(&mut self, d: &mut server::Display) -> bool {
+        self.latched_h = self.zc_dma_hw_h;
+        let fb_done = self.fb_pending.take();
+        let zc_done = self.zc_pending.take();
+        if fb_done.is_none() && zc_done.is_none() {
+            return false;
         }
-        fn ticks(&mut self) -> u32 { self.clock }
-        fn ticks_per_ms(&mut self) -> u32 { 1000 }
-        fn set_open_gpu_dma(&mut self, buf: usize, gpu_dma: bool) {
-            if gpu_dma {
-                self.open_ro_stale[buf & 1].add(SCREEN);
+        if let Some((buf, _)) = fb_done {
+            self.fb_front = buf;
+            self.fb_back = 1 - buf;
+        }
+        let mut comp_done = false;
+        if let Some((open_buf, _)) = zc_done {
+            if open_buf != 0xff {
+                self.zc_vig0_buf = open_buf & 1;
+                comp_done = d.comp.latched(self, open_buf);
             }
         }
-        fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
-            self.open_surface_rows(buf, 0, H)
+        if !comp_done {
+            d.comp.flips = d.comp.flips.wrapping_add(1);
         }
-        fn open_surface_rows(&mut self, buf: usize, y0: u32, y1: u32) -> Option<&[u32]> {
-            let idx = buf & 1;
-            if y0 < y1 {
-                let want = Rect::new(0, y0, W, y1.min(H));
-                let mut hit = Damage::new();
-                for p in self.open_ro_stale[idx].rects() {
-                    let sub = p.intersect(&want);
-                    if !sub.is_empty() {
-                        hit.add(sub);
-                    }
-                }
-                for p in hit.rects() {
-                    self.open_ro_stale[idx].subtract(*p);
-                    self.ro_invalidations.push((idx, p.y0, p.y1));
-                }
-            }
-            Some(&self.open[idx])
+        true
+    }
+}
+#[cfg(band_over_app)]
+impl Hardware for ZcAlphaBoard {
+    fn classic_row(&mut self, _: u32, _: usize, _: &mut [u32; CLASSIC_W]) {}
+    fn scanout(&mut self) -> &mut [u32] {
+        &mut self.fb[self.fb_back & 1]
+    }
+    fn scanout_row(&mut self, y: usize) -> &[u32] {
+        let at = y * W as usize;
+        &self.fb[self.fb_front & 1][at..at + W as usize]
+    }
+    fn ticks(&mut self) -> u32 { self.clock }
+    fn ticks_per_ms(&mut self) -> u32 { 1000 }
+    fn set_open_gpu_dma(&mut self, buf: usize, gpu_dma: bool) {
+        if gpu_dma {
+            self.open_ro_stale[buf & 1].add(SCREEN);
         }
-        fn open_rows(&mut self, buf: usize, r: Rect) {
-            self.open_rows_calls += 1;
-            let _ = self.open_surface_rows(buf, r.y0, r.y1);
-            let dst = self.fb_back & 1;
-            for y in r.y0..r.y1 {
-                let a = (y * W + r.x0) as usize;
-                let b = (y * W + r.x1) as usize;
-                self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
-            }
-        }
-        fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
-            self.blit_open_calls += 1;
-            let _ = self.open_surface_rows(buf, r.y0, r.y1);
-            let dst = self.fb_back & 1;
-            for y in r.y0..r.y1 {
-                let a = (y * W + r.x0) as usize;
-                let b = (y * W + r.x1) as usize;
-                self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
-            }
-            true
-        }
-        fn glyph(&self, c: u8) -> Option<[u8; 5]> {
-            (c != b' ').then_some([0x7f; 5])
-        }
-        fn has_open_layer(&mut self) -> bool { true }
-        fn open_layer_shadow_latched(&self) -> bool { true }
-        fn open_layer_alpha(&self) -> bool { true }
-        fn set_overlay_height(&mut self, h: u32) {
-            self.zc_dma_want_h = h.clamp(trusted::BAND_H, H);
-        }
-        fn overlay_height(&self) -> u32 {
-            if self.zc_hw_active { self.zc_dma_hw_h } else { 0 }
-        }
-        fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
-            match rows {
-                Some(r) => {
-                    assert_eq!(r, SCREEN, "alpha VIG0 must cover full-screen 0..1600");
-                    let want = Some((r, buf & 1));
-                    if !self.zc_hw_active || self.zc_target != want {
-                        self.zc_target = want;
-                        self.zc_dirty = true;
-                    }
-                    true
-                }
-                None => {
-                    if self.zc_hw_active || self.zc_target.is_some() {
-                        self.zc_target = None;
-                        self.zc_dirty = true;
-                    }
-                    true
+    }
+    fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
+        self.open_surface_rows(buf, 0, H)
+    }
+    fn open_surface_rows(&mut self, buf: usize, y0: u32, y1: u32) -> Option<&[u32]> {
+        let idx = buf & 1;
+        if y0 < y1 {
+            let want = Rect::new(0, y0, W, y1.min(H));
+            let mut hit = Damage::new();
+            for p in self.open_ro_stale[idx].rects() {
+                let sub = p.intersect(&want);
+                if !sub.is_empty() {
+                    hit.add(sub);
                 }
             }
-        }
-        fn clean_open(&mut self, buf: usize, r: Rect) {
-            self.cleaned_open.push((buf & 1, r));
-        }
-        fn scanout_double_buffered(&self) -> bool { true }
-        fn scanout_ready(&self) -> bool { self.fb_pending.is_none() }
-        fn scanout_wrote(&mut self, r: Rect) {
-            let r = r.intersect(&SCREEN);
-            if r.is_empty() {
-                return;
+            for p in hit.rects() {
+                self.open_ro_stale[idx].subtract(*p);
+                self.ro_invalidations.push((idx, p.y0, p.y1));
             }
+        }
+        Some(&self.open[idx])
+    }
+    fn open_rows(&mut self, buf: usize, r: Rect) {
+        self.open_rows_calls += 1;
+        let _ = self.open_surface_rows(buf, r.y0, r.y1);
+        let dst = self.fb_back & 1;
+        for y in r.y0..r.y1 {
+            let a = (y * W + r.x0) as usize;
+            let b = (y * W + r.x1) as usize;
+            self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
+        }
+    }
+    fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
+        self.blit_open_calls += 1;
+        let _ = self.open_surface_rows(buf, r.y0, r.y1);
+        let dst = self.fb_back & 1;
+        for y in r.y0..r.y1 {
+            let a = (y * W + r.x0) as usize;
+            let b = (y * W + r.x1) as usize;
+            self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
+        }
+        true
+    }
+    fn glyph(&self, c: u8) -> Option<[u8; 5]> {
+        (c != b' ').then_some([0x7f; 5])
+    }
+    fn has_open_layer(&mut self) -> bool { true }
+    fn open_layer_shadow_latched(&self) -> bool { true }
+    fn open_layer_alpha(&self) -> bool { true }
+    fn set_overlay_height(&mut self, h: u32) {
+        self.zc_dma_want_h = h.clamp(trusted::BAND_H, H);
+    }
+    fn overlay_height(&self) -> u32 {
+        if self.zc_hw_active { self.zc_dma_hw_h } else { 0 }
+    }
+    fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
+        match rows {
+            Some(r) => {
+                assert_eq!(r, SCREEN, "alpha VIG0 must cover full-screen 0..1600");
+                let want = Some((r, buf & 1));
+                if !self.zc_hw_active || self.zc_target != want {
+                    self.zc_target = want;
+                    self.zc_dirty = true;
+                }
+                true
+            }
+            None => {
+                if self.zc_hw_active || self.zc_target.is_some() {
+                    self.zc_target = None;
+                    self.zc_dirty = true;
+                }
+                true
+            }
+        }
+    }
+    fn clean_open(&mut self, buf: usize, r: Rect) {
+        self.cleaned_open.push((buf & 1, r));
+    }
+    fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
+        self.written += px.len() as u64;
+        let at = (y * W + x0) as usize;
+        self.fb[self.fb_back & 1][at..at + px.len()].copy_from_slice(px);
+    }
+    fn scanout_double_buffered(&self) -> bool { true }
+    fn scanout_back(&self) -> usize { self.fb_back & 1 }
+    fn overlay_known(&self) -> u32 {
+        if self.zc_hw_active && self.zc_target.is_some() { self.alpha_clean_h[self.fb_back & 1] } else { 0 }
+    }
+    fn scanout_ready(&self) -> bool { self.fb_pending.is_none() }
+    fn scanout_wrote(&mut self, r: Rect) {
+        let r = r.intersect(&SCREEN);
+        if r.is_empty() {
+            return;
+        }
+        self.fb_stale[self.fb_back & 1].subtract(r);
+        self.fb_stale[self.fb_front & 1].add(r);
+        if self.zc_target.is_none() && r.y1 > trusted::BAND_H {
+            self.alpha_clean_h[self.fb_back & 1] = 0;
+        }
+        self.fb_dirty = true;
+    }
+    fn scanout_pair_ready(&self) -> bool {
+        self.scanout_ready() && self.zc_pending.is_none()
+    }
+    fn scanout_replaced_overlay(&mut self, height: u32) {
+        self.alpha_clean_h[self.fb_back & 1] = height;
+        self.scanout_wrote(Rect::new(0, 0, W, height));
+    }
+    fn scanout_rewrites(&mut self, r: Rect) {
+        if self.fb_pending.is_none() {
             self.fb_stale[self.fb_back & 1].subtract(r);
-            self.fb_stale[self.fb_front & 1].add(r);
-            if self.zc_target.is_none() && r.y1 > trusted::BAND_H {
-                self.alpha_clean_h[self.fb_back & 1] = 0;
-            }
-            self.fb_dirty = true;
         }
-        fn scanout_pair_ready(&self) -> bool {
-            self.scanout_ready() && self.zc_pending.is_none()
+    }
+    // process.rs: copies wait while the GPU draws (its text runs in
+    // services/display/test_fb_sync.py).
+    fn scanout_presync(&mut self) {
+        if !self.gpu_busy {
+            self.scanout_sync_back();
         }
-        fn scanout_replaced_overlay(&mut self, height: u32) {
-            self.alpha_clean_h[self.fb_back & 1] = height;
-            self.scanout_wrote(Rect::new(0, 0, W, height));
+    }
+    fn scanout_sync_back(&mut self) {
+        if self.fb_pending.is_some() {
+            return;
         }
-        fn scanout_rewrites(&mut self, r: Rect) {
-            if self.fb_pending.is_none() {
-                self.fb_stale[self.fb_back & 1].subtract(r);
-            }
+        let h = if self.zc_target.is_some() { self.zc_dma_want_h } else { H };
+        self.sync_fb_back(h);
+    }
+    fn scanout_commit(&mut self) {
+        if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) {
+            return;
         }
-        fn scanout_sync_back(&mut self) {
-            if self.fb_pending.is_some() {
-                return;
-            }
-            let h = if self.zc_target.is_some() { self.zc_dma_want_h } else { H };
-            self.sync_fb_back(h);
-        }
-        // process.rs: copies wait while the GPU draws (its text runs in
-        // services/display/test_fb_sync.py).
-        fn scanout_presync(&mut self) {
-            if !self.gpu_busy {
-                self.scanout_sync_back();
-            }
-        }
-        fn scanout_commit(&mut self) {
-            if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) {
-                return;
-            }
-            let (front, back) = (self.fb_front & 1, self.fb_back & 1);
-            if let Some((rows, open_buf)) = self.zc_target {
-                let dma_h = self.zc_dma_want_h.clamp(trusted::BAND_H, H);
-                if !self.zc_hw_active {
-                    if self.fb_pending.is_some() || self.zc_pending.is_some() {
-                        return;
-                    }
-                    let fb_update = self.fb_dirty;
-                    if fb_update {
-                        self.sync_fb_back(dma_h);
-                        self.fb_dirty = false;
-                    }
-                    self.zc_dirty = false;
-                    self.zc_hw_active = true;
-                    self.zc_vig0_rect = Some(rows);
-                    self.zc_dma_hw_h = dma_h;
-                    self.zc_pending = Some((open_buf & 1, self.clock));
-                    if fb_update {
-                        self.fb_pending = Some((back, self.clock));
-                    }
+        let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+        if let Some((rows, open_buf)) = self.zc_target {
+            let dma_h = self.zc_dma_want_h.clamp(trusted::BAND_H, H);
+            if !self.zc_hw_active {
+                if self.fb_pending.is_some() || self.zc_pending.is_some() {
                     return;
                 }
-                let dma_resize = dma_h != self.zc_dma_hw_h;
-                let do_zc = self.zc_dirty && self.zc_pending.is_none();
-                let do_fb = (self.fb_dirty || dma_resize) && self.fb_pending.is_none();
-                if !do_zc && !do_fb {
-                    return;
+                let fb_update = self.fb_dirty;
+                if fb_update {
+                    self.sync_fb_back(dma_h);
+                    self.fb_dirty = false;
                 }
-                if do_zc {
-                    self.zc_dirty = false;
-                    self.zc_vig0_rect = Some(rows);
-                    self.zc_pending = Some((open_buf & 1, self.clock));
-                }
-                if do_fb {
-                    let target_fb = if self.fb_dirty {
-                        self.sync_fb_back(dma_h);
-                        self.fb_dirty = false;
-                        back
-                    } else {
-                        front
-                    };
-                    self.zc_dma_hw_h = dma_h;
-                    self.fb_pending = Some((target_fb, self.clock));
-                }
-                return;
-            }
-            if self.fb_pending.is_some() || (self.zc_hw_active && self.zc_pending.is_some()) {
-                return;
-            }
-            let fb_update = self.fb_dirty;
-            if fb_update {
-                self.sync_fb_back(H);
-                self.fb_dirty = false;
-            }
-            if self.zc_hw_active {
                 self.zc_dirty = false;
-                self.zc_hw_active = false;
-                self.zc_vig0_rect = None;
-                self.zc_dma_hw_h = 0;
+                self.zc_hw_active = true;
+                self.plane_switches += 1;
+                self.zc_vig0_rect = Some(rows);
+                self.zc_dma_hw_h = dma_h;
+                self.zc_pending = Some((open_buf & 1, self.clock));
                 if fb_update {
                     self.fb_pending = Some((back, self.clock));
-                } else {
-                    self.zc_pending = Some((0xff, self.clock));
                 }
-            } else if fb_update {
+                return;
+            }
+            let dma_resize = dma_h != self.zc_dma_hw_h;
+            let do_zc = self.zc_dirty && self.zc_pending.is_none();
+            let do_fb = (self.fb_dirty || dma_resize) && self.fb_pending.is_none();
+            if !do_zc && !do_fb {
+                return;
+            }
+            if do_zc {
                 self.zc_dirty = false;
+                self.zc_vig0_rect = Some(rows);
+                self.zc_pending = Some((open_buf & 1, self.clock));
+            }
+            if do_fb {
+                let target_fb = if self.fb_dirty {
+                    self.sync_fb_back(dma_h);
+                    self.fb_dirty = false;
+                    back
+                } else {
+                    front
+                };
+                self.zc_dma_hw_h = dma_h;
+                self.fb_pending = Some((target_fb, self.clock));
+            }
+            return;
+        }
+        if self.fb_pending.is_some() || (self.zc_hw_active && self.zc_pending.is_some()) {
+            return;
+        }
+        let fb_update = self.fb_dirty;
+        if fb_update {
+            self.sync_fb_back(H);
+            self.fb_dirty = false;
+        }
+        if self.zc_hw_active {
+            self.zc_dirty = false;
+            self.zc_hw_active = false;
+            self.plane_switches += 1;
+            self.zc_vig0_rect = None;
+            self.zc_dma_hw_h = 0;
+            if fb_update {
                 self.fb_pending = Some((back, self.clock));
             } else {
-                self.zc_dirty = false;
+                self.zc_pending = Some((0xff, self.clock));
             }
+        } else if fb_update {
+            self.zc_dirty = false;
+            self.fb_pending = Some((back, self.clock));
+        } else {
+            self.zc_dirty = false;
         }
     }
-    impl server::Board for ZcAlphaBoard {
-        fn now_ns(&mut self) -> u64 { self.now }
-        fn ring_live(&mut self) -> bool { false }
-        fn ring_next(&mut self) -> Option<(i32, i32, bool)> { None }
-        fn sample(&mut self) -> Option<(i32, i32, bool)> { self.next_tap }
-        fn key_window(&mut self) -> &mut [u8] { &mut self.key_win }
-        fn key_send(&mut self, len: usize) -> u32 {
-            let Some((r, parts)) = server::vfsproto::decode(&self.key_win, len) else {
-                return protocol::INVALID;
-            };
-            let (a, b) = parts[3];
-            let data = self.key_win[a..b].to_vec();
-            let mut state = server::vfsproto::OPEN;
-            if r.op == server::vfsproto::UNLOCK {
-                match (self.pin, data.get(server::vfsproto::ENTROPY..server::vfsproto::ENTROPY + 32)) {
-                    (Some(_), None) => state = server::vfsproto::LOCKED,
-                    (Some((want, _, _)), Some(secret)) => {
-                        self.pin_failures += 1;
-                        if secret == want {
-                            self.pin_failures = 0;
-                        } else {
-                            state = server::vfsproto::WRONG;
-                        }
-                    }
-                    (None, _) => {}
-                }
-            } else if r.op == server::vfsproto::SETPIN {
-                let rest = &data[server::vfsproto::ENTROPY..];
-                let flags = server::vfsproto::le32(rest, 0);
-                if let Some((want, _, _)) = self.pin {
-                    if &rest[24..56] != want.as_slice() {
+}
+#[cfg(band_over_app)]
+impl server::Board for ZcAlphaBoard {
+    fn now_ns(&mut self) -> u64 { self.now }
+    fn ring_live(&mut self) -> bool { false }
+    fn ring_next_meta_ns(&mut self) -> Option<(i32, i32, bool, u8, u64)> { self.ring.pop_front().map(|(x, y, down, t)| (x, y, down, 0, t)) }
+    fn ring_next(&mut self) -> Option<(i32, i32, bool)> { None }
+    fn sample(&mut self) -> Option<(i32, i32, bool)> { self.next_tap }
+    fn key_window(&mut self) -> &mut [u8] { &mut self.key_win }
+    fn key_send(&mut self, len: usize) -> u32 {
+        let Some((r, parts)) = server::vfsproto::decode(&self.key_win, len) else {
+            return protocol::INVALID;
+        };
+        let (a, b) = parts[3];
+        let data = self.key_win[a..b].to_vec();
+        let mut state = server::vfsproto::OPEN;
+        if r.op == server::vfsproto::UNLOCK {
+            match (self.pin, data.get(server::vfsproto::ENTROPY..server::vfsproto::ENTROPY + 32)) {
+                (Some(_), None) => state = server::vfsproto::LOCKED,
+                (Some((want, _, _)), Some(secret)) => {
+                    self.pin_failures += 1;
+                    if secret == want {
+                        self.pin_failures = 0;
+                    } else {
                         state = server::vfsproto::WRONG;
                     }
                 }
-                if state == server::vfsproto::OPEN {
-                    self.pin = (flags & server::vfsproto::KEY_NEW != 0).then(|| {
-                        (rest[56..88].try_into().unwrap(), rest[8..24].try_into().unwrap(), server::vfsproto::le32(rest, 4))
-                    });
+                (None, _) => {}
+            }
+        } else if r.op == server::vfsproto::SETPIN {
+            let rest = &data[server::vfsproto::ENTROPY..];
+            let flags = server::vfsproto::le32(rest, 0);
+            if let Some((want, _, _)) = self.pin {
+                if &rest[24..56] != want.as_slice() {
+                    state = server::vfsproto::WRONG;
                 }
             }
-            self.key_win[..len].fill(0);
-            let (pin_set, salt, iterations) = match self.pin {
-                Some((_, s, n)) => (true, s, n),
-                None => (false, [0; 16], 0),
-            };
-            let info = server::vfsproto::KeyInfo {
-                state, pin_set, alnum: false, formatted: false, seal: 0,
-                failures: self.pin_failures, iterations, wait: 0, salt, usb: false,
-            };
-            info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
-            server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);
-            protocol::OK
+            if state == server::vfsproto::OPEN {
+                self.pin = (flags & server::vfsproto::KEY_NEW != 0).then(|| {
+                    (rest[56..88].try_into().unwrap(), rest[8..24].try_into().unwrap(), server::vfsproto::le32(rest, 4))
+                });
+            }
         }
-        fn kdf_iterations(&mut self) -> u32 { 1 }
+        self.key_win[..len].fill(0);
+        let (pin_set, salt, iterations) = match self.pin {
+            Some((_, s, n)) => (true, s, n),
+            None => (false, [0; 16], 0),
+        };
+        let info = server::vfsproto::KeyInfo {
+            state, pin_set, alnum: false, formatted: false, seal: 0,
+            failures: self.pin_failures, iterations, wait: 0, salt, usb: false,
+        };
+        info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
+        server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);
+        protocol::OK
     }
+    fn kdf_iterations(&mut self) -> u32 { 1 }
+}
+
+/// A hand on the Moto G Play, the runtime behind it and the panel, for `both_buffers_hold_what_a_whole_print_gives`: every step by chance, and the
+/// same for the same seed.
+#[cfg(band_over_app)]
+struct Play {
+    d: server::Display,
+    b: ZcAlphaBoard,
+    /// Every print is made whole.
+    whole: bool,
+    chance: u64,
+    voice: bool,
+    /// Her page is in front, as the runtime tells; so many frames until it is, once it is asked for.
+    hers: bool,
+    coming: Option<u32>,
+    pictures: u32,
+    /// What the top edge says of the band with a frame, and what time it is.
+    band: u16,
+    minute: u32,
+    /// The liquid as it was printed into each buffer; looked at once the first pictures after the start are over.
+    drawn: [ui::Droplet; 2],
+    looks: bool,
+    /// After every refresh, a number for each 32 rows: what is in the buffer that is shown, and in the other.
+    seen: Vec<[Vec<u64>; 2]>,
+    /// What was written for each picture with the body on the glass and no veil over it; and what all was copied from one buffer to the other,
+    /// with it or without, once the first pictures after the start are over.
+    written: Vec<u64>,
+    copied: u64,
+}
+#[cfg(band_over_app)]
+impl Play {
+    fn new(seed: u64, whole: bool) -> Play {
+        let mut p = Play {
+            d: server::Display::new(), b: ZcAlphaBoard::new(), whole, chance: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, voice: seed % 3 == 0, hers: false, coming: None,
+            pictures: 0, band: if seed % 2 == 0 { 3 } else { 0 }, minute: 600, drawn: [ui::Droplet::new(); 2], looks: false, seen: Vec::new(), written: Vec::new(), copied: 0,
+        };
+        p.sync();
+        p.show();
+        for _ in 0..8 {
+            p.frame(None);
+        }
+        p.looks = true;
+        p
+    }
+    fn of(&mut self, n: u64) -> u64 {
+        self.chance ^= self.chance << 13;
+        self.chance ^= self.chance >> 7;
+        self.chance ^= self.chance << 17;
+        (self.chance >> 11) % n
+    }
+    fn between(&mut self, a: i32, b: i32) -> i32 {
+        a + self.of((b - a) as u64) as i32
+    }
+    fn call(&mut self, m: protocol::Message) -> protocol::Message {
+        if self.whole {
+            self.d.forget_prints();
+        }
+        let before = self.b.fb_pending;
+        let r = self.d.call(&mut self.b, server::OPEN, m);
+        self.printed(before);
+        r
+    }
+    fn printed(&mut self, before: Option<(usize, u32)>) {
+        if let Some((buf, _)) = self.b.fb_pending.filter(|p| Some(*p) != before) {
+            self.drawn[buf & 1] = *self.d.liquid().1;
+        }
+    }
+    fn sync(&mut self) {
+        let mut m = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+        m.put_text(if self.hers { b"AGENT" } else { b"Home" });
+        m.data[24..28].copy_from_slice(&(1u32 << 31 | self.minute % 1440 | 1 << 16 | 1 << 17 | 91 << 18).to_le_bytes());
+        m.tail[4] = if self.voice { protocol::VOICE_ACTIVE } else { 0 };
+        let r = self.call(m);
+        if r.arg & protocol::EV_AGENT_OPEN != 0 {
+            self.coming = Some(self.of(4) as u32);
+        }
+    }
+    /// The next picture of what is in front, each another than the one before, into the surface Display gives.
+    fn show(&mut self) {
+        let back = self.d.comp.back();
+        if !back.ready {
+            return;
+        }
+        self.pictures += 1;
+        let (n, hers) = (self.pictures, self.hers);
+        for y in 0..H {
+            // (hers is black, with keys on it; Home light, with tiles)
+            let key = y / 100 % 2 == 1;
+            let c = if hers { if key { 0xffd0_d0d0 } else { 0xff00_0000 } } else if key { 0xffe8_e8e8 } else { 0xffff_ffff };
+            let row = &mut self.b.open[back.buf][(y * W) as usize..((y + 1) * W) as usize];
+            row.fill(c);
+            row[(n * 37 + y) as usize % 700] = 0xff00_0000 | n * 0x01_0305;
+            // (signs that stand behind the time and the charge, or beside them: some give way, and what they stood on is laid over them)
+            if (26..62).contains(&y) {
+                let ink = if hers || key { 0xfff4_f4f4 } else { 0xff10_1010 };
+                for x in [40 + n % 9, 76, 590 + n % 7, 640, 672] {
+                    if (y - 26) / 4 % 2 == 0 { row[x as usize..x as usize + 14].fill(ink) } else { row[x as usize + 5] = ink }
+                }
+            }
+        }
+        let mut m = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+        m.arg = W | H << 16;
+        (m.data[0], m.data[3]) = (back.buf as u8, if hers { 1 } else { 2 });
+        [m.data[2], m.data[4]] = self.band.to_le_bytes();
+        self.call(m);
+    }
+    fn lip(&mut self, value: u32, x: f32, under: bool, at_once: bool) -> bool {
+        let mut m = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_LIP, value);
+        m.arg = x.to_bits();
+        (m.data[0], m.data[1]) = (under as u8, at_once as u8);
+        self.call(m).op == protocol::OK
+    }
+    /// One of the panel's frames: its refresh, the hand's report, the runtime's pass.
+    fn frame(&mut self, finger: Option<(i32, i32, bool)>) {
+        let (copied, written) = (self.b.copied_pixels, self.b.written);
+        self.refresh();
+        if let Some((x, y, down)) = finger {
+            if self.pictures % 2 == 0 {
+                self.b.ring.push_back((x, y, down, self.b.now - 3_000_000));
+            } else {
+                self.b.next_tap = Some((x, y, down));
+            }
+            self.call(protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_TOUCH, protocol::TOUCH_SAMPLE));
+            self.b.next_tap = None;
+        }
+        if self.of(40) == 0 {
+            self.minute += 1;
+        }
+        // the top edge comes and goes, a part of the band with it
+        if self.of(9) == 0 {
+            let [all, signal, wifi] = [self.of(16) as u16, self.of(16) as u16, self.of(16) as u16];
+            self.band = [0, 3, 3, 1, 4, 2, 8 | 2 | all << 4 | 15 << 8 | 15 << 12, 8 | 1 | signal << 8, 8 | 4 | 15 << 8 | wifi << 12][self.of(9) as usize];
+        }
+        match self.coming {
+            Some(0) => {
+                (self.coming, self.hers) = (None, true);
+                // (its frame, then the word of it, or the other way round)
+                if self.of(2) == 0 { self.show() } else { self.sync() }
+                self.show();
+            }
+            Some(n) => self.coming = Some(n - 1),
+            None => {}
+        }
+        self.sync();
+        if self.of(3) != 0 {
+            self.show();
+        }
+        let (d, spent) = (self.d.liquid().1, self.b.written - written);
+        if d.body() && d.alpha() >= 1.0 && self.drawn.iter().all(|d| d.body() && d.alpha() >= 1.0) {
+            self.written.push(spent);
+        }
+        if self.looks {
+            self.copied += self.b.copied_pixels - copied;
+        }
+    }
+    /// A frame's time later: the panel takes over what was committed (now and then that refresh is missed), what it shows is looked at, and Display
+    /// makes its next picture.
+    fn refresh(&mut self) {
+        self.b.now += 16_700_000;
+        self.b.clock = self.b.clock.wrapping_add(16_700);
+        if self.of(14) != 0 {
+            self.b.latch(&mut self.d);
+            if self.looks {
+                self.look();
+            }
+        }
+        if self.whole {
+            self.d.forget_prints();
+        }
+        let before = self.b.fb_pending;
+        self.d.tick(&mut self.b);
+        self.printed(before);
+    }
+    /// What is there after a refresh. And the glass is what it should be, by the liquid's own line.
+    fn look(&mut self) {
+        assert!(self.b.zc_hw_active);
+        let (front, high) = (self.b.fb_front & 1, self.b.latched_h);
+        let (over, app) = (&self.b.fb[front], &self.b.open[self.b.zc_vig0_buf & 1]);
+        let d = self.drawn[front];
+        let (o, colour, dots, shown) = (d.outline(), d.colour(), ui::dots_box(&d), d.visible());
+        // (some of the rows, others each time; under the band, and under the glow of her voice in the corners)
+        for y in (trusted::BAND_H.max(ui::CORNER_ROWS) + self.seen.len() as u32 * 7 % 23..H).step_by(23) {
+            if dots.is_some_and(|b| (b.1..b.3).contains(&y)) {
+                continue;
+            }
+            let edge = if shown { W as f32 - o.at((y as f32 + 0.5) / 2.0) * 2.0 } else { W as f32 };
+            for x in 0..W {
+                let i = (y * W + x) as usize;
+                let (under, is) = (app[i], if y < high { ui::overlay_blend(app[i], over[i]) } else { app[i] });
+                let cover = (x as f32 + 1.0 - edge).clamp(0.0, 1.0) * d.alpha();
+                let ok = (0..3).all(|c| {
+                    let ch = |p: u32| (p >> (8 * c) & 255) as f32;
+                    (ch(is) - (ch(under) + (ch(colour) - ch(under)) * cover)).abs() <= 6.0
+                });
+                assert!(ok, "refresh {}: ({x},{y}) is {is:08x} over {under:08x}, the liquid covers {cover} (phase {}, {} points in; the plane has {high} rows)", self.seen.len(), d.phase, d.tip());
+            }
+        }
+        // over the band too: where the liquid lies there is nothing but it, beside the time and the charge. No sign of the page that gave way to
+        // these is left on it, nor what was laid over that
+        if shown && d.alpha() >= 1.0 && !self.voice {
+            let stands = ui::stands(1 << 31 | 600 | 1 << 16 | 1 << 17 | 91 << 18, 0);
+            for y in 0..trusted::BAND_H {
+                let edge = (W as f32 - o.at((y as f32 + 0.5) / 2.0) * 2.0).max(0.0).ceil() as u32;
+                for x in (edge + 1..W).filter(|x| !stands.iter().any(|(a, b)| (a.saturating_sub(8)..b + 8).contains(x))) {
+                    let is = over[(y * W + x) as usize];
+                    assert_eq!(is, 0xff00_0000 | colour & 0x00ff_ffff, "refresh {}: ({x},{y}) on the liquid, which begins at {edge}", self.seen.len());
+                }
+            }
+        }
+        // (each pixel counts, and where it is: four sums side by side, so that it takes no time)
+        let number = |s: &[u32]| {
+            let mut h = [1u64, 2, 3, 4];
+            for px in s.chunks_exact(4) {
+                for (h, p) in h.iter_mut().zip(px) {
+                    *h = h.wrapping_mul(0x100_0000_01b3) ^ *p as u64;
+                }
+            }
+            h.iter().fold(0u64, |a, b| a.rotate_left(17) ^ b)
+        };
+        self.seen.push([front, 1 - front].map(|n| self.b.fb[n][..PIXELS].chunks_exact((32 * W) as usize).map(number).collect()));
+    }
+    fn wait(&mut self, frames: i32) {
+        for _ in 0..frames {
+            self.frame(None);
+        }
+    }
+    /// A finger from the right edge (or one that lands on the body, `lands` from it), in and out by chance, and let go.
+    fn pull(&mut self, lands: Option<i32>) {
+        let y = self.between(200, 1500);
+        let (mut x, mut at) = (W as i32 - lands.unwrap_or(8), y);
+        self.frame(Some((x, at, true)));
+        let (legs, mut n) = (1 + self.of(3), 0);
+        for leg in 0..legs {
+            let (to, speed) = (if leg == 0 { self.between(60, 640) } else { self.between(30, 700) }, self.between(6, 70));
+            while (x - to).abs() > speed && n < 70 {
+                x += (to - x).signum() * speed;
+                at += self.between(-4, 5);
+                n += 1;
+                self.frame(Some((x, at, true)));
+            }
+            let still = self.between(0, 6);
+            self.wait(still);
+        }
+        self.frame(Some((x, at, false)));
+    }
+    /// She is held by a finger from the bottom edge, and let go: the runtime's part in it (runtime/open/device.rs `lip_contact`).
+    fn from_below(&mut self) {
+        let (mut way, step, mut home) = (0.0f32, self.between(10, 90) as f32 / 1000.0, false);
+        let frames = self.between(3, 22);
+        if !self.lip(protocol::LIP_HOLD, 0.0, false, true) {
+            // (the black is on its way over the glass still: nothing to hold, the runtime goes Home at once)
+            assert!(self.d.liquid().1.covers());
+            self.hers = false;
+            self.show();
+            return self.sync();
+        }
+        for _ in 0..frames {
+            way = (way - step).max(-0.95);
+            if 1.0 + way < 0.88 && !home {
+                assert!(self.lip(protocol::LIP_HOLD, 0.872 - 1.0, false, true));
+                while !self.d.comp.back().ready {
+                    self.refresh();
+                }
+                (self.hers, home) = (false, true);
+                self.show();
+                self.hers = true;
+            }
+            assert!(self.lip(protocol::LIP_HOLD, way, false, false));
+            self.refresh();
+            self.sync();
+        }
+        let v = -(self.between(0, 60) as f32) / 10.0;
+        self.lip(protocol::LIP_CLOSE, v, home, true);
+        self.hers = false;
+        self.show();
+        self.sync();
+    }
+}
+/// On the Moto G Play the liquid is printed on a transparent plane of two buffers, and only what the buffer it goes to does not have yet. Whatever
+/// a hand does (in, out, let go short, caught again, all the way, sent back, from below), with the top edge over the band, and with a refresh
+/// missed in between: after every refresh both buffers hold what they would hold had every print been whole, and the glass shows the application
+/// with the liquid over it and nothing else. No plane is switched for it, nothing is copied from one buffer to the other, and a picture costs a
+/// part of the glass. (Copied, with the liquid or without: that is device memory, and the band's rows alone took 14 ms after every frame of a page
+/// that scrolled under them.)
+#[cfg(band_over_app)]
+#[test]
+fn both_buffers_hold_what_a_whole_print_gives() {
+    let run = |seed: u64, whole: bool| {
+        let mut p = Play::new(seed, whole);
+        for _ in 0..5 {
+            match (p.hers, p.of(4)) {
+                (true, 0..=1) => p.from_below(),
+                (true, _) => {
+                    // the power key: what is under her is shown before the word of it, or after
+                    p.hers = false;
+                    if p.of(2) == 0 { p.show() } else { p.sync() }
+                }
+                (false, _) => p.pull(None),
+            }
+            let n = p.between(1, 14);
+            p.wait(n);
+            // caught again
+            if !p.hers && p.d.liquid().1.body() && p.of(2) == 0 {
+                let on = (p.d.liquid().1.tip() * 2.0 * 0.6) as i32;
+                let lands = (p.of(2) == 0).then_some(on.max(8));
+                p.pull(lands);
+            }
+            let n = p.between(4, 60);
+            p.wait(n);
+        }
+        if p.hers {
+            p.hers = false;
+            p.show();
+        }
+        p.wait(80);
+        assert!(!p.d.liquid().1.body(), "seed {seed}: it is over");
+        p
+    };
+    let one = |seed: u64| {
+        let (strips, whole) = (run(seed, false), run(seed, true));
+        assert_eq!(strips.seen.len(), whole.seen.len());
+        for (n, (a, b)) in strips.seen.iter().zip(&whole.seen).enumerate() {
+            for (k, what) in ["the buffer that is shown", "the other buffer"].iter().enumerate() {
+                if let Some(at) = a[k].iter().zip(&b[k]).position(|(a, b)| a != b) {
+                    panic!("seed {seed}, refresh {n}: rows {} on of {what} are not as in a whole print", at * 32);
+                }
+            }
+        }
+        assert_eq!(strips.b.plane_switches, 1, "seed {seed}: the plane of the application stays on");
+        assert_eq!(strips.copied, 0, "seed {seed}: nothing is copied back");
+        strips.written
+    };
+    // (each on a thread of its own: what is printed is kept for each. PLAYS=400 for more of them than a test has time for)
+    let plays: u64 = std::env::var("PLAYS").ok().and_then(|n| n.parse().ok()).unwrap_or(8);
+    let mut written = Vec::new();
+    for from in (1..=plays).step_by(8) {
+        let some: Vec<Vec<u64>> = std::thread::scope(|s| (from..(from + 8).min(plays + 1)).map(|seed| s.spawn(move || one(seed))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect());
+        written.extend(some.concat());
+    }
+    written.sort();
+    let (n, sum) = (written.len(), written.iter().sum::<u64>());
+    eprintln!("{n} pictures of it: {} pixels each in the mean, half of them under {}, {} over a third of the glass", sum / n as u64, written[n / 2], written.iter().filter(|w| **w > PIXELS as u64 / 3).count());
+    assert!(n > 600, "{n}");
+}
+
+/// As Violet comes in past the black round the camera the two flow into each other: the page has no horn between them, no notch under the camera, and
+/// is nowhere thinner than a round piece of it. Only black comes to what they are by themselves, and only near both.
+#[cfg(band_over_app)]
+#[test]
+fn the_liquid_and_the_black_round_the_camera_are_one() {
+    const ROWS: usize = 120;
+    let w = W as usize;
+    let mut b = ZcAlphaBoard::new();
+    let mut print = |d: &ui::Droplet, melted: bool| -> Vec<u8> {
+        let (o, mut out, mut row) = (d.outline(), vec![0u8; ROWS * w], vec![0u32; w]);
+        for y in 0..ROWS as u32 {
+            row.fill(0);
+            let mut pen = ui::Pen { hw: &mut b, clip: Rect::new(0, y, W, y + 1), row: Some((y, &mut row[..])), dark: false };
+            ui::rest_drop(&mut pen, y);
+            ui::paint_droplet(&mut pen, d, &o, None, false, true);
+            if melted {
+                ui::melt(&mut pen, d, &o, y);
+            }
+            out[y as usize * w..][..w].iter_mut().zip(&row).for_each(|(o, p)| *o = (p >> 24) as u8);
+        }
+        out
+    };
+    // the pixels of the page near the camera that no disc of it, 9 across, reaches (over the glass's edge it goes on)
+    let thin = |black: &[u8]| -> usize {
+        let page = |x: i32, y: i32| y < 0 || black[y as usize * w + x as usize] < 128;
+        let disc = |x: i32, y: i32| (-4..=4).all(|v: i32| (-4..=4).all(|u: i32| u * u + v * v > 18 || page(x + u, y + v)));
+        let whole: Vec<bool> = (-6..ROWS as i32 - 4).flat_map(|y| (230..530).map(move |x| (x, y))).map(|(x, y)| disc(x, y)).collect();
+        let at = |x: i32, y: i32| (230..530).contains(&x) && (-6..ROWS as i32 - 4).contains(&y) && whole[(y + 6) as usize * 300 + (x - 230) as usize];
+        (0..96).flat_map(|y| (250..510).map(move |x| (x, y))).filter(|&(x, y)| page(x, y) && !(-5..=5).any(|v: i32| (-5..=5).any(|u: i32| u * u + v * v <= 27 && at(x + u, y + v)))).count()
+    };
+    let (mut horns, mut met) = (0, 0);
+    for p in (440..=700).step_by(4) {
+        let mut d = ui::Droplet::new();
+        let _ = d.track(p as f32 / 1000.0 - 1.0, true);
+        let (plain, one) = (print(&d, false), print(&d, true));
+        assert!(plain.iter().zip(&one).all(|(a, b)| b >= a), "at {p}: only black comes to it");
+        assert!((0..w * ROWS).all(|i| plain[i] == one[i] || i / w < ui::MELTS as usize && (268..448).contains(&(i % w))), "at {p}: only near the camera");
+        let (was, is) = (thin(&plain), thin(&one));
+        horns = horns.max(was);
+        met += usize::from(plain != one);
+        assert_eq!(is, 0, "at {p}: so many pixels of the page stand in a point ({was} without it)");
+    }
+    assert!(horns > 40 && met > 25, "{horns} {met}");
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
 
     // When the tab grows, sync prepares the newly visible rows before
     // painting. Commit syncs again. It must preserve the fresh paint, but
@@ -2501,7 +3294,8 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
         b.clock += 45_000;
         d.tick(&mut b);
         assert!(!d.comp.back().ready, "the unsubmitted surface is still in use");
-        lip.arg = (-0.3f32).to_bits();
+        // (drawn up so far that the round body no longer reaches the far side)
+        lip.arg = (-0.5f32).to_bits();
         d.call(&mut b, server::OPEN, lip);
         assert!(b.vsync(&mut d));
         assert_eq!(b.shown_pixel(650, 640), 0xff00_0000);
@@ -2608,7 +3402,8 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             b.now += 17_700_000;
             b.clock += 17_700;
         }
-        assert_eq!(at_vsync == 0, busy, "copied at the VSync: {at_vsync}");
+        // (without a game nothing has to be copied either, where the whole plane is replaced: display.rs `scanout_replaced_overlay`)
+        assert!(at_vsync == 0 || !busy, "copied at the VSync: {at_vsync}");
     }
 
     let mut b = ZcAlphaBoard::new();
@@ -2621,7 +3416,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(d.call(&mut b, open, sync).op, protocol::OK);
 
     // 1. First GPU-DMA frame (`buf 0`, bright top color `0xff22_4488`): enters full-screen `VIG0` (`0..1600`)
-    //    + transparent ARGB8888 `DMA0` band, and `band_ink` invalidates ONLY rows `16..48`.
+    //    + transparent ARGB8888 `DMA0` band, and `band_ink` invalidates ONLY the line's rows.
     b.fill_open_gpu(0, SCREEN, 0xff22_4488);
     let mut show0 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
     show0.arg = (H << 16) | W;
@@ -2634,7 +3429,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(b.zc_dma_hw_h, trusted::BAND_H, "DMA0 only scans status band rows 0..72");
     assert_eq!(b.open_rows_calls, 0);
     assert_eq!(b.blit_open_calls, 0);
-    assert_eq!(b.ro_invalidations, vec![(0, 16, 48)], "only 16..48 invalidated for band_ink");
+    assert_eq!(b.ro_invalidations, vec![(0, 0, ui::Clear::ROWS)], "only the rows the band's letters keep clear by are invalidated");
     // Pixel under empty band area (`x=5, y=40` / `x=394, y=40`) has `alpha == 0` in `DMA0`, showing `VIG0` underneath!
     assert_eq!(b.fb[b.fb_front & 1][(40 * W + 394) as usize], 0x0000_0000);
     assert_eq!(b.shown_pixel(394, 40), 0xff22_4488, "app pixel visible through transparent DMA0 band");
@@ -2982,7 +3777,7 @@ fn doorbell_rings_only_when_host_caught_up_and_publishes_capability() {
 }
 
 #[test]
-fn band_paints_active_theme_grounds_with_adaptive_ink_and_cutout() {
+fn band_paints_active_theme_grounds_with_adaptive_ink() {
     let status = (1 << 31) | (3 * 60 + 28) | (1 << 16) | (1 << 17) | (87 << 18);
     // Check Studio Light (#FFFFFF), Studio Dark (#0F0F0F / #000000), Elfenbein (#E0DFD8), and Night (#1F1D1C).
     for (ground, studio, dark) in [
@@ -3005,48 +3800,14 @@ fn band_paints_active_theme_grounds_with_adaptive_ink_and_cutout() {
                     "camera cutout area ({x},{y}) matches active ground {ground:#x} with no black disk");
             }
         }
-        assert_eq!(hw.screen[((trusted::BAND_H - 1) * W + 360) as usize], ground, "bottom band row matches {ground:#x}");
-        // Verify battery box interior uses adaptive ink and numeral cutout uses `ground` (or contrasting ink).
-        let (bx, by, bw, bh) = ui::battery_box_in(87, false, studio);
-        let (x0, y0, x1, y1) = (bx as u32, by as u32, (bx + bw) as u32, (by + bh) as u32);
-        let mut saw_ink = false;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let px = hw.screen[(y * W + x) as usize];
-                let lum = ui::luma(px);
-                if dark {
-                    saw_ink |= lum > 220;
-                } else {
-                    saw_ink |= lum < 40;
-                }
-            }
-        }
+        assert_eq!(hw.screen[((trusted::BAND_H - 1) * W + 400) as usize], ground, "bottom band row matches {ground:#x}");
+        // The charge and the figure are in the ink that reads on that ground.
+        let row = ui::LINE_ROWS.0 + 20;
+        let lum = ui::luma(hw.screen[(row * W + ui::CHARGE_AT + 6) as usize]);
+        let saw_ink = if dark { lum > 220 } else { lum < 40 };
         assert!(saw_ink, "expected contrasting battery ink on ground {ground:#x}");
     }
 
-    // Verify `head_fade_in` fades toward `ground` (no white wash on Elfenbein, dark fade on Studio Dark).
-    for (ground, under) in [(0xffe0_dfd8u32, 0xff40_4040u32), (0xff0f_0f0fu32, 0xffd0_d0d0u32)] {
-        let mut hw = Fake::new();
-        hw.screen[(trusted::BAND_H * W) as usize..].fill(under);
-        hw.screen[..(trusted::BAND_H * W) as usize].fill(under);
-        {
-            let mut p = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
-            ui::head_fade_in(&mut p, 0, ground);
-        }
-        let top = hw.screen[360];
-        let want_ch = |shift: u32| ((ground >> shift) & 255) as i32;
-        assert!((((top >> 16) & 255) as i32 - want_ch(16)).abs() <= 16, "fade top {top:#x} near ground {ground:#x}");
-        assert!((((top >> 8) & 255) as i32 - want_ch(8)).abs() <= 16, "fade top {top:#x} near ground {ground:#x}");
-        assert!(((top & 255) as i32 - want_ch(0)).abs() <= 16, "fade top {top:#x} near ground {ground:#x}");
-
-        // Pure uniform ground pixels stay bit-exact under `head_fade_in`.
-        hw.screen[..(trusted::BAND_H * W) as usize].fill(ground);
-        {
-            let mut p = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
-            ui::head_fade_in(&mut p, 0, ground);
-        }
-        assert_eq!(hw.screen[360], ground, "uniform ground {ground:#x} must stay seamless");
-    }
 }
 
 #[test]
@@ -3061,7 +3822,7 @@ fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
             for y in 0..h {
                 let row = &mut band[(y * W) as usize..((y + 1) * W) as usize];
                 for (x0, x1) in [(0, 113), (113, W)] {
-                    let mut pen = ui::Pen { hw: &mut hw, clip: Rect::new(x0, y, x1, y + 1), row: Some((y, row)) };
+                    let mut pen = ui::Pen { hw: &mut hw, clip: Rect::new(x0, y, x1, y + 1), row: Some((y, row)), dark: false };
                     ui::paint_over(&mut pen, 0, lamps, voice, ui::LIGHT_INK, true);
                 }
             }
@@ -3080,8 +3841,9 @@ fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
             assert!(line[304..416].iter().all(|&c| c == bg));
         }
         let px = |x: usize, y: usize| band[y * W as usize + x];
-        assert_eq!(px(190, 32), 0xffff5a14);
-        assert_ne!(px(183, 32), px(190, 32));
+        let line = (32 + L) as usize;
+        assert_eq!(px(190, line), 0xffff5a14);
+        assert_ne!(px(183, line), px(190, line));
         assert!(px(72, 12) >> 16 & 255 > px(72, 12) & 255);
         assert!(px(648, 12) >> 16 & 255 < px(648, 12) & 255);
         if bg == 0 {
@@ -3092,7 +3854,7 @@ fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
     let black = 0xff000000;
     let solo = ui::VoiceRender { agent_mic_only: true, ..v };
     let protected = draw(&solo, black, 7, true);
-    let idx = |x: usize| 32 * W as usize + x;
+    let idx = |x: usize| ((32 + L) * W) as usize + x;
     assert_eq!(protected[idx(190)], draw(&solo, black, 0, true)[idx(190)]);
     assert_eq!(protected[idx(210)], 0xffff5a14);
     assert_eq!(protected[idx(227)], ui::SCREEN_SHARE_PILL);
@@ -3368,6 +4130,8 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
                 }
             }
         }
+        fn scanout_back(&self) -> usize { self.fb_back & 1 }
+        fn overlay_known(&self) -> u32 { if self.zc_hw_active && self.zc_target.is_some() { self.alpha_clean_h[self.fb_back & 1] } else { 0 } }
         fn scanout_double_buffered(&self) -> bool { true }
         fn scanout_ready(&self) -> bool { self.fb_pending.is_none() }
         fn scanout_pair_ready(&self) -> bool { self.fb_pending.is_none() && self.zc_pending.is_none() }
@@ -3885,6 +4649,8 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
                 }
             }
         }
+        fn scanout_back(&self) -> usize { self.fb_back & 1 }
+        fn overlay_known(&self) -> u32 { if self.zc_hw_active && self.zc_target.is_some() { self.alpha_clean_h[self.fb_back & 1] } else { 0 } }
         fn scanout_double_buffered(&self) -> bool { true }
         fn scanout_ready(&self) -> bool { self.fb_pending.is_none() }
         fn scanout_pair_ready(&self) -> bool { self.fb_pending.is_none() && self.zc_pending.is_none() }

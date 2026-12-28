@@ -1475,9 +1475,17 @@ enum MacChatHost {
             same(c.queued.map(\.text), ["not yet"], "the Mac's words still wait")
         }
         same(asked(), ["bob \(sol) phone one", "bob \(sol) phone two"], "only the phone's go")
+        // typed on the phone, it is told that a plan has a key there; the Mac's own chat never hears of that
+        clear()
+        var planned: String?
+        c.ask("make a timer", phone: true) { _, final, _ in planned = final ?? planned }
+        wait("the phone is answered") { planned != nil && !c.inTurn }
+        check(asked().count == 1 && asked()[0].contains("make a timer") && asked()[0].contains("PLAN: <step>"), "a message from the phone says so")
+        check([true, false].allSatisfy { !MacChat.instructions(direct: $0).contains("(This message comes from the phone") }, "and only such a one")
+        clear()
         check(c.send("now"), "a message sent here")
         wait("lets them go") { c.queued.isEmpty && !c.inTurn }
-        same(asked().count, 4, "after it")
+        same(asked().count, 2, "after it")
         // back to ada, in a chat of her own
         c.signedOut()
         account("ada")

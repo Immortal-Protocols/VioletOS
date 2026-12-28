@@ -113,11 +113,17 @@ const AT_1_31: u32 = (1 << 31) | 91 | 1 << 16 | 1 << 17 | 91 << 18;
 /// A prompt as Display draws it over Studio's Home: the scrim, the card, then the band (server.rs
 /// `draw`: the prompt over the screen, then the band in the system's dress).
 fn draw(ask: &Ask, studio: Option<bool>, name: &str) -> Screen {
+    draw_over(0xffff_ffff, ask, studio, name)
+}
+fn draw_over(ground: u32, ask: &Ask, studio: Option<bool>, name: &str) -> Screen {
     let mut s = Screen::home();
+    if ground == 0xff00_0000 {
+        s.px.iter_mut().for_each(|p| *p = if *p == 0xffff_ffff { ground } else { 0xff17_1717 });
+    }
     {
-        let mut pen = ui::Pen::new(&mut s, Rect::new(0, 0, W, H));
+        let mut pen = ui::Pen::new(&mut s, Rect::new(0, 0, W, H)).over(Some(ground));
         ui::prompt(&mut pen, ask, false, studio);
-        ui::band_system(&mut pen, trusted::Mode::Prompt, 0, AT_1_31, studio.is_some());
+        ui::band_system_on(&mut pen, trusted::Mode::Prompt, 0, AT_1_31, studio.is_some(), Some(ground));
     }
     s.save(name);
     s
@@ -210,6 +216,17 @@ fn pictures() {
         draw(&ask, Some(true), &format!("studio-{name}"));
         draw(&ask, None, &format!("old-{name}"));
     }
+    // on a dark page the card is dark, and the key that allows is the white one
+    let night = 0xff00_0000;
+    let d = draw_over(night, &allow, Some(true), "dark-allow");
+    draw_over(night, &pair, Some(true), "dark-pair");
+    draw_over(night, &worded(7, trusted::CAP_MIC, b"Recorder", b"", b"It listens only while you hold Record."), Some(true), "dark-ask-microphone");
+    draw_over(night, &Ask::owner_os(7, trusted::CAP_OWNER_OS, b"Wilhelmina's MacBook Pro", *b"1A2B-3C4D"), Some(true), "dark-owner-os");
+    for (b, want) in [(ALLOW, 0xffff_ffffu32), (DENY, 0xff23_2323)] {
+        let [x, y, w, _] = trusted::studio_rect(b);
+        assert_eq!(d.px[((y + 4) * W + x + 60) as usize], want);
+        assert_eq!(d.px[((y + 60) * W + x + w + 6) as usize], 0xff17_1717);
+    }
     // the scrim lies over the app once: the white Home under it is 18 % darker
     assert_eq!(a.px[(300 * W + 4) as usize], ui_mix_check());
     assert_eq!(CAP_PAIR, trusted::CAP_PAIR);
@@ -265,9 +282,9 @@ fn band_pictures() {
     band(status(46, true, 4, Some(100), 0), true, "band-both");
     band(status(46, false, 5, Some(91), ST_LTE), false, "band-cell-old");
     band(status(46, false, 0, Some(45), 0), true, "band-45");
-    // USB access on: over Home, over the lock screen and the old look's question
-    let on = 8;
-    for (name, mode) in [("band-usb", None), ("band-usb-lock", Some(trusted::Mode::Lock)), ("band-usb-old", Some(trusted::Mode::Prompt))] {
+    // the shared screen's lamp: over Home, over the lock screen and the old look's question. (Bit 3 was the mark of USB
+    // access, taken away on 25 December: it prints nothing.)
+    for (name, on, mode) in [("band-share", 4, None), ("band-share-lock", 4, Some(trusted::Mode::Lock)), ("band-share-old", 4, Some(trusted::Mode::Prompt)), ("band-usb", 8, None), ("band-usb-lock", 8, Some(trusted::Mode::Lock))] {
         let mut s = Screen::home();
         {
             let word = status(46, true, 4, Some(91), 0);
@@ -279,6 +296,8 @@ fn band_pictures() {
             }
         }
         s.save(name);
-        assert!((0..trusted::BAND_H * W).any(|i| s.px[i as usize] == if mode.is_some() { ui::AMBER } else { 0xffff_b020 }), "{name}");
+        let lit = (0..trusted::BAND_H * W).any(|i| s.px[i as usize] == if mode.is_some() { ui::AMBER } else { 0xffff_5a5f });
+        assert_eq!(lit, on == 4, "{name}");
+        assert!(!(0..trusted::BAND_H * W).any(|i| s.px[i as usize] == 0xffff_b020), "{name}: the yellow mark");
     }
 }

@@ -193,45 +193,26 @@ pub fn bar(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, 
     fp::icon(cv, parts::following(glyph, share), x + w - layout::PAD_LG - size::ICON_MD, y + (h - size::ICON_MD) / 2.0, size::ICON_MD, bx.ink_1);
 }
 
-/// A pane that arrives over a screen (os/pane.js): from the right when it goes deeper, from
-/// the bottom when it is a task. `shown` is the screen as it stood, `pane` the one arriving
-/// or leaving, `offset` how far the pane still is from its place, in device pixels. What lies
-/// under a page from the right gives way by 0.3 of the page's travel, one movement with it
-/// (HANDOFF Round 21, `interactions.push`). A negative `offset` is a pane drawn the wrong way
-/// by a finger (it resists, os/pane.js's rubber band): it is drawn that far past its place,
-/// and the edge it uncovers shows what lies under it there.
-pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: i32, from_right: bool) {
-    let (w, h) = (cv.w, cv.h);
+/// A pane that arrives over a screen (os/pane.js): from the right when it goes deeper (a card, as
+/// everywhere on the phone: fp::back::lay), from the bottom when it is the player. `under` is the
+/// screen as it stood, `pane` the one arriving or leaving, `offset` how far the pane still is from
+/// its place, in device pixels. A negative `offset` is a player pulled up by a finger (it resists,
+/// os/pane.js's rubber band): it is drawn that far past its place, and the edge it uncovers shows
+/// what lies under it there.
+pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: f32, from_right: bool) {
+    if from_right {
+        return fp::back::lay(&mut cv.px, pane, under, offset);
+    }
+    let (w, h, offset) = (cv.w, cv.h, offset.round() as i32);
     if offset < 0 {
-        if from_right {
-            let o = (offset.unsigned_abs() as usize).min(w);
-            for y in 0..h {
-                let row = y * w;
-                cv.px[row..row + w - o].copy_from_slice(&pane[row + o..row + w]);
-                cv.px[row + w - o..row + w].copy_from_slice(&under[row + w - o..row + w]);
-            }
-        } else {
-            let o = (offset.unsigned_abs() as usize).min(h);
-            cv.px[..(h - o) * w].copy_from_slice(&pane[o * w..]);
-            cv.px[(h - o) * w..].copy_from_slice(&under[(h - o) * w..]);
-        }
+        let o = (offset.unsigned_abs() as usize).min(h);
+        cv.px[..(h - o) * w].copy_from_slice(&pane[o * w..]);
+        cv.px[(h - o) * w..].copy_from_slice(&under[(h - o) * w..]);
         return;
     }
-    if from_right {
-        let off = offset.clamp(0, w as i32) as usize;
-        let give = ((w - off) as f32 * 0.3).round() as usize;
-        // (9 Dec) the page under it dimmed, with the page's shadow, as iOS (fp::back::Shade)
-        let shade = violet::faceplate::back::Shade::new(off, w);
-        for y in 0..h {
-            let row = y * w;
-            shade.copy(&mut cv.px[row..row + off], &under[row + give..row + give + off]);
-            cv.px[row + off..row + w].copy_from_slice(&pane[row..row + w - off]);
-        }
-    } else {
-        let off = offset.clamp(0, h as i32) as usize;
-        cv.px[..off * w].copy_from_slice(&under[..off * w]);
-        cv.px[off * w..].copy_from_slice(&pane[..(h - off) * w]);
-    }
+    let off = offset.clamp(0, h as i32) as usize;
+    cv.px[..off * w].copy_from_slice(&under[..off * w]);
+    cv.px[off * w..].copy_from_slice(&pane[..(h - off) * w]);
 }
 
 #[cfg(test)]
@@ -245,26 +226,21 @@ pub(crate) mod tests {
         LOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Pulled the wrong way (up, or to the left) a pane is drawn that far past its place, as
-    /// the finger's rubber band has it, with what lies under it in the edge it uncovers.
+    /// Pulled the wrong way (up) the player is drawn that far past its place, as the finger's
+    /// rubber band has it, with what lies under it in the edge it uncovers.
     #[test]
     fn a_pane_drawn_the_wrong_way_is_drawn_past_its_place() {
         let mut cv = Canvas::new(8, 6);
         let under: Vec<Color> = (0..48).map(|i| 1000 + i).collect();
         let pane: Vec<Color> = (0..48).map(|i| i).collect();
         // up by 2 rows: the pane's third row is at the top, the under's last two at the foot
-        slide(&mut cv, &under, &pane, -2, false);
+        slide(&mut cv, &under, &pane, -2.0, false);
         assert_eq!(cv.px[0], pane[16]);
         assert_eq!(cv.px[3 * 8 + 5], pane[5 * 8 + 5]);
         assert_eq!(cv.px[4 * 8], under[4 * 8]);
         assert_eq!(cv.px[47], under[47]);
-        // left by 3 columns: each row starts with the pane's fourth pixel, ends with the under's
-        slide(&mut cv, &under, &pane, -3, true);
-        assert_eq!(cv.px[8], pane[8 + 3]);
-        assert_eq!(cv.px[8 + 4], pane[8 + 7]);
-        assert_eq!(cv.px[8 + 5], under[8 + 5]);
-        // and at or past its place as it was
-        slide(&mut cv, &under, &pane, 0, false);
+        // and at its place as it was
+        slide(&mut cv, &under, &pane, 0.0, false);
         assert!(cv.px[..] == pane[..]);
     }
 

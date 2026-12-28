@@ -1531,8 +1531,14 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     violet_nofeat_exes: list[tuple[str, str]] = []
     deferred_agent_exes: list[tuple[str, str]] = []
 
+    # (three more to compile than CI's five minutes have room for)
+    more = [] if os.environ.get("CI") else ["-p", "store", "-p", "osstore", "-p", "topedge"]
+    if os.environ.get("CI"):
+        print("test-unit on CI: the films of Violet's pages, Home in real time, and the suites of the two stores and the top edge "
+              "are left to `make test-unit` on a developer's machine", flush=True)
+
     def cargo_apps_build() -> tuple[bool, str]:
-        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions"])
+        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions", *more])
         for name, exe in exes:
             if name == "agent":
                 deferred_agent_exes.append((name, exe))
@@ -1540,11 +1546,23 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
                 apps_exes.append((name, exe))
         return bool(apps_exes) and ok, err
 
+    # Whole films of a page, picture by picture, and Home driven in real time: minutes on a runner of GitHub's,
+    # which has five for everything (AGENTS.md). Every `make test-unit` on a developer's machine runs them.
+    not_on_ci = {
+        "agent": ["faceplate::pages::ways::", "faceplate::pages::talking::", "faceplate::pages::feel::", "faceplate::pages::walk::"],
+        "home": ["phone::"],
+    }
+
+    def left_out(name: str) -> list[str]:
+        return [a for t in not_on_ci.get(name, []) for a in ("--skip", t)] if os.environ.get("CI") else []
+
+    dag.left_out = left_out
+
     def _run_app_crate(item: tuple[str, str]) -> tuple[str, bool, str]:
         name, exe = item
         # Keep `violet` single-threaded so tests using process-global frame::time() never race.
         threads = "1" if name == "violet" else "4"
-        return name, *run_cmd([exe], cwd=REPO / "apps", env={"RUST_TEST_THREADS": threads})
+        return name, *run_cmd([exe, *left_out(name)], cwd=REPO / "apps", env={"RUST_TEST_THREADS": threads})
 
     def cargo_apps_run_all() -> tuple[bool, str]:
         if not dag.results["cargo:apps:build"][0]:
@@ -1648,6 +1666,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     standalone_rust: list[tuple[str, str, str, list[str], list[str], list[str] | None, int]] = [
         ("fogona_radio", "targets/moto-g-play-2024/wlan/service_host.rs", "build/tests/fogona-radio", [], [], None, 10),
         ("mic", "services/audio/mic.rs", "build/tests/mic", [], [], None, 15),
+        ("audio_keys", "services/audio/keys.rs", "build/tests/audio_keys", [], [], None, 15),
         ("protect", "services/audio/protect.rs", "build/tests/protect", [], [], None, 15),
         ("vaud", "targets/qemu/vaud.rs", "build/tests/vaud", [], [], None, 15),
         ("audio_host", "runtime/open/tests/audio_host.rs", "build/tests/audio_host", [], [], None, 15),
@@ -1809,6 +1828,8 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     ]
     for name, argv in python_checks:
         dag.add(f"py:{name}", lambda av=argv: run_cmd([py, *av]))
+    if shutil.which("node"):  # (the OS Store's service: JavaScript, and nothing else here needs node)
+        dag.add("js:os-store", lambda: run_cmd(["node", "--test", "tools/os-store/test.mjs"]))
     return dag
 
 
@@ -1836,6 +1857,9 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("AppBundleDeliveryHost", [va / "AppBundleDelivery.swift", ts / "AppBundleDeliveryHost.swift"], REPO / "build/tests/companion-store/app-bundle-delivery", 8),
         ("AppDirectoryHost", [va / "AppDirectory.swift", ts / "AppDirectoryHost.swift"], REPO / "build/tests/companion-store/app-directory", 10),
         ("MultiPhoneRoutingHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "MultiPhoneRoutingHost.swift"], REPO / "build/tests/companion-store/routing", 8),
+        ("PhoneReaderHost", [va / "PhoneReader.swift", ts / "PhoneReaderHost.swift"], REPO / "build/tests/companion-phone-reader/host", 8),
+        ("HandsetDictationHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelSelection.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "HandsetDictationHost.swift"], REPO / "build/tests/companion-handset-dictation/host", 8),
+        ("AnswerTurnsHost", [va / "AnswerTurns.swift", ts / "AnswerTurnsHost.swift"], REPO / "build/tests/companion-answer-turns/host", 8),
         ("PairingCameraHost", [va / "Secure.swift", va / "PairingCamera.swift", ts / "PairingCameraHost.swift"], REPO / "build/tests/companion-pairing-camera/host", 8),
         ("PairingRecoveryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "PairingRecoveryHost.swift"], REPO / "build/tests/companion-store/pairing-recovery", 8),
         ("PairingStoreRecoveryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", ts / "PairingStoreRecoveryHost.swift"], REPO / "build/tests/companion-store/store-recovery", 8),
@@ -1864,6 +1888,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("CapabilityRuntimeHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "EmulatorCPIO.swift", va / "EmulatorOSStore.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", va / "EmulatorProcessGuard.swift", va / "EmulatorQMP.swift", va / "EmulatorRAMInspector.swift", va / "AppLanguagePolicy.swift", va / "CapabilityCatalog.swift", va / "CapabilityRuntime.swift", va / "EmulatorControlServer.swift", ts / "CapabilityRuntimeHost.swift"], REPO / "build/tests/companion-emulator/capability-runtime", 0),
         ("OwnerOSBundleHost", [va / "OwnerOSBundle.swift", ts / "OwnerOSBundleHost.swift"], REPO / "build/tests/companion-promotion/owner-bundle", 12),
         ("OwnerOSInstallHost", [va / "AgentIsolation.swift", va / "HermeticToolchain.swift", va / "PromotionService.swift", va / "OwnerOSBuild.swift", va / "OwnerOSBundle.swift", va / "OwnerOSTransfer.swift", va / "OwnerOSInstaller.swift", ts / "OwnerOSInstallHost.swift"], REPO / "build/tests/companion-promotion/owner-install", 18),
+        ("OSStoreHostTest", [va / "AgentIsolation.swift", va / "HermeticToolchain.swift", va / "PromotionService.swift", va / "OwnerOSBuild.swift", va / "OwnerOSBundle.swift", va / "OSStoreHost.swift", ts / "OSStoreHostTest.swift"], REPO / "build/tests/companion-promotion/os-store", 8),
         ("PromotionServiceHost", [va / "PromotionService.swift", ts / "PromotionServiceHost.swift"], REPO / "build/tests/companion-promotion/host", 8),
         ("PhoneTwinSyncHost", [va / "AgentIsolation.swift", va / "EmulatorCPIO.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", va / "EmulatorOSStore.swift", va / "AppLanguagePolicy.swift", va / "CapabilityCatalog.swift", va / "CapabilityRuntime.swift", va / "EmulatorControlServer.swift", va / "PromotionService.swift", va / "PhoneTwinSync.swift", ts / "PhoneTwinSyncHost.swift"], REPO / "build/tests/companion-twin/host", 4),
         ("DeviceCoexistenceHost", [va / "AgentIsolation.swift", va / "BuildPlace.swift", va / "AppLanguagePolicy.swift", va / "BuildCardSource.swift", va / "UnifiedChatStore.swift", va / "ChatDatabase.swift", va / "TaskLifecycle.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "YourAppsCatalog.swift", va / "BuyViolet.swift", va / "DeviceCoexistence.swift", ts / "DeviceCoexistenceHost.swift"], REPO / "build/tests/companion-store/coexistence", 8),
@@ -2009,7 +2034,7 @@ def main() -> None:
     for name, exe in getattr(dag, "deferred_agent_exes", []):
         node_name = f"cargo:apps:run:{name}"
         t_a = time.monotonic()
-        a_ok, a_out = run_cmd([exe], cwd=REPO / "apps")
+        a_ok, a_out = run_cmd([exe, *dag.left_out(name)], cwd=REPO / "apps")
         a_dur = time.monotonic() - t_a
         dag.results[node_name] = (a_ok, a_dur, a_out)
         timings.append((node_name, a_dur, a_out))

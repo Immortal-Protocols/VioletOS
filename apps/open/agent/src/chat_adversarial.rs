@@ -276,9 +276,9 @@ fn unauthenticated_model_snapshot_and_offline_picker_keep_exact_draft() {
     a.lines = vec![(true, "existing conversation".into())];
     a.receive_chat_models(&picker_snapshot("codex", "unauthenticated"));
     assert!(a.models.selected.is_none(), "a session is required for a model snapshot");
-    assert!(a.model_tap(160., 610., 600., false));
+    assert!(a.model_tap(160., 610., 600.));
     assert!(a.models.open);
-    assert!(a.model_tap(80., 480., 600., false));
+    assert!(a.model_tap(80., 480., 600.));
     assert_eq!(a.composer.draft, "  preserve my unfinished words  ");
     assert_eq!(a.lines, vec![(true, "existing conversation".into())]);
     assert!(a.composer.typing);
@@ -310,8 +310,8 @@ fn picker_one_tap_and_send_block_preserve_exact_connected_draft() {
     a.composer.message = "An unrelated send failure".into();
     a.receive_chat_models(&picker_snapshot("local", "updated-options"));
     assert_eq!(a.composer.message, "An unrelated send failure");
-    assert!(a.model_tap(160., 610., 600., false));
-    assert!(a.model_tap(80., 450., 600., false));
+    assert!(a.model_tap(160., 610., 600.));
+    assert!(a.model_tap(80., 450., 600.));
     assert!(!a.models.open);
     assert_eq!(a.models.selected.as_deref(), Some("local"));
     assert!(a.models.pending());
@@ -358,7 +358,7 @@ fn dismissed_model_error_does_not_linger_in_the_composer() {
     a.receive_chat_models(&rejected);
     assert!(a.models.open);
     assert_eq!(a.models.error, "Wait for the reply.");
-    assert!(a.model_tap(12., 180., 600., false));
+    assert!(a.model_tap(12., 180., 600.));
     assert!(!a.models.open);
     assert!(a.models.error.is_empty());
     a.receive_chat_models(&picker_snapshot("codex", "newer"));
@@ -416,7 +416,7 @@ fn first_sync_keeps_new_pending_and_matches_identical_text_by_id() {
     assert_eq!(a.chat.pending.len(), 1);
 }
 #[test]
-fn timeline_cache_survives_restart_but_legacy_chats_start_fresh() {
+fn timeline_cache_survives_restart_and_legacy_chats_have_none() {
     let mut a = test_agent();
     let path = std::env::temp_dir().join(format!("agent-timeline-{}",secure::hex(&secure::random::<16>())));
     a.chat.path = Some(path.to_string_lossy().into());
@@ -431,7 +431,7 @@ fn timeline_cache_survives_restart_but_legacy_chats_start_fresh() {
     saved["version"] = json!(1);
     std::fs::write(&path, saved.to_string()).unwrap();
     let (legacy, lines) = chat::Chat::load(path.to_str().unwrap(), &pair);
-    assert!(legacy.timeline.is_none() && lines.is_empty());
+    assert!(legacy.timeline.is_none() && lines == [(false,"saved".into())], "the talk of a phone of before goes on, as no line of the Mac's");
     std::fs::remove_file(path).unwrap();
 }
 

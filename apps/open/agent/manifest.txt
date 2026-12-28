@@ -2,4 +2,6 @@
 caps: net mic camera audio-out system
 serve: apps
 # /tmp/.locomo.*: Music exchange; /tmp/.agent-screen: user-authorized app-only capture; /tmp/.agent-display: one approved Display snapshot; /tmp/.home-under: Home's picture under the first run's pairing card (Home leaves it); /tmp/.agent-offer.json: what the Mac offers, for Home's card.
-tmp: .locomo .faceplate-ask .faceplate-send .agent-screen .agent-display .agent-offer.json .home-under
+# /tmp/.clip: the text that was copied last (violet::clip). /tmp/.agent-models.json: the Mac's models, for Settings (src/told.rs).
+# /tmp/.osstore.*: what the OS Store asks of the Mac, and what comes back (src/store.rs).
+tmp: .locomo .faceplate-ask .faceplate-send .agent-screen .agent-display .agent-offer.json .agent-models.json .home-under .osstore .clip

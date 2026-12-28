@@ -430,6 +430,18 @@ impl Motion {
         self.pulse.filter(|p| p.up.is_none() && p.part == Press::Key).map(|p| now.saturating_duration_since(p.at).as_secs_f32())
     }
 
+    /// Home is left: everything stands at once where it was going, and the pulse is over. Whether
+    /// anything moved since it last stood so: what is on the glass is the last frame that was drawn
+    /// of it, however long ago (she can take a moment to open, and Home draws nothing meanwhile).
+    pub fn rest(&mut self) -> bool {
+        let mut moved = self.old.take().is_some() | self.pulse.take().is_some();
+        for seg in [&mut self.width, &mut self.shown, &mut self.words].into_iter().flatten() {
+            moved |= seg.at.is_some();
+            *seg = Seg::still(seg.to);
+        }
+        moved
+    }
+
     /// Whether anything of it still moves at `now` (Home draws it every frame until it rests).
     pub fn moving(&self, now: Instant) -> bool {
         let segs = [(self.width, 0.05), (self.shown, 0.002), (self.words, 0.002)];
@@ -699,7 +711,7 @@ mod tests {
         // a build is the tile's to say, whatever its stage: the key stays at rest, and still says
         // what the agent itself does
         for stage in [Stage::Queued, Stage::Building, Stage::Installing, Stage::Waiting] {
-            s.build = Some(Build { title: "Rounds".into(), stage });
+            s.build = Some(Build { title: "Rounds".into(), stage, share: None });
             assert_eq!(doing(&s, now), Doing::Rest);
         }
         s.agent.phase = AgentPhase::Listening;
@@ -708,8 +720,8 @@ mod tests {
         assert_eq!(doing(&s, now), Doing::Think);
         s.agent = Default::default();
         // installed: the agent says it; for a moment the key does too
-        let was = Build { title: "Rounds".into(), stage: Stage::Installing };
-        let done = Build { title: "Rounds".into(), stage: Stage::Installed };
+        let was = Build { title: "Rounds".into(), stage: Stage::Installing, share: None };
+        let done = Build { title: "Rounds".into(), stage: Stage::Installed, share: None };
         assert_eq!(installed(Some(&was), Some(&done)), Some("Rounds".into()));
         assert_eq!(installed(Some(&was), None), None, "gone is not installed");
         assert_eq!(installed(None, Some(&done)), None, "said before, or before Home started");
@@ -807,6 +819,30 @@ mod tests {
     /// The pulse as measured on the island (iPhone 17 simulator, 9 Dec): held, ×1.122 wide at
     /// 222 ms; a tap of 100 ms, ×1.069 at 142 ms. Here for the island's own width (toward 1.157),
     /// within the fit's 0.7 pt on 125.3.
+    /// The tap that opens the agent leaves the key grown on Home's surface, which is what is seen when she closes again.
+    #[test]
+    fn a_key_left_while_it_moves_stands_as_it_does_at_rest() {
+        let f = Typography::load();
+        let (t, ms) = (Instant::now(), |n: u64| Duration::from_millis(n));
+        let mut m = Motion::default();
+        m.set(Form::Thumb, &Doing::Rest, &f);
+        m.go(Form::Thumb, &Doing::Done { title: "Tide Table".into() }, &f, t);
+        m.press(Press::Key, 200.0, t + ms(40));
+        m.lift(t + ms(90));
+        assert!(m.moving(t + ms(120)));
+        // (she took a minute to open: by the clock the key came to rest long ago, but nobody has drawn that)
+        assert!(!m.moving(t + ms(60_000)) && m.rest());
+        let mut still = Motion::default();
+        still.set(Form::Thumb, &Doing::Done { title: "Tide Table".into() }, &f);
+        assert!(!m.moving(t + ms(120)));
+        assert_eq!((m.width, m.shown, m.words, m.pulse.is_none(), m.old.is_none(), &m.doing), (still.width, still.shown, still.words, true, true, &still.doing));
+        assert!(!m.rest(), "nothing has moved since");
+        // the tap alone, at rest: of all that only the pulse has moved
+        still.press(Press::Key, 200.0, t);
+        still.lift(t + ms(60));
+        assert!(!still.moving(t + ms(60_000)) && still.rest() && !still.rest());
+    }
+
     #[test]
     fn a_press_grows_as_the_island_does() {
         let peak = |up: f32| (0..1500).map(|i| (i as f32 / 1000.0, pulse_at(i as f32 / 1000.0, up, press_toward(125.3)))).fold((0.0, 0.0f32), |a, b| if b.1 > a.1 { b } else { a });

@@ -12,8 +12,9 @@
 //!   notice.
 //!
 //! The page is Faceplate's (os/apps/handset.js `bt`, `device`): rows in lists, a
-//! lamp and a word for the state, a spinner while it pairs or scans. Bluetooth has
-//! no switch here: it runs while Wi-Fi is on and cannot be turned off by itself.
+//! lamp and a word for the state, a spinner while it pairs or scans; in Studio it is
+//! bluetooth/page.rs. Bluetooth has no switch here: it runs while Wi-Fi is on and
+//! cannot be turned off by itself.
 //!
 //! The parsing and the page's state are plain code (`Model`), tested here;
 //! the device is only opened in `App::enter`.
@@ -21,6 +22,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 
 use super::faceplate::{self as fpage, Dialog, Lamp, Notice};
+use super::{stack::Stack, studio};
 use violet::faceplate::{
     self as fp,
     parts::{self, Row, Tone, Trail, FULL, H},
@@ -28,6 +30,9 @@ use violet::faceplate::{
     Typography,
 };
 use violet::{Canvas, Fonts};
+
+/// What it looks like in Studio.
+mod page;
 
 const DEVICE: &str = "/dev/violet/bluetooth";
 
@@ -191,6 +196,14 @@ pub struct App {
     closing: Option<Dialog>,
     /// What the host last said that the user should hear (paired, failed).
     notice: Option<Notice>,
+    /// Its pages in Studio.
+    pub pages: Stack,
+    /// (Studio, page.rs) The device whose page is open, the one a question is about, by their addresses; when it looked around last; and what was asked for that is the
+    /// menu's to do.
+    open: String,
+    asks: String,
+    rests: Option<std::time::Instant>,
+    pub wants: Option<fpage::Action>,
 }
 
 /// One thing on the page: a label over a list, a list, or a line for an empty list.
@@ -202,15 +215,12 @@ enum Block {
 
 /// Where the page's parts begin: under the name of the page (as every Settings page).
 fn window_top() -> f32 {
-    if super::studio::on() {
-        return super::studio::PAGE_TOP;
-    }
     parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD
 }
 
 impl App {
     pub fn new() -> App {
-        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, fonts: Typography::load(), dialog: None, closing: None, notice: None }
+        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, fonts: Typography::load(), dialog: None, closing: None, notice: None, pages: Stack::new(), open: String::new(), asks: String::new(), rests: None, wants: None }
     }
     fn say(&mut self, line: &str) {
         println!("settings: bluetooth {line}");
@@ -225,6 +235,8 @@ impl App {
         self.dialog = None;
         self.closing = None;
         self.notice = None;
+        self.pages = Stack::new();
+        self.open.clear();
         // (the page is seen anew: the back key, held as it went, is at rest)
         self.presses.clear();
         self.model = Model::default();
@@ -241,6 +253,13 @@ impl App {
         self.say("scan on");
         self.scan_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(12));
     }
+    fn pair(&mut self, addr: &str) {
+        let Some(n) = self.model.nearby.iter().find(|n| n.addr == addr) else { return };
+        self.model.note = format!("Pairing with {}\u{2026}", n.name);
+        self.model.note_bad = false;
+        self.model.pairing = Some(addr.into());
+        self.say(&format!("pair {addr}"));
+    }
     /// The page closes: the device goes (and with it the scan).
     pub fn leave(&mut self) {
         self.dev = None;
@@ -251,7 +270,7 @@ impl App {
     /// A dialog rising or falling away, a notice coming or going, the back key going down or
     /// coming back: it needs every frame.
     pub fn moving(&self) -> bool {
-        self.presses.moving() | self.dialog.as_ref().is_some_and(Dialog::moving) || self.closing.is_some() || self.notice.as_ref().is_some_and(Notice::moving)
+        studio::on() && self.pages.moving() || self.presses.moving() | self.dialog.as_ref().is_some_and(Dialog::moving) || self.closing.is_some() || self.notice.as_ref().is_some_and(Notice::moving)
     }
     /// Reads what the host said. True when something changed.
     pub fn tick(&mut self) -> bool {
@@ -280,7 +299,11 @@ impl App {
         }
         // a result of pairing is a notice from the top edge (handset.js: "Paired with {name}")
         if self.model.note != said && !self.model.note.is_empty() && self.model.pairing.is_none() {
-            self.notice = Some(Notice::new(self.model.note.clone(), "", self.notice.take()));
+            if studio::on() {
+                self.pages.say(&self.model.note.clone(), "");
+            } else {
+                self.notice = Some(Notice::new(self.model.note.clone(), "", self.notice.take()));
+            }
         }
         // it comes out of the island and goes back on the glide (round 27)
         changed |= self.notice.as_mut().is_some_and(|n| n.step(violet::frame::time()));
@@ -297,7 +320,7 @@ impl App {
             self.say("scan off");
             changed = true;
         }
-        changed
+        changed | (studio::on() && self.tick_studio())
     }
 
     /// The page as blocks, top to bottom, in logical pixels.
@@ -309,7 +332,7 @@ impl App {
         let mut out = Vec::new();
         let mut y = window_top();
         let list = |out: &mut Vec<Block>, y: &mut f32, rows: Vec<(Row, Option<Hit>, Lamp, bool)>| {
-            let h = super::studio::list_height_any(f, &rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
+            let h = super::before::list_height(f, &rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
             let (rows, rest): (Vec<Row>, Vec<_>) = rows.into_iter().map(|(r, hit, lamp, spin)| (r, (hit, lamp, spin))).unzip();
             let hits = rest.iter().map(|r| r.0).collect();
             let lamps = rest.iter().map(|r| r.1).collect();
@@ -338,27 +361,27 @@ impl App {
         if !m.ready {
             return out;
         }
-        y += gap + super::studio::label_top();
+        y += gap;
         out.push(Block::Label("My devices", y));
         y += parts::caption_style().line + label_gap;
         if m.bonds.is_empty() {
             out.push(Block::Empty("None yet", y));
-            y += if super::studio::on() { super::studio::LINE } else { fp::t().readout_sm.line };
+            y += fp::t().readout_sm.line;
         } else {
             let rows = m.bonds.iter().enumerate().map(|(i, b)| (Row::new(b.name.clone()).caption(if b.hid { "Keyboard or mouse" } else { "Paired" }).trail(Trail::Chevron), Some(Hit::Bond(i)), Lamp::None, false)).collect();
             list(&mut out, &mut y, rows);
         }
-        y += gap + super::studio::label_top();
+        y += gap;
         let scanning = self.scanning();
         out.push(Block::Label(if scanning { "Nearby \u{b7} looking\u{2026}" } else { "Nearby" }, y));
         y += parts::caption_style().line + label_gap;
         // as many as stand above Scan again
         let scan_h = Row::new("Scan again").icon("refresh").height(f, FULL);
         let room = H - HANDSET.safe_bottom - gap - scan_h - gap - y;
-        let fits = ((room + super::studio::pitch(0.0)) / super::studio::pitch(fp::look().row)).floor().max(0.0) as usize;
+        let fits = (room / fp::look().row).floor().max(0.0) as usize;
         if m.nearby.is_empty() {
             out.push(Block::Empty(if scanning { "Looking for devices" } else { "No devices found" }, y));
-            y += if super::studio::on() { super::studio::LINE } else { fp::t().readout_sm.line };
+            y += fp::t().readout_sm.line;
         } else {
             let rows = m
                 .nearby
@@ -381,7 +404,7 @@ impl App {
 
     /// What is under a point, in logical pixels.
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        if super::studio::back_hit_any(x, y) {
+        if parts::back_hit(x, y) {
             return Some(Hit::Back);
         }
         if !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
@@ -391,20 +414,29 @@ impl App {
             if let Block::List { y: top, rows, hits, .. } = block {
                 let mut edge = top;
                 for (row, hit) in rows.iter().zip(hits) {
-                    let h = super::studio::row_height_any(&self.fonts, row);
-                    // (in Studio a touch in the seam under a row is that row's)
-                    if y >= edge && y < edge + super::studio::pitch(h) {
+                    let h = row.height(&self.fonts, FULL);
+                    if y >= edge && y < edge + h {
                         return hit;
                     }
-                    edge += super::studio::pitch(h);
+                    edge += h;
                 }
             }
         }
         None
     }
 
-    pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
+    /// A finger that was this page's draws it away now: nothing it touched is pressed.
+    pub fn cancel_touch(&mut self) {
+        self.pressed = None;
+        self.pages.cancel();
+    }
+
+    /// `t_us`: when the touch was sampled (`Event::t_us`).
+    pub fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64) {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        if studio::on() {
+            return self.touch_studio(kind, x, y, t_us);
+        }
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         if self.closing.is_some() && self.dialog.is_none() {
             // it is still falling away over its scrim: nothing under it is touched
@@ -450,10 +482,7 @@ impl App {
                     }
                     Hit::Near(i) if self.model.pairing.is_none() => {
                         if let Some(n) = self.model.nearby.get(i).cloned() {
-                            self.model.pairing = Some(n.addr.clone());
-                            self.model.note = format!("Pairing with {}\u{2026}", n.name);
-                            self.model.note_bad = false;
-                            self.say(&format!("pair {}", n.addr));
+                            self.pair(&n.addr);
                         }
                     }
                     Hit::Scan => self.scan(),
@@ -467,30 +496,29 @@ impl App {
     /// At its first page (no device opened, nothing asked), where the left edge draws it
     /// back to the menu.
     pub fn at_top(&self) -> bool {
-        self.model.open.is_none() && self.dialog.is_none()
+        self.model.open.is_none() && self.dialog.is_none() && !self.pages.asks()
     }
 
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
+        if studio::on() {
+            return self.draw_studio(c);
+        }
         let f = &self.fonts;
         let m = &self.model;
         parts::ground(c);
         let back = self.pressed == Some(Hit::Back);
         let title = m.open.and_then(|i| m.bonds.get(i)).map_or("Bluetooth".to_string(), |b| b.name.clone());
-        super::studio::head(c, f, &title, back, self.presses.travel(0, back));
+        super::before::head(c, f, &title, back, self.presses.travel(0, back));
         let x = layout::MARGIN;
         for block in self.plan() {
             match block {
-                Block::Label(text, y) => super::studio::label_any(c, f, text, x, y),
-                // (9 Dec) in Studio a group with nothing in it says so in one soft line, 28 in (as Wi-Fi's)
-                Block::Empty(text, y) if super::studio::on() => {
-                    super::studio::note(c, f, text, y);
-                }
+                Block::Label(text, y) => super::before::label(c, f, text, x, y),
                 Block::Empty(text, y) => f.label(c, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1),
                 Block::List { y, rows, hits, lamps, spin } => {
                     let pressed = self.pressed.and_then(|p| hits.iter().position(|h| *h == Some(p)));
-                    let tops = super::studio::list_any(c, f, x, y, &rows, pressed);
+                    let tops = super::before::list(c, f, x, y, &rows, pressed);
                     for i in 0..rows.len() {
-                        let h = super::studio::row_span(&tops, i);
+                        let h = tops[i + 1] - tops[i];
                         fpage::row_lamp(c, x, FULL, tops[i], h, lamps[i]);
                         if spin[i] {
                             fpage::row_spinner(c, x, FULL, tops[i], h);

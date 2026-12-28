@@ -120,17 +120,22 @@ pub(crate) fn prefix(text: &str) -> Option<(usize, u16)> {
     if possible { atlas().and_then(|a| a.prefix(text)) } else { None }
 }
 
-pub(crate) fn units(mut text: &str) -> impl Iterator<Item = Unit> + '_ {
+pub(crate) fn units(text: &str) -> impl Iterator<Item = Unit> + '_ {
+    units_to(text).map(|u| u.1)
+}
+/// The same, and where in the text each of them ends.
+pub(crate) fn units_to(text: &str) -> impl Iterator<Item = (usize, Unit)> + '_ {
+    let mut at = 0;
     std::iter::from_fn(move || loop {
-        let ch = text.chars().next()?;
-        let end = ch.len_utf8();
-        if let Some((end, glyph)) = prefix(text) {
-            text = &text[end..];
-            return Some(Unit::Emoji(glyph));
+        let rest = &text[at..];
+        let ch = rest.chars().next()?;
+        if let Some((size, glyph)) = prefix(rest) {
+            at += size;
+            return Some((at, Unit::Emoji(glyph)));
         }
-        text = &text[end..];
+        at += ch.len_utf8();
         if !matches!(ch, '\u{fe0e}' | '\u{fe0f}' | '\u{200d}' | '\u{e0020}'..='\u{e007f}') {
-            return Some(Unit::Text(ch));
+            return Some((at, Unit::Text(ch)));
         }
     })
 }

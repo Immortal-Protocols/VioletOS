@@ -18,6 +18,12 @@ struct PairedPhone: Codable, Equatable, Identifiable {
     var discreetOnMac: Bool?
     var appModel: Bool?
     var allowPublishing: Bool?
+    /// Chosen on the phone (its page of this Mac): awake while something is built for it, and its owner asked before an
+    /// app that was built goes on it. Both are on until they are switched off.
+    var staysAwake: Bool?
+    /// It can ask (its hello's `asks`); a phone that cannot gets what was built as before.
+    var canAsk: Bool?
+    var asksBeforeInstall: Bool?
     var addedAt: Date?
     var id: String { key }
     var displayName: String { label ?? Self.normalizedName(name) }

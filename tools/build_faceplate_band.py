@@ -3,30 +3,26 @@
 Usage: python3 tools/build_faceplate_band.py   (writes system/compositor/faceplate-band.alpha;
 status_band.rs reads its header).
 
-The band is the reference's fp-band (src/components/bars.js): the time in the caption type at
-the scale 'small' (12/16, weight 500, tracking -0.036 px) with tabular figures
-(`font-variant-numeric: tabular-nums`: Space Grotesk's tnum digits, the '1' with its foot, all one
-width), the battery's number in the fine type (10/12, weight 500, tracking 0.2 px, tabular), and
-(Faceplate 7be4554, 9 December: bars.js FpBand) Wi-Fi as three arcs (`.wifi`: a 15 x 11 svg, the
-arcs stroked 1.7 with round ends, the dot 1.5 round), the words "LTE" and "No SIM" in the fine
-type (kerned as the browser sets them: GPOS `kern`), and the charging bolt (`.bat b svg`, 6 x 8).
-The battery's body, level and nub and the four signal bars are drawn by Display itself.
+(Version 23, 27 December, late, the owner: "having the percentage inside the bar would be better; besides, either inside or no number, and then lines, not this weird thing with blobs", and of a large
+time: "why is it always in this mono font": companion/mac/taste/os-store, 765) The time is in the size of the system's words (14/20, weight 400, tracking -0.0095 em) with figures as they are written, each as
+wide as it is, no typewriter's 1, the colon in the middle of their height; so are "LTE" and "No SIM" (kerned: GPOS `kern`). The charge's own figure is 10.8, weight 500. The signs have one weight and
+round ends: Wi-Fi a dot and two bows, 1.7 thick. The bolt stands over the middle of the charge while it charges, a little higher than that, with a gap cut round it (28 December: "for charging actually this icon that the
+Mac uses while charging is good", 904; the outline is our own). So it is kept as how far each pixel lies from its outline: the bolt and the gap are both read from that.
+The body of the charge and the lines of the signal are drawn by Display.
 
-PIL here has no libraqm (its `features=['tnum']` fails) and fontTools is not installed, so the
-font is read here: cmap, GSUB's tnum substitutions, glyf outlines (composites included), and the
+PIL here has no libraqm and fontTools is not installed, so the
+font is read here: cmap, GSUB, GPOS, glyf outlines (composites included), and the
 outlines filled with the nonzero rule at 16 samples a pixel down and exact coverage across.
 
 Atlas (device px, scale 2), all alpha bytes:
-  header 24 bytes: b"FBA3", TIME_W, TIME_H, TIME_ADV (u16, 1/16 px), COLON_ADV (u16, 1/16 px),
-                   FINE_W, FINE_H, FINE_ADV (u16, 1/16 px), WIFI_W, WIFI_H,
-                   LTE_W, NOSIM_W, BOLT_W, BOLT_H, BOLT_Y, LTE_ADV (u16, 1/16 px), 0
-  '0'..'9', ':' in the time type, each TIME_W x TIME_H (its line box: rows 16..48 of the band),
-                   the pen at column 0, the baseline where CSS puts it in a 16 px line
-  the Wi-Fi arcs, WIFI_W x WIFI_H (the svg's box: its top row is the band's row 21)
-  '0'..'9' in the fine type, each FINE_W x FINE_H (its 12 px line box), the pen at column 0
-  "LTE", then "No SIM", in the fine type, each its width x FINE_H: the word's advance (its
-                   trailing tracking too, as CSS measures it) ends at the strip's right edge
-  the bolt, BOLT_W x BOLT_H, its top BOLT_Y rows below the fine line box's top
+  header 60 bytes: b"FBA7", TIME_W, TIME_H, WIFI_W, WIFI_H, LTE_W, NOSIM_W, BOLT_W, BOLT_H, SMALL_W, SMALL_H, LTE_ADV (u16, 1/16 px), the advance of '0'..'9' and ':' (11 u16, 1/16 px),
+                   that of the small '0'..'9' (10 u16, 1/16 px), 2 x 0
+  '0'..'9', ':'    each TIME_W x TIME_H (its line box), the pen at column 0, the baseline where CSS puts it in a 20 px line
+  the Wi-Fi sign   WIFI_W x WIFI_H
+  "LTE", "No SIM"  each its width x TIME_H: the word's advance (its trailing tracking too, as CSS measures it) ends at the
+                   strip's right edge
+  the bolt         BOLT_W x BOLT_H: 128 on its outline, 32 more for each px outside it, 32 less inside (as far as 0 to 255 go)
+  the small '0'..'9', each SMALL_W x SMALL_H: its ink's own height, the pen at column 0
 """
 from pathlib import Path
 import math
@@ -34,7 +30,8 @@ import struct
 
 ROOT = Path(__file__).resolve().parents[1]
 SCALE = 2
-FONT = ROOT / "apps/lib/violet/fonts/faceplate/Inter-Medium.ttf"
+FONT = ROOT / "apps/lib/violet/fonts/faceplate/Inter-Regular.ttf"
+SMALL = ROOT / "apps/lib/violet/fonts/faceplate/Inter-Medium.ttf"
 
 
 class Font:
@@ -388,69 +385,68 @@ def arc_stroke(x0, y0, x1, r, width, scale):
     return [oriented(ring), circle(x0 * scale, y0 * scale, h * scale), circle(x1 * scale, y0 * scale, h * scale)]
 
 
-def blink_baseline(font, size, line, scale):
-    """Where Chrome puts the baseline in a line box `line` CSS px high: the font's ascent and
-    descent each rounded to whole CSS px first (Blink's SimpleFontData), the half-leading floored,
-    in device px. (The fine type's figures and words land on the reference's rows with it: half a
-    px lower than `baseline_in`.)"""
-    asc, desc = round(font.ascent * size / font.upm), round(-font.descent * size / font.upm)
-    return (asc + (line - asc - desc) // 2) * scale
+#: The bolt (points), 9.3 by 14.6: BOLT25 of companion/mac/taste/os-store/v25/line25.js. Its cell, twice as many px: the bolt in the middle, and room for the gap at its sides (over and under the body there is nothing to cut).
+BOLT = [(6.15, 0), (0, 8.3), (4.25, 8.3), (3.05, 14.6), (9.3, 6.15), (5, 6.15)]
+BOLT_CELL = (24, 30)
+
+
+def from_outline(poly, x, y):
+    """How far (x, y) lies from the polygon's outline; under 0 inside of it."""
+    least, inside = math.inf, False
+    for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1]):
+        dx, dy = x1 - x0, y1 - y0
+        t = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy)))
+        least = min(least, math.hypot(x - x0 - t * dx, y - y0 - t * dy))
+        if (y0 <= y) != (y1 <= y) and x < x0 + (y - y0) * dx / dy:
+            inside = not inside
+    return -least if inside else least
+
+
+def bolt_cell():
+    w, h = BOLT_CELL
+    left, top = (w - 9.3 * SCALE) / 2, (h - 14.6 * SCALE) / 2
+    poly = [(left + x * SCALE, top + y * SCALE) for x, y in BOLT]
+    return bytes(max(0, min(255, round(128 + 32 * from_outline(poly, x + 0.5, y + 0.5)))) for y in range(h) for x in range(w))
 
 
 def main():
     font = Font(FONT)
-    tnum = font.feature_map("tnum")
-    digit = lambda c: tnum.get(font.cmap[ord(c)], font.cmap[ord(c)])
-    # the time: 12 px (24 device) in a 16 px line (32 device rows, band rows 16..48)
-    tsize, tline = 12 * SCALE, 16 * SCALE
-    track = -0.036 * SCALE
-    time_adv = font.advance(digit("0")) * tsize / font.upm + track
-    assert all(font.advance(digit(c)) == font.advance(digit("0")) for c in "0123456789"), "tabular figures"
-    colon_adv = font.advance(font.cmap[ord(":")]) * tsize / font.upm + track
-    base = baseline_in(font, tsize, tline)
-    time_w = math.ceil(max(time_adv, colon_adv)) + 1
-    # the battery's number: 10 px (20 device) in a 12 px line (24 device rows from the body's top)
-    fsize, fline = 10 * SCALE, 12 * SCALE
-    fine_adv = font.advance(digit("0")) * fsize / font.upm + 0.2 * SCALE
-    fbase = blink_baseline(font, 10, 12, SCALE)
-    fine_w = math.ceil(fine_adv) + 1
-    # Wi-Fi (bars.js `.wifi`: width var(--fp-space-16) - 1px, height var(--fp-space-12) - 1px)
-    wifi_w, wifi_h = 15 * SCALE, 11 * SCALE
-    track = 0.2 * SCALE
-    lte_w, lte_adv, lte = word_strip(font, "LTE", fsize, track, fline, fbase)
-    nosim_w, nosim_adv, nosim = word_strip(font, "No SIM", fsize, track, fline, fbase)
-    # the bolt (`.bat b svg`: 6 x 8, vertical-align -1px: its foot 1 px under the figures' baseline)
-    bolt_w, bolt_h = 6 * SCALE, 8 * SCALE
-    bolt_y = fbase + 1 * SCALE - bolt_h
-    bolt_top = math.floor(bolt_y)
-    header = b"FBA3" + struct.pack("<BBHHBBHBBBBBBBHB", time_w, tline, round(time_adv * 16), round(colon_adv * 16),
-                                   fine_w, fline, round(fine_adv * 16), wifi_w, wifi_h,
-                                   lte_w, nosim_w, bolt_w, bolt_h + 1, bolt_top, round(lte_adv * 16), 0)
-    assert len(header) == 24
-    atlas = bytearray(header)
+    glyph = lambda c: font.cmap[ord(c)]
+    alpha = lambda cov: bytes(min(255, round(v * 255)) for row in cov for v in row)
+    size, line = 14 * SCALE, 20 * SCALE
+    track = -0.0095 * size
+    advs = [font.advance(glyph(c)) * size / font.upm + track for c in "0123456789:"]
+    base = baseline_in(font, size, line)
+    w = math.ceil(max(advs)) + 1
+    lte_w, lte_adv, lte = word_strip(font, "LTE", size, track, line, base)
+    nosim_w, nosim_adv, nosim = word_strip(font, "No SIM", size, track, line, base)
+    # Wi-Fi, 17 x 13: the dot 1.45 round at (8.5, 11.2), the bows round it, 5.2 and 9.55 from it, 45 degrees each way
+    wifi_w, wifi_h = 17 * SCALE, 13 * SCALE
+    bow = lambda r, a: arc_stroke(8.5 - r * math.sin(a), 11.3 - r * math.cos(a), 8.5 + r * math.sin(a), r, 1.7, SCALE)
+    wifi = fill(bow(5.2, 0.78) + bow(9.55, 0.79) + [circle(8.5 * SCALE, 11.2 * SCALE, 1.45 * SCALE)], wifi_w, wifi_h)
+    bolt_w, bolt_h = BOLT_CELL
+    # the figure in the charge
+    small, small_size = Font(SMALL), 10.8 * SCALE
+    small_track = -0.015 * small_size
+    small_advs = [small.advance(small.cmap[ord(c)]) * small_size / small.upm + small_track for c in "0123456789"]
+    small_w, small_h = math.ceil(max(small_advs)) + 1, 18
+    atlas = bytearray(b"FBA7" + struct.pack("<10BH", w, line, wifi_w, wifi_h, lte_w, nosim_w, bolt_w, bolt_h, small_w, small_h, round(lte_adv * 16)))
+    atlas += struct.pack("<21H2x", *(round(a * 16) for a in advs + small_advs))
+    assert len(atlas) == 60, len(atlas)
+    # (it stands on the line, as high as small letters; between figures it belongs in the middle of their height)
+    high = lambda c: (lambda b: b[3] - b[1])(ink_box(glyph_cell(font, glyph(c), size, w, line, base), w, line))
+    up = {":": round((high("0") - high(":")) / 2)}
     for c in "0123456789:":
-        g = digit(c) if c != ":" else font.cmap[ord(c)]
-        cell = glyph_cell(font, g, tsize, time_w, tline, base)
+        cell = glyph_cell(font, glyph(c), size, w, line, base - up.get(c, 0))
         atlas.extend(cell)
-        print(f"time {c!r}: ink {ink_box(cell, time_w, tline)}")
-    # Wi-Fi, all three lit: viewBox 0 0 15 11, `M1.2 4.2 A9 9 0 0 1 13.8 4.2`, `M3.6 6.6 A5.6 5.6 0 0 1
-    # 11.4 6.6` stroked 1.7 with round caps, the dot r 1.5 at (7.5, 9.3)
-    shapes = arc_stroke(1.2, 4.2, 13.8, 9, 1.7, SCALE) + arc_stroke(3.6, 6.6, 11.4, 5.6, 1.7, SCALE) + [circle(7.5 * SCALE, 9.3 * SCALE, 1.5 * SCALE)]
-    cov = fill(shapes, wifi_w, wifi_h)
-    atlas.extend(bytes(min(255, round(v * 255)) for row in cov for v in row))
+        print(f"{c!r}: ink {ink_box(cell, w, line)}")
+    for part in (alpha(wifi), lte, nosim, bolt_cell()):
+        atlas.extend(part)
     for c in "0123456789":
-        cell = glyph_cell(font, digit(c), fsize, fine_w, fline, fbase)
+        cell = glyph_cell(small, small.cmap[ord(c)], small_size, small_w, small_h, small_h - 1.15)
         atlas.extend(cell)
-    atlas.extend(lte)
-    atlas.extend(nosim)
-    # the bolt: viewBox 0 0 6 8, `M3.6 0 0 4.6h2.4L2 8l4-4.8H3.6z`, its top at bolt_y in the cell
-    # that starts bolt_top rows under the line box's top (one row taller for the fraction)
-    bolt = [(3.6, 0), (0, 4.6), (2.4, 4.6), (2, 8), (6, 3.2), (3.6, 3.2)]
-    cov = fill([oriented([(x * SCALE, y * SCALE + bolt_y - bolt_top) for x, y in bolt])], bolt_w, bolt_h + 1)
-    atlas.extend(bytes(min(255, round(v * 255)) for row in cov for v in row))
-    print(f"wifi {wifi_w}x{wifi_h}; LTE {lte_adv:.3f} wide ({lte_w}), No SIM {nosim_adv:.3f} ({nosim_w}); bolt from row {bolt_y:.3f}")
-    print(f"time advance {time_adv:.3f}, colon {colon_adv:.3f}, cell {time_w}x{tline}, baseline {base:.3f}")
-    print(f"fine advance {fine_adv:.3f}, cell {fine_w}x{fline}, baseline {fbase:.3f}; {len(atlas)} bytes")
+        print(f"small {c!r}: ink {ink_box(cell, small_w, small_h)}")
+    print(f"advances {' '.join(f'{a:.2f}' for a in advs)}, cell {w}x{line}, baseline {base:.3f}; small {' '.join(f'{a:.2f}' for a in small_advs)}, cell {small_w}x{small_h}; LTE {lte_adv:.3f}, No SIM {nosim_adv:.3f}; {len(atlas)} bytes")
     (ROOT / "system/compositor/faceplate-band.alpha").write_bytes(atlas)
 
 

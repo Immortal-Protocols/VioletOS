@@ -38,13 +38,18 @@ static void on_ill(int sig) { (void)sig; siglongjmp(jump, 2); }
 static void on_alrm(int sig) { (void)sig; alrm++; }
 static void on_timer(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; if (si->si_code == SI_TIMER) timer_hits++; }
 
-/* Spins with no system call until a handler has run: only asynchronous delivery reaches it. */
-static void *spinner(void *arg) {
+/* Spins with no system call until a handler has run: only asynchronous delivery reaches it. Its turns
+ * are counted, so that what they come to can be worked out again undisturbed, however long it spun
+ * (on a busy Mac far longer than the 30 ms it is given). */
+static double spin(unsigned long long most, unsigned long long *turns) {
     double acc = 0.5;
-    while (!usr2) acc = acc * 1.0000001 + 1e-9;
-    *(double *)arg = acc;
-    return 0;
+    unsigned long long n = 0;
+    while (most ? n < most : !usr2) { acc = acc * 1.0000001 + 1e-9; n++; }
+    *turns = n;
+    return acc;
 }
+static unsigned long long spun;
+static void *spinner(void *arg) { *(double *)arg = spin(0, &spun); return 0; }
 
 /* Thumb code with IT blocks and the GE flags (sadd8, then sel) live while signals arrive. */
 static volatile int stop;
@@ -154,7 +159,8 @@ int main(void) {
     usleep(30000);
     pthread_kill(t, SIGUSR2);
     pthread_join(t, 0);
-    printf("csig: spinner interrupted %d vfp %s\n", usr2 > 0, result > 0.5 && result < 2.0 ? "kept" : "lost");
+    unsigned long long again;
+    printf("csig: spinner interrupted %d vfp %s\n", usr2 > 0, result == spin(spun, &again) && again == spun ? "kept" : "lost");
 
     sa.sa_sigaction = on_usr1;
     sa.sa_flags = SA_SIGINFO;

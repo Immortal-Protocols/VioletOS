@@ -1,2 +1,4 @@
 # What Bitchat may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
 caps: hci net
+# /tmp/.clip: what was copied last, for the field one writes in (../../lib/violet/src/select).
+tmp: .clip

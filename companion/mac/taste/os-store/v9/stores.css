@@ -1,0 +1,45 @@
+/* ================ version 9. The camera as measured on the phone: a circle of 12.25, its middle 21.85 under the glass's edge.
+   What stands beside it has its middle there too; what stands under it begins at 42 */
+.cam { left: 179.75px; top: 21.6px; width: 24.500px; height: 24.500px; }
+.wd { top: 12px; } .mrow, .card7 .sl8 { top: 42px; } .ask8 { top: 44px; }
+
+/* pages that lie side by side, and a head and a foot that stay */
+.pg9 { position: absolute; inset: 0; overflow: hidden; } .bd9 > .band::before { content: ''; position: absolute; inset: 0 0 -14px; z-index: -1; background: linear-gradient(#fff 58%, rgb(255 255 255 / 0)); }
+.hd9 { position: absolute; inset: 0 0 auto; height: 0; z-index: 5; } .hd9 .disc > span { grid-area: 1 / 1; display: grid; place-items: center; }
+/* (these keys are moved by the spring itself: only the press has a time of its own) */
+.hd9 .disc { transition: background-color 160ms, scale 160ms; } .hd9 .disc:active, .hd9 .disc.tch { background: #e0e0e0; scale: .94; }
+/* a capsule from one place to another: two round ends and what is between them. Only moved and stretched, never drawn anew */
+.cp9 { position: absolute; left: 0; top: 0; transition: transform 160ms; transform-origin: calc(var(--h) / 2) calc(var(--h) / 2); --h: 56px; } .cp9 > i { position: absolute; left: 0; top: 0; width: var(--h); height: var(--h); border-radius: 50%; background: #f0f0f0; transition: background-color 160ms; } .cp9 > i:nth-child(2) { width: 400px; border-radius: 0; transform-origin: 0 0; } .cp9.wh { top: 4px; --h: 48px; } .cp9.wh > i { background: #fff; }
+
+/* the foot of 159: the glass, the categories, and the keyboard that comes with them */
+.ft9 { position: absolute; left: 12px; right: 12px; bottom: 12px; height: 56px; z-index: 5; } .bl9, .bb9, .aa9 { position: absolute; inset: 0; } .aa9, .bb9 { pointer-events: none; } .aa9 > button, .bb9 button { pointer-events: auto; } .bk9 { position: absolute; left: -12px; right: -12px; top: -36px; height: 420px; background: linear-gradient(rgb(255 255 255 / 0), rgb(255 255 255 / .62) 14px, #fff 30px); pointer-events: none; }
+.ct9 { position: absolute; left: 64px; top: 4px; width: 268px; height: 48px; display: flex; } .ct9 button { border-radius: 24px; flex: 1 1 auto; min-width: 48px; text-align: center; line-height: 48px; color: rgb(0 0 0 / .56); transition: color 200ms; } .ct9 [aria-current] { color: #000; } .ct9.tw9 { left: 4px; width: 328px; } .tw9 button { flex: 1 1 0; }
+.gl9 { position: absolute; left: 0; top: 0; width: 56px; height: 56px; display: grid; place-items: center; border-radius: 28px; } .xx9 { position: absolute; right: 0; top: 0; width: 56px; height: 56px; display: grid; place-items: center; border-radius: 28px; }
+.tx9 { position: absolute; left: 48px; right: 56px; top: 0; height: 56px; line-height: 56px; color: rgb(0 0 0 / .56); white-space: nowrap; overflow: hidden; } .tx9 b { font-weight: 400; color: #000; } .tx9 .car { color: #000; margin: 0 2px 0 0; } .tx9 b + .car { margin: 0 0 0 1px; }
+.aa9:has(> .gl9:active) > .cp9, .fl9:has(> .gl9:active) > .cp9, .tch > .cp9 { transform: scale(.94); } .aa9:has(> .gl9:active) > .cp9 > i, .fl9:has(> .gl9:active) > .cp9 > i, .tch > .cp9 > i { background: #e0e0e0; }
+.bl9 .kb { left: -12px; right: -12px; top: 68px; bottom: auto; } .bl9 .kb::before { content: none; } .kb [data-k] { transition: background-color 180ms; } .kb [data-k]:active, .kb .tch { background: #d2d2d2; transition: none; } .kb .go:active, .kb .go.tch { background: #333; }
+
+/* the head of 160 without its signs. The glass is the left end of the field, the plus its right end */
+.fl9 { position: absolute; left: 12px; top: 36px; width: 336px; height: 44px; z-index: 5; pointer-events: none; } .fl9 > button { pointer-events: auto; } .fl9 .cp9 { --h: 44px; } .fl9 .gl9 { width: 44px; height: 44px; } .fl9 .tx9 { left: 42px; right: 44px; height: 44px; line-height: 44px; }
+.wb9 { position: absolute; left: 12px; top: 92px; width: 336px; height: 44px; border-radius: 22px; background: #f0f0f0; z-index: 5; } .wb9 .cp9.wh { --h: 36px; } .wb9 .ct9 { left: 4px; width: 328px; height: 36px; } .wb9 .ct9 button { line-height: 36px; }
+.wf9 { position: absolute; left: 0; right: 0; top: 83px; height: 44px; z-index: 5; overflow-x: auto; scrollbar-width: none; } .wf9::-webkit-scrollbar { display: none; } .wf9 .ct9 { position: static; width: auto; min-width: max-content; height: 44px; padding: 0 28px; justify-content: space-between; gap: 20px; } .wf9 .ct9 button { flex: none; min-width: 0; line-height: 44px; }
+.tl9 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; } .tl9 button { height: 88px; display: grid; justify-items: center; align-content: center; gap: 6px; transition: background-color 160ms; } .tl9 button:active { background: #e4e4e4; }
+.rs9 { padding-top: 8px; } .none9 { padding: 150px 24px 0; text-align: center; }
+
+/* what is on the phone, and the leaderboard as Missions has it */
+.rm7.get { background: #000; color: #fff; }
+.ld9 .big9 { padding-top: 125px; text-align: center; font: 300 64px/64px var(--taste-sans); letter-spacing: -.04em; font-variant-numeric: tabular-nums; } .big9 i { font-style: normal; color: #909090; margin-left: 2px; } .say9 { margin-top: 6px; text-align: center; } .lb9 { display: grid; gap: 4px; margin-top: 45px; }
+.lr9 { position: relative; height: 86px; border-radius: var(--c23); corner-shape: var(--sq); background: #f0f0f0; transition: background-color 160ms; } .lr9:active { background: #e4e4e4; } .lr9.me { background: #e0e0e0; } .lr9 > * { position: absolute; white-space: nowrap; } .lr9 .rk { left: 32px; top: 24px; font: 300 34px/38px var(--taste-sans); letter-spacing: -.02em; } .lr9 .nm { left: 94px; top: 18px; } .lr9 .pt { left: 94px; top: 38px; font: 300 24px/30px var(--taste-sans); letter-spacing: -.01em; font-variant-numeric: tabular-nums; } .lr9 .face, .lr9 .id9 { right: 30px; top: 21px; width: 44px; height: 44px; border-radius: 50%; }
+
+/* 161, two in a row */
+.rw9 { margin: 0 -8px; overflow: hidden; cursor: grab; } .rw9:active { cursor: grabbing; } .tr9 { display: flex; } .tr9 > .gr { flex: none; width: 360px; padding: 4px 8px; } .dt9 { display: flex; justify-content: center; gap: 6px; height: 5px; margin-top: 16px; } .dt9 i { width: 5px; height: 5px; border-radius: 50%; background: #000; opacity: .2; transition: opacity 240ms; } .dt9 i.on { opacity: 1; }
+.on9 { display: grid; grid-template-columns: 1fr 1fr; row-gap: 28px; margin-top: 20px; } .on9 section { display: grid; justify-items: center; } .on9 .nm9 { justify-self: start; display: flex; align-items: center; gap: 2px; height: 44px; margin: 0 0 12px 20px; font-size: 17px; line-height: 22px; letter-spacing: -.012em; width: fit-content; }
+.st9 { position: sticky; top: calc(25px - 96px); /* (the page's own room at the top counts) */ z-index: 3; height: 56px; margin: 16px -8px 0; padding: 0 28px; display: flex; align-items: center; justify-content: space-between; font-size: 17px; line-height: 22px; letter-spacing: -.012em; background: linear-gradient(#fff 78%, rgb(255 255 255 / 0)); } .st9 .soft { font-size: 14px; letter-spacing: -.006em; }
+.kt9 { margin-top: 8px; } .kt7 .tile { transition: background-color 160ms; } .kt7 .tile:active, .kt7 .tch { background: #e4e4e4; }
+
+/* the volume, with weight; the phone's two keys at its side */
+.vw9 { position: absolute; left: 45px; top: 42px; width: 270px; height: 56px; border-radius: 28px; cursor: grab; touch-action: none; } .vw9:active { cursor: grabbing; } .edge .card7.here .vw9 { pointer-events: auto; } .vw9 > * { position: absolute; left: 0; top: 0; pointer-events: none; } .vw9 .tk, .vw9 .fl { border-radius: 40px; background: #262626; } .vw9 .fl { background: #fff; } .vw9 span { color: #000; } .vw9 b { font-weight: 400; color: rgb(255 255 255 / .6); font-variant-numeric: tabular-nums; } .vw9 b.in { color: #000; }
+.vol9 { position: relative; width: 464px; height: 824px; } .sk9 { position: absolute; left: 383px; top: 196px; width: 4px; height: 52px; border-radius: 0 3px 3px 0; background: #000; transition: transform 140ms; } .sk9.lo { top: 260px; } .sk9.tch { transform: translateX(-2px); }
+.vk9 { position: absolute; left: 404px; top: 194px; display: grid; gap: 8px; color: #000; } .vk9 button { width: 56px; height: 56px; border-radius: 50%; display: grid; place-items: center; background: #fff; transition: background-color 160ms, transform 160ms; } .vk9 button:active, .vk9 .tch { background: #dcdcdc; transform: scale(.94); }
+
+.ttl7 { padding: 0 4px; }

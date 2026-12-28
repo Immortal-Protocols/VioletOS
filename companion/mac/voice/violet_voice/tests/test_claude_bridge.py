@@ -78,7 +78,8 @@ class ClaudeBridgeTests(unittest.TestCase):
             instructions="Speak plainly.",
             tools=[],
         )
-        self.assertEqual(opened["threadId"], "fake-claude-session-1")
+        thread = opened["threadId"]
+        self.assertTrue(thread)
         self.assertEqual(opened["authMode"], "claude.ai")
         self.assertTrue(opened["client"].startswith("claude-code"))
         self.assertIsInstance(opened["account"], list)
@@ -100,6 +101,8 @@ class ClaudeBridgeTests(unittest.TestCase):
         self.assertEqual(done["turn"]["status"], "completed")
         deltas = "".join(e["delta"] for e in seen if e.get("event") == "delta")
         self.assertEqual(deltas, "[sonnet:high] echo: hi there")
+        # What comes back is this conversation's: the conductor drops what has another number (codex_conductor.py `_event`), and nobody heard an answer.
+        self.assertEqual({e["threadId"] for e in seen if e.get("threadId")}, {thread})
 
         client.request("submit", "conversation", text="second", route={"model": "opus", "effort": "low"})
         done2, seen2 = self._wait_event("done")

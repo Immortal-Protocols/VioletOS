@@ -225,8 +225,8 @@ pub enum Net {
     PeerUp,
     PeerDown,
     Message(Vec<u8>),
-    /// Lost the relay; the text says why.
-    Lost(String),
+    /// Lost the relay, or not reached: why, and whether that is because this phone is in no network at all.
+    Lost(String, bool),
 }
 
 /// The socket under TLS, written with plain write(): rustls writes records
@@ -758,7 +758,7 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
                 }
                 Err(e) => {
                     let down = e.raw_os_error() == Some(101) || e.kind() == io::ErrorKind::NetworkUnreachable;
-                    if events.send(Net::Lost(e.to_string())).is_err() {
+                    if events.send(Net::Lost(e.to_string(), down)).is_err() {
                         return;
                     }
                     down
@@ -871,7 +871,7 @@ mod live {
             let _ = out.send(vec![0x55; 700]);
             while let Ok(e) = rx.try_recv() {
                 match e {
-                    super::Net::Lost(why) => {
+                    super::Net::Lost(why, _) => {
                         lost += 1;
                         println!("{:?} lost: {why}", start.elapsed());
                     }

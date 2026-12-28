@@ -201,7 +201,7 @@ For example, change a label in `apps/open/settings/src/pages.rs` to update both 
 
 ## Try it in QEMU
 
-`make emulator` boots to Home: the date, the Violet Shield pill, and an icon for each app. Tap an icon to open it; every app has a **‹ Home** button, and holding the top edge for a second also comes back. Tap **Settings** for Wi-Fi (the emulator offers three virtual networks), Bluetooth, Phone Link, Date & Time (the city whose date Home shows), Agent Apps, Passcode, Power and About. Press **P** to turn the screen off and again to turn it on; once a passcode is set, that locks the phone. **Ladybird Browser** opens a start page of links; tap the address bar to type any address.
+`make emulator` boots to Home: the date, the Violet Shield pill, and an icon for each app. Tap an icon to open it; every app has a **‹ Home** button, and holding the top edge for a second also comes back. Tap **Settings** for Wi-Fi (the emulator offers three virtual networks), Bluetooth, Violet Shield, Date and time (the city whose date Home shows), Apps, Passcode and About, where the phone is turned off. Press **P** to turn the screen off and again to turn it on; once a passcode is set, that locks the phone. **Ladybird Browser** opens a start page of links; tap the address bar to type any address.
 
 ### Persistence
 
@@ -355,6 +355,9 @@ Made by others with VioletOS, and not run by the VioletOS project. To add yours,
 
 ## Design documents
 
+- [The OS Store](docs/os-store.md): how people's changes to the system become one system, are put on a phone and taken off again.
+- [The top edge](docs/top-edge.md): the liquid that messages, the control center and what an application is doing come out of, and how any application uses it.
+- [Night light](docs/night-light.md): how the whole glass turns warm, and what does it on each phone.
 - [Developing on your Violet](docs/developing-on-your-violet.md): official release vs. local dev builds, key pinning (Key ID 1 vs. Key ID 2), A/B OTA channels, and returning to production OTAs.
 - [Open app model RFC](docs/open-app-model-rfc.md), with its implementation status.
 - [Cellular relay plan](docs/cellular-relay-plan.md) for Phone Internet.
