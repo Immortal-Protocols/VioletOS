@@ -627,6 +627,7 @@ dependencies = [
 name = "settings"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "rustls",
  "violet",
  "webpki-roots 0.26.11",

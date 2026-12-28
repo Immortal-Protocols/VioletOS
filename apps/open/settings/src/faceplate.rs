@@ -13,20 +13,28 @@
 //! Applications. Their words are the design's: rows in lists, a switch for what is on or
 //! off at once, a lamp and a word for a state, a dialog before what cannot be undone, and
 //! nothing set in capitals.
+//!
+//! That is the form before Studio, which the tests' phones wear (QEMU) and whose rows stand
+//! where they stood. What the owner's phone wears is Studio: its pages are places.rs, what a
+//! finger does there rooms.rs, and `Menu` hands everything to it while Studio is on.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Instant;
 
 use super::pages::{self, Section, Status};
 use super::studio;
-/// (9 Dec) The page of what is not built yet is the Store's (store/src/studio.rs `ask_layout`,
-/// `ring_key`), taken in here as it is, as Health takes it.
+/// Which applications are games (they live in the Arcade): Home's own list.
+#[path = "../../home/src/games.rs"]
 #[allow(dead_code)]
-#[path = "../../store/src/studio.rs"]
-mod ask;
+pub mod games;
+mod places;
+pub mod rooms;
+pub use places::{section_named, tested};
+pub use rooms::said;
 use violet::{
     faceplate::{
         self as fp,
+        ask::{Ask, Said},
         look::{self, Settings},
         parts::{self, Row, Tone, Trail, FULL, H},
         spring::{rubberband, Glide, Motion},
@@ -67,6 +75,15 @@ pub enum Action {
     /// "passcode set" or "passcode off": the system's own keypad takes the screen.
     Passcode(&'static str),
     PowerOff,
+    Restart,
+    /// The keyboard forgets what it has learned, in every application.
+    ForgetWords,
+    /// The agent, at one of its places: "pair", "mac", "model".
+    AgentAt(&'static str),
+    /// Another model is to answer: its id.
+    Model(String),
+    /// The clock runs to 24, or to 12.
+    AllDay(bool),
     /// The page of one application was opened: what it may use is read.
     App,
     /// Application `name` may use capability `cap` (a word of `pages::MAY`), or not.
@@ -82,6 +99,19 @@ pub enum Action {
     /// (9 Dec) Settings › Privacy: application `name`'s answer for `cap` (a word of
     /// `pages::PRIVACY`) taken back (false), or the application lets ask again (true).
     Consent(String, &'static str, bool),
+    // (from here on: only in Studio)
+    /// A page that holds a device of its own (Wi-Fi's, Lock's), and what of it was looked for.
+    GotoIn(Section, String),
+    /// The new version is to be installed: its page, with the question.
+    Install,
+    /// Wi-Fi is on again.
+    Online,
+    /// The digits that open the SIM card.
+    Pin(String),
+    /// Application NAME stands on Home from now on, or not any more.
+    OnHome(String, bool),
+    /// Open application NAME.
+    Start(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -105,15 +135,6 @@ pub enum Page {
     Apps,
     /// One application (Settings › Applications › one): which is `Menu::app`.
     App,
-    /// (8 Dec, Studio) Settings › Design › Type: the faces of the design system.
-    Type,
-    /// (8 Dec, Studio) Settings › Design › Spacing: the gaps of the design system.
-    Spacing,
-    /// (8 Dec, Studio) Hotspot: the phone cannot share its connection yet.
-    Hotspot,
-    /// (9 Dec, Studio) Bluetooth, which the phone does not have yet: the page of what is not built
-    /// (the system's own form keeps its own Bluetooth, `Section::Bluetooth`).
-    Bluetooth,
     /// (9 Dec) Mobile data › Access point: the APN and the IP version.
     Apn,
     /// (9 Dec) Mobile data › Test the connection.
@@ -122,15 +143,35 @@ pub enum Page {
     Privacy,
     /// Whether a computer on the cable may use the phone.
     Usb,
+    // (from here on: only in Studio, places.rs)
+    /// When the night light is on, and how warm.
+    Night,
+    /// The Mac Violet is paired with; and who answers.
+    Mac,
+    Model,
+    /// What of the battery is measured (Studio: behind "Details").
+    Measured,
+    /// Who may use one of the things applications ask for (`places::Seen::about`).
+    May,
+    /// The Mac that watches what applications do.
+    Shield,
+    Storage,
+    /// The applications by their size.
+    Sizes,
+    /// What only helps somebody who repairs the phone: behind a long press on the version.
+    Dev,
+    /// What the phone cannot do yet; only the search leads to the last two.
+    NoBluetooth,
+    Hotspot,
+    Flight,
+    /// The keyboards that are on this phone, and what it writes.
+    Keyboard,
+    Languages,
 }
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 23] = [
-    Page::Type,
-    Page::Spacing,
-    Page::Bluetooth,
-    Page::Hotspot,
+const PAGES: [Page; 19] = [
     Page::Cellular,
     Page::Apn,
     Page::NetTest,
@@ -158,6 +199,9 @@ enum Act {
     None,
     Open(Page),
     System(Section),
+    /// The night light on or off, and when it turns itself on.
+    Night(bool),
+    NightWhen(crate::pages::When),
     Set(&'static str, String),
     /// A switch on a setting of the look: thrown, the setting takes the other value (`on` when
     /// it stands at `off`, and back). Dark appearance, Touch signals, Reduce motion.
@@ -187,9 +231,14 @@ enum Act {
     RestoreHome(usize),
     AskDeleteAll,
     AskPowerOff,
+    /// (Studio) Ask first: what the keyboard has learned goes.
+    AskForgetWords,
+    /// (Studio) A keyboard that is on this phone is put on; a language is switched on or off.
+    Board(violet::keyboard::boards::Board),
+    Tongue(&'static str, bool),
     /// "Build one": the agent is asked for an application.
     Build,
-    /// (9 Dec, Studio) Build with Violet on the page of a part of Settings not built yet.
+    /// (Studio) Build with Violet on the page of a part of Settings not built yet.
     BuildPart(&'static str),
     /// The page of application `i` of the list.
     OpenApp(usize),
@@ -200,16 +249,32 @@ enum Act {
     /// Release an application the shield froze.
     Release(String),
     Lock,
-    /// (Studio) Spacing › As the design has it: the three spacings back to 4, 4 and 12.
-    Respace,
-    /// (Studio) Flight mode's switch: the phone has no flight mode yet, and says so.
-    Flight,
     /// (9 Dec) Roaming's switch: the phone cannot keep the data at home yet, and says so.
     Roaming,
     /// (9 Dec) The connection test again.
     Retest,
     /// (9 Dec) A switch of Privacy: the application, the power, on (it may ask again) or off.
     Grant(String, &'static str, bool),
+    // (from here on: only in Studio)
+    AskRestart,
+    AgentAt(&'static str),
+    Model(String),
+    AllDay(bool),
+    /// What a search found on another page: that page, and there what has this name (or this key).
+    Goto(Page, String),
+    /// The same on a page that holds a device of its own.
+    GotoIn(Section, String),
+    /// The page about one thing: an application, or something they may use.
+    About(Page, String),
+    /// A key of the figures: 1 to 9, back, 0, done.
+    Pin(usize),
+    AskCity,
+    Install,
+    Online,
+    OnHome(String, bool),
+    /// Open an application: one of the phone's own, or whichever.
+    Start(&'static str),
+    StartApp(String),
 }
 
 /// A state at the right of its row (fp-lamp): on green, link blue, fault red, busy blinking.
@@ -256,9 +321,6 @@ enum Part {
     Empty(&'static str),
     /// The key a page is for, at the end of its body.
     Key { word: &'static str, glyph: &'static str, tone: Tone, act: Act },
-    /// (Studio) A spacing of the design system as a bar in points, 0 to `max`, its name over it
-    /// (settings.js `spacing`); it takes the nearest value the system keeps.
-    Spacing { key: &'static str, label: &'static str, max: f32 },
     /// (9 Dec, settings.js `.st-cellfig`) The figure of a page: thin and centred with its unit
     /// in the faint ink, what it counts under it (Mobile data, the connection test).
     Figure { value: String, unit: String, say: String },
@@ -321,7 +383,18 @@ fn pick(key: &'static str, label: &'static str, names: impl Iterator<Item = Stri
     Part::Rows { label: Some(label), rows, lamps: Vec::new() }
 }
 
-fn capital(name: &str) -> String {
+/// The phone's top edge is on this phone (apps/open/topedge): a pull on Home is its own.
+fn has_top_edge() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::path::Path::new("/apps/topedge").exists())
+}
+
+/// The choices of the look as they are written.
+fn written(key: &str, options: &'static [&'static str]) -> Vec<&'static str> {
+    options.iter().map(|&o| if (key, o) == ("searchBar", "pull") && has_top_edge() { "off" } else { o }).collect()
+}
+
+pub fn capital(name: &str) -> String {
     let mut chars = name.chars();
     chars.next().map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
 }
@@ -353,43 +426,19 @@ fn title(page: Page) -> &'static str {
         Page::About => "About",
         Page::Apps => "Applications",
         Page::App => "Application",
-        Page::Type => "Type",
-        Page::Spacing => "Spacing",
-        Page::Hotspot => "Hotspot",
-        Page::Bluetooth => "Bluetooth",
         Page::Apn => "Access point",
         Page::NetTest => "Connection test",
         Page::Privacy => "Privacy",
         Page::Usb => "USB access",
+        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => "",
     }
 }
 
 /// The name of a page as its head says it: one application's page is called by its name.
 fn heading(page: Page, st: &Status) -> String {
-    if let Some((name, _)) = not_built(page) {
-        return format!("{name} is not built yet.");
-    }
     match (page, the_app(st)) {
         (Page::App, Some((_, a))) => a.title.clone(),
         _ => title(page).into(),
-    }
-}
-
-/// (9 Dec, faceplate 8332971, the owner: "on the settings that don't work, like Bluetooth (we don't
-/// have Bluetooth yet) and Hotspot, show the same screen we get when we open an app we don't have
-/// yet, like Camera: it animates the icon and has Build with Violet at the bottom") In Studio
-/// these pages are the page of an application not built yet (settings.js `notBuilt`, the Store's
-/// `ask_page`): "<Name> is not built yet." as the page's name, its picture large in the middle,
-/// drawing itself, what to say, and Build with Violet with the agent's ring at the foot. Bluetooth
-/// has its own picture; Hotspot, which shares the phone's internet, the globe.
-fn not_built(page: Page) -> Option<(&'static str, &'static str)> {
-    if !studio::on() {
-        return None;
-    }
-    match page {
-        Page::Bluetooth => Some(("Bluetooth", "bluetooth")),
-        Page::Hotspot => Some(("Hotspot", "browser")),
-        _ => None,
     }
 }
 
@@ -424,38 +473,6 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
     let nav = |label: &str, icon: &'static str, value: String, to: Act| (Row::new(label).icon(icon).value(value).trail(Trail::Chevron), to);
     let info = |label: &str, value: &str| (Row::new(label).value(value), Act::None);
     match page {
-        Page::Root if super::studio::on() => {
-            let mut out = vec![
-                // (round 38 y, settings.js `root`) the design system first, on top of everything
-                Part::Rows {
-                    lamps: Vec::new(),
-                    label: Some("Design"),
-                    rows: vec![
-                        (Row::new("Type").value(type_value()).trail(Trail::Chevron), Act::Open(Page::Type)),
-                        (Row::new("Spacing").value(spacing_value(s)).trail(Trail::Chevron), Act::Open(Page::Spacing)),
-                    ],
-                },
-                Part::Rows { lamps: Vec::new(), label: None, rows: Vec::new() },
-            ];
-            if let Some(Part::Rows { rows, .. }) = out.last_mut() {
-                // (9 Dec, settings.js `root`) Mobile data first in the connections, then Wi-Fi
-                if st.cell_available {
-                    rows.push(nav("Mobile data", "signal", pages::cellular_summary(st), Act::Open(Page::Cellular)));
-                }
-                rows.extend([
-                        nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
-                        // (9 Dec) the phone has no Bluetooth yet: its page is what is not built
-                        nav("Bluetooth", "bluetooth", "Off".into(), Act::Open(Page::Bluetooth)),
-                        // VioletOS has no hotspot and no flight mode yet: Hotspot is off (its page
-                        // says why), and Flight mode's switch stays off and says so when touched
-                        nav("Hotspot", "link", "Off".into(), Act::Open(Page::Hotspot)),
-                        (Row::new("Flight mode").icon("plane").trail(Trail::Switch(0.0)), Act::Flight),
-                ]);
-                rows.extend(vpn_rows(st));
-            }
-            out.extend(root_rest(st));
-            out
-        }
         Page::Root => {
             let mut network_rows = vec![
                 nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
@@ -531,8 +548,9 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         // Home makes room for search.
         Page::Home => vec![
             seg("home", "Layout", Some("Bento: tiles of the size you give each one (hold a tile on Home). Index: every application a row.")),
-            seg("searchBar", "Search field", Some("Pull: Home is tiles alone; pull it down and the field comes. Always: the field stands above the tiles.")),
-            seg("topEdge", "The top edge", Some("Free leaves the top edge clear. Glass blurs what passes underneath. Frost adds a light tint.")),
+            // (where the phone's top edge comes down under a pull, 25 Dec, search is the field that always stands there, or none)
+            seg("searchBar", "Search field", Some(if has_top_edge() { "Off: Home is tiles alone. Always: the field stands above the tiles." } else { "Pull: Home is tiles alone; pull it down and the field comes. Always: the field stands above the tiles." })),
+            seg("topEdge", "The top edge", Some("Free: what scrolls runs up to the glass. Glass: out of focus under the time. Frost: the same, with the ground\u{2019}s tone over it.")),
             seg("dots", "Shape of a dot", Some("Every dot of every icon. A dot always keeps a gap to its neighbours.")),
             Part::Seg { key: "join", label: "Dots melt into lines", options: JOIN, caption: Some("Dots side by side may become one line, as thick and as round as a dot. Chosen: each icon as suits it. Slots: along rows. Strokes: only long runs. Lines: every run.") },
             seg("icons", "Small icons", Some("In dots like the application icons, or drawn as lines.")),
@@ -602,21 +620,6 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 seg("edgeRows", "Edge rows", Some("Used by Edge. Two rows of dots, or a ramp of three that thin out toward the screen.")),
             ]
         }
-        // settings.js `display`: the brightness, dark appearance, the theme. "Adapt to the light"
-        // is left out (VioletOS reads no light sensor), as are the typeface (the handset
-        // carries one) and the status bar (Display draws the band, not an application).
-        // (9 Dec, settings.js `display` in Studio: no theme to pick, Studio has no colour)
-        Page::Display if studio::on() => vec![
-            Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
-        ],
-        // (9 Dec, settings.js `display`: "in Studio no theme to pick, Studio has no colour") the
-        // owner's phone: the themes' list stood unseen under Dark appearance in Studio, and a touch
-        // there put Ivory on every app
-        Page::Display if studio::on() => vec![
-            Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
-        ],
         Page::Display => vec![
             Part::Slider { key: "brightness", glyph: "sun" },
             rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
@@ -694,16 +697,12 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         .flatten()
         .collect(),
         Page::Time => {
-            // (9 Dec, handset.js `time` in Studio: the time is the page's figure, centred, and what
-            // the tag said is in the line under it)
             let readout = match pages::clock(st) {
-                Some((time, line)) if studio::on() => Part::Readout { big: Big::Lg, value: time, muted: false, unit: "", caption: format!("{line}, set from the network"), bar: None, tag: None },
-                None if studio::on() => Part::Readout { big: Big::Lg, value: "\u{2013}:\u{2013}\u{2013}".into(), muted: true, unit: "", caption: "join Wi-Fi and the network sets the clock".into(), bar: None, tag: None },
                 Some((time, line)) => Part::Readout { big: Big::Lg, value: time, muted: false, unit: "", caption: line, bar: None, tag: Some((Lamp::On, "set from the network")) },
                 None => Part::Readout { big: Big::Lg, value: "\u{2013}:\u{2013}\u{2013}".into(), muted: true, unit: "", caption: "clock not set".into(), bar: None, tag: Some((Lamp::Off, "join Wi-Fi and the network sets it")) },
             };
             // ("24-hour time" waits until the clock can be set so)
-            let cities = CITIES.iter().enumerate().map(|(i, c)| (Row::new(*c).small().trail(Trail::Check(st.city == i)), Act::City(i))).collect();
+            let cities = CITIES.iter().take(20).enumerate().map(|(i, c)| (Row::new(*c).small().trail(Trail::Check(st.city == i)), Act::City(i))).collect();
             vec![readout, rows(Some("City"), cities), Part::Note("Home shows the local time for your city.")]
         }
         Page::Power => {
@@ -738,63 +737,12 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         ],
         Page::Apps => {
             let mut parts = vec![rows(Some("On this phone"), st.installed.iter().enumerate().map(|(i, a)| (Row::new(a.title.clone()).value(kb(a.bytes)).trail(Trail::Chevron), Act::OpenApp(i))).collect())];
-            if !studio::on() {
-                parts.push(rows(None, vec![(Row::new(format!("Delete all {}", st.installed.len())).icon("trash"), Act::AskDeleteAll)]));
-            }
+            parts.push(rows(None, vec![(Row::new(format!("Delete all {}", st.installed.len())).icon("trash"), Act::AskDeleteAll)]));
             parts
         },
         Page::App => app_page(st),
-        // (round 40, settings.js `studioType`) the faces of the design system: the phone carries
-        // one, Inter, and its big figures are thin and round
-        Page::Type => vec![
-            text_size(),
-            rows(Some("Figures"), vec![(Row::new("Rounded").caption("The big numbers: thin and round.").small().trail(Trail::Check(true)), Act::None)]),
-            rows(Some("Sans"), vec![(Row::new("Inter").caption(INTER).small().trail(Trail::Check(true)), Act::None)]),
-            Part::Note("The phone carries one face. Others come with a system update."),
-        ],
-        // (round 38 z, settings.js `spacing`) the gaps of the design system: every application's
-        // and Home's take them at once
-        Page::Spacing => vec![
-            Part::Spacing { key: "seam", label: "Gap between tiles, everywhere", max: 16.0 },
-            Part::Spacing { key: "homeGap", label: "Gap between tiles on Home", max: 24.0 },
-            Part::Spacing { key: "homePad", label: "Padding round Home", max: 32.0 },
-            rows(None, vec![(Row::new("As the design has it"), Act::Respace)]),
-        ],
-        // (Studio) the page of what is not built yet is drawn whole (`not_built`)
-        Page::Hotspot | Page::Bluetooth if not_built(page).is_some() => Vec::new(),
-        Page::Bluetooth => Vec::new(),
-        // (settings.js `hotspot`) the switch, and why it cannot be turned
-        Page::Hotspot => vec![
-            rows(None, vec![(disabled(Row::new("Hotspot").caption("Other devices join through this phone").trail(Trail::Switch(0.0)), true), Act::None)]),
-            Part::Note("This phone cannot share its connection yet."),
-        ],
+        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => Vec::new(),
     }
-}
-
-/// Inter's line on the page Type (faceplate src/core/typefaces.js).
-const INTER: &str = "Default. The closest open face to Helvetica and Akzidenz; optical sizes for large figures.";
-
-/// What the row Type says: the face and its figures.
-fn type_value() -> String {
-    format!("{} \u{b7} rounded", fp::TYPEFACE)
-}
-
-/// What the row Spacing says: the gap everywhere, the gap on Home, Home's padding.
-fn spacing_value(s: &Settings) -> String {
-    ["seam", "homeGap", "homePad"].map(|k| s.get(k)).join(" \u{b7} ")
-}
-
-/// The value a spacing takes for a share of its bar: the nearest the system keeps.
-fn spacing_pick(key: &str, share: f32, max: f32) -> &'static str {
-    let want = share.clamp(0.0, 1.0) * max;
-    options(key)
-        .iter()
-        .min_by(|a, b| {
-            let (a, b) = (a.parse::<f32>().unwrap_or(0.0), b.parse::<f32>().unwrap_or(0.0));
-            (a - want).abs().total_cmp(&(b - want).abs())
-        })
-        .copied()
-        .unwrap_or("4")
 }
 
 /// The first page's groups after Wi-Fi, Bluetooth, Hotspot and Flight mode.
@@ -820,8 +768,8 @@ fn root_rest(st: &Status) -> Vec<Part> {
             lamps: Vec::new(),
             label: None,
             rows: [
-                (!studio::on()).then(|| nav("Look", "sliders", look_name(s), Act::Open(Page::Look))),
-                (!studio::on()).then(|| nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours))),
+                Some(nav("Look", "sliders", look_name(s), Act::Open(Page::Look))),
+                Some(nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours))),
                 Some(nav("Display", "sun", String::new(), Act::Open(Page::Display))),
                 Some(nav("Home screen", "home", s.get("home").into(), Act::Open(Page::Home))),
                 Some(nav("Sound and touch", "volume", String::new(), Act::Open(Page::Sound))),
@@ -844,11 +792,8 @@ fn root_rest(st: &Status) -> Vec<Part> {
         Part::Rows {
             lamps: Vec::new(),
             label: None,
-            // (9 Dec, settings.js `root`: Privacy first in its group, in Studio; the classic root is as it was)
             rows: [
-                studio::on().then(|| nav("Privacy", "eye", String::new(), Act::Open(Page::Privacy))),
                 Some(nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode))),
-                studio::on().then(|| nav("Fingerprint", "finger", pages::fp_summary(st), Act::System(Section::Fingerprint))),
                 st.usb_here.then(|| nav("USB access", "swap", if st.usb_on { "On" } else { "Off" }.into(), Act::Open(Page::Usb))),
                 Some(nav("Date and time", "clock", CITIES[st.city.min(CITIES.len() - 1)].into(), Act::Open(Page::Time))),
             ]
@@ -901,7 +846,7 @@ fn kb(bytes: u64) -> String {
 }
 
 /// The USB controller's start, for About while it is being brought up.
-fn usb_line(phase: u32) -> String {
+pub fn usb_line(phase: u32) -> String {
     if phase & 0x8000_0000 != 0 {
         return format!("EP{} cmd {} ({:04x})", (phase >> 24) & 1, (phase >> 16) & 15, phase & 0xffff);
     }
@@ -1008,7 +953,7 @@ fn signal_word(st: &Status) -> &'static str {
 }
 
 /// The radio carries data now (online, or the default route).
-fn cell_online(st: &Status) -> bool {
+pub fn cell_online(st: &Status) -> bool {
     st.cell_state == "online" || st.cell_default
 }
 
@@ -1078,7 +1023,7 @@ fn sim_value(st: &Status) -> String {
 }
 
 /// The address the data goes out from (Access point).
-fn address_value(st: &Status) -> String {
+pub fn address_value(st: &Status) -> String {
     let on = st.cell_available && st.cell_enabled;
     if !on {
         String::from("Disconnected")
@@ -1300,11 +1245,7 @@ fn memory_page(st: &Status) -> Vec<Part> {
         Pressure::Low => (Lamp::Link, "low memory"),
         Pressure::Critical => (Lamp::Fault, "critical memory"),
     };
-    let caption = if studio::on() {
-        format!("used of {pool} \u{b7} {}", r.pressure.phrase())
-    } else {
-        format!("used of {pool} \u{b7} {free} free")
-    };
+    let caption = format!("used of {pool} \u{b7} {free} free");
     let readout = Part::Readout {
         big: Big::Xl,
         value,
@@ -1373,11 +1314,7 @@ fn memory_page(st: &Status) -> Vec<Part> {
 /// Every name a search can find, with the page it is on (`found()` in the reference).
 fn names(st: &Status) -> Vec<(String, Page)> {
     let mut out = Vec::new();
-    let studio = studio::on();
     for at in PAGES {
-        if !studio && matches!(at, Page::Type | Page::Spacing | Page::Hotspot | Page::Bluetooth) {
-            continue;
-        }
         if at == Page::Usb && !st.usb_here {
             continue;
         }
@@ -1388,8 +1325,6 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                     out.extend(label.map(|l| (l.to_string(), at)));
                     out.extend(rows.into_iter().map(|(r, _)| (r.label, at)));
                 }
-                // Studio already lists this control on its top-level Type page.
-                Part::Seg { key: "typeScale", .. } if studio && at == Page::Look => {}
                 Part::Seg { label, options, .. } => {
                     out.push((label.to_string(), at));
                     out.extend(options.iter().map(|o| (o.to_string(), at)));
@@ -1402,7 +1337,6 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                 Part::Slider { key, .. } => out.push((capital(key), at)),
                 Part::Code { label, .. } => out.push((label.to_string(), at)),
                 Part::Key { word, .. } => out.push((word.to_string(), at)),
-                Part::Spacing { label, .. } => out.push((label.to_string(), at)),
                 Part::Quiet { label, .. } => out.push((label.to_string(), at)),
                 Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History => {}
             }
@@ -1414,8 +1348,6 @@ fn names(st: &Status) -> Vec<(String, Page)> {
 
 const GAP: f32 = layout::STACK_LG;
 const LABEL_GAP: f32 = space::S8;
-/// (9 Dec) Studio's slider: 56 high (interactions.studioSlider, fp::studio::slider).
-const SLIDER_H: f32 = violet::faceplate::interactions::studio_slider::HEIGHT;
 const RAMP_COLS: usize = 7;
 const CHIP_COLS: usize = 3;
 
@@ -1494,14 +1426,8 @@ fn blink_due() -> std::time::Duration {
 
 /// A lamp at the right of a row `h` high whose top is `top`, in a list `x`..`x + w`.
 pub fn row_lamp(cv: &mut Canvas, x: f32, w: f32, top: f32, h: f32, lamp: Lamp) {
-    // (9 Dec, docs/studio.md: "no colour anywhere: no green lamp") in Studio a state is said in
-    // the row's words; only a real fault keeps its lamp (the one red), and work in progress blinks
-    if studio::on() && matches!(lamp, Lamp::On | Lamp::Link | Lamp::Off) {
-        return;
-    }
     if let Some(tone) = lamp_tone(lamp) {
-        // (in Studio a row's words and what ends it stand 26 in)
-        let right = if studio::on() { studio::X + studio::W - 26.0 } else { x + w - layout::PAD_LG };
+        let right = x + w - layout::PAD_LG;
         parts::lamp(cv, right - size::LAMP_MD / 2.0, top + h / 2.0, size::LAMP_MD, tone);
     }
 }
@@ -1526,7 +1452,7 @@ pub fn spinner(cv: &mut Canvas, cx: f32, cy: f32, side: f32, ink: u32, under: u3
 /// The row's spinner at its right (sm, 20), where a chevron or a lamp would be.
 pub fn row_spinner(cv: &mut Canvas, x: f32, w: f32, top: f32, h: f32) {
     let side = size::ICON_SM;
-    let right = if studio::on() { studio::X + studio::W - 26.0 } else { x + w - layout::PAD_LG };
+    let right = x + w - layout::PAD_LG;
     spinner(cv, right - side / 2.0, top + h / 2.0, side, fp::b().ink_1, fp::b().key);
 }
 
@@ -1605,33 +1531,67 @@ pub struct Dialog {
     pub heading: String,
     pub message: String,
     pub yes: &'static str,
+    no: &'static str,
     pub tone: Tone,
     /// The key under the finger: 0 the answer, 1 Cancel.
     pub pressed: Option<usize>,
     /// How far each of its keys has gone down (the spring `press`).
     presses: parts::Presses,
     rise: RefCell<Glide>,
+    /// In Studio it is the phone's one box that asks (faceplate::ask), which rises, falls and answers by itself; whether something of it
+    /// moved in the last frame; and when the touch that is handled was sampled.
+    asks: Option<RefCell<Ask>>,
+    stirs: std::cell::Cell<bool>,
+    pub stamp: u64,
 }
 
 impl Dialog {
     pub fn new(heading: impl Into<String>, message: impl Into<String>, yes: &'static str, tone: Tone) -> Self {
-        let mut rise = Glide::at(0.0);
-        rise.to(1.0, true, 0.0, Instant::now());
-        Self { opened: Instant::now(), heading: heading.into(), message: message.into(), yes, tone, pressed: None, presses: parts::Presses::default(), rise: RefCell::new(rise) }
+        let dialog = Self { opened: Instant::now(), heading: heading.into(), message: message.into(), yes, no: "Cancel", tone, pressed: None, presses: parts::Presses::default(), rise: RefCell::new(Glide::at(0.0)), asks: None, stirs: Default::default(), stamp: 0 };
+        if studio::on() {
+            return dialog.boxed();
+        }
+        dialog.go(true);
+        dialog
+    }
+    fn boxed(self) -> Self {
+        let ask = crate::leaf::with_type(|f| Ask::new(f, studio::dark(), self.heading.clone(), &self.message, self.no, self.yes));
+        Self { asks: Some(RefCell::new(ask)), ..self }
+    }
+    /// It is about this application, whose sign stands in it (Studio).
+    pub fn about(mut self, name: &str) -> Self {
+        self.asks = self.asks.map(|a| RefCell::new(a.into_inner().sign(|cv, x, y, side, ink| violet::shop::parts::sign(cv, &violet::shop::parts::of_app(name, ""), x, y, side, 0.0, true, ink))));
+        self
+    }
+    /// Up, or away again.
+    fn go(&self, up: bool) {
+        self.rise.borrow_mut().to(if up { 1.0 } else { 0.0 }, up, 0.0, Instant::now());
+    }
+
+    /// Where nothing is given up by a no, its key does not say Cancel.
+    pub fn no(self, no: &'static str) -> Self {
+        let named = Self { no, ..self };
+        if named.asks.is_some() { named.boxed() } else { named }
     }
 
     /// It rises or falls, or one of its keys goes down or comes back.
     pub fn moving(&self) -> bool {
-        self.rise.borrow().moving() | self.presses.moving()
+        match &self.asks {
+            Some(ask) => self.stirs.get() || ask.borrow().moving(),
+            None => self.rise.borrow().moving() | self.presses.moving(),
+        }
     }
 
     /// Answered or cancelled: it falls back under the foot (the closing tau).
     pub fn close(&self) {
-        self.rise.borrow_mut().to(0.0, false, 0.0, Instant::now());
+        self.go(false);
     }
 
     /// It was closed and has gone.
     pub fn gone(&self) -> bool {
+        if let Some(ask) = &self.asks {
+            return ask.borrow().gone();
+        }
         let rise = self.rise.borrow();
         rise.target == 0.0 && !rise.moving()
     }
@@ -1651,6 +1611,11 @@ impl Dialog {
     }
 
     pub fn draw(&self, cv: &mut Canvas, f: &Typography) {
+        if let Some(ask) = &self.asks {
+            let mut ask = ask.borrow_mut();
+            self.stirs.set(ask.step(violet::frame::time()));
+            return ask.draw(cv, f);
+        }
         let p = {
             let mut rise = self.rise.borrow_mut();
             rise.advance(violet::frame::time());
@@ -1680,7 +1645,7 @@ impl Dialog {
                 y += fp::t().label.line;
             }
         }
-        for (i, (word, tone)) in [(self.yes, self.tone), ("Cancel", Tone::Key)].into_iter().enumerate() {
+        for (i, (word, tone)) in [(self.yes, self.tone), (self.no, Tone::Key)].into_iter().enumerate() {
             let pressed = self.pressed == Some(i);
             let (fill, ink) = parts::key_tones(tone, pressed);
             // down and back on the spring `press`, the tone at once
@@ -1710,6 +1675,9 @@ impl Dialog {
     /// it was cancelled; the dialog is gone then.
     pub fn touch(&mut self, f: &Typography, kind: u16, x: f32, y: f32) -> Option<bool> {
         use violet::device::*;
+        if let Some(ask) = &self.asks {
+            return ask.borrow_mut().touch(kind, x, y, self.stamp).map(|said| said == Said::Yes);
+        }
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.key_at(f, x, y);
@@ -1743,8 +1711,6 @@ enum PressKey {
     Back(Page),
     Part(Page, usize),
     Add,
-    /// (9 Dec, item 38) a row of a list in Studio: its page, its part, its place
-    Row(Page, usize, usize),
     /// The knob of the switch of row `i` of part `n`, stretched while held (switch.js).
     Knob(Page, usize, usize),
 }
@@ -1765,7 +1731,7 @@ pub struct Menu {
     fonts: Typography,
     keys: Keyboard,
     pub search: String,
-    pub typing: bool,
+    typing: bool,
     /// The open pages, the first page at the bottom, each with how far it is scrolled.
     stack: Vec<(Page, f32)>,
     down: Option<Down>,
@@ -1817,9 +1783,8 @@ pub struct Menu {
     /// letter going, no lamp blinking, no notice, no list or keyboard on its way): its next
     /// frame may be drawn in the film's rows alone (`film_rows`).
     film_alone: bool,
-    /// (9 Dec, Studio) The page of what is not built yet that is shown, and since when: its
-    /// picture draws itself from then, and the ring in its key turns.
-    unbuilt: Cell<Option<(Page, Instant)>>,
+    /// The same menu in Studio.
+    pub rooms: rooms::Rooms,
 }
 
 struct Down {
@@ -1835,6 +1800,9 @@ struct Down {
     caught: bool,
     /// It came down on the key at the foot.
     foot: bool,
+    /// What of the list it came down on, and whether it is clearly across from there: then that is let go of.
+    on: Option<Touch>,
+    across: bool,
 }
 
 impl Menu {
@@ -1842,7 +1810,7 @@ impl Menu {
         Self {
             stamp: 0,
             fonts: Typography::load(),
-            keys: Keyboard::with_action("search"),
+            keys: Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY),
             search: String::new(),
             typing: false,
             stack: vec![(Page::Root, 0.0)],
@@ -1869,12 +1837,15 @@ impl Menu {
             app: None,
             notches: fp::feel::Notches::default(),
             film_alone: false,
-            unbuilt: Cell::new(None),
+            rooms: rooms::Rooms::new(),
         }
     }
 
     /// The application whose page is open (under the page in view or in view), by its name.
     pub fn app(&self) -> Option<String> {
+        if studio::on() {
+            return None;
+        }
         self.stack.iter().any(|(p, _)| *p == Page::App).then(|| self.app.clone()).flatten()
     }
 
@@ -1888,10 +1859,13 @@ impl Menu {
     /// away under the new one, rather than falling over the page that arrives.
     fn keys_go_with_the_page(&mut self) {
         self.typing = false;
-        self.keys = Keyboard::with_action("search");
+        self.keys = Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY);
     }
 
-    pub fn cancel_emoji_touch(&mut self) { self.keys.cancel_emoji_touch(); }
+    pub fn cancel_emoji_touch(&mut self) {
+        self.keys.cancel_emoji_touch();
+        self.rooms.cancel();
+    }
 
     /// Search is left: the keyboard goes down.
     fn stop_typing(&mut self) {
@@ -1903,11 +1877,17 @@ impl Menu {
 
     /// A notice from the top edge, for a few seconds (os.notify).
     pub fn tell(&mut self, heading: impl Into<String>, message: impl Into<String>) {
+        if studio::on() {
+            return self.rooms.tell(heading, message);
+        }
         self.notice = Some(Notice::new(heading, message, self.notice.take()));
     }
 
     /// What a dialog's answer asks for, once the dialog has fallen away (once).
     pub fn answered(&mut self) -> Option<Action> {
+        if studio::on() {
+            return self.rooms.answered();
+        }
         self.answered.take().or_else(|| self.tapped.take())
     }
 
@@ -1936,6 +1916,10 @@ impl Menu {
 
     /// The loop's turn for a quick tap in the list: acted on once its flash is over.
     pub fn flashed(&mut self, st: &Status) -> bool {
+        // (in Studio what is touched is done at once: leaf.rs)
+        if studio::on() {
+            return false;
+        }
         self.act_on_tap(st, Instant::now(), false)
     }
 
@@ -1944,13 +1928,42 @@ impl Menu {
         matches!(self.parts(st).get(n), Some(Part::Rows { rows, .. }) if rows.get(i).is_some_and(|(r, act)| matches!(r.trail, Trail::Switch(_)) && !r.disabled && *act != Act::None))
     }
 
+    /// Words are typed into the search.
+    pub fn typing(&self) -> bool {
+        if studio::on() { self.rooms.typing() } else { self.typing }
+    }
+
+    /// Open the page another application asked for ("ui.settings battery"); false: there is none of that name here.
+    pub fn show(&mut self, name: &str, st: &Status) -> bool {
+        if !studio::on() {
+            // (before Studio Home's search leads to one page, by exactly this name)
+            if name == "battery" {
+                self.open_shortcut(Page::Battery);
+            }
+            return name == "battery";
+        }
+        let Some((page, light)) = places::by_name(name) else { return false };
+        self.rooms.show(page, st, light);
+        true
+    }
+
     /// A page over the first: it can be drawn back from the left edge (nothing is asked).
     pub fn deep(&self) -> bool {
+        if studio::on() {
+            return self.rooms.deep();
+        }
         self.stack.len() > 1 && self.dialog.is_none() && self.closing.is_none()
     }
 
+    /// The finger that is down may still swipe the page back, wherever on the page it is.
+    pub fn free(&self) -> bool {
+        studio::on() && self.rooms.free()
+    }
     /// The finger that is down now draws the page back: nothing it touched is pressed.
     pub fn cancel_touch(&mut self) {
+        if studio::on() {
+            return self.rooms.cancel();
+        }
         self.pressed = None;
         self.knob = None;
         self.held.cancel();
@@ -1966,6 +1979,9 @@ impl Menu {
     /// Draw the page in view as it will look once a drag from the edge takes the press away
     /// (drawn on the touch-down in the strip, before the finger has moved).
     pub fn draw_unpressed(&mut self, cv: &mut Canvas, st: &Status, old: &Fonts) {
+        if studio::on() {
+            return self.rooms.draw_unpressed(cv, st, old);
+        }
         let kept = (self.pressed.take(), self.knob.take(), std::mem::take(&mut self.back_pressed), std::mem::take(&mut self.adding_pressed));
         self.draw(cv, st, old);
         (self.pressed, self.knob, self.back_pressed, self.adding_pressed) = kept;
@@ -1973,6 +1989,9 @@ impl Menu {
 
     /// Draw the page under the one in view, as it stands (for the drag back from the edge).
     pub fn draw_under(&mut self, cv: &mut Canvas, st: &Status, old: &Fonts) {
+        if studio::on() {
+            return self.rooms.draw_under(cv, st, old);
+        }
         if let Some(top) = self.stack.pop() {
             // (a press on the page in view is no press on the page under it)
             self.draw_unpressed(cv, st, old);
@@ -1982,16 +2001,25 @@ impl Menu {
 
     /// The page in view is Phone Link or Mobile data: its states change by the second.
     pub fn on_link(&self) -> bool {
+        if studio::on() {
+            return self.rooms.on_link();
+        }
         matches!(self.page(), Page::Link | Page::Cellular | Page::Apn | Page::NetTest)
     }
 
     /// Privacy is open (in view or under the page in view): who was allowed what is read.
     pub fn on_privacy(&self) -> bool {
+        if studio::on() {
+            return self.rooms.on_privacy();
+        }
         self.stack.iter().any(|(p, _)| *p == Page::Privacy)
     }
 
     /// Memory is open (in view or under the page in view): `/dev/violet/sys memory` is polled.
     pub fn on_memory(&self) -> bool {
+        if studio::on() {
+            return self.rooms.on_memory();
+        }
         self.stack.iter().any(|(p, _)| *p == Page::Memory)
     }
 
@@ -2001,22 +2029,11 @@ impl Menu {
         self.page() == Page::Root && matches!(self.parts(st).as_slice(), [Part::Offer])
     }
 
-    /// The key at the foot stands on this page: in Studio always on the first page (settings.js:
-    /// "always there: the agent writes the setting you ask for"), else when a search found
-    /// nothing.
-    fn has_foot(&self, st: &Status) -> bool {
-        if studio::on() {
-            self.page() == Page::Root
-        } else {
-            self.adding(st)
-        }
-    }
-
     /// The key at the foot, "Add a setting": the rule of every key at the foot, a module high
     /// at rest, a control high and 8 above the keyboard while it is up. Its top and height.
     fn add_key(&self) -> (f32, f32) {
         let up = self.kb_up();
-        let h = if studio::on() { studio::KEY_H } else { violet::keyboard::key_height(fp::look().key, up) };
+        let h = violet::keyboard::key_height(fp::look().key, up);
         (H - violet::keyboard::HEIGHT * up - violet::keyboard::foot(up) - h, h)
     }
 
@@ -2029,6 +2046,9 @@ impl Menu {
     }
 
     pub fn reset(&mut self) {
+        if studio::on() {
+            return self.rooms.reset();
+        }
         self.search.clear();
         self.typing = false;
         self.pressed = None;
@@ -2057,17 +2077,11 @@ impl Menu {
     /// Open a page by its name, for the tests that draw the reference's scenes.
     #[cfg(test)]
     pub fn open(&mut self, name: &str) {
-        if let Some(at) = PAGES.into_iter().find(|p| format!("{p:?}").eq_ignore_ascii_case(name)) {
+        if studio::on() {
+            assert!(self.show(name, &Status::default()), "{name}");
+        } else if let Some(at) = PAGES.into_iter().find(|p| format!("{p:?}").eq_ignore_ascii_case(name)) {
             self.stack.push((at, 0.0));
         }
-    }
-
-    /// (9 Dec, item 38) How much of its pressed tone a key of the menu shows now (`Presses::tone`).
-    fn tone(&self, key: PressKey, held: bool) -> f32 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (key, "tone").hash(&mut h);
-        self.presses.tone(h.finish(), held)
     }
 
     /// How far a key of the menu stands down now, held or not (on the spring `press`).
@@ -2082,6 +2096,9 @@ impl Menu {
     /// keyboard may stand open and still: the search that found nothing is usually still being
     /// typed).
     pub fn film_only(&self) -> bool {
+        if studio::on() {
+            return false;
+        }
         self.film_alone && self.offer.borrow().changed() && !self.animating()
     }
 
@@ -2102,6 +2119,9 @@ impl Menu {
     }
 
     pub fn animating(&self) -> bool {
+        if studio::on() {
+            return self.rooms.moving();
+        }
         self.presses.moving()
             || self.moving.borrow().values().any(Motion::moving)
             || self.keys.moving()
@@ -2109,43 +2129,14 @@ impl Menu {
             || self.dialog.as_ref().is_some_and(|(d, _)| d.moving())
             || self.closing.is_some()
             || self.notice.as_ref().is_some_and(Notice::moving)
-            || (not_built(self.page()).is_some() && !fp::look().settings.is("reduce", "on"))
-    }
-
-    /// (9 Dec, Studio) Milliseconds since the page of what is not built yet in view was opened.
-    fn unbuilt_ms(&self) -> f64 {
-        let page = self.page();
-        let at = match self.unbuilt.get() {
-            Some((p, at)) if p == page => at,
-            _ => {
-                let now = Instant::now();
-                self.unbuilt.set(Some((page, now)));
-                now
-            }
-        };
-        at.elapsed().as_secs_f64() * 1000.0
-    }
-
-    /// (9 Dec, Studio, settings.js `notBuilt` over `.st-ask`) Under the page's name and its back
-    /// key: the picture (96, drawing itself) in the middle between the page's top and the line,
-    /// the line in the tile's grey, and Build with Violet (the agent's ring) 8 in, 24 over the
-    /// foot, as the page of an application not built yet has them.
-    fn draw_not_built(&self, cv: &mut Canvas, f: &Typography, picture: &str) {
-        let ms = self.unbuilt_ms();
-        let frame = fp::film_frame_with(picture, ms, false, 0.0);
-        let (tops, line_top, _) = ask::ask_layout(1);
-        let middle = ((studio::PAGE_TOP + line_top) / 2.0).round();
-        let ink = violet::faceplate::studio::INK;
-        fp::picture(cv, picture, frame, 132.0, middle - 48.0, 96.0, (fp::Hold::Grid, fp::Hold::Grid), ink, None);
-        let st = violet::faceplate::studio::text_style();
-        f.label_mid(cv, st, "Say what it should do; Violet builds it.", 8.0, 352.0, line_top, violet::faceplate::studio::TILE_INK);
-        let t = if fp::look().settings.is("reduce", "on") { 0.0 } else { ms / 1000.0 };
-        ask::ring_key(cv, f, tops[0], self.pressed == Some((0, 0)), t);
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
     /// True when the screen needs drawing; `wait` says how long it may sleep at most.
-    pub fn tick(&mut self) -> bool {
+    pub fn tick(&mut self, st: &Status) -> bool {
+        if studio::on() {
+            return self.rooms.tick(st);
+        }
         // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
         let now = violet::frame::time();
         // a finger that has stayed still in the list: what it came down on shows its press now
@@ -2205,6 +2196,9 @@ impl Menu {
     }
 
     pub fn wait(&self) -> Option<std::time::Duration> {
+        if studio::on() {
+            return self.rooms.wait();
+        }
         let keys = self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(Instant::now()));
         let blink = self.blinking.get().then(blink_due);
         let notice = self.notice.as_ref().and_then(|n| n.due(Instant::now()));
@@ -2218,6 +2212,9 @@ impl Menu {
 
     /// True once after a page was opened, false once after one was left.
     pub fn take_slide(&mut self) -> Option<bool> {
+        if studio::on() {
+            return self.rooms.take_slide();
+        }
         self.slide.take()
     }
 
@@ -2232,42 +2229,17 @@ impl Menu {
     /// Where the window of rows begins and ends.
     fn window(&self, st: &Status) -> (f32, f32) {
         let (top, foot) = self.bare_window();
-        if self.has_foot(st) {
-            return (top, self.add_key().0 - if studio::on() { studio::FADE_GAP } else { layout::SEAM });
+        if self.adding(st) {
+            return (top, self.add_key().0 - layout::SEAM);
         }
         (top, foot)
-    }
-
-    /// Where what scrolls can be seen and touched from: the window's top, or in Studio on the
-    /// first page the band's foot (os/studio.js `head`: the name and the search field are the
-    /// top of the page and scroll with it, "so the page reads top to bottom as one thing").
-    fn reach(&self, st: &Status) -> f32 {
-        // (9 Dec, night, the owner: "content should scroll past the edge of the phone ... as in the Store
-        // and Missions") in Studio every page's rows run on up under the band; a page's name scrolls
-        // with them and its back key floats over them
-        if studio::on() {
-            // (from the screen's top: the slight edge, head_edge, fades what passes under the band, as
-            // the Store's and Missions' do)
-            0.0
-        } else {
-            self.window(st).0
-        }
     }
 
     fn bare_window(&self) -> (f32, f32) {
         let root = self.page() == Page::Root;
         // the head (Round 23): the title, 8, the search field, 16; on a page the title, 16
-        // (Studio: the name, the field, 24; on a page the name, 32)
-        let top = if !studio::on() {
-            parts::head_foot(!root, if root { size::CONTROL_MD } else { 0.0 })
-        } else if root {
-            studio::ROOT_TOP
-        } else {
-            studio::PAGE_TOP
-        };
-        // (Studio: a page's window ends 16 above the bottom edge, what scrolls fading out over
-        // its last 40)
-        let rest = if studio::on() { H - studio::PAGE_FOOT } else { H - fp::tokens::device::HANDSET.safe_bottom };
+        let top = parts::head_foot(!root, if root { size::CONTROL_MD } else { 0.0 });
+        let rest = H - fp::tokens::device::HANDSET.safe_bottom;
         let foot = rest + (violet::keyboard::TOP as f32 / fp::SCALE - rest) * self.kb_up();
         (top, foot)
     }
@@ -2296,31 +2268,7 @@ impl Menu {
     fn height(&self, part: &Part) -> f32 {
         let f = &self.fonts;
         let labelled = |inner: f32| parts::caption_style().line + LABEL_GAP + inner;
-        if studio::on() {
-            match part {
-                Part::Rows { label, rows, .. } => {
-                    let rows: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
-                    return studio::list_height(f, label.is_some(), &rows);
-                }
-                // (9 Dec) a choice's or a bar's name stands as a list's name, its note 28 in
-                Part::Seg { caption, .. } => return studio::label_height() + studio::SEG_H + caption.map_or(0.0, |c| LABEL_GAP + studio::note_height(f, c)),
-                Part::Choice { caption, .. } => return studio::label_height() + studio::SEG_H + LABEL_GAP + studio::note_height(f, caption),
-                Part::Spacing { .. } => return studio::label_height() + SLIDER_H,
-                Part::Code { .. } => return studio::label_height() + studio::ROW,
-                Part::Empty(_) => return studio::LINE,
-                Part::Note(text) => return studio::note_height(f, text),
-                Part::Readout { .. } => return studio::FIGURE_H,
-                Part::Slider { .. } => return SLIDER_H,
-                Part::Themes { .. } => return studio::label_height() + THEMES.len() as f32 * (studio::ROW + studio::seam()) - studio::seam(),
-                Part::Key { .. } => return studio::KEY_H,
-                Part::Offer => return studio::OFFER_H,
-                Part::Figure { .. } => return studio::FIGURE_H,
-                Part::Quiet { .. } => return studio::label_height() + studio::LINE,
-                _ => {}
-            }
-        }
         match part {
-            Part::Spacing { .. } => labelled(studio::BAR_H),
             Part::Rows { label, rows, .. } => {
                 let rows: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
                 label.map_or(0.0, |_| fp::t().caption.line + LABEL_GAP) + parts::list_height(f, &rows, FULL)
@@ -2404,6 +2352,9 @@ impl Menu {
     }
 
     pub fn draw(&self, cv: &mut Canvas, st: &Status, old: &Fonts) {
+        if studio::on() {
+            return self.rooms.draw(cv, st, old);
+        }
         let f = &self.fonts;
         let look = fp::look();
         let s = &look.settings;
@@ -2414,19 +2365,12 @@ impl Menu {
         }
         parts::ground(cv);
         let root = self.page() == Page::Root;
-        let studio = studio::on();
-        if studio {
-            // (8 Dec) Studio: the name small and centred, the grey back key, the search field
-            // with its magnifier
-            // (the back key is drawn over the rows, after them; the name scrolls with them)
-        } else {
-            if !root {
-                parts::back_moving(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed));
-            }
-            parts::title(cv, f, &heading(self.page(), st), !root);
-            if root {
-                parts::search(cv, f, layout::MARGIN, parts::head_follows(false), FULL, "Search settings", &self.search, self.typing);
-            }
+        if !root {
+            parts::back_moving(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed));
+        }
+        parts::title(cv, f, &heading(self.page(), st), !root);
+        if root {
+            parts::search(cv, f, layout::MARGIN, parts::head_follows(false), FULL, "Search settings", &self.search, self.typing);
         }
         let mut blinking = false;
         let (top, bottom) = self.window(st);
@@ -2434,24 +2378,14 @@ impl Menu {
         let list = self.parts(st);
         let (tops, _) = self.place(&list);
         let clip = cv.clip();
-        let reach = self.reach(st);
-        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) in Studio what scrolls runs on under
-        // the key at the foot to the screen's bottom edge (never under the keyboard)
-        let low = if studio && self.kb_up() <= 0.0 { H } else { bottom };
-        cv.set_clip(clip.intersect(fp::bounds(x, reach, FULL, low - reach)));
+        cv.set_clip(clip.intersect(fp::bounds(x, top, FULL, bottom - top)));
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their boxes)
         let off = fp::snap(self.scroll());
         cv.shifted(-fp::px(off), |cv| {
-        if studio && root {
-            studio::root_head(cv, f, &self.search, self.typing, -off);
-        }
-        if studio && !root {
-            studio::name(cv, f, &heading(self.page(), st), false);
-        }
         for (n, (part, at)) in list.iter().zip(&tops).enumerate() {
             let y = top + at - off;
-            if y > low || y + self.height(part) < reach {
+            if y > bottom || y + self.height(part) < top {
                 if matches!(part, Part::Offer) {
                     // (out of sight its film's frame counts as drawn: it asks for no frames)
                     let mut clock = self.offer.borrow_mut();
@@ -2461,16 +2395,6 @@ impl Menu {
                 continue;
             }
             match part {
-                Part::Rows { label, rows, lamps } if studio => {
-                    let rows: Vec<Row> = rows.iter().enumerate().map(|(i, (r, act))| self.drawn_row(n, i, r, act)).collect();
-                    // (9 Dec, item 38) a row takes its pressed grey at once and fades back once let go
-                    let page = self.page();
-                    let tops = studio::list_toned(cv, f, y, *label, &rows, |i| self.tone(PressKey::Row(page, n, i), self.pressed == Some((n, i))));
-                    for (i, lamp) in lamps.iter().enumerate() {
-                        row_lamp(cv, x, FULL, tops[i], studio::row_height(f, &rows[i]), *lamp);
-                        blinking |= *lamp == Lamp::Busy;
-                    }
-                }
                 Part::Rows { label, rows, lamps } => {
                     let mut y = y;
                     if let Some(label) = label {
@@ -2483,19 +2407,6 @@ impl Menu {
                     for (i, lamp) in lamps.iter().enumerate() {
                         row_lamp(cv, x, FULL, row_tops[i], row_tops[i + 1] - row_tops[i], *lamp);
                         blinking |= *lamp == Lamp::Busy;
-                    }
-                }
-                // (9 Dec) in Studio the pairing code is a row (64, corner 23) under its name, 26 in
-                Part::Code { label, code } if studio => {
-                    let y = studio::part_name(cv, f, label, y);
-                    violet::faceplate::studio::tile(cv, studio::X, y, studio::W, studio::ROW, fp::b().key);
-                    let style = fp::t().title;
-                    let mut gx = studio::X + 26.0;
-                    let groups: Vec<String> = code.as_bytes().chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect();
-                    let groups = if groups.len() == 3 { groups } else { vec!["\u{2014}".to_string()] };
-                    for group in groups {
-                        f.label(cv, style, &group, gx, y + (studio::ROW - style.line) / 2.0, fp::b().ink_1);
-                        gx += f.width(style, &group) + space::S16;
                     }
                 }
                 Part::Code { label, code } => {
@@ -2511,9 +2422,6 @@ impl Menu {
                         gx += f.width(style, &group) + space::S16;
                     }
                 }
-                // (9 Dec) in Studio a page's readout is its one figure, centred (faceplate st-cellfig):
-                // Battery, Power, Date and time; no bar, no tag with a lamp
-                Part::Readout { value, unit, caption, .. } if studio => studio::figure(cv, f, y, value, unit, caption),
                 Part::Readout { big, value, muted, unit, caption, bar, tag } => {
                     let g = fp::g();
                     let style = if *big == Big::Xl { fp::t().readout_xl } else { fp::t().readout_lg };
@@ -2550,15 +2458,10 @@ impl Menu {
                         f.label(cv, micro, word, vx + space::S8 + size::LAMP_SM + space::S4, yy + (TAG - micro.line) / 2.0, fp::b().ink_1);
                     }
                 }
-                // (9 Dec) in Studio a page with nothing to list says so in one soft line, 28 in
-                Part::Empty(text) if studio => {
-                    studio::note(cv, f, text, y);
-                }
                 Part::Empty(text) => {
                     f.label(cv, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1);
                 }
                 Part::History => super::battery::draw(cv, f, y, &st.history),
-                Part::Figure { value, unit, say } if studio => studio::figure(cv, f, y, value, unit, say),
                 Part::Figure { value, unit, say } => {
                     // (Faceplate: the readout's figure, its unit and its caption under it)
                     let g = fp::g();
@@ -2572,7 +2475,6 @@ impl Menu {
                     }
                     f.label(cv, parts::caption_style(), say, vx, y + style.line + space::S4, g.ink_2);
                 }
-                Part::Quiet { label, line } if studio => studio::quiet(cv, f, y, label, line),
                 Part::Quiet { label, line } => {
                     let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
                     parts::note(cv, f, line, x, y, FULL);
@@ -2581,36 +2483,10 @@ impl Menu {
                     let held = self.pressed == Some((n, 0));
                     parts::large_key_moving(cv, f, (x, y, FULL, fp::look().key), word, glyph, *tone, held, self.travel(PressKey::Part(self.page(), n), held));
                 }
-                Part::Seg { key, label, options, caption } if studio => {
-                    let chosen = options.iter().position(|o| *o == s.get(key)).unwrap_or(0);
-                    let mut y = studio::part_name(cv, f, label, y);
-                    studio::seg(cv, f, x, y, FULL, options, self.seg_at(key, chosen), chosen);
-                    y += studio::SEG_H + LABEL_GAP;
-                    if let Some(caption) = caption {
-                        studio::note(cv, f, caption, y);
-                    }
-                }
-                Part::Choice { id, label, options, chosen, caption } if studio => {
-                    let mut y = studio::part_name(cv, f, label, y);
-                    studio::seg(cv, f, x, y, FULL, options, self.seg_at(id, *chosen), *chosen);
-                    y += studio::SEG_H + LABEL_GAP;
-                    studio::note(cv, f, caption, y);
-                }
-                Part::Spacing { key, label, max } => {
-                    let y = if studio { studio::part_name(cv, f, label, y) } else { y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP };
-                    let value = s.get(key);
-                    let (shown, shift) = self.bar_at(key, value.parse::<f32>().unwrap_or(0.0) / max);
-                    if studio {
-                        // (9 Dec) Studio's slider: held, it greys and grows; past an end, it stretches
-                        violet::faceplate::studio::slider(cv, f, x, y, FULL, shown, &format!("{value}pt"), None, self.held_at(key), shift);
-                    } else {
-                        studio::bar(cv, f, x + shift, y, FULL, shown, value, "pt", None);
-                    }
-                }
                 Part::Seg { key, label, options, caption } => {
                     let chosen = options.iter().position(|o| *o == s.get(key)).unwrap_or(0);
                     let mut y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
-                    parts::segmented(cv, f, x, y, FULL, options, self.seg_at(key, chosen), chosen, false);
+                    parts::segmented(cv, f, x, y, FULL, &written(key, options), self.seg_at(key, chosen), chosen, false);
                     y += size::CONTROL_MD + LABEL_GAP;
                     if let Some(caption) = caption {
                         parts::note(cv, f, caption, x, y, FULL);
@@ -2674,26 +2550,6 @@ impl Menu {
                         f.label(cv, parts::caption_style(), &f.fit(parts::caption_style(), &p.name, w - (tx - cx)), tx, ty, ink);
                     }
                 }
-                Part::Themes { label } if studio => {
-                    let y = studio::part_name(cv, f, label, y);
-                    let rows: Vec<Row> = THEMES.iter().map(|t| Row::new(capital(t.name)).trail(Trail::Check(false))).collect();
-                    let page = self.page();
-                    let tops = studio::list_toned(cv, f, y, None, &rows, |i| self.tone(PressKey::Row(page, n, i), self.pressed == Some((n, i))));
-                    for (i, theme) in THEMES.iter().enumerate() {
-                        let roles = if look.dark { &theme.dark } else { &theme.light };
-                        let row = studio::row_height(f, &rows[i]);
-                        let right = studio::X + studio::W - 26.0;
-                        if i == s.theme {
-                            fp::icon(cv, "check", right - 20.0, tops[i] + (row - 20.0) / 2.0, 20.0, look.boxes.ink_1);
-                        }
-                        // (settings.js `themes` in Studio: five discs of 12, 2 apart, 12 before the check)
-                        let swatches = [roles.chassis, roles.strong, roles.accent, roles.active, roles.fault];
-                        let left = right - 20.0 - 12.0 - (swatches.len() as f32 * 14.0 - 2.0);
-                        for (k, tone) in swatches.into_iter().enumerate() {
-                            cv.circle((left + k as f32 * 14.0 + 6.0) * fp::SCALE, (tops[i] + row / 2.0) * fp::SCALE, 6.0 * fp::SCALE, tone);
-                        }
-                    }
-                }
                 Part::Themes { label } => {
                     let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
                     let rows: Vec<Row> = THEMES.iter().map(|t| Row::new(capital(t.name)).trail(Trail::Check(false))).collect();
@@ -2716,23 +2572,10 @@ impl Menu {
                     let share = slider_share(key, st);
                     let value = ((share * 100.0).round() as u32).to_string();
                     let (shown, shift) = self.bar_at(key, share);
-                    if studio {
-                        // (9 Dec) Studio's slider (fp::studio::slider): the picture in the fill's disc
-                        violet::faceplate::studio::slider(cv, f, x, y, FULL, shown, &format!("{value}%"), Some(parts::following(glyph, shown)), self.held_at(key), shift);
-                    } else {
-                        parts::slider(cv, f, x + shift, y, FULL, shown, &value, "%", glyph);
-                    }
-                }
-                Part::Note(text) if studio => {
-                    studio::note(cv, f, text, y);
+                    parts::slider(cv, f, x + shift, y, FULL, shown, &value, "%", glyph);
                 }
                 Part::Note(text) => {
                     parts::note(cv, f, text, x, y, FULL);
-                }
-                Part::Offer if studio => {
-                    // (Studio: a tile with the agent's ring, still; no film asks for frames)
-                    self.offer.borrow_mut().track(None);
-                    studio::offer(cv, f, y, self.search.trim(), self.pressed == Some((n, 0)));
                 }
                 Part::Offer => {
                     let mut clock = self.offer.borrow_mut();
@@ -2742,39 +2585,19 @@ impl Menu {
             }
         }
         });
-        if studio || !list.iter().any(|p| matches!(p, Part::Offer)) {
+        if !list.iter().any(|p| matches!(p, Part::Offer)) {
             self.offer.borrow_mut().track(None);
         }
         cv.set_clip(clip);
         self.blinking.set(blinking);
         self.blink_drawn.set(blink_lit());
-        if studio {
-            // (9 Dec, evening) the ground comes in under the band or the name once the page is
-            // scrolled, and over the last of what runs under the key at the foot; the key is always
-            // there on the first page: the agent writes the setting you ask for
-            let foot = self.has_foot(st).then(|| self.add_key().0);
-            studio::edges(cv, reach, foot, off, self.range(st).1);
-            if !root {
-                let over = fp::studio::edges(off, self.range(st).1).0;
-                studio::back_over(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed), over);
-            }
-            if self.has_foot(st) {
-                let (ky, _) = self.add_key();
-                let word = if self.adding(st) { format!("Add \u{201c}{}\u{201d}", self.search.trim()) } else { "Add a setting".into() };
-                studio::foot_key(cv, f, ky, &word, self.tone(PressKey::Add, self.adding_pressed), 0.0);
-            }
-        } else {
-            // round 27: what scrolls is cut by the window's round corners and nothing else (no
-            // blurred edge inside an application)
-            parts::round_window(cv, x, top, FULL, bottom - top);
-        }
-        if !studio && self.adding(st) {
+        // round 27: what scrolls is cut by the window's round corners and nothing else (no
+        // blurred edge inside an application)
+        parts::round_window(cv, x, top, FULL, bottom - top);
+        if self.adding(st) {
             // the key at the foot says it too, over the keyboard while it is up
             let (ky, kh) = self.add_key();
             parts::large_key_moving(cv, f, (layout::MARGIN, ky, FULL, kh), "Add a setting", "plus", Tone::Accent, self.adding_pressed, self.travel(PressKey::Add, self.adding_pressed));
-        }
-        if let Some((_, picture)) = not_built(self.page()) {
-            self.draw_not_built(cv, f, picture);
         }
         if self.typing || self.keys.moving() {
             self.keys.draw(cv, old)
@@ -2790,6 +2613,9 @@ impl Menu {
     }
 
     pub fn key(&mut self, key: Key) {
+        if studio::on() {
+            return self.rooms.key(key);
+        }
         if self.keys.emoji_search_input(key) { return; }
         if key == Key::Go {
             self.stop_typing()
@@ -2803,13 +2629,8 @@ impl Menu {
 
     /// What is under a point of the window: the part, a row or field of it, and what it does.
     fn hit(&self, st: &Status, x: f32, y: f32) -> Option<(usize, usize, Act)> {
-        if let Some((name, _)) = not_built(self.page()) {
-            // (Studio) the page of what is not built yet: Build with Violet, 8 in across
-            let key = ask::ask_layout(1).0[0];
-            return ((8.0..352.0).contains(&x) && (key..key + ask::KEY_H).contains(&y)).then_some((0, 0, Act::BuildPart(name)));
-        }
         let (top, bottom) = self.window(st);
-        if y < self.reach(st) || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
+        if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
             return None;
         }
         let s = &fp::look().settings;
@@ -2823,23 +2644,8 @@ impl Menu {
             }
             let inner = cy - at;
             let under_label = inner - parts::caption_style().line - LABEL_GAP;
-            let studio = studio::on();
-            // Studio lays its segment below a padded label, not a single caption line.
-            let (seg_y, seg_h) = if studio { (inner - studio::label_height(), studio::SEG_H) } else { (under_label, size::CONTROL_MD) };
-            let segment = |count| if studio { studio::seg_at(x, layout::MARGIN, FULL, count) } else { parts::segment_at(x, layout::MARGIN, FULL, count) };
+            let seg_h = size::CONTROL_MD;
             return match part {
-                Part::Rows { label, rows, .. } if studio => {
-                    let plain: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
-                    let tops = studio::row_tops(f, 0.0, label.is_some(), &plain);
-                    // (a touch in the seam under a row is that row's)
-                    let i = tops[..rows.len()].iter().rposition(|t| inner >= *t)?;
-                    let (_, act) = &rows[i];
-                    (*act != Act::None).then(|| (n, i, act.clone()))
-                }
-                Part::Themes { .. } if studio => {
-                    let i = (under_label / (fp::look().row + studio::seam())).max(0.0) as usize;
-                    (under_label >= 0.0 && i < THEMES.len()).then(|| (n, i, Act::Set("theme", THEMES[i].name.into())))
-                }
                 Part::Rows { label, rows, .. } => {
                     let mut edge = label.map_or(0.0, |_| fp::t().caption.line + LABEL_GAP);
                     for (i, (row, act)) in rows.iter().enumerate() {
@@ -2851,12 +2657,12 @@ impl Menu {
                     }
                     None
                 }
-                Part::Seg { key, options, .. } => (0.0..seg_h).contains(&seg_y).then(|| {
-                    let i = segment(options.len());
+                Part::Seg { key, options, .. } => (0.0..seg_h).contains(&under_label).then(|| {
+                    let i = parts::segment_at(x, layout::MARGIN, FULL, options.len());
                     (n, i, Act::Set(key, options[i].to_string()))
                 }),
-                Part::Choice { id, options, .. } => (0.0..seg_h).contains(&seg_y).then(|| {
-                    let i = if studio { segment(options.len()) } else { choice_segment_at(f, x, layout::MARGIN, FULL, options) };
+                Part::Choice { id, options, .. } => (0.0..seg_h).contains(&under_label).then(|| {
+                    let i = choice_segment_at(f, x, layout::MARGIN, FULL, options);
                     (n, i, Act::Choose(id, i))
                 }),
                 Part::Ramp { key, .. } => {
@@ -2878,7 +2684,7 @@ impl Menu {
                 }
                 Part::Offer => Some((n, 0, Act::Ask)),
                 Part::Key { act, .. } => Some((n, 0, act.clone())),
-                Part::Slider { .. } | Part::Spacing { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History | Part::Quiet { .. } => None,
+                Part::Slider { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History | Part::Quiet { .. } => None,
             };
         }
         None
@@ -2889,16 +2695,17 @@ impl Menu {
         let list = self.parts(st);
         let (tops, _) = self.place(&list);
         let cy = y - top + self.scroll();
-        let label = parts::caption_style().line + LABEL_GAP;
         list.iter().zip(&tops).find_map(|(part, at)| match part {
-            Part::Slider { key, .. } if cy >= *at && cy < at + if studio::on() { SLIDER_H } else { size::CONTROL_LG } => Some(*key),
-            Part::Spacing { key, .. } if cy >= at + label && cy < at + label + if studio::on() { SLIDER_H } else { studio::BAR_H } => Some(*key),
+            Part::Slider { key, .. } if cy >= *at && cy < at + size::CONTROL_LG => Some(*key),
             _ => None,
         })
     }
 
     /// Leave the page in view. False on the first page: there is nothing to go back to.
     pub fn back(&mut self) -> bool {
+        if studio::on() {
+            return self.rooms.back();
+        }
         if self.stack.len() > 1 {
             self.stack.pop();
             self.list.set(self.scroll());
@@ -2912,6 +2719,10 @@ impl Menu {
     }
 
     pub fn touch(&mut self, st: &Status, kind: u16, x: i32, y: i32) -> Option<Action> {
+        if studio::on() {
+            self.rooms.stamp = self.stamp;
+            return self.rooms.touch(st, kind, x, y);
+        }
         use violet::device::*;
         // a touch that begins on the keyboard is the keyboard's until it lifts
         if self.typing && (self.on_keys || (kind == TOUCH_DOWN && y >= violet::keyboard::TOP)) {
@@ -2948,27 +2759,25 @@ impl Menu {
             self.back_pressed = match kind {
                 TOUCH_DOWN => {
                     // the back key is square: felt as it goes down
-                    let on = back_hit(x, y);
+                    let on = parts::back_hit(x, y);
                     if on {
                         fp::feel::haptic("press");
                     }
                     on
                 }
-                TOUCH_MOVE => self.back_pressed && back_hit(x, y),
+                TOUCH_MOVE => self.back_pressed && parts::back_hit(x, y),
                 _ => false,
             };
         }
-        let (_, bottom) = self.window(st);
-        // (in Studio the first page's name and search field scroll with its rows)
-        let reach = self.reach(st);
-        if kind == TOUCH_DOWN && self.has_foot(st) {
+        let (reach, _) = self.window(st);
+        if kind == TOUCH_DOWN && self.adding(st) {
             // the key at the foot, "Add a setting": a key, never the list's
             let (ky, kh) = self.add_key();
             if (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= ky && y < ky + kh {
                 self.adding_pressed = true;
                 // "Add a setting" is an accent key: felt as it goes down
                 fp::feel::haptic("press");
-                self.down = Some(Down { x, y, dragged: false, slider: None, ox: None, caught: false, foot: true });
+                self.down = Some(Down { x, y, dragged: false, slider: None, ox: None, caught: false, foot: true, on: None, across: false });
                 return None;
             }
         }
@@ -2983,7 +2792,7 @@ impl Menu {
             }
             // (on a bar too: a vertical move that starts there is the list's)
             let caught = y >= reach && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
-            self.down = Some(Down { x, y, dragged: false, slider: slider.filter(|_| !caught), ox: None, caught, foot: false });
+            self.down = Some(Down { x, y, dragged: false, slider: slider.filter(|_| !caught), ox: None, caught, foot: false, on: None, across: false });
             if caught {
                 self.held.cancel();
                 self.show_held();
@@ -3003,6 +2812,7 @@ impl Menu {
             // (9 Dec, the iOS audit) everything here is in the list, and the finger may be the
             // start of a scroll: its press waits until it stays still or lifts (fp::scroll::Held)
             self.held.down(touch, true, Instant::now());
+            self.down.iter_mut().for_each(|d| d.on = touch);
             self.show_held();
             // a bar changes nothing as the finger comes down: a drag moves it from where it
             // is, a tap sets it there (slider.js)
@@ -3024,12 +2834,8 @@ impl Menu {
                 let inside = (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= ky && y < ky + kh;
                 if std::mem::take(&mut self.adding_pressed) && inside {
                     self.stop_typing();
-                    if self.search.trim().is_empty() {
-                        // (settings.js: nothing asked yet, the agent opens to be told)
-                        let _ = fp::request_open("agent");
-                    } else {
-                        let _ = fp::ask_agent(&format!("Add a setting: {}", self.search.trim()));
-                    }
+                    // (with nothing asked yet, the agent asks)
+                    let _ = fp::ask_agent(&format!("Add a setting: {}", self.search.trim()));
                 }
             }
             return None;
@@ -3062,9 +2868,7 @@ impl Menu {
                     // the finger's travel over the bar's width; past an end it gives a little
                     let raw = start + (dx - ox) / FULL;
                     let over = if raw < 0.0 { raw } else if raw > 1.0 { raw - 1.0 } else { 0.0 };
-                    // (9 Dec) Studio's slider stretches toward the pull (fp::studio::slider_stretch);
-                    // the system's own bar gives a little at its ends, no more
-                    self.shift(key).set(if studio::on() { violet::faceplate::studio::slider_stretch(over * FULL) } else { rubberband(over * FULL, FULL) / 10.0 });
+                    self.shift(key).set(rubberband(over * FULL, FULL) / 10.0);
                     self.set_share(key, raw.clamp(0.0, 1.0))
                 }
                 (TOUCH_UP, Some(_)) => {
@@ -3093,7 +2897,18 @@ impl Menu {
                 self.knob = None;
             }
             let (dragged, began) = (down.dragged, down.y);
-            let _ = bottom;
+            // (clearly across it is a swipe, also on the first page, which lies on no other: what it was on
+            // is let go of, and pressed again if it comes back)
+            let across = !dragged && !down.caught && fp::back::across(x - down.x, y - down.y);
+            if across != std::mem::replace(&mut down.across, across) {
+                let on = down.on;
+                if across {
+                    self.held.cancel();
+                } else if !dragged {
+                    self.held.down(on, true, Instant::now());
+                }
+                self.show_held();
+            }
             if dragged && began >= reach {
                 self.list.moved(y, fp::scroll::stamp(self.stamp, Instant::now()));
                 let at = self.list.offset();
@@ -3110,8 +2925,12 @@ impl Menu {
         if down.dragged && down.y >= reach {
             self.held.cancel();
             self.show_held();
-            // let go: the list goes on, or springs back from past an end
+            // let go: the list goes on, or springs back from past an end, or is where the finger left it
             self.list.up(fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
+            let at = self.list.offset();
+            if let Some(page) = self.stack.last_mut() {
+                page.1 = at;
+            }
             return None;
         }
         if down.caught || down.dragged || (x - down.x).abs() > fp::tokens::gesture::SLOP {
@@ -3137,20 +2956,20 @@ impl Menu {
     /// field, or what the list has there.
     fn activate(&mut self, st: &Status, x: f32, y: f32) -> Option<Action> {
         let top = self.window(st).0;
-        if self.page() != Page::Root && back_hit(x, y) {
+        if self.page() != Page::Root && parts::back_hit(x, y) {
             self.back();
             return None;
         }
-        let on_search = if studio::on() { studio::search_hit(y + self.scroll()) } else { y >= top - layout::STACK_MD - size::CONTROL_MD && y < top - layout::STACK_MD };
+        let on_search = y >= top - layout::STACK_MD - size::CONTROL_MD && y < top - layout::STACK_MD;
         if self.page() == Page::Root && on_search {
-            let clear = if studio::on() { studio::clear_hit(x) } else { parts::search_clear_hit(x, layout::MARGIN, FULL) };
+            let clear = parts::search_clear_hit(x, layout::MARGIN, FULL);
             if !self.search.is_empty() && clear {
                 self.search.clear();
             }
             if !self.typing {
                 // the keyboard rises from the bottom edge
                 if !self.keys.moving() {
-                    self.keys = Keyboard::with_action("search");
+                    self.keys = Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY);
                 }
                 self.keys.show();
             }
@@ -3254,20 +3073,11 @@ impl Menu {
                 None
             }
             Act::AskPowerOff => {
-                // handset.js `poweroff`: the same sheet the held power key brings (Home's; to
-                // power off is to slide). A system that cannot bring it yet answers otherwise,
-                // and the row asks as every irreversible step does.
-                if !power_sheet() {
-                    self.dialog = Some((Dialog::new("Power off?", "", "Power off", Tone::Fault), Action::PowerOff));
-                }
+                self.dialog = Some((Dialog::new("Power off?", "", "Power off", Tone::Fault), Action::PowerOff));
                 None
             }
             Act::Build => {
                 let _ = fp::ask_agent("Build an application");
-                None
-            }
-            Act::BuildPart(name) => {
-                let _ = fp::ask_agent(&format!("Build {name} for this phone"));
                 None
             }
             Act::OpenApp(i) => {
@@ -3287,22 +3097,12 @@ impl Menu {
             Act::Choose(..) => None,
             Act::Release(name) => Some(Action::Release(name)),
             Act::Lock => Some(Action::Lock),
-            Act::Flight => {
-                self.tell("Flight mode", "Not on this phone yet");
-                None
-            }
             Act::Roaming => {
                 self.tell("Roaming", "The phone cannot keep the data at home yet");
                 None
             }
             Act::Retest => Some(Action::NetTest),
             Act::Grant(name, cap, allow) => Some(Action::Consent(name, cap, allow)),
-            Act::Respace => {
-                for (key, value) in [("seam", "4"), ("homeGap", "4"), ("homePad", "12")] {
-                    look::set(key, value);
-                }
-                None
-            }
             Act::TryAgent => {
                 if violet::sys("get agent.ui").starts_with("1|") {
                     let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
@@ -3312,6 +3112,9 @@ impl Menu {
                     Some(Action::OpenAgent)
                 }
             }
+            // (Studio's alone: rooms.rs)
+            Act::Night(_) | Act::NightWhen(_) | Act::BuildPart(_) | Act::AskRestart | Act::AskForgetWords | Act::Board(_) | Act::Tongue(..) | Act::AgentAt(_) | Act::Model(_) | Act::AllDay(_) | Act::Goto(..) | Act::GotoIn(..) | Act::About(..) | Act::Pin(_)
+            | Act::AskCity | Act::Install | Act::Online | Act::OnHome(..) | Act::Start(_) | Act::StartApp(_) => None,
         }
     }
 
@@ -3322,7 +3125,7 @@ impl Menu {
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
             Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
-            Act::Respace | Act::Retest => Some("tick"),
+            Act::Retest => Some("tick"),
             Act::Grant(..) => Some("commit"),
             Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
@@ -3344,9 +3147,6 @@ impl Menu {
     fn shift(&self, key: &'static str) -> std::cell::RefMut<'_, Motion> {
         let name = match key {
             "brightness" => "shift:brightness",
-            "seam" => "shift:seam",
-            "homeGap" => "shift:homeGap",
-            "homePad" => "shift:homePad",
             _ => "shift:volume",
         };
         std::cell::RefMut::map(self.moving.borrow_mut(), |m| m.entry(name).or_insert_with(|| Motion::at(0.0)))
@@ -3358,9 +3158,6 @@ impl Menu {
         let dragging = self.down.as_ref().is_some_and(|d| d.slider.is_some_and(|(k, _)| k == key) && d.ox.is_some());
         let (fill, shift) = match key {
             "brightness" => ("fill:brightness", "shift:brightness"),
-            "seam" => ("fill:seam", "shift:seam"),
-            "homeGap" => ("fill:homeGap", "shift:homeGap"),
-            "homePad" => ("fill:homePad", "shift:homePad"),
             _ => ("fill:volume", "shift:volume"),
         };
         let mut moving = self.moving.borrow_mut();
@@ -3378,34 +3175,8 @@ impl Menu {
         (shown, s.value)
     }
 
-    /// (9 Dec, Studio's slider) How far the bar `key` is held (0 to 1, on the press spring): from
-    /// the finger's coming down on it until it lifts, or the list takes the finger.
-    fn held_at(&self, key: &'static str) -> f32 {
-        let held = self.down.as_ref().is_some_and(|d| d.slider.is_some_and(|(k, _)| k == key));
-        let name = match key {
-            "brightness" => "held:brightness",
-            "seam" => "held:seam",
-            "homeGap" => "held:homeGap",
-            "homePad" => "held:homePad",
-            _ => "held:volume",
-        };
-        let mut moving = self.moving.borrow_mut();
-        let m = moving.entry(name).or_insert_with(|| Motion::at(0.0));
-        m.aim(if held { 1.0 } else { 0.0 });
-        m.advance(Instant::now(), &spring::PRESS, 0.01);
-        m.value
-    }
-
     /// The bar `key` set to `share` (0 to 1).
     fn set_share(&mut self, key: &'static str, share: f32) -> Option<Action> {
-        if let Some(max) = spacing_max(key) {
-            // a spacing takes the nearest value the system keeps (Home and every application
-            // read it at once), each new one felt as a step
-            let value = spacing_pick(key, share, max);
-            self.notches.moved(value.parse::<f32>().unwrap_or(0.0) / max);
-            look::set(key, value);
-            return None;
-        }
         // a step of the bar is felt, a firmer one at either end (slider.js)
         let steps = if key == "brightness" { 100.0 } else { 15.0 };
         self.notches.moved((share * steps).round() / steps);
@@ -3420,21 +3191,9 @@ impl Menu {
     }
 }
 
-/// The back key of a page: Studio's grey key of 44, or the square key.
-fn back_hit(x: f32, y: f32) -> bool {
-    if studio::on() {
-        studio::back_hit(x, y)
-    } else {
-        parts::back_hit(x, y)
-    }
-}
-
-/// Ask the system for the power sheet (runtime/open/power.rs, the sheet the held power key
-/// brings on Home). True when it said it is coming; on the Mac, and on a system that does not
-/// know the word yet, false.
 /// What the phone is, as the system says (Settings › About).
-fn device_name() -> String {
-    if cfg!(any(test, target_os = "macos")) {
+pub fn device_name() -> String {
+    if cfg!(any(test, not(target_env = "musl"))) {
         return "Violet phone".into();
     }
     let name = violet::sys("device");
@@ -3442,27 +3201,13 @@ fn device_name() -> String {
     if name.is_empty() || name.starts_with("error") { "Violet phone".into() } else { name.into() }
 }
 
-fn power_sheet() -> bool {
-    if cfg!(any(test, target_os = "macos")) {
-        return false;
-    }
-    violet::sys("power sheet") == "ok"
-}
-
-/// How far a spacing's bar runs (settings.js `spacing`: 0 to 16, 24 and 32 points).
-fn spacing_max(key: &str) -> Option<f32> {
-    match key {
-        "seam" => Some(16.0),
-        "homeGap" => Some(24.0),
-        "homePad" => Some(32.0),
-        _ => None,
-    }
+/// What its maker calls the phone ("Moto G Play"); on a system that does not say it, its other name.
+pub fn model_name() -> String {
+    let name = if cfg!(any(test, not(target_env = "musl"))) { String::new() } else { violet::sys("device model").trim().to_string() };
+    if name.is_empty() || name.starts_with("error") { device_name() } else { name }
 }
 
 fn slider_share(key: &str, st: &Status) -> f32 {
-    if let Some(max) = spacing_max(key) {
-        return fp::look().settings.spacing(key) / max;
-    }
     match key {
         "brightness" => st.brightness as f32 / 100.0,
         _ => st.volume.clamp(0, 15) as f32 / 15.0,
@@ -3627,31 +3372,29 @@ mod tests {
     }
 
     #[test]
-    fn text_size_is_searchable_and_tappable_in_each_design() {
+    fn text_size_is_searchable_and_tappable() {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
         let _held = look::hold_worn();
         let st = Status::default();
-        for (form, target) in [("faceplate", Page::Look), ("studio", Page::Type)] {
-            look::wear(look::settings_from(&[("form", form), ("reduce", "on")]));
-            let hits: Vec<_> = names(&st).into_iter().filter_map(|(name, page)| (name == "Text size").then_some(page)).collect();
-            assert_eq!(hits, [target]);
-            let mut menu = Menu::new();
-            menu.open(title(target));
-            let sizes = options("typeScale");
-            for value in ["90%", "100%", "125%", "90%"] {
-                let i = sizes.iter().position(|&v| v == value).unwrap();
-                let x = layout::MARGIN + FULL * (i as f32 + 0.5) / sizes.len() as f32;
-                let list = menu.parts(&st);
-                let n = list.iter().position(|part| matches!(part, Part::Seg { key: "typeScale", .. })).unwrap();
-                let top = menu.window(&st).0 + menu.place(&list).0[n];
-                let (label, height) = if studio::on() { (studio::label_height(), studio::SEG_H) } else { (parts::caption_style().line + LABEL_GAP, size::CONTROL_MD) };
-                let y = top + label + height - 2.0;
-                assert!(matches!(menu.hit(&st, x, top + label + 2.0), Some((_, _, Act::Set("typeScale", _)))));
-                touch_at(&mut menu, &st, TOUCH_DOWN, x, y);
-                touch_at(&mut menu, &st, TOUCH_UP, x, y);
-                assert_eq!(fp::look().settings.get("typeScale"), value);
-                assert_eq!(menu.seg_at("typeScale", i), i as f32);
-            }
+        look::wear(look::settings_from(&[("form", "faceplate"), ("reduce", "on")]));
+        let hits: Vec<_> = names(&st).into_iter().filter_map(|(name, page)| (name == "Text size").then_some(page)).collect();
+        assert_eq!(hits, [Page::Look]);
+        let mut menu = Menu::new();
+        menu.open(title(Page::Look));
+        let sizes = options("typeScale");
+        for value in ["90%", "100%", "125%", "90%"] {
+            let i = sizes.iter().position(|&v| v == value).unwrap();
+            let x = layout::MARGIN + FULL * (i as f32 + 0.5) / sizes.len() as f32;
+            let list = menu.parts(&st);
+            let n = list.iter().position(|part| matches!(part, Part::Seg { key: "typeScale", .. })).unwrap();
+            let top = menu.window(&st).0 + menu.place(&list).0[n];
+            let (label, height) = (parts::caption_style().line + LABEL_GAP, size::CONTROL_MD);
+            let y = top + label + height - 2.0;
+            assert!(matches!(menu.hit(&st, x, top + label + 2.0), Some((_, _, Act::Set("typeScale", _)))));
+            touch_at(&mut menu, &st, TOUCH_DOWN, x, y);
+            touch_at(&mut menu, &st, TOUCH_UP, x, y);
+            assert_eq!(fp::look().settings.get("typeScale"), value);
+            assert_eq!(menu.seg_at("typeScale", i), i as f32);
         }
         look::wear(Settings::default());
     }
@@ -3714,62 +3457,60 @@ mod tests {
         use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
         // (the look is held for the whole test, and given back as default before it is let go)
         let _held = look::hold_worn();
-        for studio in [false, true] {
-            look::wear(if studio { look::settings_from(&[("form", "studio")]) } else { Settings::default() });
-            let st = Status::default();
-            let fonts = Fonts::faceplate();
-            let opens = |_: usize, _: usize, act: &Act| matches!(act, Act::Open(_));
-            let (n, i, y) = row_middle(&Menu::new(), &st, opens);
-            let fill = |menu: &Menu, y: f32| {
-                let mut c = Canvas::new(violet::W, violet::H);
-                menu.draw(&mut c, &st, &fonts);
-                // (the row's tile beside its words, 4 in from the window's edge)
-                c.px[fp::px(y) as usize * violet::W + fp::px(layout::MARGIN + 4.0) as usize]
-            };
-            let rest = fill(&Menu::new(), y);
-            // a scroll: past the slop at 60 ms; the fill is never drawn, before or after 150 ms
-            let mut menu = Menu::new();
-            touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
-            assert_eq!(menu.pressed, None, "studio {studio}: nothing on the touch-down");
-            assert_eq!(fill(&menu, y), rest);
-            std::thread::sleep(Duration::from_millis(60));
-            touch_at(&mut menu, &st, TOUCH_MOVE, 100.0, y - 16.0);
-            std::thread::sleep(Duration::from_millis(120));
-            menu.tick();
-            assert_eq!(menu.pressed, None, "studio {studio}: a scroll presses nothing");
-            // (the list went up 6: the row is drawn there, at rest)
-            assert_eq!(fill(&menu, y - 6.0), rest, "studio {studio}: no grey under the finger");
-            touch_at(&mut menu, &st, TOUCH_UP, 100.0, y - 16.0);
-            assert_eq!(menu.page(), Page::Root);
-            // still: nothing for 150 ms, then the fill, and its page as it lifts
-            let mut menu = Menu::new();
-            touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!menu.tick() && menu.pressed.is_none(), "studio {studio}: not yet at 100 ms");
-            assert!(menu.wait().is_some_and(|w| w <= Duration::from_millis(50)), "the loop wakes for it");
-            std::thread::sleep(Duration::from_millis(60));
-            assert!(menu.tick(), "a frame for the press");
-            assert_eq!(menu.pressed, Some((n, i)));
-            assert_ne!(fill(&menu, y), rest, "studio {studio}: the pressed fill");
-            assert_eq!(menu.touch(&st, TOUCH_UP, fp::px(100.0), fp::px(y)), None);
-            assert_ne!(menu.page(), Page::Root, "studio {studio}: held, then let go: its page");
-            // a quick tap: the fill as it lifts, the page once the flash is over
-            let mut menu = Menu::new();
-            menu.touch(&st, TOUCH_DOWN, fp::px(100.0), fp::px(y));
-            assert_eq!(menu.pressed, None);
-            menu.touch(&st, TOUCH_UP, fp::px(100.0), fp::px(y));
-            assert_eq!(menu.pressed, Some((n, i)), "studio {studio}: shown as it lifts");
-            assert_ne!(fill(&menu, y), rest);
-            assert_eq!(menu.page(), Page::Root, "not acted on before its press is seen");
-            assert!(!menu.flashed(&st));
-            std::thread::sleep(fp::scroll::FLASH + Duration::from_millis(5));
-            assert!(menu.flashed(&st), "studio {studio}: acted on after the flash");
-            assert_eq!(menu.pressed, None);
-            assert_ne!(menu.page(), Page::Root, "studio {studio}: a quick tap still opens the row's page");
-            // the back key, out of the list: at once
-            menu.touch(&st, TOUCH_DOWN, fp::px(30.0), fp::px(60.0));
-            assert!(menu.back_pressed);
-        }
+        look::wear(Settings::default());
+        let st = Status::default();
+        let fonts = Fonts::faceplate();
+        let opens = |_: usize, _: usize, act: &Act| matches!(act, Act::Open(_));
+        let (n, i, y) = row_middle(&Menu::new(), &st, opens);
+        let fill = |menu: &Menu, y: f32| {
+            let mut c = Canvas::new(violet::W, violet::H);
+            menu.draw(&mut c, &st, &fonts);
+            // (the row's tile beside its words, 4 in from the window's edge)
+            c.px[fp::px(y) as usize * violet::W + fp::px(layout::MARGIN + 4.0) as usize]
+        };
+        let rest = fill(&Menu::new(), y);
+        // a scroll: past the slop at 60 ms; the fill is never drawn, before or after 150 ms
+        let mut menu = Menu::new();
+        touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+        assert_eq!(menu.pressed, None, "nothing on the touch-down");
+        assert_eq!(fill(&menu, y), rest);
+        std::thread::sleep(Duration::from_millis(60));
+        touch_at(&mut menu, &st, TOUCH_MOVE, 100.0, y - 16.0);
+        std::thread::sleep(Duration::from_millis(120));
+        menu.tick(&Status::default());
+        assert_eq!(menu.pressed, None, "a scroll presses nothing");
+        // (the list went up 6: the row is drawn there, at rest)
+        assert_eq!(fill(&menu, y - 6.0), rest, "no grey under the finger");
+        touch_at(&mut menu, &st, TOUCH_UP, 100.0, y - 16.0);
+        assert_eq!(menu.page(), Page::Root);
+        // still: nothing for 150 ms, then the fill, and its page as it lifts
+        let mut menu = Menu::new();
+        touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!menu.tick(&Status::default()) && menu.pressed.is_none(), "not yet at 100 ms");
+        assert!(menu.wait().is_some_and(|w| w <= Duration::from_millis(50)), "the loop wakes for it");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(menu.tick(&Status::default()), "a frame for the press");
+        assert_eq!(menu.pressed, Some((n, i)));
+        assert_ne!(fill(&menu, y), rest, "the pressed fill");
+        assert_eq!(menu.touch(&st, TOUCH_UP, fp::px(100.0), fp::px(y)), None);
+        assert_ne!(menu.page(), Page::Root, "held, then let go: its page");
+        // a quick tap: the fill as it lifts, the page once the flash is over
+        let mut menu = Menu::new();
+        menu.touch(&st, TOUCH_DOWN, fp::px(100.0), fp::px(y));
+        assert_eq!(menu.pressed, None);
+        menu.touch(&st, TOUCH_UP, fp::px(100.0), fp::px(y));
+        assert_eq!(menu.pressed, Some((n, i)), "shown as it lifts");
+        assert_ne!(fill(&menu, y), rest);
+        assert_eq!(menu.page(), Page::Root, "not acted on before its press is seen");
+        assert!(!menu.flashed(&st));
+        std::thread::sleep(fp::scroll::FLASH + Duration::from_millis(5));
+        assert!(menu.flashed(&st), "acted on after the flash");
+        assert_eq!(menu.pressed, None);
+        assert_ne!(menu.page(), Page::Root, "a quick tap still opens the row's page");
+        // the back key, out of the list: at once
+        menu.touch(&st, TOUCH_DOWN, fp::px(30.0), fp::px(60.0));
+        assert!(menu.back_pressed);
         look::wear(Settings::default());
     }
 
@@ -3782,59 +3523,57 @@ mod tests {
         use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
         // (the look is held for the whole test, and given back as default before it is let go)
         let _held = look::hold_worn();
-        for studio in [false, true] {
-            look::wear(if studio { look::settings_from(&[("form", "studio")]) } else { Settings::default() });
-            let st = Status::default();
-            let mut menu = Menu::new();
-            menu.open("sound");
-            let haptics = |_: usize, _: usize, act: &Act| matches!(act, Act::Switch { key: "haptics", .. });
-            let (n, i, y) = row_middle(&menu, &st, haptics);
-            let knob = |menu: &Menu| {
-                let Part::Rows { rows, .. } = &menu.parts(&st)[n] else { panic!() };
-                menu.drawn_row(n, i, &rows[i].0, &rows[i].1).held
-            };
-            // a scroll: never held
-            touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
-            touch_at(&mut menu, &st, TOUCH_MOVE, 100.0, y + 16.0);
-            std::thread::sleep(Duration::from_millis(170));
-            menu.tick();
-            assert_eq!(menu.knob, None, "studio {studio}");
-            assert_eq!(knob(&menu), 0.0);
-            touch_at(&mut menu, &st, TOUCH_UP, 100.0, y + 16.0);
-            // held still: the knob, not the row, and it widens on its spring
-            let mut menu = Menu::new();
-            menu.open("sound");
-            touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
-            std::thread::sleep(Duration::from_millis(160));
-            menu.tick();
-            assert_eq!((menu.pressed, menu.knob), (None, Some((n, i))), "studio {studio}");
-            assert_eq!(knob(&menu), 0.0, "from rest");
-            std::thread::sleep(Duration::from_millis(40));
-            let part = knob(&menu);
-            assert!(part > 0.1 && part < 1.0, "studio {studio}: on its way: {part}");
-            std::thread::sleep(Duration::from_millis(300));
-            assert!((knob(&menu) - 1.0).abs() < 0.02, "studio {studio}: stretched");
-            // let go: it flips, and the knob narrows back
-            assert!(fp::look().is("haptics", "on"));
-            touch_at(&mut menu, &st, TOUCH_UP, 100.0, y);
-            assert!(fp::look().is("haptics", "off"), "studio {studio}: thrown");
-            assert_eq!(menu.knob, None);
-            // (turned back on the frame drawn after the lift, from where it stood)
-            assert!(knob(&menu) > 0.9, "studio {studio}: it narrows on its spring, not at once");
-            std::thread::sleep(Duration::from_millis(400));
-            assert!(knob(&menu) < 0.02, "studio {studio}: back at rest");
-            // a quick tap: stretched as it lifts, thrown after the flash
-            let mut menu = Menu::new();
-            menu.open("sound");
-            menu.touch(&st, TOUCH_DOWN, fp::px(100.0), fp::px(y));
-            menu.touch(&st, TOUCH_UP, fp::px(100.0), fp::px(y));
-            assert_eq!(menu.knob, Some((n, i)));
-            assert!(fp::look().is("haptics", "off"), "not yet");
-            std::thread::sleep(fp::scroll::FLASH + Duration::from_millis(5));
-            assert!(menu.flashed(&st));
-            assert!(fp::look().is("haptics", "on"), "studio {studio}: thrown after the flash");
-            assert_eq!(menu.knob, None);
-        }
+        look::wear(Settings::default());
+        let st = Status::default();
+        let mut menu = Menu::new();
+        menu.open("sound");
+        let haptics = |_: usize, _: usize, act: &Act| matches!(act, Act::Switch { key: "haptics", .. });
+        let (n, i, y) = row_middle(&menu, &st, haptics);
+        let knob = |menu: &Menu| {
+            let Part::Rows { rows, .. } = &menu.parts(&st)[n] else { panic!() };
+            menu.drawn_row(n, i, &rows[i].0, &rows[i].1).held
+        };
+        // a scroll: never held
+        touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+        touch_at(&mut menu, &st, TOUCH_MOVE, 100.0, y + 16.0);
+        std::thread::sleep(Duration::from_millis(170));
+        menu.tick(&Status::default());
+        assert_eq!(menu.knob, None);
+        assert_eq!(knob(&menu), 0.0);
+        touch_at(&mut menu, &st, TOUCH_UP, 100.0, y + 16.0);
+        // held still: the knob, not the row, and it widens on its spring
+        let mut menu = Menu::new();
+        menu.open("sound");
+        touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+        std::thread::sleep(Duration::from_millis(160));
+        menu.tick(&Status::default());
+        assert_eq!((menu.pressed, menu.knob), (None, Some((n, i))));
+        assert_eq!(knob(&menu), 0.0, "from rest");
+        std::thread::sleep(Duration::from_millis(40));
+        let part = knob(&menu);
+        assert!(part > 0.1 && part < 1.0, "on its way: {part}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!((knob(&menu) - 1.0).abs() < 0.02, "stretched");
+        // let go: it flips, and the knob narrows back
+        assert!(fp::look().is("haptics", "on"));
+        touch_at(&mut menu, &st, TOUCH_UP, 100.0, y);
+        assert!(fp::look().is("haptics", "off"), "thrown");
+        assert_eq!(menu.knob, None);
+        // (turned back on the frame drawn after the lift, from where it stood)
+        assert!(knob(&menu) > 0.9, "it narrows on its spring, not at once");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(knob(&menu) < 0.02, "back at rest");
+        // a quick tap: stretched as it lifts, thrown after the flash
+        let mut menu = Menu::new();
+        menu.open("sound");
+        menu.touch(&st, TOUCH_DOWN, fp::px(100.0), fp::px(y));
+        menu.touch(&st, TOUCH_UP, fp::px(100.0), fp::px(y));
+        assert_eq!(menu.knob, Some((n, i)));
+        assert!(fp::look().is("haptics", "off"), "not yet");
+        std::thread::sleep(fp::scroll::FLASH + Duration::from_millis(5));
+        assert!(menu.flashed(&st));
+        assert!(fp::look().is("haptics", "on"), "thrown after the flash");
+        assert_eq!(menu.knob, None);
         look::wear(Settings::default());
     }
 
@@ -4003,33 +3742,31 @@ mod tests {
         cv.reset_clip();
     }
 
-    /// The header's choices live together on Agent, which remains reachable in Studio.
+    /// The header's choices live together on Agent.
     /// Selecting a style checks exactly that stored value and leaves the row count intact.
     #[test]
-    fn voice_animation_and_edge_rows_are_reachable_in_every_look() {
+    fn voice_animation_and_edge_rows_are_reachable() {
         let _held = look::hold_worn();
         let st = Status::default();
-        for form in ["faceplate", "studio"] {
-            for chosen in ["edge", "glow", "bars", "wave", "gauge", "lamp"] {
-                look::wear(look::settings_from(&[("form", form), ("agentLook", chosen), ("edgeRows", "ramp")]));
-                assert!(page(Page::Root, &st).iter().any(|p| matches!(p,
-                    Part::Rows { rows, .. } if rows.iter().any(|(_, a)| *a == Act::Open(Page::Agent))
-                )), "Agent is reachable in {form}");
-                let parts = page(Page::Agent, &st);
-                let Part::Rows { rows, .. } = parts.iter().find(|p| matches!(p, Part::Rows { label: Some("Voice animation"), .. })).unwrap() else { unreachable!() };
-                assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Edge", "Glow", "Bars", "Wave", "Gauge", "Lamp"]);
-                assert_eq!(rows.iter().filter(|(r, _)| r.trail == Trail::Check(true)).count(), 1);
-                for ((row, act), style) in rows.iter().zip(["edge", "glow", "bars", "wave", "gauge", "lamp"]) {
-                    assert_eq!(*act, Act::Set("agentLook", style.into()));
-                    assert_eq!(row.trail, Trail::Check(style == chosen));
-                }
-                let Part::Seg { key, label, options, caption } = parts.iter().find(|p| matches!(p, Part::Seg { key: "edgeRows", .. })).unwrap() else { unreachable!() };
-                assert_eq!((*key, *label, *options), ("edgeRows", "Edge rows", &["two", "ramp"][..]));
-                assert!(caption.unwrap().starts_with("Used by Edge."));
-                assert!(fp::look().is("edgeRows", "ramp"));
-                let old_keys = keys_of(Page::Look, &st);
-                assert!(!old_keys.contains(&"agentForm") && !old_keys.contains(&"agentLook") && !old_keys.contains(&"edgeRows"));
+        for chosen in ["edge", "glow", "bars", "wave", "gauge", "lamp"] {
+            look::wear(look::settings_from(&[("agentLook", chosen), ("edgeRows", "ramp")]));
+            assert!(page(Page::Root, &st).iter().any(|p| matches!(p,
+                Part::Rows { rows, .. } if rows.iter().any(|(_, a)| *a == Act::Open(Page::Agent))
+            )), "Agent is reachable");
+            let parts = page(Page::Agent, &st);
+            let Part::Rows { rows, .. } = parts.iter().find(|p| matches!(p, Part::Rows { label: Some("Voice animation"), .. })).unwrap() else { unreachable!() };
+            assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Edge", "Glow", "Bars", "Wave", "Gauge", "Lamp"]);
+            assert_eq!(rows.iter().filter(|(r, _)| r.trail == Trail::Check(true)).count(), 1);
+            for ((row, act), style) in rows.iter().zip(["edge", "glow", "bars", "wave", "gauge", "lamp"]) {
+                assert_eq!(*act, Act::Set("agentLook", style.into()));
+                assert_eq!(row.trail, Trail::Check(style == chosen));
             }
+            let Part::Seg { key, label, options, caption } = parts.iter().find(|p| matches!(p, Part::Seg { key: "edgeRows", .. })).unwrap() else { unreachable!() };
+            assert_eq!((*key, *label, *options), ("edgeRows", "Edge rows", &["two", "ramp"][..]));
+            assert!(caption.unwrap().starts_with("Used by Edge."));
+            assert!(fp::look().is("edgeRows", "ramp"));
+            let old_keys = keys_of(Page::Look, &st);
+            assert!(!old_keys.contains(&"agentForm") && !old_keys.contains(&"agentLook") && !old_keys.contains(&"edgeRows"));
         }
     }
 
@@ -4088,24 +3825,6 @@ mod tests {
         assert!(shown > 0.45, "{shown}");
     }
 
-    #[test]
-    fn studio_applications_allow_individual_management_without_bulk_delete() {
-        let _held = look::hold_worn();
-        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
-        let mut st = Status { installed: super::pages::parse_installed("tide\t421888\tTide table\n"), ..Status::default() };
-        let acts = |parts: Vec<Part>| -> Vec<Act> {
-            parts.into_iter().flat_map(|part| match part { Part::Rows { rows, .. } => rows.into_iter().map(|(_, act)| act).collect(), _ => Vec::new() }).collect()
-        };
-        assert!(acts(page(Page::Root, &st)).contains(&Act::Open(Page::Apps)));
-        let app_list = acts(page(Page::Apps, &st));
-        assert!(app_list.contains(&Act::OpenApp(0)));
-        assert!(!app_list.contains(&Act::AskDeleteAll));
-        st.uses = Some(super::pages::Uses { name: "tide".into(), may: None });
-        let management = acts(app_page(&st));
-        assert!(management.contains(&Act::RestoreHome(0)), "hidden apps can be restored");
-        assert!(management.contains(&Act::AskDelete(0)), "deletion requires confirmation");
-    }
-
     /// The row of the application's own page that deletes asks first, in a dialog, and nothing
     /// is deleted until its answer (handset.js `confirm`, `appdel`); Cancel deletes nothing.
     #[test]
@@ -4123,7 +3842,7 @@ mod tests {
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, first), Some(Action::App), "its page, not a dialog");
         assert!(menu.dialog.is_none());
         assert_eq!((menu.page(), menu.app()), (Page::App, Some("tide".to_string())));
-        st.uses = Some(super::pages::Uses { name: "tide".into(), may: None });
+        st.uses = Some(super::pages::Uses { name: "tide".into(), may: None, all: Vec::new() });
         // the last row of the page: "Delete Tide table"
         let list = menu.parts(&st);
         let (tops, _) = menu.place(&list);
@@ -4161,7 +3880,7 @@ mod tests {
         let (d, _) = menu.closing.as_ref().expect("a dialog falling away");
         assert!(d.moving());
         d.rise.borrow_mut().advance(Instant::now() + std::time::Duration::from_secs(2));
-        assert!(menu.tick());
+        assert!(menu.tick(&Status::default()));
         assert!(menu.closing.is_none());
         menu.answered()
     }
@@ -4204,6 +3923,8 @@ mod tests {
     /// it asks for no frame, only to be woken when it is to leave.
     #[test]
     fn a_notice_comes_and_goes_on_the_glide() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
         let mut menu = Menu::new();
         menu.tell("Maps", "runs again");
         let n = menu.notice.as_ref().unwrap();
@@ -4223,7 +3944,7 @@ mod tests {
         assert!(n.step(later));
         assert!(n.moving());
         n.drop.advance(later + std::time::Duration::from_secs(1));
-        assert!(menu.tick());
+        assert!(menu.tick(&Status::default()));
         assert!(menu.notice.is_none());
     }
 
@@ -4318,7 +4039,7 @@ mod tests {
         menu.typing = true;
         let (ky, kh) = menu.add_key();
         let kb = H - violet::keyboard::HEIGHT;
-        assert!((kb - (ky + kh) - 8.0).abs() < 0.5, "8 over the keyboard: {}", kb - (ky + kh));
+        assert!((kb - (ky + kh) - 12.0).abs() < 0.5, "12 over the keyboard: {}", kb - (ky + kh));
         menu.search = "wi".into();
         assert!(!menu.adding(&st), "something found: no key");
     }
@@ -4343,7 +4064,7 @@ mod tests {
         let wait = menu.wait().expect("the film's next step");
         assert!(wait > Duration::ZERO && wait <= Duration::from_micros(83_600), "{wait:?}");
         std::thread::sleep(wait);
-        assert!(menu.tick(), "the film stepped");
+        assert!(menu.tick(&Status::default()), "the film stepped");
         let rows = menu.film_rows(&st).expect("the film alone, the keyboard open and still");
         assert_eq!((rows.x0, rows.x1, rows.height()), (0, violet::W as i32, fp::px(size::ICON_LG)));
         shown.set_clip(rows);
@@ -4355,7 +4076,7 @@ mod tests {
         assert!(menu.film_rows(&st).is_none(), "drawn: nothing new until its next step");
         // its next step, under a dialog: the whole screen
         std::thread::sleep(menu.wait().expect("the next step"));
-        assert!(menu.tick());
+        assert!(menu.tick(&Status::default()));
         assert!(menu.film_rows(&st).is_some());
         menu.dialog = Some((Dialog::new("Power off?", "", "Power off", Tone::Fault), Action::PowerOff));
         assert!(menu.film_rows(&st).is_none(), "a dialog over the page");
@@ -4554,7 +4275,7 @@ mod tests {
         look::wear(Settings::default());
         let installed = super::pages::parse_installed("tide\t421888\tTide table\nweather\t704512\tWeather\n");
         let may = super::pages::parse_uses("net=allow location=allow mic=deny camera=ask");
-        let st = Status { installed, uses: Some(super::pages::Uses { name: "weather".into(), may }), ..Status::default() };
+        let st = Status { installed, uses: Some(super::pages::Uses { name: "weather".into(), may, all: Vec::new() }), ..Status::default() };
         assert_eq!(heading(Page::App, &st), "Weather");
         let parts = page(Page::App, &st);
         assert_eq!(parts.len(), 4);
@@ -4590,7 +4311,7 @@ mod tests {
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, mic), None);
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 300.0, mic), Some(Action::May("weather".into(), "mic", true)));
         // until the system tells, nothing can be turned: every switch off, every row disabled
-        let unknown = Status { uses: Some(super::pages::Uses { name: "weather".into(), may: None }), ..st.clone() };
+        let unknown = Status { uses: Some(super::pages::Uses { name: "weather".into(), may: None, all: Vec::new() }), ..st.clone() };
         let Part::Rows { rows, .. } = &page(Page::App, &unknown)[1] else { panic!() };
         assert!(rows.iter().all(|(r, a)| r.disabled && *a == Act::None && r.trail == Trail::Switch(0.0)));
     }
@@ -4688,6 +4409,8 @@ mod tests {
     /// Round 27: a dialog rises on the glide: never past its place.
     #[test]
     fn a_dialog_rises_without_passing_its_place() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
         let d = Dialog::new("Delete Weather?", "", "Delete", Tone::Fault);
         let mut most: f32 = 0.0;
         let start = Instant::now();
@@ -4737,16 +4460,18 @@ mod tests {
         menu.open("time");
         let (_, max_time) = menu.range(&st);
         menu.stack.last_mut().unwrap().1 = max_time;
-        assert!(matches!(menu.hit(&st, 180.0, 1122.0 / fp::SCALE), Some((_, _, Act::City(i))) if i == CITIES.len() - 4));
+        assert!(matches!(menu.hit(&st, 180.0, 1122.0 / fp::SCALE), Some((_, _, Act::City(16)))));
     }
 
     #[test]
     fn home_battery_shortcut_replaces_a_previous_page_and_accepts_only_the_fixed_name() {
         let mut menu = Menu::new();
         menu.open("display");
-        assert_eq!(crate::requested_page("battery updates-start", &mut menu), None);
+        // (what is asked for is read in `crate::asked`, and a page of the menu is opened by its name here)
+        let at = |word: &str| match crate::asked(word) { Some(crate::Asked::Page(name)) => name, other => panic!("{word}: {other:?}") };
+        assert!(!menu.show(&at("battery updates-start"), &Status::default()));
         assert_eq!(menu.page(), Page::Display);
-        assert_eq!(crate::requested_page("battery", &mut menu), Some((Section::Menu, false)));
+        assert!(menu.show(&at("battery\n"), &Status::default()));
         menu.reset();
         assert_eq!(menu.stack, [(Page::Root, 0.0), (Page::Battery, 0.0)]);
     }
@@ -4757,13 +4482,11 @@ mod tests {
         use std::time::Duration;
         use violet::fields;
         let _held = look::hold_worn();
-        for form in ["faceplate", "studio"] {
+        // (in Studio the same is told by pages of its own: faceplate/rooms_tests.rs `what_of_the_battery_is_measured_stands_behind_details`)
+        {
+            let form = "faceplate";
             for appearance in ["light", "dark"] {
-                let mut settings = vec![("form", form), ("appearance", appearance)];
-                if form == "studio" {
-                    settings.extend([("look", "Studio"), ("theme", "studio"), ("seam", "4")]);
-                }
-                look::wear(look::settings_from(&settings));
+                look::wear(look::settings_from(&[("form", form), ("appearance", appearance)]));
                 let mut st = Status {
                     battery: 68,
                     charge: "unplugged".into(),
@@ -4796,16 +4519,6 @@ mod tests {
                 let render = |name: &str, st: &Status| {
                     let mut cv = Canvas::new(violet::W, violet::H);
                     menu.draw(&mut cv, st, &Fonts::faceplate());
-                    // A black title or readout on a dark Studio ground still
-                    // fits its box. Check all three text lines in the pixels.
-                    if studio::on() {
-                        for (start, end) in [(92, 114), (170, 234), (240, 260)] {
-                            let lines = &cv.px[2 * start * violet::W..2 * end * violet::W];
-                            let ground = lines[0] & 255;
-                            assert!(lines.iter().filter(|&&p| (p & 255).abs_diff(ground) > 96).count() > 60,
-                                "{appearance} {name} lacks contrast at y={start}");
-                        }
-                    }
                     if let Ok(dir) = std::env::var("SETTINGS_PREVIEW") {
                         let rgba: Vec<u8> = cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
                         std::fs::write(format!("{dir}/battery-{form}-{appearance}-{name}.rgba"), rgba).unwrap();
@@ -4836,67 +4549,61 @@ mod tests {
     }
 
     #[test]
-    fn memory_row_and_page_work_in_classic_and_studio() {
+    fn memory_row_and_page_work() {
         use super::super::memory;
         let _held = look::hold_worn();
-        for studio in [false, true] {
-            if studio {
-                studio_worn();
-            } else {
-                look::wear(Settings::default());
-            }
-            let mut st = Status::default();
-            // Root has a Memory row right after Battery and search finds it.
-            let root = page(Page::Root, &st);
-            let group = root
-                .iter()
-                .find(|p| matches!(p, Part::Rows { .. }) && row_labels(p).iter().any(|l| l == "Battery"))
-                .expect("Battery group");
-            assert_eq!(row_labels(group), ["Battery", "Memory", "Phone Link"]);
-            assert!(names(&st).contains(&("Memory".into(), Page::Memory)));
+        look::wear(Settings::default());
+        let mut st = Status::default();
+        // Root has a Memory row right after Battery and search finds it.
+        let root = page(Page::Root, &st);
+        let group = root
+            .iter()
+            .find(|p| matches!(p, Part::Rows { .. }) && row_labels(p).iter().any(|l| l == "Battery"))
+            .expect("Battery group");
+        assert_eq!(row_labels(group), ["Battery", "Memory", "Phone Link"]);
+        assert!(names(&st).contains(&("Memory".into(), Page::Memory)));
 
-            // Without a report yet, the page explains clearly.
-            assert!(matches!(page(Page::Memory, &st).as_slice(), [Part::Note(_)]));
+        // Without a report yet, the page explains clearly.
+        assert!(matches!(page(Page::Memory, &st).as_slice(), [Part::Note(_)]));
 
-            // Opening Memory from the root triggers a refresh (`Action::App`).
-            let mut menu = Menu::new();
-            let (_, most) = menu.range(&st);
-            let (top, bottom) = menu.window(&st);
-            let y = (0..=4)
-                .find_map(|step| {
-                    menu.stack.last_mut().unwrap().1 = most * step as f32 / 4.0;
-                    (0..((bottom - top) as i32))
-                        .map(|d| top + d as f32)
-                        .find(|&y| matches!(menu.hit(&st, 180.0, y), Some((_, _, Act::Open(Page::Memory)))))
-                })
-                .expect("Memory row hit");
-            assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_DOWN, 180.0, y), None);
-            assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_UP, 180.0, y), Some(Action::App));
-            assert_eq!(menu.page(), Page::Memory);
-            assert!(menu.on_memory());
+        // Opening Memory from the root triggers a refresh (`Action::App`).
+        let mut menu = Menu::new();
+        let (_, most) = menu.range(&st);
+        let (top, bottom) = menu.window(&st);
+        let y = (0..=4)
+            .find_map(|step| {
+                menu.stack.last_mut().unwrap().1 = most * step as f32 / 4.0;
+                (0..((bottom - top) as i32))
+                    .map(|d| top + d as f32)
+                    .find(|&y| matches!(menu.hit(&st, 180.0, y), Some((_, _, Act::Open(Page::Memory)))))
+            })
+            .expect("Memory row hit");
+        assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_DOWN, 180.0, y), None);
+        assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_UP, 180.0, y), Some(Action::App));
+        assert_eq!(menu.page(), Page::Memory);
+        assert!(menu.on_memory());
 
-            // With sample data populated: readout, summary, grouped running apps (largest first),
-            // recently closed apps (newest first), and renders cleanly.
-            st.memory = Some(memory::sample(&st.installed));
-            let parts = page(Page::Memory, &st);
-            assert!(matches!(&parts[0], Part::Readout { unit: "MiB", bar: Some(_), .. }));
-            assert_eq!(row_labels(&parts[1]), ["Pressure", "Free", "Running"]);
-            assert_eq!(row_value(&parts, "Pressure").as_deref(), Some("Normal"));
-            assert_eq!(row_labels(&parts[2]), ["Ladybird", "Settings", "Home", "Music", "Notes"]);
-            assert_eq!(row_labels(&parts[3]), ["Maps", "Pixels"]);
-            let mut cv = Canvas::new(violet::W, violet::H);
-            menu.draw(&mut cv, &st, &Fonts::faceplate());
+        // With sample data populated: readout, summary, grouped running apps (largest first),
+        // recently closed apps (newest first), and renders cleanly.
+        st.memory = Some(memory::sample(&st.installed));
+        let parts = page(Page::Memory, &st);
+        assert!(matches!(&parts[0], Part::Readout { unit: "MiB", bar: Some(_), .. }));
+        assert_eq!(row_labels(&parts[1]), ["Pressure", "Free", "Running"]);
+        assert_eq!(row_value(&parts, "Pressure").as_deref(), Some("Normal"));
+        assert_eq!(row_labels(&parts[2]), ["Ladybird", "Settings", "Home", "Music", "Notes"]);
+        assert_eq!(row_labels(&parts[3]), ["Maps", "Pixels"]);
+        let mut cv = Canvas::new(violet::W, violet::H);
+        menu.draw(&mut cv, &st, &Fonts::faceplate());
 
-            // Empty closing history shows a calm quiet section instead of an empty plate.
-            let mut quiet_report = memory::sample(&st.installed);
-            quiet_report.closed.clear();
-            quiet_report.pressure = memory::Pressure::Critical;
-            st.memory = Some(quiet_report);
-            let parts = page(Page::Memory, &st);
-            assert_eq!(row_value(&parts, "Pressure").as_deref(), Some("Critical"));
-            assert!(matches!(&parts[3], Part::Quiet { label: "Recently closed", .. }));
-            menu.draw(&mut cv, &st, &Fonts::faceplate());
-        }
+        // Empty closing history shows a calm quiet section instead of an empty plate.
+        let mut quiet_report = memory::sample(&st.installed);
+        quiet_report.closed.clear();
+        quiet_report.pressure = memory::Pressure::Critical;
+        st.memory = Some(quiet_report);
+        let parts = page(Page::Memory, &st);
+        assert_eq!(row_value(&parts, "Pressure").as_deref(), Some("Critical"));
+        assert!(matches!(&parts[3], Part::Quiet { label: "Recently closed", .. }));
+        menu.draw(&mut cv, &st, &Fonts::faceplate());
     }
 
     #[test]
@@ -4972,11 +4679,6 @@ mod tests {
         assert_eq!(checked, [false, true, false]);
     }
 
-    /// The phone as the owner has it: Studio.
-    fn studio_worn() {
-        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
-    }
-
     fn online() -> Status {
         let mut st = Status::default();
         pages::cellular_status_parse(
@@ -5016,27 +4718,24 @@ mod tests {
         out
     }
 
-    /// (9 Dec, handoff owner-cell) Mobile data in Studio: first among the connections with the
+    /// (9 Dec, handoff owner-cell) Mobile data: among the connections with the
     /// signal and "T-Mobile · LTE"; its page opens on the figure (the signal: the phone counts no
     /// bytes), the two switches, The network, and the connection test.
     #[test]
     fn mobile_data_opens_on_its_figure_and_the_network() {
         let _held = look::hold_worn();
-        studio_worn();
+        look::wear(Settings::default());
         let st = online();
         let root = page(Page::Root, &st);
-        let Part::Rows { rows, label: None, .. } = &root[1] else { panic!("the connections") };
-        assert_eq!((rows[0].0.label.as_str(), rows[0].0.icon, rows[0].0.value.as_deref()), ("Mobile data", Some("signal"), Some("T-Mobile \u{b7} LTE")));
-        assert_eq!(rows[1].0.label, "Wi-Fi");
+        let Part::Rows { rows, label: None, .. } = &root[0] else { panic!("the connections") };
+        assert_eq!((rows[1].0.label.as_str(), rows[1].0.icon, rows[1].0.value.as_deref()), ("Mobile data", Some("signal"), Some("T-Mobile \u{b7} LTE")));
+        assert_eq!(rows[0].0.label, "Wi-Fi");
         let cell = page(Page::Cellular, &st);
         assert!(matches!(&cell[0], Part::Figure { value, unit, say } if value == "-84" && unit == "dBm" && say == "the signal now, good \u{b7} T-Mobile"));
         assert_eq!(row_labels(&cell[1]), ["Mobile data", "Roaming"]);
         assert!(matches!(&cell[2], Part::Rows { label: Some("The network"), .. }));
         assert_eq!(row_labels(&cell[2]), ["Carrier", "Network", "Signal", "Access point", "SIM"]);
         assert_eq!(row_labels(&cell[3]), ["Test the connection"]);
-        // the figure measures as the design's: 24, the figure 64, 6, its line, 32
-        let menu = Menu::new();
-        assert_eq!(menu.height(&cell[0]), 146.0);
         // the radio without its signal yet: the network's name; no SIM: what to do
         let mut quiet = st.clone();
         quiet.cell_rsrp = 0;
@@ -5062,7 +4761,7 @@ mod tests {
     fn the_connection_test_runs_when_opened_and_says_what_it_found() {
         use super::super::nettest::{Outcome, Step};
         let _held = look::hold_worn();
-        studio_worn();
+        look::wear(Settings::default());
         let mut st = online();
         st.net = Outcome { running: false, started: true, names: Step::Took(21), trip: Step::Took(48), page: Step::Took(180), down: Some(304) };
         let test = page(Page::NetTest, &st);
@@ -5113,7 +4812,7 @@ mod tests {
     #[test]
     fn privacy_lists_who_was_allowed_each_permission() {
         let _held = look::hold_worn();
-        studio_worn();
+        look::wear(Settings::default());
         let mut st = Status::default();
         st.installed = pages::parse_installed("rounds\t2048\tRounds\n");
         st.consents = pages::parse_consents("compass location=allow\nrecorder mic=allow\nrounds net=allow jit=deny usb-serial=allow\n", &st.installed);
@@ -5126,14 +4825,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(groups, ["Where you are", "Microphone", "Camera", "The internet", "Bluetooth", "Install apps", "Run code it writes", "The paired agent", "USB serial port"]);
-        let Part::Rows { rows, .. } = &parts[8] else { panic!("USB serial port") };
+        assert_eq!(groups, ["Location", "Microphone", "Camera", "Internet", "Bluetooth", "Install apps", "Run generated code", "Violet", "USB devices"]);
+        let Part::Rows { rows, .. } = &parts[8] else { panic!("USB devices") };
         assert_eq!((rows[0].0.trail, &rows[0].1), (Trail::Switch(1.0), &Act::Grant("rounds".into(), "usb-serial", false)));
         assert_eq!(row_labels(&parts[0]), ["Compass"]);
         assert!(matches!(&parts[2], Part::Quiet { label: "Camera", line: "No app has asked" }));
-        let Part::Rows { rows, .. } = &parts[6] else { panic!("Run code it writes") };
+        let Part::Rows { rows, .. } = &parts[6] else { panic!("Run generated code") };
         assert_eq!((rows[0].0.trail, &rows[0].1), (Trail::Switch(0.0), &Act::Grant("rounds".into(), "jit", true)));
-        let Part::Rows { rows, .. } = &parts[3] else { panic!("The internet") };
+        let Part::Rows { rows, .. } = &parts[3] else { panic!("Internet") };
         assert_eq!((rows[0].0.trail, &rows[0].1), (Trail::Switch(1.0), &Act::Grant("rounds".into(), "net", false)));
         // a switch thrown hands Settings the answer to give the system
         let mut menu = Menu::new();
@@ -5144,15 +4843,14 @@ mod tests {
         assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_UP, 300.0, y), Some(Action::Consent("compass".into(), "location", false)));
         let mut cv = Canvas::new(violet::W, violet::H);
         menu.draw(&mut cv, &st, &Fonts::faceplate());
-        // the first page opens it, and it reads who was allowed what
-        let root = page(Page::Root, &st);
-        assert!(root.iter().any(|p| matches!(p, Part::Rows { rows, .. } if rows.iter().any(|(r, a)| r.label == "Privacy" && *a == Act::Open(Page::Privacy)))));
         st.consents = None;
         assert!(matches!(page(Page::Privacy, &st).as_slice(), [Part::Note(_)]));
     }
 
     #[test]
     fn about_device_name_omits_moto_branding() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
         assert_eq!(device_name(), "Violet phone");
         let mut menu = Menu::new();
         menu.open("about");
@@ -5167,70 +4865,4 @@ mod tests {
         assert_eq!(dev, "Violet phone");
     }
 
-    /// Studio keeps Applications available. Look and Colours stay hidden.
-    /// Bluetooth and Hotspot open the page of what is not built yet, whose
-    /// name says so and whose one key hands it to the agent.
-    #[test]
-    fn studio_leaves_out_what_does_not_work_yet() {
-        let _held = look::hold_worn();
-        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
-        let st = Status::default();
-        let acts: Vec<Act> = page(Page::Root, &st).into_iter().flat_map(|p| match p { Part::Rows { rows, .. } => rows.into_iter().map(|(_, a)| a).collect(), _ => Vec::new() }).collect();
-        for gone in [Page::Look, Page::Colours] {
-            assert!(!acts.contains(&Act::Open(gone)), "{gone:?} is not on Studio's first page");
-        }
-        assert!(acts.contains(&Act::Open(Page::Apps)), "Applications remains reachable in Studio");
-        assert!(acts.contains(&Act::Open(Page::Bluetooth)) && acts.contains(&Act::Open(Page::Hotspot)));
-        for (at, name) in [(Page::Bluetooth, "Bluetooth"), (Page::Hotspot, "Hotspot")] {
-            assert_eq!(heading(at, &st), format!("{name} is not built yet."));
-            let mut menu = Menu::new();
-            menu.stack.push((at, 0.0));
-            assert!(menu.parts(&st).is_empty() && menu.animating(), "{name}: drawn whole, its picture and ring moving");
-            // Build with Violet: the Store's key, 8 in, 24 over the foot
-            let key = ask::ask_layout(1).0[0];
-            assert_eq!(menu.hit(&st, 180.0, key + 30.0), Some((0, 0, Act::BuildPart(name))));
-            assert_eq!(menu.hit(&st, 180.0, key - 30.0), None);
-            let mut cv = Canvas::new(violet::W, violet::H);
-            menu.draw(&mut cv, &st, &Fonts::faceplate());
-            // the key is black in the middle of its foot
-            assert_eq!(cv.px[fp::px(key + 5.0) as usize * violet::W + fp::px(180.0) as usize] & 0xFFFFFF, 0);
-        }
-        // the system's own form keeps them all, and its Bluetooth
-        look::wear(Settings::default());
-        assert_eq!(heading(Page::Hotspot, &st), "Hotspot");
-        let acts: Vec<Act> = page(Page::Root, &st).into_iter().flat_map(|p| match p { Part::Rows { rows, .. } => rows.into_iter().map(|(_, a)| a).collect(), _ => Vec::new() }).collect();
-        assert!(acts.contains(&Act::Open(Page::Look)) && acts.contains(&Act::Open(Page::Apps)) && acts.contains(&Act::System(Section::Bluetooth)));
-    }
-
-    /// (9 Dec, faceplate 8332971, item 49) Studio's slider: 56 high; pulled past an end it
-    /// stretches toward the pull, 10 at the most; held, it greys and grows on the press spring.
-    #[test]
-    fn studio_s_slider_stretches_and_is_held() {
-        use violet::faceplate::studio::{slider_stretch, PRESSED, TILE};
-        assert_eq!(SLIDER_H, 56.0);
-        assert_eq!(slider_stretch(0.0), 0.0);
-        assert!(slider_stretch(60.0) > 6.0 && slider_stretch(60.0) < 6.4 && slider_stretch(-6000.0) > -10.001 && slider_stretch(-6000.0) < -9.99);
-        let _held = look::hold_worn();
-        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
-        let st = Status { brightness: 50, ..Status::default() };
-        let fonts = Fonts::faceplate();
-        let mut menu = Menu::new();
-        menu.open("display");
-        let y = (0..800).map(|y| y as f32).find(|&y| menu.slider_under(&st, y).is_some()).expect("the brightness") + 28.0;
-        let tone = |menu: &Menu| {
-            let mut c = Canvas::new(violet::W, violet::H);
-            menu.draw(&mut c, &st, &fonts);
-            // the track at the right end, beside the value
-            c.px[fp::px(y) as usize * violet::W + fp::px(340.0) as usize]
-        };
-        assert_eq!(tone(&menu), TILE);
-        touch_at(&mut menu, &st, violet::device::TOUCH_DOWN, 300.0, y);
-        let t0 = Instant::now();
-        // (it grows on the press spring as it is drawn: frames for 0.4 s)
-        while t0.elapsed() < std::time::Duration::from_millis(400) {
-            let _ = tone(&menu);
-        }
-        assert_eq!(tone(&menu), PRESSED, "held, the finger's grey");
-        touch_at(&mut menu, &st, violet::device::TOUCH_UP, 300.0, y);
-    }
 }

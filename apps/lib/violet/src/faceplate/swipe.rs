@@ -1,392 +1,244 @@
-//! One trailing delete action, shared by Notes and Recorder.
-use super::{
-    bounds, icon, plate,
-    spring::{ease, Motion, Tracker},
-    tokens::{layout, size, spring},
-    SCALE,
-};
-use crate::{mix, Canvas, Rect};
-use std::time::{Duration, Instant};
-
-/// The drag starts after this many logical px (swipe.js `drag(.., { slop: 8 })`).
-const SLOP: f32 = 8.;
+//! A page under a finger that swipes it back, for every application that keeps its pages itself. (The stores and My Violet have violet::shop::pages, which keeps the pages too.)
+//!
+//! An application says that a finger came down (`down`, or `caught` on a page that was on its way), where it went (`moved`) and that it lifted (`up`). From the moment it `Begins` the
+//! page is the finger's, and where it is, every picture says (`picture`): where the finger was at that picture's own moment (`back::Follow`), so that it goes as even as the pictures
+//! come. A picture is drawn when one is due (crate::frame), however many touches came since the last one; `wants` says whether the next one would be another, and once the finger
+//! rests none is drawn until it goes again. Let go, the page goes on from where, and as of when, it was seen last, at the finger's speed: so the first picture after that goes on by as
+//! much as those before it. (From the moment of the touch on it went on by less, or not at all, for one picture.)
+use super::back::Edge;
+use std::{cell::Cell, time::Instant};
 
 #[derive(Default)]
-pub struct SwipeRow {
-    row: Option<(usize, Rect)>,
-    origin: (i32, i32),
-    offset: Motion,
-    expansion: Motion,
-    start: f32,
-    dragging: bool,
-    full: bool,
-    deleting: Option<Instant>,
-    /// the finger's samples since the touch-down, by the touch's own times (gesture.js Tracker)
-    trail: Tracker,
-    /// a row that was open and is closing on `snap` while another is touched or the list
-    /// scrolls (swipe.js `close()`): its place, where it is and its box
-    closing: Option<(usize, Rect, Motion, Motion)>,
+pub struct Swipe {
+    edge: Edge,
+    held: Cell<Option<Held>>,
+    /// The page was still on its way in when the finger took it, and so far from its place (device px): it waits there until the finger has gone as far.
+    waits: f32,
 }
 
-impl SwipeRow {
-    pub fn clear(&mut self) {
-        *self = Self::default();
+/// The page is the finger's: where it was in the last picture (device px), when that was (None: it was in none since the finger took it), and whether the finger rested then.
+#[derive(Clone, Copy)]
+struct Held {
+    at: f32,
+    shown: Option<Instant>,
+    rests: bool,
+}
+
+/// What a finger that moves is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Moved {
+    /// Not the swipe, or not yet: the page's, as ever.
+    Not,
+    /// The swipe, from now on: whatever it was on lets go of it, and both pages are to be there.
+    Begins,
+    Goes,
+}
+
+/// What becomes of the page when the finger lifts.
+#[derive(Clone, Copy, Debug)]
+pub struct LetGo {
+    /// It goes, or comes back; at the finger's speed (points a second to the right), from where it is seen (device px) and as of the picture that showed it there.
+    pub leaves: bool,
+    pub speed: f32,
+    pub at: f32,
+    pub since: Instant,
+    /// Where the finger itself has it (device px): for whoever decides by a rule of its own whether it goes (Music's player, which is pulled down).
+    pub finger: f32,
+    /// It was only caught on its way, and tapped.
+    pub tapped: bool,
+}
+
+impl Swipe {
+    /// A finger comes down on a page that can go back, on nothing that takes it sideways itself (points; `t_us`: `scroll::stamp`).
+    pub fn down(x: f32, y: f32, t_us: u64) -> Swipe {
+        Swipe { edge: Edge::down(x, y, t_us), ..Swipe::default() }
     }
-    /// Close an open row on its spring (swipe.js `close()`), as a scroll or another touch
-    /// does; `clear` drops it at once.
-    pub fn close(&mut self) {
-        if self.deleting.is_none() {
-            self.let_go(0.);
-        }
+    /// It catches one that is on its way, where that is seen (`at`, device px).
+    pub fn caught(x: f32, y: f32, t_us: u64, at: f32) -> Swipe {
+        Swipe { edge: Edge::caught(x, y, t_us, at), held: Cell::new(Some(Held { at, shown: None, rests: false })), waits: 0.0 }
     }
-    /// A row is under a finger, open, on its way or being deleted: what it shows may change
-    /// with any touch or frame (a screen that draws only what moved draws its row then).
-    pub fn engaged(&self) -> bool {
-        self.dragging || self.animating() || self.offset.value != 0. || self.expansion.value != 0.
+    /// What is pulled goes by a rule of its own (Music's player, which is pulled down): whoever has it says what is felt.
+    pub fn quiet(mut self) -> Swipe {
+        self.edge.quiet = true;
+        self
     }
-    pub fn animating(&self) -> bool {
-        self.offset.moving() || self.expansion.moving() || self.deleting.is_some() || self.closing.is_some()
+    /// It `Begins` on a page that is still on its way in, and is seen here (`at`, device px).
+    pub fn begins_at(&mut self, at: f32) {
+        self.waits = at.max(0.0);
+        self.held.set(self.held.get().map(|h| Held { at: self.waits, ..h }));
     }
-    pub fn committed(&self) -> Option<usize> {
-        self.deleting.and(self.row.map(|(id, _)| id))
+    /// It is no swipe any more: the finger does something else.
+    pub fn none(&mut self) {
+        *self = Swipe::default();
     }
-    pub fn advance(&mut self) -> Option<usize> {
-        let now = crate::frame::time();
-        self.offset.advance(now, &spring::SNAP, 0.05);
-        self.expansion.advance(now, &spring::MOVE, 0.002);
-        if let Some((_, _, offset, expansion)) = self.closing.as_mut() {
-            offset.advance(now, &spring::SNAP, 0.05);
-            expansion.advance(now, &spring::MOVE, 0.002);
-            if !offset.moving() && !expansion.moving() {
-                self.closing = None;
-            }
-        }
-        if self
-            .deleting
-            .is_some_and(|at| at.elapsed() >= Duration::from_millis(480))
-        {
-            let id = self.committed();
-            self.clear();
-            return id;
-        }
-        None
+    /// A finger is down that may still become one, or is one.
+    pub fn may(&self) -> bool {
+        self.edge.from.is_some()
     }
-    /// Let the touched row go: if it is open it closes on `snap` from where it is, with the
-    /// speed it has (swipe.js `close(v)`), in its own slot, while a new touch begins.
-    fn let_go(&mut self, velocity: f32) {
-        if let Some((id, rect)) = self.row.take() {
-            let (mut offset, mut expansion) = (self.offset, self.expansion);
-            if offset.value != 0. || offset.moving() || expansion.value != 0. {
-                offset.to(0., velocity);
-                expansion.to(0., expansion.velocity);
-                self.closing = Some((id, rect, offset, expansion));
-            }
-        }
-        let (closing, trail) = (self.closing.take(), self.trail);
-        self.clear();
-        self.closing = closing;
-        self.trail = trail;
+    /// The page is the finger's.
+    pub fn has(&self) -> bool {
+        self.held.get().is_some()
     }
-    /// The row has left (or come back under the finger); `feel`: a commit as it leaves, a
-    /// tick as it comes back (swipe.js `setFull`).
-    fn set_full(&mut self, full: bool, feel: bool) {
-        if self.full != full {
-            self.full = full;
-            if feel {
-                super::feel::haptic(if full { "commit" } else { "tick" });
-            }
-            self.expansion
-                .to(if full { 1. } else { 0. }, self.expansion.velocity);
-        }
+    /// The next picture is another: the finger has not come to rest in the last one.
+    pub fn wants(&self) -> bool {
+        self.held.get().is_some_and(|h| !h.rests)
     }
-    fn rest(rect: Rect) -> f32 {
-        (rect.height() as f32 / SCALE).min(size::CONTROL_LG) + layout::SEAM
+
+    pub fn moved(&mut self, x: f32, y: f32, t_us: u64) -> Moved {
+        let had = self.held.get();
+        if self.edge.follow(x, y, t_us).is_none() {
+            return Moved::Not;
+        }
+        // (it sets off from where it lies)
+        self.held.set(Some(Held { rests: false, ..had.unwrap_or(Held { at: 0.0, shown: None, rests: false }) }));
+        if had.is_some() { Moved::Goes } else { Moved::Begins }
     }
-    /// A finger comes down at (x, y) device px, at `t_us` (the touch's own time,
-    /// `scroll::stamp`), on `target` (or on no row).
-    pub fn begin(&mut self, target: Option<(usize, Rect)>, x: i32, y: i32, t_us: u64) {
-        if self.deleting.is_some() {
-            return;
-        }
-        let id = target.map(|(id, _)| id);
-        if id != self.row.map(|(id, _)| id) {
-            // another row (or none): an open one closes on its spring, never in one frame
-            self.let_go(0.);
-            // the row that is closing, touched again, is caught where it is
-            if let Some((cid, _, offset, expansion)) = self.closing {
-                if Some(cid) == id {
-                    self.offset = offset;
-                    self.expansion = expansion;
-                    self.expansion.set(self.expansion.value);
-                    self.closing = None;
-                }
-            }
-        }
-        self.row = target;
-        self.origin = (x, y);
-        self.start = self.offset.value;
-        self.offset.set(self.start);
-        self.dragging = false;
-        self.trail.start(t_us, x as f32 / SCALE, y as f32 / SCALE);
+
+    /// Where the page's left edge is in the picture of `now` (device px; a little less than nothing: it is pulled the wrong way, and resists). None: no finger has it.
+    pub fn picture(&self, now: Instant) -> Option<f32> {
+        let had = self.held.get()?;
+        let at = self.edge.shown(now).unwrap_or(had.at);
+        // (the first picture may look for the finger before it was clear that it swipes: the page lies where it lay then, it is not pulled the wrong way)
+        let at = if self.edge.at.is_some_and(|finger| finger >= 0.0) { at.max(self.waits) } else { at };
+        self.held.set(Some(Held { at, shown: Some(now), rests: self.edge.rests(now) }));
+        Some(at)
     }
-    pub fn follow(&mut self, x: i32, y: i32, t_us: u64) -> bool {
-        if self.deleting.is_some() {
-            return true;
-        }
-        let Some((_, r)) = self.row else { return false };
-        self.trail.add(t_us, x as f32 / SCALE, y as f32 / SCALE);
-        let dx = (x - self.origin.0) as f32 / SCALE;
-        let dy = (y - self.origin.1) as f32 / SCALE;
-        if !self.dragging {
-            if dy.abs() > SLOP && dy.abs() >= dx.abs() {
-                // the list scrolls: an open row closes on its spring
-                self.let_go(0.);
-                return false;
-            }
-            if dx.abs() < SLOP || dy.abs() >= dx.abs() {
-                return false;
-            }
-            self.dragging = true;
-            // the slop is taken out, so the row does not jump when the drag is recognised
-            // (gesture.js drag: ox = sign · min(slop, |dx|))
-            self.origin.0 += (dx.signum() * SLOP.min(dx.abs()) * SCALE).round() as i32;
-        }
-        let dx = (x - self.origin.0) as f32 / SCALE;
-        let width = r.width() as f32 / SCALE;
-        let raw = self.start + dx;
-        self.offset.set(if raw > 0. {
-            raw * width * 0.2 / (width + 0.2 * raw)
-        } else {
-            raw
-        });
-        self.set_full(
-            dx.abs() > SLOP
-                && -raw > Self::rest(r)
-                && (-raw > width - 30. || (x - r.x0) as f32 / SCALE < width * 0.2),
-            true,
-        );
-        true
+
+    /// It lifts. None: it was no swipe.
+    pub fn up(&mut self, x: f32, y: f32, t_us: u64, now: Instant) -> Option<LetGo> {
+        self.edge.trail.add(t_us, x, y);
+        self.lifts(now)
     }
-    /// Returns true when this gesture owns the release.
-    pub fn release(&mut self, x: i32, y: i32, t_us: u64) -> bool {
-        if self.deleting.is_some() {
-            return true;
-        }
-        let Some((_, r)) = self.row else { return false };
-        if self.dragging {
-            self.trail.add(t_us, x as f32 / SCALE, y as f32 / SCALE);
-            if self.full {
-                // let go far enough: the row is deleted (swipe.js `remove`)
-                super::feel::haptic("commit");
-                self.deleting = Some(Instant::now());
-            } else {
-                let v = self.trail.velocity().0;
-                let rest = Self::rest(r);
-                let open = if v.abs() > 40. {
-                    v < 0.
-                } else {
-                    -self.offset.value > rest / 2.
-                };
-                self.offset.to(
-                    if open && -self.offset.value > SLOP {
-                        -rest
-                    } else {
-                        0.
-                    },
-                    v,
-                );
-            }
-            self.dragging = false;
-            return true;
-        }
-        if self.offset.value < 0. && r.contains(x, y) {
-            if x > r.x1 + ((self.offset.value + layout::SEAM) * SCALE) as i32 {
-                self.set_full(true, false);
-                super::feel::haptic("commit");
-                self.deleting = Some(Instant::now());
-            } else {
-                self.set_full(false, false);
-                self.offset.to(0., 0.);
-            }
-            return true;
-        }
-        // a touch outside the open row: it closes on its spring (swipe.js window pointerdown)
-        self.let_go(0.);
-        false
-    }
-    pub fn draw(&self, cv: &mut Canvas) {
-        if let Some((_, rect, offset, expansion)) = self.closing {
-            Self::draw_row(cv, rect, offset.value, expansion.value, None);
-        }
-        if let Some((_, rect)) = self.row {
-            Self::draw_row(cv, rect, self.offset.value, self.expansion.value, self.deleting);
-        }
-    }
-    fn draw_row(cv: &mut Canvas, rect: Rect, offset: f32, expansion: f32, deleting: Option<Instant>) {
-        let clip = cv.clip().intersect(cv.bounds());
-        let r = rect.intersect(clip);
-        if r.is_empty() {
-            return;
-        }
-        let raw = offset * SCALE;
-        let offset =
-            (raw + (-rect.width() as f32 - layout::SEAM * SCALE - raw) * expansion).round() as i32;
-        let distance = offset.unsigned_abs().min(r.width() as u32) as usize;
-        if distance == 0 {
-            return;
-        }
-        let width = r.width() as usize;
-        for y in r.y0..r.y1 {
-            let start = y as usize * cv.w + r.x0 as usize;
-            let line = &mut cv.px[start..start + width];
-            if offset < 0 {
-                line.copy_within(distance.., 0);
-                line[width - distance..].fill(super::g().chassis);
-            } else {
-                line.copy_within(..width - distance, distance);
-                line[..distance].fill(super::g().chassis);
-            }
-        }
-        if offset >= 0 {
-            return;
-        }
-        // deleting: the row closes up over 300 ms after 180 on the design's (0.2, 0, 0, 1) and
-        // its box fades by the same curve (swipe.js: height and opacity to 0 together)
-        let closed = deleting.map(|at| ease((at.elapsed().as_secs_f32() - 0.18) / 0.30));
-        let gone = closed.unwrap_or(0.);
-        let chassis = super::g().chassis;
-        let cut = (r.x1 + offset + (layout::SEAM * SCALE) as i32).clamp(r.x0, r.x1);
-        let action = Rect::new(cut, r.y0, r.x1, r.y1);
-        plate(cv, action, mix(super::g().fault, chassis, gone));
-        let span = action.width() as f32 / SCALE;
-        if span >= 24. {
-            let mid = (span - 24.) / 2.;
-            let left = cut as f32 / SCALE + mid + (mid.min(24.) - mid) * expansion;
-            let top = (rect.y0 + rect.y1) as f32 / (2. * SCALE) - 12.;
-            cv.set_clip(clip.intersect(bounds(left, top, 24., 24.)));
-            icon(cv, "trash", left, top, 24., mix(super::g().on_fault, chassis, gone));
-            cv.set_clip(clip);
-        }
-        if let Some(t) = closed {
-            let removed = ((r.height() + (layout::SEAM * SCALE) as i32) as f32 * t).round() as i32;
-            for y in r.y0..clip.y1 {
-                let dest = y as usize * cv.w + r.x0 as usize;
-                let from = dest + removed as usize * cv.w;
-                if y + removed < clip.y1 {
-                    cv.px.copy_within(from..from + width, dest);
-                } else {
-                    cv.px[dest..dest + width].fill(chassis);
-                }
-            }
-        }
+    /// The same, where nobody says where it lifted.
+    pub fn lifts(&mut self, now: Instant) -> Option<LetGo> {
+        let Swipe { edge, held, .. } = std::mem::take(self);
+        let (at, held) = edge.at.zip(held.get())?;
+        // (whether it goes is decided by where the finger is, as ever)
+        let (leaves, speed) = edge.release(at);
+        Some(LetGo { leaves, speed, at: held.at, since: held.shown.filter(|_| !held.rests).unwrap_or(now), finger: at, tapped: edge.tapped() })
     }
 }
 
-#[cfg(test)]
+// (its pages are the stores': they are there with `net`)
+#[cfg(all(test, feature = "net"))]
 mod tests {
     use super::*;
-    use crate::faceplate::feel;
+    use crate::{
+        device::{TOUCH_DOWN, TOUCH_MOVE},
+        faceplate::{
+            back,
+            swiped::{comes_back, goes_back, Page},
+            SCALE,
+        },
+        shop::turn::Slide,
+        Canvas,
+    };
+    use std::time::Duration;
 
-    /// swipe.js: crossing the full-swipe line the row leaves with a commit and comes back
-    /// under the finger with a tick; let go while it has left, it is deleted with a commit.
-    #[test]
-    fn a_row_swiped_far_enough_commits_and_back_ticks() {
-        feel::record(true);
-        let row = Rect::new(24, 400, 696, 532);
-        let mut s = SwipeRow::default();
-        s.begin(Some((0, row)), 680, 460, 1_000);
-        let mut felt = Vec::new();
-        let mut t = 1_000;
-        for x in (100..=680).rev().step_by(40) {
-            t += 8_000;
-            s.follow(x, 460, t);
-            felt.extend(feel::take());
+    /// The least an application needs for it.
+    struct App {
+        swipe: Swipe,
+        slide: Option<Slide>,
+        page: Canvas,
+        under: Canvas,
+        glass: Canvas,
+        gone: bool,
+    }
+    impl App {
+        fn new() -> App {
+            let flat = |tone: u32| {
+                let mut c = Canvas::new(crate::W, crate::H);
+                c.px.fill(tone);
+                c
+            };
+            App { swipe: Swipe::default(), slide: None, page: flat(0xFFFF_FFFF), under: flat(0xFF80_8080), glass: flat(0xFFFF_FFFF), gone: false }
         }
-        assert_eq!(felt, ["commit"], "the row leaves");
-        s.follow(600, 460, t + 8_000);
-        assert_eq!(feel::take(), ["tick"], "and comes back under the finger");
-        s.follow(60, 460, t + 16_000);
-        feel::take();
-        assert!(s.release(60, 460, t + 24_000));
-        assert_eq!(feel::take(), ["commit"], "let go: deleted");
-        assert!(s.committed() == Some(0));
-        feel::record(false);
     }
-
-    /// The row follows from where the drag is recognised: the slop does not show as a jump.
-    #[test]
-    fn the_drag_starts_without_the_slop_as_a_jump() {
-        let row = Rect::new(24, 400, 696, 532);
-        let mut s = SwipeRow::default();
-        s.begin(Some((0, row)), 600, 460, 0);
-        // 7 logical px: nothing moves yet
-        assert!(!s.follow(600 - (7. * SCALE) as i32, 460, 8_000));
-        assert_eq!(s.offset.value, 0.);
-        // 12 px: the drag is recognised and the row is 4 px along, not 12
-        assert!(s.follow(600 - (12. * SCALE) as i32, 460, 16_000));
-        assert!((s.offset.value + 4.).abs() < 0.6, "{}", s.offset.value);
-        // and from then on one to one
-        assert!(s.follow(600 - (40. * SCALE) as i32, 460, 24_000));
-        assert!((s.offset.value + 32.).abs() < 0.6, "{}", s.offset.value);
-    }
-
-    /// An open row touched elsewhere, or a list scroll starting on it, closes on `snap`,
-    /// not in one frame; touched again while it closes it is caught where it is.
-    #[test]
-    fn an_open_row_closes_on_its_spring() {
-        let a = Rect::new(24, 400, 696, 532);
-        let b = Rect::new(24, 540, 696, 672);
-        let mut s = SwipeRow::default();
-        s.begin(Some((0, a)), 600, 460, 0);
-        s.follow(500, 460, 16_000);
-        s.follow(400, 460, 32_000);
-        s.release(400, 460, 140_000);
-        s.offset.set(-72.);
-        // another row is touched: the first is still open this frame, closing
-        s.begin(Some((1, b)), 600, 600, 200_000);
-        let (id, _, offset, _) = s.closing.expect("the open row closes in its own slot");
-        assert_eq!(id, 0);
-        assert!(offset.value == -72. && offset.moving() && offset.target == 0.);
-        assert!(s.animating());
-        // touched again while it closes, it is caught where it is
-        s.begin(Some((0, a)), 600, 460, 220_000);
-        assert!(s.closing.is_none() && s.offset.value == -72. && !s.offset.moving());
-        // a vertical start on it lets the list scroll and the row closes on its spring
-        assert!(!s.follow(600, 460 + (20. * SCALE) as i32, 240_000));
-        let (_, _, offset, _) = s.closing.expect("closing");
-        assert!(offset.value == -72. && offset.target == 0.);
-        // and a release outside it does the same
-        let mut s = SwipeRow::default();
-        s.begin(Some((0, a)), 600, 460, 0);
-        s.offset.set(-72.);
-        s.begin(None, 300, 1200, 10_000);
-        assert!(!s.release(300, 1200, 20_000));
-        assert!(s.closing.is_some());
-    }
-
-    /// Let go part way, the speed is the last 100 ms of the touch's own times.
-    #[test]
-    fn the_release_speed_is_read_over_the_window_by_the_touch_times() {
-        let row = Rect::new(24, 400, 696, 532);
-        let mut s = SwipeRow::default();
-        s.begin(Some((0, row)), 600, 460, 0);
-        let mut t = 0;
-        let mut x = 600;
-        for _ in 0..10 {
-            t += 10_000;
-            x -= 8;
-            s.follow(x, 460, t);
+    impl Page for App {
+        fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64, now: Instant) {
+            let (x, y) = (x as f32 / SCALE, y as f32 / SCALE);
+            match kind {
+                TOUCH_DOWN => self.swipe = Swipe::down(x, y, t_us),
+                TOUCH_MOVE => {
+                    self.swipe.moved(x, y, t_us);
+                }
+                _ => {
+                    let l = self.swipe.up(x, y, t_us, now).unwrap();
+                    self.gone = l.leaves;
+                    self.slide = Some(if l.leaves { Slide::leave(l.at, l.speed * SCALE, l.since) } else { Slide::arrive(l.at, l.speed * SCALE, l.since) });
+                }
+            }
         }
-        // 8 device px each 10 ms = 400 logical px a second, leftward
-        let (vx, _) = s.trail.velocity();
-        assert!((vx + 8. / SCALE / 0.01).abs() < 1.0, "{vx}");
-        s.release(x, 460, t + 10_000);
-        assert!(s.offset.target < 0., "a leftward release opens it");
+        fn picture(&mut self, now: Instant) -> Option<f32> {
+            let at = match &mut self.slide {
+                Some(s) => {
+                    s.x.advance(now);
+                    let (at, moves) = (s.x.value, s.x.moving());
+                    if !moves {
+                        self.slide = None;
+                    }
+                    moves.then_some(at)
+                }
+                None => self.swipe.picture(now),
+            };
+            match at {
+                Some(at) => back::lay(&mut self.glass.px, &self.page.px, &self.under.px, at),
+                None => self.glass.copy_rows(if self.gone { &self.under } else { &self.page }, 0, crate::H as i32),
+            }
+            at
+        }
+        fn wants(&self) -> bool {
+            self.slide.is_some() || self.swipe.wants()
+        }
+        fn glass(&self) -> &Canvas {
+            &self.glass
+        }
+        fn whole(&mut self) -> Canvas {
+            let mut c = Canvas::new(crate::W, crate::H);
+            c.copy_rows(if self.gone { &self.under } else { &self.page }, 0, crate::H as i32);
+            c
+        }
     }
 
     #[test]
-    fn a_deleted_row_closes_on_the_designs_curve() {
-        // (0.2, 0, 0, 1) is well ahead of 1 − (1 − t)³ early on
-        assert!(ease(0.2) > 1. - 0.8f32.powi(3));
+    fn a_page_goes_with_a_finger_and_goes_on_without_it() {
+        for x in [4.0, 180.0] {
+            let went = goes_back(App::new, "a page", x, 400.0);
+            assert!(went.uneven < 0.35 * went.before, "{went:?}");
+            comes_back(App::new, "a page that stays", x, 400.0);
+        }
+    }
+
+    /// One on its way is caught where it is seen, by a tap too; a finger that goes up or down is none, and one that was taken away leaves nothing behind.
+    #[test]
+    fn it_begins_where_the_page_is_and_only_across() {
+        let now = Instant::now();
+        let mut s = Swipe::caught(110.0, 400.0, 0, 200.0);
+        assert!(s.has() && s.wants());
+        assert_eq!(s.moved(113.0, 400.0, 16_000), Moved::Goes);
+        assert!((s.picture(now + Duration::from_secs(1)).unwrap() - 206.0).abs() < 0.1 && !s.wants(), "under the finger, and there it rests");
+        assert_eq!(s.moved(124.0, 400.0, 320_000), Moved::Goes);
+        assert!(s.wants());
+        let l = s.up(124.0, 400.0, 900_000, now + Duration::from_secs(2)).unwrap();
+        assert!(!l.tapped && !l.leaves && l.at == 206.0 && l.since == now + Duration::from_secs(1), "from where it was seen last: {l:?}");
+        assert!(!s.has() && !s.may());
+        let tapped = Swipe::caught(110.0, 400.0, 0, 200.0).up(111.0, 400.0, 60_000, now).unwrap();
+        assert!(tapped.tapped && !tapped.leaves && tapped.at == 200.0);
+        for (dx, dy) in [(4.0, 30.0), (-40.0, 3.0)] {
+            let mut s = Swipe::down(180.0, 400.0, 0);
+            assert_eq!(s.moved(180.0 + dx, 400.0 + dy, 16_000), Moved::Not);
+            assert!(!s.may() && s.moved(300.0, 400.0 + dy, 32_000) == Moved::Not && s.up(300.0, 400.0, 40_000, now).is_none());
+        }
+        // (one that is still on its way in waits where it is until the finger has gone as far)
+        let mut s = Swipe::down(100.0, 400.0, 0);
+        assert_eq!(s.moved(120.0, 400.0, 16_000), Moved::Begins);
+        s.begins_at(240.0);
+        assert_eq!(s.picture(now + Duration::from_secs(1)), Some(240.0));
+        s.moved(290.0, 400.0, 48_000);
+        assert_eq!(s.picture(now + Duration::from_secs(2)), Some(380.0));
+        let mut s = Swipe::down(180.0, 400.0, 0);
+        assert!(s.may() && s.moved(230.0, 401.0, 16_000) == Moved::Begins && s.picture(now).is_some());
+        s.none();
+        assert!(!s.has() && s.picture(now).is_none() && s.lifts(now).is_none());
     }
 }

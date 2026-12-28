@@ -174,7 +174,7 @@ pub fn sample(installed: &[Installed]) -> Report {
 /// Read live memory status from `/dev/violet/sys memory`, or fixed sample data
 /// off the phone (matching `faceplate::device_name()`).
 pub fn read(installed: &[Installed]) -> Option<Report> {
-    if cfg!(any(test, target_os = "macos")) {
+    if cfg!(any(test, not(target_env = "musl"))) {
         return Some(sample(installed));
     }
     parse(&violet::sys("memory"), installed)

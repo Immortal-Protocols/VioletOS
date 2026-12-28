@@ -285,7 +285,18 @@ fn app_sign(cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32, ink: Color) 
     }
 }
 
-
+/// The sign of a phone that has no picture, `blur` points out of focus as a picture would be. If it is still being drawn (`t`, as in
+/// `sign`) that goes on; then it rests.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_out_of_focus(cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32, blur: f32, t: f64, ink: Color) {
+    let rests = t >= DRAWN as f64 / PER_SECOND;
+    if super::pics::step(blur) == 0 {
+        return sign(cv, name, x, y, side, t, rests, ink);
+    }
+    focus::soft(cv, st::rect(x - 4.0, y - 4.0, side + 8.0, side + 8.0), blur, 1.0, ink, |own, dx, dy| {
+        sign(own, name, x + dx as f32 / SCALE, y + dy as f32 / SCALE, side, t, rests, 0xFFFFFFFF);
+    });
+}
 /// A sign is drawn in so many pictures, and so many of them a second.
 const DRAWN: usize = 7;
 const PER_SECOND: f64 = 10.0;

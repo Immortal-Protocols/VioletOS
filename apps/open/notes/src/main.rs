@@ -18,7 +18,7 @@ use violet::faceplate::{
     parts::{self, Tone, FULL, H, TOP, W},
     studio as st,
     spring::Glide,
-    page_swipe::{Moved, Swipe},
+    swipe::{Moved, Swipe},
     taken::{Did, Taken},
     tokens::{self, gesture, layout, size, space},
     Style, Typography,
@@ -406,7 +406,7 @@ struct Notes {
     down: Option<Down>,
     pane: Option<Pane>,
     /// The finger that came down on the strip at the left edge of a note, from which the note is
-    /// drawn back: every picture says where that is then (violet::faceplate::page_swipe).
+    /// drawn back: every picture says where that is then (violet::faceplate::swipe).
     back: Swipe,
     /// The list under a note, as a picture, and what it shows.
     under: Canvas,
