@@ -358,6 +358,7 @@ fn save_at(root: &Path, p: &Project) -> Result<()> {
 }
 /// The UI calls this only after its Install button is pressed.
 pub fn install(plan: &InstallPlan) -> std::result::Result<(), String> {
+    let _writer = crate::llm::writer_guard()?;
     let p = &plan.project;
     let old = current(&p.name)?;
     let repo = repo(&p.name)?;

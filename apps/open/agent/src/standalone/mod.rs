@@ -491,7 +491,7 @@ impl Page {
 }
 
 /// Continue into the Mac client only when explicitly selected.
-pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool) {
+pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, _owner: &crate::llm::Owner) {
     let (tx, rx) = mpsc::sync_channel(32);
     let mut page = Page::new(auth::account(), paired);
     let mut cancel = Arc::new(AtomicBool::new(false));

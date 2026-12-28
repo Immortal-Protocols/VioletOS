@@ -204,6 +204,7 @@ fn save_json(path: &Path, value: &Value) -> super::Result<()> {
 /// bundle matches. Neither a public source file nor a guessed app name grants
 /// ownership. A changed history reference remains a conflict.
 fn recover_at(root: &Path, app: &Path, repo: &Path, name: &str) -> super::Result<bool> {
+    let _writer = crate::llm::writer_guard()?;
     let pending = pending_path(root, name)?;
     let bytes = match fs::read(&pending) {
         Ok(b) => b,
@@ -466,6 +467,7 @@ impl Plan {
     }
 }
 pub fn install(plan: &Plan) -> Result<(), String> {
+    let _writer = crate::llm::writer_guard()?;
     let old = current(&plan.source.name)?;
     let repo = repo(&plan.source.name)?;
     plan.validate(old.as_ref(), super::history::head(&repo)?.as_deref())?;
@@ -564,6 +566,7 @@ mod tests {
         assert!(check_manifest(&changed).is_err());
     }
     fn fixture() -> std::path::PathBuf {
+        crate::llm::test_owner();
         let root = std::env::temp_dir().join(format!(
             "native-recovery-{}",
             secure::hex(&secure::random::<8>())

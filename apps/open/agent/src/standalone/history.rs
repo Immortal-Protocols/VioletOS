@@ -325,6 +325,7 @@ pub fn checkpoint(
     old: Option<&Snapshot>,
     expected: Option<&str>,
 ) -> Result<Option<String>> {
+    let _writer = crate::llm::writer_guard()?;
     let actual = head(repo)?;
     if actual.as_deref() != expected {
         return Err("History changed. Prepare the request again.");
@@ -349,6 +350,7 @@ pub fn record(
     expected: Option<&str>,
     restored: Option<&str>,
 ) -> Result<String> {
+    let _writer = crate::llm::writer_guard()?;
     fs::create_dir_all(repo.join("refs/heads")).map_err(|_| "Couldn’t create project history.")?;
     let path = repo.join(format!("{REF}.lock"));
     let mut lock = fs::OpenOptions::new()
@@ -418,6 +420,7 @@ mod tests {
         Snapshot::python(&Project::from_args(&json!({"name":"counter","title":title,"source":format!("#!/bin/python3\n{text}\n"),"capabilities":cap})).unwrap())
     }
     fn temp() -> PathBuf {
+        crate::llm::test_owner();
         std::env::temp_dir().join(format!(
             "violet-git-{}",
             secure::hex(&secure::random::<8>())

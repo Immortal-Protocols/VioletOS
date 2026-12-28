@@ -2741,13 +2741,17 @@ fn draw_lines(c: &mut Canvas, fonts: &Fonts, a: &Agent) {
 }
 
 fn main() {
+    let model_owner = match llm::Owner::acquire() {
+        Ok(owner) => owner,
+        Err(e) => { println!("agent: private model listener unavailable: {e}"); return; }
+    };
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
     let fonts = Fonts::load();
     let saved = Saved::load();
     if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1") {
         violet::sys("set agent.mode text");
-        standalone::run(&mut screen, &ui, &fonts, saved.peer.is_some());
+        standalone::run(&mut screen, &ui, &fonts, saved.peer.is_some(), &model_owner);
         violet::sys("set agent.mode mac");
     }
     let typography = violet::faceplate::Typography::load();
@@ -2929,10 +2933,13 @@ fn main() {
     a.receive_handoff();
     let mut touch_start=None;
     a.connect();
-    {
+    let _model_server = {
         let (submit, cancel) = (a.tx.clone(), a.tx.clone());
-        llm::serve(move |r| submit.send(Msg::Llm(r)).is_ok(), move |id| { let _ = cancel.send(Msg::LlmCancel(id)); });
-    }
+        match llm::serve(&model_owner, move |r| submit.send(Msg::Llm(r)).is_ok(), move |id| { let _ = cancel.send(Msg::LlmCancel(id)); }) {
+            Ok(server) => server,
+            Err(e) => { println!("agent: model service unavailable: {e}"); return; }
+        }
+    };
     {
         let (submit, cancel) = (a.tx.clone(), a.tx.clone());
         glass::serve(
