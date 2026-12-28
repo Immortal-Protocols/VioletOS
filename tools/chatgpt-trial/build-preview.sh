@@ -8,4 +8,5 @@ export VIOLET_CHATGPT_TRIAL=1 VIOLET_OPEN_LDSO=1
 git apply --check tools/chatgpt-trial/preview.patch
 git apply tools/chatgpt-trial/preview.patch
 trap 'git apply -R tools/chatgpt-trial/preview.patch' EXIT
-make qemu-image
+make setup
+build/sel4/venv/bin/python targets/qemu64/stack.py --out "${2:-$PWD/build/direct-preview}"

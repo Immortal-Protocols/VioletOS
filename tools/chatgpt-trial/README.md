@@ -19,8 +19,8 @@ export VIOLET_CHATGPT_TRIAL=1 VIOLET_OPEN_LDSO=1
 # Emulator only. Keep this patch out of both phone builds and the regular test images.
 tools/chatgpt-trial/build-preview.sh "$bundle"
 umask 077
-export VIOLET_EMULATOR_DISK="$PWD/build/violet-chat.disk"
-VIOLET_EMULATOR_BUNDLE="violet-auth:Violet Sign In=$bundle" make emulator
+make build/sel4/viewer
+python3 tools/chatgpt-trial/run-preview.py --bundle "$bundle" --disk "$PWD/build/violet-chat.disk"
 
 ```
 
