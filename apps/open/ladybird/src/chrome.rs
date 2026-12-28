@@ -473,12 +473,10 @@ pub fn draw_top_bar(
         let s: String = shown.into_iter().collect();
         if s.is_empty() {
             fonts.label(cv, t.label, "Search or enter URL", text_x, text_y, b.ink_3);
-            cv.fill(fp::bounds(text_x, text_y - 1.0, 2.0, t.label.line + 2.0), b.accent);
         } else {
             fonts.label(cv, t.label, &s, text_x, text_y, b.ink_1);
-            let caret_x = text_x + fonts.width(t.label, &s) + 1.0;
-            cv.fill(fp::bounds(caret_x, text_y - 1.0, 2.0, t.label.line + 2.0), b.accent);
         }
+        violet::select::behind(cv, fonts, t.label, &s, text_x, text_y, b.accent);
     } else if !tab.status.is_empty() {
         parts::clip(cv, fonts, t.label, &tab.status, text_x, text_y, text_w, b.ink_2);
     } else if has_web {
@@ -653,7 +651,7 @@ pub fn draw_form_bar(
     if value.is_empty() {
         let ph = if placeholder.is_empty() { "Type here" } else { placeholder };
         parts::clip(cv, fonts, t.label, ph, fx + space::S12, text_y, fw - space::S24, b.ink_3);
-        cv.fill(fp::bounds(fx + space::S12, text_y - 1.0, 2.0, t.label.line + 2.0), b.accent);
+        violet::select::behind(cv, fonts, t.label, "", fx + space::S12, text_y, b.accent);
     } else {
         let mut shown: Vec<char> = value.chars().collect();
         while fonts.width(t.label, &shown.iter().collect::<String>()) > fw - space::S24 - 6.0 && !shown.is_empty() {
@@ -661,8 +659,7 @@ pub fn draw_form_bar(
         }
         let s: String = shown.into_iter().collect();
         fonts.label(cv, t.label, &s, fx + space::S12, text_y, b.ink_1);
-        let caret_x = fx + space::S12 + fonts.width(t.label, &s) + 1.0;
-        cv.fill(fp::bounds(caret_x, text_y - 1.0, 2.0, t.label.line + 2.0), b.accent);
+        violet::select::behind(cv, fonts, t.label, &s, fx + space::S12, text_y, b.accent);
     }
 }
 

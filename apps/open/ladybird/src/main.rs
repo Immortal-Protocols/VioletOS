@@ -4420,6 +4420,9 @@ fn main() {
     let mut pending_dirty = Dirty::None;
     loop {
         let timeout = pending.or_else(|| b.wait()).unwrap_or(Duration::from_millis(80));
+        // (while one writes the caret goes and comes)
+        let writes = !matches!(b.edit, EditMode::None);
+        let timeout = if writes { timeout.min(violet::select::behind_turns().0) } else { timeout };
         let mut next = match msg_rx.recv_timeout(timeout) {
             Ok(m) => Some(m),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -4433,6 +4436,9 @@ fn main() {
         pending_dirty = Dirty::None;
         pending = None;
         dirty.merge(b.step());
+        if writes && violet::select::behind_turns().1.is_some() {
+            dirty.merge(Dirty::Full);
+        }
 
         while let Some(msg) = next {
             match msg {

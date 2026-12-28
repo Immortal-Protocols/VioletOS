@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use keyboard::{Key, Keyboard};
 use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::faceplate::{self as fp, tokens::gesture, Typography};
+use violet::select::{Did, Field};
 use violet::{colors::*, mix, rgb, Canvas, Fonts, Rect, Screen, W};
 
 const SAVED: &str = "/data/bitchat";
@@ -81,7 +82,11 @@ struct App {
     clock_known: bool,
     down: bool,
     typing: bool,
+    /// Another application is in front: what somebody writes is said at the phone's top edge.
+    behind: bool,
     text: String,
+    /// The caret of what is written, and what is taken of it (Studio's).
+    field: Field,
     keyboard: Keyboard,
     pressed: Option<Hit>,
     last_announce: Instant,
@@ -99,6 +104,9 @@ struct App {
     pinned: bool,
     finger: Option<Finger>,
     send_down: bool,
+    /// The key that sends grows out of the field while there is something to send, and goes back into it; and it gives under the finger as every key.
+    sends: fp::spring::Glide,
+    presses: fp::parts::Presses,
     laid: studio::Laid,
     /// Which lines, how many near and which quiet line `laid` was laid out for.
     laid_for: Option<(usize, usize, Option<String>)>,
@@ -124,6 +132,8 @@ fn now_ms() -> u64 {
 
 impl App {
     fn new(studio: bool, city: usize) -> Self {
+        let field = Field::new(MAX_TEXT).without_ring();
+        field.awake(false);
         Self {
             host: ble::Host::new("VioletOS"),
             me: None,
@@ -136,7 +146,9 @@ impl App {
             clock_known: false,
             down: false,
             typing: false,
+            behind: false,
             text: String::new(),
+            field,
             keyboard: Keyboard::default(),
             pressed: None,
             last_announce: Instant::now(),
@@ -144,12 +156,14 @@ impl App {
             status: String::new(),
             nearby: Vec::new(),
             studio,
-            keys: keyboard::SystemKeyboard::with_action("send"),
+            keys: keyboard::SystemKeyboard::with_action("send").leading(),
             keys_shown: false,
             flow: fp::scroll::Scroller::new(1.0, 0.0),
             pinned: true,
             finger: None,
             send_down: false,
+            sends: fp::spring::Glide::at(0.0),
+            presses: fp::parts::Presses::default(),
             laid: studio::Laid::default(),
             laid_for: None,
             city,
@@ -347,6 +361,9 @@ impl App {
                 println!("bitchat: <{}> {}", peer.nickname, text);
                 let from = peer.nickname.clone();
                 let at = self.seconds();
+                if self.behind {
+                    violet::sys(&format!("notify {from}: {text}"));
+                }
                 self.lines.push(Line { from, text, mine: false, at });
             }
             proto::LEAVE => {
@@ -447,17 +464,14 @@ impl App {
     /// Where the room for the page and its foot ends: the bottom edge, or the keyboard's top
     /// while it is up (it rises and falls on the system's one movement).
     fn floor(&self) -> f32 {
-        if self.keys_shown {
-            800.0 - violet::keyboard::HEIGHT * self.keys.up()
-        } else {
-            800.0
-        }
+        // (where the keys are drawn, on whole pixels: the field rides on them)
+        if self.keys_shown && self.keys.in_view() { self.keys.top().min(800.0) } else { 800.0 }
     }
 
     /// The line where the conversation would be when nothing is said: why, or nobody near.
     fn quiet(&self) -> Option<String> {
         Some(if self.down {
-            "Bluetooth is off. It starts with Wi-Fi: join a network.".to_string()
+            "Bluetooth is off. It starts once you join a Wi-Fi network.".to_string()
         } else if !self.status.is_empty() {
             self.status.clone()
         } else if !self.host.ready {
@@ -510,7 +524,7 @@ impl App {
                     self.say();
                 }
             } else {
-                self.keys.press(k, &mut self.text, MAX_TEXT);
+                self.field.press(&mut self.keys, k, &mut self.text, MAX_TEXT);
             }
         }
         any
@@ -521,6 +535,7 @@ impl App {
             return;
         }
         self.typing = on;
+        self.field.awake(on);
         if on {
             self.keys.show();
             self.keys_shown = true;
@@ -534,10 +549,22 @@ impl App {
         let (x, y) = (e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE);
         let now = Instant::now();
         let stamp = fp::scroll::stamp(e.t_us, now);
+        let on_keys = match e.kind {
+            TOUCH_DOWN => self.typing && self.keys_shown && e.y >= violet::keyboard::TOP,
+            _ => self.finger.is_some_and(|f| f.on_keys),
+        };
+        // a finger on what is written: it puts the caret there, or takes a word
+        if let Some(did) = (!on_keys).then(|| self.field.touch(&mut self.text, e.kind, x, y)).flatten() {
+            self.let_go();
+            if matches!(did, Did::Caret(_)) {
+                self.type_on(true);
+            }
+            return true;
+        }
         match e.kind {
             TOUCH_DOWN => {
-                if self.typing && self.keys_shown && e.y >= violet::keyboard::TOP {
-                    let keys = self.keys.touch(TOUCH_DOWN, e.x, e.y, &self.text);
+                if on_keys {
+                    let keys = self.keys.touch(TOUCH_DOWN, e.x, e.y, &self.before());
                     self.apply(keys);
                     self.finger = Some(Finger { x, y, hit: studio::Hit::Page, on_keys: true, moved: false, scrolling: false });
                     return true;
@@ -554,7 +581,7 @@ impl App {
             TOUCH_MOVE => {
                 let Some(mut f) = self.finger else { return false };
                 if f.on_keys {
-                    let keys = self.keys.touch(TOUCH_MOVE, e.x, e.y, &self.text);
+                    let keys = self.keys.touch(TOUCH_MOVE, e.x, e.y, &self.before());
                     self.apply(keys);
                     return true;
                 }
@@ -573,7 +600,7 @@ impl App {
                 let Some(f) = self.finger.take() else { return false };
                 self.send_down = false;
                 if f.on_keys {
-                    let keys = self.keys.touch(TOUCH_UP, e.x, e.y, &self.text);
+                    let keys = self.keys.touch(TOUCH_UP, e.x, e.y, &self.before());
                     self.apply(keys);
                     return true;
                 }
@@ -596,23 +623,51 @@ impl App {
         true
     }
 
-    /// Whether anything of Messages moves this frame.
-    fn moving(&self) -> bool {
-        self.studio && (self.keys.moving() || self.flow.moving())
+    /// What stands before the caret: by that the keyboard weighs a touch.
+    fn before(&self) -> String {
+        self.field.before(&self.text).to_string()
+    }
+    /// The page lets go of the finger that is down: the words have it, or nobody any more.
+    fn let_go(&mut self) {
+        if self.finger.take().is_some_and(|f| !f.on_keys) {
+            self.flow.cancel(Instant::now());
+        }
+        self.send_down = false;
     }
 
-    /// One frame of what moves: the keyboard, a page let go.
-    fn advance(&mut self) {
-        if self.keys.moving() {
-            self.keys.advance(violet::frame::time());
+    /// Whether anything of Messages moves this frame.
+    fn moving(&self) -> bool {
+        self.studio && (self.keys.moving() || self.flow.moving() || self.field.moving() || self.sends.moving() || self.presses.moving() || (self.sends.target > 0.5) != self.can_send())
+    }
+    /// One turn of the loop for what is written: true when it is to be drawn again.
+    fn write(&mut self) -> bool {
+        let moves = self.field.step(&self.text, &self.keys);
+        if self.field.took() {
+            self.let_go();
         }
-        if self.flow.moving() && self.finger.is_none() {
-            self.flow.step(Instant::now());
+        moves
+    }
+
+    /// What moves as it is in the frame that is drawn now: the keyboard, the page under a finger (where that was at the frame's own moment, violet's scroll.rs) or let go.
+    fn advance(&mut self) {
+        let now = violet::frame::time();
+        if self.keys.moving() {
+            self.keys.advance(now);
+        }
+        let to = f32::from(u8::from(self.can_send()));
+        if self.sends.target != to {
+            self.sends.to(to, to > 0.5, 0.0, now);
+        }
+        if self.sends.moving() {
+            self.sends.advance(now);
+        }
+        if self.flow.moving() {
+            self.flow.step(now);
             let (_, most) = studio::room(&self.laid, self.floor());
-            if !self.flow.moving() {
+            if self.finger.is_none() && !self.flow.moving() {
                 self.pinned = self.flow.offset() >= most - 0.5;
             }
-        } else if self.finger.is_none() && !self.flow.moving() {
+        } else if self.finger.is_none() {
             let (_, most) = studio::room(&self.laid, self.floor());
             if !self.pinned && self.flow.offset() >= most - 0.5 {
                 self.pinned = true;
@@ -632,12 +687,12 @@ impl App {
             floor: self.floor(),
             text: &self.text,
             typing: self.typing,
-            can_send: self.can_send(),
-            send_down: self.send_down,
+            sends: self.sends.value,
+            held: self.presses.of(0, self.send_down),
         };
-        studio::draw(c, t, &page);
+        self.field.around(c, t, &self.text, |c| studio::draw(c, t, &page));
         if self.keys_shown && self.keys.in_view() {
-            self.keys.draw(c, f);
+            self.keys.draw_grey(c, f);
         }
     }
 
@@ -809,6 +864,9 @@ fn fixture(app: &mut App, text: &str) {
 }
 
 fn main() {
+    // (white in the light, in the tones of the look that is worn; in the dark every grey for the dark's)
+    fp::look::dark_by_exchange();
+    fp::look::by_day();
     let mut screen = Screen::open().expect("no screen");
     let fonts = Fonts::load();
     let type_ = Typography::load();
@@ -885,6 +943,8 @@ fn main() {
     }
     let mut dirty = true;
     let mut retried = Instant::now();
+    // a frame was said to be due as the loop went to sleep (`due` says "now" once for each)
+    let mut due_now = false;
     loop {
         // Everything the host wants to send, one packet per write.
         while let Some(p) = app.host.out.pop_front() {
@@ -902,16 +962,32 @@ fn main() {
                 break;
             }
         }
-        if dirty {
+        // (while something moves a frame is drawn when one is due, however many touches came since the last one)
+        let early = if dirty && app.moving() && !std::mem::take(&mut due_now) { violet::frame::due() } else { Duration::ZERO };
+        if dirty && early.is_zero() {
+            app.advance();
             app.draw(&mut c, &fonts, &type_);
             screen.show_all(&c);
             dirty = false;
+        } else if app.studio && !dirty {
+            // (the caret, as it goes and comes: nothing else is drawn for it)
+            for part in app.field.lives(&app.text) {
+                c.set_clip(part);
+                app.draw(&mut c, &fonts, &type_);
+                c.reset_clip();
+                screen.show(&c, part);
+            }
         }
         // (in Studio a keyboard or a page on its way asks for frames; a key held asks for its repeat)
-        let wait = if app.moving() {
-            violet::frame::due()
-        } else if let Some(at) = app.keys.next_tick().filter(|_| app.studio && app.typing) {
-            at.saturating_duration_since(Instant::now())
+        let wait = if !early.is_zero() {
+            early
+        } else if app.moving() {
+            let due = violet::frame::due();
+            due_now = due.is_zero();
+            due
+        } else if app.studio && app.typing {
+            let key = app.keys.next_tick().map(|at| at.saturating_duration_since(Instant::now()));
+            key.into_iter().chain([app.field.wait()]).fold(Duration::from_secs(1), Duration::min)
         } else {
             Duration::from_secs(1)
         };
@@ -925,12 +1001,15 @@ fn main() {
             match input {
                 Input::Touch(e) if e.kind == violet::device::TEXT || e.kind == violet::device::KEY_DOWN => dirty |= app.hardware(&e),
                 Input::Touch(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
-                    app.keys.cancel_emoji_touch();
-                    app.finger = None;
+                    app.keys.cancel();
+                    app.field.cancel();
+                    app.let_go();
+                    app.behind = true;
                 }
                 Input::Touch(e) if app.studio => dirty |= app.touch_studio(&e),
                 Input::Touch(e) => dirty |= app.touch_classic(e.kind, e.x, e.y),
                 Input::Focus => {
+                    app.behind = false;
                     // a setting of Design may have changed while another application was in front
                     fp::refresh();
                     app.studio = fp::studio::on();
@@ -963,10 +1042,8 @@ fn main() {
         }
         if app.studio {
             let (keys, redraw) = app.keys.tick();
-            dirty |= app.apply(keys) | redraw;
-            let moving = app.moving();
-            app.advance();
-            dirty |= moving;
+            dirty |= app.apply(keys) | redraw | app.write();
+            dirty |= app.moving();
         }
         if hci.is_some() && app.down && retried.elapsed() > Duration::from_secs(3) {
             // Start over now and then: Radio may have the chip running by now
@@ -990,6 +1067,180 @@ mod tests {
     use super::*;
     use violet::device::{KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, TEXT};
     use violet::keyboard::{Key as SystemKey, Page};
+
+    /// Messages with somebody who writes in it. `BITCHAT_SHOTS=DIR` writes its pictures.
+    fn writes(text: &str) -> (App, Canvas) {
+        let mut app = App::new(true, 0);
+        app.host.ready = true;
+        app.me = Some(proto::Identity::new(&[1; 32], &[2; 32]));
+        app.text = text.into();
+        (app, Canvas::new(violet::W, violet::H))
+    }
+    fn goes(app: &mut App, cv: &mut Canvas, ms: u64) {
+        let (old, f, end) = (Fonts::faceplate(), Typography::load(), Instant::now() + Duration::from_millis(ms));
+        while Instant::now() < end {
+            let (keys, _) = app.keys.tick();
+            app.apply(keys);
+            app.write();
+            app.advance();
+            app.draw(cv, &old, &f);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    fn shot(cv: &Canvas, name: &str) {
+        let Ok(dir) = std::env::var("BITCHAT_SHOTS") else { return };
+        let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+        out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+        std::fs::write(format!("{dir}/messages-{name}.ppm"), out).unwrap();
+    }
+    fn finger(app: &mut App, kind: u16, x: f32, y: f32) {
+        app.touch_studio(&violet::Event { t_us: 0, kind, code: 0, x: fp::px(x), y: fp::px(y), value: 0 });
+    }
+    fn tap(app: &mut App, x: f32, y: f32) {
+        finger(app, TOUCH_DOWN, x, y);
+        finger(app, TOUCH_UP, x, y);
+    }
+
+    /// The field goes up with the keyboard and what stands in it goes with it to the pixel: what could be written, and what is.
+    #[test]
+    fn what_stands_in_the_field_rides_with_it() {
+        let _look = fp::look::hold_worn();
+        let f = Typography::load();
+        for text in ["", "Is the north exit open?"] {
+            let (mut app, mut cv) = writes(text);
+            let place = |app: &App| fp::px(studio::field_top(app.floor()));
+            // (as wide as the words: behind them stands the caret)
+            let wide = f.width(studio::field_style(), if text.is_empty() { studio::PLACEHOLDER } else { text }) - 1.0;
+            let words = |top: i32| Rect::new(fp::px(36.0), top + 16, fp::px(36.0 + wide), top + 88);
+            let rests = |app: &mut App, name: &str| {
+                let mut cv = Canvas::new(violet::W, violet::H);
+                goes(app, &mut cv, 60);
+                shot(&cv, &format!("{name}{}", if text.is_empty() { "" } else { "-words" }));
+                (cv, place(app))
+            };
+            let down = rests(&mut app, "down");
+            tap(&mut app, 280.0, 760.0);
+            assert!(app.typing, "a tap in it brings the keyboard");
+            while app.keys.moving() {
+                goes(&mut app, &mut cv, 4);
+            }
+            let up = rests(&mut app, "up");
+            assert!(down.1 - up.1 > 400);
+            // (its ground is a shade darker while one writes: each way has the picture it ends with)
+            for (on, (still, top)) in [(false, &down), (true, &up)] {
+                app.type_on(on);
+                let mut halves = 0;
+                while app.keys.moving() {
+                    goes(&mut app, &mut cv, 4);
+                    let at = place(&app);
+                    assert_eq!(violet::still::differs(still, words(*top), &cv, (0, at - top)), None, "{text:?}, at {at}");
+                    halves += at % 2;
+                }
+                assert!(halves > 3, "it stood on half points on the way: {halves}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_one_writes_can_be_taken_hold_of() {
+        use violet::select::Word;
+        let _look = fp::look::hold_worn();
+        violet::clip::own("south");
+        let f = Typography::load();
+        let (mut app, mut cv) = writes("Is the north exit open?");
+        goes(&mut app, &mut cv, 30);
+        // (behind the last word: near the caret a touch would bring its words)
+        tap(&mut app, 280.0, 760.0);
+        goes(&mut app, &mut cv, 700);
+        let y = studio::field_top(app.floor()) + 28.0;
+        let on = |app: &App, word: &str| 36.0 + f.width(studio::field_style(), &app.text[..app.text.find(word).unwrap()]) + 10.0;
+        // the caret goes where one touches, and what is written goes there
+        let x = on(&app, "exit");
+        tap(&mut app, x - 9.0, y);
+        goes(&mut app, &mut cv, 400);
+        app.apply("old ".chars().map(SystemKey::Typed).collect());
+        assert_eq!(app.text, "Is the north old exit open?");
+        // two taps take a word, and another one takes its place
+        goes(&mut app, &mut cv, 200);
+        let x = on(&app, "north");
+        for _ in 0..2 {
+            tap(&mut app, x, y);
+            goes(&mut app, &mut cv, 40);
+        }
+        goes(&mut app, &mut cv, 400);
+        assert_eq!(app.field.taken(&app.text), "north");
+        shot(&cv, "taken");
+        let (px, py) = app.field.word_at(Word::Paste).expect("it can be put in");
+        tap(&mut app, px, py);
+        assert_eq!(app.text, "Is the south old exit open?");
+        // the page beside it is the page's: a tap there lets the keyboard go
+        goes(&mut app, &mut cv, 300);
+        tap(&mut app, 180.0, 200.0);
+        assert!(!app.typing && app.text == "Is the south old exit open?");
+        // sent, the field is empty and one writes on in it
+        app.type_on(true);
+        app.apply(vec![SystemKey::Go]);
+        assert!(app.text.is_empty() && app.lines.last().is_some_and(|l| l.mine && l.text == "Is the south old exit open?"));
+        app.apply(vec![SystemKey::Char('o'), SystemKey::Char('k')]);
+        assert_eq!(app.text, "ok");
+    }
+
+    /// `SHOTS=DIR cargo test -p bitchat pictures`: the page in every state, with DARK=1 in the dark.
+    #[test]
+    fn pictures() {
+        use fp::kit::shots;
+        if !shots::wanted() {
+            return;
+        }
+        let _look = fp::look::hold_worn();
+        let talk = [
+            ("Kemal", "Anyone at the market? The bakery stand has bread left.", 42),
+            ("Kemal", "Closing in twenty minutes.", 41),
+            ("", "On my way, thanks!", 40),
+            ("Ada", "Water point at the station works again.", 12),
+            ("Bartholomew Fitzgerald of the north gate and its surroundings", "Can confirm, just filled two bottles.", 9),
+            ("", "Good to know. Is the north exit open?", 8),
+            ("Ada", "Yes, both exits.", 7),
+            ("", "Ok", 7),
+            ("", "Then I come round by the bridge and bring the canister, the blue one, and two cups for whoever is there", 6),
+        ];
+        let shoot = |name: &str, many: usize, change: &dyn Fn(&mut App, &mut Canvas)| {
+            let (mut app, mut cv) = writes("");
+            shots::wear(&[]);
+            app.host.ready = true;
+            for (who, text, ago) in talk.iter().take(many) {
+                app.lines.push(Line { from: who.to_string(), text: text.to_string(), mine: who.is_empty(), at: 1_000_000 - ago * 60 });
+            }
+            change(&mut app, &mut cv);
+            goes(&mut app, &mut cv, 60);
+            shots::keep(&format!("messages-{name}"), &cv);
+        };
+        shoot("1-talk", 9, &|_, _| {});
+        shoot("2-top", 9, &|a, _| { a.pinned = false; a.flow.set(0.0) });
+        shoot("3-nobody", 0, &|_, _| {});
+        shoot("4-off", 0, &|a, _| a.down = true);
+        shoot("5-writing", 9, &|a, cv| { a.text = "Is the north exit open on Sunday as well, and until when?".into(); a.type_on(true); goes(a, cv, 900) });
+    }
+
+    /// Send is a key like every other: it does its work as the finger lifts on it, and none where that slid off.
+    #[test]
+    fn a_message_goes_as_the_finger_lifts() {
+        let _look = fp::look::hold_worn();
+        let (mut app, mut cv) = writes("On my way");
+        app.type_on(true);
+        goes(&mut app, &mut cv, 700);
+        let (x, y) = (312.0, 800.0 - 12.0 - 14.0 - 19.0);
+        assert_eq!(app.keys.key_at(fp::px(x), fp::px(y)), Some(SystemKey::Go));
+        finger(&mut app, TOUCH_DOWN, x, y);
+        assert!(app.lines.is_empty());
+        for n in 1..=12 {
+            finger(&mut app, TOUCH_MOVE, x, y - 8.0 * n as f32);
+        }
+        finger(&mut app, TOUCH_UP, x, y - 96.0);
+        assert_eq!((app.lines.len(), app.text.as_str()), (0, "On my way"));
+        tap(&mut app, x, y);
+        assert_eq!((app.lines.len(), app.text.as_str()), (1, ""));
+    }
 
     #[test]
     fn hardware_emoji_search_cannot_edit_or_send_the_draft() {

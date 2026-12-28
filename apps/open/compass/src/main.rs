@@ -56,6 +56,9 @@ impl View {
 /// move what moves, draw when something changed (in Studio only what changed), and hand every
 /// touch to the screen. The design is chosen again each time the Compass comes to the front.
 fn main() {
+    // (white in the light, in the tones of the look that is worn; in the dark every grey for the dark's)
+    fp::look::dark_by_exchange();
+    fp::look::by_day();
     let mut screen = Screen::open().expect("display");
     let input = violet::events().expect("input");
     let mut cv = screen.canvas();

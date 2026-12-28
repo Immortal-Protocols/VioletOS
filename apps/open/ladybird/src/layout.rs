@@ -197,7 +197,8 @@ pub fn paint_page<'a, F>(
                     }
                     let shown: String = chars.into_iter().collect();
                     let end = f.draw(c, &shown, inner.x0 + 8, base, rgb(0x14, 0x14, 0x18));
-                    c.fill(Rect::new(end + 2, base - f.ascent(), end + 5, base - f.descent()), accent);
+                    // (as every caret on the phone: 2 points wide, a little higher than the letters, its middle on theirs)
+                    c.round_rect(Rect::new(end + 2, base - 28, end + 6, base + 8), 2.0, accent);
                 }
             }
             Item::Text { x, baseline, text, size, bold, color } => {

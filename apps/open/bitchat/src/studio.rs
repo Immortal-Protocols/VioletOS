@@ -1,91 +1,56 @@
-//! (9 Dec) Messages in Studio: bitchat's one public conversation as the design draws it (faceplate
-//! 93a3fda os/apps/messages.js, os/looks.css `.mg-*`, interactions.messages; the reference picture
-//! handoff/screens/owner-messages). One page: the head as every first page has it (the name, how
-//! many phones are near as the figure, what that counts), then the conversation: theirs on the left
-//! in the tiles' grey with the sender's name over the first of a run, yours on the right in black;
-//! a time between runs more than five minutes apart; at the foot one field with the black send key
-//! inside its end. With nothing said and nobody near, one quiet line where the conversation would be.
+//! Messages in the phone's own look (Studio): bitchat's one public conversation. One page: its name, how many phones are near as the figure, then the conversation: theirs on the left
+//! in the tiles' grey with the sender's name over the first of a run, yours on the right in black; a time between runs more than five minutes apart; at the foot one field with the black
+//! key that sends inside its end. With nothing said and nobody near, one quiet line where the conversation would be. The page scrolls as one and stands at its end.
 //!
-//! Every length is a logical point (360 × 800) measured on the reference; the canvas is in device
-//! pixels (× SCALE). The page scrolls as one (`.mg-scroll`) and stands at its end.
-use violet::faceplate::{self as fp, interactions::messages as im, studio as st, Style, Typography};
-use violet::{Canvas, Color, Rect};
-
-// ---------------------------------------------------------------- interactions.messages
+//! The distances are those of every page (faceplate/studio.rs) and, for what is said, those of the talk with Violet (docs/design/os-store/v22.md: words of 16/24, 16 beside and 10 over and
+//! under them, 4 between two of one person). It had a scale of its own: 14/20, 12 over and under, corners of 19.
+use violet::faceplate::{self as fp, interactions::messages as im, kit, studio as st, touch::Pressed, Style, Typography};
+use violet::{select, shop::parts as p, Canvas, Rect};
 
 /// A new time line between runs more than this apart (seconds; `timeGap` 5 minutes).
 pub const TIME_GAP: i64 = im::TIME_GAP as i64 * 60;
-/// Bubbles: corner 19, 12 over and under their words, 16 at their sides, at most 76 % of the
-/// conversation's width, 4 apart in a run and 16 between runs.
-pub const CORNER: f32 = im::bubble::CORNER;
-pub const PAD_Y: f32 = im::bubble::PAD_Y;
-pub const PAD_X: f32 = im::bubble::PAD_X;
+/// What is said: its corner (one line of it is a capsule), over and under its words and beside them, at most so much of the page's width, between two of a run and between two runs.
+pub const CORNER: f32 = 22.0;
+pub const PAD_Y: f32 = 10.0;
+pub const PAD_X: f32 = 16.0;
 pub const WIDEST: f32 = im::bubble::WIDEST;
-pub const RUN: f32 = im::bubble::RUN;
-pub const BETWEEN: f32 = im::bubble::BETWEEN;
-/// The field 52 high (corner 26) with the send key 44 inside its end (4 from it).
-pub const FIELD: f32 = im::FIELD;
-pub const SEND: f32 = im::SEND;
+pub const RUN: f32 = 4.0;
+pub const BETWEEN: f32 = 20.0;
+/// The field, a capsule as high as a bar, and the key that sends, as far from its end as from its top and foot.
+pub const FIELD: f32 = st::SEARCH_H;
+pub const SEND: f32 = 44.0;
+const SEND_IN: f32 = (FIELD - SEND) / 2.0;
 
-// ---------------------------------------------------------------- the page (`.mg-scroll`, `.mg-head`)
-
-/// The name's line top (interactions.studioTitle: every first page's name 60 under the top).
-pub const TOP: f32 = violet::faceplate::interactions::studio_title::TOP;
-/// The page and the foot stand 12 in from the screen's sides (fp::studio::FOOT_SIDE).
+/// The page and the foot stand 12 in from the glass.
 pub const SIDE: f32 = st::FOOT_SIDE;
-/// What scrolls ends 24 under the last bubble.
+/// What scrolls ends 24 under the last that was said.
 pub const END: f32 = 24.0;
-/// The conversation's width: 336.
 pub const WIDE: f32 = 360.0 - 2.0 * SIDE;
-const NAME_H: f32 = 22.0;
-/// The figure 48 under the name, 64 high; what it counts 6 under it.
-pub const FIGURE_TOP: f32 = TOP + NAME_H + 48.0;
-const FIGURE_H: f32 = 64.0;
-pub const COUNTS_TOP: f32 = FIGURE_TOP + FIGURE_H + 6.0;
-/// The conversation begins 16 + 8 under the counts' line.
-pub const THREAD_TOP: f32 = COUNTS_TOP + 20.0 + 16.0 + 8.0;
-/// A time line: 16 over it, 8 under it.
+/// Where the conversation begins.
+pub const THREAD_TOP: f32 = st::FIGURE_END;
+/// A time: so much over it (none under the head), and under it.
 const TIME_OVER: f32 = 16.0;
-const TIME_UNDER: f32 = 8.0;
-/// A sender's name: 16 in from the bubble's side (its words' side), 4 over the bubble.
-const WHO_IN: f32 = 16.0;
+const TIME_UNDER: f32 = st::UNDER;
+/// A sender's name stands where their words begin, 4 over them.
 const WHO_UNDER: f32 = 4.0;
-/// The quiet line (`.mg-none`): 40 over and under it, 32 in from each side, centred.
-const QUIET_OVER: f32 = 40.0;
-const QUIET_IN: f32 = 32.0;
-/// The words in the field: 20 in from its start and the input's own 2 (the browser's padding of
-/// an input: the placeholder's ink at 35 in the reference); the caret 1.5 wide.
-const FIELD_IN: f32 = 22.0;
-
-/// The field's grey while it is typed in (`.mg-field:focus-within`).
-const FIELD_TYPING: Color = st::PRESSED;
-/// The send key while nothing can be sent: the black key at 18 % over the field (`.mg-send:disabled`).
-const SEND_DIM: f32 = 0.18;
+/// The words in the field.
+const FIELD_IN: f32 = st::IN;
 
 /// What is said in the field when it is empty.
 pub const PLACEHOLDER: &str = "Message everyone nearby";
-/// The quiet line (faceplate's words).
+/// The quiet line.
 pub const NOBODY: &str = "No one nearby yet. Phones running bitchat within reach show here.";
 
-// ---------------------------------------------------------------- type
-
-/// The page's one size: 14/20 (the reference sets -0.112 px; its widths are met here at -0.008 em
-/// within half a point on average: "Closing in twenty minutes." 171.5 for its 171.59).
+/// The page's small type: a name, a time.
 pub fn body() -> Style {
-    Style { mono: false, size: 14.0, line: 20.0, weight: 400, tracking_em: -0.008, uppercase: false }
+    p::body()
 }
-/// The page's name: 17/22 (the reference's -0.112 px on its variable Inter, whose optical size
-/// draws 17 tighter: "Browser" 64.6 wide there and here at -0.019 em).
-pub fn name_style() -> Style {
-    Style { size: 17.0, line: 22.0, tracking_em: -0.019, ..body() }
+/// What is said, and what one writes.
+pub fn said_style() -> Style {
+    kit::reading()
 }
-/// The figure: thin, 64 on 64, -0.01 em.
-pub fn figure_style() -> Style {
-    Style { size: 64.0, line: 64.0, weight: 300, tracking_em: -0.01, ..body() }
-}
-/// The field's words: 15/20.
 pub fn field_style() -> Style {
-    Style { size: 15.0, line: 20.0, tracking_em: -0.0075, ..body() }
+    kit::reading()
 }
 
 // ---------------------------------------------------------------- the conversation laid out
@@ -106,7 +71,7 @@ pub enum Part {
     Time { top: f32, label: String },
     Who { top: f32, name: String },
     Bubble { x: f32, y: f32, w: f32, h: f32, lines: Vec<String>, mine: bool },
-    Quiet { top: f32, lines: Vec<String> },
+    Quiet { top: f32, line: String },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -148,17 +113,15 @@ pub fn wrap(f: &Typography, style: Style, text: &str, w: f32) -> Vec<String> {
 
 /// The conversation laid out under the head. `quiet` is the line shown when nothing is said.
 pub fn lay(f: &Typography, said: &[Said], quiet: Option<&str>, clock: &dyn Fn(i64) -> String) -> Laid {
-    let style = body();
+    let style = said_style();
     let widest = WIDE * WIDEST;
     let room = widest - 2.0 * PAD_X;
     let mut parts = Vec::new();
     let mut y = THREAD_TOP;
     if said.is_empty() {
         if let Some(q) = quiet {
-            let lines = wrap(f, style, q, 360.0 - 2.0 * SIDE - 2.0 * QUIET_IN);
-            let top = y + QUIET_OVER;
-            y = top + 20.0 * lines.len() as f32 + QUIET_OVER;
-            parts.push(Part::Quiet { top, lines });
+            parts.push(Part::Quiet { top: y, line: q.into() });
+            y += 80.0;
         }
         return Laid { parts, height: y + END };
     }
@@ -167,7 +130,7 @@ pub fn lay(f: &Typography, said: &[Said], quiet: Option<&str>, clock: &dyn Fn(i6
         let gap = prev.is_none_or(|p| m.at - p.at > TIME_GAP);
         let run = !gap && prev.is_some_and(|p| p.mine == m.mine && p.who == m.who);
         if gap {
-            y += TIME_OVER;
+            y += if prev.is_some() { BETWEEN + TIME_OVER } else { 0.0 };
             parts.push(Part::Time { top: y, label: clock(m.at) });
             y += 20.0 + TIME_UNDER;
         } else {
@@ -178,8 +141,9 @@ pub fn lay(f: &Typography, said: &[Said], quiet: Option<&str>, clock: &dyn Fn(i6
             y += 20.0 + WHO_UNDER;
         }
         let lines = wrap(f, style, m.text, room);
-        let w = if lines.len() > 1 { widest } else { (f.width(style, &lines[0]) + 2.0 * PAD_X).min(widest) };
-        let h = 2.0 * PAD_Y + 20.0 * lines.len() as f32;
+        // (as wide as its longest line)
+        let w = (lines.iter().map(|l| f.width(style, l)).fold(0.0, f32::max).ceil() + 2.0 * PAD_X).min(widest);
+        let h = 2.0 * PAD_Y + style.line * lines.len() as f32;
         let x = if m.mine { 360.0 - SIDE - w } else { SIDE };
         parts.push(Part::Bubble { x, y, w, h, lines, mine: m.mine });
         y += h;
@@ -196,7 +160,7 @@ pub fn field_top(floor: f32) -> f32 {
 
 /// The send key's frame (x, y, side) in the field that stands at `top`.
 pub fn send_frame(top: f32) -> (f32, f32, f32) {
-    (360.0 - SIDE - 4.0 - SEND, top + (FIELD - SEND) / 2.0, SEND)
+    (360.0 - SIDE - SEND_IN - SEND, top + SEND_IN, SEND)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -212,7 +176,7 @@ pub fn hit(x: f32, y: f32, floor: f32) -> Hit {
     let (sx, sy, s) = send_frame(top);
     if y >= top && y < top + FIELD + st::FOOT_BOTTOM {
         // the key takes a touch of its own size and the field's end round it
-        if x >= sx - 4.0 && y >= sy - 4.0 && y < sy + s + 4.0 {
+        if x >= sx - SEND_IN && y >= sy - SEND_IN && y < sy + s + SEND_IN {
             return Hit::Send;
         }
         if x >= SIDE && x < 360.0 - SIDE {
@@ -240,8 +204,9 @@ pub struct Page<'a> {
     pub floor: f32,
     pub text: &'a str,
     pub typing: bool,
-    pub can_send: bool,
-    pub send_down: bool,
+    /// How much of the key that sends is there, and how it is held.
+    pub sends: f32,
+    pub held: Pressed,
 }
 
 /// Device pixels of a logical rect.
@@ -249,100 +214,76 @@ fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
     st::rect(x, y, w, h)
 }
 
-pub fn draw(cv: &mut Canvas, f: &Typography, p: &Page) {
+pub fn draw(cv: &mut Canvas, f: &Typography, page: &Page) {
+    cv.in_the_dark(fp::look::exchanged());
+    let (foot, s) = (field_top(page.floor), fp::snap(page.scroll));
+    let (_, most) = room(page.laid, page.floor);
+    let soft = fp::edges::Page::new().head(fp::edges::TIME, s).foot_to(foot, page.floor, most - page.scroll).under(cv);
     st::page(cv);
-    let foot = field_top(p.floor);
-    let s = fp::snap(p.scroll);
-    let full = cv.bounds();
-    // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what is said runs on under the field to
-    // the screen's bottom edge, or to the keyboard's top; the field floats over it
-    let low = p.floor;
+    let full = cv.clip();
+    // what is said runs on under the field to the glass, or to the keyboard's top; the field floats over it
+    let low = page.floor;
     cv.set_clip(Rect::new(0, 0, full.x1, fp::px(low)).intersect(full));
     let was = cv.shift_by(-fp::px(s));
-    let style = body();
-    // the head: the name, how many are near, what that counts
-    f.label_mid(cv, name_style(), "Messages", 0.0, 360.0, TOP - s, st::INK);
-    f.label_mid(cv, figure_style(), &p.near.to_string(), 0.0, 360.0, FIGURE_TOP - s, st::INK);
-    let counts = format!("{} nearby · over Bluetooth", if p.near == 1 { "phone" } else { "phones" });
-    f.label_mid(cv, style, &counts, 0.0, 360.0, COUNTS_TOP - s, st::SOFT);
+    kit::name(cv, f, "Messages", 0.0, st::NAME_TOP - s);
+    kit::figure(cv, f, [&page.near.to_string(), ""], &format!("{} nearby, over Bluetooth", if page.near == 1 { "phone" } else { "phones" }), 0.0, st::BELOW - s);
     // what is said: only what can be seen is drawn
     let seen = |top: f32, h: f32| top - s < low && top - s + h > 0.0;
-    for part in &p.laid.parts {
+    for part in &page.laid.parts {
         match part {
-            Part::Time { top, label } if seen(*top, 20.0) => f.label_mid(cv, style, label, 0.0, 360.0, top - s, st::FAINT),
+            Part::Time { top, label } if seen(*top, 20.0) => p::mid(cv, f, body(), label, 180.0, top - s, p::SOFT),
             Part::Who { top, name } if seen(*top, 20.0) => {
-                fp::parts::one_line(cv, f, style, name, SIDE + WHO_IN, top - s, WIDE * WIDEST - WHO_IN, st::SOFT);
+                fp::parts::one_line(cv, f, body(), name, SIDE + PAD_X, top - s, WIDE * WIDEST - 2.0 * PAD_X, p::SOFT);
             }
             Part::Bubble { x, y, w, h, lines, mine } if seen(*y, *h) => {
                 let (fill, ink) = if *mine { (st::KEY, st::ON_KEY) } else { (st::TILE, st::INK) };
-                cv.round_rect(r(*x, y - s, *w, *h), CORNER * fp::SCALE, fill);
+                st::soft_key(cv, *x, y - s, *w, *h, CORNER, fill);
+                let style = said_style();
                 for (i, line) in lines.iter().enumerate() {
-                    f.label(cv, style, line, x + PAD_X, y - s + PAD_Y + 20.0 * i as f32, ink);
+                    f.label(cv, style, line, x + PAD_X, y - s + PAD_Y + style.line * i as f32, ink);
                 }
             }
-            Part::Quiet { top, lines } => {
-                for (i, line) in lines.iter().enumerate() {
-                    f.label_mid(cv, style, line, SIDE + QUIET_IN, 360.0 - SIDE - QUIET_IN, top - s + 20.0 * i as f32, st::SOFT);
-                }
-            }
+            Part::Quiet { top, line } => kit::empty(cv, f, line, 0.0, top - s),
             _ => {}
         }
     }
     cv.set_shift_y(was);
-    // the ground over the last of what runs under the field, while words pass under it (at the
-    // page's end, where the design's picture has the last bubble whole and crisp 24 over the
-    // field, it has gone), and under the status band once the page is scrolled
-    let (_, most) = room(p.laid, p.floor);
-    let (head, low) = st::edges(p.scroll, most);
-    cv.set_clip(Rect::new(0, 0, full.x1, fp::px(p.floor)).intersect(full));
-    st::head_edge(cv, 0.0, st::HEAD_EDGE, head);
-    st::foot_edge(cv, foot, low);
-    cv.set_clip(full);
-    draw_foot(cv, f, foot, p.text, p.typing, p.can_send, p.send_down);
+    // softly out of sight under the time and behind the field, while words pass there
+    soft.lay(cv);
+    draw_foot(cv, f, foot, page.text, page.typing, page.sends, page.held);
 }
 
-/// `fp::studio::foot_edge` over the foot whose top is `top`, by `amount` (0: none, 1: all of it),
-/// within the canvas's clip.
-pub fn soft_edge(cv: &mut Canvas, top: f32, amount: f32) {
-    st::foot_edge(cv, top, amount);
-}
-
-/// The foot: the field (52, corner 26) with the words 20 in, and the send key inside its end.
-pub fn draw_foot(cv: &mut Canvas, f: &Typography, top: f32, text: &str, typing: bool, can_send: bool, send_down: bool) {
-    cv.round_rect(r(SIDE, top, WIDE, FIELD), FIELD / 2.0 * fp::SCALE, if typing { FIELD_TYPING } else { st::TILE });
+/// The foot: the field and, while there is something to send, the key for it in its end: it grows out of there as one begins to write. (The caret, and what is taken of the words, are
+/// `violet::select`'s: main.rs `field`.)
+pub fn draw_foot(cv: &mut Canvas, f: &Typography, top: f32, text: &str, typing: bool, sends: f32, held: Pressed) {
     let (sx, sy, side) = send_frame(top);
     let style = field_style();
-    let room = sx - (SIDE + FIELD_IN) - 4.0;
-    let line_top = top + (FIELD - 20.0) / 2.0;
-    if text.is_empty() {
-        fp::parts::one_line(cv, f, style, PLACEHOLDER, SIDE + FIELD_IN, line_top, room, st::SOFT);
-    } else if typing {
-        // what is being typed: its end in view
-        let shown = end_of(f, style, text, room - 4.0);
-        let w = f.width(style, &shown);
-        f.label(cv, style, &shown, SIDE + FIELD_IN, line_top, st::INK);
-        cv.fill(r(SIDE + FIELD_IN + w + 1.0, top + 15.0, 1.5, 22.0), st::INK);
-    } else {
-        fp::parts::one_line(cv, f, style, text, SIDE + FIELD_IN, line_top, room, st::INK);
-    }
-    if typing && text.is_empty() {
-        cv.fill(r(SIDE + FIELD_IN, top + 15.0, 1.5, 22.0), st::INK);
-    }
-    send_key(cv, sx, sy, side, can_send, send_down);
+    let (left, line) = (SIDE + FIELD_IN, top + (FIELD - style.line) / 2.0);
+    let room = sx - left - 8.0;
+    let ground = if typing { st::PRESSED } else { st::TILE };
+    fp::riding(cv, top, |cv| {
+        cv.round_rect(r(SIDE, top, WIDE, FIELD), FIELD / 2.0 * fp::SCALE, ground);
+        if text.is_empty() {
+            select::hint(cv, f, style, PLACEHOLDER, left, line, 360.0 - SIDE - FIELD_IN - left, p::SOFT_TILE);
+        }
+        select::words(cv, f, style, text, left, line, room, p::INK);
+    });
+    send_key(cv, [sx, sy, side], ground, sends, held);
 }
 
-/// The black round send key with its arrow up (20 across, 1.8 on 24); at 18 % while nothing can be sent.
-pub fn send_key(cv: &mut Canvas, x: f32, y: f32, side: f32, can_send: bool, down: bool) {
-    let (key, arrow) = match (can_send, down) {
-        (false, _) => (violet::mix(st::TILE, st::KEY, SEND_DIM), violet::mix(st::TILE, st::ON_KEY, SEND_DIM)),
-        (true, false) => (st::KEY, st::ON_KEY),
-        (true, true) => (st::KEY_PRESSED, st::ON_KEY),
-    };
+/// The black round key that sends, with its arrow up, `there` of it out of the `ground` it lies on.
+fn send_key(cv: &mut Canvas, [x, y, side]: [f32; 3], ground: violet::Color, there: f32, held: Pressed) {
+    if there <= 0.01 {
+        return;
+    }
+    let k = (0.6 + 0.4 * there) * held.scale(side, side);
+    let key = violet::mix(ground, st::pressed_fill(st::KEY, st::KEY_PRESSED, held.tone), there.min(1.0));
+    let arrow = violet::mix(ground, st::ON_KEY, there.min(1.0));
     let sc = fp::SCALE;
     let (cx, cy) = (x + side / 2.0, y + side / 2.0);
-    cv.circle(cx * sc, cy * sc, side / 2.0 * sc, key);
-    // the arrow: the 24 box of its drawing set at 20, centred on the key
-    let u = 20.0 / 24.0;
+    cv.circle(cx * sc, cy * sc, side / 2.0 * k * sc, key);
+    // the arrow: the 24 box of its drawing set at 20, in the middle of the key
+    let u = 20.0 / 24.0 * k;
     let at = |px: f32, py: f32| ((cx + (px - 12.0) * u) * sc, (cy + (py - 12.0) * u) * sc);
     let w = 1.8 * u * sc;
     let (a, b) = (at(12.0, 19.0), at(12.0, 5.0));
@@ -352,27 +293,11 @@ pub fn send_key(cv: &mut Canvas, x: f32, y: f32, side: f32, can_send: bool, down
     cv.line(t.0, t.1, rr.0, rr.1, w, arrow);
 }
 
-/// The end of `text` that fits in `w` (what is being typed scrolls to its end).
-fn end_of(f: &Typography, style: Style, text: &str, w: f32) -> String {
-    let line: String = text.split('\n').collect::<Vec<_>>().join(" ");
-    if f.width(style, &line) <= w {
-        return line;
-    }
-    let chars: Vec<char> = line.chars().collect();
-    let mut k = 0;
-    while k < chars.len() && f.width(style, &chars[k..].iter().collect::<String>()) > w {
-        k += 1;
-    }
-    chars[k..].iter().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The reference's conversation (faceplate os/apps/messages.js), its times as the picture
-    /// shows them: 8:09 and 8:39 (Kemal 42 and 41 minutes before 8:51, you 40, then 12, 9, 8, 7).
-    fn reference(f: &Typography) -> Laid {
+    fn conversation(f: &Typography) -> Laid {
         let m = |who: &'static str, text: &'static str, ago: i64| Said { who: if who == "me" { "" } else { who }, text, mine: who == "me", at: 1_000_000 - ago * 60 };
         let said = [
             m("Kemal", "Anyone at the market? The bakery stand has bread left.", 42),
@@ -386,86 +311,53 @@ mod tests {
         lay(f, &said, Some(NOBODY), &|at| if at < 1_000_000 - 30 * 60 { "8:09".into() } else { "8:39".into() })
     }
 
-    /// The boxes of owner-messages.json, scrolled to the page's end (the picture's own scroll): every
-    /// bubble, name and time where the reference has it, to a pixel.
+    /// Theirs at the left, yours at the right, each as wide as its longest line needs; two of one person stand nearer to each other than to anybody else's, and a name nearest to what it is
+    /// the name of.
     #[test]
-    fn the_conversation_stands_where_owner_messages_has_it() {
+    fn what_belongs_together_stands_together() {
+        let _look = fp::look::hold_worn();
+        fp::look::wear(fp::look::settings_from(fp::look::PHONE_BASE));
         let f = Typography::load();
-        let laid = reference(&f);
+        let laid = conversation(&f);
         let (view, most) = room(&laid, 800.0);
-        assert_eq!(view, 736.0, "the field's top: 12 over the bottom edge, 52 high");
-        // the page stands at its end: 172 scrolled (the figure's line 42 over the top)
-        assert_eq!(most, 172.0);
-        let shown = |y: f32| y - most;
-        let bubbles: Vec<(f32, f32, f32, f32, bool)> = laid.parts.iter().filter_map(|p| match p {
-            Part::Bubble { x, y, w, h, mine, .. } => Some((*x, shown(*y), *w, *h, *mine)),
+        assert_eq!(view, 732.0, "the field's top: 12 over the bottom edge, 56 high");
+        assert!(most > 0.0 && laid.parts.first() == Some(&Part::Time { top: THREAD_TOP, label: "8:09".into() }));
+        let boxes: Vec<(f32, f32, f32, f32, usize, bool)> = laid.parts.iter().filter_map(|p| match p {
+            Part::Bubble { x, y, w, h, lines, mine } => Some((*x, *y, *w, *h, lines.len(), *mine)),
             _ => None,
         }).collect();
-        // (x, y, h) of every bubble in the reference: theirs at 12, yours ending at 348
-        let want = [(12.0, 140.0, 64.0), (12.0, 208.0, 44.0), (188.8, 268.0, 44.0), (12.0, 380.0, 64.0), (12.0, 484.0, 64.0), (92.64, 564.0, 64.0), (12.0, 668.0, 44.0)];
-        assert_eq!(bubbles.len(), want.len());
-        for ((x, y, w, h, mine), (wx, wy, wh)) in bubbles.iter().zip(want) {
-            assert_eq!((*y, *h), (wy, wh), "a bubble's top and height");
-            if *mine {
-                assert!((x + w - 348.0).abs() < 0.01, "yours end 12 from the side");
-            } else {
-                assert_eq!(*x, wx);
-            }
+        for (x, _, w, h, lines, mine) in &boxes {
+            assert_eq!(if *mine { x + w } else { *x }, if *mine { 360.0 - SIDE } else { SIDE });
+            assert!(*h == 2.0 * PAD_Y + 24.0 * *lines as f32 && *w <= WIDE * WIDEST);
+            assert!(CORNER * 2.0 <= *h, "one line is a capsule");
         }
-        // wrapped bubbles are 76 % of 336 wide; one-line ones their words and 16 a side
-        assert!((bubbles[0].2 - 255.36).abs() < 0.01 && (bubbles[3].2 - 255.36).abs() < 0.01 && (bubbles[5].2 - 255.36).abs() < 0.01);
-        for (i, ref_w) in [(1, 203.59), (2, 159.2), (6, 130.67)] {
-            // (the phone's static Inter and the reference's variable one differ by up to a point and a half on a line)
-            assert!((bubbles[i].2 - ref_w).abs() < 2.0, "bubble {i}: {} for the reference's {ref_w}", bubbles[i].2);
-        }
-        // the names over the first of a run (lines 116, 356, 460, 644) and the times (88, 328)
-        let lines: Vec<(String, f32)> = laid.parts.iter().filter_map(|p| match p {
-            Part::Who { top, name } => Some((name.clone(), shown(*top))),
-            Part::Time { top, label } => Some((label.clone(), shown(*top))),
-            _ => None,
-        }).collect();
-        let want = [("8:09", 88.0), ("Kemal", 116.0), ("8:39", 328.0), ("Ada", 356.0), ("Juno", 460.0), ("Ada", 644.0)];
-        assert_eq!(lines.iter().map(|(n, y)| (n.as_str(), *y)).collect::<Vec<_>>(), want);
-        // the head scrolled with it: what the figure counts at 28 (the reference's text box 29)
-        assert_eq!(shown(COUNTS_TOP), 28.0);
+        let after = |n: usize| boxes[n + 1].1 - boxes[n].1 - boxes[n].3;
+        assert_eq!(after(0), RUN, "two of one person");
+        assert_eq!(after(1), BETWEEN, "the next one's");
+        assert_eq!(after(3), BETWEEN + 20.0 + WHO_UNDER, "with a name over it");
+        assert_eq!(after(2), BETWEEN + TIME_OVER + 20.0 + TIME_UNDER + 20.0 + WHO_UNDER, "after a while: the time, then the name");
     }
 
-    /// The words wrap where the reference wraps them (two lines in four bubbles, one in three).
+    /// The foot: the field 12 from the sides and the bottom; the key that sends as far from its end as from its top and foot.
     #[test]
-    fn the_words_wrap_as_the_reference_wraps_them() {
-        let f = Typography::load();
-        let laid = reference(&f);
-        let lines: Vec<Vec<String>> = laid.parts.iter().filter_map(|p| match p { Part::Bubble { lines, .. } => Some(lines.clone()), _ => None }).collect();
-        assert_eq!(lines[0], ["Anyone at the market? The", "bakery stand has bread left."]);
-        assert_eq!(lines[3], ["Water point at the station works", "again."]);
-        assert_eq!(lines[4], ["Can confirm, just filled two", "bottles."]);
-        assert_eq!(lines[5], ["Good to know. Is the north exit", "open?"]);
-        assert!(lines[1].len() == 1 && lines[2].len() == 1 && lines[6].len() == 1);
-    }
-
-    /// The foot: the field 12 from the sides and the bottom, 52 high; the send key 44 inside its end
-    /// (owner-messages: the field at 12, 736, 336 × 52; the key at 300, 740).
-    #[test]
-    fn the_foot_stands_where_owner_messages_has_it() {
+    fn the_key_that_sends_lies_in_the_end_of_the_field() {
         let top = field_top(800.0);
-        assert_eq!((SIDE, top, WIDE, FIELD), (12.0, 736.0, 336.0, 52.0));
-        assert_eq!(send_frame(top), (300.0, 740.0, 44.0));
+        assert_eq!((SIDE, top, WIDE, FIELD), (12.0, 732.0, 336.0, 56.0));
+        let (x, y, s) = send_frame(top);
+        assert_eq!([360.0 - SIDE - x - s, y - top, top + FIELD - y - s], [SEND_IN; 3]);
         assert_eq!(hit(320.0, 760.0, 800.0), Hit::Send);
         assert_eq!(hit(100.0, 760.0, 800.0), Hit::Field);
         assert_eq!(hit(100.0, 700.0, 800.0), Hit::Page);
         // with the keyboard up the foot rides 12 over it
-        assert_eq!(field_top(800.0 - 300.0), 436.0);
+        assert_eq!(field_top(800.0 - 300.0), 432.0);
     }
 
-    /// Nobody near and nothing said: one quiet line, 40 under the head, centred in 32 a side.
+    /// Nobody near and nothing said: one quiet line where the conversation would begin.
     #[test]
     fn nobody_near_is_one_quiet_line() {
         let f = Typography::load();
         let laid = lay(&f, &[], Some(NOBODY), &|_| String::new());
-        let Some(Part::Quiet { top, lines }) = laid.parts.first() else { panic!("no quiet line") };
-        assert_eq!(*top, THREAD_TOP + 40.0);
-        assert_eq!(lines.join(" "), NOBODY);
-        assert!(lines.iter().all(|l| f.width(body(), l) <= 360.0 - 24.0 - 64.0));
+        assert_eq!(laid.parts, [Part::Quiet { top: THREAD_TOP, line: NOBODY.into() }]);
     }
 
     /// A word longer than a bubble is broken where it must be (`overflow-wrap: anywhere`), and a
@@ -484,7 +376,7 @@ mod tests {
         let times = laid.parts.iter().filter(|p| matches!(p, Part::Time { .. })).count();
         assert_eq!((names, times), (2, 2));
         let Some(Part::Bubble { lines, w, .. }) = laid.parts.iter().find(|p| matches!(p, Part::Bubble { .. })) else { panic!() };
-        assert!(lines.len() > 1 && (w - WIDE * WIDEST).abs() < 0.01);
-        assert!(lines.iter().all(|l| f.width(body(), l) <= WIDE * WIDEST - 2.0 * PAD_X));
+        assert!(lines.len() > 1 && *w <= WIDE * WIDEST && *w > WIDE * WIDEST - 12.0);
+        assert!(lines.iter().all(|l| f.width(said_style(), l) <= WIDE * WIDEST - 2.0 * PAD_X));
     }
 }

@@ -20,6 +20,7 @@
 mod game;
 mod sound;
 mod sphere;
+mod studio;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -91,6 +92,9 @@ struct Layout {
 }
 
 fn layout() -> Layout {
+    if studio::on() {
+        return studio::layout();
+    }
     let t = fp::t();
     let head = parts::TOP + space::S8;
     let best = head + t.readout_lg.line + space::S2;
@@ -228,6 +232,7 @@ struct App {
     sheet_called: bool,
     presses: Presses,
     pressed: Option<Key>,
+    /// (Studio) The page under the box at the end.
     /// The clock the vessel's shake is drawn by.
     began: Instant,
     frozen: bool,
@@ -263,6 +268,9 @@ impl App {
 
     /// The parts of the sheet from the top: the box with the points, Again, Change this game.
     fn sheet_parts(&self) -> (Frame, Frame, Frame) {
+        if studio::on() {
+            return studio::parts(fp::snap(self.sheet.value));
+        }
         let t = fp::t();
         let (key, lg) = (fp::look().key, fp::look().control_lg);
         let foot = H - tokens::device::HANDSET.safe_bottom.max(layout::MARGIN) + fp::snap(self.sheet.value);
@@ -276,6 +284,9 @@ impl App {
     /// How far the sheet goes to be gone: its stack, its foot and 8 more (sheet.js `_travel`),
     /// the grab line's room kept though a modal sheet does not show it.
     fn travel(&self) -> f32 {
+        if studio::on() {
+            return studio::TRAVEL;
+        }
         let t = fp::t();
         let stack = space::S4 + space::S4 + layout::SEAM_TIGHT
             + (layout::PAD_LG * 2.0 + t.readout_lg.line + space::S4 + t.fine.line)
@@ -354,6 +365,8 @@ impl App {
         moving |= self.say.moving(now);
         self.sheet.advance(now);
         moving |= self.sheet.moving();
+        if !self.sheet_seen() {
+        }
         if let Some(due) = self.sheet_due {
             if now >= due {
                 self.show_sheet(now);
@@ -537,15 +550,22 @@ fn veil(cv: &mut Canvas, area: Rect, tone: Color, share: f32) {
 
 fn draw(app: &mut App, cv: &mut Canvas, f: &Typography, now: Instant) {
     let (gr, bx, t) = (fp::g(), fp::b(), fp::t());
+    let studio = studio::on();
     let at = &app.at;
     let v = at.vessel;
-    parts::ground(cv);
     // the head: the points and the best
-    let text_x = layout::MARGIN + layout::PAD;
-    f.label(cv, t.readout_lg, &commas(app.run.shown.round() as u32), text_x, at.head, gr.ink_1);
     let best = app.run.best.max(app.run.score);
     let tier = app.run.best_tier.max(app.run.top);
-    f.label(cv, t.fine, &format!("best {} · {}", commas(best), game::name(tier).to_lowercase()), text_x, at.best, gr.ink_2);
+    if studio {
+        cv.in_the_dark(fp::look::exchanged());
+        fp::studio::page(cv);
+        studio::head(app, cv, f);
+    } else {
+        parts::ground(cv);
+        let text_x = layout::MARGIN + layout::PAD;
+        f.label(cv, t.readout_lg, &commas(app.run.shown.round() as u32), text_x, at.head, gr.ink_1);
+        f.label(cv, t.fine, &format!("best {} · {}", commas(best), game::name(tier).to_lowercase()), text_x, at.best, gr.ink_2);
+    }
 
     // the vessel: a well, drawn square and cut round when all is in it
     cv.fill(fp::bounds(v.x, v.y, v.w, v.h), gr.recess);
@@ -566,6 +586,8 @@ fn draw(app: &mut App, cv: &mut Canvas, f: &Typography, now: Instant) {
     let l = app.at.ladder;
     fp::plate(cv, fp::bounds(l.x, l.y, l.w, l.h), bx.key);
     let (off, off_a) = strength(bx.line_strong);
+    // (its dots are written by hand: on a dark page those that are not lit are light)
+    let off = cv.toned(off);
     let mid = l.y + l.h / 2.0;
     for (tier, x) in ladder_xs(&l).into_iter().enumerate() {
         let k = app.grown[tier].value;
@@ -580,7 +602,9 @@ fn draw(app: &mut App, cv: &mut Canvas, f: &Typography, now: Instant) {
     fp::home_indicator(cv);
 
     // the sheet at the end
-    if app.sheet_seen() {
+    if app.sheet_seen() && studio {
+        studio::end(app, cv, f);
+    } else if app.sheet_seen() {
         let travel = app.travel();
         let shown = (1.0 - app.sheet.value / travel).clamp(0.0, 1.0);
         veil(cv, cv.bounds(), gr.scrim, shown);
@@ -699,6 +723,9 @@ fn draw_vessel(app: &mut App, cv: &mut Canvas, f: &Typography, now: Instant) {
 // ---------------------------------------------------------------- the loop
 
 fn main() {
+    // (white in the light, in the tones of the look that is worn; in the dark every grey for the dark's)
+    fp::look::dark_by_exchange();
+    fp::look::by_day();
     let mut screen = Screen::open().expect("display");
     let events = violet::events().expect("touch");
     let fonts = Typography::load();

@@ -1,29 +1,15 @@
-//! Music in Studio (faceplate os/apps/music.js, the `.mx` root and its `.mxp` pages; 8 Dec): two
-//! places at the foot in the studio's sliding container, Genres (the eighteen, two to a row, each
-//! its instrument drawn by hand and boiling) and Tapes (every tape as a row, its sound's picture
-//! at the right). What plays rides over the places as a tile with one black key. A genre opens to
-//! its tapes and a dark key with the agent's ring; a tape to its picture, one black Play and its
-//! tracks; the player is a white page: the grille, the title, a line to wind along, three round
-//! keys and the volume as a key of the page. Measured on the owner-music* reference pictures.
+//! Music in the phone's own look (Studio). Every page is made of the parts all applications have (violet::faceplate::kit; the distances: faceplate/studio.rs):
 //!
-//! (9 Dec, faceplate 8157a77, the owner: "Music should also start with the Music text, then the
-//! number of titles, then a row that says Favourites with all favourites, and then genres,
-//! redesigned"; owner-music, -open, -end, -search, -favs, -player) The first page is the head of
-//! the Recorder and the Store: Music, the number of titles as the figure, "titles · 31 tapes", the
-//! field Search music (a search lists the titles found as rows); Favourites one row with a black
-//! heart key that plays them (the row opens their page, as a tape's); "Genres · 18" and each genre
-//! a pill of the list's size with its sketch and a chevron, opening in place to its tapes and the
-//! agent's row (380 ms on the settling curve); Make a mixtape under them. The player's top right
-//! has a round heart key that keeps a title.
+//! - **The first page**: Music, the number of titles as its figure, a field to search in; Favourites, then the genres, each a row with its instrument drawn by hand (sketch.rs). A search
+//!   lists the titles found.
+//! - **Tapes** beside it: every tape as a row, its sound's picture at the right; a field of its own. The two stand side by side, and a finger that goes sideways carries both and the white
+//!   of the bar at the foot (interactions.musicPlaces); each keeps its scroll and its words.
+//! - **What plays** rides over the bar as a tile with one black key.
+//! - **A page over them** (a genre, a tape, Favourites): its picture beside the way back, its name under it, Play, then its titles; a genre's under the names of their tapes.
+//! - **The player**: the grille, the title, a line to wind along, three round keys, and the volume as in the control center: a line with weight (faceplate/slider.rs).
 //!
-//! (9 Dec, item 42, the owner from the phone; faceplate os/apps/music.js, owner-music, -genre,
-//! -tapes, -tapes-find, -swipe, -favs, -player) Favourites carries a heart drawn in the genres'
-//! rough marker (genre-sketch.js `Favourites`) and opens its page; a genre is a row, not a fold: it
-//! opens its own page from the right, its titles under the names of their tapes, as a tape's page
-//! lists them; Tapes has its own search field; the two places stand side by side and a sideways
-//! drag carries both pages and the places' white tile with the finger (interactions.musicPlaces),
-//! each page keeping its scroll and its words; the volume is Studio's slider
-//! (interactions.studioSlider).
+//! The drawings move as every sign of the phone does (shop/parts.rs `boils`): six times a second, for two seconds after they come, and then rest. (They went on for ever, and every row of
+//! them was drawn again eight times a second for as long as Music was open.)
 //!
 //! Everything here is drawn when the Studio design is in use; Music's own look stays as it was.
 use super::{sketch, time, Drag, Hit, Music, Scene};
@@ -33,79 +19,58 @@ use violet::keyboard;
 use violet::{
     faceplate::{
         self as fp,
-        interactions::haptics::scrub_line as line,
-        ring,
+        interactions::haptics::scrub_line as line, kit,
+        slider::{self, Slider},
         spring::Motion,
-        parts,
-        studio::{self as st, EDGE, IN, INK, KEY, KEY_H, KEY_PRESSED, KEY_RADIUS, ON_KEY, PRESSED, ROW_H, ROW_RADIUS, TILE},
+        studio::{self as st, COLUMN, EDGE, INK, KEY, KEY_H, KEY_PRESSED, ON_KEY, PRESSED, ROW_H, TILE},
         tokens::{gesture, spring},
+        touch::Pressed,
         Style, SCALE,
     },
-    mix, Canvas, Color, Rect,
+    mix,
+    shop::parts::{self as p, Look, Says, SOFT, SOFT_TILE},
+    Canvas, Color, Rect,
 };
 
 /// The places at the foot.
 pub const PLACES: [&str; 2] = ["Genres", "Tapes"];
 /// The row of the tape that plays (`.mx-row.is-now`).
 const NOW: Color = 0xFFE4E4E4;
-/// The page's name (`.mx-name`): its line's top, then 24 to what follows (`.mx-scroll` 48).
-const NAME_TOP: f32 = 60.0; // (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate c77c259 interactions.studioTitle)
-const FIRST: f32 = NAME_TOP + 22.0 + 24.0; // (106 since the name stands at 60: owner-music-tapes, 9 Dec)
-/// The tops of the pages over the root (`.mxp-top`: 44 down, a round key of 44).
-const PAGE_TOP: f32 = 88.0;
-/// The places: 56 high, 12 over the screen's foot (the one rule of every foot, 9 Dec); the mini
-/// player 64 over them, 4 apart; both 12 from the screen's sides.
+/// The places: 56 high, 12 over the screen's foot; the mini player 64 over them, 4 apart; both 12 from the glass.
 const PLACES_Y: f32 = 800.0 - st::FOOT_BOTTOM - st::PLACES_H;
 const SIDE: f32 = st::FOOT_SIDE;
 const MINI_H: f32 = 64.0;
-/// A track's row on a tape (`min-height: 64px`).
-const TRACK_H: f32 = 64.0;
-/// The agent's ring in a dark key (`.mx-key os-ring`), and how often it is drawn again.
-const RING: f32 = 28.0;
+const MINI_Y: f32 = PLACES_Y - st::GAP - MINI_H;
+/// The agent's ring in a dark key: how often it is drawn again.
 const RING_FPS: f32 = 30.0;
-/// The tape line (`.mxp-line`): 24 in from the deck's 8; its track 22 high.
-const LINE_X: f32 = 32.0;
-const LINE_W: f32 = 296.0;
+/// The tape line is as wide as the lines of a page.
+const LINE_X: f32 = COLUMN;
+const LINE_W: f32 = kit::LINE_END - COLUMN;
 /// The length of the line a finger winds along.
 pub const LINE_SPAN: f32 = LINE_W;
 
-// ---- the first page (owner-music and the rest of 9 Dec): its head, Favourites, the genres
-/// The head (`.mx-head`): the figure's line (64 thin) and what it counts, the field 52 high and
-/// 16 under it what follows; everything 12 in, 336 wide (`.mx-list`).
-const FIGURE_TOP: f32 = 130.0;
-const COUNTS_TOP: f32 = 200.0;
-const FIELD_TOP: f32 = 244.0;
-const HEAD_END: f32 = FIELD_TOP + st::FIELD_H + 16.0;
-const X: f32 = 12.0;
-const W: f32 = 336.0;
-/// A row of the list (`.mx-list .mx-row`): its words 20 in, 18 from its end.
-const ROW_IN: f32 = 20.0;
-const ROW_END: f32 = 18.0;
-/// A group's name (`.mx-list .mx-group`): 20 in, its count 8 from the list's end; 20 over it
-/// (none when it comes first), 8 under it.
-const GROUP_IN: f32 = 20.0;
-const GROUP_END: f32 = 8.0;
-/// A found title's row and a favourite's (`min-height: 64px`).
-const FOUND_H: f32 = 64.0;
-/// Favourites and a genre (`.mx-list .mx-row`, 86 high): the drawing at the right, 56 (`.mx-gs`,
-/// 16 down, its box 16 from the row's end: owner-music, 9 Dec, item 42).
+/// The first page: its figure, the field, and what follows that.
+const FIELD_TOP: f32 = st::FIGURE_END;
+const HEAD_END: f32 = FIELD_TOP + st::SEARCH_H + st::UNDER;
+/// The name of a group right under a field stands farther from it than from its own rows.
+const FOUND_NAME: f32 = FIELD_TOP + st::SEARCH_H + 2.0 * st::UNDER;
+/// Tapes: its field under its name, the tapes under that.
+const TAPES_FIELD: f32 = st::BELOW;
+const TAPES_ROWS: f32 = TAPES_FIELD + st::SEARCH_H + st::UNDER;
+/// A row's drawing, whose lines end where words end (its box has 6 round them), and a tape's picture.
 const SKETCH: f32 = 56.0;
-const SKETCH_X: f32 = X + W - ROW_END - SKETCH + 2.0;
-/// Tapes (owner-music-tapes, 9 Dec): its field under its name, the tapes 16 under the field; a
-/// search that finds nothing says so 20 under it.
-const TAPES_FIELD: f32 = FIRST;
-const TAPES_ROWS: f32 = TAPES_FIELD + st::FIELD_H + 16.0;
-/// The clear key in a field (`.mx-clear`): a 22 grey disc with a white cross, 15 from the
-/// field's end and top; touched over 44.
-const CLEAR: f32 = 22.0;
-const CLEAR_IN: f32 = 15.0;
-const CLEAR_DISC: Color = 0xFFB3B3B3;
-/// A genre's page and Favourites' (owner-music-genre, -favs): Play 212 down what scrolls; a
-/// genre's titles under the name of their tape (`.mx-group`: 32 in, its count 20 from the
-/// screen's end, 20 high, 12 over its rows, 32 under the rows before it, none under Play's 24).
-const PAGE_PLAY: f32 = 212.0;
-const LABEL_IN: f32 = 32.0;
-const LABEL_END: f32 = 20.0;
+const SKETCH_X: f32 = kit::LINE_END + 6.0 - SKETCH;
+const SKETCH_IN: f32 = (ROW_H - SKETCH) / 2.0;
+const PICTURE_W: f32 = 44.0;
+const PICTURE_X: f32 = kit::RIGHT - st::END - PICTURE_W;
+/// A page about one thing: its picture as high as the head begins, its name 12 under it, a line right under that; what one can do `APART` further.
+const HEADS: f32 = 112.0;
+const HEADS_TOP: f32 = st::HEAD_TOP;
+const HEADS_NAME: f32 = HEADS_TOP + HEADS + st::UNDER;
+const HEADS_LINE: f32 = HEADS_NAME + 22.0;
+const HEADS_END: f32 = HEADS_LINE + 20.0 + st::APART;
+/// What a page leaves under its last row.
+const PAGE_FOOT: f32 = 24.0;
 
 /// (9 Dec, faceplate interactions.musicPlaces) the places carried sideways: let go past `COMMIT`
 /// of the way, or thrown faster than `FLING` px a second, the next place; past the first or the
@@ -114,29 +79,10 @@ const COMMIT: f32 = 0.5;
 const FLING: f32 = 300.0;
 const RUBBER: f32 = 0.18;
 
-/// (9 Dec, faceplate interactions.studioSlider: "redesign the volume slider at the bottom of the
-/// player; it's not in our design language yet") Studio's slider: a container 56 high, 23 round,
-/// the tile's grey; the fill black, 4 in, 19 round, never narrower than 48 (the disc that carries
-/// the loudspeaker, 20, white, following the value); the value 22 from the end in the tile's
-/// second ink, white over the fill. Held: the finger's grey (250 ms) and 4 taller (`press`);
-/// pulled past an end it stretches toward the pull, at most 10 (10 · (1 − e^(−over / 60))),
-/// thinning by 3 at the most, and springs back (`snap`).
-pub mod slider {
-    pub const H: f32 = 56.0;
-    pub const RADIUS: f32 = 23.0;
-    pub const INSET: f32 = 4.0;
-    pub const FILL_RADIUS: f32 = 19.0;
-    pub const LEAST: f32 = 48.0;
-    pub const ICON: f32 = 20.0;
-    pub const ICON_IN: f32 = 18.0;
-    pub const VALUE_IN: f32 = 22.0;
-    pub const GROW: f32 = 4.0;
-    pub const MOST: f32 = 10.0;
-    pub const REACH: f32 = 60.0;
-    pub const THIN: f32 = 3.0;
-    /// The value over the track (`--fp-ink-2` in Studio).
-    pub const VALUE: u32 = 0xFF5C5C5C;
-}
+/// The volume, 56 high for a finger: its sign on the column of the words, a line, and its figure where words end.
+const VOLUME_H: f32 = 56.0;
+const VOLUME_X: f32 = COLUMN + 20.0 + 14.0;
+const VOLUME_W: f32 = kit::LINE_END - 36.0 - VOLUME_X;
 
 /// The look of the player: where its parts stand (`.mxp`: the top, the face, the deck from the
 /// foot up with gaps of 20).
@@ -150,13 +96,11 @@ struct Deck {
 }
 
 fn deck() -> Deck {
-    // (9 Dec) the volume is the player's foot: 12 over the bottom, as every key at a foot; Studio's
-    // slider, 56 high (item 42)
-    let volume = 800.0 - st::FOOT_BOTTOM - slider::H;
+    let volume = 800.0 - st::FOOT_BOTTOM - VOLUME_H;
     let keys = volume - 20.0 - 84.0;
     let line = keys - 20.0 - 50.0;
     let title = line - 20.0 - 42.0;
-    let face = (PAGE_TOP, title);
+    let face = (st::HEAD_END, title);
     // the grille: 92 % of the face's width less 24 or its height, the smaller, never under 120
     let side = ((360.0 - 24.0f32).min(face.1 - face.0) * 0.92).max(120.0);
     Deck { face, grille: ((360.0 - side) / 2.0, face.0 + (face.1 - face.0 - side) / 2.0, side), title, line, keys, volume }
@@ -191,10 +135,6 @@ impl Default for Settle {
 }
 
 impl Settle {
-    /// At 0, taking `ms` to go where it is sent.
-    pub fn taking(ms: f32) -> Self {
-        Self { ms, ..Self::default() }
-    }
     fn length(&self) -> Duration {
         Duration::from_secs_f32(self.ms / 1000.0)
     }
@@ -245,14 +185,11 @@ pub struct State {
     pub other_scroll: f32,
     /// How far the page being drawn stands to the side (logical px; the places side by side).
     ox: f32,
-    /// The volume slider: held (0 to 1 on `press`, it grows), its grey (250 ms), how far it is
-    /// stretched past an end (px, + to the right, on `snap`), the share it shows (on `snap` after a
-    /// tap; else the system's), and where a drag took it from (0 to 15).
-    pub vol_held: Motion,
-    vol_grey: Settle,
-    pub vol_stretch: Motion,
-    vol_shown: Motion,
-    vol_from: f32,
+    /// The volume, and when it moved on last.
+    pub volume: Slider,
+    stepped: Option<Instant>,
+    /// When the page in view came: its drawings move for a while from then on.
+    pub came: Instant,
 }
 
 impl Default for State {
@@ -272,11 +209,9 @@ impl Default for State {
             other_search: String::new(),
             other_scroll: 0.0,
             ox: 0.0,
-            vol_held: Motion::at(0.0),
-            vol_grey: Settle::taking(250.0),
-            vol_stretch: Motion::at(0.0),
-            vol_shown: Motion::at(0.0),
-            vol_from: 0.0,
+            volume: Slider::new(slider::LINE, VOLUME_W, slider::STEPS, 0.0),
+            stepped: None,
+            came: Instant::now(),
         }
     }
 }
@@ -317,21 +252,11 @@ fn mins(ms: u64) -> u64 {
 }
 
 fn summary(t: &tapes::Tape) -> String {
-    format!("{} · {} tracks · {} min", t.genre, t.tracks.len(), mins(t.length_ms()))
+    format!("{}, {}, {} min", t.genre, many(t.tracks.len(), "title"), mins(t.length_ms()))
 }
 
 fn body() -> Style {
-    st::text_style()
-}
-
-/// The second ink (black at 56 %) laid over the ground it stands on: the faces draw opaque ink.
-fn soft(ground: Color) -> Color {
-    mix(ground, INK, 0.56)
-}
-
-/// A group's name and count (black at 44 %, on the white).
-fn faint() -> Color {
-    mix(st::GROUND, INK, 0.44)
+    p::body()
 }
 
 /// The heart (music.js `HEART`: `M12 20.2 4.6 13a4.6 4.6 0 0 1 6.5-6.6l.9.9.9-.9a4.6 4.6 0 0 1
@@ -390,23 +315,6 @@ pub fn heart(cv: &mut Canvas, x: f32, y: f32, side: f32, fill: Option<Color>, st
     }
 }
 
-/// Words in the plain size at (x, top), cut to `w` as the reference's `text-overflow: ellipsis`
-/// cuts them: letters go until the rest and "…" fit, a space before it kept.
-fn words(f: &fp::Typography, cv: &mut Canvas, text: &str, x: f32, top: f32, w: f32, ink: Color) {
-    let style = body();
-    if f.width(style, text) <= w {
-        return f.label(cv, style, text, x, top, ink);
-    }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let trial: String = chars.iter().chain(std::iter::once(&'…')).collect();
-        if f.width(style, &trial) <= w {
-            return f.label(cv, style, &trial, x, top, ink);
-        }
-    }
-}
-
 /// How wide a time is in figures of one width (`font-variant-numeric: tabular-nums`): every
 /// digit takes the room of a 0.
 fn tabular_width(f: &fp::Typography, text: &str) -> f32 {
@@ -449,8 +357,8 @@ impl Music {
     /// The window that scrolls (screen y, top and bottom).
     pub(super) fn s_window(&self, s: &Scene) -> (f32, f32) {
         match s.view {
-            View::Playlist(_) => (PAGE_TOP, 800.0),
-            View::NowPlaying => (PAGE_TOP, PAGE_TOP),
+            View::Playlist(_) => (0.0, 800.0),
+            View::NowPlaying => (st::HEAD_END, st::HEAD_END),
             // (the search field's keyboard, while it is up, takes the foot)
             _ => (0.0, Self::s_foot(s).min(800.0 - keyboard::HEIGHT * self.up() - 8.0)),
         }
@@ -469,56 +377,53 @@ impl Music {
         let height;
         match s.view {
             View::Playlist(PlaylistKind::Genre(g)) => {
-                // (9 Dec, item 42; owner-music-genre) Play, then the titles under the name of their
-                // tape, 32 between one tape's and the next's name, the agent's key 24 under the last
+                // Play, then the titles under the name of their tape, and the agent's key
                 if !s.filtered.is_empty() {
-                    spots.push((Spot::PlayAll, EDGE, PAGE_PLAY, 360.0 - 2.0 * EDGE, KEY_H));
+                    spots.push((Spot::PlayAll, EDGE, HEADS_END, kit::W, KEY_H));
                 }
-                let mut y = PAGE_PLAY + KEY_H + 24.0;
+                let mut y = HEADS_END + KEY_H + st::APART;
                 let all = tapes::tapes(s.tracks);
                 let mine: Vec<&tapes::Tape> = all.iter().filter(|t| t.genre == g.as_str()).collect();
                 for t in &mine {
                     labels.push((y, t.name.clone(), many(t.tracks.len(), "title")));
-                    y += 20.0 + 12.0;
+                    y += kit::UNDER_NAME;
                     for k in &t.tracks {
                         if let Some(row) = s.filtered.iter().position(|&i| s.tracks[i].id == k.id) {
-                            spots.push((Spot::Track(row), EDGE, y, 360.0 - 2.0 * EDGE, TRACK_H));
-                            y += TRACK_H + st::gap();
+                            spots.push((Spot::Track(row), EDGE, y, kit::W, st::LINE_H));
+                            y += st::LINE_H + st::gap();
                         }
                     }
-                    y += 32.0 - st::gap();
+                    y += st::APART - st::gap();
                 }
-                // none: the line that says so (20 under the head, 20 high), then the key 24 under it
-                let key = if mine.is_empty() { PAGE_PLAY + 20.0 + 20.0 + 24.0 } else { y - 32.0 + 24.0 };
-                spots.push((Spot::Make, EDGE, key, 360.0 - 2.0 * EDGE, KEY_H));
-                height = key + KEY_H + 24.0;
+                // (none: the line that says so stands where Play would)
+                let key = if mine.is_empty() { HEADS_END + 40.0 + st::APART } else { y };
+                spots.push((Spot::Make, EDGE, key, kit::W, KEY_H));
+                height = key + KEY_H + PAGE_FOOT;
             }
             View::Playlist(kind) => {
-                // (Favourites' head: the heart 112, its name and its line; Play at 300; none when
-                // nothing is kept, the line that says how)
+                // (Favourites: each title over its tape; nothing kept yet: the line that says how, where Play would stand)
                 let favs = matches!(kind, PlaylistKind::Favorites);
-                let play = if favs { PAGE_PLAY + PAGE_TOP } else { 320.0 } - PAGE_TOP;
+                let row = if favs { ROW_H } else { st::LINE_H };
                 if !(favs && s.filtered.is_empty()) {
-                    spots.push((Spot::PlayAll, EDGE, play, 360.0 - 2.0 * EDGE, KEY_H));
+                    spots.push((Spot::PlayAll, EDGE, HEADS_END, kit::W, KEY_H));
                 }
-                let first = play + KEY_H + 24.0;
+                let first = HEADS_END + KEY_H + st::UNDER;
                 for n in 0..s.filtered.len() {
-                    spots.push((Spot::Track(n), EDGE, first + n as f32 * (TRACK_H + st::gap()), 360.0 - 2.0 * EDGE, TRACK_H));
+                    spots.push((Spot::Track(n), EDGE, first + n as f32 * (row + st::gap()), kit::W, row));
                 }
-                height = first + s.filtered.len() as f32 * (TRACK_H + st::gap()) - st::gap() + 24.0;
+                height = first + s.filtered.len() as f32 * (row + st::gap()) - st::gap() + PAGE_FOOT;
             }
             _ if place == 1 => {
                 // Tapes: its field, then every tape whose name, genre or a title has the words
-                spots.push((Spot::Clear, EDGE + 344.0 - CLEAR_IN - CLEAR - 11.0, TAPES_FIELD + CLEAR_IN - 11.0, 44.0, 44.0));
-                if search.trim().is_empty() {
-                    spots.pop();
+                if !search.trim().is_empty() {
+                    spots.push((Spot::Clear, kit::RIGHT - st::SEARCH_H, TAPES_FIELD, st::SEARCH_H, st::SEARCH_H));
                 }
-                spots.push((Spot::Field, EDGE, TAPES_FIELD, 344.0, st::FIELD_H));
+                spots.push((Spot::Field, EDGE, TAPES_FIELD, kit::W, st::SEARCH_H));
                 let shown = Self::s_tapes_found(s, search);
                 for (n, &i) in shown.iter().enumerate() {
-                    spots.push((Spot::Tape(i), EDGE, TAPES_ROWS + n as f32 * (ROW_H + st::gap()), 360.0 - 2.0 * EDGE, ROW_H));
+                    spots.push((Spot::Tape(i), EDGE, TAPES_ROWS + n as f32 * (ROW_H + st::gap()), kit::W, ROW_H));
                 }
-                height = if shown.is_empty() { TAPES_ROWS + 4.0 + 20.0 } else { TAPES_ROWS + shown.len() as f32 * (ROW_H + st::gap()) - st::gap() } + 24.0;
+                height = TAPES_ROWS + if shown.is_empty() { 60.0 } else { shown.len() as f32 * (ROW_H + st::gap()) - st::gap() } + PAGE_FOOT;
             }
             _ => return self.s_first(s, search),
         }
@@ -544,35 +449,39 @@ impl Music {
         (0..s.tracks.len()).filter(|&i| has(&s.tracks[i].title) || has(&tapes::tape_of(&s.tracks[i])) || has(tapes::genre_of(&s.tracks[i]))).take(40).collect()
     }
 
-    /// The first page (`.mx-head`, `.mx-list`): the head, then either what the search finds or
-    /// Favourites, the genres (a row each) and Make a mixtape.
+    /// The first page: its head, then either what the search finds or Favourites, the genres (a row each) and Make a mixtape.
     fn s_first(&self, s: &Scene, search: &str) -> Page {
-        let mut spots = Vec::new();
+        let (mut spots, mut labels) = (Vec::new(), Vec::new());
         if !search.trim().is_empty() {
-            spots.push((Spot::Clear, X + W - CLEAR_IN - CLEAR - 11.0, FIELD_TOP + CLEAR_IN - 11.0, 44.0, 44.0));
+            spots.push((Spot::Clear, kit::RIGHT - st::SEARCH_H, FIELD_TOP, st::SEARCH_H, st::SEARCH_H));
         }
-        spots.push((Spot::Field, X, FIELD_TOP, W, st::FIELD_H));
+        spots.push((Spot::Field, EDGE, FIELD_TOP, kit::W, st::SEARCH_H));
         if !search.trim().is_empty() {
-            // "N found", then the titles as rows 64 high
+            // how many were found, then the titles, each over its tape
             let found = Self::s_found(s, search);
-            let mut y = HEAD_END + 20.0 + 8.0 + st::gap();
-            for &i in &found {
-                spots.push((Spot::Found(i), X, y, W, FOUND_H));
-                y += FOUND_H + st::gap();
+            if found.is_empty() {
+                return Page { spots, height: HEAD_END + 60.0 + PAGE_FOOT, labels };
             }
-            let height = if found.is_empty() { HEAD_END + 20.0 } else { y - st::gap() } + 24.0;
-            return Page { spots, height, labels: Vec::new() };
+            labels.push((FOUND_NAME, many(found.len(), "title"), String::new()));
+            let mut y = FOUND_NAME + kit::UNDER_NAME;
+            for &i in &found {
+                spots.push((Spot::Found(i), EDGE, y, kit::W, ROW_H));
+                y += ROW_H + st::gap();
+            }
+            return Page { spots, height: y - st::gap() + PAGE_FOOT, labels };
         }
-        spots.push((Spot::Favs, X, HEAD_END, W, ROW_H));
-        let mut y = HEAD_END + ROW_H + st::gap() + 20.0 + 20.0 + 8.0 + st::gap();
-        for g in 0..tapes::genres(s.tracks).len() {
-            spots.push((Spot::Genre(g), X, y, W, ROW_H));
+        spots.push((Spot::Favs, EDGE, HEAD_END, kit::W, ROW_H));
+        let genres = tapes::genres(s.tracks).len();
+        let mut y = HEAD_END + ROW_H + st::APART;
+        labels.push((y, "Genres".into(), genres.to_string()));
+        y += kit::UNDER_NAME;
+        for g in 0..genres {
+            spots.push((Spot::Genre(g), EDGE, y, kit::W, ROW_H));
             y += ROW_H + st::gap();
         }
-        // Make a mixtape, 20 under the last genre (and the list's gap)
-        let key = y + 20.0;
-        spots.push((Spot::Make, X, key, W, KEY_H));
-        Page { spots, height: key + KEY_H + 24.0, labels: Vec::new() }
+        let key = y - st::gap() + st::APART;
+        spots.push((Spot::Make, EDGE, key, kit::W, KEY_H));
+        Page { spots, height: key + KEY_H + PAGE_FOOT, labels }
     }
 
     pub(super) fn s_most_scroll(&self, s: &Scene) -> f32 {
@@ -583,19 +492,14 @@ impl Music {
         (self.s_page(s).height - (bottom - top)).max(0.0)
     }
 
-    /// The round key at the top left of a page (back, or close on the player).
-    fn round_hit(x: f32, y: f32) -> bool {
-        x < 12.0 + 44.0 + 12.0 && (36.0..96.0).contains(&y)
-    }
-
     pub(super) fn s_hit(&self, s: &Scene, x: f32, y: f32) -> Option<Hit> {
         if *s.view == View::NowPlaying {
             let d = deck();
-            if Self::round_hit(x, y) {
+            if kit::head_hit(kit::KEY_LEFT, x, y) {
                 return Some(Hit::Close);
             }
             // (9 Dec) the heart at the top right keeps the title
-            if x >= 360.0 - 12.0 - 44.0 - 12.0 && (36.0..96.0).contains(&y) && s.current.is_some() {
+            if kit::head_hit(kit::KEY_RIGHT, x, y) && s.current.is_some() {
                 return Some(Hit::PlayerHeart);
             }
             if (d.keys - 4.0..d.keys + 88.0).contains(&y) {
@@ -604,7 +508,7 @@ impl Music {
             return None;
         }
         let page = matches!(s.view, View::Playlist(_));
-        if page && Self::round_hit(x, y) {
+        if page && kit::head_hit(kit::KEY_LEFT, x, y) {
             return Some(Hit::Back);
         }
         if !(EDGE..360.0 - EDGE).contains(&x) {
@@ -614,8 +518,8 @@ impl Music {
             if (PLACES_Y..PLACES_Y + st::PLACES_H).contains(&y) {
                 return Some(Hit::Place(st::place_at(x, PLACES.len())));
             }
-            if s.current.is_some() && (PLACES_Y - 4.0 - MINI_H..PLACES_Y - 4.0).contains(&y) {
-                return Some(if x >= 360.0 - SIDE - 10.0 - 44.0 - 6.0 { Hit::MiniKey } else { Hit::Mini });
+            if s.current.is_some() && (MINI_Y..MINI_Y + MINI_H).contains(&y) {
+                return Some(if x >= 360.0 - SIDE - MINI_H { Hit::MiniKey } else { Hit::Mini });
             }
         }
         let (top, bottom) = self.s_window(s);
@@ -664,19 +568,23 @@ impl Music {
     /// The pages carried by a finger `dx` (logical px, the slop taken out) from where they stood
     /// (`from`, in places): one to one, rubber past the first and the last place.
     pub(super) fn s_carry_pages(&mut self, from: f32, dx: f32) {
+        self.st.thumb.set(Self::s_carried(from, dx));
+    }
+    fn s_carried(from: f32, dx: f32) -> f32 {
         let v = from - dx / 360.0;
         let last = (PLACES.len() - 1) as f32;
         let give = |over: f32| fp::spring::rubberband(over * 360.0, 360.0 * RUBBER) / 360.0;
-        self.st.thumb.set(if v < 0.0 { -give(-v) } else if v > last { last + give(v - last) } else { v });
+        if v < 0.0 { -give(-v) } else if v > last { last + give(v - last) } else { v }
     }
 
-    /// The pages let go at `vx` (logical px a second) after a finger carried them from `from`
-    /// (or caught them, when it did not move: they go on to the nearer place): where they would
-    /// come to rest chooses the place (interactions.musicPlaces), and they settle there from the
-    /// hand's speed.
-    pub(super) fn s_let_pages_go(&mut self, from: f32, vx: f32, moved: bool) {
+    /// The pages let go at `vx` (logical px a second) after a finger carried them `by` from `from`
+    /// (None: it only caught them, and they go on to the nearer place): where they would come to
+    /// rest from where the finger is chooses the place (interactions.musicPlaces), and they settle
+    /// there from where they are seen, at the hand's speed.
+    pub(super) fn s_let_pages_go(&mut self, from: f32, vx: f32, by: Option<f32>) {
         let last = PLACES.len() - 1;
-        let v = self.st.thumb.value;
+        let moved = by.is_some();
+        let v = by.map_or(self.st.thumb.value, |dx| Self::s_carried(from, dx));
         let to = if !moved {
             v.round().clamp(0.0, last as f32) as usize
         } else {
@@ -719,13 +627,13 @@ impl Music {
     pub(super) fn s_drag_at(&self, s: &Scene, x: f32, y: f32) -> Drag {
         if *s.view == View::NowPlaying {
             let d = deck();
-            return if y >= d.volume - 8.0 {
+            return if y >= d.volume - 4.0 {
                 Drag::Volume
             } else if (d.line - 12.0..d.line + 50.0).contains(&y) && s.current.is_some() {
                 Drag::Scale(Self::s_line_ms(x, s))
             } else if y >= d.face.0 && y < d.face.1 {
                 Drag::Grille
-            } else if y < PAGE_TOP {
+            } else if y < st::HEAD_END {
                 Drag::Handle
             } else {
                 Drag::None
@@ -735,44 +643,29 @@ impl Music {
         if y >= top && y < bottom { Drag::Scroll } else { Drag::None }
     }
 
-    /// The volume a finger at `x` asks for: across the slider, 0 to 15.
-    pub(super) fn s_volume_at(x: f32) -> u32 {
-        (((x - SIDE) / (360.0 - 2.0 * SIDE)).clamp(0.0, 1.0) * 15.0).round() as u32
+    /// A finger comes down on the volume: it gets thicker, and goes nowhere yet.
+    pub(super) fn s_volume_down(&mut self, x: f32) {
+        self.st.volume.down(x - VOLUME_X);
     }
-
-    /// A finger comes down on the volume (slider.js onDown): it is held, greys and grows; its
-    /// value moves only with the finger's travel.
-    pub(super) fn s_volume_down(&mut self, s: &Scene) {
-        let now = violet::frame::time();
-        self.st.vol_held.to(1.0, 0.0);
-        self.st.vol_grey.go(1.0, now);
-        self.st.vol_from = s.volume.min(15) as f32;
-        self.st.vol_shown.set(self.st.vol_from / 15.0);
+    /// It goes along it from here on: the level it asks for (0 to 15).
+    pub(super) fn s_volume_begins(&mut self, x: f32) {
+        self.st.volume.begins(x - VOLUME_X);
     }
-
-    /// The finger has travelled `dx` (the slop taken out) along the volume: the level it asks for
-    /// (0 to 15), and past an end the slider stretches toward the pull.
-    pub(super) fn s_volume_drag(&mut self, dx: f32) -> u32 {
-        let w = 360.0 - 2.0 * SIDE;
-        let raw = self.st.vol_from + dx / w * 15.0;
-        let over = (raw - raw.clamp(0.0, 15.0)) / 15.0 * w;
-        self.st.vol_stretch.set(over.signum() * slider::MOST * (1.0 - (-over.abs() / slider::REACH).exp()));
-        let level = raw.clamp(0.0, 15.0).round();
-        self.st.vol_shown.set(level / 15.0);
-        level as u32
+    pub(super) fn s_volume_drag(&mut self, x: f32) -> u32 {
+        self.st.volume.pull(x - VOLUME_X).map(fp::feel::haptic);
+        self.s_volume_level()
     }
-
-    /// Let go of the volume: it settles back; a touch that did not move puts it where it was
-    /// touched, the fill going there on `snap`.
-    pub(super) fn s_volume_up(&mut self, tapped: Option<u32>) {
-        let now = violet::frame::time();
-        self.st.vol_held.to(0.0, self.st.vol_held.velocity);
-        self.st.vol_grey.go(0.0, now);
-        self.st.vol_stretch.to(0.0, 0.0);
-        if let Some(level) = tapped {
-            self.st.vol_shown.set(self.st.vol_from / 15.0);
-            self.st.vol_shown.to(level as f32 / 15.0, 0.0);
-        }
+    /// Let go at `speed` points a second; or it only touched, there: then it goes where it was touched.
+    pub(super) fn s_volume_up(&mut self, touched: Option<f32>, speed: f32) -> u32 {
+        let feel = match touched {
+            Some(x) => self.st.volume.tap(x - VOLUME_X),
+            None => self.st.volume.up(speed),
+        };
+        feel.map(fp::feel::haptic);
+        self.s_volume_level()
+    }
+    fn s_volume_level(&self) -> u32 {
+        (self.st.volume.level() * slider::STEPS as f32).round() as u32
     }
 
     /// The tape line held (a finger on it) or let go: it thickens, its knob comes up, the time
@@ -822,24 +715,43 @@ impl Music {
     /// Let Studio's own movements move on; say whether a boil step or a ring frame is due.
     pub(super) fn s_tick(&mut self, now: Instant) {
         self.st.thumb.advance(now, &spring::MOVE, 0.002);
-        self.st.vol_held.advance(now, &spring::PRESS, 0.002);
-        self.st.vol_stretch.advance(now, &spring::SNAP, 0.01);
-        self.st.vol_shown.advance(now, &spring::SNAP, 0.0005);
-        let t = now.saturating_duration_since(self.began).as_secs_f64();
-        let (boil, ring) = ((t * sketch::TICKS as f64) as u64, (t * RING_FPS as f64) as u64);
+        let dt = self.st.stepped.replace(now).map_or(1.0 / 60.0, |was| now.saturating_duration_since(was).as_secs_f32()).min(1.0 / 20.0);
+        if self.st.volume.moving() {
+            self.st.volume.step(dt, still()).map(fp::feel::haptic);
+        }
+        let (boil, ring) = self.s_steps(now);
         self.st.due = (self.st.boiling && boil != self.st.drawn.0) || (self.st.ringing && ring != self.st.drawn.1);
+    }
+
+    /// The step the drawings are at since the page came (the last one is their rest), and the ring's frame.
+    fn s_steps(&self, now: Instant) -> (u64, u64) {
+        let since = |at: Instant| now.saturating_duration_since(at).as_secs_f64();
+        ((since(self.st.came).min(p::BOILS) * p::STEPS) as u64, (since(self.began) * RING_FPS as f64) as u64)
     }
 
     pub(super) fn s_moving(&self) -> bool {
         let now = violet::frame::time();
-        self.st.thumb.moving() || self.st.held.moving(now) || self.st.easing || self.st.vol_held.moving() || self.st.vol_grey.moving(now) || self.st.vol_stretch.moving() || self.st.vol_shown.moving()
+        self.st.thumb.moving() || self.st.held.moving(now) || self.st.easing || self.st.volume.moving()
+    }
+
+    /// What says what lives on the screen in view, which drawing another one changes; and as it was.
+    pub(super) fn s_lives(&self) -> (bool, bool, (u64, u64), bool, bool, Option<String>, bool) {
+        let st = &self.st;
+        (st.boiling, st.ringing, st.drawn, st.due, st.easing, st.shown.clone(), st.shown_playing)
+    }
+    pub(super) fn s_lives_again(&mut self, was: (bool, bool, (u64, u64), bool, bool, Option<String>, bool)) {
+        let st = &mut self.st;
+        (st.boiling, st.ringing, st.drawn, st.due, st.easing, st.shown, st.shown_playing) = was;
     }
 
     /// How long until the next boil step or ring frame, when one is on the screen.
     pub(super) fn s_wait(&self) -> Option<Duration> {
-        let t = violet::frame::time().saturating_duration_since(self.began).as_secs_f64();
-        let next = |fps: f64| Duration::from_secs_f64(((t * fps).floor() + 1.0) / fps - t);
-        [self.st.boiling.then(|| next(sketch::TICKS as f64)), self.st.ringing.then(|| next(RING_FPS as f64))].into_iter().flatten().min()
+        let now = violet::frame::time();
+        let next = |since: Instant, fps: f64| {
+            let t = now.saturating_duration_since(since).as_secs_f64();
+            Duration::from_secs_f64(((t * fps).floor() + 1.0) / fps - t)
+        };
+        [self.st.boiling.then(|| next(self.st.came, p::STEPS)), self.st.ringing.then(|| next(self.began, RING_FPS as f64))].into_iter().flatten().min()
     }
 
     /// A boil step or a ring frame is due (a frame is wanted at the panel's next).
@@ -864,8 +776,21 @@ impl Music {
         violet::frame::time().saturating_duration_since(self.began).as_secs_f64()
     }
 
+    /// Where what scrolls goes softly out of sight: under the time, or under the way back of a page over the others, and over the highest thing at the foot.
+    fn s_edges(&self, s: &Scene) -> fp::edges::Page {
+        let off = fp::snap(self.scroll.offset());
+        if matches!(s.view, View::Playlist(_)) {
+            return fp::edges::Page::new().head(st::HEAD_END, off);
+        }
+        fp::edges::Page::new().head(fp::edges::TIME, off).foot_to(self.s_foot_top(s), self.s_low(s), self.s_most_scroll(s) - off)
+    }
+
     pub(super) fn s_paint(&mut self, cv: &mut Canvas, s: &Scene) {
-        st::page(cv);
+        cv.in_the_dark(fp::look::exchanged());
+        // (what scrolls lays its own ground: a little more than what is drawn, where its edges are)
+        if matches!(s.view, View::NowPlaying) {
+            st::page(cv);
+        }
         self.st.boiling = false;
         self.st.ringing = false;
         match s.view {
@@ -873,41 +798,35 @@ impl Music {
             View::Playlist(_) => self.s_page_over(cv, s),
             _ => self.s_root(cv, s),
         }
-        let t = self.seconds();
-        self.st.drawn = ((t * sketch::TICKS as f64) as u64, (t * RING_FPS as f64) as u64);
+        self.st.drawn = self.s_steps(violet::frame::time());
         self.st.due = false;
         self.st.shown = s.current.map(|t| t.id.clone());
         self.st.shown_playing = s.playing;
-        fp::home_indicator(cv);
     }
 
     /// Only what boils and what rings, drawn again where it stands, and shown.
     pub fn live_frame(&mut self, cv: &mut Canvas, s: &Scene, screen: &mut violet::Screen) {
-        let t = self.seconds();
-        let now = ((t * sketch::TICKS as f64) as u64, (t * RING_FPS as f64) as u64);
+        let now = self.s_steps(violet::frame::time());
         let (boil, ring) = (self.st.boiling && now.0 != self.st.drawn.0, self.st.ringing && now.1 != self.st.drawn.1);
         let (top, bottom) = self.s_window(s);
         let off = fp::snap(self.scroll.offset());
         let page = self.s_page(s);
         // the rows of what changes: the drawings at a step of the boil, the ring at its frame
         let mut rows: Vec<(f32, f32)> = Vec::new();
-        for &(spot, x, y, w, h) in &page.spots {
+        for &(spot, _, y, _, h) in &page.spots {
             let y = top + y - off;
             if y + h <= top || y >= bottom {
                 continue;
             }
             match spot {
                 // the drawing of Favourites or of a genre; the ring of the agent's key
-                Spot::Favs | Spot::Genre(_) if boil => rows.push((y + 16.0, SKETCH)),
-                Spot::Make if ring => {
-                    let (_, ry, _, rh) = self.s_ring_box(x, y, w, h, s);
-                    rows.push((ry, rh));
-                }
+                Spot::Favs | Spot::Genre(_) if boil => rows.push((y + SKETCH_IN, SKETCH)),
+                Spot::Make if ring => rows.push((y, h)),
                 _ => {}
             }
         }
         if let (View::Playlist(PlaylistKind::Genre(_) | PlaylistKind::Favorites), true) = (s.view, boil) {
-            rows.push((top + 8.0 - off, 112.0));
+            rows.push((HEADS_TOP - off, HEADS));
         }
         // while a track plays its pictures live: the tape's row (Tapes, a genre), the mini player
         let mut foot = None;
@@ -917,19 +836,20 @@ impl Music {
                 let y = top + y - off;
                 if let Spot::Tape(i) = spot {
                     if y + h > top && y < bottom && all.get(i).is_some_and(|t| t.holds(c)) {
-                        rows.push((y + (ROW_H - 44.0) / 2.0, 44.0));
+                        rows.push((y + (ROW_H - PICTURE_W) / 2.0, PICTURE_W));
                     }
                 }
             }
             if !matches!(s.view, View::Playlist(_)) {
-                foot = Some(fp::bounds(0.0, PLACES_Y - 4.0 - MINI_H + 12.0, 360.0, 40.0));
+                foot = Some(fp::bounds(0.0, MINI_Y + 12.0, 360.0, 40.0));
             }
         }
         // bands the width of the screen (one copy on the GPU, perf-9), the rows of a band joined
         let mut bands: Vec<Rect> = Vec::new();
         let window = fp::bounds(0.0, top, 360.0, bottom - top);
+        let edges = self.s_edges(s);
         for (y, h) in rows {
-            let r = fp::bounds(0.0, y - 1.0, 360.0, h + 2.0).intersect(window);
+            let r = edges.reach(fp::bounds(0.0, y - 1.0, 360.0, h + 2.0).intersect(window));
             if r.is_empty() {
                 continue;
             }
@@ -952,14 +872,6 @@ impl Music {
         }
     }
 
-    /// Where the ring stands in a dark key with words (the key's own centring).
-    fn s_ring_box(&self, x: f32, y: f32, w: f32, h: f32, s: &Scene) -> (f32, f32, f32, f32) {
-        let word = self.s_make_word(s);
-        let tw = self.k.f.width(body(), &word);
-        let left = x + (w - RING - 10.0 - tw) / 2.0;
-        (left, y + (h - RING) / 2.0, RING, RING)
-    }
-
     fn s_make_word(&self, s: &Scene) -> String {
         match s.view {
             View::Playlist(PlaylistKind::Genre(g)) => format!("Make a {g} tape"),
@@ -967,29 +879,21 @@ impl Music {
         }
     }
 
-    /// A dark key of a page (`.mx-key.is-dark`): 63 high, its mark and its words (14/20) centred.
-    #[allow(clippy::too_many_arguments)]
-    fn s_key(&self, cv: &mut Canvas, x: f32, y: f32, w: f32, word: &str, mark: f32, pressed: f32, draw_mark: impl FnOnce(&mut Canvas, f32, f32, f32)) {
-        // (9 Dec, item 38) its pressed black at once, fading back once let go (`tone`)
-        cv.round_rect(st::rect(x, y, w, KEY_H), KEY_RADIUS * SCALE, st::pressed_fill(KEY, KEY_PRESSED, pressed));
-        let tw = self.k.f.width(body(), word);
-        let left = x + (w - mark - 10.0 - tw) / 2.0;
-        draw_mark(cv, left, y + (KEY_H - mark) / 2.0, mark);
-        self.k.f.label(cv, body(), word, left + mark + 10.0, y + ((KEY_H - 20.0) / 2.0).round(), ON_KEY);
+    /// How a key stands under the finger.
+    fn s_stands(&self, hit: Hit) -> Pressed {
+        Pressed { tone: self.tone(hit), grow: self.travel(hit) / fp::tokens::press::TRAVEL }
+    }
+    /// The dark key of a page: Play, or one with Violet's ring that hands work to her.
+    fn s_key(&self, cv: &mut Canvas, [x, y, w]: [f32; 3], says: &Says, hit: Hit) {
+        p::key(cv, &self.k.f, [x, y, w], st::FOOT_CORNER, says, Look::DARK, self.s_stands(hit), self.seconds());
     }
 
-    fn s_ring_key(&self, cv: &mut Canvas, x: f32, y: f32, w: f32, word: &str, pressed: f32) {
-        let t = self.seconds();
-        self.s_key(cv, x, y, w, word, RING, pressed, |cv, left, top, side| {
-            ring::draw(cv, left + side / 2.0, top + side / 2.0, side, ring::Mode::Hand, t, ON_KEY);
-        });
-    }
-
-    /// A genre's drawing, boiling: the browser's pixels at the seed of its noise at this moment.
-    fn s_drawing(&mut self, cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32) {
-        let seed = sketch::seed_at(self.seconds(), sketch::phase(name));
-        sketch::draw(cv, name, seed, x, y, side, PICTURE);
-        self.st.boiling = !still();
+    /// A drawing by hand. It moves for a while after its page came, and rests (`p::boils`).
+    fn s_drawing(&mut self, cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32, ink: Color) {
+        let been = if still() { p::BOILS } else { violet::frame::time().saturating_duration_since(self.st.came).as_secs_f64() };
+        let seed = (p::boils(been, sketch::SEEDS) + sketch::phase(name)) % sketch::SEEDS;
+        sketch::draw(cv, name, seed, x, y, side, ink);
+        self.st.boiling |= been < p::BOILS;
     }
 
     /// (9 Dec, evening, the scroll edge: faceplate 3b48da0) the top of the highest thing at the
@@ -1025,7 +929,9 @@ impl Music {
         // (9 Dec, evening, the scroll edge) what scrolls runs on under the foot to the screen's
         // bottom edge; the places and the player float over it
         let low = self.s_low(s);
-        let window = clip.intersect(fp::bounds(0.0, top, 360.0, low - top));
+        let edge = self.s_edges(s).under(cv);
+        st::page(cv);
+        let window = cv.clip().intersect(fp::bounds(0.0, top, 360.0, low - top));
         let at = self.st.thumb.value;
         for place in 0..PLACES.len() {
             let ox = fp::snap((place as f32 - at) * 360.0);
@@ -1044,344 +950,224 @@ impl Music {
             self.s_place_page(cv, s, place, &search, fp::snap(off), here, top, low);
         }
         self.st.ox = 0.0;
-        cv.set_clip(clip);
-        // the ground under the status band once the page is scrolled, and over the last of what
-        // runs under the foot, each only while something is under it
-        let off = fp::snap(self.scroll.offset());
-        let (head, foot) = st::edges(off, most);
-        st::head_edge(cv, top, st::HEAD_EDGE, head);
-        st::foot_edge(cv, self.s_foot_top(s), foot);
+        edge.lay(cv);
+        debug_assert_eq!(cv.clip(), clip);
         if s.current.is_some() {
-            self.s_mini(cv, s, PLACES_Y - 4.0 - MINI_H);
+            self.s_mini(cv, s, MINI_Y);
         }
-        self.s_places(cv);
+        p::places(cv, &self.k.f, PLACES_Y, &PLACES, st::at(self.st.thumb.value * 360.0) / 360.0);
         if self.typing || self.keys.moving() {
             // the keyboard of the search field, over the foot
-            self.keys.draw(cv, self.k.fonts());
+            self.keys.draw_grey(cv, self.k.fonts());
         }
     }
 
-    /// One place's page, `self.st.ox` to the side, scrolled `off`: its name, its head (the first
-    /// page's figure and field, Tapes' field), its rows. `here`: it is the place in view (its keys
-    /// can be held, its field can have the caret).
+    /// One place's page, `self.st.ox` to the side, scrolled `off`: its name, its head (the first page's figure and field, Tapes' field), its rows. `here`: it is the place in view
+    /// (its keys can be held).
     #[allow(clippy::too_many_arguments)]
     fn s_place_page(&mut self, cv: &mut Canvas, s: &Scene, place: usize, search: &str, off: f32, here: bool, top: f32, bottom: f32) {
         let ox = self.st.ox;
         let shift = cv.shift_by(-fp::px(off));
-        let name = if place == 0 { "Music" } else { "Tapes" };
-        self.k.f.label_mid(cv, fp::t().title, name, ox, ox + 360.0, top + NAME_TOP - off, INK);
-        let typing = here && self.typing;
+        let up = top - off;
+        let (genres, all) = (tapes::genres(s.tracks), tapes::tapes(s.tracks));
+        kit::name(cv, &self.k.f, if place == 0 { "Music" } else { "Tapes" }, ox, up + st::NAME_TOP);
         if place == 0 {
-            self.s_head(cv, s, top - off, search, typing);
-        } else {
-            self.s_field(cv, EDGE, top + TAPES_FIELD - off, 344.0, "Search tapes", search, typing);
+            kit::figure(cv, &self.k.f, [&s.tracks.len().to_string(), ""], &format!("titles, {} tapes", all.len()), ox, up + st::BELOW);
         }
         let page = self.s_page_of(s, place, search);
-        let (genres, all) = (tapes::genres(s.tracks), tapes::tapes(s.tracks));
+        for (y, name, count) in &page.labels {
+            kit::group(cv, &self.k.f, name, ox, up + y);
+            kit::ends(cv, &self.k.f, count, ox, up + y, SOFT);
+        }
         for (n, &(spot, x, y, w, h)) in page.spots.iter().enumerate() {
-            let y = top + y - off;
+            let (x, y) = (x + ox, y + up);
             if y + h <= top || y >= bottom {
                 continue;
             }
             // (9 Dec, item 38) at once under the finger, fading back once let go
             let held = if here { self.tone(Hit::Item(n)) } else { 0.0 };
             match spot {
-                Spot::Tape(t) => self.s_tape_row(cv, s, &all[t], x + ox, y, held),
+                Spot::Field => kit::field(cv, &self.k.f, [x, y, w], "search", if place == 0 { "Search music" } else { "Search tapes" }, search, if here && self.typing { kit::Writes::AtItsEnd } else { kit::Writes::NO }),
+                Spot::Tape(t) => self.s_tape_row(cv, s, &all[t], x, y, held),
                 Spot::Make => {
-                    self.s_ring_key(cv, x + ox, y, w, "Make a mixtape", if here { self.tone(Hit::Generate) } else { 0.0 });
+                    self.s_key(cv, [x, y, w], &Says::violet(self.s_make_word(s)), Hit::Generate);
                     self.st.ringing = !still();
                 }
                 Spot::Favs => {
                     let favs = tapes::favorite_indices(s.tracks);
                     let ms: u64 = favs.iter().map(|&i| s.tracks[i].duration_ms).sum();
-                    let line = format!("{} · {} min", many(favs.len(), "title"), mins(ms));
+                    let line = if favs.is_empty() { "None yet".to_string() } else { format!("{}, {} min", many(favs.len(), "title"), mins(ms)) };
                     self.s_sketch_row(cv, "Favourites", "Favourites", &line, y, held);
                 }
                 Spot::Genre(g) => {
                     let mine: Vec<&tapes::Tape> = all.iter().filter(|t| t.genre == genres[g]).collect();
                     let titles: usize = mine.iter().map(|t| t.tracks.len()).sum();
-                    let line = format!("{} · {titles} titles", many(mine.len(), "tape"));
-                    self.s_sketch_row(cv, genres[g], genres[g], &line, y, held);
+                    self.s_sketch_row(cv, genres[g], genres[g], &format!("{}, {}", many(mine.len(), "tape"), many(titles, "title")), y, held);
                 }
-                Spot::Found(i) => self.s_found_row(cv, &s.tracks[i], y, held),
+                Spot::Found(i) => {
+                    let t = &s.tracks[i];
+                    self.s_title_row(cv, [x, y, w, h], st::pressed_fill(TILE, PRESSED, held), &t.title, &tapes::tape_of(t), &time(t.duration_ms));
+                }
                 _ => {}
             }
         }
-        let f = &self.k.f;
-        if place == 0 && !search.trim().is_empty() {
-            // what the search found: "N found", 20 in
-            let n = Self::s_found(s, search).len();
-            words(f, cv, &format!("{n} found"), X + GROUP_IN + ox, top + HEAD_END - off, 200.0, faint());
-        } else if place == 0 {
-            // Genres, and how many, 20 under Favourites
-            let g = top + HEAD_END + ROW_H + st::gap() + 20.0 - off;
-            words(f, cv, "Genres", X + GROUP_IN + ox, g, 200.0, faint());
-            f.label_end(cv, body(), &genres.len().to_string(), X + W - GROUP_END + ox, g, faint());
-        } else if page.spots.iter().all(|p| !matches!(p.0, Spot::Tape(_))) {
-            // (`.mx-none`) a search that found no tape says so, 20 under the field
-            f.label_mid(cv, body(), "No tapes", ox, ox + 360.0, top + TAPES_ROWS + 4.0 - off, soft(st::GROUND));
+        if page.spots.iter().all(|p| matches!(p.0, Spot::Field | Spot::Clear)) {
+            kit::empty(cv, &self.k.f, "Nothing found", ox, up + if place == 0 { HEAD_END } else { TAPES_ROWS });
         }
         cv.set_shift_y(shift);
     }
 
-    /// The first page's head (`.mx-head`): the figure (the number of titles), what it counts, the
-    /// search field.
-    fn s_head(&self, cv: &mut Canvas, s: &Scene, top: f32, search: &str, typing: bool) {
-        let (f, ox) = (&self.k.f, self.st.ox);
-        let figure = Style { tracking_em: -0.01, ..fp::t().readout_xl };
-        f.label_mid(cv, figure, &s.tracks.len().to_string(), ox, ox + 360.0, top + FIGURE_TOP, INK);
-        let counts = format!("titles · {} tapes", tapes::tapes(s.tracks).len());
-        f.label_mid(cv, body(), &counts, ox, ox + 360.0, top + COUNTS_TOP, soft(st::GROUND));
-        self.s_field(cv, X, top + FIELD_TOP, W, "Search music", search, typing);
-    }
-
-    /// A search field of Music (`.mx-find .mx-field`): the tile's grey (a step deeper with the
-    /// caret in it), the magnifier 20 across 18 in (black at 56 %), its words 46 in, the caret;
-    /// once something is typed the clear key (`.mx-clear`), a 22 grey disc with a white cross 15
-    /// from the field's end, and the words stop 48 from it.
-    #[allow(clippy::too_many_arguments)]
-    fn s_field(&self, cv: &mut Canvas, x: f32, y: f32, w: f32, hint: &str, text: &str, typing: bool) {
-        let (f, x) = (&self.k.f, x + self.st.ox);
-        let ground = if typing { PRESSED } else { TILE };
-        cv.round_rect(st::rect(x, y, w, st::FIELD_H), KEY_RADIUS * SCALE, ground);
-        let k = 20.0 / 24.0;
-        let (mx, my) = (x + 18.0, y + (st::FIELD_H - 20.0) / 2.0);
-        let ink = soft(ground);
-        cv.ring((mx + 10.5 * k) * SCALE, (my + 10.5 * k) * SCALE, 6.5 * k * SCALE, 1.6 * k * SCALE, ink);
-        cv.line((mx + 15.5 * k) * SCALE, (my + 15.5 * k) * SCALE, (mx + 20.0 * k) * SCALE, (my + 20.0 * k) * SCALE, 1.6 * k * SCALE, ink);
-        let (words_, ink) = if text.is_empty() { (hint, soft(ground)) } else { (text, INK) };
-        // (an input centres its line of `normal` height: half a point under a line of 20's)
-        words(f, cv, words_, x + 46.0, y + (st::FIELD_H - 20.0) / 2.0 + 0.5, w - 46.0 - if text.is_empty() { 20.0 } else { 48.0 }, ink);
-        if typing {
-            let cx = x + 46.0 + if text.is_empty() { 0.0 } else { f.width(body(), text) };
-            cv.fill(st::rect(cx, y + 15.0, 1.5, 22.0), INK);
-        }
-        if !text.is_empty() {
-            let (cx, cy) = (x + w - CLEAR_IN - CLEAR / 2.0, y + CLEAR_IN + CLEAR / 2.0);
-            cv.circle(cx * SCALE, cy * SCALE, CLEAR / 2.0 * SCALE, CLEAR_DISC);
-            let (a, line) = (3.5 * SCALE, 1.6 * SCALE);
-            cv.line(cx * SCALE - a, cy * SCALE - a, cx * SCALE + a, cy * SCALE + a, line, ON_KEY);
-            cv.line(cx * SCALE + a, cy * SCALE - a, cx * SCALE - a, cy * SCALE + a, line, ON_KEY);
-        }
-    }
-
-    /// Favourites or a genre (`.mx-list .mx-row`, 9 Dec item 42): a row of the list, its name and
-    /// its counts, its drawing in the rough marker at the right, boiling.
+    /// Favourites or a genre: its name, what is in it, its drawing.
     fn s_sketch_row(&mut self, cv: &mut Canvas, drawing: &str, name: &str, line: &str, y: f32, held: f32) {
         let ox = self.st.ox;
-        let fill = st::pressed_fill(TILE, PRESSED, held);
-        cv.round_rect(st::rect(X + ox, y, W, ROW_H), ROW_RADIUS * SCALE, fill);
-        // the words stop 16 before the drawing (the row's gap)
-        let room = SKETCH_X - 16.0 - X - ROW_IN;
-        words(&self.k.f, cv, name, X + ROW_IN + ox, y + 23.0, room, INK);
-        words(&self.k.f, cv, line, X + ROW_IN + ox, y + 43.0, room, soft(fill));
-        self.s_drawing(cv, drawing, SKETCH_X + ox, y + 16.0, SKETCH);
+        kit::tile(cv, [EDGE + ox, y, kit::W, ROW_H], st::pressed_fill(TILE, PRESSED, held));
+        kit::lines(cv, &self.k.f, [y, ROW_H], COLUMN + ox, SKETCH_X - st::BESIDE - COLUMN, &[(name, INK), (line, SOFT_TILE)]);
+        self.s_drawing(cv, drawing, SKETCH_X + ox, y + SKETCH_IN, SKETCH, PICTURE);
     }
 
-    /// A title the search found (`.mx-row`, 64 high): its name over its tape, its length at the right.
-    fn s_found_row(&self, cv: &mut Canvas, t: &Track, y: f32, held: f32) {
-        let x = X + self.st.ox;
-        let fill = st::pressed_fill(TILE, PRESSED, held);
-        cv.round_rect(st::rect(x, y, W, FOUND_H), ROW_RADIUS * SCALE, fill);
-        let length = time(t.duration_ms);
-        let right = x + W - ROW_END;
-        let lw = self.k.f.width(body(), &length);
-        let room = right - lw - 16.0 - x - ROW_IN;
-        words(&self.k.f, cv, &t.title, x + ROW_IN, y + 12.0, room, INK);
-        words(&self.k.f, cv, &tapes::tape_of(t), x + ROW_IN, y + 32.0, room, soft(fill));
-        self.k.f.label_end(cv, body(), &length, right, y + 22.0, soft(fill));
+    /// A title: alone, or over its tape; how long it is at the end.
+    fn s_title_row(&self, cv: &mut Canvas, [x, y, w, h]: [f32; 4], fill: Color, title: &str, tape: &str, length: &str) {
+        let (f, right) = (&self.k.f, x + w - st::IN);
+        kit::tile(cv, [x, y, w, h], fill);
+        let left = x + st::IN;
+        kit::lines(cv, f, [y, h], left, right - f.width(body(), length) - st::BESIDE - left, &[(title, INK), (tape, SOFT_TILE)]);
+        tabular(f, cv, length, right - tabular_width(f, length), y + (h - 20.0) / 2.0, SOFT_TILE);
     }
 
-    /// A tape (`.mx-row`): its name, "genre · N tracks · M min", its picture at the right.
+    /// A tape: its name, what is on it, its picture.
     fn s_tape_row(&mut self, cv: &mut Canvas, s: &Scene, t: &tapes::Tape, x: f32, y: f32, held: f32) {
         let here = s.current.filter(|c| t.holds(c));
-        let fill = st::pressed_fill(if here.is_some() { NOW } else { TILE }, PRESSED, held);
-        cv.round_rect(st::rect(x, y, 360.0 - 2.0 * EDGE, ROW_H), ROW_RADIUS * SCALE, fill);
-        let room = 360.0 - 2.0 * EDGE - IN - 21.0 - 44.0 - 16.0;
-        words(&self.k.f, cv, &t.name, x + IN, y + 23.0, room, INK);
-        words(&self.k.f, cv, &summary(t), x + IN, y + 43.0, room, soft(fill));
+        kit::tile(cv, [x, y, kit::W, ROW_H], st::pressed_fill(if here.is_some() { NOW } else { TILE }, PRESSED, held));
+        let dx = x - EDGE;
+        kit::lines(cv, &self.k.f, [y, ROW_H], COLUMN + dx, PICTURE_X - st::BESIDE - COLUMN, &[(&t.name, INK), (&summary(t), SOFT_TILE)]);
         // the tape that plays shows what plays; the others the picture of their first track
         let shown = here.unwrap_or(t.tracks[0]);
-        self.grille(cv, shown, s, x + 360.0 - 2.0 * EDGE - 21.0 - 44.0, y + (ROW_H - 44.0) / 2.0, 44.0, 13, PICTURE);
+        self.grille(cv, shown, s, PICTURE_X + dx, y + (ROW_H - PICTURE_W) / 2.0, PICTURE_W, 13, PICTURE);
     }
 
-    /// What plays, over the places (`.mx-mini`): its picture, its name over its tape, a black disc.
+    /// What plays, over the places: its picture as far in as it has over and under it, its name over its tape, a black disc.
     fn s_mini(&mut self, cv: &mut Canvas, s: &Scene, y: f32) {
         let Some(t) = s.current else { return };
-        let pressed = self.pressed == Some(Hit::Mini);
-        // (9 Dec) 12 from the screen's sides, as the places under it: its picture 14 in, its words
-        // 54 in, its disc 10 from its end
-        cv.round_rect(st::rect(SIDE, y, 360.0 - 2.0 * SIDE, MINI_H), ROW_RADIUS * SCALE, if pressed { PRESSED } else { TILE });
-        self.grille(cv, t, s, SIDE + 14.0, y + 12.0, 40.0, 13, PICTURE);
-        let (text, disc) = (SIDE + 68.0, 360.0 - SIDE - 10.0 - 22.0);
-        let room = disc - 22.0 - 14.0 - text;
-        words(&self.k.f, cv, &t.title, text, y + 12.0, room, INK);
-        words(&self.k.f, cv, &tapes::tape_of(t), text, y + 32.0, room, soft(if pressed { PRESSED } else { TILE }));
-        let key = self.pressed == Some(Hit::MiniKey);
-        cv.circle(disc * SCALE, (y + 32.0) * SCALE, 22.0 * SCALE, if key { KEY_PRESSED } else { KEY });
-        fp::icon(cv, if s.playing { "pause" } else { "play" }, disc - 10.0, y + 22.0, 20.0, ON_KEY);
+        let pressed = self.tone(Hit::Mini);
+        st::soft(cv, SIDE, y, 360.0 - 2.0 * SIDE, MINI_H, st::FOOT_CORNER, st::pressed_fill(TILE, PRESSED, pressed));
+        let inside = (MINI_H - 40.0) / 2.0;
+        self.grille(cv, t, s, SIDE + inside, y + inside, 40.0, 13, PICTURE);
+        let (text, disc) = (SIDE + inside + 40.0 + st::BESIDE, 360.0 - SIDE - MINI_H / 2.0);
+        kit::lines(cv, &self.k.f, [y, MINI_H], text, disc - 22.0 - st::BESIDE - text, &[(&t.title, INK), (&tapes::tape_of(t), SOFT_TILE)]);
+        self.s_round(cv, [disc, y + MINI_H / 2.0, 22.0], if s.playing { "pause" } else { "play" }, 20.0, true, Hit::MiniKey);
     }
 
-    /// The places at the foot (`.mx-seg`): a grey container 56 high, the chosen place a white tile
-    /// 4 in that slides on its spring, its word in ink, the other's in the second ink.
-    fn s_places(&self, cv: &mut Canvas) {
-        let (x, w) = (SIDE, 360.0 - 2.0 * SIDE);
-        cv.round_rect(st::rect(x, PLACES_Y, w, st::PLACES_H), ROW_RADIUS * SCALE, TILE);
-        let cell = (w - 8.0) / PLACES.len() as f32;
-        let at = st::at(x + 4.0 + cell * self.st.thumb.value);
-        cv.round_rect(st::rect(at, PLACES_Y + 4.0, cell, st::PLACES_H - 8.0), KEY_RADIUS * SCALE, st::GROUND);
-        let style = body();
-        for (i, word) in PLACES.iter().enumerate() {
-            let left = x + 4.0 + cell * i as f32;
-            // the word's ground: white where the tile stands under it, else the container's grey
-            let under = ((at - left).abs() / cell).min(1.0);
-            let ink = if i == self.st.place { INK } else { soft(mix(st::GROUND, TILE, under)) };
-            let tw = self.k.f.width(style, word);
-            self.k.f.label(cv, style, word, left + (cell - tw) / 2.0, PLACES_Y + ((st::PLACES_H - 20.0) / 2.0).round(), ink);
-        }
+    /// A round key of the player, its middle and its radius given: black, or grey.
+    fn s_round(&self, cv: &mut Canvas, [cx, cy, r]: [f32; 3], sign: &str, side: f32, dark: bool, hit: Hit) {
+        let stands = self.s_stands(hit);
+        let (fill, ink) = if dark { (st::pressed_fill(KEY, KEY_PRESSED, stands.tone), ON_KEY) } else { (st::pressed_fill(TILE, PRESSED, stands.tone), INK) };
+        let (x, y, radius) = stands.circle(cx, cy, r);
+        cv.circle(x * SCALE, y * SCALE, radius * SCALE, fill);
+        let side = side * stands.scale(2.0 * r, 2.0 * r);
+        fp::icon(cv, sign, x - side / 2.0, y - side / 2.0, side, ink);
     }
 
-    /// The round key at the top left of a page (`.mxp-round`) with its chevron.
-    fn s_round(&self, cv: &mut Canvas, glyph: &str, hit: Hit) {
-        self.s_round_over(cv, glyph, hit, 0.0);
-    }
-
-    /// The round key with the page's rows going on up under it (`over`: how much is under it).
-    fn s_round_over(&self, cv: &mut Canvas, glyph: &str, hit: Hit, over: f32) {
-        st::round_key_over(cv, 12.0, 44.0, self.pressed == Some(hit), over);
-        fp::icon(cv, glyph, 24.0, 56.0, 20.0, INK);
-    }
-
-    /// A genre's page or a tape's (`.mxp` from the right): back, the head, the rows, the key.
+    /// A genre's page, a tape's or Favourites': what it is about beside the way back, then its titles.
     fn s_page_over(&mut self, cv: &mut Canvas, s: &Scene) {
         let View::Playlist(kind) = s.view else { return };
         let (top, bottom) = self.s_window(s);
         let off = fp::snap(self.scroll.offset());
         let clip = cv.clip();
-        // (9 Dec, evening, the owner: the picture at the head of Favourites or a genre "glitchy", the top
-        // edge "covering too much") what scrolls goes on up under the back key, which floats over it
-        // as the places float at the foot; only the slight edge under the status band hides it
-        let _ = top;
-        cv.set_clip(clip.intersect(fp::bounds(0.0, 0.0, 360.0, bottom)));
+        // what scrolls goes on up under the back key, which floats over it
+        let edge = self.s_edges(s).under(cv);
+        st::page(cv);
+        cv.set_clip(cv.clip().intersect(fp::bounds(0.0, 0.0, 360.0, bottom)));
         let shift = cv.shift_by(-fp::px(off));
         let all = tapes::tapes(s.tracks);
-        let head = top - off;
-        let title = fp::t().title;
-        let mid = |f: &fp::Typography, cv: &mut Canvas, style: Style, text: &str, y: f32, ink: Color| {
-            let w = f.width(style, text);
-            f.label(cv, style, &f.fit(style, text, 344.0), (360.0 - w.min(344.0)) / 2.0, y, ink);
-        };
-        match kind {
+        let head = -off;
+        let mut none = None;
+        let (name, line) = match kind {
             PlaylistKind::Genre(g) => {
-                self.s_drawing(cv, g, 124.0, head + 8.0, 112.0);
+                self.s_drawing(cv, g, 180.0 - HEADS / 2.0, head + HEADS_TOP, HEADS, PICTURE);
                 let mine: Vec<&tapes::Tape> = all.iter().filter(|t| t.genre == g.as_str()).collect();
-                let (n, titles) = (mine.len(), mine.iter().map(|t| t.tracks.len()).sum::<usize>());
-                mid(&self.k.f, cv, title, g, head + 140.0, INK);
-                mid(&self.k.f, cv, body(), &format!("{} · {titles} titles", many(n, "tape")), head + 164.0, soft(st::GROUND));
-                if n == 0 {
-                    mid(&self.k.f, cv, body(), "No tapes yet", head + PAGE_PLAY + 20.0, soft(st::GROUND));
-                }
+                let titles = mine.iter().map(|t| t.tracks.len()).sum::<usize>();
+                none = mine.is_empty().then_some("No tapes yet");
+                (g.to_string(), format!("{}, {}", many(mine.len(), "tape"), many(titles, "title")))
             }
             PlaylistKind::Favorites => {
-                // (music.js `mxFavs`; 9 Dec, item 42) the heart in the rough marker, 112 as a genre's
-                // drawing heads its page, the name, how many
-                self.s_drawing(cv, "Favourites", 124.0, head + 8.0, 112.0);
-                mid(&self.k.f, cv, title, "Favourites", head + 140.0, INK);
+                self.s_drawing(cv, "Favourites", 180.0 - HEADS / 2.0, head + HEADS_TOP, HEADS, PICTURE);
                 let ms: u64 = s.filtered.iter().map(|&i| s.tracks[i].duration_ms).sum();
-                mid(&self.k.f, cv, body(), &format!("{} titles · {} min", s.filtered.len(), mins(ms)), head + 164.0, soft(st::GROUND));
-                if s.filtered.is_empty() {
-                    mid(&self.k.f, cv, body(), "Tap the heart in the player to keep a title here", head + 212.0, soft(st::GROUND));
-                }
+                none = s.filtered.is_empty().then_some("Tap the heart in the player to keep a title here");
+                ("Favourites".into(), if s.filtered.is_empty() { "None yet".into() } else { format!("{}, {} min", many(s.filtered.len(), "title"), mins(ms)) })
             }
-            PlaylistKind::Tape(genre, name) => {
-                if let Some(t) = all.iter().find(|t| t.genre == genre.as_str() && &t.name == name) {
-                    self.grille(cv, t.tracks[0], s, 114.0, head + 8.0, 132.0, 13, PICTURE);
-                    mid(&self.k.f, cv, title, &t.name, head + 160.0, INK);
-                    mid(&self.k.f, cv, body(), &summary(t), head + 184.0, soft(st::GROUND));
+            PlaylistKind::Tape(genre, name) => match all.iter().find(|t| t.genre == genre.as_str() && &t.name == name) {
+                Some(t) => {
+                    self.grille(cv, t.tracks[0], s, 180.0 - HEADS / 2.0, head + HEADS_TOP, HEADS, 13, PICTURE);
+                    (t.name.clone(), summary(t))
                 }
-            }
-            _ => {}
+                None => Default::default(),
+            },
+            _ => Default::default(),
+        };
+        let f = &self.k.f;
+        p::mid(cv, f, p::title(), &f.fit(p::title(), &name, LINE_W), 180.0, head + HEADS_NAME, INK);
+        p::mid(cv, f, body(), &f.fit(body(), &line, LINE_W), 180.0, head + HEADS_LINE, SOFT);
+        if let Some(none) = none {
+            kit::empty(cv, f, none, 0.0, head + HEADS_END - 20.0);
         }
         let page = self.s_page(s);
         // (a genre's page) the name of each tape over its titles, its count at the right
         for (y, name, count) in &page.labels {
-            let y = top + y - off;
-            words(&self.k.f, cv, name, LABEL_IN, y, 360.0 - LABEL_IN - LABEL_END - 80.0, faint());
-            self.k.f.label_end(cv, body(), count, 360.0 - LABEL_END, y, faint());
+            kit::group(cv, f, name, 0.0, head + y);
+            kit::ends(cv, f, count, 0.0, head + y, SOFT);
         }
         for (n, &(spot, x, y, w, h)) in page.spots.iter().enumerate() {
-            let y = top + y - off;
+            let y = head + y;
             if y + h <= top || y >= bottom {
                 continue;
             }
             match spot {
                 Spot::Tape(t) => self.s_tape_row(cv, s, &all[t], x, y, self.tone(Hit::Item(n))),
                 Spot::Make => {
-                    let word = self.s_make_word(s);
-                    self.s_ring_key(cv, x, y, w, &word, self.tone(Hit::Generate));
+                    self.s_key(cv, [x, y, w], &Says::violet(self.s_make_word(s)), Hit::Generate);
                     self.st.ringing = !still();
                 }
-                Spot::PlayAll => {
-                    self.s_key(cv, x, y, w, "Play", 20.0, self.tone(Hit::PlayAll), |cv, left, top, side| fp::icon(cv, "play", left, top, side, ON_KEY));
-                }
+                Spot::PlayAll => kit::key(cv, &self.k.f, [x, y, w], "Play", Look::DARK, self.s_stands(Hit::PlayAll), |cv, x, y, side, ink| fp::icon(cv, "play", x, y, side, ink)),
                 Spot::Track(row) => {
                     let Some(&i) = s.filtered.get(row) else { continue };
                     let t = &s.tracks[i];
                     let now = s.current.is_some_and(|c| c.id == t.id);
                     let fill = st::pressed_fill(if now { NOW } else { TILE }, PRESSED, self.tone(Hit::Row(row)));
-                    cv.round_rect(st::rect(x, y, w, h), ROW_RADIUS * SCALE, fill);
-                    let length = time(t.duration_ms);
-                    let right = x + w - 21.0;
-                    let lw = self.k.f.width(body(), &length);
-                    if matches!(kind, PlaylistKind::Favorites) {
-                        // a favourite: its name over its tape
-                        words(&self.k.f, cv, &t.title, x + IN, y + 12.0, right - lw - 16.0 - x - IN, INK);
-                        words(&self.k.f, cv, &tapes::tape_of(t), x + IN, y + 32.0, right - lw - 16.0 - x - IN, soft(fill));
-                    } else {
-                        words(&self.k.f, cv, &t.title, x + IN, y + 22.0, right - lw - 16.0 - x - IN, INK);
-                    }
-                    self.k.f.label_end(cv, body(), &length, right, y + 22.0, soft(fill));
+                    // (a favourite says which tape it is from)
+                    let tape = if matches!(kind, PlaylistKind::Favorites) { tapes::tape_of(t).into_owned() } else { String::new() };
+                    self.s_title_row(cv, [x, y, w, h], fill, &t.title, &tape, &time(t.duration_ms));
                 }
                 _ => {}
             }
         }
         cv.set_shift_y(shift);
-        cv.set_clip(clip);
-        // (the scroll edge: the slight one under the status band, once the page is scrolled; no foot)
-        let (head, _) = st::edges(off, self.s_most_scroll(s));
-        st::head_edge(cv, 0.0, st::HEAD_EDGE, head);
-        self.s_round_over(cv, "chevron-left", Hit::Back, head);
+        edge.lay(cv);
+        debug_assert_eq!(cv.clip(), clip);
+        kit::head_key(cv, kit::KEY_LEFT, "left", self.s_stands(Hit::Back));
     }
 
-    /// The player (`.mxp`): close, where it plays from, the grille, the title, the tape line,
-    /// three round keys, the volume.
+    /// The player: close, where it plays from, the grille, the title, the tape line, three round keys, the volume.
     fn s_player(&mut self, cv: &mut Canvas, s: &Scene) {
         let d = deck();
-        self.s_round(cv, "chevron-down", Hit::Close);
+        kit::head_key(cv, kit::KEY_LEFT, "down", self.s_stands(Hit::Close));
         let Some(t) = s.current else { return };
         let f = &self.k.f;
         let style = body();
-        f.label_mid(cv, style, "Playing from", 0.0, 360.0, 46.0, soft(st::GROUND));
-        f.label_mid(cv, style, &f.fit(style, &tapes::tape_of(t), 220.0), 0.0, 360.0, 66.0, INK);
-        // (9 Dec, faceplate 8157a77) the round heart key at the top right: an outline, filled once
-        // the title is kept
-        let held = self.pressed == Some(Hit::PlayerHeart);
-        st::round_key(cv, 360.0 - 12.0 - 44.0, 44.0, held);
-        let ground = if held { PRESSED } else { TILE };
-        let _ = ground;
-        heart(cv, 360.0 - 12.0 - 22.0 - 10.0, 56.0, 20.0, t.favorite.then_some(INK), Some((INK, 1.6)));
+        // (two lines, as high together as the round keys beside them)
+        p::mid(cv, f, style, "Playing from", 180.0, 46.0, SOFT);
+        p::mid(cv, f, style, &f.fit(style, &tapes::tape_of(t), 220.0), 180.0, 66.0, INK);
+        // the heart at the right: an outline, filled once the title is kept
+        let stands = self.s_stands(Hit::PlayerHeart);
+        kit::head_key(cv, kit::KEY_RIGHT, "", stands);
+        let side = 20.0 * stands.scale(44.0, 44.0);
+        heart(cv, kit::KEY_RIGHT + 22.0 - side / 2.0, 66.0 - side / 2.0, side, t.favorite.then_some(INK), Some((INK, 1.6)));
         self.s_face(cv, s, t);
         self.s_title(cv, t);
         self.s_line(cv, s, t);
-        let keys = d.keys;
-        let round = |cv: &mut Canvas, cx: f32, r: f32, fill: Color, glyph: &str, ink: Color| {
-            cv.circle(cx * SCALE, (keys + 42.0) * SCALE, r * SCALE, fill);
-            fp::icon(cv, glyph, cx - 12.0, keys + 30.0, 24.0, ink);
-        };
-        let (pp, pl, nx) = (self.pressed == Some(Hit::Prev), self.pressed == Some(Hit::Play), self.pressed == Some(Hit::Next));
-        round(cv, 78.0, 32.0, if pp { PRESSED } else { TILE }, "prev", INK);
-        round(cv, 180.0, 42.0, if pl { KEY_PRESSED } else { KEY }, if s.playing { "pause" } else { "play" }, ON_KEY);
-        round(cv, 282.0, 32.0, if nx { PRESSED } else { TILE }, "next", INK);
+        let mid = d.keys + 42.0;
+        self.s_round(cv, [78.0, mid, 32.0], "prev", 24.0, false, Hit::Prev);
+        self.s_round(cv, [180.0, mid, 42.0], if s.playing { "pause" } else { "play" }, 24.0, true, Hit::Play);
+        self.s_round(cv, [282.0, mid, 32.0], "next", 24.0, false, Hit::Next);
         self.s_volume(cv, s);
     }
 
@@ -1410,9 +1196,8 @@ impl Music {
 
     fn s_title(&self, cv: &mut Canvas, t: &Track) {
         let (f, d) = (&self.k.f, deck());
-        let title = fp::t().title;
-        f.label_mid(cv, title, &f.fit(title, &t.title, 328.0), 0.0, 360.0, d.title, INK);
-        f.label_mid(cv, body(), &f.fit(body(), &tapes::tape_of(t), 328.0), 0.0, 360.0, d.title + 22.0, soft(st::GROUND));
+        p::mid(cv, f, p::title(), &f.fit(p::title(), &t.title, LINE_W), 180.0, d.title, INK);
+        p::mid(cv, f, body(), &f.fit(body(), &tapes::tape_of(t), LINE_W), 180.0, d.title + 22.0, SOFT);
     }
 
     /// The tape line: a bar 6 high (12 held), black as far as the tape has played, a knob of 22
@@ -1441,43 +1226,28 @@ impl Music {
             cv.circle((LINE_X + w) * SCALE, mid * SCALE, line::KNOB / 2.0 * held * SCALE, INK);
         }
         let times = d.line + line::KNOB + 8.0;
-        tabular(&self.k.f, cv, &time(pos), LINE_X, times, mix(soft(st::GROUND), INK, held));
+        tabular(&self.k.f, cv, &time(pos), LINE_X, times, mix(SOFT, INK, held));
         let length = time(t.duration_ms);
-        tabular(&self.k.f, cv, &length, LINE_X + LINE_W - tabular_width(&self.k.f, &length), times, soft(st::GROUND));
+        tabular(&self.k.f, cv, &length, LINE_X + LINE_W - tabular_width(&self.k.f, &length), times, SOFT);
     }
 
-    /// The volume, Studio's slider (fp-slider in the look's form, interactions.studioSlider;
-    /// owner-music-player): the container 56 high and 23 round in the tile's grey (the finger's
-    /// grey while held, 4 taller), the black fill 4 in and 19 round, never narrower than its 48
-    /// disc with the loudspeaker (20, white, its waves following the value); the value 22 from the
-    /// end in the second ink, white where the fill runs under it. Pulled past an end it stretches
-    /// toward the pull and thins.
+    /// The volume, as in the control center: its sign, a line that gets thicker under a finger and gives at its ends, and its figure. What stands beside an end that gives goes along.
     fn s_volume(&mut self, cv: &mut Canvas, s: &Scene) {
-        use slider::*;
-        let d = deck();
-        let now = violet::frame::time();
-        let want = s.volume.min(15) as f32 / 15.0;
-        let share = if self.st.vol_shown.moving() || matches!(self.down.as_ref().map(|d| d.drag), Some(Drag::Volume)) { self.st.vol_shown.value } else { want };
-        let share = share.clamp(0.0, 1.0);
-        let (grow, stretch) = (GROW * self.st.vol_held.value, self.st.vol_stretch.value);
-        let thin = stretch.abs() / MOST * THIN;
-        let (x, w) = (SIDE - (-stretch).max(0.0), 360.0 - 2.0 * SIDE + stretch.abs());
-        let (y, h) = (d.volume - (grow - thin) / 2.0, H + grow - thin);
-        let ground = mix(TILE, PRESSED, self.st.vol_grey.value(now));
-        cv.round_rect(st::rect(x, y, w, h), RADIUS.min(h / 2.0) * SCALE, ground);
-        let fill = st::rect(x + INSET, y + INSET, LEAST + share * (w - 2.0 * INSET - LEAST), h - 2.0 * INSET);
-        cv.round_rect(fill, FILL_RADIUS.min((h - 2.0 * INSET) / 2.0) * SCALE, INK);
-        // the loudspeaker in the fill's disc, its waves as many as the value has
-        fp::icon(cv, parts::following("volume", share), x + ICON_IN, y + (h - ICON) / 2.0, ICON, ON_KEY);
-        // the value, in steps of 5 (the slider's step): the second ink, white over the fill
-        let figure = format!("{}%", ((share * 20.0).round() * 5.0) as u32);
-        let f = &self.k.f;
-        let (vx, vy) = (x + w - VALUE_IN - f.width(body(), &figure), y + ((h - 20.0) / 2.0).round());
-        f.label(cv, body(), &figure, vx, vy, VALUE);
-        let clip = cv.clip();
-        cv.set_clip(clip.intersect(fill));
-        f.label(cv, body(), &figure, vx, vy, ON_KEY);
-        cv.set_clip(clip);
+        let mid = deck().volume + VOLUME_H / 2.0;
+        // (somebody else set it: it goes there by itself)
+        if !self.st.volume.held() {
+            self.st.volume.set(s.volume.min(slider::STEPS) as f32 / slider::STEPS as f32);
+        }
+        let v = &self.st.volume;
+        let ([left, right], shown) = (v.beside(), v.shown().clamp(0.0, 1.0));
+        fp::icon(cv, fp::parts::following("volume", shown), COLUMN + left, mid - 10.0, 20.0, INK);
+        v.draw(cv, &self.k.f, VOLUME_X, mid - slider::LINE.h / 2.0, &slider::PAGE, slider::Head::Nothing, "");
+        // (one of the phone's sixteen, as a share of a hundred: the same number as in the control center)
+        let figure = format!("{:.0}", (shown * slider::STEPS as f32).round() / slider::STEPS as f32 * 100.0);
+        // (it goes along with the line, and is carried between two pixels: drawn anew at each place its figures would shift in themselves)
+        let wide = tabular_width(&self.k.f, &figure);
+        let x = kit::LINE_END - wide;
+        slider::beside(cv, (x - 1.0, mid - 11.0, wide + 2.0), right, SOFT, |cv, dx, dy, ink| tabular(&self.k.f, cv, &figure, x + dx, mid - 10.0 + dy, ink));
     }
 
     /// While a track plays, only what moves is drawn again: the grille, the time, the line.
@@ -1549,8 +1319,13 @@ mod tests {
         face.touch(TOUCH_UP, (2. * x) as i32, (2. * y) as i32, s)
     }
 
-    /// owner-music, -end, -search, -favs, -genre, owner-music-tapes, -tape, -mini, -player (9 Dec,
-    /// faceplate 8157a77 and aa0385b; item 42): what a touch asks for where.
+    /// The middle of row `n` of the list that begins at `first`, each `h` high.
+    fn row(first: f32, n: usize, h: f32) -> f32 {
+        first + n as f32 * (h + st::GAP) + h / 2.0
+    }
+    const GENRES: f32 = HEAD_END + ROW_H + st::APART + kit::UNDER_NAME;
+
+    /// What a touch asks for where.
     #[test]
     fn a_touch_on_studio_asks_for_what_is_under_it() {
         let _look = studio();
@@ -1559,45 +1334,46 @@ mod tests {
         let mut face = Music::new();
         let first = View::Stations;
         let s = scene(&first, &tracks, &[], None);
-        // Favourites at 312, the whole row (its heart is a drawing, not a key); the first genre at 454
-        assert_eq!(tap(&mut face, &s, 100., 355.), [Action::OpenFavorites]);
-        assert_eq!(tap(&mut face, &s, 308., 355.), [Action::OpenFavorites]);
+        // Favourites, the whole row (its heart is a drawing, not a key), then the genres
+        assert_eq!(tap(&mut face, &s, 100., row(HEAD_END, 0, ROW_H)), [Action::OpenFavorites]);
+        assert_eq!(tap(&mut face, &s, 308., row(HEAD_END, 0, ROW_H)), [Action::OpenFavorites]);
         // (item 42) a genre opens its own page, nothing folds open in place
-        assert_eq!(tap(&mut face, &s, 180., 497.), [Action::OpenGenre("Future French House".into())]);
-        assert_eq!(tap(&mut face, &s, 308., 587.), [Action::OpenGenre("Latin House".into())]);
-        // the end of the page (owner-music-end): Make a mixtape 20 under the last genre, 24 over the end
-        assert_eq!(face.s_most_scroll(&s), 454. + 18. * 90. + 20. + 63. + 24. - 728.);
+        assert_eq!(tap(&mut face, &s, 180., row(GENRES, 0, ROW_H)), [Action::OpenGenre("Future French House".into())]);
+        assert_eq!(tap(&mut face, &s, 308., row(GENRES, 1, ROW_H)), [Action::OpenGenre("Latin House".into())]);
+        // at the end of the page Make a mixtape stands clear of the places
         face.scroll.set(face.s_most_scroll(&s));
-        assert_eq!(tap(&mut face, &s, 180., 670.), [Action::Ask("Make me a new mixtape".into())]);
-        // Tapes, at the foot: its field at 106, its rows from 174, 90 apart (owner-music-tapes)
+        let key = face.s_page(&s).spots.last().map(|p| p.2 - face.s_most_scroll(&s)).unwrap();
+        assert!(key + KEY_H + PAGE_FOOT <= PLACES_Y - 3.0, "{key}");
+        assert_eq!(tap(&mut face, &s, 180., key + 30.0), [Action::Ask("Make me a new mixtape".into())]);
+        // Tapes, at the foot: its field, its rows
         assert!(tap(&mut face, &s, 264., 760.).is_empty());
         assert_eq!(face.st.place, 1);
         assert_eq!(face.scroll.offset(), 0., "Tapes' own scroll, at its top");
         std::thread::sleep(Duration::from_millis(600));
         face.tick();
-        assert_eq!(tap(&mut face, &s, 180., 205.), [Action::OpenTape("Future French House".into(), "2 December".into())]);
-        assert_eq!(tap(&mut face, &s, 180., 295.), [Action::OpenTape("Future French House".into(), "30 November".into())]);
-        assert!(tap(&mut face, &s, 180., 130.).is_empty() && face.typing, "the field takes the caret");
+        assert_eq!(tap(&mut face, &s, 180., row(TAPES_ROWS, 0, ROW_H)), [Action::OpenTape("Future French House".into(), "2 December".into())]);
+        assert_eq!(tap(&mut face, &s, 180., row(TAPES_ROWS, 1, ROW_H)), [Action::OpenTape("Future French House".into(), "30 November".into())]);
+        assert!(tap(&mut face, &s, 180., TAPES_FIELD + 28.0).is_empty() && face.typing, "the field takes the caret");
         face.set_typing(false);
-        // with something playing the mini player stands over the places (664, 12 in), the list ends
-        // at its top
+        // with something playing the mini player stands over the places, the list ends at its top
         let s = scene(&first, &tracks, &[], Some(&tracks[0]));
-        assert_eq!(face.s_window(&s), (0., 664.));
+        assert_eq!((face.s_window(&s), MINI_Y), ((0., 664.), 664.));
         assert_eq!(tap(&mut face, &s, 100., 696.), [Action::OpenPlayer]);
         assert_eq!(tap(&mut face, &s, 316., 696.), [Action::Toggle]);
-        // a tape: Play at 320, its tracks from 407, 68 apart
+        // a tape: Play, then its titles
         let tape = View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into()));
         let s = scene(&tape, &tracks, &[0, 1, 2, 3], None);
         face.enter();
-        assert_eq!(tap(&mut face, &s, 180., 351.), [Action::PlayRow(0)]);
-        assert_eq!(tap(&mut face, &s, 180., 507.), [Action::PlayRow(1)]);
+        let titles = HEADS_END + KEY_H + st::UNDER;
+        assert_eq!(tap(&mut face, &s, 180., HEADS_END + 30.0), [Action::PlayRow(0)]);
+        assert_eq!(tap(&mut face, &s, 180., row(titles, 1, st::LINE_H)), [Action::PlayRow(1)]);
         assert_eq!(tap(&mut face, &s, 34., 66.), [Action::Back]);
-        // Favourites' page (owner-music-favs): Play at 300, the favourites from 387, 68 apart
+        // Favourites' page: the same, each title over its tape
         let favs = View::Playlist(PlaylistKind::Favorites);
         let kept = crate::tapes::favorite_indices(&tracks);
         let s = scene(&favs, &tracks, &kept, None);
-        assert_eq!(tap(&mut face, &s, 180., 331.), [Action::PlayRow(0)]);
-        assert_eq!(tap(&mut face, &s, 180., 487.), [Action::PlayRow(1)]);
+        assert_eq!(tap(&mut face, &s, 180., HEADS_END + 30.0), [Action::PlayRow(0)]);
+        assert_eq!(tap(&mut face, &s, 180., row(titles, 1, ROW_H)), [Action::PlayRow(1)]);
         // the player: close, its heart, the three keys (84 high from 628)
         let player = View::NowPlaying;
         let s = scene(&player, &tracks, &[0, 1, 2, 3], Some(&tracks[1]));
@@ -1606,16 +1382,13 @@ mod tests {
         assert_eq!(tap(&mut face, &s, 78., 670.), [Action::Step(-1)]);
         assert_eq!(tap(&mut face, &s, 180., 670.), [Action::Toggle]);
         assert_eq!(tap(&mut face, &s, 282., 670.), [Action::Step(1)]);
-        // the volume, the player's foot from 12 to 348 (732, 56 high): a touch that does not move
-        // puts it where it touched, on lifting
-        assert!(face.touch(TOUCH_DOWN, 2 * 344, 2 * 760, &s).is_empty(), "held, not moved yet");
-        assert_eq!(face.touch(TOUCH_UP, 2 * 344, 2 * 760, &s), [Action::Volume(15)]);
+        // the volume: a touch that does not move puts it where it touched, on lifting
+        assert!(face.touch(TOUCH_DOWN, 2 * 300, 2 * 760, &s).is_empty(), "held, not moved yet");
+        assert_eq!(face.touch(TOUCH_UP, 2 * 300, 2 * 760, &s), [Action::Volume(15)]);
     }
 
-    /// (9 Dec, item 42; owner-music-genre) a genre's page: Play at 300, then its titles under the
-    /// names of their tapes (the first at 387, its rows from 419, 68 apart; the next tape's name 32
-    /// under the last row), the agent's key 24 under the last title; a title plays its place in
-    /// the genre's list.
+    /// (9 Dec, item 42) a genre's page: Play, then its titles under the names of their tapes, the agent's key; a title plays its place in the genre's list. Groups stand farther from
+    /// each other than from their names, and those farther than two rows.
     #[test]
     fn a_genre_s_page_lists_its_titles_under_their_tapes() {
         let _look = studio();
@@ -1626,19 +1399,21 @@ mod tests {
         let s = scene(&view, &tracks, &filtered, None);
         face.enter();
         let page = face.s_page(&s);
-        let labels: Vec<(f32, &str, &str)> = page.labels.iter().map(|(y, a, b)| (*y + PAGE_TOP, a.as_str(), b.as_str())).collect();
-        assert_eq!(labels, [(387., "2 December", "5 titles"), (787., "30 November", "4 titles")]);
-        let rows: Vec<f32> = page.spots.iter().filter(|p| matches!(p.0, Spot::Track(_))).map(|p| p.2 + PAGE_TOP).collect();
-        assert_eq!(rows, [419., 487., 555., 623., 691., 819., 887., 955., 1023.]);
-        assert_eq!((page.spots.iter().find(|p| p.0 == Spot::Make).unwrap().2 + PAGE_TOP, page.height), (1111., 1110.));
-        assert_eq!(tap(&mut face, &s, 180., 331.), [Action::PlayRow(0)]);
+        let first = HEADS_END + KEY_H + st::APART;
+        let of = |n: f32| kit::UNDER_NAME + n * (st::LINE_H + st::GAP) - st::GAP + st::APART;
+        let labels: Vec<(f32, &str, &str)> = page.labels.iter().map(|(y, a, b)| (*y, a.as_str(), b.as_str())).collect();
+        assert_eq!(labels, [(first, "2 December", "5 titles"), (first + of(5.), "30 November", "4 titles")]);
+        let rows: Vec<f32> = page.spots.iter().filter(|p| matches!(p.0, Spot::Track(_))).map(|p| p.2).collect();
+        assert_eq!((rows.len(), rows[0], rows[5]), (9, first + kit::UNDER_NAME, first + of(5.) + kit::UNDER_NAME));
+        let make = page.spots.iter().find(|p| p.0 == Spot::Make).unwrap().2;
+        assert_eq!((make, page.height), (first + of(5.) + of(4.), make + KEY_H + PAGE_FOOT));
+        assert_eq!(tap(&mut face, &s, 180., HEADS_END + 30.0), [Action::PlayRow(0)]);
         // the second tape's first title, wherever it stands in the genre's list
         let all = crate::tapes::tapes(&tracks);
         let second = all.iter().find(|t| t.genre == "Future French House" && t.name == "30 November").unwrap();
         let row = filtered.iter().position(|&i| tracks[i].id == second.tracks[0].id).unwrap();
-        assert_eq!(face.s_most_scroll(&s), 1110. - 712.);
         face.scroll.set(300.);
-        assert_eq!(tap(&mut face, &s, 180., 850. - 300.), [Action::PlayRow(row)]);
+        assert_eq!(tap(&mut face, &s, 180., rows[5] + 30.0 - 300.), [Action::PlayRow(row)]);
         assert_eq!(tap(&mut face, &s, 34., 66.), [Action::Back]);
     }
 
@@ -1661,13 +1436,13 @@ mod tests {
         let all = crate::tapes::tapes(&tracks);
         let found: Vec<(&str, &str)> = Music::s_tapes_found(&s, &face.search).iter().map(|&i| (all[i].name.as_str(), all[i].genre)).collect();
         assert_eq!(found, [("Workshop", "Cool Jazz"), ("2 December", "Cool Jazz"), ("2 December", "Jazz Fusion"), ("30 November", "Jazz Fusion"), ("27 November", "Jazz Fusion")]);
-        assert_eq!(tap(&mut face, &s, 180., 205.), [Action::OpenTape("Cool Jazz".into(), "Workshop".into())]);
-        // nothing found: "No tapes", and nothing to touch under the field
+        assert_eq!(tap(&mut face, &s, 180., row(TAPES_ROWS, 0, ROW_H)), [Action::OpenTape("Cool Jazz".into(), "Workshop".into())]);
+        // nothing found: that is said, and there is nothing to touch under the field
         face.search = "zzz".into();
         assert!(Music::s_tapes_found(&s, &face.search).is_empty());
         assert!(tap(&mut face, &s, 180., 205.).is_empty());
-        // the clear key (315, 121; 44 to touch)
-        assert!(tap(&mut face, &s, 326., 132.).is_empty());
+        // the cross that clears it
+        assert!(tap(&mut face, &s, 326., TAPES_FIELD + 28.0).is_empty());
         assert!(face.search.is_empty() && face.typing, "cleared, the caret in the field");
         face.set_typing(false);
         // back on Genres its own words again
@@ -1695,9 +1470,17 @@ mod tests {
             }
             asked
         };
+        // (where they are, the next picture says: where the finger was then)
+        let looks = |face: &mut Music| {
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(face.animating());
+            face.led(violet::frame::time());
+            assert!(!face.animating(), "a finger that rests asks for no more");
+        };
         // half way, held: the pages and the tile at 0.5
         drag(&mut face, &[(300., 400.), (290., 400.), (250., 400.), (200., 400.), (150., 400.), (110., 400.)], 16);
         assert_eq!(face.down.as_ref().unwrap().drag, Drag::Swipe);
+        looks(&mut face);
         assert!((face.st.thumb.value - 0.5).abs() < 0.01, "{}", face.st.thumb.value);
         // held still, then let go: it goes on to Tapes (half the way is enough)
         std::thread::sleep(Duration::from_millis(150));
@@ -1724,6 +1507,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(700));
         face.tick();
         drag(&mut face, &[(60., 400.), (80., 400.), (160., 400.), (260., 400.), (340., 400.)], 16);
+        looks(&mut face);
         assert!(face.st.thumb.value < 0.0 && face.st.thumb.value > -RUBBER, "rubber: {}", face.st.thumb.value);
         face.touch(TOUCH_UP, 680, 800, &s);
         assert_eq!(face.st.place, 0);
@@ -1764,7 +1548,7 @@ mod tests {
     }
 
     /// owner-music-search: a touch on the field brings the keyboard; what is typed lists the titles
-    /// whose name, tape or genre has it ("2 found" for "rain"), as rows from 344; a row plays it.
+    /// whose name, tape or genre has it ("2 titles" for "rain"), as rows; a row plays it.
     #[test]
     fn studio_s_search_lists_the_titles_it_finds() {
         let _look = studio();
@@ -1772,14 +1556,14 @@ mod tests {
         let mut face = Music::new();
         let first = View::Stations;
         let s = scene(&first, &tracks, &[], None);
-        assert!(tap(&mut face, &s, 180., 270.).is_empty());
+        assert!(tap(&mut face, &s, 180., FIELD_TOP + 28.0).is_empty());
         assert!(face.typing, "the field has the caret");
         face.search = "rain".into();
         let found: Vec<&str> = Music::s_found(&s, &face.search).iter().map(|&i| tracks[i].title.as_str()).collect();
         assert_eq!(found, ["Rain check", "First train"]);
         let rain = tracks.iter().find(|t| t.title == "Rain check").unwrap().id.clone();
         face.set_typing(false);
-        assert_eq!(tap(&mut face, &s, 180., 375.), [Action::PlayTrack(rain)]);
+        assert_eq!(tap(&mut face, &s, 180., row(FOUND_NAME + kit::UNDER_NAME, 0, ROW_H)), [Action::PlayTrack(rain)]);
     }
 
     /// owner-music: the number of titles and of tapes, and Favourites as the design's first start
@@ -1832,64 +1616,107 @@ mod tests {
         feel::record(false);
     }
 
-    /// The places slide; a place chosen again is nothing; a page drawn moves nothing by itself
-    /// but its drawings' boil and its ring, which ask for a frame of their own a few times a second.
+    /// The drawings move for two seconds after they came, six times a second, and rest: nothing is drawn again while nobody does anything.
     #[test]
-    fn the_genres_boil_and_nothing_else_moves() {
+    fn the_genres_move_for_a_moment_and_rest() {
         let _look = studio();
         let tracks = library();
         let mut face = Music::new();
         let first = View::Stations;
         let s = scene(&first, &tracks, &[], None);
         let mut cv = Canvas::new(violet::W, violet::H);
+        face.st.came = Instant::now() - Duration::from_millis(400);
         face.draw(&mut cv, &s);
-        // (the pills' sketches boil; Make a mixtape's ring is out of sight, under the fold)
+        // (Make a mixtape's ring is out of sight, under the fold)
         assert!(face.st.boiling && !face.st.ringing && !face.animating());
-        assert!(face.s_wait().is_some_and(|w| w <= Duration::from_millis(125)));
+        assert!(face.s_wait().is_some_and(|w| w <= Duration::from_millis(170)));
+        let moved = cv.px.to_vec();
+        face.st.came = Instant::now() - Duration::from_secs(3);
+        face.tick();
+        assert!(face.live_due(), "once more, to put them at rest");
+        face.draw(&mut cv, &s);
+        assert!(!face.st.boiling && face.s_wait().is_none(), "nothing wants a picture any more");
+        let rests = cv.px.to_vec();
+        face.draw(&mut cv, &s);
+        assert!(rests[..] == cv.px[..] && moved != rests);
         tap(&mut face, &s, 264., 760.);
         assert!(face.animating(), "the white tile and the pages slide to Tapes");
-        std::thread::sleep(Duration::from_millis(700));
-        face.tick();
-        face.draw(&mut cv, &s);
-        assert!(!face.st.boiling, "Tapes has no drawings");
     }
 
     #[test]
-    fn the_player_stands_where_the_reference_has_it() {
+    fn the_player_stands_on_the_same_columns_as_every_page() {
         let d = deck();
-        // owner-music-player (9 Dec: the volume 12 over the foot, Studio's slider 56 high): the grille
-        // 309.11 at (25.44, 137.44); the title at 496, the line's track at 558, the keys at 628, the
-        // volume at 732
-        assert!((d.grille.2 - 309.12).abs() < 0.01 && (d.grille.0 - 25.44).abs() < 0.01 && (d.grille.1 - 137.44).abs() < 0.01, "{:?}", d.grille);
         assert_eq!((d.title, d.line, d.keys, d.volume), (496.0, 558.0, 628.0, 732.0));
+        assert!((d.grille.0 + d.grille.2 / 2.0 - 180.0).abs() < 0.01 && (d.grille.1 + d.grille.2 / 2.0 - (st::HEAD_END + d.title) / 2.0).abs() < 0.01, "{:?}", d.grille);
+        assert_eq!((LINE_X, LINE_X + LINE_W, VOLUME_X - 34.0), (32.0, 328.0, 32.0));
+        // a page about one thing: 12 between its picture and its name, `APART` before what one can do
+        assert_eq!((HEADS_TOP, HEADS_NAME, HEADS_END), (44.0, 168.0, 242.0));
     }
 
-    /// (9 Dec, item 42; interactions.studioSlider) the volume: held it greys and grows, the finger's
-    /// travel moves it (336 px is the whole way), past an end it stretches toward the pull at most
-    /// 10, and let go it settles back.
+    /// The volume is the line of the control center: under a finger it gets thicker and goes with the finger's way; past an end it gives; let go it comes to rest.
     #[test]
-    fn the_volume_is_studio_s_slider() {
+    fn the_volume_has_weight() {
         let _look = studio();
         let tracks = library();
         let mut face = Music::new();
         let player = View::NowPlaying;
         let s = scene(&player, &tracks, &[0, 1, 2, 3], Some(&tracks[1]));
+        let mut cv = Canvas::new(violet::W, violet::H);
+        face.draw(&mut cv, &s);
+        for _ in 0..90 { std::thread::sleep(Duration::from_millis(8)); face.tick(); }
+        assert!(!face.animating() && face.s_volume_level() == 12, "it stands where the phone's volume is");
         assert!(face.touch(TOUCH_DOWN, 2 * 200, 2 * 760, &s).is_empty(), "a touch alone moves nothing");
-        assert!(face.animating(), "it grows");
+        assert!(face.animating(), "it gets thicker");
         assert!(face.touch(TOUCH_MOVE, 2 * 195, 2 * 760, &s).is_empty(), "inside the slop");
-        // 90 to the left past the slop: 90 / 336 of 15 is 4 steps down from 12
-        let asked = face.touch(TOUCH_MOVE, 2 * 100, 2 * 760, &s);
+        // four of its fifteen steps to the left, past the slop
+        let asked = face.touch(TOUCH_MOVE, (2.0 * (190.0 - 4.0 * VOLUME_W / 15.0)) as i32, 2 * 760, &s);
         assert_eq!(asked, [Action::Volume(8)]);
-        // far past the end: stretched toward the pull, no more than 10
-        face.touch(TOUCH_MOVE, 2 * 350, 2 * 760, &s);
-        assert!(face.st.vol_stretch.value > 5.0 && face.st.vol_stretch.value <= slider::MOST, "{}", face.st.vol_stretch.value);
-        std::thread::sleep(Duration::from_millis(250));
-        face.tick();
-        assert!((face.st.vol_held.value - 1.0).abs() < 0.05, "held: 4 taller");
-        face.touch(TOUCH_UP, 2 * 350, 2 * 760, &s);
-        std::thread::sleep(Duration::from_millis(600));
-        face.tick();
-        assert!(face.st.vol_held.value.abs() < 0.01 && face.st.vol_stretch.value.abs() < 0.05 && !face.animating(), "settled back");
+        // far past the end it gives, and no more than that
+        assert_eq!(face.touch(TOUCH_MOVE, 2 * 358, 2 * 760, &s), [Action::Volume(15)]);
+        for _ in 0..40 { std::thread::sleep(Duration::from_millis(8)); face.tick(); }
+        assert!(face.st.volume.thick() > 0.9 && face.st.volume.beside()[1] > 0.5, "{:?}", face.st.volume.beside());
+        let s = Scene { volume: 15, ..scene(&player, &tracks, &[0, 1, 2, 3], Some(&tracks[1])) };
+        face.touch(TOUCH_UP, 2 * 358, 2 * 760, &s);
+        for _ in 0..150 { std::thread::sleep(Duration::from_millis(8)); face.tick(); }
+        assert!(face.st.volume.beside() == [0.0, 0.0] && !face.animating(), "it rests: {:?}", face.st.volume.beside());
+    }
+
+    /// `SHOTS=DIR cargo test -p music pictures`: every page there is, with DARK=1 in the dark.
+    #[test]
+    fn pictures() {
+        if !kit::shots::wanted() {
+            return;
+        }
+        let _look = studio();
+        kit::shots::wear(&[]);
+        let mut tracks = library();
+        crate::library::seed_favourites_into(&mut tracks);
+        let kept = crate::tapes::favorite_indices(&tracks);
+        let house: Vec<usize> = (0..tracks.len()).filter(|&i| crate::tapes::genre_of(&tracks[i]) == "House").collect();
+        let shoot = |name: &str, view: View, filtered: &[usize], plays: bool, change: &dyn Fn(&mut Music, &Scene)| {
+            let mut face = Music::new();
+            let s = scene(&view, &tracks, filtered, plays.then(|| &tracks[1]));
+            face.enter();
+            change(&mut face, &s);
+            let mut cv = Canvas::new(violet::W, violet::H);
+            face.draw(&mut cv, &s);
+            for _ in 0..60 { std::thread::sleep(Duration::from_millis(8)); face.tick(); }
+            face.draw(&mut cv, &s);
+            kit::shots::keep(&format!("music-{name}"), &cv);
+        };
+        let still = |_: &mut Music, _: &Scene| {};
+        shoot("1-first", View::Stations, &[], false, &still);
+        shoot("2-scrolled", View::Stations, &[], true, &|f, _| f.scroll.set(180.0));
+        shoot("3-end", View::Stations, &[], false, &|f, s| f.scroll.set(f.s_most_scroll(s)));
+        shoot("4-found", View::Stations, &[], false, &|f, _| { f.set_typing(true); f.search = "rain".into() });
+        shoot("5-nothing-found", View::Stations, &[], false, &|f, _| f.search = "zzz".into());
+        shoot("6-tapes", View::Stations, &[], true, &|f, _| { f.st.place = 1; f.st.thumb.set(1.0) });
+        shoot("7-genre", View::Playlist(PlaylistKind::Genre("House".into())), &house, false, &still);
+        shoot("8-tape", View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into())), &house, true, &still);
+        shoot("9-favourites", View::Playlist(PlaylistKind::Favorites), &kept, false, &still);
+        shoot("a-no-favourites", View::Playlist(PlaylistKind::Favorites), &[], false, &still);
+        shoot("b-player", View::NowPlaying, &house, true, &still);
+        shoot("c-between", View::Stations, &[], false, &|f, _| f.st.thumb.set(0.4));
     }
 
     #[test]
