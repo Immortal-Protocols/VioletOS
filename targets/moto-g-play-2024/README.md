@@ -499,7 +499,7 @@ The loader leaves the GPU at 320 MHz. A Vulkan development image built with `VIO
 
 ## Bluetooth
 
-**Host-tested only.** No image with this driver has run on the handset. The table at the end is what a first boot must show.
+On December 28, 2026, in a RAM trial on one XT2413-2, the controller (SoC `40020150`, ROM `0201`) took its firmware, reported the phone's own address and found nearby devices with Wi-Fi joined. It powered off after its idle time and started again. Pairing, headphone playback and long use have not been tried.
 
 The controller is a Qualcomm WCN39xx, the Bluetooth half of the Wi-Fi chip, on TOP QUP serial engine 3 (`0x04a8c000`, GPIO 8-11: CTS, RTS, TX, RX). Radio drives it, because Radio votes the supplies it shares with Wi-Fi. Wi-Fi need not be joined.
 
@@ -528,7 +528,7 @@ The controller names itself when it starts, and [bt_firmware.py](bt_firmware.py)
 
 | Field | Working | Otherwise |
 | --- | --- | --- |
-| `bt_uart_baud` | about `1be6e` (114,286) | `0`: nothing has asked for Bluetooth, or the engine has no UART firmware. `1`: bytes did not come back in loopback. Any other: the clock is wrong. |
+| `bt_uart_baud` | about `1be6e` (114,286); `1b622` to `1b649` on the handset | `0`: nothing has asked for Bluetooth, or the engine has no UART firmware. `1`: bytes did not come back in loopback. Any other: the clock is wrong. |
 | `bt_state` | `d02....` | The first byte is the step it is at (bt_qca.rs `Step`): `4` waits for the version, `7` and `9` download. The second is 1 starting, 2 on, 3 failed. |
 | `bt_error` | `0` | The step, then the reason (bt_qca.rs `error`): `10` supply, `11` UART, `12` no answer, `13` could not send (CTS), `14` a chip with no firmware here, `15` a damaged file, `1xx` refused by the chip. |
 | `bt_chip` | a SoC ID in `CHIPS`, then ROM and patch versions | With `bt_error` `..14`, the ID to look up. |
