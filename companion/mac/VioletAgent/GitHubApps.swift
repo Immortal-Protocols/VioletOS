@@ -52,7 +52,13 @@ enum GitHubApps {
             try ReleasedAppDownload.validate(artifact, expectedSize: release.size, python: release.architecture == "python")
         }
         let digest = ModSourceIdentity.hash(program)
-        try ModSourceIdentity.verify(installedDigest: installedDigest, artifactDigest: digest)
+        // Store can wrap the exact published program into the same deterministic
+        // bundle as the Mac. Match that representation without trusting its name.
+        let mountedDigest: String
+        if let installedDigest, installedDigest != digest, !artifact.starts(with: AppBundleDelivery.magic) {
+            mountedDigest = ModSourceIdentity.hash(try EmulatorVBDL1.packSingleApp(name: app.package, binaryData: artifact))
+        } else { mountedDigest = digest }
+        try ModSourceIdentity.verify(installedDigest: installedDigest, artifactDigest: mountedDigest)
         let revision = try await releaseRevision(repository: repo, tag: tag, session: session)
         var folder: URL?
         let result = await fetch(repo, workspace: workspace, sourceHelper: sourceHelper,
@@ -62,7 +68,7 @@ enum GitHubApps {
             guard let bytes = try? Data(contentsOf: folder.appendingPathComponent("main.py")),
                   bytes == program else { throw ModSourceIdentity.Failure.changedSource }
         }
-        var input = ModInput(folder: folder, repository: repo, release: tag, revision: revision, artifactDigest: digest)
+        var input = ModInput(folder: folder, repository: repo, release: tag, revision: revision, artifactDigest: mountedDigest)
         input.releaseURL = release.url
         input.releaseAssetID = release.assetID
         return input

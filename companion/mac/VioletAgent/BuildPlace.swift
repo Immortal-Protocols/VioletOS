@@ -302,12 +302,19 @@ struct UnconfirmedAppInstallTracker: Equatable {
         var origin: HandsetInstallOrigin? = nil
         // The stored program can be compressed. Project receipts hash the raw artifact.
         var artifactSHA256: String? = nil
+        /// Only set by the host that wrapped the original artifact and VMF1
+        /// permissions together. Twin can then confirm the complete archive.
+        var fullBundleSHA256: String? = nil
 
         /// Twin's app hash omits VMF1 metadata. Without separately matched manifest
         /// evidence, it can confirm only artifacts identical to the mounted program.
         /// Transfer compression does not change either raw size or raw digest.
         var twinCoversWholeArtifact: Bool {
-            bytes >= 0 && UInt64(bytes) == storedSize &&
+            if let fullBundleSHA256 {
+                return bytes > 0 && storedSize >= UInt64(bytes) && artifactSHA256?.count == 64 &&
+                    fullBundleSHA256.count == 64 && fullBundleSHA256.lowercased() == storedSha256.lowercased()
+            }
+            return bytes >= 0 && UInt64(bytes) == storedSize &&
                 (artifactSHA256 == nil || artifactSHA256?.lowercased() == storedSha256.lowercased())
         }
 

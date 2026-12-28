@@ -312,6 +312,15 @@ enum BuildPlaceHost {
         tracker.recordUnconfirmed(raw)
         check(tracker.reconcileTwinManifest(phoneKey: "phone", appsByName: ["counter": (UInt64(program.count), digest(program))]) == [raw],
               "raw program identity still supports Twin confirmation, including compressed transport")
+        var bundled = UnconfirmedAppInstallTracker.Entry(request: UUID(), phoneKey: "p", name: "counter", title: "Counter",
+            bytes: pending.count, storedSize: 65536, storedSha256: digest(program), artifactSHA256: digest(pending),
+            fullBundleSHA256: digest(program))
+        precondition(bundled.twinCoversWholeArtifact)
+        tracker.recordUnconfirmed(bundled)
+        check(tracker.reconcileTwinManifest(phoneKey: "p", appsByName: ["counter": (65536, digest(program))]) == [bundled],
+              "full bundle evidence confirms original build and its permissions after a lost ACK")
+        bundled.fullBundleSHA256 = digest(pending)
+        precondition(!bundled.twinCoversWholeArtifact)
         var inconsistent = raw
         inconsistent.artifactSHA256 = digest(pending)
         tracker.recordUnconfirmed(inconsistent)

@@ -77,7 +77,7 @@ enum VoiceBuildHistory {
         guard confirmed, let build,
               let device = PreviewToolBuild.confirmedTarget(requested: nil, before: before, after: after),
               build.verified(package: package, bytes: bytes, history: history) else { return false }
-        try history.recordInstalled(buildID: build.buildID, device: device)
+        try history.recordInstalled(buildID: build.buildID, device: device, artifact: bytes)
         return true
     }
 }

@@ -5314,6 +5314,10 @@ impl Runtime {
                 if !self.can_install_name(name) {
                     return Err("invalid app details");
                 }
+                // Preserve the Store's create-only check at commit time.
+                if words.next() == Some("new") && self.store.entries.iter().any(|e| e.name == name) {
+                    return Err("remove existing version first");
+                }
                 let refresh = self.refresh_candidate(i, name);
                 self.store.push_bundle_finish_verified(self.fs.local_mut(), &mut super::data::AppWindow, name, total_len, expected, now)?;
                 self.finish_paired_app_change(i, name, refresh);
