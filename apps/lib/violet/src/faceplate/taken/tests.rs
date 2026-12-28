@@ -16,7 +16,7 @@ fn dressed() -> std::sync::MutexGuard<'static, ()> {
 }
 
 const PICTURE: Duration = Duration::from_micros(16_667);
-const PITCH: f32 = st::ROW_H + st::GAP;
+const PITCH: f32 = st::GRID_ROW_H + st::GAP;
 const TOP: f32 = 180.0;
 const WORDS: [[&str; 3]; 8] = [
     ["Water", "Pump behind the school works again", "Today"],
@@ -55,12 +55,12 @@ impl List {
     }
     fn place(&self, id: usize) -> Rect {
         let n = self.rows.iter().position(|r| *r == id).unwrap() as f32;
-        kit::place([st::EDGE, TOP + n * PITCH - self.off, kit::W, st::ROW_H])
+        kit::place([st::EDGE, TOP + n * PITCH - self.off, kit::W, st::GRID_ROW_H])
     }
     fn row(cv: &mut Canvas, f: &Typography, id: usize, y: f32) {
         let [name, line, day] = WORDS[id];
-        kit::tile(cv, [st::EDGE, y, kit::W, st::ROW_H], st::TILE);
-        kit::lines(cv, f, [y, st::ROW_H], st::COLUMN, 270.0, &[(name, st::INK), (line, parts::SOFT_TILE)]);
+        kit::tile(cv, [st::EDGE, y, kit::W, st::GRID_ROW_H], st::TILE);
+        kit::lines(cv, f, [y, st::GRID_ROW_H], st::COLUMN, 270.0, &[(name, st::INK), (line, parts::SOFT_TILE)]);
         f.label_end(cv, parts::body(), day, kit::LINE_END, y + 20.0, parts::SOFT_TILE);
     }
     fn draw(&mut self) {
@@ -71,7 +71,7 @@ impl List {
             kit::name(cv, &self.f, "Notes", 0.0, st::NAME_TOP - off);
             let mut y = TOP - off;
             for &id in &self.rows {
-                let (there, up) = taken.row(id, kit::place([st::EDGE, y, kit::W, st::ROW_H]), PITCH);
+                let (there, up) = taken.row(id, kit::place([st::EDGE, y, kit::W, st::GRID_ROW_H]), PITCH);
                 if there {
                     List::row(cv, &self.f, id, y);
                 }

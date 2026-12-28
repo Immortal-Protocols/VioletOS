@@ -37,7 +37,7 @@ pub const DISC_Y: f32 = st::HEAD_TOP;
 pub const FIELD_Y: f32 = 44.0;
 pub const BELOW: f32 = st::BELOW;
 /// A row with two lines. Its sign is so large, or its face, and there the words beside those begin. What ends it, a key of 40, has as much room to its end as over it (`end_of`).
-pub const ROW_H: f32 = st::ROW_H;
+pub const ROW_H: f32 = st::GRID_ROW_H;
 pub const ROW_SIGN: f32 = 34.0;
 pub const FACE: f32 = 44.0;
 pub const BY_SIGN: f32 = st::IN + ROW_SIGN + st::BESIDE;

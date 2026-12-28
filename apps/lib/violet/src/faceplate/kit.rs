@@ -11,8 +11,8 @@
 //! kit::figure(cv, f, ["153", ""], "titles, 31 tapes", 0.0, st::BELOW - off);
 //! kit::field(cv, f, [st::EDGE, st::FIGURE_END - off, W], "search", "Search music", &typed, Writes::NO);
 //! kit::group(cv, f, "Genres", 0.0, y);  kit::ends(cv, f, "18", 0.0, y, p::SOFT);
-//! kit::tile(cv, [st::EDGE, y, W, st::ROW_H], st::TILE);
-//! kit::lines(cv, f, [y, st::ROW_H], st::COLUMN, room, &[("House", p::INK), ("1 tape, 6 titles", p::SOFT_TILE)]);
+//! kit::tile(cv, [st::EDGE, y, W, st::GRID_ROW_H], st::TILE);
+//! kit::lines(cv, f, [y, st::GRID_ROW_H], st::COLUMN, room, &[("House", p::INK), ("1 tape, 6 titles", p::SOFT_TILE)]);
 //! ```
 //! `ox` is how far a page stands aside while it goes past another.
 use super::{edges, studio as st, touch::Pressed, Typography, SCALE};

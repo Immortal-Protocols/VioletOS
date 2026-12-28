@@ -43,8 +43,10 @@ pub const IN: f32 = 24.0;
 pub const COLUMN: f32 = EDGE + IN;
 /// Between a sign and its words.
 pub const BESIDE: f32 = 16.0;
-/// A row that says two lines: 20 over and under them. One line: 22.
+/// Row height for the existing Store, Missions, Compass and My Violet pages.
 pub const ROW_H: f32 = 86.0;
+/// Two 20-point lines with 20 points of space above and below on the new grid.
+pub const GRID_ROW_H: f32 = 2.0 * 20.0 + 2.0 * END;
 pub const LINE_H: f32 = 64.0;
 /// What ends a row, a pill of 40 or a switch, has as much room to the row's end as over and under it.
 pub const END: f32 = 20.0;

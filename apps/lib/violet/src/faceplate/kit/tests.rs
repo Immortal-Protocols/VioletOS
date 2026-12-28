@@ -112,26 +112,26 @@ fn what_lies_in_something_round_has_its_corner_less_the_gap() {
 
 #[test]
 fn a_row_has_as_much_room_over_its_words_as_the_sheet_says_and_a_pill_the_same_on_three_sides() {
-    assert_eq!((st::ROW_H - 40.0) / 2.0, 20.0);
-    assert_eq!((st::ROW_H - 40.0) / 2.0, st::END);
+    assert_eq!((st::GRID_ROW_H - 40.0) / 2.0, 20.0);
+    assert_eq!((st::GRID_ROW_H - 40.0) / 2.0, st::END);
     assert_eq!(st::COLUMN, 32.0);
     // inside is at most half of outside: between two groups, a group and its name, two tiles
     assert!(st::APART >= 2.0 * st::UNDER && st::UNDER >= 2.0 * st::GAP);
-    assert_eq!([st::ROW_H, st::EDGE, st::IN, st::BESIDE, st::END, st::APART, st::UNDER, st::GAP, st::KEYS_APART, st::BELOW, st::FIGURE_END, st::SEARCH_H].map(|v| v % 4.0), [0.0; 12], "all of it on the grid");
+    assert_eq!([st::GRID_ROW_H, st::EDGE, st::IN, st::BESIDE, st::END, st::APART, st::UNDER, st::GAP, st::KEYS_APART, st::BELOW, st::FIGURE_END, st::SEARCH_H].map(|v| v % 4.0), [0.0; 12], "all of it on the grid");
 }
 
 #[test]
 fn the_words_of_a_page_begin_on_one_column() {
     let (mut cv, f, _look) = page();
     group(&mut cv, &f, "House", 0.0, 100.0);
-    tile(&mut cv, [st::EDGE, 132.0, W, st::ROW_H], st::TILE);
-    lines(&mut cv, &f, [132.0, st::ROW_H], st::COLUMN, 200.0, &[("House", p::INK), ("House", p::SOFT_TILE)]);
+    tile(&mut cv, [st::EDGE, 132.0, W, st::GRID_ROW_H], st::TILE);
+    lines(&mut cv, &f, [132.0, st::GRID_ROW_H], st::COLUMN, 200.0, &[("House", p::INK), ("House", p::SOFT_TILE)]);
     let at = |part: [f32; 4]| inked(&cv, part, 150);
     let (name, first, second) = (at([20.0, 100.0, 200.0, 20.0]), at([20.0, 152.0, 200.0, 20.0]), at([20.0, 172.0, 200.0, 20.0]));
     // (a soft ink's own edge is half a point farther in)
     assert!((name[0] - first[0]).abs() <= 0.5 && (first[0] - second[0]).abs() <= 0.5, "{name:?} {first:?} {second:?}");
     // and as much is over the first line as under the second
-    let (over, under) = (first[1] - 132.0, 132.0 + st::ROW_H - second[3]);
+    let (over, under) = (first[1] - 132.0, 132.0 + st::GRID_ROW_H - second[3]);
     assert!((over - under).abs() <= 1.5, "{over} {under}");
     // one line stands in the middle of a lower row
     tile(&mut cv, [st::EDGE, 300.0, W, st::LINE_H], st::TILE);
