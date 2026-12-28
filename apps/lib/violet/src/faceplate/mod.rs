@@ -79,6 +79,7 @@ pub mod window;
 pub mod taken;
 pub mod tape;
 /// A page under a finger that swipes it back.
+pub mod page_swipe;
 pub mod swipe;
 /// Such a finger, for the tests of the applications.
 pub mod swiped;
