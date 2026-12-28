@@ -658,7 +658,7 @@ struct MissionIssue: Decodable {
     }
     let number: Int
     let title: String
-    let state: String
+    var state: String
     let body: String?
     let labels: [Label]
     let pull_request: PullRequest?
@@ -683,7 +683,8 @@ struct MissionIssue: Decodable {
         return lines.dropFirst(header + 1).prefix { !$0.hasPrefix("## ") }.joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    var points: Int { max(0, Int(section("Points").prefix(while: \.isNumber)) ?? 0) }
+    var suppressPoints: Bool?
+    var points: Int { suppressPoints == true ? 0 : max(0, Int(section("Points").prefix(while: \.isNumber)) ?? 0) }
 }
 
 /// Heights include row insets. Leave the Chats heading and at least two history rows.

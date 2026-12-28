@@ -3,7 +3,7 @@
 //! host Missions and the Store already fetch from (raw.githubusercontent.com,
 //! apps/open/missions/src/github.rs) the way they do, over the phone's own sockets and TLS
 //! (fetch.rs, as Updates downloads): the name is looked up (the time it took), a connection
-//! is made to it (one round trip), the page Missions reads is fetched whole (the time a page
+//! is made to it (one round trip), the Missions fallback page is fetched whole (the time a page
 //! takes), then a file of a known size is read for as long as `DOWN_FOR` allows, and its
 //! bytes over that time are the speed down. Nothing is sent but the requests: the speed up is
 //! not measured (there is nothing to send it to).
@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use super::fetch;
 
-/// The host Missions fetches its board from.
+/// Keep the timing test on the same host as the map download.
 pub const HOST: &str = "raw.githubusercontent.com";
-/// The page Missions reads (github.rs `MISSIONS_URL`): a page as the phone loads one.
+/// The legacy Missions fallback is a stable sample page on this host.
 pub const PAGE: &str = "/Immortal-Protocols/VioletOS/refs/heads/main/docs/missions.json";
 /// A file of a known size for the speed down: Berlin's map from the same repository, 1.2 MB.
 pub const FILE: &str = "/Immortal-Protocols/VioletOS/refs/heads/main/apps/lib/atlas/maps/berlin.vmap";

@@ -270,7 +270,9 @@ pub fn save_cache_at(path: &Path, missions: &[Mission]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, encode_cache(missions))
+    let pending = path.with_extension("tmp");
+    fs::write(&pending, encode_cache(missions))?;
+    fs::rename(pending, path)
 }
 
 /// Load last-fetched missions from `/data/missions/cache.json`.
