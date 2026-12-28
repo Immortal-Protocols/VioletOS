@@ -1657,6 +1657,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("motion_draw", "runtime/open/motion_draw.rs", "build/tests/motion_draw", [], [], None, 15),
         ("gpu_clock", "targets/moto-g-play-2024/test_gpu_clock.rs", "build/tests/gpu_clock", ["-O"], [], None, 15),
         ("fogona_telemetry", "targets/moto-g-play-2024/test_telemetry.rs", "build/tests/fogona_telemetry", ["-O"], [], None, 15),
+        ("bt_fogona", "targets/moto-g-play-2024/test_bt_qca.rs", "build/tests/bt_fogona", ["-O"], [], None, 15),
         ("intf_beam", "targets/moto-g-play-2024/test_intf_beam.rs", "build/tests/intf_beam", [], [], None, 15),
         ("powerctl_host", "runtime/open/tests/powerctl_host.rs", "build/tests/powerctl_host", ["-A", "dead_code"], [], None, 15),
         ("resume_host", "runtime/open/tests/resume_host.rs", "build/tests/resume_host", ["-A", "dead_code"], [], None, 15),
@@ -1722,6 +1723,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     c_tests: list[tuple[str, list[str], str, list[str]]] = [
         ("fogona_scan_timing", ["targets/moto-g-play-2024/wlan/test_scan_timing.c"], "build/tests/fogona-scan-timing", wlan_c_flags),
         ("fogona_scan_request", ["targets/moto-g-play-2024/wlan/test_scan_request.c"], "build/tests/fogona-scan-request", wlan_c_flags),
+        ("fogona_bt_address", ["targets/moto-g-play-2024/wlan/test_bt_address.c"], "build/tests/fogona-bt-address", wlan_c_flags),
         ("fogona_htt_tx", ["targets/moto-g-play-2024/wlan/test_htt_tx.c"], "build/tests/fogona-htt-tx", wlan_c_flags),
         ("fogona_htt_rx", ["targets/moto-g-play-2024/wlan/test_htt_rx.c"], "build/tests/fogona-htt-rx", wlan_c_flags),
         ("fogona_gtk_witness", ["targets/moto-g-play-2024/wlan/test_gtk_witness.c"], "build/tests/fogona-gtk-witness", wlan_c_flags),

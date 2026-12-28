@@ -5990,9 +5990,10 @@ final class AgentModel: ObservableObject {
             if bundleProgram, !data.starts(with: AppBundleDelivery.magic) {
                 _ = try AppBuildDeployPipeline.validateProgram(data, name: name, sourceDir: nil,
                                                                expectedArch: phoneArch, isEmulator: false)
-                let packaged = try AppBundleDelivery.packageProgram(data, package: name, architecture: phoneArch ?? "aarch64")
-                transferData = packaged.archive
-                transferProof = packaged.proof
+                let transfer = try AppBundleDelivery.programTransfer(data, package: name,
+                    architecture: phoneArch ?? "aarch64", supportsStreaming: phoneSupportsAppBundleStream)
+                transferData = transfer.bytes
+                transferProof = transfer.proof
             } else {
                 transferData = data
                 transferProof = verifiedDeviceBuild

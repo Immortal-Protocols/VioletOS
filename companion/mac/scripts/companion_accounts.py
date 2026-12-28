@@ -35,6 +35,10 @@ CODEX_PIN = {
     "aarch64": "4c97fbdafba21e172254107939489691195f34712cf0cb31293e5e21be8f5bfa",
     "x86_64": "1639c947f200d0ca8094534c910688512b2effc3c4a4ff32b8c8522605cfe064",
 }
+CODEX_HOST_PIN = {
+    "aarch64": "5ad9ce0aee5b66ea5a42a01eee66ee48f352aaca9a0ada6e280c7c569ed344c1",
+    "x86_64": "1a5c09c96565646813800a4d9786790f446c6572849c6adaa2aa4ac070e0dd65",
+}
 CODEX_NOTICES = {
     "LICENSE": "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
     "NOTICE": "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
@@ -76,13 +80,17 @@ def bundle(resources, archs, helpers=None, cache_dir=None):
     helpers = helpers or resources
     helpers.mkdir(parents=True, exist_ok=True)
     tasks = []
+    codex_archs = []
     for architecture in archs:
         arch = {"x86_64": "amd64", "arm64": "arm64"}[architecture]
         codex_arch = {"arm64": "aarch64", "x86_64": "x86_64"}[architecture]
         tasks.append((bundle_github, (resources, arch, helpers, cache_dir)))
+        codex_archs.append(codex_arch)
         tasks.append((bundle_codex, (resources, codex_arch, helpers, cache_dir)))
         if arch in NODE_PIN:
             tasks.append((bundle_node, (resources, arch, helpers, cache_dir)))
+    if codex_archs:
+        tasks.append((bundle_code_host, (helpers, codex_archs, cache_dir)))
     if len(tasks) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
             futs = [pool.submit(fn, *a) for fn, a in tasks]
@@ -143,20 +151,17 @@ def _archive_cache_dir(explicit=None):
     return None
 
 
-def bundle_codex(resources, arch, helpers=None, cache_dir=None):
-    helpers = helpers or resources
+def _codex_binary(tool, arch, pin, dst_bin, cache_dir):
     tag = f"rust-v{CODEX_VERSION}"
-    stem = f"codex-{arch}-apple-darwin"
+    stem = f"{tool}-{arch}-apple-darwin"
     name = stem + ".tar.gz"
     cache_dir = _archive_cache_dir(cache_dir)
     if cache_dir is None:
         raise KeyError("VIOLET_CLI_ARCHIVES")
     cache = cache_dir / name
-    pin = CODEX_PIN[arch]
     unpacked_dir = cache_dir / "unpacked"
-    unpacked_bin = unpacked_dir / f"codex-{arch}-{pin}"
-    unpacked_meta = unpacked_dir / f"codex-{arch}-{pin}.json"
-    dst_bin = helpers / ("codex-" + arch)
+    unpacked_bin = unpacked_dir / f"{tool}-{arch}-{pin}"
+    unpacked_meta = unpacked_dir / f"{tool}-{arch}-{pin}.json"
 
     # Fast path: verified unpacked binary + verified archive digest -> instant APFS clone
     unpacked_sha = None
@@ -199,8 +204,31 @@ def bundle_codex(resources, arch, helpers=None, cache_dir=None):
     if not dst_bin.is_file() or _digest_file(dst_bin) != unpacked_sha:
         _clone_atomic(unpacked_bin, dst_bin, 0o755)
 
+
+def bundle_code_host(helpers, archs, cache_dir):
+    # Codex discovers one sibling by this exact name, even for a universal app.
+    name = "codex-code-mode-host"
+    dst = helpers / name
+    if len(archs) == 1:
+        _codex_binary(name, archs[0], CODEX_HOST_PIN[archs[0]], dst, cache_dir)
+        return
+    with tempfile.TemporaryDirectory(dir=helpers) as tmp:
+        parts = []
+        for arch in archs:
+            part = Path(tmp) / arch
+            _codex_binary(name, arch, CODEX_HOST_PIN[arch], part, cache_dir)
+            parts.append(part)
+        subprocess.run(["/usr/bin/lipo", "-create", *parts, "-output", Path(tmp) / name], check=True)
+        os.replace(Path(tmp) / name, dst)
+
+
+def bundle_codex(resources, arch, helpers=None, cache_dir=None):
+    helpers = helpers or resources
+    tag = f"rust-v{CODEX_VERSION}"
+    _codex_binary("codex", arch, CODEX_PIN[arch], helpers / ("codex-" + arch), cache_dir)
+    cache_dir = _archive_cache_dir(cache_dir)
     for filename, expected in CODEX_NOTICES.items():
-        cached = cache.parent / ("codex-" + tag + "-" + filename)
+        cached = cache_dir / ("codex-" + tag + "-" + filename)
         if not cached.is_file() or _digest_file(cached) != expected:
             url = f"https://raw.githubusercontent.com/openai/codex/{tag}/{filename}"
             atomic(cached, checked(download(url, 1 << 20), expected))

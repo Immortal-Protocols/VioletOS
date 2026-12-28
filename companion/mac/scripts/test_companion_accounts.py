@@ -146,6 +146,8 @@ class AccountTest(unittest.TestCase):
             info = tarfile.TarInfo(codex_stem)
             info.size = len(payload)
             tf.addfile(info, io.BytesIO(payload))
+            info.name = "codex-code-mode-host-aarch64-apple-darwin"
+            tf.addfile(info, io.BytesIO(payload))
         codex_tgz = codex_buf.getvalue()
         codex_digest = hashlib.sha256(codex_tgz).hexdigest()
         lic_bytes = b"Apache License 2.0\n"
@@ -153,12 +155,14 @@ class AccountTest(unittest.TestCase):
         node_tgz = node_archive()
         cache.mkdir(parents=True)
         (cache / NODE_NAME).write_bytes(node_tgz)
+        (cache / "codex-code-mode-host-aarch64-apple-darwin.tar.gz").write_bytes(codex_tgz)
         (cache / f"{codex_stem}.tar.gz").write_bytes(codex_tgz)
         (cache / f"codex-rust-v{accounts.CODEX_VERSION}-LICENSE").write_bytes(lic_bytes)
         (cache / f"codex-rust-v{accounts.CODEX_VERSION}-NOTICE").write_bytes(notice_bytes)
 
         with patch.dict(os.environ, {"VIOLET_CLI_ARCHIVES": str(cache)}), \
              patch.dict(accounts.GH_PIN, arm64=gh_digest), \
+             patch.dict(accounts.CODEX_HOST_PIN, aarch64=codex_digest), \
              patch.dict(accounts.CODEX_PIN, aarch64=codex_digest), \
              patch.dict(accounts.NODE_PIN, arm64=hashlib.sha256(node_tgz).hexdigest()), \
              patch.dict(accounts.CODEX_NOTICES, LICENSE=hashlib.sha256(lic_bytes).hexdigest(),
@@ -168,6 +172,7 @@ class AccountTest(unittest.TestCase):
 
         self.assertTrue((helpers / "gh-arm64").is_file())
         self.assertTrue((helpers / "codex-aarch64").is_file())
+        self.assertTrue(os.access(helpers / "codex-code-mode-host", os.X_OK))
         self.assertFalse((resources / "gh-arm64").exists())
         self.assertFalse((resources / "codex-aarch64").exists())
         self.assertFalse((resources / f"{stem}.zip").exists())

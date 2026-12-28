@@ -4,6 +4,15 @@ mod meter;
 mod scan;
 #[path = "../../moto-g-pure/station.rs"]
 mod station;
+#[cfg(not(test))]
+#[path = "../bt.rs"]
+mod bt;
+#[cfg(test)]
+mod bt {
+    pub fn service() -> bool {
+        false
+    }
+}
 
 use crate::protocol::*;
 use core::{ptr::addr_of_mut, slice};
@@ -994,6 +1003,8 @@ pub fn run() -> ! {
             }
             cell_up
         };
+        // Whether or not Wi-Fi is there: the controller has a UART of its own.
+        let bt_busy = bt::service();
         let mut request = Message::default();
         if unsafe { ipc_try_receive(SERVER, &mut request) } == 0 {
             let cell_rx = if cell_online { unsafe { cell_netif_rx_frames() } } else { 0 };
@@ -1006,6 +1017,7 @@ pub fn run() -> ! {
                 || cell_rx != 0
                 || cell_tx != 0
                 || sock_act != 0
+                || bt_busy
                 || (cell_online && unsafe { fg_cell_ipa_tx_pending() != 0 });
             // Keep polling across short active-traffic bursts (TX completions, 1 ms LTE TTIs,
             // and immediate app follow-ups) without burning CPU when idle.
