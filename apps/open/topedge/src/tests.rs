@@ -439,10 +439,10 @@ fn what_the_os_store_shows_of_it() {
     let behind = p.behind(&home);
     save("below", &p, &behind);
     // she sits at the thumb, in plain black, and in black that she lights (`fp.button` = lit)
-    for (name, lit) in [("plainbutton", false), ("litbutton", true)] {
+    for (name, lit) in [("plainbutton", "plain"), ("litbutton", "lit"), ("glowbutton", "glow"), ("brimbutton", "brim"), ("turnbutton", "turn"), ("acrossbutton", "across"), ("daybutton", "day")] {
         let mut p = Phone::new();
         p.e.at_thumb = true;
-        p.e.thumb.lights(lit);
+        p.e.thumb.lights(crate::lit::of(lit), false);
         p.news("front /apps/home");
         p.news("foot 1");
         p.run(4.0);
@@ -1054,7 +1054,7 @@ fn films() {
         carried(p, i, 140, 34, key(3, 0), key(1, 0));
         carried(p, i, 230, 44, (150.0, key(0, 1).1), (156.0, key(0, 0).1 + 4.0));
         taps(p, i, 340, (180.0, p.e.liquid.cloth.ring_rests()));
-        let silent = p.e.arrange.offers(&p.e.wide()).into_iter().flat_map(|g| g.2).find(|o| crate::controls::ALL[o.what].title == "Silent").map(|o| o.at);
+        let silent = p.e.arrange.offers(&p.e.wide()).into_iter().find(|o| crate::controls::ALL[o.what].title == "Silent").map(|o| o.at);
         if let Some(at) = silent.filter(|_| (440..450).contains(&i)) { taps(p, i, 440, at) }
         taps(p, i, 570, (330.0, 700.0));
     });
@@ -1065,10 +1065,29 @@ fn films() {
         let handle = |col: usize, row: usize| (key(col, row).0 + 24.6, key(col, row).1 + 24.6);
         taps(p, i, 10, plan.corner(0));
         carried(p, i, 70, 26, handle(0, 0), (handle(0, 0).0 + 84.0, handle(0, 0).1 + 6.0));
-        carried(p, i, 150, 26, handle(3, 0), (handle(3, 0).0 - 80.0, handle(3, 0).1));
+        let left = (key(3, 0).0 - 24.6, key(3, 0).1 + 24.6);
+        carried(p, i, 150, 26, left, (left.0 - 80.0, left.1));
         carried(p, i, 240, 30, key(0, 0), (key(2, 0).0 + 6.0, key(2, 0).1 + 4.0));
         taps(p, i, 330, (330.0, 700.0));
     });
+    // one more is put in, out of the grid of all there are (994 of the canvas); and what its live pieces stand on: with the two free places between Wi-Fi and the dark pages (992), and with nothing in it (994)
+    let with = |p: &mut Phone, controls: &str| {
+        let mut facts = p.e.facts.clone();
+        facts.controls = controls.into();
+        p.e.told(facts);
+        down(p);
+        let (x, y) = p.e.plan().corner(0);
+        p.tap(x, y);
+        p.run(1.4);
+    };
+    film("offer", whole, &|p| with(p, ""), 300, &mut |p, i| {
+        taps(p, i, 20, (180.0, p.e.liquid.cloth.ring_rests()));
+        let silent = p.e.arrange.offers(&p.e.wide()).into_iter().find(|o| crate::controls::ALL[o.what].title == "Silent").map(|o| o.at);
+        if let Some(at) = silent.filter(|_| (110..120).contains(&i)) { taps(p, i, 110, at) }
+        taps(p, i, 230, (330.0, 700.0));
+    });
+    film("gap", whole, &|p| with(p, "w..d-L-S"), 2, &mut |_, _| {});
+    film("nothing", whole, &|p| with(p, "-"), 80, &mut |p, i| taps(p, i, 4, (180.0, p.e.liquid.cloth.ring_rests())));
     film("narrow", whole, &|p| { p.e.liquid.cloth.slim = true; down(p) }, 230, &mut |p, i| {
         let plan = p.e.plan();
         let key = |col: usize, row: usize| (plan.column(col) + 28.0, arrange::TOP + 28.0 + row as f32 * arrange::PITCH);
@@ -2689,8 +2708,18 @@ fn what_drawing_costs() {
     film("  it goes into its place", &mut p, 30);
     p.tap(180.0, p.e.liquid.cloth.ring_rests());
     film("  all there are", &mut p, 50);
-    p.tap(54.0, 122.0);
+    let (x, y) = p.e.arrange.offers(&p.e.wide())[0].at;
+    p.tap(x, y);
     film("  one is put in", &mut p, 60);
+    let (x, y) = (place(&p, 1, 0).0 + 24.5, place(&p, 1, 0).1 + 24.5);
+    p.event(TOUCH_DOWN, x, y, 0);
+    film("  a handle is gripped", &mut p, 12);
+    for i in 0..5 {
+        p.event(TOUCH_MOVE, x + 17.0 * (i + 1) as f32, y, 0);
+        film("  and pulled", &mut p, 6);
+    }
+    p.lift(x + 85.0, y);
+    film("  let go of", &mut p, 40);
     p.tap(330.0, 700.0);
     film("  and it is as it is", &mut p, 50);
 }
@@ -4990,7 +5019,7 @@ fn she_lights_the_black_she_sits_in() {
     let begins = |lit: bool| {
         let mut p = Phone::new();
         p.e.at_thumb = true;
-        p.e.thumb.lights(lit);
+        p.e.thumb.lights(crate::lit::of(if lit { "lit" } else { "plain" }), false);
         p.news("front /apps/home");
         p.news("foot 1");
         p.run(3.0);
@@ -5100,10 +5129,102 @@ fn she_lights_the_black_she_sits_in() {
     }
     assert!(light(&lit) > 1.5 * light(&plain), "and closed it is there again");
     // ---- taken off it is plain at once
-    lit.e.thumb.lights(false);
+    lit.e.thumb.lights(None, false);
     lit.run(0.2);
     let (a, b) = (square(&lit), square(&plain));
     assert!((0..a.len()).filter(|i| (19.0..23.0).contains(&far(*i))).all(|i| a[i] == b[i] || (a[i] - b[i]).abs() < 40 && b[i] > 0), "nothing of it is left");
+}
+
+/// (The owner, 28 December: "the agent button with its glow is good, still give me some more variants of that".) Each way her light goes in the button (`fp.button`, lit.rs `LOOKS`), over light pages and dark ones: it is where the black is and nowhere
+/// else, asks for no picture more than her ring does and none for whoever wants less movement, goes round without a jump, and is gone as she opens. `LIT_SHOTS=DIR`: each at rest and under a finger.
+#[test]
+fn every_way_her_light_goes_stays_in_the_button() {
+    let _look = worn();
+    let begins = |name: &str, night: bool| {
+        let mut p = Phone::new();
+        p.e.at_thumb = true;
+        p.e.thumb.lights(crate::lit::of(name), night);
+        p.news("front /apps/home");
+        p.news("foot 1");
+        p.run(3.0);
+        p
+    };
+    assert_eq!(violet::faceplate::look::OPTIONS.iter().find(|o| o.0 == "button").unwrap().1[1..], crate::lit::LOOKS.map(|l| l.0), "each can be put on, and there is none that nobody can have");
+    let foot = 1440 * 720..1600 * 720;
+    let far = |i: usize| ((i % 720) as f32 - 359.5).hypot((i / 720 + 1440) as f32 - 1523.5) / 2.0;
+    let mut shots: Vec<Vec<u8>> = Vec::new();
+    for (name, _) in crate::lit::LOOKS {
+        for night in [false, true] {
+            let (mut p, mut plain) = (begins(name, night), begins("plain", night));
+            let mut shot = |p: &Phone| shots.push((1464..1584).flat_map(|y| (300..420).map(move |x| (x, y))).map(|(x, y)| { let c = p.out[y * 720 + x]; ((c & 0xff) + if night { 0 } else { 255 - (c >> 24) }).min(255) as u8 }).collect());
+            // ---- nowhere but on the black; and there one sees it
+            let (a, b) = (&p.out[foot.clone()], &plain.out[foot.clone()]);
+            assert!(a.iter().zip(b).all(|(a, b)| a >> 24 == b >> 24), "{name}: the button is where it was");
+            assert!(p.out[..foot.start] == plain.out[..foot.start] && (0..a.len()).filter(|i| far(*i) > 25.0).all(|i| a[i] == b[i]), "{name}: no light beside it");
+            let lit = (0..a.len()).filter(|i| far(*i) < 23.5 && (a[*i] & 255).abs_diff(b[*i] & 255) > 8).count();
+            assert!(lit > 900, "{name}, {night}: {lit} pixels of it");
+            // its grey by day, and she is black on it; in the dark it is dark as all of the others are by day too
+            let middle = a[(1524 - 1440) * 720 + 360] & 255;
+            assert!(if name == "day" && !night { middle > 0xD8 } else { middle < 0x30 }, "{name}, {night}: {middle:x}");
+            if name == "day" && !night {
+                assert!((0..a.len()).filter(|i| (11.0..16.0).contains(&far(*i)) && a[*i] & 255 < 0x60).count() > 40, "her dust is dark on it");
+            }
+            shot(&p);
+            // ---- a second of it: as many pictures as her ring has, of the same square, and nothing in them jumps
+            let mut was = p.out.clone();
+            let (mut most, mut took) = (0.0f32, f64::MAX);
+            for _ in 0..(1.0 / thumb::BEAT) as usize {
+                p.t += thumb::BEAT;
+                p.e.step(p.t, 1.0 / 60.0);
+                let at = std::time::Instant::now();
+                let (r, _) = p.p.frame(&mut p.e, &p.f, p.t, true).expect("a picture of her ring");
+                took = took.min(at.elapsed().as_secs_f64() * 1e3);
+                p.p.paint(&p.e, &mut p.out, r);
+                assert!(r.x0 >= 310 && r.x1 <= 410 && r.y0 >= 1474 && r.y1 <= 1574, "{r:?}");
+                let ways = foot.clone().filter(|i| (17.5..23.5).contains(&far(i - foot.start))).map(|i| (p.out[i] & 255).abs_diff(was[i] & 255) as f32);
+                let (n, all) = ways.fold((0, 0.0), |(n, all), d| (n + 1, all + d));
+                most = most.max(all / n as f32);
+                was.copy_from_slice(&p.out);
+            }
+            assert!(most < 6.0 && !p.e.busy() && p.e.resting(), "{name}: {most} of 255 is another from one picture to the next");
+            println!("{name}, {}: {took:.3} ms a picture", if night { "dark" } else { "light" });
+            assert!(took < 0.4, "{name}: {took} ms");
+            // ---- a finger: it answers in the first picture, goes out without a jump, and open she is as ever; closed it is there again
+            for q in [&mut p, &mut plain] {
+                q.t = 20.0;
+                q.run(0.5);
+            }
+            let sum = |p: &Phone| foot.clone().filter(|i| far(i - foot.start) < 23.0).map(|i| (p.out[i] & 255) as f32).sum::<f32>() / 6600.0;
+            let (rests, mut seen) = (sum(&p), vec![sum(&p) - sum(&plain)]);
+            for q in [&mut p, &mut plain] {
+                q.event(TOUCH_DOWN, 180.0, 762.0, 0);
+            }
+            for n in 0..40 {
+                p.frame();
+                plain.frame();
+                if n == 1 { shot(&p) }
+                seen.push(sum(&p) - sum(&plain));
+            }
+            assert!(seen[40] == 0.0 && seen.windows(2).all(|w| (w[1] - w[0]).abs() < 0.34 * rests.max(12.0)), "{name}, {night}: {rests}, {seen:?}");
+            p.run(1.0);
+            plain.run(1.0);
+            assert!(p.e.thumb.on() && p.out == plain.out, "{name}: open, all of her is as it was");
+            for q in [&mut p, &mut plain] {
+                q.lift(180.0, 762.0);
+                q.tap(180.0, 300.0);
+                q.run(2.0);
+            }
+            assert!((sum(&p) - sum(&plain)).abs() > 1.5, "{name}: and closed it is there again");
+        }
+    }
+    if let Ok(dir) = std::env::var("LIT_SHOTS") {
+        std::fs::write(format!("{dir}/buttons.pgm"), [format!("P5 120 {} 255\n", 120 * shots.len()).into_bytes(), shots.concat()].concat()).unwrap();
+    }
+    // ---- less movement: she stands, and nothing is drawn for her light
+    violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[violet::faceplate::look::PHONE_BASE, &[("reduce", "on"), ("button", "turn")][..]].concat()));
+    let p = begins("turn", false);
+    assert!(!p.e.thumb.lives() && !p.e.busy());
+    violet::faceplate::look::wear(Default::default());
 }
 
 /// The owner, 27 December: "the at your thumb is not really working, because I don't see the agent there". She sits at the foot of Home, from the moment she was chosen in the OS Store on: a
@@ -5946,6 +6067,10 @@ fn it_is_put_together_another_way() {
         p.tap(x, y);
         p.run(1.4);
         assert!(p.e.arrange.on() && p.e.arrange.open() == 1.0 && !p.e.moving(), "slim {slim}: it is to be arranged, and all of it rests");
+        // (its pictures out of focus are of this, and not of what stood there before: the search came back for a moment as "Add a control" was touched)
+        p.idles();
+        let at = 100 * 720 + 360;
+        assert!(p.p.calms == CALM.len() && p.p.calm.iter().chain([&p.p.panel]).all(|c| c.px[at] & 0xff < 12), "slim {slim}: {:?}", p.p.calm.each_ref().map(|c| c.px[at] & 0xff));
         // Bluetooth goes, and leaves a gap
         let (x, y) = place(&p, 0, 1);
         p.tap(x - 21.5, y - 21.5);
@@ -5986,7 +6111,7 @@ fn it_is_put_together_another_way() {
         p.tap(180.0, y);
         p.run(1.2);
         assert!(p.e.liquid.cloth.all() && p.e.arrange.seen.value == 1.0 && p.out.iter().all(|c| c >> 24 == 255) && p.whole.as_mut().unwrap().left_over().is_empty());
-        let offers: Vec<_> = p.e.arrange.offers(&p.e.wide()).into_iter().flat_map(|g| g.2).collect();
+        let offers: Vec<_> = p.e.arrange.offers(&p.e.wide()).into_iter().collect();
         assert_eq!(offers.len(), controls::ALL.len() - 5);
         assert!(offers.iter().all(|o| p.e.arrange.layout.of(o.what).is_none() && o.at.1 + 56.0 < arrange::BACK.1 - arrange::BACK.2));
         // (the way back: nothing is another)
@@ -6047,7 +6172,7 @@ fn a_key_is_as_wide_as_one_or_two() {
         assert!((1.0..4.0).contains(&gives) && written(&p) == "wbnd-L-S", "slim {slim}: {gives}");
         // pulled out: it is under the finger, and it is no other size yet
         let by = wide(&mut p, 34.0);
-        assert!((by - 34.0).abs() < 0.6 && written(&p) == "wbnd-L-S" && !p.did().contains("haptic tick"), "{by}");
+        assert!((by - 34.0).abs() < 0.6 && written(&p) == "wbnd-L-S" && count(&p.did(), "haptic tick") == 1, "it comes loose, which is felt: {by}");
         // near the other size it falls into that, felt once, and the next one gives way
         let by = wide(&mut p, pitch - 20.0);
         assert!((by - pitch).abs() < 4.0 && written(&p) == "w+nd-L-S-.b" && count(&p.did(), "haptic tick") == 1, "{by} of {pitch}: {}", written(&p));
@@ -6061,7 +6186,7 @@ fn a_key_is_as_wide_as_one_or_two() {
         p.run(1.0);
         assert!(written(&p) == "w+nd-L-S-.b" && !p.e.moving() && (one(&p, 0).1 - one(&p, 0).0 - pitch).abs() < 0.01);
         // at the row's end it grows to the left
-        let (ex, ey) = handle(&p, 3);
+        let (ex, ey) = (place(&p, 0, 3).0 - 24.5, handle(&p, 3).1);
         let end = one(&p, 3).1;
         p.event(TOUCH_DOWN, ex, ey, 0);
         for n in 1..=24 {
@@ -6098,6 +6223,143 @@ fn a_key_is_as_wide_as_one_or_two() {
     }
 }
 
+/// **The handle answers the grip** (28 December 2026, the owner: "some nice feedback feeling animation for when gripping that"; docs/design/os-store/v27.md, "The grip"). In the picture in which a finger comes it is white; a few later the key goes out after it, as one
+/// body, and all of it has sunk a little; let go all of that is as it was, to the last dot, and nothing beside it was ever another.
+#[test]
+fn a_handle_answers_the_grip() {
+    let _look = worn();
+    for (slim, wave) in FORMS {
+        let mut p = arranged_as("", slim, wave);
+        let (x, y) = p.e.plan().corner(0);
+        p.tap(x, y);
+        p.run(1.6);
+        let before = p.out.clone();
+        // (a night light that is off: grey, so that its handle is lighter than all of it)
+        let (kx, ky) = place(&p, 0, 2);
+        let (hx, hy) = (kx + 24.6, ky + 24.6);
+        let at = |p: &Phone, far: f32| p.out[((ky + far * std::f32::consts::FRAC_1_SQRT_2) * 2.0) as usize * 720 + ((kx + far * std::f32::consts::FRAC_1_SQRT_2) * 2.0) as usize] & 0xff;
+        assert!((0x90..=0xa0).contains(&at(&p, 34.7)) && at(&p, 32.4) == 0, "at rest it is grey, and there is black before it: {:x} {:x}", at(&p, 34.7), at(&p, 32.4));
+        p.event(TOUCH_DOWN, hx, hy, 0);
+        p.frame();
+        assert!(at(&p, 35.0) > 0xf0, "white, in the first picture: {:x}", at(&p, 35.0));
+        (0..8).for_each(|_| p.frame());
+        assert!(at(&p, 31.6) == 0x23 && at(&p, 38.0) > 0xf0 && at(&p, 41.0) == 0, "the key goes out, and its handle before it: {:x} {:x} {:x}", at(&p, 31.6), at(&p, 38.0), at(&p, 41.0));
+        // (its other side sinks by half of a hundredth, and what is beside it stands)
+        let off: Vec<usize> = p.out.iter().zip(&before).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+        assert!(off.iter().all(|i| ((i % 720) as f32 / 2.0 - kx).abs().max(((i / 720) as f32 / 2.0 - ky).abs()) < 43.0), "nothing beside it is another: slim {slim}: {:?}", off.iter().map(|i| ((i % 720) as f32 / 2.0 - kx, (i / 720) as f32 / 2.0 - ky)).filter(|(x, y)| x.abs().max(y.abs()) >= 43.0).take(6).collect::<Vec<_>>());
+        // (a touch as short as this would be the other size: it is taken away)
+        let t_us = fp::back::touch_time(p.e.begun + std::time::Duration::from_secs_f64(p.t));
+        p.e.touch(&Event { t_us, kind: TOUCH_UP, code: 1, x: (hx * 2.0) as i32, y: (hy * 2.0) as i32, value: 0 }, &p.f.clone());
+        let mut n = 0;
+        while p.e.moving() && n < 90 {
+            p.frame();
+            n += 1;
+        }
+        assert!(n < 50, "{n} pictures until all of it rests");
+        p.run(0.1);
+        assert_eq!(p.out.iter().zip(&before).filter(|(a, b)| a != b).count(), 0, "slim {slim}, wave {wave}");
+    }
+}
+
+/// **What is drawn in parts is what all of it would be**, in every picture while a handle is pulled, held and let go of, and while "Add a control" is touched: only what moves is drawn then. (A key that had given way stood a pixel too high for as long as the finger still had the
+/// handle, and went into its place when that let go: 28 December 2026.)
+#[test]
+fn what_is_drawn_in_parts_is_what_all_of_it_would_be() {
+    let _look = worn();
+    for (slim, wave) in FORMS {
+        let mut p = arranged_as("", slim, wave);
+        let (x, y) = p.e.plan().corner(0);
+        p.tap(x, y);
+        p.run(1.4);
+        let same = |p: &mut Phone, when: &str| {
+            let was = p.p.panel.px.to_vec();
+            let (e, f, t) = (&p.e, &p.f, p.t);
+            p.p.all_of_panel(e, f, t);
+            let off = was.iter().zip(&p.p.panel.px).filter(|(a, b)| a != b).count();
+            assert_eq!(off, 0, "slim {slim}, wave {wave}, {when}");
+        };
+        same(&mut p, "at rest");
+        let (pitch, (hx, hy)) = (p.e.plan().pitch(), (place(&p, 0, 0).0 + 24.5, place(&p, 0, 0).1 + 24.5));
+        p.event(TOUCH_DOWN, hx, hy, 0);
+        for n in 0..70 {
+            if n < 20 { p.event(TOUCH_MOVE, hx + pitch * (n + 1) as f32 / 20.0, hy, 0) }
+            p.frame();
+            if n % 4 == 1 || n > 40 { same(&mut p, &format!("pulled, picture {n}")) }
+        }
+        p.lift(hx + pitch, hy);
+        for n in 0..60 {
+            p.frame();
+            if n % 5 == 0 { same(&mut p, &format!("let go of, picture {n}")) }
+        }
+        let y = p.e.liquid.cloth.ring_rests();
+        p.event(TOUCH_DOWN, 180.0, y, 0);
+        for n in 0..12 {
+            p.frame();
+            same(&mut p, &format!("a word is touched, picture {n}"));
+        }
+    }
+}
+
+/// **The corner a finger has is the one that moves**, in every column, and it goes the way the finger goes (the handle is at the lower right; of a key that ends at the row's end at the lower left, as on Home). Carried to there or from there the handle changes sides, and
+/// only once its key lies: never both at once, and none is seen to jump.
+#[test]
+fn finger_and_corner_go_the_same_way_in_every_column() {
+    let _look = worn();
+    let item = |p: &Phone, what: usize| *p.e.arrange.items.iter().find(|i| i.what == what).unwrap();
+    let ends = |p: &Phone, what: usize| { let i = item(p, what); p.e.arrange.round_ends(&p.e.plan(), &i, i.at.map(|m| m.value)) };
+    for (slim, wave) in FORMS {
+        for (controls, col, wide) in [("w-L", 0, false), (".w-L", 1, false), ("..w-L", 2, false), ("...w-L", 3, false), ("w+-L", 0, true), (".w+-L", 1, true), ("..w+-L", 2, true)] {
+            let mut p = arranged_as(controls, slim, wave);
+            let (x, y) = p.e.plan().corner(0);
+            p.tap(x, y);
+            p.run(1.4);
+            let pitch = p.e.plan().pitch();
+            let left = col + 1 + usize::from(wide) == controls::COLS;
+            let (hx, hy) = p.e.arrange.handle(&p.e.plan(), &item(&p, 0), [place(&p, 0, col).0, place(&p, 0, col).1]);
+            assert!(item(&p, 0).side == if left { -1.0 } else { 1.0 } && p.e.arrange.hit(&p.e.plan(), hx, hy) == arrange::On::Handle(0), "{controls}");
+            // outwards where it is small, inwards where it is wide
+            let way = if left == wide { 1.0 } else { -1.0 };
+            let (a, b) = ends(&p, 0);
+            p.event(TOUCH_DOWN, hx, hy, 0);
+            for by in 1..=(pitch as i32) {
+                p.event(TOUCH_MOVE, hx + way * by as f32, hy, 0);
+                p.frame();
+                let (now, stands) = if left { (ends(&p, 0).0 - a, ends(&p, 0).1 - b) } else { (ends(&p, 0).1 - b, ends(&p, 0).0 - a) };
+                assert!(now * way > -0.01 && stands.abs() < 0.01, "slim {slim}, {controls}, {by}: the corner went {now}, the other end {stands}");
+                if by == 40 {
+                    assert!((now * way - 40.0).abs() < 3.0, "slim {slim}, {controls}: {now} under a finger that went {by}");
+                }
+            }
+            p.lift(hx + way * pitch, hy);
+            p.run(1.2);
+            let (l, r) = ends(&p, 0);
+            assert!(((r - l) - if wide { 0.0 } else { pitch }).abs() < 0.01 && if left { (r - b).abs() < 0.01 } else { (l - a).abs() < 0.01 }, "slim {slim}, {controls}: {l} {r}");
+            let ends_row = p.e.arrange.layout.of(0).unwrap().ends_row();
+            assert!(item(&p, 0).side == if ends_row { -1.0 } else { 1.0 } && item(&p, 0).shows.value == 1.0 && !p.e.moving(), "{controls}: and its handle is at the corner that moves next");
+        }
+        // carried to the row's end, and back
+        let mut p = arranged_as("w-L", slim, wave);
+        let (x, y) = p.e.plan().corner(0);
+        p.tap(x, y);
+        p.run(1.4);
+        for (from, to) in [(0, 3), (3, 1)] {
+            let (from, to) = (place(&p, 0, from), place(&p, 0, to));
+            let was = item(&p, 0).side;
+            p.event(TOUCH_DOWN, from.0, from.1, 0);
+            for n in 1..=90 {
+                let k = (n as f32 / 20.0).min(1.0);
+                if n < 40 { p.event(TOUCH_MOVE, from.0 + (to.0 - from.0) * k, from.1, 0) } else if n == 40 { p.event(TOUCH_UP, to.0, to.1, 0) }
+                p.frame();
+                let i = item(&p, 0);
+                assert!(i.side == was || n >= 40 && !i.at.iter().any(fp::spring::Motion::moving), "picture {n}: it changes sides once its key lies");
+                assert!(i.side == was || i.shows.value < 1.0 || n > 50, "picture {n}: and comes there softly");
+            }
+            p.run(0.6);
+            assert!(item(&p, 0).side == -was && item(&p, 0).shows.value == 1.0 && !p.e.moving());
+        }
+    }
+}
+
 /// With nothing in it there is the search and her ring; with all there are in it there is room for one that lies there; and what cannot be read is what the phone comes with.
 #[test]
 fn nothing_in_it_and_all_of_it() {
@@ -6118,7 +6380,7 @@ fn nothing_in_it_and_all_of_it() {
         let y = p.e.liquid.cloth.ring_rests();
         p.tap(180.0, y);
         p.run(1.2);
-        let offers: Vec<_> = p.e.arrange.offers(&p.e.wide()).into_iter().flat_map(|g| g.2).collect();
+        let offers: Vec<_> = p.e.arrange.offers(&p.e.wide()).into_iter().collect();
         assert!(offers.len() == controls::ALL.len() && offers.iter().all(|o| o.at.1 + 55.0 < arrange::BACK.1 - arrange::BACK.2), "all of them on one page: {:?}", offers.last());
         p.tap(offers[0].at.0, offers[0].at.1);
         p.run(1.6);
@@ -6344,4 +6606,51 @@ fn the_search_leads_to_homes_and_a_line_is_set_where_it_is_touched() {
     p.lift(left + 90.0, LIGHT);
     p.run(0.8);
     assert_eq!(tall(&p), 34);
+}
+
+/// What it costs to arrange the control center, picture by picture (drawn, laid; ms on this machine, the middle of nine): run with --nocapture. The arrangement and the look are those that were measured on the owner's phone (28 December 2026).
+#[test]
+fn what_arranging_costs() {
+    let _look = worn();
+    let most = 58;
+    let mut all: Vec<(&str, Vec<Vec<(f64, f64, Rect)>>)> = ["it is to be arranged", "add a control opens", "add a control closes", "the arranging ends"].map(|n| (n, Vec::new())).into();
+    for _ in 0..std::env::var("TOPEDGE_COSTS").ok().and_then(|n| n.parse().ok()).unwrap_or(1) {
+        let mut p = arranged_as("w+d+-L-S-b+n+", false, true);
+        p.idles();
+        p.whole = None;
+        for (n, (_, of)) in all.iter_mut().enumerate().filter(|(n, _)| n % 3 == 0 || std::env::var_os("TOPEDGE_ENDS").is_none()) {
+            let (x, y) = match n { 0 => p.e.plan().corner(0), 1 => (180.0, p.e.liquid.cloth.ring_rests()), 2 => (arrange::BACK.0, arrange::BACK.1), _ => (330.0, 760.0) };
+            p.tap(x, y);
+            of.push((0..most).map(|_| {
+                let dt = 1.0 / 60.0;
+                p.t += dt;
+                p.e.step(p.t, dt as f32);
+                p.e.out.clear();
+                let beaten = p.t - p.beat >= 0.031;
+                if beaten {
+                    p.beat = p.t;
+                }
+                let at = Instant::now();
+                let Some((r, _)) = p.p.frame(&mut p.e, &p.f, p.t, beaten) else { return (at.elapsed().as_secs_f64() * 1e3, 0.0, Rect::new(0, 0, 0, 0)) };
+                let drawn = at.elapsed().as_secs_f64() * 1e3;
+                let at = Instant::now();
+                p.p.paint(&p.e, &mut p.out, r);
+                (drawn, at.elapsed().as_secs_f64() * 1e3, r)
+            }).collect());
+            p.run(1.0);
+            p.idles();
+        }
+    }
+    for (name, runs) in all.iter().filter(|a| !a.1.is_empty()) {
+        let middle = |i: usize, of: &dyn Fn(&(f64, f64, Rect)) -> f64| { let mut v: Vec<f64> = runs.iter().map(|r| of(&r[i])).collect(); v.sort_by(f64::total_cmp); v[v.len() / 2] };
+        let each: Vec<(f64, f64, Rect)> = (0..most).map(|i| (middle(i, &|r| r.0), middle(i, &|r| r.1), runs[0][i].2)).collect();
+        let shown: Vec<_> = each.iter().filter(|r| r.2.y1 > r.2.y0).collect();
+        let sum = |of: &dyn Fn(&(f64, f64, Rect)) -> f64| shown.iter().map(|r| of(r)).sum::<f64>() / shown.len() as f64;
+        println!("{name}: {} pictures, {:.2} drawn and {:.2} laid, {:.2} together, {:.2} at the most", shown.len(), sum(&|r| r.0), sum(&|r| r.1), sum(&|r| r.0 + r.1), shown.iter().map(|r| r.0 + r.1).fold(0.0, f64::max));
+        if std::env::var_os("TOPEDGE_COSTS").is_some() {
+            for (i, (d, l, r)) in each.iter().enumerate().filter(|(_, r)| r.2.y1 > r.2.y0).step_by(std::env::var("TOPEDGE_STEP").ok().and_then(|n| n.parse().ok()).unwrap_or(3)) {
+                println!("    {i:2}: {d:.2} {l:.2}  rows {} to {}, {} wide", r.y0, r.y1, r.width());
+            }
+        }
+    }
 }

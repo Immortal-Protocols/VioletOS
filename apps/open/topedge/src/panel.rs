@@ -368,8 +368,22 @@ pub fn moving(e: &Edge, beaten: bool) -> Vec<Rect> {
     // (while they are arranged all of it moves)
     if e.arrange.is() {
         let own = e.bright.changed() || e.volume.changed() || e.silences() || e.panel.lit.iter().any(Motion::moving);
-        if e.arrange.stirs() || own || e.liquid.cloth.settles() || e.pressed().iter().any(|h| matches!(h, Hit::Minus(_) | Hit::Handle(_) | Hit::Add)) {
+        if own || e.liquid.cloth.settles() || e.arrange.all_stirs() {
             add(0.0, 0.0, 360.0, e.arrange.low);
+            return out;
+        }
+        e.arrange.handles_stir(&p).for_each(|[x, y, w, h]| add(x, y, w, h));
+        for h in e.pressed() {
+            match h {
+                Hit::Minus(what) => {
+                    if let Some(i) = e.arrange.item(what) {
+                        let ((x, y), r) = (e.arrange.minus(&p, i, i.at.map(|m| m.value)), arrange::MINUS.1 + MINUS_AIR + 1.0);
+                        add(x - r, y - r, 2.0 * r, 2.0 * r);
+                    }
+                }
+                Hit::Add => add(100.0, e.liquid.cloth.ring_rests() - 14.0, 160.0, 28.0),
+                _ => {}
+            }
         }
         return out;
     }
@@ -453,6 +467,14 @@ pub fn draw(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, now: f64, clip
 
 /// The two plain signs in its corners. Pressed each is a little smaller and paler; the power sign grows under a finger that stays on it.
 fn corners(cv: &mut Canvas, e: &Edge, seen: f32) {
+    if e.arrange.is() {
+        // (on its way: cut out once, and only its light is another)
+        for (i, what) in ["plus", "power"].into_iter().enumerate() {
+            let ink = violet::mix(WHITE, dark::SECOND, e.touch_of([Hit::More, Hit::Power][i]).tone);
+            carried_sign(cv, what, (CORNER[i], CORNER_WEIGHT), 0.0, e.plan().corner(i), 1.0, seen, ink);
+        }
+        return;
+    }
     for (i, (what, hit)) in [("plus", Hit::More), ("power", Hit::Power)].into_iter().enumerate() {
         let (k, (x, y)) = (e.touch_of(hit), e.plan().corner(i));
         let grown = if i == 1 { 1.0 + CORNER_GROWS * e.panel.off.value } else { 1.0 };
@@ -470,6 +492,13 @@ pub fn field(t: &Tones, e: &Edge) -> ([f32; 4], violet::Color) {
 fn find(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, seen: f32) {
     let (p, ([x, y, w, h], tile)) = (e.plan(), field(t, e));
     let of = |ink| violet::mix(BLACK, ink, seen);
+    if e.arrange.is() {
+        // (as `corners`)
+        let r = FIND_H / 2.0;
+        pill(cv, (p.x + r, p.x + p.w - r), p.find + r, r, of(tile));
+        carried_sign(cv, "search", (FIND_SIGN, 1.8), 1.0, (p.x + FIND_IN + FIND_SIGN / 2.0, p.find + r), 1.0, seen, dark::WORDS);
+        return cut("Search".into(), 60.0, 24.0, |own| f.label(own, fp::studio::text_style(), "Search", 2.0, 2.0, WHITE), |m| m.lay(cv, [(p.x + FIND_WORD - 2.0) * SCALE, (p.find + 10.0) * SCALE], seen, t.soft));
+    }
     cv.round_rect(fp::bounds(x, y, w, h), h / 2.0 * SCALE, of(tile));
     icon(cv, "search", p.x + FIND_IN, p.find + 12.0, FIND_SIGN, 1.8, of(dark::WORDS));
     words(cv, f, fp::studio::text_style(), "Search", p.x + FIND_WORD, p.find + 12.0, p.w - FIND_WORD - FIND_H / 2.0, of(t.soft));
@@ -682,14 +711,10 @@ pub fn turns(cv: &mut Canvas, from: &str, to: &str, (cx, cy): (f32, f32), side: 
 
 // ---------------------------------------------------------------- while they are arranged (arrange.rs)
 
-/// A line that is taken from its place lies in a body, so much beyond its sign and its figure.
-const BODY: f32 = 11.0;
-/// The middle of that body's round ends is so far beyond the middle of a key at either end of a row.
-pub const OUT: f32 = BODY - arrange::LARGER * KEY / 2.0;
+/// A line that is taken from its place lies in a body as wide as the row of keys, and round at its ends about the same middles as the first of those and the last. So its sign stands where theirs do: it goes in by so much, and its figure too.
+const INTO_BODY: f32 = KEY / 2.0 - (SIGN / 2.0 - 2.0);
 /// A key that takes two places: its name begins so far from the middle of its sign, and ends so far from its end.
 const NAME: (f32, f32) = (19.0, 13.0);
-/// The line of its handle.
-const HANDLE_WEIGHT: f32 = 3.0;
 /// Round a minus there is so much black, so that it is seen on a white key too; and round the key a finger has.
 const MINUS_AIR: f32 = 2.5;
 /// Held it is a little larger still.
@@ -720,6 +745,65 @@ fn carried_sign(cv: &mut Canvas, what: &'static str, (side, weight): (f32, f32),
     cut(format!("{what} {side} {weight} {full:.2}"), 2.0 * half, 2.0 * half, |own| signs::draw(own, what, 2.0, 2.0, side, weight, WHITE, full), |m| {
         m.lay_sized(cv, [half * SCALE; 2], size, [(x - half) * SCALE, (y - half) * SCALE], seen, ink);
     });
+}
+
+/// What is round at both its ends, about `from` and `to`: a key, a wide one, a line's body (points, and between two pixels too). Its inside is filled, and only its edge is asked how far it is.
+fn pill(cv: &mut Canvas, (from, to): (f32, f32), y: f32, r: f32, ink: violet::Color) {
+    let ([from, to, y, r], clip) = ([from, to, y, r].map(|v| v * SCALE), cv.clip());
+    for py in ((y - r) as i32 - 1).max(clip.y0)..((y + r) as i32 + 2).min(clip.y1) {
+        let down = py as f32 + 0.5 - y;
+        let half = |r: f32| r * r - down * down;
+        let (all, whole) = (half(r + 0.5), half(r - 0.5));
+        if all <= 0.0 || r < 0.5 {
+            continue;
+        }
+        let ends = |by: f32| ((from - by - 0.5).ceil() as i32, (to + by - 0.5).floor() as i32 + 1);
+        let (x0, x1) = ends(all.sqrt());
+        let (a, b) = if whole > 0.0 { ends(whole.sqrt()) } else { (x1, x1) };
+        cv.fill(Rect::new(a, py, b, py + 1), ink);
+        for px in (x0.max(clip.x0)..a.min(clip.x1)).chain(b.max(clip.x0)..x1.min(clip.x1)) {
+            let x = px as f32 + 0.5;
+            cv.blend(px, py, ink, (0.5 + r - (x - x.clamp(from, to)).hypot(down)).clamp(0.0, 1.0));
+        }
+    }
+}
+
+/// A key a finger has by its handle: round about `from` and `to` (the middles of its ends), and one of them, `side`, goes `out` further out at its lower corner (or in, as it swings back): most in the middle of that quarter, less and less to where the
+/// straight sides begin. So it is one body, a drop that is pulled, with no corner and no hollow anywhere. Round it is a hair of black. (Points.)
+#[allow(clippy::too_many_arguments)]
+fn drop(cv: &mut Canvas, (from, to): (f32, f32), y: f32, r: f32, (out, side): (f32, f32), air: f32, ink: violet::Color) {
+    let [from, to, y, r, out, air] = [from, to, y, r, out, air].map(|v| v * SCALE);
+    let more = air + out.max(0.0) + 1.0;
+    let area = Rect::new((from - r - more) as i32, (y - r - more) as i32, (to + r + more) as i32 + 1, (y + r + more) as i32 + 1).intersect(cv.clip()).intersect(cv.bounds());
+    if area.is_empty() {
+        return;
+    }
+    let (mut body, mut round) = (vec![0u8; area.width() as usize], vec![0u8; area.width() as usize]);
+    let covers = |d: f32| ((0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let wide = area.width() as usize;
+    for py in area.y0..area.y1 {
+        let down = py as f32 + 0.5 - y;
+        // (between these two columns all of it is the key's: only what is near the edge is asked)
+        let within = (r - more - 1.0).max(0.0).powi(2) - down * down;
+        let [a, b] = if within > 0.0 { [from - within.sqrt(), to + within.sqrt()].map(|x| (x as i32 - area.x0).clamp(0, wide as i32) as usize) } else { [wide; 2] };
+        for row in [&mut body, &mut round] {
+            row[a..b.max(a)].fill(255);
+        }
+        for n in (0..a).chain(b.max(a)..wide) {
+            let (b, k) = (&mut body[n], &mut round[n]);
+            let px = (area.x0 + n as i32) as f32 + 0.5;
+            let right = px - px.clamp(from, to);
+            let far = right.hypot(down);
+            let mut d = far - r;
+            if d.abs() <= more && right * side > 0.0 && down > 0.0 {
+                // (1 in the middle of the quarter, 0 at both its ends, and level there: the sine of twice the angle, squared)
+                d -= out * (2.0 * right * down / (far * far)).powi(2);
+            }
+            (*b, *k) = (covers(d), covers(d - air));
+        }
+        cv.blend_row(area.x0, py, &round, BLACK);
+        cv.blend_row(area.x0, py, &body, ink);
+    }
 }
 
 /// All of them on their way from where they stand in use to where they are arranged, or there: the free places, each of them with its minus, the one a finger has over all others, and what adds one more.
@@ -760,27 +844,38 @@ fn item(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, p: &Plan, i: &Item
     if size < 0.02 {
         return;
     }
-    let r = p.key / 2.0 * size;
+    let (r, clip) = (p.key / 2.0 * size, cv.clip());
+    // (not in what is asked for: its minus and its handle are the farthest of it)
+    if (y + r + 14.0) * SCALE < clip.y0 as f32 || (y - r - 14.0) * SCALE > clip.y1 as f32 {
+        return;
+    }
     if ALL[i.what].is_line() {
         let (n, seen) = (usize::from(i.what == SOUND), grown.min(1.0));
-        let half = (p.w / 2.0 + BODY) * grown.min(1.02);
+        let half = (p.w - p.key) / 2.0 * grown.min(1.02);
         let body = violet::mix(BLACK, violet::mix(dark::BOX, dark::KEY, lift), a.open());
-        Liquid::new(Part::pill_bent(x, y, 2.0 * half, 2.0 * r, r, 2.0), 1.0).draw(cv, body, 0, 0);
+        pill(cv, (x - half, x + half), y, r, body);
         if grown > 0.6 {
-            carried_line(cv, f, t, p, (x - p.w / 2.0, y), n, e, body, ((seen - 0.6) / 0.4).clamp(0.0, 1.0));
+            let into = INTO_BODY * a.open();
+            carried_line(cv, f, t, (x - p.w / 2.0 + into, p.w - 2.0 * into, y), n, e, body, ((seen - 0.6) / 0.4).clamp(0.0, 1.0));
         }
     } else {
         let (ground, ink, lit) = tones_of(t, e, i.what, lift);
         let wide = i.wide.value.max(0.0);
+        let more = wide * p.pitch() * grown.min(1.0);
         // (a hair of black round the one a finger has: white on white would be one)
         let air = MINUS_AIR * a.lies_over(i);
-        if air > 0.05 {
-            let more = wide * p.pitch() * grown.min(1.0);
-            Liquid::new(Part::pill_bent(x + more / 2.0, y, more + 2.0 * (r + air), 2.0 * (r + air), r + air, 2.0), 1.0).draw(cv, BLACK, 0, 0);
+        // (under the finger that has its handle all of it sinks, about its own middle)
+        let sunk = i.grip.scale();
+        let ((x, r, size), end) = ((x + more * (1.0 - sunk) / 2.0, r * sunk, size * sunk), x + more * (1.0 + sunk) / 2.0);
+        if !i.grip.rests() {
+            drop(cv, (x, end), y, r, (i.grip.bulge()[0] * std::f32::consts::SQRT_2, i.side), air, ground);
+        } else {
+            if air > 0.05 {
+                pill(cv, (x, end), y, r + air, BLACK);
+            }
+            pill(cv, (x, end), y, r, ground);
         }
         if wide > 0.001 {
-            let more = wide * p.pitch() * grown.min(1.0);
-            Liquid::new(Part::pill_bent(x + more / 2.0, y, more + 2.0 * r, 2.0 * r, r, 2.0), 1.0).draw(cv, ground, 0, 0);
             // (its name comes once there is room for it)
             let seen = ((wide - 0.6) / 0.4).clamp(0.0, 1.0) * grown.min(1.0);
             let word = name_in(f, p, i.what);
@@ -789,24 +884,27 @@ fn item(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, p: &Plan, i: &Item
             cv.set_clip(clip.intersect(fp::bounds(x, y - r, more + r - 8.0, 2.0 * r)));
             cut(format!("name {word}"), w + 4.0, 24.0, |own| f.label(own, T14, word, 2.0, 2.0, WHITE), |m| m.lay(cv, [(x + NAME.0 - 2.0) * SCALE, (y - 12.0) * SCALE], seen * seen, ink));
             cv.set_clip(clip);
-        } else {
-            cv.circle(x * SCALE, y * SCALE, r * SCALE, ground);
         }
         carried_sign(cv, ALL[i.what].sign, IN_KEY, lit, (x, y), size, 1.0, ink);
+        // (its handle: not of one that is carried)
+        let (about, ring, seen) = (if i.side < 0.0 { x } else { end }, r + arrange::HANDLE, there * (1.0 - lift) * grown.min(1.0) * i.shows.value.clamp(0.0, 1.0));
+        let rests = p.key / 2.0 * (1.0 + arrange::LARGER) + arrange::HANDLE;
+        // (a finger has it; or its key is only growing: then it is of another size with every picture)
+        if !i.grip.rests() || ring < rests - 2.0 && seen > 0.0 {
+            i.grip.draw(cv, [about * SCALE, y * SCALE], ring * SCALE, SCALE, i.side, (dark::SECOND, WHITE), seen);
+        } else if seen > 0.0 {
+            // (nobody has it: cut out once, as it is where all of them rest, and it goes along with the edge)
+            // (no more than where it is: a square that begins so far from that middle, to the side and down)
+            // (and as far off as its middle and its two ends are, half and half: they are as good as one for the few points the key gets larger)
+            let (first, room, by) = (8.0, rests - 5.0, (ring - rests) * 1.058 * std::f32::consts::FRAC_1_SQRT_2);
+            let from = if i.side < 0.0 { first + room } else { -first };
+            cut(format!("handle {}", i.side), room, room, |own| i.grip.draw(own, [from * SCALE, -first * SCALE], rests * SCALE, SCALE, i.side, (WHITE, WHITE), 1.0), |m| {
+                m.lay(cv, [(about + i.side * by - from) * SCALE, (y + by + first) * SCALE], seen, dark::SECOND);
+            });
+        }
     }
     // (it takes one out: not from under the finger that has it)
     let seen = there * (1.0 - lift) * grown.min(1.0);
-    if seen > 0.02 && !ALL[i.what].is_line() {
-        // (part of a ring round its last round end; under a finger it is lighter)
-        let (ring, at) = (r + arrange::HANDLE.0, a.round_ends(p, i, [x, y]).1);
-        let k = e.touch_of(Hit::Handle(i.what));
-        // (it is all in one quarter round that middle: no more than that is cut out)
-        let side = 2.4 * (p.key / 2.0 * (1.0 + arrange::LARGER) + arrange::HANDLE.0);
-        let quarter = side / 2.0;
-        cut(format!("handle {side}"), quarter, quarter, |own| signs::draw(own, "handle", -quarter, -quarter, side, HANDLE_WEIGHT, WHITE, arrange::HANDLE.1), |m| {
-            m.lay_sized(cv, [0.0; 2], 2.4 * ring / side, [at * SCALE, y * SCALE], seen, violet::mix(dark::SECOND, WHITE, k.tone));
-        });
-    }
     if seen > 0.02 {
         let ((mx, my), r) = (a.minus(p, i, [x, y]), arrange::MINUS.1);
         let k = e.touch_of(Hit::Minus(i.what));
@@ -817,18 +915,21 @@ fn item(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, p: &Plan, i: &Item
         carried_sign(cv, "minus", (18.0, 1.8), 0.0, (mx, my), seen, seen, WHITE);
     }
 }
-/// The light or the sound in its body: what stands in `line`, between two pixels too. (x, y): its left, its middle; `seen`: how much of it there is yet.
+/// The light or the sound in its body: what stands in `line`, between two pixels too. (x, w, y): its left, how wide it is, its middle; `seen`: how much of it there is yet.
 #[allow(clippy::too_many_arguments)]
-fn carried_line(cv: &mut Canvas, f: &Typography, t: &Tones, p: &Plan, (x, y): (f32, f32), n: usize, e: &Edge, ground: violet::Color, seen: f32) {
+fn carried_line(cv: &mut Canvas, f: &Typography, t: &Tones, (x, w, y): (f32, f32, f32), n: usize, e: &Edge, ground: violet::Color, seen: f32) {
     let ((what, full), s) = if n == 0 { (("sun", 1.0), &e.bright) } else { (("mute", e.silent()), &e.volume) };
     let of = |ink| violet::mix(ground, ink, seen);
     carried_sign(cv, what, (SIGN, 1.8), full, (x - 2.0 + SIGN / 2.0, y), 1.0, seen, dark::WORDS);
-    let (at, long) = line_in((x, p.w));
+    let (at, long) = line_in((x, w));
     let mut own = s.clone();
     own.stands(slider::THICK, long);
     let tones = slider::Tones { empty: of(dark::KEY), full: of(WHITE), ink: of(WHITE), soft: of(t.soft), on: BLACK, grip: of(WHITE) };
     own.draw(cv, f, at, y - slider::THICK.h / 2.0, &tones, slider::Head::Nothing, "");
     let much = ((s.shown() * 100.0).round() as i32).to_string();
     let wide = figure_width(f, T14, &much);
-    cut(format!("figure {much}"), wide + 4.0, 24.0, |own| figure(own, f, T14, &much, 2.0, 2.0, WHITE), |m| m.lay(cv, [(x + p.w - wide - 2.0) * SCALE, (y - 12.0) * SCALE], seen, t.soft));
+    cut(format!("figure {much}"), wide + 4.0, 24.0, |own| figure(own, f, T14, &much, 2.0, 2.0, WHITE), |m| m.lay(cv, [(x + w - wide - 2.0) * SCALE, (y - 12.0) * SCALE], seen, t.soft));
 }
+
+#[cfg(test)]
+mod tests;

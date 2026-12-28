@@ -97,8 +97,11 @@ struct Pictures {
     ring: Canvas,
     /// Where her ring is: its middle on whole pixels, how far it reaches, and how far it is from there to the next pixels (of 16).
     ring_at: Option<[i32; 5]>,
+    ring_seen: u32,
     /// The rows and the shape of the last frame.
     low: i32,
+    /// Down to which row all of what is pulled down was black, but for what stands in it.
+    high: i32,
     shape: Option<[i32; 19]>,
     /// What they were drawn for: a dark page under them, or a light one.
     night: bool,
@@ -214,10 +217,14 @@ struct Look {
 const CARD_SOFT: f32 = 18.0;
 const NEARLY: f32 = 2.0;
 
-/// What stands there, and which of those are on. (What one has not put there is no other picture.)
+/// What stands there, which of those are on, and whether they are being arranged. (What one has not put there is no other picture.)
 fn keys_of(e: &Edge) -> String {
     let on = panel::switched(e);
-    format!("{} {:?}", e.arrange.layout.write(), e.arrange.layout.all().iter().map(|(what, _)| on[*what]).collect::<Vec<_>>())
+    format!("{} {} {:?}", e.arrange.is(), e.arrange.layout.write(), e.arrange.layout.all().iter().map(|(what, _)| on[*what]).collect::<Vec<_>>())
+}
+/// How far down anything stands in it: while it is arranged, "Add a control" too.
+fn reaches(e: &Edge) -> f32 {
+    if e.arrange.is() { e.arrange.low } else { e.full() }
 }
 /// All that the picture of what is pulled down is made of, in words.
 fn made_of(e: &Edge) -> String {
@@ -229,7 +236,7 @@ fn made_of(e: &Edge) -> String {
 /// The same, but for what changes by itself or under a finger: of that `panel::moving` says where it is, and no more is drawn. What is switched, and what lies there.
 fn built_of(e: &Edge) -> [String; 2] {
     let tiles: Vec<_> = e.tiles.iter().map(|t| (&t.key, &t.stands, &t.at)).collect();
-    [format!("{} {}", e.arrange.is(), keys_of(e)), format!("{tiles:?}")]
+    [keys_of(e), format!("{tiles:?}")]
 }
 
 impl Pictures {
@@ -254,7 +261,9 @@ impl Pictures {
             rows: Rows::default(),
             ring: Canvas::new((panel::RING_ROOM * SCALE) as usize, (panel::RING_ROOM * SCALE) as usize),
             ring_at: None,
+            ring_seen: 0,
             low: 0,
+            high: 0,
             shape: None,
             night: false,
             keep: 256,
@@ -295,7 +304,7 @@ impl Pictures {
         if self.night != e.liquid.night {
             // (the same black on every page; on a dark one a line runs along its edge)
             self.night = e.liquid.night;
-            self.shape = None;
+            (self.shape, self.high) = (None, 0);
         }
         let mut changed = Rect::new(0, 0, 0, 0);
         let mut add = |r: Rect| changed = if changed.is_empty() { r } else if r.is_empty() { changed } else { changed.union(r) };
@@ -311,8 +320,11 @@ impl Pictures {
         if self.shape != Some(shape) || l.moving() {
             self.shape = Some(shape);
             self.rows.of(l, low as usize);
-            // what is straight and stays as wide does not change
-            add(Rect::new(0, 0, 720, low.max(self.low)));
+            // (what is straight and stays as wide does not change; nor does what is over all of the edge of what is pulled down, and as far from that as anything is that stands in it: where it stood in the picture before, and where it does now)
+            let high = if c.on() && !e.pours() && l.is_all() { self.rows.depths().iter().fold(f32::MAX, |high, d| high.min(d.0)) * SCALE } else { 0.0 };
+            let high = (high as i32 - draw::NEAR).max(0);
+            add(Rect::new(0, high.min(self.high), 720, low.max(self.low)));
+            self.high = high;
         }
         self.low = low;
 
@@ -429,9 +441,11 @@ impl Pictures {
         if e.liquid.cloth.soft() && e.panel.drawn && self.owes_calm() && e.stands() < 0.2 {
             self.calm(e, CALM_ROWS);
         }
-        self.blur = if self.owes_calm() { 0.0 } else { CALM[CALM.len() - 1] * (1.0 - e.stands()) };
+        let blur = if self.owes_calm() { 0.0 } else { CALM[CALM.len() - 1] * (1.0 - e.stands()) };
+        let sharper = std::mem::replace(&mut self.blur, blur) != blur;
         looks.push(Look { since: -1.0, much: (e.stands() * 256.0).round() as u32, soft: u32::from(pulled), rows: 1600, foot: draw::ALL_ROWS });
-        if self.looks.last() != looks.last() {
+        // (the last of its way into focus is less than one of 256 parts of its light, and is another picture still)
+        if self.looks.last() != looks.last() || sharper && pulled {
             add(Rect::new(0, 0, 720, low));
         }
         if self.looks != looks {
@@ -442,7 +456,9 @@ impl Pictures {
         // (it goes along with the edge between two pixels, too: on whole ones it took the last of its way in steps, "before settling, icons and text shift position by a few pixels", the owner, 27 December, late)
         let part = |v: f32| ((v * SCALE - (v * SCALE).round()) * 16.0).round() as i32;
         let at = ring.map(|(x, y, size, _)| [(x * SCALE).round() as i32, (y * SCALE).round() as i32, ((panel::REACH * size * SCALE).ceil() as i32 + 2).min(self.ring.w as i32 / 2), part(x), part(y)]);
-        if at != self.ring_at || (beaten || e.arrange.stirs()) && at.is_some() {
+        let there = ring.map_or(0.0, |r| r.3).to_bits();
+        if at != self.ring_at || (beaten || there != self.ring_seen) && at.is_some() {
+            self.ring_seen = there;
             let square = |[x, y, h, ..]: [i32; 5]| Rect::new(x - h, y - h, x + h, y + h).intersect(Rect::new(0, 0, 720, low.max(self.low)));
             self.ring_at.into_iter().chain(at).for_each(|a| add(square(a)));
             if let (Some((_, _, size, seen)), Some([_, _, h, right, down])) = (ring, at) {
@@ -469,7 +485,8 @@ impl Pictures {
             page.on().into_iter().for_each(&mut add);
         }
         // what can be put into the control center
-        if e.arrange.page || e.arrange.seen.value > 0.0 {
+        // (it is drawn once what stood in the black is gone, while that still goes down: until then every picture has enough to do)
+        if (e.arrange.page || e.arrange.seen.value > 0.0) && (self.shelf.is_some() || e.stands() <= 0.0) {
             // (asked for again after one was put in: that is not there any more)
             if e.arrange.page && self.shelf.as_ref().is_some_and(|s| !s.is_of(&e.arrange)) {
                 self.shelf = None;
@@ -578,7 +595,7 @@ impl Pictures {
     }
     /// The same from row `from` on, no more than `most` rows of it: down to which one it is there. (0: all of it is.)
     fn some_of_panel(&mut self, e: &Edge, f: &Typography, now: f64, from: i32, most: i32) -> i32 {
-        let rows = ((if e.arrange.is() { e.arrange.low } else { e.full() + 6.0 } * SCALE) as i32).min(1600);
+        let rows = ((reaches(e) + 6.0) * SCALE).min(1600.0) as i32;
         let (all, to) = (rows.max(self.panel_rows), from + most);
         panel::draw(&mut self.panel, f, &TONES, e, now, Rect::new(0, from, 720, to.min(all)));
         if to < all {
@@ -606,7 +623,7 @@ impl Pictures {
     }
     /// The next of them is made, or no more than so many rows of it. (All of one takes as long as a frame.)
     fn calm(&mut self, e: &Edge, most: usize) {
-        let rows = (((e.full() + 28.0) * SCALE) as usize).min(CALM_ROWS);
+        let rows = (((reaches(e) + 28.0) * SCALE) as usize).min(CALM_ROWS);
         let (from, to) = (self.calm_rows, (self.calm_rows + most).min(rows));
         draw::soften_some(&self.panel, &mut self.calm[self.calms], &mut self.half, rows, from..to, CALM[self.calms]);
         self.calm_of = made_of(e);
@@ -636,7 +653,7 @@ impl Pictures {
 
     /// The runtime laid nothing over the screen for a while (it was off, or locked): the next frame is a whole one.
     fn anew(&mut self) {
-        (self.shape, self.band) = (None, -1);
+        (self.shape, self.high, self.band) = (None, 0, -1);
         self.looks.clear();
     }
 
@@ -851,7 +868,7 @@ fn main() {
             e.see.shade = fp::look().settings.is("sees", "shade");
             e.at_thumb = fp::look().settings.is("violet", "thumb");
             e.from_below = fp::look().settings.is("violet", "below");
-            e.thumb.lights(fp::look().settings.is("button", "lit"));
+            e.thumb.lights(lit::of(fp::look().settings.get("button")), fp::look().settings.dark_appearance());
             for line in violet::top::all("top take").lines() {
                 e.news(line);
                 if let Some(on) = line.strip_prefix("screen ") {

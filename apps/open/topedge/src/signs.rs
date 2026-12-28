@@ -134,8 +134,6 @@ fn away(name: &str, p: P, h: f32, full: f32) -> f32 {
         "power" => (arc(p, (12.0, 12.8), 7.1, 180.0, 141.0) - h).min(seg(p, (12.0, 4.3), (12.0, 11.6)) - h),
         // (once round, and on: its head points down where it began)
         "again" => (arc(p, (12.0, 12.9), 7.1, -106.0, 146.0) - h).min(path(p, &[(12.4, 2.5), (15.6, 5.8), (12.4, 9.1)]) - h),
-        // (a part of a ring round the middle of its field, at its lower right: a handle)
-        "handle" => arc(p, (12.0, 12.0), 10.0, 135.0, full) - h,
         "minus" => seg(p, (6.4, 12.0), (17.6, 12.0)) - h,
         "lock" => ((boxed(p, (12.0, 15.2), (6.1, 4.9), 2.4).abs() - h).min(path(p, &[(8.4, 10.2), (8.4, 8.0)]) - h)).min(path(p, &[(15.6, 10.2), (15.6, 8.0)]) - h).min(arc(p, (12.0, 8.0), 3.6, 0.0, 90.0) - h),
         // (a page with two lines of writing; what is worked out: a box with a line for the figure and four keys; a needle in a round)

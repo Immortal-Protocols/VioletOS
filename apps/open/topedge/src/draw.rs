@@ -16,6 +16,7 @@ use violet::{
 pub const T17: Style = Style { mono: false, size: 17.0, line: 22.0, weight: 400, tracking_em: -0.012, uppercase: false };
 pub const T15: Style = Style { size: 15.0, line: 20.0, tracking_em: -0.008, ..T17 };
 pub const T14: Style = Style { size: 14.0, line: 20.0, tracking_em: -0.006, ..T17 };
+pub const T13: Style = Style { size: 13.0, line: 16.0, ..T14 };
 pub const THIN26: Style = Style { size: 26.0, line: 30.0, weight: 300, tracking_em: -0.02, ..T17 };
 pub const THIN34: Style = Style { size: 34.0, line: 38.0, weight: 300, tracking_em: -0.025, ..T17 };
 
@@ -55,7 +56,6 @@ pub enum Hit {
     Off(usize),
     /// While it is arranged (arrange.rs): what takes one of them out, what adds one; and on the page of all there are one of those, and the way back.
     Minus(usize),
-    Handle(usize),
     Add,
     Offer(usize),
     Back,
@@ -218,6 +218,12 @@ pub struct Layer<'a> {
     /// From this row of it on there is only so much of it (of 256) yet: the keys of a question.
     pub foot: (i32, u32),
 }
+impl Layer<'_> {
+    /// Every pixel of this row is as it was drawn.
+    fn shows_all(&self, y: i32) -> bool {
+        self.much == 256 && self.soft.is_none_or(|(_, k)| k == 0) && y >= 0 && y < self.rows.min(self.cv.h as i32) && y < self.foot.0 && self.rim.is_none_or(|rim| y < rim.all_free)
+    }
+}
 /// All of a picture is there.
 pub const ALL_ROWS: (i32, u32) = (i32::MAX, 256);
 /// So near the edge of black that moves (device pixels) nothing that stands in it is there yet, and all of it once it is this far in. What
@@ -226,6 +232,8 @@ const SHOWS: (i32, i32) = (3, 21);
 /// Along the edge of what is pulled down there is black, so thick and no thicker, and then what stands there as it is: a clean edge, no blur that runs along with it. (It got its light over ten points from the edge on, row by row as
 /// that went over it, and looked out of focus there while all the rest was clear: "the edge blur is not needed ... just make it at once", the owner, 28 December.)
 const CLEAN: (i32, i32) = (5, 8);
+/// Whatever stands in black is as it is from so far in on (device pixels): what is farther from an edge that goes is no other picture by that.
+pub const NEAR: i32 = 24;
 /// Her ring is as it is, white and sharp, right from the edge on that uncovers it: only its dots do not lie in that.
 const HER_SHOWS: (i32, i32) = (2, 7);
 fn shows(inside: i32) -> u32 {
@@ -245,6 +253,8 @@ pub struct Rim {
     free: Vec<i32>,
     /// From where to where down its sides something comes out of them (`lets`).
     open: Vec<(i32, i32)>,
+    /// Down to this row all of its columns are free.
+    all_free: i32,
 }
 impl Rim {
     /// `line`: how deep the black is at every column (points) and how much of a depth is a distance there. `sides`: how far a column is in from what goes down beside it, if anything does.
@@ -255,6 +265,7 @@ impl Rim {
         self.free.clear();
         self.open.clear();
         self.free.extend(self.columns.chunks(8).map(|eight| eight.iter().map(|&(edge, lean, beside)| if beside < CLEAN.1 { -1 } else { edge / 16 - 1 - CLEAN.1 * 4096 / lean.max(64) }).min().unwrap_or(-1)));
+        self.all_free = self.free.iter().copied().min().unwrap_or(-1);
     }
     /// In these rows its sides have something under them, or take it (taken.rs): there it is seen from the first pixels on.
     pub fn lets(&mut self, rows: impl Iterator<Item = (i32, i32)>) {
@@ -295,16 +306,43 @@ impl Rim {
 }
 /// `much` (of 256) of what lies `k` of the way from the one picture to the other, onto what is there.
 fn between_two(dst: &mut [Color], [near, far]: [&[Color]; 2], k: u32, much: u32) {
+    assert!(near.len() == dst.len() && far.len() == dst.len());
     if k == 0 && much >= 256 {
         return dst.copy_from_slice(near);
     }
     let far_w = k * much >> 8;
     let (near_w, own) = (much - far_w, 256 - much);
+    #[cfg(target_arch = "aarch64")]
+    let done = mixed(dst, [near, far], [near_w, far_w, own]);
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    mix_each(&mut dst[done..], [&near[done..], &far[done..]], [near_w, far_w, own]);
+}
+/// Of each of the two, and of what is there, so many of 256, which are 256 together.
+fn mix_each(dst: &mut [Color], [near, far]: [&[Color]; 2], [near_w, far_w, own]: [u32; 3]) {
     for ((d, &a), &b) in dst.iter_mut().zip(near).zip(far) {
         let rb = (a & 0x00ff_00ff) * near_w + (b & 0x00ff_00ff) * far_w + (*d & 0x00ff_00ff) * own;
         let g = (a & 0x0000_ff00) * near_w + (b & 0x0000_ff00) * far_w + (*d & 0x0000_ff00) * own;
         *d = BLACK | rb >> 8 & 0x00ff_00ff | g >> 8 & 0x0000_ff00;
     }
+}
+/// The same, four pixels at a time: how many of them are done. (All that is pulled down goes out of focus so, sixty times a second.)
+#[cfg(target_arch = "aarch64")]
+fn mixed(dst: &mut [Color], [near, far]: [&[Color]; 2], w: [u32; 3]) -> usize {
+    use std::arch::aarch64::*;
+    let fours = dst.len().min(near.len()).min(far.len()) / 4;
+    let (to, near, far) = (dst.as_mut_ptr().cast::<u8>(), near.as_ptr().cast::<u8>(), far.as_ptr().cast::<u8>());
+    // SAFETY: each of the three has sixteen bytes for every four pixels counted above.
+    unsafe {
+        let (w, all) = (w.map(|w| vdupq_n_u16(w as u16)), vreinterpretq_u8_u32(vdupq_n_u32(BLACK)));
+        for at in (0..fours).map(|i| i * 16) {
+            let (d, a, b) = (vld1q_u8(to.add(at)), vld1q_u8(near.add(at)), vld1q_u8(far.add(at)));
+            let low = vmlaq_u16(vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(a)), w[0]), vmovl_u8(vget_low_u8(b)), w[1]), vmovl_u8(vget_low_u8(d)), w[2]);
+            let high = vmlaq_u16(vmlaq_u16(vmulq_u16(vmovl_high_u8(a), w[0]), vmovl_high_u8(b), w[1]), vmovl_high_u8(d), w[2]);
+            vst1q_u8(to.add(at), vorrq_u8(vshrn_high_n_u16::<8>(vshrn_n_u16::<8>(low), high), all));
+        }
+    }
+    fours * 4
 }
 /// `a` as far on its way to `b` as `k` of 256.
 #[inline(always)]
@@ -397,7 +435,8 @@ pub fn compose(rows: &Rows, layers: &[Layer], low: Option<i32>, out: &mut [Color
     for y in r.y0..r.y1 {
         let at = y as usize * 720;
         let row = &mut out[at..at + 720];
-        row[r.x0 as usize..r.x1 as usize].fill(0);
+        // (nothing where there is no black: beside it and between two pieces of it, and no pixel is written twice for that)
+        let mut to = r.x0;
         let all = rows.line(y as usize);
         let mut piece = (0, 0);
         for (i, run) in all.iter().enumerate() {
@@ -410,9 +449,16 @@ pub fn compose(rows: &Rows, layers: &[Layer], low: Option<i32>, out: &mut [Color
             if a >= b {
                 continue;
             }
+            row[to.min(a) as usize..a as usize].fill(0);
+            to = b;
             let (a, b) = (a as usize, b as usize);
-            row[a..b].fill(BLACK);
-            for l in layers {
+            // (all of the uppermost picture is there: it is copied, and nothing under it is seen)
+            if let Some(l) = layers.last().filter(|l| low.is_none() && l.shows_all(y)) {
+                row[a..b].copy_from_slice(&l.cv.px[at + a..at + b]);
+            } else {
+                row[a..b].fill(BLACK);
+            }
+            for l in layers.iter().filter(|_| !(low.is_none() && layers.last().is_some_and(|l| l.shows_all(y)))) {
                 if y < 0 || y >= l.rows.min(l.cv.h as i32) {
                     continue;
                 }
@@ -437,6 +483,7 @@ pub fn compose(rows: &Rows, layers: &[Layer], low: Option<i32>, out: &mut [Color
                 }
             }
         }
+        row[to as usize..r.x1 as usize].fill(0);
     }
 }
 
@@ -578,3 +625,6 @@ impl Means {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

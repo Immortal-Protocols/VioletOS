@@ -32,6 +32,7 @@ use violet::{
     faceplate::{
         made::Growing,
         ring::Mode,
+        grip,
         slider::{Slider, CARD, LINE, STEPS, THICK},
         spring::{smoothstep, spring, Motion, Tracker},
         taken::{self, Taken},
@@ -946,7 +947,7 @@ impl Edge {
             // (what was changed by then is kept)
             let plan = self.plan();
             self.arrange.drops(&plan, [0.0; 2]);
-            self.arrange.drops_handle(&plan, 0.0, false);
+            self.arrange.drops_handle(&plan, 0.0, false, true);
             self.keeps_arranged();
             self.arrange.rests(&plan);
         }
@@ -1507,7 +1508,7 @@ impl Edge {
             self.arrange.finger = None;
             let plan = self.plan();
             self.arrange.drops(&plan, [0.0; 2]);
-            self.arrange.drops_handle(&plan, 0.0, false);
+            self.arrange.drops_handle(&plan, 0.0, false, true);
             self.keeps_arranged();
         }
         if let Some(p) = &mut self.power {
@@ -1890,8 +1891,7 @@ impl Edge {
                     On::Minus(what) => self.touch.down(Hit::Minus(what)),
                     On::Add => self.touch.down(Hit::Add),
                     On::Handle(what) => {
-                        self.arrange.takes_handle(&plan, what, x);
-                        self.touch.down(Hit::Handle(what));
+                        self.arrange.takes_handle(&plan, what, still);
                         self.touch_signal("press");
                     }
                     On::Control(what) => {
@@ -1909,9 +1909,11 @@ impl Edge {
                 if let On::Control(_) = on {
                     self.arrange.carries(&plan, x, y, now);
                 } else if let On::Handle(_) = on {
-                    if self.arrange.pulls_handle(&plan, x, still) {
+                    if let Some(did) = self.arrange.pulls_handle(&plan, [x - x0, y - y0], still) {
                         self.touch_signal("tick");
-                        self.goes_as_deep();
+                        if did != grip::Did::Loose {
+                            self.goes_as_deep();
+                        }
                     }
                 } else if (x - x0).hypot(y - y0) > LEAVES {
                     self.touch.leave();
@@ -1936,7 +1938,7 @@ impl Edge {
                     // (touched it is the other size, too)
                     (On::Handle(_), _) => {
                         let taps = !lost && (x - x0).hypot(y - y0) < 6.0;
-                        if self.arrange.drops_handle(&plan, if lost { 0.0 } else { self.track.velocity().0 }, taps) {
+                        if self.arrange.drops_handle(&plan, if lost { 0.0 } else { self.track.velocity().0 }, taps, still) {
                             self.touch_signal("tick");
                         }
                         self.goes_as_deep();

@@ -111,7 +111,7 @@ impl Whole {
             self.screen[y * W..(y + 1) * W].iter().zip(&row).any(|(a, b)| (a | 0xff00_0000) != *b)
         }).collect()
     }
-    /// A part of it, `DIR/NAME.ppm`.
+    /// A part of it, `DIR/NAME.ppm`. (DIR `|COMMAND`: all of them one after the other to that, for a film that leaves nothing on the disk.)
     pub fn part(&self, dir: &str, name: &str, r: Rect) {
         let mut out = format!("P6 {} {} 255\n", r.width(), r.height()).into_bytes();
         for (y, x) in (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (y, x))) {
@@ -120,10 +120,23 @@ impl Whole {
             let there = self.finger.map_or(0.0, |(fx, fy)| 0.42 * (39.5 - (x as f32 + 0.5 - 2.0 * fx).hypot(y as f32 + 0.5 - 2.0 * fy)).clamp(0.0, 1.0));
             out.extend([16, 8, 0].map(|k| { let v = (c >> k & 255) as f32; (v + (142.0 - v) * there).round() as u8 }));
         }
-        std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+        let Some(command) = dir.strip_prefix('|') else { return std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap() };
+        thread_local!(static TO: std::cell::RefCell<Option<Pipe>> = const { std::cell::RefCell::new(None) });
+        TO.with_borrow_mut(|to| {
+            let to = to.get_or_insert_with(|| Pipe(std::process::Command::new("sh").args(["-c", command]).stdin(std::process::Stdio::piped()).spawn().unwrap()));
+            std::io::Write::write_all(to.0.stdin.as_mut().unwrap(), &out).unwrap();
+        });
     }
 }
 
+/// Whoever packs a film: waited for once the last picture is given.
+struct Pipe(std::process::Child);
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
 fn alone(page: &[Color]) -> Vec<Color> {
     let mut alone = page.to_vec();
     alone[..76 * W].fill(page[80 * W + 2]);
