@@ -499,7 +499,7 @@ The loader leaves the GPU at 320 MHz. A Vulkan development image built with `VIO
 
 ## Bluetooth
 
-On December 28, 2026, in a RAM trial on one XT2413-2, the controller (SoC `40020150`, ROM `0201`) took its firmware, reported the phone's own address and found nearby devices with Wi-Fi joined. It powered off after its idle time and started again. Pairing, headphone playback and long use have not been tried.
+On December 28, 2026, in a RAM trial on one XT2413-2, the controller (SoC `40020150`, ROM `0201`) took its firmware, reported the phone's own address and found nearby devices with Wi-Fi joined. It powered off after its idle time and started again. Beats Studio Pro paired, reconnected with the saved key after a restart, and took about 240 packets a second from Music with no framing errors for 30 seconds. Long use, and playback during heavy Wi-Fi traffic, have not been tried.
 
 The controller is a Qualcomm WCN39xx, the Bluetooth half of the Wi-Fi chip, on TOP QUP serial engine 3 (`0x04a8c000`, GPIO 8-11: CTS, RTS, TX, RX). Radio drives it, because Radio votes the supplies it shares with Wi-Fi. Wi-Fi need not be joined.
 
