@@ -23,6 +23,7 @@ pub mod parts;
 pub mod pics;
 pub mod product;
 pub mod ready;
+pub mod selector;
 pub mod sift;
 pub mod stars;
 pub mod strip;

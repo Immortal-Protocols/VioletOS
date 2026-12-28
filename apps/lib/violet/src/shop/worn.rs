@@ -13,7 +13,7 @@ use crate::faceplate::look::{self, look};
 use crate::top::Say;
 
 /// Each part by its setting, and the form of it that is the phone's own.
-pub const PARTS: [(&str, &str); 18] = [("iconTheme", "rough"), ("control", "hill"), ("violet", "side"), ("side", "called"), ("textmenu", "black"), ("volume", "side"), ("keyboard", "own"), ("pages", "white"), ("sliders", "weight"), ("battery", "figure"), ("sees", "focus"), ("herword", "word"), ("work", "ring"), ("lens", "glass"), ("talk", "left"), ("osfront", "all"), ("button", "plain"), ("words", "plain")];
+pub const PARTS: [(&str, &str); 19] = [("iconTheme", "rough"), ("control", "hill"), ("violet", "side"), ("side", "called"), ("textmenu", "black"), ("volume", "side"), ("keyboard", "own"), ("pages", "white"), ("sliders", "weight"), ("battery", "figure"), ("sees", "focus"), ("herword", "word"), ("work", "ring"), ("lens", "glass"), ("talk", "left"), ("osfront", "all"), ("button", "plain"), ("words", "plain"), ("storebar", "grey")];
 
 /// What stands in the control center (`fp.controls`) is worn as those are, and Time Machine puts it back as it does those; but it is no one of several forms: whoever has the phone makes it. So it is none of the parts, and has no page in the store.
 pub const CONTROLS: &str = "controls";

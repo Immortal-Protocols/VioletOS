@@ -16,7 +16,7 @@ DIR/NAME.ppm (or .png), 720 by 1600, one for each:
     hill, slim, wave  the control center open over Home, from side to side, slim (`fp.control` = slim) and with a wide wave below (= wave). The top edge draws these and
     side, thumb     Violet as she comes with the side key out of the side, and open at one's thumb (`fp.violet` = thumb), over rough.ppm:
     below           pulled up from the glass's lower edge (`fp.violet` = below)
-    plainbutton, litbutton  Home with her at its foot, in plain black and in black that she lights (`fp.button` = lit), with these
+    plainbutton, litbutton, glowbutton, brimbutton, acrossbutton, turnbutton, daybutton  Home with her at its foot, in plain black and in black that she lights in each way (`fp.button`), with these
     called, stays   what is at the side while she listens, called from somewhere else: nothing, or her drop at the power key (`fp.side` = stays):
                                          cd apps && TOPEDGE_STORE=DIR cargo test --release -p topedge what_the_os_store_shows
     volside, volcard  the volume as its keys are pressed: beside them, and in a card at the camera (`fp.volume` = card), with the above
@@ -25,10 +25,12 @@ DIR/NAME.ppm (or .png), 720 by 1600, one for each:
     black, smoke    the menu over a word that is taken, black and like smoke (`fp.textmenu` = smoke). Notes draws these and
     glass, letter   what stands over a finger that pulls an end of what is taken: a glass, or the letter (`fp.lens` = letter), with these
     plainwords, liquidwords  the word a space will write over the keys, in all of the ink and in the keyboard's own liquid (`fp.words` = liquid), and
-    ownkeys, roundkeys  the keyboard under a note, the phone's own and the rounder one (`fp.keyboard` = round):
+    ownkeys, roundkeys, closekeys, openkeys, blackkeys  the keyboard under a note, the phone's own and the others (`fp.keyboard` = round, close, open, black):
                                          cd apps && NOTES_STORE=DIR cargo test --release -p faceplate-notes what_the_os_store_shows
     left, middle    talking to Violet, her lines from the left or in the middle (`fp.talk` = middle). Violet draws these:
                                          cd apps && AGENT_STORE=DIR cargo test --release -p agent the_words_of_a_talk_can_stand
+    bargrey, barink, barbare  the App Store's first page, with its bar grey, black, and none (`fp.storebar` = ink, bare):
+                                         cd apps && STORE_BARS=DIR cargo test --release -p store what_the_os_store_shows
     storeall, storewall, storeparts  the OS Store's own first page, as it comes, three across and by part (`fp.osfront` = wall, parts), with the pictures that are here. Once the others are
                                      made anew, these are too: cd apps && OSSTORE_FRONTS=DIR cargo test --release -p osstore what_the_os_store_shows_of_itself
 
@@ -62,24 +64,26 @@ LINE = REPO / "tools/osstore_line.png"
 #: The file an application writes, the picture it becomes, and whether the phone's own line stands on it.
 WHAT = {
     "rough": ("home", True), "loop": ("loop", True), "crayon": ("crayon", True), "pebble": ("pebble", True), "thread": ("thread", True),
-    "hill": ("hill", False), "slim": ("slim", False), "wave": ("wave", False), "side": ("side", False), "thumb": ("thumb", True), "below": ("below", True), "plainbutton": ("plainbutton", True), "litbutton": ("litbutton", True), "called": ("called", False), "stays": ("stays", False),
+    "hill": ("hill", False), "slim": ("slim", False), "wave": ("wave", False), "side": ("side", False), "thumb": ("thumb", True), "below": ("below", True), "plainbutton": ("plainbutton", True), "litbutton": ("litbutton", True), "glowbutton": ("glowbutton", True), "brimbutton": ("brimbutton", True), "acrossbutton": ("acrossbutton", True), "turnbutton": ("turnbutton", True), "daybutton": ("daybutton", True), "called": ("called", False), "stays": ("stays", False),
     "black": ("black", True), "smoke": ("smoke", True), "volside": ("volside", True), "volcard": ("volcard", False),
     "ivory": ("ivory", True), "weight": ("weight", False), "firm": ("firm", False),
     "focus": ("focus", False), "shade": ("shade", False), "ringfirst": ("ringfirst", False),
-    "ownkeys": ("ownkeys", True), "roundkeys": ("roundkeys", True), "plainwords": ("plainwords", True), "liquidwords": ("liquidwords", True), "ring": ("ring", True), "dots": ("dots", True), "flower": ("flower", True), "blossom": ("blossom", True),
+    "ownkeys": ("ownkeys", True), "roundkeys": ("roundkeys", True), "closekeys": ("closekeys", True), "openkeys": ("openkeys", True), "blackkeys": ("blackkeys", True), "plainwords": ("plainwords", True), "liquidwords": ("liquidwords", True), "ring": ("ring", True), "dots": ("dots", True), "flower": ("flower", True), "blossom": ("blossom", True),
     "glass": ("glass", True), "letter": ("letter", True), "left": ("left", False), "middle": ("middle", False),
+    "bargrey": ("bargrey", True), "barink": ("barink", True), "barbare": ("barbare", True),
     "storeall": ("storeall", True), "storewall": ("storewall", True), "storeparts": ("storeparts", True),
 }
 #: Who draws them (`--all`): the package, its test, the variable that says where to, and what it writes. A row waits for the one before it: the top edge draws over Home, and the OS Store shows the pictures it is built with.
 RUNS = (
     (("home", "home_with_each_icon_set", "HOME_ICONS", "rough loop crayon pebble thread ivory ring dots flower blossom"),
-     ("faceplate-notes", "what_the_os_store_shows", "NOTES_STORE", "black smoke glass letter plainwords liquidwords ownkeys roundkeys"),
-     ("agent", "the_words_of_a_talk_can_stand", "AGENT_STORE", "left middle")),
-    (("topedge", "what_the_os_store_shows", "TOPEDGE_STORE", "hill slim wave side thumb below plainbutton litbutton called stays volside volcard weight firm focus shade ringfirst"),),
+     ("faceplate-notes", "what_the_os_store_shows", "NOTES_STORE", "black smoke glass letter plainwords liquidwords ownkeys roundkeys closekeys openkeys blackkeys"),
+     ("agent", "the_words_of_a_talk_can_stand", "AGENT_STORE", "left middle"),
+     ("store", "what_the_os_store_shows", "STORE_BARS", "bargrey barink barbare")),
+    (("topedge", "what_the_os_store_shows", "TOPEDGE_STORE", "hill slim wave side thumb below plainbutton litbutton glowbutton brimbutton acrossbutton turnbutton daybutton called stays volside volcard weight firm focus shade ringfirst"),),
     (("osstore", "what_the_os_store_shows_of_itself", "OSSTORE_FRONTS", "storeall storewall storeparts"),),
 )
 #: Pictures full of small pictures: as they are they take as much room as three others, with fewer tones half of that (`few`).
-SMALL = ("storeall", "storewall", "storeparts")
+SMALL = ("storeall", "storewall", "storeparts", "bargrey", "barink", "barbare")
 
 
 def phones_line() -> None:

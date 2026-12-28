@@ -1,5 +1,6 @@
-//! The likely word in the keyboard's own liquid (`fp.words` = liquid, "Liquid words" in the OS Store; canvas 962). The tray's upper edge sinks round the word a space would write: what is over the keyboard comes down to it, in the tone of the keys
-//! and in no other. From word to word it runs along the edge as one wave, lower and wider while it goes; taken, it runs out upwards, and the word goes up with it (said.rs `takes`). At the first and the last word there is no room for a shoulder
+//! The likely word in the keyboard's own liquid (`fp.words` = liquid, "Liquid words" in the OS Store; canvas 962). The tray's upper edge sinks round the word a space would write: what is over the keyboard comes down to it, in the
+//! colour of that page: white on white, black on black, and on any other page that one (`page_over`; 1030. The owner, that evening: "on black it also has to be black, basically whatever colour the background is you are on, this key becomes that").
+//! One sees where it ends by the tray round it, which is another tone, and by nothing else: no line and no shadow (`APART`). From word to word it runs along the edge as one wave, lower and wider while it goes; taken, it runs out upwards, and the word goes up with it (said.rs `takes`). At the first and the last word there is no room for a shoulder
 //! beside the tray's own corner: there it runs out to the glass, and the tray gets its corner round the key below, one curve round the other. (The owner, 28 December: "use our liquid design but in the color of the keyboard tones, and then the
 //! most likely auto correction becomes this … looking like it comes from an edge".)
 //!
@@ -7,7 +8,7 @@
 use super::{board, TRAY_CORNER, TRAY_ROUND};
 use crate::faceplate::{spring::{spring, Motion}, tokens::{device, Spring}, SCALE};
 use crate::{Canvas, Color, Rect};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::time::{Duration, Instant};
 
 /// It comes out of the edge in this, goes back in this, and with a word that was taken in this; and so it goes to another word.
@@ -29,6 +30,18 @@ const BESIDE: f32 = 13.0;
 const FAST: f32 = 560.0;
 /// The room it takes from the lines between the words.
 const CLEARS: f32 = 42.0;
+
+/// The page is looked at in this band over the tray (device pixels from its edge up), at every so many of them across and down. Its tone is the one that is there most, if that is so much of it: lines of text that run by there do not change it. Else it
+/// is what all of the band is together: a picture.
+const BAND: (i32, i32) = (20, 2);
+const LOOKS: (usize, usize) = (12, 6);
+const MOST: f32 = 0.4;
+/// As that is another it goes there in this (0.2 s until one sees no difference any more).
+const TURNS: Spring = spring(0.24, 1.0);
+/// So far from the tray's own tone it is at the least (of 255), or nobody would see it on a page that is as grey as that: lighter by day, darker in the dark.
+const APART: f32 = 18.0;
+/// The word on it is to be read: so much stronger or weaker than its ground.
+const READS: f32 = 4.5;
 
 /// The word it lies round.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +73,59 @@ pub(super) struct Liquid {
     moves: Option<Instant>,
     /// How much of each pixel the tray covers in the square of its upper left corner.
     corner: OnceCell<Vec<u8>>,
+    /// The page's colour, as it is by now (None: nobody has looked yet); how far the word on it is in the other ink than the tray's; and the time of the last picture.
+    tone: Cell<Option<[Motion; 3]>>,
+    turned_ink: Cell<Motion>,
+    clock: Instant,
+    /// How much of each pixel it covers in this picture: its place (device pixels), and that.
+    covers: RefCell<(Rect, Vec<u8>)>,
+}
+
+fn channels(c: Color) -> [f32; 3] {
+    [16, 8, 0].map(|n| (c >> n & 255) as f32)
+}
+fn colour(c: [f32; 3]) -> Color {
+    c.into_iter().fold(0xFF, |all, v| all << 8 | (v.clamp(0.0, 255.0) + 0.5) as Color)
+}
+/// How light a colour is to the eye, 0 to 1; and how much one stands out from another, 1 to 21.
+fn light(c: [f32; 3]) -> f32 {
+    let of = |v: f32| { let v = v / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+    0.2126 * of(c[0]) + 0.7152 * of(c[1]) + 0.0722 * of(c[2])
+}
+pub(super) fn contrast(a: Color, b: Color) -> f32 {
+    let (a, b) = (light(channels(a)), light(channels(b)));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+/// The colour of the page right over the tray, whose upper edge is at `top` (device pixels). None: there is none in this picture (a keyboard that is drawn for itself).
+fn page_over(c: &Canvas, top: i32) -> Option<[f32; 3]> {
+    let mut seen: Vec<[f32; 3]> = Vec::with_capacity(192);
+    let looks = |seen: &mut Vec<[f32; 3]>, xs: std::ops::Range<usize>, dx: usize, ys: std::ops::Range<i32>, dy: usize| for y in ys.step_by(dy).filter(|y| (0..c.h as i32).contains(y)) {
+        let row = &c.px[y as usize * c.w..][..c.w];
+        seen.extend(xs.clone().step_by(dx).filter(|x| *x < c.w && row[*x] >> 24 == 255).map(|x| channels(row[x])));
+    };
+    looks(&mut seen, LOOKS.0 / 2..c.w, LOOKS.0, top - BAND.0..top - BAND.1, LOOKS.1);
+    if seen.is_empty() {
+        // (it is drawn by itself, to be laid on the page as it comes up: then something of that is only beside the tray's round corners)
+        looks(&mut seen, 0..5, 1, top..top + 5, 1);
+        looks(&mut seen, c.w.saturating_sub(5)..c.w, 1, top..top + 5, 1);
+    }
+    let all = |of: &mut dyn Iterator<Item = &[f32; 3]>| {
+        let (n, sum) = of.fold((0.0f32, [0.0; 3]), |(n, s), c| (n + 1.0, [s[0] + c[0], s[1] + c[1], s[2] + c[2]]));
+        (n, sum.map(|v| v / n.max(1.0)))
+    };
+    // (which sixteenth of each channel)
+    let bin = |c: &[f32; 3]| c.iter().fold(0usize, |b, v| b << 4 | (*v as usize >> 4));
+    let mut bins = [0u16; 4096];
+    seen.iter().for_each(|c| bins[bin(c)] += 1);
+    let most = (0..4096).max_by_key(|b| bins[*b]).filter(|b| bins[*b] > 0)?;
+    let (_, middle) = all(&mut seen.iter().filter(|c| bin(c) == most));
+    let (n, tone) = all(&mut seen.iter().filter(|c| c.iter().zip(middle).all(|(a, b)| (a - b).abs() < 14.0)));
+    Some(if n >= MOST * seen.len() as f32 { tone } else { all(&mut seen.iter()).1 })
+}
+/// The same as it is laid into a tray of this tone: never as good as that itself.
+fn apart(page: [f32; 3], tray: [f32; 3]) -> [f32; 3] {
+    let far = page.iter().zip(tray).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    if far >= APART { page } else { tray.map(|v| if tray[1] > 127.0 { v + APART } else { v - APART }) }
 }
 
 fn mix(a: f32, b: f32, k: f32) -> f32 {
@@ -86,7 +152,8 @@ fn down(side: &Side, x: f32, from: &mut usize) -> Option<f32> {
 
 impl Liquid {
     pub fn new(now: Instant) -> Liquid {
-        Liquid { wants: None, turned: now, same: now, again: false, waits: WAITS.0, at: None, on: Motion::at(0.0), left: Motion::at(0.0), right: Motion::at(0.0), taken: false, moves: None, corner: OnceCell::new() }
+        Liquid { wants: None, turned: now, same: now, again: false, waits: WAITS.0, at: None, on: Motion::at(0.0), left: Motion::at(0.0), right: Motion::at(0.0), taken: false, moves: None, corner: OnceCell::new(),
+            tone: Cell::new(None), turned_ink: Cell::new(Motion::at(0.0)), clock: now, covers: RefCell::default() }
     }
 
     /// That is the word a space would write now, or the one a finger is on; None: there is none. `pace`: a letter comes every so many seconds. `still`: it is there at once.
@@ -149,7 +216,11 @@ impl Liquid {
         }
     }
     pub fn moving(&self) -> bool {
-        self.moves.is_some()
+        self.moves.is_some() || self.turns()
+    }
+    /// It is on its way from one colour to another.
+    fn turns(&self) -> bool {
+        self.tone.get().is_some_and(|t| t.iter().any(|m| m.moving())) || self.turned_ink.get().moving()
     }
     /// True: it is another picture now.
     pub fn tick(&mut self, now: Instant) -> bool {
@@ -157,7 +228,15 @@ impl Liquid {
         if sets_off {
             if self.wants.is_some() { self.lies(now) } else { self.leaves(now, false) }
         }
-        let Some(last) = self.moves else { return false };
+        let turns = self.turns();
+        if let Some(tone) = self.tone.get().filter(|_| turns) {
+            let dt = now.saturating_duration_since(self.clock).as_secs_f32().min(0.05);
+            let on = |mut m: Motion, fine| { m.step(dt, &TURNS, fine); m };
+            self.tone.set(Some(tone.map(|m| on(m, 0.5))));
+            self.turned_ink.set(on(self.turned_ink.get(), 0.004));
+        }
+        self.clock = now;
+        let Some(last) = self.moves else { return turns };
         let dt = now.saturating_duration_since(last).as_secs_f32().min(0.05);
         self.on.step(dt, if self.on.target > 0.5 { &COMES } else if self.taken { &TAKEN } else { &LEAVES }, 0.001);
         self.left.step(dt, &GOES, 0.02);
@@ -175,9 +254,59 @@ impl Liquid {
         1.0 - soft((CLEARS - (self.left.value - x).max(x - self.right.value)) / 10.0) * soft(self.on.value * 1.6)
     }
 
-    /// It, in the tray whose upper edge is at `top` (device pixels), in the tone of the keys. `ends`: where the letters of its word are by now; `gone` of it is not to be seen.
-    pub fn draw(&self, c: &mut Canvas, top: i32, tray: Color, key: Color, ends: Option<[f32; 2]>, gone: f32) {
+    /// The page as this picture has it is what it goes to: at once as long as nobody sees it, else softly. (`key`: where there is no page in the picture, and none was seen before.)
+    fn looks(&self, c: &Canvas, top: i32, tray: Color, key: Color, ink: Color, seen: bool) -> Color {
+        let tray = channels(c.toned(tray));
+        let to = page_over(c, top).map(|p| apart(p, tray)).or(self.tone.get().map(|t| t.map(|m| m.target))).unwrap_or(channels(c.toned(key)));
+        let was = self.tone.get().filter(|_| seen);
+        let mut tone = was.unwrap_or(to.map(Motion::at));
+        // (less than a hair is no other colour)
+        if tone.iter().zip(to).any(|(m, v)| (m.target - v).abs() > 2.5) {
+            tone.iter_mut().zip(to).for_each(|(m, v)| m.aim(v));
+        }
+        self.tone.set(Some(tone));
+        let other = f32::from(u8::from(contrast(c.toned(ink), colour(tone.map(|m| m.target))) < READS));
+        let mut turned = self.turned_ink.get();
+        if turned.target != other {
+            if was.is_some() { turned.aim(other) } else { turned.set(other) }
+            self.turned_ink.set(turned);
+        }
+        colour(tone.map(|m| m.value))
+    }
+    /// What its word is written in where it lies on it, if that is not the tray's own `ink`: black or white, whichever is read better there.
+    pub fn ink(&self, ink: Color) -> Option<Color> {
+        let k = self.turned_ink.get().value.clamp(0.0, 1.0);
+        let ground = colour(self.tone.get()?.map(|m| m.target));
+        let own = if contrast(ground, 0xFF00_0000) > contrast(ground, 0xFFFF_FFFF) { 0xFF00_0000 } else { 0xFFFF_FFFF };
+        (k > 0.0 && self.on.value > 0.004).then(|| crate::mix(ink, own, k) | 0xFF00_0000)
+    }
+    /// So many rows of the tray it reaches down (device pixels).
+    pub fn rows(&self) -> usize {
+        self.covers.borrow().0.height() as usize
+    }
+    /// Where it is in this picture, and what is there now: for `writes`.
+    pub fn under(&self, c: &Canvas) -> (Rect, Vec<Color>) {
+        let room = self.covers.borrow().0.intersect(c.clip());
+        (room, (room.y0..room.y1).flat_map(|y| c.px[y as usize * c.w + room.x0 as usize..y as usize * c.w + room.x1 as usize].iter().copied()).collect())
+    }
+    /// The words once more where it lies, in the ink they have on it, over what was `under` them. `words`: how much of each pixel they cover, white on black, its first row the tray's. (A letter that is half on it has both inks.)
+    pub fn writes(&self, c: &mut Canvas, words: &Canvas, inks: [Color; 2], (room, under): (Rect, Vec<Color>)) {
+        let covers = self.covers.borrow();
+        for (n, was) in under.into_iter().enumerate() {
+            let (x, y) = (room.x0 + n as i32 % room.width().max(1), room.y0 + n as i32 / room.width().max(1));
+            let on = covers.1[((y - covers.0.y0) * covers.0.width() + x - covers.0.x0) as usize];
+            let there = words.px[(y - covers.0.y0) as usize * words.w + x as usize] & 255;
+            if on > 0 && there > 0 {
+                c.px[y as usize * c.w + x as usize] = crate::mix(was, crate::mix(inks[0], inks[1], f32::from(on) / 255.0), there as f32 / 255.0) | 0xFF00_0000;
+            }
+        }
+    }
+
+    /// It, in the tray whose upper edge is at `top` (device pixels), in the colour of the page over that. `ends`: where the letters of its word are by now; `gone` of it is not to be seen.
+    pub fn draw(&self, c: &mut Canvas, top: i32, (tray, key, ink): (Color, Color, Color), ends: Option<[f32; 2]>, gone: f32) {
         let on = self.on.value * (1.0 - gone);
+        self.covers.borrow_mut().0 = Rect::default();
+        let tone = self.looks(c, top, tray, key, ink, on >= 0.004);
         if on < 0.004 {
             return;
         }
@@ -253,7 +382,9 @@ impl Liquid {
         let wide = (glass * SCALE) as usize;
         let (from, to) = (x0 as usize, x1 as usize);
         // (where the tray has its round corners it covers a part of a pixel only: as much of that part becomes the other tone, and what is the page's stays the page's)
-        let (tray, key) = (c.toned(tray), c.toned(key));
+        let tray = c.toned(tray);
+        // (it is no grey of ours that has another one in the dark: it is as it stands)
+        let key = tone;
         let more = [16, 8, 0].map(|n| (key >> n & 255) as i32 - (tray >> n & 255) as i32);
         for y in 0..h {
             let row = &covers[y * w..][..w];
@@ -273,5 +404,9 @@ impl Liquid {
                 }
             }
         }
+        *self.covers.borrow_mut() = (Rect::new(x0, top, x1, top + h as i32), covers);
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -42,10 +42,18 @@ impl Bend {
     fn new(r: f32, n: f32) -> Bend {
         let side = r.ceil().max(0.0) as usize;
         let mut cover = vec![0u8; side * side];
+        // (the bend's centre lies r from both edges)
+        let from = side as f32 - r;
+        // how far the curve reaches in the row `y` under that centre
+        let reach = |y: f32| if y >= r { 0.0 } else { r * (1.0 - (y.max(0.0) / r).powf(n)).max(0.0).powf(1.0 / n) };
         for j in 0..side {
-            for i in 0..side {
-                // (the bend's centre lies r from both edges)
-                let (x, y) = (i as f32 + 0.5 - (side as f32 - r), j as f32 + 0.5 - (side as f32 - r));
+            // (what is a pixel and a half within it is whole, and as far outside empty: only what lies between is asked for, six pixels of a row and not ninety: a card that grows has another bend in every picture)
+            let y = j as f32 + 0.5 - from;
+            let (whole, empty) = (reach(y + 1.5) - 1.5 + from, reach(y - 1.5) + 1.5 + from);
+            let whole = if y + 1.5 >= r { 0 } else { whole.max(0.0) as usize }.min(side);
+            cover[j * side..j * side + whole].fill(255);
+            for i in whole..side.min(empty.max(0.0) as usize + 1) {
+                let x = i as f32 + 0.5 - from;
                 let d = if x <= 0.0 && y <= 0.0 { -1.0 } else { outside(x.max(0.0), y.max(0.0), r, n) };
                 cover[j * side + i] = ((0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             }
@@ -163,6 +171,8 @@ impl Canvas {
     }
 }
 
+#[cfg(test)]
+mod asked;
 #[cfg(test)]
 mod tests {
     use super::*;

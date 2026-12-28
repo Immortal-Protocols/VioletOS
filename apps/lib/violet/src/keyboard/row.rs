@@ -128,21 +128,18 @@ pub(super) fn ends(c: char) -> bool {
 
 impl Row {
     /// None: this phone has no words.
-    pub(super) fn new(grid: Grid, how: For) -> Option<Row> {
+    /// `only`: German alone, or English; None: both at once.
+    pub(super) fn new(grid: Grid, how: For, only: Option<bool>) -> Option<Row> {
         let lex = lexicon::get()?;
         let place = Learned::place();
         let forgot = forgot();
         let learned = place.as_deref().map(|p| Learned::open(p, forgot)).unwrap_or_default();
         let mut mind = Mind::new(grid);
         mind.lean = learned.lean.unwrap_or(mind.lean);
+        let mind = mind.writes(only);
         Some(Row { lex, mind, learned, place, forgot, how, text: String::new(), after: None, trail: Vec::new(), landed: Vec::new(), thought: Thought::default(), of: None, due: Some((Instant::now(), Instant::now())), slots: [None, None, None], said: Default::default(), halves: Motion::at(0.0), moves: None, now: Instant::now(),
             typed_at: None, pace: 0.16, liquid: None, down: None, taken: None, spent: false, new: true, done: None, spaced: false, heard: None, count: 0, turn: 0 })
     }
-    pub(super) fn stands(&mut self, grid: Grid) {
-        self.mind.stands(grid);
-        self.of = None;
-    }
-
     /// This stands before the caret now, and `after` right behind it. False: it knew.
     pub(super) fn sees(&mut self, text: &str, after: Option<char>, now: Instant) -> bool {
         let end = end_of(text);
@@ -348,7 +345,7 @@ impl Row {
         let before = if one { before } else { "" };
         self.learned.hears(before, word, known);
         self.heard = Some((before.to_string(), word.to_string()));
-        if let Some(german) = self.mind.tongue(self.lex, word) {
+        if let Some(german) = self.mind.tongue(self.lex, word).filter(|_| self.mind.only.is_none()) {
             let lean = self.mind.lean * 0.985 + german * 0.015;
             (self.mind.lean, self.learned.lean) = (lean, Some(lean));
         }
@@ -393,7 +390,8 @@ impl Row {
             self.pace += (now.saturating_duration_since(at).as_secs_f32().min(0.3) - self.pace) * 0.4;
         }
         match key {
-            Key::Char(c) if c.is_ascii_alphabetic() && text.len() > was_long => {
+            // (one with a mark was meant as it is: where its finger was says nothing about the letter under it)
+            Key::Char(c) if c.is_alphabetic() && text.len() > was_long => {
                 let at = self.landed.iter().position(|l| l.0 == c).and_then(|n| self.landed.drain(..=n).last()).and_then(|l| l.1);
                 // (the fingers of a word that was begun somewhere else are not known: only those of its last letters count)
                 if guess::last_word(&self.text).0.is_empty() {
@@ -480,7 +478,7 @@ impl Row {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(&self, c: &mut Canvas, f: &Typography, top: f32, (tone, key): (Color, Color), ink: Color, down: Option<u8>, gone: f32) {
         if let Some(l) = &self.liquid {
-            l.draw(c, fp::px(top), tone, key, l.place().and_then(|n| self.said[n as usize].ends()), gone);
+            l.draw(c, fp::px(top), (tone, key, ink), l.place().and_then(|n| self.said[n as usize].ends()), gone);
         }
         // (the lines between its places stand there whatever is said in them)
         let middle = top + super::board().over / 2.0;
@@ -494,10 +492,20 @@ impl Row {
             let x = fp::px(from + wide * x);
             c.fill(crate::Rect::new(x, fp::px(middle - LINE_H / 2.0), x + 1, fp::px(middle + LINE_H / 2.0)), crate::mix(tone, ink, LINE * k * (1.0 - gone)) | 0xFF00_0000);
         }
+        // (on a page the tray's ink cannot be read on, the word has another one there)
+        let other = self.liquid.as_ref().and_then(|l| l.ink(ink).map(|own| (l, own, l.under(c))));
         for (n, said) in self.said.iter().enumerate() {
             // (the word under a finger is paler, or has the liquid under it and all of its ink)
             let under = if self.liquid.is_some() { 1.0 } else { DOWN };
             said.draw(c, f, self.now, top - super::tray_top(), (tone, ink), (down == Some(n as u8)).then_some(under), gone);
+        }
+        if let Some((l, own, was)) = other.filter(|o| !o.2.0.is_empty()) {
+            let mut words = Canvas::new(c.w, l.rows());
+            words.fill(words.bounds(), 0xFF00_0000);
+            for (n, said) in self.said.iter().enumerate() {
+                said.draw(&mut words, f, self.now, -super::tray_top(), (0xFF00_0000, 0xFFFF_FFFF), (down == Some(n as u8)).then_some(1.0), gone);
+            }
+            l.writes(c, &words, [c.toned(ink), own], was);
         }
     }
 }

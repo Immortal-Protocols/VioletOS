@@ -111,7 +111,8 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // a change to one installs once built and checked). System changes still require approval.
     ("agentAutoApps", &["on", "off"]),
     // (28 Dec, later) the keyboard: the phone's own, or rounder with its keys closer to each other (keyboard.rs `OWN`, `ROUND`)
-    ("keyboard", &["own", "round"]),
+    // (28 Dec, version 27) close to each other as one slab, letters without a box, or black (`CLOSE`, `OPEN`, `BLACK`)
+    ("keyboard", &["own", "round", "close", "open", "black"]),
     // (28 Dec, version 26) what one sees while Violet makes an app: her ring, which closes with the work; a hand-drawn flower that grows with it, or a blossom that opens (flower.rs); or her dots, which leave her ring and set down on the
     // outline of the app's tile
     ("work", &["ring", "flower", "dots", "blossom"]),
@@ -131,10 +132,14 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("talk", &["left", "middle"]),
     // (28 Dec, later) the OS Store's own front page: all of it two across; three across, only names under them; or the owner's phone first and the rest by what it changes (apps/open/osstore/src/wall.rs)
     ("osfront", &["all", "wall", "parts"]),
+    ("storebar", &["grey", "ink", "bare"]),
     // (28 Dec, version 26) the black her ring sits in at the foot of Home (`violet` = thumb): plain, or lit by her own light (apps/open/topedge/src/lit.rs)
-    ("button", &["plain", "lit"]),
+    // (28 Dec, version 27) and five more ways her light goes there
+    ("button", &["plain", "lit", "glow", "brim", "turn", "across", "day"]),
     // (28 Dec, version 26) the word over the keys that a space would write: in all of the ink, or in the keyboard's own liquid out of the tray's edge (keyboard/liquid.rs)
     ("words", &["plain", "liquid"]),
+    // (28 Dec, version 27) the language the keyboard writes: English and German at once, or one (keyboard/tongue.rs; which of them are switched on is `fp.langs`)
+    ("lang", &["both", "en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "nb"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in
@@ -632,6 +637,13 @@ fn current() -> Option<&'static Look> {
     (!at.is_null()).then(|| unsafe { &*at })
 }
 
+/// What is kept beside the look, one word for each: which languages are switched on, which keyboards are on this phone. Whoever shows it asks for it then, and nobody is told when it is another.
+pub fn kept(key: &str) -> String {
+    stored(key)
+}
+pub fn keep(key: &str, word: &str) {
+    store(key, word);
+}
 fn stored(key: &str) -> String {
     let value = crate::sys(&format!("get fp.{key}"));
     if value.starts_with("error") { String::new() } else { value }

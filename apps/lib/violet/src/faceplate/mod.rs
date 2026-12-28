@@ -40,6 +40,8 @@ pub mod carried;
 pub mod afar;
 /// A light that runs through a word while something goes on.
 pub mod glint;
+/// The handle at a corner that answers the grip, and what a pull of it does.
+pub mod grip;
 /// What lies over words: smoke by day, a little lighter than black at night, and the lens.
 pub mod glass;
 mod small;
@@ -53,6 +55,8 @@ pub mod words;
 pub mod initial;
 /// What one sees while Violet makes something: her own dots put it together.
 pub mod made;
+/// A menu that comes out of a key.
+pub mod menu;
 /// The hand-drawn flower one sees while Violet makes an app, for whoever has it from the OS Store. Nobody draws it but `made`, which knows whether.
 mod flower;
 /// An application leads to Violet, who comes out of what was touched.

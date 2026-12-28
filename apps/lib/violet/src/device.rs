@@ -295,8 +295,10 @@ pub fn events() -> std::io::Result<Events> {
                 y: word(16),
                 value: word(20),
             };
+            let mut e = e;
             crate::faceplate::leads::heard(&e);
             glass::heard(&e);
+            glass::over::moves(&mut e);
             if tx.send(e).is_err() {
                 return;
             }
@@ -328,6 +330,66 @@ pub(crate) mod glass {
         };
         let since = BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1;
         SAID.store(since << 1 | u64::from(down), Ordering::Release);
+    }
+    /// Something stands over the page and wants every touch for itself: a menu of the keyboard, which reaches over it and closes with a touch beside it. No application knows of that. What each does know is that whatever comes down on the
+    /// keyboard is the keyboard's; so while such a thing stands every touch is handed on as one far down on it (`BELOW`), and the keyboard takes that off again.
+    ///
+    /// It has to say so again and again (`claims`): whoever forgets it, or is gone, has the glass no longer than `LASTS`.
+    pub mod over {
+        use super::*;
+        pub const BELOW: i32 = 4096;
+        pub const LASTS: Duration = Duration::from_millis(1500);
+        /// Until when, in microseconds from `BEGAN` on. 0: nothing stands.
+        static UNTIL: AtomicU64 = AtomicU64::new(0);
+        fn micros() -> u64 {
+            BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+        }
+        pub fn claims() {
+            set(micros() + LASTS.as_micros() as u64);
+        }
+        pub fn ends() {
+            set(0);
+        }
+        pub fn stands() -> bool {
+            get() > micros()
+        }
+        #[cfg(not(test))]
+        fn set(until: u64) {
+            UNTIL.store(until, Ordering::Release);
+        }
+        #[cfg(not(test))]
+        fn get() -> u64 {
+            UNTIL.load(Ordering::Acquire)
+        }
+        // (many keyboards stand at once in a test)
+        #[cfg(test)]
+        thread_local!(static MINE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+        #[cfg(test)]
+        fn set(until: u64) {
+            let _ = &UNTIL;
+            MINE.set(until);
+        }
+        #[cfg(test)]
+        fn get() -> u64 {
+            MINE.get()
+        }
+        /// An event on its way to the application. A finger is that thing's from when it comes down until it lifts, whatever happens to the thing meanwhile; one that was down before stays whose it was.
+        pub fn moves(e: &mut Event) {
+            thread_local!(static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            match e.kind {
+                TOUCH_DOWN => HELD.set(stands()),
+                TOUCH_MOVE | TOUCH_UP => {}
+                // (somebody else has the glass: whatever stands there closes)
+                LIFECYCLE if e.value == FOCUS_LOST => return ends(),
+                _ => return,
+            }
+            if HELD.get() {
+                e.y += BELOW;
+            }
+            if e.kind == TOUCH_UP {
+                HELD.set(false);
+            }
+        }
     }
     /// Whether a finger is down, and since when that is so.
     pub fn finger() -> Option<(bool, Instant)> {

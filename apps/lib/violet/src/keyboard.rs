@@ -11,13 +11,17 @@ use crate::faceplate::{self as fp, interactions::keyboard as ik, tokens::{device
 use crate::{Canvas, Fonts, Rect, W};
 #[cfg(test)]
 mod bench;
+pub mod boards;
+mod choose;
 mod emoji_picker;
 mod guess;
 mod learned;
 mod lexicon;
 mod liquid;
+mod offers;
 mod row;
 mod said;
+pub mod tongue;
 use emoji_picker::Picker;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,9 +39,9 @@ pub enum Key {
     /// A word over the keys was tapped: which of the three (`row`). `SETTLES`: what is being written is sent now, and gets the word a space would write.
     Word(u8),
     Page(Page),
-    /// The globe under the keys: the next keyboard, as far as there is one (`Keyboard::next_page`).
+    /// The globe under the keys: the languages, and the emoji (choose.rs).
     Next,
-    /// The sign of a keyboard, under them at the right: what the keyboard looks like is to be changed there. (The owner, 28 December: "not now, but have this button there already". It answers the finger, and does nothing yet.)
+    /// The sign of a keyboard, under them at the right: the keyboards that are on this phone (choose.rs).
     Mod,
 }
 
@@ -56,6 +60,23 @@ pub enum Shift {
     Off,
     /// The next letter is a capital. It lets go after one letter.
     Once,
+    /// Every letter is, until it is touched again: it was touched twice.
+    Locked,
+}
+impl Shift {
+    /// Touched now, `soon` after the last time.
+    fn touched(self, soon: bool) -> Shift {
+        match self {
+            Shift::Locked => Shift::Off,
+            _ if soon => Shift::Locked,
+            Shift::Off => Shift::Once,
+            Shift::Once => Shift::Off,
+        }
+    }
+    /// After a letter.
+    fn wrote(self) -> Shift {
+        if self == Shift::Locked { self } else { Shift::Off }
+    }
 }
 
 /// A finger that is down.
@@ -141,8 +162,13 @@ pub struct Keyboard {
     last_space: Option<Instant>,
     /// Shift is on because a sentence ended, not because it was pressed: delete lets it go.
     auto_shift: bool,
-    /// The arrow on the shift key on its way: how full it is and how large (`tick` moves it; before the first one it rests).
-    arrow: Option<(fp::spring::Motion, fp::spring::Motion)>,
+    /// What the letter under the finger offers, once it was held for long enough (`offers`).
+    offers: Option<offers::Offers>,
+    /// What one of the signs under the keys has opened; and that it has gone, until the picture without it is made.
+    choose: Option<Box<choose::Choose>>,
+    uncovers: Cell<bool>,
+    /// When shift was touched last: a second time soon after that locks it.
+    shifted: Option<Instant>,
     /// The space bar, held, leads the caret (`leading`).
     leading: bool,
     /// How far the finger has led it, and where it was in the last moments (`ROLLS`).
@@ -160,6 +186,8 @@ pub struct Keyboard {
     drawn: Cell<Option<Face>>,
     /// The words over the keys, once somebody writes where there are any (`thinks`); and that there are none here.
     row: Option<Box<row::Row>>,
+    /// On which keys and in which language it thinks.
+    worn: Option<(&'static str, &'static str)>,
     wordless: bool,
     /// What the field has said that stands before the caret and right behind it (`sees`).
     told: std::cell::RefCell<Option<(String, Option<char>)>>,
@@ -170,7 +198,7 @@ pub struct Keyboard {
 const SETTLES: u8 = 9;
 /// What there is to see of it that a touch changes.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Face(Page, Shift, Option<Key>, Option<Key>, [f32; 4], u32);
+struct Face(Page, Shift, Option<Key>, Option<Key>, [f32; 3], u32, [Option<usize>; 2]);
 
 // The proportions (the reference's keyboard.js): the gap is a fifth of a key, rows are twice
 // the gap apart, so ten columns of key + gap fill the width. Round 18: 8 at each side (half a
@@ -203,9 +231,20 @@ struct Board {
     under: f32,
     /// Shift and delete.
     side_key: f32,
+    /// The letters lie on the tray itself, with no box round them.
+    open: bool,
+    /// Every key is black, by day too.
+    black: bool,
 }
-const OWN: Board = Board { gap: 5.35, key_h: 38.5, row_gap: 10.0, corner: 8.0, over: row::ROOM, under: 51.5, side_key: 43.4 };
-const ROUND: Board = Board { gap: 4.6, key_h: 42.0, row_gap: 8.0, corner: 13.0, over: row::ROOM - 2.5, under: 46.0, side_key: 42.5 };
+const OWN: Board = Board { gap: 5.35, key_h: 38.5, row_gap: 10.0, corner: 8.0, over: row::ROOM, under: 51.5, side_key: 43.4, open: false, black: false };
+const ROUND: Board = Board { gap: 4.6, key_h: 42.0, row_gap: 8.0, corner: 13.0, over: row::ROOM - 2.5, under: 46.0, side_key: 42.5, ..OWN };
+// (28 December, version 27, for whoever has them from the OS Store: only how the keys stand, their form and their tone.)
+/// Close keys: as large as there is room for, a hair apart, like one slab that is cut into keys.
+const CLOSE: Board = Board { gap: 1.5, key_h: 44.0, row_gap: 1.5, corner: 5.0, over: row::ROOM, under: 55.0, side_key: 50.9, ..OWN };
+/// Open letters: only what does something stands in a box.
+const OPEN: Board = Board { open: true, ..OWN };
+/// Black keys: white letters on black.
+const BLACK: Board = Board { black: true, ..OWN };
 /// What it stands on, and the tones of all that: our greys, as light as the iPhone's, without their blue.
 struct Tray {
     tone: u32,
@@ -215,16 +254,43 @@ struct Tray {
     /// The letter over a finger: at its upper edge, below, and one pixel along its outline (the same: none). And the key of that letter meanwhile, its edge, and how much of the ink its letter keeps.
     head: [u32; 3],
     under: (u32, u32, f32),
+    /// The one of what a held letter offers that the finger is on.
+    offered: u32,
     ink: u32,
+    /// What is written on a key, where that is not the ink of the tray.
+    letter: u32,
     /// The key at the foot where it does what the page is for (it searches, it sends).
     acts: (u32, u32),
     acts_pressed: u32,
 }
-const LIGHT: Tray = Tray { tone: 0xFFE3_E3E3, key: 0xFFFF_FFFF, pressed: 0xFFC8_C8C8, head: [0xFFFF_FFFF; 3], under: (0xFFE5_E5E5, 0xFFEC_ECEC, 1.0), ink: 0xFF0F_0F0F, acts: (0xFF00_0000, 0xFFFF_FFFF), acts_pressed: 0xFF26_2626 };
-const DARK: Tray = Tray { tone: 0xFF22_2222, key: 0xFF46_4646, pressed: 0xFF6C_6C6C, head: [0xFF50_5050, 0xFF54_5454, 0xFF4A_4A4A], under: (0xFF3F_3F3F, 0xFF41_4141, 0.88), ink: 0xFFFF_FFFF, acts: (0xFFFF_FFFF, 0xFF00_0000), acts_pressed: 0xFFD4_D4D4 };
+const LIGHT: Tray = Tray { tone: 0xFFE3_E3E3, key: 0xFFFF_FFFF, pressed: 0xFFC8_C8C8, head: [0xFFFF_FFFF; 3], under: (0xFFE5_E5E5, 0xFFEC_ECEC, 1.0), offered: 0xFFE3_E3E3, ink: 0xFF0F_0F0F, letter: 0xFF0F_0F0F, acts: (0xFF00_0000, 0xFFFF_FFFF), acts_pressed: 0xFF26_2626 };
+const DARK: Tray = Tray { tone: 0xFF22_2222, key: 0xFF46_4646, pressed: 0xFF6C_6C6C, head: [0xFF50_5050, 0xFF54_5454, 0xFF4A_4A4A], under: (0xFF3F_3F3F, 0xFF41_4141, 0.88), offered: 0xFF7A_7A7A, ink: 0xFFFF_FFFF, letter: 0xFFFF_FFFF, acts: (0xFFFF_FFFF, 0xFF00_0000), acts_pressed: 0xFFD4_D4D4 };
+/// The same with black keys: what one presses gets lighter, and the key that acts is white.
+const BLACKS: [Tray; 2] = {
+    const fn on(tray: Tray) -> Tray {
+        Tray { key: 0xFF00_0000, pressed: 0xFF4A_4A4A, head: [0xFF2C_2C2C, 0xFF30_3030, 0xFF3E_3E3E], under: (0xFF3A_3A3A, 0xFF46_4646, 1.0), offered: 0xFF66_6666, letter: 0xFFFF_FFFF, acts: (0xFFFF_FFFF, 0xFF00_0000), acts_pressed: 0xFFD4_D4D4, ..tray }
+    }
+    [on(LIGHT), on(DARK)]
+};
+/// The tray and the keys this phone wears, by day or in the dark.
+fn tray(dark: bool) -> &'static Tray {
+    static ALL: [Tray; 4] = { let [day, night] = BLACKS; [LIGHT, DARK, day, night] };
+    &ALL[usize::from(dark) + if board().black { 2 } else { 0 }]
+}
+/// The one grey of all that floats over a page: the tray's, what is chosen on it, and what is written there; by day or in the dark. (Said as they are: `Canvas::as_it_is`.)
+pub const fn floats(dark: bool) -> [u32; 3] {
+    let tray = if dark { DARK } else { LIGHT };
+    [tray.tone, tray.key, tray.ink]
+}
 /// How round its two upper corners are: as round as the glass itself. (With our curve that is the iPhone's to half a point, all along the bend.)
 const TRAY_ROUND: f32 = device::HANDSET.corner;
 impl Tray {
+    /// It and all that stands on it, `k` of the way back from what floats over it: darker, its letters paler. (No veil over the glass, and no shadow of the card.)
+    fn back(&self, k: f32, night: bool) -> Tray {
+        let dim = |tone: u32| crate::mix(tone, 0xFF00_0000, k * if night { 0.42 } else { 0.085 }) | 0xFF00_0000;
+        let pale = |ink: u32, on: u32| crate::mix(dim(ink), dim(on), 0.30 * k) | 0xFF00_0000;
+        Tray { tone: dim(self.tone), key: dim(self.key), pressed: dim(self.pressed), head: self.head, under: self.under, offered: self.offered, ink: pale(self.ink, self.tone), letter: pale(self.letter, self.key), acts: (dim(self.acts.0), pale(self.acts.1, self.acts.0)), acts_pressed: dim(self.acts_pressed) }
+    }
     /// It, from the row `top` (device pixels) down to the foot, in one grey. Beside its round corners is the page. (For an evening a hairline and a light ran along its edge, as on the iPhone. The owner: "we don't need the glass optic
     /// border line, remove that".)
     fn draw(&self, c: &mut Canvas, top: i32) {
@@ -233,22 +299,22 @@ impl Tray {
 }
 
 /// The two signs in the room under the keys, where the iPhone has its globe and its microphone: the middle of each so far from its side of the glass and over its foot, so large, and so far round it a finger has it. They are in the ink of
-/// the letters, a little paler, and stand in no box; under a finger each has all of its ink and is a little larger.
+/// the letters and stand in no box; under a finger each is a little larger. (They were a little paler. The owner, 28 December: "these icons can be in the strong color, don't have to be this off grey".)
 const SIGNS: (f32, f32) = (38.0, 36.0);
 const SIGN: f32 = 24.0;
 const SIGN_REACH: f32 = 22.0;
-const SIGN_INK: f32 = 0.74;
 const SIGN_HELD: f32 = 1.12;
-/// (as thick as the lines of shift and delete)
+/// (as thick as the lines of shift and delete; the net on the globe is finer, or it would be twice as dark as the keyboard beside it)
 const SIGN_LINE: f32 = 1.5;
+const NET_LINE: f32 = 1.0;
 fn signs() -> [(Key, f32, f32, f32, f32); 2] {
     let y = device::HANDSET.height - SIGNS.1;
     [(Key::Next, SIGNS.0), (Key::Mod, device::HANDSET.width - SIGNS.0)].map(|(key, x)| (key, x - SIGN_REACH, y - SIGN_REACH, 2.0 * SIGN_REACH, 2.0 * SIGN_REACH))
 }
 /// The frame of the small keyboard, along the middle of its line: half as wide and half as high, and its corner. (As much to the eye as the globe beside it.)
-const KEYS_W: f32 = 10.75;
-const KEYS_H: f32 = 7.75;
-const KEYS_R: f32 = 3.25;
+const KEYS_W: f32 = 11.25;
+const KEYS_H: f32 = 8.25;
+const KEYS_R: f32 = 3.5;
 fn is_sign(key: Key) -> bool {
     matches!(key, Key::Next | Key::Mod)
 }
@@ -270,15 +336,15 @@ fn sign_away(key: Key, x: f32, y: f32) -> f32 {
             let (deep, r) = (4.6, (R * R + 4.6 * 4.6) / (2.0 * 4.6));
             ((x.abs() + r - deep).hypot(y) - r).abs()
         };
-        let lines = x.abs().min(y.abs()).min((y.abs() - 5.1).abs()).min(bow);
-        return all.min(lines.max(inside)) - half;
+        let lines = x.abs().min(y.abs()).min((y.abs() - 5.0).abs()).min(bow);
+        return (all - half).min(lines.max(inside) - NET_LINE / 2.0);
     }
     // a keyboard: its frame, two rows of keys and the space bar under them (28 December, of the pencil of Mod that stood here: "I don't like the pencil, rather actually a keyboard icon")
     let (fx, fy) = (x.abs() - (KEYS_W - KEYS_R), y.abs() - (KEYS_H - KEYS_R));
     let frame = fx.max(0.0).hypot(fy.max(0.0)) + fx.max(fy).min(0.0) - KEYS_R;
     let dot = |at: f32, up: f32| (x.abs() - at).hypot(y - up);
-    let dots = [-3.5, 0.0].into_iter().flat_map(|up| [dot(2.0, up), dot(6.0, up)]).fold(f32::MAX, f32::min) - 0.95;
-    (frame.abs() - half).min(dots).min(seg((x, y), (-3.25, 3.5), (3.25, 3.5)) - half)
+    let dots = [-3.75, -0.25].into_iter().flat_map(|up| [dot(0.0, up), dot(3.5, up), dot(7.0, up)]).fold(f32::MAX, f32::min) - 1.0;
+    (frame.abs() - half).min(dots).min(seg((x, y), (-3.5, 3.5), (3.5, 3.5)) - half)
 }
 /// It where it rests, drawn once.
 fn sign_of(key: Key) -> std::rc::Rc<fp::carried::Mask> {
@@ -317,7 +383,13 @@ impl Board {
 }
 /// The one this phone wears.
 fn board() -> &'static Board {
-    if fp::look().is("keyboard", "round") { &ROUND } else { &OWN }
+    match fp::look().settings.get("keyboard") {
+        "round" => &ROUND,
+        "close" => &CLOSE,
+        "open" => &OPEN,
+        "black" => &BLACK,
+        _ => &OWN,
+    }
 }
 /// The letters, and the words and figures on the other keys.
 pub const LETTER: f32 = ik::LETTER;
@@ -343,7 +415,9 @@ const SOFT: f32 = 23.0;
 const HEAD_LIGHT: f32 = 20.0;
 /// How high it is, whichever of the two it is: they stand in the same room, so no page is laid out anew and nothing over the keys moves when one puts on the other.
 pub const HEIGHT: f32 = OWN.height();
-const _: () = assert!(OWN.height() == ROUND.height());
+const _: () = assert!(OWN.height() == ROUND.height() && OWN.height() == CLOSE.height());
+/// While a menu of it stands every touch is told as so far down on the keyboard (points; device.rs `over`): whoever says where its room is, says it with this.
+pub const BELOW: f32 = glass::over::BELOW as f32 / fp::SCALE;
 pub const TOP: i32 = ((device::HANDSET.height - HEIGHT) * fp::SCALE) as i32;
 /// In so many rows of the glass from the tray's top on there is something of the page beside its round corners (device px). It is whatever the keyboard is drawn over: a page goes on that far under it, and one that is drawn apart and
 /// put in place must have that under its corners first.
@@ -389,6 +463,8 @@ const WORDS_AFTER: Duration = Duration::from_millis(1700);
 const WORD_EVERY: Duration = Duration::from_millis(150);
 /// A second space within this of the first ends the sentence (a double tap's usual limit).
 const DOUBLE_SPACE: Duration = Duration::from_millis(500);
+/// And a second touch of shift within this locks it.
+const DOUBLE_SHIFT: Duration = Duration::from_millis(300);
 /// The handset's touch reports one finger. A second thumb that comes down while the first
 /// is still there shows as one jump of the point: farther than this in one step is taken as
 /// a second finger (two columns of keys; no finger slides that far between two reports).
@@ -399,12 +475,17 @@ fn tray_top() -> f32 {
     device::HANDSET.height - HEIGHT
 }
 
-/// Every key on a page and its rectangle in logical pixels of the screen.
+/// Every key on a page and its rectangle in logical pixels of the screen, for what one says to people.
+#[cfg(any(test, all(target_os = "macos", violet_mac_host)))]
 fn keys(page: Page, address: bool, emoji: bool) -> Vec<(Key, f32, f32, f32, f32)> {
-    let letters: [&str; 3] = match page {
-        Page::Letters => ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
-        Page::Numbers => ["1234567890", "-/:;()&@\"", ".,?!'#+"],
-        Page::Symbols => ["[]{}%^*=_\\", "|~<>$`", ".,?!'#+"],
+    keys_for(page, address, emoji, address)
+}
+/// The same; `plain`: for a code, a password or an address, which have no letters with marks.
+fn keys_for(page: Page, address: bool, emoji: bool, plain: bool) -> Vec<(Key, f32, f32, f32, f32)> {
+    let letters: [String; 3] = match page {
+        Page::Letters => tongue::now().rows(plain),
+        Page::Numbers => ["1234567890", "-/:;()&@\"", ".,?!'#+"].map(String::from),
+        Page::Symbols => ["[]{}%^*=_\\", "|~<>$`", ".,?!'#+"].map(String::from),
         // (the emoji have keys of their own: emoji_picker.rs)
         Page::Emoji => return signs().into(),
     };
@@ -415,6 +496,8 @@ fn keys(page: Page, address: bool, emoji: bool) -> Vec<(Key, f32, f32, f32, f32)
     let mut out = Vec::new();
     for (row, line) in letters.iter().enumerate().take(2) {
         let count = line.chars().count() as f32;
+        // (a language with more letters has narrower keys in that row: eleven stand from side to side as ten do)
+        let key_w = key_w.min((width - 2.0 * SIDE - (count - 1.0) * gap) / count);
         let mut x = (width - count * key_w - (count - 1.0) * gap) / 2.0;
         for c in line.chars() {
             out.push((Key::Char(c), x, row_y(row), key_w, key_h));
@@ -469,7 +552,7 @@ fn layout(page: Page, address: bool, emoji: bool) -> Vec<(Key, Rect)> {
 
 /// Where the letters are, for whoever thinks about where the fingers were.
 fn grid() -> guess::Grid {
-    let all = keys(Page::Letters, false, false);
+    let all = keys_for(Page::Letters, false, false, false);
     let mut at = [(0.0, 0.0); 26];
     for &(key, x, y, w, h) in &all {
         if let Key::Char(c @ 'a'..='z') = key {
@@ -535,7 +618,8 @@ fn meant(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, prior: Option<&[f32
             return Some(key);
         }
         let near = (-(dx * dx) / (2.0 * 0.62 * 0.62) - (dy * dy) / (2.0 * 0.58 * 0.58)).exp();
-        let p = prior.filter(|_| ch.is_ascii_lowercase()).map_or(0.0, |p| p[ch as usize - 'a' as usize]);
+        // (a letter with a mark is as likely as the one under it, and a little less)
+        let p = prior.zip(tongue::base(ch)).map_or(0.0, |(p, c)| p[c as usize - 'a' as usize] * if c == ch { 1.0 } else { 0.5 });
         let score = near * (0.35 + 2.4 * p);
         if score > top {
             top = score;
@@ -777,7 +861,7 @@ impl Keyboard {
 
     /// The words over the keys are for what people say to each other: a field for a code, an address, a key or a link has none, and says so with this. (`exact` and `address` say it as well.)
     pub fn without_words(mut self) -> Self { self.wordless = true; self }
-    fn thinks(&self) -> bool { !self.exact && !self.address && !self.wordless }
+    fn thinks(&self) -> bool { !self.exact && !self.address && !self.wordless && tongue::now().words.is_some() }
     /// What is written here: something that is sent or stays, or only what one looks for, or a name.
     fn is_for(&self) -> guess::For {
         if self.action.is_none_or(|a| a.eq_ignore_ascii_case("return") || a.eq_ignore_ascii_case("send")) { guess::For::Talk } else { guess::For::Careful }
@@ -805,8 +889,15 @@ impl Keyboard {
         self.row.as_ref().is_some_and(|r| r.can_bring_back(before))
     }
     fn wakes_row(&mut self) {
+        // (another language, or keys that stand somewhere else: it thinks anew, with what it has learned)
+        let worn = (fp::look().settings.get("keyboard"), tongue::now().id);
+        if self.worn.replace(worn).is_some_and(|was| was != worn) {
+            if let Some(mut row) = self.row.take() {
+                row.keeps();
+            }
+        }
         if self.row.is_none() && self.thinks() {
-            self.row = row::Row::new(grid(), self.is_for()).map(Box::new);
+            self.row = row::Row::new(grid(), self.is_for(), tongue::now().words.flatten()).map(Box::new);
             match self.row.as_mut() {
                 Some(row) => row.knows(&self.given),
                 // (this phone has no words)
@@ -815,6 +906,10 @@ impl Keyboard {
         }
     }
 
+    /// Its keys on that page.
+    fn all(&self, page: Page) -> Vec<(Key, f32, f32, f32, f32)> {
+        keys_for(page, self.address, self.emoji_allowed(), self.exact || self.address)
+    }
     fn emoji_allowed(&self) -> bool { !self.exact && !self.address && !self.emoji_disabled && crate::emoji::available() }
 
     /// Exact targets: the key under a point, with no weighing (device pixels).
@@ -822,7 +917,7 @@ impl Keyboard {
         if y < TOP {
             return None;
         }
-        nearest(&keys(self.page, self.address, self.emoji_allowed()), x as f32 / fp::SCALE, y as f32 / fp::SCALE, |_| true)
+        nearest(&self.all(self.page), x as f32 / fp::SCALE, y as f32 / fp::SCALE, |_| true)
     }
 
     /// The key a touch at a point means, given the text before the caret (device pixels).
@@ -835,7 +930,7 @@ impl Keyboard {
 
     /// Which key a touch that fell at (x, y) meant: steps 1 to 5 of HANDOFF 5.7.
     fn read(&self, x: f32, y: f32, context: &str) -> Option<Key> {
-        let all = keys(self.page, self.address, self.emoji_allowed());
+        let all = self.all(self.page);
         if let Some(n) = self.row.as_ref().and_then(|r| r.hit(self.typeface.get_or_init(Typography::load), x, y - tray_top())) {
             return Some(Key::Word(n));
         }
@@ -895,6 +990,24 @@ impl Keyboard {
     /// `touch` as at `now`: with it a test types for minutes in no time.
     pub fn touch_at(&mut self, kind: u16, x: i32, y: i32, context: &str, now: Instant) -> Vec<Key> {
         self.wakes_row();
+        // (all of the glass is a menu's while one stands: device.rs `over`)
+        let y = if y >= glass::over::BELOW / 2 { y - glass::over::BELOW } else { y };
+        if self.choose.as_ref().is_some_and(|m| m.forgotten(now)) {
+            self.menu_goes();
+        }
+        let down = self.drop();
+        if let Some(menu) = self.choose.as_mut() {
+            if let Some(act) = menu.touch(kind, x as f32 / fp::SCALE, y as f32 / fp::SCALE - down) {
+                self.chosen(act);
+            }
+            if kind == TOUCH_UP || self.choose.as_ref().is_some_and(|m| m.menu.goes()) {
+                (self.held, self.pressed) = (None, None);
+            }
+            return Vec::new();
+        }
+        if y < 0 {
+            return Vec::new();
+        }
         if let Some(row) = self.row.as_mut().filter(|_| kind == TOUCH_DOWN) {
             let after = self.told.borrow().as_ref().filter(|t| t.0 == row::end_of(context)).and_then(|t| t.1);
             row.sees(context, after, now);
@@ -903,7 +1016,7 @@ impl Keyboard {
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE - self.drop());
         if self.page == Page::Emoji {
             // (the signs under them are the keyboard's own)
-            let sign = if kind == TOUCH_DOWN { !self.emoji.has(x, y) && key_on(&signs(), x, y).is_some() } else { self.held.and_then(|h| h.key).is_some_and(is_sign) || self.held.is_some_and(|h| h.gone) };
+            let sign = kind == TOUCH_DOWN && !self.emoji.has(x, y) && key_on(&signs(), x, y).is_some();
             if !self.emoji_allowed() { self.page = Page::Letters; }
             else if !sign {
                 return match self.emoji.touch(kind, x, y) {
@@ -941,7 +1054,16 @@ impl Keyboard {
                     self.way.extend(self.led.map(|by| (now, by)));
                     return out;
                 }
-                let all = keys(self.page, self.address, self.emoji_allowed());
+                if let Some(offers) = self.offers.as_mut() {
+                    // (it goes along what the letter offers, wherever it is)
+                    held.last = (x, y);
+                    self.held = Some(held);
+                    if offers.goes(x) {
+                        fp::feel::haptic("tick");
+                    }
+                    return out;
+                }
+                let all = self.all(self.page);
                 // a space bar is left only on a letter: a thumb that rolls over its edge still means it
                 let (rests, on) = (held.space && !held.aimed, key_on(&all, x, y));
                 let reaches = rests && on.is_some_and(is_letter);
@@ -956,14 +1078,14 @@ impl Keyboard {
                 held.last = (x, y);
                 let far = (x - held.from.0).hypot(y - held.from.1);
                 held.leads = held.leads.filter(|_| far <= STILL);
-                if held.key.is_some_and(is_sign) {
-                    // (nor under one of the signs)
-                    held.gone = !signs().iter().any(|k| Some(k.0) == held.key && (k.1 - 6.0..k.1 + k.3 + 6.0).contains(&x) && (k.2 - 6.0..k.2 + k.4 + 6.0).contains(&y));
-                    held.key = held.key.filter(|_| !held.gone);
-                } else if let Some(Key::Word(n)) = held.key {
-                    // off its word nothing is written, even if the finger comes back
-                    held.gone = !(-12.0..row::ROOM + 8.0).contains(&(y - tray_top())) || self.row.as_ref().and_then(|r| r.hit(self.typeface.get_or_init(Typography::load), x, row::ROOM / 2.0)) != Some(n);
-                    held.key = held.key.filter(|_| !held.gone);
+                if let Some(Key::Word(n)) = held.key {
+                    // along the words it is on the next one, and that is felt; off the row nothing is written, even if the finger comes back
+                    held.gone = !(-12.0..row::ROOM + 8.0).contains(&(y - tray_top()));
+                    let on = self.row.as_ref().and_then(|r| r.hit(self.typeface.get_or_init(Typography::load), x, row::ROOM / 2.0)).unwrap_or(n);
+                    held.key = Some(Key::Word(on)).filter(|_| !held.gone);
+                    if on != n && !held.gone {
+                        fp::feel::haptic("tick");
+                    }
                 } else if held.key == Some(Key::Go) {
                     // off the key at the foot nothing is done, even if the finger comes back
                     held.gone = nearest(&all, x, y, |_| true) != Some(Key::Go);
@@ -994,7 +1116,13 @@ impl Keyboard {
                 }
             }
             TOUCH_UP => {
-                let held = self.held.take();
+                let mut held = self.held.take();
+                if let (Some(offers), Some(held)) = (self.offers.take(), held.as_mut()) {
+                    held.key = Some(Key::Char(offers.means()));
+                    // (it is seen no longer than the finger is there)
+                    held.came = now - SEEN;
+                    held.aimed = true;
+                }
                 let led = self.led.is_some();
                 self.lifted = held.map(|_| now).or(self.lifted);
                 if self.led.is_some() && !held.is_some_and(|h| h.only_slow(now)) {
@@ -1007,8 +1135,6 @@ impl Keyboard {
                     self.lands(held, key);
                     out.push(key);
                     self.led = None;
-                } else if held.is_some_and(|h| h.key == Some(Key::Next)) {
-                    self.next_page();
                 }
                 self.pressed = None;
                 // (the emoji have a clock of their own)
@@ -1019,16 +1145,41 @@ impl Keyboard {
         out
     }
 
-    /// What the globe does: there is one language here, so the next keyboard is that of the emoji, and after it the letters again. Where emoji are not taken (a password, an address, a search) it is that of the figures.
-    fn next_page(&mut self) {
-        self.page = match self.page {
-            Page::Letters if self.emoji_allowed() => {
-                self.emoji.open();
-                Page::Emoji
+    /// One of the signs under the keys is touched: its menu opens at once, under the same finger.
+    fn chooses(&mut self, of: Key, now: Instant) {
+        self.cancel();
+        let f = self.typeface.get_or_init(Typography::load);
+        self.choose = Some(Box::new(choose::Choose::open(of, self.emoji_allowed(), self.page, f, now)));
+        self.pressed = Some(of);
+    }
+    fn chosen(&mut self, act: choose::Act) {
+        fp::feel::haptic("commit");
+        match act {
+            choose::Act::Board(b) => b.turns(),
+            choose::Act::Tongue(id) => {
+                self.page = Page::Letters;
+                tongue::choose(id);
             }
-            Page::Letters => Page::Numbers,
-            _ => Page::Letters,
-        };
+            choose::Act::Emoji => {
+                self.page = Page::Emoji;
+                self.emoji.open();
+            }
+            choose::Act::Settings(page) => {
+                let _ = crate::sys(&format!("set ui.settings {page}"));
+                if let Err(e) = fp::request_open("settings") {
+                    println!("keyboard: {e}");
+                }
+            }
+        }
+    }
+    /// A menu of it stands over the page: whoever draws only what is under the keyboard's edge draws all of the page meanwhile, and once more when it has gone.
+    pub fn reaches_over(&self) -> bool {
+        self.choose.is_some() || self.uncovers.get()
+    }
+    fn menu_goes(&mut self) {
+        if self.choose.take().is_some() {
+            self.uncovers.set(true);
+        }
     }
 
     /// An emoji page owns its gestures while it is open, including search and paging.
@@ -1054,14 +1205,16 @@ impl Keyboard {
     /// A letter is written: where its finger came down. (One that slid to it means it, wherever that was.)
     fn lands(&mut self, held: Option<Held>, key: Key) {
         if let (Some(row), Key::Char(c), Page::Letters, Some(held)) = (self.row.as_mut(), key, self.page, held) {
-            row.lands(c, (!held.aimed).then_some((held.from.0, held.from.1 - LIFT)));
+            row.lands(c, (!held.aimed && c.is_ascii()).then_some((held.from.0, held.from.1 - LIFT)));
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn down(&mut self, x: f32, y: f32, context: &str, now: Instant, since: Instant, out: &mut Vec<Key>) {
+        let offered = self.offers.take().map(|o| Key::Char(o.means()));
         // the letter still under a finger is written first, so fast typing never drops or swaps
-        if let Some(held) = self.held.take() {
+        if let Some(mut held) = self.held.take() {
+            held.key = offered.or(held.key);
             if let Some(key) = held.key.filter(|k| self.waits(*k)) {
                 self.lands(Some(held), key);
                 out.push(key);
@@ -1080,8 +1233,7 @@ impl Keyboard {
         self.shown = None;
         match key {
             Key::Shift => {
-                self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off };
-                self.auto_shift = false;
+                self.turns_shift(now);
             }
             Key::Page(Page::Emoji) => {
                 self.page = Page::Emoji;
@@ -1101,8 +1253,9 @@ impl Keyboard {
                 held.space = true;
                 held.leads = Some(since + LEAD_AFTER + if types { LEAD_LATER } else { Duration::ZERO } - HEARS);
             }
+            Key::Next | Key::Mod => return self.chooses(key, now),
             // (done as it lifts)
-            Key::Go | Key::Next | Key::Mod | Key::Word(_) => {}
+            Key::Go | Key::Word(_) => {}
             _ => out.push(key),
         }
         self.held = Some(held);
@@ -1117,9 +1270,24 @@ impl Keyboard {
 
     /// `tick` as at `now`: an application's tests drive a held key with it, with no sleep.
     pub fn tick_at(&mut self, now: Instant) -> (Vec<Key>, bool) {
-        if self.emoji_open() { return self.emoji.tick_at(now); }
-        let mut out = Vec::new();
         let mut redraw = false;
+        if self.choose.as_ref().is_some_and(|m| m.forgotten(now)) {
+            self.menu_goes();
+            redraw = true;
+        }
+        if let Some(menu) = self.choose.as_mut() {
+            redraw |= menu.tick(now);
+            if menu.menu.gone() {
+                self.menu_goes();
+                self.pressed = None;
+                redraw = true;
+            }
+        }
+        if self.emoji_open() {
+            let (out, again) = self.emoji.tick_at(now);
+            return (out, again || redraw);
+        }
+        let mut out = Vec::new();
         // (one that nobody has ever sent anywhere stands there from the beginning, seen or not: it wakes when somebody writes)
         if self.in_view() && self.sunk.target < 0.5 && (self.shown_once || self.told.borrow().is_some()) {
             self.wakes_row();
@@ -1150,6 +1318,15 @@ impl Keyboard {
         if self.held.is_some_and(|h| glass.is_some_and(|(down, at)| !down && now >= at.max(h.told) + LOST)) {
             self.cancel();
             redraw = true;
+        }
+        // a letter that is held offers others
+        if let Some(Key::Char(c)) = self.held.filter(|h| self.offers.is_none() && !self.exact && !self.address && !h.gone && now >= h.came + offers::HOLDS && glass.is_none_or(|g| g.0)).and_then(|h| h.key) {
+            let key = self.all(self.page).into_iter().find(|k| k.0 == Key::Char(c));
+            self.offers = key.and_then(|(_, x, y, w, _)| offers::Offers::of(c, (x, y, w)));
+            if self.offers.is_some() {
+                fp::feel::haptic("tick");
+                redraw = true;
+            }
         }
         if self.held.is_none() && self.shown.is_some_and(|(_, until)| until.is_none_or(|at| at <= now)) {
             self.shown = None;
@@ -1184,7 +1361,6 @@ impl Keyboard {
         self.bare.aim_at(bare, now);
         redraw |= self.bare.moving();
         self.bare.advance(now, &BARES, 0.01);
-        redraw |= self.turn_arrow(now);
         (out, redraw)
     }
 
@@ -1201,41 +1377,24 @@ impl Keyboard {
     fn draw_signs(&self, c: &mut Canvas, drop: f32, tones: &Tray, bare: f32) {
         for (key, x, y, w, h) in signs() {
             let down = self.is_down(key);
-            let ink = crate::mix(tones.tone, tones.ink, if down { 1.0 } else { SIGN_INK } * (1.0 - bare)) | 0xFF00_0000;
+            let ink = crate::mix(tones.tone, tones.ink, 1.0 - bare) | 0xFF00_0000;
             let middle = [(x + w / 2.0) * fp::SCALE, (y + h / 2.0) * fp::SCALE];
             sign_of(key).lay_sized(c, middle, if down { SIGN_HELD } else { 1.0 }, [0.0, fp::px(drop) as f32], 1.0, ink);
         }
     }
 
-    /// The arrow on the shift key follows the shift: it fills from its middle and swings once, or empties. True while it moves.
-    fn turn_arrow(&mut self, now: Instant) -> bool {
-        use fp::spring::Motion;
-        let on = if self.shift == Shift::Off { 0.0 } else { 1.0 };
-        let (full, size) = self.arrow.get_or_insert_with(|| (Motion::at(on), Motion::at(1.0)));
-        if full.target != on {
-            if fp::look().settings.is("reduce", "on") {
-                full.set(on);
-                size.set(1.0);
-                return true;
-            }
-            full.aim_at(on, now);
-            if on > 0.0 {
-                size.set(ARROW_SMALL);
-                size.aim_at(1.0, now);
-            }
-        }
-        let moves = full.moving() || size.moving();
-        full.advance(now, &ARROW_FILLS, 0.004);
-        size.advance(now, &ARROW_SWINGS, 0.002);
-        moves
-    }
-    fn arrow_moves(&self) -> bool {
-        self.arrow.is_some_and(|(full, size)| full.moving() || size.moving())
+    /// Shift is touched. The arrow is filled, or only its line, in the very next picture. (28 December 2026, the owner: "it should just become active filled or just border, don't have a scale in on the fill". Until then it filled from its middle
+    /// and swung.)
+    fn turns_shift(&mut self, now: Instant) {
+        let soon = self.shifted.is_some_and(|at| now.saturating_duration_since(at) <= DOUBLE_SHIFT);
+        self.shift = self.shift.touched(soon);
+        // (a third touch is a new one)
+        self.shifted = (!soon).then_some(now);
+        self.auto_shift = false;
     }
 
     fn face(&self) -> Face {
-        let (full, size) = self.arrow.map_or((0.0, 0.0), |a| (a.0.value, a.1.value));
-        Face(self.page, self.shift, self.pressed, self.shown.map(|s| s.0), [self.bare.value, full, size, self.sunk.value], self.row.as_ref().map_or(0, |r| r.turn))
+        Face(self.page, self.shift, self.pressed, self.shown.map(|s| s.0), [self.bare.value, self.sunk.value, self.choose.as_ref().map_or(0.0, |m| m.menu.far())], self.row.as_ref().map_or(0, |r| r.turn), [self.offers.as_ref().map(|o| o.at), self.choose.as_ref().and_then(|m| m.menu.at()).or(self.uncovers.get().then_some(usize::MAX))])
     }
     /// It looks as it did in its last picture: an application need not make another one of it. (A finger that rests on a key is told of a hundred times a second, and nothing of it is to be seen. One that
     /// draws each time has soon more to draw than time, and the key stays pressed long after the finger has gone.)
@@ -1248,6 +1407,8 @@ impl Keyboard {
     pub fn cancel(&mut self) {
         self.emoji.cancel_touch();
         self.held = None;
+        self.menu_goes();
+        self.offers = None;
         self.pressed = None;
         self.shown = None;
         (self.led, self.lifts) = (None, 0);
@@ -1256,16 +1417,18 @@ impl Keyboard {
 
     /// When `tick` next has something to do, if it has.
     pub fn next_tick(&self) -> Option<Instant> {
-        if self.emoji_open() { return self.emoji.next_tick(); }
+        let menu = self.choose.as_ref().map(|m| m.next());
+        if self.emoji_open() { return self.emoji.next_tick().into_iter().chain(menu).min(); }
         let repeat = self.held.and_then(|h| h.repeat);
         let linger = self.shown.filter(|_| self.held.is_none()).map(|(_, until)| until.unwrap_or_else(Instant::now));
         let glass = glass::finger().filter(|g| !g.0);
         let repeat = repeat.filter(|at| glass.is_none_or(|g| *at <= g.1));
         let lost = self.held.zip(glass).map(|(h, g)| g.1.max(h.told) + LOST);
+        let holds = self.held.filter(|h| self.offers.is_none() && !self.exact && !self.address && !h.gone && matches!(h.key, Some(Key::Char(c)) if !tongue::now().offers(c).is_empty())).map(|h| h.came + offers::HOLDS);
         let leads = self.held.and_then(|h| h.leads).or((self.lifts > 0).then(Instant::now));
-        let arrow = (self.arrow_moves() || self.bare.moving() || (self.bare.target > 0.5) != self.led.is_some()).then(|| Instant::now() + crate::frame::due().max(Duration::from_millis(2)));
+        let bare = (self.bare.moving() || (self.bare.target > 0.5) != self.led.is_some()).then(|| Instant::now() + crate::frame::due().max(Duration::from_millis(2)));
         let words = self.row.as_ref().and_then(|r| r.next(self.is_drawn(), self.word_down()));
-        [repeat, linger, leads, arrow, lost, words].into_iter().flatten().min()
+        [repeat, linger, leads, holds, bare, lost, words, menu].into_iter().flatten().min()
     }
 
     /// Apply a key to the text. Returns false for a key that changed nothing.
@@ -1322,7 +1485,7 @@ impl Keyboard {
                     return false;
                 }
                 row.spaced = true;
-                self.shift = Shift::Off;
+                self.shift = self.shift.wrote();
                 self.auto_shift = false;
             }
             Key::Char(c) => {
@@ -1340,8 +1503,8 @@ impl Keyboard {
                     }
                 }
                 let upper = self.page == Page::Letters && self.shift != Shift::Off;
-                text.push(if upper { c.to_ascii_uppercase() } else { c });
-                self.shift = Shift::Off;
+                text.push(if upper { tongue::capital(c) } else { c });
+                if self.page == Page::Letters { self.shift = self.shift.wrote(); }
                 self.auto_shift = false;
             }
             Key::Space => {
@@ -1389,8 +1552,7 @@ impl Keyboard {
             Key::BackWord => return delete_word(text),
             Key::Go | Key::Next | Key::Mod => return false,
             Key::Shift => {
-                self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off };
-                self.auto_shift = false;
+                self.turns_shift(now);
             }
             Key::Page(Page::Emoji) => {
                 if !self.emoji_allowed() { return false; }
@@ -1413,22 +1575,39 @@ impl Keyboard {
     pub fn draw_dark_keys(&self, c: &mut Canvas) { self.draw_with_appearance(c, true, false, false); }
     /// The letter over the pressed key alone (25 Dec: a field above the keys cut it off).
     pub fn draw_letter(&self, c: &mut Canvas, dark: bool) {
+        self.draw_menu(c, dark);
         let Some((key @ Key::Char(ch), _)) = self.shown else { return };
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
-        let all = keys(if self.page == Page::Emoji { Page::Letters } else { self.page }, self.address, self.emoji_allowed());
+        let more = self.offers.as_ref();
+        let all = self.all(if self.page == Page::Emoji { Page::Letters } else { self.page });
         let Some(&(_, x, y, w, _)) = all.iter().find(|k| k.0 == key) else { return };
         let fonts = self.typeface.get_or_init(Typography::load);
         let drop = fp::snap(self.drop());
         let shift = c.shift_by(fp::px(drop));
-        let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
+        let text = if upper { tongue::capital(ch).to_string() } else { ch.to_string() };
+        let over = |c: &mut Canvas, tones: &Tray| match more {
+            Some(more) => more.draw(c, fonts, drop, upper, tones),
+            None => head_over(c, fonts, x, y + drop, w, &text, tones),
+        };
         if c.is_dark() && !dark {
-            c.as_it_is(|c| head_over(c, fonts, x, y + drop, w, &text, &DARK));
+            c.as_it_is(|c| over(c, tray(true)));
         } else {
-            head_over(c, fonts, x, y + drop, w, &text, if dark { &DARK } else { &LIGHT });
+            over(c, tray(dark));
         }
         c.set_shift_y(shift);
     }
+    /// What one of the signs has opened, over everything else.
+    fn draw_menu(&self, c: &mut Canvas, dark: bool) {
+        let Some(menu) = self.choose.as_ref() else { return };
+        let (f, down) = (self.typeface.get_or_init(Typography::load), fp::snap(self.drop()));
+        let shift = c.shift_by(fp::px(down));
+        let night = c.is_dark();
+        let draw = |c: &mut Canvas| menu.menu.draw(c, f, down, &choose::tones(dark || night));
+        if night && !dark { c.as_it_is(draw) } else { draw(c) }
+        c.set_shift_y(shift);
+    }
     fn draw_with_appearance(&self, c: &mut Canvas, opposite: bool, grey: bool, letter: bool) {
+        self.uncovers.set(false);
         self.drawn.set(Some(self.face()));
         // The keyboard is a part: every tone of it is the boxes' dress (`ctx()` in the
         // reference), the tray their recess. (Its tray was the ground's recess, which under a
@@ -1451,13 +1630,23 @@ impl Keyboard {
         let (ground, boxes) = if opposite { (&look.opposite_part, &look.opposite_part) } else { (&look.boxes, &look.boxes) };
         // (on a page in the dark it is the dark one, whoever drew that page, and its tones are what they say)
         if studio && c.is_dark() {
-            return c.as_it_is(|c| self.draw_on(c, letter, Some(&DARK), ground, boxes));
+            c.as_it_is(|c| self.draw_on(c, letter, Some(true), ground, boxes));
+        } else {
+            self.draw_on(c, letter, studio.then_some(asked_dark), ground, boxes);
         }
-        self.draw_on(c, letter, studio.then_some(if asked_dark { &DARK } else { &LIGHT }), ground, boxes)
+        if letter {
+            self.draw_menu(c, asked_dark);
+        }
     }
-    /// `tray`: the phone's own. None: in the look `boxes` say.
-    fn draw_on(&self, c: &mut Canvas, letter: bool, tray: Option<&Tray>, ground: &fp::themes::Roles, boxes: &fp::themes::Roles) {
-        let studio = tray.is_some();
+    /// `dark`: the phone's own, by day or in the dark. None: in the look `boxes` say.
+    fn draw_on(&self, c: &mut Canvas, letter: bool, dark: Option<bool>, ground: &fp::themes::Roles, boxes: &fp::themes::Roles) {
+        let (studio, night) = (dark.is_some(), dark == Some(true));
+        // (the emoji have their fields on the tray, whatever the keys are)
+        let tray = dark.map(|night| if self.emoji_open() { if night { &DARK } else { &LIGHT } } else { tray(night) });
+        // (what one of the signs has opened stands over it)
+        let far = self.choose.as_ref().map_or(0.0, |m| m.menu.far());
+        let back = tray.filter(|_| far > 0.0).map(|t| t.back(far, night));
+        let tray = back.as_ref().or(tray);
         let tones = tray.unwrap_or(&LIGHT);
         #[cfg(all(target_os = "macos", violet_mac_host))]
         mac_synth::record_draw(self.page, self.address, self.shift, self.emoji_allowed());
@@ -1475,7 +1664,7 @@ impl Keyboard {
             c.fill(Rect::new(0, top + TRAY_CORNER, W as i32, c.bounds().y1), ground.recess);
         }
         if self.emoji_open() {
-            let (ink, field, pressed, muted) = if studio { (tones.ink, tones.key, tones.pressed, if std::ptr::eq(tones, &DARK) { 0xffb8b8b8 } else { 0xff707070 }) }
+            let (ink, field, pressed, muted) = if studio { (tones.ink, tones.key, tones.pressed, if night { 0xffb8b8b8 } else { 0xff707070 }) }
                 else { (boxes.ink_1, boxes.key, boxes.key_pressed, boxes.ink_2) };
             self.emoji.draw(c, fonts, drop, ink, field, pressed, muted);
             self.draw_signs(c, drop, tones, 0.0);
@@ -1484,13 +1673,13 @@ impl Keyboard {
         }
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
         let page = if self.page == Page::Emoji { Page::Letters } else { self.page };
-        let all = keys(page, self.address, self.emoji_allowed());
+        let all = self.all(page);
         let board = board();
         let bare = self.bare.value.clamp(0.0, 1.0);
         self.draw_signs(c, drop, tones, bare);
         if let Some(row) = self.row.as_ref().filter(|_| studio) {
             let down = (0..3).find(|n| self.is_down(Key::Word(*n)));
-            row.draw(c, fonts, tray_top() + drop, (tones.tone, tones.key), tones.ink, down, bare);
+            row.draw(c, fonts, tray_top() + drop, (tones.tone, if board.black { floats(night)[1] } else { tones.key }), tones.ink, down, bare);
         }
         for &(key, x, y, w, h) in all.iter().filter(|k| !is_sign(k.0)) {
             let y = y + drop;
@@ -1520,11 +1709,14 @@ impl Keyboard {
                     _ => boxes.key,
                 }
             };
-            let ink = if studio { if strong { tones.acts.1 } else if down && is_letter(key) { crate::mix(tones.under.0, tones.ink, tones.under.2) | 0xFF00_0000 } else { tones.ink } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
+            // (letters with no box round them, and shift and delete beside them)
+            let open = board.open && (is_letter(key) || matches!(key, Key::Shift | Key::Back));
+            let ink = if studio { if strong { tones.acts.1 } else if down && is_letter(key) { crate::mix(tones.under.0, tones.letter, tones.under.2) | 0xFF00_0000 } else if board.open && open { tones.ink } else { tones.letter } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down && !studio { 0.94 } else { 1.0 }; // (Studio: no shrink, the callout says it)
             let place = fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k);
-            if studio && down && is_letter(key) {
+            if open && !down {
+            } else if studio && down && is_letter(key) {
                 // (a hair of light along its edge)
                 c.soft_rect(place, board.corner * fp::SCALE, tones.under.1);
                 c.soft_rect(place.inset(1), board.corner * fp::SCALE - 1.0, bg);
@@ -1532,6 +1724,7 @@ impl Keyboard {
             // (while the space bar leads the caret the keys are bare)
             // (a picture goes by its opacity)
             let ink = match key {
+                Key::Page(Page::Emoji) if bare <= 0.0 && far > 0.0 => ink & 0xff_ffff | (((1.0 - 0.45 * far) * 253.0) as u32) << 24,
                 _ if bare <= 0.0 => ink,
                 Key::Page(Page::Emoji) if bare >= 0.98 => continue,
                 Key::Page(Page::Emoji) => ink & 0xff_ffff | (((1.0 - bare) * 253.0) as u32).max(1) << 24,
@@ -1540,9 +1733,7 @@ impl Keyboard {
             let (mx, my) = (x + w / 2.0, y + h / 2.0);
             if studio && matches!(key, Key::Shift | Key::Back) {
                 if key == Key::Shift {
-                    let rests = if self.shift == Shift::Off { 0.0 } else { 1.0 };
-                    let (full, size) = self.arrow.map_or((rests, 1.0), |(full, size)| (full.value.clamp(0.0, 1.0), size.value));
-                    shift_glyph(c, mx, my, full, size, ink);
+                    shift_glyph(c, mx, my, self.shift, ink);
                 } else {
                     delete_glyph(c, mx, my, ink);
                 }
@@ -1558,7 +1749,7 @@ impl Keyboard {
             let mut one = [0u8; 4];
             let go;
             let label: &str = match key {
-                Key::Char(ch) if upper => ch.to_ascii_uppercase().encode_utf8(&mut one),
+                Key::Char(ch) if upper => tongue::capital(ch).encode_utf8(&mut one),
                 Key::Char(ch) => ch.encode_utf8(&mut one),
                 Key::Page(Page::Letters) => "abc",
                 Key::Page(Page::Numbers) => "123",
@@ -1578,8 +1769,10 @@ impl Keyboard {
         // the letter under the finger, shown above it: the finger hides the key it is on
         if let Some((key, _)) = self.shown.filter(|s| letter && is_letter(s.0)) {
             if studio {
-                if let (Some(&(_, x, y, w, _)), Key::Char(ch)) = (all.iter().find(|k| k.0 == key), key) {
-                    let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
+                if let Some(more) = &self.offers {
+                    more.draw(c, fonts, drop, upper, tones);
+                } else if let (Some(&(_, x, y, w, _)), Key::Char(ch)) = (all.iter().find(|k| k.0 == key), key) {
+                    let text = if upper { tongue::capital(ch).to_string() } else { ch.to_string() };
                     head_over(c, fonts, x, y + drop, w, &text, tones);
                 }
                 c.set_shift_y(shift);
@@ -1591,7 +1784,7 @@ impl Keyboard {
                 let py = y + drop - board.gap - ph;
                 c.round_rect(fp::bounds(px, py, pw, ph), board.corner * fp::SCALE, ground.strong);
                 if let Key::Char(ch) = key {
-                    let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
+                    let text = if upper { tongue::capital(ch).to_string() } else { ch.to_string() };
                     fonts.label_mid(c, fp::t().title, &text, px, px + pw, py + (ph - fp::t().title.line) / 2.0, ground.on_strong);
                 }
             }
@@ -1600,25 +1793,21 @@ impl Keyboard {
     }
 }
 
-const ARROW_FILLS: fp::tokens::Spring = fp::spring::spring(0.18, 1.0);
-const ARROW_SWINGS: fp::tokens::Spring = fp::spring::spring(0.32, 0.40);
-const ARROW_SMALL: f32 = 0.82;
-
-/// The iPhone's shift: an arrow in a box of 24, its line 1.5 thick (faceplate keyboard.js `.ig`), `full` from 0 (its line alone) to 1
-/// (shift is on), `size` 1 at rest. The line and what fills it are worked out as one shape, by how far each dot is from the arrow's edge:
-/// it fills from its deepest place towards all sides at once and meets the line everywhere in the same moment; full it ends where the
-/// line ended, and no line, no seam and no corner is to be seen in it (25 December).
-fn shift_glyph(c: &mut Canvas, mx: f32, my: f32, full: f32, size: f32, ink: crate::canvas::Color) {
-    const ARROW: [(f32, f32); 7] = [(0.0, -8.5), (8.5, 0.0), (4.0, 0.0), (4.0, 8.0), (-4.0, 8.0), (-4.0, 0.0), (-8.5, 0.0)];
-    /// Half its line, and how deep it is where the filling begins.
+/// The iPhone's shift: an arrow in a box of 24, its line 1.5 thick (faceplate keyboard.js `.ig`): its line alone, or all of it full where shift is on, and where it is locked with a short line under it. Line and filling are one shape, worked
+/// out by how far each dot is from the arrow's edge: full it ends where the line ended, and no line, no seam and no corner is to be seen in it (25 December).
+fn shift_glyph(c: &mut Canvas, mx: f32, my: f32, shift: Shift, ink: crate::canvas::Color) {
+    /// Half its line; and of the one under it, how long half of that is, and how far down.
     const HALF: f32 = 0.75;
-    const DEEP: f32 = 4.9;
-    let (s, k) = (fp::SCALE, size.max(0.05));
+    const UNDER: (f32, f32, f32) = (1.0, 3.75, 8.0);
+    // (with the line under it, it stands a little higher, and its stem is shorter: all of it is as high as before)
+    let (up, stem) = if shift == Shift::Locked { (1.0, 4.0) } else { (0.0, 8.0) };
+    let arrow = [(0.0, -8.5 - up), (8.5, -up), (4.0, -up), (4.0, stem), (-4.0, stem), (-4.0, -up), (-8.5, -up)];
+    let s = fp::SCALE;
     // how far (x, y) is outside the arrow; less than nothing: inside it
     let edge = |x: f32, y: f32| {
         let (mut near, mut inside) = (f32::MAX, false);
-        for i in 0..ARROW.len() {
-            let ((ax, ay), (bx, by)) = (ARROW[i], ARROW[(i + 1) % ARROW.len()]);
+        for i in 0..arrow.len() {
+            let ((ax, ay), (bx, by)) = (arrow[i], arrow[(i + 1) % arrow.len()]);
             let (dx, dy) = (bx - ax, by - ay);
             let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
             near = near.min((x - ax - t * dx).powi(2) + (y - ay - t * dy).powi(2));
@@ -1628,15 +1817,18 @@ fn shift_glyph(c: &mut Canvas, mx: f32, my: f32, full: f32, size: f32, ink: crat
         }
         if inside { -near.sqrt() } else { near.sqrt() }
     };
-    let reach = (11.0 * k * s).ceil() as i32;
+    let reach = (11.0 * s) as i32;
     let (cx, cy) = ((mx * s).round() as i32, (my * s).round() as i32);
     let mut row = vec![0u8; 2 * reach as usize];
     for dy in -reach..reach {
         for (i, v) in row.iter_mut().enumerate() {
-            let (x, y) = (((i as i32 - reach) as f32 + 0.5) / s / k, (dy as f32 + 0.5) / s / k);
+            let (x, y) = (((i as i32 - reach) as f32 + 0.5) / s, (dy as f32 + 0.5) / s);
             let out = edge(x, y);
-            let (line, fill) = (HALF - out.abs(), HALF * full - out - DEEP * (1.0 - full));
-            *v = ((0.5 + line.max(fill) * s * k).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let mut within = HALF - if shift == Shift::Off { out.abs() } else { out };
+            if shift == Shift::Locked {
+                within = within.max(UNDER.0 - (x.abs() - UNDER.1).max(0.0).hypot(y - UNDER.2));
+            }
+            *v = ((0.5 + within * s).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }
         c.blend_row(cx - reach, cy + dy, &row, ink);
     }
@@ -1689,27 +1881,40 @@ const SPREAD: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15
 fn head_over(c: &mut Canvas, fonts: &Typography, kx: f32, ky: f32, kw: f32, text: &str, tones: &Tray) {
     let (w, h) = HEAD;
     let (x, y) = (fp::snap((kx + kw / 2.0 - w / 2.0).clamp(0.0, device::HANDSET.width - w)), fp::snap(ky - OVER - h));
-    let head = fp::bounds(x, y, w, h);
+    head_in(c, fp::bounds(x, y, w, h), HEAD_BEND * fp::SCALE / crate::corner::stretch(HEAD_CURVE), HEAD_CURVE, tones);
+    let style = fp::Style { mono: false, size: HEAD_LETTER, line: 40.0, weight: 400, tracking_em: 0.0, uppercase: false };
+    // (its line stands where it stands, whatever the letter: 32 under the top of its box)
+    fonts.label_mid(c, style, text, x, x + w, y + h - HEAD_LINE - 32.0, tones.letter);
+}
+
+/// A head by itself, as high as `HEAD` and at least as wide, and what is round it a little darker.
+fn head_in(c: &mut Canvas, head: Rect, corner: f32, curve: f32, tones: &Tray) {
     let (seen, clip) = (height_seen(), c.clip());
     let (x0, y0) = (head.x0 - seen.out, head.y0 + c.shift_y() - seen.out);
+    // (where one is wider the middle of what is known of a narrow one is as much longer)
+    let (half, more) = (seen.wide / 2, (head.width() as usize + 2 * seen.out as usize).saturating_sub(seen.wide));
     for (n, row) in seen.by.chunks_exact(seen.wide).enumerate() {
         let y = y0 + n as i32;
         if !(clip.y0..clip.y1).contains(&y) {
             continue;
         }
-        let (from, to) = (clip.x0.max(x0), clip.x1.min(x0 + seen.wide as i32));
+        let (from, to) = (clip.x0.max(x0), clip.x1.min(x0 + (seen.wide + more) as i32));
         // (it is nine tones on forty-six pixels: what is left over of a tone goes to one more or fewer of the pixels, or one would see where each begins)
         let spread = &SPREAD[(y & 3) as usize];
         let at = y as usize * c.w;
-        for ((x, p), &by) in (from..).zip(&mut c.px[at + from as usize..at + to as usize]).zip(&row[(from - x0) as usize..]).filter(|(_, by)| **by > 0) {
+        for (x, p) in (from..).zip(&mut c.px[at + from as usize..at + to as usize]) {
+            let k = (x - x0) as usize;
+            let by = row[if k < half { k } else { k.saturating_sub(more).max(half) }];
+            if by == 0 {
+                continue;
+            }
             let over = spread[(x & 3) as usize] * 4096 + 2048;
             let less = |shift: u32| { let v = *p >> shift & 255; (v - (v * u32::from(by) + over >> 16)) << shift };
             *p = 0xFF00_0000 | less(16) | less(8) | less(0);
         }
     }
-    let corner = HEAD_BEND * fp::SCALE / crate::corner::stretch(HEAD_CURVE);
     let [top, tone, edge] = tones.head;
-    c.soft_rect_in(head, corner, HEAD_CURVE, edge);
+    c.soft_rect_in(head, corner, curve, edge);
     if edge != tone {
         // (it is a little darker where it begins, and has a line of a pixel)
         let (inner, clip, deep) = (head.inset(1), c.clip(), (HEAD_LIGHT * fp::SCALE) as i32);
@@ -1717,15 +1922,14 @@ fn head_over(c: &mut Canvas, fonts: &Typography, kx: f32, ky: f32, kw: f32, text
         for band in 0..=4 {
             let (a, b) = (inner.y0 + deep * band / 5, if band == 4 { inner.y1 } else { inner.y0 + deep * (band + 1) / 5 });
             c.set_clip(Rect::new(inner.x0, a + shift, inner.x1, b + shift).intersect(clip));
-            c.soft_rect_in(inner, corner - 1.0, HEAD_CURVE, crate::mix(top, tone, band as f32 / 4.0) | 0xFF00_0000);
+            c.soft_rect_in(inner, corner - 1.0, curve, crate::mix(top, tone, band as f32 / 4.0) | 0xFF00_0000);
         }
         c.set_clip(clip);
     }
-    let style = fp::Style { mono: false, size: HEAD_LETTER, line: 40.0, weight: 400, tracking_em: 0.0, uppercase: false };
-    // (its line stands where it stands, whatever the letter: 32 under the top of its box)
-    fonts.label_mid(c, style, text, x, x + w, y + h - HEAD_LINE - 32.0, tones.ink);
 }
 
+#[cfg(test)]
+mod shift_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1974,8 +2178,8 @@ mod tests {
         fp::look::wear(fp::look::Settings::default());
     }
 
-    /// The owner, 28 December: "we should add the globe that Apple also has, at the left side bottom of the keyboard, and on the right side I want a mod-like looking button". Both stand alike, on the tray and in no box, under every page of
-    /// keys; the globe goes to the next keyboard there is, and the other one answers the finger and does nothing yet.
+    /// The owner, 28 December: "we should add the globe that Apple also has, at the left side bottom of the keyboard, and on the right side I want a mod-like looking button". Both stand alike, on the tray and in no box, clear of the last row of
+    /// keys, and answer the finger. (What each opens: choose/tests.rs.)
     #[test]
     fn under_the_keys_are_the_globe_and_a_small_keyboard() {
         let _look = fp::look::hold_worn();
@@ -1983,34 +2187,6 @@ mod tests {
         let [l, r] = signs();
         assert!((l.1 - (360.0 - r.1 - r.3)).abs() < 0.01 && (l.2, l.3, l.4) == (r.2, r.3, r.4) && l.3 >= 44.0);
         let middle = |k: (Key, f32, f32, f32, f32)| (fp::px(k.1 + k.3 / 2.0), fp::px(k.2 + k.4 / 2.0));
-        let tap = |kb: &mut Keyboard, (x, y): (i32, i32)| {
-            let mut all = kb.touch(TOUCH_DOWN, x, y, "");
-            assert!(kb.pressed.is_some_and(is_sign), "it answers");
-            all.extend(kb.touch(TOUCH_UP, x, y, ""));
-            assert!(all.is_empty() && kb.pressed.is_none() && kb.held.is_none(), "nothing is typed");
-        };
-        let mut kb = Keyboard::default();
-        for page in [Page::Emoji, Page::Letters, Page::Emoji] {
-            tap(&mut kb, middle(l));
-            assert_eq!(kb.page, page);
-        }
-        tap(&mut kb, middle(r));
-        assert_eq!(kb.page, Page::Emoji);
-        // (what the emoji have at their foot keeps its touches)
-        let mut kb = Keyboard::with_action("search").without_emoji();
-        for page in [Page::Numbers, Page::Letters] {
-            tap(&mut kb, middle(l));
-            assert_eq!(kb.page, page);
-        }
-        tap(&mut kb, middle(r));
-        assert_eq!(kb.page, Page::Letters);
-        // slid off, nothing is done
-        let (x, y) = middle(l);
-        kb.touch(TOUCH_DOWN, x, y, "");
-        kb.touch(TOUCH_MOVE, x + 90, y, "");
-        assert_eq!(kb.pressed, None);
-        kb.touch(TOUCH_UP, x + 90, y, "");
-        assert_eq!(kb.page, Page::Letters);
         for dark in [false, true] {
             let tones = if dark { &DARK } else { &LIGHT };
             let picture = |kb: &Keyboard| {
@@ -2147,6 +2323,21 @@ mod tests {
         t.kb.touch(TOUCH_MOVE, x, y + 120, "Guten ");
         t.kb.touch(TOUCH_MOVE, x, y, "Guten ");
         assert!(t.kb.pressed.is_none() && t.kb.touch(TOUCH_UP, x, y, "Guten ").is_empty());
+        // and along the words it is on the one it goes to, each felt once, and that one is written
+        fp::feel::record(true);
+        t.kb.touch(TOUCH_DOWN, x, y, "Guten ");
+        fp::feel::take();
+        for k in 1..=24 {
+            t.kb.touch(TOUCH_MOVE, x - fp::px(5.0) * k, y, "Guten ");
+        }
+        assert_eq!((t.kb.pressed, fp::feel::take()), (Some(Key::Word(0)), vec!["tick"]));
+        for k in 1..=48 {
+            t.kb.touch(TOUCH_MOVE, x - fp::px(120.0) + fp::px(5.0) * k, y, "Guten ");
+        }
+        // (two so soon after each other are one: feel.rs `passes`)
+        assert!(t.kb.pressed == Some(Key::Word(2)) && !fp::feel::take().is_empty());
+        fp::feel::record(false);
+        assert_eq!(t.kb.touch(TOUCH_UP, x + fp::px(120.0), y, "Guten "), [Key::Word(2)]);
     }
 
     #[test]
@@ -2355,33 +2546,32 @@ mod tests {
         fp::look::wear(fp::look::Settings::default());
     }
 
-    /// The likely word lies in the keyboard's own liquid, where that look is on ("Liquid words"; canvas 962): the tray's edge sinks round it, in the tone of the keys and in no other. It comes in one movement and does not cut a letter, runs from word
-    /// to word under a finger, goes with the word at the space, and then the keyboard is what it is without it, to the pixel. At rest nothing is drawn. (`LIQUID=DIR`: every picture.)
+    /// The likely word lies in the keyboard's own liquid, where that look is on ("Liquid words"; canvas 962): the tray's edge sinks round it, in the colour of the page over it (liquid/tests.rs asks for that). It comes in one movement and does not cut a letter, runs from word
+    /// to word under a finger, goes with the word at the space, and then the keyboard is what it is without it, to the pixel. At rest nothing is drawn. (`LIQUID=FILE`: every third picture, one under the other.)
     #[test]
     fn the_word_a_space_writes_lies_in_the_keyboards_own_liquid() {
         let _look = fp::look::hold_worn();
         let wears = |words| fp::look::wear(fp::look::settings_from(&[fp::look::PHONE_BASE, &[("words", words)][..]].concat()));
-        let page = 0xFF30_90D0;
         // (over a page in a colour, so that one sees whose each pixel is)
+        let page_of = |dark: bool| if dark { 0xFF10_2A48u32 } else { 0xFF30_90D0 };
         let row = |t: &mut Types, dark: bool| {
             t.kb.tick_at(t.now);
             let mut c = Canvas::new(720, 1600);
-            c.fill(c.bounds(), page);
+            c.fill(c.bounds(), page_of(dark));
             if dark { t.kb.draw_dark(&mut c, &Fonts::faceplate()) } else { t.kb.draw(&mut c, &Fonts::faceplate()) }
             c.px[(TOP as usize - 8) * 720..(TOP as usize + 100) * 720].to_vec()
         };
         let at = |v: &[u32], x: usize, y: usize| v[(y + 8) * 720 + x];
         let goes = |t: &mut Types| t.now += Duration::from_micros(16_667);
-        let mut shot = 0;
+        let (mut shot, mut film) = (0, Vec::new());
         for dark in [false, true] {
-            let (tray, key) = if dark { (DARK.tone, DARK.key) } else { (LIGHT.tone, LIGHT.key) };
-            let mut keeps = |v: &[u32]| if let Ok(dir) = std::env::var("LIQUID") {
-                let mut out = b"P6 720 108 255\n".to_vec();
-                out.extend(v.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
-                std::fs::write(format!("{dir}/{shot:03}.ppm"), out).unwrap();
+            let (page, tray) = (page_of(dark), if dark { DARK.tone } else { LIGHT.tone });
+            let key = page;
+            let mut keeps = |v: &[u32]| {
+                if shot % 3 == 0 && std::env::var("LIQUID").is_ok() { film.extend(v.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])) }
                 shot += 1;
             };
-            // how deep it is over the middle of the glass, or another place: so many rows are in the tone of the keys
+            // how deep it is over the middle of the glass, or another place: so many rows are in the colour of the page
             let deep = |v: &[u32], x: usize| (0..92).rev().find(|y| at(v, x, *y) == key).map_or(0, |y| y + 1);
             // (the dots that are all ink, whatever they stand on)
             let letters = |v: &[u32]| (20..76).flat_map(|y| (290..430).map(move |x| (x, y))).filter(|(x, y)| (at(v, *x, *y) & 255).abs_diff(if dark { 255 } else { 15 }) < 6).count();
@@ -2420,9 +2610,9 @@ mod tests {
                 }
             }
             assert!(rests[92 * 720 + 8 * 720..].iter().eq(&without[92 * 720 + 8 * 720..]));
-            // only its tones, the letters, and what is between them
-            let (lo, hi) = if dark { (0x22, 0xFF) } else { (0x0F, 0xFF) };
-            assert!((210..510).all(|x| (0..92).all(|y| { let p = at(&rests, x, y); p >> 16 & 255 == p & 255 && (lo..=hi).contains(&(p & 255)) })));
+            // only its colour, the tray's, the letters', and what is between them
+            let ends = [16, 8, 0].map(|n| { let all = [page, tray, if dark { DARK.ink } else { LIGHT.ink }].map(|c| c >> n & 255); (*all.iter().min().unwrap(), *all.iter().max().unwrap()) });
+            assert!((210..510).all(|x| (0..92).all(|y| { let p = at(&rests, x, y); [16, 8, 0].iter().zip(ends).all(|(n, (lo, hi))| (lo..=hi).contains(&(p >> n & 255))) })));
             assert!(t.kb.row.as_ref().unwrap().next(true, None).is_none(), "{dark}: and then it rests");
             goes(&mut t);
             assert!(!t.kb.tick_at(t.now).1 && row(&mut t, dark) == rests);
@@ -2467,12 +2657,15 @@ mod tests {
             (0..60).for_each(|_| { goes(&mut plain); plain.kb.tick_at(plain.now); });
             assert!(after == row(&mut plain, dark), "{dark}: nothing of it stays");
         }
+        if let Ok(file) = std::env::var("LIQUID") {
+            std::fs::write(file, [format!("P6 720 {} 255\n", film.len() / 2160).as_bytes(), &film].concat()).unwrap();
+        }
         // on the rounder keyboard, whose row is lower, it leaves the keys as much room; and with less movement it is there at once, and gone at once
         fp::look::wear(fp::look::settings_from(&[fp::look::PHONE_BASE, &[("words", "liquid"), ("keyboard", "round"), ("reduce", "on")][..]].concat()));
         let mut t = Types::new(Keyboard::default());
         t.types("ich gehe ");
         t.row();
-        let deep = |v: &[u32]| (0..86).rev().find(|y| at(v, 360, *y) == LIGHT.key).map_or(0, |y| y + 1);
+        let deep = |v: &[u32]| (0..86).rev().find(|y| at(v, 360, *y) == page_of(false)).map_or(0, |y| y + 1);
         assert_eq!(deep(&row(&mut t, false)), 0);
         t.types("navh");
         t.row();
@@ -2491,7 +2684,7 @@ mod tests {
         fp::look::wear(fp::look::settings_from(&[fp::look::PHONE_BASE, &[("words", "liquid")][..]].concat()));
         let mut c = Canvas::new(720, 1600);
         let fonts = Fonts::faceplate();
-        for (each, text) in [(5, "leander"), (8, "leander"), (12, "leander")] {
+        for (each, text) in [(5, "gartenhaus"), (8, "gartenhaus"), (12, "gartenhaus")] {
             let mut t = Types::new(Keyboard::default());
             t.types("geht ");
             let (mut there, mut comes, mut was) = (Vec::new(), 0, false);
@@ -3557,75 +3750,6 @@ mod tests {
         }
     }
 
-    /// The owner, 25 December: "the shift key ... edged lines on its filled out design". Full, the arrow is one shape that ends where its
-    /// line ended; it fills from its middle, swings once and rests. (SHIFT_PICTURE=FILE.ppm: every state on a light key and a dark one.)
-    #[test]
-    fn the_shift_key_fills_in_one_shape_and_swings_once() {
-        const N: usize = 64;
-        let arrow = |full: f32, size: f32| {
-            let mut c = Canvas::new(N, N);
-            c.fill(c.bounds(), 0xFFFF_FFFF);
-            shift_glyph(&mut c, 16.0, 16.0, full, size, 0xFF00_0000);
-            c.px.iter().map(|p| 255 - (p & 255) as i32).collect::<Vec<_>>()
-        };
-        let (line, full) = (arrow(0.0, 1.0), arrow(1.0, 1.0));
-        let mut half_lit = 0;
-        for i in 0..N * N {
-            let (x, y) = (i % N, i / N);
-            // where the line's outer edge is, the full one's is: outside of it nothing, and on it as much
-            let outside = |v: &[i32]| (0..x).all(|k| v[y * N + k] == 0) || (x + 1..N).all(|k| v[y * N + k] == 0);
-            if outside(&line) {
-                assert!((line[i] - full[i]).abs() <= 1, "{x} {y}: {} {}", line[i], full[i]);
-            }
-            // inside there is nothing but ink: a dot is only half lit at the edge
-            let around = [i.wrapping_sub(1), i + 1, i.wrapping_sub(N), i + N].iter().filter(|k| full.get(**k).is_some_and(|v| *v < 128)).count();
-            half_lit += usize::from(full[i] > 0 && full[i] < 255 && around == 0);
-        }
-        assert_eq!(half_lit, 0, "a seam in it");
-        let sum = |full: f32| arrow(full, 1.0).iter().sum::<i32>();
-        let way: Vec<i32> = (0..=20).map(|i| sum(i as f32 / 20.0)).collect();
-        assert!(way.windows(2).all(|w| w[1] >= w[0]) && way[20] > way[0] * 3 / 2, "{way:?}");
-        assert!(arrow(0.4, 1.0)[31 * N + 32] == 255 && arrow(0.0, 1.0)[31 * N + 32] == 0, "from its middle");
-        assert!(arrow(0.0, 1.0) == line && (0..N * N).all(|i| arrow(0.02, 1.0)[i] == line[i]), "and at first there is only the line");
-
-        // pressed: it goes there by itself, asks for frames meanwhile, and then for none
-        let _look = fp::look::hold_worn();
-        let begin = Instant::now();
-        let mut k = Keyboard::default();
-        assert_eq!((k.tick_at(begin).1, k.next_tick()), (false, None), "it rests");
-        k.press(Key::Shift, &mut String::new(), 9);
-        let mut sizes = Vec::new();
-        for ms in (0..1200).step_by(16) {
-            let moves = k.tick_at(begin + Duration::from_millis(ms)).1;
-            assert!(moves || ms > 300, "at {ms}");
-            sizes.push(k.arrow.unwrap());
-            if moves {
-                assert!(k.next_tick().is_some() || ms > 300);
-            }
-        }
-        assert_eq!((k.next_tick(), sizes.last().map(|a| (a.0.value, a.1.value))), (None, Some((1.0, 1.0))));
-        let most = sizes.iter().map(|a| a.1.value).fold(0.0, f32::max);
-        assert!((1.02..1.08).contains(&most) && sizes[13].0.value > 0.95, "{most} {}", sizes[13].0.value);
-        // a letter lets go of it
-        k.press(Key::Char('a'), &mut String::new(), 9);
-        (0..60).for_each(|i| drop(k.tick_at(begin + Duration::from_millis(1300 + 16 * i))));
-        assert_eq!((k.next_tick(), k.arrow.unwrap().0.value), (None, 0.0));
-
-        let Ok(file) = std::env::var("SHIFT_PICTURE") else { return };
-        let mut c = Canvas::new(7 * 96, 2 * 92);
-        for (row, (key, ink)) in [(LIGHT.key, LIGHT.ink), (DARK.key, DARK.ink)].into_iter().enumerate() {
-            c.fill(Rect::new(0, 92 * row as i32, 7 * 96, 92 * (row as i32 + 1)), if row == 0 { 0xFFFF_FFFF } else { 0xFF00_0000 });
-            for (n, (full, size)) in [(0.0, 1.0), (0.25, 0.86), (0.5, 0.94), (0.8, 1.02), (1.0, 1.05), (1.0, 1.0), (0.4, 1.0)].into_iter().enumerate() {
-                let (x, y) = (3.5 + 48.0 * n as f32, 4.0 + 46.0 * row as f32);
-                c.soft_rect(fp::bounds(x, y, OWN.side_key, OWN.key_h), OWN.corner * fp::SCALE, key);
-                shift_glyph(&mut c, x + 20.5, y + 19.25, full, size, ink);
-            }
-        }
-        let mut raw = format!("P6 {} {} 255\n", c.w, c.h).into_bytes();
-        raw.extend(c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
-        std::fs::write(file, raw).unwrap();
-    }
-
     #[test]
     fn shift_capitalises_one_letter_and_lets_go() {
         let mut k = Keyboard::default();
@@ -4017,8 +4141,9 @@ mod tests {
         // and a shift pressed over the full stop's makes it theirs
         let mut k = plain();
         let mut s = two_spaces(&mut k, "hello", QUICK);
-        k.press(Key::Shift, &mut s, 256);
-        k.press(Key::Shift, &mut s, 256);
+        // (not twice so soon that it locks)
+        k.press_at(Key::Shift, &mut s, 256, Instant::now());
+        k.press_at(Key::Shift, &mut s, 256, Instant::now() + 2 * DOUBLE_SHIFT);
         k.press(Key::Back, &mut s, 256);
         assert_eq!(k.shift, Shift::Once);
     }

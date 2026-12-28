@@ -132,6 +132,8 @@ pub struct Mind {
     grid: Grid,
     /// How much German whoever writes here writes.
     pub lean: f32,
+    /// Only German (or only English) is written: words of the other one are none.
+    pub only: Option<bool>,
 }
 
 /// The word at the end of `text` that is being written, and whether it is one the keyboard may think about: not a number, an address, a link, code, or a name with an @.
@@ -439,12 +441,17 @@ struct Maybe {
 
 impl Mind {
     pub fn new(grid: Grid) -> Mind {
-        Mind { beam: Beam::default(), grid, lean: 0.6 }
+        Mind { beam: Beam::default(), grid, lean: 0.6, only: None }
     }
-    /// The keys stand somewhere else from now on.
-    pub fn stands(&mut self, grid: Grid) {
-        self.grid = grid;
-        self.beam.clear();
+    /// One of the two languages alone, or both at once (None).
+    pub fn writes(mut self, only: Option<bool>) -> Mind {
+        self.only = only;
+        self.lean = only.map_or(self.lean, |german| if german { 1.0 } else { 0.0 });
+        self
+    }
+    /// It is a word of what is written.
+    fn here(&self, e: lexicon::Entry) -> bool {
+        self.only.is_none_or(|german| e.rare[usize::from(!german)] != NONE)
     }
 
     /// What was said right before, and in which language.
@@ -466,6 +473,7 @@ impl Mind {
                 german = german.max(0.9);
             }
         }
+        let german = if self.only.is_some() { self.lean } else { german };
         let begins = begins(text);
         let written = words.first().map_or("", |w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''));
         let clean = words.first().is_some_and(|w| w.ends_with(|c: char| c.is_alphanumeric() || c == '\'' || c == ')'));
@@ -482,7 +490,7 @@ impl Mind {
         let node = lex.walk(letters_of(word).into_iter())?;
         let small = word.to_lowercase();
         let mut found = None;
-        for (id, e) in lex.words(node) {
+        for (id, e) in lex.words(node).filter(|w| self.here(w.1)) {
             let text = lex.text(id);
             if text == word {
                 return Some((id, e));
@@ -653,7 +661,7 @@ impl Mind {
             for (id, e) in lex.words(n) {
                 let text = lex.text(id);
                 let same = cut == 0 && more == 0 && exact == Some(node) && text.to_lowercase() == small;
-                if e.never && !same {
+                if e.never && !same || !self.here(e) {
                     continue;
                 }
                 let mut c = cost + TELLS * if cut == 0 { self.says(lex, learned, said, id, &text, e) } else { rare(said.german, e.rare) };
@@ -678,7 +686,7 @@ impl Mind {
                 if at.link != 31 {
                     continue;
                 }
-                let b = lex.words(before).filter(|w| !w.1.never).min_by(|a, b| rare(said.german, a.1.rare).total_cmp(&rare(said.german, b.1.rare)));
+                let b = lex.words(before).filter(|w| !w.1.never && self.here(w.1)).min_by(|a, b| rare(said.german, a.1.rare).total_cmp(&rare(said.german, b.1.rare)));
                 if let Some((b, _)) = b {
                     // (that the two go together speaks for them)
                     let go = lex.after(b).find(|a| a.0 == id).map_or(0.0, |a| (rare(said.german, e.rare) + a.1.ln()).max(0.0) * TELLS);
@@ -708,7 +716,7 @@ impl Mind {
             for (id, _) in lex.after(b).take(40) {
                 let (text, e) = (lex.text(id), lex.entry(id));
                 let l = letters_of(&text);
-                if !e.never && l.len() > letters.len() && l.starts_with(&letters) {
+                if !e.never && self.here(e) && l.len() > letters.len() && l.starts_with(&letters) {
                     put(Maybe { text: dressed(&text), cost: own + TELLS * self.says(lex, learned, said, id, &text, e), whole: f32::MAX, missed: 0.0, dress: false, longer: true, same: false });
                 }
             }
@@ -781,6 +789,8 @@ impl Mind {
         let sure = |m: &Maybe| match (m.dress, known) {
             // (whoever searches finds "schon" as well, and a name is written as its owner likes)
             _ if how == For::Careful && m.dress => f32::MAX,
+            // (whoever writes "schön" with its own key, or holds the letter, does not mean "schon")
+            (true, _) if word.chars().any(|c| !c.is_ascii() && c.is_alphabetic()) => f32::MAX,
             (true, false) => DRESS,
             (true, true) => DRESSED,
             (false, false) => SURE + if how == For::Careful { CAREFUL } else { 0.0 },
@@ -838,7 +848,8 @@ impl Mind {
         if !plain {
             return None;
         }
-        let german = if self.beam.steps.is_empty() { self.lean } else { self.beam.lean }.clamp(0.1, 0.9);
+        let german = if self.beam.steps.is_empty() || self.only.is_some() { self.lean } else { self.beam.lean };
+        let german = if self.only.is_some() { german } else { german.clamp(0.1, 0.9) };
         let node = lex.walk(letters_of(word).into_iter())?;
         let mut out = [0.0; 26];
         for k in lex.kids(node) {
