@@ -44,7 +44,7 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         .collect();
     let mut v = json!({"model":model,"store":false,"stream":true,"input":input,
         "instructions":"You are Violet, a concise text assistant on a Violet phone. You can suggest opening an app when explicitly asked. The phone asks the user first. Never claim a device action has succeeded. You cannot use a Mac, build apps or access personal files."});
-    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Read native_c_api before creating a new single-file C app with prepare_c_app. It compiles on this phone and requires an Install tap. It cannot replace existing apps. Rust compilation and voice transcription are unavailable through chat in this trial.");
+    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Read native_c_api before creating a new single-file C app with prepare_c_app. It compiles on this phone and requires an Install tap. It cannot replace existing apps. Read native_rust_api before creating a new single-file no_std Rust app with prepare_rust_app. It uses the same compile and Install approval path. Cargo, dependencies, native editing and voice transcription are unavailable through chat in this trial.");
     let no_args =
         json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
     let named = json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false});
@@ -52,6 +52,8 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         {"type":"web_search"},
         {"type":"namespace","name":"violet","description":"VioletOS phone tools. Installation and opening require a tap on the phone.","tools":[
             {"type":"function","name":"native_c_api","description":"Read the exact C screen/touch API and native worker limits.","strict":true,"parameters":no_args},
+            {"type":"function","name":"native_rust_api","description":"Read the exact no_std Rust screen/touch ABI and worker limits.","strict":true,"parameters":no_args},
+            {"type":"function","name":"prepare_rust_app","description":"Compile one complete no_std Rust source on the phone and prepare an Install card for a NEW app. No Cargo, dependencies, arbitrary build flags or command paths.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"}},"required":["name","title","source"],"additionalProperties":false}},
             {"type":"function","name":"prepare_c_app","description":"Compile one complete C source on the phone and prepare an Install card for a NEW app. No arbitrary build flags or command paths are accepted.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"}},"required":["name","title","source"],"additionalProperties":false}},
             {"type":"function","name":"list_apps","description":"List installed app names and titles.","strict":true,"parameters":no_args},
             {"type":"function","name":"list_project_history","description":"List Git versions of a phone-owned installed project, newest first. Returns full revision IDs.","strict":true,"parameters":named},
@@ -100,8 +102,14 @@ fn completed(response: &Value, partial: String) -> Result<Reply> {
                     }
                     "list_project_history" => projects::list_history(auth::field(&args, "name")?),
                     "native_c_api" => json!({"source":include_str!("native-c-api.md")}),
-                    "prepare_c_app" if action.is_none() => {
-                        match native::prepare(native::Source::from_args(&args)?) {
+                    "native_rust_api" => json!({"source":include_str!("native-rust-api.md")}),
+                    "prepare_c_app" | "prepare_rust_app" if action.is_none() => {
+                        let language = if item["name"].as_str() == Some("prepare_c_app") {
+                            violet_native_build::Language::C
+                        } else {
+                            violet_native_build::Language::Rust
+                        };
+                        match native::prepare(native::Source::from_args(&args, language)?) {
                             Ok(p) => {
                                 action = Some(Reply::Native(p));
                                 continue;

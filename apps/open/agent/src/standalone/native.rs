@@ -14,6 +14,7 @@ pub struct Source {
     pub name: String,
     pub title: String,
     pub source: String,
+    pub language: violet_native_build::Language,
 }
 pub struct Plan {
     pub source: Source,
@@ -21,11 +22,12 @@ pub struct Plan {
     pub sha256: String,
 }
 impl Source {
-    pub fn from_args(v: &Value) -> super::Result<Self> {
+    pub fn from_args(v: &Value, language: violet_native_build::Language) -> super::Result<Self> {
         let s = Self {
+            language,
             name: super::auth::field(v, "name")?.into(),
             title: super::auth::field(v, "title")?.into(),
-            source: v["source"].as_str().ok_or("Missing C source.")?.into(),
+            source: v["source"].as_str().ok_or("Missing native source.")?.into(),
         };
         if !super::projects::valid_name(&s.name)
             || s.title.len() > 512
@@ -39,7 +41,7 @@ impl Source {
         Ok(s)
     }
     fn value(&self) -> Value {
-        json!({"name":self.name,"title":self.title,"source":self.source,"language":"c","capabilities":[]})
+        json!({"name":self.name,"title":self.title,"source":self.source,"language":self.language,"capabilities":[]})
     }
 }
 fn available(name: &str) -> Result<(), String> {
@@ -77,12 +79,12 @@ pub fn prepare(source: Source) -> Result<Plan, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "Couldn’t start the on-phone C worker.")?;
+        .map_err(|_| "Couldn’t start the on-phone native worker.")?;
     let out = child.stdout.take().ok_or("Missing build output.")?;
     let err = child.stderr.take().ok_or("Missing build diagnostics.")?;
     let stdout = thread::spawn(move || collect(out, violet_native_build::MAX_ELF + 1026));
     let stderr = thread::spawn(move || collect(err, 32768));
-    let data = json!({"language":"c","source":source.source}).to_string();
+    let data = json!({"language":source.language,"source":source.source}).to_string();
     let sent = child
         .stdin
         .take()
@@ -101,7 +103,7 @@ pub fn prepare(source: Source) -> Result<Plan, String> {
         if start.elapsed() > Duration::from_secs(240) {
             let _ = child.kill();
             let _ = child.wait();
-            break Err("On-phone C build timed out.".into());
+            break Err("On-phone native build timed out.".into());
         }
         thread::sleep(Duration::from_millis(50));
     };
@@ -115,7 +117,7 @@ pub fn prepare(source: Source) -> Result<Plan, String> {
         Ok(s) if s.success() => {}
         Ok(_) => {
             return Err(format!(
-                "C build failed: {}",
+                "Native build failed: {}",
                 String::from_utf8_lossy(&errors)
             ))
         }
@@ -140,7 +142,14 @@ pub fn install(plan: &Plan) -> Result<(), String> {
         "caps:\n",
         &[
             ("program", 0o755, plan.elf.as_slice()),
-            ("main.c", 0o644, plan.source.source.as_bytes()),
+            (
+                match plan.source.language {
+                    violet_native_build::Language::C => "main.c",
+                    violet_native_build::Language::Rust => "main.rs",
+                },
+                0o644,
+                plan.source.source.as_bytes(),
+            ),
             ("project.json", 0o644, meta.as_bytes()),
         ],
         true,
@@ -173,15 +182,22 @@ mod tests {
     fn native_names_cannot_target_system_apps() {
         for n in ["agent", "settings", "../bad", "a/b"] {
             assert!(Source::from_args(
-                &json!({"name":n,"title":"C app","source":"int main(){return 0;}"})
+                &json!({"name":n,"title":"C app","source":"int main(){return 0;}"}),
+                violet_native_build::Language::C
             )
             .is_err());
         }
         let s = Source::from_args(
-            &json!({"name":"cqa","title":"C app","source":"#include <stdint.h>\nint main(){return 0;}\n"}),
+            &json!({"name":"cqa","title":"C app","source":"#include <stdint.h>\nint main(){return 0;}\n"}), violet_native_build::Language::C,
         )
         .unwrap();
         assert_eq!(s.value()["language"], "c");
         assert_eq!(s.value()["capabilities"], json!([]));
+        let rust = Source::from_args(
+            &json!({"name":"rustqa","title":"Rust app","source":"#![no_std]\n#![no_main]\n"}),
+            violet_native_build::Language::Rust,
+        )
+        .unwrap();
+        assert_eq!(rust.value()["language"], "rust");
     }
 }

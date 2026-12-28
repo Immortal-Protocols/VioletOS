@@ -12,7 +12,7 @@ This developer branch starts from current main and restores the previous direct-
 | Install | Approved disk-backed bundle installation verified on SGL3 | Broader failure and recovery qualification |
 | Project history | Local Git objects store exact Python source and project metadata after verified install; listing and approved restore available | Broader projects, interruptions and recovery qualification |
 | Original protection | Only matching phone-owned installed source can be replaced | Store source import and private fork setup |
-| Native games | Signed-in phone chat generated, compiled, approved, installed and launched a new single-file C touch app on SGL3 | Native editing/history, Rust through chat, multi-file projects and dependencies |
+| Native games | Signed-in phone chat generated, compiled, approved, installed and launched new single-file C and no_std Rust touch apps on SGL3 | Native editing/history, Cargo/std Rust, multi-file projects and dependencies |
 | Voice input | Prior Whisper Tiny/Base emulator probes exist | Microphone, model packaging and dictation integration |
 | Spoken replies | Existing phone audio output | Local TTS engine and model integration |
 | Device actions | Explicit Open card | Other shared phone tools and app APIs |
@@ -67,3 +67,9 @@ The native build worker now connects to direct phone chat through `native_c_api`
 On SGL3, ChatGPT created Color Squares (`qacnext`), the phone compiled and installed it, Home launched it, and touching swapped its blue/green squares. Orbit Counter still reopened at saved count seven. The first C sample installed but exited at launch; explicit framebuffer field indices were missing from the supplied SDK wording. The wording was corrected and a fresh sample succeeded. The exact first generated-code fault was not independently read back.
 
 Native support is create-only single-file C for this proof. Native source is preserved in its bundle and a separate Agent-owned registry, not yet in Python Git history. Rust, native editing/restore and arbitrary OS development remain outside this tool set. The Mac initially provisioned the separate compiler package, but did not compile or package the generated C app. Agent host tests: 263 passed, two existing ignored.
+
+## Signed-in native Rust follow-up
+
+The same fixed worker now supports direct chat through `native_rust_api` and `prepare_rust_app`. A language enum selects the existing C or Rust worker mode and records the correct source filename/metadata. On SGL3, the signed-in model generated Rust Colors (`qarustnext`), the phone ran Rust and TinyCC successfully, Install was approved, Home launched the exact verified ELF, and touch swapped red/yellow squares. Existing C Color Squares reopened; the Python counter remained at seven and its prior Git history remained present.
+
+This proves new single-file no_std Rust with musl FFI, not Cargo/std, dependencies, native editing, native Git restore, multi-file games or OS builds. The combined C/Rust compiler package was initially provisioned over USB (385,220,608 bytes); generated app compilation, packaging and installation stayed on the phone. No protection was weakened or permanent slot changed. Agent host tests: 263 passed, two existing ignored.
