@@ -258,7 +258,9 @@ impl Chip {
         self.away = false;
     }
     fn after(&self, now: u32, ms: u32) -> bool {
-        now.wrapping_sub(self.since) >= ms
+        // `since` may be later than `now`: a pass reads the clock once, and
+        // `download` notes when a piece went. That is no time, not 49 days.
+        now.wrapping_sub(self.since) as i32 >= ms as i32
     }
     fn fail(&mut self, p: &mut impl Port, reason: u32) {
         self.error = (self.step as u32) << 16 | reason;

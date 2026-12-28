@@ -54,6 +54,8 @@ fn pack(chips: &[(u32, u32, &[u8], &[u8])]) -> Vec<u8> {
 /// at another rate than its own is noise, and one sent before the pulse is lost.
 struct Fake {
     now: u32,
+    /// Some: a real clock, which moves on while a pass runs.
+    moves: Option<std::cell::Cell<u32>>,
     host: u32,
     flow: bool,
     going: Option<Vec<u8>>,
@@ -79,7 +81,7 @@ struct Fake {
 }
 impl Fake {
     fn new() -> Fake {
-        Fake { now: 0, host: 0, flow: false, going: None, until: 0, to_host: VecDeque::new(), supplied: false, awake: false,
+        Fake { now: 0, moves: None, host: 0, flow: false, going: None, until: 0, to_host: VecDeque::new(), supplied: false, awake: false,
             rate: 0, soc: SOC, vendor_event: true, files: vec![], segments: vec![], mode: 3, patch_len: 1000, nvm_len: 0,
             log: vec![], deaf: false, fails: 0, top_rate: 3_200_000, refuse_supply: false, product: 0x0a }
     }
@@ -159,7 +161,9 @@ impl Fake {
     }
 }
 impl Port for Fake {
-    fn now(&self) -> u32 { self.now }
+    fn now(&self) -> u32 {
+        self.now + self.moves.as_ref().map_or(0, |m| { m.set(m.get() + 1); m.get() })
+    }
     fn supplies(&mut self) -> bool { self.supplied = !self.refuse_supply; self.supplied }
     fn baud(&mut self, b: u32) -> bool { assert!(self.going.is_none(), "rate changed under a byte"); self.host = b; true }
     fn flow(&mut self, on: bool) { self.flow = on }
@@ -207,6 +211,22 @@ fn starts_every_kind_of_chip() {
             }
         }
     }
+}
+/// The first handset boot: a millisecond that passed inside one pass put a
+/// step's start after the pass's own time, and that read as a long wait.
+#[test]
+fn time_passing_within_a_pass_is_no_timeout() {
+    let (p, n) = (patch(100_000, 3), nvm(true));
+    let pk = pack(&[(SOC, 10, &p, &n)]);
+    let mut f = Fake { mode: 3, vendor_event: true, patch_len: p.len(), nvm_len: n.len(), moves: Some(Default::default()), ..Fake::new() };
+    let mut c = Chip::new();
+    c.power_on(&mut f);
+    for _ in 0..3000 {
+        c.poll(&mut f, Pack(&pk), None);
+        f.tick(1);
+        assert_eq!((c.tries.min(2), c.error), (!c.on() as u32, 0), "at {:?}", c.step);
+    }
+    assert!(c.on());
 }
 #[test]
 fn changes_only_the_tags_it_means_to() {
