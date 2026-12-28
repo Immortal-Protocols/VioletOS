@@ -1,10 +1,10 @@
 //! Source owned by the phone Agent and installed through the shared bundle path.
 use super::Result;
-use crate::{bundle_install, secure};
+use crate::{bundle_install, secure, twin::TwinBackend};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -59,11 +59,23 @@ impl Project {
     fn value(&self) -> Value {
         json!({"name":self.name,"title":self.title,"source":self.source,"capabilities":self.capabilities})
     }
+    fn manifest(&self) -> String {
+        format!("caps: {}\n", self.capabilities.join(" "))
+    }
+    fn record(&self) -> Value {
+        let mut record = self.value();
+        record["bundle_format"] = json!(1);
+        record
+    }
     pub fn bundle(&self) -> Result<Vec<u8>> {
+        let metadata = self.record().to_string();
         bundle_install::format::encode_with(
             "main.py",
-            &format!("caps: {}\n", self.capabilities.join(" ")),
-            &[("main.py", 0o755, self.source.as_bytes())],
+            &self.manifest(),
+            &[
+                ("main.py", 0o755, self.source.as_bytes()),
+                ("project.json", 0o644, metadata.as_bytes()),
+            ],
             true,
         )
     }
@@ -89,9 +101,7 @@ fn current(name: &str) -> Result<Option<Project>> {
     if !catalog.lines().any(|l| l.split('\t').next() == Some(name)) {
         return Ok(None);
     }
-    Project::from_args(&read(name))
-        .map(Some)
-        .map_err(|_| "Installed source differs. Keep the original app intact.")
+    owned_project(name).map(Some)
 }
 pub fn prepare(p: Project) -> Result<InstallPlan> {
     let old = current(&p.name)?;
@@ -186,46 +196,161 @@ fn list_at(root: &Path) -> Value {
     }
     json!(entries)
 }
-fn owned_installed(root: &Path, name: &str) -> bool {
-    let Ok(installed) = fs::read(format!("/apps/{name}/main.py")) else {
-        return false;
-    };
-    [root.to_path_buf(), root.join("pending")]
-        .iter()
-        .any(|dir| read_at(dir, name).is_ok_and(|p| p.source.as_bytes() == installed))
-}
-pub fn read(name: &str) -> Value {
-    let root = Path::new(ROOT);
-    if !owned_installed(root, name) {
-        return json!({"error":"Installed app does not match the phone-owned source."});
+/// Read the manifest from the installed sealed bundle itself. A file alongside
+/// the source cannot establish which permissions the installer actually used.
+fn bundle_metadata(reader: &mut impl Read) -> Result<bundle_install::format::BundleMeta> {
+    let bad = "Installed bundle metadata is unavailable or invalid.";
+    let mut bytes = vec![0; bundle_install::format::HEADER_SIZE];
+    reader.read_exact(&mut bytes).map_err(|_| bad)?;
+    let header = bundle_install::format::parse_header(&bytes).map_err(|_| bad)?;
+    let end = header.metadata_end().ok_or(bad)? as usize;
+    if end > bundle_install::format::MAX_METADATA as usize {
+        return Err(bad);
     }
-    let installed = fs::read(format!("/apps/{name}/main.py")).unwrap_or_default();
-    for dir in [root.to_path_buf(), root.join("pending")] {
-        if let Ok(p) = read_at(&dir, name) {
-            if p.source.as_bytes() == installed {
-                return p.value();
+    bytes.resize(end, 0);
+    reader
+        .read_exact(&mut bytes[bundle_install::format::HEADER_SIZE..])
+        .map_err(|_| bad)?;
+    bundle_install::format::parse_metadata(&bytes).map_err(|_| bad)
+}
+fn open_installed(name: &str) -> std::io::Result<Box<dyn Read>> {
+    if !valid_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid project name.",
+        ));
+    }
+    crate::twin::SysTwinBackend.open_app(&format!("/apps/{name}"))
+}
+/// Actual sealed bundle metadata, including the manifest used by the installer.
+/// Shared with native project verification; no ordinary manifest file is inferred.
+pub(super) fn installed_metadata(name: &str) -> Result<bundle_install::format::BundleMeta> {
+    let mut reader =
+        open_installed(name).map_err(|_| "Couldn’t inspect installed bundle metadata.")?;
+    bundle_metadata(&mut reader)
+}
+fn verify_bundle(p: &Project, modern: bool, mut reader: impl Read) -> Result<()> {
+    let bad = "Installed app differs from its phone-owned source or permissions.";
+    let meta = bundle_metadata(&mut reader)?;
+    if meta.entrypoint != "main.py"
+        || meta.manifest != p.manifest()
+        || meta.files.len() != if modern { 2 } else { 1 }
+    {
+        return Err(bad);
+    }
+    let names: &[&str] = if modern {
+        &["main.py", "project.json"]
+    } else {
+        &["main.py"]
+    };
+    if names
+        .iter()
+        .any(|name| meta.files.iter().filter(|f| f.path == *name).count() != 1)
+    {
+        return Err(bad);
+    }
+    let metadata = p.record().to_string();
+    let mut files = meta.files;
+    files.sort_by_key(|f| f.offset);
+    let mut at = meta.header.metadata_end().ok_or(bad)? as usize;
+    let mut buffer = [0; 4096];
+    for f in files {
+        let (mode, expected) = match f.path.as_str() {
+            "main.py" => (0o755, p.source.as_bytes()),
+            "project.json" if modern => (0o644, metadata.as_bytes()),
+            _ => return Err(bad),
+        };
+        let flags = if mode & 0o111 != 0 {
+            bundle_install::format::FLAG_EXEC
+        } else {
+            bundle_install::format::FLAG_REG
+        };
+        if f.mode != (0o100000 | mode)
+            || f.flags != flags
+            || f.len as usize != expected.len()
+            || (f.offset as usize) < at
+        {
+            return Err(bad);
+        }
+        while at < f.offset as usize {
+            let n = buffer.len().min(f.offset as usize - at);
+            reader.read_exact(&mut buffer[..n]).map_err(|_| bad)?;
+            at += n;
+        }
+        for expected in expected.chunks(buffer.len()) {
+            reader
+                .read_exact(&mut buffer[..expected.len()])
+                .map_err(|_| bad)?;
+            if &buffer[..expected.len()] != expected {
+                return Err(bad);
+            }
+            at += expected.len();
+        }
+    }
+    Ok(())
+}
+fn owned_project_at(
+    root: &Path,
+    name: &str,
+    mut open: impl FnMut() -> std::io::Result<Box<dyn Read>>,
+) -> Result<Project> {
+    let current = read_record_at(root, name);
+    // A leftover legacy pending record cannot downgrade an already versioned installation.
+    let metadata_required = match &current {
+        Ok((_, modern)) => *modern,
+        Err(_) => path(root, name)?.exists(),
+    };
+    for candidate in [current, read_record_at(&root.join("pending"), name)] {
+        if let Ok((p, modern)) = candidate {
+            if (modern || !metadata_required)
+                && open().is_ok_and(|r| verify_bundle(&p, modern, r).is_ok())
+            {
+                return Ok(p);
             }
         }
     }
-    json!({"error":"Source unavailable."})
+    Err("Installed app does not match the phone-owned project metadata or permissions.")
 }
-fn read_at(root: &Path, name: &str) -> Result<Project> {
+fn owned_project(name: &str) -> Result<Project> {
+    if !valid_name(name) {
+        return Err("Invalid project name.");
+    }
+    let catalog = fs::read_to_string("/apps/.home").map_err(|_| "Couldn’t read installed apps.")?;
+    if !catalog.lines().any(|l| l.split('\t').next() == Some(name)) {
+        return Err("No installed project.");
+    }
+    owned_project_at(Path::new(ROOT), name, || open_installed(name))
+}
+pub fn read(name: &str) -> Value {
+    match owned_project(name) {
+        Ok(p) => p.value(),
+        Err(error) => json!({"error":error}),
+    }
+}
+fn read_record_at(root: &Path, name: &str) -> Result<(Project, bool)> {
     let bytes =
         fs::read(path(root, name)?).map_err(|_| "Project source is unavailable on this phone.")?;
-    let p = Project::from_args(
-        &serde_json::from_slice(&bytes).map_err(|_| "Invalid project source.")?,
-    )?;
+    let record: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid project source.")?;
+    let modern = match record.get("bundle_format") {
+        None => false,
+        Some(v) if v.as_u64() == Some(1) => true,
+        _ => return Err("Unsupported project bundle format."),
+    };
+    let p = Project::from_args(&record)?;
     if p.name != name {
         return Err("Project source identity differs.");
     }
-    Ok(p)
+    Ok((p, modern))
+}
+fn read_at(root: &Path, name: &str) -> Result<Project> {
+    read_record_at(root, name).map(|(p, _)| p)
 }
 fn save_at(root: &Path, p: &Project) -> Result<()> {
     fs::create_dir_all(root).map_err(|_| "Couldn’t save app source.")?;
     let dest = path(root, &p.name)?;
     let staged = dest.with_extension("next");
     let mut f = fs::File::create(&staged).map_err(|_| "Couldn’t save app source.")?;
-    f.write_all(p.value().to_string().as_bytes())
+    f.write_all(p.record().to_string().as_bytes())
         .and_then(|_| f.sync_all())
         .map_err(|_| "Couldn’t save app source.")?;
     drop(f);
@@ -245,18 +370,15 @@ pub fn install(plan: &InstallPlan) -> std::result::Result<(), String> {
     let exists = catalog
         .lines()
         .any(|line| line.split('\t').next() == Some(p.name.as_str()));
-    if exists && !owned_installed(Path::new(ROOT), &p.name) {
+    if exists && owned_project(&p.name).is_err() {
         return Err("Choose a new name to keep the original app intact.".into());
     }
     let pending = Path::new(ROOT).join("pending");
     save_at(&pending, p).map_err(str::to_owned)?;
     let raw = p.bundle().map_err(str::to_owned)?;
     install_payload(&p.name, &p.title, &raw)?;
-    if fs::read(format!("/apps/{}/main.py", p.name))
-        .map_err(|_| "Couldn’t verify installed source.")?
-        != p.source.as_bytes()
-    {
-        return Err("Installed source verification failed.".into());
+    if owned_project(&p.name)?.value() != p.value() {
+        return Err("Installed project verification failed.".into());
     }
     fs::rename(path(&pending, &p.name)?, path(Path::new(ROOT), &p.name)?)
         .map_err(|_| "App installed; source is preserved in pending recovery.")?;
@@ -379,5 +501,109 @@ mod tests {
             .is_err());
         assert!(plan.validate(Some(&a), Some(&"c".repeat(40))).is_err());
         assert!(plan.validate(None, Some(&"b".repeat(40))).is_err());
+    }
+    fn fixture() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "python-ownership-{}",
+            secure::hex(&secure::random::<8>())
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+    fn archived(p: &Project, manifest: &str, metadata: Option<Value>) -> Vec<u8> {
+        let metadata = metadata.map(|v| v.to_string());
+        let mut files = vec![("main.py", 0o755, p.source.as_bytes())];
+        if let Some(m) = &metadata {
+            files.push(("project.json", 0o644, m.as_bytes()));
+        }
+        bundle_install::format::encode_with("main.py", manifest, &files, true).unwrap()
+    }
+    fn owned(root: &Path, p: &Project, archive: &[u8]) -> Result<Project> {
+        owned_project_at(root, &p.name, || {
+            Ok(Box::new(std::io::Cursor::new(archive.to_vec())))
+        })
+    }
+    #[test]
+    fn installed_project_checks_source_metadata_and_actual_bundle_permissions() {
+        let root = fixture();
+        let p = project("counter");
+        save_at(&root, &p).unwrap();
+        assert_eq!(
+            owned(&root, &p, &p.bundle().unwrap()).unwrap().value(),
+            p.value()
+        );
+        for field in ["title", "name", "capabilities", "source"] {
+            let mut foreign = p.record();
+            foreign[field] = if field == "capabilities" {
+                json!(["mic"])
+            } else {
+                json!("changed")
+            };
+            let archive = archived(&p, &p.manifest(), Some(foreign));
+            assert!(
+                owned(&root, &p, &archive).is_err(),
+                "changed metadata field {field}"
+            );
+        }
+        for manifest in ["caps: net\n", "caps: mic\n", "caps: \nserve: apps\n"] {
+            let archive = archived(&p, manifest, Some(p.record()));
+            assert!(
+                owned(&root, &p, &archive).is_err(),
+                "changed encoded manifest {manifest}"
+            );
+        }
+        let mut edited = p.clone();
+        edited.source.push_str("print(2)\n");
+        let archive = archived(&edited, &p.manifest(), Some(p.record()));
+        assert!(owned(&root, &p, &archive).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn fully_matching_pending_project_is_recoverable() {
+        let root = fixture();
+        let old = project("counter");
+        save_at(&root, &old).unwrap();
+        let mut p = old.clone();
+        p.source.push_str("print(2)\n");
+        p.title = "Next phone app".into();
+        p.capabilities.push("net".into());
+        save_at(&root.join("pending"), &p).unwrap();
+        assert_eq!(
+            owned(&root, &p, &p.bundle().unwrap()).unwrap().value(),
+            p.value()
+        );
+        assert_eq!(read_at(&root, &p.name).unwrap().source, old.source);
+        let archive = archived(&p, "caps: camera\n", Some(p.record()));
+        assert!(owned(&root, &p, &archive).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn legacy_projects_keep_exact_source_and_encoded_permissions_without_downgrading_new_records() {
+        let root = fixture();
+        let p = project("counter");
+        fs::write(path(&root, &p.name).unwrap(), p.value().to_string()).unwrap();
+        let legacy = archived(&p, &p.manifest(), None);
+        assert_eq!(owned(&root, &p, &legacy).unwrap().value(), p.value());
+        assert!(owned(&root, &p, &archived(&p, "caps: net\n", None)).is_err());
+        save_at(&root, &p).unwrap();
+        assert!(
+            owned(&root, &p, &legacy).is_err(),
+            "new metadata cannot silently become a legacy app"
+        );
+        fs::create_dir_all(root.join("pending")).unwrap();
+        fs::write(
+            path(&root.join("pending"), &p.name).unwrap(),
+            p.value().to_string(),
+        )
+        .unwrap();
+        assert!(
+            owned(&root, &p, &legacy).is_err(),
+            "a stale legacy pending record cannot downgrade a new installation"
+        );
+        let mut record = p.record();
+        record["bundle_format"] = json!(2);
+        fs::write(path(&root, &p.name).unwrap(), record.to_string()).unwrap();
+        assert!(owned(&root, &p, &p.bundle().unwrap()).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }
