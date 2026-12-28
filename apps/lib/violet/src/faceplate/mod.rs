@@ -7,6 +7,7 @@ pub mod back;
 pub mod building;
 pub mod colours;
 pub mod edge;
+pub mod edges;
 /// What a touch feels like: the six haptic signals, at their moments (src/motion/haptics.js).
 pub mod feel;
 pub mod interactions;
@@ -14,15 +15,51 @@ pub mod look;
 pub mod looks;
 /// (8 Dec) the marker pictures (the design's rough icons), flattened by tools/import_faceplate.py.
 pub mod marks;
+/// Icon sets one can put on the phone (the OS Store has them).
+pub mod sets;
 pub mod orb;
 pub mod parts;
 pub mod scroll;
 pub mod semantics;
+pub mod slider;
 pub mod soft;
 pub mod spring;
 /// (8 Dec) Studio's parts: the page, rows, keys, the places at the foot, the search field, figures.
 pub mod studio;
-/// (8 Dec) the agent's ring (os/ring.js).
+/// What every page of an application is made of: its name, its figure, its groups and rows, a field.
+#[cfg(feature = "net")]
+pub mod kit;
+/// The box that asks before something goes.
+pub mod ask;
+/// The one scale of dark.
+pub mod dark;
+/// Something drawn out of focus: words and signs that come and go.
+pub mod focus;
+/// What moves is drawn once, where it will stand, and carried there: nothing jumps as it comes to rest.
+pub mod carried;
+/// A page with something in front of it.
+pub mod afar;
+/// A light that runs through a word while something goes on.
+pub mod glint;
+/// What lies over words: smoke by day, a little lighter than black at night, and the lens.
+pub mod glass;
+/// What a key does under a finger.
+pub mod touch;
+/// The same for a small round key: its rim flows to the finger.
+pub mod alive;
+/// Words that come one at a time.
+pub mod words;
+/// The first letter of an app that has no sign of its own, in dots.
+pub mod initial;
+/// What one sees while Violet makes something: her own dots put it together.
+pub mod made;
+/// The flower that grows while Violet builds an app.
+pub mod flower;
+/// An application leads to Violet, who comes out of what was touched.
+pub mod leads;
+/// A black liquid that branches, joins and parts.
+pub mod branch;
+/// Violet's ring, in all its states.
 pub mod ring;
 pub mod themes;
 pub mod tokens;
@@ -32,8 +69,13 @@ pub mod voice;
 /// Round 23: the soft edge at the top of a scrolling window (`fp-screen window`).
 pub mod window;
 
-pub mod swipe;
+#[cfg(feature = "net")]
+pub mod taken;
 pub mod tape;
+/// A page under a finger that swipes it back.
+pub mod swipe;
+/// Such a finger, for the tests of the applications.
+pub mod swiped;
 pub const OPEN_REQUEST: &str = "/tmp/.faceplate-open";
 pub const AGENT_SEND: &str = "/tmp/.faceplate-send";
 
@@ -51,8 +93,11 @@ pub fn sound_of(app: &str) -> Option<f32> {
     crate::sys(&format!("get sound.{app}")).trim().parse::<u32>().ok().map(|n| n.min(255) as f32 / 255.0)
 }
 
-/// Image apps ask Home to open a catalog entry, without gaining the system capability.
+/// Image apps ask Home to open a catalog entry, without gaining the system capability. (Violet comes out of what was touched, over this page: leads.rs.)
 pub fn request_open(name: &str) -> std::io::Result<()> {
+    if name == "agent" && leads::to(name) {
+        return Ok(());
+    }
     if name.is_empty()
         || name.len() > 64
         || !name
@@ -154,6 +199,13 @@ pub fn bounds(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::new(px(x), px(y), px(x + w), px(y + h))
 }
 
+/// Draw what stands in a box whose upper edge is at `y` now: one that rides on the keyboard, or is on its way, and stands on half a point on every other picture. A line of
+/// words is set on whole points (`Canvas::shifted`) and would step against its box there by a pixel, back and forth; in here it keeps its place in it, to the pixel.
+pub fn riding<R>(cv: &mut Canvas, y: f32, draw: impl FnOnce(&mut Canvas) -> R) -> R {
+    let rests = y - cv.shift_y() as f32 / SCALE;
+    cv.shifted(px(rests) - px(rests.floor()), draw)
+}
+
 /// A box: one rounded rectangle with the corner of a key (8, or 16 when corners are round).
 pub fn plate(canvas: &mut Canvas, rect: Rect, fill: Color) {
     canvas.round_rect(rect, look().corner.key * SCALE, fill)
@@ -221,6 +273,12 @@ impl Typography {
             / SCALE
     }
 
+    /// Where each letter of a line ends, one after the other: its place in the text, and how far along the line that is.
+    pub fn steps(&self, style: impl Into<Style>, value: &str, mut each: impl FnMut(usize, f32)) {
+        let style = style.into();
+        self.face(&style).steps(value, style.tracking_em * style.size * SCALE, |at, wide| each(at, wide / SCALE));
+    }
+
     /// x and top refer to the CSS line box, not the glyph's ink box.
     pub fn label(
         &self,
@@ -233,18 +291,7 @@ impl Typography {
     ) {
         let style = style.into();
         let face = self.face(&style);
-        // The line box as the reference's browser lays it out: ascent and descent rounded to
-        // whole logical pixels, the leading shared above and below, the upper half rounded down.
-        let (ascent, descent) = face.line_metrics();
-        let (ascent, descent) = ((ascent / SCALE).round(), (descent / SCALE).round());
-        // A line that begins on half a pixel is set on the next whole one, as the browser sets it.
-        // That rule is applied where the line stands at rest, and the line is then moved by
-        // the canvas's whole-device-pixel shift (a list's snapped scroll, a sheet on its way):
-        // so it moves with its box pixel for pixel instead of in steps of a whole logical
-        // pixel (with no shift this is the rule as it was, bit for bit).
-        let shift = canvas.shift_y();
-        let rest = if shift == 0 { top } else { top - shift as f32 / SCALE };
-        let baseline = px((rest + ((style.line - (ascent + descent)) / 2.0).floor() + ascent + 0.5).floor()) + shift;
+        let baseline = baseline(&face, &style, top, canvas.shift_y());
         face.draw_run(
             canvas,
             value,
@@ -254,6 +301,21 @@ impl Typography {
             style.tracking_em * style.size * SCALE,
             true,
         );
+    }
+
+    /// Only the letters `part` of the line `value`, each exactly where `label` puts it with all the others.
+    #[allow(clippy::too_many_arguments)]
+    pub fn label_part(&self, canvas: &mut Canvas, style: impl Into<Style>, value: &str, part: std::ops::Range<usize>, x: f32, top: f32, color: Color) {
+        let style = style.into();
+        let face = self.face(&style);
+        face.draw_part(canvas, value, px(x), baseline(&face, &style, top, canvas.shift_y()), color, style.tracking_em * style.size * SCALE, part);
+    }
+
+    /// Of a line whose box begins at `top`: the row of the glass its letters stand on, as `label` puts them there, and how high a capital is
+    /// (device pixels).
+    pub(crate) fn capital(&self, style: &Style, top: f32, shift: i32) -> (i32, f32) {
+        let face = self.face(style);
+        (baseline(&face, style, top, shift), face.capital())
     }
 
     /// The same line set so that it ends at `right`.
@@ -271,10 +333,19 @@ impl Typography {
     /// Shorten a line with an ellipsis until it is no wider than `width`.
     pub fn fit(&self, style: impl Into<Style>, value: &str, width: f32) -> String {
         let style = style.into();
+        // (letter by letter from its end, and measured whole for each of them: the list of the notes, which says of every one how it goes on, took seconds for long ones.
+        // What is far beyond the end of the room is not even looked at)
+        let many = 64 + (width.max(0.0) / (0.12 * style.size)) as usize;
+        let value = match value.char_indices().nth(many) {
+            Some((at, _)) if self.width(style, &value[..at]) > width + 2.0 * style.size => &value[..at],
+            _ => value,
+        };
         if self.width(style, value) <= width {
             return value.to_string();
         }
-        let mut text = value.to_string();
+        let mut end = None;
+        self.steps(style, value, |at, wide| if wide > width + 2.0 * style.size { end = end.or(Some(at)) });
+        let mut text = value[..end.unwrap_or(value.len())].to_string();
         while crate::emoji::pop(&mut text) && !text.is_empty() {
             let trial = text.trim_end().to_string() + "…";
             if self.width(style, &trial) <= width {
@@ -285,8 +356,27 @@ impl Typography {
     }
 }
 
-/// The 48 by 2 footer mark in the handset shell.
+/// Where the letters of a line stand whose line box begins at `top`, in device pixels.
+fn baseline(face: &Face, style: &Style, top: f32, shift: i32) -> i32 {
+    // The line box as the reference's browser lays it out: ascent and descent rounded to
+    // whole logical pixels, the leading shared above and below, the upper half rounded down.
+    let (ascent, descent) = face.line_metrics();
+    let (ascent, descent) = ((ascent / SCALE).round(), (descent / SCALE).round());
+    // A line that begins on half a pixel is set on the next whole one, as the browser sets it.
+    // That rule is applied where the line stands at rest, and the line is then moved by
+    // the canvas's whole-device-pixel shift (a list's snapped scroll, a sheet on its way):
+    // so it moves with its box pixel for pixel instead of in steps of a whole logical
+    // pixel (with no shift this is the rule as it was, bit for bit).
+    let rest = if shift == 0 { top } else { top - shift as f32 / SCALE };
+    px((rest + ((style.line - (ascent + descent)) / 2.0).floor() + ascent + 0.5).floor()) + shift
+}
+
+/// The 48 by 2 mark at the foot of the glass, in the looks before Studio. (In Studio some applications had it and some did not, 6 under a key that itself stands 12 from the glass; no page
+/// of the canvas has one, and the way Home is known. 27 December: none has it.)
 pub fn home_indicator(canvas: &mut Canvas) {
+    if studio::on() {
+        return;
+    }
     let bounds = bounds(
         (tokens::device::HANDSET.width - tokens::space::S48) / 2.,
         tokens::device::HANDSET.height - tokens::space::S4 - tokens::space::S2,
@@ -823,6 +913,20 @@ fn beside_clip(canvas: &Canvas, x: f32, y: f32, side: f32) -> bool {
     bounds(x, y, side, side).inset(-room).touches(canvas.clip())
 }
 
+/// The lines of a small icon on a field of 24 (icons.json). Three that only the map has, a chemist's pill, the shield of the police and a hill, have none there, and so they were dots
+/// whatever the look: theirs are ours. (27 December, the owner: "we won't have these dotted icons, so never use them".)
+pub fn lines(name: &str) -> &'static [(char, &'static [f32])] {
+    match name {
+        "pill" => &[('l', &[13.18, 5.58, 5.58, 13.18]), ('a', &[8.2, 15.8, 3.7, 135.0, 315.0]), ('l', &[10.82, 18.42, 18.42, 10.82]), ('a', &[15.8, 8.2, 3.7, 315.0, 135.0]), ('l', &[9.38, 9.38, 14.62, 14.62])],
+        "shield" => &[(
+            'g',
+            &[12.0, 3.6, 18.6, 6.0, 18.6, 11.4, 18.26, 13.88, 17.31, 16.04, 15.88, 17.85, 14.07, 19.31, 12.0, 20.4, 9.93, 19.31, 8.12, 17.85, 6.69, 16.04, 5.74, 13.88, 5.4, 11.4, 5.4, 6.0],
+        )],
+        "peak" => &[('g', &[3.2, 18.6, 9.6, 6.6, 13.2, 13.2, 15.2, 10.2, 20.8, 18.6])],
+        _ => art::line(name),
+    }
+}
+
 /// A small icon (icons.json) in a box `side` square at (x, y): dots on a 9 by 9 matrix,
 /// centred on what is lit, or drawn lines when the system's icons are `line`. The transport
 /// symbols are always solid shapes.
@@ -836,8 +940,8 @@ pub fn icon(canvas: &mut Canvas, name: &str, x: f32, y: f32, side: f32, color: C
         return;
     }
     let settings = &look().settings;
-    if art::SOLID.contains(&name) || (settings.is("icons", "line") && !art::line(name).is_empty()) {
-        drawing(canvas, art::line(name), x, y, side, stroke(side), color);
+    if art::SOLID.contains(&name) || (settings.is("icons", "line") && !lines(name).is_empty()) {
+        drawing(canvas, lines(name), x, y, side, stroke(side), color);
         return;
     }
     let Some(rows) = art::symbol(name) else { return };
@@ -901,31 +1005,63 @@ pub fn numerals_width(value: &str, height: f32) -> f32 {
 }
 
 /// The picture an application's name stands for now: Notes has five to choose from,
-/// and `ladybird`/`bitchat` map to their Faceplate icons (`browser`/`messages`).
+/// and those that are opened by another name than their picture has get that one (`ladybird` is the browser).
 pub fn picture_name(name: &str) -> String {
     match name {
-        "notes" => {
+        "notes" | "faceplate-notes" => {
             let choice = look().settings.get("notesIcon");
-            if choice != "page" { format!("notes-{choice}") } else { name.to_string() }
+            if choice != "page" { format!("notes-{choice}") } else { "notes".to_string() }
         }
         "ladybird" => "browser".to_string(),
-        "bitchat" => "messages".to_string(),
+        "bitchat" | "buzz" => "messages".to_string(),
+        "locomo" => "music".to_string(),
+        "violet-repos" => "store".to_string(),
+        "obskura" => "camera".to_string(),
+        // (it is a planet with a ring that one turns)
+        "violet3d" => "orbit".to_string(),
         _ => name.to_string(),
     }
 }
 
+/// Whether there is a picture for an application at all: its owner's, or one that came with the phone.
+pub fn has_picture(name: &str) -> bool {
+    let of = picture_name(name);
+    look().own_icon(name).is_some() || marks::film(&of).is_some() || art::film(&of).is_some() || art::small(&of).is_some()
+}
+
+/// What of the marker's stands for the picture `name` now, where its owner has drawn none: in Studio always something, for there is nothing in dots there (initial.rs: ours, else its letter; the
+/// first of `name`, unless that says itself which one: "letter/T"). In the looks before it only where a marker set is on and has drawn it.
+fn drawn(name: &str) -> Option<String> {
+    let settings = &look().settings;
+    let is = (settings.studio() || marks::on(settings.get("iconTheme"))).then(|| initial::marker(name)).flatten();
+    is.or_else(|| (settings.studio() && !name.is_empty()).then(|| initial::written("", name)))
+}
+/// What is drawn for the picture `name` now, by a name of its own: the same for two that look the same, and another one when it changes.
+pub(crate) fn drawn_as(name: &str) -> String {
+    if look().own_icon(name).is_some() { format!("own/{name}") } else { drawn(name).unwrap_or_else(|| picture_name(name)) }
+}
+/// Whether an application's picture is a drawn sign now, and not a picture its owner has drawn.
+pub fn is_drawn(name: &str) -> bool {
+    look().own_icon(name).is_none() && drawn(name).is_some()
+}
+
 /// An application's picture in a box `side` square whose top left is (x, y), held where
-/// `hold` says by what is lit in its rest frame. At 32 and under it is the 9 by 9 form, one
+/// `hold` says by what is lit in its rest frame. In Studio it is a drawn sign (`drawn`), or what its owner drew, as one shape. In the looks before it, in dots: at 32 and under it is the 9 by 9 form, one
 /// still picture; above, the film's frame `frame`. In the pixel theme it is cut in pixels.
 #[allow(clippy::too_many_arguments)]
 pub fn picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, hold: (Hold, Hold), color: Color, live: Option<&Live>) {
     let own = look().own_icon(name).copied();
+    // (8 Dec) in a marker set the design's own drawings, where there is one for this picture
+    // (a picture its owner has drawn comes before all of them: with the marker sets on, the Icons application said that it was given, and nothing changed anywhere)
+    if own.is_none() && drawn(name).is_some_and(|sign| marks::draw(canvas, &sign, frame, x * SCALE, y * SCALE, side * SCALE, color)) {
+        return;
+    }
     let name = picture_name(name);
     let settings = &look().settings;
-    // (8 Dec) in a marker set the design's own drawings, where there is one for this picture
-    // (Notes' picture is chosen among five; the marker sets draw one, `notes`)
-    let marked = if marks::film(&name).is_some() { name.as_str() } else { name.split('-').next().unwrap_or(&name) };
-    if marks::on(settings.get("iconTheme")) && marks::draw(canvas, marked, frame, x * SCALE, y * SCALE, side * SCALE, color) {
+    if settings.studio() {
+        if let Some(own) = own.filter(|_| beside_clip(canvas, x, y, side)) {
+            initial::cells(canvas, &own_frame(&own, frame), x, y, side, color);
+        }
         return;
     }
     let pixel = settings.is("iconTheme", "pixel") && name != "build";
@@ -1043,13 +1179,11 @@ pub fn application_picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32
 /// While its application is doing something it loops frames 1 … n − 1 at a constant rate.
 pub fn film_frame_with(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64) -> usize {
     let own = look().own_icon(name).is_some();
-    let name = picture_name(name);
-    // (8 Dec) a marker picture draws itself once (interactions.artIcons.drawOnce), then either plays its
-    // film for as long as it is shown (the flag, the record, the voice …) or rests and, now and then,
-    // boils (9 Dec: as dots.js plays it, marks::at)
-    if let Some(at) = mark_at(&name, own, elapsed_ms, running, rest_ms) {
+    // (a picture of drawings draws itself, plays for a moment and stands still: marks.rs `plays`)
+    if let Some(at) = mark_at(name, own, elapsed_ms, running, false) {
         return at.0;
     }
+    let name = picture_name(name);
     let (fps, count) = if own {
         (OWN_FPS, OWN_STEPS + 1)
     } else {
@@ -1079,25 +1213,23 @@ pub fn film_frame_with(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64)
     0
 }
 
-/// A marker picture's frame `elapsed_ms` in and how long until the next (marks::at), for a picture
-/// the marker set draws; None for any other (and for an owner's own picture).
-fn mark_at(name: &str, own: bool, elapsed_ms: f64, running: bool, rest_ms: f64) -> Option<(usize, Option<f64>)> {
-    if own || !marks::on(look().settings.get("iconTheme")) {
-        return None;
-    }
-    let base = name.split('-').next().unwrap_or(name);
-    let (key, (fps, count, from, turns)) = marks::film(name).map(|f| (name, f)).or_else(|| marks::film(base).map(|f| (base, f)))?;
+/// A marker picture's frame `elapsed_ms` in and how long until the next (marks::plays), for a picture
+/// the marker set draws; None for any other (and for an owner's own picture). `running`: something goes on, and it moves as long as
+/// that. `anew`: it stood there already.
+fn mark_at(name: &str, own: bool, elapsed_ms: f64, running: bool, anew: bool) -> Option<(usize, Option<f64>)> {
+    let sign = if own { None } else { drawn(name) }?;
+    let (fps, count, from, _) = marks::film(&sign)?;
     if count < 2 || look().settings.is("reduce", "on") {
         return Some((0, None));
     }
-    Some(marks::at(key, fps, count, from, turns || running, elapsed_ms, rest_ms > 0.0))
+    Some(if running { marks::at(&sign, fps.min(marks::STEPS), count, from, true, elapsed_ms, false) } else { marks::plays(fps, count, from, anew, elapsed_ms) })
 }
 
-/// For a picture the marker set draws: how long (ms) until it shows another frame than it does
-/// `elapsed_ms` in (None: it holds still from here); the outer None for any other picture.
-pub fn mark_next(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64) -> Option<Option<f64>> {
+/// For a picture the marker set draws: the frame it shows `elapsed_ms` in, and how long (ms) until it shows another one (None: it
+/// holds still from here); None for any other picture.
+pub fn mark_film(name: &str, elapsed_ms: f64, running: bool, anew: bool) -> Option<(usize, Option<f64>)> {
     let own = look().own_icon(name).is_some();
-    mark_at(&picture_name(name), own, elapsed_ms, running, rest_ms).map(|(_, next)| next)
+    mark_at(name, own, elapsed_ms, running, anew)
 }
 
 /// Home's rest between plays (`rest="3"` on its tiles with motion always; 0: they play once).
@@ -1112,6 +1244,48 @@ pub fn film_frame(name: &str, elapsed_ms: f64, running: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In Studio no small icon is made of dots: each that there is in dots there is in lines.
+    #[test]
+    fn every_small_icon_is_there_in_lines() {
+        let all = include_str!("art.rs");
+        let from = all.find("pub fn symbol(").unwrap();
+        let names: Vec<&str> = all[from..].lines().skip(2).map_while(|l| l.trim().strip_prefix('"')).filter_map(|l| l.split('"').next()).collect();
+        assert!(names.len() > 100, "{}", names.len());
+        let none: Vec<&&str> = names.iter().filter(|n| art::symbol(n).is_none() || lines(n).is_empty()).collect();
+        assert!(none.is_empty(), "{none:?}");
+    }
+
+    /// A long line is cut where it always was, and at once: what does not fit by far is not measured letter by letter.
+    #[test]
+    fn a_long_line_is_cut_at_once_and_in_the_same_place() {
+        let f = Typography::load();
+        let by_letter = |style: Style, value: &str, width: f32| {
+            let mut text = value.to_string();
+            if f.width(style, value) <= width {
+                return text;
+            }
+            while crate::emoji::pop(&mut text) && !text.is_empty() {
+                let trial = text.trim_end().to_string() + "…";
+                if f.width(style, &trial) <= width {
+                    return trial;
+                }
+            }
+            "…".into()
+        };
+        let words = "Pump behind the school works again. Bring the blue canister, größer als sonst, AV To 👨‍👩‍👧 and 🙂🙂 more";
+        let gaps = format!("Water{}then more of it, and a good deal more than fits", " ".repeat(60));
+        for style in [studio::text_style(), t().caption.into(), t().heading.into(), t().stamp.into()] {
+            for text in [words.to_string(), words.repeat(3), gaps.clone(), " ".repeat(90), "i".repeat(200), "🙂".repeat(80)] {
+                for width in [0.0, 7.0, 30.0, 61.5, 140.0, 280.0, 336.0] {
+                    assert_eq!(f.fit(style, &text, width), by_letter(style, &text, width), "{text} in {width}");
+                }
+            }
+        }
+        // (and however long it is, it costs what its room holds)
+        let (long, at) = (words.repeat(4000), std::time::Instant::now());
+        assert!((0..20).all(|_| f.fit(studio::text_style(), &long, 280.0).ends_with('…')) && at.elapsed().as_millis() < 400, "{:?}", at.elapsed());
+    }
 
     #[test]
     fn a_picture_of_the_owners_gathers_from_the_middle_and_reads_small_at_nine_dots() {

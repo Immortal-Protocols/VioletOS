@@ -47,69 +47,49 @@ pub enum Shift {
 /// A finger that is down.
 #[derive(Clone, Copy, Debug)]
 struct Held {
-    /// The key it will write, or act on; none once it has slid off the top of the tray.
+    /// The key it will write, or act on; none once it has slid off the top of the tray, or off the key at its foot.
     key: Option<Key>,
     /// Where it came down and where it was last seen, in logical pixels of the tray.
     from: (f32, f32),
     last: (f32, f32),
-    /// It has slid: from then on it takes the letter under it, with no weighing.
+    /// It has slid: from then on it takes the letter under it, with no weighing. (Of one that leads the caret: it has set off.)
     aimed: bool,
     /// When delete repeats next.
     repeat: Option<Instant>,
     /// From when a held delete takes whole words.
     words: Option<Instant>,
-    /// Only fields with a movable caret defer Space until lift.
-    space: Option<SpaceDrag>,
     /// It has slid off the top of the tray: nothing is written, even if it comes back.
     gone: bool,
-}
-
-const SPACE_HOLD: Duration = Duration::from_millis(180);
-const CARET_STEP: f32 = 8.0; // logical pixels
-
-#[derive(Clone, Copy, Debug)]
-struct SpaceDrag {
-    down: Instant,
-    /// During a scrub, keep the fractional step and the time of the last sample.
-    scrub: Option<(f32, Instant)>,
-}
-
-impl SpaceDrag {
-    fn moved(&mut self, from: (f32, f32), last_x: f32, at: (f32, f32),
-             now: Instant, text: &str, caret: &mut usize) -> bool {
-        let mut remaining = if let Some((left, last)) = self.scrub {
-            let dx = at.0 - last_x;
-            let dt = now.saturating_duration_since(last).as_secs_f32().max(0.008);
-            // Start with fine control. A quick sweep can cover twice as much text.
-            left + dx * if dx.abs() / dt > 480.0 { 2.0 } else { 1.0 }
-        } else {
-            let dx = at.0 - from.0;
-            if now.saturating_duration_since(self.down) <= SPACE_HOLD
-                || dx.abs() < CARET_STEP || dx.abs() < (at.1 - from.1).abs() {
-                return false;
-            }
-            dx
-        };
-        while remaining.abs() >= CARET_STEP {
-            let next = if remaining < 0.0 {
-                crate::emoji::last_start(&text[..*caret])
-            } else {
-                crate::text::cluster_ends(&text[*caret..]).next().map(|len| *caret + len)
-            };
-            // No extra ticks or distance to unwind when the finger reverses at an edge.
-            let Some(next) = next else { remaining = 0.0; break };
-            *caret = next;
-            fp::feel::haptic("tick");
-            remaining -= CARET_STEP.copysign(remaining);
-        }
-        self.scrub = Some((remaining, now));
-        true
-    }
+    /// It came down on a space bar that is written as it lifts.
+    space: bool,
+    /// It leads the caret, since then.
+    since: Option<Instant>,
+    /// From when on that leads the caret: never, once the finger went further than `STILL`.
+    leads: Option<Instant>,
+    /// That moment has come, and all that waited to be heard then has been heard.
+    sure: bool,
 }
 
 impl Held {
-    fn on_lift(self) -> Option<Key> {
-        self.key.filter(|&k| is_letter(k) || (k == Key::Space && self.space.is_some_and(|s| s.scrub.is_none())))
+    /// It leads the caret by now, has led it nowhere, and has only just begun to: that was a tap.
+    fn only_slow(&self, now: Instant) -> bool {
+        !self.aimed && self.since.is_some_and(|at| now.saturating_duration_since(at) <= SLOW)
+    }
+    /// How far a finger that is at (x, y) now has led the caret: what goes beyond the place it rested on.
+    fn leads_by(&mut self, x: f32, y: f32) -> (f32, f32) {
+        self.last = (x, y);
+        let (dx, dy) = (x - self.from.0, y - self.from.1);
+        if self.aimed {
+            return (dx, dy);
+        }
+        let far = dx.hypot(dy);
+        if far <= RESTS {
+            return (0.0, 0.0);
+        }
+        // (it sets off from the edge of that place, without a jump)
+        self.aimed = true;
+        self.from = (self.from.0 + dx / far * RESTS, self.from.1 + dy / far * RESTS);
+        (x - self.from.0, y - self.from.1)
     }
 }
 
@@ -140,6 +120,21 @@ pub struct Keyboard {
     last_space: Option<Instant>,
     /// Shift is on because a sentence ended, not because it was pressed: delete lets it go.
     auto_shift: bool,
+    /// The arrow on the shift key on its way: how full it is and how large (`tick` moves it; before the first one it rests).
+    arrow: Option<(fp::spring::Motion, fp::spring::Motion)>,
+    /// The space bar, held, leads the caret (`leading`).
+    leading: bool,
+    /// How far the finger has led it, and where it was in the last moments (`ROLLS`).
+    led: Option<(f32, f32)>,
+    way: Vec<(Instant, (f32, f32))>,
+    /// Where that was at the last touch, what of it has not become a step yet, and when (`touch_with_caret`).
+    scrub: Option<(f32, f32, Instant)>,
+    /// That finger has lifted, and so many turns are left in which `lead` still says where the caret is to stay.
+    lifts: u8,
+    /// When a finger lifted last from a key.
+    lifted: Option<Instant>,
+    /// How far its letters have gone meanwhile: 0, all of them are there.
+    bare: fp::spring::Motion,
 }
 
 // The proportions (the reference's keyboard.js): the gap is a fifth of a key, rows are twice
@@ -152,23 +147,35 @@ pub struct Keyboard {
 // 360 (faceplate os/interactions.js › keyboard): keys 30 x 38.5, 5.4 apart, rows 9.85 apart, 6 at the
 // sides, 20 above the keys and 14 under them; shift and delete 41 wide, 12.2 from the letters
 // (the numbers are the generated `fp::interactions::keyboard`)
-const GAP: f32 = ik::GAP;
+// (28 December, the owner: "look at the iPhone's keyboard and refine ours: roundness, spacing, padding, all of that". Measured again in iOS 27, at 360: keys 30 x 38.4, corners 8, rows 9.9 apart, every key
+// in one tone, letters 22.4. Ours are that and rounder, higher, and closer to each other: 897 of the canvas)
+const GAP: f32 = 4.6;
 const SIDE: f32 = ik::SIDE;
 const KEY_W: f32 = (device::HANDSET.width - 2.0 * SIDE - 9.0 * GAP) / 10.0;
-const KEY_H: f32 = ik::KEY[1];
-const ROW_GAP: f32 = ik::ROW_GAP;
-const PAD_TOP: f32 = ik::TOP;
-const PAD_BOTTOM: f32 = ik::BOTTOM;
-const SIDE_KEY: f32 = ik::SIDE_KEY;
-const SIDE_GAP: f32 = ik::SIDE_GAP;
-/// The callout joined to its key (the iPhone's balloon): its head `BALLOON` wide and high, flaring out
-/// of the key over `NECK`, its corner `BALLOON_R`, the letter `BALLOON_LETTER` px; it keeps `EDGE` from
-/// the screen's sides
-const BALLOON: (f32, f32) = (ik::balloon::WIDTH, ik::balloon::HEIGHT);
-const NECK: f32 = ik::balloon::NECK;
-const BALLOON_R: f32 = ik::balloon::CORNER;
-const BALLOON_LETTER: f32 = ik::balloon::LETTER;
-const EDGE: f32 = ik::balloon::EDGE;
+const KEY_H: f32 = 42.0;
+const ROW_GAP: f32 = 8.0;
+/// Over the first row, and under the last.
+pub const PAD_TOP: f32 = 14.0;
+pub const PAD_BOTTOM: f32 = 12.0;
+const SIDE_KEY: f32 = 42.5;
+/// (the third row's letters stand a column and a half in)
+const SIDE_GAP: f32 = 1.5 * (KEY_W + GAP) - SIDE_KEY;
+/// The letters, and the words and figures on the other keys.
+pub const LETTER: f32 = 22.0;
+pub const WORD: f32 = ik::FN_LETTER;
+/// The letter over a finger (version 14 of the canvas, 396): one soft shape that grows out of its key. Its head is `HEAD` wide and high, with
+/// round shoulders of `HEAD_R`, and begins `OVER` over the key; from `NECK.0` over its foot to `NECK.1` under the key's top its sides run into
+/// the key's, in one curve each. A letter of `HEAD_LETTER` has 13 round it; the head keeps `EDGE` from the screen's sides.
+/// (It was 51 by 50 with corners of 10 and a neck of 10, and stood in a haze. 25 December, the owner: "the keyboard ... can have better,
+/// smoother edges and padding on the touch when clicking a letter".)
+const HEAD: (f32, f32) = (54.0, 56.0);
+const HEAD_R: f32 = 22.0;
+const OVER: f32 = 12.0;
+const NECK: (f32, f32) = (16.0, 14.0);
+const HEAD_LETTER: f32 = 30.0;
+const EDGE: f32 = 5.0;
+/// A pressed key, and the shape over it: one tone darker than the keys (lighter on the agent's black).
+const PRESSED: u32 = 0xFFDE_DEDE;
 pub const HEIGHT: f32 = PAD_TOP + 4.0 * KEY_H + 3.0 * ROW_GAP + PAD_BOTTOM + device::HANDSET.safe_bottom;
 pub const TOP: i32 = ((device::HANDSET.height - HEIGHT) * fp::SCALE) as i32;
 /// The tray's two top corners (device px): a key's corner plus the room between the keys and
@@ -180,12 +187,35 @@ const LIFT: f32 = 2.0;
 /// A finger that has travelled this far since it came down is aiming again.
 const AIM: f32 = 6.0;
 /// The letter above the finger stays this long after the finger has lifted.
-const LINGER: Duration = Duration::from_millis(40); // (9 Dec: the iPhone's callout is gone ~40 ms after the finger)
-const REPEAT_AFTER: Duration = Duration::from_millis(400);
+const LINGER: Duration = Duration::from_millis(60);
+/// A space bar held this long leads the caret, if the finger stayed within `STILL` of where it came down; and so much later where it came down right after another key, in
+/// the middle of a word. (27 December 2026, the owner: "the curosr somteims is atuoamtically swithcing when you just very slightly tap the spacebar". An iPhone takes
+/// 0.375 within 16 of its points, and 0.4 more if a key was lifted in the last 0.375.)
+const LEAD_AFTER: Duration = Duration::from_millis(350);
+const LEAD_LATER: Duration = Duration::from_millis(400);
+const STILL: f32 = 8.0;
+/// So long before that it asks to be woken: an application that was busy with a picture has not heard yet that the finger lifted. It hears that first.
+const HEARS: Duration = Duration::from_millis(12);
+/// One that lifts so soon after that, and has led nothing yet, was a slow tap: the space is written all the same.
+const SLOW: Duration = Duration::from_millis(250);
+/// A finger that rests is never quite still. One that leads sets off with what goes beyond this; and as it lifts it rolls: what it did in its last moment is not meant, if
+/// that was no more than so far.
+const RESTS: f32 = 3.0;
+const ROLLS: (Duration, f32) = (Duration::from_millis(60), 5.0);
+/// From the space bar a finger slides to a letter it is on, not to one it is only near to, and no nearer than this to where it came down.
+const LEAVES: f32 = 12.0;
+/// One that gets from it to a letter in one step of this, or from a letter to it, is another finger: the middles of the two rows lie 48 apart.
+const HOPS: f32 = 28.0;
+/// So far the finger goes for one sign, in a field that has only a caret (`touch_with_caret`).
+const CARET_STEP: f32 = 8.0;
+/// The keys' letters go in this time while the caret is led, and come back.
+const BARES: fp::tokens::Spring = fp::spring::spring(0.16, 1.0);
+/// Delete that is held goes on by itself from here on. (Until 27 December 2026 after 0.4: a slow tap took two letters. An iPhone waits for 0.5.)
+const REPEAT_AFTER: Duration = Duration::from_millis(500);
 const REPEAT_EVERY: Duration = Duration::from_millis(60);
 /// Delete held this long takes whole words (about twenty letters one at a time first), one
 /// every `WORD_EVERY`: slower than letters, so the eye can follow each word go.
-const WORDS_AFTER: Duration = Duration::from_millis(1600);
+const WORDS_AFTER: Duration = Duration::from_millis(1700);
 const WORD_EVERY: Duration = Duration::from_millis(150);
 /// A second space within this of the first ends the sentence (a double tap's usual limit).
 const DOUBLE_SPACE: Duration = Duration::from_millis(500);
@@ -237,8 +267,10 @@ fn keys(page: Page, address: bool, emoji: bool) -> Vec<(Key, f32, f32, f32, f32)
     let wide = 2.5 * KEY_W + 1.5 * GAP;
     let layer = Key::Page(if page == Page::Letters { Page::Numbers } else { Page::Letters });
     if emoji && !address {
-        out.push((layer, SIDE, row_y(3), wide - KEY_W - GAP, KEY_H));
-        out.push((Key::Page(Page::Emoji), SIDE + wide - KEY_W, row_y(3), KEY_W, KEY_H));
+        // (both as wide)
+        let each = (wide - GAP) / 2.0;
+        out.push((layer, SIDE, row_y(3), each, KEY_H));
+        out.push((Key::Page(Page::Emoji), SIDE + each + GAP, row_y(3), each, KEY_H));
     } else {
         out.push((layer, SIDE, row_y(3), wide, KEY_H));
     }
@@ -265,13 +297,18 @@ fn is_letter(key: Key) -> bool {
     matches!(key, Key::Char(_))
 }
 
-/// `nearest()` of the reference: the key the point is in, else the key whose edge is closest.
+/// The key a point is on, not only near to.
+fn key_on(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32) -> Option<Key> {
+    keys.iter().find(|k| (k.1..k.1 + k.3).contains(&x) && (k.2..k.2 + k.4).contains(&y)).map(|k| k.0)
+}
+
+/// `nearest()` of the reference: the key the point is in, else the key whose edge is closest, of those that `may` be meant.
 /// With this no touch on the tray is lost.
-fn nearest(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, letters_only: bool) -> Option<Key> {
+fn nearest(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, may: impl Fn(Key) -> bool) -> Option<Key> {
     let mut best = None;
     let mut top = f32::INFINITY;
     for &(key, kx, ky, w, h) in keys {
-        if letters_only && !is_letter(key) {
+        if !may(key) {
             continue;
         }
         let dx = (kx - x).max(0.0).max(x - (kx + w));
@@ -355,7 +392,7 @@ fn delete_word(text: &mut String) -> bool {
 // tau 0.085 s up and 0.07 s down; full speed at once, a long soft end, never past its place.
 // (Round 18's springs, 0.4 up and 0.32 down from standstill, are gone.)
 /// The keys keep their own corner whatever the look says: "round" does not reach the keyboard.
-const CORNER: f32 = ik::CORNER; // (9 Dec: the iPhone's, ~9 pt at 402)
+const CORNER: f32 = 13.0;
 
 /// The room under a screen's deck while the keyboard is `up` (0 to 1): the bottom safe area
 /// closes to one small step, so the large key rides on the keyboard's top edge.
@@ -391,6 +428,8 @@ impl Keyboard {
     /// Up (0) opens, down (1) closes; asked again for where it is already going, it goes on.
     fn glide(&mut self, to: f32) {
         if self.sunk.target != to || (!self.sunk.moving() && self.sunk.value != to) {
+            // (a pixel in every picture at the least: `Glide::evenly`)
+            self.sunk = self.sunk.evenly(30.0 / (HEIGHT + self.carry));
             self.sunk.to(to, to == 0.0, 0.0, crate::frame::time());
         }
     }
@@ -452,6 +491,15 @@ impl Keyboard {
     /// Keep the original keyboard layout for fields which only accept ordinary text.
     pub fn without_emoji(mut self) -> Self { self.emoji_disabled = true; self }
 
+    /// Held, the space bar leads the caret, as on an iPhone: `lead` says how far, and no space is written. (One that is only pressed is
+    /// written when the finger lifts then, as a letter is, whatever the finger did on it.)
+    pub fn leading(mut self) -> Self { self.leading = true; self }
+    /// How far the finger on the space bar went since it began to lead the caret (points). None: it does not.
+    pub fn lead(&self) -> Option<(f32, f32)> { self.led }
+    /// It is written, or done, when the finger lifts. (What the key at the foot does cannot be taken back: a message is sent. Until 27 December 2026 it was done as the
+    /// finger came down.)
+    fn waits(&self, key: Key) -> bool { is_letter(key) || key == Key::Go || self.leading && key == Key::Space }
+
     fn emoji_allowed(&self) -> bool { !self.exact && !self.address && !self.emoji_disabled && crate::emoji::available() }
 
     /// Exact targets: the key under a point, with no weighing (device pixels).
@@ -459,7 +507,7 @@ impl Keyboard {
         if y < TOP {
             return None;
         }
-        nearest(&keys(self.page, self.address, self.emoji_allowed()), x as f32 / fp::SCALE, y as f32 / fp::SCALE, false)
+        nearest(&keys(self.page, self.address, self.emoji_allowed()), x as f32 / fp::SCALE, y as f32 / fp::SCALE, |_| true)
     }
 
     /// The key a touch at a point means, given the text before the caret (device pixels).
@@ -474,7 +522,7 @@ impl Keyboard {
     fn read(&self, x: f32, y: f32, context: &str) -> Option<Key> {
         let all = keys(self.page, self.address, self.emoji_allowed());
         let y = if self.exact { y } else { y - LIFT };
-        let hit = nearest(&all, x, y, false)?;
+        let hit = nearest(&all, x, y, |_| true)?;
         if is_letter(hit) && self.page == Page::Letters && !self.exact {
             return meant(&all, x, y, likely(context).as_ref()).or(Some(hit));
         }
@@ -483,24 +531,50 @@ impl Keyboard {
 
     /// A touch on the keyboard. Hand it every touch that begins on the tray (device pixels)
     /// and the text before the caret; it returns the keys to apply with `press`, in order: a
-    /// letter when the finger lifts (or when a second finger comes down), space, delete and
-    /// the action key at once. Shift and the layer key are handled here and not returned.
+    /// letter and the action key when the finger lifts (or when a second finger comes down),
+    /// delete at once, and space at once or, where it leads the caret (`leading`), as a letter.
+    /// Shift and the layer key are handled here and not returned.
     pub fn touch(&mut self, kind: u16, x: i32, y: i32, context: &str) -> Vec<Key> {
-        self.touch_at(kind, x, y, context, None, Instant::now())
+        self.touch_at(kind, x, y, context, Instant::now())
     }
 
-    /// For editors: pass the whole field and its byte caret. A space is committed on lift
-    /// unless a hold and horizontal drag move the caret instead. Redraw on movement and
-    /// apply the returned keys with `press_with_caret` in order.
+    /// For a field of your own without `select::Field`: pass all of its text and its caret (a place in its bytes). The space is written on lift; held, it leads the
+    /// caret by one sign for every `CARET_STEP` the finger goes across, twice as many when it goes quickly. Draw anew on movement, call `tick` as ever, and apply
+    /// the keys that come back with `press_with_caret`, in order.
     pub fn touch_with_caret(&mut self, kind: u16, x: i32, y: i32, text: &str, caret: &mut usize) -> Vec<Key> {
-        self.touch_at(kind, x, y, text, Some(caret), Instant::now())
+        self.touch_with_caret_at(kind, x, y, text, caret, Instant::now())
     }
 
-    fn touch_at(&mut self, kind: u16, x: i32, y: i32, text: &str, mut caret: Option<&mut usize>, now: Instant) -> Vec<Key> {
-        if let Some(c) = caret.as_deref_mut() {
-            *c = text.floor_char_boundary(*c);
+    fn touch_with_caret_at(&mut self, kind: u16, x: i32, y: i32, text: &str, caret: &mut usize, now: Instant) -> Vec<Key> {
+        self.leading = true;
+        *caret = text.floor_char_boundary(*caret);
+        let out = self.touch_at(kind, x, y, &text[..*caret], now);
+        let Some((by, _)) = self.led else {
+            self.scrub = None;
+            return out;
+        };
+        let (seen, left, last) = self.scrub.unwrap_or((0.0, 0.0, now));
+        let dx = by - seen;
+        let quick = dx.abs() / now.saturating_duration_since(last).as_secs_f32().max(0.008) > 480.0;
+        let mut remaining = left + dx * if quick && self.scrub.is_some() { 2.0 } else { 1.0 };
+        while remaining.abs() >= CARET_STEP {
+            let next = if remaining < 0.0 {
+                crate::emoji::last_start(&text[..*caret])
+            } else {
+                crate::text::cluster_ends(&text[*caret..]).next().map(|len| *caret + len)
+            };
+            // (at an end no more ticks, and no way to take back when the finger turns round)
+            let Some(next) = next else { remaining = 0.0; break };
+            *caret = next;
+            fp::feel::haptic("tick");
+            remaining -= CARET_STEP.copysign(remaining);
         }
-        let context = &text[..caret.as_deref().copied().unwrap_or(text.len())];
+        self.scrub = Some((by, remaining, now));
+        out
+    }
+
+    /// `touch` as at `now`: with it a test types for minutes in no time.
+    pub fn touch_at(&mut self, kind: u16, x: i32, y: i32, context: &str, now: Instant) -> Vec<Key> {
         // (read against the keys where they are drawn: while the tray rises they are lower)
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE - self.drop());
         if self.page == Page::Emoji {
@@ -515,38 +589,60 @@ impl Keyboard {
         }
         let mut out = Vec::new();
         match kind {
-            TOUCH_DOWN => self.down(x, y, context, now, &mut out, caret.is_some()),
+            TOUCH_DOWN => self.down(x, y, context, now, &mut out),
             TOUCH_MOVE => {
                 let Some(mut held) = self.held else { return out };
-                if let (Some(space), Some(c)) = (&mut held.space, caret.as_deref_mut()) {
-                    if space.moved(held.from, held.last.0, (x, y), now, text, c) {
-                        held.last = (x, y);
-                        self.held = Some(held);
-                        self.last_space = None;
-                        if std::mem::take(&mut self.auto_shift) { self.shift = Shift::Off; }
+                let step = (x - held.last.0).hypot(y - held.last.1);
+                if self.led.is_some() {
+                    // (a finger goes from place to place. One that is on another key at once is another one, and the panel has not said that the first had lifted: that
+                    // was a tap, and the caret stays where it is. It flew off, by twice as far as the two keys are apart)
+                    if step > SECOND_FINGER && y >= tray_top() {
+                        out.extend(held.key.filter(|_| !held.aimed));
+                        self.held = None;
+                        self.down(x, y, context, now, &mut out);
                         return out;
                     }
-                }
-                // (only a touch that lands on the tray is a second thumb: one that jumps above it
-                // is the same finger sliding away, and types nothing)
-                if (x - held.last.0).hypot(y - held.last.1) > SECOND_FINGER && y >= tray_top() {
-                    // a second thumb: the letter under the first is written at once
-                    self.down(x, y, context, now, &mut out, caret.is_some());
+                    self.led = Some(held.leads_by(x, y));
+                    self.held = Some(held);
+                    // (the last place before its last moment is kept, and all since)
+                    let old = self.way.iter().rposition(|w| now.saturating_duration_since(w.0) >= ROLLS.0).unwrap_or(0);
+                    self.way.drain(..old);
+                    self.way.extend(self.led.map(|by| (now, by)));
                     return out;
                 }
-                let mut held = Held { last: (x, y), ..held };
-                if held.key.is_none_or(is_letter) && (held.aimed || (x - held.from.0).hypot(y - held.from.1) >= AIM) {
-                    held.aimed = true;
+                let all = keys(self.page, self.address, self.emoji_allowed());
+                // a space bar is left only on a letter: a thumb that rolls over its edge still means it
+                let (rests, on) = (held.space && !held.aimed, key_on(&all, x, y));
+                let reaches = rests && on.is_some_and(is_letter);
+                let hops = step > HOPS && (reaches || !held.aimed && held.key.is_some_and(is_letter) && on == Some(Key::Space));
+                // (only a touch that lands on the tray is a second thumb: one that jumps above it
+                // is the same finger sliding away, and types nothing)
+                if (step > SECOND_FINGER || hops) && y >= tray_top() {
+                    // a second thumb: the letter under the first is written at once
+                    self.down(x, y, context, now, &mut out);
+                    return out;
+                }
+                held.last = (x, y);
+                let far = (x - held.from.0).hypot(y - held.from.1);
+                held.leads = held.leads.filter(|_| far <= STILL);
+                if held.key == Some(Key::Go) {
+                    // off the key at the foot nothing is done, even if the finger comes back
+                    held.gone = nearest(&all, x, y, |_| true) != Some(Key::Go);
+                    held.key = held.key.filter(|_| !held.gone);
+                } else if held.key.is_none_or(|k| self.waits(k)) {
                     held.gone |= y - tray_top() < -HEIGHT * 0.2;
-                    let was = held.key;
-                    held.key = if held.gone {
-                        None // off the top: nothing will be written, even if it comes back
-                    } else {
-                        nearest(&keys(self.page, self.address, self.emoji_allowed()), x, y, true)
-                    };
-                    // the finger has slid onto another letter: it is felt, as a key is
-                    if held.key.is_some() && held.key != was {
-                        fp::feel::haptic("tick");
+                    held.aimed |= held.gone || if rests { reaches && far >= LEAVES } else { far >= AIM };
+                    if held.aimed {
+                        let was = held.key;
+                        held.key = if held.gone {
+                            None // off the top: nothing will be written, even if it comes back
+                        } else {
+                            nearest(&all, x, y, |k| is_letter(k) || held.space && k == Key::Space)
+                        };
+                        // the finger has slid onto another letter: it is felt, as a key is
+                        if held.key.is_some() && held.key != was {
+                            fp::feel::haptic("tick");
+                        }
                     }
                 }
                 self.held = Some(held);
@@ -558,11 +654,14 @@ impl Keyboard {
                 }
             }
             TOUCH_UP => {
-                if let Some(key) = self.held.take().and_then(Held::on_lift) {
+                let held = self.held.take();
+                self.lifted = held.map(|_| now).or(self.lifted);
+                if self.led.is_some() && !held.is_some_and(|h| h.only_slow(now)) {
+                    self.lift(now);
+                } else if let Some(key) = held.and_then(|h| h.key).filter(|k| self.waits(*k)) {
                     out.push(key);
-                    if is_letter(key) {
-                        self.shown = Some((key, now + LINGER));
-                    }
+                    self.shown = Some((key, now + LINGER)).filter(|_| is_letter(key));
+                    self.led = None;
                 }
                 self.pressed = None;
             }
@@ -581,19 +680,30 @@ impl Keyboard {
         self.emoji_open() && self.emoji.search_key(key)
     }
 
-    fn down(&mut self, x: f32, y: f32, context: &str, now: Instant, out: &mut Vec<Key>, movable: bool) {
+    /// The finger that led the caret has lifted. As it does so it rolls: the caret stays where it stood a moment before, unless that was a real way.
+    fn lift(&mut self, now: Instant) {
+        let was = self.way.iter().rev().find(|w| now.saturating_duration_since(w.0) >= ROLLS.0).map_or((0.0, 0.0), |w| w.1);
+        let far = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        let rolled = self.led.is_some_and(|by| by != was) && self.way.iter().filter(|w| now.saturating_duration_since(w.0) < ROLLS.0).all(|w| far(w.1, was) <= ROLLS.1);
+        self.way.clear();
+        // (the application turns once and asks where it stands, and then it is over)
+        (self.led, self.lifts) = if rolled { (Some(was), 2) } else { (None, 0) };
+    }
+
+    fn down(&mut self, x: f32, y: f32, context: &str, now: Instant, out: &mut Vec<Key>) {
         // the letter still under a finger is written first, so fast typing never drops or swaps
-        if let Some(key) = self.held.take().and_then(Held::on_lift) {
-            out.push(key);
+        if let Some(held) = self.held.take() {
+            out.extend(held.key.filter(|k| self.waits(*k)));
+            self.lifted = Some(now);
         }
+        (self.led, self.lifts) = (None, 0);
+        self.way.clear();
         // (what has just been written counts for the weighing of this touch)
-        let written: String = out.iter().filter_map(|k| match k {
-            Key::Char(c) => Some(*c), Key::Space => Some(' '), _ => None,
-        }).collect();
+        let written: String = out.iter().filter_map(|k| match k { Key::Char(c) => Some(*c), Key::Space => Some(' '), _ => None }).collect();
         let Some(key) = self.read(x, y, &format!("{context}{written}")) else { return };
         // every key is felt as it goes down (keyboard.js: one tick on pointerdown)
         fp::feel::haptic("tick");
-        let mut held = Held { key: Some(key), from: (x, y), last: (x, y), aimed: false, repeat: None, words: None, space: None, gone: false };
+        let mut held = Held { key: Some(key), from: (x, y), last: (x, y), aimed: false, repeat: None, words: None, gone: false, space: false, since: None, leads: None, sure: false };
         self.pressed = Some(key);
         self.shown = None;
         match key {
@@ -609,12 +719,17 @@ impl Keyboard {
             }
             Key::Page(page) => self.page = page,
             Key::Char(_) => self.shown = Some((key, now + Duration::from_secs(3600))),
-            Key::Space if movable => held.space = Some(SpaceDrag { down: now, scrub: None }),
             Key::Back => {
                 out.push(key);
                 held.repeat = Some(now + REPEAT_AFTER);
                 held.words = Some(now + WORDS_AFTER);
             }
+            Key::Space if self.leading => {
+                let types = self.lifted.is_some_and(|at| now.saturating_duration_since(at) < LEAD_AFTER);
+                held.space = true;
+                held.leads = Some(now + LEAD_AFTER + if types { LEAD_LATER } else { Duration::ZERO } - HEARS);
+            }
+            Key::Go => {}
             _ => out.push(key),
         }
         self.held = Some(held);
@@ -644,7 +759,59 @@ impl Keyboard {
             self.shown = None;
             redraw = true;
         }
+        // a held space bar: from here on the finger leads the caret, once it is sure that there still is one
+        if let Some(held) = self.held.as_mut().filter(|h| h.leads.is_some_and(|at| at <= now)) {
+            if held.sure {
+                (held.leads, held.from, held.since) = (None, held.last, Some(now));
+                self.led = Some((0.0, 0.0));
+                self.way = vec![(now, (0.0, 0.0))];
+                redraw = true;
+            } else {
+                (held.leads, held.sure) = (Some(now + HEARS), true);
+            }
+        }
+        // (and one that has lifted leads it no more, as soon as the application knows where it stays)
+        if self.lifts > 0 {
+            self.lifts -= 1;
+            self.led = self.led.filter(|_| self.lifts > 0);
+            redraw = true;
+        }
+        let bare = if self.led.is_some() { 1.0 } else { 0.0 };
+        if self.bare.target != bare && fp::look().is("reduce", "on") {
+            self.bare.set(bare);
+            redraw = true;
+        }
+        self.bare.aim_at(bare, now);
+        redraw |= self.bare.moving();
+        self.bare.advance(now, &BARES, 0.01);
+        redraw |= self.turn_arrow(now);
         (out, redraw)
+    }
+
+    /// The arrow on the shift key follows the shift: it fills from its middle and swings once, or empties. True while it moves.
+    fn turn_arrow(&mut self, now: Instant) -> bool {
+        use fp::spring::Motion;
+        let on = if self.shift == Shift::Off { 0.0 } else { 1.0 };
+        let (full, size) = self.arrow.get_or_insert_with(|| (Motion::at(on), Motion::at(1.0)));
+        if full.target != on {
+            if fp::look().settings.is("reduce", "on") {
+                full.set(on);
+                size.set(1.0);
+                return true;
+            }
+            full.aim_at(on, now);
+            if on > 0.0 {
+                size.set(ARROW_SMALL);
+                size.aim_at(1.0, now);
+            }
+        }
+        let moves = full.moving() || size.moving();
+        full.advance(now, &ARROW_FILLS, 0.004);
+        size.advance(now, &ARROW_SWINGS, 0.002);
+        moves
+    }
+    fn arrow_moves(&self) -> bool {
+        self.arrow.is_some_and(|(full, size)| full.moving() || size.moving())
     }
 
     /// The finger was taken away with no lift (Home's gesture, the screen lost the front): the
@@ -654,6 +821,8 @@ impl Keyboard {
         self.held = None;
         self.pressed = None;
         self.shown = None;
+        (self.led, self.lifts) = (None, 0);
+        self.way.clear();
     }
 
     /// When `tick` next has something to do, if it has.
@@ -661,7 +830,9 @@ impl Keyboard {
         if self.emoji_open() { return self.emoji.next_tick(); }
         let repeat = self.held.and_then(|h| h.repeat);
         let linger = self.shown.filter(|_| self.held.is_none()).map(|(_, until)| until);
-        [repeat, linger].into_iter().flatten().min()
+        let leads = self.held.and_then(|h| h.leads).or((self.lifts > 0).then(Instant::now));
+        let arrow = (self.arrow_moves() || self.bare.moving() || (self.bare.target > 0.5) != self.led.is_some()).then(|| Instant::now() + crate::frame::due().max(Duration::from_millis(2)));
+        [repeat, linger, leads, arrow].into_iter().flatten().min()
     }
 
     /// Apply a key to the text. Returns false for a key that changed nothing.
@@ -751,13 +922,29 @@ impl Keyboard {
         true
     }
 
-    pub fn draw(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false, false); }
+    pub fn draw(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false, false, true); }
     /// (9 Dec) Home's search, in Studio: the keyboard on its grey tray (#C8C8C8, keys #F0F0F0), as the
     /// design draws it there (owner-keyboard); everywhere else the light tray (owner-rename, the agent).
-    pub fn draw_grey(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false, true); }
+    pub fn draw_grey(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false, true, true); }
     /// Under the agent's screen the keyboard takes the agent's appearance.
-    pub fn draw_dark(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, true, false); }
-    fn draw_with_appearance(&self, c: &mut Canvas, opposite: bool, grey: bool) {
+    pub fn draw_dark(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, true, false, true); }
+    /// The same without the letter that stands large over a pressed key: for a page that has something right above the keys
+    /// (a field) and draws that letter over it, last of all, with `draw_letter`.
+    pub fn draw_dark_keys(&self, c: &mut Canvas) { self.draw_with_appearance(c, true, false, false); }
+    /// The letter over the pressed key alone (25 Dec: a field above the keys cut it off).
+    pub fn draw_letter(&self, c: &mut Canvas, dark: bool) {
+        let Some((key @ Key::Char(ch), _)) = self.shown else { return };
+        let upper = self.page == Page::Letters && self.shift != Shift::Off;
+        let all = keys(if self.page == Page::Emoji { Page::Letters } else { self.page }, self.address, self.emoji_allowed());
+        let Some(&(_, x, y, w, h)) = all.iter().find(|k| k.0 == key) else { return };
+        let fonts = self.typeface.get_or_init(Typography::load);
+        let drop = fp::snap(self.drop());
+        let shift = c.shift_by(fp::px(drop));
+        let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
+        balloon(c, fonts, x, y + drop, w, h, &text, dark);
+        c.set_shift_y(shift);
+    }
+    fn draw_with_appearance(&self, c: &mut Canvas, opposite: bool, grey: bool, letter: bool) {
         // The keyboard is a part: every tone of it is the boxes' dress (`ctx()` in the
         // reference), the tray their recess. (Its tray was the ground's recess, which under a
         // chosen dark dress is the tone of the letter keys: the keys vanished into it.) Under the
@@ -793,12 +980,14 @@ impl Keyboard {
         // (9 Dec, night, the owner: "on the agent screen the keyboard should have a darker tone, because the
         // agent is dark"; faceplate a9811ff) under the agent's screen, the iPhone's dark keyboard
         let dark = studio && asked_dark;
-        let tray = if dark { DARK.tray } else if studio { 0xFFE8E8E8 } else { ground.recess }; // (as the design renders it: owner-wifi-password's tray rgb 232)
+        // (24 Dec, the owner: "I don't like the keyboard ... it's cut off and it has like a hard edge") only its keys: they stand
+        // on the page itself, so there is no panel and no edge. The page's ground is laid under them, for what scrolls there.
+        let tray = if dark { DARK.tray } else if studio { crate::faceplate::studio::GROUND } else { ground.recess };
         c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, tray);
         c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), tray);
         if self.emoji_open() {
             let (ink, field, pressed, muted) = if dark { (0xffffffff, DARK.key, DARK.pressed, 0xffb8b8b8) }
-                else if studio { (0xff0f0f0f, 0xffffffff, 0xffd4d4d4, 0xff656565) }
+                else if studio { (0xff000000, crate::faceplate::studio::TILE, 0xffdcdcdc, 0xff707070) }
                 else { (boxes.ink_1, boxes.key, boxes.key_pressed, boxes.ink_2) };
             self.emoji.draw(c, fonts, drop, ink, field, pressed, muted);
             c.set_shift_y(shift);
@@ -807,7 +996,7 @@ impl Keyboard {
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
         let page = if self.page == Page::Emoji { Page::Letters } else { self.page };
         let all = keys(page, self.address, self.emoji_allowed());
-        let scrubbing = self.held.and_then(|held| held.space?.scrub).is_some();
+        let bare = self.bare.value.clamp(0.0, 1.0);
         for &(key, x, y, w, h) in &all {
             let y = y + drop;
             let down = self.pressed == Some(key);
@@ -820,12 +1009,11 @@ impl Keyboard {
                     (true, true, true) => 0xFFD4D4D4,
                     (true, false, true) => 0xFFFFFFFF,
                     (false, true, true) => DARK.pressed,
-                    (false, false, true) if function => DARK.function,
                     (false, false, true) => DARK.key,
-                    (true, true, _) => 0xFF424242,
-                    (true, false, _) => 0xFF1C1C1C, // (the design's black key renders rgb 28)
-                    (false, true, _) => 0xFFD4D4D4,
-                    (false, false, _) => 0xFFFFFFFF,
+                    (true, true, _) => 0xFF262626,
+                    (true, false, _) => 0xFF000000,
+                    (false, true, _) => PRESSED,
+                    (false, false, _) => crate::faceplate::studio::TILE,
                 }
             } else {
                 match (strong, function, down) {
@@ -840,15 +1028,27 @@ impl Keyboard {
                 }
             };
             let ink = if dark { if strong { 0xFF000000 } else { 0xFFFFFFFF } } else if studio { if strong { 0xFFFFFFFF } else { 0xFF0F0F0F } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
-            let (bg, ink) = if scrubbing && key != Key::Space {
-                (crate::canvas::mix(bg, tray, 0.55), crate::canvas::mix(ink, tray, 0.65))
-            } else { (bg, ink) };
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down && !studio { 0.94 } else { 1.0 }; // (Studio: no shrink, the callout says it)
-            c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), CORNER * fp::SCALE, bg);
+            let place = fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k);
+            if studio { c.soft_rect(place, CORNER * fp::SCALE, bg) } else { c.round_rect(place, ik::CORNER * fp::SCALE, bg) }
+            // (while the space bar leads the caret the keys are bare)
+            // (a picture goes by its opacity)
+            let ink = match key {
+                _ if bare <= 0.0 => ink,
+                Key::Page(Page::Emoji) if bare >= 0.98 => continue,
+                Key::Page(Page::Emoji) => ink & 0xff_ffff | (((1.0 - bare) * 253.0) as u32).max(1) << 24,
+                _ => crate::mix(ink, bg, bare) | 0xFF00_0000,
+            };
             let (mx, my) = (x + w / 2.0, y + h / 2.0);
             if studio && matches!(key, Key::Shift | Key::Back) {
-                if key == Key::Shift { shift_glyph(c, mx, my, self.shift != Shift::Off, ink); } else { delete_glyph(c, mx, my, ink); }
+                if key == Key::Shift {
+                    let rests = if self.shift == Shift::Off { 0.0 } else { 1.0 };
+                    let (full, size) = self.arrow.map_or((rests, 1.0), |(full, size)| (full.value.clamp(0.0, 1.0), size.value));
+                    shift_glyph(c, mx, my, full, size, ink);
+                } else {
+                    delete_glyph(c, mx, my, ink);
+                }
                 continue;
             }
             let symbol = match key { Key::Shift => Some("arrow-up"), Key::Back => Some("arrow-left"), _ => None };
@@ -874,12 +1074,12 @@ impl Keyboard {
                 _ => continue,
             };
             // a letter stands in the middle of its key by its body, not by its line: 1 px up
-            let (style, lift) = if studio { (fp::Style { mono: false, size: if function { ik::FN_LETTER } else { ik::LETTER }, line: 24.0, weight: 400, tracking_em: 0.0, uppercase: false }, if function { 0.0 } else { 2.0 }) } // (letters' line box 5.25 under the key's top, as owner-wifi-password measures)
+            let (style, lift) = if studio { (fp::Style { mono: false, size: if function { WORD } else { LETTER }, line: 24.0, weight: 400, tracking_em: 0.0, uppercase: false }, if function { 0.0 } else { 2.0 }) } // (letters' line box 5.25 under the key's top, as owner-wifi-password measures)
                 else if function { (fp::t().caption.into(), 0.0) } else { (fp::t().heading.into(), grid::SEAM_TIGHT / 2.0) };
             fonts.label_mid(c, style, label, x, x + w, my - style.line / 2.0 - lift, ink);
         }
         // the letter under the finger, shown above it: the finger hides the key it is on
-        if let Some((key, _)) = self.shown {
+        if let Some((key, _)) = self.shown.filter(|_| letter) {
             if studio {
                 if let (Some(&(_, x, y, w, h)), Key::Char(ch)) = (all.iter().find(|k| k.0 == key), key) {
                     let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
@@ -903,21 +1103,45 @@ impl Keyboard {
     }
 }
 
-/// The iPhone's shift: an outlined arrow, filled while shift is on (faceplate keyboard.js `.ig`, 24 px
-/// box, stroke 1.5).
-fn shift_glyph(c: &mut Canvas, mx: f32, my: f32, on: bool, ink: crate::canvas::Color) {
-    let s = fp::SCALE;
-    let p = |x: f32, y: f32| ((mx + (x - 12.0)) * s, (my + (y - 12.0)) * s);
-    let pts = [p(12.0, 3.5), p(20.5, 12.0), p(16.0, 12.0), p(16.0, 20.0), p(8.0, 20.0), p(8.0, 12.0), p(3.5, 12.0)];
-    if on {
-        let (a, b, c0, d, e, f, g) = (pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6]);
-        c.triangle([[a.0, a.1], [b.0, b.1], [g.0, g.1]], ink);
-        c.triangle([[f.0, f.1], [c0.0, c0.1], [d.0, d.1]], ink);
-        c.triangle([[f.0, f.1], [d.0, d.1], [e.0, e.1]], ink);
-    }
-    for i in 0..pts.len() {
-        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-        c.line(a.0, a.1, b.0, b.1, 1.5 * s, ink);
+const ARROW_FILLS: fp::tokens::Spring = fp::spring::spring(0.18, 1.0);
+const ARROW_SWINGS: fp::tokens::Spring = fp::spring::spring(0.32, 0.40);
+const ARROW_SMALL: f32 = 0.82;
+
+/// The iPhone's shift: an arrow in a box of 24, its line 1.5 thick (faceplate keyboard.js `.ig`), `full` from 0 (its line alone) to 1
+/// (shift is on), `size` 1 at rest. The line and what fills it are worked out as one shape, by how far each dot is from the arrow's edge:
+/// it fills from its deepest place towards all sides at once and meets the line everywhere in the same moment; full it ends where the
+/// line ended, and no line, no seam and no corner is to be seen in it (25 December).
+fn shift_glyph(c: &mut Canvas, mx: f32, my: f32, full: f32, size: f32, ink: crate::canvas::Color) {
+    const ARROW: [(f32, f32); 7] = [(0.0, -8.5), (8.5, 0.0), (4.0, 0.0), (4.0, 8.0), (-4.0, 8.0), (-4.0, 0.0), (-8.5, 0.0)];
+    /// Half its line, and how deep it is where the filling begins.
+    const HALF: f32 = 0.75;
+    const DEEP: f32 = 4.9;
+    let (s, k) = (fp::SCALE, size.max(0.05));
+    // how far (x, y) is outside the arrow; less than nothing: inside it
+    let edge = |x: f32, y: f32| {
+        let (mut near, mut inside) = (f32::MAX, false);
+        for i in 0..ARROW.len() {
+            let ((ax, ay), (bx, by)) = (ARROW[i], ARROW[(i + 1) % ARROW.len()]);
+            let (dx, dy) = (bx - ax, by - ay);
+            let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            near = near.min((x - ax - t * dx).powi(2) + (y - ay - t * dy).powi(2));
+            if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
+                inside = !inside;
+            }
+        }
+        if inside { -near.sqrt() } else { near.sqrt() }
+    };
+    let reach = (11.0 * k * s).ceil() as i32;
+    let (cx, cy) = ((mx * s).round() as i32, (my * s).round() as i32);
+    let mut row = vec![0u8; 2 * reach as usize];
+    for dy in -reach..reach {
+        for (i, v) in row.iter_mut().enumerate() {
+            let (x, y) = (((i as i32 - reach) as f32 + 0.5) / s / k, (dy as f32 + 0.5) / s / k);
+            let out = edge(x, y);
+            let (line, fill) = (HALF - out.abs(), HALF * full - out - DEEP * (1.0 - full));
+            *v = ((0.5 + line.max(fill) * s * k).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+        c.blend_row(cx - reach, cy + dy, &row, ink);
     }
 }
 
@@ -935,47 +1159,38 @@ fn delete_glyph(c: &mut Canvas, mx: f32, my: f32, ink: crate::canvas::Color) {
     }
 }
 
-/// The callout joined to its key (faceplate keyboard.js `.balloon`): one white shape, the key, a neck
-/// that flares out of its top over `NECK`, and the head above it with the letter large; a soft shadow
-/// round it. Keys at the edges lean their head inward.
 /// (9 Dec, night) The iPhone's dark keyboard under the agent's screen (faceplate a9811ff).
-struct Dark { tray: u32, key: u32, function: u32, pressed: u32 }
-const DARK: Dark = Dark { tray: 0xFF1C1C1E, key: 0xFF4A4A4C, function: 0xFF333335, pressed: 0xFF6C6C6E };
+struct Dark { tray: u32, key: u32, pressed: u32 }
+const DARK: Dark = Dark { tray: 0xFF000000, key: 0xFF262626, pressed: 0xFF3E3E3E };
 
+/// The key and the letter over it, one shape in one tone: the head, the two curves into the key, and the key's own foot.
+#[allow(clippy::too_many_arguments)]
 fn balloon(c: &mut Canvas, fonts: &Typography, kx: f32, ky: f32, kw: f32, kh: f32, text: &str, dark: bool) {
     let s = fp::SCALE;
-    let (bw, bh) = BALLOON;
+    let (bw, bh) = HEAD;
     let hx = (kx + kw / 2.0 - bw / 2.0).clamp(EDGE, device::HANDSET.width - EDGE - bw);
-    let hb = ky - NECK;
-    let ht = hb - bh;
-    // (under the agent's dark screen the callout is the dark keyboard's pressed grey, its letter white)
-    let white = if dark { DARK.pressed } else { 0xFFFFFFFFu32 };
-    // (9 Dec, the owner: "the keyboard has this weird grey box around the typing thing") the shadow
-    // only round the head, as soft as the browser's drop-shadow: one device px at a time out to 5 px,
-    // each a little fainter, so no edge of it can be seen (the key's own part casts none)
-    for step in (1..=10).rev() {
-        let grow = step as f32 / s;
-        let a = 0.016 * (1.0 - step as f32 / 11.0);
-        c.round_rect_alpha(fp::bounds(hx - grow, ht - grow + 1.0, bw + 2.0 * grow, bh + 2.0 * grow), (BALLOON_R + grow) * s, 0xFF000000, a);
-    }
-    // the head (its bottom corners square: the neck runs on from them) and the key (its top corners square)
-    c.round_rect(fp::bounds(hx, ht, bw, bh), BALLOON_R * s, white);
-    c.fill(fp::bounds(hx, hb - BALLOON_R, bw, BALLOON_R), white);
-    c.round_rect(fp::bounds(kx, ky, kw, kh), CORNER * s, white);
-    c.fill(fp::bounds(kx, ky, kw, CORNER), white);
-    // the neck, row by device row: from the key's width at its top to the head's at its bottom, eased
-    let (y0, y1) = ((hb * s).floor() as i32, (ky * s).ceil() as i32);
+    let (ht, hb) = (ky - OVER - bh, ky - OVER);
+    let tone = if dark { DARK.pressed } else { PRESSED };
+    let (y0, y1) = (((hb - NECK.0) * s).round() as i32, ((ky + NECK.1) * s).round() as i32);
+    // the head down to where its sides begin to run in, and the key from where they have arrived
+    let clip = c.clip();
+    c.set_clip(Rect { y1: y0, ..clip }.intersect(clip));
+    c.soft_rect(fp::bounds(hx, ht, bw, bh + 2.0 * HEAD_R), HEAD_R * s, tone);
+    c.set_clip(Rect { y0: y1, ..clip }.intersect(clip));
+    c.soft_rect(fp::bounds(kx, ky, kw, kh), CORNER * s, tone);
+    c.set_clip(clip);
     for y in y0..y1 {
-        let t = 1.0 - ((y as f32 + 0.5) / s - hb) / NECK; // 0 at the key, 1 at the head
-        let e = t * t * (3.0 - 2.0 * t);
-        let (l, r) = ((kx + (hx - kx) * e) * s, ((kx + kw) + (hx + bw - kx - kw) * e) * s);
+        // 0 at the head, 1 at the key: it leaves the one and meets the other without a bend
+        let t = (y as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
+        let e = t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+        let (l, r) = ((hx + (kx - hx) * e) * s, (hx + bw + (kx + kw - hx - bw) * e) * s);
         let (li, ri) = (l.ceil() as i32, r.floor() as i32);
-        c.fill(Rect::new(li, y, ri, y + 1), white);
-        c.blend(li - 1, y, white, li as f32 - l);
-        c.blend(ri, y, white, r - ri as f32);
+        c.fill(Rect::new(li, y, ri, y + 1), tone);
+        c.blend(li - 1, y, tone, li as f32 - l);
+        c.blend(ri, y, tone, r - ri as f32);
     }
-    let style = fp::Style { mono: false, size: BALLOON_LETTER, line: 40.0, weight: 400, tracking_em: 0.0, uppercase: false };
-    fonts.label_mid(c, style, text, hx, hx + bw, ht + (bh - style.line) / 2.0 - 1.0, if dark { 0xFFFFFFFF } else { 0xFF000000 });
+    let style = fp::Style { mono: false, size: HEAD_LETTER, line: 38.0, weight: 400, tracking_em: 0.0, uppercase: false };
+    fonts.label_mid(c, style, text, hx, hx + bw, ht + (bh - style.line) / 2.0, if dark { 0xFFFFFFFF } else { 0xFF000000 });
 }
 
 #[cfg(test)]
@@ -987,106 +1202,57 @@ mod tests {
         ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
     }
 
-    #[test]
-    fn space_requires_both_a_hold_and_a_horizontal_step() {
+    /// The space bar held, in a field that has only a caret: the finger goes to `ways` (steps of `CARET_STEP`, from where it set off) at so many ms, where the caret is then, and how
+    /// many ticks each was felt as.
+    fn scrubs(text: &str, caret: &mut usize, ways: &[(f32, u64)]) -> (Keyboard, Vec<usize>, Vec<usize>) {
         let (x, y) = at(Key::Space);
-        let step = fp::px(CARET_STEP);
-        let now = Instant::now();
-        let text = "hello";
-        for (ms, dx, dy, scrub) in [
-            (80, 0, 0, false),
-            (180, -step, 0, false),
-            (181, 1 - step, 0, false),
-            (200, -step, -2 * step, false),
-            (181, -step, 0, true),
-        ] {
-            let mut kb = Keyboard::default();
-            let mut caret = text.len();
-            let moved = now + Duration::from_millis(ms);
-            assert!(kb.touch_at(TOUCH_DOWN, x, y, text, Some(&mut caret), now).is_empty());
-            assert!(kb.touch_at(TOUCH_MOVE, x + dx, y + dy, text, Some(&mut caret), moved).is_empty());
-            let keys = kb.touch_at(TOUCH_UP, x + dx, y + dy, text, Some(&mut caret), moved);
-            assert_eq!(keys, if scrub { vec![] } else { vec![Key::Space] });
-            assert_eq!(caret, text.len() - usize::from(scrub));
-            assert!(kb.pressed.is_none() && kb.held.is_none());
+        let (mut kb, t) = (Keyboard::default(), Instant::now());
+        let ms = |n: u64| t + Duration::from_millis(n);
+        assert!(kb.touch_with_caret_at(TOUCH_DOWN, x, y, text, caret, t).is_empty());
+        for n in [350 - HEARS.as_millis() as u64, 350] {
+            kb.tick_at(ms(n));
         }
+        assert_eq!(kb.lead(), Some((0.0, 0.0)));
+        let (mut stood, mut felt) = (Vec::new(), Vec::new());
+        fp::feel::take();
+        for &(way, n) in ways {
+            // (it sets off from the edge of the place it rested on)
+            let dx = if way == 0.0 { 0 } else { fp::px(way * CARET_STEP + RESTS.copysign(ways[0].0)) };
+            assert!(kb.touch_with_caret_at(TOUCH_MOVE, x + dx, y, text, caret, ms(n)).is_empty());
+            stood.push(*caret);
+            // (taken each time: here no time goes by between two)
+            felt.push(fp::feel::take().len());
+        }
+        (kb, stood, felt)
     }
 
     #[test]
-    fn only_a_scrub_dims_the_other_keys_and_lift_restores_them() {
-        let mut kb = Keyboard::default();
-        let mut canvas = Canvas::new(crate::W, crate::H);
-        let (x, y) = at(Key::Space);
-        let (qx, qy) = at(Key::Char('q'));
-        let mut caret = 1;
-        for dark in [false, true] {
-            let now = Instant::now();
-            kb.touch_at(TOUCH_DOWN, x, y, "abc", Some(&mut caret), now);
-            kb.draw_with_appearance(&mut canvas, dark, false);
-            let key = canvas.get(qx - fp::px(10.0), qy);
-            let space = canvas.get(x, y);
-            let later = now + Duration::from_millis(200);
-            kb.touch_at(TOUCH_MOVE, x + fp::px(CARET_STEP), y, "abc", Some(&mut caret), later);
-            kb.draw_with_appearance(&mut canvas, dark, false);
-            assert_ne!(canvas.get(qx - fp::px(10.0), qy), key);
-            assert_eq!(canvas.get(x, y), space);
-            assert!(kb.touch_at(TOUCH_UP, x, y, "abc", Some(&mut caret), later).is_empty());
-            kb.draw_with_appearance(&mut canvas, dark, false);
-            assert_eq!(canvas.get(qx - fp::px(10.0), qy), key);
-        }
-    }
-
-    #[test]
-    fn space_moves_by_character_and_ticks_only_for_a_real_step() {
+    fn in_a_field_of_ones_own_the_held_space_moves_by_whole_signs_and_ticks_for_each() {
         use crate::faceplate::feel;
-        let (x, y) = at(Key::Space);
-        let step = fp::px(CARET_STEP);
-        let mut kb = Keyboard::default();
-        let family = "👨‍👩‍👧‍👦";
-        let text = format!("é{family}猫");
+        let text = format!("é{}猫", "👨‍👩‍👧‍👦");
         let mut caret = text.len();
-        let now = Instant::now();
         feel::record(true);
-        kb.touch_at(TOUCH_DOWN, x, y, &text, Some(&mut caret), now);
-        assert_eq!(feel::take(), ["tick"]);
-        for (n, (position, want)) in [(-1, text.len() - 3), (-2, 2), (-3, 0), (-4, 0),
-                                     (-3, 2), (-2, text.len() - 3), (-1, text.len()), (0, text.len())].into_iter().enumerate() {
-            let previous = caret;
-            let t = now + SPACE_HOLD + Duration::from_millis(40 * (n + 1) as u64);
-            assert!(kb.touch_at(TOUCH_MOVE, x + position * step, y, &text, Some(&mut caret), t).is_empty());
-            assert_eq!(caret, want);
-            assert!(text.is_char_boundary(caret));
-            assert_eq!(feel::take(), if previous == want { vec![] } else { vec!["tick"] });
-        }
+        let (_, stood, felt) = scrubs(&text, &mut caret, &[(-1.0, 400), (-2.0, 440), (-3.0, 480), (-4.0, 520), (-3.0, 560), (-2.0, 600)]);
+        assert_eq!(stood, [text.len() - 3, 2, 0, 0, 2, text.len() - 3]);
+        assert!(stood.iter().all(|&at| text.is_char_boundary(at)));
+        assert_eq!(felt, [1, 1, 1, 0, 1, 1], "one for every step there was");
         feel::record(false);
-        assert!(kb.touch_with_caret(TOUCH_UP, x, y, &text, &mut caret).is_empty());
     }
 
     #[test]
-    fn space_accelerates_fast_drags_and_never_becomes_a_second_thumb_mid_scrub() {
-        let (x, y) = at(Key::Space);
-        let step = fp::px(CARET_STEP);
-        let mut kb = Keyboard::default();
-        let text = "abcdefghij";
+    fn a_quick_finger_leads_twice_as_far_and_the_lift_writes_no_space() {
         let mut caret = 0;
+        let (mut kb, stood, _) = scrubs("abcdefghij", &mut caret, &[(1.0, 400), (1.5, 440), (2.0, 480), (3.0, 490), (6.0, 700)]);
+        assert_eq!(stood, [1, 1, 2, 4, 7]);
+        let (x, y) = at(Key::Space);
+        assert!(kb.touch_with_caret_at(TOUCH_UP, x, y, "abcdefghij", &mut caret, Instant::now() + Duration::from_secs(2)).is_empty());
+        // and one that is only tapped is a space, and moves nothing
+        let mut kb = Keyboard::default();
         let t = Instant::now();
-        let mut touch = |kind, dx, ms, caret: &mut usize| {
-            kb.touch_at(kind, x + dx, y, text, Some(caret), t + Duration::from_millis(ms))
-        };
-        touch(TOUCH_DOWN, 0, 0, &mut caret);
-        touch(TOUCH_MOVE, step, 200, &mut caret);
-        touch(TOUCH_MOVE, step + step / 2, 240, &mut caret);
-        assert_eq!(caret, 1);
-        touch(TOUCH_MOVE, 2 * step, 280, &mut caret);
-        assert_eq!(caret, 2);
-        touch(TOUCH_MOVE, 3 * step, 290, &mut caret);
-        assert_eq!(caret, 4);
-        assert!(touch(TOUCH_MOVE, 13 * step, 310, &mut caret).is_empty());
-        assert_eq!(caret, text.len());
-        assert!(touch(TOUCH_UP, 13 * step, 320, &mut caret).is_empty());
-        kb.touch_with_caret(TOUCH_DOWN, x, y, text, &mut caret);
-        kb.cancel();
-        assert!(kb.touch_with_caret(TOUCH_UP, x, y, text, &mut caret).is_empty());
+        assert!(kb.touch_with_caret_at(TOUCH_DOWN, x, y, "hello", &mut caret, t).is_empty());
+        let before = caret;
+        assert_eq!(kb.touch_with_caret_at(TOUCH_UP, x, y, "hello", &mut caret, t + Duration::from_millis(80)), [Key::Space]);
+        assert_eq!(caret, before.min(5));
     }
 
     #[test]
@@ -1148,20 +1314,21 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_measure_as_the_handoff_says() {
-        // (9 Dec, the iPhone 17's keyboard at 360: faceplate os/interactions.js › keyboard) keys 29.94 x 38.5,
-        // 5.4 apart, 6 at the sides, rows 9.85 apart, 20 above the keys and 14 under them
+    fn the_keys_measure_as_the_canvas_says() {
+        // (897: 30.66 x 42, 4.6 apart, 6 at the sides, rows 8 apart, 14 over them and 12 under them)
         let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.02 && (a.1 - b.1).abs() < 0.02;
-        assert!((KEY_W - 29.94).abs() < 0.01 && KEY_H == 38.5 && GAP == 5.4 && SIDE == 6.0);
-        assert!((HEIGHT - (20.0 + 4.0 * 38.5 + 3.0 * 9.85 + 14.0 + device::HANDSET.safe_bottom)).abs() < 0.01);
-        let all = keys(Page::Letters, false, false);
+        assert!((KEY_W - 30.66).abs() < 0.01 && KEY_H == 42.0 && SIDE == 6.0);
+        assert!((HEIGHT - (14.0 + 4.0 * 42.0 + 3.0 * 8.0 + 12.0 + device::HANDSET.safe_bottom)).abs() < 0.01);
+        let all = keys(Page::Letters, false, true);
         let x_of = |key| all.iter().find(|k| k.0 == key).map(|k| (k.1, k.3)).unwrap();
-        for (key, want) in [(Key::Char('q'), (6.0, 29.94)), (Key::Char('a'), (23.67, 29.94)), (Key::Shift, (6.0, 41.0)), (Key::Char('z'), (59.2, 29.94)),
-            (Key::Back, (313.0, 41.0)), (Key::Page(Page::Numbers), (6.0, 82.95)), (Key::Space, (94.35, 171.3)), (Key::Go, (271.05, 82.95))] {
+        for (key, want) in [(Key::Char('q'), (6.0, 30.66)), (Key::Char('a'), (23.63, 30.66)), (Key::Shift, (6.0, 42.5)), (Key::Char('z'), (58.89, 30.66)),
+            (Key::Back, (311.5, 42.5)), (Key::Page(Page::Numbers), (6.0, 39.47)), (Key::Page(Page::Emoji), (50.07, 39.47)), (Key::Space, (94.15, 171.7)), (Key::Go, (270.45, 83.55))] {
             assert!(near(x_of(key), want), "{key:?}: {:?} {want:?}", x_of(key));
         }
+        // the third row is as far from shift as from delete
+        let end = |c| { let (x, w) = x_of(Key::Char(c)); x + w };
+        assert!((x_of(Key::Char('z')).0 - 6.0 - 42.5 - (311.5 - end('m'))).abs() < 0.02);
     }
-
 
 
     #[test]
@@ -1227,6 +1394,368 @@ mod tests {
             assert!(kb.touch(TOUCH_MOVE, qx, qy + (high - qy) * k / steps, "").is_empty());
         }
         assert!(kb.touch(TOUCH_UP, qx, qy, "").is_empty());
+    }
+
+    #[test]
+    fn a_held_space_bar_leads_the_caret_where_an_application_wants_it() {
+        let (x, y) = at(Key::Space);
+        // as ever: it is written as the finger comes down, and holding it does nothing
+        let mut kb = Keyboard::default();
+        assert_eq!(kb.touch(TOUCH_DOWN, x, y, ""), vec![Key::Space]);
+        assert_eq!((kb.tick_at(Instant::now() + Duration::from_secs(2)).0, kb.lead()), (vec![], None));
+        assert!(kb.touch(TOUCH_UP, x, y, "").is_empty());
+        // asked for, a short one is written as it lifts, and in its order with a second thumb
+        let mut kb = Keyboard::default().leading();
+        assert!(kb.touch(TOUCH_DOWN, x, y, "").is_empty());
+        assert_eq!(kb.touch(TOUCH_UP, x, y, ""), vec![Key::Space]);
+        let (gx, gy) = at(Key::Char('g'));
+        kb.touch(TOUCH_DOWN, x, y, "");
+        assert_eq!(kb.touch(TOUCH_MOVE, gx, gy - fp::px(1.0), ""), if (gx - x).abs() as f32 > SECOND_FINGER * fp::SCALE || (gy - y).abs() as f32 > SECOND_FINGER * fp::SCALE { vec![Key::Space] } else { vec![] });
+        assert_eq!(kb.touch(TOUCH_UP, gx, gy, "").len(), 1);
+        // held it leads, says how far the finger went, and writes nothing
+        let mut kb = Keyboard::default().leading();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        kb.touch_at(TOUCH_DOWN, x, y, "", ms(0));
+        kb.touch_at(TOUCH_MOVE, x + 6, y, "", ms(40));
+        assert_eq!(kb.next_tick(), Some(ms(350) - HEARS), "it wakes for it");
+        assert_eq!((kb.tick_at(ms(350) - HEARS), kb.lead(), kb.next_tick()), ((vec![], false), None, Some(ms(350))), "first it hears what waits");
+        assert_eq!((kb.tick_at(ms(350)), kb.lead()), ((vec![], true), Some((0.0, 0.0))));
+        // (what a finger does that rests is not a way)
+        kb.touch_at(TOUCH_MOVE, x + 10, y + 3, "", ms(400));
+        assert_eq!(kb.lead(), Some((0.0, 0.0)));
+        // (a finger goes from place to place)
+        for n in 1..=7 {
+            assert!(kb.touch_at(TOUCH_MOVE, x + 6 - fp::px(29.0) * n, y, "", ms(400 + 8 * n as u64)).is_empty());
+        }
+        assert_eq!(kb.lead(), Some((-200.0, 0.0)));
+        for n in 1..=10 {
+            kb.touch_at(TOUCH_MOVE, x + 6 - fp::px(203.0), y - fp::px(30.0) * n, "", ms(460 + 6 * n as u64));
+        }
+        assert_eq!(kb.lead(), Some((-200.0, -300.0)), "wherever it goes, above the keys too");
+        assert_eq!((kb.touch_at(TOUCH_UP, x, y, "", ms(530)), kb.lead()), (vec![], None));
+        // its letters go meanwhile, and are back after it
+        (0..60).for_each(|n| drop(kb.tick_at(ms(540 + 16 * n))));
+        assert_eq!((kb.bare.value, kb.next_tick()), (0.0, None));
+        kb.touch_at(TOUCH_DOWN, x, y, "", ms(3000));
+        kb.tick_at(kb.next_tick().unwrap());
+        kb.tick_at(kb.next_tick().unwrap());
+        assert!(kb.lead().is_some());
+        kb.cancel();
+        assert_eq!((kb.lead(), kb.touch_at(TOUCH_UP, x, y, "", ms(3500))), (None, vec![]));
+    }
+
+    /// The owner, 27 December 2026: "the curosr somteims is atuoamtically swithcing when you just very slightly tap the spacebar".
+    #[test]
+    fn a_space_bar_leads_only_a_finger_that_stays_where_it_came_down() {
+        let (x, y) = at(Key::Space);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let held = |from: (i32, i32), to: (i32, i32)| {
+            let mut kb = Keyboard::default().leading();
+            kb.touch_at(TOUCH_DOWN, from.0, from.1, "", ms(0));
+            kb.touch_at(TOUCH_MOVE, to.0, to.1, "", ms(100));
+            // (and back again: once it went, it is no finger that stays)
+            kb.touch_at(TOUCH_MOVE, from.0, from.1, "", ms(200));
+            (1..60).for_each(|n| drop(kb.tick_at(ms(16 * n))));
+            let led = kb.lead().is_some();
+            (led, kb.touch_at(TOUCH_UP, from.0, from.1, "", ms(1000)))
+        };
+        assert_eq!(held((x, y), (x + fp::px(7.9), y)), (true, vec![]));
+        // one that lifts right after that, and has led nothing, was a slow tap
+        for (lifts, wrote) in [(340, vec![Key::Space]), (420, vec![Key::Space]), (590, vec![Key::Space]), (700, vec![])] {
+            let mut kb = Keyboard::default().leading();
+            kb.touch_at(TOUCH_DOWN, x, y, "", ms(0));
+            (1..lifts / 8).for_each(|n| drop(kb.tick_at(ms(8 * n))));
+            kb.touch_at(TOUCH_MOVE, x + 3, y - 2, "", ms(lifts - 4));
+            assert_eq!((kb.touch_at(TOUCH_UP, x + 3, y - 2, "", ms(lifts)), kb.lead()), (wrote, None), "after {lifts} ms");
+        }
+        assert_eq!(held((x, y), (x + fp::px(8.5), y)), (false, vec![Key::Space]), "nothing is led and the space is written, however long it stays");
+        assert_eq!(held((x, y), (x - fp::px(60.0), y)), (false, vec![Key::Space]));
+        // an application that was busy for a while hears first that the finger has lifted
+        let mut kb = Keyboard::default().leading();
+        kb.touch_at(TOUCH_DOWN, x, y, "", ms(0));
+        assert_eq!((kb.tick_at(ms(900)), kb.lead()), ((vec![], false), None));
+        assert_eq!(kb.touch_at(TOUCH_UP, x, y, "", ms(901)), vec![Key::Space]);
+        // in the middle of a word, right after another key, it takes longer
+        let (gx, gy) = at(Key::Char('g'));
+        for (after, leads) in [(200, 750), (340, 750), (360, 350)] {
+            let mut kb = Keyboard::default().leading();
+            kb.touch_at(TOUCH_DOWN, gx, gy, "", ms(0));
+            kb.touch_at(TOUCH_UP, gx, gy, "", ms(50));
+            let down = 50 + after;
+            kb.touch_at(TOUCH_DOWN, x, y, "", ms(down));
+            let first = (0..1000).find(|n| {
+                kb.tick_at(ms(down + n));
+                kb.lead().is_some()
+            });
+            assert!(first.is_some_and(|n| (leads..leads + 3).contains(&n)), "{after} ms after a key: {first:?}");
+        }
+    }
+
+    #[test]
+    fn over_the_edge_of_the_space_bar_it_is_still_the_space_bar_and_on_a_letter_it_is_that_letter() {
+        let (x, y) = at(Key::Space);
+        let r = layout(Page::Letters, false, true).into_iter().find(|k| k.0 == Key::Space).unwrap().1;
+        let slide = |from: (i32, i32), way: &[(i32, i32)]| {
+            let mut kb = Keyboard::default().leading();
+            let mut out = kb.touch(TOUCH_DOWN, from.0, from.1, "");
+            let mut last = from;
+            for to in way {
+                // (in steps, as a finger slides)
+                for n in 1..=12 {
+                    out.extend(kb.touch(TOUCH_MOVE, last.0 + (to.0 - last.0) * n / 12, last.1 + (to.1 - last.1) * n / 12, ""));
+                }
+                last = *to;
+            }
+            assert!(out.is_empty(), "nothing before it lifts");
+            kb.touch(TOUCH_UP, last.0, last.1, "")
+        };
+        // up into the gap under the letters, down into the glass's edge, over the key beside it
+        for to in [(x, r.y0 - fp::px(7.0)), (x, r.y1 + fp::px(20.0)), (r.x0 - fp::px(20.0), y), (r.x1 + fp::px(30.0), y)] {
+            assert_eq!(slide((x, y), &[to]), vec![Key::Space], "{to:?}");
+        }
+        assert_eq!(slide((x, r.y0 + 2), &[(x, r.y0 - fp::px(7.0))]), vec![Key::Space], "from its very edge, too");
+        // a finger that goes to a letter means that, wherever it goes on to; and back on the bar it is a space again
+        let (b, m) = (at(Key::Char('b')), at(Key::Char('m')));
+        assert_eq!([slide((x, y), &[b]), slide((x, y), &[b, m]), slide((x, y), &[b, (x, y)])], [vec![Key::Char('b')], vec![Key::Char('m')], vec![Key::Space]]);
+        // off the top nothing is written
+        assert_eq!(slide((x, y), &[(x, TOP - fp::px(120.0))]), vec![]);
+        // a letter's own finger never becomes a space, as ever
+        assert_eq!(slide(b, &[(b.0, y)]), vec![Key::Char('b')]);
+    }
+
+    /// Hands that differ from tap to tap, the same in every run.
+    struct Hands(u64);
+    impl Hands {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 40) as f32 / (1u64 << 24) as f32
+        }
+        fn from(&mut self, a: f32, b: f32) -> f32 {
+            a + (b - a) * self.next()
+        }
+    }
+    /// Somebody who writes in a field, with an application round it that turns once every 16 ms.
+    struct Writes {
+        kb: Keyboard,
+        field: crate::select::Field,
+        text: String,
+        f: Typography,
+        cv: Canvas,
+        now: Instant,
+        turned: Instant,
+        /// What the keyboard gave, and whether the caret was ever led.
+        keys: Vec<Key>,
+        led: bool,
+    }
+    impl Writes {
+        fn new(before: &str, after: &str) -> Writes {
+            let now = crate::frame::time() + Duration::from_secs(1);
+            let mut w = Writes { kb: Keyboard::default().leading(), field: crate::select::Field::new(4000), text: format!("{before}{after}"), f: Typography::load(), cv: Canvas::new(720, 200), now, turned: now, keys: Vec::new(), led: false };
+            w.turn();
+            // the caret stands where one wants it: a finger that stays leads it there
+            let x = 20.0 + w.f.width(fp::t().label, before);
+            w.field.touch(&mut w.text, TOUCH_DOWN, x, 60.0);
+            for _ in 0..40 {
+                w.turn();
+            }
+            w.field.touch(&mut w.text, TOUCH_MOVE, x + 0.5, 60.0);
+            w.field.touch(&mut w.text, TOUCH_UP, x + 0.5, 60.0);
+            w.turn();
+            assert_eq!(w.field.before(&w.text), before);
+            w
+        }
+        fn turn(&mut self) {
+            let (keys, _) = self.kb.tick_at(self.now);
+            self.press(keys);
+            self.led |= self.kb.lead().is_some();
+            self.field.step_at(&self.text, &self.kb, self.now);
+            let Writes { field, text, f, cv, .. } = self;
+            field.around(cv, f, text, |_| crate::select::here(f, fp::t().label, text, 20.0, 50.0, 4000.0));
+            self.turned = self.now;
+        }
+        fn press(&mut self, keys: Vec<Key>) {
+            for key in keys {
+                self.field.press(&mut self.kb, key, &mut self.text, 4000);
+                self.keys.push(key);
+            }
+        }
+        /// The panel says where a finger is (points), `after` ms later; the application turns meanwhile, as it does.
+        fn touch(&mut self, kind: u16, (x, y): (f32, f32), after: u64) {
+            for _ in 0..after {
+                self.now += Duration::from_millis(1);
+                if self.now >= self.turned + Duration::from_millis(16) {
+                    self.turn();
+                }
+            }
+            let before = self.field.before(&self.text).to_string();
+            let keys = self.kb.touch_at(kind, fp::px(x), fp::px(y), &before, self.now);
+            self.press(keys);
+        }
+        /// A tap of so many ms, from `at` to `to`. Where it lifted.
+        fn tap(&mut self, at: (f32, f32), to: (f32, f32), ms: u64) {
+            self.touch(TOUCH_DOWN, at, 0);
+            for n in 1..=ms / 8 {
+                let k = n as f32 / (ms / 8) as f32;
+                self.touch(TOUCH_MOVE, (at.0 + (to.0 - at.0) * k, at.1 + (to.1 - at.1) * k), 8);
+            }
+            self.touch(TOUCH_UP, to, ms % 8);
+        }
+    }
+    /// A key's box in points, and a place on it, no nearer to its edge than so.
+    fn on(key: Key, hands: &mut Hands, edge: f32) -> (f32, f32) {
+        let (_, r) = layout(Page::Letters, false, true).into_iter().find(|(k, _)| *k == key).unwrap();
+        let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32 / fp::SCALE);
+        (hands.from(x0 + edge, x1 - edge), hands.from(y0 + edge, y1 - edge))
+    }
+
+    /// The owner, 27 December 2026: "the curosr somteims is atuoamtically swithcing when you just very slightly tap the spacebar". Taps as people make them: 40 to 180 ms,
+    /// and up to 9 points of way on the glass, from anywhere on the bar in any direction.
+    #[test]
+    fn hundreds_of_taps_on_the_space_bar_are_a_space_each_and_none_moves_the_caret() {
+        let mut hands = Hands(27);
+        let mut w = Writes::new("the tide comes", " in at noon");
+        // (a second one soon after the first ends the sentence, as ever)
+        let wrote = |before: &str, now: &str| now == format!("{before} ") || now == format!("{}. ", before.trim_end());
+        for n in 0..600 {
+            w.keys.clear();
+            let (before, after) = (w.field.before(&w.text).to_string(), w.text[w.field.before(&w.text).len()..].to_string());
+            let (at, way, turn) = (on(Key::Space, &mut hands, 0.6), hands.from(0.0, 9.0), hands.from(0.0, std::f32::consts::TAU));
+            let ms = hands.from(40.0, 180.0) as u64;
+            w.tap(at, (at.0 + way * turn.cos(), at.1 + way * turn.sin()), ms);
+            assert_eq!(w.keys, [Key::Space], "tap {n}: {ms} ms, {way} points from {at:?}");
+            assert!(wrote(&before, w.field.before(&w.text)), "{:?}", w.field.before(&w.text));
+            assert_eq!(&w.text[w.field.before(&w.text).len()..], after, "the caret stands right behind it");
+            // now and then a letter follows, or a pause
+            w.now += Duration::from_millis(hands.from(20.0, 700.0) as u64);
+            if hands.next() < 0.4 {
+                let at = on(Key::Char('a'), &mut hands, 9.0);
+                w.tap(at, at, 60);
+            }
+        }
+        assert!(!w.led, "and it never led it");
+        // slower than anybody means to tap, and still a space each
+        for ms in (350..580).step_by(23) {
+            w.keys.clear();
+            let (before, at, way) = (w.field.before(&w.text).to_string(), on(Key::Space, &mut hands, 6.0), hands.from(0.0, 6.0));
+            let after = w.text[before.len()..].to_string();
+            w.now += Duration::from_millis(900);
+            w.tap(at, (at.0 + way, at.1), if way > 2.5 { ms.min(340) } else { ms });
+            assert!(w.keys == [Key::Space] && wrote(&before, w.field.before(&w.text)) && w.text.ends_with(&after), "{ms} ms: {:?}", w.keys);
+        }
+        // a panel that never says that the finger lifted: the next key is where the caret was, and the caret does not fly off with it
+        for next in ['p', 'h', 'q'] {
+            let (before, at) = (w.field.before(&w.text).to_string(), on(Key::Space, &mut hands, 12.0));
+            let after = w.text[before.len()..].to_string();
+            w.touch(TOUCH_DOWN, at, 900);
+            let to = on(Key::Char(next), &mut hands, 12.0);
+            w.touch(TOUCH_MOVE, to, 1400);
+            w.touch(TOUCH_UP, to, 60);
+            let now = w.field.before(&w.text);
+            assert!(wrote(&before, now.trim_end_matches(|c: char| c.eq_ignore_ascii_case(&next))) && w.text.ends_with(&after), "{now:?}");
+        }
+    }
+
+    /// Two thumbs, the second one down before the first is up: one panel says that the first lifted and the second came down, the other only that the finger is somewhere else.
+    #[test]
+    fn a_space_in_the_middle_of_fast_typing_is_a_space_whichever_way_the_panel_tells_of_the_second_thumb() {
+        const SAID: &str = "we go down to the sea and swim until noon then back again in a boat";
+        let key = |c: char| if c == ' ' { Key::Space } else { Key::Char(c) };
+        for jumps in [false, true] {
+            for run in 0..20 {
+                let mut hands = Hands(1000 + run);
+                let mut w = Writes::new("", "");
+                let all: Vec<char> = SAID.chars().collect();
+                let mut held: Option<(f32, f32)> = None;
+                for (n, &c) in all.iter().enumerate() {
+                    let at = on(key(c), &mut hands, 8.0);
+                    match held {
+                        // (it is seen where the second one is: the first has gone, for all the panel says)
+                        Some(_) if jumps => w.touch(TOUCH_MOVE, at, 4),
+                        Some(was) => {
+                            w.touch(TOUCH_UP, was, 4);
+                            w.touch(TOUCH_DOWN, at, 0);
+                        }
+                        None => w.touch(TOUCH_DOWN, at, hands.from(30.0, 90.0) as u64),
+                    }
+                    // it rolls a little while it is down
+                    let to = (at.0 + hands.from(-3.0, 3.0), at.1 + hands.from(-3.0, 3.0));
+                    w.touch(TOUCH_MOVE, to, hands.from(15.0, 60.0) as u64);
+                    // the next one comes before it lifts, if it is one the panel can tell from a finger that slides
+                    let far = all.get(n + 1).is_some_and(|next| {
+                        let ((a, b), space) = (([c, *next].map(|c| on(key(c), &mut Hands(1), 14.0))).into(), c == ' ' || *next == ' ');
+                        let (a, b): ((f32, f32), (f32, f32)) = (a, b);
+                        !jumps || space && c != *next || (a.0 - b.0).hypot(a.1 - b.1) > SECOND_FINGER + 24.0
+                    });
+                    held = (far && hands.next() < 0.7).then_some(to);
+                    if held.is_none() {
+                        w.touch(TOUCH_UP, to, 8);
+                    }
+                }
+                if let Some(at) = held {
+                    w.touch(TOUCH_UP, at, 20);
+                }
+                assert_eq!((w.text.as_str(), w.led), (SAID, false), "run {run}, jumps: {jumps}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_finger_that_rolls_as_it_lifts_leaves_the_caret_where_it_led_it() {
+        let (x, y) = at(Key::Space);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let led = |ends: &[(u64, f32)]| {
+            let mut kb = Keyboard::default().leading();
+            kb.touch_at(TOUCH_DOWN, x, y, "", ms(0));
+            kb.tick_at(ms(340));
+            kb.tick_at(ms(360));
+            for n in 1..=40 {
+                kb.touch_at(TOUCH_MOVE, x - fp::px(n as f32), y, "", ms(360 + 8 * n));
+            }
+            let mut t = 680;
+            for &(after, by) in ends {
+                t += after;
+                kb.touch_at(TOUCH_MOVE, x - fp::px(40.0 - by), y, "", ms(t));
+            }
+            kb.touch_at(TOUCH_UP, x, y, "", ms(t + 8));
+            // (one turn of the application, in which it asks; and one in which it is over)
+            let wakes = kb.next_tick().is_some();
+            kb.tick_at(ms(t + 9));
+            let stays = kb.lead();
+            assert!(wakes || stays.is_none());
+            kb.tick_at(ms(t + 20));
+            assert_eq!((kb.lead(), kb.touch_at(TOUCH_DOWN, x, y, "", ms(t + 900))), (None, vec![]));
+            stays
+        };
+        assert_eq!(led(&[(300, 2.0), (8, 4.5)]), Some((-37.0, 0.0)), "it rested, and what it did then was the lifting");
+        assert_eq!(led(&[(300, 12.0), (8, 24.0)]), None, "a real way is one");
+        assert_eq!(led(&[]), None, "one that lifts as it goes stops where it is");
+    }
+
+    #[test]
+    fn the_key_at_the_foot_is_done_as_the_finger_lifts_and_not_if_it_slid_off() {
+        let (x, y) = at(Key::Go);
+        let mut kb = Keyboard::with_action("send");
+        assert_eq!((kb.touch(TOUCH_DOWN, x, y, "hi"), kb.pressed), (vec![], Some(Key::Go)));
+        kb.touch(TOUCH_MOVE, x + 5, y - 7, "hi");
+        assert_eq!((kb.pressed, kb.touch(TOUCH_UP, x, y, "hi"), kb.pressed), (Some(Key::Go), vec![Key::Go], None));
+        // off it, it is let go of, also where the finger comes back or ends on a letter
+        for ends in [(x, y), at(Key::Char('m')), at(Key::Space)] {
+            kb.touch(TOUCH_DOWN, x, y, "hi");
+            for n in (0..=10).chain((0..10).rev()) {
+                assert!(kb.touch(TOUCH_MOVE, x, y - fp::px(6.0) * n, "hi").is_empty());
+            }
+            for n in 1..=12 {
+                assert!(kb.touch(TOUCH_MOVE, x + (ends.0 - x) * n / 12, y + (ends.1 - y) * n / 12, "hi").is_empty());
+            }
+            assert_eq!((kb.pressed, kb.touch(TOUCH_UP, ends.0, ends.1, "hi")), (None, vec![]), "{ends:?}");
+        }
+        // with another thumb already on the next letter it is done before that
+        kb.touch(TOUCH_DOWN, x, y, "hi");
+        let (hx, hy) = at(Key::Char('h'));
+        assert_eq!((kb.touch(TOUCH_DOWN, hx, hy, "hi"), kb.touch(TOUCH_UP, hx, hy, "")), (vec![Key::Go], vec![Key::Char('h')]));
     }
 
     #[test]
@@ -1300,6 +1829,75 @@ mod tests {
         }
     }
 
+    /// The owner, 25 December: "the shift key ... edged lines on its filled out design". Full, the arrow is one shape that ends where its
+    /// line ended; it fills from its middle, swings once and rests. (SHIFT_PICTURE=FILE.ppm: every state on a light key and a dark one.)
+    #[test]
+    fn the_shift_key_fills_in_one_shape_and_swings_once() {
+        const N: usize = 64;
+        let arrow = |full: f32, size: f32| {
+            let mut c = Canvas::new(N, N);
+            c.fill(c.bounds(), 0xFFFF_FFFF);
+            shift_glyph(&mut c, 16.0, 16.0, full, size, 0xFF00_0000);
+            c.px.iter().map(|p| 255 - (p & 255) as i32).collect::<Vec<_>>()
+        };
+        let (line, full) = (arrow(0.0, 1.0), arrow(1.0, 1.0));
+        let mut half_lit = 0;
+        for i in 0..N * N {
+            let (x, y) = (i % N, i / N);
+            // where the line's outer edge is, the full one's is: outside of it nothing, and on it as much
+            let outside = |v: &[i32]| (0..x).all(|k| v[y * N + k] == 0) || (x + 1..N).all(|k| v[y * N + k] == 0);
+            if outside(&line) {
+                assert!((line[i] - full[i]).abs() <= 1, "{x} {y}: {} {}", line[i], full[i]);
+            }
+            // inside there is nothing but ink: a dot is only half lit at the edge
+            let around = [i.wrapping_sub(1), i + 1, i.wrapping_sub(N), i + N].iter().filter(|k| full.get(**k).is_some_and(|v| *v < 128)).count();
+            half_lit += usize::from(full[i] > 0 && full[i] < 255 && around == 0);
+        }
+        assert_eq!(half_lit, 0, "a seam in it");
+        let sum = |full: f32| arrow(full, 1.0).iter().sum::<i32>();
+        let way: Vec<i32> = (0..=20).map(|i| sum(i as f32 / 20.0)).collect();
+        assert!(way.windows(2).all(|w| w[1] >= w[0]) && way[20] > way[0] * 3 / 2, "{way:?}");
+        assert!(arrow(0.4, 1.0)[31 * N + 32] == 255 && arrow(0.0, 1.0)[31 * N + 32] == 0, "from its middle");
+        assert!(arrow(0.0, 1.0) == line && (0..N * N).all(|i| arrow(0.02, 1.0)[i] == line[i]), "and at first there is only the line");
+
+        // pressed: it goes there by itself, asks for frames meanwhile, and then for none
+        let _look = fp::look::hold_worn();
+        let begin = Instant::now();
+        let mut k = Keyboard::default();
+        assert_eq!((k.tick_at(begin).1, k.next_tick()), (false, None), "it rests");
+        k.press(Key::Shift, &mut String::new(), 9);
+        let mut sizes = Vec::new();
+        for ms in (0..1200).step_by(16) {
+            let moves = k.tick_at(begin + Duration::from_millis(ms)).1;
+            assert!(moves || ms > 300, "at {ms}");
+            sizes.push(k.arrow.unwrap());
+            if moves {
+                assert!(k.next_tick().is_some() || ms > 300);
+            }
+        }
+        assert_eq!((k.next_tick(), sizes.last().map(|a| (a.0.value, a.1.value))), (None, Some((1.0, 1.0))));
+        let most = sizes.iter().map(|a| a.1.value).fold(0.0, f32::max);
+        assert!((1.02..1.08).contains(&most) && sizes[13].0.value > 0.95, "{most} {}", sizes[13].0.value);
+        // a letter lets go of it
+        k.press(Key::Char('a'), &mut String::new(), 9);
+        (0..60).for_each(|i| drop(k.tick_at(begin + Duration::from_millis(1300 + 16 * i))));
+        assert_eq!((k.next_tick(), k.arrow.unwrap().0.value), (None, 0.0));
+
+        let Ok(file) = std::env::var("SHIFT_PICTURE") else { return };
+        let mut c = Canvas::new(7 * 96, 2 * 92);
+        for (row, (key, ink)) in [(crate::faceplate::studio::TILE, 0xFF0F_0F0F), (DARK.key, 0xFFFF_FFFF)].into_iter().enumerate() {
+            c.fill(Rect::new(0, 92 * row as i32, 7 * 96, 92 * (row as i32 + 1)), if row == 0 { 0xFFFF_FFFF } else { 0xFF00_0000 });
+            for (n, (full, size)) in [(0.0, 1.0), (0.25, 0.86), (0.5, 0.94), (0.8, 1.02), (1.0, 1.05), (1.0, 1.0), (0.4, 1.0)].into_iter().enumerate() {
+                let (x, y) = (3.5 + 48.0 * n as f32, 4.0 + 46.0 * row as f32);
+                c.soft_rect(fp::bounds(x, y, SIDE_KEY, KEY_H), CORNER * fp::SCALE, key);
+                shift_glyph(&mut c, x + 20.5, y + 19.25, full, size, ink);
+            }
+        }
+        let mut raw = format!("P6 {} {} 255\n", c.w, c.h).into_bytes();
+        raw.extend(c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+        std::fs::write(file, raw).unwrap();
+    }
+
     #[test]
     fn shift_capitalises_one_letter_and_lets_go() {
         let mut k = Keyboard::default();
@@ -1310,6 +1908,35 @@ mod tests {
         assert_eq!(s, "AbcD");
         k.press(Key::Back, &mut s, 63);
         assert_eq!(s, "Abc");
+    }
+
+    /// The letter over a finger stands in one shape with its key: no corner and no step on its sides, and no haze round it.
+    #[test]
+    fn a_letter_stands_over_its_key_in_one_soft_shape() {
+        let fonts = Typography::load();
+        for key in ['g', 'q', 'p'] {
+            let (_, r) = layout(Page::Letters, false, true).into_iter().find(|(k, _)| *k == Key::Char(key)).unwrap();
+            let k = [r.x0, r.y0, r.width(), r.height()].map(|v| v as f32 / fp::SCALE);
+            let mut c = Canvas::new(720, 1600);
+            c.fill(c.bounds(), 0xFFFF_FFFF);
+            balloon(&mut c, &fonts, k[0], k[1], k[2], k[3], "", false);
+            // how far each row is covered, from its left end to its right one, to a part of a pixel
+            let rows: Vec<(f32, f32)> = (r.y0 - (2.0 * (OVER + HEAD.1 - HEAD_R - 6.0)) as i32..r.y1 - 26).map(|y| {
+                let part = |x: i32| (255 - (c.get(x, y) & 255)) as f32 / (255 - (PRESSED & 255)) as f32;
+                let (a, b) = ((0..720).find(|x| part(*x) > 0.0).unwrap(), (0..720).rev().find(|x| part(*x) > 0.0).unwrap());
+                (a as f32 + 1.0 - part(a), b as f32 + part(b))
+            }).collect();
+            assert!((rows[0].1 - rows[0].0 - 2.0 * HEAD.0).abs() < 1.0, "{key}: its head is whole: {:?}", rows[0]);
+            assert!(rows[0].0 >= 2.0 * EDGE - 0.5 && rows[0].1 <= 720.0 - 2.0 * EDGE + 0.5, "and on the glass");
+            let last = rows[rows.len() - 1];
+            assert!((last.0 - r.x0 as f32).abs() < 0.6 && (last.1 - r.x1 as f32).abs() < 0.6, "{key}: it ends as its key: {last:?}");
+            for w in rows.windows(3) {
+                for f in [|r: &(f32, f32)| r.0, |r: &(f32, f32)| r.1] {
+                    let (a, b, c) = (f(&w[0]), f(&w[1]), f(&w[2]));
+                    assert!((b - a).abs() < 1.2 && (c - 2.0 * b + a).abs() < 0.2, "{key}: a step in its side: {a} {b} {c}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1580,13 +2207,29 @@ mod tests {
         assert!(!Keyboard::default().press(Key::BackWord, &mut empty, 256));
     }
 
+    /// What happens by itself happens later than anybody taps: a slow tap is one letter, one delete, one capital.
+    #[test]
+    fn a_slow_tap_does_a_key_once() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        for (key, wrote) in [(Key::Back, vec![Key::Back]), (Key::Char('e'), vec![Key::Char('e')]), (Key::Shift, vec![]), (Key::Space, vec![Key::Space]), (Key::Go, vec![Key::Go])] {
+            let (mut kb, (x, y)) = (Keyboard::default().leading(), at(key));
+            let mut out = kb.touch_at(TOUCH_DOWN, x, y, "abc", ms(0));
+            for n in 1..=48 {
+                out.extend(kb.tick_at(ms(10 * n)).0);
+            }
+            out.extend(kb.touch_at(TOUCH_UP, x, y, "abc", ms(485)));
+            assert_eq!((out, kb.shift), (wrote, if key == Key::Shift { Shift::Once } else { Shift::Off }), "{key:?}");
+        }
+    }
+
     #[test]
     fn delete_held_takes_letters_at_first_then_whole_words() {
         let mut k = Keyboard::default();
         let (x, y) = at(Key::Back);
         assert_eq!(k.touch(TOUCH_DOWN, x, y, "text"), vec![Key::Back]);
         let t0 = k.held.unwrap().repeat.unwrap() - REPEAT_AFTER;
-        // letters every 60 ms from 400 ms: twenty of them before words begin
+        // letters every 60 ms from 500 ms: twenty of them before words begin
         let (keys, _) = k.tick_at(t0 + WORDS_AFTER - Duration::from_millis(1));
         assert_eq!(keys, vec![Key::Back; 20]);
         // from then on a word every 150 ms

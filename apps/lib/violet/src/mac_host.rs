@@ -83,7 +83,7 @@ impl Screen {
             msg[12..16].copy_from_slice(&(r.height() as u32).to_le_bytes());
             let _ = sock.write_all(&msg);
         }
-        crate::frame::presented();
+        crate::frame::presented(None);
         crate::keyboard::mac_synth::on_present(r);
     }
 
@@ -150,6 +150,7 @@ pub fn events() -> std::io::Result<Events> {
                 }
                 continue;
             }
+            crate::faceplate::leads::heard(&e);
             if tx.send(e).is_err() {
                 return;
             }

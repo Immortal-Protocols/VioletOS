@@ -1,6 +1,10 @@
 //! The closed-form spring of the design (src/motion/spring.js › springAt): position, size,
 //! rotation and scale move on it, start from where they are with the speed they have, and
 //! can be caught mid-flight. It does not depend on the frame rate.
+//!
+//! **What is carried by whole pixels comes to rest evenly.** By its own law a spring creeps over the last of them, in single steps with pauses between: something that stood goes on by a pixel. So a page, a row that
+//! makes room, a box, the keyboard go by `Motion::advance_evenly` or `Glide::evenly`: never less than a pixel in a picture (30 points a second, over how many points the whole way is), and then they are there.
+//! What is carried between the pixels (carried.rs, the rim of a window, a phone that flies) does not need it: a third of a pixel is seen as that.
 use super::tokens::Spring;
 use std::time::Instant;
 
@@ -43,6 +47,14 @@ impl Motion {
         }
     }
 
+    /// The same, from the moment `now` on: for something that is stepped by a clock it is given.
+    pub fn aim_at(&mut self, target: f32, now: Instant) {
+        if self.target != target {
+            self.target = target;
+            self.at = Some(self.at.unwrap_or(now));
+        }
+    }
+
     pub fn moving(&self) -> bool {
         self.at.is_some()
     }
@@ -75,6 +87,34 @@ impl Motion {
         self.at = Some(now);
         self.step(dt, preset, precision);
     }
+    /// The same for something that is carried by whole pixels: once it slows down it never gets slower than `least` (units a second), and is there. (By its own law a spring creeps on for a
+    /// tenth of a second and more at less than a pixel a picture, which is seen as single steps with pauses between them. A list that is thrown comes to rest evenly for the same reason: scroll.rs.)
+    pub fn advance_evenly(&mut self, now: Instant, preset: &Spring, least: f32) {
+        let Some(last) = self.at else { return };
+        self.at = Some(now);
+        self.step_evenly(now.saturating_duration_since(last).as_secs_f32(), preset, least);
+    }
+    /// The same for whoever counts the time itself.
+    pub fn step_evenly(&mut self, dt: f32, preset: &Spring, least: f32) {
+        let was = self.value;
+        // (sent away and back before a picture was drawn: it stands where it is to be, and nothing would ever end that)
+        if was == self.target && self.velocity == 0.0 {
+            return self.set(self.target);
+        }
+        self.step(dt, preset, 0.0);
+        let (w, had, left) = (std::f32::consts::TAU / preset.response, self.target - was, self.target - self.value);
+        let slows = (w * w * left - 2.0 * preset.damping_ratio * w * self.velocity) * had <= 0.0 && self.velocity * had > 0.0;
+        // (one that is thrown passes its place by the spring, and comes back to it)
+        if !slows || self.velocity.abs() > least {
+            return;
+        }
+        // (at that pace it would be there or past it)
+        if had.abs() <= least * dt || left * had <= 0.0 {
+            return self.set(self.target);
+        }
+        let way = had.signum();
+        (self.value, self.velocity) = (was + way * (least * dt).max((self.value - was) * way), way * least);
+    }
 }
 
 /// The one movement of everything that opens or closes: a page from the right, a sheet, a menu,
@@ -103,7 +143,17 @@ pub struct Glide {
     reach: f32,
     side: f32,
     at: Option<Instant>,
+    /// It is over here, wherever it was aimed (`leave`).
+    ends: Option<f32>,
+    /// It sets off from rest, and nobody has seen it on its way yet: it counts from its first picture on (`frame::sets_off`).
+    unseen: bool,
+    /// Slower than this it does not come to its place (`evenly`), and since when and from where it goes on at that pace.
+    least: f32,
+    even: Option<(Instant, f32)>,
 }
+
+/// What leaves the glass is aimed this share of the glass past its edge.
+const PAST: f32 = 0.16;
 
 /// The response of the glide, seconds: opening and closing (the design's interactions.glide, the
 /// owner's choice on the phone, 3 December).
@@ -133,12 +183,22 @@ impl Glide {
             reach: 0.0,
             side: 1.0,
             at: None,
+            ends: None,
+            unseen: false,
+            least: 0.0,
+            even: None,
         }
+    }
+    /// It comes to its place at no less than so much a second: for what is carried by whole pixels, a pixel in every picture. (Left to itself the last two pixels take it a tenth of a second, in single steps with
+    /// pauses between them. The owner, 27 December: "before settling, icons and text shift position by a few pixels".)
+    pub fn evenly(mut self, least: f32) -> Self {
+        self.least = least;
+        self
     }
 
     /// Stand still at a value.
     pub fn set(&mut self, value: f32) {
-        *self = Self::at(value);
+        *self = Self { least: self.least, ..Self::at(value) };
     }
 
     /// Glide to `target` from where it is now, opening or closing; `speed` the hand's in units
@@ -169,6 +229,14 @@ impl Glide {
             let own = self.speed_now(now);
             self.go(target, opening, speed, own, now);
         }
+    }
+
+    /// Off the glass, whose edge is at `edge`: the hand's speed as with `release`, on the same movement, but aimed past the edge, so it goes
+    /// over it at a pace and is over there. (It was aimed at the edge itself: the last of a page stayed on the glass for a third of a second,
+    /// slower and slower. 26 December, the owner, of swiping a page back: "feels really heavy".)
+    pub fn leave(&mut self, edge: f32, speed: f32, now: Instant) {
+        self.release(edge * (1.0 + PAST), false, speed, now);
+        self.ends = Some(edge);
     }
 
     /// Set off for `target` from where it is, with `now_speed` its own speed (kept whichever way
@@ -218,6 +286,8 @@ impl Glide {
         };
         self.target = target;
         self.at = Some(now);
+        (self.ends, self.even) = (None, None);
+        self.unseen = v0 == 0.0;
     }
 
     /// Its speed at `now`, units a second.
@@ -234,6 +304,9 @@ impl Glide {
     }
 
     fn speed_at(&self, t: f32) -> f32 {
+        if self.even.is_some() {
+            return -self.side * self.least;
+        }
         let (w, d, v0) = (self.w, self.d, self.v0);
         let c = v0 + w * d;
         (c - w * (d + c * t)) * (-w * t).exp()
@@ -246,7 +319,17 @@ impl Glide {
     /// Where it is at `now`; it comes to rest once less than half a thousandth of its way is
     /// left and it has all but stopped, whatever the unit, so the end is never a jump.
     pub fn advance(&mut self, now: Instant) -> f32 {
-        let Some(t0) = self.at else { return self.value };
+        let Some(mut t0) = self.at else { return self.value };
+        if self.unseen && now > t0 {
+            self.unseen = false;
+            t0 = crate::frame::sets_off(t0, now);
+            self.at = Some(t0);
+        }
+        if let Some((since, left)) = self.even {
+            let left = left - self.least * now.saturating_duration_since(since).as_secs_f32();
+            if left > 0.0 { self.value = self.target + self.side * left } else { self.set(self.target) }
+            return self.value;
+        }
         let t = now.saturating_duration_since(t0).as_secs_f32();
         let (w, d, v0) = (self.w, self.d, self.v0);
         let x = (d + (v0 + w * d) * t) * (-w * t).exp();
@@ -254,6 +337,16 @@ impl Glide {
         // form in the first microseconds would otherwise be)
         let x = self.side * (x * self.side).clamp(0.0, self.reach);
         self.value = self.target + x;
+        if let Some(edge) = self.ends.filter(|e| self.value >= *e) {
+            self.set(edge);
+            return edge;
+        }
+        // (it gets slower, and is as slow as it may get)
+        let speed = self.speed_at(t) * -self.side;
+        if self.least > 0.0 && self.ends.is_none() && speed < self.least && t * w > 1.0 && x != 0.0 {
+            self.even = Some((now, x.abs()));
+            return self.value;
+        }
         let way = self.reach.max(1e-6);
         if x.abs() < 0.0005 * way && self.speed_at(t).abs() < 0.01 * way * w {
             self.set(self.target);
@@ -292,6 +385,37 @@ pub const HIST: usize = 8;
 const GOING: u64 = 40_000;
 /// The span (µs) a sample's own speed is measured over (interactions::swipe_back::RECENT).
 const RECENT: u64 = (super::interactions::swipe_back::RECENT * 1e6) as u64;
+
+/// A finger that has said nothing for so long rests (µs).
+pub const RESTS: u64 = 26_000;
+
+/// Where a finger was at `t_us`, the touches' own time, by the `n` last touches there were of it, the oldest first: when each was, and where.
+///
+/// The glass says where a finger is some 120 times a second and shows sixty pictures, and the two do not run in step: a picture that takes the
+/// last touch there is has two of them more than the one before it, or one, or three. What follows the finger then goes on by half as much or
+/// by twice as much from one picture to the next, though every one of them is on time. ("Swiping back is still not butter", the owner,
+/// 27 December.) So a picture asks where the finger was at its own moment (`back::LOOKS_BACK` before it): between two touches it was on the
+/// straight line between them; after the last one it went on as it had, for a few milliseconds; and one that has said nothing for longer rests
+/// where it was last.
+pub fn was_at(n: usize, touch: impl Fn(usize) -> (u64, f32, f32), t_us: u64) -> Option<(f32, f32)> {
+    /// So long after its last touch a finger is taken to go on (µs).
+    const GOES_ON: u64 = 12_000;
+    let last = (n > 0).then(|| touch(n - 1))?;
+    if t_us >= last.0 {
+        let since = t_us - last.0;
+        let Some(was) = (n > 1 && since < RESTS).then(|| touch(n - 2)) else { return Some((last.1, last.2)) };
+        let apart = last.0.saturating_sub(was.0);
+        if !(2_000..=30_000).contains(&apart) {
+            return Some((last.1, last.2));
+        }
+        let on = since.min(GOES_ON).min(apart) as f32 * ((RESTS - since) as f32 / (RESTS - GOES_ON) as f32).min(1.0) / apart as f32;
+        return Some((last.1 + (last.1 - was.1) * on, last.2 + (last.2 - was.2) * on));
+    }
+    let after = (1..n).find(|&i| touch(i).0 > t_us).unwrap_or(0);
+    let (a, b) = (touch(after.saturating_sub(1)), touch(after));
+    let k = if b.0 > a.0 { (t_us.saturating_sub(a.0) as f32 / (b.0 - a.0) as f32).min(1.0) } else { 0.0 };
+    Some((a.1 + (b.1 - a.1) * k, a.2 + (b.2 - a.2) * k))
+}
 
 impl Tracker {
     /// Start over at a touch-down.
@@ -374,6 +498,41 @@ impl Tracker {
         }
     }
 
+    /// Where the finger was at `t_us`, the touches' own time (`was_at`).
+    pub fn at(&self, t_us: u64) -> Option<(f32, f32)> {
+        was_at(self.len, |i| self.s[(self.first + i) % self.s.len()], t_us)
+    }
+
+    /// How fast the finger goes along x as it lifts (units a second): for what is decided then.
+    ///
+    /// The glass tells where a finger is in half points, and up to a millisecond early or late. So from one touch to the next its speed jumps by a tenth of the screen a second and more. A
+    /// straight line through the last 45 ms of touches does not jump. A finger that has gone nowhere for 50 ms before it lifted rests (the glass may say nothing as long as it does).
+    /// None: too few touches to say.
+    pub fn lifts_at(&self) -> Option<f32> {
+        const LINE: u64 = 45_000;
+        const RESTED: u64 = 50_000;
+        /// Two touches alone make a line when they are so far apart.
+        const APART: f64 = 0.012;
+        let s = |i: usize| self.s[(self.first + i) % self.s.len()];
+        let end = self.len.checked_sub(1).map(s)?.0;
+        // (where it lifts is told as where it was last: that is no touch that stood still)
+        let Some(moved) = (1..self.len).rev().find(|&i| s(i).1 != s(i - 1).1) else { return (self.len > 2).then_some(0.0) };
+        let at = s(moved).0;
+        if end.saturating_sub(at) > RESTED || at.saturating_sub(s(moved - 1).0) > RESTED {
+            return Some(0.0);
+        }
+        let from = at.saturating_sub(LINE);
+        let all = || (0..=moved).map(s).filter(|q| q.0 >= from).map(|q| ((q.0 - from) as f64 / 1e6, f64::from(q.1)));
+        let n = all().count();
+        let long = all().map(|q| q.0).fold(f64::MIN, f64::max) - all().map(|q| q.0).fold(f64::MAX, f64::min);
+        if n < 2 || n == 2 && long < APART {
+            return None;
+        }
+        let (t, x) = all().fold((0.0, 0.0), |m, q| (m.0 + q.0 / n as f64, m.1 + q.1 / n as f64));
+        let (over, under) = all().fold((0.0, 0.0), |m, q| (m.0 + (q.0 - t) * (q.1 - x), m.1 + (q.0 - t) * (q.0 - t)));
+        (under > 0.0).then(|| (over / under) as f32)
+    }
+
     /// The time of the last sample, microseconds.
     pub fn last(&self) -> Option<u64> {
         (self.len > 0).then(|| self.s[(self.first + self.len - 1) % self.s.len()].0)
@@ -451,6 +610,101 @@ mod tests {
     use super::*;
     use crate::faceplate::tokens::spring as named;
 
+    /// Carried by whole pixels it goes on in every picture until it is there: no pause, and no step longer than those before it. (By the spring alone the last pixels took ten pictures, most of them empty.)
+    #[test]
+    fn what_goes_by_whole_pixels_comes_to_rest_without_pauses() {
+        use std::time::Duration;
+        for (from, to, long) in [(0.0f32, 1.0f32, 104.0f32), (1.0, 0.0, 184.0), (0.0, 1.0, 70.0)] {
+            let begin = crate::frame::time();
+            let (mut m, mut at, mut steps) = (Motion::at(from), (from * long * 2.0).round(), Vec::new());
+            m.aim_at(to, begin);
+            for n in 1..90u64 {
+                m.advance_evenly(begin + Duration::from_micros(16_667 * n), &spring(0.36, 1.0), 0.36);
+                let now = (m.value * long * 2.0).round();
+                steps.push((now - at).abs());
+                at = now;
+                if !m.moving() {
+                    break;
+                }
+            }
+            assert_eq!((m.value, m.velocity, at), (to, 0.0, to * long * 2.0));
+            let most = steps.iter().position(|s| *s == steps.iter().fold(0.0, |a, b| b.max(a))).unwrap();
+            assert!((20..27).contains(&steps.len()) && steps[most..steps.len() - 1].windows(2).all(|w| w[0] + w[1] >= 1.0) && steps[most..].windows(2).all(|w| w[1] <= w[0] + 1.0), "{long}: {steps:?}");
+        }
+        // turned round on its way it keeps its speed
+        let begin = crate::frame::time();
+        let mut m = Motion::at(0.0);
+        m.aim_at(1.0, begin);
+        (1..8u64).for_each(|n| m.advance_evenly(begin + Duration::from_micros(16_667 * n), &spring(0.36, 1.0), 0.36));
+        let (value, speed) = (m.value, m.velocity);
+        m.aim_at(0.0, begin + Duration::from_micros(16_667 * 7));
+        m.advance_evenly(begin + Duration::from_micros(16_667 * 7 + 1000), &spring(0.36, 1.0), 0.36);
+        assert!(m.value > value && (m.velocity - speed).abs() < 0.1 * speed + 0.4, "{value} {speed} then {} {}", m.value, m.velocity);
+    }
+
+    /// Sent elsewhere and back before a picture was drawn it is at rest with the next one. (It went on for ever: a page that waits for that draws itself for ever.)
+    #[test]
+    fn what_is_sent_to_where_it_stands_is_at_rest() {
+        let begin = crate::frame::time();
+        let mut m = Motion::at(1.0);
+        m.aim_at(2.0, begin);
+        m.aim_at(1.0, begin);
+        assert!(m.moving());
+        m.advance_evenly(begin + crate::frame::PERIOD, &spring(0.42, 1.0), 0.36);
+        assert!(!m.moving() && m.value == 1.0);
+    }
+
+    /// A page from the right (720 device pixels), as it goes picture by picture: it never stands before it is there, and the last picture takes it on by a pixel, as the ones before. Caught and turned round meanwhile it goes
+    /// on from there; and a throw past its place is still a throw.
+    #[test]
+    fn a_page_comes_to_its_place_without_pauses() {
+        use std::time::Duration;
+        let picture = |begin: Instant, n: u64| begin + Duration::from_micros(16_667 * n);
+        let begin = crate::frame::time();
+        let run = |mut g: Glide, from: u64| {
+            let (mut at, mut steps) = (g.value.round(), Vec::new());
+            for n in from..from + 90 {
+                g.advance(picture(begin, n));
+                steps.push((g.value.round() - at).abs());
+                at = g.value.round();
+                if !g.moving() {
+                    break;
+                }
+            }
+            (g, steps)
+        };
+        let page = |least: f32| {
+            let mut g = Glide::at(720.0).evenly(least);
+            g.to(0.0, true, 0.0, begin);
+            g
+        };
+        let ((there, mut steps), (_, by_itself)) = (run(page(60.0), 1), run(page(0.0), 1));
+        // (in the last one it may be there already, by less than a pixel)
+        steps.pop_if(|s| *s == 0.0);
+        assert_eq!((there.value, there.speed_now(picture(begin, 99))), (0.0, 0.0));
+        let last = &steps[steps.len() - 6..];
+        assert!(last.iter().all(|s| (1.0..=4.0).contains(s)) && steps.len() + 4 < by_itself.len(), "{steps:?} and by itself {by_itself:?}");
+        assert!(by_itself.contains(&0.0) && steps[..steps.len() - 6] == by_itself[..steps.len() - 6], "until then it is the same movement");
+        // turned round while it is on its last pixels
+        let mut g = page(60.0);
+        (1..steps.len() as u64 - 1).for_each(|n| drop(g.advance(picture(begin, n))));
+        let (at, now) = (g.value, picture(begin, steps.len() as u64 - 1));
+        assert!(g.moving() && at > 0.0 && g.speed_now(now) == -60.0);
+        g.to(720.0, false, 0.0, now);
+        g.advance(now + Duration::from_millis(1));
+        assert!((g.value - at).abs() < 3.0, "{at} {}", g.value);
+        // thrown past its place it comes back to it
+        let mut m = Motion::at(0.0);
+        m.to(1.0, 40.0);
+        let (mut most, mut n) = (0.0f32, 0);
+        while m.moving() && n < 200 {
+            n += 1;
+            m.step_evenly(0.016_667, &spring(0.36, 1.0), 0.083);
+            most = most.max(m.value);
+        }
+        assert!(most > 1.2 && m.value == 1.0, "{most} {}", m.value);
+    }
+
     #[test]
     fn a_critically_damped_spring_arrives_without_passing() {
         let mut m = Motion::at(0.0);
@@ -481,6 +735,36 @@ mod tests {
             most = most.max(a.value);
         }
         assert!(most > 1.0 && most < 1.05);
+    }
+
+    /// A page that took 48 ms to draw was a fifth of the way in on the first picture that was seen of it: it sets off with that picture. One that a hand threw goes on in time, one that was
+    /// drawn at once counts from the tap, and one that nobody saw for long is over.
+    #[test]
+    fn a_glide_from_rest_sets_off_with_its_first_picture() {
+        use std::time::Duration;
+        let (ms, frame) = (Duration::from_millis, crate::frame::PERIOD);
+        let t0 = Instant::now() - ms(3_000);
+        let first = |speed: f32, late: Duration| {
+            let mut g = Glide::at(720.0);
+            g.release(0.0, true, speed, t0);
+            // (the frame that draws it asks as well, before anything is seen)
+            assert_eq!(g.advance(t0), 720.0);
+            (g.advance(t0 + late), g)
+        };
+        let (soon, _) = first(0.0, frame);
+        assert!(soon > 680.0 && soon < 720.0, "{soon}");
+        for late in [48, 88, 300] {
+            let (x, mut g) = first(0.0, ms(late));
+            assert!((x - soon).abs() < 0.1, "after {late} ms it is at {x}, not {soon}");
+            // from there on it goes as ever, a frame's way in every frame
+            let mut prompt = first(0.0, frame).1;
+            for i in 1..12 {
+                assert!((g.advance(t0 + ms(late) + frame * i) - prompt.advance(t0 + frame * (i + 1))).abs() < 0.1);
+            }
+        }
+        assert!(first(0.0, ms(20)).0 < soon, "a little late is late");
+        assert!(first(-3_000.0, ms(88)).0 < 420.0, "the hand's");
+        assert_eq!(first(0.0, ms(2_000)).0, 0.0);
     }
 
     #[test]
@@ -560,6 +844,27 @@ mod tests {
         let mut g = Glide::at(0.0);
         g.to(360.0, true, 0.0, t0);
         assert!((g.w - std::f32::consts::TAU / GLIDE_OPEN).abs() < 1e-4 && g.speed_now(t0) == 0.0);
+    }
+
+    /// What leaves the glass goes over its edge at a pace and is over there, however it was let go: no last sliver of it stays.
+    #[test]
+    fn what_leaves_is_gone_soon() {
+        use std::time::Duration;
+        for (from, speed) in [(0.0f32, 0.0f32), (0.0, 900.0), (180.0, 120.0), (300.0, 500.0), (300.0, -200.0), (340.0, 0.0), (120.0, 4000.0)] {
+            let t0 = Instant::now();
+            let mut g = Glide::at(from);
+            g.leave(360.0, speed, t0);
+            let (mut was, mut n, mut last) = (from, 0, 0.0);
+            while g.moving() {
+                n += 1;
+                g.advance(t0 + Duration::from_micros(16_667 * n));
+                (last, was) = (g.value - was, g.value);
+                assert!(n < 40);
+            }
+            assert_eq!(g.value, 360.0, "{from} {speed}");
+            assert!(n <= if speed < 0.0 { 20 } else { 16 }, "{from} at {speed}: {n} frames");
+            assert!(last >= 0.0 && n > 1);
+        }
     }
 
     #[test]
