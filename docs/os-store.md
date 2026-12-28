@@ -106,16 +106,31 @@ Of each part one form is on:
 | Part | Forms | Setting | Who draws it |
 | --- | --- | --- | --- |
 | Icons | Violet's own; **Loop**, **Crayon**, **Pebble**, **Thread** | `fp.iconTheme` | every sign of the phone ([sets.rs](../apps/lib/violet/src/faceplate/sets.rs)) |
-| Control center | **Hill** (from side to side, as the phone comes), **Slim** (room at both sides) | `fp.control`: `hill`, `slim` | [topedge](../apps/open/topedge/README.md) |
+| Control center | **Hill** (from side to side, as the phone comes), **Slim** (room at both sides), **Wave** (from side to side, its lower edge one wide wave) | `fp.control`: `hill`, `slim`, `wave` | [topedge](../apps/open/topedge/README.md) |
 | How Violet comes | out of the side, as the phone comes; **At your thumb** (she sits at the foot of Home; touched, four things to choose); **From below** (nothing sits there: a finger pulls her up out of the glass's lower edge) | `fp.violet`: `side`, `thumb`, `below` | [topedge](../apps/open/topedge/README.md) |
+| The button she sits in | plain black, as the phone comes; **Her own light** (her ring lights the black round it, and a rim where its light passes); it is seen where she sits at the foot of Home, so with At your thumb | `fp.button`: `plain`, `lit` | [topedge](../apps/open/topedge/README.md) ([lit.rs](../apps/open/topedge/src/lit.rs)) |
 | Her black at the side | only where she is called there, by the side key or a pull, as the phone comes; **At the side** (it stays there while she listens, wherever she was called) | `fp.side`: `called`, `stays` | Display ([Violet from the right side](../system/compositor/README.md#violet-from-the-right-side)) |
 | The menu over a word | black, as the phone comes; **Smoke** (like dark glass: what lies under it shows through) | `fp.textmenu`: `black`, `smoke` | every application, with the toolkit's own words ([select](../apps/lib/violet/src/select/mod.rs)) |
 | The volume | beside its keys, as the phone comes; **Volume card** (in a card at the camera) | `fp.volume`: `side`, `card` | [topedge](../apps/open/topedge/README.md) |
 | The keyboard | the phone's own; **Round keys** (rounder, a little larger, closer to each other, in the same room) | `fp.keyboard`: `own`, `round` | every application, with the toolkit's keyboard ([keyboard.rs](../apps/lib/violet/src/keyboard.rs)) |
+| The word a space writes, over the keys | in all of the ink, as the phone comes; **Liquid words** (the tray's upper edge sinks round it, in the tone of the keys; it follows a finger along the row, and goes up with the word at the space) | `fp.words`: `plain`, `liquid` | every application, with the toolkit's keyboard ([liquid.rs](../apps/lib/violet/src/keyboard/liquid.rs)) |
+| The light pages | white, as the phone comes; **Ivory** (the owner's own light until version 14: `look::elfenbein`) | `fp.pages`: `white`, `ivory`; putting it on also sets `fp.theme`, `fp.ground` and `fp.box`, or at night `fp.day`, so that the next morning has it | every application, with the look's own tones (`look::by_day`) |
+| The sliders | with weight, as the phone comes: they pass their place once and give at their ends; **Firm sliders** (nothing passes, nothing gives) | `fp.sliders`: `weight`, `firm` | every application, with the toolkit's slider ([slider.rs](../apps/lib/violet/src/faceplate/slider.rs)) |
+| The battery at the top | its number in it, and a bolt over its middle while it charges, as the phone comes; **Plain battery** (no number); **Small bolt** (the number stays while it charges, a small bolt beside it) | `fp.battery`: `figure`, `plain`, `both`; the runtime tells Display with the minute (`BAND_PLAIN`, `BAND_BOTH`) | Display ([status_band.rs](../system/compositor/status_band.rs)) |
+| The page as she begins to listen or looks | out of focus for a breath, as the phone comes; **A shade** (a little darker, not blurred) | `fp.sees`: `focus`, `shade` | [topedge](../apps/open/topedge/README.md) |
+| Her word at the top | the word, then her ring, as the phone comes; **Ring first** | `fp.herword`: `word`, `ring` | [topedge](../apps/open/topedge/README.md) |
+| An app while Violet makes it | her ring, which closes as far as the work is, as the phone comes; **Flower** (hand-drawn, it grows out of a seed as far as the work is) and **Blossom** (a bud that opens), both a film of lines ([flower.rs](../apps/lib/violet/src/faceplate/flower.rs)); **Dots** (they leave her ring and set down as the outline of the app) | `fp.work`: `ring`, `flower`, `blossom`, `dots` | whoever shows an app that is made asks one place ([made.rs](../apps/lib/violet/src/faceplate/made.rs)) |
+| What stands over a finger that pulls an end of marked text | a glass, as the phone comes; **Plain lens** (the words large on plain grey) | `fp.lens`: `glass`, `letter` | every application, with the toolkit's words ([letter.rs](../apps/lib/violet/src/select/letter.rs)) |
+| The words of a talk | from the left, so that nothing one reads moves, as the phone comes; **In the middle** | `fp.talk`: `left`, `middle` | [Violet](../apps/open/agent), with the toolkit's words ([words.rs](../apps/lib/violet/src/faceplate/words.rs)) |
+| The first page of the OS Store | all of it, two across, as the phone comes; **Wall** (three across, only names under them, a check before what is on the phone); **By part** (your phone as it is now, then what can be changed, part by part, under small words) | `fp.osfront`: `all`, `wall`, `parts` | the store itself ([wall.rs](../apps/open/osstore/src/wall.rs)): only how the looks stand; the foot, the search and every page behind are the same. Tried, the store goes back to its first page by itself |
 
 They are by Leanderlorenzo, made in this repository, which not everybody can read, so there is nothing to star, fork or count, and their pages
 show none of that. The store never asks GitHub about them. Hill is "On your phone" from the start: it is there whenever no other control center
 is, and it is no change (Time Machine does not count it).
+
+**What stands in the control center** is a change like these, though nobody has it from the store: whoever has the phone puts it together there ([topedge](../apps/open/topedge/README.md), "The control center"). It is one setting, `fp.controls`, and its
+address says all of it (`own.controls/w+nd-L-S`). It is among what is installed as "Your controls", where Remove makes it what the phone comes with, and is a step of Time Machine, which puts back what stood there. The store notices it when it is opened: what was changed twice
+between two visits is one step.
 
 Install puts one on **at once**, for the whole phone: no Mac, no restart. Everything else is as with any other change:
 
@@ -126,7 +141,10 @@ Install puts one on **at once**, for the whole phone: no Mac, no restart. Everyt
 - The top edge says "Slim, On your phone" with Go back for 8 seconds. Home says that and does it ([changed.rs](../apps/open/home/src/changed.rs)):
   the store may not speak there, nor change the look from behind another application.
 
-A new form needs a value in `look::OPTIONS`, a line in ships.rs and in `worn::PARTS`, two pictures, and whoever draws it to read the setting.
+A new form needs a value in `look::OPTIONS`, a line in ships.rs and in `worn::PARTS`, two pictures, and whoever draws it to read the setting. A test in ships.rs
+puts each of them on and off, by day and at night, and starts the phone again in between.
+
+They are what the owner liked at some time and the phone is not (28 December: "all variations we liked, put them in the OS Store so we have more variations there").
 
 ### Try it first
 
@@ -172,9 +190,13 @@ turns. When it is installed the line goes out at the left.
 
 ### Their pictures
 
+    tools/osstore_pictures.py --all DIR                                                  # all of them anew, once anything on the phone looks another way, packed; and DIR/sheet.png, each beside the old one
+
+That is these, one after the other:
+
     cd apps && HOME_ICONS=DIR cargo test --release -p home home_with_each_icon_set       # Home, with each of the icons
     cd apps && TOPEDGE_STORE=DIR cargo test --release -p topedge what_the_os_store_shows # both control centers, Violet from both sides
-    cd apps && NOTES_STORE=DIR cargo test --release -p faceplate-notes what_the_os_store_shows # the menu over a word, black and like smoke
+    cd apps && NOTES_STORE=DIR cargo test --release -p faceplate-notes what_the_os_store_shows # the menu over a word, black and like smoke; both keyboards; the words over the keys
     tools/osstore_pictures.py DIR                                                        # the store's pictures of all that is in DIR
     tools/osstore_pictures.py --line                                                     # the phone's line at the top anew, on all of them
 
