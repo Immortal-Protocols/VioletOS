@@ -2413,6 +2413,9 @@ final class AgentModel: ObservableObject {
         builder.deniedDirectories = denied
         let osRootURL: URL? = config.canModifyOS ? (host.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL) : nil
         builder.additionalWriteRoots = [osRootURL, building?.edit?.folder].compactMap { $0 }
+        if let agy = builder as? Antigravity {
+            agy.additionalReadRoots = [host.effectiveLocalRepo, Emulator.shared.osWorkspaceURL, host.repo].compactMap { $0 }
+        }
         builder.onStop = { [weak self, weak builder] in
             guard let self, let builder, self.builder === builder else { return }
             self.builder = nil
