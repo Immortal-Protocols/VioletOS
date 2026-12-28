@@ -1,0 +1,40 @@
+{
+  "architecture": "aarch64",
+  "guest": "VioletOS private QEMU emulator; 1.5 GiB; isolated disk",
+  "runtime_policy_changed": false,
+  "data_executable": false,
+  "python": {
+    "version": "3.12.16",
+    "compile_and_execute": true,
+    "result": 55,
+    "syntax_error_rejected": true
+  },
+  "c": {
+    "compiler": "TinyCC native AArch64 0.9.28rc",
+    "source_pin": "ec246b34fea6d0ff5851f954194a9cfa392067ce",
+    "compiled_in_guest": true,
+    "elf_bytes": 1167,
+    "elf_sha256": "3645c2e92121240bb43fa5e66bedd0eb0176b46757a44f8043e029f8c76a71c7",
+    "normal_bundle_launch": true,
+    "exit_status": 37
+  },
+  "rust": {
+    "compiler": "rustc native AArch64 1.98.0 (88d9e12ae 2026-08-18)",
+    "language_mode": "no_std; no_main",
+    "compiled_in_guest": true,
+    "linked_in_guest": "TinyCC",
+    "elf_bytes": 1211,
+    "elf_sha256": "91ee49b4a98fdc60d215df5e8cab5146ffe0ea214e5d7d97d90fc0db61e7c2e1",
+    "normal_bundle_launch": true,
+    "stdout": "RUST-GUEST-EXECUTION-OK",
+    "exit_status": 37
+  },
+  "not_verified": [
+    "Cargo",
+    "full Rust standard library",
+    "large game builds",
+    "native platform SDK integration",
+    "physical handset compilation/performance",
+    "fully phone-only packaging and launch orchestration"
+  ]
+}

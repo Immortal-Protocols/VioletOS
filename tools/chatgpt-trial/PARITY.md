@@ -11,7 +11,7 @@ This developer branch starts from current main and restores the previous direct-
 | Edit an app | Read saved source and update the same package | Live repeated edits and user data check |
 | Install | Shared verified VBDL disk installer after tapping Install | Emulator and hardware installation checks |
 | Original protection | Only matching phone-owned installed source can be replaced | Store source import and private fork setup |
-| Native games | Existing native apps continue to run | Phone-side Rust/C toolchain |
+| Native games | Existing apps run; isolated native C and Rust compilation probes passed | Integrate compilers, platform SDK, dependencies and build/install tools |
 | Voice input | Prior Whisper Tiny/Base emulator probes exist | Microphone, model packaging and dictation integration |
 | Spoken replies | Existing phone audio output | Local TTS engine and model integration |
 | Device actions | Explicit Open card | Other shared phone tools and app APIs |
@@ -42,3 +42,9 @@ The new AArch64 emulator booted, joined its simulated Wi-Fi network and reached 
 An independently prepared Python counter bundle installed and launched in that same emulator. That verifies the runtime can run the kind of app proposed by the new tools. It does not verify a live model generated it or exercised the Agent's Install card. An update was accepted by the installer, but reopening and saved-state verification did not complete cleanly. Those remain open checks.
 
 All 487 active host suites and the 12 direct-client tests passed, and the 32-bit system suite completed successfully. Two suites were skipped by the host runner. The AArch64 power/lock scenario failed during the full local loop, including a run after the extra trial emulator was stopped. This is unresolved. The isolated branch should remain a draft until that check and the live account path are established. Host results and successful app launch alone do not make it ready for integration.
+
+## Native compilation feasibility
+
+Separate manual probes now demonstrate actual source compilation inside Violet's AArch64 emulator. Native TinyCC compiled C, and official native Rust 1.98.0 compiled a `no_std` Rust program. TinyCC linked both guest-generated outputs. Their exact exported ELF bytes were checked against guest SHA-256 values, packaged without recompiling, installed normally and executed with the expected exit status 37. The Rust program also printed `RUST-GUEST-EXECUTION-OK`. Python's compile/execute control passed.
+
+No OS policies were changed: `/data` execution stayed denied. Rust's temporary output had to be placed inside the app's existing data directory. These are feasibility results, not full Mac build parity: Cargo, the full Rust standard library, the Violet SDK, large games and physical handset compilation remain untested. The Mac test harness still packages and installs the exact guest-produced outputs. See [compiler probe results](compiler-probes/README.md).
