@@ -1,0 +1,611 @@
+//! Developer trial, entered before any Mac relay, microphone or speaker starts.
+//! Nothing here changes the phone's existing Mac pairing or forwards a queued request.
+mod auth;
+mod projects;
+mod responses;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
+use violet::{
+    colors::*,
+    device,
+    keyboard::{self, Key, Keyboard},
+    Canvas, Fonts, Rect, Screen,
+};
+type Result<T> = std::result::Result<T, &'static str>;
+const LOGIN: Rect = Rect::new(54, 1060, 666, 1162);
+const MAC: Rect = Rect::new(54, 1186, 666, 1288);
+const DISCONNECT: Rect = Rect::new(54, 1312, 666, 1408);
+const ACCOUNT: Rect = Rect::new(428, 74, 698, 158);
+const NEW: Rect = Rect::new(230, 74, 426, 158);
+const INPUT: Rect = Rect::new(36, keyboard::TOP - 114, 684, keyboard::TOP - 12);
+const SEND: Rect = Rect::new(544, INPUT.y0 + 10, 674, INPUT.y1 - 10);
+const ACTION: Rect = Rect::new(42, INPUT.y0 - 125, 512, INPUT.y0 - 34);
+const CANCEL: Rect = Rect::new(526, ACTION.y0, 678, ACTION.y1);
+const RETRY: Rect = Rect::new(510, ACTION.y0, 684, ACTION.y1);
+enum Update {
+    Login(Result<()>),
+    Delta(String),
+    Reply(Result<responses::Reply>, Option<String>),
+    Logout(Result<()>),
+    Installed(std::result::Result<(), String>, String, String),
+}
+#[derive(PartialEq, Clone, Copy)]
+enum Busy {
+    Idle,
+    Login,
+    Logout,
+    Reply,
+    Install,
+}
+
+enum Action {
+    Open(String, String),
+    Install(projects::Project),
+}
+struct Page {
+    account: Option<String>,
+    settings: bool,
+    paired: bool,
+    busy: Busy,
+    notice: &'static str,
+    draft: String,
+    lines: Vec<(bool, String)>,
+    partial: String,
+    model: Option<String>,
+    retry: bool,
+    action: Option<Action>,
+    offset: i32,
+    max_offset: i32,
+    keyboard: Keyboard,
+}
+fn app(catalog: &str, wanted: &str) -> Option<(String, String)> {
+    let mut matches = catalog
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(name, title)| {
+            crate::secure_name(name)
+                && !matches!(*name, "violet-auth" | "home")
+                && (name.eq_ignore_ascii_case(wanted.trim())
+                    || title.eq_ignore_ascii_case(wanted.trim()))
+        });
+    let (name, title) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some((name.into(), title.into()))
+}
+
+fn button(c: &mut Canvas, f: &Fonts, r: Rect, label: &str, prominent: bool) {
+    c.round_rect(
+        r,
+        r.height() as f32 / 2.,
+        if prominent { INK } else { PANEL },
+    );
+    let face = f.medium(29.);
+    face.centered(
+        c,
+        &face.fit(label, r.width() - 26),
+        r.x0,
+        r.x1,
+        (r.y0 + r.y1) / 2 + 10,
+        if prominent { BACKGROUND } else { INK },
+    );
+}
+
+impl Page {
+    fn new(account: Option<String>, paired: bool) -> Self {
+        let mut keyboard = Keyboard::with_action("Send");
+        keyboard.stand();
+        Self {
+            settings: account.is_none(),
+            account,
+            paired,
+            busy: Busy::Idle,
+            notice: "",
+            draft: String::new(),
+            lines: vec![],
+            partial: String::new(),
+            model: None,
+            retry: false,
+            action: None,
+            offset: 0,
+            max_offset: 0,
+            keyboard,
+        }
+    }
+    fn draw(&mut self, c: &mut Canvas, f: &Fonts) {
+        c.fill(c.bounds(), BACKGROUND);
+        let small = f.regular(25.);
+        let body = f.regular(32.);
+        button(c, f, violet::HOME_BOX, "‹ Home", false);
+        if self.settings {
+            let connected = self.account.is_some();
+            let mut center = |s: &str, y, size, color| {
+                let face = f.regular(size);
+                face.centered(c, &face.fit(s, 630), 20, 700, y, color);
+            };
+            center("VIOLET  /  AGENT", 312, 25., MUTED);
+            center(
+                if connected {
+                    "Your account"
+                } else {
+                    "How would you like to chat?"
+                },
+                438,
+                44.,
+                INK,
+            );
+            center(
+                self.account
+                    .as_deref()
+                    .unwrap_or("Use ChatGPT directly on this phone"),
+                530,
+                32.,
+                INK,
+            );
+            center(
+                if connected {
+                    "Usage limits and access are managed"
+                } else {
+                    "Sign in with OpenAI in the system browser."
+                },
+                630,
+                28.,
+                MUTED,
+            );
+            center(
+                if connected {
+                    "in ChatGPT settings."
+                } else {
+                    "Allow Violet Agent to use your ChatGPT plan."
+                },
+                675,
+                28.,
+                MUTED,
+            );
+            center("Messages go directly to OpenAI.", 770, 28., INK);
+            center("Your login stays on this phone.", 815, 28., MUTED);
+            center("New chat clears the conversation.", 858, 28., MUTED);
+            if self.busy == Busy::Login {
+                center("Waiting for the browser…", 988, 28., INK);
+                button(c, f, LOGIN, "Cancel sign-in", false);
+            } else if self.busy == Busy::Logout {
+                center("Signing out…", 988, 28., INK);
+            } else {
+                button(
+                    c,
+                    f,
+                    LOGIN,
+                    if connected {
+                        "Continue chat"
+                    } else {
+                        "Continue with ChatGPT"
+                    },
+                    true,
+                );
+                button(
+                    c,
+                    f,
+                    MAC,
+                    if self.paired {
+                        "Use paired Mac"
+                    } else {
+                        "Pair with Mac"
+                    },
+                    false,
+                );
+                if connected {
+                    button(c, f, DISCONNECT, "Sign out of ChatGPT", false);
+                }
+            }
+            for (i, line) in crate::wrap(&small, self.notice, 640).iter().enumerate() {
+                small.centered(c, line, 20, 700, 1460 + i as i32 * 34, INK);
+            }
+            return;
+        }
+        button(c, f, NEW, "New chat", false);
+        button(c, f, ACCOUNT, "Account", false);
+        small.centered(
+            c,
+            &small.fit(
+                &format!(
+                    "ChatGPT  ·  {}",
+                    self.model.as_deref().unwrap_or("On your plan")
+                ),
+                620,
+            ),
+            0,
+            720,
+            218,
+            MUTED,
+        );
+        let bottom = ACTION.y0 - 20;
+        let mut rows = Vec::new();
+        let mut y = 0;
+        for (user, text) in self
+            .lines
+            .iter()
+            .map(|(u, t)| (*u, t.as_str()))
+            .chain((!self.partial.is_empty()).then_some((false, self.partial.as_str())))
+        {
+            for paragraph in text.lines() {
+                for line in crate::wrap(&body, paragraph, 575) {
+                    if body.width(&line) <= 598 {
+                        rows.push((y, user, line));
+                        y += 44;
+                        continue;
+                    }
+                    // Also break long URLs and unspaced text.
+                    let mut part = String::new();
+                    for ch in line.chars() {
+                        part.push(ch);
+                        if body.width(&part) > 598 {
+                            part.pop();
+                            rows.push((y, user, std::mem::take(&mut part)));
+                            y += 44;
+                            part.push(ch);
+                        }
+                    }
+                    rows.push((y, user, part));
+                    y += 44;
+                }
+            }
+            y += 32;
+        }
+        self.max_offset = (y - (bottom - 258)).max(0);
+        self.offset = self.offset.clamp(0, self.max_offset);
+        for (pos, user, text) in rows {
+            let base = 290 + pos - self.max_offset + self.offset;
+            if base >= 278 && base < bottom {
+                body.draw(
+                    c,
+                    &text,
+                    if user { 670 - body.width(&text) } else { 44 },
+                    base,
+                    if user { MUTED } else { INK },
+                );
+            }
+        }
+        if self.lines.is_empty() {
+            f.medium(46.)
+                .centered(c, "What’s on your mind?", 0, 720, 492, INK);
+            small.centered(c, "Text chat · No Mac needed", 0, 720, 558, MUTED);
+        }
+        if let Some(action) = &self.action {
+            let label = match action {
+                Action::Open(_, title) => format!("Open {title}"),
+                Action::Install(p) => format!("Install {}", p.title),
+            };
+            button(c, f, ACTION, &label, true);
+            button(c, f, CANCEL, "Cancel", false);
+        } else {
+            let msg = if self.busy == Busy::Reply {
+                "Thinking…"
+            } else {
+                self.notice
+            };
+            let width = if self.retry { 440 } else { 620 };
+            for (i, line) in crate::wrap(&small, msg, width).iter().take(3).enumerate() {
+                small.draw(c, line, 46, ACTION.y0 + 25 + i as i32 * 32, MUTED);
+            }
+            if self.retry {
+                button(c, f, RETRY, "Retry", false);
+            }
+        }
+        c.round_rect(INPUT, 46., PANEL);
+        let mut suffix = self.draft.chars().rev().take(42).collect::<Vec<_>>();
+        suffix.reverse();
+        let mut shown = suffix.into_iter().collect::<String>();
+        while body.width(&shown) > 452 {
+            shown.remove(0);
+        }
+        body.draw(
+            c,
+            if shown.is_empty() {
+                "Message Violet"
+            } else {
+                &shown
+            },
+            64,
+            INPUT.y0 + 63,
+            if shown.is_empty() { MUTED } else { INK },
+        );
+        button(
+            c,
+            f,
+            SEND,
+            "Send",
+            !self.draft.trim().is_empty() && self.busy == Busy::Idle,
+        );
+        self.keyboard.draw_dark(c, f);
+    }
+    fn send(&mut self, tx: mpsc::SyncSender<Update>, retry: bool) {
+        if self.busy != Busy::Idle || self.settings || self.action.is_some() {
+            return;
+        }
+        if !retry {
+            if self.draft.trim().is_empty() {
+                return;
+            }
+            if self.retry {
+                self.lines.pop();
+            }
+            self.lines.push((true, std::mem::take(&mut self.draft)));
+            if self.lines.len() > 15 {
+                self.lines.drain(..2);
+            }
+        }
+        self.busy = Busy::Reply;
+        self.retry = false;
+        self.notice = "";
+        self.offset = 0;
+        self.partial.clear();
+        let lines = self.lines.clone();
+        let mut model = self.model.clone();
+        std::thread::spawn(move || {
+            let r = responses::ask(&lines, &mut model, |s| {
+                let _ = tx.send(Update::Delta(s.into()));
+            });
+            let _ = tx.send(Update::Reply(r, model));
+        });
+    }
+    fn update(&mut self, event: Update) {
+        match event {
+            Update::Delta(s) => {
+                self.partial.push_str(&s);
+                return;
+            }
+            Update::Reply(reply, model) => {
+                self.model = model;
+                self.partial.clear();
+                match reply {
+                    Ok(responses::Reply::Text(t)) => self.lines.push((false, t)),
+                    Ok(responses::Reply::Open(wanted)) => {
+                        self.action = app(
+                            &std::fs::read_to_string("/apps/.home").unwrap_or_default(),
+                            &wanted,
+                        )
+                        .map(|(n, t)| Action::Open(n, t));
+                        self.lines.push((
+                            false,
+                            if self.action.is_some() {
+                                "Open this app?"
+                            } else {
+                                "I couldn’t find that app on Home."
+                            }
+                            .into(),
+                        ));
+                    }
+                    Ok(responses::Reply::Project(p)) => {
+                        self.lines.push((
+                            false,
+                            format!("{} is ready. Tap Install to put it on this phone.", p.title),
+                        ));
+                        self.action = Some(Action::Install(p));
+                    }
+                    Ok(responses::Reply::Read { .. }) => {
+                        self.notice = "Tool request did not complete.";
+                        self.retry = true;
+                    }
+                    Err(e) => {
+                        self.notice = e;
+                        self.retry = true
+                    }
+                }
+            }
+            Update::Login(r) => {
+                self.account = auth::account();
+                if r.is_ok() && self.account.is_some() {
+                    self.settings = false;
+                }
+                self.notice = r
+                    .err()
+                    .unwrap_or("Connected. ChatGPT plan usage is enabled.");
+            }
+            Update::Installed(r, name, title) => {
+                let message = match r {
+                    Ok(()) => format!("Installed {title} ({name}) on this phone."),
+                    Err(e) => format!("Couldn’t install {title}: {e}"),
+                };
+                self.lines.push((false, message));
+            }
+            Update::Logout(r) => {
+                *self = Self::new(auth::account(), self.paired);
+                self.notice = r.err().unwrap_or("Signed out of Violet Agent.");
+            }
+        }
+        self.busy = Busy::Idle;
+    }
+}
+
+/// Continue into the Mac client only when explicitly selected.
+pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool) {
+    let (tx, rx) = mpsc::sync_channel(32);
+    let mut page = Page::new(auth::account(), paired);
+    let mut cancel = Arc::new(AtomicBool::new(false));
+    let mut canvas = screen.canvas();
+    let mut dirty = true;
+    let mut down = None;
+    let mut focused = violet::fields(&violet::sys("status"))
+        .get("focused")
+        .is_none_or(|v| v == "1");
+    loop {
+        for msg in rx.try_iter() {
+            page.update(msg);
+            dirty = true;
+        }
+        let mut wait = Duration::from_millis(if page.busy == Busy::Idle { 250 } else { 36 });
+        if focused && !page.settings {
+            let (keys, redraw) = page.keyboard.tick();
+            dirty |= redraw;
+            for key in keys {
+                dirty |= page.keyboard.press(key, &mut page.draft, 4096);
+            }
+            if let Some(next) = page.keyboard.next_tick() {
+                wait = wait.min(next.saturating_duration_since(Instant::now()));
+            }
+        }
+        if focused && dirty {
+            page.draw(&mut canvas, f);
+            screen.show_all(&canvas);
+            dirty = false;
+        }
+        let e = match ui.recv_timeout(wait) {
+            Ok(e) => e,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(_) => continue,
+        };
+        if e.focus_gained() {
+            focused = true;
+            dirty = true;
+            continue;
+        }
+        if e.kind == device::LIFECYCLE && e.value == device::FOCUS_LOST {
+            focused = false;
+            down = None;
+            page.keyboard.cancel();
+            continue;
+        }
+        if !focused {
+            continue;
+        }
+        let (x, y) = (e.x, e.y);
+        if !page.settings {
+            let keys = if let Some(k) = keyboard::from_event(&e) {
+                vec![k]
+            } else if y >= keyboard::TOP && down.is_none() {
+                page.keyboard.touch(e.kind, x, y, &page.draft)
+            } else {
+                vec![]
+            };
+            if !keys.is_empty() || (y >= keyboard::TOP && down.is_none()) {
+                for k in keys {
+                    if k == Key::Go {
+                        page.send(tx.clone(), false)
+                    } else {
+                        page.keyboard.press(k, &mut page.draft, 4096);
+                    }
+                }
+                dirty = true;
+                continue;
+            }
+        }
+        if e.kind == device::TOUCH_DOWN {
+            down = Some((x, y, page.offset));
+            continue;
+        }
+        let Some((sx, sy, offset)) = down else {
+            continue;
+        };
+        if e.kind == device::TOUCH_MOVE && !page.settings && sy > 220 && sy < ACTION.y0 {
+            page.offset = (offset + y - sy).clamp(0, page.max_offset);
+            dirty = true;
+        }
+        if e.kind != device::TOUCH_UP {
+            continue;
+        }
+        down = None;
+        if (x - sx).abs().max((y - sy).abs()) > 24 {
+            continue;
+        }
+        let hit = |r: Rect| r.contains(sx, sy) && r.contains(x, y);
+        dirty = true;
+        if hit(violet::HOME_BOX) {
+            violet::sys("home");
+            continue;
+        }
+        if page.busy == Busy::Login && hit(LOGIN) {
+            cancel.store(true, Ordering::Release);
+            continue;
+        }
+        if page.busy != Busy::Idle {
+            continue;
+        }
+        if page.settings {
+            if hit(MAC) {
+                return;
+            }
+            if hit(LOGIN) {
+                if page.account.is_some() {
+                    page.settings = false;
+                    page.notice = "";
+                    continue;
+                }
+                cancel = Arc::new(AtomicBool::new(false));
+                let stop = cancel.clone();
+                page.notice = "";
+                page.busy = Busy::Login;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Update::Login(auth::login(&stop)));
+                });
+            } else if hit(DISCONNECT) && page.account.is_some() {
+                page.busy = Busy::Logout;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Update::Logout(auth::disconnect()));
+                });
+            }
+        } else if hit(ACCOUNT) {
+            page.keyboard.cancel();
+            page.settings = true;
+        } else if hit(NEW) {
+            page = Page::new(page.account.take(), page.paired);
+        } else if hit(SEND) {
+            page.send(tx.clone(), false);
+        } else if page.action.is_some() {
+            if hit(ACTION) {
+                match page.action.take().unwrap() {
+                    Action::Open(name, _) => {
+                        let ok = violet::sys(&format!("open /apps/{name}")).starts_with("ok");
+                        page.lines.push((
+                            false,
+                            if ok {
+                                format!("Opened {name}.")
+                            } else {
+                                format!("Couldn’t open {name}.")
+                            },
+                        ));
+                    }
+                    Action::Install(p) => {
+                        page.busy = Busy::Install;
+                        page.notice = "Installing…";
+                        let updates = tx.clone();
+                        std::thread::spawn(move || {
+                            let r = projects::install(&p);
+                            let _ = updates.send(Update::Installed(r, p.name, p.title));
+                        });
+                    }
+                }
+            } else if hit(CANCEL) {
+                page.action = None;
+            }
+        } else if page.retry && hit(RETRY) {
+            page.send(tx.clone(), true);
+        }
+    }
+}
+
+#[test]
+fn only_resolve_a_unique_home_entry() {
+    let catalog = "calculator\tCalculator\nsettings\tSettings\nother\tSettings\nagent\tAgent\nviolet-auth\tViolet Sign In\n../bad\tBad\n";
+    assert_eq!(
+        app(catalog, " calculator "),
+        Some(("calculator".into(), "Calculator".into()))
+    );
+    for name in [
+        "settings",
+        "Missing",
+        "Agent",
+        "Violet Sign In",
+        "Bad",
+        "calculator\nopen /apps/settings",
+    ] {
+        assert_eq!(app(catalog, name), None);
+    }
+}

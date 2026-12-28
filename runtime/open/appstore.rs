@@ -400,6 +400,12 @@ fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, s
 }
 
 impl Store {
+    /// The chunked bundle digest covers metadata, including the per-chunk hashes.
+    pub fn trusted_auth_browser(&self) -> bool {
+        let Some(pin) = option_env!("VIOLET_AUTH_BROWSER_SHA256").and_then(parse_hex32) else { return false };
+        self.entries.iter().any(|e| e.bundle && e.name == "violet-auth" && e.hash == pin)
+    }
+
     /// Read the directory, have Storage judge it, and put every intact
     /// program into /apps.
     pub fn load(fs: &mut Fs, m: &mut dyn Medium) -> Store {

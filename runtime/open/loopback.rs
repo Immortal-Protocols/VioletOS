@@ -115,6 +115,14 @@ pub fn takes_datagram(local: (u32, u16), peer: Option<(u32, u16)>, port: u16, fr
 /// /dev/violet/agent (capability `llm`), which the runtime turns into a
 /// connection to this port that starts with `agent_hello`.
 pub const AGENT_PORT: u16 = 1000;
+/// Local browser handoff on standalone trial images. Never exposed over the LAN.
+pub const AUTH_PORT: u16 = 1001;
+
+/// The browser's network helper runs under its bundle's owner. The name
+/// alone says nothing about the installed code.
+pub fn auth_browser(owner: &str, pinned: bool) -> bool {
+    owner == "violet-auth" && pinned
+}
 
 /// The first bytes the Agent reads on a connection from /dev/violet/agent:
 /// the caller's app name (App::owner), written by the runtime before the

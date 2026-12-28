@@ -2628,7 +2628,7 @@ impl Runtime {
         // Network time (timesync.rs).
         // Each request draws its own 64 bits; none if the generator is unseeded.
         let entropy = &mut self.entropy;
-        timesync::tick(&mut self.net, t0, &mut || {
+        timesync::tick(&mut self.net, t0, self.wifi.linked(), &mut || {
             let mut b = [0u8; 8];
             entropy.fill(&mut b).then(|| u64::from_le_bytes(b))
         });

@@ -10,6 +10,7 @@ speaker-aec = []
 [dependencies]
 violet.workspace = true
 ring = "0.17"
+httpdate = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
 qrcodegen = "1.8"

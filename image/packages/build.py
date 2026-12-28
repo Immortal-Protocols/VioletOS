@@ -683,6 +683,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         extra_hashes.extend(cas.sha256_file(o) for o in (radio_objects if name == "radio" else ()) )
         extra_hashes.extend(cas.sha256_file(o) for o in (fingerprint_objects if name == "fingerprint" else ()))
         extra_hashes.extend(cas.sha256_file(v) for v in modules.values())
+        if name == "open" and env_snapshot.get("VIOLET_CHATGPT_TRIAL") == "1":
+            extra_hashes.extend(["chatgpt-trial", env_snapshot.get("VIOLET_AUTH_BROWSER_SHA256", "")])
         if name == "open" or (play and name == "gpu"):
             bear_tar = repo / "build/sel4/downloads/bearssl-0.6.tar.gz"
             if bear_tar.is_file():

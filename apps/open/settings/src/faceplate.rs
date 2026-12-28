@@ -542,21 +542,22 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         // settings.js `agent` with handset.js's "Your Mac". The phone's agent always answers
         // the power key. Screen access is a separate permission for its paired Mac.
         Page::Agent => {
+            let trial = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
             let mac = if st.agent_paired {
                 vec![
-                    (Row::new("Your Mac").caption("Paired"), Act::OpenAgent, Lamp::On),
+                    (Row::new(if trial { "Open Violet Agent" } else { "Your Mac" }).caption("Paired"), Act::OpenAgent, Lamp::On),
                     (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None),
                     (Row::new("Unpair Mac").icon("close"), Act::AskUnpairAgent, Lamp::None),
                 ]
             } else {
                 vec![
-                    (Row::new("Pair with your Mac").icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None),
+                    (Row::new(if trial { "ChatGPT or your Mac" } else { "Pair with your Mac" }).icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None),
                     (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None),
                 ]
             };
             vec![
                 rows(None, vec![(Row::new("Agent").caption("Answers when the power key is held"), Act::None)]),
-                lit(Some("Your Mac"), mac),
+                lit(Some(if trial { "Chat" } else { "Your Mac" }), mac),
                 rows(Some("Screen sharing"), vec![(
                     Row::new("Allow screen access")
                         .caption(if !st.screen_pair_ready { "Pair with your Mac first" } else if st.screen_access {
@@ -3889,8 +3890,9 @@ mod tests {
         let parts = page(Page::Agent, &st);
         assert_eq!(row_labels(&parts[0]), ["Agent"]);
         let Part::Rows { label, rows, .. } = &parts[1] else { panic!() };
-        assert_eq!(*label, Some("Your Mac"));
-        assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Pair with your Mac", "Relay"]);
+        let trial = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
+        assert_eq!(*label, Some(if trial { "Chat" } else { "Your Mac" }));
+        assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), [if trial { "ChatGPT or your Mac" } else { "Pair with your Mac" }, "Relay"]);
         assert_eq!((&rows[0].1, rows[1].0.value.as_deref()), (&Act::OpenAgent, Some("relay.chariots.sh")));
         assert!(matches!(&parts[2], Part::Rows { label: Some("Screen sharing"), .. }));
         let Part::Rows { label: install_label, rows: install_rows, .. } = &parts[3] else { panic!() };
@@ -3908,7 +3910,7 @@ mod tests {
         assert!(matches!(&parts[6], Part::Rows { label: Some("Voice animation"), .. }));
         let paired = page(Page::Agent, &Status { agent_paired: true, ..st.clone() });
         let Part::Rows { rows, lamps, .. } = &paired[1] else { panic!() };
-        assert_eq!((rows[0].0.label.as_str(), lamps[0]), ("Your Mac", Lamp::On));
+        assert_eq!((rows[0].0.label.as_str(), lamps[0]), (if trial { "Open Violet Agent" } else { "Your Mac" }, Lamp::On));
         // Flipping the Installing switch updates the real faceplate setting OFF -> ON.
         let mut menu = Menu::new();
         menu.open("agent");

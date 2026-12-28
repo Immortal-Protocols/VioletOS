@@ -1,0 +1,2 @@
+# No camera, microphone, audio playback, file sharing or JIT.
+caps: net

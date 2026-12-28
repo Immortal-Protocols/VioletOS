@@ -1,0 +1,44 @@
+# Direct ChatGPT on Violet
+
+This developer branch starts from current main and restores the previous direct-login experiment. The phone runs its OAuth client, calls the public Responses endpoint and owns the chat and app source. The Mac hosts the emulator and relays its raw network packets during development. It supplies no ChatGPT credentials or model execution.
+
+| Capability | Current implementation | What remains |
+| --- | --- | --- |
+| ChatGPT login | Pinned separate browser, PKCE, verified ID token and rotating credentials | Real user consent and first inference |
+| Text conversation | Streamed Responses with recent conversation context | Durable conversation history and account picker |
+| Web search | Built-in search offered with the model's tools | Live verification after sign-in |
+| Create an app | Model reads the real Python API and prepares source | Live model request after sign-in |
+| Edit an app | Read saved source and update the same package | Live repeated edits and user data check |
+| Install | Shared verified VBDL disk installer after tapping Install | Emulator and hardware installation checks |
+| Original protection | Only matching phone-owned installed source can be replaced | Store source import and private fork setup |
+| Native games | Existing native apps continue to run | Phone-side Rust/C toolchain |
+| Voice input | Prior Whisper Tiny/Base emulator probes exist | Microphone, model packaging and dictation integration |
+| Spoken replies | Existing phone audio output | Local TTS engine and model integration |
+| Device actions | Explicit Open card | Other shared phone tools and app APIs |
+| Store | Built-in phone Store works independently | Model source retrieval, release verification and mod fork registration |
+| App model calls | Paired Agent protocol already exists | Serve app queries through the direct account with per-app scope |
+| Device controls | Native phone control functions already exist | Expose them through the same model tools and confirmation semantics |
+| OS development | Phone installs signed updates | Build compiler, kernel and signing workflows locally |
+| GitHub publication | Phone has network access | Separate GitHub authentication and publication tools |
+| Memory | Recent direct chat context stays in RAM | Reuse durable phone history and define account boundaries |
+| Mac continuity | Existing pairing path remains selectable | Reconcile direct-phone and Mac history/project ownership |
+
+OpenAI's current direct sign-in flow supports text, image and file inputs. Its transcription API and audio/video inputs are unavailable on this route. Voice therefore needs local speech models or a separately authorized speech provider. No copied Mac credential can establish a phone-owned login.
+
+The existing CPython runtime lets a model produce an executable phone app without a compiler. This establishes one real app-creation path. Reproducing the Mac's Rust/C/game builds requires a native ARM64 compiler plus sysroot, build tools and package dependencies, or a separately designed remote build service. That is still substantial work.
+
+Sources checked on December 28, 2026
+
+- [Registration and sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+- [Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+- [Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+
+## Verification so far
+
+The restored authorization, streaming, project source and bundle tests pass on the host. A separate public-endpoint test successfully fetched OpenAI signing keys and received the expected 401 from an unauthenticated Responses request. The archived browser's full SHA-256 matched its saved checksum before reuse.
+
+The new AArch64 emulator booted, joined its simulated Wi-Fi network and reached the ChatGPT choice through Settings. The Continue button launched the pinned browser and the system's Internet approval. The browser connected to auth.openai.com and downloaded HTML and authentication scripts. It remained blank for roughly three minutes and reported an async-script timeout, then rendered the real ChatGPT sign-in form with email, Google, Apple and Microsoft choices. The slow first load needs attention. No account credentials were entered. Successful consent, direct inference and live web search remain unverified pending the user’s normal sign-in.
+
+An independently prepared Python counter bundle installed and launched in that same emulator. That verifies the runtime can run the kind of app proposed by the new tools. It does not verify a live model generated it or exercised the Agent's Install card. An update was accepted by the installer, but reopening and saved-state verification did not complete cleanly. Those remain open checks.
+
+All 487 active host suites and the 12 direct-client tests passed, and the 32-bit system suite completed successfully. Two suites were skipped by the host runner. The AArch64 power/lock scenario failed during the full local loop, including a run after the extra trial emulator was stopped. This is unresolved. The isolated branch should remain a draft until that check and the live account path are established. Host results and successful app launch alone do not make it ready for integration.

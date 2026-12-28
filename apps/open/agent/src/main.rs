@@ -31,6 +31,7 @@ mod os_install;
 mod scan;
 mod publisher;
 mod secure;
+mod standalone;
 mod twin;
 mod voice;
 
@@ -2743,6 +2744,12 @@ fn main() {
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
     let fonts = Fonts::load();
+    let saved = Saved::load();
+    if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1") {
+        violet::sys("set agent.mode text");
+        standalone::run(&mut screen, &ui, &fonts, saved.peer.is_some());
+        violet::sys("set agent.mode mac");
+    }
     let typography = violet::faceplate::Typography::load();
     let (tx, rx) = mpsc::channel::<Msg>();
     {
@@ -2797,7 +2804,6 @@ fn main() {
         "off" => Vec::new(),
         s => vec![s.to_string()],
     };
-    let saved = Saved::load();
     let me = Identity::from_seed(saved.seed);
     println!("agent: key {} relay {relay}", &secure::hex(&me.public())[..16]);
     let status = violet::sys("status");

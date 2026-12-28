@@ -441,7 +441,8 @@ impl Runtime {
             return Done(EADDRNOTAVAIL);
         }
         // The Agent's model port (loopback::AGENT_PORT): only the Agent binds it.
-        let agent = port == loopback::AGENT_PORT && self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash);
+        let auth = port == loopback::AUTH_PORT && ip == LOOPBACK && !udp && option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
+        let agent = (port == loopback::AGENT_PORT || auth) && self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash);
         if let Err(e) = loopback::may_bind(port, agent) {
             return Done(e);
         }
@@ -632,6 +633,10 @@ impl Runtime {
     /// when no app listens there and the emulator's relay may have the port
     /// on the Mac's loopback (tests serve there); elsewhere ECONNREFUSED.
     fn loop_connect(&mut self, i: usize, f: &super::FileRef, ip: u32, port: u16) -> Option<i32> {
+        if port == loopback::AUTH_PORT && option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")
+            && !loopback::auth_browser(&self.owner_of(i), self.store.trusted_auth_browser()) {
+            return Some(ECONNREFUSED);
+        }
         let mut listener = None;
         self.scan(&mut |j, g, k| match k {
             Some(Kind::Tcp { lo: Some(Lo::Listen(_)), local, .. }) if local.1 == port && (local.0 == 0 || local.0 == ip) => {
