@@ -43,8 +43,11 @@ impl Files {
     }
 }
 impl View for Files {
-    fn changed(&self) -> &BTreeSet<String> {
-        &self.changed
+    fn changed(&self) -> Box<dyn Iterator<Item = &String> + '_> {
+        Box::new(self.changed.iter())
+    }
+    fn is_changed(&self, path: &str) -> bool {
+        self.changed.contains(path)
     }
     fn set_changed(&mut self, path: &str, on: bool) {
         if on {

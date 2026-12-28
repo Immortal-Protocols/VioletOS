@@ -27,6 +27,8 @@ pub mod vdso64;
 pub mod lifecycle;
 #[path = "../../runtime/open/heap.rs"]
 pub mod heap;
+#[path = "../../runtime/open/small.rs"]
+pub mod small;
 #[path = "../../runtime/open/pool.rs"]
 pub mod pool;
 #[path = "sys.rs"]

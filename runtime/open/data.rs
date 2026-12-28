@@ -15,7 +15,7 @@
 //! `--cfg files_bridge`), whose /data it is there: the AArch64 Open Runtime
 //! asks the bridge instead (datalink.rs, with these names).
 use crate::log;
-use alloc::collections::BTreeSet;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -374,8 +374,11 @@ mod edge {
 }
 
 impl View for Fs {
-    fn changed(&self) -> &BTreeSet<String> {
-        &self.changed
+    fn changed(&self) -> Box<dyn Iterator<Item = &String> + '_> {
+        Box::new(self.changed.iter())
+    }
+    fn is_changed(&self, path: &str) -> bool {
+        self.changed.contains(path)
     }
     fn set_changed(&mut self, path: &str, on: bool) {
         if on {

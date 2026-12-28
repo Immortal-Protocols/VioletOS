@@ -4062,7 +4062,7 @@ impl Runtime {
                     }
                     return String::from("error invalid twin-apps subcommand\n");
                 }
-                let mut paths: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+                let mut paths = super::fs::PathSet::new();
                 for e in &self.store.entries {
                     if e.package {
                         continue;
@@ -4092,8 +4092,8 @@ impl Runtime {
                     }
                 }
                 let mut out = String::new();
-                for p in paths {
-                    out.push_str(&p);
+                for p in paths.iter() {
+                    out.push_str(p);
                     out.push('\n');
                 }
                 out

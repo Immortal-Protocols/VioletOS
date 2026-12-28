@@ -25,7 +25,7 @@ use super::vma;
 const _: () = assert!(vdso64::OFFSET as usize + vdso64::LEN <= super::signal64::GATE_OFFSET as usize);
 const _: () = assert!(vdso64::VVAR & !0xfff == super::signal64::GATE_OFFSET & !0xfff);
 use crate::protocol::Message;
-use alloc::collections::{BTreeMap, BTreeSet};
+use super::small::Small;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -80,18 +80,18 @@ pub struct Server {
     /// Shared memory objects (SHM_*): each one's pool pages, NO_PAGE for a
     /// page not written or mapped yet. Their pages belong to no space; all of
     /// them together hold at most `shm_cap` pages.
-    shm: BTreeMap<u32, Vec<u32>>,
+    shm: Small<Vec<u32>, u32>,
     /// The family a memfd object's pages count in, and its maker's cap,
     /// which bounds them with the family's own pages: the app that made
     /// it, wherever it is passed.
-    shm_family: BTreeMap<u32, (Rc<Cell<u32>>, u32)>,
+    shm_family: Small<(Rc<Cell<u32>>, u32), u32>,
     next_shm: u32,
     pub shm_cap: u32,
     /// The objects of `shm` that are sealed file objects (FILE_*): the page
     /// cache of `/lib` and sealed bundle files, written once per page and
     /// never mapped writable. Their pages (frames.rs `sealed`) are bounded
     /// by `file_cap` apart from the memfd objects' `shm_cap`.
-    files: BTreeSet<u32>,
+    files: Small<(), u32>,
     pub file_cap: u32,
     pub served: u32,
     pub denied: u32,
@@ -122,11 +122,11 @@ impl Server {
             load: None,
             loadable: alloc::vec![false; n],
             app_cap: (app_pages - app_pages / 8) as u32,
-            shm: BTreeMap::new(),
-            shm_family: BTreeMap::new(),
+            shm: Small::new(),
+            shm_family: Small::new(),
             next_shm: 1,
             shm_cap: (app_pages / 4) as u32,
-            files: BTreeSet::new(),
+            files: Small::new(),
             file_cap: (app_pages / 4) as u32,
             served: 0,
             denied: 0,
@@ -805,14 +805,14 @@ impl Server {
             }
             self.shm.insert(id, alloc::vec![NO_PAGE; n]);
             if op == FILE_NEW {
-                self.files.insert(id);
+                self.files.insert(id, ());
             } else if let Some(f) = maker {
                 self.shm_family.insert(id, f);
             }
             return Ok(Ans { value: id, arg: 0, word: sys::PAGE as u64 });
         }
         // memfd requests take memfd objects only, FILE_* sealed file objects only (SHM_FREE either).
-        let sealed = self.files.contains(&id);
+        let sealed = self.files.contains_key(&id);
         if op != SHM_FREE && sealed != ((FILE_NEW..=FILE_MAP).contains(&op) || op == FILE_READ) {
             return Err(-13); // EACCES
         }
