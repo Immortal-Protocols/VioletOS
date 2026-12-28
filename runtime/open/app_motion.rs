@@ -108,7 +108,7 @@ const OPENS: [f32; 3] = [0.24, 0.46, 0.76];
 const CLOSES: [f32; 3] = [0.20, 0.36, 0.55];
 /// How long a page takes to come in whose first frame was late (ns).
 const PAGE_COMES: u64 = 160_000_000;
-/// A sign pressed on Home stands this much within its place on every side, at most (device px).
+/// A sign pressed on Home stands this much within its place on every side of its shorter length, at most (device px).
 const PRESSED: i32 = 5;
 /// Going home by itself the window's place is there before it is small, which would take it out
 /// over the edge of the glass on the side its sign stands on: there it gives way, never further
@@ -440,6 +440,15 @@ impl Tile {
     /// `by` larger on every side.
     fn grown(self, by: i32) -> Self {
         Self { x: self.x - by, y: self.y - by, w: self.w + 2 * by, h: self.h + 2 * by }
+    }
+
+    /// The place of a sign that stands pressed in it as `self`. It is smaller by one part of its size (Home's press.rs `rest`), so one that is twice as wide as high stands in twice as far at its sides: what was left of it there was seen beside
+    /// the empty place. (No longer row than that is a tile of Home's.)
+    fn let_go(self) -> Self {
+        let short = self.w.min(self.h).max(1);
+        let by = |len: i32| if 4 * len <= 9 * short { ((PRESSED - 1) * len + short - 1) / short + 1 } else { PRESSED };
+        let (x, y) = (by(self.w), by(self.h));
+        Self { x: self.x - x, y: self.y - y, w: self.w + 2 * x, h: self.h + 2 * y }
     }
 
     /// The rows from its top that hold its name: a sign two rows high has its name over its
@@ -1055,7 +1064,7 @@ impl Motion {
     /// A tap on its sign: out of it, from rest.
     pub fn opening(owner: u32, tile: Tile, now: u64) -> Self {
         let mut m = Self::new(owner, tile, Window::of(tile), now);
-        m.place = tile.grown(PRESSED);
+        m.place = tile.let_go();
         m.go(false, Window::ZERO);
         m.dirty = true;
         m
@@ -2192,6 +2201,23 @@ mod tests {
         assert_eq!(corner_of(list), Some(46));
         assert_eq!(corner_of("ground 0xFFFFFFFF\n/apps/settings 24 1270 332 162\n"), None, "an older Home's list");
         assert_eq!(Tile::from_home(list, |p| p == "/apps/settings"), Some(Tile { x: 24, y: 1270, w: 332, h: 162 }));
+    }
+
+    /// The place of a pressed tile is empty as far as the tile was, however wide it is, and nothing of what stands beside it is taken: Home's are a quarter, a half and all of its width, and stand eight px apart.
+    #[test]
+    fn the_place_a_pressed_tile_leaves_is_all_of_its_place_and_no_more() {
+        for (w, h) in [(162, 332), (332, 332), (672, 332)] {
+            // (press.rs `rest`: two points off each edge of the shorter side)
+            let k = 1.0 - 8.0 / w.min(h) as f32;
+            let within = |len: i32| ((len as f32 * (1.0 - k)) / 2.0).round() as i32;
+            let (x, y) = (within(w), within(h));
+            let mut m = on_home(Motion::opening(1, Tile { x: 24 + x, y: 400 + y, w: w - 2 * x, h: h - 2 * y }, 0));
+            m.surface(true);
+            for hole in frames(&mut m, 0).iter().filter_map(|l| l.hole) {
+                let round = [24 - hole.x, 400 - hole.y, hole.x + hole.w - 24 - w, hole.y + hole.h - 400 - h];
+                assert!(round.iter().all(|by| (0..=4).contains(by)), "{w} x {h}: {round:?}");
+            }
+        }
     }
 
     #[test]

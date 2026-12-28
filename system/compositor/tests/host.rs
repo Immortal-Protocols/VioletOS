@@ -1781,6 +1781,9 @@ fn inked(hw: &Fake, x0: u32, x1: u32, y0: u32, y1: u32) -> usize {
 #[test]
 fn the_band_status_bits_are_the_protocols() {
     assert_eq!((ui::ST_LTE, ui::ST_CHARGING, ui::ST_NO_SIM), (protocol::BAND_LTE, protocol::BAND_CHARGING, protocol::BAND_NO_SIM));
+    // what is in the battery stands over the last minute of the day and under Wi-Fi
+    assert_eq!((ui::ST_PLAIN, ui::ST_BOTH), (protocol::BAND_PLAIN, protocol::BAND_BOTH));
+    assert!(1439 < ui::ST_PLAIN && ui::ST_BOTH < 1 << 16);
     // above the signal's three bits (25..28), below the valid bit
     assert_eq!((ui::ST_LTE | ui::ST_CHARGING | ui::ST_NO_SIM) & (7 << 25 | 1 << 31 | 0x7f << 18 | 3 << 16 | 0xffff), 0);
 }
@@ -1822,27 +1825,77 @@ fn the_charge_is_a_body_lit_as_far_as_it_goes_with_its_figure_in_it() {
     assert!(about(dark(&full, RIGHT - 5, 10), 1.0), "all of it is all of it");
 }
 
+/// (28 December: "all variations we liked, put them in the OS Store") Two more batteries, each the phone's own body at its own place: one without a figure (766), and one that keeps its figure while it charges, with a small
+/// bolt at its right (883, 905). Nothing else of the line is another, the time least of all, whose bits these are beside. BAND_SHOTS=DIR: DIR/battery.ppm, all of them four times as large.
 #[test]
-fn a_low_charge_is_red_and_one_that_charges_has_a_bolt_over_its_middle() {
-    let pixel = |hw: &Fake, x: u32| hw.screen[((ui::LINE_ROWS.0 + 20) * W + x) as usize];
+fn a_battery_without_a_figure_and_one_with_its_figure_while_it_charges() {
+    let (x, right) = (ui::CHARGE_AT, RIGHT);
+    let mut shots = Vec::new();
+    for pct in [4, 38, 62, 100] {
+        let of = |words: u32| band_over_white(band_word(true, 5, pct, words), true);
+        let (own, bolt) = (of(0), of(ui::ST_CHARGING));
+        for (form, charging) in [(ui::ST_PLAIN, false), (ui::ST_PLAIN, true), (ui::ST_BOTH, false), (ui::ST_BOTH, true)] {
+            let hw = of(form | if charging { ui::ST_CHARGING } else { 0 });
+            let when = format!("{pct} %, {form:#x}, charging {charging}");
+            assert!((0..trusted::BAND_H * W).all(|i| (x..right).contains(&(i % W)) || hw.screen[i as usize] == own.screen[i as usize]), "{when}: beside the battery nothing is another");
+            let inside = |hw: &Fake, a: u32, b: u32| (x + a..x + b).any(|x| (-8..8).any(|y| dark(hw, x, y) < 40));
+            match (form, charging) {
+                (ui::ST_PLAIN, false) => assert!((-10..10).all(|y| (4..50).all(|a| { let is = dark(&hw, x + a, y); about(is, 1.0) || about(is, 0.40) || a.abs_diff(54 * pct / 100) < 2 })), "{when}: only the body"),
+                (ui::ST_PLAIN, true) => assert!(hw.screen[..] == bolt.screen[..], "{when}: it says so as ever"),
+                (_, false) => assert!(hw.screen[..] == own.screen[..], "{when}: the phone's own"),
+                (_, true) => {
+                    // all of it stands in the body, which is whole: no gap, nothing over or under it, and as much room at its left as at its right
+                    assert!((-28..28).all(|y| (-13..13).contains(&y) || (x..right).all(|x| dark(&hw, x, y) == 0)) && [0, 1, 52, 53].iter().all(|&a| dark(&hw, x + a, 0) == dark(&own, x + a, 0)), "{when}");
+                    let light: Vec<u32> = (x + 2..right - 2).filter(|&x| (-8..8).filter(|&y| dark(&hw, x, y) < 40).count() > 1).collect();
+                    let (l, r) = (light[0] - x, right - 1 - light[light.len() - 1]);
+                    assert!(l.abs_diff(r) <= 3 && l >= 3, "{when}: {l} {r}");
+                    assert!(inside(&hw, 54 - r - 8, 54 - r), "{when}: the bolt is at the right");
+                }
+            }
+            shots.push(hw);
+        }
+        shots.extend([own, bolt]);
+    }
+    if let Ok(dir) = std::env::var("BAND_SHOTS") {
+        // (six beside each other: without a figure, that charging, with it always, that charging, the phone's own, that charging)
+        let (w, h) = (90usize, 44usize);
+        let mut out = format!("P6 {} {} 255\n", 6 * w * 4, 4 * h * 4).into_bytes();
+        for py in 0..4 * h * 4 {
+            for px in 0..6 * w * 4 {
+                let hw = &shots[py / 4 / h * 6 + px / 4 / w];
+                let p = hw.screen[((ui::LINE_ROWS.0 as usize - 2 + py / 4 % h) * W as usize) + (x as usize - 20 + px / 4 % w)];
+                out.extend([(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+            }
+        }
+        std::fs::write(format!("{dir}/battery.ppm"), out).unwrap();
+    }
+}
+
+#[test]
+fn a_low_charge_has_no_colour_and_one_that_charges_has_a_bolt_over_its_middle() {
     let x = ui::CHARGE_AT;
-    let low = band_over_white(band_word(false, 0, ui::LOW, 0), true);
-    assert_eq!(pixel(&low, x + 5), 0xffb8_402f, "15 % is red");
-    let ok = band_over_white(band_word(false, 0, ui::LOW + 1, 0), true);
-    assert_eq!(pixel(&ok, x + 5), ui::STUDIO_INK, "16 % in the ink");
-    // (28 December, the owner, of the Mac's: "for charging actually this icon that the Mac uses while charging is good") The body is a little shorter while it charges, and says how far it is full; there is no figure in it, but a bolt in the same
-    // ink over its middle, a little higher than the body, and round the bolt a gap one sees the ground through. Nothing stands beside it, and what stands before it is as far from it as ever.
-    let from = ui::CHARGING_AT;
-    let middle = from + 25;
-    assert!(from == x + 4 && RIGHT - from == 50);
+    // (28 December, the owner: "I don't like red design for low battery") However little there is, all of it is black, white or between the two, charging or not
+    for pct in 0..=20 {
+        for word in [0, ui::ST_CHARGING] {
+            let hw = band_over_white(band_word(false, 0, pct, word), true);
+            assert!((0..trusted::BAND_H * W).all(|i| { let p = hw.screen[i as usize]; p >> 16 & 255 == p >> 8 & 255 && p >> 8 & 255 == p & 255 }), "{pct} %: a colour");
+        }
+    }
+    // (28 December, the owner, of the Mac's: "for charging actually this icon that the Mac uses while charging is good"; and of the body that got another width for it: "I don't like the charging battery thing expanding on being charged") The
+    // body stays as it is while it charges, and says how far it is full; there is no figure in it, but a bolt in the same ink over its middle, a little higher than the body, and round the bolt a gap one sees the ground
+    // through. Nothing stands beside it, and what stands before it does not move.
+    let from = x;
+    let middle = from + ui::CHARGE.0 / 2;
     for pct in [4, 30, 47, 88, 100] {
         let (on, off) = (band_over_white(band_word(true, 5, pct, ui::ST_CHARGING), true), band_over_white(band_word(true, 5, pct, 0), true));
         assert!(dark(&on, from + 1, 0) > 60 && dark(&on, from - 1, 0) == 0 && (-28..28).all(|y| dark(&on, RIGHT, y) == 0), "{pct}");
         // the bolt is whole and in the ink, however little there is in the body
         assert!(about(dark(&on, middle, 0), 1.0) && about(dark(&on, middle - 1, -1), 1.0), "{pct}");
-        // it reaches out of the body at both ends, by less than 2
+        // it reaches clearly out of the body, by 3 at either end, and is whole there: no row of it is cut off (28 December: "slightly too small, so it doesn't overreach the icon slightly and looks cut off")
         let rows: Vec<i32> = (-20..20).filter(|&y| (from..RIGHT).any(|x| dark(&on, x, y) > 100)).collect();
-        assert_eq!((rows[0], rows[rows.len() - 1]), (-14, 13), "{pct}");
+        assert_eq!((rows[0], rows[rows.len() - 1]), (-16, 15), "{pct}");
+        assert!((-28..28).all(|y| (-16..16).contains(&y) || (from..RIGHT).all(|x| dark(&on, x, y) == 0)), "{pct}: and nothing over or under it");
+        assert!([-15, 14].iter().all(|&y| (from..RIGHT).filter(|&x| dark(&on, x, y) > 200).count() >= 2), "{pct}: its ends are round, not flat");
         // along the middle: the body, nothing, the bolt, nothing, the body
         let gaps = |y: i32| {
             let line: Vec<bool> = (from + 3..RIGHT - 3).map(|x| dark(&on, x, y) < 40).collect();
@@ -1853,11 +1906,19 @@ fn a_low_charge_is_red_and_one_that_charges_has_a_bolt_over_its_middle() {
             assert!(n == 2 && (2..=14).contains(&wide), "{pct}, row {y}: {n} gaps, {wide} wide");
         }
         // how far it is full is seen left and right of the bolt; nothing of a figure
-        let share = |at: u32| if at + 1 <= from + (50 * pct.max(4)) / 100 { 1.0 } else { 0.40 };
-        assert!([8, 40].iter().all(|&at| about(dark(&on, from + at, 0), share(from + at))), "{pct}: {} {}", dark(&on, from + 8, 0), dark(&on, from + 40, 0));
+        let share = |at: u32| if at + 1 <= from + (54 * pct.max(4)) / 100 { 1.0 } else { 0.40 };
+        assert!([8, 43].iter().all(|&at| about(dark(&on, from + at, 0), share(from + at))), "{pct}: {} {}", dark(&on, from + 8, 0), dark(&on, from + 43, 0));
         // Wi-Fi
         let last = |hw: &Fake, a: u32| (a - 60..a).rev().find(|&x| (-20..20).any(|y| dark(hw, x, y) > 60)).unwrap();
-        assert_eq!(from - last(&on, from), x - last(&off, x));
+        assert_eq!(last(&on, x), last(&off, x));
+        // and beside the bolt the body is the one it is without
+        assert!((-13..13).all(|y| (0..8).chain(46..54).all(|k| dark(&on, x + k, y) == dark(&off, x + k, y))), "{pct}: the body is another");
+        // the gap is as wide everywhere: the ground is seen from 0 to 2.6 px from the bolt, and nowhere further
+        let bolt = |x: i32, y: i32| (0..54).contains(&x) && (-16..16).contains(&y) && dark(&on, from + x as u32, y) > 200;
+        for (cx, cy) in (6..48).flat_map(|x| (-9..9).map(move |y| (x, y))).filter(|&(x, y)| dark(&on, from + x as u32, y) < 25) {
+            let near = (-5..=5).flat_map(|a| (-5..=5).map(move |b| (a, b))).filter(|&(a, b)| bolt(cx + a, cy + b)).map(|(a, b)| a * a + b * b).min().unwrap_or(99);
+            assert!(near <= 9, "{pct}: a hole at ({cx}, {cy})");
+        }
     }
     // on black it is all of it in white, and over a picture that is seen in the gap
     for ground in [0xff00_0000u32, 0xff30_6090] {
@@ -1866,7 +1927,7 @@ fn a_low_charge_is_red_and_one_that_charges_has_a_bolt_over_its_middle() {
         let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
         ui::paint_over(&mut pen, band_word(true, 5, 80, ui::ST_CHARGING), 0, &ui::VoiceRender::ZERO, 0xffff_ffff, true);
         let row = |y: i32| (from + 3..RIGHT - 3).map(move |x| (((ui::LINE_ROWS.0 + 20) as i32 + y) as u32 * W + x) as usize).collect::<Vec<_>>();
-        assert!(hw.screen[row(0)[22]] == 0xffff_ffff && [-6, 6].iter().all(|&y| row(y).iter().filter(|&&at| hw.screen[at] == ground).count() >= 2), "{ground:#x}");
+        assert!(hw.screen[row(0)[24]] == 0xffff_ffff && [-6, 6].iter().all(|&y| row(y).iter().filter(|&&at| hw.screen[at] == ground).count() >= 2), "{ground:#x}");
     }
 }
 
@@ -1913,7 +1974,7 @@ fn how_the_line_looks() {
         ui::paint_over(&mut pen, (1 << 31 | 14 * 60 + 2) | band_word(s.0, s.1, s.2, s.3) & !46, 0, &ui::VoiceRender::ZERO, if night { 0xffff_ffff } else { ui::STUDIO_INK }, true);
         for y in 0..h * k / 2 {
             for x in 0..w * k {
-                let p = hw.screen[(y / k + ui::LINE_ROWS.0 as usize) * w + x / k];
+                let p = hw.screen[(y / k + ui::LINE_ROWS.0 as usize + 2) * w + x / k];
                 let at = ((n * (h * k / 2 + 6) + y) * w * k + x) * 3;
                 out[at..at + 3].copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
             }
@@ -2071,7 +2132,7 @@ fn closing_mask_matches_the_full_painter() {
 }
 
 #[test]
-fn alpha_overlay_porter_duff_and_what_keeps_clear() {
+fn alpha_overlay_porter_duff() {
     let mut hw = Fake::new();
     // Transparent DMA0 canvas (`0x0000_0000` background).
     hw.screen[..PIXELS].fill(0x0000_0000);
@@ -2092,35 +2153,6 @@ fn alpha_overlay_porter_duff_and_what_keeps_clear() {
         }
     }
     assert!(saw_semi && saw_opaque, "expected both anti-aliased and opaque ink pixels");
-
-    // A letter of the app's behind the time: the overlay lays the page's own colour over it and over nothing else, so what
-    // the app shows is seen everywhere round it, up to the glass (no haze under the band any more: 25 December).
-    let (page, letter) = (0xffe0_dfd8u32, 0xff19_1620u32);
-    let mut app = vec![page; PIXELS];
-    for x in [70, 300] {
-        paint(&mut app, Rect::new(x, 4, x + 4, 76), letter);
-        paint(&mut app, Rect::new(x, 4, x + 20, 8), letter);
-    }
-    // (and the side of a phone's frame, longer than any letter)
-    paint(&mut app, Rect::new(98, 0, 104, 160), letter);
-    let mut clear = Box::new(ui::Clear::NONE);
-    clear.read(&app, ui::stands(status, 0));
-    hw.screen[..(trusted::BAND_H * W) as usize].fill(0x0000_0000);
-    for y in 0..trusted::BAND_H {
-        let mut p = ui::Pen::new(&mut hw, Rect::new(0, y, W, y + 1));
-        clear.lay(&mut p, y);
-    }
-    let shown = |x: u32, y: u32| ui::overlay_blend(app[(y * W + x) as usize], hw.screen[(y * W + x) as usize]);
-    for y in [4, 20, ui::LINE_ROWS.1 - 8] {
-        assert!(near(shown(72, y), page), "row {y}: {:#x}", shown(72, y));
-        assert_eq!(hw.screen[(y * W + 94) as usize], 0, "beside the letter nothing is laid");
-        assert_eq!(shown(302, y), letter, "a letter away from the time stays, row {y}");
-        assert_eq!(shown(100, y), letter, "a frame passes whole, row {y}");
-    }
-    // it goes softly, not at a line
-    let foot = (ui::LINE_ROWS.1 - 8..trusted::BAND_H).map(|y| ui::luma(shown(72, y))).collect::<Vec<_>>();
-    assert!(foot.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] <= 40), "{foot:?}");
-    assert!(ui::luma(shown(72, trusted::BAND_H - 1)) < 40);
 }
 
 /// Two colours no eye tells apart.
@@ -2135,29 +2167,7 @@ fn paint(px: &mut [u32], r: Rect, c: u32) {
     }
 }
 
-/// Display's stack is two pages: what keeps clear of the time is worked out in static memory and never lies on it whole
-/// (it did once: Display faulted at the first black key under the time).
-#[test]
-fn what_keeps_clear_needs_no_more_than_display_s_stack() {
-    let status = 0x8000_0000u32 | (1 << 16) | (1 << 17) | (85 << 18) | (9 * 60 + 41);
-    let mut app = vec![0xffff_ffffu32; PIXELS];
-    let edge = ui::LINE_ROWS.0 + 16;
-    paint(&mut app, Rect::new(0, edge, W, 300), 0xff00_0000);
-    paint(&mut app, Rect::new(60, edge - 10, 64, edge - 4), 0xff00_0000);
-    let mut clear = Box::new(ui::Clear::NONE);
-    let run = move || {
-        let at = ui::stands(status, 0);
-        clear.read(&app, at);
-        clear.inks(&app, at, ui::HeaderColors::INITIAL);
-        assert!(clear.both(edge + 6) && clear.other(60, edge + 6) && !clear.other(60, edge - 6));
-        std::mem::forget((app, clear));
-    };
-    // (the least a thread can have: a side of it is 23 KB)
-    std::thread::Builder::new().stack_size(20 * 1024).spawn(run).unwrap().join().unwrap();
-}
-
-/// Whatever the band prints lies where it says it does: only there the app's letters are kept clear of it, and only what is
-/// there says which ink it is printed in.
+/// Whatever the band prints lies where it says it does: only what is there says which ink it is printed in.
 #[test]
 fn the_band_prints_where_it_says() {
     let base = 0x8000_0000u32 | (1 << 17) | (85 << 18);
@@ -2194,192 +2204,6 @@ fn the_band_prints_where_it_says() {
     }
 }
 
-/// (25 December, the owner: "the top white edge is bad … I want free flow") A page's boxes, pictures and colours run to the
-/// glass's own edge under the time and the charge; only the strokes of its letters and signs keep clear of these.
-#[test]
-fn letters_keep_clear_of_the_time_and_all_else_flows_to_the_glass() {
-    let status = 0x8000_0000u32 | (1 << 16) | (1 << 17) | (85 << 18) | (9 * 60 + 41);
-    let at = ui::stands(status, 0);
-    let (page, tile, ink, orange) = (0xffff_ffffu32, 0xfff5_f5f5u32, 0xff14_1414u32, 0xffff_5a14u32);
-    let seen = |app: &[u32]| -> Vec<u32> {
-        let mut clear = Box::new(ui::Clear::NONE);
-        clear.read(app, at);
-        let mut hw = Fake::new();
-        hw.screen[..PIXELS].copy_from_slice(&app[..PIXELS]);
-        for y in 0..trusted::BAND_H {
-            let mut p = ui::Pen::new(&mut hw, Rect::new(0, y, W, y + 1));
-            clear.lay(&mut p, y);
-        }
-        // (and what the ink is chosen by is what is seen)
-        for y in 0..trusted::BAND_H {
-            for x in 0..W {
-                let i = (y * W + x) as usize;
-                assert_eq!(clear.behind(app[i], x, y) & 0xff_ffff, hw.screen[i] & 0xff_ffff, "({x}, {y})");
-            }
-        }
-        hw.screen[..PIXELS].to_vec()
-    };
-    // a grey box from 24 px on, its corner round, a gap over it, words and a dotted sign in it, whichever way it has come
-    for up in 0..280u32 {
-        let mut app = vec![page; PIXELS];
-        // (what has gone over the glass's edge is not there)
-        let put = |app: &mut [u32], x0: u32, y0: u32, x1: u32, y1: u32, c: u32| {
-            let row = |y: u32| (y + 90).saturating_sub(up);
-            if row(y1) > 0 {
-                paint(app, Rect::new(x0, row(y0), x1, row(y1)), c);
-            }
-        };
-        for y in 8..200u32 {
-            // (a corner of 40, its edge softened: a pixel of it is of neither colour)
-            let d = (48 - y.min(48)).max(y.saturating_sub(159)).min(40);
-            let reach = 40.0 - ((1600 - d * d) as f32).sqrt();
-            let cut = reach as u32;
-            put(&mut app, 24 + cut, y, 696 - cut, y + 1, tile);
-            for x in [24 + cut, 695 - cut] {
-                put(&mut app, x, y, x + 1, y + 1, 0xff00_0000 | (0xff - (10.0 * (1.0 - reach.fract())) as u32) * 0x01_0101);
-            }
-        }
-        let boxes = app.clone();
-        for (x, y, w, h, c) in [
-            (52, 40, 4, 24, ink),   // an upright stroke
-            (62, 40, 26, 4, ink),   // the bar of a T
-            (73, 40, 4, 24, ink),   // and its stem
-            (92, 48, 5, 5, orange), // two dots of a sign
-            (100, 48, 5, 5, orange),
-            (640, 44, 20, 4, ink),  // a word at the right end
-            (640, 44, 4, 20, ink),
-            (302, 40, 4, 24, ink),  // and one in the middle
-            (52, 130, 4, 24, ink),  // the last line, over the box's lower corner
-            (60, 150, 26, 4, ink),
-        ] {
-            put(&mut app, x, y, x + w, y + h, c);
-        }
-        let shown = seen(&app);
-        for y in 0..trusted::BAND_H {
-            for x in 0..W {
-                let i = (y * W + x) as usize;
-                let stands = at.iter().any(|&(a, b)| (a..b).contains(&x)) && y < ui::LINE_ROWS.1 - 8;
-                if boxes[i] == app[i] {
-                    assert_eq!(shown[i], app[i], "{up}: the box and the page as they are at ({x}, {y})");
-                } else if stands {
-                    assert!(near(shown[i], boxes[i]), "{up}: a stroke behind the print at ({x}, {y}): {:#x}", shown[i]);
-                } else if (200..500).contains(&x) {
-                    assert_eq!(shown[i], app[i], "{up}: a word away from both stays at ({x}, {y})");
-                }
-            }
-        }
-    }
-    // a word goes whole or not at all: of a short line all its words, of one that runs on under the camera only those that
-    // come near the time
-    for (long, words) in [(false, vec![(40u32, 60u32), (70, 112), (122, 200), (240, 300)]), (true, vec![(40, 60), (70, 112), (152, 200), (210, 280), (290, 360)])] {
-        let mut app = vec![page; PIXELS];
-        for &(x0, x1) in &words {
-            for x in (x0..x1).step_by(8) {
-                paint(&mut app, Rect::new(x, 20, x + 4, 48), ink);
-            }
-        }
-        let shown = seen(&app);
-        for (n, &(x0, x1)) in words.iter().enumerate() {
-            let left = (x0..x1).filter(|x| shown[(30 * W + x) as usize] == ink).count() as u32;
-            let gone = if long { n < 2 } else { n < 3 };
-            assert_eq!(left, if gone { 0 } else { (x0..x1).step_by(8).count() as u32 * 4 }, "long {long}: the word {n}");
-        }
-    }
-    // a star in a grey box, a black key beside it: the star goes, the box and the key stay (three grounds in a row)
-    let mut app = vec![page; PIXELS];
-    paint(&mut app, Rect::new(24, 0, 168, 110), tile);
-    paint(&mut app, Rect::new(176, 0, 696, 110), ink);
-    let bare = app.clone();
-    for (x, y, w, h) in [(76, 10, 4, 30), (76, 10, 40, 4), (112, 10, 4, 30), (76, 36, 40, 4)] {
-        paint(&mut app, Rect::new(x, y, x + w, y + h), ink);
-    }
-    let shown = seen(&app);
-    assert!((0..((ui::LINE_ROWS.1 - 8) * W) as usize).all(|i| near(shown[i], bare[i])), "the star stands behind the time");
-    // the side of a phone's frame, a piece of it over a round key that floats: a frame, no letter
-    let mut app = vec![page; PIXELS];
-    paint(&mut app, Rect::new(652, 0, 660, 64), ink);
-    paint(&mut app, Rect::new(80, 0, 88, 200), ink);
-    assert!(seen(&app) == app, "a phone's frame passes whole");
-    // a word on a key in a box: it takes the key's colour, and the key stays, its softened edge as well; so does a white
-    // word on a black key, and what stands on no one colour (a photograph in the box) is left alone
-    let mut app = vec![tile; PIXELS];
-    let half = |y: u32| (900.0 - (y as f32 - 39.5) * (y as f32 - 39.5)).max(0.0).sqrt();
-    for y in 10..70u32 {
-        let reach = 30.0 - half(y);
-        let cut = reach as u32;
-        paint(&mut app, Rect::new(560 + cut, y, 672 - cut, y + 1), 0xffdf_dfdf);
-        for x in [560 + cut, 671 - cut] {
-            paint(&mut app, Rect::new(x, y, x + 1, y + 1), 0xff00_0000 | (0xdf + (0x16 as f32 * reach.fract()) as u32) * 0x01_0101);
-        }
-    }
-    paint(&mut app, Rect::new(24, 0, 300, 100), ink);
-    for y in 0..100u32 {
-        for x in 380..500u32 {
-            app[(y * W + x) as usize] = 0xff00_0000 | (x * 7 + y * 13) % 256 << 16 | (x * 3 + y * 29) % 256 << 8 | (x * 11 + y * 5) % 256;
-        }
-    }
-    let bare = app.clone();
-    for (x, y, w, h, c) in [(596, 28, 4, 22, ink), (596, 28, 14, 4, ink), (616, 34, 4, 16, ink), (628, 28, 4, 22, ink), (60, 24, 4, 24, page), (70, 24, 20, 4, page), (78, 24, 4, 24, page)] {
-        paint(&mut app, Rect::new(x, y, x + w, y + h), c);
-    }
-    let shown = seen(&app);
-    let unlike: Vec<_> = (0..PIXELS).filter(|&i| !near(shown[i], bare[i])).map(|i| (i as u32 % W, i as u32 / W)).collect();
-    assert!(unlike.is_empty(), "the words on both keys go, nothing else: {} pixels, {:?}", unlike.len(), &unlike[..unlike.len().min(6)]);
-    // the arcs of the Wi-Fi sign, wide and flat, are a sign's all the same
-    let mut app = vec![page; PIXELS];
-    for x in 0..44u32 {
-        let d = x as f32 - 21.5;
-        let y = 4 + (30.0 - (900.0 - d * d).sqrt()) as u32 * 2 / 3;
-        paint(&mut app, Rect::new(86 + x, y, 87 + x, y + 4), ink);
-    }
-    let shown = seen(&app);
-    assert!((0..(30 * W) as usize).all(|i| shown[i] == page), "an arc goes");
-    // a sign as large as those in the boxes, whichever way it has come, never half of it
-    for up in 0..150u32 {
-        let mut app = vec![tile; PIXELS];
-        // (a ring of 88)
-        for y in 70.max(up)..158 {
-            let d = (y as f32 - 113.5).abs();
-            let (out, inside) = ((44.0f32 * 44.0 - d * d).max(0.0).sqrt() as u32, (39.0f32 * 39.0 - d * d).max(0.0).sqrt() as u32);
-            paint(&mut app, Rect::new(100 - out, y - up, 100 - inside, y - up + 1), ink);
-            paint(&mut app, Rect::new(100 + inside, y - up, 100 + out, y - up + 1), ink);
-        }
-        let shown = seen(&app);
-        assert!((0..((ui::LINE_ROWS.1 - 8) * W) as usize).all(|i| shown[i] == tile), "a sign {up} up");
-    }
-    // the last rows of a large figure go together: no crumbs under the time
-    let last = ui::LINE_ROWS.1 - 1;
-    let mut app = vec![page; PIXELS];
-    paint(&mut app, Rect::new(70, last - 40, 74, last), ink);
-    paint(&mut app, Rect::new(94, last - 40, 98, last), ink);
-    paint(&mut app, Rect::new(70, last - 4, 98, last), ink);
-    let shown = seen(&app);
-    assert!((0..(last * W) as usize).all(|i| ui::luma(shown[i]) > 215), "{:?}", (last - 6..last).map(|y| ui::luma(shown[(y * W + 72) as usize])).collect::<Vec<_>>());
-    // a small round key, black: a shape, not a letter
-    let mut app = vec![page; PIXELS];
-    for y in 0..48u32 {
-        let d = (y as f32 - 23.5).abs();
-        let half = (24.0f32 * 24.0 - d * d).max(0.0).sqrt() as u32;
-        paint(&mut app, Rect::new(80 - half, 20 + y, 80 + half, 21 + y), ink);
-    }
-    assert!(seen(&app) == app, "a round key passes whole");
-    // a round picture 44 pt across under the time, and one of many colours: both as they are
-    let mut app = vec![page; PIXELS];
-    for y in 0..88u32 {
-        let d = (y as f32 - 43.5).abs();
-        let half = (44.0f32 * 44.0 - d * d).max(0.0).sqrt() as u32;
-        paint(&mut app, Rect::new(92 - half, y, 92 + half, y + 1), 0xff30_60a0);
-    }
-    for y in 0..90u32 {
-        for x in 440..W {
-            app[(y * W + x) as usize] = 0xff00_0000 | (x * 7 + y * 13) % 256 << 16 | (x * 3 + y * 29) % 256 << 8 | (x * 11 + y * 5) % 256;
-        }
-    }
-    let shown = seen(&app);
-    let unlike = (0..(trusted::BAND_H * W) as usize).filter(|&i| shown[i] != app[i]).count();
-    assert!(unlike <= 40, "pictures pass as they are: {unlike} pixels changed");
-}
-
 /// The Moto G Play as Display has it: scanout is a transparent plane of two buffers (DMA0), over the plane that reads the application's surface
 /// (VIG0); both are changed at the panel's refresh. What is written is counted.
 #[cfg(band_over_app)]
@@ -2407,6 +2231,10 @@ struct ZcAlphaBoard {
     zc_dma_hw_h: u32,
     /// The plane's height as the panel has it by now.
     latched_h: u32,
+    /// So many refreshes each plane misses from now on: the one with what Display prints, and the application's. (On the phone each has a flip of its own.)
+    misses: [u32; 2],
+    /// What waits for the panel of both was committed in one go.
+    together: bool,
     open_ro_stale: [Damage; 2],
     ro_invalidations: Vec<(usize, u32, u32)>,
     open_rows_calls: usize,
@@ -2448,6 +2276,8 @@ impl ZcAlphaBoard {
             zc_dma_want_h: trusted::BAND_H,
             zc_dma_hw_h: 0,
             latched_h: 0,
+            misses: [0; 2],
+            together: false,
             open_ro_stale: [Damage::new(), Damage::new()],
             ro_invalidations: Vec::new(),
             open_rows_calls: 0,
@@ -2544,8 +2374,14 @@ impl ZcAlphaBoard {
     /// The panel's refresh: it takes over what was committed. (Display's pass comes after it.)
     fn latch(&mut self, d: &mut server::Display) -> bool {
         self.latched_h = self.zc_dma_hw_h;
-        let fb_done = self.fb_pending.take();
-        let zc_done = self.zc_pending.take();
+        let late = |n: &mut u32, waits: bool| waits && *n > 0 && { *n -= 1; true };
+        let (mut fb_late, mut zc_late) = (late(&mut self.misses[0], self.fb_pending.is_some()), late(&mut self.misses[1], self.zc_pending.is_some()));
+        // (what one write to the chip's flush register said of both comes at one refresh)
+        if self.together && self.fb_pending.is_some() && self.zc_pending.is_some() {
+            (fb_late, zc_late) = (fb_late || zc_late, fb_late || zc_late);
+        }
+        let fb_done = if fb_late { None } else { self.fb_pending.take() };
+        let zc_done = if zc_late { None } else { self.zc_pending.take() };
         if fb_done.is_none() && zc_done.is_none() {
             return false;
         }
@@ -2742,6 +2578,7 @@ impl Hardware for ZcAlphaBoard {
             if !do_zc && !do_fb {
                 return;
             }
+            self.together = do_zc && do_fb;
             if do_zc {
                 self.zc_dirty = false;
                 self.zc_vig0_rect = Some(rows);
@@ -2859,8 +2696,9 @@ struct Play {
     hers: bool,
     coming: Option<u32>,
     pictures: u32,
-    /// What the top edge says of the band with a frame, and what time it is.
+    /// What the top edge says of the band with a frame, and what time it is; `says`: not by chance, but so.
     band: u16,
+    says: Option<u16>,
     minute: u32,
     /// The liquid as it was printed into each buffer; looked at once the first pictures after the start are over.
     drawn: [ui::Droplet; 2],
@@ -2877,7 +2715,7 @@ impl Play {
     fn new(seed: u64, whole: bool) -> Play {
         let mut p = Play {
             d: server::Display::new(), b: ZcAlphaBoard::new(), whole, chance: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, voice: seed % 3 == 0, hers: false, coming: None,
-            pictures: 0, band: if seed % 2 == 0 { 3 } else { 0 }, minute: 600, drawn: [ui::Droplet::new(); 2], looks: false, seen: Vec::new(), written: Vec::new(), copied: 0,
+            pictures: 0, band: if seed % 2 == 0 { 3 } else { 0 }, says: None, minute: 600, drawn: [ui::Droplet::new(); 2], looks: false, seen: Vec::new(), written: Vec::new(), copied: 0,
         };
         p.sync();
         p.show();
@@ -2976,9 +2814,13 @@ impl Play {
             let [all, signal, wifi] = [self.of(16) as u16, self.of(16) as u16, self.of(16) as u16];
             self.band = [0, 3, 3, 1, 4, 2, 8 | 2 | all << 4 | 15 << 8 | 15 << 12, 8 | 1 | signal << 8, 8 | 4 | 15 << 8 | wifi << 12][self.of(9) as usize];
         }
+        self.band = self.says.unwrap_or(self.band);
         match self.coming {
             Some(0) => {
                 (self.coming, self.hers) = (None, true);
+                // (what she says herself nobody says at the top)
+                self.says = self.says.map(|_| 3);
+                self.band = self.says.unwrap_or(self.band);
                 // (its frame, then the word of it, or the other way round)
                 if self.of(2) == 0 { self.show() } else { self.sync() }
                 self.show();
@@ -3186,6 +3028,340 @@ fn both_buffers_hold_what_a_whole_print_gives() {
     let (n, sum) = (written.len(), written.iter().sum::<u64>());
     eprintln!("{n} pictures of it: {} pixels each in the mean, half of them under {}, {} over a third of the glass", sum / n as u64, written[n / 2], written.iter().filter(|w| **w > PIXELS as u64 / 3).count());
     assert!(n > 600, "{n}");
+}
+
+/// A page under the line of the time, drawn as the phone's pages are (`soft`: it goes out of sight under that line, faceplate/edges.rs; else as an application has it that knows nothing of that), a pixel further with every
+/// picture, and what the panel shows of the line at each of its refreshes.
+#[cfg(band_over_app)]
+struct Under {
+    d: server::Display,
+    b: ZcAlphaBoard,
+    status: u32,
+    /// What the top edge says of the band.
+    band: u16,
+    /// The print over an empty page: which of its pixels are the ink alone, and what lies over the page at all.
+    solid: Vec<usize>,
+    alpha: Vec<u32>,
+}
+#[cfg(band_over_app)]
+impl Under {
+    const ROWS: usize = (trusted::BAND_H * W) as usize;
+    fn new(ground: u32) -> Self {
+        let mut u = Under { d: server::Display::new(), b: ZcAlphaBoard::new(), status: 1 << 31 | 600 | 1 << 16 | 1 << 17 | 91 << 18 | 5 << 25, band: 3, solid: Vec::new(), alpha: Vec::new() };
+        u.sync();
+        for _ in 0..40 {
+            u.picture(&|_, _| ground, 0);
+        }
+        let ink = if ui::luma(ground) > 128 { 0xff0f_0f0f } else { ui::LIGHT_INK };
+        let over = u.over().to_vec();
+        u.solid = (0..Self::ROWS).filter(|i| over[*i] == ink && Self::prints(*i)).collect();
+        u.alpha = over.iter().map(|p| p >> 24).collect();
+        assert!(u.solid.len() > 900, "{}", u.solid.len());
+        u
+    }
+    fn prints(i: usize) -> bool {
+        let x = i as u32 % W;
+        x < 200 || x > W - 260
+    }
+    fn over(&self) -> &[u32] {
+        &self.b.fb[self.b.fb_front & 1][..Self::ROWS]
+    }
+    fn sync(&mut self) {
+        let mut m = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+        m.put_text(b"Home");
+        m.data[24..28].copy_from_slice(&self.status.to_le_bytes());
+        m.tail[7] = 2;
+        self.d.call(&mut self.b, server::OPEN, m);
+    }
+    /// The page as `at` says, handed over; `late`: so many refreshes before the panel has it.
+    fn picture(&mut self, at: &dyn Fn(u32, u32) -> u32, late: u32) {
+        self.picture_then(at, late, &mut |_| ());
+    }
+    /// And `look` at the glass after every refresh.
+    fn picture_then(&mut self, at: &dyn Fn(u32, u32) -> u32, late: u32, look: &mut dyn FnMut(&ZcAlphaBoard)) {
+        let back = self.d.comp.back();
+        if back.ready {
+            for y in 0..200 {
+                for x in 0..W {
+                    self.b.open[back.buf][(y * W + x) as usize] = at(x, y);
+                }
+            }
+            let mut m = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+            m.arg = W | 200 << 16;
+            (m.data[0], m.data[3]) = (back.buf as u8, 2);
+            [m.data[2], m.data[4]] = self.band.to_le_bytes();
+            self.d.call(&mut self.b, server::OPEN, m);
+        }
+        for _ in 0..=late {
+            self.b.now += 16_700_000;
+            self.b.clock = self.b.clock.wrapping_add(16_700);
+            self.b.latch(&mut self.d);
+            look(&self.b);
+            self.d.tick(&mut self.b);
+        }
+    }
+    /// The one colour the whole print has now. Panics where it has two.
+    fn ink(&self, says: &str) -> u32 {
+        let over = self.over();
+        let ink = over[self.solid[0]];
+        for i in &self.solid {
+            assert_eq!(over[*i], ink, "{says}: the print is of two colours, at ({}, {})", *i as u32 % W, *i as u32 / W);
+        }
+        ink
+    }
+    fn picture_of(&self, dir: &str, name: &str) {
+        let mut out = format!("P6 {W} 100 255\n").into_bytes();
+        out.extend((0..100 * W).flat_map(|i| {
+            let c = self.b.shown_pixel(i % W, i / W);
+            [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+        }));
+        std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+    }
+}
+/// How much of a page's ground lies over row `y` (0 to 1), as faceplate/edges.rs has it where only the time stands: nine tenths at the glass, nothing from 58 points on.
+#[cfg(band_over_app)]
+fn veil(y: u32) -> f32 {
+    const BACK: [(f32, f32); 12] = [(0.0, 0.0), (0.195, 0.06), (0.336, 0.154), (0.407, 0.225), (0.478, 0.317), (0.549, 0.42), (0.619, 0.545), (0.69, 0.675), (0.761, 0.80), (0.832, 0.895), (0.903, 0.967), (1.0, 1.0)];
+    let t = ((y as f32 + 0.5) / 116.0).clamp(0.0, 1.0);
+    let k = BACK.partition_point(|p| p.0 <= t).clamp(1, 11);
+    let (a, b) = (BACK[k - 1], BACK[k]);
+    0.9 * (1.0 - a.1 - (b.1 - a.1) * (t - a.0) / (b.0 - a.0))
+}
+/// Two phones as pictures, side by side, their frames, a black control center with white keys in one of them, and words in the other: the page the owner had under the time.
+#[cfg(band_over_app)]
+fn two_phones(x: u32, y: i32, (paper, ink): (u32, u32)) -> u32 {
+    if !(0..620).contains(&y) {
+        return paper;
+    }
+    let side = |x0: u32| (x0..x0 + 324).contains(&x).then(|| x - x0);
+    let (first, second) = (side(28), side(368));
+    match first.or(second) {
+        Some(x) if x < 8 || x >= 316 || y < 8 => ink,
+        Some(x) if second.is_some() && (40..284).contains(&x) && y < 260 => if (60..92).contains(&y) && x % 60 < 34 { paper } else { ink },
+        Some(x) if first.is_some() && y % 26 < 12 && x % 9 < 4 => ink,
+        _ => paper,
+    }
+}
+
+/// (28 December, the owner, of battery and Wi-Fi cut into a black and a white half: "when scrolling on some apps we get this light flashing weird line at the top breaking the energy button and wifi") Whatever passes under the time, a pixel
+/// at a time, up and down, on a white page and on a dark one, some pictures late: on a page that goes out of sight up there the print does not change at all, and Display lays nothing on the page. On one that does not, all of
+/// the print is of one colour in every picture, turns over once with what comes under it and once when that is gone, and never from one picture to the next.
+#[cfg(band_over_app)]
+#[test]
+fn the_time_and_the_signs_are_of_one_colour_whatever_passes_under_them() {
+    let film = std::env::var("STRIP_FILM").ok();
+    for (name, paper, black) in [("white", 0xffff_ffffu32, 0xff00_0000u32), ("dark", 0xff00_0000, 0xffff_ffff)] {
+        let mut u = Under::new(paper);
+        let first = u.ink("at rest");
+        for n in 0..260i32 {
+            // (a pixel at a time, and back by four)
+            let top = 130 - if n < 200 { n } else { 200 - 4 * (n - 200) };
+            let to = (paper & 255) as f32;
+            let sink = |x: u32, y: u32| {
+                let c = (two_phones(x, y as i32 - top, (paper, black)) & 255) as f32;
+                0xff00_0000 | (c + (to - c) * veil(y) + 0.5) as u32 * 0x01_0101
+            };
+            u.picture(&sink, (n % 7 == 3) as u32);
+            assert_eq!(u.ink(&format!("{name}, {n}")), first, "{name}, {n}: the print stays as it is");
+            assert!(u.over().iter().zip(&u.alpha).all(|(p, a)| p >> 24 == *a), "{name}, {n}: something is laid on the page");
+            if let Some(dir) = film.as_ref().filter(|_| n % 6 == 0) {
+                u.picture_of(dir, &format!("{name}-{n:03}"));
+            }
+        }
+        // an application without that: a black thing 400 high goes under all of it, up and out
+        let mut inks = vec![first];
+        for n in 0..560i32 {
+            u.picture(&|_, y| if (130 - n..530 - n).contains(&(y as i32)) { black } else { paper }, 0);
+            inks.push(u.ink(&format!("{name}, bare, {n}")));
+        }
+        let light: Vec<i32> = inks.iter().map(|c| ui::luma(*c) as i32).collect();
+        let turns: Vec<usize> = (1..light.len()).filter(|n| light[*n] != light[n - 1]).collect();
+        assert!(light.windows(2).all(|w| (w[1] - w[0]).abs() < 60), "{name}: at once: {light:?}");
+        let begins = turns.iter().enumerate().filter(|(k, n)| *k == 0 || **n > turns[k - 1] + 2).count();
+        assert_eq!((begins, inks.last()), (2, Some(&first)), "{name}: it turns over once there and once back: {turns:?}");
+        // and one side of it alone: the print is of one colour there as well
+        for n in 0..30 {
+            u.picture(&|x, _| if x > 360 { black } else { paper }, 0);
+            u.ink(&format!("{name}, half, {n}"));
+        }
+    }
+}
+
+/// The black round the camera is Display's while the top edge rests, and the edge's own, in the application's plane, while it says something. The two planes of the phone have each a flip of their own, and one of them is
+/// now and then a picture later than the other. Whichever that is, and whatever the edge does (a word comes and goes, a card, the control center) while a window flies under it: the black is there in every single picture.
+/// (28 December, the owner: "why is always some weird bug appearing to the top liquid when opening apps or closing, it glitches at the top".)
+#[cfg(band_over_app)]
+#[test]
+fn the_black_round_the_camera_is_there_in_every_picture_whichever_plane_is_late() {
+    let black = |x: u32, y: u32, wide: u32, deep: u32| y < deep && x.abs_diff(W / 2) < wide;
+    for (paper, app) in [(0xffff_ffffu32, 0xff00_00ffu32), (0xffff_ffff, 0xfff0_f0f0), (0xffd0_d0d0, 0xffff_ffff)] {
+        for late in [[0, 0], [1, 0], [0, 1], [2, 0], [0, 2]] {
+            // (what the edge says of the band: a word, a wide one, all of it gone little by little)
+            for kind in [1u16, 4, 8 | 2 | 6 << 4 | 15 << 8 | 15 << 12] {
+                let mut u = Under::new(paper);
+                for n in 0..40u32 {
+                    let says = (8..24).contains(&n);
+                    // a window that opens, from its tile to all of the glass, and closes again
+                    let grown = if n < 20 { n * 40 } else { (40 - n) * 40 };
+                    let page = move |x: u32, y: u32| {
+                        if says && black(x, y, 180, 90) { 0xff00_0000 } else if x.abs_diff(W / 2) < grown && y + grown > 780 { app } else { paper }
+                    };
+                    let band = if says { kind } else { 3 };
+                    if u.band != band {
+                        u.b.misses = late;
+                    }
+                    u.band = band;
+                    u.picture_then(&page, 0, &mut |b| {
+                        for y in (0..56).step_by(3) {
+                            for x in (W / 2 - 26..W / 2 + 26).step_by(3) {
+                                let c = b.shown_pixel(x, y);
+                                assert!(ui::luma(c) < 40, "late {late:?}, kind {kind:#x}, picture {n}: {c:x} at ({x}, {y})");
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Her page is left while "Listening" is to stand at the camera again, wide enough that Wi-Fi has no room beside it: the runtime says so with the first picture of what lies under her. The glass keeps hers until she has sunk into the
+/// black: as long as that is what one sees, the signs are those that belong to it, and Wi-Fi does not go before its time.
+#[cfg(band_over_app)]
+#[test]
+fn the_signs_belong_to_the_picture_that_is_seen() {
+    let mut held = 0;
+    for seed in [1, 5, 7, 11, 13, 17] {
+        let mut p = Play::new(seed, false);
+        p.says = Some(3);
+        for (n, x) in (0..9).map(|n| (n, 712 - n * 64)) {
+            p.frame(Some((x, 900 - n, true)));
+        }
+        p.frame(Some((140, 890, false)));
+        p.wait(90);
+        assert!(p.hers && !p.d.comp.held(), "{seed}: she is there");
+        let of = |p: &Play, light: bool| {
+            let over = &p.b.fb[p.b.fb_front & 1];
+            (30..58).flat_map(|y| (566..598).map(move |x| (y * W + x) as usize)).filter(|i| over[*i] >> 24 > 200 && if light { ui::luma(over[*i]) > 200 } else { ui::luma(over[*i]) < 60 }).count()
+        };
+        let wifi = |p: &Play| of(p, true);
+        let there = wifi(&p);
+        assert!(there > 60, "{seed}: Wi-Fi in white on her black: {there}");
+        // the power key
+        (p.hers, p.says) = (false, Some(4));
+        p.band = 4;
+        p.show();
+        for n in 0..40 {
+            if p.d.comp.held() {
+                held += 1;
+                assert!(wifi(&p) * 10 >= there * 9, "{seed}, {n}: Wi-Fi went while her page is still what one sees: {} of {there}", wifi(&p));
+            }
+            p.wait(1);
+        }
+        assert_eq!(of(&p, false), 0, "{seed}: and then, on the light page, it has");
+    }
+    assert!(held > 12, "{held}: the glass was held");
+}
+
+/// A window flies past under the time and the signs, words in it: nothing is laid over it, they stay of one colour, and the plane they are in lies still.
+#[cfg(band_over_app)]
+#[test]
+fn nothing_is_laid_over_a_page_and_the_signs_plane_lies_still_as_it_scrolls() {
+    let mut u = Under::new(0xffff_ffff);
+    let written = u.b.written;
+    for n in 0..60u32 {
+        // a page with lines of words, on its way up under the line of the time
+        let page = move |x: u32, y: u32| if (y + n * 9) % 40 < 20 && x % 12 < 5 && (40..680).contains(&x) { 0xff10_1010 } else { 0xffff_ffff };
+        u.b.misses = [n % 3 % 2, 0];
+        u.picture(&page, 0);
+        u.ink(&format!("{n}"));
+        assert!(u.over().iter().zip(&u.alpha).all(|(p, a)| p >> 24 == *a), "{n}: something is laid on the window");
+    }
+    assert_eq!(u.b.written, written, "nothing of the print was another one, so none of it was written again");
+}
+
+/// A black page comes where a white one was, from one picture to the next (an application opens over Home or closes, her page comes and goes), whichever of the two planes is late, and also where Display had just printed something of its
+/// own: in no picture on the glass are the clock and the signs black on black or white on white, and they are never of two colours. (They went over little by little: for six pictures they were not to be seen, with every way Home from a
+/// dark page. And changed at once, but each plane by itself, for the one by which the planes were apart.)
+#[cfg(band_over_app)]
+#[test]
+fn the_signs_are_read_in_every_picture_as_a_dark_page_comes_and_goes() {
+    for late in [[0, 0], [1, 0], [0, 1], [2, 0], [0, 2]] {
+        for own in [false, true] {
+            let mut u = Under::new(0xffff_ffff);
+            let solid = u.solid.clone();
+            for closes in [false, true] {
+                for n in 0..12u32 {
+                    if n == 3 {
+                        u.b.misses = late;
+                        if own {
+                            // (a minute goes by: Display's plane waits for its refresh as the page comes)
+                            u.status += 1 << 18;
+                            u.sync();
+                        }
+                    }
+                    let black = (n >= 3) != closes;
+                    u.picture_then(&move |_, _| if black { 0xff00_0000 } else { 0xffff_ffff }, 0, &mut |b| {
+                        let read = solid.iter().filter(|i| ui::luma(b.shown_pixel(**i as u32 % W, **i as u32 / W)).abs_diff(ui::luma(b.shown_pixel(8, 44))) > 150).count();
+                        assert!(read * 10 > solid.len() * 9, "late {late:?}, own {own}, closes {closes}, {n}: {read} of {} are to be seen", solid.len());
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// The bolt reaches over and under the charge's body, where nothing else is printed: on the phone's own path (a transparent plane of two buffers over the page) all of it is there from the picture the cable goes in, in both
+/// buffers, on white and on black, also while all of the line goes and comes for the control center; and with the cable out nothing of it is left over or under the body.
+#[cfg(band_over_app)]
+#[test]
+fn the_bolt_is_whole_over_and_under_the_charge_and_goes_again() {
+    for ground in [0xffff_ffffu32, 0xff00_0000] {
+        let mut u = Under::new(ground);
+        let out = u.status;
+        let page = move |_: u32, _: u32| ground;
+        let middle = ui::LINE_ROWS.0 + 20;
+        let (over, under) = ((middle - 16) * W..(middle - 13) * W, (middle + 13) * W..(middle + 16) * W);
+        let strips = |u: &Under| over.clone().chain(under.clone()).filter(|i| (ui::CHARGE_AT..ui::CHARGE_AT + ui::CHARGE.0).contains(&(i % W))).map(|i| u.b.fb[u.b.fb_front & 1][i as usize]).collect::<Vec<_>>();
+        // (the plane lies still as long as nothing of the line is another: with a minute gone by it is printed into the other buffer)
+        let minute = |u: &mut Under| {
+            u.status ^= 1;
+            u.sync();
+            (0..2).for_each(|_| u.picture(&page, 0));
+        };
+        let solid = |s: &[u32]| s.iter().filter(|p| **p >> 24 == 255).count();
+        assert!(strips(&u).iter().all(|p| *p == 0), "nothing is there without the cable");
+        for round in 0..2 {
+            u.status = out | ui::ST_CHARGING;
+            u.sync();
+            (0..4).for_each(|_| u.picture(&page, 0));
+            let there = strips(&u);
+            assert!(solid(&there) >= 12, "{ground:#x}, {round}: {} px of it", solid(&there));
+            for n in 0..2 {
+                minute(&mut u);
+                assert_eq!(strips(&u), there, "{ground:#x}, {round}: the other buffer, {n}");
+            }
+            // (each of its six rows out there has some of it)
+            assert!(there.chunks(ui::CHARGE.0 as usize).all(|row| row.iter().any(|p| p >> 24 > 100)), "{ground:#x}: a row of it is cut off");
+            // the control center comes, and goes
+            for gone in (0..=15u16).chain((0..15).rev()) {
+                u.band = 8 | 2 | gone << 4 | 15 << 8 | 15 << 12;
+                u.picture(&page, 0);
+                u.picture(&page, 0);
+                let front = strips(&u);
+                let much = |s: &[u32]| s.iter().map(|p| p >> 24).sum::<u32>() as f32;
+                assert!((much(&front) / much(&there) - (15 - gone) as f32 / 15.0).abs() < 0.03, "{ground:#x}: {gone} of 15 gone, {} of {} there", much(&front), much(&there));
+            }
+            u.band = 3;
+            u.status = out;
+            u.sync();
+            (0..4).for_each(|_| u.picture(&page, 0));
+            for n in 0..3 {
+                assert!(strips(&u).iter().all(|p| *p == 0), "{ground:#x}, {round}, {n}: something of it is left");
+                minute(&mut u);
+            }
+        }
+    }
 }
 
 /// As Violet comes in past the black round the camera the two flow into each other: the page has no horn between them, no notch under the camera, and
@@ -3429,7 +3605,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(b.zc_dma_hw_h, trusted::BAND_H, "DMA0 only scans status band rows 0..72");
     assert_eq!(b.open_rows_calls, 0);
     assert_eq!(b.blit_open_calls, 0);
-    assert_eq!(b.ro_invalidations, vec![(0, 0, ui::Clear::ROWS)], "only the rows the band's letters keep clear by are invalidated");
+    assert_eq!(b.ro_invalidations, vec![(0, ui::LINE_ROWS.0, ui::LINE_ROWS.1)], "only the rows the print stands on are invalidated");
     // Pixel under empty band area (`x=5, y=40` / `x=394, y=40`) has `alpha == 0` in `DMA0`, showing `VIG0` underneath!
     assert_eq!(b.fb[b.fb_front & 1][(40 * W + 394) as usize], 0x0000_0000);
     assert_eq!(b.shown_pixel(394, 40), 0xff22_4488, "app pixel visible through transparent DMA0 band");
@@ -3448,7 +3624,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
 
     let back_during_dma = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_BACK, 0));
     assert_eq!(back_during_dma.data[1], 1, "DMA0 band flip must NOT block OpenRT back_ready");
-    b.fill_open_gpu(1, SCREEN, 0xffcc_eedd);
+    b.fill_open_gpu(1, SCREEN, 0xff33_4466);
     let mut show1 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
     show1.arg = (H << 16) | W;
     show1.data[0] = 1;
@@ -3456,27 +3632,39 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(d.call(&mut b, open, show1).op, protocol::OK);
     assert!(b.fb_pending.is_some() && b.zc_pending.is_some(), "VIG0 & DMA0 both armed for next VSync independently");
     assert!(b.vsync(&mut d));
-    assert_eq!(b.shown_pixel(394, 40), 0xffcc_eedd, "new app pixels visible behind alpha band immediately after VSync");
-    assert_eq!(b.shown_pixel(360, 800), 0xffcc_eedd);
+    assert_eq!(b.shown_pixel(394, 40), 0xff33_4466, "new app pixels visible behind alpha band immediately after VSync");
+    assert_eq!(b.shown_pixel(360, 800), 0xff33_4466);
     assert_eq!(b.blit_open_calls, 0);
+    assert!(b.fb_pending.is_none(), "the print is no other on it, so its plane lies still");
 
-    // The previous clock flip occupied DMA0. The intervening app changed
-    // contrast, so the queued repaint must run as soon as DMA0 becomes free.
+    // A page on which the print has the other ink goes on the glass with that: as DMA0 is in flight it waits for the refresh.
+    b.now += 20_000_000;
+    b.clock += 20;
+    sync_clk.data[24..28].copy_from_slice(&status0.to_le_bytes());
+    assert_eq!(d.call(&mut b, open, sync_clk).op, protocol::OK);
     assert!(b.fb_pending.is_some());
+    b.fill_open_gpu(0, SCREEN, 0xffcc_eedd);
+    show1.data[0] = 0;
+    assert_eq!(d.call(&mut b, open, show1).op, protocol::OK);
+    assert!(b.zc_pending.is_none(), "it waits");
     assert!(b.vsync(&mut d));
+    assert_eq!(b.shown_pixel(394, 40), 0xff33_4466);
+    assert!(b.zc_pending.is_some() && b.fb_pending.is_some() && b.together, "both in one go");
+    assert!(b.vsync(&mut d));
+    assert_eq!(b.shown_pixel(394, 40), 0xffcc_eedd);
     // 3. Conversely, when VIG0 is in flight, DMA0 can still update the clock.
-    b.fill_open_gpu(0, SCREEN, 0xff11_3355);
+    b.fill_open_gpu(1, SCREEN, 0xff11_3355);
     let mut show2 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
     show2.arg = (H << 16) | W;
-    show2.data[0] = 0;
+    show2.data[0] = 1;
     show2.data[1] = 1;
     assert_eq!(d.call(&mut b, open, show2).op, protocol::OK);
     assert!(b.zc_pending.is_some() && b.fb_pending.is_some(), "changed top also updates ink");
     assert!(b.vsync(&mut d));
     // A below-header update still leaves DMA0 available to the clock.
-    b.fill_open_gpu(1, SCREEN, 0xff11_3355);
+    b.fill_open_gpu(0, SCREEN, 0xff11_3355);
     show2.value = trusted::BAND_H << 16;
-    show2.data[0] = 1;
+    show2.data[0] = 0;
     assert_eq!(d.call(&mut b, open, show2).op, protocol::OK);
     assert!(b.zc_pending.is_some() && b.scanout_ready());
     b.now += 20_000_000;

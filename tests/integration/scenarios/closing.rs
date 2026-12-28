@@ -618,6 +618,46 @@ fn everything_can_be_caught_and_turned_round_and_another_opened_meanwhile() {
     }
 }
 
+/// A sign stands pressed, a little smaller than its place, as its window comes out of it, and the picture of it is kept for that. On the way home its place is all of it again. Touched once more before it is there, the window turns round and has
+/// the kept picture in it, as large as it was: read by its new width it was sheared, and past its end the runtime stopped. (28 December: the emulator stood still after Settings was opened, left and opened again within a third of a second.)
+#[test]
+fn an_app_opened_again_on_its_way_home_has_its_own_sign_in_its_window() {
+    for (name, t) in [TILES[0], TILES[1], TILES[3]] {
+        let within = |by: i32| Tile { x: t.x + by * t.w / t.h.min(t.w), y: t.y + by * t.h / t.h.min(t.w), w: t.w - 2 * (by * t.w / t.h.min(t.w)), h: t.h - 2 * (by * t.h / t.h.min(t.w)) };
+        let pressed = within(4);
+        // (its lower half is another blue: a sheared picture has it where it is not)
+        let mut home = home(t);
+        sign(&mut home, t, GROUND);
+        sign(&mut home, pressed, TONE);
+        let page = page();
+        for turn in 2..=20 {
+            let mut phone = Phone::new(home.clone(), &[(1, &page)], None, 60);
+            let mut m = phone.opens(1, pressed, Motion::opening(1, pressed, 0), None);
+            let what = format!("{name}, turned round after {turn}");
+            (0..turn).for_each(|_| assert!(!phone.next(&mut m, &what)));
+            m.retarget(true, false, phone.now);
+            // (moving.rs `motion_tick`: it goes to where Home has its sign now, and that is not pressed any more)
+            m.sign_at(Some(t));
+            sign(&mut phone.home, t, TONE);
+            let mut there = false;
+            for _ in 0..turn {
+                there |= phone.next(&mut m, &what);
+            }
+            if there {
+                continue;
+            }
+            m.retarget(false, false, phone.now);
+            while !phone.next(&mut m, &what) {
+                // in the middle of the window there is its sign's one tone, or its page's, or both: never Home's ground, which is what lies beside the sign
+                let l = m.look();
+                let (x, y) = (((l.x0 + l.x1) / 2.0).clamp(0.0, W as f32 - 1.0) as usize, ((l.y0 + l.y1) / 2.0).clamp(0.0, H as f32 - 1.0) as usize);
+                assert!(phone.glass()[y * W + x] & 255 > 0xf0, "{what}: {:08x} in the middle of the window", phone.glass()[y * W + x]);
+            }
+            assert!(phone.glass().iter().zip(&page).all(|(a, b)| levels(*a, *b) <= A_HAIR), "{what}: the page in the end");
+        }
+    }
+}
+
 #[test]
 fn what_home_draws_while_an_application_lands_is_on_the_glass_in_the_end() {
     let (_, t) = TILES[0];
@@ -824,6 +864,63 @@ fn what_an_application_is_drawing_is_never_seen_half_done() {
     }
     parts.forget(1);
     reads(&parts, &live, &live, "at rest", 400, 0, W);
+}
+
+/// One that draws all of its page anew while its window opens (every application does as it comes in front) lays the ground first and its keys last, straight into what the movement reads. What is seen is its page as it was last handed over: the same
+/// opening as one in which it draws nothing, but for the sharpness of an edge. (28 December, the owner: "sometimes when opening apps buttons and pills etc flash".)
+#[test]
+fn a_page_drawn_anew_as_its_window_opens_keeps_its_keys() {
+    // a page with a black key at its foot and lines of words
+    let (page, ground) = (|| {
+        let mut px = vec![PAPER; W * H];
+        for y in (300..1300).filter(|y| y % 90 < 24) {
+            px[y * W + 60..y * W + 500].fill(0xff00_0080);
+        }
+        for y in 1450..1560 {
+            px[y * W + 40..y * W + 680].fill(0xffff_00ff);
+        }
+        px
+    }, vec![PAPER; W * H]);
+    let (_, t) = TILES[1];
+    let home = home(t);
+    let whole = Rect::GLASS;
+    for (from, frames) in [(1usize, 2usize), (4, 3), (9, 2), (14, 3), (19, 4), (23, 2)] {
+        let [mut still, mut drawing] = [0, 1].map(|_| Phone::new(home.clone(), &[(1, &page())], None, 60));
+        let [mut a, mut b] = [&mut still, &mut drawing].map(|p| p.opens(1, t, Motion::opening(1, t, 0), None));
+        let what = format!("drawn anew in frames {from} to {}", from + frames);
+        let handed = |p: &mut Phone, frame: u32| {
+            let px = p.pages[0].1.clone();
+            p.both(|s| s.stage.handed(&Page { of: &Flat { px: &px, w: W }, owner: 1, frame }, whole));
+        };
+        handed(&mut drawing, 1);
+        let mut n = 0;
+        while !still.next(&mut a, &what) {
+            if n == from {
+                // it has laid its ground, and half of its words
+                drawing.pages[0].1.copy_from_slice(&ground);
+                drawing.pages[0].1[..800 * W].copy_from_slice(&page()[..800 * W]);
+                drawing.both(|s| s.stage.at_work = true);
+            } else if n == from + frames {
+                drawing.pages[0].1.copy_from_slice(&page());
+                handed(&mut drawing, 1);
+                drawing.both(|s| s.stage.at_work = false);
+            }
+            assert!(!drawing.next(&mut b, &what));
+            let other = still.glass().iter().zip(drawing.glass()).filter(|(a, b)| levels(**a, **b) > 150).count();
+            assert!(other < 400, "{what}: {other} pixels are another colour in frame {n}");
+            n += 1;
+        }
+        assert!(n > from + frames, "{what}: {n} frames");
+    }
+    // at work, but not on its page: that is as sharp as ever
+    let [mut still, mut busy] = [0, 1].map(|_| Phone::new(home.clone(), &[(1, &page())], None, 60));
+    let [mut a, mut b] = [&mut still, &mut busy].map(|p| p.opens(1, t, Motion::opening(1, t, 0), None));
+    busy.both(|s| s.stage.at_work = true);
+    while !still.next(&mut a, "still") {
+        assert!(!busy.next(&mut b, "busy"));
+        let other = still.glass().iter().zip(busy.glass()).filter(|(a, b)| levels(**a, **b) > A_HAIR).count();
+        assert_eq!(other, 0, "at work, but not on its page");
+    }
 }
 
 // ---- up into the top edge, for what came out of there

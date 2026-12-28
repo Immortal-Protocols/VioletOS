@@ -522,6 +522,8 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("set", Some(key)) if c.store && key.starts_with("fp.mine.") => return Ok(()),
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.
+        // (the control center's power sign, held, and its slider pulled to the end: the edge is never in front. Not on a locked phone, nor under a question of the system's)
+        ("power", Some("off" | "reboot")) if c.edge => SYSTEM | NOT_LOCKED | NOT_COVERED,
         ("power", Some("off" | "sheet")) => FRONT | NOT_LOCKED,
         ("location", _) => FRONT | NOT_LOCKED | NOT_COVERED,
         // The top edge: only it says how it stands and hears what happens; only the phone's own

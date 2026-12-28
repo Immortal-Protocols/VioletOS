@@ -35,6 +35,10 @@ const SPI_VA: usize = 0x0900_8000;
 
 const X_MAX: u32 = 720;
 const Y_MAX: u32 = 1600;
+/// From this row on there are keys while somebody writes (the keyboard's tray begins at 1060), and there two thumbs overlap: the second lands while the first still rolls off
+/// its key. A finger down there gives way to the next one that lands down there until it has gone this far (px; a key is 60 wide), however fast it moves.
+const KEYS_FROM: u32 = 1060;
+const ROLLS: u32 = 40;
 
 const TCS_RD_ADDR: u8 = 0xf1;
 #[cfg(not(test))]
@@ -258,7 +262,8 @@ impl TouchState {
                     // never dropped between IRQs.
                     let step_delta = cx.abs_diff(self.last_x).max(cy.abs_diff(self.last_y));
                     let total_drift = cx.abs_diff(self.active_origin.0).max(cy.abs_diff(self.active_origin.1));
-                    let resting = ev == 3 || (ev == 2 && step_delta <= 4 && total_drift < 16);
+                    let writes = self.active_origin.1 >= KEYS_FROM && other_down.is_some_and(|(_, _, y)| y >= KEYS_FROM) && total_drift < ROLLS;
+                    let resting = ev == 3 || (ev == 2 && step_delta <= 4 && total_drift < 16) || writes;
                     if resting {
                         if let Some((new_id, nx, ny)) = other_down {
                             let prev_xy = (self.last_x, self.last_y);
@@ -282,6 +287,16 @@ impl TouchState {
                         let (cx, cy) = Self::clamp_xy(x, y);
                         self.last_x = cx;
                         self.last_y = cy;
+                    }
+                    // One lifts in the very packet in which another lands: that one is not lost (a letter was, whenever two thumbs met like that).
+                    if let Some((new_id, nx, ny)) = other_down {
+                        let lifted = (self.last_x, self.last_y);
+                        self.suppressed |= active_mask & !Self::id_bit(aid) & !Self::id_bit(new_id);
+                        let (nx, ny) = Self::clamp_xy(nx, ny);
+                        (self.last_x, self.last_y, self.active_origin) = (nx, ny, (nx, ny));
+                        self.active_id = Some(new_id);
+                        self.last_down = true;
+                        return (nx, ny, true, Some(lifted));
                     }
                     self.suppressed |= active_mask & !Self::id_bit(aid);
                     self.active_id = None;
@@ -952,6 +967,40 @@ mod tests {
         let keep = d.apply_multi(&packet(&[(0, 360, 1180, 2), (1, 20, 900, 1)]));
         assert_eq!(keep.handoff_up, None);
         assert_eq!((keep.x, keep.y, keep.down, keep.primary_id), (360, 1180, true, 0));
+    }
+
+    /// Two thumbs write: the next one lands while the first still rolls off its key, by whatever steps, or in the packet in which it lifts. Every one of them comes, in its order, and none is left down.
+    #[test]
+    fn two_thumbs_that_overlap_lose_no_letter() {
+        for (step, rolled) in [(0u16, 0u16), (3, 6), (9, 18), (18, 36)] {
+            let mut s = TouchState::new();
+            let _ = s.apply_multi(&packet(&[(0, 200, 1240, 1)]));
+            let _ = s.apply_multi(&packet(&[(0, 200 + rolled - step, 1240, 2)]));
+            let h = s.apply_multi(&packet(&[(0, 200 + rolled, 1240, 2), (1, 560, 1240, 1)]));
+            assert_eq!((h.handoff_up.is_some(), h.x, h.down, h.primary_id), (true, 560, true, 1), "{rolled} px rolled");
+            // the first one lifts, the second stays the one that writes, and lifts
+            let on = s.apply_multi(&packet(&[(0, 202 + rolled, 1240, 4), (1, 561, 1241, 3)]));
+            assert_eq!((on.handoff_up, on.x, on.down), (None, 561, true));
+            // the first thumb is there again before the second has gone
+            let third = s.apply_multi(&packet(&[(1, 562, 1241, 3), (0, 260, 1340, 1)]));
+            assert_eq!((third.handoff_up.is_some(), third.x, third.down, third.primary_id), (true, 260, true, 0));
+            assert!(!s.apply_multi(&packet(&[(1, 562, 1241, 4), (0, 260, 1340, 4)])).down);
+            assert!(!s.apply_multi(&packet(&[])).down);
+        }
+        // one lifts as the other lands, anywhere on the glass
+        let mut s = TouchState::new();
+        let _ = s.apply_multi(&packet(&[(0, 200, 500, 1)]));
+        let h = s.apply_multi(&packet(&[(0, 201, 502, 4), (1, 560, 700, 1)]));
+        assert_eq!((h.handoff_up, h.x, h.y, h.down, h.primary_id), (Some((201, 502)), 560, 700, true, 1));
+        assert!(!s.apply_multi(&packet(&[(1, 560, 700, 4)])).down);
+        // a finger that has gone further than a key is wide scrolls, down there too: a palm does not take it over; nor one that lands over the keys
+        for (from, to, palm) in [(1500u16, 1440u16, 1300u16), (1240, 1236, 900)] {
+            let mut s = TouchState::new();
+            let _ = s.apply_multi(&packet(&[(0, 360, from, 1)]));
+            let _ = s.apply_multi(&packet(&[(0, 360, to + 6, 2)]));
+            let keep = s.apply_multi(&packet(&[(0, 360, to, 2), (1, 20, palm, 1)]));
+            assert_eq!((keep.handoff_up, keep.y, keep.primary_id), (None, u32::from(to), 0), "from {from}");
+        }
     }
 
     #[test]

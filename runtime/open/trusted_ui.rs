@@ -112,6 +112,8 @@ struct State {
     /// Cached `time.city` (a place in tz.rs `TOWNS`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
     pub(super) time_city: Option<usize>,
     pub(super) time_24h: Option<bool>,
+    /// What the owner has in the battery (`fp.battery`), as Display's status word says it.
+    battery_form: Option<u32>,
     /// The night light's settings have to be read (again).
     night_stale: bool,
     pub(super) fp_unlock: Option<bool>,
@@ -174,6 +176,7 @@ fn st() -> &'static mut State {
             last_home_ground: None,
             time_city: None,
             time_24h: None,
+            battery_form: None,
             night_stale: true,
             fp_unlock: None,
             battery_checked: None,
@@ -506,6 +509,15 @@ pub fn time_24h_set(hour_24: bool) {
     st().time_24h = Some(hour_24);
 }
 
+/// `fp.battery` was set: no figure in it (`plain`), or the figure while it charges too (`both`); anything else is the phone's own.
+pub fn battery_set(form: &str) {
+    st().battery_form = Some(match form.trim() {
+        "plain" => BAND_PLAIN,
+        "both" => BAND_BOTH,
+        _ => 0,
+    });
+}
+
 /// Mirror Home's voice commands in the header immediately.
 pub fn on_voice_cmd(cmd: &str, now: u64) {
     let (token, verb) = cmd.split_once(':').unwrap_or((cmd, cmd));
@@ -527,7 +539,7 @@ fn demo_wave(ms: u64, period: u64) -> f32 {
 /// BAND_NO_SIM (wifi.rs `cell_band_words`) and BAND_CHARGING (protocol.rs).
 fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32, words: u32) -> u32 {
     let charge = if battery { percent.min(100) << 18 } else { 0 };
-    let words = words & (BAND_LTE | BAND_NO_SIM | if battery { BAND_CHARGING } else { 0 });
+    let words = words & (BAND_LTE | BAND_NO_SIM | BAND_PLAIN | BAND_BOTH | if battery { BAND_CHARGING } else { 0 });
     (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge | ((cell & 7) << 25) | words
 }
 
@@ -916,13 +928,16 @@ impl Runtime {
         if st().time_24h.is_none() {
             st().time_24h = Some(self.setting("time.24h").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")));
         }
+        if st().battery_form.is_none() {
+            battery_set(&self.setting("fp.battery").unwrap_or_default());
+        }
         if st().fp_unlock.is_none() && opened() {
             let on = self.setting("fp.unlock").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"));
             fp_unlock_set(on);
         }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
-        let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 };
+        let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 } | st().battery_form.unwrap_or(0);
         let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent, words);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         let (drop_top, non_classic, active_ground) = self.sync_band_look();
@@ -1182,7 +1197,6 @@ impl Runtime {
                 self.set_foreground(Some(n));
                 self.from_the_side(n);
             }
-            crate::log!("the agent's screen was pulled in");
         }
     }
 

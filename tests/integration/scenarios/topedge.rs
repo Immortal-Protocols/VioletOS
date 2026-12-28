@@ -13,6 +13,10 @@ fn place(text: &str) -> Option<Place> {
     if words.len() == 11 {
         words.extend([1600, 0, 0, 0, 0]);
     }
+    // (sixteen of them: the page is no lighter)
+    if words.len() == 16 {
+        words.push(0);
+    }
     let bytes: Vec<u8> = words.into_iter().flat_map(i32::to_le_bytes).collect();
     Place::read(&bytes)
 }
@@ -26,6 +30,12 @@ fn only_the_edge_says_how_it_stands_and_only_the_phones_own_apps_speak_there() {
         assert_eq!(may("top", Some(verb), &edge), Ok(()), "{verb}");
         assert!(may("top", Some(verb), &home).is_err() && may("top", Some(verb), &app).is_err(), "{verb}");
     }
+    // (its power sign: held, and its slider pulled to the end)
+    for verb in ["off", "reboot"] {
+        assert_eq!(may("power", Some(verb), &edge), Ok(()));
+        assert!([Caller { locked: true, ..edge }, Caller { covered: true, ..edge }].iter().all(|c| may("power", Some(verb), c).is_err()));
+    }
+    assert!(may("power", Some("off"), &Caller { system: true, ..Caller::default() }).is_err(), "nobody else who is not in front");
     // (the search in what is pulled down there is Home's own, over whatever is in front; not past a lock, nor over a question)
     assert_eq!(may("home", Some("search"), &edge), Ok(()));
     assert!(may("home", None, &edge).is_err() && may("home", Some("search"), &Caller { system: true, ..app }).is_ok());
@@ -113,6 +123,59 @@ fn a_frame_has_only_what_changed_composed_again() {
 
 /// Violet sits at the foot of Home while nothing is said at the top: a finger on her is hers and every other one Home's, Display goes on drawing the black round the camera, and a list that
 /// scrolls between the two has nothing of the edge composed over it.
+/// An application draws straight into the surface that is read as the page is laid again for a frame of the edge's own, and it is whole only as it hands a picture over (28 December: Home, scrolled with the volume's line on the glass, was
+/// seen half drawn in every other picture, its names sharp behind the time; the OS Store all white as it began to scroll). Whatever the pace of either, however they lie to each other and however long the first picture takes: nothing of the
+/// page is read while it is drawn, no frame of the edge is lost or waits longer than that drawing, and while the page rests each is seen at once.
+#[test]
+fn a_page_is_never_read_in_the_middle_of_its_drawing() {
+    const MS: u64 = 1_000_000;
+    const R: [u32; 4] = [600, 300, 720, 900];
+    // (how long the page draws, the first picture and each after it, and the time between two of them; when the edge's frames lie in it)
+    for (first, draws, pace) in [(9, 9, 17), (45, 14, 17), (70, 12, 33), (30, 30, 33), (25, 20, 26)] {
+        let mut with = 0;
+        for phase in 0..17 {
+            let (mut w, mut owed, mut worst, mut alone) = (Waits::default(), None, 0, 0);
+            // (a finger is on it from 200 ms on, it begins to scroll for that at 212, until 900)
+            for ms in 1..1300u64 {
+                let now = ms * MS;
+                let (begun, one) = (ms.max(212) - 212, pace.max(first + 3));
+                let (at, long) = if begun < one { (begun, first) } else { ((begun - one) % pace, draws) };
+                let (scrolls, half) = ((212..900).contains(&ms), (212..900).contains(&ms) && at < long);
+                if (200..700).contains(&ms) && ms % 8 == 0 {
+                    w.felt(now);
+                }
+                if scrolls && at == long && w.drew(now).is_some() {
+                    (owed, with) = (None, with + 1);
+                }
+                let laid = if ms % 17 == phase { owed = owed.or(Some(ms)); w.wants(R, !half, now) } else { w.due(!half, now) };
+                if let Some(r) = laid {
+                    assert!(!half, "{first}, {draws} of {pace}, phase {phase}: the page is read at {ms} ms, half drawn");
+                    assert_eq!(r, R);
+                    (owed, alone) = (None, alone + 1);
+                }
+                worst = worst.max(owed.map_or(0, |o| ms - o));
+                assert!(half || owed.is_none(), "{first}, {draws} of {pace}, phase {phase}: it waits at {ms} ms, and nobody draws");
+                assert!(w.deadline().is_none_or(|d| owed.is_some() && d > now), "it is known when it is due");
+            }
+            assert!(worst <= first.max(draws) && alone > 25, "{first}, {draws} of {pace}, phase {phase}: the edge waited {worst} ms; {alone} alone");
+        }
+        assert!(with > 17, "{first}, {draws} of {pace}: {with} went with a picture of the page");
+    }
+    // an application that reckons on and on and draws nothing (a game of chess): one frame waits, and then none
+    let (mut w, mut waited) = (Waits::default(), 0);
+    for ms in 1..900u64 {
+        waited += u32::from(ms % 17 == 0 && w.wants(R, false, ms * MS).is_none());
+        w.due(false, ms * MS);
+    }
+    assert!(waited <= 6, "{waited} frames waited");
+    // (until a finger moves on it: then it may be drawing after all)
+    w.felt(900 * MS);
+    assert!(w.wants(R, false, 901 * MS).is_none() && w.wants(R, true, 902 * MS).is_some());
+    // what waits is joined
+    let mut w = Waits::default();
+    assert_eq!((w.wants([600, 300, 720, 500], false, 2 * MS), w.wants([0, 0, 720, 90], false, 3 * MS), w.drew(17 * MS)), (None, None, Some([0, 0, 720, 500])));
+}
+
 #[test]
 fn something_stands_at_the_foot_too() {
     let rest = Place::default();
@@ -171,6 +234,28 @@ fn it_lies_on_the_app_as_ink_does() {
     let mut row = [0xffff_ffffu32, 0xff00_0000, 0xff80_4020];
     step_back(&mut row, 128);
     assert_eq!(row, [0xff7f_7f7f, 0xff00_0000, 0xff40_2010]);
+}
+
+/// Black over black is seen, by one rule for every page: each pixel goes the same small share of its way to white. So black is a dark grey, white is white, nothing passes anything else, and where nothing is out there the page is as it is,
+/// to the pixel. Out of focus everywhere alike it is the same in one go; and with another share all of the glass is composed again.
+#[test]
+fn a_page_gets_lighter_under_what_is_black_by_one_rule() {
+    let all: Vec<u32> = (0..256).map(|v| 0xff00_0000 | v * 0x01_0101).collect();
+    let mut none = all.clone();
+    lighten(&mut none, 0);
+    assert_eq!(none, all);
+    let mut row = all.clone();
+    lighten(&mut row, 26);
+    let light: Vec<u32> = row.iter().map(|p| p & 255).collect();
+    assert!((24..=27).contains(&light[0]) && light[255] >= 254, "{} and {}", light[0], light[255]);
+    assert!(light.windows(2).all(|w| w[1] >= w[0]) && light.iter().enumerate().all(|(v, l)| *l + 1 >= v as u32));
+    let (still, now) = (place("400 256 1 0 0 720 400 0 0 0 0 1600 0 0 0 0 0").unwrap(), place("400 256 1 0 0 720 400 0 0 0 0 1600 0 0 0 0 12").unwrap());
+    assert_eq!((now.lighter, now.touched(&still, [300, 0, 400, 80]), now.touched(&now, [300, 0, 400, 80])), (12, [0, 0, W as u32, H as u32], [300, 0, 400, 80]));
+    // (76 of milk that is in it anyway and 26 more: what is left of the way after the one is gone by the other)
+    let fog = Fog { at: Fog::ALL, deep: 700, milk: 76 };
+    let both = fog.lighter(26).unwrap();
+    assert!((both.milk as i32 - (256.0 - 256.0 * (1.0 - 76.0 / 256.0) * (1.0 - 26.0 / 256.0f32)) as i32).abs() <= 1 && fog.lighter(0) == Some(fog));
+    assert_eq!(Fog { at: 700, ..fog }.lighter(26), None, "where it is only in a part of the page all of it is made lighter by itself");
 }
 
 #[test]

@@ -24,14 +24,14 @@ mod status_band;
 // keeps the plain prompts (CI: "catalog exceeds boot window").
 #[cfg(band_over_app)]
 mod prompt_type;
-pub use status_band::{paint_header, header_colors, set_warm, stands, Clear, HeaderColors, VoiceStyle, CORNER_ROWS};
+pub use status_band::{paint_header, header_colors, set_warm, stands, HeaderColors, Passes, Turning, VoiceStyle, CORNER_ROWS};
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
 pub use status_band::{paint_droplet, side_mask, DOTS_ACCENT};
 pub use status_band::{luma, band_ink, share_lamp, LINE_ROWS, LOWER, dots_box, droplet_row, paint_edge, paint_over, reach_columns, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 pub use status_band::{IslandView, PHASE_SPEAKING, PHASE_THINKING};
 #[allow(unused_imports)]
-pub use status_band::{CHARGE_AT, CHARGE, CHARGING_AT, LOW, ST_CHARGING, ST_LTE, ST_NO_SIM, STUDIO_INK};
+pub use status_band::{CHARGE_AT, CHARGE, ST_CHARGING, ST_LTE, ST_BOTH, ST_NO_SIM, ST_PLAIN, STUDIO_INK};
 pub const BAND_BG: u32 = status_band::colors::CHASSIS;
 pub const HOME_BAND_BG: u32 = BAND_BG;
 pub const HOME_MIC_GREEN: u32 = 0xff1f7a4c;

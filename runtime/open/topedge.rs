@@ -7,8 +7,8 @@
 //! know of it, and cannot draw over it. The camera's disc and the lamps of the microphone and the
 //! camera stay Display's, above both.
 //!
-//! - **Place.** With each frame (sixteen words after `PresentRect`'s own, `Place::read`) it says how many
-//!   rows from the top hold anything, how bright the rest of the screen stays (256 all of it), whether the
+//! - **Place.** With each frame (seventeen words after `PresentRect`'s own, `Place::read`) it says how many
+//!   rows from the top hold anything, how bright the rest of the screen stays (256 all of it) and how much lighter it is (`toplayer::lighten`), whether the
 //!   time and the charge step aside (`BAND_*`), where a finger is its own, whether every finger is,
 //!   where the page is out of focus while Violet looks at it (fog.rs), and from which row on something of it
 //!   stands at the foot of the glass (Violet at the thumb), with where a finger is that's. What lies between
@@ -20,7 +20,7 @@
 //!   the screen can be seen, and what the phone's own applications let it say (`top say KEY WORDS`).
 //!   What a person answered there goes back to who said it (`top tell`, `top answers`). Whoever says that something is only tried hears
 //!   "lock" there as well, when the phone is put away (`Said::put_away`).
-use super::super::toplayer::{News, Place, Said, Step, Trail, Volume};
+use super::super::toplayer::{News, Place, Said, Step, Trail, Volume, Waits};
 use super::*;
 
 pub const APP: &str = "/apps/topedge";
@@ -56,6 +56,8 @@ pub struct Top {
     shown: bool,
     /// Home has said that there is room at its foot for what may sit there (`top foot`).
     foot: bool,
+    /// What of the page is to be laid again for its last frame, while that moves.
+    pub waits: Waits,
 }
 
 impl Top {
@@ -96,6 +98,10 @@ impl Runtime {
 
     /// Once a pass: it runs, behind Home, and hears of what the runtime itself knows.
     pub fn top_tick(&mut self, now: u64) {
+        let rests = self.page_rests();
+        if let Some(t) = self.shell.top.waits.due(rests, now) {
+            self.recompose(t);
+        }
         if let Some((i, pid)) = self.shell.top.app {
             if !self.apps[i].as_ref().is_some_and(|a| a.pid == pid) {
                 // gone: what it showed goes with it, and it comes again, later each time
@@ -131,7 +137,6 @@ impl Runtime {
                     t.said.again().for_each(|l| t.news.add(l));
                     // (what was said before it ran: which application is in front, and whether Home has room at its foot)
                     t.news.add(String::from(if t.foot { "foot 1" } else { "foot 0" }));
-                    crate::log!("the top edge runs (pid {})", pid);
                     self.top_front();
                 }
                 Err(e) => crate::log!("could not start the top edge: {}", e),
@@ -182,10 +187,8 @@ impl Runtime {
     /// When `top_tick` is next due.
     pub fn top_deadline(&self) -> Option<u64> {
         let t = &self.shell.top;
-        if t.app.is_none() {
-            return (t.again_ns != 0 && t.again_ns != u64::MAX).then_some(t.again_ns);
-        }
-        (t.seen && self.audio).then_some(t.volume_ns)
+        let own = if t.app.is_none() { (t.again_ns != 0 && t.again_ns != u64::MAX).then_some(t.again_ns) } else { (t.seen && self.audio).then_some(t.volume_ns) };
+        [own, t.waits.deadline()].into_iter().flatten().min()
     }
 
     /// Another app came to the front, or Home: it may want to put away what it shows.
@@ -225,7 +228,7 @@ impl Runtime {
         } else if place.fog.is_none() && was.fog.is_some() {
             super::super::scanout::haze(None);
         }
-        super::super::scanout::set_top(place.seen().then(|| super::super::scanout::TopFrame { pages, base, rows: place.rows, foot: place.foot, keep: place.keep, band: if place.rests() { super::super::toplayer::BAND_REST } else { place.band.max(super::super::toplayer::BAND_EARS) }, fog: place.fog }), true);
+        super::super::scanout::set_top(place.seen().then(|| super::super::scanout::TopFrame { pages, base, rows: place.rows, foot: place.foot, keep: place.keep, lighter: place.lighter, band: if place.rests() { super::super::toplayer::BAND_REST } else { place.band.max(super::super::toplayer::BAND_EARS) }, fog: place.fog }), true);
         let first = !core::mem::replace(&mut self.shell.top.shown, true);
         let own = [r.x.min(WIDTH as u32), r.y.min(HEIGHT as u32), r.x.saturating_add(r.width).min(WIDTH as u32), r.y.saturating_add(r.height).min(HEIGHT as u32)];
         let mut t = place.touched(&was, own);
@@ -236,8 +239,17 @@ impl Runtime {
         // (first, or what is no longer under its black would be seen once more)
         self.under_frame(place.all, covers);
         if t[0] < t[2] && t[1] < t[3] {
-            self.recompose(t);
+            // (a window that moves, and light that turns into dark, are pictures of the runtime's own: they have this frame with their next one)
+            let rests = self.shell.motion.is_some() || self.shell.turning.turn.is_some() || self.page_rests();
+            if let Some(t) = self.shell.top.waits.wants(t, rests, sys::now_ns()) {
+                self.recompose(t);
+            }
         }
+    }
+
+    /// Nobody draws in the page on the glass just now: each thread of its application waits for the runtime, and not in the middle of something (a page of memory, a file). (toplayer.rs `Waits`)
+    fn page_rests(&self) -> bool {
+        self.on_glass().is_none_or(|i| !self.at_work(i))
     }
 
     /// The app in front as it is, laid again over `r` and with it what stands above it.
@@ -303,7 +315,6 @@ impl Runtime {
         if way.is_empty() {
             return "error no finger\n";
         }
-        crate::log!("the top edge has Home's finger from row {}: {} steps, {}", from, way.len(), if self.shell.held { "down" } else { "lifted" });
         if self.shell.held {
             let (x, y) = self.shell.last_xy;
             let t = &mut self.shell.top;

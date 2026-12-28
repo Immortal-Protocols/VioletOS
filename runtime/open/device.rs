@@ -1533,6 +1533,9 @@ impl Runtime {
     }
 
     pub fn event(&mut self, i: usize, e: InputEvent) {
+        if self.foreground == Some(i) && matches!(e.kind, EVENT_TOUCH_DOWN | EVENT_TOUCH_MOVE | EVENT_TOUCH_UP) {
+            self.shell.top.waits.felt(sys::now_ns());
+        }
         if self.foreground == Some(i) && matches!(e.kind, EVENT_TOUCH_DOWN | EVENT_TOUCH_UP) {
             let now = sys::now_ns();
             self.frames.input_delivered(now);
@@ -1804,6 +1807,8 @@ impl Runtime {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        // (and what the phone's top edge wants laid again: the page is whole now, toplayer.rs `Waits`)
+        let [x0, y0, x1, y1] = self.shell.top.waits.drew(sys::now_ns()).map_or([x0, y0, x1, y1], |t| [x0.min(t[0]), y0.min(t[1]), x1.max(t[2]), y1.max(t[3])]);
         let union = |p: [u32; 4]| [p[0].min(x0), p[1].min(y0), p[2].max(x1), p[3].max(y1)];
         s.pending = Some(match s.pending {
             Some((p, since, took)) => (union(p), since, took),
@@ -3858,6 +3863,9 @@ impl Runtime {
         }
         if key == "fp.unlock" {
             super::trusted_ui::fp_unlock_set(matches!(value.trim(), "1" | "on" | "true"));
+        }
+        if key == "fp.battery" {
+            super::trusted_ui::battery_set(value);
         }
         if key == "time.24h" {
             super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));

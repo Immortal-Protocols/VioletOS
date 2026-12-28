@@ -386,17 +386,17 @@ fn other_buf() -> &'static mut [u32; W as usize] {
     unsafe { &mut *OTHER.with(|r| *r) }
 }
 
-/// What of the app's letters keeps clear of the time and of the charge (`ui::Clear`), in static memory as well.
+/// Where the liquid passes behind the band's print (`ui::Passes`), in static memory as well.
 #[cfg(not(test))]
-fn clear_buf() -> &'static mut ui::Clear {
-    static mut CLEAR: ui::Clear = ui::Clear::NONE;
-    unsafe { &mut *core::ptr::addr_of_mut!(CLEAR) }
+fn passes_buf() -> &'static mut ui::Passes {
+    static mut PASSES: ui::Passes = ui::Passes::NONE;
+    unsafe { &mut *core::ptr::addr_of_mut!(PASSES) }
 }
 
 #[cfg(test)]
-fn clear_buf() -> &'static mut ui::Clear {
-    std::thread_local!(static CLEAR: *mut ui::Clear = Box::into_raw(Box::new(ui::Clear::NONE)));
-    unsafe { &mut *CLEAR.with(|c| *c) }
+fn passes_buf() -> &'static mut ui::Passes {
+    std::thread_local!(static PASSES: *mut ui::Passes = Box::into_raw(Box::new(ui::Passes::NONE)));
+    unsafe { &mut *PASSES.with(|c| *c) }
 }
 
 /// The droplet as each of the two scanout buffers has it (a board with one: the first), so that a print writes only what is not as it is to be
@@ -784,8 +784,11 @@ pub struct Display {
     drop_dirty: bool,
     drop_force: bool,
     band_dirty: bool,
-    /// The band's print (`band_ink`) as last worked out.
+    /// The band's print (`header_colors`) as last worked out, and how far it is on its way there.
     palette: ui::HeaderColors,
+    turning: ui::Turning,
+    /// How light it is behind it.
+    behind: u32,
     /// The panel's frames: the one the overlays moved in last (stepped), the one they were
     /// printed in last, and a print waiting for the beam to leave its rows (when to come back).
     pace: Pace,
@@ -909,6 +912,8 @@ pub struct Display {
     /// stands round the camera.
     aside: u8,
     edge_here: bool,
+    /// What the edge said last (how the band stands to it, that it is there, how much is gone), until the picture it said it with is seen.
+    said: Option<(u8, bool, [u8; 3])>,
     /// How much of the band is gone, of 15: all of it, the signal, Wi-Fi (`print_header`).
     gone: [u8; 3],
     /// A press on the band handed to the app (BAND_HANDOFF): its touches are the app's until
@@ -979,6 +984,8 @@ impl Display {
             drop_force: false,
             band_dirty: true,
             palette: ui::HeaderColors::INITIAL,
+            turning: ui::Turning::new(),
+            behind: 0,
             pace: Pace::new(),
             frame_now: 0,
             stepped_frame: 0,
@@ -1047,6 +1054,7 @@ impl Display {
             aside: 0,
             gone: [0; 3],
             edge_here: false,
+            said: None,
             band_handed: false,
             band_down: None,
             last_voice_tap_ns: 0,
@@ -1626,7 +1634,8 @@ impl Display {
 
     // A Home/Agent swap changes what the opaque part of the liquid hides.
     // Keep that surface staged until draw can also write the matching mask.
-    // Ordinary app frames still flip independently of the status band.
+    // So does a page on which the band's print is another one (`show`). All
+    // other app frames flip independently of the status band.
     fn commit(&mut self, hw: &mut impl Board) {
         if self.comp.pair_overlay {
             if let Some((_, since)) = &mut self.comp.pending {
@@ -1992,7 +2001,7 @@ impl Display {
         // data[2]: a shape of the phone's top edge lies in the band's rows (runtime/open/topedge.rs):
         // 1 a small one between the time and the charge, 4 a wider one (Wi-Fi has no room beside it), 2 a large one over all. They step aside;
         // the lamps of the microphone, the camera and the shared screen never do. 3: that edge is there and
-        // at rest, and the drop of black round the camera is drawn here (no layer is composed for it).
+        // at rest (no layer is composed for it). The drop of black round the camera is drawn here in each of them (`lay`).
         // Bit 8 and data[4]: how much of it is gone by now, so that nothing of it goes or comes at once (toplayer.rs `BAND_FADES`).
         let kind = m.data[2] & 7;
         let (aside, edge_here) = (if kind == 3 { 0 } else { kind }, m.data[2] != 0);
@@ -2003,12 +2012,9 @@ impl Display {
             4 => [0, 15, 15],
             _ => [15; 3],
         };
-        if (aside, edge_here, gone) != (self.aside, self.edge_here, self.gone) {
-            (self.aside, self.edge_here, self.gone) = (aside, edge_here, gone);
-            self.band_dirty = true;
-            self.drawn_band = None;
-        }
+        self.said = Some((aside, edge_here, gone));
         if !self.focused {
+            self.hears_the_edge();
             if ours && self.comp.layer.is_none() {
                 self.comp.paired(hw, buf);
                 self.comp.front = Some(buf);
@@ -2023,8 +2029,15 @@ impl Display {
             self.she_leaves(hw.now_ns());
             self.comp.hold();
         }
+        // (what the edge says belongs to this picture. While the glass keeps the one before it, for the liquid that is on its way over it, the signs are as that one has them: `keep_glass`)
+        let steps = !self.comp.held() && self.hears_the_edge();
         let saved = self.comp.budget;
         let shown = self.comp.present_open_with(hw, OPEN, r, buf, B::scan_line);
+        // On a board with two planes the page is in the one and the band's print in the other, and each goes on the glass at a refresh of its own. Where this page changes something of the print, how far that steps aside or which ink it
+        // has, the two go together: never the one with the other's one before.
+        if shown.is_ok() && self.over_app && self.comp.layer.is_some() && hw.open_layer_alpha() && !self.comp.held() {
+            self.comp.pair_overlay |= steps || r.y0 < ui::LINE_ROWS.1 && self.gone[0] < NEARS && self.ink_on(hw, buf).0.left != self.palette.left;
+        }
         // the agent's page handed over: its own ground, the colour its screen pours out in (data[3]: whose page it is. The
         // title is told with the next SYNC: Home's first frame after the agent went for the agent's, and the liquid came out
         // white the next time)
@@ -2066,6 +2079,15 @@ impl Display {
             Err(Refusal::NotFront) => Message::error(DENIED),
             Err(Refusal::Invalid) => Message::error(INVALID),
         }
+    }
+
+    /// What the phone's top edge said with the picture that is seen from now on. Whether that is another thing.
+    fn hears_the_edge(&mut self) -> bool {
+        let Some(says) = self.said.take().filter(|says| *says != (self.aside, self.edge_here, self.gone)) else { return false };
+        (self.aside, self.edge_here, self.gone) = says;
+        self.band_dirty = true;
+        self.drawn_band = None;
+        true
     }
 
     fn put_report(out: &mut Message, idx: usize, b: [u8; 6]) {
@@ -3130,6 +3152,7 @@ impl Display {
             self.comp.hold();
         } else if self.comp.held() {
             self.comp.let_go(hw);
+            self.comp.pair_overlay |= self.hears_the_edge() && self.comp.pending.is_some() && hw.open_layer_alpha();
             self.hers = phase == ui::droplet::LAUNCH;
         }
         // (and it is on the glass)
@@ -3305,6 +3328,14 @@ impl Display {
         if self.drawn_band != Some(band) {
             self.band_dirty = true;
         }
+        // (on a transparent plane the print does not lie on the page but before it: a page that is another one under it changes nothing of it, unless it has the other ink on that. So as a page scrolls that plane lies still)
+        if alpha_layer && self.comp.top_wanted && !self.band_dirty && !self.droplet.visible() && !printed().iter().any(|d| d.visible()) {
+            let rests = self.gone[0] >= NEARS || {
+                let (ink, mean) = self.ink_on(hw, buf);
+                self.turning.lies(mean) && ink.left == self.palette.left && ink.accent == self.palette.accent
+            };
+            self.comp.top_wanted = !rests;
+        }
         let left = self.comp.overlay_left;
         let top = self.comp.top_wanted;
         let ring_left = self.comp.ring_left;
@@ -3416,9 +3447,13 @@ impl Display {
         // (and each time the liquid is where it stands, or was: it has the ink that reads on that)
         let near = |d: &ui::Droplet| d.visible() && d.bounds().1 < ui::LINE_ROWS.1;
         if (jb || jd && (near(&self.droplet) || near(old))) && self.gone[0] < NEARS {
-            job.palette = self.header_colors(hw, job);
-            self.palette = job.palette;
+            (self.palette, self.behind) = self.header_colors(hw, job);
         }
+        if jb {
+            // (one picture further, if it is on its way: all of the band is printed with each of them)
+            self.turning.goes(&self.palette, self.behind, now, entering_alpha);
+        }
+        job.palette = self.turning.now(self.palette);
         let t0 = hw.ticks();
         let mut pixels = 0u64;
         let (mut band_done, mut drop_done) = (false, false);
@@ -3511,7 +3546,7 @@ impl Display {
             }
             self.band_in[at] = self.bands;
             self.printed_rows[at] = rows_rendered;
-            self.band_dirty = false;
+            self.band_dirty = !self.turning.there(&self.palette);
             self.drawn_band = Some(band);
             self.comp.top_wanted = false;
             if alpha_layer {
@@ -3632,33 +3667,26 @@ impl Display {
 
     /// Use the submitted surface, including a pending hardware flip, never a
     /// previously painted header. Account for the Agent reveal in the same pass.
-    fn header_colors<B: Board>(&self, hw: &mut B, j: &Job) -> ui::HeaderColors {
-        let printed = self.printed_header(j.voice.active);
-        let clear = clear_buf();
-        let resolve = |s: &[u32], clear: &ui::Clear| ui::header_colors(|x, y| {
-            clear.behind(s.get((y * W + x) as usize).copied().unwrap_or(0), x, y)
-        }, printed, self.palette);
-        if j.cached {
-            if let Some(s) = hw.open_surface_rows(j.buf, 0, ui::Clear::ROWS) {
-                if cfg!(band_over_app) {
-                    clear.read(s, printed);
-                }
-                let palette = resolve(s, clear);
-                if cfg!(band_over_app) {
-                    clear.inks(s, printed, palette);
-                    // (the page says which ink it is, the liquid only where it is the other one: so none of it turns over as that goes past)
-                    let d = &self.droplet;
-                    if j.now && d.alpha() >= 0.5 {
-                        let cols = if j.top { Some(&cols()[0][..]) } else { None };
-                        clear.over_all(printed, palette, ui::luma(d.colour()), |y| ui::droplet_row(d, &j.on, y, cols).unwrap_or((0, 0)));
-                    }
-                }
-                return palette;
-            }
+    fn header_colors<B: Board>(&self, hw: &mut B, j: &Job) -> (ui::HeaderColors, u32) {
+        let (palette, mean) = self.ink_on(hw, j.buf);
+        let passes = passes_buf();
+        passes.none();
+        // (the page says which ink it is, the liquid only where it is the other one: so none of it turns over as that goes past)
+        let d = &self.droplet;
+        if cfg!(band_over_app) && j.cached && j.now && d.alpha() >= 0.5 {
+            let cols = if j.top { Some(&cols()[0][..]) } else { None };
+            passes.over(self.printed_header(j.voice.active), palette.left, ui::luma(d.colour()), |y| ui::droplet_row(d, &j.on, y, cols).unwrap_or((0, 0)));
         }
-        // (the legacy copy path: there is no surface to read, scanout holds the last header's print too, and the liquid: near that it stays as it is)
-        clear.none();
-        resolve(hw.scanout(), clear)
+        (palette, mean)
+    }
+    /// The ink the print has on the page in surface `buf`, and how light that is behind it. (Without a surface to read scanout is looked at, which holds the last print too: near that it stays as it is.)
+    fn ink_on<B: Board>(&self, hw: &mut B, buf: usize) -> (ui::HeaderColors, u32) {
+        let printed = self.printed_header(self.band_voice().active);
+        let of = |s: &[u32]| ui::header_colors(|x, y| s.get((y * W + x) as usize).copied().unwrap_or(0), printed, self.palette);
+        if let Some(s) = hw.open_surface_rows(buf, ui::LINE_ROWS.0, ui::LINE_ROWS.1) {
+            return of(s);
+        }
+        of(hw.scanout())
     }
 
     /// From where to where the band prints now (a voice's drawings are at both corners, of no fixed width).
@@ -3815,11 +3843,10 @@ impl Display {
             return;
         }
         let band_row = y < j.band_rows;
-        if band_row && self.gone[0] < NEARS {
-            clear_buf().lay_part(pen, y, (NEARS - self.gone[0]) as f32 / NEARS as f32);
-        }
+        // (the black round the camera as it is at rest, for as long as the phone's top edge runs, also while that draws its own over it: what it draws reaches as far everywhere, but it does so in the application's plane, and that
+        // and this one are flipped each for itself. As one took the drop over from the other there was a picture with neither whenever this one was late: the glass was bare round the camera, 28 December)
         #[cfg(band_over_app)]
-        if band_row && self.drop_rests() {
+        if band_row && self.edge_here {
             ui::rest_drop(pen, y);
         }
         ui::paint_edge(pen, &self.edge);
@@ -3883,10 +3910,10 @@ impl Display {
 
     /// All of it; where something dark ends behind it each pixel in the ink that reads there.
     fn print_whole<H: super::display::Hardware>(&self, pen: &mut Pen<H>, y: u32, status: u32, voice: &ui::VoiceRender, palette: ui::HeaderColors) {
-        let clear = clear_buf();
+        let passes = passes_buf();
         let (studio, ground, indicators) = (self.band.studio, self.band.ground, self.band.indicators);
         let clip = pen.clip;
-        let (Some((_, row)), true) = (pen.row.as_mut(), clear.both(y)) else {
+        let (Some((_, row)), true) = (pen.row.as_mut(), passes.both(y)) else {
             return ui::paint_header(pen, status, indicators, voice, palette, studio, ground);
         };
         let other = other_buf();
@@ -3894,7 +3921,7 @@ impl Display {
         ui::paint_header(pen, status, indicators, voice, palette, studio, ground);
         ui::paint_header(&mut Pen { hw: &mut *pen.hw, clip, row: Some((y, &mut other[..])), dark: false }, status, indicators, voice, palette.other(), studio, ground);
         if let Some((_, row)) = pen.row.as_mut() {
-            for x in (clip.x0..clip.x1.min(W)).filter(|&x| clear.other(x, y)) {
+            for x in (clip.x0..clip.x1.min(W)).filter(|&x| passes.other(x, y)) {
                 row[x as usize] = other[x as usize];
             }
         }
@@ -3975,19 +4002,16 @@ impl Display {
         // opaque system band in between.
         let closing_palette = if leaving && still && self.over_app {
             let printed = self.printed_header(self.band_voice().active);
-            hw.open_surface_rows(buf, 0, ui::Clear::ROWS).map(|surface| {
-                let clear = clear_buf();
-                clear.read(surface, printed);
-                let palette = ui::header_colors(|x, y| clear.behind(surface.get((y * W + x) as usize).copied().unwrap_or(0), x, y), printed, self.palette);
-                clear.inks(surface, printed, palette);
-                palette
+            hw.open_surface_rows(buf, ui::LINE_ROWS.0, ui::LINE_ROWS.1).map(|surface| {
+                passes_buf().none();
+                ui::header_colors(|x, y| surface.get((y * W + x) as usize).copied().unwrap_or(0), printed, self.palette).0
             })
         } else { None };
         // While it asks, what is under the header is the app under the scrim.
         let asking_palette = hw.open_surface_rows(buf, 16, 48).map(|surface| {
             let dim = (ASK_SCRIM * 256.0 + 0.5) as u32;
             ui::header_colors(|x, y| ui::scrim_pixel(surface.get((y * W + x) as usize).copied().unwrap_or(0), dim),
-                ui::stands(status, indicators), self.palette)
+                ui::stands(status, indicators), self.palette).0
         });
         let closing_voice = self.band_voice();
         let t0 = hw.ticks();
@@ -4010,9 +4034,6 @@ impl Display {
                     // the band as it stands while the system asks, in its own ink over the scrim
                     let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, r, W, r + 1), row: Some((r, &mut row[..])), dark: false };
                     if let Some(palette) = closing_palette {
-                        if self.gone[0] < NEARS {
-                            clear_buf().lay(&mut pen, r);
-                        }
                         #[cfg(band_over_app)]
                         if self.drop_rests() {
                             ui::rest_drop(&mut pen, r);
@@ -4075,14 +4096,12 @@ impl Display {
         if self.over_app && restored {
             self.comp.recopy(hw, Rect::new(0, 0, W, BAND_H));
             let printed = self.printed_header(self.band_voice().active);
-            let (surface, clear) = (hw.scanout(), clear_buf());
-            clear.read(surface, printed);
-            let palette = ui::header_colors(|x, y| clear.behind(surface.get((y * W + x) as usize).copied().unwrap_or(0), x, y), printed, self.palette);
+            let surface = hw.scanout();
+            let palette = ui::header_colors(|x, y| surface.get((y * W + x) as usize).copied().unwrap_or(0), printed, self.palette).0;
             let mut pen = Pen::new(hw, Rect::new(0, 0, W, BAND_H));
-            for y in 0..BAND_H {
-                clear.lay(&mut pen, y);
-                #[cfg(band_over_app)]
-                if self.drop_rests() {
+            #[cfg(band_over_app)]
+            if self.drop_rests() {
+                for y in 0..BAND_H {
                     ui::rest_drop(&mut pen, y);
                 }
             }

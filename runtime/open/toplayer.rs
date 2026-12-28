@@ -10,6 +10,15 @@ use super::fog::Fog;
 /// Lay a row of the edge over the frame's (its pixels are multiplied by their opacity); the rest of the screen steps back.
 pub use super::motion_draw::pixels::{lay_over, step_back};
 
+/// **Black over black is seen.** Whatever black comes out of the glass's edge, the page behind it gets lighter by this rule and no other: each of its pixels goes the same small share of its way to white. So what is black becomes the
+/// darkest grey there is and the black before it has an edge; what is white stays white; and nobody has to know which page it is, or where on it there is a black picture. (28 December 2026, the owner: "when the control center is coming
+/// down this should be a universal rule: something that is pure black below it, that thing should slightly lighten up, to allow for some very slight contrast".) How far, the edge says (apps/open/topedge/src/main.rs `lighter`).
+pub fn lighten(px: &mut [u32], by: u32) {
+    if by > 0 {
+        super::motion_draw::pixels::toward(px, 0xffff_ffff, by);
+    }
+}
+
 const WIDTH: u32 = 720;
 const HEIGHT: u32 = 1600;
 const MOST_NEWS: usize = 48;
@@ -39,24 +48,26 @@ pub struct Place {
     /// From this row on something stands at the foot of the glass as well (Violet at the thumb), and where a finger is that's. `HEIGHT`: nothing does.
     pub foot: u32,
     pub hold: [i32; 4],
+    /// How much lighter the page behind is, of 256: something black came out of the glass's edge over it (`lighten`).
+    pub lighter: u32,
 }
 impl Default for Place {
     fn default() -> Self {
-        Place { rows: 0, keep: 256, band: BAND_PLAIN, grip: [0; 4], all: false, fog: None, foot: HEIGHT, hold: [0; 4] }
+        Place { rows: 0, keep: 256, band: BAND_PLAIN, grip: [0; 4], all: false, fog: None, foot: HEIGHT, hold: [0; 4], lighter: 0 }
     }
 }
 
 impl Place {
-    /// The words after a frame's own six (`PresentRect`): ROWS KEEP BAND X0 Y0 X1 Y1 ALL AT DEEP MILK FOOT X0 Y0 X1 Y1, little endian. KEEP: how much of its
-    /// light the rest of the screen keeps, of 256. AT DEEP MILK: `Fog`. FOOT: the first row of what stands at the foot (0 or 1600: nothing), and where a finger is that's.
+    /// The words after a frame's own six (`PresentRect`): ROWS KEEP BAND X0 Y0 X1 Y1 ALL AT DEEP MILK FOOT X0 Y0 X1 Y1 LIGHTER, little endian. KEEP: how much of its
+    /// light the rest of the screen keeps, of 256. AT DEEP MILK: `Fog`. FOOT: the first row of what stands at the foot (0 or 1600: nothing), and where a finger is that's. LIGHTER: of 256.
     pub fn read(bytes: &[u8]) -> Option<Place> {
         let bytes = bytes.get(..4 * Self::WORDS)?;
         let n = |k: usize| i32::from_le_bytes([bytes[4 * k], bytes[4 * k + 1], bytes[4 * k + 2], bytes[4 * k + 3]]);
         let grip = [n(3), n(4), n(5), n(6)];
         let foot = if (1..HEIGHT as i32).contains(&n(11)) { n(11) as u32 } else { HEIGHT };
-        Some(Place { rows: n(0).clamp(0, HEIGHT as i32) as u32, keep: n(1).clamp(0, 256) as u32, band: Self::band(n(2)), grip, all: n(7) != 0, fog: Fog::read(n(8), n(9), n(10)), foot, hold: [n(12), n(13), n(14), n(15)] })
+        Some(Place { rows: n(0).clamp(0, HEIGHT as i32) as u32, keep: n(1).clamp(0, 256) as u32, band: Self::band(n(2)), grip, all: n(7) != 0, fog: Fog::read(n(8), n(9), n(10)), foot, hold: [n(12), n(13), n(14), n(15)], lighter: n(16).clamp(0, 255) as u32 })
     }
-    pub const WORDS: usize = 16;
+    pub const WORDS: usize = 17;
     /// Nothing of it is at the head of the glass: Display draws the black round the camera then, whatever stands at the foot.
     pub fn rests(&self) -> bool {
         self.rows == 0 && self.band == BAND_PLAIN
@@ -81,7 +92,7 @@ impl Place {
         [self.fog, was.fog].iter().flatten().map(Fog::rows).filter(|[a, b]| a < b).fold(r, |r, [a, b]| if empty && r[1] >= r[3] { [0, a, WIDTH, b] } else { [0, r[1].min(a), WIDTH, r[3].max(b)] })
     }
     fn changed(&self, was: &Place, r: [u32; 4]) -> [u32; 4] {
-        if self.keep != was.keep {
+        if self.keep != was.keep || self.lighter != was.lighter {
             return [0, 0, WIDTH, HEIGHT];
         }
         // (a shape that grew or shrank changes its sides too, not only its foot)
@@ -106,6 +117,54 @@ impl Place {
     /// Something of it is on the glass. (A finger may be its own where nothing is seen of it.)
     pub fn seen(&self) -> bool {
         Place { hold: [0; 4], ..*self } != Place::default()
+    }
+}
+
+/// When the page under the edge is laid again for a frame of the edge's own. An application draws straight into the surface that is read for that, so it is only read while none of the application's threads runs (`rests`): all of them wait
+/// for the runtime then, and nobody else wakes them. While one runs, what the edge wants laid again goes with the picture that the page hands over, as one picture on the glass, or is laid as soon as it rests again. (28 December 2026, the
+/// owner: "top edge universally on the complete OS always runs into some glitches and flashes all the time". With the volume's line on the glass, or a word at the top, Home was read in the middle of its drawing as it scrolled: every other
+/// picture had its names sharp behind the time, without the soft edge; and the OS Store was seen all white as it began to scroll.)
+#[derive(Default)]
+pub struct Waits {
+    /// What is to be laid again, and since when.
+    rows: Option<([u32; 4], u64)>,
+    /// Something of it ran on for `LONG` without a picture: it reckons, and is no sign that the page is drawn.
+    reckons: bool,
+    /// When it last handed over a picture, or heard of a finger: then it draws.
+    moved: u64,
+}
+impl Waits {
+    /// So long (ns) a page may take for a picture.
+    const LONG: u64 = 80_000_000;
+
+    /// The page hands a picture over: what is laid with it.
+    pub fn drew(&mut self, now: u64) -> Option<[u32; 4]> {
+        self.moved = now;
+        self.rows.take().map(|r| r.0)
+    }
+    /// It hears of a finger.
+    pub fn felt(&mut self, now: u64) {
+        self.moved = now;
+    }
+    /// `r` is to be laid again. What is laid now, and with it what waited.
+    pub fn wants(&mut self, r: [u32; 4], rests: bool, now: u64) -> Option<[u32; 4]> {
+        self.rows = Some(match self.rows {
+            Some((p, since)) => ([p[0].min(r[0]), p[1].min(r[1]), p[2].max(r[2]), p[3].max(r[3])], since),
+            None => (r, now),
+        });
+        self.due(rests, now)
+    }
+    /// What waited is laid now: the page rests, or takes longer than a picture can.
+    pub fn due(&mut self, rests: bool, now: u64) -> Option<[u32; 4]> {
+        let (_, since) = self.rows?;
+        let long = now >= since + Self::LONG;
+        self.reckons = !rests && (self.reckons || long);
+        (rests || long || self.reckons && now >= self.moved + Self::LONG).then_some(())?;
+        self.rows.take().map(|r| r.0)
+    }
+    /// When it is looked at again at the latest (an application that comes to rest says so by itself: its call is what wakes the runtime).
+    pub fn deadline(&self) -> Option<u64> {
+        self.rows.map(|(_, since)| since + Self::LONG)
     }
 }
 

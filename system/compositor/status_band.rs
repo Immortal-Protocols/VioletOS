@@ -53,7 +53,7 @@ const TYPE_H: usize = byte(5);
 const fn advance(c: usize) -> u32 {
     half(16 + 2 * c)
 }
-/// Wi-Fi: a dot and two bows; the words (their strips end where their advance ends, "LTE"'s in sixteenths); the bolt, which is not how much of a pixel it covers but how far that lies from its outline; the figures in the charge.
+/// Wi-Fi; the words (their strips end where their advance ends, "LTE"'s in sixteenths); the bolt, which is not how much of a pixel it covers but how far that lies from its outline; the figures in the charge.
 const WIFI_W: usize = byte(6);
 const WIFI_H: usize = byte(7);
 const LTE_W: usize = byte(8);
@@ -81,11 +81,10 @@ const EMPTY: f32 = 0.40;
 /// The charge is a body so wide and so high, round at its corners, full as far as it goes, with its figure in it (27 December, late: "having the percentage inside the bar would be better, … and then obviously lines, not this
 /// weird thing with blobs"; 765 of the canvas).
 pub const CHARGE: (u32, u32) = (54, 26);
-/// While it charges there is no figure in it but a plain bolt over its middle, a little higher than the body, with a gap cut round it down to what lies behind; and the body is a little shorter (28 December: "for charging actually this icon that the Mac
-/// uses while charging is good", and of a longer one "too elongated"; 904 of the canvas). The figure is said by the phone's top edge as the cable goes in, by My Violet and by Settings.
-pub const CHARGING_W: u32 = 50;
-/// How wide that gap is (device px).
-const BOLT_GAP: f32 = 2.2;
+/// While it charges there is no figure in it but a plain bolt over its middle, which reaches 3 px out of the body at either end, with a gap cut round it down to what lies behind (28 December: "for charging actually this icon that the Mac uses while charging is
+/// good"; 904 of the canvas). The body stays as it is ("I don't like the charging battery thing expanding on being charged"). The figure is said by the phone's top edge as the cable goes in, by My Violet and by Settings.
+/// How wide that gap is (device px), the same all round and round where the bolt is.
+const BOLT_GAP: f32 = 2.6;
 const CHARGE_ROUND: f32 = 9.4;
 /// The lines of the signal: so wide, one so far from the next, so high.
 const BARS: (u32, u32, [u32; 4]) = (5, 8, [8, 13, 18, 23]);
@@ -93,16 +92,17 @@ const BARS_W: u32 = 3 * BARS.1 + BARS.0;
 
 /// Where the charge begins: always at the same place, whatever its figure.
 pub const CHARGE_AT: u32 = RIGHT - CHARGE.0;
-/// The same while it charges.
-pub const CHARGING_AT: u32 = RIGHT - CHARGING_W;
 /// The band's status word past the minute, Wi-Fi, the battery and the signal (runtime/open/
 /// trusted_ui.rs `band_status`): the data goes over the mobile network, LTE (bars.js `net`); the
 /// battery is charging (`charging`: the bolt); the radio has no SIM (`nosim`: the words).
 pub const ST_LTE: u32 = 1 << 28;
 pub const ST_CHARGING: u32 = 1 << 29;
 pub const ST_NO_SIM: u32 = 1 << 30;
-/// A charge this low or lower fills in the one red (bars.js `low`, --fp-color-red-base).
-pub const LOW: u32 = 15;
+/// The minute of the day takes the first fourteen bits. The next two say what the owner of the phone has in the battery (`fp.battery`, from the OS Store): no figure at all; or the figure while it charges too, a small bolt
+/// at its right, and none over the middle.
+pub const ST_PLAIN: u32 = 1 << 14;
+pub const ST_BOTH: u32 = 1 << 15;
+const MINUTE: u32 = ST_PLAIN - 1;
 /// Studio's print (rgb 15 15 15) and its battery's number, white as its ground.
 pub const STUDIO_INK: u32 = 0xff0f_0f0f;
 const STUDIO_NUMBER: u32 = 0xffff_ffff;
@@ -211,10 +211,75 @@ pub struct HeaderColors {
 
 impl HeaderColors {
     pub const INITIAL: Self = Self { left: colors::INK_1, accent: colors::ACCENT, right: colors::INK_1 };
-    /// The other ink at both ends (`Clear::other`).
+    /// The other ink (`Passes`).
     pub fn other(self) -> Self {
-        let other = |ink| if ink == LIGHT_INK { colors::INK_1 } else { LIGHT_INK };
+        let other = |ink| between(1.0 - ((luma(ink) as f32 - DARKEST) / (LIGHTEST - DARKEST)).clamp(0.0, 1.0));
         Self { left: other(self.left), right: other(self.right), ..self }
+    }
+}
+const DARKEST: f32 = luma(colors::INK_1) as f32;
+const LIGHTEST: f32 = luma(LIGHT_INK) as f32;
+/// The print's ink on its way from the dark one (0) to the light one (1); at both ends it is exactly that.
+fn between(light: f32) -> u32 {
+    if light >= 1.0 { LIGHT_INK } else { mix(colors::INK_1, LIGHT_INK, light) }
+}
+
+/// The ink the print has now, while it goes over from one to the other: all of it together. (On a page of the system that does not happen as it scrolls: faceplate/edges.rs keeps its ground there. It does where another page comes, or an
+/// application has no such edge.)
+#[derive(Clone, Copy)]
+pub struct Turning {
+    /// How far towards the light ink it is, and when that was (0: nothing was printed yet).
+    light: f32,
+    at: u64,
+    /// How light it was behind it then.
+    mean: u32,
+}
+impl Turning {
+    pub const fn new() -> Self {
+        Self { light: 0.0, at: 0, mean: 0 }
+    }
+    /// So long it takes (ns).
+    const TAKES: f32 = 180e6;
+    const PICTURE: u64 = 16_666_667;
+    /// So far (of 255) the print has to be from what lies behind it to be read; and so much lighter or darker from one picture to the next, another page lies there.
+    const READS: u32 = 72;
+    const ANOTHER: u32 = 64;
+    /// On towards `to`, on a ground so light (`mean`); `at_once`: nothing of the print is seen yet. It goes softly where something scrolls slowly from light to dark under it. Where another page comes from one picture to the next it is in
+    /// its new ink with that picture. (It went softly there too for as long as a window was on its way: with every way Home from a dark page the time and the signs were white on white, and got dark over a fifth of a second. They were
+    /// gone and came back: 28 December, the owner: "glitches and flashes all the time".)
+    pub fn goes(&mut self, to: &HeaderColors, mean: u32, now: u64, at_once: bool) {
+        let end = Self::end(to);
+        let rests = self.light == 0.0 || self.light == 1.0;
+        let another = mean.abs_diff(self.mean) >= Self::ANOTHER;
+        if self.at == 0 || at_once || another || rests && luma(self.ink()).abs_diff(mean) < Self::READS {
+            self.light = end;
+        }
+        // (one that sets off now does so by a picture's time, however long ago the last print was)
+        let by = if rests { Self::PICTURE } else { now.saturating_sub(self.at).min(3 * Self::PICTURE) } as f32 / Self::TAKES;
+        self.light = if end > self.light { (self.light + by).min(end) } else { (self.light - by).max(end) };
+        (self.at, self.mean) = (now.max(1), mean);
+    }
+    fn end(to: &HeaderColors) -> f32 {
+        if to.left == LIGHT_INK { 1.0 } else { 0.0 }
+    }
+    fn ink(&self) -> u32 {
+        between(self.light * self.light * (3.0 - 2.0 * self.light))
+    }
+    /// Another page lies under it by now, so light. Whether all of it is still in one ink there, and needs no step.
+    pub fn lies(&mut self, mean: u32) -> bool {
+        let rests = self.light == 0.0 || self.light == 1.0;
+        if rests && mean.abs_diff(self.mean) < Self::ANOTHER {
+            self.mean = mean;
+        }
+        rests
+    }
+    pub fn there(&self, to: &HeaderColors) -> bool {
+        self.light == Self::end(to)
+    }
+    /// The print as it is now, on its way to `to`.
+    pub fn now(&self, to: HeaderColors) -> HeaderColors {
+        let ink = self.ink();
+        HeaderColors { left: ink, accent: if to.accent == to.left { ink } else { to.accent }, right: ink }
     }
 }
 
@@ -222,10 +287,10 @@ fn near_accent(rgb: u32) -> bool {
     [0, 8, 16].iter().all(|shift| ((rgb >> shift) & 255u32).abs_diff((colors::ACCENT >> shift) & 255) < 76)
 }
 
-/// Resolve each end against the *current* app or transition: what lies right behind what is printed there (`printed`,
-/// `stands`; where nothing is, the end's 144 pt).
-pub fn header_colors(mut under: impl FnMut(u32, u32) -> u32, printed: [(u32, u32); 2], last: HeaderColors) -> HeaderColors {
-    let mut sample = |(x0, x1): (u32, u32), whole: (u32, u32), previous| {
+/// The ink of the whole print: what lies behind all of it says so (`printed`, `stands`; where nothing is printed, the end's 144 pt), with a margin past the middle, so that nothing scrolled under it turns it over from
+/// one picture to the next. The time and every sign are of the same colour, always (28 December: they were cut into a black and a white half by what passed behind). And how light it is behind all of it (`Turning::goes`).
+pub fn header_colors(mut under: impl FnMut(u32, u32) -> u32, printed: [(u32, u32); 2], last: HeaderColors) -> (HeaderColors, u32) {
+    let mut sample = |(x0, x1): (u32, u32), whole: (u32, u32)| {
         let (x0, x1) = if x0 < x1 { (x0, x1) } else { whole };
         let (mut sum, mut count, mut orange) = (0, 0, 0);
         for y in (LINE_ROWS.0..LINE_ROWS.1).step_by(4) {
@@ -236,16 +301,46 @@ pub fn header_colors(mut under: impl FnMut(u32, u32) -> u32, printed: [(u32, u32
                 orange += near_accent(rgb) as u32;
             }
         }
-        (contrast(sum / count.max(1), previous), orange * 4 >= count)
+        (sum / count.max(1), orange * 4 >= count)
     };
-    let (left, orange) = sample(printed[0], (0, 288), last.left);
-    let (right, _) = sample(printed[1], (W - 288, W), last.right);
-    HeaderColors { left, accent: if orange { left } else { colors::ACCENT }, right }
+    let ((left, orange), (right, _)) = (sample(printed[0], (0, 288)), sample(printed[1], (W - 288, W)));
+    let mean = (left + right) / 2;
+    let ink = contrast(mean, last.left);
+    (HeaderColors { left: ink, accent: if orange { ink } else { colors::ACCENT }, right: ink }, mean)
 }
 
-#[path = "clear.rs"]
-mod clear;
-pub use clear::Clear;
+/// Where something of the system's own passes behind the print, which is all of one brightness and in the same plane (Violet's liquid): the pixels that take the other ink there.
+pub struct Passes([[u32; W as usize / 32 + 1]; LINE]);
+/// (none where the band has rows of its own: nothing passes behind it)
+const LINE: usize = if cfg!(any(band_over_app, test)) { (LINE_ROWS.1 - LINE_ROWS.0) as usize } else { 0 };
+impl Passes {
+    pub const NONE: Self = Self([[0; W as usize / 32 + 1]; LINE]);
+    pub fn none(&mut self) {
+        self.0.iter_mut().for_each(|row| row.fill(0));
+    }
+    /// It lies on row `y` over the columns `spans(y)`, and is so light (`luma`); the print is in `ink`.
+    pub fn over(&mut self, printed: [(u32, u32); 2], ink: u32, luma: u32, spans: impl Fn(u32) -> (u32, u32)) {
+        if contrast(luma, ink) == ink {
+            return;
+        }
+        for (y, row) in (LINE_ROWS.0..).zip(self.0.iter_mut()) {
+            let (a, b) = spans(y);
+            for (x0, x1) in printed {
+                (a.max(x0)..b.min(x1).min(W)).for_each(|x| row[x as usize / 32] |= 1 << (x % 32));
+            }
+        }
+    }
+    fn row(&self, y: u32) -> Option<&[u32; W as usize / 32 + 1]> {
+        self.0.get(y.checked_sub(LINE_ROWS.0)? as usize)
+    }
+    /// The print of row `y` has both inks: then pixel `x` of it is the other one where `other` says so.
+    pub fn both(&self, y: u32) -> bool {
+        self.row(y).is_some_and(|row| row.iter().any(|bits| *bits != 0))
+    }
+    pub fn other(&self, x: u32, y: u32) -> bool {
+        self.row(y).is_some_and(|row| row[x as usize / 32] >> (x % 32) & 1 != 0)
+    }
+}
 
 /// Light print where what lies under the band is dark, dark print where it is light: the mean
 /// luma of every 4th row of `LINE_ROWS` at every 8th column, `under(x, y)` saying what lies there (the
@@ -309,15 +404,16 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
     (0.5 - outside).clamp(0.0, 1.0).min((edge + 0.5).clamp(0.0, 1.0))
 }
 
-/// The charge: its body full in the ink as far as it goes (at LOW and under all of it in the one red), the rest of it there but not lit, and in it, in the other ink, its figure; or while it charges the bolt, in the same ink as the body, and what is cut out round that.
-fn charge(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, charging: bool) {
-    let (at, wide) = if charging { (CHARGING_AT, CHARGING_W) } else { (CHARGE_AT, CHARGE.0) };
+/// The charge: its body full in the ink as far as it goes (a low one in the same ink: "I don't like red design for low battery", 28 December), the rest of it there but not lit, and in it, in the other ink, its figure; or while it charges the bolt, in the same ink as the body, and what is cut out round that.
+fn charge(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, status: u32) {
+    let both = status & (ST_CHARGING | ST_BOTH) == ST_CHARGING | ST_BOTH;
+    let charging = status & ST_CHARGING != 0 && !both;
+    let (at, wide) = (CHARGE_AT, CHARGE.0);
     let top = MIDDLE - CHARGE.1 / 2;
     let (x, y, w, h) = (at as f32, top as f32, wide as f32, CHARGE.1 as f32);
     // (a sliver of it is always lit)
     let full = x + w * pct.clamp(4, 100) as f32 / 100.0;
     let ink = ink & 0x00ff_ffff;
-    let fill = if pct <= LOW && !charging { tokens::color::RED_BASE & 0x00ff_ffff } else { ink };
     let over = if charging { (BOLT_H as u32 - CHARGE.1) / 2 } else { 0 };
     for py in (top - over).max(p.clip.y0)..(top + CHARGE.1 + over).min(p.clip.y1) {
         let Some((first, d)) = p.span(py, at, at + wide) else { continue };
@@ -329,22 +425,34 @@ fn charge(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, charging: bool) {
             let away = if charging && bx < BOLT_W { (ATLAS[BOLT_AT + by * BOLT_W + bx] as f32 - 128.0) / 32.0 } else { 99.0 };
             body *= (away - BOLT_GAP + 0.5).clamp(0.0, 1.0);
             let lit = (full - col as f32).clamp(0.0, 1.0);
-            *px = mix(mix(mix(*px, fill, body * (1.0 - lit) * EMPTY), fill, body * lit), fill, (0.5 - away).clamp(0.0, 1.0));
+            *px = mix(mix(mix(*px, ink, body * (1.0 - lit) * EMPTY), ink, body * lit), ink, (0.5 - away).clamp(0.0, 1.0));
         }
     }
-    if charging {
+    if charging || status & ST_PLAIN != 0 {
         return;
     }
-    let other = if luma(ink) < 128 { 0xffff_ffff } else { 0xff00_0000 };
+    // (white on the dark ink, black on the light one, and on its way between the two as that is)
+    let other = mix(0xffff_ffff, 0xff00_0000, (luma(ink) as f32 - 60.0) / 110.0);
     let n = pct.min(100) as usize;
     let figures = [n / 100, n / 10 % 10, n % 10].into_iter().skip(if n >= 100 { 0 } else if n >= 10 { 1 } else { 2 });
     // (in its middle by what one sees of it: the room each figure has at its right belongs to the next)
-    let mut pen = (at * 2 + wide) * 8 - figures.clone().map(small_advance).sum::<u32>() / 2;
+    let mut pen = (at * 2 + wide) * 8 - (figures.clone().map(small_advance).sum::<u32>() + if both { SMALL_BOLT * 16 } else { 0 }) / 2;
     for c in figures {
         glyph_over(p, SMALL_AT + c * SMALL_W * SMALL_H, SMALL_W, SMALL_H, (pen + 8) / 16, MIDDLE - SMALL_H as u32 / 2, other, 256);
         pen += small_advance(c);
     }
+    if both {
+        // (half as large as the one over the middle: every second place of its cell)
+        for y in 0..BOLT_H as u32 / 2 {
+            for x in 0..BOLT_W as u32 / 2 {
+                let away = (ATLAS[BOLT_AT + (2 * y as usize + 1) * BOLT_W + 2 * x as usize + 1] as f32 - 128.0) / 64.0;
+                self::over(p, (pen / 16 + x) as i32, (MIDDLE - BOLT_H as u32 / 4 + y) as i32, other & 0x00ff_ffff, (0.5 - away).clamp(0.0, 1.0));
+            }
+        }
+    }
 }
+/// So much room the small bolt takes behind the figure (device px).
+const SMALL_BOLT: u32 = 12;
 
 /// The mobile signal: four lines that stand on the words' line, `lit` of them in the ink; the last one ends at `right`.
 fn signal(p: &mut Pen<impl Hardware>, right: u32, lit: u32, ink: u32) {
@@ -363,7 +471,7 @@ fn signal(p: &mut Pen<impl Hardware>, right: u32, lit: u32, ink: u32) {
 
 /// The band over the app's own pixels (no ground of its own): the time, then from the battery
 /// leftwards Wi-Fi, the mobile signal and "LTE" or "No SIM" (Faceplate bars.js FpBand, 9 December),
-/// and the battery (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery,
+/// and the battery (status bits 0..14 the minute of the day, 14 and 15 what is in the battery, 16 Wi-Fi linked, 17 a battery,
 /// 18..25 its charge, 25..28 cellular signal/bars [0=hidden, 1..5=0..4 bars], 28 LTE, 29
 /// charging, 30 no SIM, 31 valid; runtime/open/trusted_ui.rs), the lamps, or while the agent's
 /// voice is live its bars, in `ink`. `studio`: in Studio's print, its battery round at its ends
@@ -383,7 +491,7 @@ pub fn paint_over_on(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, v
 pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, palette: HeaderColors, studio: bool, ground: Option<u32>) {
     let adapt = |ink| warmed(if studio && ink == colors::INK_1 { STUDIO_INK } else { ink });
     let ink = adapt(palette.right);
-    let (minute, timed) = ((status & 0xffff).min(1439), status & (1 << 31) != 0 && !voice.active);
+    let (minute, timed) = ((status & MINUTE).min(1439), status & (1 << 31) != 0 && !voice.active);
     let share_time = share_is_the_time(status, voice.active) && indicators & 4 != 0;
     if voice.active {
         voice_corners::paint(p, voice, ink, palette.left, palette.accent);
@@ -413,7 +521,7 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
             signal(p, right, ((status >> 25) & 7) - 1, ink);
         }
         if status & (1 << 17) != 0 {
-            charge(p, (status >> 18) & 0x7f, ink, status & ST_CHARGING != 0);
+            charge(p, (status >> 18) & 0x7f, ink, status);
         }
     }
     // Glow's blue edge is visible even at silence. It replaces only the
@@ -442,7 +550,7 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
     }
 }
 
-/// Where the signs left of the charge stand: Wi-Fi 10 before it, the signal 8 before that; all of it as much further out as the charge is shorter while it charges. "LTE" and "No SIM" are said only while
+/// Where the signs left of the charge stand: Wi-Fi 10 before it, the signal 8 before that. "LTE" and "No SIM" are said only while
 /// there is no Wi-Fi: with it nobody asks, and beside the camera there is no room for both.
 struct Signs {
     wifi: Option<u32>,
@@ -455,7 +563,7 @@ struct Signs {
 }
 fn signs(status: u32) -> Signs {
     let has = |bit: u32| status & bit != 0;
-    let line = has(1 << 17).then_some(if has(ST_CHARGING) { CHARGING_AT } else { CHARGE_AT });
+    let line = has(1 << 17).then_some(CHARGE_AT);
     let mut end = line.map_or(RIGHT, |x| x - 20);
     let mut at = Signs { wifi: None, word: None, bars: None, from: line.unwrap_or(W) };
     if has(1 << 16) {
@@ -483,7 +591,7 @@ pub fn stands(status: u32, indicators: u32) -> [(u32, u32); 2] {
         return [(0, 0); 2];
     }
     let shared = indicators & 4 != 0;
-    let (x0, x1) = if shared { share_lamp(status, false) } else { (INSET, time_end((status & 0xffff).min(1439))) };
+    let (x0, x1) = if shared { share_lamp(status, false) } else { (INSET, time_end((status & MINUTE).min(1439))) };
     let lamps = match indicators & 3 {
         0 => 0,
         1 => 12,
@@ -500,7 +608,7 @@ fn share_is_the_time(status: u32, voice: bool) -> bool {
 }
 /// From where to where that lamp is.
 pub fn share_lamp(status: u32, voice: bool) -> (u32, u32) {
-    if share_is_the_time(status, voice) { (INSET - 14, time_end((status & 0xffff).min(1439)) + 14) } else { (SCREEN_SHARE_X0, SCREEN_SHARE_X1) }
+    if share_is_the_time(status, voice) { (INSET - 14, time_end((status & MINUTE).min(1439)) + 14) } else { (SCREEN_SHARE_X0, SCREEN_SHARE_X1) }
 }
 
 /// Trusted screen-share pill in the top band (bit 2 of indicators, set by Display alone).
@@ -609,7 +717,7 @@ fn ceil(v: f32) -> i32 {
     if (i as f32) < v { i + 1 } else { i }
 }
 
-pub fn luma(c: u32) -> u32 {
+pub const fn luma(c: u32) -> u32 {
     (((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255)) / 10
 }
 

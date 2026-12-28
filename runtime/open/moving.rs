@@ -103,12 +103,6 @@ struct MotionMeter {
     /// moves), at or after it the hand-over to Home's.
     gap_at: u32,
     released: u32,
-    /// gaps over 20 ms after the finger let go, and the longest of them (the hand's own frames before)
-    over_free: u32,
-    gap_free: u64,
-    /// The longest time the display held the buffer, a frame retried meanwhile.
-    busy_from: u64,
-    busy_max: u64,
     /// The time the hand-over to Home took (its focus and the closing app's loss of it).
     handed: u64,
     /// When the finger let go of a closing, and the time before it when nothing was due to be
@@ -137,10 +131,6 @@ impl MotionMeter {
         }
     }
     fn frame(&mut self, at: u64, drew: u64) {
-        if self.busy_from != 0 {
-            self.busy_max = self.busy_max.max(at.saturating_sub(self.busy_from));
-            self.busy_from = 0;
-        }
         if self.frames == 0 {
             self.first = at.saturating_sub(self.began);
         } else {
@@ -157,10 +147,6 @@ impl MotionMeter {
             self.gap_max = self.gap_max.max(gap);
             if gap > 20_000_000 {
                 self.over += 1;
-            }
-            if self.released != 0 && self.frames > self.released {
-                self.gap_free = self.gap_free.max(gap);
-                self.over_free += (gap > 20_000_000) as u32;
             }
         }
         self.last = at;
@@ -191,14 +177,9 @@ impl MotionMeter {
             Tenths::ms(self.draw_max),
         );
         crate::log!(
-            "{what}: longest gap at frame {} of {}, let go at {} after {} ms still (after it: over 20 ms {}, longest {} ms), display held {} ms, hand-over {} ms{}",
+            "{what}: longest gap at frame {}, let go at {}, hand-over {} ms{}",
             self.gap_at,
-            self.frames,
             self.released,
-            (self.still + 500_000) / 1_000_000,
-            self.over_free,
-            Tenths::ms(self.gap_free),
-            Tenths::ms(self.busy_max),
             Tenths::ms(self.handed),
             into,
         );
@@ -398,9 +379,9 @@ impl Runtime {
         }
         let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == owner && m.has_contact()) else { return false };
         let edge = m.touch(x, y, down, now);
+        let decided = m.decided;
         let lip = m.lip();
         let idle = m.shows_app() && !m.has_contact();
-        let decided = m.decided;
         match edge {
             Edge::Kept => {}
             // The agent's own screen is left from the bottom edge as any application is, but where it came
@@ -417,7 +398,6 @@ impl Runtime {
                 if lip.is_some_and(|lip| self.lip_begin(i, owner, lip)) {
                     return true;
                 }
-                crate::log!("agent screen: Display draws no liquid here, Home at once");
                 self.shell.swallow = true;
                 self.hand_to_home();
                 return true;
@@ -441,13 +421,6 @@ impl Runtime {
                 return true;
             }
             Edge::Let { home } | Edge::Jumped { home } => {
-                if let Some(d) = decided {
-                    crate::log!(
-                        "swipe let go: {} ({}), rise {} px at {} {} px/s, {} moves, the last {} ms before the lift, ring={}",
-                        if home { "home" } else { "back" }, d.why, d.rise as i32, d.vx as i32, d.vy as i32, d.moves, d.quiet_ms,
-                        if self.ring.live() { "live" } else { "off" },
-                    );
-                }
                 // (last_xy stays where the finger was last seen: a lift need not carry a place, and
                 // another finger's press sets its own below)
                 self.shell.held = false;
@@ -468,7 +441,6 @@ impl Runtime {
                 }
                 if let Edge::Jumped { .. } = edge {
                     // another finger: a contact of its own, routed as a new press
-                    crate::log!("swipe: another finger at {},{}", x, y);
                     self.touch_at(x, y, true, now);
                 }
                 return true;
@@ -507,15 +479,11 @@ impl Runtime {
         }
         let owner = m.owner;
         let edge = m.touch(x, y, down, now);
-        let decided = m.decided;
         let (Edge::Let { home } | Edge::Jumped { home }) = edge else {
             self.shell.held = down;
             self.shell.last_xy = (x, y);
             return true;
         };
-        if let Some(d) = decided {
-            crate::log!("window taken on its way home, let go: {} ({}), rise {} px at {} px/s", if home { "home" } else { "opens again" }, d.why, d.rise as i32, d.vy as i32);
-        }
         self.shell.held = false;
         let meter = &mut self.shell.moving.meter;
         (meter.released, meter.release_at) = (meter.frames, now);
@@ -738,11 +706,18 @@ impl Runtime {
         // (stage.rs `Parts`; one that draws in two buffers in turn is never read as it draws)
         let under_top = self.shell.top.lies() && self.on_glass() == Some(i);
         let moves = under_top || self.shell.motion.is_some_and(|m| m.owner == pid) || behind == Some(pid) || self.shell.moving.stage.is_under(pid);
-        let Moving { parts, lately, .. } = &mut self.shell.moving;
+        let parts = &mut self.shell.moving.parts;
         match drawn(&self.apps, pid).filter(|s| moves && s.shown == r.buffer_index) {
             Some(s) => parts.handed(pid, part, &Shown(s)),
             None => parts.forget(pid),
         }
+        // (and the page of the window that moves small, all of it: its application waits for the answer, and nobody draws in it now)
+        if self.shell.motion.is_some_and(|m| m.owner == pid) {
+            if let Some(s) = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).filter(|s| s.shown == r.buffer_index) {
+                self.shell.moving.stage.handed(&Page { of: &Shown(s), owner: pid, frame: s.presents }, part);
+            }
+        }
+        let lately = &mut self.shell.moving.lately;
         lately.retain(|l| (l.0, l.1) != (pid, part));
         if lately.len() >= 8 {
             lately.remove(0);
@@ -750,6 +725,12 @@ impl Runtime {
         if lately.try_reserve(1).is_ok() {
             lately.push((pid, part, sys::now_ns()));
         }
+    }
+
+    /// Application `i` may be drawing just now: one of its threads runs, or waits in the middle of something (a page of memory, a file).
+    pub(super) fn at_work(&self, i: usize) -> bool {
+        let waits = |w: &Wait| !matches!(w, Wait::Page | Wait::File { .. } | Wait::Sync { .. } | Wait::Yield);
+        self.apps[i].as_ref().is_some_and(|a| a.threads.iter().any(|t| t.alive && !t.wait.as_ref().is_some_and(waits)))
     }
 
     /// The window of application `i` will move, or the top edge comes over it, and it stands on the glass. What it draws anew all the time it
@@ -802,6 +783,8 @@ impl Runtime {
         if core::mem::take(&mut self.shell.moving.anew) {
             self.shell.moving.stage.behind_anew(home);
         }
+        // (not of one that is just being drawn)
+        let page = page.filter(|pid| self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.pid == *pid)).is_some_and(|i| !self.at_work(i)));
         let of = |pid: u32| drawn(&self.apps, pid).map(|s| (Shown(s), pid, s.presents));
         let Moving { stage, parts, ahead, .. } = &mut self.shell.moving;
         let (behind, page) = (of(home), page.and_then(of));
@@ -906,6 +889,12 @@ impl Runtime {
         let on = if let Place::Page { of, .. } = from { self.on_page(of) } else { self.home };
         if let (Some(place), Some(page)) = (place, on.and_then(|h| self.apps[h].as_ref()).and_then(|a| a.surface.as_ref())) {
             self.shell.moving.stage.take_sign(pid, &Shown(page), place);
+        }
+        // (its page small at once, if the finger was too quick for that: it hears that it is in front next, and may draw all of it anew)
+        if let Some(n) = self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.pid == pid)).filter(|&n| !self.at_work(n)) {
+            if let Some(s) = self.apps[n].as_ref().and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame) {
+                self.shell.moving.stage.handed(&Page { of: &Shown(s), owner: pid, frame: s.presents }, Rect { x: 0, y: 0, w: 0, h: 0 });
+            }
         }
         self.shell.motion = Some(m);
     }
@@ -1053,10 +1042,6 @@ impl Runtime {
         }
         let Some(drew) = self.draw_moving(&motion) else {
             // Leave the last visible position and spring time intact while Display owns the buffer.
-            let meter = &mut self.shell.moving.meter;
-            if meter.busy_from == 0 {
-                meter.busy_from = now;
-            }
             if let Some(m) = self.shell.motion.as_mut() {
                 m.retry_at(now);
             }
@@ -1126,8 +1111,9 @@ impl Runtime {
         let Some(home) = of(home) else { return Some(0) };
         let opener = motion.under.and_then(of);
         let drop = cfg!(band_over_app) && self.shell.top.shown();
+        let at_work = self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.pid == motion.owner)).is_some_and(|i| self.at_work(i));
         let Moving { stage, parts, .. } = &mut self.shell.moving;
-        stage.drop = drop;
+        (stage.drop, stage.at_work) = (drop, at_work);
         // (each as it was last handed over, and not as it is just being drawn)
         let shown: Vec<_> = stage.under.iter().chain([motion]).map(|m| of(m.owner)).collect();
         let pages: Vec<_> = shown.iter().map(|p| p.as_ref().map(|(page, owner, frame)| (Whole { page, owner: *owner, parts }, *frame))).collect();
@@ -1183,7 +1169,13 @@ impl Runtime {
             // (what the GPU alone has drawn is on the glass, or comes there with its next frame)
             if let Some(i) = self.seen().filter(|&i| !self.draws_only_there(i)) {
                 self.note_ground(i);
-                self.refresh(i);
+                // (one that is drawing just now is put there with its next picture, or once it rests: toplayer.rs `Waits`)
+                let all = [0, 0, WIDTH as u32, HEIGHT as u32];
+                if !self.at_work(i) {
+                    self.refresh(i);
+                } else if let Some(r) = self.shell.top.waits.wants(all, false, sys::now_ns()) {
+                    self.recompose(r);
+                }
             }
             self.make_ready(sys::now_ns() + AFTER, None);
             return;

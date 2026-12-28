@@ -354,8 +354,9 @@ pub struct TopFrame {
     /// Rows from the top that hold anything, and the first one from which on something stands at the foot (`LINES`: nothing).
     pub rows: u32,
     pub foot: u32,
-    /// How bright all the rest stays, of 256.
+    /// How bright all the rest stays, of 256; and how much lighter it is (toplayer.rs `lighten`).
     pub keep: u32,
+    pub lighter: u32,
     /// What Display does with the time and the charge (topedge.rs `BAND_*`).
     pub band: u16,
     /// Where what lies under it is out of focus.
@@ -449,19 +450,22 @@ pub fn set_warm(gains: Option<super::night::Gains>) -> bool {
 /// y0..y1, and over no others: every pixel gets it once. And the night light over all of them.
 fn compose_top(x0: u32, y0: u32, x1: u32, y1: u32) {
     let warm = unsafe { *core::ptr::addr_of!(WARM) };
-    let none = TopFrame { pages: Vec::new(), base: 0, rows: 0, foot: LINES, keep: 256, band: 0, fog: None };
+    let none = TopFrame { pages: Vec::new(), base: 0, rows: 0, foot: LINES, keep: 256, lighter: 0, band: 0, fog: None };
     let t = match top().as_ref() {
         Some(t) => t,
         None if warm.is_some() => &none,
         None => return,
     };
     let (x0, x1, y1) = (x0.min(720) as usize, x1.min(720) as usize, y1.min(LINES));
-    let mut haze = unsafe { (*core::ptr::addr_of_mut!(HAZE)).as_mut() }.filter(|h| h.ready()).zip(t.fog);
+    // (a page that is out of focus is made lighter with that, for nothing more)
+    let at_once = t.fog.and_then(|f| f.lighter(t.lighter));
+    let mut haze = unsafe { (*core::ptr::addr_of_mut!(HAZE)).as_mut() }.filter(|h| h.ready()).zip(at_once.or(t.fog));
+    let lighter = if haze.is_some() && at_once.is_some() { 0 } else { t.lighter };
     // (light turns into dark under it: the page out of focus as it was goes into the one it will be)
     let mut next = unsafe { (*core::ptr::addr_of_mut!(HAZE_NEXT)).as_mut() }.filter(|n| n.0.ready());
     let hazy = haze.as_ref().map_or([0; 2], |(_, fog)| fog.rows());
     let deepest = t.rows.max(hazy[1]);
-    let everywhere = t.keep < 256 || warm.is_some() || deepest >= t.foot;
+    let everywhere = t.keep < 256 || t.lighter > 0 || warm.is_some() || deepest >= t.foot;
     if x0 >= x1 || y0 >= y1 || !everywhere && y0 >= deepest && y1 <= t.foot {
         return;
     }
@@ -484,7 +488,8 @@ fn compose_top(x0: u32, y0: u32, x1: u32, y1: u32) {
                 Some((next, there, milk, turned)) => {
                     let new = &mut turned[..row.len()];
                     new.copy_from_slice(row);
-                    haze.lay(&super::fog::Fog { milk: *milk, ..*fog }, y, x0, row);
+                    let was = super::fog::Fog { milk: *milk, ..*fog };
+                    haze.lay(&was.lighter(t.lighter).unwrap_or(was), y, x0, row);
                     next.lay(fog, y, x0, new);
                     super::motion_draw::pixels::blend(row, new, *there);
                 }
@@ -494,6 +499,7 @@ fn compose_top(x0: u32, y0: u32, x1: u32, y1: u32) {
         if t.keep < 256 {
             super::toplayer::step_back(row, t.keep);
         }
+        super::toplayer::lighten(row, lighter);
         if on {
             let (mut at, end) = (t.base + (y * 720 + x0) * 4, t.base + (y * 720 + x1) * 4);
             let mut to = 0;
@@ -1046,8 +1052,9 @@ pub fn show_drawn(beam: &mut Beam, covered: bool) -> bool {
             }
         }
     }
-    let gpu_dma = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[flip().back] };
-    let page = unsafe { if *core::ptr::addr_of!(MOVES) { 2 } else { PAGE } };
+    let gpu_dma = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[flip().back & 1] };
+    let moves = unsafe { *core::ptr::addr_of!(MOVES) };
+    let page = if moves { 2 } else { unsafe { PAGE } };
     clear_drawn();
     let began = sys::now_ns();
     show_with_flags(gpu_dma, page);

@@ -1709,13 +1709,14 @@ fn sync_voice(d: &mut Display, p: &mut Phone, flags: u32, title: &str, v_flags: 
 }
 
 #[test]
-fn header_uses_each_corners_background_and_reserves_contrast_on_orange() {
-    let split = ui::header_colors(|x, _| if x < W/2 { 0xff000000 } else { 0xffffffff }, [(0, 0); 2], ui::HeaderColors::INITIAL);
-    assert!(ui::luma(split.left) > 200 && ui::luma(split.right) < 60);
-    let orange = ui::header_colors(|_, _| 0xffff5a14, [(0, 0); 2], split);
+fn header_is_of_one_ink_and_reserves_contrast_on_orange() {
+    // (a dark half and a light one: it stays as it was, all of it)
+    let split = ui::header_colors(|x, _| if x < W/2 { 0xff000000 } else { 0xffffffff }, [(0, 0); 2], ui::HeaderColors::INITIAL).0;
+    assert!(split.left == split.right && ui::luma(split.left) < 60);
+    let orange = ui::header_colors(|_, _| 0xffff5a14, [(0, 0); 2], split).0;
     assert_ne!(orange.accent, 0xffff5a14);
     // only what lies right behind the print counts: a dark picture beside the time does not turn it white
-    let beside = ui::header_colors(|x, _| if (130..288).contains(&x) { 0xff000000 } else { 0xffffffff }, [(48, 116), (600, 674)], ui::HeaderColors::INITIAL);
+    let beside = ui::header_colors(|x, _| if (130..288).contains(&x) { 0xff000000 } else { 0xffffffff }, [(48, 116), (600, 674)], ui::HeaderColors::INITIAL).0;
     assert!(ui::luma(beside.left) < 60);
 }
 
@@ -1795,12 +1796,11 @@ fn studio_voice_follows_both_channels_and_clears_the_edges() {
     }
 }
 
-/// (25 December) A black key, or the frame of a phone, that ends behind the time: each part of its figures is printed in the
-/// ink that reads on what is right behind it, white on the black and black on the white, whether Display composes the rows
-/// itself or lays its own over the app's by the hardware's alpha.
+/// A black key, or the frame of a phone, that ends behind the time: its figures are in one ink, that which reads on the more of it, whether Display composes the rows itself or lays its own over the app's by the
+/// hardware's alpha. (From 25 to 28 December each part of them had the ink that reads right there: the owner saw the battery and Wi-Fi broken by a line as a page scrolled.)
 #[cfg(band_over_app)]
 #[test]
-fn the_time_reads_on_both_sides_of_a_dark_edge() {
+fn the_time_is_of_one_ink_on_a_dark_edge() {
     for alpha in [false, true] {
         let mut p = Phone::new();
         (p.layer_capable, p.layer_alpha) = (alpha, alpha);
@@ -1834,7 +1834,7 @@ fn the_time_reads_on_both_sides_of_a_dark_edge() {
                     on_light += (!is && luma < 60) as u32;
                 }
             }
-            assert!(on_dark > 40 && on_light > 40, "alpha {alpha} across {across}: {on_dark} px of white on the black, {on_light} px of black on the white");
+            assert!((on_dark > 40) != (on_light > 40) && on_dark.min(on_light) == 0, "alpha {alpha} across {across}: {on_dark} px of white on the black, {on_light} px of black on the white");
         }
     }
 }
@@ -2032,9 +2032,9 @@ fn the_band_steps_aside_for_the_top_edge() {
     assert!((0..W).all(|x| x.abs_diff(360) < 112 || !black(&p, x, 1)) && !black(&p, 330, 60) && !black(&p, 300, 30));
     // both sides alike
     assert!((0..BAND_H).all(|y| (0..112).all(|i| p.pixel(360 + i, y) == p.pixel(359 - i, y))));
-    // a word beside the camera: the time and the charge stay
+    // a word beside the camera: the time and the charge stay, and so does the black as it is at rest, under the edge's own (it is in the other plane, which may be a picture later or earlier)
     frame(&mut d, &mut p, 1);
-    assert!(ink(&p, 40, 150) && ink(&p, 600, 690) && !black(&p, 320, 1) && !black(&p, 360, 24), "what is black there is the edge's own");
+    assert!(ink(&p, 40, 150) && ink(&p, 600, 690) && black(&p, 320, 1) && black(&p, 360, 24));
     // a large thing over both: neither
     frame(&mut d, &mut p, 2);
     assert!(!ink(&p, 40, 150) && !ink(&p, 600, 690));
@@ -2050,9 +2050,8 @@ fn the_band_steps_aside_for_the_top_edge() {
     assert!(ink(&p, 40, 150) && ink(&p, 600, 690) && p.pixel(360, 24) == 0xffff_ffff);
 }
 
-/// A sign of the page that stands behind the time gives way to it; when the black comes down from the top there is nothing of it on that, nor of
-/// the paper that was laid over it, and once the black is gone again it gives way as before. (26 December: Home was still rolling as one
-/// pulled, and a white piece of a sign stayed in the black.)
+/// A sign of the page passes behind the time as it is (Display lays nothing on a page: how that goes out of sight up there it says itself, faceplate/edges.rs); when the black comes down from the top there is nothing of it on that,
+/// and once the black is gone again it is there as before. (26 December: Home was still rolling as one pulled, and a white piece of a sign stayed in the black.)
 #[cfg(band_over_app)]
 #[test]
 fn a_sign_behind_the_time_leaves_nothing_on_the_black() {
@@ -2080,9 +2079,9 @@ fn a_sign_behind_the_time_leaves_nothing_on_the_black() {
         }).collect()
     };
     let (with, without) = (play(true), play(false));
-    // at rest it has given way: what is seen is the time on the bare page
+    // at rest it is there, behind the time
     let differ = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 24).count();
-    assert!(differ(&with[0], &without[0]) < 40, "it gave way: {}", differ(&with[0], &without[0]));
+    assert!(differ(&with[0], &without[0]) > 300, "it passes as it is: {}", differ(&with[0], &without[0]));
     // on the black there is nothing of it, while the band is still going and when it is gone
     for (i, (a, b)) in with.iter().zip(&without).enumerate().filter(|(i, _)| (3..7).contains(i)) {
         let rows = if i == 3 || i == 6 { 40 } else { BAND_H as usize };

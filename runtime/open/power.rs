@@ -7,8 +7,8 @@
 //! Powering off is in Settings. The key's rules are in lock.rs.
 //!
 //! In /dev/violet/sys:
-//!   power off               Home and Settings: save /data and power down
-//!   power reboot            Home and Settings: save /data and warm reboot
+//!   power off               Home, Settings and the phone's top edge: save /data and power down
+//!   power reboot            the same three: save /data and warm reboot
 use alloc::string::String;
 
 use super::abi::*;
@@ -204,18 +204,17 @@ impl Runtime {
         // (somebody who has "At your thumb" or "From below" from the OS Store: she comes to the thumb, and what is chosen there opens her page. The top edge draws that, over whatever is in front:
         // apps/open/topedge/src/thumb.rs. While she talks already the key does what it always does.)
         if self.shell.top.shown() && !self.agent_on() && self.setting("fp.violet").is_some_and(|v| matches!(v.trim(), "thumb" | "below")) {
-            log!("power key held: she comes to the thumb");
             return self.top_news(String::from("thumb"));
         }
         self.shell.places.side.calls();
         self.summon_agent_voice_call(now);
     }
 
-    /// "power off" and "power reboot" in /dev/violet/sys (Home and Settings;
-    /// the policy also asks for the system capability).
+    /// "power off" and "power reboot" in /dev/violet/sys (Home, Settings and the phone's
+    /// top edge; the policy also asks for the system capability).
     pub fn power_command(&mut self, i: usize, words: &mut core::str::SplitWhitespace) -> String {
         let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
-        if path != HOME_APP && path != super::wifi::SETTINGS_APP {
+        if path != HOME_APP && path != super::wifi::SETTINGS_APP && !self.is_top(i) {
             return String::from("error not allowed\n");
         }
         match (words.next(), words.next()) {

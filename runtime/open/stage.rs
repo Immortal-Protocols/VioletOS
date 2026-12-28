@@ -3,7 +3,7 @@
 //! the screen and nothing of seL4 is here (moving.rs joins it to them), so the host's films run it
 //! as the phone does (tests/integration/scenarios/closing.rs).
 use super::app_motion::{Look, Motion, Tile, GAP};
-use super::motion_draw::{box_tone, curtain::Curtain, draw, focus, Away, Behind, Flat, Focus, Frame, HalfState, Last, Readers, Rect, Sign, Window, AWAY, CIRCLE, CURVE, HH, HW};
+use super::motion_draw::{pixels, box_tone, curtain::Curtain, draw, focus, Away, Behind, Flat, Focus, Frame, HalfState, Last, Readers, Rect, Sign, Window, AWAY, CIRCLE, CURVE, HH, HW, W};
 use alloc::vec::Vec;
 
 /// Closings that may go on under a movement (each has its sign away from Home, as it has).
@@ -39,6 +39,18 @@ impl Half {
         }
         self.state.step(&mut self.px, page.owner, page.frame, page.of, rows)
     }
+
+    /// Whether `page` is another one by now than was handed over: every twentieth of its rows is looked at. (Its rows stay out of the caller's frame.)
+    #[inline(never)]
+    fn is_unlike(&self, page: &Page) -> bool {
+        let (mut rows, mut small) = ([[0u32; W]; 2], [0u32; HW]);
+        (10..HH).step_by(20).any(|r| {
+            page.of.read(2 * r, 0, &mut rows[0]);
+            page.of.read(2 * r + 1, 0, &mut rows[1]);
+            pixels::halve_row(&rows[0], &rows[1], &mut small);
+            small[..] != self.px[r * HW..(r + 1) * HW]
+        })
+    }
 }
 
 /// What came of a frame.
@@ -71,10 +83,14 @@ pub struct Stage {
     /// draws it on, back up from its press), of which application, and the tone of its box.
     sign: Vec<u32>,
     sign_of: u32,
+    /// How wide and high it was then: its place is another one meanwhile, if it was pressed and the window has been on its way home since.
+    sign_is: (i32, i32),
     tone: u32,
     readers: Readers,
     /// The black round the camera is there, as it is at rest (topedge.rs): a black page that goes up runs into it.
     pub drop: bool,
+    /// The application of the window on top is at work just now, and may be drawing in its page (moving.rs `at_work`).
+    pub at_work: bool,
 }
 
 fn rect(t: Tile) -> Rect {
@@ -217,6 +233,19 @@ impl Stage {
         self.halves.iter().find(|h| h.state.is_all_of(owner, frame)).map(|h| &h.px[..HW * HH])
     }
 
+    /// The application of a window that moves, or is about to, hands `part` of its `page` over, and does not draw while it does. That page is kept half its size as it is now, whole. (All applications draw straight into the page that a movement
+    /// reads. What is small of that is kept as it is, `Parts`; one that draws all of it anew was seen half done: its ground first, its keys and pills last. They were gone for a picture or two, 28 December, the owner: "sometimes when
+    /// opening apps buttons and pills etc flash".)
+    pub fn handed(&mut self, page: &Page, part: Rect) {
+        let part = part.on_glass(0);
+        let half = self.half(page.owner);
+        if half.state.as_handed(page.owner) {
+            half.state.again(&mut half.px, page.frame, page.of, part.y as usize / 2..(part.y + part.h + 1) as usize / 2);
+        } else {
+            half.step(page, HH);
+        }
+    }
+
     /// No window moves.
     pub fn rest(&mut self) {
         self.under.clear();
@@ -257,7 +286,8 @@ impl Stage {
     pub fn presented(&mut self, pid: u32, part: Rect, behind: Option<u32>) {
         if pid == self.behind_of {
             self.stale = true;
-            if part.w * part.h * 6 > Rect::GLASS.w * Rect::GLASS.h {
+            // (by its rows, which are what it takes to read them again: a tile as wide as Home is no more of them than one half as wide)
+            if part.h * 4 > Rect::GLASS.h {
                 self.behind.forget();
             }
             self.again = Some(self.again.map_or(part, |a| a.with(part)));
@@ -284,6 +314,7 @@ impl Stage {
         for (y, row) in self.sign.chunks_exact_mut(w).enumerate() {
             home.read((tile.y + y as i32).clamp(0, Rect::GLASS.h - 1) as usize, tile.x as usize, row);
         }
+        self.sign_is = (w as i32, h as i32);
         self.tone = box_tone(&Flat { px: &self.sign, w }, Rect { x: 0, y: 0, w: tile.w, h: tile.h });
         self.sign_of = owner;
     }
@@ -326,7 +357,10 @@ impl Stage {
         }
         let look = motion.look();
         // (the page small, a part a frame where it was not made ready)
-        let small = look.half && pages.last().copied().flatten().is_some_and(|p| self.half(motion.owner).step(&p, HH / 4));
+        // (while its application draws in it, as it was last handed over: half its size, which is not seen in what moves for a picture or two)
+        let page = pages.last().copied().flatten();
+        let held = self.at_work && page.is_some_and(|p| { let half = self.half(motion.owner); half.state.as_handed(p.owner) && (look.half || half.is_unlike(&p)) });
+        let small = held || look.half && page.is_some_and(|p| self.half(motion.owner).step(&p, HH / 4));
         let mut looks = [Look::NONE; AWAY];
         let mut away: Away = [None; AWAY];
         let movers = || self.under.iter().chain([motion]);
@@ -344,7 +378,9 @@ impl Stage {
             }
         }
         let focus = self.behind.show(back.of, focus, &away);
-        let sign_px = Flat { px: &self.sign, w: motion.tile.w.max(1) as usize };
+        // (as large as it was taken. Read as large as its place is now, the picture was sheared, and past its end the runtime stopped, and the phone with it: an app opened, sent home and touched again before it was there)
+        let (sign_w, sign_h) = self.sign_is;
+        let sign_px = Flat { px: &self.sign, w: sign_w.max(1) as usize };
         let mut windows = Vec::new();
         if windows.try_reserve(3 * (UNDER + 1)).is_err() {
             return Drawn::Nothing;
@@ -358,12 +394,12 @@ impl Stage {
                 let name_rows = if m.onto { 0 } else { m.tile.name_rows() };
                 let home = if m.onto { back.of } else { home };
                 if top && !m.home && self.sign_of == m.owner {
-                    Sign { of: &sign_px, at: Rect { x: 0, y: 0, w: m.tile.w, h: m.tile.h }, corner, name_rows, tone: self.tone }
+                    Sign { of: &sign_px, at: Rect { x: 0, y: 0, w: sign_w, h: sign_h }, corner, name_rows, tone: self.tone }
                 } else {
                     Sign { of: home, at: rect(m.tile), corner, name_rows, tone: box_tone(home, rect(m.tile)) }
                 }
             });
-            let half = self.halves.iter().find(|h| l.half && h.state.whole_of(m.owner) && (small || !top));
+            let half = self.halves.iter().find(|h| (l.half || held && top) && h.state.whole_of(m.owner) && (small || !top));
             let page = pages.get(k).copied().flatten();
             let half = half.map(|h| Flat { px: &h.px, w: HW });
             if m.onto && sign.is_some() {

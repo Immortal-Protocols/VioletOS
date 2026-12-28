@@ -32,6 +32,11 @@ impl Fog {
         (deep > 0).then(|| Fog { at: if at == Self::ALL { at } else { at.clamp(-4 * Self::HALF, 4 * H as i32) }, deep: (deep as u32).min(Self::DEEP), milk: milk.clamp(0, 256) as u32 })
     }
 
+    /// The same, and all of the page lighter by so much (toplayer.rs `lighten`): with the milk that is in it anyway, in one go. None: it is not out of focus everywhere alike, and is made lighter by itself.
+    pub fn lighter(self, by: u32) -> Option<Fog> {
+        (self.at == Self::ALL).then(|| Fog { milk: self.milk + by - (self.milk * by + 128) / 256, ..self })
+    }
+
     /// From which row to which there is anything of it.
     pub fn rows(&self) -> [u32; 2] {
         if self.at == Self::ALL {

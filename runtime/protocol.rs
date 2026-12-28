@@ -802,13 +802,16 @@ pub const fn sync_ground(value: u32) -> Option<u32> {
     }
 }
 /// The band's status word (SYNC data[24..28]; system/compositor/status_band.rs `paint_over`,
-/// runtime/open/trusted_ui.rs `band_status`), past the minute (0..16), Wi-Fi (16), the battery
+/// runtime/open/trusted_ui.rs `band_status`), past the minute (0..14) and what is in the battery (14, 15), Wi-Fi (16), the battery
 /// (17, its charge 18..25) and the mobile signal (25..28): the data goes over the mobile network,
 /// LTE ("LTE" after the bars); the battery is charging (the bolt); the radio has no SIM ("No
 /// SIM" where the bars stand). Bit 31: the word is valid.
 pub const BAND_LTE: u32 = 1 << 28;
 pub const BAND_CHARGING: u32 = 1 << 29;
 pub const BAND_NO_SIM: u32 = 1 << 30;
+/// No figure in the battery; or the figure while it charges too, and a small bolt beside it.
+pub const BAND_PLAIN: u32 = 1 << 14;
+pub const BAND_BOTH: u32 = 1 << 15;
 pub const SCREEN_MODE: u32 = 3;
 pub const ST_LOCKED: u32 = 1 << 8;
 pub const ST_OPENED: u32 = 1 << 9;

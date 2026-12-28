@@ -172,6 +172,17 @@ impl HalfState {
         self.whole
     }
 
+    /// `rows` of `src`, the app's `frame`th, were handed over, and nothing else of it changed: they are made again.
+    pub fn again(&mut self, px: &mut [u32], frame: u32, src: &dyn Frame, rows: core::ops::Range<usize>) {
+        halve(src, px, rows.start.min(HH)..rows.end.min(HH));
+        self.frame = frame;
+    }
+    /// All of a frame of app `owner`'s is in it, whichever: it may be drawn from.
+    pub fn as_handed(&mut self, owner: u32) -> bool {
+        self.whole |= self.is_of(owner) && self.rows >= HH;
+        self.whole_of(owner) && self.rows >= HH
+    }
+
     /// The window is not small (or there is none): the next use draws from the copy only once it
     /// is whole for that use (made again if the app drew since; at once if it did not).
     pub fn rest(&mut self) {
