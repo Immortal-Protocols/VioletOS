@@ -173,6 +173,9 @@ pub struct Status {
     pub vpn: String,
     pub usb_phase: Option<u32>,
     pub bt_on: bool,
+    /// This phone has a Bluetooth controller (the runtime's `bluetooth` line, `here=1`): it may
+    /// be off. Without one Studio shows Bluetooth as what is not built yet.
+    pub bt_here: bool,
     pub bt_open: bool,
     pub bt_bonds: usize,
     pub shield_known: bool,
