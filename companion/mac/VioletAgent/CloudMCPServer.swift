@@ -184,6 +184,18 @@ enum CloudPathSandbox {
 
     static let requiredPathTools: Set<String> = ["Read", "Edit", "Write", "MultiEdit"]
     static let optionalPathTools: Set<String> = ["Glob", "Grep", "LS"]
+    static let antigravityReadOnlyTools: Set<String> = [
+        "read_file", "view_file", "view_file_outline", "view_code_item",
+        "list_dir", "find_by_name", "grep_search",
+    ]
+    static var antigravityMCPSchemaDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity-cli/mcp", isDirectory: true)
+    }
+    private static let literalPathKeys: Set<String> = [
+        "Path", "AbsolutePath", "File", "DirectoryPath", "SearchDirectory",
+        "SearchPath", "TargetFile", "Cwd", "file_path", "path", "directory", "cwd",
+    ]
     private static let allowedSystemBinaryPrefixes = ["/usr/bin/", "/bin/", "/opt/homebrew/bin/", "/usr/local/bin/"]
     private static let allowedSystemFiles: Set<String> = ["/dev/null"]
 
@@ -255,9 +267,238 @@ enum CloudPathSandbox {
     private static func isAllowedSystemBinary(_ token: String, denied: [String]) -> Bool {
         guard token.hasPrefix("/"), !token.contains(".."), !token.contains("\0") else { return false }
         if allowedSystemFiles.contains(token) { return true }
-        guard allowedSystemBinaryPrefixes.contains(where: { token.hasPrefix($0) }) else { return false }
+        var prefixes = allowedSystemBinaryPrefixes
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            prefixes.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers").standardizedFileURL.path + "/")
+        }
+        guard prefixes.contains(where: { token.hasPrefix($0) }) else { return false }
         let resolved = resolveAncestors(URL(fileURLWithPath: token))
         return !denied.contains { under(resolved, $0) }
+    }
+
+    /// Quote-aware POSIX shell tokenizer for sandbox inspection.
+    /// Preserves spaces inside `'...'`, `"..."`, and `\ ` escapes, splits unquoted shell
+    /// separators (`;`, `|`, `&`, `(`, `)`, `<`, `>`, `` ` ``), recursively tokenizes `$(...)`
+    /// and `` `...` `` command substitutions inside double quotes, and returns `nil` (fail closed)
+    /// on NUL bytes, unclosed quotes, unclosed substitutions, or trailing bare backslashes.
+    static func tokenizeShell(_ raw: String) -> [String]? {
+        guard !raw.contains("\0") else { return nil }
+        let chars = Array(raw)
+        let n = chars.count
+        var i = 0
+        var tokens: [String] = []
+        var cur = ""
+        var inToken = false
+        let separators: Set<Character> = [";", "|", "&", "(", ")", "<", ">", "`"]
+
+        func flush() {
+            if inToken {
+                tokens.append(cur)
+                cur = ""
+                inToken = false
+            }
+        }
+
+        while i < n {
+            let ch = chars[i]
+            if ch.isWhitespace {
+                flush()
+                i += 1
+            } else if separators.contains(ch) {
+                flush()
+                i += 1
+            } else if ch == "\\" {
+                guard i + 1 < n else { return nil }
+                inToken = true
+                cur.append(chars[i + 1])
+                i += 2
+            } else if ch == "'" {
+                inToken = true
+                i += 1
+                var closed = false
+                while i < n {
+                    if chars[i] == "'" {
+                        closed = true
+                        i += 1
+                        break
+                    }
+                    cur.append(chars[i])
+                    i += 1
+                }
+                guard closed else { return nil }
+            } else if ch == "\"" {
+                inToken = true
+                i += 1
+                var closed = false
+                while i < n {
+                    let c = chars[i]
+                    if c == "\"" {
+                        closed = true
+                        i += 1
+                        break
+                    } else if c == "\\" {
+                        guard i + 1 < n else { return nil }
+                        let next = chars[i + 1]
+                        if next == "\"" || next == "\\" || next == "$" || next == "`" || next == "\n" {
+                            cur.append(next)
+                        } else {
+                            cur.append("\\")
+                            cur.append(next)
+                        }
+                        i += 2
+                    } else if c == "$" && i + 1 < n && chars[i + 1] == "(" {
+                        // Recursively inspect `$(...)` command substitution inside double quotes.
+                        i += 2
+                        var depth = 1
+                        var inner = ""
+                        var inSingle = false
+                        var inDouble = false
+                        while i < n && depth > 0 {
+                            let sc = chars[i]
+                            if inSingle {
+                                if sc == "'" { inSingle = false }
+                                inner.append(sc)
+                                i += 1
+                            } else if inDouble {
+                                if sc == "\\" && i + 1 < n {
+                                    inner.append(sc)
+                                    inner.append(chars[i + 1])
+                                    i += 2
+                                    continue
+                                }
+                                if sc == "\"" { inDouble = false }
+                                inner.append(sc)
+                                i += 1
+                            } else {
+                                if sc == "\\" && i + 1 < n {
+                                    inner.append(sc)
+                                    inner.append(chars[i + 1])
+                                    i += 2
+                                    continue
+                                }
+                                if sc == "'" { inSingle = true; inner.append(sc); i += 1; continue }
+                                if sc == "\"" { inDouble = true; inner.append(sc); i += 1; continue }
+                                if sc == "(" { depth += 1; inner.append(sc); i += 1; continue }
+                                if sc == ")" {
+                                    depth -= 1
+                                    if depth > 0 { inner.append(sc) }
+                                    i += 1
+                                    continue
+                                }
+                                inner.append(sc)
+                                i += 1
+                            }
+                        }
+                        guard depth == 0, let subTokens = tokenizeShell(inner) else { return nil }
+                        flush()
+                        tokens.append(contentsOf: subTokens)
+                        inToken = true
+                    } else if c == "`" {
+                        // Recursively inspect backtick command substitution inside double quotes.
+                        i += 1
+                        var inner = ""
+                        var subClosed = false
+                        while i < n {
+                            let sc = chars[i]
+                            if sc == "\\" && i + 1 < n {
+                                let next = chars[i + 1]
+                                if next == "`" || next == "\\" || next == "$" {
+                                    inner.append(next)
+                                } else {
+                                    inner.append("\\")
+                                    inner.append(next)
+                                }
+                                i += 2
+                                continue
+                            }
+                            if sc == "`" {
+                                subClosed = true
+                                i += 1
+                                break
+                            }
+                            inner.append(sc)
+                            i += 1
+                        }
+                        guard subClosed, let subTokens = tokenizeShell(inner) else { return nil }
+                        flush()
+                        tokens.append(contentsOf: subTokens)
+                        inToken = true
+                    } else {
+                        cur.append(c)
+                        i += 1
+                    }
+                }
+                guard closed else { return nil }
+            } else {
+                inToken = true
+                cur.append(ch)
+                i += 1
+            }
+        }
+        flush()
+        return tokens
+    }
+
+    /// Validates Antigravity read-only filesystem tools (`read_file`, `view_file`, `list_dir`,
+    /// `find_by_name`, `grep_search`, etc.) against explicit literal-path arguments so macOS paths
+    /// with spaces, search queries containing apostrophes/quotes, and read-only roots (such as
+    /// `~/.gemini/antigravity-cli/mcp` and reference OS sources) work without granting write access.
+    static func authorizeAntigravityReadOnlyTool(
+        name: String,
+        input: [String: Any],
+        workspace: URL,
+        additionalReadRoots: [URL],
+        deniedDirectories: [URL],
+        requireAbsolutePath: Bool = false
+    ) -> Bool {
+        guard antigravityReadOnlyTools.contains(name) else { return false }
+        let pathKey: String
+        switch name {
+        case "read_file": pathKey = "Path"
+        case "view_file", "view_file_outline": pathKey = "AbsolutePath"
+        case "view_code_item": pathKey = "File"
+        case "list_dir": pathKey = "DirectoryPath"
+        case "find_by_name": pathKey = "SearchDirectory"
+        case "grep_search": pathKey = "SearchPath"
+        default: return false
+        }
+        let targetKeys = literalPathKeys.filter { input[$0] != nil }
+        guard targetKeys == [pathKey],
+              let rawPath = input[pathKey] as? String,
+              !rawPath.isEmpty,
+              (!requireAbsolutePath || rawPath.hasPrefix("/") || rawPath.hasPrefix("~")),
+              isPathAuthorized(rawPath, workspace: workspace, additionalWriteRoots: additionalReadRoots, deniedDirectories: deniedDirectories) else {
+            return false
+        }
+        func isSafeRelativePattern(_ pattern: String) -> Bool {
+            !pattern.contains("\0")
+                && !pattern.hasPrefix("/")
+                && !pattern.hasPrefix("~")
+                && pattern != ".."
+                && !pattern.contains("../")
+                && !pattern.contains("/..")
+        }
+        for (key, value) in input where key != pathKey {
+            if name == "grep_search", key == "Query" {
+                guard let q = value as? String, !q.contains("\0") else { return false }
+                continue
+            }
+            if (name == "grep_search" && key == "Includes")
+                || (name == "find_by_name" && (key == "Pattern" || key == "Excludes" || key == "Extensions")) {
+                if let s = value as? String {
+                    guard isSafeRelativePattern(s) else { return false }
+                } else if let arr = value as? [String] {
+                    guard arr.allSatisfy(isSafeRelativePattern) else { return false }
+                } else {
+                    return false
+                }
+                continue
+            }
+            if argumentsEscapeAuthorizedRoots(value, workspace: workspace, additionalWriteRoots: additionalReadRoots, deniedDirectories: deniedDirectories) {
+                return false
+            }
+        }
+        return true
     }
 
     /// `write_file`'s source text is data, not another filesystem access. Validate its target using
@@ -316,17 +557,20 @@ enum CloudPathSandbox {
         allowSystemBinaries: Bool = false
     ) -> Bool {
         let denied = normalizedDeniedRoots(deniedDirectories: deniedDirectories)
-        let trim = CharacterSet(charactersIn: "\"'`;,()[]{}")
+        let trim = CharacterSet(charactersIn: "\"'`;,[]{}")
         let redirPrefix = CharacterSet(charactersIn: "<>&0123456789")
+        let pathEmbeddedSeparators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ";|&<>\"'`"))
+        let embeddedSeparators = pathEmbeddedSeparators.union(CharacterSet(charactersIn: "()"))
 
-        func tokenEscapes(_ rawToken: String) -> Bool {
-            var c = rawToken.trimmingCharacters(in: trim)
+        func singlePieceEscapes(_ rawPiece: String, requireExplicitPrefix: Bool = false) -> Bool {
+            var c = rawPiece.trimmingCharacters(in: trim)
             if c.isEmpty || c.contains("://") { return false }
             if c.hasPrefix(">") || c.hasPrefix("<") || c.hasPrefix("1>") || c.hasPrefix("2>") || c.hasPrefix("&>") {
                 c = String(c.drop(while: { ch in ch.unicodeScalars.allSatisfy { redirPrefix.contains($0) } })).trimmingCharacters(in: trim)
             }
             guard !c.isEmpty else { return false }
-            if c.hasPrefix("/") || c.hasPrefix("~") || c == ".." || c.contains("../") || c.contains("/..") || c.contains("/") {
+            let isExplicit = c.hasPrefix("/") || c.hasPrefix("~") || c == ".." || c.contains("../") || c.contains("/..")
+            if isExplicit || (!requireExplicitPrefix && c.contains("/")) {
                 if allowSystemBinaries && isAllowedSystemBinary(c, denied: denied) { return false }
                 return !isPathAuthorized(c, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)
             }
@@ -339,21 +583,87 @@ enum CloudPathSandbox {
             return false
         }
 
-        func inspect(_ node: Any) -> Bool {
-            if let s = node as? String {
-                if s.contains("\0") { return true }
-                if !s.contains(where: \.isWhitespace) && tokenEscapes(s) { return true }
-                for tok in s.split(whereSeparator: \.isWhitespace) {
-                    let raw = String(tok)
-                    if tokenEscapes(raw) { return true }
-                    if let eq = raw.firstIndex(of: "=") {
-                        let rhs = String(raw[raw.index(after: eq)...])
-                        if tokenEscapes(rhs) { return true }
+        func tokenEscapes(_ rawToken: String, depth: Int = 0) -> Bool {
+            let trimmed = rawToken.trimmingCharacters(in: trim)
+            if trimmed.isEmpty || trimmed.contains("://") { return false }
+            let hasWhitespace = trimmed.contains(where: \.isWhitespace)
+            let hasEmbeddedDelims = trimmed.unicodeScalars.contains { embeddedSeparators.contains($0) }
+            if !hasWhitespace && !hasEmbeddedDelims {
+                return singlePieceEscapes(trimmed)
+            }
+            // A quoted or escaped token containing whitespace or delimiters (for example a macOS path under
+            // `~/Library/Application Support/Violet Agent/...` or an inline script `python3 -c 'open("/etc/passwd")'`).
+            let startsLikeExplicitPath = trimmed.hasPrefix("/") || trimmed.hasPrefix("~")
+            let wholeLooksLikePath = startsLikeExplicitPath
+                || trimmed == ".." || trimmed.contains("../") || trimmed.contains("/..") || trimmed.contains("/")
+            if startsLikeExplicitPath && !singlePieceEscapes(trimmed) {
+                // Still inspect embedded sub-pieces after the leading path segment so strings like
+                // `"/ws/ok /etc/passwd"` or `"/ws/ok;cat /etc/passwd"` cannot smuggle an outside path,
+                // while preserving literal parentheses inside directory names like `My App (v2)/file.rs`.
+                let pieces = trimmed.components(separatedBy: pathEmbeddedSeparators).filter { !$0.isEmpty }
+                for piece in pieces.dropFirst() {
+                    if singlePieceEscapes(piece, requireExplicitPrefix: true) { return true }
+                    if let eq = piece.firstIndex(of: "=") {
+                        let rhs = String(piece[piece.index(after: eq)...])
+                        if singlePieceEscapes(rhs, requireExplicitPrefix: true) { return true }
                     }
                 }
                 return false
             }
-            if let d = node as? [String: Any] { return d.values.contains(where: inspect) }
+            if !startsLikeExplicitPath && wholeLooksLikePath && singlePieceEscapes(trimmed) {
+                return true
+            }
+            // If the quoted payload looks like a nested command containing quotes (e.g. `sh -c 'cat "/etc/passwd"'`),
+            // recursively tokenize it when valid; otherwise fall back to scanning embedded sub-pieces.
+            if depth < 2, (trimmed.contains("\"") || trimmed.contains("'")), let nested = tokenizeShell(trimmed) {
+                for tok in nested {
+                    if tokenEscapes(tok, depth: depth + 1) { return true }
+                    if let eq = tok.firstIndex(of: "=") {
+                        let rhs = String(tok[tok.index(after: eq)...])
+                        if tokenEscapes(rhs, depth: depth + 1) { return true }
+                    }
+                }
+                return false
+            }
+            let pieces = trimmed.components(separatedBy: embeddedSeparators).filter { !$0.isEmpty }
+            for piece in pieces {
+                if singlePieceEscapes(piece, requireExplicitPrefix: true) { return true }
+                if let eq = piece.firstIndex(of: "=") {
+                    let rhs = String(piece[piece.index(after: eq)...])
+                    if singlePieceEscapes(rhs, requireExplicitPrefix: true) { return true }
+                }
+            }
+            return false
+        }
+
+        func inspect(_ node: Any) -> Bool {
+            if let s = node as? String {
+                if s.contains("\0") { return true }
+                guard let tokens = tokenizeShell(s) else { return true }
+                for raw in tokens {
+                    if let eq = raw.firstIndex(of: "=") {
+                        let lhs = String(raw[..<eq])
+                        let rhs = String(raw[raw.index(after: eq)...])
+                        if tokenEscapes(lhs) || tokenEscapes(rhs) { return true }
+                    } else if tokenEscapes(raw) {
+                        return true
+                    }
+                }
+                return false
+            }
+            if let d = node as? [String: Any] {
+                for (key, val) in d {
+                    if literalPathKeys.contains(key), let path = val as? String {
+                        if path.contains("\0") { return true }
+                        if !isPathAuthorized(path, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories) {
+                            return true
+                        }
+                        continue
+                    }
+                    if inspect(val) { return true }
+                }
+                return false
+            }
             if let a = node as? [Any] { return a.contains(where: inspect) }
             return false
         }

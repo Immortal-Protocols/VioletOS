@@ -16,6 +16,7 @@ enum AntigravityHost {
         testModelNormalizationAndSelection()
         testCrossAccountBoundaryIsolation()
         testPathSandboxHardening()
+        testReadOnlyToolAuthorizationAndLiveBuilderPermissions()
         testEditFilePermissionPayload()
         testWriteFilePermissionPayload()
         testLiveWriteFilePermission()
@@ -23,6 +24,7 @@ enum AntigravityHost {
         testBuilderChoiceAndReadiness()
         testLiveACPAgainstFakeServer()
         testRPCTimeoutAndStatusTimeoutCleanup()
+        testIdleResettingPromptTimeout()
         print("AntigravityHost: ok")
     }
 
@@ -319,6 +321,160 @@ enum AntigravityHost {
         expect(!blocked(["Path": workspace.appendingPathComponent("python/tally/main.py").path]), "allows workspace file")
         expect(!blocked(["Path": osRoot.appendingPathComponent("apps/open/home/src/main.rs").path]), "allows additionalWriteRoots")
         expect(!blocked(["CommandLine": "cargo test -p tally"]), "allows benign command without denied paths")
+
+        // macOS Application Support / .app style paths with spaces must work without opening escapes.
+        let spacedWorkspace = root.appendingPathComponent("Application Support/Violet Agent/devices/phone/workspace")
+        try? fm.createDirectory(at: spacedWorkspace, withIntermediateDirectories: true)
+        let spacedSymlink = spacedWorkspace.appendingPathComponent("sneaky-link")
+        try? fm.createSymbolicLink(at: spacedSymlink, withDestinationURL: denied)
+        let spacedManifest = spacedWorkspace.appendingPathComponent("Cargo.toml").path
+        let escapedManifest = spacedManifest.replacingOccurrences(of: " ", with: "\\ ")
+        func spacedBlocked(_ args: [String: Any]) -> Bool {
+            CloudPathSandbox.argumentsEscapeAuthorizedRoots(
+                args,
+                workspace: spacedWorkspace,
+                additionalWriteRoots: [osRoot],
+                deniedDirectories: [denied, fm.homeDirectoryForCurrentUser.appendingPathComponent(".chariot")],
+                allowSystemBinaries: true
+            )
+        }
+        expect(!spacedBlocked(["Path": spacedManifest]), "allows literal Path containing spaces")
+        expect(!spacedBlocked(["Cwd": spacedWorkspace.path, "CommandLine": "cargo build"]), "allows literal Cwd containing spaces")
+        expect(!spacedBlocked(["CommandLine": "cargo build --manifest-path \"\(spacedManifest)\""]), "allows double-quoted path with spaces")
+        expect(!spacedBlocked(["CommandLine": "cat \"\(spacedWorkspace.appendingPathComponent("My App (v2)/main.rs").path)\""]), "allows quoted authorized path containing parentheses")
+        expect(!spacedBlocked(["CommandLine": "cargo build --manifest-path='\(spacedManifest)'"]), "allows single-quoted flag=path with spaces")
+        expect(!spacedBlocked(["CommandLine": "cargo build --manifest-path=\"\(spacedManifest)\""]), "allows double-quoted flag=path with spaces")
+        expect(!spacedBlocked(["CommandLine": "cat \(escapedManifest)"]), "allows backslash-escaped spaces in authorized path")
+        expect(!spacedBlocked(["CommandLine": "git commit -m \"don't break apps/focus\""]), "allows apostrophe inside double-quoted argument")
+        expect(!spacedBlocked(["CommandLine": "cargo test 2>/dev/null"]), "allows /dev/null redirection")
+
+        // Adversarial bypasses must remain blocked.
+        expect(spacedBlocked(["CommandLine": "cat \"\(spacedManifest)\" /etc/passwd"]), "blocks trailing outside path after quoted workspace path")
+        expect(spacedBlocked(["CommandLine": "cat \"\(spacedManifest)\";cat /etc/passwd"]), "blocks semicolon-chained outside path")
+        expect(spacedBlocked(["CommandLine": "echo \"$(cat /etc/passwd)\""]), "blocks $() command substitution inside double quotes")
+        expect(spacedBlocked(["CommandLine": "echo \"\(spacedManifest) $(cat /etc/passwd)\""]), "blocks mixed authorized path + $() command substitution")
+        expect(spacedBlocked(["CommandLine": "echo \"`cat /etc/passwd`\""]), "blocks backtick command substitution inside double quotes")
+        expect(spacedBlocked(["CommandLine": "sh -c \"cat /etc/passwd\""]), "blocks outside path inside sh -c double quotes")
+        expect(spacedBlocked(["CommandLine": "sh -c 'cat \"/etc/passwd\"'"]), "blocks nested quoted outside path")
+        expect(spacedBlocked(["CommandLine": "python3 -c 'print(open(\"/etc/passwd\").read())'"]), "blocks outside path inside inline python")
+        expect(spacedBlocked(["CommandLine": "cat \"\(spacedManifest) /etc/passwd\""]), "blocks smuggled outside path inside quoted authorized prefix")
+        expect(spacedBlocked(["CommandLine": "cat \"\(spacedManifest)"]), "fails closed on unclosed double quote")
+        expect(spacedBlocked(["CommandLine": "cat '\(spacedManifest)"]), "fails closed on unclosed single quote")
+        expect(spacedBlocked(["CommandLine": "cat \"\(spacedSymlink.path)/auth.json\""]), "blocks quoted symlink escaping into denied dir")
+        expect(spacedBlocked(["CommandLine": "cat \"\(denied.path)/auth.json\""]), "blocks quoted denied path")
+    }
+
+    private static func testReadOnlyToolAuthorizationAndLiveBuilderPermissions() {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("violet-agy-ro-\(UUID().uuidString)")
+        let workspace = root.appendingPathComponent("Application Support/Violet Agent/workspace")
+        let readOnlyRepo = root.appendingPathComponent("VioletOS")
+        let repoDenied = readOnlyRepo.appendingPathComponent("build/agent-workspace")
+        try! fm.createDirectory(at: workspace, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: readOnlyRepo.appendingPathComponent("apps/open/notes/src"), withIntermediateDirectories: true)
+        try! fm.createDirectory(at: repoDenied, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let mcpDir = CloudPathSandbox.antigravityMCPSchemaDirectory
+        let mcpSchema = mcpDir.appendingPathComponent("violet/emulator_screenshot.json").path
+        let repoNote = readOnlyRepo.appendingPathComponent("apps/open/notes/src/main.rs").path
+        let wsFile = workspace.appendingPathComponent("src/main.rs").path
+        let readRoots = [readOnlyRepo, mcpDir]
+
+        expect(
+            CloudPathSandbox.authorizeAntigravityReadOnlyTool(
+                name: "read_file", input: ["Path": wsFile, "StartLine": 1, "EndLine": 50],
+                workspace: workspace, additionalReadRoots: readRoots, deniedDirectories: [repoDenied]
+            ),
+            "read_file allows spaced workspace path"
+        )
+        expect(
+            CloudPathSandbox.authorizeAntigravityReadOnlyTool(
+                name: "read_file", input: ["Path": mcpSchema],
+                workspace: workspace, additionalReadRoots: readRoots, deniedDirectories: [repoDenied]
+            ),
+            "read_file allows lazy-loaded Antigravity MCP schema directory"
+        )
+        expect(
+            CloudPathSandbox.authorizeAntigravityReadOnlyTool(
+                name: "grep_search", input: ["SearchPath": readOnlyRepo.path, "Query": "don't panic", "Includes": ["*.rs"]],
+                workspace: workspace, additionalReadRoots: readRoots, deniedDirectories: [repoDenied]
+            ),
+            "grep_search allows reference repo read and apostrophe in Query"
+        )
+        expect(
+            !CloudPathSandbox.authorizeAntigravityReadOnlyTool(
+                name: "read_file", input: ["Path": repoDenied.appendingPathComponent("secret").path],
+                workspace: workspace, additionalReadRoots: readRoots, deniedDirectories: [repoDenied]
+            ),
+            "narrower denied subtree inside read-only repo stays denied"
+        )
+        expect(
+            !CloudPathSandbox.authorizeAntigravityReadOnlyTool(
+                name: "read_file", input: ["Path": fm.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/credentials.json").path],
+                workspace: workspace, additionalReadRoots: readRoots, deniedDirectories: [repoDenied]
+            ),
+            "sibling files under ~/.gemini outside antigravity-cli/mcp stay denied"
+        )
+        expect(
+            !CloudPathSandbox.authorizeAntigravityReadOnlyTool(
+                name: "find_by_name", input: ["SearchDirectory": workspace.path, "Pattern": "../../etc/passwd"],
+                workspace: workspace, additionalReadRoots: readRoots, deniedDirectories: [repoDenied]
+            ),
+            "find_by_name blocks parent traversal in Pattern"
+        )
+
+        // Live ACP permission check for builder vs read-only chat.
+        let fake = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("voice/violet_voice/tests/fake_antigravity_acp.py")
+        let builder = Antigravity("builder", workspace: workspace, instructions: "", tools: [
+            ["type": "function", "name": "emulator_screenshot", "description": "Screen", "inputSchema": ["type": "object", "properties": [String: Any]()]]
+        ], sandbox: "workspace-write")
+        builder.additionalReadRoots = [readOnlyRepo]
+        builder.deniedDirectories = [repoDenied]
+        var started = false
+        builder.start(login: AntigravityLogin(binary: fake.path), account: { _ in }, ready: { err in
+            expect(err == nil, "builder permission fixture starts: \(err ?? "")")
+            started = true
+        })
+        let startLimit = Date().addingTimeInterval(5)
+        while !started && Date() < startLimit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        expect(started, "builder permission fixture ready")
+
+        func checkPermission(_ client: Antigravity, name: String, args: [String: Any], expected: String, label: String) {
+            var outcome: String? = nil
+            client.onMessage = { _, words in outcome = words }
+            let data = try! JSONSerialization.data(withJSONObject: ["name": name, "args": args])
+            client.say("TRIGGER_PERMISSION:" + String(data: data, encoding: .utf8)!)
+            let limit = Date().addingTimeInterval(5)
+            while outcome == nil && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            expect(outcome == "PERMISSION_OUTCOME:" + expected, "\(label) (got \(outcome ?? "nil"))")
+            while client.activeTurn != nil && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        }
+
+        checkPermission(builder, name: "read_file", args: ["Path": mcpSchema], expected: "allow", label: "builder reads MCP tool schema")
+        checkPermission(builder, name: "read_file", args: ["Path": repoNote], expected: "allow", label: "builder reads reference OS file")
+        checkPermission(builder, name: "run_command", args: ["CommandLine": "cargo build --manifest-path \"\(workspace.path)/Cargo.toml\"", "Cwd": workspace.path], expected: "allow", label: "builder runs shell with spaced workspace path")
+        checkPermission(builder, name: "write_file", args: ["Path": repoNote, "Content": "// nope"], expected: "deny", label: "builder cannot write into read-only reference repo")
+        checkPermission(builder, name: "write_file", args: ["Path": mcpSchema, "Content": "{}"], expected: "deny", label: "builder cannot write into ~/.gemini/antigravity-cli/mcp")
+        checkPermission(builder, name: "run_command", args: ["CommandLine": "cat \"\(repoNote)\""], expected: "deny", label: "builder shell cannot escape into read-only roots")
+        builder.stop()
+
+        let roChat = Antigravity("chat", workspace: workspace, instructions: "", tools: [
+            ["type": "function", "name": "find_apps", "description": "Find", "inputSchema": ["type": "object", "properties": [String: Any]()]]
+        ], sandbox: "read-only")
+        started = false
+        roChat.start(login: AntigravityLogin(binary: fake.path), account: { _ in }, ready: { err in
+            expect(err == nil, "read-only chat fixture starts: \(err ?? "")")
+            started = true
+        })
+        let roLimit = Date().addingTimeInterval(5)
+        while !started && Date() < roLimit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        expect(started, "read-only chat fixture ready")
+        checkPermission(roChat, name: "read_file", args: ["Path": mcpSchema], expected: "allow", label: "read-only chat reads MCP schema")
+        checkPermission(roChat, name: "read_file", args: ["Path": "secret.txt"], expected: "deny", label: "read-only chat rejects relative path")
+        checkPermission(roChat, name: "read_file", args: ["Path": wsFile], expected: "deny", label: "read-only chat rejects workspace file")
+        roChat.stop()
     }
 
     private static func testRPCTimeoutAndStatusTimeoutCleanup() {
@@ -382,6 +538,88 @@ enum AntigravityHost {
         expect(turnResult == false, "hung session/prompt fails cleanly on timeout")
         expect(agy.activeTurn == nil, "activeTurn clears after RPC timeout")
         Antigravity.stopAll()
+    }
+
+    private static func testIdleResettingPromptTimeout() {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("violet-agy-idle-\(UUID().uuidString)")
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let cancelMarker = root.appendingPathComponent("cancelled.txt")
+        let streamScript = root.appendingPathComponent("stream-agy.py")
+        let script = """
+        #!/usr/bin/env python3
+        import json, pathlib, sys, time
+        cancel_marker = pathlib.Path(\(String(reflecting: cancelMarker.path)))
+        if sys.argv[1:3] == ["login", "--status"]:
+            print("Signed in as idle@example.com (Google OAuth).")
+            sys.exit(0)
+        for line in sys.stdin:
+            msg = json.loads(line)
+            mid, method = msg.get("id"), msg.get("method")
+            if method == "initialize":
+                print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"Stream","version":"1.0"}}}), flush=True)
+            elif method == "session/new":
+                print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-idle","models":{"availableModels":[],"currentModelId":"gemini-4-neon"}}}), flush=True)
+            elif method == "session/set_config_option":
+                print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+            elif method == "session/cancel":
+                cancel_marker.write_text("cancelled")
+            elif method == "session/prompt":
+                text = "".join(b.get("text", "") for b in (msg.get("params") or {}).get("prompt", []) if b.get("type") == "text")
+                if text == "STREAM_LONG":
+                    # Emit progress updates every 0.12s for ~0.84s (> 2x promptTimeout=0.35s).
+                    for step in range(7):
+                        time.sleep(0.12)
+                        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-idle","update":{"sessionUpdate":"tool_call_update","title":f"Step {step}"}}}), flush=True)
+                    print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-idle","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"build done"}}}}), flush=True)
+                    print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+                elif text == "STALL_AFTER_START":
+                    print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-idle","update":{"sessionUpdate":"tool_call","title":"Starting build"}}}), flush=True)
+                    # Stay silent until cancelled.
+                    continue
+        """
+        try! Data(script.utf8).write(to: streamScript)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: streamScript.path)
+
+        let agy = Antigravity("builder", workspace: root, instructions: "", tools: [], sandbox: "workspace-write", effort: nil)
+        agy.rpcTimeout = 5
+        agy.promptTimeout = 0.35
+        var started = false
+        var progressCount = 0
+        var finalReply = ""
+        var turnResult: Bool? = nil
+        agy.onProgress = { _ in progressCount += 1 }
+        agy.onMessage = { _, text in finalReply = text }
+        agy.onTurnEnd = { ok in turnResult = ok }
+        agy.start(login: AntigravityLogin(binary: streamScript.path), account: { _ in }, ready: { err in
+            expect(err == nil, "stream server starts cleanly: \(err ?? "")")
+            started = true
+        })
+        let startDeadline = Date().addingTimeInterval(5)
+        while !started && Date() < startDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        expect(started, "stream server ready")
+
+        // 1. Active updates keep a turn alive well past promptTimeout.
+        agy.say("STREAM_LONG")
+        let longDeadline = Date().addingTimeInterval(5)
+        while turnResult == nil && Date() < longDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        expect(turnResult == true, "active streaming turn completes past promptTimeout")
+        expect(progressCount == 7 && finalReply == "build done", "received all progress updates and final reply")
+
+        // 2. A turn that stalls after initial progress still times out after promptTimeout and sends session/cancel.
+        turnResult = nil
+        agy.say("STALL_AFTER_START")
+        let stallDeadline = Date().addingTimeInterval(5)
+        while turnResult == nil && Date() < stallDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        expect(turnResult == false && agy.activeTurn == nil, "stalled turn times out cleanly")
+        let cancelDeadline = Date().addingTimeInterval(2)
+        while !fm.fileExists(atPath: cancelMarker.path) && Date() < cancelDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        expect(fm.fileExists(atPath: cancelMarker.path), "timed-out turn sends session/cancel to ACP server")
+        agy.stop()
     }
 
     private static func testHandsetPickerAllowsAntigravity() {

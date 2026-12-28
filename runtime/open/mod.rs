@@ -238,6 +238,13 @@ pub enum Wait {
     /// A blocking connect, or a send waiting for room in the socket's ring.
     Connect { fd: i32 },
     Send { fd: i32, buf: vma::Va, len: u32 },
+    SendMsg {
+        fd: i32,
+        carrier: alloc::rc::Weak<RefCell<device::OpenFile>>,
+        buf: vma::Va,
+        len: u32,
+        rights: Vec<FileRef>,
+    },
     /// Held by a Violet Shield freeze; answered with EACCES when the app thaws.
     Frozen,
     /// A call that finished while its app was frozen (lifecycle or Shield):
@@ -1915,7 +1922,7 @@ impl Runtime {
                 let result = match wait {
                     Wait::Futex { .. } => syscall::ETIMEDOUT,
                     Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,
-                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
+                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } | Wait::SendMsg { .. } => syscall::EAGAIN,
                     Wait::Accept { .. } => syscall::EAGAIN,
                     Wait::Connect { .. } => -110,
                     Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
@@ -1965,6 +1972,10 @@ impl Runtime {
             #[cfg(fogona_vulkan)]
             Wait::GpuDraw { .. } | Wait::GpuTurn { .. } => true,
             Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
+            Wait::SendMsg { fd: f, carrier, .. } => match self.matching_carrier(index, *f, carrier) {
+                Some(file) => file_keys(&file, &mut out),
+                None => return None,
+            },
             Wait::Poll { fds, .. } => fds.iter().all(|&(f, _)| f < 0 || fd(f, &mut out)),
             Wait::Epoll { epfd, .. } => match app.fds.get(*epfd as usize) {
                 Some(Some(e)) => {
@@ -3040,9 +3051,6 @@ impl Runtime {
                     if r.badge & sys::TOUCH_BADGE != 0 {
                         self.on_wake_badge();
                     }
-                    if r.badge & sys::SHM_BADGE != 0 {
-                        self.on_shm_badge();
-                    }
                     #[cfg(fogona_vulkan)]
                     if r.badge & sys::GPU_BADGE != 0 {
                         gpu::signalled();
@@ -3051,6 +3059,9 @@ impl Runtime {
                             break;
                         }
                     }
+                    // Leave Preview commands for shm_poll below. Acknowledging
+                    // each chunk here lets the next doorbell keep us in this
+                    // loop indefinitely, starving app calls and the focus poll.
                     continue;
                 }
                 let slow_pid = if moving {
