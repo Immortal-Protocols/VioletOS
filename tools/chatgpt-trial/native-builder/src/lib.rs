@@ -41,6 +41,9 @@ pub struct Receipt {
 pub struct Tools {
     pub cc: PathBuf,
     pub rustc: PathBuf,
+    pub rust_lld: PathBuf,
+    pub relro_seal: PathBuf,
+    pub no_unwind: PathBuf,
     pub c_include: PathBuf,
     pub tcc_include: PathBuf,
     pub rust_sysroot: PathBuf,
@@ -56,6 +59,9 @@ impl Tools {
         Self {
             cc: root.join("bin/tcc"),
             rustc: root.join("bin/rustc"),
+            rust_lld: root.join("bin/rust-lld"),
+            relro_seal: root.join("lib/relro-seal.o"),
+            no_unwind: root.join("lib/no-unwind.ld"),
             c_include: root.join("include"),
             tcc_include: root.join("tcc-include"),
             rust_sysroot: root.to_owned(),
@@ -194,11 +200,13 @@ pub fn compile(request: &Request, tools: &Tools) -> Result<(Receipt, Vec<u8>), S
         Language::Rust => "main.rs",
     });
     fs::write(&input, &request.source).map_err(|e| format!("write source: {e}"))?;
-    let object = work.0.join("program.o");
-    if matches!(request.language, Language::Rust) {
-        run(
-            command(&tools.rustc, tools, &work.0)
-                .arg("--sysroot")
+    match request.language {
+        Language::Rust => {
+            let crt = tools
+                .rust_sysroot
+                .join("lib/rustlib/aarch64-unknown-linux-musl/lib/self-contained");
+            let mut rust = command(&tools.rustc, tools, &work.0);
+            rust.arg("--sysroot")
                 .arg(&tools.rust_sysroot)
                 .args([
                     "--edition=2021",
@@ -207,35 +215,60 @@ pub fn compile(request: &Request, tools: &Tools) -> Result<(Receipt, Vec<u8>), S
                     "-Copt-level=1",
                     "-Coverflow-checks=no",
                     "-Ccodegen-units=1",
-                    "--emit=obj",
-                    "-o",
+                    "-Crelocation-model=pic",
+                    "-Clink-self-contained=no",
+                    "-Clinker-flavor=ld.lld",
+                    "-Cstrip=symbols",
+                    "-Clink-arg=--threads=1",
                 ])
-                .arg(&object)
-                .arg(&input),
-            "Rust compile",
-        )?;
+                .arg(format!("-Clinker={}", tools.rust_lld.display()));
+            // Match Violet's normal Rust static-PIE startup and RELRO sealing recipe.
+            for flag in [
+                "-pie",
+                "--no-dynamic-linker",
+                "-static",
+                "-z",
+                "text",
+                "-z",
+                "relro",
+            ] {
+                rust.arg(format!("-Clink-arg={flag}"));
+            }
+            for object in ["rcrt1.o", "crti.o", "crtbeginS.o"] {
+                rust.arg(format!("-Clink-arg={}", crt.join(object).display()));
+            }
+            rust.arg(format!("-Clink-arg=-L{}", crt.display()))
+                .arg(format!("-Clink-arg={}", tools.relro_seal.display()));
+            for object in ["crtendS.o", "crtn.o"] {
+                rust.arg(format!("-Clink-arg={}", crt.join(object).display()));
+            }
+            rust.arg(format!("-Clink-arg=-T{}", tools.no_unwind.display()))
+                .arg("-Clink-arg=-lc")
+                .arg("-o")
+                .arg(&output)
+                .arg(&input);
+            run(&mut rust, "Rust build")?;
+        }
+        Language::C => {
+            let mut cc = command(&tools.cc, tools, &work.0);
+            cc.args(["-nostdinc", "-nostdlib", "-static", "-Wl,-e,_start"])
+                .arg(format!("-L{}", tools.lib.display()))
+                .arg(tools.lib.join("crt1.o"))
+                .arg(tools.lib.join("crti.o"))
+                .arg(format!("-I{}", tools.tcc_include.display()))
+                .arg(format!("-I{}", tools.c_include.display()))
+                .arg("-include")
+                .arg(&tools.compatibility_header)
+                .arg(&input);
+            run(
+                cc.arg("-lc")
+                    .arg(tools.lib.join("crtn.o"))
+                    .arg("-o")
+                    .arg(&output),
+                "native link",
+            )?;
+        }
     }
-    let mut cc = command(&tools.cc, tools, &work.0);
-    cc.args(["-nostdinc", "-nostdlib", "-static", "-Wl,-e,_start"])
-        .arg(format!("-L{}", tools.lib.display()))
-        .arg(tools.lib.join("crt1.o"))
-        .arg(tools.lib.join("crti.o"));
-    if matches!(request.language, Language::C) {
-        cc.arg(format!("-I{}", tools.tcc_include.display()))
-            .arg(format!("-I{}", tools.c_include.display()))
-            .arg("-include")
-            .arg(&tools.compatibility_header)
-            .arg(&input);
-    } else {
-        cc.arg(&object);
-    }
-    run(
-        cc.arg("-lc")
-            .arg(tools.lib.join("crtn.o"))
-            .arg("-o")
-            .arg(&output),
-        "native link",
-    )?;
     let size = fs::metadata(&output).map_err(|e| e.to_string())?.len();
     if size > MAX_ELF as u64 {
         return Err("compiled program too large".into());
@@ -375,6 +408,11 @@ mod tests {
         let tools = Tools {
             cc: fixture.join("hostcc/arm64-tcc"),
             rustc: rust.join("bin/rustc"),
+            rust_lld: std::env::var_os("VIOLET_HOST_RUST_LLD")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| rust.join("lib/rustlib/aarch64-apple-darwin/bin/rust-lld")),
+            relro_seal: fixture.join("../open-toolchain/aarch64/relro-seal.o"),
+            no_unwind: Path::new(env!("CARGO_MANIFEST_DIR")).join("abort-link.ld"),
             tcc_include: fixture.join("hostcc/include"),
             c_include: sysroot.join("include"),
             rust_sysroot: rust,
@@ -391,6 +429,14 @@ mod tests {
             Request {
                 language: Language::Rust,
                 source: fs::read_to_string(fixture.join("gates.rs")).unwrap(),
+            },
+            Request {
+                language: Language::Rust,
+                source: include_str!("../manual/bounds.rs").into(),
+            },
+            Request {
+                language: Language::Rust,
+                source: include_str!("../manual/std_io_thread.rs").into(),
             },
         ];
         for request in samples {
@@ -412,6 +458,39 @@ mod tests {
         };
         let err = compile(&broken, &tools).unwrap_err();
         assert!(err.contains("native link"));
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+        let broken_rust = Request {
+            language: Language::Rust,
+            source: "fn main( {}".into(),
+        };
+        assert!(compile(&broken_rust, &tools)
+            .unwrap_err()
+            .contains("Rust build"));
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+        let failed_link = Request {
+            language: Language::Rust,
+            source:
+                "extern \"C\" {fn missing_link_symbol();} fn main(){unsafe{missing_link_symbol();}}"
+                    .into(),
+        };
+        assert!(compile(&failed_link, &tools)
+            .unwrap_err()
+            .contains("undefined symbol: missing_link_symbol"));
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+        let mut missing_sysroot = Tools {
+            rust_sysroot: work.join("missing-sysroot"),
+            ..tools
+        };
+        let minimal_std = Request {
+            language: Language::Rust,
+            source: "fn main() {}".into(),
+        };
+        let missing = compile(&minimal_std, &missing_sysroot).unwrap_err();
+        assert!(missing.contains("can't find crate for `std`"), "{missing}");
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+        missing_sysroot.rust_sysroot =
+            PathBuf::from(std::env::var("VIOLET_HOST_RUST_SYSROOT").unwrap());
+        compile(&minimal_std, &missing_sysroot).unwrap();
         assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
         fs::remove_dir(&work).unwrap();
     }
