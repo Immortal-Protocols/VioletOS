@@ -1893,12 +1893,15 @@ fn head_in(c: &mut Canvas, head: Rect, corner: f32, curve: f32, tones: &Tray) {
     let (x0, y0) = (head.x0 - seen.out, head.y0 + c.shift_y() - seen.out);
     // (where one is wider the middle of what is known of a narrow one is as much longer)
     let (half, more) = (seen.wide / 2, (head.width() as usize + 2 * seen.out as usize).saturating_sub(seen.wide));
+    let (from, to) = (clip.x0.max(x0), clip.x1.min(x0 + (seen.wide + more) as i32));
+    if from >= to {
+        return;
+    }
     for (n, row) in seen.by.chunks_exact(seen.wide).enumerate() {
         let y = y0 + n as i32;
         if !(clip.y0..clip.y1).contains(&y) {
             continue;
         }
-        let (from, to) = (clip.x0.max(x0), clip.x1.min(x0 + (seen.wide + more) as i32));
         // (it is nine tones on forty-six pixels: what is left over of a tone goes to one more or fewer of the pixels, or one would see where each begins)
         let spread = &SPREAD[(y & 3) as usize];
         let at = y as usize * c.w;
@@ -3804,6 +3807,17 @@ mod tests {
         assert!(inset(15.5, false) < 0.4 && inset(15.5, true) < 0.4, "and its side is straight");
         fp::look::wear(fp::look::Settings::default());
     }
+    #[test]
+    fn letter_popup_outside_a_partial_redraw_leaves_pixels_untouched() {
+        let mut c = Canvas::new(720, 1600);
+        let before = c.px.to_vec();
+        for x in [0., 320.] {
+            c.set_clip(fp::bounds(x, 0., 40., 800.));
+            head_over(&mut c, &Typography::load(), 160., 550., 40., "o", &LIGHT);
+            assert!(c.px[..] == before[..]);
+        }
+    }
+
     /// The letter over a finger is a head that lies straight on the keys: no gap and no ring round it, only that it all gets a little darker toward it, by no more than four in a hundred and without an edge. It stays on the glass and is flush
     /// with it at the sides, its letter is in its middle with its line where every letter's is, and the key under it has nearly the tray's tone.
     #[test]
