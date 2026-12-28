@@ -347,7 +347,8 @@ fn receive(socket: TcpListener, url: &str, cancel: &AtomicBool) -> Result<String
     socket.set_nonblocking(true).map_err(|_| INVALID)?;
     let start = Instant::now();
     let mut offered = false;
-    while start.elapsed() < Duration::from_secs(300) {
+    // The cold browser load can take three minutes on the trial image.
+    while start.elapsed() < Duration::from_secs(600) {
         if cancel.load(Ordering::Acquire) {
             return Err("Sign-in cancelled.");
         }
