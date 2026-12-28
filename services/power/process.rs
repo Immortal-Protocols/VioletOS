@@ -29,8 +29,8 @@ pub fn now_ms() -> u64 {
     counter() / u64::from(unsafe { ticks_per_ms }.max(1))
 }
 
-/// Microseconds since boot (the motor's steps are a few milliseconds).
-#[cfg_attr(not(fogona_power), allow(dead_code))]
+/// Microseconds since boot (when the power key was read, and the motor's
+/// steps of a few milliseconds).
 pub fn now_us() -> u64 {
     (u128::from(counter()) * 1000 / u128::from(unsafe { ticks_per_ms }.max(1))) as u64
 }
@@ -251,7 +251,7 @@ pub fn run() -> ! {
         // reading (protocol.rs POWER_HAPTIC).
         #[cfg(fogona_power)]
         let mut haptic = if caller == 3 && m.key == POWER && m.op == EXECUTE && m.value & !0xff == POWER_HAPTIC {
-            Some(board.haptic(m.value & 0xff, &m.data, now_us(), unsafe { timekeeper_live() } != 0))
+            Some(board.haptic(m.value & 0xff, &m.data, now_us(), unsafe { timekeeper_live() } != 0).with_key_time(now_us()))
         } else {
             board.motor_tick(now_us());
             None
@@ -312,7 +312,7 @@ pub fn run() -> ! {
             (3,POWER,EXECUTE) if matches!(m.value & !0xff, POWER_SUSPEND | POWER_SUSPEND_FIRMWARE | POWER_SUSPEND_AUTO) =>
                 power_backend::suspend_execute(m.value, m.arg, now),
             (3,POWER,GET) => power_backend::read(),
-            (3,POWER_KEY,GET) => power_backend::key(),
+            (3,POWER_KEY,GET) => power_backend::key().with_key_time(now_us()),
             // Runtime has blanked the screen. With a wake lock held the
             // screen stays off and the suspend waits: arg names the kinds.
             // Sleep and wake are refused (OFFLINE) once Power has commanded a

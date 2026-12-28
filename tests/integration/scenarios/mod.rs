@@ -17,6 +17,7 @@ mod netbridge;
 mod ota;
 mod policy;
 mod power;
+mod power_key;
 mod suspend;
 mod restart;
 mod screen_share;
