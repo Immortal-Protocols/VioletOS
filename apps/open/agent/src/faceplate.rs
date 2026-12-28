@@ -2950,18 +2950,19 @@ mod tests {
         assert_eq!(first.tips, 494.);
         assert_eq!(first.ring, 254.);
         assert_eq!(first.heading - first.ring, 147.5);
-        // (9 Dec: the iPhone's keyboard, 5.55 taller than 8 Dec's, so the text box rides at 518.45)
+        // The toolbar moves up by the current keyboard height.
         c.typing = true;
         // the keyboard glides up; once there, the text box rides on it
         let now = Instant::now();
         assert_eq!(c.keyboard_at(now), 0.);
+        let raised_y = 748. - violet::keyboard::HEIGHT;
         let rising = c.keyboard_at(now + std::time::Duration::from_millis(16));
-        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 518.45, "{rising}");
+        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > raised_y, "{rising}");
         // nine tenths of the way or more after one response, not yet at rest
         let most = c.keyboard_at(now + std::time::Duration::from_secs_f32(fp::spring::GLIDE_OPEN));
-        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 518.45, "{most}");
+        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > raised_y, "{most}");
         c.keyboard_at(now + std::time::Duration::from_secs(2));
-        assert!((c.tool_y() - 518.45).abs() < 0.01, "{}", c.tool_y());
+        assert!((c.tool_y() - raised_y).abs() < 0.01, "{}", c.tool_y());
         let up = c.first(&f);
         // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing;
         // round 35, no row of keys over it: the ring at 64)
@@ -3548,16 +3549,16 @@ mod tests {
             a
         };
         // the delete key's middle, in logical px from the keyboard's top (the third row)
-        let (x, y) = (fp::px(333.5), violet::keyboard::TOP + fp::px(136.));
+        let (x, y) = (fp::px(333.5), violet::keyboard::TOP + fp::px(154.));
         let mut a = typing();
         assert_eq!(a.composer.keys.key_at(x, y), Some(Key::Back));
         let t0 = Instant::now();
         a.touch_down(x, y, 1_000, &f);
         assert_eq!(a.composer.draft, "one two three four five six seven eight nine te", "one letter as it goes down");
         // (each check falls midway between two repeats, so a slow machine has room)
-        a.tick_keys(t0 + Duration::from_millis(1590));
+        a.tick_keys(t0 + Duration::from_millis(1690));
         assert_eq!(a.composer.draft, "one two three four five six", "twenty letters, one every 60 ms");
-        a.tick_keys(t0 + Duration::from_millis(1820));
+        a.tick_keys(t0 + Duration::from_millis(1920));
         assert_eq!(a.composer.draft, "one two three four ", "then a word every 150 ms");
         assert!(a.touch_up(2_000), "the keyboard's touch is no tap");
         a.tick_keys(t0 + Duration::from_secs(10));
@@ -3583,7 +3584,7 @@ mod tests {
         a.composer.keys.stand();
         a.composer.draft = "hello".into();
         // send, and space beside it, in the bottom row
-        let y = violet::keyboard::TOP + fp::px(184.);
+        let y = violet::keyboard::TOP + fp::px(202.);
         let (go, space) = (fp::px(312.), fp::px(180.));
         assert_eq!(a.composer.keys.key_at(go, y), Some(Key::Go));
         assert_eq!(a.composer.keys.key_at(space, y), Some(Key::Space));
@@ -3603,7 +3604,7 @@ mod tests {
         a.touch_move(go + fp::px(2.), y, 3_200);
         assert!(a.touch_up(3_500));
         assert!(a.composer.draft.is_empty());
-        assert_eq!(a.lines, vec![(true, "hello".into())]);
+        assert_eq!(a.lines, vec![(true, "Hello".into())], "sent as a space would have written it");
         assert_eq!(a.chat.pending.len(), 1);
     }
 
@@ -3617,7 +3618,7 @@ mod tests {
         a.composer.typing = true;
         a.composer.keys.stand();
         // `x` in the third row
-        let (x, y) = (fp::px(109.), violet::keyboard::TOP + fp::px(136.));
+        let (x, y) = (fp::px(109.), violet::keyboard::TOP + fp::px(154.));
         assert_eq!(a.composer.keys.key_at(x, y), Some(Key::Char('x')));
         a.touch_down(x, y, 1_000, &f);
         assert_eq!(a.composer.draft, "", "nothing while it is down");

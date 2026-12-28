@@ -13,7 +13,7 @@
 //!     let mut screen = Screen::open().unwrap();
 //!     let (mut c, events) = (screen.canvas(), violet::events().unwrap());
 //!     let (f, fonts) = (Typography::load(), Fonts::load());
-//!     let (mut text, mut keys, field) = (String::new(), Keyboard::default(), Field::new(MOST).without_ring());
+//!     let (mut text, mut keys, field) = (String::new(), Keyboard::default().leading(), Field::new(MOST).without_ring());
 //!     keys.stand();
 //!     let (mut draw, mut on_keys) = (true, false);
 //!     loop {
@@ -463,10 +463,17 @@ impl Field {
         self.step_at(text, keys, crate::frame::time())
     }
     /// The same at `now` (for a test: it never waits).
-    pub fn step_at(&self, text: &str, _keys: &Keyboard, now: Instant) -> bool {
+    pub fn step_at(&self, text: &str, keys: &Keyboard, now: Instant) -> bool {
         let mut i = self.0.borrow_mut();
         let now = i.now(now);
         i.last = Some(now);
+        if i.awake {
+            // (nothing is said about what is taken: whatever is typed goes in its place)
+            let at = i.take.caret_in(ID, text);
+            if i.kind == Kind::Write && i.take.taken().is_none_or(|t| t.1.is_empty()) { keys.sees(&text[..at], text[at..].chars().next()) } else { keys.sees("", Some('x')) }
+        }
+        let by = keys.lead();
+        let led = i.with(text, |take, f, texts| take.lead(f, texts, ID, by, now)).is_some();
         // under a finger at an end of a long text the next letters come in sight
         let words = i.words(text);
         if let Some(h) = i.here.filter(|_| i.lines.is_empty() && i.take.has_finger() && i.ran.is_none_or(|at| now.saturating_duration_since(at) >= LETTER)) {
@@ -486,7 +493,7 @@ impl Field {
         }
         let step = i.with(text, |take, f, texts| take.step(f, texts, now));
         self.1.set(self.1.get() || step.took);
-        step.moves || step.took || i.ran == Some(now)
+        led || step.moves || step.took || i.ran == Some(now)
     }
     /// One turn for a page that draws only what changes: which part of the glass that is. Where it moves, and where it was; or, when all is at
     /// rest, the caret as it goes and comes.

@@ -16,7 +16,7 @@ struct Phone {
 }
 impl Phone {
     fn new(text: &str) -> Phone {
-        let mut p = Phone { field: Field::new(120), text: text.into(), keys: Keyboard::default(), f: Typography::load(), cv: Canvas::new(crate::W, crate::H), dots: false, shown: String::new(), _look: one_look() };
+        let mut p = Phone { field: Field::new(120), text: text.into(), keys: Keyboard::default().leading(), f: Typography::load(), cv: Canvas::new(crate::W, crate::H), dots: false, shown: String::new(), _look: one_look() };
         p.frame();
         p
     }
@@ -338,7 +338,7 @@ fn a_password_shows_dots_or_itself_and_is_never_copied() {
 #[test]
 fn a_field_of_several_lines_is_one_text() {
     let f = Typography::load();
-    let mut keys = Keyboard::default();
+    let mut keys = Keyboard::default().leading();
     let mut text = String::from("Snow falls behind your tiles, slowly. It rests when the phone does.\n\nAnd in June ");
     let field = Field::new(400);
     let mut cv = Canvas::new(crate::W, crate::H);
@@ -478,7 +478,7 @@ fn drawn_in_parts_every_picture_is_the_whole_page() {
         fp::look::wear(fp::look::settings_from(if smoke { &[("textmenu", "smoke")] } else { &[] }));
         let f = Typography::load();
         let (paper, ink) = if dark { (0xFF00_0000, 0xFFFF_FFFF) } else { (0xFFFF_FFFF, 0xFF00_0000) };
-        let keys = Keyboard::default();
+        let keys = Keyboard::default().leading();
         let mut text = String::from("Low water is at 11:42, so the sand is dry from ten until one. Ask Mara for the key to the boathouse before you go, and bring the blue lamp back.");
         let field = Field::new(400).without_ring();
         field.dark(dark);

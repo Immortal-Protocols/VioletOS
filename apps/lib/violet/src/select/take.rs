@@ -1007,7 +1007,7 @@ impl Take {
         self.note(&whole, if part.is_empty() { how } else { How::Other }, now);
         let did = if part.is_empty() {
             // (delete takes a letter whole, also one the font has no picture for; and right after the keyboard wrote another word than what was typed it brings that back)
-            if key == Key::Back {
+            if key == Key::Back && !keys.brings_back(before) {
                 let from = letters::prev(before, before.len());
                 let had = from < before.len();
                 keys.press(key, &mut "x".to_string(), most);
