@@ -275,6 +275,15 @@ import Foundation
         try check(PreviewToolBuild.confirmedTarget(requested: "phone", before: "preview", after: "preview") == nil &&
                   PreviewToolBuild.confirmedTarget(requested: "preview", before: "preview", after: "other") == nil &&
                   PreviewToolBuild.confirmedTarget(requested: nil, before: nil, after: nil) == nil, "unverified install target")
+        try check(PreviewToolBuild.localInstall(requested: nil, before: nil, after: nil, sameGuest: true, stagedID: "draft"),
+                  "a staged local RAM install survives an offline PhoneLink")
+        for (requested, before, after, sameGuest, draft): (String?, String?, String?, Bool, String?) in [
+            ("phone", nil, nil, true, "draft"), (nil, "preview", nil, true, "draft"),
+            (nil, nil, "other", true, "draft"), (nil, nil, nil, false, "draft"), (nil, nil, nil, true, nil)
+        ] {
+            try check(!PreviewToolBuild.localInstall(requested: requested, before: before, after: after,
+                sameGuest: sameGuest, stagedID: draft), "invalid local install accepted")
+        }
         guard direct.matches(package: direct.package, file: toolArtifact, binary: bytes),
               let target = PreviewToolBuild.confirmedTarget(requested: "preview", before: "preview", after: "preview") else {
             throw Failed(message: "confirmed artifact and Preview did not match")
