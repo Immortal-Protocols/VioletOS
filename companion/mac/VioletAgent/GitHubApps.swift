@@ -39,7 +39,6 @@ enum GitHubApps {
         request.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
         let (artifact, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200, artifact.count == release.size,
-              artifact.count <= 32 * 1024 * 1024,
               let program = BuildCardSource.twinProgramBytes(raw: artifact) else {
             throw ModSourceIdentity.Failure.unverifiableRelease
         }
@@ -230,7 +229,7 @@ enum GitHubApps {
             var tarReq = URLRequest(url: URL(string: "https://codeload.github.com/\(downloadRepo)/tar.gz/\(ref)")!)
             tarReq.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
             let (tgz, tarResp) = try await session.data(for: tarReq)
-            guard (tarResp as? HTTPURLResponse)?.statusCode == 200, !tgz.isEmpty, tgz.count < 32 << 20 else {
+            guard (tarResp as? HTTPURLResponse)?.statusCode == 200, !tgz.isEmpty else {
                 return (false, "Could not download \(repo).")
             }
             let fm = FileManager.default

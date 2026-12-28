@@ -2,10 +2,9 @@ import Foundation
 
 /// Downloads a published app without running build scripts or extracting archives.
 enum ReleasedAppDownload {
-    static let limit = 32 << 20
     static func validate(_ bytes: Data, expectedSize: Int, python: Bool = false) throws {
-        guard expectedSize > 0, expectedSize <= limit, bytes.count == expectedSize else {
-            throw Failure("The release download is incomplete or too large. Try again.")
+        guard expectedSize > 0, bytes.count == expectedSize else {
+            throw Failure("The release download is a different size than expected. Try again.")
         }
         if python {
             var script = bytes
@@ -39,7 +38,7 @@ enum ReleasedAppDownload {
         init(_ message: String) { self.message = message }
     }
     static func download(url: URL, expectedSize: Int, into directory: URL, python: Bool = false) async throws -> URL {
-        guard expectedSize > 0, expectedSize <= limit else { throw Failure("This release is too large.") }
+        guard expectedSize > 0 else { throw Failure("This release has no valid size.") }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
         request.setValue("Violet-Agent", forHTTPHeaderField: "User-Agent")
         let (temporary, response) = try await URLSession.shared.download(for: request)
@@ -48,8 +47,8 @@ enum ReleasedAppDownload {
             throw Failure("GitHub could not download this release. Try again.")
         }
         let size = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size == expectedSize, size <= limit else { throw Failure("The release download is incomplete or too large. Try again.") }
-        try validate(Data(contentsOf: temporary), expectedSize: expectedSize, python: python)
+        guard size == expectedSize else { throw Failure("The release download is a different size than expected. Try again.") }
+        try validate(Data(contentsOf: temporary, options: .mappedIfSafe), expectedSize: expectedSize, python: python)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let destination = directory.appendingPathComponent(UUID().uuidString + (python ? ".py" : ".elf"))
         try FileManager.default.moveItem(at: temporary, to: destination)

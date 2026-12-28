@@ -36,9 +36,8 @@ enum ModSource {
         // Only those inputs belong to the derivative, never binaries or repository scripts.
         let west = original == "dead-west" && fm.fileExists(atPath: source.appendingPathComponent("src/dead-west.c").path)
         let sourcePath = source.resolvingSymlinksInPath().path
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         guard let files = fm.enumerator(at: source, includingPropertiesForKeys: keys) else { throw CocoaError(.fileReadUnknown) }
-        var total = 0
         for case let file as URL in files {
             let name = file.lastPathComponent
             let info = try file.resourceValues(forKeys: Set(keys))
@@ -63,8 +62,6 @@ enum ModSource {
             let out = destination.appendingPathComponent(relative)
             if info.isDirectory == true { try fm.createDirectory(at: out, withIntermediateDirectories: true) }
             else if info.isRegularFile == true {
-                total += info.fileSize ?? 0
-                guard total < 32 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
                 try fm.copyItem(at: file, to: out)
             } else { throw CocoaError(.fileReadNoPermission) }
         }

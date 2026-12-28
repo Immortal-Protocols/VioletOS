@@ -196,6 +196,22 @@ class ShareTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("backend_url.txt", result["reason"])
 
+    def test_source_archive_counts_expanded_bytes_across_files(self):
+        from scripts import github_source
+        self.assertEqual(github_source.MAX_EXPANDED_BYTES, 4 << 30)
+        archive = self.ws / "files.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for name in ("one", "two"):
+                member = tarfile.TarInfo("repo/" + name)
+                member.size = 3
+                tar.addfile(member, io.BytesIO(b"abc"))
+        with patch.object(github_source, "MAX_EXPANDED_BYTES", 6):
+            github_source.unpack(archive, self.ws / "fits")
+        with patch.object(github_source, "MAX_EXPANDED_BYTES", 5):
+            with self.assertRaisesRegex(ValueError, "Expanded app sources"):
+                github_source.unpack(archive, self.ws / "oversized")
+        self.assertFalse((self.ws / "oversized/two").exists())
+
     def test_import_preserves_full_stack_source_and_refuses_links(self):
         from scripts.github_source import unpack
         archive = self.ws / "app.tar.gz"
