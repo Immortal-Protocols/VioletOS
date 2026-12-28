@@ -3010,9 +3010,6 @@ impl Runtime {
                     if r.badge & sys::TOUCH_BADGE != 0 {
                         self.on_wake_badge();
                     }
-                    if r.badge & sys::SHM_BADGE != 0 {
-                        self.on_shm_badge();
-                    }
                     #[cfg(fogona_vulkan)]
                     if r.badge & sys::GPU_BADGE != 0 {
                         gpu::signalled();
@@ -3021,6 +3018,9 @@ impl Runtime {
                             break;
                         }
                     }
+                    // Leave Preview commands for shm_poll below. Acknowledging
+                    // each chunk here lets the next doorbell keep us in this
+                    // loop indefinitely, starving app calls and the focus poll.
                     continue;
                 }
                 let slow_pid = if moving {
