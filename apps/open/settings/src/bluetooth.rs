@@ -815,7 +815,7 @@ impl App {
                         fpage::row_lamp(c, x, FULL, tops[i], h, lamps[i]);
                         if let Some(Hit::Bond(j)) = hits[i] {
                             if m.bonds[j].audio && !spin[i] {
-                                fp::icon(c, "info", 302., tops[i] + (h - 20.) / 2., 20., fp::b().ink_2);
+                                fp::icon(c, "info", 312., tops[i] + (h - 20.) / 2., 20., fp::b().ink_2);
                             }
                         }
                         if spin[i] && !reduced() {
