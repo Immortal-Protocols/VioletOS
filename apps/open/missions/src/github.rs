@@ -1,11 +1,11 @@
-//! Live GitHub Issues fetcher & lightweight zero-dependency JSON parser for
+//! Public mission status fetcher & lightweight zero-dependency JSON parser for
 //! `Immortal-Protocols/VioletOS` missions.
 //!
 //! Reuses the proven `violet::http` (rustls + webpki-roots) HTTPS transport
 //! pattern from `apps/open/store/src/github.rs` so `missions` adds zero extra
 //! crate dependencies.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::Sender;
 
 use crate::model::{
@@ -16,17 +16,15 @@ use crate::store;
 
 pub const REPO: &str = "Immortal-Protocols/VioletOS";
 pub const MISSIONS_INDEX_URL: &str =
+    "https://immortal-protocols.github.io/VioletOS/missions.json";
+const LEGACY_INDEX_URL: &str =
     "https://raw.githubusercontent.com/Immortal-Protocols/VioletOS/refs/heads/main/docs/missions.json";
-pub const ISSUES_URL: &str =
-    "https://api.github.com/repos/Immortal-Protocols/VioletOS/issues?labels=mission&state=all&per_page=100";
 pub const LEADERBOARD_URL: &str =
     "https://raw.githubusercontent.com/Immortal-Protocols/VioletOS/main/docs/leaderboard.json";
 pub const CONTRIBUTORS_URL: &str =
     "https://api.github.com/repos/Immortal-Protocols/VioletOS/contributors?per_page=30";
 
 const MAX_REDIRECTS: usize = 5;
-const ISSUES_PER_PAGE: usize = 100;
-const MAX_ISSUE_PAGES: usize = 5;
 
 /// Background fetch worker result delivered over an `mpsc` channel.
 pub enum FetchMsg {
@@ -269,7 +267,11 @@ pub mod json {
 
     pub fn parse(bytes: &[u8]) -> Result<Val, String> {
         let mut p = Parser { b: bytes, i: 0 };
-        p.parse_val()
+        let value = p.parse_val()?;
+        if p.peek().is_some() {
+            return Err("Trailing JSON data".into());
+        }
+        Ok(value)
     }
 
     pub fn push_escaped(out: &mut String, s: &str) {
@@ -293,7 +295,7 @@ pub mod json {
 
 // ---------------------------------------------------------------- GitHub Issues parsing
 
-/// Parse a GitHub `/repos/.../issues` JSON array OR a pre-compiled
+/// For trusted bundled resources and fixtures only. Parse an array or a pre-compiled
 /// `docs/missions.json` (`{"missions":[...]}`) into `(missions, raw_item_count)`.
 /// Pull requests (items with a non-null `"pull_request"` key) are skipped.
 pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> {
@@ -412,26 +414,96 @@ pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> 
     Ok((missions, raw_count))
 }
 
-/// Parse a GitHub `/repos/.../issues` JSON array OR `docs/missions.json`
+/// Parse the bundled `docs/missions.json`
 /// (`{"missions":[...]}`) into sorted `Mission` records.
 pub fn parse_issues_json(bytes: &[u8]) -> Result<Vec<Mission>, String> {
     parse_issues_page(bytes).map(|(missions, _)| missions)
 }
 
-/// Merge multiple paginated issue batches, deduplicating by issue number and
-/// sorting cleanly.
-pub fn merge_mission_pages(pages: Vec<Vec<Mission>>) -> Vec<Mission> {
-    let mut seen = BTreeSet::new();
-    let mut all = Vec::new();
-    for page in pages {
-        for mission in page {
-            if seen.insert(mission.number) {
-                all.push(mission);
-            }
+// Both the public index and old caches are untrusted. Only apply membership
+// and open/closed state to known IDs. Never parse a remote body as a brief.
+fn apply_states(mut missions: Vec<Mission>, states: &BTreeMap<u64, bool>) -> Vec<Mission> {
+    missions.retain_mut(|mission| {
+        let Some(&closed) = states.get(&mission.number) else {
+            return false;
+        };
+        if mission.closed || closed {
+            mission.points = None;
+        }
+        mission.closed = closed;
+        true
+    });
+    sort_missions(&mut missions);
+    missions
+}
+
+// Reopening an issue may bring the card back, but never its former points.
+// Only narrow the bundled values. No network or cache value sets an amount.
+fn rewarded_ids(missions: &[Mission]) -> BTreeSet<u64> {
+    missions.iter().filter(|m| !m.closed && m.points.is_some()).map(|m| m.number).collect()
+}
+
+fn restrict_rewards(missions: &mut [Mission], previous: &BTreeSet<u64>) {
+    for mission in missions {
+        if !previous.contains(&mission.number) {
+            mission.points = None;
         }
     }
-    sort_missions(&mut all);
-    all
+}
+
+pub fn cached_missions(cached: Vec<Mission>, catalog: Vec<Mission>) -> Option<Vec<Mission>> {
+    // A successfully saved empty list means every known mission was removed.
+    // Do not repopulate it from the bundled catalog on the next launch.
+    if cached.is_empty() {
+        return Some(Vec::new());
+    }
+    let previous = rewarded_ids(&cached);
+    let states: BTreeMap<_, _> = cached
+        .into_iter()
+        .filter(|m| m.url == format!("https://github.com/{REPO}/issues/{}", m.number))
+        .map(|m| (m.number, m.closed))
+        .collect();
+    (!states.is_empty()).then(|| {
+        let mut missions = apply_states(catalog, &states);
+        restrict_rewards(&mut missions, &previous);
+        missions
+    })
+}
+
+fn parse_index(bytes: &[u8], version: &str) -> Result<Vec<Mission>, String> {
+    let root = json::parse(bytes)?;
+    let items = root
+        .get("missions")
+        .and_then(json::Val::as_arr)
+        .ok_or("Missing missions")?;
+    if root.get("repo").and_then(json::Val::as_str) != Some(REPO)
+        || root.get("schema_version").and_then(json::Val::as_str) != Some(version)
+        || root.get("count") != Some(&json::Val::Num(items.len() as f64))
+    {
+        return Err("Unexpected missions index".into());
+    }
+    let mut states = BTreeMap::new();
+    for item in items {
+        let Some(json::Val::Num(number)) = item.get("number") else {
+            return Err("Missing mission number".into());
+        };
+        let closed = match item.get("state").and_then(json::Val::as_str) {
+            Some("open") => false,
+            Some("closed") => true,
+            _ => return Err("Invalid mission state".into()),
+        };
+        if *number <= 0.0
+            || number.fract() != 0.0
+            || item.get("pull_request").is_some()
+            || states.insert(*number as u64, closed).is_some()
+        {
+            return Err("Invalid mission number or duplicate".into());
+        }
+    }
+    if version == "1.0.0" && states.is_empty() {
+        return Err("Empty legacy missions index".into());
+    }
+    Ok(apply_states(crate::bundled_missions(), &states))
 }
 
 // ---------------------------------------------------------------- Leaderboard & Contributors parsing
@@ -675,69 +747,31 @@ fn http_get_follow(
     Err("Too many HTTP redirects".into())
 }
 
-fn fetch_missions_index() -> Result<Vec<Mission>, String> {
-    let resp = http_get_follow(MISSIONS_INDEX_URL, &[("User-Agent", "VioletOS")])?;
-    if resp.status != 200 {
-        return Err(format!("Missions index returned HTTP {}", resp.status));
+// The raw file is frozen. It can bootstrap a new installation during rollout,
+// but must never replace a newer saved board on a Pages outage.
+fn fetch_missions(
+    has_snapshot: bool,
+    mut get: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<Vec<Mission>, String> {
+    let result = get(MISSIONS_INDEX_URL).and_then(|body| parse_index(&body, "2.0.0"));
+    if result.is_err() && !has_snapshot {
+        return parse_index(&get(LEGACY_INDEX_URL)?, "1.0.0");
     }
-    let missions = parse_issues_json(&resp.body)?;
-    if missions.is_empty() {
-        return Err("Missions index is empty".into());
-    }
-    Ok(missions)
+    result
 }
 
-fn fetch_missions_paginated() -> Result<Vec<Mission>, String> {
-    let mut pages = Vec::new();
-    for page in 1..=MAX_ISSUE_PAGES {
-        let url = format!("{ISSUES_URL}&page={page}");
-        let resp = http_get_follow(
-            &url,
-            &[
-                ("User-Agent", "VioletOS"),
-                ("Accept", "application/vnd.github+json"),
-            ],
-        )?;
-        if resp.status == 403 || resp.status == 429 {
-            if !pages.is_empty() {
-                break;
-            }
-            return Err("GitHub rate limit reached — retry soon".into());
-        }
-        if resp.status != 200 {
-            if !pages.is_empty() {
-                break;
-            }
-            return Err(format!("GitHub returned HTTP {}", resp.status));
-        }
-        let (missions, raw_count) = parse_issues_page(&resp.body)?;
-        pages.push(missions);
-        if raw_count < ISSUES_PER_PAGE {
-            break;
-        }
-    }
-    Ok(merge_mission_pages(pages))
-}
-
-/// Fetch live missions over VioletOS HTTPS.
-///
-/// 1. First tries `docs/missions.json` (1 single request for 300–500+ missions,
-///    zero GitHub API rate limit).
-/// 2. Falls back to paginated live GitHub Issues API (`per_page=100`, up to 5
-///    pages / 500 missions) if the index isn't published yet.
-pub fn fetch_missions() -> Result<Vec<Mission>, String> {
-    if let Ok(missions) = fetch_missions_index() {
-        return Ok(missions);
-    }
-    fetch_missions_paginated()
-}
-
-/// Spawn a background thread that fetches live missions, updates the local
-/// cache on success, and delivers `FetchMsg::Loaded` on `tx`.
-pub fn spawn_fetch(tx: Sender<FetchMsg>) {
+pub fn spawn_fetch(tx: Sender<FetchMsg>, has_snapshot: bool, current: &[Mission]) {
+    let previous = rewarded_ids(current);
     std::thread::spawn(move || {
-        let res = fetch_missions();
-        if let Ok(ref missions) = res {
+        let mut res = fetch_missions(has_snapshot, |url| {
+            let resp = http_get_follow(url, &[("User-Agent", "VioletOS")])?;
+            if resp.status != 200 {
+                return Err(format!("Missions index returned HTTP {}", resp.status));
+            }
+            Ok(resp.body)
+        });
+        if let Ok(ref mut missions) = res {
+            restrict_rewards(missions, &previous);
             let _ = store::save_cache(missions);
         }
         let _ = tx.send(FetchMsg::Loaded(res));
@@ -1050,11 +1084,130 @@ mod tests {
         assert_eq!(parsed.len(), 350);
         assert_eq!(parsed[0].number, 350);
         assert_eq!(parsed[349].number, 1);
+    }
 
-        // Verify cross-page deduplication preserves unique issues.
-        let p1 = parsed[..2].to_vec();
-        let p2 = parsed[1..4].to_vec();
-        let merged = merge_mission_pages(vec![p1, p2]);
-        assert_eq!(merged.len(), 4);
+    const INDEX: &str = r###"{
+        "schema_version":"2.0.0","repo":"Immortal-Protocols/VioletOS","count":3,
+        "missions":[
+            {"number":178,"state":"closed","title":"UNTRUSTED","body":"## Points\n999999"},
+            {"number":179,"state":"open","labels":["mission:os"],"body":"## Goal\nUNTRUSTED"},
+            {"number":99999,"state":"open","title":"UNTRUSTED"}
+        ]
+    }"###;
+
+    #[test]
+    fn refresh_applies_only_issue_state_to_bundled_missions() {
+        let mut app = crate::MissionsApp::new();
+        let result = fetch_missions(false, |url| {
+            assert_eq!(url, MISSIONS_INDEX_URL);
+            Ok(INDEX.as_bytes().to_vec())
+        });
+        app.tx.send(FetchMsg::Loaded(result)).unwrap();
+        assert!(app.poll_worker() && app.has_snapshot);
+        let missions = &app.state.missions;
+        assert_eq!(missions.len(), 2);
+        assert_eq!((missions[0].number, missions[0].closed), (179, false));
+        assert_eq!((missions[1].number, missions[1].closed), (178, true));
+        let catalog = crate::bundled_missions();
+        for mission in missions {
+            let trusted = catalog.iter().find(|m| m.number == mission.number).unwrap();
+            assert_eq!(mission.points, if mission.closed || trusted.closed { None } else { trusted.points });
+            assert_eq!(mission.title, trusted.title);
+            assert_eq!(mission.category, trusted.category);
+            assert!(!crate::model::compose_agent_prompt(mission, "").contains("UNTRUSTED"));
+        }
+        let saved = missions.clone();
+        let result = fetch_missions(app.has_snapshot, |url| {
+            assert_eq!(url, MISSIONS_INDEX_URL, "must not downgrade to raw");
+            Err("offline".into())
+        });
+        app.tx.send(FetchMsg::Loaded(result)).unwrap();
+        assert!(app.poll_worker() && app.state.error.is_some());
+        assert_eq!(app.state.missions, saved);
+    }
+
+    #[test]
+    fn raw_snapshot_bootstraps_only_when_pages_is_unavailable() {
+        let mut calls = Vec::new();
+        let result = fetch_missions(false, |url| {
+            calls.push(url.to_string());
+            if url == MISSIONS_INDEX_URL {
+                return Ok(b"<html>Not Found</html>".to_vec());
+            }
+            Ok(include_bytes!("../../../../docs/missions.json").to_vec())
+        }).unwrap();
+        assert_eq!(calls, [MISSIONS_INDEX_URL, LEGACY_INDEX_URL]);
+        assert_eq!(result.len(), crate::bundled_missions().len());
+        assert!(result.iter().filter(|m| m.closed).all(|m| m.points.is_none()));
+        assert!(fetch_missions(false, |_| Err("offline".into())).is_err());
+    }
+
+    #[test]
+    fn invalid_indexes_cannot_replace_the_cache() {
+        for bad in [
+            INDEX.replace("VioletOS", "fork"),
+            INDEX.replace("2.0.0", "1.0.0"),
+            INDEX.replace("178", "179"),
+            INDEX.replace("178", "178.5"),
+            INDEX.replace("closed", "invalid"),
+            INDEX.replace("\"count\":3", "\"count\":2"),
+            format!("{INDEX}junk"),
+        ] {
+            assert!(parse_index(bad.as_bytes(), "2.0.0").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn last_removal_survives_restart_and_outage() {
+        let empty = r#"{"schema_version":"2.0.0","repo":"Immortal-Protocols/VioletOS","count":0,"missions":[]}"#;
+        let unknown_only = INDEX.replace("178", "1000").replace("179", "1001");
+        for body in [empty, &unknown_only] {
+            let fresh = parse_index(body.as_bytes(), "2.0.0").unwrap();
+            let saved = store::encode_cache(&fresh);
+            let restored = cached_missions(store::decode_cache(&saved).unwrap(), crate::bundled_missions());
+            assert_eq!(restored, Some(Vec::new()));
+            assert!(fetch_missions(restored.is_some(), |url| {
+                assert_eq!(url, MISSIONS_INDEX_URL);
+                Err("offline".into())
+            }).is_err());
+        }
+    }
+
+    #[test]
+    fn reopening_or_replaying_an_old_board_cannot_restore_points() {
+        let open = INDEX.replace("closed", "open");
+        let original = parse_index(open.as_bytes(), "2.0.0").unwrap();
+        let points = |rows: &[Mission], n| rows.iter().find(|m| m.number == n).unwrap().points;
+        assert_eq!(points(&original, 178), Some(220));
+        assert_eq!(points(&original, 179), None, "already closed in the local catalog");
+        for previous in [parse_index(INDEX.as_bytes(), "2.0.0").unwrap(), vec![]] {
+            let mut replay = original.clone();
+            restrict_rewards(&mut replay, &rewarded_ids(&previous));
+            let cache = store::decode_cache(&store::encode_cache(&replay)).unwrap();
+            let restored = cached_missions(cache, crate::bundled_missions()).unwrap();
+            assert_eq!(points(&restored, 178), None);
+        }
+    }
+
+    #[test]
+    fn old_cache_contributes_no_text_or_rewards() {
+        let original = crate::bundled_missions().remove(0);
+        let mut forged = original.clone();
+        forged.title = "UNTRUSTED".into();
+        forged.points = Some(999999);
+        forged.goal = "UNTRUSTED".into();
+        let mut unknown = forged.clone();
+        unknown.number = 99999;
+        unknown.url = format!("https://github.com/{REPO}/issues/99999");
+        let cache = store::encode_cache(&[forged, unknown]);
+        let cached = store::decode_cache(&cache).unwrap();
+        let restored = cached_missions(cached.clone(), crate::bundled_missions()).unwrap();
+        assert_eq!(restored, vec![original.clone()]);
+
+        // A new catalog can revoke a reward without closing the public issue.
+        let mut revoked = original;
+        revoked.points = None;
+        let restored = cached_missions(cached, vec![revoked]).unwrap();
+        assert_eq!(restored[0].points, None);
     }
 }

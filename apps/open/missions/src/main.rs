@@ -26,24 +26,11 @@ use violet::{
 const AUTO_REFRESH_SECS: u64 = 60;
 const NOTICE_TTL: Duration = Duration::from_secs(3);
 
-fn initial_missions() -> Vec<model::Mission> {
-    // The built-in view only presents real issue records. An older preview
-    // could leave an offline cache with unpublished missions and blank URLs.
-    let mut cached = store::load_cache().unwrap_or_default();
-    cached.retain(|m| m.url == format!("https://github.com/{}/issues/{}", github::REPO, m.number));
-    let published = github::parse_issues_json(include_bytes!("../../../../docs/missions.json"))
-        .unwrap_or_default();
-    for mission in published {
-        if let Some(old) = cached.iter_mut().find(|m| m.number == mission.number) {
-            if old.updated_at <= mission.updated_at || old.points.is_none() {
-                *old = mission;
-            }
-        } else {
-            cached.push(mission);
-        }
-    }
-    model::sort_missions(&mut cached);
-    cached
+// Only the bundled catalog supplies mission descriptions, prompts and points.
+// Keep this resource in main.rs for the Mac's ModSource resource rewrite.
+fn bundled_missions() -> Vec<model::Mission> {
+    github::parse_issues_json(include_bytes!("../../../../docs/missions.json"))
+        .unwrap_or_default()
 }
 
 /// Studio is the form: Missions is drawn by studio.rs.
@@ -56,6 +43,7 @@ pub(crate) struct MissionsApp {
     face: Face,
     tx: Sender<FetchMsg>,
     rx: Receiver<FetchMsg>,
+    has_snapshot: bool,
     last_refresh: Option<Instant>,
     last_board_refresh: Option<Instant>,
     notice_at: Option<Instant>,
@@ -64,7 +52,9 @@ pub(crate) struct MissionsApp {
 impl MissionsApp {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let missions = initial_missions();
+        let cached = store::load_cache().and_then(|rows| github::cached_missions(rows, bundled_missions()));
+        let has_snapshot = cached.is_some();
+        let missions = cached.unwrap_or_else(bundled_missions);
         let contributors = store::load_leaderboard_cache().unwrap_or_default();
         let started = store::load_started();
         Self {
@@ -81,6 +71,7 @@ impl MissionsApp {
             face: Face::new(),
             tx,
             rx,
+            has_snapshot,
             last_refresh: None,
             last_board_refresh: None,
             notice_at: None,
@@ -93,7 +84,7 @@ impl MissionsApp {
         }
         self.state.loading = true;
         self.last_refresh = Some(Instant::now());
-        github::spawn_fetch(self.tx.clone());
+        github::spawn_fetch(self.tx.clone(), self.has_snapshot, &self.state.missions);
     }
 
     fn start_board_refresh(&mut self) {
@@ -135,6 +126,7 @@ impl MissionsApp {
                 FetchMsg::Loaded(Ok(missions)) => {
                     self.state.loading = false;
                     self.state.error = None;
+                    self.has_snapshot = true;
                     self.state.missions = missions;
                 }
                 FetchMsg::Loaded(Err(err)) => {
