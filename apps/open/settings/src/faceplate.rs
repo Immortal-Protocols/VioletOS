@@ -3862,6 +3862,8 @@ mod tests {
         menu.dialog.as_mut().unwrap().0.opened -= std::time::Duration::from_secs(1);
         touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[0] + 10.0);
         assert!(menu.dialog.is_some());
+        // (it has come up a little: one that never did has nowhere to fall)
+        std::thread::sleep(std::time::Duration::from_millis(30));
         // Cancel: it falls away, nothing done
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[1] + 10.0), None);
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[1] + 10.0), None);
@@ -3871,6 +3873,7 @@ mod tests {
         touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, row);
         touch_at(&mut menu, &st, TOUCH_UP, 100.0, row);
         menu.dialog.as_mut().unwrap().0.opened -= std::time::Duration::from_secs(1);
+        std::thread::sleep(std::time::Duration::from_millis(30));
         touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[0] + 10.0);
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[0] + 10.0), None, "not while it falls");
         assert_eq!(fall_away(&mut menu), Some(Action::Uninstall(vec!["tide".into()])));
