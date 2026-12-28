@@ -317,6 +317,30 @@ impl Drop for Lock {
         let _ = fs::remove_file(&self.0);
     }
 }
+/// Preserve the current verified installation before replacing its bundle.
+/// Older trial apps may not yet have a Git version. Failure here must leave
+/// their installed executable untouched rather than relying on a RAM copy.
+pub fn checkpoint(
+    repo: &Path,
+    old: Option<&Snapshot>,
+    expected: Option<&str>,
+) -> Result<Option<String>> {
+    let actual = head(repo)?;
+    if actual.as_deref() != expected {
+        return Err("History changed. Prepare the request again.");
+    }
+    let Some(old) = old else { return Ok(actual) };
+    if actual
+        .as_deref()
+        .map(|id| load(repo, id))
+        .transpose()?
+        .as_ref()
+        .is_some_and(|saved| same(saved, old))
+    {
+        return Ok(actual);
+    }
+    record(repo, None, old, expected, None).map(Some)
+}
 /// Call only after a verified install. Preserve an unrecorded previous install too.
 pub fn record(
     repo: &Path,
@@ -459,6 +483,37 @@ mod tests {
         assert!(record(&repo, Some(&b), &a, Some(&second), None).is_err());
         assert_eq!(head(&repo).unwrap(), Some(second));
         assert_eq!(fs::read(&lock).unwrap(), b"busy");
+        fs::remove_dir_all(repo).unwrap();
+    }
+    #[test]
+    fn verified_native_checkpoint_survives_failed_install_without_duplicate_version() {
+        let repo = temp();
+        let mut old = project("Legacy native", "old source", &[]);
+        old.kind = Kind::C;
+        old.program = Some(b"only existing executable".to_vec());
+        let first = checkpoint(&repo, Some(&old), None).unwrap().unwrap();
+        // The bundle replacement never happened. The old bytes are already
+        // recoverable from disk, including after restarting the Agent.
+        assert!(same(&load(&repo, &first).unwrap(), &old));
+        assert_eq!(
+            checkpoint(&repo, Some(&old), Some(&first)).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            versions(&repo, &old.name)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(checkpoint(&repo, Some(&old), None).is_err());
+        let lock = repo.join(format!("{REF}.lock"));
+        fs::write(&lock, b"active or unresolved writer").unwrap();
+        let mut unrecorded = old.clone();
+        unrecorded.program = Some(b"different verified install".to_vec());
+        assert!(checkpoint(&repo, Some(&unrecorded), Some(&first)).is_err());
+        assert_eq!(head(&repo).unwrap(), Some(first));
         fs::remove_dir_all(repo).unwrap();
     }
     #[test]
