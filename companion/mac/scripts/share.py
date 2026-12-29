@@ -224,7 +224,10 @@ def _share(workspace, name, description, run, gh, namespace, git_path):
                     f"# {title}\n\nCopy the client files at the repository root (including `backend_url.txt`) "
                     f"into `{client_dir}/{name}/` in the Violet Agent workspace. Run `./build {name}` "
                     f"and install the returned artifact over the paired link. The client connects to "
-                    f"the published backend in `backend_url.txt`; do not redeploy `server/` just to install the app.\n")
+                    f"the published backend in `backend_url.txt`; do not redeploy `server/` just to install the app.\n\n"
+                    "Store verification (Reviewed) requires a supported [Violet Docker build]"
+                    "(https://github.com/Immortal-Protocols/VioletOS/blob/main/docs/store-releases.md#store-verification) "
+                    "and independent review. Apps that inject a backend URL are currently unsupported for verification.\n")
         update_sources(staged, work)
         sh("git", "add", "-A", cwd=work)
         changed = sh("git", "diff", "--cached", "--quiet", cwd=work, check=False).returncode != 0

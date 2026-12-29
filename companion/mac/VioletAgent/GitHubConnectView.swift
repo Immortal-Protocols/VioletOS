@@ -258,6 +258,16 @@ private struct GitHubShareSheet: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    private var reviewGuidance: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            words(GitHubWords.reviewPolicy)
+            if let url = URL(string: GitHubWords.reviewGuide) {
+                Link("Docker release guide", destination: url)
+                    .font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink).underline()
+            }
+        }
+    }
+
     var body: some View {
         if let state = shares.states[request.id] {
             GitHubSheet(heading: request.title) {
@@ -269,6 +279,7 @@ private struct GitHubShareSheet: View {
                     }
                 case .shared(let url), .sharedUnlisted(let url):
                     words(request.releaseRepository == nil ? "Your app’s code is public on GitHub." : "Your downloadable release is ready.")
+                    reviewGuidance
                     Link("View on GitHub", destination: url)
                         .font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                         .accessibilityIdentifier("share.result.github")
@@ -306,6 +317,7 @@ private struct GitHubShareSheet: View {
         } else if let name = account.name {
             GitHubSheet(heading: request.releaseRepository == nil ? GitHubWords.shareQuestion(request.title) : "Publish a release of \(request.title)?") {
                 words(request.releaseRepository == nil ? GitHubWords.shareDetail(name) : "Build this project, open it in Preview, and publish its source and installable download under \(name).")
+                reviewGuidance
             } keys: {
                 cancel
                 Button(request.releaseRepository == nil ? GitHubWords.sharePublicly : "Build and publish") { shares.confirm() }
@@ -380,6 +392,10 @@ struct GitHubShareLine: View {
                 } else {
                     Link("View source", destination: published.repository).foregroundStyle(Violet.ink).underline()
                     Text("Source published. Create a downloadable release for the Store.")
+                }
+                if let guide = URL(string: GitHubWords.reviewGuide) {
+                    Link("Store verification requires a Violet Docker build", destination: guide)
+                        .foregroundStyle(Violet.ink).underline()
                 }
             }
         }

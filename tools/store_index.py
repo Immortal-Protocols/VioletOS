@@ -78,6 +78,13 @@ def verdict_bytes(doc):
             digest = row.get("sha256", "0" * 64)
             require(HEX.fullmatch(digest) and ("sha256" not in row or int(digest, 16)), "Invalid verdict digest")
             require(row.get("date" if reviewed_row else "reason"), "Missing verdict documentation")
+            if reviewed_row:
+                evidence = row.get("docker") or {}
+                require(evidence.get("rebuild_sha256") == digest and
+                        HEX.fullmatch(evidence.get("builder_sha256", "")) and
+                        re.fullmatch("[0-9a-f]{40}", evidence.get("source_commit", "")) and
+                        evidence.get("tag") and identity(evidence.get("owner_id")),
+                        "Reviewed requires matching Docker rebuild evidence")
             records.add(struct.pack("<Q", repo) + bytes.fromhex(digest))
         require(len(records) == len(rows), "Duplicate verdict")
         out.extend(b"".join(sorted(records)))

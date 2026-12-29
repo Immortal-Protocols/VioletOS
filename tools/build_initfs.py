@@ -733,8 +733,16 @@ def read_manifest(text, where, others=()):
             continue
         key, sep, rest = line.partition(":")
         words = rest.replace(",", " ").split()
+        if sep and key.strip() == "min-api":
+            level = rest.strip()
+            if not re.fullmatch(r"[0-9]{1,10}", level) or int(level) > 0xffffffff:
+                raise SystemExit(f"{where}:{n}: min-api must be an unsigned 32-bit API level")
+            if any(item.startswith("min-api:") for item in out):
+                raise SystemExit(f"{where}:{n}: duplicate min-api")
+            out.append(f"min-api: {int(level)}")
+            continue
         if not sep or key.strip() not in ("caps", "data", "tmp", "serve", "why"):
-            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...', 'serve: ...' or 'why: ...'")
+            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...', 'serve: ...', 'min-api: N' or 'why: ...'")
         if key.strip() == "why":
             # as written (its commas too): what Display's prompt type has, ASCII, ’ and ·
             why = " ".join(rest.split())

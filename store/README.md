@@ -5,6 +5,16 @@ The production public keys are pinned in this directory. Files under
 
 ## Review and custody
 
+**Reviewed requires the [Violet Docker build](../docs/store-releases.md#store-verification).**
+Use a trusted VioletOS revision and run
+`python3 tools/store_build.py verify OWNER/REPO TAG` yourself. Match its numeric
+owner and repository, commit and digest to the source and exact download you
+reviewed. Include the successful output and trusted VioletOS revision in the
+verdict PR. Only after completing the other checks below, copy the output
+into `reviewed` with the review date. The payload tool requires the matching
+`docker` evidence as documentation. It cannot authenticate that evidence, so
+the signer must check it independently. Revocations need no build.
+
 The initial signed set is empty. A maintainer must check the source,
 the exact release binary and its SHA-256, its permissions and its observed
 behavior before assigning Reviewed. Document the reviewer, date, numeric
@@ -74,6 +84,10 @@ limits. Watch the [Pages bandwidth limit](https://docs.github.com/en/pages/getti
 and [scheduled workflow inactivity](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
 The installer still resolves and verifies the downloaded artifact and its
 actual manifest. Listing metadata cannot grant an update or a capability.
+
+Run `VIOLET_TEST_DOCKER=1 python3 tools/test_store_build.py` with Docker available
+to build a synthetic app twice and exercise the real publisher and reviewer.
+The default host tests use fixtures and need no Docker daemon.
 
 Run `python3 tools/test_store_index.py`, `python3 tools/test_missions_index.py`,
 `cargo test --manifest-path apps/Cargo.toml -p violet --features store-index store_index`
