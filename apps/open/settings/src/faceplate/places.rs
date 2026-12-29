@@ -699,12 +699,7 @@ const BREAKS: &str = "When an app breaks a rule";
 fn battery(st: &Status) -> Vec<P> {
     let percent = charge(st).percent;
     let (name, line) = pages::battery_tells(st);
-    let mut out = vec![Piece::Level { percent }, Piece::Say { name, line }];
-    if percent.is_some() {
-        out.push(leads("What used it", "My Violet", Act::Start("myviolet")));
-    }
-    out.push(leads(DETAILS, "", Act::Open(Page::Measured)));
-    out
+    vec![Piece::Level { percent }, Piece::Say { name, line }, leads(DETAILS, "", Act::Open(Page::Measured))]
 }
 /// What of it is measured, for whoever wants to know that: how it went in the last half hour, and what the phone reads now. (It has a page of its own: on the first one stand two things, how full it is and how long that lasts, and here every
 /// figure is another one three seconds later.)
@@ -720,13 +715,12 @@ fn measured(st: &Status) -> Vec<P> {
     out
 }
 
-/// What is used is the figure, and under it what that is made of. (The owner, 26 December: "the text on top is misleading, because it should show how much is used, not
-/// free". My Violet says the same, app by app: myviolet/src/pages.rs `storage`.)
+/// Show total space used and break it down by category.
 fn storage(st: &Status) -> Vec<P> {
     let Some(r) = st.room else { return vec![note("This phone cannot measure its storage yet.")] };
     vec![
         Piece::Used { used: phone::size(r.used()), of: format!("used of {}", phone::size(r.all())), free: format!("{} free", phone::size(r.free())) },
-        leads("Files", phone::size(r.files - r.files_free), Act::Start("myviolet")),
+        Piece::Row(Row::new("Files").value(phone::size(r.files - r.files_free))),
         leads("Apps", phone::size(r.apps - r.apps_free), Act::Open(Page::Sizes)),
         Piece::Row(Row::new("System").value(phone::size(r.system))),
         note("The system is there twice: the one that runs, and the one it can go back to."),
@@ -902,7 +896,6 @@ const WORDS: &[(&str, &str)] = &[
     (WATCHES, "violet shield phone link security protection"),
     (BREAKS, "violet shield protection monitor enforce strict"),
     ("Battery", "charge charging power per cent percent"),
-    ("What used it", "battery apps drain"),
     (DETAILS, "battery voltage volts current temperature warm charge history measured mah ma"),
     ("Storage", "space memory disk used free full room size files"),
     ("Memory", "ram running apps free closed pressure"),
