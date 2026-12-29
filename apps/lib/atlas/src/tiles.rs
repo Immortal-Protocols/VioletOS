@@ -1,6 +1,7 @@
 //! Keep the ground in device pixels at one scale. A pan copies rows of the same
 //! tiles. A zoom samples them until the new scale is ready. Names never enter a tile.
 use super::camera::{self, Camera};
+use super::draw::Mask;
 use super::ground::{self, Ground, Tones};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -42,6 +43,11 @@ struct Tile {
 
 impl Tile {
     fn paint(at: Rect, z: f64, ground: &Ground, tones: &Tones) -> Self {
+        let area = Rect::new(0, 0, at.width(), at.height());
+        Self::paint_with(at, z, ground, tones, &mut Mask::new(area))
+    }
+
+    fn paint_with(at: Rect, z: f64, ground: &Ground, tones: &Tones, mask: &mut Mask) -> Self {
         let mut image = Canvas::new(at.width() as usize, at.height() as usize);
         let k = f64::from(fp::SCALE) * z;
         let cam = Camera {
@@ -50,7 +56,7 @@ impl Tile {
             z,
         };
         let area = image.bounds();
-        ground::paint_area(&mut image, ground, &cam, tones, area);
+        ground::paint_masked(&mut image, ground, &cam, tones, area, mask);
         Self { at, image }
     }
 
@@ -60,7 +66,7 @@ impl Tile {
         let w = self.image.w;
         let h = self.image.h;
         let bounds = project(self.at, origin, scale);
-        let dst = bounds.intersect(map());
+        let dst = bounds.intersect(map()).intersect(cv.clip());
         if dst.is_empty() {
             return;
         }
@@ -74,16 +80,16 @@ impl Tile {
         } else {
             // Round shared edges once and sample at pixel centres, including at a
             // fractional zoom. The source column is the same on every scanline.
-            let mut columns = [0; violet::device::W];
+            let mut columns = [0u16; violet::device::W];
             for (i, col) in columns[..len].iter_mut().enumerate() {
-                *col = (((f64::from(dst.x0) + i as f64 + 0.5 - x) / scale) as usize).min(w - 1);
+                *col = (((f64::from(dst.x0) + i as f64 + 0.5 - x) / scale) as usize).min(w - 1) as u16;
             }
             for row in dst.y0..dst.y1 {
                 let from = (((f64::from(row) + 0.5 - y) / scale) as usize).min(h - 1) * w;
                 let src = &self.image.px[from..from + w];
                 let to = row as usize * cv.w + dst.x0 as usize;
                 for (p, &col) in cv.px[to..to + len].iter_mut().zip(&columns) {
-                    *p = src[col];
+                    *p = src[usize::from(col)];
                 }
             }
         }
@@ -116,7 +122,6 @@ impl Request {
     }
 }
 
-#[derive(Default)]
 struct Layer {
     z: f64,
     area: Rect,
@@ -158,12 +163,13 @@ impl Cache {
         let client = Arc::downgrade(&tones);
         std::thread::Builder::new().name("map tiles".into()).spawn(move || {
             let mut first = true;
+            let mut mask = Mask::new(Rect::new(0, 0, SIDE, SIDE));
             while let Ok(job) = jobs.recv() {
                 let mut layer = Layer { z: job.z, area: job.area, tiles: Vec::new() };
                 for at in job.missing {
                     // A change of region, sheet, or permission drops the owner.
                     let Some(inks) = client.upgrade() else { return };
-                    layer.tiles.push(Tile::paint(at, job.z, &data, &inks));
+                    layer.tiles.push(Tile::paint_with(at, job.z, &data, &inks, &mut mask));
                 }
                 let overview = if first {
                     let Some(inks) = client.upgrade() else { return };
@@ -228,6 +234,13 @@ impl Cache {
         if self.front.z == cam.z || self.settle.is_some_and(|at| now >= at) {
             self.settle = None;
         }
+        if !self.front.covers(cam) {
+            cv.fill(map(), self.tones.land);
+            if let Some(overview) = &self.overview {
+                overview.show(cv, cam);
+            }
+        }
+        self.front.show(cv, cam);
         // There is at most one job. When it finishes we ask for the camera's
         // current view, skipping every intermediate request during a gesture.
         if !self.pending && self.settle.is_none() {
@@ -239,13 +252,6 @@ impl Cache {
                 self.pending = true;
             }
         }
-        if !self.front.covers(cam) {
-            cv.fill(map(), self.tones.land);
-            if let Some(overview) = &self.overview {
-                overview.show(cv, cam);
-            }
-        }
-        self.front.show(cv, cam);
         true
     }
 }

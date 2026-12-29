@@ -234,9 +234,6 @@ pub struct Maps {
     frame: Option<Instant>,
     touch: Option<Touch>,
     last_tap: Option<Instant>,
-    cache: Canvas,
-    cached: Option<([u64; 5], u32)>,
-    stamp: u32,
 }
 
 fn inside(x: f32, y: f32, left: f32, top: f32, w: f32, h: f32) -> bool {
@@ -290,9 +287,6 @@ impl Maps {
             frame: None,
             touch: None,
             last_tap: None,
-            cache: Canvas::new(device::W, device::H),
-            cached: None,
-            stamp: 0,
         }
     }
 
@@ -331,7 +325,6 @@ impl Maps {
             self.vx.to(self.you.0 as f32, &named::MOVE);
             self.vy.to(self.you.1 as f32, &named::MOVE);
         }
-        self.stamp += 1;
     }
 
     /// Lay the places of the map set on the ground about an origin.
@@ -372,7 +365,6 @@ impl Maps {
         self.typing = false;
         self.tray.set(PEEK);
         self.grown.set(0.0);
-        self.stamp += 1;
     }
 
     pub fn poll(&mut self) -> bool {
@@ -415,7 +407,6 @@ impl Maps {
             .map(|scene| Arc::new(Ground::of(&scene, origin)))
             .unwrap_or_default();
         self.loaded = Some((cam.x, cam.y, reach));
-        self.stamp += 1;
     }
 
     pub fn status(&self) -> &'static str {
@@ -443,7 +434,6 @@ impl Maps {
             })
             .collect();
         self.spots = self.shown.iter().map(|&i| Spot { id: self.sites[i].id.clone(), x: self.sites[i].x, y: self.sites[i].y }).collect();
-        self.stamp += 1;
     }
 
     fn away(&self, site: &Site) -> f64 {
@@ -541,7 +531,6 @@ impl Maps {
             }
             None => self.settle(PEEK, 0.0),
         }
-        self.stamp += 1;
     }
 
     /// A long way in one go: the ground turns first, the height follows.
@@ -583,9 +572,6 @@ impl Maps {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
         let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now));
-        if moving {
-            self.cached = None;
-        }
         for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown] {
             moving |= sprung.advance(now);
         }
@@ -641,9 +627,7 @@ impl Maps {
             }
             None => cam.z,
         };
-        if self.gathering.decide(decided_at, self.layer, chosen.as_deref(), &self.spots) {
-            self.stamp += 1;
-        }
+        self.gathering.decide(decided_at, self.layer, chosen.as_deref(), &self.spots);
         let ease = gather::ease(dt);
         for group in self.gathering.groups() {
             let (gx, gy) = cam.to_px(group.x, group.y);
@@ -691,16 +675,16 @@ impl Maps {
         let tones = Tones::drawn(STYLES[self.style].sheet.as_ref());
         let cam = self.camera();
         let map = fp::bounds(0.0, TOP, WIDTH, HEIGHT);
-        // the ground is laid aside first: the screen itself is only touched for a moment
-        if self.origin.is_some() {
-            self.lay_ground(&cam, &tones);
-        }
         cv.reset_clip();
         cv.fill(fp::bounds(0.0, 0.0, WIDTH, TOP), fp::g().chassis);
         cv.fill(fp::bounds(0.0, BOTTOM, WIDTH, parts::H - BOTTOM), fp::g().chassis);
         cv.set_clip(map);
         if self.origin.is_some() {
-            cv.copy_rows(&self.cache, map.y0, map.y1);
+            // The tray covers the rest, except at its two rounded corners.
+            let below = ((self.tray_top() + fp::look().corner.tile) * fp::SCALE).ceil() as i32 + 1;
+            cv.set_clip(Rect::new(map.x0, map.y0, map.x1, below.min(map.y1)));
+            self.lay_ground(cv, &cam, &tones);
+            cv.set_clip(map);
             self.draw_points(cv, &cam, &tones);
             self.draw_foot(cv, &cam, &tones);
         } else {
@@ -856,23 +840,19 @@ impl Maps {
             self.tiles = None;
             self.style = style;
             sheets::keep(style);
-            self.stamp += 1;
         }
     }
 
-    /// The ground and its names, kept until the camera or what stands on it changes.
-    fn lay_ground(&mut self, cam: &Camera, tones: &Tones) {
-        let key = ([cam.x.to_bits(), cam.y.to_bits(), cam.z.to_bits(), self.you.0.to_bits(), self.you.1.to_bits()], self.stamp);
-        if self.cached == Some(key) {
-            return;
-        }
+    /// Lay the tiles straight into the app surface. An intermediate map would
+    /// copy another 720 × 1520 pixels for every movement on the handset.
+    fn lay_ground(&mut self, cv: &mut Canvas, cam: &Camera, tones: &Tones) {
         if self.tiles.is_none() && !self.ground.is_empty() {
             if let Some(region) = self.loaded {
                 self.tiles = Cache::new(&self.ground, tones, cam, region);
             }
         }
-        if !self.tiles.as_mut().is_some_and(|tiles| tiles.show(&mut self.cache, cam, self.frame.unwrap_or_else(Instant::now))) {
-            ground::paint(&mut self.cache, &self.ground, cam, tones);
+        if !self.tiles.as_mut().is_some_and(|tiles| tiles.show(cv, cam, self.frame.unwrap_or_else(Instant::now))) {
+            ground::paint(cv, &self.ground, cam, tones);
         }
         // what has its room already: you, and every marker and disc (each keeps 42 by 42 free)
         let mut taken: Taken = Vec::new();
@@ -883,8 +863,7 @@ impl Maps {
         for seen in &self.seen {
             taken.push([seen.x, seen.y, 42.0, 42.0]);
         }
-        ground::names(&mut self.cache, &self.fonts, &self.ground, &self.names, cam, tones, &mut taken);
-        self.cached = Some(key);
+        ground::names(cv, &self.fonts, &self.ground, &self.names, cam, tones, &mut taken);
     }
 
     /// Discs, markers, the chosen one on its tail, and you.
@@ -1395,7 +1374,6 @@ impl Maps {
         fp::refresh();
         self.tiles = None;
         self.style = sheets::chosen();
-        self.stamp += 1;
         self.frame = None;
     }
 }
@@ -1466,23 +1444,6 @@ mod tests {
 
     fn groups(maps: &Maps) -> Vec<Vec<String>> {
         maps.gathering.groups().iter().map(|g| g.members.iter().map(|&m| maps.sites[maps.shown[m]].id.clone()).collect()).collect()
-    }
-
-    #[test]
-    fn the_map_drops_the_old_tiles_even_with_a_paint_in_flight() {
-        let _look = crate::worn();
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap");
-        let mut maps = Maps::with(vec![Atlas::open(Path::new(path)).unwrap()]);
-        maps.stand(HOME);
-        let cam = maps.camera();
-        maps.lay_ground(&cam, &Tones::drawn(STYLES[maps.style].sheet.as_ref()));
-        assert!(maps.wake().is_some());
-        maps.draw_as((maps.style + 1) % STYLES.len());
-        assert!(maps.tiles.is_none() && maps.wake().is_none());
-        maps.lay_ground(&cam, &Tones::drawn(STYLES[maps.style].sheet.as_ref()));
-        assert!(maps.tiles.is_some());
-        maps.forget();
-        assert!(maps.tiles.is_none() && maps.wake().is_none());
     }
 
     #[test]
@@ -1773,7 +1734,13 @@ mod tests {
         assert_eq!((x, w, h), (PEN.0 - 166.0, 166.0, 220.0));
         assert_eq!(y, PEN.1 + PEN.2 + 6.0 + 4.0);
         assert_eq!(PEN.1, KEY.1 + KEY.2 + 2.0, "a tight seam under the first key");
-        let mut maps = town();
+        let _look = crate::worn();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap");
+        let mut maps = Maps::with(vec![Atlas::open(Path::new(path)).unwrap()]);
+        maps.stand(HOME);
+        let mut cv = Canvas::new(device::W, device::H);
+        maps.lay_ground(&mut cv, &maps.camera(), &Tones::now());
+        assert!(maps.tiles.is_some() && maps.wake().is_some());
         let at = Instant::now();
         let tap = |maps: &mut Maps, px: f32, py: f32| {
             maps.down(px, py, at);
@@ -1787,12 +1754,13 @@ mod tests {
         maps.up(pen.0, pen.1, at);
         assert!(maps.styles_open);
         // the fourth row: the sea chart; the list closes
-        let stamp = maps.stamp;
         tap(&mut maps, x + w / 2.0, y + 3.5 * 44.0);
         assert_eq!(fp::feel::take(), ["commit"], "a way of drawing chosen");
         fp::feel::record(false);
         assert_eq!((maps.style, maps.styles_open), (3, false));
-        assert!(maps.stamp > stamp, "the ground is drawn anew");
+        assert!(maps.tiles.is_none() && maps.wake().is_none(), "discard the old sheet and its pending tiles");
+        maps.lay_ground(&mut cv, &maps.camera(), &Tones::drawn(STYLES[maps.style].sheet.as_ref()));
+        assert!(maps.tiles.is_some());
         // a touch beside the list closes it and chooses nothing, and goes on to what it
         // touches (fp-menu's pointerdown outside): here the map, which follows the finger
         tap(&mut maps, pen.0, pen.1);
@@ -1816,6 +1784,10 @@ mod tests {
         assert_eq!((maps.style, maps.styles_open), (3, true));
         tap(&mut maps, x + 20.0, y + 10.0);
         assert_eq!((maps.style, maps.styles_open), (0, false), "System, the map as it was");
+        maps.lay_ground(&mut cv, &maps.camera(), &Tones::now());
+        assert!(maps.tiles.is_some());
+        maps.forget();
+        assert!(maps.tiles.is_none() && maps.wake().is_none());
     }
 
     #[test]

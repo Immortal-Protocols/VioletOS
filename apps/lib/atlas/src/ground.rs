@@ -205,6 +205,12 @@ pub fn paint(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones) {
 /// The same projection and strokes for a whole frame and any part of one. Keep the
 /// whole path (including its dash phase) when it crosses the edge of the clip.
 pub fn paint_area(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones, area: Rect) {
+    paint_masked(cv, ground, cam, tones, area, &mut Mask::new(area));
+}
+
+/// `Mask` empties its touched rows after each fill. Keep one on the worker
+/// to avoid allocating a quarter MiB of coverage for every new tile.
+pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones, area: Rect, mask: &mut Mask) {
     let before = cv.clip();
     cv.set_clip(area);
     cv.fill(area, tones.land);
@@ -222,7 +228,6 @@ pub fn paint_area(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones,
         let (x, y) = px(p);
         (x * fp::SCALE, y * fp::SCALE)
     };
-    let mut mask = Mask::new(area);
     let mut ring: Vec<(f32, f32)> = Vec::new();
     let mut lay = |mask: &mut Mask, f: &Feature| {
         ring.clear();
@@ -244,7 +249,7 @@ pub fn paint_area(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones,
         for class in 0..LAND.len() as u8 {
             let mut any = false;
             for f in ground.land.iter().filter(|f| f.class == class && seen(f)) {
-                lay(&mut mask, f);
+                lay(mask, f);
                 any = true;
             }
             if any {
@@ -257,7 +262,7 @@ pub fn paint_area(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones,
     if let Some((ink, gap)) = sheet.and_then(|s| s.hatch) {
         let mut any = false;
         for f in ground.land.iter().filter(|f| seen(f)) {
-            lay(&mut mask, f);
+            lay(mask, f);
             any = true;
         }
         if any {
@@ -279,10 +284,10 @@ pub fn paint_area(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones,
     }
     let water: Vec<&Feature> = ground.water.iter().filter(|f| seen(f)).collect();
     for f in &water {
-        lay(&mut mask, f);
+        lay(mask, f);
     }
     match sheet.filter(|s| s.rings > 0) {
-        Some(s) => shore(cv, &mut mask, &water, &device, tones.sea, s.ring_ink.unwrap_or(s.water_line), s.rings, z),
+        Some(s) => shore(cv, mask, &water, &device, tones.sea, s.ring_ink.unwrap_or(s.water_line), s.rings, z),
         None => mask.fill(cv, tones.sea, 1.0),
     }
     if let Some(s) = sheet {
@@ -301,7 +306,7 @@ pub fn paint_area(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones,
     if cam.z >= 0.42 {
         if let Some(fill) = tones.building {
             for f in ground.buildings.iter().filter(|f| seen(f)) {
-                lay(&mut mask, f);
+                lay(mask, f);
             }
             mask.fill(cv, fill, 1.0);
         }
@@ -509,7 +514,7 @@ fn shore(cv: &mut Canvas, mask: &mut Mask, water: &[&Feature], device: &impl Fn(
 pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place, f64, f64)], cam: &Camera, tones: &Tones, taken: &mut Taken) {
     let area = fp::bounds(0.0, camera::TOP, camera::WIDTH, camera::HEIGHT);
     let before = cv.clip();
-    cv.set_clip(area);
+    cv.set_clip(area.intersect(before));
     let (fine, caption) = (fp::t().fine, fp::t().caption);
     // the reference counts in the canvas's own pixels, which begin under the band
     let (w, h) = (camera::WIDTH, camera::HEIGHT);
