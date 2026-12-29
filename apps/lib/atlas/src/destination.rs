@@ -71,3 +71,54 @@ mod tests {
         assert!(decode("50\n181\nspring\nA").is_none());
     }
 }
+
+// A user may deliberately share a small snapshot with Compass. It gets no
+// access to Maps' cache, location history or network capability.
+const SAVED: &str = "/data/atlas-places";
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+pub fn share(places: impl Iterator<Item = Place>) -> io::Result<usize> {
+    let list: Vec<_> = places.filter(|p| matches!(p.layer(), 1 | super::world::PLACE) && !p.settlement())
+        .take(256).map(|p| encode(&p)).collect();
+    if list.is_empty() { return Ok(0); }
+    let bytes = serde_json::to_vec(&(now(), &list))?;
+    let pending = "/data/maps.share";
+    fs::write(pending, bytes)?;
+    fs::rename(pending, SAVED)?;
+    Ok(list.len())
+}
+
+pub fn clear_shared() -> bool {
+    [SAVED, "/data/maps.share"].iter().all(|p| match fs::remove_file(p) {
+        Ok(()) => true,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    })
+}
+
+pub fn shared(fix: Point) -> Vec<Place> {
+    use std::io::Read;
+    let Ok(f) = fs::File::open(SAVED) else { return vec![] };
+    let mut bytes = vec![];
+    if f.take(65537).read_to_end(&mut bytes).is_err() || bytes.len() > 65536 { return vec![]; }
+    snapshot(&bytes, fix, now())
+}
+
+fn snapshot(bytes: &[u8], fix: Point, now: u64) -> Vec<Place> {
+    let Ok((time, places)) = serde_json::from_slice::<(u64, Vec<String>)>(bytes) else { return vec![] };
+    if time > now || now - time >= 7 * 86400 { return vec![]; }
+    places.iter().take(256).filter_map(|s| decode(s))
+        .filter(|p| super::world::distance(fix, p.point) < 10000.).collect()
+}
+
+#[test]
+fn compass_snapshot_is_local_and_expires() {
+    let fix = Point {lat:52.37308,lon:4.89255};
+    let bytes = serde_json::to_vec(&(100, ["52.373\n4.892\ndrinking_water\nTap", "52.52\n13.405\nstation\nBerlin", "bad"])).unwrap();
+    let places = snapshot(&bytes, fix, 110);
+    assert_eq!(places.len(), 1);
+    assert!(super::compass::marks(&places, fix)[0].water);
+    assert!(snapshot(&bytes, fix, 100 + 7 * 86400).is_empty());
+}

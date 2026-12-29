@@ -347,7 +347,7 @@ impl Worker {
                     match task {
                         Task::Clear => {
                             mem = Memory::default();
-                            let ok = source.store.clear();
+                            let ok = source.store.clear() & super::destination::clear_shared();
                             if current() {
                                 let _ = done.send((
                                     id,

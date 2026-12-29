@@ -368,6 +368,9 @@ impl Maps {
         for place in places {
             let (x, y) = offset(origin, place.point);
             if place.settlement() {
+                if self.online.showing {
+                    self.sites.push(Site { id: place.id(), place: place.clone(), x, y });
+                }
                 self.names.push((place, x, y));
             } else {
                 self.sites.push(Site { id: place.id(), place, x, y });
@@ -503,7 +506,7 @@ impl Maps {
             .filter(|&i| {
                 let place = &self.sites[i].place;
                 let own = place.layer();
-                if layer == 0 { own != PLACE || place.landmark() } else { own + 1 == layer || (own == PLACE && place.landmark()) }
+                if place.settlement() { false } else if layer == 0 { own != PLACE || place.landmark() } else { own + 1 == layer || (own == PLACE && place.landmark()) }
             })
             .collect();
         self.spots = self.shown.iter().map(|&i| Spot { id: self.sites[i].id.clone(), x: self.sites[i].x, y: self.sites[i].y }).collect();
@@ -816,7 +819,7 @@ impl Maps {
 
     fn draw_coverage(&self, cv: &mut Canvas) {
         let (b,t) = (fp::b(),fp::t());
-        fp::plate(cv, fp::bounds(12., 96., 336., 490.), b.key);
+        fp::plate(cv, fp::bounds(12., 96., 336., 548.), b.key);
         self.fonts.label(cv, t.label, "Online maps", 28., 114., b.ink_1);
         let usage = format!("{:.1} / 32 MiB session budget · all networks", self.online.used() as f64 / 1048576.);
         for (i,line) in [
@@ -832,7 +835,7 @@ impl Maps {
         }
         for (i,label) in [
             if self.online.enabled { "Turn off online maps" } else { "Use online maps" },
-            "Browse Amsterdam", "Clear saved tiles and go offline", "Done"
+            "Browse Amsterdam", "Clear saved maps and places", "Share places with Compass · 7 days", "Done"
         ].iter().enumerate() {
             let y=340.+i as f32*56.;
             fp::plate(cv, fp::bounds(24., y, 312., 48.), b.key_well);
@@ -842,7 +845,7 @@ impl Maps {
 
     fn coverage_action(&mut self, row: usize) {
         self.typing = false;
-        self.online.panel = row == 4;
+        self.online.panel = row == 5;
         match row {
             0 => {
                 let enable = !self.online.enabled;
@@ -862,6 +865,14 @@ impl Maps {
                 self.online.showing = false;
                 self.online.clear();
             }
+            3 if self.online.showing => {
+                self.online.note = match super::destination::share(self.sites.iter().map(|s| s.place.clone())) {
+                    Ok(0) => "No nearby Compass places".into(),
+                    Ok(n) => format!("{n} places shared with Compass"),
+                    Err(_) => "Could not share places".into(),
+                };
+            }
+            3 => self.online.note = "Load online places first".into(),
             _ => {}
         }
     }
@@ -1245,7 +1256,7 @@ impl Maps {
             self.show_list(false, now);
         }
         let hold = if self.online.panel {
-            let row = (0..4).find(|i| inside(x,y,24.,340.+*i as f32*56.,312.,48.)).unwrap_or(3);
+            let row = (0..5).find(|i| inside(x,y,24.,340.+*i as f32*56.,312.,48.)).unwrap_or(4);
             Hold::Coverage(row)
         } else if let Some(row) = way {
             Hold::Ways(row)
@@ -1256,7 +1267,7 @@ impl Maps {
             }
             Hold::Keys
         } else if inside(x,y,12.,TOP+8.,152.,40.) {
-            Hold::Coverage(4)
+            Hold::Coverage(5)
         } else if inside(x, y, KEY.0, KEY.1, KEY.2, KEY.2) {
             Hold::Locate
         } else if inside(x, y, PEN.0, PEN.1, PEN.2, PEN.2) {
