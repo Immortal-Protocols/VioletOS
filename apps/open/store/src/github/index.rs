@@ -11,9 +11,27 @@ use violet::store_index::{Catalogue, Release, INDEX_KEY, LIMIT, VERDICT_KEY};
 
 const URL: &str = "https://immortal-protocols.github.io/VioletOS/store-index.json";
 
+// The layout fixtures exercise a pre-provisioning image. Select that fixture
+// explicitly in tests, independent of the keys in the checkout.
+#[cfg(test)]
+std::thread_local! {
+    static TEST_IMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn enabled() -> bool {
+    #[cfg(not(test))]
+    let pins = (INDEX_KEY, VERDICT_KEY);
+    #[cfg(test)]
+    let pins = if TEST_IMAGE.get() {
+        (
+            include_str!("../../../../../store/tests/index.pub"),
+            include_str!("../../../../../store/tests/verdict.pub"),
+        )
+    } else {
+        ("", "")
+    };
     // Partial provisioning is an error, never permission to fall back.
-    !INDEX_KEY.trim().is_empty() || !VERDICT_KEY.trim().is_empty()
+    !pins.0.trim().is_empty() || !pins.1.trim().is_empty()
 }
 
 fn now() -> u64 {
@@ -386,6 +404,7 @@ mod tests {
 
     #[test]
     fn signed_listing_drives_local_search_preview_and_download_selection() {
+        TEST_IMAGE.set(true);
         let keys = cache(Path::new("unused"));
         let sig = response(&format!("{URL}.sig"), "", 64).unwrap();
         let doc = Catalogue::verify(BODY, &sig.body, keys.index, keys.verdict).unwrap();
@@ -399,6 +418,7 @@ mod tests {
             "pixelstudio\t167\tPixel\n",
             &remote,
         );
+        assert_eq!(entries.len(), 2, "only signed listings are shown");
         for entry in &mut entries {
             entry.installed_status("pixelstudio\t130/100\tfalse\tnet");
         }
