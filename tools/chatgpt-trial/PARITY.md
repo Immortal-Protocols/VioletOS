@@ -5,19 +5,19 @@ This developer branch starts from current main and restores the previous direct-
 | Capability | Current implementation | What remains |
 | --- | --- | --- |
 | ChatGPT login | Pinned browser and account connection verified on the SGL3 phone | First-use browser provisioning and broader account qualification |
-| Text conversation | Streamed Responses with recent conversation context | Durable conversation history and account picker |
+| Text conversation | Physical signed-in streamed replies and recent context; account survives temporary boots | Durable conversation history and account picker |
 | Web search | Sourced answers returned through signed-in phone chat | Independent result accuracy and search-event telemetry |
 | Create an app | Signed-in phone chat created and installed Orbit Counter | Broader app and dependency coverage |
 | Edit an app | Repeated same-package edits and saved count verified on SGL3 | Broader app coverage |
 | Install | Approved disk-backed bundle installation verified on SGL3 | Broader failure and recovery qualification |
 | Project history | Local Git objects store exact Python source and project metadata after verified install; listing and approved restore available | Broader projects, interruptions and recovery qualification |
 | Original protection | Only matching phone-owned installed source can be replaced | Store source import and private fork setup |
-| Native games | Signed-in phone chat generated, compiled, approved, installed and launched new single-file C and no_std Rust touch apps on SGL3 | Native editing/history, Cargo/std Rust, multi-file projects and dependencies |
+| Native games | Physical signed-in C and standard-library Rust same-project edit, exact Git restore, data and reboot continuity; emulator multi-file/Cargo components | Model-facing multi-file/dependency orchestration, broader real games and shipping tool provisioning |
 | Voice input | Prior Whisper Tiny/Base emulator probes exist | Microphone, model packaging and dictation integration |
 | Spoken replies | Existing phone audio output | Local TTS engine and model integration |
 | Device actions | Explicit Open card | Other shared phone tools and app APIs |
 | Store | Built-in phone Store works independently | Model source retrieval, release verification and mod fork registration |
-| App model calls | Paired Agent protocol already exists | Serve app queries through the direct account with per-app scope |
+| App model calls | Local direct per-app text/search backend and consent/owner tests pass; integrated trial image being qualified | Physical requests/revocation/cancellation, structured/image inputs and native permission scope |
 | Device controls | Native phone control functions already exist | Expose them through the same model tools and confirmation semantics |
 | OS development | Phone installs signed updates | Build compiler, kernel and signing workflows locally |
 | GitHub publication | Phone has network access | Separate GitHub authentication and publication tools |
@@ -81,3 +81,9 @@ C and Rust snapshots now preserve exact source, executable and metadata as ordin
 Host: 265 Agent tests pass, two existing ignored, including desktop-Git verification for C/Rust exact executable restores and stale content/history rejection. Physical SGL3: C Counter One and Two update the same qacnext, data persists, exact earlier/latest Git restores work, cancellation does not restore, double approval performs one action, switching to another app retains the correct pending target. Missing-header compilation returns the real error through signed-in chat; a subsequent valid same-package rebuild/install succeeds and Home opens at saved seven. Python control remains seven. Evidence is signed-chat/native-lifecycle.
 
 The first Rust persistent-counter edit exposed old TinyCC-linking limitations for normal core panic routines. No update was installed; the original Rust Colors remains. Normal rustc/rust-lld/sysroot support is being qualified separately in emulator. Native Rust lifecycle is therefore not yet physically proven. Interrupted installer/history writes, full fresh setup and full parity remain open; this is not a shipping claim.
+
+## Standard Rust and recovery follow-up (local trial)
+
+Normal rustc/LLD with full matching sysroot now compiles standard-library Rust on SGL3. Signed-in chat edited the same qarustnext twice, preserved data changed while Install was pending, and restored both exact Git executables without rebuilding. Independent installed-file hashes matched original receipts. Double Restore approval produced exactly five versions. After unchanged temporary image reboot, Rust retained eight, C seven, Python eight with the searched release footer; signed-in read-only history returned Rust5/C7/Python4 versions.
+
+Tool setup still came from host USB. Current inert native-tools package is521273344bytes; all retained compiler/sysroot files match the qualified package. No source-build shipping/first-use claim. Local installed-app model backend, exclusive listener ownership, startup ref reconciliation and configured background startup have host tests and a new temporary image; live app-model QA is next. No OS candidate applied or slot writes.
