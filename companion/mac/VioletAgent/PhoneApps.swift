@@ -131,7 +131,10 @@ enum PhoneAppCatalog {
         case "skybreak": return "Skybreak"
         case "violetcity": return "Violet City"
         case "venice-storm": return "Venice Storm"
-        case "violet-repos": return "App Store"
+        case "store", "violet-repos": return "App Store"
+        case "myviolet": return "My Violet"
+        case "osstore": return "OS Store"
+        case "faceplate-notes", "notes": return "Notes"
         case "wifi-speed", "wifispeed": return "Wi-Fi Speed"
         case "accel-test": return "Accel Test"
         case "agent": return "Agent"
@@ -392,6 +395,17 @@ enum InstalledPythonSources {
             throw Failure.damagedRecord
         }
     }
+
+    /// A bundle can replace a Python app without superseding its saved source.
+    static func promotionFiles(package: String, installedWorkspace: URL?, isVBDL: Bool,
+                               artifact: URL?, workspace: URL?) -> (artifact: URL?, workspace: URL?)? {
+        guard !isVBDL, let installedWorkspace, hasRecord(package: package, workspace: installedWorkspace) else {
+            return (artifact, workspace)
+        }
+        guard let retained = source(package: package, workspace: installedWorkspace) else { return nil }
+        return (retained.artifact, retained.workspace)
+    }
+
     static let toolDefinition: [String: Any] = [
         "type": "function", "name": "app_source",
         "description": "Retrieve a registered Rust/C/Python project's source by exact package name or permanent project UUID, or legacy installed Python source by package. Returns a scoped editable copy inside this conversation's authorized workspace. Preserve projectID, package and language. Edit workingPath, then build with the returned package and buildWorkspace. If workingChanged or canonicalWorkingChanged is true, preserve pending edits and resolve conflicting versions before replacing anything.",

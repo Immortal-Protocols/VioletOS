@@ -476,7 +476,14 @@ impl Runtime {
             1 => self.exit_thread(i, slot),
             248 => {
                 let app = self.apps[i].as_mut().unwrap();
-                app.exit_code = Some(a[0] as i32 & 0xff);
+                let code = a[0] as i32 & 0xff;
+                if let super::sysui::incident::Program::Python { line: line @ 1.., digest } = app.diagnostic {
+                    if code != 0 {
+                        let location = super::sysui::incident::Location { digest, value: u64::from(line) };
+                        self.incidents.note(super::sysui::Incident::Python, Some(location));
+                    }
+                }
+                app.exit_code = Some(code);
                 self.reap(i);
                 Gone
             }
@@ -1959,7 +1966,13 @@ impl Runtime {
                 let word = |k: usize| u32::from_le_bytes(data[k * 4..k * 4 + 4].try_into().unwrap());
                 let rect = PresentRect { x: word(0), y: word(1), width: word(2), height: word(3), buffer_index: word(4), flags: word(5) };
                 drop(f);
-                self.present(i, rect);
+                if self.is_top(i) {
+                    // (the phone's top edge says with its frame how it stands: topedge.rs)
+                    let Some(place) = super::toplayer::Place::read(&data[24..]) else { return EINVAL };
+                    self.top_present(i, rect, place);
+                } else {
+                    self.present(i, rect);
+                }
                 len as i32
             }
             Kind::Sys { .. } => {
@@ -2162,6 +2175,15 @@ impl Runtime {
                     _ => Done(ENOTTY),
                 }
             }
+            // AUDIO_IOC_DROP: what was written and not heard yet is not to be heard.
+            AUDIO_IOC_DROP => match &mut f.borrow_mut().kind {
+                Kind::Audio { pending, at, .. } => {
+                    pending.clear();
+                    super::device::audio_drop(at);
+                    Done(0)
+                }
+                _ => Done(ENOTTY),
+            },
             0x5421 => {
                 let on = self.rd32(i, ptr).unwrap_or(0) != 0;
                 let mut f = f.borrow_mut();
@@ -2236,12 +2258,6 @@ impl Runtime {
             let app = self.apps[i].as_ref().unwrap();
             crate::log!("jit: {} (pid {}) maps {} KiB of code memory", app.name, app.pid, len >> 10);
         }
-        // A mapping placed over a shared file mapping ends that one: its
-        // bytes go to the file first.
-        #[cfg(target_arch = "aarch64")]
-        if fixed && flags & MAP_FIXED_NOREPLACE == 0 && addr & 0xfff == 0 {
-            self.sync_shared(i, addr, addr.saturating_add(len), true);
-        }
         let app = self.apps[i].as_mut().unwrap();
         // A hint is taken above the low addresses (above 4 GiB for a 64-bit app,
         // whose regions are all there) and below the mmap area's top.
@@ -2275,6 +2291,13 @@ impl Runtime {
         if !app.space.room(start, start + len, 1) {
             return Done(ENOMEM);
         }
+        // A mapping placed over a shared file mapping ends that one: its
+        // bytes go to the file first.
+        #[cfg(target_arch = "aarch64")]
+        if fixed && flags & MAP_FIXED_NOREPLACE == 0 {
+            self.sync_shared(i, start, start + len, true);
+        }
+        let app = self.apps[i].as_mut().unwrap();
         if fixed {
             app.space.remove(&mut self.k, &mut self.pool, start, start + len);
         }
@@ -2508,12 +2531,6 @@ impl Runtime {
             return Done(EINVAL);
         }
         let (Some(ol), Some(nl)) = (round_up(old_len, 4096), round_up(new_len, 4096)) else { return Done(EINVAL) };
-        // A shared file mapping that is resized is written back and followed
-        // no further: map the file again for the new range to be the file's.
-        #[cfg(target_arch = "aarch64")]
-        if self.apps[i].as_ref().is_some_and(|a| a.shared_files.iter().any(|m| m.map.start < old.saturating_add(ol) && old < m.map.end)) {
-            self.sync_shared(i, old, old.saturating_add(ol), true);
-        }
         let app = self.apps[i].as_mut().unwrap();
         let Some(old_end) = old.checked_add(ol) else { return Done(EFAULT) };
         if ol == 0 || !super::vma::permits(&app.space.vmas, old, ol as usize, super::vma::ANY) {
@@ -2530,7 +2547,9 @@ impl Runtime {
                 if !app.space.room(old + nl, old_end, 0) {
                     return Done(ENOMEM);
                 }
-                app.space.remove(&mut self.k, &mut self.pool, old + nl, old_end);
+                #[cfg(target_arch = "aarch64")]
+                self.sync_shared(i, old + nl, old_end, true);
+                self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, old + nl, old_end);
             }
             return address_answer(old);
         }
@@ -2544,7 +2563,9 @@ impl Runtime {
         });
         match grows {
             Some(end) => {
-                app.space.add(old_end, end, prot);
+                #[cfg(target_arch = "aarch64")]
+                self.sync_shared(i, old, old_end, true);
+                self.apps[i].as_mut().unwrap().space.add(old_end, end, prot);
                 address_answer(old)
             }
             None => Done(ENOMEM),
@@ -3077,6 +3098,9 @@ impl Runtime {
     fn kill_app(&mut self, i: usize, sig: u32, core: bool) {
         let Some(app) = self.apps[i].as_mut() else { return };
         crate::log!("{} (pid {}) killed by signal {}", app.name, app.pid, sig);
+        if core {
+            self.incidents.note(super::sysui::Incident::for_signal(sig), None);
+        }
         app.exit_code = Some(128 + sig as i32);
         app.sig.term = signal::signaled(sig, core);
         self.reap(i);
@@ -4088,6 +4112,10 @@ impl Runtime {
             gpu_has_frame: false,
             exit_code: None,
             digest: p.digest,
+            diagnostic: match p.diagnostic {
+                super::sysui::incident::Program::Python { digest, .. } => super::sysui::incident::Program::Python { line: 0, digest },
+                native => native,
+            },
             new_hash: p.new_hash,
             owner: p.owner.clone(),
             frozen: None,
@@ -4492,6 +4520,7 @@ impl Runtime {
         if args.is_empty() {
             args.push(program.clone());
         }
+        let original_digest = digest;
         let mut digest = digest;
         let mut new_hash = new_hash;
         if program != path {
@@ -4518,6 +4547,8 @@ impl Runtime {
                 digest = self.fs.contents(&program).map_or(digest, super::sentinel::sha256);
             }
         }
+        let diagnostic = |text| super::sysui::incident::Program::identify(
+            text, program == path, program == "/bin/python3", (via.is_none() && digest == original_digest).then_some(digest));
         let owned_exec: Option<Vec<u8>> = if program == path && owned_first.is_some() {
             owned_first
         } else if self.fs.contents(&program).is_some() {
@@ -4603,6 +4634,7 @@ impl Runtime {
             (sig.actions, sig.children, sig.pending) = (v.actions, v.children, v.pending);
             sig.exec_reset();
             let mut app = self.child_app(i, v.pid, space, cnode, sig);
+            app.diagnostic = diagnostic(loaded.text);
             (app.name, app.path, app.fds, app.cwd, app.digest, app.new_hash, app.owner) = (name, path, fds, v.cwd, digest, new_hash, owner);
             self.apps[j] = Some(app);
             self.exec_start(j, v.pid, loaded, blocked, pending, &program);
@@ -4639,6 +4671,7 @@ impl Runtime {
                 (app.space, app.cnode, app.threads) = (space, cnode, Vec::new());
                 Self::close_on_exec(&mut app.fds, &app.sig.cloexec);
                 app.sig.exec_reset();
+                app.diagnostic = diagnostic(loaded.text);
                 (app.name, app.path, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, digest, new_hash, owner, None);
                 self.apps[i] = Some(app);
                 self.exec_start(i, pid, loaded, blocked, pending, &program);
@@ -4730,8 +4763,11 @@ impl super::mapsync::Store for StoredFiles {
     fn read(&mut self, handle: u64, at: u64, len: usize) -> Option<Vec<u8>> {
         super::data::hread(handle, at, len).ok()
     }
-    fn write(&mut self, handle: u64, at: u64, data: &[u8]) -> bool {
-        self.wrote = true;
-        super::data::hwrite(handle, at, false, data, self.now).is_ok_and(|w| w.count == data.len())
+    fn write(&mut self, handle: u64, at: u64, data: &[u8]) -> usize {
+        let count = super::data::hwrite(handle, at, false, data, self.now).map_or(0, |w| w.count);
+        if count > 0 {
+            self.wrote = true;
+        }
+        count
     }
 }

@@ -33,6 +33,7 @@ SKIP_DIRS = frozenset({
     "test",
     "tests",
     "target",
+    ".violet-symbols",
     ".pytest_cache",
 })
 # Source trees copied from apps/ and tools/agent-example also drop developer build
@@ -74,6 +75,7 @@ REQUIRED_FILES = (
     "tools/roadkill-renderer/renderer.a.gz",
     "tools/roadkill-renderer/renderer.a.sha256",
     "tools/build_initfs.py",
+    "tools/violet_symbols.py",
     "tools/violet_build_cas.py",
     "tools/plain_path.py",
     "tools/font_trim.py",
@@ -97,6 +99,7 @@ REQUIRED_FILES = (
     "docs/leaderboard.json",
     "apps/lib/python/violet.py",
     "apps/lib/python/violet_gpu.py",
+    "apps/lib/python/violet_list.py",
     "apps/lib/python/_violet_gpu.c",
     "apps/lib/python/_violet_https.c",
     "apps/Cargo.toml",

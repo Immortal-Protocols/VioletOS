@@ -1,0 +1,55 @@
+# How a list 1200 px high moves, in screen pixels: read by the tests of the Rust list and of the Python one.
+# rows COUNT HEIGHT (12 between two) | finger Y DY MOVES MS: down at Y, MOVES of DY 8 ms apart, up MS after the last
+# steps COUNT OFFSET MOVING: after so many pictures, 16 ms apart
+rows 300 88
+finger 1000 -18 10 8
+steps 1 195.43 1
+steps 5 356.51 1
+steps 20 795.20 1
+steps 40 1148.19 1
+steps 100 1251.53 0
+finger 1000 -3 20 8
+steps 1 1297.44 1
+steps 30 1409.45 1
+steps 100 1446.49 0
+finger 1000 -20 8 60
+steps 1 1586.49 0
+steps 10 1586.49 0
+finger 300 90 10 8
+steps 1 529.35 1
+steps 3 30.71 1
+steps 6 -327.77 1
+steps 12 -121.91 1
+steps 30 -0.94 1
+steps 90 0.00 0
+finger 300 30 20 60
+steps 1 -214.57 1
+steps 5 -96.03 1
+steps 12 -13.94 1
+steps 60 0.00 0
+finger 300 30 20 8
+steps 1 -231.83 1
+steps 5 -138.86 1
+steps 12 -29.53 1
+steps 60 0.00 0
+finger 300 30 20 60
+steps 3 -155.56 1
+finger 1100 -60 10 8
+steps 1 393.13 1
+steps 10 1387.55 1
+steps 90 3873.90 1
+rows 30 88
+finger 1100 -90 10 8
+steps 1 2808.73 1
+steps 3 2418.09 1
+steps 8 1962.06 1
+rows 60 88
+steps 1 1962.06 0
+steps 20 1962.06 0
+steps 90 1962.06 0
+finger 1100 -110 9 8
+steps 4 3758.02 1
+rows 40 88
+steps 1 2788.00 0
+steps 20 2788.00 0
+steps 90 2788.00 0

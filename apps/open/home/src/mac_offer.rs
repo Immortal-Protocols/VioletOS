@@ -10,6 +10,7 @@
 //! `update_card` is never hidden.
 use std::cell::Cell;
 
+use crate::dress;
 use violet::faceplate::{self as fp, parts, studio as st, tokens::layout, Style, Typography};
 use violet::{Canvas, Color, Rect, H, W};
 
@@ -30,11 +31,12 @@ const LINE_IN: f32 = 18.0;
 const LINE_UP: f32 = 10.0;
 const LINE_H: f32 = 3.0;
 
-const FILL: Color = 0xFFFF_FFFF;
-const FILL_PRESSED: Color = 0xFFF2_F2F2;
-const BORDER_INK: Color = 0xFF22_2222;
-const TRACK: Color = 0xFFE2_E2E2;
-const DISMISS_PRESSED: Color = 0xFFE8_E8E8;
+/// The card, the same under a finger, the line round it, a line still to go, and its cross under a finger; on a dark page the system's
+/// dark (dress.rs).
+fn tones() -> [Color; 5] {
+    let d = dress::t();
+    if fp::look().settings.dark_appearance() { [d.tile, d.pressed, 0xFF6A_6A6A, d.track, d.track] } else { [0xFFFF_FFFF, 0xFFF2_F2F2, 0xFF22_2222, 0xFFE2_E2E2, 0xFFE8_E8E8] }
+}
 const SCRIM: Color = 0x8C00_0000;
 const SHEET_KEY_H: f32 = 56.0;
 
@@ -87,6 +89,41 @@ pub struct Offer {
     pub can_try: bool,
     /// The owner asked for that.
     pub as_try: bool,
+}
+
+/// (25 Dec) The same at the phone's top edge, as far as it is Home's to say: that
+/// a system is offered, and what came of it, with the key the card had. How far it is is not said here. Answers come back under "offer".
+pub fn at_the_edge(o: &Offer) -> Option<violet::top::Say> {
+    use violet::top::Say;
+    let name = &o.title;
+    let sign = if o.kind == OfferKind::Os { "system".to_string() } else { "ring".to_string() };
+    Some(match o.state {
+        // (nothing else shows that a system is offered where the edge speaks; the sheet comes next, with what it would do)
+        OfferState::Ready if o.kind == OfferKind::Os => {
+            let from = if o.mac_name.is_empty() { "From your computer".into() } else { format!("From {}", o.mac_name) };
+            Say::ask(&format!("Install {name}?"), &from, "No", "Look").sign(&sign)
+        }
+        OfferState::Restart if o.as_try => Say::ask(&format!("Try {name}?"), "Your phone restarts. The next restart goes back.", "Later", "Restart").sign(&sign),
+        OfferState::Restart => Say::ask(&format!("{name} is ready"), "Your phone restarts once.", "Later", "Restart").sign(&sign),
+        OfferState::Trying(true) => Say::note(name, "Until you restart").sign(&sign).key("Keep"),
+        OfferState::Failed => Say::note(&format!("{name} did not install"), if o.summary.is_empty() { "Nothing has changed" } else { &o.summary }).sign(&sign).key("Again"),
+        OfferState::RolledBack => Say::note(&format!("{name} did not start"), "Your phone is as it was").sign(&sign),
+        OfferState::WentBack => Say::note("Back to your system", &format!("{name} was only a try")).sign(&sign),
+        OfferState::Unreachable => Say::note("No way to your Mac", &format!("{name} cannot reach it")).sign("icon:mac").key(if violet::previous::can_back() { "Go back" } else { "Settings" }),
+        _ => return None,
+    })
+}
+/// Said when it is another thing than before, and taken back when it is over.
+pub fn tell_the_edge(was: Option<&Offer>, now: Option<&Offer>) {
+    let said = |o: Option<&Offer>| o.and_then(at_the_edge).map(|s| s.wire());
+    if said(was) != said(now) {
+        match now.and_then(at_the_edge) {
+            Some(s) => {
+                violet::top::say("offer", &s);
+            }
+            None => violet::top::hush("offer"),
+        }
+    }
 }
 
 /// What a tap on the card does.
@@ -253,13 +290,16 @@ impl Offer {
 
     /// Read the active offer from `agent.offer` + `/tmp/.agent-offer.json`.
     pub fn read() -> Option<Self> {
-        let raw = violet::sys("get agent.offer");
-        let parsed = Self::parse_setting(&raw)?;
-        if let Ok(json) = std::fs::read_to_string(OFFER_TMP_PATH) {
-            Some(parsed.merge_tmp_json(&json))
-        } else {
-            Some(parsed)
-        }
+        Self::from_setting(&violet::sys("get agent.offer"), |path| std::fs::read_to_string(path).ok())
+    }
+
+    /// The offer the setting says, with what its file (`read`) has more of it.
+    pub fn from_setting(raw: &str, read: impl FnOnce(&str) -> Option<String>) -> Option<Self> {
+        let parsed = Self::parse_setting(raw)?;
+        Some(match read(OFFER_TMP_PATH) {
+            Some(json) => parsed.merge_tmp_json(&json),
+            None => parsed,
+        })
     }
 
     pub fn eyebrow(&self) -> String {
@@ -284,7 +324,7 @@ impl Offer {
             OfferState::Restart if self.as_try => "Ready to try \u{00B7} Tap to restart".into(),
             OfferState::Restart => "Installed \u{00B7} Tap to restart".into(),
             OfferState::Trying(false) => "Making sure it runs well".into(),
-            OfferState::Trying(true) => "Trying it. Restart to go back".into(),
+            OfferState::Trying(true) => "Here until you restart".into(),
             OfferState::WentBack => "Back on the system from before".into(),
             OfferState::RolledBack if self.as_try => "It stopped early and went back".into(),
             OfferState::RolledBack => "It didn\u{2019}t start, so nothing changed".into(),
@@ -370,9 +410,10 @@ pub fn shown() -> bool {
     RESERVED.with(Cell::get) > 0.0
 }
 
+/// (No room is kept for it where the top edge speaks: `crate::the_edge_speaks`.)
 pub fn show(offer: Option<&Offer>) -> bool {
     KEEPS.with(|k| k.set(offer.is_some_and(Offer::keeps)));
-    let next = offer.map_or(0.0, Offer::height);
+    let next = offer.filter(|_| !crate::the_edge_speaks()).map_or(0.0, Offer::height);
     let prev = RESERVED.with(|r| r.replace(next));
     (prev - next).abs() > 0.5
 }
@@ -527,15 +568,15 @@ pub fn draw(
     cv.set_clip(area);
 
     // White surface + 1.5 pt dashed border (unmistakably distinct from Official grey update_card)
-    cv.round_rect(r, RADIUS * s, if pressed { FILL_PRESSED } else { FILL });
-    draw_dashed_round_rect(cv, r, RADIUS, BORDER_INK);
+    cv.round_rect(r, RADIUS * s, tones()[usize::from(pressed)]);
+    draw_dashed_round_rect(cv, r, RADIUS, tones()[2]);
 
     let x0 = r.x0 as f32 / s;
     let y0 = r.y0 as f32 / s;
     let w = (r.x1 - r.x0) as f32 / s;
 
     let icon_y = y0 + (HEIGHT - ICON_SIZE) * 0.5;
-    draw_mac_icon(cv, x0 + ICON_X, icon_y, ICON_SIZE, st::INK);
+    draw_mac_icon(cv, x0 + ICON_X, icon_y, ICON_SIZE, dress::t().ink);
 
     let text_w = words_w(r);
     let eyebrow_style = Style { size: 10.5, line: 14.0, tracking_em: 0.06, ..st::text_style() };
@@ -544,25 +585,25 @@ pub fn draw(
     let hand = crate::hand::words(crate::hand::Card::Mac).filter(|_| matches!(offer.tap(), Tap::Accept | Tap::Sheet));
     let (title, line) = hand.unwrap_or((offer.title.as_str(), line.as_str()));
 
-    parts::clip(cv, f, eyebrow_style, &offer.eyebrow(), x0 + WORDS_X, y0 + 11.0, text_w, st::SOFT);
-    parts::clip(cv, f, title_style, title, x0 + WORDS_X, y0 + 26.0, text_w, st::INK);
-    parts::clip(cv, f, sub_style(), line, x0 + WORDS_X, y0 + 46.0, text_w, st::SOFT);
+    parts::clip(cv, f, eyebrow_style, &offer.eyebrow(), x0 + WORDS_X, y0 + 11.0, text_w, dress::t().soft);
+    parts::clip(cv, f, title_style, title, x0 + WORDS_X, y0 + 26.0, text_w, dress::t().ink);
+    parts::clip(cv, f, sub_style(), line, x0 + WORDS_X, y0 + 46.0, text_w, dress::t().soft);
 
     // Right-edge 40x40 pt dismiss target, or Keep
     if offer.keeps() {
         let k = dismiss_rect(r);
-        cv.round_rect(k, 14.0 * s, if dismiss_pressed { st::KEY_PRESSED } else { st::KEY });
+        cv.round_rect(k, 14.0 * s, if dismiss_pressed { dress::t().key_pressed } else { dress::t().key });
         let x = (k.x0 + k.x1) as f32 * 0.5 / s - f.width(title_style, "Keep") * 0.5;
         let y = (k.y0 + k.y1) as f32 * 0.5 / s - title_style.line * 0.5;
-        f.label(cv, title_style, "Keep", x, y, st::ON_KEY);
+        f.label(cv, title_style, "Keep", x, y, dress::t().on_key);
     } else if offer.dismissible() {
         let dr = dismiss_rect(r);
         if dismiss_pressed {
-            cv.round_rect(dr, 12.0 * s, DISMISS_PRESSED);
+            cv.round_rect(dr, 12.0 * s, tones()[4]);
         }
         let dcx = (dr.x0 + dr.x1) as f32 * 0.5 / s;
         let dcy = (dr.y0 + dr.y1) as f32 * 0.5 / s;
-        draw_cross(cv, dcx, dcy, 5.5, st::SOFT);
+        draw_cross(cv, dcx, dcy, 5.5, dress::t().soft);
     }
 
     if let OfferState::Building(pct) | OfferState::Installing(pct) | OfferState::Verifying(pct) = offer.state {
@@ -570,10 +611,10 @@ pub fn draw(
         let bar_w = (w - 2.0 * LINE_IN).max(20.0);
         let bar_y = y0 + HEIGHT_PROGRESS - LINE_UP - LINE_H;
         let track = fp::bounds(bar_x, bar_y, bar_w, LINE_H);
-        cv.round_rect(track, (LINE_H * 0.5) * s, TRACK);
+        cv.round_rect(track, (LINE_H * 0.5) * s, tones()[3]);
         let fill_w = (bar_w * (pct as f32 / 100.0)).max(LINE_H * 2.0);
         let done = fp::bounds(bar_x, bar_y, fill_w.min(bar_w), LINE_H);
-        cv.round_rect(done, (LINE_H * 0.5) * s, st::INK);
+        cv.round_rect(done, (LINE_H * 0.5) * s, dress::t().ink);
     }
 
     cv.set_clip(clip);
@@ -667,7 +708,7 @@ impl ConfirmSheet {
                 let back = if self.can_back { "Go back to the system from before, or keep this one. Your files stay." } else { "Settings can bring back official VioletOS. Your files stay." };
                 return ("This build can\u{2019}t reach your Mac", back.into());
             }
-            OfferState::Trying(_) => return ("You are trying this system", "The next restart goes back to the one from before. Files you change stay.".into()),
+            OfferState::Trying(_) => return ("Here until you restart", "The next restart goes back to the one from before. Files you change stay.".into()),
             _ => {}
         }
         let under = if self.offer.whole && self.offer.state == OfferState::Failed && !self.offer.summary.is_empty() {
@@ -750,8 +791,8 @@ impl ConfirmSheet {
         cv.round_rect_alpha(full, 0.0, SCRIM | 0xff00_0000, (SCRIM >> 24) as f32 / 255.0);
 
         let card = self.card_rect();
-        cv.round_rect(card, 24.0 * s, FILL);
-        draw_dashed_round_rect(cv, card, 24.0, BORDER_INK);
+        cv.round_rect(card, 24.0 * s, tones()[0]);
+        draw_dashed_round_rect(cv, card, 24.0, tones()[2]);
 
         let x0 = card.x0 as f32 / s;
         let y0 = card.y0 as f32 / s;
@@ -759,54 +800,79 @@ impl ConfirmSheet {
         let pad = 20.0;
         let content_w = (w - 2.0 * pad).max(60.0);
 
-        draw_mac_icon(cv, x0 + pad, y0 + 18.0, 24.0, st::INK);
+        draw_mac_icon(cv, x0 + pad, y0 + 18.0, 24.0, dress::t().ink);
         let eyebrow_style = Style { size: 11.0, line: 16.0, tracking_em: 0.06, ..st::text_style() };
-        parts::clip(cv, f, eyebrow_style, &self.offer.eyebrow(), x0 + pad + 32.0, y0 + 22.0, content_w - 32.0, st::SOFT);
+        parts::clip(cv, f, eyebrow_style, &self.offer.eyebrow(), x0 + pad + 32.0, y0 + 22.0, content_w - 32.0, dress::t().soft);
 
         let title_style = Style { size: 17.0, line: 22.0, ..st::text_style() };
-        parts::clip(cv, f, title_style, &self.offer.title, x0 + pad, y0 + 52.0, content_w, st::INK);
+        parts::clip(cv, f, title_style, &self.offer.title, x0 + pad, y0 + 52.0, content_w, dress::t().ink);
 
         let warn_style = Style { size: 13.0, line: 18.0, ..st::text_style() };
         let warn_lines = parts::wrap(f, warn_style, self.words().0, content_w);
         for (idx, line) in warn_lines.iter().take(2).enumerate() {
-            f.label(cv, warn_style, line, x0 + pad, y0 + 80.0 + idx as f32 * warn_style.line, st::INK);
+            f.label(cv, warn_style, line, x0 + pad, y0 + 80.0 + idx as f32 * warn_style.line, dress::t().ink);
         }
 
         let sub_style = sub_style();
         let sub_y = y0 + 84.0 + (warn_lines.len().min(2) as f32) * warn_style.line + 4.0;
         for (idx, line) in self.under(f, content_w).iter().enumerate() {
-            f.label(cv, sub_style, line, x0 + pad, sub_y + idx as f32 * sub_style.line, st::SOFT);
+            f.label(cv, sub_style, line, x0 + pad, sub_y + idx as f32 * sub_style.line, dress::t().soft);
         }
 
         // Primary key
         let ir = self.install_rect();
         let install_down = self.pressed == Some(SheetHit::Primary);
-        cv.round_rect(ir, 18.0 * s, if install_down { st::KEY_PRESSED } else { st::KEY });
+        cv.round_rect(ir, 18.0 * s, if install_down { dress::t().key_pressed } else { dress::t().key });
         let label = self.primary().0;
         let btn_style = Style { size: 15.0, line: 20.0, ..st::text_style() };
         let lw = f.width(btn_style, label);
         let lx = (ir.x0 as f32 / s) + (((ir.x1 - ir.x0) as f32 / s) - lw) * 0.5;
         let ly = (ir.y0 as f32 / s) + (SHEET_KEY_H - btn_style.line) * 0.5;
-        f.label(cv, btn_style, label, lx, ly, st::ON_KEY);
+        f.label(cv, btn_style, label, lx, ly, dress::t().on_key);
 
         // Right square × dismiss key, or the other key
         let dr = self.dismiss_rect();
         let dismiss_down = matches!(self.pressed, Some(SheetHit::Dismiss | SheetHit::Second));
-        cv.round_rect(dr, 18.0 * s, if dismiss_down { st::PRESSED } else { st::TILE });
+        cv.round_rect(dr, 18.0 * s, if dismiss_down { dress::t().pressed } else { dress::t().tile });
         if let Some((word, _)) = self.second() {
             let x = (dr.x0 + dr.x1) as f32 * 0.5 / s - f.width(btn_style, word) * 0.5;
-            f.label(cv, btn_style, word, x, ly, st::INK);
+            f.label(cv, btn_style, word, x, ly, dress::t().ink);
             return;
         }
         let dcx = (dr.x0 + dr.x1) as f32 * 0.5 / s;
         let dcy = (dr.y0 + dr.y1) as f32 * 0.5 / s;
-        draw_cross(cv, dcx, dcy, 7.0, st::INK);
+        draw_cross(cv, dcx, dcy, 7.0, dress::t().ink);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (25 Dec) No white card over the tiles any more: the top edge says what came of it, and has the card's keys. What the
+    /// Agent says itself (that it is offered, how far it is) is not said twice.
+    #[test]
+    fn the_top_edge_says_what_the_card_said() {
+        use violet::top::What;
+        let offer = |setting: &str| Offer::parse_setting(setting).unwrap();
+        for quiet in ["app|building|20|Pomodoro", "app|ready|0|Pomodoro", "app|installing|20|Pomodoro", "os|approving|0|Night", "os|verifying|40|Night", "os|trying|0|Night"] {
+            assert_eq!(at_the_edge(&offer(quiet)), None, "{quiet}");
+        }
+        let said = |o: &Offer| match at_the_edge(o).unwrap().what {
+            What::Ask { title, line, yes, .. } => (title, line, yes),
+            What::Note { title, line, key, .. } => (title, line, key),
+            other => panic!("{other:?}"),
+        };
+        let words = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        assert_eq!(said(&Offer { mac_name: "Studio Mac".into(), ..offer("os|ready|0|Night") }), words("Install Night?", "From Studio Mac", "Look"));
+        assert_eq!(said(&offer("os|restart_ready|100|Night")), words("Night is ready", "Your phone restarts once.", "Restart"));
+        assert_eq!(said(&Offer { as_try: true, ..offer("os|restart_ready|100|Night") }).0, "Try Night?");
+        assert_eq!(said(&offer("os|trying|100|Night")), words("Night", "Until you restart", "Keep"));
+        assert_eq!(said(&offer("app|failed|0|Pomodoro")), words("Pomodoro did not install", "Nothing has changed", "Again"));
+        assert_eq!(said(&Offer { summary: "Your Mac is full".into(), ..offer("app|failed|0|Pomodoro") }).1, "Your Mac is full");
+        assert_eq!((said(&offer("os|rolled_back|0|Night")).2, said(&offer("os|went_back|0|Night")).0), (String::new(), "Back to your system".to_string()));
+        assert_eq!(said(&offer("os|unreachable|0|Night")).0, "No way to your Mac");
+    }
 
     #[test]
     fn parses_compact_setting_and_merges_json() {
@@ -1009,7 +1075,7 @@ mod tests {
         };
         assert_eq!(card("os|restart_ready|100|My~system"), ("Ready to try \u{00B7} Tap to restart".into(), Tap::Restart, false, false, true, DISMISS_SIZE));
         assert_eq!(card("os|trying|0|My~system"), ("Making sure it runs well".into(), Tap::Nothing, false, false, true, DISMISS_SIZE));
-        assert_eq!(card("os|trying|100|My~system"), ("Trying it. Restart to go back".into(), Tap::Sheet, false, true, true, KEEP_W));
+        assert_eq!(card("os|trying|100|My~system"), ("Here until you restart".into(), Tap::Sheet, false, true, true, KEEP_W));
         assert_eq!(card("os|went_back|0|My~system"), ("Back on the system from before".into(), Tap::Nothing, true, false, false, DISMISS_SIZE));
         assert_eq!(card("os|rolled_back|0|My~system"), ("It stopped early and went back".into(), Tap::Nothing, true, false, false, DISMISS_SIZE));
         let _ = show(None);

@@ -462,6 +462,28 @@ pub mod sealed {
         mounted().iter().any(|m| m.first == first) || gone(first)
     }
 
+    /// Private code identity for a lazy executable. Use only this file's verified
+    /// 64 KiB chunk hashes and its precise length, never bundle or path metadata.
+    /// tools/violet_symbols.py computes the same ID on the final stripped bytes.
+    pub fn program_id(first: u32, offset: u32, len: u32) -> Option<[u8; 32]> {
+        let m = mounted().iter().find(|m| m.first == first)?;
+        let size = 1u32 << CHUNK_SHIFT;
+        if len == 0 || offset % size != 0 || offset.checked_add(len)? > m.header.total_size {
+            return None;
+        }
+        let begin = super::chunk_of(&m.header, offset)?.checked_mul(32)?;
+        let end = begin.checked_add(len.div_ceil(size).checked_mul(32)?)?;
+        if end > m.header.chunk_table_len {
+            return None;
+        }
+        let at = m.header.chunk_table_offset;
+        let hashes = m.meta.get(at.checked_add(begin)? as usize..at.checked_add(end)? as usize)?;
+        let mut sha = super::Sha256::new();
+        sha.update(&len.to_le_bytes());
+        sha.update(hashes);
+        Some(sha.finish())
+    }
+
     /// Return `(metadata_len, payload_start)` for a mounted chunked bundle at `first`.
     pub fn meta_info(first: u32) -> Option<(usize, u32)> {
         let m = mounted().iter().find(|m| m.first == first)?;

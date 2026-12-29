@@ -5,6 +5,7 @@ import sys, subprocess, struct, shlex, hashlib, os, shutil
 here = Path(__file__).resolve().parent
 repo = here.parents[2]
 sys.path.insert(0, str(repo / "tools"))
+import violet_symbols as symbols
 import violet_toolchain as tc
 build = repo / "build/sel4"
 variant, stock_path = sys.argv[1:]
@@ -28,7 +29,7 @@ if not cc.is_file():
     cc = tc.find_llvm_bin("clang", repo=repo) or cc
 ld = cc.with_name("ld.lld") if cc.with_name("ld.lld").is_file() else tc.find_llvm_bin("ld.lld", repo=repo)
 objcopy = cc.with_name("llvm-objcopy") if cc.with_name("llvm-objcopy").is_file() else tc.find_llvm_bin("llvm-objcopy", repo=repo)
-common = [cc,"--target=arm-none-eabi","-mcpu=cortex-a53","-marm","-mfloat-abi=soft","-Oz","-ffreestanding","-fno-builtin","-fno-stack-protector","-fno-unwind-tables","-fno-pic","-mno-unaligned-access","-ffunction-sections","-fdata-sections"]
+common = [cc,*symbols.c_flags(),"--target=arm-none-eabi","-mcpu=cortex-a53","-marm","-mfloat-abi=soft","-Oz","-ffreestanding","-fno-builtin","-fno-stack-protector","-fno-unwind-tables","-fno-pic","-mno-unaligned-access","-ffunction-sections","-fdata-sections"]
 incs = [a for a in args if a.startswith("-I") and ("libsel4" in a or "autoconf" in a or "gen_config" in a)]
 # Cores the kernel boots (kernel/sel4/build.py); the loader starts the others.
 # The root task's window: its image (the supervisor and, on the handset, the
@@ -64,7 +65,7 @@ only=os.environ.get("VIOLET_COMPONENT_ONLY")
 selected=None if variant=="qemu" else {"launcher","runtime","touch","display","storage","power","radio","usb-diagnostics","audio","open","camera","sentinel","procmgr"}
 storage_backend=repo/"targets/moto-g-pure/emmc.rs" if variant=="moto" else None
 components(repo,out,cc,common,incs,rustc,shims,only,selected,storage_backend,variant)
-if only or (variant=="qemu" and os.environ.get("VIOLET_APP_DIR")): sys.exit(0)
+if only: sys.exit(0)
 (out/"catalog.S").write_text('.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\nbuiltin_catalog: .incbin "catalog.bin"\nbuiltin_catalog_end:\n.balign 4\n.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n' + (asset_assembly() if variant=="moto" else ""))
 run(common+["-c",out/"catalog.S","-o","catalog.o"])
 # Package signatures. The supervisor verifies every VPK2 (system/package-manager/
@@ -79,7 +80,7 @@ from build_tls import build as build_crypto
 crypto_incs = ["-I", build / "bearssl-0.6/inc", "-I", repo / "services/radio/freestanding"]
 run(common + crypto_incs + ["-c", repo/"system/package-manager/verify_crypto.c", "-o", "verify-crypto.o"])
 # An object, not a second staticlib: core comes from the root's one Rust archive.
-run([rustc, "--edition=2021", "--target=armv7a-none-eabi", "--crate-type=lib", "--emit=obj", "-Cpanic=abort",
+run([rustc,*symbols.rust_flags(), "--edition=2021", "--target=armv7a-none-eabi", "--crate-type=lib", "--emit=obj", "-Cpanic=abort",
      "-Copt-level=s", "-Ccodegen-units=1", repo/"system/package-manager/verify.rs", "-o", "package-verify.o"])
 signing_objects = ["package-verify.o", "verify-crypto.o", build_crypto(repo, out, common)[1]]
 if variant == "moto" and DEVELOPER_KEY_ID in package_signer.keys:
@@ -92,14 +93,14 @@ if variant == "moto" and DEVELOPER_KEY_ID in package_signer.keys:
 run(common+incs+defines+["-I",out,"-I",platform_include,"-std=gnu11","-c",repo/"system/supervisor/supervisor.c","-o","supervisor.o"])
 root_objects=["root.S.o","supervisor.o","strings.c.o","catalog.o"]
 if variant=="qemu":
-    run([rustc,"--edition=2021","--target=armv7a-none-eabi","--crate-type=staticlib","--cfg","package_volume","--cfg","large_catalog","-Cpanic=abort","-Copt-level=s",repo/"system/package-manager/volume.rs","-o","volume.a"])
+    run([rustc,*symbols.rust_flags(),"--edition=2021","--target=armv7a-none-eabi","--crate-type=staticlib","--cfg","package_volume","--cfg","large_catalog","-Cpanic=abort","-Copt-level=s",repo/"system/package-manager/volume.rs","-o","volume.a"])
     root_objects.insert(2,"volume.a")
     root_objects.extend(signing_objects)
 else:
     run(common+incs+defines+["-I",platform_include,"-c",board_spi,"-o","board-map.o"])
     root_objects.append("board-map.o")
     for name, flags in [("loader-history.a", ["--cfg", "loader_trace", "--cfg", "package_catalog"]), ("root-history.a", ["--cfg", "package_catalog"])]:
-        run([rustc, "--edition=2021", "--target=armv7a-none-eabi", "--crate-type=staticlib",
+        run([rustc,*symbols.rust_flags(), "--edition=2021", "--target=armv7a-none-eabi", "--crate-type=staticlib",
              "--cfg", "boot_trace", *flags, "-Cpanic=abort", "-Copt-level=s",
              repo/"targets/moto-g-pure/boot_trace.rs", "-o", name])
     root_objects.extend(["root-history.a", *signing_objects])
@@ -162,7 +163,7 @@ if variant == "qemu":
     (out/"boot-manifest.bin").write_bytes(signed_manifest)
     with (out/"payload.S").open("a") as payload:
         payload.write('.balign 4\n.global boot_manifest,boot_manifest_end\nboot_manifest: .incbin "boot-manifest.bin"\nboot_manifest_end:\n')
-    run([rustc, "--edition=2021", "--target=armv7a-none-eabi", "--crate-type=staticlib", "-Cpanic=abort",
+    run([rustc,*symbols.rust_flags(), "--edition=2021", "--target=armv7a-none-eabi", "--crate-type=staticlib", "-Cpanic=abort",
          "-Copt-level=s", "-Ccodegen-units=1", repo/"boot/loader/verified_lib.rs", "-o", "loader-verified.a"])
     defines.append("-DVIOLET_VERIFIED_BOOT")
     verified_boot = ["loader-verified.a", *signing_objects[1:]]
@@ -215,3 +216,5 @@ if variant=="moto":
     page, = struct.unpack_from("<I", stock, 36)
     assert image[page:page+len(z)]==z
     print(hashlib.sha256(image).hexdigest(),out/"boot.img")
+
+symbols.system_image(out, variant, "aarch32", abi, "boot.img" if variant == "moto" else "zImage")

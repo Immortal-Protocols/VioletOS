@@ -2,21 +2,20 @@
 //! owner-missions-board, owner-missions-built and owner-mission-page pictures): what is open to
 //! build in Violet, who has built the most, and what is built already.
 //!
-//! Every page is in Studio's one order: its name small and centred, one big thin figure and what
-//! it counts, then rows of grey tiles 4 apart (both lines in full ink, a line picture or the
-//! person's picture at the right). The three places are one grey container at the foot with a
-//! white tile inside that slides to the chosen place on a spring (a tap, or the finger carries
-//! it along). What scrolls runs on under the foot and the ground comes in over its last (fp::studio::foot_edge, head_edge). A mission's
-//! page comes from the right (the one movement, as Settings' pages) and goes back with Not now
-//! or the finger from the left edge; Build with Violet takes the mission on and hands it to
-//! the agent.
+//! Every page is made of the parts all applications have (violet::faceplate::kit): its name, one big thin figure and what
+//! it counts, then rows. The three places are one grey capsule at the foot with a white one in it
+//! that slides to the chosen place on a spring (a tap, or the finger carries
+//! it along). What scrolls goes softly out of sight at both ends. A page over the places comes from the right (the one
+//! movement, as Settings' pages) and goes back with the round key at its head or a finger from anywhere on it; Build with
+//! Violet takes the mission on and hands it to the agent. (Until 27 December each had a key with words of its own for that at
+//! its foot, "Not now", "Back to Missions": no other page of the phone goes back that way.)
 //!
 //! (9 Dec, the owner: "how it looks when you tap on a person in the leaderboard ... I want that
 //! screen we designed in the OS there"; faceplate missions.js `personPage`, owner-missions-person
 //! and owner-missions-person-you) A person on the leaderboard opens their page the same way: their
 //! picture 96 across, their name, their place, their points as the figure, and what they shipped
-//! (the leaderboard's own record of each, `made`), each a row with the black tick; Back to the
-//! leaderboard at the foot, and on your own page Change your GitHub name over it.
+//! (the leaderboard's own record of each, `made`), each a row with the black tick; on your own page
+//! Change your GitHub name at the foot (who.rs).
 //!
 //! Drawn once per change: a frame is drawn only while something moves (a scroll, the thumb, a
 //! page on its way, the agent's ring in a key, in its own box only).
@@ -33,147 +32,60 @@ use std::time::{Duration, Instant};
 use violet::{
     device::{self, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
     faceplate::{
-        self as fp,
+        self as fp, kit,
         ring::{self, Mode},
         scroll::{self, Scroller},
-        spring::{rubberband, Glide, Motion, Tracker},
-        studio::{self, GROUND, INK, PRESSED, TILE},
+        spring::Motion,
+        studio::{self, INK, PRESSED, TILE},
         tokens::{gesture, spring},
+        touch::Pressed,
         Style, Typography, SCALE,
+    },
+    shop::{
+        pages::{Pages, Swipe},
+        parts::{self as p, body, Look, Says, SOFT_TILE},
     },
     Canvas, Color, Rect, Screen,
 };
 
 const NAMES: [&str; 3] = ["Missions", "Leaderboard", "Built"];
-/// (9 Dec, the owner: "the bottom padding from buttons is not the same as the left and right";
-/// faceplate aa0385b, one rule for every foot in Studio) the places and the keys at the foot stand
-/// 12 from the screen's sides and 12 from its bottom; keys one over the other 4 apart.
+/// What stands at the foot, 12 from the glass on every side: the places (56 high), or a page's one key (63).
 const SIDE: f32 = studio::FOOT_SIDE;
-const KEYS_GAP: f32 = 4.0;
-/// The places' container: 56 high, 12 over the bottom edge; what scrolls stands above it.
 const FOOT: f32 = 800.0 - studio::FOOT_BOTTOM - studio::PLACES_H;
-/// A page with keys at its foot: two keys 63 high, 4 apart, 12 over the bottom edge.
-const KEYS_TOP: f32 = 800.0 - studio::FOOT_BOTTOM - 63.0 - KEYS_GAP - 63.0;
-const KEY_H: f32 = 63.0;
+const KEY_H: f32 = studio::KEY_H;
+const KEY_TOP: f32 = 800.0 - studio::FOOT_BOTTOM - KEY_H;
 /// How far over its foot what scrolls fades (`--studio-foot-mask`, faceplate e5e53c9).
 const FADE: f32 = fp::studio::FOOT_EDGE;
-// Studio's translucent inks (black at 56 % and 44 %, the join row's dash at 32 %) as they stand
-// on the white and on a tile: the canvas prints text in an opaque colour (its alpha is not
-// read), so the shared studio::SOFT and FAINT would print black.
-const SOFT_ON_WHITE: Color = 0xFF707070;
-const SOFT_ON_TILE: Color = 0xFF6A6A6A;
-const FAINT_ON_WHITE: Color = 0xFF8F8F8F;
-const FAINTER: Color = 0xFFA3A3A3;
-/// The page's header: its name, the figure, what the figure counts; rows begin at 284.
-/// (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate
-/// c77c259 interactions.studioTitle) the name 12 lower, and all under it with it (owner-missions,
-/// owner-mission-page, owner-missions-board and -built at aa0385b: the figure 132, its line 209,
-/// the first row 284)
-const NAME_TOP: f32 = 60.0;
-const FIGURE_TOP: f32 = 138.0;
-const SAY_TOP: f32 = 208.0;
-const ROWS_TOP: f32 = 284.0;
+/// The name, the figure and what it counts, then the rows: as on every page with a figure (kit.rs).
+const ROWS_TOP: f32 = studio::FIGURE_END;
 /// The scroll's padding at its foot.
-const PAD_FOOT: f32 = 56.0;
-/// The right of a row: its picture 30 in from the row's edge.
-const PIC_X: f32 = 360.0 - studio::EDGE - 30.0;
-/// (9 Dec) A person's page (owner-missions-person): their picture 96 across at the top, 60 down
-/// (the page's name's own place); their name 10 + 6 under it (`.ms-who-top`: the picture's 10
-/// below it, the grid's gap of 6), their place 6 under that; the figure 40 under the place
-/// (`margin-top: 40px`). All under the name stands this much lower than on a first page.
+const PAD_FOOT: f32 = 40.0;
+/// What ends a row: a picture of 34, whose lines end where words end (its field has 5 round them), and a round one of 44.
+const PIC: f32 = 34.0;
+const PIC_X: f32 = kit::LINE_END + 5.0 - PIC;
+const ROUND: f32 = 44.0;
+const ROUND_X: f32 = kit::RIGHT - studio::END - ROUND;
+/// A person's page: their picture as high as the head begins, their name 12 under it, their place on the board right under that; the figure `APART` further.
 const PERSON_PIC: f32 = 96.0;
-const PERSON_PIC_TOP: f32 = 60.0;
-const PERSON_NAME_TOP: f32 = PERSON_PIC_TOP + PERSON_PIC + 10.0 + 6.0;
-const PERSON_LINE_TOP: f32 = PERSON_NAME_TOP + 22.0 + 6.0;
-const PERSON_DROP: f32 = PERSON_LINE_TOP + 20.0 + 40.0 - FIGURE_TOP;
-/// The one key at the foot of a page that has one (Back to the leaderboard, Back to Missions).
-const KEY_TOP: f32 = 800.0 - studio::FOOT_BOTTOM - KEY_H;
-/// (9 Dec) The leaderboard's Retry: under its words (the figure's place and the line under it).
-const RETRY_TOP: f32 = 262.0;
+const PERSON_PIC_TOP: f32 = studio::HEAD_TOP;
+const PERSON_NAME_TOP: f32 = PERSON_PIC_TOP + PERSON_PIC + 12.0;
+const PERSON_LINE_TOP: f32 = PERSON_NAME_TOP + 22.0;
+const PERSON_DROP: f32 = PERSON_LINE_TOP + 20.0 + studio::APART - studio::BELOW;
+/// Where a place on the board has its name: beside the figure of the place, which may have two digits.
+const NAMES_AT: f32 = studio::COLUMN + 60.0;
 
-/// The one plain size, 14/20. The reference sets it at -0.008 em in Inter Variable (whose
-/// text cut is a little narrower than the static Inter here); -0.0095 lands its lines' ends
-/// where the reference's are (studio::text_style carries the Faceplate body's -0.011).
-fn body() -> Style {
-    Style { tracking_em: -0.0095, ..studio::text_style() }
-}
-
-/// A page's name, 17/22 (-0.005 em).
-fn title() -> Style {
-    fp::t().title
-}
-
-/// The thin figures: the page's big one (64, -0.01 em), a place (34) and points (24) at the
-/// row's tracking (-0.112 px, inherited from the 14 of the page).
+/// The thin figures of a row: a place (34) and points (24), at the row's tracking.
 fn thin(size: f32, line: f32) -> Style {
-    let tracking = if size >= 64.0 { -0.01 } else { -0.112 / size };
-    Style { size, line, weight: 300, tracking_em: tracking, ..body() }
+    Style { size, line, weight: 300, tracking_em: -0.112 / size, ..body() }
 }
 
-/// The figures are tabular (`font-variant-numeric: tabular-nums`): every digit, and the plus,
-/// stands in a cell of Inter's tabular width (0.5948 em, measured on the reference: 38.07 at
-/// 64), its glyph in the middle. Other characters keep their own advance.
-fn tabular(ch: char) -> bool {
-    ch.is_ascii_digit() || ch == '+'
+/// The room of a row's words that begin at `left`, before a picture whose left is at `right`.
+fn room(left: f32, right: f32) -> f32 {
+    right - studio::BESIDE - left
 }
-
-fn tab_width(f: &Typography, style: Style, text: &str) -> f32 {
-    let track = style.tracking_em * style.size;
-    let mut w = 0.0;
-    for ch in text.chars() {
-        w += if tabular(ch) { 0.5948 * style.size + track } else { f.width(style, ch.encode_utf8(&mut [0; 4])) };
-    }
-    w
-}
-
-fn tab_label(cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, top: f32, ink: Color) -> f32 {
-    let track = style.tracking_em * style.size;
-    let cell = 0.5948 * style.size;
-    let mut at = x;
-    for ch in text.chars() {
-        let s = ch.encode_utf8(&mut [0; 4]).to_string();
-        let w = f.width(style, &s);
-        if tabular(ch) {
-            f.label(cv, style, &s, at + (cell + track - w) / 2.0, top, ink);
-            at += cell + track;
-        } else {
-            f.label(cv, style, &s, at, top, ink);
-            at += w;
-        }
-    }
-    at - x
-}
-
-/// Words in the plain size at (x, top): one line, cut with … to `w` (9 Dec, the owner: "long
-/// names: instead of wrapping and the pill getting larger, add … at the end").
-fn words(cv: &mut Canvas, f: &Typography, text: &str, x: f32, top: f32, w: f32, ink: Color) {
-    fp::parts::one_line(cv, f, body(), text, x, top, w, ink);
-}
-
-/// The room of a row's words beside its picture (`.ms-row`: 32 in, 30 from its end, 16 to the
-/// picture): 344 less those and the picture's width.
-fn room(picture: f32) -> f32 {
-    360.0 - 2.0 * studio::EDGE - studio::IN - 30.0 - 16.0 - picture
-}
-
-/// Words broken into lines no wider than `w` (the browser's greedy break at spaces; two points
-/// of room, as the static Inter here sets a line a point or two wider than the reference's).
-fn wrap(f: &Typography, style: Style, text: &str, w: f32) -> Vec<String> {
-    let w = w + 2.0;
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        let trial = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-        if !line.is_empty() && f.width(style, &trial) > w {
-            lines.push(std::mem::replace(&mut line, word.to_string()));
-        } else {
-            line = trial;
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
+/// The lines of a paragraph in a box, 24 in at both sides.
+fn told(f: &Typography, text: &str) -> Vec<String> {
+    p::pretty(f, text, kit::LINE_END - studio::COLUMN)
 }
 
 /// What a touch can press (a mission by its issue's number).
@@ -183,16 +95,18 @@ enum Hit {
     SeeAll(usize),
     Join,
     Take(u64),
-    NotNow,
+    Back,
     /// (9 Dec) A person on the leaderboard (their place in it): their page.
     Person(usize),
     /// On your own page: Change your GitHub name.
     ChangeName,
     /// (9 Dec) The leaderboard could not be fetched: fetch it again.
-    Retry,
+    RefreshBoard,
+    RefreshMissions,
 }
 
 enum Body {
+    Refresh,
     /// A mission: its name, its points and size, its picture.
     Mission(u64),
     /// A person on the board (their place in the leaderboard), you or not.
@@ -220,7 +134,7 @@ struct Row {
 }
 
 struct Group {
-    /// The group's box (36 high with See all, else 20); its words stand 8 down in the first.
+    /// The line its name stands in.
     top: f32,
     text: &'static str,
     see_all: Option<usize>,
@@ -228,9 +142,8 @@ struct Group {
 
 struct Key {
     y: f32,
-    word: &'static str,
-    dark: bool,
-    ring: bool,
+    says: Says,
+    look: Look,
     hit: Hit,
 }
 
@@ -250,13 +163,17 @@ struct Page {
     keys: Vec<Key>,
     /// A group's name was the last thing laid out: the next row begins right under it.
     fresh: bool,
+    /// It lies over the places: a round key at its head leads back to them.
+    back: bool,
+    /// There is nothing on it yet: that, in one line.
+    none: Option<String>,
 }
 
 impl Page {
     fn new(f: &Typography, name: String, figure: (String, &'static str), say: String, view: f32) -> Self {
-        let say = wrap(f, body(), &say, 360.0 - 2.0 * studio::EDGE);
+        let say = p::balanced(f, &say, kit::LINE_END - studio::COLUMN);
         let height = ROWS_TOP + 20.0 * (say.len().max(1) - 1) as f32;
-        Page { person: None, name, figure, say, groups: Vec::new(), rows: Vec::new(), height, view, keys: Vec::new(), fresh: true }
+        Page { person: None, name, figure, say, groups: Vec::new(), rows: Vec::new(), height, view, keys: Vec::new(), fresh: true, back: view != FOOT, none: None }
     }
     /// A person's page: `who`'s picture over the name and `place` under it, and all else lower.
     fn of_person(f: &Typography, who: &str, place: String, name: String, figure: (String, &'static str), say: String, view: f32) -> Self {
@@ -271,10 +188,9 @@ impl Page {
     }
     /// A group's name (and See all) after the last row; the rows that follow begin under it.
     fn group(&mut self, text: &'static str, see_all: Option<usize>) -> f32 {
-        let top = if self.rows.is_empty() && self.groups.is_empty() { self.height } else { self.height + 32.0 };
+        let top = if self.rows.is_empty() && self.groups.is_empty() { self.height } else { self.height + studio::APART };
         self.groups.push(Group { top, text, see_all });
-        let h = if see_all.is_some() { 36.0 } else { 20.0 };
-        self.height = top + h + 10.0;
+        self.height = top + kit::UNDER_NAME;
         self.fresh = true;
         self.height
     }
@@ -291,6 +207,11 @@ impl Page {
     fn max(&self) -> f32 {
         (self.height - self.view).max(0.0)
     }
+    /// Where what scrolls goes softly out of sight: under the time, or under the round key that leads back; and over what stands at the foot.
+    fn edges(&self, off: f32) -> fp::edges::Page {
+        let page = fp::edges::Page::new().head(if self.back { studio::HEAD_END } else { fp::edges::TIME }, off);
+        if self.view < 800.0 { page.foot(self.view, self.max() - off) } else { page }
+    }
 }
 
 /// What is in front: the places, or a page over them.
@@ -301,6 +222,8 @@ enum Scr {
     Kind(usize),
     /// (9 Dec) A person's page (their place on the leaderboard).
     Person(usize),
+    /// Your GitHub name, to be typed.
+    Name,
 }
 
 struct Over {
@@ -312,8 +235,9 @@ struct Over {
 #[derive(Default)]
 struct Down {
     at: (f32, f32),
-    /// It came down in what scrolls (else on a key, or the places).
+    /// It came down in what scrolls (else on a key, or the places), and what of it that pressed.
     in_list: bool,
+    key: Option<Hit>,
     /// It carries the places' white tile.
     on_places: bool,
     moved: bool,
@@ -338,9 +262,12 @@ pub struct App {
     made: Vec<Vec<String>>,
     started: BTreeSet<u64>,
     loading: bool,
+    refresh_label: &'static str,
+    refresh_failed: bool,
     board_loading: bool,
     board_error: Option<String>,
     faces: pic::Faces,
+    who: crate::who::Who,
     began: Instant,
 }
 
@@ -371,9 +298,12 @@ impl App {
             made: Vec::new(),
             started: BTreeSet::new(),
             loading: false,
+            refresh_label: state.refresh_label(),
+            refresh_failed: false,
             board_loading: false,
             board_error: None,
             faces: pic::Faces::new(std::iter::empty::<&str>()),
+            who: crate::who::Who::new(),
             began: Instant::now(),
         };
         app.read();
@@ -415,11 +345,17 @@ impl App {
         self.made = self.people.iter().map(|(n, _)| state.contributors.iter().find(|c| &c.handle == n).map(|c| c.made.clone()).unwrap_or_default()).collect();
         self.started = state.started.clone();
         self.loading = state.loading;
+        self.refresh_label = state.refresh_label();
+        self.refresh_failed = state.error.is_some();
         self.board_loading = state.board_loading;
         self.board_error = state.board_error.clone();
-        let missions = &self.missions;
+        if matches!(self.scr(), Scr::Mission(n) if state.open_mission(n).is_none())
+            || matches!(self.pressed, Some(Hit::Mission(n) | Hit::Take(n)) if state.open_mission(n).is_none())
+        {
+            self.cancel_touch();
+        }
         self.stack.retain(|o| match o.scr {
-            Scr::Mission(n) => missions.iter().any(|m| m.number == n),
+            Scr::Mission(n) => state.open_mission(n).is_some(),
             _ => true,
         });
     }
@@ -467,6 +403,7 @@ impl App {
             Scr::Mission(i) => self.mission(f, i),
             Scr::Kind(k) => self.kind(f, k),
             Scr::Person(i) => self.person(f, i),
+            Scr::Name => Page { back: true, ..Page::new(f, "Your GitHub name".into(), (String::new(), ""), String::new(), 800.0) },
         }
     }
 
@@ -484,6 +421,10 @@ impl App {
             "your points: you lead".to_string()
         };
         let mut p = Page::new(f, "Missions".into(), (data::pts(st.mine), "pt"), say, FOOT);
+        let refresh = (!self.loading).then_some(Hit::RefreshMissions);
+        if self.refresh_failed {
+            p.row(KEY_H, Body::Refresh, refresh, TILE);
+        }
         for (k, kind) in KINDS.iter().enumerate() {
             let list: Vec<u64> = self.open_of(kind).take(FIRST).map(|m| m.number).collect();
             if list.is_empty() {
@@ -493,6 +434,9 @@ impl App {
             for n in list {
                 p.row(studio::ROW_H, Body::Mission(n), Some(Hit::Mission(n)), TILE);
             }
+        }
+        if !self.refresh_failed {
+            p.row(KEY_H, Body::Refresh, refresh, TILE);
         }
         p.end()
     }
@@ -514,7 +458,7 @@ impl App {
             if failed {
                 // (9 Dec, the owner's phone: the words said "tap Retry" and there was nothing to
                 // tap) the key the words ask for, under them, a white one as Not now
-                p.keys.push(Key { y: RETRY_TOP, word: "Retry", dark: false, ring: false, hit: Hit::Retry });
+                p.keys.push(Key { y: p.height, says: Says::word("Try again"), look: Look::LIGHT, hit: Hit::RefreshBoard });
             }
             return p.end();
         }
@@ -525,11 +469,8 @@ impl App {
             for i in 0..people.len().min(3) {
                 p.row(h, Body::Person(i, false), Some(Hit::Person(i)), TILE);
             }
-            // the words beside the field: 282 in the row, less the place (46), the picture (34: the
-            // row's own size for a picture wins over the field's 44) and two gaps
-            let lines = wrap(f, body(), "To see your place. It stays on this phone.", 282.0 - 46.0 - 34.0 - 32.0);
-            let jh = h.max(20.0 * (lines.len() + 1) as f32);
-            p.row(jh, Body::Join(lines), Some(Hit::Join), TILE);
+            let lines = p::pretty(f, "To see your place. It stays on this phone.", room(NAMES_AT, PIC_X));
+            p.row(40.0 + 20.0 * (lines.len() + 1) as f32, Body::Join(lines), Some(Hit::Join), TILE);
             for i in 3..people.len() {
                 p.row(h, Body::Person(i, false), Some(Hit::Person(i)), TILE);
             }
@@ -591,7 +532,7 @@ impl App {
     /// A mission's page: what it is worth, the problem and the goal, and the two keys.
     fn mission(&self, f: &Typography, number: u64) -> Page {
         let Some(m) = self.get(number) else {
-            return Page::new(f, String::new(), (String::new(), ""), String::new(), KEYS_TOP).end();
+            return Page::new(f, String::new(), (String::new(), ""), String::new(), KEY_TOP).end();
         };
         let worth = m.points.map_or("\u{2013}".to_string(), |p| format!("+{}", data::pts(p)));
         // (9 Dec, faceplate e5e53c9, the owner: "on Built, when you click Build with Violet it
@@ -599,23 +540,19 @@ impl App {
         // already taken on opens the agent. Missions knows only that it was taken on: whether it
         // is being built, failed or never reached the Mac is the agent's to say, so no "Building"
         let going = self.is_taken(m);
-        let title = if going { format!("{}.", m.name) } else { format!("Take on {}.", m.name) };
-        let about = format!("{} · {}{}", m.kind, m.size, if going { " · taken on" } else { "" });
-        // (9 Dec, the owner: "Missions: remove the share key"; faceplate aa0385b) nothing at the top right
-        let mut p = Page::new(f, title, (worth, "pt"), about, KEYS_TOP);
+        let about = format!("{}, {}{}", m.kind, m.size.to_lowercase(), if going { ", taken on" } else { "" });
+        let mut page = Page::new(f, m.name.clone(), (worth, "pt"), about, KEY_TOP);
         let boxed = |label, ink, text: &str, icon: Option<&'static str>| {
-            let w = 282.0 - if icon.is_some() { 34.0 + 16.0 } else { 0.0 };
-            let lines = wrap(f, body(), text, w);
-            let h = (24.0 + 20.0 + 8.0 + 20.0 * lines.len() as f32 + 24.0).max(studio::ROW_H);
-            (h, Body::Text(label, ink, lines, icon))
+            let lines = told(f, text);
+            // (20 over its name and under its last line, 8 between the two)
+            (20.0 + 20.0 + 8.0 + 20.0 * lines.len() as f32 + 20.0, Body::Text(label, ink, lines, icon))
         };
         let (h, b) = boxed("The problem", studio::PROBLEM, &m.today, Some(m.icon));
-        p.row(h, b, None, TILE);
+        page.row(h, b, None, TILE);
         let (h, b) = boxed("Goal", studio::GOAL, &m.builds, None);
-        p.row(h, b, None, TILE);
-        p.keys.push(Key { y: KEYS_TOP, word: if going { "Open Violet" } else { "Build with Violet" }, dark: true, ring: true, hit: Hit::Take(number) });
-        p.keys.push(Key { y: KEYS_TOP + KEY_H + KEYS_GAP, word: "Not now", dark: false, ring: false, hit: Hit::NotNow });
-        p.end()
+        page.row(h, b, None, TILE);
+        page.keys.push(Key { y: KEY_TOP, says: Says::violet(if going { "Open Violet" } else { "Build with Violet" }), look: Look::DARK, hit: Hit::Take(number) });
+        page.end()
     }
 
     /// See all: every open mission of a kind, most points first.
@@ -623,36 +560,33 @@ impl App {
         let mut list: Vec<&Mission> = self.open_of(KINDS[k]).collect();
         list.sort_by_key(|m| std::cmp::Reverse(m.points.unwrap_or(0)));
         let total: u32 = list.iter().filter_map(|m| m.points).sum();
-        let top = KEY_TOP;
-        let mut p = Page::new(f, KINDS[k].into(), (data::pts(total), "pt"), format!("points open in {} missions", list.len()), top);
+        let many = if list.len() == 1 { "1 mission".to_string() } else { format!("{} missions", list.len()) };
+        let mut p = Page::new(f, KINDS[k].into(), (data::pts(total), "pt"), format!("open in {many}"), 800.0);
         for m in list {
             p.row(studio::ROW_H, Body::Mission(m.number), Some(Hit::Mission(m.number)), TILE);
         }
-        p.keys.push(Key { y: top, word: "Back to Missions", dark: true, ring: false, hit: Hit::NotNow });
         p.end()
     }
 
     /// (9 Dec, missions.js `personPage`) A person's page: their picture, their name (and "· you"
     /// on yours), their place on the board; their points as the figure and how many missions they
-    /// completed; then what they shipped, each a row with the black tick. Back to the leaderboard
-    /// is the dark key at the foot; on your own page Change your GitHub name stands over it.
+    /// completed; then what they shipped, each a row with the black tick. On your own page Change your GitHub name stands at the foot.
     fn person(&self, f: &Typography, i: usize) -> Page {
         let Some((name, points)) = self.people.get(i) else {
             return Page::new(f, String::new(), (String::new(), ""), String::new(), KEY_TOP).end();
         };
         let me = data::standing(&self.people, &self.github).at == Some(i);
         let done = self.made.get(i).map_or(&[][..], |m| &m[..]);
-        let view = if me { KEYS_TOP } else { KEY_TOP };
-        let title = if me { format!("@{name} · you") } else { format!("@{name}") };
+        let view = if me { KEY_TOP } else { 800.0 };
+        let title = if me { format!("@{name}, you") } else { format!("@{name}") };
         let say = format!("{} {} completed", done.len(), if done.len() == 1 { "mission" } else { "missions" });
         let mut p = Page::of_person(f, name, format!("{} on the leaderboard", place(i)), title, (data::pts(*points), "pt"), say, view);
         for what in done {
             p.row(studio::ROW_H, Body::Made(what.clone()), None, TILE);
         }
         if me {
-            p.keys.push(Key { y: KEYS_TOP, word: "Change your GitHub name", dark: false, ring: false, hit: Hit::ChangeName });
+            p.keys.push(Key { y: KEY_TOP, says: Says::word("Change your GitHub name"), look: Look::LIGHT, hit: Hit::ChangeName });
         }
-        p.keys.push(Key { y: KEY_TOP, word: "Back to the leaderboard", dark: true, ring: false, hit: Hit::NotNow });
         p.end()
     }
 
@@ -681,164 +615,134 @@ impl App {
     }
 
     fn draw_scr(&self, cv: &mut Canvas, f: &Typography, scr: Scr, off: f32, pressed: Option<&fp::parts::Fading<Hit>>) {
-        // how much of its press key `h` shows (the page under the one in front shows none)
-        let tone = |h: Hit| pressed.map_or(0.0, |p| p.tone(h));
-        let p = self.page(f, scr);
+        // how key `h` stands under the finger (the page under the one in front has none on it)
+        let stands = |h: Hit| pressed.map_or(Pressed::default(), |p| p.of(h));
+        let page = self.page(f, scr);
+        cv.in_the_dark(fp::look::exchanged());
+        let soft = page.edges(off).under(cv);
         studio::page(cv);
-        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what scrolls runs on under the foot to
-        // the screen's bottom edge, the places and the keys float over it; the ground comes in over
-        // the last of it, and under the status band once the page is scrolled
+        // what scrolls runs on under the foot to the glass; the places and the keys float over it
         let dy = -fp::px(off);
-        let o = dy as f32 / SCALE;
-        cv.shifted(dy, |cv| self.content(cv, f, &p, o, &tone));
-        let (head, foot) = studio::edges(off, p.max());
-        studio::head_edge(cv, 0.0, studio::HEAD_EDGE, head);
-        studio::foot_edge(cv, p.view, foot);
-        for k in &p.keys {
-            self.key(cv, f, k, tone(k.hit));
+        cv.shifted(dy, |cv| self.content(cv, f, &page, dy as f32 / SCALE, &|h| stands(h).tone));
+        if scr == Scr::Name {
+            self.who.draw(cv, f);
         }
-        if scr == Scr::Main {
-            places(cv, f, FOOT, &NAMES, self.thumb.value, self.place);
+        soft.lay(cv);
+        for k in &page.keys {
+            p::key(cv, f, [SIDE, k.y, 360.0 - 2.0 * SIDE], studio::FOOT_CORNER, &k.says, k.look, stands(k.hit), self.ring_t());
         }
-        fp::home_indicator(cv);
+        if page.back {
+            kit::head_key(cv, kit::KEY_LEFT, "left", stands(Hit::Back));
+        } else {
+            p::places(cv, f, FOOT, &NAMES, studio::at(self.thumb.value * 360.0) / 360.0);
+        }
     }
 
-    /// What scrolls, moved by `o` (whole device pixels, in points), down to the screen's bottom
-    /// edge (under the foot).
+    /// What scrolls, moved by `o` (whole device pixels, in points), down to the glass (under the foot).
     fn content(&self, cv: &mut Canvas, f: &Typography, p: &Page, o: f32, tone: &dyn Fn(Hit) -> f32) {
-        let view = 800.0;
-        let (name_top, drop) = (if p.person.is_some() { PERSON_NAME_TOP } else { NAME_TOP }, p.drop());
+        let (name_top, drop) = (if p.person.is_some() { PERSON_NAME_TOP } else { studio::NAME_TOP }, p.drop());
         if let Some((who, place)) = &p.person {
             // (a person's page) their picture, and their place under their name
             self.faces.draw_big(cv, who, (360.0 - PERSON_PIC) / 2.0, PERSON_PIC_TOP + o);
-            let w = f.width(body(), place);
-            f.label(cv, body(), place, (180.0 - w / 2.0).round(), PERSON_LINE_TOP + o, SOFT_ON_WHITE);
+            p::mid(cv, f, body(), place, 180.0, PERSON_LINE_TOP + o, p::SOFT);
         }
-        let w = f.width(title(), &p.name);
-        f.label(cv, title(), &p.name, ((360.0 - w) / 2.0).round(), name_top + o, INK);
-        figure(cv, f, &p.figure.0, p.figure.1, FIGURE_TOP + drop + o);
-        for (n, line) in p.say.iter().enumerate() {
-            let w = f.width(body(), line);
-            f.label(cv, body(), line, (180.0 - w / 2.0).round(), SAY_TOP + drop + 20.0 * n as f32 + o, SOFT_ON_WHITE);
+        kit::name(cv, f, &p.name, 0.0, name_top + o);
+        kit::figure(cv, f, [&p.figure.0, p.figure.1], p.say.first().map_or("", String::as_str), 0.0, studio::BELOW + drop + o);
+        for (n, line) in p.say.iter().enumerate().skip(1) {
+            p::mid(cv, f, body(), line, 180.0, studio::BELOW + drop + 68.0 + 20.0 * n as f32 + o, p::SOFT);
         }
         for g in &p.groups {
             let y = g.top + o;
-            if y > view || y + 36.0 < 0.0 {
+            if y > 800.0 || y + kit::UNDER_NAME < 0.0 {
                 continue;
             }
-            match g.see_all {
-                Some(k) => {
-                    let t = tone(Hit::SeeAll(k));
-                    if t > 0.0 {
-                        let w = f.width(body(), "See all") + 24.0;
-                        cv.round_rect(studio::rect(360.0 - studio::EDGE - 20.0 - w, y, w, 36.0), studio::KEY_RADIUS * SCALE, studio::pressed_fill(GROUND, TILE, t));
-                    }
-                    group(cv, f, g.text, true, y + 8.0);
+            kit::group(cv, f, g.text, 0.0, y);
+            if let Some(k) = g.see_all {
+                // (under the finger a capsule comes up behind the words, as far beside them as it is high)
+                let (t, w) = (tone(Hit::SeeAll(k)), f.width(body(), ALL));
+                if t > 0.0 {
+                    p::capsule_between(cv, kit::LINE_END - w - 18.0, kit::LINE_END + 18.0, y - 8.0, 36.0, TILE, t);
                 }
-                None => group(cv, f, g.text, false, y),
+                kit::ends(cv, f, ALL, 0.0, y, INK);
             }
         }
         for r in &p.rows {
             let y = r.top + o;
-            if y > view || y + r.h < 0.0 {
-                continue;
+            if y <= 800.0 && y + r.h >= 0.0 {
+                self.row(cv, f, r, y, r.hit.map_or(0.0, tone));
             }
-            self.row(cv, f, r, y, r.hit.map_or(0.0, tone));
+        }
+        if let Some(none) = &p.none {
+            kit::empty(cv, f, none, 0.0, ROWS_TOP + drop + o);
         }
     }
 
     fn row(&self, cv: &mut Canvas, f: &Typography, r: &Row, y: f32, pressed: f32) {
-        let (x, w, h) = (studio::EDGE, 360.0 - 2.0 * studio::EDGE, r.h);
-        studio::tile(cv, x, y, w, h, studio::pressed_fill(r.fill, PRESSED, pressed));
-        let left = x + studio::IN;
-        let lines = |cv: &mut Canvas, list: &[(&str, Color)], at: f32, w: f32| {
-            let top = y + ((h - 20.0 * list.len() as f32) / 2.0).round();
-            for (n, (text, ink)) in list.iter().enumerate() {
-                words(cv, f, text, at, top + 20.0 * n as f32, w, *ink);
-            }
-        };
+        let h = r.h;
+        kit::tile(cv, [studio::EDGE, y, kit::W, h], studio::pressed_fill(r.fill, PRESSED, pressed));
+        let left = studio::COLUMN;
+        let says = |cv: &mut Canvas, list: &[(&str, Color)], left: f32, right: f32| kit::lines(cv, f, [y, h], left, room(left, right), list);
         let mid = |side: f32| y + ((h - side) / 2.0).round();
         match &r.body {
+            Body::Refresh => p::mid(cv, f, body(), self.refresh_label, 180.0, mid(20.0), INK),
             Body::Mission(n) => {
                 let Some(m) = self.get(*n) else { return };
-                let worth = m.points.map_or(String::new(), |p| format!("+{} pt · ", data::pts(p)));
-                let second = format!("{worth}{}{}", m.size, if self.is_taken(m) { " · taken on" } else { "" });
-                lines(cv, &[(&m.name, INK), (&second, INK)], left, room(34.0));
-                pic::icon(cv, m.icon, PIC_X - 34.0, mid(34.0), 34.0, INK);
+                let worth = m.points.map_or(String::new(), |p| format!("+{} pt, ", data::pts(p)));
+                let second = format!("{worth}{}{}", if worth.is_empty() { m.size.to_string() } else { m.size.to_lowercase() }, if self.is_taken(m) { ", taken on" } else { "" });
+                says(cv, &[(&m.name, INK), (&second, SOFT_TILE)], left, PIC_X);
+                pic::icon(cv, m.icon, PIC_X, mid(PIC), PIC, INK);
             }
             Body::Person(i, you) => {
                 let (name, points) = &self.people[*i];
-                let (name, points) = (name.as_str(), *points);
-                self.place_figure(cv, f, &(i + 1).to_string(), y, INK);
-                let who = if *you { format!("@{name} · you") } else { format!("@{name}") };
-                words(cv, f, &who, left + 62.0, y + 18.0, 170.0, INK);
-                tab_label(cv, f, thin(24.0, 30.0), &format!("{} pt", data::pts(points)), left + 62.0, y + 38.0, INK);
-                self.faces.draw(cv, name, PIC_X - 44.0, mid(44.0));
+                self.place_figure(cv, f, &(i + 1).to_string(), [y, h], INK);
+                let who = if *you { format!("@{name}, you") } else { format!("@{name}") };
+                let top = y + ((h - 48.0) / 2.0).round();
+                fp::parts::one_line(cv, f, body(), &who, NAMES_AT, top, room(NAMES_AT, ROUND_X), INK);
+                f.label(cv, thin(24.0, 28.0), &format!("{} pt", data::pts(*points)), NAMES_AT, top + 20.0, INK);
+                self.faces.draw(cv, name, ROUND_X, mid(ROUND));
             }
             Body::Off(name) => {
-                self.place_figure(cv, f, "\u{2013}", y, INK);
-                lines(cv, &[(&format!("@{name}"), INK), ("Your first merge puts you here", INK)], left + 62.0, room(34.0) - 62.0);
-                pic::icon(cv, "user", PIC_X - 34.0, mid(34.0), 34.0, INK);
+                self.place_figure(cv, f, "\u{2013}", [y, h], INK);
+                says(cv, &[(&format!("@{name}"), INK), ("Your first merge puts you here", SOFT_TILE)], NAMES_AT, PIC_X);
+                pic::icon(cv, "user", PIC_X, mid(PIC), PIC, INK);
             }
             Body::Join(words) => {
-                self.place_figure(cv, f, "\u{2013}", y, FAINTER);
+                self.place_figure(cv, f, "\u{2013}", [y, h], p::FAINT);
                 let mut list = vec![("Your GitHub name", INK)];
-                list.extend(words.iter().map(|w| (w.as_str(), SOFT_ON_TILE)));
-                lines(cv, &list, left + 62.0, room(34.0) - 62.0);
-                pic::icon(cv, "user", PIC_X - 34.0, mid(34.0), 34.0, INK);
+                list.extend(words.iter().map(|w| (w.as_str(), SOFT_TILE)));
+                says(cv, &list, NAMES_AT, PIC_X);
+                pic::icon(cv, "user", PIC_X, mid(PIC), PIC, INK);
             }
             Body::Made(name) => {
-                // (a person's page: both lines in ink, `.ms-row` without `.ms-soft`)
-                lines(cv, &[(name.as_str(), INK), ("Completed", INK)], left, room(44.0));
-                pic::done(cv, PIC_X - 44.0, mid(44.0));
+                says(cv, &[(name.as_str(), INK), ("Completed", SOFT_TILE)], left, ROUND_X);
+                pic::done(cv, ROUND_X, mid(ROUND));
             }
             Body::Done(name, kind) => {
-                let second = format!("Completed · {kind}");
-                lines(cv, &[(name.as_str(), INK), (&second, SOFT_ON_TILE)], left, room(44.0));
-                pic::done(cv, PIC_X - 44.0, mid(44.0));
+                says(cv, &[(name.as_str(), INK), (kind, SOFT_TILE)], left, ROUND_X);
+                pic::done(cv, ROUND_X, mid(ROUND));
             }
             Body::Going(n) => {
                 let Some(m) = self.get(*n) else { return };
-                let second = match m.points {
-                    Some(p) => format!("Taken on · +{} pt", data::pts(p)),
-                    None => "Taken on".to_string(),
-                };
-                lines(cv, &[(&m.name, INK), (&second, SOFT_ON_TILE)], left, room(44.0));
-                ring::draw(cv, PIC_X - 22.0, y + h / 2.0, 44.0, Mode::Hand, self.ring_t(), INK);
+                let second = m.points.map_or("Taken on".to_string(), |p| format!("+{} pt, taken on", data::pts(p)));
+                says(cv, &[(&m.name, INK), (&second, SOFT_TILE)], left, ROUND_X);
+                ring::draw(cv, ROUND_X + ROUND / 2.0, y + h / 2.0, ROUND, Mode::Hand, self.ring_t(), INK);
             }
             Body::Text(label, ink, lines_, icon) => {
-                words(cv, f, label, left, y + 24.0, 282.0, *ink);
+                f.label(cv, body(), label, left, y + 20.0, *ink);
                 for (n, w) in lines_.iter().enumerate() {
-                    f.label(cv, body(), w, left, y + 52.0 + 20.0 * n as f32, INK);
+                    f.label(cv, body(), w, left, y + 48.0 + 20.0 * n as f32, INK);
                 }
+                // (beside its name, over the words)
                 if let Some(icon) = icon {
-                    pic::icon(cv, icon, PIC_X - 34.0, mid(34.0), 34.0, INK);
+                    pic::icon(cv, icon, PIC_X, y + 13.0, PIC, INK);
                 }
             }
         }
     }
 
-    /// A place on the board, large and thin, 32 in.
-    fn place_figure(&self, cv: &mut Canvas, f: &Typography, text: &str, y: f32, ink: Color) {
-        tab_label(cv, f, thin(34.0, 34.0), text, studio::EDGE + studio::IN, y + 26.0, ink);
-    }
-
-    /// A key at the foot: the dark one (with the agent's ring when it hands over to it) or a
-    /// tile; its word in the plain size, centred.
-    fn key(&self, cv: &mut Canvas, f: &Typography, k: &Key, pressed: f32) {
-        let (fill, ink) = match k.dark {
-            true => (studio::pressed_fill(studio::KEY, studio::KEY_PRESSED, pressed), studio::ON_KEY),
-            false => (studio::pressed_fill(TILE, PRESSED, pressed), INK),
-        };
-        let (x, w) = (SIDE, 360.0 - 2.0 * SIDE);
-        cv.round_rect(studio::rect(x, k.y, w, KEY_H), studio::KEY_RADIUS * SCALE, fill);
-        let tw = f.width(body(), k.word);
-        let mark = if k.ring { 28.0 + 10.0 } else { 0.0 };
-        let left = x + (w - tw - mark) / 2.0;
-        if k.ring {
-            ring::draw(cv, left + 14.0, k.y + KEY_H / 2.0, 28.0, Mode::Hand, self.ring_t(), ink);
-        }
-        f.label(cv, body(), k.word, left + mark, k.y + ((KEY_H - 20.0) / 2.0).round(), ink);
+    /// A place on the board, large and thin, where the words of a row begin.
+    fn place_figure(&self, cv: &mut Canvas, f: &Typography, text: &str, [y, h]: [f32; 2], ink: Color) {
+        f.label(cv, thin(34.0, 34.0), text, studio::COLUMN, y + ((h - 34.0) / 2.0).round(), ink);
     }
 
     /// Where the agent's ring is drawn now, if it is (device pixels): only those are drawn again
@@ -850,14 +754,14 @@ impl App {
         let p = self.page(f, self.scr());
         let mut out: Option<Rect> = None;
         let mut add = |r: Rect| out = Some(out.map_or(r, |o: Rect| o.union(r)));
-        for k in p.keys.iter().filter(|k| k.ring) {
+        for k in p.keys.iter().filter(|k| k.says.ring) {
             add(studio::rect(SIDE, k.y, 360.0 - 2.0 * SIDE, KEY_H));
         }
         let off = self.list_ref().shown();
         for r in p.rows.iter().filter(|r| matches!(r.body, Body::Going(_))) {
             let y = r.top - off;
             if y < p.view && y + r.h > 0.0 {
-                add(studio::rect(PIC_X - 48.0, y + r.h / 2.0 - 26.0, 52.0, 52.0).intersect(studio::rect(0.0, 0.0, 360.0, p.view - FADE)));
+                add(studio::rect(ROUND_X - 4.0, y + r.h / 2.0 - 26.0, 52.0, 52.0).intersect(studio::rect(0.0, 0.0, 360.0, p.view - FADE)));
             }
         }
         out.filter(|r| !r.is_empty())
@@ -867,6 +771,9 @@ impl App {
 
     fn hit(&self, f: &Typography, x: f32, y: f32) -> Option<(Hit, bool)> {
         let p = self.page(f, self.scr());
+        if p.back && kit::head_hit(kit::KEY_LEFT, x, y) {
+            return Some((Hit::Back, false));
+        }
         for k in &p.keys {
             if (SIDE..360.0 - SIDE).contains(&x) && (k.y..k.y + KEY_H).contains(&y) {
                 return Some((k.hit, false));
@@ -878,9 +785,7 @@ impl App {
         let cy = y + self.list_ref().shown();
         for g in &p.groups {
             if let Some(k) = g.see_all {
-                let w = f.width(body(), "See all") + 24.0;
-                let x0 = 360.0 - studio::EDGE - 20.0 - w;
-                if (x0..x0 + w).contains(&x) && (g.top..g.top + 36.0).contains(&cy) {
+                if kit::ends_hit(f, ALL, g.top, x, cy) {
                     return Some((Hit::SeeAll(k), true));
                 }
             }
@@ -926,7 +831,7 @@ impl App {
                 if !caught {
                     self.pressed = hit.map(|h| h.0);
                 }
-                self.down = Some(Down { at: (x, y), in_list, ..Down::default() });
+                self.down = Some(Down { at: (x, y), in_list, key: self.pressed, ..Down::default() });
                 None
             }
             TOUCH_MOVE => {
@@ -939,15 +844,16 @@ impl App {
                     }
                     return None;
                 }
-                let in_list = d.in_list;
+                let (in_list, key) = (d.in_list, d.key);
                 if in_list {
-                    if self.list_ref().tracking() {
-                        self.list().moved(y, t_us);
-                    } else if dx.hypot(dy) > gesture::SLOP {
+                    if self.list_ref().tracking() || dy.abs() > gesture::SLOP {
                         self.pressed = None;
                         self.list().moved(y, t_us);
                     } else {
                         self.list().sample(y, t_us);
+                        // (clearly across it is a swipe, also where no page lies under this one: what
+                        // the finger was on is let go of, and pressed again if it comes back)
+                        self.pressed = key.filter(|_| !fp::back::across(dx, dy));
                     }
                 } else if let Some(h) = self.pressed {
                     // a key let go of when the finger leaves it
@@ -975,6 +881,36 @@ impl App {
         }
     }
 
+    /// Something on the page in front moves by itself.
+    fn moves(&self) -> bool {
+        self.thumb.moving() || self.list_ref().moving() || self.fading.moving() || self.scr() == Scr::Name && self.who.moving()
+    }
+    /// It moves on, to the picture of `now`.
+    fn step(&mut self, now: Instant) {
+        if self.thumb.moving() {
+            self.thumb.advance(now, &spring::MOVE, 0.002);
+        }
+        if self.list_ref().moving() {
+            self.list().step(now);
+        }
+        if self.scr() == Scr::Name {
+            self.who.step(now);
+        }
+    }
+    /// The page one went to is there.
+    fn arrived(&mut self) {
+        if self.scr() == Scr::Name {
+            self.who.arrived();
+        }
+    }
+    /// Your GitHub name is this one from now on.
+    fn is_called(&mut self, name: &str) {
+        for set in [format!("set fp.missionsGithub {name}"), "set fp.missionsGithubOn yes".into()] {
+            violet::sys(&set);
+        }
+        self.github = name.into();
+    }
+
     /// A finger came down that draws the page back: nothing it touched is pressed.
     fn cancel_touch(&mut self) {
         self.pressed = None;
@@ -984,10 +920,11 @@ impl App {
 
     fn act(&mut self, hit: Hit) -> Option<Ask> {
         match hit {
+            Hit::Mission(n) | Hit::Take(n) if self.get(n).is_none_or(|m| m.closed) => None,
             Hit::Mission(i) => Some(Ask::Open(Scr::Mission(i))),
             Hit::Person(i) => Some(Ask::Open(Scr::Person(i))),
             Hit::SeeAll(k) => Some(Ask::Open(Scr::Kind(k))),
-            Hit::NotNow => Some(Ask::Close),
+            Hit::Back => Some(Ask::Close),
             // already taken on: back to the agent, which knows how its build stands; nothing asked
             // anew (os/apps/missions.js `take`: `os.agent.write()`)
             Hit::Take(n) if self.get(n).is_some_and(|m| self.is_taken(m)) => {
@@ -1000,20 +937,25 @@ impl App {
                 fp::feel::haptic("success");
                 Some(Ask::Agent(n))
             }
-            // (the invitation sheet and the field you type your name in are not built yet: the
-            // design's Change your GitHub name opens that field's sheet, `askName`)
-            Hit::Retry => {
+            Hit::RefreshBoard => {
                 fp::feel::haptic("tick");
-                Some(Ask::Retry)
+                Some(Ask::Refresh(Action::RefreshBoard))
+            }
+            Hit::RefreshMissions => {
+                fp::feel::haptic("tick");
+                Some(Ask::Refresh(Action::Refresh))
             }
             Hit::Join | Hit::ChangeName => {
                 fp::feel::haptic("tick");
-                None
+                Some(Ask::Open(Scr::Name))
             }
         }
     }
 
     fn open(&mut self, f: &Typography, scr: Scr) {
+        if scr == Scr::Name {
+            self.who.begin(&self.github);
+        }
         let p = self.page(f, scr);
         let mut list = Scroller::new(p.view, 0.0);
         list.resize(p.view, p.max());
@@ -1036,8 +978,7 @@ enum Ask {
     Agent(u64),
     /// Open Violet: the agent, as it is (a mission already taken on).
     OpenAgent,
-    /// Fetch the leaderboard again.
-    Retry,
+    Refresh(Action),
 }
 
 /// A place on the board as words (missions.js `place2`): first, second, third, then 4th, 5th …
@@ -1050,132 +991,132 @@ fn place(i: usize) -> String {
     }
 }
 
-/// The big thin figure with its unit after it at the same size in the faint ink ("630pt"),
-/// centred (studio::figure, in opaque inks).
-fn figure(cv: &mut Canvas, f: &Typography, value: &str, unit: &str, top: f32) {
-    let style = thin(64.0, 64.0);
-    let (wv, wu) = (tab_width(f, style, value), if unit.is_empty() { 0.0 } else { f.width(style, unit) });
-    let x = ((360.0 - wv - wu) / 2.0).round();
-    tab_label(cv, f, style, value, x, top, INK);
-    if !unit.is_empty() {
-        f.label(cv, style, unit, x + wv, top, FAINT_ON_WHITE);
-    }
-}
-
-/// A group's name (faint, 32 in) and See all at its right (studio::group, in opaque inks).
-fn group(cv: &mut Canvas, f: &Typography, text: &str, see_all: bool, top: f32) {
-    f.label(cv, body(), text, studio::EDGE + studio::IN, top, FAINT_ON_WHITE);
-    if see_all {
-        let w = f.width(body(), "See all");
-        f.label(cv, body(), "See all", 360.0 - studio::EDGE - studio::IN - w, top, INK);
-    }
-}
-
-/// The places at the foot: the grey container, the white tile 4 in standing at `at` (a
-/// fraction while it slides), the chosen word in ink (studio::places, in opaque inks).
-fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chosen: usize) {
-    let (x, w) = (SIDE, 360.0 - 2.0 * SIDE);
-    studio::tile(cv, x, y, w, studio::PLACES_H, TILE);
-    let cell = (w - 8.0) / names.len() as f32;
-    cv.round_rect(studio::rect(studio::at(x + 4.0 + cell * at), y + 4.0, cell, studio::PLACES_H - 8.0), studio::KEY_RADIUS * SCALE, GROUND);
-    for (i, word) in names.iter().enumerate() {
-        let tw = f.width(body(), word);
-        let ink = if i == chosen { INK } else { SOFT_ON_TILE };
-        f.label(cv, body(), word, (x + 4.0 + cell * i as f32 + (cell - tw) / 2.0).round(), y + ((studio::PLACES_H - 20.0) / 2.0).round(), ink);
-    }
-}
-
+const ALL: &str = "See all";
 
 // ---------------------------------------------------------------- a page from the right
-// (as Settings' pages: apps/open/settings/src/main.rs, pane.js in the design)
 
-/// A page drawn back by the finger from the left edge: it follows the finger one to one from
-/// where it stood, the slop taken out, the wrong way it resists; let go, it leaves when its
-/// momentum points past half the width.
-#[derive(Default)]
-struct EdgeDrag {
-    from: Option<(f32, f32)>,
-    at: Option<f32>,
-    start: f32,
-    ox: Option<f32>,
-    caught: bool,
-    moved: bool,
-    trail: Tracker,
+/// All that says how the page under the one in front looks: which it is, how far down, on which place, and as of when.
+type Under = (usize, i32, usize, u32);
+
+/// How one page of Missions follows another: from the right, and back there by its key or with a finger from the left edge (violet's shop/pages.rs, the same in every
+/// application of Violet's: both are pictures while one is on its way, and the one under it was drawn before, while nothing moved).
+struct Turns {
+    pages: Pages<Under>,
+    /// How often something on the pages became another: a picture of one is as of then.
+    asof: u32,
+    /// How far down the page that will be there in the end is on its picture.
+    off: f32,
+    /// The finger that has a page rested in the last picture of it.
+    rests: bool,
 }
 
-impl EdgeDrag {
-    fn follow(&mut self, lx: f32, ly: f32, t_us: u64) -> Option<f32> {
-        let (sx, sy) = self.from?;
-        let (dx, dy) = (lx - sx, ly - sy);
-        self.trail.add(t_us, lx, ly);
-        self.moved |= dx.hypot(dy) > gesture::SLOP;
-        let ox = match self.ox {
-            Some(ox) => ox,
-            None if dx > gesture::SLOP && dx > dy.abs() => *self.ox.insert(gesture::SLOP.min(dx)),
-            None => {
-                if dx.hypot(dy) > gesture::SLOP {
-                    self.from = None;
-                }
-                return None;
-            }
-        };
-        let v = self.start / SCALE + dx - ox;
-        let v = if v < 0.0 { rubberband(v, violet::W as f32 / SCALE) } else { v };
-        violet::faceplate::back::detent(self.at.unwrap_or(self.start), v * SCALE, violet::W as f32);
-        self.at = Some(v * SCALE);
-        self.at
-    }
+/// A touch, in points.
+#[derive(Clone, Copy)]
+struct Touched {
+    kind: u16,
+    x: f32,
+    y: f32,
+    t_us: u64,
+}
 
-    fn release(&mut self, at: f32) -> (bool, f32) {
-        if self.caught && !self.moved {
-            return (false, 0.0);
+impl Turns {
+    fn new() -> Turns {
+        Turns { pages: Pages::begin(), asof: 0, off: 0.0, rests: false }
+    }
+    fn sync(&mut self, app: &mut App, f: &Typography, state: &crate::faceplate::AppState) {
+        let depth = app.stack.len();
+        app.sync(state);
+        if app.stack.len() < depth {
+            // The refresh already closed the page. Finishing its swipe would pop the next one.
+            self.pages.stop();
         }
-        // (9 Dec) iOS's rule (faceplate interactions.swipeBack, violet::faceplate::back)
-        let w = violet::W as f32 / SCALE;
-        violet::faceplate::back::finish(&self.trail, at / SCALE / w, w)
+        app.fit(f);
+        self.asof += 1;
     }
-}
+    fn what(&self, app: &App) -> Option<Under> {
+        let n = app.stack.len().checked_sub(1)?;
+        let list = if n > 0 { &app.stack[n - 1].scroll } else { &app.lists[app.place] };
+        Some((n, fp::px(list.shown()), app.place, self.asof))
+    }
+    /// The next picture is another: a page goes by itself, or with a finger that has not come to rest in the last one.
+    fn wants(&self) -> bool {
+        self.pages.moving() || self.pages.held() && !self.rests
+    }
+    /// While nothing moves: a part of the page under the one in front. True: there may be more of it.
+    fn ahead(&mut self, app: &App, f: &Typography) -> bool {
+        self.what(app).is_some_and(|what| self.pages.ahead(what, |c| app.draw_under(c, f)))
+    }
 
-/// A page on its way from the right or back to it: its left edge (device px) on the one
-/// movement, and whether the page on top is the one the app shows.
-struct Slide {
-    x: Glide,
-    on_top: bool,
-}
+    /// Another page opens over what is on the `glass`.
+    fn opens(&mut self, app: &mut App, f: &Typography, to: Scr, glass: &Canvas, now: Instant) {
+        app.open(f, to);
+        self.pages.opens(glass, now, |c| app.draw(c, f));
+        self.off = app.list_ref().shown();
+    }
+    /// The page in front is about to go off the one under it.
+    fn takes(&mut self, app: &mut App, f: &Typography, glass: &Canvas, now: Instant) {
+        let held = app.pressed.is_some() || app.fading.moving();
+        app.cancel_touch();
+        app.fading.clear();
+        let Some(what) = self.what(app) else { return };
+        let app = &*app;
+        // (what a finger was on is drawn again, at rest)
+        let rest = |c: &mut Canvas| if held { app.draw(c, f) };
+        self.pages.takes(Some(glass), rest, what, |c| app.draw_under(c, f), now);
+        self.off = app.list_ref().shown();
+    }
+    /// It goes, and is none any more; `speed`: the finger's.
+    fn leaves(&mut self, app: &mut App, f: &Typography, speed: f32, now: Instant) {
+        app.stack.pop();
+        app.fit(f);
+        self.pages.leaves(speed, now);
+        self.off = app.list_ref().shown();
+    }
 
-impl Slide {
-    fn arrive(from: f32, speed: f32, now: Instant) -> Self {
-        let mut x = Glide::at(from);
-        x.to(0.0, true, speed, now);
-        Slide { x, on_top: true }
+    /// True: it was a swipe, or nobody's, and the page has nothing to do with it. (`glass`: what is seen now.)
+    fn touched(&mut self, app: &mut App, f: &Typography, glass: &Canvas, Touched { kind, x, y, t_us }: Touched, now: Instant) -> bool {
+        match kind {
+            TOUCH_DOWN => {
+                self.rests = false;
+                // (from anywhere on a page that lies on another: nothing on one is pushed sideways)
+                self.pages.down(x, y, t_us, !app.stack.is_empty())
+            }
+            TOUCH_MOVE => match self.pages.moved(x, y, t_us) {
+                Swipe::Not => false,
+                Swipe::Begins(at) => {
+                    self.takes(app, f, glass, now);
+                    self.pages.hold(at);
+                    true
+                }
+                Swipe::Goes => {
+                    self.rests = false;
+                    true
+                }
+            },
+            _ => {
+                let Some((leaves, speed)) = self.pages.up(x, y, t_us) else { return false };
+                if leaves {
+                    self.leaves(app, f, speed, now);
+                } else {
+                    self.pages.stays(speed, now);
+                }
+                true
+            }
+        }
     }
-    fn leave(from: f32, speed: f32, now: Instant) -> Self {
-        let mut x = Glide::at(from);
-        x.to(violet::W as f32, false, speed, now);
-        Slide { x, on_top: false }
-    }
-    fn catch(&mut self, lx: f32) -> Option<f32> {
-        let left = self.x.value / SCALE;
-        (self.on_top && lx >= left && lx < left + violet::faceplate::back::edge()).then(|| {
-            self.x.set(self.x.value);
-            self.x.value
-        })
-    }
-}
 
-/// The page with its left edge at `split` over the page under it, which gives way by 0.3 of
-/// the travel.
-fn compose(c: &mut Canvas, page: &Canvas, under: &Canvas, split: f32) {
-    let (w, h) = (violet::W, violet::H);
-    let split = (split.round().max(0.0) as usize).min(w);
-    let shift = ((w - split) as f32 * violet::faceplate::interactions::push::UNDER).round() as usize;
-    // (9 Dec) the page under it dimmed and the shadow at the edge, as iOS (fp::back::Shade),
-    // in the same pass as the copy
-    let shade = violet::faceplate::back::Shade::new(split, w);
-    for y in 0..h {
-        let row = y * w;
-        shade.copy(&mut c.px[row..row + split], &under.px[row + shift..row + shift + split]);
-        c.px[row + split..row + w].copy_from_slice(&page.px[row..row + w - split]);
+    /// The picture of `now` while a page is on its way, on `c`. None: none is; true: it is where it went.
+    fn picture(&mut self, app: &App, f: &Typography, c: &mut Canvas, now: Instant) -> Option<bool> {
+        self.pages.comes()?;
+        let came = self.pages.step(now);
+        self.rests = self.pages.held() && !self.pages.wants(now);
+        // (a finger scrolls the page already that will be there in the end)
+        let off = app.list_ref().shown();
+        if fp::px(off) != fp::px(std::mem::replace(&mut self.off, off)) {
+            app.draw(self.pages.last(), f);
+        }
+        self.pages.draw(c);
+        Some(came.is_some())
     }
 }
 
@@ -1187,66 +1128,73 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
     let mut c = scr.canvas();
     let mut app = App::new(&live.state);
     app.fit(f);
-    let mut top = Canvas::new(violet::W, violet::H);
-    let mut under = Canvas::new(violet::W, violet::H);
-    let mut slide: Option<Slide> = None;
-    let mut edge = EdgeDrag::default();
+    let mut turns = Turns::new();
     let mut dirty = true;
     let mut active = true;
     // the agent's ring turning in its key: its own box, a few times a second less than the panel
     let mut ring_due = Instant::now();
+    // a picture was said to be due as the loop went to sleep (`due` says "now" once for each)
+    let mut said = false;
     loop {
         // what the live app fetched since (the missions, the leaderboard)
         if live.poll_worker() {
-            app.sync(&live.state);
-            app.fit(f);
+            turns.sync(&mut app, f, &live.state);
             dirty = true;
         }
-        let now = violet::frame::time();
-        if active {
-            if app.thumb.moving() {
-                app.thumb.advance(now, &spring::MOVE, 0.002);
-                dirty = true;
-            }
-            if app.list_ref().moving() {
-                app.list().step(now);
-                dirty = true;
-            }
-            if app.fading.moving() {
-                dirty = true;
-            }
-            if let Some(s) = slide.as_mut() {
-                s.x.advance(now);
-                compose(&mut c, &top, &under, s.x.value.clamp(0.0, violet::W as f32));
-                scr.show_all(&c);
-                if !s.x.moving() {
-                    slide = None;
-                    dirty = true;
+        // a picture is drawn when one is due, on the panel's grid, however many touches came since the last
+        let (wants, said_so) = (active && (dirty || turns.wants() || app.moves()), std::mem::take(&mut said));
+        let early = if wants && !said_so { violet::frame::due() } else { Duration::ZERO };
+        let mut more = false;
+        if wants && early.is_zero() {
+            let now = violet::frame::time();
+            app.step(now);
+            match turns.picture(&app, f, &mut c, now) {
+                Some(there) => {
+                    dirty = there;
+                    if there {
+                        app.arrived();
+                    }
                 }
-            } else if let Some(at) = edge.at {
-                compose(&mut c, &top, &under, at);
-                scr.show_all(&c);
-            } else if dirty {
-                app.draw(&mut c, &f);
-                scr.show_all(&c);
-                dirty = false;
-                ring_due = Instant::now() + Duration::from_millis(33);
-            } else if let Some(r) = app.ring_box(&f).filter(|_| Instant::now() >= ring_due) {
+                None => {
+                    app.draw(&mut c, f);
+                    dirty = false;
+                    ring_due = Instant::now() + Duration::from_millis(33);
+                }
+            }
+            scr.show_all(&c);
+        } else if active && !wants && !turns.pages.on_its_way() {
+            if let Some(r) = app.ring_box(f).filter(|_| Instant::now() >= ring_due) {
                 c.set_clip(r);
-                app.draw(&mut c, &f);
+                app.draw(&mut c, f);
                 c.reset_clip();
                 violet::frame::paced();
                 scr.show(&c, r);
                 ring_due = Instant::now() + Duration::from_millis(33);
             }
+            // (the caret goes and comes)
+            if let Some(r) = app.who.lives().filter(|_| app.scr() == Scr::Name) {
+                c.set_clip(r);
+                app.draw(&mut c, f);
+                c.reset_clip();
+                scr.show(&c, r);
+            }
+            // (the page under this one is drawn ahead, a part a turn, while nothing moves)
+            more = turns.ahead(&app, f);
         }
-        let moving = slide.is_some() || dirty || app.thumb.moving() || app.list_ref().moving() || app.fading.moving();
         let timeout = if !active {
             None
-        } else if moving {
-            Some(violet::frame::due())
-        } else if app.ring_box(&f).is_some() {
+        } else if !early.is_zero() {
+            Some(early)
+        } else if dirty || turns.wants() || app.moves() {
+            let due = violet::frame::due();
+            said = due.is_zero();
+            Some(due)
+        } else if more {
+            Some(Duration::ZERO)
+        } else if !turns.pages.on_its_way() && app.ring_box(f).is_some() {
             Some(ring_due.saturating_duration_since(Instant::now()))
+        } else if app.scr() == Scr::Name {
+            app.who.wait()
         } else {
             None
         };
@@ -1272,7 +1220,9 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                 active = false;
                 app.pressed = None;
                 app.down = None;
-                edge = EdgeDrag::default();
+                turns.pages.cancel();
+                turns.pages.stop();
+                dirty = true;
             } else if e.focus_gained() {
                 active = true;
                 live.seen(fetch);
@@ -1280,92 +1230,45 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                     return true;
                 }
                 app.read();
-                app.sync(&live.state);
-                app.fit(&f);
+                turns.sync(&mut app, f, &live.state);
                 dirty = true;
             } else if active && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
                 let now = Instant::now();
                 let t_us = scroll::stamp(e.t_us, now);
                 let (lx, ly) = (e.x as f32 / SCALE, e.y as f32 / SCALE);
-                let deep = !app.stack.is_empty();
-                if e.kind == TOUCH_DOWN {
-                    edge = EdgeDrag::default();
-                    match slide.as_mut() {
-                        // a page on its way in is caught by the strip at its left edge
-                        Some(s) if deep => {
-                            if let Some(x) = s.catch(lx) {
-                                slide = None;
-                                app.cancel_touch();
-                                edge = EdgeDrag { from: Some((lx, ly)), at: Some(x), start: x, ox: Some(0.0), caught: true, ..EdgeDrag::default() };
-                                edge.trail.start(t_us, lx, ly);
-                                compose(&mut c, &top, &under, x);
-                                scr.show_all(&c);
-                                continue;
-                            }
-                        }
-                        Some(_) => continue,
-                        None if deep && lx < violet::faceplate::back::edge() => {
-                            edge.from = Some((lx, ly));
-                            edge.trail.start(t_us, lx, ly);
-                            // both pages drawn now, while nothing moves
-                            let pressed = app.pressed.take();
-                            app.draw(&mut top, &f);
-                            app.pressed = pressed;
-                            app.draw_under(&mut under, &f);
-                        }
-                        None => {}
+                if app.scr() == Scr::Name && !turns.pages.on_its_way() {
+                    // (the keyboard's, or the field's: then it draws no page back)
+                    let (its, name) = app.who.touch(e.kind, e.x, e.y);
+                    if let Some(name) = name {
+                        app.is_called(&name);
+                        app.fit(f);
+                        turns.asof += 1;
+                        let now = violet::frame::time();
+                        turns.takes(&mut app, f, &c, now);
+                        turns.leaves(&mut app, f, 0.0, now);
                     }
-                }
-                if let (TOUCH_MOVE, Some(_)) = (e.kind, edge.from) {
-                    let held = edge.at.is_some();
-                    if let Some(at) = edge.follow(lx, ly, t_us) {
-                        if !held {
-                            app.cancel_touch();
-                        }
-                        compose(&mut c, &top, &under, at);
-                        scr.show_all(&c);
+                    if its {
+                        dirty = true;
                         continue;
                     }
                 }
-                if let (TOUCH_UP, Some(at)) = (e.kind, edge.at) {
-                    edge.trail.add(t_us, lx, ly);
-                    let (leave, speed) = edge.release(at);
-                    edge = EdgeDrag::default();
-                    let now = violet::frame::time();
-                    if leave {
-                        app.stack.pop();
-                        app.fit(&f);
-                        slide = Some(Slide::leave(at, speed * SCALE, now));
-                    } else {
-                        slide = Some(Slide::arrive(at, speed * SCALE, now));
-                    }
+                if turns.touched(&mut app, f, &c, Touched { kind: e.kind, x: lx, y: ly, t_us }, now) {
                     continue;
                 }
-                if slide.is_some() {
-                    continue;
-                }
-                let ask = app.touch(&f, e.kind, lx, ly, t_us);
+                let ask = app.touch(f, e.kind, lx, ly, t_us);
                 dirty = true;
-                let now = violet::frame::time();
                 match ask {
-                    Some(Ask::Open(to)) => {
-                        app.draw(&mut under, &f);
-                        app.open(&f, to);
-                        app.draw(&mut top, &f);
-                        slide = Some(Slide::arrive(violet::W as f32, 0.0, now));
-                    }
+                    Some(Ask::Open(to)) => turns.opens(&mut app, f, to, &c, violet::frame::time()),
                     Some(Ask::Agent(n)) => {
-                        if let Some(m) = live.state.missions.iter().find(|m| m.number == n) {
+                        if let Some(m) = live.state.open_mission(n) {
                             let prompt = crate::model::compose_agent_prompt(m, "");
                             live.handle_action(Action::SendToAgent { number: n, prompt });
-                            app.sync(&live.state);
-                            app.fit(&f);
+                            turns.sync(&mut app, f, &live.state);
                         }
                     }
-                    Some(Ask::Retry) => {
-                        live.handle_action(Action::RefreshBoard);
-                        app.sync(&live.state);
-                        app.fit(&f);
+                    Some(Ask::Refresh(action)) => {
+                        live.handle_action(action);
+                        turns.sync(&mut app, f, &live.state);
                     }
                     Some(Ask::OpenAgent) => {
                         // (through Home, as Build with Violet does: `open` itself is for system
@@ -1374,12 +1277,10 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                             println!("missions: open agent: {err}");
                         }
                     }
-                    Some(Ask::Close) if deep => {
-                        app.draw(&mut top, &f);
-                        app.stack.pop();
-                        app.fit(&f);
-                        app.draw(&mut under, &f);
-                        slide = Some(Slide::leave(0.0, 0.0, now));
+                    Some(Ask::Close) if !app.stack.is_empty() => {
+                        let now = violet::frame::time();
+                        turns.takes(&mut app, f, &c, now);
+                        turns.leaves(&mut app, f, 0.0, now);
                     }
                     _ => {}
                 }
@@ -1415,10 +1316,89 @@ mod tests {
         (app, Typography::load())
     }
 
-    /// A touch on a row of the leaderboard asks for that person's page.
     fn tap(app: &mut App, f: &Typography, x: f32, y: f32) -> Option<Ask> {
         app.touch(f, TOUCH_DOWN, x, y, 1_000);
         app.touch(f, TOUCH_UP, x, y, 60_000)
+    }
+
+    #[test]
+    fn closing_a_mission_cancels_a_held_row_or_build_key() {
+        let _look = hold_worn();
+        for build in [false, true] {
+            let (mut app, f) = studio();
+            let page = app.missions(&f);
+            let (n, row_y) = page.rows.iter().find_map(|row| match row.hit {
+                Some(Hit::Mission(n)) => Some((n, row.top + row.h / 2.0)),
+                _ => None,
+            }).unwrap();
+            let (hit, y) = if build {
+                app.open(&f, Scr::Mission(n));
+                (Hit::Take(n), KEY_TOP + KEY_H / 2.0)
+            } else {
+                (Hit::Mission(n), row_y)
+            };
+            app.touch(&f, TOUCH_DOWN, 180.0, y, 1_000);
+            assert_eq!(app.pressed, Some(hit));
+            let mut updated = state();
+            updated.missions.iter_mut().find(|m| m.number == n).unwrap().closed = true;
+            app.sync(&updated);
+            assert_eq!(app.scr(), Scr::Main);
+            assert!(app.pressed.is_none());
+            assert!(app.touch(&f, TOUCH_UP, 180.0, y, 60_000).is_none());
+            assert!(app.act(hit).is_none());
+        }
+    }
+
+    #[test]
+    fn retiring_a_mission_during_a_back_swipe_keeps_the_category_open() {
+        let _look = hold_worn();
+        use fp::swiped::Page as _;
+        let (app, _) = studio();
+        let (kind, n) = KINDS.iter().enumerate().find_map(|(k, kind)| {
+            app.open_of(kind).next().map(|m| (k, m.number))
+        }).expect("an open mission");
+        let mut ui = Runs::new(0, &[Scr::Kind(kind), Scr::Mission(n)]);
+        let now = Instant::now();
+        ui.touch(TOUCH_DOWN, 12, 240, 1_000, now);
+        ui.touch(TOUCH_MOVE, 480, 240, 80_000, now);
+        let mut updated = state();
+        ui.turns.sync(&mut ui.app, &ui.f, &updated);
+        assert!(ui.turns.pages.held());
+        updated.missions.retain(|m| m.number != n);
+        ui.turns.sync(&mut ui.app, &ui.f, &updated);
+        assert!(!ui.turns.pages.on_its_way());
+        ui.touch(TOUCH_UP, 480, 240, 100_000, now);
+        assert_eq!(ui.app.scr(), Scr::Kind(kind));
+    }
+
+    #[test]
+    fn stale_missions_offer_retry_without_hiding_saved_rows() {
+        let _look = hold_worn();
+        let (mut app, f) = studio();
+        let mut saved = state();
+        saved.error = Some("Offline".into());
+        app.sync(&saved);
+        let page = app.missions(&f);
+        assert!(page.rows.iter().any(|r| matches!(r.body, Body::Mission(_))));
+        let y = page.rows[0].top + KEY_H / 2.0;
+        assert!(matches!(tap(&mut app, &f, 180.0, y), Some(Ask::Refresh(Action::Refresh))));
+        saved.loading = true;
+        app.sync(&saved);
+        assert!(app.hit(&f, 180.0, y).is_none());
+    }
+
+    #[test]
+    fn leaderboard_retry_is_independent_of_a_missions_refresh() {
+        let _look = hold_worn();
+        let (mut app, f) = studio();
+        let mut saved = state();
+        saved.loading = true;
+        saved.contributors.clear();
+        saved.board_error = Some("Offline".into());
+        app.sync(&saved);
+        app.go_place(1);
+        let y = app.board(&f).keys[0].y + KEY_H / 2.0;
+        assert!(matches!(tap(&mut app, &f, 180.0, y), Some(Ask::Refresh(Action::RefreshBoard))));
     }
 
     /// (9 Dec, the owner: "if you tap on a profile I want that screen we designed in the OS
@@ -1430,15 +1410,138 @@ mod tests {
         let (mut app, f) = studio();
         app.go_place(1);
         app.fit(&f);
-        // the board's rows from 284, 86 high, 4 apart: nskpaun, wonderdawg, you
-        assert_eq!(app.hit(&f, 180.0, 327.0), Some((Hit::Person(0), true)));
-        assert_eq!(app.hit(&f, 180.0, 507.0), Some((Hit::Person(2), true)));
-        assert!(matches!(tap(&mut app, &f, 180.0, 327.0), Some(Ask::Open(Scr::Person(0)))));
+        // the board's rows: nskpaun, wonderdawg, you
+        let row = |n: usize| ROWS_TOP + 40.0 + n as f32 * (studio::ROW_H + studio::GAP);
+        assert_eq!(app.hit(&f, 180.0, row(0)), Some((Hit::Person(0), true)));
+        assert_eq!(app.hit(&f, 180.0, row(2)), Some((Hit::Person(2), true)));
+        assert!(matches!(tap(&mut app, &f, 180.0, row(0)), Some(Ask::Open(Scr::Person(0)))));
         app.open(&f, Scr::Person(0));
         assert_eq!(app.scr(), Scr::Person(0));
-        // Back to the leaderboard: the dark key at the foot
-        assert_eq!(app.hit(&f, 180.0, 756.0), Some((Hit::NotNow, false)));
-        assert!(matches!(tap(&mut app, &f, 180.0, 756.0), Some(Ask::Close)));
+        // back: the round key at its head
+        assert_eq!(app.hit(&f, 34.0, 66.0), Some((Hit::Back, false)));
+        assert!(matches!(tap(&mut app, &f, 34.0, 66.0), Some(Ask::Close)));
+    }
+
+    /// Missions with a page open, as its loop runs it (violet::faceplate::swiped).
+    struct Runs {
+        app: App,
+        f: Typography,
+        turns: Turns,
+        c: Canvas,
+        dirty: bool,
+    }
+    impl Runs {
+        fn new(place: usize, open: &[Scr]) -> Runs {
+            let (mut app, f) = studio();
+            app.go_place(place);
+            app.thumb.set(place as f32);
+            open.iter().for_each(|scr| app.open(&f, *scr));
+            app.fit(&f);
+            let (mut turns, mut c) = (Turns::new(), Canvas::new(violet::W, violet::H));
+            app.draw(&mut c, &f);
+            while turns.ahead(&app, &f) {}
+            Runs { app, f, turns, c, dirty: false }
+        }
+    }
+    impl fp::swiped::Page for Runs {
+        fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64, now: Instant) {
+            let (x, y) = (x as f32 / SCALE, y as f32 / SCALE);
+            if !self.turns.touched(&mut self.app, &self.f, &self.c, Touched { kind, x, y, t_us }, now) {
+                assert!(self.app.touch(&self.f, kind, x, y, t_us).is_none());
+                self.dirty = true;
+            }
+        }
+        fn picture(&mut self, now: Instant) -> Option<f32> {
+            self.app.step(now);
+            let there = self.turns.picture(&self.app, &self.f, &mut self.c, now);
+            self.dirty = there == Some(true);
+            if there.is_none() {
+                self.app.draw(&mut self.c, &self.f);
+            }
+            there.filter(|there| !there).map(|_| self.turns.pages.at())
+        }
+        fn wants(&self) -> bool {
+            self.dirty || self.turns.wants() || self.app.moves()
+        }
+        fn glass(&self) -> &Canvas {
+            &self.c
+        }
+        fn whole(&mut self) -> Canvas {
+            let mut c = Canvas::new(violet::W, violet::H);
+            self.app.draw(&mut c, &self.f);
+            c
+        }
+        /// (a ring turns in a key)
+        fn lives(&self) -> usize {
+            4_000
+        }
+    }
+
+    /// 27 December: a page goes with the finger as even as the pictures come, rests where it rests and is drawn no more meanwhile, goes on as it went when it is let go, is
+    /// gone soon, and nothing of it is seen after that. (SWIPES=DIR: as pictures.)
+    #[test]
+    fn a_page_goes_with_the_finger_as_even_as_the_pictures_come() {
+        let _look = hold_worn();
+        let mission = studio().0.missions.iter().find(|m| !m.closed).unwrap().number;
+        for (name, place, open) in [("mission", 0, vec![Scr::Mission(mission)]), ("kind", 0, vec![Scr::Kind(0), Scr::Mission(mission)]), ("person", 1, vec![Scr::Person(0)])] {
+            fp::swiped::goes_back(|| Runs::new(place, &open), &format!("missions-{name}"), 6.0, 420.0);
+            fp::swiped::comes_back(|| Runs::new(place, &open), &format!("missions-{name}-stays"), 6.0, 420.0);
+        }
+    }
+
+    /// A page goes back from anywhere on it (27 December, the owner: "universally in place"), from a row as from between two; and once more, on the first page, opens nothing: a finger that
+    /// goes clearly across a row presses nothing, unless it comes back.
+    #[test]
+    fn a_page_goes_back_from_anywhere_and_a_finger_across_a_row_opens_nothing() {
+        let _look = hold_worn();
+        let mission = studio().0.missions.iter().find(|m| !m.closed).unwrap().number;
+        for (name, place, open) in [("mission", 0, vec![Scr::Mission(mission)]), ("kind", 0, vec![Scr::Kind(0)]), ("person", 1, vec![Scr::Person(0)])] {
+            fp::swiped::from_anywhere(|| Runs::new(place, &open), &format!("missions-{name}"), &[(6.0, 420.0), (100.0, 150.0), (120.0, 440.0), (200.0, 700.0)]);
+        }
+        for by in [130.0, -45.0] {
+            let mut p = Runs::new(1, &[]);
+            let (x, y) = (180.0, ROWS_TOP + 40.0);
+            assert!(matches!(p.app.hit(&p.f, x, y), Some((Hit::Person(_), true))));
+            let mut touch = |kind, dx: f32, ms: u64| p.app.touch(&p.f, kind, x + dx, y + 2.0, 1_000 + ms * 1_000);
+            assert!(touch(TOUCH_DOWN, 0.0, 0).is_none());
+            (1..=10).for_each(|i| assert!(touch(TOUCH_MOVE, by * i as f32 / 10.0, 16 * i).is_none()));
+            assert!(touch(TOUCH_UP, by, 170).is_none(), "by {by}");
+            // (it comes back onto the row: that is pressed again)
+            assert!(touch(TOUCH_DOWN, 0.0, 1_000).is_none() && touch(TOUCH_MOVE, by, 1_050).is_none() && touch(TOUCH_MOVE, 4.0, 1_100).is_none());
+            assert!(matches!(touch(TOUCH_UP, 4.0, 1_120), Some(Ask::Open(Scr::Person(_)))));
+        }
+    }
+
+    /// The page under the one in front is drawn before anybody touches it, a part a turn, and again when what it shows is another.
+    #[test]
+    fn the_page_under_it_is_there_before_a_finger_wants_it() {
+        let _look = hold_worn();
+        let mut p = Runs::new(1, &[Scr::Person(0)]);
+        assert!(!p.turns.ahead(&p.app, &p.f), "it is there");
+        let mut under = Canvas::new(violet::W, violet::H);
+        p.app.draw_under(&mut under, &p.f);
+        assert!(p.turns.pages.under.px[..] == under.px[..]);
+        p.turns.asof += 1;
+        assert_eq!((0..20).take_while(|_| p.turns.ahead(&p.app, &p.f)).count(), 8);
+    }
+
+    /// What the two pages of a swipe cost to draw: `cargo test --release -p missions -- --ignored what_a_page_costs --nocapture`
+    #[test]
+    #[ignore]
+    fn what_a_page_costs() {
+        let _look = hold_worn();
+        let mission = studio().0.missions.iter().find(|m| !m.closed).unwrap().number;
+        for (name, place, scr) in [("mission", 0, Scr::Mission(mission)), ("person", 1, Scr::Person(0))] {
+            let p = Runs::new(place, &[scr]);
+            let mut c = Canvas::new(violet::W, violet::H);
+            let mut ms = |draw: &dyn Fn(&mut Canvas)| {
+                (0..3).for_each(|_| draw(&mut c));
+                let t = Instant::now();
+                (0..20).for_each(|_| draw(&mut c));
+                t.elapsed().as_secs_f64() * 1000.0 / 20.0
+            };
+            println!("{name}: the page {:.2} ms, the one under it {:.2} ms", ms(&|c| p.app.draw(c, &p.f)), ms(&|c| p.app.draw_under(c, &p.f)));
+        }
     }
 
     /// A mission taken on may have failed or never been built: its page must not say it is building.
@@ -1448,45 +1551,90 @@ mod tests {
         let (mut app, f) = studio();
         let m = app.missions.iter().find(|m| !m.closed).unwrap();
         let (n, name) = (m.number, m.name.clone());
-        assert_eq!(app.mission(&f, n).name, format!("Take on {name}."));
+        assert_eq!(app.mission(&f, n).keys[0].says.word, "Build with Violet");
         app.started.insert(n);
         let p = app.mission(&f, n);
-        assert_eq!(p.name, format!("{name}."));
+        assert_eq!(p.name, name);
         assert!(p.say.concat().ends_with("taken on"), "{:?}", p.say);
-        assert_eq!(p.keys[0].word, "Open Violet");
+        assert_eq!(p.keys[0].says.word, "Open Violet");
         // the runtime refuses `open` from an app without the system capability
         assert!(!include_str!("../manifest.txt").contains("system") && !include_str!("studio.rs").contains(concat!("sys(\"", "open ")));
     }
 
-    /// owner-missions-person.json and -you (faceplate 3c69650): the picture 96 at (132, 60); the
-    /// name's line at 172, the place's at 200; the figure's at 260, what it counts at 330; the rows
-    /// from 406, 86 high; Back to the leaderboard 63 high at 725, and on your page Change your
-    /// GitHub name, grey, at 658 over it.
+    /// A person's page: their picture as high as the head begins, their name and their place under it, then what every page with a figure has; on your own a key at the foot.
     #[test]
-    fn a_persons_page_stands_where_the_design_measures_it() {
+    fn a_persons_page_says_who_where_and_what() {
         let _look = hold_worn();
         let (app, f) = studio();
-        assert_eq!((PERSON_PIC_TOP, PERSON_NAME_TOP, PERSON_LINE_TOP), (60.0, 172.0, 200.0));
-        assert_eq!((FIGURE_TOP + PERSON_DROP, SAY_TOP + PERSON_DROP, ROWS_TOP + PERSON_DROP), (260.0, 330.0, 406.0));
+        assert_eq!((PERSON_PIC_TOP, PERSON_NAME_TOP, PERSON_LINE_TOP), (44.0, 152.0, 174.0));
         let p = app.person(&f, 0);
         assert_eq!(p.person, Some(("nskpaun".to_string(), "first on the leaderboard".to_string())));
         assert_eq!((p.name.as_str(), p.figure.0.as_str(), p.figure.1), ("@nskpaun", "26,176", "pt"));
         assert_eq!(p.say, ["4 missions completed"]);
         assert_eq!(p.rows.len(), 4);
-        assert_eq!((p.rows[0].top, p.rows[0].h, p.rows[1].top), (406.0, 86.0, 496.0));
+        assert_eq!((p.rows[0].top, p.rows[0].h, p.rows[1].top), (ROWS_TOP + PERSON_DROP, studio::ROW_H, ROWS_TOP + PERSON_DROP + studio::ROW_H + studio::GAP));
         assert!(matches!(&p.rows[0].body, Body::Made(n) if n.starts_with("Handset SMP")));
-        assert_eq!(p.keys.iter().map(|k| (k.y, k.word, k.dark)).collect::<Vec<_>>(), [(725.0, "Back to the leaderboard", true)]);
-        assert_eq!(p.view, 725.0);
+        assert!(p.back && p.keys.is_empty() && p.view == 800.0);
         let me = app.person(&f, 2);
-        assert_eq!((me.name.as_str(), me.person.as_ref().unwrap().1.as_str()), ("@Leanderlorenzo · you", "third on the leaderboard"));
+        assert_eq!((me.name.as_str(), me.person.as_ref().unwrap().1.as_str()), ("@Leanderlorenzo, you", "third on the leaderboard"));
         assert_eq!(me.say, ["2 missions completed"]);
-        assert_eq!(me.keys.iter().map(|k| (k.y, k.word, k.dark)).collect::<Vec<_>>(), [(658.0, "Change your GitHub name", false), (725.0, "Back to the leaderboard", true)]);
-        assert_eq!(me.view, 658.0);
+        assert_eq!(me.keys.iter().map(|k| (k.y, k.says.word.as_str())).collect::<Vec<_>>(), [(725.0, "Change your GitHub name")]);
         assert_eq!(place(3), "4th");
     }
 
+    /// (Until 27 December the row and the key for it did nothing.)
+    #[test]
+    fn a_github_name_can_be_typed_and_is_kept() {
+        let _look = hold_worn();
+        let (mut app, f) = studio();
+        app.open(&f, Scr::Person(2));
+        assert!(matches!(tap(&mut app, &f, 180.0, 756.0), Some(Ask::Open(Scr::Name))));
+        app.open(&f, Scr::Name);
+        assert_eq!(app.who.typed, "Leanderlorenzo", "it begins with the one that is known");
+        app.arrived();
+        app.is_called("octocat");
+        assert_eq!(app.github, "octocat");
+        assert_eq!(app.hit(&f, 34.0, 66.0), Some((Hit::Back, false)));
+    }
+
+    /// `SHOTS=DIR cargo test -p missions pictures`: every page there is, with DARK=1 in the dark.
+    #[test]
+    fn pictures() {
+        if !kit::shots::wanted() {
+            return;
+        }
+        let _look = hold_worn();
+        let shoot = |name: &str, change: &dyn Fn(&mut App, &Typography)| {
+            let (mut app, f) = studio();
+            kit::shots::wear(&[]);
+            change(&mut app, &f);
+            app.fit(&f);
+            let mut cv = Canvas::new(violet::W, violet::H);
+            app.draw(&mut cv, &f);
+            kit::shots::keep(&format!("missions-{name}"), &cv);
+        };
+        let first = |app: &App| app.missions.iter().filter(|m| !m.closed).max_by_key(|m| m.name.len()).unwrap().number;
+        shoot("1-missions", &|_, _| {});
+        shoot("2-scrolled", &|a, f| { a.fit(f); a.lists[0].set(150.0) });
+        shoot("3-end", &|a, f| { a.fit(f); a.lists[0].set(9999.0) });
+        shoot("4-kind", &|a, f| a.open(f, Scr::Kind(1)));
+        shoot("5-mission", &|a, f| { let n = first(a); a.open(f, Scr::Mission(n)) });
+        shoot("6-board", &|a, _| { a.go_place(1); a.thumb.set(1.0) });
+        shoot("7-person", &|a, f| a.open(f, Scr::Person(0)));
+        shoot("8-you", &|a, f| a.open(f, Scr::Person(2)));
+        shoot("9-name", &|a, f| {
+            a.open(f, Scr::Name);
+            a.arrived();
+            for _ in 0..80 { std::thread::sleep(Duration::from_millis(8)); a.who.step(violet::frame::time()); }
+        });
+        shoot("a-built", &|a, _| { let n = first(a); a.started.insert(n); a.go_place(2); a.thumb.set(2.0) });
+        shoot("b-no-name", &|a, _| { a.github = String::new(); a.go_place(1); a.thumb.set(1.0) });
+        shoot("c-no-network", &|a, _| { a.people.clear(); a.board_error = Some("No network. Connect to Wi-Fi and try again.".into()); a.go_place(1); a.thumb.set(1.0) });
+        shoot("d-pressed", &|a, f| { let n = first(a); a.open(f, Scr::Mission(n)); a.pressed = Some(Hit::Take(n)) });
+    }
+
     /// Drawn: the person's own picture in its circle (the white page round it), the black tick of
-    /// each row, the dark key at the foot.
+    /// each row, the round key that leads back.
     #[test]
     fn a_persons_page_is_drawn_with_their_picture() {
         let _look = hold_worn();
@@ -1496,10 +1644,10 @@ mod tests {
         let mut cv = Canvas::new(violet::W, violet::H);
         app.draw(&mut cv, &f);
         let at = |x: f32, y: f32| cv.px[fp::px(y) as usize * violet::W + fp::px(x) as usize] & 0xffffff;
-        assert_ne!(at(180.0, 108.0), 0xffffff, "the picture");
-        assert_eq!((at(134.0, 62.0), at(226.0, 154.0)), (0xffffff, 0xffffff), "round: its corners are the page");
-        assert_eq!(at(288.0, 440.0), 0x000000, "the tick's disc");
-        assert_eq!(at(60.0, 756.0), 0x000000, "Back to the leaderboard");
+        assert_ne!(at(180.0, PERSON_PIC_TOP + 48.0), 0xffffff, "the picture");
+        assert_eq!((at(134.0, PERSON_PIC_TOP + 2.0), at(226.0, PERSON_PIC_TOP + 94.0)), (0xffffff, 0xffffff), "round: its corners are the page");
+        assert_eq!(at(ROUND_X + 6.0, ROWS_TOP + PERSON_DROP + 40.0), 0x000000, "the tick's disc");
+        assert_eq!(at(16.0, 66.0), 0xf0f0f0, "the round key that leads back");
     }
 
     /// The board fetched again (a new order): the page open stays on its person; gone from the

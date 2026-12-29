@@ -33,6 +33,10 @@ pub struct Profile {
     pub tmp: Vec<String>,
 }
 
+/// How many reserved /tmp names one manifest can have. The image's build checks its manifests against it
+/// (runtime/open/tests/policy_host.rs `every_name_of_the_image_is_taken`): a name beyond it would be left out without a word.
+pub const MOST_TMP: usize = 16;
+
 /// A name in /data a manifest may share: not hidden, not a path.
 fn share_name(n: &str) -> bool {
     (1..=23).contains(&n.len()) && !n.starts_with('.') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -51,15 +55,11 @@ impl Profile {
         if origin == Origin::Other {
             return p;
         }
+        p.caps = super::common::declared_caps(text);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("");
             let Some((key, rest)) = line.split_once(':') else { continue };
             match key.trim() {
-                "caps" => {
-                    for c in rest.split(|c: char| c.is_whitespace() || c == ',').filter_map(Cap::parse) {
-                        p.caps |= c.bit();
-                    }
-                }
                 "data" if origin == Origin::Image => {
                     for n in rest.split(|c: char| c.is_whitespace() || c == ',').filter(|n| share_name(n)) {
                         if p.shared.len() < 8 && !p.shared.iter().any(|s| s == n) {
@@ -69,7 +69,7 @@ impl Profile {
                 }
                 "tmp" if origin == Origin::Image => {
                     for n in rest.split(|c: char| c.is_whitespace() || c == ',') {
-                        if n.strip_prefix('.').is_some_and(share_name) && p.tmp.len() < 8 && !p.tmp.iter().any(|s| s == n) {
+                        if n.strip_prefix('.').is_some_and(share_name) && p.tmp.len() < MOST_TMP && !p.tmp.iter().any(|s| s == n) {
                             p.tmp.push(String::from(n));
                         }
                     }
@@ -172,6 +172,11 @@ pub fn ask(profile: &Profile, grants: &Grants, owner: &str, cap: Cap) -> Decisio
     if profile.caps & bit == 0 {
         return Decision::Deny;
     }
+    // What somebody uses the phone for never goes out by mistake: an app that
+    // can reach the network does not get to read it, whatever its manifest says.
+    if cap == Cap::PhoneData && profile.has(Cap::Net) {
+        return Decision::Deny;
+    }
     match profile.origin {
         Origin::Image if !matches!(cap, Cap::Location | Cap::UsbSerial) => Decision::Allow,
         Origin::Installed if bit & PRIVILEGED != 0 => Decision::Deny,
@@ -210,8 +215,9 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
     match (w.next()?, w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update" | "consents" | "consent-set" | "twin-state" | "twin-apps" | "twin-prefs", _) => Some(Cap::System),
-        ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
+        ("wifi", Some("join" | "leave" | "resume" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
         ("vpn", _) | ("app-api", Some("discover" | "call" | "result" | "cancel" | "disconnect")) => Some(Cap::System),
+        ("diary", _) => Some(Cap::PhoneData),
         ("install-app", _) => Some(Cap::InstallApps),
         ("mic", _) => Some(Cap::Mic),
         ("location", _) => Some(Cap::Location),

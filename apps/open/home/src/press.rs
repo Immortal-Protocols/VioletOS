@@ -6,6 +6,11 @@
 //! What it costs: the tile is drawn once on its own in its pressed tones (and once more in its
 //! own when it is let go); each frame its pixels are set at its size of the moment about its
 //! middle within its own box (land.rs `scaled`), nothing else of Home is drawn.
+//!
+//! And a tile whose application comes home takes it (`caught`): it gives by a hundredth of its size as
+//! the window lands in it, and settles, once and without a swing. (It gave by three and swung back, and
+//! the tiles round it moved too. 25 December, the owner: "all the apps are gliding in the center … not
+//! really smooth and the easing too extreme".)
 use std::time::Instant;
 
 use crate::bento::Home;
@@ -15,6 +20,10 @@ use violet::{Canvas, Rect};
 
 /// Its size rests within this of where it is going.
 const REST: f32 = 0.0005;
+/// How it takes its application: so fast it gives (a part of its size a second; 1.2 hundredths of it at
+/// the most: two pixels at each side of a tile), and how it comes back: critically damped.
+const CAUGHT: f32 = -0.6;
+const COMES_BACK: tokens::Spring = fp::spring::spring(0.34, 1.0);
 
 /// The size a pressed tile whose box is `r` goes down to (`pressScale` of its shorter side: two
 /// logical px off each edge, between 0.9 and 0.99).
@@ -27,6 +36,7 @@ pub struct Press {
     pub rect: Rect,
     sprite: Canvas,
     scale: Motion,
+    by: &'static tokens::Spring,
     /// the finger is still on it
     pub down: bool,
     /// the last frame drawn
@@ -37,7 +47,7 @@ impl Press {
     /// The tile `i` was pressed (`s.pressed` is it): it goes down from `from`, its size now, at
     /// `speed` (a part of its size a second: a tile still taking its landing hands over the
     /// way it is going). Takes its tile canvas from `stage` instead of allocating fresh memory.
-    pub fn start_in(home: &Home, s: &State, i: usize, from: f32, speed: f32, stage: &mut crate::glide::Stage) -> Option<Press> {
+    pub fn start_in(home: &Home, s: &State, i: usize, from: f32, speed: f32, stage: &mut crate::stage::Stage) -> Option<Press> {
         let rect = home.tile_rect(i)?;
         let (w, h) = (rect.width().max(1) as usize, rect.height().max(1) as usize);
         let mut sprite = stage.canvas(w, h);
@@ -47,13 +57,21 @@ impl Press {
         }
         let mut scale = Motion::at(from);
         scale.to(rest(rect), speed);
-        Some(Press { name: s.apps[i].name.clone(), rect, sprite, scale, down: true, drawn: Instant::now() })
+        Some(Press { name: s.apps[i].name.clone(), rect, sprite, scale, by: &tokens::spring::PRESS, down: true, drawn: Instant::now() })
+    }
+
+    /// The application of tile `i` has just come home into it.
+    pub fn caught(home: &Home, s: &State, i: usize, stage: &mut crate::stage::Stage) -> Option<Press> {
+        let mut p = Press::start_in(home, s, i, 1.0, 0.0, stage)?;
+        (p.down, p.by) = (false, &COMES_BACK);
+        p.scale.to(1.0, CAUGHT);
+        Some(p)
     }
 
     /// The finger lifted or left it: its own tones again at once (reusing the existing canvas
     /// in place), and back to its size from where it is, keeping its speed.
     pub fn release(&mut self, home: &Home, s: &State) {
-        self.down = false;
+        (self.down, self.by) = (false, &tokens::spring::PRESS);
         if let Some(i) = s.apps.iter().position(|a| a.name == self.name) {
             let _ = draw_sprite_in(home, s, i, &mut self.sprite, false);
         }
@@ -82,6 +100,15 @@ impl Press {
         (self.scale.value, self.scale.velocity)
     }
 
+    /// Where it stands on the glass, as last drawn: the window of its application comes out of there
+    /// (runtime/open/app_motion.rs `Motion::opening`).
+    pub fn stands(&self) -> Rect {
+        let r = self.rect;
+        let by = |len: i32| (len as f32 * (1.0 - self.scale.value.clamp(0.5, 1.0)) / 2.0).round() as i32;
+        let (x, y) = (by(r.width()), by(r.height()));
+        Rect::new(r.x0 + x, r.y0 + y, r.x1 - x, r.y1 - y)
+    }
+
     /// Over: let go and back at its size.
     pub fn over(&self) -> bool {
         !self.down && !self.scale.moving()
@@ -89,16 +116,10 @@ impl Press {
 
     /// One frame into `out`: the ground of its box and the tile at its size of the moment.
     pub fn frame(&mut self, out: &mut Canvas, now: Instant) {
-        self.scale.advance(now, &tokens::spring::PRESS, REST);
+        self.scale.advance(now, self.by, REST);
         self.drawn = now;
         crate::land::scaled(out, &self.sprite, self.rect, self.scale.value, fp::g().chassis);
     }
-}
-
-/// The tile `i` on its own in its full box, in its pressed tones or its own (hold.rs).
-pub fn sprite_of(home: &Home, s: &State, i: usize, rect: Rect, pressed: bool) -> Option<Canvas> {
-    let mut sprite = Canvas::new(rect.width().max(1) as usize, rect.height().max(1) as usize);
-    draw_sprite_in(home, s, i, &mut sprite, pressed).then_some(sprite)
 }
 
 /// Draw tile `i` into `sprite` (in its full box), in its pressed tones or its own, with no
@@ -116,6 +137,28 @@ fn draw_sprite_in(home: &Home, s: &State, i: usize, sprite: &mut Canvas, pressed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It gives by a hundredth or so and never by more than one and a half, comes back once, never past its own size, and rests within half a
+    /// second; and no picture of it differs from the one before by as much as a pixel and a half at a tile's edge.
+    #[test]
+    fn a_tile_takes_its_application_with_one_soft_settle() {
+        for hz in [60.0, 90.0] {
+            let mut m = Motion::at(1.0);
+            m.to(1.0, CAUGHT);
+            let mut was = vec![1.0f32];
+            while m.moving() && was.len() < 120 {
+                m.step(1.0 / hz, &COMES_BACK, REST);
+                was.push(m.value);
+            }
+            let least = was.iter().copied().fold(1.0, f32::min);
+            assert!((0.985..0.992).contains(&least), "{least}");
+            assert!(was.iter().all(|v| *v <= 1.0) && m.value == 1.0, "{was:?}");
+            assert!(was.len() as f32 / hz < 0.5, "{} frames at {hz}", was.len());
+            let turns = was.windows(3).filter(|w| (w[1] - w[0]) * (w[2] - w[1]) < 0.0).count();
+            assert_eq!(turns, 1, "down, and up again: {was:?}");
+            assert!(was.windows(2).all(|w| (w[1] - w[0]).abs() * 332.0 / 2.0 < 1.5), "{was:?}");
+        }
+    }
 
     /// The press goes down to pressScale on the press spring (0.9 damping: all but no swing),
     /// and comes back up from where it is when let go, with its speed (home-10).
@@ -156,6 +199,39 @@ mod tests {
         assert!(m.value < at, "it goes on down a moment before it turns: {} {at}", m.value);
     }
 
+    /// The runtime is told where the pressed tile stands, not its place: what is seen of it there.
+    #[test]
+    fn an_opening_begins_where_the_pressed_tile_stands() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(violet::faceplate::look::PHONE_BASE));
+        let mut s = crate::pull::tests::state();
+        let mut home = Home::new();
+        home.arrange(&s.apps);
+        s.pressed = Some(0);
+        let mut p = Press::start_in(&home, &s, 0, 1.0, 0.0, &mut crate::stage::Stage::default()).expect("press");
+        assert_eq!(p.stands(), p.rect, "not down yet");
+        let mut c = Canvas::new(violet::W, violet::H);
+        let (began, r) = (Instant::now(), p.rect);
+        for (frame, least) in [(3u64, 0), (30, 3)] {
+            for k in 1..=frame {
+                p.frame(&mut c, began + std::time::Duration::from_millis(16 * (frame * 100 + k)));
+            }
+            let (at, ground) = (p.stands(), fp::g().chassis & 0xff_ffff);
+            let (mx, my) = ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+            let tile = |x: i32, y: i32| c.px[y as usize * c.w + x as usize] & 0xff_ffff != ground;
+            let seen = Rect::new((r.x0..mx).find(|&x| tile(x, my)).unwrap(), (r.y0..my).find(|&y| tile(mx, y)).unwrap(), (mx..r.x1).rev().find(|&x| tile(x, my)).unwrap() + 1, (my..r.y1).rev().find(|&y| tile(mx, y)).unwrap() + 1);
+            for (a, b) in [(at.x0, seen.x0), (at.y0, seen.y0), (at.x1, seen.x1), (at.y1, seen.y1)] {
+                assert!((a - b).abs() <= 1, "after {frame} frames: {at:?} for {seen:?}");
+            }
+            assert!(at.x0 >= r.x0 + least && at.x0 <= r.x0 + 5, "{at:?} in {r:?} (the runtime takes at most 5 for its place: PRESSED)");
+        }
+        // let go it is still there: no frame has been drawn since
+        let was = p.stands();
+        s.pressed = None;
+        p.release(&home, &s);
+        assert_eq!(p.stands(), was);
+    }
+
     #[test]
     fn press_reuses_pooled_canvas_and_releases_in_place() {
         let _look = violet::faceplate::look::hold_worn();
@@ -164,7 +240,7 @@ mod tests {
         let mut home = Home::new();
         home.arrange(&s.apps);
         let r = home.tile_rect(0).unwrap();
-        let mut stage = crate::glide::Stage::default();
+        let mut stage = crate::stage::Stage::default();
         let pooled = Canvas::new(r.width() as usize, r.height() as usize);
         let ptr = pooled.px.as_ptr();
         stage.keep(pooled);
@@ -185,7 +261,7 @@ mod tests {
         let mut s = crate::pull::tests::state();
         let mut home = Home::new();
         home.arrange(&s.apps);
-        let mut stage = crate::glide::Stage::default();
+        let mut stage = crate::stage::Stage::default();
         s.pressed = Some(0);
         let mut p = Press::start_in(&home, &s, 0, 1.0, 0.0, &mut stage).expect("press");
         assert!(p.down && p.moving());

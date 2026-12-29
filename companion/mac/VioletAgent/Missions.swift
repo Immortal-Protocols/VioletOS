@@ -1,4 +1,4 @@
-// GitHub issues supply open missions. Keep historical names for saved chats.
+// GitHub supplies the open status of bundled missions. Keep historical names for saved chats.
 import AppKit
 import SwiftUI
 
@@ -229,9 +229,11 @@ struct MissionsPage: View {
                 filter(nil, "All")
                 ForEach(Mission.Kind.allCases, id: \.self) { k in filter(k, k.rawValue) }
                 Spacer()
-                Text("\(shown.reduce(0) { $0 + $1.points }.formatted()) pt to earn")
-                    .font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
-                    .contentTransition(.numericText())
+                if let points = MissionPage.pointsToEarn(shown.map(\.points)) {
+                    Text("\(points.formatted()) pt to earn")
+                        .font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+                        .contentTransition(.numericText())
+                }
             }
             .padding(.top, 30).padding(.bottom, 10)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 480), spacing: 20, alignment: .top)], alignment: .leading, spacing: 20) {
@@ -318,9 +320,11 @@ private struct MissionRow: View {
             .accessibilityLabel("Details for \(mission.name)")
             .accessibilityIdentifier("mission.details.\(mission.id)")
             HStack(alignment: .center, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("\(mission.points)").font(Violet.display(27)).monospacedDigit().foregroundStyle(Violet.ink)
-                    Text("points").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                if mission.points > 0 {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("\(mission.points)").font(Violet.display(27)).monospacedDigit().foregroundStyle(Violet.ink)
+                        Text("points").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                    }
                 }
                 Spacer(minLength: 4)
                 Button("Build", action: takeOn)
@@ -377,25 +381,25 @@ final class MissionCatalog: ObservableObject {
     @Published private var label = "Bundled missions"
     @Published private var fetching = false
     private var refreshed: Date?
-    private let key = "missions.github.pages.v1"
+    private let key = "missions.pages.index.v2"
     private struct Snapshot: Decodable { let missions: [MissionIssue] }
+    private let bundled: [MissionIssue]
+    private var saved: MissionIndex.Snapshot?
 
     private init() {
-        let decoder = JSONDecoder()
-        if let pages = AgentIsolation.defaults.array(forKey: key) as? [Data], !pages.isEmpty,
-           let cached = try? Self.decode(pages) {
-            missions = cached
+        let file = Bundle.main.url(forResource: "missions", withExtension: "json")
+        bundled = file.flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }?.missions ?? []
+        // The old REST cache contained full unreviewed issue bodies. Start
+        // upgrades from the bundle until the first successful Pages refresh.
+        if let data = AgentIsolation.defaults.data(forKey: key),
+           let cached = try? JSONDecoder().decode(MissionIndex.Snapshot.self, from: data) {
+            missions = Self.map(cached.resolve(bundled: bundled))
+            saved = cached
             label = "Saved missions"
-        } else if let file = Bundle.main.url(forResource: "missions", withExtension: "json"),
-                  let data = try? Data(contentsOf: file),
-                  let snapshot = try? decoder.decode(Snapshot.self, from: data) {
-            missions = Self.map(snapshot.missions)
+        } else {
+            missions = Self.map(bundled)
         }
-    }
-
-    private static func decode(_ pages: [Data]) throws -> [Mission] {
-        let decoder = JSONDecoder()
-        return map(try pages.flatMap { try decoder.decode([MissionIssue].self, from: $0) })
     }
 
     // The issue feed has categories but no icon field. Use the same glyphs in
@@ -433,19 +437,10 @@ final class MissionCatalog: ObservableObject {
         Task {
             defer { fetching = false }
             do {
-                var pages: [Data] = []
-                while true {
-                    let url = URL(string: "https://api.github.com/repos/Immortal-Protocols/VioletOS/issues?state=open&labels=mission&per_page=100&page=\(pages.count + 1)")!
-                    var request = URLRequest(url: url, timeoutInterval: 12)
-                    request.setValue("Violet-Agent", forHTTPHeaderField: "User-Agent")
-                    let (data, response) = try await URLSession.shared.data(for: request)
-                    guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw URLError(.badServerResponse) }
-                    pages.append(data)
-                    if http.value(forHTTPHeaderField: "Link")?.contains("rel=\"next\"") != true { break }
-                    guard pages.count < 20 else { throw URLError(.dataLengthExceedsMaximum) }
-                }
-                missions = try Self.decode(pages)
-                if pages.reduce(0, { $0 + $1.count }) < 1_000_000 { AgentIsolation.defaults.set(pages, forKey: key) }
+                let result = try await MissionIndex.fetch(bundled: bundled, previous: saved)
+                AgentIsolation.defaults.set(try JSONEncoder().encode(result), forKey: key)
+                saved = result
+                missions = Self.map(result.resolve(bundled: bundled))
                 refreshed = Date()
                 label = "GitHub · \(missions.count) open"
             } catch {
@@ -580,8 +575,10 @@ private struct MissionChoice: View {
                             Text(mission.name).font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
-                            Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit()).fixedSize()
-                                .foregroundStyle(Violet.inkSoft)
+                            if mission.points > 0 {
+                                Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit()).fixedSize()
+                                    .foregroundStyle(Violet.inkSoft)
+                            }
                         }
                         if !mission.text.isEmpty {
                             Text(mission.text).font(Violet.text(13)).lineSpacing(2).foregroundStyle(Violet.inkSoft)

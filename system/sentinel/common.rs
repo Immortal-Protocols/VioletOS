@@ -95,10 +95,15 @@ pub enum Cap {
     Location = 13,
     /// Exclusive foreground access to a USB serial adapter.
     UsbSerial = 14,
+    /// `diary` and `storage`: what the phone was used for (runtime/open/diary.rs),
+    /// for My Violet. Privileged, and refused to an app that also has `net`
+    /// (decide.rs `ask`), so that it cannot go out by mistake. It is never
+    /// asked for: Display's prompts call something else by this bit.
+    PhoneData = 15,
 }
 
 /// Each capability and its word in a manifest.
-pub const CAPS: [(Cap, &str); 14] = [
+pub const CAPS: [(Cap, &str); 15] = [
     (Cap::Net, "net"),
     (Cap::AudioOut, "audio-out"),
     (Cap::Mic, "mic"),
@@ -113,7 +118,22 @@ pub const CAPS: [(Cap, &str); 14] = [
     (Cap::Llm, "llm"),
     (Cap::Location, "location"),
     (Cap::UsbSerial, "usb-serial"),
+    (Cap::PhoneData, "phone-data"),
 ];
+
+/// Manifest vocabulary shared by Sentinel and the installer preview/diff.
+pub fn declared_caps(text: &str) -> u16 {
+    let mut bits = 0;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split('#').next().unwrap_or("").split_once(':') else { continue };
+        if key.trim() == "caps" {
+            for c in rest.split(|c: char| c.is_whitespace() || c == ',').filter_map(Cap::parse) {
+                bits |= c.bit();
+            }
+        }
+    }
+    bits
+}
 
 impl Cap {
     pub fn bit(self) -> u16 {
@@ -133,7 +153,7 @@ impl Cap {
 
 /// Only the boot image's manifests can grant these. Raw HCI is one: an app
 /// with it could pair, read every link's traffic and spoof the system's.
-pub const PRIVILEGED: u16 = 1 << Cap::WifiAdmin as u8 | 1 << Cap::System as u8 | 1 << Cap::Hci as u8 | 1 << Cap::Biometrics as u8;
+pub const PRIVILEGED: u16 = 1 << Cap::WifiAdmin as u8 | 1 << Cap::System as u8 | 1 << Cap::Hci as u8 | 1 << Cap::Biometrics as u8 | 1 << Cap::PhoneData as u8;
 /// An Agent-built app gets these only with the user's consent (the trusted
 /// UI has a prompt for each: sysui.rs `Cap::words`). `jit` is one: it lifts
 /// W^X for the app's own code memory, so the user decides, the first time

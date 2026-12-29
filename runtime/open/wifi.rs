@@ -2,8 +2,10 @@
 //!
 //!   wifi                    state=idle|scanning|joining|leaving connected=ID
 //!                           ssid=HEX hosting=0|1 last=scan|join|leave|-
-//!                           result=ok|failed|- reason=N
-//!                           (hosting: Radio hosts Phone Internet, not a network)
+//!                           result=ok|failed|- reason=N paused=0|1
+//!                           (hosting: Radio hosts Phone Internet, not a network;
+//!                           paused: after `leave` the phone stays away from the
+//!                           networks it knows, which is what its switch shows)
 //!   wifi scan               start a scan (answers at once; poll "wifi")
 //!   wifi list               one line per network from the last scan:
 //!                           id=ID channel=N security=S ssid=HEX, S one of
@@ -774,7 +776,7 @@ impl Wifi {
     /// wifi-admin capability (policy.rs; Settings).
     pub fn command(&mut self, admin: bool, words: &mut core::str::SplitWhitespace) -> String {
         let sub = words.next();
-        if matches!(sub, Some("join" | "leave" | "forget")) && !admin {
+        if matches!(sub, Some("join" | "leave" | "resume" | "forget")) && !admin {
             return String::from("error denied: only Settings changes the network\n");
         }
         match sub {
@@ -834,8 +836,8 @@ impl Wifi {
                     _ => String::new(),
                 };
                 format!(
-                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}{}\n",
-                    state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td, self.auto_job as u8, link,
+                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} paused={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}{}\n",
+                    state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td, self.auto_job as u8, self.auto.paused as u8, link,
                     d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target, install, addresses
                 )
             }
@@ -908,7 +910,12 @@ impl Wifi {
                 answer
             }
             Some("forget") => self.start(admin, &[forget()]),
-            Some(_) => String::from("error usage: wifi [state|info|scan|list|join ID [PMK|-] [CRED]|leave|forget]\n"),
+            // The Wi-Fi key at the phone's top edge: after `leave`, back to the network it knows.
+            Some("resume") => {
+                self.auto = Auto { next_ns: 1, ..Auto::default() };
+                String::from("ok\n")
+            }
+            Some(_) => String::from("error usage: wifi [state|info|scan|list|join ID [PMK|-] [CRED]|leave|resume|forget]\n"),
         }
     }
 
@@ -1238,10 +1245,11 @@ impl Wifi {
         if !cfg!(fogona_board) && !self.cell.bg_enabled {
             // Asked until it is known, then not again: the answer comes from
             // Storage, after any commit it is making, and every app's calls
-            // wait with this loop meanwhile.
-            if self.cell.none_saved {
+            // wait with this loop meanwhile. Until then now and then, never at every turn of the loop.
+            if self.cell.none_saved || now < self.cell.next_poll_ns {
                 return;
             }
+            self.cell.next_poll_ns = now + CELLULAR_POLL_NS;
             if fs.with(CELLULAR_SAVED, |_| ()).is_none() {
                 self.cell.none_saved = cellular_absent(fs);
                 return;

@@ -1,5 +1,9 @@
 # Contributing
 
+**[Branch policy](docs/daily-releases.md)** — Keep `main` stable. Review the exact commit and dogfood results before cutting a release. Build VioletOS and companion releases only from the same reviewed `release/YYYY-MM-DD` branch and pinned commit. **@wonderdawg, @nskpaun and @Leanderlorenzo should stay on `main` for daily dogfooding** of both products. Everyone else should use a reviewed release branch or the installed release for everyday builds. Use topic branches for development and testing.
+
+**Store verification.** To earn Reviewed, build your release with the [Violet Docker builder](docs/store-releases.md#store-verification) and submit it for independent review. Preview and standard publishing work without Docker.
+
 Find out whether your change passes before you open a pull request. Both ways below are free.
 
 ## Check it on your fork

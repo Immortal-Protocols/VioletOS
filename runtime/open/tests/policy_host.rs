@@ -96,6 +96,23 @@ fn jit_is_the_users_choice_for_an_installed_app() {
     assert_eq!(ask(&image("caps: jit\n"), &Grants::default(), "web", Cap::Jit), Decision::Allow);
 }
 
+/// What the phone was used for: an app of the image that says so in its manifest reads it, and never one that has the network too,
+/// nor one that was installed, whatever anybody answered.
+#[test]
+fn the_diary_never_goes_to_an_app_with_the_network() {
+    let mut g = Grants::default();
+    let may = |p: &Profile, g: &Grants| ask(p, g, "x", Cap::PhoneData);
+    assert_eq!(may(&image("caps: phone-data install-apps\n"), &g), Decision::Allow);
+    assert_eq!(may(&image("caps: phone-data net\n"), &g), Decision::Deny);
+    assert_eq!(may(&image("caps: net\ncaps: phone-data\n"), &g), Decision::Deny);
+    assert_eq!(may(&image("caps: net system\n"), &g), Decision::Deny, "the system's own do not hold it either");
+    g.record("x", Cap::PhoneData, true);
+    assert_eq!((may(&installed("caps: phone-data\n"), &g), g.rows.len()), (Decision::Deny, 0));
+    let forged = Profile { origin: Origin::Installed, caps: Cap::PhoneData.bit(), shared: Vec::new(), tmp: Vec::new() };
+    assert_eq!(may(&forged, &g), Decision::Deny);
+    assert_eq!((sys_cap("diary"), sys_cap("diary x")), (Some(Cap::PhoneData), Some(Cap::PhoneData)));
+}
+
 #[test]
 fn image_table_finds_each_app() {
     let table = "@home\ncaps: net system\n@settings\ncaps: wifi-admin system\ndata: networks\n@music\ncaps: net audio-out\n";
@@ -344,6 +361,23 @@ fn image_trees_are_read_only() {
     assert_eq!(path_rule("x", &none, "/tmp", true), Err(EACCES));
 }
 
+/// Each application of the image has every power its manifest names. (25 Dec: the agent named nine /tmp files, eight were
+/// taken, and the ninth, what is copied, was refused on the phone without anybody saying why.)
+#[test]
+fn every_name_of_the_image_is_taken() {
+    let apps = std::path::Path::new(file!()).ancestors().nth(4).unwrap().join("apps/open");
+    let mut seen = 0;
+    for app in std::fs::read_dir(apps).unwrap().filter_map(|e| std::fs::read_to_string(e.ok()?.path().join("manifest.txt")).ok()) {
+        let p = Profile::parse(&app, Origin::Image);
+        for (key, taken) in [("tmp", &p.tmp), ("data", &p.shared)] {
+            let names: Vec<&str> = app.lines().filter_map(|l| l.split('#').next()?.split_once(':')).filter(|(k, _)| k.trim() == key).flat_map(|(_, r)| r.split_whitespace()).collect();
+            assert_eq!(taken.iter().map(String::as_str).collect::<Vec<_>>(), names, "{key}: of {app}");
+            seen += names.len();
+        }
+    }
+    assert!(seen > 20, "{seen}");
+}
+
 #[test]
 fn reserved_tmp_names() {
     let none = Profile::minimal(Origin::Other);
@@ -467,4 +501,18 @@ fn built_in_manifests_grant_what_the_apps_use() {
     // Settings reaches its saved networks; Home does not.
     assert_eq!(path_rule("settings", &settings, "/data/networks", true), Ok(()));
     assert_eq!(path_rule("home", &home, "/data/networks", false), Err(ENOENT));
+}
+
+/// "min-api:" is read as the other manifest lines are; an app that names no
+/// level, or not a number, runs on any system (manifest.rs `fits_api_level`).
+#[test]
+fn a_manifest_names_the_lowest_api_level_it_needs() {
+    assert_eq!(sysui::manifest_min_api("caps: net\nmin-api: 2\n"), 2);
+    assert_eq!(sysui::manifest_min_api("min-api:7 # the camera call\ncaps: net\n"), 7);
+    assert_eq!(sysui::manifest_min_api("  min-api : 3\n"), 3);
+    for none in ["", "caps: net\n", "min-api:\n", "min-api: two\n", "# min-api: 9\n", "min-api 4\n", "min-api: -1\n"] {
+        assert_eq!(sysui::manifest_min_api(none), 0, "{none:?}");
+    }
+    // The Sentinel ignores the line: it adds no power.
+    assert_eq!(installed("caps: net\nmin-api: 2\n").caps, installed("caps: net\n").caps);
 }

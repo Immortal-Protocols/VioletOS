@@ -103,6 +103,17 @@ fn score_folded(text: &str, query: &str) -> Option<(u8, usize)> {
     Some((3, gaps))
 }
 
+/// Where a hit stands among the others. In Studio what one opens by its name comes first: an app or a page of Settings that has the word before
+/// every note that has it, and before both of what only has its letters somewhere. (Return opens the first one: with a note called "Map" it
+/// would not be Maps any more. Before Studio all of them are in one row, by how well they fit.)
+fn order(id: usize, score: (u8, usize), studio: bool) -> (u8, (u8, usize), usize) {
+    (if studio { u8::from(id >= FIRST_NOTE) + if score.0 == 3 { 2 } else { 0 } } else { 0 }, score, id)
+}
+/// What it is of, if it is no app: a word beside its name.
+pub fn of(notes: &NoteIndex, id: usize) -> Option<&'static str> {
+    if notes.get(id).is_some() { Some("Notes") } else { page(id).map(|_| "Settings") }
+}
+
 pub fn rank(apps: &[App], names: &HashMap<String, String>, notes: &NoteIndex, query: &str, limit: usize) -> Vec<usize> {
     if query.chars().any(char::is_control) { return vec![]; }
     let q = fold(query.trim());
@@ -110,12 +121,13 @@ pub fn rank(apps: &[App], names: &HashMap<String, String>, notes: &NoteIndex, qu
 
     // Only keep as many hits as fit above the keyboard. The original launcher
     // index breaks ties, so hits do not jump as a HashMap changes order.
+    let studio = violet::faceplate::studio::on();
     let mut hits = Vec::with_capacity(limit + 1);
-    let mut add = |id, best| {
-        if let Some(score) = best {
-            let at = hits.partition_point(|&hit| hit < (score, id));
+    let mut add = |id, best: Option<(u8, usize)>| {
+        if let Some(own) = best.map(|score| order(id, score, studio)) {
+            let at = hits.partition_point(|&hit| hit < own);
             if at < limit {
-                hits.insert(at, (score, id));
+                hits.insert(at, own);
                 hits.truncate(limit);
             }
         }
@@ -139,7 +151,7 @@ pub fn rank(apps: &[App], names: &HashMap<String, String>, notes: &NoteIndex, qu
             }
         }
     }
-    hits.into_iter().map(|(_, id)| id).collect()
+    hits.into_iter().map(|(_, _, id)| id).collect()
 }
 
 /// Freeze the chosen destination across the drawer's dismissal animation.
@@ -282,6 +294,9 @@ mod tests {
 
     #[test]
     fn titles_compete_with_apps_and_pages_only_when_notes_is_visible() {
+        // (before Studio they do: `order`)
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
         let apps = [app("settings", "Settings"), app("maps", "Maps"), app("notes", "Notes")];
         let notes = NoteIndex::from((8, vec![
             (5, "Map".into()), (11, "A map".into()), (2, "Wi-Fi backup".into()), (6, "C++ [a.*]".into()),
@@ -298,6 +313,24 @@ mod tests {
         assert!(Target::resolve(&apps[..2], &notes, FIRST_NOTE).is_none());
         assert!(Target::resolve(&apps, &notes, FIRST_NOTE + 4).is_none());
         assert_eq!(label(&apps, &notes, FIRST_NOTE, true), ("Map · Notes".into(), "notes"));
+    }
+
+    /// In Studio what is opened by its name stands before the notes that have the word, and those before what only has its letters somewhere: nothing that fits is pushed out by that.
+    #[test]
+    fn in_studio_a_note_comes_after_the_apps_and_before_a_guess() {
+        use violet::faceplate::look;
+        let _look = look::hold_worn();
+        look::wear(look::settings_from(look::PHONE_BASE));
+        let apps = [app("settings", "Settings"), app("maps", "Maps"), app("notes", "Notes"), app("m", "Moving air pump"), app("n", "My app"), app("o", "Music, a playlist"), app("p", "Meta app")];
+        let notes = NoteIndex::from((8, vec![(5, "Map".into()), (11, "A map".into()), (2, "Wi-Fi backup".into()), (6, "Milk, apples".into())]));
+        let (names, note) = (HashMap::new(), |n: usize| FIRST_NOTE + n);
+        let found = rank(&apps, &names, &notes, "map", 8);
+        assert_eq!(found[..3], [1, note(0), note(1)], "{found:?}");
+        assert!(found[3..].iter().take(4).all(|id| *id < apps.len()) && found.last() == Some(&note(3)), "{found:?}");
+        assert_eq!(rank(&apps, &names, &notes, "map", 5)[..3], [1, note(0), note(1)]);
+        assert_eq!(rank(&apps, &names, &notes, "wif", 8), [ui::FIXED, note(2)]);
+        assert_eq!([1, ui::FIXED, note(0)].map(|id| of(&notes, id)), [None, Some("Settings"), Some("Notes")]);
+        look::wear(look::Settings::default());
     }
 
     #[test]

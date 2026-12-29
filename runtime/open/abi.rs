@@ -4,6 +4,26 @@
 //! (Python, Go, Rust, C, Zig, ...) uses these exact layouts directly—no
 //! VioletOS-specific FFI or SDK required.
 
+/// The API level: one number for the whole device ABI (the Linux calls the
+/// Open Runtime answers and the `/dev/violet` devices). It goes up by one
+/// whenever the ABI grows; nothing in it changes or goes away except in a
+/// breaking release (README "SDK and runtime policies"). An app reads it
+/// with the line `api` to /dev/violet/sys, answered `level=N`; a system
+/// from before API levels answers that line with an error, which is level 0.
+/// tools/abi_snapshot.py keeps what each level added (abi.levels) and
+/// `make test-unit` fails when this file and that record disagree.
+pub const API_LEVEL: u32 = 1;
+
+/// The commands of /dev/violet/sys that are part of the device ABI, by their
+/// first word: the ones an app from outside may count on. Every other
+/// command there is the system's own, for its built-in apps, and may change
+/// with the system. A new command is private until it is listed here, which
+/// takes a new API level like any other addition. tools/abi_snapshot.py
+/// checks that each of these is still answered (device.rs `system`).
+pub const SYS_COMMANDS: &[&str] = &[
+    "api", "consent", "device", "get", "haptic", "home", "location", "log", "multitouch", "python-fault", "running", "set", "time", "top",
+];
+
 pub const DEV_SCREEN: &str = "/dev/violet/screen";
 pub const DEV_AUDIO: &str = "/dev/violet/audio";
 pub const DEV_EVENTS: &str = "/dev/violet/events";
@@ -73,6 +93,8 @@ pub const AUDIO_IOC_CONFIG: u32 = 0x5610;
 /// With zero, opt into EVENT_MEDIA. A nonzero argument is the loss
 /// generation from EVENT_MEDIA, supplied on an explicit resume.
 pub const AUDIO_IOC_MEDIA: u32 = 0x5611;
+/// What this stream wrote and has not been heard is not to be heard: the sound ends now, not when the queue does. No argument.
+pub const AUDIO_IOC_DROP: u32 = 0x5612;
 pub const AUDIO_FMT_S16LE: u32 = 1;
 pub const AUDIO_FMT_F32LE: u32 = 2;
 
@@ -158,25 +180,32 @@ pub const EVENT_APP_API: u16 = 13;
 /// code 0: route lost, value = resume token. 1: volume, value = 0..15.
 /// 2: output (0 local, 1 wired, 2 Bluetooth). The remaining codes are AVRCP operation IDs 0x44, 0x46, 0x4b and 0x4c.
 pub const EVENT_MEDIA: u16 = 14;
+// (14 is the control sheet's on a branch of its own)
+/// The top edge has news (`top take`), or what an app said there was answered (`top answers`).
+pub const EVENT_TOP: u16 = 15;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;
 pub const KEY_HOME: u16 = 3;
-/// Sent to Home alone, with value 1, when the power key is held: it shows the
-/// power sheet. Short presses turn the screen off and on and reach no app.
+/// The power key: a press turns the screen off and on, held it brings the agent; no app hears of it.
 pub const KEY_POWER: u16 = 4;
 /// Capacitive fingerprint sensor button (down: value=1; up: x=gesture, value=hold_ms).
 pub const KEY_FINGER: u16 = 5;
 
 pub const LIFECYCLE_FOCUS_GAINED: i32 = 1;
+/// `code` of a FOCUS_GAINED for an application that is in front already: only the look (`fp.*`) is another one. (Home hears 1 and 2: moving.rs.)
+pub const FOCUS_LOOKS: u16 = 3;
 pub const LIFECYCLE_FOCUS_LOST: i32 = 2;
 pub const LIFECYCLE_QUIT: i32 = 3;
 /// App memory is low: free what you can (caches, buffers); sent once to apps behind (lifecycle.rs).
 pub const LIFECYCLE_LOW_MEMORY: i32 = 4;
 /// Refresh the installed app list after a successful installation or removal.
 pub const LIFECYCLE_APPS_CHANGED: i32 = 5;
-/// The shared Faceplate appearance changed. Value 6 is Home's landing event.
+/// The shared Faceplate appearance changed. Value 6 was Home's landing event (until a window no longer gave way in its tile). Home hears it
+/// when it may draw itself anew, those behind it whose pages wear the look after that, the others with Display's answer (turning.rs).
 pub const LIFECYCLE_CONFIG_CHANGED: i32 = 7;
+/// Home, in front or on its way there, opens its search (`home search`: the field in what is pulled down from the top edge was touched).
+pub const LIFECYCLE_SEARCH: i32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

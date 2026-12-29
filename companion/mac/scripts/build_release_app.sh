@@ -91,6 +91,7 @@ if [[ ! -d "$BUILT_APP" ]]; then
 fi
 
 /usr/bin/python3 "$SCRIPT_DIR/mac_whats_new.py" stamp-build --app "$BUILT_APP" --source-commit "$SOURCE_COMMIT"
+/usr/bin/python3 "$REPO_ROOT/tools/violet_symbols.py" archive-mac "$BUILT_APP" "$SOURCE_COMMIT"
 
 EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
 EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/mac-emulator}"

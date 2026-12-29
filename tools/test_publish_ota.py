@@ -237,6 +237,10 @@ class Publish(unittest.TestCase):
     SHIPPED = [("put", BUNDLE), ("put", FEED), ("verify", URL + BUNDLE), ("verify", URL + FEED)]
 
     def setUp(self):
+        # These transport and tagging fixtures predate source stamps.
+        policy = mock.patch.object(publish_ota.daily_release, "REQUIRE_DAILY_FOR_PUBLICATION", False)
+        policy.start()
+        self.addCleanup(policy.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.build = Path(tmp.name)

@@ -145,7 +145,7 @@ class AppBuild(unittest.TestCase):
         cls.initfs, cls.python = build_initfs, build_python
 
     def test_cached_python_uses_builder_api(self):
-        for module in ("violet", "violet_gpu"):
+        for module in ("violet", "violet_gpu", "violet_list"):
             api = f"lib/python3.12/{module}.py"
             cache = f"lib/python3.12/__pycache__/{module}.cpython-312.pyc"
             files = {"bin/python3": (b"interpreter", 0o100755), api: (b"old", 0o100644), cache: (b"old", 0o100644)}

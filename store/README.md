@@ -1,0 +1,96 @@
+# Store publication and recovery
+
+The production public keys are pinned in this directory. Files under
+`tests/` contain synthetic examples only. Use OpenSSL 3 or later.
+
+## Review and custody
+
+**Reviewed requires the [Violet Docker build](../docs/store-releases.md#store-verification).**
+Use a trusted VioletOS revision and run
+`python3 tools/store_build.py verify OWNER/REPO TAG` yourself. Match its numeric
+owner and repository, commit and digest to the source and exact download you
+reviewed. Inspect the app’s Cargo.lock and dependency changes, including any
+build scripts and procedural macros in registry crates. Include the successful output and trusted VioletOS revision in the
+verdict PR. Only after completing the other checks below, copy the output
+into `reviewed` with the review date. The payload tool requires the matching
+`docker` evidence as documentation. It cannot authenticate that evidence, so
+the signer must check it independently. Revocations need no build.
+
+The initial signed set is empty. A maintainer must check the source,
+the exact release binary and its SHA-256, its permissions and its observed
+behavior before assigning Reviewed. Document the reviewer, date, numeric
+repository ID, digest, findings and supporting evidence in the verdict PR.
+Each new digest needs its own review. Reviewed is no guarantee of safety.
+
+## Release gates
+
+1. The project owner holds the P-256 verdict key in a local Keychain,
+   outside CI. Sign verdicts manually. Keep the key non-exportable.
+   If lost or compromised, suspend signing and ship a replacement public
+   pin through an OS update. Preserve prior blocks and sequence history.
+2. Check `verdicts.json` by hand and
+   increment its independent sequence for any change. A reviewed entry
+   has a numeric repo_id, a lowercase SHA-256 and a date. A block has a
+   reason and either a repo_id or a SHA-256. Blocks accumulate permanently.
+   Run `python3 tools/store_index.py verdict-payload PATH` on the reviewed
+   revision. Sign those exact bytes with ECDSA P-256 and SHA-256, committing
+   the DER signature as hex in `verdicts.sig`. Date and reason are public
+   review notes in git. Only decisions are included in the signature.
+3. The two image pins are hex, a 32-byte Ed25519 public key in `index.pub`
+   and an uncompressed 65-byte P-256 point in `verdict.pub`. The CI key is
+   the Ed25519 PEM in the main-only github-pages environment secret
+   STORE_INDEX_KEY. Only the signing step receives it. Never put the
+   offline key in GitHub. Coordinate pin changes with OS delivery.
+4. Rehearse a combined artifact before enabling clients. The single
+   Missions workflow runs from main. Keep MISSIONS_OWNS_PAGES=true.
+   STORE_INDEX_ENABLED=true adds hourly Store builds to existing daily and
+   issue updates. Stage the pins, signed decisions, environment and first
+   manual run together. A manual dispatch defaults to inspection only.
+   Use bootstrap only on the first run, when the index returns 404. Check
+   missions.json, store-index.json and store-index.json.sig before a
+   separately authorized deployment. After bootstrap, never reset a lost
+   index to sequence 1. Restore the last verified combined artifact first.
+   Once pinned, disabling publication fails the build to avoid erasing
+   Store data. A failed build leaves the prior site intact.
+
+## Wire format and trust
+
+The detached 64-byte Ed25519 signature covers the exact UTF-8 JSON bytes,
+including the trailing newline. Schema 1 uses a positive increasing sequence,
+generated_at and expires in Unix seconds (48 hours), apps, names, and an
+embedded verdicts object with hex body and signature. The test catalogue is
+a complete example. Names are seeded by numeric repository ID and extended
+from the previous signed file, including absent repositories. Collisions
+receive numeric suffixes. A proposed reservation in names.json must agree
+with every prior assignment. Preserve that map during disaster recovery.
+
+The offline body starts with VVT1, u64 sequence, u16 reviewed count, u16
+blocked count, all little endian. Each group is sorted by record bytes,
+up to 512 records total. Each record is a u64 repository and 32 digest
+bytes. Zero denotes the absent field on a block. Runtime uses the existing
+BearSSL verifier independently of the ring reader. It commits the highest
+accepted decisions with the authenticated app directory. A failed write
+retains stricter decisions in memory and must be retried. The last durable
+set survives restart. Older, conflicting or incomplete sets cannot lift a
+known block. Offline devices cannot know about a new block until refresh.
+
+The builder paginates public topic search and examines the latest eight
+release records. It excludes drafts, prereleases, binaries without GitHub
+SHA-256 and malformed manifests. It reads only VMF1 or VBDL metadata and
+caches by digest. A live test of the Hypernova v0.1.0 ELF returned 206 for
+bytes 0–63 after redirects. Missing ranges, network errors, partial search
+(including the 1,000-result ceiling), bad signatures or a file above 2 MiB
+abort publication. Investigate failed runs and stale Pages before changing
+limits. Watch the [Pages bandwidth limit](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits)
+and [scheduled workflow inactivity](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+The installer still resolves and verifies the downloaded artifact and its
+actual manifest. Listing metadata cannot grant an update or a capability.
+
+Run `VIOLET_TEST_DOCKER=1 python3 tools/test_store_build.py` with Docker available
+to exercise the real publisher and reviewer with both the SDK fallback and
+an app-owned lockfile. The latter downloads crates from crates.io.
+The default host tests use fixtures and need no Docker daemon.
+
+Run `python3 tools/test_store_index.py`, `python3 tools/test_missions_index.py`,
+`cargo test --manifest-path apps/Cargo.toml -p violet --features store-index store_index`
+and `make test-integration` without production credentials.

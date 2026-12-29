@@ -491,6 +491,10 @@ class PublishOtaS3GuardTests(unittest.TestCase):
     """End-to-end overwrite-protection tests for `tools/publish_ota.py` against MockR2S3Server."""
 
     def setUp(self) -> None:
+        # These transport and tagging fixtures predate source stamps.
+        policy = mock.patch.object(publish_ota.daily_release, "REQUIRE_DAILY_FOR_PUBLICATION", False)
+        policy.start()
+        self.addCleanup(policy.stop)
         sleep_patch = mock.patch.object(r2_guard.time, "sleep", return_value=None)
         sleep_patch.start()
         self.addCleanup(sleep_patch.stop)
@@ -829,6 +833,10 @@ class PublishOtaCfCliGuardTests(unittest.TestCase):
     """Overwrite-protection tests for `tools/publish_ota.py` via local mock `cf` CLI."""
 
     def setUp(self) -> None:
+        # These transport and tagging fixtures predate source stamps.
+        policy = mock.patch.object(publish_ota.daily_release, "REQUIRE_DAILY_FOR_PUBLICATION", False)
+        policy.start()
+        self.addCleanup(policy.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

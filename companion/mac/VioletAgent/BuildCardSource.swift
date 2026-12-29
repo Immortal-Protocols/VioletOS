@@ -1,5 +1,86 @@
 import Foundation
 
+/// Why a build failed, read from what tools/agent_build.py (or cargo itself) printed: one line for the owner, and
+/// the errors for whoever fixes them. Every reader of a failed build goes through here, so the card and the agent
+/// never see different errors, or only the end of the output, which is warnings and "could not compile".
+struct BuildFailure: Equatable {
+    /// the first error in one line: "mismatched types: expected `&str`, found `i32` (src/main.rs line 4)"
+    let summary: String
+    /// the errors, whole, bounded for a model's context
+    let diagnostics: String
+    /// this Mac lacks a tool the build needs: nothing in the app's source can fix it
+    var setup = false
+
+    /// opens a failed card; what follows is the reason, never an activity line to hide (AgentActivity.technical)
+    static let lead = "It didn’t pass its check: "
+    /// what is said aloud, where compiler errors do not belong
+    static let spoken = "The app didn’t build. The errors are on its card in Violet Agent."
+    static let repair = "Fix the errors above in the app’s source, then build it again."
+    static let noRepair = "This Mac’s build tools aren’t ready. Changing the app’s source won’t help: tell the owner."
+    private static let mostOnCard = 4_000
+
+    init(summary: String, diagnostics: String, setup: Bool = false) {
+        self.summary = summary; self.diagnostics = diagnostics; self.setup = setup
+    }
+
+    /// `stdout` can hold both streams, as a shell or a merged pipe gives them.
+    init(stdout: String, stderr: String = "") {
+        let fields = BuildCardSource.lastJSONLine(from: stdout) ?? [:]
+        let output = stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stdout : stderr
+        let said = output.components(separatedBy: "\n").filter {
+            !($0.hasPrefix("{") && BuildCardSource.lastJSONLine(from: $0)?["ok"] != nil)
+        }.joined(separator: "\n")
+        diagnostics = BuildCardSource.compilerFeedback(said).trimmingCharacters(in: .whitespacesAndNewlines)
+        let reported = (fields["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        summary = reported.isEmpty ? Self.firstError(in: diagnostics) : reported
+        setup = fields["setup"] as? Bool ?? false
+    }
+
+    /// Older build tools, and cargo run directly, give no summary of their own.
+    private static func firstError(in text: String) -> String {
+        let lines = text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        // a traceback ends with its error
+        guard var line = lines.first?.hasPrefix("Traceback") == true ? lines.last : lines.first else {
+            return "The build tools gave no reason."
+        }
+        if let r = line.range(of: #"^error(\[\w+\])?: "#, options: .regularExpression) { line.removeSubrange(r) }
+        return line.count > 160 ? String(line.prefix(159)) + "…" : line
+    }
+
+    /// What the card keeps: the line it shows, then the errors for its Details.
+    var card: String {
+        let more = diagnostics.count > Self.mostOnCard ? String(diagnostics.prefix(Self.mostOnCard)) + "\n[more errors not shown]" : diagnostics
+        return Self.lead + summary + (more.isEmpty || more == summary ? "" : "\n\n" + more)
+    }
+
+    /// What the agent that asked for the build reads.
+    var forAgent: String {
+        summary + (diagnostics.isEmpty || diagnostics == summary ? "" : "\n\n" + diagnostics)
+            + "\n\n" + (setup ? Self.noRepair : Self.repair)
+    }
+
+    /// The failure inside a tool's answer (`emulator_apps_build`), or nil when it says anything else.
+    init?(toolResponse response: [String: Any]) {
+        guard response["success"] as? Bool == false,
+              let text = (response["contentItems"] as? [[String: Any]])?.first?["text"] as? String,
+              let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              json["errorCode"] as? String == "build_failed", var said = json["error"] as? String else { return nil }
+        setup = said.hasSuffix(Self.noRepair)
+        for advice in [Self.repair, Self.noRepair] where said.hasSuffix(advice) { said.removeLast(advice.count) }
+        let parts = said.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n\n")
+        summary = parts[0]
+        diagnostics = parts.dropFirst().joined(separator: "\n\n")
+    }
+
+    /// `./build NAME` run in a shell: the app it was for, and its failure (nil: it built). Nil for any other command.
+    static func shell(_ output: String) -> (name: String, failure: BuildFailure?)? {
+        guard let fields = BuildCardSource.lastJSONLine(from: output), let ok = fields["ok"] as? Bool,
+              let name = fields["name"] as? String, !name.isEmpty,
+              ok ? fields["path"] is String : fields["error"] is String else { return nil }
+        return (name, ok ? nil : BuildFailure(stdout: output))
+    }
+}
+
 /// The single file returned by the writer. Only the app supplies Cargo metadata.
 struct BuildCardSource {
     typealias Language = AppLanguagePolicy.Language
@@ -141,6 +222,7 @@ struct BuildCardSource {
         let first = lines.firstIndex {
             let line = $0.trimmingCharacters(in: .whitespaces)
             return line.hasPrefix("error[") || line.hasPrefix("error:") || line.hasPrefix("Traceback")
+                || line.contains(": error: ") || line.contains(": fatal error: ")
         } ?? 0
         let diagnostic = lines[first...].joined(separator: "\n")
         guard diagnostic.count > 12_000 else { return diagnostic }

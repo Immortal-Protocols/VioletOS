@@ -193,7 +193,7 @@ A pattern starts before Power answers, and each step's end is Power's own deadli
 
 ## The power key
 
-The [Open Runtime](../../runtime/open/README.md) polls the key every 40 ms and decides what a press means ([power.rs](../../runtime/open/power.rs), [lock.rs](../../runtime/open/lock.rs)). A short press turns the screen off and the next turns it on; with a passcode set, screen off locks the phone (the trusted UI's lock screen). Holding the key (0.8 s) brings Home's power sheet, **Power off** or **Cancel**; Settings › Power has **Power off** too. Before power off the Open Runtime writes every changed `/data` file back to Storage. On the handset the key is MT6357 TOPSTATUS bit 1 (untested on hardware); in QEMU it is the viewer's P key, which also raises wake line 0.
+The [Open Runtime](../../runtime/open/README.md) polls the key every 40 ms and decides what a press means ([power.rs](../../runtime/open/power.rs), [lock.rs](../../runtime/open/lock.rs)). A short press turns the screen off and the next turns it on; with a passcode set, screen off locks the phone (the trusted UI's lock screen). Holding the key brings the agent; **Restart** and **Power off** are in Settings › About, which asks first. Before power off the Open Runtime writes every changed `/data` file back to Storage. On the handset the key is MT6357 TOPSTATUS bit 1 (untested on hardware); in QEMU it is the viewer's P key, which also raises wake line 0.
 
 ## Tests
 

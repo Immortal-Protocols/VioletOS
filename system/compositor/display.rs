@@ -147,6 +147,14 @@ pub trait Hardware {
     fn scanout_double_buffered(&self) -> bool {
         false
     }
+    /// Which of the two scanout buffers is written next (a board with one: the first).
+    fn scanout_back(&self) -> usize {
+        0
+    }
+    /// Down to which row that one holds an overlay as it was printed there, transparent where nothing was: below that nothing is known of it.
+    fn overlay_known(&self) -> u32 {
+        0
+    }
     /// Whether the back scanout buffer is free to accept new pixels right now.
     fn scanout_ready(&self) -> bool {
         true
@@ -389,6 +397,10 @@ pub struct Compositor {
     /// A staged app flip that must latch with the matching Agent mask.
     /// Its flip deadline starts only once both planes can be armed.
     pub pair_overlay: bool,
+    /// The glass keeps the surface it shows, and what the Open Runtime hands over waits (in `pending`) until this is over (`let_go`): her page
+    /// while the black is still on its way over the glass, the application under her while she still sinks into it. No picture is copied for it
+    /// and no layer goes off. The runtime goes on drawing into the surface that waits: nothing reads that yet.
+    held: bool,
     /// Surfaces put on the layer at the end of a frame, and those put on it
     /// late, without the end-of-frame signal (FLIP_LATE_MS).
     pub flips: u32,
@@ -430,6 +442,7 @@ impl Compositor {
             pending: None,
             spare: None,
             pair_overlay: false,
+            held: false,
             flips: 0,
             late_flips: 0,
             top_wanted: false,
@@ -459,14 +472,18 @@ impl Compositor {
     /// The surface the Open Runtime may draw into (the one Display neither
     /// copies from nor shows), and whether it may now.
     pub fn back(&self) -> Back {
-        let shown = self.pending.map(|(b, _)| b).or(self.front).unwrap_or(1);
-        let (ready, layer) = (self.pending.is_none(), self.layer.is_some());
+        // (while the glass is held nothing that is handed over is shown, or read: there is always one to draw into)
+        let held = self.held && self.front.is_some();
+        let next = self.pending.map(|(b, _)| b);
+        let shown = next.filter(|_| !held || self.spare.is_some()).or(self.front).unwrap_or(1);
+        let (ready, layer) = (held || next.is_none(), self.layer.is_some());
         match self.spare {
-            None => Back { buf: 1 - shown, ready, layer, early: false, spare: None },
-            Some(s) if !ready => Back { buf: s, ready, layer, early: true, spare: None },
+            None => Back { buf: 1 - (shown & 1), ready, layer, early: false, spare: None },
+            Some(s) if next.is_some() => Back { buf: s, ready, layer, early: !ready, spare: None },
             Some(s) => Back { buf: 3 - shown - s, ready, layer, early: false, spare: Some(s) },
         }
     }
+
     /// `buf` is handed over, after what is shown now: the third is spare.
     pub fn paired(&mut self, hw: &impl Hardware, buf: usize) {
         if hw.open_surfaces() == 3 {
@@ -480,6 +497,10 @@ impl Compositor {
     /// The Open Runtime handed over surface `buf` with its next frame.
     fn hand_over(&mut self, hw: &mut impl Hardware, buf: usize) {
         self.paired(hw, buf);
+        if self.held && self.front.is_some_and(|f| f != buf) {
+            self.pending = Some((buf, hw.ticks()));
+            return;
+        }
         match self.layer {
             // On the layer at the end of the panel's frame; the layer reads
             // the front surface until then.
@@ -497,6 +518,25 @@ impl Compositor {
                 }
             }
         }
+    }
+
+    /// The glass keeps the surface it shows from here on. (Without one there is nothing to keep. One that waits for the panel already is on its
+    /// way there: then this begins once it is.)
+    pub fn hold(&mut self) {
+        self.held |= self.front.is_some() && self.pending.is_none();
+    }
+    /// What the glass shows is held.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+    /// It is over: what waits goes on the glass, all of it, at the panel's next frame (or is copied there with the next composition).
+    pub fn let_go(&mut self, hw: &mut impl Hardware) {
+        if !core::mem::take(&mut self.held) {
+            return;
+        }
+        let Some((buf, _)) = self.pending.take() else { return };
+        self.scene.damage.add(self.scene.client_region());
+        self.hand_over(hw, buf);
     }
 
     /// Surface `buf` is on the glass (shadow registers latched it). That is not
@@ -531,7 +571,7 @@ impl Compositor {
             self.flips = self.flips.wrapping_add(1);
             self.late_flips = self.late_flips.wrapping_add(1);
         }
-        if self.pair_overlay {
+        if self.pair_overlay || self.held {
             return false;
         }
         let Some((buf, since)) = self.pending else { return false };
@@ -727,6 +767,11 @@ impl Compositor {
 
     /// The same, each rectangle's rows written in the order of the panel's beam.
     pub fn compose_open_with<H: Hardware>(&mut self, hw: &mut H, beam: Beam<H>) {
+        // (what has changed is in the surface that waits: `let_go` composes all of it)
+        if self.held && self.pending.is_some() {
+            self.scene.damage.clear();
+            return;
+        }
         let Some(buf) = self.pending.map(|(b, _)| b).or(self.front) else {
             // Nothing handed over yet: scanout keeps what it shows.
             self.scene.damage.clear();
@@ -814,7 +859,7 @@ impl Compositor {
     /// The app's own pixels on rows `0..rows` again, from its surface (the band is drawn
     /// over them anew: what was drawn there before must not show through twice).
     pub fn recopy_top(&mut self, hw: &mut impl Hardware, rows: u32) -> bool {
-        let Some(buf) = self.pending.map(|(b, _)| b).or(self.front) else { return false };
+        let Some(buf) = self.shown_buf() else { return false };
         let r = Rect::new(0, 0, W, rows.min(H));
         let t0 = hw.ticks();
         // by the processor, never the GPU's copy: the band is printed over these rows by the
@@ -833,6 +878,9 @@ impl Compositor {
 
     /// The surface the app's latest frame is in (what is given back from).
     pub fn shown_buf(&self) -> Option<usize> {
+        if self.held {
+            return self.front;
+        }
         self.pending.map(|(b, _)| b).or(self.front)
     }
 
@@ -844,7 +892,7 @@ impl Compositor {
 
     /// The app's own pixels in `r` again, by the processor (the droplet is drawn over them).
     pub fn recopy(&mut self, hw: &mut impl Hardware, r: Rect) -> bool {
-        let Some(buf) = self.pending.map(|(b, _)| b).or(self.front) else { return false };
+        let Some(buf) = self.shown_buf() else { return false };
         let r = r.intersect(&SCREEN);
         if r.is_empty() {
             return false;

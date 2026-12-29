@@ -9,7 +9,7 @@ enum AppSlug {
     static let builtIn: Set<String> = [
         "abi64", "agent", "arcade", "bitchat", "c64", "calculator", "chess", "community", "compass", "health",
         "home", "hypernova", "ladybird", "maps", "meld", "missions", "moonlander", "music", "myviolet", "notes",
-        "pixels", "recorder", "settings", "store", "launcher", "shield", "violet3d", "wireguard",
+        "pixels", "recorder", "settings", "store", "topedge", "launcher", "shield", "violet3d", "wireguard",
     ]
 
     static let maxLength = 12

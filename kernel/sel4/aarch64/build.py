@@ -31,6 +31,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from plain_path import plain
 import violet_build_cas as cas
+import violet_symbols as symbols
 import violet_toolchain as tc
 BOARD = ROOT / "platform/sel4/board"
 MANIFEST = HERE / "delta.json"
@@ -239,7 +240,7 @@ def _kernel_cas_key(manifest, parent, target, stock, clang_bin, py):
         BOARD / "wifi/table.h", BOARD / "wifi/invoke.h", BOARD / "wifi/power.h",
     ]
     parts = [
-        "kernel64-v1",
+        "kernel64-v1", str(symbols.enabled()),
         target,
         cores(target),
         GIC_FRAMES["VIOLET_GIC_FRAMES"],
@@ -439,7 +440,7 @@ def build(out, target="qemu", stock=None):
             (out / "kernel").mkdir(exist_ok=True)
             subprocess.run([
                 str(cmake_bin or "cmake"), "-GNinja", "-S", src, "-B", kernel, "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
-                "-DTRIPLE=aarch64-none-elf", "-DPYTHON3=" + str(py), "-DKernelPlatform=ellis",
+                symbols.kernel_flags(src), "-DTRIPLE=aarch64-none-elf", "-DPYTHON3=" + str(py), "-DKernelPlatform=ellis",
                 "-DKernelSel4Arch=aarch64", "-DKernelIsMCS=OFF", "-DKernelPrinting=OFF",
                 "-DKernelDebugBuild=OFF", "-DKernelVerificationBuild=OFF",
                 "-DKernelArmExportVCNTUser=ON", "-DKernelArmExportPTMRUser=OFF",

@@ -355,9 +355,9 @@ mod imp {
             let focused = self.focused;
             // Its file is on the volume: asked while Storage commits, the answer
             // comes after the commit, and every app's calls wait with this loop.
-            // The pass after the commit asks again.
+            // The pass after the commit asks again. (As the band knows it: the file is read once, not many times a second for the Mac's window.)
             if !data::waiting() && !data::wanted() {
-                self.shm.paired = self.agent_paired();
+                self.shm.paired = trusted_ui::paired_as_known(|| self.agent_paired());
             }
             let paired = self.shm.paired;
             let agent_on = self.agent_on();

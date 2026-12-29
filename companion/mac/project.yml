@@ -120,6 +120,7 @@ targets:
           CODE_SIGN_IDENTITY: "-"
           DEVELOPMENT_TEAM: ""
         Release:
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           COPY_PHASE_STRIP: YES

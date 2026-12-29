@@ -63,7 +63,7 @@ fn an_app_gets_its_own_touches_and_none_from_the_band() {
 fn an_app_may_not_give_the_systems_sys_commands() {
     let mut w = phone();
     let probe = w.open_app("uiprobe");
-    for line in ["bench press 360 800 1", "set relay 10.0.0.1:1", "notifications", "passcode off", "passcode set"] {
+    for line in ["bench press 360 800 1", "set relay 10.0.0.1:1", "notifications", "passcode off", "passcode set", "incident details", "incident clear"] {
         let answer = w.app(probe).sys(line);
         assert!(answer.starts_with("error"), "an app was allowed: '{line}' -> {answer:?}");
     }
@@ -78,6 +78,21 @@ fn an_app_may_not_give_the_systems_sys_commands() {
     let settings = w.open_app("settings");
     w.front(None);
     assert_eq!(w.app(settings).sys("passcode set"), "error not allowed");
+}
+
+#[test]
+fn only_trusted_settings_in_front_can_request_problem_details() {
+    let mut w = phone();
+    let settings = w.open_app("settings");
+    for action in ["incident details", "incident clear"] {
+        assert!(w.rt.ui_may(settings, action).is_ok());
+        w.front(None);
+        assert!(w.rt.ui_may(settings, action).is_err());
+        w.front(Some(settings));
+    }
+    assert_eq!(w.app(settings).sys("passcode set"), "ok");
+    w.settle();
+    assert!(w.rt.ui_may(settings, "incident details").is_err());
 }
 
 #[test]
@@ -156,6 +171,27 @@ fn a_prompt_takes_the_touches_and_the_screen_and_only_the_user_answers_it() {
     assert_eq!(w.mode(), Mode::App);
 }
 
+/// Outside Studio a question is a box over part of each row. On a board with
+/// two print buffers it may be drawn into the one that is behind; the rows
+/// copied over at the commit must not take the box away again.
+#[test]
+fn a_question_stays_on_a_print_buffer_that_was_behind() {
+    use crate::display::scene::{Damage, Rect, H, W};
+    let mut w = phone();
+    w.install("recorder", "caps: mic\n");
+    let app = w.open_app("recorder");
+    w.present(app, RED);
+    let mut stale = Damage::new();
+    stale.add(Rect::new(0, 0, W, H));
+    crate::display::with(|_, b| b.behind = Some((stale, b.screen.clone())));
+    assert_eq!(w.app(app).sys("consent mic"), "pending");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
+    assert_eq!(w.screen.pixel(360, 700), PANEL, "the last frame was copied over the question");
+    w.answer_prompt(true);
+    assert_eq!(w.app(app).sys("consent mic"), "allow");
+}
+
 /// (9 Dec) An app of the image that asks (Compass, where you are: the one thing the image's apps
 /// are asked about) gives Display its picture's name and why it asks, in its manifest's words,
 /// with the prompt; an app the agent installed gives neither.
@@ -184,6 +220,8 @@ fn an_image_apps_prompt_says_why_in_its_manifests_words() {
 #[test]
 fn installed_clients_consent_to_network_access_independently() {
     let mut w = phone();
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     for (name, allow) in [("sketchfeed", true), ("scorekeeper", false)] {
         w.install(name, "caps: net\n");
         let app = w.open_app(name);
@@ -328,4 +366,18 @@ fn usb_serial_permission_is_per_app_and_distinct_from_screen_capture() {
         assert_eq!(w.app(app).holds(Cap::UsbSerial), allow);
         assert!(!w.app(app).holds(Cap::Camera));
     }
+}
+
+#[test]
+fn night_light_preferences_survive_reboot() {
+    let mut w = phone();
+    let settings = w.open_app("settings");
+    for line in ["set fp.nightAdaptive 1", "set fp.nightWhen 21:45-07:30", "set fp.nightPause 1"] {
+        assert_eq!(w.app(settings).sys(line), "ok");
+    }
+    let mut w = w.reboot();
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("get fp.nightAdaptive"), "1");
+    assert_eq!(w.app(settings).sys("get fp.nightWhen"), "21:45-07:30");
+    assert_eq!(w.app(settings).sys("get fp.nightPause"), "1");
 }

@@ -1,8 +1,4 @@
-//! Direct GitHub catalog discovery, ELF release download, verification, and
-//! on-device installation via `/dev/violet/sys` (`install-app`).
-//!
-//! Uses only `std` + `violet::http` (rustls + webpki-roots) so `store` adds
-//! zero external crates to `boot.img`.
+//! Signed Store discovery and GitHub artifact resolution for the image installer.
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,6 +6,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 pub mod versions;
+pub mod index;
 mod single_app;
 
 pub const SEARCH_URL: &str =
@@ -56,11 +53,17 @@ pub enum RepoKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteRepo {
+    pub preview: Option<index::Preview>,
     pub full_name: String,
     pub name: String,
     pub owner: String,
     pub description: String,
     pub stars: u32,
+    pub forks: u32,
+    /// The day it was put there, YYYY-MM-DD.
+    pub created: String,
+    /// When its code changed last, seconds since 1970; 0: not known.
+    pub pushed: i64,
     pub topics: Vec<String>,
     pub default_branch: String,
     pub pkg_id: String,
@@ -88,7 +91,8 @@ pub struct ReleaseAsset {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallStage {
     Checking,
-    Downloading,
+    /// So many hundredths of it are here (0 where its length is not known).
+    Downloading(u8),
     Installing,
 }
 
@@ -99,9 +103,12 @@ pub enum InstallOutcome {
         pkg_id: String,
         receipt_saved: bool,
     },
+    /// `undo`: it can be taken back for two minutes (runtime/open/manifest.rs), with its receipt.
     Uninstalled {
         key: String,
         pkg_id: String,
+        undo: bool,
+        receipt: Option<versions::Receipt>,
     },
     NoRelease {
         key: String,
@@ -119,6 +126,8 @@ pub enum WorkerMsg {
     Versions { key: String, result: Result<Vec<versions::Version>, String> },
     InstallProgress { key: String, stage: InstallStage },
     InstallDone(InstallOutcome),
+    /// What is on the phone, read on a thread of its own: the how manieth reading it is.
+    Things(u64, Box<crate::Things>),
 }
 
 // ---------------------------------------------------------------- repository & package naming
@@ -234,6 +243,7 @@ pub fn derive_title(repo_name: &str, pkg_id: &str) -> String {
         "violetcity" => return "Violet City".into(),
         "wifispeed" => return "WifiSpeed".into(),
         "app-store" => return "Violet App Store".into(),
+        "pdfreader" => return "PDF Reader".into(),
         _ => {}
     }
     let cleaned = repo_name
@@ -853,6 +863,13 @@ fn valid_download_url(url: &str) -> bool {
         && !path.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// The day of a time as GitHub writes it, or nothing.
+fn date_of(value: Option<&json::Val>) -> String {
+    let day = value.and_then(|v| v.as_str()).and_then(|t| t.get(..10)).unwrap_or("");
+    let sound = day.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+    if sound { day.to_string() } else { String::new() }
+}
+
 pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
     let root = json::parse(bytes).map_err(|_| "Malformed GitHub JSON".to_string())?;
     let items = root
@@ -876,6 +893,9 @@ pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
             .get("stargazers_count")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
+        let forks = item.get("forks_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let created = date_of(item.get("created_at"));
+        let pushed = crate::made::seconds(item.get("pushed_at").and_then(|v| v.as_str()).unwrap_or(""));
         let default_branch = item
             .get("default_branch")
             .and_then(|v| v.as_str())
@@ -893,11 +913,15 @@ pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
         let kind = classify_kind(&name, &pkg_id, &description, &topics);
         let title = derive_title(&name, &pkg_id);
         out.push(RemoteRepo {
+            preview: None,
             full_name: full_name.to_string(),
             name,
             owner,
             description,
             stars,
+            forks,
+            created,
+            pushed,
             topics,
             default_branch,
             pkg_id,
@@ -905,10 +929,11 @@ pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
             kind,
         });
     }
+    // (of two that go by one name on a phone, the newer stands first and is the one that is listed)
+    out.sort_by(|a, b| b.stars.cmp(&a.stars).then_with(|| b.created.cmp(&a.created)));
     Ok(out)
 }
 
-#[cfg(test)]
 pub fn pick_release_asset(
     releases_json: &[u8],
     pkg_id: &str,
@@ -942,6 +967,10 @@ fn select_release_asset<T>(
         if rel.get("draft") == Some(&json::Val::Bool(true)) { continue; }
         if installed.is_some_and(|at| index > at) { break; }
         let report = |error: String| {
+            // Nothing to retry: the phone's system is older than the release asks for.
+            if error.starts_with(versions::NEEDS_NEWER) {
+                return error;
+            }
             if updating {
                 format!("Could not verify release; installed version kept ({error}). Retry Update.")
             } else {
@@ -964,6 +993,53 @@ fn select_release_asset<T>(
     Ok(None)
 }
 
+fn asset_score(name: &str, size: u64, pkg_lower: &str, arch: TargetArch) -> Option<(i32, AssetKind)> {
+    let lower = name.to_ascii_lowercase();
+    let kind = if lower.ends_with(".vbdl") {
+        if size > MAX_BUNDLE_BYTES as u64 {
+            return None;
+        }
+        AssetKind::Vbdl
+    } else if lower.ends_with(".elf") {
+        if size > MAX_ELF_BYTES as u64 {
+            return None;
+        }
+        AssetKind::Elf
+    } else {
+        return None;
+    };
+    let is_arm64 = lower.contains("aarch64") || lower.contains("arm64");
+    let is_arm32 = lower.contains("armv7")
+        || lower.contains("arm32")
+        || lower.contains("armhf")
+        || lower.contains("aarch32");
+    let is_x86 = lower.contains("x86_64") || lower.contains("amd64");
+    if is_x86 {
+        return None;
+    }
+    match arch {
+        TargetArch::Aarch64 if is_arm32 && !is_arm64 => return None,
+        TargetArch::Armv7 if is_arm64 && !is_arm32 => return None,
+        _ => {}
+    }
+    let mut score = 6i32;
+    match arch {
+        TargetArch::Aarch64 if is_arm64 => score += 10,
+        TargetArch::Armv7 if is_arm32 => score += 10,
+        _ => {}
+    }
+    if kind == AssetKind::Vbdl {
+        score += 1;
+    }
+    if lower.contains("violet") {
+        score += 3;
+    }
+    if lower == pkg_lower || lower.starts_with(pkg_lower) {
+        score += 4;
+    }
+    Some((score, kind))
+}
+
 fn pick_asset_in_release(rel: &json::Val, pkg_id: &str, arch: TargetArch) -> Result<Option<ReleaseAsset>, String> {
     let pkg_lower = pkg_id.to_ascii_lowercase();
     let Some(assets) = rel.get("assets").and_then(|v| v.as_arr()) else {
@@ -980,49 +1056,7 @@ fn pick_asset_in_release(rel: &json::Val, pkg_id: &str, arch: TargetArch) -> Res
         if name.is_empty() || !valid_download_url(url) || size == 0 {
             continue;
         }
-        let lower = name.to_ascii_lowercase();
-        let kind = if lower.ends_with(".vbdl") {
-            if size > MAX_BUNDLE_BYTES as u64 {
-                continue;
-            }
-            AssetKind::Vbdl
-        } else if lower.ends_with(".elf") {
-            if size > MAX_ELF_BYTES as u64 {
-                continue;
-            }
-            AssetKind::Elf
-        } else {
-            continue;
-        };
-        let is_arm64 = lower.contains("aarch64") || lower.contains("arm64");
-        let is_arm32 = lower.contains("armv7")
-            || lower.contains("arm32")
-            || lower.contains("armhf")
-            || lower.contains("aarch32");
-        let is_x86 = lower.contains("x86_64") || lower.contains("amd64");
-        if is_x86 {
-            continue;
-        }
-        match arch {
-            TargetArch::Aarch64 if is_arm32 && !is_arm64 => continue,
-            TargetArch::Armv7 if is_arm64 && !is_arm32 => continue,
-            _ => {}
-        }
-        let mut score = 6i32;
-        match arch {
-            TargetArch::Aarch64 if is_arm64 => score += 10,
-            TargetArch::Armv7 if is_arm32 => score += 10,
-            _ => {}
-        }
-        if kind == AssetKind::Vbdl {
-            score += 1;
-        }
-        if lower.contains("violet") {
-            score += 3;
-        }
-        if lower == pkg_lower || lower.starts_with(&pkg_lower) {
-            score += 4;
-        }
+        let Some((score,kind)) = asset_score(name,size,&pkg_lower,arch) else { continue };
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
             best = Some((
                 score,
@@ -1065,10 +1099,15 @@ pub fn encode_cache(repos: &[RemoteRepo]) -> String {
         json::push_escaped(&mut out, &r.name);
         out.push_str(",\"owner\":");
         json::push_escaped(&mut out, &r.owner);
-        let desc: String = r.description.chars().take(120).collect();
+        let desc: String = r.description.chars().take(240).collect();
         out.push_str(",\"description\":");
         json::push_escaped(&mut out, &desc);
-        out.push_str(&format!(",\"stars\":{}", r.stars));
+        out.push_str(&format!(",\"stars\":{},\"forks\":{}", r.stars, r.forks));
+        out.push_str(",\"created\":");
+        json::push_escaped(&mut out, &r.created);
+        out.push_str(&format!(",\"pushed\":{}", r.pushed));
+        out.push_str(",\"topics\":");
+        json::push_escaped(&mut out, &r.topics.join(" "));
         let kind_str = match r.kind {
             RepoKind::Games => "games",
             RepoKind::Media => "media",
@@ -1105,6 +1144,10 @@ pub fn decode_cache(raw: &str) -> Vec<RemoteRepo> {
             .unwrap_or("")
             .to_string();
         let stars = item.get("stars").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let forks = item.get("forks").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let created = date_of(item.get("created"));
+        let pushed = item.get("pushed").and_then(|v| v.as_u64()).unwrap_or(0) as i64;
+        let topics = item.get("topics").and_then(|v| v.as_str()).unwrap_or("").split_whitespace().map(String::from).collect();
         let kind = match item.get("kind").and_then(|v| v.as_str()) {
             Some("games") => RepoKind::Games,
             Some("media") => RepoKind::Media,
@@ -1122,12 +1165,16 @@ pub fn decode_cache(raw: &str) -> Vec<RemoteRepo> {
             .unwrap_or("main")
             .to_string();
         out.push(RemoteRepo {
+            preview: None,
             full_name: full_name.to_string(),
             name,
             owner,
             description,
             stars,
-            topics: Vec::new(),
+            forks,
+            created,
+            pushed,
+            topics,
             default_branch,
             pkg_id,
             title,
@@ -1138,7 +1185,8 @@ pub fn decode_cache(raw: &str) -> Vec<RemoteRepo> {
 }
 
 pub fn load_cache() -> Vec<RemoteRepo> {
-    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+    if index::enabled() { return index::load(); }
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return Vec::new();
     }
     fs::read_to_string(cache_path())
@@ -1147,7 +1195,8 @@ pub fn load_cache() -> Vec<RemoteRepo> {
 }
 
 pub fn save_cache(repos: &[RemoteRepo]) {
-    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+    if index::enabled() { return; }
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return;
     }
     let path = cache_path();
@@ -1183,12 +1232,47 @@ fn http_get_follow(url: &str, initial_headers: &[(&str, &str)]) -> Result<violet
     Err("Too many HTTP redirects".into())
 }
 
+/// A release's file, telling how much of it is here as it comes.
+fn download(url: &str, most: usize, progress: &impl Fn(InstallStage)) -> Result<Vec<u8>, String> {
+    let (status, length, mut stream) = violet::http::get_stream_follow(
+        url,
+        &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")],
+        &[("User-Agent", "VioletOS")],
+        MAX_REDIRECTS,
+    )
+    .map_err(|e| format!("Network error: {e}"))?;
+    if status != 200 {
+        return Err(format!("Download returned HTTP {status}"));
+    }
+    let (mut body, mut told) = (Vec::new(), 0);
+    let mut part = vec![0u8; 64 * 1024];
+    loop {
+        match stream.read(&mut part) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&part[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Download interrupted: {e}")),
+        }
+        if body.len() > most {
+            return Err("File exceeds size limit".into());
+        }
+        let pct = length.filter(|n| *n > 0).map_or(0, |n| (body.len() as u64 * 100 / n).min(100) as u8);
+        if pct >= told + 2 {
+            told = pct;
+            progress(InstallStage::Downloading(pct));
+        }
+    }
+    Ok(body)
+}
+
 pub fn fetch_catalog() -> Result<Vec<RemoteRepo>, String> {
     // (the Mac's scenes, tools/faceplate_scenes_store_mix_owner.py: the catalogue the image
     // carries, not what GitHub lists that day, so a picture can be compared with the design's)
-    if cfg!(target_os = "macos") && std::env::var_os("STORE_OFFLINE").is_some() {
+    if cfg!(not(target_env = "musl")) && std::env::var_os("STORE_OFFLINE").is_some() {
         return Err("offline".into());
     }
+    if index::enabled() { return index::fetch(); }
+    // Removed with the launch pins once the combined site is live.
     let resp = http_get_follow(
         SEARCH_URL,
         &[
@@ -1207,12 +1291,17 @@ pub fn fetch_catalog() -> Result<Vec<RemoteRepo>, String> {
 
 pub fn spawn_catalog_fetch(tx: Sender<WorkerMsg>) {
     std::thread::spawn(move || {
-        let _ = tx.send(WorkerMsg::Catalog(fetch_catalog()));
+        let list = fetch_catalog();
+        // (kept here, not by the loop that draws)
+        if let Ok(repos) = &list {
+            save_cache(repos);
+        }
+        let _ = tx.send(WorkerMsg::Catalog(list));
     });
 }
 
 fn ensure_install_consent() -> Result<(), String> {
-    if cfg!(target_os = "macos") {
+    if cfg!(not(target_env = "musl")) {
         return Ok(());
     }
     for _ in 0..300 {
@@ -1301,9 +1390,9 @@ fn try_python_fallback(
 ) -> PreparedPayload {
     let branch = resolve_default_branch(repo, known_branch);
     let commit = versions::resolve_ref(repo, "heads", &branch).ok();
-    let source = commit.as_deref().unwrap_or(&branch);
+    let Some(source) = commit.as_deref() else { return PreparedPayload::NoRelease; };
     let main_url = format!("https://raw.githubusercontent.com/{repo}/{source}/main.py");
-    progress(InstallStage::Downloading);
+    progress(InstallStage::Downloading(0));
     let py_resp = match http_get_follow(&main_url, &[("User-Agent", "VioletOS")]) {
         Ok(r) => r,
         Err(_) => return PreparedPayload::NoRelease,
@@ -1351,6 +1440,8 @@ fn stream_vbdl_with_ops<R: Read>(
     reader: &mut R,
     content_length: Option<u64>,
     expected: Option<&ReleaseAsset>,
+    origin: versions::Publisher,
+    original: Option<&str>,
     protected: Option<&str>,
     pkg_id: &str,
     title: &str,
@@ -1370,6 +1461,7 @@ fn stream_vbdl_with_ops<R: Read>(
     let mut offset: u32 = 0;
     let mut expected_total: u32 = 0;
     let mut finished_stage = false;
+    let mut told = 0;
 
     loop {
         if let Err(e) = read_chunk_exact_or_eof(reader, &mut buf, BUNDLE_CHUNK_BYTES) {
@@ -1420,6 +1512,11 @@ fn stream_vbdl_with_ops<R: Read>(
             progress(InstallStage::Installing);
             finished_stage = true;
         }
+        let pct = (u64::from(offset) * 100 / u64::from(expected_total.max(1))) as u8;
+        if !finished_stage && pct >= told + 2 {
+            told = pct;
+            progress(InstallStage::Downloading(pct));
+        }
     }
 
     if offset == 0 {
@@ -1443,13 +1540,20 @@ fn stream_vbdl_with_ops<R: Read>(
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         return Err(error);
     }
-    let mut reply = match protected {
-        Some(details) => sys_cmd(&format!("install-app .protected-end {pkg_id} {offset} {sha256} {details}")),
-        None => {
-            let guard = if replace { "" } else { " new" };
-            sys_cmd(&format!("install-app .bundle-end {pkg_id} {offset} {sha256}{guard}"))
-        }
+    let guard = if replace { "" } else { " new" };
+    let command = match protected {
+        Some(details) => format!("install-app .protected-end {pkg_id} {offset} {sha256} {details}"),
+        None => format!("install-app .github-end {pkg_id} {offset} {sha256} {} {} {}{guard}",
+            origin.owner, origin.repo, original.unwrap_or(&sha256)),
     };
+    let mut reply = sys_cmd(&command);
+    if reply.trim() == "error install approval pending" {
+        for _ in 0..475 {
+            std::thread::sleep(Duration::from_millis(250));
+            reply = sys_cmd(&command);
+            if !matches!(reply.trim(), "error busy" | "error not allowed" | "error install approval pending") { break; }
+        }
+    }
     if protected.is_some() && reply.trim() == "error credential migration pending" {
         for _ in 0..480 {
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1466,7 +1570,8 @@ fn stream_vbdl_with_ops<R: Read>(
         let error = format_install_error(&reply);
         // Runtime can return these verdicts only before committing this attempt.
         // Keep the receipt pending after an ambiguous failure or a lost reply.
-        if protected.is_some() && matches!(reply.trim(),
+        if matches!(reply.trim(),
+            "error install approval denied" | "error different install origin, remove first" |
             "error credential migration denied" | "error credential migration canceled"
                 | "error protected release did not advance")
         {
@@ -1492,6 +1597,7 @@ fn install_or_update_from_github(
     preferred_branch: Option<&str>,
     replace: bool,
     selected: Option<&versions::Version>,
+    preview: Option<&index::Preview>,
     progress: impl Fn(InstallStage),
 ) -> InstallOutcome {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1563,13 +1669,26 @@ fn install_or_update_from_github(
     let (version, verified) = asset.as_ref().map_or(("Source".to_string(), false), |a| {
         (a.tag.clone().unwrap_or_else(|| "Release".into()), a.digest.is_some())
     });
+    let origin = match versions::publisher(&repo) {
+        Ok(value) => value,
+        Err(e) => return failed(e),
+    };
+    if let Some(preview) = preview {
+        if let Err(e) = preview.check(origin, asset.as_ref(), selected.is_some()) {
+            return failed(e);
+        }
+    }
+    let release_id = match asset.as_ref().map(|a| versions::verify_release(&repo, origin, a)).transpose() {
+        Ok(id) => id,
+        Err(e) => return failed(e),
+    };
     let fresh_only = install_policy == versions::InstallPolicy::FreshOnly;
     // A valid protected policy is an authorization boundary. Publisher and
     // release provenance failures must never fall back to ordinary packages.
     let protected = match &install_policy {
         versions::InstallPolicy::CredentialMigration(slots) => {
             let Some(asset) = asset.as_ref() else { return failed("Missing protected release asset".into()); };
-            match versions::protected_release(&repo, asset, commit.as_deref().unwrap_or(""), slots) {
+            match versions::protected_release(origin, release_id.unwrap(), &repo, asset, commit.as_deref().unwrap_or(""), slots) {
                 Ok(details) => Some(details),
                 Err(e) => return failed(e),
             }
@@ -1587,7 +1706,7 @@ fn install_or_update_from_github(
             if fresh_only {
                 if let Err(e) = versions::persist_update_guard(&pkg_id) { return failed(e); }
             }
-            progress(InstallStage::Downloading);
+            progress(InstallStage::Downloading(0));
             let (status, content_len, mut stream) = match violet::http::get_stream_follow(
                 &asset.url,
                 &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")],
@@ -1597,20 +1716,19 @@ fn install_or_update_from_github(
                 Err(e) => return failed(format!("Network error: {e}")),
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
-            install_stream(&mut stream, content_len, Some(asset), protected.as_deref(), &pkg_id, &title, replace, &progress)
+            install_stream(&mut stream, content_len, Some(asset), origin, None, protected.as_deref(), &pkg_id, &title, replace, &progress)
         }
         _ => {
             let payload = match asset {
                 Some(ref asset) => {
-                    progress(InstallStage::Downloading);
-                    let resp = match http_get_follow(&asset.url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")]) {
-                        Ok(r) => r,
+                    progress(InstallStage::Downloading(0));
+                    let body = match download(&asset.url, MAX_ELF_BYTES, &progress) {
+                        Ok(b) => b,
                         Err(e) => return failed(e),
                     };
-                    if resp.status != 200 { return failed(format!("Download returned HTTP {}", resp.status)); }
-                    if let Err(e) = versions::verify_asset(asset, resp.body.len() as u64, &sha256_hex(&resp.body)) { return failed(e); }
-                    if let Err(e) = verify_elf(&resp.body, TargetArch::current()) { return failed(e.into()); }
-                    resp.body
+                    if let Err(e) = versions::verify_asset(asset, body.len() as u64, &sha256_hex(&body)) { return failed(e); }
+                    if let Err(e) = verify_elf(&body, TargetArch::current()) { return failed(e.into()); }
+                    body
                 }
                 None => match try_python_fallback(&repo, preferred_branch, &title, &progress) {
                     PreparedPayload::Ready { bytes, title: name, commit: source } => {
@@ -1625,7 +1743,8 @@ fn install_or_update_from_github(
                 },
             };
             progress(InstallStage::Installing);
-            install_payload(&pkg_id, &title, &payload, replace, fresh_only)
+            if asset.is_none() && versions::publisher(&repo) != Ok(origin) { return failed("Source repository changed".into()); }
+            install_payload(origin, &pkg_id, &title, &payload, replace, fresh_only)
         }
     };
     match outcome {
@@ -1642,10 +1761,10 @@ fn install_or_update_from_github(
 
 // Native bundles and wrapped downloads use the same staging and commit path.
 fn install_stream(reader: &mut impl Read, size: Option<u64>, asset: Option<&ReleaseAsset>,
-                  protected: Option<&str>, pkg_id: &str, title: &str, replace: bool,
+                  origin: versions::Publisher, original: Option<&str>, protected: Option<&str>, pkg_id: &str, title: &str, replace: bool,
                   progress: &impl Fn(InstallStage)) -> Result<(String, u64), String> {
     let result = stream_vbdl_with_ops(
-        reader, size, asset, protected, pkg_id, title, replace,
+        reader, size, asset, origin, original, protected, pkg_id, title, replace,
         &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
         &mut |cmd| violet::sys(cmd),
         &mut |stage| match stage {
@@ -1658,54 +1777,14 @@ fn install_stream(reader: &mut impl Read, size: Option<u64>, asset: Option<&Rele
     result
 }
 
-fn install_payload(pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool) -> Result<(String, u64), String> {
+fn install_payload(origin: versions::Publisher, pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool) -> Result<(String, u64), String> {
     ensure_install_consent()?;
     if fresh_only { versions::persist_update_guard(pkg_id)?; }
     let digest = sha256_hex(payload);
     let (mut bundle, size) = single_app::stream(pkg_id, payload)?;
-    let result = install_stream(&mut bundle, Some(size), None, None, pkg_id, title, replace, &|_| {});
+    let result = install_stream(&mut bundle, Some(size), None, origin, Some(&digest), None, pkg_id, title, replace, &|_| {});
     // The receipt identifies the original download, not its local container.
     result.map(|_| (digest, payload.len() as u64))
-}
-
-pub fn install_from_github(
-    key: &str,
-    repo: &str,
-    preferred_pkg_id: Option<&str>,
-    preferred_title: Option<&str>,
-    preferred_branch: Option<&str>,
-    progress: impl Fn(InstallStage),
-) -> InstallOutcome {
-    install_or_update_from_github(
-        key,
-        repo,
-        preferred_pkg_id,
-        preferred_title,
-        preferred_branch,
-        false,
-        None,
-        progress,
-    )
-}
-
-pub fn update_from_github(
-    key: &str,
-    repo: &str,
-    preferred_pkg_id: Option<&str>,
-    preferred_title: Option<&str>,
-    preferred_branch: Option<&str>,
-    progress: impl Fn(InstallStage),
-) -> InstallOutcome {
-    install_or_update_from_github(
-        key,
-        repo,
-        preferred_pkg_id,
-        preferred_title,
-        preferred_branch,
-        true,
-        None,
-        progress,
-    )
 }
 
 pub fn uninstall_app(key: &str, pkg_id: &str) -> InstallOutcome {
@@ -1716,12 +1795,15 @@ pub fn uninstall_app(key: &str, pkg_id: &str) -> InstallOutcome {
             message,
         };
     }
-    let result = violet::sys(&format!("install-app .remove {pkg_id}"));
-    if result.trim() == "ok" {
+    let result = violet::sys(&format!("install-app .remove {pkg_id} undo"));
+    if matches!(result.trim(), "ok" | "ok undo") {
+        let receipt = versions::load_receipt(pkg_id);
         versions::remove_receipt(pkg_id);
         InstallOutcome::Uninstalled {
             key: key.to_string(),
             pkg_id: pkg_id.to_string(),
+            undo: result.trim() == "ok undo",
+            receipt,
         }
     } else {
         InstallOutcome::Error {
@@ -1731,7 +1813,25 @@ pub fn uninstall_app(key: &str, pkg_id: &str) -> InstallOutcome {
     }
 }
 
+/// The application that was deleted last comes back as it was, with what is known of where it came from. False: it is too late.
+pub fn take_back(pkg_id: &str, receipt: Option<&versions::Receipt>) -> bool {
+    let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let answer = violet::sys(&format!("install-app .undo {pkg_id}"));
+    println!("store: take {pkg_id} back -> {}", answer.trim());
+    if answer.trim() != "ok" {
+        return false;
+    }
+    if let Some(receipt) = receipt {
+        versions::save_receipt(pkg_id, receipt);
+    }
+    true
+}
+
 pub fn spawn_versions(tx: Sender<WorkerMsg>, key: String, repo: String, pkg: String) {
+    // (a test asks nobody: it says itself what came)
+    if cfg!(test) {
+        return;
+    }
     std::thread::spawn(move || {
         let result = versions::fetch_versions(&repo, &pkg);
         let _ = tx.send(WorkerMsg::Versions { key, result });
@@ -1739,11 +1839,14 @@ pub fn spawn_versions(tx: Sender<WorkerMsg>, key: String, repo: String, pkg: Str
 }
 
 pub fn spawn_version_install(
-    tx: Sender<WorkerMsg>, key: String, pkg: String, title: String, replace: bool, version: versions::Version,
+    tx: Sender<WorkerMsg>, key: String, pkg: String, title: String, replace: bool, version: versions::Version, preview: Option<index::Preview>,
 ) {
+    if cfg!(test) {
+        return;
+    }
     std::thread::spawn(move || {
         let outcome = install_or_update_from_github(
-            &key, &version.repo, Some(&pkg), Some(&title), None, replace, Some(&version),
+            &key, &version.repo, Some(&pkg), Some(&title), None, replace, Some(&version), preview.as_ref(),
             |stage| { let _ = tx.send(WorkerMsg::InstallProgress { key: key.clone(), stage }); },
         );
         let _ = tx.send(WorkerMsg::InstallDone(outcome));
@@ -1757,40 +1860,16 @@ pub fn spawn_install(
     preferred_pkg_id: Option<String>,
     preferred_title: Option<String>,
     preferred_branch: Option<String>,
+    replace: bool,
+    preview: Option<index::Preview>,
 ) {
     std::thread::spawn(move || {
-        let outcome = install_from_github(
+        let outcome = install_or_update_from_github(
             &key,
             &repo,
             preferred_pkg_id.as_deref(),
             preferred_title.as_deref(),
-            preferred_branch.as_deref(),
-            |stage| {
-                let _ = tx.send(WorkerMsg::InstallProgress {
-                    key: key.clone(),
-                    stage,
-                });
-            },
-        );
-        let _ = tx.send(WorkerMsg::InstallDone(outcome));
-    });
-}
-
-pub fn spawn_update(
-    tx: Sender<WorkerMsg>,
-    key: String,
-    repo: String,
-    preferred_pkg_id: Option<String>,
-    preferred_title: Option<String>,
-    preferred_branch: Option<String>,
-) {
-    std::thread::spawn(move || {
-        let outcome = update_from_github(
-            &key,
-            &repo,
-            preferred_pkg_id.as_deref(),
-            preferred_title.as_deref(),
-            preferred_branch.as_deref(),
+            preferred_branch.as_deref(), replace, None, preview.as_ref(),
             |stage| {
                 let _ = tx.send(WorkerMsg::InstallProgress {
                     key: key.clone(),
@@ -1812,6 +1891,8 @@ pub fn spawn_uninstall(tx: Sender<WorkerMsg>, key: String, pkg_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_PUBLISHER: versions::Publisher = versions::Publisher { owner: 101, repo: 202 };
 
     fn fake_elf(class: u8, machine: u16, extra: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; 64 + extra.len()];
@@ -2003,11 +2084,15 @@ mod tests {
     #[test]
     fn cache_round_trips_remote_repos() {
         let repos = vec![RemoteRepo {
+            preview: None,
             full_name: "wonderdawg/violetos-afterglow".into(),
             name: "violetos-afterglow".into(),
             owner: "wonderdawg".into(),
             description: "Streaming \"TV\" app".into(),
             stars: 15,
+            forks: 0,
+            created: "2026-12-01".into(),
+            pushed: 1_797_847_200,
             topics: vec!["violetos".into()],
             default_branch: "main".into(),
             pkg_id: "afterglow".into(),
@@ -2020,7 +2105,7 @@ mod tests {
         assert_eq!(decoded[0].full_name, repos[0].full_name);
         assert_eq!(decoded[0].pkg_id, "afterglow");
         assert_eq!(decoded[0].kind, RepoKind::Media);
-        assert_eq!(decoded[0].stars, 15);
+        assert_eq!((decoded[0].stars, decoded[0].pushed), (15, 1_797_847_200));
         assert_eq!(decoded[0].description, repos[0].description);
     }
 
@@ -2155,7 +2240,7 @@ mod tests {
         let res = stream_vbdl_with_ops(
             &mut cursor,
             Some(bundle.len() as u64),
-            None, None,
+            None, TEST_PUBLISHER, None, None,
             "ladybird",
             "Browser", true,
             &mut |chunk| {
@@ -2176,10 +2261,10 @@ mod tests {
             vec![
                 "install-app .bundle-chunk ladybird 0 Browser".to_string(),
                 format!("install-app .bundle-chunk ladybird {BUNDLE_CHUNK_BYTES} Browser"),
-                format!("install-app .bundle-end ladybird {} {expected_sha}", bundle.len()),
+                format!("install-app .github-end ladybird {} {expected_sha} 101 202 {expected_sha}", bundle.len()),
             ]
         );
-        assert_eq!(*stages.borrow(), vec![InstallStage::Installing]);
+        assert_eq!(*stages.borrow(), vec![InstallStage::Downloading(99), InstallStage::Installing], "how much is here, then the last part");
 
         // Truncated download relative to header triggers .bundle-abort.
         let mut truncated = std::io::Cursor::new(&bundle[..BUNDLE_CHUNK_BYTES + 10]);
@@ -2187,7 +2272,7 @@ mod tests {
         let err = stream_vbdl_with_ops(
             &mut truncated,
             None,
-            None, None,
+            None, TEST_PUBLISHER, None, None,
             "ladybird",
             "Browser", true,
             &mut |_| Ok(()),
@@ -2208,7 +2293,7 @@ mod tests {
         assert!(stream_vbdl_with_ops(
             &mut bad_cur,
             None,
-            None, None,
+            None, TEST_PUBLISHER, None, None,
             "ladybird",
             "Browser", true,
             &mut |_| Ok(()),
@@ -2230,7 +2315,7 @@ mod tests {
             let mut commands = Vec::new();
             let mut reader = std::io::Cursor::new(&bundle);
             let error = stream_vbdl_with_ops(
-                &mut reader, Some(bundle.len() as u64), None, protected, "example", "Example", true,
+                &mut reader, Some(bundle.len() as u64), None, TEST_PUBLISHER, None, protected, "example", "Example", true,
                 &mut |_| Ok(()),
                 &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
                 &mut |_| Err("pending marker could not be stored".into()),
@@ -2239,7 +2324,7 @@ mod tests {
             assert_eq!(error, "pending marker could not be stored");
             assert_eq!(commands.last().unwrap(), "install-app .bundle-abort example");
             assert!(!commands.iter().any(|cmd| {
-                cmd.starts_with("install-app .bundle-end") || cmd.starts_with("install-app .protected-end")
+                cmd.starts_with("install-app .github-end") || cmd.starts_with("install-app .protected-end")
             }));
         }
     }
@@ -2273,7 +2358,7 @@ mod tests {
             let mut installed = "1.0.0";
             let mut reader = std::io::Cursor::new(&bundle);
             let error = stream_vbdl_with_ops(
-                &mut reader, Some(bundle.len() as u64), None, Some(metadata), "example", "Example", true,
+                &mut reader, Some(bundle.len() as u64), None, TEST_PUBLISHER, None, Some(metadata), "example", "Example", true,
                 &mut |_| Ok(()),
                 &mut |command| {
                     commands.push(command.to_string());
@@ -2331,19 +2416,19 @@ mod tests {
         let commits = std::cell::Cell::new(0);
         let mut reader = std::io::Cursor::new(&bundle);
         let success = stream_vbdl_with_ops(
-            &mut reader, Some(bundle.len() as u64), Some(&asset), None, "example", "Example", true,
+            &mut reader, Some(bundle.len() as u64), Some(&asset), TEST_PUBLISHER, None, None, "example", "Example", true,
             &mut |chunk| { bytes.set(bytes.get() + chunk.len()); Ok(()) },
             &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         );
         assert_eq!(commits.get(), 1);
         assert_eq!(success.unwrap(), (expected.clone(), bundle.len() as u64));
         assert_eq!(bytes.get(), bundle.len());
-        assert_eq!(cmds.last().unwrap(), &format!("install-app .bundle-end example {} {expected}", bundle.len()));
+        assert_eq!(cmds.last().unwrap(), &format!("install-app .github-end example {} {expected} 101 202 {expected}", bundle.len()));
         cmds.clear();
         let mut reader = std::io::Cursor::new(&bundle);
         let metadata = "1 2 3 1.2.3 0000000000000000000000000000000000000001 account,messages";
         let protected = stream_vbdl_with_ops(
-            &mut reader, Some(bundle.len() as u64), Some(&asset), Some(metadata), "example", "Example", true,
+            &mut reader, Some(bundle.len() as u64), Some(&asset), TEST_PUBLISHER, None, Some(metadata), "example", "Example", true,
             &mut |_| Ok(()), &mut |cmd| {
                 cmds.push(cmd.to_string());
                 if cmd.starts_with("install-app .protected-end") {
@@ -2363,13 +2448,13 @@ mod tests {
         let mut reader = std::io::Cursor::new(&bundle);
         cmds.clear();
         let failure = stream_vbdl_with_ops(
-            &mut reader, None, Some(&asset), None, "example", "Example", true,
+            &mut reader, None, Some(&asset), TEST_PUBLISHER, None, None, "example", "Example", true,
             &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         ).unwrap_err();
         assert_eq!(commits.get(), 2);
         assert_eq!(failure, "Release checksum mismatch");
         assert_eq!(cmds.last().unwrap(), "install-app .bundle-abort example");
-        assert!(!cmds.iter().any(|cmd| cmd.starts_with("install-app .bundle-end")));
+        assert!(!cmds.iter().any(|cmd| cmd.starts_with("install-app .github-end")));
     }
 
 }

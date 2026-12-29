@@ -1461,7 +1461,18 @@ impl Agent {
     }
 
     fn poll_bundle_install(&mut self, now: Instant) {
-        if self.bundle_install.as_ref().is_some_and(|i| i.expired(now)) { self.abort_bundle_install("bundle transfer timed out", true); }
+        if self.bundle_install.as_ref().is_some_and(|i| i.expired(now)) {
+            self.abort_bundle_install("bundle transfer timed out", true);
+        } else if let Some(transfer) = self.bundle_install.as_mut() {
+            if let Some(offset) = transfer.progress_retry(now) {
+                println!("agent: retry bundle progress {} at {offset}", transfer.spec.name);
+                let packet = json!({"t":"install_progress", "name":transfer.spec.name,
+                    "request":transfer.spec.request, "offset":offset, "stream":true, "retry":true});
+                // The direct path may still look open during a handoff. Use
+                // the existing dual-path control send for this bounded retry.
+                self.send_json_sure(packet);
+            }
+        }
     }
 
     fn bundle_install_result(&mut self, spec: bundle_install::Spec, result: Result<(), String>) {
@@ -1927,27 +1938,10 @@ impl Agent {
         if self.os_install.is_some() || self.os_restart_waits() {
             return;
         }
-        let Some((ordinary_app, offer_id, raw_kind)) = self
-            .staged_offer
-            .as_ref()
-            .filter(|o| !matches!(o.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back"))
-            .map(|o| (o.is_ordinary_app(), o.offer_id.clone(), o.raw_kind.clone()))
-        else {
-            return;
-        };
-        // `offer_accept` is shared across ordinary app installs and OS/mixed/unknown offers:
-        // validate the actual pending offer kind at consumption so a cable touch window can
-        // only ever accept an ordinary app offer while existing USB access is enabled.
-        let usb = violet::fields(&(self.sys_hook)("usb"));
-        let cable_wait = usb.get("wait").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        let usb_on = usb.get("on").is_some_and(|v| v == "1");
-        if cable_wait > 0 && (as_try || !ordinary_app || !usb_on) {
-            println!("agent: refused {} for {offer_id} ({raw_kind}) during cable touch window (usb_on={usb_on})", if as_try { "offer_try" } else { "offer_accept" });
+        let Some(offer) = self.staged_offer.as_mut() else { return };
+        if matches!(offer.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back") {
             return;
         }
-        let Some(offer) = self.staged_offer.as_mut() else {
-            return;
-        };
         // The owner chose already, and the Mac builds it: that choice stands. (Any app in front can
         // write `agent.cmd`, and would turn a try into an install.)
         if offer.raw_kind == "os_full" && offer.accepted && offer.state == "building" {
@@ -2739,6 +2733,37 @@ fn draw_lines(c: &mut Canvas, fonts: &Fonts, a: &Agent) {
     }
 }
 
+// Voice takes precedence. Build stages tell us when to animate, never how far to fill a ring.
+fn edge_status(phase: &str, activity: Activity, building: bool) -> Option<(&'static str, violet::top::With)> {
+    use violet::top::With::{Dots, Voice};
+    match phase {
+        "speaking" => Some(("Speaking", Voice)),
+        "connecting" => Some(("Connecting", Dots)),
+        "listening" if activity == Activity::Thinking => Some(("Thinking", Dots)),
+        "listening" => Some(("Listening", Voice)),
+        "idle" | "muted" if building => Some(("Building", Dots)),
+        _ => None,
+    }
+}
+
+#[test]
+fn top_edge_prioritizes_live_voice_and_never_reports_a_build_percentage() {
+    use Activity::*;
+    use violet::top::With::{Dots, Voice};
+    for (phase, activity, building, expected) in [
+        ("connecting", Listening, false, Some(("Connecting", Dots))),
+        ("listening", Listening, false, Some(("Listening", Voice))),
+        ("listening", Thinking, true, Some(("Thinking", Dots))),
+        ("speaking", Speaking, true, Some(("Speaking", Voice))),
+        ("idle", Building, true, Some(("Building", Dots))),
+        ("idle", Building, false, None),
+        ("muted", Listening, false, None),
+        ("unpaired", Speaking, true, None),
+    ] {
+        assert_eq!(edge_status(phase, activity, building), expected);
+    }
+}
+
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
@@ -2955,6 +2980,7 @@ fn main() {
     let mut last_voice_command_token = String::new();
     let mut last_voice_muted = true;
     let mut last_voice_connecting = false;
+    let mut last_edge = None;
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
     let mut last_home_build: Option<String> = None;
@@ -3200,6 +3226,16 @@ fn main() {
             } else {
                 "listening"
             };
+            let building = a.session.is_some() && (a.builds.building(Instant::now())
+                || (a.builds.unknown() && a.activity == Activity::Building));
+            let edge = edge_status(phase, a.activity, building);
+            if edge != last_edge {
+                let ok = match edge {
+                    Some((word, sign)) => violet::top::say("agent", &violet::top::Say::word(word, sign).opens("/apps/agent")),
+                    None => violet::sys("top say agent") == "ok",
+                };
+                if ok { last_edge = edge; }
+            }
             let out_peak = playing.load(Ordering::Relaxed).min(32767) as f32;
             let out_norm = (out_peak / 7500.0).clamp(0.0, 1.0);
             let active_lvl = if phase == "speaking" {
@@ -3502,6 +3538,22 @@ pub(crate) mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn stalled_bundle_progress_is_reannounced_for_the_exact_request() {
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        let now = Instant::now();
+        let spec = super::bundle_install::Spec::checked("game", "Game", "req-1", 64, 64, &"0".repeat(64)).unwrap();
+        a.bundle_install = Some(super::bundle_install::Transfer::new(spec, now));
+        a.poll_bundle_install(now);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+        a.poll_bundle_install(now + super::bundle_install::PROGRESS_RETRY);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![serde_json::json!({
+            "t":"install_progress", "name":"game", "request":"req-1", "offset":0, "stream":true, "retry":true
+        })]);
+        a.poll_bundle_install(now + super::bundle_install::PROGRESS_RETRY);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
     }
 
     #[test]
@@ -4267,24 +4319,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn offer_accept_validates_actual_pending_kind_at_consumption() {
+    fn offers_do_not_consult_the_last_usb_touch() {
         use serde_json::json;
-        use std::sync::{Arc, Mutex};
-
-        let usb_reply = Arc::new(Mutex::new(String::from("on=1 busy=0 here=1 wait=45\n")));
         let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
-        {
-            let usb_reply = usb_reply.clone();
-            a.sys_hook = Box::new(move |cmd| {
-                if cmd == "usb" {
-                    usb_reply.lock().unwrap().clone()
-                } else {
-                    String::from("ok\n")
-                }
-            });
-        }
-
-        // Ordinary app offer: allowed immediately during cable touch window when USB access is ON.
+        a.sys_hook = Box::new(|cmd| {
+            assert_ne!(cmd, "usb");
+            String::from("ok\n")
+        });
         a.on_json(json!({"t": "staged_offer", "offer_id": "app-1", "kind": "app", "target_name": "timer", "title": "Timer"}));
         let _ = drain_json(&rx, &mut mac_s);
         assert!(a.staged_offer.as_ref().unwrap().is_ordinary_app());
@@ -4295,48 +4336,6 @@ pub(crate) mod tests {
         let msgs = drain_json(&rx, &mut mac_s);
         assert!(msgs.iter().any(|m| m["t"] == "accept_offer" && m["offer_id"] == "app-1"));
 
-        // USB access OFF during cable touch window: even ordinary app offer is refused at consumption.
-        *usb_reply.lock().unwrap() = String::from("on=0 busy=0 here=1 wait=45\n");
-        a.on_json(json!({"t": "staged_offer", "offer_id": "app-2", "kind": "app", "target_name": "timer", "title": "Timer"}));
-        let _ = drain_json(&rx, &mut mac_s);
-        a.handle_agent_cmd("offer_accept");
-        assert!(!a.staged_offer.as_ref().unwrap().accepted);
-        assert_eq!(a.staged_offer.as_ref().unwrap().state, "ready");
-        assert!(drain_json(&rx, &mut mac_s).is_empty());
-
-        // USB access ON during cable touch window: offer_try is always refused.
-        *usb_reply.lock().unwrap() = String::from("on=1 busy=0 here=1 wait=45\n");
-        a.handle_agent_cmd("offer_try");
-        assert!(!a.staged_offer.as_ref().unwrap().accepted);
-        assert!(drain_json(&rx, &mut mac_s).is_empty());
-
-        // OS, mixed, unknown, missing-kind, and restart-requiring offers:
-        // never treated as ordinary apps, always publish "os|...", and always refused during cable touch window.
-        let protected = [
-            json!({"t": "staged_offer", "offer_id": "os-1", "kind": "os", "title": "OS Build"}),
-            json!({"t": "staged_offer", "offer_id": "ov-1", "kind": "os_overlay", "target_name": "home", "title": "Overlay"}),
-            json!({"t": "staged_offer", "offer_id": "full-1", "kind": "os_full", "title": "Full OS"}),
-            json!({"t": "staged_offer", "offer_id": "mix-1", "kind": "mixed", "title": "Mixed"}),
-            json!({"t": "staged_offer", "offer_id": "unk-1", "kind": "unknown", "title": "Unknown"}),
-            json!({"t": "staged_offer", "offer_id": "none-1", "title": "No Kind"}),
-            json!({"t": "staged_offer", "offer_id": "app-r", "kind": "app", "requires_restart": true, "title": "Restart App"}),
-        ];
-        for offer in protected {
-            // Simulate a race where an ordinary app offer was present first, then replaced before consumption.
-            a.on_json(json!({"t": "staged_offer", "offer_id": "app-pre", "kind": "app", "title": "Timer"}));
-            let _ = drain_json(&rx, &mut mac_s);
-            a.on_json(offer.clone());
-            let _ = drain_json(&rx, &mut mac_s);
-            let cur = a.staged_offer.as_ref().unwrap();
-            assert!(!cur.is_ordinary_app(), "{offer}");
-            assert!(a.offer_pub.as_deref().unwrap().starts_with("os|"), "{offer}: {:?}", a.offer_pub);
-            a.handle_agent_cmd("offer_accept");
-            assert!(!a.staged_offer.as_ref().unwrap().accepted, "must refuse during cable touch window: {offer}");
-            assert!(drain_json(&rx, &mut mac_s).is_empty(), "must not send accept_offer: {offer}");
-        }
-
-        // Once the 60s cable touch window expires (wait=0), accepting the pending OS offer succeeds.
-        *usb_reply.lock().unwrap() = String::from("on=1 busy=0 here=1 wait=0\n");
         a.on_json(json!({"t": "staged_offer", "offer_id": "ov-ok", "kind": "os_overlay", "target_name": "home", "title": "Overlay"}));
         let _ = drain_json(&rx, &mut mac_s);
         a.handle_agent_cmd("offer_accept");

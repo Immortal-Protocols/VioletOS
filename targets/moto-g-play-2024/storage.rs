@@ -76,6 +76,11 @@ fn counter() -> u64 {
 
 impl Disk {
     pub fn open_checked() -> Result<Self, &'static [u8]> {
+        // Let the ordinary no-disk path serve a timed RAM trial. Never open UFS,
+        // mount user data, update a boot slot, or persist state in this mode.
+        if cfg!(fogona_volatile_storage) {
+            return Err(b"RAM TRIAL");
+        }
         let mut host = ufs::Host::open()?;
         let capacity = host.capacity();
         let map = layout::find_daily(|s| host.sector(s), capacity)?;

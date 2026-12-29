@@ -745,8 +745,14 @@ fn settings_leave_cancels_a_held_auto_join_before_its_deadline() {
     let mut wifi = Wifi::default();
     run_for(&mut wifi, &fs, 10);
     assert_eq!(trace.borrow().last(), Some(&(EXECUTE, PROFILE)));
+    let paused = |wifi: &mut Wifi| wifi.command(false, &mut "state".split_whitespace()).split_whitespace().find_map(|w| w.strip_prefix("paused=").map(String::from));
+    assert_eq!(paused(&mut wifi).as_deref(), Some("0"));
     assert_eq!(wifi.command(true, &mut "leave".split_whitespace()), "ok\n");
     assert!(trace.borrow().ends_with(&[(POLL, RADIO_CANCEL), (EXECUTE, WIFI_SECRET), (EXECUTE, PROFILE)]));
+    // the switch of Settings and of the top edge shows it: off, until it is turned on again
+    assert_eq!(paused(&mut wifi).as_deref(), Some("1"));
+    assert_eq!(wifi.command(true, &mut "resume".split_whitespace()), "ok\n");
+    assert_eq!(paused(&mut wifi).as_deref(), Some("0"));
 }
 
 #[test]

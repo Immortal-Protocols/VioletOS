@@ -10,8 +10,9 @@
 //! write-back runs there, one pass per pass of this loop (`flush`); an
 //! app's fsync waits as before (Wait::Sync), its answer asked for each pass.
 //! What is still this process's goes through the bridge, which relays it to
-//! Storage: the volume key at boot (UNLOCK, DISK_INFO) and the installed
-//! apps' extent and its tag (volume.rs: SECTORS, APPS_SEAL, APPS_CHECK).
+//! Storage: the volume key at boot (UNLOCK, DISK_INFO), how much of the
+//! volume is free (STATFS) and the installed apps' extent and its tag
+//! (volume.rs: SECTORS, APPS_SEAL, APPS_CHECK).
 //! Full-system updates (update.rs) are the bridge's own work: it writes the
 //! staged pieces it holds into the inactive boot slot (`update`).
 //!
@@ -420,9 +421,10 @@ pub fn files_tick(alive: impl Fn(u32) -> bool) {
                 }
             }
         }
-        // The one served goes to the back: each waiting job gets its turn.
-        let e = state().jobs.remove(k);
-        if e.result.is_none() || alive(e.pid) {
+        if !alive(e.pid) {
+            state().jobs.remove(k);
+        } else if !(e.result.is_none() && matches!(e.job, Job::Write { append: true, .. })) {
+            let e = state().jobs.remove(k);
             state().jobs.push(e);
         }
     }
@@ -678,7 +680,7 @@ pub fn update(step: u32, path: &str, w: &[u32]) -> Result<(Message, u32), i32> {
 #[path = "volume.rs"]
 mod volume;
 #[cfg(target_os = "none")]
-pub use volume::{log_rate, unlock, AppWindow};
+pub use volume::{log_rate, room, unlock, AppWindow};
 
 #[cfg(target_os = "none")]
 pub fn wipe_credential_window() { window(|win| { for b in win { unsafe { core::ptr::write_volatile(b,0) } } }); }

@@ -152,11 +152,12 @@ impl super::Runtime {
         let _ = self.fs.unlink(PATH, false);
     }
 
+    /// `settings`, `hub`, `agent`: who asks. Settings changes it; My Violet only says how it stands.
     pub(super) fn screen_access_command<'a>(
-        &mut self, requester: u32, settings: bool, agent: bool, mut words: impl Iterator<Item = &'a str>,
+        &mut self, requester: u32, [settings, hub, agent]: [bool; 3], mut words: impl Iterator<Item = &'a str>,
     ) -> String {
         match words.next() {
-            Some("status") if settings => self.screen_access_status(requester),
+            Some("status") if settings || hub => self.screen_access_status(requester),
             Some("on") if settings => {
                 let Some(pairing) = self.screenshot_pairing() else { return String::from("error pair first\n") };
                 if self.screen_granted(pairing) {

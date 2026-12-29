@@ -72,6 +72,15 @@ enum ChatSendRouter {
 }
 
 /// A message that waits until the agent is done.
+struct ModTarget: Equatable {
+    let project: UUID
+    let package: String
+    let workspace: URL
+    let context: String
+
+    func accepts(project: UUID?, package: String) -> Bool { self.project == project && self.package == package }
+}
+
 struct QueuedMessage: Identifiable, Equatable {
     let id = UUID()
     let text: String
@@ -80,6 +89,8 @@ struct QueuedMessage: Identifiable, Equatable {
     var images: [String] = []
     /// Reference material for this turn only. Keep the visible request short.
     var missionContext: String? = nil
+    /// A host-prepared Mod has one destination. Earlier chat cannot select a sibling copy.
+    var modTarget: ModTarget? = nil
     /// where it was said ("mac", or "phone": typed in a phone's Agent app, with that phone's key and its own id)
     var via = "mac"
     var from: String? = nil
@@ -446,15 +457,39 @@ enum ChatGPTLoginRefresh: Equatable {
 
 /// Authorization for the paired handset's synchronized assistant picker.
 enum HandsetModelPickerPolicy {
+    /// One model of a service, with the levels of thinking it offers, lightest first.
+    struct Model: Equatable {
+        let id: String
+        let name: String
+        var levels: [String] = []
+        /// false: the service refused it, or no longer lists it
+        var usable = true
+    }
     struct Option: Equatable {
         let id: String
         let label: String
         let available: Bool
         let reason: String
+        /// What this one has to choose from (none: it is one model), which of them answers, and how hard it thinks.
+        var models: [Model] = []
+        var model: String?
+        var level: String?
+
+        /// As `chat_models` carries it. A phone that knows no models of a service ignores them.
+        var json: [String: Any] {
+            var o: [String: Any] = ["id": id, "label": label, "available": available, "reason": reason]
+            guard available, !models.isEmpty else { return o }
+            o["models"] = models.map { ["id": $0.id, "name": $0.name, "levels": $0.levels, "usable": $0.usable] as [String: Any] }
+            o["model"] = model
+            o["level"] = level
+            return o
+        }
     }
+    /// `selected`: the one that answers now. Another model or level of the same service may be chosen while a reply is written
+    /// (it answers the next message), and by what is offered now, not by the list it was chosen from.
     static func validate(id: String, revision: String, requestID: String,
                          currentRevision: String, options: [Option], busy: Bool,
-                         identityBound: Bool) -> String? {
+                         identityBound: Bool, selected: String? = nil, model: String? = nil, level: String? = nil) -> String? {
         guard identityBound else { return "Check your pairing on the Mac." }
         guard requestID.utf8.count == 32, requestID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             return "Invalid model request. Try again."
@@ -465,6 +500,14 @@ enum HandsetModelPickerPolicy {
         }
         guard option.available else { return option.reason.isEmpty ? "Set up this model on your Mac first." : option.reason }
         guard !busy else { return "Try again when the reply or task ends." }
+        if let model {
+            guard let chosen = option.models.first(where: { $0.id == model }), chosen.usable else {
+                return "That model is not available right now."
+            }
+            if let level, !chosen.levels.contains(level) { return "\(chosen.name) does not think that way. Choose another level." }
+        } else if level != nil {
+            return "Invalid model request. Try again."
+        }
         return nil
     }
 }
@@ -658,7 +701,7 @@ struct MissionIssue: Decodable {
     }
     let number: Int
     let title: String
-    let state: String
+    var state: String
     let body: String?
     let labels: [Label]
     let pull_request: PullRequest?
@@ -683,7 +726,8 @@ struct MissionIssue: Decodable {
         return lines.dropFirst(header + 1).prefix { !$0.hasPrefix("## ") }.joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    var points: Int { max(0, Int(section("Points").prefix(while: \.isNumber)) ?? 0) }
+    var suppressPoints: Bool?
+    var points: Int { suppressPoints == true ? 0 : max(0, Int(section("Points").prefix(while: \.isNumber)) ?? 0) }
 }
 
 /// Heights include row insets. Leave the Chats heading and at least two history rows.
@@ -805,6 +849,20 @@ struct MissionPage: Equatable {
     }
 
     static func pageCount(_ count: Int) -> Int { max(1, (count + size - 1) / size) }
+
+    static func historyLine(name: String, points: Int) -> String {
+        points > 0 ? "\(name) · \(points) pt" : name
+    }
+
+    static func pointsToEarn(_ rewards: [Int]) -> Int? {
+        var total = 0
+        for reward in rewards where reward > 0 {
+            let (sum, overflow) = total.addingReportingOverflow(reward)
+            guard !overflow else { return nil }
+            total = sum
+        }
+        return total > 0 ? total : nil
+    }
 
     /// The keys under a page of choices, each there only when it leads somewhere: back when a page comes before
     /// this one, and on when there is more than one page (from the last page it leads to the first, and says so).

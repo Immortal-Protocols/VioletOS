@@ -102,6 +102,8 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
     case internalError(String)
     case unavailable(String)
     case timeout(String)
+    /// the app's own source did not build: the message holds the errors, for the caller to fix
+    case buildFailed(String)
 
     var httpStatus: Int {
         switch self {
@@ -113,6 +115,7 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
         case .internalError: return 500
         case .unavailable: return 503
         case .timeout: return 504
+        case .buildFailed: return 422
         }
     }
 
@@ -126,6 +129,7 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
         case .internalError: return "internal_error"
         case .unavailable: return "unavailable"
         case .timeout: return "timeout"
+        case .buildFailed: return "build_failed"
         }
     }
 
@@ -138,7 +142,8 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
              .payloadTooLarge(let msg),
              .internalError(let msg),
              .unavailable(let msg),
-             .timeout(let msg):
+             .timeout(let msg),
+             .buildFailed(let msg):
             return msg
         }
     }
@@ -852,6 +857,7 @@ struct AppInstallInput: Codable, Equatable, Sendable {
     var name: String
     var title: String?
     var bundlePath: String?
+    var bundleSHA256: Data?
     var binaryPath: String?
     var dataBase64: String?
     var manifestPath: String?
@@ -863,6 +869,7 @@ struct AppInstallInput: Codable, Equatable, Sendable {
         name: String,
         title: String? = nil,
         bundlePath: String? = nil,
+        bundleSHA256: Data? = nil,
         binaryPath: String? = nil,
         dataBase64: String? = nil,
         manifestPath: String? = nil,
@@ -873,6 +880,7 @@ struct AppInstallInput: Codable, Equatable, Sendable {
         self.name = name
         self.title = title
         self.bundlePath = bundlePath
+        self.bundleSHA256 = bundleSHA256
         self.binaryPath = binaryPath
         self.dataBase64 = dataBase64
         self.manifestPath = manifestPath
@@ -886,6 +894,7 @@ struct AppInstallInput: Codable, Equatable, Sendable {
         self.name = try c.decode(String.self, forKey: .name)
         self.title = try c.decodeIfPresent(String.self, forKey: .title)
         self.bundlePath = try c.decodeIfPresent(String.self, forKey: .bundlePath)
+        self.bundleSHA256 = try c.decodeIfPresent(Data.self, forKey: .bundleSHA256)
         self.binaryPath = try c.decodeIfPresent(String.self, forKey: .binaryPath)
         self.dataBase64 = try c.decodeIfPresent(String.self, forKey: .dataBase64)
         self.manifestPath = try c.decodeIfPresent(String.self, forKey: .manifestPath)
@@ -1833,14 +1842,16 @@ enum CapabilityPathValidator {
         return URL(fileURLWithPath: canonical)
     }
 
-    static func readValidatedFile(
+    /// Keep the checked descriptor open for callers that need bounded reads.
+    /// Never reopen the path after checking its type, size and location.
+    static func openValidatedFile(
         at rawPath: String,
         maxBytes: Int,
         context: Context,
         label: String = "path"
-    ) throws -> Data {
+    ) throws -> (url: URL, handle: FileHandle, count: Int) {
         let url = try validateReadableFile(at: rawPath, maxBytes: maxBytes, context: context, label: label)
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             let err = errno
             if err == ELOOP || err == EACCES || err == EPERM {
@@ -1851,7 +1862,7 @@ enum CapabilityPathValidator {
             }
             throw CapabilityPathError.invalidPath("Failed to open \(label): errno=\(err)")
         }
-        defer { Darwin.close(fd) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 
         var st = Darwin.stat()
         guard Darwin.fstat(fd, &st) == 0 else {
@@ -1869,7 +1880,18 @@ enum CapabilityPathValidator {
             throw CapabilityPathError.payloadTooLarge("File for \(label) exceeds \(maxBytes) bytes.")
         }
 
-        let size = Int(st.st_size)
+        return (url, handle, Int(st.st_size))
+    }
+
+    static func readValidatedFile(
+        at rawPath: String,
+        maxBytes: Int,
+        context: Context,
+        label: String = "path"
+    ) throws -> Data {
+        let (_, handle, size) = try openValidatedFile(at: rawPath, maxBytes: maxBytes, context: context, label: label)
+        defer { try? handle.close() }
+        let fd = handle.fileDescriptor
         if size == 0 {
             return Data()
         }
