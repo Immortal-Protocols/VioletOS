@@ -12,7 +12,7 @@ class Tests(unittest.TestCase):
  def test_exact_kit_and_anchor_have_separate_identity(self):
   with tempfile.TemporaryDirectory() as t:
    d=Path(t);b,f=self.fixture(d);out=d/'kit';receipt=m.stage(b,f,'1'*40,out)
-   pins=(out/'package/pins.json').read_bytes();self.assertEqual(receipt['pins_sha256'],m.digest(pins));self.assertEqual((out/'initfs-extra'/m.ANCHOR).read_text(),m.digest(pins));self.assertEqual(receipt['bundle_sha256'],m.digest((out/'os-inputs.vbdl').read_bytes()));self.assertLess(receipt['kernel_bytes'],m.MAX_KERNEL);self.assertLess(receipt['initfs_bytes'],m.MAX_INITFS)
+   self.assertEqual((out/'package/main.py').stat().st_mode & 0o777,0o755);pins=(out/'package/pins.json').read_bytes();self.assertEqual(receipt['pins_sha256'],m.digest(pins));self.assertEqual((out/'initfs-extra'/m.ANCHOR).read_text(),m.digest(pins));self.assertEqual(receipt['bundle_sha256'],m.digest((out/'os-inputs.vbdl').read_bytes()));self.assertLess(receipt['kernel_bytes'],m.MAX_KERNEL);self.assertLess(receipt['initfs_bytes'],m.MAX_INITFS)
    with self.assertRaises(FileExistsError):m.stage(b,f,'1'*40,out)
  def test_bad_source_ramdisk_stamp_and_test_images_refused(self):
   with tempfile.TemporaryDirectory() as t:

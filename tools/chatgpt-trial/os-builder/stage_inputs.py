@@ -44,7 +44,7 @@ def stage(boot,initfs,source,out):
     encoded=json.dumps(pins,sort_keys=True,separators=(',',':')).encode();anchor=digest(encoded)
     out=Path(out);out.mkdir(parents=True,exist_ok=False);package=out/'package';package.mkdir()
     for name,data in [('template.bin',kernel),('initfs.vgz',ramdisk),('pins.json',encoded),('main.py',b'#!/bin/python3\n# Read-only OS build inputs, invoked only by the built-in Agent.\n')]:
-        p=package/name;p.write_bytes(data);p.chmod(0o444)
+        p=package/name;p.write_bytes(data);p.chmod(0o755 if name=='main.py' else 0o444)
     bundle=vbundle.pack_bundle(package,'main.py','caps:\n');(out/'os-inputs.vbdl').write_bytes(bundle)
     anchorfile=out/'initfs-extra'/ANCHOR;anchorfile.parent.mkdir(parents=True);anchorfile.write_text(anchor);anchorfile.chmod(0o444)
     receipt={'schema':1,'app_id':'os-inputs','role':'os-build-inputs','entry':'main.py','caps':[],'source':source,'bundle_bytes':len(bundle),'bundle_sha256':digest(bundle),'pins_sha256':anchor,'built_in_anchor':ANCHOR,'kernel_bytes':len(kernel),'initfs_bytes':len(ramdisk),'expanded_base_bytes':len(raw),'security_version':version,'signed':False,'device_access':False}
