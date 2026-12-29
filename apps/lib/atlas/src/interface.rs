@@ -54,7 +54,7 @@ pub fn run(compass: bool) {
                 }
                 dirty = false;
             }
-            if let View::Maps(maps) = &view {
+            if let View::Maps(maps) = &mut view {
                 maps.finish_frame(now, moving);
             }
         }

@@ -9,9 +9,10 @@ mod backdrop;
 use super::camera::{self, Camera};
 use super::draw::Mask;
 use super::ground::{self, Ground, Tones};
+use pacing::Budget;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use violet::faceplate as fp;
 use violet::{Canvas, Rect};
 
@@ -114,6 +115,12 @@ impl Tile {
     }
 }
 
+/// Camera motion in physical viewport pixels per second.
+pub struct Pan {
+    pub camera: Camera,
+    pub velocity: (f32, f32),
+}
+
 struct Request {
     z: f64,
     area: Rect,
@@ -122,6 +129,19 @@ struct Request {
 }
 
 impl Request {
+    fn budget(&self, elapsed: Duration, front: &Layer, pan: Option<Pan>) -> Budget {
+        let Some(Pan { camera, velocity }) = pan else { return Budget::Immediate };
+        if self.z != camera.z || front.z != camera.z {
+            return Budget::Immediate;
+        }
+        let (x, y) = corner(&camera, camera.z);
+        let visible = map().offset(x.round() as i32, y.round() as i32);
+        if self.missing.iter().any(|at| at.touches(visible)) {
+            return Budget::Immediate;
+        }
+        Budget::pan(elapsed, visible, front.area, velocity, self.missing.len())
+    }
+
     fn new(cam: &Camera, z: f64, tiles: &[Tile]) -> Self {
         let (x, y) = corner(cam, cam.z);
         let view = map().offset(x.round() as i32, y.round() as i32).inset(-MARGIN);
@@ -160,9 +180,19 @@ impl Layer {
     }
 }
 
+// A partial grid has exactly one owner. The UI holds it between
+// frames, the painter during a slice. Only a complete grid can swap.
+enum GridJob {
+    Opening(Request),
+    Idle,
+    Staged(Request),
+    Painting,
+    Stopped,
+}
+
 enum Work {
     Backdrop(Arc<AtomicBool>, backdrop::Region, Arc<Ground>),
-    Paint(Request, Arc<Ground>),
+    Paint(Request, Arc<Ground>, Budget),
     Recycle(Vec<Tile>),
 }
 
@@ -176,12 +206,11 @@ pub struct Cache {
     submitted: Arc<Ground>,
     latest: Arc<Ground>,
     departure: Option<Arc<Ground>>,
-    receive: Receiver<Layer>,
+    receive: Receiver<Request>,
     opening: backdrop::Region,
     backdrop: backdrop::Backdrop,
     wide: Receiver<Option<Layer>>,
-    first: Option<Request>,
-    pending: bool,
+    grid: GridJob,
     last_scale: f64,
     settle: Option<Instant>,
     tones: Arc<Tones>,
@@ -209,7 +238,7 @@ impl Cache {
             let mut mask = Mask::new(Rect::new(0, 0, SIDE, SIDE));
             let mut pool = pool::Pool::default();
             while let Some(work) = pool.next(&jobs, &frames) {
-                let (job, data) = match work {
+                let (mut job, data, budget) = match work {
                     Work::Backdrop(cancelled, area, data) => {
                         let Some(inks) = client.upgrade() else { return };
                         let mut since = Instant::now();
@@ -222,23 +251,30 @@ impl Cache {
                         if painted.send(layer).is_err() { return; }
                         continue;
                     }
-                    Work::Paint(job, data) => (job, data),
+                    Work::Paint(job, data, budget) => (job, data, budget),
                     Work::Recycle(tiles) => {
                         pool.recycle(tiles);
                         continue;
                     }
                 };
-                let mut layer = Layer { z: job.z, area: job.area, tiles: job.retained };
-                let mut since = Instant::now();
-                for (index, at) in job.missing.into_iter().enumerate() {
-                    if index > 0 {
+                let start = Instant::now();
+                let mut since = start;
+                let mut painted = 0;
+                for &at in &job.missing {
+                    if painted > 0 {
+                        if budget.spent(painted, start.elapsed()) {
+                            count!(SPLIT, 1);
+                            break;
+                        }
                         painter.between_cells(&mut since);
                     }
                     // A change of region, sheet, or permission drops the owner.
                     let Some(inks) = client.upgrade() else { return };
-                    layer.tiles.push(measure!(RASTER, Tile::paint_with(at, job.z, &data, &inks, &mut mask, pool.take())));
+                    job.retained.push(measure!(RASTER, Tile::paint_with(at, job.z, &data, &inks, &mut mask, pool.take())));
+                    painted += 1;
                 }
-                if done.send(layer).is_err() {
+                job.missing.drain(..painted);
+                if done.send(job).is_err() {
                     return;
                 }
             }
@@ -248,15 +284,15 @@ impl Cache {
         let (x, y) = corner(cam, cam.z);
         let area = map().offset(x.round() as i32, y.round() as i32);
         let front = Layer { z: cam.z, area, tiles: vec![Tile::paint(area, cam.z, ground, &tones)] };
-        let first = Some(Request::new(cam, cam.z, &[]));
-        Some(Self { send, recent, pace, submitted: ground.clone(), latest: ground.clone(), departure: None, receive, opening: region, wide, backdrop: Default::default(), first, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None, previous: None, destination: None, switched: None, fades: fade::Fades::default() })
+        let grid = GridJob::Opening(Request::new(cam, cam.z, &[]));
+        Some(Self { send, recent, pace, submitted: ground.clone(), latest: ground.clone(), departure: None, receive, opening: region, wide, backdrop: Default::default(), grid, last_scale: cam.z, settle: None, tones, front, overview: None, previous: None, destination: None, switched: None, fades: fade::Fades::default() })
     }
 
     /// Reuse the old grid under a new streamed view. Only a source tile
     /// that was added or removed can change its clipped rectangle. Moving
     /// pixels through the first job leaves the opening frame intact.
     pub fn reuse(&mut self, mut old: Cache, before: &Ground, after: &Ground) {
-        let Some(job) = &mut self.first else { return };
+        let GridJob::Opening(job) = &mut self.grid else { return };
         if self.tones.sheet != old.tones.sheet || before.parts.is_empty() || after.parts.is_empty() {
             return;
         }
@@ -345,7 +381,7 @@ impl Cache {
     // Slow only while the worker is actually preparing a replacement.
     // Once that job finishes, never wait on a network or coverage miss.
     pub fn outruns_grid(&self, cam: &Camera) -> bool {
-        if !self.pending || !self.backdrop.ready { return false; }
+        if !self.pending() || !self.backdrop.ready { return false; }
         let visible = map();
         let sharp = |layer: &Layer| cam.z <= layer.z * 1.5
             && layer.bounds(cam).intersect(visible) == visible;
@@ -401,26 +437,51 @@ impl Cache {
         }
     }
 
+    fn pending(&self) -> bool {
+        matches!(self.grid, GridJob::Staged(_) | GridJob::Painting)
+    }
+
     pub fn settled(&self) -> bool {
-        !self.pending && self.first.is_none() && Arc::ptr_eq(&self.submitted, &self.latest)
+        matches!(self.grid, GridJob::Stopped)
+            || (matches!(self.grid, GridJob::Idle) && Arc::ptr_eq(&self.submitted, &self.latest))
     }
 
     pub fn wake(&self) -> Option<Instant> {
-        if self.first.is_some() {
+        if matches!(self.grid, GridJob::Stopped) {
+            None
+        } else if matches!(self.grid, GridJob::Opening(_)) {
             Some(Instant::now())
-        } else if self.pending || self.backdrop.busy() {
+        } else if self.pending() || self.backdrop.busy() {
             Some(Instant::now() + violet::frame::PERIOD)
         } else {
             self.settle
         }
     }
 
-    pub fn finish_frame(&self, elapsed: std::time::Duration, moving: bool) {
+    fn submit(&mut self, pan: Option<Pan>, elapsed: Duration) {
+        let job = match std::mem::replace(&mut self.grid, GridJob::Idle) {
+            GridJob::Opening(job) | GridJob::Staged(job) => job,
+            state => { self.grid = state; return; }
+        };
+        let budget = job.budget(elapsed, &self.front, pan);
+        // The worker owns both endpoints. Even if it has already exited,
+        // ready() observes the disconnected reply and schedules a redraw.
+        self.grid = GridJob::Painting;
+        let _ = self.send.send(Work::Paint(job, self.submitted.clone(), budget));
+    }
+
+    /// The frame loop calls this after presentation, also on a wake with
+    /// no redraw. Continue an unfinished margin using the latest camera.
+    pub fn finish_frame(&mut self, elapsed: Duration, moving: bool, pan: Option<Pan>) {
         self.pace.finish(elapsed, moving);
+        if matches!(self.grid, GridJob::Staged(_)) {
+            self.submit(pan, elapsed);
+        }
     }
 
     /// Take a complete set together so a zoom never mixes two stroke widths.
     pub fn ready(&mut self, now: Instant, camera: Option<Camera>) -> bool {
+        if matches!(self.grid, GridJob::Stopped) { return false; }
         self.pace.begin();
         let send = &self.send;
         let switching = self.switched.is_some();
@@ -454,25 +515,30 @@ impl Cache {
         }
         // The worker can share the drawing thread's core. Let the opening
         // frame reach the display before asking it to fill the grid.
-        if let Some(first) = self.first.take() {
+        if matches!(self.grid, GridJob::Opening(_)) {
             if self.overview.is_none() {
                 self.backdrop.open(&self.send, &self.submitted, self.opening);
             }
-            self.pending = self.send.send(Work::Paint(first, self.submitted.clone())).is_ok();
-            return !self.pending;
+            self.submit(None, Duration::ZERO);
+            return !self.pending();
         }
-        if !self.pending {
+        if !matches!(self.grid, GridJob::Painting) {
             return redraw || self.settle.is_some_and(|at| now >= at);
         }
         let batch = match self.receive.try_recv() {
             Ok(batch) => batch,
             Err(TryRecvError::Empty) => return redraw,
             Err(TryRecvError::Disconnected) => {
-                self.pending = false;
+                self.grid = GridJob::Stopped;
                 return true;
             }
         };
-        self.pending = false;
+        if !batch.missing.is_empty() {
+            self.grid = GridJob::Staged(batch);
+            return redraw;
+        }
+        self.grid = GridJob::Idle;
+        let batch = Layer { area: batch.area, z: batch.z, tiles: batch.retained };
         if batch.z != self.front.z && camera.is_some() {
             let old = std::mem::replace(&mut self.front, batch);
             if let Some(previous) = self.previous.replace(old) {
@@ -504,6 +570,7 @@ impl Cache {
     }
 
     pub fn show(&mut self, cv: &mut Canvas, cam: &Camera, now: Instant) -> bool {
+        if matches!(self.grid, GridJob::Stopped) { return false; }
         self.recent.store(true, Relaxed);
         // Keep a continuous zoom on the same set of tiles. After two frames at
         // the same scale, replace it once, at exactly the scale we came to.
@@ -542,7 +609,7 @@ impl Cache {
         if self.backdrop.route.is_some() && (!self.backdrop.ready || !backdrop::covers(&data, target)) {
             return true;
         }
-        if self.first.is_none() && !self.pending && (self.settle.is_none() || self.destination.is_some()) {
+        if matches!(self.grid, GridJob::Idle) && (self.settle.is_none() || self.destination.is_some()) {
             let mut job = Request::new(&target, self.front.z, &self.front.tiles);
             let revised = !Arc::ptr_eq(&self.submitted, &data);
             if revised && self.front.z == job.z {
@@ -565,10 +632,7 @@ impl Cache {
             }
             if revised { self.submitted = data.clone(); }
             if !job.missing.is_empty() {
-                if self.send.send(Work::Paint(job, data)).is_err() {
-                    return false;
-                }
-                self.pending = true;
+                self.grid = GridJob::Staged(job);
             }
         }
         true
@@ -603,14 +667,74 @@ fn overview(pool: &mut pool::Pool, ground: &Ground, tones: &Tones,
 mod tests {
     use super::*;
     use super::super::ground::Feature;
-    use std::time::Duration;
 
     fn finish(cache: &mut Cache) {
         let until = Instant::now() + Duration::from_secs(5);
-        while !cache.ready(Instant::now(), None) || cache.pending {
+        cache.finish_frame(Duration::ZERO, false, None);
+        while !cache.ready(Instant::now(), None) || cache.pending() {
             assert!(Instant::now() < until, "no tile reply");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn a_margin_waits_for_presentation_and_rechecks_speed_between_slices() {
+        let _look = crate::worn();
+        let data = Arc::new(Ground::default());
+        let cam = Camera { x: 0., y: 0., z: 0.5 };
+        let mut cache = Cache::new(&data, &Tones::now(), &cam, (0., 0., 5000.)).unwrap();
+        finish(&mut cache);
+        let area = cache.front.area;
+        let pan = Camera { x: 90., ..cam };
+        let mut cv = Canvas::new(violet::device::W, violet::device::H);
+        cache.show(&mut cv, &pan, Instant::now());
+        let GridJob::Staged(job) = &cache.grid else { panic!("no staged margin") };
+        let total = job.missing.len();
+        assert!(total > 2 && job.retained.is_empty());
+        assert!(matches!(cache.receive.try_recv(), Err(TryRecvError::Empty)));
+
+        let frame = |cache: &mut Cache, speed| {
+            cache.finish_frame(Duration::ZERO, true, Some(Pan { camera: pan, velocity: (speed, 0.) }));
+            let until = Instant::now() + Duration::from_secs(5);
+            while matches!(cache.grid, GridJob::Painting) {
+                assert!(Instant::now() < until, "no slice reply");
+                std::thread::sleep(Duration::from_millis(1));
+                cache.ready(Instant::now(), Some(pan));
+            }
+        };
+        frame(&mut cache, 240.);
+        let GridJob::Staged(job) = &cache.grid else { panic!("expected partial margin") };
+        assert!((1..=2).contains(&job.retained.len()));
+        assert_eq!(job.retained.len() + job.missing.len(), total);
+        assert!(cache.front.area == area);
+        assert!(cache.wake().is_some());
+
+        // Speed up while a newer source revision arrives. Finish the same
+        // snapshot in this frame, then let the next draw pick up the revision.
+        cache.revise(&Arc::new(Ground::default()));
+        frame(&mut cache, 4000.);
+        assert!(matches!(cache.grid, GridJob::Idle));
+        assert!(cache.front.area.x1 > area.x1);
+        assert!(Arc::ptr_eq(&cache.submitted, &data));
+        assert!(!cache.settled());
+    }
+
+    #[test]
+    fn losing_the_painter_after_presentation_falls_back_to_direct_drawing() {
+        let _look = crate::worn();
+        let data = Arc::new(Ground::default());
+        let cam = Camera { x: 0., y: 0., z: 0.5 };
+        let mut cache = Cache::new(&data, &Tones::now(), &cam, (0., 0., 5000.)).unwrap();
+        finish(&mut cache);
+        let pan = Camera { x: 90., ..cam };
+        let mut cv = Canvas::new(violet::device::W, violet::device::H);
+        assert!(cache.show(&mut cv, &pan, Instant::now()));
+        cache.send = mpsc::channel().0;
+        cache.receive = mpsc::channel().1;
+        cache.finish_frame(Duration::ZERO, true, None);
+        assert!(cache.wake().is_some() && cache.ready(Instant::now(), Some(pan)));
+        assert!(!cache.show(&mut cv, &pan, Instant::now()));
+        assert!(cache.settled() && cache.wake().is_none());
     }
 
     #[test]
@@ -644,7 +768,7 @@ mod tests {
         finish(&mut old);
         let mut next = Cache::new(&after, &tones, &cam, (0.,0.,1000.)).unwrap();
         next.reuse(old, &before, &after);
-        let job = next.first.as_ref().unwrap();
+        let GridJob::Opening(job) = &next.grid else { panic!("expected opening grid") };
         assert!(!job.retained.is_empty() && !job.missing.is_empty());
         assert!(job.retained.iter().all(|tile| tile.at.x1 < 0));
         let total = job.retained.len() + job.missing.len();
@@ -654,7 +778,7 @@ mod tests {
         let mut cv = Canvas::new(violet::device::W, violet::device::H);
         next.revise(&before);
         assert!(next.show(&mut cv, &cam, Instant::now()));
-        assert!(next.pending);
+        assert!(next.pending());
         next.revise(&after);
         finish(&mut next);
         assert!(!next.settled());
@@ -685,13 +809,14 @@ mod tests {
             cache.revise(&next);
             let held = cells + cache.fades.held_cells();
             assert!(cache.show(&mut cv, &cam, now));
-            if !cache.pending {
+            if !cache.pending() {
                 assert!(held + cells > pool::CELL_BUDGET);
                 assert!(!cache.settled());
                 break;
             }
             assert!(held + cells <= pool::CELL_BUDGET);
-            while cache.pending {
+            cache.finish_frame(Duration::ZERO, false, None);
+            while cache.pending() {
                 assert!(Instant::now() < until);
                 cache.ready(now, Some(cam));
                 std::thread::yield_now();
@@ -703,7 +828,7 @@ mod tests {
         assert!(cache.ready(later, Some(cam)));
         assert_eq!(cache.fades.held_cells(), 0);
         assert!(cache.show(&mut cv, &cam, later));
-        assert!(cache.pending);
+        assert!(cache.pending());
         finish(&mut cache);
         assert!(Arc::ptr_eq(&cache.submitted, &newest));
         assert_eq!(cache.front.tiles.len(), cells);
@@ -727,7 +852,7 @@ mod tests {
         let mut cache = Cache::new(&ground, &tones, &cam, (0.0, 0.0, 2000.0)).unwrap();
         let now = Instant::now();
         assert!(cache.show(&mut cv, &cam, now));
-        assert!(!cache.pending, "show the first frame before the worker starts");
+        assert!(!cache.pending(), "show the first frame before the worker starts");
         finish(&mut cache);
         assert!(cache.show(&mut cv, &cam, now));
         assert!(cache.wake().is_none());
@@ -746,7 +871,7 @@ mod tests {
         for i in 1..=4 {
             cam.z += 0.125;
             assert!(cache.show(&mut cv, &cam, now + i * violet::frame::PERIOD));
-            assert!(!cache.pending);
+            assert!(!cache.pending());
             assert_eq!(cache.front.z, 0.5);
         }
         let due = cache.wake().unwrap();
@@ -827,9 +952,10 @@ mod tests {
         cache.aim(Some(target));
         let mid = Camera { z: 2., ..cam };
         assert!(cache.show(&mut cv, &mid, Instant::now()));
-        assert!(cache.pending);
+        assert!(cache.pending());
         let until = Instant::now() + Duration::from_secs(5);
-        while cache.pending {
+        cache.finish_frame(Duration::ZERO, true, None);
+        while cache.pending() {
             cache.ready(Instant::now(), Some(mid));
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(1));
@@ -838,7 +964,8 @@ mod tests {
         assert_eq!(cache.previous.as_ref().unwrap().z, cam.z);
         assert_eq!(cache.paint_target(&mid), target);
         assert!(cache.show(&mut cv, &mid, Instant::now()));
-        while cache.pending {
+        cache.finish_frame(Duration::ZERO, true, None);
+        while cache.pending() {
             cache.ready(Instant::now(), Some(mid));
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(1));

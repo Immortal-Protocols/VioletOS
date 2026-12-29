@@ -90,12 +90,21 @@ Durations overlap across threads and nested stages. Do not sum them.
 - Maps sends at most one location request at a time. READ_FIX measures
   service time off the UI thread. Discarding the reader on focus loss
   also discards its reply channel. The next session starts a new reader.
-- The raster worker checks for foreground work between cells. A new
-  frame can request an immediate yield. During motion the worker gets
-  half the time left after the last update, draw and present, clamped
-  to 2–8 ms between yields. This is a cooperative time slice, not a
-  deadline for an individual cell. Idle raster work runs unrestricted.
-  RASTER_YIELD measures elapsed time across the yield itself.
+- Drawing stages one grid request. The frame loop dispatches it after
+  presentation. A wake without a redraw also resumes unfinished work.
+  During a pan, Atlas estimates when the viewport will reach the nearest
+  edge of the current grid using drag or coast velocity in pixels per
+  second. It reserves one frame to swap grids.
+- For offscreen cells, the painter gets a third of the remaining frame
+  time, clamped to 1–5 ms. It normally returns after one or two cells.
+  The minimum rises with the number of cells left and the approach speed.
+  SPLIT counts partial replies. Each reply keeps the original source
+  snapshot and the UI swaps in the completed grid as a unit.
+- Visible gaps, scale changes, flights and edges within two frames bypass
+  splitting. The raster worker can still yield between cells for a new
+  foreground frame. During motion it yields after half the spare time
+  in the last frame, clamped to 2–8 ms. RASTER_YIELD measures elapsed
+  time across the yield itself. A single cell can exceed either budget.
 - SKIP_COVERED counts frames where an opaque previous scale covers
   some or all of the new grid. Intermediate blend weights still sample
   both. Compare clipped output with the full-overdraw reference test.

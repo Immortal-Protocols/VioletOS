@@ -72,6 +72,7 @@ mod enabled {
         GEOMETRY,
         RASTER,
         RASTER_YIELD,
+        SPLIT,
         SKIP_COVERED,
         BACKDROP,
         INTERRUPTED,
