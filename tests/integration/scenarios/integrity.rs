@@ -1107,6 +1107,13 @@ fn paired_bundle_stream_does_not_downgrade_a_protected_release() {
     assert_eq!(store.entries.iter().find(|e|e.name=="game").unwrap().protected,Some(protected));
 }
 
+// Supply an initial empty decision set at the synthetic verification edge.
+// Provisioned Runtime refuses GitHub installs before the first refresh.
+fn initial_store_verdicts(store: &mut Store) {
+    let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
+    store.accept_verdicts(&mut Io, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
+}
+
 #[test]
 fn github_binding_survives_reboot_and_only_the_exact_manifest_change_can_commit() {
     use crate::open::{bundle, sha256};
@@ -1120,6 +1127,7 @@ fn github_binding_survives_reboot_and_only_the_exact_manifest_change_can_commit(
     let next = bundle::encode("bin/demo", "caps: net, mic # camera\\ncaps: net", &[("bin/demo", 0o755, b"new")]).unwrap();
     assert!(Io.write(8, &old) && Io.write(0, &untagged(1, &[("demo", 8, &old)])) && Io.flush());
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    initial_store_verdicts(&mut store);
     *w.rt.fs.writable("/data/demo.save", true, true, 0).unwrap() = b"score=23".to_vec();
     assert_eq!(push(&mut w, &mut store, &next, 12, 34), Err(REVIEW_PENDING));
     assert_eq!(store.review.as_ref().unwrap().reason, "Bind to GitHub owner 12 repo 34. Adds mic");
@@ -1160,6 +1168,7 @@ fn local_origin_survives_restart_and_usb_cannot_skip_growth_approval() {
     let mut w = on(&image, &kept, 3);
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
     assert_eq!(store.entries[0].origin, appstore::Origin::Local);
+    initial_store_verdicts(&mut store);
     let raw = bundle::encode("bin/demo", "caps: camera", &[("bin/demo", 0o755, b"local2")]).unwrap();
     let size = raw.len() as u32;
     store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &raw, 0).unwrap();

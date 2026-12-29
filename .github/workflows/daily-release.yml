@@ -1,0 +1,55 @@
+name: Daily release branch
+
+# Inert until reviewed and renamed to daily-release.yml. Manual runs only preview.
+on:
+  schedule:
+    - cron: '17 8 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-release-branch
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    if: github.repository == 'Immortal-Protocols/VioletOS' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      # No checkout, signing credentials, build or publication. Re-runs use the
+      # original event's main commit and UTC date, even after midnight.
+      - name: Snapshot main once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          created=$(gh api "$repo/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          [[ "$created" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*Z$ ]]
+          day=${created%%T*}
+          branch="release/$day"
+          ref="refs/heads/$branch"
+          current() {
+            gh api "$repo/git/matching-refs/heads/$branch" |
+              jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .object.sha'
+          }
+          tip=$(current)
+          if [[ -n "$tip" ]]; then
+            echo "Keeping $branch@$tip (main at trigger was $GITHUB_SHA)"
+          elif [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+            echo "Preview only. Would create $branch@$GITHUB_SHA"
+          else
+            # Create only. A concurrent cut or a backport must never be replaced.
+            if ! gh api --method POST "$repo/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" --silent; then
+              tip=$(current)
+              [[ -n "$tip" ]] || exit 1
+              echo "Keeping $branch@$tip"
+            else
+              echo "Created $branch@$GITHUB_SHA"
+            fi
+          fi

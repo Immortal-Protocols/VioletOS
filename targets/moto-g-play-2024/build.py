@@ -445,12 +445,14 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                              or wlan_firmware is not None or gpu_firmware is not None or fp_service):
         raise SystemExit("--volatile-storage requires a timed, no-radio, no-GPU development image without fingerprint.")
     if os.environ.get("VIOLET_RELEASE") == "1":
+        import daily_release
         pkg.companion_key_path(REPO, os.environ)
         require_release_system_version(os.environ)
         if gpu_firmware is None:
             raise SystemExit("A release build requires Adreno 610 GPU firmware (--gpu-firmware).")
         if wlan_firmware is None:
             raise SystemExit("A release build requires radio/WLAN firmware (--wlan-firmware).")
+        daily_release.check(REPO, publishing=True)
     qualify = os.environ.get("VIOLET_TURNIP_QUALIFY") == "1"
     play = os.environ.get("VIOLET_TURNIP_PLAY") == "1"
     if play and (qualify or os.environ.get("VIOLET_GPU_CHECK_STAGING") == "1"):

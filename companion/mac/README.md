@@ -1,5 +1,7 @@
 # Violet Agent for macOS
 
+**[Branch policy](../../docs/daily-releases.md)** — Keep `main` stable. Review the exact commit and dogfood results before cutting a release. Build VioletOS and companion releases only from the same reviewed `release/YYYY-MM-DD` branch and pinned commit. **@wonderdawg, @nskpaun and @Leanderlorenzo should stay on `main` for daily dogfooding** of both products. Everyone else should use a reviewed release branch or the installed release for everyday builds. Use topic branches for development and testing.
+
 The Mac companion for VioletOS. Open **Violet** in the sidebar to pair one physical phone. Either this Mac shows a one-time code and the phone reads it (**Scan the Mac's code** in Agent on the phone), or you show the phone's code to this Mac's camera. Then talk: the phone streams its microphone here, Violet hears it, answers, and speaks on the phone. Ask for an app and Violet first searches GitHub for public repositories with the `violetos` topic (`get_github_app`, [GitHubApps.swift](VioletAgent/GitHubApps.swift)), builds it and installs it on the phone. When nothing fits ("Make me a simple scorekeeper"), Violet starts a build task, compiles it in the app workspace, installs it on the phone, and announces when it is ready.
 
 ```sh

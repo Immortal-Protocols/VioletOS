@@ -862,6 +862,24 @@ def include_python_bytecode(files, python_root):
         files["lib/python312.zip"] = (stdlib_zip(python_root, preview=True), 0o100644)
 
 
+def stamp_source(files, pin):
+    # Bake OS git commit SHA for Phone Twin base_commit identification (zero Rust rebuild cost).
+    base_commit = os.environ.get("VIOLET_BASE_COMMIT", "").strip()
+    if not base_commit:
+        try:
+            r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                base_commit = r.stdout.strip()
+        except Exception:
+            base_commit = ""
+    if pin:
+        import daily_release
+        daily_release.verify_artifact(daily_release.check(ROOT), pin, base_commit)
+        files["etc/violet-release"] = (f"{pin}\n".encode(), 0o100444)
+    if base_commit:
+        files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
+
+
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
     """compress=True writes "VGZ1", the gzip length, then the gzip of the
     archive (the handset carries it compressed in its boot image's ramdisk).
@@ -871,6 +889,11 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     arch = arch_of(arch)
     sys.path.insert(0, str(ROOT / "tools"))
     import build_python
+    # Preview also ships this builder without the release operator tools.
+    pin = None
+    if "VIOLET_RELEASE_SOURCE" in os.environ:
+        import daily_release
+        pin = daily_release.check(ROOT)
     out = Path(out)
     work = out.parent / "initfs-build"
     work.mkdir(parents=True, exist_ok=True)
@@ -1060,17 +1083,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     files["etc/hosts"] = (b"127.0.0.1 localhost\n", 0o100644)
     files["etc/nsswitch.conf"] = (b"hosts: files dns\n", 0o100644)
     files["etc/ssl/certs/ca-certificates.crt"] = (certs_fut.result(), 0o100644)
-    # Bake OS git commit SHA for Phone Twin base_commit identification (zero Rust rebuild cost).
-    base_commit = os.environ.get("VIOLET_BASE_COMMIT", "").strip()
-    if not base_commit:
-        try:
-            r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
-            if r.returncode == 0 and r.stdout.strip():
-                base_commit = r.stdout.strip()
-        except Exception:
-            base_commit = ""
-    if base_commit:
-        files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
+    stamp_source(files, pin)
     # Optional "What's new" release notes for Home (never fails a build if absent). A handset's
     # image has only its board's features: the phone itself cannot tell which handset it is.
     wn_override = os.environ.get("VIOLET_WHATS_NEW_FILE", "").strip()

@@ -1,17 +1,23 @@
 # Store publication and recovery
 
-This checkout has **no active signing keys**. Empty public key and
-signature files keep Store publication off. Files under `tests/` are the
-output of the Python publisher with ephemeral keys and fabricated metadata.
-No private fixture key is retained. Use OpenSSL 3 or later.
+The production public keys are pinned in this directory. Files under
+`tests/` contain synthetic examples only. Use OpenSSL 3 or later.
+
+## Review and custody
+
+The initial signed set is empty. A maintainer must check the source,
+the exact release binary and its SHA-256, its permissions and its observed
+behavior before assigning Reviewed. Document the reviewer, date, numeric
+repository ID, digest, findings and supporting evidence in the verdict PR.
+Each new digest needs its own review. Reviewed is no guarantee of safety.
 
 ## Release gates
 
-1. Maintainers must agree on who can sign verdicts, how to recover keys,
-   and what evidence counts as review. Record that review standard here
-   **before the first signature**. Reviewed records an examination of an
-   exact repository and binary. It makes no guarantee about the program.
-2. Keep the P-256 private key offline. Check `verdicts.json` by hand and
+1. The project owner holds the P-256 verdict key in a local Keychain,
+   outside CI. Sign verdicts manually. Keep the key non-exportable.
+   If lost or compromised, suspend signing and ship a replacement public
+   pin through an OS update. Preserve prior blocks and sequence history.
+2. Check `verdicts.json` by hand and
    increment its independent sequence for any change. A reviewed entry
    has a numeric repo_id, a lowercase SHA-256 and a date. A block has a
    reason and either a repo_id or a SHA-256. Blocks accumulate permanently.

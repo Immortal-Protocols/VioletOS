@@ -455,6 +455,9 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
             artifact: sha256(&bundle), slots: vec!["account".into(), "messages".into()] };
         (provenance, bundle.len() as u32, sha256(&program))
     }
+    // A provisioned store needs its first refresh before a protected install.
+    let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
+    store.accept_verdicts(&mut medium, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
     let (p1, len1, d1) = stage(&mut store, &mut fs, &mut medium, 1);
     let initial = store.prepare_release(&mut medium, "chat", len1, p1).unwrap();
     assert!(!initial.requires_migration_approval());
