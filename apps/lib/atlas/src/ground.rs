@@ -219,11 +219,16 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
     cv.fill(area, tones.land);
     // Paint buffered geometry only inside the tile that owns each pixel.
     if !ground.parts.is_empty() {
-        for ([w,s,e,n], piece) in &ground.parts {
+        let bounds = |[w,s,e,n]: &[f64;4]| {
             let (l,t) = cam.to_px(*w,*n);
             let (r,b) = cam.to_px(*e,*s);
             let edge = |v:f32| (v * fp::SCALE).round() as i32;
-            let clip = Rect::new(edge(l),edge(t),edge(r),edge(b)).intersect(area);
+            Rect::new(edge(l),edge(t),edge(r),edge(b)).intersect(area)
+        };
+        // A detail tile paints its own opaque land over the entire clip.
+        let start = ground.parts.iter().rposition(|(b,_)| bounds(b) == area).unwrap_or(0);
+        for (b, piece) in &ground.parts[start..] {
+            let clip = bounds(b);
             if !clip.is_empty() {
                 paint_masked(cv, piece, cam, tones, clip, mask);
             }
@@ -555,7 +560,7 @@ pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place,
     if cam.z >= 0.95 {
         let view = cam.bounds(0.0).map(|v| v as f32);
         let mut named: Vec<&str> = Vec::new();
-        for road in ground.roads.iter().chain(ground.parts.iter().flat_map(|(_, part)| part.labels.iter())) {
+        for road in ground.roads.iter().chain(&ground.labels).chain(ground.parts.iter().flat_map(|(_, part)| part.labels.iter())) {
             if named.len() >= 96 { break; }
             let b = road.bounds;
             if road.class < 2 || road.name.is_empty() || named.contains(&road.name.as_str()) || road.points.len() < 2 {

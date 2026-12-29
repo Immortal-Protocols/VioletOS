@@ -102,7 +102,37 @@ fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap_or("")
 }
 
+// Keep only the encoded overlay layers while geometry is being loaded.
+// Reuse the same bounded decoder later, without retaining whole responses.
+#[derive(Default)]
+pub struct Overlays {
+    pub streets: Vec<u8>,
+    pub pins: Vec<u8>,
+}
+impl Overlays {
+    fn append(dst: &mut Vec<u8>, layer: &[u8]) {
+        dst.push(26);
+        let mut n = layer.len();
+        while n >= 128 {
+            dst.push((n as u8 & 127) | 128);
+            n >>= 7;
+        }
+        dst.push(n as u8);
+        dst.extend_from_slice(layer);
+    }
+}
+
+pub fn base(tile: Tile, data: &[u8]) -> Option<(Scene, Overlays)> {
+    let mut later = Overlays::default();
+    let scene = parse(tile, data, Some(&mut later))?;
+    Some((scene, later))
+}
+
 pub fn decode(tile: Tile, data: &[u8]) -> Option<Scene> {
+    parse(tile, data, None)
+}
+
+fn parse(tile: Tile, data: &[u8], mut later: Option<&mut Overlays>) -> Option<Scene> {
     if data.len() > 2 << 20 {
         return None;
     }
@@ -111,6 +141,24 @@ pub fn decode(tile: Tile, data: &[u8]) -> Option<Scene> {
     fields(data, |key, layer| {
         if key != 26 {
             return Some(());
+        }
+        if let Some(later) = later.as_deref_mut() {
+            let mut name = "";
+            fields(layer, |tag, bytes| {
+                if tag == 10 {
+                    name = text(bytes);
+                }
+                Some(())
+            })?;
+            let dst = match name {
+                "transportation_name" => Some(&mut later.streets),
+                "place" | "poi" => Some(&mut later.pins),
+                _ => None,
+            };
+            if let Some(dst) = dst {
+                Overlays::append(dst, layer);
+                return Some(());
+            }
         }
         let (mut name, mut extent) = ("", 4096);
         let (mut keys, mut values, mut features) = (vec![], vec![], vec![]);
@@ -350,7 +398,14 @@ mod tests {
                     std::env::var("ATLAS_SAMPLE").unwrap()
                 ))
                 .unwrap();
-                let s = decode(Tile(14, x, y), &bytes).unwrap();
+                let tile = Tile(14, x, y);
+                let s = decode(tile, &bytes).unwrap();
+                let (base, overlays) = base(tile, &bytes).unwrap();
+                assert!(base.places.is_empty());
+                let streets = decode(tile, &overlays.streets).unwrap();
+                let pins = decode(tile, &overlays.pins).unwrap();
+                assert_eq!(base.shapes.len() + streets.shapes.len(), s.shapes.len());
+                assert_eq!(pins.places.len(), s.places.len());
                 eprintln!(
                     "{x}/{y}: {} shapes {} places",
                     s.shapes.len(),

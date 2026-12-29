@@ -486,20 +486,43 @@ impl Maps {
     }
 
     fn receive_tiles(&mut self) -> bool {
-        let Some(frame) = self.online.poll() else { return false };
+        use super::online::Update;
         let Some(origin) = self.origin else { return false };
-        if frame.ground.is_empty() && frame.places.is_empty() && !self.online.showing {
+        let idle = !self.dragging_map() && self.glide.is_none()
+            && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
+            && self.tiles.as_ref().is_none_or(Cache::settled);
+        let Some(update) = self.online.poll(idle) else { return false };
+        let places = match update {
+            Update::Base(mut frame) => {
+                if frame.ground.is_empty() && !self.online.showing {
+                    return self.sites.is_empty();
+                }
+                self.online.showing = true;
+                if let Some(mut next) = frame.cache.take() {
+                    if let Some(old) = self.tiles.take() {
+                        next.reuse(old, &self.ground, &frame.ground);
+                    }
+                    self.tiles = Some(next);
+                } else if frame.ground.is_empty() {
+                    self.tiles = None;
+                } else if let Some(tiles) = &mut self.tiles {
+                    tiles.revise(&frame.ground);
+                }
+                self.ground = frame.ground;
+                return true;
+            }
+            Update::Streets(streets) => {
+                self.online.streets = streets;
+                return self.online.showing;
+            }
+            Update::Pins(places) => places,
+        };
+        if !self.online.showing && places.is_empty() {
             return self.sites.is_empty();
         }
         let chosen = self.picked.map(|i| self.sites[i].id.clone());
-        self.online.showing = !frame.ground.is_empty() || !frame.places.is_empty();
-        let mut cache = frame.cache;
-        if let (Some(next), Some(old)) = (&mut cache, self.tiles.take()) {
-            next.reuse(old, &self.ground, &frame.ground);
-        }
-        self.tiles = cache;
-        self.ground = frame.ground;
-        self.place(frame.places, origin);
+        self.online.showing = !self.ground.is_empty() || !places.is_empty();
+        self.place(places, origin);
         if let Some(id) = chosen {
             self.picked = self.sites.iter().position(|s| s.id == id);
             if self.picked.is_none() { self.pick(None, false); }
@@ -770,7 +793,7 @@ impl Maps {
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
         keys.into_iter().chain(self.tiles.as_ref().and_then(Cache::wake))
-            .chain((self.online.waiting && (self.touch.is_none() || self.dragging_map())).then(|| Instant::now() + std::time::Duration::from_millis(45))).min()
+            .chain((self.online.waiting && (self.touch.is_none() || self.dragging_map())).then(|| Instant::now() + violet::frame::PERIOD)).min()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -990,7 +1013,8 @@ impl Maps {
         for seen in &self.seen {
             taken.push([seen.x, seen.y, 42.0, 42.0]);
         }
-        ground::names(cv, &self.fonts, &self.ground, &self.names, cam, tones, &mut taken);
+        let streets = if self.online.showing { &self.online.streets } else { &self.ground };
+        ground::names(cv, &self.fonts, streets, &self.names, cam, tones, &mut taken);
     }
 
     /// Discs, markers, the chosen one on its tail, and you.
@@ -1151,6 +1175,9 @@ impl Maps {
             let from = left + space::S4 + i as f32 * cell;
             f.label_mid(cv, t.label, word, from, from + cell, y + (field - t.label.line) / 2.0, if i == self.layer { b.ink_1 } else { b.ink_2 });
         }
+        // A collapsed tray never shows the sorted search results.
+        let (start, bottom, _) = self.list_window(0);
+        if start >= bottom { return; }
         let results = self.results();
         let (list_top, foot, _) = self.list_window(results.len());
         let window = Rect::new(map.x0, fp::px(list_top), map.x1, fp::px(foot)).intersect(map);
