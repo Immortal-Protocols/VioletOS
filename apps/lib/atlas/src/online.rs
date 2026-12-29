@@ -1,5 +1,5 @@
-//! One foreground worker. Coalesce camera changes before starting another
-//! transfer. All disk, HTTP, decoding and first-frame raster work stays here.
+//! Four concurrent transfers feed one decoder. Only the decoder owns the
+//! disk cache, revision, retry policy and session budget.
 use super::{
     camera::Camera,
     ground::{Ground, Tones},
@@ -70,7 +70,136 @@ fn expiry(r: &http::Response) -> Option<u64> {
     (left > 0).then(|| now().saturating_add(left.min(365 * 86400)))
 }
 
+const LANES: usize = 4;
+#[derive(Default)]
+struct Interest {
+    tiles: Vec<Tile>,
+    running: Vec<(Tile, http::Transfer)>,
+}
+impl Interest {
+    fn set(&mut self, tiles: Vec<Tile>) {
+        for (tile, token) in &self.running {
+            if !tiles.contains(tile) {
+                token.cancel();
+            }
+        }
+        self.tiles = tiles;
+    }
+}
+struct Work {
+    tile: Tile,
+    rev: String,
+    limit: usize,
+    token: http::Transfer,
+}
+type Reply = (Work, std::io::Result<http::Response>);
+struct Downloads {
+    send: mpsc::Sender<Work>,
+    replies: mpsc::Receiver<Reply>,
+    interest: Arc<Mutex<Interest>>,
+}
+fn download(w: &Work) -> std::io::Result<http::Response> {
+    let Tile(z, x, y) = w.tile;
+    http::get_cancellable(
+        &format!("{BASE}/{}/{z}/{x}/{y}.pbf", w.rev),
+        &[("User-Agent", "VioletOS-Maps/1.0")],
+        w.limit,
+        &w.token,
+    )
+}
+impl Downloads {
+    fn start(
+        interest: Arc<Mutex<Interest>>,
+        fetch: fn(&Work) -> std::io::Result<http::Response>,
+    ) -> Option<Self> {
+        let (send, jobs) = mpsc::channel::<Work>();
+        let jobs = Arc::new(Mutex::new(jobs));
+        let (done, replies) = mpsc::channel();
+        for i in 0..LANES {
+            let jobs = jobs.clone();
+            let done = done.clone();
+            std::thread::Builder::new()
+                .name(format!("atlas fetch {i}"))
+                .spawn(move || loop {
+                    let work = jobs.lock().unwrap().recv();
+                    let Ok(work) = work else { break };
+                    let response = fetch(&work);
+                    if done.send((work, response)).is_err() {
+                        break;
+                    }
+                })
+                .ok()?;
+        }
+        Some(Self {
+            send,
+            replies,
+            interest,
+        })
+    }
+
+    // Reserve the worst case before dispatch, including replies awaiting
+    // decode. At most four bodies can be outstanding, even across pans.
+    fn next(
+        &self,
+        tiles: &[Tile],
+        rev: &str,
+        used: &mut usize,
+        current: &dyn Fn() -> bool,
+    ) -> Option<Reply> {
+        while current() {
+            {
+                let mut interest = self.interest.lock().unwrap();
+                for &tile in tiles {
+                    if interest.running.len() == LANES || *used == CAP {
+                        break;
+                    }
+                    if !interest.tiles.contains(&tile)
+                        || interest.running.iter().any(|(t, _)| *t == tile)
+                    {
+                        continue;
+                    }
+                    let limit = BODY.min(CAP - *used);
+                    let token = http::Transfer::default();
+                    self.send
+                        .send(Work {
+                            tile,
+                            rev: rev.into(),
+                            limit,
+                            token: token.clone(),
+                        })
+                        .ok()?;
+                    interest.running.push((tile, token));
+                    *used += limit;
+                }
+                if interest.running.is_empty() {
+                    return None;
+                }
+            }
+            let (work, result) = match self.replies.recv_timeout(Duration::from_millis(12)) {
+                Ok(pair) => pair,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return None,
+            };
+            self.interest
+                .lock()
+                .unwrap()
+                .running
+                .retain(|(t, _)| *t != work.tile);
+            let bytes = result.as_ref().map_or(work.token.received(), |r| {
+                r.body.len().max(work.token.received())
+            });
+            *used -= work.limit - bytes.min(work.limit);
+            if work.token.cancelled() || work.rev != rev || !tiles.contains(&work.tile) {
+                continue;
+            }
+            return Some((work, result));
+        }
+        None
+    }
+}
+
 struct Source {
+    downloads: Option<Downloads>,
     fetch: Fetch,
     store: Store,
     revision: Option<(String, Instant)>,
@@ -91,6 +220,13 @@ impl Source {
         }
         let response = (self.fetch)(url, limit);
         self.used += response.as_ref().map_or(limit, |r| r.body.len().min(limit));
+        self.accept(response, limit)
+    }
+    fn accept(
+        &mut self,
+        response: std::io::Result<http::Response>,
+        limit: usize,
+    ) -> Option<http::Response> {
         match response {
             Ok(r) if r.status == 200 && r.body.len() <= limit => Some(r),
             Ok(r) if r.status == 404 => {
@@ -350,8 +486,16 @@ impl Memory {
             .iter()
             .take_while(|t| self.parts.iter().any(|p| p.tile == **t))
             .count();
-        for (index, &tile) in parents.iter().chain(&order).enumerate() {
-            let coarse = parents.contains(&tile);
+        let mut queue: Vec<_> = parents.iter().chain(&order).copied().collect();
+        if source.downloads.is_some() {
+            // Present memory and disk hits before blocking on a network miss.
+            queue.sort_by_key(|t| {
+                !self.parts.iter().any(|p| p.tile == *t)
+                    && source.store.best(&[*t]).as_deref() != rev.as_deref()
+            });
+        }
+        for index in 0..queue.len() {
+            let mut tile = queue[index];
             if !current() {
                 return None;
             }
@@ -370,10 +514,38 @@ impl Memory {
                     if !current() {
                         return None;
                     }
-                    let Tile(z, x, y) = tile;
                     let r = rev.as_deref()?;
-                    let Some(response) = source.get(&format!("{BASE}/{r}/{z}/{x}/{y}.pbf"), BODY)
-                    else {
+                    let response = if let Some(pool) = &source.downloads {
+                        if Instant::now() < source.retry {
+                            continue;
+                        }
+                        let candidates: Vec<_> = queue[index..]
+                            .iter()
+                            .copied()
+                            .filter(|t| {
+                                *t == tile
+                                    || (!self.parts.iter().any(|p| p.tile == *t)
+                                        && source.store.best(&[*t]).as_deref() != Some(r))
+                            })
+                            .collect();
+                        let Some((work, reply)) =
+                            pool.next(&candidates, r, &mut source.used, current)
+                        else {
+                            if !current() {
+                                return None;
+                            }
+                            source.detail = "Session limit reached";
+                            continue;
+                        };
+                        tile = work.tile;
+                        let offset = queue[index..].iter().position(|t| *t == tile)?;
+                        queue.swap(index, index + offset);
+                        source.accept(reply, work.limit)
+                    } else {
+                        let Tile(z, x, y) = tile;
+                        source.get(&format!("{BASE}/{r}/{z}/{x}/{y}.pbf"), BODY)
+                    };
+                    let Some(response) = response else {
                         continue;
                     };
                     // A change of viewport invalidates a frame, but a response
@@ -396,12 +568,12 @@ impl Memory {
                     continue;
                 };
                 let mut piece = Ground::of(&scene, origin);
-                if coarse {
+                if parents.contains(&tile) {
                     overlays = vector::Overlays::default();
                     piece.roads.retain(|f| f.class >= 2);
                 }
                 let cost = cost(&piece) + overlays.streets.capacity() + overlays.pins.capacity();
-                if bytes + cost > 8 << 20 || (coarse && cost > 2 << 20) {
+                if bytes + cost > 8 << 20 || (parents.contains(&tile) && cost > 2 << 20) {
                     source.detail = "Detail limited";
                     continue;
                 }
@@ -414,14 +586,19 @@ impl Memory {
                 });
                 self.key = Some((origin, rev.clone()?));
             }
+            let coarse = parents.contains(&tile);
             let part = self.parts.iter().find(|p| p.tile == tile)?;
             if !part.ground.is_empty()
                 || !part.ground.rail.is_empty()
                 || !part.ground.streams.is_empty()
             {
-                ground
-                    .parts
-                    .push((tile.bounds(origin), part.ground.clone()));
+                let piece = (tile.bounds(origin), part.ground.clone());
+                // A late overview must never obscure a sharper tile.
+                if coarse {
+                    ground.parts.insert(0, piece);
+                } else {
+                    ground.parts.push(piece);
+                }
             }
             if !coarse {
                 complete += 1;
@@ -527,7 +704,7 @@ struct Worker {
     pending: Arc<Mutex<Pending>>,
     receive: mpsc::Receiver<(usize, Update)>,
     generation: Arc<AtomicUsize>,
-    wanted: Arc<Mutex<Vec<Tile>>>,
+    wanted: Arc<Mutex<Interest>>,
 }
 impl Worker {
     fn start() -> Option<Self> {
@@ -537,12 +714,13 @@ impl Worker {
         let (done, receive) = mpsc::sync_channel(1);
         let generation = Arc::new(AtomicUsize::new(0));
         let seq = generation.clone();
-        let wanted = Arc::new(Mutex::new(Vec::<Tile>::new()));
+        let wanted = Arc::new(Mutex::new(Interest::default()));
         let latest = wanted.clone();
         std::thread::Builder::new()
             .name("atlas source".into())
             .spawn(move || {
                 let mut source = Source {
+                    downloads: Downloads::start(latest.clone(), download),
                     fetch: https,
                     store: Store::open("/data".into()),
                     revision: None,
@@ -566,7 +744,7 @@ impl Worker {
                             &mut source,
                             job,
                             &current,
-                            &|tile| latest.lock().unwrap().contains(&tile),
+                            &|tile| latest.lock().unwrap().tiles.contains(&tile),
                             &mut |frame| {
                                 if current() {
                                     // Never drop the first cache. Later previews are cumulative.
@@ -609,7 +787,7 @@ impl Worker {
             }
             _ => vec![],
         };
-        *self.wanted.lock().unwrap() = tiles;
+        self.wanted.lock().unwrap().set(tiles);
         let id = self.generation.fetch_add(1, SeqCst) + 1;
         self.pending.lock().unwrap().replace(id, task);
         // A queued wake already covers the latest position.
@@ -618,7 +796,7 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.wanted.lock().unwrap().clear();
+        self.wanted.lock().unwrap().set(vec![]);
         self.generation.fetch_add(1, SeqCst);
     }
 }
@@ -757,6 +935,49 @@ mod tests {
     }
 
     #[test]
+    fn four_in_flight_keep_overlap_and_cancel_obsolete() {
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        static STOPPED: AtomicUsize = AtomicUsize::new(0);
+        let interest = Arc::new(Mutex::new(Interest::default()));
+        let tiles: Vec<_> = (0..5).map(|x| Tile(14, x, 1)).collect();
+        interest.lock().unwrap().set(tiles.clone());
+        let pool = Downloads::start(interest.clone(), |work| {
+            STARTED.fetch_add(1, SeqCst);
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                if work.token.cancelled() {
+                    STOPPED.fetch_add(1, SeqCst);
+                    return Err(std::io::Error::other("cancelled"));
+                }
+                if work.tile.1 == 3 && STOPPED.load(SeqCst) == 3 {
+                    return fixture(BASE, work.limit);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::io::ErrorKind::TimedOut.into())
+        })
+        .unwrap();
+        let mut used = 0;
+        let until = Instant::now() + Duration::from_secs(4);
+        let first = pool.next(&tiles, "version", &mut used, &|| {
+            STARTED.load(SeqCst) < 4 && Instant::now() < until
+        });
+        assert!(first.is_none());
+        assert_eq!(STARTED.load(SeqCst), 4);
+        assert_eq!(used, 4 * BODY);
+        interest.lock().unwrap().set(vec![tiles[3]]);
+        let (kept, reply) = pool
+            .next(&tiles[3..4], "version", &mut used, &|| {
+                Instant::now() < until
+            })
+            .unwrap();
+        assert_eq!(kept.tile, tiles[3]);
+        assert!(reply.is_ok());
+        assert_eq!(STARTED.load(SeqCst), 4);
+        assert_eq!(STOPPED.load(SeqCst), 3);
+    }
+
+    #[test]
     fn neighbouring_views_share_the_same_overview() {
         let t = Tile(14, 8414, 5384);
         let next = Tile(14, 8415, 5384);
@@ -771,6 +992,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("atlas-flow-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let mut source = Source {
+            downloads: None,
             fetch: fixture,
             store: Store::open(dir.clone()),
             revision: None,
@@ -875,6 +1097,31 @@ mod tests {
             layers.as_slice(),
             [Update::Streets(_), Update::Pins(_)]
         ));
+        // Exercise the real scheduler and decoder together, including the
+        // fifth request which must wait for an available transfer slot.
+        let mut fresh = job(true);
+        fresh.reuse = true;
+        fresh.view.tiles = (8400..8405).map(|x| Tile(14, x, 5384)).collect();
+        let interest = Arc::new(Mutex::new(Interest::default()));
+        let mut needed = fresh.view.tiles.clone();
+        needed.extend(overview(&fresh.view.tiles));
+        let count = needed.len();
+        interest.lock().unwrap().set(needed);
+        source.downloads = Some(
+            Downloads::start(interest.clone(), |w| {
+                fixture(
+                    "https://tiles.openfreemap.org/planet/20261227_test/14/8415/5384.pbf",
+                    w.limit,
+                )
+            })
+            .unwrap(),
+        );
+        let before = source.used;
+        let result = mem.load(&mut source, fresh, || true).unwrap();
+        assert!(result.complete);
+        assert_eq!(result.ground.parts.len(), count);
+        assert!(interest.lock().unwrap().running.is_empty());
+        assert_eq!(source.used - before, count * 26);
         source.used = CAP;
         assert!(source.get(BASE, 100).is_none());
         assert!(source.store.clear());
