@@ -17,23 +17,46 @@ TARGET = image.ARCHES["aarch64"]["target"]
 LOCK = TOOLS / "store-builder/Cargo.lock"
 
 
-def workspace(name, version):
+# Keep both members in the trusted workspace so one frozen lock covers both
+# builds. Only the selected package is compiled (workspace resolver 2).
+PROFILES = {
+    "_violet_plain": "violet.workspace = true",
+    "_violet_media": """
+violet = { workspace = true, features = ["net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "pcm"] }
+jpeg-decoder = { version = "0.3", default-features = false }
+""",
+}
+
+
+def profile(dependencies):
+    for member, declaration in PROFILES.items():
+        if dependencies == tomllib.loads(declaration):
+            return member
+    sys.exit("Use a supported Store dependency set from docs/store-releases.md")
+
+
+def workspace(member=None, name=None, version=None):
     template = (TOOLS / "agent-workspace/Cargo.toml").read_text()
     Path("Cargo.toml").write_text(template.replace("@VIOLET@", "/sdk/apps/lib/violet"))
-    lock = LOCK.read_text().replace('name = "violet-builder-template"\nversion = "0.1.0"',
-                                    f'name = "{name}"\nversion = "{version}"')
+    lock = LOCK.read_text()
+    for placeholder, declaration in PROFILES.items():
+        if placeholder == member:
+            lock = lock.replace(f'name = "{member}"\nversion = "0.1.0"',
+                                f'name = "{name}"\nversion = "{version}"')
+            continue
+        stub = Path("apps") / placeholder
+        (stub / "src").mkdir(parents=True)
+        (stub / "src/main.rs").touch()
+        (stub / "Cargo.toml").write_text(f'[package]\nname="{placeholder}"\nversion="0.1.0"\n'
+                                         f'edition="2021"\n[dependencies]\n{declaration}\n')
     Path("Cargo.lock").write_text(lock)
-    app = Path("apps") / name
-    app.mkdir(parents=True)
-    return app
 
 
 def fetch():
-    app = workspace("violet-builder-template", "0.1.0")
-    (app / "Cargo.toml").write_text('[package]\nname="violet-builder-template"\nversion="0.1.0"\n'
-                                   'edition="2021"\n[dependencies]\nviolet.workspace=true\n')
-    (app / "src").mkdir()
-    (app / "src/main.rs").touch()
+    workspace()
     subprocess.run(["cargo", "fetch", "--locked", "--target", TARGET], check=True)
 
 
@@ -42,12 +65,12 @@ def build(files):
     pkg = spec.get("package", {})
     name, version = pkg.get("name", ""), pkg.get("version", "")
     if (set(spec) != {"package", "dependencies"} or
-            spec["dependencies"] != {"violet": {"workspace": True}} or
             set(pkg) - {"name", "version", "edition", "description", "license", "authors", "publish"} or
             not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) or
             not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or pkg.get("edition") != "2021"):
-        sys.exit("Store builder v1 needs a Rust 2021 app with only violet.workspace = true")
-    app = workspace(name, version)
+        sys.exit("Expected a standalone Rust 2021 Store app")
+    workspace(profile(spec["dependencies"]), name, version)
+    app = Path("apps") / name
     for path, data in files.items():
         if (".." in Path(path).parts or not (path in {"Cargo.toml", "manifest.txt"} or path.startswith("src/"))):
             sys.exit("Unexpected build input")

@@ -12,8 +12,31 @@ publish** makes a standard release.
 ### Publish a review candidate
 
 Version 1 supports standalone Rust 2021 app repositories with a root
-`Cargo.toml`, a single `src/main.rs` binary and only `violet.workspace = true`
-under dependencies. Use a lowercase package name and a numeric x.y.z version.
+`Cargo.toml` and a single `src/main.rs` binary. Use a lowercase package name
+and a numeric x.y.z version. Choose one of two complete dependency sets.
+For a basic app use
+
+```toml
+[dependencies]
+violet.workspace = true
+```
+
+For a networked audio player such as Tune Drift use
+
+```toml
+[dependencies]
+violet = { workspace = true, features = ["net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "pcm"] }
+jpeg-decoder = { version = "0.3", default-features = false }
+```
+
+Keep the versions and feature lists as shown. The builder matches the entire
+dependency table and uses one trusted lockfile. The `net` feature compiles SDK
+support for networking. Declare the permissions the app uses separately in
+`manifest.txt`, for example `caps: net audio-out` for a streaming player.
+
 Put source and embedded assets under `src/`. Include `manifest.txt` at the root
 when requesting capabilities or setting the minimum API level. If you specify
 `min-api: N`, use the same number in the [release descriptor](#apps-that-need-a-newer-system).

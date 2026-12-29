@@ -3,8 +3,11 @@ import io
 import json
 import os
 from pathlib import Path
-import tempfile
+import runpy
 import stat
+import sys
+import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -23,6 +26,14 @@ def archive(extra=None):
         if extra:
             z.writestr(extra, "extra")
     return stream.getvalue()
+
+
+MEDIA = """violet = { workspace = true, features = ["net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "pcm"] }
+jpeg-decoder = { version = "0.3", default-features = false }
+"""
 
 
 class Rebuild(unittest.TestCase):
@@ -93,8 +104,25 @@ class Rebuild(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "manifest"):
                     self.run_verify()
 
+    def test_exact_dependency_sets(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            profile = runpy.run_path(str(b.ROOT / "tools/store-builder/compile_app.py"))["profile"]
+        basic = tomllib.loads("violet.workspace = true")
+        media = tomllib.loads(MEDIA)
+        self.assertNotEqual(profile(basic), profile(media))
+        for change in (dict(basic, ring="0.17"), dict(media, serde_json={"path": "."}),
+                       dict(media, violet={"workspace": True, "features": ["store-index"]}),
+                       dict(media, symphonia="0.5"), dict(media, serde="1")):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                profile(change)
+
     @unittest.skipUnless(os.getenv("VIOLET_TEST_DOCKER") == "1", "Opt in with VIOLET_TEST_DOCKER=1")
     def test_real_publisher_and_reviewer(self):
+        for dependencies in ("violet.workspace=true\n", MEDIA):
+            with self.subTest(dependencies=dependencies):
+                self.round_trip(dependencies)
+
+    def round_trip(self, dependencies):
         # Stub only GitHub transport. Both paths must build in fresh containers.
         with tempfile.TemporaryDirectory() as tmp:
             app, out = Path(tmp) / "demo", Path(tmp) / "out"
@@ -102,7 +130,7 @@ class Rebuild(unittest.TestCase):
             (app / "src/main.rs").write_text("fn main() {}")
             (app / "manifest.txt").write_text("min-api: 1\ncaps: net\nwhy: Download weather\n")
             (app / "Cargo.toml").write_text('[package]\nname="demo"\nversion="1.0.0"\n'
-                                           'edition="2021"\n[dependencies]\nviolet.workspace=true\n')
+                                           'edition="2021"\n[dependencies]\n' + dependencies)
             b.git(app, "init", "-q")
             b.git(app, "add", ".")
             b.git(app, "-c", "user.name=Test", "-c", "user.email=test@example.org",
