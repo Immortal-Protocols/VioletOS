@@ -5,7 +5,7 @@ Branch: work/phone-git-probe. Only SGL3, direct device tools. Preserve account, 
 
 ## Current state
 
-- Physical SGL3 normal33 RAM build, session 6736219831313 at 0x05100000, signed in. Normal test-prompt mode is off. Orbit qaorbit8/history6; C qacnext7/history7; Rust qarustnext8/history5. Only disposable QA projects changed. Both installed Violet slots untouched; active A and both recorded successful/bootable.
+- Physical SGL3 normal33 RAM build, session 6736219831313 at 0x05100000, signed in. Normal test-prompt mode is off. Orbit qaorbit8/history8; C qacnext7/history7; Rust qarustnext8/history5. Only disposable QA projects changed. Both installed Violet slots untouched; active A and both recorded successful/bootable.
 - Parser, source ownership, Python Git, C and Rust integration committed locally through 10dd84b9. No merge/push. Native Tools package contains verified C/Rust assets, initially provisioned by Mac USB; generated app compile/package/install ran on phone.
 
 ## Active order
@@ -154,7 +154,7 @@ Current action: build-only artifact evidence is complete; all installation gates
 | Check | Result | Concrete remaining work |
 | --- | --- | --- |
 |1 First use/auth|Partial physical + host fixtures|Current image was lab-provisioned. Fresh shipping kit/browser provisioning needs a blank isolated rehearsal. Real logout/account swap intentionally avoided; refresh/account races covered with fakes.|
-|2 Targeting|Explicit targets/background switch pass; ambiguity failed|39b43670 returns invalid exact opens to tool loop; normal33 physical retest underway. No fuzzy target selection.|
+|2 Targeting|Primary physical pass|39b43670 normal33 resolves ambiguous request by asking among actual counters; follow-up offers exact C One and approval opens saved7. Explicit targets and pending-action background switch previously pass. No fuzzy target selection.|
 |3 Concurrent/cancel|Partial|Install/Restore cancel, background target and duplicate approval pass. Chat UI has no build Stop/concurrent follow-up path; that requires distinct UI/work ownership work.|
 |4 Search/app|Primary physical pass; partial negatives|Official release verified and rendered in same persistent app; installed-app search telemetry confirmed. Full unavailable-page/offline matrix incomplete.|
 |5 Attachments|Blocked by absent input contract|No attachment project tool/UI exists in this trial; multi-file assets outside current source-string API.|
@@ -167,3 +167,11 @@ Current action: build-only artifact evidence is complete; all installation gates
 |12 Full rehearsal|Partial, not shipping claim|Coherent normal image runs preserved app/chat/history/model routes. Fresh first-use, missing capability implementations and OS gates prevent full autonomous Mac replacement claim.|
 
 -39b43670 physical normal33 targeting closed: fresh `open counter` asks among actual Orbit/C/Rust Counter titles. Follow-up C Counter One offers correct Open card; approval launches existing qacnext at7. No fuzzy resolver, install or counter tap.302 Agent host tests pass. Current normal33 bootSHA5faf8587600ad17dce824bd06002f04d1e775672c8624a5c0dea7ad4e947cd95; source/artifacts preserved build/recovery-normal33. Session6736219831313; both installed slots untouched.
+
+- Normal33 negative web UI check: nonexistent example.invalid returned inaccessible/no invented contents; follow-up official Rust search returned the release/date sources. No extra fetch telemetry enabled for the negative turn, so only UI outcome is claimed. Raw link markup remains. Next actual failure test is a deliberate missing-module import in disposable qaorbit followed by approved exact Git restore/data check; no unrelated app changes.
+
+- Normal33 missing-module failure/recovery: disposable qaorbit same-ID update installed via real signed-in chat, opening from Home logged exact ModuleNotFoundError missingqamodule. Follow-up read Git and offered Restore card; approved exact prior-version restore and installer confirmed same qaorbit. Saved-count/source-hash verification now in progress; no unrelated apps changed.
+
+- Missing-module exact recovery verified physically: same qaorbit opens at8, one Home search result. Existing on-phone Native Audit reads3998B source SHA a13cc94c405f7f47c3e7517113fa1c7ef8fb36334e277649e341750ead22fdf5 matching the pre-test baseline. Neither edit nor restore used host build/package/install. Final signed-in Git readback confirms8 versions and no missing import; expected two versions only. Evidence signed-chat/missing-module.
+
+- Final missing-module test readback:8 Python Git versions (6baseline +1bad import +1exact restore), source missing import absent, count8 and pretest3998B hash restored. Phone normal33 atHome, signed-in, no pending action. Concrete remaining runtime-diagnostics gap: failed app silently returnsHome; module error was USB-observed and user-reported to chat, because no scoped runtime-log tool exists in the standalone API.
