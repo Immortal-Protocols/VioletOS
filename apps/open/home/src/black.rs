@@ -8,9 +8,10 @@ use violet::faceplate::{
 };
 use violet::{canvas::mix_w, Canvas, Color, Rect};
 
-/// Its ground, and how light the fine line along its edge is. On a light page it is black, without a line; on a dark one, where black could not be seen, it is as light as a key.
+/// Its ground, and how light the fine line along its edge is. It is black everywhere; on a dark page the line says where it ends. (Until version 28 it was as light as a key there; the owner, 28 December: "on dark mode right now, the mod and remove
+/// button at the bottom are like gray. That makes no sense. It should be black. Black liquid, like we have all the other stuff too".)
 pub fn tones() -> (Color, f32) {
-    if fp::look().settings.dark_appearance() { (dark::KEY, dark::EDGE) } else { (dark::BLACK, 0.0) }
+    (dark::BLACK, if fp::look().settings.dark_appearance() { dark::EDGE } else { 0.0 })
 }
 
 /// `l` laid onto `c` within `area`. `inside` holds its ground with what stands on it, its first pixel at `at` on the glass: that is cut by the liquid's edge.
@@ -115,8 +116,8 @@ pub enum Sign {
     Bin,
     Undo,
     Check,
-    /// The pen Violet at the thumb has for the same (topedge/src/signs.rs).
-    Pen,
+    /// The one Violet at the thumb has for the same (topedge/src/signs.rs): two that come out of one.
+    Fork,
 }
 /// How large it is over a word, how thick its line; how far over the middle it begins, and how far under it the word's line.
 const SIGN: f32 = 22.0;
@@ -146,16 +147,13 @@ fn lines(sign: Sign) -> Vec<Vec<(f32, f32)>> {
         }
         Sign::Undo => vec![vec![(4.5, 5.0), (4.5, 10.0), (9.5, 10.0)], arc((12.06, 13.56), 8.0, 206.5, 526.0).collect()],
         Sign::Check => vec![vec![(5.2, 12.6), (9.9, 17.2), (18.8, 7.4)]],
-        Sign::Pen => {
-            // along its own length, its point to the left and down
-            let turned = |run: Vec<(f32, f32)>| run.into_iter().map(|(a, b)| (12.0 + (a + b) * std::f32::consts::FRAC_1_SQRT_2, 12.0 + (b - a) * std::f32::consts::FRAC_1_SQRT_2)).collect::<Vec<_>>();
-            let mut body = vec![(-9.9, 0.7), (-6.1, 3.2)];
-            body.extend(arc((-5.6, 2.5), 0.9, 124.0, 90.0));
-            body.extend(arc((7.4, 2.5), 0.9, 90.0, 0.0));
-            body.extend(arc((7.4, -2.5), 0.9, 0.0, -90.0));
-            body.extend(arc((-5.6, -2.5), 0.9, -90.0, -124.0));
-            body.extend(arc((-9.4, 0.0), 0.9, -124.0, -236.0));
-            vec![turned(body), turned(vec![(4.0, -3.4), (4.0, 3.4)])]
+        Sign::Fork => {
+            let mut arms = vec![(6.8, 8.7)];
+            arms.extend(arc((9.7, 9.6), 2.9, 180.0, 90.0));
+            arms.extend(arc((14.3, 9.6), 2.9, 90.0, 0.0));
+            arms.push((17.2, 8.7));
+            let end = |x: f32, y: f32| arc((x, y), 2.3, 0.0, 360.0).collect();
+            vec![end(6.8, 6.4), end(17.2, 6.4), end(12.0, 17.6), arms, vec![(12.0, 12.5), (12.0, 15.3)]]
         }
     }
 }
@@ -164,20 +162,27 @@ fn draw_sign(cv: &mut Canvas, sign: Sign, x: f32, y: f32, side: f32) {
     let (k, half) = (side * SCALE / 24.0, LINE * SCALE / 2.0);
     let runs: Vec<Vec<(f32, f32)>> = lines(sign).into_iter().map(|run| run.into_iter().map(|(a, b)| (x * SCALE + a * k, y * SCALE + b * k)).collect()).collect();
     let on = Rect::new((x * SCALE) as i32 - 2, (y * SCALE) as i32 - 2, ((x + side) * SCALE) as i32 + 3, ((y + side) * SCALE) as i32 + 3).intersect(cv.clip());
-    for py in on.y0..on.y1 {
-        for px in on.x0..on.x1 {
-            let (a, b) = (px as f32 + 0.5, py as f32 + 0.5);
-            let mut near = f32::MAX;
-            for w in runs.iter().flat_map(|run| run.windows(2)) {
-                let ((ax, ay), (dx, dy)) = (w[0], (w[1].0 - w[0].0, w[1].1 - w[0].1));
-                let long = dx * dx + dy * dy;
+    // (how near each pixel is to a line: asked of each piece of a line only for those beside it. Asked of all of them for every pixel, two signs were a third of the turn in which a tile was taken)
+    let (wide, reach) = (on.width().max(0) as usize, half + 1.0);
+    let mut near = vec![f32::MAX; wide * on.height().max(0) as usize];
+    for w in runs.iter().flat_map(|run| run.windows(2)) {
+        let ((ax, ay), (bx, by)) = (w[0], w[1]);
+        let (dx, dy) = (bx - ax, by - ay);
+        let long = dx * dx + dy * dy;
+        let of = |a: f32, b: f32, from: i32, to: i32| ((a.min(b) - reach) as i32).max(from)..((a.max(b) + reach) as i32 + 1).min(to);
+        for py in of(ay, by, on.y0, on.y1) {
+            for px in of(ax, bx, on.x0, on.x1) {
+                let (a, b) = (px as f32 + 0.5, py as f32 + 0.5);
                 let t = if long > 0.0 { (((a - ax) * dx + (b - ay) * dy) / long).clamp(0.0, 1.0) } else { 0.0 };
-                near = near.min((a - ax - t * dx).powi(2) + (b - ay - t * dy).powi(2));
+                let far = &mut near[(py - on.y0) as usize * wide + (px - on.x0) as usize];
+                *far = far.min((a - ax - t * dx).powi(2) + (b - ay - t * dy).powi(2));
             }
-            let much = (0.5 + half - near.sqrt()).clamp(0.0, 1.0);
-            if much > 0.0 {
-                cv.blend(px, py, dark::WHITE, much);
-            }
+        }
+    }
+    for (i, far) in near.into_iter().enumerate() {
+        let much = (0.5 + half - far.sqrt()).clamp(0.0, 1.0);
+        if much > 0.0 {
+            cv.blend(on.x0 + (i % wide) as i32, on.y0 + (i / wide) as i32, dark::WHITE, much);
         }
     }
 }
@@ -230,7 +235,7 @@ mod tests {
     /// Every sign has its middle where it stands, is as heavy as the others, and none is cut. (SIGNS_SHOT=FILE writes them large.)
     #[test]
     fn the_signs_are_of_one_hand() {
-        const ALL: [Sign; 5] = [Sign::Code, Sign::Bin, Sign::Undo, Sign::Check, Sign::Pen];
+        const ALL: [Sign; 5] = [Sign::Code, Sign::Bin, Sign::Undo, Sign::Check, Sign::Fork];
         let mut sheet = Canvas::new(ALL.len() * 220, 220);
         sheet.fill(sheet.bounds(), dark::BLACK);
         for (i, sign) in ALL.into_iter().enumerate() {

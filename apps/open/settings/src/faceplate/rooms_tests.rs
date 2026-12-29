@@ -1033,3 +1033,44 @@ fn pictures_of_the_keyboards_pages() {
     }
     look::wear(look::Settings::default());
 }
+
+/// (The audit of every movement, 28 December: a picture with nothing on it but the field as the search closed.) From the page to what was found and back something is seen in every picture: never less than a fifth of what is there before and after, and
+/// never one through the other. (AUDIT_FILM=DIR: the pictures.)
+#[test]
+fn between_the_page_and_what_was_found_no_picture_is_empty() {
+    let _held = look::hold_worn();
+    for dark in [false, true] {
+        studio(dark);
+        let (st, fonts) = (full(), Fonts::faceplate());
+        let (mut now, mut rooms, mut cv) = (violet::frame::time(), Rooms::new(), Canvas::new(violet::W, violet::H));
+        let mut inks: Vec<f64> = Vec::new();
+        for k in 0..110 {
+            violet::frame::stands_at(Some(now));
+            match k {
+                2 => rooms.search(true),
+                45 => rooms.key(Key::Typed('b')),
+                50 => rooms.key(Key::Typed('a')),
+                75 => rooms.search(false),
+                _ => {}
+            }
+            now += Duration::from_micros(16_667);
+            violet::frame::stands_at(Some(now));
+            rooms.tick(&st);
+            rooms.draw(&mut cv, &st, &fonts);
+            if let Ok(dir) = std::env::var("AUDIT_FILM") {
+                let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+                out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                std::fs::write(format!("{dir}/search{}-{k:03}.ppm", u8::from(dark)), out).unwrap();
+            }
+            // (what lies over the field, under the line of the time)
+            let page = cv.px[90 * cv.w] & 255;
+            let to = (rooms.field_y() * 2.0) as usize - 12;
+            inks.push(cv.px[90 * cv.w..to * cv.w].iter().map(|p| f64::from((p & 255).abs_diff(page))).sum());
+        }
+        violet::frame::stands_at(None);
+        let (found, page) = (inks[70], inks[109]);
+        let least = inks[46..].iter().copied().fold(f64::MAX, f64::min);
+        assert!(least > 0.15 * found.min(page), "dark {dark}: {least:.0} of {found:.0} and {page:.0}: {:?}", inks.iter().map(|i| (i / 1000.0) as i64).collect::<Vec<_>>());
+    }
+    look::wear(look::Settings::default());
+}

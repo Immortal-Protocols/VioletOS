@@ -4,9 +4,9 @@
 //! moved, the first run's key. So it says when there is room, and she goes into the glass when there is none.
 use violet::faceplate as fp;
 
-/// Whether somebody has her there.
+/// Whether somebody has her there: at the thumb, or in a button they have chosen.
 pub fn there() -> bool {
-    fp::look().settings.is("violet", "thumb")
+    fp::look().settings.violet_stands()
 }
 /// So much more room is under the last tiles then: at the end they stand over her (the drop is 48 high and 14 over the foot; 28 are there anyway, and 8 between them).
 pub fn room() -> f32 {
@@ -20,7 +20,7 @@ impl Sits {
     /// Once for every change. (Also as long as nobody has her: whoever installs her sees her as soon as they are Home.)
     pub fn says(&mut self, free: bool) {
         if self.0.replace(free) != Some(free) {
-            violet::sys(if free { "top foot 1" } else { "top foot 0" });
+            crate::beside::says(move || _ = violet::sys(if free { "top foot 1" } else { "top foot 0" }));
         }
     }
 }
@@ -28,6 +28,18 @@ impl Sits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever has only chosen what her button is has the button, and Home has room for it; without that look there is none.
+    #[test]
+    fn a_button_of_ones_own_has_its_room_too() {
+        let _look = fp::look::hold_worn();
+        let wears = |all: &[(&str, &str)]| { fp::look::wear(fp::look::settings_from(all)); room() };
+        assert_eq!(wears(&[]), 0.0);
+        for (what, room) in [(("violet", "thumb"), 42.0), (("button", "drop"), 42.0), (("button", "lit"), 42.0), (("button", "plain"), 0.0), (("violet", "below"), 0.0)] {
+            assert_eq!(wears(&[what]), room, "{what:?}");
+        }
+        fp::look::wear(fp::look::Settings::default());
+    }
 
     #[test]
     fn it_is_said_once_for_every_change() {

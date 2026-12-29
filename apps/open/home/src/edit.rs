@@ -31,6 +31,7 @@ pub struct Layout {
     pub hidden: HashSet<String>,
     /// Applications of the phone that Home does not show by itself (Maps, Icons), and that somebody wanted there: Settings › Apps has a switch for every application.
     pub asked: HashSet<String>,
+    #[serde(flatten, serialize_with = "keeps_sizes", deserialize_with = "kept_sizes")]
     pub sizes: HashMap<String, TileSize>,
     /// None on upgrade, so the first catalog read does not relabel existing apps.
     known_installed: Option<HashSet<String>>,
@@ -50,6 +51,27 @@ pub struct Layout {
     /// What was thrown away and is not gone yet (app_remove.rs): it has no tile.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub thrown: Vec<crate::app_remove::Thrown>,
+}
+
+/// How large the tiles are, as the file has it. The flat ones (version 28) stand apart: a version from before them, which one can go back to, knows no such size, and a size it does not know made it forget all of the file; so it finds them as
+/// large as every tile is, and everything else as it was.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Sizes {
+    sizes: HashMap<String, TileSize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    flat: Vec<String>,
+}
+fn keeps_sizes<S: serde::Serializer>(all: &HashMap<String, TileSize>, to: S) -> Result<S::Ok, S::Error> {
+    let (flat, sizes): (HashMap<_, _>, HashMap<_, _>) = all.iter().map(|(n, s)| (n.clone(), *s)).partition(|s| s.1 == TileSize::Flat);
+    let mut flat: Vec<String> = flat.into_keys().collect();
+    flat.sort();
+    Sizes { sizes, flat }.serialize(to)
+}
+fn kept_sizes<'a, D: serde::Deserializer<'a>>(from: D) -> Result<HashMap<String, TileSize>, D::Error> {
+    let Sizes { mut sizes, flat } = Sizes::deserialize(from)?;
+    sizes.extend(flat.into_iter().map(|n| (n, TileSize::Flat)));
+    Ok(sizes)
 }
 
 /// A name as one word for a setting, and back (as My Violet writes it).
@@ -1203,12 +1225,20 @@ mod tests {
         assert_eq!(layout.sizes, HashMap::from([("music".into(), TileSize::Half)]));
         layout.sizes.insert("missions".into(), TileSize::Full);
         layout.sizes.insert("compass".into(), TileSize::Quarter);
+        layout.sizes.insert("settings".into(), TileSize::Flat);
         saver.save(serde_json::to_vec(&layout).unwrap());
         saver.wait_idle();
         assert!(!fs::read_to_string(&file).unwrap().contains('\n'), "single-line JSON for Twin mirror");
         let again = Layout::load_from(&file);
         assert_eq!((&again.sizes, &again.order, &again.hidden, &again.new_apps, &again.recent), (&layout.sizes, &layout.order, &layout.hidden, &layout.new_apps, &layout.recent));
-        assert_eq!(again.sizes["compass"], TileSize::Quarter);
+        assert_eq!((again.sizes["compass"], again.sizes["settings"]), (TileSize::Quarter, TileSize::Flat));
+        // (version 27 knows three sizes, and reads all of it)
+        #[derive(Deserialize)]
+        enum Three { Full, Half, Quarter }
+        #[derive(Deserialize)]
+        struct Before { order: Vec<String>, sizes: HashMap<String, Three> }
+        let before: Before = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert!(before.order == layout.order && matches!(before.sizes["compass"], Three::Quarter) && matches!(before.sizes["missions"], Three::Full) && matches!(before.sizes["music"], Three::Half) && !before.sizes.contains_key("settings"));
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]

@@ -36,6 +36,12 @@ impl Trail {
         self.samples.back().map_or((0, 0), |&(_, x, y)| (x, y))
     }
 
+    /// Where it was at `t_us` (device px): between two of its touches on the line between them (`spring::was_at`).
+    pub fn at(&self, t_us: u64) -> Option<(i32, i32)> {
+        let of = |i: usize| { let (t, x, y) = self.samples[i]; (t, x as f32, y as f32) };
+        fp::spring::was_at(self.samples.len(), of, t_us).map(|p| (p.0.round() as i32, p.1.round() as i32))
+    }
+
     /// The finger's speed over the window (logical px a second, down and right positive).
     pub fn velocity(&self) -> (f32, f32) {
         let (Some(&(t0, x0, y0)), Some(&(t1, x1, y1))) = (self.samples.front(), self.samples.back()) else { return (0.0, 0.0) };

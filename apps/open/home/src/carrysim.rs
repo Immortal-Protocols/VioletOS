@@ -78,6 +78,8 @@ pub struct Sim {
     /// The touch's own time (µs).
     t_us: u64,
     pub did: Vec<Out>,
+    /// Nobody looks at the pictures: all goes on as if they were drawn, and none is.
+    pub blind: bool,
     /// Every picture is written there, into one film without loss: the variable that says into which folder, and how it is called.
     pub film: Option<(&'static str, String, u32)>,
     reel: Option<(String, std::process::Child)>,
@@ -101,7 +103,7 @@ impl Sim {
     /// It begins at once. `calm`: it is over once everything stands.
     pub fn new(looks: &[(&str, &str)], calm: bool) -> Sim {
         let (home, s, fonts) = home(looks);
-        let mut sim = Sim { installed: s.apps.clone(), home, s, fonts, board: Board::default(), throws: Throws::default(), c: Canvas::new(W, H), now: Instant::now(), t_us: 1_000_000, did: Vec::new(), film: None, reel: None };
+        let mut sim = Sim { installed: s.apps.clone(), home, s, fonts, board: Board::default(), throws: Throws::default(), c: Canvas::new(W, H), now: Instant::now(), t_us: 1_000_000, did: Vec::new(), blind: false, film: None, reel: None };
         sim.home.editing = true;
         sim.board.begins(&mut sim.home, &sim.s, calm);
         sim.board.learns(knows(), &mut sim.home, &sim.s, sim.now);
@@ -112,7 +114,12 @@ impl Sim {
         for _ in 0..n {
             self.now += Duration::from_micros(16_667);
             self.t_us += 16_667;
-            self.board.frame(&mut self.c, &mut self.home, &mut self.s, &self.fonts, self.now);
+            if self.blind && std::env::var_os("HOLD_SHOTS").is_none() {
+                self.board.step(&mut self.home, &mut self.s, self.now);
+                self.home.bins.step(self.now);
+            } else {
+                self.board.frame(&mut self.c, &mut self.home, &mut self.s, &self.fonts, self.now);
+            }
             if let Some((to, name, k)) = self.film.as_mut() {
                 *k += 1;
                 reel(&self.c, to, name, &mut self.reel);
@@ -124,6 +131,14 @@ impl Sim {
     pub fn finger(&mut self, kind: u16, x: f32, y: f32) {
         let at = ((x * 2.0).round() as i32, (y * 2.0).round() as i32);
         if let Some(out) = self.board.touch(kind, at, self.t_us, &mut self.home, &mut self.s, self.now) {
+            self.did.push(out.clone());
+            self.board.does(out, &mut self.home, &mut self.s, &mut self.throws, &self.installed, 0, self.now);
+        }
+    }
+    /// Finger `id` of several, as the phone says it: how many there are with it.
+    pub fn finger_of(&mut self, kind: u16, id: u16, x: f32, y: f32, there: i32) {
+        let e = violet::Event { t_us: self.t_us, kind, code: id, x: (x * 2.0).round() as i32, y: (y * 2.0).round() as i32, value: there };
+        if let Some(out) = self.board.fingers(&e, self.t_us, &mut self.home, &self.s, self.now) {
             self.did.push(out.clone());
             self.board.does(out, &mut self.home, &mut self.s, &mut self.throws, &self.installed, 0, self.now);
         }

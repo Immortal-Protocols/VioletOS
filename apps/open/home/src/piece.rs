@@ -29,6 +29,16 @@ impl Shape {
     pub fn size(&self) -> (i32, i32) {
         (self.w as i32, self.h as i32)
     }
+    /// All of it in one colour with its left upper corner at (x, y), so much of it as `seen` says.
+    pub fn fill(&self, out: &mut Canvas, x: i32, y: i32, c: Color, seen: f32) {
+        let seen = (seen.clamp(0.0, 1.0) * 256.0).round() as u32;
+        let on = Rect::new(x, y, x + self.w as i32, y + self.h as i32).intersect(out.bounds());
+        for py in on.y0..on.y1 {
+            let much = &self.much[(py - y) as usize * self.w + (on.x0 - x) as usize..];
+            let row = &mut out.px[py as usize * out.w..][on.x0 as usize..on.x1.max(on.x0) as usize];
+            row.iter_mut().zip(much).filter(|p| *p.1 > 0).for_each(|(p, m)| *p = mix_w(*p, c, (u32::from(*m) * 257 + 128 >> 8) * seen >> 8) | 0xFF00_0000);
+        }
+    }
 }
 
 pub struct Look {
@@ -206,9 +216,9 @@ impl Look {
 
 // ---------------------------------------------------------------- between two sizes
 
-/// The same tile in its three sizes, from the smallest on (bento.rs `TileSize::ALL`), and how it is seen between them, or under a finger that has its corner.
+/// The same tile in its four sizes (bento.rs `TileSize::ALL`: a quarter, half, flat, whole), and how it is seen between them, or under a finger that has its corner.
 pub struct Grown<'a> {
-    pub looks: [&'a Look; 3],
+    pub looks: [&'a Look; 4],
     /// Its left upper corner in its own size (device px), how large it is, and how large all of it is about its middle.
     pub at: [f32; 2],
     pub large: [f32; 2],
@@ -227,7 +237,7 @@ const LINE: i32 = 4;
 impl Grown<'_> {
     /// How far it is on its way from as high as the others to flat, and from half the glass to all of it.
     fn ways(&self) -> (f32, f32) {
-        let [q, h, f] = self.looks.map(|l| l.size());
+        let [q, h, _, f] = self.looks.map(|l| l.size());
         let part = |v: f32, from: i32, to: i32| ((v - from as f32) / (to - from).abs().max(1) as f32).clamp(0.0, 1.0);
         (1.0 - part(self.large[1], q.1, h.1), part(self.large[0], h.0, f.0))
     }
@@ -299,16 +309,20 @@ impl Grown<'_> {
         // where it would be if the tile were as this one, as large as it is now: the sign of a high one stands over its foot, all of a flat one stands in the middle of its height, and what is written begins at the head
         let place = |n: usize| {
             let (r, high) = (is[n], self.looks[n].size().1 as f32);
-            let by = [(self.large[1] - high) / 2.0, if part == 1 { self.large[1] - high } else { 0.0 }][usize::from(n > 0)];
+            let by = if n % 2 == 0 { (self.large[1] - high) / 2.0 } else if part == 1 { self.large[1] - high } else { 0.0 };
             [r.x0 as f32, r.y0 as f32 + by, r.width() as f32, r.height() as f32]
         };
         // (the name goes to the side first and then down, so it never meets the sign that comes up beside it)
         let (across, down) = if part == 0 { (branch::smooth(0.0, 0.7, flat), branch::smooth(0.0, 1.0, flat)) } else { (branch::smooth(0.0, 1.0, flat), branch::smooth(0.1, 1.0, flat)) };
-        let high = [0, 1, 2, 3].map(|i| place(1)[i] + (place(2)[i] - place(1)[i]) * wide);
-        let goes = |a: [f32; 4], b: [f32; 4]| [a[0] + (b[0] - a[0]) * across, a[1] + (b[1] - a[1]) * down];
-        // (in as many lines as before it is the same, only elsewhere; if not, one goes and the other comes)
+        let between = |a: [f32; 4], b: [f32; 4], k: f32| [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * k);
+        let high = between(place(1), place(3), wide);
+        let goes = |low: [f32; 4]| {
+            let of = |i: usize, k: f32| high[i] + (low[i] - high[i]) * k;
+            ([of(0, across), of(1, down)], [of(2, down), of(3, down)])
+        };
+        // (in as many lines as in the others it is the same in a quarter, only elsewhere; if not, one goes and the other comes)
         let same = part == 1 || (is[0].height() - is[1].height()).abs() <= 8 && (is[0].width() - is[1].width()).abs() <= 8;
-        let mut lays = |weights: [f32; 3], [x, y]: [f32; 2], [w, h]: [f32; 2], much: f32| {
+        let mut lays = |weights: [f32; 4], ([x, y], [w, h]): ([f32; 2], [f32; 2]), much: f32| {
             if much <= 0.0 || w < 1.0 || h < 1.0 {
                 return;
             }
@@ -321,7 +335,7 @@ impl Grown<'_> {
                     let u = ((px as f32 + 0.5 - ox) / s - x) / w;
                     let mut c = own;
                     let mut all = 0;
-                    for n in (0..3).filter(|n| weights[*n] > 0) {
+                    for n in (0..4).filter(|n| weights[*n] > 0) {
                         all += weights[n];
                         let p = self.looks[n].sample(is[n], u, v);
                         c = if all == weights[n] { p } else { mix_w(c, p, weights[n] * 256 / all) | 0xFF00_0000 };
@@ -333,14 +347,13 @@ impl Grown<'_> {
                 }
             }
         };
-        let (size, tall) = ([high[2], high[3]], [1.0 - wide, wide]);
+        let tall = 1.0 - flat;
         if same {
-            let q = place(0);
-            lays([flat, tall[0] * (1.0 - flat), tall[1] * (1.0 - flat)], goes(high, q), [2, 3].map(|i| high[i] + (q[i] - high[i]) * down), 1.0);
+            lays([flat * (1.0 - wide), tall * (1.0 - wide), flat * wide, tall * wide], goes(between(place(0), place(2), wide)), 1.0);
         } else {
-            let q = place(0);
-            lays([0.0, tall[0], tall[1]], goes(high, q), size, 1.0 - branch::smooth(0.0, 0.5, flat));
-            lays([1.0, 0.0, 0.0], goes(high, q), [q[2], q[3]], branch::smooth(0.5, 1.0, flat));
+            let quarter = flat * (1.0 - wide);
+            lays([0.0, tall * (1.0 - wide), flat * wide, tall * wide], goes(place(2)), 1.0 - branch::smooth(0.0, 0.5, quarter));
+            lays([1.0, 0.0, 0.0, 0.0], (goes(place(0)).0, [place(0)[2], place(0)[3]]), branch::smooth(0.5, 1.0, quarter));
         }
     }
 }

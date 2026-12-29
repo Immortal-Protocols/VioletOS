@@ -20,8 +20,25 @@ struct Has {
     asked: Vec<String>,
     answers: String,
     tiles: BTreeMap<String, Rect>,
+    /// It takes so long to say what is installed, and answers nobody else meanwhile; and what Home's loop itself waited for an answer to.
+    thinks: Duration,
+    waited: Vec<String>,
+}
+/// Home's loop waits for a touch, or for the time to ask how the phone is, and for nothing else: since when (main.rs says so itself. It was waited for 0.7 s in which it showed nothing, some thirty times: half of what this suite took).
+static STILL: Mutex<(bool, Option<Instant>)> = Mutex::new((false, None));
+/// No picture of a film, no sound and no app that is about to open is waited for.
+pub fn nothing_comes(is: bool) {
+    STILL.lock().unwrap_or_else(|e| e.into_inner()).0 = is;
+}
+pub fn waits_for(a_touch: bool) {
+    let mut still = STILL.lock().unwrap_or_else(|e| e.into_inner());
+    still.1 = Some(Instant::now()).filter(|_| a_touch && still.0);
+    if !a_touch {
+        still.0 = false;
+    }
 }
 static PHONE: Mutex<Option<Has>> = Mutex::new(None);
+const LOOP: &str = "home-loop";
 fn has() -> MutexGuard<'static, Option<Has>> {
     PHONE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -50,6 +67,12 @@ fn answers(line: &str) -> String {
     let mut p = has();
     let Some(p) = p.as_mut() else { return String::new() };
     let w: Vec<&str> = line.split_whitespace().collect();
+    if std::thread::current().name() == Some(LOOP) {
+        p.waited.push(line.into());
+    }
+    if line == "installed" {
+        std::thread::sleep(p.thinks);
+    }
     if !matches!(w.first(), Some(&"get" | &"get-prefix" | &"status" | &"power" | &"wifi" | &"shield")) {
         p.asked.push(line.into());
     }
@@ -106,10 +129,18 @@ impl Phone {
     }
     /// The same with `kept` as what Home keeps of its tiles (edit.rs), and Home has only just begun.
     fn laid(edge: bool, looks: &[(&str, &str)], kept: Option<&str>) -> Phone {
+        Self::with(edge, looks, kept, 0)
+    }
+    /// The same with so many apps more, `more1` and on, installed as well.
+    fn with(edge: bool, looks: &[(&str, &str)], kept: Option<&str>, more: usize) -> Phone {
         let look = violet::faceplate::look::hold_worn();
         let mut dress = violet::faceplate::look::PHONE_BASE.to_vec();
         dress.extend(looks);
         let mut p = Has { edge, apps: APPS.map(|(a, b)| (a.into(), b.into())).into(), installed: ["weather", "tide", "vane", "wick"].map(String::from).into(), ..Has::default() };
+        for n in 1..=more {
+            p.apps.push((format!("more{n}"), format!("More {n}")));
+            p.installed.push(format!("more{n}"));
+        }
         p.settings = dress.iter().map(|(k, v)| (format!("fp.{k}"), v.replace(' ', "_"))).collect();
         p.settings.extend([("fp.v", "21"), ("fp.rev", "4711"), ("fp.mineApps", "weather")].map(|(k, v)| (k.to_string(), v.to_string())));
         *has() = Some(p);
@@ -136,7 +167,7 @@ impl Phone {
         })
         .unwrap();
         let (tell, events) = mpsc::channel();
-        let home = std::thread::spawn(move || super::lives(Default::default(), screen, events));
+        let home = std::thread::Builder::new().name(LOOP.into()).spawn(move || super::lives(Default::default(), screen, events)).unwrap();
         let mut phone = Phone { glass, tell: Some(tell), home: Some(home), began: Instant::now(), finger: (0.0, 0.0), _look: look };
         phone.until("Home stands", |p| p.glass.lock().unwrap().shown > 0 && !has().as_ref().unwrap().tiles.is_empty());
         phone
@@ -146,6 +177,8 @@ impl Phone {
     }
     fn says(&self, kind: u16, code: u16, x: i32, y: i32, value: i32) {
         let e = Event { t_us: 1_000_000 + self.began.elapsed().as_micros() as u64, kind, code, x, y, value };
+        // (it has something to do)
+        STILL.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
         self.tell.as_ref().unwrap().send(e).expect("Home lives");
     }
     fn touch(&mut self, kind: u16, (x, y): (f32, f32)) {
@@ -190,9 +223,10 @@ impl Phone {
             self.waits(8);
         }
     }
-    /// Nothing was shown for a moment. (On a machine with much to do a picture may come half a second after the one before.)
+    /// Nothing moves, and nothing is about to: the loop has said so for a moment, and nothing was shown in that.
     pub fn rests(&mut self) {
-        self.until("nothing moves", |p| p.glass.lock().unwrap().last.elapsed() > Duration::from_millis(700));
+        const MOMENT: Duration = Duration::from_millis(60);
+        self.until("nothing moves", |p| p.glass.lock().unwrap().last.elapsed() > MOMENT && STILL.lock().unwrap_or_else(|e| e.into_inner()).1.is_some_and(|since| since.elapsed() > MOMENT));
     }
     pub fn picture(&self) -> Vec<u32> {
         self.glass.lock().unwrap().px.clone()
@@ -260,6 +294,9 @@ fn black(px: &[u32], at: (f32, f32)) -> bool {
 /// A tile is held: with that it lifts and all of them can be moved, and nothing else is asked. Let go it lies down again, and until a finger comes nothing moves and nothing is drawn; Done at the phone's top edge ends it, and Home stands there as it did.
 #[test]
 fn a_tile_that_is_held_lifts_and_let_go_lies_down_again() {
+    if crate::alone::ran() {
+        return;
+    }
     let mut p = Phone::on(true, &[]);
     let home = p.picture();
     let at = p.tile("compass");
@@ -275,7 +312,7 @@ fn a_tile_that_is_held_lifts_and_let_go_lies_down_again() {
     let held = p.picture();
     let corner = Rect::new((at.0 * 2.0) as i32 - 172, (at.1 * 2.0) as i32 - 40, (at.0 * 2.0) as i32 - 167, (at.1 * 2.0) as i32 + 40);
     assert!(other(&held, &home, corner) > 100, "the tile is larger than its place");
-    assert!(black(&held, (180.0, 790.0)) && black(&held, (246.0, 790.0)) && !black(&held, (340.0, 790.0)), "Remove and Mod stand at the foot, and no more: it is a part of the phone, and nobody's to give away");
+    assert!(black(&held, (180.0, 790.0)) && black(&held, (239.0, 790.0)) && !black(&held, (340.0, 790.0)), "Remove and Mod stand at the foot, and no more: it is a part of the phone, and nobody's to give away");
     p.up();
     p.waits(700);
     let (a, n) = (p.picture(), p.shown());
@@ -297,10 +334,152 @@ fn a_tile_that_is_held_lifts_and_let_go_lies_down_again() {
     p.until("it opens", |p| !p.asked("open /apps/compass").is_empty());
 }
 
+/// (The owner, 28 December: "it needs to be easier to like move these widgets around and swap them".) The finger that held it carries it on without lifting, and it changes places with the one it is carried to. After that a finger has any of them
+/// at once, also while the last one still flies; and two of them have Home, for which the phone says where each finger is as long as tiles can be moved, and no longer.
+#[test]
+fn the_finger_that_held_it_carries_it_on() {
+    if crate::alone::ran() {
+        return;
+    }
+    use violet::device::{MT_DOWN, MT_MOVE, MT_UP};
+    let mut p = Phone::on(true, &[]);
+    let (a, b, c) = (p.tile("compass"), p.tile("tide"), p.tile("notes"));
+    p.down(a);
+    p.until("it lifts", |p| !p.asked("top say edit").is_empty());
+    p.goes(b, 260);
+    p.up();
+    // (and at once the next one)
+    p.waits(20);
+    p.down(c);
+    p.goes(a, 260);
+    p.up();
+    p.answered("edit tap\n");
+    p.until("Done is gone", |p| p.asked("top say edit").last().is_some_and(|a| a == "top say edit"));
+    p.rests();
+    // (it says where they stand as something comes in front of it)
+    let says = |p: &mut Phone| {
+        p.event(LIFECYCLE, 0, 0, violet::device::FOCUS_LOST);
+        p.waits(120);
+        p.event(LIFECYCLE, 0, 0, violet::device::FOCUS_GAINED);
+        p.waits(120);
+        p.rests();
+    };
+    says(&mut p);
+    assert_eq!((p.tile("compass"), p.tile("notes"), p.tile("tide")), (b, a, c), "each stands where it was carried to");
+    assert_eq!(p.asked("multitouch"), ["multitouch 1", "multitouch 0"]);
+    // two fingers, a moment one after the other: Home goes with them, and no tile
+    p.down(p.tile("settings"));
+    p.until("it lifts", |p| p.asked("top say edit").len() == 3);
+    p.waits(300);
+    p.up();
+    p.waits(500);
+    let (was, x) = (p.tile("tide"), 100.0);
+    let of = |p: &Phone, kind, id, y: f32, there| p.says(kind, id, (x + 90.0 * f32::from(id)) as i32 * 2, (y * 2.0) as i32, there);
+    p.down((x, 500.0));
+    of(&p, MT_DOWN, 0, 500.0, 1);
+    p.waits(40);
+    p.up();
+    p.down((x + 90.0, 500.0));
+    of(&p, MT_DOWN, 1, 500.0, 2);
+    for k in 1..=12 {
+        of(&p, MT_MOVE, 0, 500.0 - 5.0 * k as f32, 2);
+        of(&p, MT_MOVE, 1, 500.0 - 5.0 * k as f32, 2);
+        p.waits(12);
+    }
+    p.waits(80);
+    of(&p, MT_UP, 0, 440.0, 1);
+    p.up();
+    of(&p, MT_UP, 1, 440.0, 0);
+    p.answered("edit tap\n");
+    p.until("Done is gone", |p| p.asked("top say edit").len() == 4);
+    p.rests();
+    says(&mut p);
+    let now = p.tile("tide");
+    assert!(now.0 == was.0 && (30.0..=70.0).contains(&(was.1 - now.1)), "Home has gone up with them: {was:?} {now:?}");
+}
+
+/// (The log of the owner's phone, 28 December, at every hold: "home: the loop stood 137 ms".) On a Home with many more tiles than one sees, and a phone that takes a tenth of a second to say what is installed, a tile is held and pulled at once, and then moving is over: from the hold
+/// on no turn of the loop takes longer than a few of the pictures in which a tile is carried, and the loop waits for no answer.
+#[test]
+fn the_loop_never_stands_as_a_tile_is_taken() {
+    if crate::alone::ran() {
+        return;
+    }
+    use violet::shop::meter;
+    let mut p = Phone::with(true, &[], None, 16);
+    p.rests();
+    has().as_mut().unwrap().thinks = Duration::from_millis(120);
+    let mut best = (f64::MAX, 1.0f64);
+    // (a computer that others use as well gives somebody else its turn now and then: the best of some)
+    for n in 1..=5 {
+        let at = p.tile("compass");
+        p.down(at);
+        p.waits(250);
+        meter::kept(true);
+        has().as_mut().unwrap().waited.clear();
+        p.until("it lifts", |p| p.asked("top say edit").len() > 2 * (n - 1));
+        p.goes((at.0 + 40.0, at.1 + 30.0), 260);
+        let mut turns = meter::kept(false);
+        assert_eq!(has().as_ref().unwrap().waited, Vec::<String>::new(), "it asks nobody while a tile is taken");
+        p.goes(at, 60);
+        p.up();
+        p.waits(400);
+        // (and as it is over)
+        meter::kept(true);
+        has().as_mut().unwrap().waited.clear();
+        p.answered("edit tap\n");
+        p.until("Done is gone", |p| p.asked("top say edit").len() == 2 * n);
+        p.waits(500);
+        turns.extend(meter::kept(false));
+        assert_eq!(has().as_ref().unwrap().waited, ["top answers"], "it asks what was answered, and nothing else");
+        p.rests();
+        let mut usual: Vec<f64> = turns.iter().map(|t| t.as_secs_f64() * 1000.0).filter(|t| *t > 0.3).collect();
+        usual.sort_by(f64::total_cmp);
+        let (longest, usual) = (*usual.last().unwrap(), usual[usual.len() / 2]);
+        if longest / usual < best.0 / best.1 {
+            best = (longest, usual);
+        }
+        if longest < 3.0 * usual + 1.0 {
+            return;
+        }
+    }
+    panic!("a turn of {:.1} ms, where {:.1} is usual", best.0, best.1);
+}
+
+/// (The log of the owner's phone, 28 December: "home: movement 39 frames in 763 ms, max 85.6 ms", the first time search was opened after a start, and never after that.) What it needs is there before anybody asks: the first opening has no turn that
+/// takes longer than the next one's have.
+#[test]
+fn the_first_search_opens_as_the_second_does() {
+    if crate::alone::ran() {
+        return;
+    }
+    use violet::shop::meter;
+    let mut p = Phone::with(true, &[], None, 8);
+    p.rests();
+    let mut opens = |p: &mut Phone| {
+        meter::kept(true);
+        p.event(LIFECYCLE, 0, 0, violet::device::SEARCH);
+        p.waits(1100);
+        let turns: Vec<f64> = meter::kept(false).iter().map(|t| (t.as_secs_f64() * 1e5).round() / 100.0).collect();
+        println!("search opens in turns of {turns:?} ms");
+        p.tap((180.0, 330.0));
+        p.waits(500);
+        p.rests();
+        turns
+    };
+    let longest = |turns: Vec<f64>| turns.into_iter().fold(0.0, f64::max);
+    let first = longest(opens(&mut p));
+    let next = longest(opens(&mut p)).max(longest(opens(&mut p)));
+    assert!(first < 2.0 * next + 1.0, "a turn of {first} ms, where {next} is the longest after that");
+}
+
 /// (The owner, 28 December: "for apps you downloaded I also want the option for modding there, where you can drag it over that and then you open the agent with that".) Held, and carried over Mod or that touched: Violet comes in front, once, and moving is
 /// over; the app is where it was and nothing of it is gone.
 #[test]
 fn an_app_let_go_over_mod_goes_to_violet() {
+    if crate::alone::ran() {
+        return;
+    }
     for carried in [true, false] {
         let mut p = Phone::on(true, &[]);
         let before = p.on_home();
@@ -308,13 +487,13 @@ fn an_app_let_go_over_mod_goes_to_violet() {
         p.until("it lifts", |p| !p.asked("top say edit").is_empty());
         p.waits(700);
         if carried {
-            p.goes((246.0, 752.0), 260);
+            p.goes((239.0, 752.0), 260);
             p.shot("loop-mod-over");
             p.up();
         } else {
             p.up();
             p.waits(400);
-            p.tap((246.0, 752.0));
+            p.tap((239.0, 752.0));
         }
         p.until("Violet is asked for", |p| !p.asked("open /apps/agent").is_empty());
         p.until("Done is gone", |p| p.asked("top say edit").last().is_some_and(|a| a == "top say edit"));
@@ -335,6 +514,9 @@ fn an_app_let_go_over_mod_goes_to_violet() {
 /// Light turns into dark: the first thing Home hands over in the other look is all of it, whole, and that is all there is of it. (Until then the glass has it as it was, and then the one goes into the other: runtime/open/turn.rs.)
 #[test]
 fn in_another_look_all_of_home_is_handed_over_at_once() {
+    if crate::alone::ran() {
+        return;
+    }
     let mut p = Phone::on(true, &[]);
     for (rev, dark) in [("4712", true), ("4713", false)] {
         p.glass.lock().unwrap().parts.clear();
@@ -354,30 +536,47 @@ fn in_another_look_all_of_home_is_handed_over_at_once() {
     }
 }
 
+/// Where the trash is: as long as something lies in it, and beside Mod as an app is carried there.
+const TRASH: (f32, f32) = (180.0, 752.0);
+const TO_THE_TRASH: (f32, f32) = (112.0, 752.0);
+fn throws(p: &mut Phone, name: &str, held: bool) {
+    p.down(p.tile(name));
+    p.waits(if held { 480 } else { 150 });
+    p.goes((120.0, 560.0), 160);
+    p.goes(TO_THE_TRASH, 160);
+    p.shot(&format!("loop-3-{name}-over"));
+    p.up();
+    p.waits(900);
+    p.shot(&format!("loop-3-{name}-in"));
+}
+fn push(p: &mut Phone, by: f32) {
+    p.down((330.0, 500.0));
+    p.goes((330.0, 500.0 + by), 70);
+    p.up();
+    p.rests();
+}
+/// Drawn anew, all of it is the same.
+fn clean(p: &mut Phone, rev: &str) {
+    let was = p.picture();
+    p.sets("fp.rev", rev);
+    p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
+    p.waits(300);
+    p.rests();
+    let now = p.picture();
+    let wrong: Vec<(usize, usize)> = (0..W * H).filter(|&i| now[i] != was[i]).map(|i| (i % W, i / W)).collect();
+    let on = |k: fn(&(usize, usize)) -> usize| (wrong.iter().map(k).min(), wrong.iter().map(k).max());
+    p.shot(&format!("loop-clean-{rev}"));
+    assert_eq!(other(&now, &was, WHOLE), 0, "nothing of the foot is in Home's picture (look {rev}, columns {:?}, rows {:?})", on(|p| p.0), on(|p| p.1));
+}
+
 /// Held and carried to the trash in one go, an app one installed goes, and is back with a touch. Thrown away again, and one of the phone's own after it: the first is deleted from the phone then, the other is never deleted, and
 /// is back when moving is over. After that the trash is gone, nothing of it stands in Home, and nothing goes along with the tiles as they are pushed on.
 #[test]
 fn from_the_hold_to_the_trash_and_back() {
+    if crate::alone::ran() {
+        return;
+    }
     let mut p = Phone::on(true, &[]);
-    // (as long as something lies in it, and beside Mod as an app is carried there)
-    const TRASH: (f32, f32) = (180.0, 752.0);
-    const TO_THE_TRASH: (f32, f32) = (112.0, 752.0);
-    let throws = |p: &mut Phone, name: &str, held: bool| {
-        p.down(p.tile(name));
-        p.waits(if held { 480 } else { 150 });
-        p.goes((120.0, 560.0), 160);
-        p.goes(TO_THE_TRASH, 160);
-        p.shot(&format!("loop-3-{name}-over"));
-        p.up();
-        p.waits(900);
-        p.shot(&format!("loop-3-{name}-in"));
-    };
-    let push = |p: &mut Phone, by: f32| {
-        p.down((330.0, 500.0));
-        p.goes((330.0, 500.0 + by), 70);
-        p.up();
-        p.rests();
-    };
     let before = p.picture();
     throws(&mut p, "tide", true);
     let without = p.picture();
@@ -402,30 +601,24 @@ fn from_the_hold_to_the_trash_and_back() {
     assert!(FOOT.y0 < 1600 && (0..36).all(|x| !black(&back, (x as f32 * 10.0 + 5.0, 799.0))), "the trash is gone");
     push(&mut p, -160.0);
     p.shot("loop-6-pushed");
-    let clean = |p: &mut Phone, rev: &str| {
-        // (drawn anew, all of it: the same)
-        let was = p.picture();
-        p.sets("fp.rev", rev);
-        p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
-        p.waits(300);
-        p.rests();
-        let now = p.picture();
-        let wrong: Vec<(usize, usize)> = (0..W * H).filter(|&i| now[i] != was[i]).map(|i| (i % W, i / W)).collect();
-        let on = |k: fn(&(usize, usize)) -> usize| (wrong.iter().map(k).min(), wrong.iter().map(k).max());
-        p.shot(&format!("loop-clean-{rev}"));
-        assert_eq!(other(&now, &was, WHOLE), 0, "nothing of the foot is in Home's picture (look {rev}, columns {:?}, rows {:?})", on(|p| p.0), on(|p| p.1));
-    };
     clean(&mut p, "4712");
     assert!(p.on_home().contains(&"compass".to_string()) && !p.on_home().contains(&"tide".to_string()));
     assert_eq!(p.asked("uninstall"), ["uninstall tide"], "one of the phone's own is not deleted");
-    // and nobody wants it back: after seven seconds it goes, and the trash with it, while Home is at rest
     push(&mut p, 200.0);
     clean(&mut p, "4713");
+}
+/// And nobody wants it back: after seven seconds it goes, and the trash with it, while Home is at rest.
+#[test]
+fn what_nobody_wants_back_goes_from_the_trash() {
+    if crate::alone::ran() {
+        return;
+    }
+    let mut p = Phone::on(true, &[]);
     throws(&mut p, "vane", true);
     p.tap((180.0, 300.0));
     p.rests();
-    assert!(black(&p.picture(), (180.0, 749.0)) && p.asked("uninstall").len() == 1);
-    p.until("it is deleted", |p| p.asked("uninstall") == ["uninstall tide", "uninstall vane"]);
+    assert!(black(&p.picture(), (180.0, 749.0)) && p.asked("uninstall").is_empty());
+    p.until("it is deleted", |p| p.asked("uninstall") == ["uninstall vane"]);
     p.waits(300);
     p.rests();
     push(&mut p, -60.0);
@@ -434,15 +627,27 @@ fn from_the_hold_to_the_trash_and_back() {
 }
 
 /// What is made is installed while somebody looks on: the flower gets whole in the app's own tile, and becomes its sign, all by itself. (28 December: it stood there as a flower until Home was opened again.)
+/// (It comes while its build is on its way, or only then said to be: both were seen. And it is whatever one has for an app that is made: her ring, or one of the flowers of the OS Store.)
 #[test]
-fn a_flower_becomes_the_sign_of_the_app_while_one_looks_on() {
-    // (it comes while its build is on its way, or only then said to be: both were seen)
-    // (and it is whatever one has for an app that is made: her ring, or one of the flowers of the OS Store)
-    for (on_its_way, work) in [("ready", "ring"), ("installing", "ring"), ("ready", "flower"), ("installing", "blossom")] {
-        becomes_its_sign(on_its_way, work);
-    }
+fn a_ring_becomes_the_sign_of_the_app_while_one_looks_on() {
+    becomes_its_sign("ready", "ring");
+}
+#[test]
+fn a_ring_that_is_still_installed_becomes_it_too() {
+    becomes_its_sign("installing", "ring");
+}
+#[test]
+fn a_flower_becomes_it_too() {
+    becomes_its_sign("ready", "flower");
+}
+#[test]
+fn a_blossom_becomes_it_too() {
+    becomes_its_sign("installing", "blossom");
 }
 fn becomes_its_sign(on_its_way: &str, work: &str) {
+    if crate::alone::ran() {
+        return;
+    }
     let mut p = Phone::on(true, &[("work", work)]);
     p.sets("agent.build", "building|Water~Counter|40");
     p.until("it is being made", |p| p.tile("music").0 < 180.0);
@@ -474,6 +679,9 @@ fn becomes_its_sign(on_its_way: &str, work: &str) {
 /// An app that is tried on this phone while it is still being made (her Mac does that in its preview) stands on Home once: as its build, and as itself from the moment it is installed.
 #[test]
 fn an_app_that_is_only_tried_stands_there_once() {
+    if crate::alone::ran() {
+        return;
+    }
     let mut p = Phone::on(true, &[]);
     p.sets("agent.build", "building|Coin~Flip|60");
     p.until("it is being made", |p| p.tile("music").0 < 180.0);
@@ -533,13 +741,25 @@ impl Chance {
 /// glass has what Home has in its surface (which the phone shows round every window, so nothing may be drawn there and not be handed over), and that is Home as it is when all of it is drawn anew.
 #[test]
 fn whatever_opens_and_comes_home_home_is_one_picture_at_rest() {
+    if crate::alone::ran() {
+        return;
+    }
     // (`SEEDS=7,26,3,5 ROUNDS=14` tries many more of them, for five minutes: of 42 rounds 15 left something behind before that was cured)
     let seeds: Vec<u64> = std::env::var("SEEDS").ok().map_or(vec![3], |s| s.split(',').filter_map(|n| n.parse().ok()).collect());
-    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(7);
+    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(4);
     let mut wrong = Vec::new();
     for seed in seeds {
         wrong.extend(comes_home(seed, rounds));
     }
+    assert!(wrong.is_empty(), "{} of them left something behind:\n{}", wrong.len(), wrong.join("\n"));
+}
+/// The same in another order (a process of its own: both go in real time).
+#[test]
+fn whatever_opens_and_comes_home_in_another_order() {
+    if crate::alone::ran() {
+        return;
+    }
+    let wrong = comes_home(26, 4);
     assert!(wrong.is_empty(), "{} of them left something behind:\n{}", wrong.len(), wrong.join("\n"));
 }
 fn comes_home(seed: u64, rounds: usize) -> Vec<String> {

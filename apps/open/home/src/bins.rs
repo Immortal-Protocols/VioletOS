@@ -9,7 +9,8 @@
 //! **The trash keeps what was thrown into it for a while** (app_remove.rs): it says Undo then. Once nobody moves the tiles any more it stays there alone for that, and goes to the middle; what stood beside it goes (`rises`). A phone
 //! whose top edge says nothing has the key Done here too.
 //!
-//! Nothing that stands in it moves as it comes up: signs and words get clear where they are. What turns into something else goes first, then that comes; nothing of it is out of focus.
+//! What stands in it is carried by it as it comes up and goes down, and gets clear on the way: its edge never uncovers a sign or cuts a word (v28.md, the rule for every movement). What turns into something else goes first, then that comes;
+//! nothing of it is out of focus.
 use std::cell::RefCell;
 use std::time::Instant;
 
@@ -33,7 +34,8 @@ const LETS_OUT: Spring = spring::spring(0.14, 1.0);
 const TURNS: Spring = spring::spring(0.26, 1.0);
 /// One of them comes beside the others, or goes, and they make room for that.
 const MOVES: Spring = spring::spring(0.42, 1.0);
-/// The middle of what stands in it, and how far all of it is under the glass before it comes (points).
+/// The middle of what stands in it, and how far all of it is under the glass before it comes (points). (Two of them stand 118 apart; it was 132 until version 28: the owner, 28 December, "I think they can move slightly closer together. I want to keep
+/// the space, but just slightly closer to each other".)
 const Y: f32 = 767.0;
 const UNDER: f32 = 104.0;
 /// So near a tile is meant for one of them; so far round its middle a finger touches it.
@@ -67,7 +69,7 @@ impl Says {
         match self {
             Says::Remove => (Sign::Bin, "Remove"),
             Says::Undo => (Sign::Undo, "Undo"),
-            Says::Mod => (Sign::Pen, "Mod"),
+            Says::Mod => (Sign::Fork, "Mod"),
             Says::Done => (Sign::Check, "Done"),
             Says::OpenSource => (Sign::Code, "Open source"),
         }
@@ -114,7 +116,7 @@ impl Bins {
         }
         let at: &[f32] = match with.len() {
             1 => &[180.0],
-            2 => &[114.0, 246.0],
+            2 => &[121.0, 239.0],
             _ => &[70.0, 180.0, 290.0],
         };
         for h in self.heads.iter_mut().filter(|h| !with.iter().any(|w| w.0 == h.which)) {
@@ -305,12 +307,12 @@ impl Bins {
         let own = on.offset(0, -TOP).intersect(inside.bounds());
         inside.fill(own, black::tones().0);
         inside.set_clip(own);
-        let there = smooth(0.6, 0.98, self.up.value);
+        let (there, low) = (smooth(0.6, 0.98, self.up.value), UNDER * (1.0 - self.up.value));
         for h in self.heads.iter().filter(|_| there > 0.0) {
             let (n, seen, t) = (h.open.value, there * smooth(0.6, 1.0, h.here.value) * (DIM + (1.0 - DIM) * h.can.value.clamp(0.0, 1.0)), h.turned.value);
             for (it, much) in [(h.was.as_ref(), 1.0 - smooth(0.0, 0.5, t)), (Some(&h.it), if h.was.is_some() { smooth(0.4, 1.0, t) } else { 1.0 })] {
                 if let Some((it, x)) = it.filter(|_| seen * much > 0.0) {
-                    it.lay_sized(inside, [*x, Y], 1.0 + 0.1 * n, [(h.at.value - x) * SCALE, -7.0 * n * SCALE - TOP as f32], seen * much);
+                    it.lay_sized(inside, [*x, Y], 1.0 + 0.1 * n, [(h.at.value - x) * SCALE, (low - 7.0 * n) * SCALE - TOP as f32], seen * much);
                 }
             }
         }

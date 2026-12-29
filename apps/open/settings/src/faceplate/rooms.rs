@@ -39,6 +39,8 @@ const HIGHEST: f32 = 44.0;
 const LAST: f32 = 24.0;
 const OPENS: Spring = spring(0.34, 1.0);
 const SHOWS: Spring = spring(0.30, 1.0);
+/// Of the page and of what was found so much is seen in the picture in which the one takes the place of the other. (It was nothing until version 28: a picture with nothing on it but the field.)
+const LEAST: f32 = 0.22;
 
 struct Open {
     page: Page,
@@ -762,14 +764,15 @@ impl Rooms {
                 cv.round_rect_alpha(cv.bounds(), 0.0, s::t().page, a.min(1.0));
             }
         };
-        // (the page goes before what was found comes)
+        // (the page goes before what was found comes, and back the same way; and the one is there in the picture after the other, each with as much of it as is still seen: `LEAST`)
         let results = self.results(st).filter(|_| shows >= 0.5);
         let (leaf, sheet) = results.as_ref().map_or((&top.leaf, &sheet), |found| (&self.find.leaf, found));
         leaf.meet(sheet, cv);
         let soft = leaf.edges(sheet).under(cv);
         s::ground(cv);
-        let there = if results.is_some() { shows * 2.0 - 1.0 } else { 1.0 - shows * 2.0 };
-        leaf.paint(cv, f, sheet, leaf.off() - if results.is_some() { 14.0 * (1.0 - there) } else { 0.0 }, at);
+        let part = if results.is_some() { shows * 2.0 - 1.0 } else { 1.0 - shows * 2.0 };
+        let there = LEAST + (1.0 - LEAST) * part;
+        leaf.paint(cv, f, sheet, leaf.off() - if results.is_some() { 14.0 * (1.0 - part) } else { 0.0 }, at);
         veil(cv, 1.0 - there);
         soft.lay(cv);
         if top.leaf.back {
