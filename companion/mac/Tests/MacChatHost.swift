@@ -119,6 +119,12 @@ enum MacChatHost {
             print("MacChatHost project files: ok")
             return
         }
+        if CommandLine.arguments.contains("--mod-selection") {
+            modSelectionStaysBound()
+            print("MacChatHost selected mod: ok")
+            return
+        }
+        modSelectionStaysBound()
         turnHandoff()
         voiceBuilds()
         missionWriter()
@@ -159,7 +165,6 @@ enum MacChatHost {
         addedFiles()
         // Isolate the second click from the single-launch and retry assertions.
         duplicateMissionClick()
-        modSelectionStaysBound()
         print("MacChatHost: ok")
     }
 
@@ -1889,7 +1894,7 @@ enum MacChatHost {
     }
 
     private static func modSelectionStaysBound() {
-        account("A")
+        account("ada")
         let c = started("selected-private-mod")
         let target = ModTarget(project: UUID(), package: "mod123456789", workspace: home.appendingPathComponent("private-mod"), context: "Exact selected source")
         check(c.send(QueuedMessage(text: "MOD-SELECTION", modTarget: target)), "selected mod request accepted")

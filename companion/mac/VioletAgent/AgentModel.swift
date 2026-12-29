@@ -6820,9 +6820,13 @@ extension AgentModel {
             source = try await Task.detached {
                 try VoiceAppEdit.builtinSource(package: package, base: manifest.baseCommit, repo: checkout, destination: temporary)
             }.value
+        } else if !app.builtIn, let selected = AppDirectory.phoneStoreMod(package: package) {
+            catalog = selected
+            let input = try await ModSourceIdentity.phoneStoreSource(package: package, installedDigest: digest, workspace: temporary)
+            verified = input
+            source = input.folder
         } else {
-            let candidates = AppDirectory.phoneStoreMod(package: package).map { [$0] }
-                ?? AppDirectoryStore.shared.installedModCandidates(package: package)
+            let candidates = AppDirectoryStore.shared.installedModCandidates(package: package)
             guard !app.builtIn, let digest, candidates.count == 1, let selected = candidates.first else { throw BuildCardHistory.Failure.missingSource }
             catalog = selected
             let input = try await GitHubApps.modSource(selected, installedDigest: digest, workspace: temporary,
