@@ -129,32 +129,11 @@ int main(int argc, char **argv) {
         SDL_TEXTUREACCESS_STREAMING, WIDTH, HEIGHT);
     if (!texture || SDL_SetTextureScaleMode(texture, SDL_ScaleModeLinear)) goto fail;
     title(window);
-#ifdef __APPLE__
-    // Cocoa can deliver a drag without SDL reporting motion. Use the
-    // event's own window position, in points, even for a Retina display.
-    id drag_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp)
-        handler:^NSEvent *(NSEvent *event) {
-            NSView *view = event.window.contentView;
-            if (view) {
-                NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
-                SDL_Event drag = {0};
-                drag.type = SDL_USEREVENT;
-                drag.user.code = event.type == NSEventTypeLeftMouseDown ? SDL_MOUSEBUTTONDOWN :
-                    event.type == NSEventTypeLeftMouseUp ? SDL_MOUSEBUTTONUP : SDL_MOUSEMOTION;
-                drag.user.data1 = (void *)(intptr_t)point.x;
-                drag.user.data2 = (void *)(intptr_t)(view.isFlipped ? point.y : NSHeight(view.bounds) - point.y);
-                SDL_PushEvent(&drag);
-            }
-            return event;
-        }];
-#endif
     // Dirty rows from the guest (runtime/open/scanout.rs): magic, first row,
     // end row, a sequence number, and the sequence this viewer has copied.
     volatile uint32_t *dirty = (volatile uint32_t *)((uint8_t *)frame + PITCH * HEIGHT);
     Uint32 full_at = 0;
     int running = 1, held = 0;
-    int x = 0, y = 0, moved = 0;
-    Uint32 last_move = 0;
     while (running) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -173,57 +152,23 @@ int main(int argc, char **argv) {
                     if (e.type == SDL_KEYDOWN) { power[18]++; __atomic_or_fetch(&power[13], 1u, __ATOMIC_SEQ_CST); }
                 }
             }
-#ifdef __APPLE__
-            if (drag_monitor && (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP ||
-                                 e.type == SDL_MOUSEMOTION)) continue;
-            if (e.type == SDL_USEREVENT) {
-                float px, py;
-                SDL_RenderWindowToLogical(renderer, (int)(intptr_t)e.user.data1,
-                    (int)(intptr_t)e.user.data2, &px, &py);
-                e.type = e.user.code;
-                if (e.type == SDL_MOUSEMOTION) {
-                    e.motion.x = (int)px;
-                    e.motion.y = (int)py;
-                } else {
-                    e.button.button = SDL_BUTTON_LEFT;
-                    e.button.x = (int)px;
-                    e.button.y = (int)py;
-                }
-            }
-#endif
             if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT &&
                 e.button.x >= 0 && e.button.x < WIDTH && e.button.y >= 0 && e.button.y < HEIGHT) {
                 // SDL maps the mouse into guest coordinates, including letterboxing.
-                x = e.button.x;
-                y = e.button.y;
-                if (!send_report(x, y, 1)) goto fail;
-                last_move = SDL_GetTicks();
+                if (!send_report(e.button.x, e.button.y, 1)) goto fail;
                 held = 1;
             }
             if (held && e.type == SDL_MOUSEMOTION) {
                 // The guest interprets successive pressed reports as one moving contact.
-                // The guest consumes one report per touch poll. Keep the
-                // latest position instead of queuing every high-rate sample.
-                x = SDL_clamp(e.motion.x, 0, WIDTH - 1);
-                y = SDL_clamp(e.motion.y, 0, HEIGHT - 1);
-                moved = 1;
+                int x = SDL_clamp(e.motion.x, 0, WIDTH - 1);
+                int y = SDL_clamp(e.motion.y, 0, HEIGHT - 1);
+                if (!send_report(x, y, 1)) goto fail;
             }
             if (held && ((e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) ||
                 (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST))) {
-                if (e.type == SDL_MOUSEBUTTONUP && (e.button.x != x || e.button.y != y)) {
-                    x = SDL_clamp(e.button.x, 0, WIDTH - 1);
-                    y = SDL_clamp(e.button.y, 0, HEIGHT - 1);
-                    moved = 1;
-                }
-                if (moved && !send_report(x, y, 1)) goto fail;
                 if (!send_report(0, 0, 0)) goto fail;
-                moved = held = 0;
+                held = 0;
             }
-        }
-        if (moved && SDL_GetTicks() - last_move >= 16) {
-            if (!send_report(x, y, 1)) goto fail;
-            last_move = SDL_GetTicks();
-            moved = 0;
         }
         int wanted = sound[2] == SOUND_MAGIC && (sound[12] & 1);
         if (wanted && !mic && !mic_tried) {
@@ -271,9 +216,6 @@ int main(int argc, char **argv) {
             SDL_Delay(2);
         }
     }
-#ifdef __APPLE__
-    if (drag_monitor) [NSEvent removeMonitor:drag_monitor];
-#endif
     if (speaker) SDL_CloseAudioDevice(speaker);
     if (mic) SDL_CloseAudioDevice(mic);
     SDL_Quit();
