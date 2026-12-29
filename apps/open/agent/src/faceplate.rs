@@ -2164,7 +2164,7 @@ impl Agent {
             return self.sheet_down(f, x, y);
         }
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
-        if studio::on() && self.models.begin_drag(ly) { return; }
+        if (studio::on() || self.phone.is_some()) && self.models.begin_drag(ly) { return; }
         let now = std::time::Instant::now();
         let talk = has_talk(self);
         let paired = self.shows_chat();

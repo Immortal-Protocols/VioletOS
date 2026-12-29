@@ -12,6 +12,8 @@ mod os;
 mod store_source;
 mod projects;
 mod responses;
+mod chat_models;
+use chat_models::ChatModels;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -35,7 +37,8 @@ const RETRY: Rect = Rect::new(510, ACTION.y0, 684, ACTION.y1);
 enum Update {
     Login(Result<()>),
     Delta(conversation::Ticket, String),
-    Reply(conversation::Ticket, Result<responses::Reply>, Option<String>),
+    Reply(conversation::Ticket, Result<responses::Reply>, bool),
+    ModelsReady,
     Logout(Result<()>),
     OsTried(std::result::Result<String, String>),
     Installed(std::result::Result<(), String>, String, String),
@@ -66,7 +69,8 @@ struct Page {
     lines: Vec<(bool, String)>,
     conversation: conversation::Session,
     partial: String,
-    model: Option<String>,
+    models: ChatModels,
+    loading_models: bool,
     retry: bool,
     action: Option<Action>,
 
@@ -119,9 +123,10 @@ impl Page {
             notice,
             draft: String::new(),
             lines,
+            models: ChatModels::open(conversation.scope(), std::path::Path::new("/data")),
+            loading_models: false,
             conversation,
             partial: String::new(),
-            model: None,
             retry: false,
             action: None,
 
@@ -301,12 +306,14 @@ impl Page {
         self.partial.clear();
         let lines = self.lines.clone();
         let ticket = self.conversation.begin(lines.last().map(|(_,s)|s.as_str()).unwrap_or(""));
-        let mut model = self.model.clone();
+        if matches!(self.models.snapshot(), Some(Err(_))) { self.models.invalidate(); }
+        let models = self.models.clone();
         std::thread::spawn(move || {
-            let r = responses::ask(&lines, &mut model, |s| {
+            let mut invalidate = false;
+            let r = responses::ask(&lines, &models, &mut invalidate, |s| {
                 let _ = tx.send(Update::Delta(ticket, s.into()));
             });
-            let _ = tx.send(Update::Reply(ticket, r, model));
+            let _ = tx.send(Update::Reply(ticket, r, invalidate));
         });
     }
     fn offer(&mut self, plan: Result<projects::InstallPlan>) {
@@ -359,7 +366,11 @@ impl Page {
                 self.partial.push_str(&s);
                 return;
             }
-            Update::Reply(ticket, reply, model) => {
+            Update::ModelsReady => {
+                self.loading_models = false;
+                return;
+            }
+            Update::Reply(ticket, reply, invalidate) => {
                 if !self.conversation.accepts(ticket) { return; }
                 let current_scope = auth::conversation_scope();
                 if current_scope.as_deref() != self.conversation.scope() {
@@ -370,7 +381,7 @@ impl Page {
                     self.notice = "ChatGPT account changed; start a new chat.";
                     return;
                 }
-                self.model = model;
+                if invalidate { self.models.invalidate(); }
                 self.partial.clear();
                 match reply {
                     Ok(responses::Reply::Text(t)) => {
@@ -430,7 +441,7 @@ impl Page {
                 self.lines = self.conversation.lines();
                 self.partial.clear();
                 self.action = None;
-                self.model = None;
+                self.models = ChatModels::open(self.conversation.scope(), std::path::Path::new("/data"));
                 if r.is_ok() && self.account.is_some() {
                     self.settings = false;
                 }
