@@ -75,6 +75,7 @@ pub enum Action {
     /// "passcode set" or "passcode off": the system's own keypad takes the screen.
     Passcode(&'static str),
     PowerOff,
+    ClearIncident,
     Restart,
     /// The keyboard forgets what it has learned, in every application.
     ForgetWords,
@@ -133,6 +134,7 @@ pub enum Page {
     Power,
     About,
     Problems,
+    ProblemDetails,
     Apps,
     /// One application (Settings › Applications › one): which is `Menu::app`.
     App,
@@ -233,6 +235,7 @@ enum Act {
     RestoreHome(usize),
     AskDeleteAll,
     AskPowerOff,
+    AskClearIncident,
     /// (Studio) Ask first: what the keyboard has learned goes.
     AskForgetWords,
     /// (Studio) A keyboard that is on this phone is put on; a language is switched on or off.
@@ -427,6 +430,7 @@ fn title(page: Page) -> &'static str {
         Page::Power => "Power",
         Page::About => "About",
         Page::Problems => "Report a problem",
+        Page::ProblemDetails => "Technical details",
         Page::Apps => "Applications",
         Page::App => "Application",
         Page::Apn => "Access point",
@@ -736,22 +740,29 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             ]
         }
         Page::Problems => {
-            let (code, tip) = match st.incident.as_deref() {
-                Some("V1-M01") => ("V1-M01", "An app ran out of memory. Close unused apps, then reopen it."),
-                Some("V1-R01") => ("V1-R01", "The app runtime restarted. Reopen the interrupted app from Home."),
-                Some(code @ ("V1-A04" | "V1-A06" | "V1-A11" | "V1-A00")) =>
-                    (code, "An app stopped unexpectedly. Try reopening it once. If it stops again, note the last step."),
-                _ => ("None recorded", "You can still report a problem. Describe what happened and what you expected."),
-            };
-            vec![
-                rows(None, vec![info("Latest runtime code", code), info("Device", &device_name()),
-                    info("Architecture", if cfg!(target_pointer_width = "64") { "AArch64" } else { "ARM32" })]),
+            let (code, tip) = pages::problem(st.incident.as_deref());
+            let mut out = vec![
+                rows(None, vec![info("Latest code", code), info("Occurrences", &st.repeats.to_string()), info("Device", &device_name())]),
                 Part::Note(tip),
-                Part::Note("This code clears when the runtime starts fresh. Nothing is sent automatically."),
+                Part::Note("Only the code and count can survive a restart. Nothing is sent automatically."),
+                rows(None, vec![nav("Technical details", "info", String::new(), Act::Open(Page::ProblemDetails))]),
                 rows(Some("Report from another device"), vec![info("Private email", "bugs@tellviolet.com")]),
-                Part::Note("For a public report, open GitHub and go to Immortal-Protocols/VioletOS → Issues. You can also use Help → Report a Problem in Violet Agent on Mac."),
+                Part::Note("For a public report, open Issues in Immortal-Protocols/VioletOS on GitHub. On Mac, choose Report a Problem from the Help menu in Violet Agent."),
                 Part::Note("Include the code and steps. Leave out private information, passwords and logs."),
-            ]
+            ];
+            if st.incident.is_some() {
+                out.push(rows(None, vec![(Row::new("Clear code"), Act::AskClearIncident)]));
+            }
+            out
+        }
+        Page::ProblemDetails => {
+            let mut out = vec![Part::Note("Share only by private email if needed. Join the SHA rows in order for the program hash and the OS rows for the system commit.")];
+            if st.details.is_empty() {
+                out.push(Part::Note("Details unavailable. Open this page on the unlocked phone."));
+            } else {
+                out.push(rows(None, st.details.iter().map(|(k, v)| info(k, v)).collect()));
+            }
+            out
         }
         Page::Apps if st.installed.is_empty() => vec![
             Part::Empty("No applications yet"),
@@ -2043,6 +2054,10 @@ impl Menu {
         self.stack.iter().any(|(p, _)| *p == Page::Privacy)
     }
 
+    pub fn on_details(&self) -> bool {
+        (if studio::on() { self.rooms.page() } else { self.page() }) == Page::ProblemDetails
+    }
+
     /// Memory is open (in view or under the page in view): `/dev/violet/sys memory` is polled.
     pub fn on_memory(&self) -> bool {
         if studio::on() {
@@ -3032,7 +3047,7 @@ impl Menu {
                 // Memory reads the runtime's pool and per-app memory report)
                 match page {
                     Page::NetTest => Some(Action::NetTest),
-                    Page::Privacy | Page::Memory | Page::Battery | Page::Problems => Some(Action::App),
+                    Page::Privacy | Page::Memory | Page::Battery | Page::Problems | Page::ProblemDetails => Some(Action::App),
                     _ => None,
                 }
             }
@@ -3098,6 +3113,10 @@ impl Menu {
                 let all: Vec<String> = st.installed.iter().map(|a| a.name.clone()).collect();
                 let ask = Dialog::new(format!("Delete all {} applications?", all.len()), "They cannot be brought back.", "Delete all", Tone::Fault);
                 self.dialog = Some((ask, Action::Uninstall(all)));
+                None
+            }
+            Act::AskClearIncident => {
+                self.dialog = Some((Dialog::new("Clear code?", "The count and technical details go too.", "Clear", Tone::Fault), Action::ClearIncident));
                 None
             }
             Act::AskPowerOff => {

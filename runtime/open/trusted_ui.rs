@@ -589,7 +589,7 @@ fn voice_pack(now: u64, host_demo: bool) -> (u8, u8, u8) {
 }
 /// Files no app may open, list, rename or remove.
 pub fn private_path(path: &str) -> bool {
-    path == LOCK_FILE
+    path == LOCK_FILE || path == sysui::incident::FILE
 }
 
 /// Ask the user whether app `pid` (Violet Shield owner `owner`) may use

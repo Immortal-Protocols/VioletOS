@@ -311,6 +311,7 @@ impl CableTouches {
 pub fn needs_a_hand(line: &str, agent: bool) -> bool {
     let mut w = line.split_whitespace();
     match (w.next(), w.next(), w.next()) {
+        (Some("incident"), _, _) => true,
         (Some("meter"), Some("allow" | "revoke"), _) => true,
         (Some("update"), Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
         (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
@@ -480,42 +481,9 @@ const RULES: [(&str, u8); 21] = [
     ("gesture", SYSTEM | NOT_LOCKED | NOT_COVERED),
 ];
 
-/// A local, volatile summary. No app identity, message, fault address or register
-/// contents cross into Settings. Only the runtime can record one of these.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Incident {
-    BadAccess,
-    IllegalInstruction,
-    Abort,
-    FatalSignal,
-    OutOfMemory,
-    RuntimeRecovered,
-}
-
-impl Incident {
-    pub fn for_signal(sig: u32) -> Self {
-        match sig {
-            11 => Self::BadAccess,
-            4 => Self::IllegalInstruction,
-            6 => Self::Abort,
-            _ => Self::FatalSignal,
-        }
-    }
-
-    pub fn visible_code(self, c: &Caller) -> Option<&'static str> {
-        if !c.settings || !c.front || c.locked || c.covered || c.usb {
-            return None;
-        }
-        Some(match self {
-            Self::BadAccess => "V1-A11",
-            Self::IllegalInstruction => "V1-A04",
-            Self::Abort => "V1-A06",
-            Self::FatalSignal => "V1-A00",
-            Self::OutOfMemory => "V1-M01",
-            Self::RuntimeRecovered => "V1-R01",
-        })
-    }
-}
+#[path = "incident.rs"]
+pub mod incident;
+pub use incident::Incident;
 
 /// The existing status percentage is public. Only the visible Settings image
 /// gets the more precise voltage and current measurements.
@@ -581,6 +549,8 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("top", _) => SYSTEM,
         // Screen-share revocation is always allowed from the app in front or system/USB.
         ("screenshot", Some("display")) => SYSTEM,
+        ("incident", _) => return if incident::allowed(c) { Ok(()) } else { Err("error not allowed\n") },
+        ("python-fault", _) if c.usb => return Err("error not allowed\n"),
         ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
         // Home's delete confirmation is meaningful only while Home is visible.
         // Agent and Settings keep their existing capability-checked install path.

@@ -52,6 +52,7 @@ pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
         "keyboard" => (Page::Keyboard, ""),
         "languages" => (Page::Languages, ""),
         "about" | "system" => (Page::About, ""),
+        "problems" => (Page::Problems, ""),
         "no-bluetooth" => (Page::NoBluetooth, ""),
         "developers" => (Page::Dev, ""),
         _ => return None,
@@ -84,6 +85,8 @@ pub fn title(page: Page) -> &'static str {
         Page::Memory => "Memory",
         Page::Time => "Date and time",
         Page::About => "System",
+        Page::Problems => "Report a problem",
+        Page::ProblemDetails => "Technical details",
         Page::Dev => "For developers",
         Page::NoBluetooth => "Bluetooth",
         Page::Hotspot => "Hotspot",
@@ -380,6 +383,15 @@ pub fn page(page: Page, st: &Status, seen: &Seen) -> Vec<P> {
         Page::Memory => memory(st),
         Page::Time => time(st),
         Page::About => system(st),
+        Page::Problems => problems(st),
+        Page::ProblemDetails => {
+            let mut out = vec![note("Share only by private email if needed. Join the SHA rows in order for the program hash and the OS rows for the system commit.")];
+            if st.details.is_empty() {
+                out.push(note("Details unavailable. Open this page on the unlocked phone."));
+            }
+            out.extend(st.details.iter().map(|(k, v)| Piece::Row(Row::new(*k).value(v.clone()))));
+            out
+        }
         Page::Keyboard => keyboard(st),
         Page::Languages => languages(st),
         Page::Dev => developers(st),
@@ -755,6 +767,28 @@ fn sizes(st: &Status) -> Vec<P> {
     [("Yours", by(&st.installed)), ("Came with the phone", by(&st.built_in))].into_iter().filter(|g| !g.1.is_empty()).flat_map(|(name, rows)| std::iter::once(label(name)).chain(rows)).collect()
 }
 
+fn problems(st: &Status) -> Vec<P> {
+    let (code, tip) = pages::problem(st.incident.as_deref());
+    let mut out = vec![
+        Piece::Row(Row::new("Latest code").value(code)), note(tip),
+    ];
+    if st.repeats > 1 {
+        out.push(Piece::Row(Row::new("Occurrences").value(st.repeats.to_string())));
+    }
+    out.extend([
+        leads(title(Page::ProblemDetails), "", Act::Open(Page::ProblemDetails)),
+        note("Only the code and count can survive a restart. Nothing is sent automatically."),
+        label("Report from another device"),
+        Piece::Row(Row::new("Private email").value("bugs@tellviolet.com")),
+        note("For a public report, open Issues in Immortal-Protocols/VioletOS on GitHub. On Mac, choose Report a Problem from the Help menu in Violet Agent."),
+        note("Include the code and steps. Leave out private information, passwords and logs."),
+    ]);
+    if st.incident.is_some() {
+        out.push(does("Clear code", Act::AskClearIncident));
+    }
+    out
+}
+
 fn system(st: &Status) -> Vec<P> {
     let says = match update(st) {
         Update::Ready => "Restart to begin".into(),
@@ -771,6 +805,7 @@ fn system(st: &Status) -> Vec<P> {
     out.extend([
         leads(title(Page::Time), format!("{}{clock}", CITIES[st.city.min(CITIES.len() - 1)]), Act::Open(Page::Time)),
         leads(title(Page::Keyboard), written(), Act::Open(Page::Keyboard)),
+        leads(title(Page::Problems), "", Act::Open(Page::Problems)),
         Piece::Gap,
         Piece::Keys([("Restart".into(), Act::AskRestart), ("Power off".into(), Act::AskPowerOff)]),
     ]);
@@ -896,6 +931,7 @@ const WORDS: &[(&str, &str)] = &[
     ("Storage", "space memory disk used free full room size files"),
     ("Memory", "ram running apps free closed pressure"),
     ("System", "about phone device information version violetos"),
+    ("Report a problem", "bug crash error help support problem failure"),
     ("Software update", "updates version new upgrade download install system"),
     ("Date and time", "clock hour zone city"),
     ("City", "clock zone time where"),

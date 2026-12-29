@@ -924,3 +924,74 @@ fn only_visible_unlocked_settings_can_read_the_runtime_incident() {
         }
     }
 }
+
+#[test]
+fn only_an_explicit_on_phone_action_can_inspect_or_clear_details() {
+    let owner = Caller { settings: true, system: true, front: true, ..Default::default() };
+    for arg in ["details", "clear"] {
+        assert!(may("incident", Some(arg), &owner).is_ok());
+        assert!(needs_a_hand(&format!("incident {arg}"), false));
+        for denied in [
+            Caller { settings: false, ..owner }, Caller { locked: true, ..owner },
+            Caller { front: false, ..owner }, Caller { covered: true, ..owner },
+            Caller { usb: true, ..owner },
+        ] {
+            assert!(may("incident", Some(arg), &denied).is_err());
+        }
+    }
+    assert!(may("python-fault", Some("42"), &Caller { usb: true, ..owner }).is_err());
+}
+
+#[test]
+fn only_main_text_pcs_are_relocated_and_interpreter_hints_are_scoped() {
+    use incident::Program;
+    for base in [0, 0x3310_0000, 0x7234_5600_0000] {
+        let text = Some((base, 0x10000, 4096));
+        let mut program = Program::identify(text, true, false, true);
+        assert_eq!(program.linked_pc(base + 0x10ffc), Some(0x10ffc));
+        for outside in [0, base + 0xffff, base + 0x11000, u64::MAX] {
+            assert!(program.linked_pc(outside).is_none());
+        }
+        assert!(!program.traceback("42"));
+        assert!(Program::identify(text, true, false, false).linked_pc(base + 0x10000).is_none());
+        let mut script = Program::identify(text, false, true, true);
+        assert_eq!(script.linked_pc(base + 0x10000), None);
+        for invalid in ["", "0", "12 SECRET", "-1", "1000001", "é", "2\n3"] {
+            assert!(!script.traceback(invalid));
+        }
+        assert!(script.traceback("123") && matches!(script, Program::Python(123)));
+    }
+}
+
+#[test]
+fn one_bounded_record_no_identifiers_on_disk_or_flood_of_writes() {
+    use incident::{Book, Location};
+    let here = Some(Location { digest: [0xbe; 32], value: 0xdeadc0de });
+    let mut book = Book::default();
+    assert_eq!(book.save_due(0), None);
+    book.note(Incident::BadAccess, here);
+    book.note(Incident::BadAccess, here);
+    assert_eq!(book.count, 2);
+    let saved = book.save_due(1).unwrap();
+    assert_eq!(&saved, &[b'V', 1, 1, 2, 0]);
+    book.note(Incident::BadAccess, Some(Location { digest: [0xcf; 32], value: 0xdeadc0de }));
+    assert_eq!(book.count, 1);
+    book.note(Incident::Python, here);
+    assert_eq!(book.save_due(200), None);
+    assert!(book.save_due(60_000_000_001).is_some());
+    let mut later = Book::default();
+    for bad in [&[][..], &[b'V', 1, 255, 2, 0], &[b'V', 1, 1, 0, 0], &[b'V', 2, 1, 1, 0], &[b'V', 1, 1, 1, 0, 1]] {
+        later.restore(bad);
+        assert_eq!(later.last, None);
+    }
+    later.restore(&saved);
+    assert_eq!(later.last, Some(Incident::BadAccess));
+    assert!(later.previous && later.location.is_none() && later.count == 2);
+    later.note(Incident::BadAccess, None);
+    assert!(!later.previous && later.count == 1);
+    later.restore(&saved);
+    assert_eq!(later.count, 1);
+    later.count = u16::MAX;
+    later.note(Incident::BadAccess, None);
+    assert_eq!(later.count, u16::MAX);
+}

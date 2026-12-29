@@ -383,6 +383,7 @@ pub struct App {
     pub exit_code: Option<i32>,
     /// SHA-256 of the program file (the script, for interpreted programs).
     pub digest: [u8; 32],
+    pub diagnostic: sysui::incident::Program,
     /// Not part of the boot image (written or pushed since boot).
     pub new_hash: bool,
     /// Violet Shield: the app this program belongs to (shield.rs `owner_of`).
@@ -398,12 +399,20 @@ pub struct App {
     pub multitouch: bool,
 }
 
+impl App {
+    fn location(&self, pc: u64) -> Option<sysui::incident::Location> {
+        let value = self.diagnostic.linked_pc(pc)?;
+        let v = self.space.find(pc)?;
+        (v.prot & procmgr::PROT_EXEC != 0).then_some(sysui::incident::Location { digest: self.digest, value })
+    }
+}
+
 /// Room the pool keeps for the app in front: a launch closes background apps
 /// until this much is free (32 MiB).
 const RESERVE_PAGES: usize = 32 * sys::MIB_PAGES;
 
 pub struct Runtime {
-    last_incident: Option<sysui::Incident>,
+    incidents: sysui::incident::Book,
     pub k: Kernel,
     pub pool: Pool,
     pub fs: Files,
@@ -707,7 +716,13 @@ impl Runtime {
         // apps' pool at most (the process manager's page cache holds a quarter).
         memory::pagein::set_limit((pool.app_pages / 8) as u64);
         Ok(Runtime {
-            last_incident: None,
+            incidents: {
+                let mut book = sysui::incident::Book::default();
+                if trusted_ui::opened() {
+                    fs.with(sysui::incident::FILE, |bytes| book.restore(bytes));
+                }
+                book
+            },
             app_limit,
             life: lifecycle::Book::default(),
             k,
@@ -786,6 +801,7 @@ impl Runtime {
     /// and the answers kept in /data come in now, before Home starts.
     pub fn open_data(&mut self) {
         let listed = data::load(&mut self.fs);
+        self.fs.with(sysui::incident::FILE, |bytes| self.incidents.restore(bytes));
         btlink::data_ready();
         self.store = appstore::Store::load(self.fs.local_mut(), &mut data::AppWindow);
         self.book = manifest::Book::load(&mut self.fs);
@@ -1253,6 +1269,9 @@ impl Runtime {
             pid,
             name,
             path: app_path,
+            // Lazy bundles use a header/path/length measurement, not the ELF hash.
+            diagnostic: sysui::incident::Program::identify(loaded.text, program == measured, program == "/bin/python3",
+                                                         via.is_none() && bundle_len.is_none()),
             space,
             cnode,
             threads: Vec::new(),
@@ -1302,7 +1321,6 @@ impl Runtime {
         }
         let app_name = self.apps[index].as_ref().unwrap().name.clone();
         self.sentinel.note_exec(pid, &app_name, &digest);
-        let _ = measured;
         let line = argv.join(" ");
         match self.gate(index, &Action::SpawnApp { path: &line }) {
             Gate::Deny | Gate::Killed => {
@@ -1653,6 +1671,12 @@ impl Runtime {
             }
             unsafe { ((r.mrs[0] & 0xffc) as usize as *mut u32).write_volatile(0) };
         }
+        // Save the full instruction pointer before servicing a signal can
+        // reuse the IPC buffer. Never use the VM fault's data address.
+        #[cfg(target_arch = "aarch64")]
+        let fault_pc = sys::wide()[0];
+        #[cfg(not(target_arch = "aarch64"))]
+        let fault_pc = u64::from(r.mrs[0]);
         match r.label {
             #[cfg(target_arch = "aarch64")]
             sys::FAULT_UNKNOWN_SYSCALL => {
@@ -1730,7 +1754,7 @@ impl Runtime {
                     let app = self.apps[index].as_mut().unwrap();
                     let (pages, tables) = app.space.usage();
                     log!("{} (pid {}): bad memory access ({:?}) at {:#x}, pc {:#x} ({} KiB free; it held {} KiB in {} tables)", app.name, app.pid, access, addr, pc, self.pool.available() * sys::PAGE_KIB, pages * sys::PAGE_KIB, tables);
-                    self.last_incident = Some(sysui::Incident::BadAccess);
+                    self.incidents.note(sysui::Incident::BadAccess, app.location(u64::from(pc)));
                     app.exit_code = Some(139);
                     self.reap(index);
                 }
@@ -1740,11 +1764,11 @@ impl Runtime {
             _ => {
                 let app = self.apps[index].as_mut().unwrap();
                 log!("{} (pid {}): fault {} at pc {:#x}", app.name, app.pid, r.label, r.mrs[0]);
-                self.last_incident = Some(if r.label == sys::FAULT_USER_EXCEPTION {
-                    sysui::Incident::IllegalInstruction
+                if r.label == sys::FAULT_USER_EXCEPTION {
+                    self.incidents.note(sysui::Incident::IllegalInstruction, app.location(fault_pc));
                 } else {
-                    sysui::Incident::FatalSignal
-                });
+                    self.incidents.note(sysui::Incident::FatalSignal, None);
+                }
                 app.exit_code = Some(132);
                 self.reap(index);
             }
@@ -2042,7 +2066,7 @@ impl Runtime {
             log!("runtime fault {} in no app's call: stopped", n);
             halt()
         }
-        self.last_incident = Some(sysui::Incident::RuntimeRecovered);
+        self.incidents.note(sysui::Incident::RuntimeRecovered, None);
     }
 
     /// On the handset, USB Diagnostics can ask for a program to be started.
@@ -2647,6 +2671,13 @@ impl Runtime {
         // to notice new dirty /data entries.
         let flushed = if !self.saving_waits() && (data::busy() || data::waiting() || data::wanted() || w.wrapping_sub(self.last_flush_ns) >= 250_000_000) {
             self.last_flush_ns = w;
+            if self.incidents.last.is_some() && trusted_ui::opened() && data::kept() {
+                if let Some(bytes) = self.incidents.save_due(w) {
+                    if !self.fs.replace(sysui::incident::FILE, &bytes, 0) {
+                        self.incidents.retry();
+                    }
+                }
+            }
             data::flush(&mut self.fs);
             true
         } else {
@@ -3588,7 +3619,7 @@ impl Runtime {
         let Some(app) = self.apps[i].as_mut() else { return };
         // Routine background eviction and app slot pressure are expected.
         if reason == "out of memory" {
-            self.last_incident = Some(sysui::Incident::OutOfMemory);
+            self.incidents.note(sysui::Incident::OutOfMemory, None);
         }
         app.exit_code = Some(lifecycle::EXIT_CLOSED);
         let pages = app.space.usage().0 + app.surface.as_ref().map_or(0, |s| s.pages.len());

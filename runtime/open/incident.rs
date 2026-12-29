@@ -1,0 +1,156 @@
+//! One local symptom. Only a versioned category and repeat count may reach
+//! the data volume. A program hash and linked location live in RAM until
+//! cleared, replaced or restarted. Never retain raw fault words or messages.
+use super::Caller;
+
+pub const FILE: &str = "/data/.incident";
+
+pub fn allowed(c: &Caller) -> bool {
+    c.settings && c.front && !c.locked && !c.covered && !c.usb
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Incident {
+    BadAccess = 1,
+    IllegalInstruction,
+    Abort,
+    FatalSignal,
+    OutOfMemory,
+    RuntimeRecovered,
+    Python,
+    Service,
+    Stall,
+    Panic,
+}
+
+impl Incident {
+    pub fn for_signal(sig: u32) -> Self {
+        match sig {
+            11 => Self::BadAccess,
+            4 => Self::IllegalInstruction,
+            6 => Self::Abort,
+            _ => Self::FatalSignal,
+        }
+    }
+
+    pub fn visible_code(self, c: &Caller) -> Option<&'static str> {
+        if !allowed(c) {
+            return None;
+        }
+        Some(match self {
+            Self::BadAccess => "V1-A11",
+            Self::IllegalInstruction => "V1-A04",
+            Self::Abort => "V1-A06",
+            Self::FatalSignal => "V1-A00",
+            Self::OutOfMemory => "V1-M01",
+            Self::RuntimeRecovered => "V1-R01",
+            Self::Python => "V1-P01",
+            Self::Service => "V1-S01",
+            Self::Stall => "V1-S02",
+            Self::Panic => "V1-S03",
+        })
+    }
+}
+
+/// Exact file-backed text bounds of the main ELF. Never subtract its slide
+/// from a different mapping such as ld.so, a JIT, a stub, a library or BSS.
+#[derive(Clone, Copy, Default)]
+pub enum Program {
+    #[default]
+    Unknown,
+    Native { bias: u64, start: u64, size: u64 },
+    Python(u32),
+}
+
+impl Program {
+    pub fn identify(text: Option<(u64, u64, u64)>, main: bool, python: bool, exact: bool) -> Self {
+        if !exact {
+            return Self::Unknown;
+        }
+        if python && !main {
+            return Self::Python(0);
+        }
+        match text {
+            Some((bias, start, size)) if main => Self::Native { bias, start, size },
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn linked_pc(self, pc: u64) -> Option<u64> {
+        let Self::Native { bias, start, size } = self else { return None };
+        let linked = pc.checked_sub(bias)?;
+        (linked.checked_sub(start)? < size).then_some(linked)
+    }
+
+    /// Untrusted hint from this process alone, consumed only on a failed
+    /// interpreter exit. The caller cannot name a program or forge its hash.
+    pub fn traceback(&mut self, arg: &str) -> bool {
+        let Self::Python(last) = self else { return false };
+        let Ok(line @ 1..=1_000_000) = arg.parse::<u32>() else { return false };
+        *last = line;
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Location {
+    pub digest: [u8; 32],
+    pub value: u64,
+}
+
+#[derive(Default)]
+pub struct Book {
+    pub last: Option<Incident>,
+    pub count: u16,
+    pub location: Option<Location>,
+    pub previous: bool,
+    dirty: bool,
+    saved_at: Option<u64>,
+}
+
+impl Book {
+    /// Constant space, no allocation, disk I/O or symbolication on the fault path.
+    pub fn note(&mut self, kind: Incident, location: Option<Location>) {
+        self.count = if !self.previous && self.last == Some(kind) && self.location == location {
+            self.count.saturating_add(1)
+        } else {
+            1
+        };
+        self.previous = false;
+        self.last = Some(kind);
+        self.location = location;
+        self.dirty = true;
+    }
+
+    pub fn restore(&mut self, record: &[u8]) {
+        let [b'V', 1, tag, a, b] = *record else { return };
+        let count = u16::from_le_bytes([a, b]);
+        if count == 0 || self.last.is_some() {
+            return;
+        }
+        use Incident::*;
+        let types = [BadAccess, IllegalInstruction, Abort, FatalSignal, OutOfMemory, RuntimeRecovered, Python, Service, Stall, Panic];
+        if let Some(kind) = types.into_iter().find(|k| *k as u8 == tag) {
+            self.last = Some(kind);
+            self.previous = true;
+            self.count = count;
+        }
+    }
+
+    pub fn retry(&mut self) {
+        self.dirty = true;
+    }
+
+    /// At most one attempt per minute, even for a crashing loop or full disk.
+    pub fn save_due(&mut self, now: u64) -> Option<[u8; 5]> {
+        if !self.dirty || self.saved_at.is_some_and(|t| now.wrapping_sub(t) < 60_000_000_000) {
+            return None;
+        }
+        let tag = self.last? as u8;
+        self.saved_at = Some(now);
+        self.dirty = false;
+        let [a, b] = self.count.to_le_bytes();
+        Some([b'V', 1, tag, a, b])
+    }
+}

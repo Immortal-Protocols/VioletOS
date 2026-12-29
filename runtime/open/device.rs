@@ -2845,6 +2845,43 @@ impl Runtime {
                 return self.sys_ui_tree();
             }
             // Explicit screen-share control: revoke immediately or query active share.
+            Some("python-fault") => {
+                let valid = words.next().filter(|_| words.next().is_none()).is_some_and(|line| {
+                    self.apps[i].as_mut().is_some_and(|a| a.diagnostic.traceback(line))
+                });
+                String::from(if valid { "ok\n" } else { "error\n" })
+            }
+            Some("incident") => {
+                use super::sysui::incident::FILE;
+                match (words.next(), words.next()) {
+                    (Some("clear"), None) => {
+                        if !matches!(self.fs.unlink(FILE, false), Ok(()) | Err(super::syscall::ENOENT)) {
+                            return String::from("error storage\n");
+                        }
+                        self.incidents = Default::default();
+                        String::from("ok\n")
+                    }
+                    (Some("details"), None) => {
+                        let mut s = String::new();
+                        if self.incidents.previous {
+                            return String::from("previous=1\n");
+                        }
+                        if let Some(location) = self.incidents.location {
+                            let kind = if self.incidents.last == Some(super::sysui::Incident::Python) { "python" } else { "app" };
+                            s = alloc::format!("kind={} sha={} value={} ", kind, super::overlay::encode_hex(&location.digest), location.value);
+                        }
+                        if let Some(commit) = self.fs.contents("/etc/violet-commit")
+                            .and_then(|b| core::str::from_utf8(b).ok()).map(str::trim)
+                            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+                            s.push_str("commit=");
+                            s.push_str(commit);
+                        }
+                        s.push_str(if cfg!(target_arch = "aarch64") { " arch=aarch64\n" } else { " arch=aarch32\n" });
+                        s
+                    }
+                    _ => String::from("error\n"),
+                }
+            }
             Some("agent-unpair") => {
                 self.app_api.cancel_current();
                 self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("settings{}:unpair", sys::now_ns()));
@@ -4031,9 +4068,10 @@ impl Runtime {
         if cfg!(band_over_app) {
             s.push_str(" band=over");
         }
-        if let Some(code) = self.last_incident.and_then(|incident| incident.visible_code(&self.caller(i))) {
+        if let Some(code) = self.incidents.last.and_then(|incident| incident.visible_code(&self.caller(i))) {
             s.push_str(" incident=");
             s.push_str(code);
+            push_kv_u(&mut s, " repeats=", u64::from(self.incidents.count));
         }
         // Only the authenticated Settings image while visible may see the
         // detailed readings. No synthetic values when the board lacks a gauge.

@@ -239,6 +239,57 @@ pub fn parse_shield_mode(text: &str) -> Option<usize> {
     SHIELD_MODES.iter().position(|(_, word, _)| word == mode)
 }
 
+/// No free text from an app, log, or system status goes into this page.
+pub fn problem(kind: Option<&str>) -> (&str, &'static str) {
+    match kind {
+        Some("V1-M01") => ("V1-M01", "An app ran out of memory. Close unused apps, then reopen it."),
+        Some("V1-R01") => ("V1-R01", "The app runtime recovered. Reopen the interrupted app from Home."),
+        Some("V1-P01") => ("V1-P01", "A Python app stopped. Try again once. Its author can use the line number in Technical details."),
+        Some("V1-S01") => ("V1-S01", "A system service stopped. Retry the action once. If it still fails, save your work before restarting."),
+        Some("V1-S02") => ("V1-S02", "A system service stopped responding. Note what was on screen. Save your work before restarting."),
+        Some("V1-S03") => ("V1-S03", "A system service reported a panic. Check for a software update and note the last action."),
+        Some(code @ ("V1-A04" | "V1-A06" | "V1-A11" | "V1-A00")) =>
+            (code, "An app stopped unexpectedly. Try reopening it once. If it stops again, note the last step."),
+        _ => ("None recorded", "You can still report a problem. Describe what happened and what you expected."),
+    }
+}
+
+/// Rows short enough to copy from the phone. No arbitrary values or log lines.
+pub fn problem_details(answer: &str) -> Vec<(&'static str, String)> {
+    let f = violet::fields(answer);
+    let field = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
+    if field("previous") == "1" {
+        return vec![("Earlier session", "Code only".into())];
+    }
+    let mut rows = Vec::new();
+    if let arch @ ("aarch32" | "aarch64") = field("arch") {
+        rows.push(("Architecture", arch.to_owned()));
+    }
+    let hex = |value: &str, size: usize| value.len() == size && value.bytes().all(|b| b.is_ascii_hexdigit());
+    let sha = field("sha");
+    if let Ok(value) = field("value").parse::<u64>() {
+        let location = match field("kind") {
+            "app" => Some(("Linked PC", format!("{value:#x}"))),
+            "python" if (1..=1_000_000).contains(&value) => Some(("Script line", value.to_string())),
+            "vpk" => Some(("Service PC", format!("{value:#x}"))),
+            _ => None,
+        };
+        if let Some(pair) = location.filter(|_| hex(sha, 64)) {
+            rows.push(pair);
+            for (i, label) in ["SHA 1", "SHA 2", "SHA 3", "SHA 4"].into_iter().enumerate() {
+                rows.push((label, sha[16*i..16*i+16].to_owned()));
+            }
+        }
+    }
+    let commit = field("commit");
+    if hex(commit, 40) {
+        for (i, label) in ["OS 1", "OS 2", "OS 3", "OS 4"].into_iter().enumerate() {
+            rows.push((label, commit[10*i..10*i+10].to_owned()));
+        }
+    }
+    rows
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Status {
     /// What the shield does, a place in `SHIELD_MODES`; None while the runtime has not said.
@@ -249,6 +300,8 @@ pub struct Status {
     pub vpn: String,
     pub usb_phase: Option<u32>,
     pub incident: Option<String>,
+    pub repeats: u16,
+    pub details: Vec<(&'static str, String)>,
     pub bt_on: bool,
     /// This phone's system has no driver for its Bluetooth yet ("here=0").
     pub bt_missing: bool,
