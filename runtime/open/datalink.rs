@@ -421,9 +421,10 @@ pub fn files_tick(alive: impl Fn(u32) -> bool) {
                 }
             }
         }
-        // The one served goes to the back: each waiting job gets its turn.
-        let e = state().jobs.remove(k);
-        if e.result.is_none() || alive(e.pid) {
+        if !alive(e.pid) {
+            state().jobs.remove(k);
+        } else if !(e.result.is_none() && matches!(e.job, Job::Write { append: true, .. })) {
+            let e = state().jobs.remove(k);
             state().jobs.push(e);
         }
     }

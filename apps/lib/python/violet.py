@@ -207,6 +207,7 @@ class Screen:
         self.w, self.h = W, H
         self.bg = BACKGROUND
         self._header = False
+        self._rows = 0, H  # what shapes and text may draw on (List.draw)
         if FAKE:
             self._fd = None
             self.fb = bytearray(W * H * 4)
@@ -235,7 +236,8 @@ class Screen:
         px = _px(color)
         radius = max(0, min(int(radius), w // 2, h // 2))
         fb = self.fb
-        for yy in range(max(0, y), min(H, y + h)):
+        top, foot = self._rows
+        for yy in range(max(top, y), min(foot, y + h)):
             inset = 0
             if radius:
                 dy = min(yy - y, y + h - 1 - yy)
@@ -252,7 +254,8 @@ class Screen:
         px = _px(color)
         fb = self.fb
         cx, cy, r = float(cx), float(cy), float(r)
-        for yy in range(max(0, int(cy - r)), min(H, int(cy + r) + 1)):
+        top, foot = self._rows
+        for yy in range(max(top, int(cy - r)), min(foot, int(cy + r) + 1)):
             dy = yy + 0.5 - cy
             if abs(dy) > r:
                 continue
@@ -275,7 +278,7 @@ class Screen:
         """Copy raw pixels (w*h*4 bytes, 0xAARRGGBB little-endian) to x, y."""
         x, y, w, h = int(x), int(y), int(w), int(h)
         c0, c1 = max(0, -x), min(w, W - x)
-        r0, r1 = max(0, -y), min(h, H - y)
+        r0, r1 = max(0, self._rows[0] - y), min(h, self._rows[1] - y)
         if c1 <= c0 or r1 <= r0:
             return
         fb = self.fb
@@ -301,6 +304,7 @@ class Screen:
         pen = float(x)
         base = int(y) + f.ascent
         fb = self.fb
+        top, foot = self._rows
         for ch in _emoji_units(str(s)):
             if isinstance(ch, int):
                 _, _, offsets, images = _load_emoji()
@@ -335,7 +339,7 @@ class Screen:
                 if c1 > c0:
                     for r in range(h):
                         yy = gy + r
-                        if 0 <= yy < H:
+                        if top <= yy < foot:
                             at = (yy * W + gx + c0) * 4
                             fb[at:at + (c1 - c0) * 4] = rows[r][c0 * 4:c1 * 4]
             pen += adv
@@ -393,10 +397,11 @@ _screen = None
 
 class Event:
     """A touch or lifecycle event. kind: "down", "move", "up", "key", "focus", "blur" or "quit"."""
-    __slots__ = ("kind", "x", "y", "code", "value")
+    __slots__ = ("kind", "x", "y", "code", "value", "t_us")
 
-    def __init__(self, kind, x=0, y=0, code=0, value=0):
+    def __init__(self, kind, x=0, y=0, code=0, value=0, t_us=0):
         self.kind, self.x, self.y, self.code, self.value = kind, x, y, code, value
+        self.t_us = t_us  # when the finger was there, in microseconds (0: not known)
 
     down = property(lambda self: self.kind == "down")
     up = property(lambda self: self.kind == "up")
@@ -414,12 +419,12 @@ _KINDS = {1: "down", 2: "move", 3: "up", 4: "key", 5: "key"}
 
 
 def _decode(raw):
-    _, kind, code, x, y, value = _EVENT.unpack(raw)
+    t_us, kind, code, x, y, value = _EVENT.unpack(raw)
     if kind == 7:
         # 4: memory is low, free caches (runtime/open/abi.rs LIFECYCLE_LOW_MEMORY).
         # An unknown value is "other", never "focus" (which means draw again).
         return Event({1: "focus", 2: "blur", 3: "quit", 4: "lowmemory", 5: "appschanged"}.get(value, "other"), value=value)
-    return Event(_KINDS.get(kind, "other"), x, y, code, value)
+    return Event(_KINDS.get(kind, "other"), x, y, code, value, t_us)
 
 
 _swallow = False
@@ -435,9 +440,17 @@ def _home_tap(e):
     return _swallow
 
 
+def _quiet(p, timeout):
+    """No event comes for the timeout."""
+    if callable(timeout):
+        timeout = timeout()
+    return timeout is not None and not p.poll(int(timeout * 1000))
+
+
 def events(timeout=None):
     """Touch and lifecycle events, forever. With a timeout (seconds), None is
     yielded whenever that long passes with no event, for clocks and animations.
+    A function (List.wait) is asked for the timeout each time.
     Taps on the header's Home button go home without being yielded."""
     if FAKE:
         yield from _fake_events(timeout)
@@ -449,7 +462,7 @@ def events(timeout=None):
         p = select.poll()
         p.register(sock.fileno(), select.POLLIN)
         while True:
-            if timeout is not None and not p.poll(int(timeout * 1000)):
+            if _quiet(p, timeout):
                 yield None
                 continue
             raw = b""
@@ -471,7 +484,7 @@ def events(timeout=None):
     p = select.poll()
     p.register(fd, select.POLLIN)
     while True:
-        if timeout is not None and not p.poll(int(timeout * 1000)):
+        if _quiet(p, timeout):
             yield None
             continue
         raw = os.read(fd, _EVENT.size)
@@ -488,6 +501,15 @@ def events(timeout=None):
 
 
 def _fake_events(timeout):
+    def later(n):
+        for _ in range(n if timeout is not None else 0):
+            if callable(timeout):  # a list: its own steps, till nothing moves
+                wait = timeout()
+                if wait is None:
+                    return
+                time.sleep(wait)
+            yield None
+
     yield Event("focus", value=1)
     spec = os.environ.get("VIOLET_FAKE_EVENTS", "")
     for pair in filter(None, spec.split(";")):
@@ -496,14 +518,20 @@ def _fake_events(timeout):
             e = Event(kind, x, y)
             if not _home_tap(e):
                 yield e
-        if timeout is not None:
-            yield None
-    if timeout is not None:
-        for _ in range(3):
-            yield None
+        yield from later(60 if callable(timeout) else 1)
+    yield from later(3)
     out = os.environ.get("VIOLET_FAKE_SCREEN")
     if out and _screen is not None:
         _screen.save_ppm(out)
+
+
+def __getattr__(name):
+    if name == "List":
+        # a module of its own: phones compile this one anew for each app that starts
+        global List
+        from violet_list import List
+        return List
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ---- The system ----
@@ -541,6 +569,16 @@ def sys_command(line):
     finally:
         os.close(fd)
 
+
+
+def api_level():
+    """The system's API level: one number for everything an app may count on
+    from it, which only goes up. 0 on a system from before API levels."""
+    for word in sys_command("api").split():
+        key, _, value = word.partition("=")
+        if key == "level" and value.isdigit():
+            return int(value)
+    return 0
 
 def _main_error_line(trace):
     """Only a line in the launched script. Never serialize frames, filenames, values, or messages."""

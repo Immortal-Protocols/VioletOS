@@ -15,6 +15,8 @@ The look is dark layered paper with cream icons pressed into it ([paper.rs](apps
 
 [Inspect or report a problem](docs/reporting.md) on a phone or Mac.
 
+**Store verification.** To earn Reviewed, build your release with the [Violet Docker builder](docs/store-releases.md#store-verification) and submit it for independent review. Preview and standard publishing work without Docker.
+
 ## SDK and runtime policies
 
 Outside developers write open apps. The contract they build against is the **device ABI**: the Linux system calls the [Open Runtime](runtime/open/README.md) answers plus the `/dev/violet` devices, on AArch64. The [`violet` crate](apps/lib/violet) and the Python module are bindings over it. Each surface has its own rule, set by where its code lives: code built into the app may break at a major version, code shipped with the system only grows.
@@ -36,7 +38,7 @@ Outside developers write open apps. The contract they build against is the **dev
 
 **Architecture.** The public SDK is AArch64 only. The 32-bit system stays in the tree for the test suites that only it carries, and is not a target for outside apps.
 
-**Not built yet.** The API level, the app manifest's lowest API level, the crate's statement of the lowest API level it needs, the Store's filter by API level and a host test that fails when the device ABI changes without a new API level. Until they land, these are the rules new work follows.
+**How the API level works.** It is `API_LEVEL` in [runtime/open/abi.rs](runtime/open/abi.rs), now 1. An app reads it with the line `api` to `/dev/violet/sys` (`violet::api_level()` in Rust, `violet.api_level()` in Python); a system from before API levels gives 0. An app states the lowest level it runs on with a `min-api: N` line in its manifest, and the Open Runtime does not start an app that asks for more than the system has. A Store release states it as `min_api` in its [install descriptor](docs/store-releases.md#apps-that-need-a-newer-system), and the Store does not give a phone a release above its level. The crate names the lowest level it needs as `violet::MIN_API_LEVEL`. [runtime/open/abi.levels](runtime/open/abi.levels) records what each level added, and `make test-unit` fails when the device ABI and that record disagree ([tools/abi_snapshot.py](tools/abi_snapshot.py)): an addition needs a new level, and a change or a removal is refused outside a breaking release. The record covers the constants and layouts of `abi.rs`, the device names, every Linux system call an AArch64 app can make ([runtime/arch/linux.rs](runtime/arch/linux.rs)) and the public commands of `/dev/violet/sys`. Those are the ones `SYS_COMMANDS` in `abi.rs` lists; every other command there is the system's own, for its built-in apps, and may change with the system. The record does not cover what a call or a command does with its arguments.
 
 ## Run it on the Mac
 
@@ -169,7 +171,7 @@ apps/                 Built-in apps (no_std Rust) and open apps
   open/               the phone's apps for /apps: home, settings, ladybird, bitchat, agent, music
   lib/violet/         the open apps' shared Rust crate: devices, drawing, the paper look and icons, text, HTTPS
   examples/           Sketches from the open app model RFC
-runtime/              Runtime: protocol.rs (wire format and keys), process.rs, lanes.rs (workers), sdk.rs (app side)
+runtime/              Runtime: protocol.rs (wire format and keys), process.rs, lanes.rs (workers), sdk.rs (the launcher's side; private)
   open/               Open Runtime: syscalls, devices, sockets, file system, memory pool
   arch/               What differs between AArch32 and AArch64 (the qemu64 bootstrap task and the Open Runtime's AArch64 calls)
 services/             One folder per service: touch, display, storage, radio, power, audio, camera, usb-diagnostics, net (the network bridge), files (the file bridge)

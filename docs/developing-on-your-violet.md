@@ -2,6 +2,8 @@
 
 Violet is built for people who both **use** their phone every day and **modify** it. Because every Violet owner can hack on the OS and submit pull requests, VioletOS uses a clean two-track signing and update model so you can develop freely without breaking production security or losing your data.
 
+**Store verification.** To earn Reviewed, build your release with the [Violet Docker builder](../docs/store-releases.md#store-verification) and submit it for independent review. Preview and standard publishing work without Docker.
+
 ## Quick Summary: Which Track Do You Need?
 
 | What you want to change | Track | USB flash needed? | Stays on official OTAs? |

@@ -735,8 +735,16 @@ def read_manifest(text, where, others=()):
             continue
         key, sep, rest = line.partition(":")
         words = rest.replace(",", " ").split()
+        if sep and key.strip() == "min-api":
+            level = rest.strip()
+            if not re.fullmatch(r"[0-9]{1,10}", level) or int(level) > 0xffffffff:
+                raise SystemExit(f"{where}:{n}: min-api must be an unsigned 32-bit API level")
+            if any(item.startswith("min-api:") for item in out):
+                raise SystemExit(f"{where}:{n}: duplicate min-api")
+            out.append(f"min-api: {int(level)}")
+            continue
         if not sep or key.strip() not in ("caps", "data", "tmp", "serve", "why"):
-            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...', 'serve: ...' or 'why: ...'")
+            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...', 'serve: ...', 'min-api: N' or 'why: ...'")
         if key.strip() == "why":
             # as written (its commas too): what Display's prompt type has, ASCII, ’ and ·
             why = " ".join(rest.split())
@@ -846,7 +854,7 @@ def refresh_python_api(files):
     """The cached interpreter can predate the SDK used by the Mac app builder."""
     if "bin/python3" not in files:
         return
-    for module in ("violet", "violet_gpu"):
+    for module in ("violet", "violet_gpu", "violet_list"):
         files[f"lib/python3.12/{module}.py"] = ((ROOT / f"apps/lib/python/{module}.py").read_bytes(), 0o100644)
         for name in list(files):
             if name.startswith(f"lib/python3.12/__pycache__/{module}.") and name.endswith(".pyc"):

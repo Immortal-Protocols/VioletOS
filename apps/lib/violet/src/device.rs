@@ -462,6 +462,20 @@ pub fn fields(answer: &str) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+/// The lowest API level this version of the crate needs from the system
+/// (runtime/open/abi.rs `API_LEVEL`). An app built with it says so in its
+/// manifest (`min-api: 1`), and a system below that level does not start it.
+pub const MIN_API_LEVEL: u32 = 1;
+
+/// The system's API level: one number for everything an app may count on
+/// from it, which only goes up. 0 on a system from before API levels.
+pub fn api_level() -> u32 {
+    api_level_in(&sys("api"))
+}
+fn api_level_in(answer: &str) -> u32 {
+    fields(answer).get("level").and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
 /// Back to the Home screen.
 pub fn home() {
     sys("home");
@@ -742,5 +756,23 @@ mod pinch_tests {
             p.touch(MT_MOVE, 1, 145.0, 100.0),
             Some(PinchEvent::Move { cx: 122.5, cy: 100.0, dx: 7.5, dy: 0.0, scale: 1.5, span: 45.0 })
         );
+    }
+}
+
+#[cfg(test)]
+mod api_level_tests {
+    use super::api_level_in;
+
+    #[test]
+    fn the_level_the_system_says() {
+        assert_eq!(api_level_in("level=3"), 3);
+    }
+
+    /// A system from before API levels does not know the line.
+    #[test]
+    fn an_older_system_is_level_zero() {
+        for said in ["", "error unknown command", "level=", "level=x"] {
+            assert_eq!(api_level_in(said), 0, "{said}");
+        }
     }
 }

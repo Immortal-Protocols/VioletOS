@@ -388,6 +388,7 @@ class AgentBuildAndEmuTests(unittest.TestCase):
             (repo / "apps/lib/python").mkdir(parents=True)
             (repo / "apps/lib/python/violet.py").write_text("# stub\n")
             (repo / "apps/lib/python/violet_gpu.py").write_text("# GPU stub\n")
+            (repo / "apps/lib/python/violet_list.py").write_text("# list stub\n")
             (repo / "apps/lib/violet").mkdir(parents=True)
             (repo / "apps/Cargo.lock").write_text("# lock\n")
             (repo / "tools/agent-example/stopwatch/src").mkdir(parents=True)
@@ -407,12 +408,14 @@ class AgentBuildAndEmuTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 for dest in (work, work / "pylib"):
                     self.assertEqual((dest / "violet_gpu.py").read_text(), "# GPU stub\n")
+                    self.assertEqual((dest / "violet_list.py").read_text(), "# list stub\n")
                 existing = base / "existing"
                 existing.mkdir()
                 (existing / "violet_gpu.py").write_text("# stale")
                 agent_build.refresh_sdk(work, existing)
                 for dest in (existing, existing / "pylib"):
                     self.assertEqual((dest / "violet_gpu.py").read_text(), "# GPU stub\n")
+                    self.assertEqual((dest / "violet_list.py").read_text(), "# list stub\n")
                 cargo, env, arch = agent_build.environment(work, target_flags=False)
 
             self.assertEqual(arch, "aarch64")

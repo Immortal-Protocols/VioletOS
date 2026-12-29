@@ -453,23 +453,6 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     left_out = {n for n in os.environ.get("VIOLET_CATALOG_SKIP", "").split(",") if n}
     manifest = [item for item in manifest if item["name"] not in left_out]
     names = [item["name"] for item in manifest]
-    external = os.environ.get("VIOLET_APP_DIR") if selected is None else None
-    if external:
-        folder = Path(external).resolve()
-        entry = json.loads((folder / "app.json").read_text())
-        if not 11 <= entry["id"] <= 14 or not re.fullmatch(
-            r"[A-Z0-9 -]{1,16}", entry["title"]
-        ):
-            raise ValueError(
-                "app ID must be 11–14 and title must fit 16 display characters"
-            )
-        name = f"app-{entry['id']}"
-        entry["name"] = name
-        entry["entry"] = folder / "process.rs"
-        scripts[name] = entry["entry"]
-        manifest.append(entry)
-        names.append(name)
-        only = name
     if only is not None and only not in [*names, "package_manager"]:
         raise ValueError(f"Unknown component: {only}")
     # Open apps' wall clock starts at the source's commit time (no RTC driver yet).

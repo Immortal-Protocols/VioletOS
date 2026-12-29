@@ -1143,6 +1143,7 @@ impl Runtime {
                 out.push('\n');
                 out
             }
+            "api" => alloc::format!("level={}\n", super::abi::API_LEVEL),
             // A command the policy and the trusted UI let through and that
             // this stand-in does not carry out.
             _ => String::from("ok\n"),

@@ -967,6 +967,10 @@ fn select_release_asset<T>(
         if rel.get("draft") == Some(&json::Val::Bool(true)) { continue; }
         if installed.is_some_and(|at| index > at) { break; }
         let report = |error: String| {
+            // Nothing to retry: the phone's system is older than the release asks for.
+            if error.starts_with(versions::NEEDS_NEWER) {
+                return error;
+            }
             if updating {
                 format!("Could not verify release; installed version kept ({error}). Retry Update.")
             } else {

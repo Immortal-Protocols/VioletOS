@@ -502,3 +502,17 @@ fn built_in_manifests_grant_what_the_apps_use() {
     assert_eq!(path_rule("settings", &settings, "/data/networks", true), Ok(()));
     assert_eq!(path_rule("home", &home, "/data/networks", false), Err(ENOENT));
 }
+
+/// "min-api:" is read as the other manifest lines are; an app that names no
+/// level, or not a number, runs on any system (manifest.rs `fits_api_level`).
+#[test]
+fn a_manifest_names_the_lowest_api_level_it_needs() {
+    assert_eq!(sysui::manifest_min_api("caps: net\nmin-api: 2\n"), 2);
+    assert_eq!(sysui::manifest_min_api("min-api:7 # the camera call\ncaps: net\n"), 7);
+    assert_eq!(sysui::manifest_min_api("  min-api : 3\n"), 3);
+    for none in ["", "caps: net\n", "min-api:\n", "min-api: two\n", "# min-api: 9\n", "min-api 4\n", "min-api: -1\n"] {
+        assert_eq!(sysui::manifest_min_api(none), 0, "{none:?}");
+    }
+    // The Sentinel ignores the line: it adds no power.
+    assert_eq!(installed("caps: net\nmin-api: 2\n").caps, installed("caps: net\n").caps);
+}

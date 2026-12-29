@@ -65,7 +65,7 @@ only=os.environ.get("VIOLET_COMPONENT_ONLY")
 selected=None if variant=="qemu" else {"launcher","runtime","touch","display","storage","power","radio","usb-diagnostics","audio","open","camera","sentinel","procmgr"}
 storage_backend=repo/"targets/moto-g-pure/emmc.rs" if variant=="moto" else None
 components(repo,out,cc,common,incs,rustc,shims,only,selected,storage_backend,variant)
-if only or (variant=="qemu" and os.environ.get("VIOLET_APP_DIR")): sys.exit(0)
+if only: sys.exit(0)
 (out/"catalog.S").write_text('.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\nbuiltin_catalog: .incbin "catalog.bin"\nbuiltin_catalog_end:\n.balign 4\n.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n' + (asset_assembly() if variant=="moto" else ""))
 run(common+["-c",out/"catalog.S","-o","catalog.o"])
 # Package signatures. The supervisor verifies every VPK2 (system/package-manager/

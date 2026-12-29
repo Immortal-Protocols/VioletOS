@@ -240,6 +240,46 @@ impl Scroller {
         }
     }
 
+    /// `resize` for a list whose length is only known as it is seen, or whose rows change (`list::List`): one that runs on by itself runs to the end there
+    /// is now, not to the one there was as it was thrown. `shifted`: it was carried elsewhere (`shifts`). `at`: its last picture.
+    // (inline: only programs with a List compile it; else it changes what is inlined, and adds 2 KB, in the others)
+    #[inline]
+    pub(super) fn goes_to(&mut self, view: f32, max: f32, shifted: bool, at: Option<Instant>) {
+        let other = shifted || max.max(0.0) != self.max;
+        self.resize(view, max);
+        if !other {
+            return;
+        }
+        if let Some((x0, v, from)) = self.coast_until.take() {
+            self.phase = Phase::Coast { x0, v, at: from };
+        }
+        match self.phase {
+            // (the throw began past where the list ends now: there is nowhere left to go)
+            Phase::Coast { x0, v, .. } if (v > 0.0 && x0 > self.max) || (v < 0.0 && x0 < 0.0) => {
+                self.phase = Phase::Still;
+                self.offset = self.offset.clamp(0.0, self.max);
+            }
+            Phase::Coast { at, .. } => self.hand_over(at),
+            Phase::Edge { edge, side, s0, u0, at: since } if side > 0.0 && edge != self.max => {
+                // it is past an end that is elsewhere now
+                let at = at.map_or(since, |at| at.max(since));
+                let (s, speed) = bounce(s0, u0, at.duration_since(since).as_secs_f32());
+                let past = edge + s - self.max;
+                self.phase = if past > 0.0 {
+                    Phase::Edge { edge: self.max, side, s0: past, u0: speed + k1() * past, at }
+                } else if speed > 0.0 {
+                    Phase::Coast { x0: edge + s, v: speed, at }
+                } else {
+                    Phase::Still
+                };
+                if let Phase::Coast { at, .. } = self.phase {
+                    self.hand_over(at);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The next picture is another: it is thrown, or comes back from past an end, or it goes with a
     /// finger that has not come to rest in the last one (then `step` says where it is). Whoever does
     /// not step it while a finger leads has it where the last touch was, and may sleep as well once

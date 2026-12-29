@@ -43,8 +43,8 @@ pub trait Store {
     fn size(&mut self, handle: u64) -> u64;
     /// The bytes there (fewer at the file's end), None if it cannot be read.
     fn read(&mut self, handle: u64, at: u64, len: usize) -> Option<Vec<u8>>;
-    /// Whether all of it was written.
-    fn write(&mut self, handle: u64, at: u64, data: &[u8]) -> bool;
+    /// How many bytes were written (`< data.len()` on a short write or refusal).
+    fn write(&mut self, handle: u64, at: u64, data: &[u8]) -> usize;
 }
 
 /// `data` is now in file `ino` at `at`: every mapping of it has it too,
@@ -101,20 +101,23 @@ pub fn sync(maps: &[(usize, Map)], who: usize, from: Va, to: Va, piece: usize, m
             let differs = |k: usize| mine[k] != theirs[k];
             let Some(first) = (0..n).find(|&k| differs(k)) else { continue };
             let last = (0..n).rev().find(|&k| differs(k)).unwrap_or(first);
+            // (Between its first and last change the mapping has the file's own bytes.)
+            let slice = &mine[first..=last];
+            let accepted = store.write(m.handle, file_at + first as u64, slice).min(slice.len());
             // The other mappings get each changed run alone: what lies
             // between two runs may be their own unwritten bytes.
+            let limit = first + accepted;
             let mut k = first;
-            while k <= last {
+            while k < limit {
                 if !differs(k) {
                     k += 1;
                     continue;
                 }
-                let run = (k..=last).find(|&j| !differs(j)).unwrap_or(last + 1);
+                let run = (k..limit).find(|&j| !differs(j)).unwrap_or(limit);
                 written(maps, Some((who, m.start)), m.ino, file_at + k as u64, &mine[k..run], mem);
                 k = run;
             }
-            // (Between its first and last change the mapping has the file's own bytes.)
-            if !store.write(m.handle, file_at + first as u64, &mine[first..=last]) {
+            if accepted < slice.len() {
                 ok = false;
                 break;
             }

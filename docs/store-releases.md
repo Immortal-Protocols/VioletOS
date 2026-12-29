@@ -1,5 +1,109 @@
 # Store versions and provenance
 
+## Store verification
+
+**To earn the Store’s Reviewed badge, build the release with the Violet Docker
+builder.** A maintainer must independently reproduce the exact download and
+complete a documented review of source, permissions and behavior. Each new
+digest needs its own review. You can still develop, use Preview, share source
+and publish an unreviewed release without Docker. Violet Agent’s **Build and
+publish** makes a standard release.
+
+### Publish a review candidate
+
+Version 1 supports standalone Rust 2021 app repositories with a root
+`Cargo.toml` and a single `src/main.rs` binary. Use a lowercase package name
+and a numeric x.y.z version. Keep `violet.workspace = true` under dependencies.
+You may enable Violet features and use versioned crates.io dependencies,
+including `features`, `default-features` and `package` aliases. For example
+
+```toml
+[dependencies]
+violet = { workspace = true, features = ["net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+Put source and embedded assets under `src/`. Include `manifest.txt` at the root
+when requesting capabilities or setting the minimum API level. If you specify
+`min-api: N`, use the same number in the [release descriptor](#apps-that-need-a-newer-system).
+The builder rejects app build scripts, custom Cargo configuration, Git and
+path dependencies, private registries, patches and injected backend URLs.
+Python, VBDL and other project layouts remain eligible for ordinary publication.
+
+Use a trusted, clean VioletOS checkout, Git, Python 3.11+ and Docker with
+Linux ARM64 support (native or emulated). Allow at least three CPUs and 3 GiB
+for the build. Run these commands from VioletOS with the app in its own Git
+repository, here `../demo`.
+
+**Commit the app’s root Cargo.lock whenever you add crates or enable SDK
+features.** Apps depending only on `violet.workspace = true` may still use
+the built-in SDK lock by omitting Cargo.lock. Generate the app lock using
+the pinned Docker toolchain and the same workspace the reviewer will use
+
+```sh
+python3 tools/store_build.py lock ../demo
+git -C ../demo add Cargo.toml Cargo.lock
+git -C ../demo diff --cached
+git -C ../demo commit -m "Pin dependencies for the Store build"
+```
+
+The lock command resolves compatible versions from crates.io and refuses to
+overwrite an existing file. To regenerate, move the old file aside first and
+review the diff, including transitive dependencies. App dependencies require
+no VioletOS changes. The publisher and reviewer use the committed lockfile
+unchanged. If the manifest or SDK no longer matches it, the build fails.
+
+Commit all app changes, then build into an empty directory outside the app
+
+```sh
+git rev-parse HEAD  # record this VioletOS revision for reviewers
+python3 tools/store_build.py build ../demo --out ../demo-release
+```
+
+Test the resulting `demo-violet-aarch64.elf` in Preview, including its permission
+prompts. Push the app commit and tag the exact `source_commit` printed by the
+command. Publish a stable GitHub release for that tag with **both** the
+unchanged ELF and `violet-build.json`. Record the VioletOS revision in the
+release notes and use the `violetos` repository topic for discovery. For
+example, after pushing the tag and checking the release destination, run
+
+```sh
+gh release create v1.0.0 --verify-tag --repo OWNER/REPO \
+  ../demo-release/demo-violet-aarch64.elf ../demo-release/violet-build.json \
+  --notes "Built with VioletOS $(git rev-parse HEAD)"
+```
+
+### Independently reproduce a release
+
+From a trusted VioletOS revision matching the builder used by the publisher,
+run
+
+```sh
+python3 tools/store_build.py verify OWNER/REPO v1.0.0
+```
+
+The verifier resolves the Git tag, checks GitHub’s asset hashes, fetches the
+source by commit, rebuilds and compares every byte including the capability
+trailer. It checks the tag, release and numeric identities again before
+printing evidence for the [maintainer review](../store/README.md). A missing
+asset, different recipe, moved tag or byte mismatch stops verification. For
+an old standard release, publish a new Docker-built version under a new tag.
+
+The builder fingerprint covers the Dockerfile, pinned Rust base, SDK sources,
+SDK lockfile and build helpers. The app commit pins its own lockfile.
+For a locked app, a networked container receives only Cargo.toml and
+Cargo.lock and runs `cargo fetch --locked` against crates.io. It downloads
+checksummed packages into a fresh Docker volume. The unprivileged build
+container mounts that volume read-only and runs `cargo build --frozen` with
+no network or host mounts. The builder removes the volume after the build.
+Registry crates can run build scripts and procedural macros during offline
+compilation. Review those dependencies as part of the source review.
+Never run a publisher-supplied builder or give the build signing keys.
+A match demonstrates that the trusted Docker environment reproduces the
+release. A manifest alone cannot prove which machine the author used or
+whether the program is safe.
+
 ## Catalogue rollout
 
 A provisioned image uses the [signed Pages catalogue](../store/README.md)
@@ -101,6 +205,29 @@ consent, VBDL chunk transaction and installation service remain responsible for
 installation. Updates made by another installer require the same safeguards there;
 this descriptor does not implement executable-bound key migration. Removing an
 app through Store removes its app data.
+
+## Apps that need a newer system
+
+The same `violet-install.json` descriptor may name the lowest API level the
+release runs on ([SDK and runtime policies](../README.md#sdk-and-runtime-policies)):
+
+```json
+{
+  "schema": 1,
+  "package": "example",
+  "update_policy": "replace",
+  "min_api": 2,
+  "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+```
+
+Use the number of the app manifest's `min-api:` line. On a phone whose API
+level is lower, the Store refuses the release before downloading it and says
+that it needs a newer VioletOS. A descriptor without `min_api` is offered to
+every phone. The Store does not then look for an older release that would
+run: the owner picks one on the application page. The Open Runtime applies
+the manifest's line itself when the app is started, so a release that leaves
+`min_api` out of its descriptor is still not run on a system below it.
 
 ## Credential-bound updates
 

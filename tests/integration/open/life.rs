@@ -164,6 +164,7 @@ impl Runtime {
     /// (entropy.rs, vma.rs), and the shipped loader (procmgr.rs `load`). No
     /// app starts while the generator is unseeded.
     pub fn launch(&mut self, path: &str, caller: Option<usize>) -> Result<usize, String> {
+        self.fits_api_level(path)?;
         // An installed bundle's folder runs its entrypoint, and runs as it
         // (App::path: /proc/self/exe, musl's $ORIGIN); its files' bytes are
         // read from Storage (`Store::bundled` here).

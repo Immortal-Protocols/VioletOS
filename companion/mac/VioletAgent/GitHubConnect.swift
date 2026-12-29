@@ -53,6 +53,8 @@ enum GitHubWords {
     static let sharePublicly = "Share publicly"
     static let sharing = "Sharing…"
     static let shared = "Shared."
+    static let reviewPolicy = "For Store verification (Reviewed), build with Violet’s Docker environment and request independent review. “Build and publish” creates a standard release."
+    static let reviewGuide = "https://github.com/Immortal-Protocols/VioletOS/blob/main/docs/store-releases.md#store-verification"
     static let notListed = "A compatible downloadable release is needed before this app appears in the Store."
     static let needsDeveloperTools = "Sharing needs Apple’s developer tools. In Terminal, run xcode-select --install, then share again."
     static func shareFailed(_ reason: String) -> String { "Couldn’t share. \(reason)" }
@@ -521,6 +523,9 @@ final class GitHubShares: ObservableObject {
         Sources are in \(root), app directory apps/\(app) (Rust) or python/\(app) (Python).
         Public repository: \(repository.absoluteString).
         Inspect the project and Violet's bundled build instructions. Preserve the current app and unrelated files.
+        \(GitHubWords.reviewPolicy)
+        If the owner wants verification, follow \(GitHubWords.reviewGuide) instead of the standard build below. Build the tagged Rust source with tools/store_build.py, test that exact ELF and publish it with violet-build.json. Stop if unsupported. Never promise a badge.
+        For a standard release, follow these steps.
         Use Violet’s supported build command, which detects Rust or Python automatically. For Rust, build a native Linux AArch64 VioletOS program. For Python, build a phone-ready script using Violet’s built-in Python runtime.
         Keep Python apps in Python. Preserve the build output’s interpreter header and capability manifest. If a dependency cannot run on Violet, report the specific dependency and help resolve it.
         Test the exact artifact in Violet Agent Preview through install, launch and real interaction. For Rust, inspect its ELF format and AArch64 architecture. For Python, verify the interpreter header and successful execution on Violet.
