@@ -212,7 +212,9 @@ impl ModelPicker {
             (d.ink_1, d.ink_2, d.key_well)
         };
         let (x, width) = ModelPicker::button(studio);
-        fp::plate(cv, fp::bounds(x, tools_y + 3., width, 32.), key);
+        // Center the model control on the same axis as the round voice and send keys.
+        let (center, height) = if studio { (tools_y + 22., 36.) } else { (tools_y + 19., 32.) };
+        fp::plate(cv, fp::bounds(x, center - height / 2., width, height), key);
         let text = if self.pending() {
             "Changing"
         } else {
@@ -224,10 +226,10 @@ impl ModelPicker {
             text,
             x + 4.,
             x + width - 20.,
-            tools_y + 10.,
+            center - 9.,
             if self.ready { ink } else { dim },
         );
-        fp::icon(cv, "chevron-down", x + width - 18., tools_y + 14., 10., dim);
+        fp::icon(cv, "chevron-down", x + width - 18., center - 5., 10., dim);
         if !self.open {
             return;
         }
@@ -385,7 +387,7 @@ impl super::Agent {
             return true;
         }
         let (left, width) = ModelPicker::button(studio);
-        if (left..left + width).contains(&x) && (tools_y..tools_y + 38.).contains(&y) {
+        if (left..left + width).contains(&x) && (tools_y..tools_y + if studio { 44. } else { 38. }).contains(&y) {
             self.models.open = true;
             self.composer.attachment_menu = false;
             self.dirty = true;

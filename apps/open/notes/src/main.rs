@@ -1225,6 +1225,11 @@ impl Notes {
         self.pressed = None;
         self.text_scroll = 0.0;
         // (the note's keyboard goes with its picture: none goes down over the list when that is there)
+        // Save learned words before replacing the editor keyboard. The captured pane
+        // already owns the animation, so sync_keyboard won't hide this instance.
+        if self.kb_on {
+            self.keys.hide();
+        }
         (self.keys, self.kb_on) = (keyboard("search"), false);
         self.relay();
         self.scroll = self.scroll.min(self.most_scroll());
