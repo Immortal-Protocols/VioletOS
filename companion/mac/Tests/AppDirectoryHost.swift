@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 @main
 enum AppDirectoryHost {
@@ -222,7 +223,81 @@ enum AppDirectoryHost {
         print("Approved gallery: 22 future releases selected; absent/draft releases excluded; current catalog: \(currentlySelected.count) selected, \(currentlySelected.filter { app in approved.contains { $0.matches(app) } }.count) approved titles live")
     }
 
+    @MainActor static func reviewedFirst() async throws {
+        let index = Curve25519.Signing.PrivateKey(), offline = P256.Signing.PrivateKey()
+        let keys = DirectoryRank.Keys(index: index.publicKey, verdict: offline.publicKey)
+        let now = Date()
+        let name = "radio-violet-aarch64.elf"
+        let url = "https://github.com/maker/radio/releases/download/v1/" + name
+        let hash = Data(repeating: 7, count: 32)
+        let repoID = Data([11,0,0,0,0,0,0,0])
+        func hex(_ bytes: Data) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
+        func signed(_ seq: Int, _ version: UInt8, block: Data? = nil, asset: Int? = 42) throws -> DirectoryRank.Snapshot {
+            let header = Data("VVT1".utf8) + Data([version,0,0,0,0,0,0,0,1,0,block == nil ? 0 : 1,0])
+            let decisions = header + repoID + hash + (block ?? Data())
+            let sig = try offline.signature(for: decisions).derRepresentation
+            var release: [String: Any] = ["url": url, "size": 1000, "asset": name, "sha256": hex(hash)]
+            release["asset_id"] = asset
+            let time = Int(now.timeIntervalSince1970)
+            let body = try JSONSerialization.data(withJSONObject: [
+                "schema_version": 1, "sequence": seq, "generated_at": time, "expires": time + 3600,
+                "verdicts": ["body": hex(decisions), "signature": hex(sig)],
+                "apps": [["repo_id": 11, "releases": [release]]]])
+            return try DirectoryRank.Snapshot(body: body, signature: index.signature(for: body))
+        }
+        var item = repo("maker/radio")
+        item["private"] = false
+        item["id"] = 11
+        item["releases"] = [["draft": false, "prerelease": false, "published_at": "2026-12-19T00:00:00Z",
+                             "assets": [["id": 42, "name": name, "size": 1000, "browser_download_url": url]]]]
+        let feed = try JSONSerialization.data(withJSONObject: ["version": 1, "generatedAt": ISO8601DateFormatter().string(from: now), "items": [item]])
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let file = cache.appendingPathComponent("apps.json")
+        let snapshot = try signed(1, 1)
+        let store = AppDirectoryStore(cache: file, hosted: { feed }, fetchRank: { snapshot }, keys: keys, bundled: nil)
+        await store.refresh(now: now)
+        let rank = store.rank!
+        var app = store.apps.first!
+        precondition(rank.includes(app))
+        let restored = AppDirectoryStore(cache: file, keys: keys)
+        precondition(restored.rank?.includes(app) == true)
+        let later = now.addingTimeInterval(3601)
+        precondition(!rank.includes(app, now: later) && !rank.accepts(after: nil, now: later))
+        var other = app
+        other.repositoryID = 12
+        precondition(!rank.includes(other))
+        other = app
+        other.release?.assetID = 43
+        precondition(!rank.includes(other))
+        other.repo = "other/radio"
+        for game in [false, true] {
+            app.kind = game ? .games : .tools
+            other.kind = app.kind
+            let list = [other, app]
+            let picture: (DirectoryApp) -> Bool = { $0.id == other.id }
+            precondition(AppDirectory.featured(shared: list, builtIn: [], games: game, rank: rank, pictured: picture) == app)
+            let ranked = game ? AppDirectory.games(shared: list, builtIn: [], rank: rank, pictured: picture)
+                              : AppDirectory.listing(shared: list, builtIn: [], rank: rank)
+            precondition(ranked == [app, other])
+        }
+        let legacy = try DirectoryRank(signed(1, 1, asset: nil), keys: keys)
+        precondition(!legacy.includes(app))
+        let wrong = DirectoryRank.Keys(index: keys.index, verdict: P256.Signing.PrivateKey().publicKey)
+        precondition((try? DirectoryRank(snapshot, keys: wrong)) == nil)
+        precondition((try? DirectoryRank(.init(body: snapshot.body + Data([32]), signature: snapshot.signature), keys: keys)) == nil)
+        for block in [repoID + Data(count: 32), Data(count: 8) + hash] {
+            let revoked = try DirectoryRank(signed(2, 2, block: block), keys: keys)
+            precondition(revoked.accepts(after: rank, now: now) && !revoked.includes(app))
+            precondition(!rank.accepts(after: revoked, now: now))
+            let rollback = try DirectoryRank(signed(3, 3), keys: keys)
+            precondition(!rollback.accepts(after: revoked, now: now))
+        }
+        print("Signed Reviewed-first Apps and Games, cache, expiry, reuploads and revocations passed")
+    }
+
     @MainActor static func main() async throws {
+        try await reviewedFirst()
         try bundledMoonLander()
         try await approvedGallery()
         for package in ["synth", "scanner"] {
