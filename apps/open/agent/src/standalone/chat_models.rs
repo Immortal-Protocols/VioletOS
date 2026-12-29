@@ -45,7 +45,7 @@ impl ChatModels {
 
     pub fn check_account(&self) -> Result<()> {
         if auth::conversation_scope() != self.scope {
-            return Err("ChatGPT account changed; start a new chat.");
+            return Err("ChatGPT account changed. Reopen Agent.");
         }
         Ok(())
     }

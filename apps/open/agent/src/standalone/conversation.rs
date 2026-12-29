@@ -1,6 +1,6 @@
 //! Only completed ordinary text pairs, privately scoped to a verified account.
 //! Pending prompts, partial replies, tools, actions and project payloads have no
-//! disk representation. Sign-out drops RAM; New chat deletes this scope's file.
+//! disk representation. Sign-out drops only in-memory context.
 use super::Result;
 use crate::secure;
 use serde_json::{json, Value};
@@ -42,12 +42,12 @@ fn read(root: &Path, scope: &str) -> Result<Vec<(String, String)>> {
     let meta = match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() <= LOAD_LIMIT => m,
-        _ => return Err("Saved chat is unavailable; use New chat to clear it."),
+        _ => return Err("Saved chat is unavailable. New messages won’t be saved."),
     };
     let _ = meta;
     let bytes = fs::read(path).map_err(|_| "Couldn’t read saved chat.")?;
     let v: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "Saved chat is corrupt; use New chat to clear it.")?;
+        .map_err(|_| "Saved chat is corrupt. New messages won’t be saved.")?;
     if v.as_object().is_none_or(|o| o.len() != 2) || v["format"] != 1 {
         return Err("Unknown saved chat format; left intact.");
     }
@@ -95,7 +95,7 @@ impl Session {
     }
     pub fn notice(&self) -> &'static str {
         if self.blocked {
-            "Saved chat is unavailable; use New chat to clear it."
+            "Saved chat is unavailable. New messages won’t be saved."
         } else {
             ""
         }
@@ -131,7 +131,7 @@ impl Session {
         }
         let (_, question) = self.pending.take().unwrap();
         if self.scope.as_deref() != current_scope {
-            return Err("ChatGPT account changed; start a new chat.");
+            return Err("ChatGPT account changed. Reopen Agent.");
         }
         let Some(answer) = text else { return Ok(()) };
         let Some(scope) = self.scope.clone() else {
@@ -156,7 +156,7 @@ impl Session {
         fs::create_dir_all(&self.root).map_err(|_| "Couldn’t create private chat storage.")?;
         root_dir(&self.root)?;
         let path = self.root.join(format!("{scope}.json"));
-        // Leave corrupt/nonregular destinations intact until explicit New chat.
+        // Leave corrupt/nonregular destinations intact for recovery.
         if let Ok(m) = fs::symlink_metadata(&path) {
             if !m.is_file() || m.file_type().is_symlink() {
                 return Err("Saved chat path changed; left intact.");

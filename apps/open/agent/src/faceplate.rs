@@ -1743,7 +1743,7 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
     edit.first_drawn.set(None);
     let up = edit.keyboard_at(now);
     let rows = edit.field_rows(f);
-    let top = edit.plate_y(rows.len());
+    let top = if a.phone_overlay() { crate::standalone::TRAY_TOP as f32 / fp::SCALE } else { edit.plate_y(rows.len()) };
     let tools_y = edit.tool_y();
     let field_y = edit.field_y(rows.len());
     let dress = &fp::look().opposite;
@@ -1796,8 +1796,10 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
         cv.reset_clip();
     } else {
         edit.first_ring.borrow_mut().hide();
-        draw_log(a, cv, f, top, now);
+        draw_log(a, cv, f, if a.offline_switch() { top - 56. } else { top }, now);
     }
+    if a.phone_overlay() { return; }
+    a.draw_offline_switch(cv, f, top);
     fp::plate(cv, fp::bounds(12., top, 336., tools_y + 40. - top), fp::look().opposite.key);
     for (index, x, w) in edit.chips(f) {
         fp::plate(cv, fp::bounds(x, top + 8., w, 24.), fp::look().opposite.key_well);
@@ -1920,7 +1922,7 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
         fp::icon(cv, glyph, kx + (side - small) / 2., tools_y + (side - small) / 2., small, dress.on_accent);
     };
     popped(edit, cv, &[(key, fp::look().corner.key, fill)], (kx + side / 2., tools_y + side / 2.), pop, 1., orange);
-    if !edit.message.is_empty() {
+    if !edit.message.is_empty() && !a.offline_switch() {
         f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., fp::look().opposite.ink_2)
     }
     a.draw_installed_shortcut(cv, f, dress.ink_1, dress.key);
@@ -2787,6 +2789,24 @@ impl Agent {
         !was_active && self.home_session
     }
 
+    fn offline_switch(&self) -> bool {
+        self.phone.is_none() && self.paired() && self.models.models_include_phone()
+            && self.session.is_none() && !self.models.open && !self.composer.menu
+            && !self.composer.attachment_menu
+    }
+    fn offline_button(top: f32) -> violet::Rect {
+        fp::bounds(224., top - 53., 120., 44.)
+    }
+    fn draw_offline_switch(&self, cv: &mut Canvas, f: &Typography, top: f32) {
+        if !self.offline_switch() { return; }
+        let (plate, ink) = if studio::on() { (studio::TILE, studio::WHITE) }
+            else { (fp::look().opposite.key, fp::look().opposite.ink_1) };
+        fp::plate(cv, fp::bounds(10., top - 57., 340., 52.), plate);
+        let label = if self.chat.pending.is_empty() { "Mac offline" } else { "Queued for Mac" };
+        f.label(cv, fp::t().caption, label, 26., top - 40., ink);
+        fp::plate(cv, Self::offline_button(top), ink);
+        f.label_mid(cv, fp::t().caption, "Use Phone", 224., 344., top - 40., plate);
+    }
     // A successful local build gets an optional shortcut in the empty composer.
     // Keep it out of the transcript and share its bounds between both layouts and touch.
     pub(crate) fn installed_shortcut(&self) -> Option<violet::Rect> {
@@ -2809,6 +2829,13 @@ impl Agent {
     }
 
     pub fn compose_tap(&mut self, x: i32, y: i32, f: &Typography) {
+        if self.offline_switch() {
+            let top = self.composer.plate_y(self.composer.field_rows(f).len());
+            if Self::offline_button(top).contains(x, y) {
+                self.phone_menu("phone");
+                return;
+            }
+        }
         if self.installed_shortcut().is_some_and(|r| r.contains(x, y)) {
             let (name, title) = self.built.take().unwrap();
             if !(self.sys_hook)(&format!("open /apps/{name} explicit")).starts_with("ok") {
@@ -3963,6 +3990,26 @@ mod tests {
             let mut cv = screen();
             frame_at(&a, &mut cv, &Typography::load(), &Fonts::load(), Instant::now());
             picture(&cv, &format!("agent-send-local-echo-{form}"));
+        }
+    }
+
+    #[test]
+    fn offline_switch_preserves_mac_draft_and_does_not_submit_it() {
+        let _look = classic();
+        for form in ["faceplate", "studio"] {
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", form)]));
+            let mut a = crate::test_agent();
+            a.saved.peer = Some([9; 32]);
+            a.models.offer_phone();
+            a.composer.draft = "Unsent on Mac".into();
+            let f = Typography::load();
+            let top = a.composer.plate_y(a.composer.field_rows(&f).len());
+            let r = Agent::offline_button(top);
+            assert!(a.offline_switch());
+            a.compose_tap((r.x0+r.x1)/2, (r.y0+r.y1)/2, &f);
+            assert!(a.change_route);
+            assert_eq!(a.composer.draft, "Unsent on Mac");
+            assert!(a.chat.pending.is_empty());
         }
     }
 

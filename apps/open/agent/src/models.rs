@@ -10,7 +10,6 @@ pub fn label(id: &str) -> &'static str {
         "phone" => "ChatGPT · Phone",
         "mac" => "Use Mac",
         "account" => "ChatGPT account",
-        "new-phone" => "New chat",
         "local" => "Inkling",
         "bro" => "Unavailable",
         "codex" => "ChatGPT",
@@ -82,14 +81,14 @@ impl ModelPicker {
         ModelOption{id:id.into(),available:true,reason:String::new(),models:vec![],model:None,level:None}
     }
     pub fn phone_menu(&mut self) {
-        self.options=["phone","mac","account","new-phone"].map(Self::local_option).to_vec();
+        self.options=["phone","mac","account"].map(Self::local_option).to_vec();
         self.selected=Some("phone".into());
         self.ready=true;
     }
     fn show_list(&self, studio: bool) -> bool {
-        self.selected.as_deref() == Some("phone") || (studio && self.detailed())
+        self.models_include_phone() || (studio && self.detailed())
     }
-    fn models_include_phone(&self)->bool{self.options.iter().any(|o|o.id=="phone")}
+    pub(crate) fn models_include_phone(&self)->bool{self.options.iter().any(|o|o.id=="phone")}
     pub fn offer_phone(&mut self) {
         if !self.options.iter().any(|o|o.id=="phone") {self.options.insert(0,Self::local_option("phone"));}
     }
@@ -262,7 +261,7 @@ impl ModelPicker {
         if self.options.is_empty() {
             return IDS.to_vec();
         }
-        ["phone","mac","account","new-phone","local","codex","claude","antigravity"].into_iter()
+        ["phone","mac","account","local","codex","claude","antigravity"].into_iter()
             .filter(|id| self.options.iter().any(|o| o.id == *id))
             .collect()
     }
@@ -288,7 +287,11 @@ impl ModelPicker {
         // Center the model control on the same axis as the round voice and send keys.
         let (center, height) = if studio { (tools_y + 22., 36.) } else { (tools_y + 19., 32.) };
         fp::plate(cv, fp::bounds(x, center - height / 2., width, height), key);
-        let caption = self.caption();
+        let caption = if self.models_include_phone() {
+            let device = if self.selected.as_deref() == Some("phone") { "Phone" } else { "Mac" };
+            if self.ready { format!("{device} · {}", self.caption().trim_start_matches("GPT-")) }
+            else { "Mac offline".into() }
+        } else { self.caption() };
         let text = if self.pending() {
             "Changing"
         } else {
@@ -439,7 +442,7 @@ impl super::Agent {
             if let Some((id,model,level)) = choice {
                 if id == "phone" && self.phone.is_some() {
                     if let Some(model) = model { self.choose_phone_model(&model); }
-                } else if matches!(id.as_str(), "phone" | "mac" | "account" | "new-phone") {
+                } else if matches!(id.as_str(), "phone" | "mac" | "account") {
                     self.phone_menu(&id);
                 } else if !self.chat.pending.is_empty() { self.show_picker_error("Wait for your messages to send."); }
                 else if self.session.is_none() { self.show_picker_error("Connect your Mac to choose a model."); }
@@ -462,7 +465,7 @@ impl super::Agent {
             if (20. ..340.).contains(&x) && (top + 44. ..rows_end).contains(&y) {
                 let index = ((y - top - 44.) / row_h) as usize;
                 if let Some(id) = visible.get(index) {
-                    if matches!(*id,"phone"|"mac"|"account"|"new-phone") {
+                    if matches!(*id,"phone"|"mac"|"account") {
                         if self.models.selected.as_deref()!=Some(*id){self.phone_menu(id);}
                         self.dirty=true;return true;
                     }

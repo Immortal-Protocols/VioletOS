@@ -88,6 +88,7 @@ impl Agent {
         } else {
             Activity::Listening
         };
+        if page.action.is_some() || page.retry { self.composer.typing = false; }
         self.composer.message = page.notice.into();
         #[cfg(feature = "phone-voice")]
         if page.notice.is_empty() && phone.playback.active() {
@@ -296,7 +297,7 @@ impl Agent {
     }
     pub(crate) fn phone_menu(&mut self, id: &str) {
         self.dirty = true;
-        if !self.chat.pending.is_empty()
+        if (!self.chat.pending.is_empty() && self.session.is_some())
             || self.home_session
             || self.models.pending()
             || self.phone.as_ref().is_some_and(|p| !p.idle())
@@ -316,20 +317,11 @@ impl Agent {
                     phone.page.settings = true;
                 }
             }
-            "new-phone" => {
-                self.built = None;
-                if let Some(phone) = self.phone.as_mut() {
-                    let page = &mut phone.page;
-                    page.notice = page.conversation.clear().err().unwrap_or("");
-                    page.lines.clear();
-                    page.partial.clear();
-                    page.retry = false;
-                    self.composer.draft.clear();
-                    self.refresh_phone();
-                }
-            }
             _ => {}
         }
+    }
+    pub(crate) fn set_phone_paired(&mut self, paired: bool) {
+        if let Some(p) = &mut self.phone { p.page.paired = paired; }
     }
     pub(crate) fn phone_settings(&self) -> bool {
         self.phone.as_ref().is_some_and(|p| p.page.settings)
@@ -415,6 +407,9 @@ impl Agent {
                 page.partial.clear();
                 page.action = None;
                 page.models = ChatModels::default();
+                self.composer.draft.clear();
+                self.composer.attachments.clear();
+                self.composer.mod_package = None;
                 page.busy = Busy::Logout;
                 let tx = tx.clone();
                 std::thread::spawn(move || {
@@ -452,6 +447,9 @@ impl Agent {
             } else if hit(CANCEL) {
                 page.action = None;
             }
+        } else if page.retry && hit(CANCEL) {
+            page.retry = false;
+            page.notice = "";
         } else if page.retry && hit(RETRY) {
             page.send(tx.clone(), true);
         }
@@ -493,6 +491,36 @@ mod tests {
         }
     }
     #[test]
+    fn phone_approvals_stay_below_the_transcript_and_account_returns_to_chat() {
+        let mut a = crate::test_agent();
+        a.phone = Some(Box::new(Phone::new(false)));
+        a.models.phone_menu();
+        let mut canvas = Canvas::new(720, 1600);
+        let fonts = Fonts::load();
+        a.draw_phone_overlay(&mut canvas, &fonts);
+        assert_eq!(canvas.get(116, 959), WHITE);
+        let page = &mut a.phone.as_mut().unwrap().page;
+        page.account = Some("Test account".into());
+        page.lines.push((true, "Keep this".into()));
+        a.phone_action(360, 980);
+        assert!(!a.phone_settings());
+        a.composer.draft = "draft".into();
+        a.composer.typing = true;
+        a.phone.as_mut().unwrap().page.action = Some(Action::Open("counter".into(),"Counter".into()));
+        a.refresh_phone();
+        assert!(!a.composer.typing);
+        canvas.fill(canvas.bounds(), 0xffabcdef);
+        a.draw_phone_overlay(&mut canvas, &fonts);
+        assert_eq!(canvas.get(360, TRAY_TOP-1), 0xffabcdef);
+        assert!(ACTION.y0 > TRAY_TOP && CANCEL.y0 > TRAY_TOP);
+        a.phone_action(100, 1480);
+        assert!(!a.phone_overlay());
+        assert_eq!(a.composer.draft, "draft");
+        assert_eq!(a.lines[0].1, "Keep this");
+        assert!(!a.models.options.iter().any(|o| o.id == "new-phone"));
+    }
+
+    #[test]
     fn standalone_dropdown_selects_locally_in_both_layouts() {
         for studio in [false, true] {
             let mut a = crate::test_agent();
@@ -503,8 +531,8 @@ mod tests {
             a.refresh_phone();
             a.composer.draft = "keep me".into();
             assert!(a.model_tap(160., 610., 600., studio));
-            // Five rows ending at y=584, second row starts at 360.
-            assert!(a.model_tap(100., 380., 600., studio));
+            // Three rows ending at y=584, second row starts at 472.
+            assert!(a.model_tap(100., 480., 600., studio));
             assert_eq!(a.models.options[0].model.as_deref(), Some("second"));
             assert_eq!(
                 a.phone.as_ref().unwrap().page.models.selected(),
@@ -513,7 +541,7 @@ mod tests {
             assert_eq!(a.composer.draft, "keep me");
             assert!(!a.models.open && !a.models.pending() && !a.change_route);
             assert!(a.model_tap(160., 610., 600., studio));
-            assert!(a.model_tap(100., 440., 600., studio));
+            assert!(a.model_tap(220., 350., 600., studio));
             assert!(a.change_route);
         }
     }

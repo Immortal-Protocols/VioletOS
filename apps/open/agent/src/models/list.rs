@@ -26,6 +26,9 @@ impl ModelPicker {
     fn rows(&self) -> Vec<Entry<'_>> {
         let mut rows = vec![];
         for service in &self.options {
+            if service.id == "mac" || (service.id == "phone" && self.selected.as_deref() != Some("phone")) {
+                continue;
+            }
             let current = self.selected.as_ref() == Some(&service.id);
             if service.models.is_empty() || !service.available {
                 rows.push(Entry {
@@ -62,10 +65,13 @@ impl ModelPicker {
         if id == "phone" { return "Phone".into(); }
         label(id).into()
     }
+    fn device_header(&self) -> f32 {
+        if self.models_include_phone() { 84. } else { 0. }
+    }
     fn geometry(&self, y: f32) -> (f32, f32, f32) {
         let total: f32 = self.rows().iter().map(Entry::height).sum();
         let bottom = y - 8.;
-        let view = total.min((bottom - 68. - 2. * PAD).clamp(0., 640.));
+        let view = total.min((bottom - 68. - 2. * PAD - self.device_header()).clamp(0., 640.));
         (bottom - view - PAD, view, total - view)
     }
     pub(super) fn center_selection(&mut self, y: f32) {
@@ -97,6 +103,12 @@ impl ModelPicker {
     }
     pub(super) fn at(&self, x: f32, y: f32, tools: f32) -> Option<Selection> {
         let (top, h, max) = self.geometry(tools);
+        if self.models_include_phone() && (X+8. .. X+W-8.).contains(&x)
+            && (top-84. ..top-36.).contains(&y) {
+            let phone = x < X + W/2.;
+            if phone == (self.selected.as_deref() == Some("phone")) { return None; }
+            return Some((if phone { "phone" } else { "mac" }.into(), None, None));
+        }
         if !(X..X + W).contains(&x) || !(top..top + h).contains(&y) {
             return None;
         }
@@ -123,10 +135,24 @@ impl ModelPicker {
         let (top, h, max) = self.geometry(tools);
         let (ink, dim, plate) = (0xffececec, 0xff999999, 0xff1c1c1c);
         cv.round_rect(
-            fp::bounds(X, top - PAD, W, h + 2. * PAD),
+            fp::bounds(X, top - PAD - self.device_header(), W, h + 2. * PAD + self.device_header()),
             26. * fp::SCALE,
             plate,
         );
+        if self.models_include_phone() {
+            let phone = self.selected.as_deref() == Some("phone");
+            let y = top - 84.;
+            let w = (W-16.) / 2.;
+            fp::plate(cv, fp::bounds(X+8., y, W-16., 46.), 0xff101010);
+            for (i, label) in ["Phone", "Mac"].into_iter().enumerate() {
+                let x = X + 8. + i as f32 * w;
+                let selected = (i == 0) == phone;
+                if selected { fp::plate(cv, fp::bounds(x+3.,y+3.,w-6.,40.),0xff38383b); }
+                f.label_mid(cv,fp::t().label,label,x,x+w,y+12.,if selected { ink } else { dim });
+            }
+            let hint = if !self.ready { "Mac offline · Use Phone" } else { "Each has its own chat" };
+            f.label_mid(cv,fp::t().caption,hint,X,X+W,top-26.,dim);
+        }
         cv.set_clip(fp::bounds(X, top, W, h));
         let mut y = top - self.offset.min(max);
         for r in self.rows() {
@@ -148,12 +174,8 @@ impl ModelPicker {
                 }
             } else if r.service.id == "phone" && r.model.is_none() {
                 if r.selected { "Loading models…" } else { "Switch to phone" }
-            } else if r.model.is_none() && matches!(r.service.id.as_str(), "account" | "new-phone" | "mac") {
-                match r.service.id.as_str() {
-                    "account" => "Manage sign-in",
-                    "new-phone" => "Clear phone chat",
-                    _ => "Switch to Mac models",
-                }
+            } else if r.model.is_none() && r.service.id == "account" {
+                "Manage sign-in"
             } else if r.service.id == "local" {
                 "On your Mac"
             } else {
@@ -213,7 +235,7 @@ impl ModelPicker {
                 fp::t().caption,
                 &f.fit(fp::t().caption, &self.error, 320.),
                 20.,
-                top - 32.,
+                top - 32. - self.device_header(),
                 ink,
             );
         }

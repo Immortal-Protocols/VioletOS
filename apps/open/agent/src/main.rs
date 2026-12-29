@@ -3024,6 +3024,7 @@ fn main() {
             touch_start = None;
             drop(server.take());
             if let Some(view)=local.as_deref_mut(){view.phone.as_mut().unwrap().close();}
+            let paired = a.paired();
             let view = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
             view.change_route = false;
             view.dirty = true;
@@ -3033,7 +3034,7 @@ fn main() {
                 Ok(service) => server = Some(service),
                 Err(e) => { println!("agent: model service unavailable: {e}"); return; }
             }
-            if on_phone { view.phone_handoff(); }
+            if on_phone { view.set_phone_paired(paired); view.phone_handoff(); }
             else {
                 view.receive_handoff();
                 if view.link.is_none() && view.session.is_none() { view.connect(); }
@@ -3233,8 +3234,8 @@ fn main() {
                 from.let_go();
                 to.focused = from.focused;
                 from.focused = false;
-                to.composer.draft = std::mem::take(&mut from.composer.draft);
-                to.composer.typing = from.composer.typing;
+                // Each route already owns its composer, attachments and chat.
+                // Changing routes must not move or overwrite an unsent draft.
                 on_phone = !on_phone;
                 let _ = std::fs::write("/data/agent.route", if on_phone { "phone" } else { "mac" });
                 continue;

@@ -316,7 +316,7 @@ pub(super) fn conversation_scope() -> Option<String> { scope_of(&load().ok()?) }
 /// Serialize final transcript commit with sign-in, refresh and disconnect writes.
 pub(super) fn with_conversation_scope<T>(expected: &str, run: impl FnOnce() -> Result<T>) -> Result<T> {
     let _write = SESSION_WRITE.lock().map_err(|_| STORAGE)?;
-    if conversation_scope().as_deref() != Some(expected) { return Err("ChatGPT account changed; start a new chat."); }
+    if conversation_scope().as_deref() != Some(expected) { return Err("ChatGPT account changed. Reopen Agent."); }
     run()
 }
 pub fn access() -> Result<String> {

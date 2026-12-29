@@ -28,19 +28,22 @@ use std::{
     },
 };
 use violet::{
-    colors::*,
     device,
     keyboard,
     Canvas, Fonts, Rect,
 };
 type Result<T> = std::result::Result<T, &'static str>;
-const LOGIN: Rect = Rect::new(54, 1060, 666, 1162);
-const MAC: Rect = Rect::new(54, 1186, 666, 1288);
-const DISCONNECT: Rect = Rect::new(54, 1312, 666, 1408);
-const INPUT: Rect = Rect::new(36, keyboard::TOP - 114, 684, keyboard::TOP - 12);
-const ACTION: Rect = Rect::new(42, INPUT.y0 - 125, 512, INPUT.y0 - 34);
-const CANCEL: Rect = Rect::new(526, ACTION.y0, 678, ACTION.y1);
-const RETRY: Rect = Rect::new(510, ACTION.y0, 684, ACTION.y1);
+const LOGIN: Rect = Rect::new(48, 920, 672, 1020);
+const MAC: Rect = Rect::new(48, 1044, 672, 1144);
+const DISCONNECT: Rect = Rect::new(48, 1168, 672, 1268);
+pub(crate) const TRAY_TOP: i32 = 1296;
+const ACTION: Rect = Rect::new(244, 1440, 666, 1534);
+const CANCEL: Rect = Rect::new(54, 1440, 224, 1534);
+const RETRY: Rect = ACTION;
+const WHITE: u32 = 0xfffafafa;
+const SOFT: u32 = 0xffb0b0b4;
+const DARK: u32 = 0xff050505;
+const WELL: u32 = 0xff1c1c1e;
 enum Update {
     Login(Result<()>),
     Delta(conversation::Ticket, String),
@@ -122,7 +125,7 @@ fn button(c: &mut Canvas, f: &Fonts, r: Rect, label: &str, prominent: bool) {
     c.round_rect(
         r,
         r.height() as f32 / 2.,
-        if prominent { INK } else { PANEL },
+        if prominent { WHITE } else { 0xff303032 },
     );
     let face = f.medium(29.);
     face.centered(
@@ -131,7 +134,7 @@ fn button(c: &mut Canvas, f: &Fonts, r: Rect, label: &str, prominent: bool) {
         r.x0,
         r.x1,
         (r.y0 + r.y1) / 2 + 10,
-        if prominent { BACKGROUND } else { INK },
+        if prominent { DARK } else { WHITE },
     );
 }
 
@@ -159,120 +162,55 @@ impl Page {
         }
     }
     fn draw(&mut self, c: &mut Canvas, f: &Fonts) {
-        if self.settings { c.fill(c.bounds(), BACKGROUND); }
-        let small = f.regular(25.);
-        if self.settings { button(c, f, violet::HOME_BOX, "‹ Home", false); }
+        let small = f.regular(28.);
         if self.settings {
+            use violet::faceplate::ring;
+            c.fill(c.bounds(), DARK);
+            f.medium(28.).draw(c, "‹ Home", 48, 124, SOFT);
             let connected = self.account.is_some();
-            let mut center = |s: &str, y, size, color| {
-                let face = f.regular(size);
-                face.centered(c, &face.fit(s, 630), 20, 700, y, color);
+            let waiting = self.busy == Busy::Login;
+            ring::draw(c, 180., 194., 112., ring::Mode::Idle, ring::clock(), WHITE);
+            let (title, detail) = if waiting {
+                ("Finish signing in", "Continue in the browser. You’ll return to this chat automatically.")
+            } else if let Some(account) = &self.account {
+                ("ChatGPT on this phone", account.as_str())
+            } else {
+                ("Chat on this phone", "Sign in with ChatGPT in your browser. Messages go directly to OpenAI. Your chat stays on this phone.")
             };
-            center("VIOLET  /  AGENT", 312, 25., MUTED);
-            center(
-                if connected {
-                    "Your account"
-                } else {
-                    "How would you like to chat?"
-                },
-                438,
-                44.,
-                INK,
-            );
-            center(
-                self.account
-                    .as_deref()
-                    .unwrap_or("Use ChatGPT directly on this phone"),
-                530,
-                32.,
-                INK,
-            );
-            center(
-                if connected {
-                    "Usage limits and access are managed"
-                } else {
-                    "Sign in with OpenAI in the system browser."
-                },
-                630,
-                28.,
-                MUTED,
-            );
-            center(
-                if connected {
-                    "in ChatGPT settings."
-                } else {
-                    "Allow Violet Agent to use your ChatGPT plan."
-                },
-                675,
-                28.,
-                MUTED,
-            );
-            center("Messages go directly to OpenAI.", 770, 28., INK);
-            center("Login and saved chat stay on this phone.", 815, 28., MUTED);
-            center("New chat clears the conversation.", 858, 28., MUTED);
-            if self.busy == Busy::Login {
-                center("Waiting for the browser…", 988, 28., INK);
+            f.medium(51.).draw(c, title, 48, 624, WHITE);
+            for (i, line) in crate::wrap(&small, detail, 618).iter().take(4).enumerate() {
+                small.draw(c, line, 48, 694 + i as i32 * 40, SOFT);
+            }
+            if waiting {
                 button(c, f, LOGIN, "Cancel sign-in", false);
             } else if self.busy == Busy::Logout {
-                center("Signing out…", 988, 28., INK);
+                small.draw(c, "Signing out…", 48, 984, WHITE);
             } else {
-                button(
-                    c,
-                    f,
-                    LOGIN,
-                    if connected {
-                        "Continue chat"
-                    } else {
-                        "Continue with ChatGPT"
-                    },
-                    true,
-                );
-                button(
-                    c,
-                    f,
-                    MAC,
-                    if self.paired {
-                        "Use paired Mac"
-                    } else {
-                        "Pair with Mac"
-                    },
-                    false,
-                );
-                if connected {
-                    button(c, f, DISCONNECT, "Sign out of ChatGPT", false);
-                }
+                button(c, f, LOGIN, if connected { "Back to chat" } else { "Continue with ChatGPT" }, true);
+                button(c, f, MAC, if self.paired { "Use paired Mac" } else { "Pair a Mac" }, false);
+                if connected { button(c, f, DISCONNECT, "Sign out of ChatGPT", false); }
             }
-            for (i, line) in crate::wrap(&small, self.notice, 640).iter().enumerate() {
-                small.centered(c, line, 20, 700, 1460 + i as i32 * 34, INK);
+            for (i, line) in crate::wrap(&small, self.notice, 620).iter().take(5).enumerate() {
+                small.draw(c, line, 48, 1322 + i as i32 * 38, SOFT);
             }
             return;
         }
-        if let Some(action) = &self.action {
-            let label = match action {
-                Action::Open(_, title) => format!("Open {title}"),
-                Action::Os(_) => "Try OS change".into(),
-                Action::OsNotes => "Show OS note".into(),
-                Action::Install(p) => {
-                    let (title, restore) = p.details();
-                    format!("{} {title}", if restore { "Restore" } else { "Install" })
-                }
-            };
-            button(c, f, ACTION, &label, true);
-            button(c, f, CANCEL, "Cancel", false);
-        } else {
-            let msg = if self.busy == Busy::Reply {
-                "Thinking…"
-            } else {
-                self.notice
-            };
-            let width = if self.retry { 440 } else { 620 };
-            for (i, line) in crate::wrap(&small, msg, width).iter().take(3).enumerate() {
-                small.draw(c, line, 46, ACTION.y0 + 25 + i as i32 * 32, MUTED);
+        c.fill(Rect::new(0, TRAY_TOP, 720, 1600), DARK);
+        c.round_rect(Rect::new(16, TRAY_TOP+10, 704, 1576), 52., WELL);
+        let (title, label) = match &self.action {
+            Some(Action::Open(_, title)) => (title.as_str(), "Open"),
+            Some(Action::Os(_)) => ("System update", "Try OS change"),
+            Some(Action::OsNotes) => ("Release notes", "Show OS note"),
+            Some(Action::Install(p)) => {
+                let (title, restore) = p.details();
+                (title, if restore { "Restore" } else { "Install" })
             }
-            if self.retry {
-                button(c, f, RETRY, "Retry", false);
-            }
-        }
+            None => (if self.notice.is_empty() { "Request failed" } else { self.notice }, "Retry"),
+        };
+        let face = f.medium(32.);
+        face.draw(c, &face.fit(title, 608), 54, 1387, WHITE);
+        button(c, f, CANCEL, "Cancel", false);
+        button(c, f, ACTION, label, true);
     }
     /// Reuse the built-in draft/send contract without replacing an unfinished
     /// draft or an action awaiting approval. The files stay queued while busy.
@@ -393,7 +331,7 @@ impl Page {
                     self.lines.clear();
                     self.partial.clear();
                     self.busy = Busy::Idle;
-                    self.notice = "ChatGPT account changed; start a new chat.";
+                    self.notice = "ChatGPT account changed. Reopen Agent.";
                     return;
                 }
                 if invalidate { self.models.invalidate(); }
