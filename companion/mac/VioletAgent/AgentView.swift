@@ -1756,11 +1756,13 @@ private struct MissionBanner: View {
                 Text(mission.name).font(Violet.text(17)).foregroundStyle(Violet.ink).lineLimit(1)
             }
             Spacer(minLength: 8)
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(mission.points)").font(Violet.display(26)).monospacedDigit()
-                Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+            if mission.points > 0 {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text("\(mission.points)").font(Violet.display(26)).monospacedDigit()
+                    Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                }
+                .foregroundStyle(Violet.ink)
             }
-            .foregroundStyle(Violet.ink)
             HStack(spacing: 7) {
                 if stage == "Building" { LiveDot() }
                 Text(stage).contentTransition(.opacity)

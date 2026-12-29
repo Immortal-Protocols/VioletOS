@@ -229,9 +229,11 @@ struct MissionsPage: View {
                 filter(nil, "All")
                 ForEach(Mission.Kind.allCases, id: \.self) { k in filter(k, k.rawValue) }
                 Spacer()
-                Text("\(shown.reduce(0) { $0 + $1.points }.formatted()) pt to earn")
-                    .font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
-                    .contentTransition(.numericText())
+                if let points = MissionPage.pointsToEarn(shown.map(\.points)) {
+                    Text("\(points.formatted()) pt to earn")
+                        .font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+                        .contentTransition(.numericText())
+                }
             }
             .padding(.top, 30).padding(.bottom, 10)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 480), spacing: 20, alignment: .top)], alignment: .leading, spacing: 20) {
@@ -318,9 +320,11 @@ private struct MissionRow: View {
             .accessibilityLabel("Details for \(mission.name)")
             .accessibilityIdentifier("mission.details.\(mission.id)")
             HStack(alignment: .center, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("\(mission.points)").font(Violet.display(27)).monospacedDigit().foregroundStyle(Violet.ink)
-                    Text("points").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                if mission.points > 0 {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("\(mission.points)").font(Violet.display(27)).monospacedDigit().foregroundStyle(Violet.ink)
+                        Text("points").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                    }
                 }
                 Spacer(minLength: 4)
                 Button("Build", action: takeOn)
@@ -571,8 +575,10 @@ private struct MissionChoice: View {
                             Text(mission.name).font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
-                            Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit()).fixedSize()
-                                .foregroundStyle(Violet.inkSoft)
+                            if mission.points > 0 {
+                                Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit()).fixedSize()
+                                    .foregroundStyle(Violet.inkSoft)
+                            }
                         }
                         if !mission.text.isEmpty {
                             Text(mission.text).font(Violet.text(13)).lineSpacing(2).foregroundStyle(Violet.inkSoft)
