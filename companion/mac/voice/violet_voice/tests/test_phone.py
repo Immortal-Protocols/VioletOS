@@ -33,18 +33,14 @@ class FakeDevice:
             app = args["name"]
             self.calls.append(("open_app", {"name": app}))
             return {"ok": True, "opened": app}
+        if name == "list_apps":
+            self.calls.append((name, args))
+            return {"ok": True, "apps": [{"name": "coin-flip", "title": "Coin Flip"},
+                                         {"name": "kiwi-tap", "title": "Kiwi Tap"}]}
         if name != "phone":
             return {"status": "unsupported"}
         action, a = args["action"], args["args"]
         self.calls.append((action, a))
-        if action == "list_apps":
-            return {
-                "status": "ok",
-                "apps": [
-                    {"package": "coin-flip", "label": "Coin Flip"},
-                    {"package": "kiwi-tap", "label": "Kiwi Tap"},
-                ],
-            }
         if action == "screenshot_display":
             if not self.screen_access_on:
                 return {

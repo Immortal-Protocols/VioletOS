@@ -549,7 +549,9 @@ class VioletConductor(CodexConductor):
                                    namespace=permission.get("namespace", "")), None
         if name == "find_apps":
             return github_search(a.get("query", "")), None
-        if name in ("open_app", "list_apps", "remove_app"):
+        if name == "list_apps":
+            return self.phone.inventory(), None
+        if name in ("open_app", "remove_app"):
             return self.bridge.call(name, a, timeout=20), None
         if name == "update_task" and self._build(a.get("task_id")):
             return self.update_build(int(a["task_id"]), str(a.get("instruction", ""))), None

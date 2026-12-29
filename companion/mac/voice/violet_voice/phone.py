@@ -459,16 +459,19 @@ class VioletPhone:
             "reason": result.get("reason") or result.get("error") or f"Could not open {package}.",
         }
 
+    def inventory(self):
+        """Use the paired Mac's merged inventory for discovery and screen tasks alike."""
+        result = self._call("list_apps", {})
+        self._apps = [
+            {"packageName": a["name"], "label": a.get("title") or a["name"]}
+            for a in result.get("apps", []) if a.get("name")
+        ] if result.get("ok") else []
+        self._apps_at = time.monotonic()
+        return result
+
     def apps(self):
         if time.monotonic() - self._apps_at > APPS_TTL_S or not self._apps:
-            result = self.call("list_apps")
-            if result.get("status") == "ok":
-                self._apps = [
-                    {"packageName": a.get("package"), "label": a.get("label") or a.get("package")}
-                    for a in result.get("apps", [])
-                    if a.get("package")
-                ]
-                self._apps_at = time.monotonic()
+            self.inventory()
         return list(self._apps)
 
     def resolve_app(self, name):

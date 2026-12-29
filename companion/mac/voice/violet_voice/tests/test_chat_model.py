@@ -139,6 +139,7 @@ class ConductorCase(unittest.TestCase):
         self.c = c = VioletConductor(FakePhone(), bus, speaker, self.store, client_factory=FakeCodexClient,
                                      life=FakeLife())
         c.bridge, c.assistant, c.phone_control, c.local = _FakeBridge(), assistant, True, local
+        c.phone.inventory = lambda: c.bridge.call("list_apps", {})
         c.start()
         self.addCleanup(c.stop)
         self.codex = c.client
@@ -175,7 +176,7 @@ class TurnRouteTests(ConductorCase):
         c.bridge.call = Mock(return_value={"ok": True, "apps": apps})
         c.phone.apps = Mock(return_value=[{"packageName": a["name"]} for a in apps])
         self.assertEqual(c.handset_action("list_apps", {}, SOL)["apps"], apps)
-        c.bridge.call.assert_called_once_with("list_apps", {}, timeout=20)
+        c.bridge.call.assert_called_once_with("list_apps", {})
         c.bridge.call.reset_mock()
         for action, name in [("open_app", "App Store"), ("remove_app", "sam"),
                              ("build_app", "sample"), ("emulator_capability", "store")]:
