@@ -86,7 +86,41 @@ impl Drop for Playback {
         self.stop();
     }
 }
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn start_workers() {
+    fn pin(core: usize) {
+        let mask = 1u64 << core;
+        let rc =
+            unsafe { libc::syscall(libc::SYS_sched_setaffinity, 0u64, 8u64, &mask as *const u64) };
+        println!("agent: phonon bind core={core} rc={rc}");
+    }
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _ = ptts::synth::VOICE_WORKER.set(pin);
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        let size = xn::threadpool::start_pool_with(
+            xn::threadpool::PoolConfig {
+                workers: 4,
+                spin_budget: Some(5000),
+            },
+            |job| {
+                let core = 4 + counter.fetch_add(1, Ordering::Relaxed);
+                std::thread::spawn(move || {
+                    pin(core);
+                    job();
+                });
+            },
+        );
+        println!("agent: phonon pool participants {size}");
+    });
+}
+
 fn load(root: &Path) -> Result<Synth> {
+    load_with_decoder(root, false)
+}
+fn load_with_decoder(root: &Path, inline: bool) -> Result<Synth> {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    start_workers();
     let cfg = read_config(root.join("config.json")).map_err(|_| FAILED)?;
     Synth::builder(cfg, root.join("model.safetensors"), Lang::En)
         .tokenizer_file(root.join("tokenizer.json"))
@@ -94,6 +128,7 @@ fn load(root: &Path) -> Result<Synth> {
         .voice("zoey")
         .quant(ptts::synth::Quant::Q80)
         .quantize_mimi(true)
+        .inline_decode(inline)
         .build()
         .map_err(|_| FAILED)
 }
@@ -121,7 +156,7 @@ fn cached(cache: &OnceLock<Result<Synth>>) -> Result<&Synth> {
         .map_err(|e| *e)
 }
 
-// On Fogona, each 80 ms of audio takes over 160 ms to produce. Keep the
+// Decoder batches can arrive late even when faster than real time. Keep the
 // speaker closed until every sample is ready. Bound the extra PCM to 14 MiB.
 fn buffer(
     blocks: impl Iterator<Item = Result<Vec<f32>>>,
@@ -219,23 +254,41 @@ mod tests {
     #[ignore = "requires local Zoey voice pack"]
     fn zoey() {
         let dir = std::env::var("VIOLET_ZOEY").unwrap();
-        let synth = load(Path::new(&dir)).unwrap();
+        let root = Path::new(&dir);
         let line = "Hello from Violet.";
-        let expected = synth.say(line).unwrap();
-        drop(synth);
-        let synth = load(Path::new(&dir)).unwrap();
-        prime(&synth).unwrap();
-        let stream = synth.stream(line).unwrap();
-        assert_eq!(stream.sample_rate(), 24000);
-        let pcm = stream
-            .map(|part| part.unwrap())
-            .flatten()
-            .collect::<Vec<_>>();
-        assert_eq!(expected.len(), pcm.len());
-        assert!(pcm
+        // Hold batching fixed to isolate any change caused by priming.
+        let expected = load_with_decoder(root, true).unwrap().say(line).unwrap();
+        let render = |synth: Synth| {
+            prime(&synth).unwrap();
+            let stream = synth.stream(line).unwrap();
+            assert_eq!(stream.sample_rate(), 24000);
+            stream.flat_map(|part| part.unwrap()).collect::<Vec<_>>()
+        };
+        let fixed = render(load_with_decoder(root, true).unwrap());
+        assert_eq!(expected.len(), fixed.len());
+        assert!(fixed
             .iter()
-            .zip(expected)
+            .zip(&expected)
             .all(|(got, want)| (got - want).abs() < 0.0001));
+
+        // The real parallel decoder drains 1–4 frames according to arrival
+        // time. Compare the complete signal against the fixed reference.
+        let pcm = render(load(root).unwrap());
+        assert_eq!(expected.len(), pcm.len());
+        let peak = pcm
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        let signal = expected.iter().map(|a| a * a).sum::<f32>();
+        let noise = pcm
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>();
+        let snr = 10.0 * (signal / noise).log10();
+        eprintln!("peak {peak}, snr {snr}");
+        assert!(snr > 40.0 && peak < 0.01);
         assert!(
             pcm.len() > 12000
                 && pcm.iter().all(|v| v.is_finite())

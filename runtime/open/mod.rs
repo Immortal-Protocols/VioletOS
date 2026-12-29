@@ -339,6 +339,8 @@ pub struct TxStat {
 }
 
 pub struct Thread {
+    #[cfg(all(fogona_board, target_arch = "aarch64"))]
+    voice_core: Option<u32>,
     pub tid: u32,
     pub tcb: u32,
     pub reply: Option<u32>,
@@ -1401,6 +1403,8 @@ impl Runtime {
             let stub = app.space.stub(k, &mut self.pool, slot, target).and_then(|s| u32::try_from(s).ok()).ok_or(-12)?;
             (regs.pc, regs.cpsr) = (stub, 0x10);
             let t = &mut app.threads[s];
+            #[cfg(all(fogona_board, target_arch = "aarch64"))]
+            { t.voice_core = None; }
             (t.tid, t.wait, t.deadline, t.saved, t.clear_tid, t.alive) = (tid, None, None, [0; 9], 0, true);
             t.sig = signal::Thread::new(0);
             sys::tcb_write(tcb, true, &regs)?;
@@ -1427,6 +1431,8 @@ impl Runtime {
         regs.pc = stub;
         regs.cpsr = 0x10;
         app.threads.push(Thread {
+            #[cfg(all(fogona_board, target_arch = "aarch64"))]
+            voice_core: None,
             tid,
             tcb,
             reply: None,
@@ -1464,6 +1470,8 @@ impl Runtime {
                 sys::tcb_schedule(tcb, 0, 0, tier)?;
             }
             let t = &mut app.threads[s];
+            #[cfg(all(fogona_board, target_arch = "aarch64"))]
+            { t.voice_core = None; }
             (t.tid, t.wait, t.deadline, t.saved, t.clear_tid, t.alive) = (tid, None, None, [0; 9], 0, true);
             t.sig = signal::Thread::new(0);
             tcb
@@ -1474,6 +1482,8 @@ impl Runtime {
                 sys::tcb_schedule(tcb, 0, 0, tier)?;
             }
             app.threads.push(Thread {
+                #[cfg(all(fogona_board, target_arch = "aarch64"))]
+                voice_core: None,
                 tid,
                 tcb,
                 reply: None,
@@ -2886,7 +2896,12 @@ impl Runtime {
             let (old, new) = (self.tier_with(before, i), self.tier_with(front, i));
             let Some(app) = self.apps[i].as_ref().filter(|_| old != new) else { continue };
             for (k, t) in app.threads.iter().enumerate().filter(|(_, t)| t.alive && (t.sc != 0 || !sys::mcs())) {
-                let _ = sys::tcb_schedule(t.tcb, t.sc, 0, sys::tier_thread(new, k));
+                let tier = sys::tier_thread(new, k);
+                #[cfg(all(fogona_board, target_arch = "aarch64"))]
+                let tier = if front == Some(i) && app.path == "/apps/agent" {
+                    sys::Tier { core: t.voice_core.unwrap_or(tier.core), ..tier }
+                } else { tier };
+                let _ = sys::tcb_schedule(t.tcb, t.sc, 0, tier);
             }
         }
         self.tiered = front;

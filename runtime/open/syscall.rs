@@ -523,6 +523,25 @@ impl Runtime {
                 self.apps[i].as_mut().unwrap().threads[slot].clear_tid = v[0];
                 Done(tid as i32)
             }
+            // Private RAM-only scheduling trial. Agent can only move
+            // its own calling thread, while in front. No priority increase,
+            // affinity inheritance or changes to the normal foreground tier.
+            #[cfg(all(fogona_board, target_arch = "aarch64"))]
+            241 if self.apps[i].as_ref().is_some_and(|app| app.path == "/apps/agent") => {
+                if slot == 0 || a[0] != 0 || a[1] != 8 || sys::cores() != 8 || self.foreground != Some(i) || self.tiered != Some(i) {
+                    return Done(EPERM);
+                }
+                let Some(mask) = self.rd(i, v[2], 8) else { return Done(EFAULT) };
+                if !mask[0].is_power_of_two() || mask[1..].iter().any(|b| *b != 0) { return Done(EINVAL); }
+                let core = mask[0].trailing_zeros();
+                if core < 2 { return Done(EPERM); }
+                let t = &self.apps[i].as_ref().unwrap().threads[slot];
+                let tier = sys::Tier { core, ..sys::tier_foreground() };
+                if sys::tcb_schedule(t.tcb, t.sc, 0, tier).is_err() { return Done(EIO); }
+                self.apps[i].as_mut().unwrap().threads[slot].voice_core = Some(core);
+                crate::log!("ZOAffinity tid={} slot={} core={} priority={}", tid, slot, core, tier.priority);
+                Done(0)
+            }
             338 | 172 | 97 | 96 | 241 | 154 | 156 => Done(0),
             155 | 157 => Done(0),
             159 | 160 => Done(0),

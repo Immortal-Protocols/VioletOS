@@ -25,6 +25,7 @@ dependencies = [
  "violet",
  "violet-native-build",
  "webpki-roots 0.26.11",
+ "xn",
 ]
 
 [[package]]
@@ -995,8 +996,6 @@ dependencies = [
 [[package]]
 name = "ptts"
 version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5bde1b3a916ccd43a33483266bde3a1a117cbb55650529da9d6167b4a4f6301"
 dependencies = [
  "ebur128",
  "rand",

@@ -3,6 +3,8 @@
 mod speech;
 #[cfg(feature="phone-voice")]
 mod playback;
+#[cfg(all(feature="phone-voice",target_arch="aarch64",target_os="linux"))]
+mod pool_alloc;
 mod auth;
 mod conversation;
 mod app_model;
