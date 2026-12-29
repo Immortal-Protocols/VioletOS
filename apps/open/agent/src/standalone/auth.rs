@@ -305,6 +305,20 @@ pub fn account() -> Option<String> {
             .to_owned(),
     )
 }
+/// Hash only the verified issuer/subject identity; never use email, client ID,
+/// a bearer token or an unverified browser value to choose conversation state.
+fn scope_of(session: &Value) -> Option<String> {
+    field(session, "refresh").ok()?;
+    let sub = field(session, "sub").ok().filter(|s| s.len() <= 4096)?;
+    Some(hex(&sha256(&[ISSUER.as_bytes(), b"\0", sub.as_bytes()])))
+}
+pub(super) fn conversation_scope() -> Option<String> { scope_of(&load().ok()?) }
+/// Serialize final transcript commit with sign-in, refresh and disconnect writes.
+pub(super) fn with_conversation_scope<T>(expected: &str, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _write = SESSION_WRITE.lock().map_err(|_| STORAGE)?;
+    if conversation_scope().as_deref() != Some(expected) { return Err("ChatGPT account changed; start a new chat."); }
+    run()
+}
 pub fn access() -> Result<String> {
     access_with(|fields| get_token(fields).map(|(token, _)| token))
 }
@@ -521,6 +535,15 @@ pub fn login(cancel: &AtomicBool) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn conversation_scope_uses_verified_subject_and_not_email_client_or_tokens() {
+        let a = json!({"sub":"account-a","refresh":"fake-a","email":"one@example.invalid","client":"first"});
+        let b = json!({"sub":"account-a","refresh":"fake-b","email":"two@example.invalid","client":"second"});
+        assert_eq!(scope_of(&a), scope_of(&b));
+        assert_ne!(scope_of(&a), scope_of(&json!({"sub":"account-b","refresh":"fake"})));
+        assert!(scope_of(&json!({"sub":"account-a"})).is_none());
+        assert!(scope_of(&json!({"refresh":"fake","email":"same@example.invalid"})).is_none());
+    }
     #[test]
     fn late_refresh_cannot_restore_signed_out_or_replaced_session() {
         let old = json!({"client":"fake", "refresh":"old", "access":"fake"});

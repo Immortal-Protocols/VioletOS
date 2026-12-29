@@ -1,6 +1,7 @@
 //! Developer trial, entered before any Mac relay, microphone or speaker starts.
 //! Nothing here changes the phone's existing Mac pairing or forwards a queued request.
 mod auth;
+mod conversation;
 mod app_model;
 mod recovery;
 pub(crate) fn recover_startup(token: &crate::llm::StartupRecovery) {
@@ -36,8 +37,8 @@ const CANCEL: Rect = Rect::new(526, ACTION.y0, 678, ACTION.y1);
 const RETRY: Rect = Rect::new(510, ACTION.y0, 684, ACTION.y1);
 enum Update {
     Login(Result<()>),
-    Delta(String),
-    Reply(Result<responses::Reply>, Option<String>),
+    Delta(conversation::Ticket, String),
+    Reply(conversation::Ticket, Result<responses::Reply>, Option<String>),
     Logout(Result<()>),
     Installed(std::result::Result<(), String>, String, String),
 }
@@ -63,6 +64,7 @@ struct Page {
     notice: &'static str,
     draft: String,
     lines: Vec<(bool, String)>,
+    conversation: conversation::Session,
     partial: String,
     model: Option<String>,
     retry: bool,
@@ -109,14 +111,18 @@ impl Page {
     fn new(account: Option<String>, paired: bool) -> Self {
         let mut keyboard = Keyboard::with_action("Send");
         keyboard.stand();
+        let conversation = conversation::Session::open(std::path::PathBuf::from("/data/agent.conversations"), account.as_ref().and_then(|_| auth::conversation_scope()));
+        let lines = conversation.lines();
+        let notice = conversation.notice();
         Self {
             settings: account.is_none(),
             account,
             paired,
             busy: Busy::Idle,
-            notice: "",
+            notice,
             draft: String::new(),
-            lines: vec![],
+            lines,
+            conversation,
             partial: String::new(),
             model: None,
             retry: false,
@@ -177,7 +183,7 @@ impl Page {
                 MUTED,
             );
             center("Messages go directly to OpenAI.", 770, 28., INK);
-            center("Your login stays on this phone.", 815, 28., MUTED);
+            center("Login and saved chat stay on this phone.", 815, 28., MUTED);
             center("New chat clears the conversation.", 858, 28., MUTED);
             if self.busy == Busy::Login {
                 center("Waiting for the browser…", 988, 28., INK);
@@ -371,12 +377,13 @@ impl Page {
         self.offset = 0;
         self.partial.clear();
         let lines = self.lines.clone();
+        let ticket = self.conversation.begin(lines.last().map(|(_,s)|s.as_str()).unwrap_or(""));
         let mut model = self.model.clone();
         std::thread::spawn(move || {
             let r = responses::ask(&lines, &mut model, |s| {
-                let _ = tx.send(Update::Delta(s.into()));
+                let _ = tx.send(Update::Delta(ticket, s.into()));
             });
-            let _ = tx.send(Update::Reply(r, model));
+            let _ = tx.send(Update::Reply(ticket, r, model));
         });
     }
     fn offer(&mut self, plan: Result<projects::InstallPlan>) {
@@ -424,15 +431,33 @@ impl Page {
     }
     fn update(&mut self, event: Update) {
         match event {
-            Update::Delta(s) => {
+            Update::Delta(ticket, s) => {
+                if !self.conversation.accepts(ticket) { return; }
                 self.partial.push_str(&s);
                 return;
             }
-            Update::Reply(reply, model) => {
+            Update::Reply(ticket, reply, model) => {
+                if !self.conversation.accepts(ticket) { return; }
+                let current_scope = auth::conversation_scope();
+                if current_scope.as_deref() != self.conversation.scope() {
+                    self.conversation.discard_memory();
+                    self.lines.clear();
+                    self.partial.clear();
+                    self.busy = Busy::Idle;
+                    self.notice = "ChatGPT account changed; start a new chat.";
+                    return;
+                }
                 self.model = model;
                 self.partial.clear();
                 match reply {
-                    Ok(responses::Reply::Text(t)) => self.lines.push((false, t)),
+                    Ok(responses::Reply::Text(t)) => {
+                        let saved = match current_scope.as_deref() {
+                            Some(key) => auth::with_conversation_scope(key, || self.conversation.finish(ticket, Some(&t), Some(key))),
+                            None => self.conversation.finish(ticket, Some(&t), None),
+                        };
+                        if let Err(e) = saved { self.notice = e; }
+                        self.lines.push((false, t));
+                    },
                     Ok(responses::Reply::Open(wanted)) => {
                         self.action = app(
                             &std::fs::read_to_string("/apps/.home").unwrap_or_default(),
@@ -467,15 +492,24 @@ impl Page {
                         self.retry = true
                     }
                 }
+                if self.conversation.accepts(ticket) {
+                    let _ = self.conversation.finish(ticket, None, current_scope.as_deref());
+                }
             }
             Update::Login(r) => {
                 self.account = auth::account();
+                self.conversation = conversation::Session::open(std::path::PathBuf::from("/data/agent.conversations"), self.account.as_ref().and_then(|_| auth::conversation_scope()));
+                self.lines = self.conversation.lines();
+                self.partial.clear();
+                self.action = None;
+                self.model = None;
                 if r.is_ok() && self.account.is_some() {
                     self.settings = false;
                 }
-                self.notice = r
-                    .err()
-                    .unwrap_or("Connected. ChatGPT plan usage is enabled.");
+                self.notice = r.err().unwrap_or_else(|| {
+                    if self.conversation.notice().is_empty() { "Connected. ChatGPT plan usage is enabled." }
+                    else { self.conversation.notice() }
+                });
             }
             Update::Installed(r, name, title) => {
                 self.notice = "";
@@ -488,6 +522,8 @@ impl Page {
             }
             Update::Logout(r) => {
                 *self = Self::new(auth::account(), self.paired);
+                self.conversation.discard_memory();
+                self.lines.clear();
                 self.notice = r.err().unwrap_or("Signed out of Violet Agent.");
             }
         }
@@ -620,6 +656,11 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, ow
                 });
             } else if hit(DISCONNECT) && page.account.is_some() {
                 app_models.available(false);
+                page.conversation.discard_memory();
+                page.lines.clear();
+                page.partial.clear();
+                page.action = None;
+                page.model = None;
                 page.busy = Busy::Logout;
                 let tx = tx.clone();
                 std::thread::spawn(move || {
@@ -630,7 +671,13 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, ow
             page.keyboard.cancel();
             page.settings = true;
         } else if hit(NEW) {
-            page = Page::new(page.account.take(), page.paired);
+            page.notice = page.conversation.clear().err().unwrap_or("");
+            page.lines.clear();
+            page.partial.clear();
+            page.action = None;
+            page.model = None;
+            page.retry = false;
+            page.offset = 0;
         } else if hit(SEND) {
             page.send(tx.clone(), false);
         } else if page.action.is_some() {
