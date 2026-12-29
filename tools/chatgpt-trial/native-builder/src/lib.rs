@@ -1,4 +1,5 @@
 //! Single-source native build worker. Source is compiled, never run here.
+pub mod tree;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -49,6 +50,7 @@ pub struct Tools {
     pub rust_sysroot: PathBuf,
     pub lib: PathBuf,
     pub compatibility_header: PathBuf,
+    pub violet_sdk: Option<PathBuf>,
     pub work: PathBuf,
 }
 impl Tools {
@@ -67,6 +69,7 @@ impl Tools {
             rust_sysroot: root.to_owned(),
             lib: root.join("lib"),
             compatibility_header: root.join("include/violet-tcc-math.h"),
+            violet_sdk: Some(PathBuf::from("/apps/violet-sdk")),
             work: PathBuf::from("/data/native-tools/build"),
         }
     }
@@ -186,6 +189,40 @@ fn command(program: &Path, tools: &Tools, cwd: &Path) -> Command {
     c
 }
 
+fn sdk_library(root: &Path) -> Result<PathBuf, String> {
+    let raw = fs::read(root.join("pins.json")).map_err(|_| "Missing Violet SDK pins.")?;
+    let pins: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|_| "Invalid Violet SDK pins.")?;
+    if pins["schema"] != 1
+        || pins["rustc"] != "1.98.0"
+        || pins["target"] != "aarch64-unknown-linux-musl"
+    {
+        return Err("Violet SDK version differs.".into());
+    }
+    let mut found = None;
+    for (path, digest) in pins["files"].as_object().ok_or("Missing SDK files.")? {
+        if !tree::path_ok(path) || !path.starts_with("lib/") || !path.ends_with(".rlib") {
+            return Err("Invalid SDK library path.".into());
+        }
+        let bytes = fs::read(root.join(path)).map_err(|_| "Missing SDK library.")?;
+        let hash: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if digest.as_str() != Some(&hash) {
+            return Err("Violet SDK library changed.".into());
+        }
+        if path.starts_with("lib/libviolet-") {
+            if found.is_some() {
+                return Err("Ambiguous Violet SDK library.".into());
+            }
+            found = Some(root.join(path));
+        }
+    }
+    found.ok_or("Violet SDK library unavailable.".into())
+}
+
 pub fn compile(request: &Request, tools: &Tools) -> Result<(Receipt, Vec<u8>), String> {
     if request.source.trim().is_empty()
         || request.source.len() > MAX_ELF
@@ -195,11 +232,20 @@ pub fn compile(request: &Request, tools: &Tools) -> Result<(Receipt, Vec<u8>), S
     }
     let work = workspace(&tools.work)?;
     let output = work.0.join("program");
-    let input = work.0.join(match request.language {
-        Language::C => "main.c",
-        Language::Rust => "main.rs",
-    });
-    fs::write(&input, &request.source).map_err(|e| format!("write source: {e}"))?;
+    let tree = tree::Tree::parse(&request.source, request.language)?;
+    let source_root = work.0.join("source");
+    fs::create_dir(&source_root).map_err(|e| e.to_string())?;
+    let input = if let Some(tree) = &tree {
+        tree.write(&source_root)?;
+        source_root.join(&tree.entry)
+    } else {
+        let input = source_root.join(match request.language {
+            Language::C => "main.c",
+            Language::Rust => "main.rs",
+        });
+        fs::write(&input, &request.source).map_err(|e| format!("write source: {e}"))?;
+        input
+    };
     match request.language {
         Language::Rust => {
             let crt = tools
@@ -222,6 +268,12 @@ pub fn compile(request: &Request, tools: &Tools) -> Result<(Receipt, Vec<u8>), S
                     "-Clink-arg=--threads=1",
                 ])
                 .arg(format!("-Clinker={}", tools.rust_lld.display()));
+            if let Some(sdk) = tools.violet_sdk.as_ref().filter(|p| p.exists()) {
+                let library = sdk_library(sdk)?;
+                rust.arg("--extern")
+                    .arg(format!("violet={}", library.display()))
+                    .arg(format!("-Ldependency={}", sdk.join("lib").display()));
+            }
             // Match Violet's normal Rust static-PIE startup and RELRO sealing recipe.
             for flag in [
                 "-pie",
@@ -259,7 +311,13 @@ pub fn compile(request: &Request, tools: &Tools) -> Result<(Receipt, Vec<u8>), S
                 .arg(format!("-I{}", tools.c_include.display()))
                 .arg("-include")
                 .arg(&tools.compatibility_header)
+                .arg(format!("-I{}", source_root.display()))
                 .arg(&input);
+            if let Some(tree) = &tree {
+                for p in &tree.units {
+                    cc.arg(source_root.join(p));
+                }
+            }
             run(
                 cc.arg("-lc")
                     .arg(tools.lib.join("crtn.o"))
@@ -419,9 +477,39 @@ mod tests {
             lib: sysroot.join("lib"),
             compatibility_header: Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../compiler-probes/tcc-math.h"),
+            violet_sdk: std::env::var_os("VIOLET_HOST_VIOLET_SDK").map(PathBuf::from),
             work: work.clone(),
         };
-        let samples = [
+        let file = |path: &str, bytes: &[u8]| tree::File {
+            path: path.into(),
+            hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        };
+        let ctree = tree::Tree {
+            units: vec!["src/value.c".into()],
+            origin: None,
+            entry: "src/main.c".into(),
+            files: vec![
+                file(
+                    "src/main.c",
+                    b"#include \"value.h\"\nint main(void){return value()!=42;}",
+                ),
+                file("src/value.h", b"int value(void);"),
+                file("src/value.c", b"int value(void){return 42;}"),
+            ],
+        };
+        let rtree = tree::Tree {units:vec![],origin:None,entry:"src/main.rs".into(),files:vec![
+            file("src/main.rs", b"mod game; fn main(){assert_eq!(game::value(),42);assert_eq!(include_bytes!(\"../assets/pixel.bin\"), &[0,128,255]);}"),
+            file("src/game.rs", b"pub fn value()->u32{42}"),file("assets/pixel.bin", &[0,128,255])
+        ]};
+        let mut samples = vec![
+            Request {
+                language: Language::C,
+                source: ctree.encode(Language::C).unwrap(),
+            },
+            Request {
+                language: Language::Rust,
+                source: rtree.encode(Language::Rust).unwrap(),
+            },
             Request {
                 language: Language::C,
                 source: "int main(void){return __builtin_sqrtf(1369.0f);}".into(),
@@ -439,9 +527,33 @@ mod tests {
                 source: include_str!("../manual/std_io_thread.rs").into(),
             },
         ];
-        for request in samples {
+        if let Some(path) = std::env::var_os("VIOLET_GAME_FIXTURE") {
+            let source = fs::read_to_string(path).unwrap();
+            samples.push(Request {
+                language: Language::Rust,
+                source,
+            });
+        }
+        if let Some(path) = std::env::var_os("VIOLET_C_GAME_TREE") {
+            samples.push(Request {
+                language: Language::C,
+                source: fs::read_to_string(path).unwrap(),
+            });
+        }
+        for (index, request) in samples.into_iter().enumerate() {
             let (receipt, elf) = compile(&request, &tools).unwrap();
             assert_eq!(receipt.length, elf.len());
+            if let Some(root) = std::env::var_os("VIOLET_NATIVE_ARTIFACTS") {
+                let p = Path::new(&root);
+                fs::create_dir_all(p).unwrap();
+                fs::write(p.join(format!("sample-{index}.elf")), &elf).unwrap();
+                fs::write(
+                    p.join(format!("sample-{index}.json")),
+                    serde_json::to_vec(&request).unwrap(),
+                )
+                .unwrap();
+            }
+
             println!(
                 "{:?}: {} bytes {}",
                 request.language, receipt.length, receipt.sha256

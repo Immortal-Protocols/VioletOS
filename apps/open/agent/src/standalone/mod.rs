@@ -10,6 +10,7 @@ pub(crate) fn recover_startup(token: &crate::llm::StartupRecovery) {
 mod history;
 mod native;
 mod os;
+mod store_source;
 mod projects;
 mod responses;
 use std::{

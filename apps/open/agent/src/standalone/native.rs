@@ -43,6 +43,38 @@ impl Source {
         }
         Ok(s)
     }
+    pub fn from_store_args(v: &Value) -> super::Result<Self> {
+        let original = super::store_source::original(super::auth::field(v, "import_id")?)?;
+        super::store_source::check_original(&original)?;
+        let name = super::auth::field(v, "name")?;
+        if !super::projects::valid_name(name)
+            || has_project(name)
+            || Path::new("/apps").join(name).exists()
+        {
+            return Err(
+                "Choose a new private mod identity; keep the original and existing copies intact.",
+            );
+        }
+        let mut args = v.clone();
+        args["origin"] = original["id"].clone();
+        let mut files: Vec<violet_native_build::tree::File> =
+            serde_json::from_value(original["files"].clone())
+                .map_err(|_| "Invalid original source files.")?;
+        super::store_source::patch_files(&mut files, &v["changes"])?;
+        args["files"] = json!(files);
+        Self::from_tree_args(&args)
+    }
+    pub fn from_tree_args(v: &Value) -> super::Result<Self> {
+        let language = match v["language"].as_str() {
+            Some("c") => violet_native_build::Language::C,
+            Some("rust") => violet_native_build::Language::Rust,
+            _ => return Err("Unsupported project language."),
+        };
+        let tree: violet_native_build::tree::Tree = serde_json::from_value(json!({"entry":v["entry"],"files":v["files"],"units":v.get("units").cloned().unwrap_or(json!([])),"origin":v.get("origin").unwrap_or(&Value::Null)})).map_err(|_| "Invalid project files.")?;
+        let mut args = v.clone();
+        args["source"] = json!(tree.encode(language).map_err(|_| "Invalid project tree.")?);
+        Self::from_args(&args, language)
+    }
     fn value(&self) -> Value {
         json!({"name":self.name,"title":self.title,"source":self.source,"language":self.language,"capabilities":[]})
     }
@@ -99,12 +131,46 @@ fn current(name: &str) -> super::Result<Option<super::history::Snapshot>> {
 }
 fn verify_installed_manifest(name: &str) -> super::Result<()> {
     let metadata = super::projects::installed_metadata(name)?;
-    check_manifest(&metadata)
+    check_manifest(&metadata)?;
+    let record: Value = serde_json::from_slice(
+        &fs::read(format!("/apps/{name}/project.json")).map_err(|_| "Missing project record.")?,
+    )
+    .map_err(|_| "Invalid project record.")?;
+    let language = match record["language"].as_str() {
+        Some("c") => violet_native_build::Language::C,
+        Some("rust") => violet_native_build::Language::Rust,
+        _ => return Err("Unsupported native language."),
+    };
+    let tree = violet_native_build::tree::Tree::parse(
+        record["source"].as_str().ok_or("Missing project source.")?,
+        language,
+    )
+    .map_err(|_| "Invalid source tree.")?;
+    let expected = tree
+        .as_ref()
+        .map(|t| {
+            t.files
+                .iter()
+                .filter(|f| f.path.starts_with("assets/"))
+                .map(|f| f.path.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    let actual = metadata
+        .files
+        .iter()
+        .filter(|f| f.path.starts_with("assets/"))
+        .map(|f| f.path.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    if actual != expected {
+        return Err("Installed resource list differs.");
+    };
+    Ok(())
 }
 fn check_manifest(metadata: &bundle_install::format::BundleMeta) -> super::Result<()> {
     if metadata.entrypoint != "program"
         || metadata.manifest != "caps:\n"
-        || metadata.files.len() != 3
+        || metadata.files.len() < 3
     {
         return Err("Installed native permissions or entrypoint differ.");
     }
@@ -113,6 +179,7 @@ fn check_manifest(metadata: &bundle_install::format::BundleMeta) -> super::Resul
         let mode = match file.path.as_str() {
             "program" => 0o755,
             "project.json" | "main.c" | "main.rs" => 0o644,
+            p if p.starts_with("assets/") && violet_native_build::tree::path_ok(p) => 0o644,
             _ => return Err("Installed native file layout differs."),
         };
         let flags = if mode & 0o111 != 0 {
@@ -162,6 +229,17 @@ fn installed_snapshot(
         != source.source.as_bytes()
     {
         return Err("Installed native source differs. Keep it intact.");
+    }
+    if let Some(tree) = violet_native_build::tree::Tree::parse(&source.source, language)
+        .map_err(|_| "Invalid installed source tree.")?
+    {
+        for file in tree.files.iter().filter(|f| f.path.starts_with("assets/")) {
+            let bytes =
+                fs::read(app.join(&file.path)).map_err(|_| "Installed resource missing.")?;
+            if secure::hex(&bytes) != file.hex.to_ascii_lowercase() {
+                return Err("Installed resource differs.");
+            }
+        }
     }
     let program =
         fs::read(app.join("program")).map_err(|_| "Installed native program is unavailable.")?;
@@ -274,7 +352,9 @@ fn recover_at(root: &Path, app: &Path, repo: &Path, name: &str) -> super::Result
 pub fn read(name: &str) -> Value {
     match current(name) {
         Ok(Some(p)) => {
-            json!({"name":p.name,"title":p.title,"source":p.source,"language":p.kind.name(),"capabilities":[],"program_sha256":secure::hex(&secure::sha256(&[p.program.as_deref().unwrap_or_default()]))})
+            let language=if p.kind==super::history::Kind::C{violet_native_build::Language::C}else{violet_native_build::Language::Rust};
+            let origin=violet_native_build::tree::Tree::parse(&p.source,language).ok().flatten().and_then(|t|t.origin).map(|id|match super::store_source::original(&id){Ok(v)=>super::store_source::summary(v),Err(e)=>json!({"id":id,"error":e})});
+            json!({"name":p.name,"title":p.title,"source":p.source,"language":p.kind.name(),"origin":origin,"capabilities":[],"program_sha256":secure::hex(&secure::sha256(&[p.program.as_deref().unwrap_or_default()]))})
         }
         Ok(None) => json!({"error":"No installed native project."}),
         Err(e) => json!({"error":e}),
@@ -358,7 +438,7 @@ fn collect(mut r: impl Read, max: usize) -> Vec<u8> {
     }
     b
 }
-pub fn prepare(source: Source) -> Result<Plan, String> {
+pub fn prepare(mut source: Source) -> Result<Plan, String> {
     let old = current(&source.name).map_err(str::to_owned)?;
     if old.as_ref().is_some_and(|p| {
         p.kind.name()
@@ -368,6 +448,27 @@ pub fn prepare(source: Source) -> Result<Plan, String> {
             }
     }) {
         return Err("Keep the project’s existing language.".into());
+    }
+    let mut tree = violet_native_build::tree::Tree::parse(&source.source, source.language)?;
+    if let Some(old) = &old {
+        if let Some(previous) =
+            violet_native_build::tree::Tree::parse(&old.source, source.language)?
+        {
+            let next = tree
+                .as_mut()
+                .ok_or("Keep the existing complete project tree and assets.")?;
+            if next.origin.is_some() && next.origin != previous.origin {
+                return Err("Keep the project's original source provenance.".into());
+            }
+            next.origin = previous.origin;
+        }
+    }
+    if let Some(tree) = tree {
+        if let Some(id) = &tree.origin {
+            let original = super::store_source::original(id).map_err(str::to_owned)?;
+            super::store_source::preserve_license(&tree, &original).map_err(str::to_owned)?;
+        }
+        source.source = tree.encode(source.language)?;
     }
     let expected = old.as_ref().map(super::history::Snapshot::fingerprint);
     let head =
@@ -479,24 +580,45 @@ pub fn install(plan: &Plan) -> Result<(), String> {
     let mut metadata = plan.source.value();
     metadata["program_sha256"] = json!(plan.sha256);
     let meta = metadata.to_string();
-    let raw = bundle_install::format::encode_with(
-        "program",
-        "caps:\n",
-        &[
-            ("program", 0o755, plan.elf.as_slice()),
-            (
-                match plan.source.language {
-                    violet_native_build::Language::C => "main.c",
-                    violet_native_build::Language::Rust => "main.rs",
-                },
-                0o644,
-                plan.source.source.as_bytes(),
-            ),
-            ("project.json", 0o644, meta.as_bytes()),
-        ],
-        true,
-    )
-    .map_err(str::to_owned)?;
+    let source_name = match plan.source.language {
+        violet_native_build::Language::C => "main.c",
+        violet_native_build::Language::Rust => "main.rs",
+    };
+    let mut owned = vec![
+        ("program".to_owned(), 0o755, plan.elf.clone()),
+        (
+            source_name.to_owned(),
+            0o644,
+            plan.source.source.as_bytes().to_vec(),
+        ),
+        ("project.json".to_owned(), 0o644, meta.as_bytes().to_vec()),
+    ];
+    if let Some(tree) =
+        violet_native_build::tree::Tree::parse(&plan.source.source, plan.source.language)?
+    {
+        for f in tree
+            .files
+            .into_iter()
+            .filter(|f| f.path.starts_with("assets/"))
+        {
+            let bytes = f
+                .hex
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|c| {
+                    u8::from_str_radix(std::str::from_utf8(c).unwrap_or(""), 16)
+                        .map_err(|_| "Invalid resource bytes.")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            owned.push((f.path, 0o644, bytes));
+        }
+    }
+    let files = owned
+        .iter()
+        .map(|(p, m, b)| (p.as_str(), *m, b.as_slice()))
+        .collect::<Vec<_>>();
+    let raw = bundle_install::format::encode_with("program", "caps:\n", &files, true)
+        .map_err(str::to_owned)?;
     save_json(
         &pending_path(Path::new(ROOT), &plan.source.name)?,
         &json!({"format":1,"metadata":metadata,"expected":before,"restored":plan.restored}),
@@ -598,6 +720,14 @@ mod tests {
             &json!({"format":1,"metadata":metadata(s,program),"expected":head,"restored":null}),
         )
         .unwrap();
+    }
+    #[test]
+    fn installed_source_tree_checks_binary_resource_bytes() {
+        let base=fixture();let app=base.join("app");
+        let source=Source::from_tree_args(&json!({"name":"cqa","title":"Tree","language":"c","entry":"src/main.c","units":[],"files":[{"path":"src/main.c","hex":secure::hex(b"int main(void){return 0;}")},{"path":"assets/pixel.bin","hex":"0080ff"}]})).unwrap();
+        install_fixture(&app,&source,b"program bytes");fs::create_dir_all(app.join("assets")).unwrap();fs::write(app.join("assets/pixel.bin"),[0,128,255]).unwrap();
+        assert!(installed_snapshot("cqa",&metadata(&source,b"program bytes"),&app).is_ok());
+        fs::write(app.join("assets/pixel.bin"),[0,128,254]).unwrap();assert!(installed_snapshot("cqa",&metadata(&source,b"program bytes"),&app).is_err());fs::remove_dir_all(base).unwrap();
     }
     #[test]
     fn native_install_recovers_from_each_durable_handoff_without_losing_old_bytes() {
@@ -784,4 +914,69 @@ mod tests {
         .unwrap();
         assert_eq!(rust.value()["language"], "rust");
     }
+}
+
+/// Read and patch a verified owned native project without sending binary assets to the model.
+pub fn read_file(name: &str, path: &str) -> Value {
+    match read_file_inner(name, path) {
+        Ok(v) => v,
+        Err(e) => json!({"error":e}),
+    }
+}
+fn read_file_inner(name: &str, path: &str) -> super::Result<Value> {
+    let old = current(name)?.ok_or("Choose an installed phone-owned project.")?;
+    let language = if old.kind == super::history::Kind::C {
+        violet_native_build::Language::C
+    } else {
+        violet_native_build::Language::Rust
+    };
+    let bytes = if let Some(tree) = violet_native_build::tree::Tree::parse(&old.source, language)
+        .map_err(|_| "Invalid project tree.")?
+    {
+        let f = tree
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .ok_or("Project file not found.")?;
+        super::store_source::decode(&f.hex).map_err(|_| "Invalid source bytes.")?
+    } else {
+        if path != old.kind.source_name() {
+            return Err("Project file not found.");
+        }
+        old.source.as_bytes().to_vec()
+    };
+    Ok(
+        json!({"name":name,"path":path,"sha256":secure::hex(&secure::sha256(&[&bytes])),"bytes":bytes.len(),"text":String::from_utf8(bytes).ok()}),
+    )
+}
+pub fn prepare_edit(name: &str, changes: &Value) -> Result<Plan, String> {
+    let old = current(name)?.ok_or("Choose an installed phone-owned project.")?;
+    let language = if old.kind == super::history::Kind::C {
+        violet_native_build::Language::C
+    } else {
+        violet_native_build::Language::Rust
+    };
+    let mut source = Source {
+        name: old.name.clone(),
+        title: old.title.clone(),
+        source: old.source.clone(),
+        language,
+    };
+    if let Some(mut tree) = violet_native_build::tree::Tree::parse(&old.source, language)? {
+        super::store_source::patch_files(&mut tree.files, changes)?;
+        source.source = tree.encode(language)?;
+    } else {
+        let mut files = vec![violet_native_build::tree::File {
+            path: old.kind.source_name().into(),
+            hex: secure::hex(old.source.as_bytes()),
+        }];
+        super::store_source::patch_files(&mut files, changes)?;
+        source.source = String::from_utf8(super::store_source::decode(&files[0].hex)?)
+            .map_err(|_| "Source must be text.")?;
+    }
+    let plan = prepare(source)?;
+    if plan.expected.as_deref() != Some(old.fingerprint().as_str()) {
+        return Err("Project changed while preparing the edit. Read it again.".into());
+    }
+    Ok(plan)
 }

@@ -226,6 +226,27 @@ fn open_installed(name: &str) -> std::io::Result<Box<dyn Read>> {
     }
     crate::twin::SysTwinBackend.open_app(&format!("/apps/{name}"))
 }
+pub(super) fn installed_digest(name: &str) -> Result<String> {
+    let mut reader =
+        open_installed(name).map_err(|_| "Couldn’t read the selected installed app.")?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut part = [0u8; 65536];
+    let mut total = 0usize;
+    loop {
+        let n = reader
+            .read(&mut part)
+            .map_err(|_| "Couldn’t verify the original installed app.")?;
+        if n == 0 {
+            break;
+        }
+        total = total.checked_add(n).ok_or("Original app too large.")?;
+        if total > bundle_install::format::MAX_BUNDLE as usize {
+            return Err("Original app too large.");
+        }
+        hash.update(&part[..n]);
+    }
+    Ok(secure::hex(hash.finish().as_ref()))
+}
 /// Actual sealed bundle metadata, including the manifest used by the installer.
 /// Shared with native project verification; no ordinary manifest file is inferred.
 pub(super) fn installed_metadata(name: &str) -> Result<bundle_install::format::BundleMeta> {
