@@ -4,24 +4,43 @@
 //! bitsliced AES. Only the build of services/storage/tests/host.rs asks for this
 //! (`--cfg host_aes`, tools/run_unit_tests.py). No image contains it, and
 //! crypt/tests/host.rs and tests/integration still run the shipped ciphers.
-use super::Xts;
+//! This module stands in for xts.rs, which it wraps unchanged.
+use super::{aes, sha};
 
-/// Encrypts or decrypts the sector, or returns false if this CPU cannot.
-pub fn sector(xts: &Xts, n: u64, sector: &mut [u8], decrypt: bool) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("aes") {
-        // SAFETY: the CPU has the instructions.
-        unsafe { x86(xts, n, sector, decrypt) };
-        return true;
+#[path = "../xts.rs"]
+mod shipped;
+
+pub struct Xts {
+    shipped: shipped::Xts,
+    data: aes::Aes256,
+    tweak: aes::Aes256,
+}
+
+impl core::ops::Deref for Xts {
+    type Target = shipped::Xts;
+    fn deref(&self) -> &shipped::Xts {
+        &self.shipped
     }
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("aes") {
-        // SAFETY: the CPU has the instructions.
-        unsafe { xts.sector_instructions(n, sector, decrypt) };
-        return true;
+}
+
+impl Xts {
+    pub fn new(key: &[u8; 64]) -> Xts {
+        let half = |k: &[u8]| aes::Aes256::new(k.try_into().unwrap());
+        Xts { shipped: shipped::Xts::new(key), data: half(&key[..32]), tweak: half(&key[32..]) }
     }
-    let _ = (xts, n, sector, decrypt);
-    false
+    pub fn sector(&self, n: u64, sector: &mut [u8], decrypt: bool) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("aes") {
+            // SAFETY: the CPU has the instructions.
+            return unsafe { x86(self, n, sector, decrypt) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            // SAFETY: the CPU has the instructions.
+            return unsafe { self.shipped.sector_instructions(n, sector, decrypt) };
+        }
+        self.shipped.sector(n, sector, decrypt);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -52,7 +71,8 @@ unsafe fn x86(xts: &Xts, n: u64, sector: &mut [u8], decrypt: bool) {
             s = _mm_aesenclast_si128(s, k[14]);
         }
         _mm_storeu_si128(block.as_mut_ptr().cast(), _mm_xor_si128(s, tv));
-        super::times_x(&mut t);
+        let v = u128::from_le_bytes(t);
+        t = ((v << 1) ^ ((v >> 127) * 0x87)).to_le_bytes();
     }
 }
 
@@ -72,9 +92,8 @@ fn the_host_s_aes_gives_the_shipped_cipher_s_answers() {
         for decrypt in [false, true] {
             let (mut a, mut b) = (plain, plain);
             xts.sector_bitsliced(unit, &mut a, decrypt);
-            if sector(&xts, unit, &mut b, decrypt) {
-                assert!(a == b, "sector {unit}, decrypt {decrypt}");
-            }
+            xts.sector(unit, &mut b, decrypt);
+            assert!(a == b, "sector {unit}, decrypt {decrypt}");
         }
     }
 }

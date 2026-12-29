@@ -14,10 +14,6 @@
 use super::aes::Aes256;
 use super::sha::wipe;
 
-#[cfg(all(test, host_aes))]
-#[path = "tests/host_aes.rs"]
-mod host_aes;
-
 pub struct Xts {
     data: Aes256,
     tweak: Aes256,
@@ -41,10 +37,6 @@ impl Xts {
     /// number of 32-byte pairs (512 bytes in use).
     pub fn sector(&self, n: u64, sector: &mut [u8], decrypt: bool) {
         debug_assert!(sector.len() % 32 == 0);
-        #[cfg(all(test, host_aes))]
-        if host_aes::sector(self, n, sector, decrypt) {
-            return;
-        }
         #[cfg(target_arch = "aarch64")]
         if super::aes::instructions() {
             // SAFETY: only once the CPU has been seen to have them.
