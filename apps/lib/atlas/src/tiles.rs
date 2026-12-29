@@ -48,6 +48,15 @@ struct Tile {
 }
 
 impl Tile {
+    fn camera(at: Rect, z: f64) -> Camera {
+        let k = f64::from(fp::SCALE) * z;
+        Camera {
+            x: (f64::from(at.x0) + f64::from(camera::MIDDLE.0 * fp::SCALE)) / k,
+            y: -(f64::from(at.y0) + f64::from(camera::MIDDLE.1 * fp::SCALE)) / k,
+            z,
+        }
+    }
+
     fn paint(at: Rect, z: f64, ground: &Ground, tones: &Tones) -> Self {
         let area = Rect::new(0, 0, at.width(), at.height());
         Self::paint_with(at, z, ground, tones, &mut Mask::new(area), None)
@@ -56,12 +65,7 @@ impl Tile {
     fn paint_with(at: Rect, z: f64, ground: &Ground, tones: &Tones, mask: &mut Mask, spare: Option<Canvas>) -> Self {
         // paint_masked starts by filling the complete cell with opaque land.
         let mut image = spare.unwrap_or_else(|| Canvas::new(at.width() as usize, at.height() as usize));
-        let k = f64::from(fp::SCALE) * z;
-        let cam = Camera {
-            x: (f64::from(at.x0) + f64::from(camera::MIDDLE.0 * fp::SCALE)) / k,
-            y: -(f64::from(at.y0) + f64::from(camera::MIDDLE.1 * fp::SCALE)) / k,
-            z,
-        };
+        let cam = Self::camera(at, z);
         let area = image.bounds();
         ground::paint_masked(&mut image, ground, &cam, tones, area, mask);
         Self { at, image }
@@ -157,7 +161,7 @@ impl Layer {
 }
 
 enum Work {
-    Backdrop(u64, backdrop::Region, Arc<Ground>),
+    Backdrop(Arc<AtomicBool>, backdrop::Region, Arc<Ground>),
     Paint(Request, Arc<Ground>),
     Recycle(Vec<Tile>),
 }
@@ -173,9 +177,9 @@ pub struct Cache {
     latest: Arc<Ground>,
     departure: Option<Arc<Ground>>,
     receive: Receiver<Layer>,
-    fallback: Receiver<Layer>,
+    opening: backdrop::Region,
     backdrop: backdrop::Backdrop,
-    wide: Receiver<(u64, Layer)>,
+    wide: Receiver<Option<Layer>>,
     first: Option<Request>,
     pending: bool,
     last_scale: f64,
@@ -194,7 +198,6 @@ impl Cache {
     pub fn new(ground: &Arc<Ground>, tones: &Tones, cam: &Camera, region: (f64, f64, f64)) -> Option<Self> {
         let (send, jobs) = mpsc::channel::<Work>();
         let (done, receive) = mpsc::channel();
-        let (early, fallback) = mpsc::channel();
         let (painted, wide) = mpsc::channel();
         let tones = Arc::new(tones.clone());
         let client = Arc::downgrade(&tones);
@@ -203,14 +206,20 @@ impl Cache {
         let pace = Arc::new(pacing::Pace::default());
         let painter = pace.clone();
         std::thread::Builder::new().name("map tiles".into()).spawn(move || {
-            let mut first = true;
             let mut mask = Mask::new(Rect::new(0, 0, SIDE, SIDE));
             let mut pool = pool::Pool::default();
             while let Some(work) = pool.next(&jobs, &frames) {
                 let (job, data) = match work {
-                    Work::Backdrop(id, area, data) => {
+                    Work::Backdrop(cancelled, area, data) => {
                         let Some(inks) = client.upgrade() else { return };
-                        if painted.send((id, measure!(BACKDROP, overview(&mut pool, &data, &inks, area)))).is_err() { return; }
+                        let mut since = Instant::now();
+                        let layer = measure!(BACKDROP, overview(&mut pool, &data, &inks, area, || {
+                            if cancelled.load(Relaxed) { return false; }
+                            painter.between_cells(&mut since);
+                            !cancelled.load(Relaxed)
+                        }));
+                        if layer.is_none() { count!(INTERRUPTED, 1); }
+                        if painted.send(layer).is_err() { return; }
                         continue;
                     }
                     Work::Paint(job, data) => (job, data),
@@ -220,12 +229,6 @@ impl Cache {
                     }
                 };
                 let mut layer = Layer { z: job.z, area: job.area, tiles: job.retained };
-                // Make the wide fallback available before rasterising the margins.
-                if first {
-                    let Some(inks) = client.upgrade() else { return };
-                    first = false;
-                    if early.send(measure!(BACKDROP, overview(&mut pool, &data, &inks, region))).is_err() { return; }
-                }
                 let mut since = Instant::now();
                 for (index, at) in job.missing.into_iter().enumerate() {
                     if index > 0 {
@@ -246,19 +249,19 @@ impl Cache {
         let area = map().offset(x.round() as i32, y.round() as i32);
         let front = Layer { z: cam.z, area, tiles: vec![Tile::paint(area, cam.z, ground, &tones)] };
         let first = Some(Request::new(cam, cam.z, &[]));
-        Some(Self { send, recent, pace, submitted: ground.clone(), latest: ground.clone(), departure: None, receive, fallback, wide, backdrop: Default::default(), first, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None, previous: None, destination: None, switched: None, fades: fade::Fades::default() })
+        Some(Self { send, recent, pace, submitted: ground.clone(), latest: ground.clone(), departure: None, receive, opening: region, wide, backdrop: Default::default(), first, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None, previous: None, destination: None, switched: None, fades: fade::Fades::default() })
     }
 
     /// Reuse the old grid under a new streamed view. Only a source tile
     /// that was added or removed can change its clipped rectangle. Moving
     /// pixels through the first job leaves the opening frame intact.
-    pub fn reuse(&mut self, old: Cache, before: &Ground, after: &Ground) {
+    pub fn reuse(&mut self, mut old: Cache, before: &Ground, after: &Ground) {
         let Some(job) = &mut self.first else { return };
         if self.tones.sheet != old.tones.sheet || before.parts.is_empty() || after.parts.is_empty() {
             return;
         }
         self.overview = old.overview;
-        self.backdrop.revise();
+        self.backdrop.inherit(&mut old.backdrop);
         if old.front.z != job.z {
             self.previous = Some(old.front);
             self.switched = Some(Instant::now());
@@ -324,13 +327,17 @@ impl Cache {
         self.backdrop.supports(cam, self.overview.as_ref()) && !backdrop::covers(next, cam)
     }
 
+    pub fn motion(&mut self, moving: bool) {
+        self.backdrop.motion(moving);
+    }
+
     pub fn prepare(&mut self, route: Option<Camera>) -> bool {
         if self.backdrop.route != route {
             self.departure = route.map(|_| self.latest.clone());
         }
         self.backdrop.plan(route, self.overview.as_ref());
         if let Some(cam) = route {
-            self.backdrop.request(&self.send, &self.latest, cam);
+            self.backdrop.request(&self.send, &self.latest, cam, false);
         }
         self.backdrop.ready
     }
@@ -401,7 +408,7 @@ impl Cache {
     pub fn wake(&self) -> Option<Instant> {
         if self.first.is_some() {
             Some(Instant::now())
-        } else if self.pending || self.backdrop.busy {
+        } else if self.pending || self.backdrop.busy() {
             Some(Instant::now() + violet::frame::PERIOD)
         } else {
             self.settle
@@ -431,36 +438,35 @@ impl Cache {
         let mut redraw = self.fades.advance(now, |tiles| {
             let _ = send.send(Work::Recycle(tiles));
         }) || switching;
-        if let Ok((id, layer)) = self.wide.try_recv() {
-            if let Some(retired) = self.backdrop.accept(id, layer, &mut self.overview) {
+        if let Ok(layer) = self.wide.try_recv() {
+            if let Some(retired) = self.backdrop.accept(layer, &mut self.overview) {
                 let _ = send.send(Work::Recycle(retired.tiles));
             }
             redraw = true;
         }
-        if let Some(cam) = camera.filter(|_| !self.pending && self.first.is_none()) {
-            self.backdrop.request(&self.send, &self.latest, cam);
+        // An exposed edge can need fallback pixels during a gesture. A
+        // routine refresh waits for the current detail grid and a still camera.
+        if let Some(cam) = camera.filter(|_| self.settled() && self.backdrop.route.is_none()) {
+            let full = |layer: &Layer| layer.bounds(&cam).intersect(map()) == map();
+            let gap = !full(&self.front) && !self.previous.as_ref().is_some_and(full)
+                && !self.backdrop.supports(cam, self.overview.as_ref());
+            self.backdrop.request(&self.send, &self.latest, cam, gap);
         }
         // The worker can share the drawing thread's core. Let the opening
         // frame reach the display before asking it to fill the grid.
         if let Some(first) = self.first.take() {
+            if self.overview.is_none() {
+                self.backdrop.open(&self.send, &self.submitted, self.opening);
+            }
             self.pending = self.send.send(Work::Paint(first, self.submitted.clone())).is_ok();
             return !self.pending;
         }
         if !self.pending {
             return redraw || self.settle.is_some_and(|at| now >= at);
         }
-        let early = self.fallback.try_recv().ok();
-        let fresh = early.is_some();
-        if let Some(layer) = early {
-            if self.overview.is_none() {
-                self.overview = Some(layer);
-            } else {
-                let _ = send.send(Work::Recycle(layer.tiles));
-            }
-        }
         let batch = match self.receive.try_recv() {
             Ok(batch) => batch,
-            Err(TryRecvError::Empty) => return redraw || (fresh && !self.latest.parts.is_empty()),
+            Err(TryRecvError::Empty) => return redraw,
             Err(TryRecvError::Disconnected) => {
                 self.pending = false;
                 return true;
@@ -584,12 +590,13 @@ fn exposed(view: Rect, covered: Rect) -> [Rect; 4] {
 
 /// A small-scale map of the whole loaded region, for a zoom out or a pan
 /// beyond the tiles before their replacements arrive.
-fn overview(pool: &mut pool::Pool, ground: &Ground, tones: &Tones, (x, y, reach): (f64, f64, f64)) -> Layer {
+fn overview(pool: &mut pool::Pool, ground: &Ground, tones: &Tones,
+    (x, y, reach): backdrop::Region, proceed: impl FnMut() -> bool) -> Option<Layer> {
     let half = pool::WIDE / 2;
     let k = f64::from(half) / reach;
     let z = k / f64::from(fp::SCALE);
     let area = Rect::new(-half, -half, half, half).offset((x * k).round() as i32, (-y * k).round() as i32);
-    Layer { z, area, tiles: vec![pool.wide(area, z, ground, tones)] }
+    Some(Layer { z, area, tiles: vec![pool.wide(area, z, ground, tones, proceed)?] })
 }
 
 #[cfg(test)]
@@ -764,7 +771,7 @@ mod tests {
         cache.revise(&data);
         cache.ready(Instant::now(), Some(cam));
         let until = Instant::now() + Duration::from_secs(5);
-        while cache.backdrop.busy {
+        while cache.backdrop.busy() {
             cache.ready(Instant::now(), Some(cam));
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(1));
@@ -774,14 +781,14 @@ mod tests {
         let partial = Ground { parts: vec![([-3000.,-3000.,3000.,100.], Arc::default())], ..Ground::default() };
         assert!(cache.loses_coverage(landing, &partial));
         assert!(!cache.loses_coverage(landing, &data));
-        assert!(!cache.backdrop.busy);
+        assert!(!cache.backdrop.busy());
         cache.prepare(None);
         assert!(cache.loses_coverage(landing, &partial));
         cache.ready(Instant::now(), Some(cam));
-        assert!(cache.backdrop.busy);
+        assert!(cache.backdrop.busy());
         let beyond = Camera { x: 30000., ..route };
         assert!(!cache.prepare(Some(beyond)));
-        while cache.backdrop.busy {
+        while cache.backdrop.busy() {
             cache.ready(Instant::now(), Some(cam));
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(1));

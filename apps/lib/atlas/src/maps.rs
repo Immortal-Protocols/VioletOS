@@ -779,7 +779,11 @@ impl Maps {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
         let camera = self.online.showing.then(|| self.camera());
-        let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now, camera));
+        let in_motion = camera.is_some() && !self.still_online();
+        let mut moving = self.tiles.as_mut().is_some_and(|cache| {
+            cache.motion(in_motion);
+            cache.ready(now, camera)
+        });
         moving |= self.street_fade.animating && self.origin.is_some();
         for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown] {
             moving |= sprung.advance(now);
@@ -1274,6 +1278,8 @@ impl Maps {
     }
 
     pub fn down(&mut self, x: f32, y: f32, now: Instant) {
+        // Interrupt optional work before processing a new gesture.
+        if let Some(cache) = &mut self.tiles { cache.motion(true); }
         let top = self.tray_top();
         let mut from = 0.0;
         let mut caught = false;
@@ -1802,9 +1808,17 @@ mod tests {
         places.into_iter().map(|p| Site::new(p, HOME)).collect()
     }
 
+    fn cluster_fixture() -> Maps {
+        let mut maps = town();
+        // These tests supply their own snapshots. An empty local catalog
+        // would start a worker whose reply could replace the test pins.
+        maps.loaded = Some((0., 0., REGION));
+        maps
+    }
+
     #[test]
     fn new_cluster_starts_at_the_edge_and_survives_a_slow_frame() {
-        let mut maps = town();
+        let mut maps = cluster_fixture();
         let mut a = maps.sites[maps.shown[0]].place.clone();
         a.point = HOME;
         let mut b = a.clone();
@@ -1831,7 +1845,7 @@ mod tests {
 
     #[test]
     fn streamed_cluster_survives_reordering_and_moves_with_its_hit_area() {
-        let mut maps = town();
+        let mut maps = cluster_fixture();
         let mut a = maps.sites[maps.shown[0]].place.clone();
         a.point = HOME;
         let mut b = a.clone();

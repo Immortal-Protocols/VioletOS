@@ -1,6 +1,6 @@
 //! Worker-owned pixel storage. Admission is bounded before painting, so
 //! returning a layer never has to unmap its pixels during a frame.
-use super::{Canvas, Ground, Mask, Tile, Tones, Work, MARGIN, SIDE};
+use super::{ground, Canvas, Ground, Mask, Tile, Tones, Work, MARGIN, SIDE};
 use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
     mpsc::{Receiver, RecvTimeoutError},
@@ -35,7 +35,17 @@ pub(super) struct Pool {
 impl Pool {
     // Reuse a returned image and the wide work surface. The visible image
     // stays owned by the UI until its replacement has been accepted.
-    pub fn wide(&mut self, area: Rect, z: f64, ground: &Ground, tones: &Tones) -> Tile {
+    pub fn wide(
+        &mut self,
+        area: Rect,
+        z: f64,
+        ground: &Ground,
+        tones: &Tones,
+        mut proceed: impl FnMut() -> bool,
+    ) -> Option<Tile> {
+        if !proceed() {
+            return None;
+        }
         let mask = self
             .wide_mask
             .get_or_insert_with(|| Mask::new(Rect::new(0, 0, WIDE, WIDE)));
@@ -46,7 +56,15 @@ impl Pool {
         } else {
             count!(WIDE_ALLOCATE, 1);
         }
-        Tile::paint_with(area, z, ground, tones, mask, spare)
+        let mut image = spare.unwrap_or_else(|| Canvas::new(WIDE as usize, WIDE as usize));
+        let bounds = image.bounds();
+        let cam = Tile::camera(area, z);
+        if !ground::paint_checked(&mut image, ground, &cam, tones, bounds, mask, &mut proceed) {
+            // The next pass fills the entire image before painting features.
+            self.wide.push(image);
+            return None;
+        }
+        Some(Tile { at: area, image })
     }
 
     pub fn take(&mut self) -> Option<Canvas> {
@@ -133,14 +151,46 @@ mod tests {
         let mut pool = Pool::default();
         let area = Rect::new(0, 0, WIDE, WIDE);
         let tones = Tones::now();
-        let mut first = pool.wide(area, 0.1, &Ground::default(), &tones);
+        let mut first = pool
+            .wide(area, 0.1, &Ground::default(), &tones, || true)
+            .unwrap();
         let addr = first.image.px.as_ptr();
         first.image.px.fill(!tones.land);
         pool.recycle(vec![first]);
         assert_eq!(pool.warm_limit(), 22);
         assert!(pool.take().is_none());
-        let next = pool.wide(area, 0.1, &Ground::default(), &tones);
+        let next = pool
+            .wide(area, 0.1, &Ground::default(), &tones, || true)
+            .unwrap();
         assert_eq!(next.image.px.as_ptr(), addr);
+        assert!(next.image.px.iter().all(|&pixel| pixel == tones.land));
+    }
+
+    #[test]
+    fn interrupted_overview_returns_its_pixels_and_restores_the_clip() {
+        let _look = crate::worn();
+        let mut pool = Pool::default();
+        let area = Rect::new(0, 0, WIDE, WIDE);
+        let tones = Tones::now();
+        let mut data = Ground::default();
+        data.parts
+            .push(([-500., -500., 500., 500.], Default::default()));
+        let mut checks = 0;
+        assert!(pool
+            .wide(area, 0.1, &data, &tones, || {
+                checks += 1;
+                checks < 4
+            })
+            .is_none());
+        assert_eq!(pool.wide.len(), 1);
+        let spare = &mut pool.wide[0];
+        assert_eq!(spare.clip(), area);
+        let ptr = spare.px.as_ptr();
+        spare.px.fill(!tones.land);
+        let next = pool
+            .wide(area, 0.1, &Ground::default(), &tones, || true)
+            .unwrap();
+        assert_eq!(next.image.px.as_ptr(), ptr);
         assert!(next.image.px.iter().all(|&pixel| pixel == tones.land));
     }
 

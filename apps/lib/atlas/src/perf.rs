@@ -74,6 +74,7 @@ mod enabled {
         RASTER_YIELD,
         SKIP_COVERED,
         BACKDROP,
+        INTERRUPTED,
         BASEMAP,
         LABELS,
         POINTS,

@@ -72,6 +72,13 @@ Durations overlap across threads and nested stages. Do not sum them.
   cells needed by a paint request. TRIM times individual releases after
   idle, including opening frames and excess wide images. It excludes
   cache teardown.
+- BACKDROP measures the wide raster, including interrupted attempts.
+  INTERRUPTED counts paints stopped at a checkpoint. Dragging, coasting
+  and zooming keep the last complete overview. Routine changes collapse
+  into one refresh after the camera and detail grid settle. Visible gaps
+  and a flight corridor can request coverage during motion. The worker
+  checks between source tiles and paint passes and recycles partial images
+  without sending them to the compositor.
 - BASEMAP, LABELS, POINTS and LOCATION are separate passes in
   `maps/layers.rs`. DRAW includes those passes and app controls.
 - INTERVAL measures consecutive motion submissions after presentation.
