@@ -104,6 +104,20 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vs.javascript_map([("/tmp/secret", b"x")], root=self.root)
 
+    def test_directory_script_keeps_the_interpreters_line_numbers(self):
+        contents = b"print(42)\r\nraise ValueError\r\n"
+        key = vs.python_source(contents, root=self.root)
+        self.assertIn("main.py:2 ", vs.resolve(self.root, key, [2]))
+        self.assertIn(hashlib.sha256(contents).hexdigest(), vs.resolve(self.root, key, [2]))
+        with self.assertRaises(ValueError):
+            vs.resolve(self.root, key, [3])
+
+    def test_cross_file_crlf_and_invalid_columns(self):
+        path = vs.javascript_map([("platform-render.js", b"a\r"), ("game.js", b"\nbc")], root=self.root)
+        self.assertIn("game.js:2:0 ", vs.resolve(self.root, path.name, [2, 0]))
+        with self.assertRaises(ValueError):
+            vs.resolve(self.root, path.name, [1, 25])
+
     def test_wrong_architecture_before_using_host_tools(self):
         self.elf.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00")
         with self.assertRaisesRegex(ValueError, "architecture"):

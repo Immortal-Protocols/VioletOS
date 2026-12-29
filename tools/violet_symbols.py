@@ -159,16 +159,26 @@ def python_image(source, *, root):
     original = source.encode()
     shift = int(not source.startswith("#!"))
     data = b"#!/bin/python3\n" * shift + original
-    key = "python-" + hashlib.sha256(data).hexdigest()
-    archive(key, None, {"source_sha256": hashlib.sha256(original).hexdigest(),
-                        "lines_added": shift, "length": len(source.splitlines())}, root=root)
+    python_source(data, root=root, added=shift)
     return data
+
+
+def python_source(data, *, root, added=0):
+    """A directory entry from initfs already has the exact bytes Python runs."""
+    original = data[len(b"#!/bin/python3\n"):] if added else data
+    key = "python-" + hashlib.sha256(data).hexdigest()
+    length = len(original.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"))
+    length -= int(not original or original.endswith((b"\r", b"\n")))
+    archive(key, None, {"source_sha256": hashlib.sha256(original).hexdigest(),
+                        "lines_added": added, "length": length}, root=root)
+    return key
 
 
 def javascript_map(parts, *, root):
     """The SDK concatenates three files verbatim. Index the exact boundaries without retaining source."""
     bundle = hashlib.sha256()
     segments = []
+    widths = []
     line, column = 1, 0
     last_cr = False
     for name, data in parts:
@@ -179,26 +189,34 @@ def javascript_map(parts, *, root):
             continue
         # One-based lines and zero-based UTF-16 columns, as in source maps.
         text = data.decode("utf-8")
-        if text.startswith("\n") and segments and last_cr:
-            raise ValueError("A line terminator spans two JavaScript sources")
+        # If a CRLF crosses a boundary, the bundle has one line break.
+        # In the second source its LF still advances the local line number.
+        skipped = int(last_cr and text.startswith("\n"))
         last_cr = text.endswith("\r")
-        lines = re.split(r"\r\n|[\r\n\u2028\u2029]", text)
-        segments.append({"name": name, "start": [line, column], "sha256": hashlib.sha256(data).hexdigest()})
-        line += len(lines) - 1
-        column = (0 if len(lines) > 1 else column) + len(lines[-1].encode("utf-16-le")) // 2
-    return archive("js-" + bundle.hexdigest(), None, {"segments": segments, "end": [line, column]}, root=root)
+        lines = re.split(r"\r\n|[\r\n\u2028\u2029]", text[skipped:])
+        segments.append({"name": name, "start": [line, column], "skip": skipped,
+                         "sha256": hashlib.sha256(data).hexdigest()})
+        for part in lines[:-1]:
+            widths.append(column + len(part.encode("utf-16-le")) // 2)
+            column = 0
+            line += 1
+        column += len(lines[-1].encode("utf-16-le")) // 2
+    widths.append(column)
+    return archive("js-" + bundle.hexdigest(), None, {"segments": segments, "end": [line, column],
+                                                      "widths": widths}, root=root)
 
 
 def script_location(record, locations):
     if len(locations) != 2:
         raise ValueError("Expected a generated line and a zero-based UTF-16 column")
     line, col = locations
-    if line < 1 or [line, col] >= record["end"]:
+    if (line < 1 or col < 0 or [line, col] >= record["end"] or
+            "widths" in record and col >= record["widths"][line - 1]):
         raise ValueError("Outside the generated script")
     for part in reversed(record["segments"]):
         if [line, col] >= part["start"]:
             origin, start = part["start"]
-            return (f"{part['name']}:{line-origin+1}:{col-start if line == origin else col} "
+            return (f"{part['name']}:{line-origin+1+part.get('skip', 0)}:{col-start if line == origin else col} "
                     f"(source SHA-256 {part['sha256']})\n")
     raise ValueError("No JavaScript mapping")
 

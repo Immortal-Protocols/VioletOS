@@ -1164,6 +1164,9 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                  "apps": {name: "app-" + hashlib.sha256(data).hexdigest()
                           for name, (data, _) in files.items()
                           if name.startswith("apps/") and data.startswith(b"\x7fELF")}}
+        for name, (data, _) in files.items():
+            if name.startswith("apps/") and name.endswith("/main.py"):
+                index["apps"][name] = symbols.python_source(data, root=symbols.archive_root())
         out.with_name(out.name + ".symbols.json").write_text(json.dumps(index, sort_keys=True))
     print(f"open apps image: {len(files)} files, {len(out_bytes)} bytes -> {out}")
 
