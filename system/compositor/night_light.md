@@ -42,6 +42,40 @@ warmth. With no samples, Adaptive and Scheduled are identical.
 
 ## Display path
 
+Display receives the same gains on both paths. Only the software path
+needs a copy of the frame. The two paths never run together.
+
+### Moto G Play 2024 hardware trial
+
+**Disabled by default.** For a timed development boot, set
+`VIOLET_RELEASE=0 VIOLET_FOGONA_PCC=1` and pass a positive
+`--timeout-sec` to the [board builder](../../targets/moto-g-play-2024/build.py).
+Use normal page flips. Beam builds are excluded.
+
+The [Fogona register map](https://github.com/MotorolaMobilityLLC/kernel-display-devicetree/blob/a5f4294da106dbabba39ecdf76c4cacc023a9f77/display/khaje-sde-common.dtsi#L7-L38)
+and [PCC offset](https://github.com/MotorolaMobilityLLC/kernel-display-devicetree/blob/a5f4294da106dbabba39ecdf76c4cacc023a9f77/display/khaje-sde-common.dtsi#L158-L167)
+place the colour correction block at `0x05e00000 + 0x55000 + 0x1700`.
+This address still needs confirmation on the handset. Before reading it,
+the supervisor checks the watchdog, DPU 6.10.0 and active INTF1 timing.
+It grants Display the page only if PCC is bypassed. An existing calibration
+or failed check leaves Display on the canvas. On an unlocked phone,
+`mdss_pcc` in the trial's USB status is 1 if the mapping succeeded.
+
+After pending flips retire, [Display](../../targets/moto-g-play-2024/pcc.rs)
+sets the [PCC v4 coefficients](https://github.com/MotorolaMobilityLLC/kernel-msm-5.4-techpack-display/blob/ac48e7c44bbf0e4f2c944def1ba8f60bd516788a/msm/sde/sde_hw_color_proc_common_v4.h#L77-L91)
+using [S3.15 gains](https://github.com/torvalds/linux/blob/ec4bfec84a86f7dc056c3d44d7bf27e394e2c2d7/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c#L793-L815)
+and [flushes DSPP0](https://github.com/MotorolaMobilityLLC/kernel-msm-5.4-techpack-display/blob/ac48e7c44bbf0e4f2c944def1ba8f60bd516788a/msm/sde/sde_hw_ctl.c#L101-L109).
+The tint applies after the app and trusted overlay are mixed. A change in
+strength needs no repaint and leaves direct layers and GPU blits eligible.
+Neutral output and supervisor teardown bypass the block.
+
+### Software fallback
+
+Preview and ordinary handset builds use this path. Moto G Pure also
+stays here until we can verify the active route and calibration. The
+[MediaTek display paths](https://github.com/MotorolaMobilityLLC/kernel-mtk/blob/fbd7d0d5c865e48fcd7e3e7483d1e1c0d34c789d/drivers/misc/mediatek/video/mt6765/dispsys/ddp_path.c#L52-L76)
+include a route that bypasses CCORR.
+
 The supervisor tries to reserve a private, non-executable 720 × 1600
 canvas after the other boot allocations. This needs 4,608,000 bytes,
 rounded to three 2 MiB frames on AArch64 or five 1 MiB frames on AArch32.
@@ -108,6 +142,8 @@ lux for three minutes of steady samples. Omitting it exercises fallback.
 On a Moto G Play 2024, check **Warm now** over a static white page, a
 directly scanned game, the voice overlay, a permission prompt and the
 lock screen. Check the display after wake. Compare a granted capture with
-the original colours. Switch to **Pause** and verify that direct scanout
-returns without a stale overlay. Repeat with **Auto** on both sides of
+the original colours. With `mdss_pcc=1`, verify both layers warm
+and direct scanout stays active through **Pause**. Check frame times and
+power with the same workload on the fallback build, where **Pause**
+should restore the direct layer without a stale overlay. Repeat with **Auto** on both sides of
 midnight, then reboot and confirm the selected settings after unlock.

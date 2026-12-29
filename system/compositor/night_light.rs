@@ -151,6 +151,9 @@ impl Tone {
 
     pub fn active(self) -> bool { self != Self::NEUTRAL }
 
+    /// RGB multipliers in units of 1/256 for a post-blend display stage.
+    pub fn gains(self) -> [u32; 3] { [256, self.green, self.blue] }
+
     // Send only changes that actually affect output. Zero is identity. Reject
     // values outside the warm curve, including arbitrary tints of trusted UI.
     pub fn encode(self) -> u32 { (256 - self.green) << 8 | (256 - self.blue) }

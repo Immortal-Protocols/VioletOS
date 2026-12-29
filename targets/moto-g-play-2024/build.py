@@ -415,6 +415,15 @@ def refuse_release_options(
         raise SystemExit("VIOLET_OPEN_NO_PYTHON is for developer/CI builds. A release bundles Python.")
 
 
+def pcc_trial(environ, timeout_sec):
+    """Only a timed development boot may try the unqualified DSPP mapping."""
+    if environ.get("VIOLET_FOGONA_PCC") != "1":
+        return False
+    if environ.get("VIOLET_RELEASE") != "0" or timeout_sec <= 0 or environ.get("VIOLET_FOGONA_BEAM") == "1":
+        raise SystemExit("PCC requires a timed developer trial with normal page flips")
+    return True
+
+
 def usb_test_defines(environ):
     """VIOLET_TEST_USB_PROMPTS=1, for test images only (usb_access.h): with USB access on, a
     computer may also see and answer the phone's own questions and its passcode pad. The image
@@ -478,6 +487,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         raise SystemExit("VIOLET_GPU_TRIP_REHEARSAL is 1000 to 60000 millidegrees")
     if rate_diag and (not play or os.environ.get("VIOLET_RELEASE") != "0"):
         raise SystemExit("GPU rate diagnostics require an opt-in Vulkan development image")
+    pcc = pcc_trial(os.environ, timeout_sec)
     usb_test = usb_test_defines(os.environ)
     usb_host = os.environ.get("VIOLET_FOGONA_USB_HOST") == "1"
     if usb_host:
@@ -533,6 +543,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         "-DVIOLET_FOGONA",
         f"-DVIOLET_FOGONA_TIMEOUT_SEC={timeout_sec}",
         *usb_test,
+        *(["-DFOGONA_PCC"] if pcc else []),
         *(["-DFOGONA_GPU_RATE_DIAG", "-DFOGONA_GPU_RATE_DIAG_DEV_ONLY"] if rate_diag else []),
         *(["-DFOGONA_GPU_GOVERNOR"] if governor else []),
         *(["-DFOGONA_GPU_VOTE_RELEASE"] if vote_release else []),

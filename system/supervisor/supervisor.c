@@ -1753,8 +1753,16 @@ static void fg_mdss_release(void) {
   *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x0a0u) = 0u;
   *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x0b8u) = 0u;
   *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x0fcu) = 0x00010000u;
+  unsigned flush = (1u << 0) | (1u << 6) | (1u << 11) | (1u << 17);
+#ifdef FOGONA_PCC
+  if (fg_pcc_active) {
+    *(volatile unsigned *)FG_PCC_MODE = 0;
+    flush |= 1u << 13;  /* DSPP0 */
+    fg_pcc_active = false;
+  }
+#endif
   __asm__ volatile("dsb sy" ::: "memory");
-  *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x018u) = (1u << 0) | (1u << 6) | (1u << 11) | (1u << 17);
+  *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x018u) = flush;
   __asm__ volatile("dsb sy" ::: "memory");
 }
 static void fg_touch_release(void) {
@@ -3740,7 +3748,7 @@ static void watch_map(void) {
   }
 }
 #endif
-// Optional unfiltered canvas for Display (services/display/process.rs).
+// Optional post-blend mapping or unfiltered canvas for Display.
 // Take large, zeroed RAM frames only after the boot allocations, including
 // Open's pools. Never grant a client a mapping. Display learns the VA in
 // its IPC buffer's userData only on complete success. An older supervisor
@@ -3748,6 +3756,13 @@ static void watch_map(void) {
 static void display_canvas(void) {
   struct task *d = &procs[DISPLAY].task;
   if (!d->pd || !d->ipc) return;
+#ifdef FOGONA_PCC
+  if (fg_try_pcc()) {
+    const seL4_IPCBuffer init = {.userData = FG_DISPLAY_PCC};
+    fill_frame(d->ipc, (const unsigned char *)&init, sizeof init);
+    return;
+  }
+#endif
 #if VM_AARCH64
   enum { BITS = 21, TYPE = seL4_ARM_LargePageObject };
 #else

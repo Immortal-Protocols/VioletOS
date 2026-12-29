@@ -190,6 +190,18 @@ class UsbTestImageTests(unittest.TestCase):
             with mock.patch.object(violet_arch, "sections", return_value=([text, data], 0)):
                 self.assertEqual(build.page_frames(code), [(0x100004, 4096)])
 
+    def test_pcc_requires_a_timed_page_flipping_development_boot(self) -> None:
+        spec = importlib.util.spec_from_file_location("violet_fogona_build_pcc", self.BOARD / "build.py")
+        board = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(board)
+        dev = {"VIOLET_RELEASE": "0", "VIOLET_FOGONA_PCC": "1"}
+        self.assertFalse(board.pcc_trial({}, 60))
+        self.assertTrue(board.pcc_trial(dev, 60))
+        for env, timeout in ((dev, 0), ({**dev, "VIOLET_RELEASE": "1"}, 60),
+                             ({"VIOLET_FOGONA_PCC": "1"}, 60), ({**dev, "VIOLET_FOGONA_BEAM": "1"}, 60)):
+            with self.assertRaises(SystemExit):
+                board.pcc_trial(env, timeout)
+
     def test_a_release_has_vulkan_with_its_own_key_and_no_gpu_diagnostic(self) -> None:
         spec = importlib.util.spec_from_file_location("violet_fogona_build_vulkan", self.BOARD / "build.py")
         board = importlib.util.module_from_spec(spec)

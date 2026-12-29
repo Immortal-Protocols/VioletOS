@@ -152,3 +152,23 @@ fn every_fade_step_survives_ipc_and_bulk_conversion_matches_individual_pixels() 
         }
     }
 }
+
+#[path = "../../../targets/moto-g-play-2024/pcc.rs"]
+mod pcc;
+
+#[test]
+fn fogona_pcc_programs_only_the_diagonal_before_enabling_and_bypasses_on_off() {
+    let mut writes = Vec::new();
+    let warm = Tone::decode(0x285a).unwrap();
+    pcc::program(warm.gains(), |address, value| writes.push((address, value)));
+    let mode = pcc::PAGE + 0x700;
+    assert_eq!(writes.pop(), Some((mode, 1)));
+    assert_eq!(writes.len(), 33);
+    for (index, &(address, value)) in writes.iter().enumerate() {
+        assert_eq!(address, mode + 4 * (index + 1));
+        assert_eq!(value, match index { 3 => 32768, 7 => 27648, 11 => 21248, _ => 0 });
+    }
+    writes.clear();
+    pcc::program(Tone::NEUTRAL.gains(), |address, value| writes.push((address, value)));
+    assert_eq!(writes, [(mode, 0)]);
+}

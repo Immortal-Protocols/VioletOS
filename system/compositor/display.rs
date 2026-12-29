@@ -70,16 +70,21 @@ pub fn switch_canvas(old: Tone, next: Tone, canvas: &mut [u32], panel: &mut [u32
 pub trait Hardware {
     /// Row `y` of built-in app `client`'s surface.
     fn classic_row(&mut self, client: u32, y: usize, out: &mut [u32; CLASSIC_W]);
-    /// Draw target. While Night Light is active this is a private, unfiltered
+    /// Draw target. The software Night Light path uses a private, unfiltered
     /// canvas. Only clean() writes the transformed pixels to the physical panel.
     fn scanout(&mut self) -> &mut [u32];
     /// The viewer and budget always use the physical framebuffer's tail.
     fn scanout_tail(&mut self) -> &mut [u32] {
         self.scanout().get_mut(PIXELS..).unwrap_or_default()
     }
-    /// None when the supervisor could not provide a private canvas.
+    /// None when neither a hardware stage nor a private canvas is available.
     fn night_light(&self) -> Option<Tone> { None }
-    /// Called with both planes idle and the back buffer up to date.
+    fn post_blend(&self) -> bool { false }
+    /// Only software conversion needs every layer in one draw target.
+    fn canvas_tone(&self) -> Option<Tone> {
+        self.night_light().filter(|t| t.active() && !self.post_blend())
+    }
+    /// Called with both planes idle. Only the canvas needs the back buffer synced.
     fn set_night_light(&mut self, _tone: Tone) {}
     /// Read the committed scanout row (the front buffer on page-flipped boards).
     fn scanout_row(&mut self, y: usize) -> &[u32] {
@@ -596,9 +601,8 @@ impl Compositor {
         // over the client's pixels: a layer over scanout would hide it).
         let alpha = hw.open_layer_alpha();
         let blocking_overlay = !alpha && (!self.overlay.is_empty() || self.ring != [0; 4]);
-        // An app shown directly would bypass the output transform. Use the
-        // existing single-plane composition path until output is neutral.
-        let want = if hw.has_open_layer() && shown && !blocking_overlay && !hw.night_light().is_some_and(Tone::active) {
+        // A direct layer bypasses a software canvas, but still passes through PCC.
+        let want = if hw.has_open_layer() && shown && !blocking_overlay && hw.canvas_tone().is_none() {
             planes::open_layer_rows(&self.scene, open)
                 .map(|r| if self.scene.under() && !alpha { Rect::new(r.x0, r.y0.max(self.scene.band_rows()), r.x1, r.y1) } else { r })
                 .filter(|r| !r.is_empty())

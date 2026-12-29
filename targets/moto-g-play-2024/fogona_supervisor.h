@@ -325,6 +325,17 @@ static volatile seL4_CPtr fg_touch_inject_note;
 static volatile const unsigned *fg_disp_status;
 static seL4_CPtr fg_mdss_caps[8], fg_mdss_cb3_cap;
 static unsigned fg_mdss_boot_layer0;
+#ifdef FOGONA_PCC
+/* Khaje DSPP0 + PCC v4. See system/compositor/night_light.md. Keep a
+ * supervisor mapping so dismantle can bypass correction after a fault. */
+enum {
+  FG_PCC_PAGE = 0x0c0d8000u,
+  FG_PCC_MODE = FG_PCC_PAGE + 0x700u,
+  FG_DISPLAY_PCC = FG_DISPLAY_MDSS_VA + 9u * PAGE,
+};
+static seL4_CPtr fg_pcc_frame;
+static volatile bool fg_pcc_active;
+#endif
 static const unsigned fg_mdss_pas[8] = {
     0x05e00000u, 0x05e01000u, 0x05e02000u, 0x05e05000u,
     0x05e25000u, 0x05e45000u, 0x05e6b000u, 0x05e94000u,
@@ -1641,6 +1652,9 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "mdss_vig0    ", vig0);
   }
   if (glass && fg_mdss_ro_mapped) {
+#ifdef FOGONA_PCC
+    p = fg_append_kv(dst, p, cap, "mdss_pcc     ", fg_pcc_active);
+#endif
     unsigned hw_st = *(volatile unsigned *)(FG_VA_MDSS_HW_RO + 0x010u);
     if (fg_mdss_root_mapped) {
       unsigned pipes = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0xfcu);
@@ -2733,6 +2747,12 @@ static void fogona_wire_devices(void) {
                       : (0x0c0d0000u + k * PAGE);
     device(0, fg_mdss_pas[k], va, 12);
     fg_mdss_caps[k] = WINDOW_FIRST;
+#ifdef FOGONA_PCC
+    if (k == 5u) {  /* Physical order: LM0, DSPP0, INTF1. */
+      device(0, 0x05e56000u, FG_PCC_PAGE, 12);
+      fg_pcc_frame = WINDOW_FIRST;
+    }
+#endif
   }
   if (!fg_mdss_boot_layer0)
     fg_mdss_boot_layer0 = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x000u);
@@ -3408,6 +3428,32 @@ static void fogona_usb_start(void) {
   fg_bar(8, 0xff38df82u);
   check(seL4_TCB_WriteRegisters(fg_usb_thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs));
 }
+
+#ifdef FOGONA_PCC
+/* Run after fogona_usb_start arms the timed trial watchdog. Require DPU
+ * 6.10.0 with INTF1 active, master and scanning before the first PCC read.
+ * Never overwrite a bootloader calibration. */
+static bool fg_try_pcc(void) {
+  volatile const unsigned *ctl = (volatile unsigned *)FG_VA_MDSS_CTL0;
+  if (!(fg_wdt[2] & 1u) || !fg_mdss_ro_mapped || next_slot >= boot->empty.end ||
+      *(volatile unsigned *)FG_VA_MDSS_HW_RO != 0x600a0000u ||
+      !(ctl[0x0f4u / 4u] & ctl[0x134u / 4u] & (1u << 1)) ||
+      !(*(volatile unsigned *)(FG_VA_MDSS_INTF1_RO + 0x800u) & 1u) ||
+      *(volatile unsigned *)FG_PCC_MODE != 0u)
+    return false;
+  seL4_CPtr copy = next_slot++;
+  if (seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                      seL4_CapInitThreadCNode, fg_pcc_frame, SEL4_DEPTH, seL4_AllRights))
+    return false;
+  if (seL4_ARM_Page_Map(copy, procs[DISPLAY].task.pd, FG_DISPLAY_PCC,
+                        seL4_AllRights, seL4_ARM_ExecuteNever)) {
+    seL4_CNode_Delete(seL4_CapInitThreadCNode, copy, SEL4_DEPTH);
+    return false;
+  }
+  fg_pcc_active = true;
+  return true;
+}
+#endif
 
 static void fogona_usb_stop(void) {
   if (fg_usb_thread) {

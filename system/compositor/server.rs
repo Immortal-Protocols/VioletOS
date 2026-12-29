@@ -2547,6 +2547,12 @@ impl Display {
         if old == self.night_light || self.off || !hw.scanout_pair_ready() || self.question_closing() {
             return;
         }
+        // A post-blend change latches independently of the frame. Leave
+        // the app layer and the trusted overlay in place even on a still page.
+        if hw.post_blend() {
+            hw.set_night_light(self.night_light);
+            return;
+        }
         let t0 = hw.ticks();
         if !old.active() { hw.scanout_sync_back(); }
         hw.set_night_light(self.night_light);

@@ -31,6 +31,9 @@ mod intf_beam;
 mod scanout_cache;
 #[cfg(fogona_gpu_rate_diag)]
 mod flip_meter;
+#[cfg(fogona_board)]
+#[path = "../../targets/moto-g-play-2024/pcc.rs"]
+mod pcc;
 mod shm_touch;
 use display::{night_light::Tone, Hardware, CLASSIC_W, FLIP_LATE_MS, PIXELS, TAIL_WORDS};
 use scene::{Damage, Rect, SCREEN, W};
@@ -118,6 +121,8 @@ const CTL_INTF_MASTER: usize = 0x134;
 const CTL_FLUSH_VIG0: u32 = 1 << 0;
 const CTL_FLUSH_LM0: u32 = 1 << 6;
 const CTL_FLUSH_DMA0: u32 = 1 << 11;
+#[cfg(fogona_board)]
+const CTL_FLUSH_DSPP0: u32 = 1 << 13;
 const CTL_FLUSH_CTL: u32 = 1 << 17;
 const CTL_INTF1_BIT: u32 = 1 << 1;
 const CTL_LAYER0_DUAL: u32 = (1 << 24) | (2 << 0) | (3 << 18); // BORDER_OUT | VIG0@STG0 | DMA0@STG1
@@ -260,6 +265,7 @@ const MT_WORDS: usize = 14;
 
 struct Board {
     night_light: Option<Tone>,
+    pcc: bool,
     shm: shm_touch::ShmTouch,
     /// Reports of the ring read so far (None: not looked at yet).
     read: Option<u32>,
@@ -555,7 +561,7 @@ impl Board {
 
 impl Board {
     fn draw_va(&self) -> usize {
-        if self.night_light.is_some_and(Tone::active) { CANVAS } else { self.fb_back_va() }
+        if self.canvas_tone().is_some() { CANVAS } else { self.fb_back_va() }
     }
 
     fn fb_back_va(&self) -> usize {
@@ -1190,8 +1196,16 @@ impl Hardware for Board {
         unsafe { core::slice::from_raw_parts_mut((self.fb_back_va() as *mut u32).add(PIXELS), TAIL_WORDS) }
     }
     fn night_light(&self) -> Option<Tone> { self.night_light }
+    fn post_blend(&self) -> bool { self.pcc }
     fn set_night_light(&mut self, tone: Tone) {
         let Some(old) = self.night_light else { return };
+        #[cfg(fogona_board)]
+        if self.pcc {
+            pcc::program(tone.gains(), mdss_w32);
+            mdss_w32(FG_CTL_0 + CTL_FLUSH, CTL_FLUSH_DSPP0);
+            self.night_light = Some(tone);
+            return;
+        }
         // Both planes are idle. The private canvas holds the current raw
         // frame across subsequent page flips, including partial updates.
         unsafe {
@@ -1202,7 +1216,7 @@ impl Hardware for Board {
         self.night_light = Some(tone);
     }
     fn scanout_row(&mut self, y: usize) -> &[u32] {
-        let base = if self.night_light.is_some_and(Tone::active) { CANVAS }
+        let base = if self.canvas_tone().is_some() { CANVAS }
             else if self.scanout_double_buffered() { SCANOUT_BUFFERS[self.fb_front] } else { SCANOUT };
         let row = (base as *const u32).wrapping_add(y * W as usize);
         unsafe { core::slice::from_raw_parts(row, W as usize) }
@@ -1264,8 +1278,8 @@ impl Hardware for Board {
         }
     }
     fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
-        // A hardware blit to physical scanout would skip the transform.
-        if self.night_light.is_some_and(Tone::active) { return false; }
+        // A blit to physical scanout would skip a software canvas.
+        if self.canvas_tone().is_some() { return false; }
         if !self.ensure_gpu_active() || r.x0 != 0 || r.x1 != W || r.y0 >= r.y1 || (r.y1 - r.y0) < 64 {
             return false;
         }
@@ -1308,7 +1322,7 @@ impl Hardware for Board {
         ok
     }
     fn clean(&mut self, y0: u32, y1: u32) {
-        if let Some(tone) = self.night_light.filter(|tone| tone.active()) {
+        if let Some(tone) = self.canvas_tone() {
             let at = (y0 * W) as usize;
             let count = (y1.min(scene::H).saturating_sub(y0) * W) as usize;
             if count == 0 { return; }
@@ -2081,8 +2095,14 @@ impl server::Board for Board {
 pub fn run() -> ! {
     use server::Board as _;
     let mut d = server::Display::new();
+    let mapping = unsafe { component_data() } as usize;
+    #[cfg(fogona_board)]
+    let pcc = mapping == pcc::PAGE;
+    #[cfg(not(fogona_board))]
+    let pcc = false;
     let mut board = Board {
-        night_light: (unsafe { component_data() } as usize == CANVAS).then_some(Tone::NEUTRAL),
+        night_light: (pcc || mapping == CANVAS).then_some(Tone::NEUTRAL),
+        pcc,
         read: None,
         mt_read: None,
         engine: None,

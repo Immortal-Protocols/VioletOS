@@ -49,6 +49,7 @@ struct Phone {
     screen: Vec<u32>,
     canvas: Vec<u32>,
     tone: Option<Tone>,
+    post_blend: bool,
     rendered: usize,
     /// What the Open Runtime draws (its next frame), and its two surfaces:
     /// `show` draws the frame into the one Display gives it and hands it over.
@@ -146,6 +147,7 @@ impl Phone {
             screen: vec![0; PIXELS + TAIL_WORDS],
             canvas: Vec::new(),
             tone: Some(Tone::NEUTRAL),
+            post_blend: false,
             rendered: 0,
             surface: vec![0; PIXELS],
             surfaces: [vec![0; PIXELS], vec![0; PIXELS]],
@@ -265,16 +267,19 @@ impl Hardware for Phone {
             // (a read of device memory, or a write the caller makes through it)
             self.now += 150;
         }
-        if self.tone.is_some_and(Tone::active) { &mut self.canvas } else { &mut self.screen }
+        if self.canvas_tone().is_some() { &mut self.canvas } else { &mut self.screen }
     }
     fn scanout_tail(&mut self) -> &mut [u32] {
-        if self.tone.is_some_and(Tone::active) { &mut self.screen[PIXELS..] } else { &mut self.scanout()[PIXELS..] }
+        if self.canvas_tone().is_some() { &mut self.screen[PIXELS..] } else { &mut self.scanout()[PIXELS..] }
     }
     fn night_light(&self) -> Option<Tone> { self.tone }
+    fn post_blend(&self) -> bool { self.post_blend }
     fn set_night_light(&mut self, tone: Tone) {
         assert!(self.scanout_pair_ready());
-        self.canvas.resize(PIXELS, 0);
-        switch_canvas(self.tone.unwrap(), tone, &mut self.canvas, &mut self.screen[..PIXELS]);
+        if !self.post_blend {
+            self.canvas.resize(PIXELS, 0);
+            switch_canvas(self.tone.unwrap(), tone, &mut self.canvas, &mut self.screen[..PIXELS]);
+        }
         self.tone = Some(tone);
     }
     fn ticks(&mut self) -> u32 {
@@ -287,7 +292,7 @@ impl Hardware for Phone {
         self.at_call();
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
-            let target = if self.tone.is_some_and(Tone::active) { &mut self.canvas } else { &mut self.screen };
+            let target = if self.canvas_tone().is_some() { &mut self.canvas } else { &mut self.screen };
             target[a..b].copy_from_slice(&self.surfaces[buf][a..b]);
         }
         self.wrote(r.y0, r.y1, r.area());
@@ -300,7 +305,7 @@ impl Hardware for Phone {
     fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
         self.at_call();
         let at = (y * W + x0) as usize;
-        let target = if self.tone.is_some_and(Tone::active) { &mut self.canvas } else { &mut self.screen };
+        let target = if self.canvas_tone().is_some() { &mut self.canvas } else { &mut self.screen };
         target[at..at + px.len()].copy_from_slice(px);
         self.put_rows += 1;
         self.put_px += px.len() as u64;
@@ -310,7 +315,7 @@ impl Hardware for Phone {
         self.wrote(y, y + 1, px.len() as u64);
     }
     fn clean(&mut self, y0: u32, y1: u32) {
-        if let Some(tone) = self.tone.filter(|tone| tone.active()) {
+        if let Some(tone) = self.canvas_tone() {
             let range = (y0 * W) as usize..(y1 * W) as usize;
             self.rendered += range.len();
             tone.render(&mut self.screen[range.clone()], &self.canvas[range]);
@@ -5553,6 +5558,31 @@ fn night_light_switches_direct_app_layers_only_when_ready() {
         assert!(p.layer.is_some());
         assert_eq!(p.pixel(100, 800), original);
         assert!(p.canvas.iter().all(|&px| px == 0));
+    }
+}
+
+#[test]
+fn night_light_post_blend_keeps_the_direct_layer_and_unfiltered_frame() {
+    let (mut d, mut p) = phone_with(None, true);
+    p.post_blend = true;
+    d.comp.frame_done(&mut p, false);
+    assert!(p.layer.is_some());
+    let layer = (p.layer, p.layer_switches);
+    let screen = p.screen.clone();
+    p.flip_pending = true;
+    let set = |word| Message::new(EXECUTE, SCREEN_NIGHT_LIGHT, word);
+    assert_eq!(call(&mut d, &mut p, set(0x285a)).op, OK);
+    assert_eq!(p.tone, Some(Tone::NEUTRAL));
+    p.flip_pending = false;
+    d.tick(&mut p);
+    assert_eq!(p.tone, Tone::decode(0x285a));
+    for word in [0x285a, 0x142d, 0] {
+        assert_eq!(call(&mut d, &mut p, set(word)).op, OK);
+        assert_eq!(p.tone, Tone::decode(word));
+        assert_eq!((p.layer, p.layer_switches), layer);
+        assert_eq!(p.screen, screen);
+        assert!(p.canvas.is_empty());
+        assert_eq!(p.rendered, 0);
     }
 }
 
