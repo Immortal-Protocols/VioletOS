@@ -4713,8 +4713,11 @@ impl super::mapsync::Store for StoredFiles {
     fn read(&mut self, handle: u64, at: u64, len: usize) -> Option<Vec<u8>> {
         super::data::hread(handle, at, len).ok()
     }
-    fn write(&mut self, handle: u64, at: u64, data: &[u8]) -> bool {
-        self.wrote = true;
-        super::data::hwrite(handle, at, false, data, self.now).is_ok_and(|w| w.count == data.len())
+    fn write(&mut self, handle: u64, at: u64, data: &[u8]) -> usize {
+        let count = super::data::hwrite(handle, at, false, data, self.now).map_or(0, |w| w.count);
+        if count > 0 {
+            self.wrote = true;
+        }
+        count
     }
 }

@@ -554,8 +554,8 @@ impl fb::mapsync::Store for Stored {
     fn read(&mut self, h: u64, at: u64, len: usize) -> Option<Vec<u8>> {
         fb::data::hread(h, at, len).ok()
     }
-    fn write(&mut self, h: u64, at: u64, data: &[u8]) -> bool {
-        fb::data::hwrite(h, at, false, data, 9).is_ok_and(|w| w.count == data.len())
+    fn write(&mut self, h: u64, at: u64, data: &[u8]) -> usize {
+        fb::data::hwrite(h, at, false, data, 9).map_or(0, |w| w.count)
     }
 }
 
@@ -854,7 +854,7 @@ fn failed_mapsync_write_leaves_peer_mappings_unchanged() {
             let a = at as usize;
             Some(self.0[a..self.0.len().min(a + n)].to_vec())
         }
-        fn write(&mut self, _: u64, _: u64, _: &[u8]) -> bool { false }
+        fn write(&mut self, _: u64, _: u64, _: &[u8]) -> usize { 0 }
     }
     let mut mem = Memory::default();
     let m = Map { start: 0x10000, end: 0x11000, offset: 0, handle: 1, ino: 1, writes: true };
@@ -977,4 +977,65 @@ fn saved_root_listing_stays_sorted_and_scoped_after_repeated_restarts() {
             assert_eq!(bridge.borrow().server.starts, 1, "listing must not restart Files");
         }
     }
+}
+
+#[test]
+fn partial_mapsync_write_preserves_accepted_bytes_across_peer_sync() {
+    use fb::mapsync::{sync, Mem, Store};
+    const LEN: usize = 56 << 10;
+    const ACCEPTED: usize = 36_864;
+
+    struct ShortWriteStore {
+        cap: usize,
+    }
+    impl Store for ShortWriteStore {
+        fn size(&mut self, h: u64) -> u64 { Stored.size(h) }
+        fn read(&mut self, h: u64, at: u64, len: usize) -> Option<Vec<u8>> { Stored.read(h, at, len) }
+        fn write(&mut self, h: u64, at: u64, data: &[u8]) -> usize {
+            let take = data.len().min(self.cap);
+            if take == 0 {
+                return 0;
+            }
+            let wrote = fb::data::hwrite(h, at, false, &data[..take], 9).map_or(0, |w| w.count);
+            self.cap -= wrote;
+            wrote
+        }
+    }
+
+    let (mut rt, b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE;
+    let Ok(fb::data::Opened::Stored(h0, _)) = fb::data::open(&me, "/data/notes.partial", rw, 1) else {
+        panic!("open");
+    };
+    assert_eq!(fb::data::hwrite(h0, 0, false, &vec![0x11u8; LEN], 1).unwrap().count, LEN);
+    let Ok(fb::data::Opened::Stored(h1, _)) = fb::data::open(&me, "/data/notes.partial", rw, 2) else {
+        panic!("open peer");
+    };
+
+    let mut mem = Memory::default();
+    let maps = vec![
+        mem.map(0, 0x10000, LEN as u64, h0, 0),
+        mem.map(1, 0x20000, LEN as u64, h1, 0),
+    ];
+    mem.poke(0, 0x10000, &vec![0x22u8; LEN]);
+
+    let mut partial = ShortWriteStore { cap: ACCEPTED };
+    assert!(!sync(&maps, 0, 0, u64::MAX, LEN, &mut mem, &mut partial));
+    let peer = mem.read(1, 0x20000, LEN).unwrap();
+    assert!(peer[..ACCEPTED].iter().all(|&b| b == 0x22));
+    assert!(peer[ACCEPTED..].iter().all(|&b| b == 0x11));
+
+    // Syncing the untouched peer view and remounting must preserve the accepted prefix.
+    assert!(sync(&maps, 1, 0, u64::MAX, LEN, &mut mem, &mut Stored));
+    fb::data::hclose(h0);
+    fb::data::hclose(h1);
+    assert!(fb::data::sync(&mut rt.fs));
+    fb::restart(&b, &mut rt);
+
+    let me = rt.who(0, "/data/notes");
+    let stored = rt.fs.read_at_as(&me, "/data/notes.partial", 0, LEN).unwrap();
+    assert_eq!(stored.len(), LEN);
+    assert!(stored[..ACCEPTED].iter().all(|&b| b == 0x22));
+    assert!(stored[ACCEPTED..].iter().all(|&b| b == 0x11));
 }
