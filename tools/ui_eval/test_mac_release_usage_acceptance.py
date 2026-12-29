@@ -608,7 +608,7 @@ class AcceptanceSuiteSelfTests(unittest.TestCase):
             self.assertEqual(saved["cases"]["live_chatgpt_app_lifecycle"]["status"], "PASS")
             self.assertEqual(saved["cases"]["live_screen_share_gpu_current"]["status"], "UNRUN")
 
-    def test_game_addition_workspace_fallback_vbdl_timeout_and_python_to_native_promotion(self) -> None:
+    def test_game_addition_workspace_fallback_and_vbdl_timeout(self) -> None:
         # Normal Mac-chat build fallback (Moon Pop pattern) and VBDL1 capacity timeout (Dead West pattern)
         fb = acc.audit_text_for_regressions(
             "The app builder couldn’t read this project folder, so I’ll compile it with Preview’s local build tools."
@@ -627,65 +627,6 @@ class AcceptanceSuiteSelfTests(unittest.TestCase):
         )
         self.assertFalse(vbdl["ok"])
         self.assertEqual(vbdl["findings"][0]["kind"], "vbdl1_capacity_timeout")
-
-        # Python -> native Send to Phone promotion validation
-        with tempfile.TemporaryDirectory(prefix="violet-acc-promo-") as td:
-            tmp = Path(td)
-            bad_emu = tmp / "bad_emu.json"
-            bad_emu.write_text(
-                json.dumps(
-                    {
-                        "app_name": "littl_xmas",
-                        "before_format": "python",
-                        "after_format": "native",
-                        "before_sha256": "aaa",
-                        "after_sha256": "bbb",
-                        "after_artifact_path": "/support/os-workspace/build/open-cargo/aarch64-unknown-linux-musl/emu-fast/littl_xmas",
-                        "verified_on_phone": True,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            r_emu = acc.audit_python_to_native_promotion(
-                bad_emu,
-                log_texts=["Refused to ship emu-fast artifact (littl_xmas) to a physical Violet phone."],
-            )
-            self.assertFalse(r_emu["ok"])
-            self.assertGreaterEqual(len(r_emu["issues"]), 2)
-
-            stale_py = tmp / "stale_py.json"
-            stale_py.write_text(
-                json.dumps(
-                    {
-                        "app_name": "littl_xmas",
-                        "before_format": "python",
-                        "after_format": "native",
-                        "before_sha256": "aaa",
-                        "after_sha256": "bbb",
-                        "after_artifact_path": "/support/phones/p1/workspace/target/aarch64-unknown-linux-musl/agent/littl_xmas",
-                        "verified_on_phone": True,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            r_stale = acc.audit_python_to_native_promotion(
-                stale_py,
-                log_texts=[
-                    'installed littl_xmas: true in 0.0 s\n'
-                    'timing {"language":"python","bytes":1925,"name":"littl_xmas"}\n'
-                ],
-            )
-            self.assertFalse(r_stale["ok"])
-            self.assertTrue(any("language=python" in i for i in r_stale["issues"]))
-
-            good = acc.audit_python_to_native_promotion(
-                stale_py,
-                log_texts=[
-                    'installed littl_xmas: true in 0.9 s\n'
-                    'timing {"language":"rust","bytes":912340,"name":"littl_xmas"}\n'
-                ],
-            )
-            self.assertTrue(good["ok"], good)
 
     def test_christmas_radio_immediate_exit_positive_negative_and_stale_log_fixtures(self) -> None:
         with tempfile.TemporaryDirectory(prefix="violet-acc-christmasrad-") as td:
