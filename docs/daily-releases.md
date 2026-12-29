@@ -1,16 +1,41 @@
 # Daily releases for VioletOS and Violet Agent for Mac
 
-Develop on `main`. One daily branch, `release/YYYY-MM-DD`, supplies both products.
+Keep `main` stable. @wonderdawg, @nskpaun and @Leanderlorenzo run development
+builds from `main` every day on both products. Everyone else uses a reviewed
+release branch or the installed release for everyday use. Develop changes on
+topic branches and merge through normal review. One daily branch, `release/YYYY-MM-DD`, supplies both products.
 A cut creates a candidate only. Most days can go by without shipping anything.
 The proposed cut is **08:17 UTC** every day, including weekends. The workflow uses
 the UTC creation date of the original run and its event SHA on `main`. GitHub
 may start late. Re-running tomorrow keeps the original date and SHA. An existing
 branch always wins, even after fixes. Never reset it to catch up with main.
 
+## Morning dogfood
+
+The [issue workflow](../.github/workflows/daily-dogfood.yml) starts after merge.
+At **16:17 UTC** daily (08:17 Pacific standard time or 09:17 Pacific daylight time),
+it tags all three testers in one GitHub issue for the run date. It links the
+exact main commit, compares with the previous ticket or the last 24 hours,
+and suggests checks based on changed files. Compare the SHA you tested with
+the ticket. Record failures, device and build details, and links to blocking bugs.
+Closed issues and tickets filed by the three testers with the same title count on rerun. Dispatching manually only previews the checklist.
+This workflow needs Issues write and Actions and Contents read on the built-in
+token. Check the first scheduled run and issue after merge. No PAT or new VM
+is required.
+
+**Before cutting a release**, an authorized operator must review the exact main
+snapshot, CI results, daily findings and any fixes on the branch. Record that
+review and the approved pin in the release ticket. Test changes since the
+dogfood SHA separately. Hold the release for unresolved blockers. The daily
+snapshot alone gives no approval to build or ship. Everyone, including the
+three testers, uses the reviewed release branch for release builds.
+
 ## Rollout
 
 This change is staged. The [workflow template](../.github/workflows/daily-release.yml.disabled)
-is inert. Current publication continues without a pin. Do not change existing
+is inert. During migration the existing tools still accept unpinned builds.
+Use the reviewed branch policy immediately. Keep traditional release branches
+in service until the first daily cut. Do not change existing
 release branches, tags, channel pointers or credentials during rollout.
 
 1. After review, rename the template to `daily-release.yml` in a separate PR.

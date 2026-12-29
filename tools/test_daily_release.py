@@ -1,4 +1,5 @@
 """Daily release gates with an isolated origin and no release credentials."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import unittest
 from unittest import mock
 
 import build_initfs
+import daily_dogfood as dogfood
 import daily_release as daily
 import publish_ota
 from test_publish_ota import vgz1
@@ -164,6 +166,52 @@ class Cut(unittest.TestCase):
                 self.assertEqual(run.returncode == 0, result is not None, run.stderr)
                 if result:
                     self.assertIn(result, run.stdout)
+
+
+class MorningIssue(unittest.TestCase):
+    now = datetime(2028, 3, 1, 16, 17, tzinfo=timezone.utc)
+    sha = "a" * 40
+    prior = "b" * 40
+
+    def test_only_the_bot_and_named_testers_can_seed_the_comparison(self):
+        items = [{"user": {"login": name}} for name in ("stranger", "nskpaun", "github-actions[bot]")]
+        with mock.patch.object(dogfood, "api", return_value=[items[:2], items[2:]]):
+            self.assertEqual(dogfood.recent(self.now), items[1:])
+
+    def test_checklist_only_uses_trusted_text_and_pr_numbers(self):
+        previous = {"title": "Yesterday", "body": f"<!-- violet-dogfood 2028-02-29 {self.prior} -->"}
+        with mock.patch.object(dogfood, "git", side_effect=[
+                "companion/mac/@stranger\0services/radio/file", "Merge pull request #31 from @stranger\nNew thing (#44)"]):
+            issue = dogfood.plan(self.now, self.sha, [previous])
+        body = issue["body"]
+        self.assertIn(f"{self.prior}...{self.sha}", body)
+        self.assertIn("#31, #44", body)
+        self.assertNotIn("@stranger", body)
+        self.assertIn("Wi-Fi", body)
+        self.assertIn("Mac chat", body)
+        self.assertNotIn("Restart a test phone", body)
+        self.assertIn("@wonderdawg @nskpaun @Leanderlorenzo", body)
+        self.assertIsNone(dogfood.plan(self.now, self.sha, [dict(issue, state="closed", title="Renamed")]))
+        self.assertIsNone(dogfood.plan(self.now, self.sha, [dict(issue, body="Edited")]))
+
+    def test_only_scheduled_main_posts_and_no_changes_still_have_smoke_tests(self):
+        env = dict(GITHUB_REPOSITORY=dogfood.REPO, GITHUB_REF="refs/heads/main", GITHUB_SHA=self.sha,
+                   GITHUB_EVENT_NAME="schedule", GITHUB_RUN_ID="1")
+        for event in ("schedule", "workflow_dispatch"):
+            with mock.patch.dict(os.environ, dict(env, GITHUB_EVENT_NAME=event)), \
+                    mock.patch.object(dogfood, "git", return_value=self.sha), \
+                    mock.patch.object(dogfood, "api", side_effect=[
+                        {"created_at": "2028-03-01T16:17:00Z"}, [[], []], {"html_url": "test"}]) as api, \
+                    mock.patch("builtins.print"):
+                dogfood.main()
+                self.assertEqual(api.call_count, 3 if event == "schedule" else 2)
+                if event == "schedule":
+                    self.assertIn("POST", api.call_args.args)
+                    self.assertIn("title=Dogfood main · 2028-03-01", api.call_args.args)
+                    self.assertIn("Wake and unlock", api.call_args.args[-1])
+        for key, value in (("GITHUB_REPOSITORY", "fork/repo"), ("GITHUB_REF", "refs/heads/fix")):
+            with mock.patch.dict(os.environ, {**env, key: value}), self.assertRaises(SystemExit):
+                dogfood.main()
 
 
 if __name__ == "__main__":

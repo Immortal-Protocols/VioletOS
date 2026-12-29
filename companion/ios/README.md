@@ -1,5 +1,7 @@
 # Violet Relay (iPhone)
 
+**[Branch policy](../../docs/daily-releases.md)** — Keep `main` stable. Review the exact commit and dogfood results before cutting a release. Build VioletOS and companion releases only from the same reviewed `release/YYYY-MM-DD` branch and pinned commit. **@wonderdawg, @nskpaun and @Leanderlorenzo should stay on `main` for daily dogfooding** of both products. Everyone else should use a reviewed release branch or the installed release for everyday builds. Use topic branches for development and testing.
+
 The companion app for VioletOS's phone relay. It joins the VioletOS network and accepts SOCKS5 connections from VioletOS. Each connection goes out over the iPhone's cellular data.
 
 For Violet Shield monitoring and Home warnings, pair VioletOS with [Violet Agent for macOS](../mac/README.md).
