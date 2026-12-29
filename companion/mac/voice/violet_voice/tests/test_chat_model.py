@@ -168,6 +168,31 @@ class ConductorCase(unittest.TestCase):
 
 
 class TurnRouteTests(ConductorCase):
+    def test_typed_handset_dispatch_uses_phone_packages_and_shared_controls(self):
+        c = self.conductor()
+        apps = [{"name": "store", "title": "App Store", "builtIn": True},
+                {"name": "sample", "title": "Sample", "builtIn": False}]
+        c.bridge.call = Mock(return_value={"ok": True, "apps": apps})
+        c.phone.apps = Mock(return_value=[{"packageName": a["name"]} for a in apps])
+        self.assertEqual(c.handset_action("list_apps", {}, SOL)["apps"], apps)
+        c.bridge.call.assert_called_once_with("list_apps", {}, timeout=20)
+        c.bridge.call.reset_mock()
+        for action, name in [("open_app", "App Store"), ("remove_app", "sam"),
+                             ("build_app", "sample"), ("emulator_capability", "store")]:
+            self.assertFalse(c.handset_action(action, {"name": name}, SOL)["ok"])
+        c.bridge.call.assert_not_called()
+        for action, name in [("open_app", "store"), ("remove_app", "sample")]:
+            c.handset_action(action, {"name": name}, SOL)
+            c.bridge.call.assert_called_with(action, {"name": name}, timeout=20)
+        c.start_phone = Mock(return_value=types.SimpleNamespace(status="failed", result="offline"))
+        self.assertFalse(c.handset_action("phone_task", {"name": "sample", "goal": "read"}, SOL)["ok"])
+        c.start_phone.assert_called_once_with("sample", "read", route=SOL)
+        c.phone_control = False
+        c.bridge.call.reset_mock()
+        self.assertFalse(c.handset_action("list_apps", {}, SOL)["ok"])
+        c.bridge.call.assert_not_called()
+
+
     def test_home_named_edit_then_failed_build_status_on_followup(self):
         c = self.conductor()
         c.bridge.call = Mock(side_effect=[
