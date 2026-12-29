@@ -4,7 +4,7 @@ This developer branch starts from current main and restores the previous direct-
 
 | Capability | Current implementation | What remains |
 | --- | --- | --- |
-| ChatGPT login | Pinned browser and account connection verified on the SGL3 phone | First-use browser provisioning and broader account qualification |
+| ChatGPT login | Pinned browser and account connection verified on the SGL3 phone | Separate factory provisioning implementation is emulator-tested; final combined fresh authenticated rehearsal and broader accounts remain |
 | Text conversation | Physical signed-in streamed replies; bounded account-scoped completed text survives temporary boots, explicit New chat clears it | Full conversation feature parity and broader accounts; real user logout/account switching intentionally not exercised |
 | Web search | Phone chat sourced answers, official Rust result used in the existing counter; installed-app live search separately confirmed | Broader accuracy, offline/canceled network cases and working rendered links |
 | Create an app | Signed-in phone chat created and installed Orbit Counter | Broader app and dependency coverage |
@@ -19,7 +19,7 @@ This developer branch starts from current main and restores the previous direct-
 | Store | Built-in phone Store works independently | Model source retrieval, release verification and mod fork registration |
 | App model calls | Physical Python Ask/Search succeed without opening Agent first; separate context, Settings deny/re-ask/allow and trusted approval proven | Images/schema unsupported; native apps remain capless; in-flight revocation and real account transition coverage |
 | Device controls | Native phone control functions already exist | Expose them through the same model tools and confirmation semantics |
-| OS development | Genuine phone-assembled note artifact verified without applying; existing owner updater researched; read-only SGL3 A/B images now backed up and identified | Phone OS source build/signing/chat handoff, installed fallback qualification, shared-data plan and authorized signed Try/Go Back/Keep |
+| OS development | Signed-in phone-owned note image assembly/signing/review/Cancel and key reboot durability; same image SHA as independent host reconstruction; A/B read-only backups/identity | Full OS source compilation, installed fallback qualification, complete shared-data recovery and authorized signed Try/Go Back/Keep |
 | GitHub publication | Phone has network access | Separate GitHub authentication and publication tools |
 | Memory | Up to7 whole completed ordinary text pairs /64KiB, private issuer+verified-account scope; physical restart and New chat checks | Structured tool/action payloads intentionally not persisted; broader cross-account UI tests remain simulated |
 | Mac continuity | Existing pairing path remains selectable | Reconcile direct-phone and Mac history/project ownership |
@@ -109,3 +109,9 @@ Store detail Ask was physically checked too: its title-only informational reques
 
 ### Normal34 offline/reconnect physical closure
 Prepared exact C Git restore/install/launch passed with Wi-Fi disconnected and saved count7 retained. Fresh cloud request failed honestly; saved-network rejoin plus one Retry succeeded. Original exact C ELF/source restored, count7 retained and fresh history readback9 (two expected restores only). Account, other apps and network settings preserved. This does not supply an offline brain. Evidence signed-chat/offline/README.md.
+
+### Signed-in OS note preparation, owner key and Cancel
+
+Prepared SGL3 normal38/39 physically assembled and owner-signed a pinned embedded image from chat. Exact note diff and22,925,312-byte SHA df8d45ee...94dbd35 matched independent host reconstruction; key code929D–E593 and same artifact survived a fresh temporary reload. Cancel left running baseline/note unchanged. C/Orbit/Rust saved7/8/8 and Git9/8/5 remained. This is image assembly from host/factory-prebuilt immutable inputs, not full OS source compilation. Trusted physical OS approval and installation/Try/GoBack/Keep remain gated on complete large shared-data recovery and installed-fallback qualification. No slot writes. Evidence os-mod-research/phone-chat-proof and standalone-release/os.md.
+
+Separate owner tracks now implement factory provisioning and Store/private multi-file mod flow; see standalone-release/setup.md and games.md. Those changes are not integrated into the current physical OS-track image, and their component/emulator proof does not count as a combined signed-in phone pass.
