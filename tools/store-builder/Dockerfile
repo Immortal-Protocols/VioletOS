@@ -5,7 +5,9 @@ ENV CARGO_INCREMENTAL=0 SOURCE_DATE_EPOCH=0 TZ=UTC LC_ALL=C.UTF-8 \
 WORKDIR /work
 RUN rustup target add aarch64-unknown-linux-musl
 COPY . /sdk
-# Only the trusted SDK and its locked registry inputs are present while online.
+# Preload the SDK lock for existing apps that use violet.workspace alone.
 RUN python3 -I /sdk/tools/store-builder/compile_app.py fetch
+# Docker initializes each fresh dependency volume with this owner.
+RUN install -d -o 65534 -g 65534 /deps
 USER 65534:65534
 ENTRYPOINT ["python3", "-I", "/sdk/tools/store-builder/compile_app.py"]
