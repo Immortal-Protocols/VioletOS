@@ -36,6 +36,12 @@ extern "C" {
     fn open_irq_ack(handler: u32) -> i32;
     fn open_wait(notification: u32) -> u32;
     fn open_poll(notification: u32) -> u32;
+    fn open_build_epoch() -> u64;
+}
+
+/// Seconds since 1970 when this image was built.
+pub fn build_epoch() -> u64 {
+    unsafe { open_build_epoch() }
 }
 
 /// The timer the supervisor wires to a notification bound to this thread

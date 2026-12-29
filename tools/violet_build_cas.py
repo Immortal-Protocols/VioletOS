@@ -232,6 +232,21 @@ def parse_dep_info(dep_path):
     return sorted(deps)
 
 
+def parse_env_deps(dep_path):
+    """{name: value} of the variables rustc read (`env!`, `option_env!`), from its dep-info; None for one that was unset."""
+    found = {}
+    for line in Path(dep_path).read_text().splitlines():
+        if line.startswith("# env-dep:"):
+            name, given, value = line[len("# env-dep:"):].partition("=")
+            found[name] = re.sub(r"\\(.)", lambda m: {"n": "\n", "r": "\r"}.get(m[1], m[1]), value) if given else None
+    return found
+
+
+def verify_env(recorded, environ):
+    """Whether every variable a cached compile read still has the value it had."""
+    return all(environ.get(name) == value for name, value in recorded.items())
+
+
 def encode_closure(paths, repo, out=None):
     """Snapshot sorted [(tag_path, sha256)] for all dependency files."""
     r = Path(repo).resolve()
