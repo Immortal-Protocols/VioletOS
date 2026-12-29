@@ -9,6 +9,7 @@ pub(crate) fn recover_startup(token: &crate::llm::StartupRecovery) {
 }
 mod history;
 mod native;
+mod os;
 mod projects;
 mod responses;
 use std::{
@@ -40,6 +41,7 @@ enum Update {
     Delta(conversation::Ticket, String),
     Reply(conversation::Ticket, Result<responses::Reply>, Option<String>),
     Logout(Result<()>),
+    OsTried(std::result::Result<(), String>),
     Installed(std::result::Result<(), String>, String, String),
 }
 #[derive(PartialEq, Clone, Copy)]
@@ -55,6 +57,8 @@ enum Action {
     Open(String, String),
     Install(projects::InstallPlan),
     Native(native::Plan),
+    Os(os::Plan),
+    OsNotes,
 }
 struct Page {
     account: Option<String>,
@@ -293,6 +297,8 @@ impl Page {
         if let Some(action) = &self.action {
             let label = match action {
                 Action::Open(_, title) => format!("Open {title}"),
+                Action::Os(_) => "Try OS change".into(),
+                Action::OsNotes => "Show OS note".into(),
                 Action::Native(p) => format!(
                     "{} {}",
                     if p.restored.is_some() {
@@ -497,6 +503,11 @@ impl Page {
                             .into(),
                         ));
                     }
+                    Ok(responses::Reply::OsNotes) => { self.lines.push((false,"Show this system’s Home release note?".into())); self.action=Some(Action::OsNotes); }
+                    Ok(responses::Reply::Os(p)) => {
+                        self.lines.push((false, p.summary.clone()));
+                        self.action = Some(Action::Os(p));
+                    }
                     Ok(responses::Reply::Native(p)) => self.offer_native(Ok(p)),
                     Ok(responses::Reply::Project(p)) => self.offer(projects::prepare(p)),
                     Ok(responses::Reply::Restore(name, revision)) => {
@@ -533,6 +544,13 @@ impl Page {
                     if self.conversation.notice().is_empty() { "Connected. ChatGPT plan usage is enabled." }
                     else { self.conversation.notice() }
                 });
+            }
+            Update::OsTried(r) => {
+                self.lines.push((false, match r {
+                    Ok(()) => "OS change is staged as a trial. Restart from Settings to try it. Keep or Go Back uses the existing system controls.".into(),
+                    Err(e) => format!("Couldn’t stage the OS trial: {e}"),
+                }));
+                self.notice = "";
             }
             Update::Installed(r, name, title) => {
                 self.notice = "";
@@ -725,6 +743,18 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, ow
                                 format!("Couldn’t open {name}.")
                             },
                         ));
+                    }
+                    Action::OsNotes => {
+                        let _ = violet::sys("set ui.whatsnew open");
+                        let _ = violet::sys("home");
+                    }
+                    Action::Os(mut p) => {
+                        page.busy = Busy::Install;
+                        page.notice = "Waiting for trusted OS approval…";
+                        let updates = tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = updates.send(Update::OsTried(os::try_image(&mut p)));
+                        });
                     }
                     Action::Native(p) => {
                         page.busy = Busy::Install;

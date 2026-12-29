@@ -1,0 +1,32 @@
+# Narrow standalone OS trial builder
+
+The first signed-in phone operation changes Home's `etc/whats-new.json` note in a pinned Fogona image. Agent performs archive decoding, exact-file preservation, compression, FGINITFS/FGIMAGE1 hashes, boot-v4 packing, split-file readback and P256 VOT1 owner signing **on the phone**. This is **image assembly**, not kernel/service source compilation. The input kit was built/provisioned by the development host or factory. It contains no account, app data or signing key.
+
+`os_build_api` explains the boundary; `prepare_os_note(message)` produces a diff/hash/key-fingerprint review with a **Try OS change** card. Preparation never invokes the updater. Cancel drops only that prepared private artifact. A Try tap passes local chunks through the existing `OsInstall` state machine: the normal trusted owner-key/try prompt must be answered on the phone before the inactive slot is written. Signature/version/readback/boot gates are unchanged. The adapter never chooses a slot, reboots, Keeps or Goes Back automatically. Existing Settings controls own those steps. `read_os_build` reads public running identity/note/state; `show_os_note` requests approval to open Home's existing release-note screen without changing a setting in shared data or bumping security version. Notes at the same security version may not appear automatically.
+
+## Immutable input interface
+
+- Sealed capless package ID `os-inputs`, inert `main.py` entry; files `template.bin`, `initfs.vgz`, `pins.json`.
+- Read-only OS file `/etc/violet-os-inputs.sha256` contains SHA256 of the exact pins.json bytes. A changed/missing anchor or mismatched input is rejected before creating a key/artifact. The model cannot choose paths, flags, keys, templates or slots.
+- Pins schema1: target `fogona`, clean source commit, kernel and initfs SHA256, base boot hash and security version. The staging helper verifies the recorded archive commit matches the supplied source.
+- Base is built using `--initfs-layout ramdisk`, before inserting the immutable anchor. This breaks a circular image-hash dependency. The phone result carries that same built-in anchor forward and changes only the note relative to that anchored baseline. Base archive entries remain byte-identical; kernel/services/trust keys/security version stay fixed. The tool package persists separately in shared appstore, rather than recursively embedding itself.
+- Bounds: kernel8MiB, VGZ1 compressed initfs32MiB, decoded archive64MiB,4096 archive entries, final image below the existing Fogona96MiB-minus4KiB bound. Split output files are8MiB. Existing older real kit measured4,036,724-byte kernel,16,048,090-byte compressed initfs and35,138,764-byte expanded base; a new current-source kit must be measured independently.
+- The private owner key is created with Ring's standard P256 implementation, saved mode0600 in Agent's existing protected namespace, reused thereafter and never exposed to model tools, packages or receipts. An invalid existing key is refused, never replaced. These are owner key-ID3 manifests with per-manifest physical approval, not production signatures or fixed key enrollment.
+
+Stage a **new output directory**, from a clean, recorded base revision:
+
+```
+python3 tools/chatgpt-trial/os-builder/stage_inputs.py \
+  --boot /absolute/base/boot.img --initfs /absolute/base/initfs.cpio \
+  --source FULL_COMMIT --out build/os-builder/new-inputs
+```
+
+The helper writes `os-inputs.vbdl`, a manifest/hash receipt and `initfs-extra/etc/violet-os-inputs.sha256`. Merge that one anchor into existing initfs extras, preserving Python and other current files, for the final normal baseline build. Provision the sealed input package with the existing installer. Do not build the kit from a base already containing the anchor. Do not substitute an older Agent base merely to make a test pass.
+
+## Physical gate
+
+SGL3 currently runs a temporary RAM image, not either installed image. The updater correctly refuses staging because the running image stamp differs from the installed active slot. Do not relax that gate. Read-only A/B backups/identities exist, but fresh installed-fallback health and recoverable shared-data compatibility remain unqualified. Neither installed old Violet slot currently contains standalone. A verified signed standalone bootstrap may therefore be required before an on-phone trial. No slot write or unsigned install is authorized merely by preparing a review card. See the acceptance ledger and `os-mod-research/READINESS.md`.
+
+## Tests and coverage
+
+Focused Agent tests cover note preservation/hashes, owner signature/key reuse/private permissions, anchored-input/key/tamper failures, canceled review cleanup, trusted denial with zero writes, exact allowed local transfer, RAM/no-slot refusal before manifest staging, and no reboot/Keep commands. The host OTA/try suites run the actual shipped updater/Storage/supervisor sources, with hardware fakes: both page configurations cover owner approval, interruptions, bad/foreign/old images, failed boot fallback, Try, Go Back, Keep and shared data. These are host proofs, not a claim that this new phone builder has completed a physical trial. Independent `tools/ota_bundle.py` verifies the public Rust-produced fixture and its signature.

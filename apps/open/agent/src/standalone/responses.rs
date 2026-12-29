@@ -1,6 +1,6 @@
 //! Direct Responses stream. Conversation context is scoped to the current
 //! on-device chat. A suggested action never executes in the network thread.
-use super::{auth, native, projects, Result};
+use super::{auth, native, os, projects, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use violet::http;
@@ -10,6 +10,8 @@ pub enum Reply {
     Open(String),
     Project(projects::Project),
     Native(native::Plan),
+    Os(os::Plan),
+    OsNotes,
     Restore(String, String),
     Read {
         output: Vec<Value>,
@@ -44,7 +46,7 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         .collect();
     let mut v = json!({"model":model,"store":false,"stream":true,"input":input,
         "instructions":"You are Violet, a concise text assistant on a Violet phone. You can suggest opening an app when explicitly asked. The phone asks the user first. Never claim a device action has succeeded. You cannot use a Mac, build apps or access personal files."});
-    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Use list_apps when an app name is incomplete or uncertain. If multiple apps could fit, ask which one; do not guess or claim it is missing without checking. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Read native_c_api before creating a new single-file C app with prepare_c_app. It compiles on this phone and requires an Install tap. Reuse a verified phone-owned native project name to update that same app; do not change its language. Read its project first. Read native_rust_api before creating a new single-file Rust app with prepare_rust_app. It uses the same compile and Install approval path. Native history restores exact compiled bytes without rebuilding. Cargo, dependencies and voice transcription are unavailable through chat in this trial.");
+    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Use list_apps when an app name is incomplete or uncertain. If multiple apps could fit, ask which one; do not guess or claim it is missing without checking. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Read native_c_api before creating a new single-file C app with prepare_c_app. It compiles on this phone and requires an Install tap. Reuse a verified phone-owned native project name to update that same app; do not change its language. Read its project first. Read native_rust_api before creating a new single-file Rust app with prepare_rust_app. It uses the same compile and Install approval path. Native history restores exact compiled bytes without rebuilding. For an OS change, read os_build_api. The current prepare_os_note operation only assembles a pinned image with a changed Home note; it does not compile OS source. The review card and trusted system approval are required before a trial. Never request keys or choose slots. Cargo, dependencies and voice transcription are unavailable through chat in this trial.");
     let no_args =
         json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
     let named = json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false});
@@ -52,6 +54,10 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         {"type":"web_search"},
         {"type":"namespace","name":"violet","description":"VioletOS phone tools. Installation and opening require a tap on the phone.","tools":[
             {"type":"function","name":"native_c_api","description":"Read the exact C screen/touch API and native worker limits.","strict":true,"parameters":no_args},
+            {"type":"function","name":"read_os_build","description":"Read public running OS source, image stamp, slot/trial state and Home note. No account data or system changes.","strict":true,"parameters":no_args},
+            {"type":"function","name":"show_os_note","description":"Prepare a Show OS note card. The user approves opening the existing Home release-notes screen; no installation or reboot.","strict":true,"parameters":no_args},
+            {"type":"function","name":"os_build_api","description":"Read the pinned on-phone OS image assembly, owner-signing, approval and recovery boundaries.","strict":true,"parameters":no_args},
+            {"type":"function","name":"prepare_os_note","description":"Assemble and owner-sign a pinned Fogona OS image changing only the Home note. No installation, slot writes, reboot or Keep. Returns a review/Try card. Never claim source compilation.","strict":true,"parameters":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false}},
             {"type":"function","name":"native_rust_api","description":"Read the exact Rust std/no_std screen/touch ABI and worker limits.","strict":true,"parameters":no_args},
             {"type":"function","name":"prepare_rust_app","description":"Compile one complete Rust std or no_std source on the phone and prepare an Install card for a new or verified phone-owned existing native app. No Cargo, dependencies, arbitrary build flags or command paths.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"}},"required":["name","title","source"],"additionalProperties":false}},
             {"type":"function","name":"prepare_c_app","description":"Compile one complete C source on the phone and prepare an Install card for a new or verified phone-owned existing native app. No arbitrary build flags or command paths are accepted.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"}},"required":["name","title","source"],"additionalProperties":false}},
@@ -117,6 +123,13 @@ fn completed_with_apps(response: &Value, partial: String, catalog: &str) -> Resu
                             projects::list_history(name)
                         }
                     }
+                    "read_os_build" => os::info(),
+                    "show_os_note" if action.is_none() => { action=Some(Reply::OsNotes); continue; },
+                    "os_build_api" => json!({"source":os::API}),
+                    "prepare_os_note" if action.is_none() => match os::prepare(auth::field(&args,"message")?) {
+                        Ok(plan) => { action=Some(Reply::Os(plan)); continue; }
+                        Err(error) => json!({"error":error}),
+                    },
                     "native_c_api" => json!({"source":include_str!("native-c-api.md")}),
                     "native_rust_api" => json!({"source":include_str!("native-rust-api.md")}),
                     "prepare_c_app" | "prepare_rust_app" if action.is_none() => {
