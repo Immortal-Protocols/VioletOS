@@ -84,6 +84,16 @@ class TestRealFogonaExtraction(unittest.TestCase):
         cls.daily_report = verify_fogona(REPO_ROOT, FogonaConfig.daily())
         cls.minimal_report = verify_fogona(REPO_ROOT, FogonaConfig.minimal())
 
+    def test_pcc_page_is_confined_to_display_and_supervisor_in_timed_trial(self) -> None:
+        page = "mmio_0x05e56000_0x1000"
+        for report in (self.full_report, self.daily_report, self.minimal_report):
+            self.assertNotIn(page, report.graph.objects)
+        trial = verify_fogona(REPO_ROOT, FogonaConfig.pcc_trial())
+        self.assertTrue(trial.all_passed)
+        self.assertEqual(trial.graph.holders_of_object(page), {"SUPERVISOR": Rights.READ_WRITE, "DISPLAY": Rights.READ_WRITE})
+        mappings = {(e.subject, e.vaddr, e.cached, e.executable) for e in trial.graph.edges_for_object(page)}
+        self.assertEqual(mappings, {("SUPERVISOR", 0x0C0D8000, False, False), ("DISPLAY", 0x09839000, False, False)})
+
     def test_full_profile_components_and_assets(self) -> None:
         graph = self.full_report.graph
         expected_comps = {

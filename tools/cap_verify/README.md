@@ -69,6 +69,8 @@ python3 -m tools.cap_verify --profile daily --dump-graph
 python3 -m tools.cap_verify --profile minimal
 # The development image whose GPU service sets its own clock
 python3 -m tools.cap_verify --profile governor
+# The timed display trial with the optional DSPP0 mapping granted
+python3 -m tools.cap_verify --profile pcc
 
 # 4. Regenerate the CapDL (.cdl) artifact and JSON report
 python3 -m tools.cap_verify --profile full \

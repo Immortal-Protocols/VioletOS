@@ -54,6 +54,7 @@ class FogonaConfig:
     timeout_sec: int = 0
     include_dynamic_open_app: bool = True
     profile_name: str = "fogona-full"
+    pcc: bool = False
 
     @classmethod
     def full(cls) -> "FogonaConfig":
@@ -69,6 +70,11 @@ class FogonaConfig:
     def governor(cls) -> "FogonaConfig":
         """A development image whose GPU service sets its own clock."""
         return cls(gpu_governor=True, profile_name="fogona-governor")
+
+    @classmethod
+    def pcc_trial(cls) -> "FogonaConfig":
+        """A timed development image with the optional display color correction page."""
+        return cls(pcc=True, timeout_sec=45, profile_name="fogona-pcc")
 
     @classmethod
     def daily(cls) -> "FogonaConfig":
@@ -121,6 +127,8 @@ class FogonaConfig:
         if self.gpu_governor:
             m["FOGONA_GPU_GOVERNOR"] = 1
             m["FOGONA_VULKAN"] = 1
+        if self.pcc:
+            m["FOGONA_PCC"] = 1
         return m
 
 
@@ -1898,8 +1906,18 @@ class FogonaExtractor:
             return
 
         if isinstance(stmt, IfStmt):
-            # Special case: `if (d.id == OPEN_RT && net_page(d.va)) t = net_task(t);`
-            cond_val = self._eval_cond(stmt.cond, locals_int, locals_task)
+            # Model the successful optional grant, the path with the most authority.
+            # In `if (seL4_...(...)) return false;` the call itself makes the grant.
+            call = _parse_call(stmt.cond)
+            if call and call[0] == "fg_try_pcc":
+                self._run_function("fogona_supervisor.h", "fg_try_pcc")
+                cond_val = True
+            elif call and call[0] in ("seL4_CNode_Copy", "seL4_ARM_Page_Map"):
+                self._exec_simple(SimpleStmt(stmt.line, stmt.cond), locals_int, locals_cap, locals_task, locals_rights, locals_row,
+                                  context_tag=context_tag)
+                cond_val = False
+            else:
+                cond_val = self._eval_cond(stmt.cond, locals_int, locals_task)
             if cond_val:
                 self._exec_stmt(stmt.then_branch, locals_int, locals_cap, locals_task, locals_rights, locals_row, context_tag=context_tag)
             elif stmt.else_branch is not None:
@@ -2135,6 +2153,8 @@ class FogonaExtractor:
                 self.fg_modem_toc = self.window_first
             elif vname == "fg_mdss_cb3_cap":
                 self.fg_mdss_cb3_cap = self.window_first
+            elif vname == "fg_pcc_frame":
+                self.root_caps[vname] = self.window_first
             else:
                 locals_cap[vname] = self.window_first
             return
@@ -3728,6 +3748,8 @@ class FogonaExtractor:
         self._parse_static_tables()
         self._build_component_roster()
         self._run_wire()
+        if self.config.pcc:
+            self._run_function("supervisor.c", "display_canvas")
         self._add_dynamic_open_app_model()
         self._record_dynamic_and_conditional_notes()
         return self.graph
