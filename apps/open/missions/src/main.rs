@@ -135,6 +135,7 @@ impl MissionsApp {
                     self.state.error = None;
                     self.has_snapshot = true;
                     self.state.missions = missions;
+                    self.face.sync(&self.state);
                 }
                 FetchMsg::Loaded(Err(err)) => {
                     self.state.loading = false;
@@ -166,6 +167,9 @@ impl MissionsApp {
             Action::Refresh => self.start_refresh(),
             Action::RefreshBoard => self.start_board_refresh(),
             Action::SendToAgent { number, prompt } => {
+                if self.state.open_mission(number).is_none() {
+                    return;
+                }
                 self.state.started = store::mark_started(number);
                 if let Err(err) = fp::send_to_agent(&prompt) {
                     eprintln!("missions: send_to_agent failed: {err}");
