@@ -499,6 +499,8 @@ pub struct Night {
     pub on: bool,
     /// How warm, 0 to 100.
     pub warm: u8,
+    pub paused: bool,
+    pub adaptive: bool,
     pub when: When,
     pub hours: (u16, u16),
     /// Sunset and sunrise today, where the clock is; None: nobody has told the phone the time yet, or the sun does not set.
@@ -508,7 +510,7 @@ pub struct Night {
 }
 impl Default for Night {
     fn default() -> Self {
-        Night { on: false, warm: 50, when: When::Never, hours: (22 * 60, 7 * 60), sun: None, now: None, all_day: true }
+        Night { on: false, warm: 50, paused: false, adaptive: false, when: When::Never, hours: (22 * 60, 7 * 60), sun: None, now: None, all_day: true }
     }
 }
 /// "22:00-07:00", as the runtime reads it.
@@ -527,7 +529,9 @@ impl Night {
         let n = |k: &str| f.get(k).and_then(|v| v.parse::<u16>().ok());
         let set = hours_of(when);
         Night {
-            on: matches!(light.trim(), "1" | "on"),
+            on: matches!(light.trim(), "1" | "on") && n("paused") != Some(1),
+            paused: n("paused") == Some(1),
+            adaptive: n("adaptive") == Some(1),
             warm: n("warm").map_or(50, |w| w.min(100) as u8),
             when: if when.trim() == "sun" { When::Sun } else if set.is_some() { When::Hours } else { When::Never },
             hours: set.or_else(|| hours_of(hours)).unwrap_or(Night::default().hours),
@@ -546,6 +550,7 @@ impl Night {
     }
     /// What it does next by itself, or, when it does nothing by itself, that it waits for a hand.
     pub fn says(&self) -> String {
+        if self.paused { return "Paused".into(); }
         let clock = |minute: u16| crate::night::clock(minute, self.all_day);
         match (self.on, self.stretch().filter(|_| self.when != When::Sun || self.sun.is_some())) {
             (true, Some((_, to))) => format!("On until {}", clock(to)),

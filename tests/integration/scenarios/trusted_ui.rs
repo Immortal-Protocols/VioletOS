@@ -367,3 +367,17 @@ fn usb_serial_permission_is_per_app_and_distinct_from_screen_capture() {
         assert!(!w.app(app).holds(Cap::Camera));
     }
 }
+
+#[test]
+fn night_light_preferences_survive_reboot() {
+    let mut w = phone();
+    let settings = w.open_app("settings");
+    for line in ["set fp.nightAdaptive 1", "set fp.nightWhen 21:45-07:30", "set fp.nightPause 1"] {
+        assert_eq!(w.app(settings).sys(line), "ok");
+    }
+    let mut w = w.reboot();
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("get fp.nightAdaptive"), "1");
+    assert_eq!(w.app(settings).sys("get fp.nightWhen"), "21:45-07:30");
+    assert_eq!(w.app(settings).sys("get fp.nightPause"), "1");
+}

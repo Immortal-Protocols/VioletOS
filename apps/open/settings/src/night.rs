@@ -230,7 +230,7 @@ mod tests {
     use super::*;
 
     fn night(when: When) -> Night {
-        Night { when, hours: (22 * 60, 7 * 60), sun: Some((963, 492)), now: Some(842), all_day: true, warm: 45, on: false }
+        Night { when, hours: (22 * 60, 7 * 60), sun: Some((963, 492)), now: Some(842), all_day: true, warm: 45, on: false, ..Night::default() }
     }
 
     #[test]
