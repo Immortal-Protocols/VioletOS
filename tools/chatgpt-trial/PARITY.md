@@ -1,27 +1,27 @@
 # Direct ChatGPT on Violet
 
-This developer branch starts from current main and restores the previous direct-login experiment. The phone runs its OAuth client, calls the public Responses endpoint and owns the chat and app source. The Mac hosts the emulator and relays its raw network packets during development. It supplies no ChatGPT credentials or model execution.
+This developer branch starts from current main and restores the previous direct-login experiment. The phone runs its OAuth client, calls the public Responses endpoint and owns the chat and app source. In emulator development the Mac relays raw network packets. The physical SGL3 tests use the phone’s own network; USB observes and drives the screen. The Mac supplies no ChatGPT credentials or model execution.
 
 | Capability | Current implementation | What remains |
 | --- | --- | --- |
 | ChatGPT login | Pinned browser and account connection verified on the SGL3 phone | First-use browser provisioning and broader account qualification |
-| Text conversation | Physical signed-in streamed replies and recent context; account survives temporary boots | Durable conversation history and account picker |
-| Web search | Sourced answers returned through signed-in phone chat | Independent result accuracy and search-event telemetry |
+| Text conversation | Physical signed-in streamed replies; bounded account-scoped completed text survives temporary boots, explicit New chat clears it | Full conversation feature parity and broader accounts; real user logout/account switching intentionally not exercised |
+| Web search | Phone chat sourced answers, official Rust result used in the existing counter; installed-app live search separately confirmed | Broader accuracy, offline/canceled network cases and working rendered links |
 | Create an app | Signed-in phone chat created and installed Orbit Counter | Broader app and dependency coverage |
 | Edit an app | Repeated same-package edits and saved count verified on SGL3 | Broader app coverage |
 | Install | Approved disk-backed bundle installation verified on SGL3 | Broader failure and recovery qualification |
-| Project history | Local Git objects store exact Python source and project metadata after verified install; listing and approved restore available | Broader projects, interruptions and recovery qualification |
+| Project history | Real Python/C/Rust Git objects, exact source/metadata/native ELF restores after approval; data and identity survive reboot | Broader project sizes; physical interrupted-power qualification (host recovery fixtures pass) |
 | Original protection | Only matching phone-owned installed source can be replaced | Store source import and private fork setup |
 | Native games | Physical signed-in C and standard-library Rust same-project edit, exact Git restore, data and reboot continuity; emulator multi-file/Cargo components | Model-facing multi-file/dependency orchestration, broader real games and shipping tool provisioning |
 | Voice input | Prior Whisper Tiny/Base emulator probes exist | Microphone, model packaging and dictation integration |
 | Spoken replies | Existing phone audio output | Local TTS engine and model integration |
 | Device actions | Explicit Open card | Other shared phone tools and app APIs |
 | Store | Built-in phone Store works independently | Model source retrieval, release verification and mod fork registration |
-| App model calls | Local direct per-app text/search backend and consent/owner tests pass; integrated trial image being qualified | Physical requests/revocation/cancellation, structured/image inputs and native permission scope |
+| App model calls | Physical Python Ask/Search succeed without opening Agent first; separate context, Settings deny/re-ask/allow and trusted approval proven | Images/schema unsupported; native apps remain capless; in-flight revocation and real account transition coverage |
 | Device controls | Native phone control functions already exist | Expose them through the same model tools and confirmation semantics |
-| OS development | Phone installs signed updates | Build compiler, kernel and signing workflows locally |
+| OS development | Genuine phone-assembled note artifact verified without applying; existing owner updater researched; read-only SGL3 A/B images now backed up and identified | Phone OS source build/signing/chat handoff, installed fallback qualification, shared-data plan and authorized signed Try/Go Back/Keep |
 | GitHub publication | Phone has network access | Separate GitHub authentication and publication tools |
-| Memory | Recent direct chat context stays in RAM | Reuse durable phone history and define account boundaries |
+| Memory | Up to7 whole completed ordinary text pairs /64KiB, private issuer+verified-account scope; physical restart and New chat checks | Structured tool/action payloads intentionally not persisted; broader cross-account UI tests remain simulated |
 | Mac continuity | Existing pairing path remains selectable | Reconcile direct-phone and Mac history/project ownership |
 
 OpenAI's current direct sign-in flow supports text, image and file inputs. Its transcription API and audio/video inputs are unavailable on this route. Voice therefore needs local speech models or a separately authorized speech provider. No copied Mac credential can establish a phone-owned login.
@@ -87,3 +87,16 @@ The first Rust persistent-counter edit exposed old TinyCC-linking limitations fo
 Normal rustc/LLD with full matching sysroot now compiles standard-library Rust on SGL3. Signed-in chat edited the same qarustnext twice, preserved data changed while Install was pending, and restored both exact Git executables without rebuilding. Independent installed-file hashes matched original receipts. Double Restore approval produced exactly five versions. After unchanged temporary image reboot, Rust retained eight, C seven, Python eight with the searched release footer; signed-in read-only history returned Rust5/C7/Python4 versions.
 
 Tool setup still came from host USB. Current inert native-tools package is521273344bytes; all retained compiler/sysroot files match the qualified package. No source-build shipping/first-use claim. Local installed-app model backend, exclusive listener ownership, startup ref reconciliation and configured background startup have host tests and a new temporary image; live app-model QA is next. No OS candidate applied or slot writes.
+
+## Latest consolidated qualification (normal32 and isolated tooling)
+
+The preceding follow-ups are historical milestones. Current SGL3 state: normal33 RAM image, source39b43670, existing app controls Orbit8/C7/Rust8 with Git6/7/5. Sign-in is preserved; no slots written. Normal32 exact recovery is retained independently. The original full std tool package remains installed; combined atomic/incbin tooling is held off-phone.
+
+- Actual signed-in bad Rust syntax returns a useful compiler diagnostic with no pending install or saved project; a good existing project rebuild follows successfully and can be canceled. Native/Python data and Git controls stay intact.
+- Installed-app model Ask returns42, Search uses live read-only web search, and a context-isolation probe returns unknown for a main-chat marker. Settings permission changes affect subsequent opens; immediate cancellation of an already-open model channel is not claimed. Approved test prompts used the documented nonrelease bench image, followed by a normal image proving Ask still works. No credential/passcode automation occurred.
+- Native Audit compiled an offline Cargo local-dependency/std program twice on the physical phone (17.855s cold,7.025s warm), packaged it there and executed the exact normal-installed bytes (42). The Mac transported the unchanged bundle for that last install; this is not model-facing Cargo orchestration. Current normal image does not preinstall Cargo; factory tool provisioning remains a shipping gap.
+- Atomic and generic incbin compatibility pass individual actual-emulator compiler/runtime proofs without game-source rewrites. The final combined SDK is preserved but its normal emulator installer failed Storage writes before compiler tests. It is not represented as qualified or installed on SGL3.
+- Incomplete `open counter` still failed on normal32 because UI validation happened after the tool loop ended. Local39b43670 returns failed exact-match lookup as a tool result for the model to inspect/clarify;302 Agent host tests pass; physical normal33 asks which of the three actual counters, then opens the requested C Counter One at saved7 after approval. No fuzzy target choice was added.
+- Read-only SGL3 audit confirms dedicated Violet shared data, active successful A/security1, successful B/security19, valid image hashes and saved complete boot partitions. The RAM updater intentionally refuses unmatched installed-image stamps. Existing owner manifests embed their own public key and require physical per-manifest consent; production signing-key access is unnecessary. See evidence os-mod-research/READINESS.md.
+
+Explicit remaining product gaps: first-use browser/tools provisioning; multi-file/Cargo/dependency chat inputs; Store source/private Mod orchestration; attachment input; phone controls beyond Open; dictation/live voice/TTS; text follow-ups/cancellation during a build; Mac/phone history ownership reconciliation; signed-in OS build/signing/updater handoff and trial qualification. Existing paired functionality does not imply those direct-account routes exist. No publication or external account actions are authorized or tested.

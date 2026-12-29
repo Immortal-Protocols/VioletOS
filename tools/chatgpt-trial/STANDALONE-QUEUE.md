@@ -5,7 +5,7 @@ Branch: work/phone-git-probe. Only SGL3, direct device tools. Preserve account, 
 
 ## Current state
 
-- Physical SGL3 normal32 RAM build, session 6731777883815 at 0x05100000, signed in. Normal test-prompt mode is off. Orbit qaorbit8/history6; C qacnext7/history7; Rust qarustnext8/history5. Only disposable QA projects changed. Both installed Violet slots untouched; active A and both recorded successful/bootable.
+- Physical SGL3 normal33 RAM build, session 6736219831313 at 0x05100000, signed in. Normal test-prompt mode is off. Orbit qaorbit8/history6; C qacnext7/history7; Rust qarustnext8/history5. Only disposable QA projects changed. Both installed Violet slots untouched; active A and both recorded successful/bootable.
 - Parser, source ownership, Python Git, C and Rust integration committed locally through 10dd84b9. No merge/push. Native Tools package contains verified C/Rust assets, initially provisioned by Mac USB; generated app compile/package/install ran on phone.
 
 ## Active order
@@ -148,3 +148,22 @@ Current action: build-only artifact evidence is complete; all installation gates
 - Combined atomic/incbin SDK is frozen off-phone:521011200B SHA180fc61890a84f8318f21a7df1179844ddaec44fcbbd08903a905525d4e86d56. Component atomic and incbin guest proofs pass individually. Combined normal emulator install hit Storage write failures before compiler tests, so combined package is not claimed tested. Old proven std SDK remains installed on SGL3.
 
 - OS read-only inventory completed. Dedicated Violet data ownership; UFS bootLUN1; flags unchanged Aactive/bothsuccessful/bothbootable. Both96MiB boot partitions backed up without private-data reads. Valid self-hashed A security1/payload19,017,728B SHA c96e98d5...63e2dd; B security19/payload18,956,288B SHA a419bed3...113568. From installed A, OTA would replace distinct B19. Exact normal32 restored healthy session6731777883815. Public receipt os-mod-research/slot-image-identities.json; full readiness report updated. Fresh installed-fallback boot and signature/build integration remain unproven; no slot writes.
+
+## Completion-case status after normal32
+
+| Check | Result | Concrete remaining work |
+| --- | --- | --- |
+|1 First use/auth|Partial physical + host fixtures|Current image was lab-provisioned. Fresh shipping kit/browser provisioning needs a blank isolated rehearsal. Real logout/account swap intentionally avoided; refresh/account races covered with fakes.|
+|2 Targeting|Explicit targets/background switch pass; ambiguity failed|39b43670 returns invalid exact opens to tool loop; normal33 physical retest underway. No fuzzy target selection.|
+|3 Concurrent/cancel|Partial|Install/Restore cancel, background target and duplicate approval pass. Chat UI has no build Stop/concurrent follow-up path; that requires distinct UI/work ownership work.|
+|4 Search/app|Primary physical pass; partial negatives|Official release verified and rendered in same persistent app; installed-app search telemetry confirmed. Full unavailable-page/offline matrix incomplete.|
+|5 Attachments|Blocked by absent input contract|No attachment project tool/UI exists in this trial; multi-file assets outside current source-string API.|
+|6 Python/C/Rust lifecycle|Primary physical pass|Same IDs, saved data, two edits, exact Git restores, reboot and failure/retry proven. No Preview stage in standalone UI.|
+|7 Store game/chat|Blocked by absent import/project API|Tool-only real-game proofs are separate. Parent assigned focused generic project/Store design to helper; no per-game rewrite.|
+|8 Failure/provisioning|Partial|Full slots clean refusal and same-ID update, compiler errors/retry, permissions and host interrupted-install checkpoints pass. Combined SDK emulator install has real Storage-write blocker; no phone rollout.|
+|9 App model/ownership|Physical Ask/Search/scope/deny/reask/allow pass; partial parity|In-flight revocation, export/reimport and paired/standalone reconciliation not proven. Native capless apps cannot request model directly.|
+|10 OS lifecycle|Build-only and read-only inventory pass; installation gated|A/B exact images backed up; signing route understood. On-phone signing/chat handoff, fresh fallback health, shared-data compatibility and signed Try/Keep/Back remain gated.|
+|11 Performance|Measured actual Cargo builds and repeated lifecycle|Cold17.855s/warm7.025s fixed physical sample; full stress/memory/storage-growth matrix not measured. SDK/browser first provisioning still Mac-driven.|
+|12 Full rehearsal|Partial, not shipping claim|Coherent normal image runs preserved app/chat/history/model routes. Fresh first-use, missing capability implementations and OS gates prevent full autonomous Mac replacement claim.|
+
+-39b43670 physical normal33 targeting closed: fresh `open counter` asks among actual Orbit/C/Rust Counter titles. Follow-up C Counter One offers correct Open card; approval launches existing qacnext at7. No fuzzy resolver, install or counter tap.302 Agent host tests pass. Current normal33 bootSHA5faf8587600ad17dce824bd06002f04d1e775672c8624a5c0dea7ad4e947cd95; source/artifacts preserved build/recovery-normal33. Session6736219831313; both installed slots untouched.
