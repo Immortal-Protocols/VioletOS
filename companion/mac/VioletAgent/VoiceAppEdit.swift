@@ -169,7 +169,7 @@ enum VoiceAppEdit {
                   let installed = try history.installedVoiceProject(package: package, phone: peer,
                       digest: digest, confirmedPromotion: false),
                   installed.id == project, installed.creation == .fork,
-                  let checkpoint = installed.currentCheckpoint, checkpoint == sourceCheckpoint,
+                  let checkpoint = installed.installedRevisions[peer], installed.currentCheckpoint == sourceCheckpoint,
                   try history.registeredModCandidates(original: original, sourceDigest: originalDigest).map(\.id) == [project]
             else { throw BuildCardHistory.Failure.staleBuild }
             installedFork = InstalledFork(checkpoint: checkpoint, digest: digest)
