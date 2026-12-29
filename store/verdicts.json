@@ -1,1 +1,18 @@
-{"sequence":1,"reviewed":[],"revoked":[]}
+{
+  "sequence": 2,
+  "reviewed": [
+    {
+      "date": "2026-12-29",
+      "docker": {
+        "builder_sha256": "d70fef080c37ed86c663ce88ce95757db06ad6dccfd2e8ced1ccc4a6468cee57",
+        "owner_id": 1668967,
+        "rebuild_sha256": "f41f733cf0462e6831f0bd0a3e5084730548b9eb685f687453ac08ec99d0f9ab",
+        "source_commit": "c62965f6fe5125fab75e768bb8823da4db09059d",
+        "tag": "v0.4.0"
+      },
+      "repo_id": 1515757698,
+      "sha256": "f41f733cf0462e6831f0bd0a3e5084730548b9eb685f687453ac08ec99d0f9ab"
+    }
+  ],
+  "revoked": []
+}
