@@ -32,7 +32,6 @@ import re
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import traceback
 import urllib.parse
@@ -52,7 +51,6 @@ from ui_eval_harness import (
     EmulatorControlClient,
     FogonaDeviceClient,
     MacAXClient,
-    MacAXError,
     WaitTimeoutError,
     decode_png_rgb,
     encode_png_rgb,
@@ -390,28 +388,6 @@ class ExtendedEmulatorClient(EmulatorControlClient):
     def input_tap(self, x: int, y: int, *, hold_ms: int = 60) -> Dict[str, Any]:
         return self.post_json("/v1/input/tap", {"x": int(x), "y": int(y), "holdMs": int(hold_ms)})
 
-    def input_swipe(
-        self,
-        x0: int,
-        y0: int,
-        x1: int,
-        y1: int,
-        *,
-        duration_ms: int = 240,
-        steps: int = 8,
-    ) -> Dict[str, Any]:
-        return self.post_json(
-            "/v1/input/swipe",
-            {
-                "x0": int(x0),
-                "y0": int(y0),
-                "x1": int(x1),
-                "y1": int(y1),
-                "durationMs": int(duration_ms),
-                "steps": int(steps),
-            },
-        )
-
     def logs(self, *, lines: int = 200) -> Dict[str, Any]:
         qs = urllib.parse.urlencode({"lines": lines})
         return self.get_json(f"/v1/logs?{qs}")
@@ -485,14 +461,6 @@ class ExtendedFogonaClient(FogonaDeviceClient):
     def swipe_home(self) -> None:
         """Swipe up from the bottom gesture bar on physical Fogona to return Home."""
         self.swipe(360, 1575, 360, 1080, steps=6, duration_ms=180)
-
-    def scroll_home_to_top(self) -> None:
-        """Return to Home on physical Fogona without triggering top pull-down Search."""
-        self.swipe_home()
-        time.sleep(0.45)
-        # Second swipe_home dismisses Search/overlay if Home was already showing Search
-        self.swipe_home()
-        time.sleep(0.45)
 
     def screenshot_bytes(self, out_path: Path) -> bytes:
         self.screenshot(out_path)
