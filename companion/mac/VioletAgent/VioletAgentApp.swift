@@ -82,6 +82,13 @@ struct VioletAgentApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 980, height: 760)
         .windowResizability(.contentMinSize)
+        .commands { ProblemReportCommands() }
+        Window("Report a Problem", id: "problem-report") {
+            ProblemReportView()
+        }
+        .defaultSize(width: 610, height: 700)
+        .windowResizability(.contentMinSize)
+        .restorationBehavior(.disabled)
         Settings {
             HostPrivacySettings()
                 .defaultAppStorage(AgentIsolation.defaults)
