@@ -34,7 +34,7 @@
 //! screen or the system: edge.rs asks it, and does what was chosen.
 use crate::{
     draw::{words, BLACK, T14},
-    lit::{self, Light, Lit},
+    lit::{self, Is, Lit, Look, Page},
     signs,
 };
 use violet::{
@@ -51,7 +51,7 @@ use violet::{
 };
 
 /// What it holds: the word, its sign, and the word the agent is told it by (`ui.agent`, agent/src/told.rs). (Other has a keyboard: what one gets is said at once.)
-pub const HOLDS: [(&str, &str, &str); 4] = [("Talk", "mic", "talk"), ("Build", "build", "build"), ("Mod", "pen", "mod"), ("Other", "keys", "write")];
+pub const HOLDS: [(&str, &str, &str); 4] = [("Talk", "mic", "talk"), ("Build", "build", "build"), ("Mod", "fork", "mod"), ("Other", "keys", "write")];
 /// Where each stands, between its sign and its word: on one arc (its middle 864 down, 216 from there), as far from one to the next everywhere.
 const AT: [(f32, f32); 4] = [(64.5, 681.5), (139.5, 652.0), (220.5, 652.0), (295.5, 681.5)];
 /// The round of the inner two and of the outer two: how large, and where its middle is from there, outwards and down; how softly all of it runs together; the body (its middle, how wide, how high), and her ring in it.
@@ -71,6 +71,16 @@ const UNDER: f32 = 84.0;
 /// How much lower the four stand as long as it opens; and how much higher the one that is meant.
 const LOWER: f32 = 34.0;
 const RISES_BY: f32 = 5.0;
+/// So little of her way out of the glass nothing of her button is above its edge, whatever it is.
+const UNSEEN: f32 = 0.07;
+/// How much lower a drop's middle is that stands on the glass's edge (lit.rs `Is::Drop`); and the gap round a tile: as between two of Home's.
+const SITS_LOW: f32 = 13.0;
+const GAP: f32 = 4.0;
+/// From 0 to 1, with no corner at either end.
+fn soft(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    v * v * v * (v * (v * 6.0 - 15.0) + 10.0)
+}
 /// A finger this near to the drop's middle is on it.
 const ON_DROP: f32 = 42.0;
 /// A thumb this near to one means that one; and nearer than this to her ring it is on that.
@@ -233,9 +243,11 @@ pub struct Thumb {
     /// Her ring, of as many grains as in the control center, and its clock.
     her: ring::Ring,
     clock: f64,
-    /// How she lights the black she sits in (lit.rs), and whether the pages are dark.
-    lit: Option<&'static Light>,
-    night: bool,
+    /// What the button is and how she lights it (lit.rs), and what the page under it is made of.
+    lit: Option<&'static Look>,
+    page_is: Page,
+    /// What it is next, once what stands there now has gone into the glass.
+    next: Option<Option<&'static Look>>,
     /// All of it as it was drawn last: where it reached up to.
     top: i32,
     drawn: Option<[i32; 13]>,
@@ -243,7 +255,7 @@ pub struct Thumb {
 impl Default for Thumb {
     fn default() -> Self {
         let still = || Motion::at(0.0);
-        Thumb { sits: still(), on: false, come: still(), page: still(), all: still(), swell: [still(); 4], gives: still(), means: None, chose: None, below: false, pull: None, base: DROP, foot: (0.0, 1.0), finger: None, opened: false, her: ring::Ring::settled(ring::TALK_POINTS, ring::Mode::Sits, 0.0), clock: 0.0, lit: None, night: false, top: 1600, drawn: None }
+        Thumb { sits: still(), on: false, come: still(), page: still(), all: still(), swell: [still(); 4], gives: still(), means: None, chose: None, below: false, pull: None, base: DROP, foot: (0.0, 1.0), finger: None, opened: false, her: ring::Ring::settled(ring::TALK_POINTS, ring::Mode::Sits, 0.0), clock: 0.0, lit: None, next: None, page_is: Page { ground: dark::WHITE, tile: violet::faceplate::studio::TILE, ink: BLACK, night: false }, top: 1600, drawn: None }
     }
 }
 
@@ -273,16 +285,26 @@ impl Thumb {
     }
     /// She sits at the foot from now on, or goes into the glass. (Open she stays: then it is where she goes when she closes.)
     pub fn sit(&mut self, there: bool, still: bool) {
-        let to = if there || self.on && self.come.target > 0.0 { 1.0 } else { 0.0 };
+        // (the last of its way is under the glass's edge, where nobody waits for it)
+        if let Some(next) = self.next.take_if(|_| self.sits.value < UNSEEN && !self.on && self.pull.is_none()) {
+            self.sits.set(self.sits.value);
+            self.lights(next, self.page_is);
+        }
+        let to = if there && self.next.is_none() || self.on && self.come.target > 0.0 { 1.0 } else { 0.0 };
         if self.sits.target == to || self.chose.is_some() {
             return;
         }
         if still { self.sits.set(to) } else { self.sits.aim(to) }
     }
-    /// From now on she lights the black she sits in in this way, or does not; and over dark pages, or light ones.
-    pub fn lights(&mut self, lit: Option<&'static Light>, night: bool) {
-        if (self.lit, self.night) != (lit, night) {
-            (self.lit, self.night, self.drawn) = (lit, night, None);
+    /// The same, for whoever is looking: what stands there goes into the glass as what it is, and the other comes out of it. (Taken off, a tile was a black round for one picture, and then sank.)
+    pub fn wears(&mut self, lit: Option<&'static Look>, page: Page, still: bool) {
+        self.next = (self.lit != lit && self.is() && !still).then_some(lit);
+        self.lights(if self.next.is_some() { self.lit } else { lit }, page);
+    }
+    /// From now on the button is this, or plain black; on such a page.
+    pub fn lights(&mut self, lit: Option<&'static Look>, page: Page) {
+        if (self.lit, self.page_is) != (lit, page) {
+            (self.lit, self.page_is, self.drawn) = (lit, page, None);
         }
     }
     /// She is there, and her ring moves: so many pictures of it a second are wanted (`BEAT`). Not for somebody who wants less movement.
@@ -292,7 +314,7 @@ impl Thumb {
     /// All of it is gone at once, the drop too.
     pub fn gone(&mut self) {
         let was = std::mem::take(self);
-        *self = Thumb { top: was.top, drawn: was.drawn, her: was.her, clock: was.clock, below: was.below, lit: was.lit, night: was.night, ..std::mem::take(self) };
+        *self = Thumb { top: was.top, drawn: was.drawn, her: was.her, clock: was.clock, below: was.below, lit: was.next.unwrap_or(was.lit), page_is: was.page_is, ..std::mem::take(self) };
     }
     /// The side key is held, or a finger is on the drop: it opens; and held again it closes.
     pub fn called(&mut self, still: bool) -> bool {
@@ -322,6 +344,12 @@ impl Thumb {
         for m in [&mut self.come, &mut self.page] {
             if still { m.set(0.0) } else { m.aim(0.0) }
         }
+    }
+    /// What was chosen opens nothing: it closes, the way it always does.
+    pub fn goes_back(&mut self, still: bool) {
+        self.chose = None;
+        self.all.set(0.0);
+        self.goes(still);
     }
     /// A finger comes down on the drop: it opens under it at once, and the same finger may slide on.
     pub fn taken(&mut self, x: f32, y: f32, still: bool) -> bool {
@@ -492,7 +520,7 @@ impl Thumb {
         }
     }
     pub fn moving(&self) -> bool {
-        self.sits.moving() || self.gives.moving() || self.pull.is_some_and(|p| p.high.moving()) || self.on && (self.come.moving() || self.page.moving() || self.all.moving() || self.swell.iter().any(Motion::moving))
+        self.next.is_some() && !self.on || self.sits.moving() || self.gives.moving() || self.pull.is_some_and(|p| p.high.moving()) || self.on && (self.come.moving() || self.page.moving() || self.all.moving() || self.swell.iter().any(Motion::moving))
     }
     /// One was chosen: the black is on its way over all of the glass, and what is opened waits under it.
     pub fn runs(&self) -> bool {
@@ -514,15 +542,34 @@ impl Thumb {
             }
             return l;
         }
-        let (x0, y0, r0) = self.base;
+        let is = self.is_what();
+        let (x0, mut y0, mut r0) = self.base;
         let (u, f, under) = (self.come.value.clamp(0.0, 1.0), self.all.value.clamp(0.0, 1.0), self.under());
         let k = lands(u);
+        // (what it is at rest turns into her own body while that is small)
+        let (mut corner, mut turns) = (None, 0.0);
+        match is {
+            Is::Drop => (y0, r0) = (y0 + SITS_LOW + 3.0 * self.gives.value, 26.0),
+            // (never a dot in the middle of her ring, which would be an eye: the black is as large as that from the first moment, and there by and by)
+            Is::Bare => r0 *= 0.56 + 0.44 * soft(u / 0.24),
+            Is::Tile => {
+                let g = soft(u / 0.34);
+                (r0, corner) = (22.0, (g < 1.0).then_some((16.0, 2.4 - 0.4 * g)));
+                turns = g;
+            }
+            Is::Round | Is::Hole => {}
+        }
         let (bx, by, bw, bh) = BODY;
-        let (in_, give) = (under * UNDER, 3.0 * self.gives.value);
+        let (in_, give) = (under * UNDER, if is == Is::Round || is == Is::Hole { 3.0 * self.gives.value } else { 0.0 });
         let y = mix(mix(y0, by, k) + in_, 400.0, f);
         let bx = mix(x0, bx, k);
         let (w, h) = (mix(mix(2.0 * r0, bw, k), 400.0, f) - give, mix(mix(2.0 * r0, bh, k), 872.0, f) - give);
-        let mut l = Liquid::new(Part::pill_bent(bx, y, w, h, mix(h / 2.0, 50.0, f), mix(2.0, 2.64, f)), 60.0);
+        let body = match corner {
+            _ if is == Is::Bare && self.fills() == 0.0 => Part::disc(bx, y, -4.0),
+            Some((round, bend)) => Part::pill_bent(bx, y, w, h, mix(round, h / 2.0, turns), bend),
+            None => Part::pill_bent(bx, y, w, h, mix(h / 2.0, 50.0, f), mix(2.0, 2.64, f)),
+        };
+        let mut l = Liquid::new(body, 60.0);
         // (as it runs over the glass the round of each stays until the body has grown past it: the black only gets more, and none of the words is cut by it as it goes)
         let there = parts(u) * (1.0 - smooth(0.86, 0.98, f));
         if there > 0.02 {
@@ -537,8 +584,11 @@ impl Thumb {
         let holds = 44.0 * smooth(0.02, 0.3, under) * (1.0 - smooth(0.74, 0.92, under));
         // (and what was pulled up lets go of it as it opens)
         let holds = holds.max(self.foot.0 * (1.0 - smooth(0.0, 0.3, u)));
-        if holds > 0.4 && f < 0.02 {
-            l.add(Part::edge(Side::Foot, |_| 0.0).runs(holds, holds));
+        // (a drop is one with it as long as it rests)
+        let stands = if is == Is::Drop { 1.0 - smooth(0.0, 0.34, u) } else { 0.0 };
+        let (holds, sunk) = if stands > 0.02 { ((58.0 + 10.0 * self.gives.value) * stands * (1.0 - smooth(0.74, 0.92, under)), 26.0 * (1.0 - stands)) } else { (holds, 0.0) };
+        if holds > 0.4 && f < 0.02 && !matches!(is, Is::Bare | Is::Tile) {
+            l.add(Part::edge(Side::Foot, |_| -sunk).runs(holds, holds));
         }
         l
     }
@@ -546,7 +596,7 @@ impl Thumb {
     /// How much of its light the page behind it keeps, of 256: a light one four fifths, a dark one (`night`) a little more than half, as behind all that lies over a page (faceplate/afar.rs). (It is composed anew wherever that is another: so it goes in whole steps, and none is lost on a hair.)
     pub fn keeps(&self, night: bool) -> i32 {
         let k = if self.on || self.pull.is_some() { self.page.value.clamp(0.0, 1.0) } else { 0.0 };
-        256 - (256.0 * if night { afar::UNDER.1 } else { afar::UNDER.0 } * k).round() as i32
+        afar::keeps(k, night)
     }
     /// How much of anything larger than her drop is out there, 0 to 1: as much as there is of the shade.
     pub fn out(&self) -> f32 {
@@ -579,7 +629,10 @@ impl Thumb {
             all
         });
         if now != self.drawn {
-            let top = if self.is() { ((self.liquid().bounds()[1] - 1.0) * SCALE).floor().clamp(0.0, 1600.0) as i32 } else { 1600 };
+            let gap = if self.is_what() == Is::Tile { GAP * self.beside() } else { 0.0 };
+            let top = if self.is() { ((self.liquid().bounds()[1] - 1.0 - gap) * SCALE).floor().clamp(0.0, 1600.0) as i32 } else { 1600 };
+            // (and as far as what is round it)
+            let top = if self.is() && matches!(self.is_what(), Is::Bare | Is::Tile) { top.min(((self.ring_at().1 - 29.0) * SCALE) as i32) } else { top };
             let from = top.min(self.top);
             (self.drawn, self.top) = (now, top);
             return if from < 1600 { Rect::new(0, from, 720, 1600) } else { Rect::new(0, 0, 0, 0) };
@@ -588,13 +641,18 @@ impl Thumb {
         let (x, y) = ((x * SCALE) as i32, (y * SCALE) as i32);
         if self.lives() && beaten && self.all.value < 0.3 {
             // (and as far as what she lights, where that is seen)
-            let half = if self.glows() > 0.0 { lit::HALF } else { RING_HALF };
+            let half = if self.glows() > 0.0 { lit::half(self.is_what()) } else { RING_HALF };
             Rect::new(x - half, y - half, x + half, (y + half).min(1600))
         } else { Rect::new(0, 0, 0, 0) }
     }
     /// How much of its way out of the glass's foot it still has before it, 0 to 1: it lands as all of it does.
     fn under(&self) -> f32 {
         1.0 - lands(self.sits.value)
+    }
+    /// Where her ring is (for a test).
+    #[cfg(test)]
+    pub fn lamp_at(&self) -> (f32, f32) {
+        self.ring_at()
     }
     /// Where her soft light is (for a test).
     #[cfg(test)]
@@ -615,6 +673,27 @@ impl Thumb {
         let (k, (x, y), from) = (parts(self.come.value), AT[i], self.ring_at().0);
         (from + (x - from) * k, y + LOWER * (1.0 - k) + self.under() * UNDER - RISES_BY * self.swell[i].value)
     }
+    /// What the button is, as long as she sits in it or opens out of it.
+    fn is_what(&self) -> Is {
+        self.lit.filter(|_| self.pull.is_none() && self.base == DROP).map_or(Is::Round, |l| l.is)
+    }
+    /// How much of what is round it at rest is still there: a tile's gap, her dust on the page.
+    fn beside(&self) -> f32 {
+        1.0 - soft(self.come.value / 0.3)
+    }
+    /// How much of the black there is where only she was.
+    fn fills(&self) -> f32 {
+        soft(self.come.value / 0.10)
+    }
+    /// How large her ring is, and how much of it one sees.
+    fn her_size(&self) -> (f32, f32) {
+        let (u, mix) = (self.come.value, |a: f32, b: f32, k: f32| a + (b - a) * k);
+        match self.is_what() {
+            Is::Bare => (mix(47.0, HER.2, lands(u)), 1.0),
+            Is::Hole => { let up = self.gives.value; (mix(33.0 + 8.0 * up, HER.2, soft(u / 0.4)), mix(0.62 + 0.38 * up, 1.0, soft(u / 0.3))) }
+            _ => (HER.2, 1.0),
+        }
+    }
     /// How much of what she lights there is: all of it in the drop, none once she opens (or is pulled up from below: then she is no drop).
     fn glows(&self) -> f32 {
         if self.lit.is_some() && self.pull.is_none() && self.base == DROP { 1.0 - smooth(0.0, 0.45, self.come.value) } else { 0.0 }
@@ -625,7 +704,10 @@ impl Thumb {
             let (x, y, _) = p.head();
             return (x, y);
         }
-        let ((x, y, _), k) = (self.base, lands(self.come.value));
+        let ((x, mut y, _), k) = (self.base, lands(self.come.value));
+        if self.is_what() == Is::Drop {
+            y += SITS_LOW - 1.0 + 3.0 * self.gives.value;
+        }
         (x + (HER.0 - x) * k, y + (HER.1 - y) * k + self.under() * UNDER)
     }
     /// What stands in it, on black: the four, each a sign and its word under it, and her ring. As much of it is there as there is black round it.
@@ -638,8 +720,21 @@ impl Thumb {
         cv.set_clip(r);
         let (u, gone) = (self.come.value, 1.0 - smooth(0.0, 0.3, self.all.value));
         // (in one of the looks she sits in grey: that is black again before there is anything else in it)
-        let (ground, ink) = self.lit.filter(|_| self.glows() > 0.0).map_or((0.0, 1.0), |l| l.ground(self.night, smooth(0.0, 0.45, u)));
-        cv.fill(r, lit::grey(ground));
+        let (ground, ink) = self.lit.filter(|_| self.glows() > 0.0).map_or((0.0, 1.0), |l| l.ground(self.page_is.night, smooth(0.0, 0.45, u)));
+        let is = self.is_what();
+        // (a tile has the tone of Home's, a little deeper under a finger, and her dust their ink)
+        let (paper, dusts) = if is == Is::Tile && self.glows() > 0.0 {
+            let Page { tile, ink, .. } = self.page_is;
+            {
+                // (she is in the ink that stands out from it, and never as grey as that: there was one picture in which she was not to be seen)
+                let opens = soft(u / 0.20);
+                let paper = violet::mix(violet::mix(tile, ink, 0.05 * self.gives.value), BLACK, opens) | BLACK;
+                (paper, if paper >> 8 & 255 > 0x78 { ink } else { dark::WHITE } | BLACK)
+            }
+        } else {
+            (lit::grey(ground), if ink == 1.0 { dark::WHITE } else { lit::grey(ink) })
+        };
+        cv.fill(r, paper);
         let up = -(FROM as f32) / SCALE;
         let there = smooth(0.6, 1.0, u) * gone;
         if there > 0.01 {
@@ -652,26 +747,26 @@ impl Thumb {
             Some(p) => p.ring(),
             None => smooth(0.2, 0.8, self.sits.value) * gone * (self.foot.1 + (1.0 - self.foot.1) * smooth(0.0, 0.3, u)),
         };
-        if self.glows() * hers > 0.004 {
+        if self.glows() * hers > 0.004 && self.lit.is_some_and(|l| l.is_lit()) {
             let ((x, y), come) = (self.ring_at(), smooth(0.2, 0.8, self.sits.value));
             // (at rest it is worked out once; as she comes, is pressed or opens the rim goes with the black, and is gone before that has grown)
             let rests = u == 0.0 && self.sits.value == 1.0 && self.gives.value == 0.0;
             let black = (!rests).then(|| self.liquid());
-            let moves = black.as_ref().map(|black| lit::Moves { pressed: self.gives.value, pool: self.glows() * come, rim: (1.0 - smooth(0.0, 0.14, u)) * smooth(0.55, 1.0, self.sits.value), black });
+            let moves = black.as_ref().map(|black| lit::Moves { pressed: self.gives.value, pool: self.glows() * come, rim: (1.0 - smooth(0.0, 0.14, u)) * smooth(0.55, 1.0, self.sits.value), cut: (1.0 - 0.55 * self.gives.value) * self.beside(), black });
             if let Some(look) = self.lit {
-                light.take_if(|l| !l.is(look));
-                light.get_or_insert_with(|| Lit::new(look, DROP.2)).draw(cv, (x * SCALE, (y + up) * SCALE), self.her.lamp(), FROM as f32, ground, moves);
+                light.take_if(|l| !l.is(look, self.page_is.night));
+                light.get_or_insert_with(|| {
+                    // (as it stands at rest)
+                    let rests = Thumb { lit: self.lit, sits: Motion::at(1.0), ..Thumb::default() };
+                    let (black, (hx, hy)) = (rests.liquid(), rests.ring_at());
+                    Lit::new(look, self.page_is.night, |x, y| -black.at(hx + x, hy + y))
+                }).draw(cv, (x * SCALE, (y + up) * SCALE), self.her.lamp(), FROM as f32, ground, moves);
             }
         }
         if hers > 0.01 {
             let (x, y) = self.ring_at();
-            // (where only her light is to be seen her dust is there again as she opens)
-            let dust = self.lit.filter(|_| self.glows() > 0.0).map_or(1.0, |l| l.ring + (1.0 - l.ring) * smooth(0.0, 0.4, u));
-            if dust == 1.0 {
-                self.her.draw(cv, x, y + up, HER.2, violet::mix(lit::grey(ground), if ink == 1.0 { dark::WHITE } else { lit::grey(ink) }, hers) | BLACK);
-            } else {
-                self.her.draw_faint(cv, x, y + up, HER.2, dark::WHITE, hers * dust);
-            }
+            let (size, seen) = self.her_size();
+            self.her.draw(cv, x, y + up, size, violet::mix(paper, dusts, hers * seen) | BLACK);
         }
         cv.reset_clip();
     }
@@ -680,7 +775,27 @@ impl Thumb {
         if !self.is() || r.y1 <= self.top {
             return;
         }
-        crate::beside::lay(&self.liquid(), cv, (0, FROM), out, r);
+        let (is, liquid) = (self.is_what(), self.liquid());
+        // (the gap round a tile: the page's own ground, as between Home's)
+        if is == Is::Tile && self.beside() > 0.01 {
+            let mut gap = self.liquid();
+            gap.grown = GAP * self.beside();
+            crate::beside::lay_in(&gap, &Canvas::new(1, 1), (0, -9), self.page_is.ground, out, r);
+        }
+        crate::beside::lay(&liquid, cv, (0, FROM), out, r);
+        // (where there is no black yet her dust is on the page, in its ink, as much of that as the picture has white there; and where there is, it is white. Until all of the black is there it is that which more of it is)
+        if is == Is::Bare && self.beside() > 0.0 {
+            let ((x, y), half, ink, fills) = (self.ring_at(), 68, self.page_is.ink, (self.fills() * 256.0) as u32);
+            let on = Rect::new((x * SCALE) as i32 - half, (y * SCALE) as i32 - half, (x * SCALE) as i32 + half, (y * SCALE) as i32 + half).intersect(r).intersect(Rect::new(0, FROM, 720, 1600));
+            for y in on.y0..on.y1 {
+                for x in on.x0..on.x1 {
+                    let (d, there) = (&mut out[(y * 720 + x) as usize], cv.px[((y - FROM) * 720 + x) as usize] & 255);
+                    let black = (*d >> 24) * fills >> 8;
+                    let dust = if black > 127 { dark::WHITE } else { ink };
+                    *d = there + black * (255 - there) / 255 << 24 | [16, 8, 0].map(|n| (dust >> n & 255) * there / 255 << n).into_iter().sum::<u32>();
+                }
+            }
+        }
     }
 }
 

@@ -14,12 +14,13 @@ What the phone has to say runs out of the black of its glass and goes back into 
 | [controls.rs](src/controls.rs) | what can stand in the control center, what a touch on it does, and where each stands: one setting |
 | [arrange.rs](src/arrange.rs), [gallery.rs](src/gallery.rs) | it is put together another way; the page of all there are |
 | [thumb.rs](src/thumb.rs) | Violet at the thumb, for who has that from the OS Store: a drop at the foot of Home with her ring in it, and what it opens into |
-| [lit.rs](src/lit.rs) | her own light on the black she sits in there, for who has that from the OS Store (`fp.button`): round her (`lit`, 972), and five more ways it goes (canvas 1019 to 1029): the light alone (`glow`), all outside her line (`brim`), once round the edge (`turn`), on the side across from her (`across`), and on grey by day (`day`). One function and a row of numbers for each; laid into the picture of her ring, so at rest it makes no picture more |
+| [lit.rs](src/lit.rs) | what her button is there and how she lights it, for who has that from the OS Store (`fp.button`). Her light: round her (`lit`, 972), all outside her line (`brim`), once round the edge (`turn`), on the side across from her (`across`), on grey by day (`day`; canvas 1019 to 1029). What it is: a drop on the glass's edge (`drop`), only her dust on the page (`bare`), a tile as Home's (`tile`), a hole in the page (`hole`; 1058 to 1062): each turns into her own body as she opens (thumb.rs `liquid`). All of it is laid into the picture of her ring, so at rest it makes no picture more |
 | [card.rs](src/card.rs) | what hangs from it: a word, a message, a question, a work with its steps, the volume; one part in five sizes |
+| [carried.rs](src/carried.rs) | what is written on a card, or in the island, as long as its black is on its way: it goes with that |
 | [panel.rs](src/panel.rs) | what stands in that: the search, four keys, light and sound, what lies there; Violet's ring under them |
 | [signs.rs](src/signs.rs) | its signs, drawn as shapes by their distance: sharp at any size, half on while a switch turns |
 | [whole.rs](src/whole.rs) | for the tests: the glass as the phone puts it together, the page under it |
-| [see.rs](src/see.rs) | what Violet does on the page: where the soft blur is while she looks (the system lays it: [fog.rs](../../../runtime/open/fog.rs)), a soft round mark where she touches |
+| [see.rs](src/see.rs) | what Violet does on the page: it gets darker for a breath while she looks, a soft round mark where she touches; and for whoever has it so (`fp.behind`) how far out of focus the page is (the system lays that: [fog.rs](../../../runtime/open/fog.rs)) |
 | [draw.rs](src/draw.rs) | its colours, and how it is laid down |
 | [phone.rs](src/phone.rs) | what it asks the phone and has it do, on a thread of its own |
 | [glass.rs](src/glass.rs) | its two pictures, the frames, and where they lie |
@@ -82,7 +83,7 @@ down, and goes 1.2 s after that. At an end the card stretches with its line (`Li
 
 ## What it stands on
 
-It is black over every page, as the glass is. On a dark one nothing runs along its edge (a line of one pixel did until 28 December). Whether a page is dark (`top ground`, under 56 of 255) it asks for the milk and the shade behind, and again when another app comes in front of what stands there, and when the page under the control center has turned dark or light.
+It is black over every page, as the glass is. On a dark one nothing runs along its edge (a line of one pixel did until 28 December). Whether a page is dark (`top ground`, under 56 of 255) it asks for the shade behind, and again when another app comes in front of what stands there, and when the page under the control center has turned dark or light.
 
 What stands on it is lighter by the one scale of the whole system (`faceplate::dark`): #171717 a box, #232323 a key, #303030 one that is pressed. A key answers the finger as every key does (`faceplate::touch`), and words come one by one (`faceplate::words`).
 
@@ -108,9 +109,10 @@ the glass is black and the page is in front it comes out of the black in 0.4 s, 
 (`home search`), and its field goes there as one: touched, it goes to where Home has its field, everything else gives way, Home opens its search under the black and says so (`foot 0`), and the black's edge uncovers the one over the other, to the pixel ([find.rs](src/find.rs)). The moon, held, grows into the slider for how warm the night is. There is no
 clock in it: the time stands beside the camera again as soon as it is pushed up.
 
-**It lies still, and comes into focus all at once** (591). The search, the keys and the lines are in the black from the first moment on, each in its place, and none of them ever
-moves. With how far it is pulled all of it together gets clear: out of focus and dark at a third of the way, sharp and with all its light at 92 % of it (`Cloth::clear`), and it goes the way it came. Along the edge there is a clean line of
-black, 2.5 thick, and right behind it everything is as clear as anywhere else (`draw::Rim`, `CLEAN`; `all_of_it_has_one_focus_wherever_the_edge_is`): it got its light over ten points from the edge on, which looked like a blur that ran along with that (28 December). **Violet's ring is never out of focus and never pale**: the edge uncovers it as it is. The page behind goes out of focus in the same measure, and nothing anywhere gets dark. The four pictures it is drawn from,
+**It lies still, and gets clear all at once** (591). The search, the keys and the lines are in the black from the first moment on, each in its place, and none of them ever
+moves. With how far it is pulled all of it together gets clear: dark at a third of the way, and with all its light at 92 % of it (`Cloth::clear`), sharp from the first moment on, and it goes the way it came. Along the edge there is a clean line of
+black, 2.5 thick, and right behind it everything is as clear as anywhere else (`draw::Rim`, `CLEAN`; `all_of_it_has_one_focus_wherever_the_edge_is`): it got its light over ten points from the edge on, which looked like a blur that ran along with that (28 December). **Violet's ring is never out of focus and never pale**: the edge uncovers it as it is. **The page behind gets darker by how far it is pulled** (`depth`), evenly, by the one shade there is behind everything somebody opens over a page (what comes by itself, a message, an update that asks, leaves the page as it is: `what_comes_by_itself_leaves_the_page_as_it_is`; `violet::faceplate::afar`: a light one loses a fifth of its light, a dark one 45 %); nothing gets out of focus and nothing smaller (28 December, the owner, of the blur: "I actually think I don't want to blur anything ... just darken the background, like when you click the bottom agent button"). So it is one multiplication, and three pictures less to be drawn ahead.
+**Out of focus** in the OS Store (`fp.behind` = `focus`) is the iPhone's, as measured (docs/design/os-store/v28.md; `see::veil`): dark and out of focus together, under a grey veil, white 200 at a third of the way, 110 at two thirds, 101 in the end, black 62, seven points out of focus. What stands in the control center comes from out of focus then, too: four pictures of it,
 sharp and out of focus by 2.5, 6 and 11 points, are made ahead (main.rs `calm`), and each picture lies between two of them. (27 December, of 590, where only what the edge had just left was out of focus: "seems like the
 agent button is in blur, not what I want, but 591 and 590 is good, probably 591 best". In the night before: "I don't think we need the black shadow when scrolling the control center down". And before that it all hung on the edge and came
 down with it, and the ring rode in the head, over the keys: "still feels very fast and hectic".)
@@ -152,10 +154,10 @@ don't like the big arch, it doesn't look neat and smooth", 27 December, late.
 
 ## Violet at the thumb
 
-`fp.violet` = `thumb`, from the OS Store (503, 594, 595). **She sits at the foot of Home**, a black drop of 48 with her ring in it, 32 across ("the agent ring is too small inside the icon", 27 December), for as long as Home is there and has room for her (`top foot`, [docs/top-edge.md](../../../docs/top-edge.md)). A
-finger on her, and she is one body with four things in it, Talk, Build, Mod, Other, on one arc and with as much black round each of them; they get clear where they stand, once there is black round them, and never move; the page behind goes out of focus (`see::Fog`, as when she looks). The same finger slides on to one of them and lets go, or it only touches her and then one; beside
+`fp.violet` = `thumb`, from the OS Store (503, 594, 595). **She sits at the foot of Home** (so she does with any look of her button but the plain one, `fp.button`: `Edge::wears`; one look goes into the glass before another comes out), a black drop of 48 with her ring in it, 32 across ("the agent ring is too small inside the icon", 27 December), for as long as Home is there and has room for her (`top foot`, [docs/top-edge.md](../../../docs/top-edge.md)). A
+finger on her, and she is one body with four things in it, Talk, Build, Mod, Other, on one arc and with as much black round each of them; they get clear where they stand, once there is black round them, and never move; the page behind gets darker, by the same shade as behind the control center (`Thumb::keeps`). The same finger slides on to one of them and lets go, or it only touches her and then one; beside
 her or thrown down, she is the drop again. In an application there is no drop: she has gone into the glass, and comes up out of its foot when the side key is held (the runtime says `thumb` instead of calling her page:
-[power.rs](../../../runtime/open/power.rs)). What is chosen goes to the agent as `ui.agent talk | build | mod | write` (Other is the talk with the keyboard), and the same black runs over all of the glass, out of which her page comes as from the control center. While she talks already the key does
+[power.rs](../../../runtime/open/power.rs)). **Talk opens nothing** ([edge/talk.rs](src/edge/talk.rs)): the four go back into her button, she is told to hear wherever one is (`agent.cmd edgeN:talk`), and the word at the camera says that she does; a touch on it, pushing it away, or Talk once more ends the talk, pulled down it is her page with that very talk. Where she does not answer at once she is started behind what is in front (`top calls`) and it says "Connecting" until she does, or that she does not answer; only a phone without a Mac has a page to go to. What else is chosen goes to the agent as `ui.agent build | mod | write` (Other is the talk with the keyboard), and the same black runs over all of the glass, out of which her page comes as from the control center. While she talks already the key does
 what it always does. Her ring lives for five seconds when something was done with her, and then rests: a phone that lies there with Home on it draws nothing. It is drawn with the branching liquid of the toolkit (`faceplate::branch`).
 
 (For a day only the side key brought her, and nobody was told: "the at your thumb is not really working, because I don't see the agent there", 27 December.)
@@ -163,8 +165,8 @@ what it always does. Her ring lives for five seconds when something was done wit
 `fp.violet` = `below` is the second one (27 December: "create one variant where we have 594, and you can access it by liquid swiping up from the bottom, connecting it to that"). **Nothing sits at the foot; a finger from the lowest 24 points pulls
 her up** (`thumb::Pull`). It is known to be a pull 3 points up; the black is under it 34 points on, and from there its tip is 14 over the finger's middle and no picture later. What is pulled is a round of 44, and of 33 as it gets high, that runs out into the
 glass's edge as widely as it is high: a flat hill, then a neck, which gets thin from 72 on and lets go at 88. From there it is her body: it opens out of what the finger held (`Thumb::base`), goes to its place, and the finger slides on. It means none of the
-four before they can be seen, so a finger that lets go as she parts leaves her open. Thrown up she opens from wherever she is (480 points a second, 16 up); let go before 88 she sinks back, out of focus and all, in a fifth of a second, and can be
-caught on the way. The page behind goes out of focus with the way (`Pull::page`), so there is one thing that says how far it all is.
+four before they can be seen, so a finger that lets go as she parts leaves her open. Thrown up she opens from wherever she is (480 points a second, 16 up); let go before 88 she sinks back, shade and all, in a fifth of a second, and can be
+caught on the way. The page behind gets darker with the way (`Pull::page`), so there is one thing that says how far it all is.
 
 **No glitches between her and the rest** (27 December: "the top edge is producing glitches"). `nothing_glitches_while_she_is_at_the_thumb` puts the glass together as the phone does ([whole.rs](src/whole.rs): the edge's two pictures in turn,
 the rows the runtime lays again, the page out of focus, with the runtime's own sources) and looks at every picture while a word comes and goes at the top, Home scrolls under her, an application opens, and one of the four is chosen. It found
@@ -189,16 +191,13 @@ bead's end, so that the bead swells, parts, and an arch is left between them.
 
 ## When she looks
 
-`Say::looks` lets all of the page go softly out of focus and back, in one breath (428 of the canvas; two others, from the top and from the foot, were
-compared and are out). `See::fog` says with every frame how far out of focus the page is and how much milk is in it; `runtime/open/fog.rs` lays it. It
-is said a third of a second before it is seen, so that the page is read by then.
+`Say::looks` lets all of the page get darker and as light as before, in one breath (the breath of 428 of the canvas, by the shade of 28 December: `See::keeps`). For whoever has pages out of focus (`fp.behind` = `focus`) it is 428 itself: `See::fog` says with every frame how far
+out of focus the page is and how much milk is in it, and `runtime/open/fog.rs` lays it. That is said a third of a second before it is seen, so that the page is read by then.
 
-A page that goes further out of focus is the dearest thing the edge does: all of the glass is composed again for it, 13 of the 16.7 ms a picture has on the Moto G Play. So
-it goes further with every second picture at the most (`Pictures::frame`), whether something is pulled down, she opens at the thumb or she looks; and where nothing sharp of the
-page is left, each two rows on end are made once (`Haze::lay`). What is drawn for a movement is drawn before it or once: her four signs at the thumb, the control center and its
-three pictures out of focus. `what_drawing_costs` (tests.rs) says what a picture of each movement takes; a phone takes ten to fifteen times as long as a Mac.
+Whatever changes all of the page is the dearest thing the edge does: all of the glass is composed again for it (out of focus 13 of the 16.7 ms a picture has on the Moto G Play; darker is six tenths of that work: `what_the_page_behind_costs`). So it goes on with every second picture at the most (`Pictures::frame`), unless it
+would be more than 12 of 256 behind. What is drawn for a movement is drawn before it or once: her four signs at the thumb, the control center. `what_drawing_costs` (tests.rs) says what a picture of each movement takes; a phone takes ten to fifteen times as long as a Mac.
 
-**What is drawn before a movement has to have its time, too.** The control center lies ready before anybody pulls (`Pictures::ahead`): all of it, and three times out of focus. A quarter of a second after anything was said it was drawn anew, whatever that was, four
+**What is drawn before a movement has to have its time, too.** The control center lies ready before anybody pulls (`Pictures::ahead`): all of it (and three times out of focus, for whoever has that). A quarter of a second after anything was said it was drawn anew, whatever that was, four
 frames' work on end, and the word that was just coming out of the camera stood still meanwhile ("Copied", its 18th to 20th picture, 31 to 34 ms each on the owner's phone, 27 December). Now it is drawn anew only if something in it is another; only once what comes
 has come (`Edge::may_be_laid_out`); and a piece at a time, 200 rows of one of the four (`PIECE`), a finger and a ring that turns going before it (`a_word_that_comes_out_has_its_pictures_for_itself`). And to make something soft takes a third of what it took (`draw::Means`).
 
@@ -207,11 +206,19 @@ she begins to listen, once as she looks for the first time. Not with every look,
 
 ## Nothing shifts as it comes to rest
 
-"Before settling, icons and text shift position by a few pixels" (the owner, 27 December, late). What stands in a word, in a card, in the control center and at the thumb gets clear where it stands, and never moves. What goes along with something
+"Before settling, icons and text shift position by a few pixels" (the owner, 27 December, late). What stands in a word, in the control center and at the thumb gets clear where it stands, and never moves. What goes along with something
 (the figure beside a line that gives, a tile that comes up into another's place) is drawn once and carried, between two pixels as well (`draw::carry`), so it neither goes in steps nor is drawn anew at each place. `nothing_shifts_as_it_comes_to_rest`
 looks at every picture of all of that: how far each thing that stands there in the end is from there, in each picture in which it can be read.
 
 What stands in the line of the time steps aside before the black is there, or stays all of it (main.rs `Aside`): 6.5 are between them at the least. So beside a word at rest nothing is only half there.
+
+## What is written goes with the black
+
+A card is one thing (28 December, docs/design/os-store/v28.md: "what is written on it is carried by it, never uncovered, never on a way of its own"). Until then its words stood where they would be from the first moment on, out of focus, and the sides and the foot of the black went over them: the sign of "Undo" and its key were cut for eight pictures, and in the island the last steps by the foot. Now everything that is written on a card (a message, music, a timer, a question, the battery, the volume in its card) and in the island lies in the room under the camera and goes with that (`Carried::by`): as much smaller as the black is narrower, about the middle; where the black only gets lower, because a finger pushes it up, it goes up with it first and gets smaller once there is no room; and it is never behind the camera. It is at its place, softly, when the black is a point from its own, and from then on nothing of it moves (the chapter before this one holds: `nothing_shifts_as_it_comes_to_rest` looks from the 24th picture on). `nothing_that_is_written_is_cut_by_the_black` looks at every picture of six cards as they come, go, are taken back half way and are pushed up.
+
+**One card that becomes another in its place** ("Downloading 91%" and then "On your phone", Open) changes only in what is another (`card::parts`: its sign, its name, its line, its end). The rest is not touched; what is new comes once next to nothing is left of what stood there.
+
+**The words beside the camera, and her ring, are carried as well** (`Carried::word`, `carried::sign`), each side from the camera's hole on: out of nothing they come with the black's ends and are as large as that, and go back so. (They stood where they would be, and the black uncovered them: "necting" before "Connecting".) One word that becomes the next goes over into it where it stands, and what Violet says in a talk (isle/speech.rs) is carried by the same `Carried` as the steps. `no_word_beside_the_camera_is_uncovered`. A finger on one is answered at once, by its tone and by nothing else (`Hit::Word`).
 
 ## A word left, its sign right
 

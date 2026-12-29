@@ -162,13 +162,11 @@ fn away(name: &str, p: P, h: f32, full: f32) -> f32 {
         "mac" => (boxed(p, (12.0, 10.4), (7.0, 4.9), 1.8).abs() - h).min(seg(p, (3.2, 18.5), (20.8, 18.5)) - h),
         // a voice: five bars
         "voice" => [(4.4, 1.7), (8.2, 4.6), (12.0, 7.4), (15.8, 4.6), (19.6, 1.7)].map(|(x, k)| seg(p, (x, 12.0 - k), (x, 12.0 + k)) - h).into_iter().fold(f32::MAX, f32::min),
-        "pen" => {
-            // along its own length
-            let (s, k) = 45f32.to_radians().sin_cos();
-            let q = (p.0 - 12.0, p.1 - 12.0);
-            let q = (q.0 * k - q.1 * s, q.0 * s + q.1 * k);
-            let shaft = many(q, &[(-9.4, 0.0), (-5.6, -2.5), (7.4, -2.5), (7.4, 2.5), (-5.6, 2.5)]) - 0.9;
-            (shaft.abs() - h).min(seg(q, (4.0, -2.5), (4.0, 2.5)) - h)
+        // two that come out of one: what Mod does (the owner, 28 December: "I don't want the mod icon to be a pencil. I want more like a fork icon")
+        "fork" => {
+            let ends = [(6.8, 6.4), (17.2, 6.4), (12.0, 17.6)].map(|c| disc(p, c, 2.3).abs()).into_iter().fold(f32::MAX, f32::min);
+            let arms = arc(p, (9.7, 9.6), 2.9, 225.0, 45.0).min(arc(p, (14.3, 9.6), 2.9, 135.0, 45.0)).min(seg(p, (6.8, 8.7), (6.8, 9.6))).min(seg(p, (17.2, 8.7), (17.2, 9.6)));
+            ends.min(arms).min(path(p, &[(9.7, 12.5), (14.3, 12.5)])).min(seg(p, (12.0, 12.5), (12.0, 15.3))) - h
         }
         "eye" => {
             // two bows; `full` opens them
@@ -221,7 +219,7 @@ pub fn draw(cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32, width: f32, 
 }
 
 #[cfg(test)]
-pub const ALL: [&str; 35] = ["power", "again", "minus", "lock", "page", "sums", "needle", "build", "keys", "copy", "mic", "plus", "search", "timer", "wifi", "blue", "night", "hush", "dark", "sun", "sound", "mute", "pause", "play", "next", "stop", "check", "cross", "bolt", "mac", "voice", "pen", "eye", "ears", "none"];
+pub const ALL: [&str; 35] = ["power", "again", "minus", "lock", "page", "sums", "needle", "build", "keys", "copy", "mic", "plus", "search", "timer", "wifi", "blue", "night", "hush", "dark", "sun", "sound", "mute", "pause", "play", "next", "stop", "check", "cross", "bolt", "mac", "voice", "fork", "eye", "ears", "none"];
 
 #[cfg(test)]
 mod tests {
