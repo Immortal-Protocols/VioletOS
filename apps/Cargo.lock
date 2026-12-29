@@ -25,6 +25,7 @@ dependencies = [
  "violet",
  "violet-native-build",
  "webpki-roots 0.26.11",
+ "xn",
 ]
 
 [[package]]

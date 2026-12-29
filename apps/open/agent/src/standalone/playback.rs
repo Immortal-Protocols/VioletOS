@@ -87,6 +87,20 @@ impl Drop for Playback {
     }
 }
 fn load(root: &Path) -> Result<Synth> {
+    // Fogona reports eight CPUs, but all helper threads of the foreground
+    // app share two big cores. Let the flow model and codec own one thread
+    // each. Forking a second pool for every matrix stalls both of them.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        let width = xn::threadpool::start_pool_with(
+            xn::threadpool::PoolConfig {
+                workers: 0,
+                spin_budget: None,
+            },
+            |_| unreachable!("no auxiliary operator workers requested"),
+        );
+        println!("agent: phonon operator threads {width}");
+    }
     let cfg = read_config(root.join("config.json")).map_err(|_| FAILED)?;
     Synth::builder(cfg, root.join("model.safetensors"), Lang::En)
         .tokenizer_file(root.join("tokenizer.json"))
