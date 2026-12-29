@@ -1145,6 +1145,8 @@ fn per_app_handle_isolation() {
 #[test]
 fn trusted_ui_band_and_focus_guards() {
     let mut w = World::boot(Image::new());
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     w.install("front3d", "caps: net\n");
     w.install("bg3d", "");
     let gpu = FakeGpuLink::install();
