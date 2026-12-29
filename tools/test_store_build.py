@@ -3,8 +3,11 @@ import io
 import json
 import os
 from pathlib import Path
-import tempfile
+import runpy
 import stat
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -93,8 +96,53 @@ class Rebuild(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "manifest"):
                     self.run_verify()
 
+    def test_registry_dependencies_require_a_lock(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            builder = runpy.run_path(str(b.ROOT / "tools/store-builder/compile_app.py"))
+        manifest = (b'[package]\nname="demo"\nversion="1.0.0"\nedition="2021"\n'
+                    b'[dependencies]\nviolet.workspace=true\n')
+        files = {"Cargo.toml": manifest + b'hex="0.4"'}
+        project = builder["project"]
+        with self.assertRaisesRegex(SystemExit, "commit Cargo.lock"):
+            project(files)
+        self.assertIsNone(project(files, generating=True)[2])
+        for spec in (b'path="local"', b'git="https://example.org"', b'registry="custom"'):
+            files["Cargo.toml"] = manifest + b'hex={version="0.4", ' + spec + b'}'
+            with self.assertRaisesRegex(SystemExit, "crates.io"):
+                project(files, generating=True)
+        files["Cargo.toml"] = manifest + b'hex="0.4"'
+        for source in (b'', b'source="git+https://example.org"', b'source="registry+https://example.org"',
+                       b'source="registry+https://github.com/rust-lang/crates.io-index"'):
+            files["Cargo.lock"] = b'version=4\n[[package]]\nname="hex"\n' + source
+            if b"crates.io-index" not in source:
+                files["Cargo.lock"] += b'\nchecksum="' + b'0' * 64 + b'"'
+            with self.assertRaisesRegex(SystemExit, "checksummed"):
+                project(files)
+
+    def test_only_metadata_online_and_no_shared_writable_cache(self):
+        files = b.sources(archive("repo-tag/Cargo.lock"))
+        with patch.object(b, "builder_image", return_value="image"), \
+                patch.object(subprocess, "check_output", side_effect=["fresh", b"", b"\x7fELF"]) as run, \
+                patch.object(subprocess, "run") as cleanup:
+            b.compile_app(self.recipe, files)
+            _, fetch, build = run.call_args_list
+            self.assertEqual(set(json.loads(fetch.kwargs["input"])), {"Cargo.toml", "Cargo.lock"})
+            self.assertIn("--network=none", build.args[0])
+            self.assertIn("type=volume,src=fresh,dst=/deps,readonly", build.args[0])
+            self.assertEqual(set(json.loads(build.kwargs["input"])), set(files))
+            self.assertEqual(cleanup.call_args.args[0], ["docker", "volume", "rm", "fresh"])
+            run.side_effect = ["other", subprocess.CalledProcessError(1, "download")]
+            with self.assertRaises(subprocess.CalledProcessError):
+                b.compile_app(self.recipe, files)
+            self.assertEqual(cleanup.call_args.args[0], ["docker", "volume", "rm", "other"])
+
     @unittest.skipUnless(os.getenv("VIOLET_TEST_DOCKER") == "1", "Opt in with VIOLET_TEST_DOCKER=1")
     def test_real_publisher_and_reviewer(self):
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                self.round_trip(locked)
+
+    def round_trip(self, locked):
         # Stub only GitHub transport. Both paths must build in fresh containers.
         with tempfile.TemporaryDirectory() as tmp:
             app, out = Path(tmp) / "demo", Path(tmp) / "out"
@@ -103,6 +151,18 @@ class Rebuild(unittest.TestCase):
             (app / "manifest.txt").write_text("min-api: 1\ncaps: net\nwhy: Download weather\n")
             (app / "Cargo.toml").write_text('[package]\nname="demo"\nversion="1.0.0"\n'
                                            'edition="2021"\n[dependencies]\nviolet.workspace=true\n')
+            if locked:
+                with (app / "Cargo.toml").open("a") as manifest:
+                    manifest.write('hex = "0.4"\n')
+                (app / "src/main.rs").write_text('fn main() { println!("{}", hex::encode(b"demo")); }')
+                b.lock(app)
+                with self.assertRaisesRegex(ValueError, "existing"):
+                    b.lock(app)
+                stale = {"Cargo.toml": (app / "Cargo.toml").read_bytes().replace(b"1.0.0", b"1.0.1"),
+                         "Cargo.lock": (app / "Cargo.lock").read_bytes()}
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    b.compile_app(b.context(), stale)
+                self.assertEqual(failure.exception.cmd[-1], "download")
             b.git(app, "init", "-q")
             b.git(app, "add", ".")
             b.git(app, "-c", "user.name=Test", "-c", "user.email=test@example.org",

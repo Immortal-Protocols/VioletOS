@@ -12,20 +12,49 @@ publish** makes a standard release.
 ### Publish a review candidate
 
 Version 1 supports standalone Rust 2021 app repositories with a root
-`Cargo.toml`, a single `src/main.rs` binary and only `violet.workspace = true`
-under dependencies. Use a lowercase package name and a numeric x.y.z version.
+`Cargo.toml` and a single `src/main.rs` binary. Use a lowercase package name
+and a numeric x.y.z version. Keep `violet.workspace = true` under dependencies.
+You may enable Violet features and use versioned crates.io dependencies,
+including `features`, `default-features` and `package` aliases. For example
+
+```toml
+[dependencies]
+violet = { workspace = true, features = ["net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
 Put source and embedded assets under `src/`. Include `manifest.txt` at the root
 when requesting capabilities or setting the minimum API level. If you specify
 `min-api: N`, use the same number in the [release descriptor](#apps-that-need-a-newer-system).
-The builder uses the SDK’s locked dependencies.
-It rejects build scripts, custom Cargo configuration and injected backend URLs.
+The builder rejects app build scripts, custom Cargo configuration, Git and
+path dependencies, private registries, patches and injected backend URLs.
 Python, VBDL and other project layouts remain eligible for ordinary publication.
 
 Use a trusted, clean VioletOS checkout, Git, Python 3.11+ and Docker with
 Linux ARM64 support (native or emulated). Allow at least three CPUs and 3 GiB
-for the build. Commit the app in its own repository first. Run from VioletOS
-with an empty output directory outside the app. For example, for the app
-`demo` in `../demo` run
+for the build. Run these commands from VioletOS with the app in its own Git
+repository, here `../demo`.
+
+**Commit the app’s root Cargo.lock whenever you add crates or enable SDK
+features.** Apps depending only on `violet.workspace = true` may still use
+the built-in SDK lock by omitting Cargo.lock. Generate the app lock using
+the pinned Docker toolchain and the same workspace the reviewer will use
+
+```sh
+python3 tools/store_build.py lock ../demo
+git -C ../demo add Cargo.toml Cargo.lock
+git -C ../demo diff --cached
+git -C ../demo commit -m "Pin dependencies for the Store build"
+```
+
+The lock command resolves compatible versions from crates.io and refuses to
+overwrite an existing file. To regenerate, move the old file aside first and
+review the diff, including transitive dependencies. App dependencies require
+no VioletOS changes. The publisher and reviewer use the committed lockfile
+unchanged. If the manifest or SDK no longer matches it, the build fails.
+
+Commit all app changes, then build into an empty directory outside the app
 
 ```sh
 git rev-parse HEAD  # record this VioletOS revision for reviewers
@@ -62,9 +91,14 @@ asset, different recipe, moved tag or byte mismatch stops verification. For
 an old standard release, publish a new Docker-built version under a new tag.
 
 The builder fingerprint covers the Dockerfile, pinned Rust base, SDK sources,
-lockfile and build helpers. The first build needs network access for these
-dependencies. App compilation runs as an unprivileged user with a fresh
-temporary workspace, frozen dependencies, no network and no host mounts.
+SDK lockfile and build helpers. The app commit pins its own lockfile.
+For a locked app, a networked container receives only Cargo.toml and
+Cargo.lock and runs `cargo fetch --locked` against crates.io. It downloads
+checksummed packages into a fresh Docker volume. The unprivileged build
+container mounts that volume read-only and runs `cargo build --frozen` with
+no network or host mounts. The builder removes the volume after the build.
+Registry crates can run build scripts and procedural macros during offline
+compilation. Review those dependencies as part of the source review.
 Never run a publisher-supplied builder or give the build signing keys.
 A match demonstrates that the trusted Docker environment reproduces the
 release. A manifest alone cannot prove which machine the author used or

@@ -9,7 +9,8 @@ The production public keys are pinned in this directory. Files under
 Use a trusted VioletOS revision and run
 `python3 tools/store_build.py verify OWNER/REPO TAG` yourself. Match its numeric
 owner and repository, commit and digest to the source and exact download you
-reviewed. Include the successful output and trusted VioletOS revision in the
+reviewed. Inspect the app’s Cargo.lock and dependency changes, including any
+build scripts and procedural macros in registry crates. Include the successful output and trusted VioletOS revision in the
 verdict PR. Only after completing the other checks below, copy the output
 into `reviewed` with the review date. The payload tool requires the matching
 `docker` evidence as documentation. It cannot authenticate that evidence, so
@@ -86,7 +87,8 @@ The installer still resolves and verifies the downloaded artifact and its
 actual manifest. Listing metadata cannot grant an update or a capability.
 
 Run `VIOLET_TEST_DOCKER=1 python3 tools/test_store_build.py` with Docker available
-to build a synthetic app twice and exercise the real publisher and reviewer.
+to exercise the real publisher and reviewer with both the SDK fallback and
+an app-owned lockfile. The latter downloads crates from crates.io.
 The default host tests use fixtures and need no Docker daemon.
 
 Run `python3 tools/test_store_index.py`, `python3 tools/test_missions_index.py`,
