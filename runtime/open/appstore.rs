@@ -177,6 +177,9 @@ pub struct Store {
     pub entries: Vec<Entry>,
     /// A read or unrecognized directory must never be interpreted as free space.
     write_blocked: bool,
+    /// The app that was deleted last and may come back (`keep`): its place is
+    /// given to another one only when there is no other room (`place`).
+    kept: Option<Entry>,
     upload: Option<BundleUpload>,
     /// Large sealed bundles found at start whose bytes are still being hashed
     /// (`verify_step`): in `entries`, so nothing is placed over them, but not
@@ -765,6 +768,13 @@ impl Store {
         if let Some(upload) = &self.upload {
             used.push((upload.first, upload.first + upload.total_len.div_ceil(512)));
         }
+        // The app that was deleted last keeps its place as long as there is another.
+        let kept = self.kept.as_ref().map(|e| (e.first, e.first + e.len.div_ceil(512)));
+        self.free_run(&used, kept, sectors).or_else(|| kept.and_then(|_| self.free_run(&used, None, sectors)))
+    }
+    fn free_run(&self, used: &[(u32, u32)], kept: Option<(u32, u32)>, sectors: u32) -> Option<u32> {
+        let mut used = used.to_vec();
+        used.extend(kept);
         super::sort::small(&mut used);
         let mut at = FIRST_DATA;
         for (a, b) in used {
@@ -774,6 +784,67 @@ impl Store {
             at = at.max(b);
         }
         (at + sectors <= self.sectors).then_some(at)
+    }
+
+    /// Before app `name` is removed: it may come back (`bring_back`) until
+    /// `let_go`. The number of the directory that will be the first without
+    /// it; None: it cannot come back (a package, whose files stay unpacked;
+    /// an app with credentials, whose data has to be erased first; none).
+    pub fn keep(&mut self, name: &str) -> Option<u32> {
+        self.kept = self.entries.iter().find(|e| e.name == name && !e.package && e.protected.is_none() && name != PROTECTION_ENTRY).cloned();
+        self.kept.as_ref().and_then(|_| self.generation.checked_add(1))
+    }
+    /// The app that might have come back does not: its place is free.
+    pub fn let_go(&mut self) {
+        self.kept = None;
+    }
+    /// Did app `name` go, with directory `generation` as the first without
+    /// it? False: the power went before that directory was written, or the
+    /// app is there again. None: no directory could be read, so nobody knows.
+    pub fn went(&self, name: &str, generation: u32) -> Option<bool> {
+        (!self.write_blocked && self.table.0 != 0).then(|| self.generation >= generation && !self.has(name))
+    }
+    pub fn has(&self, name: &str) -> bool {
+        self.entries.iter().any(|e| e.name == name)
+    }
+
+    /// Put the app `keep` and `remove` took away back, as it was: its bytes
+    /// are read and checked before the directory names it again, since its
+    /// place may have been needed.
+    #[inline(never)]
+    pub fn bring_back(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str) -> Result<(), &'static str> {
+        const GONE: &str = "it cannot be taken back any more";
+        let entry = self.kept.as_ref().filter(|e| e.name == name).cloned().ok_or(GONE)?;
+        if self.write_blocked { return Err("app directory unavailable or incompatible; retry after restart"); }
+        if self.has(name) || fs.has_image_app(name) || fs.stat(&app_path(name)).is_some() || self.upload.as_ref().is_some_and(|u| u.name == name) {
+            return Err("name already in use");
+        }
+        if self.entries.len() >= ENTRIES {
+            return Err("too many installed apps");
+        }
+        let back = if entry.bundle {
+            let mut head = Vec::new();
+            if !m.read(entry.first, 1, &mut head) { return Err(GONE); }
+            let header = super::bundle::parse_header(&head).ok().filter(|h| h.total_size == entry.len).ok_or(GONE)?;
+            // (a chunked one is held to its metadata's hash, and its chunks as they are read)
+            if !header.chunked() && hash_extent(m, entry.first, entry.len).map(|h| h.0) != Some(entry.hash) {
+                return Err(GONE);
+            }
+            let end = header.metadata_end().ok_or(GONE)?;
+            let (bytes, meta) = read_bundle_meta(m, entry.first, end, header.chunked().then_some(&entry.hash)).map_err(|_| GONE)?;
+            Some((meta, bytes))
+        } else {
+            // One of before the bundles is in the list to be removed, and nothing of it is run or read into memory (`load`).
+            if hash_extent(m, entry.first, entry.len).map(|h| h.0) != Some(entry.hash) { return Err(GONE); }
+            None
+        };
+        self.upsert_entry(m, entry.clone())?;
+        self.kept = None;
+        if let Some((meta, bytes)) = back {
+            mount_bundle(fs, name, entry.first, &meta, &bytes);
+        }
+        self.titles(fs, None);
+        Ok(())
     }
 
     /// Commit the agent's staged program, then publish it at /apps/NAME. The
@@ -1536,12 +1607,17 @@ impl Store {
             }
             s.push('\n');
         }
-        let used: u32 = self.entries.iter().map(|e| (e.len + 511) / 512).sum::<u32>() + self.table.1;
-        let free = self.sectors.saturating_sub(FIRST_DATA).saturating_sub(used);
         s.push_str(".free\t");
-        push_u64(&mut s, u64::from(free) * 512);
+        push_u64(&mut s, self.room().1);
         s.push_str("\t\n");
         s
+    }
+
+    /// The place for programs and what of it is left, in bytes.
+    pub fn room(&self) -> (u64, u64) {
+        let used: u32 = self.entries.iter().map(|e| (e.len + 511) / 512).sum::<u32>() + self.table.1;
+        let all = self.sectors.saturating_sub(FIRST_DATA);
+        (u64::from(all) * 512, u64::from(all.saturating_sub(used)) * 512)
     }
 }
 

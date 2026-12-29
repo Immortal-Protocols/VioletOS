@@ -33,6 +33,21 @@ pub fn wrap(f: &Typography, style: Style, text: &str, width: f32) -> Vec<String>
     lines
 }
 
+/// The same lines set as evenly as they can be (`text-wrap: balance`): no last word alone.
+pub fn balanced(f: &Typography, style: Style, text: &str, width: f32) -> Vec<String> {
+    let mut best = wrap(f, style, text, width);
+    let mut narrow = width;
+    while narrow > width * 0.6 {
+        narrow -= 4.0;
+        let tried = wrap(f, style, text, narrow);
+        if tried.len() > best.len() {
+            break;
+        }
+        best = tried;
+    }
+    best
+}
+
 /// A caption as the screens set it: the caption style with the tracking it inherits from the
 /// screen's own text (label), which is what the reference measures (−0.112 px at 12 px).
 pub fn caption_style() -> Style {
@@ -145,6 +160,12 @@ impl<H: Copy + PartialEq> Fading<H> {
         }
     }
 
+    /// How key `h` stands now, as every key of the phone does (faceplate/touch.rs): a little smaller under the finger, and lighter.
+    pub fn of(&self, h: H) -> super::touch::Pressed {
+        let tone = self.tone(h);
+        super::touch::Pressed { tone, grow: tone }
+    }
+
     /// A key is still fading back.
     pub fn moving(&self) -> bool {
         self.gone.get().is_some_and(|(_, at)| released(crate::frame::time().saturating_duration_since(at)) > 0.0)
@@ -226,6 +247,11 @@ impl Presses {
             }
             (false, None) => 0.0,
         }
+    }
+
+    /// How key `id` stands now, as every key of the phone does (faceplate/touch.rs): a little smaller under the finger, and lighter.
+    pub fn of(&self, id: u64, held: bool) -> super::touch::Pressed {
+        super::touch::Pressed { tone: self.tone(id, held), grow: self.travel(id, held) / super::tokens::press::TRAVEL }
     }
 
     /// A key is still on its way down or back. Each is stepped here too, so a key that is no
@@ -714,7 +740,7 @@ pub fn field_tone() -> Color {
 }
 
 /// A search field: 48 high, no icon; the placeholder says what it searches. With the caret
-/// in it the accent caret stands after what is typed. Its plate is `field_tone`.
+/// in it the caret stands after what is typed (`select::behind`), in the accent. Its plate is `field_tone`.
 #[allow(clippy::too_many_arguments)]
 pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placeholder: &str, text: &str, caret: bool) {
     let bx = b();
@@ -736,8 +762,7 @@ pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placehold
         icon(cv, "close", x + w - space::S8 - size::CONTROL_SM + (size::CONTROL_SM - size::ICON_XS) / 2.0, y + (h - size::ICON_XS) / 2.0, size::ICON_XS, bx.ink_1);
     }
     if caret {
-        let at = left + if text.is_empty() { 0.0 } else { f.width(t().label, text).min(w - space::S16 - size::CONTROL_MD) };
-        cv.fill(bounds(at, y + (h - t().label.line) / 2.0 - 1.0, size::STROKE_MARK / 2.0 + 0.5, t().label.line + 2.0), bx.accent);
+        crate::select::behind(cv, f, t().label, &f.fit(t().label, text, w - space::S16 - size::CONTROL_MD), left, top, bx.accent);
     }
 }
 
@@ -1372,7 +1397,12 @@ pub fn offer(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, verb: &str
     let h = offer_height();
     let (square, gap, side) = (space::S40, space::S12, size::ICON_LG);
     plate(cv, bounds(x, y, w, h), if in_tray { bx.key_well } else { bx.key });
-    build_picture(cv, frame, x + gap + (square - side) / 2.0, y + (h - side) / 2.0, side, bx.ink_1);
+    if look().settings.studio() {
+        // (her ring, as in every key that leads to her; the flower of dots is the looks' before)
+        super::ring::draw(cv, x + gap + square / 2.0, y + h / 2.0, side, super::ring::Mode::Hand, super::ring::clock(), bx.ink_1);
+    } else {
+        build_picture(cv, frame, x + gap + (square - side) / 2.0, y + (h - side) / 2.0, side, bx.ink_1);
+    }
     let heading = t().heading;
     let (text_x, room, top) = (x + gap + square + gap, w - 2.0 * (gap + square + gap), y + (h - heading.line) / 2.0);
     f.label(cv, heading, verb, text_x, top, bx.ink_2);

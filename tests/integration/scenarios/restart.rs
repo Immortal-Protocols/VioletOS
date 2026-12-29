@@ -24,25 +24,25 @@ fn a_restart_keeps_what_the_write_back_keeps_and_nothing_else() {
 }
 
 #[test]
-fn agent_speak_mac_replies_setting_defaults_off_and_persists_across_restart() {
+fn a_setting_of_the_look_persists_across_restart_and_the_agent_reads_it() {
     let mut w = World::boot(Image::new().app("settings", "").app("agent", ""));
     let settings = w.open_app("settings");
     let agent = w.open_app("agent");
-    // Unset on a new or existing install -> empty (interpreted as off).
-    assert_eq!(w.app(agent).sys("get fp.agentSpeakMac").trim(), "");
+    // Unset on a new or existing install -> empty (its default).
+    assert_eq!(w.app(agent).sys("get fp.agentHold").trim(), "");
 
-    // Opt in from Settings and reboot: preference persists.
-    assert!(w.app(settings).sys("set fp.agentSpeakMac on").starts_with("ok"));
+    // Chosen in Settings and rebooted: it persists.
+    assert!(w.app(settings).sys("set fp.agentHold off").starts_with("ok"));
     let mut w = w.reboot();
     let agent = w.open_app("agent");
-    assert_eq!(w.app(agent).sys("get fp.agentSpeakMac").trim(), "on");
+    assert_eq!(w.app(agent).sys("get fp.agentHold").trim(), "off");
 
-    // Turn back off and reboot: off persists.
+    // Changed and rebooted: the change persists.
     let settings = w.open_app("settings");
-    assert!(w.app(settings).sys("set fp.agentSpeakMac off").starts_with("ok"));
+    assert!(w.app(settings).sys("set fp.agentHold on").starts_with("ok"));
     let mut w = w.reboot();
     let agent = w.open_app("agent");
-    assert_eq!(w.app(agent).sys("get fp.agentSpeakMac").trim(), "off");
+    assert_eq!(w.app(agent).sys("get fp.agentHold").trim(), "on");
 }
 
 /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`): unset reads

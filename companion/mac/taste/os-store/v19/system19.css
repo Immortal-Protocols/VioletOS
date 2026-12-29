@@ -1,0 +1,26 @@
+/* ================ version 19: everywhere, and in an app (540 to 551) */
+.hit19 { touch-action: none; outline: none; }
+/* 540 */
+.tm19 { display: grid; justify-items: center; text-align: center; } .tm19 b { font: 300 34px/36px var(--taste-sans); letter-spacing: -.03em; font-variant-numeric: tabular-nums; } .tm19 span { font-size: 14px; line-height: 18px; color: #9a9a9a; }
+.tl19 { left: 50px; top: 47px; }
+/* her page, uncovered by a liquid */
+.hp19 { z-index: 0; color: #ececec; } .hp19 > .rg { left: 98px; top: 196px; width: 164px; height: 164px; transform-origin: 50% 50%; } .hp19 > .in { left: 0; top: 0; width: 360px; height: 800px; pointer-events: auto; } .hp19 .in > * { position: absolute; } .hp19 .ab { left: 0; right: 0; top: 62px; text-align: center; color: #9a9a9a; } .hp19 .sy { left: 28px; top: 378px; width: 304px; } .hp19 .br { left: 24px; top: 682px; } .hp19 .hit19 { pointer-events: auto; }
+/* 547 */
+.nt19 { position: absolute; left: 0; right: 0; top: 0; padding: 59px 20px 44px; font-size: 16px; line-height: 24px; letter-spacing: -.006em; cursor: default; } .nt19 h1 { text-align: center; margin-bottom: 24px; } .nt19 p + p { margin-top: 24px; } .nt19 span { transition: color 260ms ease-out; } .nt19 i { font-style: normal; transition: opacity 120ms ease-out; } .rd19 span { color: rgb(0 0 0 / .3); } .rd19 span.on { color: #000; }
+.ak19 { color: #ececec; }
+.ak19 { display: grid; justify-items: center; }
+/* a page of pictures */
+.ga19 h1 { position: absolute; left: 0; right: 0; top: 59px; text-align: center; } .pi19, .pl19 { position: absolute; width: 77px; height: 171.1px; margin: -85.55px 0 0 -38.5px; border-radius: 10.3px; corner-shape: var(--sq); } .pi19 { box-shadow: 0 0 0 2.6px #000; background: #000; overflow: hidden; touch-action: none; } .pi19 img { display: block; width: 100%; height: 100%; } .pl19 { box-shadow: 0 0 0 2.6px var(--box); background: var(--box); }
+/* 550 */
+.ln19 { z-index: 1; } .pc19 { width: 360px; height: 800px; background: #fff; touch-action: none; } .pc19 img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; } .tp19 { position: absolute; left: 0; right: 0; top: 0; height: 29px; background: #fff; color: #000; } .tp19 .band { color: #000; } .tp19 .bat b { color: #fff; }
+.wh19 { z-index: 2; width: 44px; height: 44px; display: grid; place-items: center; font: 300 22px/26px var(--taste-sans); color: #fff; pointer-events: none; }
+/* 551 */
+.fy19 { width: 360px; height: 800px; pointer-events: none; z-index: 1; } .fy19 img { width: 100%; height: 100%; display: block; } .nm19 { width: 72px; height: 72px; border-radius: 50%; display: grid; place-items: center; z-index: 2; color: #fff; } .nm19 b { font: 300 26px/30px var(--taste-sans); letter-spacing: -.02em; font-variant-numeric: tabular-nums; } .in19 .hd19 .mk { stroke: #ececec; }
+/* 544 */
+.ms19 { display: grid; place-items: center; padding: 0 22px !important; text-align: center; font-size: 14px !important; line-height: 20px !important; letter-spacing: -.006em; border-radius: 30px; } .ms19 span { text-wrap: balance; } .an19 { font-size: 15px !important; line-height: 20px !important; letter-spacing: -.008em; }
+/* 545 */
+.pn19 { width: 360px; height: 800px; background: #fff !important; touch-action: none; } .pn19 img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; } .pn19 .tp19 { pointer-events: none; }
+.bk19 { background: #000; corner-shape: var(--sq); pointer-events: none; }
+/* 541 */
+.vp19 img { display: block; width: 360px; height: 800px; } .vp19 > i { position: absolute; left: 0; right: 0; top: 0; height: 29px; background: #fff; } .z19 .vp19 { z-index: 0; }
+.vl19 { width: 58px; height: 204px; outline: none; touch-action: none; } .vl19 .tk { position: absolute; left: 50%; top: 24px; height: 124px; background: #303030; overflow: hidden; } .vl19 .tk i { position: absolute; left: 0; right: 0; bottom: 0; background: #fff; border-radius: 3px 3px 0 0; } .vl19 .sg { position: absolute; left: 17px; bottom: 21px; width: 24px; height: 24px; display: grid; place-items: center; color: #fff; } .vl19:focus-visible { outline: 2px solid #8a8a8a; outline-offset: -8px; border-radius: 29px; }

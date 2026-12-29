@@ -106,7 +106,7 @@ Over USB (the developer's cable only, and never while the phone is locked: sysui
 
 ## Bluetooth headphones on AArch64
 
-Open **Settings › Bluetooth**, scan and choose a headset. Display asks for confirmation even for Just Works. After pairing, switch between the headphones and this phone via **Audio output** or Music's output pill. The local route follows the jack. Switching manually keeps playback going. If the selected link drops, [Audio and the Open Runtime](../audio/README.md#bluetooth-playback) interrupt private playback before reopening local output. Reconnection leaves playback paused.
+Open **Settings › Bluetooth**, which looks for what is near, and touch **Pair** beside a headset. Display asks for confirmation even for Just Works. After pairing, switch between the headphones and this phone via **Play sound on** or Music's output pill. The local route follows the jack. Switching manually keeps playback going. If the selected link drops, [Audio and the Open Runtime](../audio/README.md#bluetooth-playback) interrupt private playback before reopening local output. Reconnection leaves playback paused.
 
 The following `/dev/violet/bluetooth` commands are for system clients (Settings and the developer USB client). `ADDR` is a public address such as `02:02:03:04:05:06/p`. `NAMEHEX` is hex-encoded UTF-8.
 

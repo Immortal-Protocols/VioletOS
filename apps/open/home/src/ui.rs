@@ -30,6 +30,9 @@ pub const UPDATE: usize = usize::MAX - 13;
 /// Personal "From your Mac" staged offer card right below `UPDATE`, and its right-edge `×` dismiss target.
 pub const MAC_OFFER: usize = usize::MAX - 14;
 pub const MAC_OFFER_DISMISS: usize = usize::MAX - 15;
+/// (24 Dec) What the OS Store changed, after the restart, and its Undo (changed.rs).
+pub const CHANGED: usize = usize::MAX - 16;
+pub const CHANGED_UNDO: usize = usize::MAX - 17;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -157,7 +160,6 @@ pub struct State {
     pub apps: Vec<App>,
     pub running: HashSet<String>,
     pub pressed: Option<usize>,
-    pub launch_error: Option<String>,
     pub notice: Option<String>,
     pub can_lock: bool,
     pub shield: Shield,
@@ -173,7 +175,6 @@ pub struct State {
     pub setup: Setup,
     pub anim_tick: u32,
     pub row_scroll: [i32; CATEGORY_COUNT],
-    pub sheet: Option<crate::sheet::Sheet>,
     /// (9 Dec) The app the Mac is building for the phone, as the agent tells it (build.rs).
     pub build: Option<violet::faceplate::building::Build>,
     /// (9 Dec) The app last built and installed, and when Home heard it was (key.rs `installed`).
@@ -184,6 +185,8 @@ pub struct State {
     pub mac_offer: Option<crate::mac_offer::Offer>,
     /// Confirmation sheet for installing a personal OS build (`mac_offer.rs`).
     pub offer_sheet: Option<crate::mac_offer::ConfirmSheet>,
+    /// (24 Dec) What the OS Store changed, said once after the restart (`changed.rs`).
+    pub changed: Option<crate::changed::Changed>,
 }
 
 impl State {
@@ -223,7 +226,7 @@ pub fn apps(listing: &str) -> Vec<App> {
     let mut out = Vec::with_capacity(found.len());
     // Clean-boot Studio order: Missions (full-width black), Apps (store), Arcade, Settings,
     // followed by any other installed apps.
-    const STUDIO_ORDER: [&str; 22] = ["missions", "store", "violet-repos", "arcade", "settings", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
+    const STUDIO_ORDER: [&str; 23] = ["missions", "store", "osstore", "violet-repos", "arcade", "settings", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
         "myviolet", "maps", "chess", "meld", "hypernova", "moonlander", "pixels", "community", "ladybird"];
     const CLASSIC_ORDER: [&str; 18] = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
         "violet-repos", "store", "settings", "community", "ladybird", "missions"];
@@ -240,18 +243,15 @@ pub fn apps(listing: &str) -> Vec<App> {
 /// Editorial display label for known apps.
 pub fn display_label(a: &App) -> &str {
     match a.name.as_str() {
-        "locomo" | "music" => "Music",
-        "afterglow" => "TV",
+        "violet-repos" | "store" if !violet::faceplate::studio::on() => "Store",
+        "agent" => "Agent",
         "kino" => "Kino",
         "podcasts" => "Podcasts",
         "books" => "Books",
-        "violet-repos" | "store" => if violet::faceplate::studio::on() { "Apps" } else { "Store" },
-        "agent" => "Agent",
-        "obskura" => "Camera",
-        "buzz" => "Chat",
-        "bitchat" => "Messages",
         "settings" => "Settings",
         "missions" => "Missions",
+        // (the same everywhere: Settings and My Violet say it too)
+        id if violet::phone::own_name(id).is_some() => violet::phone::own_name(id).unwrap_or(id),
         // the games' names, as the Arcade prints them (games.rs)
         game if crate::games::is_game(game) => crate::games::name(game).unwrap_or(if a.title.is_empty() { &a.name } else { &a.title }),
         _ => if a.title.is_empty() { &a.name } else { &a.title },

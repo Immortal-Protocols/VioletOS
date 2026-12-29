@@ -816,6 +816,14 @@ struct BandCache {
     canvas: Canvas,
 }
 
+/// Whether a field of a page is for words, by what the page says of it.
+fn takes_words(kind: &str, name: &str, hint: &str) -> bool {
+    const NOT: [&str; 20] = ["mail", "user", "login", "account", "name", "tel", "phone", "zip", "plz", "post", "code", "url", "http", "iban", "card", "number", "nummer", "date", "token", "key"];
+    let of = |s: &str| { let s = s.to_ascii_lowercase(); NOT.iter().any(|n| s.contains(n)) };
+    matches!(kind, "" | "text" | "search" | "textarea") && !of(name) && !of(hint)
+}
+
+
 #[derive(Clone, Debug)]
 struct ActiveForm {
     form_idx: usize,
@@ -830,6 +838,8 @@ struct ActiveForm {
     glass_input_id: Option<String>,
     /// A password field: the keyboard takes it as typed (no full stop at two spaces, #181).
     password: bool,
+    /// Words are written in it, not an address, a name one signs in with, or a number: the keyboard may think along.
+    words: bool,
 }
 
 enum EditMode {
@@ -1186,10 +1196,13 @@ impl Browser {
 
     fn start_editing_form(&mut self, form: ActiveForm) {
         self.sheet = None;
-        let password = form.password;
+        let (password, words) = (form.password, form.words);
         self.edit = EditMode::Form(form);
         self.focus_rev = self.focus_rev.wrapping_add(1);
         self.keys = Keyboard::with_action("go");
+        if !words {
+            self.keys = std::mem::take(&mut self.keys).without_words();
+        }
         self.keys.exact = password;
         self.keys.show();
     }
@@ -2305,6 +2318,7 @@ impl Browser {
                     {
                         self.start_editing_form(ActiveForm {
                             password: inp.kind == "password",
+                            words: takes_words(&inp.kind, &inp.id, &inp.ph),
                             form_idx: idx,
                             form_id: idx + 1,
                             action: format!("glass:{}", inp.id),
@@ -4057,6 +4071,7 @@ impl Browser {
                         fp::feel::haptic("tick");
                         self.start_editing_form(ActiveForm {
                             password: inp.kind == "password",
+                            words: takes_words(&inp.kind, &inp.id, &inp.ph),
                             form_idx: idx,
                             form_id: idx + 1,
                             action: format!("glass:{}", inp.id),
@@ -4109,6 +4124,7 @@ impl Browser {
                                     .unwrap_or_else(|| ctrl.value.clone());
                                 self.start_editing_form(ActiveForm {
                                     password: ctrl.kind == FieldKind::Password,
+                                    words: ctrl.kind != FieldKind::Password && takes_words("text", &ctrl.name, &ctrl.placeholder),
                                     form_idx,
                                     form_id: ctrl.form_id,
                                     action: ctrl.form_action,
@@ -4420,6 +4436,9 @@ fn main() {
     let mut pending_dirty = Dirty::None;
     loop {
         let timeout = pending.or_else(|| b.wait()).unwrap_or(Duration::from_millis(80));
+        // (while one writes the caret goes and comes)
+        let writes = !matches!(b.edit, EditMode::None);
+        let timeout = if writes { timeout.min(violet::select::behind_turns().0) } else { timeout };
         let mut next = match msg_rx.recv_timeout(timeout) {
             Ok(m) => Some(m),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -4433,6 +4452,9 @@ fn main() {
         pending_dirty = Dirty::None;
         pending = None;
         dirty.merge(b.step());
+        if writes && violet::select::behind_turns().1.is_some() {
+            dirty.merge(Dirty::Full);
+        }
 
         while let Some(msg) = next {
             match msg {

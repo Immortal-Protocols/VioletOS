@@ -1,0 +1,4 @@
+.es25 { position: absolute; inset: 0; background: #fff; color: #000; border-radius: 32px; corner-shape: var(--sq); font: 400 14px/20px var(--taste-sans); letter-spacing: -.0065em; cursor: pointer; overflow: hidden; }
+.es25 > div { position: absolute; left: 32px; width: 520px; height: 160px; } .es25 p { margin: 0; color: #6b6b6b; }
+.es25 i { position: absolute; left: 0; top: 32px; width: 72px; height: 28px; border-radius: 12px; background: #d6d6d6; } .es25 i.n { top: 64px; background: #000; }
+.es25 svg { position: absolute; left: 0; top: 104px; overflow: visible; } .es25 svg.n { left: 264px; }

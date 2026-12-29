@@ -59,6 +59,23 @@ enum AgentSetupTool {
            FileManager.default.isExecutableFile(atPath: binary.path) { return binary.path }
         return executable("gh")
     }
+
+    /// The name this Mac is signed in to GitHub with; nil when it is not.
+    static func githubName() async -> String? {
+        guard let gh = githubCLI else { return nil }
+        return await Task.detached { () -> String? in
+            let process = Process(), out = Pipe()
+            process.executableURL = URL(fileURLWithPath: gh)
+            process.arguments = ["api", "user", "--jq", ".login"]
+            process.standardOutput = out
+            process.standardError = FileHandle.nullDevice
+            guard (try? process.run()) != nil else { return nil }
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let name = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return process.terminationStatus == 0 && !name.isEmpty ? name : nil
+        }.value
+    }
 }
 
 struct AgentModalPanel<Content: View>: View {

@@ -208,7 +208,14 @@ final class Antigravity: CloudAgentSession {
         return effort.map { "\(model)-\($0)" } ?? model
     }
 
-    func say(_ text: String, refused: (() -> Void)? = nil) {
+    func say(_ text: String, refused: (() -> Void)? = nil) { say([["type": "text", "text": text]], refused) }
+    func say(_ text: String, picture: URL, refused: (() -> Void)?) {
+        let kind = picture.pathExtension == "png" ? "image/png" : "image/jpeg"
+        let image = (try? Data(contentsOf: picture)).map { [["type": "image", "mimeType": kind, "data": $0.base64EncodedString()] as [String: Any]] } ?? []
+        say([["type": "text", "text": text]] + image, refused)
+    }
+
+    private func say(_ prompt: [[String: Any]], _ refused: (() -> Void)?) {
         guard let sid = thread else { return }
         if activeTurn != nil { refused?(); return }
         onActivity("thinking"); turnFailure = nil; turnBuffer = ""
@@ -216,7 +223,7 @@ final class Antigravity: CloudAgentSession {
         let turnID = UUID().uuidString; activeTurn = turnID
         let sendPrompt = { [weak self] in
             guard let self, self.activeTurn == turnID, let sid = self.thread else { return }
-            self.call("session/prompt", ["sessionId": sid, "prompt": [["type": "text", "text": text]]], timeout: self.promptTimeout, resetOnActivity: true) { [weak self] r, err in
+            self.call("session/prompt", ["sessionId": sid, "prompt": prompt], timeout: self.promptTimeout, resetOnActivity: true) { [weak self] r, err in
                 guard let self, self.activeTurn == turnID else { return }
                 self.activeTurn = nil; self.onActivity("idle")
                 if let err {

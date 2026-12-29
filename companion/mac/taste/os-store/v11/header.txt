@@ -1,0 +1,16 @@
+EVERYTHING ON ONE CANVAS: what is new today, and under it what was liked, live · version 11
+From: v10, v9 and v8
+Change: the owner, 25 December, after versions 9 and 10: only part of the designs was there; the phone key could not be tapped; the white strip and
+        the ring at the foot; invented words; phones as pictures in every page of Settings; sliders and the storage bar with another corner and
+        padding than the boxes beside them; no gradient on dark; a model selector in the agent; the ring and the flower alive; Unpair asks
+Feels:  one box, one corner, one ring and one field; what you touch becomes what comes, and goes back into it
+Rules:  - Every row, slider, choice and bar is one box: 60 high, corner 23, words 20 in, 4 apart; it cuts its own full part
+        - Over every group stands its label, 14/20 at 56 %, 28 under the box before it and 10 over its own
+        - Nothing lies round what floats: no ring, no strip; past 6 of scrolling a key is one grey darker, #dfdfdf for #f0f0f0
+        - At the foot the bar lies on the page, which only gets paler behind it, over 75, beginning 36 above the bar
+        - On dark the liquid is one grey, #2b2b2b, cards in it #383838; at rest it is black round the camera
+        - The agent's field has two rows and is 100 high; a menu is its key grown large in .36 s, one shape there and back
+Avoid:  gradients, haze, strips, rings, invented words, a phone where no phone is meant, a key that leads nowhere
+Sample: networks, carrier, devices, MacBook Pro, the charge of 62, 26 of 64 GB, Violet 21, the names of the models, downloads by version and by day of
+        the apps "made by me", what Violet answers, the chats, Mara. Real: the applications, their sizes and permissions, the settings and their
+        choices (apps/open/settings), the pictures of applications and changes, the leaderboard's people, the camera.

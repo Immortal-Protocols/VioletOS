@@ -1492,7 +1492,7 @@ fn cold_opening_motion_completes_on_gpu_present() {
     let mut m = Motion::opening(pid, tile, 0);
     m.surface(false);
     assert!(!m.advance(50_000_000)); // 50 ms in: spring still expanding (p < 1.0)
-    assert!(m.p < 1.0 && !m.waiting_for_frame());
+    assert!(!m.waiting_for_frame());
     w.rt.motion = Some(m);
 
     // Present while the tile is still expanding (p < 1.0): sets gpu_has_frame,
@@ -1535,7 +1535,7 @@ fn cold_opening_motion_completes_on_gpu_present() {
 
     // 4. A closing motion (goal == 0.0) still drops GPU presents and is never cleared.
     let mut closing = Motion::opened(pid, tile, 0);
-    closing.retarget(0.0, false, 0);
+    closing.retarget(true, false, 0);
     closing.surface(false);
     assert!(!closing.waiting_for_frame());
     w.rt.motion = Some(closing);

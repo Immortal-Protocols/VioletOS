@@ -1,0 +1,9 @@
+/* version 20: the control center and the top edge */
+.wd20 { position: absolute; height: 20px; font-size: 15px; line-height: 20px; letter-spacing: -.008em; color: #fff; white-space: nowrap; } .wd20 .zsv { display: block; color: #fff; } .wd20 .zn { font-size: 15px; }
+.ky20 { position: absolute; inset: 0; pointer-events: none; } .ky20 button { position: absolute; pointer-events: auto; font-size: 15px; line-height: 20px; letter-spacing: -.008em; text-align: center; border: 0; padding: 0; }
+.ky20.body button { top: 58px; width: 138px; height: 52px; border-radius: 26px; } .ky20.body .a { left: 40px; background: #232323; color: #ececec; } .ky20.body .b { left: 182px; background: #fff; color: #000; }
+.ky20.drops button { left: 0; top: 0; width: 126px; height: 54px; border-radius: 27px; background: none; color: #fff; } .ky20 button:focus-visible { outline: 2px solid #8a8a8a; outline-offset: 2px; }
+.cr20, .cr20 svg { display: block; width: 24px; height: 24px; color: #fff; stroke: #fff; } .g20 { position: relative; display: block; width: 48px; height: 48px; } .g20 > span { position: absolute; inset: 0; }
+.nt20 { position: absolute; inset: 0; z-index: 30; background: #000; opacity: 0; transition: opacity .3s; pointer-events: none; }
+.hr20 { inset: 0; width: 360px; height: 800px; } .gr20 { width: 360px; height: 800px; } .gr20:focus { outline: none; }
+.tw19 { display: grid; justify-items: center; gap: 2px; } .wh19 .in19 { color: #000; } .wh19 .wd19, .bl19 .wd19 { color: #ececec; } .gr19 { width: 360px; height: 44px; left: 0; top: 756px; }

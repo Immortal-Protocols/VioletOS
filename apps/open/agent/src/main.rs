@@ -6,6 +6,7 @@
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
 extern crate alloc;
+mod aside;
 mod bundle_install;
 #[cfg(test)]
 mod bundle_install_agent_tests;
@@ -15,24 +16,40 @@ mod voice_header_test;
 mod code;
 mod builds;
 mod chat;
+mod chats;
 mod models;
 #[cfg(test)]
 mod chat_adversarial;
 mod control;
-mod dust;
 mod faceplate;
+mod dictate;
 mod direct;
+mod disk;
+mod drops;
+mod edge;
 mod glass;
+mod halt;
+mod hands;
 mod link;
+mod jpeg;
 mod llm;
 mod locomo;
+mod look;
 mod motion;
 mod os_install;
+mod said;
 mod scan;
 mod publisher;
 mod secure;
+mod signs;
+mod store;
+mod timer;
+mod told;
 mod twin;
+mod unheard;
 mod voice;
+mod wish;
+mod work;
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
@@ -86,6 +103,7 @@ enum Msg {
     Played(voice::Played),
     Direct(u32, direct::Event),
     Scan(scan::Scan),
+    Look(look::Seen),
     Local(Result<secure::Invitation, String>),
     /// The answer to one of the Mac's phone commands (control.rs), for its id.
     Phone(u32, u64, Value),
@@ -185,7 +203,7 @@ impl Saved {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Activity {
     Listening,
     Thinking,
@@ -254,6 +272,38 @@ struct OverlayInstall {
 struct Agent {
     composer: faceplate::Composer,
     chat: chat::Chat,
+    /// The chats before this one (chats.rs), and the city whose clock says when they were.
+    chats: chats::Chats,
+    /// Those that were thrown away for good and the Mac has not heard of, whether it can, and when it was told last.
+    gone: chats::Gone,
+    mac_forgets: bool,
+    told_gone: Option<Instant>,
+    made: wish::Made,
+    city: usize,
+    /// What the Mac does for the message that is being answered, or for what it builds; what it did for the last answers,
+    /// by their words; and what was done for an offer (work.rs).
+    work: work::Steps,
+    worked: Vec<(String, work::Steps)>,
+    offer_steps: work::Steps,
+    /// What the Mac has understood of the words that are being said.
+    hearing: String,
+    /// The Mac tells its steps and stops or repeats a build when it is asked to (its hello's `work`).
+    mac_tells: bool,
+    mac_said_hello: bool,
+    /// The last answer was stopped by the person.
+    stopped: bool,
+    /// What the Mac does for this phone: whether it stays awake while it builds, and asks before it installs. None from a
+    /// Mac that has no such choice.
+    mac_settings: Option<(bool, bool)>,
+    /// The answer that is being read out.
+    saying: Option<String>,
+    /// The camera for a photo: stop, take; and what it sees.
+    photo: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    photo_view: Option<(usize, usize, Vec<u32>)>,
+    /// The message whose picture went over this connection.
+    picture_sent: String,
+    /// What the phone's top edge says of it (edge.rs).
+    edge: edge::Edge,
     models: models::ModelPicker,
     typed_status_supported: bool,
     typed_retry_at: Option<Instant>,
@@ -268,12 +318,30 @@ struct Agent {
     /// unless the user turned it on. Nothing Shield goes to the Mac while off.
     shield_on: bool,
     shield_checked: Option<Instant>,
-    /// Settings › Agent › Speak replies to Mac messages (fp.agentSpeakMac): off by default.
-    speak_mac_replies: bool,
-    /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`, on unless turned off).
+    /// Settings › Violet › Install apps when they are ready (`fp.agentAutoApps`, on unless turned off).
     auto_apps: bool,
+    /// The Mac shares its own chats and keeps none for this phone: what is typed here is a line of the one it is in (`chat_list`; docs/agent-protocol.md).
+    mac_chats: bool,
     /// True while the Mac's current speaking turn originated as a typed Mac message.
     speech_origin_mac: bool,
+    /// What belongs to an answer that was stopped does not come through (halt.rs).
+    halt: halt::Halt,
+    /// Which words of a spoken answer have been heard, and which sound plays when.
+    said: said::Said,
+    line: Arc<std::sync::Mutex<voice::Timeline>>,
+    /// Speech that came for a question that was written, and that nobody hears (unheard.rs).
+    unheard: unheard::Unheard,
+    /// The Mac asked the player to stop, and waits for its word.
+    stop_came: bool,
+    /// What she does on this phone's screen, for the top edge; and that a task of hers there goes on.
+    hands: hands::Hands,
+    works: bool,
+    /// What is made that was asked for while talking, step by step: a Mac that keeps no list of it only says that it builds. It goes on while she answers something else.
+    making: work::Steps,
+    /// An application that was deleted here and can be taken back: its name.
+    deleted: String,
+    /// The first of `phone_epoch` in this session: an action that a later one overtook was stopped here.
+    phone_since: u32,
     me: Identity,
     saved: Saved,
     /// Our relay: the shared setting "relay", else the built-in one.
@@ -284,6 +352,9 @@ struct Agent {
     using: String,
     /// A Mac's code the camera read: pairing with it.
     invitation: Option<secure::Invitation>,
+    /// The phone has a Mac and is about to have another: its link stands in the pairing room, and the Mac it has is kept
+    /// until the new one has answered.
+    rejoin: bool,
     /// Scanning: the camera thread's stop flag, and the last frame.
     scanning: Option<Arc<AtomicBool>>,
     preview: Option<(usize, usize, Vec<u8>)>,
@@ -309,6 +380,12 @@ struct Agent {
     offer: Option<Offer>,
     session: Option<Session>,
     relay_up: bool,
+    /// Why the relay is not reached, as the last try found it (None: it is, or the first try is still going on).
+    no_way: Option<NoWay>,
+    /// While this phone shows its code: a Mac that read it is here (true), or it was and went (false).
+    came: Option<bool>,
+    /// When the relay was last asked for again because somebody waits for it (`hurry`).
+    hurried: Instant,
     status: String,
     activity: Activity,
     level: f32,
@@ -331,6 +408,8 @@ struct Agent {
     os_now: Option<os_install::Now>,
     os_looked: Option<Instant>,
     os_files: os_install::Files,
+    /// What the OS Store asked of the Mac (store.rs).
+    shop: store::Shop,
     /// When this process started: the phone was just unlocked (runtime/open/device.rs `start_home`).
     started: Instant,
     /// The agent's words so far this turn, shown as they arrive.
@@ -349,6 +428,16 @@ struct Agent {
     install_stage_path: String,
     /// Injectable hook for runtime sys commands (`overlay`, `update`, `usb`, `install`, etc.; defaults to `violet::sys`).
     sys_hook: Box<dyn FnMut(&str) -> String>,
+    /// Where the phone says what every app on it is called.
+    home_apps: String,
+    /// Where other applications leave words for her: a draft, and what is sent at once. How often one was seen lying there while another application is in front.
+    handed: [String; 2],
+    lies: u8,
+    /// Since when she is in front.
+    came_in_front: Option<Instant>,
+    /// What went to the Mac, for a stand-in of one (pages/walk.rs).
+    #[cfg(test)]
+    told: Vec<Value>,
     python_requested: Option<Instant>,
     locomo: locomo::Locomo,
     llm: llm::Broker,
@@ -356,6 +445,9 @@ struct Agent {
     /// The newest installed app: (name, title).
     built: Option<(String, String)>,
     listening: Arc<AtomicBool>,
+    microphone: Option<std::thread::Thread>,
+    /// The page is to be drawn at once, though nobody looks: somebody is about to pull it in.
+    behind: bool,
     muted: bool,
     /// User explicitly started a voice session (from Home, top ear, or Agent orb).
     home_session: bool,
@@ -378,6 +470,8 @@ struct Agent {
     /// Screenshots taken for the Mac: each has its own frame id.
     shots: std::sync::Arc<std::sync::Mutex<u64>>,
     phone_epoch: Arc<std::sync::atomic::AtomicU32>,
+    /// The session alone (`phone_epoch` a Stop raises, too): what is sent to a Mac for its Preview goes on when an answer is stopped, and ends with the session.
+    session_epoch: Arc<std::sync::atomic::AtomicU32>,
     dirty: bool,
     mic_bytes: u64,
     gate: voice::Gate,
@@ -396,6 +490,25 @@ pub(crate) fn test_agent() -> Agent {
     Agent {
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
+        chats: Default::default(),
+        gone: Default::default(),
+        mac_forgets: false,
+        told_gone: None,
+        made: Default::default(),
+        city: 0,
+        work: Default::default(),
+        worked: Vec::new(),
+        offer_steps: Default::default(),
+        hearing: String::new(),
+        mac_tells: false,
+        mac_said_hello: false,
+        stopped: false,
+        mac_settings: None,
+        saying: None,
+        photo: None,
+        photo_view: None,
+        picture_sent: String::new(),
+        edge: Default::default(),
         models: models::ModelPicker::new(),
         typed_status_supported: false,
         typed_retry_at: None,
@@ -406,15 +519,26 @@ pub(crate) fn test_agent() -> Agent {
         shield_polled: None,
         shield_on: false,
         shield_checked: None,
-        speak_mac_replies: false,
         auto_apps: true,
+        mac_chats: false,
         speech_origin_mac: false,
+        halt: Default::default(),
+        said: Default::default(),
+        line: Default::default(),
+        unheard: Default::default(),
+        stop_came: false,
+        phone_since: 0,
+        hands: Default::default(),
+        works: false,
+        making: Default::default(),
+        deleted: String::new(),
         me: Identity::from_seed(seed),
         saved: Saved { seed, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
         relay: RELAY.into(),
         relay_set: false,
         using: RELAY.into(),
         invitation: None,
+        rejoin: false,
         scanning: None,
         preview: None,
         camera_failed: false,
@@ -433,6 +557,9 @@ pub(crate) fn test_agent() -> Agent {
         offer: None,
         session: None,
         relay_up: false,
+        no_way: None,
+        came: None,
+        hurried: Instant::now(),
         status: String::new(),
         activity: Activity::Listening,
         level: 0.0,
@@ -448,6 +575,7 @@ pub(crate) fn test_agent() -> Agent {
         os_now: None,
         os_looked: None,
         os_files: os_install::Files::test(),
+        shop: store::Shop::new(store::Files::test()),
         started: Instant::now(),
         partial: None,
         install: None,
@@ -461,6 +589,12 @@ pub(crate) fn test_agent() -> Agent {
             .join(format!("agent-overlay-test-{}.stage", std::process::id()))
             .display()
             .to_string(),
+        #[cfg(test)]
+        told: Vec::new(),
+        home_apps: String::new(),
+        handed: [String::new(), String::new()],
+        lies: 0,
+        came_in_front: None,
         install_stage_path: std::env::temp_dir()
             .join(format!("agent-install-test-{}.stage", std::process::id()))
             .display()
@@ -472,6 +606,8 @@ pub(crate) fn test_agent() -> Agent {
         glass: glass::Broker::default(),
         built: None,
         listening: Arc::new(AtomicBool::new(false)),
+        microphone: None,
+        behind: false,
         muted: true,
         home_session: false,
         pending_mic_wake: false,
@@ -486,6 +622,7 @@ pub(crate) fn test_agent() -> Agent {
         tx,
         shots: Default::default(),
         phone_epoch: Default::default(),
+        session_epoch: Default::default(),
         dirty: true,
         mic_bytes: 0,
         gate: voice::Gate::default(),
@@ -493,6 +630,19 @@ pub(crate) fn test_agent() -> Agent {
         silence: 0,
         since: Instant::now(),
     }
+}
+
+/// How often the relay is asked for while somebody looks at a page that waits for it. The link's own waits grow to half a
+/// minute: too long for one who has just joined a network and stands there.
+const HURRY: Duration = Duration::from_secs(3);
+
+/// Why the relay is not reached.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NoWay {
+    /// This phone is in no network: nothing leaves it.
+    Offline,
+    /// It is in one, and nothing comes back from the internet.
+    Silent,
 }
 
 fn now_ms() -> u64 {
@@ -505,26 +655,33 @@ impl Agent {
     }
 
     /// (Re)connect to the room this phone belongs in.
+    /// A session begins or ends. What `phone_epoch` was before.
+    fn new_session(&mut self) -> u32 {
+        self.session_epoch.fetch_add(1, Ordering::Relaxed);
+        self.phone_epoch.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn connect(&mut self) {
         self.abort_bundle_install("connection changed", false);
-        self.composer.dictation=None;
         self.locomo.set_available(false);
         self.generation += 1;
-        self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        self.new_session();
         let _ = violet::sys("app-api disconnect");
         self.session = None;
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
         self.typed_status_supported = false;
         self.typed_retry_at = None;
+        self.mac_gone();
         self.twin.on_disconnected();
         self.shield_requested = false;
         self.shield_polled = None;
         self.offer = None;
         self.relay_up = false;
+        self.came = None;
         self.stop_direct();
         self.using = self.relay.clone();
-        match (self.saved.peer, &self.invitation) {
+        match (self.saved.peer.filter(|_| !self.rejoin), &self.invitation) {
             (Some(mac), _) => {
                 self.invitation = None;
                 self.secret = None;
@@ -601,6 +758,18 @@ impl Agent {
     fn relay_send(&self, m: Vec<u8>) {
         if let Some(l) = &self.link {
             let _ = l.send(m);
+        }
+    }
+
+    /// Once a pass of the loop: a page that pairs is in front and the relay is not reached.
+    fn hurry(&mut self, now: Instant) {
+        use faceplate::pages::{scene, Scene};
+        if self.relay_up || !self.focused || !self.joins() || now.saturating_duration_since(self.hurried) < HURRY {
+            return;
+        }
+        if self.sheet.is_some() || matches!(scene(self), Scene::Show | Scene::Joining) {
+            self.hurried = now;
+            self.relay_send(Vec::new());
         }
     }
 
@@ -693,6 +862,10 @@ impl Agent {
     }
 
     fn send_json(&mut self, v: Value) {
+        #[cfg(test)]
+        if self.session.is_some() {
+            self.told.push(v.clone());
+        }
         self.send(0x10, v.to_string().as_bytes());
     }
 
@@ -702,6 +875,8 @@ impl Agent {
     /// `replay`), so the copy that arrives second is dropped there.
     fn send_json_sure(&mut self, v: Value) {
         let Some(s) = self.session.as_mut() else { return };
+        #[cfg(test)]
+        self.told.push(v.clone());
         let body = v.to_string();
         let mut plain = Vec::with_capacity(body.len() + 1);
         plain.push(0x10);
@@ -723,9 +898,9 @@ impl Agent {
     }
 
     fn offer_hello(&mut self) {
-        let mode = if self.paired() { secure::SESSION } else { secure::PAIRING };
+        let mode = if self.joins() { secure::PAIRING } else { secure::SESSION };
         // Pairing with a code the Mac showed: prove we read its secret.
-        let proof = self.invitation.as_ref().filter(|_| !self.paired()).map(|i| i.secret);
+        let proof = self.invitation.as_ref().filter(|_| self.joins()).map(|i| i.secret);
         let o = secure::offer(&self.me, secure::PHONE, mode, &self.room, proof.as_ref());
         self.relay_send(o.message.clone());
         self.offer = Some(o);
@@ -736,14 +911,19 @@ impl Agent {
         match e {
             link::Net::Connected => {
                 self.relay_up = true;
+                self.no_way = None;
                 if self.paired() {
                     self.status = format!("Waiting for {}…", self.mac_name());
                 }
             }
-            link::Net::PeerUp => self.offer_hello(),
+            link::Net::PeerUp => {
+                self.came = (self.joins() && self.invitation.is_none()).then_some(true);
+                self.offer_hello();
+            }
             link::Net::PeerDown => {
+                self.came = self.came.map(|_| false);
                 let had_session = self.session.is_some();
-                self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+                self.new_session();
                 let _ = violet::sys("app-api disconnect");
                 self.session = None;
                 self.invalidate_chat_models();
@@ -764,11 +944,14 @@ impl Agent {
                     self.status = format!("Waiting for {}…", self.mac_name());
                 }
             }
-            link::Net::Lost(why) => {
+            link::Net::Lost(why, offline) => {
                 println!("agent: relay: {why}");
+                // (a line that was up and broke is tried again at once: what it is, the next try tells)
+                self.no_way = if offline { Some(NoWay::Offline) } else { (!self.relay_up).then_some(NoWay::Silent) };
+                self.came = None;
                 let had_session = self.session.is_some();
                 self.relay_up = false;
-                self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+                self.new_session();
                 let _ = violet::sys("app-api disconnect");
                 self.session = None;
                 self.invalidate_chat_models();
@@ -806,7 +989,7 @@ impl Agent {
         if h.role != secure::MAC {
             return;
         }
-        let pairing = !self.paired();
+        let pairing = self.joins();
         let trusted = match (pairing, self.saved.peer, self.secret, &self.invitation) {
             // The Mac's own code named its key.
             (true, _, Some(_), Some(inv)) => h.mode == secure::PAIRING && h.ed == inv.key,
@@ -816,6 +999,7 @@ impl Agent {
         };
         if !trusted {
             println!("agent: refused a Mac that is not ours");
+            self.came = self.came.map(|_| false);
             return;
         }
         // The phone leads: only a Mac's answer to the offer it has out completes
@@ -831,6 +1015,10 @@ impl Agent {
         let Some(session) = secure::complete(ours, &h, secure::PHONE, &self.room, &phone, &h.ed) else { return };
         if pairing {
             let scanned = self.invitation.take();
+            if std::mem::take(&mut self.rejoin) {
+                // another Mac: what belonged to the one before goes with it
+                self.forget_this_mac();
+            }
             let local = scanned.as_ref().is_some_and(|i| i.relay == LOCAL_RELAY);
             println!("agent: paired with a new Mac{}", if local { " (local companion)" } else if scanned.is_some() { " (its code, read by the camera)" } else { "" });
             self.saved.peer = Some(h.ed);
@@ -839,18 +1027,30 @@ impl Agent {
             self.saved.relay = scanned.map(|i| i.relay).filter(|r| *r != self.relay);
             self.saved.save();
             self.chat.path = Some(chat::PATH.into());
+            self.chats.path = Some(chats::PATH.into());
             self.persist_chat();
             self.builds = Default::default();
-            // the screen closes into the conversation; a notice says so (handset.js: 2.4 s)
-            self.notice = Some(faceplate::Notice::new(format!("Paired with {}", self.mac_name()), "Say hello", 2400));
+            if faceplate::pages::on() {
+                // the two flow into one, and the page says so until Start (the first run's card has its own end)
+                if self.sheet.is_none() {
+                    self.composer.view.home();
+                    self.composer.view.paired_at = Some(Instant::now());
+                    violet::faceplate::feel::haptic("success");
+                }
+            } else {
+                // the screen closes into the conversation; a notice says so (handset.js: 2.4 s)
+                self.notice = Some(faceplate::Notice::new(format!("Paired with {}", self.mac_name()), "Say hello", 2400));
+            }
             // Both sides move to the session room now.
             self.connect();
             return;
         }
         self.abort_bundle_install("connection changed", false);
-        self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        self.phone_since = self.new_session() + 1;
         let _ = violet::sys("app-api disconnect");
         self.session = Some(session);
+        // (the numbers begin anew; a stop the Mac did not hear of goes out again)
+        let stop_again = std::mem::take(&mut self.halt).shut();
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
         self.typed_status_supported = false;
@@ -858,13 +1058,17 @@ impl Agent {
         self.shield_requested = false;
         self.shield_polled = None;
         self.shield_on = shield_link_on();
-        self.speak_mac_replies = speak_mac_replies_on();
         self.auto_apps = self.read_auto_apps();
+        self.mac_chats = false;
         self.speech_origin_mac = false;
         self.shield_checked = Some(Instant::now());
         self.status = self.connected();
         self.say_hello();
+        if stop_again {
+            self.tell_stop();
+        }
         self.os_session();
+        self.shop_session();
         if !self.muted && (self.pending_mic_wake || self.home_session) {
             println!("agent: waking Mac voice session after handshake");
             self.send_json(json!({"t": "mic", "listening": true}));
@@ -891,9 +1095,9 @@ impl Agent {
         let mut hello = json!({
             "t": "hello",
             "typed_status": true,
+            // it can ask before something that was built goes on it
+            "asks": 1,
             "app_bundle_stream": 1,
-            "chats": 1,
-            "single_timeline": 1,
             "conversation_id": self.chat.conversation,
             "message_ids": self.chat.known_ids(),
             "reset_pending": self.chat.reset_pending,
@@ -916,9 +1120,11 @@ impl Agent {
             "state_generation": twin_gen,
             "speech_mulaw": true,
             "shield": self.shield_on,
-            "speak_mac_replies": self.speak_mac_replies,
             "auto_apps": self.auto_apps
         });
+        if self.mac_chats {
+            (hello["chats"], hello["single_timeline"]) = (1.into(), 1.into());
+        }
         self.owner_os_hello(&mut hello, slot_sectors);
         self.send_json(hello);
     }
@@ -947,19 +1153,9 @@ impl Agent {
                     self.on_json(v);
                 }
             }
-            0x21 if body.len() >= 4 => {
-                if self.allow_incoming_speech() {
-                    let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
-                    let _ = self.speech.send(voice::Speech::Pcm(seg, body[4..].to_vec()));
-                }
-            }
+            0x21 if body.len() >= 4 => self.speech_came(u32::from_le_bytes(body[..4].try_into().unwrap()), body[4..].to_vec()),
             // The same speech in µ-law, half the bytes (the Mac sends it once our hello says "speech_mulaw").
-            0x24 if body.len() >= 4 => {
-                if self.allow_incoming_speech() {
-                    let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
-                    let _ = self.speech.send(voice::Speech::Pcm(seg, voice::unmulaw(&body[4..])));
-                }
-            }
+            0x24 if body.len() >= 4 => self.speech_came(u32::from_le_bytes(body[..4].try_into().unwrap()), voice::unmulaw(&body[4..])),
             0x33 => self.locomo.part(body),
             0x32 if self.shield_requested && self.shield_on && body.len() <= 512 => {
                 violet::sys(&format!("shield-agent push {}", secure::hex(body)));
@@ -970,6 +1166,8 @@ impl Agent {
                     i.data(body, Instant::now());
                 }
             }
+            // a picture of something made on the Mac, for the OS Store (store.rs)
+            0x35 => self.store_picture(body),
             0x30 if body.len() >= 4 => {
                 let offset = u32::from_le_bytes(body[..4].try_into().unwrap()) as u64;
                 if self.overlay_install.is_some() {
@@ -987,15 +1185,17 @@ impl Agent {
         }
     }
 
+    /// Whoever speaks to it is spoken to, and whoever writes is written to, here and on the Mac: a voice is played only in a
+    /// conversation that is spoken on this phone, and for an answer that was asked to be read out. Whatever a Mac sends.
     fn allow_incoming_speech(&self) -> bool {
-        !self.speech_origin_mac || self.speak_mac_replies
+        self.saying.is_some() || self.home_session && !self.speech_origin_mac
     }
 
     fn read_auto_apps(&mut self) -> bool {
         (self.sys_hook)("get fp.agentAutoApps").trim() != "off"
     }
 
-    /// Settings › Agent › Installing › Install apps when ready changed: tell the Mac live.
+    /// Settings › Violet › Install apps when they are ready changed: tell the Mac live.
     fn apply_install_prefs(&mut self, apps: bool) {
         if apps == self.auto_apps {
             return;
@@ -1003,17 +1203,47 @@ impl Agent {
         self.auto_apps = apps;
         println!("agent: install apps when ready {}", if apps { "on" } else { "off" });
         self.send_json(json!({"t": "install_prefs", "apps": apps}));
+        // (what is built out of a talk with her asks by a word of its own, "Ask before installing" on the page of this Mac: one choice for both)
+        if let Some(s) = self.mac_settings.as_mut().filter(|s| s.1 == apps) {
+            s.1 = !apps;
+            self.send_json_sure(json!({"t": "setting", "key": "ask", "on": !apps}));
+        }
     }
 
-    fn apply_speak_mac_replies(&mut self, on: bool) {
-        if on == self.speak_mac_replies {
-            return;
+    /// A part of what Violet says, 24 kHz, of the piece of speech `seg`.
+    fn speech_came(&mut self, seg: u32, pcm: Vec<u8>) {
+        let now = Instant::now();
+        if self.allow_incoming_speech() && self.halt.sounds(seg, now) {
+            self.said.sound(seg, pcm.len() / 2);
+            let _ = self.speech.send(voice::Speech::Pcm(seg, pcm));
+        } else {
+            // (the Mac's answer may wait for this)
+            let report = self.unheard.came(seg, pcm.len() / 2, now);
+            self.send_json_sure(report);
         }
-        self.speak_mac_replies = on;
-        println!("agent: speak replies to Mac messages {}", if on { "on" } else { "off" });
-        self.send_json(json!({"t": "speak_mac_replies", "on": on}));
-        if !on && self.speech_origin_mac && (self.speaking || self.activity == Activity::Speaking) {
-            self.stop_speaking(true);
+    }
+    /// What the phone's player says of the sound it has: how far it is, or that it was stopped.
+    fn player_says(&mut self, report: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(report) else { return };
+        if msg["type"] == "stopped" {
+            let asked = std::mem::take(&mut self.stop_came);
+            // (it was stopped here so that it is quiet, and what was written goes on being answered: a Mac that knows only one stop would
+            // end that with it. For that one the rest of this sound is over)
+            if !asked && !self.halt.tells() && !self.chat.known_ids().is_empty() {
+                if let Some(seg) = msg["seg"].as_u64() {
+                    let report = self.unheard.came(seg as u32, unheard::ALL, Instant::now());
+                    self.send_json_sure(report);
+                }
+                return;
+            }
+        }
+        self.send_json(json!({"t": "audio_report", "msg": msg}));
+    }
+    /// Once a pass of the loop: the answer to what was written does not hang on a word that got lost.
+    fn speech_unheard(&mut self, now: Instant) {
+        let waits = self.session.is_some() && !self.chat.known_ids().is_empty();
+        for report in self.unheard.step(waits, now) {
+            self.send_json_sure(report);
         }
     }
 
@@ -1056,7 +1286,6 @@ impl Agent {
                 println!("agent: Violet Shield {}", if on { "on" } else { "off" });
                 self.send_json(json!({"t": "shield", "on": on}));
             }
-            self.apply_speak_mac_replies(speak_mac_replies_on());
             let apps = self.read_auto_apps();
             self.apply_install_prefs(apps);
         }
@@ -1093,6 +1322,20 @@ impl Agent {
             "llm_available" => self.llm.available = v["enabled"] == true,
             "hello" => {
                 if let Some(supported) = v["typed_status"].as_bool() { self.typed_status_supported = supported; }
+                self.mac_said_hello = true;
+                // (a second hello, that only gives the agent another name, says nothing of it)
+                self.mac_tells |= v["work"].as_u64().is_some_and(|n| n >= 1);
+                if v["turns"].as_u64().is_some_and(|n| n >= 1) {
+                    self.halt.numbers();
+                }
+                self.mac_forgets |= v["forgets"].as_u64().is_some_and(|n| n >= 1);
+                // A Mac that numbers what belongs to an answer keeps this phone's own chats, with their plans and pictures. Of one that does not, but
+                // shares its chats, the phone shows the one it is in: it says so in a second hello (the first went before anything was heard of the Mac).
+                if self.halt.tells() {
+                    self.chat.timeline = None;
+                } else if v["chats"] == 1 && !std::mem::replace(&mut self.mac_chats, true) {
+                    self.say_hello();
+                }
                 self.typed_retry_at = None;
                 self.flush_pending_send();
                 self.llm.available = v["llm"] == true;
@@ -1139,9 +1382,13 @@ impl Agent {
             "chat_models" => self.receive_chat_models(&v),
             "typed_status" => self.receive_typed_status(&v),
             "conversation_status" => self.receive_conversation_status(&v),
+            "chats_forgotten" => {
+                let ids: Vec<&str> = v["ids"].as_array().map_or(Vec::new(), |a| a.iter().filter_map(|i| i.as_str()).collect());
+                self.gone.done(&ids);
+            }
             "new_conversation" => self.receive_new_conversation(&v),
             "state" => {
-                if !self.chat_packet_current(&v) { return }
+                if !self.chat_packet_current(&v) || !self.halt.takes(&v, Instant::now()) { return }
                 let was = self.activity;
                 match v["origin"].as_str() {
                     Some("mac_text") => self.speech_origin_mac = true,
@@ -1149,6 +1396,10 @@ impl Agent {
                     _ if v["state"].as_str() != Some("speaking") => self.speech_origin_mac = false,
                     _ => {}
                 }
+                if v["state"] != "speaking" {
+                    self.saying = None;
+                }
+                self.works = v["works"] == true;
                 self.activity = match v["state"].as_str() {
                     Some("thinking") => Activity::Thinking,
                     Some("speaking") if self.allow_incoming_speech() => Activity::Speaking,
@@ -1161,8 +1412,23 @@ impl Agent {
                 }
                 if let Some(s) = v["detail"].as_str() {
                     self.status = s.to_string();
+                    self.work.now(s, Instant::now());
+                }
+                match self.activity {
+                    Activity::Building => self.making.now(v["detail"].as_str().unwrap_or(builds::Stage::Building.doing()), Instant::now()),
+                    Activity::Listening => self.making = Default::default(),
+                    _ => {}
                 }
             }
+            // which words a piece of speech is, before its sound; and how far a stop reached
+            "voice" => {
+                let (Some(turn), Some(seg)) = (v["turn"].as_u64(), v["seg"].as_u64()) else { return };
+                if self.halt.voice(seg as u32, turn) && !text("text").trim().is_empty() {
+                    let long: Vec<f32> = v["long"].as_array().map_or(Vec::new(), |a| a.iter().filter_map(|n| n.as_f64()).map(|n| n as f32).collect());
+                    self.said.piece(turn, seg as u32, &text("text").chars().take(2000).collect::<String>(), &long);
+                }
+            }
+            "stopped" => self.halt.confirmed(v["turn"].as_u64(), v["voice"].as_u64()),
             "dictation" => self.dictation_reply(&v),
             // (what goes with each hello was lost with it)
             "hello_again" => {
@@ -1173,6 +1439,7 @@ impl Agent {
             "builds" => {
                 if let Some(sequence) = self.builds.take(&v) {
                     self.tell_failed_builds();
+                    self.tell_ended_builds();
                     self.send_json(json!({"t": "builds_applied", "sequence": sequence}));
                     self.dirty = true;
                 }
@@ -1181,6 +1448,7 @@ impl Agent {
             "mission_build" => {
                 self.dirty |= self.builds.take_one(&v);
                 self.tell_failed_builds();
+                self.tell_ended_builds();
             }
             "staged_offer" => self.receive_staged_offer(&v),
             "offer_status" => self.receive_offer_status(&v),
@@ -1211,33 +1479,72 @@ impl Agent {
                 }
                 let id = v["message_id"].as_str().unwrap_or("");
                 if !id.is_empty() && self.chat.seen(id, user) { return }
+                if user {
+                    self.halt.saw(&v);
+                    if !words.trim().is_empty() {
+                        self.halt.asked();
+                    }
+                } else if !self.halt.takes(&v, Instant::now()) {
+                    return;
+                }
                 if v["final"].as_bool().unwrap_or(true) {
-                    if !user {
+                    if user {
+                        self.said.clear();
+                        self.hearing.clear();
+                        self.stopped = false;
+                        // (a timer that was said is the phone's to set: the Mac need not think about it)
+                        if id.is_empty() && timer::read(&words).is_some_and(|asked| self.set_timer(asked, &words)) {
+                            self.stop_speaking(true);
+                            return;
+                        }
+                    } else {
                         self.partial = None;
+                        self.take_plan(&v["plan"], &mut words);
+                        self.work_done_for(&words);
                     }
                     if !words.is_empty() {
-                        self.lines.push((user, words));
-                    }
-                    let n = self.lines.len();
-                    if n > chat::CACHE_LINES {
-                        self.lines.drain(..n - chat::CACHE_LINES);
+                        self.say_line(user, words);
                     }
                     if !id.is_empty() { self.chat.remember_transcript(id, user); }
                     self.persist_chat();
                 } else if !user {
+                    self.said.text(&words);
                     self.partial = Some(words);
+                } else {
+                    self.hearing = words;
                 }
             }
             "say_stop" => self.stop_speaking(false),
+            "settings" => self.mac_settings = Some((v["awake"] != false, v["ask"] != false)),
+            "say_failed" => {
+                self.saying = None;
+                self.composer.message = text("why").chars().take(90).collect();
+            }
+            // (its pieces did not all arrive: they go again with the message)
+            "picture_again" => {
+                self.picture_sent.clear();
+                self.typed_retry_at = Some(Instant::now());
+            }
+            "plan_gone" => {
+                if self.chat.plan.as_ref().is_some_and(|p| Some(p.id) == v["id"].as_u64()) {
+                    self.chat.plan = None;
+                    self.say_line(false, "Your Mac does not have that plan any more. Ask me once more.".into());
+                    self.persist_chat();
+                }
+            }
             // The Mac's speaker (RoseOS's): duck, unduck, pause, resume, stop.
             "audio" => {
                 let kind = v["ctl"]["type"].as_str().unwrap_or("").to_string();
                 let gain = v["ctl"]["gain"].as_f64().unwrap_or(0.25) as f32;
                 if kind == "stop" {
+                    self.stop_came = true;
                     self.activity = Activity::Listening;
                     self.speech_origin_mac = false;
-                } else if !self.allow_incoming_speech() {
+                    self.halt.new_sound();
+                } else if !self.allow_incoming_speech() || self.halt.silent() {
                     return;
+                } else if kind == "end" {
+                    self.said.end(v["ctl"]["seg"].as_u64().unwrap_or(0) as u32);
                 }
                 let _ = self.speech.send(voice::Speech::Control(kind, gain));
             }
@@ -1248,14 +1555,16 @@ impl Agent {
                 } else { "Python setup failed. Tap Retry setup in the Store." };
                 violet::sys(&format!("notify {text}"));
             }
+            "store_job" => self.receive_store_job(&v),
+            "store_mine" => self.receive_store_mine(&v),
             "install" => self.begin_install(&v),
             "overlay_enroll" => self.handle_overlay_enroll(&v),
             "overlay_status" => self.send_overlay_status("ok"),
             "overlay_install" => self.begin_overlay_install(&v),
             "overlay_install_end" => self.finish_overlay_install(),
             "twin_manifest" | "twin_fetch" if self.session.is_some() => {
-                let worker = self.twin_worker.get_or_insert_with(|| twin::TwinWorker::new(self.phone_epoch.clone()));
-                if !worker.submit(self.phone_epoch.load(Ordering::Relaxed), v.clone()) {
+                let worker = self.twin_worker.get_or_insert_with(|| twin::TwinWorker::new(self.session_epoch.clone()));
+                if !worker.submit(self.session_epoch.load(Ordering::Relaxed), v.clone()) {
                     self.send_json(json!({"t": if v["t"] == "twin_fetch" { "twin_fetch_end" } else { "twin_manifest" },
                         "id": v["id"], "ok": false, "error": "Phone sync is busy. Retry shortly."}));
                 }
@@ -1276,9 +1585,16 @@ impl Agent {
             }
             "uninstall" => {
                 let name = text("name");
-                let r = if secure_name(&name) { violet::sys(&format!("uninstall {name}")) } else { "error bad name".into() };
+                let title = self.own_apps().into_iter().find(|a| a.0 == name).map(|a| a.1);
+                let r = if secure_name(&name) { (self.sys_hook)(&format!("uninstall {name} undo")) } else { "error bad name".into() };
+                if r.trim() == "ok undo" {
+                    self.edge_deleted(&name, title.as_deref().unwrap_or(&name));
+                }
                 let ok = r.starts_with("ok");
                 println!("agent: uninstall {name} -> {r}");
+                if ok {
+                    self.made.note(&name, None);
+                }
                 if ok && self.built.as_ref().is_some_and(|(n, _)| *n == name) {
                     self.built = None;
                 }
@@ -1306,6 +1622,11 @@ impl Agent {
             "phone" => {
                 let id = v["id"].as_u64().unwrap_or(0);
                 let action = text("action");
+                // (it is of an answer that was stopped: nothing is done for it any more, and the Mac's task hears why)
+                if !self.halt.takes(&v, Instant::now()) {
+                    self.send_json(json!({"t": "phone_result", "id": id, "result": {"status": "stopped_by_owner"}}));
+                    return;
+                }
                 let args = v["args"].clone();
                 // This is one bounded Runtime command. Keep it on the
                 // authenticated session's event loop so a disconnect can
@@ -1320,7 +1641,12 @@ impl Agent {
                 let epoch = self.phone_epoch.clone();
                 let requested = epoch.load(Ordering::Relaxed);
                 let pairing = self.saved.screenshot_pairing();
+                // (one sees what she does, and a touch only comes when the drop is at its place)
+                let falls = self.hands.begins(id, &action, &args, Instant::now()).filter(|say| self.edge_say("agent", Some(say)) && say.taps.is_some()).map(|_| self.hands.landing());
                 std::thread::spawn(move || {
+                    if let Some((landing, before)) = falls {
+                        landing.wait(before);
+                    }
                     let mut n = shots.lock().map(|g| *g).unwrap_or(0);
                     let result = control::run(&action, &args, &mut n, pairing.as_deref(), || epoch.load(Ordering::Relaxed) == requested);
                     if let Ok(mut g) = shots.lock() {
@@ -1351,7 +1677,7 @@ impl Agent {
 
     fn open_app(&mut self, name: &str, explicit: bool) {
         let intent = if explicit { " explicit" } else { "" };
-        let result = violet::sys(&format!("open /apps/{name}{intent}"));
+        let result = (self.sys_hook)(&format!("open /apps/{name}{intent}"));
         let ok = result == "ok";
         let reason = result.strip_prefix("error ").unwrap_or(&result);
         if !ok {
@@ -1472,6 +1798,8 @@ impl Agent {
         if ok {
             violet::faceplate::feel::haptic("success");
             self.built = Some((spec.name.clone(), spec.title.clone()));
+            self.made.note(&spec.name, Some(violet::time::now_utc()));
+            self.app_arrived(&spec.name, &spec.title);
         }
         self.send_json_sure(json!({"t":"installed", "name":spec.name, "request":spec.request, "ok":ok, "error":error,
             "restart":false, "stream":true, "bytes":spec.size, "sha256":spec.sha256}));
@@ -1553,12 +1881,47 @@ impl Agent {
         }
     }
 
+    /// The Mac hears that everything up to now ends: what is said, written, thought about and done on this phone for it. From
+    /// here on nothing of it is taken.
+    pub(crate) fn tell_stop(&mut self) {
+        let turn = self.halt.stop(Instant::now());
+        // (what it does on this phone right now ends by itself: control.rs asks for this)
+        self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        self.hands.stops();
+        self.works = false;
+        let mut stop = json!({"t": "stop", "at": now_ms(), "answer": true});
+        if turn > 0 {
+            stop["turn"] = turn.into();
+        }
+        self.send_json_sure(stop);
+    }
+    /// Only what is said aloud ends: an answer that is being written goes on.
+    fn tell_quiet(&mut self) {
+        self.halt.hush(Instant::now());
+        // (a Mac from before the numbers knows only one stop, and would end what it writes: there it is enough not to listen)
+        if !self.halt.tells() {
+            return;
+        }
+        self.send_json_sure(json!({"t": "stop", "at": now_ms(), "voice": true}));
+    }
+
+    /// The words follow the sound: what was heard so far.
+    pub(crate) fn follow_voice(&mut self, now: Instant) {
+        if let Ok(line) = self.line.lock() {
+            self.said.step(&line, now);
+        }
+    }
+
     fn stop_speaking(&mut self, tell: bool) {
         let _ = self.speech.send(voice::Speech::Control("stop".into(), 1.0));
-        if tell {
-            self.send_json(json!({"t": "stop", "at": now_ms()}));
+        // (a message that was written has its answer, whoever is told to be quiet meanwhile)
+        if tell && !self.chat.known_ids().is_empty() {
+            self.tell_quiet();
+        } else if tell && !self.halt.shut() {
+            self.tell_stop();
         }
         self.speaking = false;
+        self.saying = None;
         self.out_level = 0.0;
         self.activity = Activity::Listening;
         self.sync_wakelock();
@@ -1578,14 +1941,30 @@ impl Agent {
         }
         self.end_voice_session(false);
         println!("agent: unpaired");
-        self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        self.new_session();
         let _ = violet::sys("app-api disconnect");
-        violet::sys("screen-access forget");
         self.invitation = None;
+        self.rejoin = false;
+        self.forget_this_mac();
+        self.connect();
+    }
+
+    /// What belongs to the Mac this phone was paired with goes: its chats, its builds and offers, what it may see.
+    fn forget_this_mac(&mut self) {
+        let _ = (self.sys_hook)("screen-access forget");
+        let edge = self.composer.edge_by_display;
         self.composer = faceplate::Composer::new();
+        self.composer.edge_by_display = edge;
+        self.models.forget();
         self.forget_mac_offers();
         self.builds = Default::default();
         self.lines.clear();
+        self.partial = None;
+        self.chats.forget();
+        self.gone.forget();
+        self.work = Default::default();
+        self.worked.clear();
+        self.offer_steps = Default::default();
         let path = self.chat.path.clone();
         self.chat = chat::Chat::new();
         self.chat.path = path;
@@ -1593,14 +1972,105 @@ impl Agent {
         let _ = std::fs::remove_file(format!("{}.next", chat::PATH));
         self.built = None;
         self.pending_send = None;
-        self.connect();
+    }
+
+    /// The connection ended: what the Mac was saying or hearing is not finished any more.
+    fn mac_gone(&mut self) {
+        self.mac_tells = false;
+        (self.mac_forgets, self.told_gone) = (false, None);
+        self.mac_said_hello = false;
+        self.hearing.clear();
+        self.saying = None;
+        self.picture_sent.clear();
+        self.work.end(Instant::now());
+        // (an answer that was being written comes again whole, or an error says that it does not)
+        self.partial = None;
+        if matches!(self.activity, Activity::Thinking | Activity::Building) {
+            self.activity = Activity::Listening;
+        }
+    }
+
+    /// A build that was asked for in this conversation: as a mission, or by saying yes to a plan.
+    pub(crate) fn asked_here(&self, id: u64) -> bool {
+        self.lines.iter().any(|(you, text)| *you && text.starts_with(&format!("VioletOS Mission #{id}:"))) || self.chat.plan.as_ref().is_some_and(|p| p.built && p.id == id)
+    }
+
+    /// The answer proposes something: its steps stand under its words, and the page asks whether to build it.
+    fn take_plan(&mut self, v: &Value, words: &mut String) {
+        let Some(id) = v["id"].as_u64().filter(|id| *id > 0) else { return };
+        let short = |v: &Value, n: usize| v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect::<String>();
+        let title = short(&v["title"], 40);
+        let steps: Vec<String> = v["steps"].as_array().map_or(Vec::new(), |s| s.iter().map(|s| short(s, 90)).filter(|s| !s.is_empty()).take(7).collect());
+        for (n, step) in steps.iter().enumerate() {
+            words.push_str(&format!("\n{}. {step}", n + 1));
+        }
+        if let Some(minutes) = v["minutes"].as_u64().filter(|m| (1..=240).contains(m)) {
+            words.push_str(&format!("\n\n{}", work::about(minutes)));
+        }
+        self.chat.plan = Some(chat::Plan { id, title, text: words.clone(), built: false });
+    }
+
+    /// What was done for an answer belongs to it from now on, when it was more than a moment's work.
+    fn work_done_for(&mut self, answer: &str) {
+        let now = Instant::now();
+        let mut steps = std::mem::take(&mut self.work);
+        steps.end(now);
+        if steps.is_empty() || steps.total(now) < Duration::from_secs(3) || answer.is_empty() {
+            return;
+        }
+        self.worked.retain(|w| w.0 != answer);
+        self.worked.push((answer.into(), steps));
+        let over = self.worked.len().saturating_sub(6);
+        self.worked.drain(..over);
+    }
+
+    /// Builds that ended: the page of the talk they were asked in asks what now, and the edge says it elsewhere.
+    fn tell_ended_builds(&mut self) {
+        // one that was asked for while talking has no line in the talk: it is asked about where one talked
+        for job in self.builds.asking() {
+            if !self.asked_here(job.id) && self.chat.plan.as_ref().is_none_or(|p| p.text.is_empty() || p.built) && self.lines.iter().any(|l| l.0) {
+                self.chat.plan = Some(chat::Plan { id: job.id, title: job.title.clone(), text: String::new(), built: true });
+                self.persist_chat();
+            }
+        }
+        for job in self.builds.ended() {
+            let asked = self.asked_here(job.id);
+            if asked {
+                self.composer.view.outcome = Some(faceplate::pages::Outcome::Build(job.id));
+            }
+            if job.stage == builds::Stage::Installed {
+                self.apps_changed();
+                let took = job.steps.total(Instant::now());
+                let app = self.app_of(&job);
+                self.edge_built(&job.title, took, app);
+            }
+        }
+    }
+
+    /// An app came over the link and is on the phone. When it is a build of the Mac's list, that says so itself.
+    pub(crate) fn app_arrived(&mut self, name: &str, title: &str) {
+        if self.builds.live().iter().any(|j| j.title.eq_ignore_ascii_case(title)) {
+            return;
+        }
+        self.composer.view.outcome = Some(faceplate::pages::Outcome::App(name.into(), title.into()));
+        self.apps_changed();
+        let took = self.making.total(Instant::now()).max(self.work.total(Instant::now()));
+        self.making = Default::default();
+        self.edge_built(title, took, Some(name.into()));
     }
 
     /// Listening whenever paired and not muted, in front or not: the runtime
     /// keeps the agent's microphone on in the background (Home shows a mic).
     fn update_mic(&mut self) {
-        let on = self.session.is_some() && (!self.muted || (self.focused && self.composer.dictation.as_ref().is_some_and(|d|d.ready)));
-        self.listening.store(on, Ordering::Relaxed);
+        // (what is dictated is kept for a Mac that is gone for a moment; and the last word is not over as the finger comes down)
+        let dictates = self.focused && self.composer.dictation.as_ref().is_some_and(|d| d.listens(dictate::now()));
+        let on = dictates || self.session.is_some() && !self.muted;
+        // (it opens at once, not when it looks next: the first word is said as the finger comes down)
+        if !self.listening.swap(on, Ordering::Relaxed) && on {
+            if let Some(thread) = &self.microphone {
+                thread.unpark();
+            }
+        }
     }
 
     /// True while a live voice session needs CPU/network continuity (including while muted
@@ -1648,6 +2118,7 @@ impl Agent {
     /// optionally notify the paired Mac, and release any wake lock immediately.
     pub(crate) fn end_voice_session(&mut self, tell_mac: bool) {
         self.home_session = false;
+        self.composer.view.reads = false;
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
         self.muted = true;
@@ -1673,6 +2144,10 @@ impl Agent {
             println!("agent: voice connect timed out");
             self.end_voice_session(false);
             self.status = format!("Could not reach {}", self.mac_name());
+            if faceplate::pages::on() {
+                self.composer.message = "Your Mac did not answer.".into();
+            }
+            self.edge_no_talk("Your Mac did not answer", "Is it awake?");
         }
     }
 
@@ -1681,12 +2156,33 @@ impl Agent {
     pub(crate) fn on_mic_permission_denied(&mut self, why: String) {
         println!("agent: {why}");
         if self.composer.dictation.is_some() {
-            self.cancel_dictation();
+            self.take_dictation();
             self.composer.message = "Microphone access denied".into();
         }
         self.end_voice_session(true);
+        if faceplate::pages::on() {
+            self.composer.message = "Violet may not use the microphone.".into();
+        }
+        self.edge_no_talk("Violet cannot hear you", "She may not use the microphone");
         self.status = why;
         self.dirty = true;
+    }
+
+    /// The power key was held while something else is in front: whoever slides Violet in now is in the chat at once. It is drawn already, before anybody sees it.
+    fn lands_in_chat(&mut self) {
+        if !self.focused {
+            self.composer.view.home();
+            self.composer.view.reads = true;
+            self.behind = true;
+        }
+    }
+
+    /// Talk was touched at the phone's edge (apps/open/topedge/src/edge/talk.rs): she hears, and says so there, wherever one is. Whoever opens her page meanwhile finds this very talk, large as ever.
+    pub(crate) fn talks_from_anywhere(&mut self) -> bool {
+        let drains = self.handle_agent_cmd("talk");
+        self.composer.view.reads = false;
+        self.poll_edge(Instant::now());
+        drains
     }
 
     /// Handle a Home / top-band / power-key voice IPC verb (`talk`, `mute`, `barge`, `end`).
@@ -1694,6 +2190,15 @@ impl Agent {
     pub(crate) fn handle_agent_cmd(&mut self, verb: &str) -> bool {
         match verb {
             "talk" => {
+                if faceplate::pages::on() {
+                    // (one talks or types, never both: what was written stays in the field, and what was dictated)
+                    self.composer.typing = false;
+                    self.take_dictation();
+                    self.lands_in_chat();
+                    if self.focused && !self.composer.view.reads {
+                        self.turns_to_talk();
+                    }
+                }
                 self.home_session = true;
                 self.muted = false;
                 self.speech_origin_mac = false;
@@ -1733,8 +2238,11 @@ impl Agent {
                 true
             }
             "barge" => {
+                if faceplate::pages::on() {
+                    self.lands_in_chat();
+                }
                 self.home_session = true;
-                self.stop_speaking(true);
+                self.end_answer();
                 self.muted = false;
                 self.speech_origin_mac = false;
                 self.update_mic();
@@ -1761,6 +2269,10 @@ impl Agent {
                 self.unpair(true);
                 true
             }
+            _ if verb.starts_with("model=") => {
+                self.model_from_settings(&verb["model=".len()..]);
+                false
+            }
             "offer_accept" => {
                 self.accept_staged_offer(false);
                 false
@@ -1775,6 +2287,10 @@ impl Agent {
             }
             "revert_custom_os" => {
                 self.revert_custom_os();
+                false
+            }
+            "store" => {
+                self.shop_errand();
                 false
             }
             _ => false,
@@ -1819,6 +2335,7 @@ impl Agent {
         let pct = offer.pct;
         self.staged_offer = Some(offer);
         self.offer_pub = Some(compact);
+        self.offer_steps = Default::default();
         self.send_json(json!({
             "t": "offer_status",
             "offer_id": offer_id,
@@ -1885,7 +2402,18 @@ impl Agent {
                     self.tell_custom_os();
                 }
                 violet::faceplate::feel::haptic("success");
+                let took = self.offer_steps.total(Instant::now());
                 self.clear_staged_offer();
+                // (one that came over the link has said so itself: `app_arrived`)
+                if !was_os && !title.is_empty() {
+                    let app = Some(target_name).filter(|n| secure_name(n));
+                    if self.focused {
+                        if let Some(name) = &app {
+                            self.composer.view.outcome = Some(faceplate::pages::Outcome::App(name.clone(), title.clone()));
+                        }
+                    }
+                    self.edge_built(&title, took, app);
+                }
             }
             "cleared" | "superseded" | "reverted" => {
                 self.clear_staged_offer();
@@ -2393,7 +2921,7 @@ impl Agent {
         // Never seal a previous session's queued bytes into a new paired session.
         for _ in 0..4 {
             let Some((epoch, kind, bytes)) = self.twin_worker.as_ref().and_then(|worker| worker.record()) else { break };
-            if epoch == self.phone_epoch.load(Ordering::Relaxed) && self.session.is_some() {
+            if epoch == self.session_epoch.load(Ordering::Relaxed) && self.session.is_some() {
                 self.send(kind, &bytes);
             }
         }
@@ -2450,7 +2978,10 @@ impl Agent {
                 self.stop_scan();
                 if let Some(inv) = secure::parse_invitation(&text) {
                     println!("agent: read {}'s code; pairing through {}", inv.name, inv.relay);
+                    violet::faceplate::feel::haptic("tick");
                     self.invitation = Some(inv);
+                    // (a phone that has a Mac keeps it until this one has answered)
+                    self.rejoin = self.paired();
                     self.connect();
                 }
             }
@@ -2535,6 +3066,15 @@ impl Agent {
 /// `VIOLET_AGENT_DICTATING=1` the text box is dictating, as if the Mac had said it is ready.
 #[cfg(target_os = "macos")]
 fn host_phase(a: &mut Agent) {
+    // (24 Dec) a whole page as the design shows it (`AGENT_SCENE=home`; faceplate/pages/scenes.rs has their names)
+    static SCENE: std::sync::Once = std::sync::Once::new();
+    SCENE.call_once(|| {
+        if let Ok(name) = std::env::var("AGENT_SCENE") {
+            if !faceplate::pages::scenes::set(a, &name) {
+                println!("agent: no scene {name}; there are {}", faceplate::pages::scenes::ALL.join(", "));
+            }
+        }
+    });
     match std::env::var("VIOLET_AGENT_PHASE").as_deref() {
         Ok("listening") => { a.home_session = true; a.muted = false; }
         Ok("thinking") => { a.activity = Activity::Thinking; }
@@ -2542,7 +3082,7 @@ fn host_phase(a: &mut Agent) {
         _ => {}
     }
     if std::env::var("VIOLET_AGENT_DICTATING").as_deref() == Ok("1") && a.composer.dictation.is_none() {
-        a.composer.dictation = Some(faceplate::Dictation { token: 0, ready: true, finishing: false, heard: String::new(), began: Instant::now() });
+        a.composer.dictation = Some(faceplate::Dictation::under_way(0, "", Instant::now()));
     }
     // a notice, as one comes (`VIOLET_AGENT_NOTICE=heading|message`), to watch it come and go
     if let Ok(n) = std::env::var("VIOLET_AGENT_NOTICE") {
@@ -2584,13 +3124,7 @@ fn shield_link_on() -> bool {
     violet::sys("shield-link").trim() == "on"
 }
 
-/// Settings › Agent › Speak replies to Mac messages (runtime "fp.agentSpeakMac").
-/// Defaults to off for new and existing installs when unset or any value other than "on".
-fn speak_mac_replies_on() -> bool {
-    violet::sys("get fp.agentSpeakMac").trim() == "on"
-}
-
-/// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): on unless turned off.
+/// Settings › Violet › Install apps when they are ready (runtime "fp.agentAutoApps"): on unless turned off.
 fn auto_apps_on() -> bool {
     violet::sys("get fp.agentAutoApps").trim() != "off"
 }
@@ -2740,6 +3274,7 @@ fn draw_lines(c: &mut Canvas, fonts: &Fonts, a: &Agent) {
 }
 
 fn main() {
+    violet::faceplate::look::dark_too();
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
     let fonts = Fonts::load();
@@ -2758,8 +3293,9 @@ fn main() {
     let listening = Arc::new(AtomicBool::new(false));
     // Bounded mic queue (6 x 40 ms = 240 ms max) drained directly in the main loop
     // so stale mic chunks never accumulate into a multi-second backlog.
-    let (mic_tx, mic_rx) = mpsc::sync_channel(6);
-    voice::microphone(listening.clone(), mic_tx);
+    // (two seconds of it: nothing that is said is lost while this loop is busy, and all of it is taken at once as soon as it is not)
+    let (mic_tx, mic_rx) = mpsc::sync_channel(50);
+    let microphone = voice::microphone(listening.clone(), mic_tx);
     let (speech_tx, speech_rx) = mpsc::channel();
     let (played_tx, played_rx) = mpsc::channel();
     let playing = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2768,7 +3304,8 @@ fn main() {
     let play_log = Arc::new(voice::PlayLog::default());
     let mut route = voice::Route::parse(&violet::sys("status")).unwrap_or(voice::Route::Speaker(15));
     let mut route_read = Instant::now();
-    voice::speaker(speech_rx, played_tx, playing.clone(), play_log.clone());
+    let line = Arc::new(std::sync::Mutex::new(voice::Timeline::default()));
+    voice::speaker(speech_rx, played_tx, playing.clone(), play_log.clone(), line.clone());
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -2805,6 +3342,25 @@ fn main() {
     let mut a = Agent {
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
+        chats: Default::default(),
+        gone: Default::default(),
+        mac_forgets: false,
+        told_gone: None,
+        made: Default::default(),
+        city: violet::sys("get time.city").trim().parse().unwrap_or(0),
+        work: Default::default(),
+        worked: Vec::new(),
+        offer_steps: Default::default(),
+        hearing: String::new(),
+        mac_tells: false,
+        mac_said_hello: false,
+        stopped: false,
+        mac_settings: None,
+        saying: None,
+        photo: None,
+        photo_view: None,
+        picture_sent: String::new(),
+        edge: Default::default(),
         models: models::ModelPicker::new(),
         typed_status_supported: false,
         typed_retry_at: None,
@@ -2815,15 +3371,26 @@ fn main() {
         shield_polled: None,
         shield_on: false,
         shield_checked: None,
-        speak_mac_replies: speak_mac_replies_on(),
         auto_apps: auto_apps_on(),
+        mac_chats: false,
         speech_origin_mac: false,
+        halt: Default::default(),
+        said: Default::default(),
+        line,
+        unheard: Default::default(),
+        stop_came: false,
+        phone_since: 0,
+        hands: Default::default(),
+        works: false,
+        making: Default::default(),
+        deleted: String::new(),
         me,
         saved,
         using: relay.clone(),
         relay,
         relay_set,
         invitation: None,
+        rejoin: false,
         scanning: None,
         camera_failed: false,
         notice: None,
@@ -2842,6 +3409,9 @@ fn main() {
         offer: None,
         session: None,
         relay_up: false,
+        no_way: None,
+        came: None,
+        hurried: Instant::now(),
         status: String::new(),
         activity: Activity::Listening,
         level: 0.0,
@@ -2857,6 +3427,7 @@ fn main() {
         os_now: None,
         os_looked: None,
         os_files: os_install::Files::phone(),
+        shop: store::Shop::new(store::Files::phone()),
         started: Instant::now(),
         partial: None,
         install: None,
@@ -2867,14 +3438,22 @@ fn main() {
         twin_worker: None,
         overlay_enroll_poll: None,
         overlay_stage_path: OVERLAY_STAGE_PATH.into(),
+        home_apps: "/apps/.home".into(),
+        handed: ["/tmp/.faceplate-ask".into(), violet::faceplate::AGENT_SEND.into()],
+        lies: 0,
+        came_in_front: None,
         install_stage_path: "/apps/.agent-install".into(),
         sys_hook: Box::new(|cmd| violet::sys(cmd)),
+        #[cfg(test)]
+        told: Vec::new(),
         python_requested: None,
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
         glass: glass::Broker::default(),
         built: None,
         listening,
+        microphone: Some(microphone),
+        behind: false,
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
         muted: true,
         home_session: false,
@@ -2891,6 +3470,7 @@ fn main() {
         tx,
         shots: Default::default(),
         phone_epoch: Default::default(),
+        session_epoch: Default::default(),
         dirty: true,
         mic_bytes: 0,
         gate: voice::Gate::default(),
@@ -2898,11 +3478,18 @@ fn main() {
         silence: 0,
         since: Instant::now(),
     };
+    a.made = wish::Made::load(wish::MADE);
+    a.gone = chats::Gone::load(chats::GONE);
     if let Some(pairing) = a.saved.screenshot_pairing() {
         let (chat, lines) = chat::Chat::load(chat::PATH, &pairing);
         a.chat = chat;
         a.lines = lines;
+        a.chats = chats::Chats::load(chats::PATH, &pairing);
+        if a.chats.without(&a.gone) {
+            a.save_chats();
+        }
         a.composer.message = a.chat.error.clone();
+        a.hears_refused();
     }
     // one edge on a phone whose band Display prints over the app: Display's (display-agent-8)
     a.composer.edge_by_display = status.get("band").is_some_and(|v| v == "over");
@@ -2916,6 +3503,15 @@ fn main() {
         a.offer_pub = Some("-".into());
     }
     a.os_start();
+    a.shop_start();
+    // a picture whose message was never sent is nobody's any more
+    let kept: Vec<String> = a.chat.pending.iter().filter_map(|t| t.picture.clone()).collect();
+    for file in std::fs::read_dir("/data").into_iter().flatten().flatten() {
+        let path = file.path().display().to_string();
+        if path.starts_with(chat::PICTURE) && !kept.contains(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     a.tell_custom_os();
     if a.paired() {
         a.builds = builds::Builds::resume(&violet::sys(&format!("get {}", violet::faceplate::building::KEY)));
@@ -2946,6 +3542,12 @@ fn main() {
     host_phase(&mut a);
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
+    let mut aside = aside::Aside::default();
+    if !a.focused {
+        // its page is there before it is ever in front: a finger that pulls it in from the right edge sees it from the first
+        // moment on, and what it touches there answers
+        last_draw = draw_behind(&mut a, &mut c, &mut screen, &typography, &fonts);
+    }
     let mut last_home_ipc = Instant::now() - Duration::from_secs(1);
     let mut last_voice_pub = Instant::now() - Duration::from_secs(1);
     let mut last_voice_active = false;
@@ -2958,6 +3560,10 @@ fn main() {
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
     let mut last_home_build: Option<String> = None;
+    let mut told = told::Told::default();
+    if a.paired() {
+        a.models.recall(&std::fs::read_to_string(told::KEPT).unwrap_or_default());
+    }
     let mut last_offer_pub: Option<String> = None;
     let mut last_line_pub = String::new();
     // How long the loop may wait for news: 20 ms, or less when a frame is due sooner on the
@@ -2977,20 +3583,16 @@ fn main() {
             match msg {
                 Msg::Ui(e) if e.focus_gained() => {
                     violet::faceplate::refresh();
-                    // Home's compact voice surface and this full Agent screen share one
-                    // session. Focusing the Agent (or waking the display) changes the view,
-                    // not the user's voice intent.
-                    agent_focus_gained(&mut a);
-                    a.ask_sheet();
-                    host_phase(&mut a);
-                    a.receive_handoff();
-                    a.update_mic();
-                    a.sync_wakelock();
-                    a.dirty = true;
+                    comes_in_front(&mut a);
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                     touch_start=None;
                     agent_focus_lost(&mut a);
+                }
+                Msg::Ui(e) if e.kind == violet::device::TOP => {
+                    for (key, what) in violet::top::answers() {
+                        a.top_answered(&key, &what);
+                    }
                 }
                 Msg::Ui(e) if a.emoji_touch(&e) => { touched = true; touch_start = None; }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => { touched = true; touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, &typography); }
@@ -3005,8 +3607,11 @@ fn main() {
                     let taken = a.touch_up(e.t_us);
                     if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)) && !taken {a.tap(e.x,e.y,&typography)}
                 }
-                Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
-                Msg::Ui(e) if a.paired() && a.composer.typing && violet::keyboard::from_event(&e).is_some() => a.typed_key(violet::keyboard::from_event(&e).unwrap()),
+                Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
+                    a.composer.view.apps_are_old();
+                    a.ensure_python();
+                }
+                Msg::Ui(e) if a.paired() && (a.composer.typing || a.composer.view.seeking) && violet::keyboard::from_event(&e).is_some() => a.page_key(violet::keyboard::from_event(&e).unwrap()),
                 Msg::Ui(_) => {}
                 Msg::Net(gen, e) if gen == a.generation => a.on_net(e),
                 Msg::Net(..) => {}
@@ -3019,11 +3624,19 @@ fn main() {
                 }
                 Msg::Direct(..) => {}
                 Msg::Scan(s) => a.on_scan(s),
-                Msg::Phone(epoch, id, mut result) if a.phone_epoch.load(Ordering::Relaxed) == epoch => {
-                    control::release_display(&mut result);
-                    a.send_json(json!({"t": "phone_result", "id": id, "result": result}));
+                Msg::Look(s) => a.on_look(s),
+                Msg::Phone(epoch, id, mut result) => {
+                    a.hands.ends(id, Instant::now());
+                    // (from a session before this one: nobody waits for it)
+                    if epoch >= a.phone_since {
+                        control::release_display(&mut result);
+                        // (done or not, it was stopped here meanwhile)
+                        if epoch != a.phone_epoch.load(Ordering::Relaxed) {
+                            result = json!({"status": "stopped_by_owner"});
+                        }
+                        a.send_json(json!({"t": "phone_result", "id": id, "result": result}));
+                    }
                 }
-                Msg::Phone(..) => {}
                 Msg::Llm(r) => a.llm_request(r),
                 Msg::LlmCancel(id) => {
                     if a.llm.cancel(id) {
@@ -3049,11 +3662,9 @@ fn main() {
                     }
                 }
                 Msg::Mic(_) => {}
-                Msg::Played(voice::Played::Report(r)) => {
-                    if let Ok(msg) = serde_json::from_str::<Value>(&r) {
-                        a.send_json(json!({"t": "audio_report", "msg": msg}));
-                    }
-                }
+                Msg::Played(voice::Played::Report(r)) => a.player_says(&r),
+                // (from before a stop: the word that it is silent is on its way)
+                Msg::Played(voice::Played::Audible(true)) if a.halt.silent() => {}
                 Msg::Played(voice::Played::Audible(on)) => {
                     a.speaking = on;
                     if on {
@@ -3069,12 +3680,9 @@ fn main() {
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
                 voice::Mic::Samples(pcm, peak, at, paired) => {
-                    if let Some(d)=&a.composer.dictation {
-                        if d.ready && a.focused && a.session.is_some(){
-                            a.level=(peak as f32/4800.).clamp(0.,1.);a.dirty=true;
-                            let mut packet=d.token.to_le_bytes().to_vec();packet.extend_from_slice(&pcm);a.send(0x25,&packet);
-                        }
-                        continue
+                    if a.composer.dictation.is_some() {
+                        a.dictated(pcm, peak);
+                        continue;
                     }
                     if a.session.is_some() && a.listening.load(Ordering::Relaxed) {
                         #[cfg(not(feature = "speaker-aec"))]
@@ -3130,7 +3738,9 @@ fn main() {
                         mic_glow_level = 0.0;
                     }
                     let level = (peak as f32 / 8000.0).min(1.0);
-                    if (level - a.level).abs() > 0.05 {
+                    if faceplate::pages::on() {
+                        a.level = level;
+                    } else if (level - a.level).abs() > 0.05 {
                         a.level = level;
                         a.dirty = true;
                     }
@@ -3145,16 +3755,26 @@ fn main() {
                 }
             }
         }
-        if a.composer.dictation.as_ref().is_some_and(|d|d.began.elapsed()>Duration::from_secs(95)){a.cancel_dictation();a.composer.message="Dictation timed out".into();a.dirty=true;}
         a.poll_chat_models(Instant::now());
         a.flush_pending_send();
         a.check_pending_mic_timeout(Instant::now());
+        if let Some(turn) = a.halt.step(Instant::now()) {
+            a.send_json_sure(json!({"t": "stop", "at": now_ms(), "answer": true, "turn": turn, "again": true}));
+        }
+        a.follow_voice(Instant::now());
+        a.speech_unheard(Instant::now());
         a.tick_keys(Instant::now());
+        if !faceplate::pages::on() {
+            // (the pages do it themselves: `watch`)
+            a.step_dictation(Instant::now());
+        }
         a.sync_wakelock();
         a.poll_shield();
         a.poll_overlay_enroll();
         a.poll_bundle_install(Instant::now());
         a.poll_os(Instant::now());
+        a.poll_shop(Instant::now());
+        a.poll_edge(Instant::now());
         a.poll_twin(false);
         if a.session.is_none() {
             if a.llm.busy() {
@@ -3173,7 +3793,7 @@ fn main() {
         }
         if last_home_ipc.elapsed() >= Duration::from_millis(100) {
             last_home_ipc = Instant::now();
-            a.receive_send();
+            a.receive_send_later();
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();
             if !cmd_s.is_empty() && cmd_s != last_cmd && !cmd_s.starts_with("error") {
@@ -3182,7 +3802,9 @@ fn main() {
                     if matches!(verb, "talk" | "mute" | "barge" | "end") {
                         voice_command_token = token.to_string();
                     }
-                    if a.handle_agent_cmd(verb) {
+                    // (Talk at the phone's edge: one talks where one is, and her page is not opened for it)
+                    let here = verb == "talk" && token.starts_with("edge");
+                    if if here { a.talks_from_anywhere() } else { a.handle_agent_cmd(verb) } {
                         while mic_rx.try_recv().is_ok() {}
                     }
                 }
@@ -3224,6 +3846,7 @@ fn main() {
                 a.dirty = true; // its card in the chat says the same
             }
             builds::publish(&mut last_home_build, violet::faceplate::building::KEY, &build, violet::sys);
+            a.tell_settings(&mut told, Instant::now());
             if ui_pub != last_ui_pub {
                 last_ui_pub = ui_pub.clone();
                 let _ = violet::sys(&format!("set agent.ui {ui_pub}"));
@@ -3269,6 +3892,8 @@ fn main() {
                 let out_peak = playing.load(Ordering::Relaxed).min(32767) as f32;
                 let out_u8 = if voice_active { ((out_peak / 7500.0).clamp(0.0, 1.0) * 255.0) as u8 } else { 0 };
                 let in_u8 = if voice_active && !a.muted { (mic_glow_level.clamp(0.0, 1.0) * 255.0) as u8 } else { 0 };
+                // (and to her ring at the top edge, which goes with it; None once nobody is on the line)
+                violet::faceplate::tell_sound("agent", voice_active.then_some(f32::from(out_u8.max(in_u8)) / 255.0));
                 let _ = violet::sys(&format!("voice {} {} {} {} {} {}", voice_active as u8, a.muted as u8, out_u8, in_u8, voice_command_token, connecting as u8));
             }
         }
@@ -3308,6 +3933,8 @@ fn main() {
         // 30.4"; now only the parts that move are drawn and presented, the rest once: there,
         // and for the ring where the answer will stand while the agent thinks)
         a.step_sheet();
+        a.step_pages();
+        a.hurry(Instant::now());
         let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
         let motion = faceplate::motion(&a);
         let moving = a.focused && (opening || motion != faceplate::Motion::Still);
@@ -3325,7 +3952,14 @@ fn main() {
         }
         a.out_level = (playing.load(Ordering::Relaxed).min(32767) as f32 / 7500.0).clamp(0.0, 1.0);
         wait = Duration::from_millis(20);
+        if !a.focused && a.dirty && (std::mem::take(&mut a.behind) || last_draw.elapsed() >= BEHIND) {
+            last_draw = draw_behind(&mut a, &mut c, &mut screen, &typography, &fonts);
+            aside.ready(&c);
+        }
         let draw = to_draw(a.focused, a.dirty, moving);
+        // what the next step needs for the first time is worked out right after a frame, or while there is none to draw: most of it soon after the phone has started,
+        // before anybody comes here
+        let mut ahead = draw == Draw::Nothing;
         if draw != Draw::Nothing && frame_wanted(moving || touched, last_draw.elapsed()) {
             // on the panel's grid: one period after the last frame shown, whatever drawing took
             let due = violet::frame::due();
@@ -3334,19 +3968,22 @@ fn main() {
                 last_draw = Instant::now();
                 // only the parts that move, over the last whole frame the surface still holds;
                 // the screen whole when there is news (or the parts cannot be drawn alone)
-                let parts = if draw == Draw::Parts { faceplate::parts(&a, &mut c, &typography, last_draw) } else { None };
+                let parts = if draw == Draw::Parts { faceplate::parts(&a, &mut c, &typography, violet::frame::time()) } else { None };
                 match parts {
                     Some(rects) => {
                         for r in rects {
                             screen.show(&c, r);
                         }
+                        aside.drawn_there();
                     }
                     None => {
                         a.dirty = false;
-                        faceplate::frame(&a, &mut c, &typography, &fonts);
-                        screen.show_all(&c);
+                        let on = aside.on(&mut c, a.came_in_front, Instant::now());
+                        faceplate::frame(&a, on, &typography, &fonts);
+                        screen.show_all(on);
                     }
                 }
+                ahead = true;
                 // still moving: the next frame of the grid is asked for at once, not after the
                 // 20 ms that wait for news (perf-7: frames were the drawing plus 20 ms apart,
                 // about 30 a second on the phone)
@@ -3356,6 +3993,10 @@ fn main() {
             } else {
                 wait = due.min(wait);
             }
+        }
+        // (while something moves the next pass asks when its frame is due, once: `due` says "now" once for each)
+        if ahead && faceplate::pages::on() && a.sheet.is_none() && a.ready_ahead(&typography) && !wait.is_zero() {
+            wait = wait.min(violet::frame::due());
         }
     }
 }
@@ -3398,15 +4039,77 @@ fn frame_wanted(moving: bool, since: Duration) -> bool {
     moving || since >= NEWS_EVERY
 }
 
-fn agent_focus_gained(a: &mut Agent) {
-    a.focused = true;
+/// While nobody looks, what changed is drawn once in this long, for the finger that pulls the page in.
+const BEHIND: Duration = Duration::from_secs(5);
+/// The page as it stands now, drawn while another application is in front (the runtime keeps the frame and shows nothing of it).
+fn draw_behind(a: &mut Agent, c: &mut Canvas, screen: &mut Screen, f: &violet::faceplate::Typography, fonts: &Fonts) -> Instant {
+    if faceplate::pages::on() && a.sheet.is_none() {
+        faceplate::pages::stand(a);
+    }
+    a.dirty = false;
+    faceplate::frame(a, c, f, fonts);
+    screen.show_all(c);
+    Instant::now()
+}
+
+/// She is in front: on the page somebody asked for as they opened her, if they did (told.rs, `handed`). What that is, is there with her next picture, all of it at rest; until then the
+/// runtime shows nothing of her (runtime/open/places.rs `Under`).
+fn comes_in_front(a: &mut Agent) {
+    // Home's compact voice surface and this full Agent screen share one
+    // session. Focusing the Agent (or waking the display) changes the view,
+    // not the user's voice intent.
+    a.came_in_front = Some(Instant::now());
+    agent_focus_gained(a);
+    a.ask_sheet();
+    let led = a.led_by_settings();
+    host_phase(a);
+    if a.receive_handoff() | led {
+        a.opens_page();
+    }
+    a.update_mic();
+    a.sync_wakelock();
     a.dirty = true;
 }
 
+fn agent_focus_gained(a: &mut Agent) {
+    a.focused = true;
+    a.dirty = true;
+    // (an app may have come, gone or got another name meanwhile)
+    a.composer.view.apps_are_old();
+    if faceplate::pages::on() && a.sheet.is_none() && a.composer.view.page == faceplate::pages::Page::Show && a.paired() && !a.rejoin {
+        // (the code is seen again: a new one, in a room of its own)
+        a.rejoin = true;
+        a.connect();
+    } else if a.joins() && !a.relay_up {
+        // (back from Settings, perhaps with a network: the code is not to wait for the next try)
+        a.relay_send(Vec::new());
+    }
+    if faceplate::pages::on() && a.sheet.is_none() && a.composer.view.page == faceplate::pages::Page::Scan && a.scanning.is_none() && a.invitation.is_none() {
+        a.start_scan();
+    }
+    if faceplate::pages::on() && a.composer.view.page == faceplate::pages::Page::Photo && a.photo.is_none() {
+        a.start_photo();
+    }
+}
+
 fn agent_focus_lost(a: &mut Agent) {
+    a.came_in_front = None;
     // a finger on it when it went: no key left down, nothing left held
     a.let_go();
-    a.cancel_dictation();
+    // (what was said until now stays in the field)
+    a.take_dictation();
+    if faceplate::pages::on() && a.sheet.is_none() {
+        // (nobody looks through the camera: it goes on when the page is seen again)
+        a.stop_scan();
+        a.stop_photo();
+    }
+    if a.sheet.as_ref().is_some_and(|s| s.for_wifi) {
+        a.sheet = None;
+    }
+    if a.rejoin && a.paired() && a.invitation.is_none() && a.came != Some(true) {
+        // (nobody holds the code up any more: this phone is there for the Mac it has)
+        a.stay_with_this_mac();
+    }
     a.focused = false;
     a.update_mic();
     a.sync_wakelock();
@@ -3568,7 +4271,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn focus_lost_and_wake_preserve_live_voice_session_and_cancel_dictation() {
+    fn focus_lost_and_wake_preserve_live_voice_session_and_end_dictation() {
         let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
         a.handle_agent_cmd("talk");
         let _ = drain_json(&rx, &mut mac_s);
@@ -3588,23 +4291,20 @@ pub(crate) mod tests {
         assert!(drain_json(&rx, &mut mac_s).is_empty());
         assert_eq!(*locks.lock().unwrap(), vec![true]);
 
-        // Foreground-only dictation cancels on FOCUS_LOST.
+        // Dictation is of the foreground: on FOCUS_LOST nobody listens any more, and the last words still come in.
         a.end_voice_session(true);
         let _ = drain_json(&rx, &mut mac_s);
-        a.composer.dictation = Some(super::faceplate::Dictation {
-            token: 42,
-            ready: true,
-            finishing: false,
-            heard: String::new(),
-            began: Instant::now(),
-        });
+        a.composer.dictation = Some(super::faceplate::Dictation::under_way(42, "", Instant::now()));
         a.update_mic();
         assert!(a.listening.load(Ordering::Relaxed));
         super::agent_focus_lost(&mut a);
         assert!(a.composer.dictation.is_none());
         assert!(!a.listening.load(Ordering::Relaxed));
         assert!(!a.wakelock_held);
-        assert_eq!(drain_json(&rx, &mut mac_s), vec![serde_json::json!({"t": "dictation", "action": "cancel", "id": 42})]);
+        a.step_dictation(Instant::now() + Duration::from_millis(400));
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![serde_json::json!({"t": "dictation", "action": "finish", "id": 42})]);
+        a.on_json(serde_json::json!({"t": "dictation", "id": 42, "final": true, "text": "Dim the light"}));
+        assert_eq!((a.composer.draft.as_str(), a.composer.late.is_none()), ("Dim the light", true));
     }
 
     #[test]
@@ -3658,7 +4358,7 @@ pub(crate) mod tests {
 
     #[test]
     fn transport_failure_ends_active_session_releases_wakelock_and_reconnect_does_not_restart() {
-        for loss in [link::Net::PeerDown, link::Net::Lost("socket reset".into())] {
+        for loss in [link::Net::PeerDown, link::Net::Lost("socket reset".into(), false)] {
             let (mut a, rx, mut mac_s, mac, room, locks) = connected_agent();
             a.handle_agent_cmd("talk");
             a.speaking = true;
@@ -3758,13 +4458,13 @@ pub(crate) mod tests {
     fn a_build_waits_for_its_mac_and_takes_what_it_says_next() {
         use serde_json::json;
         let (mut a, rx, mut mac_s, mac, room, _) = connected_agent();
-        let list = |n: u64, stage: &str| json!({"t": "builds", "sequence": n, "builds": [{"id": 178, "title": "Focus Timer", "stage": stage}]});
+        let list = |n: u64, stage: &str| json!({"t": "builds", "sequence": n, "builds": [{"id": 178, "title": "Focus Timer", "stage": stage, "steps": [{"text": "Writing main.rs", "s": 9}]}]});
         a.on_json(list(40, "building"));
         assert!(drain_json(&rx, &mut mac_s).iter().any(|m| m["t"] == "builds_applied" && m["sequence"] == 40));
         a.on_net(link::Net::PeerDown);
         let gone = Instant::now() + Duration::from_secs(60);
-        assert_eq!(a.builds.home(Instant::now()), "building|Focus~Timer");
-        assert_eq!(a.builds.home(gone), "waiting|Focus~Timer");
+        assert_eq!(a.builds.told(Instant::now()), "building|Focus~Timer");
+        assert_eq!(a.builds.told(gone), "waiting|Focus~Timer");
         // Violet Agent was restarted meanwhile: its numbers begin again
         a.offer_hello();
         let hp = secure::parse_hello(&rx.try_recv().unwrap(), &room).unwrap();
@@ -3773,9 +4473,9 @@ pub(crate) mod tests {
         let mut mac_s = secure::complete(answer, &hp, secure::MAC, &room, &a.me.public(), &mac.public()).unwrap();
         a.on_hello(&message);
         assert!(drain_json(&rx, &mut mac_s).iter().any(|m| m["t"] == "hello" && m["build_snapshot"] == 1));
-        assert_eq!(a.builds.home(gone), "waiting|Focus~Timer", "connected is not yet told");
+        assert_eq!(a.builds.told(gone), "waiting|Focus~Timer", "connected is not yet told");
         a.on_json(list(1, "failed"));
-        assert_eq!(a.builds.home(gone), "-");
+        assert_eq!(a.builds.told(gone), "-");
         // its `hello` was lost: the Mac asks for it again
         a.on_json(json!({"t": "hello_again"}));
         let said: Vec<_> = drain_json(&rx, &mut mac_s);
@@ -3916,7 +4616,7 @@ pub(crate) mod tests {
         c.fill(c.bounds(), ink);
         let high = violet::faceplate::tokens::module(360., 4.) * super::code::PLATE_MODULES;
         c.round_rect(violet::faceplate::bounds(12., 204., 336., high), 16., paper);
-        super::code::Code::new(url).unwrap().draw(&mut c, 12. + (336. - high) / 2., 204., high, ink, paper, None);
+        super::code::Code::new(url).unwrap().draw(&mut c, 12. + (336. - high) / 2., 204., high, ink, paper);
         let mut ppm = b"P6\n720 1600\n255\n".to_vec();
         for y in 0..1600 {
             for x in 0..720 {
@@ -3934,53 +4634,46 @@ pub(crate) mod tests {
         assert_eq!(super::handshake_device_name(true), "VioletOS emulator");
     }
     #[test]
-    fn mac_typed_audio_silent_by_default_and_respects_opt_in() {
+    fn who_writes_is_written_to_and_who_speaks_is_spoken_to() {
         use serde_json::json;
         let (speech_tx, speech_rx) = mpsc::channel();
-        let mut a = super::test_agent();
+        let (mut a, ..) = connected_agent();
         a.speech = speech_tx;
-        assert!(!a.speak_mac_replies, "default off for new and existing installs");
-
-        // Mac-origin speaking state + PCM must be dropped while opt-in is off,
-        // while text transcripts still sync cleanly.
-        a.on_json(json!({"t": "state", "state": "speaking", "origin": "mac_text"}));
-        assert!(a.activity != super::Activity::Speaking);
-        let mut pcm_rec = vec![0x21u8];
-        pcm_rec.extend_from_slice(&1u32.to_le_bytes());
-        pcm_rec.extend_from_slice(&[0x10, 0x20, 0x30, 0x40]);
-        a.on_record(&pcm_rec);
-        let mut mulaw_rec = vec![0x24u8];
-        mulaw_rec.extend_from_slice(&2u32.to_le_bytes());
-        mulaw_rec.extend_from_slice(&[0x7f, 0x80]);
-        a.on_record(&mulaw_rec);
-        assert!(speech_rx.try_recv().is_err(), "no phone audio sent when opt-in is off");
-
+        let voice = |n: u32| [&[0x21u8][..], &n.to_le_bytes(), &[0x10, 0x20, 0x30, 0x40]].concat();
+        let mulaw = |n: u32| [&[0x24u8][..], &n.to_le_bytes(), &[0x7f, 0x80]].concat();
+        // written, here or on the Mac: an older Mac may speak all the same, and nobody hears it
+        for origin in ["phone", "mac_text"] {
+            a.on_json(json!({"t": "state", "state": "speaking", "origin": origin}));
+            assert!(a.activity != super::Activity::Speaking, "{origin}");
+            a.on_record(&voice(1));
+            a.on_record(&mulaw(2));
+            assert!(speech_rx.try_recv().is_err(), "{origin}: a written word is not answered aloud");
+        }
         a.on_json(json!({"t": "transcript", "who": "user", "text": "build a daily quote app", "final": true}));
         a.on_json(json!({"t": "transcript", "who": "agent", "text": "Installed Daily Quote on your phone.", "final": true}));
-        assert_eq!(a.lines.len(), 2);
-        assert_eq!(a.lines[0], (true, "build a daily quote app".into()));
-        assert_eq!(a.lines[1], (false, "Installed Daily Quote on your phone.".into()));
-
-        // Phone-origin voice turn still plays normally while opt-in is off.
+        assert_eq!(a.lines, [(true, "build a daily quote app".to_string()), (false, "Installed Daily Quote on your phone.".into())], "it is written");
+        // spoken: it is said, and written down
+        a.handle_agent_cmd("talk");
         a.on_json(json!({"t": "state", "state": "speaking", "origin": "phone"}));
         assert!(a.activity == super::Activity::Speaking);
-        a.on_record(&pcm_rec);
-        assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Pcm(1, _))));
-
-        // Opt-in enabled: Mac-origin speech routes to the speaker.
-        a.apply_speak_mac_replies(true);
-        assert!(a.speak_mac_replies);
+        a.on_record(&voice(3));
+        assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Pcm(3, _))));
+        // something is typed on the Mac meanwhile: that is answered there
         a.on_json(json!({"t": "state", "state": "speaking", "origin": "mac_text"}));
-        assert!(a.activity == super::Activity::Speaking);
-        a.on_record(&mulaw_rec);
-        assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Pcm(2, _))));
-
-        // Turning opt-in off while Mac-origin speech is active stops playback.
-        a.speaking = true;
-        a.apply_speak_mac_replies(false);
-        assert!(!a.speak_mac_replies);
-        assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Control(ref k, _)) if k == "stop"));
-        assert!(a.activity == super::Activity::Listening);
+        a.on_record(&mulaw(4));
+        assert!(speech_rx.try_recv().is_err());
+        // it is over: what still comes is not played
+        a.end_voice_session(true);
+        while speech_rx.try_recv().is_ok() {}
+        a.on_json(json!({"t": "state", "state": "speaking", "origin": "phone"}));
+        a.on_record(&voice(5));
+        assert!(speech_rx.try_recv().is_err());
+        // an answer that was asked to be read out is
+        a.halt.new_sound();
+        a.saying = Some("Installed Daily Quote on your phone.".into());
+        a.on_json(json!({"t": "state", "state": "speaking", "origin": "phone"}));
+        a.on_record(&mulaw(6));
+        assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Pcm(6, _))));
     }
 
     #[test]
@@ -4588,6 +5281,8 @@ pub(crate) struct StagedOffer {
     pub can_try: bool,
     /// The owner asked for that.
     pub as_try: bool,
+    /// How it looks on the Mac's test phone: the name of a picture (store.rs), or nothing.
+    pub picture: String,
 }
 
 impl StagedOffer {
@@ -4643,6 +5338,7 @@ impl StagedOffer {
             accepted: v["accepted"] == true,
             // (the Mac's 1, or our own file's)
             can_try: v["can_try"] == 1 || v["can_try"] == true,
+            picture: v["picture"].as_str().filter(|n| n.len() <= 60 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).unwrap_or("").into(),
             as_try: v["try"] == true,
         })
     }
@@ -4663,6 +5359,7 @@ impl StagedOffer {
             "requires_restart": self.requires_restart,
             "accepted": self.accepted,
             "can_try": self.can_try,
+            "picture": self.picture,
             "try": self.as_try,
         })
     }

@@ -1,0 +1,16 @@
+From:   v11
+Change: the owner, 25 December, after version 11 was on the phone: downloading that jumps, "getting it"; words of Violet that come at random; Stop that
+        does not stop; dictating with a wave, a white key that turns black; dark greys that do not match; signs with thin tails; no box for deleting;
+        apps that jump at the end of opening; Violet beside Bluetooth and Wi-Fi in the control center; a night key that does nothing; a star with an
+        edge line; signs that wiggle too fast. New: My Violet, more of what the liquid can say, what it shows while Violet looks and taps, four icon sets
+Feels:  everything answers the finger when it comes down, and moves from where it is with the speed it has; ink and water, never a jump
+Rules:  - Touched, a key grows 4 on every side in 90 ms, leans up to 6 after the finger, swings back once (.32, .40)
+        - Words come one at a time: blur 6 to 0 in 360 ms, the next 55 ms later; nothing that is read moves sideways
+        - What opens comes out of what was touched: its place first (.18, 1), its size after (.30, 1), rounder half way
+        - Dark is four: #000 the liquid and the agent, #171717 boxes, #232323 keys, #303030 pressed; words #ececec, #9a9a9a
+        - The liquid has five sizes: drop 31 by 37.5, bead as deep, bar and card 298 wide, control center 360, the whole width
+        - Every scribble moves 6 times a second for 2 seconds, half a point at most, and then stands still
+Avoid:  keyframes on what a finger touches, greys between the four, thin tails, water in the battery, a key that does nothing, words nobody says
+Sample: Sunslip's figures and those of the icon sets, their forks, the phone's name, the apps made and changed and their versions, the times of a day,
+        Tide Table, Tea, Tin roof, Mara, sunrise and sunset. Real: the numbers of every part (at the head of its file in v12/), the signs of the sets
+        (sets/, as the phone gets them), the pictures of applications, battery, storage, Mac and model as in version 11, the camera.

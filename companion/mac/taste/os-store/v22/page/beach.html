@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>beach.webp, drawn here</title>
+<!-- The picture in 722 (../page/beach.webp) is ours: this page draws it, a shader of layered noise (waves with a front and threads of foam behind it, wet and dry sand, two people and a dog with their shadows). Nothing in it was
+     taken from anywhere. To make it again: a picture of this page, 1008 x 672, saved as webp at 84. -->
+<style>body{margin:0;background:#000}canvas{display:block}</style><canvas id="c" width="1008" height="672"></canvas>
+<script>
+const c=document.getElementById('c'),g=c.getContext('webgl2',{preserveDrawingBuffer:true,antialias:false});
+const fs=`#version 300 es
+precision highp float; out vec4 o; const vec2 R=vec2(1008.,672.);
+float h1(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+vec2 h2(vec2 p){return vec2(h1(p),h1(p+17.7));}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*f*(f*(f*6.-15.)+10.);return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<7;i++){s+=a*vn(p);p=mat2(1.6,1.2,-1.2,1.6)*p+3.1;a*=.5;}return s;}
+// the threads of foam: the borders between cells, bent by noise
+float lace(vec2 p){p+=2.6*vec2(fbm(p*.55),fbm(p*.55+9.))-1.3;p+=.5*vec2(fbm(p*2.1+4.),fbm(p*2.1+1.))-.25;vec2 i=floor(p),f=fract(p);float a=9.,b=9.;for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 q=vec2(x,y);vec2 r=q+h2(i+q)-f;float d=dot(r,r);if(d<a){b=a;a=d;}else if(d<b)b=d;}return sqrt(b)-sqrt(a);}
+float front(float x,float k){return (fbm(vec2(x*.045+k*7.3,k*3.1))-.5)*13.+(fbm(vec2(x*.19+k*2.,k*9.7))-.5)*4.2+(fbm(vec2(x*.8+k,k*4.))-.5)*1.1;}
+vec3 scene(vec2 m){ // metres; y up is out to sea
+  float x=m.x+.16*m.y,shore=21.+3.*sin(x*.05+.6)+ (x-45.)*.075; float d=m.y-shore;
+  // sand
+  float gr=fbm(m*2.4),rip=fbm(vec2(m.x*.5+m.y*.35,m.y*2.6-m.x*.4)*1.2); vec3 dry=vec3(.835,.765,.655)*(.90+.12*gr+.07*rip); dry*=.965+.07*fbm(m*.13);
+  float wetEdge=-8.5+front(x,5.)*.42; float wet=smoothstep(wetEdge-1.1,wetEdge+.5,d); float older=smoothstep(.55,.0,abs(d-(wetEdge-3.4+front(x*1.3,8.)*.24)))*.09; vec3 sandW=vec3(.555,.485,.405)*(.94+.1*gr); sandW=mix(sandW,vec3(.60,.60,.585),.38*smoothstep(-6.,1.,d)*(.7+.6*fbm(m*vec2(.12,.5)))); vec3 col=mix(dry*(1.-older),sandW,wet);
+  // water
+  float e0=-1.6+front(x,1.)*.52; float w=smoothstep(0.,.35,d-e0); float deep=smoothstep(0.,46.,d-e0);
+  vec3 sh=vec3(.50,.585,.535),md=vec3(.215,.42,.43),dp=vec3(.055,.205,.262); vec3 sea=mix(mix(sh,md,smoothstep(0.,.33,deep)),dp,smoothstep(.22,1.,deep)); float sw=sin((d+front(x,3.)*.7)*.62)*.5+.5; sea*=.93+.13*sw*smoothstep(4.,20.,d); sea*=.90+.2*fbm(m*vec2(.35,1.1)); sea+=.045*smoothstep(.62,.8,fbm(m*vec2(1.3,3.2)))*smoothstep(3.,20.,d); col=mix(col,mix(col*.82,sea,smoothstep(0.,5.,d-e0)*.75+.25),w);
+  // foam: every wave has a front, bright, and behind it what is left of it opens into threads
+  float foam=0.; float pos[5]=float[5](-1.6,7.2,16.5,28.,40.),wd[5]=float[5](2.2,5.4,6.8,5.,3.2),pw[5]=float[5](.95,1.,1.,.75,.5);
+  for(int i=0;i<5;i++){float k=float(i)+1.;float f=pos[i]+front(x,k)*(i==0?.52:.86);float s=d-f;float gate=i<3?1.:smoothstep(.44,.60,fbm(vec2(x*.05+k*5.,k)));if(s>-.4){float a=smoothstep(-.12,.25,s)*exp(-max(s,0.)/wd[i]);float pt=smoothstep(.30,.62,fbm(m*vec2(.16,.3)+k*3.7));float l=min(lace(m*vec2(.62,.95)*(i==0?1.5:1.)+k*11.),.05+.9*lace(m*vec2(1.5,2.3)+k*5.));float open=clamp(s/wd[i],0.,1.7);float th=smoothstep(.16,.0,l-(.27*(1.-open*.66))*(.45+.75*pt))*(.35+.65*pt);float solid=smoothstep(.72,.10,open+.62*(fbm(m*vec2(1.1,1.7)+k)-.5));foam=max(foam,pw[i]*gate*max(solid*smoothstep(-.1,.2,s),th*sqrt(a)*.74));}
+    // the shade the face of it throws
+    if(i>0){col*=1.-.20*gate*smoothstep(-1.7,-.1,s)*(1.-smoothstep(-.1,.3,s));}}
+  vec3 fo=vec3(.965,.968,.955)*(.90+.10*fbm(m*5.)); col=mix(col,fo,clamp(foam,0.,1.)*.96);
+  return col;}
+float blob(vec2 p,vec2 a,vec2 b,float r){vec2 q=b-a;float t=clamp(dot(p-a,q)/dot(q,q),0.,1.);return length(p-a-q*t)-r*(1.-.35*t);}
+void main(){vec2 uv=gl_FragCoord.xy/R;vec3 a=vec3(0.);for(int i=0;i<4;i++){vec2 j=vec2(i&1,i>>1)*.5-.25;vec2 m=(gl_FragCoord.xy+j)/R.x*74.+vec2(6.,-1.);vec3 c=scene(m);
+    // two people and a dog, and their long shadows
+    vec2 P[3]=vec2[3](vec2(33.2,8.6),vec2(34.5,9.3),vec2(38.3,12.6));vec2 sd=normalize(vec2(1.,-.42));for(int k=0;k<3;k++){float big=k==2?.52:1.;float s=blob(m,P[k]+sd*.15,P[k]+sd*3.4*big,.27*big);c*=1.-.62*smoothstep(.10,-.10,s);float b=length((m-P[k])*vec2(k==2?.62:1.,1.15))-.34*(k==2?.8:1.);vec3 co=k==0?vec3(.72,.16,.12):k==1?vec3(.93,.93,.90):vec3(.16,.12,.10);c=mix(c,co,smoothstep(.08,-.08,b));if(k<2){float hd=length(m-P[k]-vec2(.03,.05))-.15;c=mix(c,vec3(.13,.09,.07),smoothstep(.06,-.06,hd));}}
+    a+=c;}a/=4.;
+  a*=mix(vec3(1.06,1.01,.95),vec3(.93,.98,1.05),smoothstep(.2,1.,uv.y)); // the sun is low, and warm
+  a=mix(a,a*a*(3.-2.*a),.42); float v=1.-.20*dot(uv-.5,uv-.5)*2.; a*=v; a+=(h1(gl_FragCoord.xy*1.7)-.5)*.022; o=vec4(clamp(a,0.,1.),1.);}`;
+const vs=`#version 300 es
+in vec2 p;void main(){gl_Position=vec4(p,0,1);}`;
+const mk=(t,s)=>{const x=g.createShader(t);g.shaderSource(x,s);g.compileShader(x);if(!g.getShaderParameter(x,g.COMPILE_STATUS))document.title='ERR '+g.getShaderInfoLog(x);return x},pr=g.createProgram();g.attachShader(pr,mk(g.VERTEX_SHADER,vs));g.attachShader(pr,mk(g.FRAGMENT_SHADER,fs));g.linkProgram(pr);g.useProgram(pr);const b=g.createBuffer();g.bindBuffer(g.ARRAY_BUFFER,b);g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),g.STATIC_DRAW);g.enableVertexAttribArray(0);g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);g.drawArrays(g.TRIANGLES,0,3);
+if(document.title.startsWith('ERR'))document.body.innerHTML='<pre style="color:#fff;font:14px monospace">'+document.title+'</pre>';
+</script>

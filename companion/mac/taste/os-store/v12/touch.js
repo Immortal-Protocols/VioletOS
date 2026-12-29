@@ -1,0 +1,48 @@
+// Version 12, law L1: touch. A key answers when the finger comes down, not when it leaves. Every key of every piece goes through press12().
+'use strict'
+
+/* ================================================================== THE NUMBERS */
+const TOUCH12 = {
+  GROW: 4, //             down, a key gets this much larger on every side (a round one of 64 by 12 %) …
+  GROW_WIDE: 3, WIDE: 120, // … and one wider than 120 this much
+  IN: [.145, 1], //       it is there after 90 ms and does not swing
+  LIGHT: .10, LIGHT_IN: [.097, 1], LIGHT_OUT: [.097, 1], // its ground: a tenth lighter if it is dark, darker if it is light; 60 ms each way
+  LEAN: 6, SHARE: 1 / 3, FOLLOW: [.12, 1], // it leans after the finger: a third of the way, 6 at most …
+  LONG: .03, THIN: .02, // … and gets longer that way and thinner across
+  BACK: [.32, .40], //    let go it goes 3 % under its size, 1 % over, and rests
+  LEAVE: 24, //           further away than this it is let go of, and nothing happens; back again it is down again
+  ROW_IN: [.097, 1], ROW_OUT: [.258, 1], // rows do not grow: their ground comes in 60 ms and goes in 160
+  HOLD: 380, //           (ms) held as long as this it is a hold
+  SCROLL: 8, //           in a list a finger that goes this far up or down pushes the list
+}
+
+/* ================================================================== A KEY */
+const lum12 = (c) => { const v = c.match(/[\d.]+/g)?.map(Number) || [0, 0, 0]; return v[3] === 0 ? null : (v[0] * .3 + v[1] * .59 + v[2] * .11) / 255 }
+/** el answers a finger. o.tap(e), o.hold(e) (then no tap), o.down(e), o.up(inside), o.row: a row of a list (only its ground), o.list: it stands in something that scrolls,
+ *  o.drag(dx, dy, e): the finger moves with the key held (then it does not lean), o.ground: what gets lighter (el itself, if not said); o.bright(): how bright it is, 0 to 1, if its own colour does not say so */
+const press12 = (el, o = {}) => { if (typeof o === 'function') o = { tap: o }; const T = TOUCH12, ground = o.ground || el; let W = 0, H = 0, light = '255 255 255'
+  const m = live12({ g: 0, x: 0, y: 0, l: 0 }, ({ g, x, y, l }) => { if (!o.row && W) { const G = W > T.WIDE ? T.GROW_WIDE : T.GROW, d = Math.hypot(x, y), k = d / T.LEAN, c = d ? Math.abs(x) / d : 0, s = d ? Math.abs(y) / d : 0; el.style.scale = Math.abs(g) < .0005 && !d ? '' : `${((1 + 2 * G * g / W) * (1 + k * (T.LONG * c - T.THIN * s))).toFixed(4)} ${((1 + 2 * G * g / H) * (1 + k * (T.LONG * s - T.THIN * c))).toFixed(4)}`; el.style.translate = d ? `${x.toFixed(2)}px ${y.toFixed(2)}px` : '' } ground.style.setProperty('--lit', l < .002 ? 'none' : `linear-gradient(rgb(${light} / ${(l * T.LIGHT).toFixed(4)}) 0 0)`) })
+  ground.classList.add('zlit'); el._press = m; const down = () => { const on = lum12(getComputedStyle(ground).backgroundColor); light = (o.bright?.() ?? on ?? (el.closest('.zlight') ? 1 : 0)) > .5 ? '0 0 0' : '255 255 255'; W = el.offsetWidth; H = el.offsetHeight; m.to({ g: 1 }, T.IN); m.to({ l: 1 }, o.row ? T.ROW_IN : T.LIGHT_IN) }, up = () => { m.to({ g: 0, x: 0, y: 0 }, T.BACK); m.to({ l: 0 }, o.row ? T.ROW_OUT : T.LIGHT_OUT) }
+  el.addEventListener('pointerdown', (e) => { if (e.button || el.disabled || el.inert) return; e.stopPropagation(); const k = scaleOf(el) || 1, r = el.getBoundingClientRect(), x0 = e.clientX, y0 = e.clientY, id = e.pointerId; let inn = true, over = false, held = 0; try { el.setPointerCapture(id) } catch {} down(); o.down?.(e); const t = o.hold && setTimeout(() => { if (inn && !over) { held = 1; o.hold(e) } }, T.HOLD)
+    const end = () => { over = true; clearTimeout(t); el.removeEventListener('pointermove', mv); el.removeEventListener('pointerup', fin); el.removeEventListener('pointercancel', off); up() }
+    const mv = (q) => { const dx = (q.clientX - x0) / k, dy = (q.clientY - y0) / k; if (o.list && Math.abs(dy) > T.SCROLL && Math.abs(dy) > Math.abs(dx)) { end(); o.up?.(false); return } if (o.drag) return o.drag(dx, dy, q); const L = T.LEAVE * k, now = q.clientX > r.left - L && q.clientX < r.right + L && q.clientY > r.top - L && q.clientY < r.bottom + L; if (now !== inn) { inn = now; now ? down() : up() } if (inn && !o.row) { const d = Math.hypot(dx, dy) * T.SHARE, f = d > T.LEAN ? T.LEAN / d : 1; m.to({ x: dx * T.SHARE * f, y: dy * T.SHARE * f }, T.FOLLOW) } }
+    const fin = (q) => { end(); o.up?.(inn, q); if (inn && !held) o.tap?.(q) }, off = () => { end(); o.up?.(false) }
+    el.addEventListener('pointermove', mv); el.addEventListener('pointerup', fin); el.addEventListener('pointercancel', off) })
+  el.addEventListener('keydown', (e) => { if (e.key !== 'Enter' && e.key !== ' ') return; e.preventDefault(); e.stopPropagation(); if (e.repeat) return; down(); setTimeout(up, 90); o.tap?.(e) }); if (el.tabIndex < 0 && !/^(BUTTON|A)$/.test(el.tagName)) el.tabIndex = 0; return el }
+const presses12 = (root, q, fn, o = {}) => root.querySelectorAll(q).forEach((e, i) => press12(e, { ...o, tap: (ev) => fn(e, i, ev) }))
+
+/* ================================================================== A SCREEN THAT PLAYS BY ITSELF
+   A hand that can be seen presses the very same keys: it sends them what a finger sends. It stops at the first real touch and begins again after 14 quiet seconds */
+const STOP12 = Symbol('stop')
+// (its events stay inside the piece, composed: false: the canvas would take the hands of two phones for two fingers of one, and zoom)
+const hand12 = (dev) => { const s = dev.querySelector('.s'), e = document.createElement('i'); e.className = 'zhand'; dev.append(e); let at = [180, 640], id = 77, down = null; const m = live12({ x: 180, y: 640, o: 0, z: 1 }, ({ x, y, o, z }) => { e.style.transform = `translate(${(x + 12).toFixed(1)}px, ${(y + 12).toFixed(1)}px) scale(${z.toFixed(3)})`; e.style.opacity = o.toFixed(3) })
+  const mid = (el, dx = 0, dy = 0) => { const k = scaleOf(dev), a = el.getBoundingClientRect(), b = s.getBoundingClientRect(); return [(a.left + a.width / 2 - b.left) / k + dx, (a.top + a.height / 2 - b.top) / k + dy] }, send = (type, el, [x, y]) => { const k = scaleOf(dev), b = s.getBoundingClientRect(); el.dispatchEvent(new PointerEvent(type, { bubbles: true, composed: false, cancelable: true, pointerId: id, pointerType: 'touch', isPrimary: true, button: type === 'pointermove' ? -1 : 0, buttons: type === 'pointerup' ? 0 : 1, clientX: b.left + x * k, clientY: b.top + y * k })) }
+  const h = { el: e, mid, at: () => at, look: (on) => m.to({ z: on ? .8 : 1 }, [.14, 1]), away() { if (down) h.up(); m.to({ o: 0, z: 1.25 }, [.3, 1]) }, go(p, quick) { at = p; m.goal('o') < .1 ? m.set({ x: p[0] + 14, y: p[1] + 26, z: 1.25 }) : 0; m.to({ x: p[0], y: p[1] }, quick ? [.12, 1] : [.42, 1]); m.to({ o: 1 }, [.3, 1]) }, down(el, p) { p ||= mid(el); at = p; id++; down = el; m.to({ x: p[0], y: p[1] }, [.1, 1]); m.to({ z: .8 }, [.14, 1]); send('pointerdown', el, p) }, move(p) { at = p; m.to({ x: p[0], y: p[1] }, [.03, 1]); if (down) send('pointermove', down, p) }, up() { if (!down) return; const d = down; down = null; m.to({ z: 1 }, [.32, .5]); send('pointerup', d, at) } }; m.set({}); return h }
+/** script: async (w, h) => { await w(1); await h.tap(el) … }: w(seconds) waits (only while the piece can be seen), h is the hand. reset() puts the piece back before it plays again */
+const play12 = (root, dev, script, { reset, rest = () => true, first = .9, again = 14 } = {}) => { if (still) return { stop() {} }; const s = dev.querySelector('.s'), h = hand12(dev); let t = 0, wait = [], run = 0, off = 0, on = false; const stop = () => { off = performance.now(); if (!on) return; run++; on = false; const l = wait; wait = []; l.forEach((x) => x.no(STOP12)); h.away() }
+  root.addEventListener('pointerdown', (e) => e.isTrusted && stop(), true); root.addEventListener('keydown', (e) => e.isTrusted && stop(), true); root.addEventListener('wheel', (e) => { if (e.isTrusted && !e.ctrlKey && !e.metaKey) off = off ? performance.now() : 0 }, { capture: true, passive: true })
+  const start = async () => { on = true; if (!face12) await fonts12; const me = ++run; const w = (sec) => new Promise((ok, no) => (me === run ? wait.push({ at: t + sec, ok, no }) : no(STOP12))); h.w = w; h.tap = async (el, { dx = 0, dy = 0, hold = .12, stay = 0 } = {}) => { if (!el) return; h.go(h.mid(el, dx, dy)); await w(.46); h.down(el, h.mid(el, dx, dy)); await w(hold); h.up(); await w(.16); if (!stay) h.away() }
+    // el is held and pulled along points [x, y] in `sec` seconds, slow at both ends, or thrown at the last one
+    h.drag = async (el, to, sec = .6, { from, thrown = false, hold = .06, keep = false } = {}) => { const a = from || h.mid(el); h.go(a); await w(.46); h.down(el, a); await w(hold); const pts = [a, ...(Array.isArray(to[0]) ? to : [to])], n = Math.max(6, Math.round(sec * 60)); for (let i = 1; i <= n; i++) { const u = i / n, e = thrown ? u * u : u * u * (3 - 2 * u), f = e * (pts.length - 1), j = Math.min(pts.length - 2, Math.floor(f)), v = f - j; h.move([mix(pts[j][0], pts[j + 1][0], v), mix(pts[j][1], pts[j + 1][1], v)]); await w(sec / n) } if (keep) return; if (!thrown) await w(.12); h.up(); await w(.1); h.away() }
+    try { await w(first); while (me === run) { await script(w, h); await w(.05) } } catch (e) { if (e !== STOP12) console.error(e) } }
+  loop7(dev.querySelector('.cam'), (now, dt) => { t += dt; if (wait.length) { const due = wait.filter((x) => x.at <= t); if (due.length) { wait = wait.filter((x) => x.at > t); due.forEach((x) => x.ok()) } } if (!on && (!off || (performance.now() - off > again * 1000 && rest()))) { if (off) { dev.homeward?.(); reset?.() } off = 0; start() } }); return { stop, hand: h } }

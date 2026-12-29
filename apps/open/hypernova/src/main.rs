@@ -1,19 +1,22 @@
 //! HYPERNOVA — Neon-Violet Bullet-Hell Arcade Space Shooter for VioletOS.
+//!
+//! What it says before a flight, in a pause and after it is the phone's own box (violet::faceplate::kit `game`), and so is the key that leads to the pause.
 use std::f32::consts::TAU;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use violet::{
     device::{FOCUS_LOST, LIFECYCLE, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
+    faceplate::{self as fp, kit::game::{self, Card, Shown}, touch::Pressed, Typography},
     rgb, Canvas, Color, Fonts, Rect, Screen, H, W,
 };
 
 const WF: f32 = W as f32;
 const HF: f32 = H as f32;
 const TOP_SAFE: f32 = 160.0;
-const HOME_BTN: Rect = Rect::new(24, 84, 168, 142);
+/// The key that leads to the pause: a round one of the phone's (points).
+const PAUSE_KEY: [f32; 2] = [12.0, 44.0];
 const NOVA_BTN: Rect = Rect::new(530, 1430, 692, 1568);
-const START_BTN: Rect = Rect::new(120, 1140, 600, 1272);
 
 // Palette — deep obsidian space with electric violet, cyan, magenta, gold.
 const BG_TOP: Color = rgb(7, 6, 18);
@@ -144,7 +147,12 @@ struct Shockwave {
 enum Mode {
     Title,
     Playing,
+    Paused,
     GameOver,
+}
+
+fn points(n: u64) -> String {
+    if n < 1000 { n.to_string() } else { format!("{},{:03}", n / 1000, n % 1000) }
 }
 
 struct Sfx;
@@ -194,6 +202,10 @@ struct Game {
     particles: Vec<Particle>,
     waves: Vec<Shockwave>,
     sfx: Sfx,
+
+    /// What it says over the picture, and the key of the pause under a finger.
+    shown: Shown,
+    pause: Pressed,
 }
 
 fn load_best() -> u64 {
@@ -266,6 +278,8 @@ impl Game {
             particles: Vec::with_capacity(160),
             waves: Vec::with_capacity(12),
             sfx: Sfx::new(),
+            shown: Shown::default(),
+            pause: Pressed::default(),
         }
     }
 
@@ -579,7 +593,35 @@ impl Game {
         }
     }
 
+    /// What it says over the picture, by what it is doing.
+    fn card(&self) -> Option<Card> {
+        let wave = |n: u32| format!("wave {n}");
+        Some(match self.mode {
+            Mode::Playing => return None,
+            Mode::Title => Card {
+                name: "Hypernova".into(),
+                figure: (self.best > 0).then(|| (points(self.best), "your best".into())),
+                says: "Slide to fly, the ship fires by itself. Touch Nova when it is full, and the sky is clear.",
+                key: "Start".into(),
+                ..Card::default()
+            },
+            Mode::Paused => Card { name: "Paused".into(), figure: Some((points(self.score), format!("points, {}", wave(self.wave)))), key: "Go on".into(), ..Card::default() },
+            Mode::GameOver => Card {
+                name: "The ship is lost".into(),
+                figure: Some((points(self.score), if self.new_best { format!("points, more than ever, {}", wave(self.wave)) } else { format!("points, {}, your best is {}", wave(self.wave), points(self.best)) })),
+                key: "Again".into(),
+                ..Card::default()
+            },
+        })
+    }
+
     fn update(&mut self, dt: f32) {
+        let says = self.card();
+        self.shown.step(says, dt);
+        // (everything stands still in a pause)
+        if self.mode == Mode::Paused {
+            return;
+        }
         let dt = dt.min(0.05);
         self.time += dt;
         self.grid_y = (self.grid_y + dt * 190.0) % 90.0;
@@ -973,7 +1015,7 @@ impl Game {
         }
     }
 
-    fn draw(&self, c: &mut Canvas, bg: &Canvas, f: &Fonts) {
+    fn draw(&self, c: &mut Canvas, bg: &Canvas, f: &Fonts, t: &Typography) {
         let (ox, oy) = if self.shake > 0.5 {
             let a = self.time * 97.0;
             (a.cos() * self.shake, a.sin() * self.shake)
@@ -1109,12 +1151,10 @@ impl Game {
         // Player ship
         self.draw_ship(c, self.px, self.py, ox, oy);
 
-        // Top HUD (below the 72 px notch header)
-        c.round_rect_alpha(HOME_BTN, 20.0, PANEL, 0.85);
-        c.ring(HOME_BTN.x0 as f32 + 26.0, (HOME_BTN.y0 + HOME_BTN.y1) as f32 * 0.5, 6.0, 2.0, VIOLET);
-        f.medium(22.0).centered(c, "‹ Home", HOME_BTN.x0 + 10, HOME_BTN.x1, 121, WHITE);
-
-        if self.mode == Mode::Playing {
+        if matches!(self.mode, Mode::Playing | Mode::Paused) {
+            if self.mode == Mode::Playing {
+                game::pause(c, PAUSE_KEY[0], PAUSE_KEY[1], self.pause);
+            }
             // Score & Wave
             let score_s = format!("{}", self.score);
             f.bold(40.0).centered(c, &score_s, 170, 550, 124, WHITE);
@@ -1152,37 +1192,15 @@ impl Game {
             f.bold(24.0).centered(c, if ready { "NOVA!" } else { "NOVA" }, NOVA_BTN.x0, NOVA_BTN.x1, 1495, WHITE);
             let pct = format!("{}%", self.nova as u32);
             f.medium(20.0).centered(c, &pct, NOVA_BTN.x0, NOVA_BTN.x1, 1532, if ready { WHITE } else { MUTED });
-        } else if self.mode == Mode::Title {
-            f.bold(76.0).centered(c, "HYPERNOVA", 0, W as i32, 430, WHITE);
-            f.bold(26.0).centered(c, "NEON BULLET-HELL ARCADE", 0, W as i32, 486, VIOLET);
-            let best_s = format!("HIGH SCORE  {}", self.best);
-            f.medium(28.0).centered(c, &best_s, 0, W as i32, 560, GOLD);
-            f.regular(24.0).centered(c, "Drag to pilot & fire · Tap NOVA at 100%", 0, W as i32, 1075, MUTED);
-
-            c.round_rect(START_BTN, 32.0, VIOLET);
-            f.bold(40.0).centered(c, "LAUNCH", START_BTN.x0, START_BTN.x1, 1222, WHITE);
-        } else {
-            f.bold(68.0).centered(c, "SHIP DESTROYED", 0, W as i32, 430, CRIMSON);
-            let s = format!("SCORE  {}", self.score);
-            f.bold(44.0).centered(c, &s, 0, W as i32, 540, WHITE);
-            let wv = format!("REACHED WAVE {}", self.wave);
-            f.medium(28.0).centered(c, &wv, 0, W as i32, 600, MUTED);
-            if self.new_best {
-                f.bold(34.0).centered(c, "★ NEW HIGH SCORE ★", 0, W as i32, 675, GOLD);
-            } else {
-                let b = format!("BEST  {}", self.best);
-                f.medium(28.0).centered(c, &b, 0, W as i32, 675, GOLD);
-            }
-            c.round_rect(START_BTN, 32.0, MAGENTA);
-            f.bold(40.0).centered(c, "PLAY AGAIN", START_BTN.x0, START_BTN.x1, 1222, WHITE);
         }
+        self.shown.draw(c, t);
     }
 }
 
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let events = violet::events().expect("no events");
-    let fonts = Fonts::load();
+    let (fonts, type_) = (Fonts::load(), Typography::load());
     let mut frame = screen.canvas();
     let mut bg = Canvas::new(W, H);
     bg.gradient(bg.bounds(), BG_TOP, BG_BOT);
@@ -1202,32 +1220,47 @@ fn main() {
                 events.recv_timeout(wait.saturating_sub(last.elapsed()))
             };
             match ev {
-                Ok(e) if e.focus_gained() => focused = true,
+                Ok(e) if e.focus_gained() => {
+                    focused = true;
+                    fp::refresh();
+                    last = Instant::now();
+                }
                 Ok(e) if e.kind == LIFECYCLE && e.value == FOCUS_LOST => {
                     focused = false;
                     game.touching = false;
+                    game.pause = Pressed::default();
+                    game.shown.let_go();
+                    // (nobody flies meanwhile: whoever comes back begins when they are ready)
+                    if game.mode == Mode::Playing {
+                        save_best(game.best);
+                        game.mode = Mode::Paused;
+                    }
+                }
+                // (a key does its work as the finger lifts, as everywhere)
+                Ok(e) if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) && game.mode != Mode::Playing => {
+                    if game.shown.touch(e.kind, e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE) {
+                        if game.mode == Mode::Paused { game.mode = Mode::Playing } else { game.start_run() }
+                    }
+                }
+                Ok(e) if game.pause.tone > 0.0 && matches!(e.kind, TOUCH_MOVE | TOUCH_UP) => {
+                    let on = game::on_pause(PAUSE_KEY, e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE);
+                    if e.kind == TOUCH_UP && on {
+                        game.mode = Mode::Paused;
+                    }
+                    if e.kind == TOUCH_UP || !on {
+                        game.pause = Pressed::default();
+                    }
                 }
                 Ok(e) if e.kind == TOUCH_DOWN => {
-                    if HOME_BTN.inset(-14).contains(e.x, e.y) {
-                        save_best(game.best);
-                        violet::home();
-                        continue;
-                    }
-                    match game.mode {
-                        Mode::Title | Mode::GameOver => {
-                            if START_BTN.inset(-20).contains(e.x, e.y) {
-                                game.start_run();
-                            }
-                        }
-                        Mode::Playing => {
-                            if NOVA_BTN.inset(-16).contains(e.x, e.y) && game.nova >= 100.0 {
-                                game.trigger_nova();
-                            } else {
-                                game.touching = true;
-                                game.target_x = e.x as f32;
-                                game.target_y = (e.y as f32 - 95.0).max(TOP_SAFE + 80.0);
-                            }
-                        }
+                    if game::on_pause(PAUSE_KEY, e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE) {
+                        game.pause = Pressed { tone: 1.0, grow: 1.0 };
+                        fp::feel::haptic("press");
+                    } else if NOVA_BTN.inset(-16).contains(e.x, e.y) && game.nova >= 100.0 {
+                        game.trigger_nova();
+                    } else {
+                        game.touching = true;
+                        game.target_x = e.x as f32;
+                        game.target_y = (e.y as f32 - 95.0).max(TOP_SAFE + 80.0);
                     }
                 }
                 Ok(e) if e.kind == TOUCH_MOVE && game.mode == Mode::Playing => {
@@ -1251,7 +1284,48 @@ fn main() {
             continue;
         }
         game.update(dt);
-        game.draw(&mut frame, &bg, &fonts);
+        game.draw(&mut frame, &bg, &fonts, &type_);
         screen.show_all(&frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `SHOTS=DIR cargo test -p hypernova pictures`: what it says before a flight, in a pause and after it.
+    #[test]
+    fn pictures() {
+        if !fp::kit::shots::wanted() {
+            return;
+        }
+        let (f, t) = (Fonts::load(), Typography::load());
+        let mut bg = Canvas::new(W, H);
+        bg.gradient(bg.bounds(), BG_TOP, BG_BOT);
+        for (name, mode) in [("1-start", Mode::Title), ("2-flight", Mode::Playing), ("3-pause", Mode::Paused), ("4-lost", Mode::GameOver)] {
+            let mut g = Game::new();
+            g.best = 48_200;
+            g.start_run();
+            (0..200).for_each(|_| g.update(0.016));
+            (g.score, g.wave) = (12_480, 3);
+            g.mode = mode;
+            (0..90).for_each(|_| { let says = g.card(); g.shown.step(says, 0.016); });
+            let mut c = Canvas::new(W, H);
+            g.draw(&mut c, &bg, &f, &t);
+            fp::kit::shots::keep(&format!("hypernova-{name}"), &c);
+        }
+    }
+
+    /// A pause holds everything where it is.
+    #[test]
+    fn a_pause_holds_everything() {
+        let mut g = Game::new();
+        g.start_run();
+        (0..60).for_each(|_| g.update(0.016));
+        g.mode = Mode::Paused;
+        let (time, enemies, stars) = (g.time, g.enemies.len(), g.stars.iter().map(|s| s.y).sum::<f32>());
+        (0..60).for_each(|_| g.update(0.016));
+        assert_eq!((g.time, g.enemies.len(), g.stars.iter().map(|s| s.y).sum::<f32>()), (time, enemies, stars));
+        assert_eq!(g.card().map(|c| c.key), Some("Go on".into()));
     }
 }

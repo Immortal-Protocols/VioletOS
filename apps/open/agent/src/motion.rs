@@ -19,6 +19,26 @@ pub fn reduced() -> bool {
     fp::look().is("reduce", "on")
 }
 
+/// What goes by whole pixels of the glass never comes to its place slower than this (points a second: a pixel in every picture). By itself a spring creeps over the last of them, which is seen as single steps with
+/// pauses between them (`Motion::advance_evenly`, `Glide::evenly`; 27 December, late, the owner: "before settling, icons and text shift position by a few pixels").
+pub const EVENLY: f32 = 30.0;
+/// The same for a slide, in thousandths of its way: for the keyboard, whose way is the longest.
+const SLIDES_EVENLY: f32 = 1000.0 * EVENLY / violet::keyboard::HEIGHT;
+/// How many of its `way` points are left of a movement on `by` that set off `t` seconds ago, for what is only told when it began: by the law of all movements (faceplate/spring.rs), so it sets off
+/// softly and comes to rest without a jolt.
+pub fn left(t: f32, by: &fp::tokens::Spring, way: f32) -> f32 {
+    const DT: f32 = 1.0 / 240.0;
+    let mut m = fp::spring::Motion::at(way);
+    m.aim(0.0);
+    let mut at = 0.0;
+    while m.moving() && at < t {
+        let dt = DT.min(t - at);
+        m.step_evenly(dt, by, EVENLY);
+        at += DT;
+    }
+    m.value
+}
+
 /// The glides here run in thousandths of their way. `Glide` comes to rest once less than 0.01
 /// of its unit is left, which is meant for px: on a way of 1 it would stop a hundredth short
 /// and jump the rest (16 device px of a pane the screen's height, 2 % of a menu's scale).
@@ -30,21 +50,32 @@ const UNIT: f32 = 1000.0;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Slide {
     glide: Glide,
+    /// Its own time: what it was at some moment, and how many times as fast it has gone since. None: it is everybody's.
+    time: Option<(Instant, Instant, f32)>,
 }
 
 impl Slide {
     pub fn at(value: f32) -> Self {
-        Slide { glide: Glide::at(value * UNIT) }
+        Slide { glide: Glide::at(value * UNIT).evenly(SLIDES_EVENLY), time: None }
     }
 
     /// Open (true) or close, from where it is now.
     pub fn go(&mut self, open: bool, now: Instant) {
+        self.go_at(1.0, open, now);
+    }
+    /// The same, `pace` times as fast as everything else.
+    pub fn go_at(&mut self, pace: f32, open: bool, now: Instant) {
         let target = if open { UNIT } else { 0.0 };
         if reduced() {
             self.glide.set(target);
         } else if self.glide.target != target || (!self.glide.moving() && self.glide.value != target) {
-            self.glide.to(target, open, 0.0, now);
+            let own = self.own(now);
+            self.time = Some((own, now, pace));
+            self.glide.to(target, open, 0.0, own);
         }
+    }
+    fn own(&self, now: Instant) -> Instant {
+        self.time.map_or(now, |(own, at, pace)| own + now.saturating_duration_since(at).mul_f32(pace))
     }
 
     /// Stand at a value, with no movement.
@@ -52,9 +83,14 @@ impl Slide {
         self.glide.set(value * UNIT);
     }
 
+    /// Be where it goes: nobody sees it on its way.
+    pub fn finish(&mut self) {
+        self.glide.set(self.glide.target);
+    }
+
     /// Where it is at `now`.
     pub fn at_now(&mut self, now: Instant) -> f32 {
-        self.glide.advance(now) / UNIT
+        self.glide.advance(self.own(now)) / UNIT
     }
 
     pub fn value(&self) -> f32 {
@@ -63,6 +99,10 @@ impl Slide {
 
     pub fn moving(&self) -> bool {
         self.glide.moving()
+    }
+    /// It is open, or on its way there.
+    pub fn opens(&self) -> bool {
+        self.glide.target > 0.0
     }
 }
 
@@ -333,11 +373,11 @@ mod tests {
             t += 1.0 / 60.0;
             let v = s.at_now(t0 + Duration::from_secs_f32(t));
             if s.moving() {
-                // on its way each step is smaller than the one before
-                assert!(v >= last && v - last <= step, "a step of {} at {t}", v - last);
+                // on its way each step is smaller than the one before, or as large to the pixel it stands on
+                assert!(v >= last && v - last <= step + 0.0023, "a step of {} at {t}", v - last);
             } else {
-                // and the step onto its place is no jump
-                assert!(v - last < 0.001, "the last step {}", v - last);
+                // and the step onto its place is no jump: a pixel for the keyboard, whose way is 500
+                assert!(v - last < 0.0021, "the last step {}", v - last);
             }
             step = v - last;
             last = v;

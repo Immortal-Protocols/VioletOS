@@ -5,10 +5,12 @@
 //! the standard) with the standard's quiet zone of four modules inside the square. What is new
 //! is the drawing: every module a round dot 0.9 of its place across; the three corner marks a
 //! rounded frame (7 × 7, corner 2.1) round a rounded core (3 × 3, corner 0.9), the shape of a
-//! key. It arrives from the middle outward in ten rings 28 ms apart, each growing from 0.82 of
-//! its size and fading in on the exponential curve. A reader still takes it as any code: the
-//! dots are large enough to be read as full modules (the test below reads it back with the
-//! decoder the camera uses).
+//! key. A reader still takes it as any code: the dots are large enough to be read as full
+//! modules (the test below reads it back with the decoder the camera uses).
+//!
+//! **It is there with the page or the card it stands on, whole** (27 December, late, the owner of the light that ran out of its middle: "the code for your Mac: the animation is unnecessary"). Only one
+//! that comes later than its page, because the internet does, gets its light, all of it at once, in 120 ms where it stands (`Shown`).
+use std::time::Instant;
 use violet::{faceplate::SCALE, Canvas, Color, Rect};
 
 /// The standard's quiet zone round the code, in modules (`n = c.size + 8`).
@@ -18,36 +20,60 @@ pub const DOT: f32 = 0.9;
 /// A corner mark, outward in: the frame in ink, the paper inside it, the core in ink, each
 /// (inset from the mark's corner, side, corner radius) in modules.
 const MARK: [(f32, f32, f32); 3] = [(0.0, 7.0, 2.1), (1.0, 5.0, 1.25), (2.0, 3.0, 0.9)];
+/// The corner marks of `draw_round`. The Mac's reader takes them round or square alike (40 of 40 codes, through a picture as
+/// its camera takes it, down to 3.2 px a module). A plain reader (rqrr) works out every module from their corners: of 500
+/// codes it reads all at the page's size with these and 496 at the card's; with corners of 1.2 modules only half of those.
+const FIRM: [(f32, f32, f32); 3] = [(0.0, 7.0, 0.8), (1.0, 5.0, 0.5), (2.0, 3.0, 0.4)];
+/// The least white round the code of `draw_round`, in modules.
+const AROUND: f32 = 3.5;
+/// How far from the middle a code leaves room for the ring, as a share of its side.
+const MIDDLE: f32 = 0.125;
 /// The light plate under the code is this many modules of the screen high (`--fp-u * 3.6`);
 /// the code is as high as the plate and square, in its middle.
 pub const PLATE_MODULES: f32 = 3.6;
 
-/// How it arrives (`.hs-ring`): ten rings by distance from the middle (a module at distance d
-/// is in ring `floor(d / (mid · 1.42) · 10)`, at most the last; the corner marks are the last
-/// ring), each starting 28 ms after the one inside it, the first 120 ms after the code is shown,
-/// each over 0.5 s from 0.82 of its size and nothing to its size and full.
-pub const RINGS: usize = 10;
-const REACH: f32 = 1.42;
-const DELAY: f32 = 0.12;
-const GAP: f32 = 0.028;
-const TIME: f32 = 0.5;
-const FROM: f32 = 0.82;
-/// The exponential curve as os.css writes it for this (`linear(…)`, points evenly over TIME).
-const CURVE: [f32; 14] = [0.0, 0.3, 0.51, 0.66, 0.76, 0.83, 0.88, 0.92, 0.94, 0.96, 0.97, 0.98, 0.99, 1.0];
+/// One that comes later than what it stands on has all its light after so long (s), and one that nobody could answer any more is gone as soon.
+const LIGHT: f32 = 0.12;
+/// What stands where something else is to come goes first, only paler (s).
+pub const BEFORE: f32 = 0.14;
 
-/// Seconds from the code being shown until its last ring has arrived.
-pub fn arrival() -> f32 {
-    DELAY + GAP * (RINGS - 1) as f32 + TIME
+/// The code as it is seen. A new one of these is a page nobody has seen yet: what there is for it is there at once.
+#[derive(Default)]
+pub struct Shown {
+    code: Option<Code>,
+    /// How much of its light it has, whether there is one to be seen, and when that was looked at.
+    light: f32,
+    there: bool,
+    seen: Option<Instant>,
 }
-
-/// How far ring `g` has come `t` seconds after the code was shown, 0 to 1.
-pub fn ring_progress(g: usize, t: f32) -> f32 {
-    let u = ((t - DELAY - GAP * g as f32) / TIME).clamp(0.0, 1.0) * (CURVE.len() - 1) as f32;
-    let i = (u.floor() as usize).min(CURVE.len() - 2);
-    CURVE[i] + (CURVE[i + 1] - CURVE[i]) * (u - i as f32)
+impl Shown {
+    /// One picture further: this is the code; None: there is none. (Another one in its place is there at once.) `still`: with no movement.
+    pub fn turn(&mut self, code: Option<&Code>, now: Instant, still: bool) {
+        let by = self.seen.replace(now).filter(|_| !still).map_or(1.0, |at| now.saturating_duration_since(at).as_secs_f32() / LIGHT);
+        if code.is_some() && self.code.as_ref() != code {
+            self.code = code.cloned();
+        }
+        self.there = code.is_some();
+        self.light += (f32::from(u8::from(self.there)) - self.light).clamp(-by, by);
+    }
+    pub fn moves(&self) -> bool {
+        self.light != f32::from(u8::from(self.there))
+    }
+    /// How much of it is there.
+    pub fn light(&self) -> f32 {
+        self.light
+    }
+    /// Lay it into a white tile, as `Code::draw_round` does, and only `seen` of it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, cv: &mut Canvas, x: f32, y: f32, side: f32, ink: Color, paper: Color, ring: bool, seen: f32) {
+        if let Some(code) = self.code.as_ref().filter(|_| self.light * seen > 0.0) {
+            code.draw_round(cv, x, y, side, violet::mix(paper, ink, self.light * seen) | 0xff00_0000, paper, ring);
+        }
+    }
 }
 
 /// The modules of the code for `text` (level M), or None when it does not fit a code.
+#[derive(Clone, PartialEq)]
 pub struct Code {
     size: i32,
     dark: Vec<bool>,
@@ -77,89 +103,74 @@ impl Code {
         (x < 7 && y < 7) || (x >= far && y < 7) || (x < 7 && y >= far)
     }
 
-    /// The ring a module arrives with.
-    pub fn ring(&self, x: i32, y: i32) -> usize {
-        let mid = (self.size - 1) as f32 / 2.0;
-        let d = ((x as f32 - mid).powi(2) + (y as f32 - mid).powi(2)).sqrt();
-        ((d / (mid * REACH) * RINGS as f32).floor() as usize).min(RINGS - 1)
+    /// Draw it as the agent's pages show it (24 Dec, v8/agent.js `qr7`), in a white tile `side` across at (x, y) (logical
+    /// px). A module is whole px of the screen, the most the tile takes with `AROUND` of them left white on every side: the
+    /// Mac's camera has three or four px for one of them at an arm's length, and each px more is read from farther away. The
+    /// dots touch, and the corner marks are only a little round: a reader finds the code by their corners. With `ring` there
+    /// is nothing in the middle, where the ring stands: a twentieth of the code, which a reader makes good.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_round(&self, cv: &mut Canvas, x: f32, y: f32, side: f32, ink: Color, paper: Color, ring: bool) {
+        let (n, m) = (self.size as usize, self.module(side) as usize);
+        let edge = |at: f32| (at * SCALE + (side * SCALE - (n * m) as f32) / 2.0).round() as i32;
+        let (ox, oy, mid) = (edge(x), edge(y), n as f32 / 2.0);
+        let all = Rect::new(ox, oy, ox + (n * m) as i32, oy + (n * m) as i32).intersect(cv.clip());
+        // (a dot is as wide as a module, which is whole pixels: every one of them has the same picture)
+        let shape = {
+            let mut own = Canvas::new(m, m);
+            own.fill(own.bounds(), 0xff00_0000);
+            own.circle(m as f32 / 2.0, m as f32 / 2.0, m as f32 / 2.0, 0xffff_ffff);
+            own.px.iter().map(|p| (p & 0xff) + ((p & 0xff) >> 7)).collect::<Vec<u32>>()
+        };
+        let free = |mx: usize, my: usize| ring && (mx as f32 + 0.5 - mid).hypot(my as f32 + 0.5 - mid) < n as f32 * MIDDLE;
+        for my in 0..n {
+            let rows = (oy + (my * m) as i32).max(all.y0)..(oy + ((my + 1) * m) as i32).min(all.y1);
+            if rows.is_empty() {
+                continue;
+            }
+            let dots: Vec<i32> = (0..n).filter(|&mx| self.at(mx as i32, my as i32) && !self.in_mark(mx as i32, my as i32) && !free(mx, my)).map(|mx| ox + (mx * m) as i32).collect();
+            for y in rows {
+                let (line, row) = (&shape[(y - oy) as usize % m * m..][..m], y as usize * cv.w);
+                for &left in &dots {
+                    for x in left.max(all.x0)..(left + m as i32).min(all.x1) {
+                        let px = &mut cv.px[row + x as usize];
+                        *px = violet::canvas::mix_w(*px, ink, line[(x - left) as usize]);
+                    }
+                }
+            }
+        }
+        let far = self.size - 7;
+        for (mx, my) in [(0, 0), (far, 0), (0, far)] {
+            for (i, (inset, s, corner)) in FIRM.iter().enumerate() {
+                let at = |v: f32| (v * m as f32) as i32;
+                let (mx, my) = (mx as f32, my as f32);
+                let r = Rect::new(ox + at(mx + inset), oy + at(my + inset), ox + at(mx + inset + s), oy + at(my + inset + s));
+                cv.round_rect(r, corner * m as f32, if i == 1 { paper } else { ink });
+            }
+        }
+    }
+
+    /// How large `draw_round` draws a module in a tile `side` across (logical px): whole px of the screen.
+    pub fn module(&self, side: f32) -> f32 {
+        (side * SCALE / (self.size as f32 + 2.0 * AROUND)).floor().max(1.0)
     }
 
     /// Draw it in a square of `side` at (x, y) (logical px), the quiet zone included: the dots
-    /// and the marks in `ink`, the marks' paper in `paper` (the plate's own tone). `shown` is
-    /// how long ago it was shown (None: it stands, as with reduced motion).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(&self, cv: &mut Canvas, x: f32, y: f32, side: f32, ink: Color, paper: Color, shown: Option<f32>) {
-        let n = (self.size + 2 * QUIET) as f32;
-        let m = side * SCALE / n;
-        let (ox, oy) = (x * SCALE, y * SCALE);
-        let r = DOT / 2.0;
-        // each ring grows from the middle of what it holds (`transform-box: fill-box`)
-        let mut boxes = [(f32::MAX, f32::MAX, f32::MIN, f32::MIN); RINGS];
+    /// and the marks in `ink`, the marks' paper in `paper` (the plate's own tone).
+    pub fn draw(&self, cv: &mut Canvas, x: f32, y: f32, side: f32, ink: Color, paper: Color) {
+        let m = side * SCALE / (self.size + 2 * QUIET) as f32;
+        let place = |v: f32, from: f32| from * SCALE + (QUIET as f32 + v) * m;
         for my in 0..self.size {
-            for mx in 0..self.size {
-                if self.at(mx, my) && !self.in_mark(mx, my) {
-                    let b = &mut boxes[self.ring(mx, my)];
-                    let (cx, cy) = (mx as f32 + 0.5, my as f32 + 0.5);
-                    *b = (b.0.min(cx - r), b.1.min(cy - r), b.2.max(cx + r), b.3.max(cy + r));
-                }
+            for mx in (0..self.size).filter(|&mx| self.at(mx, my) && !self.in_mark(mx, my)) {
+                cv.circle(place(mx as f32 + 0.5, x), place(my as f32 + 0.5, y), DOT / 2.0 * m, ink);
             }
-        }
-        // the marks are one group, the last ring, round the middle of the code
-        let middle = self.size as f32 / 2.0;
-        let state = |g: usize, centre: (f32, f32)| -> (f32, f32, (f32, f32)) {
-            let p = shown.map_or(1.0, |t| ring_progress(g, t));
-            (p, FROM + (1.0 - FROM) * p, centre)
-        };
-        // a point of the code (modules from its first module) on the screen, in device px,
-        // drawn at `scale` round `centre`
-        let place = |(px, py): (f32, f32), scale: f32, (cx, cy): (f32, f32)| {
-            (ox + (QUIET as f32 + cx + (px - cx) * scale) * m, oy + (QUIET as f32 + cy + (py - cy) * scale) * m)
-        };
-        for my in 0..self.size {
-            for mx in 0..self.size {
-                if !self.at(mx, my) || self.in_mark(mx, my) {
-                    continue;
-                }
-                let g = self.ring(mx, my);
-                let b = boxes[g];
-                let (alpha, scale, centre) = state(g, ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0));
-                if alpha <= 0.0 {
-                    continue;
-                }
-                let (cx, cy) = place((mx as f32 + 0.5, my as f32 + 0.5), scale, centre);
-                dot(cv, cx, cy, r * m * scale, ink, alpha);
-            }
-        }
-        let (alpha, scale, centre) = state(RINGS - 1, (middle, middle));
-        if alpha <= 0.0 {
-            return;
         }
         let far = (self.size - 7) as f32;
         for (mx, my) in [(0.0, 0.0), (far, 0.0), (0.0, far)] {
             for (i, (inset, s, corner)) in MARK.iter().enumerate() {
-                let (x0, y0) = place((mx + inset, my + inset), scale, centre);
-                let (x1, y1) = place((mx + inset + s, my + inset + s), scale, centre);
-                let frame = Rect::new(x0.round() as i32, y0.round() as i32, x1.round() as i32, y1.round() as i32);
-                // the paper is the plate's own tone: drawn whole, it shows the plate through the
-                // frame as the group's opacity does
-                let (tone, a) = if i == 1 { (paper, 1.0) } else { (ink, alpha) };
-                cv.round_rect_alpha(frame, corner * m * scale, tone, a);
+                let at = |v: f32, from: f32| place(v, from).round() as i32;
+                let frame = Rect::new(at(mx + inset, x), at(my + inset, y), at(mx + inset + s, x), at(my + inset + s, y));
+                cv.round_rect(frame, corner * m, if i == 1 { paper } else { ink });
             }
-        }
-    }
-}
-
-/// A round dot at (cx, cy) of radius r (device px) in `c` at `alpha`.
-fn dot(cv: &mut Canvas, cx: f32, cy: f32, r: f32, c: Color, alpha: f32) {
-    if alpha >= 1.0 {
-        cv.circle(cx, cy, r, c);
-        return;
-    }
-    let area = Rect::new((cx - r - 1.0).floor() as i32, (cy - r - 1.0).floor() as i32, (cx + r + 1.0).ceil() as i32, (cy + r + 1.0).ceil() as i32).intersect(cv.clip());
-    for y in area.y0..area.y1 {
-        for x in area.x0..area.x1 {
-            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() - r;
-            cv.blend(x, y, c, alpha * (0.5 - d).clamp(0.0, 1.0));
         }
     }
 }
@@ -169,6 +180,31 @@ mod tests {
     use super::*;
 
     const URL: &str = "violet-agent:1?r=https://example.apps.chariots.sh&k=nif642QP8M59daxr5YLqmjdgUWfZVPTYZFsd-zX23_Y&s=Cgs7s24Ubm5GCft4oiKaZJgeb61R67Vkao0TtA2kv0U&n=Moto";
+
+    /// The code of the agent's pages is read off its tile as it stands, with other keys in it each time, on the page (with
+    /// the ring in its middle) and at the size of the first run's card.
+    #[test]
+    fn the_code_of_the_pages_is_read_with_any_keys_in_it() {
+        // (the same keys on every run: a plain reader misses one code in a hundred at the card's size)
+        let mut seed = 20_261_225u32;
+        for (side, ring) in [(336.0, true), (228.0, false)] {
+            for _ in 0..12 {
+                let mut key = || {
+                    crate::secure::b64url(&[0u8; 32].map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 24) as u8
+                    }))
+                };
+                let url = format!("violet-agent:1?r=https://relay.chariots.sh&k={}&s={}&n=Violet", key(), key());
+                let mut cv = Canvas::new(720, 720);
+                cv.fill(cv.bounds(), 0xffff_ffff);
+                let at = (360.0 - side) / 2.0;
+                Code::new(&url).unwrap().draw_round(&mut cv, at, at, side, 0xff00_0000, 0xffff_ffff, ring);
+                let grey: Vec<u8> = cv.px.iter().map(|p| *p as u8).collect();
+                assert_eq!(crate::scan::decode(720, 720, &grey), [url], "{side}");
+            }
+        }
+    }
 
     /// The code as the pairing screen draws it (pair-code.json: the plate 336 × 292 at (12, 204),
     /// the code its height, in the middle). A reader samples each module near its middle: every
@@ -192,7 +228,7 @@ mod tests {
         cv.fill(cv.bounds(), 0xff1e_1e1d);
         cv.round_rect(violet::faceplate::bounds(12.0, 204.0, 336.0, side), 16.0, paper);
         let left = 12.0 + (336.0 - side) / 2.0;
-        code.draw(&mut cv, left, 204.0, side, ink, paper, None);
+        code.draw(&mut cv, left, 204.0, side, ink, paper);
         let grey = |x: f32, y: f32| (cv.get(x as i32, y as i32) >> 8) as u8;
         if let Ok(out) = std::env::var("AGENT_CODE_OUT") {
             let mut pgm = b"P5\n720 1600\n255\n".to_vec();
@@ -227,28 +263,60 @@ mod tests {
         assert_eq!(crate::scan::decode(w, w, &squares), vec![url.to_string()]);
     }
 
-    #[test]
-    fn it_arrives_from_the_middle_outward() {
-        let code = Code::new(URL).unwrap();
-        let mid = (code.size() - 1) / 2;
-        assert_eq!(code.ring(mid, mid), 0);
-        assert_eq!(code.ring(0, 0), RINGS - 1);
-        // nothing before 120 ms; the first ring whole by 620 ms, the last by 872 ms
-        assert_eq!(ring_progress(0, 0.1), 0.0);
-        assert_eq!(ring_progress(0, 0.62), 1.0);
-        assert!(ring_progress(9, 0.85) < 1.0);
-        assert_eq!(ring_progress(9, arrival()), 1.0);
-        assert!((arrival() - 0.872).abs() < 1e-4);
-        // the curve is the exponential one: a third of the way in its first 13th
-        assert!((ring_progress(0, 0.12 + 0.5 / 13.0) - 0.3).abs() < 1e-4);
+    fn code(n: u32) -> Code {
+        Code::new(&URL.replace("nif642", &format!("nif{n:03}"))).unwrap()
+    }
+    const SIDE: f32 = 336.0;
+    /// The tile as it is seen.
+    fn tile(s: &Shown) -> Canvas {
+        let mut cv = Canvas::new(720, 720);
+        cv.fill(cv.bounds(), 0xffff_ffff);
+        s.draw(&mut cv, 12.0, 12.0, SIDE, 0xff00_0000, 0xffff_ffff, false, 1.0);
+        cv
     }
 
+    /// It is there with its page, whole, from the first picture on; and one that takes its place is there at once, too.
     #[test]
-    fn nothing_is_drawn_before_it_arrives() {
-        let code = Code::new(URL).unwrap();
-        let mut cv = Canvas::new(720, 1600);
-        cv.fill(cv.bounds(), 0xffff_ffff);
-        code.draw(&mut cv, 12.0, 204.0, 292.0, 0xff00_0000, 0xffff_ffff, Some(0.05));
-        assert!((0..1600).all(|y| (0..720).all(|x| cv.get(x, y) == 0xffff_ffff)));
+    fn the_code_is_there_with_its_page() {
+        let (mut s, t) = (Shown::default(), Instant::now());
+        for (n, it) in [code(1), code(1), code(2)].iter().enumerate() {
+            s.turn(Some(it), t + std::time::Duration::from_millis(16 * n as u64), false);
+            let mut whole = Canvas::new(720, 720);
+            whole.fill(whole.bounds(), 0xffff_ffff);
+            it.draw_round(&mut whole, 12.0, 12.0, SIDE, 0xff00_0000, 0xffff_ffff, false);
+            assert!(!s.moves() && tile(&s).px[..] == whole.px[..], "picture {n}");
+        }
+        assert_eq!(crate::scan::decode(720, 720, &tile(&s).px.iter().map(|p| *p as u8).collect::<Vec<u8>>()).len(), 1);
+    }
+
+    /// The internet comes later than the page, and with it the code: all of it gets its light at once, in 120 ms, and nothing of it is anywhere but where it stands. The same backwards.
+    #[test]
+    fn a_code_that_comes_later_only_gets_its_light() {
+        let (mut s, it, t) = (Shown::default(), code(1), Instant::now());
+        let at = |n: u64| t + std::time::Duration::from_millis(16 * n);
+        s.turn(None, at(0), false);
+        assert!(!s.moves() && tile(&s).px.iter().all(|p| *p == 0xffff_ffff));
+        let mut end = Canvas::new(720, 720);
+        end.fill(end.bounds(), 0xffff_ffff);
+        it.draw_round(&mut end, 12.0, 12.0, SIDE, 0xff00_0000, 0xffff_ffff, false);
+        // (a pixel in the middle of a dot near the middle, and one of a corner mark)
+        let dark: Vec<usize> = (0..720 * 720).filter(|i| end.px[*i] == 0xff00_0000).collect();
+        let mut way = vec![255];
+        for n in 1..=9 {
+            s.turn(Some(&it), at(n), false);
+            let is = tile(&s);
+            let light = is.px[dark[0]] & 255;
+            assert!(dark.iter().all(|i| is.px[*i] & 255 == light), "picture {n}: as much of every dot");
+            assert!(light < *way.last().unwrap() || light == 0, "picture {n}: {light} after {way:?}");
+            way.push(light);
+        }
+        assert!(way[7] > 0 && way[8] == 0 && !s.moves() && tile(&s).px[..] == end.px[..], "in 120 ms: {way:?}");
+        s.turn(None, at(10), false);
+        assert!(s.moves() && tile(&s).px[dark[0]] & 255 > 0);
+        (11..19).for_each(|n| s.turn(None, at(n), false));
+        assert!(!s.moves() && tile(&s).px.iter().all(|p| *p == 0xffff_ffff));
+        // (with less movement it is there at once)
+        s.turn(Some(&it), at(19), true);
+        assert!(!s.moves() && tile(&s).px[..] == end.px[..]);
     }
 }

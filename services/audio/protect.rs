@@ -28,6 +28,17 @@ const HARD_CEIL: i32 = 23_500;
 /// 2.0 ms peak-hold at 48 kHz eliminates envelope ripple on 200+ Hz fundamentals.
 const HOLD_SAMPLES: u32 = 96;
 
+/// How long what is queued takes to go silent when somebody is stopped in the middle of a word: cut off in the middle of a wave
+/// it would click. 10 ms.
+pub const FADE: i32 = 480;
+/// A sample that is heard `at` frames from now on its way to silence: half a cosine, near enough (3x^2 - 2x^3).
+pub fn fading(sample: i16, at: i32) -> i16 {
+    let left = (FADE - at).clamp(0, FADE) as i64;
+    let full = FADE as i64;
+    let gain = (left * left * (3 * full - 2 * left) << 15) / (full * full * full);
+    (i64::from(sample) * gain >> 15) as i16
+}
+
 #[derive(Default)]
 struct Biquad {
     z1: i64,
@@ -123,6 +134,20 @@ impl SpeakerProtect {
 mod tests {
     use super::*;
     use core::f64::consts::PI;
+
+    #[test]
+    fn what_was_queued_goes_silent_without_a_step() {
+        // a tone of 440 Hz at half of full scale, stopped in the middle of a wave
+        let tone = |n: i32| ((2.0 * PI * 440.0 * f64::from(n) / 48_000.0).sin() * 16_000.0) as i16;
+        let heard: Vec<i32> = (0..2 * FADE).map(|n| i32::from(fading(tone(27 + n), n))).collect();
+        assert_eq!(heard[0], i32::from(tone(27)), "it begins where the tone is");
+        assert!(heard[FADE as usize..].iter().all(|s| *s == 0), "and is silent after 10 ms");
+        let step = |of: &[i32]| of.windows(2).map(|w| (w[1] - w[0]).abs()).max().unwrap();
+        let own: Vec<i32> = (0..480).map(|n| i32::from(tone(n))).collect();
+        assert!(step(&heard) <= step(&own) + 40, "no step that is larger than the tone's own: {} and {}", step(&heard), step(&own));
+        // (cut off instead, it steps by all of the tone's height)
+        assert_eq!((fading(i16::MIN, 0), fading(i16::MAX, -5), fading(i16::MAX, FADE)), (i16::MIN, i16::MAX, 0));
+    }
 
     fn sine_peak(hz: f64, amp: f64) -> (i32, i32) {
         let mut p = SpeakerProtect::new();

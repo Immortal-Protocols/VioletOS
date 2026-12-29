@@ -1,0 +1,14 @@
+From:   v13
+Change: the owner, 25 December late in the evening, with version 13 on the canvas and on the phone: no black down the glass's sides; the two control centers
+        again without it; the drop smoother, her ring smaller and higher, more room under the volume; keys move too much; the top has too little room, its
+        pressed size is the better one; a sign and a figure are enough for a timer; looking and tapping are hated; no sign flies into a key; no pictures of
+        phones in lists; battery and storage are weird; no cursor, no bouncing key while one dictates; a letter of the keyboard needs softer edges
+Feels:  calm water: it moves only where a finger is, by very little, and everything has room round it
+Rules:  - The black hangs from the top edge alone: 0 of it at the glass's left and right, the page is free there from its first line on
+        - The bell at its foot is one curve, cos³ over 260: 44 deep, never steeper than 32°; her ring of 34 has 16 above and below
+        - Under a finger a key gives in by 3 %, 1.5 at most, and gets lighter in 80 ms; back in .26, it never swings
+        - At the top: 44 deep, 17 from both ends, 12 from the camera, 9 between a sign and its word
+        - What Violet does is seen where it happens: a mark of 54 on the key, one breath of 11 % on the page; nothing crosses it
+        - A list has signs of 26, names at the left, figures at the right; a phone stands alone, large, or not at all
+Avoid:  growing keys, swinging back, light that runs, drops that travel, rings round a key, thick cursors, phones in rows, strokes for hours
+Sample: Sunslip, Tide Table, Dead West, Score, Tea, Mara, what was used today, hours of work. Real: battery, storage, Mac and model as before, the camera.

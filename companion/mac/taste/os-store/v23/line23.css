@@ -1,0 +1,5 @@
+/* version 23: the line at the top, large and at its size, on a light page and on a dark one */
+.lp23 { position: absolute; left: 0; width: 384px; height: 176px; border-radius: 40px; corner-shape: var(--sq); overflow: hidden; background: #fff; color: #000; } .lp23.b { background: #000; color: #fff; }
+.lp23 > div { position: absolute; left: 0; right: 0; top: 0; height: 176px; display: flex; align-items: center; justify-content: space-between; padding: 0 36px; }
+.lp23 .t { font: 400 33px/40px var(--taste-sans); letter-spacing: -.0095em; font-variant-numeric: proportional-nums; } .lp23 .r { display: block; } .lp23 .r svg { width: auto; height: 38px; display: block; overflow: visible; }
+.tp23 { position: absolute; left: 0; top: 200px; width: 384px; height: 624px; overflow: hidden; } .tp23 .fade { position: absolute; left: 0; right: 0; bottom: 0; height: 220px; background: linear-gradient(transparent, #e9e9ec); }

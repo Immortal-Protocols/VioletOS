@@ -202,6 +202,16 @@ VIOLET_LOCAL_TOOLS = [
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
     }},
     {"type": "function", "function": {
+        "name": "propose_build",
+        "description": "Before a new app or a change is built: show the owner the steps, with a key that builds them. Not when they said to just build it.",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string"},
+            "steps": {"type": "string", "description": "two to five short steps, separated by |"},
+            "minutes": {"type": "string"},
+            "request": {"type": "string", "description": "everything the builder has to know"},
+        }, "required": ["title", "steps", "request"]},
+    }},
+    {"type": "function", "function": {
         "name": "build_app",
         "description": "Build a new app for the owner's VioletOS phone, or modify an existing one.",
         "parameters": {"type": "object", "properties": {"request": {"type": "string"}, "target_package": {"type": "string"}}, "required": ["request"]},
@@ -433,7 +443,8 @@ class LocalInklingChat:
         if self.local_only:
             sys_prompt += (
                 "\nReply in 1 short spoken sentence with plain words (no markdown, no lists, no follow-up questions). "
-                "When the user names an app to open, edit, or publish, call open_app, build_app, or share_app directly without calling list_apps first. "
+                "When the user names an app to open or publish, call open_app or share_app directly without calling list_apps first. "
+                "For a new app or a change call propose_build first and ask whether to build it; call build_app when they agree or said to just build it. "
                 "Only say an app build started after build_app returns ok. "
                 "Before calling remove_app, ask for spoken confirmation without calling any tool."
             )

@@ -429,6 +429,7 @@ dependencies = [
 name = "myviolet"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "violet",
 ]
 
@@ -445,6 +446,13 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "osstore"
+version = "0.1.0"
+dependencies = [
+ "violet",
+]
 
 [[package]]
 name = "photosync"
@@ -633,6 +641,7 @@ dependencies = [
 name = "settings"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "rustls",
  "violet",
  "webpki-roots 0.26.11",
@@ -767,6 +776,14 @@ dependencies = [
 
 [[package]]
 name = "themes"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "violet",
+]
+
+[[package]]
+name = "topedge"
 version = "0.1.0"
 dependencies = [
  "libc",

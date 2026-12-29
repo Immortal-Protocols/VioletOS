@@ -1,0 +1,10 @@
+From:   v24
+Change: the owner's second list of 28 December: every movement sets off softly and settles without a jolt; the island pulled down with space at its sides; the charge like the Mac's; nothing wiggles; the flower draws itself again and again
+Feels:  calm; what goes somewhere goes there in one soft movement and stands
+Rules:  - A movement has 8 % of its top speed in its first picture (it was 34 %), 90 % of its way behind it at 0.23 s, and no speed left as it stands
+        - The island pulled down stands 8 from the glass at each side, corners 31; it gets wider and lower together, never one after the other
+        - Her ring stands 28 under the last step; a step too long for one line has two, 20 apart
+        - While it charges: a body 25 by 13, the bolt over its middle 0.8 higher and lower than it, a gap of 1.1 round it
+        - Two keys side by side are 4 apart, keys under each other 4; what lies inside has the outer corner less the gap
+Avoid:  tiles that wiggle, a movement that keeps an even pace and stops, first wide and then low, a ring close to words
+Sample: a dice and a talk about the light. Real: the owner's own drawing of the flower, the camera's place, the glass, the ring

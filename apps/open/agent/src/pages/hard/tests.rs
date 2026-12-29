@@ -1,0 +1,567 @@
+use super::super::tests::{keys_say, picture, says_models, sent, with_mac, Hand};
+use super::*;
+use serde_json::json;
+use std::cell::Ref;
+use std::sync::mpsc::Receiver;
+
+const ALL: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const FROM: f32 = menus::SLIDER.0;
+const WIDE: f32 = menus::SLIDER.1;
+type Mac = (Receiver<Vec<u8>>, crate::secure::Session);
+
+/// What a Mac says whose model has these levels, and thinks as hard as `at` says.
+fn says(n: u64, levels: &[&str], at: &str, id: Option<&str>) -> serde_json::Value {
+    let mut v = json!({"t": "chat_models", "sequence": n, "revision": format!("r{n}"), "selected": "codex", "options": [{"id": "local", "available": true}, {"id": "bro", "available": false},
+        {"id": "codex", "available": true, "models": [{"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "levels": levels}], "model": "gpt-6.2-sol", "level": at}]});
+    if let Some(id) = id {
+        v["request_id"] = id.into();
+    }
+    v
+}
+/// A phone whose list is open, after the Mac said that.
+fn open(said: serde_json::Value, typing: bool) -> (Hand, Mac) {
+    let (mut h, rx, mac) = with_mac();
+    h.a.on_json(said);
+    h.a.composer.typing = typing;
+    h.look();
+    h.tap(Hit::Pick);
+    let mut mac = (rx, mac);
+    asked(&mut mac);
+    (h, mac)
+}
+fn phone(levels: &[&str], at: &str) -> (Hand, Mac) {
+    open(says(1, levels, at, None), false)
+}
+/// So many pictures as the main loop makes them. With AGENT_SCREEN_OUT each is one.
+fn film(h: &mut Hand, name: &str, from: usize, many: usize, mut look: impl FnMut(&Hand, usize)) {
+    for n in from..from + many {
+        h.frame(16);
+        h.a.step_pages_at(h.now);
+        picture(&h.cv, &format!("film-hard-{name}-{n:03}"));
+        look(h, n);
+    }
+}
+fn hard(h: &Hand) -> Ref<'_, Hard> {
+    Ref::map(h.a.composer.view.hard.borrow(), |r| &r.all.iter().find(|r| r.open.target > 0.).expect("a row that is open").slider)
+}
+/// The level its word says.
+fn word(h: &Hand) -> String {
+    let hard = hard(h);
+    hard.levels[hard.at].name.clone()
+}
+fn asked(mac: &mut Mac) -> Vec<(String, String)> {
+    let of = |m: &serde_json::Value, k: &str| m[k].as_str().unwrap_or("none").to_string();
+    sent(&mac.0, &mut mac.1, "select_chat_model").iter().map(|m| (of(m, "model"), of(m, "level"))).collect()
+}
+fn one(model: &str) -> Hit {
+    Hit::Choose(Choice { who: "codex".into(), model: Some(model.into()), level: None })
+}
+fn down_at(h: &mut Hand, (x, y): (f32, f32)) {
+    h.t_us += 400_000;
+    h.a.touch_down(fp::px(x), fp::px(y), h.t_us, &h.f);
+    h.keeps_up();
+}
+/// Where the slider's upper edge is.
+fn top(h: &Hand) -> f32 {
+    h.a.composer.view.target(&Hit::Level).unwrap().1 + (menus::MORE - HIGH) / 2.
+}
+/// A touch over the list.
+const BESIDE: (f32, f32) = (180., 70.);
+
+/// Down on it, along, and let go: one movement. The word changes under the finger, each level is felt once, the Mac is told once as the finger lifts, the list stays, and a touch beside it closes it into
+/// the key, which says the new level.
+#[test]
+fn down_along_and_let_go_is_one_movement() {
+    let _look = studio();
+    let (mut h, mut mac) = phone(&ALL[..3], "medium");
+    fp::feel::record(true);
+    let (x, y) = h.down_on(&Hit::Level);
+    assert!(hard(&h).finger.is_some(), "the finger has it as it comes down");
+    assert_eq!(fp::feel::take(), ["press"]);
+    let mut ends = Vec::new();
+    film(&mut h, "sets", 0, 6, |h, _| ends.push(hard(h).end.value));
+    for n in 1..=16 {
+        h.move_to(x + 78. * n as f32 / 16., y);
+        film(&mut h, "sets", 5 + n, 1, |h, _| ends.push(hard(h).end.value));
+    }
+    assert_eq!(word(&h), "High");
+    assert!(asked(&mut mac).is_empty(), "nothing is chosen before the finger lifts");
+    // (it goes on with the finger: never back, and never far in one picture)
+    assert!(ends.windows(2).all(|w| (-0.01..12.).contains(&(w[1] - w[0]))), "{ends:?}");
+    h.lift();
+    assert_eq!(asked(&mut mac), [("gpt-6.2-sol".to_string(), "high".to_string())]);
+    assert_eq!(fp::feel::take(), ["tick"]);
+    fp::feel::record(false);
+    film(&mut h, "sets", 22, 120, |h, _| assert!(menus::lists(h.a.composer.view.menu)));
+    assert_eq!(h.a.composer.view.stirs.get(), 0, "it stands, and nothing goes on");
+    h.tap_at(BESIDE.0, BESIDE.1);
+    assert!(!h.a.composer.view.over() && !h.there(&Hit::Level) && h.there(&Hit::Pick));
+    assert_eq!(keys_say(&h.a), ("6.2 Sol".into(), Some("High".into())));
+}
+
+const REFUSED: &str = "GPT-6.3 Astra isn’t available on your ChatGPT account right now. Choose another model.";
+/// What the Mac says of ChatGPT, whose chosen model (`chosen`) it does not have.
+fn without(n: u64, chosen: Option<&str>, listed: bool) -> serde_json::Value {
+    let mut models = vec![json!({"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "levels": ["low", "medium", "high", "xhigh"]}), json!({"id": "gpt-6.2-luna", "name": "GPT-6.2 Luna", "levels": ["low", "medium", "high"]})];
+    if listed {
+        models.insert(0, json!({"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "levels": [], "usable": false}));
+    }
+    let mut v = json!({"t": "chat_models", "sequence": n, "revision": format!("r{n}"), "selected": "codex", "options": [{"id": "local", "available": true}, {"id": "bro", "available": false}, {"id": "codex", "available": true, "models": models}]});
+    if let Some(id) = chosen {
+        v["options"][2]["model"] = id.into();
+    }
+    v
+}
+
+/// The owner's phone, 28 December: "why is the model selector, efficiency etc. not available on my phone?" The chosen model was not on the account; the sentence in the chat said to choose another one, the key only said ChatGPT, and in the
+/// list there was no slider. Now the sentence has a key that opens the list; that says which one cannot be had, whichever way the Mac tells of it, and has the slider under one that can; pulled, or its row touched, that one is chosen.
+#[test]
+fn a_model_that_is_not_on_the_account_leaves_the_list_and_the_slider() {
+    let _look = studio();
+    for (n, (chosen, listed)) in [(Some("gpt-6.3-astra"), true), (Some("gpt-6.3-astra"), false), (None, false)].into_iter().enumerate() {
+        for pulls in [true, false] {
+            let (mut h, rx, mac) = with_mac();
+            let mut mac = (rx, mac);
+            h.a.on_json(without(1, chosen, listed));
+            h.a.lines = vec![(true, "What is on today?".into())];
+            h.a.chat.error = REFUSED.into();
+            h.a.hears_refused();
+            h.look();
+            assert_eq!(keys_say(&h.a), ("6.3 Astra".into(), None), "the key says which one, and nothing of how hard");
+            // the key under the sentence
+            let (x, y, w, high) = h.a.composer.view.targets.borrow().iter().filter(|t| t.hit == Hit::Pick).map(|t| t.at).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            assert!(y < h.a.composer.view.field_top.get() - 40., "it stands in the talk: {y}");
+            picture(&h.cv, &format!("924-{n}-sentence"));
+            h.tap_at(x + w / 2., y + high / 2.);
+            film(&mut h, "gone", 0, 60, |_, _| {});
+            picture(&h.cv, &format!("924-{n}-list"));
+            let lines = h.a.models.lines(true);
+            let says: Vec<(&str, &str, bool)> = lines.iter().filter(|l| l.choice.who == "codex").map(|l| (l.name.as_str(), l.under.as_str(), l.can)).collect();
+            assert_eq!(says, [("GPT-6.3 Astra", "Not on your account", false), ("GPT-6.2 Sol", "Touch to use this one", true), ("GPT-6.2 Luna", "ChatGPT", true)]);
+            assert_eq!((word(&h).as_str(), hard(&h).known()), ("Medium", true), "and the slider is there");
+            assert!(asked(&mut mac).is_empty());
+            let level = if pulls {
+                let (x, y) = h.down_on(&Hit::Level);
+                for k in 1..=10 {
+                    h.move_to(x + 10. * k as f32, y);
+                    film(&mut h, "gone", 60 + k, 1, |_, _| {});
+                }
+                let said = word(&h);
+                h.lift();
+                assert_ne!(said, "Medium");
+                if said == "High" { "high" } else { "xhigh" }
+            } else {
+                h.tap(one("gpt-6.2-sol"));
+                "medium"
+            };
+            assert_eq!(asked(&mut mac), [("gpt-6.2-sol".to_string(), level.to_string())]);
+            film(&mut h, "gone", 80, 60, |h, _| assert!(hard(h).known()));
+            assert_eq!(h.a.models.instead(), None, "it answers from now on");
+            assert_eq!(keys_say(&h.a).0, "6.2 Sol");
+            picture(&h.cv, &format!("924-{n}-chosen"));
+        }
+    }
+}
+
+/// Where nobody can say how hard it thinks the list says why: a Mac whose Violet Agent names no models, and a service none of whose models has levels.
+#[test]
+fn where_nothing_can_be_set_the_list_says_why() {
+    let _look = studio();
+    let bare = json!({"t": "chat_models", "sequence": 1, "revision": "r1", "selected": "codex", "options": [{"id": "local", "available": true}, {"id": "bro", "available": false}, {"id": "codex", "available": true}]});
+    for (name, said, words) in [("older", bare, "an older one"), ("steady", says(1, &[], "", None), "cannot be set")] {
+        let (mut h, _mac) = open(said, false);
+        film(&mut h, "none", 0, 60, |_, _| {});
+        picture(&h.cv, &format!("924-{name}"));
+        assert!(h.a.models.no_levels().is_some_and(|w| w.contains(words)));
+        assert!(!h.there(&Hit::Level));
+        // (it is as much higher as that needs, and all of its rows are there)
+        let (_, y, _, high) = h.a.composer.view.menu_at.get();
+        let last = h.a.composer.view.targets.borrow().iter().filter(|t| matches!(t.hit, Hit::Choose(_))).map(|t| t.at.1 + t.at.3).fold(0f32, f32::max);
+        assert!(y + high - last > 40., "{name}: {last} of {}", y + high);
+    }
+    let (h, _mac) = phone(&ALL, "low");
+    assert_eq!(h.a.models.no_levels(), None);
+}
+
+/// A touch on a level goes there.
+#[test]
+fn a_touch_on_a_level_goes_there() {
+    let _look = studio();
+    let (mut h, mut mac) = phone(&ALL, "medium");
+    let y = top(&h) + HIGH / 2.;
+    // (each of the five, by where its dot stands; the first one by the word itself)
+    for (n, (level, name)) in ALL.into_iter().zip(["Low", "Medium", "High", "Higher", "Max"]).enumerate().rev() {
+        let (least, gap) = (hard(&h).least(), hard(&h).gap());
+        let x = if n == 0 { FROM + IN + 10. } else { FROM + least + gap * n as f32 - DOT_IN };
+        down_at(&mut h, (x, y));
+        h.lift();
+        let ask = sent(&mac.0, &mut mac.1, "select_chat_model");
+        assert_eq!((word(&h).as_str(), ask.len(), ask[0]["level"].as_str()), (name, 1, Some(level)), "at {x}");
+        h.a.on_json(says(10 - n as u64, &ALL, level, ask[0]["request_id"].as_str()));
+        // (once and a little past it, and then it stands there)
+        let mut way = Vec::new();
+        film(&mut h, "touch", 50 * (4 - n), 50, |h, _| way.push(hard(h).end.value - gap * n as f32));
+        let past = way.iter().fold(0f32, |a, b| if n == 4 { a.max(*b) } else { a.max(-b) });
+        assert!((0.3..=PASSES).contains(&past) && way[49] == 0., "{name}: {past} past its place: {way:?}");
+    }
+    assert_eq!(keys_say(&h.a).1.as_deref(), Some("Low"));
+}
+
+/// Another model is touched: its row opens while the other one closes, on one spring. The list's lower edge stands, what stands over both and under both stands, the rows between go one way, without a pause
+/// before they are there. Then its level is set in the same list, and the Mac hears that of the new model.
+#[test]
+fn another_models_row_opens_as_the_one_before_closes() {
+    let _look = studio();
+    for typing in [false, true] {
+        let (mut h, mut mac) = open(says_models(1, "codex", ("gpt-6.2-sol", "medium"), None), typing);
+        let name = if typing { "other-typing" } else { "other" };
+        let at = h.a.composer.view.menu_at.get();
+        let was = h.cv.px.to_vec();
+        let row = |h: &Hand, model: &str| h.a.composer.view.target(&one(model)).unwrap();
+        let (sol, astra) = (row(&h, "gpt-6.2-sol"), row(&h, "gpt-6-astra"));
+        h.down_on(&one("gpt-6.1-terra"));
+        h.lift();
+        assert_eq!(asked(&mut mac), [("gpt-6.1-terra".to_string(), "medium".to_string())], "it thinks as hard as the one before it");
+        let mut ways = Vec::new();
+        film(&mut h, name, 0, 60, |h, n| {
+            assert_eq!(h.a.composer.view.menu_at.get(), at, "picture {n}: as high as before, at every moment");
+            ways.push(row(h, "gpt-6.1-terra").1);
+            let r = h.a.composer.view.hard.borrow();
+            assert!((r.all.iter().map(|r| r.open.value).sum::<f32>() - 1.).abs() < 1e-3, "picture {n}: one opens as far as the other one closes");
+            // (what stands over the two, and under them)
+            for (from, to) in [(at.1 + 1., sol.1 + 40.), (astra.1 + 1., at.1 + at.3 - 1.)] {
+                let r = fp::bounds(at.0 + 30., from, at.2 - 80., to - from);
+                assert!((r.y0..r.y1).all(|y| (r.x0..r.x1).all(|x| h.cv.get(x, y) == was[y as usize * 720 + x as usize])), "picture {n}: what stands beside the two moves");
+            }
+        });
+        let (first, last) = (ways[0], ways[59]);
+        assert!(last == sol.1 + sol.3 && first > last, "{ways:?}");
+        let steps: Vec<f32> = ways.windows(2).map(|w| w[0] - w[1]).collect();
+        let rests = steps.iter().rposition(|s| *s != 0.).unwrap();
+        assert!(rests < 28 && steps[..=rests].windows(2).all(|w| w[0] + w[1] > 0. && w[0] >= 0.), "one way, and no pause before it is there: {steps:?}");
+        assert_eq!((h.a.composer.view.hard.borrow().all.len(), word(&h).as_str()), (1, "Medium"));
+        // and its level is set in the same list
+        let (x, y) = h.down_on(&Hit::Level);
+        for n in 1..=12 {
+            h.move_to(x + 80. * n as f32 / 12., y);
+            film(&mut h, name, 59 + n, 1, |_, _| {});
+        }
+        h.lift();
+        film(&mut h, name, 72, 40, |_, _| {});
+        // (the Mac has not answered the first one yet: this one goes as soon as it has)
+        let first = asked(&mut mac);
+        assert!(first.is_empty() && keys_say(&h.a) == ("6.1 Terra".into(), Some("High".into())), "{first:?}, {:?}", keys_say(&h.a));
+        let id = h.a.models.pending.as_ref().unwrap().0.clone();
+        h.a.on_json(says_models(2, "codex", ("gpt-6.1-terra", "medium"), Some(&id)));
+        assert_eq!(asked(&mut mac), [("gpt-6.1-terra".to_string(), "high".to_string())]);
+        h.tap_at(BESIDE.0, BESIDE.1);
+        assert_eq!(keys_say(&h.a), ("6.1 Terra".into(), Some("High".into())));
+    }
+}
+
+/// One that has nothing to set is touched: the row before it closes, and the list gets lower by that, from above. And the way back.
+#[test]
+fn with_a_model_that_has_no_levels_the_list_is_lower() {
+    let _look = studio();
+    let (mut h, _mac) = open(says_models(1, "codex", ("gpt-6.2-sol", "medium"), None), false);
+    let at = h.a.composer.view.menu_at.get();
+    let foot = at.1 + at.3;
+    for (model, more, name) in [("gpt-6-astra", 0., "lower"), ("gpt-6.2-sol", menus::MORE, "higher")] {
+        h.down_on(&one(model));
+        h.lift();
+        let mut tops = Vec::new();
+        film(&mut h, name, 0, 50, |h, _| {
+            let is = h.a.composer.view.menu_at.get();
+            assert!((is.1 + is.3 - foot).abs() < 0.01, "its lower edge stands: {is:?}");
+            tops.push(is.1);
+        });
+        assert_eq!(tops[49], at.1 + menus::MORE - more, "{model}");
+        let way = if more > 0. { -1. } else { 1. };
+        let steps: Vec<f32> = tops.windows(2).map(|w| (w[1] - w[0]) * way).collect();
+        let rests = steps.iter().rposition(|s| *s != 0.).unwrap();
+        assert!(steps[..=rests].windows(2).all(|w| w[0] + w[1] > 0. && w[0] >= 0.), "{model}: one way, and no pause: {steps:?}");
+        assert_eq!(h.there(&Hit::Level), more > 0.);
+    }
+}
+
+/// Touched one after the other, faster than they open: nothing jumps, and the last one is open.
+#[test]
+fn touched_in_a_hurry_the_rows_turn_round_where_they_are() {
+    let _look = studio();
+    let (mut h, _mac) = open(says_models(1, "codex", ("gpt-6.2-sol", "medium"), None), false);
+    let mut last = h.a.composer.view.target(&one("gpt-6.1-terra")).unwrap().1;
+    for (i, model) in ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-terra"].into_iter().enumerate() {
+        h.down_on(&one(model));
+        h.lift();
+        film(&mut h, "hurry", 5 * i, if i == 3 { 60 } else { 5 }, |h, n| {
+            let is = h.a.composer.view.target(&one("gpt-6.1-terra")).unwrap().1;
+            assert!((is - last).abs() < 9., "picture {n}: from {last} to {is}");
+            last = is;
+        });
+    }
+    assert!(h.there(&Hit::Level) && h.a.composer.view.hard.borrow().all.len() == 1 && keys_say(&h.a).0 == "6.1 Terra");
+}
+
+/// The list closes while a finger has the slider (the page is left, another one comes): nothing is chosen, and the next touch is one like any other.
+#[test]
+fn a_list_that_closes_under_the_finger_chooses_nothing() {
+    let _look = studio();
+    let (mut h, mut mac) = phone(&ALL[..3], "medium");
+    let (x, y) = h.down_on(&Hit::Level);
+    h.move_to(x + 78., y);
+    film(&mut h, "taken", 0, 4, |_, _| {});
+    h.a.composer.view.home();
+    h.a.dirty = true;
+    film(&mut h, "taken", 4, 40, |_, _| {});
+    h.move_to(x - 60., y);
+    h.lift();
+    film(&mut h, "taken", 44, 10, |_, _| {});
+    // (the word it said last was High: that was never chosen)
+    assert!(asked(&mut mac).is_empty() && keys_say(&h.a).1.as_deref() == Some("Medium"));
+    h.tap(Hit::Pick);
+    assert_eq!(word(&h), "Medium");
+}
+
+/// Where nothing can be set there is no slider: a model that thinks in one way only, a Mac from before that says nothing of levels, and one that is away, also when it goes while a finger has it.
+#[test]
+fn without_a_mac_or_levels_there_is_no_slider() {
+    let _look = studio();
+    let high = |h: &Hand| h.a.composer.view.menu_at.get().3;
+    // (28 December: three rows, and under them why)
+    let why = |h: &Hand| h.a.models.no_levels().filter(|_| h.a.session.is_some()).map_or(0., |w| 16. + 20. * pen::wrap(&h.f, pen::small(), w, 186.).len() as f32);
+    for levels in [&["low"][..], &[]] {
+        let (h, _mac) = phone(levels, "low");
+        picture(&h.cv, &format!("list-levels-{}", levels.len()));
+        assert!(!h.there(&Hit::Level) && h.there(&one("gpt-6.2-sol")) && high(&h) == 16. + 2. * 56. + why(&h) && why(&h) > 40.);
+        assert_eq!(keys_say(&h.a), ("6.2 Sol".into(), None));
+    }
+    let old = json!({"t": "chat_models", "sequence": 1, "revision": "r1", "selected": "codex", "options": [{"id": "local", "available": true}, {"id": "bro", "available": false}, {"id": "codex", "available": true}]});
+    let (mut h, _mac) = open(old, false);
+    assert!(!h.there(&Hit::Level) && high(&h) == 16. + 2. * 56. + why(&h) && keys_say(&h.a) == ("ChatGPT".into(), None));
+    // (and there the list closes as one is chosen: nothing more can be set)
+    h.tap(Hit::Choose(Choice { who: "local".into(), model: None, level: None }));
+    assert!(!h.a.composer.view.over() && keys_say(&h.a).0 == "Inkling");
+    // it goes away, or names no levels any more, under the finger
+    for what in 0..2 {
+        let (mut h, mut mac) = phone(&ALL[..3], "medium");
+        h.down_on(&Hit::Level);
+        film(&mut h, "gone", 0, 20, |_, _| {});
+        if what == 0 { h.a.session = None } else { h.a.on_json(says(2, &["low"], "low", None)) }
+        h.a.dirty = true;
+        film(&mut h, "gone", 20, 50, |_, _| {});
+        assert!(h.a.composer.view.hard.borrow().all.is_empty() && !h.there(&Hit::Level) && high(&h) == 16. + 2. * 56. + why(&h));
+        h.lift();
+        assert!(what == 0 || asked(&mut mac).is_empty());
+    }
+}
+
+/// The Mac could not do it: the word goes back to what it is.
+#[test]
+fn a_level_the_mac_refuses_does_not_stand_there() {
+    let _look = studio();
+    let (mut h, mut mac) = phone(&ALL[..3], "medium");
+    let (x, y) = h.down_on(&Hit::Level);
+    film(&mut h, "no", 0, 20, |_, _| {});
+    h.move_to(x + 78., y);
+    h.lift();
+    let id = sent(&mac.0, &mut mac.1, "select_chat_model")[0]["request_id"].as_str().unwrap().to_string();
+    let mut no = says(2, &ALL[..3], "medium", Some(&id));
+    (no["error"], no["revision"]) = ("Try again when the reply or task ends.".into(), "r1".into());
+    h.a.on_json(no);
+    film(&mut h, "no", 20, 40, |_, _| {});
+    assert_eq!((word(&h).as_str(), h.a.composer.message.as_str()), ("Medium", "Try again when the reply or task ends."));
+    assert!((hard(&h).end.value - hard(&h).gap()).abs() < 0.05);
+}
+
+/// Nobody has said yet how hard the new one thinks: its row opens at once, and the slider is there as soon as that is known.
+#[test]
+fn a_level_nobody_has_said_yet_comes_into_its_room() {
+    let _look = studio();
+    let models = json!([{"id": "a", "name": "One", "levels": ["low", "high"]}, {"id": "b", "name": "Two", "levels": ["medium", "max"]}]);
+    let said = |n: u64, model: &str, level: &str| json!({"t": "chat_models", "sequence": n, "revision": format!("r{n}"), "selected": "codex", "options": [{"id": "local", "available": true}, {"id": "bro", "available": false}, {"id": "codex", "available": true, "models": models, "model": model, "level": level}]});
+    let (mut h, _mac) = open(said(1, "a", "low"), false);
+    let at = h.a.composer.view.menu_at.get();
+    h.down_on(&one("b"));
+    h.lift();
+    film(&mut h, "unsaid", 0, 30, |h, _| assert!(h.a.composer.view.menu_at.get() == at && !h.there(&Hit::Level)));
+    let mut yes = said(2, "b", "max");
+    yes["request_id"] = h.a.models.pending.as_ref().unwrap().0.clone().into();
+    h.a.on_json(yes);
+    film(&mut h, "unsaid", 30, 30, |h, _| assert_eq!(h.a.composer.view.menu_at.get(), at));
+    assert!(h.there(&Hit::Level) && word(&h) == "Max" && hard(&h).there() == 1.);
+}
+
+/// Pulled past an end it gives by less than five points, and what stands round it stands. Let go it is what it was, to the pixel.
+#[test]
+fn past_its_ends_it_gives_and_what_stands_beside_it_stands() {
+    let _look = studio();
+    let (mut h, _mac) = phone(&ALL[..3], "high");
+    let (y, before) = (top(&h), h.cv.px.to_vec());
+    let own = fp::bounds(FROM - 6., y - 2., WIDE + 12., HIGH + 4.);
+    let list = h.a.composer.view.menu_at.get();
+    let list = fp::bounds(list.0, list.1, list.2, list.3);
+    let same = |cv: &Canvas, all: bool| (list.y0..list.y1).all(|y| (list.x0..list.x1).all(|x| !all && own.contains(x, y) || cv.get(x, y) == before[y as usize * 720 + x as usize]));
+    for by in [30., -400.] {
+        down_at(&mut h, (FROM + 100., y + 18.));
+        for n in 1..=12 {
+            h.move_to(FROM + 100. + by * n as f32 / 12., y + 18.);
+            film(&mut h, "past", 45, 1, |h, _| assert!(same(&h.cv, false), "what stands beside it stands"));
+        }
+        film(&mut h, "past", 45, 12, |_, _| {});
+        let ([left, top, right, foot], ..) = hard(&h).line(y);
+        assert!(left > FROM - GROWS - GIVES && right < FROM + WIDE + GROWS + GIVES, "{left} {right}");
+        assert!(if by > 0. { right > FROM + WIDE + 3. } else { left < FROM - 4. } && foot - top < HIGH + 2., "it is longer and thinner: {left} to {right}, {} high", foot - top);
+        h.lift();
+        film(&mut h, "past", 57, 40, |_, _| {});
+    }
+    assert_eq!(word(&h), "Low");
+    down_at(&mut h, (FROM + WIDE - 10., y + 18.));
+    h.lift();
+    film(&mut h, "past", 100, 50, |_, _| {});
+    assert!(same(&h.cv, true));
+}
+
+/// The word is one picture that is carried: where it stands it is what is written there, to the pixel, and it stands so before the slider has come to rest.
+#[test]
+fn the_word_is_as_it_is_written_there() {
+    let _look = studio();
+    for typing in [false, true] {
+        let (mut h, _mac) = open(says(1, &ALL[..3], "medium", None), typing);
+        let y = top(&h) + 8.;
+        let w = h.f.width(pen::small(), "Medium");
+        let r = fp::bounds(FROM + IN - 1., y, w + 2., 20.);
+        let mut own = Canvas::new(720, 1600);
+        own.fill(own.bounds(), WHITE);
+        h.f.label(&mut own, pen::small(), "Medium", FROM + IN, y, BLACK);
+        let off = |cv: &Canvas| (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).map(|(x, y)| (cv.get(x, y) & 255).abs_diff(own.get(x, y) & 255)).max().unwrap();
+        assert!(off(&h.cv) <= 1, "{}", off(&h.cv));
+        down_at(&mut h, (FROM + WIDE - 10., y + 10.));
+        h.lift();
+        film(&mut h, "word", 0, 50, |_, _| {});
+        assert!(word(&h) == "High" && off(&h.cv) > 100);
+        let (least, gap) = (hard(&h).least(), hard(&h).gap());
+        down_at(&mut h, (FROM + least + gap - DOT_IN, y + 10.));
+        h.lift();
+        let mut shots = vec![h.cv.px.to_vec()];
+        film(&mut h, "word", 50, 50, |h, _| shots.push(h.cv.px.to_vec()));
+        assert!(off(&h.cv) <= 1);
+        let far = |a: &[u32], b: &[u32]| (fp::px(y - 8.)..fp::px(y + 28.)).flat_map(|y| (120..590).map(move |x| y as usize * 720 + x)).map(|i| (a[i] & 255).abs_diff(b[i] & 255)).max().unwrap();
+        let rest = shots.windows(2).rposition(|w| far(&w[0], &w[1]) > 0).unwrap();
+        assert!(rest < 48 && far(&shots[rest], &shots[rest + 1]) < 12, "the last picture is the one before it: {}", far(&shots[rest], &shots[rest + 1]));
+    }
+}
+
+/// Whatever the levels are called and however many there are: what is full has room for its word wherever a finger can have it.
+#[test]
+fn every_level_has_room_for_its_word() {
+    let f = Typography::load();
+    for names in [&["Low", "Medium", "High", "Higher", "Max"][..], &["Low", "Medium", "High"], &["Medium", "High"], &["Low", "Ultra"], &["Minimal", "Low", "Medium", "High", "Higher"]] {
+        let mut s = Hard { levels: names.iter().map(|n| Level::new(&f, n)).collect(), ..Hard::new(menus::SLIDER) };
+        for x in 0..=(s.way() * 2.) as usize {
+            let raw = x as f32 / 2.;
+            s.end.set(s.held_at(raw));
+            let (line, end, word) = s.line(500.);
+            let room = end.unwrap_or(line[2]) - line[0] - word - s.levels[s.nearest(raw)].wide;
+            assert!(room >= 6., "{names:?} at {raw}: {room} behind {}", s.levels[s.nearest(raw)].name);
+        }
+        // (held where a level is, and there exactly where it is)
+        assert!((0..names.len()).all(|n| (s.held_at(s.gap() * n as f32) - s.gap() * n as f32).abs() < 0.01 && (s.free_at(s.gap() * n as f32) - s.gap() * n as f32).abs() < 0.05));
+        assert!(names.len() == 2 || (s.follows(s.gap()) - (1. - HOLDS)).abs() < 0.05);
+    }
+}
+
+/// Her ring thinks as hard as the slider says, under the finger too, and after that as hard as the level that is chosen. Another model that is touched: as hard as that one does.
+#[test]
+fn her_ring_shows_how_hard() {
+    let _look = studio();
+    let (mut h, _mac) = phone(&ALL, "low");
+    assert_eq!(h.a.composer.view.thinks_hard(), Some(0.));
+    let y = top(&h) + 18.;
+    down_at(&mut h, (FROM + 40., y));
+    film(&mut h, "ring", 0, 10, |_, _| {});
+    let mut all = Vec::new();
+    for n in 1..=30 {
+        h.move_to(FROM + 40. + 5.2 * n as f32, y);
+        film(&mut h, "ring", 9 + n, 1, |h, _| all.push(h.a.composer.view.thinks_hard().unwrap()));
+    }
+    assert!(all.windows(2).all(|w| (-1e-4..0.08).contains(&(w[1] - w[0]))) && all[29] > 0.95, "{all:?}");
+    h.lift();
+    h.tap_at(BESIDE.0, BESIDE.1);
+    assert_eq!(h.a.composer.view.thinks_hard(), Some(1.));
+}
+
+/// Twelve models, and the list has no room for all of them: the one that answers is seen with its slider as the list comes; one that is touched at its lower end comes up as far as its slider needs; and a
+/// finger that goes up from the slider has the list and sets nothing.
+#[test]
+fn in_a_long_list_the_slider_is_always_seen() {
+    let _look = studio();
+    let models: Vec<_> = (0..12).map(|n| json!({"id": format!("m{n}"), "name": format!("GPT-6.{n} Sol"), "levels": ALL[..3], "usable": true})).collect();
+    for (typing, at) in [(false, "m9"), (true, "m9"), (false, "m0"), (true, "m11")] {
+        let mut said = says_models(1, "codex", ("gpt-6.2-sol", "medium"), None);
+        for o in said["options"].as_array_mut().unwrap().iter_mut().filter(|o| o["id"] == "codex") {
+            (o["models"], o["model"], o["level"]) = (json!(models), json!(at), json!("medium"));
+        }
+        let (mut h, mut mac) = open(said, typing);
+        let name = format!("long-{at}{}", if typing { "-typing" } else { "" });
+        picture(&h.cv, &name);
+        let list = h.a.composer.view.menu_at.get();
+        // (all of it: from its row's upper edge to the slider's foot)
+        let whole = |h: &Hand, what: &str| {
+            let (row, level) = (h.a.composer.view.target(&one(h.a.models.now().unwrap().model.as_ref().unwrap())).unwrap(), h.a.composer.view.target(&Hit::Level).unwrap());
+            assert!(row.3 == 56. && level.3 == menus::MORE && row.1 >= list.1 && level.1 + level.3 <= list.1 + list.3, "{name}, {what}: {row:?} {level:?} in {list:?}");
+        };
+        whole(&h, "as it comes");
+        // the one of which the least is seen at its lower end
+        let low = (0..12).filter_map(|n| Some((n, h.a.composer.view.target(&one(&format!("m{n}")))?))).filter(|t| t.1.3 > 24. && h.a.models.now().unwrap().model != Some(format!("m{}", t.0))).max_by_key(|t| t.0).unwrap();
+        down_at(&mut h, (120., low.1.1 + 12.));
+        h.lift();
+        let mut last = low.1.1;
+        film(&mut h, &name, 0, 50, |h, n| {
+            assert_eq!(h.a.composer.view.menu_at.get(), list, "{name}, picture {n}");
+            let is = h.a.composer.view.target(&one(&format!("m{}", low.0))).unwrap().1;
+            assert!((is - last).abs() < 16., "{name}, picture {n}: from {last} to {is}");
+            last = is;
+        });
+        assert_eq!(h.a.models.now().unwrap().model, Some(format!("m{}", low.0)));
+        whole(&h, "after a touch");
+        asked(&mut mac);
+        // a finger goes from the slider up, and down again: the list goes with it
+        let off = |h: &Hand| h.a.composer.view.list.borrow().offset();
+        let (was, (x, y)) = (off(&h), h.down_on(&Hit::Level));
+        let by = if was > 60. { 1. } else { -1. };
+        for n in 1..=10 {
+            h.move_to(x, y + by * 6. * n as f32);
+            film(&mut h, &name, 49 + n, 1, |_, _| {});
+        }
+        assert!((off(&h) - was) * by < -30., "{name}: {was} to {}", off(&h));
+        h.lift();
+        film(&mut h, &name, 60, 60, |_, _| {});
+        assert!(asked(&mut mac).is_empty() && word(&h) == "Medium", "{name}: nothing is set by that");
+    }
+}
+
+/// What it costs, for a look at it (`--nocapture`): a phone is some fifteen times slower.
+#[test]
+fn what_the_slider_costs() {
+    let _look = studio();
+    let (mut h, _mac) = open(says_models(1, "codex", ("gpt-6.2-sol", "medium"), None), false);
+    let mut took = [(Duration::ZERO, 0u32); 2];
+    for part in 0..2 {
+        let (x, y) = h.down_on(&if part == 0 { one("gpt-6.1-terra") } else { Hit::Level });
+        if part == 0 {
+            h.lift();
+        }
+        for n in 0..24 {
+            if part == 1 {
+                h.move_to(x + 3. * n as f32, y);
+            }
+            h.now += Duration::from_millis(16);
+            let t = Instant::now();
+            if std::mem::take(&mut h.a.dirty) || parts(&h.a, &mut h.cv, &h.f, h.now).is_none() {
+                super::super::draw(&h.a, &mut h.cv, &h.f, h.now);
+            }
+            took[part] = (took[part].0 + t.elapsed(), took[part].1 + 1);
+        }
+    }
+    println!("the list: {:?} a picture as a row opens, {:?} with the slider under a finger", took[0].0 / took[0].1, took[1].0 / took[1].1);
+}

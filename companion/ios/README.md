@@ -4,7 +4,7 @@ The companion app for VioletOS's phone relay. It joins the VioletOS network and 
 
 For Violet Shield monitoring and Home warnings, pair VioletOS with [Violet Agent for macOS](../mac/README.md).
 
-On VioletOS, turn on **Phone Internet** in **Settings › Phone Link**. In Violet Relay, tap **Find Violet networks**, select the broadcast network, and enter the code from VioletOS. **Join by code** also works if you already have the code.
+On VioletOS, turn on **iPhone internet** in **Settings › iPhone internet**. In Violet Relay, tap **Find Violet networks**, select the broadcast network, and enter the code from VioletOS. **Join by code** also works if you already have the code.
 
 - **SOCKS5.** CONNECT only, for IPv4, IPv6 and domain targets, with username/password authentication. The username is `violet` and the password is the pairing secret. The app listens on port 1081, which the Moto uses.
 - **Cellular only.** Outbound connections set `requiredInterfaceType = .cellular`. The listener refuses connections that arrive over cellular.

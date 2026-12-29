@@ -428,6 +428,20 @@ enum ClaudeCodeHost {
         let builderArgs = builder.launchArguments()
         expect(builderArgs.contains("Read,Edit,Write,Glob,Grep,Bash") && builderArgs.contains("--settings") && builderArgs.contains("manual"), "builder uses scoped tools, sandbox settings, and manual host gate")
 
+        // (without it Claude Code never asks this app, and refuses by itself all it would have asked about: no file of a build was ever written)
+        for args in [roArgs, wsArgs, builderArgs] {
+            let at = args.firstIndex(of: "--permission-prompt-tool") ?? args.count
+            expect(at + 1 < args.count && args[at + 1] == "stdio", "Claude Code asks this app about every tool")
+        }
+        let told: [(String, [String: Any], String)] = [
+            ("Bash", ["command": "cargo build --release"], "running cargo build --release"),
+            ("Write", ["file_path": "/w/apps/tea/src/main.rs", "content": ""], "editing main.rs"),
+            ("Edit", ["file_path": "/w/apps/tea/app.txt"], "editing app.txt"),
+            ("Grep", ["pattern": "audio"], "Reading the code"),
+            ("mcp__violet__install_app", ["name": "tea"], "calling install_app"),
+        ]
+        for (tool, input, report) in told { expect(ClaudeCode.report(tool, input) == report, "\(tool) is told as \(report)") }
+
         let appAns = ClaudeCode("apps", workspace: workspace, instructions: "", tools: [], sandbox: "read-only", effort: "low")
         for args in [roArgs, wsArgs, builderArgs] {
             expect(zip(args, args.dropFirst()).contains { $0 == "--permission-prompt-tool" && $1 == "stdio" },

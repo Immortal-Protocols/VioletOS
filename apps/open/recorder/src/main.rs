@@ -21,9 +21,11 @@ use violet::{
         self as fp,
         parts::{self, Row, Tone, Trail, FULL},
         spring::Glide,
+        swipe::{LetGo, Moved, Swipe},
         tokens::{gesture, layout, press, size, space},
     },
     keyboard::{Key, Keyboard},
+    shop::ready::Ready,
     Canvas, Fonts, Rect, Screen,
 };
 // the waveform's clock (perf-5): a clock locked to the frames
@@ -93,8 +95,9 @@ enum Drag {
     /// A sheet pulled down by the finger (sheet.js): where it stood (a share of its way) and
     /// its way (logical px).
     Sheet { from: f32, travel: f32 },
-    /// The strip at the left edge of a page from the right (the recently deleted, a
-    /// recording): it draws the page back (os/pane.js grip). True when the list lies under it.
+    /// A page from the right (the recently deleted, a recording), wherever nothing on it is pushed
+    /// sideways itself: a finger that goes across draws it back. True when the list lies there, which
+    /// is the finger's if it goes up or down.
     Edge(bool),
 }
 
@@ -168,9 +171,19 @@ struct Recorder {
     /// The film of the bar that hands an empty search to the agent.
     offer: fp::parts::OfferClock,
     active: bool,
-    swipe: fp::swipe::SwipeRow,
-    /// The frame of the bar that may be swiped aside, as it stood when the finger came down.
-    swiped: Option<Rect>,
+    /// A recording pushed to the left goes under the edge of the glass, which keeps it for a while (820 of the canvas).
+    swipe: fp::taken::Taken,
+    /// The one it keeps.
+    taken: Vec<usize>,
+    /// In Studio: what is asked in the phone's own box, and whether that still moves; the page under a box of the Recorder's, out of focus.
+    ask: Option<(Sheet, fp::ask::Ask)>,
+    asks: bool,
+    /// The one whose page said it is to go: it goes into the edge as soon as the recordings are there.
+    binned: Option<usize>,
+    /// In Studio the slider of the speed, the two switches beside it, and when they moved on last.
+    speed: fp::slider::Slider,
+    switches: [fp::spring::Motion; 2],
+    stepped: Option<Instant>,
     pressed: Option<Hit>,
     down: Option<Down>,
     /// The sheet on the screen: the one asked for (`sheet`), or one on its way down.
@@ -179,15 +192,17 @@ struct Recorder {
     /// they come and go on the glide).
     rise: motion::Rise,
     pop: motion::Pop,
-    /// A page from the right drawn back by its edge (logical px from its place): one to one
-    /// with the finger, gliding back with the hand's speed when let go short (os/pane.js).
+    /// A page from the right drawn back by its edge (logical px from its place): with the finger
+    /// that has it (`back`: every picture says where it is then, violet::faceplate::swipe), and
+    /// gliding back with the hand's speed when let go short (os/pane.js).
     carry: Glide,
+    back: Swipe,
     /// The keys going down and coming back on the spring `press` (2 px an edge).
     presses: parts::Presses,
     /// The page the keys were last drawn on: a page drawn anew has its keys at rest.
     keys_page: std::cell::Cell<Option<Page>>,
-    /// The hand that drew a page away: its speed and how far it had it (logical px), once.
-    thrown: (f32, f32),
+    /// The hand that drew a page away: its speed, and where and when the page was seen last, once.
+    thrown: Option<LetGo>,
     /// The menu is drawn here at rest while it scales, then put on the screen.
     scratch: std::cell::RefCell<Option<Canvas>>,
     /// What the scratch picture holds: the menu with this line pressed (drawn once a change,
@@ -210,6 +225,14 @@ struct Recorder {
     /// Counts changes to the keyboard's own picture (a key under a finger, the letter shown
     /// over it), which the frame's key cannot see.
     keyboard_gen: u64,
+    /// Where the caret is another one than in the picture before.
+    caret: Option<Rect>,
+    /// What is written, in the search or in a name: its caret, and what a finger does with it.
+    field: violet::select::Field,
+    /// (Studio) The menu of a recording comes out of its key as a drop, and goes back into that (violet::faceplate::pours); how wide it is, once that was measured.
+    pour: Option<fp::pours::Pour>,
+    poured: Option<Instant>,
+    menu_wide: std::cell::Cell<f32>,
     /// The instant of the frame being drawn (`frame::time`, set by `tick`).
     at: Instant,
 }
@@ -234,11 +257,18 @@ fn record_height() -> f32 {
 
 /// The search field's height: a control, 52 in Studio.
 fn field_height() -> f32 {
-    if studio::on() { fp::studio::FIELD_H } else { size::CONTROL_MD }
+    if studio::on() { fp::studio::SEARCH_H } else { size::CONTROL_MD }
 }
 
 fn bar_height() -> f32 {
+    if studio::on() {
+        return fp::studio::ROW_H;
+    }
     2. * layout::PAD + fp::t().heading.line + layout::STACK_XS + fp::t().caption.line
+}
+/// Nothing to show is one line.
+fn none_height() -> f32 {
+    if studio::on() { 60. } else { fp::t().readout_sm.line }
 }
 
 /// Where the waveform and the time under it stand between a heading and the deck.
@@ -261,9 +291,11 @@ fn page_top() -> f32 {
 /// The waveform is four and a half modules high where there is room, never under two, and
 /// stands with the time in the middle of what the heading and the deck leave free.
 fn stage(page: bool, deck_rows: usize, trimming: bool) -> Stage {
+    if studio::on() {
+        return studio::stage(trimming);
+    }
     let u = kit::module();
-    // (a recording's page in Studio has its heading in two lines of 22)
-    let lines = if page && studio::on() { studio::HEADING_LINE } else { fp::t().readout_sm.line };
+    let lines = fp::t().readout_sm.line;
     let top = if page { page_top() } else { parts::title_top(false) } + 2. * lines + layout::STACK_MD;
     let bottom = kit::deck_top(deck_rows) - layout::SEAM - layout::STACK_LG;
     let trim = if trimming { layout::STACK_MD + size::CONTROL_MD + layout::STACK_SM + fp::t().data.line } else { 0. };
@@ -275,6 +307,11 @@ fn stage(page: bool, deck_rows: usize, trimming: bool) -> Stage {
 }
 
 const PIXELS_A_SECOND: f32 = 60.;
+
+/// Where the strip of the whole recording begins while it is cut, and how wide it is.
+fn strip() -> (f32, f32) {
+    if studio::on() { (studio::STRIP[0], studio::STRIP[2]) } else { (layout::INSET, W - 2. * layout::INSET) }
+}
 
 /// How far behind the latest report (a buffer of the microphone, a chunk of the player) the
 /// waveform is shown, in seconds: a report's worth, so it never shows what was not heard yet,
@@ -290,7 +327,8 @@ fn wave(cv: &mut Canvas, k: &Kit, levels: &[f32], t: f32, y: f32, height: f32) {
     let g = fp::g();
     // a canvas has whole pixels: its height rounds, and it stands on a whole device pixel
     let (y, h) = ((y * fp::SCALE).floor() / fp::SCALE, height.round());
-    let (cx, ruler) = ((W / 2.).round(), space::S24 + space::S2);
+    // (the time scale under the sound: in Studio in the page's own type, each second in the middle under its line)
+    let (cx, ruler) = ((W / 2.).round(), if studio::on() { 32. } else { space::S24 + space::S2 });
     let (base, bar) = (h - ruler, size::STROKE_MARK);
     let (mid, amp) = (base / 2., base / 2. - space::S12);
     let rate = COLUMNS as f32;
@@ -332,19 +370,30 @@ fn wave(cv: &mut Canvas, k: &Kit, levels: &[f32], t: f32, y: f32, height: f32) {
         let second = half_seconds as f32 / 2.;
         let x = fp::snap(cx + (second - t) * PIXELS_A_SECOND);
         let whole = half_seconds % 2 == 0;
-        let tick = if whole { ruler - space::S4 - space::S2 } else { space::S4 + size::STROKE_HAIR };
+        let tick = match (studio, whole) {
+            (true, whole) => if whole { 8. } else { 4. },
+            (_, true) => ruler - space::S4 - space::S2,
+            _ => space::S4 + size::STROKE_HAIR,
+        };
         cv.fill(fp::bounds(x, y + base, size::STROKE_HAIR, tick), to_come);
         if !studio {
             cv.fill(fp::bounds(x, y + base, size::STROKE_HAIR, size::STROKE_HAIR), kit::stack(g.chassis, &[g.line, g.line_strong]));
         }
-        if whole {
+        if whole && studio {
+            let (style, says) = (violet::shop::parts::body(), short(second));
+            k.f.label(cv, style, &says, x - k.f.width(style, &says) / 2., y + base + 12., violet::shop::parts::SOFT);
+        } else if whole {
             k.f.label(cv, fine, &short(second), x + space::S4, y + h - (space::S8 - size::STROKE_HAIR) - k.baseline(fine), g.ink_2);
         }
         half_seconds += 1;
     }
-    // the playhead: orange is now
-    cv.fill(fp::bounds(cx - bar / 2., y, bar, base), g.accent);
-    cv.circle(dev(cx), dev(y + base), dev(space::S4), g.accent);
+    // the playhead
+    cv.fill(fp::bounds(cx - bar / 2., y, bar, base), now_ink());
+    cv.circle(dev(cx), dev(y + base), dev(space::S4), now_ink());
+}
+/// Now, on both tracks: black, and white in the dark. (28 December, the owner: "why is the recorder audio track line in this orange tone and not black?") The looks before Studio have their accent for it.
+fn now_ink() -> violet::Color {
+    if fp::studio::on() { fp::g().ink_1 } else { fp::g().accent }
 }
 
 /// The whole recording in one strip (`drawOverview`): what is played, what is to come, and
@@ -367,7 +416,7 @@ fn overview(cv: &mut Canvas, levels: &[f32], duration: f32, t: f32, trim: Option
         x += 3.;
     }
     let at = if duration > 0. { (t / duration * w).round() } else { 0. };
-    cv.fill(fp::bounds(x0 + at - bar / 2., y, bar, h), g.accent);
+    cv.fill(fp::bounds(x0 + at - bar / 2., y, bar, h), now_ink());
 }
 
 impl Recorder {
@@ -391,23 +440,30 @@ impl Recorder {
             name: String::new(),
             search: String::new(),
             typing: false,
-            keyboard: Keyboard::with_action("done"),
+            keyboard: Keyboard::with_action("done").travels(violet::keyboard::FOOT_WAY),
             on_keys: false,
             notice: None,
             scroll: fp::scroll::Scroller::new(1.0, 0.0),
             stamp: 0,
             offer: Default::default(),
             active: true,
-            swipe: Default::default(),
-            swiped: None,
+            swipe: fp::taken::Taken::default().stacks(),
+            taken: Vec::new(),
+            ask: None,
+            asks: false,
+            binned: None,
+            speed: studio::speeds(),
+            switches: [fp::spring::Motion::at(0.), fp::spring::Motion::at(0.)],
+            stepped: None,
             pressed: None,
             down: None,
             drawn: Sheet::None,
             rise: Default::default(),
             carry: Glide::at(0.),
+            back: Swipe::default(),
             presses: Default::default(),
             keys_page: Default::default(),
-            thrown: (0., 0.),
+            thrown: None,
             pop: Default::default(),
             scratch: Default::default(),
             scratch_holds: Cell::new(None),
@@ -418,6 +474,11 @@ impl Recorder {
             parts_kept: RefCell::new(None),
             deleted_kept: RefCell::new(None),
             keyboard_gen: 0,
+            caret: None,
+            field: violet::select::Field::new(80),
+            pour: None,
+            poured: None,
+            menu_wide: Default::default(),
             at: Instant::now(),
         }
     }
@@ -477,8 +538,7 @@ impl Recorder {
     fn deck_row(&self) -> f32 {
         // (the room under the deck closes to one small step as the keyboard comes up: round 18)
         let up = self.lifted();
-        // (Studio: the key is 63 high and its foot 21 over the edge, owner-recorder)
-        let foot = if studio::on() { studio::KEY_FOOT - (studio::KEY_FOOT - space::S8) * up.clamp(0., 1.) } else { violet::keyboard::foot(up) };
+        let foot = violet::keyboard::foot(up);
         H - violet::keyboard::HEIGHT * up - foot - violet::keyboard::key_height(record_height(), up)
     }
 
@@ -493,12 +553,14 @@ impl Recorder {
     /// The search field under the headline, pinned with it: 8 under the title (Round 23, the
     /// pattern's head).
     fn search_top(&self) -> f32 {
-        if studio::on() { studio::SEARCH_TOP } else { parts::head_follows(false) }
+        if studio::on() { self.s_field() } else { parts::head_follows(false) }
     }
 
     fn set_typing(&mut self, on: bool) {
         if on && !self.typing {
-            self.keyboard = Keyboard::with_action("search");
+            self.keyboard = Keyboard::with_action("search").leading().travels(violet::keyboard::FOOT_WAY);
+            self.field.clear();
+            self.field.at_end();
         }
         // the keyboard rises and falls by itself; the deck's key rides on it (round 18)
         if on { self.keyboard.show() } else if self.typing { self.keyboard.hide() }
@@ -507,6 +569,9 @@ impl Recorder {
     }
 
     fn say(&mut self, heading: &str, message: &str) {
+        if studio::on() {
+            return self.s_say(heading, message);
+        }
         self.notice = Some(Notice { heading: heading.into(), message: message.into(), undo: None, until: Instant::now() + Duration::from_secs(4) });
     }
 
@@ -515,6 +580,41 @@ impl Recorder {
         self.book.clips[index].deleted = true;
         self.save();
         self.notice = Some(Notice { heading: "Recording deleted".into(), message: String::new(), undo: Some(index), until: Instant::now() + Duration::from_secs(4) });
+    }
+
+    /// The same for one that was pushed under the edge: that keeps it, so no notice asks.
+    fn take_clip(&mut self, index: usize) {
+        if let Some(clip) = self.book.clips.get_mut(index) {
+            clip.deleted = true;
+            self.taken.push(index);
+            self.save();
+        }
+    }
+    /// One whose own page said it is to go: its row goes under the edge, now that the recordings are there, as if it had been pushed there.
+    fn bin_goes(&mut self, k: &Kit) {
+        if self.page != Page::Library {
+            return;
+        }
+        let Some(row) = self.binned.take().and_then(|i| self.shown_ref().iter().position(|&s| s == i).map(|row| (i, row))) else { return };
+        let ((top, bottom), at) = (self.window(), self.bar_top(row.1));
+        // (it has to be seen)
+        let off = self.scroll.offset().max(at + bar_height() + layout::SEAM - (bottom - top)).min(at).clamp(0., self.most_scroll(k));
+        self.scroll.set(off);
+        if let Some((x, y, w, h)) = self.bar_frame(k, row.1) {
+            self.swipe.sends(row.0, fp::bounds(x, y, w, h));
+        }
+    }
+    /// Pulled out of there it is in the list again.
+    fn bring_clip(&mut self) {
+        if let Some(clip) = self.taken.pop().and_then(|i| self.book.clips.get_mut(i)) {
+            clip.deleted = false;
+            self.save();
+        }
+    }
+    /// Recordings stand elsewhere in the library now: the edge keeps none of them any more (what was deleted lies in Recently deleted).
+    fn forget_taken(&mut self) {
+        self.swipe.clear();
+        self.taken.clear();
     }
 
     fn save(&mut self) {
@@ -602,6 +702,7 @@ impl Recorder {
                 let mut clip = Clip::new(id, n, violet::time::now_utc());
                 clip.seed = seed;
                 let said = format!("{} · {}", clip.title, short(clip.duration()));
+                self.forget_taken();
                 self.book.clips.insert(0, clip);
                 self.book.next = id + 1;
                 self.save();
@@ -735,13 +836,36 @@ impl Recorder {
             for key in keys {
                 self.type_key(key);
             }
+            // (and the caret goes and comes: only that is drawn for it)
+            self.caret = if studio::on() {
+                if self.field.step(self.written(), &self.keyboard) {
+                    self.keyboard_gen += 1;
+                    changed = true;
+                }
+                if self.field.took() {
+                    (self.down, self.pressed) = (None, None);
+                }
+                self.field.lives(self.written()).into_iter().reduce(|a, b| a.union(b))
+            } else {
+                violet::select::behind_turns().1
+            };
+            changed |= self.caret.is_some();
         }
         // the bar's film plays while a search finds nothing: a frame when it steps (12 a
         // second), not at every frame of the panel (perf-8)
-        let offered = self.page == Page::Library && self.searching() && self.shown_ref().is_empty();
+        let offered = !studio::on() && self.page == Page::Library && self.searching() && self.shown_ref().is_empty();
         self.offer.track(if offered { Some(self.search.trim()) } else { None });
         changed |= self.offer.changed();
         changed |= self.settle(now);
+        let dt = self.stepped.replace(now).map_or(1. / 60., |was| now.saturating_duration_since(was).as_secs_f32()).min(0.05);
+        changed |= studio::on() && self.s_settle(dt);
+        if let Some((_, ask)) = &mut self.ask {
+            self.asks = ask.step(now);
+            if ask.gone() {
+                self.ask = None;
+            }
+            changed = true;
+        }
         if self.carry.moving() {
             self.carry.advance(now);
             changed = true;
@@ -775,12 +899,18 @@ impl Recorder {
     /// The page from the right as a finger draws it back (or as it glides back): how far it
     /// stands from its place, logical px. None while it is in its place.
     fn carried(&self) -> Option<f32> {
-        (self.carry.value != 0. || self.carry.moving()).then_some(self.carry.value)
+        (self.back.has() || self.carry.value != 0. || self.carry.moving()).then_some(self.carry.value)
     }
 
-    /// The hand that drew the page away: its speed and how far it had it, once.
-    fn take_thrown(&mut self) -> (f32, f32) {
-        std::mem::take(&mut self.thrown)
+    /// All that says how the recordings look under a page from the right.
+    fn under_print(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let up = if self.page == Page::Deleted { 0. } else { self.scroll.offset() };
+        (self.list_print(), &self.search, fp::px(up)).hash(&mut h);
+        for r in &self.book.clips {
+            r.duration().to_bits().hash(&mut h);
+        }
+        h.finish()
     }
 
     /// The page under a page from the right (the recordings, as going back finds them).
@@ -799,6 +929,24 @@ impl Recorder {
         }
     }
 
+    /// What is pushed aside, and what the edge keeps, one frame on. True: something of it is to be drawn.
+    fn step_taken(&mut self, k: &Kit, now: Instant) -> bool {
+        if !self.swipe.animating() && self.swipe.due().is_none_or(|at| now < at) {
+            return false;
+        }
+        match self.swipe.advance() {
+            fp::taken::Did::Takes(i) => self.take_clip(i),
+            fp::taken::Did::Brings => self.bring_clip(),
+            fp::taken::Did::Gone => drop((!self.taken.is_empty()).then(|| self.taken.remove(0))),
+            fp::taken::Did::Nothing => {}
+        }
+        // (at the end of the list there is nothing that could come up: what stands over it comes down)
+        if self.page == Page::Library && !self.scroll.moving() && self.scroll.offset() > self.most_scroll(k) {
+            self.scroll.set(self.most_scroll(k));
+        }
+        true
+    }
+
     /// How long the screen may rest before something on it moves by itself.
     fn rest(&self) -> Option<Duration> {
         // the waveform runs on its clock at every frame while it records or plays in front,
@@ -808,8 +956,9 @@ impl Recorder {
             Page::Detail => self.player.is_some(),
             _ => false,
         };
-        if sounding || self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() || self.rise.moving() || self.pop.moving() || self.carry.moving() || self.presses.moving() {
-            return Some(violet::frame::due());
+        // (at once: when the next picture is due the loop asks, once)
+        if sounding || self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() || self.rise.moving() || self.pop.moving() || self.pour.as_ref().is_some_and(|p| p.moving()) || self.carry.moving() || self.back.wants() || self.presses.moving() || self.speed.moving() || self.switches.iter().any(|m| m.moving()) || (self.ask.is_some() && self.asks) {
+            return Some(Duration::ZERO);
         }
         // the microphone's reports while it records behind a page that does not show them, and
         // its last one as it finishes (the recording is kept when it comes, not at the next
@@ -823,7 +972,12 @@ impl Recorder {
         if let Some(n) = &self.notice {
             sooner(n.until.saturating_duration_since(Instant::now()))
         }
+        if let Some(at) = self.swipe.due() {
+            sooner(at.saturating_duration_since(Instant::now()))
+        }
         if self.sheet == Sheet::Rename || self.typing {
+            // (and the caret goes and comes)
+            sooner(if studio::on() { self.field.wait() } else { violet::select::behind_turns().0 });
             if let Some(at) = self.keyboard.next_tick() {
                 sooner(at.saturating_duration_since(Instant::now()))
             }
@@ -835,13 +989,20 @@ impl Recorder {
 
     /// The window the list scrolls in: under the pinned head, over the deck.
     fn window(&self) -> (f32, f32) {
+        if studio::on() {
+            return self.s_window();
+        }
         if self.page == Page::Deleted {
             return (page_top() + 2. * fp::t().readout_sm.line + layout::STACK_MD, kit::deck_top(1) - layout::SEAM);
         }
-        if studio::on() {
-            return (studio::LIST_TOP, self.deck_row() - layout::SEAM);
-        }
         (parts::head_foot(false, size::CONTROL_MD), self.deck_row() - layout::SEAM)
+    }
+
+    /// Where the list is seen and touched: from there, to there. In Studio a page goes whole, its name and its field with it,
+    /// from the glass's top (the owner, 25 December: "free flow") to its foot, under the key that floats there.
+    fn sight(&self) -> (f32, f32) {
+        let (top, bottom) = self.window();
+        if studio::on() { (0., if self.lifted() > 0. { bottom } else { H }) } else { (top, bottom) }
     }
 
     /// The row to what was deleted, made again only when the count changes (perf-12).
@@ -858,8 +1019,21 @@ impl Recorder {
     /// and the height of it all; in the list's own coordinates.
     fn place(&self, k: &Kit) -> (Vec<f32>, Option<f32>, f32) {
         let (count, deleted, height) = self.layout(k);
-        let step = bar_height() + layout::SEAM;
-        ((0..count).map(|i| i as f32 * step).collect(), deleted, height)
+        ((0..count).map(|i| self.bar_top(i)).collect(), deleted, height)
+    }
+
+    /// How far the n-th bar in the list, and what follows it, has come up over others that go under the edge, or come out again.
+    fn up(&self, n: usize) -> f32 {
+        let shown = self.shown_ref();
+        self.swipe.ups().filter(|(id, _)| shown.iter().position(|i| i == id).is_some_and(|at| at < n)).map(|(_, up)| up).sum()
+    }
+    /// The top of the n-th bar in the list.
+    fn bar_top(&self, n: usize) -> f32 {
+        n as f32 * (bar_height() + layout::SEAM) - self.up(n)
+    }
+    /// How far it is from one to the next. (The last one that goes leaves the one line that says so.)
+    fn pitch(&self) -> f32 {
+        if self.shown_ref().len() == 1 { bar_height() - none_height() } else { bar_height() + layout::SEAM }
     }
 
     /// `place` with nothing allocated: how many bars (the n-th stands at n times a bar and a
@@ -867,11 +1041,12 @@ impl Recorder {
     fn layout(&self, k: &Kit) -> (usize, Option<f32>, f32) {
         let count = self.shown_ref().len();
         let step = bar_height() + layout::SEAM;
-        // nothing to show is one line
-        let mut foot = if count == 0 && self.searching() { fp::parts::offer_height() } else if count == 0 { fp::t().readout_sm.line } else { count as f32 * step - layout::SEAM };
+        let mut foot = if count == 0 && self.searching() && !studio::on() { fp::parts::offer_height() } else if count == 0 { none_height() } else { count as f32 * step - layout::SEAM };
+        foot -= self.up(count);
         let deleted = (self.deleted_count() > 0 && !self.searching()).then(|| {
-            let top = foot + layout::STACK_LG;
-            foot = top + self.deleted_row().height(&k.f, FULL);
+            let (apart, high) = if studio::on() { (fp::studio::APART, fp::studio::LINE_H) } else { (layout::STACK_LG, self.deleted_row().height(&k.f, FULL)) };
+            let top = foot + apart;
+            foot = top + high;
             top
         });
         (count, deleted, foot + layout::STACK_LG)
@@ -885,6 +1060,7 @@ impl Recorder {
         let (top, bottom) = self.window();
         let height = match self.page {
             Page::Library => self.layout(k).2,
+            Page::Deleted if studio::on() => self.deleted_count() as f32 * (bar_height() + layout::SEAM) + layout::STACK_LG,
             Page::Deleted => parts::list_height(&k.f, &self.deleted_rows(), FULL) + layout::STACK_LG,
             _ => 0.,
         };
@@ -897,9 +1073,10 @@ impl Recorder {
         if row >= self.layout(k).0 {
             return None;
         }
-        let at = row as f32 * (bar_height() + layout::SEAM);
+        let at = self.bar_top(row);
         // (where it is drawn: at the list's offset snapped to the device pixel)
-        Some((layout::MARGIN, top + at - fp::snap(self.scroll.offset()), FULL, bar_height()))
+        let (x, w) = if studio::on() { (fp::studio::EDGE, fp::kit::W) } else { (layout::MARGIN, FULL) };
+        Some((x, top + at - fp::snap(self.scroll.offset()), w, bar_height()))
     }
 
     fn deck_rows(&self) -> usize {
@@ -921,11 +1098,17 @@ impl Recorder {
     }
 
     fn menu_frame(&self, k: &Kit) -> (f32, f32, f32, f32) {
+        if studio::on() {
+            return self.s_menu(k);
+        }
         kit::menu_frame(&k.f, &Self::menu_items(), self.more_frame())
     }
 
     /// The key the menu opens at (the deck's fourth column).
     fn more_frame(&self) -> (f32, f32, f32, f32) {
+        if studio::on() {
+            return (fp::kit::KEY_RIGHT, fp::studio::HEAD_TOP, fp::studio::HEAD_KEY, fp::studio::HEAD_KEY);
+        }
         let (x, w) = kit::columns(3, 1);
         (x, kit::deck_top(1), w, Size::Key.height())
     }
@@ -1003,7 +1186,12 @@ impl Recorder {
     fn settle(&mut self, now: Instant) -> bool {
         let is_sheet = |s: Sheet| !matches!(s, Sheet::None | Sheet::More);
         let before = self.drawn;
-        self.pop.turn(self.sheet == Sheet::More, now);
+        let poured = if studio::on() {
+            self.s_pours(now)
+        } else {
+            self.pop.turn(self.sheet == Sheet::More, now);
+            false
+        };
         self.pop.advance(now);
         if is_sheet(self.sheet) {
             if self.drawn != self.sheet && is_sheet(self.drawn) && self.rise.opening() {
@@ -1016,16 +1204,22 @@ impl Recorder {
         } else if is_sheet(self.drawn) {
             if self.rise.opening() {
                 self.rise.close(now);
+                if self.drawn == Sheet::Rename && studio::on() {
+                    // (the keyboard goes with the box)
+                    self.keyboard.hide();
+                }
             }
             if self.rise.gone() {
                 self.drawn = Sheet::None;
             }
         }
         self.rise.advance(now);
+        if !is_sheet(self.drawn) {
+        }
         if is_sheet(self.drawn) && self.rise.gone() {
             self.drawn = Sheet::None;
         }
-        self.drawn != before || self.rise.moving() || self.pop.moving()
+        self.drawn != before || self.rise.moving() || self.pop.moving() || poured
     }
 
     /// The menu as it stands in its movement: at rest drawn as it is; scaling, drawn at rest
@@ -1036,9 +1230,9 @@ impl Recorder {
             _ => None,
         };
         let frame = self.menu_frame(k);
+        let menu = |cv: &mut Canvas| kit::menu(cv, &k.f, &Self::menu_items(), frame, pressed);
         if scale >= 0.999 && alpha >= 0.999 {
-            kit::menu(cv, &k.f, &Self::menu_items(), frame, pressed);
-            return;
+            return menu(cv);
         }
         let mut scratch = self.scratch.borrow_mut();
         let s = scratch.get_or_insert_with(|| Canvas::new(cv.w, cv.h));
@@ -1051,15 +1245,16 @@ impl Recorder {
         // the menu at rest is drawn into the scratch picture once (and again when a line is
         // pressed), not at every frame it scales (perf-6)
         if self.scratch_holds.get() != Some(pressed) {
-            s.fill(plate, fp::b().strong);
-            kit::menu(s, &k.f, &Self::menu_items(), frame, pressed);
+            s.fill(plate, if studio::on() { fp::kit::menu::ground(fp::look::exchanged()) } else { fp::b().strong });
+            menu(s);
             self.scratch_holds.set(Some(pressed));
         }
         // the corner nearest the key (`openAt`: --_ox, --_oy)
         let (ax, ay, _, ah) = self.more_frame();
         let ox = if (x - ax).abs() < 0.5 { x } else { x + w };
         let oy = if y >= ay + ah { y } else { y + h };
-        motion::scaled(cv, s, plate, fp::look().corner.tile * fp::SCALE, (ox * fp::SCALE, oy * fp::SCALE), scale, alpha);
+        let corner = if studio::on() { fp::kit::menu::CORNER } else { fp::look().corner.tile };
+        motion::scaled(cv, s, plate, corner * fp::SCALE, (ox * fp::SCALE, oy * fp::SCALE), scale, alpha);
     }
 
     // ------------------------------------------------------------ drawing
@@ -1067,17 +1262,23 @@ impl Recorder {
     /// The application went behind another, or came back: nothing is held, a bar swiped
     /// away is gone, and a key held as it went is at rest when it is seen again.
     fn let_go(&mut self) {
-        self.keyboard.cancel_emoji_touch();
+        self.keyboard.cancel();
+        self.field.cancel();
+        self.on_keys = false;
         self.down = None;
+        if self.back.has() {
+            // (a page that was under the finger is in its place)
+            self.carry.set(0.);
+        }
+        self.back.none();
         self.pressed = None;
         self.presses.clear();
         // (the look may change while another application is in front)
         self.scratch_holds.set(None);
         self.bar_words.borrow_mut().clear();
-        if let Some(i) = self.swipe.committed() {
-            self.delete_clip(i);
+        for i in self.swipe.leaves() {
+            self.take_clip(i);
         }
-        self.swipe.clear();
     }
 
     fn draw(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts) {
@@ -1087,12 +1288,22 @@ impl Recorder {
 
     /// The page in view as it stands (the keys as their springs have them).
     fn paint(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts) {
-        self.paint_page(cv, k);
-        self.paint_over(cv, k, fonts, true);
+        let all = |cv: &mut Canvas| {
+            self.paint_page(cv, k);
+            self.paint_over(cv, k, fonts, true);
+        };
+        if studio::on() && self.typing && self.sheet != Sheet::Rename { self.field.around(cv, &k.f, &self.search, all) } else { all(cv) }
+    }
+    /// What one writes in now.
+    fn written(&self) -> &str {
+        if self.sheet == Sheet::Rename { &self.name } else { &self.search }
     }
 
     /// The page alone: the ground and what the page in view shows.
     fn paint_page(&self, cv: &mut Canvas, k: &Kit) {
+        if studio::on() {
+            return self.s_page(cv, k);
+        }
         parts::ground(cv);
         match self.page {
             Page::Library => self.draw_library(cv, k),
@@ -1106,33 +1317,57 @@ impl Recorder {
     /// when the page was put on the screen with it already, `kit::scrim_over`), the keyboard or
     /// the home indicator, a notice.
     fn paint_over(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts, scrim: bool) {
+        // (a name is written in a box that lies over the page)
+        if studio::on() && self.sheet == Sheet::Rename && self.drawn == Sheet::Rename {
+            self.field.around(cv, &k.f, &self.name, |cv| self.lay_over(cv, k, fonts, scrim))
+        } else {
+            self.lay_over(cv, k, fonts, scrim)
+        }
+    }
+    fn lay_over(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts, scrim: bool) {
         // the menu and the sheet where their movement has them (round 27)
-        if let Some((scale, alpha)) = self.pop.frame(self.at) {
+        if studio::on() {
+            self.s_draw_menu(cv, k);
+        } else if let Some((scale, alpha)) = self.pop.frame(self.at) {
             self.draw_menu(cv, k, scale, alpha);
         }
         if let Some(share) = self.sheet_share() {
             // the scrim clears with the sheet's place, not on a timer
-            if scrim {
+            if scrim && studio::on() {
+                fp::afar::over(cv, 1. - share);
+            } else if scrim {
                 kit::scrim(cv, 1. - share);
             }
             let pressed = match self.pressed {
                 Some(Hit::Part(i)) if self.drawn == self.sheet => Some(i),
                 _ => None,
             };
+            if studio::on() {
+                self.s_sheet(cv, k, self.drawn, share);
+            }
             let (list, foot) = (self.parts_of(self.drawn), Self::foot_of(self.drawn));
             // its way: from its place to under the bottom edge, its grab line included; on
             // whole device pixels, its words moved with it pixel for pixel (no shimmer)
             let top = kit::sheet_tops(&k.f, &list, foot).first().copied().unwrap_or(foot) - 2. * space::S4;
             let way = fp::snap(share * (H - top));
-            cv.shifted(fp::px(way), |cv| kit::sheet(cv, k, &list, foot + way, pressed, self.drawn != Sheet::Erase));
+            if !studio::on() {
+                cv.shifted(fp::px(way), |cv| kit::sheet(cv, k, &list, foot + way, pressed, self.drawn != Sheet::Erase));
+            }
         }
-        if self.sheet == Sheet::Rename || ((self.typing || self.keyboard.moving()) && self.page == Page::Library) {
+        if studio::on() {
+            if self.sheet == Sheet::Rename || self.typing || self.keyboard.moving() {
+                self.keyboard.draw_grey(cv, fonts);
+            }
+        } else if self.sheet == Sheet::Rename || ((self.typing || self.keyboard.moving()) && self.page == Page::Library) {
             self.keyboard.draw(cv, fonts)
         } else {
             fp::home_indicator(cv)
         }
         if let Some(n) = &self.notice {
             kit::notice(cv, &k.f, &n.heading, &n.message, n.undo.map(|_| "Undo"), self.pressed == Some(Hit::Undo));
+        }
+        if let Some((_, ask)) = &self.ask {
+            ask.draw(cv, &k.f);
         }
     }
 
@@ -1144,9 +1379,6 @@ impl Recorder {
     fn bar(&self, cv: &mut Canvas, k: &Kit, index: usize, y: f32, pressed: bool) {
         let (f, bx) = (&k.f, fp::b());
         let clip = &self.book.clips[index];
-        if studio::on() {
-            return self.studio_bar(cv, k, index, y, pressed);
-        }
         fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, bar_height()), if pressed { bx.key_pressed } else { bx.key });
         let (heading, fine) = (fp::t().heading, fp::t().fine);
         let (left, right, top) = (layout::MARGIN + layout::PAD_LG, layout::MARGIN + FULL - layout::PAD_LG, y + layout::PAD);
@@ -1160,7 +1392,7 @@ impl Recorder {
         }
         let kept = &mut words[index];
         if kept.0 != print || print == 0 {
-            let date = day(clip.created).to_lowercase();
+            let date = day(clip.created);
             let room = right - left - space::S12 - f.width(fine, &date);
             *kept = (print, f.fit(heading, &clip.title, room), date, short(clip.duration()));
         }
@@ -1170,51 +1402,21 @@ impl Recorder {
         f.label(cv, parts::caption_style(), time, left, top + heading.line + layout::STACK_XS, bx.ink_2);
     }
 
-    /// A recording's row in Studio (studio::row), its words kept as long as it stays.
-    fn studio_bar(&self, cv: &mut Canvas, k: &Kit, index: usize, y: f32, pressed: bool) {
-        let f = &k.f;
-        let clip = &self.book.clips[index];
-        let (text, fine) = (fp::studio::text_style(), fp::t().fine);
-        let room = FULL - 2. * studio::ROW_IN;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&clip.title, clip.created, clip.duration().to_bits(), "studio").hash(&mut h);
-        let print = h.finish();
-        let mut words = self.bar_words.borrow_mut();
-        if words.len() <= index {
-            words.resize_with(self.book.clips.len().max(index + 1), || (0, String::new(), String::new(), String::new()));
-        }
-        let kept = &mut words[index];
-        if kept.0 != print || print == 0 {
-            let date = day(clip.created).to_lowercase();
-            *kept = (print, f.fit(text, &clip.title, room - space::S12 - f.width(fine, &date)), date, short(clip.duration()));
-        }
-        let (_, title, date, time) = &*kept;
-        let top = y + layout::PAD;
-        studio::row(cv, f, layout::MARGIN, y, FULL, bar_height(), title, date, time, k.top_beside(fine, text, top), pressed);
-    }
-
     fn draw_library(&self, cv: &mut Canvas, k: &Kit) {
         let f = &k.f;
-        if studio::on() {
-            let all: f32 = self.list(false).iter().map(|&i| self.book.clips[i].duration()).sum();
-            studio::head(cv, f, &studio::mmss(all), &studio::counts(self.list(false).len()));
-            studio::search(cv, f, layout::MARGIN, self.search_top(), FULL, "Search recordings", &self.search, self.typing);
-        } else {
-            parts::title(cv, f, "Recordings", false);
-            parts::search(cv, f, layout::MARGIN, self.search_top(), FULL, "Search recordings", &self.search, self.typing);
-        }
-        let (top, bottom) = self.window();
-        let clip = cv.clip();
-        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) in Studio what scrolls runs on under
-        // Record to the screen's bottom edge (never under the keyboard); the key floats over it
-        let low = if studio::on() && self.lifted() <= 0. { H } else { bottom };
-        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, low - top)));
-        let (count, deleted, _) = self.layout(k);
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their bars)
         let off = fp::snap(self.scroll.offset());
+        let (top, bottom) = self.window();
+        parts::title(cv, f, "Recordings", false);
+        parts::search(cv, f, layout::MARGIN, self.search_top(), FULL, "Search recordings", &self.search, self.typing);
+        let clip = cv.clip();
+        let (high, low) = self.sight();
+        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, high, FULL, low - high)));
+        let (count, deleted, _) = self.layout(k);
         let origin = top - off;
-        let step = bar_height() + layout::SEAM;
+        self.swipe.between(top, bottom);
+        self.swipe.scrolled(off);
         cv.shifted(-fp::px(off), |cv| {
             if count == 0 && self.searching() {
                 // a search that found nothing offers to look further: the bar that hands it to the agent
@@ -1226,48 +1428,37 @@ impl Recorder {
             let shown = self.shown_ref();
             let seen = cv.clip();
             for (n, &i) in shown.iter().enumerate() {
-                let y = origin + n as f32 * step;
+                let y = origin + self.bar_top(n);
                 let r = fp::bounds(layout::MARGIN, y, FULL, bar_height());
-                if y < low && y + bar_height() > top && r.touches(seen) {
-                    self.bar(cv, k, i, y, self.pressed == Some(Hit::Bar(i)));
+                if self.swipe.row(i, r, self.pitch()).0 && y < low && y + bar_height() > high && r.touches(seen) {
+                    // (what has come up has its words with it)
+                    cv.shifted(-fp::px(self.up(n)), |cv| self.bar(cv, k, i, y, self.pressed == Some(Hit::Bar(i))));
                 }
             }
+            cv.shift_by(-fp::px(self.up(count)));
             if let Some(at) = deleted {
                 parts::list(cv, f, layout::MARGIN, origin + at, FULL, std::slice::from_ref(&*self.deleted_row()), (self.pressed == Some(Hit::Deleted)).then_some(0));
             }
         });
-        // (the row being swiped aside is moved as pixels, where it was drawn)
+        // (one that is pushed goes to the glass's edge, over the margin)
+        cv.set_clip(clip.intersect(fp::bounds(0., high, 360., low - high)));
         self.swipe.draw(cv);
-        if let Some(row) = self.swiped.filter(|_| self.swipe.committed().is_none()) {
-            kit::round_corners(cv, row);
-        }
+        self.swipe.edge(cv);
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, low - top);
-        if studio::on() {
-            // the ground under the pinned head once the list is scrolled, and over the last of
-            // what runs on under Record, each only while something is under it
-            let (head, foot) = fp::studio::edges(off, (self.layout(k).2 - (bottom - top)).max(0.));
-            fp::studio::head_edge_at(cv, top, head);
-            fp::studio::foot_edge(cv, if self.lifted() > 0. { bottom } else { self.record_frame().0 }, foot);
-        }
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
         let ((y, h), held) = (self.record_frame(), self.pressed == Some(Hit::Record));
-        if studio::on() {
-            // (Studio: the key always carries its word, recKeys is the system's own form's)
-            studio::record_key(cv, f, layout::MARGIN, y, FULL, h, "Record", if held { press::TRAVEL } else { 0. }, self.tone(Hit::Record));
-            return;
-        }
         // the accent key: lit from its corner and grained (round 25, `parts::key_plate`)
         kit::key_toned(cv, f, layout::MARGIN, y, FULL, h, Size::Key, word("Record"), Some("record"), Tone::Accent, held);
     }
 
     fn draw_deleted(&self, cv: &mut Canvas, k: &Kit) {
         let f = &k.f;
-        self.back(cv);
-        kit::heading(cv, f, "Recently deleted", "kept until you clear them", page_top());
         let (top, bottom) = self.window();
+        let (high, low) = self.sight();
+        kit::heading(cv, f, "Recently deleted", "kept until you clear them", page_top());
         let rows = self.deleted_rows();
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
+        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, high, FULL, low - high)));
         if rows.is_empty() {
             kit::empty(cv, f, "trash", "Nothing here", "Deleted recordings appear here", layout::MARGIN + layout::PAD, top + layout::STACK_XL);
         } else {
@@ -1285,8 +1476,9 @@ impl Recorder {
             });
         }
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
         let y = kit::deck_top(1);
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        self.back(cv);
         if rows.is_empty() {
             // nothing to delete: the key lies in the recess and cannot be pressed
             kit::key_in(cv, f, layout::MARGIN, y, FULL, Size::Key.height(), Size::Key, "Delete all", None, Some(fp::b().recess), fp::b().ink_4, false);
@@ -1297,10 +1489,14 @@ impl Recorder {
 
     /// The time in minutes, seconds and tenths, in the middle, all of it one size.
     fn clock(&self, cv: &mut Canvas, k: &Kit, samples: usize, y: f32) {
-        // figures of one width (`tabular-nums`), so the time does not tremble as it runs
-        let (f, style) = (&k.f, fp::t().readout_lg);
         let tenths = samples * 10 / RATE;
-        let text = format!("{}.{}", short((tenths / 10) as f32), tenths % 10);
+        let (f, text) = (&k.f, format!("{}.{}", short((tenths / 10) as f32), tenths % 10));
+        if studio::on() {
+            fp::kit::running(cv, f, studio::clock_style(), &text, W / 2., y, fp::g().ink_1);
+            return;
+        }
+        // figures of one width (`tabular-nums`), so the time does not tremble as it runs
+        let style = fp::t().readout_lg;
         let cell = kit::tabular(style);
         let width = |c: char| if c.is_ascii_digit() { cell } else { f.width(style, c.encode_utf8(&mut [0; 4])) };
         let mut x = (W - text.chars().map(width).sum::<f32>()) / 2.;
@@ -1327,24 +1523,14 @@ impl Recorder {
         kit::key_moving(cv, f, x2, y, w2, Size::Key, "", Some("check"), Tone::Strong, self.pressed == Some(Hit::Finish), self.travel(Hit::Finish));
     }
 
-    /// The back key of a page: the system's, or Studio's (44, the key's corner).
+    /// The back key of a page.
     fn back(&self, cv: &mut Canvas) {
-        if studio::on() {
-            studio::back(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
-        } else {
-            parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
-        }
+        parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
     }
 
-    /// The key that plays: a grey key, or in Studio the black one.
+    /// The key that plays.
     fn play_key(&self, cv: &mut Canvas, k: &Kit, x: f32, y: f32, w: f32, word: &str, glyph: &str) {
-        let pressed = self.pressed == Some(Hit::Play);
-        if studio::on() {
-            let (fill, ink) = studio::play_tones(pressed);
-            kit::key_in_moving(cv, &k.f, x, y, w, Size::Key.height(), Size::Key, word, Some(glyph), Some(fill), ink, self.travel(Hit::Play));
-        } else {
-            kit::key_moving(cv, &k.f, x, y, w, Size::Key, word, Some(glyph), Tone::Key, pressed, self.travel(Hit::Play));
-        }
+        kit::key_moving(cv, &k.f, x, y, w, Size::Key, word, Some(glyph), Tone::Key, self.pressed == Some(Hit::Play), self.travel(Hit::Play));
     }
 
     fn draw_detail(&self, cv: &mut Canvas, k: &Kit) {
@@ -1353,11 +1539,7 @@ impl Recorder {
         // where it plays: the clock locked to the frames while it plays (perf-5)
         let t = self.wave_t;
         self.back(cv);
-        if studio::on() {
-            studio::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), page_top());
-        } else {
-            kit::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), page_top());
-        }
+        kit::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), page_top());
         let stage = self.stage();
         wave(cv, k, &self.levels, t, stage.wave, stage.height);
         self.clock(cv, k, (f64::from(t) * RATE as f64).round() as usize, stage.clock);
@@ -1386,13 +1568,7 @@ impl Recorder {
             let y = kit::deck_top(1);
             let ((x, w), (x2, w2)) = (kit::columns(0, 3), kit::columns(3, 1));
             self.play_key(cv, k, x, y, w, word(if playing { "Pause" } else { "Play" }), glyph);
-            if studio::on() {
-                let pressed = self.pressed == Some(Hit::More);
-                let (fill, ink) = studio::more_tones(pressed);
-                kit::key_in_moving(cv, f, x2, y, w2, Size::Key.height(), Size::Key, "", Some("more"), Some(fill), ink, self.travel(Hit::More));
-            } else {
-                kit::key_moving(cv, f, x2, y, w2, Size::Key, "", Some("more"), Tone::Strong, self.pressed == Some(Hit::More), self.travel(Hit::More));
-            }
+            kit::key_moving(cv, f, x2, y, w2, Size::Key, "", Some("more"), Tone::Strong, self.pressed == Some(Hit::More), self.travel(Hit::More));
         }
     }
 
@@ -1407,6 +1583,9 @@ impl Recorder {
 
     /// What is under a point.
     fn hit(&self, k: &Kit, x: f32, y: f32) -> Option<Hit> {
+        if studio::on() {
+            return self.s_hit(k, x, y);
+        }
         let within = |(fx, fy, fw, fh): (f32, f32, f32, f32)| x >= fx && x < fx + fw && y >= fy && y < fy + fh;
         if let Some((kx, ky, kw, kh)) = self.notice_key(k) {
             let grow = (size::TARGET - kh) / 2.;
@@ -1449,7 +1628,7 @@ impl Recorder {
                 if y >= field && y < field + field_height() && (layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
                     return Some(if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) { Hit::Clear } else { Hit::Search });
                 }
-                if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
+                if y < self.sight().0 || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
                     return None;
                 }
                 let at = y - top + self.scroll.offset();
@@ -1470,7 +1649,7 @@ impl Recorder {
                 if in_deck {
                     return (!list.is_empty()).then_some(Hit::Erase);
                 }
-                if y < top || y >= bottom || list.is_empty() {
+                if y < self.sight().0 || y >= bottom || list.is_empty() {
                     return None;
                 }
                 let rows = self.deleted_rows();
@@ -1504,7 +1683,10 @@ impl Recorder {
 
     /// What a finger that comes down here may go on to drag.
     fn drag_at(&self, k: &Kit, x: f32, y: f32) -> Drag {
-        if self.sheet == Sheet::Options {
+        if studio::on() && self.s_on_speed(y) {
+            return Drag::Speed;
+        }
+        if self.sheet == Sheet::Options && !studio::on() {
             let list = self.sheet_parts();
             let tops = kit::sheet_tops(&k.f, &list, self.sheet_foot());
             if y >= tops[0] && y < tops[0] + list[0].height(&k.f) {
@@ -1515,7 +1697,7 @@ impl Recorder {
         // all for good?" must be answered, and Rename stands on the keyboard
         if matches!(self.sheet, Sheet::Options | Sheet::Trim) && self.drawn == self.sheet {
             let (list, foot) = (self.sheet_parts(), self.sheet_foot());
-            let top = kit::sheet_tops(&k.f, &list, foot).first().copied().unwrap_or(foot) - 2. * space::S4;
+            let top = if studio::on() { self.s_sheet_top(self.sheet) } else { kit::sheet_tops(&k.f, &list, foot).first().copied().unwrap_or(foot) - 2. * space::S4 };
             if y >= top {
                 return Drag::Sheet { from: self.rise.value(), travel: H - top };
             }
@@ -1523,28 +1705,32 @@ impl Recorder {
         if self.sheet != Sheet::None {
             return Drag::None;
         }
-        let (top, bottom) = self.window();
-        // a page from the right is drawn back by the strip at its left edge (pane.js grip)
-        if matches!(self.page, Page::Deleted | Page::Detail) && x < fp::back::edge() && y >= parts::TOP {
-            return Drag::Edge(self.page == Page::Deleted && y >= top && y < bottom);
-        }
+        let (top, bottom) = (self.sight().0, self.window().1);
         match self.page {
-            Page::Library | Page::Deleted if y >= top && y < bottom => Drag::Scroll,
+            Page::Library if y >= top && y < bottom => Drag::Scroll,
+            // a page from the right is drawn back from anywhere on it (27 December, the owner:
+            // "universally in place"), also where what is pushed sideways reaches its left edge
+            Page::Deleted => Drag::Edge(y >= top && y < bottom),
             Page::Detail => {
                 let stage = self.stage();
-                if y >= stage.wave && y < stage.wave + stage.height {
-                    return Drag::Wave { from: self.position, playing: self.player.is_some() };
-                }
-                match (stage.overview, self.trim) {
+                let handle = match (stage.overview, self.trim) {
                     (Some(oy), Some((a, b))) if y >= oy - space::S8 && y < oy + size::CONTROL_MD + space::S8 => {
-                        let (x0, w) = (layout::INSET, W - 2. * layout::INSET);
+                        let (x0, w) = strip();
                         let at = |n: usize| x0 + w * n as f32 / self.pcm.len().max(1) as f32;
                         // a handle is 12 wide and is taken from 16 to either side of it
                         let reach = space::S12 / 2. + space::S16;
                         let (da, db) = ((x - at(a)).abs(), (x - at(b)).abs());
-                        if da.min(db) <= reach { Drag::Handle(da <= db) } else { Drag::Overview }
+                        Some(if da.min(db) <= reach { Drag::Handle(da <= db) } else { Drag::Overview })
                     }
-                    _ => Drag::None,
+                    _ => None,
+                };
+                match handle {
+                    // (also where the page is drawn back from: the first handle stands there at first, and could not be moved at all)
+                    Some(Drag::Handle(first)) => Drag::Handle(first),
+                    _ if x < fp::back::edge() => Drag::Edge(false),
+                    Some(strip) => strip,
+                    None if y >= stage.wave && y < stage.wave + stage.height => Drag::Wave { from: self.position, playing: self.player.is_some() },
+                    None => Drag::Edge(false),
                 }
             }
             _ => Drag::None,
@@ -1552,7 +1738,7 @@ impl Recorder {
     }
 
     fn overview_at(&self, x: f32) -> usize {
-        let (x0, w) = (layout::INSET, W - 2. * layout::INSET);
+        let (x0, w) = strip();
         (((x - x0) / w).clamp(0., 1.) * self.pcm.len() as f32) as usize
     }
 
@@ -1584,6 +1770,11 @@ impl Recorder {
 
     fn touch_down(&mut self, k: &Kit, x: f32, y: f32, device: (i32, i32)) {
         let now = Instant::now();
+        // (what the edge keeps is over everything on the page)
+        if self.page == Page::Library && self.sheet == Sheet::None && self.swipe.grabs(device.0, device.1, fp::scroll::stamp(self.stamp, now)) {
+            (self.pressed, self.down) = (None, None);
+            return;
+        }
         let hit = self.hit(k, x, y);
         self.pressed = hit.filter(|h| !matches!(h, Hit::Outside));
         // the strong, accent and square keys are felt as they go down (fp-button's press)
@@ -1601,18 +1792,13 @@ impl Recorder {
                 }
             }
         }
-        self.swiped = target.map(|(_, frame)| frame);
         self.swipe.begin(target, device.0, device.1, fp::scroll::stamp(self.stamp, now));
         // a list still moving is caught where it is: that touch presses nothing
         let mut caught = false;
-        let mut drag = drag;
         if matches!(drag, Drag::Scroll | Drag::Edge(true)) {
             let (top, bottom) = self.window();
             self.scroll.resize(bottom - top, self.most_scroll(k));
             caught = self.scroll.down(y, fp::scroll::stamp(self.stamp, now), now);
-            if caught {
-                drag = Drag::Scroll;
-            }
         } else if self.scroll.moving() {
             let at = self.scroll.offset();
             self.scroll.set(at);
@@ -1620,22 +1806,28 @@ impl Recorder {
         if caught {
             self.pressed = None;
             self.swipe.close();
-            self.swiped = None;
         }
         let mut trail = fp::spring::Tracker::default();
-        trail.start(fp::scroll::stamp(self.stamp, now), x, y);
+        let t_us = fp::scroll::stamp(self.stamp, now);
+        trail.start(t_us, x, y);
         if let Drag::Sheet { from, .. } = drag {
             // a sheet on its way is caught where it is
             self.rise.hold(from);
         }
-        let mut from = 0.;
-        if matches!(drag, Drag::Edge(_)) && self.carry.moving() {
-            // a page on its way back is caught where it is
-            self.carry.set(self.carry.value);
-            from = self.carry.value;
+        self.back.none();
+        if matches!(drag, Drag::Edge(_)) {
+            // (a page on its way back is caught by its edge where it is)
+            let at = self.carry.value;
+            self.back = if self.carry.moving() && x >= at && x < at + fp::back::edge() {
+                self.carry.set(at);
+                Swipe::caught(x, y, t_us, at * fp::SCALE)
+            } else {
+                Swipe::down(x, y, t_us)
+            };
         }
-        self.down = Some(Down { x, y, drag, moved: caught, oy: from, trail });
+        self.down = Some(Down { x, y, drag, moved: caught, oy: 0., trail });
         match drag {
+            Drag::Speed if studio::on() => self.s_speed(x, studio::SpeedTouch::Down),
             Drag::Speed => self.speed_at(x),
             Drag::Overview => self.seek(self.overview_at(x)),
             _ => {}
@@ -1703,39 +1895,57 @@ impl Recorder {
                 }
                 changed = true;
             }
+            Drag::Speed if studio::on() => {
+                let begins = !down.moved && dx.abs() > gesture::SLOP;
+                let from = down.x + dx.signum() * gesture::SLOP;
+                down.moved |= begins;
+                if down.moved {
+                    if begins {
+                        self.s_speed(x, studio::SpeedTouch::Begins(from));
+                    }
+                    self.s_speed(x, studio::SpeedTouch::Goes);
+                }
+                changed = true;
+            }
             Drag::Speed => {
                 down.moved = true;
                 self.speed_at(x);
                 changed = true;
             }
-            Drag::Edge(list) => {
-                if !down.moved && dx.hypot(dy) > gesture::SLOP {
-                    if dx > 0. && dx > dy.abs() {
-                        down.moved = true;
-                        self.pressed = None;
-                        // (oy holds where the page was caught; the slop is taken out with it)
-                        down.oy -= gesture::SLOP.min(dx);
-                    } else if list && dy.abs() >= dx.abs() {
-                        // it was the list the finger meant
-                        down.drag = Drag::Scroll;
+            Drag::Edge(list) => match self.back.moved(x, y, t_us) {
+                // (where the page is, the next picture says)
+                Moved::Begins => {
+                    // (on its way back to its place, it waits for the finger where it is)
+                    let at = self.carry.value;
+                    self.back.begins_at(at * fp::SCALE);
+                    self.carry.set(at);
+                    self.scroll.cancel(Instant::now());
+                    down.moved = true;
+                    self.pressed = None;
+                    changed = true;
+                }
+                Moved::Goes => changed = true,
+                // (a list that was caught is the finger's meanwhile)
+                Moved::Not if self.back.may() => match list {
+                    true if down.moved => {
+                        self.scroll.moved(y, t_us);
+                        changed = true;
+                    }
+                    true => self.scroll.sample(y, t_us),
+                    false => {}
+                },
+                Moved::Not if list => {
+                    // it was the list the finger meant
+                    down.drag = Drag::Scroll;
+                    if down.moved || dy.abs() >= dx.abs() {
                         down.moved = true;
                         self.pressed = None;
                         self.scroll.moved(y, t_us);
                         return true;
-                    } else {
-                        down.drag = Drag::None;
                     }
-                } else if list && !down.moved {
-                    self.scroll.sample(y, t_us);
                 }
-                if down.moved && down.drag == Drag::Edge(list) {
-                    // the page follows the finger one to one; leftward it resists
-                    let v = down.oy + dx;
-                    fp::back::detent(self.carry.value, v, W);
-                    self.carry.set(if v < 0. { fp::spring::rubberband(v, W) } else { v });
-                    changed = true;
-                }
-            }
+                Moved::Not => down.drag = Drag::None,
+            },
             Drag::Sheet { from, travel } => {
                 if !down.moved && dy.abs() > gesture::SLOP && dy.abs() > dx.abs() {
                     down.moved = true;
@@ -1758,29 +1968,31 @@ impl Recorder {
 
     fn touch_up(&mut self, k: &Kit, x: f32, y: f32, device: (i32, i32)) {
         let pressed = self.pressed.take();
+        if self.swipe.has_finger() {
+            self.swipe.release(device.0, device.1, fp::scroll::stamp(self.stamp, Instant::now()));
+            return;
+        }
         let Some(mut down) = self.down.take() else { return };
         let now = Instant::now();
         down.trail.add(fp::scroll::stamp(self.stamp, now), x, y);
-        if let Drag::Edge(_) = down.drag {
-            let vx = down.trail.velocity().0;
-            if down.moved {
-                // let go: the page goes on iOS's rule
-                let at = self.carry.value;
-                // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
-                let (leaves, thrown) = fp::back::finish(&down.trail, at / W, W);
-                if leaves {
-                    self.thrown = (thrown.max(0.), at.max(0.));
-                    self.carry.set(0.);
-                    self.act(Hit::Back);
-                } else {
-                    self.carry.to(0., true, vx, now);
-                }
-                return;
+        if let Some(go) = self.back.up(x, y, fp::scroll::stamp(self.stamp, now), violet::frame::time()) {
+            // let go: the page goes on iOS's rule (9 Dec, faceplate interactions.swipeBack, fp::back)
+            self.carry.set(go.at / fp::SCALE);
+            if go.leaves {
+                self.thrown = Some(go);
+                self.carry.set(0.);
+                self.act(Hit::Back);
+            } else {
+                // (or it comes back; caught on its way there and let go still, it goes on)
+                self.carry.release(0., true, go.speed, go.since);
             }
-            if self.carry.value != 0. {
-                // caught on its way back and let go still: it goes on to its place
-                self.carry.to(0., true, 0., now);
-            }
+            return;
+        }
+        if down.drag == Drag::Speed && studio::on() {
+            // (it runs on a little; touched, it goes where it was touched)
+            let how = if down.moved { studio::SpeedTouch::Up(down.trail.velocity().0) } else { studio::SpeedTouch::Tap };
+            self.s_speed(x, how);
+            return self.save();
         }
         if let Drag::Sheet { travel, .. } = down.drag {
             let vy = down.trail.velocity().1;
@@ -1800,14 +2012,14 @@ impl Recorder {
             // caught (or only touched) and let go still: it goes on to its place
             self.rise.throw(false, 0., now);
         }
-        if down.drag == Drag::Scroll && !down.moved {
+        if matches!(down.drag, Drag::Scroll | Drag::Edge(true)) && !down.moved {
             self.scroll.cancel(Instant::now());
         }
         if self.swipe.release(device.0, device.1, fp::scroll::stamp(self.stamp, Instant::now())) {
             return;
         }
         match down.drag {
-            Drag::Scroll if down.moved => {
+            Drag::Scroll | Drag::Edge(true) if down.moved => {
                 // let go, the list runs on by its momentum, or comes back from past an end
                 let now = Instant::now();
                 self.scroll.up(fp::scroll::stamp(self.stamp, now), now);
@@ -1870,6 +2082,7 @@ impl Recorder {
             Hit::Search => self.set_typing(true),
             Hit::Clear => {
                 self.search.clear();
+                self.field.clear();
                 self.scroll.set(0.);
                 self.set_typing(true)
             }
@@ -1924,17 +2137,32 @@ impl Recorder {
                         self.sheet = Sheet::Rename;
                         self.set_typing(false);
                         self.name = self.book.clips[i].title.clone();
-                        self.keyboard = Keyboard::with_action("done");
+                        self.keyboard = Keyboard::with_action("save").leading().travels(violet::keyboard::FOOT_WAY);
+                        self.field.clear();
+                        self.field.at_end();
+                        if studio::on() {
+                            // (it rises with the box over it)
+                            self.keyboard.show();
+                        }
                     }
                     1 => self.trim = Some((0, self.pcm.len())),
-                    2 => self.sheet = Sheet::Options,
+                    2 => {
+                        self.s_options();
+                        self.sheet = Sheet::Options
+                    }
                     3 => {
                         let mut copy = self.book.clips[i].clone();
                         copy.title.push_str(" copy");
                         let said = copy.title.clone();
+                        self.forget_taken();
                         self.book.clips.insert(i + 1, copy);
                         self.save();
                         self.say("Duplicated", &said)
+                    }
+                    _ if studio::on() => {
+                        // (its row goes into the edge once the recordings are there, which keeps it for a while)
+                        self.close_detail();
+                        self.binned = Some(i);
                     }
                     _ => {
                         self.close_detail();
@@ -2008,6 +2236,7 @@ impl Recorder {
                     r.title.push_str(" trim");
                     r.created = violet::time::now_utc();
                     let said = r.title.clone();
+                    self.forget_taken();
                     self.book.clips.insert(i + 1, r);
                     self.open(i);
                     self.say("Saved as new recording", &said)
@@ -2024,6 +2253,7 @@ impl Recorder {
                 }
                 let removed: Vec<_> = self.book.clips.iter().filter(|r| r.deleted && r.seed.is_none()).map(|r| r.source).collect();
                 let before = self.book.clips.clone();
+                self.forget_taken();
                 self.book.clips.retain(|r| !r.deleted);
                 if self.book.save().is_err() {
                     self.book.clips = before;
@@ -2056,13 +2286,13 @@ impl Recorder {
             if key == Key::Go {
                 self.set_typing(false)
             } else {
-                self.keyboard.press(key, &mut self.search, 64);
+                self.field.press(&mut self.keyboard, key, &mut self.search, 64);
                 self.scroll.set(0.);
             }
         } else if key == Key::Go {
             self.rename()
         } else {
-            self.keyboard.press(key, &mut self.name, 80);
+            self.field.press(&mut self.keyboard, key, &mut self.name, 80);
         }
     }
 }
@@ -2108,7 +2338,7 @@ impl Recorder {
     fn print_fixed(&self, h: &mut std::collections::hash_map::DefaultHasher) {
         (self.page, self.pressed, self.typing, &self.search, self.list_print(), self.book.next).hash(h);
         (self.paused, self.finishing, self.stand_in.is_some(), self.capture.is_some()).hash(h);
-        (self.index, self.trim, self.player.is_some(), self.swiped.map(|r| (r.x0, r.y0, r.x1, r.y1))).hash(h);
+        (self.index, self.trim, self.player.is_some()).hash(h);
         if let Some(r) = self.book.clips.get(self.index) {
             (r.speed.to_bits(), r.skip, r.enhance).hash(h);
         }
@@ -2124,7 +2354,10 @@ impl Recorder {
     fn scene_print(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.print_fixed(&mut h);
-        (self.sheet, self.drawn, self.rise.value().to_bits(), self.keyboard.up().to_bits(), self.keyboard_gen, self.on_keys).hash(&mut h);
+        (self.sheet, self.drawn, self.rise.value().to_bits(), self.keyboard.up().to_bits(), self.keyboard_gen, self.on_keys, &self.name, self.ask.is_some()).hash(&mut h);
+        if self.speed.moving() || self.switches.iter().any(|m| m.moving()) {
+            self.at.hash(&mut h);
+        }
         if let Some(n) = &self.notice {
             (&n.heading, &n.message, n.undo).hash(&mut h);
         }
@@ -2142,17 +2375,18 @@ impl Recorder {
         h.finish()
     }
 
-    /// The rows of what moves alone on the page in view: the list's window, or the stage (the
+    /// The rows of what moves alone on the page in view: where the list is seen, or the stage (the
     /// wave, the time, and the overview with its figures while trimming).
     fn loose_rows(&self) -> Rect {
         match self.page {
             Page::Library | Page::Deleted => {
-                let (top, bottom) = self.window();
+                let (top, bottom) = self.sight();
                 rows(fp::px(top), fp::px(bottom))
             }
             Page::Live | Page::Detail => {
                 let st = self.stage();
-                let foot = st.overview.map_or(st.clock + fp::t().readout_lg.line, |y| y + size::CONTROL_MD + layout::STACK_SM + fp::t().data.line);
+                let clock = if studio::on() { studio::clock_style().line } else { fp::t().readout_lg.line };
+                let foot = st.overview.map_or(st.clock + clock, |y| y + size::CONTROL_MD + layout::STACK_SM + 20.);
                 rows(fp::px(st.wave) - 2, fp::px(foot) + 4)
             }
         }
@@ -2163,13 +2397,19 @@ impl Recorder {
         if !(self.page == Page::Library && self.offer.playing()) {
             return None;
         }
-        let (top, bottom) = self.window();
-        let film = fp::parts::offer_film(layout::MARGIN, top - fp::snap(self.scroll.offset()));
+        let film = fp::parts::offer_film(layout::MARGIN, self.window().0 - fp::snap(self.scroll.offset()));
+        let (top, bottom) = self.sight();
         Some(rows(film.y0, film.y1).intersect(rows(fp::px(top), fp::px(bottom))))
     }
 
     /// The rows the menu takes where its movement has it now.
     fn menu_rows(&self, k: &Kit) -> Option<Rect> {
+        if studio::on() {
+            let p = self.pour.as_ref()?;
+            let ([_, a, _, h], [_, top, _, high]) = (p.key.at, p.card.at);
+            // (it is a little too large once, and so is the key as it goes back into that)
+            return Some(rows(fp::px(a.min(top) - 6.0), fp::px((a + h).max(top + high) + 8.0)));
+        }
         let (scale, _) = self.pop.frame(self.at)?;
         let (x, y, w, h) = self.menu_frame(k);
         let plate = fp::bounds(x, y, w, h);
@@ -2185,12 +2425,24 @@ impl Recorder {
     fn frame(&self, cv: &mut Canvas, page: &mut Canvas, k: &Kit, fonts: &Fonts, held: &mut Held) -> Option<Rect> {
         let whole = Rect::new(0, 0, cv.w as i32, cv.h as i32);
         let print = self.scene_print();
-        let pop = self.pop.frame(self.at);
+        let pop = if studio::on() { self.pour.as_ref().map(|p| (p.body().at[2] + p.key_size(), p.clear().0)) } else { self.pop.frame(self.at) };
         let menu = self.menu_rows(k);
         let scroll = fp::snap(self.scroll.offset());
         let swiping = self.swipe.engaged();
         let mut show = Rect::new(0, 0, 0, 0);
-        if let (Some(share), true, None) = (self.sheet_share(), self.rise.moving(), pop) {
+        if let Some((_, ask)) = &self.ask {
+            // (what is asked stands over the page as that was; nothing else of it is seen while the box stands)
+            if self.asks || held.print != Some(print) {
+                let under = self.page_print();
+                if held.under != Some(under) {
+                    self.paint_page(page, k);
+                    held.under = Some(under);
+                }
+                cv.px.copy_from_slice(&page.px);
+                ask.draw(cv, &k.f);
+                show = whole;
+            }
+        } else if let (Some(share), true, None) = (self.sheet_share(), self.rise.moving(), pop) {
             // a sheet on its way: the page under it is drawn once, then put on the screen with
             // the scrim in the one pass that copies it (perf-6)
             let under = self.page_print();
@@ -2199,7 +2451,12 @@ impl Recorder {
                 self.paint_page(page, k);
                 held.under = Some(under);
             }
-            kit::scrim_over(cv, page, 1. - share);
+            if studio::on() {
+                cv.px.copy_from_slice(&page.px);
+                fp::afar::over(cv, 1. - share);
+            } else {
+                kit::scrim_over(cv, page, 1. - share);
+            }
             self.paint_over(cv, k, fonts, false);
             show = whole;
         } else if held.print != Some(print) {
@@ -2222,6 +2479,9 @@ impl Recorder {
             } else if self.wave_t != held.t {
                 show = show.union(self.loose_rows());
             }
+            if let Some(caret) = self.caret {
+                show = show.union(caret);
+            }
             if pop != held.pop {
                 show = show.union(menu.unwrap_or(Rect::new(0, 0, 0, 0))).union(held.menu.unwrap_or(Rect::new(0, 0, 0, 0)));
             }
@@ -2240,6 +2500,17 @@ impl Recorder {
 
     /// One event from the system. True when something on the screen may have changed.
     fn event(&mut self, k: &Kit, event: &violet::Event) -> bool {
+        if self.ask.is_some() && matches!(event.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
+            self.s_answer(event.kind, event.x as f32 / fp::SCALE, event.y as f32 / fp::SCALE, event.t_us);
+            return true;
+        }
+        let changed = self.happens(k, event);
+        if studio::on() && matches!(self.sheet, Sheet::Trim | Sheet::Erase) {
+            self.s_ask(k);
+        }
+        changed
+    }
+    fn happens(&mut self, k: &Kit, event: &violet::Event) -> bool {
         if event.kind == device::LIFECYCLE {
             if event.focus_gained() {
                 self.active = true;
@@ -2261,7 +2532,7 @@ impl Recorder {
             let touch = matches!(event.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP);
             if touch && (self.on_keys || (event.kind == device::TOUCH_DOWN && event.y >= violet::keyboard::TOP)) {
                 self.on_keys = event.kind != device::TOUCH_UP;
-                let written = if self.sheet == Sheet::Rename { self.name.clone() } else { self.search.clone() };
+                let written = self.field.before(self.written()).to_string();
                 for key in self.keyboard.touch(event.kind, event.x, event.y, &written) {
                     self.type_key(key);
                 }
@@ -2270,6 +2541,23 @@ impl Recorder {
             }
             if let Some(key) = violet::keyboard::from_event(event) {
                 self.type_key(key);
+                self.keyboard_gen += 1;
+                return true;
+            }
+            // (a finger on what is written, on its menu or on what is taken of it)
+            let (x, y) = (event.x as f32 / fp::SCALE, event.y as f32 / fp::SCALE);
+            // (the cross at its end is a key of its own)
+            let (left, wide) = if self.sheet == Sheet::Rename { studio::NAME_AT } else { (fp::studio::EDGE, fp::kit::W) };
+            let cross = event.kind == device::TOUCH_DOWN && !self.written().is_empty() && fp::kit::clears(left, wide, x);
+            if cross && studio::on() && self.sheet == Sheet::Rename && fp::snap(self.s_sheet_top(Sheet::Rename)) + studio::NAME_FIELD <= y {
+                self.name.clear();
+                self.field.clear();
+                self.keyboard_gen += 1;
+                return true;
+            }
+            let text = if self.sheet == Sheet::Rename { &mut self.name } else { &mut self.search };
+            if touch && studio::on() && !cross && self.field.touch(text, event.kind, x, y).is_some() {
+                (self.down, self.pressed) = (None, None);
                 self.keyboard_gen += 1;
                 return true;
             }
@@ -2291,7 +2579,144 @@ impl Recorder {
     }
 }
 
+/// A page that arrives or leaves: where it stands (device px), from the right or from below,
+/// arriving or leaving, and the page it came from.
+struct Arriving {
+    pos: Glide,
+    from_right: bool,
+    opening: bool,
+    from: Page,
+}
+
+/// The pages that move, as the loop keeps them: one that arrives or leaves, or one from the right
+/// that a finger draws back. They move as pictures, which are drawn only when what they show changes.
+struct Turns {
+    /// The page in view as a picture of its own: what a slide or a carry moves, and what a moving
+    /// sheet stands over (otherwise every frame is drawn straight on the screen's surface, perf-4);
+    /// and what it shows while it moves.
+    page: Canvas,
+    print: Option<(u64, u64)>,
+    /// The page shown last.
+    shown: Page,
+    arriving: Option<Arriving>,
+    /// The page the one that arrives moves over, or the one that leaves.
+    shot: Canvas,
+    /// The recordings, under a page from the right: drawn before a finger wants them.
+    under: Canvas,
+    ready: Ready<u64>,
+    held: Held,
+}
+
+impl Turns {
+    fn new(app: &Recorder) -> Turns {
+        let new = || Canvas::new(violet::W, violet::H);
+        Turns { page: new(), print: None, shown: app.page, arriving: None, shot: new(), under: new(), ready: Ready::default(), held: Held::default() }
+    }
+
+    /// The picture of `now`, on the screen surface `cv`; which rows to show, if anything of it is new.
+    fn picture(&mut self, app: &mut Recorder, cv: &mut Canvas, k: &Kit, fonts: &Fonts, now: Instant) -> Option<Rect> {
+        let whole = Rect::new(0, 0, cv.w as i32, cv.h as i32);
+        if app.page != self.shown {
+            // going deeper arrives from the right, a task from the bottom; leaving retraces it
+            let from_right = !(app.page == Page::Live || self.shown == Page::Live);
+            let opening = self.shown == Page::Library;
+            let far = if from_right { cv.w } else { cv.h } as f32;
+            match self.arriving.as_mut().filter(|a| a.from == app.page && a.from_right == from_right) {
+                // sent back while it still moves: the same movement turns with the speed it
+                // has, and the page that was drawn live becomes the picture
+                Some(a) => {
+                    std::mem::swap(&mut self.shot, &mut self.page);
+                    (a.opening, a.from) = (!a.opening, self.shown);
+                    match (a.opening, from_right) {
+                        (false, true) => a.pos.leave(far, 0., now),
+                        (opening, _) => a.pos.to(if opening { 0. } else { far }, opening, 0., now),
+                    }
+                }
+                // one movement for all that opens and closes (spring::Glide), from rest; a
+                // page drawn back and let go leaves from where the finger left it, at the
+                // hand's speed; and over the glass's side it goes at a pace, and is gone there
+                None => {
+                    let thrown = app.thrown.take().filter(|_| from_right && !opening);
+                    // (the picture of what was shown: the page alone if a finger carried it)
+                    if self.print.is_some() { std::mem::swap(&mut self.shot, &mut self.page) } else { self.shot.copy_rows(cv, 0, cv.h as i32) }
+                    let at = thrown.map_or(app.carry.value * fp::SCALE, |go| go.at).clamp(0., far);
+                    app.carry.set(0.);
+                    let mut pos = Glide::at(if opening { far } else { at });
+                    match thrown {
+                        Some(go) => pos.leave(far, go.speed * fp::SCALE, go.since),
+                        None if from_right && !opening => pos.leave(far, 0., now),
+                        None => pos.to(if opening { 0. } else { far }, opening, 0., now),
+                    }
+                    self.arriving = Some(Arriving { pos, from_right, opening, from: self.shown });
+                }
+            }
+            self.shown = app.page;
+            self.print = None;
+        }
+        if let Some(a) = self.arriving.take_if(|a| a.opening && a.from_right && app.back.has()) {
+            // (a finger takes a page that is still on its way in: that waits for it where it is)
+            app.back.begins_at(a.pos.value);
+        }
+        if let Some(at) = app.back.picture(now) {
+            // (a finger has it: it is where that was at this picture's own moment)
+            app.carry.set(at / fp::SCALE);
+        }
+        let carried = app.carried();
+        if self.arriving.is_none() && carried.is_none() {
+            self.print = None;
+            return app.frame(cv, &mut self.page, k, fonts, &mut self.held);
+        }
+        self.held = Held::default();
+        // the page in view, as a picture: drawn whole, or only what moves alone on it (the wave)
+        let print = (app.scene_print(), app.page_print());
+        if self.print != Some(print) {
+            if self.print.is_some_and(|p| p.0 == print.0) {
+                self.page.set_clip(app.loose_rows());
+            }
+            app.draw(&mut self.page, k, fonts);
+            self.page.reset_clip();
+            self.print = Some(print);
+        }
+        match &mut self.arriving {
+            Some(a) => {
+                a.pos.advance(now);
+                let (under, pane) = if a.opening { (&self.shot, &self.page) } else { (&self.page, &self.shot) };
+                kit::slide(cv, &under.px, &pane.px, a.pos.value, a.from_right);
+                if !a.pos.moving() {
+                    self.arriving = None;
+                    cv.copy_rows(&self.page, 0, cv.h as i32);
+                    app.bin_goes(k);
+                }
+            }
+            None => {
+                // the page where the finger has it, over the recordings
+                self.ready.whole(&mut self.under, app.under_print(), |cv| app.draw_under(cv, k, fonts));
+                kit::slide(cv, &self.under.px, &self.page.px, carried.unwrap_or(0.) * fp::SCALE, true);
+            }
+        }
+        Some(whole)
+    }
+
+    /// While nothing moves: a part of the recordings under a page from the right, so that a finger
+    /// that draws it back need not wait for them. True: there may be more of it to draw.
+    fn ahead(&mut self, app: &mut Recorder, k: &Kit, fonts: &Fonts) -> bool {
+        if !matches!(app.page, Page::Deleted | Page::Detail) || app.page != self.shown || app.down.is_some() || self.arriving.is_some() || app.carried().is_some() {
+            return false;
+        }
+        self.ready.more(&mut self.under, app.under_print(), |cv| app.draw_under(cv, k, fonts))
+    }
+
+    /// The look may have changed, or the application comes back: everything is drawn anew.
+    fn forget(&mut self) {
+        (self.held, self.print) = (Held::default(), None);
+        self.ready.gone();
+    }
+}
+
 fn main() {
+    // (white in the light, in the tones of the look that is worn; in the dark every grey for the dark's)
+    fp::look::dark_by_exchange();
+    fp::look::by_day();
     let mut screen = Screen::open().expect("display");
     let mut cv = screen.canvas();
     let input = violet::events().expect("input");
@@ -2305,114 +2730,32 @@ fn main() {
         return;
     };
     let mut app = Recorder::new(book, stand_in_asked(std::env::var("VIOLET_RECORDER_INPUT").ok().as_deref()));
-    // the page as a picture of its own: what a slide or a carry moves, and what a moving sheet
-    // stands over (otherwise every frame is drawn straight on the screen's surface, perf-4)
-    let mut page = Canvas::new(cv.w, cv.h);
-    let mut shown = app.page;
-    // a page that arrives or leaves: where the moving one stands, from the right or from
-    // below, arriving or leaving, and the page it came from; the picture it moves over (or
-    // the one leaving) is kept in `shot`, one buffer for every slide
-    let mut arriving: Option<(Glide, bool, bool, Page)> = None;
-    let mut shot: Vec<u32> = Vec::new();
-    // a page from the right drawn back by its edge: the page under it, drawn once per drag
-    let mut under: Option<Canvas> = None;
-    let mut carry_shown = false;
+    let mut turns = Turns::new(&app);
     let mut dirty = true;
-    let mut held = Held::default();
     println!("recorder: ready");
     loop {
         // everything is brought to the instant of the frame to be drawn, on the panel's grid
         // (diag-perf M1), whatever moment the loop woke at
         let now = violet::frame::time();
         dirty |= app.tick(now);
-        if app.swipe.animating() {
-            if let Some(i) = app.swipe.advance() {
-                app.delete_clip(i);
-            }
-            dirty = true;
-        }
+        dirty |= app.step_taken(&k, now);
         // a frame is drawn once per frame of the panel, when it is due, never once per event
         // (perf-4: events that came faster than frames queued up and the list fell behind)
         let mut wait = None;
-        if app.active && (dirty || arriving.is_some()) {
+        if app.active && (dirty || turns.arriving.is_some() || app.back.wants()) {
             let due = violet::frame::due();
             if due.is_zero() {
-                let mut fresh = false;
-                if app.page != shown {
-                    // going deeper arrives from the right, a task from the bottom; leaving retraces it
-                    let from_right = !(app.page == Page::Live || shown == Page::Live);
-                    let opening = shown == Page::Library;
-                    let far = if from_right { cv.w } else { cv.h } as f32;
-                    match arriving.as_mut().filter(|(_, right, _, from)| *from == app.page && *right == from_right) {
-                        // sent back while it still moves: the same movement turns with the speed it
-                        // has, and the page that was drawn live becomes the picture
-                        Some((pos, _, opening, from)) => {
-                            shot.copy_from_slice(&page.px);
-                            *opening = !*opening;
-                            *from = shown;
-                            pos.to(if *opening { 0. } else { far }, *opening, 0., now);
-                        }
-                        // one movement for all that opens and closes (spring::Glide), from rest; a
-                        // page drawn back and let go leaves from where the finger left it, at the
-                        // hand's speed
-                        None => {
-                            let (speed, carried_to) = app.take_thrown();
-                            // the picture of what was shown: the page alone if a finger carried it
-                            let was = if carry_shown { &page.px } else { &cv.px };
-                            shot.resize(was.len(), 0);
-                            shot.copy_from_slice(was);
-                            let mut pos = Glide::at(if opening { far } else { (carried_to * fp::SCALE).clamp(0., far) });
-                            pos.to(if opening { 0. } else { far }, opening, if opening { 0. } else { speed * fp::SCALE }, now);
-                            arriving = Some((pos, from_right, opening, shown));
-                        }
-                    }
-                    shown = app.page;
-                    fresh = true;
-                    carry_shown = false;
-                }
-                let carried = app.carried();
-                if arriving.is_some() || carried.is_some() {
-                    // a page in a slide or carried by a finger: drawn as a picture, moved
-                    if dirty || fresh || carried.is_some() {
-                        app.draw(&mut page, &k, &fonts);
-                    }
-                    held = Held::default();
-                    match &mut arriving {
-                        Some((pos, from_right, opening, _)) => {
-                            pos.advance(now);
-                            if *opening {
-                                kit::slide(&mut cv, &shot, &page.px, pos.value.round() as i32, *from_right)
-                            } else {
-                                kit::slide(&mut cv, &page.px, &shot, pos.value.round() as i32, *from_right)
-                            }
-                            if !pos.moving() {
-                                arriving = None;
-                                cv.px.copy_from_slice(&page.px);
-                            }
-                        }
-                        None => {
-                            // the page where the finger has it, over the recordings
-                            let under = under.get_or_insert_with(|| Canvas::new(cv.w, cv.h));
-                            if !carry_shown {
-                                app.draw_under(under, &k, &fonts);
-                                carry_shown = true;
-                            }
-                            kit::slide(&mut cv, &under.px, &page.px, (carried.unwrap_or(0.) * fp::SCALE).round() as i32, true);
-                        }
-                    }
-                    screen.show_all(&cv);
-                } else {
-                    carry_shown = false;
-                    if let Some(r) = app.frame(&mut cv, &mut page, &k, &fonts, &mut held) {
-                        screen.show(&cv, r);
-                    }
+                if let Some(r) = turns.picture(&mut app, &mut cv, &k, &fonts, now) {
+                    screen.show(&cv, r);
                 }
                 dirty = false;
             } else {
                 wait = Some(due);
             }
         }
-        let wait = wait.or_else(|| if arriving.is_some() { Some(violet::frame::due()) } else { app.rest() });
+        let wait = wait.or_else(|| if app.active && turns.arriving.is_some() { Some(Duration::ZERO) } else { app.rest() });
+        // (nothing moves: the recordings under a page are drawn ahead, a part a turn)
+        let wait = if app.active && wait != Some(Duration::ZERO) && !dirty && turns.ahead(&mut app, &k, &fonts) { Some(Duration::ZERO) } else { wait };
         let first = match wait {
             Some(wait) => match input.recv_timeout(wait) {
                 Ok(e) => e,
@@ -2434,7 +2777,7 @@ fn main() {
         }
         if refocused || !app.active {
             // (the look may have changed: the next frame is drawn whole)
-            held = Held::default();
+            turns.forget();
         }
     }
 }
@@ -2445,6 +2788,7 @@ mod tests {
     use violet::faceplate::look::{settings_from, wear};
 
     fn app() -> Recorder {
+        kit::alone();
         wear(settings_from(&[]));
         Recorder::new(Library::examples(1_796_000_000), None)
     }
@@ -2471,8 +2815,8 @@ mod tests {
     /// comes back up with the hand when let go short, and goes when thrown past half its way.
     #[test]
     fn a_sheet_follows_the_finger_down_and_is_thrown_away() {
-        // (the look as it is: wearing one here would race the tests that wear their own)
-        let (mut app, k) = (Recorder::new(Library::examples(1_796_000_000), None), Kit::load());
+        kit::alone();
+        let (k, mut app) = (Kit::load(), Recorder::new(Library::examples(1_796_000_000), None));
         app.page = Page::Detail;
         app.sheet = Sheet::Options;
         let now = Instant::now();
@@ -2518,8 +2862,7 @@ mod tests {
     /// out), glides back when let go short, and drawn far, it is the way back to the list.
     #[test]
     fn a_page_from_the_right_is_drawn_back_by_its_edge() {
-        // (the look as it is: wearing one here would race the tests that wear their own)
-        let (mut app, k) = (Recorder::new(Library::examples(1_796_000_000), None), Kit::load());
+        let (k, mut app) = (Kit::load(), Recorder::new(Library::examples(1_796_000_000), None));
         app.page = Page::Deleted;
         let d = |v: f32| (v * fp::SCALE) as i32;
         let at = |app: &mut Recorder, kind: u16, x: f32, ms: u64| {
@@ -2534,7 +2877,9 @@ mod tests {
         };
         at(&mut app, device::TOUCH_DOWN, 6., 0);
         at(&mut app, device::TOUCH_MOVE, 50., 16);
-        assert_eq!(app.carried(), Some(34.));
+        assert!(app.carried().is_some());
+        // (the finger has been there for long: its picture says where the page is)
+        assert!((app.back.picture(Instant::now()).unwrap() / fp::SCALE - fp::back::along(44.)).abs() < 0.01);
         at(&mut app, device::TOUCH_UP, 51., 400);
         assert!(app.carry.moving() && app.carry.target == 0. && app.page == Page::Deleted);
         at(&mut app, device::TOUCH_DOWN, 6., 1000);
@@ -2543,8 +2888,135 @@ mod tests {
         }
         at(&mut app, device::TOUCH_UP, 250., 1064);
         assert_eq!(app.page, Page::Library);
-        let (speed, from) = app.take_thrown();
-        assert!(speed > 1000. && from > 200., "{speed} {from}");
+        let go = app.thrown.take().unwrap();
+        assert!(go.speed > 1000. && go.leaves, "{go:?}");
+    }
+
+    /// Recorder with a page open, as its loop runs it (violet::faceplate::swiped).
+    struct Runs {
+        app: Recorder,
+        turns: Turns,
+        k: Kit,
+        fonts: Fonts,
+        cv: Canvas,
+        dirty: bool,
+    }
+    impl Runs {
+        fn new(page: Page) -> Runs {
+            let (k, fonts) = (Kit::load(), Fonts::load());
+            let mut app = Recorder::new(Library::examples(1_796_000_000), None);
+            app.book.clips[1].deleted = true;
+            if page == Page::Detail { app.open(0) } else { app.page = page }
+            app.notice = None;
+            let (mut turns, mut cv) = (Turns::new(&app), Canvas::new(violet::W, violet::H));
+            turns.picture(&mut app, &mut cv, &k, &fonts, Instant::now());
+            while turns.ahead(&mut app, &k, &fonts) {}
+            Runs { app, turns, k, fonts, cv, dirty: false }
+        }
+    }
+    impl fp::swiped::Page for Runs {
+        fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64, _: Instant) {
+            self.dirty |= self.app.event(&self.k, &violet::Event { t_us, kind, code: 0, x, y, value: 0 });
+        }
+        fn picture(&mut self, now: Instant) -> Option<f32> {
+            self.dirty |= self.app.tick(now);
+            if std::mem::take(&mut self.dirty) || self.turns.arriving.is_some() || self.app.back.wants() {
+                self.turns.picture(&mut self.app, &mut self.cv, &self.k, &self.fonts, now);
+            }
+            self.turns.arriving.as_ref().map(|a| a.pos.value).or(self.app.carried().map(|c| c * fp::SCALE))
+        }
+        fn wants(&self) -> bool {
+            self.dirty || self.turns.arriving.is_some() || self.app.rest() == Some(Duration::ZERO)
+        }
+        fn glass(&self) -> &Canvas {
+            &self.cv
+        }
+        fn whole(&mut self) -> Canvas {
+            let mut c = Canvas::new(violet::W, violet::H);
+            self.app.paint(&mut c, &self.k, &self.fonts);
+            c
+        }
+    }
+
+    /// While one looks for something nothing moves but the caret, and only that is drawn: the picture is the one of a whole frame.
+    #[test]
+    fn the_caret_of_the_search_goes_and_comes() {
+        in_both_looks(|_| {
+            let mut p = Runs::new(Page::Library);
+            p.app.typing = true;
+            p.app.keyboard.stand();
+            // (what finds nothing has a film of its own)
+            p.app.search = p.app.book.clips[0].title.chars().take(3).collect();
+            let (mut app, mut turns, mut parts) = (p.app, p.turns, 0);
+            let mut cv = p.cv;
+            turns.picture(&mut app, &mut cv, &p.k, &p.fonts, violet::frame::time());
+            violet::still::only_the_caret_moves(&mut cv, |cv| {
+                let now = violet::frame::time();
+                let draws = app.tick(now);
+                if draws {
+                    let shown = turns.picture(&mut app, cv, &p.k, &p.fonts, now);
+                    parts += usize::from(shown.is_some_and(|r| r.width() < 20));
+                }
+                draws
+            });
+            assert!(parts >= 4, "only it is drawn: {parts}");
+            let mut whole = Canvas::new(violet::W, violet::H);
+            app.paint(&mut whole, &p.k, &p.fonts);
+            assert!(violet::still::differs(&whole, whole.bounds(), &cv, (0, 0)).is_none_or(|(n, _)| n < 6 * 60));
+        });
+    }
+
+    /// `test` is gone through in the system's look and in the phone's own (it has the look for itself: `kit::alone`).
+    fn in_both_looks(test: impl Fn(&str)) {
+        kit::alone();
+        for (name, look) in [("faceplate", &[][..]), ("phone", fp::look::PHONE_BASE)] {
+            wear(settings_from(look));
+            test(name);
+        }
+        wear(settings_from(&[]));
+    }
+
+    /// 27 December: a page goes with the finger as even as the pictures come, rests where it rests and is drawn no more meanwhile, goes on as it went when it is let go, is
+    /// gone soon, and nothing of it is seen after that. (SWIPES=DIR: as pictures.)
+    #[test]
+    fn a_page_goes_with_the_finger_as_even_as_the_pictures_come() {
+        in_both_looks(|look| {
+            for page in [Page::Deleted, Page::Detail] {
+                let name = format!("recorder-{look}-{page:?}").to_lowercase();
+                fp::swiped::goes_back(|| Runs::new(page), &name, 6., 400.);
+                fp::swiped::comes_back(|| Runs::new(page), &format!("{name}-stays"), 6., 400.);
+            }
+        });
+    }
+
+    /// A page goes back from anywhere on it (27 December, the owner: "universally in place"), but not from what is pushed sideways itself: the waveform, and the bar and handles of a trim. And a
+    /// finger that goes across a row of the first page opens nothing.
+    #[test]
+    fn a_page_goes_back_from_anywhere_but_the_waveform() {
+        in_both_looks(|_| goes_back_from_anywhere_but_the_waveform());
+    }
+    fn goes_back_from_anywhere_but_the_waveform() {
+        fp::swiped::from_anywhere(|| Runs::new(Page::Deleted), "recorder-deleted", &[(6., 420.), (100., 170.), (150., 330.), (200., 745.)]);
+        fp::swiped::from_anywhere(|| Runs::new(Page::Detail), "recorder-detail", &[(6., 420.), (120., 160.), (200., 650.), (100., 745.)]);
+        fp::swiped::but_not_from(|| Runs::new(Page::Detail), "recorder-detail", &[(150., 420.)]);
+        let trims = || {
+            let mut p = Runs::new(Page::Detail);
+            p.app.trim = Some((0, p.app.pcm.len()));
+            p
+        };
+        let bar = trims().app.stage().overview.unwrap() + 20.;
+        fp::swiped::but_not_from(trims, "recorder-trims", &[(100., 380.), (120., bar), (W - layout::INSET - 100., bar)]);
+        let mut p = Runs::new(Page::Library);
+        let (top, _) = p.app.window();
+        let y = top + p.app.place(&p.k).1.unwrap() + 20.;
+        assert_eq!(p.app.hit(&p.k, 160., y), Some(Hit::Deleted));
+        for by in [130., -45., 0.] {
+            for i in 0..=10u64 {
+                let kind = if i == 0 { device::TOUCH_DOWN } else if i == 10 { device::TOUCH_UP } else { device::TOUCH_MOVE };
+                p.app.event(&p.k, &violet::Event { t_us: 1_000 + 16_000 * i, kind, code: 0, x: fp::px(160. + by * i as f32 / 10.), y: fp::px(y), value: 0 });
+            }
+            assert_eq!(p.app.page, if by == 0. { Page::Deleted } else { Page::Library }, "by {by}");
+        }
     }
 
     #[test]
@@ -2610,6 +3082,7 @@ mod tests {
 
     #[test]
     fn the_keys_carry_a_word_or_their_icon_alone() {
+        kit::alone();
         wear(settings_from(&[]));
         assert_eq!(word("Record"), "Record");
         wear(settings_from(&[("recKeys", "icons")]));
@@ -2733,7 +3206,7 @@ mod tests {
         assert!(app.typing);
         // (handoff/screens/notes-typing.json, 2 December: the key 48 high, 8 above the keyboard, the
         // window 4 above the key; the keyboard is the iPhone's since 9 December, 229.55 high)
-        let key = 800.0 - violet::keyboard::HEIGHT - 8.0 - 48.0;
+        let key = 800.0 - violet::keyboard::HEIGHT - 12.0 - 48.0;
         assert_eq!((app.deck_row(), app.record_frame()), (key, (key, 48.)));
         assert_eq!(app.window().1, key - 4.0);
         // typing writes into the field, and the action key puts the keyboard away
@@ -2746,6 +3219,7 @@ mod tests {
 
     /// Sixteen recordings: a list longer than its window.
     fn many() -> Recorder {
+        kit::alone();
         wear(settings_from(&[]));
         let mut book = Library::examples(1_796_000_000);
         for i in 0..14 {
@@ -2761,6 +3235,7 @@ mod tests {
     }
 
     /// The frame `frame` drew is the frame drawn whole, pixel for pixel.
+    #[track_caller]
     fn as_whole(app: &Recorder, cv: &Canvas, k: &Kit, fonts: &Fonts) {
         let mut whole = Canvas::new(cv.w, cv.h);
         app.paint(&mut whole, k, fonts);
@@ -2827,6 +3302,378 @@ mod tests {
             as_whole(&app, &cv, &k, &fonts);
         }
         assert!(app.swipe.engaged() && shown_rows > 0 && shown_rows < violet::H as i32, "{shown_rows}");
+    }
+
+    /// A recording is pushed to the left and goes under the edge of the glass, the others close up, and it lies in Recently deleted; pulled out of there it is in its place again, to the bit. Every frame draws only the rows of the list, the same as drawn whole. RECORDER_SHOTS=DIR: as pictures, as it
+    /// looks on the phone (this test alone, since the look is one for all of them).
+    #[test]
+    fn a_recording_pushed_under_the_edge_can_be_had_back() {
+        let (mut app, k, fonts) = (many(), Kit::load(), Fonts::load());
+        let dir = std::env::var("RECORDER_SHOTS").ok();
+        if dir.is_some() {
+            kit::alone();
+            wear(settings_from(fp::look::PHONE_BASE));
+        }
+        let (mut cv, mut page, mut held) = (Canvas::new(violet::W, violet::H), Canvas::new(violet::W, violet::H), Held::default());
+        let (mut now, mut n) = (Instant::now(), 0u64);
+        let y = app.window().0 + 2.5 * (bar_height() + layout::SEAM);
+        let mut frame = |app: &mut Recorder, touch: Option<(u16, f32)>| -> i32 {
+            now += Duration::from_micros(16_667);
+            n += 1;
+            violet::frame::stands_at(Some(now));
+            if let Some((kind, x)) = touch {
+                app.event(&k, &violet::Event { t_us: fp::back::touch_time(now - Duration::from_millis(2)), kind, code: 0, x: fp::px(x), y: fp::px(y), value: 0 });
+            }
+            app.tick(now);
+            // (where the library cannot be written, as in this test, a notice says so)
+            app.notice = None;
+            app.step_taken(&k, now);
+            let shown = app.frame(&mut cv, &mut page, &k, &fonts, &mut held).map_or(0, |r| r.height());
+            as_whole(app, &cv, &k, &fonts);
+            violet::frame::stands_at(None);
+            if let Some(dir) = &dir {
+                let mut out = b"P6 720 1600 255\n".to_vec();
+                out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                std::fs::write(format!("{dir}/{n:03}.ppm"), out).unwrap();
+            }
+            shown
+        };
+        frame(&mut app, None);
+        let all = app.list(false);
+        let third = all[2];
+        frame(&mut app, Some((device::TOUCH_DOWN, 320.)));
+        for i in 1..=16 {
+            let rows = frame(&mut app, Some((device::TOUCH_MOVE, 320. - 9.5 * i as f32)));
+            // (once more all of it: the row under the finger is not pressed any more. On the phone the list is all of the page)
+            assert!(i < 3 || dir.is_some() || rows < violet::H as i32, "only the list is drawn again");
+        }
+        frame(&mut app, Some((device::TOUCH_UP, 168.)));
+        for _ in 0..70 {
+            frame(&mut app, None);
+        }
+        assert!(app.book.clips[third].deleted && app.list(false).len() == all.len() - 1 && app.list(true) == [third]);
+        assert!(app.swipe.due().is_some() && app.rest().is_some_and(|d| d > Duration::from_secs(4)), "the loop sleeps until it sinks");
+        // a tap on another row opens that one, and the edge keeps what it has
+        assert!(app.hit(&k, 180., y) == Some(Hit::Bar(all[3])));
+        frame(&mut app, Some((device::TOUCH_DOWN, 10.)));
+        for i in 1..=16 {
+            frame(&mut app, Some((device::TOUCH_MOVE, 10. + 13. * i as f32)));
+        }
+        frame(&mut app, Some((device::TOUCH_UP, 218.)));
+        for _ in 0..70 {
+            frame(&mut app, None);
+        }
+        assert!(app.list(false) == all && app.deleted_count() == 0 && !app.swipe.engaged() && app.swipe.due().is_none());
+        // two of them, one after the other into the same place, and both back
+        let mut goes = |app: &mut Recorder, from: f32, by: f32| {
+            frame(app, Some((device::TOUCH_DOWN, from)));
+            for i in 1..=16 {
+                frame(app, Some((device::TOUCH_MOVE, from + by * i as f32 / 16.)));
+            }
+            frame(app, Some((device::TOUCH_UP, from + by)));
+            for _ in 0..70 {
+                frame(app, None);
+            }
+        };
+        goes(&mut app, 320., -152.);
+        goes(&mut app, 320., -152.);
+        assert!(app.taken == [third, all[3]] && app.list(false).len() == all.len() - 2);
+        goes(&mut app, 10., 208.);
+        assert!(app.taken == [third] && app.list(false).len() == all.len() - 1 && app.swipe.due().is_some());
+        goes(&mut app, 10., 208.);
+        assert!(app.taken.is_empty() && app.list(false) == all && app.swipe.is_empty());
+        // the application leaves the glass while a row goes: it is gone, and the edge still has it
+        frame(&mut app, Some((device::TOUCH_DOWN, 320.)));
+        for i in 1..=8 {
+            frame(&mut app, Some((device::TOUCH_MOVE, 320. - 20. * i as f32)));
+        }
+        frame(&mut app, Some((device::TOUCH_UP, 160.)));
+        app.let_go();
+        assert!(app.book.clips[third].deleted && app.swipe.due().is_some());
+        // a recording is made or taken away for good: what stands where is another matter then
+        app.forget_taken();
+        assert!(app.swipe.due().is_none() && app.book.clips[third].deleted);
+    }
+
+    /// The phone's own look, on its loop's clock: a finger, and the pictures as the loop draws them (rows of what moved, the same as drawn whole).
+    struct Hand {
+        app: Recorder,
+        k: Kit,
+        fonts: Fonts,
+        turns: Turns,
+        cv: Canvas,
+        now: Instant,
+        n: u64,
+        film: Option<Vec<u8>>,
+    }
+    impl Hand {
+        fn new(change: impl FnOnce(&mut Library)) -> Hand {
+            kit::alone();
+            wear(settings_from(fp::look::PHONE_BASE));
+            let mut book = Library::examples(1_796_000_000);
+            change(&mut book);
+            let app = Recorder::new(book, None);
+            let turns = Turns::new(&app);
+            Hand { app, k: Kit::load(), fonts: Fonts::load(), turns, cv: Canvas::new(violet::W, violet::H), now: Instant::now(), n: 0, film: None }
+        }
+        fn frames(&mut self, many: usize) {
+            for _ in 0..many {
+                self.now += Duration::from_micros(16_667);
+                self.n += 1;
+                violet::frame::stands_at(Some(self.now));
+                self.app.tick(self.now);
+                self.app.step_taken(&self.k, self.now);
+                self.turns.picture(&mut self.app, &mut self.cv, &self.k, &self.fonts, self.now);
+                violet::frame::stands_at(None);
+                // (every second pixel of every second row)
+                if let Some(film) = &mut self.film {
+                    film.extend((0..800).flat_map(|y| (0..360).map(move |x| (x, y))).flat_map(|(x, y)| { let p = self.cv.px[2 * y * violet::W + 2 * x]; [(p >> 16) as u8, (p >> 8) as u8, p as u8] }));
+                }
+            }
+        }
+        fn finger(&mut self, kind: u16, x: f32, y: f32) {
+            violet::frame::stands_at(Some(self.now));
+            self.app.event(&self.k, &violet::Event { t_us: fp::back::touch_time(self.now), kind, code: 0, x: fp::px(x), y: fp::px(y), value: 0 });
+            violet::frame::stands_at(None);
+            self.frames(1);
+        }
+        fn tap(&mut self, x: f32, y: f32) {
+            self.finger(device::TOUCH_DOWN, x, y);
+            self.finger(device::TOUCH_UP, x, y);
+            self.frames(80);
+        }
+        /// Long enough that what is asked can be read.
+        fn waits(&mut self) {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        #[track_caller]
+        fn whole(&self) {
+            as_whole(&self.app, &self.cv, &self.k, &self.fonts);
+        }
+        fn row(&self, n: usize) -> f32 {
+            self.app.window().0 + (n as f32 + 0.5) * (bar_height() + layout::SEAM) - self.app.scroll.offset()
+        }
+        const PLAY: (f32, f32) = (180., 756.);
+        const MORE: (f32, f32) = (326., 66.);
+        fn item(&mut self, n: usize) {
+            self.tap(Self::MORE.0, Self::MORE.1);
+            assert_eq!(self.app.sheet, Sheet::More);
+            let (x, y, _, _) = self.app.menu_frame(&self.k);
+            self.tap(x + 40., y + 8. + 52. * (n as f32 + 0.5));
+        }
+    }
+
+    /// For the eye: RECORDER_FILM=DIR writes a recording's menu as it comes, goes and is turned round, and the page of a new recording from below: 60 a second, red, green, blue, 360 by 800; DARK=1 in the dark.
+    #[test]
+    fn films_of_the_menu_and_of_a_page_from_below() {
+        let Ok(dir) = std::env::var("RECORDER_FILM") else { return };
+        let mut h = Hand::new(|_| {});
+        let dark = std::env::var_os("DARK").is_some();
+        fp::look::exchange(dark);
+        h.frames(2);
+        let y = h.row(1);
+        h.tap(180., y);
+        h.waits();
+        let mut takes = |h: &mut Hand, name: &str, act: &mut dyn FnMut(&mut Hand)| {
+            h.film = Some(Vec::new());
+            act(h);
+            std::fs::write(format!("{dir}/rec-{name}-{}.raw", if dark { "dark" } else { "light" }), h.film.take().unwrap()).unwrap();
+            h.waits();
+        };
+        let press = |h: &mut Hand, x: f32, y: f32| { h.finger(device::TOUCH_DOWN, x, y); h.finger(device::TOUCH_UP, x, y); };
+        takes(&mut h, "comes", &mut |h| { press(h, Hand::MORE.0, Hand::MORE.1); h.frames(40); });
+        takes(&mut h, "goes", &mut |h| { press(h, 40., 700.); h.frames(40); });
+        takes(&mut h, "turned", &mut |h| { press(h, Hand::MORE.0, Hand::MORE.1); h.frames(5); press(h, 40., 700.); h.frames(34); });
+        h.tap(34., 66.);
+        // (as if there were a microphone)
+        h.app.simulated = Some(None);
+        takes(&mut h, "below", &mut |h| { press(h, 180., 756.); h.frames(50); });
+        fp::look::exchange(false);
+    }
+
+    /// Every key of every page and box in the phone's look does what it says.
+    #[test]
+    fn in_the_phone_s_look_every_key_does_what_it_says() {
+        let mut h = Hand::new(|_| {});
+        h.frames(2);
+        // the search: the keyboard comes, the list narrows, the cross clears it
+        h.tap(120., h.app.search_top() + 28.);
+        assert!(h.app.typing && h.app.keyboard.up() > 0.99);
+        "ing 1".chars().for_each(|c| h.app.type_key(Key::Typed(c)));
+        h.frames(3);
+        assert_eq!(h.app.shown().len(), 1);
+        h.tap(fp::kit::RIGHT - 28., h.app.search_top() + 28.);
+        assert!(h.app.search.is_empty() && h.app.typing);
+        h.app.set_typing(false);
+        h.frames(60);
+        // a recording: its page, and back
+        h.tap(100., h.row(0));
+        assert_eq!(h.app.page, Page::Detail);
+        h.whole();
+        h.tap(34., 66.);
+        assert_eq!(h.app.page, Page::Library);
+        h.tap(100., h.row(0));
+        // the menu goes when one touches beside it
+        h.tap(Hand::MORE.0, Hand::MORE.1);
+        h.tap(60., 500.);
+        assert_eq!((h.app.sheet, h.app.page), (Sheet::None, Page::Detail));
+        // a new name, typed in the box over the keyboard
+        h.item(0);
+        assert!(h.app.sheet == Sheet::Rename && h.app.keyboard.up() > 0.99);
+        // (28 December) a name has a caret of its own: a held space bar leads it, and what is typed stands there
+        let was = h.app.name.clone();
+        let (x, y) = (180., violet::keyboard::TOP as f32 / fp::SCALE + 211.);
+        h.finger(device::TOUCH_DOWN, x, y);
+        for _ in 0..42 { h.frames(1); std::thread::sleep(Duration::from_millis(16)); }
+        h.finger(device::TOUCH_MOVE, x - 24., y);
+        h.frames(4);
+        h.finger(device::TOUCH_UP, x - 24., y);
+        h.frames(40);
+        let at = h.app.field.at(&h.app.name);
+        assert!(at < was.len() && h.app.name == was, "{at} in {was}");
+        h.app.type_key(Key::Typed('x'));
+        assert_eq!(h.app.name.find('x'), Some(at));
+        h.app.name = was;
+        h.app.field.at_end();
+        h.frames(2);
+        h.app.type_key(Key::Typed('!'));
+        h.app.type_key(Key::Go);
+        h.frames(80);
+        assert!(h.app.book.clips[h.app.index].title.ends_with('!') && h.app.sheet == Sheet::None && !h.app.keyboard.in_view());
+        h.whole();
+        // speed and sound: the slider goes with the finger, the switches turn, Reset puts it back, Done closes
+        h.item(2);
+        let top = h.app.s_sheet_top(Sheet::Options);
+        assert_eq!(h.app.drag_at(&h.k, 200., top + 100.), Drag::Speed);
+        h.finger(device::TOUCH_DOWN, 140., top + 100.);
+        (1..=12).for_each(|i| h.finger(device::TOUCH_MOVE, 140. + 14. * i as f32, top + 100.));
+        h.finger(device::TOUCH_UP, 308., top + 100.);
+        h.frames(80);
+        assert!(h.app.book.clips[h.app.index].speed > 1.2, "{}", h.app.book.clips[h.app.index].speed);
+        h.tap(200., top + 170.);
+        assert!(h.app.book.clips[h.app.index].skip && h.app.switches[0].value == 1.0);
+        h.tap(80., top + 350.);
+        let r = &h.app.book.clips[h.app.index];
+        assert!(r.speed == 1.0 && !r.skip && h.app.sheet == Sheet::Options);
+        h.tap(260., top + 350.);
+        assert_eq!(h.app.sheet, Sheet::None);
+        // it is cut: the handles, what is asked, and all three answers
+        h.item(1);
+        let cut = h.app.trim.expect("it is being cut");
+        let strip = h.app.stage().overview.unwrap();
+        h.finger(device::TOUCH_DOWN, studio::STRIP[0], strip + 24.);
+        (1..=8).for_each(|i| h.finger(device::TOUCH_MOVE, studio::STRIP[0] + 8. * i as f32, strip + 24.));
+        h.finger(device::TOUCH_UP, studio::STRIP[0] + 64., strip + 24.);
+        assert!(h.app.trim.unwrap().0 > cut.0);
+        h.tap(260., 756.);
+        assert!(h.app.ask.as_ref().is_some_and(|a| a.0 == Sheet::Trim));
+        h.whole();
+        h.waits();
+        h.tap(100., 756.);
+        assert!(h.app.ask.is_none() && h.app.trim.is_some(), "Cancel asks nothing more");
+        h.whole();
+        h.tap(100., 756.);
+        assert!(h.app.trim.is_none(), "and Cancel beside Trim leaves it as it was");
+        // thrown away: its page goes, then its row into the edge, which keeps it
+        let (all, i) = (h.app.list(false).len(), h.app.index);
+        h.item(4);
+        h.frames(160);
+        assert!(h.app.page == Page::Library && h.app.book.clips[i].deleted && h.app.list(false).len() == all - 1 && h.app.swipe.due().is_some());
+        h.whole();
+        // what was deleted: one is put back; all of it goes for good only when that is said twice
+        let y = h.app.window().0 + h.app.layout(&h.k).1.unwrap() + 30.;
+        h.tap(100., y);
+        assert_eq!(h.app.page, Page::Deleted);
+        h.tap(180., 756.);
+        assert!(h.app.ask.as_ref().is_some_and(|a| a.0 == Sheet::Erase));
+        h.waits();
+        h.tap(100., 756.);
+        assert!(h.app.ask.is_none() && h.app.deleted_count() == 1);
+        h.tap(300., h.row(0));
+        assert!(!h.app.book.clips[i].deleted && h.app.deleted_count() == 0);
+        assert_eq!(h.app.hit(&h.k, 180., 756.), None, "nothing to delete, no key");
+        h.tap(34., 66.);
+        h.whole();
+    }
+
+    /// (28 December, the owner: "why is the recorder audio track line in this orange tone and not black?") While it records, while one is heard and while it is cut: everything is black, white or grey, light as dark, and the
+    /// line that says where one is stands in ink.
+    #[test]
+    fn nothing_on_a_recording_is_in_colour() {
+        for appearance in ["light", "dark"] {
+            for page in ["records", "heard", "cut"] {
+                let mut h = Hand::new(|_| {});
+                wear(settings_from(&[("form", "studio"), ("theme", "studio"), ("appearance", appearance)]));
+                h.frames(3);
+                if page == "records" {
+                    (h.app.page, h.turns.shown) = (Page::Live, Page::Live);
+                    h.app.levels = h.app.book.clips[1].levels(&h.app.book.clips[1].read().unwrap());
+                    h.app.readout.reset(12.4);
+                } else {
+                    h.tap(100., h.row(1));
+                    h.app.position = 9 * RATE;
+                    if page == "cut" {
+                        h.item(1);
+                        let n = h.app.pcm.len();
+                        (h.app.trim, h.app.position) = (Some((n / 5, n * 4 / 5)), n / 5);
+                    }
+                }
+                h.frames(4);
+                let coloured = h.cv.px.iter().filter(|p| { let c = [**p >> 16 & 255, **p >> 8 & 255, **p & 255]; c.iter().max().unwrap() - c.iter().min().unwrap() > 16 }).count();
+                assert_eq!(coloured, 0, "{appearance}, {page}");
+                // (the line stands in the middle, from the top of the wave: ink from there on)
+                let ink = if appearance == "dark" { 200..256 } else { 0..60 };
+                let line = (0..h.cv.h).filter(|y| ink.contains(&(h.cv.px[y * h.cv.w + h.cv.w / 2] & 255))).count();
+                assert!(line > 200, "{appearance}, {page}: {line}");
+            }
+        }
+        wear(settings_from(&[]));
+    }
+
+    /// `SHOTS=DIR cargo test -p recorder pictures`: every page and every box there is, with DARK=1 in the dark.
+    #[test]
+    fn pictures() {
+        use fp::kit::shots;
+        if !shots::wanted() {
+            return;
+        }
+        let shoot = |name: &str, change: &dyn Fn(&mut Hand)| {
+            let mut h = Hand::new(|book| {
+                for i in 0..7 {
+                    let mut c = Clip::new(10 + i as u64, (5 + 40 * i) * RATE, 1_796_000_000 - (i as i64 + 6) * 86400);
+                    c.seed = Some(i as u32 + 11);
+                    c.title = ["Rain on the roof", "Interview with Aleksandra Wisniewska-Kowalczyk", "Ideas", "Band practice", "The long walk home", "Kitchen", "Train"][i].into();
+                    book.clips.push(c);
+                }
+            });
+            shots::wear(&[]);
+            h.frames(3);
+            change(&mut h);
+            h.frames(2);
+            shots::keep(&format!("recorder-{name}"), &h.cv);
+        };
+        let open = |h: &mut Hand| h.tap(100., h.row(1));
+        shoot("1-list", &|_| {});
+        shoot("2-end", &|h| { for c in 3..6 { h.app.book.clips[c].deleted = true } h.app.scroll.set(h.app.most_scroll(&h.k)) });
+        shoot("3-search", &|h| { h.tap(120., h.app.search_top() + 28.); "ra".chars().for_each(|c| h.app.type_key(Key::Typed(c))) });
+        shoot("4-none", &|h| h.app.book.clips.clear());
+        shoot("5-recording", &|h| { h.app.page = Page::Live; h.turns.shown = Page::Live; h.app.levels = h.app.book.clips[1].levels(&h.app.book.clips[1].read().unwrap()); h.app.readout.reset(12.4); });
+        shoot("6-one", &|h| { open(h); h.app.position = 9 * RATE });
+        shoot("7-menu", &|h| { open(h); h.tap(Hand::MORE.0, Hand::MORE.1); let (x, y, _, _) = h.app.menu_frame(&h.k); h.finger(device::TOUCH_DOWN, x + 40., y + 90.) });
+        shoot("8-name", &|h| { open(h); h.item(0) });
+        shoot("9-trim", &|h| { open(h); h.item(1); let n = h.app.pcm.len(); h.app.trim = Some((n / 5, n * 4 / 5)); h.app.position = n / 5 });
+        shoot("a-trim-asks", &|h| { open(h); h.item(1); h.tap(260., 756.) });
+        shoot("b-speed", &|h| { open(h); h.app.book.clips[1].skip = true; h.item(2) });
+        shoot("c-deleted", &|h| { for c in 1..4 { h.app.book.clips[c].deleted = true } h.app.page = Page::Deleted; h.frames(80) });
+        shoot("d-delete-all", &|h| { for c in 1..4 { h.app.book.clips[c].deleted = true } h.app.page = Page::Deleted; h.frames(80); h.tap(Hand::PLAY.0, Hand::PLAY.1) });
+        let pushed = |h: &mut Hand, to: f32| {
+            let y = h.row(2);
+            h.finger(device::TOUCH_DOWN, 320., y);
+            (1..=12).for_each(|i| h.finger(device::TOUCH_MOVE, 320. - (320. - to) * i as f32 / 12., y));
+        };
+        shoot("f-pushed", &|h| { pushed(h, 176.); h.frames(12) });
+        shoot("g-under-the-edge", &|h| { pushed(h, 176.); h.finger(device::TOUCH_UP, 176., h.row(2)); h.frames(50) });
+        shoot("e-nothing-deleted", &|h| { h.app.page = Page::Deleted; h.frames(80) });
     }
 
     /// perf-5: between reports that come every 50 ms the waveform's clock runs at the frames'

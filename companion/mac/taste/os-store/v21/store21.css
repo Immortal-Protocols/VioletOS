@@ -1,0 +1,5 @@
+/* version 21: a page on its way is a card with the glass's round corners, and a soft wide shadow round it */
+.pg20.on21 { border-radius: 49.5px; corner-shape: var(--sq); box-shadow: 0 0 34px rgb(0 0 0 / .13); }
+.tr21 { position: absolute; inset: 0; } .tr21 img { display: block; width: 360px; height: 800px; }
+/* one key, where nothing can be tried */
+.k20.tr20[hidden] { display: none; } .k20.gt20.all21 { left: 8px; width: 344px; }

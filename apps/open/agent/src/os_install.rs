@@ -152,7 +152,7 @@ fn refusal(code: Option<u32>) -> &'static str {
 pub const NO_TRY: &str = "This phone cannot try a system";
 /// Nothing is installed, and no apps are taken, over a system that is only being tried: the
 /// runtime's `error trying a system`, in words.
-pub const TRYING: &str = "You are trying a system. Keep it or restart first";
+pub const TRYING: &str = "A system is here until you restart. Keep it or restart first";
 
 fn restart_words(as_try: bool) -> &'static str {
     if as_try { "Restart the phone to try it" } else { "Restart the phone to start it" }
@@ -551,6 +551,7 @@ impl Record {
             accepted: true,
             can_try: false,
             as_try: self.as_try,
+            picture: String::new(),
         }
     }
 
@@ -679,6 +680,7 @@ impl crate::Agent {
 
     /// `offer_status` to the Mac; a failure's words go in both fields, for either reader.
     fn say_status(&mut self, offer_id: &str, stand: &Stand) {
+        self.shop_os(offer_id, stand);
         let mut m = json!({"t": "offer_status", "offer_id": offer_id, "state": stand.state, "pct": stand.pct, "message": stand.message});
         if matches!(stand.state, "failed" | "rolled_back") {
             m["error"] = json!(stand.message);

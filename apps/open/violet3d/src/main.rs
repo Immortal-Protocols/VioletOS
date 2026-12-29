@@ -9,9 +9,10 @@
 //!
 //! Interactive controls:
 //!   - Drag center viewport: orbit camera yaw & pitch
-//!   - Tap `‹ Home` (top-left): return to VioletOS Home
-//!   - Tap bottom-left button: live-toggle `ADRENO 610 GPU` <-> `CPU SOFTWARE`
-//!   - Tap bottom-right button: cycle mesh detail (`15K` / `28K` / `54K` triangles)
+//!   - Bottom-left key: drawn by the graphics chip (white) or by the processor
+//!   - Bottom-right key: more detail (`15K` / `28K` / `54K` triangles), then less again
+//!
+//! What stands over the scene is made of the parts every page of the phone has, as they are on a dark one (`hud`).
 use std::f32::consts::{PI, TAU};
 use std::io;
 use std::mem::size_of;
@@ -27,37 +28,26 @@ use violet::gpu::{
     PIPE_UNLIT_COLOR, SAMPLER_LINEAR, SAMPLER_REPEAT, STATE_BLEND_ADD, STATE_BLEND_ALPHA,
     STATE_CULL_BACK, STATE_DEPTH_TEST, STATE_DEPTH_WRITE,
 };
-use violet::{home, paper, rgb, Canvas, Color, Fonts, Rect, Screen, H, HOME_BOX, W};
+use violet::faceplate::{kit, studio as st, touch::Pressed, Typography, SCALE};
+use violet::shop::parts::{self as p, Look, Says};
+use violet::{rgb, Canvas, Color, Rect, Screen, H, W};
 
 const SCREEN_W: u32 = W as u32;
 const SCREEN_H: u32 = H as u32;
 
-// Safe touch / HUD layout on 720x1600 handset:
-//   y = 0..72      : trusted top status bar (never draw controls here)
-//   y = 84..288    : top HUD overlay texture (720x204)
-//   y = 1344..1476 : bottom button bar overlay texture (720x132)
-//   y = 1488..1600 : bottom home swipe zone (kept clear)
+// What stands over the scene, on the 720x1600 of the handset:
+//   y = 0..84      : the line with the time and the charge (the system's)
+//   y = 84..288    : the name and what is measured (720x204)
+//   y = 1440..1580 : the two keys (720x140)
 const TOP_HUD_Y: u32 = 84;
 const TOP_HUD_H: u32 = 204;
-const BOT_HUD_Y: u32 = 1344;
-const BOT_HUD_H: u32 = 132;
-
-const MODE_BTN: Rect = Rect::new(28, 1360, 412, 1460);
-const DETAIL_BTN: Rect = Rect::new(428, 1360, 692, 1460);
+const BOT_HUD_Y: u32 = 1440;
+const BOT_HUD_H: u32 = 140;
 
 const PARTICLE_COUNT: usize = 300;
 const PARTICLE_VERTS: usize = PARTICLE_COUNT * 6;
 
 const BG_CLEAR: Color = rgb(10, 8, 22);
-const GLASS_PANEL: Color = rgb(16, 13, 32);
-const GLASS_BORDER: Color = rgb(92, 62, 152);
-const ACCENT_GPU: Color = rgb(166, 98, 255);
-const ACCENT_CPU: Color = rgb(255, 136, 72);
-const ACCENT_CYAN: Color = rgb(72, 232, 255);
-const ACCENT_MINT: Color = rgb(96, 242, 160);
-const INK_WHITE: Color = rgb(246, 244, 255);
-const INK_MUTED: Color = rgb(166, 158, 198);
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RenderMode {
     Hardware,
@@ -65,12 +55,6 @@ enum RenderMode {
 }
 
 impl RenderMode {
-    fn label(self) -> &'static str {
-        match self {
-            RenderMode::Hardware => "ADRENO 610 GPU",
-            RenderMode::Software => "CPU SOFTWARE",
-        }
-    }
     fn short(self) -> &'static str {
         match self {
             RenderMode::Hardware => "gpu",
@@ -640,7 +624,7 @@ fn fill_particles(out: &mut Vec<ColorVertex>, t: f32, cam_right: Vec3, cam_up: V
     }
 }
 
-// ---- Translucent 2D HUD Renderer (rebuilt at ~4 Hz or on state change) ----
+// ---- What stands over the scene ----
 
 struct HudMetrics {
     mode: RenderMode,
@@ -653,178 +637,97 @@ struct HudMetrics {
     gpu_pass_us: Option<f32>,
     cpu_pass_us: Option<f32>,
     draws: u32,
+    /// The key a finger is on.
+    held: Option<usize>,
 }
 
-fn render_top_hud_rgba(fonts: &Fonts, m: &HudMetrics, cv: &mut Canvas, out: &mut Vec<u8>) {
-    cv.px.fill(0);
-    // Home button in local top-HUD coordinates (screen y = 84..142 -> local y = 0..58)
-    let home_local = Rect::new(HOME_BOX.x0, HOME_BOX.y0 - TOP_HUD_Y as i32, HOME_BOX.x1, HOME_BOX.y1 - TOP_HUD_Y as i32);
-    let badge_rect = Rect::new(204, 0, 692, 58);
-    let stats_rect = Rect::new(28, 70, 692, TOP_HUD_H as i32 - 4);
-
-    let mode_accent = match m.mode {
-        RenderMode::Hardware => ACCENT_GPU,
-        RenderMode::Software => ACCENT_CPU,
+/// What stands under the name: what is measured, and what of; once both were tried, how much faster the chip is than the processor.
+fn says(m: &HudMetrics) -> [String; 2] {
+    if m.fps <= 0.05 {
+        return ["Turn it with a finger".into(), String::new()];
+    }
+    let second = match (m.gpu_pass_us, m.cpu_pass_us) {
+        (Some(g), Some(c)) if g > 1.0 && c > 1.5 * g => format!("The graphics chip is {:.0} times as fast", c / g),
+        _ => format!("{} triangles in each", thousands(m.tris)),
     };
-
-    paper::slab(cv, home_local, 20.0, GLASS_PANEL);
-    fonts.medium(24.0).centered(cv, "‹ Home", home_local.x0, home_local.x1, home_local.y0 + 38, INK_WHITE);
-
-    paper::slab(cv, badge_rect, 20.0, GLASS_PANEL);
-    cv.round_rect(badge_rect.inset(2), 18.0, GLASS_PANEL);
-    // Colored status dot + active backend name
-    cv.circle(234.0, 29.0, 9.0, mode_accent);
-    fonts.bold(25.0).draw(cv, m.mode.label(), 256, 38, mode_accent);
-    let tri_tag = format!("{:.1}K tris", m.tris as f32 / 1000.0);
-    fonts.medium(21.0).draw(cv, &tri_tag, 548, 37, INK_MUTED);
-
-    paper::slab(cv, stats_rect, 22.0, GLASS_PANEL);
-    draw_stats(fonts, m, cv);
-
-    canvas_to_hud_rgba(
-        cv,
-        &[
-            (home_local, 20.0, 214),
-            (badge_rect, 20.0, 218),
-            (stats_rect, 22.0, STATS_ALPHA),
-        ],
-        out,
-    );
+    [format!("{:.0} pictures a second", m.fps), second]
+}
+fn thousands(n: usize) -> String {
+    if n < 1000 { n.to_string() } else { format!("{},{:03}", n / 1000, n % 1000) }
 }
 
-// Only this flat interior of the stats card changes during steady play.
-// Keep the shadow, rounded edges, title and bottom buttons in their textures.
-const STATS_TEXT: Rect = Rect::new(50, 78, 670, 184);
-const STATS_ALPHA: u8 = 212;
-
-fn draw_stats(fonts: &Fonts, m: &HudMetrics, cv: &mut Canvas) {
-    let mode_accent = if m.mode == RenderMode::Hardware { ACCENT_GPU } else { ACCENT_CPU };
-    // Row 1: FPS | Frame ms | Pass us
-    let fps_str = if m.fps > 0.05 { format!("{:.1} FPS", m.fps) } else { "-- FPS".to_string() };
-    let ms_str = if m.frame_ms > 0.01 { format!("{:.1} ms", m.frame_ms) } else { "-- ms".to_string() };
-    let pass_lbl = if m.mode == RenderMode::Hardware { "GPU" } else { "CPU" };
-    let pass_str = format!("{pass_lbl} {:.2} ms", m.pass_us as f32 / 1000.0);
-
-    fonts.bold(38.0).draw(cv, &fps_str, 52, 122, INK_WHITE);
-    fonts.medium(28.0).draw(cv, &ms_str, 268, 120, ACCENT_CYAN);
-    fonts.medium(28.0).draw(cv, &pass_str, 444, 120, mode_accent);
-
-    // Row 2: Measured GPU-vs-CPU speedup once both modes have been sampled
-    let subline = match (m.gpu_pass_us, m.cpu_pass_us) {
-        (Some(g), Some(c)) if g > 1.0 => {
-            let ratio = c / g;
-            format!(
-                "Speedup: {:.1}x  (GPU {:.2} ms vs CPU {:.1} ms)  ·  {} draws",
-                ratio,
-                g / 1000.0,
-                c / 1000.0,
-                m.draws
-            )
-        }
-        (Some(g), None) => format!(
-            "Tap bottom-left to benchmark CPU software vs GPU ({:.2} ms)",
-            g / 1000.0
-        ),
-        (None, Some(c)) if !m.hw_available => {
-            format!("Software fallback active ({:.1} ms/pass) · Drag to orbit", c / 1000.0)
-        }
-        _ => "Drag scene to orbit · Lit + textured + Z-buffered V3D1 pass".to_string(),
-    };
-    fonts.regular(20.0).draw(cv, &subline, 52, 168, ACCENT_MINT);
+/// The two canvases everything is drawn on, one black and one white: what differs between them is what one sees through.
+struct Glass {
+    black: Canvas,
+    white: Canvas,
 }
-
-fn update_stats(fonts: &Fonts, m: &HudMetrics, cv: &mut Canvas, out: &mut [u8]) {
-    let clip = cv.clip();
-    cv.set_clip(STATS_TEXT);
-    cv.fill(STATS_TEXT, GLASS_PANEL);
-    draw_stats(fonts, m, cv);
-    cv.set_clip(clip);
-    for y in STATS_TEXT.y0 as usize..STATS_TEXT.y1 as usize {
-        let start = y * cv.w + STATS_TEXT.x0 as usize;
-        let end = y * cv.w + STATS_TEXT.x1 as usize;
-        for (&px, dst) in cv.px[start..end].iter().zip(out[4 * start..4 * end].chunks_exact_mut(4)) {
-            dst.copy_from_slice(&hud_pixel(px, STATS_ALPHA));
+impl Glass {
+    fn new(h: u32) -> Glass {
+        let new = || Canvas::new(SCREEN_W as usize, h as usize);
+        Glass { black: new(), white: new() }
+    }
+    /// `draw` on both within `rows`, as on a dark page; then those rows of `out` in RGBA.
+    fn take(&mut self, rows: Rect, out: &mut Vec<u8>, draw: impl Fn(&mut Canvas)) {
+        out.resize(self.black.w * self.black.h * 4, 0);
+        for (cv, ground) in [(&mut self.black, 0xFF00_0000), (&mut self.white, 0xFFFF_FFFF)] {
+            let clip = cv.clip();
+            cv.set_clip(rows);
+            cv.fill(rows, ground);
+            cv.in_the_dark(true);
+            draw(cv);
+            cv.in_the_dark(false);
+            cv.set_clip(clip);
         }
+        let (from, to) = (rows.y0 as usize * self.black.w, rows.y1 as usize * self.black.w);
+        for ((b, w), rgba) in self.black.px[from..to].iter().zip(&self.white.px[from..to]).zip(out[4 * from..4 * to].chunks_exact_mut(4)) {
+            let ([bb, bg, br, _], [wb, wg, wr, _]) = (b.to_le_bytes(), w.to_le_bytes());
+            let through = [(wr, br), (wg, bg), (wb, bb)].map(|(w, b)| w.saturating_sub(b)).into_iter().min().unwrap_or(0);
+            let a = 255 - through;
+            let of = |c: u8| if a == 0 { 0 } else { (u32::from(c) * 255 / u32::from(a)).min(255) as u8 };
+            rgba.copy_from_slice(&[of(br), of(bg), of(bb), a]);
+        }
+    }
+    fn all(&self) -> Rect {
+        self.black.bounds()
     }
 }
 
-fn render_bot_hud_rgba(fonts: &Fonts, m: &HudMetrics, cv: &mut Canvas, out: &mut Vec<u8>) {
-    cv.px.fill(0);
-    let left_local = Rect::new(
-        MODE_BTN.x0,
-        MODE_BTN.y0 - BOT_HUD_Y as i32,
-        MODE_BTN.x1,
-        MODE_BTN.y1 - BOT_HUD_Y as i32,
-    );
-    let right_local = Rect::new(
-        DETAIL_BTN.x0,
-        DETAIL_BTN.y0 - BOT_HUD_Y as i32,
-        DETAIL_BTN.x1,
-        DETAIL_BTN.y1 - BOT_HUD_Y as i32,
-    );
+/// The rows of the head that change while it runs.
+const LINES: Rect = Rect::new(0, 44, W as i32, 134);
 
-    let (mode_bg, mode_txt) = match (m.mode, m.hw_available) {
-        (RenderMode::Hardware, _) => (rgb(48, 30, 88), "SWITCH TO CPU"),
-        (RenderMode::Software, true) => (rgb(82, 42, 24), "SWITCH TO GPU"),
-        (RenderMode::Software, false) => (GLASS_PANEL, "CPU ONLY"),
-    };
-    paper::slab(cv, left_local, 24.0, mode_bg);
-    fonts.bold(25.0).centered(cv, mode_txt, left_local.x0, left_local.x1, left_local.y0 + 60, INK_WHITE);
-
-    paper::slab(cv, right_local, 24.0, GLASS_BORDER);
-    let detail_txt = format!("MESH: {}", PRESETS[m.preset_idx].name);
-    fonts.bold(25.0).centered(cv, &detail_txt, right_local.x0, right_local.x1, right_local.y0 + 60, INK_WHITE);
-
-    canvas_to_hud_rgba(cv, &[(left_local, 24.0, 228), (right_local, 24.0, 228)], out);
+fn head(f: &Typography, m: &HudMetrics, cv: &mut Canvas) {
+    let y = st::NAME_TOP - TOP_HUD_Y as f32 / SCALE;
+    let [first, second] = says(m);
+    kit::name_and_line(cv, f, "Violet 3D", &first, y);
+    p::mid(cv, f, p::body(), &second, 180.0, y + 32.0, p::SOFT);
 }
-
-/// Convert a BGRA8888 `Canvas` drawn onto black (`0`) into tight RGBA8 bytes,
-/// giving pixels inside any rounded HUD card smooth alpha while keeping outside transparent.
-fn canvas_to_hud_rgba(cv: &Canvas, cards: &[(Rect, f32, u8)], out: &mut Vec<u8>) {
-    let w = cv.w;
-    let h = cv.h;
-    out.resize(w * h * 4, 0);
-    for y in 0..h {
-        let row = y * w;
-        let fy = y as f32 + 0.5;
-        for x in 0..w {
-            let px = cv.px[row + x];
-            let idx = (row + x) * 4;
-            if px == 0 {
-                out[idx] = 0;
-                out[idx + 1] = 0;
-                out[idx + 2] = 0;
-                out[idx + 3] = 0;
-                continue;
-            }
-            let fx = x as f32 + 0.5;
-            let mut card_alpha = 0u8;
-            for &(r, rad, alpha) in cards {
-                if r.contains(x as i32, y as i32) {
-                    let cx = fx.clamp(r.x0 as f32 + rad, r.x1 as f32 - rad);
-                    let cy = fy.clamp(r.y0 as f32 + rad, r.y1 as f32 - rad);
-                    let dist = ((fx - cx).hypot(fy - cy)) - rad;
-                    if dist <= 0.5 {
-                        let cov = (0.5 - dist).clamp(0.0, 1.0);
-                        let a = (alpha as f32 * cov) as u8;
-                        if a > card_alpha {
-                            card_alpha = a;
-                        }
-                    }
-                }
-            }
-            out[idx..idx + 4].copy_from_slice(&hud_pixel(px, card_alpha));
-        }
+/// The keys there are, each where it stands on the glass: without a chip there is nothing to choose.
+fn keys(m: &HudMetrics) -> Vec<(usize, [f32; 3])> {
+    if m.hw_available { vec![(0, kit::half(0)), (1, kit::half(1))] } else { vec![(1, kit::FOOT_KEY)] }
+}
+fn key_at(m: &HudMetrics, x: i32, y: i32) -> Option<usize> {
+    keys(m).into_iter().find(|(_, at)| kit::on_key(*at, x as f32 / SCALE, y as f32 / SCALE)).map(|k| k.0)
+}
+fn foot(f: &Typography, m: &HudMetrics, cv: &mut Canvas) {
+    for (n, [x, y, w]) in keys(m) {
+        let (word, look) = match n {
+            0 => ("Graphics chip", if m.mode == RenderMode::Hardware { Look::DARK } else { Look::LIGHT }),
+            _ => (if m.preset_idx + 1 < PRESETS.len() { "More detail" } else { "Less detail" }, Look::LIGHT),
+        };
+        let held = f32::from(u8::from(m.held == Some(n)));
+        p::key(cv, f, [x, y - BOT_HUD_Y as f32 / SCALE, w], st::FOOT_CORNER, &Says::word(word), look, Pressed { tone: held, grow: held }, 0.0);
     }
 }
 
-#[inline]
-fn hud_pixel(px: Color, card_alpha: u8) -> [u8; 4] {
-    let [b, g, r, _] = px.to_le_bytes();
-    // Keep bright text opaque for legibility over the scene.
-    let luma = (r as u32 * 3 + g as u32 * 6 + b as u32) / 10;
-    let alpha = if card_alpha != 0 && luma > 96 { 255 } else { card_alpha };
-    [r, g, b, alpha]
+fn render_top_hud_rgba(f: &Typography, m: &HudMetrics, glass: &mut Glass, out: &mut Vec<u8>) {
+    glass.take(glass.all(), out, |cv| head(f, m, cv));
+}
+/// What changes while it runs, alone.
+fn update_stats(f: &Typography, m: &HudMetrics, glass: &mut Glass, out: &mut Vec<u8>) {
+    glass.take(LINES, out, |cv| head(f, m, cv));
+}
+fn render_bot_hud_rgba(f: &Typography, m: &HudMetrics, glass: &mut Glass, out: &mut Vec<u8>) {
+    glass.take(glass.all(), out, |cv| foot(f, m, cv));
 }
 
 // ---- Pass Construction (shared 1:1 between Adreno 610 Hardware & CPU Software) ----
@@ -979,15 +882,15 @@ fn main() {
             return;
         }
     };
-    let fonts = Fonts::load();
+    let fonts = Typography::load();
 
     let mut preset_idx = 0usize;
     let mut meshes = SceneMeshes::build(PRESETS[preset_idx]);
     let grid_rgba = build_grid_texture();
     let crystal_rgba = build_crystal_texture();
 
-    let mut top_cv = Canvas::new(SCREEN_W as usize, TOP_HUD_H as usize);
-    let mut bot_cv = Canvas::new(SCREEN_W as usize, BOT_HUD_H as usize);
+    let mut top_cv = Glass::new(TOP_HUD_H);
+    let mut bot_cv = Glass::new(BOT_HUD_H);
     let mut top_rgba = Vec::new();
     let mut bot_rgba = Vec::new();
 
@@ -1006,6 +909,7 @@ fn main() {
         gpu_pass_us: None,
         cpu_pass_us: None,
         draws: 9,
+        held: None,
     };
     render_top_hud_rgba(&fonts, &metrics, &mut top_cv, &mut top_rgba);
     render_bot_hud_rgba(&fonts, &metrics, &mut bot_cv, &mut bot_rgba);
@@ -1107,11 +1011,17 @@ fn main() {
                 TOUCH_DOWN => {
                     down_pos = (ev.x, ev.y);
                     last_touch = (ev.x, ev.y);
-                    if !HOME_BOX.contains(ev.x, ev.y)
-                        && !MODE_BTN.contains(ev.x, ev.y)
-                        && !DETAIL_BTN.contains(ev.x, ev.y)
-                    {
-                        dragging = true;
+                    metrics.held = key_at(&metrics, ev.x, ev.y);
+                    dragging = metrics.held.is_none();
+                    if metrics.held.is_some() {
+                        violet::faceplate::feel::haptic("press");
+                        hud_dirty = true;
+                    }
+                }
+                TOUCH_MOVE if metrics.held.is_some() => {
+                    if (ev.x - down_pos.0).abs() + (ev.y - down_pos.1).abs() >= 40 {
+                        metrics.held = None;
+                        hud_dirty = true;
                     }
                 }
                 TOUCH_MOVE if dragging => {
@@ -1123,11 +1033,9 @@ fn main() {
                 }
                 TOUCH_UP => {
                     dragging = false;
-                    let tap_dist = (ev.x - down_pos.0).abs() + (ev.y - down_pos.1).abs();
-                    if tap_dist < 40 {
-                        if HOME_BOX.contains(ev.x, ev.y) {
-                            home();
-                        } else if MODE_BTN.contains(ev.x, ev.y) && hw_res.is_some() {
+                    if let Some(key) = metrics.held.take() {
+                        hud_dirty = true;
+                        if key == 0 && hw_res.is_some() {
                             mode = match mode {
                                 RenderMode::Hardware => RenderMode::Software,
                                 RenderMode::Software => RenderMode::Hardware,
@@ -1135,7 +1043,7 @@ fn main() {
                             ema_pass_us = 0.0;
                             hud_dirty = true;
                             println!("violet3d: switched mode={}", mode.short());
-                        } else if DETAIL_BTN.contains(ev.x, ev.y) {
+                        } else if key == 1 {
                             let next_idx = (preset_idx + 1) % PRESETS.len();
                             let next_meshes = SceneMeshes::build(PRESETS[next_idx]);
                             let mut hw_ok = true;
@@ -1198,8 +1106,8 @@ fn main() {
             } else {
                 update_stats(&fonts, &metrics, &mut top_cv, &mut top_rgba);
                 let stride = SCREEN_W * 4;
-                let y = STATS_TEXT.y0 as u32;
-                let end = STATS_TEXT.y1 as u32;
+                let y = LINES.y0 as u32;
+                let end = LINES.y1 as u32;
                 active.gpu.upload_texture(
                     active.tex_top_hud, y, end - y, stride,
                     &top_rgba[(y * stride) as usize..(end * stride) as usize],
@@ -1399,15 +1307,14 @@ mod tests {
 
     #[test]
     fn stats_updates_match_full_hud_even_when_text_shrinks() {
-        let fonts = Fonts::load();
-        let canvas = || Canvas::new(SCREEN_W as usize, TOP_HUD_H as usize);
-        let (mut cached, mut reference) = (canvas(), canvas());
+        let fonts = Typography::load();
+        let (mut cached, mut reference) = (Glass::new(TOP_HUD_H), Glass::new(TOP_HUD_H));
         let (mut actual, mut expected) = (Vec::new(), Vec::new());
         for mode in [RenderMode::Hardware, RenderMode::Software] {
             let mut m = HudMetrics {
                 mode, hw_available: true, preset_idx: 2, tris: 53224,
                 fps: 0.0, frame_ms: 0.0, pass_us: 0, gpu_pass_us: None,
-                cpu_pass_us: None, draws: 9,
+                cpu_pass_us: None, draws: 9, held: None,
             };
             render_top_hud_rgba(&fonts, &m, &mut cached, &mut actual);
             for fps in [60.0, 4.5, 59.9] {
@@ -1419,8 +1326,51 @@ mod tests {
                 update_stats(&fonts, &m, &mut cached, &mut actual);
                 render_top_hud_rgba(&fonts, &m, &mut reference, &mut expected);
                 let diff = actual.iter().zip(&expected).position(|(a,b)| a != b);
-                assert_eq!(diff.map(|i| (i / 4 % cached.w, i / 4 / cached.w)), None);
+                assert_eq!(diff.map(|i| (i / 4 % W, i / 4 / W)), None);
             }
+        }
+    }
+
+    /// The words are clear over whatever is behind them, a key's ground is whole, and round both one sees the scene. Without a chip there is one key, which takes all the room.
+    #[test]
+    fn what_stands_over_the_scene_lets_it_through() {
+        let fonts = Typography::load();
+        let mut m = HudMetrics { mode: RenderMode::Hardware, hw_available: true, preset_idx: 0, tris: 15_432, fps: 58.4, frame_ms: 17.0, pass_us: 9000, gpu_pass_us: Some(9000.0), cpu_pass_us: Some(81_000.0), draws: 9, held: None };
+        assert_eq!(says(&m), ["58 pictures a second", "The graphics chip is 9 times as fast"]);
+        let mut out = Vec::new();
+        render_bot_hud_rgba(&fonts, &m, &mut Glass::new(BOT_HUD_H), &mut out);
+        let at = |x: f32, y: f32| { let i = (((y * SCALE) as usize - BOT_HUD_Y as usize) * W + (x * SCALE) as usize) * 4; [out[i], out[i + 1], out[i + 2], out[i + 3]] };
+        let [x, y, w] = kit::half(0);
+        assert_eq!((at(x + 20.0, y + 8.0)[3], at(x + 1.0, y + 1.0)[3], at(x + w + 4.0, y + 20.0)[3]), (255, 0, 0));
+        assert!(at(x + 20.0, y + 8.0)[0] > 200 && at(kit::half(1)[0] + 20.0, y + 8.0)[0] < 60, "what is on is white");
+        assert_eq!((key_at(&m, 100, 1500), key_at(&m, 600, 1500), key_at(&m, 360, 700)), (Some(0), Some(1), None));
+        m.hw_available = false;
+        assert_eq!((key_at(&m, 100, 1500), keys(&m).len()), (Some(1), 1));
+    }
+
+    /// `SHOTS=DIR cargo test -p violet3d pictures`
+    #[test]
+    fn pictures() {
+        if !kit::shots::wanted() {
+            return;
+        }
+        let f = Typography::load();
+        for (name, hw, mode, held, fps) in [("1-chip", true, RenderMode::Hardware, None, 58.0), ("2-processor", true, RenderMode::Software, Some(1), 4.0), ("3-no-chip", false, RenderMode::Software, None, 0.0)] {
+            let m = HudMetrics { mode, hw_available: hw, preset_idx: 0, tris: 15_432, fps, frame_ms: 17.0, pass_us: 9000, gpu_pass_us: hw.then_some(9000.0), cpu_pass_us: Some(81_000.0), draws: 9, held };
+            let mut cv = Canvas::new(W, H);
+            let ground = |y: usize| rgb(10 + (y / 40) as u8, 8 + (y / 50) as u8, 22 + (y / 20) as u8);
+            for y in 0..H {
+                cv.px[y * W..(y + 1) * W].fill(ground(y));
+            }
+            for (top, h, draw) in [(TOP_HUD_Y, TOP_HUD_H, render_top_hud_rgba as fn(&Typography, &HudMetrics, &mut Glass, &mut Vec<u8>)), (BOT_HUD_Y, BOT_HUD_H, render_bot_hud_rgba)] {
+                let mut out = Vec::new();
+                draw(&f, &m, &mut Glass::new(h), &mut out);
+                for (i, c) in out.chunks_exact(4).enumerate() {
+                    let at = top as usize * W + i;
+                    cv.px[at] = violet::mix(cv.px[at], rgb(c[0], c[1], c[2]), f32::from(c[3]) / 255.0);
+                }
+            }
+            kit::shots::keep(&format!("violet3d-{name}"), &cv);
         }
     }
 
@@ -1429,9 +1379,9 @@ mod tests {
         let meshes = SceneMeshes::build(PRESETS[0]);
         let grid_rgba = build_grid_texture();
         let crystal_rgba = build_crystal_texture();
-        let fonts = Fonts::load();
-        let mut top_cv = Canvas::new(SCREEN_W as usize, TOP_HUD_H as usize);
-        let mut bot_cv = Canvas::new(SCREEN_W as usize, BOT_HUD_H as usize);
+        let fonts = Typography::load();
+        let mut top_cv = Glass::new(TOP_HUD_H);
+        let mut bot_cv = Glass::new(BOT_HUD_H);
         let mut top_rgba = Vec::new();
         let mut bot_rgba = Vec::new();
         let metrics = HudMetrics {
@@ -1445,6 +1395,7 @@ mod tests {
             gpu_pass_us: Some(1800.0),
             cpu_pass_us: Some(95_000.0),
             draws: 9,
+            held: None,
         };
         render_top_hud_rgba(&fonts, &metrics, &mut top_cv, &mut top_rgba);
         render_bot_hud_rgba(&fonts, &metrics, &mut bot_cv, &mut bot_rgba);

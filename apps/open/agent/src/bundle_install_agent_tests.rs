@@ -122,6 +122,7 @@ fn bundle_send_large_stop_and_wait_then_verified_success_only() {
         && m["ok"] == true
         && m["sha256"] == secure::hex(&secure::sha256(&[&raw]))
         && m["bytes"] == raw.len() as u64));
+    assert_eq!(a.composer.view.outcome, Some(crate::faceplate::pages::Outcome::App("game".into(), "Game".into())), "its page asks what to do with it");
     let disk = disk.lock().unwrap();
     assert_eq!(disk.installed, raw);
     assert_eq!(disk.max_piece, 14336);
@@ -192,7 +193,7 @@ fn bundle_send_corruption_failure_cancel_disconnect_and_timeout_keep_prior() {
             }
             _ => {
                 a.on_record(&wire(0, &raw[..512]));
-                a.on_net(link::Net::Lost("test disconnect".into()));
+                a.on_net(link::Net::Lost("test disconnect".into(), false));
             }
         }
         assert!(a.bundle_install.is_none(), "mode {mode}");

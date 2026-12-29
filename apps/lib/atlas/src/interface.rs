@@ -6,11 +6,19 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use violet::{device, keyboard, Fonts, Screen};
 
-/// One frame while something moves.
-
 enum View {
     Maps(Box<Maps>),
     Compass(Box<Compass>),
+}
+
+impl View {
+    /// What moves goes on to `now`; true: the next picture is another.
+    fn advance(&mut self, now: Instant) -> bool {
+        match self {
+            View::Maps(maps) => maps.advance(now),
+            View::Compass(compass) => compass.advance(now),
+        }
+    }
 }
 
 pub fn run(compass: bool) {
@@ -23,10 +31,14 @@ pub fn run(compass: bool) {
     let mut next = Instant::now();
     let mut dirty = true;
     println!("{}: ready", if compass { "compass" } else { "maps" });
+    // something moved in the last picture; and a picture was said to be due as the loop went to sleep
+    // (`due` says "now" once for each)
+    let (mut moving, mut said) = (false, false);
     loop {
-        let now = Instant::now();
-        let mut moving = false;
+        let mut early = Duration::ZERO;
+        let said_so = std::mem::take(&mut said);
         if active {
+            let now = Instant::now();
             if now >= next {
                 dirty |= match &mut view {
                     View::Maps(maps) => maps.poll(),
@@ -34,17 +46,25 @@ pub fn run(compass: bool) {
                 };
                 next = now + Duration::from_secs(1);
             }
-            moving = match &mut view {
-                View::Maps(maps) => maps.tick() | maps.advance(now),
-                View::Compass(compass) => compass.advance(now),
-            };
+            if let View::Maps(maps) = &mut view {
+                dirty |= maps.tick();
+            }
+            if !dirty && !moving {
+                moving = view.advance(now);
+            }
+            // a picture is drawn when one is due, on the panel's grid, however many touches came since the
+            // last, and what moves, or goes with a finger, is where it is at that picture's own instant
             if dirty || moving {
-                match &mut view {
-                    View::Maps(maps) => maps.draw(&mut cv, &old),
-                    View::Compass(compass) => compass.draw(&mut cv),
+                early = if said_so { Duration::ZERO } else { violet::frame::due() };
+                if early.is_zero() {
+                    moving = view.advance(violet::frame::time());
+                    match &mut view {
+                        View::Maps(maps) => maps.draw(&mut cv, &old),
+                        View::Compass(compass) => compass.draw(&mut cv),
+                    }
+                    screen.show_all(&cv);
+                    dirty = false;
                 }
-                screen.show_all(&cv);
-                dirty = false;
             }
         }
         let mut wait = next.saturating_duration_since(Instant::now());
@@ -53,13 +73,19 @@ pub fn run(compass: bool) {
                 wait = wait.min(at.saturating_duration_since(Instant::now()));
             }
         }
+        if !early.is_zero() {
+            wait = early;
+        } else if active && moving {
+            wait = violet::frame::due();
+            said = wait.is_zero();
+        }
         let first = if !active {
             match input.recv() {
                 Ok(event) => event,
                 Err(_) => break,
             }
         } else {
-            match input.recv_timeout(if moving { violet::frame::due() } else { wait }) {
+            match input.recv_timeout(wait) {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(_) => break,

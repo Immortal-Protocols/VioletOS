@@ -18,6 +18,10 @@ const CONSENT_POLL_MS: u64 = 200;
 
 /// The answer to one phone command.
 pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, connected: impl Fn() -> bool) -> Value {
+    // (stopped, or the Mac went, before it began: nothing is done)
+    if !connected() {
+        return json!({"status": "stopped_by_owner"});
+    }
     match action {
         "screenshot_display" | "screenshot" => screenshot_display(shot, pairing, connected),
         "screen_share_stop" => {
@@ -181,17 +185,59 @@ fn encode_png_bounded(w: u32, h: u32, rgb: &[u8]) -> (u32, u32, Vec<u8>) {
     (nw, nh, png(nw, nh, &small))
 }
 
+/// One picture of what the person came from, for a question of theirs: width, height, RGB. It is the paired agent's own look at the glass, which the system gives only
+/// while its owner lets the agent see the screen (Settings, Violet). Else why not, in a line.
+pub fn see_once(pairing: Option<&str>) -> Result<(u32, u32, Vec<u8>), String> {
+    let (_, r) = capture_display(pairing, || true).map_err(|e| unseen(&e))?;
+    let rgb = std::fs::read(DISPLAY_PATH);
+    let _ = std::fs::remove_file(DISPLAY_PATH);
+    seen(&r, rgb.unwrap_or_default())
+}
+
+fn seen(r: &str, rgb: Vec<u8>) -> Result<(u32, u32, Vec<u8>), String> {
+    let f: Vec<&str> = r.split_whitespace().collect();
+    let num = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    if f.first() == Some(&"ok") && num(1) > 0 && rgb.len() == (num(1) * num(2) * 3) as usize {
+        return Ok((num(1), num(2), rgb));
+    }
+    Err(unseen(r))
+}
+fn unseen(r: &str) -> String {
+    match r.trim().strip_prefix("error ").unwrap_or("") {
+        "denied" | "consent_required" | "revoked" => "Violet may not see the screen. You can change that in Settings, under Violet.",
+        "sensitive_ui" => "Home, Settings and Violet itself are never looked at.",
+        "credential_active" => "Not while a password is being typed there.",
+        _ => "There is no picture of it right now.",
+    }
+    .into()
+}
+
+const DISPLAY_PATH: &str = "/tmp/.agent-display";
+
 fn screenshot_display(shot: &mut u64, pairing: Option<&str>, connected: impl Fn() -> bool) -> Value {
-    const PATH: &str = "/tmp/.agent-display";
+    match capture_display(pairing, &connected) {
+        Err(e) => screenshot_error(&e),
+        Ok((id, r)) => {
+            let mut result = read_screenshot(shot, &r, DISPLAY_PATH);
+            if result["status"] == "ok" {
+                result["releaseTicket"] = json!(id);
+            }
+            result
+        }
+    }
+}
+
+/// Display's own picture of the glass, for the paired agent while it may see that: its ticket and what the system said of it, the pixels in `DISPLAY_PATH`. Else that line.
+fn capture_display(pairing: Option<&str>, connected: impl Fn() -> bool) -> Result<(u32, String), String> {
     static CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_capture) = CAPTURE.try_lock() else { return screenshot_error("error display_busy") };
-    let _ = std::fs::remove_file(PATH);
-    let Some(pairing) = pairing else { return screenshot_error("error revoked") };
+    let Ok(_capture) = CAPTURE.try_lock() else { return Err("error display_busy".into()) };
+    let _ = std::fs::remove_file(DISPLAY_PATH);
+    let Some(pairing) = pairing else { return Err("error revoked".into()) };
     let begin_command = format!("screenshot display paired {pairing}");
     let mut begin = String::new();
     for _ in 0..10 {
         if !connected() {
-            return screenshot_error("error revoked");
+            return Err("error revoked".into());
         }
         begin = violet::sys(&begin_command);
         if begin.trim() != "error display_busy" {
@@ -200,7 +246,7 @@ fn screenshot_display(shot: &mut u64, pairing: Option<&str>, connected: impl Fn(
         std::thread::sleep(Duration::from_millis(37));
     }
     let Some(id) = begin.trim().strip_prefix("pending ").and_then(|s| s.parse::<u32>().ok()) else {
-        return screenshot_error(&begin);
+        return Err(begin);
     };
     let cmd = format!("screenshot display {id}");
     for poll in 0..=CONSENT_WAIT_POLLS {
@@ -215,17 +261,13 @@ fn screenshot_display(shot: &mut u64, pairing: Option<&str>, connected: impl Fn(
             continue;
         }
         if connected() {
-            let mut result = read_screenshot(shot, &r, PATH);
-            if result["status"] == "ok" {
-                result["releaseTicket"] = json!(id);
-            }
-            return result;
+            return Ok((id, r));
         }
         break;
     }
     violet::sys(&format!("{cmd} cancel"));
-    let _ = std::fs::remove_file(PATH);
-    screenshot_error(if connected() { "error pending" } else { "error revoked" })
+    let _ = std::fs::remove_file(DISPLAY_PATH);
+    Err(if connected() { "error pending" } else { "error revoked" }.into())
 }
 
 /// Recheck the grant at the point the main loop hands the result to the paired link.
@@ -265,7 +307,7 @@ fn read_screenshot(shot: &mut u64, r: &str, path: &str) -> Value {
     *shot += 1;
     json!({"status": "ok", "imageBase64": base64(&encoded), "width": ew, "height": eh,
            "displayWidth": dw, "displayHeight": dh, "packageName": f[5], "screenshotId": format!("violet-{shot}"),
-           "scope": if path == "/tmp/.agent-display" { "phone_display" } else { "app" }, "mimeType": "image/png"})
+           "scope": if path == DISPLAY_PATH { "phone_display" } else { "app" }, "mimeType": "image/png"})
 }
 
 /// A tap ([x, y]) or a swipe ([x1, y1, x2, y2]) in display pixels.
@@ -362,6 +404,15 @@ mod tests {
         ] {
             assert_eq!(app_api(&args, || true)["errorCode"], "invalid_request");
         }
+    }
+
+    #[test]
+    fn a_picture_that_was_not_allowed_says_so_in_a_line() {
+        use super::seen;
+        assert_eq!(seen("ok 2 1 720 1600 maps", vec![1; 6]), Ok((2, 1, vec![1; 6])));
+        assert!(seen("error denied", vec![]).unwrap_err().contains("Settings"), "and where that is changed");
+        assert!(seen("error sensitive_ui", vec![]).unwrap_err().contains("never looked at"));
+        assert!(seen("ok 2 1 720 1600 maps", vec![1; 5]).is_err(), "half a picture is none");
     }
 
     #[test]

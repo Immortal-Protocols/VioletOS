@@ -29,6 +29,7 @@
 // frames that differ; a frame the same as an earlier one is kept once), per frame u16 (which kept frame it is), u32
 // length, then the kept frames' w x h coverage bytes, row by row, one after another, as one raw DEFLATE stream (a
 // frame's boil is much like the last one's: one stream is a third smaller than a stream a frame).
+// (28 December 2026) What this makes has the browser's torn edge, which the phone's signs have no more: run tools/smooth_signs.mjs after it.
 import { spawn } from 'node:child_process';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';

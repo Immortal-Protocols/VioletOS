@@ -13,12 +13,13 @@ use super::scene::{Rect, Scene, W};
 
 /// The rows of the screen the Open Runtime's surface may be shown on as a
 /// hardware layer now, or None: `client` must be in front, unscaled, the
-/// screen on and uncovered.
+/// screen on and uncovered, or covered by what lies on a plane over it (`Scene::set_through`).
 pub fn open_layer_rows(scene: &Scene, client: u32) -> Option<Rect> {
-    if client == 0 || scene.front() != client || scene.scale() != (1, 1) || scene.covered() || !scene.is_on() {
+    if client == 0 || scene.front() != client || scene.scale() != (1, 1) || (scene.covered() && !scene.through()) || !scene.is_on() {
         return None;
     }
-    let r = scene.client_region();
+    // (covered, no row is the client's to change; its surface lies under all of them all the same, those of the band, too)
+    let r = if scene.covered() { super::scene::SCREEN } else { scene.client_region() };
     (!r.is_empty() && r.x0 == 0 && r.x1 == W).then_some(r)
 }
 

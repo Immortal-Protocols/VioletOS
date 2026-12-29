@@ -403,3 +403,22 @@ fn screen_preference_bridge_faults_are_not_absence() {
     assert!(rt.fs.replace(path, &[b'f'; 101], 0));
     assert_eq!(read(), Err(()));
 }
+
+/// My Violet says how it stands, and can change nothing of it; no other application hears it.
+#[test]
+fn who_may_know_whether_the_agent_sees_the_screen() {
+    let mut w = World::boot(Image::new().app("calc", "").app("myviolet", "caps: phone-data install-apps\n"));
+    let agent = w.start("/apps/agent", None).expect("agent starts");
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    write_pairing(&mut w, agent, 'a', '1');
+    let mine = w.open_app("myviolet");
+    assert_eq!(w.app(mine).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    for word in ["on", "off", "forget", "release 1"] {
+        assert_eq!(w.app(mine).sys(&format!("screen-access {word}")), "error not allowed", "{word}");
+    }
+    let calc = w.open_app("calc");
+    assert_eq!(w.app(calc).sys("screen-access status"), "error not allowed");
+    w.rt.set_foreground(Some(settings));
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+}

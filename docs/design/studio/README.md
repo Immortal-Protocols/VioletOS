@@ -15,16 +15,15 @@ application, the system's own screens and the gestures are ported from the Facep
 
 | Gesture | What it does | Numbers |
 | --- | --- | --- |
-| Power key, one press | the screen on or off (from sleep it wakes at once; awake, it waits for a second press) | `powerKey.double` 0.32 s |
+| Power key, one press | the screen on or off, at once | |
 | Power key, held | the agent, at that moment, before the key is let go | `powerKey.hold` 0.42 s |
-| Power key, two presses | the power sheet (hold to power off) | `powerKey.double`, `hold.seconds` 3 |
 | Swipe up from the foot | close an app or send the agent away | `glide`, `push` |
-| Hold a tile on Home | the hold menu: Small / Square / Wide, Rename, Open source, Edit Home | `holdMenu` |
+| Hold a tile on Home | it lifts and is in the hand, all tiles move, and at the foot stand Remove and Open source (apps/open/home/src/board.rs, bins.rs); a touch on a name renames. The reference's hold menu is not built any more (28 December) | 0.35 s |
 | The agent's key at the foot of Home (Settings › Look, off by default) | capsule, thumb key or bar; the ring says what the agent is doing | `agentKey` |
 
 ## The screens (in `screens/`)
 
-- **Home**: `home`, `edit`, `hold-menu`, `rename`, `not-built`, `building-ring`, `building-plant`, `akey-*` (the agent's key, three forms, four states; on the phone the key does not repeat a build, which only the tile first on Home shows)
+- **Home**: `home`, `edit`, `hold-menu` (not built any more), `rename`, `not-built`, `building-ring`, `building-plant`, `akey-*` (the agent's key, three forms, four states; on the phone the key does not repeat a build, which only the tile first on Home shows)
 - **The system**: `ask-*` (the eight questions an app can ask), `pair`, `power`, `band-*` (the status bar: LTE, low battery, no SIM, charging)
 - **Applications**: `missions*`, `music*`, `recorder*`, `compass`, `calculator`, `notes`, `arcade`, `health`, `store*`, `myviolet*`, `open-source`, `agent`, `agent-typing`, `keyboard`
 - **Settings**: `settings*`, `cell` (Mobile data), `nettest` (the connection test), `privacy`

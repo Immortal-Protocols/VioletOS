@@ -31,6 +31,12 @@ KEY = rgb(0, 0, 0)               # the one round key; its label is GROUND
   said in words (and a tone), not in red or green.
 - **Everything is a tile.** Surfaces are TILE with radius 46 (rows, cards) or 38 (buttons); tiles sit 2 px
   apart in a stack, or 16 px apart in a grid. Margins 40 on both sides, so tiles are 640 wide.
+- **Room.** A step is 8 px. What is inside a thing has at most half of the room that is round it. A box holds its words 40
+  from its sides and 32 from its top; what lies in a box has the box's corner less the distance between them, never under 12.
+  In a button with round ends words begin half its height from the end, a sign a third of it; 16 between a sign and its word,
+  8 between a word and a small arrow; two buttons side by side are 16 apart, one group of tiles 64 from the next.
+- **What scrolls** goes softly out of sight at the head and at the foot (Rust: `violet::faceplate::edges`, AGENTS.md): no
+  line, no strip, no page cut off above a button.
 - **Type.** Words in the regular face (`bold=False`); bold only for a title and a number that is the point of
   the screen. Body 32, secondary 24 (SOFT), row titles 40, the one big figure 120 (regular, INK). Text on a
   tile passes `bg=TILE` (or `bg=TILE_DOWN` while pressed).

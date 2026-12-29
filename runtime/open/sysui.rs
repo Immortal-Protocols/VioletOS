@@ -429,6 +429,10 @@ pub struct Caller {
     pub opener: bool,
     pub settings: bool,
     pub home: bool,
+    /// The App Store from the boot image: it alone knows whose an app is.
+    pub store: bool,
+    /// The phone's top edge from the boot image (topedge.rs).
+    pub edge: bool,
     /// USB Diagnostics' "@sys" (handset): the developer at the cable.
     pub usb: bool,
     pub locked: bool,
@@ -445,7 +449,7 @@ const USB: u8 = 8;
 const HOME: u8 = 16;
 const NOT_LOCKED: u8 = 32;
 const NOT_COVERED: u8 = 64;
-const RULES: [(&str, u8); 17] = [
+const RULES: [(&str, u8); 21] = [
     // Synthetic touches: never from an app, never onto system UI.
     ("bench", USB | NOT_COVERED),
     // The Bluetooth host from the Mac (btlink.rs `usb`): a developer's client,
@@ -453,6 +457,10 @@ const RULES: [(&str, u8); 17] = [
     // keys), so never while the phone is locked.
     ("bt", USB | NOT_LOCKED),
     ("open", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
+    // Out of a place on the page a person touches: from that page alone (and device.rs asks whether it may have Home open something).
+    ("open-here", FRONT | NOT_LOCKED | NOT_COVERED),
+    // What an application of one's own looks like, for the page a person looks at (device.rs `picture_of` says whose, and for whom).
+    ("picture", FRONT | NOT_LOCKED | NOT_COVERED),
     ("launch", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
     ("install-app", FRONT | SYSTEM | NOT_LOCKED | NOT_COVERED),
     ("home", FRONT | NOT_LOCKED | NOT_COVERED),
@@ -462,6 +470,8 @@ const RULES: [(&str, u8); 17] = [
     ("mic", FRONT | NOT_LOCKED),
     ("lock", FRONT | SYSTEM),
     ("brightness", SYSTEM),
+    ("night", SYSTEM),
+    ("warm", SYSTEM),
     ("notifications", HOME | NOT_LOCKED),
     ("voice", SYSTEM | USB),
     // Agent screen-share / vision commands: never while locked or covered.
@@ -491,6 +501,21 @@ pub fn agent_command_setting_allowed(value: &str) -> bool {
     !value.split_once(':').is_some_and(|(_, verb)| verb == "unpair")
 }
 
+/// Who hears that application `by` changed the look: Home, so that it stands in it before it is seen again (it would come back light and
+/// turn dark before one's eyes); and the application in front, to which it is as if it came to the front anew: it reads the look and draws
+/// itself (the control center turns the page under it dark). Whoever changed it knows.
+pub fn who_sees_the_look(by: usize, front: Option<usize>, home: Option<usize>) -> [Option<usize>; 2] {
+    let not_by = |i: &usize| *i != by;
+    [home.filter(not_by), front.filter(not_by).filter(|f| Some(*f) != home)]
+}
+
+/// Applications whose pages are drawn in the look the phone wears, its light or the dark. What one of them showed last in another look is not what
+/// it is about to show: opened, it stands on the look's own ground until it has drawn itself anew. (It opened white in the dark, a
+/// page of half of either, and turned black at the end.) Any other page is what it was.
+pub fn wears_the_look(path: &str) -> bool {
+    matches!(path, "/apps/settings" | "/apps/myviolet" | "/apps/store" | "/apps/osstore" | "/apps/missions" | "/apps/arcade")
+}
+
 /// Ok, or the answer that refuses the command.
 pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
     let rule = match (verb, arg) {
@@ -498,15 +523,34 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
         ("set", Some("agent.offer")) => return if c.opener && !c.home && !c.usb { Ok(()) } else { Err("error not allowed\n") },
         ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(()) } else { Err("error not allowed\n") },
+        // Which apps somebody made themselves (`fp.mine.ID`, for My Violet): the App Store finds it out behind Home too, and
+        // says nothing else from there.
+        ("set", Some(key)) if c.store && key.starts_with("fp.mine.") => return Ok(()),
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.
+        // (the control center's power sign, held, and its slider pulled to the end: the edge is never in front. Not on a locked phone, nor under a question of the system's)
+        ("power", Some("off" | "reboot")) if c.edge => SYSTEM | NOT_LOCKED | NOT_COVERED,
         ("power", Some("off" | "sheet")) => FRONT | NOT_LOCKED,
         ("location", _) => FRONT | NOT_LOCKED | NOT_COVERED,
+        // The top edge: only it says how it stands and hears what happens; only the phone's own
+        // applications say something there themselves (any other notifies).
+        // (the search in what is pulled down there is Home's own: over whatever is in front)
+        ("home", Some("search")) if c.edge => SYSTEM | NOT_LOCKED | NOT_COVERED,
+        ("top", Some("take" | "tell" | "ground" | "gives" | "calls")) => return if c.edge { Ok(()) } else { Err("error not allowed\n") },
+        // What an application plays, under its own name and sign, and what was answered to it: anyone's to say of itself.
+        ("top", Some("playing" | "live" | "answers")) => return Ok(()),
+        // That something was copied: one word of the phone's own, from whichever application is on screen (topedge.rs; no text comes along).
+        ("top", Some("copied")) => FRONT | NOT_LOCKED | NOT_COVERED,
+        ("top", _) => SYSTEM,
         // Screen-share revocation is always allowed from the app in front or system/USB.
         ("screenshot", Some("display")) => SYSTEM,
         ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
         // Home's delete confirmation is meaningful only while Home is visible.
         // Agent and Settings keep their existing capability-checked install path.
+        // (Undo stands at the phone's top edge, over whatever is in front by then: it only puts back what was deleted a moment ago, in
+        // Home or in Settings, and not on a locked phone)
+        ("uninstall", Some("undo")) if c.home || c.settings => NOT_LOCKED | HOME | SYSTEM,
+        ("install-app", Some(".undo")) => return if c.locked { Err("error locked\n") } else { Ok(()) },
         ("uninstall", _) if c.home => return if c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
         ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(()) } else { Err("error not allowed\n") },
         ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,

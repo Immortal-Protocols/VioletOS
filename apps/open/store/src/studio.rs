@@ -43,11 +43,10 @@ pub const KEY_H: f32 = 63.0;
 pub const FOOT: f32 = 12.0;
 
 /// The top and height of the dark key at the foot while the keyboard is `up` (0 to 1): 63 high
-/// and 12 over the edge at rest; with the keyboard up a control high, 8 over its top edge.
+/// and 12 over the edge at rest; with the keyboard up a control high, as far over its tray.
 pub fn add_key(up: f32) -> (f32, f32) {
     let h = violet::keyboard::key_height(KEY_H, up);
-    let foot = FOOT - (FOOT - 8.0) * up.clamp(0.0, 1.0);
-    (fp::parts::H - violet::keyboard::HEIGHT * up - foot - h, h)
+    (fp::parts::H - violet::keyboard::HEIGHT * up - FOOT - h, h)
 }
 /// The foot of what scrolls stands a seam above the key.
 pub const FADE_GAP: f32 = 4.0;
@@ -134,14 +133,18 @@ pub fn search(cv: &mut Canvas, f: &Typography, y: f32, placeholder: &str, text: 
     let (cx, cy, ink) = (X + 26.25, y + 24.5, 0xFF828282);
     cv.ring(cx * s, cy * s, 5.0 * s, 1.5 * s, ink);
     cv.line((cx + 4.0) * s, (cy + 4.0) * s, (cx + 7.6) * s, (cy + 7.6) * s, 1.5 * s, ink);
-    let (words, ink) = if text.is_empty() { (placeholder, st::TILE_INK) } else { (text, INK) };
-    fp::parts::clip(cv, f, st::text_style(), words, X + 46.0, y + 17.0, W - 60.0, ink);
+    // (what could be there and what is, at one place; of what is in hand the part one writes in: violet::select. They end before the disc that clears them)
+    let (left, top) = (X + 46.0, y + 17.0);
+    if text.is_empty() {
+        violet::select::hint(cv, f, st::text_style(), placeholder, left, top, W - 60.0, st::TILE_INK);
+    }
+    violet::select::words(cv, f, st::text_style(), text, left, top, W - 106.0, INK);
 }
 
-/// The caret in the search field after what is typed.
+/// The caret in the search field after what is typed, where that is not in hand (`violet::select::Field`).
 pub fn caret(cv: &mut Canvas, f: &Typography, y: f32, text: &str) {
-    let x = X + 46.0 + f.width(st::text_style(), text);
-    cv.fill(st::rect(x, y + 16.0, 1.5, 22.0), st::INK);
+    let x = X + 46.0 + if text.is_empty() { -violet::select::BEFORE } else { f.width(st::text_style(), text) + 1.0 };
+    violet::select::caret(cv, f, st::text_style(), x, y + 17.0, st::INK, 1.0);
 }
 
 /// The grey disc that clears the search field (round 42), at its right end.
@@ -182,22 +185,20 @@ pub fn ask_page(cv: &mut Canvas, f: &Typography, sentence: &str, picture: &str, 
     fp::picture(cv, picture, frame, 132.0, middle - 48.0, 96.0, (fp::Hold::Grid, fp::Hold::Grid), INK, None);
     let body = st::text_style();
     f.label_mid(cv, body, line, 8.0, 352.0, line_top, st::TILE_INK);
-    ring_key(cv, f, tops[0], pressed == Some(0), ring_t);
+    ring_key(cv, f, tops[0], "Build with Violet", pressed == Some(0), ring_t);
     if let (Some(word), Some(&top)) = (white, tops.get(1)) {
         cv.round_rect(st::rect(8.0, top, 344.0, KEY_H), st::KEY_RADIUS * fp::SCALE, if pressed == Some(1) { st::PRESSED } else { st::GROUND });
         f.label_mid(cv, body, word, 8.0, 352.0, top + (KEY_H - 20.0) / 2.0, INK);
     }
 }
 
-/// The dark key "Build with Violet": the agent's ring (28) 10 before the words, centred together.
-pub fn ring_key(cv: &mut Canvas, f: &Typography, y: f32, pressed: bool, t: f64) {
+/// The dark key that hands work to her: the agent's ring before the words, both in its middle together.
+pub fn ring_key(cv: &mut Canvas, f: &Typography, y: f32, word: &str, pressed: bool, t: f64) {
     cv.round_rect(st::rect(8.0, y, 344.0, KEY_H), st::KEY_RADIUS * fp::SCALE, if pressed { st::KEY_PRESSED } else { st::KEY });
     let body = st::text_style();
-    let word = "Build with Violet";
-    let tw = f.width(body, word);
-    let left = 8.0 + (344.0 - tw - 38.0) / 2.0;
-    fp::ring::draw(cv, left + 14.0, y + KEY_H / 2.0, 28.0, fp::ring::Mode::Hand, t, st::ON_KEY);
-    f.label(cv, body, word, left + 38.0, y + (KEY_H - 20.0) / 2.0, st::ON_KEY);
+    let (ring, left) = fp::ring::in_key(8.0, 344.0, f.width(body, word));
+    fp::ring::draw_in_key(cv, ring, y + KEY_H / 2.0, t, st::ON_KEY);
+    f.label(cv, body, word, left, y + (KEY_H - 20.0) / 2.0, st::ON_KEY);
 }
 
 // ---------------------------------------------------------------- the first page: mix
@@ -491,8 +492,9 @@ pub fn card(cv: &mut Canvas, f: &Typography, top: f32, c: &Card) {
         f.label(cv, typed, typed_tail(f, typed, repo, end - start), start, ty, INK);
     }
     if c.caret {
+        // (before the hint stands "github.com/": there is no room to stand clear of both)
         let at = start + if repo.is_empty() { 0.0 } else { f.width(typed, typed_tail(f, typed, repo, end - start)) + 1.0 };
-        cv.fill(st::rect(at, ty - 1.0, 1.5, 22.0), INK);
+        violet::select::caret(cv, f, typed, at, ty, INK, 1.0);
     }
     if !repo.is_empty() {
         // the clear disc: #B3B3B3, a white cross of 10 at 1.5
@@ -509,7 +511,7 @@ pub fn card(cv: &mut Canvas, f: &Typography, top: f32, c: &Card) {
     let (kx, ky, kw, kh) = card_key(top, 0);
     if c.ready {
         let t = c.ring_t;
-        st::key(cv, f, kx, ky, kw, kh, c.word, true, c.pressed == Some(0), if c.ring { 28.0 } else { 0.0 }, |cv, mx, my, size, ink| fp::ring::draw(cv, mx + size / 2.0, my + size / 2.0, size, fp::ring::Mode::Hand, t, ink));
+        st::key(cv, f, kx, ky, kw, kh, c.word, true, c.pressed == Some(0), if c.ring { fp::ring::KEY_BOX } else { 0.0 }, |cv, mx, my, size, ink| fp::ring::draw(cv, mx + size / 2.0, my + size / 2.0, size, fp::ring::Mode::Hand, t, ink));
     } else {
         cv.round_rect(st::rect(kx, ky, kw, kh), wp::key::CORNER * s, st::TILE);
         let style = Style { size: 15.0, line: 20.0, ..body };

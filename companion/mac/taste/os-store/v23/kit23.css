@@ -1,0 +1,5 @@
+/* version 23: what every set of it uses (kit23.js) */
+.ln23 { display: block; overflow: visible; }
+/* figures as they are written: no typewriter's 1, the colon in the middle of their height */
+.fig23 { font-variant-numeric: proportional-nums; font-feature-settings: "calt", "case"; letter-spacing: -.03em; }
+.fig23 i { font-style: normal; position: relative; top: -.07em; }

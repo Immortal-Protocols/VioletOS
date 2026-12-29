@@ -1,0 +1,10 @@
+.lq19 { position: absolute; inset: 0; z-index: 8; pointer-events: none; } .lq19.un { z-index: 2; } .lq19.ov { left: 12px; top: 12px; width: 360px; height: 800px; right: auto; bottom: auto; z-index: 18; } .lq19 > svg { position: absolute; inset: 0; width: 360px; height: 800px; overflow: visible; } .in19 { position: absolute; inset: 0; color: #ececec; font-size: 14px; line-height: 20px; }
+.cl19 { position: absolute; inset: 0; } .cl19 > *, .in19 > * { position: absolute; left: 0; top: 0; transform-origin: 0 0; } .in19 button, .in19 .hit { pointer-events: auto; } .in19 button { color: inherit; background: none; border: 0; padding: 0; font: inherit; }
+.hd19 { width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; white-space: nowrap; } .hd19.pl { border-radius: 23px; height: 46px; font-size: 15px; line-height: 20px; letter-spacing: -.008em; }
+.hd19:focus-visible, .her19:focus-visible { outline: 2px solid #8a8a8a; outline-offset: 2px; }
+.her19 { width: 68px; height: 68px; border-radius: 50%; } .her19 .rg, .her19 .sg { position: absolute; left: 50%; top: 50%; width: 164px; height: 164px; margin: -82px; pointer-events: none; } .her19 .sg { display: grid; place-items: center; opacity: 0; }
+.wd19 { color: #000; white-space: nowrap; pointer-events: none; }
+.z19 .zhome, .z19 .pg19 { transition: none; will-change: filter, opacity; } .pg19 { position: absolute; inset: 0; background: var(--bg); overflow: hidden; }
+.gl19 { overflow: hidden; corner-shape: var(--sq); background: #fff; touch-action: none; } .gl19 img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; } .gl19 .pg { position: absolute; left: 0; top: 0; width: 360px; height: 800px; transform-origin: 0 0; background: var(--bg, #fff); color: var(--ink, #000); pointer-events: none; display: block; text-align: left; } .gl19 .zhome { inset: 0; }
+/* a sign and its word in a head */
+.lf19 { display: flex; align-items: center; gap: 8px; }

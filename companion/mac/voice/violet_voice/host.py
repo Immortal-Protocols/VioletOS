@@ -195,7 +195,6 @@ class VoiceServer:
         self.models = None
         self.local_model_runtime = None
         self._audio_lock = threading.Lock()
-        self.speak_mac_replies = False
         self.ready = False
         self._stopping = threading.Event()
         self._load_s: dict[str, float] = {}
@@ -241,10 +240,26 @@ class VoiceServer:
             self._conversation_lines = history
             self._conversation_ready.set()
 
-    def submit_text(self, text: str, *, origin: str = "phone", route: dict | None = None) -> None:
+    def submit_text(self, text: str, *, origin: str = "phone", route: dict | None = None, stops: int | None = None) -> None:
         with self._conversation_lock:
             if self.ready and self.conductor is not None:
-                self.conductor.inject_text_turn(text, origin=origin, route=route)
+                since = {} if stops is None else {"stops": stops}
+                self.conductor.inject_text_turn(text, origin=origin, route=route, **since)
+
+    @property
+    def stops(self) -> int | None:
+        return getattr(self.conductor, "stops", None)
+
+    def stop_answer(self, told=None) -> None:
+        """At once, whatever waits in line. The Mac hears that it was done even when there is nobody to stop."""
+        if self.conductor is not None:
+            self.conductor.stop_answer(told)
+        else:
+            self.bus.emit("stopped", stop=told)
+
+    def hush(self) -> None:
+        if self.conductor is not None:
+            self.conductor.hush()
 
     def _step(self, name: str, detail: str, fn):
         self.bus.emit("status", state="loading", detail=detail)
@@ -325,7 +340,6 @@ class VoiceServer:
             conductor.assistant = self.assistant
             conductor.phone_control = self.phone_control
             conductor.emulator_tools = self.emulator_tools
-            conductor.set_speak_mac_replies(self.speak_mac_replies)
 
             def exec_tool(name, args):
                 if name == "look_at_screen":
@@ -414,11 +428,6 @@ class VoiceServer:
         with contextlib.suppress(Exception):
             self.phone.close()
 
-    def set_speak_mac_replies(self, enabled: bool) -> None:
-        self.speak_mac_replies = bool(enabled)
-        if self.conductor is not None:
-            self.conductor.set_speak_mac_replies(self.speak_mac_replies)
-
     def set_online(self, online):
         with self._audio_lock:
             if self._stopping.is_set() or online == self.transport.online:
@@ -454,8 +463,9 @@ class VoiceServer:
 
 
 def intake(server: VoiceServer, source, pending: queue.Queue) -> None:
-    """Read frames as they arrive. A model choice applies at once and stamps each typed turn after it; everything
-    else waits its turn in ``pending``, where a chat switch can take seconds. Ends with None."""
+    """Read frames as they arrive. A model choice applies at once and stamps each typed turn after it, and so does a
+    stop, which ends every typed turn before it; everything else waits its turn in ``pending``, where a chat switch
+    can take seconds. Ends with None."""
     for kind, body in source:
         c = None
         if kind != frames.MIC:
@@ -468,8 +478,14 @@ def intake(server: VoiceServer, source, pending: queue.Queue) -> None:
             if c.get("cmd") == "chat_model":
                 server.set_chat_model(c.get("model"), c.get("effort"), c.get("seq"))
                 continue
+            if c.get("cmd") in ("interrupt", "hush"):
+                try:
+                    server.stop_answer(c.get("stop")) if c["cmd"] == "interrupt" else server.hush()
+                except Exception:
+                    traceback.print_exc()
+                continue
             if c.get("cmd") == "text":
-                c["route"] = server.chat_route()
+                c["route"], c["stops"] = server.chat_route(), server.stops
         pending.put((kind, body, c))
     pending.put(None)
 
@@ -548,8 +564,6 @@ def main() -> int:
                 server.set_online(bool(c.get("online")))
             elif cmd == "client":
                 server.transport.report(c.get("msg") or {})
-            elif cmd == "speak_mac_replies":
-                server.set_speak_mac_replies(bool(c.get("on", False)))
             elif cmd == "conversation":
                 try:
                     server.set_conversation(c.get("lines"))
@@ -560,9 +574,9 @@ def main() -> int:
                     server.bus.emit("status", state="loading", detail="Active chat setup failed")
             elif cmd == "text" and conductor is not None:
                 origin = str(c.get("origin") or "phone")
-                server.submit_text(str(c.get("text", "")), origin=origin, route=c["route"])
-            elif cmd == "interrupt" and conductor is not None:
-                conductor._background(conductor._interrupt_reply, "phone tap")
+                server.submit_text(str(c.get("text", "")), origin=origin, route=c["route"], stops=c["stops"])
+            elif cmd == "read_aloud" and conductor is not None:
+                conductor.read_aloud(str(c.get("text", ""))[:8000])
             elif cmd == "rename" and conductor is not None and conductor.identity is not None:
                 result = conductor.identity.rename(str(c.get("name", "")))
                 if result.get("ok"):

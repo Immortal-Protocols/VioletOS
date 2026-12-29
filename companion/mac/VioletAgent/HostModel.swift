@@ -55,6 +55,8 @@ final class HostModel: ObservableObject {
     @Published private(set) var pairingKeysAvailable: Bool
     @Published private(set) var pairingError: String?
     @Published private(set) var pairingConnecting = false
+    /// The phone's code was read a while ago, and the phone has not answered yet.
+    @Published private(set) var pairingUnanswered = false
     @Published private(set) var pairingCompletion: UUID?
     let appModel = AppModelService()
     /// the model chosen for ChatGPT and for Bro's tasks, and the lists behind both menus: one for the whole profile
@@ -65,6 +67,36 @@ final class HostModel: ObservableObject {
     private(set) lazy var ownerOS = OwnerOSInstaller(
         promotions: promotionService, support: support, log: { [weak self] in self?.log($0) },
         link: { [weak self] in self?.tenants[$0]?.ownerOSLink })
+    /// What the phone's OS Store asks of this Mac.
+    private(set) lazy var osStore = OSStoreHost(support: support, around: OSStoreHost.Around(
+        checkout: { [weak self] in
+            // (another checkout than this app's own: `defaults write com.immortal.violet.agent osStoreCheckout PATH`)
+            let named = (ProcessInfo.processInfo.environment["VIOLET_OS_STORE_CHECKOUT"] ?? UserDefaults.standard.string(forKey: "osStoreCheckout")).map { URL(fileURLWithPath: $0) }
+            return [named, self?.effectiveLocalRepo].compactMap { $0 }.first(where: OwnerOSBuild.isPhoneCheckout)
+        },
+        tools: { [weak self] in self?.ownerOS.tools() ?? ("/usr/bin/python3", [:]) },
+        send: { [weak self] in self?.tenants[$0]?.sendPhoneJSON($1) },
+        picture: { [weak self] in self?.tenants[$0]?.sendStorePicture($1, $2) },
+        start: { system in
+            guard let system else {
+                _ = try await Emulator.shared.resetOS(rebootIfRunning: true, keepSources: true)
+                return
+            }
+            let file = { system.files[$0].map { URL(fileURLWithPath: $0) } }
+            _ = try await Emulator.shared.applyOS(initfsSource: file("initfs.cpio"), imageSource: file("qemu64.bin"), planSource: file("qemu64.json"),
+                                                  rollbackFloorSource: nil, description: "OS Store: \(system.title)")
+        },
+        hand: { [weak self] image, id, title, key, done in
+            self?.ownerOS.startPrebuilt(image, id: id, title: title, phoneKey: key) { done(false, $0) }
+        },
+        owner: { await AgentSetupTool.githubName() },
+        service: { URL(string: ProcessInfo.processInfo.environment["VIOLET_OS_STORE_SERVICE"] ?? OSStoreHost.service) },
+        phones: { [weak self] in self?.tenants.filter { $0.value.online }.map(\.key) ?? [] },
+        renewed: {
+            let os = Emulator.shared.osStatus
+            return os.overrideActive && os.stockUpdateAvailable && os.overrideDescription?.hasPrefix("OS Store: ") == true
+        },
+        log: { [weak self] in self?.log($0) }))
     let phoneTwinSync: PhoneTwinSyncEngine
     var legacyWorkspaceOwner: String? { saved.legacyWorkspaceOwner }
     private let logLock = NSLock()
@@ -233,7 +265,11 @@ final class HostModel: ObservableObject {
                 return
             }
             // the account or its list can change what goes with the next message, without anyone choosing
-            for tenant in self.tenants.values { tenant.syncChatModel() }
+            for tenant in self.tenants.values {
+                tenant.syncChatModel()
+                // (what the phone's list shows: sent only when it is another one)
+                tenant.sendChatModels()
+            }
         }
         modelChoices.onPick = { [weak self] provider in self?.modelPicked(provider) }
         modelChoices.fetchModels = { [weak self] done in self?.fetchChatGPTModels(done) ?? {} }
@@ -465,6 +501,11 @@ final class HostModel: ObservableObject {
         }
         promotionService.sendPhoneJSON = { [weak self] phoneKey, payload in
             guard let self, let tenant = self.tenants[phoneKey], tenant.online else { return false }
+            var payload = payload
+            // The picture the Preview took of it goes along: the phone can show it before it is put on.
+            if payload["t"] as? String == "staged_offer", let id = payload["offer_id"] as? String,
+               let path = self.promotionService.activePromotions.first(where: { $0.id == id })?.screenshotPath, !path.isEmpty,
+               let picture = tenant.sendOfferPicture(id, path) { payload["picture"] = picture }
             tenant.sendPhoneJSON(payload)
             return true
         }
@@ -2834,6 +2875,7 @@ final class HostModel: ObservableObject {
             _ = try? HermeticToolchain.shared.osWorkspace.syncIfSeeded()
         }
         phoneTwinSync.selectHandset(physicalPhone?.key)
+        osStore.appStarts()
         for p in saved.phones where p.isEmulator || p.key == physicalPhone?.key {
             attach(p, refreshModels: false)
         }
@@ -2912,6 +2954,7 @@ final class HostModel: ObservableObject {
         timer?.invalidate()
         timer = nil
         ownerOS.appEnds()
+        osStore.appEnds()
         // a download the next launch takes up again ends with the app (its partial files stay); any other is left
         // to finish by itself, as before
         if onboarding.record.path?.wantsLocal == true, !onboarding.record.localPaused {
@@ -3163,9 +3206,10 @@ final class HostModel: ObservableObject {
                 self.scanning = false
                 self.clearCode()
                 self.pairingConnecting = false
+                self.pairingUnanswered = false
                 var next = self.saved
                 guard let phone = next.acceptPairing(incoming, replacing: replacement) else {
-                    self.pairingError = "This Mac app is already paired. Choose Replace phone to pair another Violet."
+                    self.pairingError = "This Mac app is already paired. Choose Pair your phone again to pair another Violet."
                     self.physicalReplacementKey = nil
                     retiring?.stop()
                     return
@@ -3241,6 +3285,11 @@ final class HostModel: ObservableObject {
         scanning = true
         pairingConnecting = true
         link.pair(invitation)
+        // A phone that is online answers within a second or two. One that is not says nothing, so this Mac says it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self, weak link] in
+            guard let self, let link, self.pairingLink === link else { return }
+            self.pairingUnanswered = true
+        }
         expire(link, after: 90, message: "The phone didn’t finish connecting. Check both internet connections, then scan its current code again.")
     }
 
@@ -3303,6 +3352,7 @@ final class HostModel: ObservableObject {
     private func endPairing(clearReplacement: Bool = false) {
         if clearReplacement { physicalReplacementKey = nil }
         pairingConnecting = false
+        pairingUnanswered = false
         scanning = false
         invitationID = nil
         pairingLink?.stop()

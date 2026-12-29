@@ -112,7 +112,7 @@ cat <<'CHECKLIST'
 1. Launch a full-screen Vulkan game (e.g. Arrakis or Sunder Metal) from Home.
    - Verify full-screen rendering with no software black disk, extra margin, or violet ring around the physical camera cutout (underlying game pixels show through cleanly).
 2. Trigger a permission prompt over the running Vulkan game.
-   - Verify no software black disk, extra margin, or violet ring appears around the camera cutout (underlying dimmed scrim/background shows cleanly).
+   - Verify no software black disk, extra margin, or violet ring appears around the camera cutout (the question comes out of the black of the phone's own top edge: round the camera there is that black, or the dimmed game).
    - Verify app title, capability text, and buttons are legible and immutable.
    - Tap ALLOW immediately during entrance / within 700 ms quiet interval:
      verify early tap is REJECTED and prompt stays visible.

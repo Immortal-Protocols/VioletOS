@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -136,6 +137,9 @@ def _should_skip_file(name: str) -> bool:
         return True
     if low.endswith("_test.py"):
         return True
+    # A Rust module's tests in a file of their own (`mod tests;` behind `cfg(test)`): no build reads them.
+    if low == "tests.rs" or low.endswith("_tests.rs"):
+        return True
     if low.endswith((".pyc", ".pyo", ".pem", ".key")):
         return True
     return False
@@ -150,6 +154,32 @@ def _copy_tree(src: Path, dst: Path, skip_dirs: frozenset = SKIP_DIRS) -> None:
     if not src.is_dir():
         raise FileNotFoundError(f"Required runtime tree missing: {src}")
     clone_tree_filtered(src, dst, skip_dirs=skip_dirs, skip_file_pred=_should_skip_file)
+
+
+_RUST_ATTRIBUTE = re.compile(r"#\[[^\]]*\]")
+_RUST_MOD = re.compile(r"(?:pub(?:\([^)]*\))? +)?mod +(\w+) *;")
+
+
+def _drop_test_modules(tree: Path) -> None:
+    """Take out the Rust files that only `#[cfg(test)] mod name;` brings in, whatever they are called: no build reads them."""
+    tests, built = set(), set()
+    for source in tree.rglob("*.rs"):
+        own = source.parent if source.name in ("lib.rs", "main.rs", "mod.rs", "build.rs") else source.parent / source.stem
+        attributes = ""
+        for line in map(str.strip, source.read_text(encoding="utf-8").splitlines()):
+            attributes += "".join(_RUST_ATTRIBUTE.findall(line)) if line.startswith("#[") else ""
+            rest = _RUST_ATTRIBUTE.sub("", line).strip() if line.startswith("#[") else line
+            if not rest or rest.startswith("//"):
+                continue
+            named = _RUST_MOD.match(rest)
+            if named:
+                path = re.search(r'path *= *"([^"]+)"', attributes)
+                places = [source.parent / path[1]] if path else [own / f"{named[1]}.rs", own / named[1] / "mod.rs"]
+                found = tests if "#[cfg(test)]" in attributes else built
+                found.update(place.resolve() for place in places if place.is_file())
+            attributes = ""
+    for unused in tests - built:
+        unused.unlink()
 
 
 def compute_runtime_manifest(runtime_dir: Path) -> dict:
@@ -238,6 +268,7 @@ def bundle_runtime(repo_root: Path, resources_dir: Path) -> dict:
     #    template, agent example, and the Rust app workspace crates.
     for rel, skip_dirs in REQUIRED_TREES:
         _copy_tree(repo_root / rel, runtime_dir / rel, skip_dirs)
+    _drop_test_modules(runtime_dir / "apps")
 
     # 3. Single-file tools/sources
     for rel in REQUIRED_FILES:
