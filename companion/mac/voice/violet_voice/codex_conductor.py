@@ -239,7 +239,6 @@ class CodexConductor:
         self.computer_link, self.computer_tools = computer_link, []
         self._activity_heartbeat_at = 0.0
         self.model = model
-        self.speak_mac_replies = False
         self.conversation = transcripts.new(model)
         self.sessions = {'conversation': Session('conversation', conversation=self.conversation)}
         self.tasks = {}
@@ -247,6 +246,7 @@ class CodexConductor:
         self.turn_metrics = []
         self._ids, self._reply_ids = itertools.count(1), itertools.count(1)
         self._lock = threading.RLock()
+        self.stops = 0  # how often the owner stopped an answer: what was asked before the last one does not begin
         self._session_lock = threading.Lock()
         self._events = queue.Queue()
         if self.life is not None:
@@ -403,47 +403,43 @@ class CodexConductor:
     def _background(self, fn, *args):
         threading.Thread(target=fn, args=args, daemon=True).start()
 
-    def set_speak_mac_replies(self, enabled: bool):
-        enabled = bool(enabled)
-        with self._lock:
-            self.speak_mac_replies = enabled
-        if not enabled:
-            s = self.sessions.get('conversation')
-            if s is not None and s.reply_origin == 'mac_text' and s.utterance is not None:
-                s.utterance.cancel()
-                if self.speaker:
-                    self.speaker.stop()
-
     def _should_speak(self, origin: str) -> bool:
-        if origin == 'mac_text':
-            with self._lock:
-                return self.speak_mac_replies
-        return True
+        """Who speaks is answered aloud; who types, on the phone or on the Mac, is answered in writing."""
+        return origin == 'phone'
 
     def _journal_for_turn(self, origin):
         # Handset text has explicit, per-chat history. Automatic journal reads
         # or writes would carry messages across New Chat and provider changes.
         return None if origin == 'phone_text' else self.life
 
-    def inject_text_turn(self, text, workspace_task=None, origin='phone', route=None):
-        """``route`` is the choice in force when the turn was accepted; a later pick never changes this turn."""
-        self._background(self._user_turn, text, workspace_task, origin, route)
+    def inject_text_turn(self, text, workspace_task=None, origin='phone', route=None, stops=None):
+        """``route`` is the choice in force when the turn was accepted; a later pick never changes this turn. ``stops``
+        is the count when it was accepted, unless that is now."""
+        self._background(self._user_turn, text, workspace_task, origin, route, self.stops if stops is None else stops)
 
-    def _user_turn(self, text, workspace_task=None, origin='phone', route=None):
+    def _user_turn(self, text, workspace_task=None, origin='phone', route=None, stops=None):
         if self.life is not None:
             self.life.user_active()
         s, rid = self.sessions['conversation'], None
         try:
             with s.submit_lock:
                 if self.sessions['conversation'] is not s:  # a reset replaced it while this turn waited:
-                    self._background(self._user_turn, text, workspace_task, origin, route)  # run on the new one instead
+                    self._background(self._user_turn, text, workspace_task, origin, route, stops)  # run on the new one instead
                     return
                 try:
                     self._interrupt_reply('new user turn')  # a page task whose turn had not ended is cancelled
                 finally:
                     s.workspace_task = workspace_task  # bound even if that failed, so _failed ends it
-                s.cancelled.clear()
-                rid = s.rid = next(self._reply_ids)
+                with self._lock:  # a stop comes before this and is seen here, or after it and finds this reply
+                    stopped = stops not in (None, self.stops)
+                    if not stopped:
+                        s.cancelled.clear()
+                        rid = s.rid = next(self._reply_ids)
+                if stopped:  # before it began: nobody waits for it, and nothing of it is in the conversation
+                    self._workspace_turn_ended(s, 'interrupted')
+                    self.log(s, 'user_message_stopped', characters=len(text), origin=origin)
+                    self.bus.emit('assistant_turn', id=None, text='', interrupted=True, origin=origin)
+                    return
                 s.turn = None
                 s.owner_turn = (s.owner_turn[0] + 1, text)
                 s.reply_origin = origin or 'phone'
@@ -594,6 +590,7 @@ class CodexConductor:
                                              "The requested app could not be found in the phone's installed-app list. Nothing was opened.")
                     s.view.workspace.package = package
                     s.view.workspace.in_use = lambda: s.busy
+                    s.view.workspace.by_itself = lambda: s.origin == 'autonomous'
                 s.task.background = bool(getattr(s.view, 'background', False))
                 s.task.detail = f'Connecting to {s.app}.'
                 self._task_event(s)
@@ -1364,10 +1361,59 @@ class CodexConductor:
         if hasattr(journal, 'record_assistant'):
             journal.record_assistant(text, utterance.interrupted)
 
-    def _interrupt_reply(self, reason):
+    def stop_answer(self, told=None):
+        """Stop, touched on the phone: from here on nothing of the answer is said, written or done, and what was asked
+        before does not begin. Called where the words of the Mac come in, so it waits for nothing: the lock an answer is
+        begun or thought under is held for seconds. ``told`` is the Mac's number of this stop; what comes after the
+        ``stopped`` with it is not of that answer."""
         s = self.sessions['conversation']
-        s.cancelled.set()
+        with self._lock:
+            self.stops += 1
+            rid = s.rid
+            s.cancelled.set()
+        if s.utterance:
+            s.utterance.cancel()
+        if self.speaker:
+            self.speaker.stop()
+        self._unsaid()
+        self.bus.emit('stopped', stop=told)
+        self._background(self._stop_work, s, rid)
+
+    def _stop_work(self, s, rid):
+        for task in [x.task.id for x in list(self.sessions.values())
+                     if x.task and x.origin == 'user' and x.task.status == 'running']:
+            self.cancel(task)
+        self._interrupt_reply('phone tap', s, rid)
+
+    def _unsaid(self):
+        """What finished and waits to be told is not said after a stop. The model hears it with the next message."""
+        while True:
+            try:
+                a = self._announcements.get_nowait()
+            except queue.Empty:
+                return
+            with self._lock:
+                if a.conversation != self.conversation or (a.conversation, a.task_id) in self._reported_tasks:
+                    continue
+                self._reported_tasks.add((a.conversation, a.task_id))
+                if a.text:
+                    self._late_note((a.conversation, '[Before this message something you were asked to do finished, and the '
+                                     'owner stopped you before you could tell: ' + a.text + ']'))
+
+    def hush(self):
+        """Only what is said aloud ends: an answer that is being written goes on."""
+        if self.speaker:
+            self.speaker.stop()
+
+    def _interrupt_reply(self, reason, s=None, rid=None):
+        """``rid``: only that reply. The next one may have begun while this waited, and it ended that one itself."""
+        s = s or self.sessions['conversation']
+        if rid is None:
+            s.cancelled.set()
         with s.submit_lock:
+            if rid is not None and s.rid != rid:
+                return
+            cut = rid is not None and s.busy
             self._workspace_turn_ended(s, 'interrupted')  # a hold, reset, new turn or shutdown cuts its turn off
             if s.turn:
                 s.ignored_turns.add(s.turn)
@@ -1387,6 +1433,9 @@ class CodexConductor:
                     self.log(s, 'cancellation_acknowledged')
                 except Exception:
                     self.log(s, 'cancellation_uncertain')
+                    if cut:  # its own end is not heard any more: it is told here, as below
+                        said = s.utterance.heard() if s.utterance else s.text
+                        self.bus.emit('assistant_turn', id=s.rid, text=redact(said), interrupted=True, origin=s.reply_origin)
                     raise
                 s.busy = False
                 if reason == 'phone tap':
@@ -1493,7 +1542,7 @@ class CodexConductor:
                 self.inject_text_turn(ev.text, origin='phone', route=route)
 
     def _announce(self):
-        s = self.sessions['conversation']
+        s, stops = self.sessions['conversation'], self.stops
         # Starting a user reply and starting a completion announcement must not
         # race. Never block the event worker behind a pending submit RPC.
         if not s.submit_lock.acquire(blocking=False):
@@ -1521,6 +1570,8 @@ class CodexConductor:
                 s.rid, s.utterance, s.reply_origin = rid, utterance, announcement.turn_origin
                 utterance.add(announcement.text)
                 utterance.finish()
+                if self.stops != stops:  # stopped just now, before this was among what is being said
+                    utterance.cancel()
                 self._background(self._heard, utterance, rid, announcement.conversation,
                                  announcement.thread, announcement.turn, announcement.model)
             else:

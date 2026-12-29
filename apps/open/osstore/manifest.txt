@@ -1,0 +1,7 @@
+# What the OS Store may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
+# net: the store's list and its pictures (src/net.rs).
+caps: net
+# /tmp/.osstore.*: what it asks of the paired Mac through the Agent, and what comes back (src/job.rs,
+# ../agent/src/store.rs). /tmp/.faceplate-ask: Mod, the request it writes for the Agent.
+# /tmp/.clip: what was copied last, for its fields (../../lib/violet/src/select).
+tmp: .osstore .faceplate-ask .faceplate-open .clip

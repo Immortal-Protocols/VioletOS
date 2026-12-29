@@ -264,7 +264,7 @@ enum MacChatProposalPolicy {
         var proposal: (String, String)?
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let l = line.trimmingCharacters(in: .whitespaces)
-            if l.uppercased().hasPrefix("PLAN:") || l.uppercased().hasPrefix("PROJECT_EDIT") || l.uppercased().hasPrefix("PROJECT_NEW") { continue }
+            if (HandsetPlan.isMark(l) && !l.uppercased().hasPrefix("BUILD:")) || l.uppercased().hasPrefix("PROJECT_EDIT") || l.uppercased().hasPrefix("PROJECT_NEW") { continue }
             if l.uppercased().hasPrefix("BUILD:") {
                 if !suppressProposal {
                     let parts = l.dropFirst(6).split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -287,6 +287,131 @@ enum MacChatProposalPolicy {
     }
 }
 
+/// What an answer to the phone proposes before anything is built: its steps, about how long they take, and what the
+/// builder is then asked for. The phone shows it with a key that builds exactly this, without the model again.
+/// It travels at the end of an answer as lines of its own (MacChat.instructions; the voice agent's `propose_build`),
+/// and is kept with the answer in the same form, so it is still there after a restart.
+struct HandsetPlan: Equatable {
+    /// The build's number, once it is built: the phone knows it from the plan on.
+    var number: UInt64
+    let title: String
+    let steps: [String]
+    let minutes: Int?
+    let brief: String
+
+    private static let marks = ["PLAN:", "BUILD:", "TIME:", "NUMBER:"]
+
+    static func isMark(_ line: String) -> Bool {
+        let l = line.trimmingCharacters(in: .whitespaces).uppercased()
+        return marks.contains { l.hasPrefix($0) }
+    }
+
+    /// An answer as it is read, and its plan. `newNumber` for one that has none yet.
+    static func read(_ raw: String, newNumber: () -> UInt64) -> (text: String, plan: HandsetPlan?) {
+        var kept: [String] = [], listed: [String] = []
+        var steps: [String] = [], minutes: Int?, number: UInt64?, build: (String, String)?
+        for line in raw.components(separatedBy: "\n") {
+            let l = line.trimmingCharacters(in: .whitespaces)
+            let value = { (mark: String) in String(l.dropFirst(mark.count)).trimmingCharacters(in: .whitespaces) }
+            switch marks.first(where: { l.uppercased().hasPrefix($0) }) {
+            case "PLAN:": steps = value("PLAN:").split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            case "TIME:": minutes = Int(value("TIME:").prefix { $0.isNumber }).flatMap { (1...240).contains($0) ? $0 : nil }
+            case "NUMBER:": number = UInt64(value("NUMBER:"))
+            case "BUILD:":
+                let parts = value("BUILD:").split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                if let title = parts.first, !title.isEmpty { build = (String(title.prefix(40)), parts.count > 1 && !parts[1].isEmpty ? parts[1] : title) }
+            default:
+                if let step = step(l) { listed.append(step) }
+                kept.append(line)
+            }
+        }
+        let tidy = { (lines: [String]) in lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let build else { return (tidy(kept), nil) }
+        // Steps written out as a list are the same steps: the phone sets them itself.
+        if listed.count >= 2 { kept.removeAll { step($0.trimmingCharacters(in: .whitespaces)) != nil } }
+        let all = steps.isEmpty ? (listed.count >= 2 ? listed : []) : steps
+        return (tidy(kept), HandsetPlan(number: number ?? newNumber(), title: build.0, steps: all.prefix(7).map { String($0.prefix(90)) }, minutes: minutes, brief: build.1))
+    }
+
+    /// "2. Bring them in from the left"
+    private static func step(_ line: String) -> String? {
+        let digits = line.prefix { $0.isNumber }
+        guard (1...2).contains(digits.count), let mark = line.dropFirst(digits.count).first, mark == "." || mark == ")" else { return nil }
+        let rest = line.dropFirst(digits.count + 1).trimmingCharacters(in: .whitespaces)
+        return rest.isEmpty ? nil : rest
+    }
+
+    /// While an answer is written: without its lines, also one that has only begun.
+    static func shown(partial: String) -> String {
+        var lines = partial.components(separatedBy: "\n").filter { !isMark($0) }
+        if let last = lines.last?.trimmingCharacters(in: .whitespaces).uppercased(), last.count >= 2, marks.contains(where: { $0.hasPrefix(last) }) { lines.removeLast() }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The answer with its plan, to keep.
+    func kept(with text: String) -> String {
+        [text, steps.isEmpty ? nil : "PLAN: " + steps.joined(separator: " | "), minutes.map { "TIME: \($0)" }, "NUMBER: \(number)", "BUILD: \(title) | \(brief.replacingOccurrences(of: "\n", with: " "))"]
+            .compactMap { $0 }.joined(separator: "\n")
+    }
+
+    /// For the phone, in the answer's `transcript`.
+    var wire: [String: Any] {
+        var o: [String: Any] = ["id": number, "title": title, "steps": steps]
+        if let minutes { o["minutes"] = minutes }
+        return o
+    }
+
+    /// What the builder is asked for: this, and nothing planned anew.
+    var mission: String {
+        let list = steps.enumerated().map { "\($0 + 1). \($1)" }.joined(separator: "\n")
+        return "VioletOS Mission #\(number): \(title)\nCategory: Apps | Tier: Mac\nIssue: https://github.com/Immortal-Protocols/VioletOS\n"
+            + "The owner has seen this plan and said to build it. Build exactly that, without asking and without planning it anew.\n\(brief)" + (list.isEmpty ? "" : "\n\(list)\n"
+                + "The phone shows these steps and ticks them off. As soon as the code of one of them is written, and never before, run this command by itself, with its number: echo step-done-1")
+    }
+}
+
+/// A picture on its way from the phone, in pieces (records of kind 0x42: its number, its size, where the piece belongs).
+struct HandsetPicture {
+    static let most = 3 << 20
+    static let kept = 10
+    let id: UInt32
+    private var data: Data
+    private var have = Set<Int>()
+    private var got = 0
+    var complete: Bool { got >= data.count }
+
+    /// Nil for a piece that makes no sense. `was`: the picture that is on its way.
+    static func take(_ body: Data, into was: HandsetPicture?) -> HandsetPicture? {
+        guard body.count > 12 else { return nil }
+        let word = { (at: Int) in body.dropFirst(at).prefix(4).enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << (8 * $1.offset) } }
+        let (id, size, at, piece) = (word(0), Int(word(4)), Int(word(8)), body.dropFirst(12))
+        guard size > 0, size <= most, at + piece.count <= size else { return nil }
+        var p = was?.id == id && was?.data.count == size ? was! : HandsetPicture(id: id, data: Data(count: size))
+        if p.have.insert(at).inserted {
+            p.data.replaceSubrange(at..<at + piece.count, with: piece)
+            p.got += piece.count
+        }
+        return p
+    }
+
+    private init(id: UInt32, data: Data) { (self.id, self.data) = (id, data) }
+
+    /// Only what is a JPEG or a PNG is written down.
+    func save(in folder: URL) -> URL? {
+        let kind = data.starts(with: [0xff, 0xd8, 0xff]) ? "jpg" : data.starts(with: [0x89, 0x50, 0x4e, 0x47]) ? "png" : nil
+        guard complete, let kind else { return nil }
+        let file = folder.appendingPathComponent("phone-\(id).\(kind)")
+        let files = FileManager.default
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard (try? data.write(to: file, options: .atomic)) != nil else { return nil }
+        // (they are for the question they came with: of the ones before only the last few stay)
+        let written = { (u: URL) in (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast }
+        let all = (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for old in all.filter({ $0.lastPathComponent != file.lastPathComponent }).sorted(by: { written($0) > written($1) }).dropFirst(Self.kept - 1) { try? files.removeItem(at: old) }
+        return file
+    }
+}
+
 /// A durable, per-phone queue. A receipt means the request is on disk. Work
 /// interrupted after dispatch becomes an explicit error when the Mac restarts.
 final class HandsetTextQueue {
@@ -298,6 +423,8 @@ final class HandsetTextQueue {
         var error: String? = nil
         /// When it was sent: whose ChatGPT account it belongs to. Nil in queues saved before this was kept.
         var at: Date? = nil
+        /// A picture that came with it, where it lies on this Mac.
+        var picture: String? = nil
     }
     private struct Snapshot: Codable {
         var conversation: String?
@@ -368,7 +495,7 @@ final class HandsetTextQueue {
         }
         return true
     }
-    func submit(id: String, scope: String, text: String, at: Date = Date()) -> Submission {
+    func submit(id: String, scope: String, text: String, at: Date = Date(), picture: String? = nil) -> Submission {
         guard storageError == nil else { return .rejected(storageError!) }
         guard Self.validID(id), Self.validID(scope), scope == conversation else { return .rejected("This message belongs to another conversation. Start a new conversation to send it.") }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 4096 else { return .rejected("The message is empty or too long.") }
@@ -376,7 +503,7 @@ final class HandsetTextQueue {
             return old.text == text ? .replay(old) : .rejected("This message ID was already used for different text.")
         }
         guard turns.filter({ $0.state == "queued" || $0.state == "working" }).count < Self.limit else { return .rejected("Too many messages are waiting. Wait for a reply before sending more.") }
-        turns.append(Turn(id: id, text: text, at: at))
+        turns.append(Turn(id: id, text: text, at: at, picture: picture))
         do { try save(); return .queued }
         catch { turns.removeLast(); return .rejected("The Mac could not save this message. Check its available storage and try again.") }
     }
@@ -446,25 +573,58 @@ enum ChatGPTLoginRefresh: Equatable {
 
 /// Authorization for the paired handset's synchronized assistant picker.
 enum HandsetModelPickerPolicy {
+    /// One model of a service, with the levels of thinking it offers, lightest first.
+    struct Model: Equatable {
+        let id: String
+        let name: String
+        var levels: [String] = []
+        /// false: the service refused it, or no longer lists it
+        var usable = true
+    }
     struct Option: Equatable {
         let id: String
         let label: String
         let available: Bool
         let reason: String
+        /// What this one has to choose from (none: it is one model), which of them answers, and how hard it thinks.
+        var models: [Model] = []
+        var model: String?
+        var level: String?
+
+        /// As `chat_models` carries it. A phone that knows no models of a service ignores them.
+        var json: [String: Any] {
+            var o: [String: Any] = ["id": id, "label": label, "available": available, "reason": reason]
+            guard available, !models.isEmpty else { return o }
+            o["models"] = models.map { ["id": $0.id, "name": $0.name, "levels": $0.levels, "usable": $0.usable] as [String: Any] }
+            o["model"] = model
+            o["level"] = level
+            return o
+        }
     }
+    /// `selected`: the one that answers now. Another model or level of the same service may be chosen while a reply is written
+    /// (it answers the next message), and by what is offered now, not by the list it was chosen from.
     static func validate(id: String, revision: String, requestID: String,
                          currentRevision: String, options: [Option], busy: Bool,
-                         identityBound: Bool) -> String? {
+                         identityBound: Bool, selected: String? = nil, model: String? = nil, level: String? = nil) -> String? {
+        let within = selected == id && model != nil
         guard identityBound else { return "Check your pairing on the Mac." }
         guard requestID.utf8.count == 32, requestID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             return "Invalid model request. Try again."
         }
-        guard !revision.isEmpty, revision == currentRevision else { return "Models changed. Pick again." }
+        guard !revision.isEmpty, revision == currentRevision || within else { return "Models changed. Pick again." }
         guard ["local", "bro", "codex", "claude", "antigravity"].contains(id), let option = options.first(where: { $0.id == id }) else {
             return "That model is unavailable in this Mac profile."
         }
         guard option.available else { return option.reason.isEmpty ? "Set up this model on your Mac first." : option.reason }
-        guard !busy else { return "Try again when the reply or task ends." }
+        guard !busy || within else { return "Try again when the reply or task ends." }
+        if let model {
+            guard let chosen = option.models.first(where: { $0.id == model }), chosen.usable else {
+                return "That model is not available right now."
+            }
+            if let level, !chosen.levels.contains(level) { return "\(chosen.name) does not think that way. Choose another level." }
+        } else if level != nil {
+            return "Invalid model request. Try again."
+        }
         return nil
     }
 }

@@ -16,7 +16,7 @@ pub mod syscall {
     pub const ENOTEMPTY: i32 = -39;
 }
 pub mod sys {
-    pub fn pause() {}
+    pub fn pause_us(_: u32) {}
 }
 
 #[path = "../../../../runtime/open/vma.rs"]

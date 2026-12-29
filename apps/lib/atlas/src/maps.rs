@@ -660,7 +660,12 @@ impl Maps {
     }
 
     pub fn wake(&self) -> Option<Instant> {
-        self.keys.next_tick().filter(|_| self.typing)
+        if !self.typing {
+            return None;
+        }
+        // (the keyboard's own time, or the caret's)
+        let caret = Instant::now() + violet::select::behind_turns().0;
+        Some(self.keys.next_tick().map_or(caret, |at| at.min(caret)))
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -672,7 +677,7 @@ impl Maps {
         for key in keys {
             redraw |= self.key(key);
         }
-        redraw
+        redraw || violet::select::behind_turns().1.is_some()
     }
 
     // ---------------------------------------------------------------- drawing
@@ -907,7 +912,7 @@ impl Maps {
             let figures = fp::Style { size: gather::figure_size(count), line: gather::figure_size(count), ..fp::t().readout_sm };
             draw::print(cv, f, figures, &count.to_string(), disc.middle.0 as f32, disc.middle.1 as f32 + 0.5, 0.0, tones.on_disc, None, alpha * disc.number as f32);
         }
-        // A point: a round dark marker, large, and in it a small figure in dots. The chosen
+        // A point: a round dark marker, large, and in it a small figure. The chosen
         // one is larger, orange, lifted, and stands on a tail. One that is going into a disc,
         // or coming out of one, travels between its own place and the disc's.
         for (site, px, py) in self.seen.iter().flat_map(|s| s.members.iter()).rev() {
@@ -1008,8 +1013,7 @@ impl Maps {
             fp::icon(cv, "close", left + parts::FULL - space::S4 - size::CONTROL_SM + (size::CONTROL_SM - size::ICON_XS) / 2.0, y + (field - size::ICON_XS) / 2.0, size::ICON_XS, b.ink_2);
         }
         if self.typing {
-            let at = left + space::S16 + if self.query.is_empty() { 0.0 } else { f.width(t.label, &self.query).min(parts::FULL - space::S16 - field) };
-            cv.fill(fp::bounds(at, line_top - 1.0, size::STROKE_MARK / 2.0 + 0.5, t.label.line + 2.0), b.accent);
+            violet::select::behind(cv, f, t.label, &f.fit(t.label, &self.query, parts::FULL - space::S16 - field), left + space::S16, line_top, b.accent);
         }
         y += field + space::S8;
         // one of five: a thumb in a trough, in the tones of the box they stand in
@@ -1447,6 +1451,26 @@ mod tests {
 
     fn groups(maps: &Maps) -> Vec<Vec<String>> {
         maps.gathering.groups().iter().map(|g| g.members.iter().map(|&m| maps.sites[maps.shown[m]].id.clone()).collect()).collect()
+    }
+
+    #[test]
+    fn the_caret_of_what_is_looked_for_goes_and_comes() {
+        let (mut maps, old) = (town(), Fonts::load());
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let start = Instant::now();
+        maps.advance(start);
+        (maps.typing, maps.query) = (true, "water".into());
+        maps.settle(TRAY, 0.0);
+        (1..200u64).for_each(|n| { maps.advance(start + std::time::Duration::from_millis(16 * n)); });
+        maps.draw(&mut cv, &old);
+        violet::still::only_the_caret_moves(&mut cv, |cv| {
+            let draws = maps.tick();
+            if draws {
+                maps.draw(cv, &old);
+            }
+            draws
+        });
+        assert!(maps.wake().is_some_and(|at| at <= Instant::now() + std::time::Duration::from_millis(600)));
     }
 
     #[test]

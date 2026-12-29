@@ -20,6 +20,10 @@ DTC = ("dtc-1.7.2", "https://codeload.github.com/dgibson/dtc/tar.gz/refs/tags/v1
        "8f1486962f093f28a2f79f01c1fd82f144ef640ceabe555536d43362212ceb7c")
 BEARSSL = ("bearssl-0.6", "https://bearssl.org/bearssl-0.6.tar.gz",
            "6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14")
+SUPPLICANT = ("wpa_supplicant-2.11", "https://w1.fi/releases/wpa_supplicant-2.11.tar.gz",
+              "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a")
+LWIP = ("lwip-STABLE-2_2_1_RELEASE", "https://codeload.github.com/lwip-tcpip/lwip/tar.gz/refs/tags/STABLE-2_2_1_RELEASE",
+        "ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539")
 
 def ensure_archive(package):
     name, url, digest = package
@@ -61,6 +65,11 @@ def fetch_shared():
         fcntl.flock(lf, fcntl.LOCK_EX)
         source(DTC, BUILD / DTC[0])
         source(BEARSSL, BUILD / BEARSSL[0])
+
+def fetch_radio():
+    """The pinned sources a phone's Wi-Fi and network are built from."""
+    source(SUPPLICANT, BUILD / SUPPLICANT[0])
+    source(LWIP, BUILD / LWIP[0])
 
 def update(path, data):
     if not path.exists() or path.read_bytes()!=data:
@@ -116,12 +125,7 @@ def build_target(target,out):
     bear=BEARSSL
     source(bear,BUILD/bear[0])
     if target == "moto":
-        supplicant = ("wpa_supplicant-2.11", "https://w1.fi/releases/wpa_supplicant-2.11.tar.gz",
-                      "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a")
-        source(supplicant, BUILD/supplicant[0])
-        lwip = ("lwip-STABLE-2_2_1_RELEASE", "https://codeload.github.com/lwip-tcpip/lwip/tar.gz/refs/tags/STABLE-2_2_1_RELEASE",
-                "ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539")
-        source(lwip, BUILD/lwip[0])
+        fetch_radio()
     board=PORT/"board"
     plat=src/"src/plat/ellis"
     plat.mkdir(exist_ok=True)

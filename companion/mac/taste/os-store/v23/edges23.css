@@ -1,0 +1,10 @@
+/* version 23: the soft edges, and what lies behind a box */
+.sh23 { position: absolute; left: 0; right: 0; height: 60px; background: #fff; } .hd23r { position: absolute; left: 8px; top: 96px; width: 344px; height: 52px; border-radius: 26px; corner-shape: var(--sq); background: #ececec; display: flex; align-items: center; padding: 4px; font: 400 14px/20px var(--taste-sans); letter-spacing: -.0095em; color: rgb(0 0 0 / .56); }
+.hd23r span { width: 44px; display: grid; place-items: center; color: #000; } .hd23r b { flex: 1 1 auto; font-weight: 400; text-align: center; height: 44px; line-height: 44px; border-radius: 22px; corner-shape: var(--sq); padding: 0 17px; } .hd23r b.on { background: #fff; color: #000; }
+.un23 { position: absolute; inset: 0; } .un23 img { position: absolute; inset: 0; width: 360px; height: 800px; display: block; }
+.sd23 { position: absolute; inset: 0; pointer-events: none; opacity: 0; }
+.ak23 { position: absolute; left: 8px; right: 8px; bottom: 8px; height: 216px; border-radius: 31px; corner-shape: var(--sq); background: #fff; text-align: center; padding: 28px 8px 8px; }
+.ak23 h3 { margin: 0; font: 400 17px/22px var(--taste-sans); letter-spacing: -.012em; } .ak23 p { margin: 4px 24px 0; font: 400 14px/20px var(--taste-sans); letter-spacing: -.0095em; color: rgb(0 0 0 / .56); } .ak23 svg { display: block; margin: 0 auto 16px; }
+.ak23 .k { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; gap: 8px; } .ak23 .k button { all: unset; flex: 1; height: 63px; border-radius: 23px; corner-shape: var(--sq); background: #f0f0f0; font: 400 16px/63px var(--taste-sans); letter-spacing: -.011em; cursor: default; } .ak23 .k button + button { background: #000; color: #fff; } .ak23 .k button:focus-visible { outline: 2px solid #000; outline-offset: 2px; }
+.op23 { all: unset; position: absolute; left: 308px; top: 598px; width: 44px; height: 63px; border-radius: 23px; cursor: default; }
+.cv23 { position: absolute; left: 6px; right: 6px; bottom: -40px; background: #fff; }

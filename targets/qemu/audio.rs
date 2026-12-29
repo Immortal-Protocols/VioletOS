@@ -151,6 +151,8 @@ pub fn stop() {
     #[cfg(qemu_vaud)]
     vaud_mut().on_stop();
 }
+/// (A computer plays its own few milliseconds to the end; nothing here can reach them.)
+pub fn fade(_: fn(i16, i32) -> i16) {}
 /// Frames due now: real time since start plus the lead, less what was written.
 pub fn writable() -> usize {
     let tpms = u64::from(unsafe { ticks_per_ms }.max(1));

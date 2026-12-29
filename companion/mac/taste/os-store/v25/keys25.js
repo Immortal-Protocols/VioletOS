@@ -1,0 +1,7 @@
+// Version 25: the keyboard comes and goes (907), 896's keys. It and her field are one thing on one movement, and what was said goes with them; going it is a little shorter than coming
+'use strict'
+const goes25 = (root) => { const p = phone23(root, { page: '<div class="tk24"></div>', dark: true }); p.s.style.background = '#000'; const talk = words24(p.s, 'tl25', '<b>It is too bright in the evening</b><p>I can dim it a little every hour. From when on?</p>'); let text = '', on = false
+  const K = board24(p, 'iphone', { on: (t) => { if (t.length === 1) text += t; else if (t === 'space') text += ' '; else if (t === 'delete') text = text.slice(0, -1); else if (t === 'send') { text = ''; up(false) } b.says(text) } }), b = box24(p, 788), WAY = K.H - 10
+  const lift = moves22({ u: 0 }, (m) => { const y = -m.u * WAY; K.el.style.transform = `translateY(${((1 - m.u) * (K.H + 2)).toFixed(2)}px)`; b.el.style.transform = `translateY(${y.toFixed(2)}px)`; talk.style.transform = `translateY(${(y * .62).toFixed(2)}px)` }).fine('u'), up = (to) => { on = to; lift.to({ u: to ? 1 : 0 }, [to ? .4 : .36, 1]) }
+  b.el.querySelector('.wd').addEventListener('click', () => up(true)); talk.addEventListener('click', () => up(false)); if (still) { up(true); return }
+  return loop22(root, async (t) => { up(false); await t.wait(1); await t.tap(p, 180, 706); up(true); await t.wait(1.5); await t.tap(p, 180, 260); up(false); await t.wait(1.3) }) }

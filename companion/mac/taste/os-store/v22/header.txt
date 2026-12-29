@@ -1,0 +1,11 @@
+From:   v21 (and v14, v19)
+Change: the owner's two lists of 27 December: soft edges, one sheet of rules for all that holds something, two new rings, the agent woven into the phone, text, both stores, settings
+Feels:  solid and liquid: what is finished is white and still, what is being changed is black and flows; nothing stops at a line, nothing is crowded
+Rules:  - A soft edge reaches 40 past what stands there; from its end inwards 2 % paler at 12, 22 % at 36, 46 % at 60, 70 % at the glass; out of focus by 0.4 at 12, 1.4 at 36, 3.9 at 80
+        - What lies inside has the outer corner less the gap, never under 6: glass 39, sheet 31, key 23
+        - In a capsule H high words stand H / 2 from its end, a sign H / 3; 8 between the two, 4 before a small arrow
+        - Room inside a thing is at most half of the room round it; tiles of one group 4 apart, two keys 8, groups 32
+        - A finger gets 52 by 52 wherever it can touch something (9.8 mm on this glass)
+        - Under a finger 1 : 1; let go it goes on at the finger's speed, a spring of 0.3 to 0.45 s, and swings back at most once
+Avoid:  hard lines at an edge, cut signs, words that move while they are read, a sign that says nothing, plants and flowers, large text on pictures, the word Trying
+Sample: Tide Table and others, their makers and stars. Real: the camera's place, the glass, the ring, the films of what is built (they come out of the phone's own code)

@@ -61,7 +61,7 @@ python3 tools/ota_bundle.py fogona --owner-key key.pem --owner-name "Studio Mac"
 - The yes is for that one build. A changed build, another key or a restart of the phone before it is installed needs a new one.
 - It must be built with `VIOLET_SYSTEM_VERSION` equal to the phone's running version or higher. Use the same version to stay able to return to the official system of that version.
 - It starts as a trial like any update and your `/data` stays. [What goes back by itself](#what-goes-back-by-itself-moto-g-play-2024) covers a system that does not get through about its first 20 seconds, which can pass before you unlock it. After that it is kept, also when Home or an app does not work.
-- From then on going back to the system in the other slot is in **Settings > Updates**, again after asking on the phone's screen. If neither Home nor Settings opens, it needs the cable: select the other slot in Fastboot (`fastboot set_active a` or `b`) and reboot.
+- From then on going back to the system in the other slot is in **Settings > Software update**, again after asking on the phone's screen. If neither Home nor Settings opens, it needs the cable: select the other slot in Fastboot (`fastboot set_active a` or `b`) and reboot.
 
 #### Try it first
 
@@ -69,7 +69,7 @@ When the build comes from Violet Agent on the Mac, the phone's card offers **Ins
 
 - It asks for the same approval and passcode as installing.
 - After the restart, the card on Home says **Trying it. Restart to go back**. Any restart, also after an empty battery, starts the system from before again. If the build freezes, hold Power to restart.
-- To stay on it, tap **Keep** on the card or **Keep this system** in **Settings > Updates**. Both can be used about 20 seconds after the start, when the phone has found that the system runs well. **Go back now** restarts the phone.
+- To stay on it, tap **Keep** on the card or **Keep this version** in **Settings > Software update**. Both can be used about 20 seconds after the start, when the phone has found that the system runs well. **Go back now** restarts the phone.
 - **Files stay.** What you write, change or delete while trying is the same `/data` both systems use, and it is not undone. A build that changes how data is stored can leave it in a form the older system does not read, so back up first if you test that.
 - **USB access** works as usual while you try a system, and it is one switch for both: turn it on or off during a try, and it stays so after going back. Only systems that have the switch go by it: one built from an older checkout does not show it and answers the cable as it always did, and once you unlock it with a passcode, USB access is off when you are back and has to be turned on again. **Install**, **Try it first**, **Keep** and **Go back** need a tap by hand: for a minute after a computer on the cable touched the screen they only say that a computer tapped them.
 - While you try a system the phone takes no update, no other build and nothing from **Review & Send** on the Mac. An app the agent makes for you still installs, and it stays like any other file.
@@ -103,7 +103,7 @@ VioletOS pins its trusted signing keys inside the boot image (`image/packages/si
 
 Dedicated Fogona handsets run VioletOS across two boot slots (`boot_a` and `boot_b`):
 
-- **Atomic A/B updates:** **Settings › Updates** streams the signed `.vota` bundle over HTTPS (Wi-Fi or cellular LTE) into the **inactive** boot slot, verifies the `VOT1` signature and read-back SHA-256 in the supervisor, and only then switches the active boot slot (`A ↔ B`).
+- **Atomic A/B updates:** **Settings › Software update** streams the signed `.vota` bundle over HTTPS (Wi-Fi or cellular LTE) into the **inactive** boot slot, verifies the `VOT1` signature and read-back SHA-256 in the supervisor, and only then switches the active boot slot (`A ↔ B`).
 - **Trial boot & automatic rollback:** On first boot of a newly staged slot, the supervisor waits for the system to settle before marking the slot healthy (`mark_result = 0x2`). Until then every start spends one of the slot's six tries, and once they are gone the bootloader starts the known-good slot. OTA staging is refused while a slot is still on trial.
 - **Default OTA feed URL:** `targets/moto-g-play-2024/build.py` bakes `https://downloads.tellviolet.com/os/fogona/feed.json` into `VIOLET_UPDATE_URL` by default.
   - To test your own local OTA server or staging bucket, override `VIOLET_UPDATE_URL=https://.../feed.json` and bump `VIOLET_SYSTEM_VERSION` (e.g. `1` → `2`) while keeping the same `build/sel4/<target>/package-keys.json`, then package with `tools/ota_bundle.py` and `tools/ota_feed.py`.
@@ -122,7 +122,7 @@ With six tries, a system that freezes at once is gone after a few minutes, and o
 
 It does **not** go back by itself when:
 
-- the system got through its first 20 seconds and was installed, not only [tried](#try-it-first): it is marked then, and the timer that restarts the phone is off. A later freeze needs the power button, and a Home, touch or Wi-Fi that does not work needs **Settings > Updates** or the cable;
+- the system got through its first 20 seconds and was installed, not only [tried](#try-it-first): it is marked then, and the timer that restarts the phone is off. A later freeze needs the power button, and a Home, touch or Wi-Fi that does not work needs **Settings > Software update** or the cable;
 - neither the loader nor Storage can read the slot tables: the phone cannot tell that this is a trial, so it has no time limit;
 - the other slot does not hold a system that starts.
 

@@ -1,0 +1,27 @@
+/* ================ version 20: My Violet, storage, adding an app, a row that is taken away */
+/* one page over another */
+.pg20 { position: absolute; inset: 0; background: var(--bg); overflow: hidden; touch-action: pan-y; } .pi20 { position: absolute; inset: 0; } .fp20 { z-index: 1; } .ps20 { z-index: 5; }
+/* which app it is */
+.zh13 > .in20 { padding: 96px 8px 116px; }
+.hd20 { display: flex; align-items: center; min-height: 64px; padding: 0 12px 0 14px; } .hd20 > .mk { flex: none; } .nm20 { display: grid; gap: 1px; margin-left: 12px; flex: 1; min-width: 0; } .nm20 b { font-weight: 300; } .op20 { height: 40px; padding: 0 19px; margin-left: 10px; }
+/* its versions, whole phones side by side */
+.st20 { position: relative; height: 361px; margin: 28px -8px 0; touch-action: pan-y; } .st20 .it { position: absolute; left: 101px; top: 5px; width: 158px; outline: none; } .st20 .it > i { position: absolute; inset: -5px; border-radius: 26px; corner-shape: var(--sq); background: var(--bg); opacity: 0; pointer-events: none; }
+.vn20 { display: grid; justify-items: center; gap: 2px; margin: 14px 0 0; text-align: center; } .vn20 > span { display: grid; }
+.tx20 { display: grid; width: 284px; margin-top: 6px; } .tx20 > span { grid-area: 1 / 1; text-wrap: balance; opacity: 0; filter: blur(4px); transition: opacity 200ms, filter 200ms; } .tx20 > .on { opacity: 1; filter: blur(0); }
+.sd20 { width: 284px; margin: 6px auto 0; text-align: center; text-wrap: balance; }
+.sp20 { display: flex; justify-content: space-between; } .vr20 { gap: 8px; } .vr20 .dy { color: var(--second); }
+/* the phone in the middle */
+.zh13 > .md20 { padding: 56px 8px 116px; } .bp20 { width: 180px; margin: 0 auto; } .md20 h1 { text-align: center; margin: 22px 0 0; } .c20 { text-align: center; margin: 2px 0 0; } .md20 .vn20 { margin-top: 26px; } .zr.pv20 { min-height: 92px; padding: 8px 20px 8px 22px; gap: 20px; } .pv20 .zw { flex: 1; }
+.zh13 > .on20 { padding: 108px 8px 116px; } .on20 .sd20 { margin-top: 24px; } .on20 .rows { margin-top: 28px; }
+/* every version with its phone beside its words */
+.vs20 { display: grid; gap: 26px; margin: 28px 0 0; padding: 0 20px; } .vs20 + .rows { margin-top: 28px; } .vb20 { display: flex; gap: 22px; align-items: center; } .vb20 > div { display: grid; justify-items: start; gap: 2px; min-width: 0; } .vb20 p { margin: 8px 0; text-wrap: pretty; } .gb20 { height: 40px; padding: 0 16px; margin-top: 10px; font-size: 14px; background: var(--box); }
+/* storage */
+.zh13 > .rm20 { padding: 96px 8px 40px; } .sr20 { display: grid; justify-items: center; text-align: center; margin: 34px 0 36px; } .sr20 .z17 { margin: 6px 0 4px; } .sr20 b { white-space: pre; word-spacing: -.06em; }
+/* adding an app */
+.zr.ar20 { padding: 0 16px 0 14px; gap: 16px; } .ar20 .mk { flex: none; }
+/* a row that is taken away */
+.ur20, .uw20 { position: absolute; left: 0; top: 0; width: 344px; height: 60px; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; box-sizing: border-box; white-space: nowrap; } .ur20 { left: 8px; border-radius: 29.2px; corner-shape: var(--sq); background: var(--box); touch-action: pan-y; } .ur20 i, .uw20 i { font-style: normal; color: var(--second); font-variant-numeric: tabular-nums; } .uw20 { color: #ececec; } .uw20 i { color: #9a9a9a; }
+.us20 { width: 44px; height: 64px; display: grid; place-items: center; } .rk20 { position: absolute; left: 12px; right: 12px; bottom: 12px; height: 63px; border-radius: 29.3px; corner-shape: var(--kq); display: flex; align-items: center; justify-content: center; gap: 12px; z-index: 4; } .rk20 > i { width: 13px; height: 13px; border-radius: 50%; background: var(--on); }
+/* the way back is a grey darker as soon as something runs under it, as on the phone */
+.pg20 .zbk13 { background: color-mix(in srgb, #000 var(--over, 0%), var(--box)); } .hp20 { flex: none; outline: none; }
+.ug20 { inset: 0; overflow: hidden; } .in19 > .ug20 { left: 0; top: 0; width: 360px; height: 800px; }

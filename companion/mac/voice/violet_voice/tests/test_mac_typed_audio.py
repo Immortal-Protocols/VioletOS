@@ -340,8 +340,6 @@ class MacTypedAudioTests(unittest.TestCase):
         conductor, speaker, events, transcripts = self._make_conductor(
             ["Starting your daily quote app build now."]
         )
-        self.assertFalse(conductor.speak_mac_replies)
-
         conductor.inject_text_turn("Build a daily quote app", origin="mac_text")
         self.assertTrue(_wait_for(lambda: any(e.get("kind") == "assistant_turn" for e in events)))
 
@@ -419,24 +417,20 @@ class MacTypedAudioTests(unittest.TestCase):
             self.assertNotIn("needs_confirmation", share(confirmed=True))
             publish.assert_called_once()
 
-    def test_opt_in_enables_speech_for_mac_typed_replies_and_build_updates(self):
-        conductor, speaker, events, _ = self._make_conductor(
-            ["Building your daily quote app now."]
-        )
-        conductor.set_speak_mac_replies(True)
-
-        conductor.inject_text_turn("Build a daily quote app", origin="mac_text")
+    def test_who_types_on_the_phone_is_answered_in_writing_too(self):
+        conductor, speaker, events, _ = self._make_conductor(["Yes, twice a day."])
+        conductor.inject_text_turn("Is there a tide today?", origin="phone_text")
         self.assertTrue(_wait_for(lambda: any(e.get("kind") == "assistant_turn" for e in events)))
-        self.assertEqual(len(speaker.utterances), 1)
-        self.assertEqual(speaker.utterances[0].origin, "mac_text")
-        self.assertEqual(speaker.utterances[0].heard(), "Building your daily quote app now.")
-
-        task_id = conductor.start_build("Daily Quote app")["task_id"]
-        conductor.build_done(task_id, "done", "Installed Daily Quote on your phone.")
+        self.assertEqual(speaker.utterances, [])
+        self.assertEqual([e["text"] for e in events if e.get("kind") == "assistant_turn"], ["Yes, twice a day."])
+        # What was asked for in writing is told in writing when it is done.
+        task_id = conductor.start_build("Tide app")["task_id"]
+        conductor.build_done(task_id, "done", "Installed Tide on your phone.")
         conductor._announce()
-        self.assertTrue(_wait_for(lambda: len(speaker.utterances) == 2))
-        self.assertEqual(speaker.utterances[1].origin, "mac_text")
-        self.assertEqual(speaker.utterances[1].heard(), "Installed Daily Quote on your phone.")
+        self.assertTrue(_wait_for(lambda: any(
+            e.get("kind") == "assistant_turn" and "Installed Tide" in e.get("text", "") for e in events
+        )))
+        self.assertEqual(speaker.utterances, [])
 
     def test_mixed_mac_and_phone_turns_preserve_origin_per_turn_and_build(self):
         conductor, speaker, events, _ = self._make_conductor([
@@ -445,8 +439,6 @@ class MacTypedAudioTests(unittest.TestCase):
             "Starting the phone-requested timer app.",
             "You are welcome.",
         ])
-        self.assertFalse(conductor.speak_mac_replies)
-
         # 1. Mac-typed turn starts a build (silent).
         conductor.inject_text_turn("Build a daily quote app", origin="mac_text")
         self.assertTrue(_wait_for(lambda: len([e for e in events if e.get("kind") == "assistant_turn"]) == 1))

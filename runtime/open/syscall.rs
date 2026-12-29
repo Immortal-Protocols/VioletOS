@@ -1959,7 +1959,13 @@ impl Runtime {
                 let word = |k: usize| u32::from_le_bytes(data[k * 4..k * 4 + 4].try_into().unwrap());
                 let rect = PresentRect { x: word(0), y: word(1), width: word(2), height: word(3), buffer_index: word(4), flags: word(5) };
                 drop(f);
-                self.present(i, rect);
+                if self.is_top(i) {
+                    // (the phone's top edge says with its frame how it stands: topedge.rs)
+                    let Some(place) = super::toplayer::Place::read(&data[24..]) else { return EINVAL };
+                    self.top_present(i, rect, place);
+                } else {
+                    self.present(i, rect);
+                }
                 len as i32
             }
             Kind::Sys { .. } => {
@@ -2162,6 +2168,15 @@ impl Runtime {
                     _ => Done(ENOTTY),
                 }
             }
+            // What was written and not heard yet is not to be heard.
+            AUDIO_IOC_DROP => match &mut f.borrow_mut().kind {
+                Kind::Audio { pending, at, .. } => {
+                    pending.clear();
+                    super::device::audio_drop(at);
+                    Done(0)
+                }
+                _ => Done(ENOTTY),
+            },
             0x5421 => {
                 let on = self.rd32(i, ptr).unwrap_or(0) != 0;
                 let mut f = f.borrow_mut();

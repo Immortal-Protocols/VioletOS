@@ -133,10 +133,14 @@ pub fn timer_disarm() {
 /// timer: only it wakes this wait, app calls stay queued), so a Runtime
 /// worker can finish a request. Without the timer, yield.
 pub fn pause() {
+    pause_us(500)
+}
+/// The same for so many microseconds.
+pub fn pause_us(us: u32) {
     if !timer_ready() {
         return yield_now();
     }
-    timer_arm(500_000);
+    timer_arm(u64::from(us) * 1000);
     unsafe { open_wait(SLOT_WAKE) };
     timer_disarm();
 }
@@ -368,10 +372,16 @@ pub fn tier_foreground() -> Tier {
 /// (10 Dec: Home's Edit mode drew a frame every 25 ms on its one core while the two big cores beside
 /// it stood idle) thread `slot` of an app in `tier`: the app in front's first thread on its core, its
 /// other threads on the big cores of its family (cores.rs `family`), so work it splits runs side by side.
+/// With fewer cores all of them share the one of the app in front (the emulator, the Moto G Pure): there its first thread, which draws and
+/// takes the touches, goes before the others by one step, and they have what it leaves: a list that is read or a download that is unpacked
+/// beside it does not hold a frame up. (Only with budgets: without them they would be under the apps behind.)
 pub fn tier_thread(tier: Tier, slot: usize) -> Tier {
     let front = super::cores::front(cores());
-    if slot == 0 || tier.core != front || cores() < 8 {
+    if slot == 0 || tier.core != front {
         return tier;
+    }
+    if cores() < 8 {
+        return if mcs() { Tier { priority: tier.priority - 1, ..tier } } else { tier };
     }
     Tier { core: super::cores::family(slot - 1, cores()), ..tier }
 }

@@ -1,0 +1,21 @@
+// Version 21: the page of a change says nothing about its two pictures: a line that one pushes, and that never stands on what matters. What is tried shows itself. And one page goes off the other as a card
+// with the glass's round corners.
+'use strict'
+
+/* ================================================================== WHAT THERE IS TO HAVE. cut: where its line stands, of the width (0: at the left end, all of the new one is seen, and the drop looks out of the frame); down: how far down its drop is; blind: one would see nothing of it at once, so it has no Try, and says when it is seen */
+delete HAVE20.card
+const rest21 = Object.entries(HAVE20); for (const [k] of rest21) delete HAVE20[k]
+for (const [k, v] of rest21) { HAVE20[k] = v; if (k === 'hill') HAVE20.slim = { n: 'Slim', l: 'A narrow control center', part: 'control', kind: 0, m: 'pill', kb: 21, cut: .5, t: 'The control center with room at both sides. Pull on it, and it becomes all of the screen, and Violet.' } }
+Object.assign(HAVE20.thumb, { l: 'Violet at the foot of Home', cut: 0, t: 'Violet sits at the foot of Home, right at your thumb. Touch her and slide to Talk, Write, Look or Make. In an app you hold the side key.' })
+Object.assign(HAVE20.plant, { cut: 0, down: .77, blind: 'You see it when Violet makes an app' })
+/** What is tried shows itself on Home: the control center is down, Violet is at the thumb. */
+const shows21 = (home, id) => { const see = { slim: 'slim', hill: 'hill', thumb: 'thumb' }[id], old = home.querySelector('.tr21'); old?.remove(); if (!see) return; const e = document.createElement('div'); e.className = 'tr21'; e.innerHTML = pic20(see); home.append(e); if (still) return; e.animate([{ opacity: 0, transform: id === 'thumb' ? 'none' : 'translateY(-14px)' }, { opacity: 1, transform: 'none' }], { duration: 420, delay: 620, easing: 'cubic-bezier(.3,.1,.2,1)', fill: 'both' }) }
+
+/* ================================================================== 596: SLIM. The line stands in the middle: both control centers in one picture */
+const slim21 = store20({ begin: ['leaf', 'slim'], play: async (w, h, G) => { const s = G.seam(), y = LEAF20.TOP + s.h / 2, X = (x) => [180 - s.w / 2 + x, y]; await w(1.2); await h.drag(s.grip, [X(s.w - 40), X(s.w - 34)], 1.3, { from: X(s.m.x) }); await w(1.2); await h.drag(s.grip, [X(34), X(30)], 1.5, { from: X(s.m.x) }); await w(1.2); await h.drag(s.grip, [X(s.w / 2)], .9, { from: X(s.m.x) }); await w(1.4) } })
+/* ================================================================== 597: AT YOUR THUMB. All of her is seen; the line waits at the left end. Tried, she sits on Home */
+const thumbPage21 = store20({ begin: ['leaf', 'thumb'], play: async (w, h, G) => { const s = G.seam(), y = LEAF20.TOP + s.h / 2, X = (x) => [180 - s.w / 2 + x, y]; await w(1.4); await h.drag(s.grip, [X(s.w * .6), X(s.w * .62)], 1.4, { from: X(2) }); await w(1); await h.drag(s.grip, [X(20), X(-4)], 1, { from: X(s.m.x) }); await w(1.6); await h.tap(G.top.querySelector('[data-try]')); await w(4); G.S.back(); await w(1.6) } })
+/* ================================================================== 598: ONE PAGE OFF THE OTHER. The page goes with the finger, one to one, from anywhere on it */
+const way21 = store20({ begin: ['leaf', 'thumb'], play: async (w, h, G) => { const go = (l, s, o) => h.drag(G.top, l, s, o); await w(1.2); await go([[150, 700], [250, 702], [236, 702], [120, 700], [84, 698]], 3, { from: [70, 700] }); await w(1.5); await go([[170, 704], [280, 706]], .42, { from: [90, 700] }); await w(1.8); await h.tap(G.top.querySelector('[data-page="new"]')); await w(1.6); await go([[120, 420], [250, 424]], .3, { from: [60, 416] }); await w(1.8); await h.tap(G.top.querySelector('[data-go="thumb"]')); await w(1.4) } })
+/* ================================================================== 599: PLANT. All of it is seen, the drop looks out where no leaf is; one key, for one cannot try what shows only while an app is made */
+const plant21 = store20({ begin: ['leaf', 'plant'], play: async (w, h, G) => { const s = G.seam(), y = LEAF20.TOP + s.h * .77, X = (x) => [180 - s.w / 2 + x, y]; await w(1.6); await h.drag(s.grip, [X(s.w * .7), X(s.w * .72)], 1.6, { from: X(2) }); await w(1.2); await h.drag(s.grip, [X(20), X(-4)], 1.1, { from: X(s.m.x) }); await w(2) } })

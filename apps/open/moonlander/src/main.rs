@@ -1,9 +1,12 @@
 //! MOON LANDER — Neon-Violet Direct-Touch Lunar Descent for VioletOS.
 //! Full-screen 720x1600 arcade flight: touch & drag anywhere to vector thrust.
+//!
+//! What it says before a flight, in a pause and after it is the phone's own box (violet::faceplate::kit `game`), and so is the key that leads to the pause.
 use std::f32::consts::PI;
 use std::time::{Duration, Instant};
 use violet::{
     device::{FOCUS_LOST, LIFECYCLE, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
+    faceplate::{self as fp, kit::game::{self, Card, Shown}, touch::Pressed, Typography},
     mix, rgb, Canvas, Color, Fonts, Rect, Screen,
 };
 
@@ -11,15 +14,13 @@ const W: i32 = 720;
 const H: i32 = 1600;
 const WF: f32 = W as f32;
 
-// Notch-safe top header ears (teardrop camera at x = 300..420, y = 0..84)
-const HOME_BTN: Rect = Rect::new(24, 38, 174, 84);
-const PAUSE_BTN: Rect = Rect::new(546, 38, 696, 84);
+// The key that leads to the pause: a round one of the phone's (points), under the strip with the instruments. (It was at the very top, and so was one that led Home: the time and the charge
+// stood in them.)
+const PAUSE_KEY: [f32; 2] = [304.0, 104.0];
 
 // Full-screen playfield — ZERO bottom buttons!
 const PLAY_TOP: i32 = 194;
-const PLAY_BOT: i32 = H;
 const TERRAIN_SAMPLES: usize = 181; // 4 px across 720 px
-const OVERLAY_BTN: Rect = Rect::new(136, 980, 584, 1082);
 
 // Hypernova Neon-Violet Palette
 const BG_TOP: Color = rgb(7, 6, 18);
@@ -48,6 +49,15 @@ const SECTOR_NAMES: [&str; 8] = [
     "CLAVIUS RIFT",
     "ARTEMIS POLE",
 ];
+
+/// The place of a sector as one says it: "Tycho Basin".
+fn place(sector: u32) -> String {
+    let name = SECTOR_NAMES[(sector.saturating_sub(1) as usize) % SECTOR_NAMES.len()];
+    name.split(' ').map(|w| w[..1].to_string() + &w[1..].to_lowercase()).collect::<Vec<_>>().join(" ")
+}
+fn points(n: u32) -> String {
+    if n < 1000 { n.to_string() } else { format!("{},{:03}", n / 1000, n % 1000) }
+}
 
 #[derive(Clone, Copy)]
 struct Rng(u64);
@@ -129,13 +139,10 @@ enum Mode {
 #[derive(Clone, Copy)]
 struct LandingSummary {
     grade: u8,
-    pad_mult: u32,
     base_pts: u32,
     fuel_pts: u32,
     precision_pts: u32,
     total_pts: u32,
-    v_touch: f32,
-    h_touch: f32,
 }
 
 struct SaveData {
@@ -196,6 +203,10 @@ struct Game {
     mode: Mode,
     summary: Option<LandingSummary>,
     crash_reason: &'static str,
+    /// What it says over the picture, whether that moves, and the key of the pause under a finger.
+    shown: Shown,
+    moves: bool,
+    pause: Pressed,
 
     time: f32,
     shake: f32,
@@ -253,6 +264,9 @@ impl Game {
             mode: Mode::Title,
             summary: None,
             crash_reason: "",
+            shown: Shown::default(),
+            moves: true,
+            pause: Pressed::default(),
             time: 0.0,
             shake: 0.0,
             flash: 0.0,
@@ -804,13 +818,10 @@ impl Game {
 
                 self.summary = Some(LandingSummary {
                     grade,
-                    pad_mult: pad.mult,
                     base_pts,
                     fuel_pts,
                     precision_pts,
                     total_pts,
-                    v_touch,
-                    h_touch,
                 });
 
                 push_p(
@@ -845,14 +856,14 @@ impl Game {
                 println!("moonlander: landed sector={} pad={}x grade={} score={}", self.sector, pad.mult, grade, self.score);
                 return;
             } else if v_touch > safe_v {
-                self.crash_reason = "IMPACT TOO FAST  (KEEP V < 48)";
+                self.crash_reason = "You came down too fast.";
             } else if h_touch > safe_h {
-                self.crash_reason = "DRIFT TOO FAST  (KEEP H < 28)";
+                self.crash_reason = "You slid sideways too fast.";
             } else {
-                self.crash_reason = "TILTED ON TOUCHDOWN  (LEVEL < 20°)";
+                self.crash_reason = "You were not upright.";
             }
         } else {
-            self.crash_reason = "MISSED LANDING PAD — UNEVEN ROCK";
+            self.crash_reason = "There was no pad under you.";
         }
 
         // Hypernova-style neon shockwave explosion!
@@ -990,7 +1001,7 @@ fn draw_trajectory(c: &mut Canvas, g: &Game) {
     }
 }
 
-fn draw(c: &mut Canvas, f: &Fonts, g: &Game) {
+fn draw(c: &mut Canvas, f: &Fonts, t: &Typography, g: &Game) {
     c.px.copy_from_slice(&g.bg.px);
     c.reset_clip();
 
@@ -1099,17 +1110,10 @@ fn draw(c: &mut Canvas, f: &Fonts, g: &Game) {
         c.round_rect_alpha(Rect::new(0, 0, W, H), 0.0, MAGENTA, g.flash * 0.22);
     }
 
-    // 10. Top notch-safe ears
-    c.round_rect_alpha(HOME_BTN, 18.0, PANEL, 0.86);
-    f.bold(22.0).centered(c, "< HOME", HOME_BTN.x0, HOME_BTN.x1, HOME_BTN.y0 + 30, WHITE);
-
-    let right_lbl = match g.mode {
-        Mode::Playing => "PAUSE",
-        Mode::Paused => "RESUME",
-        _ => "RETRY",
-    };
-    c.round_rect_alpha(PAUSE_BTN, 18.0, PANEL, 0.86);
-    f.bold(22.0).centered(c, right_lbl, PAUSE_BTN.x0, PAUSE_BTN.x1, PAUSE_BTN.y0 + 30, CYAN);
+    // 10. The way to the pause
+    if g.mode == Mode::Playing {
+        game::pause(c, PAUSE_KEY[0], PAUSE_KEY[1], g.pause);
+    }
 
     // 11. Sleek floating Hypernova telemetry strip (y = 94..194)
     let hud = Rect::new(20, 94, W - 20, 192);
@@ -1177,83 +1181,47 @@ fn draw(c: &mut Canvas, f: &Fonts, g: &Game) {
         f.bold(18.0).centered(c, msg, 150, 570, 227, col);
     }
 
-    // 12. Hypernova-style modal overlays (Title / Landed / Crashed / Paused)
-    if g.mode != Mode::Playing {
-        let card = Rect::new(42, 540, W - 42, 1126);
-        c.round_rect_alpha(card, 28.0, VIOLET_DIM, 0.72);
-        c.round_rect_alpha(card.inset(2), 26.0, PANEL, 0.94);
+    // 12. What it says before a flight, in a pause and after it
+    g.shown.draw(c, t);
+}
 
-        match g.mode {
-            Mode::Title => {
-                f.bold(22.0).centered(c, "ARTEMIS NEON DESCENT", 60, W - 60, 604, CYAN);
-                f.bold(58.0).centered(c, "MOON LANDER", 60, W - 60, 682, WHITE);
-                f.bold(24.0).centered(c, "HOLD ANYWHERE TO THRUST", 60, W - 60, 752, LIME);
-                f.bold(23.0).centered(c, "DRAG LEFT / RIGHT TO STEER  ·  RELEASE TO LEVEL", 60, W - 60, 790, MUTED);
-                c.round_rect(Rect::new(82, 830, W - 82, 938), 18.0, rgb(12, 8, 28));
-                f.bold(20.0).centered(c, "SAFE LANDING:  V < 48   H < 28   TILT < 20°", 82, W - 82, 872, CYAN);
-                f.bold(20.0).centered(
-                    c,
-                    &format!("BEST {}   ·   MAX SECTOR {}   ·   PERFECTS {}", g.save.best, g.save.max_sector, g.save.perfects),
-                    82,
-                    W - 82,
-                    912,
-                    GOLD,
-                );
-                violet::button(c, &f.bold(32.0), OVERLAY_BTN, "TAP TO LAUNCH", VIOLET, WHITE);
+/// That box, by what the game is doing.
+fn card(g: &Game) -> Option<Card> {
+    let best = |n: u32| if n >= g.save.best { "points, more than ever".to_string() } else { format!("points, your best is {}", points(g.save.best)) };
+    Some(match g.mode {
+        Mode::Playing => return None,
+        Mode::Title => Card {
+            name: "Moon Lander".into(),
+            figure: (g.save.best > 0).then(|| (points(g.save.best), format!("your best, as far as {}", place(g.save.max_sector.max(1))))),
+            says: "Hold the glass to brake, slide to steer, let go to stand upright. Land on a light, slowly.",
+            key: "Start".into(),
+            ..Card::default()
+        },
+        Mode::Paused => Card { name: "Paused".into(), figure: Some((points(g.score), format!("points, over {}", place(g.sector)))), key: "Go on".into(), ..Card::default() },
+        Mode::Landed => {
+            let s = g.summary?;
+            Card {
+                name: match s.grade { 3 => "A perfect landing", 2 => "Landed softly", _ => "Landed" }.into(),
+                figure: Some((format!("+{}", points(s.total_pts)), format!("points, {} in all", points(g.score)))),
+                facts: vec![("The pad", format!("+{}", s.base_pts)), ("Fuel left", format!("+{}", s.fuel_pts)), ("How well", format!("+{}", s.precision_pts))],
+                key: format!("On to {}", place(g.sector + 1)),
+                ..Card::default()
             }
-            Mode::Landed => {
-                if let Some(s) = g.summary {
-                    let (badge, col) = match s.grade {
-                        3 => ("PERFECT LANDING  ***", GOLD),
-                        2 => ("CLEAN TOUCHDOWN  **", LIME),
-                        _ => ("ROUGH TOUCHDOWN  *", CYAN),
-                    };
-                    f.bold(22.0).centered(c, &format!("SECTOR {:02} COMPLETE", g.sector), 60, W - 60, 600, MUTED);
-                    f.bold(40.0).centered(c, badge, 60, W - 60, 662, col);
-                    c.round_rect(Rect::new(82, 704, W - 82, 926), 18.0, rgb(12, 8, 28));
-                    f.bold(23.0).draw(c, &format!("PAD BONUS ({}X)", s.pad_mult), 112, 748, WHITE);
-                    f.bold(23.0).draw(c, &format!("+{}", s.base_pts), 520, 748, LIME);
-                    f.bold(23.0).draw(c, "FUEL RESERVE", 112, 790, WHITE);
-                    f.bold(23.0).draw(c, &format!("+{}", s.fuel_pts), 520, 790, CYAN);
-                    f.bold(23.0).draw(c, "PRECISION & STREAK", 112, 832, WHITE);
-                    f.bold(23.0).draw(c, &format!("+{}", s.precision_pts), 520, 832, GOLD);
-                    c.fill(Rect::new(112, 854, W - 112, 856), VIOLET_DIM);
-                    f.bold(26.0).draw(c, "SECTOR TOTAL", 112, 896, WHITE);
-                    f.bold(26.0).draw(c, &format!("+{}", s.total_pts), 512, 896, GOLD);
-                    f.bold(19.0).centered(c, &format!("TOUCHDOWN V {:.0}  ·  H {:.0}", s.v_touch, s.h_touch), 82, W - 82, 954, MUTED);
-                }
-                violet::button(c, &f.bold(30.0), OVERLAY_BTN, &format!("LAUNCH SECTOR {:02}", g.sector + 1), LIME, rgb(8, 12, 24));
-            }
-            Mode::Crashed => {
-                f.bold(22.0).centered(c, &format!("SECTOR {:02} SIGNAL LOST", g.sector), 60, W - 60, 610, MAGENTA);
-                f.bold(48.0).centered(c, "HULL BREACHED", 60, W - 60, 680, CRIMSON);
-                c.round_rect(Rect::new(76, 732, W - 76, 842), 18.0, rgb(34, 12, 28));
-                f.bold(22.0).centered(c, g.crash_reason, 84, W - 84, 794, GOLD);
-                f.bold(25.0).centered(c, &format!("SCORE {}   ·   BEST {}", g.score, g.save.best), 60, W - 60, 910, WHITE);
-                violet::button(c, &f.bold(32.0), OVERLAY_BTN, "TRY AGAIN", MAGENTA, WHITE);
-            }
-            Mode::Paused => {
-                f.bold(22.0).centered(c, &format!("SECTOR {:02}", g.sector), 60, W - 60, 628, CYAN);
-                f.bold(48.0).centered(c, "FLIGHT PAUSED", 60, W - 60, 700, WHITE);
-                f.bold(24.0).centered(c, "Lander holding orbital vector.", 60, W - 60, 774, MUTED);
-                f.bold(24.0).centered(c, &format!("SCORE {}   ·   BEST {}", g.score, g.save.best), 60, W - 60, 864, GOLD);
-                violet::button(c, &f.bold(32.0), OVERLAY_BTN, "RESUME", VIOLET, WHITE);
-            }
-            Mode::Playing => {}
         }
-    }
+        Mode::Crashed => Card { name: "Crashed".into(), figure: Some((points(g.score), best(g.score))), says: g.crash_reason, key: "Again".into(), ..Card::default() },
+    })
 }
 
 fn main() {
     let mut screen = Screen::open().expect("screen");
     let events = violet::events().expect("touch");
-    let f = Fonts::load();
+    let (f, t) = (Fonts::load(), Typography::load());
     let mut c = screen.canvas();
 
     let mut g = Game::new();
     let mut active = true;
 
-    draw(&mut c, &f, &g);
+    draw(&mut c, &f, &t, &g);
     screen.show_all(&c);
     println!("moonlander: hypernova-edition v3 ready best={}", g.save.best);
 
@@ -1262,6 +1230,7 @@ fn main() {
         let animating = active
             && (g.mode == Mode::Playing
                 || g.mode == Mode::Title
+                || g.moves
                 || !g.particles.is_empty()
                 || g.shake > 0.0
                 || g.flash > 0.0);
@@ -1273,53 +1242,45 @@ fn main() {
                 let mut ev = Some(first);
                 while let Some(e) = ev {
                     got_event = true;
+                    let (x, y) = (e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE);
                     if e.focus_gained() {
                         active = true;
+                        fp::refresh();
                         g.touching = false;
                         last = Instant::now();
                     }
                     if e.kind == LIFECYCLE && e.value == FOCUS_LOST {
+                        g.shown.let_go();
+                        g.pause = Pressed::default();
                         g.touching = false;
                         if g.mode == Mode::Playing {
                             g.mode = Mode::Paused;
                         }
                         active = false;
                     }
-                    if e.kind == TOUCH_DOWN {
-                        if HOME_BTN.contains(e.x, e.y) {
-                            g.touching = false;
-                            if g.mode == Mode::Playing {
-                                g.mode = Mode::Paused;
-                            }
-                            active = false;
-                            violet::home();
-                        } else if PAUSE_BTN.contains(e.x, e.y) {
+                    // (a key does its work as the finger lifts, as everywhere)
+                    if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) && g.mode != Mode::Playing {
+                        if g.shown.touch(e.kind, x, y) {
                             match g.mode {
-                                Mode::Playing => {
-                                    g.mode = Mode::Paused;
-                                    g.touching = false;
-                                }
-                                Mode::Paused => {
-                                    g.mode = Mode::Playing;
-                                    last = Instant::now();
-                                }
-                                _ => {
-                                    g.start_new_run();
-                                    last = Instant::now();
-                                }
+                                Mode::Title | Mode::Paused => g.mode = Mode::Playing,
+                                Mode::Landed => g.next_sector(),
+                                Mode::Crashed => g.start_new_run(),
+                                Mode::Playing => {}
                             }
-                        } else if g.mode != Mode::Playing {
-                            // Tap anywhere on the button (or screen on Title) to start/continue!
-                            if OVERLAY_BTN.contains(e.x, e.y) || g.mode == Mode::Title {
-                                match g.mode {
-                                    Mode::Title => g.mode = Mode::Playing,
-                                    Mode::Landed => g.next_sector(),
-                                    Mode::Crashed => g.start_new_run(),
-                                    Mode::Paused => g.mode = Mode::Playing,
-                                    Mode::Playing => {}
-                                }
-                                last = Instant::now();
-                            }
+                            last = Instant::now();
+                        }
+                    } else if g.pause.tone > 0.0 && matches!(e.kind, TOUCH_MOVE | TOUCH_UP) {
+                        let on = game::on_pause(PAUSE_KEY, x, y);
+                        if e.kind == TOUCH_UP && on {
+                            g.mode = Mode::Paused;
+                        }
+                        if e.kind == TOUCH_UP || !on {
+                            g.pause = Pressed::default();
+                        }
+                    } else if e.kind == TOUCH_DOWN {
+                        if game::on_pause(PAUSE_KEY, x, y) {
+                            g.pause = Pressed { tone: 1.0, grow: 1.0 };
+                            fp::feel::haptic("press");
                         } else if e.y > PLAY_TOP {
                             // Direct-touch thrust + vector steering anywhere on screen!
                             g.touching = true;
@@ -1348,8 +1309,43 @@ fn main() {
 
         if active && (animating || got_event) {
             g.tick(dt);
-            draw(&mut c, &f, &g);
+            let says = card(&g);
+            g.moves = g.shown.step(says, dt);
+            draw(&mut c, &f, &t, &g);
             screen.show_all(&c);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_is_said_as_one_says_it() {
+        assert_eq!([1, 2, 5, 9].map(place), ["Tranquility", "Tycho Basin", "Mare Orientale", "Tranquility"]);
+    }
+
+    /// `SHOTS=DIR cargo test -p moonlander pictures`: what it says before a flight, in a pause and after it.
+    #[test]
+    fn pictures() {
+        if !fp::kit::shots::wanted() {
+            return;
+        }
+        let (f, t) = (Fonts::load(), Typography::load());
+        for (name, mode) in [("1-start", Mode::Title), ("2-flight", Mode::Playing), ("3-pause", Mode::Paused), ("4-landed", Mode::Landed), ("5-crashed", Mode::Crashed)] {
+            let mut g = Game::new();
+            (g.score, g.sector, g.save.best, g.save.max_sector) = (12_480, 3, 20_310, 4);
+            g.mode = mode;
+            g.crash_reason = "You came down too fast.";
+            g.summary = Some(LandingSummary { grade: 3, base_pts: 800, fuel_pts: 312, precision_pts: 250, total_pts: 1362 });
+            for _ in 0..90 {
+                let says = card(&g);
+                g.shown.step(says, 0.016);
+            }
+            let mut c = Canvas::new(violet::W, violet::H);
+            draw(&mut c, &f, &t, &g);
+            fp::kit::shots::keep(&format!("moonlander-{name}"), &c);
         }
     }
 }

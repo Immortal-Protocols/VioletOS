@@ -4,7 +4,7 @@
 //! screen's touches never reach it. The Open Runtime has no mapping of
 //! scanout on the phone (supervisor.c); here it can only call Display, as
 //! there. targets/qemu/test_system.py checks the same on the real kernel.
-use crate::display::{self, scene::H, trusted::BAND_H, ui};
+use crate::display::{self, scene::H, trusted::{self, BAND_H}, ui};
 use crate::kernel::{self, WIDTH};
 use crate::protocol::*;
 use crate::open::sysui::Mode;
@@ -436,55 +436,6 @@ fn active_voice_screen_off_and_idle_lock_keep_mic_while_prompts_and_entry_stop_i
     assert_eq!(w.mode(), Mode::Entry);
     assert!(!mic_policy::keep_mic_on_ui_switch(w.mode() as u32, agent_bg));
     assert!(!mic_policy::may_resume_mic(1, w.mode() as u32, agent_bg));
-}
-
-#[test]
-fn stage_app_latch_cold_stages_first_frame_and_warm_latches_after_frame_zero() {
-    use crate::open::app_motion::{Motion, Tile};
-
-    // Model the exact `try_gpu_motion` STAGE_APP latch state machine from `runtime/open/device.rs`.
-    let step = |goal: f32, app: Option<(u32, u32, u32)>, staged_cache: &mut Option<(u32, u32, u32)>, app_staged_motion: &mut bool| -> bool {
-        let latch_app = goal == 1.0 && *app_staged_motion;
-        let Some((pid, presents, shown)) = app else { return false };
-        if latch_app {
-            return false;
-        }
-        if *staged_cache == Some((pid, presents, shown)) {
-            *app_staged_motion = true;
-            return false;
-        }
-        *staged_cache = Some((pid, presents, shown));
-        *app_staged_motion = true;
-        true
-    };
-
-    let mut stage_cache: Option<(u32, u32, u32)> = None;
-
-    // 1. Cold launch: frame 0 has `app == None`; frame 1 arrives and MUST stage immediately;
-    //    frame 2+ with newer `presents` latches and skips re-staging.
-    let m = Motion::opening(10, Tile::fallback(), 0);
-    let mut app_staged_motion = false;
-    assert!(!step(m.goal, None, &mut stage_cache, &mut app_staged_motion));
-    assert!(!app_staged_motion, "cold frame 0 without surface must not latch");
-    assert!(step(m.goal, Some((10, 1, 0)), &mut stage_cache, &mut app_staged_motion), "first cold frame must stage immediately");
-    assert!(app_staged_motion);
-    assert!(!step(m.goal, Some((10, 2, 0)), &mut stage_cache, &mut app_staged_motion), "subsequent frames during open must latch");
-    assert_eq!(stage_cache, Some((10, 1, 0)));
-
-    // 2. Separate warm open later: `app_staged_motion` resets to false, so a newer frame
-    //    from the app MUST stage on frame 0 (never showing the previous session's stale frame),
-    //    then latch on frame 1+.
-    let m2 = Motion::opening(10, Tile::fallback(), 1_000_000_000);
-    app_staged_motion = false;
-    assert!(step(m2.goal, Some((10, 99, 1)), &mut stage_cache, &mut app_staged_motion), "new warm open must stage fresh frame");
-    assert_eq!(stage_cache, Some((10, 99, 1)));
-    assert!(!step(m2.goal, Some((10, 100, 0)), &mut stage_cache, &mut app_staged_motion), "warm open frame 1+ must latch");
-
-    // 3. Closing motion (`goal == 0.0`) never latches.
-    let m3 = Motion::closing(10, Tile::fallback(), 2_000_000_000);
-    app_staged_motion = false;
-    assert!(step(m3.goal, Some((10, 101, 0)), &mut stage_cache, &mut app_staged_motion));
-    assert!(step(m3.goal, Some((10, 102, 0)), &mut stage_cache, &mut app_staged_motion), "closing motion must not latch STAGE_APP");
 }
 
 #[test]

@@ -1,0 +1,16 @@
+/* version 23: an app that is held (hold23.js) */
+.zhome.hm23 { inset: 0; } .hm23 .zt { will-change: transform; }
+/* what is on its way keeps the gap round it that all of them have between them */
+.hm23 .zt.mv, .hm23 .zt.up { z-index: 1; box-shadow: 0 0 0 4px var(--bg); } .hm23 .zt.low { z-index: -1; } .hm23 .zt.up { z-index: 3; }
+.up23 { position: absolute; left: 0; top: 0; width: 166px; height: 166px; border-radius: 36.8px; corner-shape: var(--sq); background: var(--box); z-index: 5; pointer-events: none; }
+.up23 .nm { position: absolute; left: 24px; top: 22px; color: var(--second); white-space: nowrap; } .up23 .sg23 { position: absolute; left: 0; top: 0; }
+.sg23 { width: 48px; height: 48px; display: grid; place-items: center; pointer-events: none; transform-origin: 0 0; } .in19 .sg23 .mk { stroke: #fff; } .in19 .sg23 .mk.on { fill: #fff; }
+/* a sign and its word under it, as they stand in the liquid */
+.it23 { width: 92px; height: 54px; display: grid; justify-items: center; align-content: center; color: #fff; white-space: nowrap; font: 400 14px/20px var(--taste-sans); letter-spacing: -.0095em; pointer-events: none; } .it23 .zsv { margin-bottom: 1px; }
+.in19 .ky23 { width: 92px; height: 72px; border-radius: 36px; touch-action: none; } .ky23:focus-visible { outline: 2px solid #8a8a8a; outline-offset: -4px; }
+.ky23 .it23 { position: absolute; left: 0; top: 9px; opacity: 0; transition: opacity .16s; } .ky23 .it23.on { opacity: 1; transition-delay: .08s; }
+.tk23 { width: 360px; height: 800px; touch-action: none; }
+/* on the tile, and round the finger: signs alone; the word stands where the app's name stood */
+.ln24 { width: 24px; height: 24px; color: #fff; pointer-events: none; }
+.wd23 { width: 130px; height: 20px; color: #fff; white-space: nowrap; pointer-events: none; } .wd23 i { position: absolute; left: 0; top: 0; font-style: normal; opacity: 0; transition: opacity .14s; } .wd23 i.on { opacity: 1; }
+.ov23 { position: absolute; left: 0; top: 0; z-index: 6; white-space: nowrap; opacity: 0; transition: opacity .14s; pointer-events: none; } .ov23.on { opacity: 1; }

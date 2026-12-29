@@ -8,6 +8,8 @@ use violet::faceplate::{self as fp, Style, Typography};
 use violet::{Canvas, Color, Rect};
 
 const S: f32 = fp::SCALE;
+/// A figure in lines is so many of its pitches across: 18 pt in a marker.
+const FIGURE: f32 = 10.6;
 
 /// A style as a canvas sets it: no tracking.
 pub fn plain(style: Style) -> Style {
@@ -67,11 +69,20 @@ pub fn union(cv: &mut Canvas, at: &[(f32, f32)], r: f32, colour: Color, alpha: f
     }
 }
 
-/// The figure of a point (os/figures.js): the system's 9 by 9 glyph with its grid centred
-/// on (cx, cy), each dot a disc of 0.36 of the pitch. The shared `fp::figure` centres what is
+/// The figure of a point: the system's small icon in lines, its middle at (cx, cy) (27 December, the owner:
+/// "we won't have these dotted icons, so never use them"). Where a look's icons are dots (os/figures.js):
+/// the system's 9 by 9 glyph with its grid centred there, each dot a disc of 0.36 of the pitch. The shared `fp::figure` centres what is
 /// lit instead, which sets half the figures half a dot from where the reference has them,
 /// and it cannot fade; this one is used on the map and in the tray alike.
 pub fn figure(cv: &mut Canvas, name: &str, cx: f32, cy: f32, pitch: f32, colour: Color, alpha: f32) {
+    if fp::look().settings.is("icons", "line") {
+        // (while it comes it is as far from the tone of its disc as that is there)
+        let (side, under) = (pitch * FIGURE, cv.get((cx * S) as i32, (cy * S) as i32));
+        if alpha > 0.02 {
+            fp::drawing(cv, fp::lines(name), cx - side / 2.0, cy - side / 2.0, side, fp::tokens::size::STROKE_ICON, violet::mix(under, colour, alpha.min(1.0)));
+        }
+        return;
+    }
     let Some(rows) = fp::art::symbol(name) else { return };
     let r = pitch * fp::art::DOT_ROUND / 2.0;
     for (row, mask) in rows.iter().enumerate() {
@@ -498,6 +509,21 @@ pub fn print_from(cv: &mut Canvas, f: &Typography, style: Style, text: &str, lef
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On the map nothing is made of dots: what stands in a marker is the small icon's own lines.
+    #[test]
+    fn a_figure_on_the_map_is_drawn_in_lines() {
+        let _look = fp::look::hold_worn();
+        fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("icons", "line")]));
+        for name in ["tap", "pill", "tooth", "shield", "flame", "tree", "drop", "train", "peak", "book", "home", "plus"] {
+            let (mut is, mut own) = (Canvas::new(80, 80), Canvas::new(80, 80));
+            figure(&mut is, name, 20.0, 20.0, 1.7, 0xffff_ffff, 1.0);
+            let side = 1.7 * FIGURE;
+            fp::drawing(&mut own, fp::lines(name), 20.0 - side / 2.0, 20.0 - side / 2.0, side, 1.5, 0xffff_ffff);
+            assert!(is.px[..] == own.px[..] && is.px.iter().filter(|p| **p & 0xff > 0x80).count() > 40, "{name}");
+        }
+        fp::look::wear(fp::look::Settings::default());
+    }
 
     #[test]
     fn a_ring_is_filled_whichever_way_it_runs_and_what_overlaps_does_not_double() {

@@ -96,6 +96,36 @@ fn a_voice_alone_plays_in_order_and_music_joining_it_is_mixed_in() {
     assert!(heard[7600..].iter().all(|f| *f == [10, 10]));
 }
 
+/// AUDIO_IOC_DROP as the runtime (device.rs `audio_drop`) and Audio (process.rs `drop_queued`) do it: nothing that was queued is
+/// played, and what is written next begins behind it, whether Audio has looked by then or not.
+#[test]
+fn what_a_stopped_voice_had_queued_is_not_played() {
+    for audio_first in [true, false] {
+        let mut ring = Ring::new(16384);
+        let mut voice = stream(1);
+        assert_eq!(ring.write(&mut voice, &[700; 6720]), 13440);
+        ring.play(1000);
+        assert!(pcmmix::to_be_heard(voice.at, ring.played));
+        let to = ring.written;
+        voice.at = Some(to);
+        if audio_first {
+            ring.played = to;
+        }
+        assert_eq!(ring.write(&mut voice, &[90; 480]), 960);
+        ring.played = to;
+        assert_eq!(ring.play(9600), vec![[90, 90]; 480], "only the new words are heard ({audio_first})");
+    }
+    // one that ended long ago has nothing to drop: who else plays goes on
+    let mut ring = Ring::new(16384);
+    let (mut voice, mut music) = (stream(1), stream(2));
+    ring.write(&mut voice, &[1; 480]);
+    ring.play(480);
+    ring.write(&mut music, &[10; 2 * 12000]);
+    ring.play(9600);
+    assert!(!pcmmix::to_be_heard(voice.at, ring.played) && !pcmmix::to_be_heard(None, ring.played));
+    assert!(pcmmix::to_be_heard(music.at, ring.played));
+}
+
 #[test]
 fn a_stream_that_fell_behind_rejoins_ahead_of_audio_and_loud_sums_saturate() {
     let mut ring = Ring::new(16384);
@@ -159,6 +189,87 @@ fn audio_takes_only_selected_stereo_at_clock_rate_and_respects_backpressure() {
     let c = relay.offer(tick(), 1_000_000_000, &mut window);
     assert_eq!(c.arg, bt::AUDIO_FRAMES * 4, "bounded catch-up");
     assert_eq!(frame(&window), [81, -81]);
+}
+
+/// AUDIO_IOC_DROP over Bluetooth: Audio says up to where nothing is to be heard any more, whatever the reader does with the frames it has offered just then, and what comes next goes right behind it.
+#[test]
+fn what_was_queued_for_the_headset_is_not_sent_once_it_was_dropped() {
+    let (_pages, mut relay, link) = wireless_phone();
+    let tick = || bt::request(bt::TICK, 0, 0, 0);
+    let first = |window: &[u8]| i16::from_le_bytes([window[0], window[1]]);
+    let mut window = [0u8; 4096];
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    relay.dispatch(|_, _| {});
+    link.acknowledge(link.requested());
+    let mut now = 10_000_000;
+    relay.offer(tick(), now, &mut window);
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    // (often enough for the counters to have gone round what a drop of long ago named)
+    for round in 0..12i16 {
+        assert_eq!(link.write(3000, || [700, 700]), 3000);
+        now += 10_000_000;
+        assert!(relay.offer(tick(), now, &mut window).arg >= 480 * 4 && first(&window) == 700);
+        // it is dropped while some hundred of them are on their way to the service, of which that takes some
+        link.drop_queued();
+        assert_eq!(link.write(480, || [round, round]), 480, "there is room for the new ones");
+        relay.answer(bt::AUDIO_ACTIVE, 40 * round as u32, 0);
+        now += 10_000_000;
+        assert_eq!((relay.offer(tick(), now, &mut window).arg, first(&window)), (480 * 4, round), "only the new ones");
+        assert!(window[..480 * 4].chunks_exact(2).all(|b| i16::from_le_bytes([b[0], b[1]]) == round));
+        relay.answer(bt::AUDIO_ACTIVE, 480, 0);
+        assert_eq!(link.queued(), 0);
+        // nothing more is lost of what comes after them
+        for _ in 0..4 {
+            assert_eq!(link.write(480, || [5, 5]), 480);
+            now += 10_000_000;
+            assert_eq!(relay.offer(tick(), now, &mut window).arg, 480 * 4);
+            relay.answer(bt::AUDIO_ACTIVE, 480, 0);
+        }
+    }
+    // dropped just before the output changes: the queue begins anew, and is not longer than it is
+    link.write(960, || [9, 9]);
+    link.drop_queued();
+    relay.answer(bt::AUDIO_LOCAL, 0, 0);
+    relay.dispatch(|_, _| {});
+    link.acknowledge(link.requested());
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    relay.dispatch(|_, _| {});
+    link.acknowledge(link.requested());
+    assert_eq!((link.queued(), link.write(480, || [6, 6])), (0, 480));
+    now += 40_000_000;
+    assert_eq!((relay.offer(tick(), now, &mut window).arg, first(&window)), (480 * 4, 6));
+}
+
+/// Each number an application says or hears has one meaning, and so has each word of the page Audio and the Open Runtime share. (Two branches had taken the same ones by 28 December 2026: the
+/// next ioctl, event, flag and words. Nothing that is compiled finds that.)
+#[test]
+fn no_number_is_given_twice() {
+    let consts = |src: &str, kind: &str, is: &dyn Fn(&str, &str) -> bool| -> Vec<(String, String)> {
+        let of = |l: &str| {
+            let (name, rest) = l.trim().strip_prefix("pub ").unwrap_or(l.trim()).strip_prefix("const ")?.split_once(": ")?;
+            let value = rest.strip_prefix(kind)?.strip_prefix(" = ")?.split(';').next()?;
+            is(name, value).then(|| (name.to_string(), value.to_string()))
+        };
+        src.lines().filter_map(of).collect()
+    };
+    let abi = include_str!("../../../runtime/open/abi.rs");
+    let protocol = include_str!("../../../runtime/protocol.rs");
+    let small = |_: &str, v: &str| v.parse::<u32>().is_ok_and(|v| v < 64);
+    let mut words = consts(include_str!("../../../services/audio/wireless.rs"), "usize", &small);
+    words.extend(consts(include_str!("../../../services/audio/process.rs"), "usize", &|n, v| small(n, v) && (n.starts_with("DROP") || n.starts_with("CAPTURE"))));
+    for (what, all, least) in [
+        ("events", consts(abi, "u16", &|n, _| n.starts_with("EVENT_")), 15),
+        ("ioctls", consts(abi, "u32", &|n, _| n.contains("_IOC_")), 6),
+        ("the volume's flags", consts(protocol, "u32", &|n, v| n.starts_with("AUDIO_") && v.starts_with("1 << ")), 9),
+        ("the band's bits", consts(protocol, "u32", &|n, v| n.starts_with("BAND_") && v.starts_with("1 << ")), 5),
+        ("Display's calls", consts(protocol, "u32", &|n, v| n.starts_with("SCREEN_") && v.starts_with("0x5c")), 15),
+        ("words of the PCM page", words, 13),
+    ] {
+        assert!(all.len() >= least, "{what}: {all:?}");
+        for (n, a) in all.iter().enumerate() {
+            assert!(all[..n].iter().all(|b| b.1 != a.1), "{what}: {} is {}, and so is another one", a.0, a.1);
+        }
+    }
 }
 
 #[test]

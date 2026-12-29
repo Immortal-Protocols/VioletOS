@@ -1,7 +1,10 @@
 //! What Settings knows about the phone, read from the system, and the words it says about
 //! it. The pages themselves are drawn by faceplate.rs (Faceplate's pages, os/apps/settings.js
 //! and os/apps/handset.js); Wi-Fi, Bluetooth and Updates keep their own modules.
+use std::collections::HashSet;
 use violet::CITIES;
+/// (the toolkit reads them, for My Violet as well)
+pub use violet::phone::{drain as parse_drain, mac as parse_mac, plain, size, Room};
 
 /// The pages Settings draws outside the Faceplate menu: they hold devices of their own.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -56,6 +59,30 @@ pub const MAY: [(&str, &str, &str, &str); 6] = [
 pub struct Uses {
     pub name: String,
     pub may: Option<[bool; MAY.len()]>,
+    /// The same, for everything the system asks for: only what this application was or will be asked about.
+    pub all: Vec<(&'static str, Answer)>,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Answer {
+    Allow,
+    Deny,
+    /// Not answered yet: the system asks when it needs it.
+    Ask,
+}
+/// "net=allow location=deny mic=ask", in the order the page has.
+pub fn parse_answers(text: &str) -> Vec<(&'static str, Answer)> {
+    let f = violet::fields(text);
+    PRIVACY
+        .iter()
+        .filter_map(|(cap, _)| {
+            Some((*cap, match f.get(*cap)?.as_str() {
+                "allow" => Answer::Allow,
+                "deny" => Answer::Deny,
+                "ask" => Answer::Ask,
+                _ => return None,
+            }))
+        })
+        .collect()
 }
 
 /// The runtime's answers about one application's capabilities, "net=allow location=deny …"
@@ -88,15 +115,15 @@ pub fn may_command(name: &str, cap: &str, allow: bool) -> String {
 /// as Settings › Privacy names its groups (faceplate settings.js `privacy`, 9 Dec): the
 /// runtime's word for each, the group's name.
 pub const PRIVACY: [(&str, &str); 9] = [
-    ("location", "Where you are"),
+    ("location", "Location"),
     ("mic", "Microphone"),
     ("camera", "Camera"),
-    ("net", "The internet"),
+    ("net", "Internet"),
     ("bluetooth", "Bluetooth"),
     ("install-apps", "Install apps"),
-    ("jit", "Run code it writes"),
-    ("llm", "The paired agent"),
-    ("usb-serial", "USB serial port"),
+    ("jit", "Run generated code"),
+    ("llm", "Violet"),
+    ("usb-serial", "USB devices"),
 ];
 
 /// One application's answer for one of `PRIVACY`: allowed, or taken back (refused).
@@ -108,18 +135,18 @@ pub struct Consent {
     pub allow: bool,
 }
 
-/// The name a built-in application goes by (its folder's name is not always its name).
+/// The name an application goes by, on Home and here (its folder's name is not always its name).
 pub fn app_title(name: &str, installed: &[Installed]) -> String {
-    if let Some(a) = installed.iter().find(|a| a.name == name) {
-        return a.title.clone();
-    }
-    match name {
-        "faceplate-notes" | "notes" => "Notes".into(),
-        "myviolet" => "My Violet".into(),
-        _ => {
-            let mut c = name.chars();
-            c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
-        }
+    let image = installed.iter().find(|a| a.name == name).map_or("", |a| a.title.as_str());
+    called(name, image)
+}
+/// The same where what its image says is known. (A game has the name the Arcade prints.)
+pub fn called(name: &str, image: &str) -> String {
+    match crate::faceplate::games::name(name) {
+        // (never a tile: only a permission names it)
+        _ if name == "topedge" => "Top edge".into(),
+        Some(game) => game.into(),
+        None => violet::phone::app_name(name, image),
     }
 }
 
@@ -145,6 +172,55 @@ pub fn parse_consents(text: &str, installed: &[Installed]) -> Option<Vec<Consent
         }
     }
     Some(out)
+}
+
+/// What one application may do with the phone: allowed, taken back, or not asked for yet.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Power {
+    pub app: String,
+    pub title: String,
+    pub cap: &'static str,
+    pub answer: Answer,
+}
+/// Everything there is to say of who may do what, from the same answer ("consents"): in the order of the applications, and of `PRIVACY` within one. None when the system has no such verb.
+pub fn parse_powers(text: &str, installed: &[Installed]) -> Option<Vec<Power>> {
+    let text = text.trim();
+    if text.is_empty() || text.starts_with("error") || text == "ok" {
+        return None;
+    }
+    let line = |l: &str| {
+        let (app, rest) = l.split_once(' ')?;
+        // (the list has the names Home shows, also one that somebody gave)
+        let title = installed.iter().find(|a| a.name == app).map_or_else(|| app_title(app, &[]), |a| a.title.clone());
+        Some(parse_answers(rest).into_iter().map(|(cap, answer)| Power { app: app.into(), title: title.clone(), cap, answer }).collect::<Vec<_>>())
+    };
+    Some(text.lines().filter_map(line).flatten().collect())
+}
+/// What of it an application may do, as one says it of somebody, and what that is called.
+pub fn power_words(cap: &str) -> (&'static str, &'static str, &'static str) {
+    match cap {
+        "location" => ("Location", "Know where you are", "place"),
+        "mic" => ("Microphone", "Hear you", "mic"),
+        "camera" => ("Camera", "See through the camera", "camera"),
+        "net" => ("Internet", "Go online", "globe"),
+        "bluetooth" => ("Bluetooth", "Reach devices near you", "bluetooth"),
+        "install-apps" => ("Installing", "Put apps on the phone", "four"),
+        "jit" => ("Own code", "Run code it writes itself", "key"),
+        "llm" => ("Violet", "Ask Violet", ""),
+        _ => ("Cable", "Reach what is on the cable", "cable"),
+    }
+}
+
+/// Which applications stand on Home: what Home says of its tiles (/tmp/.home-tiles), and what was switched since (/tmp/.home-wants). None: Home has not been there yet.
+pub fn parse_home(tiles: &str, wants: &str) -> Option<HashSet<String>> {
+    let mut on: HashSet<String> = tiles.lines().filter_map(|l| l.split(' ').next()?.strip_prefix("/apps/")).map(String::from).collect();
+    if on.is_empty() {
+        return None;
+    }
+    for (way, id) in wants.lines().filter_map(|l| l.split_once(' ')) {
+        if way == "+" { on.insert(id.into()) } else { on.remove(id) };
+    }
+    Some(on)
 }
 
 /// What the shield does (handset.js `shieldmode`, round 26): its words in the segmented
@@ -173,6 +249,10 @@ pub struct Status {
     pub vpn: String,
     pub usb_phase: Option<u32>,
     pub bt_on: bool,
+    /// Its controller runs only while Wi-Fi does ("wifi=1"); else it is on whenever somebody needs it, and off says nothing.
+    pub bt_with_wifi: bool,
+    /// The sound plays over it.
+    pub bt_plays: bool,
     pub bt_open: bool,
     pub bt_bonds: usize,
     pub shield_known: bool,
@@ -241,6 +321,219 @@ pub struct Status {
     pub consents: Option<Vec<Consent>>,
     /// Runtime memory report (Settings › Memory), read only while that page is open.
     pub memory: Option<super::memory::Report>,
+    /// Who was turned on again here and will be asked the next time: the application, and for what.
+    pub asks: Vec<(String, &'static str)>,
+    /// What the agent says of the Mac it is paired with: its name, and whether they talk now.
+    pub mac: String,
+    pub mac_here: bool,
+    /// The model that answers, by the name the agent shows, and the list it can be chosen from.
+    pub model: String,
+    pub models: Vec<Models>,
+    /// Wi-Fi was turned off here or at the top edge: it stays away from the networks it knows.
+    pub wifi_off: bool,
+    /// How much room there is; None: this system does not say.
+    pub room: Option<Room>,
+    /// The battery's temperature (°C), where a sensor is.
+    pub warm: Option<i32>,
+    /// What the cable brings: "none", "usb" (a computer), "adapter"; and what goes into the battery (mA).
+    pub source: String,
+    pub charge_ma: i32,
+    /// How fast the charge goes (`violet::phone::drain`).
+    pub drain: Option<(u32, u32)>,
+    /// The clock runs to 24.
+    pub all_day: bool,
+    pub night: Night,
+    /// The version that runs, and the newest one the phone was told of.
+    pub version: Option<u32>,
+    pub newest: Option<u32>,
+    /// What Home or Settings is doing about an update now ("dl|31|40": runtime setting ui.update).
+    pub update: String,
+    /// The applications that came with the phone.
+    pub built_in: Vec<Installed>,
+    /// Who may do what (Settings › Apps); None while the system has not said.
+    pub powers: Option<Vec<Power>>,
+    /// The applications that stand on Home; None while Home has not said.
+    pub on_home: Option<HashSet<String>>,
+    /// What there is to say of the PIN the SIM card was given last.
+    pub sim_says: String,
+    /// The phone has not been online for a while, by none of its ways.
+    pub offline: bool,
+    /// What only helps somebody who repairs the phone, group by group; read while that page is open.
+    pub dev: Vec<(&'static str, Vec<(String, String)>)>,
+}
+
+/// A group of the list a model is chosen from, as the agent has it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Models {
+    pub label: String,
+    pub rows: Vec<Model>,
+}
+#[derive(Clone, PartialEq, Debug)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    /// Why it cannot be had, or what is to be known of it.
+    pub line: String,
+    pub on: bool,
+    pub can: bool,
+    /// Somebody else has the chat from then on: what is asked first, and what that means.
+    pub title: String,
+    pub ask: String,
+}
+
+/// The agent's list (/tmp/.agent-models.json).
+pub fn parse_models(text: &str) -> Vec<Models> {
+    use violet::agent::Json;
+    let Some(all) = Json::parse(text) else { return Vec::new() };
+    let word = |j: &Json, k: &str| j.get(k).and_then(Json::as_str).unwrap_or("").trim().to_string();
+    let yes = |j: &Json, k: &str| j.get(k).and_then(Json::as_bool).unwrap_or(false);
+    let list = |j: &Json, k: &str| j.get(k).and_then(Json::as_array).map(<[Json]>::to_vec).unwrap_or_default();
+    list(&all, "groups")
+        .iter()
+        .map(|g| Models {
+            label: word(g, "label"),
+            rows: list(g, "rows")
+                .iter()
+                .map(|r| Model { id: word(r, "id"), name: word(r, "name"), line: word(r, "line"), on: yes(r, "on"), can: yes(r, "can"), title: word(r, "title"), ask: word(r, "ask") })
+                .filter(|m| !m.name.is_empty() && !m.id.is_empty() && m.id.len() <= 40 && !m.id.contains(char::is_whitespace))
+                .collect(),
+        })
+        .filter(|g| !g.rows.is_empty())
+        .collect()
+}
+
+/// This one is chosen now, whatever the list says still: a model, or how long it thinks. (She writes her list anew a moment after she was told.)
+pub fn choose(models: &mut [Models], id: &str) {
+    let of = |g: &Models| g.rows.iter().any(|m| m.id == id);
+    let level = models.iter().any(|g| g.label == "Thinking" && of(g));
+    if level || models.iter().any(of) {
+        models.iter_mut().filter(|g| (g.label == "Thinking") == level).flat_map(|g| &mut g.rows).for_each(|m| m.on = m.id == id);
+    }
+}
+
+/// The time and the day of a city as the phone's own band writes them (twelve hours, or twenty-four); None until a network has set
+/// the clock.
+pub fn time_in(s: &Status, city: usize) -> Option<(String, String)> {
+    if s.clock_set { time_at(s.minute, city, s.all_day) } else { None }
+}
+fn time_at(minute: i64, city: usize, all_day: bool) -> Option<(String, String)> {
+    const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let l = violet::time::local(violet::time::zone(city), minute * 60)?;
+    let hour = if all_day { l.hour } else { (l.hour + 11) % 12 + 1 };
+    Some((format!("{hour}:{:02}", l.minute), format!("{} {} {}", DAYS[l.weekday], l.day, MONTHS[l.month as usize - 1])))
+}
+
+// ---------------------------------------------------------------- the night light
+
+/// When it turns itself on and off.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum When {
+    #[default]
+    Never,
+    Sun,
+    Hours,
+}
+
+/// The night light, as it is set (`fp.nightLight`, `fp.nightWhen`, and `fp.nightHours`, which keeps the hours somebody set while it goes
+/// by the sun) and as the phone has it (runtime/open/night.rs, what `night` answers). Every time is a minute of the day.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Night {
+    pub on: bool,
+    /// How warm, 0 to 100.
+    pub warm: u8,
+    pub when: When,
+    pub hours: (u16, u16),
+    /// Sunset and sunrise today, where the clock is; None: nobody has told the phone the time yet, or the sun does not set.
+    pub sun: Option<(u16, u16)>,
+    pub now: Option<u16>,
+    pub all_day: bool,
+}
+impl Default for Night {
+    fn default() -> Self {
+        Night { on: false, warm: 50, when: When::Never, hours: (22 * 60, 7 * 60), sun: None, now: None, all_day: true }
+    }
+}
+/// "22:00-07:00", as the runtime reads it.
+fn hours_of(text: &str) -> Option<(u16, u16)> {
+    let minute = |t: &str| {
+        let (h, m) = t.split_once(':')?;
+        let (h, m) = (h.parse::<u16>().ok()?, m.parse::<u16>().ok()?);
+        (h < 24 && m < 60).then_some(h * 60 + m)
+    };
+    let (from, to) = text.trim().split_once('-')?;
+    Some((minute(from)?, minute(to)?)).filter(|(a, b)| a != b)
+}
+impl Night {
+    pub fn of(line: &str, light: &str, when: &str, hours: &str, now: Option<u16>, all_day: bool) -> Night {
+        let f = violet::fields(line);
+        let n = |k: &str| f.get(k).and_then(|v| v.parse::<u16>().ok());
+        let set = hours_of(when);
+        Night {
+            on: matches!(light.trim(), "1" | "on"),
+            warm: n("warm").map_or(50, |w| w.min(100) as u8),
+            when: if when.trim() == "sun" { When::Sun } else if set.is_some() { When::Hours } else { When::Never },
+            hours: set.or_else(|| hours_of(hours)).unwrap_or(Night::default().hours),
+            sun: n("sunset").zip(n("sunrise")),
+            now,
+            all_day,
+        }
+    }
+    /// From when to when it is on by itself (where nobody knows the sun: the usual hours, as the runtime has it).
+    pub fn stretch(&self) -> Option<(u16, u16)> {
+        match self.when {
+            When::Never => None,
+            When::Sun => Some(self.sun.unwrap_or(Night::default().hours)),
+            When::Hours => Some(self.hours),
+        }
+    }
+    /// What it does next by itself, or, when it does nothing by itself, that it waits for a hand.
+    pub fn says(&self) -> String {
+        let clock = |minute: u16| crate::night::clock(minute, self.all_day);
+        match (self.on, self.stretch().filter(|_| self.when != When::Sun || self.sun.is_some())) {
+            (true, Some((_, to))) => format!("On until {}", clock(to)),
+            (false, Some((from, to))) => format!("From {} to {}", clock(from), clock(to)),
+            (true, None) => "On".into(),
+            (false, None) if self.when == When::Sun => "When the sun sets".into(),
+            (false, None) => "By hand".into(),
+        }
+    }
+    /// Those hours as the runtime reads them.
+    pub fn setting((from, to): (u16, u16)) -> String {
+        format!("{:02}:{:02}-{:02}:{:02}", from / 60, from % 60, to / 60, to % 60)
+    }
+}
+/// The minute of the day in a city, `minute` minutes after 1970.
+pub fn minute_of_day(minute: i64, city: usize) -> Option<u16> {
+    violet::time::local(violet::time::zone(city), minute * 60).map(|l| (l.hour * 60 + l.minute) as u16)
+}
+
+/// What there is to know of the charge, only of what was measured: how long it still lasts at the pace the last percents went, or when it is full with what goes into it
+/// now; and under it until when that is, or why nothing goes in.
+pub fn battery_tells(s: &Status) -> (String, String) {
+    use violet::phone::{hours, Charge};
+    if s.battery < 0 {
+        return ("The battery does not answer".into(), String::new());
+    }
+    let charge = Charge { percent: Some(s.battery.clamp(0, 100) as u8), state: s.charge.clone(), ma: s.charge_ma, drain: s.drain };
+    // (to five minutes, or to half an hour, as one says it of something that is only about)
+    let at = |h: f32, to: i64| if s.clock_set { time_at((s.minute + (h * 60.0) as i64 + to / 2) / to * to, s.city, s.all_day).map(|t| t.0) } else { None };
+    let tell = |name: &str, line: &str| (name.to_string(), line.to_string());
+    match s.charge.as_str() {
+        "full" => tell("Full", "It takes no more"),
+        "charging" => match charge.until_full() {
+            Some(h) => (at(h, 5).map_or_else(|| format!("About {} until it is full", hours(h)), |t| format!("Full at {t}")), "It charges".into()),
+            None => tell("It charges", ""),
+        },
+        "too-hot" => tell("Too warm to charge", "It goes on when it has cooled down"),
+        "too-cold" => tell("Too cold to charge", "It goes on when it is warmer"),
+        "no-temperature" | "fault" => tell("It does not charge", "Try another cable or charger"),
+        "not-charging" if matches!(s.source.as_str(), "usb" | "adapter") => tell("It does not charge", "Too little comes through this cable"),
+        _ => match charge.left() {
+            Some(left) => (format!("About {} left", hours(left)), at(left, 30).map_or_else(String::new, |t| format!("Until about {t}"))),
+            None => tell("On battery", "How long it lasts is known in a while"),
+        },
+    }
 }
 
 pub fn fp_summary(s: &Status) -> String {
@@ -405,6 +698,22 @@ mod tests {
         assert_eq!(parse_consents("none\n", &installed), Some(vec![]));
         assert_eq!(parse_consents("error unknown command\n", &installed), None);
         assert_eq!(parse_consents("ok", &installed), None, "a system that does not know the verb");
+    }
+
+    /// Settings › Apps knows of every application what it may do and what it will ask for, and which of them stand on Home.
+    #[test]
+    fn who_may_do_what_and_who_stands_on_home() {
+        let installed = parse_installed("rounds\t2048\tRounds\n");
+        let all = parse_powers("compass location=allow\nrounds net=allow mic=ask jit=deny other=allow\n", &installed).unwrap();
+        let seen: Vec<(&str, &str, Answer)> = all.iter().map(|p| (p.title.as_str(), p.cap, p.answer)).collect();
+        assert_eq!(seen, [("Compass", "location", Answer::Allow), ("Rounds", "mic", Answer::Ask), ("Rounds", "net", Answer::Allow), ("Rounds", "jit", Answer::Deny)]);
+        assert_eq!((parse_powers("error unknown command", &installed), parse_powers("none", &installed)), (None, Some(vec![])));
+        // the name Home shows, also one that somebody gave it
+        let called = [Installed { name: "bitchat".into(), title: "Letters".into(), bytes: 1 }];
+        assert_eq!([parse_powers("bitchat net=allow", &called).unwrap()[0].title.as_str(), parse_powers("bitchat net=allow", &[]).unwrap()[0].title.as_str()], ["Letters", "Messages"]);
+        let on = parse_home("corner 23\n/apps/music 8 48 170 170\n/apps/notes 182 48 170 170\n", "- notes\n+ maps\n").unwrap();
+        assert_eq!(on, HashSet::from(["music".to_string(), "maps".into()]));
+        assert_eq!(parse_home("", "+ maps"), None, "Home has not said anything yet");
     }
 
     #[test]

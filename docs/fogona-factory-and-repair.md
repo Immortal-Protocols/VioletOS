@@ -330,7 +330,7 @@ build on a customer device.
 
 - Record serial, starting version, active slot and both successful marks. Save a recognizable
   non-sensitive item, confirm saved Wi-Fi and record a working cellular data baseline with a SIM.
-- In **Settings → Updates**, install the next signed version and tap Restart. Confirm version,
+- In **Settings → Software update**, install the next signed version; the phone restarts into it, or tap Restart. Confirm version,
   expected opposite slot, saved item, Wi-Fi reconnect and a real network request. Test LTE
   with Wi-Fi off, then restore Wi-Fi. Check hardware touch before injecting any USB input.
   Have a person swipe Home, open Settings and type. Confirm press and release and zero errors.
