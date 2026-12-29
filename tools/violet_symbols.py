@@ -55,6 +55,21 @@ def private_dir(root):
     return root
 
 
+def same_app_symbols(left, right, stage):
+    """ThinLTO may change private .llvm.<hash> suffixes on an identical relink.
+    Require every DWARF byte to match and compare the complete multiset of
+    symbol addresses, sizes, types and names with just those suffixes removed.
+    """
+    def identity(path, name):
+        debug = stage / name
+        subprocess.run([llvm_tool("llvm-objcopy"), "--remove-section=.symtab",
+                        "--remove-section=.strtab", path, debug], check=True)
+        rows = subprocess.check_output([llvm_tool("llvm-nm"), "-anS", path]).splitlines()
+        return digest(debug), sorted(re.sub(rb"\.llvm\.[0-9]+$", b"", row) for row in rows)
+
+    return identity(left, "old") == identity(right, "new")
+
+
 def archive(key, artifact, metadata, *, root):
     dest = private_dir(root) / key
     with tempfile.TemporaryDirectory(dir=root) as stage:
@@ -77,12 +92,20 @@ def archive(key, artifact, metadata, *, root):
             # A concurrent or repeated build may have already published this exact pair.
             if not dest.is_dir():
                 raise
-            existing, _ = read_entry(root, key)
-            if (key.startswith("app-") and "vbdl_code" in manifest and "vbdl_code" not in existing
-                    and dict(existing, vbdl_code=manifest["vbdl_code"]) == manifest):
-                # Same ELF, line tables and metadata. Add just the new lookup ID.
-                os.replace(entry / "manifest.json", dest / "manifest.json")
-            elif existing != manifest:
+            existing, previous = read_entry(root, key)
+            if key.startswith("app-") and existing != manifest:
+                if (existing["symbols_sha256"] != manifest["symbols_sha256"]
+                        and same_app_symbols(previous, binary, Path(stage))):
+                    # Keep the first verified pair, including its original digest.
+                    manifest["symbols_sha256"] = existing["symbols_sha256"]
+                if ("vbdl_code" in manifest and "vbdl_code" not in existing
+                        and dict(existing, vbdl_code=manifest["vbdl_code"]) == manifest):
+                    # Same ELF, line tables and metadata. Add just the new lookup ID.
+                    index = entry / "manifest.json"
+                    index.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+                    os.replace(index, dest / "manifest.json")
+                    return dest
+            if existing != manifest:
                 raise FileExistsError(f"{key}: ambiguous source mapping, kept existing symbols") from None
     return dest
 

@@ -138,6 +138,32 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Ambiguous"):
             vs.app_key(self.root, "app-" + alias)
 
+    def test_relink_accepts_only_private_llvm_suffix_changes(self):
+        key = "app-" + "a"*64
+        meta = {"arch": "aarch64", "vbdl_code": "b"*64}
+        first = b"DWARF\n0004 0030 t work.llvm.1737"
+        self.elf.write_bytes(first)
+        vs.archive(key, self.elf, meta, root=self.root)
+
+        def copy(args, check):
+            self.assertEqual(args[1:3], ["--remove-section=.symtab", "--remove-section=.strtab"])
+            args[-1].write_bytes(args[-2].read_bytes().split(b"\n")[0])
+
+        def names(args):
+            self.assertEqual(args[1], "-anS")
+            return args[-1].read_bytes().split(b"\n", 1)[1]
+
+        with patch.object(vs, "llvm_tool", side_effect=lambda name: name), \
+                patch.object(vs.subprocess, "run", copy), patch.object(vs.subprocess, "check_output", names):
+            self.elf.write_bytes(first.replace(b"1737", b"218"))
+            vs.archive(key, self.elf, meta, root=self.root)
+            for before, after in [(b"DWARF", b"other"), (b"0004", b"0008"), (b"work", b"wrong"),
+                                  (b"0030", b"0001"), (b" t ", b" b "), (b"1737", b"changed")]:
+                self.elf.write_bytes(first.replace(before, after))
+                with self.assertRaisesRegex(FileExistsError, "ambiguous"):
+                    vs.archive(key, self.elf, meta, root=self.root)
+        self.assertEqual(vs.read_entry(self.root, key)[1].read_bytes(), first)
+
     def test_wrong_architecture_before_using_host_tools(self):
         self.elf.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00")
         with self.assertRaisesRegex(ValueError, "architecture"):
