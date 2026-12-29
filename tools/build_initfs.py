@@ -846,6 +846,27 @@ def include_python_bytecode(files, python_root):
         files["lib/python312.zip"] = (stdlib_zip(python_root, preview=True), 0o100644)
 
 
+def reserve_compressed_initfs(blob, headroom_mib=0):
+    """Optional factory room for bounded, in-place embedded initfs rebuilds.
+
+    VGZ1 readers use their recorded gzip length; zero tail bytes are ignored.
+    The default is byte-identical. Fresh apps, image trust and code policy are
+    unchanged. This is an opt-in build layout, not an updater bypass.
+    """
+    if headroom_mib not in (0, 1, 2, 4):
+        raise ValueError("VIOLET_INITFS_HEADROOM_MIB must be0,1,2 or4")
+    if not headroom_mib:
+        return bytes(blob)
+    import struct
+    if len(blob)<8 or blob[:4]!=b"VGZ1" or struct.unpack_from("<I",blob,4)[0]+8!=len(blob):
+        raise ValueError("initfs headroom requires a freshly compressed VGZ1 archive")
+    mib=1024*1024
+    capacity=((len(blob)+mib-1)//mib+headroom_mib)*mib
+    if capacity>32*mib:
+        raise ValueError("reserved initfs exceeds the32MiB OS input span")
+    return bytes(blob)+bytes(capacity-len(blob))
+
+
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
     """compress=True writes "VGZ1", the gzip length, then the gzip of the
     archive (the handset carries it compressed in its boot image's ramdisk).
@@ -1137,7 +1158,13 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         except ModuleNotFoundError:
             packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
         blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
-    out_bytes = bytes(blob)
+    raw_headroom=os.environ.get("VIOLET_INITFS_HEADROOM_MIB", "0")
+    if raw_headroom not in ("0", "1", "2", "4"):
+        raise SystemExit("VIOLET_INITFS_HEADROOM_MIB must be0,1,2 or4")
+    try:
+        out_bytes=reserve_compressed_initfs(blob,int(raw_headroom))
+    except ValueError as e:
+        raise SystemExit(str(e))
     if not out.is_file() or out.read_bytes() != out_bytes:
         tmp_out = out.with_name(f".{out.name}.{os.getpid()}.tmp")
         tmp_out.write_bytes(out_bytes)

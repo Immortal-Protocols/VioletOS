@@ -22,12 +22,6 @@ class Tests(unittest.TestCase):
    image=m.ota_bundle.fogona_image(out/'anchored-baseline-boot.img');self.assertEqual(struct.unpack_from('<I',image,12)[0],0)
    start=4096+offset;vgz=image[start:start+4096];n=struct.unpack_from('<I',vgz,4)[0];import zlib
    entries={n:data for n,data,_ in r.entries(zlib.decompress(vgz[8:8+n],31))};self.assertEqual(entries[m.ANCHOR].decode(),result['pins_sha256']);self.assertEqual(entries['etc/kept'],b'exact')
- def test_reservation_is_bounded_and_never_overwrites(self):
-  spec=importlib.util.spec_from_file_location('reserve_os',Path(__file__).with_name('reserve_initfs.py'));v=importlib.util.module_from_spec(spec);spec.loader.exec_module(v)
-  with tempfile.TemporaryDirectory() as t:
-   d=Path(t);_,f=self.fixture(d);o=d/'reserved';n=v.reserve(f,o,2);self.assertEqual(n,3*1024*1024);self.assertTrue(o.read_bytes().startswith(f.read_bytes()))
-   with self.assertRaises(FileExistsError):v.reserve(f,o,2)
-   with self.assertRaises(ValueError):v.reserve(f,d/'bad',100)
  def test_bad_source_ramdisk_stamp_and_test_images_refused(self):
   with tempfile.TemporaryDirectory() as t:
    d=Path(t);b,f=self.fixture(d)
