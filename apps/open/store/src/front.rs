@@ -517,8 +517,7 @@ impl<'a> Front<'a> {
         }
     }
 
-    /// What stands in the categories, in its order. While somebody looks at the middle of one nothing changes places there: what
-    /// is new comes in behind.
+    /// What stands in the categories, in its order. Keep the scroll order within each review tier on refresh.
     fn stock(&mut self) {
         for kind in 0..KINDS.len() {
             let now: Vec<String> = shelf::of(&self.apps, kind as u8).into_iter().map(|a| a.key.clone()).collect();
@@ -529,6 +528,8 @@ impl<'a> Front<'a> {
                 order.retain(|k| now.contains(k));
                 let more: Vec<String> = now.into_iter().filter(|k| !order.contains(k)).collect();
                 order.extend(more);
+                let reviewed: std::collections::HashSet<_> = self.apps.iter().filter(|a| a.reviewed).map(|a| &a.key).collect();
+                order.sort_by_key(|k| !reviewed.contains(k));
             }
         }
         // (what is found among them is another as well, and nobody typed: it stands there)
