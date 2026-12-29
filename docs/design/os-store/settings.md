@@ -67,6 +67,8 @@ things at the most, and is gone when it is settled.
 | | Signal strength (dBm), channel, access point, key exchange, link mode | for repair | For developers | |
 | | Forget this network | act | kept, last on its page, apart; asks | |
 | Bluetooth | Bluetooth, On | neither | taken out; it says so only when it is off | it cannot be switched, so it was no row |
+| | (28 December, with the main project's headphones) Play sound on | setting | the first row once there are headphones; a box over the page has the phone and them, and Music opens it | it is what one comes for with headphones |
+| | (the same) Connect, Disconnect | act | one word at the end of the row; on the headphones' page | |
 | | My devices, Pair | setting | kept; a device has its page, with "Forget this device" | |
 | | Status "Paired", Kind | facts nobody needs | taken out: what it is, its sign says | |
 | | Address | for repair | For developers | |

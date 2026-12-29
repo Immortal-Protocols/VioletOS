@@ -41,8 +41,9 @@ pub enum Did<A> {
     Rests(&'static str, f32),
     /// The night light is to be on from then to then, minutes of the day.
     Hours(u16, u16),
-    /// The question over the page was answered with yes (stack.rs).
+    /// The question over the page was answered with yes (stack.rs); of what could be chosen there this row was.
     Yes,
+    Chose(usize),
 }
 
 /// What a finger can hold: the key that leads back, or a part of a piece (which it is by its tag: the page may change under it).

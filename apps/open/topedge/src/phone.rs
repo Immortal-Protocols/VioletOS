@@ -132,7 +132,8 @@ pub fn look(drain: &mut Drain) -> Facts {
         wifi: if w.connected != 0 { String::from_utf8_lossy(&w.ssid).trim().to_string() + if w.ssid.is_empty() { "on" } else { "" } } else { String::new() },
         wifi_busy: w.busy.as_deref() == Some("joining"),
         wifi_saved: w.connected != 0 || sys("wifi saved") == "1",
-        bluetooth: bt.get("on").is_some_and(|v| v == "1"),
+        // (a controller that does not hang on Wi-Fi is off only as long as nobody needs it: Bluetooth is on)
+        bluetooth: bt.get("on").is_some_and(|v| v == "1") || bt.get("wifi").is_some_and(|v| v == "0"),
         bright: sys("brightness").trim().parse().unwrap_or(70),
         volume: (number(&sound, "volume").max(0), number(&sound, "max").max(1)),
         time: if time.is_empty() { "–:––".into() } else { time },

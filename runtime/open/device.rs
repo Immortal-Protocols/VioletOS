@@ -41,7 +41,15 @@ pub enum Kind {
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
     /// `at` the stream's place in the ring, where its next frame is mixed in
     /// (pcmmix.rs; None until it first writes).
-    Audio { channels: u32, pending: Vec<u8>, at: Option<u32> },
+    Audio {
+        channels: u32,
+        pending: Vec<u8>,
+        at: Option<u32>,
+        #[cfg(target_arch = "aarch64")]
+        media: bool,
+        #[cfg(target_arch = "aarch64")]
+        interrupted: u32,
+    },
     /// Frames from the Camera service; `seen` is the last frame returned.
     Camera { seen: u32 },
     /// The microphone stream (16 kHz s16 mono); `seen` counts samples read.
@@ -771,7 +779,7 @@ pub mod mic {
 }
 
 /// The PCM ring shared with Audio (see services/audio/process.rs).
-const PCM_HEADER: *mut u32 = 0x0910_0000 as *mut u32;
+pub(super) const PCM_HEADER: *mut u32 = 0x0910_0000 as *mut u32;
 const PCM_RING: *mut [i16; 2] = 0x0910_1000 as *mut [i16; 2];
 const PCM_FRAMES: u32 = 16 * 4096 / 4;
 /// Audio writes its magic when it starts; the pages exist only with Audio.
@@ -784,6 +792,12 @@ fn pcm_heads() -> (u32, u32) {
 /// Frames the stream at `at` may still queue (pcmmix.rs).
 fn pcm_room(at: Option<u32>) -> u32 {
     let (written, played) = pcm_heads();
+    // Bound command-to-silence latency. Bluetooth already has a relay
+    // queue and the sink has its own media buffer.
+    #[cfg(target_arch = "aarch64")]
+    if super::btlink::streaming() {
+        return super::pcmmix::room(at, written, played, 48 * 60);
+    }
     super::pcmmix::room(at, written, played, PCM_FRAMES)
 }
 /// Mix whole frames from `data` (after any partial frame left over) into the
@@ -794,14 +808,19 @@ pub fn audio_write(channels: u32, pending: &mut Vec<u8>, at: &mut Option<u32>, d
     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     // The ring is this runtime's to write; Audio only reads it.
     let ring = unsafe { core::slice::from_raw_parts_mut(PCM_RING, PCM_FRAMES as usize) };
+    #[cfg(target_arch = "aarch64")]
+    let data = if super::btlink::streaming() {
+        let bytes = super::pcmmix::room(*at, written, played, 48 * 60) as usize * channels as usize * 2;
+        &data[..data.len().min(bytes.saturating_sub(pending.len()))]
+    } else { data };
     let take = super::pcmmix::write(ring, &mut written, played, at, channels, pending, data);
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     unsafe { PCM_HEADER.add(2).write_volatile(written) };
     take
 }
 
-/// AUDIO_IOC_DROP: what the stream at `at` wrote and has not been heard is not to be heard. Audio looks at word 6 a thousand
-/// times a second, ends the sound and skips to the frame in word 5, the end of the ring (services/audio/process.rs). What another
+/// AUDIO_IOC_DROP: what the stream at `at` wrote and has not been heard is not to be heard. Audio looks at word 14 a thousand
+/// times a second, ends the sound and skips to the frame in word 13, the end of the ring (services/audio/process.rs). What another
 /// application had queued there goes with it, a third of a second at most.
 pub fn audio_drop(at: &mut Option<u32>) {
     let (written, played) = pcm_heads();
@@ -809,9 +828,9 @@ pub fn audio_drop(at: &mut Option<u32>) {
         return;
     }
     unsafe {
-        PCM_HEADER.add(5).write_volatile(written);
+        PCM_HEADER.add(13).write_volatile(written);
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        PCM_HEADER.add(6).write_volatile(PCM_HEADER.add(6).read_volatile().wrapping_add(1));
+        PCM_HEADER.add(14).write_volatile(PCM_HEADER.add(14).read_volatile().wrapping_add(1));
     }
     // (what it writes next goes behind that, also before Audio has looked)
     *at = Some(written);
@@ -2150,6 +2169,8 @@ impl Runtime {
                 let room = super::lifecycle::pipe_room(buffer.borrow().len(), super::pipe_bytes(app), super::lifecycle::PIPE_BUF);
                 if room > 0 { 4 } else { 0 }
             }
+            #[cfg(target_arch = "aarch64")]
+            Kind::Audio { interrupted, media, .. } if *interrupted != 0 => if *media { 0 } else { 8 },
             Kind::Audio { at, .. } => if pcm_room(*at) > 0 { 4 } else { 0 },
             Kind::Camera { seen } => (camera::frames() != *seen && self.focused && self.foreground == Some(i) && !super::trusted_ui::covers()) as u32,
             Kind::Mic { seen, revoked } => {
@@ -2493,6 +2514,14 @@ impl Runtime {
             Some(Some(f)) => f.clone(),
             _ => return EBADF,
         };
+        #[cfg(target_arch = "aarch64")]
+        if let Kind::Audio { interrupted, media, .. } = &f.borrow().kind {
+            if *interrupted != 0 {
+                // Media players can explicitly resume, other streams must
+                // reopen. A stalled blocking write must not leak on fallback.
+                return if *media { 0 } else { EPIPE };
+            }
+        }
         let data = {
             let app = self.apps[i].as_mut().unwrap();
             let mut v = alloc::vec![0u8; len.min(64 << 10) as usize];
@@ -2502,7 +2531,7 @@ impl Runtime {
             v
         };
         let mut f = f.borrow_mut();
-        let Kind::Audio { channels, pending, at } = &mut f.kind else { return EBADF };
+        let Kind::Audio { channels, pending, at, .. } = &mut f.kind else { return EBADF };
         audio_write(*channels, pending, at, &data) as i32
     }
 
@@ -2706,8 +2735,8 @@ impl Runtime {
                     (" open=", super::hci::is_open() as u64),
                     (" host=", ready as u64),
                     (" bonds=", bonds as u64),
-                    // (whether this board's Radio drives a controller at all: off is not the same as not there)
-                    (" here=", cfg!(moto_board) as u64),
+                    // (whether this board's controller runs only while Wi-Fi does; any other is off until somebody needs it)
+                    (" wifi=", cfg!(moto_board) as u64),
                 ]);
                 s.push('\n');
                 s
@@ -3998,6 +4027,8 @@ impl Runtime {
         push_kv_i(&mut s, " volume=", if volume.op == OK { i64::from(volume.value as i32) } else { -1 });
         push_kv_list(&mut s, &[
             (" headphones=", (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u64),
+            #[cfg(target_arch = "aarch64")]
+            (" bluetooth=", (volume.op == OK && volume.arg & AUDIO_BLUETOOTH != 0) as u64),
             (" focused=", (self.focused && self.foreground == Some(i)) as u64),
             (" listening=", self.background_listener().is_some() as u64),
             (" paired=", self.agent_paired_lately() as u64),
@@ -4066,6 +4097,8 @@ impl Runtime {
                     ("volume=", u64::from(volume.value)),
                     (" max=", u64::from(VOLUME_MAX)),
                     (" headphones=", (f & AUDIO_HEADPHONES != 0) as u64),
+                    #[cfg(target_arch = "aarch64")]
+                    (" bluetooth=", (f & AUDIO_BLUETOOTH != 0) as u64),
                     (" speaker=", (f & AUDIO_SPEAKER_OUT != 0) as u64),
                     (" headphone_out=", (f & AUDIO_HEADPHONE_OUT != 0) as u64),
                     (" mic=", (f & AUDIO_MIC != 0) as u64),

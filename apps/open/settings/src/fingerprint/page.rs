@@ -233,7 +233,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                     self.delete_finger(id);
                 }
             }
-            Did::Slid(..) | Did::Rests(..) | Did::Hours(..) => {}
+            Did::Slid(..) | Did::Rests(..) | Did::Hours(..) | Did::Chose(_) => {}
             Did::Act(act) => match act {
                 Act::Passcode(what) => self.pending_passcode = Some(what),
                 Act::Unlock => self.toggle_unlock(),

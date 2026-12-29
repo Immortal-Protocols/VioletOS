@@ -642,6 +642,8 @@ fn app_operations_require_the_fresh_display_foreground() {
         prompt.put_text(b"CALCULATOR");
         assert_eq!(call(&mut d, &mut p, prompt).op, OK);
         assert_eq!(call(&mut d, &mut p, query(7)).op, DENIED);
+        // (the night light is a call of its own; both had one number once. All of each colour: nothing is warmer by it)
+        assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_NIGHT, 0xff_ffff)).op, OK);
         assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
         assert_eq!(call(&mut d, &mut p, query(7)).op, DENIED);
     }

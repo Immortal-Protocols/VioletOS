@@ -157,10 +157,11 @@ fn a_phone_shows_what_it_has() {
         assert!(names(name, &full()).iter().any(|n| n == name), "{name} is found where it is");
         assert!(!names(name, &bare()).iter().any(|n| n == name), "{name} is not found where it is not");
     }
-    // a phone whose system has no driver for its Bluetooth says so there, and leads to the page that says it
-    let st = Status { bt_missing: true, ..full() };
-    let row = groups(&st).into_iter().flat_map(|g| g.1).find(|r| r.name == "Bluetooth").unwrap();
-    assert_eq!((row.line.as_str(), row.act), ("Not built yet", Some(Act::Open(Page::NoBluetooth))));
+    // Bluetooth is off only where its controller hangs on Wi-Fi: elsewhere that sleeps until somebody needs it
+    let says = |st: Status| groups(&st).into_iter().flat_map(|g| g.1).find(|r| r.name == "Bluetooth").map(|r| (r.line, r.act == Some(Act::System(Section::Bluetooth)))).unwrap();
+    for (on, with_wifi, bonds, plays, line) in [(false, true, 2, false, "Off"), (true, true, 0, false, "On"), (false, false, 0, false, "On"), (false, false, 1, false, "1 device"), (true, false, 2, true, "Connected")] {
+        assert_eq!(says(Status { bt_on: on, bt_with_wifi: with_wifi, bt_bonds: bonds, bt_plays: plays, ..full() }), (line.to_string(), true));
+    }
     look::wear(look::Settings::default());
 }
 
@@ -171,7 +172,7 @@ fn the_words_are_plain() {
     for dark in [false, true] {
         studio(dark);
         for st in [full(), bare(), busy()] {
-            for (p, about) in PAGES.into_iter().chain([Page::Root, Page::NoBluetooth, Page::Hotspot, Page::Flight, Page::Shield, Page::Sizes]).map(|p| (p, "")).chain([(Page::App, "rounds"), (Page::App, "maps"), (Page::App, "gone"), (Page::May, "location")]) {
+            for (p, about) in PAGES.into_iter().chain([Page::Root, Page::Hotspot, Page::Flight, Page::Shield, Page::Sizes]).map(|p| (p, "")).chain([(Page::App, "rounds"), (Page::App, "maps"), (Page::App, "gone"), (Page::May, "location")]) {
                 let list = page(p, &st, &Seen { about: about.into(), ..Seen::default() });
                 let blacks = list.iter().filter(|q| matches!(q, Piece::Key { fill: Fill::Full, .. })).count();
                 assert!(blacks <= 1, "{p:?}: one black key at the most");

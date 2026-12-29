@@ -443,7 +443,7 @@ impl Rooms {
                 None
             }
             Did::Act(act) => self.does(act, st),
-            Did::Yes => None,
+            Did::Yes | Did::Chose(_) => None,
             Did::Hours(from, to) => {
                 let hours = pages::Night::setting((from, to));
                 for key in ["nightHours", "nightWhen"] {

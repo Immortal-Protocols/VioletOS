@@ -223,6 +223,45 @@ fn what_can_be_done_is_a_list_that_can_become_a_question() {
     look::wear(look::Settings::default());
 }
 
+/// One of a few is chosen in such a list: quiet words over it, a check at the one that is. What becomes of it is written in it where it stands; other rows come in the same box, and one that goes is left alone.
+#[test]
+fn one_of_a_few_is_chosen_in_a_list() {
+    let _held = look::hold_worn();
+    look::wear(look::settings_from(&[("form", "studio")]));
+    let f = Typography::load();
+    let rows = |phone: bool, value: &str| vec![Row::new("This phone").check(phone), Row::new("Studio Headphones").check(!phone).at(value)];
+    let mut a = Ask::list(false, rows(true, "")).over("Play sound on");
+    assert_eq!((a.height(), a.row(0).1 - a.place().1, a.row(1).1 + ROW), (160.0, 48.0, 784.0));
+    let mut now = run(&mut a, crate::frame::time(), 800);
+    let ink = |a: &Ask, n: usize| {
+        let mut cv = Canvas::new(crate::W, crate::H);
+        let all = cv.bounds();
+        cv.fill(all, st::GROUND);
+        a.draw_box(&mut cv, &f);
+        let (x, y, w, h) = a.row(n);
+        // (where its check stands, up to where words end)
+        let at = st::rect(x + w - ROW_IN - 20.0, y, 20.0, h);
+        (at.y0..at.y1).flat_map(|y| (at.x0..at.x1).map(move |x| (x, y))).filter(|(x, y)| cv.px[*y as usize * cv.w + *x as usize] & 255 < 64).count()
+    };
+    assert!(ink(&a, 0) > 40 && ink(&a, 1) == 0);
+    a.says(rows(false, ""));
+    assert!(!a.moving() && ink(&a, 0) == 0 && ink(&a, 1) > 40, "at once, and nothing else moves");
+    // more rows than before
+    let more = |n: usize| (0..n).map(|n| Row::new(format!("Headphones {n}")).check(n == 1)).collect::<Vec<_>>();
+    a.says(more(3));
+    a.says(more(3));
+    now = run(&mut a, now, 800);
+    assert!((a.rows.len(), a.over.as_str(), a.place().3) == (3, "Play sound on", 212.0) && !a.moving() && !a.falls());
+    let (x, y, w, h) = a.row(2);
+    a.touch(TOUCH_DOWN, x + w / 2.0, y + h / 2.0, 0);
+    assert_eq!(a.touch(TOUCH_UP, x + w / 2.0, y + h / 2.0, 60_000), Some(Said::Row(2)));
+    a.says(more(5));
+    assert!(a.falls() && a.rows.len() == 3);
+    run(&mut a, now, 800);
+    assert!(a.gone());
+    look::wear(look::Settings::default());
+}
+
 /// A list that became a question, and one that could not be done, are in the end the same picture as if that had been asked at once: the page under the box is whole wherever the box
 /// had been higher.
 #[test]
@@ -263,19 +302,22 @@ fn nothing_in_it_shifts_as_it_comes() {
     look::wear(look::settings_from(&[("form", "studio")]));
     let f = Typography::load();
     // (the keys, or the last row, with what is written there; from 8 under their top, for they are round)
-    let lists = [ask(&f, false), Ask::list(false, vec![Row::new("Copy link"), Row::new("Delete")])];
-    for (mut a, x0, x1) in lists.into_iter().zip([(30, 690), (40, 600)]).map(|(a, (x0, x1))| (a, x0, x1)) {
+    let choice = Ask::list(false, vec![Row::new("This phone").check(true), Row::new("Studio Headphones").check(true)]).over("Play sound on");
+    let lists = [ask(&f, false), Ask::list(false, vec![Row::new("Copy link"), Row::new("Delete")]), choice];
+    for (mut a, x0, x1) in lists.into_iter().zip([(30, 690), (40, 600), (40, 680)]).map(|(a, (x0, x1))| (a, x0, x1)) {
         let page = || {
             let mut cv = Canvas::new(crate::W, crate::H);
             cv.fill(cv.bounds(), 0xFFFF_FFFF);
             cv
         };
         let mut rest = page();
-        let mut end = if a.rows.is_empty() { ask(&f, false) } else { Ask::list(false, a.rows.clone()) };
+        let mut end = if a.rows.is_empty() { ask(&f, false) } else { Ask::list(false, a.rows.clone()).over(a.over.clone()) };
         run(&mut end, crate::frame::time(), 1200);
         end.draw(&mut rest, &f);
         let (y, h) = if a.rows.is_empty() { (a.key(0).1, KEY_H) } else { (a.row(1).1, ROW) };
         let (y0, y1) = ((y * SCALE) as i32 + 40, ((y + h) * SCALE) as i32 - 36);
+        // (and all from the words over them on, where there are such)
+        let y0 = if a.over.is_empty() { y0 } else { ((a.row(0).1 - 26.0) * SCALE) as i32 };
         let (mut now, mut at, mut stood, mut asked) = (crate::frame::time(), None::<i32>, 0, Vec::new());
         a.step(now);
         for n in 0..80 {

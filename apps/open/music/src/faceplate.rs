@@ -102,6 +102,7 @@ pub struct Scene<'a> {
     pub level: f32,
     /// The system's volume, 0 to 15.
     pub volume: u32,
+    pub output: Option<&'static str>,
     /// Mac Locomo connection mode (LAN, Relay, Offline).
     pub link: &'a LinkMode,
     /// Active sync progress text (e.g. "Saving favorites 2/5…", "Downloading over Wi-Fi…").
@@ -151,6 +152,7 @@ pub enum Action {
     GenStart,
     GenStop,
     OpenPlayer,
+    ChooseOutput,
     ClosePlayer,
     Toggle,
     /// The next track (1) or the one before (-1).
@@ -177,6 +179,7 @@ enum Hit {
     RowHeart(usize),
     /// Heart toggle at the top right of the pocket-radio player.
     PlayerHeart,
+    Output,
     Back,
     Close,
     Mini,
@@ -270,6 +273,7 @@ fn press_feel(hit: Hit) -> Option<&'static str> {
         | Hit::SaveAll
         | Hit::RowHeart(_)
         | Hit::PlayerHeart
+        | Hit::Output
         | Hit::GenCountDec
         | Hit::GenCountInc
         | Hit::GenPreset(_)
@@ -1502,7 +1506,7 @@ impl Music {
                     }
                     _ => self.set_typing(false),
                 }
-                if Self::studio() && *s.view != View::Generate && !matches!(hit, Hit::Row(_) | Hit::Back | Hit::Close | Hit::Mini | Hit::MiniKey | Hit::Play | Hit::Prev | Hit::Next | Hit::PlayerHeart) {
+                if Self::studio() && *s.view != View::Generate && !matches!(hit, Hit::Row(_) | Hit::Back | Hit::Close | Hit::Mini | Hit::MiniKey | Hit::Play | Hit::Prev | Hit::Next | Hit::PlayerHeart | Hit::Output) {
                     asked.extend(self.s_action(hit, s));
                     return asked;
                 }
@@ -1526,6 +1530,13 @@ impl Music {
                         None => return asked,
                     },
                     Hit::PlayerHeart => Action::ToggleCurrentFavorite,
+                    Hit::Output => {
+                        // (Settings comes out of it, and goes back into it)
+                        if let Some(at) = s.output.filter(|_| Self::studio()).map(|name| self.s_output_at(name)) {
+                            fp::leads::touched(at, at[3] / 2.0);
+                        }
+                        Action::ChooseOutput
+                    }
                     Hit::Back => {
                         if *s.view == View::Generate && s.gen_picker.is_some() {
                             Action::GenClosePicker
@@ -2533,6 +2544,7 @@ mod tests {
             bands: [0.; BANDS],
             level: 0.,
             volume: 12,
+            output: None,
             link: &OFFLINE,
             sync_msg: "",
             mac_status: "",

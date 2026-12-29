@@ -645,7 +645,7 @@ fn a_frame_of_the_signs_alone_is_the_whole_frame() {
     for dark in [false, true] {
         studio(dark);
         let st = full();
-        for page in ["root", "no-bluetooth"] {
+        for page in ["root", "hotspot"] {
             let mut rooms = self::at(page, &st);
             rest(&mut rooms, &st);
             // (a picture so many milliseconds after it opened: the ring never stands still, and a Mac that is busy takes its time from one to the next)

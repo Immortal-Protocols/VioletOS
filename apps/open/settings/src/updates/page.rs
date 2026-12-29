@@ -250,7 +250,7 @@ impl App {
                 Some(Act::Mac(key)) => self.mac(key),
                 _ => {}
             },
-            Did::Slid(..) | Did::Rests(..) | Did::Hours(..) => {}
+            Did::Slid(..) | Did::Rests(..) | Did::Hours(..) | Did::Chose(_) => {}
         }
     }
 

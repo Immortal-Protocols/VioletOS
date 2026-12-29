@@ -249,8 +249,10 @@ pub struct Status {
     pub vpn: String,
     pub usb_phase: Option<u32>,
     pub bt_on: bool,
-    /// This phone's system has no driver for its Bluetooth yet ("here=0").
-    pub bt_missing: bool,
+    /// Its controller runs only while Wi-Fi does ("wifi=1"); else it is on whenever somebody needs it, and off says nothing.
+    pub bt_with_wifi: bool,
+    /// The sound plays over it.
+    pub bt_plays: bool,
     pub bt_open: bool,
     pub bt_bonds: usize,
     pub shield_known: bool,

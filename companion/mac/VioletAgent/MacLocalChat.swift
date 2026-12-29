@@ -59,6 +59,25 @@ struct PreviewToolBuild: Equatable, Sendable {
         return before
     }
 
+    /// A local Preview can acknowledge the RAM transfer before PhoneLink pairs.
+    /// It has no device revision to record. Never fall back from a changed pairing.
+    static func localInstall(requested: String?, before: String?, after: String?,
+                             sameGuest: Bool, stagedID: String?) -> Bool {
+        requested == nil && before == nil && after == nil && sameGuest && stagedID != nil
+    }
+
+    /// Only called after Preview acknowledges the transfer. Opening the app is optional.
+    static func installResult(package: String, build: Self?, launched: Bool,
+                              launchWarning: String?) -> [String: Any] {
+        var result: [String: Any] = ["ok": true, "name": package, "method": "vbdl1",
+            "rebooted": false, "launched": launched, "installed": true]
+        if let launchWarning { result["launchWarning"] = launchWarning }
+        if let build {
+            for (key, value) in build.fields { result[key] = value }
+        }
+        return result
+    }
+
     static func result(_ response: [String: Any], package: String) -> (build: Self?, installed: Bool)? {
         guard response["success"] as? Bool == true,
               let items = response["contentItems"] as? [[String: Any]], let text = items.first?["text"] as? String,

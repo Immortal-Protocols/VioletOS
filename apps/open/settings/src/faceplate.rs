@@ -160,8 +160,7 @@ pub enum Page {
     Sizes,
     /// What only helps somebody who repairs the phone: behind a long press on the version.
     Dev,
-    /// What the phone cannot do yet; only the search leads to the last two.
-    NoBluetooth,
+    /// What the phone cannot do yet; only the search leads there.
     Hotspot,
     Flight,
     /// The keyboards that are on this phone, and what it writes.
@@ -430,7 +429,7 @@ fn title(page: Page) -> &'static str {
         Page::NetTest => "Connection test",
         Page::Privacy => "Privacy",
         Page::Usb => "USB access",
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => "",
+        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => "",
     }
 }
 
@@ -732,7 +731,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             parts
         },
         Page::App => app_page(st),
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => Vec::new(),
+        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => Vec::new(),
     }
 }
 
@@ -1465,7 +1464,7 @@ impl Notice {
     pub fn new(heading: impl Into<String>, message: impl Into<String>, was: Option<Notice>) -> Self {
         let now = Instant::now();
         let mut drop = was.map_or(Glide::at(0.0), |n| n.drop);
-        drop.to(1.0, true, 0.0, now);
+        if fp::look().settings.is("reduce", "on") { drop.set(1.0) } else { drop.to(1.0, true, 0.0, now) }
         Self { heading: heading.into(), message: message.into(), since: now, drop, leaving: false }
     }
 
@@ -1488,7 +1487,7 @@ impl Notice {
     pub fn step(&mut self, now: Instant) -> bool {
         if !self.leaving && now.saturating_duration_since(self.since).as_millis() >= NOTICE_MS {
             self.leaving = true;
-            self.drop.to(0.0, false, 0.0, now);
+            if fp::look().settings.is("reduce", "on") { self.drop.set(0.0); } else { self.drop.to(0.0, false, 0.0, now); }
         }
         if self.drop.moving() {
             self.drop.advance(now);
@@ -1534,11 +1533,13 @@ pub struct Dialog {
     asks: Option<RefCell<Ask>>,
     stirs: std::cell::Cell<bool>,
     pub stamp: u64,
+    /// The row that was chosen, where it is a list of them.
+    pub chose: Option<usize>,
 }
 
 impl Dialog {
     pub fn new(heading: impl Into<String>, message: impl Into<String>, yes: &'static str, tone: Tone) -> Self {
-        let dialog = Self { opened: Instant::now(), heading: heading.into(), message: message.into(), yes, no: "Cancel", tone, pressed: None, presses: parts::Presses::default(), rise: RefCell::new(Glide::at(0.0)), asks: None, stirs: Default::default(), stamp: 0 };
+        let dialog = Self { opened: Instant::now(), heading: heading.into(), message: message.into(), yes, no: "Cancel", tone, pressed: None, presses: parts::Presses::default(), rise: RefCell::new(Glide::at(0.0)), asks: None, stirs: Default::default(), stamp: 0, chose: None };
         if studio::on() {
             return dialog.boxed();
         }
@@ -1549,6 +1550,17 @@ impl Dialog {
         let ask = crate::leaf::with_type(|f| Ask::new(f, studio::dark(), self.heading.clone(), &self.message, self.no, self.yes));
         Self { asks: Some(RefCell::new(ask)), ..self }
     }
+    /// The same box as a list of what can be chosen, under quiet words that say what that is, in either form.
+    pub fn list(over: &str, rows: Vec<fp::ask::Row>) -> Self {
+        let none = Self { opened: Instant::now(), heading: String::new(), message: String::new(), yes: "", no: "", tone: Tone::Key, pressed: None, presses: parts::Presses::default(), rise: RefCell::new(Glide::at(0.0)), asks: None, stirs: Default::default(), stamp: 0, chose: None };
+        Self { asks: Some(RefCell::new(Ask::list(studio::dark(), rows).over(over))), ..none }
+    }
+    /// How that is now.
+    pub fn says(&self, rows: Vec<fp::ask::Row>) {
+        if let Some(ask) = &self.asks {
+            ask.borrow_mut().says(rows);
+        }
+    }
     /// It is about this application, whose sign stands in it (Studio).
     pub fn about(mut self, name: &str) -> Self {
         self.asks = self.asks.map(|a| RefCell::new(a.into_inner().sign(|cv, x, y, side, ink| violet::shop::parts::sign(cv, &violet::shop::parts::of_app(name, ""), x, y, side, 0.0, true, ink))));
@@ -1556,7 +1568,8 @@ impl Dialog {
     }
     /// Up, or away again.
     fn go(&self, up: bool) {
-        self.rise.borrow_mut().to(if up { 1.0 } else { 0.0 }, up, 0.0, Instant::now());
+        let (mut rise, to) = (self.rise.borrow_mut(), if up { 1.0 } else { 0.0 });
+        if fp::look().settings.is("reduce", "on") { rise.set(to) } else { rise.to(to, up, 0.0, Instant::now()) }
     }
 
     /// Where nothing is given up by a no, its key does not say Cancel.
@@ -1667,7 +1680,11 @@ impl Dialog {
     pub fn touch(&mut self, f: &Typography, kind: u16, x: f32, y: f32) -> Option<bool> {
         use violet::device::*;
         if let Some(ask) = &self.asks {
-            return ask.borrow_mut().touch(kind, x, y, self.stamp).map(|said| said == Said::Yes);
+            let said = ask.borrow_mut().touch(kind, x, y, self.stamp)?;
+            if let Said::Row(n) = said {
+                self.chose = Some(n);
+            }
+            return Some(said == Said::Yes);
         }
         match kind {
             TOUCH_DOWN => {
@@ -3847,6 +3864,8 @@ mod tests {
         menu.dialog.as_mut().unwrap().0.opened -= std::time::Duration::from_secs(1);
         touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[0] + 10.0);
         assert!(menu.dialog.is_some());
+        // (it has come up a little: one that never did has nowhere to fall)
+        std::thread::sleep(std::time::Duration::from_millis(30));
         // Cancel: it falls away, nothing done
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[1] + 10.0), None);
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[1] + 10.0), None);
@@ -3856,6 +3875,7 @@ mod tests {
         touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, row);
         touch_at(&mut menu, &st, TOUCH_UP, 100.0, row);
         menu.dialog.as_mut().unwrap().0.opened -= std::time::Duration::from_secs(1);
+        std::thread::sleep(std::time::Duration::from_millis(30));
         touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[0] + 10.0);
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[0] + 10.0), None, "not while it falls");
         assert_eq!(fall_away(&mut menu), Some(Action::Uninstall(vec!["tide".into()])));
