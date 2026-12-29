@@ -181,6 +181,7 @@ pub fn ease(dt_ms: f64) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glide {
     pub gone: f64,
+    pub label: crate::transition::Blend<usize>,
     pub x: f64,
     pub y: f64,
 }
@@ -188,7 +189,7 @@ pub struct Glide {
 impl Glide {
     /// A place that is first seen is where it belongs at once.
     pub fn begin(many: bool, x: f64, y: f64) -> Self {
-        Self { gone: if many { 1.0 } else { 0.0 }, x, y }
+        Self { label: crate::transition::Blend::new(1, false), gone: if many { 1.0 } else { 0.0 }, x, y }
     }
     /// One frame toward the group it belongs to now, whose middle is (x, y). A place that
     /// had no disc takes the disc's point at once and travels there as it fades; one that

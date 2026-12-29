@@ -30,7 +30,40 @@ pub struct Store {
     dir: PathBuf,
     items: Vec<Entry>,
     clock: u64,
+    // One decoder owns the store. Only the current read borrows its bytes.
+    scratch: Scratch,
 }
+
+#[derive(Default)]
+struct Scratch {
+    packed: Vec<u8>,
+    plain: Vec<u8>,
+}
+
+impl Scratch {
+    // The slot length was validated by header(). Reserve once on the
+    // first hit. Growing read_to_end and inflate vectors on every tile
+    // would synchronously unmap each former allocation on the runtime.
+    fn read(&mut self, mut file: impl Read, size: usize) -> Option<&[u8]> {
+        if !(HEADER..=HEADER + BODY).contains(&size) {
+            return None;
+        }
+        if self.packed.is_empty() {
+            self.packed.reserve_exact(HEADER + BODY);
+        }
+        self.packed.resize(size, 0);
+        file.read_exact(&mut self.packed).ok()?;
+        self.plain.resize(BODY, 0);
+        let written = miniz_oxide::inflate::decompress_slice_iter_to_slice(
+            &mut self.plain,
+            std::iter::once(&self.packed[HEADER..]),
+            true,  // zlib header
+            false, // verify Adler-32
+        ).ok()?;
+        Some(&self.plain[..written])
+    }
+}
+
 impl Store {
     fn path(&self, i: usize) -> PathBuf {
         self.dir.join(format!("maps.ofm{i}"))
@@ -40,6 +73,7 @@ impl Store {
             dir,
             items: vec![],
             clock: now(),
+            scratch: Scratch::default(),
         };
         // One directory listing avoids opening dozens of absent slots on
         // first launch. Some runtimes only allow opening known paths.
@@ -107,18 +141,13 @@ impl Store {
             .max_by_key(|(_, n)| *n)
             .map(|(r, _)| r.clone())
     }
-    pub fn read(&mut self, tile: Tile, rev: Option<&str>) -> Option<(Vec<u8>, String)> {
+    pub fn read(&mut self, tile: Tile, rev: Option<&str>) -> Option<(&[u8], String)> {
         let i = self.items.iter().position(|v| {
             v.tile == tile && rev.is_none_or(|r| r == v.revision) && now() < v.expires
         })?;
         let item = &self.items[i];
-        let mut data = Vec::new();
-        fs::File::open(self.path(item.slot))
-            .ok()?
-            .take(item.size as u64)
-            .read_to_end(&mut data)
-            .ok()?;
-        let body = violet::http::inflate_zlib_with_limit(data.get(HEADER..)?, BODY).ok()?;
+        let file = fs::File::open(self.path(item.slot)).ok()?;
+        let body = self.scratch.read(file, item.size)?;
         self.clock += 1;
         self.items[i].used = self.clock;
         Some((body, self.items[i].revision.clone()))
@@ -230,4 +259,26 @@ fn restart_revision_eviction_corruption_and_clear() {
     assert_eq!(store.best(&pair).as_deref(), Some("v2"));
     assert!(store.clear());
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn slot_reads_reuse_both_buffers_and_reject_bad_streams() {
+    fn slot(bytes: &[u8]) -> Vec<u8> {
+        let mut data = vec![0; HEADER];
+        data.extend(miniz_oxide::deflate::compress_to_vec_zlib(bytes, 1));
+        data
+    }
+    let mut scratch = Scratch::default();
+    let small = slot(b"small");
+    assert_eq!(scratch.read(&small[..], small.len()).unwrap(), b"small");
+    let buffers = (scratch.packed.as_ptr(), scratch.plain.as_ptr());
+    let mut large = slot(&vec![7; BODY]);
+    assert_eq!(scratch.read(&large[..], large.len()).unwrap().len(), BODY);
+    assert_eq!((scratch.packed.as_ptr(), scratch.plain.as_ptr()), buffers);
+    *large.last_mut().unwrap() ^= 1;
+    assert!(scratch.read(&large[..], large.len()).is_none());
+    let oversized = slot(&vec![7; BODY + 1]);
+    assert!(scratch.read(&oversized[..], oversized.len()).is_none());
+    assert!(scratch.read(&small[..], small.len() + 1).is_none());
+    assert_eq!(scratch.read(&small[..], small.len()).unwrap(), b"small");
 }

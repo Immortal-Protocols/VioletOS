@@ -42,6 +42,41 @@ pub fn disc(cv: &mut Canvas, x: f32, y: f32, r: f32, colour: Color, alpha: f32) 
     union(cv, &[(x, y)], r, colour, alpha);
 }
 
+// Keep the original distance calculation near the antialiased edge. A fully
+// covered pixel needs no more work, even if several discs overlap there.
+#[inline]
+fn disc_coverage(points: &[(f32, f32)], fx: f32, fy: f32, r: f32) -> f32 {
+    let mut nearest = f32::INFINITY;
+    for &(x, y) in points {
+        let (dx, dy) = (fx - x, fy - y);
+        if dx.abs() > r + 0.5 || dy.abs() > r + 0.5 {
+            continue;
+        }
+        let d2 = dx * dx + dy * dy;
+        if r > 1.0 && d2 < (r - 1.0) * (r - 1.0) {
+            return 1.0;
+        }
+        if d2 <= (r + 1.0) * (r + 1.0) {
+            nearest = nearest.min(dx.hypot(dy));
+        }
+    }
+    (0.5 - (nearest - r)).clamp(0.0, 1.0)
+}
+
+#[test]
+fn overlapping_discs_match_exact_coverage() {
+    let points = [(0.5, 0.5), (3.25, -1.75), (5.0, 2.0)];
+    for r in [0.25, 0.5, 1.0, 1.25, 4.5, 16.0, 40.25] {
+        for y in -48..48 {
+            for x in -48..48 {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let d = points.iter().map(|p| (fx - p.0).hypot(fy - p.1)).fold(f32::INFINITY, f32::min);
+                assert_eq!(disc_coverage(&points, fx, fy, r), (0.5 - (d - r)).clamp(0.0, 1.0));
+            }
+        }
+    }
+}
+
 /// Several discs of one radius as one shape, one fill: where they overlap nothing doubles.
 pub fn union(cv: &mut Canvas, at: &[(f32, f32)], r: f32, colour: Color, alpha: f32) {
     if at.is_empty() || alpha <= 0.0 || r <= 0.0 {
@@ -56,10 +91,7 @@ pub fn union(cv: &mut Canvas, at: &[(f32, f32)], r: f32, colour: Color, alpha: f
     for py in area.y0..area.y1 {
         for px in area.x0..area.x1 {
             let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
-            let nearest = points.iter().map(|p| (fx - p.0).hypot(fy - p.1)).fold(f32::INFINITY, f32::min);
-            // (a pixel the edge only grazes counts as covered, as a browser's canvas has it)
-            let cover = (0.5 - (nearest - r)).clamp(0.0, 1.0);
-            let cover = if cover > 0.99 { 1.0 } else { cover };
+            let cover = disc_coverage(&points, fx, fy, r);
             if cover > 0.0 {
                 cv.blend(px, py, colour, cover * alpha.min(1.0));
             }

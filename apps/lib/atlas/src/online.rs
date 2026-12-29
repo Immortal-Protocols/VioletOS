@@ -1,5 +1,7 @@
 //! Four concurrent transfers feed one decoder. Only the decoder owns the
 //! disk cache, revision, retry policy and session budget.
+mod layers;
+mod plan;
 use super::{
     camera::Camera,
     ground::{Ground, Tones},
@@ -8,6 +10,9 @@ use super::{
     vector::{self, Tile},
     world::Place,
 };
+use plan::supporting;
+#[cfg(test)]
+use plan::{overview, preloaded};
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -80,6 +85,7 @@ impl Interest {
     fn set(&mut self, tiles: Vec<Tile>) {
         for (tile, token) in &self.running {
             if !tiles.contains(tile) {
+                count!(CANCEL, 1);
                 token.cancel();
             }
         }
@@ -263,6 +269,7 @@ impl Source {
 }
 #[derive(PartialEq, Clone)]
 struct View {
+    corridor: Option<Camera>,
     origin: Point,
     tiles: Vec<Tile>,
     net: bool,
@@ -280,7 +287,7 @@ pub struct Frame {
     pub cache: Option<Cache>,
 
     pub note: String,
-    preview: bool,
+    pub(super) preview: bool,
     complete: bool,
 }
 pub enum Update {
@@ -292,29 +299,39 @@ enum Task {
     Load(Job),
     Cancel,
 }
-// A parent covers 8 × 8 detailed tiles. Request only parents intersecting
-// the current screen. Their pixels keep the streets visible across fast pans.
-fn overview(tiles: &[Tile]) -> Vec<Tile> {
-    let mut parents = Vec::new();
-    for &Tile(z, x, y) in tiles {
-        if z < 3 {
-            continue;
-        }
-        let parent = Tile(z - 3, x / 8, y / 8);
-        if !parents.contains(&parent) {
-            parents.push(parent)
-        }
-    }
-    parents
-}
-
 const ACTIVE_BYTES: usize = 8 << 20;
 // Spare room in a small view can keep more neighbours decoded. The
 // active view is still capped separately, even when the LRU is empty.
-const DECODED_BYTES: usize = 16 << 20;
+const DETAIL_CACHE: usize = 12 << 20;
+const OVERVIEW_CACHE: usize = 4 << 20;
 const OVERVIEW_BYTES: usize = 2 << 20;
 
+// Full and simplified geometry can share XYZ, but not a cache entry.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    detail: usize,
+    overview: usize,
+}
+impl Usage {
+    fn fits(self, coarse: bool, bytes: usize) -> bool {
+        if coarse {
+            bytes <= OVERVIEW_BYTES && self.overview + bytes <= OVERVIEW_CACHE
+        } else {
+            self.detail + bytes <= ACTIVE_BYTES
+        }
+    }
+
+    fn charge(&mut self, coarse: bool, bytes: usize) {
+        if coarse {
+            self.overview += bytes;
+        } else {
+            self.detail += bytes;
+        }
+    }
+}
+
 struct Part {
+    coarse: bool,
     tile: Tile,
     ground: Arc<Ground>,
     overlays: vector::Overlays,
@@ -340,76 +357,101 @@ fn cost(g: &Ground) -> usize {
     })
     .sum()
 }
+struct Annotations {
+    streets: layers::Layer<Ground>,
+    pins: layers::Layer<Vec<Place>>,
+}
+impl Default for Annotations {
+    fn default() -> Self {
+        Self {
+            streets: layers::Layer::new(2 << 20),
+            pins: layers::Layer::new(1 << 20),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Memory {
+    decoder: vector::Decoder,
+    layers: Annotations,
     key: Option<(Point, String)>,
     parts: Vec<Part>,
-    zoom: Option<u8>,
     // Most recently visible at the back. Never shared across map revisions.
     recent: std::collections::VecDeque<Part>,
-    sizes: std::collections::VecDeque<(Tile, usize)>,
+    sizes: std::collections::VecDeque<(Tile, bool, usize)>,
 }
 impl Memory {
-    fn select(&mut self, tiles: &[Tile], parents: &[Tile]) {
-        // The same xyz can be a stripped overview or full detail at
-        // different source zooms. Do not mix the two representations.
-        if let Some(&Tile(z, _, _)) = tiles.first() {
-            if self.zoom.is_some_and(|prev| prev != z) {
-                self.parts.clear();
-                self.recent.clear();
-                self.sizes.clear();
-            }
-            self.zoom = Some(z);
-        }
-        let visible = |t| tiles.contains(&t) || parents.contains(&t);
-        let mut bytes = 0;
-        for part in std::mem::take(&mut self.parts) {
-            if visible(part.tile) {
-                bytes += part.cost;
-                self.parts.push(part);
-            } else {
-                self.recent.push_back(part);
-            }
-        }
-        for t in parents.iter().chain(tiles) {
-            if let Some(i) = self.recent.iter().position(|p| p.tile == *t) {
-                if bytes + self.recent[i].cost <= ACTIVE_BYTES {
-                    let part = self.recent.remove(i).unwrap();
-                    bytes += part.cost;
-                    self.parts.push(part);
+    fn select(&mut self, tiles: &[Tile], parents: &[Tile]) -> Usage {
+        let mut used = Usage::default();
+        self.recent.extend(self.parts.drain(..));
+        for (wanted, coarse) in [(tiles, false), (parents, true)] {
+            for tile in wanted {
+                if let Some(i) = self
+                    .recent
+                    .iter()
+                    .position(|p| p.tile == *tile && p.coarse == coarse)
+                {
+                    if used.fits(coarse, self.recent[i].cost) {
+                        let part = self.recent.remove(i).unwrap();
+                        used.charge(coarse, part.cost);
+                        self.parts.push(part);
+                    }
                 }
             }
         }
-        self.trim(bytes);
+        self.trim(used);
+        used
     }
 
-    fn trim(&mut self, active: usize) {
-        let mut total: usize = self.recent.iter().map(|p| p.cost).sum();
-        while active + total > DECODED_BYTES || self.recent.len() > 32 {
-            total -= self.recent.pop_front().unwrap().cost;
+    fn trim(&mut self, mut used: Usage) {
+        for p in &self.recent {
+            used.charge(p.coarse, p.cost);
+        }
+        for (coarse, mut total, limit) in [
+            (true, used.overview, OVERVIEW_CACHE),
+            (false, used.detail, DETAIL_CACHE),
+        ] {
+            let mut count = self.recent.iter().filter(|p| p.coarse == coarse).count();
+            self.recent.retain(|p| {
+                if p.coarse == coarse && (total > limit || count > 32) {
+                    total -= p.cost;
+                    count -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 
-    fn fits(&self, tile: Tile, bytes: usize, overview: bool) -> bool {
-        if self.recent.iter().any(|p| p.tile == tile) {
-            // select already promoted every cached tile that fit.
+    fn fits(&self, tile: Tile, bytes: Usage, overview: bool) -> bool {
+        if self
+            .recent
+            .iter()
+            .any(|p| p.tile == tile && p.coarse == overview)
+        {
             return false;
         }
         self.sizes
             .iter()
-            .find(|(t, _)| *t == tile)
-            .is_none_or(|(_, size)| {
-                bytes + size <= ACTIVE_BYTES && (!overview || *size <= OVERVIEW_BYTES)
-            })
+            .find(|(t, c, _)| *t == tile && *c == overview)
+            .is_none_or(|(_, _, size)| bytes.fits(overview, *size))
     }
 
     // Annotation work starts only after the last base update has been sent.
     // Keep it interruptible between tiles, and never annotate parent tiles.
-    fn annotations(&self, view: &View, current: impl Fn() -> bool, mut send: impl FnMut(Update)) {
+    fn annotations(
+        &mut self,
+        view: &View,
+        current: impl Fn() -> bool,
+        mut send: impl FnMut(Update),
+    ) {
+        let parts = &self.parts;
+        let decoder = &mut self.decoder;
         let detail = || {
             view.tiles
                 .iter()
-                .filter_map(|t| self.parts.iter().find(|p| p.tile == *t))
+                .filter_map(|t| parts.iter().find(|p| p.tile == *t))
         };
         let mut streets = Ground::default();
         let mut left = 2 << 20;
@@ -420,14 +462,18 @@ impl Memory {
             if part.overlays.streets.is_empty() {
                 continue;
             }
-            if let Some(scene) = vector::decode(part.tile, &part.overlays.streets) {
-                let mut piece = Ground::of(&scene, view.origin);
-                let bytes = cost(&piece);
+            if let Some((piece, bytes)) = self.layers.streets.get(part.tile, || {
+                let scene = decoder.decode(part.tile, &part.overlays.streets)?;
+                let piece = Ground::of(&scene, view.origin);
+                decoder.recycle(scene);
+                let bytes = cost(&piece) + std::mem::size_of::<Ground>();
+                Some((piece, bytes))
+            }) {
                 if bytes > left {
                     break;
                 }
                 left -= bytes;
-                streets.labels.append(&mut piece.labels);
+                streets.parts.push((part.tile.bounds(view.origin), piece));
             }
         }
         if !current() {
@@ -443,10 +489,20 @@ impl Memory {
             if part.overlays.pins.is_empty() {
                 continue;
             }
-            if let Some(scene) = vector::decode(part.tile, &part.overlays.pins) {
-                for p in scene.places {
+            if let Some((pins, _)) = self.layers.pins.get(part.tile, || {
+                let mut scene = decoder.decode(part.tile, &part.overlays.pins)?;
+                let pins = std::mem::take(&mut scene.places);
+                decoder.recycle(scene);
+                let bytes = pins.capacity() * std::mem::size_of::<Place>()
+                    + pins
+                        .iter()
+                        .map(|p| p.kind.capacity() + p.name.capacity())
+                        .sum::<usize>();
+                Some((pins, bytes))
+            }) {
+                for p in pins.iter() {
                     if seen.insert(p.id()) {
-                        places.push(p);
+                        places.push(p.clone());
                     }
                     if places.len() == 1024 {
                         break;
@@ -517,45 +573,29 @@ impl Memory {
         {
             *self = Self::default();
         }
-        let mut parents = if job.cam.z < 0.6 && tiles.len() > 1 {
-            overview(&tiles)
-        } else {
-            Vec::new()
-        };
-        self.select(&tiles, &parents);
+        let mut parents = supporting(&tiles, job.cam.z, job.view.corridor, origin);
+        let mut bytes = self.select(&tiles, &parents);
         parents.sort_by_key(|t| !self.parts.iter().any(|p| p.tile == *t));
         let new_area = !parents.is_empty() && !self.parts.iter().any(|p| tiles.contains(&p.tile));
-        let mut bytes = self.parts.iter().map(|p| p.cost).sum::<usize>();
         let mut ground = Ground::default();
 
         let mut complete = 0;
         // Only the first view needs a synchronous opening raster. Nearby
         // pans can feed the existing painter while it shows the overview.
         let mut previewed = job.reuse;
-        // Reuse already decoded detail first. A preview must not cover an
-        // existing sharp street with a coarse parent during a short pan.
-        let mut order = tiles.clone();
-        order.sort_by_key(|t| {
-            if self.parts.iter().any(|p| p.tile == *t) {
-                0
-            } else if source.store.best(&[*t]).is_some() {
-                1
-            } else {
-                2
-            }
-        });
-        let retained = order
-            .iter()
-            .take_while(|t| self.parts.iter().any(|p| p.tile == **t))
-            .count();
-        let mut queue: Vec<_> = parents.iter().chain(&order).copied().collect();
-        if source.downloads.is_some() {
-            // Present memory and disk hits before blocking on a network miss.
-            queue.sort_by_key(|t| {
-                !self.parts.iter().any(|p| p.tile == *t)
-                    && source.store.best(&[*t]).as_deref() != rev.as_deref()
-            });
-        }
+        let (mut queue, retained) = measure!(
+            PLAN,
+            plan::schedule(
+                &tiles,
+                &parents,
+                job.cam.z,
+                source.downloads.is_some(),
+                |t| self.parts.iter().any(|p| p.tile == *t),
+                |t| source.store.best(&[*t]).is_some(),
+                |t| source.store.best(&[*t]).as_deref() == rev.as_deref(),
+            )
+        );
+        count!(MEMORY_HIT, retained as u64);
         for index in 0..queue.len() {
             let mut tile = queue[index];
             if !current() {
@@ -567,14 +607,14 @@ impl Memory {
                     source.detail = "Detail limited";
                     continue;
                 }
-                let saved = source
-                    .store
-                    .read(tile, rev.as_deref())
-                    .and_then(|(data, r)| {
-                        let scene = vector::base(tile, &data)?;
+                let saved = measure!(DISK, source.store.read(tile, rev.as_deref())).and_then(
+                    |(data, r)| {
+                        let scene = measure!(DECODE, self.decoder.base(tile, data))?;
+                        count!(DISK_HIT, 1);
                         rev = Some(r);
                         Some(scene)
-                    });
+                    },
+                );
                 let (scene, mut overlays) = if let Some(scene) = saved {
                     scene
                 } else if fetching {
@@ -596,9 +636,10 @@ impl Memory {
                                         && source.store.best(&[*t]).as_deref() != Some(r))
                             })
                             .collect();
-                        let Some((work, reply)) =
+                        let Some((work, reply)) = measure!(
+                            WAIT_DOWNLOAD,
                             pool.next(&candidates, r, &mut source.used, current)
-                        else {
+                        ) else {
                             if !current() {
                                 return None;
                             }
@@ -622,7 +663,8 @@ impl Memory {
                     if !current() && !wanted(tile) {
                         return None;
                     }
-                    let Some(scene) = vector::base(tile, &response.body) else {
+                    let Some(scene) = measure!(DECODE, self.decoder.base(tile, &response.body))
+                    else {
                         source.detail = "Invalid map data";
                         continue;
                     };
@@ -635,7 +677,8 @@ impl Memory {
                 } else {
                     continue;
                 };
-                let mut piece = Ground::of(&scene, origin);
+                let mut piece = measure!(GEOMETRY, Ground::of(&scene, origin));
+                self.decoder.recycle(scene);
                 if parents.contains(&tile) {
                     overlays = vector::Overlays::default();
                     piece.roads.retain(|f| f.class >= 2);
@@ -660,19 +703,24 @@ impl Memory {
                     + std::mem::size_of::<Part>()
                     + std::mem::size_of::<Ground>();
                 self.key = Some((origin, rev.clone()?));
-                self.sizes.retain(|(t, _)| *t != tile);
-                self.sizes.push_back((tile, cost));
+                let coarse = parents.contains(&tile);
+                self.sizes.retain(|(t, c, _)| *t != tile || *c != coarse);
+                self.sizes.push_back((tile, coarse, cost));
                 if self.sizes.len() > 64 {
                     self.sizes.pop_front();
                 }
-                if bytes + cost > ACTIVE_BYTES || (parents.contains(&tile) && cost > OVERVIEW_BYTES)
-                {
+                if !bytes.fits(coarse, cost) {
                     source.detail = "Detail limited";
                     continue;
                 }
-                bytes += cost;
+                bytes.charge(coarse, cost);
                 self.trim(bytes);
+                if !coarse {
+                    self.layers.streets.forget(tile);
+                    self.layers.pins.forget(tile);
+                }
                 self.parts.push(Part {
+                    coarse,
                     tile,
                     ground: Arc::new(piece),
                     overlays,
@@ -696,7 +744,7 @@ impl Memory {
             if !coarse {
                 complete += 1;
             }
-            if index + 1 < parents.len() + order.len()
+            if index + 1 < queue.len()
                 && !ground.parts.is_empty()
                 && (new_area || (!coarse && complete >= retained))
                 && current()
@@ -793,6 +841,7 @@ impl Pending {
 }
 
 struct Worker {
+    idle: Arc<layers::Idle>,
     send: mpsc::SyncSender<()>,
     pending: Arc<Mutex<Pending>>,
     receive: mpsc::Receiver<(usize, Update)>,
@@ -807,6 +856,8 @@ impl Worker {
         let (done, receive) = mpsc::sync_channel(1);
         let generation = Arc::new(AtomicUsize::new(0));
         let seq = generation.clone();
+        let idle = Arc::new(layers::Idle::default());
+        let gate = idle.clone();
         let wanted = Arc::new(Mutex::new(Interest::default()));
         let latest = wanted.clone();
         std::thread::Builder::new()
@@ -853,15 +904,20 @@ impl Worker {
                             if done.send((id, Update::Base(frame))).is_err() {
                                 break;
                             }
-                            mem.annotations(&view, current, |update| {
-                                let _ = done.send((id, update));
-                            });
+                            mem.annotations(
+                                &view,
+                                || gate.wait(current),
+                                |update| {
+                                    let _ = done.send((id, update));
+                                },
+                            );
                         }
                     }
                 }
             })
             .ok()?;
         Some(Self {
+            idle,
             send,
             pending,
             receive,
@@ -873,15 +929,19 @@ impl Worker {
         let tiles = match &task {
             Task::Load(job) if job.view.net => {
                 let mut v = job.view.tiles.clone();
-                if job.cam.z < 0.6 && v.len() > 1 {
-                    v.extend(overview(&v))
-                }
+                v.extend(supporting(
+                    &v,
+                    job.cam.z,
+                    job.view.corridor,
+                    job.view.origin,
+                ));
                 v
             }
             _ => vec![],
         };
         self.wanted.lock().unwrap().set(tiles);
         let id = self.generation.fetch_add(1, SeqCst) + 1;
+        self.idle.set(false);
         self.pending.lock().unwrap().replace(id, task);
         // A queued wake already covers the latest position.
         let _ = self.send.try_send(());
@@ -891,6 +951,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.wanted.lock().unwrap().set(vec![]);
         self.generation.fetch_add(1, SeqCst);
+        self.idle.set(false);
     }
 }
 
@@ -931,7 +992,14 @@ impl Online {
             self.note = "Worker unavailable".into();
         }
     }
-    pub fn update(&mut self, origin: Point, cam: Camera, style: usize, reuse: bool) {
+    pub fn update(
+        &mut self,
+        origin: Point,
+        cam: Camera,
+        style: usize,
+        reuse: bool,
+        corridor: Option<Camera>,
+    ) {
         // Only a local coverage miss reaches this path. Ask the system
         // before DNS or HTTP. Cached tiles remain usable after a denial.
         if self.permission.is_none() {
@@ -948,12 +1016,20 @@ impl Online {
         let mut key = tiles.clone();
         key.sort();
         let view = View {
+            corridor,
             origin,
             tiles: key,
             net: self.permission == Some(true),
             style,
         };
-        if self.view.as_ref() == Some(&view) && self.refresh.is_none_or(|t| t > Instant::now()) {
+        if self.view.as_ref().is_some_and(|prev| {
+            prev.origin == view.origin
+                && prev.tiles == view.tiles
+                && prev.net == view.net
+                && prev.style == view.style
+                && (corridor.is_none() || prev.corridor == corridor)
+        }) && self.refresh.is_none_or(|t| t > Instant::now())
+        {
             return;
         }
         self.refresh = None;
@@ -967,6 +1043,8 @@ impl Online {
         }));
     }
     pub fn poll(&mut self, allow_overlays: bool) -> Option<Update> {
+        let worker = self.worker.as_ref()?;
+        worker.idle.set(allow_overlays);
         if self.deferred.is_some() {
             if !allow_overlays {
                 return None;
@@ -975,7 +1053,6 @@ impl Online {
             self.waiting = !matches!(update, Update::Pins(_));
             return Some(update);
         }
-        let worker = self.worker.as_ref()?;
         while let Ok((id, update)) = worker.receive.try_recv() {
             if id == worker.generation.load(SeqCst) {
                 let Update::Base(ref f) = update else {
@@ -1071,10 +1148,65 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "optional local OpenFreeMap sample"]
+    fn dam_sample_reuses_both_layers_after_panning_back() {
+        let mut mem = Memory::default();
+        let tile = Tile(14, 8415, 5384);
+        let view = View {
+            corridor: None,
+            origin: DAM,
+            tiles: vec![tile],
+            net: false,
+            style: 0,
+        };
+        let data = std::fs::read(format!(
+            "{}/8415-5384.pbf",
+            std::env::var("ATLAS_SAMPLE").unwrap()
+        ))
+        .unwrap();
+        let (scene, overlays) = mem.decoder.base(tile, &data).unwrap();
+        mem.decoder.recycle(scene);
+        mem.parts.push(Part {
+            coarse: false,
+            tile,
+            ground: Arc::new(Ground::default()),
+            overlays,
+            cost: data.len(),
+        });
+        let read = |mem: &mut Memory| {
+            let mut labels = None;
+            let mut ids = Vec::new();
+            mem.annotations(
+                &view,
+                || true,
+                |update| match update {
+                    Update::Streets(g) => labels = Some(g.parts[0].1.clone()),
+                    Update::Pins(p) => ids.extend(p.iter().map(Place::id)),
+                    _ => panic!("unexpected base update"),
+                },
+            );
+            (labels.unwrap(), ids)
+        };
+        let (first, ids) = read(&mut mem);
+        assert!(!first.labels.is_empty() && !ids.is_empty());
+        mem.select(&[Tile(11, 1052, 673)], &[]);
+        mem.select(&view.tiles, &[]);
+        let (again, returned) = read(&mut mem);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(ids, returned);
+        assert!(mem
+            .layers
+            .pins
+            .get(tile, || panic!("pins decoded again"))
+            .is_some());
+    }
+
+    #[test]
     fn backtracking_promotes_recent_geometry_within_both_budgets() {
         let mut mem = Memory::default();
         let tile = |x| Tile(14, x, 1);
         let part = |x| Part {
+            coarse: false,
             tile: tile(x),
             ground: Arc::new(Ground::default()),
             overlays: vector::Overlays::default(),
@@ -1089,15 +1221,76 @@ mod tests {
         assert_eq!(mem.recent.len(), 2);
         mem.select(&[tile(4)], &[]);
         assert_eq!(mem.recent.len(), 4);
-        mem.trim(ACTIVE_BYTES);
-        assert_eq!(mem.recent.len(), 2);
+        mem.trim(Usage {
+            detail: ACTIVE_BYTES,
+            overview: 0,
+        });
+        assert_eq!(mem.recent.len(), 1);
         assert!(mem.recent.iter().all(|p| p.tile != tile(0)));
-        mem.sizes.push_back((tile(5), 3 << 20));
-        assert!(!mem.fits(tile(5), 6 << 20, false));
-        assert!(mem.fits(tile(5), 5 << 20, false));
-        assert!(!mem.fits(tile(5), 0, true));
+        mem.sizes.push_back((tile(5), false, 3 << 20));
+        assert!(!mem.fits(
+            tile(5),
+            Usage {
+                detail: 6 << 20,
+                overview: 0
+            },
+            false
+        ));
+        assert!(mem.fits(
+            tile(5),
+            Usage {
+                detail: 5 << 20,
+                overview: OVERVIEW_CACHE
+            },
+            false
+        ));
+        assert!(mem.fits(tile(5), Usage::default(), true));
         mem.select(&[Tile(11, 0, 0)], &[]);
-        assert!(mem.parts.is_empty() && mem.recent.is_empty() && mem.sizes.is_empty());
+        assert_eq!(mem.recent.len(), 1);
+        assert_eq!(mem.sizes.len(), 1);
+    }
+
+    #[test]
+    fn overview_cannot_evict_or_impersonate_detail_at_the_same_xyz() {
+        let mut mem = Memory::default();
+        let tile = Tile(11, 100, 100);
+        let full = Arc::new(Ground::default());
+        mem.parts.push(Part {
+            tile,
+            coarse: false,
+            cost: 5 << 20,
+            ground: full.clone(),
+            overlays: Default::default(),
+        });
+        mem.select(&[], &[tile]);
+        assert!(mem.parts.is_empty());
+        for x in 100..103 {
+            mem.recent.push_back(Part {
+                tile: Tile(11, x, 100),
+                coarse: true,
+                cost: 2 << 20,
+                ground: Arc::default(),
+                overlays: Default::default(),
+            });
+        }
+        mem.trim(Usage::default());
+        assert_eq!(mem.recent.len(), 3);
+        mem.select(&[tile], &[]);
+        assert!(Arc::ptr_eq(&full, &mem.parts[0].ground));
+    }
+
+    #[test]
+    fn street_zoom_warms_the_other_side_of_the_amsterdam_boundary() {
+        let detail = Tile(14, 8416, 5384);
+        let parents = preloaded(&[detail], 3.2);
+        assert!(parents.contains(&Tile(11, 1052, 673)));
+        assert!(parents.contains(&Tile(11, 1052, 672)));
+        assert_eq!(parents.len(), 4);
+        assert!(parents.iter().all(|t| t.0 == 11));
+        assert_eq!(
+            preloaded(&[Tile(14, 0, 0)], 2.),
+            vec![Tile(11, 0, 0), Tile(11, 2047, 0)]
+        );
     }
 
     #[test]
@@ -1126,6 +1319,7 @@ mod tests {
         let job = |net| Job {
             reuse: false,
             view: View {
+                corridor: None,
                 origin: DAM,
                 tiles: vec![Tile(14, 8415, 5384)],
                 net,

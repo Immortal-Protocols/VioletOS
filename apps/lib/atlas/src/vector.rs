@@ -122,21 +122,50 @@ impl Overlays {
     }
 }
 
-pub fn base(tile: Tile, data: &[u8]) -> Option<(Scene, Overlays)> {
-    let mut later = Overlays::default();
-    let scene = parse(tile, data, Some(&mut later))?;
-    Some((scene, later))
+// One scratch area per source worker. Borrowed protobuf fields never
+// survive a call. Only owned, empty storage is passed to the next tile.
+#[derive(Default)]
+pub struct Decoder {
+    scene: Scene,
+    paths: Vec<Vec<Point>>,
+    features: Vec<(u32, u32)>,
+}
+impl Decoder {
+    pub fn recycle(&mut self, mut scene: Scene) {
+        for mut shape in scene.shapes.drain(..) {
+            if self.paths.len() < 4096 && shape.vertices.capacity() <= 16 {
+                shape.vertices.clear();
+                self.paths.push(shape.vertices);
+            }
+        }
+        scene.places.clear();
+        if scene.shapes.capacity() > 4096 {
+            scene.shapes = Vec::new();
+        }
+        self.scene = scene;
+    }
+
+    pub fn base(&mut self, tile: Tile, data: &[u8]) -> Option<(Scene, Overlays)> {
+        let mut later = Overlays::default();
+        let scene = parse(self, tile, data, Some(&mut later))?;
+        Some((scene, later))
+    }
+
+    pub fn decode(&mut self, tile: Tile, data: &[u8]) -> Option<Scene> {
+        parse(self, tile, data, None)
+    }
 }
 
-pub fn decode(tile: Tile, data: &[u8]) -> Option<Scene> {
-    parse(tile, data, None)
-}
-
-fn parse(tile: Tile, data: &[u8], mut later: Option<&mut Overlays>) -> Option<Scene> {
+fn parse(
+    decoder: &mut Decoder,
+    tile: Tile,
+    data: &[u8],
+    mut later: Option<&mut Overlays>,
+) -> Option<Scene> {
     if data.len() > 2 << 20 {
         return None;
     }
-    let mut scene = Scene::default();
+    let mut scene = std::mem::take(&mut decoder.scene);
     let mut budget = 120_000usize;
     fields(data, |key, layer| {
         if key != 26 {
@@ -161,11 +190,17 @@ fn parse(tile: Tile, data: &[u8], mut later: Option<&mut Overlays>) -> Option<Sc
             }
         }
         let (mut name, mut extent) = ("", 4096);
-        let (mut keys, mut values, mut features) = (vec![], vec![], vec![]);
+        let (mut keys, mut values) = (vec![], vec![]);
+        let features = &mut decoder.features;
+        features.clear();
+        let bytes = layer;
         fields(layer, |tag, mut b| {
             match tag {
                 10 => name = text(b),
-                18 => features.push(b),
+                18 => features.push((
+                    (b.as_ptr() as usize - bytes.as_ptr() as usize) as u32,
+                    b.len() as u32,
+                )),
                 26 => keys.push(text(b)),
                 34 => {
                     let mut value = "";
@@ -195,7 +230,8 @@ fn parse(tile: Tile, data: &[u8], mut later: Option<&mut Overlays>) -> Option<Sc
             "place" | "poi" => name,
             _ => return Some(()),
         };
-        for f in features {
+        for &(offset, len) in features.iter() {
+            let f = &bytes[offset as usize..(offset + len) as usize];
             let (mut class, mut sub, mut label, mut kind, mut geometry) = ("", "", "", 0, &[][..]);
             fields(f, |k, mut b| {
                 match k {
@@ -272,7 +308,7 @@ fn parse(tile: Tile, data: &[u8], mut later: Option<&mut Overlays>) -> Option<Sc
             }
             let mut x = 0i32;
             let mut y = 0i32;
-            let mut vertices = vec![];
+            let mut vertices = Vec::new();
             let mut start = 0;
             let n = (1 << tile.0) as f64;
             let scale = extent as f64;
@@ -338,6 +374,9 @@ fn parse(tile: Tile, data: &[u8], mut later: Option<&mut Overlays>) -> Option<Sc
                             });
                         }
                     } else {
+                        if vertices.capacity() == 0 {
+                            vertices = decoder.paths.pop().unwrap_or_default();
+                        }
                         vertices.push(point)
                     }
                     if scene.places.len() > 4096 || scene.shapes.len() > 20000 {
@@ -355,6 +394,9 @@ fn parse(tile: Tile, data: &[u8], mut later: Option<&mut Overlays>) -> Option<Sc
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn decode(tile: Tile, data: &[u8]) -> Option<Scene> {
+        Decoder::default().decode(tile, data)
+    }
     #[test]
     fn dam_and_dateline() {
         let cam = Camera {
@@ -384,6 +426,14 @@ mod tests {
         let mut b=b"\x1a\x18\x0a\x05water\x12\x0d\x18\x03\x22\x09\x09\x00\x00\x12\x10\x00\x00\x10\x0f\x28\x10".to_vec();
         let s = decode(tile, &b).unwrap();
         assert_eq!(s.shapes[0].vertices[1].lon, 90.);
+        let mut decoder = Decoder::default();
+        let first = decoder.decode(tile, &b).unwrap();
+        let addr = first.shapes[0].vertices.as_ptr();
+        decoder.recycle(first);
+        let next = decoder.decode(tile, &b).unwrap();
+        assert_eq!(next.shapes.len(), 1);
+        assert_eq!(next.shapes[0].vertices.as_ptr(), addr);
+        assert_eq!(next.shapes[0].vertices.len(), s.shapes[0].vertices.len());
         b.pop();
         assert!(decode(tile, &b).is_none());
         assert!(decode(tile, &[255; 20]).is_none());
@@ -400,7 +450,7 @@ mod tests {
                 .unwrap();
                 let tile = Tile(14, x, y);
                 let s = decode(tile, &bytes).unwrap();
-                let (base, overlays) = base(tile, &bytes).unwrap();
+                let (base, overlays) = Decoder::default().base(tile, &bytes).unwrap();
                 assert!(base.places.is_empty());
                 let streets = decode(tile, &overlays.streets).unwrap();
                 let pins = decode(tile, &overlays.pins).unwrap();

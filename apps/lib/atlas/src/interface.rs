@@ -22,6 +22,8 @@ pub fn run(compass: bool) {
     let mut active = true;
     let mut next = Instant::now();
     let mut dirty = true;
+    #[cfg(feature = "atlas-perf")]
+    let mut interval = None;
     println!("{}: ready", if compass { "compass" } else { "maps" });
     loop {
         let now = Instant::now();
@@ -35,18 +37,29 @@ pub fn run(compass: bool) {
                 next = now + Duration::from_secs(1);
             }
             moving = match &mut view {
-                View::Maps(maps) => maps.tick() | maps.advance(now),
+                View::Maps(maps) => measure!(ADVANCE, maps.tick() | maps.advance(now)),
                 View::Compass(compass) => compass.advance(now),
             };
             if dirty || moving {
                 match &mut view {
-                    View::Maps(maps) => maps.draw(&mut cv, &old),
+                    View::Maps(maps) => measure!(DRAW, maps.draw(&mut cv, &old)),
                     View::Compass(compass) => compass.draw(&mut cv),
                 }
-                screen.show_all(&cv);
+                measure!(PRESENT, screen.show_all(&cv));
+                #[cfg(feature = "atlas-perf")]
+                if !compass {
+                    if moving {
+                        interval = Some(crate::perf::Timer::new(&crate::perf::INTERVAL));
+                    }
+                }
                 dirty = false;
             }
+            if let View::Maps(maps) = &view {
+                maps.finish_frame(now, moving);
+            }
         }
+        #[cfg(feature = "atlas-perf")]
+        if !moving && interval.take().is_some() { crate::perf::report(); }
         let mut wait = next.saturating_duration_since(Instant::now());
         if let View::Maps(maps) = &view {
             if let Some(at) = maps.wake() {

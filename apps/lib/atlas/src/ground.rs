@@ -533,7 +533,7 @@ fn shore(cv: &mut Canvas, mask: &mut Mask, water: &[&Feature], device: &impl Fn(
 
 /// The names of places close by, which give way to what has its room already, and the names
 /// of streets, lying along their longest piece, once each.
-pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place, f64, f64)], cam: &Camera, tones: &Tones, taken: &mut Taken) {
+pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place, f64, f64)], cam: &Camera, tones: &Tones, taken: &mut Taken, mut opacity: impl FnMut(&str) -> f32) {
     let area = fp::bounds(0.0, camera::TOP, camera::WIDTH, camera::HEIGHT);
     let before = cv.clip();
     cv.set_clip(area.intersect(before));
@@ -597,7 +597,10 @@ pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place,
             }
             named.push(&road.name);
             taken.push([x, y, width, 14.0]);
-            draw::print(cv, f, fine, &road.name, x, y, angle, tones.ink_3, Some(tones.land), 1.0);
+            let alpha = opacity(&road.name);
+            if alpha > 0.0 {
+                draw::print(cv, f, fine, &road.name, x, y, angle, tones.ink_3, Some(tones.land), alpha);
+            }
         }
     }
     cv.set_clip(before);

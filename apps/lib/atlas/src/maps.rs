@@ -2,6 +2,10 @@
 //! floats at its edge, and a tray at the foot that is search and kinds of place when closed,
 //! the list of what is near when pulled up, and the card of a place when one is chosen.
 //! Ported from os/apps/maps.js; the Earth beyond the town is not built (see camera.rs).
+mod layers;
+mod location;
+#[cfg(test)]
+mod replay;
 use super::camera::{self, Camera, Sprung, Trail, BOTTOM, HEIGHT, MIDDLE, PEEK, TOP, WIDTH};
 use super::draw;
 use super::gather::{self, Gathering, Glide, Glides, Spot};
@@ -181,6 +185,7 @@ struct Touch {
 pub struct Maps {
     pub fonts: Typography,
     pub location: Location,
+    reader: Option<location::Reader>,
     fix: Option<Point>,
     origin: Option<Point>,
     you: (f64, f64),
@@ -193,6 +198,7 @@ pub struct Maps {
     loaded: Option<(f64, f64, f64)>,
     pub sites: Vec<Site>,
     names: Vec<(Place, f64, f64)>,
+    street_fade: super::street_fade::Streets,
     /// The camera: metres east and north, and the scale kept as its logarithm, so going out
     /// by half always takes the same time.
     vx: Sprung,
@@ -202,6 +208,7 @@ pub struct Maps {
     /// bounce, and from which height to which, about which ground.
     gl: Sprung,
     glide: Option<Closer>,
+    flight: Option<super::flight::Flight>,
     panned: bool,
     pub layer: usize,
     /// How the map is drawn: an index of `sheets::STYLES` (the setting `mapStyle`).
@@ -292,6 +299,7 @@ impl Maps {
         Self {
             fonts: Typography::load(),
             location: Location::Acquiring,
+            reader: None,
             fix: None,
             origin: None,
             you: (0.0, 0.0),
@@ -304,11 +312,13 @@ impl Maps {
             loaded: None,
             sites: Vec::new(),
             names: Vec::new(),
+            street_fade: Default::default(),
             vx: Sprung::at(0.0, &named::SETTLE, 0.5),
             vy: Sprung::at(0.0, &named::SETTLE, 0.5),
             lz: Sprung::at(camera::FIRST.log2() as f32, &named::MOVE, 0.0004),
             gl: Sprung::at(0.0, &GLIDE, 0.0004),
             glide: None,
+            flight: None,
             panned: false,
             layer: 0,
             style: sheets::chosen(),
@@ -343,6 +353,7 @@ impl Maps {
 
     /// Look at a point of the ground from a height, at once.
     pub fn look_at(&mut self, x: f64, y: f64, z: f64) {
+        self.flight = None;
         self.glide = None;
         self.gl.set(self.gl.value());
         self.vx.set(x as f32);
@@ -378,6 +389,19 @@ impl Maps {
         }
     }
 
+    // Online snapshots reorder sites. Carry only visible motion across the
+    // replacement, by stable place identity, within this ground coordinate frame.
+    fn refresh_pins(&mut self, places: Vec<Place>, origin: Point) {
+        let mut previous: std::collections::HashMap<_, _> = self.glides.drain()
+            .map(|(i, glide)| (self.sites[i].id.clone(), glide)).collect();
+        self.place(places, origin);
+        for (i, site) in self.sites.iter().enumerate() {
+            if let Some(glide) = previous.remove(&site.id) {
+                self.glides.insert(i, glide);
+            }
+        }
+    }
+
     /// Lay the places of the map set on the ground about an origin.
     pub fn place(&mut self, places: Vec<Place>, origin: Point) {
         self.origin = Some(origin);
@@ -402,6 +426,8 @@ impl Maps {
 
     /// The location is gone: nothing of where the handset was is kept.
     pub fn forget(&mut self) {
+        self.reader = None;
+        self.flight = None;
         self.online.cancel();
         self.online.showing = false;
         self.manual = false;
@@ -427,7 +453,14 @@ impl Maps {
     }
 
     pub fn poll(&mut self) -> bool {
-        self.update_location(Location::read())
+        if self.reader.is_none() {
+            self.reader = location::Reader::start(Location::read);
+        }
+        if self.reader.as_mut().is_some_and(location::Reader::request) {
+            return false;
+        }
+        self.reader = None;
+        self.update_location(Location::Unavailable)
     }
 
     fn update_location(&mut self, read: Location) -> bool {
@@ -456,10 +489,24 @@ impl Maps {
         changed
     }
 
+    // Flights and anchored zooms have a known endpoint. Request its data
+    // once instead of cancelling downloads at every intermediate scale.
+    fn destination(&self) -> Option<Camera> {
+        if let Some(f) = self.flight { return Some(f.end); }
+        if let Some(g) = self.glide {
+            let (x, y, l) = g.at(1.0);
+            return Some(Camera { x, y, z: 2f64.powf(l as f32 as f64) });
+        }
+        self.lz.motion.moving().then(|| Camera {
+            x: self.vx.target().into(), y: self.vy.target().into(),
+            z: 2f64.powf(self.lz.target().into()),
+        })
+    }
+
     /// Read the shapes about the camera, if what is in memory does not reach.
     fn load(&mut self) {
         let Some(origin) = self.origin else { return };
-        let cam = self.camera();
+        let cam = self.destination().unwrap_or_else(|| self.camera());
         let Some((ground, reach)) = local_ground(origin, cam, self.loaded, |centre, reach| {
             self.catalog.iter().filter_map(|db| db.around(centre, reach).ok()).find(|scene| !scene.shapes.is_empty())
         }) else {
@@ -486,19 +533,28 @@ impl Maps {
     }
 
     fn request_view(&mut self, origin: Point, cam: Camera) {
-        let reuse = self.online.showing && self.tiles.as_ref().is_some_and(|c| c.covers(&cam, self.style));
-        self.online.update(origin, cam, self.style, reuse);
+        let reuse = self.online.showing && self.tiles.as_ref().is_some_and(|c| {
+            (self.flight.is_some() && c.same_style(self.style)) || c.covers(&cam, self.style)
+        });
+        let corridor = self.flight.filter(|_| !self.tiles.as_ref().is_some_and(Cache::prepared)).map(|f| f.corridor());
+        self.online.update(origin, cam, self.style, reuse, corridor);
     }
 
     fn receive_tiles(&mut self) -> bool {
         use super::online::Update;
         let Some(origin) = self.origin else { return false };
-        let idle = !self.dragging_map() && self.glide.is_none()
+        let idle = !self.dragging_map() && self.glide.is_none() && self.flight.is_none()
             && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
             && self.tiles.as_ref().is_none_or(Cache::settled);
         let Some(update) = self.online.poll(idle) else { return false };
         let places = match update {
             Update::Base(mut frame) => {
+                if frame.preview && frame.cache.is_none() {
+                    let target = self.flight.map_or_else(|| self.camera(), |f| f.end);
+                    if self.tiles.as_ref().is_some_and(|c| c.loses_coverage(target, &frame.ground)) {
+                        return true;
+                    }
+                }
                 if frame.ground.is_empty() && !self.online.showing {
                     return self.sites.is_empty();
                 }
@@ -527,7 +583,7 @@ impl Maps {
         }
         let chosen = self.picked.map(|i| self.sites[i].id.clone());
         self.online.showing = !self.ground.is_empty() || !places.is_empty();
-        self.place(places, origin);
+        self.refresh_pins(places, origin);
         if let Some(id) = chosen {
             self.picked = self.sites.iter().position(|s| s.id == id);
             if self.picked.is_none() { self.pick(None, false); }
@@ -664,8 +720,20 @@ impl Maps {
         }
     }
 
-    /// A long way in one go: the ground turns first, the height follows.
+    /// Short moves use springs. Longer moves open out to show both endpoints.
     fn fly(&mut self, x: f64, y: f64, z: f64) {
+        // A locate press also supersedes an unfinished double tap.
+        self.glide = None;
+        self.gl.set(0.);
+        let from = self.camera();
+        let end = Camera { x: x as f32 as f64, y: y as f32 as f64, z: 2f64.powf(z.log2() as f32 as f64) };
+        self.flight = super::flight::Flight::new(from, end, Instant::now());
+        if self.flight.is_some() {
+            self.vx.set(from.x as f32);
+            self.vy.set(from.y as f32);
+            self.lz.set(from.z.log2() as f32);
+            return;
+        }
         self.set_fineness();
         self.vx.to(x as f32, &fp::spring::spring(0.42, 1.0));
         self.vy.to(y as f32, &fp::spring::spring(0.42, 1.0));
@@ -688,10 +756,19 @@ impl Maps {
         let cam = self.camera();
         let from = self.glide.map_or(f64::from(self.lz.target()), |g| g.l1);
         let z = camera::limited(2f64.powf(from) * factor, true);
+        // Retarget from the displayed camera, carrying velocity in octaves/s
+        // across the change in span. At the zoom limit keep the existing path.
+        if self.glide.is_some_and(|g| g.l1 == z.log2()) { return; }
+        let next = Closer::about(&cam, px, py, z);
+        let span = next.l1 - next.l0;
+        if span.abs() < 1e-6 { return; }
+        let speed = self.glide.map_or(0.0, |g| {
+            f64::from(self.gl.motion.velocity) * (g.l1 - g.l0) / span
+        });
         self.set_fineness();
-        self.glide = Some(Closer::about(&cam, px, py, z));
+        self.glide = Some(next);
         self.gl.set(0.0);
-        self.gl.to(1.0, &GLIDE);
+        self.gl.thrown(1.0, speed as f32, &GLIDE);
         self.panned = true;
     }
 
@@ -702,7 +779,9 @@ impl Maps {
     pub fn advance(&mut self, now: Instant) -> bool {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
-        let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now));
+        let camera = self.online.showing.then(|| self.camera());
+        let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now, camera));
+        moving |= self.street_fade.animating && self.origin.is_some();
         for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown] {
             moving |= sprung.advance(now);
         }
@@ -735,6 +814,19 @@ impl Maps {
                 self.glide = None;
             }
         }
+        let route = self.flight.filter(|_| self.online.showing).map(|f| f.corridor());
+        let covered = self.tiles.as_mut().is_some_and(|c| c.prepare(route));
+        if let Some(f) = &mut self.flight {
+            let frame = measure!(CAMERA, f.advance(now, route.is_none() || covered, |next| {
+                self.tiles.as_ref().is_some_and(|cache| cache.outruns_grid(next))
+            }));
+            let cam = frame.unwrap_or(f.end);
+            self.vx.set(cam.x as f32);
+            self.vy.set(cam.y as f32);
+            self.lz.set(cam.z.log2() as f32);
+            if frame.is_none() { self.flight = None; }
+            moving = true;
+        }
         // A map drag can accept new ground. While a row or marker is
         // pressed its index must continue to refer to the same place.
         if self.touch.is_none() {
@@ -766,7 +858,7 @@ impl Maps {
             }
             None => cam.z,
         };
-        self.gathering.decide(decided_at, self.layer, chosen.as_deref(), &self.spots);
+        measure!(GROUPS, self.gathering.decide(decided_at, self.layer, chosen.as_deref(), &self.spots));
         let ease = gather::ease(dt);
         for group in self.gathering.groups() {
             let (gx, gy) = cam.to_px(group.x, group.y);
@@ -778,17 +870,40 @@ impl Maps {
                 continue;
             }
             let many = group.many();
-            let mut members = Vec::with_capacity(group.members.len());
+            let count = group.members.len();
+            // New arrivals join the existing disc where it is in flight.
+            let prior = group.members.iter().find_map(|&m| self.glides.get(&self.shown[m]).copied());
+            let mut label = prior.map_or_else(|| crate::transition::Blend::new(count, self.online.showing), |g| g.label);
+            moving |= label.advance(count, dt);
+            let mut centre = (0., 0.);
+            let mut members = Vec::with_capacity(count);
             for &member in &group.members {
                 let site = self.shown[member];
-                let glide = self.glides.entry(site).or_insert_with(|| Glide::begin(many, group.x, group.y));
+                let glide = self.glides.entry(site).or_insert_with(|| {
+                    prior.filter(|g| many && g.gone > 0.98).unwrap_or_else(|| Glide::begin(many, group.x, group.y))
+                });
+                glide.label = label;
                 moving |= glide.step(many, group.x, group.y, cam.z, ease);
+                centre.0 += glide.x;
+                centre.1 += glide.y;
                 let (px, py) = cam.to_px(self.sites[site].x, self.sites[site].y);
                 members.push((site, px, py));
             }
-            self.seen.push(Seen { x: gx, y: gy, members, radius: gather::radius(group.members.len()) as f32 });
+            let (x, y) = if many { cam.to_px(centre.0 / count as f64, centre.1 / count as f64) } else { (gx, gy) };
+            self.seen.push(Seen { x, y, members, radius: gather::radius(group.members.len()) as f32 });
         }
         moving
+    }
+
+    pub fn finish_frame(&self, start: Instant, moving: bool) {
+        if let Some(cache) = &self.tiles {
+            cache.finish_frame(start.elapsed(), moving || self.touch.is_some());
+        }
+    }
+
+    fn still_online(&self) -> bool {
+        self.online.showing && self.touch.is_none() && self.glide.is_none() && self.flight.is_none()
+            && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
     }
 
     fn dragging_map(&self) -> bool {
@@ -797,16 +912,22 @@ impl Maps {
 
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
-        keys.into_iter().chain(self.tiles.as_ref().and_then(Cache::wake))
+        let fix = self.reader.as_ref().is_some_and(location::Reader::pending)
+            .then(|| Instant::now() + violet::frame::PERIOD);
+        keys.into_iter().chain(fix).chain(self.tiles.as_ref().and_then(Cache::wake))
+            .chain((self.street_fade.animating && self.origin.is_some()).then(|| Instant::now() + violet::frame::PERIOD))
             .chain((self.online.waiting && (self.touch.is_none() || self.dragging_map())).then(|| Instant::now() + violet::frame::PERIOD)).min()
     }
 
-    /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
+    /// Consume service replies on the UI thread, even with no keyboard or animation.
     pub fn tick(&mut self) -> bool {
+        let changed = self.reader.as_mut().and_then(location::Reader::take)
+            .is_some_and(|fix| self.update_location(fix));
         if !self.typing {
-            return false;
+            return changed;
         }
         let (keys, mut redraw) = self.keys.tick();
+        redraw |= changed;
         for key in keys {
             redraw |= self.key(key);
         }
@@ -829,7 +950,8 @@ impl Maps {
             cv.set_clip(Rect::new(map.x0, map.y0, map.x1, below.min(map.y1)));
             self.lay_ground(cv, &cam, &tones);
             cv.set_clip(map);
-            self.draw_points(cv, &cam, &tones);
+            measure!(POINTS, self.points().draw(cv, &cam, &tones));
+            measure!(LOCATION, layers::location(cv, &cam, &tones, self.fix.map(|_| self.you)));
             self.draw_foot(cv, &cam, &tones);
         } else {
             cv.fill(map, tones.land);
@@ -995,105 +1117,6 @@ impl Maps {
             if !self.online.showing { self.tiles = None; }
             self.style = style;
             sheets::keep(style);
-        }
-    }
-
-    /// Lay the tiles straight into the app surface. An intermediate map would
-    /// copy another 720 × 1520 pixels for every movement on the handset.
-    fn lay_ground(&mut self, cv: &mut Canvas, cam: &Camera, tones: &Tones) {
-        if !self.online.showing && self.tiles.is_none() && !self.ground.is_empty() {
-            if let Some(region) = self.loaded {
-                self.tiles = Cache::new(&self.ground, tones, cam, region);
-            }
-        }
-        if !self.tiles.as_mut().is_some_and(|tiles| tiles.show(cv, cam, self.frame.unwrap_or_else(Instant::now))) {
-            ground::paint(cv, &self.ground, cam, tones);
-        }
-        // what has its room already: you, and every marker and disc (each keeps 42 by 42 free)
-        let mut taken: Taken = Vec::new();
-        if self.fix.is_some() {
-            let (ux, uy) = cam.to_px(self.you.0, self.you.1);
-            taken.push([ux, uy, 30.0, 30.0]);
-        }
-        for seen in &self.seen {
-            taken.push([seen.x, seen.y, 42.0, 42.0]);
-        }
-        let streets = if self.online.showing { &self.online.streets } else { &self.ground };
-        ground::names(cv, &self.fonts, streets, &self.names, cam, tones, &mut taken);
-    }
-
-    /// Discs, markers, the chosen one on its tail, and you.
-    fn draw_points(&self, cv: &mut Canvas, cam: &Camera, tones: &Tones) {
-        let f = &self.fonts;
-        let shown = ((cam.z - 0.03) / 0.03).clamp(0.0, 1.0) as f32;
-        // A disc for several: round, grey, the number in it thin. It comes as its places go
-        // into it; while discs glide into one another each part is drawn where it is, as one
-        // shape, and the number waits until they have met.
-        for seen in self.seen.iter().filter(|s| s.members.len() > 1) {
-            let states: Vec<(f64, (f64, f64))> = seen
-                .members
-                .iter()
-                .filter_map(|(site, _, _)| self.glides.get(site))
-                .map(|glide| {
-                    let (x, y) = cam.to_px(glide.x, glide.y);
-                    (glide.gone, (f64::from(x), f64::from(y)))
-                })
-                .collect();
-            if states.is_empty() {
-                continue;
-            }
-            let disc = gather::disc(&states);
-            let alpha = shown * disc.shown as f32;
-            if disc.apart < 0.5 {
-                draw::disc(cv, seen.x, seen.y, disc.radius as f32, tones.disc, alpha);
-            } else {
-                let mut at: Vec<(f32, f32)> = Vec::new();
-                for p in &disc.at {
-                    let p = (p.0 as f32, p.1 as f32);
-                    if !at.iter().any(|o| (o.0 - p.0).hypot(o.1 - p.1) < 0.5) {
-                        at.push(p);
-                    }
-                }
-                draw::union(cv, &at, disc.radius as f32, tones.disc, alpha);
-            }
-            let count = seen.members.len();
-            let figures = fp::Style { size: gather::figure_size(count), line: gather::figure_size(count), ..fp::t().readout_sm };
-            draw::print(cv, f, figures, &count.to_string(), disc.middle.0 as f32, disc.middle.1 as f32 + 0.5, 0.0, tones.on_disc, None, alpha * disc.number as f32);
-        }
-        // A point: a round dark marker, large, and in it a small figure in dots. The chosen
-        // one is larger, orange, lifted, and stands on a tail. One that is going into a disc,
-        // or coming out of one, travels between its own place and the disc's.
-        for (site, px, py) in self.seen.iter().flat_map(|s| s.members.iter()).rev() {
-            let Some(glide) = self.glides.get(site) else { continue };
-            if glide.gone > 0.985 {
-                continue;
-            }
-            let gone = glide.gone as f32;
-            let (qx, qy) = cam.to_px(glide.x, glide.y);
-            let (x, y) = (px + (qx - px) * gone, py + (qy - py) * gone);
-            let on = self.picked == Some(*site);
-            let t = if on { self.grown.value() } else { 0.0 };
-            let tone = if on { mix(tones.strong, tones.accent, t) } else { tones.strong };
-            let side = (MARKER + 8.0 * t) * (1.0 - 0.3 * gone);
-            let cy = y - 30.0 * t;
-            let alpha = shown * (1.0 - gone);
-            if t > 0.02 {
-                let foot = cy + side / 2.0 - 2.0;
-                cv.triangle([[(x - 7.0 * t) * fp::SCALE, foot * fp::SCALE], [x * fp::SCALE, y * fp::SCALE], [(x + 7.0 * t) * fp::SCALE, foot * fp::SCALE]], tone);
-            }
-            draw::disc(cv, x, cy, side / 2.0, tone, alpha);
-            let place = &self.sites[*site].place;
-            let ink = if on { mix(tones.on_strong, tones.on_accent, t) } else { tones.on_strong };
-            draw::figure(cv, place.figure(), x, cy, (PITCH + 0.3 * t) * (1.0 - 0.3 * gone), ink, alpha);
-            if gone < 0.02 && (on || cam.z > 1.4) {
-                draw::print(cv, f, fp::t().caption, &place.label(), x, y + if on { 12.0 } else { 32.0 }, 0.0, tones.ink_1, Some(tones.land), 1.0);
-            }
-        }
-        // you: orange is now
-        if self.fix.is_some() {
-            let (ux, uy) = cam.to_px(self.you.0, self.you.1);
-            draw::disc(cv, ux, uy, 22.0, tones.accent, 0.22);
-            draw::disc(cv, ux, uy, 6.0, tones.accent, 1.0);
         }
     }
 
@@ -1267,9 +1290,12 @@ impl Maps {
         } else if y >= BOTTOM || self.origin.is_none() && y < top {
             Hold::Nothing
         } else if y < top {
-            // the map: a finger that comes down catches whatever was moving
-            let cam = self.camera();
-            self.look_at(cam.x, cam.y, cam.z);
+            // Catch a coasting pan immediately. A tap can extend a zoom,
+            // so wait for an actual drag before taking over its camera.
+            if self.glide.is_none() {
+                let cam = self.camera();
+                self.look_at(cam.x, cam.y, cam.z);
+            }
             Hold::Map
         } else if y < top + GRAB + space::S8 {
             from = self.tray.value;
@@ -1339,9 +1365,15 @@ impl Maps {
         }
         match touch.hold {
             Hold::Map => {
-                if touch.way >= 4.0 {
+                if touch.way >= 4.0 && (self.glide.is_none() || touch.way >= 6.0) {
                     // the ground follows the finger, one to one
                     let cam = self.camera();
+                    if self.glide.is_some() {
+                        self.look_at(cam.x, cam.y, cam.z);
+                        dx = x - touch.start.0;
+                        dy = y - touch.start.1;
+                    }
+                    if touch.way >= 6.0 { self.last_tap = None; }
                     self.vx.set((cam.x - f64::from(dx) / cam.z) as f32);
                     self.vy.set((cam.y + f64::from(dy) / cam.z) as f32);
                     self.panned = true;
@@ -1497,6 +1529,12 @@ impl Maps {
     fn lift(&mut self, touch: &Touch, x: f32, y: f32, now: Instant) {
         self.typing = false;
         if touch.way < 6.0 {
+            let double = self.last_tap.take().is_some_and(|last| now.saturating_duration_since(last).as_millis() < 320);
+            // Markers moving under the finger must not steal a follow-up pair.
+            if self.glide.is_some() {
+                if double { self.zoom_at(x, y, 2.0); } else { self.last_tap = Some(now); }
+                return;
+            }
             let (mut best, mut nearest, mut many) = (None, 26.0f32, None);
             for seen in &self.seen {
                 if seen.members.len() > 1 {
@@ -1522,12 +1560,12 @@ impl Maps {
             if let Some((gx, gy)) = many {
                 fp::feel::haptic("tick");
                 self.zoom_at(gx, gy, 2.4);
-            } else if self.last_tap.is_some_and(|last| now.saturating_duration_since(last).as_millis() < 320) {
+            } else if double {
                 self.zoom_at(x, y, 2.0);
-            } else if self.picked.is_some() {
-                self.pick(None, false);
+            } else {
+                if self.picked.is_some() { self.pick(None, false); }
+                self.last_tap = Some(now);
             }
-            self.last_tap = Some(now);
             return;
         }
         if let Some((sx, sy)) = touch.trail.speed(now) {
@@ -1594,6 +1632,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recenter_supersedes_zoom_and_a_drag_cancels_the_destination() {
+        let mut maps = town();
+        maps.look_at(300., 200., 1.);
+        maps.zoom_at(90.,260.,2.);
+        maps.fly(0.,0.,camera::FIRST);
+        let target = maps.destination().unwrap();
+        assert_eq!((target.x, target.y), (0.,0.));
+        assert!((target.z - camera::FIRST).abs() < 1e-6);
+        let now = Instant::now();
+        maps.down(140.,200.,now);
+        maps.moved(160.,200.,now);
+        assert!(maps.destination().is_none());
+    }
+
+    #[test]
+    fn consecutive_double_taps_extend_zoom_until_a_drag_takes_over() {
+        let mut maps = town();
+        maps.look_at(0., 0., 0.25);
+        let start = Instant::now();
+        let (x, y) = (90., 260.);
+        let tap = |maps: &mut Maps, ms| {
+            let at = start + Duration::from_millis(ms);
+            maps.down(x, y, at);
+            maps.up(x, y, at);
+        };
+        tap(&mut maps, 0);
+        tap(&mut maps, 60);
+        let first = maps.glide.unwrap();
+        assert_eq!(first.l1, -1.);
+        maps.advance(start + Duration::from_millis(100));
+        let before = maps.camera();
+        maps.down(x, y, start + Duration::from_millis(110));
+        maps.advance(start + Duration::from_millis(130));
+        assert!(maps.camera().z > before.z);
+        maps.up(x, y, start + Duration::from_millis(140));
+        assert_eq!(maps.glide.unwrap().l1, first.l1);
+        let speed = f64::from(maps.gl.motion.velocity) * (first.l1 - first.l0);
+        let middle = maps.camera();
+        tap(&mut maps, 200);
+        let next = maps.glide.unwrap();
+        assert_eq!(next.l1, 0.);
+        assert_eq!(maps.camera(), middle);
+        assert!(speed > 0. && (f64::from(maps.gl.motion.velocity) * (next.l1 - next.l0) - speed).abs() < 1e-5);
+        let at = start + Duration::from_millis(220);
+        maps.down(x, y, at);
+        maps.moved(x + 12., y, at);
+        assert!(maps.glide.is_none() && maps.camera().x < middle.x);
+        assert!(maps.last_tap.is_none());
+    }
+
+    #[test]
     fn coming_closer_is_one_straight_movement_and_the_ground_under_the_finger_stays() {
         let cam = Camera { x: 1200.0, y: -300.0, z: 0.5 };
         let (px, py) = (90.0, 260.0);
@@ -1628,6 +1717,26 @@ mod tests {
 
     fn groups(maps: &Maps) -> Vec<Vec<String>> {
         maps.gathering.groups().iter().map(|g| g.members.iter().map(|&m| maps.sites[maps.shown[m]].id.clone()).collect()).collect()
+    }
+
+    #[test]
+    fn leaving_discards_an_in_flight_location_reply() {
+        use std::sync::mpsc;
+        let mut maps = Maps::with(vec![]);
+        let (start, started) = mpsc::channel();
+        let (finish, gate) = mpsc::channel();
+        maps.reader = location::Reader::start(move || {
+            start.send(()).unwrap();
+            gate.recv().unwrap();
+            Location::TestFix(HOME)
+        });
+        assert!(!maps.poll());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(maps.wake().is_some());
+        maps.leave();
+        finish.send(()).unwrap();
+        assert!(!maps.tick());
+        assert!(maps.reader.is_none() && maps.fix.is_none() && maps.origin.is_none());
     }
 
     #[test]
@@ -1675,6 +1784,31 @@ mod tests {
             maps.up(x, y + 80., start + Duration::from_millis(100));
             assert!(!maps.styles_open && maps.panned);
         }
+    }
+
+    #[test]
+    fn streamed_cluster_survives_reordering_and_moves_with_its_hit_area() {
+        let mut maps = town();
+        let mut a = maps.sites[maps.shown[0]].place.clone();
+        a.point = HOME;
+        let mut b = a.clone();
+        b.point.lon += 0.0003;
+        let mut c = a.clone();
+        c.point.lon += 0.001;
+        let now = Instant::now();
+        maps.place(vec![a.clone(), b.clone()], HOME);
+        maps.advance(now);
+        let x = maps.seen[0].x;
+        maps.online.showing = true;
+        maps.refresh_pins(vec![c.clone(), b.clone(), a.clone()], HOME);
+        maps.advance(now + Duration::from_millis(32));
+        let target = maps.camera().to_px(maps.gathering.groups()[0].x, 0.).0;
+        assert!(x < maps.seen[0].x && maps.seen[0].x < target);
+        let label = maps.glides[&0].label;
+        assert_eq!((label.from, label.to), (Some(2), 3));
+        maps.refresh_pins(vec![a, b, c], HOME);
+        maps.advance(now + Duration::from_millis(64));
+        assert!(maps.glides[&0].label.weight > label.weight);
     }
 
     #[test]
