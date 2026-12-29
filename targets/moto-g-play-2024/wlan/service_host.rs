@@ -28,6 +28,8 @@ mod hardware {
         pub cell_sync_calls: u32,
         pub cell_route_calls: Vec<i32>,
         pub sockets_online_calls: Vec<u32>,
+        /// What station_net_hostname was last given (ip/client.c keeps it for DHCP).
+        pub hostname: Option<Vec<u8>>,
     }
     impl Default for Fake {
         fn default() -> Self {
@@ -36,7 +38,7 @@ mod hardware {
                 attempts: Vec::new(), stage: 0, signal: (0, 0), gtk_install_seen: false,
                 now: 0, cell_qmi: c_zero_init(), cell_online: false, cell_default: false,
                 cell_clat: false, cell_sync_calls: 0, cell_route_calls: Vec::new(),
-                sockets_online_calls: Vec::new(),
+                sockets_online_calls: Vec::new(), hostname: None,
             }
         }
     }
@@ -76,6 +78,11 @@ mod hardware {
     #[no_mangle]
     extern "C" fn station_net_begin_join(_: *const u8) -> i32 {
         1
+    }
+    #[no_mangle]
+    unsafe extern "C" fn station_net_hostname(name: *const u8, n: u32) {
+        let name = std::slice::from_raw_parts(name, n as usize).to_vec();
+        with(|h| h.hostname = Some(name));
     }
     #[no_mangle]
     extern "C" fn station_net_join_step() -> i32 {
@@ -304,6 +311,7 @@ fn radio(aps: &[AccessPoint]) -> Radio {
         waiting: false,
         result: None,
         cell_gen: 0,
+        named: false,
     }
 }
 fn join(r: &mut Radio, ap: AccessPoint) -> Message {
@@ -540,6 +548,48 @@ fn user_disconnect_cancels_a_deferred_rollback_after_target_failure() {
     complete(&mut r, 10_000);
     assert_eq!(r.connected, 0);
     hardware::with(|h| assert_eq!(h.attempts, [1, 2]));
+}
+
+#[test]
+fn the_name_for_dhcp_is_taken_checked_and_given_up() {
+    let _lock = SERIAL.lock().unwrap();
+    let mut r = radio(&[ap(1, 1, 6)]);
+    // The owner's name (from the Open Runtime) reaches the IP client as sent.
+    assert_eq!(r.dispatch(&wifi_name_message(b"Roses-phone")).value, 11);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(b"Roses-phone".to_vec()));
+    // What is no name is refused, and the client is left with none:
+    // a refused name never leaves an earlier one standing.
+    let mut bad = wifi_name_message(b"Roses-phone");
+    bad.data[5] = b' ';
+    assert_eq!(r.dispatch(&bad).op, INVALID);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
+    bad.value = 33;
+    assert_eq!(r.dispatch(&bad).op, INVALID);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
+    // No name: the client is told there is none.
+    assert_eq!(r.dispatch(&wifi_name_message(b"")).op, OK);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
+}
+
+/// A name is for the join request right after it. A join that comes without
+/// one (the request to tell Radio that the owner dropped the name failed, or
+/// never came) gives the network no name, never the one an
+/// earlier join was given.
+#[test]
+fn a_name_is_used_for_the_join_right_after_it_and_no_other() {
+    let _lock = SERIAL.lock().unwrap();
+    let (a, b) = (ap(1, 1, 6), ap(2, 2, 36));
+    let mut r = radio(&[a, b]);
+    assert_eq!(r.dispatch(&wifi_name_message(b"Roses-phone")).op, OK);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(b"Roses-phone".to_vec()));
+    // The join it was sent for: the client keeps the name.
+    let first = join(&mut r, a);
+    assert_eq!(hardware::with(|h| h.hostname.take()), None);
+    complete(&mut r, 1);
+    assert_eq!(r.dispatch(&first).value, a.profile_id());
+    // Another network, and no name came first: the client is told there is none before the join starts.
+    assert_eq!(join(&mut r, b).op, RADIO_PENDING);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
 }
 
 #[test]

@@ -106,7 +106,7 @@ fn radio_reply_returns_only_to_its_requester() {
 #[test]
 fn wifi_management_is_limited_to_open_runtime() {
     let (mut rt, mut w) = start();
-    for key in [NETWORK, PROFILE, RADIO_TEST, SCAN, WIFI_SECRET, CELLULAR] {
+    for key in [NETWORK, PROFILE, RADIO_TEST, SCAN, WIFI_SECRET, WIFI_NAME, CELLULAR] {
         send(&mut rt, &mut w, WATCH, GET, key, 0);
         send(&mut rt, &mut w, WATCH, EXECUTE, key, 0);
     }
