@@ -74,6 +74,7 @@ REQUIRED_FILES = (
     "tools/roadkill-renderer/renderer.a.gz",
     "tools/roadkill-renderer/renderer.a.sha256",
     "tools/build_initfs.py",
+    "tools/violet_symbols.py",
     "tools/violet_build_cas.py",
     "tools/plain_path.py",
     "tools/font_trim.py",

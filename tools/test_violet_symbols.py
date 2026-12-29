@@ -1,4 +1,6 @@
 """Host-only checks for private symbol storage. Never use a real release folder."""
+import hashlib
+import os
 import struct
 import tempfile
 import unittest
@@ -72,6 +74,74 @@ class ArchiveTests(unittest.TestCase):
             self.vpk.write_bytes(header + b"B" + page[1:] + b"VSG1" + bytes(76))
             with self.assertRaisesRegex(ValueError, "code mismatch"):
                 vs.archive_component(self.elf, self.vpk, "qemu", "aarch32", root=self.root)
+
+    def test_python_sources_are_not_copied(self):
+        for preamble, shift in [("", 1), ("#!/bin/python3 -B\n", 0)]:
+            code = preamble + "raise ValueError('private details')\n"
+            data = vs.python_image(code, root=self.root)
+            key = "python-" + hashlib.sha256(data).hexdigest()
+            recorded = vs.resolve(self.root, key, [shift + 1])
+            self.assertIn("main.py:1 ", recorded)
+            self.assertIn(hashlib.sha256(code.encode()).hexdigest(), recorded)
+            for file in (self.root / key).iterdir():
+                self.assertNotIn(b"private details", file.read_bytes())
+            for line in [0, shift, 3]:
+                with self.assertRaises(ValueError):
+                    vs.resolve(self.root, key, [line])
+
+    def test_js_concatenation_maps_boundary_columns_without_source(self):
+        parts = [("platform-render.js", "abc\n💡".encode()), ("game.js", b"secret();\r\nxy"),
+                 ("target-loop.js", b"loop()")]
+        folder = vs.javascript_map(parts, root=self.root)
+        key = "js-" + hashlib.sha256(b"".join(data for _, data in parts)).hexdigest()
+        self.assertEqual(folder.name, key)
+        self.assertIn("game.js:1:0 ", vs.resolve(self.root, key, [2, 2]))
+        self.assertIn("game.js:2:1 ", vs.resolve(self.root, key, [3, 1]))
+        self.assertIn("target-loop.js:1:0 ", vs.resolve(self.root, key, [3, 2]))
+        self.assertNotIn("secret", (folder / "source.json").read_text())
+        with self.assertRaises(ValueError):
+            vs.resolve(self.root, key, [3, 8])
+        with self.assertRaises(ValueError):
+            vs.javascript_map([("/tmp/secret", b"x")], root=self.root)
+
+    def test_wrong_architecture_before_using_host_tools(self):
+        self.elf.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00")
+        with self.assertRaisesRegex(ValueError, "architecture"):
+            vs.split_elf(self.elf, "aarch32", "app", root=self.root)
+
+    def test_rebuild_uses_only_clean_current_commit_and_fixed_commands(self):
+        commit = "3"*40
+        key = "core-" + "b"*64
+        with patch.object(vs.subprocess, "run") as run:
+            for target, claimed in [("qemu;exit", commit), ("qemu", "HEAD")]:
+                with self.assertRaises(ValueError):
+                    vs.rebuild(target, claimed, key, [1])
+            for reply in [[commit + "\n", " M source"], ["0"*40]]:
+                with patch.object(vs.subprocess, "check_output", side_effect=reply):
+                    with self.assertRaisesRegex(ValueError, "clean checkout"):
+                        vs.rebuild("qemu", commit, key, [1])
+            run.assert_not_called()
+            with patch.object(vs.subprocess, "check_output", side_effect=[commit, "", commit, ""]), \
+                    patch.dict(os.environ, VIOLET_RELEASE="1", VIOLET_SIGN_COMMAND="unused"):
+                with self.assertRaisesRegex(ValueError, "No exact artifact match"):
+                    vs.rebuild("qemu", commit, key, [1])
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["VIOLET_RELEASE"], "0")
+                self.assertNotIn("VIOLET_SIGN_COMMAND", env)
+                self.assertFalse(Path(env["VIOLET_SYMBOL_DIR"]).exists())
+
+    def test_vpk_rebuild_compares_all_bytes_apart_from_signing_trailer(self):
+        payload = struct.pack("<4s5I", b"VPK2", 1, 9, 4, 4, 0) + b"test"
+        one = payload + b"VSG1" + b"a"*76
+        self.vpk.write_bytes(payload + b"VSG1" + b"b"*76)
+        rebuilt = "vpk-" + hashlib.sha256(one).hexdigest()
+        vs.archive(rebuilt, self.elf, {"payload_sha256": hashlib.sha256(payload).hexdigest()}, root=self.root)
+        self.assertEqual(vs.matching_package(self.root, "vpk-" + vs.digest(self.vpk), self.vpk), rebuilt)
+        with self.assertRaisesRegex(ValueError, "Shipped package mismatch"):
+            vs.matching_package(self.root, rebuilt, self.vpk)
+        self.vpk.write_bytes(self.vpk.read_bytes().replace(b"test", b"diff"))
+        with self.assertRaisesRegex(ValueError, "payload differs"):
+            vs.matching_package(self.root, "vpk-" + vs.digest(self.vpk), self.vpk)
 
     def test_private_storage_required(self):
         self.root.mkdir()

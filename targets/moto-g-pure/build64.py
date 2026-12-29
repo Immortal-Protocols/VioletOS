@@ -64,6 +64,7 @@ sys.path.insert(0, str(REPO / "targets/board"))
 sys.path.insert(0, str(REPO / "image/packages"))
 sys.path.insert(0, str(REPO / "tools"))
 sys.path.insert(0, str(REPO / "targets/qemu64"))
+import violet_symbols as symbols
 import violet_toolchain as tc
 
 
@@ -104,7 +105,7 @@ def link_loader(out, work, kernel_elf, probe_stage=None, cores=None):
     def run(command):
         subprocess.run([str(c) for c in command], cwd=work, check=True)
 
-    common = [cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only", "-mstrict-align", "-Oz",
+    common = [cc, *symbols.c_flags(), "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only", "-mstrict-align", "-Oz",
               "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables",
               "-fno-asynchronous-unwind-tables", "-fno-pic", "-ffunction-sections", "-fdata-sections"]
     root_entry = qemu64.symbols(nm, out / "root.elf")["_start"]
@@ -214,7 +215,7 @@ def build(out, stock_path, probe_stage=None):
     ld, objcopy, nm = (qemu64._llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
     stack = module("qemu64_stack_build", REPO / "targets/qemu64/stack.py")
     rustc = stack.find_rustc(boards.ARCHES[ARCH]["rust_target"])
-    common = [cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",
+    common = [cc, *symbols.c_flags(), *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",
               "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
               "-ffunction-sections", "-fdata-sections"]
     platform_include = REPO / "platform/sel4/include"
@@ -340,6 +341,7 @@ def build(out, stock_path, probe_stage=None):
               "places": {k: f"{v:#x}" for k, v in places.items()}}
     (out / "boot.json").write_text(json.dumps(record, indent=2) + "\n")
     print(f"moto64: Image {len(image)} bytes, kernel {len(kernel_data)} of {kernel_span:#x}, supervisor {len(root)} bytes")
+    symbols.system_image(out, "moto", ARCH, kernel, "boot.img")
     print(hashlib.sha256(boot).hexdigest(), out / "boot.img")
     return out
 
