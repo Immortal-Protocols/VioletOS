@@ -3,6 +3,7 @@ import base64
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -163,6 +164,58 @@ class LocalSourceInputsTests(unittest.TestCase):
             self.assertIn("RESTORED CURRENT SOURCE", prompt)
             self.assertNotIn("OLD INSTALLED SOURCE", prompt)
             self.assertIn("OLD INSTALLED SOURCE", (installed / "python/counter/main.py").read_text())
+
+    def serve(self, build):
+        """The events the companion reads for one build request. `build` stands in for build_app_local."""
+        raw = json.dumps({"cmd": "build", "id": 7, "request": "Counter", "lang": "python", "name": "counter"}) + "\n"
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "argv", ["server", "--workspace", tmp]), \
+             patch.object(sys, "stdin", io.StringIO(raw * 2)), patch.object(sys, "stdout", output), \
+             patch.object(server.os, "getpgrp", return_value=123), patch.object(server.os, "getpid", return_value=123), \
+             patch.object(server, "build_app_local", side_effect=build):
+            self.assertEqual(server.main(), 0)
+        return [e for e in map(json.loads, output.getvalue().splitlines()) if e["ev"] == "done"]
+
+    def test_failed_build_sends_its_first_errors_to_the_writer_and_the_card(self):
+        errors = "error[E0308]: mismatched types\n" + "x" * 9000
+        failed = subprocess.CompletedProcess([], 1, json.dumps(
+            {"ok": False, "name": "counter", "error": "mismatched types (src/main.rs line 4)"}), errors)
+        prompts = []
+
+        def answer(port, messages, **kwargs):
+            prompts.append(messages[-1]["content"])
+            return response("import violet"), 0
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(harness, "_call_nano", side_effect=answer), \
+             patch.object(harness.subprocess, "run", return_value=failed):
+            result = harness.build_app_local("Counter", Path(tmp), lang="python", max_repairs=1)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("error[E0308]: mismatched types", prompts[1])
+        self.assertLess(len(prompts[1]), 4300)
+        done = self.serve(lambda *a, **k: result)[0]
+        self.assertTrue(done["summary"].startswith("mismatched types (src/main.rs line 4)\n\nerror[E0308]"))
+
+    def test_missing_toolchain_is_not_written_again(self):
+        failed = subprocess.CompletedProcess([], 1, json.dumps({"ok": False, "error": "Install cargo", "setup": True}), "Install cargo")
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(harness, "_call_nano", return_value=(response("import violet"), 0)) as model, \
+             patch.object(harness.subprocess, "run", return_value=failed):
+            result = harness.build_app_local("Counter", Path(tmp), lang="python", max_repairs=2)
+        self.assertFalse(result.ok)
+        self.assertEqual(model.call_count, 1)
+
+    def test_slow_or_broken_build_is_reported_and_the_server_stays_up(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(harness.subprocess, "run", side_effect=subprocess.TimeoutExpired("build", 1)):
+            ok, _, error, _ = harness._run_agent_build(Path(tmp), "counter")
+        self.assertFalse(ok)
+        self.assertIn("still running", error)
+
+        def broken(*args, **kwargs):
+            raise OSError("disk full")
+        done = self.serve(broken)
+        self.assertEqual([e["ok"] for e in done], [False, False])
+        self.assertIn("disk full", done[1]["summary"])
 
 
 if __name__ == "__main__":

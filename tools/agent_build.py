@@ -27,7 +27,13 @@ Agent's model (llm) are asked of the user the first time the app uses them.
 A folder python/NAME with main.py is a Python app: `build` checks it with this Mac's
 Python 3.12, runs it once against a fake screen with taps across it (errors
 fail the build), and writes it as one #!/bin/python3 file.
+
+A build that fails prints what to fix on stderr (the errors, without the
+warnings around them) and ends with a JSON line too: "ok" false, "error" (the
+first error in one line, for a person), "errors" (how many) and, when this Mac
+lacks a tool and no change to the app can help, "setup" true.
 """
+import contextlib
 import fcntl
 import json
 import os
@@ -59,18 +65,115 @@ CHECK_TAPS = ";".join(f"{x},{y}" for y in (300, 500, 700, 900, 1100, 1300, 1500)
 CHECK_SECONDS = 8
 
 
+class SetupProblem(SystemExit):
+    """This Mac lacks something the build needs: nothing in the app's source can fix it."""
+
+
+# A compiler message starts here: rustc and cargo ("error[E0308]: ..."), clang ("phone.c:3:5: error: ...") and lld.
+MESSAGE = re.compile(r"^(?:(?P<at>[^\s:][^:\n]*):(?P<line>\d+)(?::\d+)?: |(?:ld\.lld|clang(?:-\d+)?): )?"
+                     r"(?:fatal )?(?P<kind>error|warning)(?:\[\w+\])?: (?P<text>.*)$")
+# What cargo says after the errors, or about itself between them.
+CHATTER = re.compile(r"^(?:\s+(?:Compiling|Checking|Building|Finished|Fresh|Blocking|Updating|Locking|Adding|Dirty) |"
+                     r"For more information about |Some errors have detailed explanations|\d+ (?:errors?|warnings?)\b.* generated)")
+COUNTS = re.compile(r"could not compile |aborting due to |linker command failed|build failed, waiting")
+MOST_DIAGNOSTICS = 12_000
+
+
+def shorten(text, limit):
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def diagnose(output, name="", work=None):
+    """A failed build's output as (one line for a person, what to fix, how many errors).
+
+    The errors come first and whole, without warnings or cargo's own lines: cutting the end off the raw output
+    kept the warnings and "could not compile", and lost the errors.
+    """
+    text = output.replace("\r\n", "\n").strip()
+    if work is not None:
+        text = text.replace(f"{work}/", "")
+    if (trace := text.rfind("Traceback (most recent call last):")) >= 0:
+        lines = [line for line in text[trace:].splitlines() if line.strip()]
+        said = next((line for line in reversed(lines) if re.match(r"[A-Za-z_][\w.]*(?::|$)", line)), lines[-1])
+        at = re.findall(rf'File "[^"]*/?{re.escape(name)}(?:/main|\.check)\.py", line (\d+)', text[trace:])
+        summary = shorten(said, 120) + (f" (main.py line {at[-1]})" if at else "")
+        if len(text) > MOST_DIAGNOSTICS:
+            # the error is what a traceback ends with
+            text = text[:1_000] + "\n[output omitted]\n" + text[-(MOST_DIAGNOSTICS - 1_100):]
+        return summary, text, 1
+
+    blocks, current = [], None
+    for line in text.splitlines():
+        if (message := MESSAGE.match(line)):
+            current = (message, [line])
+            blocks.append(current)
+        elif CHATTER.match(line):
+            current = None
+        elif current is not None:
+            current[1].append(line)
+    errors = [(m, "\n".join(lines).rstrip()) for m, lines in blocks if m["kind"] == "error" and not COUNTS.search(m["text"])]
+    if not errors:
+        first = next((line.strip() for line in text.splitlines() if line.strip()), "The build tools gave no reason.")
+        if len(text) > MOST_DIAGNOSTICS:
+            text = text[:9_000] + "\n[output omitted]\n" + text[-2_900:]
+        return shorten(first, 150), text or first, 1
+
+    message, block = errors[0]
+    said = message["text"].strip()
+    # "mismatched types" says little without what rustc writes under the line it points at
+    if (label := re.search(r"^[^\n]*\|[^\n]*?\^+ (\S[^\n]*)$", block, re.M)) and label[1] not in said and len(said) + len(label[1]) < 110:
+        said += ": " + label[1].strip()
+    at, line = message["at"], message["line"]
+    if at is None and (arrow := re.search(r"^\s*--> (.+?):(\d+):\d+$", block, re.M)):
+        at, line = arrow[1], arrow[2]
+    notes = []
+    if at is not None:
+        for own in (f"apps/{name}/", f"python/{name}/"):
+            at = at.split(own, 1)[-1]
+        notes.append(f"{at if not at.startswith('/') else Path(at).name} line {line}")
+    elif (apps := re.findall(r"\bapps/([a-z0-9_-]{1,12})\b", block)) and name not in apps:
+        # cargo reads every app here before it builds one
+        notes.append(f"from another app in this workspace, {apps[0]}")
+    if len(errors) > 1:
+        notes.append(f"and {len(errors) - 1} more error" + ("s" if len(errors) > 2 else ""))
+    summary = shorten(said, 110) + (f" ({', '.join(notes)})" if notes else "")
+
+    kept, size = [], 0
+    for _, block in errors:
+        if kept and size + len(block) > MOST_DIAGNOSTICS - 100:
+            break
+        kept.append(shorten(block, MOST_DIAGNOSTICS - 100))
+        size += len(kept[-1]) + 2
+    if len(kept) < len(errors):
+        kept.append(f"[{len(errors) - len(kept)} more errors not shown; fix these first]")
+    return summary, "\n\n".join(kept), len(errors)
+
+
+def failed(work, name, output, seconds=0.0, **fields):
+    """Report a failed build: what to fix on stderr, then the result line every caller reads."""
+    summary, diagnostics, errors = diagnose(output, name, work)
+    sys.stderr.write(diagnostics + "\n")
+    sys.stderr.flush()
+    print(json.dumps({"ok": False, "name": name, "error": summary, "errors": errors,
+                      "seconds": round(seconds, 1), **fields}))
+    return 1
+
+
 def environment(work, *, target_flags=False):
     arch = build_initfs.arch_of()
     a = build_initfs.ARCHES[arch]
     target = a["target"]
-    rustc, lld = build_initfs.toolchain(target)
+    try:
+        rustc, lld = build_initfs.toolchain(target)
+    except SystemExit as e:
+        raise SetupProblem(e.code) from None
     cargo = tc.find_cargo(rustc, repo=ROOT)
     if cargo is None:
-        raise SystemExit("Install cargo alongside rustc")
+        raise SetupProblem("Install cargo alongside rustc")
     clang = tc.find_llvm_bin("clang", repo=ROOT)
     ar = tc.find_llvm_bin("llvm-ar", repo=ROOT)
     if clang is None or ar is None:
-        raise SystemExit("Install the hermetic toolchain or Android NDK (its clang builds ring)")
+        raise SetupProblem("Install the hermetic toolchain or Android NDK (its clang builds ring)")
     key = target.replace("-", "_")
     env = tc.apply_build_env(
         os.environ,
@@ -276,15 +379,37 @@ def refresh_native_sdk_reference(work):
     updated = text[:start] + json.dumps(str(sdk)) + text[end:]
     if updated == text:
         return
+    replace_manifest(manifest, updated)
+
+
+def replace_manifest(manifest, text):
     with tempfile.NamedTemporaryFile(dir=manifest.parent, delete=False) as out:
         pending = Path(out.name)
         try:
-            out.write(updated.encode())
+            out.write(text.encode())
             out.flush()
             pending.chmod(manifest.stat().st_mode & 0o777)
             pending.replace(manifest)
         finally:
             pending.unlink(missing_ok=True)
+
+
+def skip_native_neighbours(work):
+    """Keep C apps out of the cargo workspace the companion made. apps/* names every folder, and cargo refuses to
+    build any app while one of them has no Cargo.toml."""
+    manifest = Path(work) / "Cargo.toml"
+    if not manifest.is_file() or manifest.is_symlink():
+        return
+    text = manifest.read_text()
+    if not text.startswith("# The Violet Agent's app workspace"):
+        return
+    others = sorted(f"apps/{app.name}" for app in (Path(work) / "apps").iterdir()
+                    if app.is_dir() and not app.name.startswith(".") and not (app / "Cargo.toml").is_file())
+    line = "exclude = [" + ", ".join(map(json.dumps, others)) + "]  # no Cargo.toml: built without cargo\n" if others else ""
+    updated = re.sub(r"(?m)^exclude = \[.*\]  # no Cargo\.toml: built without cargo\n", "", text)
+    updated = re.sub(r'(?m)^members = \["apps/\*"\]\n', lambda m: m[0] + line, updated, count=1)
+    if updated != text:
+        replace_manifest(manifest, updated)
 
 
 def seed_offline_registry(work, source_home=None):
@@ -422,12 +547,10 @@ def build_python(work, name):
     title = (app / "app.txt").read_text().strip() if (app / "app.txt").exists() else name.title()
 
     def fail(text):
-        sys.stderr.write(text[-6000:])
-        print(json.dumps({"ok": False, "name": name, "seconds": round(time.monotonic() - start, 1)}))
-        return 1
+        return failed(work, name, text, time.monotonic() - start, language="python")
 
     if not Path(HOST_PYTHON).exists():
-        return fail(f"Python 3.12 is not installed on this Mac ({HOST_PYTHON})\n")
+        raise SetupProblem(f"Python 3.12 is not installed on this Mac ({HOST_PYTHON})")
     data = out_dir / f"check-data-{name}"
     shutil.rmtree(data, ignore_errors=True)
     data.mkdir()
@@ -489,7 +612,7 @@ def build_c_app(work, name):
     sysroot = tc.find_musl_sysroot(arch, repo=ROOT)
     builtins = tc.find_builtins(arch, clang_bin=clang, repo=ROOT)
     if clang is None or sysroot is None or builtins is None:
-        raise SystemExit("C builds need the shipped clang, musl sysroot and compiler builtins")
+        raise SetupProblem("C builds need the shipped clang, musl sysroot and compiler builtins")
     rustc = env["RUSTC"]
     target = build_initfs.ARCHES[arch]["target"]
     # Compile only reviewed source names. Never invoke the downloaded build.py.
@@ -519,9 +642,7 @@ def build_c_app(work, name):
         result = subprocess.run([str(x) for x in command], cwd=app, env=env,
                                 capture_output=True, text=True)
         if result.returncode:
-            sys.stderr.write(result.stderr[-6000:])
-            print(json.dumps({"ok": False, "name": name, "language": "c"}))
-            return 1
+            return failed(work, name, result.stderr, time.monotonic() - start, language="c")
     elf_check.check({name: out.read_bytes()}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
     out.write_bytes(with_manifest(app, out.read_bytes()))
     title = (app / "app.txt").read_text().strip() if (app / "app.txt").exists() else name.title()
@@ -529,6 +650,23 @@ def build_c_app(work, name):
                       "bytes": out.stat().st_size, "seconds": round(time.monotonic()-start, 1),
                       "arch": arch, "language": "c"}))
     return 0
+
+
+@contextlib.contextmanager
+def compiler_output():
+    """What the compilers a game's recipe starts write to stderr, kept in a file: the recipes do not capture it."""
+    sys.stderr.flush()
+    terminal = os.dup(2)
+    try:
+        with tempfile.TemporaryFile() as said:
+            os.dup2(said.fileno(), 2)
+            try:
+                yield said
+            finally:
+                sys.stderr.flush()
+                os.dup2(terminal, 2)
+    finally:
+        os.close(terminal)
 
 
 def build_game_app(work, name, game):
@@ -541,18 +679,24 @@ def build_game_app(work, name, game):
         raise SystemExit("Native game requires AArch64")
     clang = tc.find_llvm_bin("clang", repo=ROOT)
     if clang is None:
-        raise SystemExit("Native game needs the shipped LLVM toolchain")
+        raise SetupProblem("Native game needs the shipped LLVM toolchain")
     toolchain = Path(clang).parent.parent
     out = work / "target" / game / name
-    if game == "west3d":
-        import west3d_build
-        elf = west3d_build.build(app, out, toolchain)
-    elif game == "dead-west":
-        import deadwest_build
-        elf = deadwest_build.build(app, out, toolchain)
-    else:
-        import roadkill_build
-        elf = roadkill_build.build(app, out, toolchain, ROOT / "tools/roadkill-renderer/renderer.a")
+    with compiler_output() as said:
+        try:
+            if game == "west3d":
+                import west3d_build
+                elf = west3d_build.build(app, out, toolchain)
+            elif game == "dead-west":
+                import deadwest_build
+                elf = deadwest_build.build(app, out, toolchain)
+            else:
+                import roadkill_build
+                elf = roadkill_build.build(app, out, toolchain, ROOT / "tools/roadkill-renderer/renderer.a")
+        except subprocess.CalledProcessError as e:
+            said.seek(0)
+            e.stderr = said.read() or None
+            raise
     info = elf_check.inspect(elf.read_bytes())
     if info is None or elf_check.problems(info) or not info["pie"]:
         raise SystemExit("Native game output failed the VioletOS loader check")
@@ -619,6 +763,7 @@ def build(work, name):
     if not is_rust:
         raise SystemExit(f"no app at {app} (make python/{name}/main.py, or apps/{name}/Cargo.toml and src/main.rs)")
     refresh_native_sdk_reference(work)
+    skip_native_neighbours(work)
     seed_offline_registry(work)
     seed_trusted_registry_lock(work)
     cargo, env, arch = environment(work, target_flags=True)
@@ -630,18 +775,14 @@ def build(work, name):
                        cwd=work, env=env, capture_output=True, text=True)
     seconds = round(time.monotonic() - start, 1)
     if r.returncode:
-        sys.stderr.write(r.stderr[-6000:])
-        print(json.dumps({"ok": False, "name": name, "seconds": seconds}))
-        return 1
+        return failed(work, name, r.stderr, seconds)
     out = work / "target" / target / "agent" / name
     # The same gate as the system image: a position-independent program the
     # phone's loader takes (W^X, code in its own pages, relocations it can apply).
     try:
         elf_check.check({name: out.read_bytes()}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
     except SystemExit as e:
-        sys.stderr.write(f"{e}\n")
-        print(json.dumps({"ok": False, "name": name, "seconds": seconds}))
-        return 1
+        return failed(work, name, str(e), seconds)
     if (app / build_initfs.MANIFEST).exists():
         # Cargo's own output stays as it is; the phone gets the program with its manifest.
         packed = work / "target/agent-out" / name
@@ -649,9 +790,7 @@ def build(work, name):
         try:
             packed.write_bytes(with_manifest(app, out.read_bytes()))
         except SystemExit as e:
-            sys.stderr.write(f"{e}\n")
-            print(json.dumps({"ok": False, "name": name, "seconds": seconds}))
-            return 1
+            return failed(work, name, str(e), seconds)
         out = packed
     title = (app / "app.txt").read_text().strip() if (app / "app.txt").exists() else name.title()
     print(json.dumps({"ok": True, "name": name, "title": title, "path": str(out), "bytes": out.stat().st_size, "seconds": seconds,
@@ -698,7 +837,23 @@ def main(args=None):
     if len(args) < 2:
         raise SystemExit("usage: agent_build.py build NAME [DIR]")
     work = Path(args[2]).resolve() if len(args) > 2 else Path(os.environ.get("VIOLET_AGENT_WORKSPACE", Path.cwd())).resolve()
-    return build(work, args[1])
+    return build_reported(work, args[1])
+
+
+def build_reported(work, name):
+    """`build`, where a refusal or a tool that broke also ends with the result line, not only a message."""
+    start = time.monotonic()
+    try:
+        return build(work, name)
+    except SystemExit as e:
+        if e.code is None or isinstance(e.code, int):
+            raise
+        return failed(work, name, str(e.code), time.monotonic() - start, **({"setup": True} if isinstance(e, SetupProblem) else {}))
+    except Exception as e:
+        said = getattr(e, "stderr", None) or getattr(e, "output", None) or f"{type(e).__name__}: {e}"
+        if isinstance(said, bytes):
+            said = said.decode(errors="replace")
+        return failed(work, name, said, time.monotonic() - start)
 
 
 if __name__ == "__main__":

@@ -656,6 +656,22 @@ enum MacChatHost {
         c.recordTurnTool("emulator_apps_build", app: "ledger")
         c.placeToolBuilds()
         same(c.builds.count, 2, "no handset: no card")
+
+        // a build that failed has a card that says why, unless the same turn went on to build the app
+        let why = BuildFailure(summary: "mismatched types (src/main.rs line 4)", diagnostics: "error[E0308]: mismatched types")
+        c.recordBuild("ledger", failure: why, built: false)
+        c.recordBuild("tuner", failure: why, built: false)
+        c.recordBuild("tuner", failure: nil, built: false)
+        c.recordBuild("ledger", failure: nil, built: true)
+        c.placeFailedToolBuilds()
+        same(c.builds.count, 3, "one card, for the app still broken; a refused tool changes nothing")
+        let failed = c.builds[2]
+        same(failed.name, "tuner", "its app")
+        same(failed.status, .failed, "failed")
+        same(failed.detail, why.card, "and the errors")
+        same(card(failed.id, in: c.unifiedItems)?.detail, why.card, "shown in the chat")
+        c.placeFailedToolBuilds()
+        same(c.builds.count, 3, "said once")
     }
 
     /// A successful local writer supplies the exact inputs it built, then its artifact in that workspace.

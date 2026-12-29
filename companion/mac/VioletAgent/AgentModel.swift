@@ -702,6 +702,12 @@ final class AgentModel: ObservableObject {
         var install: (ok: Bool, text: String, title: String?)?
         var previewInstall: PreviewBuildConfirmation.Receipt?
         var historyOutputs: [String: PreviewToolBuild] = [:]
+        /// the last build that failed, until the same app builds
+        var failure: (name: String, why: BuildFailure)?
+        mutating func record(_ name: String, failure why: BuildFailure?, built: Bool) {
+            if let why { failure = (name, why) }
+            else if built, failure?.name == name { failure = nil }
+        }
         var voiceWorkspace: BuildCardHistory.VoiceWorkspace?
         var localInputs: BuildCardHistory.Snapshot?
         var phoneInstallAttempted = false
@@ -717,6 +723,8 @@ final class AgentModel: ObservableObject {
     private var building: Build?
     private var pendingBuildLink: (label: String, url: String)?
     private var builderReply = ""
+    /// the errors behind a failed build's card, by task: the voice server's result is spoken, so it carries none
+    private(set) var buildFailures: [Int: BuildFailure] = [:]
     @Published private(set) var missionBook = MissionBook()
     var missionBuilds: [MissionBuild] { missionBook.jobs }
     /// what the builder said it did for each mission build, as it went (the build's steps on the Mac)
@@ -2435,6 +2443,11 @@ final class AgentModel: ObservableObject {
             guard let self, let builder, self.builder === builder else { return }
             self.builderReply = text
         }
+        // `./build NAME` in the builder's shell, which is how it builds in a workspace
+        (builder as? Codex)?.onCommand = { [weak self, weak builder] output in
+            guard let self, let builder, self.builder === builder, let ran = BuildFailure.shell(output) else { return }
+            self.building?.record(ran.name, failure: ran.failure, built: ran.failure == nil)
+        }
         builder.onProgress = { [weak self, weak builder] p in
             guard let self, let builder, self.builder === builder, let b = self.building else { return }
             self.log("builder: \(p)")
@@ -2617,6 +2630,10 @@ final class AgentModel: ObservableObject {
                     }
                     await MainActor.run {
                         if let buildID, self.building?.id == buildID {
+                            if tool == "emulator_apps_build", let package = normalizedArgs["name"] as? String {
+                                self.building?.record(package, failure: BuildFailure(toolResponse: result),
+                                                      built: result["success"] as? Bool == true)
+                            }
                             if let package = normalizedArgs["name"] as? String,
                                let output = PreviewToolBuild.result(result, package: package)?.build {
                                 self.building?.historyOutputs[package] = output
@@ -2926,6 +2943,12 @@ final class AgentModel: ObservableObject {
         guard let result = localCompletion, !localInstallPending else { return }
         localCompletion = nil
         builderReply = result.summary
+        if !result.ok, let split = result.summary.range(of: "\n\n") {
+            // one line, then the errors (violet_builder/server.py): the line is spoken, the errors go on the card
+            builderReply = BuildFailure.spoken
+            building?.failure = ("", BuildFailure(summary: String(result.summary[..<split.lowerBound]),
+                                                  diagnostics: String(result.summary[split.upperBound...])))
+        }
         buildEnded(result.ok, expectsInstall: result.ok)
     }
 
@@ -3541,6 +3564,7 @@ final class AgentModel: ObservableObject {
         }
         idleBuilder?.cancel()
         builderReply = ""
+        buildFailures[task] = nil   // (the voice server counts its tasks from one again when it restarts)
         cardSent.remove(task)
         installedTaskApps.removeValue(forKey: task)
         guard let choice = PhoneBuilderRoute.choice(selected: backendKind.rawValue,
@@ -3817,6 +3841,7 @@ final class AgentModel: ObservableObject {
         host.buildServices.builds.finish(b.id)
         idleBuilder?.cancel()
         if let mission = b.mission {
+            if let failure = b.failure { builderReply = "It didn’t build: " + failure.why.summary }
             finishMissionBuild(mission)
             reapBuilder()
             if refreshBuilderAfterBuild {
@@ -3860,6 +3885,11 @@ final class AgentModel: ObservableObject {
         else if let preview { logOutcomes.append(preview.text) }
         else if expectsInstall { logOutcomes.append("Installation was not confirmed.") }
         if !reply.isEmpty { logOutcomes.append(reply) }
+        if status == "failed", let failure = b.failure {
+            logOutcomes.append("Build error: \(failure.why.summary)")
+            // (kept before the voice server says the task ended, which is when its card is drawn again)
+            buildFailures[b.task] = failure.why
+        }
         let logSummary = logOutcomes.joined(separator: " ")
 
         let spoken: String
@@ -3890,6 +3920,8 @@ final class AgentModel: ObservableObject {
             spoken = Self.stripURLs(install.text)
         } else if !cleanReply.isEmpty {
             spoken = cleanReply
+        } else if status == "failed", b.failure != nil {
+            spoken = BuildFailure.spoken
         } else if !ok {
             spoken = "The builder stopped before finishing."
         } else if expectsInstall {
