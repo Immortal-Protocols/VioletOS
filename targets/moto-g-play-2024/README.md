@@ -107,6 +107,9 @@ build/sel4/fogona/fogona-host status
 Wi-Fi counters below. When an image does not reach Home, where that is turned on,
 build it as a [test image](#usb-access) to read its log and faults.
 
+`fogona-host on-battery SECONDS` measures the phone's own draw with the cable in
+(0 ends it; [what it found](../../services/power/README.md#the-moto-g-play-2024-with-the-screen-off)).
+
 For Wi-Fi trials, use `fogona-host wifi-health`. It requests only the radio
 stage, last AP disconnect reason, modem state change count, packet counters, per-boot totals for each event type, and
 the last 16 Wi-Fi events. Totals continue accumulating after older events

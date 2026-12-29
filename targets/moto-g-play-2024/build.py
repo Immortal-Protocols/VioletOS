@@ -119,6 +119,7 @@ def kernel_source(parent, out):
             REPO / "kernel/sel4/aarch64/linux-svc.patch",
             REPO / "kernel/sel4/aarch64/ellis-timer.patch",
             HERE / "fogona-reset.patch",
+            HERE / "fogona-idle-tick.patch",
         )
     ]
     key = hashlib.sha256(parent.KERNEL[2].encode("ascii"))
@@ -142,7 +143,7 @@ def kernel_source(parent, out):
 
 
 def build_kernel(out, timeout_sec=0, cores=8):
-    """Build seL4 17.0.0 AArch64 for fogona with linux-svc + ellis-timer + fogona-reset patches."""
+    """Build seL4 17.0.0 AArch64 for fogona with linux-svc + ellis-timer + fogona-reset + fogona-idle-tick patches."""
     refuse_release_options(os.environ, timeout_sec=timeout_sec)
     parent = module("violet_kernel_build", REPO / "kernel/sel4/build.py")
     clang_bin = tc.find_llvm_bin("clang", repo=REPO)

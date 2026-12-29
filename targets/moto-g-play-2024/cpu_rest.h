@@ -8,13 +8,14 @@
  * so with the screen off the clusters would sit at the top point's voltage
  * all night. Power says when the phone rests (the screen off and no wake
  * lock held: telemetry word FG_POWER_REST, targets/moto-g-play-2024/power.rs
- * `publish`); the clusters then take the middle point, the one a warm
- * cluster already runs at, and the top again the moment it does not. */
+ * `publish`); the clusters then take the lowest point, and the top again the
+ * moment it does not. Measured on the phone without the radio: 168 mA there,
+ * 184 at the middle point (services/power/README.md). */
 enum { FG_POWER_REST = 18 };
 
 static inline unsigned fg_osm_target(unsigned lut_len, unsigned level, unsigned rest) {
-  if (lut_len <= 1u || level >= 2u) return 0u;
-  if (level == 1u || rest) return lut_len / 2u;
+  if (lut_len <= 1u || level >= 2u || rest) return 0u;
+  if (level == 1u) return lut_len / 2u;
   return lut_len - 1u;
 }
 

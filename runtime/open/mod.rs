@@ -3449,8 +3449,9 @@ impl Runtime {
         }
         // Deadlines from the wait set, and the waits looked at every pass
         // (waitset.rs): never a walk over every thread.
+        let dozes = self.dozes(now);
         if let Some(d) = self.waits.next_deadline() {
-            wake = wake.min(d);
+            wake = wake.min(if dozes { waitset::doze(d) } else { d });
         }
         if self.waits.pending() {
             wake = now; // touches from this pass: look again before sleeping
@@ -3463,7 +3464,7 @@ impl Runtime {
                 Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
                 Wait::Yield => wake = now,
                 w if !polled(app, w) => {}
-                _ => wake = wake.min(now + 2_000_000),
+                _ => wake = wake.min(if dozes { waitset::doze(now + 1) } else { now + 2_000_000 }),
             }
         }
         if let Some(t) = self.signal_wake(now) {

@@ -295,19 +295,19 @@ fn fogona_clusters_leave_the_top_point_while_the_phone_rests() {
     assert_eq!(m.sleep(&mut board, 200), Ok(1 << power::KIND_AUDIO));
     assert_eq!(point(&mut m, &mut board, 200), LUT - 1, "a wake lock is held");
     m.lock(&mut board, 22, power::KIND_AUDIO, false, 300).unwrap();
-    assert_eq!(point(&mut m, &mut board, 300), LUT / 2, "the screen off and nothing held");
+    assert_eq!(point(&mut m, &mut board, 300), 0, "the screen off and nothing held");
     // A lock taken while it rests (a service's: an app gets none then) ends the rest.
     m.lock(&mut board, 22, power::KIND_AUDIO, true, 400).unwrap();
     assert_eq!(point(&mut m, &mut board, 400), LUT - 1);
     m.lock(&mut board, 22, power::KIND_AUDIO, false, 500).unwrap();
-    assert_eq!(point(&mut m, &mut board, 500), LUT / 2);
+    assert_eq!(point(&mut m, &mut board, 500), 0);
     assert!(m.wake(&mut board));
     assert_eq!(point(&mut m, &mut board, 600), LUT - 1, "the screen is on again");
 
     // Heat still wins, and a one-point table has nowhere to go.
     for rest in [0, 1] {
         unsafe {
-            assert_eq!(violet_fogona_osm_target(LUT, 1, rest), LUT / 2);
+            assert_eq!(violet_fogona_osm_target(LUT, 1, rest), if rest == 0 { LUT / 2 } else { 0 });
             assert_eq!(violet_fogona_osm_target(LUT, 2, rest), 0);
             assert_eq!(violet_fogona_osm_target(1, 0, rest), 0);
             assert_eq!(violet_fogona_osm_target(0, 0, rest), 0);

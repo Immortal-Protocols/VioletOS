@@ -46,6 +46,8 @@ enum {
   TK_FREEZE_MS = 500,
   // except waits shorter than this: a process polling a device mid-work.
   TK_HOLD_MIN_MS = 3,
+  // At rest (Moto G Play) idle loops wake together, this often.
+  TK_REST_MS = 40,
   // The guard (timekeeper.h): the priority every process and app thread
   // runs at without MCS, how late the timer may be before it kicks, and
   // health checks in a row stuck in its first WFI before it yields instead.
@@ -105,13 +107,20 @@ static void tk_main(void) {
     fogona_usb_tick((unsigned)badge);
 #endif
     unsigned long long now = tk_now(), next = 0;
+#ifdef VIOLET_FOGONA
+    // Audio, Launcher and Camera only look whether there is something to do.
+    extern unsigned fogona_resting(void);
+    tk_rest(&tk, 1u << AUDIO | 1u << LAUNCHER | 1u << CAMERA, fogona_resting() ? TK_REST_MS * tk_per_ms : 0);
+#endif
     unsigned fire = tk_scan(&tk, now, badge & ((1u << TK_CLIENTS) - 1), &next);
     for (unsigned i = 0; fire; i++, fire >>= 1)
       if ((fire & 1) && tk_notify[i]) tk_signal(tk_notify[i]);
     // The timer is level-triggered: move it on before taking the interrupt again.
     unsigned value = tk_timer_value(now, next);
 #ifdef VIOLET_FOGONA
-    unsigned fg_max = 5u * tk_per_ms;
+    // USB has no interrupt here: its worker is woken from this loop.
+    extern unsigned fogona_usb_wait_ms(void);
+    unsigned fg_max = fogona_usb_wait_ms() * tk_per_ms;
     if (fg_max && (!value || value > fg_max)) value = fg_max;
 #endif
     tk_program(value);

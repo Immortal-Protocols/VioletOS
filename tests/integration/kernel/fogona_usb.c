@@ -3,6 +3,10 @@
 unsigned violet_fogona_usb_priority(unsigned timekeeper_ready, unsigned polling_priority) {
   return fg_usb_priority(timekeeper_ready, polling_priority);
 }
+int violet_fogona_usb_due(unsigned long long now, unsigned long long woken, unsigned long long event,
+                          unsigned long long hz, unsigned rest) {
+  return fg_usb_due(now, woken, event, hz, rest);
+}
 // The shipped hold on the CPU clusters' operating point (cpu_rest.h).
 #include "cpu_rest.h"
 unsigned violet_fogona_osm_target(unsigned lut_len, unsigned level, unsigned rest) {

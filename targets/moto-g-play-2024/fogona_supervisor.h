@@ -358,6 +358,8 @@ static unsigned long long fg_trial_pet;
 #endif
 static seL4_CPtr fg_usb_thread, fg_usb_notify;
 static volatile unsigned fg_usb_polls;
+static volatile unsigned long long fg_usb_event; /* when the controller last had one (usb_schedule.h) */
+static unsigned long long fg_usb_woken;
 static struct fg_trace fg_previous;
 static volatile struct fg_trace *const fg_trace =
     (volatile struct fg_trace *)(FG_VA_LOG + FG_TRACE_OFFSET);
@@ -727,6 +729,11 @@ static struct fg_gpu_thermal_sample fg_gpu_thermal_sample_now(void) {
 #endif
 
 
+/* Of Power's page (telemetry.rs). */
+#define FG_POWER_SAMPLES 17u
+#define FG_POWER_MAH 19u
+#define FG_POWER_ON_BATTERY 20u
+#define FG_POWER_ON_BATTERY_LEFT 21u
 #ifdef FOGONA_GPU_GOVERNOR
 #ifndef FOGONA_VULKAN
 #error The GPU governor is in the Vulkan build
@@ -739,11 +746,6 @@ static struct fg_gpu_thermal_sample fg_gpu_thermal_sample_now(void) {
  * loader read (loader/gpu.c). */
 #define FG_GG_STATE (FG_VA_GPU_HANDOFF + 0x480u)
 #define FG_GG_GRADE (FG_VA_GPU_HANDOFF + 0x4c0u)
-/* Of Power's page (telemetry.rs). */
-#define FG_POWER_SAMPLES 17u
-#define FG_POWER_MAH 19u
-#define FG_POWER_ON_BATTERY 20u
-#define FG_POWER_ON_BATTERY_LEFT 21u
 static volatile unsigned *fg_gc_page;
 static struct fg_gc fg_gc_state;
 static struct fg_gv fg_gv_state;
@@ -899,6 +901,9 @@ static void fogona_thermal_guard(void) {
   if (!fg_cpu_guard_due(fg_therm_last_tick, now, hz, fg_cpu_rest, rest)) return;
   fg_therm_last_tick = now;
   fg_cpu_rest = rest;
+#ifdef FOGONA_WLAN_LOADER
+  if (fg_wlan_status) fg_rest_handoff(fg_wlan_status)->rest = rest; /* for Radio, which has no page of Power's */
+#endif
 
   int big_mc = 0, little_mc = 0;
   if (fg_tsens_big_max_mc(&big_mc))
@@ -1319,6 +1324,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "audio_errors ", fg_wlan_status->audio_errors);
 #endif
     p = fg_append_kv(dst, p, cap, "wifi_stage   ", fg_wlan_status->stage);
+    p = fg_append_kv(dst, p, cap, "wifi_power_save ", fg_rest_handoff(fg_wlan_status)->power_save);
     p = fg_append_kv(dst, p, cap, "wifi_detail  ", fg_wlan_status->detail);
     p = fg_append_str(dst, p, cap, "wifi_event    ");
     for (unsigned i = 0; i < sizeof(fg_wlan_status->last_event) && p < cap; i++) {
@@ -1687,6 +1693,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
     p = fg_append_kv(dst, p, cap, "disp_bl      ",
                      ((unsigned long)fg_disp_status[443] << 32) | fg_disp_status[444]);
+    p = fg_append_kv(dst, p, cap, "disp_panel   ", fg_disp_status[450]);
     p = fg_append_kv(dst, p, cap, "mdss_zc      ",
                      ((unsigned long)fg_disp_status[441] << 32) | fg_disp_status[442]);
     /* (9 Dec, night) the beam: writes with none to read (high), waits for it that ran out (middle), prints
@@ -2247,6 +2254,7 @@ static void fg_install_out_done(void) {
 static void fg_dwc3_poll(void) {
   if (!fg_usb_ready) return;
   unsigned cnt = fg_rd32(FG_R_GEVNTCOUNT) & 0xfffcu;
+  if (cnt >= 4u) fg_usb_event = vm_counter();
   while (cnt >= 4u) {
     __asm__ volatile("dsb sy" ::: "memory");
     unsigned ev = fg_evt_buf[fg_evt_pos >> 2];
@@ -2368,6 +2376,11 @@ static void fg_dwc3_poll(void) {
 
 static volatile unsigned long long fg_boot_start;
 
+/* The timekeeper's: whether the phone rests (cpu_rest.h), and how long the USB
+ * worker may go without a look. A timed build pets its watchdog from here. */
+unsigned fogona_resting(void) { return fg_cpu_rest; }
+unsigned fogona_usb_wait_ms(void) { return VIOLET_FOGONA_TIMEOUT_SEC > 0 ? FG_USB_IDLE_MS : fg_usb_wait(fg_cpu_rest); }
+
 void fogona_usb_tick(unsigned badge) {
   fg_tk_ticks++;
   for (unsigned bits = badge & ((1u << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctz(bits)]++;
@@ -2402,7 +2415,11 @@ void fogona_usb_tick(unsigned badge) {
     __asm__ volatile("dsb sy" ::: "memory");
   }
 #endif
-  if (fg_usb_notify) tk_signal(fg_usb_notify);
+  unsigned long long now_usb = vm_counter(), hz_usb = vm_counter_frequency();
+  if (fg_usb_notify && fg_usb_due(now_usb, fg_usb_woken, fg_usb_event, hz_usb, fg_cpu_rest)) {
+    fg_usb_woken = now_usb;
+    tk_signal(fg_usb_notify);
+  }
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
   if (fg_boot_start) {
     unsigned long long hz = vm_counter_frequency();

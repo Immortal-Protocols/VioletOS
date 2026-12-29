@@ -104,6 +104,19 @@ fn the_app_in_front_freezes_while_the_screen_is_off() {
     assert_eq!(w.state(music), State::Foreground);
 }
 
+/// With the screen off the loop looks after its timeouts on shared moments (waitset.rs `doze`):
+/// never early, at most 20 ms late, and what is due close together on one pass.
+#[test]
+fn a_dozing_loop_rounds_deadlines_up_to_shared_moments() {
+    use crate::open::waitset::doze;
+    const MS: u64 = 1_000_000;
+    for due in [1, 19 * MS, 20 * MS, 20 * MS + 1, 1_234_567_891] {
+        assert!(doze(due) >= due && doze(due) - due < 20 * MS);
+    }
+    assert_eq!((doze(41 * MS), doze(59 * MS), doze(60 * MS)), (60 * MS, 60 * MS, 60 * MS));
+    assert_eq!(doze(u64::MAX) / MS, u64::MAX / MS, "no deadline stays none");
+}
+
 #[test]
 fn the_child_of_the_app_in_front_is_never_frozen() {
     let mut w = phone();

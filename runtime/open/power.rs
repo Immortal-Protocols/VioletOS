@@ -80,6 +80,23 @@ impl Runtime {
         }
     }
 
+    /// The screen is off and nothing that runs has anything going that a
+    /// person hears or waits for: no sound, microphone, camera or Bluetooth
+    /// open, no upload, no wake lock. Home, the agent and the top edge run on
+    /// with the screen off, each on short timeouts of its own, and the agent
+    /// always waits on a socket, which nothing signals: together they kept
+    /// this loop at 900 wake-ups a second all night.
+    pub(super) fn dozes(&self, now: u64) -> bool {
+        use super::device::Kind::*;
+        self.power.asleep
+            && !self.apps.iter().enumerate().any(|(i, app)| {
+                let Some(app) = app.as_ref().filter(|a| a.life.state != super::lifecycle::State::Frozen) else { return false };
+                super::powerctl::holds(app.pid, now)
+                    || app.fds.iter().flatten().any(|f| matches!(f.borrow().kind, Audio { .. } | Mic { revoked: false, .. } | Camera { .. } | Hci { .. } | Bluetooth { .. } | UsbSerial { .. }))
+                    || self.tx_stats.iter().flatten().any(|t| t.index == i && t.pid == app.pid && t.pending > 0)
+            })
+    }
+
     /// When the loop must run next for the key (`next_wake`, while the
     /// screen is off and its other polls are slow): soon for Power's answer
     /// to the question that is out, else when the next one is due. Power

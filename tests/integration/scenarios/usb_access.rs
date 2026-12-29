@@ -17,6 +17,7 @@ extern "C" {
     fn violet_fogona_usb_lift(sample: u32, word: u32, test: bool) -> u32;
     fn violet_fogona_usb_touched(last: u32, next: u32, test: bool) -> i32;
     fn violet_fogona_usb_test_image() -> i32;
+    fn violet_fogona_usb_due(now: u64, woken: u64, event: u64, hz: u64, rest: u32) -> i32;
     fn violet_fogona_usb_health(dst: *mut u8, cap: u32, word: u32, faults: bool) -> u32;
 }
 const REFUSE: i32 = 0;
@@ -556,6 +557,24 @@ extern "C" {
     fn violet_fogona_ep0_end(ep: u32);
     fn violet_fogona_ep0_stuck(idle: bool) -> bool;
     fn violet_fogona_ep0_needs_empty(sent: u32, asked: u32) -> bool;
+}
+
+/// How often the USB worker looks (targets/moto-g-play-2024/usb_schedule.h): on every pass while a
+/// computer talks, every 5 ms otherwise, and every 40 with the screen off.
+#[test]
+fn fogona_usb_looks_less_often_when_nobody_talks_and_least_at_rest() {
+    const HZ: u64 = 19_200_000;
+    const MS: u64 = HZ / 1000;
+    let due = |now, woken, event, rest| unsafe { violet_fogona_usb_due(now, woken, event, HZ, rest) } != 0;
+    let at = 100 * HZ;
+    for rest in [0, 1] {
+        // a computer that spoke 999 ms ago is answered at once, rest or not; one second ago, not
+        assert!(due(at, at, at - 999 * MS, rest));
+        assert!(!due(at, at, at - 1000 * MS, rest));
+        assert!(!due(at, at, 0, rest)); // never heard from
+    }
+    let first = |rest| (0..100).find(|&ms| due(at + ms * MS, at, 0, rest)).unwrap();
+    assert_eq!((first(0), first(1)), (5, 40));
 }
 
 /// The Moto G Play's control endpoint (targets/moto-g-play-2024/usb_ep0.h): a request the

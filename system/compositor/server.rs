@@ -1283,6 +1283,7 @@ impl Display {
             self.revoke_screen_share(true);
             self.settle(hw, now);
             hw.scanout_commit();
+            hw.set_panel(false);
             return Message::result(0);
         }
         if m.op != EXECUTE || m.key != PRESENT || !is_app(m.value) {
@@ -1934,6 +1935,7 @@ impl Display {
         let was_off = self.off;
         self.focus(m.value & SYNC_FOCUSED != 0 && !asleep);
         if was_off && !self.off {
+            hw.set_panel(true);
             hw.set_brightness(self.brightness);
         }
         self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
