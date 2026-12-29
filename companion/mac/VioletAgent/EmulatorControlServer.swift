@@ -40,7 +40,6 @@ final class EmulatorControlServer: @unchecked Sendable {
     private static let maxHeaderBytes = 64 * 1024
     private static let maxBodyBytes = 24 * 1024 * 1024
     private static let maxCPIOBytes = EmulatorCPIO.maxArchiveBytes
-    private static let maxBundleBytes = 128 * 1024 * 1024
     private static let maxOSImageBytes = 256 * 1024 * 1024
     private static let maxClientSlots = 64
 
@@ -720,7 +719,7 @@ final class EmulatorControlServer: @unchecked Sendable {
                !bPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let canonical = try CapabilityPathValidator.validateReadableFile(
                     at: bPath,
-                    maxBytes: Self.maxBundleBytes,
+                    maxBytes: PreviewInstallPayload.maxBundleBytes,
                     context: pathCtx,
                     label: "bundlePath"
                 )

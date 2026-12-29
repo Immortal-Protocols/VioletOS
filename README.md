@@ -365,7 +365,7 @@ The older suites (`test-open`, `test-audio`, `test-memory`, `test-wifi-app`, `te
 
 ## Continuous integration
 
-[GitHub Actions](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/ci.yml) runs on pull requests, pushes to `main` and branch pushes in forks. Linux builds the 32-bit image and runs 20 core host groups including the [daily release](docs/daily-releases.md) checks. macOS runs nine companion groups and boots AArch64 once to open Settings from Home and check the touch and watchdog fixtures.
+[GitHub Actions](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/ci.yml) runs on pull requests, pushes to `main` and branch pushes in forks. Linux builds the 32-bit image and runs 20 core host groups including the [daily release](docs/daily-releases.md) checks. macOS runs nine companion groups and boots AArch64 once to open Settings from Home and check the touch and watchdog fixtures. Each run starts from the build results of the last run on `main`.
 
 The presubmit list is fixed. The job log lists selected groups. Build prerequisites count separately in the final summary.
 

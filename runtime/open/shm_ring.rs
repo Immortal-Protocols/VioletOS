@@ -110,6 +110,14 @@ pub const H2G_OFF_LARGE_ACK: usize = 0x20;
 /// The host acknowledges a large reply only after copying its bytes.
 pub const H2G_FLAG_LARGE_ACK: u32 = 1;
 
+/// Preview waits 15 seconds for BEGIN. If that reply is lost, the sender
+/// never sends a chunk or an abort. Only a new BEGIN checks this deadline:
+/// a slow first chunk is still valid and an upload with data never expires.
+pub fn install_in_progress(began_ns: u64, written: u32, now_ns: u64) -> bool {
+    const BEGIN_TIMEOUT_NS: u64 = 15_000_000_000;
+    written != 0 || now_ns.saturating_sub(began_ns) < BEGIN_TIMEOUT_NS
+}
+
 /// One shared large response buffer per session. Acknowledging hosts hold the
 /// command reader at its current tail while they copy a large reply.
 pub struct LargeResponse {

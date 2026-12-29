@@ -4,6 +4,14 @@
 #include "mcs.h"
 #include "watch.h"
 
+/* Seconds since 1970 when this image was built (image/packages/build.py): the
+   commit's time. Here and not in the Rust, so that a new commit relinks the
+   Open Runtime instead of compiling it again. */
+#ifndef VIOLET_BUILD_EPOCH
+#define VIOLET_BUILD_EPOCH 1795000000ull
+#endif
+unsigned long long open_build_epoch(void) { return VIOLET_BUILD_EPOCH; }
+
 int open_retype(unsigned untyped, unsigned type, unsigned bits, unsigned root, unsigned slot) {
   return seL4_Untyped_Retype(untyped, type, bits, root, 0, 0, slot, 1);
 }

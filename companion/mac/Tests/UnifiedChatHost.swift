@@ -98,12 +98,21 @@ enum UnifiedChatHost {
         let third = try InstalledPythonSources.record(package: "opaltap", data: original, workspace: root)
         try check(read(second.working) == "user's unsaved source" && third.workingChanged, "install preserves unsaved source changes and reports conflict")
         try check(third.data == original, "installed source remains exact even while working source differs")
+        let bundle = root.appendingPathComponent("target/vbdl/opaltap")
+        let draft = InstalledPythonSources.promotionFiles(package: "opaltap", installedWorkspace: root,
+                                                         isVBDL: true, artifact: bundle, workspace: root)
+        try check(draft?.artifact == bundle && draft?.workspace == root, "a replacement bundle keeps its own artifact and workspace")
+        let python = InstalledPythonSources.promotionFiles(package: "opaltap", installedWorkspace: root,
+                                                          isVBDL: false, artifact: third.working, workspace: root)
+        try check(python?.artifact == third.artifact && python?.workspace == third.workspace, "the prior Python revision remains intact")
         let artifact = original + Data([0xFF, 0, 0, 86, 77, 70, 49])
         let enveloped = try InstalledPythonSources.record(package: "manifest", data: artifact, program: original, manifest: "allow audio", workspace: root)
         try check((try Data(contentsOf: enveloped.artifact)) == artifact && enveloped.data == original, "manifest artifact bytes and editable program are preserved separately")
         try check(enveloped.record.sha256 != enveloped.record.sourceSha256, "artifact and source hashes describe their actual bytes")
         try check(read(enveloped.script.deletingLastPathComponent().appendingPathComponent("manifest.txt")) == "allow audio", "manifest remains attached to editable source")
         try Data("tampered snapshot".utf8).write(to: third.script)
+        try check(InstalledPythonSources.promotionFiles(package: "opaltap", installedWorkspace: root,
+            isVBDL: false, artifact: third.working, workspace: root) == nil, "a damaged Python draft cannot use the working copy")
         try check(InstalledPythonSources.source(package: "opaltap", workspace: root) == nil, "changed snapshot never masquerades as installed source")
         do {
             try InstalledPythonSources.checkIntegrity(package: "opaltap", workspace: root)

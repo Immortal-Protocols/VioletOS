@@ -72,7 +72,7 @@ const MAP_FIXED_NOREPLACE: u32 = 0x100000;
 
 /// Seconds since 1970 when this image was built, as the wall clock's start.
 fn epoch() -> u64 {
-    option_env!("VIOLET_BUILD_EPOCH").and_then(|s| s.parse().ok()).unwrap_or(1_795_000_000)
+    sys::build_epoch()
 }
 
 /// A developer trace (USB "@sys trace NAME"): every failed call of the apps

@@ -7,7 +7,7 @@
 //! rest of an entry is the design's catalogue (extra.js). How often something was fetched, its
 //! size and its version are stand-ins in the design and the handset has none of them, so they
 //! are not here at all: the page shows the design's own sign for a figure that is missing.
-//! Nothing here draws or reads a clock, so all of it can be checked.
+//! Review priority is valid only while the signed preview is fresh.
 
 use crate::github::{self, RemoteRepo, RepoKind};
 
@@ -117,6 +117,10 @@ impl Entry {
         } else if self.from.is_some() {
             self.uses.clear();
         }
+    }
+
+    pub fn reviewed(&self) -> bool {
+        !self.revoked && self.preview.as_ref().is_some_and(|p| p.reviewed())
     }
 
     pub fn status(&self) -> Option<String> {
@@ -368,15 +372,12 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
 /// in the name the higher. Also search the local ID, publisher, repository and description.
 pub fn narrowed<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return entries.iter().collect();
-    }
     let mut found: Vec<(usize, &Entry)> = entries
         .iter()
         .filter_map(|e| e.title.to_lowercase().find(&q).or_else(|| ([Some(&e.id), e.maker.as_ref(), e.from.as_ref(), e.line.as_ref()]
             .into_iter().flatten().any(|s| s.to_lowercase().contains(&q))).then_some(usize::MAX)).map(|at| (at, e)))
         .collect();
-    found.sort_by_key(|(at, _)| *at);
+    found.sort_by_cached_key(|(at, e)| (!e.reviewed(), *at));
     found.into_iter().map(|(_, e)| e).collect()
 }
 
@@ -388,11 +389,14 @@ pub fn shown<'a>(entries: &'a [Entry], query: &str, kind: usize) -> (Vec<&'a Ent
     if !query.trim().is_empty() {
         return (narrowed(entries, query), false);
     }
-    match Kind::chosen(kind) {
-        Some(k) => (entries.iter().filter(|e| e.kind == Some(k)).collect(), false),
-        // (Top and All are the Store's: your own are under Mine, and found by a search)
-        None => (entries.iter().filter(|e| !e.mine()).collect(), kind == TOP),
-    }
+    // Top and All exclude personal projects. Keep catalogue order within each tier.
+    let chosen = Kind::chosen(kind);
+    let mut list: Vec<_> = entries.iter().filter(|e| match chosen {
+        Some(k) => e.kind == Some(k),
+        None => !e.mine(),
+    }).collect();
+    list.sort_by_cached_key(|e| !e.reviewed());
+    (list, kind == TOP)
 }
 
 /// The fine line under a name: who made it, in a kind and in a search. In Top the design
@@ -419,7 +423,7 @@ pub fn count(n: u32) -> String {
 /// (8 Dec) Studio's Top: everything, the most fetched first (store.js `draw`); what the catalogue
 /// does not know keeps its order after.
 pub fn by_fetched<'a>(mut list: Vec<&'a Entry>) -> Vec<&'a Entry> {
-    list.sort_by_key(|e| std::cmp::Reverse(e.fetched));
+    list.sort_by_cached_key(|e| (!e.reviewed(), std::cmp::Reverse(e.fetched)));
     list
 }
 

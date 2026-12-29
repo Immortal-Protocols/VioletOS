@@ -148,6 +148,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     private var snapshotRestoredThisBoot = false
     let diagnostics = EmulatorDiagnostics()
     @Published private(set) var displayStatus = EmulatorDisplayStatus()
+    @Published private(set) var bundleTransfer: (task: Progress, percent: Int)?
     @Published private(set) var osStatus: EmulatorOSStatus
     var compositorTelemetry: EmulatorCompositorTelemetry? {
         get { diagnostics.compositorTelemetry }
@@ -4884,25 +4885,10 @@ extension Emulator {
         let cleanName = try CapabilityPathValidator.validateAppName(input.name)
         let pathCtx = context.pathValidatorContext
 
-        var artifactURL: URL?
-        let bundleData: Data?
-        if let bPath = input.bundlePath?.trimmingCharacters(in: .whitespacesAndNewlines), !bPath.isEmpty {
-            let url = try CapabilityPathValidator.validateReadableFile(
-                at: bPath,
-                maxBytes: 128 * 1024 * 1024,
-                context: pathCtx,
-                label: "bundlePath"
-            )
-            bundleData = try CapabilityPathValidator.readValidatedFile(
-                at: url.path,
-                maxBytes: 128 * 1024 * 1024,
-                context: pathCtx,
-                label: "bundlePath"
-            )
-            artifactURL = url
-        } else {
-            bundleData = nil
-        }
+        let ring = ramInspector.shmRing
+        let bundleSession = ring.readyGuestSession
+        let bundle = try input.openPreviewBundle(context: pathCtx, streaming: bundleSession != nil)
+        var artifactURL = bundle?.url
 
         let binaryData: Data?
         if let binPath = input.binaryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !binPath.isEmpty {
@@ -4929,8 +4915,10 @@ extension Emulator {
             binaryData = nil
         }
 
+        // Compare the original artifact, before a standalone program is packed.
+        let bundleSHA256 = bundle.map { $0.payload.digest.map { String(format: "%02x", $0) }.joined() }
         if let expected = context.expectedAppSHA256,
-           AppBundleDelivery.hash(binaryData ?? bundleData ?? Data()) != expected {
+           (bundleSHA256 ?? AppBundleDelivery.hash(binaryData ?? Data())) != expected {
             throw BuildCardHistory.Failure.changedSource
         }
 
@@ -4952,7 +4940,7 @@ extension Emulator {
 
         if let resolved = resolveSource(),
            Self.isBuiltInInitfsApp(name: cleanName, initfsURL: resolved.initfs) {
-            guard let binaryData, bundleData == nil else {
+            guard let binaryData, bundle == nil else {
                 throw CapabilityError.invalidArgument(
                     "'\(cleanName)' is a built-in ROM app in initfs.cpio; provide binaryPath or use /v1/os/initfs/patch."
                 )
@@ -5011,13 +4999,10 @@ extension Emulator {
             throw CapabilityError.conflict("Emulator must be running with RAM attached to install user apps.")
         }
 
-        let payload: Data
+        let payload: PreviewInstallPayload
         let isPythonApp: Bool
-        if let bundleData {
-            guard bundleData.starts(with: Data("VBDL1\0\0\0".utf8)) else {
-                throw CapabilityError.invalidArgument("Bundle file is not a valid VBDL1 archive.")
-            }
-            payload = bundleData
+        if let bundle {
+            payload = bundle.payload
             isPythonApp = false
         } else if let binaryData {
             try EmulatorCPIO.validateAArch64ELF(binaryData)
@@ -5025,11 +5010,11 @@ extension Emulator {
             if isPythonApp {
                 try await AppDelegate.shared.ensureEmulatorPythonAndFont()
             }
-            payload = try EmulatorVBDL1.packSingleApp(
+            payload = .bytes(try EmulatorVBDL1.packSingleApp(
                 name: cleanName,
                 binaryData: binaryData,
                 manifestText: manifestText
-            )
+            ))
         } else {
             throw CapabilityError.invalidArgument("Provide either bundlePath or binaryPath/dataBase64.")
         }
@@ -5043,34 +5028,58 @@ extension Emulator {
             workspace: AgentIsolation.macBuildsDirectory(support: context.supportDirectory),
             gitExecutable: BuildCardHistory.bundledGit())
         var registered = chatInstall ? output : nil
-        if chatInstall, registered == nil, bundleData == nil, let artifactURL {
+        if chatInstall, registered == nil, bundle == nil, let artifactURL {
             let cards = await MainActor.run { ChatStore.forSupport(context.supportDirectory).current?.cards ?? [] }
             registered = PreviewToolBuild.recover(cards: cards, package: cleanName, artifact: artifactURL,
                                                   support: context.supportDirectory, history: history)
         }
         var tracked = false
         if context.verifyProjectInstall || VoiceBuildHistory.isVoiceBuilder(caller: context.caller.rawValue) {
-            tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
-                support: context.supportDirectory, history: history,
+            tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData,
+                bundleSHA256: bundleSHA256, support: context.supportDirectory, history: history,
                 requiresCheckpoint: context.verifyProjectInstall || VoiceBuildHistory.authoring != nil)
             if context.verifyProjectInstall && tracked &&
-                (registered?.artifact.standardizedFileURL.path != artifactURL?.standardizedFileURL.path || bundleData != nil) {
+                (registered?.artifact.standardizedFileURL.path != artifactURL?.standardizedFileURL.path || bundle != nil) {
                 throw VoiceBuildHistory.Failure.managedBuildRequired
             }
         }
 
         let cleanTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let failure: PreviewAppStoreInventory.Diagnosis?
-        if ramInspector.shmRing.isGuestReady {
-            failure = await Task.detached(priority: .userInitiated) { [ramInspector] in
-                let res = ramInspector.shmRing.installArtifact(name: cleanName, title: cleanTitle, data: payload, rawELF: false)
-                guard !res.ok else { return nil }
-                return ramInspector.shmRing.diagnoseInstallFailure(name: cleanName, payloadBytes: payload.count, result: res)
-            }.value
+        let session = ring.readyGuestSession
+        if bundle != nil, session != bundleSession {
+            throw CapabilityError.conflict("Preview restarted during bundle validation. Retry after it starts.")
+        }
+        if let session {
+            // Keep the transfer in the caller's cancellable task on the backend lane.
+            let progress = bundle.map { _ in Progress(totalUnitCount: Int64(payload.count)) }
+            var previous = -1
+            defer {
+                if let progress {
+                    DispatchQueue.main.async { [weak self] in
+                        if self?.bundleTransfer?.task === progress { self?.bundleTransfer = nil }
+                    }
+                }
+            }
+            let result = ring.installArtifact(
+                name: cleanName, title: cleanTitle, source: payload, session: session,
+                cancelled: { Task.isCancelled || progress?.isCancelled == true },
+                progress: { sent in
+                    guard let progress else { return }
+                    let percent = sent * 100 / payload.count
+                    guard percent != previous else { return }
+                    previous = percent
+                    progress.completedUnitCount = Int64(sent)
+                    DispatchQueue.main.async { [weak self] in self?.bundleTransfer = (progress, percent) }
+                })
+            failure = result.ok ? nil : ring.diagnoseInstallFailure(
+                name: cleanName, payloadBytes: payload.count, result: result)
         } else {
-            let ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
-                ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: payload)
-            }.value
+            guard case .bytes(let data) = payload else {
+                throw CapabilityError.conflict("Preview disconnected during bundle validation. Retry after it starts.")
+            }
+            let ok = ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: data,
+                                             cancelled: { Task.isCancelled })
             failure = ok ? nil : PreviewAppStoreInventory.Diagnosis(
                 message: "Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.",
                 isConflict: false
@@ -5083,7 +5092,7 @@ extension Emulator {
         }
 
         // Both transports have acknowledged the payload. Launch is a separate operation.
-        let matched = context.isEmulatorTarget && bundleData == nil &&
+        let matched = context.isEmulatorTarget && bundle == nil &&
             registered?.matches(package: cleanName, file: artifactURL, binary: binaryData) == true
         let afterKey = await MainActor.run { AppDelegate.shared.emulatorPhone?.key }
         var installedBuild: PreviewToolBuild?
@@ -5116,6 +5125,7 @@ extension Emulator {
             title: resolvedTitle,
             workspace: retainedSource?.workspace ?? context.activeWorkspace,
             artifactURL: retainedSource?.artifact ?? artifactURL,
+            isVBDL: bundle != nil,
             bytes: installedBytes
         )
 
@@ -5430,6 +5440,9 @@ struct PhonePanel: View {
         case .running:
             if linkNotice != nil { return "Not connected to this Mac" }
             if phoneTwin.awaitingHandsetMirror { return "Waiting for your Violet" }
+            if let transfer = emulator.bundleTransfer {
+                return transfer.percent == 100 ? "Verifying install…" : "Installing \(transfer.percent)%"
+            }
             if working { return "Updating Preview…" }
             if phoneTwin.status.pendingChange != nil { return "Changes on your phone" }
             if phoneTwin.status.lastError != nil { return "Sync paused" }
@@ -5453,7 +5466,11 @@ struct PhonePanel: View {
                 .accessibilityValue(subtitle)
                 .accessibilityIdentifier("phone_panel.status")
                 Spacer(minLength: 2)
-                if working {
+                if let transfer = emulator.bundleTransfer, transfer.percent < 100 {
+                    Button("Cancel") { transfer.task.cancel() }
+                        .buttonStyle(Pill(kind: .plain, height: 28))
+                        .accessibilityIdentifier("phone_panel.cancel_bundle_install")
+                } else if working {
                     ProgressView().controlSize(.small)
                 } else if emulator.state == .running {
                     if let pending = phoneTwin.status.pendingChange, let key = sourceKey {

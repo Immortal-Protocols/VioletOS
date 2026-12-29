@@ -1325,6 +1325,7 @@ final class HostModel: ObservableObject {
         title: String,
         workspace: URL?,
         artifactURL: URL?,
+        isVBDL: Bool,
         bytes: Int
     ) -> String? {
         emulatorTenant?.syncEmulatorInstalledApp(
@@ -1334,8 +1335,8 @@ final class HostModel: ObservableObject {
             artifactURL: artifactURL,
             bytes: bytes
         )
-        let retained = emulatorTenant.flatMap { InstalledPythonSources.source(package: name, workspace: $0.workspace) }
-        if let target = emulatorTenant?.workspace, InstalledPythonSources.hasRecord(package: name, workspace: target), retained == nil {
+        guard let files = InstalledPythonSources.promotionFiles(package: name, installedWorkspace: emulatorTenant?.workspace,
+                                                               isVBDL: isVBDL, artifact: artifactURL, workspace: workspace) else {
             issue = InstalledPythonSources.damagedMessage
             return nil
         }
@@ -1344,8 +1345,8 @@ final class HostModel: ObservableObject {
             targetName: name,
             title: title,
             summary: "Verified in Preview",
-            artifactPath: retained?.artifact.path ?? artifactURL?.path,
-            workspacePath: retained?.workspace.path ?? workspace?.path
+            artifactPath: files.artifact?.path,
+            workspacePath: files.workspace?.path
         ).id
     }
 

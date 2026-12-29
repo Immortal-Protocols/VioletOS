@@ -161,7 +161,7 @@ def build(out):
                           for k in extra_env_vars}
             norm = [str(x).replace(str(out_res), "/violet-out").replace(str(REPO), "/violet") for x in cmd_args]
             k = hashlib.sha256(json.dumps({
-                "tag": tag, "ver": rustc_ver, "cmd": norm, "env": env_hashes,
+                "v": 2, "tag": tag, "ver": rustc_ver, "cmd": norm, "env": env_hashes,
                 "src": cas.sha256_file(src_path),
             }, sort_keys=True).encode()).hexdigest()[:16]
             cdir = cas.cas_dir(REPO, "root64", f"{tag}-{k}")
@@ -169,7 +169,7 @@ def build(out):
             cfile = cdir / out_name
             if meta_p.is_file() and cfile.is_file():
                 meta = json.loads(meta_p.read_text())
-                if cas.verify_closure(meta["deps"], repo_res, out_res) and cas.sha256_file(cfile) == meta["sha256"]:
+                if cas.verify_env(meta["env"], os.environ) and cas.verify_closure(meta["deps"], repo_res, out_res) and cas.sha256_file(cfile) == meta["sha256"]:
                     cas.apfs_clone_file(cfile, out_file)
                     return
             with cas.cas_lock(cdir / ".lock"):
@@ -177,7 +177,9 @@ def build(out):
                 closure = cas.encode_closure(cas.parse_dep_info(dep_file), repo_res, out_res)
                 if closure is not None:
                     cas.apfs_clone_file(out_file, cfile)
-                    meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cfile), "deps": closure}))
+                    # A path's contents are in the key (`env_hashes`); its place may differ.
+                    read = {k: v for k, v in cas.parse_env_deps(dep_file).items() if k not in extra_env_vars}
+                    meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cfile), "deps": closure, "env": read}))
 
         with ThreadPoolExecutor(4) as pool:
             f_verify_c = pool.submit(run, common + ["-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding", "-c",
