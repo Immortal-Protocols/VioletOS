@@ -381,7 +381,7 @@ fn save_at(root: &Path, p: &Project) -> Result<()> {
     drop(f);
     fs::rename(staged, dest).map_err(|_| "Couldn’t save app source.")
 }
-/// The UI calls this only after its Install button is pressed.
+/// Called after automatic or manual approval. Revalidate the plan before writing.
 pub fn install(plan: &InstallPlan) -> std::result::Result<(), String> {
     let _writer = crate::llm::writer_guard()?;
     let p = &plan.project;
@@ -459,6 +459,22 @@ mod tests {
     use super::*;
     fn project(name: &str) -> Project {
         Project::from_args(&json!({"name":name,"title":"Phone app","source":"#!/bin/python3\nimport violet\n","capabilities":[]})).unwrap()
+    }
+    #[test]
+    fn install_preference_applies_only_to_ordinary_builds() {
+        for (enabled, restoring) in [(true, false), (false, false), (true, true), (false, true)] {
+            let restored = restoring.then(|| "revision".to_string());
+            let plan = super::super::AppPlan::Python(InstallPlan { project: project("counter"), expected: None, head: None, restored });
+            let mut page = super::super::Page::new(None, false);
+            let ready = page.offer(Ok(plan), || enabled);
+            let automatic = enabled && !restoring;
+            assert_eq!(ready.is_some(), automatic);
+            assert_eq!(page.action.is_some(), !automatic);
+            assert_eq!(page.lines.is_empty(), automatic);
+            if !automatic {
+                assert_eq!(page.lines.last().unwrap().1.starts_with("Restore"), restoring);
+            }
+        }
     }
     #[test]
     fn verified_python_install_survives_interrupted_final_history_save() {

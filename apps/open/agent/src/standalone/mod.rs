@@ -62,10 +62,28 @@ enum Busy {
 
 enum Action {
     Open(String, String),
-    Install(projects::InstallPlan),
-    Native(native::Plan),
+    Install(AppPlan),
     Os(os::Plan),
     OsNotes,
+}
+enum AppPlan {
+    Python(projects::InstallPlan),
+    Native(native::Plan),
+}
+impl AppPlan {
+    fn details(&self) -> (&str, bool) {
+        match self {
+            Self::Python(p) => (&p.project.title, p.restored.is_some()),
+            Self::Native(p) => (&p.source.title, p.restored.is_some()),
+        }
+    }
+
+    fn install(self) -> Update {
+        match self {
+            Self::Python(p) => Update::Installed(projects::install(&p), p.project.name, p.project.title),
+            Self::Native(p) => Update::Installed(native::install(&p), p.source.name, p.source.title),
+        }
+    }
 }
 struct Page {
     account: Option<String>,
@@ -234,24 +252,10 @@ impl Page {
                 Action::Open(_, title) => format!("Open {title}"),
                 Action::Os(_) => "Try OS change".into(),
                 Action::OsNotes => "Show OS note".into(),
-                Action::Native(p) => format!(
-                    "{} {}",
-                    if p.restored.is_some() {
-                        "Restore"
-                    } else {
-                        "Install"
-                    },
-                    p.source.title
-                ),
-                Action::Install(p) => format!(
-                    "{} {}",
-                    if p.restored.is_some() {
-                        "Restore"
-                    } else {
-                        "Install"
-                    },
-                    p.project.title
-                ),
+                Action::Install(p) => {
+                    let (title, restore) = p.details();
+                    format!("{} {title}", if restore { "Restore" } else { "Install" })
+                }
             };
             button(c, f, ACTION, &label, true);
             button(c, f, CANCEL, "Cancel", false);
@@ -336,50 +340,40 @@ impl Page {
             let _ = tx.send(Update::Reply(ticket, r, invalidate));
         });
     }
-    fn offer(&mut self, plan: Result<projects::InstallPlan>) {
-        match plan {
-            Ok(p) => {
-                let text = if p.restored.is_some() {
-                    format!(
-                        "Restore {}? Its saved data will stay on this phone.",
-                        p.project.title
-                    )
-                } else {
-                    format!(
-                        "{} is ready. Tap Install to put it on this phone.",
-                        p.project.title
-                    )
-                };
-                self.lines.push((false, text));
-                self.action = Some(Action::Install(p));
-            }
+    fn start_install(&mut self, plan: AppPlan, tx: mpsc::SyncSender<Update>) {
+        self.busy = Busy::Install;
+        self.notice = "Installing…";
+        std::thread::spawn(move || {
+            let _ = tx.send(plan.install());
+        });
+    }
+
+    // Read the same live preference as paired delivery when the build is ready.
+    // Restores always ask, even when ordinary app updates install automatically.
+    fn offer(&mut self, plan: Result<AppPlan>, auto_apps: impl FnOnce() -> bool) -> Option<AppPlan> {
+        let plan = match plan {
+            Ok(plan) => plan,
             Err(e) => {
                 self.notice = e;
                 self.retry = true;
+                return None;
             }
-        }
+        };
+        let (title, restore) = plan.details();
+        let text = if restore {
+            format!("Restore {title}? Its saved data will stay on this phone.")
+        } else if auto_apps() {
+            return Some(plan);
+        } else {
+            format!("{title} is ready. Tap Install to put it on this phone.")
+        };
+        self.lines.push((false, text));
+        self.action = Some(Action::Install(plan));
+        None
     }
-    fn offer_native(&mut self, plan: Result<native::Plan>) {
-        match plan {
-            Ok(p) => {
-                let text = if p.restored.is_some() {
-                    format!(
-                        "Restore {} exactly? Its saved data will stay on this phone.",
-                        p.source.title
-                    )
-                } else {
-                    format!("{} compiled on this phone. Tap Install.", p.source.title)
-                };
-                self.lines.push((false, text));
-                self.action = Some(Action::Native(p));
-            }
-            Err(e) => {
-                self.notice = e;
-                self.retry = true;
-            }
-        }
-    }
-    fn update(&mut self, event: Update) {
+
+    fn update(&mut self, event: Update, tx: &mpsc::SyncSender<Update>) {
+        let mut ready = None;
         match event {
             Update::Tool(_) => return,
             Update::Delta(ticket, s) => {
@@ -434,13 +428,13 @@ impl Page {
                         self.lines.push((false, p.summary.clone()));
                         self.action = Some(Action::Os(p));
                     }
-                    Ok(responses::Reply::Native(p)) => self.offer_native(Ok(p)),
-                    Ok(responses::Reply::Project(p)) => self.offer(projects::prepare(p)),
+                    Ok(responses::Reply::Native(p)) => ready = self.offer(Ok(AppPlan::Native(p)), crate::auto_apps_on),
+                    Ok(responses::Reply::Project(p)) => ready = self.offer(projects::prepare(p).map(AppPlan::Python), crate::auto_apps_on),
                     Ok(responses::Reply::Restore(name, revision)) => {
                         if native::has_project(&name) {
-                            self.offer_native(native::prepare_restore(&name, &revision));
+                            ready = self.offer(native::prepare_restore(&name, &revision).map(AppPlan::Native), || false);
                         } else {
-                            self.offer(projects::prepare_restore(&name, &revision));
+                            ready = self.offer(projects::prepare_restore(&name, &revision).map(AppPlan::Python), || false);
                         }
                     }
                     Ok(responses::Reply::Read { .. }) => {
@@ -478,10 +472,10 @@ impl Page {
                 }));
                 self.notice = "";
             }
-            Update::Installed(r, name, title) => {
+            Update::Installed(r, _, title) => {
                 self.notice = "";
                 let message = match r {
-                    Ok(()) => format!("Installed {title} ({name}) on this phone."),
+                    Ok(()) => format!("Installed {title} on this phone."),
                     Err(e) if e.starts_with("App installed;") => e,
                     Err(e) => format!("Couldn’t install {title}: {e}"),
                 };
@@ -494,7 +488,11 @@ impl Page {
                 self.notice = r.err().unwrap_or("Signed out of Violet Agent.");
             }
         }
-        self.busy = Busy::Idle;
+        if let Some(plan) = ready {
+            self.start_install(plan, tx.clone());
+        } else {
+            self.busy = Busy::Idle;
+        }
     }
 }
 

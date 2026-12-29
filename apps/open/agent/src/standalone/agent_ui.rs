@@ -187,7 +187,15 @@ impl Agent {
                 _ => None,
             };
             let partial = matches!(&event, Update::Delta(ticket,_) if phone.page.conversation.accepts(*ticket));
-            phone.page.update(event);
+            // The receipt offers Open without creating a pending action that would
+            // block further chat, handoffs or switching to the Mac.
+            match &event {
+                Update::Installed(Ok(()), name, title) => self.built = Some((name.clone(), title.clone())),
+                Update::Installed(Err(_), ..) | Update::Logout(_) | Update::Login(_) => self.built = None,
+                _ if terminal => self.built = None,
+                _ => {}
+            }
+            phone.page.update(event, &phone.tx);
             if partial && timing::active() { timing::changed(phone.page.partial.len(),false); }
             #[cfg(feature = "phone-voice")]
             if let Some(ticket) = draft { phone.playback.prepare(ticket, &phone.page.partial); }
@@ -235,6 +243,7 @@ impl Agent {
         }
         #[cfg(feature = "phone-voice")]
         phone.playback.stop();
+        self.built = None;
         phone.page.draft = request;
         phone.page.send(phone.tx.clone(), false);
         self.composer.draft.clear();
@@ -308,6 +317,7 @@ impl Agent {
                 }
             }
             "new-phone" => {
+                self.built = None;
                 if let Some(phone) = self.phone.as_mut() {
                     let page = &mut phone.page;
                     page.notice = page.conversation.clear().err().unwrap_or("");
@@ -437,29 +447,7 @@ impl Agent {
                             let _ = updates.send(Update::OsTried(os::try_image(&mut p)));
                         });
                     }
-                    Action::Native(p) => {
-                        page.busy = Busy::Install;
-                        page.notice = "Installing…";
-                        let updates = tx.clone();
-                        std::thread::spawn(move || {
-                            let result = native::install(&p);
-                            let _ = updates.send(Update::Installed(
-                                result,
-                                p.source.name,
-                                p.source.title,
-                            ));
-                        });
-                    }
-                    Action::Install(p) => {
-                        page.busy = Busy::Install;
-                        page.notice = "Installing…";
-                        let updates = tx.clone();
-                        std::thread::spawn(move || {
-                            let r = projects::install(&p);
-                            let _ =
-                                updates.send(Update::Installed(r, p.project.name, p.project.title));
-                        });
-                    }
+                    Action::Install(plan) => page.start_install(plan, tx),
                 }
             } else if hit(CANCEL) {
                 page.action = None;
@@ -473,6 +461,37 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installed_shortcut_opens_the_received_package_only_when_the_composer_is_empty() {
+        let mut a = crate::test_agent();
+        let mut phone = Phone::new(false);
+        phone.page.settings = false;
+        a.phone = Some(Box::new(phone));
+        a.built = Some(("counter".into(), "Counter".into()));
+        a.sys_hook = Box::new(|cmd| {
+            assert_eq!(cmd, "open /apps/counter explicit");
+            "ok".into()
+        });
+        a.composer.draft = "keep me".into();
+        assert!(a.installed_shortcut().is_none());
+        a.composer.draft.clear();
+        let r = a.installed_shortcut().unwrap();
+        a.compose_tap((r.x0+r.x1)/2, (r.y0+r.y1)/2, &violet::faceplate::Typography::load());
+        assert!(a.built.is_none());
+    }
+    #[test]
+    fn install_receipt_offers_open_without_blocking_chat_or_switching() {
+        let mut a = crate::test_agent();
+        a.phone = Some(Box::new(Phone::new(false)));
+        let tx = a.phone.as_ref().unwrap().tx.clone();
+        for (result, success) in [(Ok(()), true), (Err("storage full".into()), false)] {
+            tx.send(Update::Installed(result, "counter".into(), "Counter".into())).unwrap();
+            a.poll_phone();
+            assert_eq!(a.built.is_some(), success);
+            assert!(a.phone.as_ref().unwrap().idle());
+            assert_eq!(a.lines.last().unwrap().1.contains("Installed Counter"), success);
+        }
+    }
     #[test]
     fn standalone_dropdown_selects_locally_in_both_layouts() {
         for studio in [false, true] {

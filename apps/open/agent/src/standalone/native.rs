@@ -660,6 +660,22 @@ fn require_recovered(completed: bool) -> super::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn install_preference_applies_only_to_ordinary_builds() {
+        for (enabled, restoring) in [(true, false), (false, false), (true, true), (false, true)] {
+            let restored = restoring.then(|| "revision".to_string());
+            let plan = super::super::AppPlan::Native(Plan { source: source("int main(void){return 0;}"), elf: vec![], sha256: String::new(), expected: None, head: None, restored });
+            let mut page = super::super::Page::new(None, false);
+            let ready = page.offer(Ok(plan), || enabled);
+            let automatic = enabled && !restoring;
+            assert_eq!(ready.is_some(), automatic);
+            assert_eq!(page.action.is_some(), !automatic);
+            assert_eq!(page.lines.is_empty(), automatic);
+            if !automatic {
+                assert_eq!(page.lines.last().unwrap().1.starts_with("Restore"), restoring);
+            }
+        }
+    }
+    #[test]
     fn native_same_source_cannot_authorize_changed_installed_permissions() {
         let encoded = |caps, entry| {
             let raw = bundle_install::format::encode_with(

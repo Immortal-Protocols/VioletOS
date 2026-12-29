@@ -1923,6 +1923,7 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
     if !edit.message.is_empty() {
         f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., fp::look().opposite.ink_2)
     }
+    a.draw_installed_shortcut(cv, f, dress.ink_1, dress.key);
     a.models.draw(cv,f,tools_y,false);
     if !edit.typing {
         fp::home_indicator(cv)
@@ -2786,7 +2787,36 @@ impl Agent {
         !was_active && self.home_session
     }
 
+    // A successful local build gets an optional shortcut in the empty composer.
+    // Keep it out of the transcript and share its bounds between both layouts and touch.
+    pub(crate) fn installed_shortcut(&self) -> Option<violet::Rect> {
+        let edit = &self.composer;
+        if !self.phone.as_ref().is_some_and(|phone| phone.idle()) || self.built.is_none() || self.phone_overlay()
+            || self.models.open || edit.menu || edit.attachment_menu || edit.typing
+            || !edit.draft.is_empty() || !edit.attachments.is_empty() || edit.dictation.is_some()
+        {
+            return None;
+        }
+        Some(fp::bounds(208., edit.field_y(1) - 6., 128., 32.))
+    }
+    fn draw_installed_shortcut(&self, cv: &mut Canvas, f: &Typography, ink: u32, fill: u32) {
+        if let (Some(bounds), Some((_, title))) = (self.installed_shortcut(), self.built.as_ref()) {
+            fp::plate(cv, bounds, fill);
+            let style = fp::t().caption;
+            let label = f.fit(style, &format!("Open {title}"), 110.);
+            f.label_mid(cv, style, &label, 208., 336., self.composer.field_y(1) + 1., ink);
+        }
+    }
+
     pub fn compose_tap(&mut self, x: i32, y: i32, f: &Typography) {
+        if self.installed_shortcut().is_some_and(|r| r.contains(x, y)) {
+            let (name, title) = self.built.take().unwrap();
+            if !(self.sys_hook)(&format!("open /apps/{name} explicit")).starts_with("ok") {
+                self.composer.message = format!("Couldn’t open {title}.");
+            }
+            self.dirty = true;
+            return;
+        }
         if self.model_tap(x as f32/2.,y as f32/2.,self.composer.tool_y(),studio::on()) { return }
         let edit = &mut self.composer;
         let (lx, ly) = (x as f32 / 2., y as f32 / 2.);

@@ -997,7 +997,7 @@ impl Agent {
     }
 
     fn read_auto_apps(&mut self) -> bool {
-        (self.sys_hook)("get fp.agentAutoApps").trim() != "off"
+        app_install_preference(&mut self.sys_hook)
     }
 
     /// Settings › Agent › Installing › Install apps when ready changed: tell the Mac live.
@@ -2596,7 +2596,11 @@ fn speak_mac_replies_on() -> bool {
 
 /// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): on unless turned off.
 fn auto_apps_on() -> bool {
-    violet::sys("get fp.agentAutoApps").trim() != "off"
+    app_install_preference(violet::sys)
+}
+
+fn app_install_preference(mut sys: impl FnMut(&str) -> String) -> bool {
+    sys("get fp.agentAutoApps").trim() != "off"
 }
 
 /// The catalog survives reboot and includes packages and a final free-space row.

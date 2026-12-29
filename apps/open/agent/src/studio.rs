@@ -317,6 +317,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     if !edit.message.is_empty() {
         f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., DIM)
     }
+    a.draw_installed_shortcut(cv, f, INK, KEY);
     a.models.draw(cv,f,tools_y,true);
     // the system's keyboard in its own (Studio) dress; under the agent's screen nothing of the
     // agent's edge goes round it (the owner, 8 Dec)
