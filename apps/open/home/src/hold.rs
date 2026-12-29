@@ -73,8 +73,8 @@ fn given(known: &str) -> Vec<String> {
 
 /// What Violet is asked for with an app that is to be changed, in the words every page of the phone has for that (agent/src/wish.rs `read`): she opens with that app chosen and her field ready, and asks what should change. Nobody listens, and
 /// nothing goes to the Mac before it is written and sent.
-pub fn wish(title: &str) -> String {
-    format!("Change {title}: ")
+pub fn wish(package: &str, title: &str) -> String {
+    serde_json::json!({"modPackage": package, "text": format!("Change {title}: ")}).to_string()
 }
 
 /// To the page of one's own application `name` in the App Store: its code, its versions and what others made of it are there, or how it is put there (store/src/own.rs `facts`).
@@ -106,6 +106,17 @@ pub fn let_go(waits: &mut std::collections::VecDeque<violet::Event>, next: impl 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mod_handoff_keeps_package_when_titles_match_or_are_renamed() {
+        let original: serde_json::Value = serde_json::from_str(&super::wish("counter", "Same name")).unwrap();
+        let derivative: serde_json::Value = serde_json::from_str(&super::wish("mod123", "Same name")).unwrap();
+        assert_eq!(original["modPackage"], "counter");
+        assert_eq!(derivative["modPackage"], "mod123");
+        assert_eq!(original["text"], derivative["text"]);
+        let renamed: serde_json::Value = serde_json::from_str(&super::wish("counter", "A \"label\"\nnext line")).unwrap();
+        assert_eq!(renamed["modPackage"], "counter");
+        assert_eq!(renamed["text"], "Change A \"label\"\nnext line: ");
+    }
     use super::*;
     use violet::device::{TOUCH_MOVE, TOUCH_UP};
 

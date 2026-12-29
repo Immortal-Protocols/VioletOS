@@ -2381,7 +2381,7 @@ fn lives(mut screen: Screen, events: violet::Events) {
                     board::Out::Source(name) => hold::to_the_store(name),
                     board::Out::Mod(name) => {
                         let title = s.apps.iter().find(|a| a.name == *name).map_or_else(|| name.clone(), called);
-                        if let Err(e) = open_agent_draft_from(&hold::wish(&title), None) {
+                        if let Err(e) = open_agent_draft_from(&hold::wish(name, &title), None) {
                             wont_open("agent", "Violet", &e.to_string());
                         }
                     }

@@ -6787,6 +6787,73 @@ extension AgentModel {
         return target
     }
 
+    /// A Home Mod action always forks the exact selected installed package. Existing
+    /// derivatives of an original are candidates only when the owner selects them.
+    @MainActor func preparePhoneMod(package: String, chatID: String) async throws -> ModTarget {
+        guard let peer = phone?.key, peer == host.physicalPhone?.key, online, phoneAppsSyncedLive,
+              let root = Emulator.shared.resolvedOSWorkspaceURL,
+              let chat = host.chatStore.folder(of: chatID) else { throw BuildCardHistory.Failure.staleBuild }
+        let manifest = try await host.phoneTwinSync.voiceManifest(phoneKey: peer)
+        let entries = manifest.apps.filter { $0.safeAppName == package }
+        let apps = phoneApps.filter { $0.name == package }
+        guard phone?.key == peer, host.physicalPhone?.key == peer, apps.count == 1, let app = apps.first,
+              entries.count <= 1, app.builtIn || entries.count == 1 else { throw BuildCardHistory.Failure.staleBuild }
+        let digest = entries.first?.sha256
+        let history = BuildCardHistory(support: host.support, workspace: AgentIsolation.macBuildsDirectory(support: host.support),
+                                       gitExecutable: BuildCardHistory.bundledGit())
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let catalog: DirectoryApp
+        let source: URL
+        var verified: GitHubApps.ModInput?
+        if let digest, let project = try history.installedVoiceProject(package: package, phone: peer, digest: digest, confirmedPromotion: false),
+           let local = try history.nativeSource(identity: project.id.uuidString, editableRoot: root) {
+            guard local.project.packageName == package, local.checkpoint == project.currentCheckpoint, !local.workingChanged, !local.canonicalWorkingChanged else { throw BuildCardHistory.Failure.changedSource }
+            guard let language = AppLanguagePolicy.Language(rawValue: project.language.rawValue) else { throw BuildCardHistory.Failure.changedSource }
+            catalog = DirectoryApp(repo: project.origin?.repository ?? "", owner: project.origin?.attribution ?? "Made by you", package: package, title: app.title, blurb: "", kind: .tools, updated: nil)
+            source = local.workspace.appendingPathComponent(BuildCardSource(language: language, package: package).directory)
+            verified = .init(folder: source, repository: catalog.repo, release: project.origin?.release,
+                revision: project.currentCheckpoint ?? "", artifactDigest: digest)
+        } else if app.builtIn, digest == nil {
+            catalog = DirectoryApp(repo: "", owner: "", package: package, title: app.title, blurb: "", kind: .tools, updated: nil, builtIn: true)
+            let checkout = host.repo
+            source = try await Task.detached {
+                try VoiceAppEdit.builtinSource(package: package, base: manifest.baseCommit, repo: checkout, destination: temporary)
+            }.value
+        } else {
+            let candidates = AppDirectory.phoneStoreMod(package: package).map { [$0] }
+                ?? AppDirectoryStore.shared.installedModCandidates(package: package)
+            guard !app.builtIn, let digest, candidates.count == 1, let selected = candidates.first else { throw BuildCardHistory.Failure.missingSource }
+            catalog = selected
+            let input = try await GitHubApps.modSource(selected, installedDigest: digest, workspace: temporary,
+                sourceHelper: host.repo.appendingPathComponent("companion/mac/scripts/github_source.py"))
+            verified = input
+            source = input.folder
+        }
+        var mod = ModRequest(catalog)
+        mod.verifiedSource = verified
+        let folders = ChatFolders(chat: chat, work: nil)
+        guard let folder = folders.projectWorkspace(mod.id),
+              await host.buildServices.prepareMod(host: host, chat: chat, projectID: mod.id),
+              phone?.key == peer, host.physicalPhone?.key == peer, MacChat.shared.chatID == chatID else { throw BuildCardHistory.Failure.staleBuild }
+        let newID = mod.id
+        mod.prepare(support: host.support, checkout: host.repo, privateWorkspace: folder, fetched: source,
+            prepareFork: { leaf, title, preparation in
+                try history.prepareMod(workspace: folder, leaf: leaf, package: newID, original: package, title: title,
+                    origin: .init(attribution: catalog.maker, repository: catalog.repo.isEmpty ? nil : catalog.repo,
+                        release: verified?.release, sourceRevision: catalog.builtIn ? manifest.baseCommit : verified?.revision),
+                    parentWorkspace: nil, requiresPreparation: preparation)
+            })
+        guard mod.privateSource != nil else { throw BuildCardHistory.Failure.missingSource }
+        let selected: VoiceAppEdit.Source
+        if let pending = try history.pendingMod(identity: newID, chatScratch: folders.scratch) { selected = .init(pending) }
+        else if let ready = try history.nativeSource(identity: newID, editableRoot: root, chatScratch: folders.scratch) { selected = .init(ready) }
+        else { throw BuildCardHistory.Failure.missingSource }
+        guard selected.package == newID, selected.package != package else { throw BuildCardHistory.Failure.changedSource }
+        return ModTarget(project: selected.project, package: selected.package, workspace: selected.folder,
+            context: mod.prompt(changeSupplied: true))
+    }
+
     @MainActor private func prepareVoiceMod(app: PhoneApp, digest: String?, base: String, peer: String,
                                           build: UUID, root: URL, history: BuildCardHistory, turn: Int?) async throws -> VoiceAppEdit.Source {
         guard let chatID = MacChat.shared.chatID, let chat = host.chatStore.folder(of: chatID) else {

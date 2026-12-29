@@ -72,6 +72,15 @@ enum ChatSendRouter {
 }
 
 /// A message that waits until the agent is done.
+struct ModTarget: Equatable {
+    let project: UUID
+    let package: String
+    let workspace: URL
+    let context: String
+
+    func accepts(project: UUID?, package: String) -> Bool { self.project == project && self.package == package }
+}
+
 struct QueuedMessage: Identifiable, Equatable {
     let id = UUID()
     let text: String
@@ -80,6 +89,8 @@ struct QueuedMessage: Identifiable, Equatable {
     var images: [String] = []
     /// Reference material for this turn only. Keep the visible request short.
     var missionContext: String? = nil
+    /// A host-prepared Mod has one destination. Earlier chat cannot select a sibling copy.
+    var modTarget: ModTarget? = nil
     /// where it was said ("mac", or "phone": typed in a phone's Agent app, with that phone's key and its own id)
     var via = "mac"
     var from: String? = nil

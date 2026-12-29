@@ -64,6 +64,12 @@ enum MacChatHost {
            !CommandLine.arguments.contains("--project-files"), !CommandLine.arguments.contains("app-server") {
             exit(1)
         }
+        let selectedModID = UUID()
+        let modTarget = ModTarget(project: selectedModID, package: "mod123456789", workspace: URL(fileURLWithPath: "/tmp/private-mod"), context: "selected")
+        check(modTarget.accepts(project: selectedModID, package: "mod123456789"), "selected Mod accepts its exact build")
+        check(!modTarget.accepts(project: selectedModID, package: "original"), "original cannot substitute for its private Mod")
+        check(!modTarget.accepts(project: UUID(), package: "mod123456789"), "another project cannot borrow the selected package")
+        check(!modTarget.accepts(project: nil, package: "mod123456789"), "unregistered build cannot replace selected Mod")
         let sources = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let authored = sources.appendingPathComponent("authored")
         let installed = sources.appendingPathComponent("installed")
@@ -153,6 +159,7 @@ enum MacChatHost {
         addedFiles()
         // Isolate the second click from the single-launch and retry assertions.
         duplicateMissionClick()
+        modSelectionStaysBound()
         print("MacChatHost: ok")
     }
 
@@ -1881,6 +1888,19 @@ enum MacChatHost {
         clear()
     }
 
+    private static func modSelectionStaysBound() {
+        account("A")
+        let c = started("selected-private-mod")
+        let target = ModTarget(project: UUID(), package: "mod123456789", workspace: home.appendingPathComponent("private-mod"), context: "Exact selected source")
+        check(c.send(QueuedMessage(text: "MOD-SELECTION", modTarget: target)), "selected mod request accepted")
+        wait("selected source attempts end") { !c.inTurn }
+        let log = asked().joined(separator: "\n")
+        check(log.contains("mod-source rejected"), "app_source rejected the original instead of opening its source")
+        check(log.contains("mod-build rejected"), "build rejected an earlier mod package before dispatch")
+        check(c.builds.isEmpty, "wrong source or package did not produce a build card")
+        clear()
+    }
+
     // MARK: the fake app server
 
     private static func serve() {
@@ -1908,6 +1928,14 @@ enum MacChatHost {
             guard let q = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let id = q["id"] else { continue }
             // (the app's answer to a tool call: the turn goes on to its end)
             if q["method"] == nil {
+                if let mod = id as? String, mod == "mod-source" || mod == "mod-build" {
+                    let ok = (q["result"] as? [String: Any])?["success"] as? Bool ?? true
+                    record(mod + (ok ? " accepted" : " rejected"))
+                    if mod == "mod-source" {
+                        send(["id": "mod-build", "method": "item/tool/call", "params": ["threadId": "t", "tool": "emulator_apps_build", "arguments": ["name": "earliermod", "workspacePath": "/tmp/earlier-mod"]]])
+                    } else { item("Selection preserved"); end("completed") }
+                    continue
+                }
                 if let tool = id as? String, tool.hasPrefix("project-") {
                     let result = q["result"] as? [String: Any] ?? [:]
                     let contents = result["contentItems"] as? [[String: Any]] ?? []
@@ -1955,6 +1983,10 @@ enum MacChatHost {
                 record("\(p["model"] ?? "") \(whole)")
                 reply(["turn": ["id": "u\(n)"]])
                 note("turn/started", ["turn": ["id": "u\(n)"]])
+                if text.hasPrefix("MOD-SELECTION") {
+                    send(["id": "mod-source", "method": "item/tool/call", "params": ["threadId": "t", "tool": "app_source", "arguments": ["name": "original"]]])
+                    continue
+                }
                 if text.hasPrefix("Write this app: Sample Chopper.") || text.contains("Build a sample chopper app") {
                     note("item/agentMessage/delta", ["itemId": "writer", "delta": "import violet"])
                     continue

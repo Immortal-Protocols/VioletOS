@@ -75,6 +75,25 @@ struct BuilderSummary {
                 precondition(try! String(contentsOf: copy.appendingPathComponent("owner-edit.txt"), encoding: .utf8) == "pending owner edit")
             }
         }
+        // A second explicit Mod of an original must never reuse its earlier derivative.
+        // The selected item's package and source are authoritative even with matching titles.
+        var reserved = Set<String>()
+        for package in ["app", "ownapp", "mod123456789", "app"] {
+            let selected = root.appendingPathComponent("selected-" + UUID().uuidString)
+            try fm.createDirectory(at: selected, withIntermediateDirectories: true)
+            let script = "#!/bin/python3\nprint('" + package + "')\n"
+            try Data(script.utf8).write(to: selected.appendingPathComponent("main.py"))
+            let item = DirectoryApp(repo: "", owner: "owner", package: package, title: "Shared title", blurb: "", kind: .tools, updated: nil)
+            var fork = ModRequest(item)
+            let folder = root.appendingPathComponent(fork.id)
+            fork.prepare(support: root, checkout: root, privateWorkspace: folder, fetched: selected)
+            guard let leaf = fork.privateSource else { fatalError(fork.sourceNotice) }
+            let marker = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: leaf.appendingPathComponent(".violet-mod.json")))
+            precondition(marker["originalPackage"] == package && marker["package"] == fork.id)
+            precondition(fork.id != package && reserved.insert(fork.id).inserted)
+            precondition(try! String(contentsOf: leaf.appendingPathComponent("main.py"), encoding: .utf8) == script)
+            precondition(try! String(contentsOf: selected.appendingPathComponent("main.py"), encoding: .utf8) == script)
+        }
         print("ModPreparedForkHost: provenance, regular and unfamiliar layout copies, pending retries, originals and rollback passed")
     }
 }
