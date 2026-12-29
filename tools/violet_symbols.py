@@ -71,7 +71,8 @@ def same_app_symbols(left, right, stage):
     def identity(path, name):
         mapping = debug_map_digest(path, stage / name)
         rows = subprocess.check_output([llvm_tool("llvm-nm"), "-anS", path]).splitlines()
-        return mapping, sorted(re.sub(rb"\.llvm\.[0-9]+$", b"", row) for row in rows)
+        # Local labels can retain a numeric disambiguator after the hash.
+        return mapping, sorted(re.sub(rb"\.llvm\.[0-9]+(?=(?:\.[0-9]+)*$)", b"", row) for row in rows)
 
     return identity(left, "old") == identity(right, "new")
 

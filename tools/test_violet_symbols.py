@@ -141,7 +141,7 @@ class ArchiveTests(unittest.TestCase):
     def test_relink_accepts_only_private_llvm_suffix_changes(self):
         key = "app-" + "a"*64
         meta = {"arch": "aarch64", "vbdl_code": "b"*64}
-        first = b"DWARF\n0004 0030 t work.llvm.1737"
+        first = b"DWARF\n0004 0030 t work.llvm.1737\n0008 0010 b .Lswitch.table.llvm.1737.576"
         self.elf.write_bytes(first)
         vs.archive(key, self.elf, meta, root=self.root)
 
@@ -158,7 +158,7 @@ class ArchiveTests(unittest.TestCase):
             self.elf.write_bytes(first.replace(b"1737", b"218"))
             vs.archive(key, self.elf, meta, root=self.root)
             for before, after in [(b"DWARF", b"other"), (b"0004", b"0008"), (b"work", b"wrong"),
-                                  (b"0030", b"0001"), (b" t ", b" b "), (b"1737", b"changed")]:
+                                  (b"0030", b"0001"), (b" t ", b" b "), (b"1737", b"changed"), (b".576", b".577")]:
                 self.elf.write_bytes(first.replace(before, after))
                 with self.assertRaisesRegex(FileExistsError, "ambiguous"):
                     vs.archive(key, self.elf, meta, root=self.root)
