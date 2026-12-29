@@ -5059,7 +5059,7 @@ extension Emulator {
         if context.verifyProjectInstall || VoiceBuildHistory.isVoiceBuilder(caller: context.caller.rawValue) {
             tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
                 support: context.supportDirectory, history: history,
-                requiresCheckpoint: VoiceBuildHistory.authoring != nil)
+                requiresCheckpoint: context.verifyProjectInstall || VoiceBuildHistory.authoring != nil)
             if context.verifyProjectInstall && tracked &&
                 (registered?.artifact.standardizedFileURL.path != artifactURL?.standardizedFileURL.path || bundleData != nil) {
                 throw VoiceBuildHistory.Failure.managedBuildRequired

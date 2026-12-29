@@ -180,6 +180,16 @@ class VioletPhoneTest(unittest.TestCase):
         self.assertFalse(typed["ok"])
         self.assertNotIn("screenshot", [c[0] for c in self.device.calls])
 
+    def test_delete_tap_uses_the_same_frame_checks_as_other_actions(self):
+        view = self.phone.session("app-2", independent=True, visual=True)
+        view.execute("open_app", {"app": "coin-flip"})
+        tap = {"frame_id": view.frame_id, "x": 500, "y": 500, "target": "Delete note",
+               "label": "Delete", "icon": "trash", "effect": "delete"}
+        for effect in ("send_message", "purchase", "publish", "security"):
+            self.assertFalse(view.execute("tap_point", dict(tap, effect=effect))["ok"])
+        self.assertTrue(view.execute("tap_point", tap)["ok"])
+        self.assertFalse(view.execute("tap_point", tap)["ok"])
+
     def test_sends_stay_with_the_owner(self):
         view = self.phone.session("app-2", independent=True, visual=True)
         view.execute("open_app", {"app": "coin-flip"})
