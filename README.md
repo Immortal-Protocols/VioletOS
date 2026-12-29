@@ -22,7 +22,7 @@ Outside developers write open apps. The contract they build against is the **dev
 | Surface | Version it carries | Compatibility rule | How developers get it |
 | --- | --- | --- | --- |
 | Device ABI ([runtime/open](runtime/open/README.md)) | The API level, one integer | Only grows. Existing calls, device numbers and layouts do not change, except in a breaking release. | Built into the system |
-| `violet` Rust crate ([apps/lib/violet](apps/lib/violet)) | Semver tags; each release names the lowest API level it needs | May break at a major version. It is linked statically, so apps already built keep running. | A git dependency on a tag |
+| `violet` Rust crate ([apps/lib/violet](apps/lib/violet)) | Semver; each release names the lowest API level it needs | May break at a major version. It is linked statically, so apps already built keep running. | [crates.io](https://crates.io/crates/violet-os-sdk) as `violet-os-sdk`; the library is still `violet` ([how it is published](apps/lib/violet/README.md)) |
 | Python module ([apps/lib/python](apps/lib/python)) | None of its own; it reports the API level | Only grows, like the device ABI: the system image carries it at `/lib/python3.12/violet.py`, so an app cannot pin it. | Ships with the system |
 | Runtime ([runtime/sdk.rs](runtime/sdk.rs), [protocol.rs](runtime/protocol.rs)) | None | No promise. It is the system's private interface between the launcher and Runtime, and changes with the system. | Not offered to outside developers |
 
@@ -36,7 +36,7 @@ Outside developers write open apps. The contract they build against is the **dev
 
 **Architecture.** The public SDK is AArch64 only. The 32-bit system stays in the tree for the test suites that only it carries, and is not a target for outside apps.
 
-**Not built yet.** The API level, the app manifest's lowest API level, tags for the `violet` crate, the Store's filter by API level and a host test that fails when the device ABI changes without a new API level. Until they land, these are the rules new work follows.
+**Not built yet.** The API level, the app manifest's lowest API level, the crate's statement of the lowest API level it needs, the Store's filter by API level and a host test that fails when the device ABI changes without a new API level. Until they land, these are the rules new work follows.
 
 ## Run it on the Mac
 
