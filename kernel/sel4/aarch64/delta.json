@@ -234,7 +234,7 @@
     "platform/sel4/board/qemu64-memory.dts": "18a6f361fc3ec90d81cd9df83fd9be50b088561c85e7313c7bc3a2d8aff94f2c",
     "kernel/sel4/aarch64/aarch64-8bit-asid.patch": "1fdd4cd9313a4f3dcf2fb2c9768476acdb74e999717cbcd52d91bdbc738f8dc5",
     "kernel/sel4/aarch64/ellis-dynamic-timer.patch": "e5c4324a5796dcc6abf2e27134afeb7d54e261f331dab7fa89cdc5ccee5b9826",
-    "kernel/sel4/aarch64/gic-v3-mmio.py": "24f9ff9274122a345d77aaa6d3f92c0f6a15aca50852dd6936b8955d613475a9"
+    "kernel/sel4/aarch64/gic-v3-mmio.py": "23eb51d5ce84920bc075e95d19643e6df9210e8ea7250e42791ca8fb469fb9a8"
   },
   "options": {
     "CMAKE_TOOLCHAIN_FILE": {

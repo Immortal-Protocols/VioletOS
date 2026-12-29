@@ -1501,7 +1501,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     # --- Long-tail / high-priority tests started immediately at t=0 ---
     add_rustc_test(
         dag, cas, rustc_bin, cc_bin, "storage_host", REPO / "services/storage/tests/host.rs",
-        REPO / "build/tests/storage/host", extra_flags=["--cfg", "fogona_migration"], priority=1,
+        REPO / "build/tests/storage/host", extra_flags=["--cfg", "fogona_migration", "--cfg", "host_aes"], priority=1,
     )
     add_rustc_test(
         dag, cas, rustc_bin, cc_bin, "crypt_host", REPO / "services/storage/crypt/tests/host.rs",

@@ -62,6 +62,11 @@ impl Preview {
         violet::store_index::stale(self.start, self.end, now())
     }
 
+    /// Only the compatible release offered by default can promote a listing.
+    pub fn reviewed(&self) -> bool {
+        self.choice(None).is_some_and(|(_, status)| *status == "Reviewed") && !self.stale()
+    }
+
     pub fn contains(&self, asset: &ReleaseAsset) -> bool {
         self.choice(Some(asset)).is_some()
     }
@@ -400,6 +405,56 @@ mod tests {
         assert_eq!(cache.refresh(124, response, apply).unwrap(), first);
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn only_the_current_reviewed_offer_leads_the_store() {
+        use crate::shelf;
+        TEST_IMAGE.set(true);
+        let keys = cache(Path::new("unused"));
+        let sig = response(&format!("{URL}.sig"), "", 64).unwrap();
+        let doc = Catalogue::verify(BODY, &sig.body, keys.index, keys.verdict).unwrap();
+        let mut remote = listings(&doc);
+        // Exercise presentation with synthetic outcomes after signature verification.
+        for repo in &mut remote {
+            let p = repo.preview.as_mut().unwrap();
+            p.end = now() + 600;
+            assert!(!p.reviewed());
+            p.choices[0].1 = "Not reviewed";
+        }
+        let p = remote[1].preview.as_mut().unwrap();
+        p.choices.push((p.choices[0].0.clone(), "Reviewed"));
+        assert!(!p.reviewed(), "an older review must not transfer");
+        p.choices[0].1 = "Reviewed";
+        let mut entries = catalogue::build_with_state("", "", "", &remote);
+        entries.sort_by_key(|e| e.reviewed());
+        entries[0].title = "Alpha".into();
+        entries[0].fetched = 999;
+        entries[1].title = "Zeta Alpha".into();
+        assert!(catalogue::shown(&entries, "", catalogue::TOP).0[0].reviewed());
+        assert!(catalogue::narrowed(&entries, "Alpha")[0].reviewed());
+        assert!(catalogue::by_fetched(entries.iter().collect())[0].reviewed());
+
+        let mut apps = shelf::all(&entries, &remote, "", &|_| None);
+        for app in &mut apps {
+            app.name = if app.reviewed { "Zeta Alpha" } else { "Alpha" }.into();
+            app.since = if app.reviewed { "2025" } else { "2026" }.into();
+            app.kind = 1;
+            app.by = "maker".into();
+            app.here = true;
+            app.removable = true;
+        }
+        for list in [shelf::of(&apps, 1), shelf::by(&apps, "maker"), shelf::made(&apps, "maker"),
+                     shelf::here(&apps), shelf::search(&apps, "Alpha")] {
+            assert_eq!(list.len(), 2);
+            assert!(list[0].reviewed && !list[1].reviewed);
+        }
+        entries[1].revoked = true;
+        assert!(!entries[1].reviewed());
+        entries[1].revoked = false;
+        entries[1].preview.as_mut().unwrap().end = 1;
+        assert_eq!(catalogue::narrowed(&entries, "Alpha")[0].title, "Alpha");
+        TEST_IMAGE.set(false);
     }
 
     #[test]

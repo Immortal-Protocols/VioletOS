@@ -3210,7 +3210,7 @@ final class AgentModel: ObservableObject {
                     into: workspace,
                     expectedArch: phoneArch,
                     isEmulator: isEmulator,
-                    verifiedDeviceBuild: try verifiedDeviceBundle(name: name, data: Data(contentsOf: fileURL))
+                    support: host.support
                 )
             } catch {
                 done(false, error.localizedDescription)

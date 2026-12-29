@@ -56,10 +56,12 @@ def main():
          "gicv3_mmio_write32(&gic_rdist_sgi_ppi_map[CURRENT_CPU_INDEX()]->ipriorityrn[i / 4], priority);"),
     ]
     for old, new in replacements:
-        if old not in text:
+        # A tree an earlier build already patched has the new form alone.
+        if old not in text and new not in text:
             raise SystemExit(f"unexpected gic_v3.c layout: missing {old!r}")
         text = text.replace(old, new)
-    path.write_text(text)
+    if text != path.read_text():
+        path.write_text(text)
 
 
 if __name__ == "__main__":

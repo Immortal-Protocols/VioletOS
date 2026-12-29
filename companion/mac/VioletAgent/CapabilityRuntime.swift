@@ -411,6 +411,44 @@ extension CapabilityControlBackend {
     }
 }
 
+extension AppInstallInput {
+    /// Only file-backed VBDL transfers get the guest's larger limit. Guests
+    /// without VSHM keep their existing bounded, in-memory fallback.
+    func openPreviewBundle(context: CapabilityPathValidator.Context, streaming: Bool) throws
+        -> (url: URL, payload: PreviewInstallPayload)? {
+        guard let path = bundlePath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+            if bundleSHA256 != nil { throw CapabilityError.invalidArgument("bundleSHA256 requires bundlePath.") }
+            return nil
+        }
+        guard (binaryPath ?? "").isEmpty, (dataBase64 ?? "").isEmpty else {
+            throw CapabilityError.invalidArgument("Provide a bundlePath or a binary, not both.")
+        }
+        let file = try CapabilityPathValidator.openValidatedFile(
+            at: path, maxBytes: PreviewInstallPayload.maxBundleBytes, context: context, label: "bundlePath")
+        let payload: PreviewInstallPayload
+        if streaming {
+            do {
+                payload = try PreviewInstallPayload.validatedBundle(file.handle, count: file.count)
+            } catch let error as PreviewInstallPayload.Failure {
+                throw CapabilityError.invalidArgument(error.localizedDescription)
+            }
+        } else {
+            guard file.count <= PreviewInstallPayload.legacyBundleBytes else {
+                throw CapabilityError.conflict("Bundles over 128 MiB require a running Preview with VSHM support.")
+            }
+            guard let data = try file.handle.read(upToCount: file.count), data.count == file.count,
+                  data.starts(with: "VBDL1\0\0\0".utf8) else {
+                throw CapabilityError.invalidArgument("Bundle file is not a valid VBDL1 archive.")
+            }
+            payload = .bytes(data)
+        }
+        if let bundleSHA256, payload.digest != bundleSHA256 {
+            throw CapabilityError.conflict("The bundle no longer matches the selected build.")
+        }
+        return (file.url, payload)
+    }
+}
+
 // MARK: - Capability Coordinator
 
 final class CapabilityCoordinator: @unchecked Sendable {

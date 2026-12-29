@@ -49,6 +49,21 @@ pub struct AppState {
     pub notice: Option<String>,
 }
 
+impl AppState {
+    pub fn open_mission(&self, number: u64) -> Option<&Mission> {
+        self.missions.iter().find(|m| m.number == number && !m.closed)
+    }
+
+    pub fn refresh_label(&self) -> &'static str {
+        match (self.loading, self.error.is_some(), self.missions.is_empty()) {
+            (true, _, _) => "Checking GitHub…",
+            (_, true, true) => "Missions unavailable · Retry",
+            (_, true, _) => "List may be outdated · Retry",
+            _ => "Refresh missions",
+        }
+    }
+}
+
 /// Side-effect requested by user interaction.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -310,7 +325,7 @@ enum FeedBlock {
     LoadingCard { title: String, subtitle: String, rect: RectF },
     OfflineCard { title: String, message: String, card: RectF, retry: RectF },
     EmptyCard { title: String, subtitle: String, rect: RectF },
-    FootNote { text: String, y: f32 },
+    Refresh(RectF),
 }
 
 struct FeedLayout {
@@ -377,6 +392,12 @@ fn build_feed_layout(query: &str, category: Option<Category>, state: &AppState) 
     let needle = query.trim().to_ascii_lowercase();
     let searching = !needle.is_empty();
 
+    // A failed refresh should be visible even when a saved list is available.
+    if state.error.is_some() && !state.missions.is_empty() {
+        blocks.push(FeedBlock::Refresh(RectF { x, y, w: FULL, h: 48.0 }));
+        y += 48.0 + layout::STACK_MD;
+    }
+
     // Compact Top 3 Leaderboard at the top of the home feed (hidden while searching)
     if !searching && category.is_none() && !state.contributors.is_empty() {
         let see_all = RectF {
@@ -415,7 +436,7 @@ fn build_feed_layout(query: &str, category: Option<Category>, state: &AppState) 
                 h: 48.0,
             };
             blocks.push(FeedBlock::OfflineCard {
-                title: "Offline".into(),
+                title: "Missions unavailable".into(),
                 message: err.clone(),
                 card,
                 retry,
@@ -428,6 +449,8 @@ fn build_feed_layout(query: &str, category: Option<Category>, state: &AppState) 
                 rect: RectF { x, y: y + 8.0, w: FULL, h: 172.0 },
             });
             y += 188.0;
+            blocks.push(FeedBlock::Refresh(RectF { x, y, w: FULL, h: 48.0 }));
+            y += 48.0;
         }
         return FeedLayout { blocks, total_h: y + LIST_FOOT };
     }
@@ -438,7 +461,7 @@ fn build_feed_layout(query: &str, category: Option<Category>, state: &AppState) 
             .missions
             .iter()
             .enumerate()
-            .filter(|(_, m)| category.is_none_or(|cat| !m.closed && m.category == cat) && mission_matches(m, &needle))
+            .filter(|(_, m)| !m.closed && category.is_none_or(|cat| m.category == cat) && mission_matches(m, &needle))
             .map(|(i, _)| i)
             .collect();
 
@@ -508,19 +531,15 @@ fn build_feed_layout(query: &str, category: Option<Category>, state: &AppState) 
     if !any_open {
         blocks.push(FeedBlock::EmptyCard {
             title: "All missions completed".into(),
-            subtitle: "New missions appear here automatically from GitHub.".into(),
+            subtitle: "Refresh to check for open missions.".into(),
             rect: RectF { x, y: y + 8.0, w: FULL, h: 172.0 },
         });
         y += 188.0;
     }
 
-    if state.error.is_some() {
-        y += 6.0;
-        blocks.push(FeedBlock::FootNote {
-            text: "Offline · showing cached missions".into(),
-            y,
-        });
-        y += 20.0;
+    if state.error.is_none() {
+        blocks.push(FeedBlock::Refresh(RectF { x, y, w: FULL, h: 48.0 }));
+        y += 48.0;
     }
 
     FeedLayout {
@@ -987,6 +1006,17 @@ impl Face {
         self.profile = Some(ProfilePane::open(handle.into(), 0.0));
     }
 
+    /// A refresh can retire a mission while its page or launch form is open.
+    pub fn sync(&mut self, state: &AppState) {
+        if self.detail.as_ref().is_some_and(|d| state.open_mission(d.number).is_none())
+            || self.launch.as_ref().is_some_and(|l| state.open_mission(l.number).is_none())
+        {
+            self.leave();
+            self.detail = None;
+            self.launch = None;
+        }
+    }
+
     pub fn leave(&mut self) {
         // (a pane that a finger had is in its place)
         if self.back.has() {
@@ -1155,7 +1185,7 @@ impl Face {
             if parts::back_hit(x, y) {
                 return Target::DetailBack;
             }
-            let can_start = state.missions.iter().any(|m| m.number == detail.number && !m.url.is_empty());
+            let can_start = state.open_mission(detail.number).is_some_and(|m| !m.url.is_empty());
             let deck = detail_deck_top();
             if can_start && y >= deck && y < deck + DETAIL_DECK_H && x >= layout::MARGIN && x < layout::MARGIN + FULL {
                 return Target::DetailStart;
@@ -1227,7 +1257,8 @@ impl Face {
                 FeedBlock::MissionRow { number, rect, .. } if rect.contains(x, local_y) => {
                     return Target::MissionRow(number);
                 }
-                FeedBlock::OfflineCard { retry, .. } if retry.contains(x, local_y) => {
+                FeedBlock::OfflineCard { retry, .. } | FeedBlock::Refresh(retry)
+                    if !state.loading && retry.contains(x, local_y) => {
                     return Target::Retry;
                 }
                 _ => {}
@@ -1352,6 +1383,7 @@ impl Face {
                 None
             }
             Target::MissionRow(number) => {
+                state.open_mission(number)?;
                 self.search_typing = false;
                 fp::feel::haptic("tick");
                 self.detail = Some(DetailPane::open(number, W));
@@ -1378,9 +1410,8 @@ impl Face {
                 None
             }
             Target::DetailStart => {
-                if let Some(number) = self.detail.as_ref().map(|d| d.number) {
-                    self.launch = Some(LaunchPane::open(number, W, String::new(), true));
-                }
+                let mission = state.open_mission(self.detail.as_ref()?.number)?;
+                self.launch = Some(LaunchPane::open(mission.number, W, String::new(), true));
                 None
             }
             Target::LaunchBack => {
@@ -1413,7 +1444,7 @@ impl Face {
                     .launch
                     .as_ref()
                     .map(|l| (l.number, l.notes.clone()))?;
-                let mission = state.missions.iter().find(|m| m.number == number)?;
+                let mission = state.open_mission(number)?;
                 let prompt = model::compose_agent_prompt(mission, &notes);
                 if let Some(l) = self.launch.as_mut() {
                     l.typing = false;
@@ -2083,10 +2114,13 @@ impl Face {
                         self.draw_empty_card(cv, f, rect.x, y, rect.w, rect.h, title, subtitle);
                     }
                 }
-                FeedBlock::FootNote { text, y: by } => {
-                    let y = top + *by - scroll;
-                    if y < foot && y + 20.0 > top {
-                        f.label_mid(cv, t.caption, text, layout::MARGIN, layout::MARGIN + FULL, y, g.ink_3);
+                FeedBlock::Refresh(rect) => {
+                    let y = top + rect.y - scroll;
+                    if y < foot && y + rect.h > top {
+                        parts::key_moving(
+                            cv, f, rect.x, y, rect.w, rect.h, state.refresh_label(), Some("refresh"),
+                            Tone::Key, self.pressed == Some(Target::Retry), self.travel(&Target::Retry),
+                        );
                     }
                 }
             }
@@ -3485,6 +3519,42 @@ mod tests {
     }
 
     #[test]
+    fn refresh_retires_open_details_and_pending_launches() {
+        let _look = fp::look::hold_worn();
+        wear(settings_from(&[]));
+        for removed in [false, true] {
+            let mut app = crate::MissionsApp::new();
+            app.state = sample_state();
+            app.face.open_launch_immediate(184, "Use haptics", true);
+            app.face.sync(&app.state);
+            assert_eq!(app.face.notes(), "Use haptics");
+            let (y, h) = app.face.launch_send_frame();
+            let (x, y) = (fp::px(180.0), fp::px(y + h / 2.0));
+            app.face.touch(TOUCH_DOWN, x, y, 1_000, &app.state);
+            assert_eq!(app.face.pressed, Some(Target::LaunchSend));
+
+            let mut missions = app.state.missions.clone();
+            if removed {
+                missions.retain(|m| m.number != 184);
+            } else {
+                missions.iter_mut().find(|m| m.number == 184).unwrap().closed = true;
+            }
+            app.tx.send(crate::FetchMsg::Loaded(Ok(missions))).unwrap();
+            assert!(app.poll_worker());
+            assert_eq!(app.face.screen(), ScreenKind::Feed);
+            assert!(!app.face.typing());
+            assert!(app.face.touch(TOUCH_UP, x, y, 20_000, &app.state).1.is_none());
+            app.face.tap(Target::MissionRow(184), &app.state);
+            assert_eq!(app.face.screen(), ScreenKind::Feed);
+            app.face.open_detail_immediate(184);
+            app.face.sync(&app.state);
+            assert_eq!(app.face.screen(), ScreenKind::Feed);
+            app.face.open_launch_immediate(184, "", false);
+            assert!(app.face.tap(Target::LaunchSend, &app.state).is_none());
+        }
+    }
+
+    #[test]
     fn launch_clear_button_empties_notes_and_summary_dismisses_keyboard() {
         let _look = fp::look::hold_worn();
         wear(settings_from(&[]));
@@ -3530,6 +3600,10 @@ mod tests {
             })
             .collect();
         assert_eq!(matched, vec![181]);
+        let mut refreshed = state.clone();
+        refreshed.missions.iter_mut().find(|m| m.number == 181).unwrap().closed = true;
+        let results = build_feed_layout(face.query(), None, &refreshed);
+        assert!(!results.blocks.iter().any(|b| matches!(b, FeedBlock::MissionRow { .. })));
 
         // Clear search text via inline clear button
         tap_logical(&mut face, layout::MARGIN + FULL - 16.0, search_top(None) + 24.0, &state);
@@ -3560,6 +3634,37 @@ mod tests {
             assert_eq!(face.category, Some(cat));
             face.tap(Target::CategoryBack, &state);
             assert_eq!(face.category, None);
+        }
+    }
+
+    #[test]
+    fn saved_missions_stay_visible_with_a_working_retry_above_them() {
+        let _look = fp::look::hold_worn();
+        wear(settings_from(&[]));
+        let mut state = sample_state();
+        state.error = Some("GitHub rate limit reached".into());
+        let mut face = Face::new();
+        let layout = build_feed_layout("", None, &state);
+        let FeedBlock::Refresh(button) = layout.blocks[0] else { panic!("missing retry") };
+        assert!(layout.blocks.iter().any(|b| matches!(b, FeedBlock::MissionRow { .. })));
+        let (top, _) = face.list_window();
+        let y = top + button.y + button.h / 2.0;
+        assert_eq!(tap_logical(&mut face, 180.0, y, &state), Some(Action::Refresh));
+        state.loading = true;
+        assert_eq!(tap_logical(&mut face, 180.0, y, &state), None);
+    }
+
+    #[test]
+    fn a_board_with_no_open_missions_can_refresh() {
+        let _look = fp::look::hold_worn();
+        let mut state = sample_state();
+        for m in &mut state.missions {
+            m.closed = true;
+        }
+        for state in [state, AppState::default()] {
+            let layout = build_feed_layout("", None, &state);
+            assert!(!layout.blocks.iter().any(|b| matches!(b, FeedBlock::MissionRow { .. })));
+            assert!(matches!(layout.blocks.last(), Some(FeedBlock::Refresh(_))));
         }
     }
 
