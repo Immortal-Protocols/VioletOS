@@ -12,6 +12,7 @@ use super::{
     vector::{self, Tile},
     world::Place,
 };
+pub use layers::Budget;
 use std::{
     sync::{mpsc, Arc},
     time::{Duration, Instant},
@@ -163,14 +164,15 @@ impl Online {
             tones: Tones::drawn(super::sheets::STYLES[style].sheet.as_ref()),
         });
     }
-    pub fn poll(&mut self, allow_overlays: bool) -> Option<Update> {
+    pub fn poll(&mut self, budget: Budget) -> Option<Update> {
+        let allow_overlays = budget != Budget::Paused;
         let update = if self.deferred.is_some() {
             if !allow_overlays {
                 return None;
             }
             self.deferred.take()?
         } else {
-            match self.worker.as_mut()?.poll(allow_overlays) {
+            match self.worker.as_mut()?.poll(budget) {
                 Ok(update) => update,
                 Err(mpsc::TryRecvError::Empty) => return None,
                 Err(mpsc::TryRecvError::Disconnected) => {

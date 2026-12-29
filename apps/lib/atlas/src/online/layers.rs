@@ -49,25 +49,38 @@ impl<T> Layer<T> {
     }
 }
 
-// One worker. Pause only between tiles. Changing the view must release
-// a waiting decoder even when the finger never leaves the screen.
+/// The UI grants one decode per pan frame. Unused grants never accumulate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Budget {
+    #[default]
+    Paused,
+    OneTile,
+    Idle,
+}
+
 #[derive(Default)]
-pub(super) struct Idle {
-    ready: Mutex<bool>,
+pub(super) struct Gate {
+    budget: Mutex<Budget>,
     wake: Condvar,
 }
-impl Idle {
-    pub fn set(&self, ready: bool) {
-        let mut state = self.ready.lock().unwrap();
-        *state = ready;
+impl Gate {
+    pub fn set(&self, budget: Budget) {
+        *self.budget.lock().unwrap() = budget;
         self.wake.notify_one();
     }
+
     pub fn wait(&self, current: impl Fn() -> bool) -> bool {
-        let mut ready = self.ready.lock().unwrap();
-        while !*ready && current() {
-            ready = self.wake.wait(ready).unwrap();
+        let mut budget = self.budget.lock().unwrap();
+        while *budget == Budget::Paused && current() {
+            budget = self.wake.wait(budget).unwrap();
         }
-        current()
+        if !current() {
+            return false;
+        }
+        if *budget == Budget::OneTile {
+            *budget = Budget::Paused;
+        }
+        true
     }
 }
 
@@ -91,13 +104,25 @@ mod tests {
         assert_eq!(*b.get(tile(0), || panic!()).unwrap().0, 99);
     }
     #[test]
+    fn pan_budget_never_banks_unused_work() {
+        let gate = Gate::default();
+        for _ in 0..10 {
+            gate.set(Budget::OneTile);
+        }
+        assert!(gate.wait(|| true));
+        assert_eq!(*gate.budget.lock().unwrap(), Budget::Paused);
+        gate.set(Budget::Idle);
+        assert!(gate.wait(|| true) && gate.wait(|| true));
+    }
+
+    #[test]
     fn paused_work_can_resume_or_be_superseded() {
-        let gate = Arc::new(Idle::default());
+        let gate = Arc::new(Gate::default());
         let other = gate.clone();
         let task = std::thread::spawn(move || other.wait(|| true));
-        gate.set(true);
+        gate.set(Budget::Idle);
         assert!(task.join().unwrap());
-        gate.set(false);
+        gate.set(Budget::Paused);
         assert!(!gate.wait(|| false));
     }
 }

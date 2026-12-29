@@ -1,7 +1,7 @@
 //! One decoder owns the source and its caches. The UI replaces pending
 //! work instead of queueing intermediate views during a gesture.
 use super::{
-    layers,
+    layers::{Budget, Gate},
     plan::supporting,
     source::{Interest, Memory, Source},
     Job, Update,
@@ -37,7 +37,7 @@ impl Pending {
 }
 
 pub(super) struct Worker {
-    idle: Arc<layers::Idle>,
+    gate: Arc<Gate>,
     send: mpsc::SyncSender<()>,
     pending: Arc<Mutex<Pending>>,
     receive: Option<mpsc::Receiver<Update>>,
@@ -53,7 +53,7 @@ impl Worker {
             pending: Arc::default(),
             generation: Arc::default(),
             wanted: Arc::default(),
-            idle: Arc::default(),
+            gate: Arc::default(),
         };
         (worker, jobs)
     }
@@ -62,7 +62,7 @@ impl Worker {
         let (worker, jobs) = Self::channels();
         let slot = worker.pending.clone();
         let seq = worker.generation.clone();
-        let gate = worker.idle.clone();
+        let gate = worker.gate.clone();
         let latest = worker.wanted.clone();
         std::thread::Builder::new()
             .name("atlas source".into())
@@ -102,6 +102,7 @@ impl Worker {
                             }
                             mem.annotations(
                                 &view,
+                                current,
                                 || gate.wait(current),
                                 |update| {
                                     let _ = done.send(update);
@@ -115,9 +116,9 @@ impl Worker {
         Some(worker)
     }
 
-    pub(super) fn poll(&mut self, idle: bool) -> Result<Update, mpsc::TryRecvError> {
+    pub(super) fn poll(&mut self, budget: Budget) -> Result<Update, mpsc::TryRecvError> {
         let receive = self.receive.as_ref().ok_or(mpsc::TryRecvError::Empty)?;
-        self.idle.set(idle);
+        self.gate.set(budget);
         let result = receive.try_recv();
         if matches!(
             result,
@@ -144,7 +145,7 @@ impl Worker {
         };
         self.wanted.lock().unwrap().set(tiles);
         let id = self.generation.fetch_add(1, SeqCst) + 1;
-        self.idle.set(false);
+        self.gate.set(Budget::Paused);
         let receive = self.pending.lock().unwrap().replace(id, task);
         // Release the slot lock before dropping a queued frame.
         self.receive = receive;
@@ -156,7 +157,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.wanted.lock().unwrap().set(vec![]);
         self.generation.fetch_add(1, SeqCst);
-        self.idle.set(false);
+        self.gate.set(Budget::Paused);
     }
 }
 

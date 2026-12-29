@@ -538,12 +538,18 @@ impl Maps {
     }
 
     fn receive_tiles(&mut self) -> bool {
-        use super::online::Update;
+        use super::online::{Budget, Update};
         let Some(origin) = self.origin else { return false };
-        let idle = !self.dragging_map() && self.glide.is_none() && self.flight.is_none()
-            && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
-            && self.tiles.as_ref().is_none_or(Cache::settled);
-        let Some(update) = self.online.poll(idle) else { return false };
+        let budget = if self.flight.is_some() || self.glide.is_some() || self.lz.motion.moving() {
+            Budget::Paused
+        } else if self.dragging_map() || self.vx.motion.moving() || self.vy.motion.moving() {
+            Budget::OneTile
+        } else if self.tiles.as_ref().is_none_or(Cache::settled) {
+            Budget::Idle
+        } else {
+            Budget::Paused
+        };
+        let Some(update) = self.online.poll(budget) else { return false };
         let places = match update {
             Update::Base(mut frame) => {
                 if frame.preview && frame.cache.is_none() {

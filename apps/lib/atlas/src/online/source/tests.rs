@@ -124,8 +124,13 @@ fn foreground_cache_no_network_and_stale_generation() {
     assert!(reused.cache.is_none());
     assert_eq!(reused.ground.parts.len(), 3);
     let mut layers = Vec::new();
-    mem.annotations(&view, || false, |_| panic!("obsolete view"));
-    mem.annotations(&view, || true, |layer| layers.push(layer));
+    mem.annotations(
+        &view,
+        || false,
+        || panic!("obsolete decode"),
+        |_| panic!("obsolete view"),
+    );
+    mem.annotations(&view, || true, || true, |layer| layers.push(layer));
     assert!(matches!(
         layers.as_slice(),
         [Update::Streets(_), Update::Pins(_)]

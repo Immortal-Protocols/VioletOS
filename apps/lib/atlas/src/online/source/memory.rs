@@ -154,6 +154,7 @@ impl Memory {
         &mut self,
         view: &View,
         current: impl Fn() -> bool,
+        permit: impl Fn() -> bool,
         mut send: impl FnMut(Update),
     ) {
         let parts = &self.parts;
@@ -173,6 +174,9 @@ impl Memory {
                 continue;
             }
             if let Some((piece, bytes)) = self.layers.streets.get(part.tile, || {
+                if !permit() {
+                    return None;
+                }
                 let scene = decoder.decode(part.tile, &part.overlays.streets)?;
                 let piece = Ground::of(&scene, view.origin);
                 decoder.recycle(scene);
@@ -200,6 +204,9 @@ impl Memory {
                 continue;
             }
             if let Some((pins, _)) = self.layers.pins.get(part.tile, || {
+                if !permit() {
+                    return None;
+                }
                 let mut scene = decoder.decode(part.tile, &part.overlays.pins)?;
                 let pins = std::mem::take(&mut scene.places);
                 decoder.recycle(scene);
@@ -326,6 +333,7 @@ mod tests {
             let mut ids = Vec::new();
             mem.annotations(
                 &view,
+                || true,
                 || true,
                 |update| match update {
                     Update::Streets(g) => labels = Some(g.parts[0].1.clone()),
