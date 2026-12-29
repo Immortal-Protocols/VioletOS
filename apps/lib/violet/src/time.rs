@@ -8,35 +8,25 @@
 //! 2026 to 2031 (the `dump` test writes the table that was compared). A
 //! country that changes its rule needs a new image.
 //! Only the "Mm.w.d" form of a rule is understood, which is all these need.
-use crate::CITIES;
+include!("towns.rs");
 
-/// The rule for each of `CITIES`, in the same order.
-pub const ZONES: [&str; 20] = [
-    "PST8PDT,M3.2.0,M11.1.0",        // San Francisco
-    "PST8PDT,M3.2.0,M11.1.0",        // Oakland
-    "PST8PDT,M3.2.0,M11.1.0",        // Los Angeles
-    "PST8PDT,M3.2.0,M11.1.0",        // Seattle
-    "EST5EDT,M3.2.0,M11.1.0",        // New York
-    "CST6CDT,M3.2.0,M11.1.0",        // Chicago
-    "CST6CDT,M3.2.0,M11.1.0",        // Austin
-    "EST5EDT,M3.2.0,M11.1.0",        // Miami
-    "MST7MDT,M3.2.0,M11.1.0",        // Denver
-    "EST5EDT,M3.2.0,M11.1.0",        // Boston
-    "HST10",                         // Honolulu
-    "AKST9AKDT,M3.2.0,M11.1.0",      // Anchorage
-    "CST6",                          // Mexico City
-    "GMT0BST,M3.5.0/1,M10.5.0",      // London
-    "CET-1CEST,M3.5.0,M10.5.0/3",    // Paris
-    "CET-1CEST,M3.5.0,M10.5.0/3",    // Berlin
-    "JST-9",                         // Tokyo
-    "AEST-10AEDT,M10.1.0,M4.1.0/3",  // Sydney
-    "IST-5:30",                      // Mumbai
-    "EET-2EEST,M4.5.5/0,M10.5.4/24", // Cairo
-];
+/// The names of the cities, and their lands, in the order of `TOWNS`.
+pub const CITIES: [&str; TOWNS.len()] = {
+    let mut out = [""; TOWNS.len()];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = TOWNS[i].0;
+        i += 1;
+    }
+    out
+};
+pub fn land(city: usize) -> &'static str {
+    TOWNS[city.min(TOWNS.len() - 1)].1
+}
 
 /// The rule for the city with this index in `CITIES` (the setting time.city).
 pub fn zone(city: usize) -> &'static str {
-    ZONES[city.min(CITIES.len() - 1)]
+    TOWNS[city.min(TOWNS.len() - 1)].2
 }
 
 /// Days since 1970-01-01 to (year, month, day) (Howard Hinnant's algorithm).
@@ -296,12 +286,43 @@ mod tests {
 
     #[test]
     fn every_city_has_a_rule_that_parses() {
-        assert_eq!(ZONES.len(), CITIES.len());
-        for (i, tz) in ZONES.iter().enumerate() {
-            assert!(parse(tz).is_some(), "{}: {tz}", CITIES[i]);
+        for (i, (city, .., tz, _, _)) in TOWNS.iter().enumerate() {
+            assert!(parse(tz).is_some(), "{city}: {tz}");
             assert!(local(tz, 1_795_000_000).is_some());
+            assert_eq!((CITIES[i], zone(i)), (*city, *tz));
         }
-        assert_eq!(zone(999), ZONES[19]);
+        assert_eq!(zone(999), TOWNS[TOWNS.len() - 1].2);
+        assert_eq!((CITIES[4], land(4), CITIES[19]), ("New York", "New York", "Cairo"), "a setting keeps a city by its place");
+    }
+
+    /// The minutes each city is ahead of Greenwich on 15 January and on 15 July 2027, as the time zone database has it (2026f), whoever reads the rules.
+    #[rustfmt::skip]
+    const REALLY: [(i64, i64); TOWNS.len()] = [
+        (-480, -420), (-480, -420), (-480, -420), (-480, -420), (-300, -240), (-360, -300), (-360, -300), (-300, -240), (-420, -360), (-300, -240), (-600,
+        -600), (-540, -480), (-360, -360), (0, 60), (60, 120), (60, 120), (540, 540), (660, 600), (330, 330), (120, 180), (-480, -420), (-480, -420), (-480,
+        -420), (-480, -420), (-480, -420), (-480, -420), (-420, -420), (-420, -360), (-420, -360), (-420, -360), (-360, -300), (-360, -300), (-360, -300),
+        (-360, -300), (-360, -300), (-360, -300), (-360, -300), (-360, -300), (-360, -300), (-360, -300), (-300, -240), (-300, -240), (-300, -240), (-300,
+        -240), (-300, -240), (-300, -240), (-300, -240), (-300, -240), (-300, -240), (-300, -240), (-300, -240), (-300, -240), (-420, -420), (-360, -360),
+        (-300, -300), (-300, -240), (-300, -240), (-300, -240), (-240, -180), (-480, -420), (-360, -360), (-360, -360), (-240, -240), (-240, -240), (-300,
+        -300), (-360, -360), (-360, -360), (-300, -300), (-300, -300), (-300, -300), (-240, -240), (-300, -300), (-300, -300), (-240, -240), (-180, -240),
+        (-180, -180), (-180, -180), (-180, -180), (-180, -180), (-180, -180), (-180, -180), (-180, -180), (0, 0), (0, 60), (0, 60), (0, 60), (0, 60), (0, 60),
+        (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60,
+        120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120),
+        (60, 120), (60, 120), (120, 180), (120, 180), (120, 180), (120, 180), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120), (60, 120),
+        (60, 120), (60, 120), (120, 180), (120, 180), (120, 180), (120, 180), (180, 180), (180, 180), (240, 240), (240, 240), (240, 240), (120, 180), (180,
+        180), (120, 180), (120, 180), (180, 180), (180, 180), (180, 180), (180, 180), (180, 180), (240, 240), (240, 240), (210, 210), (270, 270), (0, 0), (60,
+        60), (60, 60), (0, 0), (0, 0), (0, 0), (60, 60), (60, 60), (120, 120), (180, 180), (180, 180), (180, 180), (180, 180), (120, 120), (120, 120), (300,
+        300), (300, 300), (300, 300), (300, 300), (330, 330), (330, 330), (330, 330), (330, 330), (330, 330), (330, 330), (345, 345), (360, 360), (390, 390),
+        (420, 420), (420, 420), (420, 420), (420, 420), (420, 420), (480, 480), (480, 480), (480, 480), (480, 480), (480, 480), (480, 480), (480, 480), (480,
+        480), (480, 480), (480, 480), (480, 480), (480, 480), (540, 540), (540, 540), (540, 540), (540, 540), (540, 540), (480, 480), (630, 570), (570, 570),
+        (600, 600), (660, 600), (660, 600), (660, 600), (780, 720), (780, 720), (720, 720)
+    ];
+    #[test]
+    fn it_is_as_late_in_every_city_as_it_really_is_there() {
+        for ((city, _, tz, ..), (january, july)) in TOWNS.iter().zip(REALLY) {
+            let ahead = |utc: i64| offset(tz, utc).unwrap().seconds / 60;
+            assert_eq!((ahead(1_800_014_400), ahead(1_815_652_800)), (january, july), "{city}");
+        }
     }
 
     #[test]

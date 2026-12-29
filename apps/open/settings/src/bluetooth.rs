@@ -5,12 +5,12 @@
 //! opens directly from Music. A disappearing route never resumes playback.
 use std::time::Instant;
 use violet::faceplate::{feel, scroll::{self, Scroller}, spring::Glide};
-use super::studio;
 mod output;
 use std::fs::File;
 use std::io::{Read, Write};
 
 use super::faceplate::{self as fpage, Dialog, Lamp, Notice};
+use super::{stack::Stack, studio};
 use violet::faceplate::{
     self as fp,
     parts::{self, Row, Tone, Trail, FULL, H},
@@ -18,6 +18,9 @@ use violet::faceplate::{
     Typography,
 };
 use violet::{Canvas, Fonts};
+
+/// What it looks like in Studio.
+mod page;
 
 const DEVICE: &str = "/dev/violet/bluetooth";
 
@@ -285,6 +288,16 @@ pub struct App {
     closing: Option<Dialog>,
     /// What the host last said that the user should hear (paired, failed).
     notice: Option<Notice>,
+    /// Its pages in Studio.
+    pub pages: Stack,
+    /// (Studio, page.rs) The device whose page is open, the one a question is about, by their addresses; when it looked around last; and what was asked for that is the
+    /// menu's to do.
+    open: String,
+    open_audio: bool,
+    asks: String,
+    asks_audio: bool,
+    rests: Option<std::time::Instant>,
+    pub wants: Option<fpage::Action>,
 }
 
 /// One thing on the page: a label over a list, a list, or a line for an empty list.
@@ -298,15 +311,12 @@ enum Block {
 fn reduced() -> bool { fp::look().settings.is("reduce", "on") }
 
 fn window_top() -> f32 {
-    if super::studio::on() {
-        return super::studio::PAGE_TOP;
-    }
     parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD
 }
 
 impl App {
     pub fn new() -> App {
-        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, checked_jack: None, fonts: Typography::load(), scroll: Scroller::new(H, 0.0), down_y: None, pressed_addr: None, output: output::Picker::new(), feedback: output::Feedback::default(), dialog: None, closing: None, notice: None }
+        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, checked_jack: None, fonts: Typography::load(), scroll: Scroller::new(H, 0.0), down_y: None, pressed_addr: None, output: output::Picker::new(), feedback: output::Feedback::default(), dialog: None, closing: None, notice: None, pages: Stack::new(), open: String::new(), open_audio: false, asks: String::new(), asks_audio: false, rests: None, wants: None }
     }
     fn say(&mut self, line: &str) {
         println!("settings: bluetooth {line}");
@@ -331,6 +341,8 @@ impl App {
         self.dialog = None;
         self.closing = None;
         self.notice = None;
+        self.pages = Stack::new();
+        self.open.clear();
         // (the page is seen anew: the back key, held as it went, is at rest)
         self.presses.clear();
         self.model = Model::default();
@@ -351,6 +363,14 @@ impl App {
         if cfg!(target_pointer_width = "64") && !self.model.unavailable { self.say("audio scan"); }
         self.scan_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(12));
     }
+    fn pair(&mut self, addr: &str) {
+        let Some(n) = self.model.nearby.iter().find(|n| n.addr == addr && !n.audio) else { return };
+        if self.model.connecting.is_some() { return; }
+        self.model.note = format!("Pairing with {}\u{2026}", n.name);
+        self.model.note_bad = false;
+        self.model.pairing = Some(addr.into());
+        self.say(&format!("pair {addr}"));
+    }
     /// The page closes: the device goes (and with it the scan).
     pub fn leave(&mut self) {
         self.dev = None;
@@ -361,7 +381,7 @@ impl App {
     /// A dialog rising or falling away, a notice coming or going, the back key going down or
     /// coming back: it needs every frame.
     pub fn moving(&self) -> bool {
-        self.feedback.width.moving() || self.output.rise.moving() || self.scroll.moving() || self.presses.moving() | self.dialog.as_ref().is_some_and(Dialog::moving) || self.closing.is_some() || self.notice.as_ref().is_some_and(Notice::moving)
+        (studio::on() && self.pages.moving()) || self.feedback.width.moving() || self.output.rise.moving() || self.scroll.moving() || self.presses.moving() | self.dialog.as_ref().is_some_and(Dialog::moving) || self.closing.is_some() || self.notice.as_ref().is_some_and(Notice::moving)
     }
     /// Reads what the host said. True when something changed.
     pub fn tick(&mut self) -> bool {
@@ -411,6 +431,7 @@ impl App {
                 self.notice = None;
                 self.feedback.show();
             } else {
+                if studio::on() { self.pages.say(&self.model.note.clone(), ""); }
                 let mut notice = Notice::new(self.model.note.clone(), "", self.notice.take());
                 if reduced() { notice.still(); }
                 self.notice = Some(notice);
@@ -437,14 +458,15 @@ impl App {
             self.output.refresh(&self.model);
             self.resize();
         }
+        changed |= studio::on() && self.tick_studio();
         changed || (!reduced() && (self.scanning() || self.model.connecting.is_some() || self.model.pairing.is_some()))
     }
 
     fn resize(&mut self) {
         let view = H - 56.0 - window_top();
         let end = self.plan().last().map_or(0.0, |b| match b {
-            Block::List { y, rows, .. } => *y + studio::list_height_any(&self.fonts, rows),
-            Block::Empty(_, y) | Block::Label(_, y) => y + studio::LINE,
+            Block::List { y, rows, .. } => *y + super::before::list_height(&self.fonts, rows),
+            Block::Empty(_, y) | Block::Label(_, y) => y + fp::t().readout_sm.line,
         });
         self.scroll.resize(view, end - window_top() - view);
     }
@@ -463,7 +485,7 @@ impl App {
         let mut out = Vec::new();
         let mut y = window_top();
         let list = |out: &mut Vec<Block>, y: &mut f32, rows: Vec<(Row, Option<Hit>, Lamp, bool)>| {
-            let h = super::studio::list_height_any(f, &rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
+            let h = super::before::list_height(f, &rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
             let (rows, rest): (Vec<Row>, Vec<_>) = rows.into_iter().map(|(r, hit, lamp, spin)| (r, (hit, lamp, spin))).unzip();
             let hits = rest.iter().map(|r| r.0).collect();
             let lamps = rest.iter().map(|r| r.1).collect();
@@ -502,12 +524,12 @@ impl App {
                 .caption(name).trail(Trail::Chevron), Some(Hit::Output), Lamp::None, false));
         }
         list(&mut out, &mut y, head);
-        y += gap + studio::label_top();
+        y += gap + 0.0;
         out.push(Block::Label("My devices", y));
         y += parts::caption_style().line + label_gap;
         if m.bonds.is_empty() {
             out.push(Block::Empty("No paired devices", y));
-            y += if studio::on() { studio::LINE } else { fp::t().readout_sm.line };
+            y += if studio::on() { fp::t().readout_sm.line } else { fp::t().readout_sm.line };
         } else {
             let rows = m.bonds.iter().enumerate().map(|(i, b)| {
                 let busy = b.audio && m.connecting.as_ref() == Some(&b.addr);
@@ -520,13 +542,13 @@ impl App {
             list(&mut out, &mut y, rows);
         }
         if !m.ready { return out; }
-        y += gap + studio::label_top();
+        y += gap + 0.0;
         let scanning = self.scanning();
         out.push(Block::Label("Nearby", y));
         y += parts::caption_style().line + label_gap;
         if m.nearby.is_empty() {
             out.push(Block::Empty(if scanning { "Looking for devices…" } else { "No devices found" }, y));
-            y += if studio::on() { studio::LINE } else { fp::t().readout_sm.line };
+            y += if studio::on() { fp::t().readout_sm.line } else { fp::t().readout_sm.line };
         } else {
             let rows = m.nearby.iter().enumerate().map(|(i, n)| {
                 let here = if n.audio { m.connecting.as_ref() } else { m.pairing.as_ref() } == Some(&n.addr);
@@ -547,7 +569,7 @@ impl App {
 
     /// What is under a point, in logical pixels.
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        if super::studio::back_hit_any(x, y) {
+        if parts::back_hit(x, y) {
             return Some(Hit::Back);
         }
         let inset = if studio::on() { studio::X } else { layout::MARGIN };
@@ -559,9 +581,9 @@ impl App {
             if let Block::List { y: top, rows, hits, .. } = block {
                 let mut edge = top;
                 for (row, hit) in rows.iter().zip(hits) {
-                    let h = super::studio::row_height_any(&self.fonts, row);
+                    let h = row.height(&self.fonts, FULL);
                     // (in Studio a touch in the seam under a row is that row's)
-                    if y >= edge && y < edge + super::studio::pitch(h) {
+                    if y >= edge && y < edge + h {
                         if let Some(Hit::Bond(i)) = hit {
                             let b = &self.model.bonds[i];
                             if b.audio && x < 288.0 && self.model.connected.as_ref() != Some(&b.addr) {
@@ -570,7 +592,7 @@ impl App {
                         }
                         return hit;
                     }
-                    edge += super::studio::pitch(h);
+                    edge += h;
                 }
             }
         }
@@ -598,11 +620,21 @@ impl App {
         }
     }
 
-    pub fn touch(&mut self, kind: u16, x: i32, y: i32, time_us: u64) {
+    /// A finger that was this page's draws it away now: nothing it touched is pressed.
+    pub fn cancel_touch(&mut self) {
+        self.pressed = None;
+        self.pages.cancel();
+    }
+
+    /// `t_us`: when the physical touch was sampled.
+    pub fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64) {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        if studio::on() && !self.output.visible() {
+            return self.touch_studio(kind, x, y, t_us);
+        }
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let now = Instant::now();
-        let stamp = scroll::stamp(time_us, now);
+        let stamp = scroll::stamp(t_us, now);
         if self.output.visible() {
             if let Some(cmd) = self.output.touch(kind, x, y, stamp, &self.model) {
                 if cmd.starts_with("audio connect") { self.stop_scan(); }
@@ -699,16 +731,22 @@ impl App {
     /// At its first page (no device opened, nothing asked), where the left edge draws it
     /// back to the menu.
     pub fn at_top(&self) -> bool {
-        self.model.open.is_none() && self.dialog.is_none() && !self.output.visible()
+        self.model.open.is_none() && self.dialog.is_none() && !self.pages.asks() && !self.output.visible()
     }
 
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
+        if studio::on() {
+            self.draw_studio(c);
+            self.output.draw(c, &self.fonts, &self.model);
+            self.feedback.draw(c, &self.fonts);
+            return;
+        }
         let f = &self.fonts;
         let m = &self.model;
         parts::ground(c);
         let back = self.pressed == Some(Hit::Back);
         let title = m.open.and_then(|i| m.bonds.get(i)).map_or("Bluetooth".to_string(), |b| b.name.clone());
-        super::studio::head(c, f, &title, back, self.presses.travel(0, back));
+        super::before::head(c, f, &title, back, self.presses.travel(0, back));
         let x = layout::MARGIN;
         let clip = c.clip();
         let dy = self.scroll.shown();
@@ -716,23 +754,23 @@ impl App {
         for block in self.plan() {
             match block {
                 Block::Label(text, y) => {
-                    studio::label_any(c, f, text, x, y - dy);
+                    super::before::label(c, f, text, x, y - dy);
                     if text == "Nearby" && self.scanning() && !reduced() {
-                        let left = if studio::on() { studio::X + studio::LABEL_IN } else { x + layout::PAD };
+                        let left = if studio::on() { studio::X + studio::IN } else { x + layout::PAD };
                         fpage::spinner(c, left + f.width(fp::t().label, text) + 16., y - dy + 10., 16., fp::g().ink_2, fp::g().chassis);
                     }
                 },
                 // (9 Dec) in Studio a group with nothing in it says so in one soft line, 28 in (as Wi-Fi's)
                 Block::Empty(text, y) if super::studio::on() => {
-                    super::studio::note(c, f, text, y - dy);
+                    super::studio::note(c, f, &[text.to_string()], y - dy, fp::g().ink_1);
                 }
                 Block::Empty(text, y) => f.label(c, fp::t().readout_sm, text, x + layout::PAD, y - dy, fp::g().ink_1),
                 Block::List { y, rows, hits, lamps, spin } => {
                     let pressed = self.pressed.and_then(|p| hits.iter().position(|h| *h == Some(p)
                         || matches!((*h, p), (Some(Hit::Bond(i)), Hit::Reconnect(j)) if i == j)));
-                    let tops = super::studio::list_any(c, f, x, y - dy, &rows, pressed);
+                    let tops = super::before::list(c, f, x, y - dy, &rows, pressed);
                     for i in 0..rows.len() {
-                        let h = super::studio::row_span(&tops, i);
+                        let h = tops[i + 1] - tops[i];
                         fpage::row_lamp(c, x, FULL, tops[i], h, lamps[i]);
                         if let Some(Hit::Bond(j)) = hits[i] {
                             if m.bonds[j].audio && !spin[i] {
@@ -840,6 +878,9 @@ mod tests {
         assert_eq!(feedback.width.value, 1.);
         feedback.step(violet::frame::time(), false);
         assert_eq!(feedback.width.value, 0.);
+        // Studio's retained page stack uses Ask for its confirmation. This checks
+        // the classic dialog path, while the picker and feedback above use Studio.
+        fp::look::wear(fp::look::settings_from(&[("reduce", "on"), ("haptics", "off")]));
         let dialog = Dialog::new("Forget?", "", "Forget", Tone::Fault);
         assert!(!dialog.moving());
         dialog.close();

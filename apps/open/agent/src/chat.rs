@@ -11,6 +11,7 @@ const MAX_SEEN: usize = 96;
 pub struct Turn {
     pub id: String,
     pub text: String,
+    pub mod_package: Option<String>,
 }
 
 #[derive(Clone)]
@@ -23,6 +24,11 @@ pub struct Chat {
     retired: Vec<String>,
     pub path: Option<String>,
     pub error: String,
+}
+
+pub fn mod_package(v: &Value) -> Option<String> {
+    let p = v.as_str()?;
+    (!p.is_empty() && p.len() <= 23 && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')).then(|| p.into())
 }
 
 fn id() -> String { super::secure::hex(&super::secure::random::<16>()) }
@@ -47,8 +53,9 @@ impl Chat {
                         if let Some(items) = v["pending"].as_array() {
                             for t in items.iter().take(MAX_PENDING) {
                                 if let (Some(id), Some(text)) = (t["id"].as_str(), t["text"].as_str()) {
+                                    if !t["modPackage"].is_null() && mod_package(&t["modPackage"]).is_none() { continue; }
                                     if valid_id(id) && !text.is_empty() && text.len() <= 4096 {
-                                        chat.pending.push(Turn { id: id.into(), text: text.into() });
+                                        chat.pending.push(Turn { id: id.into(), text: text.into(), mod_package: mod_package(&t["modPackage"]) });
                                     }
                                 }
                             }
@@ -75,7 +82,7 @@ impl Chat {
     pub fn save(&self, pairing: &str, lines: &[(bool, String)]) -> std::io::Result<()> {
         let Some(path) = &self.path else { return Ok(()) };
         let body = json!({"version":2,"pairing":pairing,"conversation":self.conversation,
-            "timeline":self.timeline.as_ref().map(Timeline::json),"reset_pending":self.reset_pending,"pending":self.pending.iter().map(|t|json!({"id":t.id,"text":t.text})).collect::<Vec<_>>(),
+            "timeline":self.timeline.as_ref().map(Timeline::json),"reset_pending":self.reset_pending,"pending":self.pending.iter().map(|t|json!({"id":t.id,"text":t.text,"modPackage":t.mod_package})).collect::<Vec<_>>(),
             "seen":self.seen,"retired":self.retired,"lines":lines.iter().rev().take(CACHE_LINES).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>(),"error":self.error});
         let next = format!("{path}.next");
         let mut file = std::fs::File::create(&next)?;
@@ -89,7 +96,7 @@ impl Chat {
         if self.pending.len() >= MAX_PENDING { return Err("Too many waiting messages. Connect your Mac before sending more.") }
         let id = id();
         self.remember(format!("{id}:user"));
-        self.pending.push(Turn { id: id.clone(), text });
+        self.pending.push(Turn { id: id.clone(), text, mod_package: None });
         Ok(id)
     }
     pub fn known_ids(&self) -> Vec<String> {
@@ -179,6 +186,26 @@ impl Timeline {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selected_mod_survives_offline_queue_reload() {
+        let path = std::env::temp_dir().join(format!("agent-mod-queue-{}", std::process::id()));
+        let mut c = super::Chat::new(); c.path = Some(path.to_string_lossy().into());
+        c.enqueue("Change Same name: new color".into()).unwrap();
+        c.pending.last_mut().unwrap().mod_package = Some("original".into());
+        c.enqueue("Ordinary followup".into()).unwrap();
+        c.save("pair", &[]).unwrap();
+        let (loaded, _) = super::Chat::load(path.to_str().unwrap(), "pair");
+        assert_eq!(loaded.pending[0].mod_package.as_deref(), Some("original"));
+        assert_eq!(loaded.pending[1].mod_package, None);
+        let mut damaged: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        damaged["pending"][0]["modPackage"] = serde_json::json!("../wrong");
+        std::fs::write(&path, damaged.to_string()).unwrap();
+        let (loaded, _) = super::Chat::load(path.to_str().unwrap(), "pair");
+        assert_eq!(loaded.pending.len(), 1, "damaged selection must not become a title-only edit");
+        assert_eq!(loaded.pending[0].text, "Ordinary followup");
+        std::fs::remove_file(path).unwrap();
+        assert!(super::mod_package(&serde_json::json!("../other")).is_none());
+    }
     use super::*;
     #[test]
     fn repeated_text_has_distinct_ids_and_queue_does_not_replace() {

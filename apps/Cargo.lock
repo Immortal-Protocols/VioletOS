@@ -429,6 +429,7 @@ dependencies = [
 name = "myviolet"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "violet",
 ]
 
@@ -633,6 +634,7 @@ dependencies = [
 name = "settings"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "rustls",
  "violet",
  "webpki-roots 0.26.11",
@@ -767,6 +769,14 @@ dependencies = [
 
 [[package]]
 name = "themes"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "violet",
+]
+
+[[package]]
+name = "topedge"
 version = "0.1.0"
 dependencies = [
  "libc",

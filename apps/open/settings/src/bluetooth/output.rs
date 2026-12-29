@@ -172,7 +172,7 @@ impl Picker {
         f.label_mid(c, fp::t().title, "Audio output", 0., 360., top + 32., g.ink_1);
         let local = Row::new(m.local()).icon("volume").trail(Trail::Check(!m.active));
         let y = top + FIRST;
-        studio::row(c, f, y, &local, if self.pressed == Some(Choice::Local) { 1. } else { 0. });
+        output_row(c, f, y, &local, if self.pressed == Some(Choice::Local) { 1. } else { 0. });
         for i in 0..self.peers.len().clamp(1, 6) {
             let (other, key) = if self.peers.is_empty() || (i == 5 && self.peers.len() > 6) {
                 let label = if self.peers.is_empty() { "Find headphones" } else { "All devices" };
@@ -186,7 +186,7 @@ impl Picker {
                 }
                 (row, Choice::Headphones(i))
             };
-            studio::row(
+            output_row(
                 c,
                 f,
                 y + (i + 1) as f32 * (studio::ROW + studio::seam()),
@@ -194,6 +194,27 @@ impl Picker {
                 if self.pressed == Some(key) { 1. } else { 0. },
             );
         }
+    }
+}
+
+/// Use the retained Studio tokens for the shared destination sheet.
+fn output_row(c: &mut Canvas, f: &Typography, y: f32, row: &Row, held: f32) {
+    let t = studio::t();
+    c.round_rect(fp::studio::rect(studio::X, y, studio::W, studio::ROW),
+                 23. * fp::SCALE, violet::mix(t.tile, t.down, held));
+    let left = studio::X + studio::IN;
+    if let Some(icon) = row.icon { fp::icon(c, icon, left, y + 22., 20., t.ink); }
+    let value = row.value.as_deref().map(|v| f.fit(studio::body(), v, 100.));
+    let room = studio::W - 108. - value.as_ref().map_or(0., |v| f.width(studio::body(), v) + 12.);
+    let name = f.fit(studio::body(), &row.label, room);
+    f.label(c, studio::body(), &name, left + 36., y + 22., t.ink);
+    if let Some(value) = value {
+        f.label(c, studio::body(), &value, 304. - f.width(studio::body(), &value), y + 22., t.quiet);
+    }
+    match row.trail {
+        Trail::Check(true) => fp::icon(c, "check", 308., y + 22., 20., t.ink),
+        Trail::Chevron => fp::icon(c, "right", 308., y + 22., 20., t.quiet),
+        _ => {}
     }
 }
 

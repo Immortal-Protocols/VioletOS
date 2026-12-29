@@ -267,10 +267,12 @@ pub fn prompt_hit(x: i32, y: i32) -> Option<u8> {
     [DENY, ALLOW].into_iter().find(|&b| inside(prompt_rect(b), x, y))
 }
 /// Studio's keys (Faceplate os/system.js `allow` and `pairPrompt`): one under the other at the
-/// foot of the card, 4 apart, the one that allows first, 320 x 63 (device px: scale 2). (9 Dec) A
+/// foot of the card, 4 apart, the one that allows first, 328 x 63 (device px: scale 2). (9 Dec) A
 /// pairing's are the Allow card's own (owner-pair): Pair where Allow is, Cancel where Don't allow.
+/// (24 Dec, the owner: "it has not uniform paddings ... look at Apple") The card stands 8 in from the glass on three sides, as
+/// every window does, and its keys 8 in from the card.
 pub fn studio_rect(button: u8) -> [u32; 4] {
-    let (x, y, h) = (40, 1300, 126);
+    let (x, y, h) = (32, 1308, 126);
     [x, if button == ALLOW { y } else { y + h + 8 }, WIDTH - 2 * x, h]
 }
 

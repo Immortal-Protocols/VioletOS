@@ -37,6 +37,10 @@ enum PhoneChatsHost {
             let rows = packet["chats"] as? [[String: Any]]
             check(rows?.first?["model"] as? String == label, "phone provider label " + kind)
         }
+        let mod = PhoneChats.Say(["id": id, "mid": mid, "text": "Change Shared name", "modPackage": "original"])
+        check(mod?.modPackage == "original", "Home Mod selection stays separate from editable title")
+        check(PhoneChats.Say(["id": id, "mid": mid, "text": "Change Shared name", "modPackage": "../oldmod"]) == nil, "invalid selected identity is refused")
+        check(PhoneChats.Say(["id": id, "mid": mid, "text": "Ordinary text"])?.modPackage == nil, "ordinary text has no inherited Mod selection")
         samples()
         limits()
         installedEdit()

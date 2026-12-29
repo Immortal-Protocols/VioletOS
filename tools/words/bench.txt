@@ -1,0 +1,310 @@
+# What the keyboard is measured with (src/keyboard/bench.rs): lines people write, which a model of two thumbs types with its mistakes; `real`: what was typed, `>` what was meant. Every second line (`+`) is
+# only counted, and never used to set anything. Written for Violet OS.
+real leandef geht navh hajsd > Leander geht nach Hause
+real ich komme glrich > Ich komme gleich
+real wir sehrn uns morgrn > Wir sehen uns morgen
+real kanst du mir helfen > Kannst du mir helfen
+real das wetrer ist heute schon > Das Wetter ist heute schön
+real wo bsit du gerade > Wo bist du gerade
+real ich binauf dem weg > Ich bin auf dem Weg
+real vieleicht morgem > Vielleicht morgen
+real was machst dubheute > Was machst du heute
+real danke fur die nachricht > Danke für die Nachricht
+real ich hab keine zeitt > Ich hab keine Zeit
+real bis spätrr > Bis später
+real dont worry about it > Don't worry about it
+real im on my wsy > I'm on my way
+real see you tomorow > See you tomorrow
+real thats realy cool > That's really cool
+real can you sned me the link > Can you send me the link
+real i thibk so too > I think so too
+real what time ate we meeting > What time are we meeting
+real i cant find my keys > I can't find my keys
+real sounds goid to me > Sounds good to me
+real let me knoe if you need anything > Let me know if you need anything
+real das design ist mega nice gewordrn > Das Design ist mega nice geworden
+real kannst du das mal pushen bitte > Kannst du das mal pushen bitte
+de Hast du heute Abend schon etwas vor?
++de Ich habe gestern den ganzen Tag im Garten gearbeitet.
+de Der Zug hat mal wieder zwanzig Minuten Verspätung.
++de Können wir das Treffen auf Donnerstag verschieben?
+de Ich muss noch schnell einkaufen gehen, brauchst du was?
++de Die Milch ist leer, bring bitte neue mit.
+de Meine Schwester hat am Samstag Geburtstag.
++de Wann fährt der letzte Bus nach Köln?
+de Das Essen war wirklich lecker, danke nochmal.
++de Ich freue mich schon sehr auf das Wochenende.
+de Schick mir bitte die Adresse vom Restaurant.
++de Wir haben uns lange nicht gesehen.
+de Kannst du morgen die Kinder von der Schule abholen?
++de Mir geht es heute leider nicht so gut.
+de Ich bleibe lieber zuhause und schaue einen Film.
++de Hast du den Schlüssel gefunden?
+de Die Wohnung ist schön, aber viel zu teuer.
++de Er hat gesagt, dass er später kommt.
+de Wir müssen die Rechnung bis Freitag bezahlen.
++de Das Paket wurde beim Nachbarn abgegeben.
+de Ich bin gerade beim Arzt und melde mich später.
++de Wie war dein Vorstellungsgespräch?
+de Lass uns am Sonntag zusammen frühstücken.
++de Die Katze schläft den ganzen Tag auf dem Sofa.
+de Weißt du, wo mein Ladekabel ist?
++de Ich habe die Präsentation fertig, schau mal drüber.
+de Das ist mir ehrlich gesagt zu kompliziert.
++de Wollen wir heute grillen oder ist es zu kalt?
+de Bitte vergiss nicht, die Fenster zu schließen.
++de Der Kaffee hier schmeckt besser als zuhause.
+de Ich hätte gerne zwei Brötchen und ein Croissant.
++de Meine Eltern kommen uns nächste Woche besuchen.
+de Mach dir keine Sorgen, das wird schon.
++de Ich verstehe nicht, warum das so lange dauert.
+de Hast du die neuen Bilder schon gesehen?
++de Wir treffen uns um acht am Bahnhof.
+de Kannst du mir das Geld überweisen?
++de Gestern Abend war es richtig lustig.
+de Ich bin so müde, ich gehe jetzt schlafen.
++de Morgen früh muss ich um sechs aufstehen.
+de Das Wasser im See ist noch viel zu kalt.
++de Er wohnt jetzt in einer kleinen Stadt bei Stuttgart.
+de Wie lange brauchst du noch?
++de Sag mir einfach Bescheid, wenn du fertig bist.
+de Die Kinder spielen draußen im Schnee.
++de Ich habe mein Handy im Auto vergessen.
+de Vielen Dank für deine Hilfe, das war super nett.
++de Der Film fängt um halb neun an.
+de Kommst du mit ins Schwimmbad?
++de Ich glaube, wir haben uns verlaufen.
+de Das neue Update sieht richtig gut aus.
++de Die Schrift ist mir noch etwas zu groß.
+de Mach den Abstand zwischen den Zeilen kleiner.
++de Der Knopf sitzt nicht genau in der Mitte.
+de Beim Öffnen der App ruckelt die Animation.
++de Die Farben sind zu kräftig, nimm lieber ein ruhiges Grau.
+de Ich finde die zweite Variante besser als die erste.
++de Kannst du die Ecken etwas runder machen?
+de Der Schatten unter der Karte muss weg.
++de Zeig mir bitte drei andere Vorschläge.
+de Die Tastatur geht zu langsam auf.
++de Das Symbol oben rechts ist kaum zu erkennen.
+de Bau mir eine App, die meine Ausgaben zählt.
++de Erinnere mich morgen um neun an den Zahnarzt.
+de Stell den Wecker auf sieben Uhr dreißig.
++de Wie wird das Wetter am Wochenende in Hamburg?
+de Schreib eine Einkaufsliste mit Eiern, Butter und Tomaten.
++de Welche Restaurants in der Nähe haben noch offen?
+de Übersetze mir diesen Satz ins Englische.
++de Wie viele Einwohner hat die Schweiz?
+de Such mir einen günstigen Flug nach Lissabon.
++de Mach das Licht im Wohnzimmer aus.
+de Der Vermieter hat sich immer noch nicht gemeldet.
++de Ich habe die Prüfung bestanden!
+de Herzlichen Glückwunsch, das freut mich riesig.
++de Wir sollten uns öfter treffen.
+de Die Bäckerei an der Ecke hat heute geschlossen.
++de Meine Oma ist gestern achtzig geworden.
+de Das Konzert wurde leider abgesagt.
++de Ich warte seit einer halben Stunde auf dich.
+de Hol bitte auf dem Heimweg noch Brot.
++de Er hat sein Fahrrad selbst repariert.
+de Die Lehrerin war heute krank.
++de Wir fahren im Sommer nach Kroatien.
+de Mein Akku ist gleich leer.
++de Kannst du etwas lauter sprechen?
+de Ich hab dich lieb, schlaf gut.
++de Das war das beste Geschenk überhaupt.
+de Sollen wir Pizza bestellen oder selbst kochen?
++de Die Nachbarn sind schon wieder so laut.
+de Ich brauche dringend neue Schuhe.
++de Hast du Lust auf einen Spaziergang?
+de Das Meeting wurde auf elf Uhr verlegt.
++de Ich kann den Anhang nicht öffnen.
+de Mit freundlichen Grüßen aus Berlin.
++de Sehr geehrte Damen und Herren, ich möchte meinen Vertrag kündigen.
+de Bitte senden Sie mir die Unterlagen per Post.
++de Ich würde gerne einen Termin vereinbaren.
+de Die Heizung funktioniert seit gestern nicht mehr.
++de Vielleicht sollten wir einfach früher losfahren.
+de Sie hat sich beim Skifahren das Bein gebrochen.
++de Ich komme etwas später, stehe im Stau.
+de Kein Problem, lass dir Zeit.
++de Hier regnet es schon den ganzen Tag.
+de Die Aufgabe war schwieriger als gedacht.
++de Ich rufe dich in zehn Minuten zurück.
+de Wer hat das letzte Stück Kuchen gegessen?
++de Ich habe mir ein neues Fahrrad gekauft.
+de Wir sind um Mitternacht wieder da.
++de Das kann doch nicht wahr sein!
+de Der Hund muss noch raus.
++de Bring bitte deine Badehose mit.
+de Er spricht fließend Spanisch und Italienisch.
++de Du hast mir gefehlt.
+de Ich habe keine Ahnung, was er damit meint.
++de Die Batterie der Fernbedienung ist leer.
+de Heute Nacht habe ich schlecht geschlafen.
++de Am besten nehmen wir die Straßenbahn.
+de Das Hotel liegt direkt am Strand.
++de Wir brauchen mehr Stühle für die Feier.
+de Ihr könnt gerne bei uns übernachten.
++de Ich habe die Tür nicht abgeschlossen.
+de Der Lehrer hat uns viele Hausaufgaben gegeben.
++de Meld dich, wenn du angekommen bist.
+de Er verdient mehr Geld als seine Frau.
++de Die Suppe ist versalzen.
+de Ich will nur kurz etwas nachschauen.
++de Das Bild hängt schief.
+de Unsere Tochter lernt gerade laufen.
++de Ich habe dir eine Mail geschrieben.
+de Morgen soll die Sonne scheinen.
++de Kannst du mir dein Ladegerät leihen?
+de Wir haben gewonnen, unglaublich!
++de Der Eintritt kostet zwölf Euro.
+de Nimm die zweite Straße links.
++de Ich bin gegen Nüsse allergisch.
+de Das macht überhaupt keinen Sinn.
++de Wann hast du zuletzt etwas gegessen?
+de Leg dich hin und ruh dich aus.
++de Die Hochzeit war wunderschön.
+de Mein Bruder studiert Informatik in Aachen.
++de Bitte warte vor dem Eingang auf mich.
+en Are you free for lunch tomorrow?
++en I'm running about ten minutes late.
+en Can you pick up some milk on your way home?
++en The meeting got moved to Thursday afternoon.
+en I really like the new design, great work!
++en Let me know when you get there.
+en We should grab a coffee sometime this week.
++en I left my charger at your place.
+en What do you think about the second option?
++en My flight lands at seven in the evening.
+en Sorry, I missed your call.
++en Did you see the email from the client?
+en I can't believe it's already December.
++en She said she would be here by noon.
+en Please make the text a little bit smaller.
++en The animation feels too slow when it opens.
+en Move the button closer to the bottom edge.
++en There is a weird gap between the two cards.
+en Build me an app that tracks my water intake.
++en Remind me to call the dentist on Monday.
+en How long does it take to get to the airport?
++en Turn off the lights in the kitchen.
+en What's the weather like in London today?
++en I don't have enough time for this right now.
+en Happy birthday! Hope you have an amazing day.
++en We're thinking about moving to a bigger apartment.
+en Could you please send me the address again?
++en I just woke up, give me twenty minutes.
+en The food was good but the service was terrible.
++en He doesn't want to talk about it.
+en Don't forget to bring your passport.
++en I've been working on this for weeks.
+en That sounds like a great idea.
++en My phone is almost dead.
+en Where did you put the scissors?
++en They're coming over for dinner on Friday.
+en I would love to, but I'm busy that weekend.
++en It was nice meeting you yesterday.
+en The kids are finally asleep.
++en You were right about the traffic.
+en Is there anything else you need from the store?
++en I forgot my password again.
+en We need to talk about the budget.
++en The package should arrive on Wednesday.
+en Do you want to watch a movie tonight?
++en Thanks for helping me with the presentation.
+en I think we should start over.
++en My sister is getting married in June.
+en Try turning it off and on again.
++en I haven't heard back from them yet.
+en The dog ate my homework, seriously.
++en How was your interview?
+en Can we do it another time?
++en I'm so proud of you!
+en Everything is ready for the party.
++en Please keep this between us.
+en The coffee machine is broken again.
++en What are your plans for the summer?
+en He sent me a funny video this morning.
++en Which train are you taking?
+en I'll be there in five minutes.
++en This keyboard is much better than the old one.
+en We could try a darker background.
++en The colors look different on my screen.
+en Make the corners rounder and remove the shadow.
++en Show me three more variations of this.
+en I love how smooth the transition is now.
++en The icon should be centered in the circle.
+en She works at a hospital in Boston.
++en You can stay with us if you like.
+en I don't understand what went wrong.
++en Take your time, there's no rush.
+en Nobody told me about the change.
++en The restaurant was closed so we ordered pizza.
+en My battery died in the middle of the call.
++en I'd rather stay at home tonight.
+en Who else is coming to the concert?
++en The new version crashes when I open the settings.
+en Please check the document before you sign it.
++en We had a wonderful time at the beach.
+en How much did you pay for that jacket?
++en Someone left their umbrella here.
+en I need a break from all of this.
++en Search for cheap hotels near the station.
+en The password must contain a number.
++en Wash your hands before dinner.
+en I'm allergic to peanuts and shellfish.
++en They haven't decided yet.
+en It's getting dark outside.
++en Good luck with your exam tomorrow!
+mix Das Design ist echt nice, aber der Button ist zu groß.
++mix Kannst du das Update heute noch pushen?
+mix Ich hab das Meeting gecancelt, sorry.
++mix Let's meet at the Hauptbahnhof um acht.
+mix Schick mir mal den Link zum Figma File.
++mix Die Animation fühlt sich nicht smooth an.
+mix The Wohnung is beautiful, but too expensive.
++mix Ich bin gerade im Call, melde mich later.
+mix Wir brauchen mehr Content für die Landing Page.
++mix Mach den Header dunkler und den Text weiß.
+mix Das Feedback war mega positiv, thank you!
++mix Der Prototyp läuft jetzt auf dem iPhone.
+mix My mother says Hallo and thanks for the Kuchen.
++mix Hast du den Screenshot schon gemacht?
+mix Das war so awkward, I can't even.
++mix Der Agent hat den Bug gefixt.
+mix I told him das ist kein Problem.
++mix Die Deadline ist next week, no stress.
+name Leander und Mohamed kommen mit dem Auto.
++name Hast du Yasmin und Björn schon Bescheid gesagt?
+name Frau Schneider hat aus Gelsenkirchen angerufen.
++name Wir waren mit Finn und Greta in Dänemark.
+name Jonas wohnt jetzt in Neukölln.
++name Sag Annika, dass Tobias krank ist.
+name I met Charlotte and Oliver in Brooklyn.
++name Emily is flying to Zurich with Lukas.
+name Grüße an Johanna und Philipp aus Innsbruck.
++name Der Termin bei Doktor Hoffmann ist am Montag.
+rare Herr Kowalczyk vermietet eine Ferienwohnung auf Fehmarn.
++rare Die Quittenmarmelade steht im Vorratsschrank.
+rare Ich habe Zwiebelkuchen und Federweißer gekauft.
++rare Aylin Özdemir spielt Bratsche im Kammerorchester.
+rare Das Mikrofonkabel liegt in der Schreibtischschublade.
++rare Der Hausverwalter heißt Grzegorz Nowak.
+rare We hiked up to Lauterbrunnen with Siobhan.
++rare Matcha with oat milk from the corner cafe.
+rare Joaquin plays the theremin in Reykjavik.
++rare The barista recommended a Guatemalan pour over.
+rare Bring den Akkuschrauber und die Wasserwaage mit.
++rare Unser Kater heißt Mogli und frisst nur Thunfisch.
+rare Die Straßenbahnhaltestelle wurde verlegt.
++rare Im Hinterhof blüht der Rhododendron.
+de Der Drucker druckt nur schwarze Seiten.
++de Wir haben noch keinen Tisch reserviert.
+de Dein Paket kommt voraussichtlich am Dienstag an.
++de Kannst du die Heizung etwas höher stellen?
+en The neighbors are playing loud music again.
++en Could we reschedule our appointment?
+real wieviel kosret das > Wieviel kostet das
+real ich ruf dich gleuch an > Ich ruf dich gleich an
+real where ate you > Where are you
+real have a nice wekend > Have a nice weekend

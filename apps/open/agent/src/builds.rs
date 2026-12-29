@@ -224,19 +224,23 @@ impl Builds {
         Some(if job.live() && self.waiting(now) { building::WAITING } else { job.stage.label() })
     }
 
+    pub(crate) fn building(&self, now: Instant) -> bool {
+        !self.waiting(now) && self.jobs.iter().any(|j| j.stage == Stage::Building)
+    }
+
     /// What Home is told (the setting `agent.build`): the one live build furthest along, or that one was installed.
     pub(crate) fn home(&self, now: Instant) -> String {
         // The first of those equally far along: they go in this order.
         let first = self.jobs.iter().rev().filter(|j| j.live()).max_by_key(|j| j.stage.rank());
         if let Some((job, stage)) = first.and_then(|j| Some((j, j.stage.home()?))) {
             let stage = if self.waiting(now) { building::Stage::Waiting } else { stage };
-            return Build { title: job.title.clone(), stage }.wire();
+            return Build { share: None, title: job.title.clone(), stage }.wire();
         }
         if let Some(title) = &self.before {
-            return Build { title: title.clone(), stage: building::Stage::Waiting }.wire();
+            return Build { share: None, title: title.clone(), stage: building::Stage::Waiting }.wire();
         }
         match &self.installed {
-            Some(title) => Build { title: title.clone(), stage: building::Stage::Installed }.wire(),
+            Some(title) => Build { share: None, title: title.clone(), stage: building::Stage::Installed }.wire(),
             None => building::NONE.into(),
         }
     }
@@ -279,6 +283,7 @@ mod tests {
         ].into_iter().enumerate() {
             let n = n as u64 + 1;
             assert_eq!(b.take(&list(n, &[(178, "Focus Timer", stage)])), Some(n));
+            assert_eq!(b.building(t), stage == "building", "{stage}");
             assert_eq!(b.home(t), home, "{stage}");
         }
         assert_eq!(b.label(178, t), Some("Installed on this phone"));

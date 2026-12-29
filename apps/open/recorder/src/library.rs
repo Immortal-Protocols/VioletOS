@@ -175,8 +175,8 @@ pub fn short(time: f32) -> String {
 pub fn day(at: i64) -> String {
     let days = at.div_euclid(86400);
     match violet::time::now_utc().div_euclid(86400) - days {
-        0 => "today".into(),
-        1 => "yesterday".into(),
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
         _ => {
             let (_, m, d) = violet::time::civil(days);
             format!(

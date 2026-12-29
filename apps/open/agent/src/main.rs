@@ -1461,7 +1461,18 @@ impl Agent {
     }
 
     fn poll_bundle_install(&mut self, now: Instant) {
-        if self.bundle_install.as_ref().is_some_and(|i| i.expired(now)) { self.abort_bundle_install("bundle transfer timed out", true); }
+        if self.bundle_install.as_ref().is_some_and(|i| i.expired(now)) {
+            self.abort_bundle_install("bundle transfer timed out", true);
+        } else if let Some(transfer) = self.bundle_install.as_mut() {
+            if let Some(offset) = transfer.progress_retry(now) {
+                println!("agent: retry bundle progress {} at {offset}", transfer.spec.name);
+                let packet = json!({"t":"install_progress", "name":transfer.spec.name,
+                    "request":transfer.spec.request, "offset":offset, "stream":true, "retry":true});
+                // The direct path may still look open during a handoff. Use
+                // the existing dual-path control send for this bounded retry.
+                self.send_json_sure(packet);
+            }
+        }
     }
 
     fn bundle_install_result(&mut self, spec: bundle_install::Spec, result: Result<(), String>) {
@@ -2739,6 +2750,37 @@ fn draw_lines(c: &mut Canvas, fonts: &Fonts, a: &Agent) {
     }
 }
 
+// Voice takes precedence. Build stages tell us when to animate, never how far to fill a ring.
+fn edge_status(phase: &str, activity: Activity, building: bool) -> Option<(&'static str, violet::top::With)> {
+    use violet::top::With::{Dots, Voice};
+    match phase {
+        "speaking" => Some(("Speaking", Voice)),
+        "connecting" => Some(("Connecting", Dots)),
+        "listening" if activity == Activity::Thinking => Some(("Thinking", Dots)),
+        "listening" => Some(("Listening", Voice)),
+        "idle" | "muted" if building => Some(("Building", Dots)),
+        _ => None,
+    }
+}
+
+#[test]
+fn top_edge_prioritizes_live_voice_and_never_reports_a_build_percentage() {
+    use Activity::*;
+    use violet::top::With::{Dots, Voice};
+    for (phase, activity, building, expected) in [
+        ("connecting", Listening, false, Some(("Connecting", Dots))),
+        ("listening", Listening, false, Some(("Listening", Voice))),
+        ("listening", Thinking, true, Some(("Thinking", Dots))),
+        ("speaking", Speaking, true, Some(("Speaking", Voice))),
+        ("idle", Building, true, Some(("Building", Dots))),
+        ("idle", Building, false, None),
+        ("muted", Listening, false, None),
+        ("unpaired", Speaking, true, None),
+    ] {
+        assert_eq!(edge_status(phase, activity, building), expected);
+    }
+}
+
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
@@ -2955,6 +2997,7 @@ fn main() {
     let mut last_voice_command_token = String::new();
     let mut last_voice_muted = true;
     let mut last_voice_connecting = false;
+    let mut last_edge = None;
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
     let mut last_home_build: Option<String> = None;
@@ -3200,6 +3243,16 @@ fn main() {
             } else {
                 "listening"
             };
+            let building = a.session.is_some() && (a.builds.building(Instant::now())
+                || (a.builds.unknown() && a.activity == Activity::Building));
+            let edge = edge_status(phase, a.activity, building);
+            if edge != last_edge {
+                let ok = match edge {
+                    Some((word, sign)) => violet::top::say("agent", &violet::top::Say::word(word, sign).opens("/apps/agent")),
+                    None => violet::sys("top say agent") == "ok",
+                };
+                if ok { last_edge = edge; }
+            }
             let out_peak = playing.load(Ordering::Relaxed).min(32767) as f32;
             let out_norm = (out_peak / 7500.0).clamp(0.0, 1.0);
             let active_lvl = if phase == "speaking" {
@@ -3502,6 +3555,22 @@ pub(crate) mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn stalled_bundle_progress_is_reannounced_for_the_exact_request() {
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        let now = Instant::now();
+        let spec = super::bundle_install::Spec::checked("game", "Game", "req-1", 64, 64, &"0".repeat(64)).unwrap();
+        a.bundle_install = Some(super::bundle_install::Transfer::new(spec, now));
+        a.poll_bundle_install(now);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+        a.poll_bundle_install(now + super::bundle_install::PROGRESS_RETRY);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![serde_json::json!({
+            "t":"install_progress", "name":"game", "request":"req-1", "offset":0, "stream":true, "retry":true
+        })]);
+        a.poll_bundle_install(now + super::bundle_install::PROGRESS_RETRY);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
     }
 
     #[test]

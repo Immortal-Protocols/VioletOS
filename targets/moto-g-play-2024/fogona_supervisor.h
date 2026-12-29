@@ -323,7 +323,7 @@ static volatile unsigned fg_fb1_top_mapped, fg_mdss_root_mapped, fg_mdss_ro_mapp
 static volatile unsigned fg_touch_gpio80_mapped, fg_touch_ring_mapped;
 static volatile seL4_CPtr fg_touch_inject_note;
 static volatile const unsigned *fg_disp_status;
-static seL4_CPtr fg_mdss_caps[8], fg_mdss_cb3_cap;
+static seL4_CPtr fg_mdss_caps[8], fg_mdss_pcc_cap, fg_mdss_cb3_cap;
 static unsigned fg_mdss_boot_layer0;
 static const unsigned fg_mdss_pas[8] = {
     0x05e00000u, 0x05e01000u, 0x05e02000u, 0x05e05000u,
@@ -2731,6 +2731,12 @@ static void fogona_wire_devices(void) {
     unsigned va = (k >= 1u && k <= 3u)
                       ? (FG_VA_MDSS_MDP_TOP + (k - 1u) * PAGE)
                       : (0x0c0d0000u + k * PAGE);
+    /* The page of DSPP_0 with its colour matrix (PCC, 0x05e55000 + 0x1700), between
+     * LM_0 and INTF_1: Display's night light (services/display/process.rs `tint`). */
+    if (k == 6u) {
+      device(0, 0x05e56000u, 0x0c0d0000u + 8u * PAGE, 12);
+      fg_mdss_pcc_cap = WINDOW_FIRST;
+    }
     device(0, fg_mdss_pas[k], va, 12);
     fg_mdss_caps[k] = WINDOW_FIRST;
   }
@@ -3004,6 +3010,14 @@ static void fogona_map_devices(void) {
       check(seL4_ARM_Page_Map(copy, procs[OPEN_RT].task.pd,
                               FG_OPEN_INTF_VA, seL4_CanRead, seL4_ARM_ExecuteNever));
     }
+  }
+  check(seL4_ARM_Page_Unmap(fg_mdss_pcc_cap));
+  if (procs[DISPLAY].task.pd) {
+    seL4_CPtr pcc_copy = next_slot++;
+    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, pcc_copy, SEL4_DEPTH,
+                          seL4_CapInitThreadCNode, fg_mdss_pcc_cap, SEL4_DEPTH, seL4_AllRights));
+    check(seL4_ARM_Page_Map(pcc_copy, procs[DISPLAY].task.pd,
+                            FG_DISPLAY_MDSS_VA + 9u * PAGE, seL4_AllRights, seL4_ARM_ExecuteNever));
   }
   if (fg_mdss_cb3_mapped && procs[DISPLAY].task.pd) {
     seL4_CPtr cb3_copy = next_slot++;

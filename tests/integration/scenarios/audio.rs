@@ -1,3 +1,6 @@
+#[path = "../../../services/audio/keys.rs"]
+mod volume_keys;
+
 #[path = "../../../targets/moto-g-play-2024/speaker_tone.rs"]
 mod speaker_tone;
 
@@ -94,6 +97,36 @@ fn a_voice_alone_plays_in_order_and_music_joining_it_is_mixed_in() {
     assert!(heard[960..2800].iter().all(|f| *f == [110, 110]));
     assert!(heard[2800..7600].iter().all(|f| *f == [210, 210]));
     assert!(heard[7600..].iter().all(|f| *f == [10, 10]));
+}
+
+/// AUDIO_IOC_DROP as the runtime (device.rs `audio_drop`) and Audio (process.rs `drop_queued`) do it: nothing that was queued is
+/// played, and what is written next begins behind it, whether Audio has looked by then or not.
+#[test]
+fn what_a_stopped_voice_had_queued_is_not_played() {
+    for audio_first in [true, false] {
+        let mut ring = Ring::new(16384);
+        let mut voice = stream(1);
+        assert_eq!(ring.write(&mut voice, &[700; 6720]), 13440);
+        ring.play(1000);
+        assert!(pcmmix::to_be_heard(voice.at, ring.played));
+        let to = ring.written;
+        voice.at = Some(to);
+        if audio_first {
+            ring.played = to;
+        }
+        assert_eq!(ring.write(&mut voice, &[90; 480]), 960);
+        ring.played = to;
+        assert_eq!(ring.play(9600), vec![[90, 90]; 480], "only the new words are heard ({audio_first})");
+    }
+    // one that ended long ago has nothing to drop: who else plays goes on
+    let mut ring = Ring::new(16384);
+    let (mut voice, mut music) = (stream(1), stream(2));
+    ring.write(&mut voice, &[1; 480]);
+    ring.play(480);
+    ring.write(&mut music, &[10; 2 * 12000]);
+    ring.play(9600);
+    assert!(!pcmmix::to_be_heard(voice.at, ring.played) && !pcmmix::to_be_heard(None, ring.played));
+    assert!(pcmmix::to_be_heard(music.at, ring.played));
 }
 
 #[test]
@@ -222,4 +255,37 @@ fn headset_transport_and_volume_follow_the_active_sink_without_feedback() {
         assert_eq!(bt::from_remote(bt::to_remote(level)), level);
     }
     assert_eq!((bt::to_remote(0), bt::to_remote(15)), (0, 127));
+}
+
+
+#[test]
+fn bluetooth_routes_and_volume_keys_use_distinct_bits() {
+    use crate::protocol::*;
+    let caps = AUDIO_HEADPHONES | AUDIO_SPEAKER_OUT | AUDIO_HEADPHONE_OUT | AUDIO_BUTTONS | AUDIO_JACK | AUDIO_MIC;
+    assert_eq!(caps & AUDIO_BLUETOOTH, 0);
+    assert_eq!((caps | AUDIO_BLUETOOTH) & (AUDIO_KEY_UP | AUDIO_KEY_DOWN), 0,
+        "connecting headphones cannot look like a held volume key");
+    assert_eq!(AUDIO_KEY_UP & AUDIO_KEY_DOWN, 0);
+    assert_eq!(crate::open::abi::EVENT_MEDIA, 14);
+    assert_eq!(crate::open::abi::EVENT_TOP, 15);
+}
+
+#[test]
+fn speech_cutoff_and_bluetooth_routing_do_not_share_pcm_control_words() {
+    use crate::protocol::{PCM_DROP_TO, PCM_DROP_GENERATION};
+    let (mut pages, _relay, link) = wireless_phone();
+    link.select(true, false);
+    let request = link.requested();
+    pages[PCM_DROP_TO] = 12345;
+    pages[PCM_DROP_GENERATION] = 9;
+    assert_eq!(link.requested(), request);
+    assert_ne!(link.acknowledged(), request, "cutoff cannot acknowledge a route change");
+    link.acknowledge(request);
+    link.set_remote(11);
+    link.publish(11, 15000);
+    link.plug(true);
+    assert_eq!((pages[PCM_DROP_TO], pages[PCM_DROP_GENERATION]), (12345, 9));
+    link.select(false, true);
+    link.acknowledge(link.requested());
+    assert_eq!((pages[PCM_DROP_TO], pages[PCM_DROP_GENERATION]), (12345, 9));
 }

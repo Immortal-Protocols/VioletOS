@@ -1,32 +1,132 @@
-//! Native implementation of Faceplate 0.12's bottom-edge Home gesture.
-//! The reference recognizer is src/motion/gesture.js and the transition is os/shell.js. The
-//! swipe itself is iPhone's, read out of the iOS 27 simulator's SpringBoard and UIKit: when a
+//! How an application's window moves: out of its sign on Home, back into it, and under the finger
+//! that swipes it home (motion_draw.rs draws it, moving.rs has when).
+//!
+//! **One shape.** The window is four numbers: its middle (x and y), its width and its height. Each
+//! is a `Part` on a critically damped spring of its own, from where it is and at the speed it has:
+//! the middle's answers in 0.18 s, width and height share one of 0.30 s, so the place is there
+//! first and the size follows (iOS 27, measured frame by frame on 25 December;
+//! companion/mac/taste/os-store, 349 and 350). An opening nobody's hand is on sets off as softly as it arrives and takes a third longer
+//! (`OPENS_PLACE`, `OPENS_SIZE`). Nothing passes its place. A spring alone never
+//! arrives: the last thousandths of a way are taken on a curve that ends exactly there (`land`), so
+//! a movement ends as the page itself, or as the sign itself, and nothing steps when the
+//! application's own frames, or Home's, take over.
+//!
+//! **Between pixels.** The window stands where its numbers say, not on whole pixels: its edges
+//! cover a part of a pixel, and its page is read from there. (Rounded to whole pixels, a page of
+//! 1600 rows whose width went from 718 to 719 moved its foot by two rows at once, and back when the
+//! top was rounded the other way: the last ten frames of every opening went back and forth by up to
+//! two pixels. The owner, 25 December: "at the last few frames it weirdly jumps".)
+//!
+//! **What stands in it** follows from its shape alone (`turned`): the sign, then nothing but the
+//! page's ground, then the page, one at a time and never two over each other; the same way back.
+//! An application that draws its first frame late finds the window waiting as its ground, and its
+//! page comes in by itself (`PAGE_COMES`).
+//!
+//! **Behind it** all stands still, and only gets out of focus and darker: by as much as the window is on its way (`out`), whether a hand has it
+//! or its springs. (On a spring of its own it stayed dark for as long as a hand held the window, and all of the light came back at once, in the
+//! last sixth of a second.)
+//!
+//! **Up.** What came out of the phone's top edge (places.rs) is no window: its page goes up into the edge as a curtain, and comes down out
+//! of it (curtain.rs). Its numbers are the column a finger has it by and how far down its tip is, on the same springs, caught and
+//! thrown and turned round by the same hands.
+//!
+//! **Caught.** Everything here can be caught and turned round at any moment and goes on from where
+//! it is drawn, at the speed it has: an opening swiped up, a closing whose sign is touched again.
+//!
+//! The finger's part is iPhone's, read out of the iOS 27 simulator's SpringBoard and UIKit: when a
 //! contact in the edge strip becomes the gesture, how the window follows the finger while it is
-//! held (a scaled screen whose foot stays under the finger), how the release is decided (in the
-//! finger's own space, the same for every app and the agent), and how the window flies home
-//! (one landing clock on iPhone's row springs, each part keeping the finger's speed).
+//! held (a scaled screen whose foot stays under it) and how the release is decided (in the finger's
+//! own space, the same for every app and the agent).
 #[allow(dead_code)]
 #[path = "../../system/compositor/motion_math.rs"]
 mod math;
 #[allow(dead_code)]
 #[path = "../../apps/lib/violet/src/faceplate/tokens.rs"]
 mod tokens;
-use tokens::{gesture, layout, spring};
+#[allow(dead_code)]
+#[path = "curtain.rs"]
+pub mod curtain;
+use curtain::{Curtain, Glide, COVERS, GOES_BACK, SIDE, WHOLE};
+use tokens::gesture;
 
-/// Up to here the opening movement shows only the tile's face (render_motion's cover is
-/// whole until 0.2): it can run before the app has drawn anything.
-pub const FACE_ONLY: f32 = 0.2;
-/// From here on the face is gone and the app alone is drawn (the end of os/shell.js place()'s
-/// `1 - smooth(0.2, 0.7, p)`).
-const FACE_GONE: f32 = 0.7;
-/// Opening out of its own tile, the face has gone into the tile's plain box here, and the app
-/// comes out of the box from here to FACE_GONE (`open_shares`).
-const OPEN_BOX: f32 = 0.45;
 pub const W: i32 = 720;
 pub const H: i32 = 1600;
-/// The glass's own corner (device px): the cut's corner grows with the app no further than it,
-/// so at full size the cut is the screen's own rounding rather than a larger one that pops away.
-pub const SCREEN_CORNER: i32 = (tokens::device::HANDSET.corner * tokens::device::HANDSET.scale) as i32;
+const SCALE: f32 = tokens::device::HANDSET.scale;
+
+// ---- the movement
+
+/// How the middle of the window answers, and its size (1/s; the spring's 2π / response).
+const PLACE: f32 = core::f32::consts::TAU / 0.18;
+const SIZE: f32 = core::f32::consts::TAU / 0.30;
+/// Out of its sign by itself it goes on springs of three poles (1/s): its place, its speed and its push all begin at nothing, so the first frames
+/// are small steps, the middle of the way is even, and it comes to rest as slowly as it left. Half of the size's way is done after 0.14 s, all but
+/// 2 % after 0.38. (26 December, the owner, of springs with two poles, whose push is all there in the first frame, on a glass of 60 frames a
+/// second: "still slightly too fast and not great easing, like not really smooth".) So much of the speed they get to is there at once: the
+/// window answers with the first frame.
+const OPENS_PLACE: f32 = 29.0;
+const OPENS_SIZE: f32 = 19.5;
+const SETS_OFF: f32 = 0.05;
+/// A hand's throw faster than such a spring could take without passing its place goes on one that
+/// can, no stiffer than this.
+const STIFFEST: f32 = core::f32::consts::TAU / 0.09;
+/// The last part of a way, as a share of it, that is taken on the curve that ends (`land`): the
+/// size is there after 0.34 s, the place after 0.20.
+const LAND: f32 = 0.008;
+/// How a curtain goes by itself, into the edge or back down over the glass: on the liquid's one law of motion (belly.rs `Glide`), so quick (1/s).
+/// Its speed and its push go on from what they were: it sets out as softly as it arrives. (On a spring all of the push is there in the first
+/// picture. 26 December, the owner: "rigid".) It aims past where it is going by so much (device px), and is there when nothing of it is seen
+/// any more, or nothing else: it goes in at a pace, and no line of it creeps along the edge at the end.
+const RISES: f32 = 16.0;
+const PAST: f32 = 88.0;
+/// And what it leaned to the finger goes (the spring's 2 pi / response).
+const LEANS: f32 = core::f32::consts::TAU / 0.44;
+/// Its tip is out of the glass at first, and catches up with the finger over so much of that one's way (device px).
+const CATCHES: f32 = 520.0;
+/// A finger takes one that is still on its way up while there is more of it than this (device px): what is less is the edge's.
+const TAKEN: f32 = 120.0;
+/// The first and the last of the window's way what is behind it does not take, and from there on it begins slowly (`veiled`): an opening's
+/// first frame is its window alone, and is there that much sooner after the finger; and coming home it is sharp a little before the window has
+/// landed: from then on only the window is drawn.
+const VEIL_FROM: f32 = 0.05;
+/// What stood in the window as it was turned round goes over into what stands there on the new way
+/// (1/s).
+const TURN: f32 = core::f32::consts::TAU / 0.15;
+/// The corner of the glass (device px; studio.rs `GLASS`): the window's at full size.
+const GLASS: f32 = 39.0 * SCALE;
+/// On its way onto another application's page a window has its own page until it is so far there.
+const ONTO: f32 = 0.72;
+/// On its way the window is rounder than at either end: by this much (device px) for all of the
+/// size's way still to go, but never more than this part of half its shorter side, all but a
+/// capsule (measured: 950 pt times what is left to go, on a glass 402 pt wide).
+const SWELL: f32 = 2.36 * W as f32;
+const CAPSULE: f32 = 0.97;
+/// What stands in the window (`turned`: 0 the page's shape, 1 the sign's): the page is whole up to
+/// the first, there is nothing but its ground at the second, the sign is whole from the third.
+/// Opening, the sign is gone after 40 ms and the page whole after 65; closing, the page stays until
+/// the window is half as high (90 ms) and the sign is whole after 160.
+const OPENS: [f32; 3] = [0.24, 0.46, 0.76];
+const CLOSES: [f32; 3] = [0.20, 0.36, 0.55];
+/// How long a page takes to come in whose first frame was late (ns).
+const PAGE_COMES: u64 = 160_000_000;
+/// A sign pressed on Home stands this much within its place on every side of its shorter length, at most (device px).
+const PRESSED: i32 = 5;
+/// Going home by itself the window's place is there before it is small, which would take it out
+/// over the edge of the glass on the side its sign stands on: there it gives way, never further
+/// out than this (device px).
+const OVER: f32 = 12.0;
+/// The gap round every sign on Home (device px): the window takes it along while it is its sign,
+/// so that it is seen among signs of the same tone.
+pub const GAP: f32 = 4.0 * SCALE;
+/// How light the line round a dark window is (white; one device px wide).
+const LINE: f32 = 0.09;
+/// The page is read from a copy of it half its size where that is not seen: in a window smaller
+/// than this (its lines would crawl, read from the whole one), and in one whose width changes this
+/// fast by itself (device px a second; twelve a frame).
+const SMALL: f32 = 0.6;
+const QUICK: f32 = 700.0;
+
+// ---- the finger
+
 /// The pace of the touch controller's reports (ns, about 250 a second): a batch of them taken
 /// together is spread back from the moment it was taken at this pace (`report_time`).
 const REPORT_GAP: u64 = 4_000_000;
@@ -34,7 +134,7 @@ const REPORT_GAP: u64 = 4_000_000;
 /// (gesture::EDGE_WIDTH), made for a mouse; on the glass the owner found 20 and then 34
 /// hard to aim at ("very finicky to hit that sweet spot ... there should be more allowance").
 /// A tap there that does not become the gesture is the application's all the same
-/// (device.rs `home_contact` hands it back), and so is a drag sideways or down.
+/// (moving.rs `home_contact` hands it back), and so is a drag sideways or down.
 pub const EDGE: i32 = (56.0 * tokens::device::HANDSET.scale) as i32;
 /// Device px a millimetre on the Moto G Play 2024's glass (6.5 in, 720 x 1600: 269.9 an inch).
 /// SpringBoard measures the home gesture's distances and speeds in millimetres
@@ -55,6 +155,18 @@ const MARGIN_WAIT: u64 = 12_000_000;
 /// of straight up, the owner's slant), the contact is the gesture at once: os/shell.js's 4
 /// logical px, close to iPhone's 5 pt `hysteresis` on a phone without a home button.
 const SLOP: i32 = (4.0 * tokens::device::HANDSET.scale) as i32;
+/// That is for the lowest part of the strip (20 logical px, the design's own): nobody presses anything there. Over it there are keys, the model's in the
+/// agent's field or a keyboard's last row, and a thumb that presses one rolls a little up: the higher it came down, the further it has to rise, to
+/// 3 mm at the strip's upper end. (26 December, the owner: "there is a bug, whenever I click model select it exits the agent": a tap that
+/// rolled 9 px was a swipe that was let go too soon, and one that rolled 42 px quickly went Home.)
+const LOWEST: i32 = (20.0 * tokens::device::HANDSET.scale) as i32;
+const RISES_MORE: i32 = 24;
+fn slop(y: i32) -> i32 {
+    SLOP + (H - LOWEST - y).clamp(0, EDGE - LOWEST) * RISES_MORE / (EDGE - LOWEST)
+}
+/// A swipe let go again so soon and so near where it began was a key that was pressed: the application gets its tap (ns, device px).
+const TAPPED: u64 = 350_000_000;
+const TAPPED_RISE: f32 = 40.0;
 /// Moved this far it is decided whatever its way (`hysteresis` 10 pt): upward within the edge
 /// angle window it is the gesture, otherwise the app's. Between SLOP and this a contact that is
 /// not yet clearly upward waits and is looked at again on every report (a thumb flattening as
@@ -102,57 +214,7 @@ const FLICK_RISE: f32 = 4.0 * PX_MM;
 const FAR: f32 = 64.0 * tokens::device::HANDSET.scale;
 const CARRY: f32 = 0.099;
 
-// ---- the window held
-
-/// Which window the finger holds. The owner, 3 December, on round four's iPhone card: swipe
-/// home "is now more reliable, which is great, but the animation was better" in the morning's
-/// build (5804372): the window on its own opening path toward its tile, its foot one to one under
-/// the finger, the tile's face coming in as it shrinks, Home lit behind it, and one spring on that
-/// path carrying the finger's speed into the tile. That is the window again (`Mode::Follow`),
-/// with round four's recognition (`touch`, `decide`). Built with `--cfg swipe_card`: round
-/// four's card (SBHomeGestureSwitcherModifier, below), kept to compare.
-const SWIPE_CARD: bool = !cfg!(morning_window);
-/// The morning's window at its smallest on its path: about its tile.
-const SMALLEST: f32 = 0.02;
-/// Held, the window follows the finger one to one down to HELD_SOFT of its way, and from there
-/// gives way less and less, never smaller than HELD_LEAST (a rubber band): it is never in its
-/// tile under the finger, so letting go always leaves it a way to fly, on the close spring,
-/// carrying the throw. (The morning's window reached its tile under a fast finger and then
-/// went the last two percent in 40 ms: the owner, 4 December, "when you swipe fast the app
-/// closes super fast and instantaneous, not smooth at all".)
-const HELD_SOFT: f32 = 0.45;
-const HELD_LEAST: f32 = 0.22;
-/// A throw home takes at least this long to land (s): the hand's speed is carried, but a
-/// flick no faster than this, so the window is seen going into its tile.
-const MIN_FLIGHT: f32 = 0.18;
-/// The fastest a throw home leaves, in the even speed over MIN_FLIGHT: it glides in slowing to
-/// a tenth of it.
-const GLIDE_MOST: f32 = 2.5;
-
-/// The window's place on its path for the finger's `raw` one (HELD_SOFT, HELD_LEAST).
-fn held_p(raw: f32) -> f32 {
-    if raw >= HELD_SOFT {
-        raw.min(1.04)
-    } else {
-        // (as steep as the finger where it begins)
-        HELD_SOFT - band((HELD_SOFT - raw) / 0.55, HELD_SOFT - HELD_LEAST)
-    }
-}
-
-/// `held_p` undone.
-fn raw_for(p: f32) -> f32 {
-    if p >= HELD_SOFT {
-        p
-    } else {
-        HELD_SOFT - 0.55 * unband(HELD_SOFT - p, HELD_SOFT - HELD_LEAST)
-    }
-}
-
-/// The throw into the tile is the finger's speed over its last 50 ms, its lift counted where it
-/// was last (the morning's: a finger held still before it lets go throws nothing).
-const RECENT: u64 = 50_000_000;
-
-// ---- round four's card (SBHomeGestureSwitcherModifier, from an app; SWIPE_CARD)
+// ---- the window held (SBHomeGestureSwitcherModifier, from an app)
 
 /// The finger's travel for the whole of the scale (`_distanceYToMaxTranslation`: H/2 −
 /// round(−0.2·H) = 0.7·H): the window's scale is 1 − rise / TRAVEL.
@@ -184,135 +246,137 @@ const A_REFRESH: u64 = 17_000_000;
 /// critically damped spring of this response (s, iPhone's tracking response 0.145), from the
 /// speed it had: no jump, no stop.
 const CATCH: f32 = 0.145;
-/// What the landing clock does not carry of a part's speed at the release dies out in this
-/// (s): a critically damped impulse, under a pixel by the landing.
-const IMPULSE: f32 = 0.2;
-/// Home behind the window is dimmed (`dimmingAlphaInApplication` 0.5 on a phone without a home
-/// button), as the window shrinks no less than 0.2 (`homeScreenDimmingAlpha`), and to nothing as
-/// it lands.
-const DIM: f32 = 0.5;
-/// ... and made smaller by this part (homeScreenScaleInApplication 0.95).
-const HOME_SMALLER: f32 = 0.05;
-const DIM_LEAST: f32 = 0.2;
-/// Below this scale the window is sampled from the app's frame made half size (device.rs): a
-/// small window's text and lines do not crawl. From SMALL_SOON the half frame is made.
-pub const SMALL: f32 = 0.6;
-pub const SMALL_SOON: f32 = 0.8;
-/// A window going home into its tile (held by the finger, let go, or sent home) is the app alone,
-/// one picture, until its last stretch: from FACE_LATE times the tile's size (the larger of the
-/// two sides) it goes into the tile's plain box, and from there the tile's name and picture come
-/// in, whole at FACE_WHOLE, where the face IS the tile Home draws (os/shell.js: "the last frame
-/// of closing IS the tile"). The app and the face are never seen over each other. (The owner, 8
-/// and 9 December: the face laid over the whole close, enlarged to twice the tile and more, drew
-/// Settings' name twice, offset, and its gear twice, "a clone of the other app".)
-const FACE_LATE: f32 = 1.45;
-const FACE_WHOLE: f32 = 1.03;
 
-// ---- closing into the tile as iOS 27 closes an app into its widget (Faceplate
-// os/interactions.js `closeToTile`, 9 December; read out of SpringBoard's
-// _setHomeGestureAnimationDefaultValues, SBGestureInitiatedIconZoomAnimationAttributesSwitcherModifier
-// and SBFluidSwitcherIconOverlayView). Let go home, three springs at once, each from the speed the
-// window had: its middle, its scale (the app's picture, one scale) and its shape (how much of the
-// app's picture is shown, its top kept; the corner goes with it). Responses are iOS's times 0.75
-// on a phone (homeGestureZoomDownScaleMultiplierWidgets).
-/// (response s, damping ratio)
-const TO_TILE_POSITION: (f32, f32) = (0.45 * 0.75, 0.88);
-const TO_TILE_SCALE: (f32, f32) = (0.54 * 0.75, 0.96);
-/// The shape's, by the tile's size: a full tile (4 x 2) is iOS's medium widget, a half (2 x 2) its
-/// small one, a quarter (2 x 1) takes the small one's, a tile 4 x 4 its large one.
-const TO_TILE_LAYOUT_FULL: (f32, f32) = (0.32 * 0.75, 0.96);
-const TO_TILE_LAYOUT_HALF: (f32, f32) = (0.425 * 0.75, 1.1);
-const TO_TILE_LAYOUT_LARGE: (f32, f32) = (0.4 * 0.75, 0.96);
-/// Sent home without a finger (the band held, `home`): one critically damped spring for all
-/// three, no dip (iconZoomDownSettings 1 / 0.336 s).
-const TO_TILE_KEY: (f32, f32) = (0.336, 1.0);
-/// Let go before home: back to the app, over-damped (homeGestureCenterRowZoomUpSettings).
-const TO_APP_BACK: (f32, f32) = (0.3, 1.1);
-/// The dip: for its first DIP_SECONDS after a hand let go the scale aims at the tile's times
-/// DIP_SLOW (let go at DIP_FROM iOS points a second or slower) to DIP_FAST (DIP_TO or faster),
-/// then at the tile itself: the window goes a touch smaller than its tile and eases back out
-/// into it (zoomDownWidgetScaleOvershoot{Min,Max}Multiplier, Duration 0.1, ...VelocityY{Min,Max}).
-const DIP_SECONDS: f32 = 0.1;
-const DIP_SLOW: f32 = 0.8;
-const DIP_FAST: f32 = 0.7;
-const DIP_FROM: f32 = 3000.0;
-const DIP_TO: f32 = 5000.0;
-/// iOS points a device px (402 points across where the handset has 720 px).
-const PT_PER_PX: f32 = 402.0 / 720.0;
-/// The tile's face comes over the window as its shape turns into the tile's: m, from 0 (the
-/// app's shape) to 1 (the tile's). The face from FACE_FROM to FACE_TO on CSS's `ease`
-/// (_setUpIconCrossfadeAnimatableProperty), the app under it whole until the face is 0.9 there
-/// (`card_face`).
-const FACE_FROM: f32 = 0.4;
-const FACE_TO: f32 = 0.85;
-/// Where a part is close enough to stop: device px for the middle, the scale, device px of the
-/// app's picture for the shape.
-const STOP_PX: f32 = 0.6;
-const STOP_SCALE: f32 = 0.0008;
-const STOP_SHAPE: f32 = 1.0;
+/// How many times slower than the glass's own time the openings and closings run: 1 on every
+/// phone; 12 in an image built with VIOLET_MOTION_SLOW=1 (image/packages/build.py), only to look
+/// at their frames one by one over the cable, whose screenshot reads a row at a time.
+const SLOW: f32 = if cfg!(motion_slow) { 12.0 } else { 1.0 };
 
-/// The app goes home on iPhone's own springs for it (iOS 27.0 simulator runtime,
-/// SpringBoard.framework, -[SBFluidSwitcherAnimationSettings _setHomeGestureAnimationDefaultValues]
-/// at 0x423d0, the phone's values of its `userInterfaceIdiom` choices): the position of an app
-/// closing into an icon in the top row `homeGestureTopRowZoomDownPositionSettings` (damping ratio
-/// 0.80, response 0.45 s), into one in the bottom row `homeGestureBottomRowZoomDownPositionSettings`
-/// (0.86, 0.55 s); its scale (`...ZoomDownScaleSettings`) 0.84, 0.55 s. Here one clock moves the
-/// app's place, size and shape together, taken between the top row's and the bottom row's by
-/// where its tile stands on the glass (`close_spring`); each part keeps the finger's speed.
-const CLOSE_TOP: tokens::Spring = tokens::Spring { response: 0.45, damping_ratio: 0.80, stiffness: 0.0, damping: 0.0 };
-const CLOSE_BOTTOM: tokens::Spring = tokens::Spring { response: 0.55, damping_ratio: 0.86, stiffness: 0.0, damping: 0.0 };
-/// A swipe that goes back to its app: iPhone's `homeGestureCenterRowZoomUpSettings` (damping
-/// ratio 1.1, response 0.30 s; `homeGestureEdgeRowZoomUpSettings` 0.34 s at the top and the
-/// foot), the same method. Over-damped: it comes back from the hand's speed without a swing.
-const BACK_CENTRE: tokens::Spring = tokens::Spring { response: 0.30, damping_ratio: 1.1, stiffness: 0.0, damping: 0.0 };
-const BACK_EDGE: f32 = 0.34;
-/// How fast the tile gives way as the app lands in it, and comes back (1/s): a critically
-/// damped spring struck by the landing, at its deepest after 45 ms, as deep as the app came in
-/// hard. (A faster spring for a harder throw, 12.5 to 25 ms, and every flick at the deepest,
-/// was tried on 4 December: the owner, "it bounces weird now". The soft one stays; Home is now
-/// told ahead and starts it on the frame the app arrives.) Home draws it
-/// (apps/open/home/src/land.rs).
-pub const LAND_OMEGA: f32 = 22.0;
-pub const LAND_OMEGA_MOST: f32 = 22.0;
-/// A finger letting go at this speed (device px a second) lands the app as hard as one
-/// shrinking by its whole size a second: a flick (3000 and up) gives way the most and the
-/// soonest, a slow drag let go (300) about the least.
-const THROWN_PX: f32 = 1000.0;
-/// What the depth was reckoned on before (1/s): a spring this slow struck at the app's rate
-/// reaches `nudge_for`; the depths are as they were.
-const NUDGE_OMEGA: f32 = 22.0;
-/// The least and the most the tile gives way (a part of its size): a few percent, as an icon
-/// on the iPhone is nudged when its app lands in it.
-const NUDGE_LEAST: f32 = 0.012;
-const NUDGE_MOST: f32 = 0.035;
-const PRECISION: f32 = 0.0015;
-const ONE_TILE_ROW: i32 = (((tokens::device::HANDSET.width - 2.0 * layout::MARGIN + layout::SEAM)
-    / layout::COLS_COMPACT
-    - layout::SEAM)
-    * tokens::device::HANDSET.scale) as i32;
-
-/// How far the tile gives way for a landing at `rate` (a part of its size a second): what a
-/// critically damped spring of NUDGE_OMEGA struck at that rate reaches, a hint to a few percent.
-pub fn nudge_for(rate: f32) -> f32 {
-    (rate / (NUDGE_OMEGA * core::f32::consts::E)).clamp(NUDGE_LEAST, NUDGE_MOST)
+/// The way from nothing to all of it, soft at both ends.
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
-/// The spring (1/s) the tile gives way on for a landing at `rate`: the harder, the sooner.
-pub fn omega_for(_rate: f32) -> f32 {
-    LAND_OMEGA
+/// A share as the painter counts it, of 256.
+fn of256(t: f32) -> u32 {
+    (t.clamp(0.0, 1.0) * 256.0 + 0.5) as u32
 }
 
-/// The landing as Home is told it (the lifecycle event's `code`): the depth in ten-thousandths
-/// in the low nine bits, the spring in 1/s above them (apps/open/home/src/land.rs `unpack`).
-pub fn landing_code(rate: f32) -> u16 {
-    let depth = ((nudge_for(rate) * 10_000.0) as u16).min(511);
-    let omega = (omega_for(rate) as u16).min(127);
-    omega << 9 | depth
+// ---- one number on its spring
+
+/// How far from its place a number is drawn whose spring still has `d` to go: nothing within `e`,
+/// 2 e less from 3 e on, a parabola between, so neither its place nor its speed steps.
+fn land(d: f32, e: f32) -> f32 {
+    let far = d.abs();
+    let drawn = if far <= e {
+        0.0
+    } else if far < 3.0 * e {
+        (far - e) * (far - e) / (4.0 * e)
+    } else {
+        far - 2.0 * e
+    };
+    if d < 0.0 { -drawn } else { drawn }
 }
 
-fn round(n: f32) -> i32 {
-    (n + if n < 0.0 { -0.5 } else { 0.5 }) as i32
+/// How far what is behind the window is out of focus and dark where that is at `x` of its way (0 in its sign, 1 all of the glass): as evenly
+/// as the window goes, and without a step at either end.
+fn veiled(x: f32) -> f32 {
+    (land(x.clamp(0.0, 1.0), VEIL_FROM) / (1.0 - 2.0 * VEIL_FROM)).min(1.0)
 }
+
+/// One of the window's numbers, on a critically damped spring to `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Part {
+    to: f32,
+    /// What its spring still has to go, and how fast that changes (a second).
+    d: f32,
+    v: f32,
+    /// The spring (1/s), and where its curve to the end begins (`land`).
+    w: f32,
+    e: f32,
+    /// What changes its speed, on a spring of three poles (`sets_off`).
+    push: Option<f32>,
+}
+
+impl Part {
+    const fn at(x: f32) -> Part {
+        Part { to: x, d: 0.0, v: 0.0, w: SIZE, e: 0.0, push: None }
+    }
+
+    fn value(&self) -> f32 {
+        self.to + land(self.d, self.e)
+    }
+
+    fn speed(&self) -> f32 {
+        let far = self.d.abs();
+        if far <= self.e {
+            0.0
+        } else if far < 3.0 * self.e {
+            self.v * (far - self.e) / (2.0 * self.e)
+        } else {
+            self.v
+        }
+    }
+
+    /// From where it is, going `v`, to `to`, without ever passing it: a speed the spring `w` would
+    /// carry it past with takes the spring that just does not (its way then dies out evenly).
+    fn aim(&mut self, to: f32, w: f32, v: f32, last: f32) {
+        let d = self.value() - to;
+        let way = d.abs();
+        *self = Part { to, w, ..Part::at(to) };
+        if way < 0.01 {
+            return;
+        }
+        let toward = if d > 0.0 { -v } else { v };
+        self.w = if toward > w * way { (toward / way).min(STIFFEST.max(w)) } else { w };
+        let v = if toward > self.w * way { if d > 0.0 { -self.w * way } else { self.w * way } } else { v };
+        // (going away from it, its way is as long as that takes it)
+        let reach = way + (-toward).max(0.0) / (w * core::f32::consts::E);
+        self.e = (last * reach).min(way);
+        self.d = if d > 0.0 { way + 2.0 * self.e } else { -way - 2.0 * self.e };
+        self.v = v;
+    }
+
+    /// From where it is to `to` by itself, on a spring of three poles: at the speed it has (None: all of it is at rest, and sets off).
+    fn sets_off(&mut self, to: f32, w: f32, v: Option<f32>, last: f32) {
+        let v = v.unwrap_or(SETS_OFF * w * (to - self.value()));
+        self.aim(to, w, v, last);
+        // (faster than this it would pass its place)
+        if self.v.abs() <= 0.5 * self.w * self.d.abs() {
+            self.push = Some(0.0);
+        }
+    }
+
+    /// `t` seconds on. (Exact for any `t`: two steps are one twice as long, so it does not depend
+    /// on how often a frame is drawn.)
+    fn on(&mut self, t: f32) {
+        if let Some(push) = self.push {
+            let (w, b) = (self.w, self.v + self.w * self.d);
+            let c = 0.5 * (push + 2.0 * w * self.v + w * w * self.d);
+            let left = math::expf(-w * t);
+            let (p, q) = (self.d + (b + c * t) * t, b + 2.0 * c * t);
+            (self.d, self.v, self.push) = (left * p, left * (q - w * p), Some(left * (2.0 * c - 2.0 * w * q + w * w * p)));
+            return;
+        }
+        let c = self.v + self.w * self.d;
+        let left = math::expf(-self.w * t);
+        (self.d, self.v) = ((self.d + c * t) * left, (self.v - self.w * c * t) * left);
+    }
+
+    /// It is in its place, and nothing takes it away from there.
+    fn there(&self) -> bool {
+        self.d.abs() <= self.e && self.d * self.v <= 0.0
+    }
+}
+
+/// How far down a curtain's tip is for a finger at row `y` that has gone `way` up: at first so far that all of the page is there, and
+/// after the first of its way right under it. (Where the finger came down makes no jump, and nothing of it stays behind.)
+fn under(y: f32, way: f32) -> f32 {
+    y + (WHOLE - y - way) * (1.0 - smooth(way / CATCHES))
+}
+
+// ---- the sign on Home
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tile {
@@ -356,56 +420,14 @@ impl Tile {
         })
     }
 
-    /// At least half of it is on the glass.
+    /// Enough of it is on the glass to be seen as itself: a quarter. (Home's last row shows a little
+    /// less than half of its signs: an application opened from there went home into the middle.)
     pub fn on_glass(self) -> bool {
         let seen = (self.y + self.h).min(H) - self.y.max(0);
-        seen * 2 >= self.h
+        seen * 4 >= self.h
     }
 
-    /// Its middle, device pixels.
-    pub fn centre(self) -> (i32, i32) {
-        (self.x + self.w / 2, self.y + self.h / 2)
-    }
-
-    /// How tall the app is seen in the tile at the app's own width: the tile is the top of the
-    /// app, its foot cut away.
-    fn visible(self) -> f32 {
-        self.h as f32 * W as f32 / self.w.max(1) as f32
-    }
-
-    /// The app's width and height at `p`, unrounded.
-    fn size_at(self, p: f32) -> (f32, f32) {
-        let lerp = |a: f32, b: f32| a + (b - a) * p;
-        let scale = lerp(self.w as f32 / W as f32, 1.0);
-        let visible = lerp(self.visible(), H as f32).min(H as f32);
-        (W as f32 * scale, visible * scale)
-    }
-
-    /// Where the tile stands on the glass, from 0 (its middle at the top) to 1 (at the foot).
-    fn row(self) -> f32 {
-        ((self.y + self.h / 2) as f32 / H as f32).clamp(0.0, 1.0)
-    }
-
-    /// The spring that takes an app home into this tile: iPhone's top row's at the top of the
-    /// glass, its bottom row's at the foot, in between by where the tile stands.
-    fn close_spring(self) -> tokens::Spring {
-        let f = self.row();
-        let lerp = |a: f32, b: f32| a + (b - a) * f;
-        tokens::Spring {
-            response: lerp(CLOSE_TOP.response, CLOSE_BOTTOM.response),
-            damping_ratio: lerp(CLOSE_TOP.damping_ratio, CLOSE_BOTTOM.damping_ratio),
-            stiffness: 0.0,
-            damping: 0.0,
-        }
-    }
-
-    /// The spring that brings the app back when the swipe did not take it home: iPhone's centre
-    /// row's for a tile in the middle of the glass, its edge rows' at the top and the foot.
-    fn back_spring(self) -> tokens::Spring {
-        let edge = (self.row() * 2.0 - 1.0).abs();
-        tokens::Spring { response: BACK_CENTRE.response + (BACK_EDGE - BACK_CENTRE.response) * edge, ..BACK_CENTRE }
-    }
-
+    /// Where an application comes from, and goes, that has no sign on the glass: the middle of it.
     pub const fn fallback() -> Self {
         Self {
             x: W / 2 - 80,
@@ -414,189 +436,26 @@ impl Tile {
             h: 160,
         }
     }
-    /// Where the app's foot is at `p` on the opening's path (device rows).
-    pub fn foot_at(self, p: f32) -> f32 {
-        let lerp = |a: f32, b: f32| a + (b - a) * p;
-        let scale = lerp(self.w as f32 / W as f32, 1.0);
-        let visible = lerp(self.visible(), H as f32).min(H as f32);
-        lerp(self.y as f32, 0.0) + visible * scale
+
+    /// `by` larger on every side.
+    fn grown(self, by: i32) -> Self {
+        Self { x: self.x - by, y: self.y - by, w: self.w + 2 * by, h: self.h + 2 * by }
     }
 
-    /// The `p` at which the app's foot has risen `rise` rows from the bottom of the glass: the
-    /// app follows the finger one to one (it ran ahead of the finger, or fell behind it, by
-    /// as much as the tile was low or high on Home). Below the glass's foot it gives way, a
-    /// quarter as much.
-    pub fn p_for_rise(self, rise: f32) -> f32 {
-        if rise <= 0.0 {
-            return (1.0 - rise / H as f32 * 0.25).min(1.04);
-        }
-        let want = H as f32 - rise;
-        let (mut lo, mut hi) = (0.0f32, 1.0f32);
-        if self.foot_at(lo) >= want {
-            return SMALLEST;
-        }
-        for _ in 0..24 {
-            let mid = (lo + hi) / 2.0;
-            if self.foot_at(mid) < want {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        ((lo + hi) / 2.0).max(SMALLEST)
+    /// The place of a sign that stands pressed in it as `self`. It is smaller by one part of its size (Home's press.rs `rest`), so one that is twice as wide as high stands in twice as far at its sides: what was left of it there was seen beside
+    /// the empty place. (No longer row than that is a tile of Home's.)
+    fn let_go(self) -> Self {
+        let short = self.w.min(self.h).max(1);
+        let by = |len: i32| if 4 * len <= 9 * short { ((PRESSED - 1) * len + short - 1) / short + 1 } else { PRESSED };
+        let (x, y) = (by(self.w), by(self.h));
+        Self { x: self.x - x, y: self.y - y, w: self.w + 2 * x, h: self.h + 2 * y }
     }
 
-    /// `p_for_rise`, carried on past the tile (below 0) at the whole way home's rate: the finger's
-    /// own place for the window once it has gone above the tile's foot, which the rubber band
-    /// (`held_p`) still answers.
-    pub fn raw_for_rise(self, rise: f32) -> f32 {
-        let beyond = rise - (H as f32 - self.foot_at(0.0));
-        if beyond > 0.0 {
-            -beyond / (H as f32 - self.foot_at(0.0)).max(EDGE as f32)
-        } else {
-            self.p_for_rise(rise)
-        }
+    /// The rows from its top that hold its name: a sign two rows high has its name over its
+    /// picture; in one of a single row they stand side by side, and come and go together.
+    pub fn name_rows(self) -> i32 {
+        if self.h * 2 > self.w && self.h >= 240 { self.h * 2 / 5 } else { 0 }
     }
-
-    /// How far the app's foot has risen at `p`.
-    pub fn rise_at(self, p: f32) -> f32 {
-        if p > 1.0 {
-            return -(p - 1.0) * H as f32 * 4.0;
-        }
-        H as f32 - self.foot_at(p)
-    }
-
-    /// The app on the opening's path at `p` (0 the tile, 1 the glass): os/shell.js place().
-    pub fn at(self, p: f32) -> Self {
-        let lerp = |a: f32, b: f32| a + (b - a) * p;
-        let scale = lerp(self.w as f32 / W as f32, 1.0);
-        let visible = lerp(self.visible(), H as f32).min(H as f32);
-        // Each edge rounded where it is, not the place and the size apart: rounded apart, the far
-        // edge (round(x) + round(w)) stepped back a pixel on some frames while it moved on.
-        let (x, y) = (lerp(self.x as f32, 0.0), lerp(self.y as f32, 0.0));
-        let (x0, y0) = (round(x), round(y));
-        Self {
-            x: x0,
-            y: y0,
-            w: (round(x + W as f32 * scale) - x0).max(1),
-            h: (round(y + visible * scale) - y0).max(1),
-        }
-    }
-
-    /// The corner of the cut at `p` on the path (device px): the tile's own `corner` at the tile,
-    /// the glass's own (SCREEN_CORNER, the corner of the panel, which Display's liquid runs round
-    /// too) at full size, between them by the same part of the way as the window's size (its
-    /// width goes from the tile's to the glass's by `p`): no frame changes its shape at once
-    /// (9 December: the runtime cut every tile's window at 16 where Studio's tiles are 46 round,
-    /// and grew it by its width). None at full size: the app at rest is not cut, and the glass
-    /// rounds it as much.
-    pub fn cut_corner(self, rect: Self, p: f32, corner: i32) -> i32 {
-        let _ = rect;
-        if p >= 0.999 {
-            return 0;
-        }
-        let t = p.clamp(0.0, 1.0);
-        round(corner as f32 + (SCREEN_CORNER - corner) as f32 * t).max(0)
-    }
-
-    /// The tile's corner grown with the app at `rect`, no rounder than the glass.
-    fn grown_corner(self, rect: Self, corner: i32) -> i32 {
-        (corner * rect.w / self.w.max(1)).clamp(corner, SCREEN_CORNER.max(corner))
-    }
-
-    /// The tile face grows without stretching its contents: rows center the
-    /// label and icon, while taller tiles pin the label and icon to their edges.
-    /// Translate the two halves apart across the empty center of the tile.
-    /// A row of the window the tile has none for is outside the tile's own rows: motion_draw
-    /// shows the tile's plain box there (its top or bottom row repeated drew the ground of its
-    /// round corners down the window's sides, 9 December).
-    pub fn face_row(self, rect: Self, row: i32) -> i32 {
-        let y = (row - rect.y) * self.w / rect.w.max(1);
-        let height = (rect.h * self.w / rect.w.max(1)).max(1);
-        let extra = height - self.h;
-        let source = if self.h <= ONE_TILE_ROW + 1 {
-            y - extra / 2
-        } else if y >= height / 2 {
-            y - extra
-        } else {
-            y
-        };
-        self.y + source
-    }
-}
-
-/// A window at `rect` going into `tile`: how much of the tile's face lies over it and how much of
-/// its plain box (each 0 to 256; the app has the rest). The app alone while it is FACE_LATE times
-/// the tile or more (in width or height); over the first half of the way from there to FACE_WHOLE
-/// the app goes into the box, over the second the face comes out of it, eased.
-pub fn home_face(tile: Tile, rect: Tile) -> (u32, u32) {
-    let k = (rect.w as f32 / tile.w.max(1) as f32).max(rect.h as f32 / tile.h.max(1) as f32);
-    let u = ((FACE_LATE - k) / (FACE_LATE - FACE_WHOLE)).clamp(0.0, 1.0);
-    let ease = |t: f32| {
-        let t = t.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    let face = round(ease(2.0 * u - 1.0) * 256.0) as u32;
-    let app = round((1.0 - ease(2.0 * u)) * 256.0) as u32;
-    (face, 256 - face - app)
-}
-
-/// The card going into its tile, its shape `m` of the way from the app's to the tile's (by width
-/// over shown height, `_currentFadeValue`): how much of it is the tile's face and how much the
-/// tile's plain box (0 to 256; the app has the rest). The face 1 − E((FACE_TO − m) / (FACE_TO −
-/// FACE_FROM)), E CSS's `ease`: none until m = 0.40, whole at 0.85; the app under it whole until
-/// the face is 0.9 there and gone with it, min(1, 10 · (1 − face)) (closeToTile.face). What the
-/// two leave (at most a tenth, as the face comes whole) is the tile's box, Home's tile's tone.
-pub fn card_face(m: f32) -> (u32, u32) {
-    let face = (1.0 - css_ease((FACE_TO - m) / (FACE_TO - FACE_FROM))).clamp(0.0, 1.0);
-    let app = (1.0 - face) * (10.0 * (1.0 - face)).min(1.0);
-    let face = round(face * 256.0) as u32;
-    let app = (round(app * 256.0) as u32).min(256 - face);
-    (face, 256 - face - app)
-}
-
-/// How far a window of `rect` has turned from the app's shape (0) into `tile`'s (1), by width
-/// over the height shown (`_currentFadeValue`); 1 if the two shapes are one.
-pub fn shape_way(tile: Tile, rect: Tile) -> f32 {
-    let a0 = W as f32 / H as f32;
-    let a1 = tile.w as f32 / tile.h.max(1) as f32;
-    if (a1 - a0).abs() < 1e-4 {
-        return 1.0;
-    }
-    ((rect.w as f32 / rect.h.max(1) as f32 - a0) / (a1 - a0)).clamp(0.0, 1.0)
-}
-
-/// CSS's `ease`, cubic-bezier(0.25, 0.1, 0.25, 1), at `x` (0 to 1).
-fn css_ease(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    let (x1, y1, x2, y2) = (0.25f32, 0.1f32, 0.25f32, 1.0f32);
-    let bez = |t: f32, a: f32, b: f32| 3.0 * (1.0 - t) * (1.0 - t) * t * a + 3.0 * (1.0 - t) * t * t * b + t * t * t;
-    // the t whose x is `x`, by halving
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..24 {
-        let mid = (lo + hi) / 2.0;
-        if bez(mid, x1, x2) < x {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    bez((lo + hi) / 2.0, y1, y2)
-}
-
-/// A tap's opening out of its own tile at `p` on its way: how much of the window is the tile's
-/// face and how much the app (0 to 256; the tile's plain box has the rest). The face alone to
-/// FACE_ONLY, as before (it can run before the app has drawn); the face into the box to OPEN_BOX;
-/// the app out of the box to FACE_GONE; eased. (A frame or two each: the opening goes fastest
-/// at its start, a fifth of its way in its first frame.)
-pub fn open_shares(p: f32) -> (u32, u32) {
-    let ease = |t: f32| {
-        let t = t.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    let face = round((1.0 - ease((p - FACE_ONLY) / (OPEN_BOX - FACE_ONLY))) * 256.0) as u32;
-    let app = round(ease((p - OPEN_BOX) / (FACE_GONE - OPEN_BOX)) * 256.0) as u32;
-    (face, app)
 }
 
 /// The corner of Home's tiles (device px), from its list's line "corner N" (an older Home's list
@@ -622,62 +481,83 @@ pub fn ground_of(list: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
-/// The window, as SpringBoard moves it: its middle, its scale (of the glass), and its shape
-/// from the tile's (0: the top of the app, cut to the tile's proportions) to the glass's (1).
+// ---- the window
+
+/// The window: its middle, its width and its height (device px); or how fast each changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Card {
+pub struct Window {
     pub cx: f32,
     pub cy: f32,
-    pub s: f32,
-    pub a: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
-impl Card {
-    pub const FULL: Card = Card { cx: W as f32 / 2.0, cy: H as f32 / 2.0, s: 1.0, a: 1.0 };
-    const ZERO: Card = Card { cx: 0.0, cy: 0.0, s: 0.0, a: 0.0 };
+impl Window {
+    pub const FULL: Window = Window { cx: W as f32 / 2.0, cy: H as f32 / 2.0, w: W as f32, h: H as f32 };
+    const ZERO: Window = Window { cx: 0.0, cy: 0.0, w: 0.0, h: 0.0 };
 
     /// The window exactly in `tile`.
-    pub fn of(tile: Tile) -> Card {
-        Card { cx: tile.x as f32 + tile.w as f32 / 2.0, cy: tile.y as f32 + tile.h as f32 / 2.0, s: tile.w as f32 / W as f32, a: 0.0 }
+    pub fn of(tile: Tile) -> Window {
+        Window { cx: tile.x as f32 + tile.w as f32 / 2.0, cy: tile.y as f32 + tile.h as f32 / 2.0, w: tile.w as f32, h: tile.h as f32 }
     }
 
-    /// The window on the opening's path at `p` (`Tile::at`), as a card.
-    pub fn path(tile: Tile, p: f32) -> Card {
-        let lerp = |a: f32, b: f32| a + (b - a) * p;
-        let s = lerp(tile.w as f32 / W as f32, 1.0);
-        let shown = tile.visible();
-        let visible = lerp(shown, H as f32).min(H as f32);
-        let (x, y) = (lerp(tile.x as f32, 0.0), lerp(tile.y as f32, 0.0));
-        let a = if H as f32 - shown > 1e-3 { (visible - shown) / (H as f32 - shown) } else { 1.0 };
-        Card { cx: x + W as f32 * s / 2.0, cy: y + visible * s / 2.0, s, a }
+    fn plus(self, o: Window, k: f32) -> Window {
+        Window { cx: self.cx + o.cx * k, cy: self.cy + o.cy * k, w: self.w + o.w * k, h: self.h + o.h * k }
     }
 
-    /// Its height on the glass.
-    fn height(self, tile: Tile) -> f32 {
-        let shown = tile.visible();
-        (shown + (H as f32 - shown) * self.a).min(H as f32) * self.s
-    }
-
-    /// Where it is drawn, each edge rounded where it is (so none steps back a pixel while it
-    /// moves on).
-    pub fn rect(self, tile: Tile) -> Tile {
-        let (w, h) = (W as f32 * self.s, self.height(tile));
-        let (x, y) = (self.cx - w / 2.0, self.cy - h / 2.0);
-        let (x0, y0) = (round(x), round(y));
-        Tile { x: x0, y: y0, w: (round(x + w) - x0).max(1), h: (round(y + h) - y0).max(1) }
-    }
-
-    fn plus(self, o: Card, k: f32) -> Card {
-        Card { cx: self.cx + o.cx * k, cy: self.cy + o.cy * k, s: self.s + o.s * k, a: self.a + o.a * k }
-    }
-
-    fn less(self, o: Card) -> Card {
+    fn less(self, o: Window) -> Window {
         self.plus(o, -1.0)
     }
 
-    fn tiny(self) -> bool {
-        self.cx.abs() < 0.25 && self.cy.abs() < 0.25 && self.s.abs() < 3e-4 && self.a.abs() < 1e-3
+    fn scaled(self, k: f32) -> Window {
+        Window::ZERO.plus(self, k)
     }
+
+    fn tiny(self) -> bool {
+        self.cx.abs() < 0.25 && self.cy.abs() < 0.25 && self.w.abs() < 0.25 && self.h.abs() < 0.25
+    }
+}
+
+/// How far a window `w` by `h` has turned from the glass's proportions (0) into `tile`'s (1).
+fn turned(tile: Tile, w: f32, h: f32) -> f32 {
+    let glass = W as f32 / H as f32;
+    let sign = tile.w as f32 / tile.h.max(1) as f32;
+    if (sign - glass).abs() < 0.05 {
+        // (a sign as high as the glass is: by its size)
+        return ((H as f32 - h) / (H - tile.h).max(1) as f32).clamp(0.0, 1.0);
+    }
+    ((w / h.max(1.0) - glass) / (sign - glass)).clamp(0.0, 1.0)
+}
+
+/// What stands in a window that has turned so far (`OPENS`, `CLOSES`): from -1, the page, over 0,
+/// nothing but its ground, to 1, the sign.
+fn stands(turned: f32, [page, ground, sign]: [f32; 3]) -> f32 {
+    if turned < ground {
+        ((turned - ground) / (ground - page)).max(-1.0)
+    } else {
+        ((turned - ground) / (sign - ground)).min(1.0)
+    }
+}
+
+/// Whether a page's ground is dark.
+fn dark(paper: u32) -> bool {
+    (paper >> 16 & 255) * 3 + (paper >> 8 & 255) * 6 + (paper & 255) < 640
+}
+
+/// A span `size` long about `middle`, kept from leaving `from..to` by more than `OVER`: where its
+/// middle is then.
+fn kept(middle: f32, size: f32, from: f32, to: f32) -> f32 {
+    let give = |out: f32| if out > 0.0 { out - out / (1.0 + out / OVER) } else { 0.0 };
+    middle + give(from - (middle - size / 2.0)) - give(middle + size / 2.0 - to)
+}
+
+/// `x` as long as there is `room` for it, never more than that, with no edge between the two.
+fn within(x: f32, room: f32) -> f32 {
+    if room < 0.01 {
+        return 0.0;
+    }
+    let q = x / room;
+    x / math::sqrtf(math::sqrtf(1.0 + q * q * q * q))
 }
 
 /// The rubber band (BaseBoardUI `BSUIConstrainValueWithRubberBand`): `x` beyond the limit gives
@@ -691,11 +571,6 @@ fn unband(y: f32, d: f32) -> f32 {
     let y = y.clamp(0.0, d * 0.999);
     d / 0.55 * (1.0 / (1.0 - y / d) - 1.0)
 }
-
-/// How many times slower than the glass's own time the openings and closings run: 1 on every
-/// phone; 12 in an image built with VIOLET_MOTION_SLOW=1 (image/packages/build.py), only to look
-/// at their frames one by one over the cable, whose screenshot reads a row at a time.
-const SLOW: f32 = if cfg!(motion_slow) { 12.0 } else { 1.0 };
 
 /// The window's scale at progress `p` (the finger's rise over TRAVEL): SpringBoard's
 /// `_scaleForTranslation:` from an app.
@@ -733,17 +608,6 @@ fn settle(d: f32, v: f32, response: f32, t: f32) -> f32 {
     (d + (v + w * d) * t) * math::expf(-w * t)
 }
 
-/// What the landing clock moves of the window's scale (`q` from 1 to 0): its value and its
-/// slope at 1 are q^0.85's, so the scale lags a little as on iPhone's slower scale spring.
-fn by_scale(q: f32) -> f32 {
-    q * (1.15 - 0.15 * q)
-}
-
-/// ... and of its shape: q^1.4's, so the shape leads as on iPhone's quicker layout spring.
-fn by_shape(q: f32) -> f32 {
-    q * (0.6 + 0.4 * q)
-}
-
 #[derive(Clone, Copy)]
 enum Drag {
     Pending,
@@ -763,6 +627,8 @@ struct Contact {
     drag: Drag,
     /// It came down in the margin above the strip.
     margin: bool,
+    /// It came down on a window on its way home, and holds it since (`Motion::take`).
+    took: bool,
     /// How many moves it reported (for the log).
     moves: u32,
     samples: [(i32, i32, u64); 48],
@@ -778,6 +644,7 @@ impl Contact {
             last_t: now,
             drag: Drag::Pending,
             margin,
+            took: false,
             moves: 0,
             samples: [(0, 0, 0); 48],
             count: 0,
@@ -820,19 +687,6 @@ impl Contact {
         let (dx, dy) = ((x - self.last.0) as f32, (y - self.last.1) as f32);
         let d = math::sqrtf(dx * dx + dy * dy);
         d > JUMP as f32 && d * 1e9 > JUMP_SPEED * now.saturating_sub(self.last_t) as f32
-    }
-
-    /// The finger's speed into the tile as the morning's window took it (device px a second, y,
-    /// down positive): from its report RECENT before the last to its lift, counted where it was
-    /// last, so a finger that stood still before it let go throws nothing.
-    fn throw(&self, lift: u64) -> f32 {
-        let lift = lift.max(self.last_t);
-        let from = (0..self.count).find(|&k| lift.saturating_sub(self.samples[k].2) <= RECENT).unwrap_or(self.count.saturating_sub(1));
-        let (_, y, t) = self.samples[from];
-        if lift <= t {
-            return 0.0;
-        }
-        (self.last.1 - y) as f32 * 1e9 / (lift - t) as f32
     }
 
     /// The finger's speed (device px a second, x and y, down positive): the least-squares line
@@ -890,6 +744,8 @@ pub struct Decision {
     /// The moves it reported, and the time from the last of them to the lift (ms).
     pub moves: u32,
     pub quiet_ms: u32,
+    /// It was a tap that rolled a little, on what stands over the lowest part of the strip: where it came down (`TAPPED`).
+    pub tap: Option<(i32, i32)>,
 }
 
 /// Where a swipe let go at `now` goes: home, or back to its app. In the finger's own space (its
@@ -906,7 +762,7 @@ fn decide(c: &Contact, peak: i32, now: u64) -> Decision {
         (true, "far up")
     } else if vy >= V_BACK && vy >= vx.abs() && fell >= FELL {
         (false, "coming back down")
-    } else if vy <= -FLICK && -vy >= 0.5 * vx.abs() && rise >= FLICK_RISE {
+    } else if vy <= -FLICK && -vy >= 0.5 * vx.abs() && rise >= FLICK_RISE + (slop(c.origin.1) - SLOP) as f32 {
         (true, "flick")
     } else if rise - CARRY * vy >= FAR {
         (true, "far")
@@ -914,7 +770,25 @@ fn decide(c: &Contact, peak: i32, now: u64) -> Decision {
         (false, "short")
     };
     let quiet_ms = (now.saturating_sub(c.last_t) / 1_000_000) as u32;
-    Decision { home, why, rise, vx, vy, moves: c.moves, quiet_ms }
+    let key = !home && !c.margin && c.origin.1 < H - LOWEST && (c.origin.1 - peak) as f32 <= TAPPED_RISE && now.saturating_sub(c.since) <= TAPPED;
+    Decision { home, why, rise, vx, vy, moves: c.moves, quiet_ms, tap: key.then_some(c.origin) }
+}
+
+/// Where a window goes that a finger took on its way home (`Motion::take`) and lets go at `now`: a
+/// finger that stayed where it came down wants its application, as one that taps its sign does; one
+/// that moved it says where by its way, or by its speed if it threw it.
+fn decide_taken(c: &Contact, now: u64) -> Decision {
+    let (vx, vy) = c.velocity(Some(now));
+    let (across, rise) = ((c.last.0 - c.origin.0).abs(), (c.origin.1 - c.last.1) as f32);
+    let (home, why) = if across.max(rise.abs() as i32) <= 2 * SLOP {
+        (false, "a tap on it")
+    } else if vy.abs() >= FLICK {
+        (vy < 0.0, "thrown")
+    } else {
+        (rise > 0.0, "taken along")
+    };
+    let quiet_ms = (now.saturating_sub(c.last_t) / 1_000_000) as u32;
+    Decision { home, why, rise, vx, vy, moves: c.moves, quiet_ms, tap: None }
 }
 
 /// What the shell does with a report of a contact that came down in the edge strip (device.rs
@@ -946,36 +820,47 @@ struct Track {
     p0: f32,
     /// How far the window has followed the finger sideways.
     off_x: f32,
+    /// One taken in the middle of the glass hangs on the finger from where it was then, as large as
+    /// it was: the window, and the finger's row.
+    taken: Option<(Window, f32)>,
+    /// A curtain: its tip goes with the finger (`under`).
+    up: bool,
     /// The finger's last report and its speed then.
     last: (f32, f32),
     last_t: u64,
     v: (f32, f32),
     /// A window caught moving: how far it was from where the finger holds it, and how fast that
     /// changed, at `since`: it settles (`CATCH`).
-    catch: Card,
-    catch_v: Card,
+    catch: Window,
+    catch_v: Window,
     since: u64,
 }
 
 impl Track {
     /// The window held at `at` by the finger at (fx, fy).
-    fn card(&self, fx: f32, fy: f32, at: u64) -> Card {
+    fn window(&self, fx: f32, fy: f32, at: u64) -> Window {
         let p = (self.p0 + (self.from_y - fy) / TRAVEL).clamp(-0.5, 1.5);
         let s = scale_for(p);
         let off = self.off_x + (fx - self.last.0) * follow(-self.v.1);
-        let cy = H as f32 / 2.0 + CENTRE_Y * H as f32 * p + TRAVEL * self.p0;
-        let held = Card { cx: W as f32 / 2.0 + off + (1.0 - s) * (self.x0 - W as f32 / 2.0), cy, s, a: 1.0 };
+        let held = match self.taken {
+            _ if self.up => {
+                let tip = self.taken.map_or_else(|| under(fy, self.from_y - fy), |(at, y0)| at.cy + fy - y0);
+                Window { cx: fx, cy: tip.clamp(0.0, WHOLE), ..Window::FULL }
+            }
+            Some((at, y0)) => Window { cx: at.cx + fx - self.x0, cy: at.cy + fy - y0, ..at },
+            None => Window {
+                cx: W as f32 / 2.0 + off + (1.0 - s) * (self.x0 - W as f32 / 2.0),
+                cy: H as f32 / 2.0 + CENTRE_Y * H as f32 * p + TRAVEL * self.p0,
+                w: W as f32 * s,
+                h: H as f32 * s,
+            },
+        };
         let t = at.saturating_sub(self.since) as f32 * 1e-9;
         let k = |d: f32, v: f32| if d == 0.0 && v == 0.0 { 0.0 } else { settle(d, v, CATCH, t) };
-        let mut card = Card {
-            cx: held.cx + k(self.catch.cx, self.catch_v.cx),
-            cy: held.cy + k(self.catch.cy, self.catch_v.cy),
-            s: held.s + k(self.catch.s, self.catch_v.s),
-            a: held.a + k(self.catch.a, self.catch_v.a),
-        };
-        card.a = card.a.clamp(0.0, 1.0);
-        card.s = card.s.max(0.05);
-        card
+        let (d, v) = (self.catch, self.catch_v);
+        let mut shown = held.plus(Window { cx: k(d.cx, v.cx), cy: k(d.cy, v.cy), w: k(d.w, v.w), h: k(d.h, v.h) }, 1.0);
+        (shown.w, shown.h) = (shown.w.max(0.05 * W as f32), shown.h.max(0.05 * H as f32));
+        shown
     }
 
     /// How far past its last report the finger's line is carried at `at` (s): at most AHEAD, and
@@ -987,9 +872,9 @@ impl Track {
     }
 
     /// The window drawn at the refresh `at`: the finger's line carried on from its last report.
-    fn shown(&self, at: u64) -> Card {
+    fn shown(&self, at: u64) -> Window {
         let ahead = self.ahead(at);
-        self.card(self.last.0 + self.v.0 * ahead, self.last.1 + self.v.1 * ahead, at)
+        self.window(self.last.0 + self.v.0 * ahead, self.last.1 + self.v.1 * ahead, at)
     }
 
     /// The finger's line is still being let go of after its last report (frames go on until the
@@ -999,12 +884,12 @@ impl Track {
     }
 
     /// Its speed at `at` (each part a second) with the finger going at `v`.
-    fn speed(&self, at: u64, v: (f32, f32)) -> Card {
+    fn speed(&self, at: u64, v: (f32, f32)) -> Window {
         let ahead = self.ahead(at);
         let (fx, fy) = (self.last.0 + self.v.0 * ahead, self.last.1 + self.v.1 * ahead);
         let h = 0.002;
-        let a = self.card(fx, fy, at);
-        let b = self.card(fx + v.0 * h, fy + v.1 * h, at + 2_000_000);
+        let a = self.window(fx, fy, at);
+        let b = self.window(fx + v.0 * h, fy + v.1 * h, at + 2_000_000);
         b.less(a).scaled(1.0 / h)
     }
 
@@ -1020,113 +905,86 @@ impl Track {
     }
 }
 
-impl Card {
-    fn scaled(self, k: f32) -> Card {
-        Card { cx: self.cx * k, cy: self.cy * k, s: self.s * k, a: self.a * k }
-    }
-}
-
-/// The window let go: from where it was to the tile (home) or the glass (back), its middle, its
-/// scale and its shape each on a spring of its own from the speed it had (`closeToTile`).
-#[derive(Clone, Copy)]
-struct Flight {
-    from: Card,
-    to: Card,
-    /// Each part's speed when it was let go (a second).
-    v: Card,
-    /// The springs (response s, damping ratio) of the middle, the scale and the shape.
-    springs: [(f32, f32); 3],
-    /// The dip: for how long, and to what part of the tile's scale (home only).
-    dip: Option<(f32, f32)>,
-    t: f32,
-    home: bool,
-    /// The window drawn before the last frame, and the time between them (s).
-    prev: Card,
-    prev_dt: f32,
-}
-
-impl Flight {
-    /// The window `t` s after the release, and whether every part has come to rest.
-    fn at(&self, t: f32) -> (Card, bool) {
-        let part = |from: f32, to: f32, v: f32, sp: (f32, f32), t: f32| {
-            let spring = tokens::Spring { response: sp.0, damping_ratio: sp.1, stiffness: 0.0, damping: 0.0 };
-            let (x, xv) = spring_at(&spring, from - to, v, t);
-            (to + x, xv)
-        };
-        let (cx, vx) = part(self.from.cx, self.to.cx, self.v.cx, self.springs[0], t);
-        let (cy, vy) = part(self.from.cy, self.to.cy, self.v.cy, self.springs[0], t);
-        let (s, vs) = match self.dip {
-            Some((seconds, k)) if t < seconds => part(self.from.s, self.to.s * k, self.v.s, self.springs[1], t),
-            Some((seconds, k)) => {
-                let (s1, v1) = part(self.from.s, self.to.s * k, self.v.s, self.springs[1], seconds);
-                part(s1, self.to.s, v1, self.springs[1], t - seconds)
-            }
-            None => part(self.from.s, self.to.s, self.v.s, self.springs[1], t),
-        };
-        let (a, va) = part(self.from.a, self.to.a, self.v.a, self.springs[2], t);
-        // (back to the glass: never past it, however fast it was let go; the over-damped spring
-        // passes its place only when thrown toward it)
-        let keep = |v: f32, from: f32, to: f32| if self.home { v } else if from > to { v.max(to) } else { v.min(to) };
-        let (cx, cy) = (keep(cx, self.from.cx, self.to.cx), keep(cy, self.from.cy, self.to.cy));
-        let (s, a) = (keep(s, self.from.s, self.to.s), keep(a, self.from.a, self.to.a));
-        let card = Card { cx, cy, s: s.max(0.05), a: a.clamp(0.0, 1.0) };
-        // (the shape in px of the app's picture: what is shown of its height)
-        let span = H as f32 * self.to.s.max(0.05);
-        let rest = (cx - self.to.cx).abs() < STOP_PX
-            && (cy - self.to.cy).abs() < STOP_PX
-            && vx.abs() < STOP_PX * 30.0
-            && vy.abs() < STOP_PX * 30.0
-            && (s - self.to.s).abs() < STOP_SCALE
-            && vs.abs() < STOP_SCALE * 30.0
-            && ((a - self.to.a) * span).abs() < STOP_SHAPE
-            && (va * span).abs() < STOP_SHAPE * 30.0
-            && self.dip.is_none_or(|(seconds, _)| t >= seconds);
-        (card, rest)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Mode {
-    /// On the opening's path (a tap's opening, a band hold's closing, a swipe let go): `p` on its
-    /// spring.
-    Path,
-    /// Held by the finger on that path (the morning's window, `SWIPE_CARD` false): `p` puts its
-    /// foot under the finger, from where it was (`initial`) when the finger took it.
-    Follow { initial: f32 },
-    /// Held by the finger.
-    Held(Track),
-    /// Let go.
-    Flight(Flight),
-}
-
-/// What render_motion draws for the movement now.
+/// What a frame of the movement shows (stage.rs makes it into windows to draw).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
-    pub rect: Tile,
-    pub corner: i32,
-    /// The tile's face over the app (256: the face alone).
-    pub cover: u32,
-    /// The tile's plain box between the app and the face (motion_draw `Plan::plain`).
-    pub plain: u32,
-    /// How much of Home's light is kept round the window, in 32nds.
-    pub keep: u32,
-    /// The tile's place on Home, filled with Home's ground while the window is away.
+    /// The window's edges (device px, between pixels), and how round its corners look
+    /// (motion_draw.rs `Cut`).
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub corner: f32,
+    /// How much of the way its corners are from the sign's circle to the phone's own curve.
+    pub soft: f32,
+    /// How much of the window is its page and how much the sign (of 256; never both). The rest is
+    /// the page's ground. (Of one that goes onto another application's page both: its page lies so far over the picture of its place.)
+    pub page: u32,
+    pub sign: u32,
+    /// And of the sign, its name: it goes first and comes last.
+    pub name: u32,
+    /// The page may be read from its half-size copy.
+    pub half: bool,
+    /// How much of the window is there at all, over what is under it (of 256; less than all of it
+    /// only for one with no sign to come out of), and of the gap round it (`GAP`).
+    pub there: u32,
+    pub gap: u32,
+    /// And, where the page's ground is dark, of the thin line round it (it would be lost on a dark
+    /// Home): none of it in the sign nor at rest.
+    pub line: u32,
+    /// How far what is behind the window has gone out of focus and dark: 0 to 1.
+    pub veil: f32,
+    /// Its place on Home, or on the page it came out of: empty while the window is away from it.
     pub hole: Option<Tile>,
-    /// The window is small: sampled from the app's frame made half size.
-    pub small: bool,
-    /// It soon will be: the half frame is made now.
-    pub small_soon: bool,
-    /// Home behind it at this part of its size, in 1024ths (motion_draw `Plan::zoom`).
-    pub zoom: u32,
+    /// How wide what stands round it goes along with it now (a phone's body, `Motion::body`).
+    pub body: f32,
+    /// It is a curtain: this, over all of the glass above its foot (`y1`).
+    pub curtain: Option<Curtain>,
+}
+
+impl Look {
+    pub const NONE: Look = Look { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, corner: 0.0, soft: 0.0, page: 0, sign: 0, name: 0, half: false, there: 0, gap: 0, line: 0, veil: 0.0, hole: None, body: 0.0, curtain: None };
+    pub fn w(&self) -> f32 {
+        self.x1 - self.x0
+    }
+    pub fn h(&self) -> f32 {
+        self.y1 - self.y0
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Motion {
     pub owner: u32,
+    /// The sign it comes out of and goes into, and that sign's whole place on Home (one pressed as
+    /// it was opened stands a little within it).
     pub tile: Tile,
-    pub p: f32,
-    pub goal: f32,
+    place: Tile,
+    /// It goes into its sign; else to the glass.
+    pub home: bool,
+    /// It is a curtain: it goes up into the phone's top edge and comes out of there. (`cx` is the column a finger has it by, `cy` how far
+    /// down its tip is; `w` and `h` rest. `upward` and `falling` put them there with it.)
+    up: bool,
+    /// How it goes while nothing holds it (points), and how fast it is (belly.rs `more`).
+    glide: Option<Glide>,
+    more: f32,
+    /// Caught on its way by a hand: how far it still is from where that has it, and how it gets there (points).
+    comes: Option<(Glide, f32)>,
     pub dirty: bool,
+    cx: Part,
+    cy: Part,
+    w: Part,
+    h: Part,
+    /// What is behind it goes out of focus and dark with the window's own way (`out`), in a hand and by itself. This is how much further it is
+    /// than that: nothing, but where another movement left it so (`behind_as`).
+    veil: Part,
+    /// How much of the roundness of its way it takes (`SWELL`): all of it by itself, none in or
+    /// from a hand, where it stays a screen.
+    round: Part,
+    /// What stood in it as it was last turned round, less what would stand there on the new way.
+    turn: Part,
+    /// No hand has moved it: it keeps to the glass (`kept`).
+    alone: bool,
+    hold: Option<Track>,
     next_draw: Option<u64>,
     /// One of the panel's refreshes (ns), taken at the movement's first frame: every frame of
     /// it is read on this grid (`frame_at`).
@@ -1134,225 +992,277 @@ pub struct Motion {
     /// Display still held the buffer: the same frame is tried again then.
     retry: Option<u64>,
     contact: Option<Contact>,
-    mode: Mode,
-    /// The window as last drawn (held or let go).
-    card: Card,
-    initial: f32,
-    initial_velocity: f32,
-    elapsed: f32,
     stepped: u64,
     /// A finger let the app go (a swipe), rather than a tap opening it.
     released: bool,
-    /// The tile is the one Home shows for the app (its own list, or the tile it was opened
-    /// from): Home is told when the app lands in it, and gives way under it.
+    /// The tile is the one Home shows for the app (its own list, or the tile it was opened from).
     pub at_home: bool,
-    /// How fast the window was shrinking into its tile as it landed (a part of its size a
-    /// second; 0 until it has).
-    landing: f32,
-    /// How hard the hand threw it home, as the same rate: the finger's speed when it let go,
-    /// in THROWN_PX a second (wherever its tile is). A window at its smallest when the finger lets go creeps the last
-    /// two percent into its tile, and the throw would be lost there; the tile takes this.
-    thrown: f32,
-    /// A throw home glides into its tile on this τ (s) instead of its spring (`glide_for`); 0:
-    /// the spring.
-    glide: f32,
-    /// The app has not drawn its first frame: only the face is drawn (`surface`).
-    face_only: bool,
-    /// The app's first frame came after the face had grown past FACE_ONLY: the face fades from
-    /// there on a MOVE spring of its own, from rest at FACE_ONLY (its time, s, and its p).
-    reveal: Option<(f32, f32)>,
+    /// The app has a frame to show; since when its page comes in by itself, the first having
+    /// been late.
+    ready: bool,
+    page_from: Option<u64>,
     /// The app drawn round the movement (its pid): the one that opened this one, so it does not
     /// vanish while the new one grows over it. None: Home.
     pub under: Option<u32>,
-    /// Home's ground (0xAARRGGBB): the tile's place is filled with it while the window is away.
+    /// Its place is one on that app's page (`put_on`): it goes back in there, and that page stays round it both ways.
+    pub onto: bool,
+    /// What stands round it in that place and goes along with it: how wide it is there, and its colour.
+    body: (i32, u32),
+    /// Home's ground, or that page's beside its place (0xAARRGGBB): its place is filled with it while the window is away.
     pub ground: Option<u32>,
     /// The corner of Home's tiles (device px), from its list (`corner_of`).
     pub corner: Option<i32>,
-    /// The window dipped into its tile itself (a hand's throw): Home's tile does not give way.
-    window_dip: bool,
+    /// The page's own ground: what the window is until the page comes.
+    pub paper: u32,
+    /// As it was last read.
+    look: Look,
     /// How the last release was decided (for the log).
     pub decided: Option<Decision>,
 }
 
 impl Motion {
-    pub fn opening(owner: u32, tile: Tile, now: u64) -> Self {
+    fn new(owner: u32, tile: Tile, window: Window, now: u64) -> Self {
         Self {
             owner,
             tile,
-            p: 0.0,
-            goal: 1.0,
-            dirty: true,
+            place: tile,
+            home: false,
+            up: false,
+            glide: None,
+            more: 0.0,
+            comes: None,
+            dirty: false,
+            cx: Part::at(window.cx),
+            cy: Part::at(window.cy),
+            w: Part::at(window.w),
+            h: Part::at(window.h),
+            veil: Part::at(0.0),
+            round: Part::at(1.0),
+            turn: Part::at(0.0),
+            alone: true,
+            hold: None,
             next_draw: None,
             phase: None,
             retry: None,
             contact: None,
-            mode: Mode::Path,
-            card: Card::of(tile),
-            initial: 0.0,
-            initial_velocity: 0.0,
-            elapsed: 0.0,
             stepped: now,
             released: false,
             at_home: false,
-            landing: 0.0,
-            thrown: 0.0,
-            glide: 0.0,
-            face_only: false,
-            reveal: None,
+            ready: false,
+            page_from: None,
             under: None,
+            onto: false,
+            body: (0, 0),
             ground: None,
             corner: None,
-            window_dip: false,
+            paper: 0xffff_ffff,
+            look: Look::NONE,
             decided: None,
         }
     }
 
+    /// A tap on its sign: out of it, from rest.
+    pub fn opening(owner: u32, tile: Tile, now: u64) -> Self {
+        let mut m = Self::new(owner, tile, Window::of(tile), now);
+        m.place = tile.let_go();
+        m.go(false, Window::ZERO);
+        m.dirty = true;
+        m
+    }
+
+    /// Out of the phone's top edge, from rest.
+    pub fn falling(owner: u32, now: u64) -> Self {
+        let mut m = Self { up: true, ..Self::new(owner, Tile::fallback(), Window { cy: 0.0, ..Window::FULL }, now) };
+        m.go(false, Window::ZERO);
+        m
+    }
+
+    /// The app at rest on the glass, whole.
     pub fn opened(owner: u32, tile: Tile, now: u64) -> Self {
-        Self {
-            p: 1.0,
-            initial: 1.0,
-            dirty: false,
-            card: Card::FULL,
-            ..Self::opening(owner, tile, now)
-        }
+        Self { ready: true, ..Self::new(owner, tile, Window::FULL, now) }
     }
 
-    /// The app in front sent home without a finger (the band held for a second, `home`):
-    /// os/shell.js close(), on the closing spring into its tile, from rest.
+    /// The app at rest on the glass that came out of the phone's top edge (places.rs): it goes back up there.
+    pub fn upward(owner: u32, now: u64) -> Self {
+        Self { up: true, cy: Part::at(WHOLE), ..Self::opened(owner, Tile::fallback(), now) }
+    }
+
+    /// Its place is on the page of the application `of` (places.rs `Place::Page`). The window has the picture of what stands there, as large as it
+    /// is itself, and the page of its own application comes in over that as it begins to grow, or as soon as there is one, and goes out into it
+    /// again as it comes to rest. What stands round it there, `edge` wide, a phone's body of the colour `body`, goes along with it, so it is out of
+    /// the glass as the window fills that. As long as the window is away there is only the `ground` of that page. (26 December: there were two phones,
+    /// the one on the page and the one that came back to it.)
+    pub fn put_on(&mut self, of: u32, corner: i32, edge: i32, ground: Option<u32>, body: u32) {
+        (self.under, self.onto, self.at_home, self.ground) = (Some(of), true, false, ground);
+        (self.corner, self.body) = (Some(corner), (edge, body));
+        // (and the pixel its outline takes a part of)
+        self.place = self.tile.grown(edge + 1);
+    }
+    /// The colour of what goes round it.
+    pub fn body_tone(&self) -> u32 {
+        self.body.1
+    }
+
+    /// It is a curtain, on its way up into the top edge or out of it.
+    pub fn is_curtain(&self) -> bool {
+        self.up
+    }
+
+    /// The app in front sent home without a finger (the band held for a second, `home`): into its
+    /// sign, from rest.
     pub fn closing(owner: u32, tile: Tile, now: u64) -> Self {
-        let mut motion = Self::opened(owner, tile, now);
-        motion.retarget(0.0, true, now);
-        motion
+        let mut m = Self::opened(owner, tile, now);
+        m.go(true, Window::ZERO);
+        m
     }
 
-    /// Turn the movement toward `goal` from where it is, at the speed it has now (an app still
-    /// closing that is opened again turns back from there, as a spring caught in flight does):
-    /// `released` picks the back spring over the opening's for a goal of 1.
-    pub fn retarget(&mut self, goal: f32, released: bool, now: u64) {
-        let now = now.max(self.stepped);
-        if let Mode::Follow { .. } = self.mode {
-            // (held on its path: it turns from where it stands, from rest)
-            self.mode = Mode::Path;
-            self.initial = self.p;
-            self.initial_velocity = 0.0;
-            self.elapsed = 0.0;
-        }
-        if SWIPE_CARD && goal == 0.0 && matches!(self.mode, Mode::Path) && self.p >= 0.999 && self.velocity() == 0.0 {
-            // (the app at rest sent home, the band held or `home`: the whole app on one critically
-            // damped spring into its tile, as a hand's close but without the dip)
-            self.contact = None;
-            self.goal = 0.0;
-            self.released = released;
-            self.fly(Card::FULL, Card::ZERO, Card::of(self.tile), [TO_TILE_KEY; 3], None, true, now);
+    /// Set out for the sign or for the glass from where it is drawn, going `v`.
+    fn go(&mut self, home: bool, v: Window) {
+        if self.up {
+            // (what it leaned to the finger goes with it)
+            self.cx.aim(W as f32 / 2.0, LEANS, v.cx, LAND);
+            // (what pushed it on its way before goes on into this one; a hand that let go of it pushes no more)
+            let push = self.glide.map_or(0.0, |g| g.push);
+            let to = if home { -PAST } else { WHOLE + PAST };
+            let mut g = Glide::new(self.cy.value() / 2.0, to / 2.0, v.cy / 2.0, push, RISES);
+            if self.glide.is_some() {
+                // (turned round in flight, with no hand on it: it keeps all of its speed, and brakes from there)
+                g.speed = v.cy / 2.0;
+            }
+            self.glide = Some(g);
+            self.set_out(home);
             return;
         }
-        if let Mode::Path = self.mode {
-            let velocity = self.velocity();
-            self.contact = None;
-            self.initial = self.p;
-            self.initial_velocity = velocity;
-            self.goal = goal;
-            self.released = released;
-            self.elapsed = 0.0;
-            // (p and its speed are the last frame's, read at the refresh it is shown on, which may
-            // be ahead of `now`: the new spring starts there, or that time would be counted twice
-            // and the first step after the turn would jump)
-            self.stepped = now;
-            self.landing = 0.0;
-        self.thrown = 0.0;
-        self.glide = 0.0;
-            self.dirty = true;
-            return;
+        let to = if home { Window::of(self.tile) } else { Window::FULL };
+        if home || self.released || self.contact.is_some() {
+            self.cx.aim(to.cx, PLACE, v.cx, LAND);
+            self.cy.aim(to.cy, PLACE, v.cy, LAND);
+            self.w.aim(to.w, SIZE, v.w, LAND);
+            self.h.aim(to.h, SIZE, v.h, LAND);
+        } else {
+            let v = |of: fn(&Window) -> f32| (v != Window::ZERO).then(|| of(&v));
+            self.cx.sets_off(to.cx, OPENS_PLACE, v(|v| v.cx), LAND);
+            self.cy.sets_off(to.cy, OPENS_PLACE, v(|v| v.cy), LAND);
+            self.w.sets_off(to.w, OPENS_SIZE, v(|v| v.w), LAND);
+            self.h.sets_off(to.h, OPENS_SIZE, v(|v| v.h), LAND);
         }
-        // held or flying: it flies from where it is drawn, at the speed it has
-        let (from, v) = (self.card, self.card_speed(now));
+        let was = self.stands();
+        self.home = home;
+        self.turn = Part::at(was - stands(self.turned(), self.ways()));
+        self.turn.aim(0.0, TURN, 0.0, LAND);
+        self.set_out(home);
+    }
+
+    fn set_out(&mut self, home: bool) {
+        self.home = home;
+        self.hold = None;
+        self.dirty = true;
+    }
+
+    /// Turn the movement round from where it is, at the speed it has now: an app still closing
+    /// that is opened again, one still opening that is sent home. `released`: a hand let it go.
+    pub fn retarget(&mut self, home: bool, released: bool, now: u64) {
+        self.on(now);
+        let v = self.speed();
         self.contact = None;
-        self.goal = goal;
         self.released = released;
-        let (to, springs) = if goal == 0.0 {
-            (Card::of(self.tile), [TO_TILE_KEY; 3])
-        } else if released {
-            (Card::FULL, [TO_APP_BACK; 3])
-        } else {
-            (Card::FULL, [(spring::MOVE.response, spring::MOVE.damping_ratio); 3])
-        };
-        self.fly(from, v, to, springs, None, goal == 0.0, now);
+        let speed = self.round.speed();
+        self.round.aim(if released { 0.0 } else { 1.0 }, SIZE, speed, LAND);
+        self.go(home, v);
     }
 
-    /// How fast it goes now on its path (p a second).
-    fn velocity(&self) -> f32 {
-        let d = self.initial - self.goal;
-        if !matches!(self.mode, Mode::Path) || (d == 0.0 && self.initial_velocity == 0.0) || self.p == self.goal {
-            return 0.0;
-        }
-        spring_at(&self.spring(), d, self.initial_velocity, self.elapsed).1
-    }
-
-    /// The window's speed now, each part a second.
-    fn card_speed(&self, now: u64) -> Card {
-        match self.mode {
-            Mode::Path => {
-                let h = 0.002;
-                Card::path(self.tile, self.p + self.velocity() * h).less(Card::path(self.tile, self.p)).scaled(1.0 / h)
-            }
-            Mode::Held(t) => t.speed(now, t.v),
-            Mode::Follow { .. } => Card::ZERO,
-            Mode::Flight(f) => {
-                let h = 0.002;
-                f.at(f.t).0.less(f.at((f.t - h).max(0.0)).0).scaled(1.0 / h)
-            }
-        }
-    }
-
-    /// The window as it is drawn now.
-    fn current(&self) -> Card {
-        match self.mode {
-            Mode::Path | Mode::Follow { .. } => Card::path(self.tile, self.p),
-            _ => self.card,
-        }
-    }
-
-    /// Opening from a tap: the earlier spring (the owner's, 3 December); going home and going
-    /// back after a swipe: iPhone's.
-    fn spring(&self) -> tokens::Spring {
-        if self.goal == 0.0 {
-            self.tile.close_spring()
-        } else if self.released {
-            self.tile.back_spring()
-        } else {
-            spring::MOVE
-        }
-    }
-
-    /// Whether the app has a frame to show. Before its first one the movement runs on as
-    /// designed with the face alone (render_motion draws only the face without an app), and
-    /// if the face has grown past FACE_ONLY by the time the frame comes, the app shows through
-    /// as the face fades on a MOVE spring of its own from FACE_ONLY: nothing stops and starts.
-    pub fn surface(&mut self, ready: bool) {
-        if !ready {
-            self.face_only |= self.goal == 1.0;
+    /// Its sign stands at `tile` on Home (None: Home shows none for it). On its way there it turns
+    /// to it from where it is.
+    pub fn sign_at(&mut self, tile: Option<Tile>) {
+        let to = tile.unwrap_or(Tile::fallback());
+        if self.up || (self.tile, self.at_home) == (to, tile.is_some()) {
             return;
         }
-        // (into its own tile's box: once the app's share of the window has begun, `home_face`)
-        let late = if self.at_home {
-            open_shares(self.p).1 > 0
-        } else {
-            self.p > FACE_ONLY
-        };
-        if core::mem::take(&mut self.face_only) && matches!(self.mode, Mode::Path) && late && self.reveal.is_none() {
-            self.reveal = Some((0.0, FACE_ONLY));
-            self.dirty = true;
+        let behind = self.behind();
+        (self.tile, self.place, self.at_home) = (to, to, tile.is_some());
+        self.behind_from(behind);
+        if self.home && self.hold.is_none() {
+            let v = self.speed();
+            self.go(true, v);
         }
     }
 
-    /// The p the face's fade (`1 - smooth(0.2, 0.7, p)`) is read at: the movement's own, or,
-    /// while an app that drew late shows through, the slower of it and the reveal's.
-    pub fn cover_p(&self) -> f32 {
-        match self.mode {
-            Mode::Path => self.reveal.map_or(self.p, |(_, r)| r.min(self.p)),
-            Mode::Follow { .. } => self.p,
-            _ => self.card.a,
+    /// What is behind it goes on from how `other` leaves it: one opened while another closes.
+    pub fn behind_as(&mut self, other: &Motion) {
+        self.behind_from(other.behind());
+    }
+
+    /// How much of its way the window is out of its sign, or a curtain out of the edge (0 to 1), and how fast that changes (a second).
+    fn out(&self) -> (f32, f32) {
+        let (at, speed, from, to) = if self.up { (self.cy.value(), self.speed().cy, 0.0, WHOLE) } else { (self.h.value(), self.speed().h, self.tile.h as f32, H as f32) };
+        let way = (to - from).max(1.0);
+        let out = (at - from) / way;
+        (out.clamp(0.0, 1.0), if (0.0..1.0).contains(&out) { speed / way } else { 0.0 })
+    }
+
+    /// How far what is behind it is out of focus and dark (`veiled` says how that is seen), and how fast that changes.
+    fn behind(&self) -> (f32, f32) {
+        let (out, speed) = self.out();
+        (out + self.veil.value(), speed + self.veil.speed())
+    }
+
+    /// It is as far as `was` says, and from there on goes with the window.
+    fn behind_from(&mut self, was: (f32, f32)) {
+        let (out, speed) = self.out();
+        self.veil = Part::at(was.0 - out);
+        self.veil.aim(0.0, SIZE, was.1 - speed, LAND);
+    }
+
+    /// The window, and how fast each of its numbers changes (a second).
+    fn window(&self) -> Window {
+        let mut at = Window { cx: self.cx.value(), cy: self.cy.value(), w: self.w.value(), h: self.h.value() };
+        if self.alone && !self.up {
+            // (a sign scrolled part way off the glass takes it there)
+            let t = self.tile;
+            at.cx = kept(at.cx, at.w, 0.0, W as f32);
+            at.cy = kept(at.cy, at.h, t.y.min(0) as f32, (t.y + t.h).max(H) as f32);
         }
+        at
+    }
+
+    fn speed(&self) -> Window {
+        match self.hold {
+            Some(t) => {
+                let mut v = t.speed(self.stepped, t.v);
+                v.cy += self.comes.map_or(0.0, |(g, _)| g.speed * 2.0);
+                v
+            }
+            None => Window { cx: self.cx.speed(), cy: self.glide.map_or(self.cy.speed(), |g| g.speed * 2.0), w: self.w.speed(), h: self.h.speed() },
+        }
+    }
+
+    /// The window stands there, going nowhere.
+    fn put(&mut self, at: Window) {
+        (self.cx, self.cy, self.w, self.h) = (Part::at(at.cx), Part::at(at.cy), Part::at(at.w), Part::at(at.h));
+    }
+
+    fn turned(&self) -> f32 {
+        turned(self.tile, self.w.value(), self.h.value())
+    }
+
+    fn ways(&self) -> [f32; 3] {
+        if self.home { CLOSES } else { OPENS }
+    }
+
+    /// What stands in it now (`stands`).
+    fn stands(&self) -> f32 {
+        (stands(self.turned(), self.ways()) + self.turn.value()).clamp(-1.0, 1.0)
+    }
+
+    /// Whether the app has a frame to show. Until its first the window is the page's ground; one
+    /// that comes after its page should have begun brings it in by itself, never at once.
+    pub fn surface(&mut self, ready: bool) {
+        // (over the picture of its place it comes in so however early it is, but for one that was there from the beginning)
+        if ready && !self.ready && (self.stands() < 0.0 || self.onto && self.next_draw.is_some()) {
+            self.page_from = Some(self.stepped);
+            self.dirty = true;
+        }
+        self.ready = ready;
     }
 
     /// When a contact resting undecided in the strip becomes a press (ns).
@@ -1364,12 +1274,7 @@ impl Motion {
     /// The runtime must wake for the next display frame independently of its service poll, and
     /// when a contact resting in the strip becomes a press.
     pub fn draw_deadline(&self, now: u64) -> Option<u64> {
-        let held_still = match self.mode {
-            Mode::Held(t) => !t.catching(now) && !t.settling(now),
-            // (the morning's window is drawn where a report put it: a frame only when one moved it)
-            Mode::Follow { .. } => true,
-            _ => false,
-        };
+        let held_still = self.hold.is_some_and(|t| !t.catching(now) && !t.settling(now) && self.comes.is_none() && self.veil.there() && self.round.there() && self.turn.there());
         let idle = self.shows_app() && self.retry.is_none();
         let frame = ((!held_still || self.dirty) && !idle).then_some(self.retry.or(self.next_draw).unwrap_or(now));
         match (frame, self.press_at()) {
@@ -1411,32 +1316,64 @@ impl Motion {
 
     /// A finger came down in the strip (or the margin above it): undecided until it moves.
     pub fn grab(&mut self, x: i32, y: i32, now: u64) {
-        if let Mode::Held(_) | Mode::Follow { .. } = self.mode {
+        if self.hold.is_some() {
             // a contact whose lift never came: the window goes back from where it is (and this
             // contact may catch it)
-            self.retarget(1.0, true, now);
+            self.retarget(false, true, now);
         }
         self.contact = Some(Contact::new(x, y, now, y < H - EDGE));
+    }
+
+    /// A finger comes down at (x, y) while Home is in front: on the window still on its way home, or
+    /// on the sign it goes to, it takes the window from where it is, at once. (One that is as good as
+    /// its sign already is Home's to press.)
+    pub fn take(&mut self, x: i32, y: i32, now: u64) -> bool {
+        self.on(now);
+        let flies = if self.up { self.cy.value() > TAKEN } else { self.stands() < 1.0 || self.w.value() > 1.1 * self.tile.w as f32 };
+        if !self.home || self.contact.is_some() || !flies {
+            return false;
+        }
+        let (l, t, (x, y)) = (self.look(), self.tile, (x as f32, y as f32));
+        let on_it = x >= l.x0 && x < l.x1 && y >= l.y0 && y < l.curtain.map_or(l.y1, |c| c.deep(x));
+        let on_sign = self.at_home && x >= t.x as f32 && x < (t.x + t.w) as f32 && y >= t.y as f32 && y < (t.y + t.h) as f32;
+        if !on_it && !on_sign {
+            return false;
+        }
+        let mut c = Contact::new(x as i32, y as i32, now, false);
+        (c.took, c.drag) = (true, Drag::Vertical { from_y: y as i32, peak: y as i32 });
+        self.contact = Some(c);
+        self.hold(&c, now);
+        true
+    }
+
+    /// Everything of the window is in its place: of a curtain that goes up nothing is left on the glass, of one that comes down all of the page
+    /// is there.
+    fn there(&self) -> bool {
+        let place = match (self.up, self.home) {
+            (true, true) => self.cy.value() <= 0.0,
+            (true, false) => self.curtain().whole(),
+            _ => [self.cx, self.cy, self.w, self.h].iter().all(Part::there),
+        };
+        self.hold.is_none() && place && [self.veil, self.turn].iter().all(Part::there)
     }
 
     /// The app stands whole in its place: nothing of the movement is drawn (a finger waiting
     /// in the edge strip, before it is the gesture), so the app's own frames reach the screen.
     pub fn shows_app(&self) -> bool {
-        matches!(self.mode, Mode::Path) && self.p >= 1.0 && self.goal == 1.0 && !self.dragging() && !self.face_only && self.reveal.is_none()
+        !self.home && self.ready && self.page_from.is_none() && !self.dragging() && self.there()
     }
 
     /// A movement that ends here without landing (its app exited, say) left its last drawing
     /// on the screen: Home small and dim round the window. Home is in front from the moment a
-    /// close is decided (device.rs `hand_to_home`), so nothing else brings it there again, and
+    /// close is decided (moving.rs `hand_to_home`), so nothing else brings it there again, and
     /// what it draws next may be one tile's picture. Whether it must be shown again whole.
     pub fn leaves_home_undrawn(&self, home_in_front: bool) -> bool {
         home_in_front && !self.shows_app()
     }
 
-    /// An opening motion that has reached full size (`p >= 1.0`) and is waiting
-    /// solely for the app's first frame (`face_only`, no active finger contact).
+    /// The window stands whole in its place and waits for its application's first frame: its page's ground is all one sees.
     pub fn waiting_for_frame(&self) -> bool {
-        matches!(self.mode, Mode::Path) && self.goal == 1.0 && self.p >= 1.0 && self.face_only && !self.has_contact()
+        !self.home && !self.ready && !self.has_contact() && self.there()
     }
 
     pub fn has_contact(&self) -> bool {
@@ -1467,10 +1404,8 @@ impl Motion {
     /// The system lost the finger (its lift never came, Display took the touch away): a held
     /// window goes back to its app, never home; nothing else of the contact happens.
     pub fn cancel(&mut self, now: u64) {
-        if self.contact.take().is_some() {
-            if let Mode::Held(_) | Mode::Follow { .. } = self.mode {
-                self.retarget(1.0, true, now);
-            }
+        if self.contact.take().is_some() && self.hold.is_some() {
+            self.retarget(false, true, now);
         }
     }
 
@@ -1507,19 +1442,21 @@ impl Motion {
         if let Drag::Pending = c.drag {
             let d2 = dx * dx + dy * dy;
             let up = dy < 0 && 2 * -dy >= dx.abs();
+            let (slop, rises) = (slop(c.origin.1), dy < 0 && dx.abs() as f32 <= WIDE * -dy as f32);
             let gesture = if c.margin {
                 // above the strip: only a flick whose first move, carried back, began in it
                 Some(d2 >= SLOP * SLOP && up && 2 * c.origin.1 - y >= H - EDGE)
-            } else if d2 >= SLOP * SLOP && up {
+            } else if d2 >= slop * slop && up {
                 Some(true)
-            } else if d2 >= HYSTERESIS * HYSTERESIS {
-                Some(dy < 0 && dx.abs() as f32 <= WIDE * -dy as f32)
+            } else if d2 >= HYSTERESIS * HYSTERESIS && (!rises || d2 >= slop * slop) {
+                Some(rises)
             } else {
                 None
             };
             match gesture {
                 Some(true) => {
-                    c.drag = Drag::Vertical { from_y: c.origin.1 + dy.clamp(-SLOP, SLOP), peak: y };
+                    let slop = if c.margin { SLOP } else { slop };
+                    c.drag = Drag::Vertical { from_y: c.origin.1 + dy.clamp(-slop, slop), peak: y };
                     began = true;
                 }
                 Some(false) => {
@@ -1538,21 +1475,11 @@ impl Motion {
             self.hold(&c, now);
             return Edge::Began;
         }
-        if let (Mode::Follow { initial }, Drag::Vertical { from_y, .. }) = (self.mode, c.drag) {
-            // the app's foot under the finger: where it was when the finger took it, and as far
-            // again as the finger has risen since
-            let rise = self.tile.rise_at(initial) - (y - from_y) as f32;
-            let p = held_p(self.tile.raw_for_rise(rise).min(1.04));
-            self.dirty |= p != self.p;
-            self.p = p;
-        }
-        if let Mode::Held(mut t) = self.mode {
-            let v = c.velocity(None);
+        if let Some(t) = self.hold.as_mut() {
             t.off_x += (x - was_x) as f32 * follow(-t.v.1);
             t.last = (x as f32, y as f32);
             t.last_t = c.last_t;
-            t.v = v;
-            self.mode = Mode::Held(t);
+            t.v = c.velocity(None);
             self.dirty = true;
         }
         Edge::Kept
@@ -1563,81 +1490,64 @@ impl Motion {
     /// the speed it had (CATCH).
     fn hold(&mut self, c: &Contact, now: u64) {
         let Drag::Vertical { from_y, .. } = c.drag else { return };
-        if !SWIPE_CARD {
-            // the morning's window: it stops where it is (an opening, a swipe going back) and its
-            // foot follows the finger from there, already for the report that made it the gesture
-            // (`initial`: the finger's own place for it, under the rubber band)
-            let initial = raw_for(match self.mode {
-                Mode::Path | Mode::Follow { .. } => self.p,
-                _ => self.card.a.clamp(SMALLEST, 1.0),
-            }).max(SMALLEST);
-            self.mode = Mode::Follow { initial };
-            let rise = self.tile.rise_at(initial) - (c.last.1 - from_y) as f32;
-            self.p = held_p(self.tile.raw_for_rise(rise).min(1.04));
-            self.goal = 1.0;
-            self.released = false;
-            self.reveal = None;
-            self.landing = 0.0;
-        self.thrown = 0.0;
-        self.glide = 0.0;
-            self.dirty = true;
-            self.stepped = now.max(self.stepped);
-            return;
-        }
-        let moving = !matches!(self.mode, Mode::Path) || self.p < 1.0 || self.goal != 1.0;
-        let was = self.current();
-        let was_v = if moving { self.card_speed(now) } else { Card::ZERO };
+        self.on(now);
+        let moving = self.home || !self.there();
+        let (was, was_v) = (self.window(), self.speed());
         let (x, y) = (c.last.0 as f32, c.last.1 as f32);
         let mut t = Track {
             from_y: from_y as f32,
             x0: x,
-            p0: if moving { progress_for(was.s) } else { 0.0 },
+            p0: if moving { progress_for(was.w / W as f32) } else { 0.0 },
             off_x: 0.0,
+            taken: c.took.then_some((was, y)),
+            up: self.up,
             last: (x, y),
             last_t: c.last_t,
             v: (0.0, 0.0),
-            catch: Card::ZERO,
-            catch_v: Card::ZERO,
-            since: now,
+            catch: Window::ZERO,
+            catch_v: Window::ZERO,
+            since: self.stepped,
         };
         if moving {
-            t.catch = was.less(t.card(x, y, now));
+            t.catch = was.less(t.window(x, y, self.stepped));
             t.catch_v = was_v;
         }
-        self.mode = Mode::Held(t);
-        self.card = t.card(x, y, now);
-        self.goal = 1.0;
+        self.comes = None;
+        if self.up {
+            // (on the same law as it goes by itself: with the speed and the push it had)
+            let (push, from) = (self.glide.map_or(0.0, |g| g.push), t.catch.cy / 2.0);
+            self.comes = moving.then(|| (Glide::new(from, 0.0, was_v.cy / 2.0, push, RISES), from));
+            (t.catch.cy, t.catch_v.cy) = (0.0, 0.0);
+        }
+        self.go(false, was_v);
+        self.alone = false;
+        self.put(t.window(x, y, self.stepped));
+        self.cy.to += self.comes.map_or(0.0, |(_, at)| at * 2.0);
+        self.glide = None;
+        self.hold = Some(t);
+        if moving {
+            let speed = self.round.speed();
+            self.round.aim(0.0, SIZE, speed, LAND);
+        } else {
+            self.round = Part::at(0.0);
+        }
         self.released = false;
-        self.reveal = None;
-        self.landing = 0.0;
-        self.thrown = 0.0;
-        self.glide = 0.0;
         self.dirty = true;
-        self.stepped = now.max(self.stepped);
     }
 
-    /// The finger let go of the gesture at `now`: home or back (`decide`), and the window flies
+    /// The finger let go of the gesture at `now`: home or back (`decide`), and the window goes
     /// there from where it is, at the finger's speed. True: home.
     pub fn release(&mut self, now: u64) -> bool {
         let Some(c) = self.contact.take() else { return false };
         let Drag::Vertical { peak, .. } = c.drag else { return false };
-        if let Mode::Follow { .. } = self.mode {
-            return self.let_go_on_path(&c, peak, now);
-        }
-        let Mode::Held(t) = self.mode else { return false };
-        let d = decide(&c, peak, now);
+        let Some(t) = self.hold else { return false };
+        let d = if c.took { decide_taken(&c, now) } else { decide(&c, peak, now) };
         self.decided = Some(d);
-        let now = now.max(self.stepped);
-        let from = t.shown(now);
-        let v = t.speed(now, (d.vx, d.vy));
-        self.goal = if d.home { 0.0 } else { 1.0 };
+        self.on(now);
+        let mut v = t.speed(self.stepped, (d.vx, d.vy));
+        v.cy += self.comes.take().map_or(0.0, |(g, _)| g.speed * 2.0);
         self.released = true;
-        if d.home {
-            let (springs, dip) = self.to_tile(d.vy);
-            self.fly(from, v, Card::of(self.tile), springs, dip, true, now);
-        } else {
-            self.fly(from, v, Card::FULL, [TO_APP_BACK; 3], None, false, now);
-        }
+        self.go(d.home, v);
         // the movement after the finger has its own grid, from the release's frame: the drag's
         // frames came only as the finger moved, and on their grid the first frames after the
         // release stood up to a refresh and a half apart (25 ms on the phone)
@@ -1646,436 +1556,125 @@ impl Motion {
         d.home
     }
 
-    /// The morning's window let go: home or back as `decide` says, on one spring along its path
-    /// from where it stands, the finger's speed turned into the path's (rows a second into p a
-    /// second where it is), so its foot goes on at the finger's speed. True: home.
-    fn let_go_on_path(&mut self, c: &Contact, peak: i32, now: u64) -> bool {
-        let d = decide(c, peak, now);
-        self.decided = Some(d);
-        let speed = c.throw(now);
-        let now = now.max(self.stepped);
-        let rise = self.tile.rise_at(self.p);
-        let mut per_row = self.tile.p_for_rise(rise + 1.0) - self.tile.p_for_rise(rise);
-        // Under the rubber band (HELD_SOFT) the app hardly follows the finger, and its speed read
-        // through it would be lost: there it goes on at the finger's speed as the whole way home
-        // measures it (the foot from the glass's to the tile's), and a finger held still lets it
-        // settle.
-        let banded = self.p < HELD_SOFT;
-        if banded {
-            per_row = -1.0 / (H as f32 - self.tile.foot_at(0.0)).max(EDGE as f32);
-        }
-        self.mode = Mode::Path;
-        self.initial = self.p;
-        self.initial_velocity = -speed * per_row;
-        self.goal = if d.home { 0.0 } else { 1.0 };
-        if d.home {
-            // at most so fast that it glides in over MIN_FLIGHT without a leap on its first frame
-            // (GLIDE_MOST times the even speed)
-            let most = GLIDE_MOST * self.p / MIN_FLIGHT;
-            self.initial_velocity = self.initial_velocity.max(-most);
-        }
-        self.glide = if d.home { self.glide_for(self.initial_velocity) } else { 0.0 };
-        self.released = true;
-        self.landing = 0.0;
-        // (up is below 0)
-        self.thrown = if d.home && speed < 0.0 { -speed / THROWN_PX } else { 0.0 };
-        self.elapsed = 0.0;
-        self.stepped = now;
-        self.dirty = true;
-        // the movement after the finger has its own grid, from the release's frame
-        self.phase = None;
-        self.next_draw = None;
-        d.home
-    }
-
-    /// Fly from `from` going `v` to `to`, each part on its own spring (`Flight`), with the dip
-    /// into the tile when a hand threw it home.
-    fn fly(&mut self, from: Card, v: Card, to: Card, springs: [(f32, f32); 3], dip: Option<(f32, f32)>, home: bool, now: u64) {
-        let f = Flight { from, to, v, springs, dip, t: 0.0, home, prev: from, prev_dt: 0.0 };
-        self.window_dip = home && dip.is_some();
-        self.mode = Mode::Flight(f);
-        self.card = from;
-        self.p = from.a;
-        self.reveal = None;
-        self.elapsed = 0.0;
-        self.stepped = now;
-        self.landing = 0.0;
-        self.thrown = 0.0;
-        self.glide = 0.0;
-        self.dirty = true;
-    }
-
-    /// The springs into the tile for a hand's throw (its middle, its scale, its shape by the
-    /// tile's size) and the dip for the hand's speed (`speed`, device px a second).
-    fn to_tile(&self, speed: f32) -> ([(f32, f32); 3], Option<(f32, f32)>) {
-        let t = self.tile;
-        let layout = if 2 * t.w <= W {
-            TO_TILE_LAYOUT_HALF
-        } else if 4 * t.h >= 3 * t.w {
-            TO_TILE_LAYOUT_LARGE
-        } else {
-            TO_TILE_LAYOUT_FULL
-        };
-        let pt = speed.abs() * PT_PER_PX;
-        let k = ((pt - DIP_FROM) / (DIP_TO - DIP_FROM)).clamp(0.0, 1.0);
-        ([TO_TILE_POSITION, TO_TILE_SCALE, layout], Some((DIP_SECONDS, DIP_SLOW + (DIP_FAST - DIP_SLOW) * k)))
-    }
-
-    /// The landing as Home is told it: how far its tile gives way, and on what spring. A window
-    /// that dipped into its tile has given way itself: the tile does not again.
-    pub fn landing_code_for(&self, rate: f32) -> u16 {
-        if self.window_dip {
-            (omega_for(rate) as u16).min(127) << 9
-        } else {
-            landing_code(rate)
-        }
-    }
-
     /// The swipe let go and the app is going back to fill the glass (for the log: "back").
     pub fn went_back(&self) -> bool {
-        self.released && self.goal == 1.0
+        self.released && !self.home
     }
 
-    /// The app has landed in its tile (the closing is over).
+    /// The app is in its sign (the closing is over).
     pub fn landed(&self) -> bool {
-        self.goal == 0.0 && self.p == 0.0 && self.landing > 0.0
+        self.home && self.there()
     }
 
-    /// How far the tile gives way as the app lands in it (a part of its size): the app's own
-    /// shrinking at the moment it lands goes on into the tile, which takes it on a critically
-    /// damped spring (`LAND_OMEGA`): struck at the app's rate r (1/s), it is deepest at
-    /// r / (LAND_OMEGA e). Kept between a hint and a few percent.
-    pub fn nudge(&self) -> f32 {
-        nudge_for(self.hit())
+    fn curtain(&self) -> Curtain {
+        Curtain::at(self.cx.value(), self.cy.value(), self.more)
     }
 
-    /// How hard it lands: as it came in (it now glides in with the throw, so that carries it).
-    fn hit(&self) -> f32 {
-        self.landing
-    }
-
-    /// The landing as Home is told it (`landing_code`).
-    pub fn landed_code(&self) -> u16 {
-        self.landing_code_for(self.hit())
-    }
-
-    /// How fast the tile gives way (1/s): the one at which it starts at the app's own rate,
-    /// for the depth `nudge` (LAND_OMEGA to LAND_OMEGA_MOST).
-    pub fn landing_omega(&self) -> f32 {
-        omega_for(self.hit())
-    }
-
-    /// The landing to come, the moment a window on its path is let go toward its tile: in how
-    /// many seconds from its last step it reaches the tile, and how fast it is shrinking then
-    /// (a part of its size a second). Home is told then, so its tile gives way on the frame
-    /// the window arrives (not a frame or two after Home hears of it). None while a finger
-    /// holds it, on its way back, or on round four's flight.
-    pub fn landing_ahead(&self) -> Option<(f32, f32)> {
-        if let Mode::Flight(f) = self.mode {
-            // (let go into the tile: when every part comes to rest there, and how fast its size
-            // was changing a frame before)
-            if !f.home || self.has_contact() {
-                return None;
-            }
-            let mut t = f.t;
-            while t < f.t + 1.5 {
-                t += 0.004;
-                if f.at(t).1 {
-                    let (a, b) = (f.at((t - 1.0 / 60.0).max(0.0)).0, f.at(t).0);
-                    let rate = ((a.s - b.s).abs() / b.s.max(0.05)) * 60.0;
-                    return Some((t - f.t, rate));
-                }
-            }
-            return None;
-        }
-        if !matches!(self.mode, Mode::Path) || self.goal != 0.0 || self.has_contact() || self.landing > 0.0 {
-            return None;
-        }
-        let d = self.initial - self.goal;
-        if d <= 0.0 {
-            return None;
-        }
-        let mut t = self.elapsed;
-        while t < self.elapsed + 1.5 {
-            t += 0.0005;
-            let (position, velocity) = self.path_at(d, self.initial_velocity, t);
-            if position <= 0.0 {
-                return Some((t - self.elapsed, self.rate_at_tile(velocity)));
-            }
-            if position.abs() < PRECISION && velocity.abs() < PRECISION * 20.0 {
-                return Some((t - self.elapsed, self.rate_at_tile(velocity)));
-            }
-        }
-        None
-    }
-
-    /// A throw home the close spring would land sooner than MIN_FLIGHT: it glides instead,
-    /// leaving at the hand's speed and slowing as a coasting scroll does (e^(−t/τ)), into its
-    /// tile at MIN_FLIGHT, still moving. The τ (s) for that, or 0: the spring.
-    fn glide_for(&self, v: f32) -> f32 {
-        let d = self.p;
-        if d <= 0.0 || v >= 0.0 || -v * MIN_FLIGHT <= d {
-            return 0.0;
-        }
-        let spring = self.tile.close_spring();
-        let mut t = 0.0;
-        while t < MIN_FLIGHT {
-            t += 0.002;
-            if spring_at(&spring, d, v, t).0 <= 0.0 {
-                break;
-            }
-        }
-        if t >= MIN_FLIGHT {
-            return 0.0;
-        }
-        // −v τ (1 − e^(−T/τ)) = d: the way grows with τ from 0 to −v T
-        let (mut lo, mut hi) = (1e-4f32, 50.0f32);
-        for _ in 0..40 {
-            let mid = math::sqrtf(lo * hi);
-            if -v * mid * (1.0 - math::expf(-MIN_FLIGHT / mid)) < d { lo = mid } else { hi = mid }
-        }
-        hi
-    }
-
-    /// Where the window is on its way `t` s after it was let go, from `d` of its way going `v`,
-    /// and how fast: its glide (`glide`), or its spring.
-    fn path_at(&self, d: f32, v: f32, t: f32) -> (f32, f32) {
-        if self.glide > 0.0 {
-            let k = math::expf(-t / self.glide);
-            (d + v * self.glide * (1.0 - k), v * k)
-        } else {
-            spring_at(&self.spring(), d, v, t)
-        }
-    }
-
-    /// The app's shrinking as it lands, a part of its size a second, for a speed of `v` along
-    /// its path.
-    fn rate_at_tile(&self, v: f32) -> f32 {
-        let (w, h) = self.tile.size_at(0.0);
-        let (w1, h1) = self.tile.size_at(0.01);
-        (v.abs() * ((w1 - w) / w).max((h1 - h) / h) / 0.01).max(1e-3)
-    }
-
-    /// The window began from the app shown, not from a tap on its tile: held by the finger, let
-    /// go (home or back), or sent home.
-    fn from_shown(&self) -> bool {
-        match self.mode {
-            Mode::Follow { .. } => true,
-            Mode::Path => self.goal == 0.0 || self.released,
-            _ => false,
-        }
-    }
-
-    /// Let the top land as the tile gives way to the app. Otherwise the last few
-    /// rows of Home hang above a dark app throughout the spring's slow tail.
-    /// Only lift within the header, keeping the foot and horizontal path intact.
-    fn land_header(mut rect: Tile, p: f32) -> Tile {
-        let band = tokens::device::HANDSET.safe_top * tokens::device::HANDSET.scale;
-        if rect.y > 0 && (rect.y as f32) < band {
-            let t = ((p - 0.35) / (FACE_GONE - 0.35)).clamp(0., 1.);
-            let lift = (band - rect.y as f32).min(rect.y as f32);
-            let dy = round(lift * t * t * (3. - 2. * t));
-            rect.y -= dy;
-            rect.h += dy;
-        }
-        rect
-    }
-
-    /// What is drawn now; `corner`: the tile's own corner (device px).
-    pub fn look(&self, corner: i32) -> Look {
-        let tile = self.tile;
-        let (card, rect, rounded) = match self.mode {
-            Mode::Path | Mode::Follow { .. } => {
-                let mut rect = tile.at(self.p);
-                if cfg!(band_over_app) {
-                    rect = Self::land_header(rect, self.p);
-                }
-                (Card::path(tile, self.p), rect, tile.cut_corner(rect, self.p, corner))
-            }
-            _ => {
-                let rect = self.card.rect(tile);
-                // held: the glass's own corner (from none at full size, where the app at rest is
-                // not cut, to all of it a few percent smaller); let go into its tile, from that to
-                // the tile's own with its shape (closeToTile: the corner goes with the layout)
-                let s = self.card.s.min(1.0);
-                let glass = SCREEN_CORNER as f32 * ((1.0 - s) / 0.03).clamp(0.0, 1.0);
-                let a = self.card.a.clamp(0.0, 1.0);
-                (self.card, rect, round(corner as f32 + (glass - corner as f32) * a).max(0))
-            }
-        };
-        // On its path (an opening, the morning's window held and let go) Home stays lit; round
-        // four's card dims Home.
-        let on_path = matches!(self.mode, Mode::Path | Mode::Follow { .. });
-        // On that path between its own tile and the glass, either way (a tap's opening, the window
-        // held, let go or sent home), it is one picture at a time: the tile's face, the tile's
-        // plain box, the app, never two of them over each other (the owner, 9 December: a clone
-        // of the tile over the app). The tile's place is Home's ground while the window is away:
-        // the window does not always cover it (a low, short tile's foot shows under a window cut
-        // to the screen's shape), and the tile was seen twice, beside the window and in it.
-        let own_tile = on_path && self.at_home;
-        let (cover, plain) = if own_tile {
-            let (face, app) = if self.from_shown() {
-                // going home: by how near the tile it is (`home_face`), over its slow last frames
-                let (face, plain) = home_face(tile, rect);
-                (face, 256 - face - plain)
-            } else {
-                // a tap's opening: by its way, as its first frames go fastest (`open_shares`)
-                open_shares(self.p)
-            };
-            // An app that has not drawn yet leaves its share to the box, and one that drew late
-            // comes out of the box on the reveal's spring, never at once.
-            let app = if self.face_only {
-                0
-            } else if let Some((_, r)) = self.reveal {
-                let v = ((r - FACE_ONLY) / (FACE_GONE - FACE_ONLY)).clamp(0.0, 1.0);
-                app.min(round(v * v * (3.0 - 2.0 * v) * 256.0) as u32)
-            } else {
-                app
-            };
-            (face, 256 - face - app)
-        } else if !on_path && self.at_home && self.goal == 0.0 {
-            // the card going into its own tile: by how far its shape has turned into the tile's
-            // (closeToTile.face), the app into the box first, then the face out of it
-            card_face(shape_way(tile, rect))
-        } else if !on_path && self.at_home {
-            // held, or going back to the glass: the app alone
-            (0, 0)
-        } else {
-            let u = ((self.cover_p() - FACE_ONLY) / (FACE_GONE - FACE_ONLY)).clamp(0.0, 1.0);
-            (((1.0 - u * u * (3.0 - 2.0 * u)) * 256.0) as u32, 0)
-        };
-        let a = card.a.clamp(0.0, 1.0);
-        let dim = if on_path { 0.0 } else { a * (DIM * card.s.min(1.0)).max(DIM_LEAST) };
-        let keep = 32 - round(dim * 32.0).clamp(0, 32) as u32;
-        // and a little smaller, as it is dimmed (closeToTile.behind.scale), whole again as the
-        // window turns into its tile
-        let zoom = if on_path { 1024 } else { 1024 - round(HOME_SMALLER * a * 1024.0).clamp(0, 512) as u32 };
-        let away = rect != tile && (!on_path || own_tile);
-        // (round four's card only: an opening grows out of the face, and the app it shows is
-        // still drawing its first frames; the morning's window is sampled between pixels from
-        // the app's own frame, motion_draw SMOOTH_BELOW: making the half frame during its
-        // flight took a frame from it on the phone, a 26 ms gap after a flick into a half tile)
-        let swiped = !on_path;
-        let s = card.s;
+    /// What is drawn now of a curtain. (No sign is away from Home, and there is none in it.)
+    fn curtain_look(&self) -> Look {
+        let c = self.curtain();
+        let late = self.page_from.map_or(1.0, |at| smooth(self.stepped.saturating_sub(at) as f32 / PAGE_COMES as f32 / SLOW));
+        // (none of the line at rest, nor in the edge)
+        let line = LINE * smooth((WHOLE - c.tip) / 48.0) * smooth(c.tip / 240.0);
         Look {
-            rect,
-            corner: rounded,
-            cover,
-            plain,
-            keep,
-            hole: (self.at_home && self.ground.is_some() && away).then_some(tile),
-            small: swiped && s < SMALL,
-            small_soon: swiped && s < SMALL_SOON,
-            zoom,
+            x1: W as f32,
+            y1: c.tip,
+            page: if self.ready { of256(c.page() * late) } else { 0 },
+            there: 256,
+            line: if dark(self.paper) { of256(line) } else { 0 },
+            veil: veiled(self.behind().0),
+            curtain: Some(c),
+            ..Look::NONE
         }
     }
 
-    pub fn advance(&mut self, now: u64) -> bool {
-        match self.mode {
-            Mode::Held(t) => {
-                // the window where the finger is at the refresh this frame is shown on
-                let card = t.shown(now);
-                if t.catching(now) || t.settling(now) {
-                    self.dirty |= card != self.card;
-                }
-                self.card = card;
-                self.p = card.a;
-                return false;
+    /// What is drawn now.
+    pub fn look(&self) -> Look {
+        if self.up {
+            return self.curtain_look();
+        }
+        let s = self.window();
+        let (w, h) = (s.w.max(1.0), s.h.max(1.0));
+        let t = self.tile;
+        // how much of the size's way to the glass is still to go: all of it in the sign
+        let left = ((H as f32 - h) / (H - t.h).max(1) as f32).clamp(0.0, 1.0);
+        let sign = self.corner.unwrap_or(16) as f32;
+        let ends = GLASS + (sign - GLASS) * left;
+        let own = sign / (t.w.min(t.h).max(2) as f32 / 2.0);
+        let most = w.min(h) / 2.0 * (own + (CAPSULE - own).max(0.0) * (1.0 - left * left));
+        // (a phone with its body round it stays one on all of its way)
+        let swell = if self.body.0 > 0 { 0.0 } else { self.round.value().clamp(0.0, 1.0) * SWELL * left };
+        // (at full size the window is not cut: the glass itself is round, and the last frame is the
+        // app's own)
+        let corner = (ends + within(swell, most - ends)) * smooth((W as f32 - w) / W as f32 / 0.006);
+        let stands = self.stands();
+        let share = if self.at_home { of256(smooth(stands)) } else { 0 };
+        let late = self.page_from.map_or(1.0, |at| smooth(self.stepped.saturating_sub(at) as f32 / PAGE_COMES as f32 / SLOW));
+        let away = Window::of(t) != s;
+        let page = match (self.ready, self.onto) {
+            (false, _) => 0,
+            (_, true) => of256((1.0 - smooth((left - ONTO) / (1.0 - ONTO))) * late),
+            _ => of256(smooth(-stands) * late),
+        };
+        Look {
+            x0: s.cx - w / 2.0,
+            y0: s.cy - h / 2.0,
+            x1: s.cx + w / 2.0,
+            y1: s.cy + h / 2.0,
+            corner: corner.max(0.0),
+            soft: if self.at_home { 1.0 - smooth(stands) } else { 1.0 },
+            page,
+            sign: if self.onto && page < 256 { 256 } else { share },
+            name: of256(smooth((stands - 0.45) / 0.55)),
+            half: w < SMALL * W as f32 || (self.hold.is_none() && self.w.speed().abs() > QUICK),
+            there: if self.at_home || self.onto { 256 } else { of256(1.0 - smooth((self.turned() - 0.3) / 0.45)) },
+            gap: share,
+            line: if dark(self.paper) { of256(LINE * smooth(left / 0.03) * (1.0 - smooth(stands)).min(1.0)) } else { 0 },
+            veil: veiled(self.behind().0),
+            hole: ((self.at_home || self.onto) && self.ground.is_some() && away).then_some(self.place),
+            body: self.body.0 as f32 * w / t.w.max(1) as f32,
+            curtain: None,
+        }
+    }
+
+    /// The movement at `now`. (Never back in time: a frame is read at the refresh it is shown on,
+    /// which may be ahead of the loop's clock, and what turns it round before then starts there.)
+    fn on(&mut self, now: u64) {
+        let now = now.max(self.stepped);
+        let t = (now - self.stepped) as f32 * 1e-9 / SLOW;
+        self.stepped = now;
+        if let Some(held) = self.hold {
+            self.put(held.shown(now));
+            if let Some((g, at)) = self.comes.as_mut() {
+                *at = g.step(*at, t);
+                self.cy.to = (self.cy.to + *at * 2.0).clamp(0.0, WHOLE);
             }
-            // (the morning's window is where the reports put it)
-            Mode::Follow { .. } => return false,
-            Mode::Flight(f) => return self.fly_on(f, now),
-            Mode::Path => {}
+            self.comes = self.comes.filter(|(g, at)| !g.over(*at));
         }
-        // (never back in time: a frame read before the release or the tap does not move it)
-        let now = now.max(self.stepped);
-        let dt = ((now - self.stepped) as f32 * 1e-9).min(0.064);
-        let dt = dt / SLOW;
-        self.elapsed += dt;
-        self.stepped = now;
-        if let Some((t, _)) = self.reveal {
-            let t = t + dt;
-            let (position, velocity) = spring_at(&spring::MOVE, FACE_ONLY - 1.0, 0.0, t);
-            let r = 1.0 + position;
-            let over = r >= FACE_GONE || (position.abs() < PRECISION && velocity.abs() < PRECISION * 20.0);
-            self.reveal = (!over).then_some((t, r));
-            self.dirty = true;
+        for part in [&mut self.cx, &mut self.cy, &mut self.w, &mut self.h, &mut self.veil, &mut self.round, &mut self.turn] {
+            part.on(t);
         }
-        let d = self.initial - self.goal;
-        let (position, velocity) = self.path_at(d, self.initial_velocity, self.elapsed);
-        // Never past its place: the app lands in its tile the moment it reaches it (what is left
-        // of its speed the tile takes, `nudge`), and it fills the glass again without going
-        // beyond it. (iPhone's springs would carry it on by a percent or two and back.)
-        let crossed = d != 0.0 && position * d <= 0.0;
-        let settled = position.abs() < PRECISION && velocity.abs() < PRECISION * 20.0;
-        let done = crossed || settled;
-        if done && self.goal == 0.0 {
-            // the app's shrinking as it lands, a part of its size a second
-            self.landing = self.rate_at_tile(velocity);
+        if self.up {
+            if let Some(g) = self.glide.as_mut().filter(|_| self.hold.is_none()) {
+                self.cy = Part::at(g.step(self.cy.value() / 2.0, t) * 2.0);
+            }
+            self.more = curtain::follows(self.more, self.speed().cy, t, self.hold.is_some());
         }
-        let p = if done { self.goal } else { self.goal + position };
-        self.dirty |= self.p != p;
-        self.p = p;
-        // An app that has not drawn yet waits whole, its face filling the glass at rest (nothing
-        // moves, so nothing stops); one that drew late is over once its face has faded.
-        let waiting = self.goal == 1.0 && (self.face_only || self.reveal.is_some());
-        // A finger waiting to cross the edge slop still owns its contact when the app settles.
-        done && !waiting && !self.has_contact()
+        let comes = (PAGE_COMES as f32 * SLOW) as u64;
+        if self.page_from.is_some_and(|at| now >= at + comes) {
+            self.page_from = None;
+        }
     }
 
-    /// The window let go, a frame on: it lands in its tile the moment its clock reaches it (the
-    /// window is the tile on that frame, and Home is told), or it is back filling the glass.
-    fn fly_on(&mut self, mut f: Flight, now: u64) -> bool {
-        let now = now.max(self.stepped);
-        let dt = ((now - self.stepped) as f32 * 1e-9).min(0.064);
-        self.stepped = now;
-        if dt > 0.0 {
-            f.prev = self.card;
-            f.prev_dt = dt;
-        }
-        f.t += dt / SLOW;
-        let (card, rest) = f.at(f.t);
-        let tile = self.tile;
-        if f.home && rest {
-            // landed: how hard it came in on its last frame (its size changing, or the whole of it
-            // arriving, a part of the tile's size a second) goes on into the tile
-            let (tw, th) = (f.to.s, f.to.height(tile));
-            let was = f.prev;
-            let rate = if f.prev_dt > 0.0 {
-                let size = ((was.s - tw).abs() / tw).max((was.height(tile) - th).abs() / th);
-                let (dx, dy) = (was.cx - f.to.cx, was.cy - f.to.cy);
-                let arriving = math::sqrtf(dx * dx + dy * dy) / tile.w.max(tile.h) as f32;
-                size.max(arriving) / f.prev_dt
-            } else {
-                0.0
-            };
-            self.card = f.to;
-            self.mode = Mode::Path;
-            self.p = 0.0;
-            self.initial = 0.0;
-            self.initial_velocity = 0.0;
-            self.landing = rate.max(1e-3);
-            self.dirty = true;
-            return !self.has_contact();
-        }
-        let full = Card::FULL.rect(tile);
-        let settled = !f.home && (rest || card.rect(tile) == full);
-        if settled {
-            self.card = Card::FULL;
-            self.mode = Mode::Path;
-            self.p = 1.0;
-            self.initial = 1.0;
-            self.initial_velocity = 0.0;
-            self.elapsed = 0.0;
-            self.dirty = true;
-            let waiting = self.face_only;
-            return !waiting && !self.has_contact();
-        }
-        self.dirty |= card != self.card;
-        self.card = card;
-        self.p = card.a;
-        self.mode = Mode::Flight(f);
-        false
+    /// The frame shown at `now`: whether the movement is over. (An app that has not drawn yet
+    /// waits whole, its ground filling the glass; a finger waiting to cross the edge slop still
+    /// owns its contact when the app settles.)
+    pub fn advance(&mut self, now: u64) -> bool {
+        self.on(now);
+        let look = self.look();
+        self.dirty |= look != self.look;
+        self.look = look;
+        self.there() && !self.has_contact() && (self.home || (self.ready && self.page_from.is_none()))
     }
 
     /// The Home gesture recognised on the agent's own screen: its finger, as the agent's lip
@@ -2087,10 +1686,25 @@ impl Motion {
     }
 }
 
+/// How long before its refresh a frame is begun with two surfaces to draw into, and the least time
+/// before one that it is still read for it (ns), where the last frame took `takes`, to draw and for
+/// Display to show. The other
+/// surface is free as soon as the last frame shows, and near its full size a window's frame takes
+/// most of a refresh on the Moto G Play (about 13 of 16.7 ms): begun 12.5 ms ahead, as all once
+/// were, such a frame missed its refresh every time and the end of an opening ran at half the rate.
+/// So by itself a window's frame is begun at once; under a finger (`held`) as late as its own time
+/// allows, from where the finger is by then, and one may take 2 ms longer than the one before (Violet's
+/// page as it begins to sink: that one came a refresh late).
+pub fn pace(period: u64, takes: u64, held: bool) -> (u64, u64) {
+    let soonest = period.saturating_sub(400_000);
+    let begun = if held { (takes + 2_500_000).clamp(period / 2, soonest) } else { soonest };
+    (begun, (takes + 800_000).clamp(period / 4, begun - 1_000_000))
+}
+
 /// The agent's screen is left from the bottom edge as any application is (Faceplate round 35),
 /// but it is no app shrinking into a tile: it IS the liquid's outline at p, which follows the
 /// finger (os/agent.js `lip`: `p.set(clamp(1 + dy / span(), 0.02, 1.02))`, span the screen less
-/// 30 logical px; here in device px). Display draws the outline (status_band.rs `track`).
+/// 30 logical px; here in device px). Display draws the outline (droplet.rs `track`).
 pub const LIP_SPAN: f32 = (H - 60) as f32;
 
 /// A finger holding the agent's screen from the bottom edge.
@@ -2157,14 +1771,19 @@ impl Lip {
     }
 
     /// How long (s) a screen let go at `p` with `v` (p a second) takes on its way back to 1 to
-    /// reach `to`: agent.js `p.to(1, { velocity })` on p's own spring, 'sheet' (Display's
-    /// `track_back` runs the same). 0 if it is there already; None if it never gets there.
+    /// reach `to`: on the liquid's one law, as Display's body goes there (droplet.rs `track_back`;
+    /// scenarios/places.rs holds the two together). 0 if it is there already; None if it never gets
+    /// there.
     pub fn back_after(p: f32, v: f32, to: f32) -> Option<f32> {
         if p >= to {
             return Some(0.0);
         }
-        let v = v.clamp(-40.0, 40.0);
-        (1..=2000).map(|ms| ms as f32 / 1000.0).find(|&t| 1.0 + spring_at(&spring::SHEET, p - 1.0, v, t).0 >= to)
+        let way = SIDE.all() / COVERS;
+        let (mut g, mut at) = (Glide::new(p * way, way, v.clamp(-40.0, 40.0) * way, 0.0, GOES_BACK), p * way);
+        (1..=2000).find(|_| {
+            at = g.step(at, 0.001);
+            at >= to * way
+        }).map(|ms| ms as f32 / 1000.0)
     }
 }
 
@@ -2245,74 +1864,1144 @@ fn spring_at(s: &tokens::Spring, d: f32, v: f32, t: f32) -> (f32, f32) {
         (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PERIOD: u64 = 16_666_667;
+    const MS: u64 = 1_000_000;
+    /// Signs all over Home: at the top, in the middle, at the foot, one across, a row, one scrolled
+    /// half under the top of the glass, search's key, and one of the last row, half under the foot.
+    const TILES: [Tile; 8] = [
+        Tile { x: 364, y: 80, w: 332, h: 332 },
+        Tile { x: 24, y: 760, w: 332, h: 332 },
+        Tile { x: 364, y: 1240, w: 332, h: 332 },
+        Tile { x: 24, y: 160, w: 672, h: 330 },
+        Tile { x: 368, y: 1300, w: 328, h: 160 },
+        Tile { x: 24, y: -120, w: 332, h: 332 },
+        Tile { x: 24, y: 1450, w: 560, h: 104 },
+        Tile { x: 364, y: 1440, w: 332, h: 332 },
+    ];
+    /// And no sign at all.
+    fn all_tiles() -> Vec<Tile> {
+        TILES.iter().copied().chain([Tile::fallback()]).collect()
+    }
+    fn round(x: f32) -> i32 {
+        x.round() as i32
+    }
+
     fn opened() -> Motion {
         Motion::opened(1, Tile::fallback(), 0)
     }
-    const PERIOD: u64 = 16_666_667;
-    const MS: u64 = 1_000_000;
+    /// As device.rs dresses one whose sign stands on Home.
+    fn on_home(mut m: Motion) -> Motion {
+        (m.at_home, m.ground, m.corner) = (true, Some(0xff10_1010), Some(46));
+        m
+    }
+    /// What each frame shows from `from` on, 60 a second, until the movement is over.
+    fn frames(m: &mut Motion, from: u64) -> Vec<Look> {
+        let mut out = Vec::new();
+        for k in 1..200 {
+            let done = m.advance(from + k * PERIOD);
+            out.push(m.look());
+            if done {
+                return out;
+            }
+        }
+        panic!("it never arrives: {:?}", out.last());
+    }
+    fn edges(l: &Look) -> [f32; 4] {
+        [l.x0, l.y0, l.x1, l.y1]
+    }
+    /// The furthest any edge went from one to the other.
+    fn step(a: &Look, b: &Look) -> f32 {
+        edges(a).iter().zip(edges(b)).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max)
+    }
+    /// The window's four numbers as their springs have them.
+    fn numbers(m: &Motion) -> [f32; 4] {
+        [m.cx, m.cy, m.w, m.h].map(|p| p.value())
+    }
+    fn goals(m: &Motion) -> [f32; 4] {
+        [m.cx, m.cy, m.w, m.h].map(|p| p.to)
+    }
+    /// A swipe up from the foot: `steps` moves of `dy` device px, `dt` ns apart, then let go.
+    fn swipe(m: &mut Motion, steps: u64, dy: i32, dt: u64) -> u64 {
+        m.grab(360, 1590, 0);
+        for k in 1..=steps {
+            m.moved(360, 1590 - k as i32 * dy, k * dt);
+        }
+        let at = steps * dt + 4 * MS;
+        m.release(at);
+        at
+    }
+    const FULL: [f32; 4] = [0.0, 0.0, W as f32, H as f32];
+
+    // ---- opening and closing by itself
 
     #[test]
-    fn a_cold_open_grows_on_without_a_stop_and_its_face_fades_when_the_app_draws() {
-        // (the movement used to freeze at FACE_ONLY until the first frame, from about 6.5 p a
-        // second, and start again at that speed)
-        let tile = Tile { x: 368, y: 1300, w: 328, h: 160 };
-        let mut cold = Motion::opening(1, tile, 0);
-        let mut warm = Motion::opening(1, tile, 0);
-        let mut steps = Vec::new();
-        let mut last = 0.0f32;
-        for k in 1..=40u64 {
-            cold.surface(false);
-            warm.surface(true);
-            let done = cold.advance(k * PERIOD);
-            warm.advance(k * PERIOD);
-            assert_eq!(cold.p, warm.p, "the face grows on the designed curve");
-            assert!(!done, "it waits whole for the app");
-            steps.push(cold.p - last);
-            last = cold.p;
+    fn no_number_goes_back_passes_its_place_or_steps_further_than_its_spring() {
+        // (the window was rounded to whole pixels, its page scaled by its rounded width: the foot of
+        // the page went back and forth by up to 3.7 px in the last frames of every opening)
+        for tile in all_tiles() {
+            for (home, hz) in [(false, 60.0f32), (true, 60.0), (false, 90.0), (true, 90.0)] {
+                let mut m = if home { Motion::closing(1, tile, 0) } else { Motion::opening(1, tile, 0) };
+                m.surface(true);
+                let (from, to) = (numbers(&m), goals(&m));
+                let mut was = from;
+                let mut steps: Vec<[f32; 4]> = Vec::new();
+                let period = (1e9 / hz) as u64;
+                for k in 1.. {
+                    assert!(k < 60, "{tile:?}: it never arrives");
+                    let done = m.advance(k * period);
+                    let now = numbers(&m);
+                    steps.push(core::array::from_fn(|i| (now[i] - was[i]) * (to[i] - from[i]).signum()));
+                    for i in 0..4 {
+                        let way = (to[i] - from[i]).abs();
+                        let most = way * (1.0 + 2.0 * LAND) * if i < 2 { PLACE } else { SIZE } / core::f32::consts::E / hz;
+                        let step = steps[steps.len() - 1][i];
+                        assert!(step >= -1e-3 && step <= most + 0.01, "{tile:?} home {home}, frame {k}, number {i}: {step} of {most}");
+                        assert!((to[i] - now[i]) * (to[i] - from[i]).signum() >= -1e-3, "{tile:?}, frame {k}: number {i} passed its place");
+                    }
+                    was = now;
+                    if done {
+                        assert_eq!(now, to, "it ends exactly there");
+                        break;
+                    }
+                }
+                // from its longest step on every one is shorter than the one before, to the last
+                for i in 0..4 {
+                    let longest = (0..steps.len()).max_by(|&a, &b| steps[a][i].total_cmp(&steps[b][i])).unwrap();
+                    assert!(steps[longest..].windows(2).all(|s| s[1][i] <= s[0][i] + 1e-3), "{tile:?}, number {i}: {steps:?}");
+                    assert!(steps[steps.len() - 1][i] < 0.25, "{tile:?}: no step at the end: {steps:?}");
+                }
+            }
         }
-        // through FACE_ONLY without a stop: every step until it is nearly there moves it on
-        let through = steps.iter().take_while(|_| true).position(|&s| s <= 0.0).unwrap_or(steps.len());
-        assert!(cold.p == 1.0 && through >= 10, "{steps:?}");
-        assert!(!cold.shows_app(), "the face, not the app, fills the glass");
-        // the app draws: its face fades from FACE_ONLY's cover, on a spring from rest
-        cold.surface(true);
-        assert!((cold.cover_p() - FACE_ONLY).abs() < 1e-6);
-        let mut was = cold.cover_p();
-        let mut first = None;
-        let mut n = 0;
-        for k in 41..100u64 {
-            n += 1;
-            let done = cold.advance(k * PERIOD);
-            let c = cold.cover_p();
-            assert!(c >= was - 1e-6, "the face only fades: {was} then {c}");
-            first.get_or_insert(c - was);
-            was = c;
+    }
+
+    #[test]
+    fn no_edge_turns_round_twice_nor_near_the_end() {
+        // (the place is there before the size, so an edge may first go a little the other way: once)
+        for tile in all_tiles() {
+            for home in [false, true] {
+                let mut m = if home { Motion::closing(1, tile, 0) } else { Motion::opening(1, tile, 0) };
+                m.surface(true);
+                let mut fr = vec![m.look()];
+                fr.extend(frames(&mut m, 0));
+                for i in 0..4 {
+                    let ways: Vec<f32> = fr.windows(2).map(|w| edges(&w[1])[i] - edges(&w[0])[i]).collect();
+                    let going: Vec<f32> = ways.iter().copied().filter(|d| d.abs() > 0.02).map(f32::signum).collect();
+                    let turns = going.windows(2).filter(|g| g[0] != g[1]).count();
+                    assert!(turns <= 1, "{tile:?} home {home}, edge {i}: {ways:?}");
+                    let end = &ways[ways.len() - 7..];
+                    assert!(end.iter().all(|d| d * end[0] >= -1e-3), "{tile:?} home {home}, edge {i} goes back at the end: {end:?}");
+                    // (by itself it keeps to the glass)
+                    let (least, most) = if i % 2 == 0 { (0.0, W as f32) } else { (tile.y.min(0) as f32, (tile.y + tile.h).max(H) as f32) };
+                    assert!(fr.iter().all(|l| edges(l)[i] >= least - OVER && edges(l)[i] <= most + OVER), "{tile:?} home {home}, edge {i} leaves the glass");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_place_is_there_before_the_size_and_it_sets_off_as_softly_as_it_arrives() {
+        let there = |k: usize| {
+            let mut m = Motion::opening(1, TILES[1], 0);
+            let (from, to) = (numbers(&m)[k], goals(&m)[k]);
+            (1..400).find(|&ms| {
+                m.advance(ms * MS);
+                (to - numbers(&m)[k]).abs() <= 0.01 * (to - from).abs()
+            })
+        };
+        assert!((235..=255).contains(&there(1).unwrap()), "the place: {:?} ms", there(1));
+        assert!((355..=385).contains(&there(3).unwrap()), "the size: {:?} ms", there(3));
+        assert_eq!(there(2), there(3), "width and height are one spring");
+        let mut m = Motion::opening(1, TILES[1], 0);
+        m.surface(true);
+        let mut high = vec![numbers(&m)[3]];
+        for k in 1..60 {
+            let done = m.advance(k * PERIOD);
+            high.push(numbers(&m)[3]);
             if done {
                 break;
             }
         }
-        assert!(first.unwrap() < 0.05, "from rest: {first:?}");
-        assert!(cold.shows_app() && n <= 20, "faded within a third of a second: {n} frames");
-        // an app that draws before the face has grown that far needs no fade of its own
-        let mut m = Motion::opening(1, tile, 0);
-        m.surface(false);
-        m.advance(PERIOD);
-        assert!(m.p < FACE_ONLY);
+        assert!((24..=28).contains(&high.len()), "over within half a second: {}", high.len());
+        // (of all of its way: a fiftieth in the first frame, never more than an eleventh in one, and from one to the next never much more or less)
+        let step: Vec<f32> = high.windows(2).map(|w| (w[1] - w[0]) / (H as f32 - high[0])).collect();
+        assert!((0.01..0.03).contains(&step[0]) && step.iter().all(|s| (0.0..0.09).contains(s)), "{step:?}");
+        assert!(step.windows(2).all(|w| (w[1] - w[0]).abs() < 0.02), "{step:?}");
+    }
+
+    #[test]
+    fn it_is_in_the_same_place_however_often_it_is_drawn() {
+        for home in [false, true] {
+            let new = || if home { Motion::closing(1, TILES[2], 0) } else { Motion::opening(1, TILES[2], 0) };
+            let (mut a, mut b, mut c) = (new(), new(), new());
+            for k in 1..=9u64 {
+                let at = k * 33_333_333;
+                a.advance(at);
+                for part in [3, 11, 20, 27] {
+                    b.advance(at - 33_333_333 + part * MS);
+                }
+                b.advance(at);
+                (0..3).for_each(|n| {
+                    c.advance(at - 33_333_333 + n * 11_111_111);
+                });
+                c.advance(at);
+                for (x, y) in numbers(&a).iter().zip(numbers(&b)).chain(numbers(&a).iter().zip(numbers(&c))) {
+                    assert!((x - y).abs() < 0.02, "after {k} thirtieths: {:?} {:?} {:?}", numbers(&a), numbers(&b), numbers(&c));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_picture_at_a_time_stands_in_it() {
+        for tile in TILES {
+            // out of its sign: the sign goes, its name first; then the page comes
+            let mut m = on_home(Motion::opening(1, tile, 0));
+            m.surface(true);
+            let first = m.look();
+            assert_eq!((first.sign, first.name, first.page), (256, 256, 0), "{tile:?}: it begins as its sign");
+            let fr = frames(&mut m, 0);
+            assert!(fr.iter().all(|l| l.sign == 0 || l.page == 0), "{tile:?}: never the two over each other");
+            assert!(fr.iter().all(|l| l.name <= l.sign), "{tile:?}: the name goes first");
+            assert!(fr.windows(2).all(|w| w[1].sign <= w[0].sign && w[1].page >= w[0].page), "{tile:?}: never back");
+            assert!(fr[4].sign == 0 && fr[7].page == 256, "{tile:?}: no sign after 85 ms, the page whole after 135: {:?}", fr.iter().map(|l| (l.sign, l.page)).collect::<Vec<_>>());
+            // into it: the page goes, the sign comes, its name last
+            let mut m = on_home(Motion::closing(1, tile, 0));
+            let fr = frames(&mut m, 0);
+            assert!(fr.iter().all(|l| l.sign == 0 || l.page == 0) && fr.iter().all(|l| l.name <= l.sign), "{tile:?}");
+            assert!(fr.windows(2).all(|w| w[1].sign >= w[0].sign && w[1].page <= w[0].page), "{tile:?}: never back");
+            let last = fr[fr.len() - 1];
+            assert_eq!((last.sign, last.name, last.page), (256, 256, 0), "{tile:?}: it ends as its sign");
+        }
+    }
+
+    #[test]
+    fn a_page_that_comes_late_comes_in_by_itself_and_never_at_once() {
+        // `late` frames before the application has drawn its first
+        for late in [0u64, 2, 5, 9, 18, 40] {
+            let (mut m, mut warm) = (on_home(Motion::opening(1, TILES[1], 0)), on_home(Motion::opening(1, TILES[1], 0)));
+            warm.surface(true);
+            let (mut was, mut n) = (0, 0);
+            loop {
+                n += 1;
+                m.surface(n > late);
+                let done = m.advance(n * PERIOD);
+                warm.advance(n * PERIOD);
+                let l = m.look();
+                assert_eq!(edges(&l), edges(&warm.look()), "the window waits for nothing");
+                assert!(l.page >= was && (n > late || l.page == 0), "{late}: {was} then {}", l.page);
+                // (160 ms from nothing to all: a tenth a frame, half as much again in the middle)
+                assert!(late < 5 || l.page - was <= 44, "{late}: the page pops: {was} then {}", l.page);
+                was = l.page;
+                assert!(!done || l.page == 256, "it is over once the page is whole");
+                if done {
+                    break;
+                }
+            }
+            assert!(m.shows_app() && n <= 28.max(late + 11), "{late}: {n} frames");
+        }
+    }
+
+    // ---- turned round
+
+    #[test]
+    fn turned_round_it_goes_on_from_where_it_is_at_the_speed_it_has() {
+        for tile in all_tiles() {
+            for home in [false, true] {
+                for at in [1u64, 3, 5, 8, 12, 17] {
+                    let mut m = on_home(if home { Motion::closing(1, tile, 0) } else { Motion::opening(1, tile, 0) });
+                    m.surface(true);
+                    (1..=at).for_each(|k| {
+                        m.advance(k * PERIOD);
+                    });
+                    let (was, v) = (m.look(), m.speed());
+                    m.retarget(!home, false, at * PERIOD);
+                    let (is, w) = (m.look(), m.speed());
+                    assert!(step(&was, &is) < 0.02, "{tile:?}, frame {at}: {was:?} then {is:?}");
+                    for (a, b) in [(v.cx, w.cx), (v.cy, w.cy), (v.w, w.w), (v.h, w.h)] {
+                        assert!((a - b).abs() <= 0.01 * a.abs() + 0.5, "{tile:?}, frame {at}: its speed {v:?} then {w:?}");
+                    }
+                    // nor does what stands in it, or behind it, change at once
+                    assert!(was.sign.abs_diff(is.sign) <= 3 && was.page.abs_diff(is.page) <= 3 && was.name.abs_diff(is.name) <= 6, "{tile:?}, frame {at}: {was:?} then {is:?}");
+                    assert!((was.veil - is.veil).abs() < 0.07, "{tile:?}, frame {at}: {} then {}", was.veil, is.veil);
+                    // and it arrives
+                    let fr = frames(&mut m, at * PERIOD);
+                    assert!(fr.len() <= if home { 34 } else { 24 }, "{tile:?}, frame {at}: {} more", fr.len());
+                    let to = if home { FULL } else { [tile.x, tile.y, tile.x + tile.w, tile.y + tile.h].map(|v| v as f32) };
+                    assert_eq!(edges(&fr[fr.len() - 1]), to, "{tile:?}, frame {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_between_frames_starts_from_the_last_frames_time() {
+        // A frame is read at the refresh it is shown on, ahead of the loop's clock: a turn taken
+        // before that refresh starts the new way from it, exactly as one taken at it would.
+        let shown = 5 * PERIOD;
+        let mut a = Motion::opening(1, TILES[2], 0);
+        a.advance(shown);
+        let mut b = a;
+        a.retarget(true, true, shown - 12 * MS);
+        b.retarget(true, true, shown);
+        for k in 1..=4u64 {
+            a.advance(shown + k * PERIOD);
+            b.advance(shown + k * PERIOD);
+            assert_eq!(a.look(), b.look(), "frame {k}");
+        }
+    }
+
+    #[test]
+    fn a_sign_that_moves_on_home_is_gone_to_without_a_jump() {
+        let mut m = on_home(Motion::closing(1, TILES[1], 0));
+        (1..=6).for_each(|k| {
+            m.advance(k * PERIOD);
+        });
+        let was = m.look();
+        // (Home scrolled a little, then the sign was taken away)
+        m.sign_at(Some(TILES[0]));
+        assert!(m.at_home && step(&was, &m.look()) < 0.02 && (was.veil - m.look().veil).abs() < 1e-3);
+        m.advance(7 * PERIOD);
+        let was = m.look();
+        m.sign_at(None);
+        assert!(!m.at_home && step(&was, &m.look()) < 0.02 && (was.veil - m.look().veil).abs() < 1e-3);
+        assert_eq!(frames(&mut m, 7 * PERIOD).last().unwrap().there, 0, "none to go into: it goes out in the middle");
+        // at rest under a finger it is only noted
+        let mut m = on_home(Motion::opened(1, TILES[1], 0));
+        m.sign_at(Some(TILES[0]));
+        assert!(m.shows_app() && m.tile == TILES[0]);
+    }
+
+    // ---- how it looks on its way
+
+    #[test]
+    fn its_corner_is_the_signs_then_rounder_then_none() {
+        for tile in TILES {
+            let mut m = on_home(Motion::opening(1, tile, 0));
+            m.surface(true);
+            let own = m.look();
+            assert!((own.corner - 46.0).abs() < 0.01 && own.soft == 0.0, "{tile:?}: a sign's own circle: {}", own.corner);
+            let fr = frames(&mut m, 0);
+            let most = fr.iter().map(|l| l.corner).fold(0.0, f32::max);
+            assert!(most > 2.0 * GLASS, "{tile:?}: rounder on its way than at either end: {most}");
+            assert!(fr.iter().all(|l| l.corner <= CAPSULE * l.w().min(l.h()) / 2.0 + 0.01), "{tile:?}: never all of a capsule");
+            assert_eq!(fr[fr.len() - 1].corner, 0.0, "{tile:?}: the page itself is not cut");
+            // (the last before that is under a pixel round: nothing of it is seen to go)
+            assert!(fr[fr.len() - 2].corner < 1.0, "{tile:?}: {}", fr[fr.len() - 2].corner);
+            let mut m = on_home(Motion::closing(1, tile, 0));
+            let last = *frames(&mut m, 0).last().unwrap();
+            assert!((last.corner - 46.0).abs() < 0.01 && last.soft == 0.0, "{tile:?}: it lands as its sign");
+        }
+        // Home's list says how round its signs are
+        let list = "ground 0xFFFFFFFF\ncorner 46\n/apps/settings 24 1270 332 162\n";
+        assert_eq!(corner_of(list), Some(46));
+        assert_eq!(corner_of("ground 0xFFFFFFFF\n/apps/settings 24 1270 332 162\n"), None, "an older Home's list");
+        assert_eq!(Tile::from_home(list, |p| p == "/apps/settings"), Some(Tile { x: 24, y: 1270, w: 332, h: 162 }));
+    }
+
+    /// The place of a pressed tile is empty as far as the tile was, however wide it is, and nothing of what stands beside it is taken: Home's are a quarter, a half and all of its width, and stand eight px apart.
+    #[test]
+    fn the_place_a_pressed_tile_leaves_is_all_of_its_place_and_no_more() {
+        for (w, h) in [(162, 332), (332, 332), (672, 332)] {
+            // (press.rs `rest`: two points off each edge of the shorter side)
+            let k = 1.0 - 8.0 / w.min(h) as f32;
+            let within = |len: i32| ((len as f32 * (1.0 - k)) / 2.0).round() as i32;
+            let (x, y) = (within(w), within(h));
+            let mut m = on_home(Motion::opening(1, Tile { x: 24 + x, y: 400 + y, w: w - 2 * x, h: h - 2 * y }, 0));
+            m.surface(true);
+            for hole in frames(&mut m, 0).iter().filter_map(|l| l.hole) {
+                let round = [24 - hole.x, 400 - hole.y, hole.x + hole.w - 24 - w, hole.y + hole.h - 400 - h];
+                assert!(round.iter().all(|by| (0..=4).contains(by)), "{w} x {h}: {round:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn home_goes_out_of_focus_and_comes_back_and_the_sign_is_never_there_twice() {
+        let mut m = on_home(Motion::opening(1, TILES[1], 0));
         m.surface(true);
-        assert_eq!(m.cover_p(), m.p);
+        let fr = frames(&mut m, 0);
+        assert_eq!(fr[0].veil, 0.0, "an opening's first frame is its window alone");
+        assert!(fr[4].veil > 0.1 && fr.windows(2).all(|w| w[1].veil >= w[0].veil) && fr[fr.len() - 1].veil == 1.0);
+        // (as evenly as the window goes, slowly at both ends: never a sixth of it at once)
+        let even = |from: f32, fr: &[Look]| {
+            let at: Vec<f32> = core::iter::once(from).chain(fr.iter().map(|l| l.veil)).collect();
+            let steps: Vec<f32> = at.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+            assert!(steps.iter().all(|s| *s < 0.155) && steps[0] < 0.06 && steps[steps.len() - 5..].iter().all(|s| *s < 0.02), "{steps:?}");
+        };
+        even(0.0, &fr);
+        assert!(fr.iter().all(|l| l.hole.is_some_and(|h| h.x <= 24 && h.y <= 760 && h.x + h.w >= 356)), "its place is empty");
+        let mut m = on_home(Motion::closing(1, TILES[1], 0));
+        let fr = frames(&mut m, 0);
+        assert!(fr.windows(2).all(|w| w[1].veil <= w[0].veil) && fr[fr.len() - 1].veil == 0.0);
+        // (sharp again between 100 and 250 ms)
+        assert!(fr[5].veil > 0.25 && fr[14].veil < 0.02, "{} {}", fr[5].veil, fr[14].veil);
+        // it is the window's own way, not a time of its own: as far out of focus as the window is out of its sign
+        assert!(fr.iter().all(|l| (l.veil - veiled((l.h() - 332.0) / (H - 332) as f32)).abs() < 1e-3));
+        even(1.0, &fr);
+        let (last, before) = fr.split_last().unwrap();
+        assert!(last.hole.is_none() && before.iter().all(|l| l.hole == Some(TILES[1])), "its place is empty until it is there");
+        // one with no sign on Home comes out of nothing, and nothing of Home is empty
+        let mut m = Motion::opening(1, Tile::fallback(), 0);
+        (m.ground, m.corner) = (Some(0xff10_1010), Some(46));
+        m.surface(true);
+        assert_eq!(m.look().there, 0);
+        let fr = frames(&mut m, 0);
+        assert!(fr.iter().all(|l| l.hole.is_none() && l.sign == 0 && l.gap == 0) && fr.windows(2).all(|w| w[1].there >= w[0].there) && fr[4].there == 256);
+    }
+
+    #[test]
+    fn one_opened_while_another_closes_finds_home_as_that_one_left_it() {
+        let mut a = on_home(Motion::closing(1, TILES[0], 0));
+        (1..=8).for_each(|k| {
+            a.advance(k * PERIOD);
+        });
+        let mut b = on_home(Motion::opening(2, TILES[1], 8 * PERIOD));
+        b.behind_as(&a);
+        assert!((b.look().veil - a.look().veil).abs() < 1e-3 && (b.behind().1 - a.behind().1).abs() < 0.1, "{:?} {:?}", b.behind(), a.behind());
+        let was = b.look().veil;
+        let fr = frames(&mut { b.surface(true); b }, 8 * PERIOD);
+        assert_eq!(fr[fr.len() - 1].veil, 1.0);
+        assert!((fr[0].veil - was).abs() < 0.1 && fr.windows(2).all(|w| (w[1].veil - w[0].veil).abs() < 0.155));
+    }
+
+    // ---- under a finger
+
+    #[test]
+    fn the_foot_is_under_the_finger_wherever_the_sign_is() {
+        for tile in all_tiles() {
+            let mut m = Motion::opened(1, tile, 0);
+            m.grab(360, 1590, 0);
+            m.moved(360, 1582, 4 * MS);
+            let (mut t, mut y) = (4 * MS, 1582);
+            let mut was = m.look();
+            while y > 182 {
+                y -= 2;
+                t += 4 * MS;
+                m.moved(360, y, t);
+                m.advance(t);
+                let l = m.look();
+                if (1582 - y) as f32 <= 0.6 * TRAVEL {
+                    assert!((l.y1 - (y + H - 1582) as f32).abs() < 0.6, "{tile:?}: foot {} for the finger at {y}", l.y1);
+                }
+                assert!(step(&was, &l) <= 3.0, "{tile:?}: no jump at {y}: {was:?} then {l:?}");
+                was = l;
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_move_counts_from_the_slop_and_the_speed_survives_the_release() {
+        let mut m = opened();
+        m.grab(359, 1590, 0);
+        m.moved(359, 1584, MS);
+        assert!(!m.dragging(), "inside the slop");
+        m.moved(359, 1580, 2 * MS);
+        m.advance(2 * MS);
+        // past the slop, 2 rows of rise: the foot is 2 rows up
+        assert!((m.look().y1 - (H - 2) as f32).abs() < 0.01, "{}", m.look().y1);
+        m.moved(359, 1460, 16 * MS);
+        m.advance(16 * MS);
+        assert!((m.look().y1 - (H - 122)  as f32).abs() < 0.01, "{}", m.look().y1);
+        assert!(m.release(18 * MS) && m.home);
+        // no jump at recognition, a slanted one's either
+        let mut m = opened();
+        m.grab(359, 1580, 0);
+        assert_eq!(m.moved(365, 1574, 10 * MS), Edge::Began);
+        m.advance(10 * MS);
+        assert_eq!(edges(&m.look()), FULL, "no jump at recognition");
+        m.moved(365, 1571, 14 * MS);
+        m.advance(14 * MS);
+        assert!((m.look().y1 - (H - 3) as f32).abs() < 0.01, "a slant adds no travel: {}", m.look().y1);
+    }
+
+    #[test]
+    fn the_point_under_the_finger_stays_under_it() {
+        for x0 in [60, 360, 660] {
+            let mut m = opened();
+            m.grab(x0, 1590, 0);
+            m.moved(x0, 1580, 4 * MS);
+            for (k, y) in [1500, 1300, 1000, 900].iter().enumerate() {
+                let t = (k as u64 + 2) * 40 * MS;
+                m.moved(x0, *y, t);
+                m.advance(t);
+                let l = m.look();
+                let column = (x0 as f32 - l.x0) * W as f32 / l.w();
+                assert!((column - x0 as f32).abs() <= 0.1, "{x0} at {y}: column {column}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_follows_the_finger_sideways() {
+        let cx = |m: &Motion| (m.look().x0 + m.look().x1) / 2.0;
+        // slowly: one to one
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        m.moved(360, 1500, 400 * MS);
+        m.advance(400 * MS);
+        let was = cx(&m);
+        for k in 1..=20 {
+            m.moved(360 + 5 * k, 1500, 400 * MS + k as u64 * 40 * MS);
+        }
+        m.advance(1300 * MS);
+        assert!((cx(&m) - was - 100.0).abs() <= 1.0, "{}", cx(&m) - was);
+        // during a flick up at 12000 px a second: 0.3 of it
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        let (mut t, mut y) = (0, 1590);
+        for _ in 0..6 {
+            t += 4 * MS;
+            y -= 48;
+            m.moved(360, y, t);
+        }
+        m.advance(t);
+        let was = cx(&m);
+        t += 4 * MS;
+        m.moved(460, y - 48, t);
+        m.advance(t);
+        assert!((cx(&m) - was - 30.0).abs() <= 2.0, "{}", cx(&m) - was);
+    }
+
+    #[test]
+    fn pushed_down_it_grows_a_little_about_its_middle() {
+        let mut m = opened();
+        m.grab(360, 1390 + EDGE, 0);
+        m.moved(360, 1390 + EDGE - 30, 4 * MS);
+        m.moved(360, 1390 + EDGE + 190, 200 * MS);
+        m.advance(200 * MS);
+        let l = m.look();
+        assert!(l.w() > W as f32 && l.w() <= 1.05 * W as f32 && l.y1 > H as f32, "{l:?}");
+        assert!(((l.x0 + l.x1) / 2.0 - 360.0).abs() <= 1.0);
+        // let go, it comes back to its place, never smaller than the glass
+        assert!(!m.release(220 * MS));
+        let fr = frames(&mut m, 220 * MS);
+        assert!(fr.iter().all(|l| l.w() >= W as f32 - 1e-3), "{fr:?}");
+        assert!(m.shows_app());
+    }
+
+    #[test]
+    fn held_it_is_a_screen_with_the_glasss_corner() {
+        let mut m = on_home(opened());
+        m.grab(360, 1590, 0);
+        m.moved(360, 1582, 4 * MS);
+        m.advance(4 * MS);
+        assert_eq!(m.look().corner, 0.0, "none at full size: nothing pops on the first frame of a drag");
+        let (mut t, mut behind) = (4 * MS, 1.0);
+        for y in (300..1500).rev().step_by(37) {
+            t += 8 * MS;
+            m.moved(360, y, t);
+            m.advance(t);
+            let l = m.look();
+            assert!(l.corner <= GLASS + 0.01 && l.corner >= 46.0, "{l:?}");
+            assert_eq!((l.page, l.sign, l.hole), (256, 0, Some(m.tile)), "the page");
+            // over a Home that comes back as far as the hand has the window on its way there: the light is not kept for when it is let go
+            assert!(l.veil <= behind && (l.veil - veiled((l.h() - m.tile.h as f32) / (H - m.tile.h) as f32)).abs() < 1e-3, "{l:?}");
+            behind = l.veil;
+        }
+        assert!(behind < 0.6, "{behind}");
+    }
+
+    #[test]
+    fn the_window_is_drawn_where_the_finger_is_at_the_refresh() {
+        // a finger at a steady 2000 px a second, its reports 4 ms apart give or take a ms and a half,
+        // drawn at 60 a second: every frame the same step (drawn at the reports' times it stepped by up
+        // to a report's way more or less)
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        let jitter = [0i64, 1_500_000, -1_200_000, 800_000, -1_500_000, 300_000];
+        let report = |k: u64| (k as i64 * 4_000_000 + jitter[k as usize % jitter.len()]) as u64;
+        let (mut k, mut at, mut feet) = (0u64, 20 * MS, Vec::new());
+        while at < 300 * MS {
+            while report(k + 1) + 2 * MS <= at {
+                k += 1;
+                m.moved(360, (1590.0 - 2000.0 * report(k) as f32 * 1e-9) as i32, report(k));
+            }
+            m.advance(at);
+            feet.push(m.look().y1);
+            at += PERIOD;
+        }
+        let steps: Vec<f32> = feet.windows(2).map(|w| w[0] - w[1]).skip(3).collect();
+        let mean = steps.iter().sum::<f32>() / steps.len() as f32;
+        assert!((mean - 33.3).abs() < 1.5 && steps.iter().all(|s| (s - mean).abs() <= 1.5), "{steps:?}");
+    }
+
+    #[test]
+    fn a_window_drawn_ahead_comes_back_under_a_finger_that_stopped() {
+        // a finger at 2000 px a second stops dead (the controller then reports nothing): the window,
+        // drawn where the finger's line would have taken it, comes back under the finger within a few
+        // frames, frames are asked for until it has, and none after
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        let (mut t, mut y) = (0, 1590);
+        for _ in 0..40 {
+            t += 4 * MS;
+            y -= 8;
+            m.moved(360, y, t);
+        }
+        let stop = t;
+        // (the rise counts from 1582: the slop of the first move is taken off)
+        let finger = (y + H - 1582) as f32;
+        let (mut at, mut ahead, mut drawn) = (stop + 2 * MS, 0.0f32, 0);
+        while at < stop + 200 * MS {
+            if m.draw_deadline(at).is_some_and(|due| due <= at) {
+                m.advance(at + PERIOD / 2);
+                m.dirty = false;
+                m.painted(at + PERIOD / 2, PERIOD, PERIOD / 2);
+                ahead = ahead.max(finger - m.look().y1);
+                drawn += 1;
+            }
+            at += MS;
+        }
+        assert!(ahead >= 10.0, "drawn ahead while it moved: {ahead}");
+        assert!((m.look().y1 - finger).abs() <= 1.0, "back under the finger: {} for {finger}", m.look().y1);
+        assert!(drawn <= 5, "a few frames, then none: {drawn}");
+        assert!(m.draw_deadline(stop + 300 * MS).is_none(), "held still: no frames");
+    }
+
+    // ---- let go
+
+    #[test]
+    fn thrown_by_a_hand_it_goes_on_at_the_hands_speed_and_never_past_its_place() {
+        for tile in all_tiles() {
+            for (steps, dy, dt) in [(4u64, 60, 12 * MS), (20, 14, 16 * MS), (40, 12, 30 * MS), (10, 30, 8 * MS), (6, 90, 8 * MS)] {
+                let mut m = on_home(Motion::opened(1, tile, 0));
+                m.grab(360, 1590, 0);
+                for k in 1..=steps {
+                    m.moved(360, 1590 - k as i32 * dy, k * dt);
+                }
+                let at = steps * dt + 4 * MS;
+                m.advance(at);
+                let (was, held) = (m.look(), m.hold.unwrap());
+                assert!(m.release(at), "{tile:?}");
+                assert!(step(&was, &m.look()) < 0.05, "{tile:?}: from where it was");
+                // the hand's speed, or as much of it as its place allows it to take
+                let d = m.decided.unwrap();
+                let (hand, is) = (held.speed(at, (d.vx, d.vy)), m.speed());
+                assert!(is.cy == 0.0 || (is.cy - hand.cy).abs() <= 0.02 * hand.cy.abs() + 2.0 || is.cy.abs() < hand.cy.abs(), "{tile:?}: {is:?} for {hand:?}");
+                if (goals(&m)[1] - numbers(&m)[1]) * hand.cy <= 0.0 {
+                    assert!((is.cy - hand.cy).abs() <= 0.02 * hand.cy.abs() + 2.0, "{tile:?}: thrown away from its place it keeps all of it: {is:?} for {hand:?}");
+                }
+                let (from, to) = (numbers(&m), goals(&m));
+                // (its own speed and its spring's together: no number goes faster than that)
+                let most: Vec<f32> = [m.cx, m.cy, m.w, m.h].iter().map(|p| (p.v.abs() + p.d.abs() * p.w / core::f32::consts::E) / 60.0 + 0.1).collect();
+                let mut prev = from;
+                let mut t = at;
+                let mut n = 0;
+                loop {
+                    t += PERIOD;
+                    n += 1;
+                    let done = m.advance(t);
+                    for (i, x) in numbers(&m).into_iter().enumerate() {
+                        assert!((x - to[i]) * (from[i] - to[i]).signum() >= -1e-3, "{tile:?}, {steps} by {dy}: number {i} passed its place: {x} for {}", to[i]);
+                    }
+                    let is = numbers(&m);
+                    assert!((0..4).all(|i| (is[i] - prev[i]).abs() <= most[i]), "{tile:?}: a jump: {prev:?} then {is:?}, at most {most:?}");
+                    prev = is;
+                    if done {
+                        break;
+                    }
+                }
+                assert!(m.landed() && n <= 26, "{tile:?}: {n} frames");
+                assert_eq!(edges(&m.look()), [tile.x, tile.y, tile.x + tile.w, tile.y + tile.h].map(|v| v as f32), "{tile:?}: it lands in its sign");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_swipe_goes_back_without_a_jump_or_a_swing() {
+        for tile in all_tiles() {
+            // up, then back down before the finger lifts
+            let mut m = Motion::opened(1, tile, 0);
+            m.grab(360, 1590, 0);
+            let (mut was, mut last) = (m.look(), 0.0);
+            let ys = [1560, 1480, 1380, 1300, 1340, 1420, 1500];
+            for (k, y) in ys.iter().enumerate() {
+                let t = PERIOD * (k as u64 + 1);
+                m.moved(360, *y, t);
+                m.advance(t);
+                last = step(&was, &m.look());
+                was = m.look();
+            }
+            let at = PERIOD * ys.len() as u64 + 3 * MS;
+            assert!(!m.release(at) && m.went_back());
+            let fr = frames(&mut m, at);
+            assert!(step(&was, &fr[0]) <= last + 6.0, "{tile:?}: {was:?} then {:?} (the finger's step {last})", fr[0]);
+            assert!(fr.windows(2).all(|w| w[1].w() >= w[0].w() - 1e-3 && w[1].w() <= W as f32 + 1e-3), "{tile:?}: straight back: {fr:?}");
+            assert!(fr.len() <= 22 && m.shows_app(), "{tile:?}: {} frames", fr.len());
+        }
+        // held still, then let go short: back as well
+        let mut m = opened();
+        m.grab(359, 1590, 0);
+        m.moved(359, 1500, 20 * MS);
+        assert_eq!(m.touch(359, 1500, false, 220 * MS), Edge::Let { home: false });
+        assert!(!m.home);
+        frames(&mut m, 220 * MS);
+        assert!(m.shows_app());
+    }
+
+    /// Keys stand in the strip too (the model's in the agent's field, 1484 to 1556). A thumb that presses one and rolls up a little presses it: the
+    /// application hears of a tap, and stays where it is. From the glass's very edge the same way is the gesture.
+    #[test]
+    fn a_key_in_the_strip_is_pressed_by_a_thumb_that_rolls() {
+        for y0 in [1490, 1520, 1550] {
+            for rolls in [0, 4, 9, 16, 20, 26, 34] {
+                for ms in [60u64, 140, 240] {
+                    let mut m = opened();
+                    m.grab(300, y0, 0);
+                    let (mut heard, steps) = (None, ms / 8);
+                    for k in 1..=steps {
+                        let y = y0 - (rolls as u64 * k / steps) as i32;
+                        if let Some(at) = m.press_due(k * 8 * MS) {
+                            heard = Some(at.0);
+                            break;
+                        }
+                        let edge = m.moved(300, y, k * 8 * MS);
+                        assert!(matches!(edge, Edge::Kept | Edge::Began), "{y0} {rolls} {ms}: {edge:?}");
+                    }
+                    let tap = match m.touch(300, y0 - rolls, false, ms * MS + 4 * MS) {
+                        Edge::Hand { origin } => Some(origin),
+                        Edge::Let { home } => {
+                            assert!(!home, "{y0}: rolled {rolls} in {ms} ms it is no swipe Home");
+                            m.decided.and_then(|d| d.tap)
+                        }
+                        _ => heard,
+                    };
+                    assert_eq!(tap, Some((300, y0)), "{y0}: rolled {rolls} in {ms} ms");
+                }
+            }
+        }
+        // a swipe is one from there as well, once it goes further
+        for y0 in [1490, 1520, 1550, 1598] {
+            let mut m = opened();
+            m.grab(300, y0, 0);
+            let began = (1..=12).filter(|k| m.moved(300, y0 - 12 * k, *k as u64 * 8 * MS) == Edge::Began).count();
+            assert_eq!((began, m.touch(300, y0 - 144, false, 100 * MS)), (1, Edge::Let { home: true }), "from {y0}");
+            assert_eq!(m.decided.unwrap().tap, None);
+        }
+        // and at the very edge 4 px are enough to be it, 43 to go Home
+        let mut m = opened();
+        m.grab(300, 1590, 0);
+        assert_eq!(m.moved(300, 1582, 8 * MS), Edge::Began);
+        (1..=5).for_each(|k| {
+            m.moved(300, 1582 - 7 * k, (8 + 8 * k as u64) * MS);
+        });
+        assert_eq!(m.touch(300, 1547, false, 50 * MS), Edge::Let { home: true });
+    }
+
+    #[test]
+    fn an_opening_caught_by_the_edge_is_held_from_where_it_is_and_goes_home() {
+        for tile in all_tiles() {
+            let mut m = on_home(Motion::opening(1, tile, 0));
+            m.surface(true);
+            let mut was = m.look();
+            let mut last = 0.0;
+            for k in 1..=5u64 {
+                m.advance(k * PERIOD);
+                last = step(&was, &m.look());
+                was = m.look();
+            }
+            // a finger comes down in the strip and goes up: the window is caught where it is
+            let t = 5 * PERIOD + 2 * MS;
+            m.grab(360, 1590, t);
+            assert_eq!(m.moved(360, 1580, t + 4 * MS), Edge::Began);
+            m.advance(6 * PERIOD);
+            let first = step(&was, &m.look());
+            assert!(first <= last * 1.5 + 3.0, "{tile:?}: the opening stepped {last}, the catch {first}");
+            // and it settles under the finger
+            let mut t = t + 4 * MS;
+            for k in 1..=30 {
+                t += 8 * MS;
+                m.moved(360, 1580 - k, t);
+            }
+            m.advance(t);
+            assert!((m.look().y1 - (1580 - 30 + 8 + H - 1590) as f32).abs() <= 2.0, "{tile:?}: {}", m.look().y1);
+            // thrown up from there: home, into the sign it came out of
+            for k in 1..=6 {
+                t += 8 * MS;
+                m.moved(360, 1550 - k * 40, t);
+            }
+            assert!(m.release(t + 4 * MS));
+            let fr = frames(&mut m, t + 4 * MS);
+            assert!(m.landed() && fr[fr.len() - 1].hole.is_none(), "{tile:?}");
+        }
+        // a tap's opening is not a swipe going back
+        let mut m = Motion::opening(1, TILES[1], 0);
+        m.surface(true);
+        frames(&mut m, 0);
+        assert!(!m.went_back() && !m.landed() && m.shows_app());
+    }
+
+    #[test]
+    fn a_finger_that_comes_down_on_a_window_on_its_way_home_takes_it() {
+        // thrown home from the foot; `at` frames later a finger comes down on it
+        let flying = |tile: Tile, at: u64| {
+            let mut m = on_home(Motion::opened(1, tile, 0));
+            let let_go = swipe(&mut m, 10, 30, 8 * MS);
+            let mut was = m.look();
+            let mut last = 0.0;
+            for k in 1..=at {
+                m.advance(let_go + k * PERIOD);
+                last = step(&was, &m.look());
+                was = m.look();
+            }
+            (m, was, last, let_go + at * PERIOD)
+        };
+        for tile in TILES {
+            for at in [1u64, 3, 5] {
+                let (free, was, last, t) = flying(tile, at);
+                let middle = (((was.x0 + was.x1) / 2.0) as i32, ((was.y0 + was.y1) / 2.0) as i32);
+                let mut m = free;
+                assert!(m.take(middle.0, middle.1, t) && m.dragging() && !m.home, "{tile:?}, {at}");
+                assert!(step(&was, &m.look()) < 0.05, "from where it is");
+                // it comes to rest under the finger, going on a little at the speed it had
+                m.advance(t + PERIOD);
+                assert!(step(&was, &m.look()) <= last * 1.05 + 1.0, "{tile:?}, {at}: {} after {last}", step(&was, &m.look()));
+                (2..=30).for_each(|k| {
+                    m.advance(t + k * PERIOD);
+                });
+                assert!(step(&was, &m.look()) < 1.0, "{tile:?}, {at}: held where it was taken: {was:?} then {:?}", m.look());
+                m.dirty = false; // (painted)
+                assert!(m.draw_deadline(t + 40 * PERIOD).is_none(), "and no frame is drawn for a finger that rests");
+                // moved, it goes along one to one
+                let mut moved = m;
+                let t2 = t + 40 * PERIOD;
+                (1..=20).for_each(|k| {
+                    moved.moved(middle.0 + 2 * k, middle.1 - 3 * k, t2 + k as u64 * 8 * MS);
+                });
+                moved.advance(t2 + 400 * MS);
+                let l = moved.look();
+                assert!((l.x0 - was.x0 - 40.0).abs() < 1.5 && (l.y0 - was.y0 + 60.0).abs() < 1.5, "{tile:?}: {was:?} then {l:?}");
+                // let go there it goes home; drawn down, or let go where it was taken, it opens again
+                assert_eq!(moved.touch(0, 0, false, t2 + 500 * MS), Edge::Let { home: true });
+                frames(&mut moved, t2 + 500 * MS);
+                assert!(moved.landed());
+                let mut down = m;
+                (1..=20).for_each(|k| {
+                    down.moved(middle.0, middle.1 + 3 * k, t2 + k as u64 * 8 * MS);
+                });
+                assert_eq!(down.touch(0, 0, false, t2 + 500 * MS), Edge::Let { home: false });
+                assert_eq!(m.touch(0, 0, false, t2), Edge::Let { home: false });
+                let fr = frames(&mut m, t2);
+                assert!(edges(&fr[fr.len() - 1]) == FULL && m.shows_app(), "{tile:?}: a tap on it opens it again");
+            }
+            // on its sign, while the window is still on its way there
+            let (mut m, was, _, t) = flying(tile, 1);
+            let on = (tile.x + 20, tile.y.max(0) + 60);
+            assert!(m.take(on.0, on.1, t) && step(&was, &m.look()) < 0.05, "{tile:?}: its sign is the same");
+        }
+        // another sign is Home's, and so is this one once the window is as good as it; an opening is not taken
+        let (mut m, _, _, t) = flying(TILES[1], 5);
+        assert!(!m.take(700, 100, t) && m.home && !m.has_contact());
+        let (mut m, l, _, t) = flying(TILES[1], 14);
+        assert!(l.sign == 256 && !m.take(TILES[1].x + 100, TILES[1].y + 100, t) && m.home);
+        let mut m = on_home(Motion::opening(1, TILES[1], 0));
+        m.advance(3 * PERIOD);
+        assert!(!m.take(200, 900, 3 * PERIOD));
+    }
+
+    #[test]
+    fn a_window_whose_application_has_not_drawn_is_held_and_goes_home_as_any() {
+        // opened, whole, and no page yet for two seconds: the finger moves its ground at once
+        let mut m = on_home(Motion::opening(1, TILES[1], 0));
+        for k in 1..=120u64 {
+            m.surface(false);
+            assert!(!m.advance(k * PERIOD), "it waits whole");
+        }
+        let (mut t, mut warm) = (120 * PERIOD, on_home(Motion::opened(1, TILES[1], 120 * PERIOD)));
+        for m in [&mut m, &mut warm] {
+            m.grab(360, 1590, t);
+        }
+        for k in 1..=20 {
+            t += 8 * MS;
+            for m in [&mut m, &mut warm] {
+                m.moved(360, 1590 - 20 * k, t);
+                m.surface(m.look().page > 0 || k > 30);
+                m.advance(t);
+            }
+            assert_eq!(edges(&m.look()), edges(&warm.look()), "move {k}: as one that has drawn");
+            assert_eq!(m.look().page, 0);
+        }
+        assert!(m.release(t + 4 * MS));
+        frames(&mut m, t + 4 * MS);
+        assert!(m.landed());
+    }
+
+    // ---- up into the top edge
+
+    fn up() -> Motion {
+        Motion { paper: 0xff00_0000, ..Motion::upward(1, 0) }
+    }
+    /// How far down it hangs in every tenth column.
+    fn line(l: &Look) -> Vec<f32> {
+        let c = l.curtain.expect("a curtain");
+        (0..=W / 10).map(|k| c.deep((k * 10) as f32)).collect()
+    }
+    /// The furthest any column of it went.
+    fn goes(a: &Look, b: &Look) -> f32 {
+        line(a).iter().zip(line(b)).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max)
+    }
+
+    /// It begins as the whole page, its lower corners come free first, and after 260 points of the finger's way its tip is right under
+    /// that and stays there: no jump at the start, and nothing that comes behind.
+    #[test]
+    fn a_curtain_begins_whole_and_comes_under_the_finger() {
+        for x in [40, 300, 690] {
+            let mut m = up();
+            m.surface(true);
+            m.grab(x, 1590, 0);
+            m.advance(MS);
+            assert!(m.shows_app(), "undecided, it is the page itself");
+            assert_eq!(m.moved(x, 1580, 4 * MS), Edge::Began);
+            m.advance(4 * MS);
+            // (the slop is taken off)
+            assert!((m.look().curtain.unwrap().tip - WHOLE).abs() < 3.0, "{x}: {:?}", m.look().curtain);
+            let (mut was, mut t) = (m.look(), 4 * MS);
+            for y in (60..1578).rev().step_by(6) {
+                t += 40 * MS;
+                m.moved(x, y, t);
+                m.advance(t);
+                let (l, c, way) = (m.look(), m.look().curtain.unwrap(), 1582 - y);
+                // (a finger this slow is where it was last seen)
+                assert!(c.tip >= y as f32 - 1.0, "{x}: it is past the finger at {y}: {}", c.tip);
+                assert!(way < CATCHES as i32 || c.tip - (y as f32) < 1.5, "{x}: {} for the finger at {y}", c.tip);
+                assert!((c.middle() - 360.0).abs() <= 48.0, "it leans to it, no more");
+                // no part of it goes back, and none much faster than the finger, also while it catches up
+                assert!(line(&was).iter().zip(line(&l)).all(|(a, b)| a - b > -0.05 && a - b < 11.0), "{x}, {y}: {}", goes(&was, &l));
+                assert_eq!((l.hole, l.sign, l.gap), (None, 0, 0), "over a Home with every sign of it");
+                assert!((l.veil - veiled(c.tip / WHOLE)).abs() < 1e-3 && l.veil <= was.veil, "which comes back as far as the hand has it up");
+                was = l;
+            }
+            // drawn down again, past where it began, it is the page
+            for y in (60..1600).step_by(20).chain([1599]) {
+                t += 8 * MS;
+                assert_eq!(m.moved(x, y, t), Edge::Kept);
+            }
+            m.advance(t + 400 * MS);
+            assert!(m.look().curtain.unwrap().whole());
+        }
+    }
+
+    /// The frames in which there is less of it to see than twelve points, or less of the page to come than that: it goes in, and comes, at a pace.
+    fn creeps(fr: &[Look]) -> usize {
+        fr.iter().filter(|l| { let c = l.curtain.unwrap(); (0.5..24.0).contains(&c.tip) || !c.whole() && WHOLE - c.tip < 24.0 }).count()
+    }
+
+    #[test]
+    fn let_go_it_is_in_the_edge_in_a_third_of_a_second_and_does_not_creep() {
+        for (steps, dy, dt) in [(4u64, 60, 12 * MS), (20, 14, 16 * MS), (40, 12, 30 * MS), (10, 30, 8 * MS), (6, 90, 8 * MS), (60, 22, 16 * MS)] {
+            let mut m = up();
+            m.surface(true);
+            m.grab(500, 1590, 0);
+            (1..=steps).for_each(|k| {
+                m.moved(500 + k as i32, 1590 - k as i32 * dy, k * dt);
+            });
+            let at = steps * dt + 4 * MS;
+            m.advance(at);
+            let (was, held) = (m.look(), m.hold.unwrap());
+            assert!(m.release(at) && goes(&was, &m.look()) < 0.05, "from where it was");
+            let hand = held.speed(at, (m.decided.unwrap().vx, m.decided.unwrap().vy)).cy;
+            assert!((m.speed().cy - hand).abs() < 1.0, "at the hand's speed: {} for {hand}", m.speed().cy);
+            let fr = frames(&mut m, at);
+            assert!(m.landed() && fr.len() <= 25, "{steps} by {dy}: {} frames", fr.len());
+            let mut was = was;
+            for l in &fr {
+                // every column of it only up, and none of it further than the glass is high in six pictures
+                assert!(line(&was).iter().zip(line(l)).all(|(a, b)| a - b > -0.05 && a - b < 270.0), "{steps} by {dy}: {:?}", l.curtain);
+                assert!(l.veil <= was.veil && l.page <= was.page, "{steps} by {dy}");
+                was = *l;
+            }
+            let end = fr[fr.len() - 1];
+            assert_eq!((end.curtain.unwrap().tip, end.page, end.line, end.veil, end.hole), (0.0, 0, 0, 0.0, None), "nothing of it is left");
+            assert!(creeps(&fr) <= 2, "{steps} by {dy}: a line of it stays along the edge: {:?}", fr.iter().map(|l| l.curtain.unwrap().tip).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn without_a_finger_it_goes_up_from_rest() {
+        let mut m = up();
+        m.surface(true);
+        assert!(m.look().curtain.unwrap().whole() && m.shows_app(), "at rest it is all of the glass");
+        let mut was = m.look();
+        m.retarget(true, false, 0);
+        assert!(goes(&was, &m.look()) < 0.05, "from where it stands");
+        let fr = frames(&mut m, 0);
+        for l in &fr {
+            assert!(goes(&was, l) < 200.0 && line(&was).iter().zip(line(l)).all(|(a, b)| a - b > -0.05), "{:?}", l.curtain);
+            was = *l;
+        }
+        assert!(m.landed() && fr.len() <= 26 && fr[0].curtain.unwrap().tip > WHOLE - 12.0, "from rest, softly: {:?}", fr[0].curtain);
+        assert!(creeps(&fr[4..]) <= 3 && fr[fr.len() - 1].curtain.unwrap().tip == 0.0, "{:?}", fr.iter().map(|l| l.curtain.unwrap().tip).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn let_go_too_early_it_comes_down_the_same_way() {
+        let mut m = up();
+        m.surface(true);
+        m.grab(200, 1590, 0);
+        (1..=40u64).for_each(|k| {
+            m.moved(200, 1590 - 2 * k as i32, k * 20 * MS);
+        });
+        m.advance(800 * MS);
+        let mut was = m.look();
+        assert!(!was.curtain.unwrap().whole() && !m.release(804 * MS) && m.went_back());
+        let fr = frames(&mut m, 804 * MS);
+        for l in &fr {
+            // (it was on its way up: it gives by a hair, and turns round)
+            assert!(line(&was).iter().zip(line(l)).all(|(a, b)| b - a > -4.0), "only down: {:?}", l.curtain);
+            was = *l;
+        }
+        assert!(m.shows_app() && fr.len() <= 24 && fr[fr.len() - 1].curtain.unwrap().whole(), "the page itself, after {}", fr.len());
+    }
+
+    /// Out of the edge it comes the way it goes, backwards: from rest, and it does not creep at the foot of the glass either.
+    #[test]
+    fn it_comes_down_as_it_goes_up() {
+        let mut m = Motion::falling(1, 0);
+        m.surface(true);
+        let mut was = m.look();
+        let fr = frames(&mut m, 0);
+        for l in &fr {
+            assert!(goes(&was, l) < 200.0 && line(&was).iter().zip(line(l)).all(|(a, b)| b - a > -0.05), "{:?}", l.curtain);
+            was = *l;
+        }
+        assert!(m.shows_app() && fr.len() <= 26 && fr[0].curtain.unwrap().tip < 12.0 && creeps(&fr[2..]) <= 3, "{:?}", fr.iter().map(|l| l.curtain.unwrap().tip).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_curtain_is_caught_and_turned_round_like_any_window() {
+        // it falls out of the edge; a finger at the foot takes it on its way, and throws it up again
+        let mut m = Motion::falling(1, 0);
+        m.surface(true);
+        let mut last = 0.0;
+        for k in 1..=5u64 {
+            let was = m.look();
+            m.advance(k * PERIOD);
+            last = goes(&was, &m.look());
+        }
+        let (t, was) = (5 * PERIOD, m.look());
+        m.grab(360, 1590, t);
+        assert_eq!(m.moved(360, 1580, t + 4 * MS), Edge::Began);
+        m.advance(6 * PERIOD);
+        assert!(goes(&was, &m.look()) <= last * 1.5 + 3.0, "{last}, then {}", goes(&was, &m.look()));
+        m.advance(60 * PERIOD);
+        assert!((m.look().curtain.unwrap().tip - WHOLE).abs() < 3.0, "it comes to where that finger has it: {:?}", m.look().curtain);
+        (1..=6).for_each(|k| {
+            m.moved(360, 1580 - 40 * k, 60 * PERIOD + k as u64 * 8 * MS);
+        });
+        assert!(m.release(60 * PERIOD + 52 * MS));
+        // thrown up, a finger comes down on it: it is taken from where it is, and moves with that
+        let from = 60 * PERIOD + 52 * MS;
+        (1..=4).for_each(|k| {
+            m.advance(from + k * PERIOD);
+        });
+        let (t, was) = (from + 4 * PERIOD, m.look());
+        let tip = was.curtain.unwrap().tip;
+        assert!(tip > 300.0 && tip < H as f32 - 60.0, "{tip}");
+        let mut beside = m;
+        assert!(!beside.take(360, tip as i32 + 40, t) && beside.home, "under it the finger is Home's");
+        assert!(m.take(360, tip as i32 / 2, t) && !m.home && goes(&was, &m.look()) < 0.1);
+        m.advance(t + 60 * PERIOD);
+        let held = m.look().curtain.unwrap().tip;
+        assert!((held - tip).abs() < 1.0, "it stays where it was taken: {held} for {tip}");
+        m.moved(360, tip as i32 / 2 + 100, t + 61 * PERIOD);
+        m.advance(t + 80 * PERIOD);
+        assert!((m.look().curtain.unwrap().tip - held - 100.0).abs() < 1.0, "one to one");
+        assert_eq!(m.touch(0, 0, false, t + 81 * PERIOD), Edge::Let { home: false });
+        frames(&mut m, t + 81 * PERIOD);
+        assert!(m.shows_app());
+        // turned round by a tap on what it is of, at any moment: no jump, its speed goes on, and it arrives
+        for at in [1u64, 3, 6, 10, 14] {
+            for home in [true, false] {
+                let mut m = if home { let mut m = up(); m.surface(true); m.retarget(true, false, 0); m } else { let mut m = Motion::falling(1, 0); m.surface(true); m };
+                (1..=at).for_each(|k| {
+                    m.advance(k * PERIOD);
+                });
+                let (was, v) = (m.look(), m.speed().cy);
+                m.retarget(!home, false, at * PERIOD);
+                assert!(goes(&was, &m.look()) < 0.1 && (m.speed().cy - v).abs() < 0.01 * v.abs() + 1.0, "{at} {home}");
+                let fr = frames(&mut m, at * PERIOD);
+                let end = fr[fr.len() - 1].curtain.unwrap();
+                assert!(fr.len() <= 38 && if home { end.whole() } else { end.tip == 0.0 }, "{at} {home}: {}", fr.len());
+            }
+        }
+        // the sign Home may have for it is not where it goes
+        let mut m = up();
+        m.sign_at(Some(TILES[1]));
+        assert!(!m.at_home && m.look().hole.is_none());
+    }
+
+    /// At speed it is more of a tongue, softly: that never steps, and there is nothing of it at rest.
+    #[test]
+    fn at_speed_it_is_more_of_a_tongue() {
+        let mut m = up();
+        m.surface(true);
+        m.retarget(true, false, 0);
+        let more: Vec<f32> = frames(&mut m, 0).iter().map(|l| l.curtain.unwrap().more).collect();
+        assert!(more.iter().fold(0.0f32, |a, b| a.max(*b)) > 6.0 && more.iter().all(|m| *m < 20.0), "{more:?}");
+        assert!(more[0] < 3.0 && more.windows(2).all(|w| (w[1] - w[0]).abs() < 3.0), "{more:?}");
+        let mut still = up();
+        still.advance(500 * MS);
+        assert_eq!(still.look().curtain.unwrap().more, 0.0);
+    }
+
+    // ---- when its frames are drawn
+
+    #[test]
+    fn frames_are_read_on_the_panels_grid_however_late_the_loop_wakes() {
+        let (budget, least, vsync) = (PERIOD / 2, PERIOD / 4, 3 * MS);
+        let (mut steady, mut jittery) = (Motion::opening(1, TILES[4], MS), Motion::opening(1, TILES[4], MS));
+        // woken up to 4 ms late (poll_runtime, the touches, the band before motion_tick)
+        let jitter = [0u64, 3_100_000, 700_000, 3_900_000, 1_200_000, 2_400_000, 0, 4_000_000];
+        let mut shown = Vec::new();
+        for k in 0..18usize {
+            let due = |m: &Motion| m.draw_deadline(MS).unwrap();
+            let (a, b) = (due(&steady), due(&jittery));
+            let at_a = steady.frame_at(a, PERIOD, least, Some(vsync));
+            let at_b = jittery.frame_at(b + jitter[k % jitter.len()], PERIOD, least, Some(vsync + 7 * PERIOD));
+            assert_eq!(at_a, at_b, "frame {k}: the same refresh");
+            assert_eq!((at_a - vsync) % PERIOD, 0, "on the panel's refreshes");
+            steady.advance(at_a);
+            jittery.advance(at_b);
+            assert_eq!(steady.look(), jittery.look(), "frame {k}: the same place");
+            steady.painted(at_a, PERIOD, budget);
+            jittery.painted(at_b, PERIOD, budget);
+            shown.push(at_a);
+        }
+        assert!(shown.windows(2).all(|w| w[1] - w[0] == PERIOD), "an even period apart: {shown:?}");
+        let last = shown[shown.len() - 1];
+        // the next frame is drawn the budget before the refresh after it
+        assert_eq!(steady.draw_deadline(0), Some(last + PERIOD - budget));
+        // a frame the loop reaches too late for its refresh is read at the next, still on the grid
+        assert_eq!(steady.frame_at(last + PERIOD - least + 1, PERIOD, least, None), last + 2 * PERIOD);
+        // Display held the buffer: tried again a millisecond later, for the same refresh
+        steady.retry_at(last + PERIOD - budget);
+        assert_eq!(steady.draw_deadline(0), Some(last + PERIOD - budget + MS));
+        assert_eq!(steady.frame_at(last + PERIOD - budget + MS, PERIOD, least, None), last + PERIOD);
+        // the first frame of an open already moves: it is read at the refresh it is shown on
+        let mut m = Motion::opening(1, TILES[4], 10 * MS);
+        let at = m.frame_at(10 * MS, PERIOD, least, Some(vsync));
+        assert!(at >= 10 * MS + least && at < 10 * MS + least + PERIOD);
+        m.advance(at);
+        assert!(m.look().w() > TILES[4].w as f32);
+        // an app standing whole needs no frame (a finger resting in the strip): only its press
+        let mut m = opened();
+        assert_eq!(m.draw_deadline(0), None);
+        m.grab(300, 1580, 5 * MS);
+        assert_eq!(m.draw_deadline(6 * MS), Some(5 * MS + PENDING_MAX));
     }
 
     #[test]
     fn the_movement_after_a_release_keeps_a_frame_a_refresh() {
-        let tile = Tile { x: 368, y: 1300, w: 328, h: 160 };
-        let mut m = Motion::opened(1, tile, 0);
+        let mut m = Motion::opened(1, TILES[4], 0);
         m.grab(360, 1590, 0);
         // the drag draws on its own grid, from its first frame
-        m.moved(360, 1500, 3_000_000);
-        let first = m.frame_at(3_000_000, PERIOD, PERIOD / 8, None);
+        m.moved(360, 1500, 3 * MS);
+        let first = m.frame_at(3 * MS, PERIOD, PERIOD / 8, None);
         m.advance(first);
         m.painted(first, PERIOD, PERIOD / 2);
         // let go 87 ms later, at no particular point of that grid
@@ -2328,265 +3017,70 @@ mod tests {
     }
 
     #[test]
-    fn frames_are_read_on_the_panels_grid_however_late_the_loop_wakes() {
-        // (the spring used to be read whenever the loop reached motion_tick, which wandered by
-        // milliseconds from frame to frame)
-        let tile = Tile { x: 368, y: 1300, w: 328, h: 160 };
-        let budget = PERIOD / 2;
-        let least = PERIOD / 4;
-        let vsync = 3_000_000;
-        let mut steady = Motion::opening(1, tile, 1_000_000);
-        let mut jittery = Motion::opening(1, tile, 1_000_000);
-        // woken up to 4 ms late (poll_runtime, the touches, the band before motion_tick)
-        let jitter = [0u64, 3_100_000, 700_000, 3_900_000, 1_200_000, 2_400_000, 0, 4_000_000];
-        let mut shown = Vec::new();
-        for k in 0..24usize {
-            let due = |m: &Motion| m.draw_deadline(1_000_000).unwrap();
-            let (a, b) = (due(&steady), due(&jittery));
-            let at_a = steady.frame_at(a, PERIOD, least, Some(vsync));
-            let at_b = jittery.frame_at(b + jitter[k % jitter.len()], PERIOD, least, Some(vsync + 7 * PERIOD));
-            assert_eq!(at_a, at_b, "frame {k}: the same refresh");
-            assert_eq!((at_a - vsync) % PERIOD, 0, "on the panel's refreshes");
-            steady.advance(at_a);
-            jittery.advance(at_b);
-            assert_eq!(steady.p, jittery.p, "frame {k}: the same position");
-            steady.painted(at_a, PERIOD, budget);
-            jittery.painted(at_b, PERIOD, budget);
-            shown.push(at_a);
-        }
-        assert!(shown.windows(2).all(|w| w[1] - w[0] == PERIOD), "an even period apart: {shown:?}");
-        // the next frame is drawn the budget before the refresh after it
-        assert_eq!(steady.draw_deadline(0), Some(shown[23] + PERIOD - budget));
-        // a frame the loop reaches too late for its refresh is read at the next, still on the grid
-        let late = shown[23] + PERIOD - least + 1;
-        assert_eq!(steady.frame_at(late, PERIOD, least, None), shown[23] + 2 * PERIOD);
-        // Display held the buffer: tried again a millisecond later, for the same refresh
-        steady.retry_at(shown[23] + PERIOD - budget);
-        assert_eq!(steady.draw_deadline(0), Some(shown[23] + PERIOD - budget + 1_000_000));
-        assert_eq!(steady.frame_at(shown[23] + PERIOD - budget + 1_000_000, PERIOD, least, None), shown[23] + PERIOD);
-        // the first frame of an open already moves: it is read at the refresh it is shown on
-        let mut m = Motion::opening(1, tile, 10_000_000);
-        let at = m.frame_at(10_000_000, PERIOD, least, Some(vsync));
-        assert!(at >= 10_000_000 + least && at < 10_000_000 + least + PERIOD);
-        m.advance(at);
-        assert!(m.p > 0.0);
-    }
-
-    /// The window's foot, the finger's row less where its rise counts from: they stay together.
-    fn foot(m: &Motion) -> i32 {
-        let r = m.look(16).rect;
-        r.y + r.h
-    }
-
-    #[test]
-    fn first_move_and_velocity_survive_release() {
-        // (rewritten for the window that follows the finger as iPhone's does: the foot under
-        // the finger, not a crop rising from the tile's path)
-        let mut m = opened();
-        m.grab(359, 1590, 0);
-        m.moved(359, 1584, 1_000_000);
-        assert!(!m.dragging(), "inside the slop");
-        m.moved(359, 1580, 2_000_000);
-        m.advance(2_000_000);
-        // past the slop, 2 rows of rise: the foot is 2 rows up
-        assert_eq!(foot(&m), H - 2);
-        m.moved(359, 1460, 16_000_000);
-        m.advance(16_000_000);
-        assert_eq!(foot(&m), H - 122);
-        assert!(!m.release(18_000_000) || m.goal == 0.0);
-        assert_eq!(m.goal, 0.0);
-        // it goes on at the finger's speed and lands in the tile, never back up
-        let fr = rects(&mut m, 18_000_000);
-        let (last, done) = *fr.last().unwrap();
-        assert!(done && last == m.tile && m.landed(), "{fr:?}");
-    }
-
-    #[test]
-    fn frame_deadlines_do_not_drift_to_the_service_poll() {
-        // (the grid is now the panel's refreshes, a frame drawn the budget before each)
-        let mut m = Motion::opening(1, Tile::fallback(), 0);
-        let (period, budget) = (16_666_667, 8_000_000);
-        assert_eq!(m.draw_deadline(0), Some(0));
-        let at = m.frame_at(0, period, 4_000_000, Some(period));
-        assert_eq!(at, period);
-        m.painted(at, period, budget);
-        assert_eq!(m.draw_deadline(16_000_000), Some(2 * period - budget));
-        // woken a millisecond late: the same refresh, and the next wake stays on the grid
-        let at = m.frame_at(2 * period - budget + 1_000_000, period, 4_000_000, None);
-        assert_eq!(at, 2 * period);
-        m.painted(at, period, budget);
-        assert_eq!(m.draw_deadline(0), Some(3 * period - budget));
-        // woken frames late: the next refresh it can make
-        let at = m.frame_at(4 * period + 500_000, period, 4_000_000, None);
-        assert_eq!(at, 5 * period);
-        m.painted(at, period, budget);
-        assert_eq!(m.draw_deadline(0), Some(6 * period - budget));
-        // an app standing whole needs no frame (a finger resting in the strip): only its press
-        let mut m = opened();
-        assert_eq!(m.draw_deadline(0), None);
-        m.grab(300, 1580, 5 * MS);
-        assert_eq!(m.draw_deadline(6 * MS), Some(5 * MS + PENDING_MAX));
-    }
-
-    /// The window's four edges.
-    fn edges(r: Tile) -> [i32; 4] {
-        [r.x, r.y, r.x + r.w, r.y + r.h]
-    }
-    fn step(a: Tile, b: Tile) -> i32 {
-        edges(a).iter().zip(edges(b)).map(|(p, q)| (p - q).abs()).max().unwrap()
-    }
-
-    #[test]
-    fn an_app_closing_that_is_opened_again_turns_back_without_a_jump() {
-        for tile in TILES {
-            let mut m = Motion::opened(1, tile, 0);
-            let at = swipe(&mut m, 10, 12, 16_666_667);
-            assert_eq!(m.goal, 0.0);
-            // two frames into the close, its tile is tapped
-            let mut t = at;
-            let mut rs = vec![m.look(16).rect];
-            for _ in 0..2 {
-                t += PERIOD;
-                m.advance(t);
-                rs.push(m.look(16).rect);
+    fn a_frame_that_takes_most_of_a_refresh_still_makes_every_one() {
+        // the runtime's loop with two surfaces (moving.rs `motion_tick`): a frame is begun when it is
+        // due and the other surface is free, which it is once the last one shows; it takes its `cost`, the
+        // first `first`, and Display 2 ms more to have it ready for the refresh. The refreshes they are shown
+        // on, the first of them begun at any moment of one:
+        const SHOWS: u64 = 2 * MS;
+        let shown = |first: u64, cost: u64, held: bool, from: u64, pace: &dyn Fn(u64, u64, bool) -> (u64, u64)| -> Vec<u64> {
+            let mut m = Motion::opening(1, TILES[1], 0);
+            let (mut now, mut free, mut takes, mut out) = (from, 0, 8 * MS, Vec::new());
+            for n in 0..12 {
+                now = m.draw_deadline(now).unwrap().max(now).max(free) + 200_000;
+                let at = m.frame_at(now, PERIOD, pace(PERIOD, takes + SHOWS, held).1, Some(PERIOD));
+                takes = if n == 0 { first } else { cost };
+                now += takes;
+                let done = now + SHOWS;
+                let real = if done <= at { at } else { at + (done - at).div_ceil(PERIOD) * PERIOD };
+                m.painted(real, PERIOD, pace(PERIOD, takes + SHOWS, held).0);
+                free = real;
+                out.push(real / PERIOD);
             }
-            let speed = step(rs[1], rs[2]);
-            m.retarget(1.0, false, t);
-            assert_eq!((m.goal, m.went_back(), m.landed()), (1.0, false, false));
-            // it goes on the way it was going for a moment, turning, never jumping
-            t += PERIOD;
-            m.advance(t);
-            let first = step(rs[2], m.look(16).rect);
-            assert!(first <= speed + 4, "no jump: {first} after a step of {speed}");
-            let fr = rects(&mut m, t);
-            assert_eq!(fr.last().unwrap().0, Tile { x: 0, y: 0, w: W, h: H }, "it opens again: {fr:?}");
-            assert!(m.shows_app());
-        }
-    }
-
-    #[test]
-    fn a_turn_between_frames_starts_from_the_last_frames_time() {
-        // A frame is read at the refresh it is shown on, ahead of the loop's clock: a turn
-        // (`home`, the band held, the tile tapped again) taken before that refresh starts the
-        // new spring from it, exactly as a turn taken at that refresh would.
-        let tile = TILES[2];
-        let shown = 5 * PERIOD;
-        let mut a = Motion::opening(1, tile, 0);
-        a.advance(shown);
-        let mut b = a;
-        a.retarget(0.0, true, shown - 12_000_000);
-        b.retarget(0.0, true, shown);
-        for k in 1..=4u64 {
-            a.advance(shown + k * PERIOD);
-            b.advance(shown + k * PERIOD);
-            assert_eq!(a.p, b.p, "frame {k}");
-        }
-    }
-
-    #[test]
-    fn a_band_hold_closes_on_the_close_spring_into_the_tile() {
-        for tile in TILES {
-            let mut m = Motion::closing(1, tile, 0);
-            assert!(m.goal == 0.0 && m.p == 1.0 && !m.shows_app());
-            let fr = frames(&mut m, 0);
-            assert!(m.landed() && fr.iter().all(|&(p, _)| p >= 0.0), "{fr:?}");
-            // from rest: the first frame barely moves
-            assert!(1.0 - fr[0].0 < 0.05, "{fr:?}");
-            assert!(fr.len() <= 36, "{} frames", fr.len());
-            assert!((NUDGE_LEAST..=NUDGE_MOST).contains(&m.nudge()));
-        }
-        // an opening caught by it turns back from where it is, at its speed
-        let mut m = Motion::opening(1, TILES[1], 0);
-        for k in 1..=5u64 {
-            m.advance(k * PERIOD);
-        }
-        let (p, was) = (m.p, m.velocity());
-        assert!(was > 0.0);
-        m.retarget(0.0, true, 5 * PERIOD);
-        m.advance(6 * PERIOD);
-        assert!(m.p > p, "still going up a moment: {p} then {}", m.p);
-        let fr = frames(&mut m, 6 * PERIOD);
-        assert!(m.landed(), "{fr:?}");
-    }
-
-    #[test]
-    fn the_cut_edges_never_step_against_the_way_they_move() {
-        // each edge is its true place rounded, so it never steps back a pixel while the true
-        // edge moves on (the right edge was round(x) + round(w))
-        for tile in TILES.iter().copied().chain([Tile::fallback()]) {
-            let right = |p: f32| tile.x as f32 * (1.0 - p) + W as f32 * (tile.w as f32 / W as f32 + (1.0 - tile.w as f32 / W as f32) * p);
-            let mut was = tile.at(0.0);
-            assert_eq!((was.x, was.y, was.w, was.h), (tile.x, tile.y, tile.w, tile.h));
-            for k in 1..=2000 {
-                let (p0, p) = ((k - 1) as f32 / 2000.0, k as f32 / 2000.0);
-                let r = tile.at(p);
-                assert!(r.x <= was.x && r.y.abs() <= was.y.abs(), "the top left goes to the glass's corner: {k}");
-                assert!(((r.x + r.w) - was.x - was.w) as f32 * (right(p) - right(p0)) >= 0.0, "the right edge: {k}");
-                assert!(((r.y + r.h) - was.y - was.h) as f32 * (tile.foot_at(p) - tile.foot_at(p0)) >= 0.0, "the foot: {k}");
-                assert!(((r.y + r.h) as f32 - tile.foot_at(p)).abs() <= 0.5 + 1e-3, "the foot where it is: {k}");
-                was = r;
-            }
-            assert_eq!((was.x, was.y, was.w, was.h), (0, 0, W, H));
-        }
-    }
-
-    #[test]
-    fn the_path_as_a_card_is_the_path() {
-        // a window caught on its way open is taken from exactly where it is drawn
-        for tile in TILES.iter().copied().chain([Tile::fallback(), Tile { x: 24, y: 1420, w: 328, h: 160 }]) {
-            for k in 0..=200 {
-                let p = k as f32 / 200.0;
-                assert!(step(Card::path(tile, p).rect(tile), tile.at(p)) <= 1, "{tile:?} at {p}");
-            }
-            assert_eq!(Card::of(tile).rect(tile), tile);
-            assert_eq!(Card::FULL.rect(tile), Tile { x: 0, y: 0, w: W, h: H });
-        }
-    }
-
-    /// Home's list says how round its tiles are; the window is cut from that corner at the tile
-    /// to the glass's at full size, by the same part of the way as its size.
-    #[test]
-    fn the_cut_goes_from_the_tiles_own_corner_to_the_glasss_with_the_size() {
-        let list = "ground 0xFFFFFFFF\ncorner 46\n/apps/settings 24 1270 332 162\n";
-        assert_eq!(corner_of(list), Some(46));
-        assert_eq!(corner_of("ground 0xFFFFFFFF\n/apps/settings 24 1270 332 162\n"), None, "an older Home's list");
-        assert_eq!(Tile::from_home(list, |p| p == "/apps/settings"), Some(Tile { x: 24, y: 1270, w: 332, h: 162 }));
-        let tile = Tile { x: 24, y: 1270, w: 332, h: 162 };
-        let mut was = tile.cut_corner(tile.at(0.0), 0.0, 46);
-        assert_eq!(was, 46);
-        for k in 1..999 {
-            let p = k as f32 / 1000.0;
-            let c = tile.cut_corner(tile.at(p), p, 46);
-            assert!(c >= was && c - was <= 1 && c <= SCREEN_CORNER, "{p}: {was} then {c}");
-            was = c;
-        }
-        assert_eq!(was, SCREEN_CORNER);
-        assert_eq!(tile.cut_corner(tile.at(1.0), 1.0, 46), 0, "at rest the app is not cut");
-        // a tile rounder than the glass goes down to it as smoothly
-        assert_eq!(tile.cut_corner(tile.at(0.0), 0.0, 60), 60);
-        assert_eq!(tile.cut_corner(tile.at(0.5), 0.5, 60), 54);
-    }
-
-    #[test]
-    fn the_cut_is_never_rounder_than_the_glass() {
-        assert_eq!(SCREEN_CORNER, 48);
-        for tile in TILES.iter().copied().chain([Tile::fallback()]) {
-            let mut was = 0;
-            for k in 0..=1000 {
-                let p = k as f32 / 1000.0;
-                let c = tile.cut_corner(tile.at(p), p, 16);
-                if p < 0.999 {
-                    assert!((16..=SCREEN_CORNER).contains(&c) && c >= was, "{p}: {c}");
-                    was = c;
-                } else {
-                    assert_eq!(c, 0);
+            out
+        };
+        let every = |s: &[u64]| s.windows(2).all(|w| w[1] - w[0] == 1);
+        for from in (0..16).map(|k| k * MS) {
+            for cost in [2 * MS, 7 * MS, 8 * MS + 600_000, 11 * MS, 13 * MS] {
+                for first in [cost, 11 * MS] {
+                    for held in [false, true] {
+                        let s = shown(first, cost, held, from, &pace);
+                        assert!(every(&s), "{first}, then {cost} ns, under a finger {held}, begun at {from}: {s:?}");
+                    }
                 }
             }
         }
-        // a small tile keeps its own corner
-        let t = Tile { x: 24, y: 160, w: 672, h: 330 };
-        assert_eq!(t.cut_corner(t.at(0.0), 0.0, 16), 16);
+        let shown = |cost: u64, held: bool, pace: &dyn Fn(u64, u64, bool) -> (u64, u64)| shown(cost, cost, held, 0, pace);
+        // (as it was: 12.5 ms ahead, whatever it takes)
+        let was = |period: u64, _: u64, _: bool| (period * 3 / 4, period / 4);
+        assert!(every(&shown(9 * MS, false, &was)[1..]) && shown(13 * MS, false, &was).windows(2).skip(1).all(|w| w[1] - w[0] == 2));
+        // under a finger a cheap frame is begun late, from the finger's newest place
+        assert!(pace(PERIOD, 3 * MS, true).0 < pace(PERIOD, 3 * MS, false).0);
+        assert!([0, 5 * MS, 40 * MS].iter().all(|&t| [true, false].iter().all(|&h| { let (b, l) = pace(PERIOD, t, h); l < b && b < PERIOD })));
     }
+
+    // ---- the sign on Home
+
+    #[test]
+    fn the_sign_home_shows_now_is_the_one_the_app_goes_to() {
+        let list = "ground 0xff1b1a1f\n/apps/notes 24 160 672 330\n/apps/music 368 1300 328 160\n/apps/maps 24 -400 328 330\n/apps/bad 1 2 three 4\n";
+        let music = Tile::from_home(list, |p| p == "/apps/music").unwrap();
+        assert_eq!((music.x, music.y, music.w, music.h), (368, 1300, 328, 160));
+        // scrolled away: not off the glass, to the middle
+        assert!(Tile::from_home(list, |p| p == "/apps/maps").is_none());
+        assert!(Tile::from_home(list, |p| p == "/apps/bad").is_none());
+        // Home's last row, 160 of its 332 px to be seen: into it, not into the middle
+        assert_eq!(Tile::from_home("/apps/last 364 1440 332 332\n", |_| true), Some(Tile { x: 364, y: 1440, w: 332, h: 332 }));
+        assert!(Tile::from_home("/apps/gone 364 1530 332 332\n", |_| true).is_none());
+        assert!(Tile::from_home(list, |p| p == "/apps/compass").is_none());
+        assert!(Tile::from_home("", |_| true).is_none());
+        // Home's ground, from the first line
+        assert_eq!(ground_of(list), Some(0xff1b1a1f));
+        assert_eq!(ground_of("/apps/notes 24 160 672 330\n"), None);
+        assert_eq!(ground_of("ground nothing\n"), None);
+    }
+
+    // ---- recognition: what is a swipe, and where it goes
 
     #[test]
     fn a_batch_of_touches_is_spread_back_at_the_controllers_pace() {
@@ -2645,19 +3139,6 @@ mod tests {
     }
 
     #[test]
-    fn diagonal_recognition_never_adds_travel() {
-        let mut m = opened();
-        m.grab(359, 1580, 0);
-        assert_eq!(m.moved(365, 1574, 10_000_000), Edge::Began);
-        assert!(m.dragging());
-        m.advance(10_000_000);
-        assert_eq!(m.look(16).rect, Tile { x: 0, y: 0, w: W, h: H }, "no jump at recognition");
-        m.moved(365, 1571, 14_000_000);
-        m.advance(14_000_000);
-        assert_eq!(foot(&m), H - 3);
-    }
-
-    #[test]
     fn crossing_the_hysteresis_sideways_refuses_the_gesture() {
         // (was crossing_slop_horizontally_refuses_the_gesture: 18 px across is now still
         // undecided, as a thumb rolling before it rises; past 20 px flat it is the app's)
@@ -2665,24 +3146,12 @@ mod tests {
         m.grab(359, 1580, 0);
         assert_eq!(m.moved(377, 1578, 10_000_000), Edge::Kept, "18 px across: still undecided");
         assert_eq!(m.moved(382, 1578, 14_000_000), Edge::Hand { origin: (359, 1580) });
-        assert!(!m.has_contact() && m.shows_app() && m.goal == 1.0);
+        assert!(!m.has_contact() && m.shows_app() && !m.home);
         // a rolled thumb, 18 px across and then up at 70 degrees from straight up: the gesture
         let mut m = opened();
         m.grab(359, 1580, 0);
         m.moved(377, 1578, 10_000_000);
         assert_eq!(m.moved(392, 1572, 14_000_000), Edge::Began, "within the edge angle window");
-    }
-
-    #[test]
-    fn a_paused_short_drag_returns_to_the_app() {
-        let mut m = opened();
-        m.grab(359, 1590, 0);
-        m.moved(359, 1500, 20_000_000);
-        assert_eq!(m.touch(359, 1500, false, 220_000_000), Edge::Let { home: false });
-        assert_eq!(m.goal, 1.0);
-        let fr = rects(&mut m, 220_000_000);
-        assert_eq!(fr.last().unwrap().0, Tile { x: 0, y: 0, w: W, h: H });
-        assert!(m.shows_app());
     }
 
     #[test]
@@ -2693,7 +3162,7 @@ mod tests {
         assert_eq!(m.moved(302, 1582, 8_000_000), Edge::Kept);
         assert_eq!(m.pending_origin(), Some((300, 1580)));
         assert_eq!(m.touch(302, 1582, false, 16_000_000), Edge::Hand { origin: (300, 1580) });
-        assert!(!m.has_contact() && m.goal == 1.0 && m.shows_app());
+        assert!(!m.has_contact() && !m.home && m.shows_app());
     }
 
     #[test]
@@ -2734,7 +3203,7 @@ mod tests {
             m.moved(360, 1590 - (k as i32) * 8, k * 10_000_000);
         }
         m.release(80_000_000);
-        assert_eq!(m.goal, 0.0, "a flick closes");
+        assert!(m.home, "a flick closes");
         // 40 px up over a second: goes back
         let mut m = opened();
         m.grab(360, 1590, 0);
@@ -2742,52 +3211,7 @@ mod tests {
             m.moved(360, 1590 - (k as i32) * 2, k * 50_000_000);
         }
         m.release(1_000_000_000);
-        assert_eq!(m.goal, 1.0, "a slow short drag goes back");
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn the_foot_is_under_the_finger_wherever_the_tile_is() {
-        // (was the_app_follows_the_finger_one_to_one_wherever_its_tile_is, which let a tile low
-        // on Home collapse the window into it, a 700 to 1370 px jump: now the window is a scaled
-        // screen whose foot stays under the finger down to the least scale, whatever the tile)
-        for tile in TILES.iter().copied().chain([Tile::fallback(), Tile { x: 24, y: 1420, w: 328, h: 160 }, Tile { x: 368, y: 1100, w: 328, h: 330 }]) {
-            let mut m = Motion::opened(1, tile, 0);
-            m.grab(360, 1590, 0);
-            m.moved(360, 1582, 4 * MS);
-            let mut t = 4 * MS;
-            let mut y = 1582;
-            let mut was = m.look(16).rect;
-            while y > 182 {
-                y -= 2;
-                t += 4 * MS;
-                m.moved(360, y, t);
-                m.advance(t);
-                let r = m.look(16).rect;
-                let rise = 1582 - y;
-                if rise as f32 <= 0.6 * TRAVEL {
-                    assert!((r.y + r.h - (y + H - 1582)).abs() <= 1, "{tile:?}: foot {} for the finger at {y}", r.y + r.h);
-                }
-                assert!(step(was, r) <= 4, "{tile:?}: no jump at {y}: {was:?} then {r:?}");
-                was = r;
-            }
-        }
-    }
-
-    #[test]
-    fn header_lands_with_the_app_without_moving_its_foot() {
-        let tile = Tile { x: 368, y: 80, w: 328, h: 330 };
-        let mut top = tile.y;
-        for i in 0..=100 {
-            let p = i as f32 / 100.;
-            let rect = tile.at(p);
-            let shown = Motion::land_header(rect, p);
-            assert!(shown.y <= top);
-            assert_eq!(shown.y + shown.h, rect.y + rect.h);
-            if p <= 0.35 { assert_eq!(shown, rect); }
-            if p >= FACE_GONE { assert_eq!(shown.y, 0); }
-            top = shown.y;
-        }
+        assert!(!m.home, "a slow short drag goes back");
     }
 
     #[test]
@@ -2806,82 +3230,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(morning_window))]
-    #[test]
-    fn the_point_under_the_finger_stays_under_it() {
-        for x0 in [60, 360, 660] {
-            let mut m = opened();
-            m.grab(x0, 1590, 0);
-            m.moved(x0, 1580, 4 * MS);
-            for (k, y) in [1500, 1300, 1000, 900].iter().enumerate() {
-                let t = (k as u64 + 2) * 40 * MS;
-                m.moved(x0, *y, t);
-                m.advance(t);
-                let r = m.look(16).rect;
-                let column = (x0 - r.x) * W / r.w;
-                assert!((column - x0).abs() <= 1, "{x0} at {y}: column {column}");
-            }
-        }
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn the_card_follows_the_finger_sideways() {
-        // slowly: one to one
-        let mut m = opened();
-        m.grab(360, 1590, 0);
-        m.moved(360, 1500, 400 * MS);
-        m.advance(400 * MS);
-        let was = m.card.cx;
-        for k in 1..=20 {
-            m.moved(360 + 5 * k, 1500, 400 * MS + k as u64 * 40 * MS);
-        }
-        m.advance(1300 * MS);
-        assert!((m.card.cx - was - 100.0).abs() <= 1.0, "{}", m.card.cx - was);
-        // during a flick up at 12000 px a second: 0.3 of it
-        let mut m = opened();
-        m.grab(360, 1590, 0);
-        let mut t = 0;
-        let mut y = 1590;
-        for _ in 0..6 {
-            t += 4 * MS;
-            y -= 48;
-            m.moved(360, y, t);
-        }
-        m.advance(t);
-        let was = m.card.cx;
-        t += 4 * MS;
-        y -= 48;
-        m.moved(460, y, t);
-        m.advance(t);
-        assert!((m.card.cx - was - 30.0).abs() <= 2.0, "{}", m.card.cx - was);
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn pushing_down_grows_the_card_about_its_centre() {
-        let mut m = opened();
-        m.grab(360, 1390 + EDGE, 0);
-        m.moved(360, 1390 + EDGE - 10, 4 * MS);
-        m.moved(360, 1390 + EDGE + 190, 200 * MS);
-        m.advance(200 * MS);
-        assert!(m.card.s > 1.0 && m.card.s <= 1.05, "{}", m.card.s);
-        assert!((m.card.cx - 360.0).abs() <= 1.0 && m.card.cy > 800.0);
-        assert!(foot(&m) > H);
-        // let go, it comes back to its place, never smaller than the glass
-        assert!(!m.release(220 * MS));
-        let mut t = 220 * MS;
-        loop {
-            t += PERIOD;
-            let done = m.advance(t);
-            assert!(m.card.s >= 1.0 - 1e-6, "{}", m.card.s);
-            if done {
-                break;
-            }
-        }
-        assert!(m.shows_app());
-    }
-
     #[test]
     fn a_thumbs_swipe_that_slows_before_it_lifts_closes() {
         // 140 logical px in 300 ms, easing out to a stop: closes
@@ -2893,7 +3241,7 @@ mod tests {
             m.moved(360, 1590 - (280.0 * f) as i32, k * 8_000_000);
         }
         m.release(380_000_000);
-        assert_eq!(m.goal, 0.0);
+        assert!(m.home);
         // up, then back down on the way out: stays
         let mut m = opened();
         m.grab(360, 1590, 0);
@@ -2901,416 +3249,14 @@ mod tests {
             m.moved(360, *y, 16_000_000 * (k as u64 + 1));
         }
         m.release(110_000_000);
-        assert_eq!(m.goal, 1.0);
+        assert!(!m.home);
     }
+
     #[test]
     fn a_swipe_can_begin_34_points_above_the_bottom() {
         assert_eq!(EDGE, 112);
     }
 
-    /// A swipe up from the foot: `steps` moves of `dy` device px, `dt` ns apart, then let go.
-    fn swipe(m: &mut Motion, steps: u64, dy: i32, dt: u64) -> u64 {
-        m.grab(360, 1590, 0);
-        for k in 1..=steps {
-            m.moved(360, 1590 - k as i32 * dy, k * dt);
-        }
-        let at = steps * dt + 4_000_000;
-        m.release(at);
-        at
-    }
-    /// Frames of 60 a second from `from` until the movement is over: each p, and whether the
-    /// frame was the last.
-    fn frames(m: &mut Motion, from: u64) -> Vec<(f32, bool)> {
-        let mut out = Vec::new();
-        for i in 1..200u64 {
-            let done = m.advance(from + i * 16_666_667);
-            out.push((m.p, done));
-            if done {
-                break;
-            }
-        }
-        out
-    }
-    /// The same, each frame's window.
-    fn rects(m: &mut Motion, from: u64) -> Vec<(Tile, bool)> {
-        let mut out = Vec::new();
-        for i in 1..200u64 {
-            let done = m.advance(from + i * 16_666_667);
-            out.push((m.look(16).rect, done));
-            if done {
-                break;
-            }
-        }
-        out
-    }
-    const TILES: [Tile; 4] = [
-        // a full tile at the top, a half one in the middle, a quarter (a row) at the foot, and
-        // a half one scrolled half under the top of the glass
-        Tile { x: 24, y: 160, w: 672, h: 330 },
-        Tile { x: 24, y: 700, w: 328, h: 330 },
-        Tile { x: 368, y: 1300, w: 328, h: 160 },
-        Tile { x: 368, y: -120, w: 328, h: 330 },
-    ];
-    // ---- the morning's window (the default; round four's card: --cfg swipe_card)
-
-    #[cfg(morning_window)]
-    #[test]
-    fn the_window_follows_the_finger_one_to_one_wherever_its_tile_is() {
-        for tile in [Tile { x: 24, y: 160, w: 672, h: 330 }, Tile { x: 368, y: 1300, w: 328, h: 160 }, Tile::fallback()] {
-            let mut m = Motion::opened(1, tile, 0);
-            m.grab(360, 1590, 0);
-            m.moved(360, 1582, 8_000_000);
-            for (k, y) in [1500, 1300, 1000, 700].iter().enumerate() {
-                m.moved(360, *y, 16_000_000 * (k as u64 + 2));
-                let rise = m.tile.rise_at(m.p);
-                let want = (1582 - y) as f32;
-                // one to one down to HELD_SOFT of its way; from there it gives way less and less,
-                // never into its tile under the finger
-                if m.p > HELD_SOFT + 1e-3 {
-                    assert!((rise - want).abs() < 0.5, "tile {:?}: rise {rise} for {want}", (tile.y, tile.h));
-                } else {
-                    assert!(m.p > HELD_LEAST && rise <= want + 0.5, "tile {:?}: p {}", (tile.y, tile.h), m.p);
-                }
-            }
-        }
-    }
-    #[cfg(morning_window)]
-    #[test]
-    fn the_window_lands_exactly_in_its_tile_and_never_past_it() {
-        for tile in TILES {
-            for (steps, dy, dt) in [(4u64, 60, 12_000_000u64), (20, 14, 16_000_000), (40, 12, 30_000_000)] {
-                let mut m = Motion::opened(1, tile, 0);
-                let at = swipe(&mut m, steps, dy, dt);
-                assert_eq!(m.goal, 0.0);
-                let fr = frames(&mut m, at);
-                let (last, done) = *fr.last().unwrap();
-                assert!(done && last == 0.0 && m.landed(), "lands: {fr:?}");
-                assert!(fr.iter().all(|&(p, _)| p >= 0.0), "never smaller than its tile: {fr:?}");
-                // the frame it lands on is the first at its tile
-                assert_eq!(fr.iter().position(|&(p, _)| p == 0.0), Some(fr.len() - 1));
-                assert_eq!(m.look(16).rect, tile, "its exact place");
-                // a close takes about as long as iPhone's: under half a second from the release
-                assert!(fr.len() <= 30, "{} frames", fr.len());
-            }
-        }
-    }
-    #[cfg(morning_window)]
-    #[test]
-    fn the_window_keeps_the_fingers_speed_into_its_tile_without_a_leap() {
-        for tile in TILES {
-            let mut m = Motion::opened(1, tile, 0);
-            m.grab(360, 1590, 0);
-            let mut last = m.p;
-            let mut step = 0.0f32;
-            for k in 1..=10u64 {
-                m.moved(360, 1590 - k as i32 * 30, k * 16_666_667);
-                step = last - m.p;
-                last = m.p;
-            }
-            m.release(10 * 16_666_667 + 2_000_000);
-            m.advance(11 * 16_666_667);
-            let first = last - m.p;
-            // as the finger did, or (under the rubber band, where the window held back) thrown
-            // on at the hand's speed, never faster than the glide's start (GLIDE_MOST)
-            let most = GLIDE_MOST * last / MIN_FLIGHT / 60.0;
-            assert!(first > 0.0 && first < (step * 2.0 + 0.01).max(most * 1.1), "the first frame after the release goes on as the finger did: {first} after {step}");
-        }
-    }
-    #[cfg(morning_window)]
-    #[test]
-    fn under_the_window_home_stays_lit_its_tile_away_and_the_window_is_the_app_alone() {
-        // the morning's window: no dimming; the tile's place Home's ground while the window is
-        // away (9 December: it showed under a short tile's window, the tile seen twice); the app
-        // alone in it while it is held, no face over it; sampled from the app's own frame
-        // (between pixels once small, motion_draw), never the half frame
-        let tile = TILES[1];
-        let mut m = Motion::opened(1, tile, 0);
-        m.ground = Some(0xffe0_dfd8);
-        m.at_home = true;
-        m.grab(360, 1590, 0);
-        for k in 1..=24u64 {
-            m.moved(360, 1590 - k as i32 * 30, k * 16_666_667);
-            let look = m.look(16);
-            assert_eq!(look.keep, 32, "Home lit");
-            assert_eq!(look.hole, (look.rect != tile).then_some(tile), "the tile's place is the ground while the window is away");
-            assert!(!look.small && !look.small_soon, "sampled whole");
-            assert_eq!(look.cover, 0, "held, the window is the app alone");
-        }
-        // let go home: the face comes over it only as it lands, and the last frame is the tile
-        let at = 25 * 16_666_667;
-        m.release(at);
-        assert_eq!(m.goal, 0.0);
-        let mut t = at;
-        let mut covers = Vec::new();
-        loop {
-            t += 16_666_667;
-            let done = m.advance(t);
-            let look = m.look(16);
-            let k = (look.rect.w as f32 / tile.w as f32).max(look.rect.h as f32 / tile.h as f32);
-            assert!(look.cover == 0 || k <= FACE_LATE, "the face only as it lands: {} at {k}", look.cover);
-            assert!(look.cover == 0 || look.cover + look.plain == 256, "never the app and the face over each other: {look:?}");
-            covers.push(look.cover);
-            if done || covers.len() > 120 {
-                assert_eq!((look.rect, look.cover, look.hole), (tile, 256, None), "it lands as the tile itself");
-                break;
-            }
-        }
-        assert!(covers.windows(2).all(|w| w[1] >= w[0]), "{covers:?}");
-        // a tap's opening still grows out of the tile's face
-        let mut o = Motion::opening(1, tile, 0);
-        o.at_home = true;
-        o.ground = Some(0xffe0_dfd8);
-        assert_eq!((o.look(16).cover, o.look(16).plain, o.look(16).hole), (256, 0, None));
-    }
-    #[cfg(morning_window)]
-    #[test]
-    fn a_window_dragged_back_down_glides_back_without_a_jump_or_a_swing() {
-        for tile in TILES {
-            // up, then back down before the finger lifts
-            let mut m = Motion::opened(1, tile, 0);
-            m.grab(360, 1590, 0);
-            let ys = [1560, 1480, 1380, 1300, 1340, 1420, 1500];
-            let mut step = 0.0f32;
-            for (k, y) in ys.iter().enumerate() {
-                let was = m.p;
-                m.moved(360, *y, 16_666_667 * (k as u64 + 1));
-                step = m.p - was;
-            }
-            let at = 16_666_667 * ys.len() as u64 + 3_000_000;
-            let before = m.p;
-            m.release(at);
-            assert_eq!(m.goal, 1.0);
-            assert!(m.went_back());
-            let fr = frames(&mut m, at);
-            // no jump: the first frame goes on at about the finger's last step, no further
-            assert!(fr[0].0 - before <= step * 1.3 + 0.005, "no jump: {before} then {} (the finger's step {step})", fr[0].0);
-            let mut was = before;
-            for &(p, _) in &fr {
-                assert!(p >= was - 1e-6 && p <= 1.0, "straight back, never past the glass: {fr:?}");
-                was = p;
-            }
-            assert_eq!(fr.last().unwrap().0, 1.0);
-            assert!(fr.len() <= 30, "back within half a second: {}", fr.len());
-            assert!(m.shows_app());
-        }
-    }
-    #[cfg(morning_window)]
-    #[test]
-    fn a_flick_flies_into_its_tile_and_is_seen_going() {
-        // a fast flick: the window is short of its tile under the finger, and let go it flies
-        // the rest on the close spring, at the hand's speed but for MIN_FLIGHT at least, each
-        // frame a smaller step than the last (the owner, 4 December: a fast swipe closed
-        // "super fast and instantaneous, not smooth at all")
-        for tile in TILES {
-            let mut m = Motion::opened(1, tile, 0);
-            let at = swipe(&mut m, 4, 60, 12_000_000);
-            assert!(m.p > HELD_LEAST && m.goal == 0.0, "{}", m.p);
-            let fr = frames(&mut m, at);
-            assert!(m.landed(), "{fr:?}");
-            let took = fr.len() as f32 / 60.0;
-            assert!(took >= MIN_FLIGHT && took < 0.45, "{took} s: {fr:?}");
-            let mut was = m.initial;
-            let mut last_step = f32::MAX;
-            for &(p, _) in &fr {
-                let step = was - p;
-                // (a throw slower than the spring's own pull, into a tile far from the finger
-                // or above the glass, picks up speed from it first, never with a leap)
-                assert!(step >= 0.0 && step <= last_step * 1.6 + 1e-4, "{tile:?}: {fr:?}");
-                last_step = step;
-                was = p;
-            }
-        }
-    }
-    #[cfg(morning_window)]
-    #[test]
-    fn the_landing_is_known_as_the_window_is_let_go() {
-        let mut codes = Vec::new();
-        for (steps, dy, dt) in [(4, 60, 12_000_000u64), (12, 40, 30_000_000)] {
-            let tile = TILES[2];
-            let mut m = Motion::opened(1, tile, 0);
-            let at = swipe(&mut m, steps, dy, dt);
-            let first = at + 16_666_667;
-            m.advance(first);
-            let (ahead, rate) = m.landing_ahead().expect("on its way to its tile");
-            let lands = first + (ahead * 1e9) as u64;
-            let mut k = 1u64;
-            while !m.advance(first + k * 16_666_667) {
-                k += 1;
-                assert!(k < 200);
-            }
-            let landed_at = first + k * 16_666_667;
-            assert!(m.landed() && landed_at >= lands && landed_at < lands + 16_666_667, "told {lands}, landed {landed_at}");
-            assert!((m.hit() - rate).abs() <= rate * 0.5, "{} against {rate}", m.hit());
-            assert!(m.landing_ahead().is_none(), "landed: nothing to come");
-            codes.push(landing_code(rate));
-        }
-        // the soft spring always; a flick gives way at least as much as a slow drag
-        assert!(codes.iter().all(|c| c >> 9 == LAND_OMEGA as u16), "{codes:?}");
-        assert!(codes[0] & 511 >= codes[1] & 511, "{codes:?}");
-        // caught again: no landing to come
-        let mut m = Motion::opened(1, TILES[2], 0);
-        let at = swipe(&mut m, 12, 40, 30_000_000);
-        m.advance(at + 16_666_667);
-        assert!(m.landing_ahead().is_some());
-        m.grab(360, 900, at + 20_000_000);
-        assert!(m.landing_ahead().is_none());
-    }
-    #[cfg(morning_window)]
-    #[test]
-    fn a_window_pushed_down_comes_back_up_to_its_place() {
-        let mut m = opened();
-        m.grab(360, 1560, 0);
-        m.moved(360, 1540, 10_000_000);
-        m.moved(360, 1599, 30_000_000);
-        assert!(m.p > 1.0);
-        m.release(60_000_000);
-        let fr = frames(&mut m, 60_000_000);
-        assert!(fr.iter().all(|&(p, _)| p >= 1.0), "{fr:?}");
-        assert_eq!(fr.last().unwrap().0, 1.0);
-    }
-
-    /// Every tile an app may go home into: those, one on the bottom row, and the middle.
-    fn all_tiles() -> Vec<Tile> {
-        TILES.iter().copied().chain([Tile { x: 24, y: 1420, w: 328, h: 160 }, Tile { x: 368, y: 1100, w: 328, h: 330 }, Tile::fallback()]).collect()
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn the_app_lands_exactly_in_its_tile_on_iphones_three_springs() {
-        // (was the_app_lands_exactly_in_its_tile_on_contact_and_never_past_it: one clock; since 9
-        // December its middle, scale and shape each on a spring of its own, closeToTile)
-        for tile in all_tiles() {
-            for (steps, dy, dt) in [(4u64, 60, 12_000_000u64), (20, 14, 16_000_000), (40, 12, 30_000_000), (10, 30, 8_000_000)] {
-                let mut m = Motion::opened(1, tile, 0);
-                let at = swipe(&mut m, steps, dy, dt);
-                assert_eq!(m.goal, 0.0);
-                let Mode::Flight(f) = m.mode else { panic!() };
-                let fr = rects(&mut m, at);
-                let (last, done) = *fr.last().unwrap();
-                assert!(done && last == tile && m.landed(), "lands: {tile:?} {fr:?}");
-                // its middle passes its place by a hair at most (damping 0.88); its scale dips into
-                // the tile by no more than DIP_FAST of it and comes back out to it
-                let mut g = f;
-                for k in 1..fr.len() {
-                    g.t = k as f32 / 60.0;
-                    let (c, _) = g.at(g.t);
-                    let over = |v: f32, to: f32, from: f32| ((v - to) * (from - to).signum()).min(0.0).abs();
-                    let way = |a: f32, b: f32| (a - b).abs().max(1.0);
-                    assert!(over(c.cx, f.to.cx, f.from.cx) <= 0.01 * way(f.from.cx, f.to.cx) + 0.6, "{tile:?} frame {k}: {c:?}");
-                    assert!(over(c.cy, f.to.cy, f.from.cy) <= 0.01 * way(f.from.cy, f.to.cy) + 0.6, "{tile:?} frame {k}: {c:?}");
-                    // (a window let go smaller than that goes on a little from its own speed)
-                    assert!(c.s >= (f.to.s * DIP_FAST).min(f.from.s) * 0.9 - 1e-3, "{tile:?} frame {k}: {c:?}");
-                }
-                // within a few pixels of its tile in half a second (iOS: the widget's edges within 2 pt
-                // by about 370 ms; a window let go smaller than a wide tile grows back out to it on
-                // the scale's spring, 0.405 s)
-                let near = fr.iter().position(|&(r, _)| (r.x - tile.x).abs() <= 2 && (r.y - tile.y).abs() <= 2 && (r.w - tile.w).abs() <= 3 && (r.h - tile.h).abs() <= 3).unwrap();
-                assert!(near <= 30, "{tile:?}: near its tile at frame {near}: {fr:?}");
-                assert!(fr.len() <= 60, "{tile:?}: {} frames", fr.len());
-                // a hand's throw dips the window: Home's tile does not give way again
-                assert_eq!(m.landed_code() & 511, 0);
-            }
-        }
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn the_release_keeps_every_parts_speed() {
-        for tile in all_tiles() {
-            let mut m = Motion::opened(1, tile, 0);
-            m.grab(300, 1590, 0);
-            let mut t = 0;
-            for k in 1..=20 {
-                t += 4 * MS;
-                m.moved(300 + k, 1590 - 9 * k, t);
-            }
-            let Mode::Held(track) = m.mode else { panic!() };
-            assert!(m.release(t + 4 * MS));
-            let d = m.decided.unwrap();
-            let want = track.speed(t + 4 * MS, (d.vx, d.vy));
-            let Mode::Flight(f) = m.mode else { panic!() };
-            let h = 1e-4;
-            let got = f.at(h).0.less(f.at(0.0).0).scaled(1.0 / h);
-            assert!((got.cy - want.cy).abs() <= 0.02 * want.cy.abs() + 2.0, "{tile:?}: {got:?} for {want:?}");
-            assert!((got.cx - want.cx).abs() <= 0.02 * want.cx.abs() + 2.0 || (f.from.cx - f.to.cx).abs() < 1.0, "{tile:?}: {got:?} for {want:?}");
-            // (the scale's impulse toward the tile is kept short of it; away from it, whole)
-            assert!(f.at(0.0).0.less(f.from).tiny(), "from where it was");
-        }
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn a_cancelled_swipe_glides_back_without_a_jump_or_a_swing() {
-        for tile in all_tiles() {
-            // up, then back down before the finger lifts
-            let mut m = Motion::opened(1, tile, 0);
-            m.grab(360, 1590, 0);
-            let ys = [1560, 1480, 1380, 1300, 1340, 1420, 1500];
-            let mut last_step = 0;
-            let mut was = Tile { x: 0, y: 0, w: W, h: H };
-            for (k, y) in ys.iter().enumerate() {
-                let t = 16_666_667 * (k as u64 + 1);
-                m.moved(360, *y, t);
-                m.advance(t);
-                last_step = step(was, m.look(16).rect);
-                was = m.look(16).rect;
-            }
-            let at = 16_666_667 * ys.len() as u64 + 3_000_000;
-            assert!(!m.release(at));
-            assert!(m.went_back());
-            let fr = rects(&mut m, at);
-            // no jump: the first frame goes on at about the finger's last step, no further
-            assert!(step(was, fr[0].0) <= last_step + 6, "no jump: {was:?} then {:?} (the finger's step {last_step})", fr[0].0);
-            let mut w = was.w;
-            for &(r, _) in &fr {
-                assert!(r.w >= w && r.w <= W, "straight back, never past the glass: {fr:?}");
-                w = r.w;
-            }
-            assert_eq!(fr.last().unwrap().0, Tile { x: 0, y: 0, w: W, h: H });
-            assert!(fr.len() <= 30, "back within half a second: {}", fr.len());
-            assert!(m.shows_app());
-        }
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn a_flick_into_a_low_tile_flies_without_a_jump() {
-        // (was a_flick_past_a_low_tile_keeps_its_speed_and_lands_at_once, where the window had
-        // already collapsed into its tile under the finger: now it is a scaled screen to the
-        // release, and flies into the tile from there)
-        for tile in [TILES[2], Tile { x: 24, y: 1420, w: 328, h: 160 }] {
-            let mut m = Motion::opened(1, tile, 0);
-            m.grab(360, 1590, 0);
-            let mut was = m.look(16).rect;
-            let mut most = 0;
-            for k in 1..=4u64 {
-                m.moved(360, 1590 - k as i32 * 60, k * 12 * MS);
-                m.advance(k * 12 * MS);
-                most = most.max(step(was, m.look(16).rect));
-                was = m.look(16).rect;
-            }
-            assert!(m.release(52 * MS));
-            let fr = rects(&mut m, 52 * MS);
-            for &(r, _) in &fr {
-                most = most.max(step(was, r));
-                was = r;
-            }
-            assert!(m.landed() && fr.last().unwrap().0 == tile);
-            // (each part from the speed it had: the flick's own steps go on, 9 December's springs)
-            assert!(most <= 180, "{tile:?}: the largest step {most}: {fr:?}");
-        }
-    }
-
-    #[test]
-    fn the_springs_are_iphones_by_where_the_tile_stands() {
-        let top = Tile { x: 24, y: 0, w: 160, h: 0 + 2 };
-        let s = Tile { y: -1, h: 2, ..top }.close_spring();
-        assert!((s.response - 0.45).abs() < 0.01 && (s.damping_ratio - 0.80).abs() < 0.01);
-        let s = Tile { y: H - 1, h: 2, ..top }.close_spring();
-        assert!((s.response - 0.55).abs() < 0.01 && (s.damping_ratio - 0.86).abs() < 0.01);
-        assert!((Tile { y: H / 2 - 1, h: 2, ..top }.back_spring().response - 0.30).abs() < 0.01);
-        assert!((Tile { y: -1, h: 2, ..top }.back_spring().response - 0.34).abs() < 0.01);
-    }
     #[test]
     fn the_spring_matches_its_equation_at_every_damping() {
         // against a fine numerical integration of x'' = -w^2 x - 2 z w x'
@@ -3329,217 +3275,6 @@ mod tests {
                 }
             }
         }
-    }
-    #[test]
-    fn the_tile_home_shows_now_is_the_one_the_app_goes_to() {
-        let list = "ground 0xff1b1a1f\n/apps/notes 24 160 672 330\n/apps/music 368 1300 328 160\n/apps/maps 24 -400 328 330\n/apps/bad 1 2 three 4\n";
-        let music = Tile::from_home(list, |p| p == "/apps/music").unwrap();
-        assert_eq!((music.x, music.y, music.w, music.h), (368, 1300, 328, 160));
-        // scrolled away: not off the glass, to the middle
-        assert!(Tile::from_home(list, |p| p == "/apps/maps").is_none());
-        assert!(Tile::from_home(list, |p| p == "/apps/bad").is_none());
-        assert!(Tile::from_home(list, |p| p == "/apps/compass").is_none());
-        assert!(Tile::from_home("", |_| true).is_none());
-        assert_eq!(Tile { x: 24, y: 160, w: 672, h: 330 }.centre(), (360, 325));
-        // Home's ground, from the first line
-        assert_eq!(ground_of(list), Some(0xff1b1a1f));
-        assert_eq!(ground_of("/apps/notes 24 160 672 330\n"), None);
-        assert_eq!(ground_of("ground nothing\n"), None);
-    }
-    #[test]
-    fn an_opening_caught_by_the_edge_and_swiped_home_lands_back_in_its_tile() {
-        let tile = TILES[1];
-        let mut m = Motion::opening(1, tile, 0);
-        for k in 1..=6u64 {
-            m.advance(k * 16_666_667);
-        }
-        assert!(m.p > 0.3 && m.p < 1.0 && !m.went_back(), "opening: {}", m.p);
-        let t = 7 * 16_666_667;
-        m.grab(360, 1590, t);
-        for k in 1..=5u64 {
-            m.moved(360, 1590 - k as i32 * 50, t + k * 12_000_000);
-        }
-        m.release(t + 64_000_000);
-        assert_eq!(m.goal, 0.0);
-        let fr = rects(&mut m, t + 64_000_000);
-        assert!(m.landed() && fr.last().unwrap().0 == tile);
-        // a tap's opening is not a swipe going back
-        let mut m = Motion::opening(1, tile, 0);
-        frames(&mut m, 0);
-        assert!(m.p == 1.0 && !m.went_back() && !m.landed());
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn catching_an_opening_does_not_jump() {
-        for tile in all_tiles() {
-            let mut m = Motion::opening(1, tile, 0);
-            let mut was = tile.at(0.0);
-            let mut last_step = 0;
-            for k in 1..=5u64 {
-                m.advance(k * PERIOD);
-                let r = m.look(16).rect;
-                last_step = step(was, r);
-                was = r;
-            }
-            // a finger comes down in the strip and goes up: the window is caught where it is
-            let t = 5 * PERIOD + 2 * MS;
-            m.grab(360, 1590, t);
-            assert_eq!(m.moved(360, 1580, t + 4 * MS), Edge::Began);
-            m.advance(6 * PERIOD);
-            let first = step(was, m.look(16).rect);
-            assert!(first <= last_step + last_step / 3 + 3, "{tile:?}: the opening stepped {last_step}, the catch {first}");
-            // and it settles under the finger
-            let mut t = t + 4 * MS;
-            for k in 1..=30 {
-                t += 8 * MS;
-                m.moved(360, 1580 - k, t);
-            }
-            m.advance(t);
-            assert!((foot(&m) - (1580 - 30 + 8 + H - 1590)).abs() <= 2, "{tile:?}: {}", foot(&m));
-        }
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn the_card_has_the_glass_corner_while_held() {
-        let mut m = opened();
-        m.grab(360, 1590, 0);
-        let mut t = 0;
-        for y in (300..1582).rev().step_by(37) {
-            t += 8 * MS;
-            m.moved(360, y, t);
-            m.advance(t);
-            let s = m.card.s.min(1.0);
-            // the glass's own corner (closeToTile: the display's), from none at full size
-            let want = round(48.0 * ((1.0 - s) / 0.03).clamp(0.0, 1.0));
-            assert_eq!(m.look(16).corner, want, "at scale {s}");
-        }
-        // none at full size: nothing pops on the first frame of a drag
-        let mut m = opened();
-        m.grab(360, 1590, 0);
-        m.moved(360, 1582, 4 * MS);
-        m.advance(4 * MS);
-        assert_eq!(m.look(16).corner, 0);
-    }
-
-    #[test]
-    fn the_corner_reaches_the_tiles_at_landing() {
-        for tile in all_tiles() {
-            let mut m = Motion::opened(1, tile, 0);
-            let at = swipe(&mut m, 10, 30, 8 * MS);
-            let mut t = at;
-            loop {
-                t += PERIOD;
-                let done = m.advance(t);
-                let c = m.look(16).corner;
-                assert!((0..=SCREEN_CORNER).contains(&c));
-                if done {
-                    assert_eq!(c, 16, "{tile:?}");
-                    break;
-                }
-            }
-        }
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn home_is_dimmed_by_the_windows_scale_and_lit_as_it_lands() {
-        let mut m = opened();
-        m.at_home = true;
-        m.ground = Some(0xff101010);
-        m.grab(360, 1590, 0);
-        m.moved(360, 1582, 4 * MS);
-        m.advance(4 * MS);
-        assert_eq!(m.look(16).keep, 16, "half dark behind a whole window");
-        m.moved(360, 1582 - 800, 400 * MS);
-        m.advance(400 * MS);
-        assert!(m.card.s < 0.4);
-        assert_eq!(m.look(16).keep, 26, "never darker than 0.2 once it is small");
-        assert_eq!(m.look(16).hole, Some(m.tile), "its tile's place is Home's ground while it is away");
-        m.release(404 * MS);
-        let mut t = 404 * MS;
-        let mut keep = 0;
-        loop {
-            t += PERIOD;
-            let done = m.advance(t);
-            let l = m.look(16);
-            assert!(l.keep >= keep, "lighter as it goes home: {} then {}", keep, l.keep);
-            keep = l.keep;
-            if done {
-                assert_eq!((l.keep, l.hole, l.zoom), (32, None, 1024), "landed: Home as it is");
-                break;
-            }
-            // (its tile's place the ground while it is away; settling in it, it covers it)
-            assert!(l.hole == Some(m.tile) || l.rect == m.tile, "{l:?}");
-        }
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn the_window_is_drawn_where_the_finger_is_at_the_refresh() {
-        // a finger at a steady 2000 px a second, its reports 4 ms apart give or take a ms and a
-        // half, drawn at 60 a second: every frame the same step (drawn at the reports' times it
-        // stepped by up to a report's way more or less)
-        let mut m = opened();
-        m.grab(360, 1590, 0);
-        let jitter = [0i64, 1_500_000, -1_200_000, 800_000, -1_500_000, 300_000];
-        let mut k = 0u64;
-        let mut feet = Vec::new();
-        let mut at = 20 * MS;
-        let report = |k: u64| (k as i64 * 4_000_000 + jitter[k as usize % jitter.len()]) as u64;
-        while at < 300 * MS {
-            while report(k + 1) + 2 * MS <= at {
-                k += 1;
-                let t = report(k);
-                let y = 1590.0 - 2000.0 * t as f32 * 1e-9;
-                m.moved(360, y as i32, t);
-            }
-            m.advance(at);
-            feet.push(m.card.cy + m.card.s * H as f32 / 2.0);
-            at += PERIOD;
-        }
-        let steps: Vec<f32> = feet.windows(2).map(|w| w[0] - w[1]).skip(3).collect();
-        let mean = steps.iter().sum::<f32>() / steps.len() as f32;
-        assert!((mean - 33.3).abs() < 1.5, "{steps:?}");
-        assert!(steps.iter().all(|s| (s - mean).abs() <= 1.5), "{steps:?}");
-    }
-
-    #[cfg(not(morning_window))]
-    #[test]
-    fn a_window_drawn_ahead_comes_back_under_a_finger_that_stopped() {
-        // a finger at 2000 px a second stops dead (the controller then reports nothing): the
-        // window, drawn where the finger's line would have taken it, comes back under the finger
-        // within a few frames, frames are asked for until it has, and none after
-        let mut m = opened();
-        m.grab(360, 1590, 0);
-        let mut t = 0;
-        let mut y = 1590;
-        for _ in 0..40 {
-            t += 4 * MS;
-            y -= 8;
-            m.moved(360, y, t);
-        }
-        let stop = t;
-        // (the rise counts from 1582: the slop of the first move is taken off)
-        let finger_foot = y + H - 1582;
-        let mut at = stop + 2 * MS;
-        let mut ahead_seen = 0;
-        let mut frames_after = 0;
-        while at < stop + 200 * MS {
-            if m.draw_deadline(at).is_some_and(|due| due <= at) {
-                m.advance(at + PERIOD / 2);
-                m.dirty = false;
-                m.painted(at + PERIOD / 2, PERIOD, PERIOD / 2);
-                ahead_seen = ahead_seen.max(finger_foot - foot(&m));
-                frames_after += 1;
-            }
-            at += MS;
-        }
-        assert!(ahead_seen >= 10, "drawn ahead while it moved: {ahead_seen}");
-        assert!((foot(&m) - finger_foot).abs() <= 1, "back under the finger: {} for {}", foot(&m), finger_foot);
-        assert!(frames_after <= 5, "a few frames, then none: {frames_after}");
-        assert!(m.draw_deadline(stop + 300 * MS).is_none(), "held still: no frames");
     }
 
     #[test]
@@ -3577,8 +3312,6 @@ mod tests {
         assert!(all && n == 3 && got[..3] == ring);
     }
 
-    // ---- recognition: every swipe, every tile, the agent alike
-
     #[derive(Clone, Copy)]
     struct Finger {
         x0: f32,
@@ -3601,9 +3334,11 @@ mod tests {
         /// the reports taken three at a time, every 12 ms, spread back (`report_time`)
         batched: bool,
     }
+
     const fn finger(travel: f32, ms: f32) -> Finger {
         Finger { x0: 360.0, y0: 1596.0, travel, ms, angle: 0.0, shape: 0, hold: 0.0, roll: 0, late: 0.0, jitter: (0, 0), batched: false }
     }
+
     fn place(f: &Finger, t: f32) -> (i32, i32) {
         let u = (t / f.ms).clamp(0.0, 1.0);
         let k = if f.shape == 1 { 1.0 - (1.0 - u) * (1.0 - u) } else { u };
@@ -3611,19 +3346,30 @@ mod tests {
         let a = f.angle.to_radians();
         (round(f.x0 - d * a.sin()) + f.jitter.0, round(f.y0 - d * a.cos()) + f.jitter.1)
     }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Out {
         Home,
         Back,
         App,
     }
-    /// device.rs `home_contact`'s order: a down in reach grabs; every report goes through
+
+    /// moving.rs `home_contact`'s order: a down in reach grabs; every report goes through
     /// `touch`; one resting undecided past its time is the app's (motion_tick's `press_due`).
     /// `tile`: None is the agent (its lip, Lip::release). `opening`: the finger lands 100 ms
     /// into a tap's opening.
     fn run(f: &Finger, tile: Option<Tile>, opening: bool) -> Out {
+        run_as(f, tile, opening, false)
+    }
+    /// The same; `up`: it came out of the top edge, and goes back there.
+    fn run_as(f: &Finger, tile: Option<Tile>, opening: bool, up: bool) -> Out {
         let t0 = 100 * MS;
-        let mut m = if opening { Motion::opening(1, tile.unwrap_or(Tile::fallback()), 0) } else { Motion::opened(1, tile.unwrap_or(Tile::fallback()), 0) };
+        let mut m = match (opening, up) {
+            (true, true) => Motion::falling(1, 0),
+            (false, true) => Motion::upward(1, 0),
+            (true, false) => Motion::opening(1, tile.unwrap_or(Tile::fallback()), 0),
+            (false, false) => Motion::opened(1, tile.unwrap_or(Tile::fallback()), 0),
+        };
         if opening {
             let mut t = 0;
             while t + PERIOD <= t0 {
@@ -3697,11 +3443,13 @@ mod tests {
         }
         unreachable!("no lift");
     }
+
     fn every(f: &Finger, want: Out, what: &str) {
         for tile in all_tiles() {
             assert_eq!(run(f, Some(tile), false), want, "{what} on {tile:?}");
         }
         assert_eq!(run(f, None, false), want, "{what} on the agent");
+        assert_eq!(run_as(f, Some(Tile::fallback()), false, true), want, "{what} on what goes up");
     }
 
     #[test]
@@ -3754,6 +3502,7 @@ mod tests {
             for tile in all_tiles() {
                 assert_eq!(run(&f, Some(tile), true), Out::Home, "{tile:?}");
             }
+            assert_eq!(run_as(&f, Some(Tile::fallback()), true, true), Out::Home, "one that comes down out of the edge");
         }
     }
 
@@ -3905,12 +3654,10 @@ mod tests {
             m.moved(360, 1590 - k as i32 * 40, k * 4 * MS);
         }
         m.cancel(44 * MS);
-        assert!(!m.has_contact() && m.goal == 1.0);
-        rects(&mut m, 44 * MS);
+        assert!(!m.has_contact() && !m.home);
+        frames(&mut m, 44 * MS);
         assert!(m.shows_app());
     }
-
-    // ---- the agent's screen left from the bottom edge (os/agent.js `lip`)
 
     #[test]
     fn the_agents_lip_follows_the_finger_from_where_the_drag_began() {
@@ -4021,42 +3768,15 @@ mod tests {
 
     #[test]
     fn the_agents_screen_let_go_short_is_known_on_its_way_back() {
-        // on 'sheet' (0.42 s, critically damped) from 0.75 at rest: 1 − 0.25 e^(−wt)(1 + wt)
+        // on the liquid's one law from 0.75 at rest: 1 − 0.25 e^(−x)(1 + x + x²/2), x = 15 t
         let t = Lip::back_after(0.75, 0.0, 0.865).unwrap();
-        let w = core::f32::consts::TAU / 0.42;
-        let at = |t: f32| 1.0 - 0.25 * (-w * t).exp() * (1.0 + w * t);
-        assert!(at(t) >= 0.865 && at(t - 0.001) < 0.865, "{t}");
-        assert!((0.09..0.12).contains(&t), "about a tenth of a second: {t}");
+        let at = |t: f32| { let x = GOES_BACK * t; 1.0 - 0.25 * (-x).exp() * (1.0 + x + 0.5 * x * x) };
+        assert!(at(t + 2e-4) >= 0.865 && at(t - 0.0012) < 0.865, "{t}");
+        assert!((0.15..0.18).contains(&t), "about a sixth of a second: {t}");
         // thrown up it gets there sooner; already there: at once
         assert!(Lip::back_after(0.75, 2.0, 0.865).unwrap() < t);
         assert_eq!(Lip::back_after(0.9, 0.0, 0.865), Some(0.0));
         // thrown down hard it still comes back (critically damped, from below 0.02 it does)
         assert!(Lip::back_after(0.75, -5.0, 0.865).is_some());
-    }
-
-    #[test]
-    fn gpu_face_row_piecewise_split_matches_tile_face_row() {
-        let tall_tile = Tile { x: 24, y: 300, w: 328, h: 400 };
-        let short_tile = Tile { x: 24, y: 300, w: 328, h: 160 };
-        let rect = Tile { x: 60, y: 120, w: 600, h: 1333 };
-        for tile in [tall_tile, short_tile] {
-            let fy0 = tile.face_row(rect, rect.y);
-            let fy_end = tile.face_row(rect, rect.y + rect.h);
-            let height_i = (rect.h * tile.w / rect.w.max(1)).max(1);
-            let piece_split = (fy_end - fy0) != height_i;
-            assert_eq!(piece_split, tile.h > ONE_TILE_ROW + 1 && height_i != tile.h);
-            let split_dy = (((height_i / 2) * rect.w + tile.w - 1) / tile.w).clamp(0, rect.h);
-            for dy in [0, 1, split_dy - 1, split_dy, rect.h - 1] {
-                let expected = tile.face_row(rect, rect.y + dy) as f32;
-                let step = tile.w as f32 / rect.w as f32;
-                let off = if piece_split && dy >= split_dy {
-                    fy_end as f32 - rect.h as f32 * step
-                } else {
-                    fy0 as f32
-                };
-                let got = off + dy as f32 * step;
-                assert!((got - expected).abs() <= 1.1, "dy={dy} got={got} expected={expected}");
-            }
-        }
     }
 }

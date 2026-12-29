@@ -1,11 +1,11 @@
 //! Faceplate Home. Grid coordinates and sizes are in the reference's 360 × 800 space.
+use crate::dress;
 use crate::ui::{App, State, WifiStatus};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Instant;
 use violet::faceplate::{
     self as fp,
-    interactions::{edit_foot, first_run},
+    interactions::first_run,
     tokens::{device, layout, size, space},
     Typography,
 };
@@ -20,10 +20,13 @@ pub fn bar_always() -> bool {
     fp::look().is("searchBar", "always")
 }
 
-/// Where Home's first thing begins: 4 under the band, or under the search field when it is
-/// always there.
+/// What is said at the top of the glass is 44 deep (version 14 of the canvas, 401; apps/open/topedge/src/card.rs `BEAD`): Home begins 4 under
+/// it, so that a word up there never lies on a tile.
+const UNDER_TOP: f32 = 48.0;
+
+/// Where Home's first thing begins: under what stands at the top, or under the search field when it is always there.
 pub fn top_y() -> f32 {
-    if bar_always() { RESULTS_Y } else { FIELD_Y }
+    if bar_always() { RESULTS_Y } else { UNDER_TOP }
 }
 
 /// Where the tiles begin: at Home's top, or under the update / build banners while they are there.
@@ -40,7 +43,7 @@ const STEP: f32 = (DECK + layout::SEAM) / layout::COLS_COMPACT;
 /// apart), and the agent's black key 20 under them (the gap 4 and its margin 16; 63 high, corner 19).
 /// (9 Dec, measured in the page: the card 144 to 260, 18 8 14 in; each application a key 80 by 84, 4 in,
 /// its picture's box 44 high with the 32 picture in its middle, the name 10 under the box)
-const S_LABEL_Y: f32 = FIELD_Y + 52.0 + 20.0;
+const S_LABEL_Y: f32 = FIELD_Y + STUDIO_FIELD_H + 20.0;
 const S_BODY_Y: f32 = S_LABEL_Y + 32.0;
 const S_CARD_H: f32 = 116.0;
 /// An application in the card: its key's top in the card, its height, its picture's and its name's tops
@@ -50,8 +53,10 @@ const S_APP_H: f32 = 84.0;
 const S_APP_PICTURE: f32 = 10.0;
 const S_APP_NAME: f32 = 58.0;
 const S_ROW_H: f32 = 64.0;
-const S_ROWS: usize = 5;
+/// So many of them that the agent's key stands clear of the keyboard under them. (There were five, and most of it was under that: since notes are found as well there are as many quite often.)
+const S_ROWS: usize = 4;
 const S_KEY_H: f32 = 63.0;
+pub const FOOT_ROOM: f32 = 92.0;
 pub const ASK: usize = usize::MAX - 7;
 pub const SEARCH: usize = usize::MAX - 6;
 /// The quiet key at the field's right end that empties it (search stays open).
@@ -73,7 +78,18 @@ pub struct Cell {
 }
 
 impl TileSize {
-    /// Columns of four and rows of one module (os/shell.js `SIZE`).
+    /// The next one, by a tap on a tile that is held (board.rs): whole, half, a quarter, and whole again.
+    pub fn next(self) -> TileSize {
+        match self {
+            TileSize::Full => TileSize::Half,
+            TileSize::Half => TileSize::Quarter,
+            TileSize::Quarter => TileSize::Full,
+        }
+    }
+    /// The three, from the smallest on: what the corner of a tile is pulled through (board.rs).
+    pub const ALL: [TileSize; 3] = [TileSize::Quarter, TileSize::Half, TileSize::Full];
+    /// Columns of four and rows of one module: half the glass wide and as high as that, twice as wide, or half as high. (The owner, 28 December: "for the quarter apps, they are not quarter in width but half in height and half in width,
+    /// remember". For a day a quarter was a strip as high as the others.)
     pub fn modules(self) -> (usize, usize) {
         match self {
             TileSize::Full => (4, 2),
@@ -81,9 +97,26 @@ impl TileSize {
             TileSize::Quarter => (2, 1),
         }
     }
+    /// So wide and high (points).
+    pub fn large(self) -> [f32; 2] {
+        let (w, h) = self.modules();
+        [w, h].map(|n| STEP * n as f32 - layout::SEAM)
+    }
 }
 
 impl Cell {
+    /// The columns and rows it takes.
+    pub fn dims(self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    /// Its inner side, at whose lower corner a finger can pull it (board.rs): the right one (1), and of one that stands at the glass's right edge the left one (-1), for only there is room for it to get wider.
+    pub fn inner(self) -> f32 {
+        if self.column >= 2 { -1.0 } else { 1.0 }
+    }
+    /// Which comes before which for somebody who reads Home: row after row, and of two that stand over each other in the place of one the upper one first.
+    pub fn read(self) -> (usize, usize, usize) {
+        (self.row / 2, self.column, self.row)
+    }
     /// Where the tile stands with Home scrolled by `scroll`: its place at rest moved up by the
     /// whole device pixels of the scroll. (Rounded together, `round(2y − 2s)`, a tie rounded
     /// another way than `2y − round(2s)` and a whole row of tiles stood a pixel off the rows
@@ -134,29 +167,46 @@ fn take(used: &mut Vec<[Option<usize>; 4]>, tile: Cell, i: usize) {
     }
 }
 
+/// The first place for a tile of so many columns and rows, from this pair of rows on, in one of these columns.
+fn place(used: &[[Option<usize>; 4]], (width, height): (usize, usize), from: usize, columns: &[usize]) -> Cell {
+    let mut all = (from..).flat_map(|pair| columns.iter().flat_map(move |&column| (0..=2 - height).map(move |low| Cell { row: 2 * pair + low, column, width, height })));
+    all.find(|&t| free(used, t)).unwrap()
+}
+/// The order of the tiles, which stand in `cells`, once tile `i` stands in `own` (None: nowhere any more): all others keep their column and go up or down in it as far as they have to, so nobody passes another one. (What is free at the end of
+/// a column is closed by whoever fits there first, as everywhere: `pack`.)
+pub fn around(cells: &[Cell], i: usize, own: Option<Cell>) -> Vec<usize> {
+    let mut used = Vec::new();
+    let mut stand: Vec<(Cell, usize)> = own.map(|c| (c, i)).into_iter().collect();
+    if let Some(own) = own {
+        take(&mut used, own, i);
+    }
+    let mut read: Vec<usize> = (0..cells.len()).filter(|&k| k != i).collect();
+    read.sort_by_key(|&k| cells[k].read());
+    for k in read {
+        let at = place(&used, cells[k].dims(), 0, &[cells[k].column]);
+        take(&mut used, at, k);
+        stand.push((at, k));
+    }
+    stand.sort_by_key(|s| s.0.read());
+    stand.into_iter().map(|s| s.1).collect()
+}
+
 /// The phone's own Home at first (the owner, 3 December): five tiles the full width, spread
 /// down the page, and of the others seven in ten half the width and two rows high, the rest a
 /// quarter (in pairs, so the rows close). The design's (one full, a few halves) stays on the
 /// Mac, where its scenes are drawn. A tile the owner has sized keeps its size.
-#[allow(dead_code)]
-pub fn phone_size(_i: usize, _n: usize) -> TileSize {
-    TileSize::Half
-}
-
-/// All Home app tiles default to the middle `Half` (2×2) size.
-#[allow(dead_code)]
-pub fn default_size(_i: usize, _n: usize) -> TileSize {
-    TileSize::Half
-}
-
-/// All Home app tiles stay at the middle `Half` (2×2) size regardless of legacy size entries.
-pub fn size_of(_app: &App, _i: usize, _n: usize, _sizes: &HashMap<String, TileSize>) -> TileSize {
-    TileSize::Half
+pub fn size_of(app: &App, sizes: &HashMap<String, TileSize>) -> TileSize {
+    sizes.get(&app.name).copied().unwrap_or(TileSize::Half)
 }
 
 /// Pack tiles into the 4-column bento grid (or `4×1` index rows when `index == true`).
-/// Every non-index tile stays at the middle `Half` (`2×2`) size, with no widening on odd counts.
+/// A tile is half the glass wide (`2×2`) unless its owner has made it another size, and takes the first place that is large enough: so what is small closes the rows. What is two rows high begins with a pair of rows, so names stand on one
+/// line across all of it; two quarters stand over each other in the place of one half, and one alone leaves the room under it free only until there is another.
 pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec<Cell> {
+    pack_from(apps, sizes, index, None)
+}
+/// The same, but the one of that name is in no row before that one.
+fn pack_from(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool, stays: Option<&(String, usize)>) -> Vec<Cell> {
     let mut used = Vec::new();
     let mut cells = Vec::with_capacity(apps.len());
     for (i, app) in apps.iter().enumerate() {
@@ -169,20 +219,9 @@ pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec
             });
             continue;
         }
-        let (width, height) = size_of(app, i, apps.len(), sizes).modules();
-        let tile = (0..)
-            .find_map(|row| {
-                (0..=4 - width)
-                    .step_by(2)
-                    .map(|column| Cell {
-                        row,
-                        column,
-                        width,
-                        height,
-                    })
-                    .find(|&t| free(&used, t))
-            })
-            .unwrap();
+        let (width, height) = size_of(app, sizes).modules();
+        let first = stays.filter(|s| s.0 == app.name).map_or(0, |s| s.1 / 2);
+        let tile = place(&used, (width, height), first, if width == 4 { &[0] } else { &[0, 2] });
         take(&mut used, tile, i);
         cells.push(tile);
     }
@@ -191,8 +230,7 @@ pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec
 
 pub fn field() -> Rect {
     if fp::studio::on() {
-        // (9 Dec, Studio: os/looks.css `.os-searchbar`, owner-keyboard) one field 336 × 52, radius
-        // 23, the round black microphone key inside its right end
+        // (the field of every application and of both stores: violet::faceplate::kit `field`)
         return fp::bounds(layout::MARGIN, FIELD_Y, DECK, STUDIO_FIELD_H);
     }
     fp::bounds(
@@ -217,13 +255,13 @@ pub fn mic() -> Rect {
     )
 }
 
-/// Studio's search field: its height, its corner, the microphone key's side, where its words
-/// begin, and its clear key (a grey disc 22 across at the right end of the words).
-const STUDIO_FIELD_H: f32 = 52.0;
-const STUDIO_FIELD_R: f32 = 23.0;
-const STUDIO_MIC: f32 = 44.0;
-const STUDIO_WORDS_X: f32 = 62.0;
-const STUDIO_CLEAR: (f32, f32) = (322.0, 11.0); // (9 Dec: where the microphone was, its centre 26 from the field's end)
+/// Studio's search field, in the measures of every field of the phone (kit.rs): its height, where its words begin and how much room they have, and the middle of the cross that clears it with half
+/// its size. (27 December: it was 52 high with a grey disc round its cross, and no other field was.)
+const STUDIO_FIELD_H: f32 = fp::studio::SEARCH_H;
+const STUDIO_WORDS_X: f32 = layout::MARGIN + 8.0 + fp::kit::SIGN_IN + fp::kit::SIGN;
+/// (so far before the cross that a finger on that is not on the words)
+const STUDIO_ROOM: f32 = STUDIO_CLEAR.0 - 24.0 - STUDIO_WORDS_X;
+const STUDIO_CLEAR: (f32, f32) = (WIDTH - layout::MARGIN - fp::kit::SIGN_IN - fp::kit::SIGN / 2.0, fp::kit::SIGN / 2.0);
 /// The applications search offers before anything is typed, after the ones used last
 /// (os/shell.js `CORE`).
 const CORE: [&str; 15] = ["music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "missions", "myviolet", "store", "settings"];
@@ -247,7 +285,6 @@ struct TileKey {
     running: bool,
     new_install: bool,
     index: bool,
-    bare: bool,
 }
 
 #[derive(Default)]
@@ -297,17 +334,30 @@ pub struct Home {
     pub fonts: Typography,
     pub cells: Vec<Cell>,
     pub layout: crate::edit::Layout,
+    /// Its tiles can be moved (board.rs, which draws them then).
     pub editing: bool,
-    /// Draw edit mode without each tile's own movement (tremble.rs turns them afterwards).
-    pub still: bool,
-    pub lifted: Option<(String, i32, i32)>,
+    /// So much more room is under the last tiles while they can be moved: they can stand clear of what is at the foot then.
+    pub foot_room: f32,
+    /// Draw Home without its tiles.
+    pub bare: bool,
     pub index: bool,
     pub scroll: f32,
     pub searching: bool,
+    /// Search did itself what was typed (a timer): it closes.
+    pub wished: bool,
     pub query: String,
     pub notes: crate::search::NoteIndex,
     pub keyboard: violet::keyboard::Keyboard,
+    /// The caret of what is typed in search, and what is taken of it; and a finger beside that has just let go of it.
+    pub field: violet::select::Field,
+    pub let_go: bool,
+    /// Something was put into the words or taken out of them by a finger: what is found is another.
+    pub put: bool,
     pub motion_ms: f64,
+    /// When Home came to the front once more, and which tile a finger touched last and when (`motion_ms`): the pictures of the marker
+    /// set play from there, for a moment (marks.rs `plays`).
+    pub shown_ms: Option<f64>,
+    pub touched: Option<(String, f64)>,
     /// Draw Home without its search field: the pull-down moves the field as a layer of its own.
     pub bar_hidden: bool,
     /// Draw search's field without its caret: the picture a pull moves (the field is focused
@@ -317,19 +367,18 @@ pub struct Home {
     pub unpressed: bool,
     /// Tiles whose application makes or hears sound move with it (by the application's name).
     pub live: HashMap<String, fp::Live>,
-    /// A tile on its way into the bin: not drawn in its place (its movement is drawn apart).
-    pub gone: Option<String>,
-    /// The tiles drawn apart in edit mode, over the others (the one carried, and any still
-    /// coming down where they belong: carry.rs): not part of edit mode's still picture, nor of
-    /// a glide.
-    pub apart: Vec<String>,
-    /// The key at the foot of edit mode: its bin and its lid (foot.rs).
-    pub foot: crate::foot::Foot,
-    /// Each tile's place in the tremble, by name, kept for as long as Home is edited: a tile
-    /// that changes its place or size trembles on as it did (os.css: `--i` stays with the cell).
-    pub phases: Vec<String>,
+    /// What waits at the foot of the glass while the tiles can be moved, and as long as the trash keeps something (bins.rs).
+    pub bins: crate::bins::Bins,
     /// (9 Dec) When the build on Home appeared (`motion_ms`): its picture draws itself from there.
     pub build_began: f64,
+    /// The app that has just come, whose build the agent still says goes on (its title).
+    pub come: Option<String>,
+    /// The app that was only tried while it is being made (its title): `main.rs` `shown_once`.
+    pub tried: Option<String>,
+    /// Where the app that is being made stands among the tiles.
+    making: Option<Cell>,
+    /// The tile whose side is in the hand, and the row it stays in as long as it is (board.rs `pulls`).
+    pub stays: Option<(String, usize)>,
     /// (9 Dec) How the agent's key moves (key.rs `Motion`): told what the agent does and each
     /// press; drawn as it stands at the frame's time.
     pub key_motion: crate::key::Motion,
@@ -343,24 +392,31 @@ impl Home {
             cells: Vec::new(),
             layout: crate::edit::Layout::load(),
             editing: false,
-            still: false,
-            lifted: None,
+            foot_room: FOOT_ROOM,
+            bare: false,
             index: false,
             scroll: 0.0,
             searching: false,
+            wished: false,
             query: String::new(),
             notes: Default::default(),
-            keyboard: violet::keyboard::Keyboard::with_action("search"),
+            keyboard: violet::keyboard::Keyboard::with_action("search").with_settings_launcher(crate::open_keyboard_settings),
+            field: violet::select::Field::new(256),
+            let_go: false,
+            put: false,
             motion_ms: 0.0,
+            shown_ms: None,
+            touched: None,
             bar_hidden: false,
             no_caret: false,
             unpressed: false,
             live: HashMap::new(),
-            gone: None,
-            apart: Vec::new(),
-            foot: Default::default(),
-            phases: Vec::new(),
+            bins: Default::default(),
             build_began: 0.0,
+            come: None,
+            tried: None,
+            making: None,
+            stays: None,
             key_motion: Default::default(),
             tile_cache: RefCell::new(TileCache::default()),
         }
@@ -369,19 +425,6 @@ impl Home {
     /// Drop cached static tile bitmaps (e.g. under memory pressure).
     pub fn clear_tile_cache(&self) {
         self.tile_cache.borrow_mut().clear();
-    }
-
-    /// The place in the tremble of every tile of `apps`, in their order.
-    pub fn phases_of(&mut self, apps: &[App]) -> Vec<usize> {
-        apps.iter()
-            .map(|a| match self.phases.iter().position(|n| *n == a.name) {
-                Some(k) => k,
-                None => {
-                    self.phases.push(a.name.clone());
-                    self.phases.len() - 1
-                }
-            })
-            .collect()
     }
 
     /// Where every tile stands now, on the glass, by name.
@@ -398,46 +441,46 @@ impl Home {
 
     #[allow(dead_code)]
     pub fn arrange(&mut self, apps: &[App]) {
-        self.layout.normalize_sizes();
-        self.cells = pack(apps, &self.layout.sizes, self.index);
+        self.pack(apps);
         self.scroll = snap_within(self.scroll, self.max_scroll());
     }
 
     pub fn arrange_for(&mut self, apps: &[App], state: &State) {
-        self.layout.normalize_sizes();
-        self.cells = pack(apps, &self.layout.sizes, self.index);
+        self.pack(apps);
         self.scroll = snap_within(self.scroll, self.max_scroll_for(state));
     }
 
-    /// Card sizing is locked to `TileSize::Half`.
-    #[allow(dead_code)]
-    pub fn next_size(&self, _i: usize) -> TileSize {
-        TileSize::Half
-    }
-
-    /// Card sizing is locked to `TileSize::Half`; any resize request normalizes sizes to `Half`
-    /// without reordering tiles.
-    #[allow(dead_code)]
-    pub fn resize_in_place(&mut self, apps: &[App], id: &str, _next: TileSize) {
-        self.layout.normalize_sizes();
-        if apps.iter().any(|a| a.name == id) {
-            self.layout.sizes.insert(id.to_string(), TileSize::Half);
+    /// The tiles' places; the app that is being made has one among them, behind Missions, where a new app comes in: it lands
+    /// in its own place.
+    fn pack(&mut self, apps: &[App]) {
+        if !crate::build::among() {
+            self.making = None;
+            self.cells = pack_from(apps, &self.layout.sizes, self.index, self.stays.as_ref());
+            return;
         }
+        let at = usize::from(apps.first().is_some_and(|a| a.name == "missions"));
+        let mut all = apps.to_vec();
+        all.insert(at, App { name: String::from(".making"), title: String::new() });
+        self.cells = pack_from(&all, &self.layout.sizes, self.index, self.stays.as_ref());
+        self.making = Some(self.cells.remove(at));
     }
 
-    /// Corner resize is disabled while card sizes are locked to `Half`.
-    #[allow(dead_code)]
-    pub fn size_key(&self, _i: usize) -> Option<Rect> {
-        None
+    /// Whether (x, y) of tile `i` (points, from its upper left corner) is on its name.
+    pub fn on_name(&self, state: &State, i: usize, [x, y]: [f32; 2]) -> bool {
+        let (Some(cell), Some(app)) = (self.cells.get(i), state.apps.get(i)) else { return false };
+        let name = crate::edit::renamed(&app.name).unwrap_or_else(|| crate::ui::display_label(app).to_string());
+        crate::tile::on_name(&self.fonts, &name, cell.dims(), [cell.rest().width() as f32 / fp::SCALE, cell.rest().height() as f32 / fp::SCALE], [x, y])
     }
-    pub fn done() -> Rect {
-        let w = 1.5 * (STEP - layout::SEAM);
-        fp::bounds(
-            (WIDTH - w) / 2.,
-            device::HANDSET.height - device::HANDSET.safe_bottom - space::S8 - size::CONTROL_MD,
-            w,
-            size::CONTROL_MD,
-        )
+    /// How large the tile of `id` is; and it is as large as that from now on.
+    pub fn size(&self, id: &str) -> TileSize {
+        self.layout.sizes.get(id).copied().unwrap_or(TileSize::Half)
+    }
+    pub fn sized(&mut self, id: &str, size: TileSize) {
+        if size == TileSize::Half {
+            self.layout.sizes.remove(id);
+        } else {
+            self.layout.sizes.insert(id.to_string(), size);
+        }
     }
     /// Home's foot (Rounds 21 and 22): the tiles run to the bottom edge of the glass, with no
     /// strip and no soft edge there; at the end the last row rests `safe-bottom + 16` above the
@@ -448,7 +491,7 @@ impl Home {
     }
 
     pub fn max_scroll(&self) -> f32 {
-        self.max_scroll_extra(crate::key::room(), 0.0)
+        self.max_scroll_extra(crate::key::room().max(crate::sits::room()).max(if self.editing { self.foot_room } else { 0.0 }), 0.0)
     }
 
     pub fn max_scroll_for(&self, state: &State) -> f32 {
@@ -456,7 +499,7 @@ impl Home {
             // Setup footer replaces the agent's key while visible; do not double-count `key::room()`.
             self.max_scroll_extra(0.0, Self::setup_clearance())
         } else {
-            self.max_scroll_extra(crate::key::room(), 0.0)
+            self.max_scroll()
         }
     }
 
@@ -464,6 +507,7 @@ impl Home {
         let rows = self
             .cells
             .iter()
+            .chain(&self.making)
             .map(|t| t.row + t.height)
             .max()
             .unwrap_or(0);
@@ -485,12 +529,14 @@ impl Home {
     const SETUP_UNDER: f32 = 12.0; // (9 Dec, interactions.foot: 12 under, as at its sides)
     const SETUP_GAP: f32 = 12.0;
     pub const SETUP_FADE: f32 = 16.0;
+    /// In Studio the tiles go out of sight before it over so much: what stands there has the page's own ground.
+    const SETUP_SOFT: f32 = 20.0;
 
     /// Onboarding card bounds at the foot of Home (Faceplate logical grid -> px); in Studio the
     /// whole foot (its fade, the line and the key).
     pub fn setup_card_rect() -> Rect {
         if fp::studio::on() {
-            let top = device::HANDSET.height - Self::SETUP_UNDER - Self::SETUP_KEY_H - Self::SETUP_GAP - 20.0 - Self::SETUP_FADE;
+            let top = device::HANDSET.height - Self::SETUP_UNDER - Self::SETUP_KEY_H - Self::SETUP_GAP - 20.0 - Self::SETUP_SOFT;
             return fp::bounds(0.0, top, WIDTH, device::HANDSET.height - top);
         }
         let w = WIDTH - 2.0 * layout::MARGIN;
@@ -527,7 +573,6 @@ impl Home {
         }
         if !self.searching
             && !self.editing
-            && !self.foot.shown()
             && state.setup_shown()
             && Self::setup_card_rect().contains(x, y)
         {
@@ -604,7 +649,7 @@ impl Home {
                     return Some(crate::ui::MIC);
                 }
                 let c = fp::px(STUDIO_CLEAR.0);
-                if !self.query.is_empty() && f.contains(x, y) && (c - fp::px(22.0)..f.x1).contains(&x) {
+                if !self.query.is_empty() && f.contains(x, y) && (c - fp::px(26.0)..f.x1).contains(&x) {
                     return Some(CLEAR);
                 }
             } else if !self.query.is_empty() && f.contains(x, y) && x >= f.x1 - fp::px(size::CONTROL_MD) {
@@ -655,18 +700,18 @@ impl Home {
         self.cells
             .iter()
             .enumerate()
-            .position(|(i, t)| t.rect(self.scroll).contains(x, y) && apps.get(i).is_none_or(|a| self.gone.as_deref() != Some(a.name.as_str())))
+            .position(|(_, t)| t.rect(self.scroll).contains(x, y))
     }
 
     /// (9 Dec) Whether the agent's key stands at Home's foot (key.rs): the look has one, and
-    /// Home is at rest (not searching, not in edit mode, no key Done at the foot, no first-run
-    /// card there).
+    /// Home is at rest (not searching, not in edit mode, no first-run card there).
     pub fn key_stands(&self, state: &State) -> bool {
-        crate::key::form().is_some() && !self.searching && !self.editing && !self.still && !self.foot.shown() && !state.setup_shown()
+        crate::key::form().is_some() && !self.searching && !self.editing && !state.setup_shown()
     }
 
     /// The agent's key as it stands now, saying what the agent does.
     pub fn key_layout(&self, state: &State) -> Option<crate::key::Layout> {
+        // (what the OS Store changed takes its place for a while: changed.rs)
         let form = crate::key::form().filter(|_| self.key_stands(state))?;
         Some(crate::key::layout(form, &crate::key::doing(state, std::time::Instant::now()), &self.fonts))
     }
@@ -684,11 +729,12 @@ impl Home {
     /// (9 Dec) Where the agent's key is drawn while it moves (its width, words, line or pulse):
     /// the rows it stands in, across the screen, with room for its pulse.
     pub fn key_moving(&self, state: &State) -> Option<Rect> {
-        let l = self.key_layout(state)?;
-        if !self.key_motion.moving(violet::frame::time()) {
-            return None;
-        }
-        let (_, y, _, h) = l.key;
+        self.key_row(state).filter(|_| self.key_motion.moving(violet::frame::time()))
+    }
+
+    /// The same, moving or not.
+    pub fn key_row(&self, state: &State) -> Option<Rect> {
+        let (_, y, _, h) = self.key_layout(state)?.key;
         Some(fp::bounds(0.0, y - 14.0, crate::key::SCREEN_W, h + 28.0).intersect(crate::key::area()))
     }
 
@@ -711,7 +757,7 @@ impl Home {
     pub fn changed_update(&self, state: &State, before: f64) -> Option<Rect> {
         state.update.as_ref()?;
         let r = self.update_rect()?;
-        if crate::update_card::frame(before) == crate::update_card::frame(self.motion_ms) {
+        if crate::update_card::frame(self.since_shown(before)) == crate::update_card::frame(self.since_shown(self.motion_ms)) {
             return None;
         }
         let area = crate::update_card::icon_area(r).intersect(r).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
@@ -725,6 +771,9 @@ impl Home {
     }
 
     pub fn build_rect(&self) -> Option<Rect> {
+        if let Some(cell) = self.making {
+            return Some(cell.rect(self.scroll));
+        }
         crate::build::shown().then(|| crate::build::rest(top_y() + crate::update_card::room() + crate::mac_offer::room()).offset(0, -fp::px(self.scroll)))
     }
 
@@ -735,7 +784,7 @@ impl Home {
         if crate::build::frame(b, before - self.build_began) == crate::build::frame(b, self.motion_ms - self.build_began) {
             return None;
         }
-        let area = crate::build::picture_area(r).intersect(r).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
+        let area = crate::build::picture_area(r, self.making.map(|cell| cell.dims())).intersect(r).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
         (!area.is_empty()).then_some(area)
     }
 
@@ -744,13 +793,22 @@ impl Home {
         !self.unpressed && state.pressed == Some(id)
     }
 
-    pub fn draw(
-        &self,
-        canvas: &mut Canvas,
-        legacy_fonts: &violet::Fonts,
-        state: &State,
-        clip: Rect,
-    ) {
+    /// Home, or its search, within `clip`; and over the words of the search their caret and what is taken of them.
+    pub fn draw(&self, canvas: &mut Canvas, legacy_fonts: &violet::Fonts, state: &State, clip: Rect) {
+        if !self.searching {
+            return self.draw_page(canvas, legacy_fonts, state, clip);
+        }
+        if self.no_caret {
+            return self.field.bare(&self.query, || self.draw_page(canvas, legacy_fonts, state, clip));
+        }
+        let previous = canvas.clip();
+        canvas.set_clip(previous.intersect(clip));
+        self.field.dark(fp::look().settings.dark_appearance());
+        self.field.on(fp::g().chassis);
+        self.field.around(canvas, &self.fonts, &self.query, |canvas| self.draw_page(canvas, legacy_fonts, state, clip));
+        canvas.set_clip(previous);
+    }
+    fn draw_page(&self, canvas: &mut Canvas, legacy_fonts: &violet::Fonts, state: &State, clip: Rect) {
         let previous = canvas.clip();
         canvas.set_clip(previous.intersect(clip));
         canvas.fill(canvas.clip(), fp::g().chassis);
@@ -768,7 +826,7 @@ impl Home {
         canvas.set_clip(visible);
         if self.searching && fp::studio::on() {
             self.draw_studio_found(canvas, state, visible);
-            self.keyboard.draw_grey(canvas, legacy_fonts);
+            self.draw_keys(canvas, legacy_fonts);
         } else if self.searching {
             let results = self.results(&state.apps);
             for (row, i) in results.iter().copied().enumerate() {
@@ -833,16 +891,12 @@ impl Home {
                 );
                 canvas.set_clip(visible);
             }
-            self.keyboard.draw_grey(canvas, legacy_fonts);
+            self.draw_keys(canvas, legacy_fonts);
         } else {
-            let lifted = self
-                .lifted
-                .as_ref()
-                .and_then(|(id, _, _)| state.apps.iter().position(|a| a.name == *id));
             // Compact Studio update card right under the header, scrolling with the tiles
             if let (Some(u), Some(r)) = (&state.update, self.update_rect()) {
                 if r.touches(visible) {
-                    crate::update_card::draw(canvas, &self.fonts, u, r, visible, self.is_pressed(state, crate::ui::UPDATE), self.motion_ms,
+                    crate::update_card::draw(canvas, &self.fonts, u, r, visible, self.is_pressed(state, crate::ui::UPDATE), self.since_shown(self.motion_ms),
                         state.mac_offer.as_ref().and_then(crate::mac_offer::Offer::update_waits));
                     canvas.set_clip(visible);
                 }
@@ -865,29 +919,16 @@ impl Home {
             // (9 Dec) the build on Home, first, scrolling with the tiles
             if let (Some(b), Some(r)) = (&state.build, self.build_rect()) {
                 if r.touches(visible) {
-                    crate::build::draw(canvas, &self.fonts, b, r, visible, self.is_pressed(state, crate::ui::BUILD), self.motion_ms - self.build_began);
+                    let (pressed, ms) = (self.is_pressed(state, crate::ui::BUILD), self.motion_ms - self.build_began);
+                    match self.making {
+                        Some(cell) => crate::build::draw_among(canvas, &self.fonts, b, r, cell.dims(), visible, pressed, self.index, ms),
+                        None => crate::build::draw(canvas, &self.fonts, b, r, visible, pressed, ms),
+                    }
                     canvas.set_clip(visible);
                 }
             }
-            for i in (0..self.cells.len())
-                .filter(|i| Some(*i) != lifted)
-                .chain(lifted)
-            {
-                // (a tile going into the bin is drawn by the bin's own movement, not here; nor,
-                // in edit mode's still picture, one drawn apart over it)
-                if self.gone.as_deref() == Some(state.apps[i].name.as_str())
-                    || (self.still && self.is_apart(&state.apps[i].name))
-                {
-                    continue;
-                }
-                let cell = self.cells[i];
-                let mut r = cell.rect(self.scroll);
-                // (edit mode's tremble is tremble.rs's, every frame, over the still picture: a
-                // whole drawing of Home stands the tiles straight)
-                if lifted == Some(i) {
-                    let (_, x, y) = self.lifted.as_ref().unwrap();
-                    r = r.offset(x - r.x0, y - r.y0);
-                }
+            for (i, &cell) in self.cells.iter().enumerate().filter(|_| !self.bare) {
+                let r = cell.rect(self.scroll);
                 if !r.touches(visible) {
                     continue;
                 }
@@ -896,7 +937,7 @@ impl Home {
         }
         canvas.set_clip(previous.intersect(clip));
         self.draw_own_status(canvas, state);
-        // (9 Dec) the agent's key over Home's foot, under the field, the key Done and the sheet
+        // (9 Dec) the agent's key over Home's foot, under the field and the sheet
         self.draw_agent_key(canvas, state);
         canvas.set_clip(previous.intersect(clip));
         // the field with the agent's key: in search, or above the tiles when it is always there
@@ -912,18 +953,14 @@ impl Home {
             let top = field.y0 as f32 / fp::SCALE;
             canvas.set_clip(previous.intersect(clip).intersect(Rect::new(0, if self.searching { fp::px(device::HANDSET.safe_top) } else { 0 }, violet::W as i32, violet::H as i32)));
             if fp::studio::on() {
-                self.draw_studio_field(canvas, state, field, dy);
+                // (above the tiles it goes with them: its words are set where they stand at rest)
+                canvas.shifted(dy, |canvas| self.draw_studio_field(canvas, state, field));
                 canvas.set_clip(previous.intersect(clip));
-                if !self.still && (self.editing || self.foot.shown()) {
-                    self.draw_done(canvas);
-                } else if !self.still && !self.searching && !self.editing && state.setup_shown() {
+                if !self.searching && !self.editing && state.setup_shown() {
                     self.draw_setup(canvas, state);
                 }
                 if let Some(sheet) = &state.offer_sheet {
                     sheet.draw(canvas, &self.fonts);
-                }
-                if let Some(sheet) = &state.sheet {
-                    crate::sheet::draw_sheet(canvas, &self.fonts, sheet, sheet.bar(std::time::Instant::now()));
                 }
                 canvas.set_clip(previous);
                 return;
@@ -956,7 +993,7 @@ impl Home {
                 fp::icon(canvas, "close", key.x0 as f32 / fp::SCALE + (size::CONTROL_SM - size::ICON_XS) / 2.0, top + (size::CONTROL_MD - size::ICON_XS) / 2.0, size::ICON_XS, boxes.ink_1);
             }
             if self.searching && !self.no_caret {
-                canvas.fill(self.caret().offset(0, dy), boxes.accent);
+                self.caret_behind(canvas, dy);
             }
             let mic = mic().offset(0, dy);
             // the accent key, lit and grained as the look has it (round 25 `accentKey`)
@@ -971,16 +1008,11 @@ impl Home {
             );
             canvas.set_clip(previous.intersect(clip));
         }
-        if !self.still && (self.editing || self.foot.shown()) {
-            self.draw_done(canvas);
-        } else if !self.still && !self.searching && !self.editing && state.setup_shown() {
+        if !self.searching && !self.editing && state.setup_shown() {
             self.draw_setup(canvas, state);
         }
         if let Some(sheet) = &state.offer_sheet {
             sheet.draw(canvas, &self.fonts);
-        }
-        if let Some(sheet) = &state.sheet {
-            crate::sheet::draw_sheet(canvas, &self.fonts, sheet, sheet.bar(std::time::Instant::now()));
         }
         canvas.set_clip(previous);
     }
@@ -989,7 +1021,7 @@ impl Home {
     /// handset the system's band prints them over Home's own rows (and over a pull's frames,
     /// which lay it here too on the Mac, as the band does on the phone).
     pub fn draw_own_status(&self, canvas: &mut Canvas, state: &State) {
-        let own_status = cfg!(target_os = "macos");
+        let own_status = cfg!(not(target_env = "musl"));
         if let (true, Some(time)) = (own_status, &state.now) {
             self.fonts.label(
                 canvas,
@@ -1022,13 +1054,9 @@ impl Home {
         }
     }
 
-    /// One tile, its box at `r` and its inside laid out for `cell` (a row or a tile, its type):
-    /// in its place, carried, or on its way to another place or size in edit mode (glide.rs),
-    /// where the box changes its real width and height and its name and picture stay in their
-    /// corners. `key_scale`: the size key's own size (it starts larger when it is touched).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_tile(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
-        self.tile_in(canvas, state, i, r, cell, visible, key_scale, self.is_pressed(state, i), true)
+    /// Tile `i` as Home at rest has it, its box at `r`.
+    pub fn draw_tile_at_rest(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell) {
+        self.draw_tile_cached(canvas, state, i, r, cell, r, 1.0);
     }
 
     /// Draw tile `i` in `Home::draw` using a cached static sprite when unpressed and at frame 0.
@@ -1036,24 +1064,23 @@ impl Home {
     fn draw_tile_cached(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
         let pressed = self.is_pressed(state, i);
         let app = &state.apps[i];
-        let bar = cell.height == 1;
+        let bar = crate::tile::bar(cell.dims());
         let running = has_running_app(&state.running, &app.name);
         let name = picture(&app.name);
-        let frame = if bar && !marked(name) {
+        let frame = if bar && !fp::is_drawn(name) {
             0
         } else {
-            fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running)
+            self.film(i, &app.name, running, self.motion_ms).0
         };
         let live = self.live.get(&app.name);
-        if pressed || frame != 0 || live.is_some() || canvas.shift_y() != 0 || r.width() <= 0 || r.height() <= 0 {
+        if pressed || frame != 0 || live.is_some() || canvas.shift_y() != 0 || r.width() <= 0 || r.height() <= 0 || self.lands(state, i) {
             self.tile_in(canvas, state, i, r, cell, visible, key_scale, pressed, true);
             return;
         }
         let look = fp::look();
         let look_id = look as *const fp::Look as usize;
         let lead = i == 0 && look.is("tones", "lead") && !self.index;
-        let new_install = self.layout.new_apps.contains(&app.name) && !self.editing;
-        let bare = bar && self.editing && !self.index;
+        let new_install = self.layout.new_apps.contains(&app.name);
         let (rw, rh) = (r.width(), r.height());
         let dst = r.intersect(visible).intersect(canvas.clip());
         if dst.is_empty() {
@@ -1075,15 +1102,14 @@ impl Home {
                 e.key.look_id == look_id
                     && e.key.picture == name
                     && e.key.label == label
-                    && e.key.dims == (cell.width, cell.height)
+                    && e.key.dims == cell.dims()
                     && e.key.w == rw
                     && e.key.h == rh
                     && e.key.lead == lead
                     && e.key.running == running
                     && e.key.new_install == new_install
                     && e.key.index == self.index
-                    && e.key.bare == bare
-            });
+                });
             if !hit {
                 let mut sprite = Canvas::new(rw as usize, rh as usize);
                 let local = sprite.bounds();
@@ -1098,22 +1124,21 @@ impl Home {
                     running,
                     new_install,
                     index: self.index,
-                    bare,
+                    bare: false,
                 };
-                crate::tile::draw_moved(&mut sprite, &self.fonts, local, (cell.width, cell.height), &face, local, false);
+                crate::tile::draw_moved(&mut sprite, &self.fonts, local, cell.dims(), &face, local, false);
                 let key = TileKey {
                     look_id,
                     name: app.name.clone(),
                     picture: name.to_string(),
                     label: label.to_string(),
-                    dims: (cell.width, cell.height),
+                    dims: cell.dims(),
                     w: rw,
                     h: rh,
                     lead,
                     running,
                     new_install,
                     index: self.index,
-                    bare,
                 };
                 if cache.entries.len() >= 32 {
                     cache.entries.clear();
@@ -1136,60 +1161,60 @@ impl Home {
         self.tile_in(canvas, state, i, r, cell, visible, 1.0, pressed, false)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn tile_in(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, _key_scale: f32, pressed: bool, shrink: bool) {
-        let look = fp::look();
-        let ground = &look.ground;
+    /// The app of tile `i` was made until now, and what it was made of comes to rest in it (build.rs).
+    fn lands(&self, state: &State, i: usize) -> bool {
+        !self.editing && !self.searching && crate::build::lands(&state.apps[i].title)
+    }
+
+    /// What tile `i` shows, called `label`.
+    fn face<'a>(&'a self, state: &'a State, i: usize, label: &'a str, pressed: bool) -> crate::tile::Face<'a> {
         let app = &state.apps[i];
-        let bar = cell.height == 1;
         let running = has_running_app(&state.running, &app.name);
-        let name = picture(&app.name);
-        // the box, the name, the lamp and the picture are the tile's own (tile.rs, which the
-        // Arcade draws its tiles with too)
-        // (a name its owner gave it, from the hold menu's Rename)
-        let renamed = crate::edit::renamed(&app.name);
-        let face = crate::tile::Face {
-            label: renamed.as_deref().unwrap_or_else(|| crate::ui::display_label(app)),
-            picture: name,
-            frame: fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running),
+        crate::tile::Face {
+            label,
+            picture: picture(&app.name),
+            frame: self.film(i, &app.name, running, self.motion_ms).0,
             live: self.live.get(&app.name),
             pressed,
             // the first tile may lead: the black of a strong key, with light print
-            lead: i == 0 && look.is("tones", "lead") && !self.index,
+            lead: i == 0 && fp::look().is("tones", "lead") && !self.index,
             running,
-            new_install: self.layout.new_apps.contains(&app.name) && !self.editing,
+            new_install: self.layout.new_apps.contains(&app.name),
             index: self.index,
-            bare: bar && self.editing && !self.index,
-        };
-        if pressed && shrink && !self.editing && r.width() > 0 && r.height() > 0 {
+            bare: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tile_in(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, _key_scale: f32, pressed: bool, shrink: bool) {
+        let ground = &fp::look().ground;
+        let app = &state.apps[i];
+        // the box, the name, the lamp and the picture are the tile's own (tile.rs, which the
+        // Arcade draws its tiles with too)
+        // (a name its owner gave it: rename.rs)
+        let renamed = crate::edit::renamed(&app.name);
+        let face = self.face(state, i, renamed.as_deref().unwrap_or_else(|| crate::ui::display_label(app)), pressed);
+        if self.lands(state, i) {
+            // (under a finger it is the app at once)
+            if pressed {
+                crate::build::landed();
+            } else if crate::build::draw_lands(canvas, &self.fonts, r, cell.dims(), &face, visible, self.motion_ms - self.build_began) {
+                return;
+            }
+        }
+        if pressed && shrink && r.width() > 0 && r.height() > 0 {
             // pressed, the whole tile is smaller about its middle (the press spring's rest,
             // press.rs), its box in the pressed tones
             let mut sprite = Canvas::new(r.width() as usize, r.height() as usize);
             let local = sprite.bounds();
             sprite.fill(local, ground.chassis);
-            crate::tile::draw_moved(&mut sprite, &self.fonts, local, (cell.width, cell.height), &face, local, false);
+            crate::tile::draw_moved(&mut sprite, &self.fonts, local, cell.dims(), &face, local, false);
             let clip = visible.intersect(canvas.clip());
             crate::land::scaled_in(canvas, &sprite, r, crate::press::rest(r), ground.chassis, clip);
             canvas.set_clip(visible);
         } else {
-            crate::tile::draw_moved(canvas, &self.fonts, r, (cell.width, cell.height), &face, visible, false);
+            crate::tile::draw_moved(canvas, &self.fonts, r, cell.dims(), &face, visible, false);
         }
-    }
-
-    /// The key at the foot as it stands now: its frame (logical x, y, width, height). It says
-    /// "Done" alone (faceplate e5e53c9: no bin, no "Delete"; a tile is taken off with its own
-    /// key, and one carried onto the foot is only carried).
-    fn foot_frame(&self, _now: Instant) -> FootFrame {
-        let word = edit_foot::REST;
-        let h = size::CONTROL_MD;
-        // .os-done: at least one module and a half wide, 32 of padding either side
-        let w = (1.5 * (STEP - layout::SEAM)).max(2.0 * space::S32 + self.fonts.width(fp::t().label, word));
-        let x = (WIDTH - w) / 2.0;
-        let base = Self::done();
-        // (it comes up from its height and 32 below its place, os.css `.os-done`)
-        let y = base.y0 as f32 / fp::SCALE + self.foot.rise() * (h + space::S32);
-        let word_left = WIDTH / 2.0 - self.fonts.width(fp::t().label, word) / 2.0;
-        FootFrame { x, y, w, h, word, word_left }
     }
 
     /// First-run onboarding card at the foot of Home (Faceplate tokens: Elfenbein/dark/etc.).
@@ -1326,13 +1351,16 @@ impl Home {
             _ if joining => (first_run::lines::JOINING, name),
             _ => (first_run::lines::WIFI, first_run::keys::WIFI),
         };
-        // the page: from nothing to whole over the first 16, whole under that
+        // (24 Dec) the page is the theme's, as under the tiles above it; on a dark one the key is white, as the agent's are
+        let look = fp::look();
+        let (page, dark) = (look.ground.chassis, look.dark);
+        // the page: from nothing to whole over the first of it, whole under that
         let clip = canvas.clip();
-        let solid = foot.y0 + fp::px(Self::SETUP_FADE);
+        let solid = foot.y0 + fp::px(Self::SETUP_SOFT);
         let span = (solid - foot.y0).max(1) as f32;
         for y in foot.y0.max(clip.y0)..solid.min(clip.y1) {
-            let a = ((((y - foot.y0) as f32 + 0.5) / span) * 255.0).round() as u8;
-            canvas.blend_span8(y, clip.x0, clip.x1, st::GROUND, a);
+            let a = (fp::spring::smoothstep(0.0, 1.0, ((y - foot.y0) as f32 + 0.5) / span) * 255.0).round() as u8;
+            canvas.blend_span8(y, clip.x0, clip.x1, page, a);
         }
         let dst_solid = Rect::new(0, solid, violet::W as i32, foot.y1).intersect(clip);
         if dst_solid.is_empty() {
@@ -1357,18 +1385,21 @@ impl Home {
         if !hit {
             let sh = (foot.y1 - solid) as usize;
             let mut sprite = Canvas::new(violet::W, sh);
-            sprite.fill(sprite.bounds(), st::GROUND);
+            sprite.fill(sprite.bounds(), page);
             let local_key = key.offset(0, -solid);
             let (kx, ky) = (local_key.x0 as f32 / fp::SCALE, local_key.y0 as f32 / fp::SCALE);
             let (kw, kh) = (local_key.width() as f32 / fp::SCALE, local_key.height() as f32 / fp::SCALE);
             // the line: 14/20, black at 56 %, centred, 12 over the key
             let small = fp::Style { size: 14.0, line: 20.0, tracking_em: -0.112 / 14.0, ..st::text_style() };
             let lw = self.fonts.width(small, line);
-            self.fonts.label(&mut sprite, small, line, half_px((WIDTH - lw) / 2.0), ky - Self::SETUP_GAP - small.line, st::SOFT);
+            self.fonts.label(&mut sprite, small, line, half_px((WIDTH - lw) / 2.0), ky - Self::SETUP_GAP - small.line, if dark { 0x99FF_FFFF } else { st::SOFT });
             // the key
             let (fill, ink) = match (joining, pressed) {
-                (true, false) => (st::TILE, st::INK),
-                (true, true) => (st::PRESSED, st::INK),
+                (true, _) if dark => (fp::dark::KEY, st::ON_KEY),
+                (false, false) if dark => (st::ON_KEY, st::KEY),
+                (false, true) if dark => (fp::dark::WHITE_DOWN, st::KEY),
+                (true, false) => (dress::t().tile, st::INK),
+                (true, true) => (dress::t().pressed, st::INK),
                 (false, false) => (st::KEY, st::ON_KEY),
                 (false, true) => (st::KEY_PRESSED, st::ON_KEY),
             };
@@ -1386,15 +1417,15 @@ impl Home {
                 let previous = sprite.clip();
                 sprite.set_clip(previous.intersect(fp::bounds(left, top, mark, mark)));
                 if reduce {
-                    fp::ring::Ring::settled(fp::ring::POINTS, fp::ring::Mode::Load, 0.0).draw(&mut sprite, cx, cy, mark, st::INK);
+                    fp::ring::Ring::settled(fp::ring::POINTS, fp::ring::Mode::Load, 0.0).draw(&mut sprite, cx, cy, mark, ink);
                 } else {
-                    fp::ring::draw(&mut sprite, cx, cy, mark, fp::ring::Mode::Load, self.motion_ms / 1000.0, st::INK);
+                    fp::ring::draw(&mut sprite, cx, cy, mark, fp::ring::Mode::Load, self.motion_ms / 1000.0, ink);
                 }
                 sprite.set_clip(previous);
             } else if state.setup == crate::ui::Setup::Pair {
                 qr_mark(&mut sprite, left, top, mark, ink);
             } else {
-                wifi_mark(&mut sprite, left, top, mark, ink);
+                fp::line::wifi_in(&mut sprite, left, top, mark, ink, fp::line::Wifi::On(3));
             }
             self.fonts.label(&mut sprite, words, word, left + mark + 10.0, ky + (kh - words.line) / 2.0, ink);
             cache.setup = Some((setup_key, sprite));
@@ -1425,7 +1456,7 @@ impl Home {
     /// (9 Dec) Where the first run's ring shows another frame than it did at `before` (ms):
     /// while it joins, in Studio, at the ring's pace.
     pub fn changed_setup(&self, state: &State, before: f64) -> Option<Rect> {
-        if !fp::studio::on() || self.searching || self.editing || self.foot.shown() || !state.setup_shown() || !Self::setup_joining(state) {
+        if !fp::studio::on() || self.searching || self.editing || !state.setup_shown() || !Self::setup_joining(state) {
             return None;
         }
         if fp::look().settings.is("reduce", "on") || (before / crate::key::RING_EVERY).floor() == (self.motion_ms / crate::key::RING_EVERY).floor() {
@@ -1434,116 +1465,85 @@ impl Home {
         Some(Self::setup_button_rect())
     }
 
-    /// Edit mode's key at the foot, over the tiles (interactions.editFoot): "Done". It does not
-    /// tremble.
-    pub fn draw_done(&self, canvas: &mut Canvas) {
-        let ground = &fp::look().ground;
-        let f = self.foot_frame(Instant::now());
-        if f.y >= device::HANDSET.height {
-            return;
-        }
-        fp::plate(canvas, fp::bounds(f.x, f.y, f.w, f.h), ground.strong);
-        let label = fp::t().label;
-        self.fonts.label(canvas, label, f.word, f.word_left, f.y + (f.h - label.line) / 2.0, ground.on_strong);
-    }
-
-    /// Where the key at the foot can be drawn, at its largest (for a frame of the bin alone).
-    pub fn foot_area() -> Rect {
-        let key = Self::done();
-        let grow = fp::px(size::CONTROL_MD * (edit_foot::OVER - 1.0)) + 2;
-        Rect::new(0, key.y0 - grow, violet::W as i32, (key.y1 + grow).min(violet::H as i32))
-    }
-
-    /// Where the key at the foot can be while it comes up or goes down: from the top of its
-    /// largest to the foot of the glass.
-    pub fn foot_sweep() -> Rect {
-        let r = Self::foot_area();
-        Rect::new(0, r.y0, violet::W as i32, violet::H as i32)
-    }
-
     /// Studio's field (owner-keyboard): the grey field, a magnifier, the words (the name grey
     /// before anything is typed), the clear disc with something typed, the round black key.
-    fn draw_studio_field(&self, canvas: &mut Canvas, state: &State, field: Rect, dy: i32) {
+    fn draw_studio_field(&self, canvas: &mut Canvas, state: &State, field: Rect) {
         use fp::studio as st;
-        let top = field.y0 as f32 / fp::SCALE;
-        canvas.round_rect(field, STUDIO_FIELD_R * fp::SCALE, st::TILE);
-        // the magnifier: a ring 5 across its line, 1.5 wide, and its handle down to the right
-        let (cx, cy) = (41.75 * fp::SCALE, (top + 24.75) * fp::SCALE);
-        let ink = 0xFF3C3C3C;
-        canvas.ring(cx, cy, 5.0 * fp::SCALE, 1.5 * fp::SCALE, ink);
-        let k = 5.0 * std::f32::consts::FRAC_1_SQRT_2 * fp::SCALE;
-        canvas.line(cx + k, cy + k, cx + k + 4.2 * fp::SCALE, cy + k + 4.2 * fp::SCALE, 1.5 * fp::SCALE, ink);
+        let (top, sign) = (field.y0 as f32 / fp::SCALE, fp::kit::SIGN);
+        let signs = top + (STUDIO_FIELD_H - sign) / 2.0;
+        canvas.round_rect(field, STUDIO_FIELD_H / 2.0 * fp::SCALE, dress::t().tile);
+        violet::shop::parts::icon(canvas, "search", layout::MARGIN + fp::kit::SIGN_IN, signs, sign, 1.6, dress::t().tile_ink);
         let placeholder = self.query.is_empty();
-        let style = st::text_style();
-        let words_top = top + (STUDIO_FIELD_H - style.line) / 2.0;
-        let was = canvas.clip();
-        canvas.set_clip(was.intersect(fp::bounds(STUDIO_WORDS_X, top, STUDIO_CLEAR.0 - 14.0 - STUDIO_WORDS_X, STUDIO_FIELD_H).offset(0, 0)));
-        let (words_x, _) = self.studio_search_positions();
-        self.fonts.label(canvas, style, if placeholder { "Search or ask" } else { &self.query }, words_x, words_top, if placeholder { st::TILE_INK } else { st::INK });
-        canvas.set_clip(was);
+        let words_top = top + (STUDIO_FIELD_H - st::text_style().line) / 2.0;
+        if placeholder {
+            violet::select::hint(canvas, &self.fonts, st::text_style(), "Search or ask", STUDIO_WORDS_X, words_top, STUDIO_ROOM, dress::t().tile_ink);
+        }
+        violet::select::words(canvas, &self.fonts, st::text_style(), &self.query, STUDIO_WORDS_X, words_top, STUDIO_ROOM, dress::t().ink);
         if !placeholder {
-            let (x, r) = STUDIO_CLEAR;
-            let pressed = self.is_pressed(state, CLEAR);
-            let (ccx, ccy) = (x * fp::SCALE, (top + STUDIO_FIELD_H / 2.0) * fp::SCALE);
-            canvas.circle(ccx, ccy, r * fp::SCALE, if pressed { 0xFF8C8C8C } else { 0xFFA8A8A8 });
-            let a = 3.5 * fp::SCALE;
-            canvas.line(ccx - a, ccy - a, ccx + a, ccy + a, 1.5 * fp::SCALE, 0xFFFFFFFF);
-            canvas.line(ccx + a, ccy - a, ccx - a, ccy + a, 1.5 * fp::SCALE, 0xFFFFFFFF);
-        }
-        if self.searching && !self.no_caret {
-            canvas.fill(self.caret().offset(0, dy), st::INK);
+            let ink = if self.is_pressed(state, CLEAR) { dress::t().tile_ink } else { dress::t().ink };
+            violet::shop::parts::icon(canvas, "x", STUDIO_CLEAR.0 - sign / 2.0, signs, sign, 1.6, ink);
         }
     }
-
-    // Keep the insertion point clear of the placeholder and scroll long queries past the magnifier.
-    fn studio_search_positions(&self) -> (f32, f32) {
-        if self.query.is_empty() {
-            return (STUDIO_WORDS_X, STUDIO_WORDS_X - 4.0);
-        }
-        let end = STUDIO_WORDS_X + self.fonts.width(fp::studio::text_style(), &self.query) + 1.0;
-        let scroll = (end - (STUDIO_CLEAR.0 - 17.0)).max(0.0);
-        (STUDIO_WORDS_X - scroll, end - scroll)
+    /// A finger while search stands open. True: it is the words' of its field, and Home lets go of it.
+    pub fn words_have(&mut self, kind: u16, x: i32, y: i32) -> bool {
+        let had = self.field.any();
+        let did = self.field.touch(&mut self.query, kind, x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        self.let_go = had && did.is_none() && !self.field.any();
+        self.put |= matches!(did, Some(violet::select::Did::Put { .. }));
+        did.is_some()
+    }
+    /// What stands before the caret: by that the keyboard weighs a touch.
+    pub fn before(&self) -> String {
+        self.field.before(&self.query).to_string()
     }
 
-    pub fn caret(&self) -> Rect {
-        if fp::studio::on() {
-            let top = field().y0 as f32 / fp::SCALE;
-            let style = fp::studio::text_style();
-            let (_, x) = self.studio_search_positions();
-            return fp::bounds(x, top + (STUDIO_FIELD_H - style.line) / 2.0, 2.0, style.line);
-        }
-        let top = field().y0 as f32 / fp::SCALE;
-        let x = layout::MARGIN + space::S16 + if self.query.is_empty() { 0.0 } else { self.fonts.width(fp::t().label, &self.query) };
-        fp::bounds(x, top + (size::CONTROL_MD - fp::t().label.line) / 2.0 - 1.0, 1.5, fp::t().label.line + 2.0)
+    /// In the look before Studio: the phone's caret behind what is written in the field, which stands `dy` pixels from its place.
+    fn caret_behind(&self, canvas: &mut Canvas, dy: i32) {
+        let top = field().offset(0, dy).y0 as f32 / fp::SCALE + (size::CONTROL_MD - fp::t().label.line) / 2.0;
+        violet::select::behind(canvas, &self.fonts, fp::t().label, &self.query, layout::MARGIN + space::S16, top, fp::look().boxes.accent);
+    }
+
+    fn draw_keys(&self, canvas: &mut Canvas, fonts: &violet::Fonts) {
+        if fp::look().settings.dark_appearance() { self.keyboard.draw_dark(canvas, fonts) } else { self.keyboard.draw_grey(canvas, fonts) }
     }
 
     /// The caret alone, laid over search's field as Home draws it (a pull that came to rest
     /// open: its last frame is search without the caret). Returns where it was drawn.
     pub fn draw_caret(&self, canvas: &mut Canvas) -> Rect {
-        let r = self.caret();
-        canvas.fill(r, if fp::studio::on() { fp::studio::INK } else { fp::look().boxes.accent });
-        r
+        if fp::studio::on() {
+            self.field.dark(fp::look().settings.dark_appearance());
+            self.field.around(canvas, &self.fonts, &self.query, |_| {
+                // (its words are there already)
+                if self.query.is_empty() {
+                    violet::select::hinted();
+                }
+                let style = fp::studio::text_style();
+                violet::select::here(&self.fonts, style, &self.query, STUDIO_WORDS_X, field().y0 as f32 / fp::SCALE + (STUDIO_FIELD_H - style.line) / 2.0, STUDIO_ROOM)
+            });
+            return self.field.covers(&self.query).unwrap_or(field());
+        }
+        self.caret_behind(canvas, 0);
+        field()
     }
 
     /// Search's page in Studio (faceplate 735a42b): Suggested and the card of four, or the rows that
     /// match and the agent's black key.
     fn draw_studio_found(&self, canvas: &mut Canvas, state: &State, visible: Rect) {
-        const TILE: u32 = 0xFFF0F0F0;
-        const PRESSED: u32 = 0xFFE4E4E4;
-        const INK: u32 = 0xFF000000;
-        const FAINT: u32 = 0xFF8F8F8F; // rgb(0 0 0 / .44) on white
-        const CHEVRON: u32 = 0xFFADADAD; // rgb(0 0 0 / .32) on #F0F0F0
+        use fp::studio as st;
+        let d = dress::t();
         let body = fp::Style { mono: false, size: 14.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
         let results = self.results(&state.apps);
         let written = !self.query.trim().is_empty();
-        let label = if !written { "Suggested" } else if results.is_empty() { "No results" } else { "Results" };
-        self.fonts.label(canvas, body, label, layout::MARGIN + 20.0, S_LABEL_Y, FAINT);
+        let label = if !written { "Suggested" } else if !results.is_empty() { "Results" } else { "No results" };
+        if !self.only_does(results.len()) {
+            self.fonts.label(canvas, body, label, layout::MARGIN + st::IN, S_LABEL_Y, d.soft);
+        }
         if written && !results.is_empty() {
             let n = results.len().to_string();
-            self.fonts.label(canvas, body, &n, WIDTH - layout::MARGIN - 20.0 - self.fonts.width(body, &n), S_LABEL_Y, FAINT);
+            self.fonts.label(canvas, body, &n, WIDTH - layout::MARGIN - st::IN - self.fonts.width(body, &n), S_LABEL_Y, d.soft);
         }
         if !written {
-            canvas.round_rect(fp::bounds(layout::MARGIN, S_BODY_Y, DECK, S_CARD_H), 23.0 * fp::SCALE, TILE);
+            canvas.round_rect(fp::bounds(layout::MARGIN, S_BODY_Y, DECK, S_CARD_H), 23.0 * fp::SCALE, d.tile);
         }
         for (row, i) in results.iter().copied().enumerate() {
             let r = self.result_at(row);
@@ -1551,45 +1551,58 @@ impl Home {
                 continue;
             }
             let pressed = state.pressed == Some(i);
-            let (title, name) = crate::search::label(&state.apps, &self.notes, i, true);
+            let (title, name) = crate::search::label(&state.apps, &self.notes, i, false);
             let (x, y, w) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE);
             if !written {
                 if pressed {
-                    canvas.round_rect(r, 16.0 * fp::SCALE, PRESSED);
+                    canvas.round_rect(r, 16.0 * fp::SCALE, d.pressed);
                 }
-                crate::tile::draw_picture(canvas, &title, picture(name), 0, x + (w - 32.0) / 2.0, y + S_APP_PICTURE, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
+                crate::tile::draw_picture(canvas, &title, picture(name), 0, x + (w - 32.0) / 2.0, y + S_APP_PICTURE, 32.0, (fp::Hold::Centre, fp::Hold::Grid), d.ink, None);
                 // (9 Dec, the owner: "long names … add … at the end") one line, cut with "…"
-                fp::parts::one_line_mid(canvas, &self.fonts, body, &title, x + 4.0, x + w - 4.0, y + S_APP_NAME, INK);
+                fp::parts::one_line_mid(canvas, &self.fonts, body, &title, x + 4.0, x + w - 4.0, y + S_APP_NAME, d.ink);
             } else {
-                canvas.round_rect(r, 23.0 * fp::SCALE, if pressed { 0xFFE8E8E8 } else { TILE });
-                crate::tile::draw_picture(canvas, &title, picture(name), 0, x + 20.0, y + (S_ROW_H - 32.0) / 2.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
-                // (one line, cut with "…" 12 before the chevron)
-                fp::parts::one_line(canvas, &self.fonts, body, &title, x + 20.0 + 32.0 + 14.0, y + (S_ROW_H - 20.0) / 2.0, w - 66.0 - 22.0 - 10.0 - 12.0, INK);
-                // the chevron, 10 x 16, 22 from the right
-                let (cx, cy) = (x + w - 22.0 - 10.0, y + S_ROW_H / 2.0);
-                canvas.line((cx + 2.0) * fp::SCALE, (cy - 6.0) * fp::SCALE, (cx + 8.0) * fp::SCALE, cy * fp::SCALE, 1.6 * fp::SCALE, CHEVRON);
-                canvas.line((cx + 8.0) * fp::SCALE, cy * fp::SCALE, (cx + 2.0) * fp::SCALE, (cy + 6.0) * fp::SCALE, 1.6 * fp::SCALE, CHEVRON);
+                canvas.round_rect(r, st::ROW_RADIUS * fp::SCALE, if pressed { d.pressed } else { d.tile });
+                crate::tile::draw_picture(canvas, &title, picture(name), 0, x + st::IN, y + (S_ROW_H - 32.0) / 2.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), d.ink, None);
+                // (one line, cut with "…" before the arrow)
+                let (words, end) = (st::IN + 32.0 + st::BESIDE, w - st::IN - 8.0 - st::BESIDE);
+                // (a note, a page of Settings: that stands at its end, as what is set does in every row, and the name is cut before it)
+                let of = crate::search::of(&self.notes, i).unwrap_or("");
+                let own = if of.is_empty() { 0.0 } else { self.fonts.width(body, of) };
+                fp::parts::one_line(canvas, &self.fonts, body, &title, x + words, y + (S_ROW_H - 20.0) / 2.0, end - words - if own > 0.0 { own + st::BESIDE } else { 0.0 }, d.ink);
+                self.fonts.label(canvas, body, of, x + end - own, y + (S_ROW_H - 20.0) / 2.0, d.soft);
+                violet::shop::parts::icon(canvas, "right", x + w - st::IN - 12.0, y + S_ROW_H / 2.0 - 9.0, 18.0, 1.6, d.ink);
             }
         }
         if written {
             let k = self.ask(results.len());
             let asked = state.pressed == Some(ASK);
-            canvas.round_rect(k, 19.0 * fp::SCALE, if asked { 0xFF262626 } else { INK });
+            canvas.round_rect(k, st::KEY_RADIUS * fp::SCALE, if asked { d.key_pressed } else { d.key });
             let (x, y) = (k.x0 as f32 / fp::SCALE, k.y0 as f32 / fp::SCALE);
             let key_style = fp::Style { mono: false, size: 15.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
-            let words = fp::parts::one_line_text(&self.fonts, key_style, &format!("Ask Violet: {}", self.query.trim()), DECK - 48.0 - 38.0);
-            let tw = self.fonts.width(key_style, &words);
-            let left = x + (DECK - 28.0 - 10.0 - tw) / 2.0;
-            fp::ring::draw(canvas, left + 14.0, y + S_KEY_H / 2.0, 28.0, fp::ring::Mode::Hand, self.motion_ms / 1000.0, 0xFFFFFFFF);
+            // (24 Dec) what the phone does itself it says: a timer needs no agent
+            let does = match violet::top::wish(&self.query, true) {
+                Some(violet::top::Wish::Timer(s)) => format!("Timer, {}", violet::top::in_words(s)),
+                Some(violet::top::Wish::StopTimer) => "Stop the timer".into(),
+                None => format!("Ask Violet: {}", self.query.trim()),
+            };
+            let words = fp::parts::one_line_text(&self.fonts, key_style, &does, DECK - 48.0 - fp::ring::KEY_AHEAD);
+            let (ring, left) = fp::ring::in_key(x, DECK, self.fonts.width(key_style, &words));
+            fp::ring::draw_in_key(canvas, ring, y + S_KEY_H / 2.0, self.motion_ms / 1000.0, d.on_key);
             canvas.set_clip(visible.intersect(k.inset(fp::px(20.0))));
-            self.fonts.label(canvas, key_style, &words, left + 38.0, y + (S_KEY_H - 20.0) / 2.0, 0xFFFFFFFF);
+            self.fonts.label(canvas, key_style, &words, left, y + (S_KEY_H - 20.0) / 2.0, d.on_key);
             canvas.set_clip(visible);
         }
     }
 
+    /// (24 Dec) Search has understood something the phone does itself (a timer), and no application is called that:
+    /// nothing was looked for in vain, so the key stands right under the field.
+    fn only_does(&self, count: usize) -> bool {
+        count == 0 && violet::top::wish(&self.query, true).is_some()
+    }
+
     fn ask(&self, count: usize) -> Rect {
         if fp::studio::on() {
-            let top = S_BODY_Y + count as f32 * (S_ROW_H + 4.0) + 16.0;
+            let top = if self.only_does(count) { FIELD_Y + STUDIO_FIELD_H } else { S_BODY_Y + count as f32 * (S_ROW_H + 4.0) } + 16.0;
             return fp::bounds(layout::MARGIN, top, DECK, S_KEY_H);
         }
         fp::bounds(
@@ -1611,18 +1624,45 @@ impl Home {
     pub fn changed_picture(&self, state: &State, i: usize, before: f64) -> Option<Rect> {
         let cell = self.cells.get(i)?;
         let app = &state.apps[i];
+        if self.lands(state, i) {
+            let frame = |ms: f64| crate::build::made_frame(ms - self.build_began);
+            // (its dots stand where its letter would, and its sign under its name)
+            let area = crate::build::picture_area(cell.rect(self.scroll), Some(cell.dims()));
+            let area = self.picture_rect(i, picture(&app.name)).map_or(area, |own| area.union(own)).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
+            return (frame(before) != frame(self.motion_ms) && !area.is_empty()).then_some(area);
+        }
         let name = picture(&app.name);
-        if cell.height == 1 && !marked(name) {
+        if crate::tile::bar(cell.dims()) && !fp::is_drawn(name) {
             return None;
         } // Compact pictures are still 9 × 9 glyphs (a marker set's play there too: dots.js).
         let running = state.running.contains(&app.path());
-        let delay = 60.0 * i as f64;
-        if fp::film_frame(name, before - delay, running)
-            == fp::film_frame(name, self.motion_ms - delay, running)
-        {
+        if self.film(i, &app.name, running, before).0 == self.film(i, &app.name, running, self.motion_ms).0 {
             return None;
         }
-        self.film_area(i)
+        self.film_area(i, name)
+    }
+
+    /// Home is in front once more, at `ms`: its pictures play. (The first time they draw themselves.)
+    pub fn shown(&mut self, ms: f64) {
+        if ms > 3000.0 {
+            self.shown_ms = Some(ms);
+        }
+    }
+    fn since_shown(&self, ms: f64) -> f64 {
+        ms - self.shown_ms.unwrap_or(0.0)
+    }
+    /// The frame of tile `i`'s picture at `ms` (`motion_ms`), and how long (ms) until it shows another one: None, it stands still from
+    /// here. One after the other, sixty milliseconds apart.
+    fn film(&self, i: usize, app: &str, running: bool, ms: f64) -> (usize, Option<f64>) {
+        let name = picture(app);
+        let (first, shown) = (ms - 60.0 * i as f64, self.shown_ms.unwrap_or(0.0));
+        // (under a finger at once; a tap is over before the first step)
+        let touched = self.touched.as_ref().filter(|(n, at)| n == app && *at >= shown).map(|(_, at)| ms - at + fp::marks::APPEAR_MS);
+        // (that an application is open behind Home is told by its lamp, not by its picture)
+        match fp::mark_film(name, touched.unwrap_or(first - shown), false, touched.is_some() || self.shown_ms.is_some()) {
+            Some(film) => film,
+            None => (fp::film_frame(name, first, running), film_next(name, first, running)),
+        }
     }
 
     /// How long (ms) until a picture in sight shows another frame of its film than it does at
@@ -1633,11 +1673,17 @@ impl Home {
         let mut next: Option<f64> = None;
         for (i, app) in state.apps.iter().enumerate() {
             let Some(cell) = self.cells.get(i) else { continue };
-            if (cell.height == 1 && !marked(picture(&app.name))) || self.live.contains_key(&app.name) || !cell.rect(self.scroll).touches(screen) {
+            if self.lands(state, i) {
+                if let Some(ms) = crate::build::made_next(motion_ms - self.build_began).filter(|_| cell.rect(self.scroll).touches(screen)) {
+                    next = Some(next.map_or(ms, |n: f64| n.min(ms)));
+                }
+                continue;
+            }
+            if (crate::tile::bar(cell.dims()) && !fp::is_drawn(picture(&app.name))) || self.live.contains_key(&app.name) || !cell.rect(self.scroll).touches(screen) {
                 continue;
             }
             let running = state.running.contains(&app.path());
-            if let Some(ms) = film_next(picture(&app.name), motion_ms - 60.0 * i as f64, running) {
+            if let Some(ms) = self.film(i, &app.name, running, motion_ms).1.map(|ms| ms.max(0.5)) {
                 next = Some(next.map_or(ms, |n: f64| n.min(ms)));
             }
         }
@@ -1654,7 +1700,7 @@ impl Home {
         }
         // Update card's subtle squiggly boil while in sight
         if let (Some(_), Some(r)) = (&state.update, self.update_rect()) {
-            if let Some(ms) = crate::update_card::next(motion_ms).filter(|_| r.touches(screen)) {
+            if let Some(ms) = crate::update_card::next(self.since_shown(motion_ms)).filter(|_| r.touches(screen)) {
                 next = Some(next.map_or(ms, |n: f64| n.min(ms)));
             }
         }
@@ -1667,20 +1713,34 @@ impl Home {
         next
     }
 
-    /// Where the film of tile `i` is drawn (not a row's: its picture is still).
-    fn film_area(&self, i: usize) -> Option<Rect> {
+    /// Where the sign of an app is on a tile of so many columns and rows, `h` high (points): the box it is drawn in, with what a pen may be beside that (device px, from the tile's own corner).
+    pub fn sign_box(app: &App, dims: (usize, usize), h: f32) -> Rect {
+        let (name, side) = (picture(&app.name), crate::tile::picture_side(dims));
+        let (x, y) = crate::tile::stands(name, dims, side, h);
+        fp::bounds(x - 3.0, y - 3.0, side + 6.0, side + 6.0)
+    }
+
+    /// Where the picture of tile `i` begins in its box (tile.rs `stands`), device px.
+    fn sign_at(&self, i: usize, name: &str) -> (i32, i32) {
+        let Some(cell) = self.cells.get(i) else { return (0, 0) };
+        let r = cell.rest();
+        let (x, y) = crate::tile::stands(name, cell.dims(), picture_side(cell), r.height() as f32 / fp::SCALE);
+        (fp::px(x), fp::px(y))
+    }
+
+    /// Where the film of tile `i`, `name` its picture, is drawn (not a row's: its picture is still).
+    pub fn film_area(&self, i: usize, name: &str) -> Option<Rect> {
         let cell = self.cells.get(i)?;
-        if cell.height == 1 {
+        if crate::tile::bar(cell.dims()) {
             // (a row's picture in a marker set, at its right, with the air its strokes take)
-            return self.picture_rect(i);
+            return self.picture_rect(i, name);
         }
         let r = cell.rect(self.scroll);
         // the picture's box where tile.rs puts it (Studio 24 in, else PAD_LG: 9 Dec, the top of
         // Missions' flag was left out of the area in Studio, its last frame standing there), and
         // round it the air the optical move or a stroke's torn edge may take
-        let (pad, side) = (fp::px(crate::tile::pad()), fp::px(picture_side(cell)));
-        let air = fp::px(space::S8);
-        let area = Rect::new(r.x0 + pad - air, r.y1 - pad - side - air, r.x0 + pad + side + air, r.y1 - pad + air)
+        let ((dx, dy), side, air) = (self.sign_at(i, name), fp::px(picture_side(cell)), fp::px(space::S8));
+        let area = Rect::new(r.x0 + dx - air, r.y0 + dy - air, r.x0 + dx + side + air, r.y0 + dy + side + air)
             .intersect(r)
             .intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
         (!area.is_empty()).then_some(area)
@@ -1688,15 +1748,16 @@ impl Home {
 
     /// Where a tile's picture is drawn (with the air a swelling dot may take), for a tile
     /// that moves with a sound.
-    pub fn picture_rect(&self, i: usize) -> Option<Rect> {
+    pub fn picture_rect(&self, i: usize, name: &str) -> Option<Rect> {
         let cell = self.cells.get(i)?;
-        let r = cell.rect(self.scroll);
-        let side = fp::px(picture_side(cell)) + 2 * fp::px(space::S4);
-        let pad = fp::px(crate::tile::pad()) - fp::px(space::S4);
-        let area = if cell.height == 1 {
+        let (r, air) = (cell.rect(self.scroll), fp::px(space::S4));
+        let side = fp::px(picture_side(cell)) + 2 * air;
+        let area = if crate::tile::bar(cell.dims()) {
+            let pad = fp::px(crate::tile::pad()) - air;
             Rect::new(r.x1 - pad - side, r.y0, r.x1 - pad, r.y1)
         } else {
-            Rect::new(r.x0 + pad, r.y1 - pad - side, r.x0 + pad + side, r.y1 - pad)
+            let (x, y) = self.sign_at(i, name);
+            Rect::new(r.x0 + x - air, r.y0 + y - air, r.x0 + x - air + side, r.y0 + y - air + side)
         };
         let area = area.intersect(r).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
         (!area.is_empty()).then_some(area)
@@ -1708,19 +1769,19 @@ impl Home {
     pub fn moving_picture(&self, state: &State, i: usize) -> Option<Rect> {
         let app = state.apps.get(i)?;
         let name = picture(&app.name);
-        if self.cells.get(i)?.height == 1 && !marked(name) {
+        if crate::tile::bar(self.cells.get(i)?.dims()) && !fp::is_drawn(name) {
             return None;
         }
         if self.live.contains_key(&app.name) {
-            return self.picture_rect(i);
+            return self.picture_rect(i, name);
         }
-        let film = fp::look().own_icon(name).is_some() || marked(name) || fp::art::film(&fp::picture_name(name)).is_some();
-        if film { self.film_area(i) } else { None }
+        let film = fp::look().own_icon(name).is_some() || fp::is_drawn(name) || fp::art::film(&fp::picture_name(name)).is_some();
+        if film { self.film_area(i, name) } else { None }
     }
 
-    /// Is the tile `name` drawn apart (carried, or coming down where it belongs: carry.rs).
-    pub fn is_apart(&self, name: &str) -> bool {
-        self.apart.iter().any(|n| n == name)
+    /// There is more on its page than the tiles: a field, an update, what the Mac offers, a build.
+    pub fn has_more_than_tiles(&self) -> bool {
+        (bar_always() && !self.bar_hidden) || self.update_rect().is_some() || self.mac_offer_rect().is_some() || self.build_rect().is_some()
     }
 
     pub fn tile_rect(&self, i: usize) -> Option<Rect> {
@@ -1739,7 +1800,7 @@ impl Home {
         if i == crate::ui::BUILD {
             return self.build_rect();
         }
-        if i == crate::ui::AGENT_KEY || i == crate::ui::AGENT_MIC {
+        if matches!(i, crate::ui::AGENT_KEY | crate::ui::AGENT_MIC) {
             return Some(crate::key::area());
         }
         self.cells.get(i).map(|cell| cell.rect(self.scroll))
@@ -1750,8 +1811,7 @@ impl Home {
 /// `elapsed_ms` into it, by `fp::film_frame`'s own timing: None when it never will (a film
 /// played once and at rest, a still picture, reduced motion).
 pub fn film_next(name: &str, elapsed_ms: f64, running: bool) -> Option<f64> {
-    // (9 Dec) a picture of the marker set plays as the design plays it (fp::marks::at)
-    if let Some(next) = fp::mark_next(name, elapsed_ms, running, fp::home_rest_ms()) {
+    if let Some((_, next)) = fp::mark_film(name, elapsed_ms, running, false) {
         return next.map(|ms| ms.max(0.5));
     }
     let look = fp::look();
@@ -1794,27 +1854,12 @@ pub fn field_fill() -> violet::Color {
     fp::look().boxes.key
 }
 
-struct FootFrame {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    word: &'static str,
-    word_left: f32,
-}
-
 /// The picture on a tile (tile.rs).
 fn picture_side(cell: &Cell) -> f32 {
-    crate::tile::picture_side(cell.width, cell.height)
+    crate::tile::picture_side(cell.dims())
 }
 
-/// Whether the marker set draws this picture (its film is the design's own: marks.rs).
-fn marked(name: &str) -> bool {
-    let pic = fp::picture_name(name);
-    fp::marks::on(fp::look().settings.get("iconTheme")) && (fp::marks::film(&pic).is_some() || fp::marks::film(pic.split('-').next().unwrap_or(&pic)).is_some())
-}
-
-fn picture(id: &str) -> &str {
+pub fn picture(id: &str) -> &str {
     let id = id.strip_prefix(crate::edit::SUGGEST).unwrap_or(id);
     match id {
         "locomo" => "music",
@@ -1827,6 +1872,8 @@ fn picture(id: &str) -> &str {
 }
 
 #[cfg(test)]
+mod quarter;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1834,7 +1881,8 @@ mod tests {
     fn note_results_render_and_open_the_same_title_by_tap_and_return() {
         let _look = fp::look::hold_worn();
         let dark = [("form", "faceplate"), ("theme", "anthracite"), ("appearance", "dark")];
-        for (theme, settings) in [("ivory", fp::look::CLASSIC_PHONE_BASE), ("dark", &dark), ("studio", fp::look::PHONE_BASE)] {
+        let night = [fp::look::PHONE_BASE, &[("appearance", "dark")]].concat();
+        for (theme, settings) in [("ivory", fp::look::CLASSIC_PHONE_BASE), ("dark", &dark), ("studio", fp::look::PHONE_BASE), ("studio-dark", &night)] {
             fp::look::wear(fp::look::settings_from(settings));
             let mut state = crate::pull::tests::state();
             state.apps.push(App { name: "notes".into(), title: "Notes".into() });
@@ -1861,11 +1909,21 @@ mod tests {
                 assert!((r.y0..r.y1).any(|y| (r.x0..r.x1).any(|x| cv.get(x, y) != bg)));
             }
             if let Ok(dir) = std::env::var("HOME_SEARCH_PPM_DIR") {
-                let mut ppm = format!("P6\n{} {}\n255\n", cv.w, cv.h).into_bytes();
-                for &p in &cv.px {
-                    ppm.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
-                }
-                std::fs::write(format!("{dir}/search-{theme}.ppm"), ppm).unwrap();
+                let write = |cv: &Canvas, name: &str| {
+                    let mut ppm = format!("P6\n{} {}\n255\n", cv.w, cv.h).into_bytes();
+                    for &p in &cv.px {
+                        ppm.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                    }
+                    std::fs::write(format!("{dir}/{name}-{theme}.ppm"), ppm).unwrap();
+                };
+                write(&cv, "search");
+                // (and an app, a page of Settings and notes in one list)
+                home.notes = crate::search::NoteIndex::from((7, vec![(4, "Update the map of the wells".into()), (8, "Up at six".into())]));
+                home.query = "up".into();
+                state.apps.push(App { name: "upriver".into(), title: "Upriver".into() });
+                home.arrange_for(&state.apps, &state);
+                home.draw(&mut cv, &violet::Fonts::faceplate(), &state, all);
+                write(&cv, "search-all");
             }
         }
         fp::look::wear(fp::look::Settings::default());
@@ -1955,7 +2013,7 @@ mod tests {
     }
 
     /// (9 Dec, owner-setup-wifi.json) In Studio the first run is Home's foot: the key 12, 713,
-    /// 336 × 63, the line 12 over it, the foot's fade from 665; only the key takes a touch, and
+    /// 336 × 63, the line 12 over it, the foot's soft edge from 673; only the key takes a touch, and
     /// Home keeps 104 free under its last tile.
     #[test]
     fn studio_s_first_run_stands_at_home_s_foot() {
@@ -1964,7 +2022,7 @@ mod tests {
         assert!(fp::studio::on());
         // (9 Dec, interactions.foot: the key 12 over the foot, as at its sides; it stood 24 over it)
         assert_eq!(Home::setup_button_rect(), fp::bounds(12.0, 725.0, 336.0, 63.0));
-        assert_eq!(Home::setup_card_rect(), fp::bounds(0.0, 677.0, 360.0, 123.0));
+        assert_eq!(Home::setup_card_rect(), fp::bounds(0.0, 673.0, 360.0, 127.0));
         assert_eq!(Home::setup_clearance(), 104.0);
         let mut s = crate::pull::tests::state();
         s.setup = crate::ui::Setup::Wifi;
@@ -2016,7 +2074,7 @@ mod tests {
     #[test]
     fn a_films_next_frame_is_when_film_frame_changes() {
         let _look = violet::faceplate::look::hold_worn();
-        // (9 Dec) and the marker set's pictures, played as the design plays them (marks::at)
+        // (and the marker set's pictures: marks::plays)
         for settings in [
             fp::look::settings_from(&[]),
             fp::look::settings_from(&[("motion", "always")]),
@@ -2044,6 +2102,36 @@ mod tests {
                     }
                 }
             }
+        }
+        fp::look::wear(fp::look::Settings::default());
+    }
+
+    /// The owner, 25 December: "some wiggle too fast and too strong". Home's pictures play when it comes to the front and under a finger,
+    /// for two seconds, and then nothing on Home moves and nothing wakes it.
+    #[test]
+    fn home_s_pictures_play_for_a_moment_when_it_is_seen_or_touched() {
+        let _look = violet::faceplate::look::hold_worn();
+        for icons in ["rough", "loop", "crayon"] {
+            fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("theme", "studio"), ("iconTheme", icons), ("agentKey", "off")]));
+            let mut s = crate::pull::tests::state();
+            s.apps = crate::carrysim::apps();
+            s.running = s.apps.iter().map(|a| a.path()).collect();
+            let mut home = Home::new();
+            home.layout = Default::default();
+            home.arrange(&s.apps);
+            let frames = |home: &Home, ms: f64| s.apps.iter().enumerate().map(|(i, a)| home.film(i, &a.name, true, ms).0).collect::<Vec<_>>();
+            let still = |home: &Home, ms: f64| frames(home, ms).iter().all(|f| *f == 0) && home.next_film(&s, ms).is_none();
+            assert!(!still(&home, 900.0), "{icons}: they draw themselves");
+            assert!(still(&home, 4000.0) && still(&home, 60_000.0), "{icons}: and stand, whatever runs behind Home");
+            // in front once more: not from nothing, but their films, one after the other
+            home.shown(60_000.0);
+            assert!(frames(&home, 60_100.0).iter().all(|f| *f == 0) && frames(&home, 61_500.0).iter().all(|f| *f == 0 || *f >= 7), "{icons}");
+            assert!(!still(&home, 61_500.0) && still(&home, 64_000.0));
+            // a tap changes nothing, a finger that stays moves the one it is on
+            home.touched = Some((s.apps[2].name.clone(), 70_000.0));
+            assert!(frames(&home, 70_120.0).iter().all(|f| *f == 0));
+            assert!((0..12).any(|k| { let f = frames(&home, 70_200.0 + 170.0 * k as f64); f[2] != 0 && f.iter().enumerate().all(|(i, f)| i == 2 || *f == 0) }), "{icons}");
+            assert!(still(&home, 72_400.0));
         }
         fp::look::wear(fp::look::Settings::default());
     }
@@ -2100,28 +2188,23 @@ mod resize_tests {
         list
     }
 
+    /// Whole, half, a quarter, and whole again: the key on a tile goes to the next one, and the order stays what it was.
     #[test]
-    fn card_sizes_are_locked_to_half_and_resize_affordance_is_disabled() {
+    fn a_tile_goes_from_one_size_to_the_next() {
         let _look = violet::faceplate::look::hold_worn();
         let mut home = Home::new();
         home.layout = Default::default();
-        home.layout.sizes.insert("compass".into(), TileSize::Quarter);
-        home.layout.sizes.insert("notes".into(), TileSize::Full);
         let list = apps(&[]);
         home.arrange(&list);
-        assert_eq!(home.cells.len(), list.len());
-        assert!(home.cells.iter().all(|c| (c.width, c.height) == (2, 2)));
-        for i in 0..list.len() {
-            assert_eq!(home.size_key(i), None, "corner resize hit target must be disabled");
-            assert_eq!(home.next_size(i), TileSize::Half);
+        let at = list.iter().position(|a| a.name == "notes").unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(home.tile_rect(at).map(|r| (r.width(), r.height())).unwrap());
+            home.sized("notes", home.size("notes").next());
+            home.arrange(&list);
+            assert_eq!((home.cells.len(), home.layout.order.len()), (list.len(), 0));
         }
-        let order_before = home.layout.order.clone();
-        home.resize_in_place(&list, "compass", TileSize::Full);
-        home.resize_in_place(&list, "notes", TileSize::Quarter);
-        home.arrange(&list);
-        assert_eq!(home.layout.order, order_before);
-        assert!(home.cells.iter().all(|c| (c.width, c.height) == (2, 2)));
-        assert!(home.layout.sizes.values().all(|&s| s == TileSize::Half));
+        assert_eq!(seen, [(332, 332), (332, 162), (672, 332), (332, 332)], "a half, a quarter, the whole of it: 4 between two, as between all of them");
     }
 }
 
@@ -2136,51 +2219,111 @@ mod phone_tests {
         let state = crate::pull::tests::state();
         let mut home = Home::new();
         let mut cv = Canvas::new(violet::W, violet::H);
+        let (fonts, all) = (violet::Fonts::faceplate(), cv.bounds());
+        home.searching = true;
         for query in ["", "maps", &"w".repeat(60), ""] {
             home.query = query.to_owned();
-            let r = home.caret();
-            assert!(r.x1 < fp::px(STUDIO_CLEAR.0 - STUDIO_CLEAR.1));
-            let pixel = |cv: &Canvas| cv.get(r.x0, (r.y0 + r.y1) / 2);
-            home.searching = false;
-            home.draw_studio_field(&mut cv, &state, field(), 0);
-            assert_eq!(pixel(&cv), fp::studio::TILE);
-            home.searching = true;
             home.no_caret = true;
-            home.draw_studio_field(&mut cv, &state, field(), 0);
-            assert_eq!(pixel(&cv), fp::studio::TILE);
-            home.draw_caret(&mut cv);
-            assert_eq!(pixel(&cv), fp::studio::INK);
+            home.draw(&mut cv, &fonts, &state, all);
+            // laid over the picture that moved, and drawn with all of it, it is the same; and it stands before the key that clears
+            let differs = |a: &Canvas, b: &Canvas| (0..a.px.len()).filter(|i| a.px[*i] != b.px[*i]).map(|i| ((i % violet::W) as i32, (i / violet::W) as i32)).collect::<Vec<_>>();
+            let mut laid = Canvas::new(violet::W, violet::H);
+            laid.copy_rows(&cv, 0, violet::H as i32);
+            home.draw_caret(&mut laid);
             home.no_caret = false;
-            home.draw_studio_field(&mut cv, &state, field(), 0);
-            assert_eq!(pixel(&cv), fp::studio::INK);
+            let mut whole = Canvas::new(violet::W, violet::H);
+            home.draw(&mut whole, &fonts, &state, all);
+            let caret = differs(&cv, &whole);
+            assert!(!caret.is_empty() && caret.iter().all(|(x, y)| *x < fp::px(STUDIO_CLEAR.0 - STUDIO_CLEAR.1) && field().contains(*x, *y)), "{query}");
+            assert!(caret.iter().map(|p| p.0).max().unwrap() - caret.iter().map(|p| p.0).min().unwrap() <= 4, "nothing but the caret");
+            assert_eq!(differs(&laid, &whole), [], "{query}");
         }
     }
 
+    /// The words one looks for are taken as any others: two taps, an end in the hand, typed over, put in; and beside them search is what it was.
+    /// (SELECT_SHOTS=DIR writes what it looks like.)
     #[test]
-    fn all_apps_pack_into_half_tiles_for_odd_and_even_counts() {
-        let _look = violet::faceplate::look::hold_worn();
-        for count in [1usize, 3, 4, 5, 7, 9, 11, 14] {
-            let apps: Vec<App> = (0..count)
-                .map(|i| App { name: format!("app{i}"), title: format!("App {i}") })
-                .collect();
-            let mut sizes = HashMap::new();
-            sizes.insert("app0".into(), TileSize::Full);
-            if count > 1 {
-                sizes.insert("app1".into(), TileSize::Quarter);
+    fn what_one_looks_for_is_taken_typed_over_and_let_go_of() {
+        use violet::{device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP}, keyboard::Key, select::Word};
+        let _look = fp::look::hold_worn();
+        let fonts = violet::Fonts::faceplate();
+        for dark in [false, true] {
+            fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("theme", "studio"), ("appearance", if dark { "dark" } else { "light" })]));
+            violet::clip::own("music");
+            let state = crate::pull::tests::state();
+            let mut home = Home::new();
+            home.arrange(&state.apps);
+            home.searching = true;
+            let mut cv = Canvas::new(violet::W, violet::H);
+            let all = cv.bounds();
+            for c in "dark maps".chars() {
+                home.field.press(&mut home.keyboard, Key::Typed(c), &mut home.query, 256);
             }
-            for i in 0..count {
-                assert_eq!(phone_size(i, count), TileSize::Half);
-                assert_eq!(default_size(i, count), TileSize::Half);
-                assert_eq!(size_of(&apps[i], i, count, &sizes), TileSize::Half);
+            home.draw(&mut cv, &fonts, &state, all);
+            // as the loop does it: only what a turn says is drawn again
+            let mut runs = |home: &mut Home, ms: u64, name: &str| {
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+                while std::time::Instant::now() < end {
+                    if let Some(part) = home.field.turn(&home.query, &home.keyboard) {
+                        home.draw(&mut cv, &fonts, &state, part);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                if let (Ok(dir), false) = (std::env::var("SELECT_SHOTS"), name.is_empty()) {
+                    let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+                    out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                    std::fs::write(format!("{dir}/home-{name}{}.ppm", if dark { "-dark" } else { "" }), out).unwrap();
+                }
+            };
+            let at = |x: f32, y: f32| ((x * fp::SCALE) as i32, (y * fp::SCALE) as i32);
+            let tap = |home: &mut Home, x: f32, y: f32| {
+                let (x, y) = at(x, y);
+                home.words_have(TOUCH_DOWN, x, y) | home.words_have(TOUCH_UP, x, y)
+            };
+            let style = fp::studio::text_style();
+            let word = STUDIO_WORDS_X + home.fonts.width(style, "dark ");
+            let line = FIELD_Y + STUDIO_FIELD_H / 2.0;
+            for _ in 0..2 {
+                assert!(tap(&mut home, word + 12.0, line));
+                runs(&mut home, 40, "");
             }
-            let cells = pack(&apps, &sizes, false);
-            assert_eq!(cells.len(), count);
-            for (idx, c) in cells.iter().enumerate() {
-                assert_eq!((c.width, c.height), (2, 2), "count={count} idx={idx} got {c:?}");
-                assert_eq!(c.column, (idx % 2) * 2);
-                assert_eq!(c.row, (idx / 2) * 2);
+            runs(&mut home, 400, "word");
+            assert_eq!(home.field.taken(&home.query), "maps");
+            // an end in the hand: the letter over it stands under the clock
+            let end = word + home.fonts.width(style, "maps") + 2.0;
+            let (x, y) = at(end, line + 16.0);
+            assert!(home.words_have(TOUCH_DOWN, x, y));
+            for n in 1..=20 {
+                assert!(home.words_have(TOUCH_MOVE, x - n * 3, y));
+                runs(&mut home, 8, "");
             }
+            runs(&mut home, 300, "end");
+            assert!(home.words_have(TOUCH_UP, x - 60, y));
+            assert_eq!(home.field.taken(&home.query), "m", "letter by letter");
+            runs(&mut home, 300, "");
+            // beside it: it is let go of, and that tap is not one that closes search
+            assert!(!tap(&mut home, 180.0, 480.0) && home.let_go && !home.field.any());
+            runs(&mut home, 300, "");
+            assert!(!tap(&mut home, 180.0, 480.0) && !home.let_go, "the next one is Home's");
+            // put in by its menu, what is found is looked for anew
+            for _ in 0..2 {
+                tap(&mut home, word + 12.0, line);
+                runs(&mut home, 40, "");
+            }
+            runs(&mut home, 300, "");
+            let (x, y) = home.field.word_at(Word::Paste).unwrap();
+            assert!(tap(&mut home, x, y) && std::mem::take(&mut home.put));
+            assert_eq!((home.query.as_str(), home.before().as_str()), ("dark music", "dark music"));
+            // the key that clears the field, and one of what is found, are still Home's own
+            assert!(!tap(&mut home, STUDIO_CLEAR.0, line) && home.hit(&state.apps, fp::px(STUDIO_CLEAR.0), fp::px(line)) == Some(CLEAR));
+            // before search moves as a picture nothing is taken any more, and that is drawn
+            for _ in 0..2 {
+                tap(&mut home, word + 12.0, line);
+                runs(&mut home, 40, "");
+            }
+            assert!(home.field.goes(&home.query) && !home.field.any() && home.before() == "dark music");
         }
+        fp::look::wear(fp::look::Settings::default());
     }
 
     #[test]
@@ -2200,6 +2343,16 @@ mod phone_tests {
         let btn = Home::setup_button_rect();
         let fill_px = cv.get(btn.x0 + fp::px(8.0), btn.y0 + fp::px(8.0));
         assert_eq!(fill_px, fp::studio::KEY, "setup key must render when searchBar=always in Studio");
+
+        // (24 Dec, seen on the owner's phone: a white foot under a warm page) it stands on the theme's own page
+        for (theme, dark) in [("studio", "light"), ("elfenbein", "light"), ("studio", "dark")] {
+            fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("theme", theme), ("appearance", dark)]));
+            let mut cv = Canvas::new(violet::W, violet::H);
+            home.draw(&mut cv, &fonts, &s, all);
+            let (page, key) = (fp::g().chassis, cv.get(btn.x0 + fp::px(8.0), btn.y0 + fp::px(8.0)));
+            assert_eq!(cv.get(4, Home::setup_card_rect().y1 - 4), page, "{theme}, {dark}");
+            assert_ne!(key, page, "{theme}, {dark}: the key is seen on it");
+        }
 
         // Non-Studio draw_setup applies a 16 pt gradient fade above card.y0 instead of a hard cut.
         fp::look::wear(fp::look::Settings::default());
@@ -2269,34 +2422,6 @@ mod phone_tests {
     }
 
     #[test]
-    fn edit_mode_draws_no_corner_resize_button_and_keeps_tiles_at_half() {
-        let _look = violet::faceplate::look::hold_worn();
-        let fonts = violet::Fonts::faceplate();
-        let mut s = crate::pull::tests::state();
-        s.apps = crate::carrysim::apps();
-        for settings in [fp::look::Settings::default(), fp::look::settings_from(fp::look::PHONE_BASE)] {
-            fp::look::wear(settings);
-            let mut home = Home::new();
-            home.layout = Default::default();
-            home.arrange_for(&s.apps, &s);
-            let r = home.tile_rect(0).unwrap();
-
-            let mut rest_cv = Canvas::new(violet::W, violet::H);
-            home.editing = false;
-            home.still = true;
-            home.draw(&mut rest_cv, &fonts, &s, r);
-
-            let mut edit_cv = Canvas::new(violet::W, violet::H);
-            home.editing = true;
-            home.still = true;
-            home.draw(&mut edit_cv, &fonts, &s, r);
-            home.still = false;
-
-            assert_eq!(rest_cv.px[..], edit_cv.px[..], "edit mode must not overlay a corner resize pill");
-        }
-    }
-
-    #[test]
     fn tile_cache_matches_uncached_draw_pixel_exact() {
         let _look = violet::faceplate::look::hold_worn();
         for studio in [false, true] {
@@ -2312,7 +2437,6 @@ mod phone_tests {
                 apps: crate::ui::apps(""),
                 running: ["/apps/music", "/apps/settings"].into_iter().map(str::to_string).collect(),
                 pressed: None,
-                launch_error: None,
                 notice: None,
                 can_lock: false,
                 shield: Default::default(),
@@ -2326,7 +2450,6 @@ mod phone_tests {
                 setup: crate::ui::Setup::Ready,
                 anim_tick: 0,
                 row_scroll: [0; crate::ui::CATEGORY_COUNT],
-                sheet: None,
                 build: None,
                 built: None,
                 update: None,
@@ -2349,7 +2472,7 @@ mod phone_tests {
                 for (i, &cell) in home.cells.iter().enumerate() {
                     let r = cell.rect(home.scroll);
                     if r.touches(all) {
-                        home.draw_tile(&mut uncached, &s, i, r, cell, all, 1.0);
+                        home.draw_tile_with(&mut uncached, &s, i, r, cell, all, false);
                     }
                 }
                 let mut cached = Canvas::new(violet::W, violet::H);
@@ -2399,26 +2522,6 @@ fn stroke(canvas: &mut Canvas, x: f32, y: f32, side: f32, ink: u32, segs: &[((f3
     for &((x0, y0), (x1, y1)) in segs {
         canvas.line(x * fp::SCALE + x0 * k, y * fp::SCALE + y0 * k, x * fp::SCALE + x1 * k, y * fp::SCALE + y1 * k, w, ink);
     }
-}
-
-/// The Wi-Fi picture (`firstRun.wifiPath`): three arcs over a point, each an arc of a circle
-/// through its two ends (`a r r 0 0 1`), drawn as short segments.
-fn wifi_mark(canvas: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
-    let mut segs = Vec::new();
-    for (x0, y0, r, chord) in [(3.0f32, 9.0f32, 13.0f32, 18.0f32), (6.0, 12.5, 8.5, 12.0), (9.0, 16.0, 4.0, 6.0)] {
-        let (cx, cy) = (x0 + chord / 2.0, y0 + (r * r - chord * chord / 4.0).sqrt());
-        let (a0, a1) = ((y0 - cy).atan2(x0 - cx), (y0 - cy).atan2(x0 + chord - cx));
-        let n = 16;
-        let at = |i: usize| {
-            let a = a0 + (a1 - a0) * i as f32 / n as f32;
-            (cx + r * a.cos(), cy + r * a.sin())
-        };
-        for i in 0..n {
-            segs.push((at(i), at(i + 1)));
-        }
-    }
-    segs.push(((12.0, 19.5), (12.01, 19.5)));
-    stroke(canvas, x, y, side, ink, &segs);
 }
 
 /// The QR picture (`firstRun.pairPath`): three squares of 6, two of 2 and a dash.

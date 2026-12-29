@@ -29,7 +29,9 @@ import Foundation
     }
     @MainActor static func main() async throws {
         let phone = Phone()
-        let first = await VoiceInventoryRefresh.wait(peer: "phone-a", timeout: .milliseconds(100),
+        // Successful refreshes use the real deadline so scheduler load cannot
+        // turn a delayed polling tick into a spurious 100 ms timeout.
+        let first = await VoiceInventoryRefresh.wait(peer: "phone-a",
             state: phone.state, refresh: phone.refresh)
         try check(first && phone.revision == 1 && phone.apps == ["greencount"], "first edit uses a fresh live inventory")
         // Successful install followed by a failed background refresh, as in the
@@ -38,7 +40,7 @@ import Foundation
         var expiredCalled = false
         let expired = phone.requests.append(peer: "phone-a") { _ in expiredCalled = true }
         _ = phone.requests.remove(expired)
-        let second = await VoiceInventoryRefresh.wait(peer: "phone-a", timeout: .milliseconds(100),
+        let second = await VoiceInventoryRefresh.wait(peer: "phone-a",
             state: phone.state, refresh: phone.refresh)
         try check(second && phone.revision == 2 && phone.apps == ["greencount"] && !expiredCalled,
             "second edit refreshes after timeout without reusing a failed snapshot")

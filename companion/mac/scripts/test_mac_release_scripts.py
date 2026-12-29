@@ -1113,7 +1113,7 @@ class BundleRuntimeTests(unittest.TestCase):
             self.assertEqual(manifest["schema_version"], 1)
             self.assertEqual(manifest["runtime_sha256"], rep["runtime_sha256"])
             self.assertIn("apps/open/home/src/main.rs", manifest["files"])
-            self.assertIn("apps/open/home/src/glide.rs", manifest["files"])
+            self.assertIn("apps/open/home/src/board.rs", manifest["files"])
             self.assertTrue((rt / "apps" / "Cargo.toml").is_file())
             self.assertTrue((rt / "apps" / "open" / "home" / "src" / "main.rs").is_file())
             self.assertTrue((rt / "apps" / "lib" / "violet" / "Cargo.toml").is_file())

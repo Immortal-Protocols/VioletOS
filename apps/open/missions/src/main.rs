@@ -12,6 +12,7 @@ mod model;
 mod pic;
 mod store;
 mod studio;
+mod who;
 
 use faceplate::{Action, AppState, Face};
 use github::FetchMsg;
@@ -227,6 +228,9 @@ fn apply_host_scene(_app: &mut MissionsApp) -> bool {
 }
 
 fn main() {
+    // (white in the light, in the tones of the look that is worn; in the dark every grey for the dark's)
+    violet::faceplate::look::dark_by_exchange();
+    violet::faceplate::look::by_day();
     let mut scr = Screen::open().expect("display");
     let events = violet::events().expect("input");
     let f = Typography::load();
@@ -258,36 +262,51 @@ fn board(scr: &mut Screen, events: &violet::Events, f: &Typography, old: &Fonts,
     let mut cv = scr.canvas();
     let mut active = true;
     let mut dirty = true;
+    // something moved in the last picture, so the next one is another
+    let mut moving = false;
+    // a picture was said to be due as the loop went to sleep (`due` says "now" once for each)
+    let mut said = false;
 
     loop {
         if app.poll_worker() {
+            app.face.forget();
             dirty = true;
         }
-        let moving = app.face.advance(&app.state);
         if app.face.tick() {
             dirty = true;
         }
-        if active && dirty {
+        // a picture is drawn when one is due, on the panel's grid, however many touches came since the last
+        let (wants, said_so) = (active && (dirty || moving), std::mem::take(&mut said));
+        let early = if wants && !said_so { violet::frame::due() } else { Duration::ZERO };
+        let mut more = false;
+        if wants && early.is_zero() {
+            moving = app.face.advance(&app.state, violet::frame::time());
             app.face.draw(&mut cv, f, old, &app.state);
             scr.show_all(&cv);
             dirty = false;
+        } else if active && !wants {
+            // (what is under the pane on top is drawn ahead, a part a turn, while nothing moves)
+            more = app.face.ahead(f, old, &app.state);
         }
 
-        let timeout = if active && moving {
-            Some(violet::frame::due())
-        } else if active {
-            app.wait()
-        } else {
+        let timeout = if !active {
             None
+        } else if !early.is_zero() {
+            Some(early)
+        } else if dirty || moving {
+            let due = violet::frame::due();
+            said = due.is_zero();
+            Some(due)
+        } else if more {
+            Some(Duration::ZERO)
+        } else {
+            app.wait()
         };
 
         let mut next = match timeout {
             Some(wait) => match events.recv_timeout(wait) {
                 Ok(e) => Some(e),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    dirty |= moving;
-                    None
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(_) => return false,
             },
             None => match events.recv() {
@@ -306,6 +325,7 @@ fn board(scr: &mut Screen, events: &violet::Events, f: &Typography, old: &Fonts,
                 if studio_on() {
                     return true;
                 }
+                app.face.forget();
                 dirty = true;
             } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
                 if active {
@@ -314,6 +334,7 @@ fn board(scr: &mut Screen, events: &violet::Events, f: &Typography, old: &Fonts,
                     dirty |= redraw;
                     if let Some(act) = action {
                         app.handle_action(act);
+                        app.face.forget();
                         dirty = true;
                     }
                 }

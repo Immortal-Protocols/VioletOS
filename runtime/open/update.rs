@@ -172,6 +172,11 @@ fn info() -> Option<u32> {
 pub fn trying() -> Option<bool> {
     info().map(|w| w & TRY != 0)
 }
+/// What the system's two boot slots take of the phone's storage, in bytes; 0 where they cannot be told.
+#[cfg(not(small_catalog))]
+pub fn slots() -> u64 {
+    info().map_or(0, |w| u64::from(w & SIZE) * 512 * 2)
+}
 pub const TRYING: &str = "error trying a system\n";
 pub const NOT_READ: &str = "error the slots cannot be read now\n";
 

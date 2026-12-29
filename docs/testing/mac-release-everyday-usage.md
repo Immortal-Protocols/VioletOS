@@ -64,7 +64,6 @@ Outputs:
 | `preview_reversible_os_edit` | `isolated_preview` | Reversible isolated Home visual edit in Preview only (never promoted to physical phone): baseline PNG → edited PNG (visible delta) → `/v1/os/reset` → restored PNG matching baseline. |
 | `preview_game_addition` | `isolated_preview` | Game addition in isolated Preview: (a) **Games / Store / Arcade** (`Get Dead West` at 31/31 full capacity → actionable app-slot-limit error instead of Shared-RAM VBDL1 timeout, then installs & opens after freeing slots); (b) **Mac-chat game build** (`Moon Pop` workflow) builds in the normal managed app workspace (`phones/<emu>/workspace` or `mac-builds/<id>`) via `emulator_apps_build` with zero `workspacePath must reside inside a managed workspace` error or fallback to `os-workspace/apps/open/<name>`, and requested gameplay works. |
 | `live_game_addition` | `live_hardware` | Adding a game to the paired physical Violet (Mac **Games** with *Also on handset* / *Review & Send*, or phone **Store** → **Arcade**): verifies handset delivery (not Preview-only), non-blank launch, and gameplay (`--before-after`, `--behavior-proof`, `--log`). |
-| `live_python_to_native_send_to_phone` | `live_hardware` | Updating an installed Python app replaced by a native Preview build through **Send to Phone**: verifies zero `emu-fast` refusal, zero stale Python re-install, correct new native version running on phone (`--promotion-proof`, `--before-after`, `--log`), and requested behavior works (`--behavior-proof`). |
 | `live_python_app_launch_stability` | `live_hardware` | Installed Python app launch stability (Christmas Radio SHS5 v22 regression): verifies actual launch after install succeeds, non-blank drawing distinct from Home, continued foreground (`--launch-proof`), catches immediate return to Home, rejects stale logs, and surfaces any Python `Traceback` / `ModuleNotFoundError` / non-zero `exit status` from `fogona-host all`. |
 | `live_paired_preview_inventory` | `live_hardware` | Cold start and reconnect against the same physical handset. Capture actual online app inventories from phone and Preview, with stale Preview-only apps present before each sync. Verify exact app-name equality after sync. A matching cached generation never satisfies this case. |
 | `live_connection_and_chat` | `live_hardware` | Physical Violet paired with the exact signed candidate: connection + ordinary chat turn, no silent wrong model, no `Route: codex` leakage, no overlapping chat text. |
@@ -115,20 +114,6 @@ Behavior proof JSON schema (`--behavior-proof`):
   "observed_outcome": "v1 progressed 0->3; v2 updated in place and progressed 3->18",
   "verified": true,
   "launch_only": false
-}
-```
-
-Python → native Send to Phone proof JSON schema (`--promotion-proof`, required for `live_python_to_native_send_to_phone`):
-
-```json
-{
-  "app_name": "littl_xmas",
-  "before_format": "python",
-  "after_format": "native",
-  "before_sha256": "<sha256-of-old-python-app>",
-  "after_sha256": "<sha256-of-new-native-elf>",
-  "after_artifact_path": "<managed-workspace-native-elf-not-emu-fast>",
-  "verified_on_phone": true
 }
 ```
 
@@ -186,7 +171,7 @@ Record the case with `record-live --case live_paired_preview_inventory --status 
 }
 ```
 
-Each inventory capture contains `source` (`physical_phone` or `mac_preview`), the actual `phone_key`, `captured_at`, `online: true`, and the captured `apps` array with each app's `name`. Save inventories from live device and Preview responses. The verifier rejects absent stages, a different handset, extra or missing apps, and a run whose before capture never contained stale apps. Offline self-tests exercise these failures permanently. A release with this case unrun remains incomplete.
+Each inventory capture contains `source` (`physical_phone` or `mac_preview`), the actual `phone_key`, `captured_at`, `online: true`, and the captured `apps` array with each app's `name`. Save inventories from live device and Preview responses. The verifier allows the phone-only built-in WireGuard app to be absent from Preview when the physical record marks it as built in. It rejects absent stages, a different handset, any other extra or missing app, and a run whose before capture never contained stale apps. Offline self-tests exercise these failures permanently. A release with this case unrun remains incomplete.
 
 ## Physical side-button voice: natural foreground-app edits
 

@@ -489,6 +489,7 @@ final class MacChat: ObservableObject {
     private var generalRequest: Line?
     private var proposalTurn: ChatProjectProposal.Turn?
     private var proposalRequests: [UUID: ChatProjectProposal.Turn] = [:]
+    private var activeModTarget: ModTarget?
 
     private func beginProposalTurn(_ request: Line, messageID: UUID? = nil) {
         if let messageID, let captured = proposalRequests.removeValue(forKey: messageID) {
@@ -682,6 +683,9 @@ final class MacChat: ObservableObject {
                     guard let self, let s, self.session === s else { return done(["success": false, "contentItems": []]) }
                     do {
                         let identity = args["name"] as? String ?? ""
+                        if let target = self.activeModTarget, identity != target.package && identity.lowercased() != target.project.uuidString.lowercased() {
+                            throw BuildCardHistory.Failure.changedSource
+                        }
                         let (native, pending) = try await Task.detached(priority: .userInitiated) { () -> (BuildCardHistory.NativeSource?, BuildCardHistory.PendingModSource?) in
                             if let pending = try sourceHistory.pendingMod(identity: identity, chatScratch: folders.scratch) {
                                 return (nil, pending)
@@ -736,6 +740,9 @@ final class MacChat: ObservableObject {
                 let text = String((result.isEmpty ? "No matching messages in the current conversation." : result).prefix(12_000))
                 self.transcript.characters += text.count
                 return done(["success": true, "contentItems": [["type": "inputText", "text": text]]])
+            }
+            if let target = self.activeModTarget, Self.previewAppTools.contains(name), args["name"] as? String != target.package {
+                return done(["success": false, "contentItems": [["type": "inputText", "text": "Use only the selected private Mod package " + target.package + ". Earlier projects are not this request’s destination."]]])
             }
             self.recordTurnTool(name)
             let began = self.turn.began
@@ -962,6 +969,7 @@ final class MacChat: ObservableObject {
     private func say(_ message: QueuedMessage) {
         let text = message.text
         guard let session, let route = turn.route else { return }
+        activeModTarget = message.modTarget
         generalRequest = pendingGeneralRequests.removeValue(forKey: message.id)
         if let request = generalRequest { beginProposalTurn(request, messageID: message.id) } else { proposalTurn = nil }
         let fileRequestID = generalRequest?.id
@@ -969,7 +977,8 @@ final class MacChat: ObservableObject {
         turnTaskModel = route.model
         session.use(model: route.model)
         session.effort = route.effort
-        let send = transcript.prepare(text, mission: message.missionContext, memory: memory,
+        let context = [message.missionContext, message.modTarget?.context].compactMap { $0 }.joined(separator: "\n\n")
+        let send = transcript.prepare(text, mission: context.isEmpty ? nil : context, memory: memory,
                                       lineID: fileRequestID ?? UUID().uuidString) {
             choices.mayShare($0, provider: cloudProvider)
         }
@@ -2900,6 +2909,10 @@ final class MacChat: ObservableObject {
                     authored: folders.work, scratch: folders.scratch, installed: workspace) ?? workspace
             }
             let id = output?.buildID.uuidString ?? UUID().uuidString
+            if let target = activeModTarget, !target.accepts(project: output?.projectID, package: name) {
+                problem = "The build does not belong to the selected Mod copy."
+                continue
+            }
             if let target = voiceTurn?.target, target.project != output?.projectID || target.package != name {
                 problem = "Could not verify the selected phone project."
                 continue

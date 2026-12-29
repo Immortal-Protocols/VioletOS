@@ -6632,6 +6632,10 @@ extension Emulator: PhoneTwinPreviewApplier {
             self.lastTwinApplyAllPersisted = allPersisted
             self.lastTwinUnsupportedApps = unsupportedApps
             self.twinAppliedLaunchGeneration = self.currentLaunchGeneration()
+            // A launch-time inventory request can predate the mirror repair.
+            if !addedOrUpdatedApps.isEmpty || !removedAppNames.isEmpty {
+                AppDelegate.shared.emulatorTenant?.refreshPhoneApps(fresh: true)
+            }
         }
     }
 

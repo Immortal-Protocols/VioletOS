@@ -60,10 +60,11 @@ pub mod sys {
     /// (such as USB Diagnostics at 100).
     const WAITING: u32 = 100;
     /// While Runtime's Storage lane works on a request this thread waits for.
-    pub fn pause() {
+    /// For so many microseconds (data.rs `patience`).
+    pub fn pause_us(us: u32) {
         unsafe {
             set_own_priority(WAITING);
-            crate::protocol::delay_ms(1);
+            crate::protocol::delay_us(us);
             set_own_priority(SERVING);
         }
     }
