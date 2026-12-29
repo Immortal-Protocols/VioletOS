@@ -232,8 +232,12 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             [sys.executable, str(MAC_SCRIPTS / "bundle_emulator.py"), "stage", str(emulator_cache)],
         )
 
+    # Host tests create their own temporary repos and synthetic artifacts.
+    test_env = _toolchain_env()
+    test_env.pop("VIOLET_RELEASE_SOURCE", None)
+
     def _job_unit_tests() -> dict[str, Any]:
-        return _run_step("unit-tests", ["make", "test-unit"], env=_toolchain_env())
+        return _run_step("unit-tests", ["make", "test-unit"], env=test_env)
 
     def _job_qemu_image() -> dict[str, Any]:
         return _run_step("qemu-image", ["make", "mac-emulator-image"], env=_toolchain_env())
@@ -390,6 +394,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 _run_step,
                 "mac-script-tests",
                 [sys.executable, "-m", "unittest", "discover", "-s", str(MAC_SCRIPTS), "-p", "test_*.py"],
+                env=test_env,
             )
         }
         if args.verify_updater:
@@ -416,6 +421,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         "passed": len(failed_s3) == 0,
         "mode": "cold" if args.cold else "warm",
         "mac_only": args.mac_only,
+        "release_source": os.environ.get("VIOLET_RELEASE_SOURCE"),
         "swift_mode": args.swift_mode,
         "enable_xcode_cas": args.enable_xcode_cas,
         "dmg_format": args.dmg_format,

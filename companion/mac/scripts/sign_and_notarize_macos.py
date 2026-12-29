@@ -815,6 +815,7 @@ def main() -> int:
         "arch": args.arch,
         "min_macos": min_macos,
         "source_commit": source_commit,
+        **({"release_source": info["VioletReleaseSource"]} if "VioletReleaseSource" in info else {}),
         "whats_new": {"baseline": notes["baseline"], "features": len(notes["features"])},
         "filename": dmg_name,
         "sha256": dmg_sha,

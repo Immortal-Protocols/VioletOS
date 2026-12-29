@@ -27,6 +27,8 @@ Both `UpdaterPolicy.validateConfiguration` (at runtime) and `companion/mac/scrip
 
 ## Release setup & publishing workflow
 
+For daily candidates, follow the [shared release workflow](../../docs/daily-releases.md) to pin the same branch and commit for the OS and Mac app.
+
 1. **Generate the Violet-specific Sparkle EdDSA key (once on the release Mac):**
    ```sh
    /usr/bin/python3 companion/mac/scripts/sparkle_framework.py stage build/sparkle --fetch --tools
