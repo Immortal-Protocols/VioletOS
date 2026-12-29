@@ -190,6 +190,18 @@ impl Front<'_> {
         if !uses.is_empty() {
             facts.push(Fact::new("Uses", uses.join(", ")));
         }
+        if let Some(entry) = self.entry(app) {
+            if entry.revoked { facts.push(Fact::new("Installed", "Revoked")); }
+            if let Some(p) = &entry.preview {
+                facts.push(Fact::new("Release", p.summary(None, entry.baseline.as_deref())));
+                if let Some(r) = p.release().filter(|r| !r.why.is_empty()) {
+                    facts.push(Fact::new("Reason", r.why.clone()));
+                }
+            } else if crate::github::index::enabled() && !app.repo.is_empty() {
+                facts.push(Fact::new("Permissions", "Unavailable"));
+                facts.push(Fact::new("Release", "Not reviewed"));
+            }
+        }
         let releases = self.figures(app).map_or(&[][..], |f| &f.releases);
         let is = match self.is(app) {
             Some(is) => Some(is.strip_suffix('+').map_or(is.clone(), |n| format!("Newer than {n}"))),
@@ -245,7 +257,15 @@ impl Front<'_> {
                 None if n == 0 && is.as_ref().is_none_or(|is| !is.ends_with('+')) => "Update",
                 _ => "Go back to this",
             };
-            rows.push(Version { name: format!("Version {number}"), day: self.clock.when(r.at, now), got: count(r.downloads), here: here == Some(n), news: r.news.clone(), key });
+            let (key, news) = match self.entry(app).filter(|_| crate::github::index::enabled()) {
+                Some(e) => {
+                    let summary = e.preview.as_ref().and_then(|p| p.for_tag(&r.tag, e.baseline.as_deref()));
+                    let key = if e.preview.is_some() && summary.is_none() { "" } else { key };
+                    (key, format!("{}\n{}", summary.as_deref().unwrap_or("Not reviewed · Permissions unavailable"), r.news))
+                }
+                None => (key, r.news.clone()),
+            };
+            rows.push(Version { name: format!("Version {number}"), day: self.clock.when(r.at, now), got: count(r.downloads), here: here == Some(n), news, key });
             numbers.push(Some(number));
         }
         let all = figures.filter(|f| f.total() > 0).map(|f| {

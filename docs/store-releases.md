@@ -1,5 +1,31 @@
 # Store versions and provenance
 
+## Catalogue rollout
+
+A provisioned image uses the [signed Pages catalogue](../store/README.md)
+for discovery. Search works locally by title, install name, publisher,
+repository and description. The Store rereads and verifies its saved copy
+before a conditional GET. A failed refresh keeps the previous copy. The
+expiry warning permits browsing but stops indexed installs until refresh.
+The Runtime verdict floor survives a missing Store cache. Resetting or
+corrupting the entire catalogue loses its separate discovery sequence.
+
+An app page shows the compatible file's declared capabilities, its publisher's
+reason, the change from the installed manifest and the offline review status.
+Reviewed is specific to that repository and SHA-256. Revoked installations
+are flagged even when no longer listed. URL adds outside the index have no
+trusted permission preview or review mark. Opening their details never
+downloads an application. The page and version picker are previews. The
+installer owns enforcement.
+
+Keep the existing discovery path only while both image pins are empty.
+Provisioning either pin disables live search, the legacy unsigned cache and
+the starter listings, even on errors. Verify the combined site and the new
+client on the rollout image before deleting the old code and retiring the
+empty-pin build. Do not switch to an unsigned fallback on outages.
+
+## Installation
+
 The Store's application page can browse up to eight recent GitHub releases from the
 app's repository. A selectable release needs a compatible asset with its published
 GitHub SHA-256 digest. The Store resolves the release's actual Git tag to a full
