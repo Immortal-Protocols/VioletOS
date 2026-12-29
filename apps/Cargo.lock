@@ -813,6 +813,8 @@ dependencies = [
  "miniz_oxide",
  "ring",
  "rustls",
+ "serde",
+ "serde_json",
  "webpki-roots 0.26.11",
 ]
 

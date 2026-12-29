@@ -2971,6 +2971,13 @@ impl Runtime {
             // My Violet: what the phone was used for (diary.rs; `phone-data`: policy.rs `sys_cap`).
             #[cfg(not(small_catalog))]
             Some("diary") if words.next().is_none() => self.diary_text(),
+            // Refresh cannot install or launch anything. Require the immutable
+            // Store, without asking for install permission just to browse.
+            Some("store-status") if self.image_store(i) => self.store.status(),
+            Some("store-verdicts") if self.image_store(i) => match self.sys_store_verdicts(&mut words) {
+                Ok(()) => String::from("ok\n"),
+                Err(e) => err_line(e),
+            },
             // Settings › Privacy: what every app was answered when the system asked for one of its
             // powers (manifest.rs `consents`), and an answer taken back. Settings only
             // (the system capability: policy.rs `sys_cap`).
@@ -4358,6 +4365,27 @@ impl Runtime {
         Ok(())
     }
 
+    fn image_store(&self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|app| app.path == super::STORE_APP
+            && !app.new_hash && !self.fs.from_layer(&app.path))
+    }
+
+    fn sys_store_verdicts(&mut self, words: &mut core::str::SplitWhitespace<'_>) -> Result<(), &'static str> {
+        let key = super::overlay::decode_hex_65(include_str!("../../store/verdict.pub").trim())
+            .ok_or("no verdict key")?;
+        let signature = words.next().filter(|s| s.len() <= 144 && words.next().is_none())
+            .and_then(super::overlay::decode_hex).ok_or("invalid verdict signature")?;
+        let bytes = self.fs.with("/data/store.verdict", |d| {
+            (d.len() <= super::appstore::MAX_VERDICTS).then(|| d.to_vec())
+        }).flatten().ok_or("missing verdicts")?;
+        self.store.accept_verdicts(&mut super::data::AppWindow, &bytes, &signature, |body, sig| {
+            unsafe extern "C" {
+                fn sentinel_p256_verify(key: *const u8, hash: *const u8, sig: *const u8, sig_len: usize) -> i32;
+            }
+            unsafe { sentinel_p256_verify(key.as_ptr(), super::sha256(body).as_ptr(), sig.as_ptr(), sig.len()) == 1 }
+        })
+    }
+
     #[inline(never)]
     fn sys_install_app(&mut self, i: usize, words: &mut core::str::SplitWhitespace<'_>) -> Result<(), &'static str> {
         let first = words.next();
@@ -4399,8 +4427,7 @@ impl Runtime {
                 // Only the boot-image Store may assert independently verified
                 // publisher/release provenance. Other installers may not make
                 // an unrelated executable a successor of a protected release.
-                if !self.apps[i].as_ref().is_some_and(|app| app.path == super::STORE_APP
-                    && !app.new_hash && !self.fs.from_layer(&app.path)) {
+                if !self.image_store(i) {
                     return Err("protected release requires the image Store");
                 }
                 let (Some(name), Some(len), Some(digest), Some(publisher), Some(repository), Some(release),
@@ -4429,8 +4456,7 @@ impl Runtime {
             Some(".github-end") => {
                 // Only the immutable image resolver may attest to GitHub API
                 // responses. Agent, USB and development overlays stay local.
-                if !self.apps[i].as_ref().is_some_and(|app| app.path == super::STORE_APP
-                    && !app.new_hash && !self.fs.from_layer(&app.path)) {
+                if !self.image_store(i) {
                     return Err("GitHub install requires the image Store");
                 }
                 let (Some(name), Some(len), Some(hash), Some(owner), Some(repo), Some(asset)) =

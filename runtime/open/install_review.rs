@@ -42,19 +42,50 @@ pub struct Review {
     bundle: [u8; 32],
 }
 
+// Profile::parse gives an overlong manifest no capabilities.
+fn effective(text: &str) -> u16 {
+    if text.len() <= policy::MANIFEST_MAX {
+        policy::declared_caps(text) & !policy::PRIVILEGED
+    } else {
+        0
+    }
+}
+
 impl Store {
+    /// Same installed baseline as the trusted update question. Receipts
+    /// and app-controlled data have no bearing on these values.
+    pub fn status(&self) -> String {
+        let mut out = String::new();
+        for e in &self.entries {
+            if e.package || e.name == super::PROTECTION_ENTRY {
+                continue;
+            }
+            let origin = match e.origin {
+                Origin::Local => String::from("local"),
+                Origin::Legacy => String::from("legacy"),
+                Origin::Github { owner, repo } => alloc::format!("{owner}/{repo}"),
+            };
+            out.push_str(&alloc::format!(
+                "{}\t{origin}\t{}\t",
+                e.name,
+                self.revoked(e)
+            ));
+            let caps = effective(&e.manifest);
+            for (cap, word) in policy::CAPS {
+                if caps & cap.bit() != 0 {
+                    out.push_str(word);
+                    out.push(' ');
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     pub(super) fn additions(&self, name: &str, manifest: &str) -> String {
         let mut text = String::new();
         let Some(old) = self.entries.iter().find(|e| e.name == name) else {
             return text;
-        };
-        // Profile::parse gives an overlong manifest no capabilities.
-        let effective = |text: &str| {
-            if text.len() <= policy::MANIFEST_MAX {
-                policy::declared_caps(text) & !policy::PRIVILEGED
-            } else {
-                0
-            }
         };
         let added = effective(manifest) & !effective(&old.manifest);
         for (cap, word) in policy::CAPS {
