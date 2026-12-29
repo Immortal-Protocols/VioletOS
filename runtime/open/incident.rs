@@ -22,6 +22,7 @@ pub enum Incident {
     Service,
     Stall,
     Panic,
+    TrialDeadline,
 }
 
 impl Incident {
@@ -49,6 +50,7 @@ impl Incident {
             Self::Service => "V1-S01",
             Self::Stall => "V1-S02",
             Self::Panic => "V1-S03",
+            Self::TrialDeadline => "V1-B01",
         })
     }
 }
@@ -105,6 +107,8 @@ pub struct Book {
     pub count: u16,
     pub location: Option<Location>,
     pub previous: bool,
+    pub service: Option<u32>,
+    serial: u32,
     dirty: bool,
     saved_at: Option<u64>,
 }
@@ -118,6 +122,7 @@ impl Book {
             1
         };
         self.previous = false;
+        self.service = None;
         self.last = Some(kind);
         self.location = location;
         self.dirty = true;
@@ -130,12 +135,62 @@ impl Book {
             return;
         }
         use Incident::*;
-        let types = [BadAccess, IllegalInstruction, Abort, FatalSignal, OutOfMemory, RuntimeRecovered, Python, Service, Stall, Panic];
+        let types = [BadAccess, IllegalInstruction, Abort, FatalSignal, OutOfMemory, RuntimeRecovered, Python, Service, Stall, Panic, TrialDeadline];
         if let Some(kind) = types.into_iter().find(|k| *k as u8 == tag) {
             self.last = Some(kind);
             self.previous = true;
             self.count = count;
         }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self { serial: self.serial, ..Self::default() };
+    }
+
+    /// The supervisor owns the write side (system/supervisor/incident.h).
+    /// Only a complete new record on the read-only status page counts.
+    pub fn supervisor(&mut self, mut word: impl FnMut(usize) -> u32) {
+        let serial = word(0);
+        if serial == 0 || serial & 1 != 0 || serial == self.serial {
+            return;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        if word(1) != 0x31524956 {
+            return;
+        }
+        let kind = match word(2) {
+            1 => Incident::Service,
+            2 => Incident::Stall,
+            3 => Incident::Panic,
+            4 => Incident::TrialDeadline,
+            _ => return,
+        };
+        let id = word(3);
+        if id >= 32 || kind == Incident::TrialDeadline && id != 0 {
+            return;
+        }
+        let pc = word(4);
+        let location = if id != 0 && matches!(kind, Incident::Service | Incident::Panic) && (0x100000..0x1c0000).contains(&pc) {
+            let mut digest = [0; 32];
+            for (i, part) in digest.chunks_exact_mut(4).enumerate() {
+                part.copy_from_slice(&word(5 + i).to_le_bytes());
+            }
+            (digest != [0; 32]).then_some(Location { digest, value: u64::from(pc) })
+        } else {
+            None
+        };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        if word(0) != serial {
+            return;
+        }
+        self.serial = serial;
+        let service = (id != 0).then_some(id);
+        if self.service != service {
+            self.last = None;
+        }
+        self.note(kind, location);
+        self.service = service;
+        self.previous = id == 0;
     }
 
     pub fn retry(&mut self) {

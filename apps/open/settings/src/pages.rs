@@ -245,6 +245,7 @@ pub fn problem(kind: Option<&str>) -> (&str, &'static str) {
         Some("V1-M01") => ("V1-M01", "An app ran out of memory. Close unused apps, then reopen it."),
         Some("V1-R01") => ("V1-R01", "The app runtime recovered. Reopen the interrupted app from Home."),
         Some("V1-P01") => ("V1-P01", "A Python app stopped. Try again once. Its author can use the line number in Technical details."),
+        Some("V1-B01") => ("V1-B01", "A trial system missed its startup deadline. Check which version is running before trying an update again."),
         Some("V1-S01") => ("V1-S01", "A system service stopped. Retry the action once. If it still fails, save your work before restarting."),
         Some("V1-S02") => ("V1-S02", "A system service stopped responding. Note what was on screen. Save your work before restarting."),
         Some("V1-S03") => ("V1-S03", "A system service reported a panic. Check for a software update and note the last action."),
@@ -266,6 +267,9 @@ pub fn problem_details(answer: &str) -> Vec<(&'static str, String)> {
         rows.push(("Architecture", arch.to_owned()));
     }
     let hex = |value: &str, size: usize| value.len() == size && value.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Ok(id @ 1..=31) = field("service").parse::<u32>() {
+        rows.push(("Service", id.to_string()));
+    }
     let sha = field("sha");
     if let Ok(value) = field("value").parse::<u64>() {
         let location = match field("kind") {

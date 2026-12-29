@@ -2671,6 +2671,12 @@ impl Runtime {
         // to notice new dirty /data entries.
         let flushed = if !self.saving_waits() && (data::busy() || data::waiting() || data::wanted() || w.wrapping_sub(self.last_flush_ns) >= 250_000_000) {
             self.last_flush_ns = w;
+            // Existing read-only mappings. Older supervisors leave these words zero.
+            #[cfg(fogona_usb_status)]
+            let page = (0x09b1_0000 + 128 * 4) as *const u32;
+            #[cfg(not(fogona_usb_status))]
+            let page = (0x0917_0000 + 960 * 4) as *const u32;
+            self.incidents.supervisor(|i| unsafe { page.add(i).read_volatile() });
             if self.incidents.last.is_some() && trusted_ui::opened() && data::kept() {
                 if let Some(bytes) = self.incidents.save_due(w) {
                     if !self.fs.replace(sysui::incident::FILE, &bytes, 0) {

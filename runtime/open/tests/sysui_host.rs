@@ -995,3 +995,41 @@ fn one_bounded_record_no_identifiers_on_disk_or_flood_of_writes() {
     later.note(Incident::BadAccess, None);
     assert_eq!(later.count, u16::MAX);
 }
+
+#[test]
+fn service_evidence_is_typed_stable_and_consumed_once() {
+    let owner = Caller { settings: true, front: true, ..Default::default() };
+    let mut book = incident::Book::default();
+    let mut page = [0x1111_1111; 13];
+    page[..5].copy_from_slice(&[2, 0x31524956, 3, 24, 0x100084]);
+    let mut reads = 0;
+    book.supervisor(|i| {
+        if i == 0 {
+            reads += 1;
+            return reads * 2; // writer replaced the record during the copy
+        }
+        page[i]
+    });
+    assert!(book.last.is_none());
+    book.supervisor(|i| page[i]);
+    assert_eq!(book.last.unwrap().visible_code(&owner), Some("V1-S03"));
+    assert_eq!(book.service, Some(24));
+    assert_eq!(book.location, Some(incident::Location { digest: [0x11; 32], value: 0x100084 }));
+    book.supervisor(|i| page[i]);
+    assert_eq!(book.count, 1);
+    book.clear();
+    book.supervisor(|i| page[i]);
+    assert!(book.last.is_none());
+    for (serial, kind, id, code) in [(4, 2, 3, "V1-S02"), (6, 1, 3, "V1-S01"), (8, 4, 0, "V1-B01")] {
+        page[0] = serial;
+        page[2] = kind;
+        page[3] = id;
+        if kind == 1 {
+            page[4] = 0x700000; // not a service PC
+        }
+        book.supervisor(|i| page[i]);
+        assert_eq!(book.last.unwrap().visible_code(&owner), Some(code));
+        assert!(book.location.is_none());
+    }
+    assert!(book.previous);
+}

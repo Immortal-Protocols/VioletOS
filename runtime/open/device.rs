@@ -2858,7 +2858,7 @@ impl Runtime {
                         if !matches!(self.fs.unlink(FILE, false), Ok(()) | Err(super::syscall::ENOENT)) {
                             return String::from("error storage\n");
                         }
-                        self.incidents = Default::default();
+                        self.incidents.clear();
                         String::from("ok\n")
                     }
                     (Some("details"), None) => {
@@ -2867,8 +2867,14 @@ impl Runtime {
                             return String::from("previous=1\n");
                         }
                         if let Some(location) = self.incidents.location {
-                            let kind = if self.incidents.last == Some(super::sysui::Incident::Python) { "python" } else { "app" };
+                            let kind = if self.incidents.service.is_some() { "vpk" }
+                                else if self.incidents.last == Some(super::sysui::Incident::Python) { "python" }
+                                else { "app" };
                             s = alloc::format!("kind={} sha={} value={} ", kind, super::overlay::encode_hex(&location.digest), location.value);
+                        }
+                        if let Some(id) = self.incidents.service {
+                            push_kv_u(&mut s, " service=", u64::from(id));
+                            s.push(' ');
                         }
                         if let Some(commit) = self.fs.contents("/etc/violet-commit")
                             .and_then(|b| core::str::from_utf8(b).ok()).map(str::trim)

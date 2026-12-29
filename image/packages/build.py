@@ -33,7 +33,7 @@ OPEN_PANIC = (
     "while a+8<=0x0280_0000+0x0040_0000&&n<24{let v=unsafe{(a as *const usize).read_volatile()};"
     "if (0x0010_0000..0x0040_0000).contains(&v){w(&hex(v));n+=1;}a+=8;}"
     "w(b\"\\n\");"
-    "unsafe{core::arch::asm!(\"udf #1\",options(noreturn))}}\n"
+    "unsafe{core::arch::asm!(\"udf #86\",options(noreturn))}}\n"
 )
 
 # A process manager panic (an allocation failure included) records the
@@ -568,19 +568,20 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             body = "storage::storage_task()"
         crate = dest / (name + ".rs")
         prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else ""
+        panic = (OPEN_PANIC if name == "open" else PROCMGR_PANIC if name == "procmgr" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #86",options(noreturn))}}\n')
         crate_text = (
             "#![no_std]\n#![allow(dead_code)]\n" + prelude
             + "".join(
                 f"#[path={json.dumps(cas.rel_module_path(v, dest, repo_res))}] mod {k};\n" for k, v in modules.items()
             )
-            + (OPEN_PANIC if name == "open" else PROCMGR_PANIC if name == "procmgr" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n')
+            + panic
             + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;'
             + body
             + "}\n"
         )
         if not crate.is_file() or crate.read_text() != crate_text:
             crate.write_text(crate_text)
-        crate_norm = "".join(f"{k}:{_norm_tok(v)};" for k, v in sorted(modules.items())) + prelude + body
+        crate_norm = "".join(f"{k}:{_norm_tok(v)};" for k, v in sorted(modules.items())) + prelude + body + panic
         lib = dest / (name + ".a")
         elf = dest / (name + ".elf")
         vpk = dest / (name + ".vpk")

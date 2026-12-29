@@ -4,6 +4,7 @@
 #include "tasks.h"
 #include "mcs.h"
 #include "service_core.h"
+#include "incident.h"
 #include <stddef.h>
 
 #if VM_AARCH64 && defined(VIOLET_MOTO)
@@ -446,9 +447,9 @@ static unsigned package_window(unsigned id) {
 // (image/packages/package_format.py ARCH_ABI): none for AArch32, 0x64 for
 // AArch64. Only exact words of this supervisor's own architecture are accepted.
 #define ABI_ARCH (VM_AARCH64 ? 0x64000000u : 0u)
+extern void package_sha256(const unsigned char *, size_t, unsigned char *);
 #ifdef VIOLET_MOTO
 extern const unsigned char touch_assets[], touch_assets_end[];
-extern void package_sha256(const unsigned char *, size_t, unsigned char *);
 enum { TOUCH_ASSET_VA = 0x180000, TOUCH_ASSET_ABI = 6 | ABI_ARCH };
 
 static bool touch_assets_match(const struct package *p) {
@@ -1602,6 +1603,33 @@ static void open_surface(unsigned pa, unsigned n) {
 }
 // How far Open Runtime setup got, and the root CNode's use, for the boot harness.
 volatile unsigned open_setup[4], open_fault[6];
+static struct vr_note vr_last;
+static volatile unsigned *vr_page;
+static void vr_connect(volatile unsigned *page) {
+  vr_page = page;
+  vr_publish(page, &vr_last);
+}
+static void vr_fault(unsigned lane, bool stall, seL4_MessageInfo_t msg) {
+  if (lane >= TOTAL) return;
+  unsigned id = lane >= FIRST_WORKER && lane < USB_DIAG ? RUNTIME : lane;
+  const struct package *p = procs[id].package;
+  if (!p || p->id != id || p->size > package_window(id) || code_bytes(p) < code_padding(p)) return;
+  unsigned label = seL4_MessageInfo_get_label(msg);
+  unsigned words = seL4_MessageInfo_get_length(msg);
+  if (!stall && !label) return; // runtime stops itself after an earlier fault
+  struct vr_note next = {.serial = vr_last.serial + 2u, .kind = stall ? VR_STALL : VR_SERVICE, .id = id};
+  if (!next.serial) next.serial = 2;
+  if (!stall && words && (label == seL4_Fault_VMFault || label == seL4_Fault_UserException)) {
+    unsigned code = code_bytes(p) - code_padding(p);
+    if (code <= p->size) next.pc = vr_site(seL4_GetMR(0), code);
+    if (next.pc && label == seL4_Fault_UserException &&
+        vr_panic(p->bytes, code, next.pc, VM_AARCH64, !VM_AARCH64 && words >= 3 && (seL4_GetMR(2) & 32)))
+      next.kind = VR_PANIC;
+    if (next.pc) package_sha256((const unsigned char *)p, sizeof(*p) + p->size + SIGNATURE, (unsigned char *)next.hash);
+  }
+  vr_last = next;
+  vr_publish(vr_page, &vr_last);
+}
 #if VM_AARCH64
 volatile unsigned last_fault[6];
 // Whether this build mapped the process manager's status page at PM_STATUS_VIEW.
@@ -1671,9 +1699,14 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   map_shared(status, t, OPEN_PM_STATUS, seL4_CanRead);
   // Not on Fogona: its supervisor's USB controller pages are at 0x0e000000
   // (fogona_supervisor.h FG_VA_DWC3_C000) and its catalog at 0x09700000.
-#if VM_AARCH64 && !defined(VIOLET_FOGONA)
-  map_shared(status, &bootstrap, PM_STATUS_VIEW, seL4_CanRead);
+#ifndef VIOLET_FOGONA
+  // The trusted supervisor writes only the reserved tail. The process manager
+  // uses the first ST_WORDS. Open keeps a read-only mapping of this page.
+  map_shared(status, &bootstrap, PM_STATUS_VIEW, seL4_AllRights);
+  vr_connect((volatile unsigned *)PM_STATUS_VIEW + VR_PM_WORD);
+#if VM_AARCH64
   pm_status_view = true;
+#endif
 #endif
 }
 #ifdef VIOLET_FOGONA
@@ -3051,6 +3084,7 @@ static void dismantle(void) {
   loadmeter_stop();
 #endif
   display_note = 0;
+  vr_page = 0;
 #if VM_AARCH64
   pm_status_view = false; // its page goes with the revoke below
 #endif
@@ -3810,6 +3844,7 @@ void root_main(seL4_BootInfo *bi) {
     for (;;) {
       // A whole word: the kernel stores one there (64 bits on AArch64).
       seL4_Word badge = 0;
+      bool timed_out = false;
 #ifdef VIOLET_TEST_ISOLATION
       seL4_MessageInfo_t msg = IPC_RECV(life, &badge, root_reply);
 #else
@@ -3858,9 +3893,10 @@ void root_main(seL4_BootInfo *bi) {
         }
 #endif
         unsigned id = stalled(limit);
-        if (id)
+        if (id) {
+          timed_out = true;
           badge = 16 + id;
-        else {
+        } else {
           if (ticks() - healthy_since > limit) {
             faults = 0;
             // A healthy period ends the catalog's trial and keeps its floors.
@@ -3901,14 +3937,16 @@ void root_main(seL4_BootInfo *bi) {
         }
       }
 #endif
+      if (badge >= 16 && badge < 16 + TOTAL)
+        vr_fault((unsigned)badge - 16, timed_out, msg);
       // An Open Runtime fault stops open apps only: record it and suspend. A
       // just-installed catalog still rolls back, as for any other component.
       if (badge == 16 + OPEN_RT && source != 1) {
         // The first fault's label and words are kept: the runtime's own stop
         // after a fault it cannot contain (label 0) would hide them.
-        if (!open_fault[0] || seL4_MessageInfo_get_label(msg)) {
-          open_fault[1] = seL4_MessageInfo_get_label(msg);
-          for (unsigned i = 0; i < 4; i++) open_fault[2 + i] = seL4_GetMR(i);
+        if (timed_out || !open_fault[0] || seL4_MessageInfo_get_label(msg)) {
+          open_fault[1] = timed_out ? 0 : seL4_MessageInfo_get_label(msg);
+          for (unsigned i = 0; i < 4; i++) open_fault[2 + i] = !timed_out && i < seL4_MessageInfo_get_length(msg) ? seL4_GetMR(i) : 0;
         }
         open_fault[0] = 0x544c4146; // "FALT"
 #ifdef VIOLET_MOTO
@@ -3916,6 +3954,9 @@ void root_main(seL4_BootInfo *bi) {
 #endif
         if (open_warm_restart()) continue; // contained: the runtime closes one app and goes on
         check(seL4_TCB_Suspend(procs[OPEN_RT].task.thread));
+#ifdef VIOLET_FOGONA
+        if (vr_last.id == OPEN_RT) fg_note_fault(vr_last.kind);
+#endif
 #ifndef VIOLET_TEST_ISOLATION
         open_stopped = true;
 #endif
@@ -3926,12 +3967,13 @@ void root_main(seL4_BootInfo *bi) {
         // The last fault: who, the fault's label and its first message words
         // (on AArch64 a VM fault is pc, address, prefetch, status).
         last_fault[0] = (unsigned)badge - 16;
-        last_fault[1] = seL4_MessageInfo_get_label(msg);
-        for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = (unsigned)seL4_GetMR(i);
+        last_fault[1] = timed_out ? 0 : seL4_MessageInfo_get_label(msg);
+        for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = !timed_out && i < seL4_MessageInfo_get_length(msg) ? (unsigned)seL4_GetMR(i) : 0;
         // A process manager panic: in place of the handler's pc and stack,
         // the return addresses it found on its stack, two to a word
         // ((address - 0x100000) / 4, low half first; README "Faults").
-        if (badge == 16 + PROCMGR && pm_status_view) {
+        if (!timed_out && badge == 16 + PROCMGR && pm_status_view &&
+            last_fault[1] == seL4_Fault_UserException && vr_last.id == PROCMGR && vr_last.kind == VR_PANIC) {
           volatile unsigned *pm = (void *)PM_STATUS_VIEW;
           if (pm[PM_PANIC] == PM_PANIC_MAGIC)
             for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = pm[PM_PANIC + 1 + i];
@@ -3979,8 +4021,12 @@ void root_main(seL4_BootInfo *bi) {
           source=volume_bank?3:0;
         }
 #endif
-        if (++faults >= 5)
+        if (++faults >= 5) {
+#ifdef VIOLET_FOGONA
+          fg_note_fault(vr_last.kind);
+#endif
           stop();
+        }
         unsigned failed = badge - 16;
         report[4] = failed >= FIRST_WORKER && failed < USB_DIAG ? RUNTIME : failed;
 #ifdef VIOLET_QEMU
