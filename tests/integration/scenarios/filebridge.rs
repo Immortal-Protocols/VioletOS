@@ -238,6 +238,46 @@ fn a_fault_in_the_bridge_fails_the_call_in_flight_and_restarts_it_alone() {
     assert_eq!(fb::data::probe_fault(), proto::EINVAL);
 }
 
+/// "No such file" is said of a file that is not there, never of one that could
+/// not be looked up: an app that hears it starts with an empty file of its own.
+#[test]
+fn a_failed_lookup_is_an_error_and_not_a_missing_file() {
+    let (mut rt, b) = fb::phone(vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    for (path, bytes) in [("/data/notes.list", &b"all of them"[..]), ("/data/notes.other", b"1")] {
+        assert!(rt.fs.create_as(&me, path, true, true, 1) && rt.fs.write_as(&me, path, 0, false, bytes, 1).is_ok());
+    }
+    assert!(rt.fs.mkdir_as(&me, "/data/notes.d").is_ok() && rt.fs.create_as(&me, "/data/notes.d/one", true, true, 1));
+    assert!(fb::data::sync(&mut rt.fs));
+    let look = |rt: &fb::Runtime, path: &str| rt.fs.look(&me, path).map(|s| s.size);
+    // The bridge faults on the lookup, is back at once and goes on writing.
+    b.borrow_mut().fault_next = true;
+    assert_eq!(look(&rt, "/data/notes.list"), Err(proto::EIO));
+    b.borrow_mut().fault_next = true;
+    assert_eq!(rt.fs.names(&me, "/data/notes.d"), Err(proto::EIO));
+    assert!(fb::data::kept());
+    assert_eq!((look(&rt, "/data/notes.list"), look(&rt, "/data/notes.none")), (Ok(11), Err(ENOENT)));
+    assert_eq!(rt.fs.names(&me, "/data/notes.d"), Ok(vec![("one".into(), false)]));
+    // A commit fails, and Storage mounts the volume again: nothing more is
+    // kept until the restart, but the files are there.
+    assert!(rt.fs.write_as(&me, "/data/notes.other", 0, false, b"2", 2).is_ok());
+    let disk = crate::storage::disk().expect("a disk");
+    disk.fail_at(Some(0));
+    assert!(!fb::data::sync(&mut rt.fs));
+    disk.fail_at(None);
+    assert!(look(&rt, "/data/notes.list").is_err_and(|e| e != ENOENT));
+    assert!(!fb::data::kept());
+    assert_eq!(look(&rt, "/data/notes.list"), Err(proto::EIO));
+    assert!(!fb::data::absent(&me, "/data/notes.list"));
+    for folder in ["/data", "/data/notes.d"] {
+        assert_eq!(rt.fs.names(&me, folder), Err(proto::EIO), "{folder}");
+    }
+    // Nor is a file taken that would be gone at the restart.
+    assert!(!rt.fs.create_as(&me, "/data/notes.new", true, true, 3));
+    fb::power_cut(&b, &mut rt);
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.list", 0, 64).as_deref(), Some(&b"all of them"[..]));
+}
+
 #[test]
 fn the_bridge_relays_only_what_the_runtime_still_asks_of_storage() {
     // phone(): the volume key request at boot went through RELAY.

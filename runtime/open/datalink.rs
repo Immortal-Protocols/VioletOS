@@ -202,8 +202,13 @@ pub fn absent(who: &Who, path: &str) -> bool {
     about(STAT, who, path, "", &[], 0, &[]).op == ENOENT as u32
 }
 pub fn stat(who: &Who, path: &str) -> Option<Stat> {
+    look(who, path).ok()
+}
+/// `stat` with its error: ENOENT only if there is no such file, EIO if that
+/// could not be found out.
+pub fn look(who: &Who, path: &str) -> Result<Stat, i32> {
     let r = about(STAT, who, path, "", &[], 0, &[]);
-    (r.op == 0).then(|| Stat { mode: word(&r, 0), size: wide(&r, 1), mtime: word(&r, 3), inode: wide(&r, 4) })
+    if r.op == 0 { Ok(stat_words(&r, 0)) } else { Err(r.op as i32) }
 }
 /// At most `len` bytes from `offset`: None if it is not a file the app may read.
 pub fn read_at(who: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
