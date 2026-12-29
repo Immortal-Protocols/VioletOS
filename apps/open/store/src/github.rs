@@ -1,8 +1,4 @@
-//! Direct GitHub catalog discovery, ELF release download, verification, and
-//! on-device installation via `/dev/violet/sys` (`install-app`).
-//!
-//! Uses only `std` + `violet::http` (rustls + webpki-roots) so `store` adds
-//! zero external crates to `boot.img`.
+//! Signed Store discovery and GitHub artifact resolution for the image installer.
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,6 +6,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 pub mod versions;
+pub mod index;
 mod single_app;
 
 pub const SEARCH_URL: &str =
@@ -56,6 +53,7 @@ pub enum RepoKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteRepo {
+    pub preview: Option<index::Preview>,
     pub full_name: String,
     pub name: String,
     pub owner: String,
@@ -915,6 +913,7 @@ pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
         let kind = classify_kind(&name, &pkg_id, &description, &topics);
         let title = derive_title(&name, &pkg_id);
         out.push(RemoteRepo {
+            preview: None,
             full_name: full_name.to_string(),
             name,
             owner,
@@ -990,6 +989,53 @@ fn select_release_asset<T>(
     Ok(None)
 }
 
+fn asset_score(name: &str, size: u64, pkg_lower: &str, arch: TargetArch) -> Option<(i32, AssetKind)> {
+    let lower = name.to_ascii_lowercase();
+    let kind = if lower.ends_with(".vbdl") {
+        if size > MAX_BUNDLE_BYTES as u64 {
+            return None;
+        }
+        AssetKind::Vbdl
+    } else if lower.ends_with(".elf") {
+        if size > MAX_ELF_BYTES as u64 {
+            return None;
+        }
+        AssetKind::Elf
+    } else {
+        return None;
+    };
+    let is_arm64 = lower.contains("aarch64") || lower.contains("arm64");
+    let is_arm32 = lower.contains("armv7")
+        || lower.contains("arm32")
+        || lower.contains("armhf")
+        || lower.contains("aarch32");
+    let is_x86 = lower.contains("x86_64") || lower.contains("amd64");
+    if is_x86 {
+        return None;
+    }
+    match arch {
+        TargetArch::Aarch64 if is_arm32 && !is_arm64 => return None,
+        TargetArch::Armv7 if is_arm64 && !is_arm32 => return None,
+        _ => {}
+    }
+    let mut score = 6i32;
+    match arch {
+        TargetArch::Aarch64 if is_arm64 => score += 10,
+        TargetArch::Armv7 if is_arm32 => score += 10,
+        _ => {}
+    }
+    if kind == AssetKind::Vbdl {
+        score += 1;
+    }
+    if lower.contains("violet") {
+        score += 3;
+    }
+    if lower == pkg_lower || lower.starts_with(pkg_lower) {
+        score += 4;
+    }
+    Some((score, kind))
+}
+
 fn pick_asset_in_release(rel: &json::Val, pkg_id: &str, arch: TargetArch) -> Result<Option<ReleaseAsset>, String> {
     let pkg_lower = pkg_id.to_ascii_lowercase();
     let Some(assets) = rel.get("assets").and_then(|v| v.as_arr()) else {
@@ -1006,49 +1052,7 @@ fn pick_asset_in_release(rel: &json::Val, pkg_id: &str, arch: TargetArch) -> Res
         if name.is_empty() || !valid_download_url(url) || size == 0 {
             continue;
         }
-        let lower = name.to_ascii_lowercase();
-        let kind = if lower.ends_with(".vbdl") {
-            if size > MAX_BUNDLE_BYTES as u64 {
-                continue;
-            }
-            AssetKind::Vbdl
-        } else if lower.ends_with(".elf") {
-            if size > MAX_ELF_BYTES as u64 {
-                continue;
-            }
-            AssetKind::Elf
-        } else {
-            continue;
-        };
-        let is_arm64 = lower.contains("aarch64") || lower.contains("arm64");
-        let is_arm32 = lower.contains("armv7")
-            || lower.contains("arm32")
-            || lower.contains("armhf")
-            || lower.contains("aarch32");
-        let is_x86 = lower.contains("x86_64") || lower.contains("amd64");
-        if is_x86 {
-            continue;
-        }
-        match arch {
-            TargetArch::Aarch64 if is_arm32 && !is_arm64 => continue,
-            TargetArch::Armv7 if is_arm64 && !is_arm32 => continue,
-            _ => {}
-        }
-        let mut score = 6i32;
-        match arch {
-            TargetArch::Aarch64 if is_arm64 => score += 10,
-            TargetArch::Armv7 if is_arm32 => score += 10,
-            _ => {}
-        }
-        if kind == AssetKind::Vbdl {
-            score += 1;
-        }
-        if lower.contains("violet") {
-            score += 3;
-        }
-        if lower == pkg_lower || lower.starts_with(&pkg_lower) {
-            score += 4;
-        }
+        let Some((score,kind)) = asset_score(name,size,&pkg_lower,arch) else { continue };
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
             best = Some((
                 score,
@@ -1157,6 +1161,7 @@ pub fn decode_cache(raw: &str) -> Vec<RemoteRepo> {
             .unwrap_or("main")
             .to_string();
         out.push(RemoteRepo {
+            preview: None,
             full_name: full_name.to_string(),
             name,
             owner,
@@ -1176,6 +1181,7 @@ pub fn decode_cache(raw: &str) -> Vec<RemoteRepo> {
 }
 
 pub fn load_cache() -> Vec<RemoteRepo> {
+    if index::enabled() { return index::load(); }
     if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return Vec::new();
     }
@@ -1185,6 +1191,7 @@ pub fn load_cache() -> Vec<RemoteRepo> {
 }
 
 pub fn save_cache(repos: &[RemoteRepo]) {
+    if index::enabled() { return; }
     if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return;
     }
@@ -1260,6 +1267,8 @@ pub fn fetch_catalog() -> Result<Vec<RemoteRepo>, String> {
     if cfg!(not(target_env = "musl")) && std::env::var_os("STORE_OFFLINE").is_some() {
         return Err("offline".into());
     }
+    if index::enabled() { return index::fetch(); }
+    // Removed with the launch pins once the combined site is live.
     let resp = http_get_follow(
         SEARCH_URL,
         &[
@@ -1584,6 +1593,7 @@ fn install_or_update_from_github(
     preferred_branch: Option<&str>,
     replace: bool,
     selected: Option<&versions::Version>,
+    preview: Option<&index::Preview>,
     progress: impl Fn(InstallStage),
 ) -> InstallOutcome {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1659,6 +1669,11 @@ fn install_or_update_from_github(
         Ok(value) => value,
         Err(e) => return failed(e),
     };
+    if let Some(preview) = preview {
+        if let Err(e) = preview.check(origin, asset.as_ref(), selected.is_some()) {
+            return failed(e);
+        }
+    }
     let release_id = match asset.as_ref().map(|a| versions::verify_release(&repo, origin, a)).transpose() {
         Ok(id) => id,
         Err(e) => return failed(e),
@@ -1768,46 +1783,6 @@ fn install_payload(origin: versions::Publisher, pkg_id: &str, title: &str, paylo
     result.map(|_| (digest, payload.len() as u64))
 }
 
-pub fn install_from_github(
-    key: &str,
-    repo: &str,
-    preferred_pkg_id: Option<&str>,
-    preferred_title: Option<&str>,
-    preferred_branch: Option<&str>,
-    progress: impl Fn(InstallStage),
-) -> InstallOutcome {
-    install_or_update_from_github(
-        key,
-        repo,
-        preferred_pkg_id,
-        preferred_title,
-        preferred_branch,
-        false,
-        None,
-        progress,
-    )
-}
-
-pub fn update_from_github(
-    key: &str,
-    repo: &str,
-    preferred_pkg_id: Option<&str>,
-    preferred_title: Option<&str>,
-    preferred_branch: Option<&str>,
-    progress: impl Fn(InstallStage),
-) -> InstallOutcome {
-    install_or_update_from_github(
-        key,
-        repo,
-        preferred_pkg_id,
-        preferred_title,
-        preferred_branch,
-        true,
-        None,
-        progress,
-    )
-}
-
 pub fn uninstall_app(key: &str, pkg_id: &str) -> InstallOutcome {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(message) = ensure_install_consent() {
@@ -1860,14 +1835,14 @@ pub fn spawn_versions(tx: Sender<WorkerMsg>, key: String, repo: String, pkg: Str
 }
 
 pub fn spawn_version_install(
-    tx: Sender<WorkerMsg>, key: String, pkg: String, title: String, replace: bool, version: versions::Version,
+    tx: Sender<WorkerMsg>, key: String, pkg: String, title: String, replace: bool, version: versions::Version, preview: Option<index::Preview>,
 ) {
     if cfg!(test) {
         return;
     }
     std::thread::spawn(move || {
         let outcome = install_or_update_from_github(
-            &key, &version.repo, Some(&pkg), Some(&title), None, replace, Some(&version),
+            &key, &version.repo, Some(&pkg), Some(&title), None, replace, Some(&version), preview.as_ref(),
             |stage| { let _ = tx.send(WorkerMsg::InstallProgress { key: key.clone(), stage }); },
         );
         let _ = tx.send(WorkerMsg::InstallDone(outcome));
@@ -1881,40 +1856,16 @@ pub fn spawn_install(
     preferred_pkg_id: Option<String>,
     preferred_title: Option<String>,
     preferred_branch: Option<String>,
+    replace: bool,
+    preview: Option<index::Preview>,
 ) {
     std::thread::spawn(move || {
-        let outcome = install_from_github(
+        let outcome = install_or_update_from_github(
             &key,
             &repo,
             preferred_pkg_id.as_deref(),
             preferred_title.as_deref(),
-            preferred_branch.as_deref(),
-            |stage| {
-                let _ = tx.send(WorkerMsg::InstallProgress {
-                    key: key.clone(),
-                    stage,
-                });
-            },
-        );
-        let _ = tx.send(WorkerMsg::InstallDone(outcome));
-    });
-}
-
-pub fn spawn_update(
-    tx: Sender<WorkerMsg>,
-    key: String,
-    repo: String,
-    preferred_pkg_id: Option<String>,
-    preferred_title: Option<String>,
-    preferred_branch: Option<String>,
-) {
-    std::thread::spawn(move || {
-        let outcome = update_from_github(
-            &key,
-            &repo,
-            preferred_pkg_id.as_deref(),
-            preferred_title.as_deref(),
-            preferred_branch.as_deref(),
+            preferred_branch.as_deref(), replace, None, preview.as_ref(),
             |stage| {
                 let _ = tx.send(WorkerMsg::InstallProgress {
                     key: key.clone(),
@@ -2129,6 +2080,7 @@ mod tests {
     #[test]
     fn cache_round_trips_remote_repos() {
         let repos = vec![RemoteRepo {
+            preview: None,
             full_name: "wonderdawg/violetos-afterglow".into(),
             name: "violetos-afterglow".into(),
             owner: "wonderdawg".into(),

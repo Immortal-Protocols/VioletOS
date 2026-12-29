@@ -549,7 +549,7 @@ pub(super) fn restore_previous_receipt(pkg: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not restore previous receipt: {e}"))
 }
 
-fn replace_receipt_bytes(path: &Path, scratch: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn replace_receipt_bytes(path: &Path, scratch: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_synced(scratch, bytes)?;
     fs::rename(scratch, path)?;
     fs::File::open(path)?.sync_all()

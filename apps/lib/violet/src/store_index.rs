@@ -48,7 +48,7 @@ pub struct App {
     pub releases: Vec<Release>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Release {
     pub tag: String,
     pub asset: String,
@@ -67,6 +67,10 @@ fn hex(value: &str) -> Result<Vec<u8>, &'static str> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&value[i..i + 2], 16).map_err(|_| "Invalid hex"))
         .collect()
+}
+
+pub fn stale(generated_at: u64, expires: u64, now: u64) -> bool {
+    now >= expires || now.saturating_add(300) < generated_at
 }
 
 impl Catalogue {
@@ -152,7 +156,7 @@ impl Catalogue {
     }
 
     pub fn stale(&self, now: u64) -> bool {
-        now >= self.expires || now.saturating_add(300) < self.generated_at
+        stale(self.generated_at, self.expires, now)
     }
 
     pub fn accept(&self, old: Option<&Self>, now: u64) -> Result<(), &'static str> {
