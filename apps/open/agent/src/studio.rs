@@ -31,16 +31,15 @@ const DIM: u32 = 0xFF99_9999;
 
 /// The composer's round keys: 44 across, 8 above its foot; +, the microphone and the white key.
 pub(super) const KEY_SIDE: f32 = 44.;
-pub(super) const PLUS_X: f32 = 16.;
-pub(super) const MIC_X: f32 = 252.;
-pub(super) const SEND_X: f32 = 300.;
-/// The composer: 8 in from the screen's sides (`.ag-deck` padding 0 8), corner 28, 12 over the
-/// bottom edge or over the keyboard; its words 14 under its top, 12 + 8 in.
 const PLATE_X: f32 = 8.;
 const PLATE_W: f32 = 344.;
-const PLATE_R: f32 = 28.;
-pub(super) const FIELD_X: f32 = 28.;
-pub(super) const FIELD_W: f32 = 304.;
+const KEY_INSET: f32 = 10.;
+const PLATE_R: f32 = KEY_SIDE / 2. + KEY_INSET;
+pub(super) const PLUS_X: f32 = PLATE_X + KEY_INSET;
+pub(super) const SEND_X: f32 = PLATE_X + PLATE_W - KEY_INSET - KEY_SIDE;
+pub(super) const MIC_X: f32 = SEND_X - KEY_SIDE - 4.;
+pub(super) const FIELD_X: f32 = PLATE_X + 22.;
+pub(super) const FIELD_W: f32 = PLATE_W - 44.;
 /// Where what scrolls begins (the band's 36 and the log's window under it).
 const LOG_TOP: f32 = 48.;
 /// The ring over the first words (`.ag-first`: min(168, 46vw), 165.6 on 360), 4 over the
@@ -125,13 +124,13 @@ fn wrap(f: &Typography, style: fp::Style, text: &str, width: f32) -> Vec<String>
 /// The composer's row of keys stands 12 + 8 over `floor` (the bottom edge, or the keyboard's
 /// top while it is up).
 pub(super) fn tool_y(floor: f32) -> f32 {
-    floor - tokens::layout::MARGIN - tokens::space::S8 - KEY_SIDE
+    floor - tokens::layout::MARGIN - KEY_INSET - KEY_SIDE
 }
 pub(super) fn field_y(tool_y: f32, rows: usize) -> f32 {
-    tool_y - tokens::space::S8 - 24. * rows.max(1) as f32
+    tool_y - 14. - 24. * rows.max(1) as f32
 }
 pub(super) fn plate_y(field_y: f32, chips: bool) -> f32 {
-    field_y - 14. - if chips { 32. } else { 0. }
+    field_y - 16. - if chips { 32. } else { 0. }
 }
 
 /// The empty conversation: the ring's top, the question's, the suggestions', and where the window
@@ -261,7 +260,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
         draw_log(a, cv, f, top, now);
     }
     // the composer
-    cv.round_rect(fp::studio::rect(PLATE_X, top, PLATE_W, tools_y + KEY_SIDE + tokens::space::S8 - top), PLATE_R * fp::SCALE, TILE);
+    cv.round_rect(fp::studio::rect(PLATE_X, top, PLATE_W, tools_y + KEY_SIDE + KEY_INSET - top), PLATE_R * fp::SCALE, TILE);
     for (index, x, w) in edit.chips(f) {
         cv.round_rect(fp::studio::rect(x, top + 10., w, 24.), 12. * fp::SCALE, KEY);
         f.label(cv, fp::t().caption, ATTACHMENTS[index].1, x + 8., top + 13., INK);
@@ -702,16 +701,17 @@ mod tests {
     }
 
     #[test]
-    fn the_composer_stands_where_owner_agent_has_it() {
-        // owner-agent.json: the composer 344 × 98 at (8, 690), its keys 44 at 736, its words at 704
-        let keys = tool_y(800.);
-        near(keys, 736., "keys");
-        near(field_y(keys, 1), 704., "words");
-        near(plate_y(field_y(keys, 1), false), 690., "composer");
-        // owner-agent-typing.json: over a keyboard of 224 the composer is at 466, its keys at 512
-        let keys = tool_y(800. - 224.);
-        near(keys, 512., "keys over the keyboard");
-        near(plate_y(field_y(keys, 1), false), 466., "composer over the keyboard");
+    fn the_composer_keeps_its_insets_with_and_without_the_keyboard() {
+        // 16 above one 24-point row and 68 for controls. Leave 12 below the plate.
+        for floor in [800., 576.] {
+            let keys = tool_y(floor);
+            let text = field_y(keys, 1);
+            near(keys, floor - 66., "keys");
+            near(text, floor - 104., "words");
+            near(plate_y(text, false), floor - 120., "composer");
+        }
+        near(PLUS_X - PLATE_X, 10., "left inset");
+        near(PLATE_X + PLATE_W - SEND_X - KEY_SIDE, 10., "right inset");
     }
 
     #[test]
