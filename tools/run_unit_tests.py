@@ -1540,17 +1540,37 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
                 apps_exes.append((name, exe))
         return bool(apps_exes) and ok, err
 
-    def _run_app_crate(item: tuple[str, str]) -> tuple[str, bool, str]:
-        name, exe = item
+    def _run_app_crate(item: tuple[str, str, list[str]]) -> tuple[str, bool, str]:
+        name, exe, args = item
         # Keep `violet` single-threaded so tests using process-global frame::time() never race.
         threads = "1" if name == "violet" else "4"
-        return name, *run_cmd([exe], cwd=REPO / "apps", env={"RUST_TEST_THREADS": threads})
+        return name, *run_cmd([exe, *args], cwd=REPO / "apps", env={"RUST_TEST_THREADS": threads})
 
     def cargo_apps_run_all() -> tuple[bool, str]:
         if not dag.results["cargo:apps:build"][0]:
             return False, "skipped due to cargo build failure"
-        with ThreadPoolExecutor(max(1, len(apps_exes))) as pool:
-            outcomes = list(pool.map(_run_app_crate, apps_exes))
+        # Each simulated Home phone holds process-global state while it waits
+        # for real animations. Its layout path is per PID. Isolate these tests
+        # so their waits overlap without sharing state or skipping frames.
+        runs = []
+        phones = []
+        for name, exe in apps_exes:
+            if name != "home":
+                runs.append((name, exe, []))
+                continue
+            ok, listing = run_cmd([exe, "--list", "phone::"], cwd=REPO / "apps")
+            cases = [line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
+            if not ok or not cases or f"{len(cases)} tests, 0 benchmarks" not in listing.splitlines():
+                # Fall back to the complete binary if libtest changes its format.
+                runs.append((name, exe, []))
+                continue
+            runs.append((name, exe, ["--skip", "phone::"]))
+            size = (len(cases) + 2) // 3
+            for start in range(0, len(cases), size):
+                phones.append((name, exe, ["--exact", *cases[start:start + size]]))
+        runs.extend(phones)
+        with ThreadPoolExecutor(max(1, len(runs))) as pool:
+            outcomes = list(pool.map(_run_app_crate, runs))
         errs = [f"[{n}]\n{out}" for n, ok, out in outcomes if not ok]
         return not errs, "\n".join(errs)
 

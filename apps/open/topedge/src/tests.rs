@@ -67,7 +67,7 @@ impl Phone {
             }
             // (between what is at the top and what is at the foot there is nothing: what was there has been taken away. Three rows of her were left there once, too pale to be noticed)
             let [head, foot] = self.p.spans[0];
-            assert!(head >= foot || self.out[head as usize * 720..foot as usize * 720].iter().all(|c| *c == 0), "something was left between {head} and {foot}");
+            assert!(head >= foot || self.out[head as usize * 720..foot as usize * 720].iter().fold(0, |bits, &c| bits | c) == 0, "something was left between {head} and {foot}");
             self.said = format!("top at {}", at.map(|n| n.to_string()).join(" "));
             self.frames += 1;
         }
@@ -5641,12 +5641,25 @@ fn both_halves_of_it_are_there_in_every_picture() {
     let page: Vec<Color> = (0..720 * 1600).map(|i| if i / 720 % 60 < 4 { 0xffb0_b0b0 } else { 0xfff4_f4f4 }).collect();
     // how deep the black is in every column; and that there is no hole in it
     let deep = |p: &Phone, what: &str| -> Vec<usize> {
-        (0..720).map(|x| {
-            let d = (0..1600).take_while(|y| p.out[y * 720 + x] >> 24 == 255).count();
-            let under = (d + 3..1600).find(|y| p.out[y * 720 + x] >> 24 == 255);
-            assert!(under.is_none(), "{what}: a hole in column {x} from {d} to {under:?}: {:?}", (d - 3..d + 8).map(|y| (x - 3..x + 4).map(|x| p.out[y * 720 + x] >> 24).collect::<Vec<_>>()).collect::<Vec<_>>());
-            d
-        }).collect()
+        // Walk contiguous rows. Each column ends at its first non-opaque pixel.
+        // As before, tolerate the next two pixels but no opaque pixel below them.
+        assert_eq!(p.out.len(), 720 * 1600);
+        let mut depth = vec![0; 720];
+        for (y, row) in p.out.chunks_exact(720).enumerate() {
+            if row.iter().all(|&c| c >> 24 != 255) {
+                continue;
+            }
+            for (x, (&pixel, d)) in row.iter().zip(&mut depth).enumerate() {
+                if pixel >> 24 == 255 {
+                    if *d == y {
+                        *d += 1;
+                    } else {
+                        assert!(y < *d + 3, "{what}: a hole in column {x} from {d} to {y}");
+                    }
+                }
+            }
+        }
+        depth
     };
     for (slim, wave) in FORMS {
         for beside in ["nothing", "a word", "two at once"] {
