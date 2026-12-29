@@ -136,8 +136,8 @@ impl Layer {
         }
     }
 
-    fn covers(&self, cam: &Camera) -> bool {
-        project(self.area, corner(cam, self.z), cam.z / self.z).intersect(map()) == map()
+    fn bounds(&self, cam: &Camera) -> Rect {
+        project(self.area, corner(cam, self.z), cam.z / self.z)
     }
 }
 
@@ -146,6 +146,7 @@ impl Layer {
 pub struct Cache {
     send: Sender<Request>,
     receive: Receiver<(Layer, Option<Layer>)>,
+    first: Option<Request>,
     pending: bool,
     last_scale: f64,
     settle: Option<Instant>,
@@ -188,11 +189,14 @@ impl Cache {
         let (x, y) = corner(cam, cam.z);
         let area = map().offset(x.round() as i32, y.round() as i32);
         let front = Layer { z: cam.z, area, tiles: vec![Tile::paint(area, cam.z, ground, &tones)] };
-        Some(Self { send, receive, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None })
+        let first = Some(Request::new(cam, cam.z, &[]));
+        Some(Self { send, receive, first, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None })
     }
 
     pub fn wake(&self) -> Option<Instant> {
-        if self.pending {
+        if self.first.is_some() {
+            Some(Instant::now())
+        } else if self.pending {
             Some(Instant::now() + violet::frame::PERIOD)
         } else {
             self.settle
@@ -201,6 +205,12 @@ impl Cache {
 
     /// Take a complete set together so a zoom never mixes two stroke widths.
     pub fn ready(&mut self, now: Instant) -> bool {
+        // The worker can share the drawing thread's core. Let the opening
+        // frame reach the display before asking it to fill the grid.
+        if let Some(first) = self.first.take() {
+            self.pending = self.send.send(first).is_ok();
+            return !self.pending;
+        }
         if !self.pending {
             return self.settle.is_some_and(|at| now >= at);
         }
@@ -234,16 +244,31 @@ impl Cache {
         if self.front.z == cam.z || self.settle.is_some_and(|at| now >= at) {
             self.settle = None;
         }
-        if !self.front.covers(cam) {
-            cv.fill(map(), self.tones.land);
+        let before = cv.clip();
+        let visible = before.intersect(map());
+        let covered = self.front.bounds(cam).intersect(visible);
+        if covered != visible {
             if let Some(overview) = &self.overview {
-                overview.show(cv, cam);
+                // Sample the overview only where it will be seen. In a zoom
+                // out, most of the screen still has full-detail tiles.
+                if overview.bounds(cam).intersect(visible) != visible {
+                    cv.fill(visible, self.tones.land);
+                }
+                for strip in exposed(visible, covered) {
+                    if !strip.is_empty() {
+                        cv.set_clip(strip);
+                        overview.show(cv, cam);
+                    }
+                }
+                cv.set_clip(before);
+            } else {
+                cv.fill(visible, self.tones.land);
             }
         }
         self.front.show(cv, cam);
         // There is at most one job. When it finishes we ask for the camera's
         // current view, skipping every intermediate request during a gesture.
-        if !self.pending && self.settle.is_none() {
+        if self.first.is_none() && !self.pending && self.settle.is_none() {
             let job = Request::new(cam, self.front.z, &self.front.tiles);
             if !job.missing.is_empty() {
                 if self.send.send(job).is_err() {
@@ -254,6 +279,19 @@ impl Cache {
         }
         true
     }
+}
+
+/// Disjoint strips of the viewport outside the cached layer.
+fn exposed(view: Rect, covered: Rect) -> [Rect; 4] {
+    if covered.is_empty() {
+        return [view, Rect::default(), Rect::default(), Rect::default()];
+    }
+    [
+        Rect::new(view.x0, view.y0, view.x1, covered.y0),
+        Rect::new(view.x0, covered.y1, view.x1, view.y1),
+        Rect::new(view.x0, covered.y0, covered.x0, covered.y1),
+        Rect::new(covered.x1, covered.y0, view.x1, covered.y1),
+    ]
 }
 
 /// A small-scale map of the whole loaded region, for a zoom out or a pan
@@ -298,6 +336,7 @@ mod tests {
         let mut cache = Cache::new(&ground, &tones, &cam, (0.0, 0.0, 2000.0)).unwrap();
         let now = Instant::now();
         assert!(cache.show(&mut cv, &cam, now));
+        assert!(!cache.pending, "show the first frame before the worker starts");
         finish(&mut cache);
         assert!(cache.show(&mut cv, &cam, now));
         assert!(cache.wake().is_none());
@@ -328,6 +367,20 @@ mod tests {
         assert!(cache.wake().is_none());
         ground::paint(&mut reference, &ground, &cam, &tones);
         assert!(cv.px.iter().eq(reference.px.iter()));
+    }
+
+    #[test]
+    fn overview_only_fills_uncovered_pixels_even_after_a_long_jump() {
+        let view = Rect::new(1, 2, 9, 15);
+        for layer in [view, view.inset(2), view.offset(3, -5), view.offset(-30, 0)] {
+            let strips = exposed(view, view.intersect(layer));
+            for y in 0..16 {
+                for x in 0..10 {
+                    let count = strips.iter().filter(|r| r.contains(x, y)).count();
+                    assert_eq!(count, usize::from(view.contains(x, y) && !layer.contains(x, y)));
+                }
+            }
+        }
     }
 
     #[test]
