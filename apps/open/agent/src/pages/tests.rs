@@ -1745,65 +1745,71 @@ fn a_chosen_model_goes_into_its_key_in_one_way() {
         assert_eq!(names, vec![first, keys_say(&h.a)], "{name}: other words once");
         let p = Pen::new(&mut h.cv, &h.f, &h.a.composer.view, h.now, false);
         let key = compose::pill(&p, compose::floor(0.)).at;
-        assert!(boxes.len() < 26, "{name}: it is gone after {} frames", boxes.len());
+        assert!(boxes.len() < 40, "{name}: it is gone after {} frames", boxes.len());
         goes_one_way(&boxes, key, 16);
         assert!(wide.iter().all(|w| *w == key.2), "{name}: under the list the key is as wide as it will be: {} and {wide:?}", key.2);
     }
 }
 
-/// (26 December, the owner, of the list as it was: "weird pixel shift and weird animation when exiting the model selector".) Every word of it stands where it stands, in
-/// every frame of its coming and going: the box opens over the words and closes over them, and the key's own name is in it before the box has closed. And the key is
-/// never without a word, nor the page without its key.
+/// (26 December, the owner, of the list as it was: "weird pixel shift and weird animation when exiting the model selector"; 28 December: "what is written is carried".) The list is its key grown large, one body all the way there
+/// and back: its foot stands, it never has nothing written on it, it goes into the open in one swing and back in one way, and turned round half way it goes on from where it is. At the end the page is what it was.
 #[test]
-fn no_word_moves_as_the_list_of_models_closes() {
+fn the_list_of_models_is_one_body_with_its_key() {
     let _look = studio();
-    let one = |model: &str, level: Option<&str>| crate::models::Choice { who: "codex".into(), model: Some(model.into()), level: level.map(String::from) };
-    for (typing, choice, film_) in [(false, one("gpt-6-astra", None), "who"), (true, one("gpt-6-astra", None), "who-typing"), (false, one("gpt-6.1-terra", None), "who-both")] {
+    for (typing, name) in [(false, "list"), (true, "list-typing")] {
         let (mut h, ..) = with_mac();
         h.a.on_json(says_models(1, "codex", ("gpt-6.2-sol", "medium"), None));
         h.a.composer.typing = typing;
         h.look();
-        h.a.chosen(Hit::Pick);
-        h.look();
-        h.a.chosen(Hit::Choose(choice));
-        h.look();
-        let (at, mut open) = (h.a.composer.view.menu_at.get(), screen());
-        open.copy_rows(&h.cv, 0, 1600);
-        h.a.chosen(Hit::Beside);
-        let mut frames: Vec<(f32, Canvas, Option<Box4>)> = Vec::new();
-        film(&mut h, film_, |a, cv, _| {
-            let mut c = screen();
-            c.copy_rows(cv, 0, 1600);
-            frames.push((a.composer.view.menu_in.get().value(), c, a.composer.view.grew.take()));
-        });
-        let rest = &frames.last().unwrap().1;
-        let key = {
-            let p = Pen::new(&mut h.cv, &h.f, &h.a.composer.view, h.now, false);
-            compose::pill(&p, compose::floor(if typing { 1. } else { 0. })).at
+        let was = h.cv.px.to_vec();
+        let mut frame = |h: &mut Hand, name: String| {
+            h.now += Duration::from_micros(16_667);
+            h.a.composer.view.grew.take();
+            draw(&h.a, &mut h.cv, &h.f, h.now);
+            picture(&h.cv, &name);
+            h.a.composer.view.grew.take()
         };
-        let light = |cv: &Canvas, x: i32, y: i32| (cv.get(x, y) & 0xff) as i32;
-        let (mut words, mut before) = (0, 0);
-        assert!(frames.len() > 10);
-        for (n, (k, cv, box_)) in frames.iter().enumerate() {
-            let Some(b) = *box_ else { continue };
-            for y in fp::px(b.1 + 2.)..fp::px(b.1 + b.3 - 2.) {
-                // (beside its round corners is the page)
-                let edge = if (b.1 + 32. ..b.1 + b.3 - 32.).contains(&(y as f32 / 2.)) { 12. } else { 32. };
-                for x in fp::px(b.0 + edge)..fp::px(b.0 + b.2 - edge) {
-                    let (is, list, own) = (light(cv, x, y), light(&open, x, y), light(rest, x, y));
-                    let in_key = x > fp::px(key.0 + 12.) && x < fp::px(key.0 + key.2 - 9.) && y > fp::px(key.1 + 12.) && y < fp::px(key.1 + key.3 - 7.);
-                    // nothing is written but where it is written in the open list or in the key as it stands in the end
-                    // (the check goes to the row that was touched, at once)
-                    if list <= 0x24 && (!in_key || own <= 0x24) && x < fp::px(at.0 + at.2 - 48.) {
-                        assert!(is <= 0x26, "typing {typing}, frame {n} ({k:.2}): {is:x} at {x}, {y} in {b:?}: something of a word stands beside its place");
-                    }
-                    words += usize::from(in_key && own > 0xc0 && *k < 0.10);
-                    before += usize::from(in_key && own > 0xc0 && *k < 0.10 && is > 0xb0);
+        // (how much is written on it: what is brighter than any ground of it)
+        let ink = |cv: &Canvas, b: Box4| (fp::px(b.1 + 2.)..fp::px(b.1 + b.3 - 2.)).flat_map(|y| (fp::px(b.0 + 6.)..fp::px(b.0 + b.2 - 6.)).map(move |x| (x, y))).filter(|&(x, y)| cv.get(x, y) & 0xff > 0x38).count();
+        let mut boxes = |h: &mut Hand, way: &str, most: usize| {
+            let mut all: Vec<Box4> = Vec::new();
+            for n in 0..60 {
+                let Some(b) = frame(h, format!("film-{name}-{way}-{n:03}")) else { break };
+                assert!(ink(&h.cv, b) > 60, "{name} {way}, picture {n}: {} bright pixels on {b:?}", ink(&h.cv, b));
+                all.push(b);
+                if !moves(&h.a) || all.len() == most {
+                    break;
                 }
             }
-        }
-        assert!(words > 200 && before == words, "the new name is there before the box has closed: {before} of {words}");
-        assert!(at.1 + at.3 - key.1 - key.3 < 1. + 10., "its foot is the key's: {at:?}, {key:?}");
+            let foot = all[0].1 + all[0].3;
+            assert!(all.iter().all(|b| (b.1 + b.3 - foot).abs() < if way == "in" { 6. } else { 1.2 }), "{name} {way}: its foot stands: {all:?}");
+            all
+        };
+        h.a.chosen(Hit::Pick);
+        let opens = boxes(&mut h, "in", 60);
+        let to = h.a.composer.view.menu_at.get();
+        assert!(*opens.last().unwrap() == to && opens.len() < 36, "{name}: {} pictures", opens.len());
+        assert!(opens[0].3 > 36.2 && opens[0].3 < 90., "{name}: it begins with the first: {:?}", opens[0]);
+        // (once a little too large, and never small again)
+        let largest = opens.iter().position(|b| b.3 >= to.3).unwrap();
+        assert!(opens[..=largest].windows(2).all(|w| w[1].3 >= w[0].3) && opens.iter().all(|b| b.3 < to.3 * 1.09) && opens[largest..].iter().all(|b| b.3 > to.3 * 0.985), "{name}: {opens:?}");
+        h.look();
+        h.a.chosen(Hit::Beside);
+        let goes = boxes(&mut h, "out", 60);
+        let small = goes.iter().position(|b| b.3 < 44.).unwrap();
+        assert!(goes[..=small].windows(2).all(|w| w[1].3 <= w[0].3) && small < 18, "{name}: {goes:?}");
+        h.look();
+        let caret = h.a.composer.view.live.borrow().iter().map(|l| l.at).collect::<Vec<_>>();
+        let off = was.iter().zip(h.cv.px.iter()).enumerate().filter(|(i, (a, b))| a != b && !caret.iter().any(|r| r.contains(*i as i32 % 720, *i as i32 / 720))).count();
+        assert_eq!(off, 0, "{name}: the page is what it was");
+        // turned round on its way: from there, and with the speed it has
+        h.a.chosen(Hit::Pick);
+        let there = boxes(&mut h, "half", 6);
+        h.a.chosen(Hit::Beside);
+        let back = boxes(&mut h, "back", 60);
+        // (it was on its way out, and goes on a little before it turns)
+        let (last, step) = (there[5].3, there[5].3 - there[4].3);
+        assert!((back[0].3 - last).abs() <= step * 1.1 && back.iter().all(|b| b.3 < last + 2. * step), "{name}: from {last}, by {step}: {back:?}");
     }
 }
 
@@ -1975,12 +1981,12 @@ impl Between {
 }
 
 /// (26 December, the owner: "when clicking mod an app you can see the chat below it, it should make that the focus and not see that through".) One page goes, and then the other
-/// one comes: in no picture is anything of both seen. The round key of the head that both have stands there all the time and has the same ground. All of it takes less than half a second.
+/// one comes: in no picture is anything of both seen. (Her chats lie over the talk and come from the right: way.rs.) The round key of the head that both have stands there all the time and has the same ground. All of it takes less than half a second.
 #[test]
 fn one_page_is_gone_before_the_other_one_comes() {
     let _look = studio();
     let app = || Hit::App("sunslip".into());
-    for (name, before, hit) in [("talk to apps", vec![], Hit::Change), ("apps to the step", vec![Hit::Change], app()), ("the step to apps", vec![Hit::Change, app()], Hit::Untag), ("apps to the talk", vec![Hit::Change], Hit::Back), ("talk to chats", vec![], Hit::Chats)] {
+    for (name, before, hit) in [("talk to apps", vec![], Hit::Change), ("apps to the step", vec![Hit::Change], app()), ("the step to apps", vec![Hit::Change, app()], Hit::Untag), ("apps to the talk", vec![Hit::Change], Hit::Back)] {
         let (mut h, ..) = with_mac();
         h.a.sys_hook = Box::new(|l| if l == "installed" { "tides\t9000\tTide Table\nsunslip\t100\tSunslip\n".into() } else { "ok".into() });
         h.a.lines = vec![(true, "Why is my battery low?".into()), (false, "Maps was open for two hours, and it asks where you are all the time. Close it when you do not need it.".into())];

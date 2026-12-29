@@ -47,7 +47,7 @@ fn the_word_is_said_when_it_changes_and_not_in_every_pass() {
     for _ in 0..5 {
         a.poll_edge(now);
     }
-    assert_eq!(news(&all), [r#"top say agent {"w":"Listening","m":"voice","open":"/apps/agent"}"#]);
+    assert_eq!(news(&all), [r#"top say agent {"w":"Listening","m":"voice","open":"/apps/agent","talk":true}"#]);
     a.activity = Activity::Thinking;
     a.poll_edge(now);
     a.speaking = true;
@@ -277,4 +277,81 @@ fn a_timer_is_the_phones_own_when_its_edge_can_count() {
     a.composer.draft = "timer 5 minutes".into();
     a.page_send();
     assert_eq!((a.lines.len(), a.chat.pending.len()), (1, 1));
+}
+
+/// Talk was touched at the phone's edge (apps/open/topedge/src/edge/talk.rs): she hears at once and says so there, no page of hers is asked for, and whoever opens it finds this very talk on the page one talks on. Every word of it says that she hears.
+#[test]
+fn one_talks_from_anywhere() {
+    use crate::faceplate::pages::{scene, Page, Scene};
+    let (mut a, all) = heard(true);
+    a.focused = false;
+    a.composer.view.go(Page::Mac);
+    a.talks_from_anywhere();
+    assert_eq!(news(&all), [r#"top say agent {"w":"Listening","m":"voice","open":"/apps/agent","talk":true}"#], "in the same moment");
+    assert!(a.home_session && !a.muted && !a.composer.view.reads && a.behind == crate::faceplate::pages::on(), "and her page is drawn, for whoever pulls it down");
+    a.activity = Activity::Thinking;
+    a.poll_edge(Instant::now());
+    a.speaking = true;
+    a.poll_edge(Instant::now());
+    assert!(news(&all).iter().filter(|l| l.contains(r#""talk":true"#)).count() == 2);
+    (a.speaking, a.activity) = (false, Activity::Listening);
+    // her page is pulled down, and left again: the talk goes on
+    a.top_answered("agent", "tap");
+    crate::agent_focus_gained(&mut a);
+    assert!(scene(&a) == Scene::Talk && a.home_session && !a.composer.view.reads);
+    crate::agent_focus_lost(&mut a);
+    a.poll_edge(Instant::now());
+    assert!(a.home_session && news(&all).last().is_some_and(|l| l.contains("Listening") && l.contains(r#""talk":true"#)));
+    // the word is touched
+    a.top_answered("agent", "end");
+    a.poll_edge(Instant::now());
+    assert!(!a.home_session && a.muted && news(&all) == ["top say agent"]);
+    // what is only read out, or answered in writing, is no talk: a touch on that leads to it, and ends nothing
+    a.speaking = true;
+    a.poll_edge(Instant::now());
+    assert!(news(&all).iter().all(|l| l.contains("Speaking") && !l.contains("talk")));
+}
+
+/// Where the Mac is not there it says that it is looked for, and when nobody answered, that. On her own page it stands there and not at the edge.
+#[test]
+fn a_talk_that_does_not_come_about_says_why() {
+    for focused in [false, true] {
+        let (mut a, all) = heard(true);
+        (a.focused, a.session) = (focused, None);
+        a.talks_from_anywhere();
+        assert!(news(&all).last().unwrap().contains(r#""w":"Connecting","m":"dots","open":"/apps/agent","talk":true"#));
+        let begun = a.pending_mic_since.unwrap();
+        a.check_pending_mic_timeout(begun + crate::PENDING_MIC_TIMEOUT);
+        a.poll_edge(Instant::now());
+        let said = news(&all);
+        assert!(!a.home_session && said.iter().any(|l| l == "top say agent"));
+        assert_eq!(said.iter().any(|l| l.contains("Your Mac did not answer")), !focused, "{said:?}");
+    }
+}
+
+/// What she says in a talk goes to the edge as she says it, a word further each time, for whoever is somewhere else; on her own page, and where she only reads something out, nobody needs it there.
+#[test]
+fn the_edge_hears_what_she_says_as_she_says_it() {
+    let (mut a, all) = heard(true);
+    a.focused = false;
+    a.talks_from_anywhere();
+    news(&all);
+    let now = Instant::now();
+    a.on_json(json!({"t": "state", "state": "speaking", "origin": "phone", "turn": 1}));
+    a.on_json(json!({"t": "voice", "turn": 1, "seg": 1, "text": "High water is at ten past four."}));
+    a.said.sound(1, 24_000 * 3);
+    a.said.end(1);
+    a.line.lock().unwrap().push(1, 0, 24_000 * 3, now, now + Duration::from_secs(3));
+    a.speaking = true;
+    let mut said = Vec::new();
+    for ms in (0..3_200).step_by(50) {
+        a.follow_voice(now + Duration::from_millis(ms));
+        a.poll_edge(now + Duration::from_millis(ms));
+        said.extend(news(&all).iter().filter_map(|l| Say::read(l.strip_prefix("top say agent ")?)?.says));
+    }
+    assert!(said.iter().all(|s| s.words == "High water is at ten past four." && s.from == 0));
+    assert_eq!(said.iter().map(|s| s.said).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7]);
+    a.focused = true;
+    a.poll_edge(Instant::now());
+    assert!(news(&all).iter().all(|l| l.contains("Speaking") && !l.contains("High water")));
 }

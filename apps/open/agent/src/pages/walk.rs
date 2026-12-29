@@ -514,3 +514,51 @@ fn however_one_goes_over_the_pages_everything_can_be_touched() {
         }
     }
 }
+
+/// (28 December) What is looked for over the chats has a caret of its own, as the field has: a held space bar leads it, a letter is written where it stands, two taps take a word, and the cross clears it all.
+#[test]
+fn what_is_looked_for_has_a_caret_of_its_own() {
+    let _look = studio();
+    let mut t = Table::new("chats", Mac::Ours);
+    t.tap(&Hit::Search);
+    t.settle();
+    assert!(t.a.composer.view.seeking);
+    "tide table".chars().for_each(|c| t.a.page_key(Key::Char(c)));
+    t.settle();
+    // on the space bar, for as long as it takes; to the left; up
+    let (x, y) = (180.0, violet::keyboard::TOP as f32 / fp::SCALE + 211.0);
+    t.t_us += 400_000;
+    t.a.touch_down(fp::px(x), fp::px(y), t.t_us, &t.f);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(650) {
+        t.now = Instant::now();
+        t.a.tick_keys(t.now);
+        t.a.step_pages_at(t.now);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    for n in 1..=10 {
+        t.t_us += 16_000;
+        t.a.touch_move(fp::px(x - 4.0 * n as f32), fp::px(y), t.t_us);
+        t.now = Instant::now();
+        t.a.step_pages_at(t.now);
+        draw(&t.a, &mut t.cv, &t.f, t.now);
+    }
+    t.t_us += 8_000;
+    t.a.touch_up(t.t_us);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(200) {
+        t.now = Instant::now();
+        t.a.tick_keys(t.now);
+        t.a.step_pages_at(t.now);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    t.settle();
+    assert_eq!(t.a.composer.view.search, "tide table", "it writes nothing");
+    t.a.page_key(Key::Char('x'));
+    let at = t.a.composer.view.search.find('x').unwrap();
+    assert!(at > 0 && at < 9, "{at}");
+    t.settle();
+    t.tap(&Hit::Clear);
+    t.settle();
+    assert!(t.a.composer.view.search.is_empty() && t.a.composer.view.seeking);
+}

@@ -56,7 +56,7 @@ impl Agent {
     /// One thing more is worked out ahead, right after a frame or while nothing is drawn. False: all of it is there, or something is on its way.
     pub fn ready_ahead(&mut self, f: &Typography) -> bool {
         let v = &self.composer.view;
-        let rests = pages_rest(self) && !v.over() && !v.pulled() && v.settled.get() && !v.leaves_page.get();
+        let rests = pages_rest(self) && !v.over() && !v.pulled() && !v.on_its_way() && v.settled.get() && !v.leaves_page.get();
         // (this phone's own code is a step away from here: to work out which dots it has, and to get the canvas a page leaves on, took the first picture of its page too long)
         if rests && self.secret.is_some() && matches!(scene(self), Scene::First | Scene::Scan) {
             let new = v.under.borrow().w != violet::W;

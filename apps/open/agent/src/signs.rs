@@ -16,7 +16,13 @@ fn paths(name: &str) -> &'static [&'static str] {
         "get" => &["M12 4.500v11M7 11l5 5 5-5M5 20h14"],
         // (once more: a round that runs straight into the corner of its head, which stands even on both sides of it)
         "turn" => &["M20.500 4.300v4.600h-4.600", "M20.500 8.900L17.700 6.100A8.200 8.200 0 1 0 20 13.800"],
-        "pen" => &["M4.700 19.300l.9-3.900L15.900 5.100a2 2 0 0 1 2.800 0l.2.200a2 2 0 0 1 0 2.800L8.600 18.400z", "M13.900 7.100l3 3"],
+        // (two that come out of one, as at the thumb and on Home: topedge/src/signs.rs)
+        "fork" => &[
+            "M9.100 6.400a2.300 2.300 0 1 1-4.600 0a2.300 2.300 0 1 1 4.600 0z",
+            "M19.500 6.400a2.300 2.300 0 1 1-4.600 0a2.300 2.300 0 1 1 4.600 0z",
+            "M14.300 17.600a2.300 2.300 0 1 1-4.600 0a2.300 2.300 0 1 1 4.600 0z",
+            "M6.800 8.700v.9a2.900 2.900 0 0 0 2.900 2.900h4.600a2.900 2.900 0 0 0 2.900-2.900v-.9M12 12.500v2.800",
+        ],
         "chats" => &["M4.500 8.300h15M4.500 15.700h9.500"],
         "new" => &["M19.300 12.700V17a2.500 2.500 0 0 1-2.500 2.500H7A2.500 2.500 0 0 1 4.500 17V7.200A2.500 2.500 0 0 1 7 4.700h4.300", "M10 14l.6-2.600L17.900 4.100a1.450 1.450 0 0 1 2.100 2.100l-7.400 7.300z"],
         "qr" => &[
@@ -239,7 +245,7 @@ fn lay(cv: &mut Canvas, name: &'static str, at: [i32; 2], side: f32, width: f32,
 mod tests {
     use super::*;
 
-    const ALL: [&str; 25] = ["bin", "wifi", "left", "right", "plus", "x", "check", "up", "search", "get", "turn", "pen", "chats", "new", "qr", "mic", "voice", "stop", "star", "app", "cam", "copy", "sound", "photo", "screen"];
+    const ALL: [&str; 25] = ["bin", "wifi", "left", "right", "plus", "x", "check", "up", "search", "get", "turn", "fork", "chats", "new", "qr", "mic", "voice", "stop", "star", "app", "cam", "copy", "sound", "photo", "screen"];
 
     /// In a round key each stands in the middle: as much room at its left as at its right, over it as under it.
     #[test]

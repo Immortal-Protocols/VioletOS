@@ -27,6 +27,7 @@ mod lists;
 mod menus;
 mod pair;
 mod pen;
+mod poured;
 mod pull;
 mod ready;
 mod select;
@@ -43,6 +44,7 @@ pub(crate) fn plan_steps(a: &Agent, job: &crate::builds::Job) -> Option<Vec<(Str
 #[cfg(any(test, target_os = "macos"))]
 pub mod scenes;
 mod talk;
+mod way;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -473,7 +475,6 @@ pub struct View {
     awakes: Cell<motion::Slide>,
     asks: Cell<motion::Slide>,
     search_keys: Keyboard,
-    sought: Cell<violet::select::Caret>,
     field: RefCell<compose::Fields>,
     /// What is taken of the texts on the page, and the finger that does it.
     hold: RefCell<hold::Hold>,
@@ -483,6 +484,8 @@ pub struct View {
     /// The page behind what floats over it, out of focus: as long as something does.
     veil: Cell<motion::Slide>,
     menu_in: Cell<motion::Slide>,
+    /// The list of who answers, on its way (poured.rs); `menu_in` is as far as that then.
+    list_out: RefCell<poured::Poured>,
     float_in: Cell<motion::Slide>,
     float_was: RefCell<Option<Float>>,
     /// The menu that is seen.
@@ -614,6 +617,9 @@ pub struct View {
     behind_talk: Cell<bool>,
     pull: Option<pull::Pull>,
     two: RefCell<Option<pull::Two>>,
+    /// The page that comes or goes by itself (way.rs), and that the next picture is of a page that does.
+    way: RefCell<Option<violet::shop::turn::Slide>>,
+    leads: Cell<Option<bool>>,
     /// The words over the field, and since when: they go by themselves.
     noted: RefCell<Option<(String, Instant)>>,
     /// What was done, one after the other; where the last box that floats was drawn.
@@ -665,14 +671,14 @@ impl View {
             pictured: slide(),
             awakes: slide(),
             asks: slide(),
-            search_keys: Keyboard::with_action("done"),
-            sought: Cell::new(Default::default()),
+            search_keys: Keyboard::with_action("done").leading(),
             field: RefCell::new(Default::default()),
             hold: RefCell::new(Default::default()),
             voice: slide(),
             writing: slide(),
             veil: slide(),
             menu_in: slide(),
+            list_out: RefCell::default(),
             float_in: slide(),
             float_was: RefCell::new(None),
             menu_was: Cell::new(Menu::None),
@@ -760,6 +766,8 @@ impl View {
             behind_talk: Cell::new(false),
             pull: None,
             two: RefCell::new(None),
+            way: RefCell::new(None),
+            leads: Cell::new(None),
             noted: RefCell::new(None),
             #[cfg(test)]
             done: Vec::new(),
@@ -778,11 +786,12 @@ impl View {
     /// Go to a page; Back leads here again.
     pub fn go(&mut self, page: Page) {
         if self.page != page {
+            self.leads(!self.back.contains(&page));
             match self.back.iter().position(|p| *p == page) {
                 // (a page one came from is gone back to: no page is twice on the way back)
                 Some(at) => self.back.truncate(at),
                 // the camera and the phone's own code are two ways to do one thing: one takes the other's place
-                None if matches!((self.page, page), (Page::Scan, Page::Show) | (Page::Show, Page::Scan)) => {}
+                None if matches!((self.page, page), (Page::Scan, Page::Show) | (Page::Show, Page::Scan)) => self.leads.set(None),
                 None => self.back.push(self.page),
             }
             self.page = page;
@@ -807,6 +816,7 @@ impl View {
             self.old = None;
         }
         self.page = self.back.pop().unwrap_or(Page::Talk);
+        self.leads(false);
         self.about = None;
         self.close();
     }
@@ -991,6 +1001,8 @@ impl View {
     pub fn moving(&self) -> bool {
         self.slides().iter().any(|s| s.get().moving())
             || self.turns.get().is_some()
+            || self.on_its_way()
+            || self.list_moves()
             || self.tagged.get().is_some()
             || matches!(self.opens.get(), Opens::Soon(_) | Opens::Since(_, Brings::All))
             || grows::blooming(self)
@@ -1134,6 +1146,8 @@ pub fn stand(a: &Agent) {
     v.settled.set(false);
     v.leaves_page.set(false);
     v.turns.set(None);
+    v.arrives();
+    v.leads.set(None);
     v.tagged.set(None);
     v.came.set(None);
     v.leaves.set(None);
@@ -1143,6 +1157,7 @@ pub fn stand(a: &Agent) {
         let mut g = v.glow.borrow_mut();
         (g.was, g.flies, g.out) = (None, None, None);
     }
+    v.list_ends();
     for slide in v.slides() {
         let mut s = slide.get();
         s.finish();
@@ -1170,6 +1185,7 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) {
     let v = &a.composer.view;
     let here = scene(a);
     v.pull_soon(a, f, now);
+    let leads = v.leads.take();
     if v.pulled() {
         v.scene.replace(Some(here.clone()));
         pull::draw(a, cv, f, now);
@@ -1187,16 +1203,30 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) {
     // the bar one talks with)
     let asks = |s: &Scene| matches!(s, Scene::Talk | Scene::Wish);
     let steps = other && asks(&here) && was.as_ref().is_some_and(asks) && v.settled.get();
+    // (what is opened comes from the right, and goes back there)
+    let way = leads.filter(|comes| other && !steps && !talks && !motion::reduced() && was.as_ref().is_some_and(|was| way::is_over(was, &here, *comes)));
+    if !other && v.goes_on(cv, now) {
+        return v.drawn.set(Some(now));
+    }
+    if let Some(comes) = way {
+        v.sets_off(cv, comes, now);
+        let mut g = v.glow.borrow_mut();
+        (g.was, g.flies, g.out) = (None, None, None);
+    } else if other {
+        v.arrives();
+    }
     let stood = v.glow.borrow().was;
     v.bare.set(bare);
     if (other || turned) && !motion::reduced() {
         v.fades_to.set(if other && !steps || turned && here != Scene::Talk { 800. } else { v.field_top.get() });
-        let mut last = v.under.borrow_mut();
-        ready::fits(&mut last, cv);
-        last.copy_rows(cv, 0, cv.h as i32);
-        v.leaves_page.set(true);
+        if way.is_none() {
+            let mut last = v.under.borrow_mut();
+            ready::fits(&mut last, cv);
+            last.copy_rows(cv, 0, cv.h as i32);
+        }
+        v.leaves_page.set(way.is_none());
         v.heads_were.set(v.heads.get());
-        v.turns.set(Some(now));
+        v.turns.set(way.is_none().then_some(now));
         v.past_chat.set(steps && a.home_session && !v.reads);
         // (the lists of another page begin anew)
         if other {
@@ -1233,6 +1263,10 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) {
     hold::over(&mut p);
     v.end(&mut a.composer.log.borrow_mut().scroll);
     v.settled.set(true);
+    if way.is_some() {
+        v.lies(cv);
+        return v.drawn.set(Some(now));
+    }
     // (the ring flies on from there, or goes on from there with what it stands in: the picture of the page before goes without it, and under it)
     if other || turned {
         let g = v.glow.borrow();
@@ -1349,7 +1383,7 @@ fn ring(p: &mut Pen, spot: Spot, x: f32, y: f32, side: f32, mode: fp::ring::Mode
     let to: Place = (x + side / 2., y + p.down + side / 2., side);
     let mut at = to;
     let new = g.was.is_none();
-    if p.view.pulled() || motion::reduced() {
+    if p.view.pulled() || p.view.on_its_way() || motion::reduced() {
         (g.was, g.flies, g.out) = (None, None, None);
     } else {
         if let Some((left, was)) = g.was.filter(|w| w.0 != spot) {
@@ -1368,7 +1402,7 @@ fn ring(p: &mut Pen, spot: Spot, x: f32, y: f32, side: f32, mode: fp::ring::Mode
     }
     let (x, y, side) = (at.0 - at.2 / 2., at.1 - p.down - at.2 / 2., at.2);
     // (where there was none it comes softly)
-    if new && g.out.is_none() && p.whole && p.view.settled.get() && !p.view.pulled() && !motion::reduced() {
+    if new && g.out.is_none() && p.whole && p.view.settled.get() && !p.view.pulled() && !p.view.on_its_way() && !motion::reduced() {
         g.out = p.now.checked_sub(Duration::from_secs_f32(GOES * 0.35)).map(|at| ((0., 0., 0.), at));
     }
     if !g.shown {
@@ -1443,7 +1477,7 @@ fn ring_goes(p: &mut Pen) {
     }
     let Some((from, since)) = g.out else { return };
     let t = p.now.saturating_duration_since(since).as_secs_f32() / GOES;
-    if t >= 0.4 || p.view.pulled() {
+    if t >= 0.4 || p.view.pulled() || p.view.on_its_way() {
         g.out = None;
         return;
     }
@@ -1515,11 +1549,12 @@ impl Agent {
 
     /// The keyboard that is up has this of a touch, which is read where its keys are drawn.
     fn page_keys(&mut self, kind: u16, x: f32, y: f32) -> Vec<Key> {
+        let before = self.sought_before();
         let edit = &mut self.composer;
         let up = if edit.view.seeking { edit.view.seeks.get().value() } else { edit.kb.get().value() };
         let (x, y) = (fp::px(x), fp::px(y - (1. - up).clamp(0., 1.) * compose::keys_go()));
-        let View { seeking, search, search_keys, .. } = &mut edit.view;
-        if *seeking { search_keys.touch(kind, x, y, search) } else { edit.keys.touch(kind, x, y, &edit.draft) }
+        let View { seeking, search_keys, .. } = &mut edit.view;
+        if *seeking { search_keys.touch(kind, x, y, &before) } else { edit.keys.touch(kind, x, y, &edit.draft) }
     }
 
     /// A finger came down at (x, y) on a page.
@@ -1563,6 +1598,10 @@ impl Agent {
             for key in typed {
                 self.page_key(key);
             }
+            return;
+        }
+        if self.catches(at, t) {
+            self.composer.view.finger = self.composer.view.pulled().then_some(Finger { off: true, ..finger });
             return;
         }
         self.pull_down(at.0, at.1, t);
@@ -1801,9 +1840,7 @@ impl Agent {
         } else if key == Key::Go {
             v.seeking = false;
         } else {
-            v.search_keys.press(key, &mut v.search, 80);
-            v.taken.get_mut().forgets();
-            v.list.borrow_mut().set(0.);
+            self.sought_key(key);
         }
         self.dirty = true;
     }
@@ -1879,6 +1916,7 @@ impl Agent {
                 let v = &mut self.composer.view;
                 v.home();
                 v.back = vec![Page::Chats];
+                v.leads(true);
                 if id != self.chat.conversation {
                     v.old = Some(id);
                 }

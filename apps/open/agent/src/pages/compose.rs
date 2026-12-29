@@ -619,7 +619,7 @@ pub(super) fn inside(p: &mut Pen, a: &Agent, foot: f32, what: &Field) {
             let hint = if dictates || said { "Say it" } else if v.picture.is_some() { "Ask something about it" } else { what.hint };
             // (another one comes where the one before it stood, once that has gone. Of two pages under a finger each has its own)
             let mut is = v.hint.borrow_mut();
-            if v.pulled() {
+            if v.pulled() || v.on_its_way() {
                 *is = (hint.into(), None);
             } else if is.0 != hint && p.whole {
                 let was = std::mem::replace(&mut is.0, hint.into());
@@ -765,6 +765,23 @@ pub fn who_words(p: &mut Pen, a: &Agent, (x, y, w, h): Box4) {
     }
 }
 
+/// The same as it is carried by the body the key becomes (poured.rs): each in one colour.
+pub(super) fn who_masks(p: &Pen, a: &Agent, (x, y, w, _): Box4) -> Vec<(fp::carried::Mask, u32)> {
+    let (named, at) = (p.view.named.borrow(), y + 8.);
+    let (ink, soft) = if a.session.is_some() { (INK, SOFT) } else { (HINT, HINT) };
+    let mut all = vec![(super::poured::line(p, &named.is.name, x + ROUND_WORD.0, at), ink)];
+    if !named.is.level.is_empty() {
+        all.push((super::poured::line(p, &named.is.level, x + ROUND_WORD.0 + named.is.level_at(p.f), at), soft));
+    }
+    let (cx, cy, s) = (x + w - ROUND_WORD.3 - ROUND_WORD.2 / 2., y + 18. + p.down, fp::SCALE);
+    all.push((fp::carried::Mask::of(fp::studio::rect(cx - 6., cy - 6., 12., 12.), |cv, dx, dy| {
+        for side in [-3.2, 3.2] {
+            cv.line((cx + side) * s + dx as f32, (cy - 1.6) * s + dy as f32, cx * s + dx as f32, (cy + 1.6) * s + dy as f32, 1.6 * s, WHITE);
+        }
+    }), SOFT));
+    all
+}
+
 /// The plus, `side` across with its round ends, `turn` of the way to a cross.
 fn plus(p: &mut Pen, cx: f32, cy: f32, side: f32, turn: f32) {
     let (s, c) = (fp::SCALE, p.ink(INK));
@@ -841,18 +858,12 @@ pub fn search(p: &mut Pen, a: &Agent, foot: f32) {
     p.round(X, top, W, LOW, LOW / 2., BOX);
     p.sign("search", X + SOUGHT.0, top + 18., 20., 1.6, HINT);
     let (x, y) = (X + SOUGHT.1, top + 18.);
-    let end = if v.search.is_empty() {
+    if v.search.is_empty() {
         p.text(super::pen::small(), "Search", x, y, HINT);
-        x - violet::select::BEFORE
     } else {
-        x + p.line(super::pen::small(), &v.search, x, y, CLEARS - x - 8., INK) + violet::select::clear(v.search.chars().last(), None)
-    };
-    if v.seeking {
-        let mut caret = v.sought.get();
-        caret.stands(end, 0, p.now);
-        v.sought.set(caret);
-        p.caret(super::pen::small(), end, y, caret, 1.);
+        p.line(super::pen::small(), &v.search, x, y, CLEARS - x - 8., INK);
     }
+    super::hold::sought(p, x, y, CLEARS - 36.);
     p.hit(Hit::Search, X, top, W, LOW);
     // what is looked for goes with one touch, and with another one the search (as in both stores)
     let there = if v.search.is_empty() { v.seeks.get().value() } else { 1. };

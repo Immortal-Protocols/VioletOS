@@ -7,6 +7,10 @@ use violet::select::{Did as Came, Ground, Line, Take, Text};
 
 /// The field's name, and that of the first thing in the talk.
 const WRITTEN: u64 = 1;
+/// What is looked for over the chats and the apps (28 December: until then its caret stood behind it, whatever one did).
+const SOUGHT: u64 = 2;
+/// So much of it (bytes).
+pub const SOUGHT_MOST: usize = 80;
 const SAID: u64 = 16;
 
 /// Words that were set, as one text again: its lines in it, and where they stand in their block.
@@ -28,6 +32,7 @@ struct Stands {
 impl Stands {
     fn text(&self) -> Text<'_> {
         match self.caret {
+            Some((_, up)) if self.id == SOUGHT => Text::write(self.id, &self.text, &self.lines, self.style, self.seen, SOUGHT_MOST).one_line().awake_if(up).hinted(true).without_ring(),
             Some((at, up)) => Text::write(self.id, &self.text, &self.lines, self.style, self.seen, crate::chat::MOST_WRITTEN).with_caret(at).awake_if(up).without_ring(),
             None => Text::read(self.id, &self.text, &self.lines, self.style, self.seen),
         }
@@ -143,6 +148,15 @@ pub fn field(p: &Pen, a: &Agent, lines: Vec<Line>) {
     }
 }
 
+/// What is looked for stands here, in one line that begins at (x, y); a finger finds it as far as `right`, where the cross has its room.
+pub fn sought(p: &Pen, x: f32, y: f32, right: f32) {
+    let v = p.view;
+    if p.whole && p.seen > 0.9 {
+        let line = Line { from: 0, to: v.search.len(), x, y: y + p.down };
+        v.hold.borrow_mut().drawn.push(Stands { id: SOUGHT, text: v.search.as_str().into(), lines: vec![line], style: super::pen::small(), seen: [x - 4., y + p.down - 14., right, y + p.down + 34.], caret: Some((0, v.seeking)) });
+    }
+}
+
 /// Over the page that has just been drawn: what is taken, and its words.
 pub fn over(p: &mut Pen) {
     let v = p.view;
@@ -150,7 +164,7 @@ pub fn over(p: &mut Pen) {
     let h = &mut *h;
     h.texts = std::mem::take(&mut h.drawn);
     // (the words stand over what one writes, whatever is taken)
-    let foot = if h.take.at(WRITTEN).is_some() { v.field_top.get() + 200. } else { v.field_top.get() - 6. };
+    let foot = if h.take.at(WRITTEN).or(h.take.at(SOUGHT)).is_some() { v.field_top.get() + 200. } else { v.field_top.get() - 6. };
     h.take.room = (HEAD_END + 12., foot);
     if std::mem::take(&mut h.waits) {
         h.step(p.now);
@@ -168,7 +182,7 @@ pub fn again(p: &mut Pen) {
 /// What is taken of the talk goes out of sight with its words: it is laid on them before the soft edges are, over all of the page. What lies over the page comes in the end, where nothing is soft.
 pub fn under_edges(p: &mut Pen) {
     let mut h = p.view.hold.borrow_mut();
-    if !h.take.on_words() || h.take.at(WRITTEN).is_some() {
+    if !h.take.on_words() || h.take.at(WRITTEN).or(h.take.at(SOUGHT)).is_some() {
         return;
     }
     // (a page that is drawn whole has its texts where they stand now, not where they stood)
@@ -192,7 +206,7 @@ fn lay(cv: &mut Canvas, h: &mut Hold, clear: (f32, f32)) {
 }
 /// The texts of the talk as far as they are seen between these heights.
 fn seen<'t>(texts: &[Text<'t>], (top, foot): (f32, f32)) -> Vec<Text<'t>> {
-    texts.iter().map(|t| if t.id == WRITTEN { *t } else { Text { seen: [0., top, 360., foot], ..*t } }).collect()
+    texts.iter().map(|t| if t.id < SAID { *t } else { Text { seen: [0., top, 360., foot], ..*t } }).collect()
 }
 /// (where a text stands is said for the glass, however far what is drawn there is moved)
 fn at_rest(cv: &mut Canvas, draw: impl FnOnce(&mut Canvas)) {
@@ -246,7 +260,18 @@ impl Agent {
             Came::Yes => {
                 if self.composer.view.finger.as_ref().and_then(|f| f.on.as_ref()).is_some_and(|t| t.hit == Hit::Field) {
                     self.chosen(Hit::Field);
+                } else if self.composer.view.finger.as_ref().and_then(|f| f.on.as_ref()).is_some_and(|t| t.hit == Hit::Search) {
+                    self.chosen(Hit::Search);
                 }
+            }
+            Came::Caret(_) if self.composer.view.hold.get_mut().take.at(SOUGHT).is_some() => {
+                self.page_drops(now);
+                self.chosen(Hit::Search);
+            }
+            Came::Put { .. } if self.composer.view.hold.get_mut().take.at(SOUGHT).is_some() => {
+                came.put(&mut self.composer.view.search);
+                self.composer.view.hold.get_mut().waits = true;
+                self.searches();
             }
             Came::Caret(at) => {
                 self.page_drops(now);
@@ -276,6 +301,26 @@ impl Agent {
         self.page_drops(now);
         true
     }
+    /// A key for what is looked for, the same way.
+    pub(super) fn sought_key(&mut self, key: Key) {
+        let v = &mut self.composer.view;
+        let h = v.hold.get_mut();
+        h.waits = true;
+        h.take.press(SOUGHT, &mut v.search_keys, key, &mut v.search, SOUGHT_MOST);
+        self.searches();
+    }
+    /// It is another one: what is found is, too, and its list begins at its top.
+    fn searches(&mut self) {
+        let v = &mut self.composer.view;
+        v.taken.get_mut().forgets();
+        v.list.borrow_mut().set(0.);
+        self.dirty = true;
+    }
+    /// What stands before its caret: by that the keyboard weighs a touch.
+    pub(super) fn sought_before(&self) -> String {
+        let v = &self.composer.view;
+        v.hold.borrow().take.before(SOUGHT, &v.search).to_string()
+    }
     /// A key for the field: at the caret, in the place of what is taken.
     pub(crate) fn hold_key(&mut self, key: Key) {
         let c = &mut self.composer;
@@ -286,7 +331,7 @@ impl Agent {
     /// Once a pass of the loop.
     pub(super) fn hold_step(&mut self, now: Instant) {
         let v = &mut self.composer.view;
-        let away = v.over() || v.pulled() || self.composer.dictation.is_some();
+        let away = v.over() || v.pulled() || v.on_its_way() || self.composer.dictation.is_some();
         let h = v.hold.get_mut();
         let now = h.now(now);
         if away && h.take.any() {
@@ -306,10 +351,18 @@ impl Agent {
                 self.dirty = true;
             }
         }
+        let v = &mut self.composer.view;
+        if v.seeking {
+            let by = v.search_keys.lead();
+            let h = v.hold.get_mut();
+            if !h.waits && h.with(|take, f, texts| take.lead(f, texts, SOUGHT, by, now)).is_some() {
+                self.dirty = true;
+            }
+        }
         // at the edge of what is seen the talk runs on under the finger
         let h = self.composer.view.hold.get_mut();
         let runs = h.take.runs();
-        if runs != 0. && h.take.at(WRITTEN).is_none() {
+        if runs != 0. && h.take.at(WRITTEN).or(h.take.at(SOUGHT)).is_none() {
             let mut log = self.composer.log.borrow_mut();
             if log.scroll.run(runs * dt) {
                 log.at_end = false;

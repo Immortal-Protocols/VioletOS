@@ -51,9 +51,12 @@ const TALKING: (f32, f32, f32) = (98., 188., 164.);
 const ASKED: (f32, f32) = (368., 288.);
 /// The first of the lines one can begin with.
 const TIPS_TOP: f32 = 536.;
-/// What is said while one talks: 60 under the ring's line (464 of the canvas, the owner, 26 December: "needs slightly more space around the ring"), every line from the column on that
-/// her words have everywhere, so that nothing one reads ever moves (words.rs: in the middle, as they were in version 13 and are for whoever has that from the OS Store, each word pushes the ones before it). Of more lines than there is
-/// room for the first ones go up, softly out of sight before they come to the ring.
+/// What is said while one talks: up to three lines in the middle of the page, about a middle of their own, and then the next three (words/block.rs; 28 December, the owner: "center aligned ... 3 lines or something"). Three of them begin 60 under
+/// the ring's line (464 of the canvas, the owner, 26 December: "needs slightly more space around the ring"), and the ring has as much room over it as they have under them.
+const SAID_LINES: usize = 3;
+const SAID_MIDDLE: f32 = 429.;
+/// Or, for whoever has it from the OS Store (`fp.talk` = column, the phone's own until version 27), every line from the column on that her words have everywhere, so that nothing one reads ever moves. Of more lines than there is room for the
+/// first ones go up, softly out of sight before they come to the ring.
 const SAID: (f32, f32, f32) = (24., 384., 312.);
 const SAID_ROWS: usize = 9;
 /// A word that comes is out of focus so far beside its line.
@@ -64,7 +67,7 @@ const YES_ROWS: usize = 2;
 
 pub const QUESTION: &str = "What should we make?";
 /// What one can begin with: its sign and its words. (The first two ask for what is missing: wish.rs.)
-pub const TIPS: [(&str, &str); 3] = [("pen", "Mod an app"), ("app", "Make a new app"), ("star", "Take on a mission")];
+pub const TIPS: [(&str, &str); 3] = [("fork", "Mod an app"), ("app", "Make a new app"), ("star", "Take on a mission")];
 /// Whose words stand on the talking page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Who {
@@ -129,6 +132,10 @@ impl Speaks {
     pub fn up(&self) -> f32 {
         self.words.as_ref().map_or(0., |w| w.up())
     }
+    /// Whether what is said stands in the middle.
+    fn centred() -> bool {
+        fp::look().is("talk", "middle")
+    }
     /// The first and the last line of those there is room for in which something moves, as one number: with another one the page is drawn whole, for the box is another one, too.
     pub fn place(&self) -> u32 {
         self.words.as_ref().and_then(|w| w.stirs()).map_or(0, |(from, to)| from.min(15) as u32 | (to.min(14) as u32 + 1) << 4)
@@ -137,6 +144,11 @@ impl Speaks {
     fn stirs(&self) -> Option<Box4> {
         let (from, to) = self.words.as_ref()?.stirs()?;
         let line = spoken().line;
+        if Speaks::centred() {
+            // (from half a line over the three, where those that are full go, to half a line under them, where a third one begins)
+            let half = line * (SAID_LINES + 1) as f32 / 2. + SAID_SOFT;
+            return Some((0., SAID_MIDDLE - half, 360., 2. * half));
+        }
         Some((0., SAID.1 + line * from as f32 - SAID_SOFT, 360., line * (to - from + 1) as f32 + 2. * SAID_SOFT))
     }
     /// Who said something, what, and how many of the words have come so far.
@@ -170,12 +182,11 @@ impl Speaks {
         let words = self.words.get_or_insert_with(|| fp::words::Words::new(spoken(), SAID.2));
         self.room = if plan(a).is_some() { SAID_ROWS - YES_ROWS } else { SAID_ROWS };
         words.set_window(self.room);
-        // (`fp.talk`, from the OS Store)
-        words.set_middle(fp::look().is("talk", "middle"));
+        words.set_centred(if Speaks::centred() { SAID_LINES } else { 0 });
         let (who, text, until) = Speaks::now(a, self.from.unwrap_or(0));
         let hears = who == Who::You && !a.hearing.trim().is_empty();
-        // somebody else speaks, or says something else: what stood there goes first
-        if !(who == self.who && goes_on(&self.text, &text, hears && self.hears)) && !words.is_empty() {
+        // somebody else speaks, or says something else: what stood there goes first. (So does what was understood to its end, once one says more)
+        if !(who == self.who && (self.hears || !hears) && goes_on(&self.text, &text, hears && self.hears)) && !words.is_empty() {
             words.leave(now);
             return words.step(now);
         }
@@ -658,9 +669,15 @@ pub fn page(p: &mut Pen, a: &Agent, scene: &Scene) {
     let here = *scene == Scene::Talk;
     // (one that was begun with the power key is read along here instead)
     let voice = v.slide(&v.voice, here && a.home_session && !edit.typing && !v.reads && !v.behind_talk.get(), p.now);
-    // (the page goes out of focus and comes back with the list that comes out of the field's keys, not after it)
+    // (the page gets darker and lighter with the list that comes out of the field's key: they are on one spring)
     let lists = menus::lists(v.menu) || v.menu == Menu::None && menus::lists(v.menu_was.get()) && v.float.is_none();
-    let veil = v.slide_at(&v.veil, if !lists { 1. } else if v.over() { menus::WHO_PACE.0 } else { menus::WHO_PACE.1 }, v.over(), p.now);
+    let veil = if lists {
+        let far = v.list_goes(v.menu != Menu::None, p.now);
+        v.veil.set(motion::Slide::at(far));
+        far
+    } else {
+        v.slide(&v.veil, v.over(), p.now)
+    };
     let What { title, items, mut field } = what(a, scene, p.now);
     let comes = v.coming.borrow().as_ref().filter(|_| here).and_then(|_| items.iter().rposition(|i| matches!(i, Item::Its(..))));
     // (a step that asks for something is the first page with another question)
@@ -959,11 +976,15 @@ fn talking(p: &mut Pen, a: &Agent) {
         let speaks = v.speaks.borrow();
         if let Some(words) = &speaks.words {
             let ink = if speaks.who == Who::Phone { SOFT } else { WHITE };
-            let up = words.up();
-            let soft = fp::edges::Page::new().head_ends(SAID.1, up).on(BLACK).under(p.cv);
-            let top = SAID.1 - if up > 0. { 0. } else { SAID_SOFT };
-            p.within((0., top, 360., 800. - top), |p| words.draw(p.cv, p.f, SAID.0, SAID.1 + p.down, ink, p.seen));
-            soft.lay(p.cv);
+            if Speaks::centred() {
+                words.draw(p.cv, p.f, SAID.0, SAID_MIDDLE + p.down, ink, p.seen);
+            } else {
+                let up = words.up();
+                let soft = fp::edges::Page::new().head_ends(SAID.1, up).on(BLACK).under(p.cv);
+                let top = SAID.1 - if up > 0. { 0. } else { SAID_SOFT };
+                p.within((0., top, 360., 800. - top), |p| words.draw(p.cv, p.f, SAID.0, SAID.1 + p.down, ink, p.seen));
+                soft.lay(p.cv);
+            }
         }
         if let Some((x, y, w, h)) = speaks.stirs().filter(|_| v.stirs.get() & WORDS != 0) {
             p.lives(x, y, w, h, 0);

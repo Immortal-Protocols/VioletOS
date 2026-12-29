@@ -139,6 +139,14 @@ impl Agent {
         self.edge_say("built", Some(&say));
     }
 
+    /// There is no talk, for somebody who began one somewhere else: why.
+    pub(crate) fn edge_no_talk(&mut self, what: &str, why: &str) {
+        self.edge.said.retain(|s| s.0 != "notalk");
+        if !self.focused {
+            self.edge_say("notalk", Some(&Say::note(what, why).sign("ring").opens(HERE)));
+        }
+    }
+
     /// "Copied", for two seconds. (Said anew each time, also when it was the same text.)
     pub(crate) fn edge_copied(&mut self) {
         self.edge.said.retain(|s| s.0 != "copied");
@@ -161,7 +169,14 @@ impl Agent {
         let say = hands.or_else(|| word(self).filter(|w| !shown || !matches!(w.0, "Working" | "Building")).map(|(w, with)| {
             // (how far it is, what grows beside the word says: a flower for an app, the phone for what changes that)
             let os = self.staged_offer.as_ref().is_some_and(|o| o.kind == "os");
-            let says = Say::word(w, with).opens(HERE);
+            let says = Say::word(w, with).opens(HERE).talks(self.header_voice_active());
+            // (whoever is somewhere else reads along there what she says)
+            let says = if says.talk && w == "Speaking" && !self.focused && self.saying.is_none() {
+                let (told, said) = self.said.told();
+                says.says(&told, said)
+            } else {
+                says
+            };
             if w == "Building" { says.sign(if os { "made:phone" } else { "made" }) } else { says }
         }));
         self.edge_say("agent", say.as_ref());

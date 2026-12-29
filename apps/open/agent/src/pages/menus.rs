@@ -3,14 +3,12 @@
 //!
 //! What stands in the box is cut by it and has the box's own colour for its ground, so nothing of it is ever black.
 //!
-//! **Who answers** (470) lies over the field instead: the key itself, grown large. There every word is painted once, where it stands, and
-//! does not move: the box opens over the words of the list and closes over them, and the key's own words stand still in the key all that time. Its edges lie
-//! between the pixels where they have to (`shaped`), so nothing steps as it comes to rest. (26 December, the owner of the one before: "weird pixel shift and
-//! weird animation when exiting the model selector".)
+//! **Who answers** (470) lies over the field instead: the key itself, grown large, and what is written on it goes with it (poured.rs), as it is carried by every card that comes out of a key. (26 December, the
+//! owner of the one before the last: "weird pixel shift and weird animation when exiting the model selector".)
 //!
 //! **How hard it thinks** belongs to the one that answers (811): its row is higher, and under its name lies the slider (hard.rs), for as long as the list is open. Another one that is touched opens its row while
 //! that one closes, on one spring, and the list stays: its lower edge stands, and what is between the two glides. A touch beside it closes it.
-use super::compose::{pill, who_words, plus_key};
+use super::compose::{pill, plus_key};
 use super::*;
 use crate::models::Line;
 
@@ -201,15 +199,10 @@ pub const GOES: f32 = 1.6;
 
 const PAD: f32 = 8.;
 const ROW: f32 = 48.;
-/// The list of who answers: how wide it is, and where it ends: 4 before the white key, which no list lies over. A row of two lines, and how quick it opens and
-/// closes (each as many times as fast as everything else). What stands in it is there from the first of these shares of the way to the second; what stands in the key, up to the
-/// second of its own.
+/// The list of who answers: how wide it is, and where it ends: 4 before the white key, which no list lies over. A row of two lines.
 const WHO_W: f32 = 234.;
 const LIST_END: f32 = 294.;
 const WHO: f32 = 56.;
-pub const WHO_PACE: (f32, f32) = (1.15, 1.5);
-const LISTED: (f32, f32) = (0.38, 0.92);
-const KEYED: (f32, f32) = (0.10, 0.60);
 const SOFTENS: f32 = 40.;
 /// So much higher is the row of the one that answers, for the slider under its name: that lies in the middle of it, 12 from the list at each side. It is seen from this share of the way on: before that, the next
 /// row stands there.
@@ -239,7 +232,7 @@ fn plus_entries(a: &Agent) -> Vec<Entry> {
     // (the emulator has no camera)
     let photo = (v.pictures_go && !a.emulator).then(|| entry(Hit::Photo, "photo", "Photo"));
     let screen = (v.pictures_go && !v.came_from.is_empty()).then(|| entry(Hit::Screen, "screen", "Screenshot"));
-    photo.into_iter().chain(screen).chain([entry(Hit::Change, "pen", talk::TIPS[0].1), entry(Hit::Begin, "new", "New chat")]).collect()
+    photo.into_iter().chain(screen).chain([entry(Hit::Change, "fork", talk::TIPS[0].1), entry(Hit::Begin, "new", "New chat")]).collect()
 }
 
 /// How large a menu is, all of it.
@@ -272,15 +265,12 @@ pub fn draw(p: &mut Pen, a: &Agent, floor: f32) {
     if v.menu != Menu::None && v.menu_was.get() != Menu::None && v.menu != v.menu_was.get() {
         v.menu_in.set(motion::Slide::at(0.));
     }
-    let pace = match (lists(v.menu) || v.menu == Menu::None && lists(v.menu_was.get()), v.menu == Menu::None) {
-        (true, goes) => if goes { WHO_PACE.1 } else { WHO_PACE.0 },
-        (_, goes) => if goes { GOES } else { 1. },
-    };
-    let open = v.slide_at(&v.menu_in, pace, v.menu != Menu::None, p.now);
+    let listing = lists(v.menu) || v.menu == Menu::None && lists(v.menu_was.get());
+    let open = if listing { v.list_goes(v.menu != Menu::None, p.now) } else { v.slide_at(&v.menu_in, if v.menu == Menu::None { GOES } else { 1. }, v.menu != Menu::None, p.now) };
     if v.menu != Menu::None {
         v.menu_was.set(v.menu);
     }
-    if open <= 0.002 {
+    if open <= 0.002 && !(listing && v.list_moves()) {
         if v.menu == Menu::None {
             v.menu_was.set(Menu::None);
         }
@@ -339,11 +329,15 @@ fn inside(p: &mut Pen, a: &Agent, (x, y, w, h): Box4, here: bool) {
 pub fn listed(p: &mut Pen, a: &Agent, floor: f32) {
     let v = p.view;
     let (open, menu) = (v.menu_in.get().value(), v.menu_was.get());
-    if !lists(menu) || open <= 0.002 {
+    if !lists(menu) || open <= 0.002 && !v.list_moves() {
         return;
     }
     let here = v.menu == menu;
-    let key = pill(p, floor);
+    // (as the finger has it: a little lighter, and a little larger)
+    let mut key = pill(p, floor);
+    let how = v.touch.borrow().of(&Hit::Pick);
+    key.fill = lit(KEY, how.tone);
+    key.at = how.rect(key.at.0, key.at.1, key.at.2, key.at.3);
     let (lines, rooms) = (v.listed.borrow(), v.hard.borrow());
     let rows: Vec<f32> = lines.iter().map(|l| WHO + MORE * rooms.open(&l.choice)).collect();
     let ((x0, y0, w0, h0), w) = (key.at, WHO_W);
@@ -356,13 +350,6 @@ pub fn listed(p: &mut Pen, a: &Agent, floor: f32) {
     let top = fp::snap(foot - high);
     let to = (x0.min(LIST_END - w), top, w, foot - top);
     v.menu_at.set(to);
-    // (each edge goes its own way, so the lower one stands still)
-    let (left, right, top) = (between(x0, to.0, open), between(x0 + w0, to.0 + w, open), between(y0, to.1, open));
-    let at = (left, top, right - left, foot - top);
-    #[cfg(test)]
-    v.grew.set(Some(at));
-    let corner = between(key.corner, fp::studio::POP_CORNER, open).min(at.2 / 2.).min(at.3 / 2.);
-    let fill = violet::mix(key.fill, BOX, part(open, 0., 0.5)) | 0xff00_0000;
     let off = if here {
         let mut list = v.list.borrow_mut();
         list.resize(high - 2. * PAD, all - high);
@@ -379,21 +366,16 @@ pub fn listed(p: &mut Pen, a: &Agent, floor: f32) {
     } else {
         fp::snap(v.list.borrow().offset())
     };
-    shaped(p, at, corner, between(2., violet::corner::CURVE, open), fill, |p| {
-        if here {
-            p.hit(Hit::Nothing, to.0, to.1, to.2, to.3);
+    let written = |p: &mut Pen, here: bool| {
+        let top = foot - high + PAD - off;
+        list(p, a, &lines, &rows, (to.0, top, w), here);
+        for (n, line) in note.iter().enumerate() {
+            p.line(super::pen::small(), line, to.0 + 28., fp::snap(top + rows.iter().sum::<f32>().max(WHO) + 4. + n as f32 * super::pen::small().line), w - 48., SOFT);
         }
-        p.faded(1. - part(open, KEYED.0, KEYED.1), |p| who_words(p, a, key.at));
-        p.faded(part(open, LISTED.0, LISTED.1), |p| {
-            let top = foot - high + PAD - off;
-            list(p, a, &lines, &rows, (to.0, top, w), here);
-            for (n, line) in note.iter().enumerate() {
-                p.line(super::pen::small(), line, to.0 + 28., fp::snap(top + rows.iter().sum::<f32>().max(WHO) + 4. + n as f32 * super::pen::small().line), w - 48., SOFT);
-            }
-        });
         // (one that is higher than its box goes softly out of sight at both ends, into the box)
+        let x = to.0;
         let edge = |p: &mut Pen, from: f32, to: f32, there: f32| {
-            let (r, c) = (p.rect(at.0, from.min(to), at.2, (to - from).abs()), p.ink(BOX));
+            let (r, c) = (p.rect(x, from.min(to), w, (to - from).abs()), p.ink(BOX));
             for y in r.y0..r.y1 {
                 let u = (y - r.y0) as f32 / r.height().max(1) as f32;
                 let k = fp::spring::smoothstep(0., 1., if from < to { 1. - u } else { u });
@@ -407,7 +389,35 @@ pub fn listed(p: &mut Pen, a: &Agent, floor: f32) {
         if gone[1] > 0. {
             edge(p, foot, foot - SOFTENS, gone[1]);
         }
-    });
+    };
+    if here {
+        p.hit(Hit::Nothing, to.0, to.1, to.2, to.3);
+    }
+    // (on its way it is a picture, made again when something in it is another)
+    let now = a.models.now().unwrap_or_default();
+    let what = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        rows.iter().for_each(|r| r.to_bits().hash(&mut h));
+        (off.to_bits(), note.len()).hash(&mut h);
+        lines.iter().for_each(|l| (&l.name, &l.under, l.can, l.choice.is(&now)).hash(&mut h));
+        h.finish()
+    };
+    if let Some(_body) = super::poured::draw(p, a, key, to, what, |p| written(p, false)) {
+        #[cfg(test)]
+        v.grew.set(Some(_body));
+        if here {
+            // (where a finger finds what, and nothing of it is drawn)
+            let clip = p.cv.clip();
+            p.cv.set_clip(Rect::new(0, 0, 0, 0));
+            written(p, true);
+            p.cv.set_clip(clip);
+        }
+    } else {
+        #[cfg(test)]
+        v.grew.set(Some(to));
+        shaped(p, to, fp::studio::POP_CORNER, violet::corner::CURVE, BOX, |p| written(p, here));
+    }
     if here {
         p.rolls(Roll::List, to.0, to.1, to.2, to.3);
     }

@@ -2147,6 +2147,7 @@ impl Agent {
             if faceplate::pages::on() {
                 self.composer.message = "Your Mac did not answer.".into();
             }
+            self.edge_no_talk("Your Mac did not answer", "Is it awake?");
         }
     }
 
@@ -2162,6 +2163,7 @@ impl Agent {
         if faceplate::pages::on() {
             self.composer.message = "Violet may not use the microphone.".into();
         }
+        self.edge_no_talk("Violet cannot hear you", "She may not use the microphone");
         self.status = why;
         self.dirty = true;
     }
@@ -2173,6 +2175,14 @@ impl Agent {
             self.composer.view.reads = true;
             self.behind = true;
         }
+    }
+
+    /// Talk was touched at the phone's edge (apps/open/topedge/src/edge/talk.rs): she hears, and says so there, wherever one is. Whoever opens her page meanwhile finds this very talk, large as ever.
+    pub(crate) fn talks_from_anywhere(&mut self) -> bool {
+        let drains = self.handle_agent_cmd("talk");
+        self.composer.view.reads = false;
+        self.poll_edge(Instant::now());
+        drains
     }
 
     /// Handle a Home / top-band / power-key voice IPC verb (`talk`, `mute`, `barge`, `end`).
@@ -3792,7 +3802,9 @@ fn main() {
                     if matches!(verb, "talk" | "mute" | "barge" | "end") {
                         voice_command_token = token.to_string();
                     }
-                    if a.handle_agent_cmd(verb) {
+                    // (Talk at the phone's edge: one talks where one is, and her page is not opened for it)
+                    let here = verb == "talk" && token.starts_with("edge");
+                    if if here { a.talks_from_anywhere() } else { a.handle_agent_cmd(verb) } {
                         while mic_rx.try_recv().is_ok() {}
                     }
                 }

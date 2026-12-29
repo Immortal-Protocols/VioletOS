@@ -277,3 +277,26 @@ fn what_a_swipe_costs() {
         println!("{name:>7}: the page {page:.2} ms, the one under it {under:.2} ms, a picture under the finger {both:.2} ms");
     }
 }
+
+/// For the eye: MUSIC_FILM=DIR writes the player as it comes from below and goes again: 60 pictures a second, red, green, blue, 360 by 800; DARK=1 in the dark.
+#[test]
+fn films_of_the_player() {
+    let Ok(dir) = std::env::var("MUSIC_FILM") else { return };
+    let _look = crate::kit::tests::wearing();
+    wear(settings_from(PHONE_BASE));
+    let dark = std::env::var_os("DARK").is_some();
+    violet::faceplate::look::exchange(dark);
+    let mut p = Runs::new(&[View::Stations], true);
+    let mut now = Instant::now();
+    for (name, view) in [("comes", Some(View::NowPlaying)), ("goes", None)] {
+        match view { Some(v) => p.views.push(v), None => { p.views.pop(); } }
+        let mut film = Vec::new();
+        for _ in 0..45 {
+            now += std::time::Duration::from_micros(16_667);
+            p.look(now);
+            film.extend((0..800).flat_map(|y| (0..360).map(move |x| (x, y))).flat_map(|(x, y)| { let c = p.cv.px[2 * y * violet::W + 2 * x]; [(c >> 16) as u8, (c >> 8) as u8, c as u8] }));
+        }
+        std::fs::write(format!("{dir}/player-{name}-{}.raw", if dark { "dark" } else { "light" }), film).unwrap();
+    }
+    violet::faceplate::look::exchange(false);
+}

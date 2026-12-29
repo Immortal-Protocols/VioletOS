@@ -998,7 +998,7 @@ impl Music {
             // (9 Dec, item 38) at once under the finger, fading back once let go
             let held = if here { self.tone(Hit::Item(n)) } else { 0.0 };
             match spot {
-                Spot::Field => kit::field(cv, &self.k.f, [x, y, w], "search", if place == 0 { "Search music" } else { "Search tapes" }, search, if here && self.typing { kit::Writes::AtItsEnd } else { kit::Writes::NO }),
+                Spot::Field => kit::field(cv, &self.k.f, [x, y, w], "search", if place == 0 { "Search music" } else { "Search tapes" }, search, if here && self.typing { kit::Writes::Field } else { kit::Writes::NO }),
                 Spot::Tape(t) => self.s_tape_row(cv, s, &all[t], x, y, held),
                 Spot::Make => {
                     self.s_key(cv, [x, y, w], &Says::violet(self.s_make_word(s)), Hit::Generate);
@@ -1480,6 +1480,26 @@ mod tests {
         // the cross that clears it
         assert!(tap(&mut face, &s, 326., TAPES_FIELD + 28.0).is_empty());
         assert!(face.search.is_empty() && face.typing, "cleared, the caret in the field");
+        // (28 December) what is looked for has a caret of its own: a held space bar leads it, and a letter is written where it stands
+        face.search = "cool jazz".into();
+        face.field.at_end();
+        face.keys.stand();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let mut goes = |face: &mut Music, ms: u64| { let end = Instant::now() + Duration::from_millis(ms); while Instant::now() < end { face.tick(); face.draw(&mut cv, &s); std::thread::sleep(Duration::from_millis(6)); } };
+        goes(&mut face, 60);
+        let (x, y) = (360, keyboard::TOP + 422);
+        face.touch(TOUCH_DOWN, x, y, &s);
+        goes(&mut face, 650);
+        face.touch(TOUCH_MOVE, x - 60, y, &s);
+        goes(&mut face, 80);
+        face.touch(TOUCH_UP, x - 60, y, &s);
+        goes(&mut face, 300);
+        let at = face.field.at(&face.search);
+        assert!(at < 8 && face.search == "cool jazz", "{at} {}", face.search);
+        face.type_key(keyboard::Key::Char('x'));
+        assert_eq!(face.search.find('x'), Some(at));
+        face.search.clear();
+        face.field.clear();
         face.set_typing(false);
         // back on Genres its own words again
         assert!(tap(&mut face, &s, 96., 760.).is_empty());

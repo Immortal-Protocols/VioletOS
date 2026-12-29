@@ -7,7 +7,8 @@ use serde_json::json;
 use std::f32::consts::TAU;
 use std::sync::mpsc::Receiver;
 
-/// Where the first line of what is said begins, and how high each is.
+/// Where the middle of what is said stands; or where the first line of it begins, from the column on (`fp.talk` = column); and how high each line is.
+const MIDDLE: f32 = 429.;
 const TOP: f32 = 384.;
 const LINE: f32 = 30.;
 /// The column every line begins on, and where it ends at the latest.
@@ -199,19 +200,29 @@ impl Talk {
     /// The lines of what is said, as they are on the glass: where the ink of each begins and ends, points. (Nothing else there is as bright.)
     fn lines(&self) -> Vec<(f32, f32)> {
         let cv = &self.h.cv;
-        // (the yes to what she proposes stands where the last two would)
-        let room = if self.h.there(&Hit::BuildIt) { 7 } else { 9 };
-        (0..room).map(|n| fp::px(TOP + LINE * n as f32)).filter_map(|top| {
-            let lit = |x: &i32| (top + 12..top + 48).any(|y| cv.get(*x, y) & 0xff > 0xa8);
+        // (thin stems between two pixels are grey: where a line ends in the middle is asked of them, too)
+        let (top, room, bright) = if fp::look().is("talk", "column") {
+            // (the yes to what she proposes stands where the last two would)
+            (TOP, if self.h.there(&Hit::BuildIt) { 7 } else { 9 }, 0xa8)
+        } else {
+            let rows = self.h.a.composer.view.speaks.borrow().rows();
+            (MIDDLE - LINE * rows as f32 / 2., rows, 0x60)
+        };
+        (0..room).map(|n| fp::px(top + LINE * n as f32)).filter_map(|top| {
+            let lit = |x: &i32| (top + 12..top + 48).any(|y| cv.get(*x, y) & 0xff > bright);
             Some(((0..720).find(lit)? as f32 / 2., ((0..720).rev().find(lit)? + 1) as f32 / 2.))
         }).collect()
     }
-    /// It is at rest, in so many lines that are clear, each of them on the column of her words.
+    /// It is at rest, in so many lines that are clear, each of them in the middle of the page; or on the column of her words.
     fn stands(&self, lines: usize) {
         let is = self.lines();
         assert_eq!((is.len(), self.h.a.composer.view.stirs.get() & WORDS), (lines, 0), "{is:?}");
-        // (a letter has a little room of its own at its left)
-        assert!(is.iter().all(|(l, r)| (LEFT..LEFT + 4.5).contains(l) && *r <= RIGHT), "each begins on the column: {is:?}");
+        if fp::look().is("talk", "column") {
+            // (a letter has a little room of its own at its left)
+            assert!(is.iter().all(|(l, r)| (LEFT..LEFT + 4.5).contains(l) && *r <= RIGHT), "each begins on the column: {is:?}");
+        } else {
+            assert!(is.iter().all(|(l, r)| ((l + r) / 2. - 180.).abs() < 2.5 && *l >= LEFT && *r <= RIGHT), "each stands in the middle: {is:?}");
+        }
     }
     /// How white the white key is where it is least so, round its sign and near its edge.
     fn white(&self) -> (u32, u32) {
@@ -222,44 +233,37 @@ impl Talk {
 
 const SAYS: &str = "A tide table for your beach, with a curve of the day. I will build it now, it takes about four minutes. Shall it also wake you before high water? It rings half an hour before, and only when you are near the sea. On other days it stays quiet, and the curve stands on its tile. You can change the beach whenever you like.";
 
-/// For whoever has it from the OS Store (`fp.talk` = middle; 367 of the canvas) every line that rests stands in the middle of the page, hers and yours, and what is drawn of the page as one glides is what all of it would be (`Hand::frame`
-/// compares them). AGENT_STORE=DIR writes DIR/left.ppm and DIR/middle.ppm for the OS Store's page (tools/osstore_pictures.py).
+/// In the middle, as the phone comes, three lines and then the next; or from the column on for whoever has that from the OS Store (`fp.talk` = column): every line that rests stands where it should, hers and yours, and what is drawn of the page
+/// as one glides or goes is what all of it would be (`Hand::frame` compares them). AGENT_STORE=DIR writes DIR/middle.ppm and DIR/left.ppm for the OS Store's page (tools/osstore_pictures.py).
 #[test]
-fn the_words_of_a_talk_can_stand_in_the_middle() {
+fn the_words_of_a_talk_can_stand_in_the_middle_or_at_the_left() {
     let _look = studio();
-    for talk in ["left", "middle"] {
+    for (talk, picture) in [("column", "left"), ("middle", "middle")] {
         fp::look::put_on("talk", talk);
         let mut t = Talk::new();
-        let rests = |t: &Talk, lines: usize| {
-            if talk == "left" {
-                return t.stands(lines);
-            }
-            let is = t.lines();
-            assert_eq!((is.len(), t.h.a.composer.view.stirs.get() & WORDS), (lines, 0), "{is:?}");
-            assert!(is.iter().all(|(l, r)| ((l + r) / 2. - 180.).abs() < 2.5 && *l >= LEFT && *r <= RIGHT), "each stands in the middle: {is:?}");
-        };
         for (text, lines) in [("Make", 1), ("Make me an app", 1), ("Make me an app that shows when the tide comes in", 2)] {
             t.hears(text);
             t.go(1_900);
-            rests(&t, lines);
+            t.stands(lines);
         }
         t.heard("Make me an app that shows when the tide comes in.");
         t.thinks();
         t.go(1_400);
+        t.stands(2);
         let words: Vec<&str> = SAYS.split(' ').collect();
-        t.says(&words[..31].join(" "), 5);
+        // (as many as fill three lines)
+        t.says(&words[..if talk == "column" { 31 } else { 20 }].join(" "), 5);
         t.go(7_200);
-        rests(&t, t.h.a.composer.view.speaks.borrow().rows());
+        t.stands(if talk == "column" { t.h.a.composer.view.speaks.borrow().rows() } else { 3 });
         if let Ok(dir) = std::env::var("AGENT_STORE") {
             let mut ppm = format!("P6 {} {} 255\n", t.h.cv.w, t.h.cv.h).into_bytes();
             ppm.extend(t.h.cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
-            std::fs::write(format!("{dir}/{talk}.ppm"), ppm).unwrap();
+            std::fs::write(format!("{dir}/{picture}.ppm"), ppm).unwrap();
         }
     }
-    fp::look::put_on("talk", "left");
 }
 
-/// Every state of the page, one after the other: each line of what is said begins on the column of her words, and the bar is there.
+/// Every state of the page, one after the other: each line of what is said stands in the middle, never more than three of them, and the bar is there.
 #[test]
 fn the_talking_page_in_all_its_states() {
     let _look = studio();
@@ -284,15 +288,15 @@ fn the_talking_page_in_all_its_states() {
     show(&t, "4-thinks");
     // she says it, a word at a time
     let words: Vec<&str> = SAYS.split(' ').collect();
-    for (name, n, lines) in [("5-says-one-word", 1, 1), ("6-says-three-lines", 17, 3), ("7-says-nine-lines", 51, 9), ("8-says-more", words.len(), 8)] {
+    for (name, n, lines) in [("5-says-one-word", 1, 1), ("6-says-three-lines", 17, 3), ("7-says-the-next", 30, 3), ("8-says-all", words.len(), 0)] {
         t.says(&words[..n].join(" "), n.div_ceil(6));
-        t.go(1_000 * n.div_ceil(6) as u64 + 1_200);
+        t.go(1_000 * n.div_ceil(6) as u64 + 1_600);
         assert_eq!(t.came(), n);
-        t.stands(lines);
+        let rows = t.h.a.composer.view.speaks.borrow().rows();
+        assert!((1..=3).contains(&rows) && (lines == 0 || rows == lines), "{name}: {rows}");
+        t.stands(rows);
         show(&t, name);
     }
-    let rows = t.h.a.composer.view.speaks.borrow().rows();
-    assert!(rows >= 11, "the first ones are gone, and one is on its way out: {rows}");
     t.h.a.speaking = false;
     t.h.a.on_json(json!({"t": "state", "state": "listening", "turn": t.turn}));
     // the microphone off
@@ -306,24 +310,27 @@ fn the_talking_page_in_all_its_states() {
     t.go(600);
     assert!(!t.h.a.muted);
     // what she proposes: the yes to it stands over the bar, and nothing of what she says is under it
-    for (name, n, lines) in [("10-build-it", 11, 2), ("11-build-it-long", words.len(), 6)] {
+    for (name, n, lines) in [("10-build-it", 11, 2), ("11-build-it-long", words.len(), 0)] {
         t.heard("Make me one");
         t.go(300);
         t.h.a.on_json(json!({"t": "transcript", "who": "agent", "text": words[..n].join(" "), "final": true, "turn": t.turn, "plan": {"id": 7, "title": "Tide Table", "steps": ["Draw the curve"], "minutes": 4}}));
-        t.go(3_400);
-        t.stands(lines);
+        t.go(if lines == 2 { 4_000 } else { 16_000 });
+        let rows = t.h.a.composer.view.speaks.borrow().rows();
+        assert!((1..=3).contains(&rows) && (lines == 0 || rows == lines), "{name}: {rows}");
+        t.stands(rows);
         let yes = t.h.a.composer.view.target(&Hit::BuildIt).unwrap();
-        assert!(yes.1 >= TOP + LINE * (lines as f32 + if lines > 2 { 1. } else { 0. }) + 12. && yes.1 + yes.3 <= 682. - 12. && (yes.0 + yes.2 / 2. - 180.).abs() < 0.6, "{yes:?}");
+        assert!(yes.1 >= MIDDLE + LINE * 1.5 + 12. && yes.1 + yes.3 <= 682. - 12. && (yes.0 + yes.2 / 2. - 180.).abs() < 0.6, "{yes:?}");
         assert!(t.h.there(&Hit::End) && t.h.there(&Hit::Mute));
         show(&t, name);
     }
 }
 
-/// The next word comes, hers or one's own: whatever stands already is the same from the first picture to the last, dot for dot, and the word comes where it will stand. (Each line stood
-/// in the middle, and went on to the left with every word. 27 December, the owner: "it moves too much and not soft".)
+/// The next word comes, hers or one's own: whatever stands already is the same from the first picture to the last, dot for dot, and the word comes where it will stand. (For whoever has the column from the
+/// OS Store; it was the phone's own from 27 December, the owner: "it moves too much and not soft", to the 28th.)
 #[test]
 fn nothing_that_stands_moves_as_the_next_word_comes() {
     let _look = studio();
+    fp::look::put_on("talk", "column");
     let mut t = Talk::new();
     // (what is said, on lines so far right; the ring and its dust are above it)
     let part = |t: &Talk, right: f32, lines: usize| -> Vec<u32> { (fp::px(TOP)..fp::px(TOP + LINE * lines as f32)).flat_map(|y| (0..fp::px(right)).map(move |x| (x, y))).map(|(x, y)| t.h.cv.get(x, y)).collect() };
@@ -368,6 +375,7 @@ fn nothing_that_stands_moves_as_the_next_word_comes() {
 #[test]
 fn more_lines_than_there_is_room_for_go_softly_out_of_sight() {
     let _look = studio();
+    fp::look::put_on("talk", "column");
     let mut t = Talk::new();
     let words: Vec<&str> = SAYS.split(' ').collect();
     t.says(&words[..52].join(" "), 2);
@@ -394,10 +402,13 @@ fn more_lines_than_there_is_room_for_go_softly_out_of_sight() {
 }
 
 /// With AGENT_SCREEN_OUT: what one says as it is understood, some words at a time, what she answers with her voice, and more of it than there is room for, picture for picture
-/// (`film-said-…`).
+/// (`film-said-…`). With TALK_LOOK=column as whoever has "At the left" sees it. (1078 and 1080 of the canvas: companion/mac/taste/os-store/v28/voice/film.py)
 #[test]
 fn what_is_said_as_a_film() {
     let _look = studio();
+    if let Ok(is) = std::env::var("TALK_LOOK") {
+        fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("talk", &is)]));
+    }
     let mut t = Talk::new();
     let mut n = 0;
     let mut go = |t: &mut Talk, ms: u64| {
@@ -408,17 +419,20 @@ fn what_is_said_as_a_film() {
         }
     };
     t.h.a.level = 0.6;
-    for (words, ms) in [("Make me an", 320), ("Make me an app that", 380), ("Make me an app that shows when", 360), ("Make me an app that shows when the tide comes", 420), ("Make me an app that shows when the tide comes in Hamburg", 900)] {
+    for (words, ms) in [("Make me an", 320), ("Make me an app that", 380), ("Make me an app that shows when", 360), ("Make me an app that shows when the tide comes", 420), ("Make me an app that shows when the tide comes in", 900)] {
         t.hears(words);
         go(&mut t, ms);
     }
     t.h.a.level = 0.;
-    t.heard("Make me an app that shows when the tide comes in Hamburg.");
+    t.heard("Make me an app that shows when the tide comes in.");
     t.thinks();
     go(&mut t, 500);
     let words: Vec<&str> = SAYS.split(' ').collect();
-    t.says(&words[..60].join(" "), 14);
-    go(&mut t, 15_000);
+    t.says(&words[..57].join(" "), 13);
+    go(&mut t, 14_000);
+    t.h.a.speaking = false;
+    t.h.a.on_json(json!({"t": "state", "state": "listening", "origin": "phone"}));
+    go(&mut t, 1_800);
 }
 
 /// What was heard is written another way in the end, with a capital and a stop, and one word was another one: nothing begins anew.

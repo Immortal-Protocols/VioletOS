@@ -471,14 +471,7 @@ pub fn notice(cv: &mut Canvas, f: &Typography, heading: &str, message: &str, act
 /// screen as it stood, `pane` the one arriving or leaving, `offset` how far the pane still is from
 /// its place, in device pixels.
 pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: f32, from_right: bool) {
-    let (w, h) = (cv.w, cv.h);
-    if from_right {
-        fp::back::lay(&mut cv.px, pane, under, offset);
-    } else {
-        let off = (offset.round() as i32).clamp(0, h as i32) as usize;
-        cv.px[..off * w].copy_from_slice(&under[..off * w]);
-        cv.px[off * w..].copy_from_slice(&pane[..(h - off) * w]);
-    }
+    if from_right { fp::back::lay(&mut cv.px, pane, under, offset) } else { fp::back::lay_from_below(&mut cv.px, pane, under, offset) }
 }
 
 /// The look is one for the whole process: a test that wears one, or measures by it, has it for itself until its thread ends. (One that measured while another put its own on failed now and then.)

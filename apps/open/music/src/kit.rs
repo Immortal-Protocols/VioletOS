@@ -210,9 +210,7 @@ pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: f32, from
         cv.px[(h - o) * w..].copy_from_slice(&under[(h - o) * w..]);
         return;
     }
-    let off = offset.clamp(0, h as i32) as usize;
-    cv.px[..off * w].copy_from_slice(&under[..off * w]);
-    cv.px[off * w..].copy_from_slice(&pane[..(h - off) * w]);
+    fp::back::lay_from_below(&mut cv.px, pane, under, offset as f32);
 }
 
 #[cfg(test)]

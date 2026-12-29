@@ -885,6 +885,7 @@ impl Agent {
                     v.menu = Menu::None;
                     v.menu_was.set(Menu::None);
                     v.menu_in.set(motion::Slide::at(0.));
+                    v.list_ends();
                 }
                 v.float = Some(Float::Use(choice));
             }

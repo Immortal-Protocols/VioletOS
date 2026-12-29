@@ -24,8 +24,8 @@ const SOON: f32 = 2.;
 /// Both pages, drawn once, while nothing moves yet: when the finger goes they only have to be laid. (They were drawn in the first picture that
 /// moved, and the page came late: "super lagging behind", the owner, 26 December.)
 pub struct Two {
-    over: Canvas,
-    under: Canvas,
+    pub(super) over: Canvas,
+    pub(super) under: Canvas,
     /// They are the pages of this swipe. (They themselves stay from one to the next: nine megabytes nobody has touched yet take a phone as long as a page.)
     pub(super) drawn: bool,
 }
@@ -106,6 +106,10 @@ impl View {
 }
 
 impl Pull {
+    /// One that was on its way in, caught where it is seen (way.rs).
+    pub(super) fn caught(swipe: Swipe, from: (f32, f32), under: Scene) -> Pull {
+        Pull { from, swipe, at: Cell::new(None), leaves: None, under, talks: false, soon: true }
+    }
     pub fn goes(&self) -> bool {
         self.swipe.has() || self.let_go()
     }
@@ -151,7 +155,7 @@ impl View {
 
 impl Agent {
     /// What stands under the page: where Back leads.
-    fn behind(&mut self) -> Scene {
+    pub(super) fn behind(&mut self) -> Scene {
         let v = &mut self.composer.view;
         let was = (v.page, v.back.clone(), v.old.clone(), v.paired_at.take());
         if v.page == Page::Talk {
@@ -268,6 +272,7 @@ impl Agent {
         self.composer.view.no_pull();
         if leaves {
             if talks { self.end_talk() } else { self.go_back() }
+            self.composer.view.leads.set(None);
             // (it is there already, its keyboard down: nothing fades, and nothing is on its way)
             self.composer.typing = false;
             self.composer.kb.set(motion::Slide::at(0.));

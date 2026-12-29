@@ -268,8 +268,8 @@ fn a_talk_from_the_first_word_to_stop() {
     h.a.line.lock().unwrap().push(1, 0, 24_000 * 6, start, start + Duration::from_secs(6));
     h.a.speaking = true;
     let came = run(&mut h, 3_000);
-    let least = came.iter().position(|c| *c < came[0]).unwrap();
-    assert!((10..15).contains(&least) && came[least] <= 1, "what was heard goes first, all of it together: {came:?}");
+    let least = came.iter().position(|c| *c > 0).unwrap();
+    assert!((8..14).contains(&least) && came[least] == 1, "what was heard goes first, all of it together: {came:?}");
     assert!(came[least..].windows(2).all(|w| w[1] == w[0] || w[1] == w[0] + 1), "one word at a time, with the voice: {came:?}");
     let there = *came.last().unwrap();
     assert!((8..=13).contains(&there), "after half of it half of the words: {there}");
