@@ -5,6 +5,8 @@
 //!     tests/integration/run.sh           build and run (make test-integration)
 #![allow(dead_code, unused_imports, unused_macros, static_mut_refs)]
 extern crate alloc;
+#[path = "../../runtime/open/credential_exchange.rs"]
+mod credential_exchange;
 
 #[path = "../../runtime/open/usb_shot_frame.rs"]
 mod usb_shot_frame;

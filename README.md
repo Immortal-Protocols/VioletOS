@@ -1,5 +1,7 @@
 # VioletOS
 
+[Experimental password provider API](docs/password-providers.md) for native apps, browsers and password managers.
+
 [![Runtime formally verified](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/runtime-proofs.yml/badge.svg?branch=main)](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/runtime-proofs.yml)
 
 VioletOS is a smartphone operating system built on the seL4 microkernel. VioletOS officially supports the Moto G Pure (XT2163DL) and Moto G Play 2024 (XT2413-2, RETUS). It also runs in QEMU on a Mac. All three run directly on seL4. Drivers and services are separate seL4 processes, mostly written in Rust. Apps come in two kinds:

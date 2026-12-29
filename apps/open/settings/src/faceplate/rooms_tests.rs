@@ -792,6 +792,34 @@ fn an_app_that_is_not_on_home_is_put_back() {
     look::wear(look::Settings::default());
 }
 
+#[test]
+fn password_controls_keep_the_role_and_installed_identity() {
+    use violet::credentials::{Candidate, Identity, Role};
+    let _held = look::hold_worn();
+    calm(false);
+    let mut st = Status::default();
+    let links = |st: &Status, name: &str| places::found(name, st).iter().any(|piece| {
+        matches!(piece, Piece::Row(row) if row.act == Some(Act::Goto(Page::Apps, name.into())))
+    });
+    assert!(!links(&st, "Password manager"));
+    assert!(!links(&st, "Trusted browsers"));
+    // One build can advertise both roles. Granting one must not select the other.
+    let identity = Identity { app: "example".into(), digest: [7; 32] };
+    let manager = Candidate { identity: identity.clone(), role: Role::Provider, enabled: true };
+    let browser = Candidate { identity, role: Role::Browser, enabled: false };
+    st.credentials.push(manager.clone());
+    assert!(links(&st, "Password manager"));
+    assert!(!links(&st, "Trusted browsers"));
+    st.credentials.push(browser.clone());
+    assert!(links(&st, "Trusted browsers"));
+    let mut rooms = at("apps", &st);
+    for choice in [manager, browser] {
+        let action = tap(&mut rooms, &st, |a| matches!(a, Act::Credential(c) if c.role == choice.role));
+        assert_eq!(action, Some(Action::Credential(choice)));
+    }
+    look::wear(look::Settings::default());
+}
+
 /// The city of the clock is typed: what begins so stands over the field, one touch sets it, and the field goes.
 #[test]
 fn a_city_is_typed_and_chosen() {

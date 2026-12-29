@@ -7,7 +7,7 @@ mod abi;
 use abi::{binding::{authorize,RuntimeCaller,Binding},wire,Origin};
 
 impl Runtime {
-    fn credential_binding(&mut self,i:usize,slot:&str)->Option<Binding>{
+    pub(super) fn credential_binding(&mut self,i:usize,slot:&str)->Option<Binding>{
         if self.quarantined(i) {return None;}
         let pid=self.apps[i].as_ref()?.pid;
         if !trusted_ui::credential_display_ready(pid) {return None;}

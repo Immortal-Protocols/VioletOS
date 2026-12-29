@@ -321,6 +321,9 @@ impl App {
             self.status.memory = memory::read(&self.status.installed);
         }
         // Privacy open: every application's answers (runtime/open/manifest.rs `consents`)
+        if self.menu.on_privacy() || !studio::on() {
+            self.status.credentials = violet::credentials::candidates().unwrap_or_default();
+        }
         if self.menu.on_privacy() {
             self.status.consents = pages::parse_consents(&violet::sys("consents"), &self.status.installed);
             let answered = |a: &(String, &str)| self.status.consents.iter().flatten().any(|c| c.name == a.0 && c.cap == a.1);
@@ -756,6 +759,17 @@ impl App {
                     self.test.start();
                     self.refresh();
                 }
+            }
+            Action::DefaultManager(ticket, approved) => {
+                if violet::credentials::decide_default(ticket, approved).is_err() {
+                    self.menu.tell("Request ended", "Check your password manager in Settings");
+                }
+            }
+            Action::Credential(c) => {
+                if violet::credentials::set_enabled(&c, !c.enabled).is_err() {
+                    self.menu.tell("Could not change access", "Unlock the device and try again");
+                }
+                self.refresh();
             }
             Action::Consent(name, cap, allow) => {
                 let answer = violet::sys(&pages::may_command(&name, cap, allow));
@@ -1222,6 +1236,8 @@ fn main() {
     let mut others = true;
     // another application is in front
     let mut behind = false;
+    // The first frame can precede the trusted display's foreground acknowledgement.
+    let mut check_manager = Some(Instant::now());
     let mut root_shown = false;
     // when the signs of the page in view take their next frame
     let mut breath = Instant::now();
@@ -1299,6 +1315,27 @@ fn main() {
                 }
             }
         }
+        if let Some(start) = check_manager.filter(|_| !behind) {
+            match violet::credentials::pending_default() {
+                Ok(request) => {
+                    check_manager = None;
+                    if let Some(request) = request {
+                        app.go(Section::Menu);
+                        // A request replaces a partial swipe or page transition. Keep the
+                        // two drawing buffers, but never show the cached page over consent.
+                        pages.let_go();
+                        pages.slide = None;
+                        pages.ready = false;
+                        pages.section = Section::Menu;
+                        app.menu.ask_manager(request);
+                        dirty = true;
+                        others = true;
+                    }
+                }
+                Err(_) if start.elapsed() >= Duration::from_secs(4) => check_manager = None,
+                Err(_) => {}
+            }
+        }
         let moving = match app.section {
             Section::Menu => app.menu.animating(),
             Section::Bluetooth => app.bt.moving(),
@@ -1329,6 +1366,7 @@ fn main() {
         while let Some(e) = next {
             if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
                 behind = true;
+                check_manager = None;
                 app.status.history.set_behind(behind);
                 // (a page the finger had as it went is in its place)
                 dirty |= pages.let_go();
@@ -1343,6 +1381,7 @@ fn main() {
                 (dirty, others) = (true, true);
             } else if e.focus_gained() {
                 behind = false;
+                check_manager = Some(Instant::now());
                 app.status.history.set_behind(behind);
                 pages.ready = false;
                 violet::frame::refresh_appearance(&e);

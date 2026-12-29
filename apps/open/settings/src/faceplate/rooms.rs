@@ -378,7 +378,7 @@ impl Rooms {
             let yes = dialog.touch(&self.f, kind, x, y)?;
             let (dialog, then) = self.dialog.take()?;
             dialog.close();
-            self.closing = Some((dialog, yes.then_some(then)));
+            self.closing = Some((dialog, super::after_dialog(then, yes)));
             return None;
         }
         if self.root() || self.find.on {
@@ -475,6 +475,10 @@ impl Rooms {
                 }
             },
         }
+    }
+
+    pub(super) fn ask_default(&mut self, dialog: Dialog, then: Action) {
+        self.dialog = Some((dialog, then));
     }
 
     fn ask(&mut self, name: impl Into<String>, line: &str, yes: &'static str, then: Action) {
@@ -634,6 +638,7 @@ impl Rooms {
             Act::AllDay(on) => Some(Action::AllDay(on)),
             Act::Passcode(what) => Some(Action::Passcode(what)),
             Act::Lock => Some(Action::Lock),
+            Act::Credential(c) => Some(Action::Credential(c)),
             Act::Grant(name, cap, allow) => Some(Action::Consent(name, cap, allow)),
             Act::Retest => Some(Action::NetTest),
             Act::Choose("shieldMode", i) => Some(Action::ShieldMode(i)),

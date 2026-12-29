@@ -96,6 +96,8 @@ pub enum Action {
     Lock,
     /// (9 Dec) The connection test runs: its page opened, or "Test again".
     NetTest,
+    DefaultManager(violet::credentials::Ticket, bool),
+    Credential(violet::credentials::Candidate),
     /// (9 Dec) Settings › Privacy: application `name`'s answer for `cap` (a word of
     /// `pages::PRIVACY`) taken back (false), or the application lets ask again (true).
     Consent(String, &'static str, bool),
@@ -253,6 +255,7 @@ enum Act {
     Roaming,
     /// (9 Dec) The connection test again.
     Retest,
+    Credential(violet::credentials::Candidate),
     /// (9 Dec) A switch of Privacy: the application, the power, on (it may ask again) or off.
     Grant(String, &'static str, bool),
     // (from here on: only in Studio)
@@ -793,6 +796,7 @@ fn root_rest(st: &Status) -> Vec<Part> {
             lamps: Vec::new(),
             label: None,
             rows: [
+                (!st.credentials.is_empty()).then(|| nav("Privacy", "eye", String::new(), Act::Open(Page::Privacy))),
                 Some(nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode))),
                 st.usb_here.then(|| nav("USB access", "swap", if st.usb_on { "On" } else { "Off" }.into(), Act::Open(Page::Usb))),
                 Some(nav("Date and time", "clock", CITIES[st.city.min(CITIES.len() - 1)].into(), Act::Open(Page::Time))),
@@ -1202,6 +1206,19 @@ fn nettest_page(st: &Status) -> Vec<Part> {
     ]
 }
 
+const CREDENTIAL_GROUPS: [(violet::credentials::Role, &str, &str); 2] = [
+    (violet::credentials::Role::Provider, "Password manager", "Choose one app to fill logins and save passwords you approve."),
+    (violet::credentials::Role::Browser, "Trusted browsers", "Only trust browsers that verify the website before asking for a password."),
+];
+
+/// A refusal must return the caller to the foreground, just like approval.
+fn after_dialog(action: Action, approved: bool) -> Option<Action> {
+    match action {
+        Action::DefaultManager(ticket, _) => Some(Action::DefaultManager(ticket, approved)),
+        _ => approved.then_some(action),
+    }
+}
+
 /// (9 Dec, settings.js `privacy`, handoff owner-privacy) Privacy: each of the things
 /// the system asks for, each with the applications that were answered: a switch on for those
 /// allowed, which takes it back; off for those refused, which lets them ask again. A group no
@@ -1225,6 +1242,16 @@ fn privacy_page(st: &Status) -> Vec<Part> {
             }
         })
         .collect();
+    for (role, title, note) in CREDENTIAL_GROUPS.into_iter().rev() {
+        let choices: Vec<_> = st.credentials.iter().filter(|c| c.role == role).map(|c| {
+            let row = Row::new(c.identity.app.clone()).trail(Trail::Switch(if c.enabled {1.0} else {0.0}));
+            (row, Act::Credential(c.clone()))
+        }).collect();
+        if !choices.is_empty() {
+            out.insert(0, Part::Note(note));
+            out.insert(0, rows(Some(title), choices));
+        }
+    }
     out.push(Part::Note("An application asks the first time it needs one of these. Turned off, it may not use it; turned on again, it asks the next time it needs it."));
     out
 }
@@ -2051,6 +2078,23 @@ impl Menu {
         (bottom - top, (height - (bottom - top)).max(0.0))
     }
 
+    pub fn ask_manager(&mut self, request: violet::credentials::DefaultRequest) {
+        // Keep even the longest app ID on screen. wrap() only breaks at whitespace.
+        let mut name = String::new();
+        for (i, ch) in request.requester.app.chars().enumerate() {
+            if i > 0 && i % 16 == 0 { name.push('\n'); }
+            name.push(ch);
+        }
+        let message = format!("{name}\nThis app can fill logins and save passwords you approve. It will replace your current manager.");
+        let question = Dialog::new("Default password manager?", message, "Set as default", Tone::Accent);
+        let action = Action::DefaultManager(request.ticket, false);
+        if studio::on() {
+            self.rooms.ask_default(question, action);
+        } else {
+            self.dialog = Some((question, action));
+        }
+    }
+
     pub fn reset(&mut self) {
         if studio::on() {
             return self.rooms.reset();
@@ -2743,7 +2787,7 @@ impl Menu {
         if let Some((dialog, action)) = self.dialog.as_mut() {
             // A scrolled delete row can sit directly under the confirmation.
             // Reject the entire second press even if its release comes later.
-            if kind == TOUCH_DOWN && matches!(action, Action::Uninstall(_))
+            if kind == TOUCH_DOWN && matches!(action, Action::Uninstall(_) | Action::DefaultManager(..))
                 && dialog.opened.elapsed() < std::time::Duration::from_millis(400)
                 && dialog.key_at(&self.fonts, x, y) == Some(0)
             {
@@ -2754,7 +2798,7 @@ impl Menu {
             let (dialog, then) = self.dialog.take()?;
             // it falls away first; what the answer asks for is done once it has gone
             dialog.close();
-            self.closing = Some((dialog, answer.then_some(then)));
+            self.closing = Some((dialog, after_dialog(then, answer)));
             return None;
         }
         // (while it falls away the scrim is still there: nothing under it is touched)
@@ -3108,6 +3152,7 @@ impl Menu {
                 None
             }
             Act::Retest => Some(Action::NetTest),
+            Act::Credential(c) => Some(Action::Credential(c)),
             Act::Grant(name, cap, allow) => Some(Action::Consent(name, cap, allow)),
             Act::TryAgent => {
                 if violet::sys("get agent.ui").starts_with("1|") {
@@ -3132,7 +3177,7 @@ impl Menu {
         match act {
             Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
             Act::Retest => Some("tick"),
-            Act::Grant(..) => Some("commit"),
+            Act::Grant(..) | Act::Credential(_) => Some("commit"),
             Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
             Act::Set(..) | Act::Choose(..) => {

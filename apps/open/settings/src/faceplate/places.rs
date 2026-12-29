@@ -610,6 +610,19 @@ fn apps(st: &Status) -> Vec<P> {
     let mut group = |name: &str, rows: Vec<P>| if !rows.is_empty() { out.push(label(name)); out.extend(rows) };
     group("Stopped", st.frozen.iter().map(|name| Piece::Row(Row::new(titled(st, name)).sign(sign_of(name, &titled(st, name))).end(End::Pill("Let it run")).act(Act::Release(name.clone())))).collect());
     group(NOT_ON_HOME, away(st).map(|a| Piece::Row(Row::new(a.title.clone()).key(format!("away {}", a.name)).sign(sign_of(&a.name, &a.title)).end(End::Pill("Put on Home")).act(Act::OnHome(a.name.clone(), true)))).collect());
+    for (role, name, reason) in super::CREDENTIAL_GROUPS {
+        let mut rows = Vec::new();
+        for c in st.credentials.iter().filter(|c| c.role == role) {
+            // Show the runtime identity, independent of an app's chosen title.
+            let id = &c.identity.app;
+            rows.push(Piece::Row(Row::new(id.clone()).key(format!("{name} {id}"))
+                .sign(sign_of(id, &titled(st, id))).end(End::Switch(c.enabled)).act(Act::Credential(c.clone()))));
+        }
+        if !rows.is_empty() {
+            rows.push(note(reason));
+            group(name, rows);
+        }
+    }
     group(MAY_USE, uses(st));
     let there = |all: &[Installed]| -> Vec<P> { all.iter().map(|a| Piece::Row(one(a))).collect() };
     let none = st.installed.is_empty().then(|| key("Make an app", Front::Ring, Fill::Full, Act::Build));
@@ -1045,6 +1058,11 @@ pub fn found(asked: &str, st: &Status) -> Vec<P> {
                 Piece::Keys(keys) => keys.into_iter().for_each(|(name, act)| add(answers(&asked, &name), Piece::Row(Row::new(name).line(at.clone()).act(act)))),
                 _ => {}
             }
+        }
+    }
+    for (role, name, _) in super::CREDENTIAL_GROUPS {
+        if st.credentials.iter().any(|c| c.role == role) {
+            add(answers(&asked, name), Piece::Row(Row::new(name).line("Apps").act(Act::Goto(Page::Apps, name.into()))));
         }
     }
     if st.powers.as_ref().is_some_and(|p| !p.is_empty()) {
