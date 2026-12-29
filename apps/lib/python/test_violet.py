@@ -266,5 +266,22 @@ class Llm(unittest.TestCase):
         self.assertEqual(e.exception.code, "unavailable", "the fake screen has no Agent")
 
 
+
+class ApiLevel(unittest.TestCase):
+    def answer(self, said):
+        real, violet.sys_command = violet.sys_command, lambda line: said if line == "api" else ""
+        try:
+            return violet.api_level()
+        finally:
+            violet.sys_command = real
+
+    def test_the_level_the_system_says(self):
+        self.assertEqual(self.answer("level=3"), 3)
+
+    def test_a_system_from_before_api_levels_is_level_zero(self):
+        for said in ("", "error unknown command", "level=", "level=x"):
+            self.assertEqual(self.answer(said), 0, said)
+
+
 if __name__ == "__main__":
     unittest.main()

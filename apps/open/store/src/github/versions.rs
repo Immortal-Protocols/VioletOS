@@ -163,6 +163,21 @@ pub(super) enum InstallPolicy {
     CredentialMigration(Vec<String>),
 }
 
+/// How the refusal of a release that needs a higher API level begins (`needs_api`).
+pub(super) const NEEDS_NEWER: &str = "This release needs a newer VioletOS";
+
+/// A release may name the lowest API level it runs on ("min_api", the number its
+/// manifest's "min-api:" line has; runtime/open/abi.rs `API_LEVEL`). A phone below
+/// it is not given the release: the Open Runtime would refuse to start the app.
+fn needs_api(root: &json::Val, have: u32) -> Result<(), String> {
+    match root.get("min_api").map(json::Val::as_u64) {
+        None => Ok(()),
+        Some(Some(need)) if need <= u64::from(have) => Ok(()),
+        Some(Some(need)) => Err(format!("{NEEDS_NEWER} (API level {need}; this phone has {have})")),
+        Some(None) => Err("Invalid install policy".into()),
+    }
+}
+
 fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<InstallPolicy, String> {
     let root = json::parse(bytes).map_err(|_| "Invalid install policy")?;
     if root.get("schema").and_then(json::Val::as_u64) != Some(1)
@@ -171,6 +186,7 @@ fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<InstallPolicy, 
     {
         return Err("Install policy does not match this artifact".into());
     }
+    needs_api(&root, violet::api_level())?;
     match root.get("update_policy").and_then(json::Val::as_str) {
         Some("fresh-install-only") => Ok(InstallPolicy::FreshOnly),
         Some("replace") => Ok(InstallPolicy::Replace),
@@ -668,6 +684,12 @@ mod tests {
         assert!(parse_policy(policy.as_bytes(), "another", &digest).is_err());
         let protected = format!(r#"{{"schema":1,"package":"checklist","update_policy":"credential-migration","artifact_sha256":"{digest}","credential_slots":["account","messages"]}}"#);
         assert_eq!(parse_policy(protected.as_bytes(), "checklist", &digest), Ok(InstallPolicy::CredentialMigration(vec!["account".into(), "messages".into()])));
+        let level = |text: &str| needs_api(&json::parse(text.as_bytes()).unwrap(), 2);
+        assert_eq!(level(r#"{"schema":1}"#), Ok(()));
+        assert_eq!(level(r#"{"min_api":1}"#), Ok(()));
+        assert_eq!(level(r#"{"min_api":2}"#), Ok(()));
+        assert_eq!(level(r#"{"min_api":3}"#), Err("This release needs a newer VioletOS (API level 3; this phone has 2)".into()));
+        assert_eq!(level(r#"{"min_api":"3"}"#), Err("Invalid install policy".into()));
         assert!(parse_policy(protected.replace("messages", "account").as_bytes(), "checklist", &digest).is_err());
 
         assert!(guard_update(true, false, true).is_err());

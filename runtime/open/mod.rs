@@ -1065,6 +1065,7 @@ impl Runtime {
                 None => alloc::format!("{} not found", path),
             }
         })?;
+        self.fits_api_level(path)?;
         let mut program = String::from(path);
         let mut argv: Vec<String> = Vec::new();
         // What the app runs as (App::path: /proc/self/exe, so musl's $ORIGIN):

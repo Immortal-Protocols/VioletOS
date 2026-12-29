@@ -129,6 +129,23 @@ impl Runtime {
         }
     }
 
+    /// Refuses the app at `path` (/apps/NAME or a file of it) when its
+    /// manifest asks for a higher API level ("min-api:") than this system
+    /// has: such an app is not started (`launch`), so it never runs against
+    /// calls and devices that are not there. The manifest is the one
+    /// installed with the app, else the image's.
+    pub fn fits_api_level(&self, path: &str) -> Result<(), String> {
+        let Some(name) = path.strip_prefix("/apps/").and_then(|rest| rest.split('/').next()) else { return Ok(()) };
+        let text = match self.store.entries.iter().find(|e| e.name == name && !e.package) {
+            Some(e) => e.manifest.as_str(),
+            None => policy::image_manifest(self.book.table, name).unwrap_or(""),
+        };
+        match super::sysui::manifest_min_api(text) {
+            need if need > super::abi::API_LEVEL => Err(alloc::format!("{} needs API level {}; this system has {}", path, need, super::abi::API_LEVEL)),
+            _ => Ok(()),
+        }
+    }
+
     pub fn auto_internet(&mut self, i: usize, choice: Option<&str>) -> String {
         if !self.apps[i].as_ref().is_some_and(|a| a.path == "/apps/settings") || !self.holds(i, Cap::System) {
             return String::from("error not allowed\n");

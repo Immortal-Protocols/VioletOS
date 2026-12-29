@@ -102,6 +102,29 @@ installation. Updates made by another installer require the same safeguards ther
 this descriptor does not implement executable-bound key migration. Removing an
 app through Store removes its app data.
 
+## Apps that need a newer system
+
+The same `violet-install.json` descriptor may name the lowest API level the
+release runs on ([SDK and runtime policies](../README.md#sdk-and-runtime-policies)):
+
+```json
+{
+  "schema": 1,
+  "package": "example",
+  "update_policy": "replace",
+  "min_api": 2,
+  "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+```
+
+Use the number of the app manifest's `min-api:` line. On a phone whose API
+level is lower, the Store refuses the release before downloading it and says
+that it needs a newer VioletOS. A descriptor without `min_api` is offered to
+every phone. The Store does not then look for an older release that would
+run: the owner picks one on the application page. The Open Runtime applies
+the manifest's line itself when the app is started, so a release that leaves
+`min_api` out of its descriptor is still not run on a system below it.
+
 ## Credential-bound updates
 
 With the corresponding credential migration runtime and Storage service,
