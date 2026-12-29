@@ -19,3 +19,4 @@ pub(crate) fn worn() -> std::sync::MutexGuard<'static, ()> {
     static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOOK.lock().unwrap_or_else(|e| e.into_inner())
 }
+mod vector;

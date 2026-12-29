@@ -27,6 +27,8 @@ pub const ROAD: [f32; 6] = [0.9, 1.5, 2.6, 3.6, 4.6, 5.6];
 
 #[derive(Default)]
 pub struct Ground {
+    pub parts: Vec<([f64;4], std::sync::Arc<Ground>)>,
+    pub labels: Vec<Feature>,
     pub land: Vec<Feature>,
     pub water: Vec<Feature>,
     pub streams: Vec<Feature>,
@@ -89,6 +91,7 @@ impl Ground {
                 "water" => ground.water.push(feature(0)),
                 // Lastbook's own sets call the layer "bldg" (HANDOFF round 23); the bundled one "building"
                 "building" | "bldg" => ground.buildings.push(feature(0)),
+                "label" => ground.labels.push(feature(road_rank(&shape.class))),
                 "road" | "roads" => ground.roads.push(feature(road_rank(&shape.class))),
                 "rail" | "railway" => ground.rail.push(feature(0)),
                 _ => ground.streams.push(feature(if shape.class == "river" { 2 } else { 1 })),
@@ -97,7 +100,7 @@ impl Ground {
         ground
     }
     pub fn is_empty(&self) -> bool {
-        self.land.is_empty() && self.water.is_empty() && self.roads.is_empty() && self.buildings.is_empty()
+        self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty() && self.buildings.is_empty()
     }
 }
 
@@ -214,6 +217,20 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
     let before = cv.clip();
     cv.set_clip(area);
     cv.fill(area, tones.land);
+    // Paint buffered geometry only inside the tile that owns each pixel.
+    if !ground.parts.is_empty() {
+        for ([w,s,e,n], piece) in &ground.parts {
+            let (l,t) = cam.to_px(*w,*n);
+            let (r,b) = cam.to_px(*e,*s);
+            let edge = |v:f32| (v * fp::SCALE).round() as i32;
+            let clip = Rect::new(edge(l),edge(t),edge(r),edge(b)).intersect(area);
+            if !clip.is_empty() {
+                paint_masked(cv, piece, cam, tones, clip, mask);
+            }
+        }
+        cv.set_clip(before);
+        return;
+    }
     let sheet = tones.sheet;
     let z = cam.z as f32;
     // Include the widest road casing and, on a sheet, the outermost shore line.
@@ -538,7 +555,8 @@ pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place,
     if cam.z >= 0.95 {
         let view = cam.bounds(0.0).map(|v| v as f32);
         let mut named: Vec<&str> = Vec::new();
-        for road in &ground.roads {
+        for road in ground.roads.iter().chain(ground.parts.iter().flat_map(|(_, part)| part.labels.iter())) {
+            if named.len() >= 96 { break; }
             let b = road.bounds;
             if road.class < 2 || road.name.is_empty() || named.contains(&road.name.as_str()) || road.points.len() < 2 {
                 continue;
