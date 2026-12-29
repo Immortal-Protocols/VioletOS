@@ -917,7 +917,7 @@ pub fn motion(a: &Agent) -> Motion {
     if let Some(s) = a.sheet.as_ref() {
         return pairsheet::motion(a, s);
     }
-    if a.paired() { conversation_motion(a) } else { pairing_motion(a) }
+    if a.shows_chat() { conversation_motion(a) } else { pairing_motion(a) }
 }
 
 /// Draw only what moves (`motion` said Parts) over the last whole frame the canvas still holds,
@@ -929,7 +929,7 @@ pub fn parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option
     if let Some(s) = a.sheet.as_ref() {
         return pairsheet::parts(a, s, cv, now);
     }
-    if a.paired() { conversation_parts(a, cv, f, now) } else { pairing_parts(a, cv, f, now) }
+    if a.shows_chat() { conversation_parts(a, cv, f, now) } else { pairing_parts(a, cv, f, now) }
 }
 
 /// A notice stands over one of these rectangles (or comes out of the island over it): the
@@ -2023,7 +2023,7 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
         return pairsheet::draw(a, s, cv, f, now);
     }
     let edit = &a.composer;
-    let paired = a.paired();
+    let paired = a.shows_chat();
     let mut pane = edit.pane.get();
     match edit.pane_was.replace(Some(paired)) {
         None => pane.set(if paired { 0. } else { 1. }),
@@ -2145,7 +2145,7 @@ impl Agent {
         use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
         if !matches!(event.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) { return false; }
         if event.kind == TOUCH_DOWN {
-            self.composer.emoji_gesture = self.paired() && self.composer.typing &&
+            self.composer.emoji_gesture = self.shows_chat() && self.composer.typing &&
                 self.composer.keys.emoji_open() && event.y >= violet::keyboard::TOP &&
                 !self.composer.menu && !self.composer.attachment_menu &&
                 self.composer.dictation.is_none() && self.sheet.is_none() && !self.models.open;
@@ -2167,7 +2167,7 @@ impl Agent {
         if studio::on() && self.models.begin_drag(ly) { return; }
         let now = std::time::Instant::now();
         let talk = has_talk(self);
-        let paired = self.paired();
+        let paired = self.shows_chat();
         let press = if paired {
             // (round 35: no keys at the top of the conversation)
             None
@@ -2369,6 +2369,7 @@ impl Agent {
         }
     }
     fn dictate(&mut self) {
+        if self.phone.is_some() { self.composer.message = "Dictation requires your Mac.".into(); return; }
         // the microphone key (agent.js: felt as it is let go, too)
         fp::feel::haptic("press");
         if let Some(d) = self.composer.dictation.as_mut() {
@@ -2505,6 +2506,10 @@ impl Agent {
     fn submit_handoff(&mut self, request: String) { self.submit_selected_handoff(request, None); }
     fn submit_selected_handoff(&mut self, request: String, mod_package: Option<String>) {
         self.cancel_dictation();
+        if self.phone.is_some() {
+            self.phone_send(request);
+            return;
+        }
         let previous_chat = self.chat.clone();
         let previous_lines = self.lines.clone();
         if let Err(error) = self.chat.enqueue(request.clone()) {
@@ -2823,11 +2828,12 @@ impl Agent {
                 } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
                     self.send_draft()
                 } else if key == Some(Press::Send) && edit.dictation.is_none() {
+                    if self.phone.is_some() { self.composer.typing=true; self.dirty=true; return; }
                     self.toggle_voice();
                     if self.home_session {
                         violet::home();
                     }
-                } else if key == Some(Press::Mic) {
+                } else if key == Some(Press::Mic) && self.phone.is_none() {
                     self.dictate()
                 } else if key == Some(Press::Plus) {
                     edit.attachment_menu = true

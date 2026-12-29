@@ -7,6 +7,10 @@ pub const IDS: [&str; 4] = ["local", "codex", "claude", "antigravity"];
 pub const REQUIRED_IDS: [&str; 2] = ["local", "codex"];
 pub fn label(id: &str) -> &'static str {
     match id {
+        "phone" => "ChatGPT · Phone",
+        "mac" => "Use Mac",
+        "account" => "ChatGPT account",
+        "new-phone" => "New chat",
         "local" => "Inkling",
         "bro" => "Unavailable",
         "codex" => "ChatGPT",
@@ -73,6 +77,18 @@ impl ModelPicker {
             pending: None,
             uncertain: false,
         }
+    }
+    fn local_option(id:&str)->ModelOption{
+        ModelOption{id:id.into(),available:true,reason:String::new(),models:vec![],model:None,level:None}
+    }
+    pub fn phone_menu(&mut self) {
+        self.options=["phone","mac","account","new-phone"].map(Self::local_option).to_vec();
+        self.selected=Some("phone".into());
+        self.ready=true;
+    }
+    fn models_include_phone(&self)->bool{self.options.iter().any(|o|o.id=="phone")}
+    pub fn offer_phone(&mut self) {
+        if !self.options.iter().any(|o|o.id=="phone") {self.options.insert(0,Self::local_option("phone"));}
     }
     pub fn disconnected(&mut self) {
         self.uncertain = self.pending.is_some() || self.uncertain;
@@ -243,8 +259,7 @@ impl ModelPicker {
         if self.options.is_empty() {
             return IDS.to_vec();
         }
-        IDS.iter()
-            .copied()
+        ["phone","mac","account","new-phone","local","codex","claude","antigravity"].into_iter()
             .filter(|id| self.options.iter().any(|o| o.id == *id))
             .collect()
     }
@@ -295,7 +310,7 @@ impl ModelPicker {
             let y = top + 44. + i as f32 * row_h;
             let option = self.options.iter().find(|option| option.id == *id);
             let available = self.ready && option.is_some_and(|option| option.available);
-            let title = label(id);
+            let title = if *id=="codex" && self.models_include_phone(){ "ChatGPT · Mac" } else {label(id)};
             if self.selected.as_deref() == Some(*id) {
                 fp::icon(cv, "check", 312., y + 4., 12., ink);
             }
@@ -362,6 +377,7 @@ impl super::Agent {
         if self.session.is_some() && self.models.receive(value) {
             // Picker failures belong to the open picker. Copying them into
             // the composer would hide a send error and survive dismissal.
+            if option_env!("VIOLET_CHATGPT_TRIAL")==Some("1"){self.models.offer_phone();}
             self.clear_model_wait_notice();
             self.dirty = true;
         }
@@ -377,6 +393,7 @@ impl super::Agent {
     pub(crate) fn invalidate_chat_models(&mut self) {
         self.clear_model_wait_notice();
         self.models.disconnected();
+        if option_env!("VIOLET_CHATGPT_TRIAL")==Some("1"){self.models.offer_phone();}
     }
     fn show_picker_error(&mut self, message: &str) {
         self.models.open = true;
@@ -417,7 +434,8 @@ impl super::Agent {
             self.models.open = false;
             self.models.error.clear();
             if let Some((id,model,level)) = choice {
-                if !self.chat.pending.is_empty() { self.show_picker_error("Wait for your messages to send."); }
+                if id=="phone" {self.phone_menu(&id);}
+                else if !self.chat.pending.is_empty() { self.show_picker_error("Wait for your messages to send."); }
                 else if self.session.is_none() { self.show_picker_error("Connect your Mac to choose a model."); }
                 else {
                     match self.models.choose_detail(&id,model.as_deref(),level.as_deref(),Instant::now()) {
@@ -438,6 +456,10 @@ impl super::Agent {
             if (20. ..340.).contains(&x) && (top + 44. ..rows_end).contains(&y) {
                 let index = ((y - top - 44.) / row_h) as usize;
                 if let Some(id) = visible.get(index) {
+                    if matches!(*id,"phone"|"mac"|"account"|"new-phone") {
+                        if self.models.selected.as_deref()!=Some(*id){self.phone_menu(id);}
+                        self.dirty=true;return true;
+                    }
                     if !self.chat.pending.is_empty() {
                         self.show_picker_error("Wait for your messages to send.");
                     } else if self.session.is_none() || !self.models.ready {

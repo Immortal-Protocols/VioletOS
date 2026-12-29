@@ -295,10 +295,12 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     if edit.dictation.is_some() {
         round_key(cv, MIC_X, tools_y, if mic { WHITE_PRESSED } else { WHITE }, "check", BLACK, mic, 1.);
     } else {
-        round_key(cv, MIC_X, tools_y, grey(mic), "mic", WHITE, mic, 1.);
+        if a.phone.is_none() {round_key(cv, MIC_X, tools_y, grey(mic), "mic", WHITE, mic, 1.);}
     }
     // the white key: sends what is written, or speaks; while you talk here it stops
     let glyph = if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
+        "arrow-up"
+    } else if a.phone.is_some() {
         "arrow-up"
     } else if talking(a) {
         "stop"

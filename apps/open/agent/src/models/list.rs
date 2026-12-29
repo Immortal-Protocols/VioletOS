@@ -137,7 +137,7 @@ impl ModelPicker {
                 continue;
             }
             let can = r.service.available && r.model.is_none_or(|m| m.usable);
-            let provider = label(&r.service.id);
+            let provider = if r.service.id=="codex" && self.models_include_phone() {"ChatGPT · Mac"} else {label(&r.service.id)};
             let title = r.model.map_or(provider, |m| m.name.as_str());
             let subtitle = if !can {
                 if r.service.reason.is_empty() {
