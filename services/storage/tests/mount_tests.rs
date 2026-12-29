@@ -102,12 +102,11 @@ pub fn test_root() -> crate::crypt::RootKey {
     crate::crypt::RootKey::new(&core::array::from_fn(|i| 0x40 + i as u8))
 }
 fn record(dev: &TestDisk) -> Option<(Place, bool)> {
-    let image = dev.image();
-    let s: [u8; 512] = image[RECORD * 512..RECORD * 512 + 512].try_into().unwrap();
+    let s: [u8; 512] = dev.bytes(RECORD * 512..RECORD * 512 + 512).try_into().unwrap();
     mount::parse(&s)
 }
 fn region(dev: &TestDisk, p: Place) -> Vec<u8> {
-    dev.image()[p.first as usize * 512..(p.first + p.count) as usize * 512].to_vec()
+    dev.bytes(p.first as usize * 512..(p.first + p.count) as usize * 512)
 }
 fn old_lock(dev: &TestDisk) {
     let mut s = Store::new(dev);
@@ -150,7 +149,7 @@ fn the_first_boot_places_the_volume_moves_the_old_files_in_and_says_so() {
     assert_eq!(record(&dev), Some((qemu, true)));
     assert_eq!(b.read(".lock"), Ok(b"old passcode".to_vec()));
     // The volume is where extent.rs says and nowhere else: through the shipped adapter.
-    let header = &dev.image()[extent::QEMU_FIRST * 512..extent::QEMU_FIRST * 512 + 24];
+    let header = &dev.bytes(extent::QEMU_FIRST * 512..extent::QEMU_FIRST * 512 + 24);
     assert_eq!(header, b"VioletOS data volume v1\n");
     b.put(".lock", b"new passcode");
     drop(b);
@@ -357,7 +356,7 @@ fn a_passcode_set_through_storage_is_needed_counted_and_changed_without_rewritin
     let k = setpin(&mut b, None, Some(secret(1)));
     assert!(k.state == crate::vfsproto::OPEN && k.pin_set && k.alnum && k.iterations == 1000 && k.salt == [3; 16]);
     assert!(!b.win[REPLY + KEYINFO..].windows(32).any(|w| w == secret(1)), "the secret is not left in the window");
-    let data = |dev: &TestDisk| dev.image()[(QEMU - 4096 + 16) * 512..].to_vec();
+    let data = |dev: &TestDisk| dev.bytes((QEMU - 4096 + 16) * 512..QEMU * 512);
     // The next boot: locked; the wrong secret counted; the right one opens it.
     let (mut c, why) = Boot::new(&dev, None);
     assert_eq!(why, "");
@@ -636,7 +635,7 @@ fn a_volume_under_a_lost_root_key_is_made_again_from_any_cut() {
                     let (mut b, why) = Boot::start(&d, Some(PART), mount::Root::OnDisk);
                     assert_eq!(why, "", "cut at {cut} of {ops}");
                     assert_eq!(b.read("old"), Err(ENOENT), "cut at {cut}");
-                    assert!(d.image()[mount::ROOT_SECTOR * 512..].starts_with(b"VioletOS root key v1\n"), "cut at {cut}: a key kept");
+                    assert!(d.bytes(mount::ROOT_SECTOR * 512..(mount::ROOT_SECTOR + 1) * 512).starts_with(b"VioletOS root key v1\n"), "cut at {cut}: a key kept");
                     assert_eq!(record(&d), Some((PART, true)), "cut at {cut}");
                 }
             });
