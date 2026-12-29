@@ -5,7 +5,7 @@ Branch: work/phone-git-probe. Only SGL3, direct device tools. Preserve account, 
 
 ## Current state
 
-- Physical SGL3 temporary lab20, USB session 6405009176771 at 0x05100000, Home, signed in. Python counter qaorbit at seven, three durable Git commits. C qacnext and Rust qarustnext launched and responded to touch.
+- Physical SGL3 normal32 RAM build, session 6731777883815 at 0x05100000, signed in. Normal test-prompt mode is off. Orbit qaorbit8/history6; C qacnext7/history7; Rust qarustnext8/history5. Only disposable QA projects changed. Both installed Violet slots untouched; active A and both recorded successful/bootable.
 - Parser, source ownership, Python Git, C and Rust integration committed locally through 10dd84b9. No merge/push. Native Tools package contains verified C/Rust assets, initially provisioned by Mac USB; generated app compile/package/install ran on phone.
 
 ## Active order
@@ -125,3 +125,26 @@ Current action: build-only artifact evidence is complete; all installation gates
 - Physical unchanged lab26 signed-in readback confirms Rust5/C7/Python4 Git versions. Lab27 coherent temporary image now healthy (USBsession6620676821046), account retained. App-model actual signed-in chat creation test in progress. Original lab25 and coherent lab27 artifacts/receipts preserved.
 
 - Coherent full existing host integration suite passes both page sizes: see build/native-chat/coherent-all-integration.log (all active tests, two pre-existing ignored per run). No new CI/QEMU suite.
+
+- Real full-slot test: new Model Help install refused cleanly at30 apps; same-project Orbit update succeeded at full capacity preserving count8/footer. Ask raised trusted llm consent; USB refused protected screen/input as designed. Physical owner approval is required for live installed-app inference, no bypass. Request timed out without approval; other safe work continues.
+
+- Normal-image durable text exchange completed on lab28 (marker copper meadow), no storage warning; source fea3a411 passes301 active Agent tests. Next temporary boot uses documented marked nonrelease USB-prompt bench image, expressly authorized for disposable test-app approvals only, then restores preserved normal lab28 image. No credential/passcode screens or slot writes.
+
+- Physical installed-app route: Orbit Ask returned forty two before Agent UI opened after boot; sourced Rust lookup matches official manifest; marker isolation returns unknown, public-source AST confirms no marker embedded and one model API call. Durable Agent exchange/recall survives temporary reboot. New per-app LLM switch and shared accurate prompt wording pass127 Settings tests / compositor164+176 tests (helper); live revoke/reask pending.
+- Physical offline Cargo from read-only preinstalled QA tools: first17.855s, warm7.025s, fresh workspaces; exact359048byte program matches emulator. Phone packaged capless same-nativeaudit candidate; no auto-install or mutable execution. Shipping tool provisioning and model-facing multi-file/Cargo orchestration remain distinct gaps.
+
+- Installed-app permission lifecycle proven on physical marked bench: allowed state shown, Off blocks new request, On reasks, explicit Deny denies, reset/reask/Allow completes real model reply. App Search’s actual web_search_call=true captured via boolean-only trace and sourced current result independently matched. Active in-flight permission cancellation remains open source gap.
+- Cargo exact phone candidate export/full hash verified; unchanged same-slot installer transport then phone read-only program execution prints CARGO-LOCAL-DEP-PASS42. Mac did no compilation/repackaging, but final installer transport was host-driven (not signed-in chat orchestration).
+- Normal non-test temporary lab31 restored healthy on verified SGL3, USBsession6676019986864, usb_test_image0, no faults. QA trace/Cargo hook removed from source and normal image. Sign-in/app/data checks continuing; no slot writes or credentials handling.
+
+- Normal31 Rust failure/recovery/cancel completed: actual unclosed-delimiter error, subsequent unchanged existing qarustnext builds and offers correct Install, Cancel preservesRust5/C7/Python6 versions; qaerrorrust absent from saved projects. New chat cleared old marker context. Ambiguous target and explicit open checks continue.
+
+## Latest normal32 / OS readiness
+
+- Normal32 (997ab908) temporary boot passed. Exact recovery boot SHA0e80873f...0d1bd preserved. Ordinary signed-in chat retained; no action offer replayed. Fresh `open counter` still produced local canned not-found rather than clarification. Source confirms open_app dispatch leaves the model before UI exact-match validation, so a prompt-only instruction is insufficient. This remains a real targeting gap; no fuzzy selection added.
+- Read-only Settings Updates reports system security version1 and unavailable update storage. Board source intentionally rejects OTA from a RAM image whose FGIMAGE1 does not match the installed active slot. This is expected and must not be bypassed.
+- Owner key-ID3 manifest carries its own public key, approved physically per manifest. Production signing key access or fixed owner-key enrollment is not a fundamental blocker. Current note artifact is unsigned and on-phone signing/handoff is not implemented.
+- Read-only installed-slot audit attempted; host pkg-config/libusb input was missing before the diagnostic boot. Exact normal32 restored healthy (session6726269587270). No slot reads/writes or raw data export. Resolving cached USB_ROOT; actual installed A/B hashes remain unknown. Detailed gates: evidence os-mod-research/READINESS.md.
+- Combined atomic/incbin SDK is frozen off-phone:521011200B SHA180fc61890a84f8318f21a7df1179844ddaec44fcbbd08903a905525d4e86d56. Component atomic and incbin guest proofs pass individually. Combined normal emulator install hit Storage write failures before compiler tests, so combined package is not claimed tested. Old proven std SDK remains installed on SGL3.
+
+- OS read-only inventory completed. Dedicated Violet data ownership; UFS bootLUN1; flags unchanged Aactive/bothsuccessful/bothbootable. Both96MiB boot partitions backed up without private-data reads. Valid self-hashed A security1/payload19,017,728B SHA c96e98d5...63e2dd; B security19/payload18,956,288B SHA a419bed3...113568. From installed A, OTA would replace distinct B19. Exact normal32 restored healthy session6731777883815. Public receipt os-mod-research/slot-image-identities.json; full readiness report updated. Fresh installed-fallback boot and signature/build integration remain unproven; no slot writes.
