@@ -10,8 +10,9 @@ enum West3DPhoneBuild {
 
     static func verifyRecipe(in repo: URL) throws {
         for (path, expected) in [
-            ("tools/agent_build.py", "3cf096c67dd79d64fbdcaa4d97275e28375132960d568ce89ab524e7a022e08e"),
-            ("tools/west3d_build.py", "d120155cb505b4bccd9a610f57e2827447ee8752db9c667e55dc3cd29efd5c90")
+            ("tools/agent_build.py", "b0053970bcb2f546b781af44d096d0f662a2530815c19cbafcf520e723a994ec"),
+            ("tools/violet_symbols.py", "a0227cae04b2a811f15cfd0df9cb4048698e00316b1d36e9bc5f7e676a6df252"),
+            ("tools/west3d_build.py", "60cc343faf02fe1e9ecbd18cc60a182f0273928e9bfeb2a1f7d9f456cb1f82ca")
         ] {
             let file = repo.appendingPathComponent(path)
             guard file.resolvingSymlinksInPath().path == file.path,

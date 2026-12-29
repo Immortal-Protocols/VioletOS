@@ -33,6 +33,7 @@ SKIP_DIRS = frozenset({
     "test",
     "tests",
     "target",
+    ".violet-symbols",
     ".pytest_cache",
 })
 # Source trees copied from apps/ and tools/agent-example also drop developer build
