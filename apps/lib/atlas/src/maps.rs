@@ -857,6 +857,7 @@ impl Maps {
         };
         measure!(GROUPS, self.gathering.decide(decided_at, self.layer, chosen.as_deref(), &self.spots));
         let ease = gather::ease(dt);
+        let bottom = self.tray_top();
         for group in self.gathering.groups() {
             let (gx, gy) = cam.to_px(group.x, group.y);
             let cy = gy - TOP;
@@ -870,8 +871,16 @@ impl Maps {
             let count = group.members.len();
             // New arrivals join the existing disc where it is in flight.
             let prior = group.members.iter().find_map(|&m| self.glides.get(&self.shown[m]).copied());
+            // The margin keeps glides alive across a pan. Start the entrance
+            // only when the marker reaches the visible map. Never charge time
+            // spent loading a snapshot to a group that did not exist last frame.
+            let radius = gather::radius(count) as f32;
+            let visible = gx + radius > 0. && gx - radius < WIDTH
+                && gy + radius > TOP && gy - radius < bottom;
             let mut label = prior.map_or_else(|| crate::transition::Blend::new(count, self.online.showing), |g| g.label);
-            moving |= label.advance(count, dt);
+            if visible || label.opacity() > 0. {
+                moving |= label.advance(count, if prior.is_some() { dt } else { 0. });
+            }
             let mut centre = (0., 0.);
             let mut members = Vec::with_capacity(count);
             for &member in &group.members {
@@ -887,7 +896,7 @@ impl Maps {
                 members.push((site, px, py));
             }
             let (x, y) = if many { cam.to_px(centre.0 / count as f64, centre.1 / count as f64) } else { (gx, gy) };
-            self.seen.push(Seen { x, y, members, radius: gather::radius(group.members.len()) as f32 });
+            self.seen.push(Seen { x, y, members, radius });
         }
         moving
     }
@@ -1784,6 +1793,33 @@ mod tests {
             maps.up(x, y + 80., start + Duration::from_millis(100));
             assert!(!maps.styles_open && maps.panned);
         }
+    }
+
+    #[test]
+    fn new_cluster_starts_at_the_edge_and_survives_a_slow_frame() {
+        let mut maps = town();
+        let mut a = maps.sites[maps.shown[0]].place.clone();
+        a.point = HOME;
+        let mut b = a.clone();
+        b.point.lon += 0.0003;
+        let now = Instant::now();
+        maps.place(vec![], HOME);
+        maps.advance(now);
+        maps.online.showing = true;
+        maps.refresh_pins(vec![a.clone(), b.clone()], HOME);
+        let z = maps.camera().z;
+        maps.vx.set((-230. / z) as f32);
+        maps.advance(now + Duration::from_millis(300));
+        maps.advance(now + Duration::from_millis(500));
+        assert_eq!(maps.glides[&0].label.opacity(), 0.);
+        maps.vx.set(0.);
+        assert!(maps.advance(now + Duration::from_millis(800)));
+        let first = maps.glides[&0].label.opacity();
+        assert!(first <= 0.125);
+        maps.refresh_pins(vec![b, a], HOME);
+        maps.advance(now + Duration::from_millis(1100));
+        let next = maps.glides[&0].label.opacity();
+        assert!(next > first && next <= first + 0.125);
     }
 
     #[test]
