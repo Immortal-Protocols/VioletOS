@@ -8,7 +8,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicU8, Ordering},
-        mpsc, Arc, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -38,20 +38,11 @@ impl Turn {
             .name("ptt".into())
             .spawn(move || {
                 let result = record(&capture).and_then(|pcm| {
-                    static MODELS: OnceLock<tinyasr::Models> = OnceLock::new();
-                    if MODELS.get().is_none() {
-                        let t = Instant::now();
-                        let models = load(Path::new("/data"))?;
-                        let _ = MODELS.set(models);
-                        println!(
-                            "agent: speech models loaded in {} ms",
-                            t.elapsed().as_millis()
-                        );
-                    }
+                    let models = models()?;
                     if capture.load(Ordering::Acquire) != RELEASED {
                         return Err("Cancelled");
                     }
-                    recognize(MODELS.get().ok_or(MODEL)?, &pcm)
+                    recognize(models, &pcm)
                 });
                 let _ = tx.send(result);
             })
@@ -71,6 +62,27 @@ impl Turn {
         }
     }
 }
+// Load once on the first successful mic open. Only workers can wait on
+// this lock. A cancelled turn and the next turn share any load in progress,
+// and a missing or damaged model can be replaced without restarting Agent.
+static MODELS: OnceLock<tinyasr::Models> = OnceLock::new();
+fn models() -> Result<&'static tinyasr::Models> {
+    static LOAD: Mutex<()> = Mutex::new(());
+    if let Some(models) = MODELS.get() {
+        return Ok(models);
+    }
+    let _guard = LOAD.lock().map_err(|_| MODEL)?;
+    if MODELS.get().is_none() {
+        let t = Instant::now();
+        let models = load(Path::new("/data"))?;
+        let _ = MODELS.set(models);
+        println!(
+            "agent: speech models loaded in {} ms",
+            t.elapsed().as_millis()
+        );
+    }
+    MODELS.get().ok_or(MODEL)
+}
 fn mic_error(e: std::io::Error) -> &'static str {
     if crate::voice::is_permission_denied(&e) {
         "Allow microphone access in Settings."
@@ -84,6 +96,14 @@ fn record(state: &AtomicU8) -> Result<Vec<f32>> {
         .custom_flags(libc::O_NONBLOCK)
         .open("/dev/violet/mic")
         .map_err(mic_error)?;
+    if MODELS.get().is_none() {
+        // A failed spawn falls back to loading on the recording worker at release.
+        let _ = std::thread::Builder::new()
+            .name("asr-load".into())
+            .spawn(|| {
+                let _ = models();
+            });
+    }
     let mut pcm = Vec::with_capacity(MAX);
     let mut bytes = [0u8; 4096];
     let start = Instant::now();
