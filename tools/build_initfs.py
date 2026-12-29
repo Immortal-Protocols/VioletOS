@@ -852,7 +852,7 @@ def refresh_python_api(files):
     """The cached interpreter can predate the SDK used by the Mac app builder."""
     if "bin/python3" not in files:
         return
-    for module in ("violet", "violet_gpu"):
+    for module in ("violet", "violet_gpu", "violet_list"):
         files[f"lib/python3.12/{module}.py"] = ((ROOT / f"apps/lib/python/{module}.py").read_bytes(), 0o100644)
         for name in list(files):
             if name.startswith(f"lib/python3.12/__pycache__/{module}.") and name.endswith(".pyc"):
