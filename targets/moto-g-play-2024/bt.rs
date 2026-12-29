@@ -41,8 +41,6 @@ const PACK: usize = 0xc778_0000;
 const PACK_SIZE: usize = 0x8_0000;
 
 const LINGER_MS: u32 = 15_000;
-/// How long a start waits for an address of this phone's own.
-const ADDRESS_MS: u32 = 30_000;
 
 extern "C" {
     /// Votes the I/O supply only Bluetooth needs (wlan/power.inc). The other
@@ -101,6 +99,12 @@ fn tx_byte(at: u32) -> u8 {
     unsafe { ((TX + (at % TX_SIZE) as usize) as *const u8).read_volatile() }
 }
 
+fn wlan_mac() -> [u8; 6] {
+    let mut mac = [0; 6];
+    unsafe { fg_driver_mac(mac.as_mut_ptr()) };
+    mac
+}
+
 /// The controller's address: the one Motorola gave this unit, which the
 /// bootloader states (wlan/bt_address.h). The NVM's is the same on every
 /// phone, and a headset would take two phones for one. Without it, Wi-Fi's
@@ -112,8 +116,7 @@ fn address() -> Option<[u8; 6]> {
     if given[..4] == *b"BTA1" {
         return given[4..10].try_into().ok();
     }
-    let mut mac = [0u8; 6];
-    unsafe { fg_driver_mac(mac.as_mut_ptr()) };
+    let mut mac = wlan_mac();
     if mac == [0; 6] || mac == [0xff; 6] {
         return None;
     }
@@ -220,7 +223,9 @@ impl State {
         if get(3) != 0 {
             self.idle = None;
             let since = *self.asked.get_or_insert(now);
-            if address().is_some() || now.wrapping_sub(since) >= ADDRESS_MS {
+            // A factory Bluetooth address is available before the shared
+            // chip is ready. WMI publishes its MAC on successful init.
+            if qca::can_power_on(wlan_mac(), now.wrapping_sub(since)) {
                 self.chip.power_on(&mut self.uart);
             }
         } else {

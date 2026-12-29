@@ -17,6 +17,13 @@
 //! In-band sleep (IBS) stays off: the controller then never sleeps while it
 //! is powered, so bt.rs powers it off when nothing uses it.
 
+/// Keep the Bluetooth off/on pulses out of WLAN firmware startup on
+/// the shared WCN39xx. No scan or association is required. Retain the
+/// independent Bluetooth fallback if WLAN never becomes ready.
+pub fn can_power_on(wlan_mac: [u8; 6], waited_ms: u32) -> bool {
+    (wlan_mac != [0; 6] && wlan_mac != [0xff; 6]) || waited_ms >= 30_000
+}
+
 pub const RESET: u16 = 0x0c03;
 const READ_ADDR: u16 = 0x1009;
 const READ_VERSION: u16 = 0x1001;
