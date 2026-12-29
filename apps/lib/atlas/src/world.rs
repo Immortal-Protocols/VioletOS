@@ -54,6 +54,22 @@ pub struct Place {
     pub point: Point,
 }
 
+/// A point of the map with its place on the ground (metres east and north of the origin).
+#[derive(Clone)]
+pub struct Site {
+    pub place: Place,
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Site {
+    pub fn new(place: Place, origin: Point) -> Self {
+        let (x, y) = offset(origin, place.point);
+        Self { id: place.id(), place, x, y }
+    }
+}
+
 /// The layers of the map, as Lastbook has them: (its key in the design's data, its name,
 /// the figure of a kind that has none of its own).
 pub const LAYERS: [(&str, &str); 5] = [

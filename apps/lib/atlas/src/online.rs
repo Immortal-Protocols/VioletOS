@@ -10,7 +10,7 @@ use super::{
     ground::{Ground, Tones},
     tiles::Cache,
     vector::{self, Tile},
-    world::Place,
+    world::Site,
 };
 pub use layers::Budget;
 use std::{
@@ -66,7 +66,7 @@ pub enum Update {
     Base(Frame),
     Margin(Arc<Ground>),
     Streets(Ground),
-    Pins(Vec<Place>),
+    Pins(Vec<Site>),
 }
 
 struct Prediction {

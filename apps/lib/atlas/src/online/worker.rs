@@ -224,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_has_no_ui_channel_and_stopping_preserves_decoded_tiles() {
+    fn prefetch_cannot_publish_pins_and_stopping_preserves_decoded_tiles() {
         let _lock = crate::worn();
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
         let (mut worker, _jobs) = Worker::channels();

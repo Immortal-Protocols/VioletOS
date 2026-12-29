@@ -4,7 +4,7 @@ use crate::{
     ground::Ground,
     online::{layers, Update, View},
     vector::{self, Tile},
-    world::{Place, Scene},
+    world::{Scene, Site},
 };
 use std::sync::Arc;
 use violet::location::Point;
@@ -69,7 +69,7 @@ fn cost(g: &Ground) -> usize {
 }
 struct Annotations {
     streets: layers::Layer<Ground>,
-    pins: layers::Layer<Vec<Place>>,
+    pins: layers::Layer<Vec<Site>>,
 }
 impl Default for Annotations {
     fn default() -> Self {
@@ -208,17 +208,25 @@ impl Memory {
                     return None;
                 }
                 let mut scene = decoder.decode(part.tile, &part.overlays.pins)?;
-                let pins = std::mem::take(&mut scene.places);
+                // This cache is scoped to the projection and source revision.
+                // Project and identify places once, before publishing a snapshot.
+                let pins: Vec<_> = scene
+                    .places
+                    .drain(..)
+                    .map(|p| Site::new(p, view.origin))
+                    .collect();
                 decoder.recycle(scene);
-                let bytes = pins.capacity() * std::mem::size_of::<Place>()
+                let bytes = pins.capacity() * std::mem::size_of::<Site>()
                     + pins
                         .iter()
-                        .map(|p| p.kind.capacity() + p.name.capacity())
+                        .map(|p| {
+                            p.id.capacity() + p.place.kind.capacity() + p.place.name.capacity()
+                        })
                         .sum::<usize>();
                 Some((pins, bytes))
             }) {
                 for p in pins.iter() {
-                    if seen.insert(p.id()) {
+                    if seen.insert(p.id.clone()) {
                         places.push(p.clone());
                     }
                     if places.len() == 1024 {
@@ -337,7 +345,16 @@ mod tests {
                 || true,
                 |update| match update {
                     Update::Streets(g) => labels = Some(g.parts[0].1.clone()),
-                    Update::Pins(p) => ids.extend(p.iter().map(Place::id)),
+                    Update::Pins(p) => {
+                        for site in p {
+                            assert_eq!(
+                                (site.x, site.y),
+                                crate::world::offset(view.origin, site.place.point)
+                            );
+                            assert_eq!(site.id, site.place.id());
+                            ids.push(site.id);
+                        }
+                    }
                     _ => panic!("unexpected base update"),
                 },
             );

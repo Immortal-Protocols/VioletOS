@@ -26,6 +26,24 @@ cargo test --release --manifest-path apps/Cargo.toml -p atlas how_long_the_groun
 5. [Map layers](src/maps/layers.rs) draw the latest accepted data. Measure
    the individual passes before attributing a slow frame to tile fetching.
 
+## Checking a pan across tile boundaries
+
+- Once visible detail and annotations arrive, the planner looks up to 600 ms
+  ahead along a drag, capped at 240 logical pixels. It selects at most three
+  extra detail tiles per prediction. The source also plans overview coverage.
+  Changing direction replaces the prediction. A real view always takes priority.
+- The worker sends predicted geometry on a separate channel. The raster cache
+  accepts it only if every visible part still has the same bounds and identity.
+  This lets the existing grid paint past the edge without changing the visible
+  place list, search results or selected marker.
+- During a drag or coast, each poll permits one uncached annotation tile.
+  Permits do not accumulate. The source caches projected places and their IDs
+  with the tile. The UI carries motion across snapshots by matching these IDs.
+- Compare the first trip east from Dam Square on a fresh disk with a repeat.
+  Track a street as it crosses the right edge, then a cluster as it enters.
+  The cluster fade starts on screen and counts at most 20 ms per frame
+  toward its 160 ms duration, even after a slow tile or display update.
+
 ## Repeatable layer measurements
 
 The replay uses the bundled Berlin data and a 720 × 1600 surface. It samples

@@ -20,8 +20,8 @@ missing areas automatically. Denying it leaves installed maps and valid saved
 tiles available. Change the answer in Settings under Privacy.
 
 The provider and CDN receive the IP address and can infer the viewed area
-from tile requests. This includes coarse coverage near the viewport and
-along long camera moves. See the provider's [privacy notice](https://openfreemap.org/privacy/)
+from tile requests. These can include nearby detail tiles ahead of a swipe
+and overview tiles around the screen and along long camera moves. See the provider's [privacy notice](https://openfreemap.org/privacy/)
 and [terms](https://openfreemap.org/tos/).
 
 ## Loading and limits
@@ -29,8 +29,10 @@ and [terms](https://openfreemap.org/tos/).
 Maps reads the versioned HTTPS template from [TileJSON](https://tiles.openfreemap.org/planet).
 It selects visible XYZ tiles up to zoom 14 and scales the same geometry above
 that zoom. A broad view can load overview tiles first. At street scale, detail
-takes priority over warming adjacent coarse coverage. The app can reuse an
-in-flight tile after a pan. It cancels obsolete transfers and rejects stale
+takes priority over warming adjacent coarse coverage. Once the current
+view is complete, a swipe can load up to three more detail tiles and their
+overview coverage per prediction. They share the same download limits.
+The app can reuse an in-flight tile after a pan. It cancels obsolete transfers and rejects stale
 frames. Leaving the foreground stops new requests. A request already in
 progress may finish.
 

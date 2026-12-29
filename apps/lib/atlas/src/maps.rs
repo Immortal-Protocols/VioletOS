@@ -126,14 +126,6 @@ const RESULTS: usize = 24;
 /// Places are read once, this far about where the map was opened.
 const REGION: f64 = 30_000.0;
 
-/// A point of the map with its place on the ground (metres east and north of the origin).
-pub struct Site {
-    pub place: Place,
-    pub id: String,
-    pub x: f64,
-    pub y: f64,
-}
-
 /// A group in view this frame: its middle on the screen and its places with theirs.
 struct Seen {
     x: f32,
@@ -390,10 +382,10 @@ impl Maps {
 
     // Online snapshots reorder sites. Carry only visible motion across the
     // replacement, by stable place identity, within this ground coordinate frame.
-    fn refresh_pins(&mut self, places: Vec<Place>, origin: Point) {
+    fn refresh_pins(&mut self, sites: Vec<Site>, origin: Point) {
         let mut previous: std::collections::HashMap<_, _> = self.glides.drain()
-            .map(|(i, glide)| (self.sites[i].id.clone(), glide)).collect();
-        self.place(places, origin);
+            .map(|(i, glide)| (std::mem::take(&mut self.sites[i].id), glide)).collect();
+        self.set_sites(sites, origin);
         for (i, site) in self.sites.iter().enumerate() {
             if let Some(glide) = previous.remove(&site.id) {
                 self.glides.insert(i, glide);
@@ -403,20 +395,19 @@ impl Maps {
 
     /// Lay the places of the map set on the ground about an origin.
     pub fn place(&mut self, places: Vec<Place>, origin: Point) {
+        let sites = places.into_iter().map(|p| Site::new(p, origin)).collect();
+        self.set_sites(sites, origin);
+    }
+
+    fn set_sites(&mut self, mut sites: Vec<Site>, origin: Point) {
         self.origin = Some(origin);
-        self.sites.clear();
         self.names.clear();
-        for place in places {
-            let (x, y) = offset(origin, place.point);
-            if place.settlement() {
-                if self.online.showing {
-                    self.sites.push(Site { id: place.id(), place: place.clone(), x, y });
-                }
-                self.names.push((place, x, y));
-            } else {
-                self.sites.push(Site { id: place.id(), place, x, y });
-            }
-        }
+        sites.retain(|site| {
+            if !site.place.settlement() { return true; }
+            self.names.push((site.place.clone(), site.x, site.y));
+            self.online.showing
+        });
+        self.sites = sites;
         self.picked = None;
         self.glides.clear();
         self.gathering.forget();
@@ -552,7 +543,7 @@ impl Maps {
             Budget::Paused
         };
         let Some(update) = self.online.poll(budget) else { return false };
-        let places = match update {
+        let sites = match update {
             Update::Margin(ground) => {
                 return self.tiles.as_mut().is_some_and(|cache| cache.extend_margin(&self.ground, ground));
             }
@@ -584,14 +575,14 @@ impl Maps {
                 self.online.streets = streets;
                 return self.online.showing;
             }
-            Update::Pins(places) => places,
+            Update::Pins(sites) => sites,
         };
-        if !self.online.showing && places.is_empty() {
+        if !self.online.showing && sites.is_empty() {
             return self.sites.is_empty();
         }
         let chosen = self.picked.map(|i| self.sites[i].id.clone());
-        self.online.showing = !self.ground.is_empty() || !places.is_empty();
-        self.refresh_pins(places, origin);
+        self.online.showing = !self.ground.is_empty() || !sites.is_empty();
+        self.refresh_pins(sites, origin);
         if let Some(id) = chosen {
             self.picked = self.sites.iter().position(|s| s.id == id);
             if self.picked.is_none() { self.pick(None, false); }
@@ -1807,6 +1798,10 @@ mod tests {
         }
     }
 
+    fn snapshot(places: Vec<Place>) -> Vec<Site> {
+        places.into_iter().map(|p| Site::new(p, HOME)).collect()
+    }
+
     #[test]
     fn new_cluster_starts_at_the_edge_and_survives_a_slow_frame() {
         let mut maps = town();
@@ -1818,7 +1813,7 @@ mod tests {
         maps.place(vec![], HOME);
         maps.advance(now);
         maps.online.showing = true;
-        maps.refresh_pins(vec![a.clone(), b.clone()], HOME);
+        maps.refresh_pins(snapshot(vec![a.clone(), b.clone()]), HOME);
         let z = maps.camera().z;
         maps.vx.set((-230. / z) as f32);
         maps.advance(now + Duration::from_millis(300));
@@ -1828,7 +1823,7 @@ mod tests {
         assert!(maps.advance(now + Duration::from_millis(800)));
         let first = maps.glides[&0].label.opacity();
         assert!(first <= 0.125);
-        maps.refresh_pins(vec![b, a], HOME);
+        maps.refresh_pins(snapshot(vec![b, a]), HOME);
         maps.advance(now + Duration::from_millis(1100));
         let next = maps.glides[&0].label.opacity();
         assert!(next > first && next <= first + 0.125);
@@ -1848,13 +1843,13 @@ mod tests {
         maps.advance(now);
         let x = maps.seen[0].x;
         maps.online.showing = true;
-        maps.refresh_pins(vec![c.clone(), b.clone(), a.clone()], HOME);
+        maps.refresh_pins(snapshot(vec![c.clone(), b.clone(), a.clone()]), HOME);
         maps.advance(now + Duration::from_millis(32));
         let target = maps.camera().to_px(maps.gathering.groups()[0].x, 0.).0;
         assert!(x < maps.seen[0].x && maps.seen[0].x < target);
         let label = maps.glides[&0].label;
         assert_eq!((label.from, label.to), (Some(2), 3));
-        maps.refresh_pins(vec![a, b, c], HOME);
+        maps.refresh_pins(snapshot(vec![a, b, c]), HOME);
         maps.advance(now + Duration::from_millis(64));
         assert!(maps.glides[&0].label.weight > label.weight);
     }
