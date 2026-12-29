@@ -42,6 +42,7 @@ const RETRY: Rect = Rect::new(510, ACTION.y0, 684, ACTION.y1);
 enum Update {
     Login(Result<()>),
     Delta(conversation::Ticket, String),
+    Tool(conversation::Ticket),
     Reply(conversation::Ticket, Result<responses::Reply>, Option<String>),
     Logout(Result<()>),
     OsTried(std::result::Result<String, String>),
@@ -320,7 +321,7 @@ impl Page {
                     if count==1 {timing::at("first_delta",last,s.len());}
                 }
                 let _ = tx.send(Update::Delta(ticket, s.into()));
-            });
+            }, || { let _ = tx.send(Update::Tool(ticket)); });
             if tracing {
                 if count>0 { timing::at("last_delta",last,count); }
                 timing::mark("reply_ready",count);
@@ -373,6 +374,7 @@ impl Page {
     }
     fn update(&mut self, event: Update) {
         match event {
+            Update::Tool(_) => return,
             Update::Delta(ticket, s) => {
                 if !self.conversation.accepts(ticket) { return; }
                 self.partial.push_str(&s);

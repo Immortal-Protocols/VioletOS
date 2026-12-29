@@ -6,7 +6,7 @@ use std::{
     io::Write,
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc, Arc, OnceLock,
     },
     time::Instant,
@@ -37,16 +37,33 @@ fn sentence(text: &str) -> Option<&str> {
     }
 }
 
+// Opening the first output and withdrawing permission race on different threads.
+// Exactly one wins. Once any words may have played, never replay a revised answer.
+const READY: u8 = 0;
+const EARLY: u8 = 1;
+const CONFIRMED: u8 = 2;
+const WITHDRAWN: u8 = 3;
 struct Pending {
-    confirm: mpsc::Sender<(String, bool)>,
+    candidate: String,
+    confirm: mpsc::Sender<String>,
+    gate: Arc<AtomicU8>,
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<()>>,
+}
+
+impl Pending {
+    fn withdraw(self) -> bool {
+        let audible = self.gate.swap(WITHDRAWN, Ordering::AcqRel) == EARLY;
+        self.cancel.store(true, Ordering::Release);
+        audible
+    }
 }
 
 fn speculate<W: Write>(
     synth: &Synth,
     candidate: String,
-    confirmation: mpsc::Receiver<(String, bool)>,
+    confirmation: mpsc::Receiver<String>,
+    gate: &AtomicU8,
     stopped: &AtomicBool,
     open: impl FnOnce() -> Option<W>,
 ) -> Result<()> {
@@ -55,49 +72,55 @@ fn speculate<W: Write>(
     }
     super::timing::mark("spec_start", candidate.len());
     super::timing::mark("synth_start", candidate.len());
-    // The existing bounded decoder queue absorbs early audio without opening
-    // an output. Drop and join it here, off the UI thread, on any mismatch.
-    let draft = synth
-        .stream(&candidate)
-        .ok()
-        .filter(|s| s.sample_rate() == 24_000);
-    let Ok((text, is_text)) = confirmation.recv() else {
-        return Ok(());
-    };
-    if stopped.load(Ordering::Acquire) {
-        return Ok(());
+    let mut stream = synth.stream(&candidate).map_err(|_| FAILED)?;
+    if stream.sample_rate() != 24_000 {
+        return Err(FAILED);
     }
-    if is_text && sentence(&text) == Some(candidate.as_str()) {
-        if let Some(mut stream) = draft {
-            super::timing::mark("spec_confirm", candidate.len());
-            let mut rest = Some(text[candidate.len()..].trim_start()).filter(|s| !s.is_empty());
-            let blocks = std::iter::from_fn(move || {
-                if let Some(block) = stream.next() {
-                    return Some(block.map_err(|_| FAILED));
-                }
-                let tail = rest.take()?;
-                if stopped.load(Ordering::Acquire) {
-                    return None;
-                }
-                match synth.stream(tail) {
-                    Ok(next) if next.sample_rate() == 24_000 => stream = next,
-                    _ => return Some(Err(FAILED)),
-                }
-                Some(stream.next().and_then(|p| p.ok()).ok_or(FAILED))
-            });
-            return pump(blocks, stopped, open);
+    let mut waiting = true;
+    let blocks = std::iter::from_fn(move || {
+        if let Some(block) = stream.next() {
+            return Some(block.map_err(|_| FAILED));
         }
-    } else {
-        drop(draft);
-    }
-    speak(synth, &text, stopped, open)
+        if !std::mem::take(&mut waiting) {
+            return None;
+        }
+        // Only the producer waits for the suffix. On output failure the consumer
+        // signals stopped before joining us, even if the network is silent.
+        let tail = loop {
+            if stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            match confirmation.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(t) => break t,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        };
+        if tail.is_empty() || stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        match synth.stream(&tail) {
+            Ok(next) if next.sample_rate() == 24_000 => stream = next,
+            _ => return Some(Err(FAILED)),
+        }
+        Some(stream.next().and_then(|p| p.ok()).ok_or(FAILED))
+    });
+    pump(blocks, stopped, || {
+        match gate.compare_exchange(READY, EARLY, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => super::timing::mark("early_playback", candidate.len()),
+            Err(CONFIRMED) => (),
+            _ => return None,
+        }
+        open()
+    })
 }
-
 #[derive(Default)]
 pub(super) struct Playback {
     pub(super) waiting: Option<Ticket>,
     cache: Arc<OnceLock<Result<Synth>>>,
     pending: Option<Pending>,
+    final_only: bool,
+    suppress: bool,
     active: Option<(Arc<AtomicBool>, mpsc::Receiver<Result<()>>)>,
 }
 impl Playback {
@@ -125,8 +148,10 @@ impl Playback {
     }
     pub(super) fn stop(&mut self) {
         self.waiting = None;
+        self.final_only = false;
+        self.suppress = false;
         if let Some(p) = self.pending.take() {
-            p.cancel.store(true, Ordering::Release);
+            p.withdraw();
         }
         if let Some((cancel, _)) = self.active.take() {
             cancel.store(true, Ordering::Release);
@@ -139,8 +164,28 @@ impl Playback {
         self.waiting = None;
         true
     }
+    pub(super) fn invalidate(&mut self, ticket: Ticket) {
+        if self.waiting != Some(ticket) {
+            return;
+        }
+        self.final_only = true;
+        if let Some(p) = self.pending.take() {
+            self.suppress = p.withdraw();
+            super::timing::mark("spec_withdraw", self.suppress as usize);
+        }
+    }
     pub(super) fn prepare(&mut self, ticket: Ticket, partial: &str) {
-        if self.waiting != Some(ticket) || self.pending.is_some() || partial.len() > 512 {
+        if self.waiting != Some(ticket) || self.final_only {
+            return;
+        }
+        if let Some(p) = &self.pending {
+            // A delta may stop immediately after punctuation or a single space.
+            if sentence(partial) != Some(&p.candidate) && partial.trim_end() != p.candidate {
+                self.invalidate(ticket);
+            }
+            return;
+        }
+        if partial.len() > 512 {
             return;
         }
         let Some(line) = sentence(partial) else {
@@ -150,6 +195,9 @@ impl Playback {
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
         let cache = self.cache.clone();
+        let gate = Arc::new(AtomicU8::new(READY));
+        let permit = gate.clone();
+        let line = candidate.clone();
         let (confirm, confirmation) = mpsc::channel();
         let (tx, result) = mpsc::channel();
         if std::thread::Builder::new()
@@ -158,8 +206,9 @@ impl Playback {
                 let _ = tx.send(cached(&cache).and_then(|synth| {
                     speculate(
                         synth,
-                        candidate,
+                        line,
                         confirmation,
+                        &permit,
                         &stopped,
                         crate::voice::open_audio,
                     )
@@ -168,6 +217,8 @@ impl Playback {
             .is_ok()
         {
             self.pending = Some(Pending {
+                candidate,
+                gate,
                 confirm,
                 cancel,
                 result,
@@ -175,13 +226,24 @@ impl Playback {
         }
     }
     pub(super) fn play(&mut self, text: String, is_text: bool) -> Result<()> {
+        if self.suppress {
+            self.stop();
+            return Ok(());
+        }
         if let Some(p) = self.pending.take() {
-            if p.confirm.send((text.clone(), is_text)).is_ok() {
+            if is_text && sentence(&text) == Some(&p.candidate) {
+                super::timing::mark("spec_confirm", p.candidate.len());
+                p.gate.store(CONFIRMED, Ordering::Release);
+                let tail = text[p.candidate.len()..].trim_start().to_owned();
+                let _ = p.confirm.send(tail);
                 self.active = Some((p.cancel, p.result));
                 return Ok(());
             }
+            if p.withdraw() {
+                self.stop();
+                return Ok(());
+            }
         }
-
         self.stop();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
@@ -264,7 +326,7 @@ fn load_with_decoder(root: &Path, inline: bool) -> Result<Synth> {
 fn prime(synth: &Synth) -> Result<()> {
     // Prime the voice prompt before the reply arrives. Synth caches the
     // conditioning, but each later stream still gets its full text budget.
-    // Do not speak partial, unconfirmed text or retain the scratch session.
+    // Do not retain the scratch session.
     drop(
         synth
             .session_default(&Default::default())
@@ -368,6 +430,9 @@ fn pump<W: Write>(
         // Drop rx before joining on any exit, including output errors. This
         // also wakes a blocked send and releases Phonon's own bounded queues.
         let result = consume(rx, stopped, open);
+        if result.is_err() {
+            stopped.store(true, Ordering::Release);
+        }
         producer.join().map_err(|_| FAILED)?;
         result
     })
@@ -403,7 +468,6 @@ fn consume<W: Write>(
         previous = Instant::now();
         if i == 0 {
             super::timing::mark("write_done", data.len());
-            super::timing::end();
         }
     }
     super::timing::mark("max_feed_wait_ms", max_gap as usize);
@@ -510,48 +574,102 @@ mod tests {
             assert_eq!(sentence(s), None);
         }
     }
+    fn pending(gate: u8) -> (Playback, mpsc::Receiver<String>, Arc<AtomicBool>) {
+        let (confirm, rx) = mpsc::channel();
+        let (_, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut p = Playback::default();
+        p.pending = Some(Pending {
+            candidate: "Hello from Violet.".into(),
+            confirm,
+            gate: Arc::new(AtomicU8::new(gate)),
+            cancel: cancel.clone(),
+            result,
+        });
+        (p, rx, cancel)
+    }
+    #[test]
+    fn confirm_only_sends_remainder_or_withdraws_previously_started_audio() {
+        let (mut p, rx, _) = pending(EARLY);
+        p.play("Hello from Violet. That is all.".into(), true)
+            .unwrap();
+        assert_eq!(rx.recv().unwrap(), "That is all.");
+        assert!(rx.recv().is_err());
+        for (text, is_text) in [("Hello from Violet.", false), ("Revised answer.", true)] {
+            let (mut p, rx, cancel) = pending(EARLY);
+            p.play(text.into(), is_text).unwrap();
+            assert!(cancel.load(Ordering::Acquire) && !p.active() && rx.recv().is_err());
+        }
+    }
+    #[test]
+    fn tool_or_changed_boundary_cancels_and_latches_until_next_turn() {
+        let mut session =
+            crate::standalone::conversation::Session::open("/nonexistent".into(), None);
+        let ticket = session.begin("voice");
+        for tool in [true, false] {
+            let (mut p, rx, cancel) = pending(EARLY);
+            p.waiting = Some(ticket);
+            p.prepare(ticket, "Hello from Violet. ");
+            assert!(!cancel.load(Ordering::Acquire));
+            if tool {
+                p.invalidate(ticket);
+            } else {
+                p.prepare(ticket, "Hello from Violet.com");
+            }
+            assert!(cancel.load(Ordering::Acquire) && rx.recv().is_err());
+            p.prepare(ticket, "Hello from Violet. That is all.");
+            assert!(p.pending.is_none());
+            assert!(p.take(ticket));
+            p.play("Hello from Violet. That is all.".into(), true)
+                .unwrap();
+            assert!(!p.active() && !p.final_only && !p.suppress);
+        }
+    }
     #[test]
     #[ignore = "requires local Zoey voice pack"]
-    fn only_confirmed_speech_reaches_output() {
+    fn writes_before_confirmation_then_appends_only_the_suffix() {
         let dir = std::env::var("VIOLET_ZOEY").unwrap();
         let synth = load_with_decoder(Path::new(&dir), true).unwrap();
         let draft = "Hello from Violet.";
         let next = "That is all.";
-        let both = format!("{draft} {next}");
-        let stop = AtomicBool::new(false);
-        let (tx, rx) = mpsc::channel();
-        drop(tx);
-        speculate(
-            &synth,
-            draft.to_owned(),
-            rx,
-            &stop,
-            || -> Option<Vec<u8>> { panic!("unconfirmed") },
-        )
-        .unwrap();
-        let render = |text: &str, is_text| {
-            let (tx, rx) = mpsc::channel();
-            let mut audio = Vec::new();
-            tx.send((text.to_owned(), is_text)).unwrap();
-            speculate(&synth, draft.to_owned(), rx, &stop, || Some(&mut audio)).unwrap();
-            audio
-        };
-        let expected = |lines: &[&str]| {
-            let pcm = lines
-                .iter()
-                .flat_map(|s| synth.say(s).unwrap())
-                .map(|v| (v * 32767.) as i16)
-                .collect::<Vec<_>>();
-            crate::voice::upsample(&pcm, &mut 0)
-        };
-        for (actual, want) in [
-            (render(&both, true), expected(&[draft, next])),
-            (render(next, true), expected(&[next])),
-            (render(&both, false), expected(&[&both])),
-        ] {
-            assert_eq!(actual.len(), want.len());
-            assert!(actual == want);
+        struct ConfirmOnWrite(Vec<u8>, Option<mpsc::Sender<String>>);
+        impl Write for ConfirmOnWrite {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(bytes);
+                if let Some(tx) = self.1.take() {
+                    tx.send("That is all.".into()).unwrap();
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
+        let (tx, rx) = mpsc::channel();
+        let gate = AtomicU8::new(READY);
+        let stop = AtomicBool::new(false);
+        let mut audio = ConfirmOnWrite(Vec::new(), Some(tx));
+        speculate(&synth, draft.into(), rx, &gate, &stop, || Some(&mut audio)).unwrap();
+        assert_eq!(gate.load(Ordering::Acquire), EARLY);
+        let expected = [draft, next]
+            .iter()
+            .flat_map(|s| synth.say(s).unwrap())
+            .map(|v| (v * 32767.) as i16)
+            .collect::<Vec<_>>();
+        assert!(audio.0 == crate::voice::upsample(&expected, &mut 0));
+
+        // Leave sender live while opening the output fails: joining the producer
+        // must not depend on the eventual arrival of a network response.
+        let (_live, rx) = mpsc::channel();
+        assert!(speculate(
+            &synth,
+            draft.into(),
+            rx,
+            &AtomicU8::new(READY),
+            &stop,
+            || None::<Vec<u8>>
+        )
+        .is_err());
     }
     #[test]
     fn only_the_exact_voice_turn_can_play_once() {

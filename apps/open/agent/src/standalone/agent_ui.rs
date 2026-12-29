@@ -158,6 +158,12 @@ impl Agent {
             changed = true;
         }
         while let Ok(event) = phone.rx.try_recv() {
+            if let Update::Tool(_ticket) = &event {
+                #[cfg(feature = "phone-voice")]
+                phone.playback.invalidate(*_ticket);
+                continue;
+            }
+            let terminal = matches!(&event, Update::Reply(ticket,_,_) if phone.page.conversation.accepts(*ticket));
             #[cfg(feature = "phone-voice")]
             let voice = match &event {
                 Update::Reply(ticket, reply, _) if phone.page.conversation.accepts(*ticket)
@@ -187,6 +193,9 @@ impl Agent {
                     _ => phone.playback.stop(),
                 }
             }
+            // Frame submission has its own pending mark. The first write can now
+            // precede later deltas, completed, and the final UI update.
+            if terminal { timing::end(); }
             changed = true;
         }
         if changed {

@@ -330,6 +330,7 @@ impl StreamOutput {
     }
 }
 
+#[cfg(test)]
 fn stream(r: impl Read, delta: impl FnMut(&str)) -> Result<Reply> {
     stream_with(r, delta, |output, response, partial| {
         output.finish(response, partial)
@@ -337,13 +338,22 @@ fn stream(r: impl Read, delta: impl FnMut(&str)) -> Result<Reply> {
 }
 fn stream_with<T>(
     r: impl Read,
+    delta: impl FnMut(&str),
+    finish: impl FnOnce(StreamOutput, &Value, String) -> Result<T>,
+) -> Result<T> {
+    stream_events(r, delta, || {}, finish)
+}
+fn stream_events<T>(
+    r: impl Read,
     mut delta: impl FnMut(&str),
+    mut tool: impl FnMut(),
     finish: impl FnOnce(StreamOutput, &Value, String) -> Result<T>,
 ) -> Result<T> {
     let mut lines = BufReader::new(r.take(8 * 1024 * 1024)).lines();
     let mut data = String::new();
     let mut partial = String::new();
     let mut output = StreamOutput::default();
+    let mut saw_tool = false;
     loop {
         let line = lines.next().ok_or(INTERRUPTED)?.map_err(|_| INTERRUPTED)?;
         if let Some(value) = line.strip_prefix("data:") {
@@ -357,6 +367,15 @@ fn stream_with<T>(
         } else if line.is_empty() && !data.is_empty() {
             let ev: Value = serde_json::from_str(&data).map_err(|_| INTERRUPTED)?;
             data.clear();
+            // A function call supersedes provisional narration even if a
+            // read-only tool will cause another request within this turn.
+            if !saw_tool && (ev["item"]["type"] == "function_call"
+                || ev["type"].as_str().is_some_and(|s| s.starts_with("response.function_call_arguments."))
+                || ev["response"]["output"].as_array().is_some_and(|items|
+                    items.iter().any(|item| item["type"] == "function_call"))) {
+                saw_tool = true;
+                tool();
+            }
             match ev["type"].as_str() {
                 Some("response.output_text.delta") => {
                     let s = ev["delta"].as_str().ok_or(INTERRUPTED)?;
@@ -389,6 +408,7 @@ pub fn ask(
     lines: &[(bool, String)],
     cached: &mut Option<String>,
     mut delta: impl FnMut(&str),
+    mut tool: impl FnMut(),
 ) -> Result<Reply> {
     let token = auth::access()?;
 
@@ -425,7 +445,7 @@ pub fn ask(
             *cached = None;
         }
         status(code)?;
-        match stream(reader, &mut delta)? {
+        match stream_events(reader, &mut delta, &mut tool, StreamOutput::finish)? {
             Reply::Read { output, results } => {
                 let input = body["input"].as_array_mut().ok_or(INTERRUPTED)?;
                 input.extend(output);
@@ -543,6 +563,17 @@ pub(super) fn ask_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tool_signal_precedes_terminal_event_even_if_stream_fails() {
+        let data = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\"}\n\n",
+            "data: {\"type\":\"response.failed\"}\n\n"
+        );
+        let mut calls = 0;
+        assert!(stream_events(data.as_bytes(), |_| {}, || calls += 1, StreamOutput::finish).is_err());
+        assert_eq!(calls, 1);
+    }
     #[test]
     fn real_completion_required() {
         let d="event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\r\n\r\n";
