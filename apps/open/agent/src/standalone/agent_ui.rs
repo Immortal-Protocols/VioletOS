@@ -159,20 +159,32 @@ impl Agent {
         }
         while let Ok(event) = phone.rx.try_recv() {
             #[cfg(feature = "phone-voice")]
-            let speak = match &event {
-                Update::Reply(ticket, _, _) => phone.page.conversation.accepts(*ticket)
-                    && phone.playback.take(*ticket) && self.focused && !self.change_route,
-                _ => false,
+            let voice = match &event {
+                Update::Reply(ticket, reply, _) if phone.page.conversation.accepts(*ticket)
+                    && phone.playback.take(*ticket) => Some(matches!(reply, Ok(responses::Reply::Text(_)))),
+                _ => None,
+            };
+            #[cfg(feature = "phone-voice")]
+            let draft = match &event {
+                Update::Delta(ticket,_) if self.focused && !self.change_route
+                    && phone.page.conversation.accepts(*ticket) => Some(*ticket),
+                _ => None,
             };
             let partial = matches!(&event, Update::Delta(ticket,_) if phone.page.conversation.accepts(*ticket));
             phone.page.update(event);
             if partial && timing::active() { timing::changed(phone.page.partial.len(),false); }
             #[cfg(feature = "phone-voice")]
-            if speak && !phone.page.retry && phone.page.busy == Busy::Idle {
-                if let Some((false, text)) = phone.page.lines.last() {
-                    timing::changed(text.len(),true);
-                    timing::mark("final_ui",text.len());
-                    if let Err(e) = phone.playback.play(text.clone()) { phone.page.notice = e; }
+            if let Some(ticket) = draft { phone.playback.prepare(ticket, &phone.page.partial); }
+            #[cfg(feature = "phone-voice")]
+            if let Some(is_text) = voice {
+                match phone.page.lines.last() {
+                    Some((false, text)) if self.focused && !self.change_route
+                        && !phone.page.retry && phone.page.busy == Busy::Idle => {
+                        timing::changed(text.len(),true);
+                        timing::mark("final_ui",text.len());
+                        if let Err(e) = phone.playback.play(text.clone(),is_text) { phone.page.notice = e; }
+                    }
+                    _ => phone.playback.stop(),
                 }
             }
             changed = true;
