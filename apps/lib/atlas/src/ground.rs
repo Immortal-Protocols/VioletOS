@@ -102,6 +102,7 @@ impl Ground {
 }
 
 /// The tones of the map: role tokens and mixtures of them, or a sheet's own paper and inks.
+#[derive(Clone, PartialEq)]
 pub struct Tones {
     pub land: Color,
     /// The tone below the land: `level` on a light ground, `recess` on a dark one.
@@ -198,12 +199,22 @@ pub fn clash(taken: &Taken, x: f32, y: f32, w: f32, h: f32) -> bool {
 /// the system's greys, or as the sheet of `tones` (`paint()` in os/apps/maps.js).
 pub fn paint(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones) {
     let area = fp::bounds(0.0, camera::TOP, camera::WIDTH, camera::HEIGHT);
+    paint_area(cv, ground, cam, tones, area);
+}
+
+/// The same projection and strokes for a whole frame and any part of one. Keep the
+/// whole path (including its dash phase) when it crosses the edge of the clip.
+pub fn paint_area(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones, area: Rect) {
     let before = cv.clip();
     cv.set_clip(area);
     cv.fill(area, tones.land);
     let sheet = tones.sheet;
     let z = cam.z as f32;
-    let view = cam.bounds(12.0).map(|v| v as f32);
+    // Include the widest road casing and, on a sheet, the outermost shore line.
+    let pad = sheet.map_or(12.0, |s| (f32::from(s.rings) * 11.0 + 1.0).max(12.0));
+    let (west, north) = cam.ground(area.x0 as f32 / fp::SCALE - pad, area.y0 as f32 / fp::SCALE - pad);
+    let (east, south) = cam.ground(area.x1 as f32 / fp::SCALE + pad, area.y1 as f32 / fp::SCALE + pad);
+    let view = [west as f32, south as f32, east as f32, north as f32];
     let seen = |f: &Feature| f.bounds[2] >= view[0] && f.bounds[0] <= view[2] && f.bounds[3] >= view[1] && f.bounds[1] <= view[3];
     let (cx, cy) = (cam.x as f32, cam.y as f32);
     let px = |p: &(f32, f32)| (camera::MIDDLE.0 + (p.0 - cx) * z, camera::MIDDLE.1 - (p.1 - cy) * z);
@@ -342,8 +353,8 @@ pub fn paint(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones) {
 
 /// The ruling of a sheet: lines that rise to the right at 45°, `gap` px apart along a row
 /// (wider when the map is far: `gap · max(1, 0.5 / z)`), 0.6 px wide. They lie where the
-/// reference's canvas lays them: drawn from the foot of the view, so their place follows the
-/// ground east and west and the view up and down.
+/// reference's canvas lays them at the origin. Anchor them to the ground in both axes so
+/// that two pieces drawn at different times agree where they meet.
 pub struct Ruling {
     /// Along a row, in logical pixels.
     gap: f32,
@@ -355,10 +366,8 @@ impl Ruling {
     pub fn new(gap: f32, cam: &Camera) -> Self {
         let z = cam.z as f32;
         let gap = gap * (0.5 / z).max(1.0);
-        // (in the reference the lines run from (x, y0) to (x + (y1 − y0), y1) in the shapes'
-        // own units, x a multiple of the gap and y0 the foot of the view; on the screen that is
-        // x + y = h + w / 2 − z · camera x, modulo the gap)
-        Self { gap, phase: (camera::HEIGHT + camera::WIDTH / 2.0 - z * cam.x as f32).rem_euclid(gap) }
+        let phase = f64::from(camera::HEIGHT + camera::WIDTH / 2.0) + cam.z * (cam.y - cam.x);
+        Self { gap, phase: phase.rem_euclid(f64::from(gap)) as f32 }
     }
 
     /// How much of a device pixel the ruling covers.
@@ -672,6 +681,35 @@ mod tests {
         // half a gap east: the lines lie between the old ones
         let half = Ruling::new(5.0, &Camera { x: f64::from(rule.gap) / 2.0 / cam.z, ..cam });
         assert!((0..720).filter(|&x| first[x as usize] > 0.9).all(|x| half.cover(x, 400) == 0.0));
+    }
+
+    #[test]
+    fn clipped_pieces_meet_across_water_hatching_and_dashed_roads() {
+        let _look = crate::worn();
+        wear(settings_from(&[]));
+        let cam = Camera { x: 0.0, y: 0.0, z: 0.5 };
+        let ground = Ground {
+            land: vec![square(0.0, 0.0, 160.0)],
+            water: vec![square(0.0, 0.0, 72.0)],
+            roads: vec![Feature {
+                points: vec![(-150.0, 20.0), (150.0, -20.0)],
+                ..square(0.0, 0.0, 150.0)
+            }],
+            ..Ground::default()
+        };
+        let area = Rect::new(240, 560, 480, 800);
+        for style in &STYLES {
+            let tones = Tones::drawn(style.sheet.as_ref());
+            let mut whole = Canvas::new(480, 800);
+            let mut pieces = Canvas::new(480, 800);
+            paint_area(&mut whole, &ground, &cam, &tones, area);
+            for x in [240, 360] {
+                for y in [560, 680] {
+                    paint_area(&mut pieces, &ground, &cam, &tones, Rect::new(x, y, x + 120, y + 120));
+                }
+            }
+            assert!(whole.px.iter().eq(pieces.px.iter()), "{}", style.id);
+        }
     }
 
     #[test]
