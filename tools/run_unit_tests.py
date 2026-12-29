@@ -1549,26 +1549,25 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     def cargo_apps_run_all() -> tuple[bool, str]:
         if not dag.results["cargo:apps:build"][0]:
             return False, "skipped due to cargo build failure"
-        # Each simulated Home phone holds process-global state while it waits
-        # for real animations. Its layout path is per PID. Isolate these tests
-        # so their waits overlap without sharing state or skipping frames.
+        # Home phone simulations and top-edge rendering each hold a process-wide
+        # lock. Split their cases across processes so independent tests can overlap.
         runs = []
-        phones = []
         for name, exe in apps_exes:
-            if name != "home":
+            if name not in ("home", "topedge"):
                 runs.append((name, exe, []))
                 continue
-            ok, listing = run_cmd([exe, "--list", "phone::"], cwd=REPO / "apps")
+            filters = ["phone::"] if name == "home" else []
+            ok, listing = run_cmd([exe, "--list", *filters], cwd=REPO / "apps")
             cases = [line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
             if not ok or not cases or f"{len(cases)} tests, 0 benchmarks" not in listing.splitlines():
                 # Fall back to the complete binary if libtest changes its format.
                 runs.append((name, exe, []))
                 continue
-            runs.append((name, exe, ["--skip", "phone::"]))
-            size = (len(cases) + 2) // 3
-            for start in range(0, len(cases), size):
-                phones.append((name, exe, ["--exact", *cases[start:start + size]]))
-        runs.extend(phones)
+            if filters:
+                runs.append((name, exe, ["--skip", *filters]))
+            groups = min(len(cases), 3 if filters else 4)
+            for i in range(groups):
+                runs.append((name, exe, ["--exact", *cases[i::groups]]))
         with ThreadPoolExecutor(max(1, len(runs))) as pool:
             outcomes = list(pool.map(_run_app_crate, runs))
         errs = [f"[{n}]\n{out}" for n, ok, out in outcomes if not ok]

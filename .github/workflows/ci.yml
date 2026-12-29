@@ -58,6 +58,9 @@ jobs:
       - name: Build the 32-bit QEMU image
         run: make qemu32-image
       - name: Unit tests
+        # Exercise each interaction here. make test-local runs the full visual matrix.
+        env:
+          VIOLET_VISUAL_SMOKE: "1"
         run: make test-unit
 
   mac:

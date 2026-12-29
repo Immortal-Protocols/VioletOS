@@ -5661,9 +5661,15 @@ fn both_halves_of_it_are_there_in_every_picture() {
         }
         depth
     };
-    for (slim, wave) in FORMS {
-        for beside in ["nothing", "a word", "two at once"] {
-            for way in ["touched beside", "thrown up", "Home", "caught", "something in it opened"] {
+    // CI rotates the layout and notification load across the five gestures.
+    // Local runs check all 45 combinations. Every selected case checks every frame.
+    let smoke = std::env::var_os("VIOLET_VISUAL_SMOKE").is_some();
+    for (form, (slim, wave)) in FORMS.into_iter().enumerate() {
+        for (load, beside) in ["nothing", "a word", "two at once"].into_iter().enumerate() {
+            for (gesture, way) in ["touched beside", "thrown up", "Home", "caught", "something in it opened"].into_iter().enumerate() {
+                if smoke && (form != gesture % 3 || load != (gesture / 2) % 3) {
+                    continue;
+                }
                 let mut p = Phone::new();
                 (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
                 p.news("front /apps/maps");
