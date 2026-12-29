@@ -28,7 +28,7 @@ fn a_box_grows_until_it_is_the_page_and_shrinks_into_itself_again() {
     // half way: larger than the row, smaller than the page, the rest of the page under it a little darker
     Window::page(from, 0.5).draw(&mut c, &page, &under);
     assert_eq!((at(&c, 180.0, 100.0), at(&c, 180.0, 790.0)), (0xFFD6D6D6, 0xFFD6D6D6), "sixteen of a hundred darker");
-    assert!(at(&c, 180.0, 250.0) >> 16 & 255 > 0xF0 && at(&c, 180.0, 500.0) >> 16 & 255 > 0xF0, "the box is over what was there");
+    assert!(at(&c, 180.0, 200.0) >> 16 & 255 > 0xF0 && at(&c, 180.0, 500.0) >> 16 & 255 > 0xF0, "the box is over what was there");
 }
 
 /// Version 12's shape: it is the row at the one end and the page at the other, its middle goes ahead, it never leaves the glass
@@ -65,13 +65,18 @@ fn a_shape_goes_from_the_box_to_the_page() {
 fn a_page_comes_up_where_the_phone_is_on_its_way() {
     let (page, under) = (flat(0xFF000000), flat(0xFFFFFFFF));
     let mut c = flat(1);
-    let mut at = |p: f32| {
-        fade(&mut c, &page, &under, p);
+    let mut at = |light: f32| {
+        fade(&mut c, &page, &under, light);
         assert!(c.px.iter().all(|q| *q == c.px[0]));
         c.px[0] & 255
     };
-    let all = [0.0, 0.05, 0.2, 0.4, 0.6, 1.0].map(&mut at);
-    assert_eq!((all[0], all[4], all[5]), (255, 0, 0));
+    assert_eq!([-1.0, 1.0].map(&mut at), [255, 0]);
+    // never anything of both, and never nothing: as much as is seen is all of one of them
+    for k in -20..=20 {
+        let light = k as f32 / 20.0;
+        assert!((left(light) == 0.0) != (there(light) == 0.0) && left(light) + there(light) >= HINT - 1e-4);
+    }
+    let all: Vec<u32> = (0..=20).map(|k| at(k as f32 / 20.0)).collect();
     assert!(all.windows(2).all(|w| w[1] <= w[0]), "{all:?}");
     let mut c = flat(1);
     change(&mut c, &under, &page, 0.0, 28, [0, crate::H]);
@@ -152,6 +157,43 @@ fn nothing_of_the_last_frame_stays() {
         w.draw(&mut a, &page, &under);
         w.draw(&mut b, &page, &under);
         assert_eq!(a.px.iter().zip(b.px.iter()).position(|(a, b)| a != b).map(|i| (i % crate::W, i / crate::W)), None, "at {k} of 60");
+    }
+}
+
+/// (The audit of 28 December: a page that came out of a row stood at its full size and the box was a hole over it, letters cut at three of its sides.) What is on the page goes with the box: as large as that is wide and from its top on, in
+/// every picture, and what was touched is gone before anything of it is there.
+#[test]
+fn a_page_is_carried_by_its_box() {
+    let under = flat(0xFFFF_FFFF);
+    let mut page = flat(0xFFFF_FFFF);
+    // (two marks, left and right near its top)
+    for x in [40, 660] {
+        page.fill(Rect::new(x, 160, x + 20, 180), 0xFF00_0000);
+    }
+    for from in [Origin::row([12.0, 500.0, 336.0, 64.0]), Origin::row([126.0, 520.0, 108.0, 60.0]), Origin::pill([250.0, 300.0, 86.0, 40.0])] {
+        let mut was: Option<[f32; 4]> = None;
+        for k in 6..=20 {
+            let w = Window::page(from, k as f32 / 20.0);
+            let mut c = flat(1);
+            w.draw(&mut c, &page, &under);
+            let r = w.r.map(|v| v * SCALE);
+            let size = (r[2] - r[0]) / 720.0;
+            let mark = |x: f32| {
+                let (at, y) = ((r[0] + (x + 10.0) * size) as i32, (r[1] + 170.0 * size) as i32);
+                assert!(c.get(at, y) & 255 < 0xC0, "{from:?} {k}: at {at} {y}: {:08x}", c.get(at, y));
+                at as f32
+            };
+            let (a, b) = (mark(40.0), mark(660.0));
+            assert!(a > r[0] && b < r[2]);
+            if let Some(was) = was {
+                assert!((0..4).all(|i| (r[i] - was[i]).abs() < 80.0));
+            }
+            was = Some(r);
+        }
+        for k in 0..=20 {
+            let w = Window::page(from, k as f32 / 20.0);
+            assert!((w.there == 0.0) != (w.ghost.1 == 0.0) && w.there + w.ghost.1 >= HINT - 1e-4, "{k}");
+        }
     }
 }
 

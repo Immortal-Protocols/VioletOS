@@ -373,13 +373,8 @@ impl Arrival {
         let (word, other, there) = match &self.was {
             None => (&self.word, None, There::WHOLE),
             Some((was, since)) => {
-                let s = self.since(*since);
-                if s < LEAVES {
-                    let gone = (s / LEAVES).clamp(0.0, 1.0);
-                    (was, Some(&self.word), There::clear(1.0 - gone * gone, WORD_BLUR))
-                } else {
-                    (&self.word, Some(was), There::clear(bezier([0.2, 0.8, 0.2, 1.0], ((s - LEAVES) / COMES_IN).clamp(0.0, 1.0)), WORD_BLUR))
-                }
+                let (leaves, there) = change(self.since(*since));
+                if leaves { (was, Some(&self.word), there) } else { (&self.word, Some(was), there) }
             }
         };
         let [black, grey] = self.looks();
@@ -415,6 +410,50 @@ pub fn rehearse(cv: &mut Canvas, f: &Typography, at: [f32; 3], first: &Says, nex
         if matches!(n, 0..=5 | 17) {
             key.draw(cv, f, at, Pressed::default(), 0.0);
         }
+    }
+}
+
+/// One word takes the place of another, `s` seconds on: whether it is still the one that leaves, and how much of that, or of the one that comes, is there.
+fn change(s: f32) -> (bool, There) {
+    if s < LEAVES {
+        let gone = (s / LEAVES).clamp(0.0, 1.0);
+        (true, There::clear(1.0 - gone * gone, WORD_BLUR))
+    } else {
+        (false, There::clear(bezier([0.2, 0.8, 0.2, 1.0], ((s - LEAVES) / COMES_IN).clamp(0.0, 1.0)), WORD_BLUR))
+    }
+}
+
+/// The line under a key, or whatever else says something that changes with it: it does so as the key's own word does. (It was another line from one picture to the next, under a key whose word went out of focus and came back.)
+#[derive(Clone, Debug, Default)]
+pub struct Line {
+    word: String,
+    was: Option<(String, Instant)>,
+    now: Option<Instant>,
+}
+impl Line {
+    /// It says that, at once.
+    pub fn stands(word: impl Into<String>) -> Line {
+        Line { word: word.into(), ..Line::default() }
+    }
+    /// It is to say that from now on. True: it moves, or did until this picture.
+    pub fn go(&mut self, to: &str, now: Instant, still: bool) -> bool {
+        self.now = Some(now);
+        let moved = self.was.is_some();
+        self.was.take_if(|w| still || now.saturating_duration_since(w.1).as_secs_f32() >= LEAVES + COMES_IN);
+        if self.word != to {
+            let was = std::mem::replace(&mut self.word, to.into());
+            // (one that was still leaving goes on leaving, and nobody saw the one that was to come)
+            if !still && self.was.as_ref().is_none_or(|w| now.saturating_duration_since(w.1).as_secs_f32() >= LEAVES) {
+                self.was = Some((was, now));
+            }
+        }
+        moved || self.was.is_some()
+    }
+    /// What it says, and how much of that is there.
+    pub fn seen(&self) -> (&str, There) {
+        let Some(((was, since), now)) = self.was.as_ref().zip(self.now) else { return (&self.word, There::WHOLE) };
+        let (leaves, there) = change(now.saturating_duration_since(*since).as_secs_f32());
+        (if leaves { was } else { &self.word }, there)
     }
 }
 

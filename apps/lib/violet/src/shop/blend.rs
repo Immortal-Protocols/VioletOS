@@ -58,6 +58,12 @@ pub(super) fn darker(out: &mut [Color], row: &[Color], w: u32) {
     both(out, row, 256 - w, row, 0);
 }
 
+/// `f` of 256 on the way from one row or column to the next, `by` times as steep: whether it is the next one, and how far from there.
+pub(super) fn steeper(f: f32, by: f32) -> (u32, u32) {
+    let f = (f - 128.0) * by + 128.0;
+    if f <= 0.0 { (0, 0) } else if f >= 255.0 { (1, 0) } else { (0, f as u32) }
+}
+
 /// A row in another size: for each of its columns the pixel it begins with, and how far it is on its way to the next one (256ths, the
 /// same in all four bytes). Worked out once for all rows.
 pub(super) struct Across {
@@ -71,6 +77,17 @@ impl Across {
     pub fn new(n: usize, from: i64, step: i64, wide: usize) -> Across {
         let u = |x: usize| (from + step * x as i64).clamp(0, (wide as i64 - 1) << 16);
         Across { at: (0..n).map(|x| (u(x) >> 16) as u32).collect(), far: (0..n).map(|x| (u(x) >> 8 & 255) as u32 * 0x0101_0101).collect(), wide }
+    }
+    /// The same close to its own size: the nearer that is, the more of the columns are one of the row's, whole, and only where one is left out it is between two. (Read evenly it is soft in bands that wander over it as it gets as large as
+    /// it is, and sharp at once when it is there: runtime/open/motion_draw.rs has the same for an application's window.)
+    pub fn steep(n: usize, from: i64, step: i64, wide: usize, by: f32) -> Across {
+        let mut all = Across::new(n, from, step, wide);
+        for (at, far) in all.at.iter_mut().zip(&mut all.far) {
+            let (on, f) = steeper((*far & 255) as f32, by);
+            *at = (*at + on).min(wide as u32 - 1);
+            *far = f * 0x0101_0101;
+        }
+        all
     }
     /// The columns from `x` on as `row` shows in them. (It has one pixel more at its end.)
     pub fn draw(&self, out: &mut [Color], x: usize, row: &[Color]) {

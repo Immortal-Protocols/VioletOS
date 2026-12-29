@@ -44,6 +44,13 @@ fn each_is_a_setting() {
     }
     let all = look::OPTIONS.iter().find(|o| o.0 == "keyboard").unwrap().1;
     assert_eq!(all.to_vec(), KEYS.map(|b| b.value).to_vec(), "no keyboard is forgotten here");
+    // (28 December: Close keys are gone. Who had them has the plain ones, and nothing of them is in the list)
+    let _look = hold_worn();
+    wear(settings_from(&[PHONE_BASE, &[("keyboard", "close")][..]].concat()));
+    let _phone = Phone::new();
+    got("keyboard", "close");
+    assert!(KEYS[0].on() && names(&KEYS) == ["Plain keys"]);
+    wear(look::Settings::default());
 }
 
 /// However the keys look, they are as many, stand in the same room and can all be hit, none lies over another, and every sign on them stands clear of what it is on.
@@ -116,6 +123,11 @@ fn pictures_of_every_keyboard() {
         k.emoji.open();
         k.tick_at(Instant::now() + Duration::from_secs(1));
         write("emoji".into(), &k, dark);
+        // (and while the space bar leads the caret: nothing on the keys)
+        let mut k = ready();
+        (k.led, k.pressed) = (Some((0.0, 0.0)), Some(Key::Space));
+        k.bare.set(1.0);
+        write("bare".into(), &k, dark);
         for t in &tongue::ALL[2..] {
             tongue::tries(t.id);
             write(format!("lang-{}", t.id), &ready(), dark);

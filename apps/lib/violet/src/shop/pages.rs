@@ -144,6 +144,12 @@ impl<K: PartialEq> Pages<K> {
         self.way = Some(Way { slide: Slide::arrive(crate::W as f32, 0.0, now), held: None });
     }
 
+    /// It comes now: it is on `top` already, and what is on the glass on `under` (`from_glass`).
+    pub fn comes_in(&mut self, now: Instant) {
+        self.ready.gone();
+        self.way = Some(Way { slide: Slide::arrive(crate::W as f32, 0.0, now), held: None });
+    }
+
     /// The page in front is about to go off the one under it, `what`, which `under` draws if it has not been. `glass`: where the page in front
     /// is to be copied from, and `rest` draws again what of it a finger was on; None: `under` is its picture (a box that asks lies over it).
     pub fn takes(&mut self, glass: Option<&Canvas>, rest: impl FnOnce(&mut Canvas), what: K, under: impl FnOnce(&mut Canvas), now: Instant) {

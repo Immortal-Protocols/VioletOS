@@ -738,20 +738,44 @@ fn the_space_bar_leads_the_caret() {
         at
     };
     assert_eq!(lead(&mut p, Some((0.0, 0.0))), Some(last));
+    // it goes exactly as far as the finger, at first, and wherever that is: between two letters too
+    let from = p.place(last);
+    for by in [-0.7, -3.0, -11.3, -20.0, -30.0] {
+        lead(&mut p, Some((by, 0.0)));
+        assert!((p.take.free.x.target - (p.lines.last().unwrap().x + p.take.caret.own.x().min(9999.0))).abs() < 40.0 && p.take.free.on);
+        assert!((p.take.free.x.target - from.0 - by).abs() < 1.6 && p.take.free.y.target == from.1 - 12.0, "{by}: {} from {}", p.take.free.x.target, from.0);
+    }
     let at = lead(&mut p, Some((-30.0, 0.0))).unwrap();
-    let gone = p.place(last).0 - p.place(at).0;
-    assert!((52.0..62.0).contains(&gone), "about twice as far as the finger: {gone}");
-    // a thumb that goes across goes in a bow: it stays in its line
-    assert!((0..=13).chain((-13..13).rev()).all(|dy| lead(&mut p, Some((-30.0, dy as f32))) == Some(at)));
-    let up = lead(&mut p, Some((-30.0, -36.0))).unwrap();
-    assert!((p.place(up).1 - p.place(at).1 + 48.0).abs() < 1.0, "and a line for every 17 points");
+    // (the pale one stands at the letter that is nearest to it)
+    assert!((p.place(at).0 - p.take.free.x.target).abs() < 9.0);
+    // a thumb that goes across goes in a bow: the caret does too, and its letter stays in its line
+    assert!((0..=7).chain((-7..7).rev()).all(|dy| lead(&mut p, Some((-30.0, dy as f32))) == Some(at)));
+    let up = lead(&mut p, Some((-30.0, -34.0))).unwrap();
+    assert!((p.place(up).1 - p.place(at).1 + 48.0).abs() < 1.0, "two lines further up");
+    // a real way is longer than the finger's: a thumb gets to the other end
+    lead(&mut p, Some((-120.0, 0.0)));
+    assert!(from.0 - p.take.free.x.target > 180.0 || p.take.free.x.target < 40.0);
     assert_eq!(lead(&mut p, Some((-900.0, -900.0))), Some(0), "to the very beginning, and no further");
+    let edge = p.take.free.x.target;
+    lead(&mut p, Some((-890.0, -900.0)));
+    assert!(p.take.free.x.target > edge + 5.0, "and back at once, with the finger");
     assert!(p.take.letter.there.value > 0.3);
+    lead(&mut p, Some((-880.0, -900.0)));
     // (that finger is the keyboard's: it goes on and lifts there)
     assert_eq!((p.go(100.0, 700.0), p.up(), p.take.has_finger()), (false, Did::Not, false));
+    // let go of, it falls to its letter, without passing it
+    let to = p.take.caret_in(7, TEXT);
     assert_eq!(lead(&mut p, None), None);
+    let x = p.place(to).0;
+    let mut far = (p.take.free.x.value - x).abs();
+    while p.take.free.on {
+        p.wait(16);
+        let now = (p.take.free.x.value - x).abs();
+        assert!(!p.take.free.on || now <= far + 0.01, "{far} {now}");
+        far = now;
+    }
     p.wait(400);
-    assert_eq!((p.take.letter.there.value, p.take.caret_in(7, TEXT)), (0.0, 0));
+    assert_eq!((p.take.letter.there.value, p.take.caret_in(7, TEXT)), (0.0, to));
 }
 
 /// A page as an application draws it, and what is laid over it.
@@ -1271,19 +1295,19 @@ fn the_lens_grows_out_of_the_place_it_stands_for() {
             way.push(lens(&mut p).unwrap());
         }
         let (first, last) = (way[0], way[way.len() - 1]);
-        assert!((7..20).contains(&way.len()), "{} pictures", way.len());
+        assert!((14..30).contains(&way.len()), "{} pictures", way.len());
         // (the line is 24 high from 324 on)
-        assert!(first.width() < 170 && first.y0 < 672 && first.y1 > 640, "it begins on the words: {first:?}");
-        assert!((256..=258).contains(&last.width()) && (96..=98).contains(&last.height()) && last.y1 == 2 * (324 - 15) + 1, "{last:?}");
+        assert!(first.width() < 60 && first.width() == first.height() && first.y0 < 672 && first.y1 > 660, "it begins on the words, round: {first:?}");
+        assert!((212..=214).contains(&last.width()) && (150..=152).contains(&last.height()) && (last.y0 + last.y1 - 2 * 2 * (336 - 68)).abs() <= 1, "{last:?}");
         for w in way.windows(2) {
             assert!(w[1].width() >= w[0].width() && w[1].y1 <= w[0].y1, "larger and further up with every picture: {w:?}");
-            assert!((w[1].y1 - w[0].y1).abs() <= 26, "and without a jump: {w:?}");
+            assert!((w[1].y1 - w[0].y1).abs() <= 26 && w[1].width() - w[0].width() <= 34, "and without a jump: {w:?}");
             assert!(((w[1].x0 + w[1].x1) / 2 - (p.ball(1).0 * SCALE) as i32).abs() <= 4, "over the end that is pulled");
         }
         p.up();
         let mut n = 0;
         while let Some(is) = lens(&mut p) {
-            assert!(is.width() <= last.width() && is.y1 >= last.y1);
+            assert!(is.width() <= last.width() && is.y1 >= last.y1 - 1);
             p.wait(16);
             n += 1;
         }
@@ -1291,6 +1315,94 @@ fn the_lens_grows_out_of_the_place_it_stands_for() {
         assert_eq!(p.take.letter.there.value, 0.0);
         let _ = ground;
     }
+}
+
+/// It has a little weight: a fast finger is ahead of it and draws it out, and as the finger rests it is over that again, as wide as it was, with one movement and without passing it. What is under the finger is over it all the time.
+#[test]
+fn the_magnifier_follows_with_a_little_weight() {
+    let mut p = Page::new(Kind::Write, TEXT);
+    p.most = 4000;
+    p.set();
+    let y = p.lines[2].y + 12.0;
+    p.down(80.0, y);
+    p.wait(420);
+    p.wait(500);
+    let lens = |p: &mut Page| p.with(|t, _, x, _| t.lens(&x[0])).unwrap().0;
+    let rests = lens(&mut p);
+    assert!((rests.at[2] - rests.at[0] - 212.0).abs() < 1.0);
+    let (mut behind, mut wide) = (0f32, 0f32);
+    for n in 1..=12 {
+        p.go(80.0 + 14.0 * n as f32, y);
+        p.wait(16);
+        let l = lens(&mut p);
+        let finger = (80.0 + 14.0 * n as f32) * SCALE;
+        behind = behind.max(finger - (l.at[0] + l.at[2]) / 2.0);
+        wide = wide.max(l.at[2] - l.at[0]);
+        assert!((l.on.0 - finger).abs() < 30.0 && l.on.0 > l.at[0] + 20.0 && l.on.0 < l.at[2] - 20.0, "{} for {finger}", l.on.0);
+    }
+    assert!((12.0..50.0).contains(&behind) && (222.0..264.0).contains(&wide), "{behind} pixels behind, {wide} wide");
+    let mut way = Vec::new();
+    for _ in 0..40 { p.wait(16); let l = lens(&mut p); way.push((l.at[0] + l.at[2]) / 2.0); }
+    assert!(way.windows(2).all(|w| w[1] >= w[0] - 0.05), "it does not pass the finger: {way:?}");
+    let l = lens(&mut p);
+    assert!((l.at[2] - l.at[0] - 212.0).abs() < 1.0 && ((l.at[0] + l.at[2]) / 2.0 - 248.0 * SCALE).abs() < 1.0);
+    // beyond the end of its line it is let go of: the caret falls to its letter, and the magnifier goes into it there, not where the finger was; and only then the menu comes
+    p.drag((248.0, y), (320.0, y));
+    p.wait(500);
+    p.up();
+    let (mut last, mut both) = (None, false);
+    for _ in 0..40 {
+        p.wait(16);
+        let l = p.with(|t, _, x, _| t.lens(&x[0]));
+        both |= l.is_some_and(|l| l.1 > 0.8) && p.take.menu.is_some();
+        // (over the caret in every picture)
+        if let Some((l, _)) = l.filter(|_| p.take.free.on) {
+            let middle = (l.at[0] + l.at[2]) / 2.0 / SCALE;
+            assert!((middle - p.take.free.x.value).abs() < (l.at[2] - l.at[0]) / 2.0 / SCALE, "{middle} for {}", p.take.free.x.value);
+        }
+        last = l.or(last);
+    }
+    let caret = (p.lines[p.take.caret.own.line()].x + p.take.caret.own.x()) * SCALE;
+    let at = last.unwrap().0.at;
+    assert!(((at[0] + at[2]) / 2.0 - caret).abs() < 6.0 && at[2] - at[0] < 60.0, "{at:?} for {caret}");
+    assert!(!both && p.take.menu.is_some(), "one thing at a time");
+}
+
+/// For the eye: LOUPE_FILM=DIR writes how the magnifier comes, goes with a fast finger, and goes; and how a held space bar leads the caret over two lines and lets it fall: 60 a second, red, green, blue, 720 by 480 from y 230 on, by day and in the dark.
+#[test]
+fn films_of_the_magnifier() {
+    let Some(dir) = std::env::var_os("LOUPE_FILM") else { return };
+    let _look = one_look();
+    wears(false);
+    for (name, ground) in [("light", Ground::Light), ("dark", Ground::Dark)] {
+        for way in ["finger", "space"] {
+            let mut p = Page::new(Kind::Write, TEXT);
+            p.most = 4000;
+            p.set();
+            let mut film: Vec<u8> = Vec::new();
+            let mut takes = |p: &mut Page| { let cv = drawn(p, ground).1; film.extend(cv.px[460 * 720..940 * 720].iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8])); };
+            let y = p.lines[3].y + 12.0;
+            if way == "finger" {
+                p.down(110.0, y);
+                p.wait(400);
+                for _ in 0..34 { p.wait(16); takes(&mut p); }
+                for n in 1..=16 { let k = n as f32 / 16.0; p.go(110.0 + 170.0 * k * k * (3.0 - 2.0 * k), y); p.wait(16); takes(&mut p); }
+                for _ in 0..20 { p.wait(16); takes(&mut p); }
+                p.up();
+                for _ in 0..22 { p.wait(16); takes(&mut p); }
+            } else {
+                p.tap(150.0, y);
+                p.wait(400);
+                let lead = |p: &mut Page, by: Option<(f32, f32)>| { p.with(|t, f, x, now| t.lead(f, x, 7, by, now)); p.wait(16); };
+                for _ in 0..24 { lead(&mut p, Some((0.0, 0.0))); takes(&mut p); }
+                for n in 1..=30 { let k = n as f32 / 30.0; let e = k * k * (3.0 - 2.0 * k); lead(&mut p, Some((64.0 * e, -26.0 * e))); takes(&mut p); }
+                for _ in 0..12 { lead(&mut p, Some((64.0, -26.0))); takes(&mut p); }
+                for _ in 0..24 { lead(&mut p, None); takes(&mut p); }
+            }
+            std::fs::write(std::path::Path::new(&dir).join(format!("{way}-{name}.raw")), &film).unwrap();
+        }
+    }
+    wears(false);
 }
 
 /// A letter instead of the glass (`fp.lens` = letter): it grows out of the same place into the same box at the same time, it is one plain tone at its ends, with the place that is meant in its middle; nothing is drawn beyond the places

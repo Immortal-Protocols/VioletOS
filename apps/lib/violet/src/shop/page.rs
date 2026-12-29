@@ -163,6 +163,8 @@ pub struct Word<H> {
     pub dark: bool,
     pub off: bool,
     pub hit: H,
+    /// So much of it is there.
+    pub there: f32,
 }
 
 /// A phone in a grid of phones.
@@ -599,7 +601,8 @@ impl<H: Copy + PartialEq, O> Pen<'_, H, O> {
         }
         if let Some(word) = &page.word {
             let pressed = if word.off { Pressed::default() } else { (self.pressed)(word.hit) };
-            p::capsule(cv, self.f, X + W, p::DISC_Y + o, word.text, word.dark, word.off, pressed);
+            let w = p::capsule_width(self.f, word.text);
+            super::turn::thin(cv, room([X + W - w, p::DISC_Y + o, w, 44.0]), word.there, |cv| p::capsule(cv, self.f, X + W, p::DISC_Y + o, word.text, word.dark, word.off, pressed));
         }
     }
 
@@ -680,6 +683,9 @@ impl<H: Copy + PartialEq, O> Pen<'_, H, O> {
     pub fn touched(&self, page: &Page<H, O>, off: f32, back: H) -> Vec<Rect> {
         let corners = [Some(back), page.right.map(|r| r.1), page.word.as_ref().map(|w| w.hit), page.foot.as_ref().and_then(|k| k.1)];
         let mut out: Vec<Rect> = corners.into_iter().flatten().filter(|h| !(self.pressed)(*h).rests()).filter_map(|h| page.key_of(self.f, h, off, back)).map(room).collect();
+        if let Some(word) = page.word.as_ref().filter(|w| w.there < 1.0) {
+            out.extend(page.key_of(self.f, word.hit, off, back).map(room));
+        }
         if matches!(&page.foot, Some((El::Arrival(arrival, _), _)) if arrival.changed()) {
             out.push(room([X, FOOT_KEY, W, st::KEY_H]));
         }

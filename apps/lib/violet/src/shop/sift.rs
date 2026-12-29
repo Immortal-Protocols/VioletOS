@@ -21,7 +21,9 @@ use std::{
 pub const GOES: Spring = spring(0.42, 1.0);
 const PALE: Spring = spring(0.12, 1.0);
 const CLEAR: Spring = spring(0.32, 1.0);
-const LATER: Duration = Duration::from_millis(100);
+const LATER: Duration = Duration::from_millis(60);
+/// By then so little is left of what goes. That is gone with this picture, and what comes begins with as much: so the one gives way to the other, and there is neither a picture with both in one place nor an empty one.
+const HINT: f32 = 0.16;
 /// So little of one there was as it had begun to come, or was left of one that goes: once something else is wanted it is gone. (Whoever types fast has no more on the way at once than whoever types slowly.)
 const HARDLY: f32 = 0.35;
 /// One that is new comes up to its place from so far under it (points).
@@ -66,6 +68,7 @@ impl Comes {
     fn step(&mut self, now: Instant) {
         self.by.iter_mut().for_each(|m| m.advance_evenly(now, &GOES, 30.0));
         if let Some(at) = self.waits.take_if(|at| now >= *at) {
+            self.there.set(HINT);
             self.there.aim_at(1.0, at);
         }
         self.there.advance(now, &CLEAR, 0.003);
@@ -106,8 +109,8 @@ impl<H, O> Sift<H, O> {
         for put in &new.put {
             let Some(name) = name(put) else { continue };
             let y = put.y - to;
-            // (one that was seen goes there too when something that is on its way out still lies over its place)
-            if !(seen(y, put.h) || here.contains_key(name) && y < 800.0 && y + put.h > 0.0) {
+            // (those under the keyboard or the bar come as the others do: as that goes away all of them are of one light)
+            if y >= 800.0 || y + put.h <= 0.0 {
                 continue;
             }
             // (one that was seen before goes from there; it may have been on its way out)
@@ -155,7 +158,7 @@ impl<H, O> Sift<H, O> {
         self.comes.values_mut().for_each(|c| c.step(now));
         self.comes.retain(|_, c| c.moving());
         self.leaves.iter_mut().for_each(|l| l.there.advance(now, &PALE, 0.003));
-        self.leaves.retain(|l| l.there.moving());
+        self.leaves.retain(|l| l.there.value > HINT);
         self.rest.step(now);
     }
     pub fn moving(&self) -> bool {
@@ -235,10 +238,20 @@ mod tests {
         let two = page("c x", 44.0);
         s.turns(page("a b c d e", 112.0), 0.0, &two, 0.0, 520.0, at_);
         assert!(s.moving() && at(&all(&s, &two, 0.0), "c") == Some(([16.0, 532.0], 1.0)) || at(&all(&s, &two, 0.0), "c").is_none(), "it begins where it is");
-        go(&mut s, &two, &mut was, 8);
+        go(&mut s, &two, &mut was, 2);
         let half = all(&s, &two, 0.0);
         assert_eq!((at(&half, "a").unwrap().0, at(&half, "b").unwrap().0), ([16.0, 112.0], [190.0, 112.0]), "those that go stay where they are");
-        assert!(at(&half, "a").unwrap().1 < 0.7 && at(&half, "x").is_none_or(|x| x.1 < 0.5));
+        assert!(at(&half, "a").unwrap().1 < 0.8 && at(&half, "x").is_none());
+        // the one gives way to the other: in every picture there is something in each place, and never both
+        let mut both = [0; 2];
+        for _ in 0..12 {
+            go(&mut s, &two, &mut was, 1);
+            let now = all(&s, &two, 0.0);
+            let (goes, comes) = (at(&now, "b"), at(&now, "x"));
+            assert!(goes.is_some() != comes.is_some() && goes.or(comes).unwrap().1 >= HINT, "{goes:?} {comes:?}");
+            both[usize::from(comes.is_some())] += 1;
+        }
+        assert!(both[0] > 0 && both[1] > 6, "{both:?}");
         at_ = go(&mut s, &two, &mut was, 1);
         // the letter is taken back at once: all of it turns round where it is
         s.turns(page("c x", 44.0), 0.0, &first, 0.0, 520.0, at_);

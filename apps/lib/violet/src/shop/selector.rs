@@ -1,30 +1,34 @@
 //! The white shape that says which of several is chosen, and that a finger takes from one to the next: one piece of code for every bar and card in the two stores. (The owner, 28 December 2026: "I also like that they have haptic feel
 //! while changing the category, but the selector should also have some animation and feedback on that". Its measures: docs/design/os-store/v27.md, "The selector".)
 //!
-//! It has weight. A finger comes, and it is with it at once, a little larger than its place and over the edge of what it lies in, and what is written in it is larger too. It goes with the finger one to one. Fast, it is drawn out along its
-//! way and as much slimmer across. Let go of, it falls into the nearest place, past it once, and is as large as that again. Tapped, it flies there in the same way. Where it says which of several pages is in front, it goes with
+//! It has weight. A finger comes, and it is with it at once, and a shade darker. It goes with the finger one to one. Fast, it is drawn out along its way and as much slimmer across. Let go of, it falls into the nearest place, past it once.
+//! Tapped, it flies there in the same way. Nothing gets larger for a finger, neither it nor what is written in it (the owner, 28 December, of version 27 where both did: "I like the physical feeling when I switch between these, but I don't
+//! want them to have this lens effect that the one that I'm hovering over basically is larger"). Where it says which of several pages is in front, it goes with
 //! those as long as nobody touches it itself.
 //!
 //! It knows only the way it goes on, in points: along a bar that is x, down a card y. What it lies in draws it (`Seen`).
-use crate::faceplate::{
-    spring::{rubberband, spring, Motion},
-    tokens::Spring,
+use crate::{
+    canvas::mix_w,
+    faceplate::{
+        spring::{rubberband, spring, Motion},
+        tokens::Spring,
+    },
+    Color,
 };
 use std::time::Instant;
 
 /// One of the places it may lie on: the middle of that along its way, and how long it is there.
 pub type Place = (f32, f32);
 
-/// It is with a finger; let go of it falls into its place; it gets as large as under a finger, and small again.
+/// It is with a finger; let go of it falls into its place; its shade comes under a finger, and goes.
 const TAKES: Spring = spring(0.22, 0.86);
 const FALLS: Spring = spring(0.36, 0.74);
-const GROWS: Spring = spring(0.14, 0.90);
-const SHRINKS: Spring = spring(0.38, 1.0);
+const PRESSED: Spring = spring(0.14, 1.0);
+const FREE: Spring = spring(0.30, 1.0);
 /// Its pace is evened: a finger is told of in steps.
 const PACE: Spring = spring(0.12, 1.0);
-/// So much larger it is under a finger on every side, and so much what is written in it (`larger`).
-const LARGER: f32 = 6.0;
-const WRITTEN: f32 = 0.12;
+/// Under a finger it has so much of the ink that is written on it (`Seen::tone`).
+const SHADE: f32 = 0.05;
 /// Drawn out it is so much longer, and as much slimmer across, but never by more than this (what is as wide as a card would lose a fifth of that). At this pace (points a second) it is nearly two thirds of the way there.
 const DRAWN: f32 = 0.25;
 const SLIMMER: f32 = 10.0;
@@ -50,7 +54,7 @@ pub struct Selector {
     /// Who has it, and how far it still is from there.
     by: By,
     behind: Motion,
-    grows: Motion,
+    pressed: Motion,
     pace: Motion,
     was: Option<(f32, Instant)>,
     /// The place it belongs to, or is over.
@@ -59,7 +63,7 @@ pub struct Selector {
 impl Default for Selector {
     fn default() -> Self {
         let rests = Motion::at(0.0);
-        Selector { at: rests, by: By::Itself, behind: rests, grows: rests, pace: rests, was: None, near: 0 }
+        Selector { at: rests, by: By::Itself, behind: rests, pressed: rests, pace: rests, was: None, near: 0 }
     }
 }
 /// How it is seen now.
@@ -68,8 +72,8 @@ pub struct Seen {
     /// Its middle along its way, and how long the place there is.
     pub mid: f32,
     pub long: f32,
-    /// How much of a finger's size it has, and how far it is drawn out (0 to 1).
-    pub grows: f32,
+    /// How much of a finger's shade it has, and how far it is drawn out (0 to 1).
+    pub pressed: f32,
     pub drawn: f32,
 }
 impl Seen {
@@ -79,22 +83,21 @@ impl Seen {
     }
     /// From where to where it goes along its way.
     pub fn along(&self) -> (f32, f32) {
-        let half = self.long / 2.0 * (1.0 + DRAWN * self.drawn) + LARGER * self.grows;
+        let half = self.long / 2.0 * (1.0 + DRAWN * self.drawn);
         (self.mid - half, self.mid + half)
     }
     /// How far it goes across, where its place has so much.
     pub fn across(&self, wide: f32) -> f32 {
-        wide - (wide * (1.0 - 1.0 / (1.0 + DRAWN))).min(2.0 * SLIMMER) * self.drawn + 2.0 * LARGER * self.grows
+        wide - (wide * (1.0 - 1.0 / (1.0 + DRAWN))).min(2.0 * SLIMMER) * self.drawn
     }
-    /// How large what is written on the place at `mid` is while it is over that.
-    pub fn larger(&self, mid: f32) -> f32 {
-        let over = 1.0 - ((self.mid - mid).abs() / self.long.max(1.0)).min(1.0);
-        1.0 + WRITTEN * self.grows.clamp(0.0, 1.0) * over * over * (3.0 - 2.0 * over)
+    /// Its colour now, where it is `light` at rest and `ink` is what is written on it.
+    pub fn tone(&self, light: Color, ink: Color) -> Color {
+        mix_w(light, ink, (SHADE * self.pressed.clamp(0.0, 1.0) * 256.0).round() as u32)
     }
     /// So much of the way to another one of its kind.
     pub fn to(&self, other: Seen, t: f32) -> Seen {
         let mix = |a: f32, b: f32| a + (b - a) * t;
-        Seen { mid: mix(self.mid, other.mid), long: mix(self.long, other.long), grows: mix(self.grows, other.grows), drawn: mix(self.drawn, other.drawn) }
+        Seen { mid: mix(self.mid, other.mid), long: mix(self.long, other.long), pressed: mix(self.pressed, other.pressed), drawn: mix(self.drawn, other.drawn) }
     }
 }
 /// The place nearest to that.
@@ -137,13 +140,8 @@ impl Selector {
         self.at.value
     }
     pub fn moving(&self) -> bool {
-        [&self.at, &self.behind, &self.grows, &self.pace].iter().any(|m| m.moving())
+        [&self.at, &self.behind, &self.pressed, &self.pace].iter().any(|m| m.moving())
     }
-    /// It is as good as there: whatever waited for that may go on.
-    pub fn is_there(&self) -> bool {
-        !self.held() && (self.at.value - self.at.target).abs() < 2.5
-    }
-
     /// As long as nobody touched it, it is where its pages are: said before somebody does, for nothing is stepped while all of them stand.
     pub fn is_with(&mut self, places: &[Place], pages: f32) {
         if self.by == By::Pages {
@@ -159,7 +157,7 @@ impl Selector {
         if !self.held() {
             // (from where it is, with the speed it has)
             self.leaves_for(to);
-            self.grows.aim(1.0);
+            self.pressed.aim(1.0);
         }
         self.by = By::Finger(to);
         self.at = Motion::at(to + self.behind.value);
@@ -191,14 +189,14 @@ impl Selector {
         self.behind.set(0.0);
         self.at = Motion::at(self.at.value);
         self.at.lets_go(places.get(n).map_or(0.0, |p| p.0), speed);
-        self.grows.aim(0.0);
+        self.pressed.aim(0.0);
     }
     /// A finger pushes the pages: it goes with those from now on, wherever it is.
     pub fn goes_with_pages(&mut self, places: &[Place], pages: f32) {
         if self.by != By::Pages {
             self.leaves_for(place(places, pages).0);
             self.by = By::Pages;
-            self.grows.aim(0.0);
+            self.pressed.aim(0.0);
         }
     }
     /// Where nothing is to move by itself: it is where it goes, at once.
@@ -206,7 +204,7 @@ impl Selector {
         self.at = Motion::at(if let By::Finger(finger) = self.by { finger } else { self.at.target });
         self.behind.set(0.0);
         self.pace.set(0.0);
-        self.grows.set(self.grows.target);
+        self.pressed.set(self.pressed.target);
     }
 
     /// One picture further. `pages`: where those are, if it says which of them is in front, and whether they stand.
@@ -229,7 +227,7 @@ impl Selector {
                 }
             }
         }
-        self.grows.advance(now, if self.held() { &GROWS } else { &SHRINKS }, 0.004);
+        self.pressed.advance(now, if self.held() { &PRESSED } else { &FREE }, 0.02);
         // (how fast it is seen to go, whoever takes it there)
         let went = self.was.map_or(0.0, |(at, then)| {
             let dt = now.saturating_duration_since(then).as_secs_f32();
@@ -247,7 +245,7 @@ impl Selector {
             _ => self.at.value,
         };
         let long = place(places, between(places, mid)).1;
-        Seen { mid, long, grows: self.grows.value.max(0.0), drawn: 1.0 - (-self.pace.value.max(0.0) / FAST).exp() }
+        Seen { mid, long, pressed: self.pressed.value.max(0.0), drawn: 1.0 - (-self.pace.value.max(0.0) / FAST).exp() }
     }
 }
 

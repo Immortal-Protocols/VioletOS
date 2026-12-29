@@ -111,8 +111,8 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // a change to one installs once built and checked). System changes still require approval.
     ("agentAutoApps", &["on", "off"]),
     // (28 Dec, later) the keyboard: the phone's own, or rounder with its keys closer to each other (keyboard.rs `OWN`, `ROUND`)
-    // (28 Dec, version 27) close to each other as one slab, letters without a box, or black (`CLOSE`, `OPEN`, `BLACK`)
-    ("keyboard", &["own", "round", "close", "open", "black"]),
+    // (28 Dec, version 27) letters without a box, or black (`OPEN`, `BLACK`). (Keys close to each other as one slab are gone again, the owner: "makes no sense". Who had them has the plain ones.)
+    ("keyboard", &["own", "round", "open", "black"]),
     // (28 Dec, version 26) what one sees while Violet makes an app: her ring, which closes with the work; a hand-drawn flower that grows with it, or a blossom that opens (flower.rs); or her dots, which leave her ring and set down on the
     // outline of the app's tile
     ("work", &["ring", "flower", "dots", "blossom"]),
@@ -122,20 +122,23 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("sliders", &["weight", "firm"]),
     // (28 Dec, morning) what stands in the battery at the top: its figure (a bolt over the middle while it charges); nothing; or its figure always, and a small bolt beside it (system/compositor/status_band.rs)
     ("battery", &["figure", "plain", "both"]),
-    // (28 Dec, morning) what the page does as Violet begins to listen or looks at it: it goes out of focus for a breath, or gets a shade darker (apps/open/topedge/src/see.rs)
-    ("sees", &["focus", "shade"]),
+    // (28 Dec, version 28) the page behind what comes over it: a shade lies on it (afar.rs), or it goes out of focus under a grey veil (apps/open/topedge/src/see.rs). It is another word than before (`sees`, whose first was the blur), so that
+    // nobody has the blur who had only put the phone's own back
+    ("behind", &["shade", "focus"]),
     // (28 Dec, morning) her word at the top: before the camera with her ring behind it, or her ring first (apps/open/topedge/src/card.rs)
     ("herword", &["word", "ring"]),
     // (28 Dec, morning) what stands over a finger that moves an end of what is taken: a glass, or the letter (select/letter.rs)
     ("lens", &["glass", "letter"]),
-    // (28 Dec, morning) what is said while one talks to her: from the left, so that nothing moves, or each line in the middle (words.rs `middle`)
-    ("talk", &["left", "middle"]),
+    // (28 Dec, version 28) what is said while one talks to her: up to three lines in the middle and then the next (words/block.rs), or from the column on that her words have everywhere, so that nothing moves. (That was `left`, and the phone's own,
+    // until version 27: a phone that has it stored gets what is the phone's own now)
+    ("talk", &["middle", "column"]),
     // (28 Dec, later) the OS Store's own front page: all of it two across; three across, only names under them; or the owner's phone first and the rest by what it changes (apps/open/osstore/src/wall.rs)
     ("osfront", &["all", "wall", "parts"]),
     ("storebar", &["grey", "ink", "bare"]),
-    // (28 Dec, version 26) the black her ring sits in at the foot of Home (`violet` = thumb): plain, or lit by her own light (apps/open/topedge/src/lit.rs)
-    // (28 Dec, version 27) and five more ways her light goes there
-    ("button", &["plain", "lit", "glow", "brim", "turn", "across", "day"]),
+    // (28 Dec, version 26) the black her ring sits in at the foot of Home (it is there with `violet` = thumb, and with any of these but the plain one: `violet_stands`): plain, or lit by her own light (apps/open/topedge/src/lit.rs)
+    // (28 Dec, version 27) and four more ways her light goes there; (version 28) and what the button is: a drop on the glass's edge, only her, one of Home's tiles, a hole in the page. (There was a sixth light, `glow`: "that looks weird", the owner. Whoever
+    // wears it has the plain one.)
+    ("button", &["plain", "lit", "brim", "turn", "across", "day", "drop", "bare", "tile", "hole"]),
     // (28 Dec, version 26) the word over the keys that a space would write: in all of the ink, or in the keyboard's own liquid out of the tray's edge (keyboard/liquid.rs)
     ("words", &["plain", "liquid"]),
     // (28 Dec, version 27) the language the keyboard writes: English and German at once, or one (keyboard/tongue.rs; which of them are switched on is `fp.langs`)
@@ -342,6 +345,12 @@ impl Settings {
     pub fn chosen(&self) -> (Option<usize>, Option<usize>) {
         let field = (!self.dark_appearance()).then(|| FIELD.iter().find(|(name, _, _)| *name == THEMES[self.theme].name)).flatten();
         (self.ground.or_else(|| field.and_then(|f| step(f.1))), self.boxes.or_else(|| field.and_then(|f| step(f.2))))
+    }
+
+    /// Violet stands at the foot of Home: for whoever has her there ("At your thumb"), and for whoever has chosen what her button is. (On a new phone nothing was to be seen of a button one had just got until she was at the thumb as well.) How she comes when the
+    /// side key is held is `violet` alone; and with the look the button goes again, if she was not there before.
+    pub fn violet_stands(&self) -> bool {
+        self.is("violet", "thumb") || !self.is("button", "plain")
     }
 
     /// Is the system dressed in a ground or boxes of the ramp (`data-colours` in os/shell.js):

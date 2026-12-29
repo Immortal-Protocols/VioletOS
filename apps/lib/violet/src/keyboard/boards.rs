@@ -15,7 +15,7 @@ const fn keys(value: &'static str, name: &'static str) -> Board {
     Board { key: "keyboard", value, name }
 }
 /// How the keys stand and look: one of them at a time. The first is the phone's own.
-pub const KEYS: [Board; 5] = [keys("own", "Plain keys"), keys("round", "Round keys"), keys("close", "Close keys"), keys("open", "Open letters"), keys("black", "Black keys")];
+pub const KEYS: [Board; 4] = [keys("own", "Plain keys"), keys("round", "Round keys"), keys("open", "Open letters"), keys("black", "Black keys")];
 /// What is there on top of any of them, on or off.
 pub const MORE: [Board; 1] = [Board { key: "words", value: "liquid", name: "Liquid words" }];
 

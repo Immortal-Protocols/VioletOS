@@ -88,19 +88,21 @@ fn a_finger_finds_what_stands_there() {
     assert_eq!([behind(20.0), behind(70.0), behind(202.0), behind(204.0)], [Some(Part::Glass), Some(Part::Side(0)), Some(Part::Side(0)), Some(Part::Side(1))]);
 }
 
-/// The white shape under a finger is larger than its place and over the bar's edge, the bar is larger by a hundredth, and a word it lies on is larger too; the words beside it are what they were, dot for dot.
+/// Under a finger the white shape has another shade and nothing else is another: neither it nor the bar nor a word gets larger, dot for dot.
 #[test]
-fn under_a_finger_it_is_larger_and_so_is_its_word() {
+fn under_a_finger_nothing_gets_larger() {
     let w = two();
-    let at = |grows: f32| picture(Bar { kind: Seen { grows, ..Seen::on(w[0].places[1]) }, ..of(&w) });
+    let at = |pressed: f32| picture(Bar { kind: Seen { pressed, ..Seen::on(w[0].places[1]) }, ..of(&w) });
     let (rest, held) = (at(0.0), at(1.0));
-    let mid = fp::px(w[0].places[1].0);
-    let white = |cv: &Canvas| (1400..1600).filter(|y| cv.get(mid + 30, *y) & 0xFF_FFFF == 0xFF_FFFF && (1440..1584).contains(y)).count();
-    assert!(white(&held) > white(&rest) + 10, "{} {}", white(&rest), white(&held));
-    let wide = |cv: &Canvas, n: usize| { let m = fp::px(w[0].places[n].0); let ink: Vec<i32> = (m - 60..m + 60).filter(|x| (1496..1530).any(|y| cv.get(*x, y) & 255 < 0x70)).collect(); ink[ink.len() - 1] - ink[0] };
-    assert!((6..=12).contains(&(wide(&held, 1) - wide(&rest, 1))), "{} {}", wide(&rest, 1), wide(&held, 1));
-    let other = crate::Rect::new(fp::px(w[0].places[3].0) - 40, 1490, fp::px(w[0].places[3].0) + 40, 1536);
-    assert_eq!(crate::still::differs(&rest, other, &held, (0, 0)), None);
+    let (from, to) = Seen::on(w[0].places[1]).along();
+    for y in 0..crate::H as i32 {
+        for x in 0..crate::W as i32 {
+            let (a, b) = (rest.get(x, y) & 255, held.get(x, y) & 255);
+            assert!(a.abs_diff(b) <= 20, "{x} {y}: {a:x} {b:x}");
+            assert!(a == b || (fp::px(from)..fp::px(to) + 1).contains(&x) && (1456..1568).contains(&y), "{x} {y}: only the white shape");
+        }
+    }
+    assert_ne!(rest.get(fp::px(from) + 40, 1470), held.get(fp::px(from) + 40, 1470));
 }
 
 /// It opens into the field, and into the two words behind the phone key: nothing stands anywhere else on the way than at its end, and the bar round it is the same in every picture.

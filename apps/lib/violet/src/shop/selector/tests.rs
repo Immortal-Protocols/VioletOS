@@ -32,17 +32,23 @@ impl Drop for Hand {
     }
 }
 
-/// Six pictures after a finger came it is as large as under a finger, over its place by 6 on every side, and it is with the finger; then it goes with that one to one.
+/// (The owner, 28 December: "I don't want them to have this lens effect that the one that I'm hovering over basically is larger".) A finger that comes has it within a few pictures, a shade darker and not a dot larger; then it goes with
+/// that one to one.
 #[test]
-fn a_finger_has_it_at_once_and_one_to_one() {
+fn a_finger_has_it_at_once_one_to_one_and_no_larger() {
     let mut h = Hand::new(0);
     let was = h.s.seen(&BAR, None);
-    assert_eq!((was.along(), was.across(56.0), was.larger(BAR[0].0)), ((62.0, 144.0), 56.0, 1.0));
-    let sizes: Vec<f32> = (0..7).map(|_| h.to(110.0).1.across(56.0)).collect();
-    assert!(sizes[0] > 56.0 && sizes[5] > 56.0 + 10.5 && sizes[6] < 56.0 + 13.0, "{sizes:?}");
-    (0..30).for_each(|_| drop(h.to(110.0)));
+    assert_eq!((was.along(), was.across(56.0), was.tone(0xFFFF_FFFF, 0xFF0F_0F0F)), ((62.0, 144.0), 56.0, 0xFFFF_FFFF));
+    (0..40).for_each(|_| assert!(h.to(103.0).1.across(56.0) <= 56.0));
     let held = h.s.seen(&BAR, None);
-    assert!((held.mid - 110.0).abs() < 0.05 && (held.across(56.0) - 68.0).abs() < 0.2 && (1.09..1.13).contains(&held.larger(BAR[0].0)), "{held:?}");
+    assert_eq!((held.along(), held.across(56.0)), ((62.0, 144.0), 56.0), "it is as large as its place");
+    let shade = 0xFF - (held.tone(0xFFFF_FFFF, 0xFF0F_0F0F) & 255);
+    assert!((8..=16).contains(&shade), "one sees that it is held, and it is still white: {shade}");
+    let mut h = Hand::new(0);
+    let sizes: Vec<f32> = (0..7).map(|_| h.to(110.0).1.across(56.0)).collect();
+    assert!(sizes.iter().all(|s| *s <= 56.0), "{sizes:?}");
+    (0..30).for_each(|_| drop(h.to(110.0)));
+    assert!((h.s.seen(&BAR, None).mid - 110.0).abs() < 0.05);
     let mut x = 110.0;
     for _ in 0..40 {
         x += 3.0;
@@ -78,7 +84,7 @@ fn fast_it_is_drawn_out_and_slimmer() {
     for k in 1..=12 {
         let now = h.to(103.0 + 17.0 * k as f32).1;
         let (a, b) = now.along();
-        (most, slim) = (most.max((b - a - 12.0) / now.long), slim.min(now.across(56.0) - 12.0));
+        (most, slim) = (most.max((b - a) / now.long), slim.min(now.across(56.0)));
     }
     assert!((1.15..=1.25).contains(&most) && (44.7..=50.0).contains(&slim), "{most} {slim}");
     (0..40).for_each(|_| drop(h.to(307.0)));
@@ -146,7 +152,7 @@ fn it_goes_with_its_pages() {
     for k in 0..=20 {
         let t = k as f32 / 20.0;
         let now = go(&mut h, 1.0 + t, false);
-        assert!((now.mid - (174.0 + 69.0 * t)).abs() < 0.01 && (now.long - (72.0 + 4.0 * t)).abs() < 0.01 && now.grows == 0.0, "{t}: {now:?}");
+        assert!((now.mid - (174.0 + 69.0 * t)).abs() < 0.01 && (now.long - (72.0 + 4.0 * t)).abs() < 0.01 && now.pressed == 0.0, "{t}: {now:?}");
     }
     assert_eq!((h.s.near(), between(&BAR, 208.5), place(&BAR, 1.5)), (2, 1.5, (208.5, 74.0)));
     // (what was not stepped yet is where the pages are all the same)

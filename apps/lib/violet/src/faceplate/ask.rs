@@ -14,7 +14,9 @@
 //! Such a list may also be one of a few things to choose from (what the sound plays on): then quiet words over the rows say what is chosen (`over`), a check stands at the one that is, and what it is told
 //! while it stands there (`says`) is written in it at once, or, where there are other rows now, it becomes that list as it becomes a question.
 //!
-//! What is written in it rides on it to the pixel while it comes and goes, and gets there evenly (`EVENLY`): nothing in it takes its place with a step at the end.
+//! What is written in it is on it from its first picture to its last and rides on it to the pixel, and it gets there evenly (`EVENLY`): nothing in it takes its place with a step at the end. (28 December: it
+//! came up empty, and what it asks came when it was nearly there; and it got wider on the way by a spring of its own.) Where something else takes the place of what it said, that goes while the other comes:
+//! no picture of it is empty.
 //!
 //! ```ignore
 //! let mut ask = Ask::new(&f, dark, "Delete Tide Table?", "What you saved in it goes with it.", "Keep", "Delete").sign(|cv, x, y, side, ink| …);
@@ -39,7 +41,7 @@ use super::{
 use crate::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use crate::top::{self, Say};
 use crate::{mix, Canvas, Color, Rect};
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 const X: f32 = st::POP_IN;
 const W: f32 = 360.0 - 2.0 * st::POP_IN;
@@ -57,20 +59,19 @@ const ALSO_REACH: f32 = 12.0;
 const GAP: f32 = st::POP_IN;
 const KEY_H: f32 = st::KEY_H;
 
-/// Its place, then its size; how it goes; what stands in it.
+/// Its place; how high it is; how it goes.
 const RISE: Spring = spring(0.30, 1.0);
 const SIZE: Spring = spring(0.38, 1.0);
 const FALL: Spring = spring(0.26, 1.0);
-/// What stands in it comes when it is so far up, in this time, out of focus by so much and so much smaller; it leaves in this time.
-const COMES_AT: f32 = 0.6;
+/// Where something else takes the place of what stood in it (`turns`): that goes in this time, the grounds of the keys that come are there in the same, and what is written comes so long after that began to go (no
+/// two words are read over each other), in this time, out of focus by so much and so much smaller.
+const LEAVES_S: f32 = 0.10;
+const COMES_AFTER: f32 = 0.05;
 const COMES_S: f32 = 0.26;
-const LEAVES_S: f32 = 0.12;
-/// Where something else takes its place in the same box it leaves faster: the box is never seen empty.
-const TURNS_S: f32 = 0.06;
 const BLUR: f32 = 6.0;
 const SMALLER: f32 = 0.92;
-/// The box itself is so much smaller on the way.
-const NARROWER: f32 = 0.05;
+/// So much of it is there before a finger can mean it.
+const READ: f32 = 0.5;
 /// It never comes slower than this (points a second), which is a pixel in every picture, and then it is there: it does not creep to its place (`Motion::step_evenly`).
 const EVENLY: f32 = 30.0;
 /// Yes: so long the box still stands there, so that one sees the key answer (seconds).
@@ -242,14 +243,18 @@ pub struct Ask {
     words: Vec<String>,
     /// The third way's words, and how wide they are.
     also: Option<(String, f32)>,
-    sign: Option<Mask>,
+    sign: Option<Rc<Mask>>,
     /// What can be done, in a box that is a list of that; and how each switch among them stands.
     rows: Vec<Row>,
     knobs: Vec<Motion>,
-    /// What they are, in quiet words over them.
+    /// What they are, in quiet words over them; and if these are the same as before, how much of them is there then (as `same_sign`).
     over: String,
-    /// What stands in it next (`turns`), and how high it is on the way there.
-    next: Option<Box<Ask>>,
+    same_over: Option<f32>,
+    /// What stood in it before (`turns`), and since when that goes; and how high it is on the way.
+    was: Option<Box<Ask>>,
+    since: f32,
+    /// Its sign is the same as before: how much of it is there then, whatever else comes and goes.
+    same_sign: Option<f32>,
     high: Motion,
     touch: Touch<usize>,
     /// The key the finger came down on, and where.
@@ -260,8 +265,7 @@ pub struct Ask {
     down: f32,
     way: Way,
     rise: Motion,
-    size: Motion,
-    /// How much of what stands in it is there, 0 to 1, by the time.
+    /// How much of what stands in it is there, 0 to 1, by the time: all of it, but where it takes the place of something else.
     there: f32,
     /// What was said yes to is being done, and for how long the key has stood there with it.
     busy: bool,
@@ -302,7 +306,10 @@ impl Ask {
             rows: Vec::new(),
             knobs: Vec::new(),
             over: String::new(),
-            next: None,
+            same_over: None,
+            was: None,
+            since: 0.0,
+            same_sign: None,
             high: Motion::at(0.0),
             touch: Touch::default(),
             held: None,
@@ -311,8 +318,7 @@ impl Ask {
             down: 0.0,
             way: Way::Asks,
             rise: Motion::at(0.0),
-            size: Motion::at(0.0),
-            there: 0.0,
+            there: 1.0,
             busy: false,
             waits: 0.0,
             born: Instant::now(),
@@ -325,7 +331,7 @@ impl Ask {
     }
     /// What can be done, each in a row.
     pub fn list(dark: bool, rows: Vec<Row>) -> Ask {
-        let mut ask = Ask { dark, name: String::new(), lines: Vec::new(), words: Vec::new(), also: None, sign: None, knobs: rows.iter().map(|r| Motion::at(if r.switch == Some(true) { 1.0 } else { 0.0 })).collect(), rows, over: String::new(), next: None, high: Motion::at(0.0), touch: Touch::default(), held: None, from: (0.0, 0.0), pull: None, down: 0.0, way: Way::Asks, rise: Motion::at(0.0), size: Motion::at(0.0), there: 0.0, busy: false, waits: 0.0, born: Instant::now(), stands: None, last: None };
+        let mut ask = Ask { dark, name: String::new(), lines: Vec::new(), words: Vec::new(), also: None, sign: None, over: String::new(), same_over: None, knobs: rows.iter().map(|r| Motion::at(if r.switch == Some(true) { 1.0 } else { 0.0 })).collect(), rows, was: None, since: 0.0, same_sign: None, high: Motion::at(0.0), touch: Touch::default(), held: None, from: (0.0, 0.0), pull: None, down: 0.0, way: Way::Asks, rise: Motion::at(0.0), there: 1.0, busy: false, waits: 0.0, born: Instant::now(), stands: None, last: None };
         ask.high.set(ask.height());
         ask.go(1.0);
         ask
@@ -339,14 +345,13 @@ impl Ask {
     /// This is what can be chosen now, and how it is. Where the same rows stand there it is written in them; else the box becomes this list (`turns`). One that goes is left as it is.
     pub fn says(&mut self, rows: Vec<Row>) {
         let same = |a: &[Row]| a.len() == rows.len() && a.iter().zip(&rows).all(|(a, b)| a.word == b.word);
-        match &mut self.next {
-            _ if self.way != Way::Asks => {}
-            Some(next) if same(&next.rows) => next.rows = rows,
-            None if same(&self.rows) => self.rows = rows,
-            _ => {
-                let to = Ask::list(self.dark, rows).over(self.over.clone());
-                self.turns(to);
-            }
+        if self.way != Way::Asks {
+            return;
+        }
+        if same(&self.rows) {
+            self.rows = rows;
+        } else {
+            self.turns(Ask::list(self.dark, rows).over(self.over.clone()));
         }
     }
     /// A switch in it stands so now.
@@ -358,20 +363,39 @@ impl Ask {
     }
     /// The box goes over into `to`, where it stands. (Said to a box that has just been answered: it does not go.)
     pub fn turns(&mut self, to: Ask) {
-        self.as_high_as(to.height());
-        self.next = Some(Box::new(to));
-        self.way = Way::Asks;
-        self.go_there(1.0);
-        if reduced() {
-            self.turn();
-        }
+        self.turn(to, false);
     }
-    fn turn(&mut self) {
-        let Some(to) = self.next.take() else { return };
-        let to = *to;
-        (self.name, self.lines, self.words, self.also, self.sign, self.rows, self.knobs, self.over) = (to.name, to.lines, to.words, to.also, to.sign, to.rows, to.knobs, to.over);
-        (self.held, self.touch, self.born, self.stands) = (None, Touch::default(), Instant::now(), None);
-        self.there = if reduced() { 1.0 } else { 0.0 };
+    fn turn(&mut self, mut to: Ask, same_sign: bool) {
+        use std::mem::swap;
+        swap(&mut self.name, &mut to.name);
+        swap(&mut self.lines, &mut to.lines);
+        swap(&mut self.words, &mut to.words);
+        swap(&mut self.also, &mut to.also);
+        swap(&mut self.rows, &mut to.rows);
+        swap(&mut self.over, &mut to.over);
+        swap(&mut self.knobs, &mut to.knobs);
+        swap(&mut self.touch, &mut to.touch);
+        if same_sign {
+            to.sign = self.sign.clone();
+        } else {
+            swap(&mut self.sign, &mut to.sign);
+        }
+        (self.same_sign, to.same_sign) = if same_sign { (Some(1.0), Some(0.0)) } else { (None, None) };
+        // (the same words over other rows stay where they are, too)
+        (self.same_over, to.same_over) = if !self.over.is_empty() && self.over == to.over { (Some(1.0), Some(0.0)) } else { (None, None) };
+        (to.way, to.waits) = (self.way, self.waits);
+        (self.held, self.born, self.stands, self.way) = (None, Instant::now(), None, Way::Asks);
+        if reduced() {
+            (self.was, self.there) = (None, 1.0);
+        } else {
+            // (turned again before that had come: what is seen more of is what goes)
+            if self.was.is_none() || self.there > READ {
+                (self.was, self.since) = (Some(Box::new(to)), 0.0);
+            }
+            self.there = 0.0;
+        }
+        self.as_high_as(self.height());
+        self.go(1.0);
     }
     fn as_high_as(&mut self, h: f32) {
         if reduced() { self.high.set(h) } else { self.high.aim(h) }
@@ -381,7 +405,7 @@ impl Ask {
     }
     /// What it is about: `draw(canvas, x, y, side, ink)` draws it once, in one colour.
     pub fn sign(mut self, draw: impl FnOnce(&mut Canvas, f32, f32, f32, Color)) -> Ask {
-        self.sign = Some(Mask::of(draw));
+        self.sign = Some(Rc::new(Mask::of(draw)));
         self.high.set(self.height());
         self
     }
@@ -394,19 +418,7 @@ impl Ask {
     }
 
     fn go(&mut self, to: f32) {
-        self.go_there(to);
-        if reduced() {
-            self.there = to;
-        }
-    }
-    fn go_there(&mut self, to: f32) {
-        if reduced() {
-            self.rise.set(to);
-            self.size.set(to);
-        } else {
-            self.rise.aim(to);
-            self.size.aim(to);
-        }
+        if reduced() { self.rise.set(to) } else { self.rise.aim(to) }
     }
     fn fall(&mut self) {
         self.way = Way::Falls;
@@ -416,14 +428,10 @@ impl Ask {
 
     /// It could not be done: the box says why, with one key.
     pub fn failed(&mut self, f: &Typography, name: &str, why: &str) {
-        self.name = name.into();
-        self.lines = Self::set(f, why);
-        self.words = vec!["OK".into()];
-        self.also = None;
-        self.way = Way::Asks;
-        (self.busy, self.waits, self.there) = (false, 0.0, 0.0);
-        self.as_high_as(self.height());
-        self.go(1.0);
+        let mut to = Ask::list(self.dark, Vec::new());
+        (to.name, to.lines, to.words) = (name.into(), Self::set(f, why), vec!["OK".into()]);
+        self.turn(to, true);
+        (self.busy, self.waits) = (false, 0.0);
     }
     /// What was said yes to takes a moment: the box does not go before `done` (or `failed`).
     pub fn busy(&mut self) {
@@ -443,7 +451,7 @@ impl Ask {
     }
     /// It wants every frame.
     pub fn moving(&self) -> bool {
-        [&self.rise, &self.size, &self.high].into_iter().chain(&self.knobs).any(Motion::moving) || self.next.is_some() || self.way != Way::Asks || self.there < 1.0 || self.pull.is_some()
+        [&self.rise, &self.high].into_iter().chain(&self.knobs).any(Motion::moving) || self.was.is_some() || self.way != Way::Asks || self.there < 1.0 || self.pull.is_some()
     }
 
     // ------------------------------------------------------------ where it is
@@ -506,7 +514,7 @@ impl Ask {
 
     /// A touch at (x, y), points. What was said, once: `Yes` starts the sign on its way, `No` lets the box go.
     pub fn touch(&mut self, kind: u16, x: f32, y: f32, t_us: u64) -> Option<Said> {
-        if self.way != Way::Asks || self.next.is_some() {
+        if self.way != Way::Asks || self.there < READ {
             return None;
         }
         match kind {
@@ -555,7 +563,6 @@ impl Ask {
                     self.rise.to(if goes { 0.0 } else { 1.0 }, -speed / h);
                     if goes {
                         self.way = Way::Falls;
-                        self.size.aim(0.0);
                         return Some(Said::No);
                     }
                     return None;
@@ -623,27 +630,22 @@ impl Ask {
         let falls = self.way == Way::Falls;
         // (by its own clock: it may be sent another way between two frames)
         let far = self.height() + st::POP_IN;
-        for (m, way, far) in [(&mut self.rise, &RISE, far), (&mut self.size, &SIZE, NARROWER * far)] {
-            if m.moving() {
-                m.step_evenly(dt, if falls { &FALL } else { way }, EVENLY / far);
-            }
+        if self.rise.moving() {
+            self.rise.step_evenly(dt, if falls { &FALL } else { &RISE }, EVENLY / far);
         }
         if self.high.moving() {
             self.high.step_evenly(dt, &SIZE, EVENLY);
         }
         self.knobs.iter_mut().filter(|k| k.moving()).for_each(|k| k.step(dt, &KNOB, 0.004));
-        if self.next.is_none() && self.stands.is_none() && self.rise.value >= STANDS {
+        if self.there >= READ && self.stands.is_none() && self.rise.value >= STANDS {
             self.stands = Some(crate::device::monotonic_us());
         }
-        if self.next.is_some() {
-            self.there = (self.there - dt / TURNS_S).max(0.0);
-            if self.there == 0.0 {
-                self.turn();
+        if self.there < 1.0 || self.was.is_some() {
+            self.since += dt;
+            self.there = ((self.since - COMES_AFTER) / COMES_S).clamp(0.0, 1.0);
+            if self.since >= LEAVES_S {
+                self.was = None;
             }
-        } else if falls {
-            self.there = (self.there - dt / LEAVES_S).max(0.0);
-        } else if self.rise.value >= COMES_AT {
-            self.there = if reduced() { 1.0 } else { (self.there + dt / COMES_S).min(1.0) };
         }
         if self.way == Way::Does {
             self.waits += dt;
@@ -692,27 +694,43 @@ impl Ask {
         if off >= h + st::POP_IN {
             return;
         }
-        // its size comes after its place: a little narrower on the way, and rounder
-        let grown = self.size.value.clamp(0.0, 1.0);
-        let k = 1.0 - NARROWER * (1.0 - grown);
-        let (bw, bh) = (w * k, h * k);
-        let (bx, by) = (x + (w - bw) / 2.0, y + off + (h - bh));
-        st::soft(cv, bx, by, bw, bh, st::POP_CORNER + 11.0 * (1.0 - grown), t.ground);
+        st::soft(cv, x, y + off, w, h, st::POP_CORNER, t.ground);
         if self.dark {
             // (told from a black page by a line of one device pixel)
-            edge(cv, bx, by, bw, bh);
+            edge(cv, x, y + off, w, h);
         }
-        let seen = settles(self.there);
+        let k = if self.there >= 1.0 { 1.0 } else { (self.since / LEAVES_S).clamp(0.0, 1.0) };
+        let turned = k * k * (3.0 - 2.0 * k);
+        // (a box that gets lower takes its first rows off with it, and one that gets higher has them as it is so high)
+        let clip = cv.clip();
+        if self.high.moving() {
+            cv.set_clip(clip.intersect(st::rect(x, y + off, w, h)));
+        }
+        if let Some(was) = &self.was {
+            was.written(cv, f, &t, y + off, off, [1.0 - turned; 2]);
+        }
+        self.written(cv, f, &t, y + off, off, [settles(self.there), turned]);
+        cv.set_clip(clip);
+    }
+    /// All that stands in it, so much of what is written there and so much of its keys' grounds; the box's top is at `by`, and it is `off` from its place.
+    fn written(&self, cv: &mut Canvas, f: &Typography, t: &Tones, by: f32, off: f32, [seen, ground]: [f32; 2]) {
+        if ground <= 0.0 && self.same_sign.or(self.same_over).is_none() {
+            return;
+        }
+        // (what is under it may be what stood there before)
+        let pale = |c: Color| c & 0xFF_FFFF | (((ground * 255.0).round() as u32).clamp(1, 255) << 24);
         if !self.over.is_empty() {
-            // (it rides with the rows)
-            self.text(cv, f, line_style(), &self.over, X + OVER_AT, self.row(0).1 + off - GAP - OVER + OVER_AT, seen, t.second);
+            // (from the box's top, wherever that is: as what a question says)
+            self.text(cv, f, line_style(), &self.over, X + OVER_AT, by + OVER_AT, self.same_over.unwrap_or(seen), t.second);
         }
-        for (n, row) in self.rows.iter().enumerate().filter(|_| seen > 0.0) {
+        for (n, row) in self.rows.iter().enumerate() {
             // (it has a ground under a finger alone, and stays as large)
             let ((rx, ry, rw, rh), press) = (self.row(n), self.touch.of(&(ROWS + n)));
-            let (y, fill) = (ry + off, mix(t.ground, t.key, press.tone * seen));
+            // (under words that stand at the box's top the rows ride with these: what there is more of comes out at its foot)
+            let y = if self.over.is_empty() { ry + off } else { by + GAP + OVER + ROW * n as f32 };
+            let fill = mix(t.ground, t.key, press.tone);
             if press.tone > 0.0 {
-                st::soft_key(cv, rx, y, rw, rh, st::POP_KEY_CORNER, fill);
+                st::soft_key(cv, rx, y, rw, rh, st::POP_KEY_CORNER, pale(fill));
             }
             let top = y + (rh - 20.0) / 2.0;
             self.text(cv, f, line_style(), &row.word, rx + ROW_IN, top, seen, t.ink);
@@ -723,7 +741,7 @@ impl Ask {
             }
             if let Some(chosen) = row.check {
                 if chosen {
-                    check(cv, right - CHECK + 2.0, top, mix(fill, t.ink, seen));
+                    check(cv, right - CHECK + 2.0, top, seen, t.ink);
                 }
                 right -= CHECK + 8.0;
             }
@@ -737,6 +755,7 @@ impl Ask {
         let mut top = by + TOP;
         if let Some(sign) = &self.sign {
             let (cx, cy) = (180.0, top + SIGN / 2.0);
+            let seen = self.same_sign.unwrap_or(seen);
             self.sign_at(cv, sign, cx, cy, SMALLER + (1.0 - SMALLER) * seen, BLUR * (1.0 - seen), seen, t.ink);
             top += SIGN + NAME;
         }
@@ -747,22 +766,19 @@ impl Ask {
         }
         if let (Some((words, _)), Some((ax, ay, aw, ah))) = (&self.also, self.also_at()) {
             let press = self.touch.of(&THIRD);
-            if press.tone > 0.0 && seen > 0.0 {
+            if press.tone > 0.0 {
                 let (px, py, pw, ph) = press.rect(ax, ay + off, aw, ah);
-                st::soft_key(cv, px, py, pw, ph, ph / 2.0, mix(t.ground, t.key, press.tone * seen));
+                st::soft_key(cv, px, py, pw, ph, ph / 2.0, pale(mix(t.ground, t.key, press.tone)));
             }
             self.word(cv, f, line_style(), words, 180.0, ay + 8.0 + off, seen, t.ink);
         }
         for (n, word) in self.words.iter().enumerate() {
             let main = n == 1;
-            if seen <= 0.0 {
-                continue;
-            }
             let (kx, ky, kw, kh) = self.key(n);
             let press = self.touch.of(&n);
             let (px, py, pw, ph) = press.rect(kx, ky + off, kw, kh);
             let (paint, ink) = if main { (mix(t.full, t.full_down, press.tone), t.on) } else { (mix(t.key, t.down, press.tone), t.ink) };
-            st::soft_key(cv, px, py, pw, ph, st::POP_KEY_CORNER + press.over(kw, kh), mix(t.ground, paint, seen));
+            st::soft_key(cv, px, py, pw, ph, st::POP_KEY_CORNER + press.over(kw, kh), pale(paint));
             // (what takes a moment is told in the key, in its word's place)
             let dots = if main && self.way == Way::Does { ((self.waits - DOTS_AFTER) / 0.2).clamp(0.0, 1.0) } else { 0.0 };
             self.word(cv, f, key_style(), word, px + pw / 2.0, py + (ph - 20.0) / 2.0, seen * (1.0 - dots), ink);
@@ -770,7 +786,7 @@ impl Ask {
                 if dots > 0.0 {
                     // (one after the other)
                     let lit = 0.35 + 0.65 * (0.5 + 0.5 * (std::f32::consts::TAU * (self.waits / 1.2 - k as f32 * 0.16)).sin());
-                    cv.circle((px + pw / 2.0 + 9.0 * (k as f32 - 1.0)) * SCALE, (py + ph / 2.0) * SCALE, 2.5 * SCALE, mix(paint, ink, lit * dots));
+                    cv.circle((px + pw / 2.0 + 9.0 * (k as f32 - 1.0)) * SCALE, (py + ph / 2.0) * SCALE, 2.5 * SCALE, mix(mix(t.ground, paint, ground), ink, lit * dots * seen));
                 }
             }
         }
@@ -799,12 +815,15 @@ impl Ask {
     }
 }
 
-/// The check of the one that is chosen, its box's left top at (x, y): as it stands on a page (shop/parts.rs "check").
-fn check(cv: &mut Canvas, x: f32, y: f32, ink: Color) {
-    let ((x, y), k) = (((x * SCALE).round(), (y * SCALE).round()), CHECK * SCALE / 24.0);
-    for [a, b] in [[(5.0, 12.5), (9.7, 17.2)], [(9.7, 17.2), (19.0, 7.5)]] {
-        cv.line(x + a.0 * k, y + a.1 * k, x + b.0 * k, y + b.1 * k, 1.8 * SCALE, ink);
-    }
+/// The check of the one that is chosen, its box's left top at (x, y): as it stands on a page (shop/parts.rs "check"), `seen` of it there, as the words beside it.
+fn check(cv: &mut Canvas, x: f32, y: f32, seen: f32, ink: Color) {
+    let ((x, y), side, k) = (((x * SCALE).round() as i32, (y * SCALE).round() as i32), (CHECK * SCALE) as i32, CHECK * SCALE / 24.0);
+    focus::soft(cv, Rect::new(x, y, x + side, y + side), BLUR * (1.0 - seen), seen, ink, |own, dx, dy| {
+        let (x, y) = ((x + dx) as f32, (y + dy) as f32);
+        for [a, b] in [[(5.0, 12.5), (9.7, 17.2)], [(9.7, 17.2), (19.0, 7.5)]] {
+            own.line(x + a.0 * k, y + a.1 * k, x + b.0 * k, y + b.1 * k, 1.8 * SCALE, 0xFFFF_FFFF);
+        }
+    });
 }
 
 /// The line along the edge of a dark box on a dark page.

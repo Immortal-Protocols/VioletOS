@@ -41,7 +41,7 @@ import { hash, noise } from '../companion/mac/taste/os-store/sets/kit.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..'), TASTE = resolve(ROOT, 'companion/mac/taste/os-store')
 const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', DPR = 2
-const TILES = ['look', 'motion', 'gesture', 'smile', 'dots', 'volume', 'system', 'time', 'arcade', 'calculator', 'music', 'myviolet'], KEYS = ['time', 'four', 'look', 'motion', 'gesture', 'smile', 'dots', 'system']
+const TILES = ['look', 'motion', 'gesture', 'smile', 'dots', 'volume', 'system', 'time', 'arcade', 'calculator', 'music', 'myviolet'], KEYS = ['time', 'four', 'kinds', 'look', 'motion', 'gesture', 'smile', 'dots', 'system']
 // (the design's plant stands still here: under its own name the phone knows the one that grows)
 const CALLED = { plant: 'sprout' }, ADD = process.argv[2] === 'add' ? process.argv[3] : '', HOME = process.argv[2] === 'home' ? process.argv[3] : ''
 const SETTINGS = process.argv[2] === 'settings', ROWS = ['wifi', 'bluetooth', 'bars', 'relay', 'vpn', 'sun', 'home', 'volume', 'model', 'lock', 'finger', 'key', 'shield', 'cable', 'four', 'battery', 'drive', 'update', 'clock', 'info', 'hotspot', 'plane', 'place', 'mic', 'camera', 'globe', 'keyboard', 'mouse', 'headphones', 'loudspeaker']

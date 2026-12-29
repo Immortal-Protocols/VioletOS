@@ -2,13 +2,16 @@
 //! the new layout, but … when I click on the categories button it opens, it opens not nicely, it lifts but off balance weirdly … padding rules for containers inside containers … not enough corner radius and it looks not smoothly gentle …
 //! I don't want this to be black but more grey, and the active pill can be white".
 //!
-//! **It opens level.** One box, one spring: its right and its lower edge are the key's and stand still, its width, its height and its corner go together, and its upper edge is level in every picture. So it grows out of the key and shrinks
-//! into it. What is in it stands where it will stand, and is uncovered. Time Machine's key makes room for it.
+//! **The key becomes the card** (faceplate/pours.rs, as a menu of the iPhone's comes out of its key). One body, one spring: its right and its lower edge are the key's and stand still, and it is a black drop that gets large, grey and has the
+//! card's corners. What is written lies on it and goes with it, as large as it is by then, out of focus at first; the key's sign goes with it too. Nothing is uncovered. It goes back the same way, from wherever it is. Time Machine's key stays
+//! where it is, and the card comes over it.
 //!
 //! **About one centre** (docs/design/os-store/v27.md, the rules for a container in a container): a row is a capsule 50 high, so 25 round; it lies 10 in from the card on every side; so the card is 35 round, with the curve of Home's tiles, and
 //! between the two there is the same all along the bend. What is written in a row begins 16 from its own edge. The search is another group: 10 further from the kinds than they are from each other. It is the keyboard's grey, as all that floats.
 //!
-//! What is chosen lies in a white shape that a finger takes along (selector.rs). The lowest row is the search, and where the key was is the way back; open, the card is that row alone, and goes up with the keyboard as one with it.
+//! What is chosen lies in a white shape that a finger takes along (selector.rs), and the card stays there for the next one, until somebody has had enough of it. The lowest row is the search, a field of its own in the card, and where the key
+//! was a round one with the way back: as far apart as the two keys they stand on. (The owner, of version 27: "I want to stay in the categories until I either click on the X or somewhere else"; "more contrast for the search button at the
+//! bottom"; of the keys: "the padding between these two buttons is a bit too large".) Open, the card is that row alone, and goes up with the keyboard as one with it.
 use super::{
     bar::{HIGH, TOP, W, X},
     parts::{self as p, Look},
@@ -16,15 +19,14 @@ use super::{
 };
 use crate::{
     canvas::mix_w,
-    corner::{stretch, CURVE},
-    faceplate::{self as fp, carried::Mask, studio as st, touch::Pressed, Typography, SCALE},
+    faceplate::{self as fp, carried::Mask, pours::{Pour, Shape}, studio as st, touch::Pressed, Typography, SCALE},
     keyboard,
     select::{self, Field},
     Canvas, Color,
 };
 
-/// Between the two keys, and how wide Time Machine's is.
-pub const APART: f32 = 8.0;
+/// Between the two keys, and between the two of the lowest row; and how wide Time Machine's is.
+pub const APART: f32 = 4.0;
 pub const OTHER: f32 = W - HIGH - APART;
 /// How high a row is, how far it lies in the card, and how much further one group is from the other.
 pub const ROW: f32 = 50.0;
@@ -33,23 +35,24 @@ const GROUPS: f32 = 10.0;
 /// How round the card is, and the key it grows out of.
 const ROUND: f32 = ROW / 2.0 + IN;
 const KEY_ROUND: f32 = HIGH / 2.0;
-/// The middle of a row's sign, 16 in from the row's edge; where the words begin; the middle of the way back, and of the key's sign; how far before the cross what is written ends.
+/// The middle of a row's sign, 16 in from the row's edge; where the words begin; the middle of the way back, and of the key's sign; how far before its end what is written in the field ends.
 const SIGN: f32 = X + IN + 16.0 + DRAWN / 2.0;
 const WORD: f32 = SIGN + DRAWN / 2.0 + 10.0;
 const BACK: f32 = X + W - IN - ROW / 2.0;
 const KEY: f32 = X + W - KEY_ROUND;
-const BEFORE_CROSS: f32 = 22.0;
+const FIELD: f32 = W - 2.0 * IN - ROW - APART;
+const BEFORE_END: f32 = 16.0;
 /// A drawn sign, and one of lines.
 const DRAWN: f32 = 28.0;
 const LINES: f32 = 22.0;
-/// The sign of all kinds together: four tiles, as we draw it. The first of them is filled, from here to there on its field of 100.
-pub const ALL: &str = "four";
-const TILE: [f32; 2] = [12.5, 44.5];
-/// Where on its way (0 to 1) the other key and the key's sign are gone, it has the card's grey, the white shape is there, and what is written.
-const GONE: [f32; 2] = [0.0, 0.30];
-const GREY: [f32; 2] = [0.0, 0.34];
-const WHITE: [f32; 2] = [0.06, 0.34];
-const WRITTEN: [f32; 2] = [0.60, 0.96];
+/// The sign of all kinds together: one behind the other, the front one whole. (Four tiles until version 27: "It looks like a Windows icon".)
+pub const ALL: &str = "kinds";
+/// The ground of the field and of the cross, by day and in the dark: two steps from the card's, away from the white of what is chosen by day. What stands on it has at least 7 : 1.
+const WELL: [Color; 2] = [0xFFCA_CACA, 0xFF38_3838];
+/// What could be written there, of the ink.
+const COULD: f32 = 0.8;
+/// Time Machine's key is under the card from here on, but for a hair of its corner (of the card's way).
+const COVERED: [f32; 2] = [0.985, 0.999];
 
 /// What of it a finger touches. (Time Machine's key is not its.)
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,20 +74,22 @@ pub struct Foot<'a> {
     pub y: f32,
     /// The kinds, the first at the top: the sign of each, and its word.
     pub rows: &'a [(&'static str, &'static str)],
-    /// How far the card has grown out of the key (0 to 1).
-    pub grown: f32,
+    /// How far the key has become the card (faceplate/pours.rs); where the two are is this one's.
+    pub pour: &'a Pour,
     /// Where the white shape is, on the way down the rows (`places`).
     pub white: Seen,
     /// How far it is the field of the search, and what is written there. `leaves`: it is over, and that goes with the field.
     pub open: f32,
     pub typed: &'a str,
     pub leaves: bool,
-    /// The sign on the round key, and for how long it has been drawn (seconds).
+    /// The sign on the round key, and for how long it has been drawn (seconds); and the one that was there before it, as much of that as is left while the one becomes the other.
     pub sign: &'static str,
+    pub gone: Option<(&'static str, f32)>,
     pub drawn: f64,
     pub still: bool,
-    /// How the keys stand under a finger.
+    /// How the keys stand under a finger: Time Machine's, the search, and the way back.
     pub time: Pressed,
+    pub search: Pressed,
     pub cross: Pressed,
 }
 
@@ -110,31 +115,9 @@ pub fn places(rows: usize) -> Vec<Place> {
     (0..rows).map(|n| (TOP + middle(n, rows), ROW)).collect()
 }
 
-/// So far up the glass anything of it may be seen with so many kinds in it (the white shape under a finger a little over its edge).
+/// So far up the glass anything of it may be seen with so many kinds in it (the white shape, drawn out, a little over its edge).
 pub fn highest(rows: usize) -> f32 {
     TOP + HIGH - card(rows) - 8.0
-}
-
-/// The card, or as much of it as there is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Card {
-    pub at: [f32; 4],
-    pub corner: f32,
-}
-impl Card {
-    /// How early its bend begins: as Home's tiles have it as soon as there is room for that, and as round as a key while it is one.
-    fn curve(&self) -> f32 {
-        let room = self.at[2].min(self.at[3]) / 2.0 / self.corner;
-        if room >= stretch(CURVE) {
-            return CURVE;
-        }
-        let (mut a, mut b) = (2.0, CURVE);
-        for _ in 0..12 {
-            let n = (a + b) / 2.0;
-            if stretch(n) <= room { a = n } else { b = n }
-        }
-        a
-    }
 }
 
 impl Foot<'_> {
@@ -142,10 +125,9 @@ impl Foot<'_> {
     pub fn row(&self, n: usize) -> f32 {
         self.y + middle(n, self.rows.len())
     }
-    pub fn card(&self) -> Card {
-        let whole = mix(card(self.rows.len()), ROW + 2.0 * IN, self.open);
-        let (w, h) = (mix(HIGH, W, self.grown), mix(HIGH, whole, self.grown));
-        Card { at: [X + W - w, self.y + HIGH - h, w, h], corner: mix(KEY_ROUND, ROUND, self.grown) }
+    /// The key or the card, or whatever it is on its way from the one to the other.
+    pub fn body(&self) -> Shape {
+        self.pour(0, 0).body()
     }
 
     // ------------------------------------------------------------ touched
@@ -183,7 +165,7 @@ impl Foot<'_> {
         match part {
             Part::Key => [X + W - HIGH, self.y, HIGH, HIGH],
             Part::Row(n) => [X + IN, self.row(n) - ROW / 2.0, W - 2.0 * IN, ROW],
-            Part::Search | Part::Field => [X + IN, self.row(self.rows.len()) - ROW / 2.0, W - HIGH - IN, ROW],
+            Part::Search | Part::Field => [X + IN, self.row(self.rows.len()) - ROW / 2.0, FIELD, ROW],
             Part::Back | Part::Cross => [BACK - ROW / 2.0, self.row(self.rows.len()) - ROW / 2.0, ROW, ROW],
         }
     }
@@ -197,13 +179,24 @@ impl Foot<'_> {
         let down = cv.toned(st::pressed_fill(look.rest, look.down, self.time.tone));
         // (from here on every colour is what it says)
         cv.as_it_is(|cv| {
-            let there = 1.0 - ramp(self.grown, GONE);
+            // (the card comes over it, and then it is under that: only its corner would look out)
+            let there = 1.0 - ramp(self.pour.far(), COVERED);
             if there > 0.0 {
                 let (x, y, w, h) = self.time.rect(X, self.y, OTHER, HIGH);
                 cv.round_rect_alpha(st::rect(x, y, w, h), h / 2.0 * SCALE, down, there);
                 fp::riding(cv, self.y, |cv| says(cv, white, there));
             }
-            let inside = |cv: &mut Canvas| self.inside(cv, f, [black, white], keyboard::floats(night));
+            let [grey, light, ink] = keyboard::floats(night);
+            let pour = self.pour(black, grey);
+            let inside = |cv: &mut Canvas| {
+                if pour.gone() {
+                    // (as round as the key beside it)
+                    cv.round_rect(st::rect(KEY - KEY_ROUND, self.y, HIGH, HIGH), KEY_ROUND * SCALE, black);
+                } else {
+                    pour.draw(cv, [0, 0], self.what(), |cv, dx, dy| self.write(cv, f, [dx, dy].map(|v| v as f32 / SCALE), [light, ink, WELL[usize::from(night)]]));
+                }
+                self.key_sign(cv, &pour, white);
+            };
             match field {
                 Some(field) => {
                     field.dark(night);
@@ -213,97 +206,84 @@ impl Foot<'_> {
             }
         });
     }
-    fn inside(&self, cv: &mut Canvas, f: &Typography, [black, white]: [Color; 2], [grey, light, ink]: [Color; 3]) {
-        let (card, g) = (self.card(), self.grown);
-        let ground = mix_w(black, grey, (ramp(g, GREY) * 256.0).round() as u32);
-        let [x, y, w, h] = card.at;
-        let on = st::rect(x, y, w, h);
-        if g <= 0.0 {
-            // (as round as the key beside it)
-            cv.round_rect(on, KEY_ROUND * SCALE, ground);
-        } else {
-            cv.soft_rect_in(on, card.corner * SCALE, card.curve(), ground);
+    /// It with its key and its card where they are now.
+    fn pour(&self, black: Color, grey: Color) -> Pour {
+        let whole = mix(card(self.rows.len()), ROW + 2.0 * IN, self.open);
+        let key = Shape::round([X + W - HIGH, self.y, HIGH, HIGH], black);
+        self.pour.placed(key, Shape { at: [X, self.y + HIGH - whole, W, whole], corner: ROUND, tone: grey })
+    }
+    /// The key's sign, on the body as long as that is as good as the key: it goes with it, as large as that is.
+    fn key_sign(&self, cv: &mut Canvas, pour: &Pour, white: Color) {
+        let (at, size, there) = pour.sign();
+        if there <= 0.0 {
+            return;
         }
-        fp::riding(cv, self.y, |cv| {
-            let there = 1.0 - ramp(g, GONE);
-            sign(cv, self.sign, [KEY, self.y + HIGH / 2.0], if self.still { None } else { Some(self.drawn) }, [ground, white], there);
-            let rows = 1.0 - ramp(self.open, [0.0, 0.5]);
-            // the white shape: as far within the card as it will be from its first picture on, so its corners and the card's have one middle all the while; it goes up under the card's edge, and down with it
-            let (a, b) = self.white.along();
-            let wide = self.white.across(w - 2.0 * IN);
-            let high = (b - a).min(h - 2.0 * IN + (b - a - ROW).max(0.0));
-            let top = (a + self.y - TOP).max(y + IN - (b - a - ROW).max(0.0) / 2.0);
-            let seen = ramp(g, WHITE) * rows;
-            if seen > 0.0 {
-                let r = st::rect(x + (w - wide) / 2.0, top, wide, high);
-                cv.round_rect_alpha(r, high.min(wide) / 2.0 * SCALE, light, seen);
+        let left = self.gone.map_or(0.0, |g| g.1);
+        let both = [self.gone.map(|(name, left)| (name, None, left)), Some((self.sign, if self.still { None } else { Some(self.drawn) }, 1.0 - left))];
+        if pour.gone() {
+            return fp::riding(cv, self.y, |cv| both.into_iter().flatten().for_each(|(name, t, how)| sign(cv, name, [KEY, self.y + HIGH / 2.0], t, white, how)));
+        }
+        let (rests, half) = ([KEY, self.y.floor() + HIGH / 2.0], DRAWN / 2.0 + 2.0);
+        for (name, t, how) in both.into_iter().flatten() {
+            let drawn = Mask::of(st::rect(rests[0] - half, rests[1] - half, 2.0 * half, 2.0 * half), |own, dx, dy| sign(own, name, [rests[0] + dx as f32 / SCALE, rests[1] + dy as f32 / SCALE], t, 0xFFFF_FFFF, 1.0));
+            drawn.lay_sized(cv, rests.map(|v| v * SCALE), size, [0, 1].map(|k| (at[k] - rests[k]) * SCALE), there * how, white);
+        }
+    }
+    /// A number that is another one as soon as something else is written on the card.
+    fn what(&self) -> u64 {
+        let (w, bits) = (&self.white, |v: f32| u64::from(v.to_bits()));
+        let numbers = [w.mid, w.long, w.pressed, w.drawn, self.open, self.search.tone, self.cross.tone, self.cross.grow].map(bits);
+        let words = self.typed.bytes().map(u64::from).chain([u64::from(self.leaves), self.rows.len() as u64]);
+        numbers.into_iter().chain(words).fold(0xCBF2_9CE4_8422_2325, |a, b| (a ^ b).wrapping_mul(0x0100_0000_01B3))
+    }
+    /// What is written on the card, where it stands once that rests, and `dx`, `dy` from there.
+    fn write(&self, cv: &mut Canvas, f: &Typography, [dx, dy]: [f32; 2], [light, ink, well]: [Color; 3]) {
+        let it = Foot { y: self.y + dy, ..*self };
+        let top = it.y + HIGH - mix(card(it.rows.len()), ROW + 2.0 * IN, it.open);
+        fp::riding(cv, it.y, |cv| {
+            // (as the card's edge comes down to the field they go under it, the last of them with it: there is no empty card)
+            let rows = 1.0 - ramp(it.open, [0.1, 0.8]);
+            if rows > 0.0 {
+                let ((a, b), wide) = (it.white.along(), it.white.across(W - 2.0 * IN));
+                let on = st::rect(X + dx + (W - wide) / 2.0, a + it.y - TOP, wide, b - a);
+                cv.round_rect_alpha(on, (b - a).min(wide) / 2.0 * SCALE, it.white.tone(light, ink), rows);
             }
-            let comes = ramp(g, WRITTEN);
-            if comes <= 0.0 {
-                return;
+            // the search and the way back, each on its own ground
+            for (part, how) in [(Part::Search, it.search), (Part::Back, it.cross)] {
+                let [x, y, w, h] = it.place(part);
+                cv.round_rect(st::rect(x + dx, y, w, h), h / 2.0 * SCALE, mix_w(well, ink, (0.08 * how.tone * 256.0).round() as u32));
             }
-            let clip = cv.clip();
-            cv.set_clip(clip.intersect(on));
-            for (n, row) in self.rows.iter().enumerate() {
-                let mid = self.row(n);
+            for (n, (name, word)) in it.rows.iter().enumerate() {
+                let mid = it.row(n);
                 // (no row is seen over the card's edge)
-                let there = comes * rows * ramp(mid - y, [ROW / 2.0 - 6.0, ROW / 2.0 + IN - 0.5]);
-                written(cv, f, row, mid, self.white.larger(mid - self.y + TOP), there, [if there < 1.0 { ground } else { grey }, ink]);
+                let there = rows * ramp(mid - top, [ROW / 2.0 - 6.0, ROW / 2.0 + IN - 0.5]);
+                if there > 0.0 {
+                    sign(cv, name, [SIGN + dx, mid], None, ink, there);
+                    f.label(cv, p::key_style(), word, WORD + dx, mid - 10.0, p::faint(ink, there).unwrap_or(0x01FF_FFFF));
+                }
             }
-            let (mid, search) = (self.row(self.rows.len()), self.rows.len());
-            let [_, _, side, _] = self.place(Part::Back);
-            if self.cross.tone > 0.0 {
-                cv.round_rect_alpha(st::rect(BACK - side / 2.0, self.row(search) - side / 2.0, side, side), side / 2.0 * SCALE, ink, 0.07 * self.cross.tone * comes);
-            }
-            icon(cv, "search", SIGN, mid, 1.0, ink, comes);
-            icon(cv, "x", BACK, mid, self.cross.scale(ROW, ROW), ink, comes);
-            let (line, room) = (mid - 10.0, BACK - BEFORE_CROSS - WORD);
+            let mid = it.row(it.rows.len());
+            icon(cv, "search", SIGN + dx, mid, 1.0, ink);
+            icon(cv, "x", BACK + dx, mid, it.cross.scale(ROW, ROW), ink);
+            let (line, room) = (mid - 10.0, X + IN + FIELD - BEFORE_END - WORD);
             // (what was written there last is gone before what could be written is there again)
-            let (typed, could) = if self.leaves { (ramp(self.open, [0.5, 1.0]), 1.0 - ramp(self.open, [0.0, 0.5])) } else { (1.0, 1.0) };
-            if self.typed.is_empty() || self.leaves && could > 0.0 {
-                select::hint(cv, f, p::key_style(), "Search", WORD, line, room, p::faint(ink, 0.6 * comes * could).unwrap_or(0x01FF_FFFF));
+            let (typed, could) = if it.leaves { (ramp(it.open, [0.5, 1.0]), 1.0 - ramp(it.open, [0.0, 0.5])) } else { (1.0, 1.0) };
+            if it.typed.is_empty() || it.leaves && could > 0.0 {
+                select::hint(cv, f, p::key_style(), "Search", WORD + dx, line, room, p::faint(ink, COULD * could).unwrap_or(0x01FF_FFFF));
             }
-            if !self.leaves || typed > 0.0 {
-                select::words(cv, f, p::key_style(), self.typed, WORD, line, room, p::faint(ink, comes * typed).unwrap_or(0x01FF_FFFF));
+            if !it.leaves || typed > 0.0 {
+                select::words(cv, f, p::key_style(), it.typed, WORD + dx, line, room, p::faint(ink, typed).unwrap_or(0x01FF_FFFF));
             }
-            cv.set_clip(clip);
         });
     }
 }
 
-/// A row: its sign and its word, `size` times as large while the white shape has a finger in it. (They get larger about the sign: so both keep their place in the row.)
-fn written(cv: &mut Canvas, f: &Typography, (name, word): &(&str, &str), mid: f32, size: f32, there: f32, tones: [Color; 2]) {
-    if there <= 0.0 {
-        return;
-    }
-    let line = |cv: &mut Canvas, x: f32, y: f32, tones: [Color; 2], there: f32| {
-        sign(cv, name, [SIGN + x, mid + y], None, tones, there);
-        f.label(cv, p::key_style(), word, WORD + x, mid - 10.0 + y, p::faint(tones[1], there).unwrap_or(0x01FF_FFFF));
-    };
-    if size < 1.001 {
-        return line(cv, 0.0, 0.0, tones, there);
-    }
-    let (shift, room) = (cv.shift_y(), st::rect(SIGN - DRAWN / 2.0 - 2.0, mid - DRAWN / 2.0 - 2.0, WORD - SIGN + DRAWN / 2.0 + f.width(p::key_style(), word) + 6.0, DRAWN + 4.0));
-    let whole = Mask::of(room, |own, dx, dy| own.shifted(shift, |own| line(own, dx as f32 / SCALE, dy as f32 / SCALE, [0xFF00_0000, 0xFFFF_FFFF], 1.0)));
-    whole.lay_sized(cv, [SIGN * SCALE, mid * SCALE], size, [0.0; 2], there, tones[1]);
+/// The sign of a kind, `t` seconds after its drawing began (None: it is drawn), in that ink.
+fn sign(cv: &mut Canvas, name: &str, [cx, cy]: [f32; 2], t: Option<f64>, ink: Color, there: f32) {
+    let Some(ink) = p::faint(ink, there).filter(|_| t.is_none_or(|t| t >= 0.0)) else { return };
+    p::sign(cv, name, cx - DRAWN / 2.0, cy - DRAWN / 2.0, DRAWN, t.unwrap_or(f64::MAX), t.is_none(), ink);
 }
-/// The sign of a kind, `t` seconds after its drawing began (None: it is drawn), on that ground and in that ink.
-fn sign(cv: &mut Canvas, name: &str, [cx, cy]: [f32; 2], t: Option<f64>, [ground, ink]: [Color; 2], there: f32) {
-    let (x, y) = (cx - DRAWN / 2.0, cy - DRAWN / 2.0);
-    if t.is_some_and(|t| t < 0.0) || there <= 0.0 {
-        return;
-    }
-    // (of one colour, not one that is seen through: where the tile and its line lie over each other nothing is darker)
-    let of = mix_w(ground, ink, (there * 256.0).round() as u32);
-    // (an icon set has drawings of its own, and none of them draws itself: `p::sign`)
-    if name == ALL && fp::marks::pixels::frames(name, DRAWN * SCALE) >= 7 {
-        let [a, b] = TILE.map(|v| v * DRAWN / 100.0);
-        cv.round_rect_alpha(st::rect(x + a, y + a, b - a, b - a), 2.0 * SCALE, of, t.map_or(1.0, |t| ramp(t as f32, [0.35, 0.68])));
-    }
-    p::sign(cv, name, x, y, DRAWN, t.unwrap_or(f64::MAX), t.is_none(), of);
-}
-fn icon(cv: &mut Canvas, name: &str, cx: f32, cy: f32, size: f32, ink: Color, there: f32) {
-    let Some(ink) = p::faint(ink, there) else { return };
+fn icon(cv: &mut Canvas, name: &str, cx: f32, cy: f32, size: f32, ink: Color) {
     p::icon_about(cv, name, [cx, fp::snap(cy)], (LINES * size * 4.0).round() / 4.0, 1.7, ink);
 }
 

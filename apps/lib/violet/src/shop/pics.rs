@@ -319,6 +319,10 @@ fn scaled(src: &[u32], w: usize, h: usize, tw: usize, th: usize) -> Vec<u32> {
 
 /// `src` (w by h) larger, at tw by th, each pixel between its neighbours.
 fn grown(src: &[u32], w: usize, h: usize, tw: usize, th: usize) -> Vec<u32> {
+    grown_rows(src, w, h, tw, th, 0..th)
+}
+/// Some rows of that.
+fn grown_rows(src: &[u32], w: usize, h: usize, tw: usize, th: usize, rows: std::ops::Range<usize>) -> Vec<u32> {
     let place = |t: usize, n: usize, tn: usize| ((((t as f32 + 0.5) * n as f32 / tn as f32 - 0.5).max(0.0) * 256.0) as usize).min((n - 1) << 8);
     let across: Vec<(usize, u64)> = (0..tw).map(|t| place(t, w, tw)).map(|u| (u >> 8, (u & 255) as u64)).collect();
     // (a row of the picture spread out once serves every row it reaches)
@@ -326,9 +330,9 @@ fn grown(src: &[u32], w: usize, h: usize, tw: usize, th: usize) -> Vec<u32> {
         let line = &src[y * w..(y + 1) * w];
         across.iter().map(|&(i, f)| together(apart(line[i]) * (256 - f) + apart(line[(i + 1).min(w - 1)]) * f)).collect()
     };
-    let mut out = Vec::with_capacity(tw * th);
+    let mut out = Vec::with_capacity(tw * rows.len());
     let mut two: Option<(usize, Vec<u64>, Vec<u64>)> = None;
-    for t in 0..th {
+    for t in rows {
         let v = place(t, h, th);
         let (y, f) = (v >> 8, (v & 255) as u64);
         let rows = match two.take() {
@@ -674,6 +678,22 @@ fn differ(a: &[u32], b: &[u32]) -> bool {
 
 /// The picture as this phone's own screen, edge to edge.
 pub fn whole(cv: &mut Canvas, pic: &Picture) {
+    let clip = cv.clip();
+    let kept = pic.dots == (crate::W, crate::H) || pic.sizes.borrow().contains_key(&(crate::W, crate::H));
+    if !kept && clip.height() < crate::H as i32 && clip.width() == crate::W as i32 && pic.dots.0 < crate::W {
+        // (a page that opens is drawn a part a turn: no more of it is made larger than is drawn, and none of that is kept)
+        let (y0, y1, top) = (clip.y0 as usize, clip.y1 as usize, (LINE.1 * SCALE) as usize);
+        let from = if y0 < top { 0 } else { y0 };
+        let px = grown_rows(&pic.px, pic.dots.0, pic.dots.1, crate::W, crate::H, from..if y0 < top { y1.max(top + 1) } else { y1 });
+        for y in y0..y1 {
+            let out = &mut cv.px[y * crate::W..][..crate::W];
+            out.copy_from_slice(&px[(y - from) * crate::W..][..crate::W]);
+            if y < top {
+                silent(out, &px, crate::W, y as f32, 1.0);
+            }
+        }
+        return;
+    }
     let px = pic.at(crate::W, crate::H);
     let n = cv.px.len();
     cv.px[..].copy_from_slice(&px[..n]);

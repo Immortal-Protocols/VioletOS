@@ -11,7 +11,7 @@
 //!
 //! Its measures: 12 from the glass on three sides, as all that stands at the foot, 64 high, so 32 round; the white shape 4 in from it on every side, so 28; 16 beside the word in it, and between two words what is left, the same everywhere.
 use crate::{
-    faceplate::{self as fp, carried::Mask, edges, studio as st, touch::Pressed, Typography, SCALE},
+    faceplate::{self as fp, edges, studio as st, touch::Pressed, Typography, SCALE},
     keyboard::Keyboard,
     select::{self, Field},
     shop::{
@@ -48,8 +48,6 @@ const WRITES: f32 = 18.0;
 const BEFORE_CROSS: f32 = 22.0;
 /// The line all its words stand on, under its upper edge.
 const LINE: f32 = HIGH / 2.0 - 10.0;
-/// So much larger it is at each end while a finger has the white shape: a hundredth of its length.
-const HELD: f32 = 3.0;
 
 /// The setting that says how it is dressed.
 pub const KEY: &str = "storebar";
@@ -180,9 +178,8 @@ impl Bar<'_> {
         let tones = self.dress.tones(cv.is_dark());
         // (every colour is what it says, and the caret goes by what it stands on)
         cv.as_it_is(|cv| {
-            let by = HELD * self.white().grows;
             let there = if self.dress == Dress::Bare { ramp(self.open, 0.0, 0.5) } else { 1.0 };
-            cv.round_rect_alpha(st::rect(X - by, self.y - by * HIGH / W, W + 2.0 * by, HIGH + 2.0 * by * HIGH / W), HIGH / 2.0 * SCALE, tones.ground, there);
+            cv.round_rect_alpha(st::rect(X, self.y, W, HIGH), HIGH / 2.0 * SCALE, tones.ground, there);
             let inside = |cv: &mut Canvas| fp::riding(cv, self.y, |cv| self.inside(cv, f, tones));
             match field {
                 Some(field) => {
@@ -201,7 +198,7 @@ impl Bar<'_> {
         let shut = 1.0 - ramp(self.open, 0.0, 0.4);
         let white = self.white();
         let ((left, right), high) = (white.along(), white.across(SHAPE));
-        p::capsule_between(cv, left, right, middle - high / 2.0, high, tones.light, shut);
+        p::capsule_between(cv, left, right, middle - high / 2.0, high, white.tone(tones.light, tones.on_light), shut);
         words(cv, f, line, self.kinds, &white, tones, shut * (1.0 - ramp(self.behind, 0.02, 0.42)));
         if let Some(sides) = self.sides {
             words(cv, f, line, sides, &white, tones, ramp(self.behind, 0.5, 0.95));
@@ -245,29 +242,20 @@ impl Bar<'_> {
     }
 }
 
-/// Each word in the middle of its place: soft on the bar, and in ink on the white shape, wherever that is on its way over it; and larger while a finger has that.
+/// Each word in the middle of its place: soft on the bar, and in ink on the white shape, wherever that is on its way over it.
 fn words(cv: &mut Canvas, f: &Typography, line: f32, all: &Words, white: &Seen, tones: &Tones, there: f32) {
     if there <= 0.0 {
         return;
     }
     let (clip, [a, b]) = (cv.clip(), [white.along().0, white.along().1].map(fp::px));
     for (word, (mid, long)) in all.names.iter().zip(&all.places) {
-        let size = white.larger(*mid);
         let [from, to] = [mid - long * 0.6, mid + long * 0.6].map(fp::px);
-        let shift = cv.shift_y();
-        // (drawn once, as it is, and that picture larger: a line of another size has its letters elsewhere in every picture)
-        let large = (size > 1.001).then(|| Mask::of(st::rect(mid - long / 2.0, line, *long, 20.0), |own, dx, dy| {
-            own.shifted(shift, |own| p::mid(own, f, p::body(), word, mid + dx as f32 / SCALE, line + dy as f32 / SCALE, 0xFFFF_FFFF));
-        }));
         for (x0, x1, ink) in [(from, to.min(a), tones.soft), (from.max(a), to.min(b), tones.on_light), (from.max(b), to, tones.soft)] {
             if x1 <= x0 {
                 continue;
             }
             cv.set_clip(clip.intersect(crate::Rect::new(x0, clip.y0, x1, clip.y1)));
-            match &large {
-                Some(large) => large.lay_sized(cv, [mid * SCALE, (line + 10.0) * SCALE], size, [0.0; 2], there, ink),
-                None => p::mid(cv, f, p::body(), word, *mid, line, p::faint(ink, there).unwrap_or(0x01FF_FFFF)),
-            }
+            p::mid(cv, f, p::body(), word, *mid, line, p::faint(ink, there).unwrap_or(0x01FF_FFFF));
         }
     }
     cv.set_clip(clip);

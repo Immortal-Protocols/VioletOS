@@ -5,7 +5,7 @@
 //! whatever is on them. (A question is the whole system's: crate::faceplate::ask.)
 use super::{blend, parts::PILL, pics::Row};
 use crate::corner::{stretch, CURVE};
-use crate::faceplate::{back, dark, spring::Glide, studio as st, SCALE};
+use crate::faceplate::{back, dark, spring::{spring, Glide}, studio as st, tokens::Spring, SCALE};
 use crate::{Canvas, Color, Rect};
 use std::time::Instant;
 
@@ -94,27 +94,37 @@ pub fn ramp(v: f32, a: f32, b: f32) -> f32 {
 fn mid(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
-/// How far from its place what is on a page that opens stands (device px), `v` points by its way. It goes by whole pixels, so it does not creep over the last two points of that: it is there while it still goes on by a pixel
-/// in every picture. (Else it stands, and goes on by one, and stands. The owner, 27 December: "before settling, icons and text shift position by a few pixels".)
-fn stands_off(v: f32) -> i32 {
-    ((v.abs() - 2.0).max(0.0).copysign(v) * SCALE).round() as i32
-}
 /// How dark the page under one that opens goes, at the most; and one under a shape of version 12.
 const VEIL: f32 = 0.16;
 const BEHIND: f32 = 0.30;
+/// So far on its way a box shows what was touched, and from there on the page.
+const TURNS: f32 = 0.17;
 /// Half way a shape's corner is this share of the way from its own to a full round.
 const ROUNDER: f32 = 0.62;
 
-/// How far a page is there while its phone is `p` (0 to 1) on its way: all of it before the phone is half way.
-pub fn there(p: f32) -> f32 {
-    ramp(p, 0.0, 0.38)
+/// Two pages one after the other while the phone that is on both is on its way: how much is seen of the one, and of the other. `light` is -1 for the one the phone leaves, 0 for the ground alone, and 1 for the other: it goes from the one end
+/// to the other by its own spring (`LIGHT`), so never is anything of both seen, whichever way it goes and wherever it is turned round; and the one gives way to the other while a hint of it is left (`HINT`), so there is no empty picture between them. (They were seen through each other for six pictures, two names and two rows of keys in one place.)
+pub const LIGHT: Spring = spring(0.22, 1.0);
+pub fn left(light: f32) -> f32 {
+    if light < 0.0 { hinted(-light) } else { 0.0 }
 }
-/// A page comes up over another while its phone is on its way.
-pub fn fade(c: &mut Canvas, page: &Canvas, under: &Canvas, p: f32) {
-    let (there, dark) = (of_256(there(p)), of_256(VEIL * ramp(p, 0.0, 0.5)));
-    let under_it = (256 - dark) * (256 - there) >> 8;
-    for row in (0..crate::H).map(|y| y * crate::W..(y + 1) * crate::W) {
-        blend::both(&mut c.px[row.clone()], &under.px[row.clone()], under_it, &page.px[row], there);
+pub fn there(light: f32) -> f32 {
+    if light < 0.0 { 0.0 } else { hinted(light) }
+}
+const HINT: f32 = 0.16;
+fn hinted(t: f32) -> f32 {
+    HINT + (1.0 - HINT) * smooth(t.clamp(0.0, 1.0))
+}
+fn smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+/// The one of them that is seen, as much as it is.
+pub fn fade(c: &mut Canvas, page: &Canvas, under: &Canvas, light: f32) {
+    let (ground, all) = (c.toned(st::GROUND), ..crate::W * crate::H);
+    let (seen, how) = if light < 0.0 { (under, left(light)) } else { (page, there(light)) };
+    c.px[all].copy_from_slice(&seen.px[all]);
+    if how < 1.0 {
+        blend::into(&mut c.px[all], ground, 256 - of_256(how));
     }
 }
 
@@ -237,8 +247,9 @@ pub struct Window {
     r: [f32; 4],
     corner: f32,
     curve: f32,
-    /// How far what is on it stands from its place, in device px.
+    /// How far what is on it stands from its place, in device px; or it is carried: as large as the box is wide, from the box's own top on.
     by: (i32, i32),
+    carried: bool,
     /// What it is painted in, and how much of what is on it is to be seen (0 to 1).
     ground: Color,
     there: f32,
@@ -253,19 +264,23 @@ pub struct Window {
 }
 
 impl Window {
-    /// The box grows until it is the page.
+    /// The box grows until it is the page, and what is on that goes with it: it is as large as the box is by then and begins at its top, as an application in its window does (runtime/open/motion_draw.rs). What was touched goes first,
+    /// about the box's middle, then the page comes; no edge uncovers it. (It stood at its place at its full size and the box was a hole in the page over it: letters cut at the top and at both sides for ten pictures.)
     pub fn page(from: Origin, p: f32) -> Window {
         let ([x, y, w, h], q) = (from.at, 1.0 - p);
+        // (what is on the box is the one or the other, never both and never nothing)
+        let (was, is) = if p < TURNS { (hinted(1.0 - p / TURNS), 0.0) } else { (0.0, hinted(ramp(p, TURNS, 0.42))) };
         Window {
             r: [x * q, y * q, 360.0 - (360.0 - x - w) * q, 800.0 - (800.0 - y - h) * q],
             corner: mid(from.corner, st::GLASS, p),
             // (what is round begins round, and is it again before it lands: with the corners of a box it lay round it, and at the end its rim went by a pixel)
             curve: mid(from.curve(), CURVE, (1.4 * p).min(1.0)),
-            by: (stands_off((x + w / 2.0 - 180.0) * q * 0.3), stands_off((y + h / 2.0 - 260.0) * q * 0.3)),
-            ground: crate::mix(from.fill, st::GROUND, ramp(p, 0.3, 0.8)),
-            there: ramp(p, 0.25, 0.8),
-            ghost: (from, 1.0 - ramp(p, 0.0, 0.3)),
-            went: (0, 0),
+            by: (0, 0),
+            carried: true,
+            ground: crate::mix(from.fill, st::GROUND, ramp(p, 0.04, 0.3)),
+            there: is,
+            ghost: (from, was),
+            went: (((180.0 - x - w / 2.0) * p * SCALE).round() as i32, ((400.0 - y - h / 2.0) * p * SCALE).round() as i32),
             left: None,
             veil: VEIL * ramp(p, 0.0, 0.5),
             rim: 0.0,
@@ -287,6 +302,7 @@ impl Window {
             corner: corner + (wide.min(high) / 2.0 - corner).max(0.0) * ROUNDER * 4.0 * q * (1.0 - q),
             curve: CURVE,
             by: (px((cx - 180.0) * 0.3), px((cy - 400.0) * 0.3)),
+            carried: false,
             ground: crate::mix(from.fill, ground, soft(ramp(seen, 0.1, 0.5))),
             there: soft(ramp(seen, 0.35, 0.8)),
             ghost: (from, 1.0 - soft(ramp(seen, 0.0, 0.4))),
@@ -319,6 +335,7 @@ impl Window {
         // (its own ground turns with the box's, or one would see its rim in there)
         let turns: [i32; 3] = std::array::from_fn(|k| (own_ground >> (8 * k) & 255) as i32 - (from.fill >> (8 * k) & 255) as i32);
         let turned = |p: Color| (0..3).fold(p & 0xFF00_0000, |out, k| out | (((p >> (8 * k) & 255) as i32 + turns[k]).clamp(0, 255) as u32) << (8 * k));
+        let mut carried = (self.carried && there > 0).then(|| Carried::new((r[2] - r[0]) / w as f32, [r[0], r[1]]));
         for y in 0..h {
             let row = y as usize * crate::W..(y as usize + 1) * crate::W;
             let mut below = &under.px[row.clone()];
@@ -339,7 +356,9 @@ impl Window {
             let on = &mut line[from as usize..to as usize];
             on.fill(own_ground);
             let (sy, a, b) = (y - self.by.1, from.max(self.by.0), to.min(w + self.by.0));
-            if there > 0 && (0..h).contains(&sy) && a < b {
+            if let Some(it) = &mut carried {
+                blend::onto(on, it.row(page, y, from as usize..to as usize), there);
+            } else if there > 0 && (0..h).contains(&sy) && a < b {
                 let src = sy as usize * crate::W + (a - self.by.0) as usize;
                 let src = &page.px[src..src + (b - a) as usize];
                 let dst = &mut on[(a - from) as usize..(b - from) as usize];
@@ -384,6 +403,37 @@ impl Window {
                 }
             }
         }
+    }
+}
+
+/// A page as large as its box is wide, a row of the glass at a time.
+struct Carried {
+    size: f32,
+    top: f32,
+    steep: f32,
+    across: blend::Across,
+    /// One row between two of the page's, and that as wide as it is now.
+    between: Vec<Color>,
+    out: Vec<Color>,
+}
+impl Carried {
+    fn new(size: f32, [left, top]: [f32; 2]) -> Carried {
+        let steep = 1.0 + ramp(size, 0.93, 1.0) * 11.0;
+        let (from, step) = (((0.5 - left) / size - 0.5) as f64 * 65536.0, 65536.0 / size as f64);
+        let across = blend::Across::steep(crate::W, from as i64, step as i64, crate::W, steep);
+        Carried { size, top, steep, across, between: vec![0; crate::W + 1], out: vec![0; crate::W] }
+    }
+    /// The columns `of` of the glass's row `y`.
+    fn row(&mut self, page: &Canvas, y: i32, of: std::ops::Range<usize>) -> &[Color] {
+        let at = ((y as f32 + 0.5 - self.top) / self.size - 0.5).clamp(0.0, crate::H as f32 - 1.0);
+        let (on, w) = blend::steeper(at.fract() * 256.0, self.steep);
+        let n = (at as usize + on as usize).min(crate::H - 1);
+        let line = |n: usize| &page.px[n * crate::W..(n + 1) * crate::W];
+        blend::both(&mut self.between[..crate::W], line(n), 256 - w, line((n + 1).min(crate::H - 1)), w);
+        self.between[crate::W] = self.between[crate::W - 1];
+        let out = &mut self.out[..of.len()];
+        self.across.draw(out, of.start, &self.between);
+        out
     }
 }
 

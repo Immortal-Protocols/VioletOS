@@ -405,3 +405,20 @@ fn a_phone_further_back_is_smaller_darker_and_drawn_only_where_it_shows() {
     moving(&mut whole, Some(&p), 180.0, 150.0, 156.0, 1.0, 0.0, None, 0.0);
     assert!(whole.px[..] == cv.px[..]);
 }
+
+/// A picture as large as the glass is the same drawn a part at a time, what it says at its top left out too, and nothing as large as that is kept for it.
+#[test]
+fn as_large_as_the_glass_it_can_be_drawn_in_parts() {
+    let of = |w: usize, h: usize| (0..w * h).map(|i| 0xFF00_0000 | (((i % w) * 7 + i / w * 3) as u32 & 0xFF) * 0x01_0203 & 0xFF_FFFF).collect::<Vec<u32>>();
+    for pic in [Picture::of(of(W, H)), Picture::listed_of(of(size(236.0).0, size(236.0).1), 236.0)] {
+        let mut parts = Canvas::new(crate::W, crate::H);
+        for n in 0..16 {
+            parts.set_clip(Rect::new(0, n * 100, crate::W as i32, (n + 1) * 100));
+            whole(&mut parts, &pic);
+        }
+        assert!(pic.sizes.borrow().is_empty(), "nothing of it is kept");
+        let mut once = Canvas::new(crate::W, crate::H);
+        whole(&mut once, &pic);
+        assert!(parts.px[..] == once.px[..]);
+    }
+}
