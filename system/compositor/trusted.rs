@@ -71,6 +71,7 @@ pub const CAP_OS_KEEP: u32 = 1 << 19;
 pub const CAP_USB: u32 = 1 << 20;
 /// Separate from the system USB diagnostics switch and the one-shot screen prompt.
 pub const CAP_USB_SERIAL: u32 = 1 << 21;
+pub const CAP_INSTALL_CHANGE: u32 = 1 << 24;
 pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
@@ -80,6 +81,7 @@ pub const PAIR_PASSKEY: u8 = 3;
 /// screen shares). The old look prints it in its capitals.
 pub fn cap_words(cap: u32) -> Option<&'static str> {
     Some(match cap {
+        CAP_INSTALL_CHANGE => "install this update",
         CAP_INSTALL_APPS => "install apps",
         CAP_CREDENTIAL_MIGRATION => "keep protected data when updated",
         CAP_NET => "use the internet",
@@ -792,7 +794,7 @@ impl Pass {
 pub const TITLE: usize = 24;
 /// The longest reason a prompt gives, and the longest name of a picture (runtime/open/sysui.rs
 /// `manifest_why`, protocol SCREEN_PROMPT_WHY).
-pub const WHY: usize = 96;
+pub const WHY: usize = 160;
 pub const PICTURE_NAME: usize = 16;
 
 /// What a prompt says besides its title, as the Open Runtime gives it just before the prompt
@@ -809,7 +811,7 @@ pub struct Words {
 impl Words {
     pub const NONE: Words = Words { pid: 0, picture: [0; PICTURE_NAME], picture_len: 0, why: [0; WHY], why_len: 0 };
     /// Piece `k` of SCREEN_PROMPT_WHY for app `pid`: 0 the picture's name (and the words start
-    /// afresh), 1, 2 and 3 why's 32-byte pieces in turn; a piece for another app, or out of
+    /// afresh), 1 through 5 why's 32-byte pieces in turn; a piece for another app, or out of
     /// turn, is not taken.
     pub fn take(&mut self, pid: u32, k: u32, data: &[u8; 32]) -> bool {
         let text = &data[..data.iter().position(|&b| b == 0).unwrap_or(32)];
@@ -824,7 +826,7 @@ impl Words {
             }
             return true;
         }
-        if pid == 0 || pid != self.pid || k > 3 || self.why_len > (k as usize - 1) * 32 {
+        if pid == 0 || pid != self.pid || k as usize > WHY / 32 || self.why_len > (k as usize - 1) * 32 {
             return false;
         }
         self.why_len = self.why_len.max((k as usize - 1) * 32).min(WHY);

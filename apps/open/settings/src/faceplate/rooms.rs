@@ -618,6 +618,10 @@ impl Rooms {
                 self.ask("Forget learned words?", "The names and words the keyboard has picked up from you go.", "Forget", Action::ForgetWords);
                 None
             }
+            Act::AskClearIncident => {
+                self.ask("Clear code?", "The count and technical details go too.", "Clear", Action::ClearIncident);
+                None
+            }
             Act::AskPowerOff => {
                 self.ask("Power off?", "The side key turns it on again.", "Power off", Action::PowerOff);
                 None

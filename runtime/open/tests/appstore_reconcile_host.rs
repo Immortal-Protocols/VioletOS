@@ -40,7 +40,7 @@ mod memory {
 mod wire;
 
 mod policy {
-    pub use super::wire::{envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
+    pub use super::wire::{declared_caps, CAPS, PRIVILEGED, MANIFEST_MAX, envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
 }
 
 #[path = "../sort.rs"]
@@ -455,6 +455,9 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
             artifact: sha256(&bundle), slots: vec!["account".into(), "messages".into()] };
         (provenance, bundle.len() as u32, sha256(&program))
     }
+    // A provisioned store needs its first refresh before a protected install.
+    let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
+    store.accept_verdicts(&mut medium, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
     let (p1, len1, d1) = stage(&mut store, &mut fs, &mut medium, 1);
     let initial = store.prepare_release(&mut medium, "chat", len1, p1).unwrap();
     assert!(!initial.requires_migration_approval());
@@ -817,4 +820,29 @@ fn an_unread_directory_says_nothing_of_a_deleted_app() {
     // put back from an older state: refused as a whole
     medium.sealed_gen = medium.sealed_gen.map(|g| g + 1);
     assert_eq!(say(&mut medium), None);
+}
+
+#[test]
+fn lazy_program_id_uses_only_verified_file_chunks_and_the_length() {
+    let mut data = vec![b'a'; 65536];
+    data.extend_from_slice(b"xyz");
+    // Same two-chunk test vector as test_violet_symbols.py. Move the
+    // program after a license and change its path and manifest.
+    let first = 331;
+    for license in [b"".as_slice(), b"license".as_slice()] {
+        let program = if license.is_empty() { "bin/one" } else { "bin/two" };
+        let files = [("LICENSE", 0o644, license), (program, 0o755, data.as_slice())];
+        let raw = bundle::encode_with(program, program, &files, true).unwrap();
+        let meta = bundle::parse_metadata(&raw).unwrap();
+        let f = meta.files.iter().find(|f| f.path == program).unwrap();
+        bundle::sealed::register("sample", first, &raw);
+        let id = bundle::sealed::program_id(first, f.offset, f.len).unwrap();
+        let hex: String = id.iter().map(|v| format!("{v:02x}")).collect();
+        assert_eq!(hex, "3e6972364aebc1a0090ac1edb3ce4cfd2ff21872d2aef5befd55a6c1a1e3582a");
+        assert_ne!(bundle::sealed::program_id(first, f.offset, f.len - 1), Some(id));
+        assert!(bundle::sealed::program_id(first, f.offset + 1, f.len).is_none());
+        assert!(bundle::sealed::program_id(first, f.offset, u32::MAX).is_none());
+        bundle::sealed::forget("sample");
+        assert!(bundle::sealed::program_id(first, f.offset, f.len).is_none());
+    }
 }

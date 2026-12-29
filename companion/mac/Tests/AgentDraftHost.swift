@@ -11,7 +11,8 @@ enum AgentDraftHost {
         try AgentSkill.stage(support: dir)
         try AgentSkill.stage(support: dir)
         let skill = try String(contentsOf: dir.appendingPathComponent("agent-skills/violet/SKILL.md"), encoding: .utf8)
-        for term in ["apps build", "os status", "companion/mac", "connection.md"] {
+        for term in ["apps build", "os status", "companion/mac", "connection.md",
+                     "@wonderdawg", "@nskpaun", "@Leanderlorenzo", "release/YYYY-MM-DD", "daily dogfooding"] {
             precondition(skill.contains(term))
         }
         let prompt = AgentSkill.prompt(support: dir, checkout: repo)

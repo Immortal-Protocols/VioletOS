@@ -25,6 +25,7 @@ pub struct App {
     /// Its marker drawing, where it has one.
     pub sign: String,
     /// When it came into the store, YYYY-MM-DD, and when its code changed last (seconds since 1970).
+    pub indexed: bool,
     pub since: String,
     pub pushed: i64,
     pub stars: u32,
@@ -196,6 +197,7 @@ pub fn all(entries: &[Entry], remote: &[RemoteRepo], me: &str, came: &dyn Fn(&st
         let said = far.map(|r| r.description.as_str()).unwrap_or("");
         let (name, line, text) = tidy(&e.title, said);
         let line = LINES.iter().find(|(k, _)| *k == e.key || *k == e.id).map_or(line, |(_, l)| l.to_string());
+        let line = e.status().unwrap_or(line);
         let words = far.map_or(format!("{} {}", e.id, e.title), |r| format!("{} {} {} {}", r.name, r.pkg_id, r.description, r.topics.join(" "))).to_lowercase();
         let app = App {
             key: e.key.clone(),
@@ -208,6 +210,7 @@ pub fn all(entries: &[Entry], remote: &[RemoteRepo], me: &str, came: &dyn Fn(&st
             kind: kind_of(&words),
             repo: far.map(|r| r.full_name.clone()).unwrap_or(if e.removable { repo } else { String::new() }),
             sign: e.picture.clone(),
+            indexed: e.preview.is_some(),
             since: far.map(|r| r.created.clone()).unwrap_or_default(),
             pushed: far.map_or(0, |r| r.pushed),
             stars: far.map_or(0, |r| r.stars),
@@ -230,7 +233,7 @@ pub fn all(entries: &[Entry], remote: &[RemoteRepo], me: &str, came: &dyn Fn(&st
 
 /// What is in the store: everything with its code on GitHub, the newest first.
 pub fn newest(apps: &[App]) -> Vec<&App> {
-    let mut v: Vec<&App> = apps.iter().filter(|a| !a.repo.is_empty() && !a.since.is_empty()).collect();
+    let mut v: Vec<&App> = apps.iter().filter(|a| !a.repo.is_empty() && (a.indexed || !a.since.is_empty())).collect();
     v.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.name.cmp(&b.name)));
     v
 }
@@ -265,7 +268,7 @@ pub fn made<'a>(apps: &'a [App], me: &str) -> Vec<&'a App> {
 pub fn search<'a>(apps: &'a [App], words: &str) -> Vec<&'a App> {
     let long = words.trim().chars().count() > 2;
     let begins = |text: &str| words.split_whitespace().all(|w| text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(&w.to_lowercase())));
-    let rank = |a: &App| find::fits(words, &a.name, &[&a.line, &a.by], KINDS[a.kind as usize].0).or_else(|| (long && begins(&a.text)).then_some(5));
+    let rank = |a: &App| find::fits(words, &a.name, &[&a.line, &a.by, &a.repo, &a.id], KINDS[a.kind as usize].0).or_else(|| (long && begins(&a.text)).then_some(5));
     let mut v: Vec<(usize, &App)> = apps.iter().filter_map(|a| Some((rank(a)?, a))).collect();
     v.sort_by_key(|(at, _)| *at);
     v.into_iter().map(|(_, a)| a).collect()

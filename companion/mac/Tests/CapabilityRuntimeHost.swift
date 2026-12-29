@@ -121,6 +121,8 @@ enum CapabilityRuntimeHost {
         let err = CapabilityError.forbidden("denied")
         try check(err.httpStatus == 403, "forbidden must map to 403")
         try check(err.httpJSON["errorCode"] as? String == "forbidden", "errorCode mismatch")
+        let broken = CapabilityError.buildFailed("mismatched types")
+        try check(broken.httpStatus == 422 && broken.code == "build_failed", "an app that does not build is not an internal error")
         let ai = err.aiToolPayload()
         try check(ai["success"] as? Bool == false, "aiToolPayload success must be false")
     }

@@ -3,4 +3,4 @@ name = "store"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-violet.workspace = true
+violet = { workspace = true, features = ["store-index"] }

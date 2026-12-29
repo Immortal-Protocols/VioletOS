@@ -78,6 +78,7 @@ class PreviewImagePolicyTests(unittest.TestCase):
         recipe = makefile.split("mac-emulator-image: setup $(MUSL64)\n", 1)[1].split("# The 32-bit", 1)[0]
         self.assertIn("VIOLET_ARCH=aarch64 $(PYTHON) tools/build_python.py ensure", recipe)
         self.assertIn("VIOLET_EMULATOR_STUDIO_DEFAULT=1", recipe)
+        self.assertIn('VIOLET_SYMBOL_DIR="$${VIOLET_SYMBOL_DIR:-$$HOME/.violet-symbols}"', recipe)
         self.assertIn("VIOLET_OPEN_LDSO=1", recipe)
         generic = makefile.split("qemu-image: setup $(MUSL64)\n", 1)[1].split("#", 1)[0]
         self.assertNotIn("VIOLET_OPEN_LDSO", generic)

@@ -40,6 +40,7 @@ sys.path.insert(0, str(REPO / "image/packages"))
 sys.path.insert(0, str(REPO / "tools"))
 import board as boards  # noqa: E402
 import violet_build_cas as cas  # noqa: E402
+import violet_symbols as symbols
 import violet_toolchain as tc  # noqa: E402
 
 
@@ -59,7 +60,7 @@ ROOT_BYTES = 0x300000
 
 
 def rust_flags(rustc, board, out=None):
-    return [rustc, "--edition=2021", "--target=" + boards.ARCHES[board["arch"]]["rust_target"], "-Cpanic=abort",
+    return [rustc, *symbols.rust_flags(), "--edition=2021", "--target=" + boards.ARCHES[board["arch"]]["rust_target"], "-Cpanic=abort",
             "-Copt-level=s", "-Ccodegen-units=1", "-Ctarget-cpu=" + board["cpu"],
             *cas.rust_remap_flags(REPO, out, sysroot=cas.rust_sysroot(rustc))]
 
@@ -109,7 +110,7 @@ def build(out):
         ld, objcopy = (image._llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy"))
         rustc = find_rustc(boards.ARCHES[ARCH]["rust_target"])
         c_remap = cas.c_remap_flags(REPO, out)
-        common = [cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",
+        common = [cc, *symbols.c_flags(), *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",
                   "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
                   "-ffunction-sections", "-fdata-sections", *c_remap]
         platform_include = REPO / "platform/sel4/include"
@@ -230,7 +231,8 @@ def build(out):
         return signed, ["loader-verified.a", "verify-crypto.o", bearssl_objs[1], "strings.o"]
 
     entry = image.symbols(image._llvm_sibling(cc, "llvm-nm"), out / "root.elf")["_start"]
-    kernel_bytes = image.boot_image(out, board, kernel, root.ljust(ROOT_BYTES, b"\0"), entry, image.c_flags(cc, board), run, verify)
+    kernel_bytes = image.boot_image(out, board, kernel, root.ljust(ROOT_BYTES, b"\0"), entry, image.c_flags(cc, board) + symbols.c_flags(), run, verify)
+    symbols.system_image(out, "qemu", ARCH, kernel, "qemu64.bin", loader="entry")
     print("Verified boot: the entry stub checks the kernel and the root task" +
           (" and the /apps image." if bind_apps else "; the /apps image is NOT bound (developer image)."))
 

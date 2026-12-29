@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 if str(REPO / "tools") not in sys.path:
     sys.path.insert(0, str(REPO / "tools"))
+import violet_symbols as symbols
 import violet_toolchain as tc
 from fogona_firmware import firmware_cache, require_touch, touch_path, verify_touch
 ARCH = "aarch64"
@@ -210,7 +211,7 @@ def build_kernel(out, timeout_sec=0, cores=8):
         [
             str(cmake_bin or "cmake"), "-GNinja", "-S", src, "-B", kernel,
             "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
-            "-DTRIPLE=aarch64-none-elf",
+            symbols.kernel_flags(src), "-DTRIPLE=aarch64-none-elf",
             "-DPYTHON3=" + str(py),
             *[f"-D{k}={v}" for k, v in kernel_options.items()],
         ],
@@ -430,7 +431,7 @@ def usb_test_defines(environ):
     return ["-DFOGONA_USB_TEST_PROMPTS"]
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto", bt_firmware=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto", bt_firmware=None, volatile_storage=False):
     pkg = packages_build()
     pkg.refuse_diagnostics(os.environ)
     refuse_release_options(
@@ -440,13 +441,18 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         fp_probe=fp_probe,
         skip_initfs=skip_initfs,
     )
+    if volatile_storage and (timeout_sec <= 0 or os.environ.get("VIOLET_RELEASE") != "0"
+                             or wlan_firmware is not None or gpu_firmware is not None or fp_service):
+        raise SystemExit("--volatile-storage requires a timed, no-radio, no-GPU development image without fingerprint.")
     if os.environ.get("VIOLET_RELEASE") == "1":
+        import daily_release
         pkg.companion_key_path(REPO, os.environ)
         require_release_system_version(os.environ)
         if gpu_firmware is None:
             raise SystemExit("A release build requires Adreno 610 GPU firmware (--gpu-firmware).")
         if wlan_firmware is None:
             raise SystemExit("A release build requires radio/WLAN firmware (--wlan-firmware).")
+        daily_release.check(REPO, publishing=True)
     qualify = os.environ.get("VIOLET_TURNIP_QUALIFY") == "1"
     play = os.environ.get("VIOLET_TURNIP_PLAY") == "1"
     if play and (qualify or os.environ.get("VIOLET_GPU_CHECK_STAGING") == "1"):
@@ -518,7 +524,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     ld, objcopy, nm = (qemu64._llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
 
     common = [
-        cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz",
+        cc, *symbols.c_flags(), *violet_arch.clang_flags(), "-mstrict-align", "-Oz",
         "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
         "-fno-pic", "-ffunction-sections", "-fdata-sections",
@@ -614,7 +620,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
 
     packages.components(
         REPO, out, cc, common, incs, rustc, shims,
-        storage_backend=HERE / "storage.rs", target="fogona",
+        storage_backend=HERE / "storage.rs", target="fogona", volatile_storage=volatile_storage,
         touch_backend=HERE / "touch.rs", power_backend=HERE / "power.rs",
         radio_backend=HERE / "radio.rs", radio_objects=radio_objects,
         audio_backend=HERE / "audio.rs" if daily_audio else None,
@@ -733,6 +739,13 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             built_gputest = out / "initfs-build/gputest"
             if built_gputest.exists():
                 shutil.copy2(built_gputest, out / "gputest")
+
+    # Fogona embeds the entire kernel ELF (other targets copy PT_LOAD only).
+    # Never publish the detached line tables inside a boot image.
+    shipped_kernel = kernel / "kernel.elf"
+    if symbols.enabled():
+        run([objcopy, "--strip-debug", shipped_kernel, "kernel.ship.elf"])
+        shipped_kernel = out / "kernel.ship.elf"
 
     # 4. Link the fogona ARM64 Image loader embedding kernel.elf, root.bin, initfs.cpio, vrk.bin,
     #    and the Chipone ICNL9916C SRAM touch firmware.
@@ -923,7 +936,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     payload_base = (
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
-        f'kernel_elf: .incbin "{kernel / "kernel.elf"}"\nkernel_elf_end:\n'
+        f'kernel_elf: .incbin "{shipped_kernel}"\nkernel_elf_end:\n'
         '.balign 16\n.global root_bin,root_bin_end\n'
         f'root_bin: .incbin "{out / "root.bin"}"\nroot_bin_end:\n'
         '.balign 16\n.global vrk_blob,vrk_blob_end\n'
@@ -933,7 +946,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         f'{manifest_inc}{modem_inc}{ipa_inc}{audio_inc}{fp_inc}{gpu_inc}'
     )
     loader_flags = [
-        cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
+        cc, *symbols.c_flags(), "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
         "-mstrict-align", "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
         "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
@@ -1092,6 +1105,11 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         f"gpu={'on' if gpu_firmware is not None else 'off'}, "
         f"cores={cores}, timeout={timeout_sec}s)"
     )
+    symbols.system_image(out, "fogona", "aarch64", kernel, "boot.img",
+                         options={"cores": cores, "timeout_sec": timeout_sec,
+                                  "initfs_layout": resolved_layout, "firmware_source": firmware_source,
+                                  "gpu": gpu_firmware is not None, "fingerprint": fp_service,
+                                  "radio": wlan_firmware is not None, "volatile_storage": volatile_storage})
     return boot_img
 
 
@@ -1234,6 +1252,8 @@ def main():
                    help="CPU core count for seL4 SMP (1..8, default: VIOLET_CORES or 8)")
     p.add_argument("--timeout-sec", type=int, default=0,
                    help="Auto-reboot timeout in seconds (0 = disable the timeout)")
+    p.add_argument("--volatile-storage", action="store_true",
+                   help="timed development trial only, leave the installed phone's storage closed")
     p.add_argument("--skip-initfs", action="store_true",
                    help="Reuse existing build/sel4/fogona/initfs.cpio if present")
     p.add_argument("--lightweight", action="store_true", help="developer test with optional fingerprint, GPU and cellular firmware")
@@ -1312,7 +1332,7 @@ def main():
         gpu_zap_dir=args.gpu_zap_dir,
         require_gpu=require_gpu,
     )
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout, bt_firmware=args.bt_firmware)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout, bt_firmware=args.bt_firmware, volatile_storage=args.volatile_storage)
 
 
 if __name__ == "__main__":

@@ -110,6 +110,33 @@ class Rehearsal(unittest.TestCase):
             self.release(*args, **kwargs)
         self.assertEqual(list(self.out.glob("*.vota")) if self.out.exists() else [], [], "a refused release leaves no bundle")
 
+    def test_daily_source_survives_ota_packaging(self):
+        from test_publish_ota import cpio_entry, initfs, vgz1
+        commit = "a" * 40
+        pin = "release/2028-02-29@" + commit
+
+        def candidate(stamp):
+            archive = cpio_entry("etc/violet-release", stamp.encode()) + initfs(commit)
+            return boot_image(22, ota_bundle.RELEASE_MARK, self.root, self.games, vgz1(archive))
+
+        with mock.patch.object(publish_ota.daily_release, "check", return_value=pin):
+            for channel in ("prod", "rc"):
+                bundle, feed = self.release(candidate(pin), 22, channel=channel)
+                self.assertEqual(ota_feed.verify_feed(feed, self.release_phone, "fogona", bundle)["key_id"], sign.RELEASE_KEY_ID)
+                self.refused("Artifact", candidate(pin.replace("29@", "28@")), 22, channel=channel)
+                self.refused("Artifact", boot_image(22, ota_bundle.RELEASE_MARK, self.root, self.games), 22, channel=channel)
+        ota, mac = self.d / "pair.vota", self.d / "pair.json"
+        ota.write_bytes(bundle)
+        meta = dict(release_source=pin, source_commit=commit, version="1.3.0", build="8",
+                    filename="test.dmg", sha256="b" * 64)
+        mac.write_text(json.dumps(meta))
+        pair = publish_ota.daily_release.pair(pin, ota, mac)
+        self.assertEqual(pair["os"]["version"], 22)
+        self.assertEqual(pair["mac"]["build"], "8")
+        mac.write_text(json.dumps(dict(meta, release_source=pin.replace("29@", "28@"))))
+        with self.assertRaisesRegex(SystemExit, "Artifact"):
+            publish_ota.daily_release.pair(pin, ota, mac)
+
     def test_a_release_image_reaches_a_release_phone(self):
         for channel in ("prod", "rc"):
             bundle, feed = self.release(boot_image(22, ota_bundle.RELEASE_MARK, self.root, self.games), 22, channel=channel)

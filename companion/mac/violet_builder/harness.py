@@ -18,6 +18,10 @@ from .prompts import PYTHON_SYSTEM_PROMPT, RUST_SYSTEM_PROMPT
 
 REPO = Path(__file__).resolve().parents[3]
 _STARTER_APPS = frozenset({"example", "tally"})
+# A first Rust build compiles violet itself.
+BUILD_SECONDS = 180
+# What of a failed build goes back to the local model, whose context is small.
+MOST_ERROR = 4000
 _EDIT_INTENT_RE = re.compile(
     r"\b(update|edit|modify|change|fix|add|remove|improve|tweak|restyle|rename|existing|my)\b",
     re.IGNORECASE,
@@ -114,6 +118,7 @@ class BuildResult:
     repairs: int = 0
     output_chars: int = 0
     error: str = ""
+    summary: str = ""   # the error in one line, when the build tool gave one
     trace: list[dict] = field(default_factory=list)
 
 
@@ -220,7 +225,10 @@ def _run_agent_build(workspace: Path, name: str, host_python: str = "/opt/homebr
     t0 = time.monotonic()
     cmd = [host_python, str(REPO / "tools/agent_build.py"), "build", name, str(workspace)]
     env = dict(os.environ, VIOLET_HOST_PYTHON=host_python)
-    r = subprocess.run(cmd, cwd=workspace, env=env, capture_output=True, text=True, timeout=60)
+    try:
+        r = subprocess.run(cmd, cwd=workspace, env=env, capture_output=True, text=True, timeout=BUILD_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False, {}, f"The build was still running after {BUILD_SECONDS} seconds and was stopped.", time.monotonic() - t0
     dt = time.monotonic() - t0
     meta = {}
     for line in reversed(r.stdout.splitlines()):
@@ -233,8 +241,9 @@ def _run_agent_build(workspace: Path, name: str, host_python: str = "/opt/homebr
                 pass
     if r.returncode == 0 and meta.get("ok"):
         return True, meta, "", dt
+    # agent_build.py puts the errors first and drops the warnings: the start is what a repair needs.
     err = (r.stderr or r.stdout or "build failed").strip()
-    return False, meta, err[-1400:], dt
+    return False, meta, err if len(err) <= MOST_ERROR else err[:MOST_ERROR].rstrip() + "\n[more errors not shown]", dt
 
 
 def _capture_source_inputs(workspace: Path, name: str, lang: str) -> dict[str, bytes]:
@@ -321,6 +330,7 @@ def build_app_local(
     last_name = forced_name or "app"
     last_title = forced_title or "App"
     last_err = ""
+    last_summary = ""
 
     for attempt in range(max_repairs + 1):
         if on_progress:
@@ -335,7 +345,7 @@ def build_app_local(
                 if on_progress is not None else None,
             )
         except Exception as exc:
-            last_err = f"Local model request failed: {exc}"
+            last_err, last_summary = f"Local model request failed: {exc}", ""
             trace.append({"attempt": attempt, "phase": "llm", "error": last_err})
             break
 
@@ -355,7 +365,7 @@ def build_app_local(
             code, caps, lint_err = lint_and_fix_rust(parsed.code, merged_caps)
 
         if lint_err:
-            last_err = lint_err
+            last_err, last_summary = lint_err, ""
             trace.append({"attempt": attempt, "phase": "lint", "llm_s": round(llm_dt, 2), "error": lint_err})
             messages.append({"role": "user", "content": f"Fix this error and output the complete JSON + code blocks:\n{lint_err}"})
             continue
@@ -366,7 +376,7 @@ def build_app_local(
             if on_source_inputs is not None:
                 on_source_inputs(name, chosen_lang, source_inputs)
         except Exception as exc:
-            last_err = f"Could not capture exact app source before building: {exc}"
+            last_err, last_summary = f"Could not capture exact app source before building: {exc}", ""
             trace.append({"attempt": attempt, "phase": "source", "error": last_err})
             break
         if on_progress:
@@ -406,7 +416,10 @@ def build_app_local(
                 trace=trace,
             )
 
-        last_err = build_err
+        last_err, last_summary = build_err, "" if meta.get("ok") else str(meta.get("error") or "")
+        if meta.get("setup"):
+            # this Mac lacks a tool: writing the app again cannot help
+            break
         messages.append({
             "role": "user",
             "content": f"Build/check failed with:\n{build_err}\n\nFix it and output the complete JSON + {chosen_lang} code blocks.",
@@ -423,5 +436,6 @@ def build_app_local(
         repairs=max_repairs,
         output_chars=chars_total,
         error=last_err,
+        summary=last_summary,
         trace=trace,
     )

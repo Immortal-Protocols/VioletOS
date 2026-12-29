@@ -545,6 +545,7 @@ struct PhoneAppsView: View {
                     .padding(10)
                     .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
 
+                    ReportProblemButton(area: .build)
                     HStack(spacing: 10) {
                         Button("Retry Mac Build") {
                             openApp(app, forcedMode: .macNative)

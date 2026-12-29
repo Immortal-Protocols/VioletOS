@@ -311,6 +311,7 @@ impl CableTouches {
 pub fn needs_a_hand(line: &str, agent: bool) -> bool {
     let mut w = line.split_whitespace();
     match (w.next(), w.next(), w.next()) {
+        (Some("incident"), _, _) => true,
         (Some("meter"), Some("allow" | "revoke"), _) => true,
         (Some("update"), Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
         (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
@@ -480,6 +481,10 @@ const RULES: [(&str, u8); 21] = [
     ("gesture", SYSTEM | NOT_LOCKED | NOT_COVERED),
 ];
 
+#[path = "incident.rs"]
+pub mod incident;
+pub use incident::Incident;
+
 /// The existing status percentage is public. Only the visible Settings image
 /// gets the more precise voltage and current measurements.
 pub fn battery_detail_allowed(c: &Caller) -> bool {
@@ -544,6 +549,8 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("top", _) => SYSTEM,
         // Screen-share revocation is always allowed from the app in front or system/USB.
         ("screenshot", Some("display")) => SYSTEM,
+        ("incident", _) => return if incident::allowed(c) { Ok(()) } else { Err("error not allowed\n") },
+        ("python-fault", _) if c.usb => return Err("error not allowed\n"),
         ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
         // Home's delete confirmation is meaningful only while Home is visible.
         // Agent and Settings keep their existing capability-checked install path.

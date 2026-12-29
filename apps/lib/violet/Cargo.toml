@@ -3,6 +3,9 @@ name = "violet"
 version = "0.1.0"
 edition = "2021"
 description = "The /dev/violet devices, drawing, text and HTTPS for VioletOS open apps"
+license = "MIT"
+repository = "https://github.com/Immortal-Protocols/VioletOS"
+readme = "README.md"
 
 [dependencies]
 libc = "0.2"
@@ -17,3 +20,13 @@ default = ["net"]
 net = ["dep:rustls", "dep:webpki-roots", "dep:miniz_oxide"]
 python-https = ["net"]
 image-fonts = []
+store-index = ["dep:serde", "dep:serde_json"]
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+optional = true
+
+[dependencies.serde_json]
+version = "1"
+optional = true

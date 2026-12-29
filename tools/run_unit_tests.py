@@ -1778,6 +1778,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("strings_test", ["platform/sel4/loader/test_strings.c"], "build/tests/power2/strings_test", [*sys_c_flags, "-Werror", "-fno-builtin"]),
         ("suspend_test", ["system/supervisor/tests/suspend_test.c"], "build/tests/power2/suspend_test", [*sys_c_flags, "-Werror"]),
         ("memory_test", ["system/supervisor/tests/memory_test.c"], "build/tests/aarch64-supervisor/memory_test", [*sys_c_flags, "-I", "system/supervisor/tests/model", "-I", "platform/sel4/include"]),
+        ("incident_record", ["system/supervisor/tests/incident_test.c"], "build/tests/aarch64-supervisor/incident_test", sys_c_flags),
         ("service_core", ["system/supervisor/tests/service_core_test.c"], "build/tests/aarch64-supervisor/service_core_test", sys_c_flags),
         ("service_core_fogona", ["system/supervisor/tests/service_core_test.c"], "build/tests/aarch64-supervisor/service_core_fogona_test", [*sys_c_flags, "-DVIOLET_FOGONA"]),
         ("ssc_wire", ["targets/moto-g-play-2024/ssc_wire.c", "targets/moto-g-play-2024/test_ssc_wire.c"], "build/tests/power2/ssc_wire_test", [*sys_c_flags, "-Werror"]),
@@ -1867,6 +1868,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("AppModelHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "AppModelHost.swift", ts / "AppModelCodexHost.swift"], REPO / "build/tests/companion-app-model/host", 8),
         ("CodexBuilderPermissionsHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "CodexBuilderPermissionsHost.swift"], REPO / "build/tests/companion-app-model/codex-builder-permissions", 8),
         ("LocalModelsStatusHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", va / "ModelResourceUsage.swift", va / "LocalModelRows.swift", ts / "LocalModelsStatusHost.swift"], REPO / "build/tests/companion-local-models/host", 10),
+        ("ProblemReportHost", [va / "ProblemReport.swift", ts / "ProblemReportHost.swift"], REPO / "build/tests/companion-report/host", 10),
         ("AgentDraftHost", [va / "AgentDraft.swift", va / "AgentSkill.swift", ts / "AgentDraftHost.swift"], REPO / "build/tests/companion-onboarding/draft", 10),
         ("OnboardingHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", va / "BuildPlace.swift", va / "AppLanguagePolicy.swift", va / "BuildCardSource.swift", va / "UnifiedChatStore.swift", va / "ChatDatabase.swift", va / "TaskLifecycle.swift", ts / "OnboardingHost.swift"], REPO / "build/tests/companion-onboarding/host", 10),
         ("MacGuidanceHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", ts / "MacGuidanceHost.swift"], REPO / "build/tests/companion-onboarding/guidance", 10),
@@ -1988,7 +1990,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
 # remains the local and release gate (including both memory configurations).
 MAC_CORE = "UnifiedChat ChatSendRouter MacVoiceRoute PairingRecovery PhoneAppsRequests ExplicitBuildEdit AppBundleDelivery PhoneTwinSync PreviewAppLaunch".split()
 HOST_CORE = "audio_host bt_fogona mic wifi_pmf pairing_test twin_host verify_test boot_verified_test policy_host appstore_reconcile paging4 paging64 sysui_host hci_host storage_host".split()
-PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants".split()
+PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants daily_release".split()
 
 
 def select_presubmit(dag: DAGRunner, swift: bool) -> None:

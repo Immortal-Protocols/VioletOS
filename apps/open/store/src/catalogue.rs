@@ -61,6 +61,9 @@ impl Kind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
+    pub preview: Option<github::index::Preview>,
+    pub baseline: Option<Vec<String>>,
+    pub revoked: bool,
     /// The application's own name on the handset (what opens it), or the catalogue's name for
     /// one that is not here.
     pub id: String,
@@ -95,6 +98,36 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn installed_status(&mut self, report: &str) {
+        if let Some(row) = report.lines().find(|row| row.split('\t').next() == Some(&self.id)) {
+            let mut fields = row.split('\t').skip(1);
+            let source = fields.next().unwrap_or("");
+            self.revoked = fields.next() == Some("true");
+            self.baseline = Some(fields.next().unwrap_or("").split_whitespace().map(String::from).collect());
+            if self.preview.as_ref().is_some_and(|p| source != "legacy" && source != p.source()) {
+                // A matching install name does not establish ownership.
+                self.preview = None;
+                self.from = None;
+                self.maker = None;
+                self.line = Some("A different source uses this name.".into());
+            }
+        }
+        if let Some(preview) = &self.preview {
+            self.uses = preview.release().map(|r| r.caps.clone()).unwrap_or_default();
+        } else if self.from.is_some() {
+            self.uses.clear();
+        }
+    }
+
+    pub fn status(&self) -> Option<String> {
+        if self.revoked { return Some("Installed version revoked".into()); }
+        if let Some(preview) = &self.preview {
+            if preview.stale() { return Some("Catalogue out of date".into()); }
+            return Some(preview.summary(None, self.baseline.as_deref()));
+        }
+        self.from.as_ref().filter(|_| github::index::enabled()).map(|_| "Not reviewed · Permissions unavailable".into())
+    }
+
     /// A game is held by the Arcade, not by Home (round 25).
     pub fn game(&self) -> bool {
         self.kind == Some(Kind::Games)
@@ -199,7 +232,7 @@ pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
 }
 
 /// Merge installed apps (`/apps/.home` + `/apps/.manifests`), curated `KNOWN` metadata, and
-/// live/cached `topic:violetos` GitHub repositories without duplicates.
+/// signed listings (or legacy discovery before provisioning) without duplicates.
 pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> Vec<Entry> {
     build_with_state(home, manifests, "", remote)
 }
@@ -214,13 +247,13 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             continue;
         }
         if !here.iter().any(|e| e.id == id) {
-            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None, fetched: 0, made: None, built_in: false, installed_bytes: None, removable: false });
+            here.push(Entry { preview: None, baseline: None, revoked: false, id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None, fetched: 0, made: None, built_in: false, installed_bytes: None, removable: false });
         }
     }
     here.sort_by_key(|e| e.title.to_lowercase());
     let mut consumed = vec![false; remote.len()];
     let mut out = Vec::new();
-    for k in KNOWN {
+    for k in KNOWN.iter().filter(|_| !github::index::enabled()) {
         let found = here.iter().position(|e| k.ids.contains(&e.id.as_str()) || e.title.eq_ignore_ascii_case(k.title));
         let k_norm = k.from.and_then(github::normalize_repo);
         let r_idx = remote.iter().enumerate().position(|(i, r)| {
@@ -232,6 +265,7 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             consumed[i] = true;
         }
         let mut entry = found.map(|i| here.remove(i)).unwrap_or_else(|| Entry {
+            preview: None, baseline: None, revoked: false,
             id: k.picture.into(),
             key: k.picture.into(),
             title: k.title.into(),
@@ -280,6 +314,7 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             .iter()
             .position(|e| e.id == r.pkg_id || (r.pkg_id == "app-store" && e.id == "violet-repos"));
         let mut entry = found.map(|idx| here.remove(idx)).unwrap_or_else(|| Entry {
+            preview: None, baseline: None, revoked: false,
             id: r.pkg_id.clone(),
             key: r.pkg_id.clone(),
             title: r.title.clone(),
@@ -296,6 +331,7 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             installed_bytes: None,
             removable: false,
         });
+        entry.preview = r.preview.clone();
         entry.key = r.pkg_id.clone();
         if entry.title.is_empty() || !entry.installed {
             entry.title = r.title.clone();
@@ -329,7 +365,7 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
 }
 
 /// The entries a search shows: those whose name holds what is typed, the earlier it stands
-/// in the name the higher (`draw` in store.js); then those found by their identifier only.
+/// in the name the higher. Also search the local ID, publisher, repository and description.
 pub fn narrowed<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -337,7 +373,8 @@ pub fn narrowed<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     }
     let mut found: Vec<(usize, &Entry)> = entries
         .iter()
-        .filter_map(|e| e.title.to_lowercase().find(&q).or_else(|| e.id.contains(&q).then_some(usize::MAX)).map(|at| (at, e)))
+        .filter_map(|e| e.title.to_lowercase().find(&q).or_else(|| ([Some(&e.id), e.maker.as_ref(), e.from.as_ref(), e.line.as_ref()]
+            .into_iter().flatten().any(|s| s.to_lowercase().contains(&q))).then_some(usize::MAX)).map(|at| (at, e)))
         .collect();
     found.sort_by_key(|(at, _)| *at);
     found.into_iter().map(|(_, e)| e).collect()
@@ -362,6 +399,7 @@ pub fn shown<'a>(entries: &'a [Entry], query: &str, kind: usize) -> (Vec<&'a Ent
 /// prints how often it was fetched; there is no such figure on the handset, so the line is
 /// left out there.
 pub fn under_name(entry: &Entry, ranked: bool) -> Option<String> {
+    if let Some(status) = entry.status() { return Some(status); }
     if ranked {
         return None;
     }
@@ -535,7 +573,7 @@ mod tests {
         let names = |q: &str| narrowed(five, q).iter().map(|e| e.title.as_str()).collect::<Vec<_>>();
         assert_eq!(names(""), ["Weather", "Browser", "Camera", "Messages", "Community", "Calendar"]);
         assert_eq!(names("ca"), ["Camera", "Calendar"]);
-        assert_eq!(names("e"), ["Weather", "Messages", "Camera", "Calendar", "Browser"]);
+        assert_eq!(names("e"), ["Weather", "Messages", "Camera", "Calendar", "Browser", "Community"]);
         assert!(names("tides").is_empty());
     }
 
@@ -572,6 +610,7 @@ mod tests {
     fn merges_remote_topic_repos_and_dedupes_known_and_installed() {
         let remote = vec![
             RemoteRepo {
+                preview: None,
                 full_name: "wonderdawg/violetos-hypernova".into(),
                 name: "violetos-hypernova".into(),
                 owner: "wonderdawg".into(),
@@ -587,6 +626,7 @@ mod tests {
                 kind: RepoKind::Games,
             },
             RemoteRepo {
+                preview: None,
                 full_name: "wonderdawg/violetos-kino".into(),
                 name: "violetos-kino".into(),
                 owner: "wonderdawg".into(),
@@ -602,6 +642,7 @@ mod tests {
                 kind: RepoKind::Media,
             },
             RemoteRepo {
+                preview: None,
                 full_name: "nskpaun/wifispeed".into(),
                 name: "wifispeed".into(),
                 owner: "nskpaun".into(),

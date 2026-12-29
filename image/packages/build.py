@@ -14,6 +14,7 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 import violet_build_cas as cas
+import violet_symbols as symbols
 
 
 
@@ -32,7 +33,7 @@ OPEN_PANIC = (
     "while a+8<=0x0280_0000+0x0040_0000&&n<24{let v=unsafe{(a as *const usize).read_volatile()};"
     "if (0x0010_0000..0x0040_0000).contains(&v){w(&hex(v));n+=1;}a+=8;}"
     "w(b\"\\n\");"
-    "unsafe{core::arch::asm!(\"udf #1\",options(noreturn))}}\n"
+    "unsafe{core::arch::asm!(\"udf #86\",options(noreturn))}}\n"
 )
 
 # A process manager panic (an allocation failure included) records the
@@ -284,7 +285,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None, volatile_storage=False):
     coherent_shot = os.environ.get("VIOLET_USB_COHERENT_SHOT") == "1"
     if coherent_shot and (os.environ.get("VIOLET_RELEASE") != "0" or target != "fogona"):
         raise SystemExit("Coherent USB screenshots require a private Fogona development image")
@@ -368,7 +369,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             s = s.replace(str(rustc_sys), "/violet-rust")
         return s
 
-    common_mapped = list(common) + c_remap
+    # Keep line tables in the host ELF only. package_image copies allocated sections.
+    retain_symbols = symbols.enabled()
+    if volatile_storage and (target != "fogona" or os.environ.get("VIOLET_RELEASE") != "0"):
+        raise SystemExit("Volatile storage is only for development trials on the Play.")
+    common_mapped = list(common) + c_remap + [f for f in symbols.c_flags() if f not in common]
 
     def run(args, env=None):
         subprocess.run([str(a) for a in args], check=True, cwd=out, env=env)
@@ -563,19 +568,20 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             body = "storage::storage_task()"
         crate = dest / (name + ".rs")
         prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else ""
+        panic = (OPEN_PANIC if name == "open" else PROCMGR_PANIC if name == "procmgr" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #86",options(noreturn))}}\n')
         crate_text = (
             "#![no_std]\n#![allow(dead_code)]\n" + prelude
             + "".join(
                 f"#[path={json.dumps(cas.rel_module_path(v, dest, repo_res))}] mod {k};\n" for k, v in modules.items()
             )
-            + (OPEN_PANIC if name == "open" else PROCMGR_PANIC if name == "procmgr" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n')
+            + panic
             + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;'
             + body
             + "}\n"
         )
         if not crate.is_file() or crate.read_text() != crate_text:
             crate.write_text(crate_text)
-        crate_norm = "".join(f"{k}:{_norm_tok(v)};" for k, v in sorted(modules.items())) + prelude + body
+        crate_norm = "".join(f"{k}:{_norm_tok(v)};" for k, v in sorted(modules.items())) + prelude + body + panic
         lib = dest / (name + ".a")
         elf = dest / (name + ".elf")
         vpk = dest / (name + ".vpk")
@@ -586,6 +592,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "--crate-type=staticlib",
             "--target=" + violet_arch.rust_target(),
             "-Cpanic=abort",
+            *(["-Cdebuginfo=line-tables-only"] if retain_symbols else []),
+            *(["--cfg", "fogona_volatile_storage"] if volatile_storage and name == "storage" else []),
             *(["--cfg", "fogona_vulkan"] if play and name in ("open", "gpu", "procmgr", "files") else []),
             *(["--cfg", "gpu_async_meter"] if rate_diag and name == "open" else []),
             *(["--cfg", "gpu_submit_" + gpu_submit] if gpu_submit and name == "open" else []),
@@ -921,6 +929,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     ]
     with ThreadPoolExecutor(min(len(selected_items) or 1, os.cpu_count() or 1)) as pool:
         list(pool.map(_build_component, selected_items))
+    if retain_symbols:
+        for item in selected_items:
+            name = item["name"]
+            symbols.archive_component(dest / (name + ".elf"), dest / (name + ".vpk"),
+                                             target, arch, root=symbols.archive_root())
     if only:
         return
     from package_format import factory_limit, pack
@@ -933,3 +946,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     (out / "catalog.bin").write_bytes(
         pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit(target, arch), arch=arch)
     )
+    if retain_symbols:
+        services = {item["name"]: {"id": item["id"], "vpk": symbols.digest(dest / (item["name"] + ".vpk"))}
+                    for item in selected_items}
+        (out / "catalog.symbols.json").write_text(json.dumps({
+            "sha256": symbols.digest(out / "catalog.bin"), "services": services}, sort_keys=True))

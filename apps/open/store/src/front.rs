@@ -1510,7 +1510,18 @@ impl<'a> Front<'a> {
                 self.link_field.clear();
                 self.link_forgets();
             }
-            Hit::Go => self.gets_link(),
+            Hit::Go => {
+                if crate::github::index::enabled() { self.store.page = None; }
+                self.gets_link();
+                if crate::github::index::enabled() {
+                    self.learn();
+                    if let Some(page) = self.store.page.as_ref() {
+                        if let Some(a) = self.apps.iter().find(|a| a.key == page.id) {
+                            return Some(Ask::Open(Scr::App(self.no(a)), hit));
+                        }
+                    }
+                }
+            }
             Hit::Retry => self.store.start_refresh(),
         }
         self.fit(f);

@@ -2,6 +2,8 @@
 
 [![Runtime formally verified](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/runtime-proofs.yml/badge.svg?branch=main)](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/runtime-proofs.yml)
 
+**[Branch policy](docs/daily-releases.md)** — Keep `main` stable. Review the exact commit and dogfood results before cutting a release. Build VioletOS and companion releases only from the same reviewed `release/YYYY-MM-DD` branch and pinned commit. **@wonderdawg, @nskpaun and @Leanderlorenzo should stay on `main` for daily dogfooding** of both products. Everyone else should use a reviewed release branch or the installed release for everyday builds. Use topic branches for development and testing.
+
 VioletOS is a smartphone operating system built on the seL4 microkernel. VioletOS officially supports the Moto G Pure (XT2163DL) and Moto G Play 2024 (XT2413-2, RETUS). It also runs in QEMU on a Mac. All three run directly on seL4. Drivers and services are separate seL4 processes, mostly written in Rust. Apps come in two kinds:
 
 - **System components** (the boot [launcher](apps/launcher/README.md)) are small `no_std` Rust programs that talk to **Runtime**, VioletOS's own app interface.
@@ -10,6 +12,31 @@ VioletOS is a smartphone operating system built on the seL4 microkernel. VioletO
 The look is dark layered paper with cream icons pressed into it ([paper.rs](apps/lib/violet/src/paper.rs)). Wi-Fi, Bluetooth, the phone link (Violet Shield and Phone Internet), the clock's city, deleting Agent-built apps and the passcode are all in Settings. The top 32 rows of the screen are the system's: a band no app can draw over says which app is in front, and turns violet with `VIOLET SYSTEM` for the system's permission prompts, passcode keypad and lock screen. Display draws all of these and reads touches first; the Open Runtime, which runs the apps, cannot write or read them ([compositor](system/compositor/README.md)). The power button turns the screen off, which locks the phone when a passcode is set, and turns it on again; holding it offers to power off.
 
 **Rust is the preferred language for new VioletOS code**, including services, drivers and application logic.
+
+[Inspect or report a problem](docs/reporting.md) on a phone or Mac.
+
+## SDK and runtime policies
+
+Outside developers write open apps. The contract they build against is the **device ABI**: the Linux system calls the [Open Runtime](runtime/open/README.md) answers plus the `/dev/violet` devices, on AArch64. The [`violet` crate](apps/lib/violet) and the Python module are bindings over it. Each surface has its own rule, set by where its code lives: code built into the app may break at a major version, code shipped with the system only grows.
+
+| Surface | Version it carries | Compatibility rule | How developers get it |
+| --- | --- | --- | --- |
+| Device ABI ([runtime/open](runtime/open/README.md)) | The API level, one integer | Only grows. Existing calls, device numbers and layouts do not change, except in a breaking release. | Built into the system |
+| `violet` Rust crate ([apps/lib/violet](apps/lib/violet)) | Semver; each release names the lowest API level it needs | May break at a major version. It is linked statically, so apps already built keep running. | [crates.io](https://crates.io/crates/violet-os-sdk) as `violet-os-sdk`; the library is still `violet` ([how it is published](apps/lib/violet/README.md)) |
+| Python module ([apps/lib/python](apps/lib/python)) | None of its own; it reports the API level | Only grows, like the device ABI: the system image carries it at `/lib/python3.12/violet.py`, so an app cannot pin it. | Ships with the system |
+| Runtime ([runtime/sdk.rs](runtime/sdk.rs), [protocol.rs](runtime/protocol.rs)) | None | No promise. It is the system's private interface between the launcher and Runtime, and changes with the system. | Not offered to outside developers |
+
+**Breaking releases.** Only the project owner calls one. Developers get 90 days' notice before a breaking release ships, and it raises the API level. Nothing else may remove, renumber or change the layout of anything in the device ABI.
+
+**Version numbers.** Three numbers, each with one job, and none stands in for another:
+
+- The **security version** of a package or of the system (`VIOLET_SYSTEM_VERSION`) is a rollback floor ([signatures and versions](system/package-manager/README.md#signatures-and-versions)). Raising it forbids downgrade. It never signals a feature.
+- The **API level** goes up whenever the device ABI grows. Several releases can share one level. An app states the lowest level it runs on, and checks only this number.
+- The **release label** names a release for people. It carries no compatibility meaning.
+
+**Architecture.** The public SDK is AArch64 only. The 32-bit system stays in the tree for the test suites that only it carries, and is not a target for outside apps.
+
+**Not built yet.** The API level, the app manifest's lowest API level, the crate's statement of the lowest API level it needs, the Store's filter by API level and a host test that fails when the device ABI changes without a new API level. Until they land, these are the rules new work follows.
 
 ## Run it on the Mac
 
@@ -336,7 +363,7 @@ The older suites (`test-open`, `test-audio`, `test-memory`, `test-wifi-app`, `te
 
 ## Continuous integration
 
-[GitHub Actions](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/ci.yml) runs on pull requests, pushes to `main` and branch pushes in forks. Linux builds the 32-bit image and runs 19 core host groups. macOS runs nine companion groups and boots AArch64 once to open Settings from Home and check the touch and watchdog fixtures.
+[GitHub Actions](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/ci.yml) runs on pull requests, pushes to `main` and branch pushes in forks. Linux builds the 32-bit image and runs 20 core host groups including the [daily release](docs/daily-releases.md) checks. macOS runs nine companion groups and boots AArch64 once to open Settings from Home and check the touch and watchdog fixtures.
 
 The presubmit list is fixed. The job log lists selected groups. Build prerequisites count separately in the final summary.
 
