@@ -5,6 +5,12 @@ use super::Caller;
 
 pub const FILE: &str = "/data/.incident";
 
+/// seL4 AArch32 traps.S saves LR - 4 for UDF even in Thumb mode. Like the
+/// SIGILL frame, report the actual 16-bit instruction, never a wrapped PC.
+pub fn instruction_pc(pc: u32, thumb: bool) -> u64 {
+    u64::from(pc) + if thumb { 2 } else { 0 }
+}
+
 pub fn allowed(c: &Caller) -> bool {
     c.settings && c.front && !c.locked && !c.covered && !c.usb
 }
@@ -191,6 +197,18 @@ impl Book {
         self.note(kind, location);
         self.service = service;
         self.previous = id == 0;
+    }
+
+    /// The AArch64 emulator deliberately panics its bridges while booting.
+    /// Consume just the matching new event, without replacing user evidence.
+    #[cfg(any(test, net_fault_probe, bt_fault_probe, files_fault_probe))]
+    pub fn acknowledge_probe(&mut self, before: u32, id: u32, word: impl FnMut(usize) -> u32) {
+        let mut probe = Self::default();
+        probe.supervisor(word);
+        if probe.serial == before.wrapping_add(2) && probe.service == Some(id)
+            && probe.last == Some(Incident::Panic) {
+            self.serial = probe.serial;
+        }
     }
 
     pub fn retry(&mut self) {

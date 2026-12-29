@@ -1621,9 +1621,11 @@ static void vr_fault(unsigned lane, bool stall, seL4_MessageInfo_t msg) {
   if (!next.serial) next.serial = 2;
   if (!stall && words && (label == seL4_Fault_VMFault || label == seL4_Fault_UserException)) {
     unsigned code = code_bytes(p) - code_padding(p);
-    if (code <= p->size) next.pc = vr_site(seL4_GetMR(0), code);
+    bool thumb = !VM_AARCH64 && label == seL4_Fault_UserException && words >= 3 && (seL4_GetMR(2) & 32);
+    // AArch32 traps.S always saves LR - 4 for UDF. Adjust a Thumb UDF by two.
+    if (code <= p->size) next.pc = vr_site((uint64_t)seL4_GetMR(0) + (thumb ? 2 : 0), code);
     if (next.pc && label == seL4_Fault_UserException &&
-        vr_panic(p->bytes, code, next.pc, VM_AARCH64, !VM_AARCH64 && words >= 3 && (seL4_GetMR(2) & 32)))
+        vr_panic(p->bytes, code, next.pc, VM_AARCH64, thumb))
       next.kind = VR_PANIC;
     if (next.pc) package_sha256((const unsigned char *)p, sizeof(*p) + p->size + SIGNATURE, (unsigned char *)next.hash);
   }

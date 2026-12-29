@@ -997,6 +997,28 @@ fn one_bounded_record_no_identifiers_on_disk_or_flood_of_writes() {
 }
 
 #[test]
+fn only_a_confirmed_boot_probe_is_consumed() {
+    let mut page = [0x1111_1111; 13];
+    page[..5].copy_from_slice(&[6, 0x31524956, 3, 29, 0x100084]);
+    let mut book = incident::Book::default();
+    book.acknowledge_probe(4, 29, |i| page[i]);
+    book.restore(&[b'V', 1, 2, 2, 0]);
+    book.supervisor(|i| page[i]);
+    assert_eq!(book.last, Some(Incident::IllegalInstruction));
+    assert!(book.previous && book.count == 2 && book.location.is_none());
+    for (before, id, kind) in [(4, 28, 3), (2, 29, 3), (4, 29, 2)] {
+        page[2] = kind;
+        let mut other = incident::Book::default();
+        other.acknowledge_probe(before, id, |i| page[i]);
+        other.supervisor(|i| page[i]);
+        assert_eq!(other.service, Some(29));
+    }
+    assert_eq!(incident::instruction_pc(0x100100, false), 0x100100);
+    assert_eq!(incident::instruction_pc(0x100100, true), 0x100102);
+    assert!(incident::instruction_pc(u32::MAX, true) > u64::from(u32::MAX));
+}
+
+#[test]
 fn service_evidence_is_typed_stable_and_consumed_once() {
     let owner = Caller { settings: true, front: true, ..Default::default() };
     let mut book = incident::Book::default();

@@ -584,6 +584,16 @@ fn badge(app: usize, thread: usize) -> u32 {
     sender::fault_badge(app, thread)
 }
 
+/// Only read the reserved tail of an existing status page. Earlier
+/// supervisors leave the words zero. No extra capabilities for Open.
+fn supervisor_word(i: usize) -> u32 {
+    #[cfg(fogona_usb_status)]
+    let page = (0x09b1_0000 + 128 * 4) as *const u32;
+    #[cfg(not(fogona_usb_status))]
+    let page = (0x0917_0000 + 960 * 4) as *const u32;
+    unsafe { page.add(i).read_volatile() }
+}
+
 impl Runtime {
     fn new() -> Result<Runtime, i32> {
         let mut k = Kernel::new();
@@ -599,12 +609,17 @@ impl Runtime {
         log!("memory: the process manager holds the pool ({} MiB for apps, {} app slots); this process sees its heap and the screen surfaces only", boot.app_pages / sys::MIB_PAGES, boot.slots);
         #[cfg(target_arch = "aarch64")]
         log!("net: the network bridge (component 28) answers (online {}); it holds the socket pages and the resolver, this process maps neither", net::Net::new(true).online());
+        let mut incidents = sysui::incident::Book::default();
         // Emulator test images only (cfg net_fault_probe): the bridge faults
         // on a request, the supervisor starts it alone again, this call gets
         // EIO and the next is answered (services/net/process.rs).
         #[cfg(all(target_arch = "aarch64", net_fault_probe))]
         {
+            let before = supervisor_word(0);
             let (got, online) = net::probe_fault();
+            if got == -5 && online == 3 {
+                incidents.acknowledge_probe(before, 28, supervisor_word);
+            }
             log!("net: a fault in the network bridge (probe) restarted it alone: the request got {}, then online {}", got, online);
         }
         #[cfg(target_arch = "aarch64")]
@@ -616,7 +631,11 @@ impl Runtime {
         // Bluetooth service (services/bluetooth/process.rs).
         #[cfg(all(target_arch = "aarch64", bt_fault_probe))]
         {
+            let before = supervisor_word(0);
             let (got, answered) = btlink::probe_fault();
+            if got == -5 && answered {
+                incidents.acknowledge_probe(before, 23, supervisor_word);
+            }
             log!("bluetooth: a fault in the Bluetooth service (probe) restarted it alone: the request got {}, then {}", got, if answered { "answered" } else { "silent" });
         }
         // 64 KiB of this process's own kernel memory for Reply objects (MCS).
@@ -692,7 +711,11 @@ impl Runtime {
             // again, this call gets EIO and /data is read into it again.
             #[cfg(all(target_arch = "aarch64", files_fault_probe))]
             {
+                let before = supervisor_word(0);
                 let got = data::probe_fault();
+                if got == -5 && data::kept() && data::restarts() == 1 {
+                    incidents.acknowledge_probe(before, 29, supervisor_word);
+                }
                 log!("files: a fault in the file bridge (probe) restarted it alone: the request got {}, then {} restart, /data kept {}", got, data::restarts(), data::kept());
             }
             btlink::data_ready();
@@ -717,11 +740,10 @@ impl Runtime {
         memory::pagein::set_limit((pool.app_pages / 8) as u64);
         Ok(Runtime {
             incidents: {
-                let mut book = sysui::incident::Book::default();
                 if trusted_ui::opened() {
-                    fs.with(sysui::incident::FILE, |bytes| book.restore(bytes));
+                    fs.with(sysui::incident::FILE, |bytes| incidents.restore(bytes));
                 }
-                book
+                incidents
             },
             app_limit,
             life: lifecycle::Book::default(),
@@ -1676,7 +1698,8 @@ impl Runtime {
         #[cfg(target_arch = "aarch64")]
         let fault_pc = sys::wide()[0];
         #[cfg(not(target_arch = "aarch64"))]
-        let fault_pc = u64::from(r.mrs[0]);
+        let fault_pc = sysui::incident::instruction_pc(r.mrs[0],
+            r.label == sys::FAULT_USER_EXCEPTION && r.length >= 3 && signal::thumb(r.mrs[2]));
         match r.label {
             #[cfg(target_arch = "aarch64")]
             sys::FAULT_UNKNOWN_SYSCALL => {
@@ -2671,12 +2694,7 @@ impl Runtime {
         // to notice new dirty /data entries.
         let flushed = if !self.saving_waits() && (data::busy() || data::waiting() || data::wanted() || w.wrapping_sub(self.last_flush_ns) >= 250_000_000) {
             self.last_flush_ns = w;
-            // Existing read-only mappings. Older supervisors leave these words zero.
-            #[cfg(fogona_usb_status)]
-            let page = (0x09b1_0000 + 128 * 4) as *const u32;
-            #[cfg(not(fogona_usb_status))]
-            let page = (0x0917_0000 + 960 * 4) as *const u32;
-            self.incidents.supervisor(|i| unsafe { page.add(i).read_volatile() });
+            self.incidents.supervisor(supervisor_word);
             if self.incidents.last.is_some() && trusted_ui::opened() && data::kept() {
                 if let Some(bytes) = self.incidents.save_due(w) {
                     if !self.fs.replace(sysui::incident::FILE, &bytes, 0) {
