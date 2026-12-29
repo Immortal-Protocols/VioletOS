@@ -1532,7 +1532,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     deferred_agent_exes: list[tuple[str, str]] = []
 
     def cargo_apps_build() -> tuple[bool, str]:
-        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions", "-p", "topedge"])
+        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions", "-p", "topedge", "-p", "atlas"])
         for name, exe in exes:
             if name == "agent":
                 deferred_agent_exes.append((name, exe))
