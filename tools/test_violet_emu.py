@@ -218,8 +218,13 @@ class VioletEmuTests(unittest.TestCase):
                     "ctl", "--support-dir", str(support),
                     "apps", "build", "notes", "--language", "python", "--workspace", str(ws_dir),
                 ])
+                rc5 = violet_emu.main(["ctl", "--support-dir", str(support), "app-api", "discover"])
+                rc6 = violet_emu.main([
+                    "ctl", "--support-dir", str(support),
+                    "app-api", "call", "7", "value", "--payload", "hi",
+                ])
 
-            self.assertEqual((rc1, rc2, rc3, rc4), (0, 0, 0, 0))
+            self.assertEqual((rc1, rc2, rc3, rc4, rc5, rc6), (0, 0, 0, 0, 0, 0))
             self.assertEqual(recorded[0][:3], ("GET", "/v1/capabilities", f"Bearer {expected_token}"))
             self.assertEqual(recorded[1][:3], ("GET", "/v1/os/initfs/list?base=stock", f"Bearer {expected_token}"))
             self.assertEqual(recorded[2][:3], ("POST", "/v1/os/build-app", f"Bearer {expected_token}"))
@@ -237,6 +242,16 @@ class VioletEmuTests(unittest.TestCase):
                 "language": "python",
                 "workspacePath": str(ws_dir.resolve()),
             })
+            self.assertEqual(recorded[4][:3], ("POST", "/v1/app-api", f"Bearer {expected_token}"))
+            self.assertEqual(recorded[4][3], {"action": "discover"})
+            self.assertEqual(recorded[5][:3], ("POST", "/v1/app-api", f"Bearer {expected_token}"))
+            self.assertEqual(recorded[5][3], {"action": "call", "pid": 7, "method": "value", "payloadText": "hi"})
+
+            with self.assertRaises(SystemExit):
+                violet_emu.main([
+                    "ctl", "--support-dir", str(support),
+                    "app-api", "call", "7", "value", "--payload", "hi", "--hex", "6869",
+                ])
 
             # Wrong token must fail with SystemExit(1).
             with mock.patch("sys.stderr", new_callable=io.StringIO):

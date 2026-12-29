@@ -1296,7 +1296,7 @@ final class HostModel: ObservableObject {
             backend: Emulator.shared,
             contextProvider: { [weak self] in
                 let ctx = self?.readEmulatorContextSnapshot() ?? (workspace: nil, phoneKey: nil)
-                return CapabilityExecutionContext(
+                var executionContext = CapabilityExecutionContext(
                     caller: .http,
                     supportDirectory: Emulator.shared.supportDirectory,
                     activeWorkspace: ctx.workspace,
@@ -1304,6 +1304,9 @@ final class HostModel: ObservableObject {
                     activePhoneKey: ctx.phoneKey,
                     isEmulatorTarget: true
                 )
+                executionContext.appAPISession = Emulator.capturePreviewAppAPISession()
+                executionContext.appAPIDeadlineUptimeNs = DispatchTime.now().uptimeNanoseconds &+ AppAPIWire.defaultTimeoutNs
+                return executionContext
             }
         )
     }
