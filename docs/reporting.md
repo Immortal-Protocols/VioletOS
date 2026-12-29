@@ -76,8 +76,10 @@ and `VIOLET_RELEASE=1` OS builds retain private symbols on the builder.
 Set `VIOLET_SYMBOL_DIR` to enable them on developer builds. The default is
 `~/.violet-symbols`, restricted to the owner (0700). Keep supported release
 artifacts on encrypted storage accessible only to release maintainers.
-Use separate directories for distinct releases if the same package has
-different symbols. There is no cloud archive or automatic backup. [SDK builders](../tools/agent_build.py)
+For a [daily release](daily-releases.md), use a separate private
+`VIOLET_SYMBOL_DIR` per reviewed commit for both builders. Keep the original
+package and image receipts. An updated service can come from a different
+commit than the base OS. There is no cloud archive or automatic backup. [SDK builders](../tools/agent_build.py)
 default to `$WORK/target/.violet-symbols`. Third-party authors keep their own
 files and point `VIOLET_SYMBOL_DIR` there for lookups.
 
@@ -128,7 +130,8 @@ python3 tools/violet_symbols.py app "$ID" "$LINKED_PC" --rebuild preview --commi
 The same option works for `core` and `vpk`. Targets include `qemu`, `qemu32`,
 `preview`, `moto`, `moto32`, `fogona` and `fogona-ram`. The tool checks the
 current revision, builds a developer image locally and requires the matching ID.
-A differently signed VPK needs `--shipped "$EXACT_VPK"` to verify the full
+Build dependencies must be available. The 32-bit targets reuse their normal
+local build directories. A differently signed VPK needs `--shipped "$EXACT_VPK"` to verify the full
 hash and identical header and payload excluding the signature trailer.
 No release signing key is needed. If the original build cannot be matched,
 leave the location unresolved. Retain original release symbols whenever possible.
