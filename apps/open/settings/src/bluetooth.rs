@@ -293,7 +293,9 @@ pub struct App {
     /// (Studio, page.rs) The device whose page is open, the one a question is about, by their addresses; when it looked around last; and what was asked for that is the
     /// menu's to do.
     open: String,
+    open_audio: bool,
     asks: String,
+    asks_audio: bool,
     rests: Option<std::time::Instant>,
     pub wants: Option<fpage::Action>,
 }
@@ -314,7 +316,7 @@ fn window_top() -> f32 {
 
 impl App {
     pub fn new() -> App {
-        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, checked_jack: None, fonts: Typography::load(), scroll: Scroller::new(H, 0.0), down_y: None, pressed_addr: None, output: output::Picker::new(), feedback: output::Feedback::default(), dialog: None, closing: None, notice: None, pages: Stack::new(), open: String::new(), asks: String::new(), rests: None, wants: None }
+        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, checked_jack: None, fonts: Typography::load(), scroll: Scroller::new(H, 0.0), down_y: None, pressed_addr: None, output: output::Picker::new(), feedback: output::Feedback::default(), dialog: None, closing: None, notice: None, pages: Stack::new(), open: String::new(), open_audio: false, asks: String::new(), asks_audio: false, rests: None, wants: None }
     }
     fn say(&mut self, line: &str) {
         println!("settings: bluetooth {line}");
@@ -362,8 +364,7 @@ impl App {
         self.scan_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(12));
     }
     fn pair(&mut self, addr: &str) {
-        let Some(n) = self.model.nearby.iter().find(|n| n.addr == addr) else { return };
-        if n.audio { self.connect(addr); return; }
+        let Some(n) = self.model.nearby.iter().find(|n| n.addr == addr && !n.audio) else { return };
         if self.model.connecting.is_some() { return; }
         self.model.note = format!("Pairing with {}\u{2026}", n.name);
         self.model.note_bad = false;

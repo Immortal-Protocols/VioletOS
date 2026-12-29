@@ -750,7 +750,8 @@ def budget():
     return w
 def px(x, y):
     return struct.unpack_from("<I", screen, (y * 720 + x) * 4)[0]
-BAND_BG, ACCENT, PANEL = 0xffdddddb, 0xffd1b0fe, 0xff302a39
+# Classic uses the warm ground. Ash has a different status band.
+BAND_BG, ACCENT, PANEL = 0xffe0dfd8, 0xffd1b0fe, 0xff302a39
 low = mmap.mmap(ram.fileno(), 0x4000, offset=0x49000000 - 0x40000000)
 def power():
     # targets/qemu/power.rs words 17 (held) and 18 (presses); 13 bit 0 the wake line.

@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 #[derive(Clone, PartialEq, Debug)]
 pub(super) enum Act {
     /// A device by its address: the list may change under a finger.
-    Open(String),
-    Pair(String),
+    Open(String, bool),
+    Pair(String, bool),
     Connect(String),
     Disconnect,
     Output,
-    AskForget(String),
+    AskForget(String, bool),
     WifiOn,
 }
 
@@ -56,8 +56,8 @@ impl App {
         if !m.bonds.is_empty() {
             out.push(Piece::label("Yours"));
             out.extend(m.bonds.iter().map(|b| {
-                let row = Row::new(b.name.clone()).key(format!("device {}", b.addr))
-                    .sign(sign(&b.name, b.hid)).leads(Act::Open(b.addr.clone()));
+                let row = Row::new(b.name.clone()).key(format!("device {}{}", b.addr, if b.audio { "/audio" } else { "" }))
+                    .sign(sign(&b.name, b.hid)).leads(Act::Open(b.addr.clone(), b.audio));
                 Piece::Row(if b.audio && m.connected.as_ref() != Some(&b.addr) {
                     if m.connecting.as_ref() == Some(&b.addr) { row.end(End::Going) }
                     else { row.also(End::Pill("Connect"), Act::Connect(b.addr.clone())) }
@@ -67,8 +67,8 @@ impl App {
         out.push(Piece::Label { key: "near", text: "Near".into(), going: self.scanning() });
         // (one that is paired goes up to the others: it is the same row there)
         out.extend(m.nearby.iter().map(|n| {
-            let row = Row::new(n.name.clone()).key(format!("device {}", n.addr)).sign(sign(&n.name, false));
-            Piece::Row(if m.pairing.as_deref() == Some(n.addr.as_str()) { row.end(End::Going) } else { row.end(End::Pill("Pair")).act(Act::Pair(n.addr.clone())) })
+            let row = Row::new(n.name.clone()).key(format!("device {}{}", n.addr, if n.audio { "/audio" } else { "" })).sign(sign(&n.name, false));
+            Piece::Row(if m.pairing.as_deref() == Some(n.addr.as_str()) { row.end(End::Going) } else { row.end(End::Pill("Pair")).act(Act::Pair(n.addr.clone(), n.audio)) })
         }));
         if m.nearby.is_empty() {
             out.push(note("What you want to pair has to be ready for it."));
@@ -78,7 +78,7 @@ impl App {
     /// The page in view, or (`under`) the one it lies on.
     fn sheet_of(&self, under: bool) -> Sheet<Act> {
         let f = &self.pages.f;
-        match self.model.bonds.iter().find(|b| b.addr == self.open).filter(|_| !under) {
+        match self.model.bonds.iter().find(|b| b.addr == self.open && b.audio == self.open_audio).filter(|_| !under) {
             None => Sheet::lay(f, "Bluetooth", self.pieces(), sheet::FOOT),
             Some(b) => {
                 let mut pieces = Vec::new();
@@ -90,7 +90,7 @@ impl App {
                         pieces.push(Piece::Row(Row::new("Connect").act(Act::Connect(b.addr.clone()))));
                     }
                 }
-                pieces.push(Piece::Row(Row::new("Forget this device").act(Act::AskForget(b.addr.clone()))));
+                pieces.push(Piece::Row(Row::new("Forget this device").act(Act::AskForget(b.addr.clone(), b.audio))));
                 if b.hid { pieces.push(Piece::Note("It connects by itself when it is near.".into())); }
                 Sheet::lay(f, b.name.clone(), pieces, sheet::FOOT)
             }
@@ -130,7 +130,7 @@ impl App {
             self.rests = Some(Instant::now());
         }
         // (forgotten, it has no page any more)
-        if !self.open.is_empty() && !self.model.bonds.iter().any(|b| b.addr == self.open) {
+        if !self.open.is_empty() && !self.model.bonds.iter().any(|b| b.addr == self.open && b.audio == self.open_audio) {
             self.close();
         }
         self.pages.tick(&self.sheet())
@@ -149,26 +149,29 @@ impl App {
             Did::Back => self.close(),
             Did::Yes => {
                 let addr = std::mem::take(&mut self.asks);
-                if let Some(b) = self.model.bonds.iter().find(|b| b.addr == addr) {
-                    self.say(&format!("{}forget {addr}", if b.audio { "audio " } else { "" }));
+                if self.model.bonds.iter().any(|b| b.addr == addr && b.audio == self.asks_audio) {
+                    self.say(&format!("{}forget {addr}", if self.asks_audio { "audio " } else { "" }));
                 }
             }
-            Did::Act(Act::Open(addr)) => {
+            Did::Act(Act::Open(addr, audio)) => {
                 self.open = addr;
+                self.open_audio = audio;
                 self.pages.go(1);
             }
-            Did::Act(Act::Pair(addr)) if self.model.pairing.is_none() => self.pair(&addr),
-            Did::Act(Act::AskForget(addr)) => {
-                if let Some(b) = self.model.bonds.iter().find(|b| b.addr == addr) {
+            Did::Act(Act::Pair(addr, true)) if self.model.pairing.is_none() => self.connect(&addr),
+            Did::Act(Act::Pair(addr, false)) if self.model.pairing.is_none() => self.pair(&addr),
+            Did::Act(Act::AskForget(addr, audio)) => {
+                if let Some(b) = self.model.bonds.iter().find(|b| b.addr == addr && b.audio == audio) {
                     self.pages.ask(format!("Forget {}?", b.name), "You have to pair it again to use it.", "Forget");
                     self.asks = addr;
+                    self.asks_audio = audio;
                 }
             }
             Did::Act(Act::Connect(addr)) => self.connect(&addr),
             Did::Act(Act::Disconnect) => self.say("audio disconnect"),
             Did::Act(Act::Output) => self.show_output(),
             Did::Act(Act::WifiOn) => self.wants = Some(Action::Online),
-            Did::Act(Act::Pair(_)) | Did::Slid(..) | Did::Rests(..) | Did::Hours(..) => {}
+            Did::Act(Act::Pair(..)) | Did::Slid(..) | Did::Rests(..) | Did::Hours(..) => {}
         }
     }
     /// The devices' own numbers, for Settings' page for developers.
@@ -230,7 +233,7 @@ mod tests {
             }
             app.pages = Stack::new();
             shot(&drawn(&app), &name("bt-full"));
-            touch(&mut app, |a| matches!(a, Act::Pair(at) if at.starts_with("d0")));
+            touch(&mut app, |a| matches!(a, Act::Pair(at, false) if at.starts_with("d0")));
             assert_eq!(app.model.pairing.as_deref(), Some("d0:01:02:03:04:05/p"));
             shot(&drawn(&app), &name("bt-pairing"));
             app.model.line("pair-failed d0:01:02:03:04:05/p 0c");
@@ -241,10 +244,10 @@ mod tests {
             assert!(row(&app).0 < near.0 && row(&app).1 == near.1);
             rest(&mut app);
             app.pages.take_slide();
-            touch(&mut app, |a| matches!(a, Act::Open(at) if at.ends_with("0b/p")));
+            touch(&mut app, |a| matches!(a, Act::Open(at, false) if at.ends_with("0b/p")));
             assert_eq!((app.open.as_str(), app.pages.take_slide(), app.sheet().name.as_str()), ("e1:00:00:00:00:0b/p", Some(true), "Keyboard"));
             shot(&drawn(&app), &name("bt-device"));
-            touch(&mut app, |a| matches!(a, Act::AskForget(_)));
+            touch(&mut app, |a| matches!(a, Act::AskForget(..)));
             assert!(app.pages.asks() && app.model.bonds.len() == 3 && !app.at_top(), "asked first");
             app.model.line("forgot e1:00:00:00:00:0b/p");
             app.tick_studio();
@@ -265,17 +268,18 @@ mod tests {
         app.model.line("ready 00:00:46:76:63:01/p");
         app.scan();
         app.model.line("audio found a/p 42756473");
-        touch(&mut app, |a| matches!(a, Act::Pair(addr) if addr == "a/p"));
+        touch(&mut app, |a| matches!(a, Act::Pair(addr, true) if addr == "a/p"));
         assert!(!app.model.active, "only a host reply confirms the destination");
+        app.model.line("bond a/p hid authenticated 4b6579626f617264");
         app.model.line("audio bond a/p 42756473");
         app.model.line("audio active a/p");
-        touch(&mut app, |a| matches!(a, Act::Open(addr) if addr == "a/p"));
+        touch(&mut app, |a| matches!(a, Act::Open(addr, true) if addr == "a/p"));
         assert_eq!(app.sheet().name, "Buds");
         assert!(app.sheet().put.iter().enumerate().any(|(n, _)| app.sheet().act(n, 0) == Some(&Act::Disconnect)));
         app.follow(Did::Act(Act::Output));
         assert!(app.output.visible() && !app.at_top());
         app.output.rise.set(0.);
-        touch(&mut app, |a| matches!(a, Act::AskForget(addr) if addr == "a/p"));
+        touch(&mut app, |a| matches!(a, Act::AskForget(addr, true) if addr == "a/p"));
         commands.seek(SeekFrom::Start(0)).unwrap();
         let mut before = String::new(); commands.read_to_string(&mut before).unwrap();
         assert!(!before.contains("forget"));

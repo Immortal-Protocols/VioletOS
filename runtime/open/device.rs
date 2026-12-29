@@ -2730,7 +2730,7 @@ impl Runtime {
                     (" host=", ready as u64),
                     (" bonds=", bonds as u64),
                     // (whether this board's Radio drives a controller at all: off is not the same as not there)
-                    (" here=", cfg!(moto_board) as u64),
+                    (" here=", cfg!(any(moto_board, fogona_board)) as u64),
                 ]);
                 s.push('\n');
                 s

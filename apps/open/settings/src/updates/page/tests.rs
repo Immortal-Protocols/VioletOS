@@ -104,6 +104,9 @@ fn the_phone_is_put_together_while_it_is_installed() {
     shot(&was, "up-made");
     // it is in its place: it closes, and is the phone; what one can do stands under it, and nothing moves any more
     *busy.phase.lock().unwrap() = Phase::Ready(21);
+    // The preceding animation uses simulated 1/60 s steps. Do not consume
+    // its machine-dependent rendering time as one extra completion frame.
+    busy.grew = std::time::Instant::now();
     busy.tick_studio();
     let made = || busy.made.get().unwrap().borrow_mut();
     let mut n = 0;
@@ -115,7 +118,11 @@ fn the_phone_is_put_together_while_it_is_installed() {
             shot(&drawn(&busy), &format!("up-done-{:02}", n / 20));
         }
     }
-    assert!(n > 100 && made().is_it().is_some() && busy.lively().is_empty() && !busy.flies());
+    let assembled = made().is_it().is_some();
+    let regions = busy.lively();
+    let flies = busy.flies();
+    assert!(n > 100 && assembled && regions.is_empty() && !flies,
+            "frames={n}, assembled={assembled}, regions={regions:?}, flies={flies}");
     assert_eq!(words(&busy), ["Violet 21: It is in place, and begins with a restart", "[Restart]"]);
     // and with the page left or another thing to say it is gone
     *busy.phase.lock().unwrap() = Phase::UpToDate(21);
