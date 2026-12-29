@@ -41,7 +41,7 @@ enum Update {
     Delta(conversation::Ticket, String),
     Reply(conversation::Ticket, Result<responses::Reply>, Option<String>),
     Logout(Result<()>),
-    OsTried(std::result::Result<(), String>),
+    OsTried(std::result::Result<String, String>),
     Installed(std::result::Result<(), String>, String, String),
 }
 #[derive(PartialEq, Clone, Copy)]
@@ -547,7 +547,7 @@ impl Page {
             }
             Update::OsTried(r) => {
                 self.lines.push((false, match r {
-                    Ok(()) => "OS change is staged as a trial. Restart from Settings to try it. Keep or Go Back uses the existing system controls.".into(),
+                    Ok(message) => message,
                     Err(e) => format!("Couldn’t stage the OS trial: {e}"),
                 }));
                 self.notice = "";

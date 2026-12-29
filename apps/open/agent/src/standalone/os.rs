@@ -37,7 +37,7 @@ pub fn info() -> Value {
     let note = read_bound(Path::new("/etc/whats-new.json"), 8192)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    json!({"slot_sectors":fields.get("slot").and_then(|v|v.parse::<u32>().ok()),"running_slot":fields.get("running"),"trial":fields.get("trial"),"try":fields.get("try"),"image_stamp":overlay_fields.get("base"),"source":std::fs::read_to_string("/etc/violet-commit").ok().map(|s|s.trim().to_owned()),"note":note,"assembly_only":true})
+    json!({"slot_sectors":fields.get("slot").and_then(|v|v.parse::<u32>().ok()),"running_slot":fields.get("running"),"trial":fields.get("trial"),"try":fields.get("try"),"base_files_sha256":overlay_fields.get("base"),"source":std::fs::read_to_string("/etc/violet-commit").ok().map(|s|s.trim().to_owned()),"note":note,"assembly_only":true})
 }
 fn sha(b: &[u8]) -> String {
     secure::hex(&secure::sha256(&[b]))
@@ -195,6 +195,8 @@ struct Image {
     version: u32,
     source: String,
     base: String,
+    files_sha: String,
+    kernel_stamp: String,
 }
 fn assemble(dir: &Path, expected_pins: &str, message: &str) -> Result<Image> {
     if message.trim().is_empty()
@@ -346,6 +348,8 @@ fn assemble(dir: &Path, expected_pins: &str, message: &str) -> Result<Image> {
         version: v,
         source,
         base: pins["initfs"].as_str().ok_or(BAD)?.to_owned(),
+        files_sha: sha(&changed),
+        kernel_stamp: secure::hex(&stamp),
     })
 }
 fn key(path: &Path) -> Result<signature::EcdsaKeyPair> {
@@ -401,6 +405,8 @@ pub struct Plan {
     pub summary: String,
     manifest: Vec<u8>,
     image_sha: String,
+    files_sha: String,
+    kernel_stamp: String,
     pub id: String,
     size: usize,
     retained: bool,
@@ -467,6 +473,7 @@ impl Plan {
     }
 }
 pub fn prepare(message: &str) -> Result<Plan> {
+    let _wake = CpuWake::new();
     let anchor = read_bound(Path::new(ANCHOR), 65)?;
     let expected = std::str::from_utf8(&anchor).map_err(|_| BAD)?.trim();
     prepare_at(
@@ -511,12 +518,14 @@ fn prepare_at(
             summary,
             manifest: sector,
             image_sha: digest,
+            files_sha: image.files_sha.clone(),
+            kernel_stamp: image.kernel_stamp.clone(),
             id,
             size: image.bytes.len(),
             retained: false,
         };
         p.verify()?;
-        let receipt = json!({"schema":1,"target":"fogona","assembly_only":true,"source":image.source,"base_initfs":image.base,"version":image.version,"length":p.size,"sha256":p.image_sha,"manifest":secure::hex(&p.manifest),"changed_file":NOTE,"note":message,"applied":false});
+        let receipt = json!({"schema":1,"target":"fogona","assembly_only":true,"source":image.source,"base_initfs":image.base,"version":image.version,"length":p.size,"sha256":p.image_sha,"base_files_sha256":p.files_sha,"kernel_stamp":p.kernel_stamp,"manifest":secure::hex(&p.manifest),"changed_file":NOTE,"note":message,"applied":false});
         let mut record = fs::File::create(root.join("receipt.json")).map_err(|_| BAD)?;
         record
             .write_all(receipt.to_string().as_bytes())
@@ -529,7 +538,48 @@ fn prepare_at(
     }
     result
 }
+struct CpuWake;
+impl CpuWake {
+    fn new() -> Self {
+        let _ = violet::sys("wakelock 1");
+        Self
+    }
+}
+impl Drop for CpuWake {
+    fn drop(&mut self) {
+        let _ = violet::sys("wakelock 0");
+    }
+}
 struct LocalPhone;
+impl Drop for LocalPhone {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(os_install::Files::phone().stage);
+    }
+}
+fn save_record(record: os_install::Record, path: &Path) -> std::io::Result<()> {
+    let text = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "[]".into(),
+        Err(e) => return Err(e),
+    };
+    let raw: Vec<Value> = serde_json::from_str(&text)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut records = os_install::Record::read(&text);
+    if records.len() != raw.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "existing OS records are malformed",
+        ));
+    }
+    records.retain(|r| r.slot != record.slot);
+    records.push(record);
+    let temporary = path.with_extension("tmp");
+    let mut f = fs::File::create(&temporary)?;
+    f.write_all(os_install::Record::write(&records).as_bytes())?;
+    f.sync_all()?;
+    fs::rename(temporary, path)
+}
+
 impl Phone for LocalPhone {
     fn sys(&mut self, line: &str) -> String {
         violet::sys(line)
@@ -542,22 +592,37 @@ impl Phone for LocalPhone {
 /// Only the Try card calls this. The existing updater owns physical approval,
 /// inactive-slot writing, readback, signature/version checks and activation.
 /// This function never reboots, keeps a trial or chooses a slot itself.
-pub fn try_image(plan: &mut Plan) -> std::result::Result<(), String> {
+pub fn try_image(plan: &mut Plan) -> std::result::Result<String, String> {
+    if violet::sys("get agent.os_restart").trim() == "1"
+        || matches!(
+            violet::sys("get ui.update").split('|').next(),
+            Some("start" | "dl" | "ver" | "ready")
+        )
+    {
+        return Err("Finish or restart the current system update first.".into());
+    }
+    plan.verify().map_err(String::from)?;
     plan.retained = true;
+    let _wake = CpuWake::new();
     let mut phone = LocalPhone;
-    transfer(
+    let record = transfer(
         plan,
         &mut phone,
         || Instant::now(),
         || std::thread::sleep(Duration::from_millis(50)),
-    )
+    )?;
+    let recorded = save_record(record, Path::new(&os_install::Files::phone().record)).is_ok();
+    let _ = phone.sys("set agent.os_restart 1");
+    let version = u32_at(&plan.manifest, 8).map_err(String::from)?;
+    let _ = phone.sys(&format!("set ui.update ready|{version}"));
+    Ok(if recorded {"OS change is staged as a trial. Restart from Settings to try it. Keep or Go Back uses the existing system controls."}else{"OS change is staged as a trial, but its local attribution record could not be saved. Use Settings to restart; the system still enforces Try and rollback."}.into())
 }
 fn transfer(
     plan: &Plan,
     phone: &mut dyn Phone,
     mut now: impl FnMut() -> Instant,
     mut wait: impl FnMut(),
-) -> std::result::Result<(), String> {
+) -> std::result::Result<os_install::Record, String> {
     plan.verify().map_err(String::from)?;
     let mut i = os_install::OsInstall::begin(&plan.offer(), true, now(), phone)?;
     // The local adapter still passes through the exact Mac transfer protocol:
@@ -582,7 +647,13 @@ fn transfer(
         inner: phone,
         wants: Vec::new(),
     };
+    let mut renewed = now();
     let result = (|| loop {
+        let at = now();
+        if at.saturating_duration_since(renewed) >= Duration::from_secs(120) {
+            p.sys("wakelock 1");
+            renewed = at;
+        }
         i.step(now(), Link::Direct, &mut p);
         for v in p.wants.drain(..) {
             if v["t"] != "os_need" || v["offer_id"] != plan.id {
@@ -603,7 +674,7 @@ fn transfer(
             i.data(&body, now());
         }
         if i.applied() {
-            return Ok(());
+            return Ok(os_install::Record::of(&i));
         }
         if i.failed() {
             return Err(i.stand().message);
@@ -701,7 +772,7 @@ mod tests {
         fs::write(out.join("boot.img"), p.read(0, p.size).unwrap()).unwrap();
         fs::write(out.join("manifest.bin"), &p.manifest).unwrap();
         fs::write(out.join("summary.txt"), &p.summary).unwrap();
-        fs::write(out.join("receipt.json"),json!({"bytes":p.size,"sha256":p.image_sha,"elapsed_ms":start.elapsed().as_millis(),"input_pins_sha256":anchor,"assembly_only":true,"applied":false}).to_string()).unwrap();
+        fs::write(out.join("receipt.json"),json!({"bytes":p.size,"sha256":p.image_sha,"base_files_sha256":p.files_sha,"kernel_stamp":p.kernel_stamp,"elapsed_ms":start.elapsed().as_millis(),"input_pins_sha256":anchor,"assembly_only":true,"applied":false}).to_string()).unwrap();
         p.verify().unwrap();
     }
     #[test]
@@ -727,6 +798,7 @@ mod tests {
         unstamped[72..104].fill(0);
         assert_eq!(&k[72..104], secure::sha256(&[&unstamped]));
         let raw = violet::http::gunzip_with_limit(&gz[8..], MAX_RAW).unwrap();
+        assert_eq!(p.files_sha, sha(&raw));
         let entries = archive(&raw).unwrap();
         assert_eq!(
             entries.iter().find(|e| e.name == "etc/kept").unwrap().data,
@@ -917,6 +989,27 @@ mod tests {
             at += Duration::from_millis(300);
             at
         }
+    }
+    #[test]
+    fn local_success_record_reuses_slot_schema_and_preserves_other_slot() {
+        let f = Fixture::new();
+        let p = f.prepare();
+        let mut phone = Fake::new(true);
+        let record = transfer(&p, &mut phone, clock(), || {}).unwrap();
+        let path = f.dir.join("records");
+        let mut other = record.clone();
+        other.slot = 'a';
+        other.offer_id = "previous".into();
+        fs::write(&path, os_install::Record::write(&[other.clone()])).unwrap();
+        save_record(record.clone(), &path).unwrap();
+        let records = os_install::Record::read(&fs::read_to_string(&path).unwrap());
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0], other);
+        assert_eq!(records[1], record);
+        assert!(save_record(records[1].clone(), &f.dir.join("absent/record")).is_err());
+        fs::write(&path, "corrupt record").unwrap();
+        assert!(save_record(records[1].clone(), &path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "corrupt record");
     }
     #[test]
     fn local_exact_transfer_requires_trusted_approval_and_never_reboots_or_keeps() {

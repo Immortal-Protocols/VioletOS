@@ -54,7 +54,7 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         {"type":"web_search"},
         {"type":"namespace","name":"violet","description":"VioletOS phone tools. Installation and opening require a tap on the phone.","tools":[
             {"type":"function","name":"native_c_api","description":"Read the exact C screen/touch API and native worker limits.","strict":true,"parameters":no_args},
-            {"type":"function","name":"read_os_build","description":"Read public running OS source, image stamp, slot/trial state and Home note. No account data or system changes.","strict":true,"parameters":no_args},
+            {"type":"function","name":"read_os_build","description":"Read public running OS source, decoded base-files digest, slot/trial state and Home note. No account data or system changes.","strict":true,"parameters":no_args},
             {"type":"function","name":"show_os_note","description":"Prepare a Show OS note card. The user approves opening the existing Home release-notes screen; no installation or reboot.","strict":true,"parameters":no_args},
             {"type":"function","name":"os_build_api","description":"Read the pinned on-phone OS image assembly, owner-signing, approval and recovery boundaries.","strict":true,"parameters":no_args},
             {"type":"function","name":"prepare_os_note","description":"Assemble and owner-sign a pinned Fogona OS image changing only the Home note. No installation, slot writes, reboot or Keep. Returns a review/Try card. Never claim source compilation.","strict":true,"parameters":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false}},
