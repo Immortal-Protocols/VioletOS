@@ -157,9 +157,9 @@ impl Face {
 
     /// `s` broken into lines no wider than `max` px at its spaces, as the browser breaks a
     /// paragraph (a word wider than the line stands alone on it): each line's bytes (start, end),
-    /// at most four.
-    pub fn wrap(&self, s: &[u8], max: u32) -> ([(usize, usize); 4], usize) {
-        let mut out = [(0, 0); 4];
+    /// at most eight for installer details.
+    pub fn wrap(&self, s: &[u8], max: u32) -> ([(usize, usize); 8], usize) {
+        let mut out = [(0, 0); 8];
         let (mut n, mut start) = (0, 0);
         while n < out.len() {
             while start < s.len() && s[start] == b' ' {
@@ -188,6 +188,26 @@ impl Face {
             start = end;
         }
         (out, n)
+    }
+}
+
+impl Face {
+    /// The same, its lines about as long as each other: as narrow as they get without one more of them. (27 December: "Allow Compass to use where you / are?")
+    pub fn balanced(&self, s: &[u8], max: u32) -> ([(usize, usize); 8], usize) {
+        let (mut best, n) = self.wrap(s, max);
+        let Some(end) = n.checked_sub(1).map(|last| best[last].1) else { return (best, n) };
+        let (mut lo, mut hi) = (max / 3, max);
+        while n > 1 && hi - lo > 4 {
+            let mid = (lo + hi) / 2;
+            let (lines, m) = self.wrap(s, mid);
+            // (a word that is wider stands on a line of its own, past that width)
+            if m == n && lines[m - 1].1 == end && lines[..m].iter().all(|&(a, b)| self.width(&s[a..b]) <= mid * 16) {
+                (best, hi) = (lines, mid);
+            } else {
+                lo = mid;
+            }
+        }
+        (best, n)
     }
 }
 

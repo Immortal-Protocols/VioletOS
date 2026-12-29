@@ -223,6 +223,27 @@ class BundleToolchainTests(unittest.TestCase):
                 self.assertEqual(fetch.call_count, 2)
                 self.assertEqual((dest / "manifest.json").read_text(), "{}")
 
+    def test_source_registry_uses_locked_fetch_and_retries_after_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(source_toolchain.subprocess, "run") as run:
+            repo = Path(td)
+            tools = repo / "build/toolchain/staged"
+            for part in ("index", "cache"):
+                (tools / "cargo-home/registry" / part).mkdir(parents=True)
+            home = repo / "build/cargo-home"
+            run.side_effect = subprocess.CalledProcessError(1, "cargo")
+            with self.assertRaises(subprocess.CalledProcessError):
+                source_toolchain.prepare_app_registry(repo, tools)
+            self.assertFalse(home.exists())
+            run.side_effect = None
+            source_toolchain.prepare_app_registry(repo, tools)
+            self.assertTrue((home / "registry/cache").is_dir())
+            (home / "existing").touch()
+            source_toolchain.prepare_app_registry(repo, tools)
+            self.assertTrue((home / "existing").exists())
+            self.assertEqual(run.call_args.args[0], [str(tools / "bin/cargo"), "fetch", "--locked",
+                                                     "--manifest-path", str(repo / "apps/Cargo.toml")])
+            self.assertEqual(run.call_args.kwargs["env"]["CARGO_HOME"], str(home))
+
     def test_lockfile_and_cargo_lock_parser(self) -> None:
         lock = bt.load_lockfile()
         self.assertEqual(lock["schema_version"], 1)
@@ -239,6 +260,7 @@ class BundleToolchainTests(unittest.TestCase):
         self.assertIn("ring", names)
         self.assertIn("cc", names)
         self.assertIn("serde", names)
+        self.assertTrue({"symphonia-bundle-mp3", "symphonia-format-riff", "symphonia-codec-pcm", "extended"} <= names)
         self.assertGreater(len(names), 50)
         self.assertEqual(bt._crate_cache_relpath("a").as_posix(), "1/a")
         self.assertEqual(bt._crate_cache_relpath("cc").as_posix(), "2/cc")

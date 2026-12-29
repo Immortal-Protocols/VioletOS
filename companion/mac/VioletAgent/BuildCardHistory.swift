@@ -469,9 +469,23 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
         guard FileManager.default.fileExists(atPath: catalogFile.path) else { return nil }
         let matches = try ProjectCatalog(file: catalogFile, workspaceRoot: workspace).projects.filter { $0.packageName == package }
         guard let project = matches.first else { return nil }
-        guard !phone.isEmpty, digest.count == 64, matches.count == 1, let checkpoint = project.currentCheckpoint,
-              project.successfulCheckpoints.contains(checkpoint),
-              project.installedRevisions[phone] == checkpoint || confirmedPromotion else { throw Failure.staleBuild }
+        guard !phone.isEmpty, digest.count == 64, matches.count == 1,
+              let current = project.currentCheckpoint else { throw Failure.staleBuild }
+        let checkpoint: String
+        if project.successfulCheckpoints.contains(current) {
+            guard project.installedRevisions[phone] == current || confirmedPromotion else { throw Failure.staleBuild }
+            checkpoint = current
+        } else {
+            // Validate the original install receipt while editing the restored head.
+            guard project.sourceRestores?.contains(current) == true,
+                  let installed = project.installedRevisions[phone],
+                  project.successfulCheckpoints.contains(installed) else { throw Failure.staleBuild }
+            let history = try ProjectHistory(root: privateRoot.appendingPathComponent("git"),
+                                             gitExecutable: git, writableRoots: [workspace])
+            guard try history.isExactRestore(projectID: project.id, head: current, of: installed)
+            else { throw Failure.staleBuild }
+            checkpoint = installed
+        }
         let folder = privateRoot.appendingPathComponent("builds")
         try requirePrivate(folder)
         let receipts = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
@@ -844,7 +858,6 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
         guard path == scratch.path || roots.contains(where: { path.hasPrefix($0.standardizedFileURL.path + "/") }),
               !folder.pathComponents.contains("project-edits"),
               !folder.pathComponents.contains("source-restores"),
-              !path.hasPrefix(scratch.appendingPathComponent("projects").path + "/"),
               let candidate = freshCandidate(in: folder, package: package, title: title) else { return nil }
         let source = BuildCardSource(language: candidate.language, package: package)
         let app = folder.appendingPathComponent(source.directory)

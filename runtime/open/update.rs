@@ -12,9 +12,7 @@
 //!                             "can", "checking" (this start is a try, not yet known to
 //!                             run well) or "on" (it runs well and can be kept). "error
 //!                             the slots cannot be read now": nothing is known by it
-//!   update hand               "ok", or "error touch the phone": the last touch came from a
-//!                             computer. manifest, ask, keep and back then answer the
-//!                             same to Home and Settings (sysui.rs `needs_a_hand`)
+//!   update hand               UI preflight. A direct USB command cannot stand in for an app.
 //!   update manifest           the 512-byte manifest (Storage holds it until apply)
 //!   update check              the supervisor checks the manifest: "ok version=V system=S
 //!                             sectors=N key=K" (the image's sectors; the key ID)
@@ -172,6 +170,11 @@ fn info() -> Option<u32> {
 pub fn trying() -> Option<bool> {
     info().map(|w| w & TRY != 0)
 }
+/// What the system's two boot slots take of the phone's storage, in bytes; 0 where they cannot be told.
+#[cfg(not(small_catalog))]
+pub fn slots() -> u64 {
+    info().map_or(0, |w| u64::from(w & SIZE) * 512 * 2)
+}
 pub const TRYING: &str = "error trying a system\n";
 pub const NOT_READ: &str = "error the slots cannot be read now\n";
 
@@ -255,7 +258,7 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
                 alloc::format!("slot={} running={} trial={} try={}\n", v & SIZE, if v >> 31 == 0 { 'a' } else { 'b' }, v >> 30 & 1, try_state(v))
             };
         }
-        // (refused before it comes here: sysui.rs `needs_a_hand`)
+        // (refused before it comes here: sysui.rs `direct_usb_blocked`)
         Some("hand") => return String::from("ok\n"),
         Some("manifest") => match info().map(|v| v & SIZE) {
             None => return String::from(NOT_READ),

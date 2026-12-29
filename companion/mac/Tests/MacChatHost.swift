@@ -64,6 +64,12 @@ enum MacChatHost {
            !CommandLine.arguments.contains("--project-files"), !CommandLine.arguments.contains("app-server") {
             exit(1)
         }
+        let selectedModID = UUID()
+        let modTarget = ModTarget(project: selectedModID, package: "mod123456789", workspace: URL(fileURLWithPath: "/tmp/private-mod"), context: "selected")
+        check(modTarget.accepts(project: selectedModID, package: "mod123456789"), "selected Mod accepts its exact build")
+        check(!modTarget.accepts(project: selectedModID, package: "original"), "original cannot substitute for its private Mod")
+        check(!modTarget.accepts(project: UUID(), package: "mod123456789"), "another project cannot borrow the selected package")
+        check(!modTarget.accepts(project: nil, package: "mod123456789"), "unregistered build cannot replace selected Mod")
         let sources = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let authored = sources.appendingPathComponent("authored")
         let installed = sources.appendingPathComponent("installed")
@@ -113,8 +119,16 @@ enum MacChatHost {
             print("MacChatHost project files: ok")
             return
         }
+        if CommandLine.arguments.contains("--mod-selection") {
+            modSelectionStaysBound()
+            print("MacChatHost selected mod: ok")
+            return
+        }
+        modSelectionStaysBound()
         turnHandoff()
         voiceBuilds()
+        try offlinePreviewHandoff(autoApps: false)
+        try offlinePreviewHandoff(autoApps: true)
         missionWriter()
         retryOneApp()
         missionPlan()
@@ -654,6 +668,22 @@ enum MacChatHost {
         c.recordTurnTool("emulator_apps_build", app: "ledger")
         c.placeToolBuilds()
         same(c.builds.count, 2, "no handset: no card")
+
+        // a build that failed has a card that says why, unless the same turn went on to build the app
+        let why = BuildFailure(summary: "mismatched types (src/main.rs line 4)", diagnostics: "error[E0308]: mismatched types")
+        c.recordBuild("ledger", failure: why, built: false)
+        c.recordBuild("tuner", failure: why, built: false)
+        c.recordBuild("tuner", failure: nil, built: false)
+        c.recordBuild("ledger", failure: nil, built: true)
+        c.placeFailedToolBuilds()
+        same(c.builds.count, 3, "one card, for the app still broken; a refused tool changes nothing")
+        let failed = c.builds[2]
+        same(failed.name, "tuner", "its app")
+        same(failed.status, .failed, "failed")
+        same(failed.detail, why.card, "and the errors")
+        same(card(failed.id, in: c.unifiedItems)?.detail, why.card, "shown in the chat")
+        c.placeFailedToolBuilds()
+        same(c.builds.count, 3, "said once")
     }
 
     /// A successful local writer supplies the exact inputs it built, then its artifact in that workspace.
@@ -1140,6 +1170,43 @@ enum MacChatHost {
         same(c.lines.last?.text, "I’ll check file access first.", "no control lines in the answer")
         c.newChat()
         clear()
+    }
+
+    private static func offlinePreviewHandoff(autoApps: Bool) throws {
+        let places = Places()
+        places.autoApps = autoApps
+        let support = home.appendingPathComponent("offline-preview-\(autoApps)")
+        let chat = configuredChat(codexHome: home, workspace: support.appendingPathComponent("mac-chat"))
+        chat.places = places.places
+        let history = chat.buildHistoryOverride!
+        let id = UUID()
+        let project = try history.prepare(buildID: id, title: "Radio", proposedPackage: "radio", language: .rust)
+        let folder = AgentIsolation.macBuildsDirectory(support: support).appendingPathComponent("radio")
+        let source = BuildCardSource(language: .rust, package: project.packageName)
+        try source.write("fn main() {}", title: "Radio", caps: [], in: folder)
+        let file = folder.appendingPathComponent("target/program")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("radio binary".utf8).write(to: file)
+        let receipt = try history.record(buildID: id, title: "Radio", snapshot: BuildCardHistory.capture(source, in: folder),
+                                         artifact: file, toolchain: "fixture")
+        let output = PreviewToolBuild(buildID: id, projectID: project.id, package: project.packageName,
+            checkpoint: receipt.checkpoint, artifactSHA256: receipt.artifactSHA256, workspace: folder, artifact: file)
+        let result = PreviewToolBuild.installResult(package: output.package, build: output, launched: false,
+            launchWarning: "Emulator PhoneLink is not online yet.")
+        check(result["launched"] as? Bool == false && result["launchWarning"] != nil, "launch warning retained")
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
+        Emulator.shared.coordinator.installReply = ["success": true, "contentItems": [["type": "inputText", "text": text]]]
+        defer { Emulator.shared.coordinator.installReply = [:] }
+        var results = [String]()
+        let bridge = MacVoiceBuild(chat: chat, progress: { _, _ in }, finish: { _, status, _ in results.append(status) })
+        bridge.start(9, request: "Build offline radio", phone: "h")
+        let delivery = autoApps ? places.handset : places.cards
+        wait("acknowledged Preview install reaches handset") { !delivery.asked.isEmpty || !results.isEmpty }
+        same(delivery.asked, [output.package], "one delivery to the requesting handset")
+        check((autoApps ? places.cards : places.handset).asked.isEmpty && results.isEmpty, "respect approval and wait for delivery")
+        delivery.answer(true)
+        wait("voice reports delivery") { results == ["done"] }
+        same(build(id.uuidString, in: chat).handset, autoApps ? .installed : .sent, "distinguish an offer from a phone install")
     }
 
     private static func voiceBuilds() {
@@ -1881,6 +1948,19 @@ enum MacChatHost {
         clear()
     }
 
+    private static func modSelectionStaysBound() {
+        account("ada")
+        let c = started("selected-private-mod")
+        let target = ModTarget(project: UUID(), package: "mod123456789", workspace: home.appendingPathComponent("private-mod"), context: "Exact selected source")
+        check(c.send(QueuedMessage(text: "MOD-SELECTION", modTarget: target)), "selected mod request accepted")
+        wait("selected source attempts end") { !c.inTurn }
+        let log = asked().joined(separator: "\n")
+        check(log.contains("mod-source rejected"), "app_source rejected the original instead of opening its source")
+        check(log.contains("mod-build rejected"), "build rejected an earlier mod package before dispatch")
+        check(c.builds.isEmpty, "wrong source or package did not produce a build card")
+        clear()
+    }
+
     // MARK: the fake app server
 
     private static func serve() {
@@ -1908,6 +1988,14 @@ enum MacChatHost {
             guard let q = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let id = q["id"] else { continue }
             // (the app's answer to a tool call: the turn goes on to its end)
             if q["method"] == nil {
+                if let mod = id as? String, mod == "mod-source" || mod == "mod-build" {
+                    let ok = (q["result"] as? [String: Any])?["success"] as? Bool ?? true
+                    record(mod + (ok ? " accepted" : " rejected"))
+                    if mod == "mod-source" {
+                        send(["id": "mod-build", "method": "item/tool/call", "params": ["threadId": "t", "tool": "emulator_apps_build", "arguments": ["name": "earliermod", "workspacePath": "/tmp/earlier-mod"]]])
+                    } else { item("Selection preserved"); end("completed") }
+                    continue
+                }
                 if let tool = id as? String, tool.hasPrefix("project-") {
                     let result = q["result"] as? [String: Any] ?? [:]
                     let contents = result["contentItems"] as? [[String: Any]] ?? []
@@ -1955,6 +2043,15 @@ enum MacChatHost {
                 record("\(p["model"] ?? "") \(whole)")
                 reply(["turn": ["id": "u\(n)"]])
                 note("turn/started", ["turn": ["id": "u\(n)"]])
+                if text.hasPrefix("MOD-SELECTION") {
+                    send(["id": "mod-source", "method": "item/tool/call", "params": ["threadId": "t", "tool": "app_source", "arguments": ["name": "original"]]])
+                    continue
+                }
+                if text.contains("Build offline radio") {
+                    send(["id": "tool-radio", "method": "item/tool/call", "params": ["threadId": "t",
+                          "tool": "emulator_apps_install", "arguments": ["name": "radio", "launch": true]]])
+                    continue
+                }
                 if text.hasPrefix("Write this app: Sample Chopper.") || text.contains("Build a sample chopper app") {
                     note("item/agentMessage/delta", ["itemId": "writer", "delta": "import violet"])
                     continue

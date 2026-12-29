@@ -1715,6 +1715,12 @@ final class HostModel: ObservableObject {
     }
 
     private func wirePlaces() {
+        MacChat.shared.phoneAction = { [weak self] peer, action, arguments, reply in
+            guard let phone = self?.physicalTenant, phone.phone?.key == peer else {
+                return reply(["ok": false, "reason": "The requesting phone is no longer selected."])
+            }
+            phone.chatAction(action, arguments: arguments, reply: reply)
+        }
         MacChat.shared.places = MacChat.Places(
             facts: { [weak self] asker in self?.buildPlaceFacts(asker) ?? BuildPlace.Facts() },
             isHandset: { [weak self] key in self?.saved.phones.contains { $0.key == key && !$0.isEmulator } ?? false },
@@ -1919,6 +1925,8 @@ final class HostModel: ObservableObject {
         return engine.decision.refusal
     }
 
+    private var preparingPhoneMods = Set<String>()
+
     /// A chat message from a phone that shows the Mac's chats.
     @MainActor func phoneChat(_ message: [String: Any], from phone: AgentModel) {
         guard phone.peer.chats, let key = phone.phone?.key else { return }
@@ -1932,6 +1940,7 @@ final class HostModel: ObservableObject {
             else { phone.sendChat(chatList) }
         case "chat_say":
             guard let say = PhoneChats.Say(message) else { return }
+            if preparingPhoneMods.contains(say.mid) { return }
             guard say.id == store.currentID else {
                 phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: PhoneChats.gone))
                 phone.sendChat(chatList)
@@ -1952,6 +1961,21 @@ final class HostModel: ObservableObject {
                 if new { VoiceChat.log("new chat: a phone started \(say.id.prefix(8))"); engine.newChat(id: say.id); currentChatChanged() }
                 else if say.id != engine.chatID { VoiceChat.log("chat: a phone wrote in \(say.id.prefix(8))"); engine.open(say.id); currentChatChanged() }
                 if !engine.answersLocally, engine.status == .off { engine.start() }
+                if let package = say.modPackage {
+                    preparingPhoneMods.insert(say.mid)
+                    Task { @MainActor in
+                        defer { self.preparingPhoneMods.remove(say.mid) }
+                        do {
+                            let target = try await phone.preparePhoneMod(package: package, chatID: say.id)
+                            guard phone.phone?.key == key, self.physicalPhone?.key == key, engine.chatID == say.id else { throw BuildCardHistory.Failure.staleBuild }
+                            let sent = engine.send(QueuedMessage(text: say.text, modTarget: target, via: "phone", from: key, mid: say.mid))
+                            phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: sent ? nil : "Could not start this Mod. Try again."))
+                        } catch {
+                            phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: "Could not prepare the selected app’s private Mod: " + error.localizedDescription))
+                        }
+                    }
+                    return
+                }
                 let sent = engine.send(say.text, via: "phone", from: key, mid: say.mid)
                 phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid,
                                                error: store.persistenceError ?? (sent ? nil : (engine.notice ?? chatRefusal(store.currentModel) ?? "Your Mac couldn’t take this message. Try again."))))

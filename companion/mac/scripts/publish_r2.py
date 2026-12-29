@@ -32,6 +32,7 @@ TOOLS_DIR = REPO_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import daily_release  # noqa: E402
 import r2_guard  # noqa: E402
 from mac_build_utils import sha256_file  # noqa: E402
 from generate_appcast import sign_and_verify_feed  # noqa: E402
@@ -66,6 +67,7 @@ def build_latest_manifest(meta: dict, *, public_base_url: str) -> dict:
         "arch": meta["arch"],
         "min_macos": meta["min_macos"],
         "source_commit": meta.get("source_commit", ""),
+        **({"release_source": meta["release_source"]} if "release_source" in meta else {}),
         "filename": dmg_name,
         "sha256": meta["sha256"],
         "size_bytes": meta["size_bytes"],
@@ -124,6 +126,7 @@ def preflight_validate(
         raise SystemExit(f"Missing sign_update binary: {sign_update}")
 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    daily_release.verify_artifact(daily_release.check(REPO_ROOT), meta.get("release_source"), meta.get("source_commit"))
     actual_sha = sha256_file(dmg_path)
     actual_size = dmg_path.stat().st_size
     if meta.get("filename") != dmg_path.name:
@@ -407,7 +410,10 @@ def main(argv: list[str] | None = None) -> int:
             public_base_url=args.public_base_url,
             allow_unnotarized=args.allow_unnotarized,
         )
-        print(json.dumps({"dry_run": True, "filename": meta["filename"], "sha256": sha, "size_bytes": meta["size_bytes"]}, indent=2))
+        summary = {"dry_run": True, "filename": meta["filename"], "sha256": sha, "size_bytes": meta["size_bytes"]}
+        if "release_source" in meta:
+            summary["release_source"] = meta["release_source"]
+        print(json.dumps(summary, indent=2))
         return 0
 
     if not args.endpoint_url or not args.access_key or not args.secret_key:
@@ -416,6 +422,8 @@ def main(argv: list[str] | None = None) -> int:
     if host not in ("127.0.0.1", "localhost") and not args.confirm_live_r2 and os.environ.get("VIOLET_ALLOW_LIVE_R2") != "1":
         raise SystemExit("Refusing to write to non-local R2 endpoint without --confirm-live-r2 or VIOLET_ALLOW_LIVE_R2=1")
 
+    if host not in ("127.0.0.1", "localhost"):
+        daily_release.check(REPO_ROOT, publishing=True)
     client = S3Client(
         endpoint_url=args.endpoint_url,
         access_key=args.access_key,

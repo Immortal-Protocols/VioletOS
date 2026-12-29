@@ -1,0 +1,328 @@
+# What comes after an English word, the likeliest first (`^`: at the beginning of a sentence). Written for Violet OS.
+^: I Hey Hi The What How Can It Thanks Thank Yes No That's This Are Do We If You My So Just But And Let's Ok Okay Sorry Please When Where Is Good See It's There Yeah Oh Sure He She They Why Who Not In Did Have I'm I'll I've Happy Sounds Could Would Don't
+I: am have think was will can don't want just need know would love had like could feel see hope guess mean got really should didn't do can't get wish also thought still never understand went might forgot found said saw miss thank live work wonder saw try only always haven't believe promise agree
+I'm: not going so sorry just on in at a the still really here good trying sure happy glad gonna fine tired working looking about almost getting coming home back very running late out ready free busy afraid excited
+I'll: be call let see send get have do go take come try bring make text meet check just give pick never
+I've: been got never seen had already just always done heard
+I'd: like love rather be say have prefer
+you: are can have want know think need like don't for get to do so will going should see could would were guys go doing feel tomorrow too there and all in on want have at said just might really later get
+you're: right welcome not going so the a doing still here gonna on in kidding my
+you'll: be have see get find need love
+you've: got been
+you'd: like be
+we: can are have need should will were could just had do don't all go also know want would get got went still might think met
+we're: going not all on in still just having here
+we'll: see be have go get
+we've: been got
+we'd: love like
+he: is was has said will had can just didn't would does doesn't wants told also says got really went could
+he's: not a going just so been the in still my
+she: is was has said will had can just didn't would does doesn't wants told also says got really went could
+she's: not a going just so been the in still my
+they: are have were will can don't all said had would just want do also didn't could should
+they're: not going all so just
+it: is was will would to has and in can on doesn't for so all just be a up at should looks out works works with if could sounds feels might didn't seems takes that really when
+it's: not a the so just been ok okay all fine going really like only my about good very too still your in too cold hot time
+it'll: be
+that: is was I the you we it would he one will way she's day has can are makes sounds time said be works
+that's: what a the not good great why right all so my how it just fine true okay awesome
+this: is one week morning weekend was year time for the summer afternoon evening will to and in app looks thing before
+these: are days two things
+those: are who two
+there: is are was were will at for and in a you I has be any
+there's: a no nothing something the
+here: is are and in for at to I we you
+here's: the a my
+what: is are do you I the time about did if a was we happened to it does they are he she kind can else should
+what's: up the your going that it wrong
+where: are is do the you I did we to can
+where's: the my
+when: you I are the we do is it he they she can will did does I'm you're
+who: is are was wants the has can do else knows
+who's: that coming
+why: do are not is don't did would you I
+how: are is do was much many long about to you did can does I it the old far come
+how's: it your the everything
+do: you not it I we the that this they anything something your so with
+don't: know have want think worry you like be need forget get even do see understand care wanna let really mind
+does: it that not the he she this anyone
+doesn't: work matter have really want make look it mean
+did: you not I it the he she they we
+didn't: know have want get see think even go do work really mean
+is: it the a not that there this in so going what my your on for just really very still to all he she good too at one coming working anyone
+isn't: it that working the
+are: you we not the they there going in so all these your my doing still just on coming really
+aren't: you
+was: a the not just so in it really going at on very good thinking my that great there like wondering like fun
+wasn't: sure a really there
+were: you not in we the they going there all just a
+will: be you have not get do take the let try it make call come go send there see
+won't: be have get do work let
+would: be you like have love it not that the never make say
+wouldn't: be have it want
+can: you I we be do get not see have go you just also it use make come help the
+can't: wait be believe do get find see even come sleep stop go remember
+could: you be have we do not I get it use
+couldn't: find be get have sleep
+should: be I we have do not you get go the
+shouldn't: be have
+have: a to you been the any no not some it fun time an already your my in never all that one this
+haven't: been seen had heard done
+has: been a to the not no
+hasn't: been
+had: a to been the no an some my so fun
+having: a fun
+am: I not going so a in at the on still
+be: a the able there in at so good back here nice fine on great happy home ready careful sure an more done late honest
+been: a in so working there to thinking trying the on
+being: a so
+get: a the it to some back there home in my out you up this ready your better rid me together
+got: a it the to my home some your back
+getting: a ready the married better
+go: to out for home back with on in and get ahead there
+going: to on out home back well for with
+gonna: be go get have do make take
+gotta: go
+wanna: go come see do hang
+want: to me a you it the some
+wanted: to
+wants: to
+need: to a some help you more the it your any
+needs: to
+know: what how that if I you when it the about where why who
+knew: it that
+think: about it I that we the you so of it's he
+thinking: about of
+thought: you I it about that
+like: to a the it that this you I me an
+love: you it to the this that your
+loved: it
+feel: like free better so good
+feeling: better
+see: you if the it what your how that a
+saw: a the your it
+look: at like for forward good
+looks: like good great amazing
+looking: for forward at good
+let: me us you them it
+let's: go do get see make have meet just try talk not
+make: it sure a the me sense some you that
+makes: sense me it
+made: it a me
+take: a care the it your my me
+taking: a
+took: a me the
+give: me you it him her us
+gave: me
+tell: me you him her them
+told: me you him her
+say: that it hi something
+said: that it he she I
+says: it that
+ask: you for him her
+come: over to back with home in and here on
+coming: over to home back
+came: back
+work: on with for in tomorrow and today out
+working: on from in at
+works: for
+call: me you him her
+called: me you
+send: me you it the
+sent: you it me
+text: me you
+talk: to about later
+talking: about to
+meet: you up at me
+try: to it and again
+trying: to
+use: the it a this
+used: to
+keep: it the in you going me
+put: it the on
+leave: it the at in now
+left: the at
+find: it a the out
+found: a it the out
+help: me you with
+thank: you
+thanks: for so a again to and
+sorry: for I to about but
+please: let send don't call do
+good: morning to night luck idea for and at job evening but time one thing enough news
+great: day time job to idea weekend and
+nice: to day and one weekend meeting
+happy: birthday to for new with new
+best: of wishes friend way regards one thing
+new: year one phone job version york design
+last: night week year time one minute
+next: week time year month to weekend day one door
+first: time thing day one of
+same: thing time here as day way to
+the: same first best other new one way time next whole most day last rest end right only car kids house door world morning weekend moment bus train food app phone day money meeting weather office kitchen bathroom street store school movie party problem idea truth office game way point keys airport design screen keyboard book dog cat news
+a: lot good little few bit new great nice bad couple big long minute day week while problem picture really very second different better coffee quick call message party joke break beer walk nap photo friend cat dog job car question text meeting link reminder
+an: hour email idea app appointment issue old email update example apple hour eye amazing
+and: I the then you we it a he she they that my have get I'm go so your be then see all what in let just do is
+or: not something maybe the is a just do anything else in should
+but: I it not the I'm it's we you if that he she they then maybe still
+so: I much that we you many it sorry good far the I'm happy cute long nice what is tired excited cool he bad beautiful hard
+if: you I it we the not that he they you're there so she anyone possible
+because: I of the it you we he they I'm
+to: the be get go do see have you make take work me sleep my a know it say come bed talk your call meet hear find help use school eat buy leave send them that him her tell give try start keep watch
+of: the my course a you them this it these that your us people all our time
+in: the a my this your an front case town bed that london berlin new about touch love it here
+on: the my a it your monday friday that this sunday saturday time tuesday wednesday thursday me vacation
+at: the home work my a least all school night this it that
+for: the a you me my your it that this dinner lunch us some now sure an sharing her him coffee being
+with: the you my me a your it that this them him her us
+from: the my work a you home me your here that
+about: it the that this you a my what your to me how
+by: the my a then
+up: to with for in at and the
+out: of the for to in there and with tonight
+over: the there to here
+off: the to
+down: the to
+into: the a it
+after: work the that I you school this lunch dinner
+before: I the you we that
+until: the I you then
+since: I the you
+than: the I you me a that
+as: well a soon I the you long much possible
+soon: as and
+well: as and I
+not: sure a the to so really going be that have too bad sure in yet my it even good at working just feeling
+no: problem one worries idea I way need more longer it matter
+yes: I please it that and we
+yeah: I that it sure we
+ok: I thanks so cool good
+okay: I thanks so cool good
+all: the of day good right my this that night you your
+some: of time people food coffee more sleep fun
+any: other of more chance time ideas plans
+more: than time like of and info
+much: better for more fun as love
+many: people of times
+very: good much nice well happy
+really: good like want nice need appreciate hope sorry
+just: a got want wanted be the need had saw to in for finished wondering woke like let left
+still: have in not there on working at need
+also: I the have
+even: though if more better
+never: been mind seen had
+always: be have
+maybe: we I you it a next
+right: now here there away
+now: I and that is the
+then: I we you
+today: I is was and at
+tomorrow: morning night at and is I
+tonight: I at and
+morning: I and
+night: and I
+day: and at of off
+week: and I
+weekend: and I
+time: to for I is you and in
+long: time as
+minutes: late away
+hours: ago of
+days: ago
+years: ago old
+ago: and
+my: phone mom dad friend house friends car life love favorite brother sister name place family way room wife husband new head job mind bed boyfriend girlfriend parents kids birthday own best email computer dog cat number bad
+your: phone name birthday new day mom email number help place message time house own way mind family dad car favorite address
+his: name phone own new wife
+her: name phone own new mom
+our: house new own first
+their: own house
+me: know to a and the if when in too up at your that for back how something some on out what see
+you: too
+him: to and
+them: to and
+us: to know
+hey: how what are I can
+hi: how I there
+hello: there
+birthday: to
+see: you
+lot: of
+kind: of
+sort: of
+part: of
+front: of
+bit: of late more
+able: to
+have: to
+supposed: to
+sure: if I you that thing
+forward: to
+looking: forward
+care: of
+hope: you to it everything
+wait: for to until
+waiting: for
+phone: number is died
+one: of more is day thing
+someone: else is
+something: like else to for
+anything: else to
+everything: is okay ok
+nothing: to
+people: are who
+home: and from now soon
+back: to in home from at
+friend: of
+way: to home
+number: is
+problem: is with
+question: about
+idea: what
+thing: is to
+app: is
+design: is
+keyboard: is
+bed: and
+dinner: tonight with
+lunch: with tomorrow
+coffee: and
+sounds: good great like fun perfect
+running: late
+excited: to for about
+ready: to for
+free: to on tomorrow tonight
+late: for
+early: in
+please: let
+appreciate: it
+remember: to the that
+forget: to about it
+forgot: to
+start: the working
+stop: it
+watch: it the a
+eat: something dinner
+buy: a it some
+bring: the some it my
+pick: you up me it
+drive: to
+running: out
+trying: to
+finally: got
+probably: not be
+actually: I
+together: and
+someone: to
+new: york
+high: school
+ice: cream
+social: media
+merry: christmas
+credit: card
+good: afternoon
+united: states
+years: old
+don't: worry
+no: worries
+at: least

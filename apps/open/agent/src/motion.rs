@@ -34,7 +34,8 @@ pub struct Slide {
 
 impl Slide {
     pub fn at(value: f32) -> Self {
-        Slide { glide: Glide::at(value * UNIT) }
+        // Use the same settling speed for all slides in the shared thousand-point space.
+        Slide { glide: Glide::at(value * UNIT).evenly(30.0) }
     }
 
     /// Open (true) or close, from where it is now.

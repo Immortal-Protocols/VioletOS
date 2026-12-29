@@ -44,7 +44,12 @@ pub struct Screen {
     pix: *mut u32,
     pacer: crate::frame::VsyncPacer,
     vsync_supported: Option<bool>,
+    /// For a test: who sees what is shown.
+    seen: Option<Seen>,
 }
+/// All of the memory, and which part of it is another.
+#[cfg(not(all(target_os = "macos", violet_mac_host)))]
+type Seen = Box<dyn FnMut(&[u32], Rect) + Send>;
 
 // The mapping lasts as long as the process; the compositor thread owns the
 // Screen it presents with.
@@ -74,7 +79,15 @@ impl Screen {
             return Err(std::io::Error::last_os_error());
         }
         crate::frame::start_mark("screen");
-        Ok(Screen { file, pix: map as *mut u32, pacer: crate::frame::VsyncPacer::new(), vsync_supported: None })
+        Ok(Screen { file, pix: map as *mut u32, pacer: crate::frame::VsyncPacer::new(), vsync_supported: None, seen: None })
+    }
+
+    /// For a test: a screen that is only memory, and `seen` sees what is shown on it. With `answers` an application's own loop runs on the host.
+    #[doc(hidden)]
+    pub fn of_memory(seen: impl FnMut(&[u32], Rect) + Send + 'static) -> std::io::Result<Screen> {
+        let file = OpenOptions::new().read(true).write(true).open("/dev/null")?;
+        let pix = vec![0xFF00_0000u32; W * H].leak().as_mut_ptr();
+        Ok(Screen { file, pix, pacer: crate::frame::VsyncPacer::new(), vsync_supported: None, seen: Some(Box::new(seen)) })
     }
 
     /// A canvas that draws straight into the screen surface, so `show` has
@@ -100,6 +113,15 @@ impl Screen {
                 }
             }
         }
+        self.present(r);
+    }
+
+    /// Say that a rectangle of the surface is another one.
+    fn present(&mut self, r: Rect) {
+        if let Some(seen) = self.seen.as_mut() {
+            seen(unsafe { std::slice::from_raw_parts(self.pix, W * H) }, r);
+            return crate::frame::presented(None);
+        }
         let before = self.vsync_info();
         let show_start_us = if before.is_some() { monotonic_us() } else { 0 };
         // PresentRect: x, y, width, height, buffer, flags.
@@ -108,15 +130,17 @@ impl Screen {
         for (i, w) in words.iter().enumerate() {
             bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
+        self.pacer.began(crate::frame::began_us());
         let _ = self.file.write_all(&bytes);
+        let mut next = None;
         if before.is_some() {
             let end_us = monotonic_us();
-            let large = i64::from(r.width()) * i64::from(r.height()) >= (W * H / 2) as i64;
             if let Some(after) = self.vsync_info() {
-                self.pacer.after_show(before, after, show_start_us, end_us, large);
+                self.pacer.after_show(before, after, show_start_us, end_us);
+                next = Some(self.pacer.next(after, monotonic_us()));
             }
         }
-        crate::frame::presented();
+        crate::frame::presented(next);
         crate::frame::start_mark("first frame");
     }
 
@@ -150,6 +174,7 @@ impl Screen {
 
     /// Consume the currently due VSync slot when a paced frame skips `show()` (e.g. sub-pixel scroll).
     pub fn skip_frame(&mut self) {
+        crate::frame::nothing_new();
         if self.vsync_supported != Some(false) {
             self.pacer.skip_frame(monotonic_us());
         }
@@ -183,8 +208,6 @@ pub const TOUCH_MOVE: u16 = 2;
 pub const TOUCH_UP: u16 = 3;
 pub const KEY_DOWN: u16 = 4;
 pub const KEY_UP: u16 = 5;
-/// KEY_DOWN's code when the power key is held (sent to Home, for its power sheet).
-pub const KEY_POWER: u16 = 4;
 /// KEY_DOWN/KEY_UP code for the side capacitive fingerprint sensor button.
 pub const KEY_FINGER: u16 = 5;
 pub const JACK: u16 = 6;
@@ -193,6 +216,8 @@ pub const LIFECYCLE: u16 = 7;
 pub const TEXT: u16 = 8;
 /// A Bluetooth mouse moved: x and y, `code` the wheel, `value` the buttons.
 pub const POINTER: u16 = 9;
+/// Something was answered at the phone's top edge (`top::answers`); for the edge itself: there is news.
+pub const TOP: u16 = 15;
 /// Multi-touch contact slot events (`code` = tracking slot id, `x`/`y` = screen pixels,
 /// `value` = active contact count in low byte).
 pub const MT_DOWN: u16 = 10;
@@ -200,20 +225,42 @@ pub const MT_MOVE: u16 = 11;
 pub const MT_UP: u16 = 12;
 /// An advertised app operation is ready to take on the app event loop.
 pub const APP_API: u16 = 13;
+/// Media events go to a player that has opted in on its audio descriptor.
+pub const MEDIA: u16 = 14;
+pub const MEDIA_LOST: u16 = 0;
+pub const MEDIA_VOLUME: u16 = 1;
+pub const MEDIA_OUTPUT: u16 = 2;
+pub const MEDIA_PLAY: u16 = 0x44;
+pub const MEDIA_PAUSE: u16 = 0x46;
+pub const MEDIA_NEXT: u16 = 0x4b;
+pub const MEDIA_PREVIOUS: u16 = 0x4c;
+
+/// Register with zero. On a deliberate resume pass MEDIA_LOST's value.
+/// A stale token cannot restart playback after a second interruption.
+pub fn media_controls(file: &File, token: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::ioctl(file.as_raw_fd(), 0x5611, token as usize) == 0 }
+}
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;
 pub const KEY_BACKSPACE: u16 = KEY_HID | 0x2a;
 /// Lifecycle values.
 pub const FOCUS_GAINED: i32 = 1;
+/// Its `code` for an application that is in front already: only the look is another one.
+pub const LOOKS: u16 = 3;
 pub const FOCUS_LOST: i32 = 2;
 pub const QUIT: i32 = 3;
 /// Memory is low: free caches and buffers (sent once to apps behind the front one).
 pub const LOW_MEMORY: i32 = 4;
 /// Refresh the installed app list after a successful installation or removal.
 pub const APPS_CHANGED: i32 = 5;
-/// Display has applied a new Faceplate appearance. This does not change focus.
+/// Display has applied a new Faceplate appearance, one that another application chose. This does not change focus. Home hears it when it
+/// may draw itself anew, and those behind it whose pages wear the look after that (runtime/open/turning.rs), so that they stand in the
+/// new look before they are seen again.
 pub const CONFIG_CHANGED: i32 = 7;
+/// For Home: its search is wanted (the field in what is pulled down from the phone's top edge was touched).
+pub const SEARCH: i32 = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
@@ -234,6 +281,11 @@ impl Event {
     }
     pub fn config_changed(&self) -> bool {
         self.kind == LIFECYCLE && self.value == CONFIG_CHANGED
+    }
+    /// Only the look is another one: in front (which reads as `focus_gained`, too) or behind another application. The page as it was stands on
+    /// the glass until a whole one in the new look is handed over, and goes into that (runtime/open/turn.rs): there is no haste, and nothing to fade.
+    pub fn look_changed(&self) -> bool {
+        self.config_changed() || self.focus_gained() && self.code == LOOKS
     }
     pub fn low_memory(&self) -> bool {
         self.kind == LIFECYCLE && self.value == LOW_MEMORY
@@ -259,6 +311,10 @@ pub fn events() -> std::io::Result<Events> {
                 y: word(16),
                 value: word(20),
             };
+            let mut e = e;
+            crate::faceplate::leads::heard(&e);
+            glass::heard(&e);
+            glass::over::moves(&mut e);
             if tx.send(e).is_err() {
                 return;
             }
@@ -267,20 +323,127 @@ pub fn events() -> std::io::Result<Events> {
     Ok(rx)
 }
 
-/// The answer to "update hand", and to what starts an install, when the last touch came from a
-/// computer on the cable (runtime/open/sysui.rs `needs_a_hand`).
-pub const TOUCH_THE_PHONE: &str = "error touch the phone";
-/// How long that lasts yet. (A phone that does not say: the whole minute.)
-pub fn hand_wait() -> std::time::Duration {
-    std::time::Duration::from_secs(fields(&sys("usb")).get("wait").and_then(|s| s.parse().ok()).unwrap_or(60))
+/// What the glass said last of the finger, as it is read and not as the application gets round to it: one that is busy with a picture hears of a lift later than that was. Whoever counts how long a
+/// finger stays (the keyboard) asks here whether there still is one.
+pub(crate) mod glass {
+    use super::*;
+    use std::{sync::{atomic::{AtomicU64, Ordering}, OnceLock}, time::{Duration, Instant}};
+
+    /// Microseconds from `BEGAN` on, doubled; one more: a finger is down since then. 0: nobody has read anything (a computer).
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    #[cfg(test)]
+    thread_local!(pub static TOLD: std::cell::Cell<Option<(bool, Instant)>> = const { std::cell::Cell::new(None) });
+
+    #[cfg_attr(all(target_os = "macos", violet_mac_host), allow(dead_code))]
+    pub fn heard(e: &Event) {
+        let down = match e.kind {
+            TOUCH_DOWN => true,
+            TOUCH_UP => false,
+            // (its finger is somebody else's from now on)
+            LIFECYCLE if e.value == FOCUS_LOST => false,
+            _ => return,
+        };
+        let since = BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1;
+        SAID.store(since << 1 | u64::from(down), Ordering::Release);
+    }
+    /// Something stands over the page and wants every touch for itself: a menu of the keyboard, which reaches over it and closes with a touch beside it. No application knows of that. What each does know is that whatever comes down on the
+    /// keyboard is the keyboard's; so while such a thing stands every touch is handed on as one far down on it (`BELOW`), and the keyboard takes that off again.
+    ///
+    /// It has to say so again and again (`claims`): whoever forgets it, or is gone, has the glass no longer than `LASTS`.
+    pub mod over {
+        use super::*;
+        pub const BELOW: i32 = 4096;
+        pub const LASTS: Duration = Duration::from_millis(1500);
+        /// Until when, in microseconds from `BEGAN` on. 0: nothing stands.
+        static UNTIL: AtomicU64 = AtomicU64::new(0);
+        fn micros() -> u64 {
+            BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+        }
+        pub fn claims() {
+            set(micros() + LASTS.as_micros() as u64);
+        }
+        pub fn ends() {
+            set(0);
+        }
+        pub fn stands() -> bool {
+            get() > micros()
+        }
+        #[cfg(not(test))]
+        fn set(until: u64) {
+            UNTIL.store(until, Ordering::Release);
+        }
+        #[cfg(not(test))]
+        fn get() -> u64 {
+            UNTIL.load(Ordering::Acquire)
+        }
+        // (many keyboards stand at once in a test)
+        #[cfg(test)]
+        thread_local!(static MINE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+        #[cfg(test)]
+        fn set(until: u64) {
+            let _ = &UNTIL;
+            MINE.set(until);
+        }
+        #[cfg(test)]
+        fn get() -> u64 {
+            MINE.get()
+        }
+        /// An event on its way to the application. A finger is that thing's from when it comes down until it lifts, whatever happens to the thing meanwhile; one that was down before stays whose it was.
+        pub fn moves(e: &mut Event) {
+            thread_local!(static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            match e.kind {
+                TOUCH_DOWN => HELD.set(stands()),
+                TOUCH_MOVE | TOUCH_UP => {}
+                // (somebody else has the glass: whatever stands there closes)
+                LIFECYCLE if e.value == FOCUS_LOST => return ends(),
+                _ => return,
+            }
+            if HELD.get() {
+                e.y += BELOW;
+            }
+            if e.kind == TOUCH_UP {
+                HELD.set(false);
+            }
+        }
+    }
+    /// Whether a finger is down, and since when that is so.
+    pub fn finger() -> Option<(bool, Instant)> {
+        #[cfg(test)]
+        if let Some(told) = TOLD.get() {
+            return Some(told);
+        }
+        let said = SAID.load(Ordering::Acquire);
+        Some((said & 1 == 1, *BEGAN.get().filter(|_| said > 0)? + Duration::from_micros(said >> 1)))
+    }
 }
+
+/// A refusal from a direct diagnostic command. Never restrict later screen taps.
+pub const TOUCH_THE_PHONE: &str = "error touch the phone";
+/// Display duration for a refusal notice. Input remains available immediately.
+pub const HAND_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
 /// What an app says then: a title and the line under it, or both in one.
-pub const A_HAND_LINES: (&str, &str) = ("A computer tapped this", "Wait a minute, then tap again");
-pub const A_HAND: &str = "A computer tapped this. Wait a minute, then tap again";
+pub const A_HAND_LINES: (&str, &str) = ("A computer tapped this", "Tap on the phone");
+pub const A_HAND: &str = "A computer tapped this. Tap on the phone";
+
+/// For a test: what a phone that is not there says to a command.
+type Answers = Box<dyn Fn(&str) -> String + Send + Sync>;
+static ANSWERS: std::sync::RwLock<Option<Answers>> = std::sync::RwLock::new(None);
+/// For a test: `answers` answers instead of the phone from now on (None: nobody, as on every computer).
+#[doc(hidden)]
+pub fn answers(answers: Option<Answers>) {
+    *ANSWERS.write().unwrap_or_else(|e| e.into_inner()) = answers;
+}
+pub(crate) fn answered(line: &str) -> Option<String> {
+    ANSWERS.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a(line))
+}
 
 /// Send one command to /dev/violet/sys and return the answer line.
 #[cfg(not(all(target_os = "macos", violet_mac_host)))]
 pub fn sys(line: &str) -> String {
+    if let Some(said) = answered(line) {
+        return said;
+    }
     let Ok(mut f) = OpenOptions::new().read(true).write(true).open("/dev/violet/sys") else {
         return String::new();
     };

@@ -38,8 +38,11 @@ shipped! {
     shm_ring = "../../../runtime/open/shm_ring.rs";
     replacement = "../../../runtime/open/replacement.rs";
     app_motion = "../../../runtime/open/app_motion.rs";
-    // How an opening or closing is drawn over Home (scenarios/closing.rs).
+    // How an opening or closing is drawn over Home, and what a frame of it is made of (scenarios/closing.rs).
     motion_draw = "../../../runtime/open/motion_draw.rs";
+    stage = "../../../runtime/open/stage.rs";
+    // Where what is in front came from, and so where it goes (scenarios/places.rs).
+    places = "../../../runtime/open/places.rs";
     // The serve loop's cost report (the `loop` command).
     meter = "../../../runtime/open/meter.rs";
     // Which waiting threads a pass looks at.
@@ -48,6 +51,9 @@ shipped! {
     sort = "../../../runtime/open/sort.rs";
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
+    // What the phone was used for (scenarios/policy.rs), and the phone's own days.
+    diary = "../../../runtime/open/diary.rs";
+    tz = "../../../runtime/open/tz.rs";
     twin = "../../../runtime/open/twin.rs";
     fs = "../../../runtime/open/fs.rs";
     // What the system calls do to a file by path (the file bridge runs it too).
@@ -57,6 +63,8 @@ shipped! {
     scorer = "../../../runtime/open/scorer.rs";
     sysui = "../../../runtime/open/sysui.rs";
     mic_policy = "../../../runtime/open/mic_policy.rs";
+    // The night light: how warm, when, and its way there.
+    night = "../../../runtime/open/night.rs";
     snapshot = "../../../runtime/open/snapshot.rs";
     lifecycle = "../../../runtime/open/lifecycle.rs";
     signal = "../../../runtime/open/signal.rs";
@@ -86,6 +94,12 @@ shipped! {
     frames = "../../../runtime/open/frames.rs";
     // The two screen surfaces: which one the runtime draws into (scenarios/swap.rs).
     flip = "../../../runtime/open/flip.rs";
+    // What stands over every app: the phone's top edge (scenarios/topedge.rs).
+    toplayer = "../../../runtime/open/toplayer.rs";
+    // How a page goes softly out of focus while Violet looks at it (scenarios/topedge.rs).
+    fog = "../../../runtime/open/fog.rs";
+    // Light turns into dark on all of the glass (scenarios/turn.rs).
+    turn = "../../../runtime/open/turn.rs";
     powerctl = "../../../runtime/open/powerctl.rs";
     wifi = "../../../runtime/open/wifi.rs";
     // The installed apps' directory and its integrity checks, over a
@@ -142,7 +156,7 @@ pub mod data {
         COMMIT_IN_FLIGHT.with(|c| c.set(v));
     }
 
-    pub(super) fn fail_next_sync() {
+    pub fn fail_next_sync() {
         FAIL_NEXT_SYNC.with(|fail| fail.set(true));
     }
 }
@@ -196,8 +210,24 @@ pub struct Store {
     /// The bytes of the mounted bundles' files, by path: what the phone
     /// reads from Storage through the app store's window (data.rs `AppWindow`).
     pub bundled: Vec<(String, Vec<u8>)>,
+    /// The app that was deleted last, while it may come back.
+    pub kept: Option<Entry>,
     /// Original VBDL1 archive bytes for each mounted bundle, by app name.
     pub bundle_archives: Vec<(String, Vec<u8>)>,
+}
+/// appstore.rs's answers of these names. The shipped ones, with the numbers
+/// of the directories, are runtime/open/tests/appstore_reconcile_host.rs's.
+impl Store {
+    pub fn keep(&mut self, name: &str) -> Option<u32> {
+        self.kept = self.entries.iter().find(|e| e.name == name && !e.package).cloned();
+        self.kept.as_ref().map(|_| 1)
+    }
+    pub fn let_go(&mut self) {
+        self.kept = None;
+    }
+    pub fn went(&self, name: &str, _generation: u32) -> Option<bool> {
+        Some(!self.entries.iter().any(|e| e.name == name))
+    }
 }
 
 /// An open file description (device.rs `OpenFile`, what the front needs).
@@ -253,6 +283,7 @@ pub struct Runtime {
     pub pool: pool::Pool,
     pub fs: fs::Fs,
     pub store: Store,
+    pub diary: diary::Diary,
     pub apps: [Option<App>; MAX_APPS],
     pub book: manifest::Book,
     pub focused: bool,
@@ -270,6 +301,11 @@ pub struct Runtime {
     pub names: names::Names,
     pub screen_access: snapshot::ScreenAccess,
     pub pipes: loopback::Budget,
+    /// device.rs `Shell::places`, and topedge.rs's `said`.
+    pub places: places::Places,
+    pub said: toplayer::Said,
+    /// What the edge was told of what was copied.
+    pub told: Vec<String>,
     /// Whether the foreground app is shown as-is (no Home motion/lip gesture).
     pub app_shown: bool,
     /// Optional active Home/app motion (real shipped `app_motion::Motion`).

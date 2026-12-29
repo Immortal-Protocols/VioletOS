@@ -1,0 +1,799 @@
+//! The box that asks before something goes that somebody may miss: one for the whole system (version 12, piece 341; Home, the App
+//! Store, Settings and My Violet put it up).
+//!
+//! It comes from the foot of the glass and floats 8 from it, as every pop-up. What it is about stands in it as its sign, then the
+//! question, one or two lines that are true, and two keys side by side: the one that changes nothing at the left, the one that does it
+//! at the right. Said yes to, the key answers as every key does and the box goes, with its sign in it; then what is under it closes: whoever
+//! put it up begins that when `falls` says so. Nothing in it flies anywhere (the sign sank into the key; 25 December, the owner: "when
+//! deleting we don't need to see the icon move into the remove button"). If it could not be done the box says why.
+//!
+//! The same box holds what else can be done with something, each in a row (`list`): the rest behind a round key with three dots. The rows are words on the box, 52 high and nothing round them (version 23:
+//! a box in a box is one too many); under a finger one gets a ground. A row that leads to a question becomes that in the box as it stands there (`turns`): what it said goes, the box is as high as the question
+//! needs, and that comes.
+//!
+//! What is written in it rides on it to the pixel while it comes and goes, and gets there evenly (`EVENLY`): nothing in it takes its place with a step at the end.
+//!
+//! ```ignore
+//! let mut ask = Ask::new(&f, dark, "Delete Tide Table?", "What you saved in it goes with it.", "Keep", "Delete").sign(|cv, x, y, side, ink| …);
+//! if ask.touch(kind, x, y, t_us) == Some(Said::Yes) { … }  // points
+//! ask.busy(); … ask.done();                                // what takes a moment: the box stays until it is done
+//! ask.failed(&f, "Could not delete it", "The phone's storage did not answer.");
+//! let mut ask = Ask::list(dark, vec![Row::new("Rename").at("Tide Table"), Row::new("On Home").switch(true), Row::new("Delete")]);
+//! match ask.touch(kind, x, y, t_us) { Some(Said::Row(1)) => ask.switched(1, false), Some(Said::Row(2)) => ask.turns(Ask::new(…)), … }
+//! let on = ask.step(frame::time());                        // once a frame; false: it stands still
+//! ask.draw(&mut cv, &f);                                   // over the page as it stood, which goes out of focus
+//! if ask.gone() { … }
+//! ```
+use super::{
+    afar::Afar,
+    dark, focus, parts,
+    spring::{spring, Motion, Tracker},
+    studio as st,
+    tokens::{gesture, Spring},
+    touch::Touch,
+    Style, Typography, SCALE,
+};
+use crate::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+use crate::top::{self, Say};
+use crate::{mix, Canvas, Color, Rect};
+use std::time::Instant;
+
+const X: f32 = st::POP_IN;
+const W: f32 = 360.0 - 2.0 * st::POP_IN;
+/// From the box's top to the sign, the sign, to the question, to its lines, to the keys.
+const TOP: f32 = 28.0;
+pub const SIGN: f32 = 72.0;
+const NAME: f32 = 16.0;
+const LINES: f32 = 6.0;
+const KEYS: f32 = 24.0;
+/// A third way, in words between the lines and the keys: from the lines, its own line, and how far a finger may miss it.
+const ALSO: f32 = 14.0;
+const ALSO_LINE: f32 = 20.0;
+const ALSO_REACH: f32 = 12.0;
+/// The keys: as far from the box and from each other as the box is from the glass.
+const GAP: f32 = st::POP_IN;
+const KEY_H: f32 = st::KEY_H;
+
+/// Its place, then its size; how it goes; what stands in it.
+const RISE: Spring = spring(0.30, 1.0);
+const SIZE: Spring = spring(0.38, 1.0);
+const FALL: Spring = spring(0.26, 1.0);
+/// What stands in it comes when it is so far up, in this time, out of focus by so much and so much smaller; it leaves in this time.
+const COMES_AT: f32 = 0.6;
+const COMES_S: f32 = 0.26;
+const LEAVES_S: f32 = 0.12;
+/// Where something else takes its place in the same box it leaves faster: the box is never seen empty.
+const TURNS_S: f32 = 0.06;
+const BLUR: f32 = 6.0;
+const SMALLER: f32 = 0.92;
+/// The box itself is so much smaller on the way.
+const NARROWER: f32 = 0.05;
+/// It never comes slower than this (points a second), which is a pixel in every picture, and then it is there: it does not creep to its place (`Motion::step_evenly`).
+const EVENLY: f32 = 30.0;
+/// Yes: so long the box still stands there, so that one sees the key answer (seconds).
+const ANSWERS: f32 = 0.09;
+/// The page under it goes out of focus (27 December, as behind the control center: "I don't think we need the black shadow"), and a light one gets only
+/// so much darker that the white box is told from it; a dark one by so much.
+pub const VEIL: (f32, f32) = super::afar::UNDER;
+/// Whoever tapped twice has not answered: the key that does it takes nothing before this (seconds).
+const TOO_SOON: f32 = 0.35;
+/// It stands there when so much of its way up is done.
+const STANDS: f32 = 0.9;
+/// What is being done is told by three dots in the key once it takes longer than this.
+const DOTS_AFTER: f32 = 0.5;
+/// Pulled down so far, or thrown so fast (points a second), it goes, and nothing was done.
+const PULLED: f32 = 90.0;
+const THROWN: f32 = 700.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    No,
+    Yes,
+    /// The third way, where there is one (`also`).
+    Also,
+    /// A row of a list, by its place. The box goes with that, unless it is a switch (`switched`) or something else is asked (`turns`).
+    Row(usize),
+}
+
+/// One thing that can be done, in its row of a box of them (`Ask::list`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Row {
+    pub word: String,
+    /// How it is now, at the row's end.
+    pub value: String,
+    /// It is a switch, and stands so.
+    pub switch: Option<bool>,
+}
+impl Row {
+    pub fn new(word: impl Into<String>) -> Row {
+        Row { word: word.into(), ..Row::default() }
+    }
+    pub fn at(self, value: impl Into<String>) -> Row {
+        Row { value: value.into(), ..self }
+    }
+    pub fn switch(self, on: bool) -> Row {
+        Row { switch: Some(on), ..self }
+    }
+}
+/// A row: how high, and how far what stands in it is from where its ground is under a finger; from the box's side that is as far as in any box (the rules of room, studio.rs).
+const ROW: f32 = 52.0;
+const ROW_IN: f32 = st::IN - GAP;
+/// The rows' places among what a finger may be on: after the keys.
+const ROWS: usize = 10;
+const KNOB: Spring = spring(0.28, 0.78);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Asks,
+    /// Yes: it is being done.
+    Does,
+    Falls,
+}
+
+/// The colours of such a box. (The card that pairs the phone, which the agent draws itself, has them, too: apps/open/agent/src/pairsheet.rs.)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Tones {
+    pub ground: Color,
+    pub ink: Color,
+    pub second: Color,
+    /// A quiet key, and one with a finger on it.
+    pub key: Color,
+    pub down: Color,
+    full: Color,
+    full_down: Color,
+    on: Color,
+    slot: Color,
+    knob: Color,
+}
+impl Tones {
+    pub fn of(dark: bool) -> Tones {
+        if dark { DARK } else { LIGHT.by_day() }
+    }
+    /// In the look that is worn: beside ivory boxes its keys are ivory.
+    fn by_day(self) -> Tones {
+        let of = super::look::of_day;
+        Tones { ground: of(self.ground), second: of(self.second), key: of(self.key), down: of(self.down), ..self }
+    }
+}
+const LIGHT: Tones = Tones { ground: st::GROUND, ink: st::INK, second: 0xFF70_7070, key: st::TILE, down: 0xFFE2_E2E2, full: st::KEY, full_down: 0xFF2E_2E2E, on: st::ON_KEY, slot: 0xFFD2_D2D2, knob: 0xFFFF_FFFF };
+const DARK: Tones = Tones { ground: dark::BOX, ink: dark::WORDS, second: dark::SECOND, key: dark::KEY, down: dark::DOWN, full: dark::WHITE, full_down: dark::WHITE_DOWN, on: dark::BLACK, slot: dark::DOWN, knob: dark::SECOND };
+
+fn name_style() -> Style {
+    super::t().title
+}
+fn line_style() -> Style {
+    st::text_style()
+}
+fn key_style() -> Style {
+    Style { size: 15.0, line: 20.0, ..st::text_style() }
+}
+
+/// A sign as it is, before it is a colour: how much of each pixel it covers.
+struct Mask {
+    side: usize,
+    px: Vec<u8>,
+}
+impl Mask {
+    /// Drawn in white on nothing, with a margin of an eighth all round for a line that reaches over its box.
+    fn of(draw: impl FnOnce(&mut Canvas, f32, f32, f32, Color)) -> Mask {
+        let over = SIGN / 8.0;
+        let side = ((SIGN + 2.0 * over) * SCALE).round() as usize;
+        let mut cv = Canvas::new(side, side);
+        draw(&mut cv, over, over, SIGN, 0xFFFF_FFFF);
+        Mask { side, px: cv.px.iter().map(|p| (*p & 255) as u8).collect() }
+    }
+    /// With its middle at (cx, cy) (device pixels), `k` of its size, in white: a pixel takes the four it lies between, or, much
+    /// smaller, all it covers.
+    fn draw(&self, cv: &mut Canvas, cx: f32, cy: f32, k: f32) {
+        let half = self.side as f32 * k / 2.0;
+        let (x0, y0) = (cx - half, cy - half);
+        let r = Rect::new(x0.floor() as i32, y0.floor() as i32, (cx + half).ceil() as i32, (cy + half).ceil() as i32).intersect(cv.bounds());
+        let step = 1.0 / k.max(0.01);
+        // (so many samples a side: one while it is about its own size)
+        let n = (step.round() as usize).clamp(1, 6);
+        let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= self.side as i32 || y >= self.side as i32 { 0.0 } else { f32::from(self.px[y as usize * self.side + x as usize]) };
+        let mut row = vec![0u8; r.width().max(0) as usize];
+        for y in r.y0..r.y1 {
+            for (i, out) in row.iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for sy in 0..n {
+                    for sx in 0..n {
+                        let u = ((r.x0 + i as i32) as f32 + (sx as f32 + 0.5) / n as f32 - x0) * step - 0.5;
+                        let v = (y as f32 + (sy as f32 + 0.5) / n as f32 - y0) * step - 0.5;
+                        let (fx, fy) = (u.floor(), v.floor());
+                        let (a, b) = (u - fx, v - fy);
+                        let (ix, iy) = (fx as i32, fy as i32);
+                        sum += (at(ix, iy) * (1.0 - a) + at(ix + 1, iy) * a) * (1.0 - b) + (at(ix, iy + 1) * (1.0 - a) + at(ix + 1, iy + 1) * a) * b;
+                    }
+                }
+                *out = (sum / (n * n) as f32).round().clamp(0.0, 255.0) as u8;
+            }
+            cv.blend_row(r.x0, y, &row, 0xFFFF_FFFF);
+        }
+    }
+}
+
+/// The third way, beside the keys' 0 and 1.
+const THIRD: usize = 2;
+
+/// A finger on the box, beside its keys.
+struct Pull {
+    from: f32,
+    trail: Tracker,
+}
+
+pub struct Ask {
+    dark: bool,
+    name: String,
+    lines: Vec<String>,
+    /// What the keys say, the one that changes nothing first; one alone once it could not be done.
+    words: Vec<String>,
+    /// The third way's words, and how wide they are.
+    also: Option<(String, f32)>,
+    sign: Option<Mask>,
+    /// What can be done, in a box that is a list of that; and how each switch among them stands.
+    rows: Vec<Row>,
+    knobs: Vec<Motion>,
+    /// What stands in it next (`turns`), and how high it is on the way there.
+    next: Option<Box<Ask>>,
+    high: Motion,
+    touch: Touch<usize>,
+    /// The key the finger came down on, and where.
+    held: Option<usize>,
+    from: (f32, f32),
+    pull: Option<Pull>,
+    /// How far a finger has it down (points).
+    down: f32,
+    way: Way,
+    rise: Motion,
+    size: Motion,
+    /// How much of what stands in it is there, 0 to 1, by the time.
+    there: f32,
+    /// What was said yes to is being done, and for how long the key has stood there with it.
+    busy: bool,
+    waits: f32,
+    /// When it was put up, and stepped last.
+    born: Instant,
+    /// Since when it stands there, by the clock a touch carries (microseconds); None: it is still on its way.
+    stands: Option<u64>,
+    last: Option<Instant>,
+}
+
+/// A browser's cubic-bezier(0.2, 0.8, 0.2, 1): fast, then it settles.
+fn settles(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let at = |a: f32, b: f32, u: f32| 3.0 * a * u * (1.0 - u) * (1.0 - u) + 3.0 * b * u * u * (1.0 - u) + u * u * u;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..18 {
+        let u = (lo + hi) / 2.0;
+        if at(0.2, 0.2, u) < t { lo = u } else { hi = u }
+    }
+    at(0.8, 1.0, (lo + hi) / 2.0)
+}
+
+fn reduced() -> bool {
+    super::look().settings.is("reduce", "on")
+}
+
+impl Ask {
+    /// `text`: one or two lines, set evenly. `no` changes nothing, `yes` does it.
+    pub fn new(f: &Typography, dark: bool, name: impl Into<String>, text: &str, no: &str, yes: &str) -> Ask {
+        let mut ask = Ask {
+            dark,
+            name: name.into(),
+            lines: Self::set(f, text),
+            words: vec![no.into(), yes.into()],
+            also: None,
+            sign: None,
+            rows: Vec::new(),
+            knobs: Vec::new(),
+            next: None,
+            high: Motion::at(0.0),
+            touch: Touch::default(),
+            held: None,
+            from: (0.0, 0.0),
+            pull: None,
+            down: 0.0,
+            way: Way::Asks,
+            rise: Motion::at(0.0),
+            size: Motion::at(0.0),
+            there: 0.0,
+            busy: false,
+            waits: 0.0,
+            born: Instant::now(),
+            stands: None,
+            last: None,
+        };
+        ask.high.set(ask.height());
+        ask.go(1.0);
+        ask
+    }
+    /// What can be done, each in a row.
+    pub fn list(dark: bool, rows: Vec<Row>) -> Ask {
+        let mut ask = Ask { dark, name: String::new(), lines: Vec::new(), words: Vec::new(), also: None, sign: None, knobs: rows.iter().map(|r| Motion::at(if r.switch == Some(true) { 1.0 } else { 0.0 })).collect(), rows, next: None, high: Motion::at(0.0), touch: Touch::default(), held: None, from: (0.0, 0.0), pull: None, down: 0.0, way: Way::Asks, rise: Motion::at(0.0), size: Motion::at(0.0), there: 0.0, busy: false, waits: 0.0, born: Instant::now(), stands: None, last: None };
+        ask.high.set(ask.height());
+        ask.go(1.0);
+        ask
+    }
+    /// A switch in it stands so now.
+    pub fn switched(&mut self, n: usize, on: bool) {
+        let (Some(row), Some(knob)) = (self.rows.get_mut(n), self.knobs.get_mut(n)) else { return };
+        row.switch = Some(on);
+        let to = if on { 1.0 } else { 0.0 };
+        if reduced() { knob.set(to) } else { knob.aim(to) }
+    }
+    /// The box goes over into `to`, where it stands. (Said to a box that has just been answered: it does not go.)
+    pub fn turns(&mut self, to: Ask) {
+        self.as_high_as(to.height());
+        self.next = Some(Box::new(to));
+        self.way = Way::Asks;
+        self.go_there(1.0);
+        if reduced() {
+            self.turn();
+        }
+    }
+    fn turn(&mut self) {
+        let Some(to) = self.next.take() else { return };
+        let to = *to;
+        (self.name, self.lines, self.words, self.also, self.sign, self.rows, self.knobs) = (to.name, to.lines, to.words, to.also, to.sign, to.rows, to.knobs);
+        (self.held, self.touch, self.born, self.stands) = (None, Touch::default(), Instant::now(), None);
+        self.there = if reduced() { 1.0 } else { 0.0 };
+    }
+    fn as_high_as(&mut self, h: f32) {
+        if reduced() { self.high.set(h) } else { self.high.aim(h) }
+    }
+    fn set(f: &Typography, text: &str) -> Vec<String> {
+        if text.trim().is_empty() { Vec::new() } else { parts::balanced(f, line_style(), text, W - 2.0 * GAP - 48.0) }
+    }
+    /// What it is about: `draw(canvas, x, y, side, ink)` draws it once, in one colour.
+    pub fn sign(mut self, draw: impl FnOnce(&mut Canvas, f32, f32, f32, Color)) -> Ask {
+        self.sign = Some(Mask::of(draw));
+        self.high.set(self.height());
+        self
+    }
+
+    /// A third way, quieter than the two keys: "Only take it off Home".
+    pub fn also(mut self, f: &Typography, words: &str) -> Ask {
+        self.also = Some((words.into(), f.width(line_style(), words)));
+        self.high.set(self.height());
+        self
+    }
+
+    fn go(&mut self, to: f32) {
+        self.go_there(to);
+        if reduced() {
+            self.there = to;
+        }
+    }
+    fn go_there(&mut self, to: f32) {
+        if reduced() {
+            self.rise.set(to);
+            self.size.set(to);
+        } else {
+            self.rise.aim(to);
+            self.size.aim(to);
+        }
+    }
+    fn fall(&mut self) {
+        self.way = Way::Falls;
+        self.held = None;
+        self.go(0.0);
+    }
+
+    /// It could not be done: the box says why, with one key.
+    pub fn failed(&mut self, f: &Typography, name: &str, why: &str) {
+        self.name = name.into();
+        self.lines = Self::set(f, why);
+        self.words = vec!["OK".into()];
+        self.also = None;
+        self.way = Way::Asks;
+        (self.busy, self.waits, self.there) = (false, 0.0, 0.0);
+        self.as_high_as(self.height());
+        self.go(1.0);
+    }
+    /// What was said yes to takes a moment: the box does not go before `done` (or `failed`).
+    pub fn busy(&mut self) {
+        self.busy = true;
+    }
+    pub fn done(&mut self) {
+        self.busy = false;
+    }
+
+    /// The box goes: what is under it may close.
+    pub fn falls(&self) -> bool {
+        self.way == Way::Falls
+    }
+    /// It is away: the glass is the page's again.
+    pub fn gone(&self) -> bool {
+        self.way == Way::Falls && !self.rise.moving()
+    }
+    /// It wants every frame.
+    pub fn moving(&self) -> bool {
+        [&self.rise, &self.size, &self.high].into_iter().chain(&self.knobs).any(Motion::moving) || self.next.is_some() || self.way != Way::Asks || self.there < 1.0 || self.pull.is_some()
+    }
+
+    // ------------------------------------------------------------ where it is
+
+    fn height(&self) -> f32 {
+        if !self.rows.is_empty() {
+            return 2.0 * GAP + ROW * self.rows.len() as f32;
+        }
+        let sign = if self.sign.is_some() { SIGN + NAME } else { 0.0 };
+        let also = if self.also.is_some() { ALSO + ALSO_LINE } else { 0.0 };
+        TOP + sign + 22.0 + self.lines_height() + also + KEYS + KEY_H + GAP
+    }
+    fn lines_height(&self) -> f32 {
+        if self.lines.is_empty() { 0.0 } else { LINES + 20.0 * self.lines.len() as f32 }
+    }
+    /// The box where it rests, points.
+    fn place(&self) -> (f32, f32, f32, f32) {
+        let h = self.high.value;
+        (X, 800.0 - st::POP_IN - h, W, h)
+    }
+    /// The row `n` where it rests: from the left, from the top, how wide, how high (points).
+    pub fn row(&self, n: usize) -> (f32, f32, f32, f32) {
+        let under = (self.rows.len() - n) as f32;
+        (X + GAP, 800.0 - st::POP_IN - GAP - ROW * under, W - 2.0 * GAP, ROW)
+    }
+    /// The key `n` where it rests.
+    fn key(&self, n: usize) -> (f32, f32, f32, f32) {
+        let all = self.words.len() as f32;
+        let w = (W - 2.0 * GAP - GAP * (all - 1.0)) / all;
+        (X + GAP + (w + GAP) * n as f32, 800.0 - st::POP_IN - GAP - KEY_H, w, KEY_H)
+    }
+    /// The third way's words where they rest, with the ground that shows under a finger.
+    fn also_at(&self) -> Option<(f32, f32, f32, f32)> {
+        let w = self.also.as_ref()?.1 + 32.0;
+        let top = 800.0 - st::POP_IN - GAP - KEY_H - KEYS - ALSO_LINE;
+        Some((180.0 - w / 2.0, top - 8.0, w, ALSO_LINE + 16.0))
+    }
+    /// What its rows say.
+    pub fn words_of_rows(&self) -> impl Iterator<Item = &str> {
+        self.rows.iter().map(|r| r.word.as_str())
+    }
+    fn on(&self, x: f32, y: f32) -> Option<usize> {
+        let within = |n: &usize| {
+            let (rx, ry, w, h) = self.row(*n);
+            (rx - GAP..rx + w + GAP).contains(&x) && (ry..ry + h).contains(&y)
+        };
+        if let Some(n) = (0..self.rows.len()).find(within) {
+            return Some(ROWS + n);
+        }
+        let key = (0..self.words.len()).find(|&n| {
+            let (kx, ky, w, h) = self.key(n);
+            // (half the gap belongs to each)
+            (kx - GAP / 2.0..kx + w + GAP / 2.0).contains(&x) && (ky - GAP / 2.0..ky + h + GAP).contains(&y)
+        });
+        let also = || self.also_at().is_some_and(|(ax, ay, w, h)| (ax - ALSO_REACH..ax + w + ALSO_REACH).contains(&x) && (ay..ay + h).contains(&y));
+        key.or_else(|| also().then_some(THIRD))
+    }
+
+    // ------------------------------------------------------------ a finger
+
+    /// A touch at (x, y), points. What was said, once: `Yes` starts the sign on its way, `No` lets the box go.
+    pub fn touch(&mut self, kind: u16, x: f32, y: f32, t_us: u64) -> Option<Said> {
+        if self.way != Way::Asks || self.next.is_some() {
+            return None;
+        }
+        match kind {
+            TOUCH_DOWN => {
+                self.from = (x, y);
+                self.held = self.on(x, y).filter(|n| *n == 0 || (*n >= ROWS || self.settled()) && self.seen_before(t_us));
+                if let Some(n) = self.held {
+                    self.touch.down(n);
+                    if n < ROWS {
+                        super::feel::haptic("press");
+                    }
+                } else if y >= self.place().1 {
+                    let mut trail = Tracker::default();
+                    trail.start(t_us, x, y);
+                    self.pull = Some(Pull { from: y, trail });
+                }
+                None
+            }
+            TOUCH_MOVE => {
+                // (rows are all there is of a list: a finger that goes down on one takes the box along)
+                if self.held.is_some_and(|n| n >= ROWS) && (y - self.from.1).abs().max((x - self.from.0).abs()) > gesture::SLOP {
+                    self.held = None;
+                    self.touch.up();
+                    let mut trail = Tracker::default();
+                    trail.start(t_us, x, y);
+                    self.pull = Some(Pull { from: y, trail });
+                }
+                if let Some(p) = &mut self.pull {
+                    p.trail.add(t_us, x, y);
+                    let by = y - p.from;
+                    // (up it gives a little, and holds)
+                    self.down = if by > 0.0 { by } else { super::spring::rubberband(by, 60.0).max(-14.0) };
+                }
+                None
+            }
+            TOUCH_UP => {
+                self.touch.up();
+                if let Some(mut p) = self.pull.take() {
+                    p.trail.add(t_us, x, y);
+                    let speed = p.trail.velocity().1;
+                    let goes = self.down > 6.0 && (self.down > PULLED || speed > THROWN);
+                    // (from where the hand left it, at the hand's speed)
+                    let h = self.height() + st::POP_IN;
+                    self.rise = Motion::at(1.0 - self.down / h);
+                    self.down = 0.0;
+                    self.rise.to(if goes { 0.0 } else { 1.0 }, -speed / h);
+                    if goes {
+                        self.way = Way::Falls;
+                        self.size.aim(0.0);
+                        return Some(Said::No);
+                    }
+                    return None;
+                }
+                let over = self.on(x, y);
+                let Some(n) = self.held.take() else {
+                    // beside the box: never mind
+                    return (y < self.place().1 && self.settled()).then(|| self.say(Said::No));
+                };
+                if over != Some(n) {
+                    return None;
+                }
+                Some(self.say(match n {
+                    n if n >= ROWS => Said::Row(n - ROWS),
+                    0 => Said::No,
+                    1 => Said::Yes,
+                    _ => Said::Also,
+                }))
+            }
+            _ => None,
+        }
+    }
+    /// It stood there when the finger came down (`t_us`; 0: not known). On a phone with much to do the box may be late, and a tap that
+    /// was meant for what was there before must not delete something.
+    fn seen_before(&self, t_us: u64) -> bool {
+        self.stands.is_some_and(|since| t_us == 0 || t_us >= since)
+    }
+    /// It has been there long enough to be read.
+    fn settled(&self) -> bool {
+        self.born.elapsed().as_secs_f32() > TOO_SOON
+    }
+    fn say(&mut self, said: Said) -> Said {
+        match said {
+            Said::Yes => {
+                super::feel::haptic("commit");
+                (self.way, self.waits) = (Way::Does, if reduced() { ANSWERS } else { 0.0 });
+            }
+            Said::Row(n) if self.rows[n].switch.is_some() => {
+                super::feel::haptic("commit");
+            }
+            Said::Row(_) => {
+                super::feel::haptic("tick");
+                self.fall();
+            }
+            _ => self.fall(),
+        }
+        said
+    }
+    /// The finger belongs to something else now.
+    pub fn cancel(&mut self) {
+        self.touch.up();
+        self.held = None;
+        if self.pull.take().is_some() {
+            self.down = 0.0;
+        }
+    }
+
+    // ------------------------------------------------------------ time
+
+    /// One frame further; true while anything of it moves, and in the frame in which it comes to rest: that one is still to be drawn (it goes over its last pixel at once, `EVENLY`).
+    pub fn step(&mut self, now: Instant) -> bool {
+        let moves = self.moving();
+        let dt = self.last.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32()).min(0.05);
+        self.last = Some(now);
+        let falls = self.way == Way::Falls;
+        // (by its own clock: it may be sent another way between two frames)
+        let far = self.height() + st::POP_IN;
+        for (m, way, far) in [(&mut self.rise, &RISE, far), (&mut self.size, &SIZE, NARROWER * far)] {
+            if m.moving() {
+                m.step_evenly(dt, if falls { &FALL } else { way }, EVENLY / far);
+            }
+        }
+        if self.high.moving() {
+            self.high.step_evenly(dt, &SIZE, EVENLY);
+        }
+        self.knobs.iter_mut().filter(|k| k.moving()).for_each(|k| k.step(dt, &KNOB, 0.004));
+        if self.next.is_none() && self.stands.is_none() && self.rise.value >= STANDS {
+            self.stands = Some(crate::device::monotonic_us());
+        }
+        if self.next.is_some() {
+            self.there = (self.there - dt / TURNS_S).max(0.0);
+            if self.there == 0.0 {
+                self.turn();
+            }
+        } else if falls {
+            self.there = (self.there - dt / LEAVES_S).max(0.0);
+        } else if self.rise.value >= COMES_AT {
+            self.there = if reduced() { 1.0 } else { (self.there + dt / COMES_S).min(1.0) };
+        }
+        if self.way == Way::Does {
+            self.waits += dt;
+            if !self.busy && self.waits >= ANSWERS {
+                self.fall();
+            }
+        }
+        let keys = self.touch.step(now);
+        !self.gone() && (keys || moves || self.moving())
+    }
+
+    // ------------------------------------------------------------ how it looks
+
+    /// How much of it is there for the page under it.
+    fn up(&self) -> f32 {
+        (self.rise.value - self.down.max(0.0) / (self.height() + st::POP_IN)).clamp(0.0, 1.0)
+    }
+    /// How much darker the page under it is now (0 to 1 of black).
+    pub fn veil(&self) -> f32 {
+        self.up() * if self.dark { VEIL.1 } else { VEIL.0 }
+    }
+    /// Over the page as it stood before it came, which is in `cv`: that out of focus and a little darker, and the box.
+    pub fn draw(&self, cv: &mut Canvas, f: &Typography) {
+        self.shade().over(cv, self.up());
+        self.draw_box(cv, f);
+    }
+    /// The same where the page is a picture of its own: it need not be laid into `cv` first, only for all of it to be drawn over. (On the phone that is two milliseconds of each picture.)
+    pub fn draw_over(&self, page: &Canvas, cv: &mut Canvas, f: &Typography) {
+        self.shade().lay(page, cv, cv.clip(), self.up());
+        self.draw_box(cv, f);
+    }
+    fn shade(&self) -> Afar {
+        Afar::darker(if self.dark { VEIL.1 } else { VEIL.0 })
+    }
+    /// The box alone. (The veil lies there already.)
+    pub fn draw_box(&self, cv: &mut Canvas, f: &Typography) {
+        // (it has its own tones for either)
+        let was = cv.in_the_dark(false);
+        self.in_its_tones(cv, f);
+        cv.in_the_dark(was);
+    }
+    fn in_its_tones(&self, cv: &mut Canvas, f: &Typography) {
+        let t = Tones::of(self.dark);
+        let (x, y, w, h) = self.place();
+        let off = (h + st::POP_IN) * (1.0 - self.rise.value) + self.down;
+        if off >= h + st::POP_IN {
+            return;
+        }
+        // its size comes after its place: a little narrower on the way, and rounder
+        let grown = self.size.value.clamp(0.0, 1.0);
+        let k = 1.0 - NARROWER * (1.0 - grown);
+        let (bw, bh) = (w * k, h * k);
+        let (bx, by) = (x + (w - bw) / 2.0, y + off + (h - bh));
+        st::soft(cv, bx, by, bw, bh, st::POP_CORNER + 11.0 * (1.0 - grown), t.ground);
+        if self.dark {
+            // (told from a black page by a line of one device pixel)
+            edge(cv, bx, by, bw, bh);
+        }
+        let seen = settles(self.there);
+        for (n, row) in self.rows.iter().enumerate().filter(|_| seen > 0.0) {
+            // (it has a ground under a finger alone, and stays as large)
+            let ((rx, ry, rw, rh), press) = (self.row(n), self.touch.of(&(ROWS + n)));
+            let (y, fill) = (ry + off, mix(t.ground, t.key, press.tone * seen));
+            if press.tone > 0.0 {
+                st::soft_key(cv, rx, y, rw, rh, st::POP_KEY_CORNER, fill);
+            }
+            let top = y + (rh - 20.0) / 2.0;
+            self.text(cv, f, line_style(), &row.word, rx + ROW_IN, top, seen, t.ink);
+            let mut right = rx + rw - ROW_IN;
+            if row.switch.is_some() {
+                st::switch(cv, right, y + rh / 2.0, self.knobs[n].value, press.tone, [t.slot, t.full, t.knob, t.on].map(|c| mix(fill, c, seen)));
+                right -= st::SWITCH + 12.0;
+            }
+            let room = right - rx - ROW_IN - f.width(line_style(), &row.word) - 12.0;
+            let value = f.fit(line_style(), &row.value, room.max(0.0));
+            self.text(cv, f, line_style(), &value, right - f.width(line_style(), &value), top, seen, t.second);
+        }
+        if !self.rows.is_empty() {
+            return;
+        }
+        let mut top = by + TOP;
+        if let Some(sign) = &self.sign {
+            let (cx, cy) = (180.0, top + SIGN / 2.0);
+            self.sign_at(cv, sign, cx, cy, SMALLER + (1.0 - SMALLER) * seen, BLUR * (1.0 - seen), seen, t.ink);
+            top += SIGN + NAME;
+        }
+        self.word(cv, f, name_style(), &f.fit(name_style(), &self.name, W - 48.0), 180.0, top, seen, t.ink);
+        top += 22.0 + LINES;
+        for (n, line) in self.lines.iter().enumerate() {
+            self.word(cv, f, line_style(), line, 180.0, top + 20.0 * n as f32, seen, t.second);
+        }
+        if let (Some((words, _)), Some((ax, ay, aw, ah))) = (&self.also, self.also_at()) {
+            let press = self.touch.of(&THIRD);
+            if press.tone > 0.0 && seen > 0.0 {
+                let (px, py, pw, ph) = press.rect(ax, ay + off, aw, ah);
+                st::soft_key(cv, px, py, pw, ph, ph / 2.0, mix(t.ground, t.key, press.tone * seen));
+            }
+            self.word(cv, f, line_style(), words, 180.0, ay + 8.0 + off, seen, t.ink);
+        }
+        for (n, word) in self.words.iter().enumerate() {
+            let main = n == 1;
+            if seen <= 0.0 {
+                continue;
+            }
+            let (kx, ky, kw, kh) = self.key(n);
+            let press = self.touch.of(&n);
+            let (px, py, pw, ph) = press.rect(kx, ky + off, kw, kh);
+            let (paint, ink) = if main { (mix(t.full, t.full_down, press.tone), t.on) } else { (mix(t.key, t.down, press.tone), t.ink) };
+            st::soft_key(cv, px, py, pw, ph, st::POP_KEY_CORNER + press.over(kw, kh), mix(t.ground, paint, seen));
+            // (what takes a moment is told in the key, in its word's place)
+            let dots = if main && self.way == Way::Does { ((self.waits - DOTS_AFTER) / 0.2).clamp(0.0, 1.0) } else { 0.0 };
+            self.word(cv, f, key_style(), word, px + pw / 2.0, py + (ph - 20.0) / 2.0, seen * (1.0 - dots), ink);
+            for k in 0..3 {
+                if dots > 0.0 {
+                    // (one after the other)
+                    let lit = 0.35 + 0.65 * (0.5 + 0.5 * (std::f32::consts::TAU * (self.waits / 1.2 - k as f32 * 0.16)).sin());
+                    cv.circle((px + pw / 2.0 + 9.0 * (k as f32 - 1.0)) * SCALE, (py + ph / 2.0) * SCALE, 2.5 * SCALE, mix(paint, ink, lit * dots));
+                }
+            }
+        }
+    }
+
+    /// A line of words with its middle at `cx`, `seen` of it there: out of focus while it comes and goes.
+    #[allow(clippy::too_many_arguments)]
+    fn word(&self, cv: &mut Canvas, f: &Typography, style: Style, text: &str, cx: f32, top: f32, seen: f32, ink: Color) {
+        if seen <= 0.0 || text.is_empty() {
+            return;
+        }
+        self.text(cv, f, style, text, (cx - f.width(style, text) / 2.0).round(), top, seen, ink);
+    }
+    /// The same, from `x` on.
+    #[allow(clippy::too_many_arguments)]
+    fn text(&self, cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, top: f32, seen: f32, ink: Color) {
+        super::riding(cv, top, |cv| focus::line(cv, f, style, text, [x, top], (BLUR * (1.0 - seen), seen), ink));
+    }
+    /// The sign with its middle at (cx, cy), points, `k` of its size.
+    #[allow(clippy::too_many_arguments)]
+    fn sign_at(&self, cv: &mut Canvas, sign: &Mask, cx: f32, cy: f32, k: f32, blur: f32, seen: f32, ink: Color) {
+        let half = sign.side as f32 * k / 2.0;
+        let (px, py) = (cx * SCALE, cy * SCALE);
+        let room = Rect::new((px - half).floor() as i32, (py - half).floor() as i32, (px + half).ceil() as i32, (py + half).ceil() as i32);
+        focus::soft(cv, room, blur, seen, ink, |own, dx, dy| sign.draw(own, px + dx as f32, py + dy as f32, k));
+    }
+}
+
+/// The line along the edge of a dark box on a dark page.
+pub fn edge(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32) {
+    let r = st::rect(x, y, w, h);
+    let c = (st::POP_CORNER * SCALE) as i32;
+    let ink = mix(dark::BOX, dark::WHITE, dark::EDGE);
+    // (the straight parts: its corners are told by the veil)
+    cv.fill(Rect::new(r.x0 + c, r.y0, r.x1 - c, r.y0 + 1), ink);
+    cv.fill(Rect::new(r.x0, r.y0 + c, r.x0 + 1, r.y1 - c), ink);
+    cv.fill(Rect::new(r.x1 - 1, r.y0 + c, r.x1, r.y1 - c), ink);
+}
+
+// ---------------------------------------------------------------- what the top edge says of it then
+
+/// The key what was deleted stands under at the top edge, whoever deleted it.
+pub const EDGE: &str = "deleted";
+/// So long it stands there with Undo (seconds).
+const UNDO: u8 = 8;
+
+/// "Tide Table deleted", with Undo if it can be taken back.
+pub fn deleted(id: &str, title: &str, undo: bool) {
+    let say = Say::note(&format!("{title} deleted"), "").sign(&format!("app:{id}"));
+    tell(&if undo { say.undo("Undo", UNDO) } else { say });
+}
+pub fn is_back(id: &str, title: &str) {
+    tell(&Say::note(&format!("{title} is back"), "").sign(&format!("app:{id}")));
+}
+pub fn too_late() {
+    tell(&Say::note("It cannot be taken back any more", "The App Store may still have it.").sign("app:store"));
+}
+/// Only Home, Settings and the agent may say something there as the phone does; the App Store and My Violet say it under their own name.
+fn tell(say: &Say) {
+    if !top::say(EDGE, say) {
+        top::live(Some(say));
+    }
+}
+/// Whether an answer from the top edge (`top::answers`) is a touch on that Undo.
+pub fn is_undo(key: &str, what: &str) -> bool {
+    (key == EDGE || key.starts_with("live:")) && what == "key"
+}
+
+#[cfg(test)]
+mod tests;

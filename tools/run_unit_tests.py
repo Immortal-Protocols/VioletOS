@@ -2,8 +2,8 @@
 """Parallel 32-core DAG + sound compile-CAS runner for VioletOS host unit tests.
 
 Replaces the serial bash loop in `make test-unit` with a dependency-aware task
-DAG while keeping EVERY test binary, Python suite, Swift host check, Cargo
-test, and AArch64 cross-compile executing on every run. Only compilation
+DAG. By default it keeps every test binary, Python suite, Swift host check, Cargo
+test, and AArch64 cross-compile. CI can explicitly select a presubmit subset. Only compilation
 artifacts (`rustc`, `cc`, `ar`, `swiftc`) are cached in a content-addressed
 store (`build/tests/cas` or `$VIOLET_UNIT_CAS`) keyed on toolchain identity,
 SDK version, normalized flags, relevant env vars, and transitive dep-info /
@@ -1532,7 +1532,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     deferred_agent_exes: list[tuple[str, str]] = []
 
     def cargo_apps_build() -> tuple[bool, str]:
-        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions"])
+        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions", "-p", "topedge"])
         for name, exe in exes:
             if name == "agent":
                 deferred_agent_exes.append((name, exe))
@@ -1540,17 +1540,36 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
                 apps_exes.append((name, exe))
         return bool(apps_exes) and ok, err
 
-    def _run_app_crate(item: tuple[str, str]) -> tuple[str, bool, str]:
-        name, exe = item
+    def _run_app_crate(item: tuple[str, str, list[str]]) -> tuple[str, bool, str]:
+        name, exe, args = item
         # Keep `violet` single-threaded so tests using process-global frame::time() never race.
         threads = "1" if name == "violet" else "4"
-        return name, *run_cmd([exe], cwd=REPO / "apps", env={"RUST_TEST_THREADS": threads})
+        return name, *run_cmd([exe, *args], cwd=REPO / "apps", env={"RUST_TEST_THREADS": threads})
 
     def cargo_apps_run_all() -> tuple[bool, str]:
         if not dag.results["cargo:apps:build"][0]:
             return False, "skipped due to cargo build failure"
-        with ThreadPoolExecutor(max(1, len(apps_exes))) as pool:
-            outcomes = list(pool.map(_run_app_crate, apps_exes))
+        # Home phone simulations and top-edge rendering each hold a process-wide
+        # lock. Split their cases across processes so independent tests can overlap.
+        runs = []
+        for name, exe in apps_exes:
+            if name not in ("home", "topedge"):
+                runs.append((name, exe, []))
+                continue
+            filters = ["phone::"] if name == "home" else []
+            ok, listing = run_cmd([exe, "--list", *filters], cwd=REPO / "apps")
+            cases = [line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
+            if not ok or not cases or f"{len(cases)} tests, 0 benchmarks" not in listing.splitlines():
+                # Fall back to the complete binary if libtest changes its format.
+                runs.append((name, exe, []))
+                continue
+            if filters:
+                runs.append((name, exe, ["--skip", *filters]))
+            groups = min(len(cases), 3 if filters else 4)
+            for i in range(groups):
+                runs.append((name, exe, ["--exact", *cases[i::groups]]))
+        with ThreadPoolExecutor(max(1, len(runs))) as pool:
+            outcomes = list(pool.map(_run_app_crate, runs))
         errs = [f"[{n}]\n{out}" for n, ok, out in outcomes if not ok]
         return not errs, "\n".join(errs)
 
@@ -1657,6 +1676,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("motion_draw", "runtime/open/motion_draw.rs", "build/tests/motion_draw", [], [], None, 15),
         ("gpu_clock", "targets/moto-g-play-2024/test_gpu_clock.rs", "build/tests/gpu_clock", ["-O"], [], None, 15),
         ("fogona_telemetry", "targets/moto-g-play-2024/test_telemetry.rs", "build/tests/fogona_telemetry", ["-O"], [], None, 15),
+        ("bt_fogona", "targets/moto-g-play-2024/test_bt_qca.rs", "build/tests/bt_fogona", ["-O"], [], None, 15),
         ("intf_beam", "targets/moto-g-play-2024/test_intf_beam.rs", "build/tests/intf_beam", [], [], None, 15),
         ("powerctl_host", "runtime/open/tests/powerctl_host.rs", "build/tests/powerctl_host", ["-A", "dead_code"], [], None, 15),
         ("resume_host", "runtime/open/tests/resume_host.rs", "build/tests/resume_host", ["-A", "dead_code"], [], None, 15),
@@ -1722,6 +1742,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     c_tests: list[tuple[str, list[str], str, list[str]]] = [
         ("fogona_scan_timing", ["targets/moto-g-play-2024/wlan/test_scan_timing.c"], "build/tests/fogona-scan-timing", wlan_c_flags),
         ("fogona_scan_request", ["targets/moto-g-play-2024/wlan/test_scan_request.c"], "build/tests/fogona-scan-request", wlan_c_flags),
+        ("fogona_bt_address", ["targets/moto-g-play-2024/wlan/test_bt_address.c"], "build/tests/fogona-bt-address", wlan_c_flags),
         ("fogona_htt_tx", ["targets/moto-g-play-2024/wlan/test_htt_tx.c"], "build/tests/fogona-htt-tx", wlan_c_flags),
         ("fogona_htt_rx", ["targets/moto-g-play-2024/wlan/test_htt_rx.c"], "build/tests/fogona-htt-rx", wlan_c_flags),
         ("fogona_gtk_witness", ["targets/moto-g-play-2024/wlan/test_gtk_witness.c"], "build/tests/fogona-gtk-witness", wlan_c_flags),
@@ -1757,6 +1778,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("strings_test", ["platform/sel4/loader/test_strings.c"], "build/tests/power2/strings_test", [*sys_c_flags, "-Werror", "-fno-builtin"]),
         ("suspend_test", ["system/supervisor/tests/suspend_test.c"], "build/tests/power2/suspend_test", [*sys_c_flags, "-Werror"]),
         ("memory_test", ["system/supervisor/tests/memory_test.c"], "build/tests/aarch64-supervisor/memory_test", [*sys_c_flags, "-I", "system/supervisor/tests/model", "-I", "platform/sel4/include"]),
+        ("incident_record", ["system/supervisor/tests/incident_test.c"], "build/tests/aarch64-supervisor/incident_test", sys_c_flags),
         ("service_core", ["system/supervisor/tests/service_core_test.c"], "build/tests/aarch64-supervisor/service_core_test", sys_c_flags),
         ("service_core_fogona", ["system/supervisor/tests/service_core_test.c"], "build/tests/aarch64-supervisor/service_core_fogona_test", [*sys_c_flags, "-DVIOLET_FOGONA"]),
         ("ssc_wire", ["targets/moto-g-play-2024/ssc_wire.c", "targets/moto-g-play-2024/test_ssc_wire.c"], "build/tests/power2/ssc_wire_test", [*sys_c_flags, "-Werror"]),
@@ -1846,6 +1868,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("AppModelHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "AppModelHost.swift", ts / "AppModelCodexHost.swift"], REPO / "build/tests/companion-app-model/host", 8),
         ("CodexBuilderPermissionsHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "CodexBuilderPermissionsHost.swift"], REPO / "build/tests/companion-app-model/codex-builder-permissions", 8),
         ("LocalModelsStatusHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", va / "ModelResourceUsage.swift", va / "LocalModelRows.swift", ts / "LocalModelsStatusHost.swift"], REPO / "build/tests/companion-local-models/host", 10),
+        ("ProblemReportHost", [va / "ProblemReport.swift", ts / "ProblemReportHost.swift"], REPO / "build/tests/companion-report/host", 10),
         ("AgentDraftHost", [va / "AgentDraft.swift", va / "AgentSkill.swift", ts / "AgentDraftHost.swift"], REPO / "build/tests/companion-onboarding/draft", 10),
         ("OnboardingHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", va / "BuildPlace.swift", va / "AppLanguagePolicy.swift", va / "BuildCardSource.swift", va / "UnifiedChatStore.swift", va / "ChatDatabase.swift", va / "TaskLifecycle.swift", ts / "OnboardingHost.swift"], REPO / "build/tests/companion-onboarding/host", 10),
         ("MacGuidanceHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", ts / "MacGuidanceHost.swift"], REPO / "build/tests/companion-onboarding/guidance", 10),
@@ -1901,6 +1924,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ChatLockHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "ChatLockFake.swift", ts / "ChatLockHost.swift"], REPO / "build/tests/companion-chat-lock/host", 8),
         # Real commands under the chat's lock, run by the Codex the app ships; without that binary (CI) it skips itself.
         ("ChatLockProbeHost", [va / "ChatLock.swift", ts / "ChatLockProbeHost.swift"], REPO / "build/tests/companion-chat-lock/probe", 8),
+        ("MissionIndexHost", [va / "ChatSendRouter.swift", va / "MissionIndex.swift", ts / "MissionIndexHost.swift"], REPO / "build/tests/companion-missions/index", 12),
         ("LeaderboardHost", [va / "LeaderboardData.swift", ts / "LeaderboardHost.swift"], REPO / "build/tests/companion-missions/leaderboard", 12),
         ("BuildCardTemplateHost", [va / "AppLanguagePolicy.swift", va / "BuildCardSource.swift", ts / "BuildCardTemplateHost.swift"], REPO / "build/tests/companion-app-model/build-card-template", 8),
         ("AppLanguagePolicyHost", [va / "AppLanguagePolicy.swift", ts / "AppLanguagePolicyHost.swift"], REPO / "build/tests/companion-app-model/language-policy", 8),
@@ -1962,6 +1986,33 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
     )
 
 
+# Routine pushes exercise both sides of the paired path. The unfiltered runner
+# remains the local and release gate (including both memory configurations).
+MAC_CORE = "UnifiedChat ChatSendRouter MacVoiceRoute PairingRecovery PhoneAppsRequests ExplicitBuildEdit AppBundleDelivery PhoneTwinSync PreviewAppLaunch".split()
+HOST_CORE = "audio_host bt_fogona mic wifi_pmf pairing_test twin_host verify_test boot_verified_test policy_host appstore_reconcile paging4 paging64 sysui_host hci_host storage_host".split()
+PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants daily_release".split()
+
+
+def select_presubmit(dag: DAGRunner, swift: bool) -> None:
+    """Keep the fixed core groups and only their build and fixture dependencies."""
+    if swift:
+        roots = {f"run:swift:{name}Host" for name in MAC_CORE}
+    else:
+        roots = {f"run:{name}" for name in HOST_CORE} | {f"py:test_{name}" for name in PACKAGE_CORE}
+    print(f"Presubmit: {len(roots)} test groups: {', '.join(sorted(roots))}", flush=True)
+    keep = set()
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        if name in keep:
+            continue
+        if name not in dag.nodes:
+            raise SystemExit(f"Missing required presubmit check: {name}")
+        keep.add(name)
+        pending.extend(dag.nodes[name][1])
+    dag.nodes = {name: node for name, node in dag.nodes.items() if name in keep}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="VioletOS parallel DAG host unit test runner")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("VIOLET_UNIT_JOBS", min(16, os.cpu_count() or 4))))
@@ -2004,6 +2055,9 @@ def main() -> None:
         cargo_bin = resolve_cargo(rustc_bin, options.cargo)
         dag = build_dag(options.jobs, rustc_bin, cargo_bin, cc_bin, cas)
         register_swift_tests(dag, cas)
+    presubmit = os.environ.get("VIOLET_PRESUBMIT") == "1"
+    if presubmit:
+        select_presubmit(dag, options.swift_only)
     ok, timings = dag.run()
     # Run microbenchmark-sensitive `agent` test binary sequentially after the parallel DAG
     # so `faceplate` frame timing checks aren't perturbed by concurrent compilers/tests.
@@ -2018,7 +2072,8 @@ def main() -> None:
             ok = False
             print(f"\nFAIL [{node_name}] ({a_dur:.2f}s):\n{a_out}", flush=True)
     wall = time.monotonic() - t0
-    save_durations(dag.results)
+    if not presubmit:
+        save_durations(dag.results)
     passed = sum(1 for _, (node_ok, _, _) in dag.results.items() if node_ok)
     failed = len(dag.results) - passed
     top = sorted(timings, key=lambda x: x[1], reverse=True)[:6]

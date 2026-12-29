@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import { researchConfig, verifyResearchMcp } from './life-research.mjs';
 import { supportsSessionPermissionsVersion, voiceSessionPermissions } from './session-permissions.mjs';
 
-// Match CodexDirectTools.swift. The bundled CLI lacks the code-mode host.
+// Match CodexDirectTools.swift for sessions without conversational web access.
 // On first launch voice may reach Codex before typed chat creates its catalog.
 function directToolsArgs(bin) {
   const home = process.env.CODEX_HOME;
@@ -59,6 +59,7 @@ export class Codex extends EventEmitter {
     super();
     this.root = root;
     this.runtime = runtime;
+    this.permissions = voiceSessionPermissions(runtime.online);
     this.authMode = null;
     this.seq = 0;
     this.pending = new Map();
@@ -77,7 +78,8 @@ export class Codex extends EventEmitter {
     }
     this.clientVersion = version.stdout.trim().split(' ')[1];
     const providerArgs = [
-      ...directToolsArgs(bin),
+      // The direct-tools catalog makes the service reject web.run on every turn.
+      ...(this.runtime.online ? ['-c', 'features.code_mode_host=true'] : directToolsArgs(bin)),
       '-c', 'features.hooks=false',
       '-c', 'features.memories=false',
       '-c', 'features.apps=false',
@@ -87,7 +89,7 @@ export class Codex extends EventEmitter {
       '-c', 'features.shell_tool=false',
       '-c', 'project_doc_max_bytes=0',
       '-c', 'mcp_servers.node_repl.enabled=false',
-      ...voiceSessionPermissions.launchArgs(),
+      ...this.permissions.launchArgs(),
     ];
     this.child = spawn(
       bin,
@@ -187,7 +189,7 @@ export class Codex extends EventEmitter {
     let r;
     try {
       isolated = await this.isolatedVoiceConfig(cwd);
-      await voiceSessionPermissions.verifyListed(this.rpc.bind(this), cwd);
+      await this.permissions.verifyListed(this.rpc.bind(this), cwd);
       r = await this.rpc('thread/start', {
         cwd,
         approvalPolicy: 'never',
@@ -196,13 +198,13 @@ export class Codex extends EventEmitter {
         model,
         modelProvider: 'openai',
         ephemeral: true,
-        permissions: voiceSessionPermissions.id,
-        runtimeWorkspaceRoots: voiceSessionPermissions.roots(cwd),
+        permissions: this.permissions.id,
+        runtimeWorkspaceRoots: this.permissions.roots(cwd),
         serviceTier: this.serviceTier,
         environments: [],
         config: isolated,
       });
-      voiceSessionPermissions.checkActive(r, cwd);
+      this.permissions.checkActive(r, cwd);
       const current = await this.isolatedVoiceConfig(cwd);
       if (JSON.stringify(current) !== JSON.stringify(isolated)) throw Error('Effective configuration changed');
       const names = Object.keys(isolated)
@@ -325,9 +327,9 @@ export class Codex extends EventEmitter {
 
   async isolatedVoiceConfig(cwd) {
     const { config } = await this.rpc('config/read', { cwd, includeLayers: false });
-    voiceSessionPermissions.checkConfig(config);
+    this.permissions.checkConfig(config);
     const isolated = researchConfig(config);
-    if (!this.runtime.publicResearch) isolated.web_search = 'disabled';
+    if (!this.runtime.publicResearch && !this.runtime.online) isolated.web_search = 'disabled';
     return isolated;
   }
 
@@ -473,7 +475,7 @@ export class Codex extends EventEmitter {
     } catch {
       throw this.isolationError();
     }
-    const execution = { permissions: voiceSessionPermissions.id, environments: [], runtimeWorkspaceRoots: [] };
+    const execution = { permissions: this.permissions.id, environments: [], runtimeWorkspaceRoots: [] };
     const input = [{ type: 'text', text }, ...attachments];
     if (this.active) {
       const running = this.turnRoutes.get(this.active);

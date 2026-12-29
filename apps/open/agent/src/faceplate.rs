@@ -179,6 +179,7 @@ pub struct Composer {
     pub attachments: Vec<usize>,
     pub dictation: Option<Dictation>,
     pub draft: String,
+    pub mod_package: Option<String>,
     pub typing: bool,
     pub menu: bool,
     pub keys: Keyboard,
@@ -291,6 +292,7 @@ impl Composer {
             attachments: Vec::new(),
             dictation: None,
             draft: String::new(),
+            mod_package: None,
             typing: false,
             menu: false,
             keys: Keyboard::with_action("send"),
@@ -326,7 +328,9 @@ impl Composer {
     pub(crate) fn receive_from(&mut self, path: &str) {
         if let Ok(request) = std::fs::read_to_string(path) {
             if !request.is_empty() && request.len() <= 4096 {
-                self.draft = request;
+                let envelope = serde_json::from_str::<serde_json::Value>(&request).ok();
+                self.mod_package = envelope.as_ref().and_then(|v| crate::chat::mod_package(&v["modPackage"]));
+                self.draft = if self.mod_package.is_some() { envelope.as_ref().and_then(|v| v["text"].as_str()).unwrap_or("").to_string() } else { request };
                 self.typing = true
             }
             let _ = std::fs::remove_file(path);
@@ -1963,6 +1967,16 @@ fn draw_attach_menu(cv: &mut Canvas, f: &Typography, start: f32) {
     let dress = &fp::look().opposite;
     let (row, label, icon_side) = (tokens::size::ROW_SM, fp::t().label, tokens::size::ICON_SM);
     let menu_w = attach_menu_w(f);
+    if studio::on() {
+        cv.round_rect(fp::bounds(20., start, menu_w, ATTACH_MENU_H), 24. * fp::SCALE, studio::TILE);
+        for (i, (name, _, icon)) in ATTACHMENTS.iter().enumerate() {
+            let y = start + i as f32 * row;
+            fp::icon(cv, icon, 38., y + (row - icon_side) / 2., icon_side, studio::INK);
+            let style = fp::t().caption;
+            f.label(cv, style, name, 38. + icon_side + 12., y + (row - style.line) / 2., studio::INK);
+        }
+        return;
+    }
     fp::plate(cv, fp::bounds(20., start, menu_w, ATTACH_MENU_H), dress.strong);
     for (i, (name, _, icon)) in ATTACHMENTS.iter().enumerate() {
         let y = start + i as f32 * row;
@@ -2150,6 +2164,7 @@ impl Agent {
             return self.sheet_down(f, x, y);
         }
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        if studio::on() && self.models.begin_drag(ly) { return; }
         let now = std::time::Instant::now();
         let talk = has_talk(self);
         let paired = self.paired();
@@ -2216,6 +2231,7 @@ impl Agent {
     pub fn touch_move(&mut self, x: i32, y: i32, t_us: u64) {
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let edit = &mut self.composer;
+        if self.models.drag_to(ly,edit.tool_y()) { self.dirty = true; return; }
         let Some(touch) = edit.touch.as_mut() else { return };
         if touch.keys {
             // (sliding from key to key, a second thumb: the keyboard's own model)
@@ -2270,6 +2286,7 @@ impl Agent {
 
     /// The finger lifted. True when the touch was the conversation's (it presses nothing).
     pub fn touch_up(&mut self, t_us: u64) -> bool {
+        self.models.end_drag();
         if let Some(s) = self.sheet.as_mut() {
             if s.press_take() {
                 self.dirty = true;
@@ -2469,7 +2486,7 @@ impl Agent {
         if message.is_empty() {
             return;
         }
-        self.submit_handoff(message);
+        self.submit_selected_handoff(message, self.composer.mod_package.clone());
     }
     /// Receive any foreground draft (`/tmp/.faceplate-ask`) or one-tap auto-send
     /// (`/tmp/.faceplate-send`) handoff from built-in image apps.
@@ -2485,7 +2502,8 @@ impl Agent {
         let Some(request) = Composer::take_send_from(path) else { return };
         self.submit_handoff(request);
     }
-    fn submit_handoff(&mut self, request: String) {
+    fn submit_handoff(&mut self, request: String) { self.submit_selected_handoff(request, None); }
+    fn submit_selected_handoff(&mut self, request: String, mod_package: Option<String>) {
         self.cancel_dictation();
         let previous_chat = self.chat.clone();
         let previous_lines = self.lines.clone();
@@ -2494,6 +2512,7 @@ impl Agent {
             self.dirty = true;
             return;
         }
+        if let Some(turn) = self.chat.pending.last_mut() { turn.mod_package = mod_package; }
         self.lines.push((true, request.clone()));
         if self.lines.len() > crate::chat::CACHE_LINES { self.lines.remove(0); }
         self.chat.error.clear();
@@ -2507,6 +2526,7 @@ impl Agent {
         fp::feel::haptic("press");
         self.composer.typing = false;
         self.composer.draft.clear();
+        self.composer.mod_package = None;
         self.composer.attachments.clear();
         self.composer.log.borrow_mut().at_end = true;
         self.pending_send = Some(request);
@@ -2685,7 +2705,7 @@ impl Agent {
         self.typed_retry_at = Some(Instant::now());
         if self.chat.timeline.is_some() {
             if let Some(turn) = self.chat.pending.first().cloned() {
-                self.send_json_sure(serde_json::json!({"t":"chat_say","id":self.chat.conversation,"mid":turn.id,"text":turn.text}));
+                self.send_json_sure(serde_json::json!({"t":"chat_say","id":self.chat.conversation,"mid":turn.id,"text":turn.text,"modPackage":turn.mod_package}));
             }
             return;
         }
@@ -2694,6 +2714,10 @@ impl Agent {
             return;
         }
         if let Some(turn) = self.chat.pending.first().cloned() {
+            if turn.mod_package.is_some() {
+                self.composer.message = "Update your paired Mac to use Mod from Home.".into();
+                return;
+            }
             self.send_json_sure(serde_json::json!({"t":"typed","text":turn.text,"message_id":turn.id,"conversation_id":self.chat.conversation}));
         }
         self.dirty = true;
@@ -2950,18 +2974,19 @@ mod tests {
         assert_eq!(first.tips, 494.);
         assert_eq!(first.ring, 254.);
         assert_eq!(first.heading - first.ring, 147.5);
-        // (9 Dec: the iPhone's keyboard, 5.55 taller than 8 Dec's, so the text box rides at 518.45)
+        // The toolbar moves up by the current keyboard height.
         c.typing = true;
         // the keyboard glides up; once there, the text box rides on it
         let now = Instant::now();
         assert_eq!(c.keyboard_at(now), 0.);
+        let raised_y = 748. - violet::keyboard::HEIGHT;
         let rising = c.keyboard_at(now + std::time::Duration::from_millis(16));
-        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 518.45, "{rising}");
+        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > raised_y, "{rising}");
         // nine tenths of the way or more after one response, not yet at rest
         let most = c.keyboard_at(now + std::time::Duration::from_secs_f32(fp::spring::GLIDE_OPEN));
-        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 518.45, "{most}");
+        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > raised_y, "{most}");
         c.keyboard_at(now + std::time::Duration::from_secs(2));
-        assert!((c.tool_y() - 518.45).abs() < 0.01, "{}", c.tool_y());
+        assert!((c.tool_y() - raised_y).abs() < 0.01, "{}", c.tool_y());
         let up = c.first(&f);
         // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing;
         // round 35, no row of keys over it: the ring at 64)
@@ -3548,16 +3573,16 @@ mod tests {
             a
         };
         // the delete key's middle, in logical px from the keyboard's top (the third row)
-        let (x, y) = (fp::px(333.5), violet::keyboard::TOP + fp::px(136.));
+        let (x, y) = (fp::px(333.5), violet::keyboard::TOP + fp::px(154.));
         let mut a = typing();
         assert_eq!(a.composer.keys.key_at(x, y), Some(Key::Back));
         let t0 = Instant::now();
         a.touch_down(x, y, 1_000, &f);
         assert_eq!(a.composer.draft, "one two three four five six seven eight nine te", "one letter as it goes down");
         // (each check falls midway between two repeats, so a slow machine has room)
-        a.tick_keys(t0 + Duration::from_millis(1590));
+        a.tick_keys(t0 + Duration::from_millis(1690));
         assert_eq!(a.composer.draft, "one two three four five six", "twenty letters, one every 60 ms");
-        a.tick_keys(t0 + Duration::from_millis(1820));
+        a.tick_keys(t0 + Duration::from_millis(1920));
         assert_eq!(a.composer.draft, "one two three four ", "then a word every 150 ms");
         assert!(a.touch_up(2_000), "the keyboard's touch is no tap");
         a.tick_keys(t0 + Duration::from_secs(10));
@@ -3583,7 +3608,7 @@ mod tests {
         a.composer.keys.stand();
         a.composer.draft = "hello".into();
         // send, and space beside it, in the bottom row
-        let y = violet::keyboard::TOP + fp::px(184.);
+        let y = violet::keyboard::TOP + fp::px(202.);
         let (go, space) = (fp::px(312.), fp::px(180.));
         assert_eq!(a.composer.keys.key_at(go, y), Some(Key::Go));
         assert_eq!(a.composer.keys.key_at(space, y), Some(Key::Space));
@@ -3603,7 +3628,7 @@ mod tests {
         a.touch_move(go + fp::px(2.), y, 3_200);
         assert!(a.touch_up(3_500));
         assert!(a.composer.draft.is_empty());
-        assert_eq!(a.lines, vec![(true, "hello".into())]);
+        assert_eq!(a.lines, vec![(true, "Hello".into())], "sent as a space would have written it");
         assert_eq!(a.chat.pending.len(), 1);
     }
 
@@ -3617,7 +3642,7 @@ mod tests {
         a.composer.typing = true;
         a.composer.keys.stand();
         // `x` in the third row
-        let (x, y) = (fp::px(109.), violet::keyboard::TOP + fp::px(136.));
+        let (x, y) = (fp::px(109.), violet::keyboard::TOP + fp::px(154.));
         assert_eq!(a.composer.keys.key_at(x, y), Some(Key::Char('x')));
         a.touch_down(x, y, 1_000, &f);
         assert_eq!(a.composer.draft, "", "nothing while it is down");
@@ -3690,6 +3715,24 @@ mod tests {
         let phone_s = secure::complete(p, &hm, secure::PHONE, &room, &pk, &mk).unwrap();
         let mac_s = secure::complete(m, &hp, secure::MAC, &room, &pk, &mk).unwrap();
         (phone_s, mac_s)
+    }
+
+    #[test]
+    fn mod_handoff_retains_selection_separate_from_words() {
+        let _look = classic();
+        let mut a = crate::test_agent();
+        let path = std::env::temp_dir().join(format!(".faceplate-mod-unit-{}", std::process::id()));
+        std::fs::write(&path, serde_json::json!({"modPackage":"original","text":"Change Same name: "}).to_string()).unwrap();
+        a.composer.receive_from(path.to_str().unwrap());
+        assert_eq!(a.composer.draft, "Change Same name: ");
+        assert!(a.chat.pending.is_empty());
+        a.composer.draft.push_str("new color");
+        a.send_draft();
+        assert_eq!(a.chat.pending[0].mod_package.as_deref(), Some("original"));
+        assert_eq!(a.chat.pending[0].text, "Change Same name: new color");
+        assert!(a.composer.mod_package.is_none());
+        a.submit_handoff("Separate request".into());
+        assert!(a.chat.pending[1].mod_package.is_none());
     }
 
     #[test]

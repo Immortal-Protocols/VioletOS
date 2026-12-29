@@ -6,7 +6,13 @@
 //! outside the clip, and anti-aliasing is computed per row: shapes fill their
 //! solid spans directly and evaluate the exact edge coverage only for the few
 //! pixels on their boundary (see docs/8ms-frame-pipeline-rfc.md).
+use crate::dusk::Dusk;
+
 pub type Color = u32;
+/// The top byte of a pixel that belongs to a picture (a photo, another phone's screen) and not to Violet's own
+/// page; every other pixel has 0xFF there. The glass shows both the same. A look that exchanges Violet's greys
+/// for others on their way to the glass (the OS Store has some) leaves a picture as it is.
+pub const PICTURE: Color = 0xFE00_0000;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
     0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32
@@ -329,11 +335,88 @@ pub fn blend_slice_w(dst: &mut [u32], c: Color, w: u32) {
     let v = 256 - w;
     let c_rb = (c & 0x00ff_00ff) * w + 0x0080_0080;
     let c_g = (c & 0x0000_ff00) * w + 0x0000_8000;
+    // (each channel is a * v + c * w + 128, over 256: sixteen bits hold it. The compiler leaves this loop a pixel at a time in
+    // the small builds the phone gets, and every veil, foot and soft edge runs through it)
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let dst = {
+        use core::arch::aarch64::*;
+        let (eights, rest) = dst.split_at_mut(dst.len() & !7);
+        let of = |shift: u32| ((c >> shift & 255) * w + 128) as u16;
+        let four = [of(0), of(8), of(16), 0, of(0), of(8), of(16), 0];
+        // SAFETY: NEON is there by the cfg; every load and store is within a chunk of eight pixels.
+        unsafe {
+            let (k, v, alpha) = (vld1q_u16(four.as_ptr()), vdup_n_u8(v as u8), vdupq_n_u32(0xff00_0000));
+            for eight in eights.chunks_exact_mut(8) {
+                let at = eight.as_mut_ptr();
+                for half in [at, at.add(4)] {
+                    let p = vreinterpretq_u8_u32(vld1q_u32(half));
+                    let lo = vshrn_n_u16::<8>(vaddq_u16(vmull_u8(vget_low_u8(p), v), k));
+                    let hi = vshrn_n_u16::<8>(vaddq_u16(vmull_high_u8(p, vcombine_u8(v, v)), k));
+                    vst1q_u32(half, vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(lo, hi)), alpha));
+                }
+            }
+        }
+        rest
+    };
     for p in dst.iter_mut() {
         let a = *p;
         let rb = (((a & 0x00ff_00ff) * v + c_rb) >> 8) & 0x00ff_00ff;
         let g = (((a & 0x0000_ff00) * v + c_g) >> 8) & 0x0000_ff00;
         *p = 0xff00_0000 | rb | g;
+    }
+}
+
+/// Row `out`, `w` of 256 of the way from `a` to `b` (each a row as long).
+#[inline]
+pub fn mix_slices(out: &mut [u32], a: &[u32], b: &[u32], w: u32) {
+    let n = out.len().min(a.len()).min(b.len());
+    match w {
+        0 => copy_u32(&mut out[..n], &a[..n]),
+        // SAFETY: all three rows have `n` pixels.
+        1..=255 => unsafe { mix_rows(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), n, w) },
+        _ => copy_u32(&mut out[..n], &b[..n]),
+    }
+}
+
+/// `to` goes `w` of 256 of the way to `b`.
+#[inline]
+pub fn mix_toward(to: &mut [u32], b: &[u32], w: u32) {
+    let n = to.len().min(b.len());
+    match w {
+        0 => {}
+        // SAFETY: both rows have `n` pixels, and each is read before it is written.
+        1..=255 => unsafe { mix_rows(to.as_mut_ptr(), to.as_ptr(), b.as_ptr(), n, w) },
+        _ => copy_u32(&mut to[..n], &b[..n]),
+    }
+}
+
+/// `n` pixels, `w` of 256 (1 to 255) of the way from `a` to `b`.
+///
+/// # Safety
+/// `out`, `a` and `b` have `n` pixels each; `out` may be `a`.
+unsafe fn mix_rows(out: *mut u32, a: *const u32, b: *const u32, n: usize, w: u32) {
+    let v = 256 - w;
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    let from = 0;
+    // (as in `blend_slice_w`: by itself this is a pixel at a time in the small builds)
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let from = {
+        use core::arch::aarch64::*;
+        let from = n & !3;
+        let (v, w, half, alpha) = (vdupq_n_u8(v as u8), vdupq_n_u8(w as u8), vdupq_n_u16(128), vdupq_n_u32(0xff00_0000));
+        for i in (0..from).step_by(4) {
+            let (p, q) = (vreinterpretq_u8_u32(vld1q_u32(a.add(i))), vreinterpretq_u8_u32(vld1q_u32(b.add(i))));
+            let lo = vmlal_u8(vmlal_u8(half, vget_low_u8(p), vget_low_u8(v)), vget_low_u8(q), vget_low_u8(w));
+            let hi = vmlal_high_u8(vmlal_high_u8(half, p, v), q, w);
+            vst1q_u32(out.add(i), vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(vshrn_n_u16::<8>(lo), vshrn_n_u16::<8>(hi))), alpha));
+        }
+        from
+    };
+    for i in from..n {
+        let (p, q) = (*a.add(i), *b.add(i));
+        let rb = ((p & 0x00ff_00ff) * v + (q & 0x00ff_00ff) * w + 0x0080_0080) >> 8 & 0x00ff_00ff;
+        let g = ((p & 0x0000_ff00) * v + (q & 0x0000_ff00) * w + 0x0000_8000) >> 8 & 0x0000_ff00;
+        *out.add(i) = 0xff00_0000 | rb | g;
     }
 }
 
@@ -350,7 +433,7 @@ const fn coverage_weights() -> [u16; 256] {
 }
 static WEIGHT: [u16; 256] = coverage_weights();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
     pub x0: i32,
     pub y0: i32,
@@ -411,6 +494,40 @@ pub struct Pixels {
 // the process; a canvas moves between threads like the Vec it replaced.
 unsafe impl Send for Pixels {}
 
+/// What a page needs is asked for once and kept, two such buffers at most. For a whole page (4.6 MB) the system maps 1,125 pages, fills each at
+/// its first touch and takes them back in the end: 5 ms, 6 and 9 on the Moto G Play, in the one loop that serves every application and draws a
+/// window that opens. An application that made a picture of a page while it came in lost its own frame, and the window's.
+static KEPT: std::sync::Mutex<Vec<Vec<Color>>> = std::sync::Mutex::new(Vec::new());
+const LARGE: usize = 1 << 18;
+const KEEPS: usize = 2;
+
+/// `len` pixels of `tone`.
+fn buffer(len: usize, tone: Color) -> Vec<Color> {
+    let kept = (len >= LARGE).then(|| KEPT.lock().ok()).flatten().and_then(|mut kept| {
+        let n = kept.iter().position(|v| (len..=2 * len).contains(&v.capacity()))?;
+        Some(kept.swap_remove(n))
+    });
+    match kept {
+        Some(mut v) => {
+            v.clear();
+            v.resize(len, tone);
+            v
+        }
+        None => vec![tone; len],
+    }
+}
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        let Some(v) = self._owned.take().filter(|v| v.capacity() >= LARGE) else { return };
+        if let Ok(mut kept) = KEPT.lock() {
+            if kept.len() < KEEPS {
+                kept.push(v);
+            }
+        }
+    }
+}
+
 impl std::ops::Deref for Pixels {
     type Target = [Color];
     fn deref(&self) -> &[Color] {
@@ -441,6 +558,14 @@ pub struct Canvas {
     /// set where it would be set at rest and moved by exactly this, so it keeps its distance
     /// to its box however far the list has moved (`shifted`).
     shift_y: i32,
+    /// Light greys are exchanged for the dark's as they come (dusk.rs).
+    dusk: Dusk,
+}
+
+/// A colour without an opacity of its own. (One that is meant as it stands says so there: it goes on saying it.)
+#[inline]
+pub(crate) fn whole(c: Color) -> Color {
+    if c >> 24 == PICTURE >> 24 { c } else { c | 0xff00_0000 }
 }
 
 fn coverage(d: f32) -> f32 {
@@ -458,9 +583,9 @@ fn span(c: f32, half: f32) -> (i32, i32) {
 
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Canvas {
-        let mut v = vec![rgb(0, 0, 0); w * h];
+        let mut v = buffer(w * h, rgb(0, 0, 0));
         let ptr = v.as_mut_ptr();
-        Canvas { w, h, px: Pixels { ptr, len: w * h, _owned: Some(v) }, clip: Rect::new(0, 0, w as i32, h as i32), shift_y: 0 }
+        Canvas { w, h, px: Pixels { ptr, len: w * h, _owned: Some(v) }, clip: Rect::new(0, 0, w as i32, h as i32), shift_y: 0, dusk: Default::default() }
     }
 
     /// A canvas drawing straight into `w * h` pixels at `ptr`.
@@ -468,7 +593,45 @@ impl Canvas {
     /// # Safety
     /// The memory must stay mapped and writable for the canvas's lifetime.
     pub unsafe fn from_raw(ptr: *mut Color, w: usize, h: usize) -> Canvas {
-        Canvas { w, h, px: Pixels { ptr, len: w * h, _owned: None }, clip: Rect::new(0, 0, w as i32, h as i32), shift_y: 0 }
+        Canvas { w, h, px: Pixels { ptr, len: w * h, _owned: None }, clip: Rect::new(0, 0, w as i32, h as i32), shift_y: 0, dusk: Default::default() }
+    }
+
+    /// From now on what is drawn in the light's greys comes in the dark's (dusk.rs), or by day; how it was before.
+    pub fn in_the_dark(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.dusk, if on { Dusk::Page } else { Dusk::Light }) != Dusk::Light
+    }
+    /// What is drawn here comes in the tones it has on `other`: for a picture that is made beside it and laid there.
+    pub(crate) fn toned_as(&mut self, other: &Canvas) {
+        self.dusk = other.dusk;
+    }
+    pub fn is_dark(&self) -> bool {
+        self.dusk != Dusk::Light
+    }
+    /// Greys come as others here, in the dark or in the tones of the look: what is a picture has to say so (`dusk::own`).
+    pub fn exchanges(&self) -> bool {
+        self.is_dark() || crate::dusk::day_is_worn()
+    }
+    /// What `draw` draws lies over the page, a pop-up: in the dark its ground and its keys are a step lighter than the page's.
+    pub fn above<R>(&mut self, draw: impl FnOnce(&mut Canvas) -> R) -> R {
+        let was = self.dusk;
+        if was != Dusk::Light {
+            self.dusk = Dusk::Above;
+        }
+        let out = draw(self);
+        self.dusk = was;
+        out
+    }
+    /// What `draw` draws comes as it is said, in the dark too: it lies on something that was worked out from the page's own pixels (glass).
+    pub(crate) fn as_it_is<R>(&mut self, draw: impl FnOnce(&mut Canvas) -> R) -> R {
+        let was = std::mem::replace(&mut self.dusk, Dusk::Light);
+        let out = draw(self);
+        self.dusk = was;
+        out
+    }
+    /// What a colour is on this canvas: for whoever writes its pixels by hand.
+    #[inline(always)]
+    pub fn toned(&self, c: Color) -> Color {
+        crate::dusk::taken(c, self.dusk)
     }
 
     /// The whole device pixels what is drawn now stands below its layout (see `shifted`).
@@ -530,7 +693,7 @@ impl Canvas {
         if r.is_empty() {
             return;
         }
-        let (w, x0, x1) = (self.w, r.x0 as usize, r.x1 as usize);
+        let (w, x0, x1, c) = (self.w, r.x0 as usize, r.x1 as usize, self.toned(c));
         for y in r.y0..r.y1 {
             let row = y as usize * w;
             fill_u32(&mut self.px[row + x0..row + x1], c);
@@ -548,7 +711,7 @@ impl Canvas {
         if lo >= hi {
             return;
         }
-        let row = y as usize * self.w;
+        let (row, c) = (y as usize * self.w, self.toned(c));
         blend_slice_w(&mut self.px[row + lo as usize..row + hi as usize], c, w);
     }
 
@@ -588,7 +751,7 @@ impl Canvas {
         if !self.clip.contains(x, y) {
             return;
         }
-        let i = y as usize * self.w + x as usize;
+        let (i, c) = (y as usize * self.w + x as usize, self.toned(c));
         self.px[i] = if w >= 256 { c | 0xff00_0000 } else { mix_w(self.px[i], c, w) };
     }
 
@@ -602,13 +765,13 @@ impl Canvas {
         if from >= to {
             return;
         }
-        let row = y as usize * self.w + (x + from as i32) as usize;
+        let (row, c) = (y as usize * self.w + (x + from as i32) as usize, self.toned(c));
         let dst = &mut self.px[row..row + (to - from)];
         let solid = c | 0xff00_0000;
         // (9 Dec) a colour with its own opacity (Studio's soft and faint inks, black at 56 % and 44 %)
         // covers by that share; 0 and 255 are both read as opaque, as every colour was before
         let alpha = c >> 24;
-        if alpha != 0 && alpha != 255 {
+        if alpha != 0 && alpha < 254 {
             for (d, &a) in dst.iter_mut().zip(&mask[from..to]) {
                 if a != 0 {
                     let a = (a as u32 * alpha + 127) / 255;
@@ -623,6 +786,23 @@ impl Canvas {
                 255 => *d = solid,
                 a => *d = mix_w(*d, c, WEIGHT[a as usize] as u32),
             }
+        }
+    }
+
+    /// The same, each pixel in a colour of its own (`inks`, one for each of `mask`): colours of this canvas already (`toned`).
+    pub(crate) fn blend_row_in(&mut self, x: i32, y: i32, mask: &[u8], inks: &[Color]) {
+        let from = (self.clip.x0 - x).max(0) as usize;
+        let to = ((self.clip.x1 - x).max(0) as usize).min(mask.len());
+        if y < self.clip.y0 || y >= self.clip.y1 || from >= to {
+            return;
+        }
+        let row = y as usize * self.w + (x + from as i32) as usize;
+        for ((d, &a), &c) in self.px[row..row + (to - from)].iter_mut().zip(&mask[from..to]).zip(&inks[from..to]) {
+            let a = match c >> 24 {
+                0 | 254.. => a as u32,
+                own => (a as u32 * own + 127) / 255,
+            };
+            *d = if a == 255 { c | 0xff00_0000 } else if a > 0 { mix_w(*d, c, WEIGHT[a as usize] as u32) } else { *d };
         }
     }
 
@@ -643,11 +823,13 @@ impl Canvas {
         }
         let ri = (radius.ceil() as i32).min(r.width() / 2).min(r.height() / 2).max(0);
         let radius = radius.min(ri as f32);
+        // (`fill` exchanges it itself)
+        let (as_it_came, c) = (c, self.toned(c));
         let solid_c = c | 0xff00_0000;
         let alpha_w = if alpha >= 1.0 { 256 } else { (alpha * 256.0) as u32 };
         let solid = |s: &mut Canvas, q: Rect| {
             if alpha >= 1.0 {
-                s.fill(q, c);
+                s.fill(q, as_it_came);
             } else {
                 let q = q.intersect(s.clip);
                 if q.is_empty() {
@@ -723,7 +905,7 @@ impl Canvas {
             let (in0, in1) = span(cx, inner_half(r, dy));
             let (in0, in1) = (in0.clamp(out0, out1), in1.clamp(out0, out1));
             if in0 < in1 {
-                self.fill(Rect::new(in0, y, in1, y + 1), c | 0xff00_0000);
+                self.fill(Rect::new(in0, y, in1, y + 1), whole(c));
             }
             for x in (out0..in0.max(out0)).chain(in1.max(in0)..out1) {
                 let d = ((x as f32 + 0.5 - cx).powi(2) + dy.powi(2)).sqrt() - r;
@@ -903,6 +1085,49 @@ mod tests {
         let mut b = Canvas::new(200, 200);
         b.px.copy_from_slice(&a.px);
         (a, b)
+    }
+
+    /// Eight at a time it gives what one at a time gives, at every weight, wherever the row begins and ends.
+    /// A page's picture is made in memory that is there already, black as a new one, and no more than two are kept.
+    #[test]
+    fn the_memory_of_a_page_is_kept_for_the_next() {
+        let mut a = Canvas::new(720, 1600);
+        a.fill(a.bounds(), 0xFF12_3456);
+        let at = a.px.as_ptr();
+        // (the tests of this library run side by side, and others make pages as well: whoever took it, one that is given back is black again)
+        drop(a);
+        let b = Canvas::new(720, 1600);
+        assert!(b.px.len() == 720 * 1600 && b.px.iter().all(|p| *p == rgb(0, 0, 0)), "{:?} {:?}", at, b.px.as_ptr());
+        let many: Vec<Canvas> = (0..5).map(|_| Canvas::new(720, 1600)).collect();
+        drop((b, many));
+        assert!(KEPT.lock().unwrap().len() <= KEEPS);
+        // a small one is not worth it, and a page is not taken for one
+        drop(Canvas::new(40, 40));
+        assert!(KEPT.lock().unwrap().iter().all(|v| v.capacity() >= LARGE));
+    }
+
+    #[test]
+    fn a_row_blended_at_once_is_what_each_pixel_gives() {
+        let mut q = 0x2545_f491u32;
+        let mut rnd = || {
+            q ^= q << 13;
+            q ^= q >> 17;
+            q ^= q << 5;
+            q
+        };
+        for w in 0..=256u32 {
+            let c = rnd();
+            let row: Vec<u32> = (0..37).map(|k| if k % 5 == 0 { 0xffff_ffff } else if k % 7 == 0 { 0 } else { rnd() }).collect();
+            for (from, to) in [(0, 37), (1, 9), (3, 36), (5, 5), (8, 16)] {
+                let mut got = row.clone();
+                blend_slice_w(&mut got[from..to], c, w);
+                for (k, (g, a)) in got.iter().zip(&row).enumerate() {
+                    let one = |s: u32| ((a >> s & 255) * (256 - w) + (c >> s & 255) * w + 128) >> 8;
+                    let want = if !(from..to).contains(&k) || w == 0 { *a } else if w == 256 { c | 0xff00_0000 } else { 0xff00_0000 | one(16) << 16 | one(8) << 8 | one(0) };
+                    assert_eq!(*g, want, "{k} of {from}..{to} at {w}");
+                }
+            }
+        }
     }
 
     #[test]

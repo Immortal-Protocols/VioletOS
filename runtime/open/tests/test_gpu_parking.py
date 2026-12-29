@@ -42,6 +42,9 @@ mod vma { pub type Va = u64; }
 use vma::Va;
 mod policy { #[derive(Clone)] pub struct Cap; }
 mod trusted_ui { pub const RESTART: i32 = i32::MIN; }
+// (what a sendmsg that waits for room carries with it: `Wait` names both)
+mod device { pub struct OpenFile; }
+type FileRef = Rc<RefCell<device::OpenFile>>;
 mod memory { pub fn new_call() {} }
 mod contain { pub struct S; pub static STATE: S = S; impl S { pub fn serve(&self, i: usize) { super::did(format!("serve {i}")) } pub fn done(&self) {} } }
 mod syscall { pub const EFAULT: i32 = -14; }
@@ -384,9 +387,6 @@ class ParkingTests(unittest.TestCase):
         thaw = flat('mod.rs', '    fn check_waiters(')
         self.assertIn('gpu::hold();', thaw[thaw.index('if frozen != self.frozen_seen {'):thaw.index('let due')])
         self.assertIn('if let Some(due) = gpu::next_poll() { wake = wake.min(due);', flat('mod.rs', '    fn next_wake('))
-        motion = flat('device.rs', 'fn try_gpu_motion(')
-        self.assertLess(motion.index('gpu::motion_waits()'), motion.index('stage_surface('))
-        self.assertIn('if super::gpu::motion_waits() { return GpuMotionOutcome::Busy; }', motion)
 
     def test_the_gpus_badge_is_the_supervisors(self):
         sys_rs = (ROOT / 'runtime/open/sys.rs').read_text()

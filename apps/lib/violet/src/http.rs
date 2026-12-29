@@ -643,6 +643,24 @@ pub fn inflate_zlib_with_limit(src: &[u8], limit: usize) -> io::Result<Vec<u8>> 
     })
 }
 
+/// The same a part at a time, `each` between two of them: for whoever unpacks beside something that moves (shop/pics.rs `gives_way`). All of it has to be exactly `size` long.
+pub fn inflate_zlib_in_parts(src: &[u8], size: usize, mut each: impl FnMut()) -> io::Result<Vec<u8>> {
+    use miniz_oxide::inflate::{core::{decompress, inflate_flags as flags, DecompressorOxide}, TINFLStatus as Is};
+    const PART: usize = 48 * 1024;
+    let (mut out, mut state) = (vec![0u8; size], Box::<DecompressorOxide>::default());
+    let (mut read, mut made) = (0, 0);
+    loop {
+        let to = (made + PART).min(size);
+        let (is, took, gave) = decompress(&mut state, &src[read..], &mut out[..to], made, flags::TINFL_FLAG_PARSE_ZLIB_HEADER | flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+        (read, made) = (read + took, made + gave);
+        match is {
+            Is::Done if made == size => return Ok(out),
+            Is::HasMoreOutput if to < size => each(),
+            is => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("zlib inflate failed: {is:?}"))),
+        }
+    }
+}
+
 #[cfg(test)]
 fn gunzip(src: &[u8]) -> io::Result<Vec<u8>> {
     gunzip_with_limit(src, MAX_BODY)

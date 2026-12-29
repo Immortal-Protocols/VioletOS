@@ -89,7 +89,10 @@ struct CapabilityExecutionContext {
 }
 final class Emulator {
     final class Coordinator {
-        func executeCodexTool(name: String, arguments: [String: Any], context: CapabilityExecutionContext) async -> [String: Any] { [:] }
+        var installReply: [String: Any] = [:]
+        func executeCodexTool(name: String, arguments: [String: Any], context: CapabilityExecutionContext) async -> [String: Any] {
+            name == "emulator_apps_install" && context.verifyProjectInstall ? installReply : [:]
+        }
     }
     static let shared = Emulator()
     let coordinator = Coordinator()
@@ -110,7 +113,7 @@ enum ChatGPTFixture { case signedOut, signedIn, succeeds, cancels, fails, missin
     static func from(_ e: [String: String]) -> ChatGPTFixture? { nil }
 }
 enum MacAppBuild {
-    struct Built { var ok = false; var path: String?; var error = ""; var couldNotRun = false }
+    struct Built { var ok = false; var path: String?; var error = ""; var couldNotRun = false; var failure: BuildFailure? = nil }
     /// what the check on this Mac answers next
     static var next = Built()
     /// what the check on this Mac says of an app (what was set to come next, until a test says otherwise)

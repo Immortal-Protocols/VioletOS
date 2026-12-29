@@ -223,10 +223,15 @@ Python, VGZ1, overlay or full-system install behavior or limits.
   accepted ordinary app offer is required. There is no automatic format conversion.
 - Ready/progress: `install_progress` with the same `name` and `request`,
   `stream: true`, and the next expected `offset`. Ready is offset zero. The Mac
-  sends exactly one existing `0x30` frame per progress acknowledgement; its
+  sends at most four sequential existing `0x30` frames as a burst and waits
+  for the burst's durable tail acknowledgement before sending more. Each frame's
   four-byte offset precedes at most 64 KiB of raw bundle data (the Mac uses
   14,336-byte pieces). Nonfinal pieces must be 512-byte aligned. Progress is sent
-  only after the runtime accepts the staged chunk.
+  only after the runtime accepts the staged chunk. After two seconds without
+  data, the receiver reannounces its durable offset with `retry: true` over both
+  available control paths. This does not extend the 60-second idle expiry. A
+  final retry can repeat the matching finish control, but is never an installed
+  receipt. The Mac serializes app sends through the phone's one staging slot.
 - Finish: `install_end` with `encoding: "vbdl1"` and exact `name`/`request` after
   the final progress acknowledgement. Only successful runtime whole-archive
   verification and commit produce `installed: { ok: true }`. Receipt `sha256`

@@ -1285,8 +1285,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             HermeticToolchain.shared.osWorkspace.rebuild(component: clean)
         }.value
         guard build.ok, let path = build.path else {
-            let reason = build.tail.isEmpty ? "Build failed for \(clean)." : build.tail
-            throw EmulatorControlError.internalError(reason)
+            throw CapabilityError.buildFailed(BuildFailure(stdout: build.output).forAgent)
         }
         let elfData = try Data(contentsOf: URL(fileURLWithPath: path))
         guard !elfData.isEmpty else {
@@ -4586,10 +4585,7 @@ extension Emulator {
               (parsed?["ok"] as? Bool) != false,
               var builtPath = parsed?["path"] as? String,
               !builtPath.isEmpty else {
-            let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
-            throw CapabilityError.internalError(
-                "Building built-in OS app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
-            )
+            throw CapabilityError.buildFailed(BuildFailure(stdout: res.stdout, stderr: res.stderr).forAgent)
         }
         if let locked {
             guard let produced = locked.lock.produced(builtPath) else { throw CapabilityError.forbidden(ChatLock.buildOutside) }
@@ -4757,10 +4753,7 @@ extension Emulator {
             environment: locked?.environment ?? env
         )
         guard let (parsed, path) = BuildCardSource.compilerResult(stdout: res.stdout, exitCode: res.exitCode) else {
-            let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
-            throw CapabilityError.internalError(
-                "Building app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
-            )
+            throw CapabilityError.buildFailed(BuildFailure(stdout: res.stdout, stderr: res.stderr).forAgent)
         }
         var builtPath = path
         if let locked {
@@ -5041,6 +5034,7 @@ extension Emulator {
             throw CapabilityError.invalidArgument("Provide either bundlePath or binaryPath/dataBase64.")
         }
 
+        let installGeneration = currentLaunchGeneration()
         let (previewKey, output) = await MainActor.run {
             (AppDelegate.shared.emulatorPhone?.key, self.toolOutputs[cleanName])
         }
@@ -5054,10 +5048,11 @@ extension Emulator {
             registered = PreviewToolBuild.recover(cards: cards, package: cleanName, artifact: artifactURL,
                                                   support: context.supportDirectory, history: history)
         }
+        var tracked = false
         if context.verifyProjectInstall || VoiceBuildHistory.isVoiceBuilder(caller: context.caller.rawValue) {
-            let tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
+            tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
                 support: context.supportDirectory, history: history,
-                requiresCheckpoint: VoiceBuildHistory.authoring != nil)
+                requiresCheckpoint: context.verifyProjectInstall || VoiceBuildHistory.authoring != nil)
             if context.verifyProjectInstall && tracked &&
                 (registered?.artifact.standardizedFileURL.path != artifactURL?.standardizedFileURL.path || bundleData != nil) {
                 throw VoiceBuildHistory.Failure.managedBuildRequired
@@ -5088,11 +5083,13 @@ extension Emulator {
         }
 
         // Both transports have acknowledged the payload. Launch is a separate operation.
+        let matched = context.isEmulatorTarget && bundleData == nil &&
+            registered?.matches(package: cleanName, file: artifactURL, binary: binaryData) == true
+        let afterKey = await MainActor.run { AppDelegate.shared.emulatorPhone?.key }
         var installedBuild: PreviewToolBuild?
-        if let registered, context.isEmulatorTarget, bundleData == nil,
-           registered.matches(package: cleanName, file: artifactURL, binary: binaryData),
-           let target = PreviewToolBuild.confirmedTarget(requested: context.caller == .macChat ? context.activePhoneKey : previewKey, before: previewKey,
-               after: await MainActor.run { AppDelegate.shared.emulatorPhone?.key }) {
+        if matched, let registered,
+           let target = PreviewToolBuild.confirmedTarget(requested: context.caller == .macChat ? context.activePhoneKey : previewKey,
+                                                        before: previewKey, after: afterKey) {
             do {
                 try history.recordInstalled(buildID: registered.buildID, device: target)
                 installedBuild = registered
@@ -5128,22 +5125,29 @@ extension Emulator {
         }
 
         var launched = false
+        var launchWarning: String?
         if input.launch {
             do {
                 _ = try await launchApp(name: cleanName)
                 launched = true
+            } catch EmulatorControlError.unavailable(let reason) {
+                // PhoneLink can be offline even though the independent RAM install succeeded.
+                launchWarning = reason
             } catch {
                 throw CapabilityError.internalError("Installed \(resolvedTitle), but its launch was not confirmed: \(error.localizedDescription)")
             }
         }
-        var result: [String: Any] = ["ok": true, "name": cleanName, "method": "vbdl1",
-            "rebooted": false, "launched": launched, "installed": true]
+        if matched, tracked, context.caller == .macChat,
+           PreviewToolBuild.localInstall(requested: context.activePhoneKey, before: previewKey, after: afterKey,
+               sameGuest: !isLaunchCancelled(expectedGen: installGeneration) && ramInspector.isAttached, stagedID: stagedID) {
+            installedBuild = registered
+        }
+        var result = PreviewToolBuild.installResult(package: cleanName, build: installedBuild,
+            launched: launched, launchWarning: launchWarning)
         if context.caller == .ui, let stagedID, retainedSource != nil || artifactURL != nil {
             result["previewDraftID"] = stagedID
         }
-        if let installedBuild {
-            for (key, value) in installedBuild.fields { result[key] = value }
-        } else if context.caller == .macChat {
+        if installedBuild == nil, context.caller == .macChat {
             // An install after a restart, or of an unrelated binary with the
             // same package, cannot manufacture a new card for a known project.
             let file = context.supportDirectory.appendingPathComponent("project-history/catalog.json")
@@ -5378,12 +5382,6 @@ extension Emulator {
                 cont.resume(returning: (proc.terminationStatus, out, err))
             }
         }
-    }
-
-    private static func tailSummary(_ text: String, maxChars: Int = 500) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > maxChars else { return trimmed }
-        return String(trimmed.suffix(maxChars))
     }
 }
 
@@ -6621,6 +6619,10 @@ extension Emulator: PhoneTwinPreviewApplier {
             self.lastTwinApplyAllPersisted = allPersisted
             self.lastTwinUnsupportedApps = unsupportedApps
             self.twinAppliedLaunchGeneration = self.currentLaunchGeneration()
+            // A launch-time inventory request can predate the mirror repair.
+            if !addedOrUpdatedApps.isEmpty || !removedAppNames.isEmpty {
+                AppDelegate.shared.emulatorTenant?.refreshPhoneApps(fresh: true)
+            }
         }
     }
 

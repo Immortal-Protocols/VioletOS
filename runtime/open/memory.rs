@@ -186,6 +186,13 @@ impl Pool {
 pub struct Loaded {
     pub entry: Va,
     pub sp: Va,
+    /// Load bias, linked start and file length of the main executable segment.
+    pub text: Option<(Va, Va, Va)>,
+}
+
+fn text_range(plan: &elf::Plan, layout: Layout) -> Option<(Va, Va, Va)> {
+    let s = plan.segs.iter().find(|s| s.flags & 1 != 0 && plan.entry.checked_sub(s.vaddr).is_some_and(|d| d < s.filesz))?;
+    Some((if plan.pie { layout.pie_base } else { 0 }, s.vaddr, s.filesz))
 }
 
 /// The dynamic loader a program needs (procmgr.rs `interp`).
@@ -1064,7 +1071,7 @@ pub fn load<K, P>(space: &mut Space, _k: &mut K, _p: &mut P, image: &[u8], inter
     if !space.refresh() {
         return Err(LOAD_ERRORS[0]);
     }
-    Ok(Loaded { entry: w[0], sp: w[1] })
+    Ok(Loaded { entry: w[0], sp: w[1], text: text_range(&plan, layout) })
 }
 
 /// Whether a static ELF (`!plan.interp`) from an immutable sealed bundle can
@@ -1197,7 +1204,7 @@ where
     for (start, end, file_page) in backings {
         space.back(start, end, object.clone(), file_page);
     }
-    Ok(Loaded { entry: w[0], sp: w[1] })
+    Ok(Loaded { entry: w[0], sp: w[1], text: text_range(&plan, layout) })
 }
 
 /// AArch64: the A64 signal gate in the trampoline page (abi64.rs), and the

@@ -19,7 +19,7 @@ typedef unsigned char u8;
 
 #define PSTORE_CONSOLE      0xaf000000ul
 #include "../reset_trace.h"
-#define PSTORE_CONSOLE_SIZE FG_TRACE_OFFSET
+#define PSTORE_CONSOLE_SIZE FG_NOTE_OFFSET
 #define PSTORE_SIG          0x43474244u
 
 #ifndef ROOT_PA
@@ -612,6 +612,38 @@ static int cts_tcs_read(u64 spi, u16 cmd, u8 *dst, u32 rlen) {
     for (u32 i = 0; i < rlen; i++) dst[i] = rx[i];
     return (got_crc == exp_crc && rx[rlen] == 0) ? 0 : -3;
 }
+
+#ifdef FOGONA_WLAN_LOADER
+/* The Bluetooth controller's UART (QUPv3 serial engine 3, 0x04a8c000): its pins
+ * and its clock, once, here. Radio then drives the engine with no pin and no
+ * clock controller of its own (bt_uart.rs, which checks the rate it gets).
+ * Pins and pulls: the stock device tree's qupv3_se3_cts/rts/tx/rx. Clock: GCC's
+ * gcc_qupv3_wrap0_s3_clk_src, from GPLL0's even output (300 MHz) by M/N to 16
+ * times 3.2 MHz, or 32 times on an engine older than 2.5, which samples a bit
+ * that often. After fogona_probe_touch_spi, which votes the wrapper's clocks. */
+static void fogona_bluetooth_uart(void) {
+    const u32 version = mmio_r32(0x04ac0004ul);
+    const u32 m = version >= 0x20050000u ? 64u : 128u, n = 375u;
+    mmio_w32(0x01479000ul, mmio_r32(0x01479000ul) | 1u); /* GPLL0 */
+    mmio_w32(0x0141f4dcul, 1u | (2u << 8) | (2u << 12)); /* divide by 1, GPLL0 even, dual edge */
+    mmio_w32(0x0141f4e0ul, m);
+    mmio_w32(0x0141f4e4ul, ~(n - m) & 0xffffu);
+    mmio_w32(0x0141f4e8ul, ~n & 0xffffu);
+    mmio_w32(0x0141f4d8ul, 1u);
+    u32 spins = 0;
+    while ((mmio_r32(0x0141f4d8ul) & 1u) && spins < 100000u) spins++;
+    mmio_w32(0x0147900cul, mmio_r32(0x0147900cul) | 0x23c0u); /* S3, core, core 2x, both AHBs */
+    for (u32 i = 0; i < 100000u && (mmio_r32(0x0141f4d4ul) & 0x80000000u); i++) {}
+    mmio_w32(0x00d08000ul, 0x04u); /* CTS: qup3, no pull */
+    mmio_w32(0x00d09000ul, 0x05u); /* RTS: pull down */
+    mmio_w32(0x00d0a000ul, 0x07u); /* TX: pull up */
+    mmio_w32(0x00d0b000ul, 0x04u); /* RX: no pull */
+    logx("bt: qup_version  ", version);
+    logx("bt: gpll0_user   ", mmio_r32(0x0140000cul)); /* bit 1: the even output is on */
+    logx("bt: clock_cfg    ", ((u64)mmio_r32(0x0141f4d8ul) << 32) | mmio_r32(0x0141f4d4ul));
+    logx("bt: uart_fw      ", mmio_r32(0x04a8c068ul));
+}
+#endif
 
 static void fogona_probe_touch_spi(void) {
     /* 1. Enable all 5 QUPv3 wrap0 + se0 SPI0 GCC clocks (voter 0x0147900c |= 0x7c0). */
@@ -1544,6 +1576,9 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #endif
 #endif
     fogona_probe_touch_spi();
+#ifdef FOGONA_WLAN_LOADER
+    fogona_bluetooth_uart();
+#endif
 #ifdef FOGONA_FP_PROBE
     extern void fogona_fp_probe(void (*)(const char *), void (*)(const char *, u64));
     fogona_fp_probe(log, logx);
@@ -1562,9 +1597,9 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
             want_wlan = 1;
             want_modem = 1;
             u32 dsp_off = wlan->blobs[FG_WLAN_DSP].offset;
-            if (dsp_off < FG_WLAN_FW_BYTES) {
+            if (dsp_off < FG_WLAN_FW_FILES) {
                 wlan_dst = (u8 *)(uintptr_t)(FG_WLAN_FIRMWARE + dsp_off);
-                wlan_cap = FG_WLAN_FW_BYTES - dsp_off;
+                wlan_cap = FG_WLAN_FW_FILES - dsp_off;
             }
         } else {
             log("wlan: loader preparation failed\n");

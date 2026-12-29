@@ -36,7 +36,10 @@ use violet::faceplate::{
 };
 use violet::{Canvas, Fonts};
 
-use super::studio;
+use super::{before, stack::Stack, studio};
+
+/// What it looks like in Studio.
+mod page;
 
 pub const URL: Option<&str> = option_env!("VIOLET_UPDATE_URL");
 const PIECE: usize = 64 << 10;
@@ -56,6 +59,8 @@ pub enum Phase {
     Verifying { done: u32, total: u32 },
     /// Already running the latest signed version advertised by the feed.
     UpToDate(u32),
+    /// The feed has a newer one, and how large it is (bytes). Nothing of it was fetched.
+    Found(u32, u64),
     /// Staged: the next start runs this version.
     Ready(u32),
     Failed(String),
@@ -83,7 +88,7 @@ pub fn refusal(code: u32) -> &'static str {
     }
 }
 
-const TRYING: &str = "You are trying this system. Keep it or restart first, then update";
+const TRYING: &str = "This system is here until you restart. Keep it or restart first, then update";
 /// Why "update manifest" was refused.
 fn not_staged(answer: &str) -> String {
     if answer == violet::TOUCH_THE_PHONE { violet::A_HAND.into() } else { refusal(8).into() }
@@ -450,6 +455,15 @@ pub fn install_from_feed<S: Source>(
     Ok(Outcome::Staged(v))
 }
 
+/// What a look at the feed comes to, without fetching the system it names: a newer version than the one that runs, or the same over
+/// a build of the Mac's.
+fn judge(feed: &Feed, running: Option<u32>, over_the_macs: bool) -> Phase {
+    match running {
+        Some(runs) if feed.version < runs || feed.version == runs && !over_the_macs => Phase::UpToDate(runs),
+        _ => Phase::Found(feed.version, feed.bundle_size),
+    }
+}
+
 /// Run an update session with wakelock protection and guaranteed staging cleanup
 /// on every Ok or Err exit path.
 #[allow(clippy::too_many_arguments)]
@@ -541,8 +555,7 @@ pub enum MacKey {
 }
 
 impl MacKey {
-    /// Its word in the faceplate, and its two lines beside another card in Studio. `before`: the
-    /// system to go back to is the Mac's too.
+    /// Its word. `before`: the system to go back to is the Mac's too.
     fn word(self, before: bool) -> &'static str {
         match self {
             MacKey::Keep => "Keep this system",
@@ -550,15 +563,6 @@ impl MacKey {
             MacKey::GoBack if before => "Go back to your previous build",
             MacKey::GoBack => "Go back to the previous system",
             MacKey::Official => "Return to official VioletOS",
-        }
-    }
-    fn lines(self, before: bool) -> (&'static str, &'static str) {
-        match self {
-            MacKey::Keep => ("Keep this system", "from now on"),
-            MacKey::Restart => ("Go back now", "with a restart"),
-            MacKey::GoBack if before => ("Go back to your", "previous build"),
-            MacKey::GoBack => ("Go back to the", "previous system"),
-            MacKey::Official => ("Return to", "official VioletOS"),
         }
     }
 }
@@ -627,10 +631,23 @@ pub struct App {
     /// back key, 1 Download and install.
     presses: parts::Presses,
     fonts: Typography,
-    /// (9 Dec) How many applications the image carries (/apps/.home), for the build's third part.
-    apps: usize,
-    /// The clock the ring turns on while a part of the build is fetched.
-    born: std::time::Instant,
+    /// Its page in Studio.
+    pub pages: Stack,
+    /// The newest version the phone was told of (Home looks for it), what the Mac installs now, and the phone as it is put together
+    /// meanwhile, with when that was brought on last.
+    newest: Option<u32>,
+    offer: Option<page::Offer>,
+    made: std::cell::OnceCell<std::rc::Rc<std::cell::RefCell<violet::faceplate::made::Made>>>,
+    grew: std::time::Instant,
+    /// Which version is installed, that it is being installed (and not only looked for), and that "Install and restart" was said:
+    /// once it is there, and this page is still looked at, the phone restarts.
+    target: Option<u32>,
+    installs: bool,
+    then_restart: bool,
+    /// What the question on the page is about, when others were heard last, and what the page showed then.
+    asked: Option<page::Act>,
+    heard_at: std::time::Instant,
+    shown: Option<(Phase, Option<page::Offer>, Option<u32>, Option<Option<MacKey>>)>,
 }
 
 impl App {
@@ -653,8 +670,17 @@ impl App {
             cmd_seq: 0,
             presses: parts::Presses::default(),
             fonts: Typography::load(),
-            apps: 0,
-            born: std::time::Instant::now(),
+            pages: Stack::new(),
+            newest: None,
+            offer: None,
+            made: Default::default(),
+            grew: std::time::Instant::now(),
+            target: None,
+            installs: false,
+            then_restart: false,
+            asked: None,
+            heard_at: std::time::Instant::now(),
+            shown: None,
         }
     }
     /// An update is staged: the next start runs it.
@@ -674,7 +700,10 @@ impl App {
         // (the page is seen anew: a key held as it went is at rest)
         self.presses.clear();
         self.look(&mut |line| violet::sys(line));
-        self.apps = std::fs::read_to_string("/apps/.home").unwrap_or_default().lines().filter(|l| !l.split('\t').next().unwrap_or("").trim().is_empty()).count();
+        self.pages = Stack::new();
+        (self.then_restart, self.asked, self.shown) = (false, None, None);
+        self.newest = violet::sys("get top.update").trim().parse().ok();
+        self.offer = page::Offer::read(&violet::sys("get agent.offer"));
         // A check with no update staged still says which version runs.
         self.system = field(&violet::sys("update check"), "system");
         println!("settings: updates, system={:?} {} custom={:?}", self.system, self.slot, self.custom_build);
@@ -710,10 +739,11 @@ impl App {
     }
     /// The page is open: a system on trial turns into one that is kept, and only then does the
     /// Agent say it is the Mac's. Looked at again until both are known.
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) -> bool {
         if self.looked.elapsed() >= LOOK_EVERY && !self.animating() && self.unsettled() {
             self.look(&mut |line| violet::sys(line));
         }
+        studio::on() && self.tick_studio()
     }
     fn unsettled(&self) -> bool {
         self.trial || !self.whole()
@@ -727,22 +757,41 @@ impl App {
     }
     /// A key on its way down or back: it needs every frame until it rests.
     pub fn moving(&self) -> bool {
-        self.presses.moving()
+        self.presses.moving() || studio::on() && self.pages.moving()
     }
-    /// Asked as a key is tapped: the last touch did not come from a computer on the cable. Else
-    /// the page says so until a hand's tap counts again, or one taps.
+    /// Surface a direct-command refusal without blocking another tap.
     fn by_hand(&self, key: Option<MacKey>) -> bool {
         self.heard(key, &violet::sys("update hand"))
     }
     fn heard(&self, key: Option<MacKey>, answer: &str) -> bool {
         let by_hand = answer != violet::TOUCH_THE_PHONE;
-        *self.tapped.lock().unwrap() = (!by_hand).then(|| (key, std::time::Instant::now() + violet::hand_wait()));
+        *self.tapped.lock().unwrap() = (!by_hand).then(|| (key, std::time::Instant::now() + violet::HAND_NOTICE));
         by_hand
     }
     /// The key a computer tapped, while the system refuses it.
     fn tapped(&self) -> Option<Option<MacKey>> {
         self.tapped.lock().unwrap().filter(|(_, until)| std::time::Instant::now() < *until).map(|(key, _)| key)
     }
+    /// Is there a newer one? The feed is read, and nothing else.
+    pub fn check(&mut self) {
+        let Some(url) = URL else { return };
+        if !is_feed_url(url) {
+            return self.start();
+        }
+        if self.animating() || self.trying.is_some() {
+            return;
+        }
+        *self.phase.lock().unwrap() = Phase::Checking;
+        let (phase, running, over_the_macs) = (self.phase.clone(), self.system, self.whole());
+        std::thread::spawn(move || {
+            let clock_set = violet::time::network_time().is_some();
+            let found = crate::fetch::fetch_small(url).map_err(|e| format_download_error(&e, clock_set)).and_then(|bytes| parse_feed(&bytes));
+            let to = found.map_or_else(Phase::Failed, |feed| judge(&feed, running, over_the_macs));
+            println!("settings: looked for an update: {to:?}");
+            *phase.lock().unwrap() = to;
+        });
+    }
+
     pub fn start(&mut self) {
         let Some(url) = URL else { return };
         if self.animating() || self.trying.is_some() {
@@ -781,7 +830,7 @@ impl App {
                         // (Home shows one no newer than this system only when told it is meant)
                         let _ = violet::sys(&format!("set ui.update ready|{v}{}", if over_the_macs { "|again" } else { "" }));
                     }
-                    Phase::Idle | Phase::UpToDate(_) | Phase::Failed(_) => {
+                    Phase::Idle | Phase::UpToDate(_) | Phase::Failed(_) | Phase::Found(..) => {
                         let _ = violet::sys("set ui.update -");
                     }
                     _ => {}
@@ -815,7 +864,7 @@ impl App {
                 Err(e) => {
                     println!("settings: update failed: {e}");
                     if e == violet::A_HAND {
-                        *tapped.lock().unwrap() = Some((None, std::time::Instant::now() + violet::hand_wait()));
+                        *tapped.lock().unwrap() = Some((None, std::time::Instant::now() + violet::HAND_NOTICE));
                         set(Phase::Idle);
                     } else {
                         set(Phase::Failed(e));
@@ -830,9 +879,9 @@ impl App {
     fn plan(&self, phase: &Phase) -> (f32, Option<f32>, f32, f32, Option<f32>) {
         let f = &self.fonts;
         let gap = layout::STACK_LG;
-        let mut y = if studio::on() { studio::PAGE_TOP } else { parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD };
-        let list = y + studio::label_top() + parts::caption_style().line + layout::STACK_SM;
-        y = list + studio::list_height_any(f, &self.rows()) + gap;
+        let mut y = parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD;
+        let list = y + parts::caption_style().line + layout::STACK_SM;
+        y = list + before::list_height(f, &self.rows()) + gap;
         let bar = matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } | Phase::Ready(_)).then_some(y);
         if bar.is_some() {
             y += BAR + layout::STACK_MD;
@@ -854,7 +903,7 @@ impl App {
         }
         match (self.trying, phase) {
             (Some(true), Phase::Failed(_)) | (None, _) => line_of(phase),
-            (Some(true), _) => ("You are trying this system".into(), false),
+            (Some(true), _) => ("This system is here until you restart".into(), false),
             (Some(false), _) => ("Making sure it runs well".into(), false),
         }
     }
@@ -865,52 +914,42 @@ impl App {
 
     fn rows(&self) -> Vec<Row> {
         let version = Row::new("VioletOS").value(self.system.map_or(String::new(), |v| format!("version {v}")));
-        let slot = if self.trying.is_some() { Row::new(self.slot.clone()).caption("trying it") } else if self.trial { Row::new(self.slot.clone()).caption("still on trial") } else { Row::new(self.slot.clone()) };
+        let slot = if self.trying.is_some() { Row::new(self.slot.clone()).caption("until you restart") } else if self.trial { Row::new(self.slot.clone()).caption("still on trial") } else { Row::new(self.slot.clone()) };
         if self.slot.is_empty() { vec![version] } else { vec![version, slot] }
     }
 
     fn on_key(&self, x: f32, y: f32) -> bool {
-        if studio::on() {
-            // (nor is it a key while it speaks of another one: the finger was meant for that)
-            if self.trying.is_some() || matches!(self.tapped(), Some(Some(_))) {
-                return false;
-            }
-            let phase = self.phase();
-            let has_custom = self.custom_build.is_some();
-            let (top, h) = build::card(&self.fonts, &build::card_words(&phase, URL.is_some()).1, has_custom);
-            return build::pressable(&phase, URL.is_some()) && (studio::X..studio::X + studio::W).contains(&x) && (top..top + h).contains(&y);
-        }
         let Some(top) = self.plan(&self.phase()).4 else { return false };
         (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= top && y < top + key_h()
     }
 
-    /// The keys for the Mac's build or the one being tried, and where they are.
-    fn mac_keys(&self) -> Vec<(MacKey, (f32, f32, f32, f32))> {
-        let keys: &[MacKey] = match (self.trying, &self.custom_build) {
+    /// The keys for the Mac's build or the one being tried.
+    fn keys(&self) -> &'static [MacKey] {
+        match (self.trying, &self.custom_build) {
             (Some(true), _) => &[MacKey::Keep, MacKey::Restart],
             (_, None) => &[],
             (_, Some(custom)) => {
-                // (without a server only a cable brings the official system over the Mac's: Studio's
-                // card says so where nothing else stands)
+                // (without a server only a cable brings the official system over the Mac's)
                 let official = !custom.whole() || URL.is_some();
                 match (self.can_back && !self.ready(), official) {
                     (true, true) => &[MacKey::GoBack, MacKey::Official],
                     (true, false) => &[MacKey::GoBack],
-                    (false, false) if !studio::on() => &[],
+                    (false, false) => &[],
                     _ => &[MacKey::Official],
                 }
             }
-        };
-        if studio::on() {
-            return keys.iter().copied().zip(build::custom_cards(keys.len())).collect();
         }
+    }
+    /// The same, and where they are.
+    fn mac_keys(&self) -> Vec<(MacKey, (f32, f32, f32, f32))> {
+        let keys = self.keys();
         let (_, _, _, note, key) = self.plan(&self.phase());
         let base = if let Some(ky) = key {
             ky + key_h() + layout::STACK_LG
         } else {
             note + parts::note_height(&self.fonts, self.note(), FULL) + layout::STACK_LG
         };
-        let row = self.custom_build.as_ref().map_or(0.0, |custom| parts::caption_style().line + layout::STACK_SM + studio::list_height_any(&self.fonts, &[mac_row(custom)]) + layout::STACK_SM);
+        let row = self.custom_build.as_ref().map_or(0.0, |custom| parts::caption_style().line + layout::STACK_SM + before::list_height(&self.fonts, &[mac_row(custom)]) + layout::STACK_SM);
         keys.iter().enumerate().map(|(i, k)| (*k, (layout::MARGIN, base + row + i as f32 * (key_h() + layout::STACK_SM), FULL, key_h()))).collect()
     }
 
@@ -940,7 +979,7 @@ impl App {
                 Err(why) => {
                     println!("settings: {why}");
                     if why == violet::A_HAND {
-                        *tapped.lock().unwrap() = Some((Some(if keep { MacKey::Keep } else { MacKey::GoBack }), std::time::Instant::now() + violet::hand_wait()));
+                        *tapped.lock().unwrap() = Some((Some(if keep { MacKey::Keep } else { MacKey::GoBack }), std::time::Instant::now() + violet::HAND_NOTICE));
                     } else {
                         *phase.lock().unwrap() = Phase::Failed(why.into());
                     }
@@ -976,13 +1015,30 @@ impl App {
             println!("settings: power reboot fallback power off -> {fallback}");
         }
     }
-    pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
+    /// One of the keys for the Mac's build, or for the one being tried.
+    fn mac(&mut self, key: MacKey) {
+        match key {
+            // (one rule for these keys, though a computer may restart the phone anyway)
+            MacKey::Keep | MacKey::Restart | MacKey::GoBack if !self.by_hand(Some(key)) => {}
+            MacKey::Keep => self.ask_display(true),
+            MacKey::Restart => self.restart(),
+            MacKey::GoBack => self.ask_display(false),
+            MacKey::Official if self.whole() => self.start(),
+            MacKey::Official => self.revert_custom_os(),
+        }
+    }
+
+    /// `t_us`: when the touch was sampled (`Event::t_us`).
+    pub fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64) {
+        if studio::on() {
+            return self.touch_studio(kind, x, y, t_us);
+        }
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.on_key(x, y) && !self.busy();
                 self.mac_pressed = self.on_mac_key(x, y);
-                self.back = studio::back_hit_any(x, y);
+                self.back = parts::back_hit(x, y);
                 // Download and install (strong) and the back key (square) are felt as they go down
                 if self.pressed || self.mac_pressed.is_some() || self.back {
                     violet::faceplate::feel::haptic("press");
@@ -991,10 +1047,10 @@ impl App {
             TOUCH_MOVE => {
                 self.pressed &= self.on_key(x, y);
                 self.mac_pressed = self.mac_pressed.filter(|k| self.on_mac_key(x, y) == Some(*k));
-                self.back &= studio::back_hit_any(x, y);
+                self.back &= parts::back_hit(x, y);
             }
             TOUCH_UP => {
-                if self.back && studio::back_hit_any(x, y) && !self.busy() {
+                if self.back && parts::back_hit(x, y) && !self.busy() {
                     self.exit = true;
                 } else if self.pressed && self.on_key(x, y) {
                     if matches!(self.phase(), Phase::Ready(_)) {
@@ -1003,15 +1059,7 @@ impl App {
                         self.start();
                     }
                 } else if let Some(key) = self.mac_pressed.filter(|k| self.on_mac_key(x, y) == Some(*k)) {
-                    match key {
-                        // (one rule for these keys, though a computer may restart the phone anyway)
-                        MacKey::Keep | MacKey::Restart | MacKey::GoBack if !self.by_hand(Some(key)) => {}
-                        MacKey::Keep => self.ask_display(true),
-                        MacKey::Restart => self.restart(),
-                        MacKey::GoBack => self.ask_display(false),
-                        MacKey::Official if self.whole() => self.start(),
-                        MacKey::Official => self.revert_custom_os(),
-                    }
+                    self.mac(key);
                 }
                 self.pressed = false;
                 self.mac_pressed = None;
@@ -1024,47 +1072,30 @@ impl App {
     /// Not busy downloading or installing: the left edge draws it back to the menu (as its
     /// back key does).
     pub fn at_top(&self) -> bool {
-        !self.busy()
+        // (in Studio it goes on while one looks at something else: the phone's top edge says how far it is)
+        if studio::on() { !self.pages.asks() } else { !self.busy() }
     }
 
     /// A finger that was this page's draws the page back now: nothing it touched is pressed.
     pub fn cancel_touch(&mut self) {
+        self.pages.cancel();
         self.pressed = false;
         self.mac_pressed = None;
         self.back = false;
     }
 
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
+        if studio::on() {
+            return self.draw_studio(c);
+        }
         let f = &self.fonts;
         let phase = self.phase();
-        if studio::on() {
-            // (9 Dec) in Studio the page is the build of the system the phone runs
-            parts::ground(c);
-            studio::head(c, f, "Updates", self.back, self.presses.travel(0, self.back));
-            build::draw(
-                c,
-                f,
-                &phase,
-                self.system,
-                self.apps,
-                URL.is_some(),
-                self.pressed,
-                self.custom_build.as_ref(),
-                self.trying,
-                self.tapped(),
-                &self.mac_keys(),
-                self.mac_pressed,
-                self.born.elapsed().as_secs_f64(),
-            );
-            fp::home_indicator(c);
-            return;
-        }
         parts::ground(c);
-        studio::head(c, f, "Updates", self.back, self.presses.travel(0, self.back));
+        before::head(c, f, "Updates", self.back, self.presses.travel(0, self.back));
         let x = layout::MARGIN;
         let (list, bar, line, note, key) = self.plan(&phase);
-        studio::label_any(c, f, "This system", x, list - parts::caption_style().line - layout::STACK_SM);
-        studio::list_any(c, f, x, list, &self.rows(), None);
+        before::label(c, f, "This system", x, list - parts::caption_style().line - layout::STACK_SM);
+        before::list(c, f, x, list, &self.rows(), None);
         let g = fp::g();
         if let Some(y) = bar {
             // fp-progress lg: level while it downloads (to 80) and verifies (80 to 100), full and
@@ -1088,15 +1119,7 @@ impl App {
             f.label(c, fp::t().label, l, x + layout::PAD, line + i as f32 * fp::t().label.line, if fault { g.fault } else { g.ink_2 });
         }
         parts::note(c, f, self.note(), x, note, FULL);
-        if let (Some(y), true) = (key, studio::on()) {
-            // (Studio: the key at the end of the body is the black one, 63 high, its picture before its word)
-            let h = key_h();
-            let busy = self.busy();
-            fp::studio::key(c, f, x, y, FULL, h, if busy { "" } else { "Download and install" }, true, self.pressed, if busy { 0.0 } else { 20.0 }, |c, mx, my, side, ink| fp::icon(c, "download", mx, my, side, ink));
-            if busy {
-                super::faceplate::spinner(c, x + FULL / 2.0, y + h / 2.0, fp::tokens::size::ICON_MD, fp::studio::ON_KEY, fp::studio::KEY);
-            }
-        } else if let Some(y) = key {
+        if let Some(y) = key {
             let h = fp::look().key;
             if self.busy() {
                 // loading: the key keeps its tone and shows only the spinner
@@ -1115,8 +1138,8 @@ impl App {
             } else {
                 note + parts::note_height(f, self.note(), FULL) + layout::STACK_LG
             };
-            studio::label_any(c, f, "From your Mac", x, base);
-            studio::list_any(c, f, x, base + parts::caption_style().line + layout::STACK_SM, &[mac_row(cb)], None);
+            before::label(c, f, "From your Mac", x, base);
+            before::list(c, f, x, base + parts::caption_style().line + layout::STACK_SM, &[mac_row(cb)], None);
         }
         let before = self.custom_build.as_ref().is_some_and(|b| b.before);
         for (key, (kx, ky, w, h)) in self.mac_keys() {
@@ -1133,11 +1156,7 @@ fn mac_row(build: &CustomBuild) -> Row {
 
 /// The height of the key the page is for (in Studio the black key of 63).
 fn key_h() -> f32 {
-    if studio::on() {
-        studio::KEY_H
-    } else {
-        fp::look().key
-    }
+    fp::look().key
 }
 
 /// fp-progress size lg: 12 high (handoff/screens/updates-downloading.json).
@@ -1154,381 +1173,12 @@ fn line_of(phase: &Phase) -> (String, bool) {
         Phase::Downloading { done, total } => (format!("Downloading\u{2026} {}%", (done * 80 / (*total).max(1)).min(80)), false),
         Phase::Verifying { done, total } => (format!("Verifying\u{2026} {}%", (80 + u64::from(*done) * 20 / u64::from(*total).max(1)).min(99)), false),
         Phase::UpToDate(v) => (format!("VioletOS version {v} is up to date"), false),
+        Phase::Found(v, _) => (format!("VioletOS version {v} is there"), false),
         Phase::Ready(v) => (format!("Version {v} is ready. Tap to restart."), false),
         Phase::Failed(e) => (e.clone(), true),
     }
 }
 
-/// (9 Dec, faceplate 7858068: handset.js `updates` in Studio, os/looks.css `.hs-build`, `.hs-step`,
-/// `.hs-done`, `interactions.updates`; reference owner-settings-updates) Settings › Updates in
-/// Studio, the website's Build screen made the phone's page: the version as the page's figure,
-/// the four parts of a build as rows 86 high (9 Dec: Settings' one rule, 14/20, 26 in), each a black disc with a white tick when done, a
-/// turning ring while it is fetched, a grey disc while it waits; at the foot the black card that
-/// says where the phone stands. What it shows is the update's own state (`Phase`): a download
-/// fills the first four fifths of the parts, the check of what came the last fifth.
-mod build {
-    use super::{line_of, tapped_lines, CustomBuild, MacKey, Phase};
-    use crate::studio;
-    use violet::faceplate::{self as fp, interactions, studio as st, Style, Typography};
-    use violet::{Canvas, Color, Rect};
-
-    /// The figure's block (`.st-cellfig`), then 24, the parts, 24, the card. (9 Dec, the owner:
-    /// "the containers don't follow consistent padding": a part and the card are rows of
-    /// Settings, 86 high with their two lines, every line one line.)
-    const STEP_H: f32 = studio::ROW_TWO;
-    const STEP_H_COMPACT: f32 = 66.0;
-    const CARD_H: f32 = studio::ROW_TWO;
-    const CARD_H_COMPACT: f32 = 74.0;
-    const CUSTOM_H: f32 = 76.0;
-    const STACK: f32 = 24.0;
-    const STACK_COMPACT: f32 = 14.0;
-    /// A part's words 26 in, its disc 26 from its end; the card's disc 26 in, its words 18 after it.
-    const STEP_IN: f32 = 26.0;
-    const STEP_END: f32 = 26.0;
-    const DISC: f32 = 32.0;
-    const CARD_IN: f32 = 26.0;
-    const CARD_DISC: f32 = 40.0;
-    const CARD_GAP: f32 = 18.0;
-    const RING: f32 = 28.0;
-    /// The grey of a part that waits (#E0E0E0), the card's second line (white at .64).
-    const WAITS: Color = 0xFFE0E0E0;
-    const CARD_SOFT: Color = 0xA3FFFFFF;
-    const WHITE: Color = 0xFFFF_FFFF;
-    const WHITE_PRESSED: Color = 0xFFF2_F2F2;
-    const DASH_INK: Color = 0xFF22_2222;
-
-    fn stack(has_custom: bool) -> f32 {
-        if has_custom { STACK_COMPACT } else { STACK }
-    }
-
-    fn step_h(has_custom: bool) -> f32 {
-        if has_custom { STEP_H_COMPACT } else { STEP_H }
-    }
-
-    fn steps_top(has_custom: bool) -> f32 {
-        studio::PAGE_TOP + studio::FIGURE_H + stack(has_custom)
-    }
-
-    fn card_top(has_custom: bool) -> f32 {
-        steps_top(has_custom) + 4.0 * step_h(has_custom) + 3.0 * studio::seam() + stack(has_custom)
-    }
-
-    /// The cards for the Mac's build, `n` in one row: x, top, width and height.
-    pub fn custom_cards(n: usize) -> Vec<(f32, f32, f32, f32)> {
-        let top = card_top(true) + CARD_H_COMPACT + STACK_COMPACT;
-        let w = (studio::W - (n as f32 - 1.0) * studio::seam()) / n as f32;
-        (0..n).map(|i| (studio::X + i as f32 * (w + studio::seam()), top, w, CUSTOM_H)).collect()
-    }
-
-    /// A part's name and what it is (14/20, the soft ink): -0.12 px of tracking.
-    fn name_style() -> Style {
-        Style { tracking_em: -0.12 / 14.0, ..st::text_style() }
-    }
-
-    fn what_style() -> Style {
-        Style { tracking_em: -0.12 / 14.0, ..st::text_style() }
-    }
-
-    /// The card's first line and its second (14/20: one size of type, as every row).
-    fn title_style() -> Style {
-        Style { tracking_em: -0.12 / 14.0, ..st::text_style() }
-    }
-
-    fn card_w() -> f32 {
-        studio::W - 2.0 * CARD_IN - CARD_DISC - CARD_GAP
-    }
-
-    /// How far the build has come, 0 to 1, and whether something is being fetched.
-    fn progress(phase: &Phase) -> (f32, bool) {
-        match phase {
-            Phase::Checking => (0.0, true),
-            Phase::Downloading { done, total } => (*done as f32 / (*total).max(1) as f32 * 0.8, true),
-            Phase::Verifying { done, total } => (0.8 + *done as f32 / (*total).max(1) as f32 * 0.2, true),
-            Phase::Ready(_) => (1.0, false),
-            _ => (0.0, false),
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    pub enum Step {
-        Done,
-        Busy,
-        Waits,
-    }
-
-    /// Each part's state: all done when nothing is fetched (the system on the phone was built
-    /// whole), else done up to the one being fetched, which turns, the rest waiting.
-    pub fn steps(phase: &Phase) -> [Step; 4] {
-        let (k, busy) = progress(phase);
-        let at = ((k * 4.0).floor() as usize).min(3);
-        std::array::from_fn(|j| if !busy || j < at { Step::Done } else if j == at { Step::Busy } else { Step::Waits })
-    }
-
-    /// The card's two lines, and its disc: a tick (done or ready), the ring (fetching), the
-    /// download arrow (nothing asked yet: the card is the key that asks).
-    pub fn card_words(phase: &Phase, server: bool) -> (&'static str, String, &'static str) {
-        match phase {
-            Phase::Ready(v) => ("Tap to restart", format!("Version {v} is ready to start"), "tick"),
-            Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } => ("", "the phone keeps working meanwhile".into(), "ring"),
-            Phase::Failed(e) if e == super::UPDATE_STORAGE_UNAVAILABLE =>
-                ("Update storage unavailable", "Connect to a Mac for repair".into(), "download"),
-            Phase::Failed(e) => ("Not updated", e.clone(), "download"),
-            Phase::Idle if server => ("Download and install", "Violet OS, installed on this phone".into(), "download"),
-            _ => ("Up to date", "Violet OS, installed on this phone".into(), "tick"),
-        }
-    }
-
-    /// The same of a system being tried, which `runs` well or is not known to yet.
-    fn trying_words(phase: &Phase, runs: bool) -> (&'static str, String, &'static str) {
-        match phase {
-            _ if !runs => ("Making sure it runs well", "The next restart goes back".into(), "ring"),
-            Phase::Failed(e) => ("Not kept", e.clone(), "tick"),
-            _ => ("The next restart goes back", "Files you change stay".into(), "tick"),
-        }
-    }
-
-    /// The card is the key that asks for an update (when there is a server and nothing is on its
-    /// way) or restarts into a staged update once ready.
-    pub fn pressable(phase: &Phase, server: bool) -> bool {
-        matches!(phase, Phase::Ready(_))
-            || (server && !matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. }))
-    }
-
-    /// The card's second line: one line, cut with "…" (a pill never grows).
-    fn lines(f: &Typography, second: &str) -> Vec<String> {
-        vec![fp::parts::one_line_text(f, what_style(), second, card_w())]
-    }
-
-    /// The card's top and height: a row's, 86 (or 74 when the lower personal build row is also shown).
-    pub fn card(_f: &Typography, _second: &str, has_custom: bool) -> (f32, f32) {
-        (card_top(has_custom), if has_custom { CARD_H_COMPACT } else { CARD_H })
-    }
-
-    fn draw_dashed_rect(cv: &mut Canvas, r: Rect, ink: Color) {
-        let s = fp::SCALE;
-        let stroke = (1.5 * s).max(1.5);
-        let inset = stroke * 0.5 + 0.5;
-        let x0 = r.x0 as f32 + inset;
-        let y0 = r.y0 as f32 + inset;
-        let x1 = r.x1 as f32 - inset;
-        let y1 = r.y1 as f32 - inset;
-        let rad = (st::ROW_RADIUS * s).min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
-        let dash = 5.0 * s;
-        let gap = 4.0 * s;
-        let seg = |cv: &mut Canvas, ax: f32, ay: f32, bx: f32, by: f32| {
-            let dx = bx - ax;
-            let dy = by - ay;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len < 0.5 {
-                return;
-            }
-            let (ux, uy) = (dx / len, dy / len);
-            let mut t = 0.0;
-            while t < len {
-                let end = (t + dash).min(len);
-                cv.line(ax + ux * t, ay + uy * t, ax + ux * end, ay + uy * end, stroke, ink);
-                t += dash + gap;
-            }
-        };
-        seg(cv, x0 + rad, y0, x1 - rad, y0);
-        seg(cv, x1, y0 + rad, x1, y1 - rad);
-        seg(cv, x1 - rad, y1, x0 + rad, y1);
-        seg(cv, x0, y1 - rad, x0, y0 + rad);
-        // two dashes round each corner, as on Home's card for the Mac's offer
-        for (cx, cy, quarter) in [(x1 - rad, y1 - rad, 0.0), (x0 + rad, y1 - rad, 1.0), (x0 + rad, y0 + rad, 2.0), (x1 - rad, y0 + rad, 3.0)] {
-            let at = |f: f32| {
-                let a = (quarter + f) * std::f32::consts::FRAC_PI_2;
-                (cx + rad * a.cos(), cy + rad * a.sin())
-            };
-            for (from, to) in [(0.08, 0.26), (0.26, 0.44), (0.56, 0.74), (0.74, 0.92)] {
-                let (a, b) = (at(from), at(to));
-                cv.line(a.0, a.1, b.0, b.1, stroke, ink);
-            }
-        }
-    }
-
-    /// The tick of a done part: the design's path M6.5 12.5 l3.5 3.5 7.5-8 in a box of 18 (of 24),
-    /// 2.2 of the box's units thick.
-    fn tick(cv: &mut Canvas, cx: f32, cy: f32, ink: Color) {
-        let s = fp::SCALE;
-        let k = 18.0 / 24.0;
-        let p = |x: f32, y: f32| ((cx - 9.0 + x * k) * s, (cy - 9.0 + y * k) * s);
-        let (a, b, c) = (p(6.5, 12.5), p(10.0, 16.0), p(17.5, 8.0));
-        let w = 2.2 * k * s;
-        cv.line(a.0, a.1, b.0, b.1, w, ink);
-        cv.line(b.0, b.1, c.0, c.1, w, ink);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(
-        cv: &mut Canvas,
-        f: &Typography,
-        phase: &Phase,
-        system: Option<u32>,
-        apps: usize,
-        server: bool,
-        pressed: bool,
-        custom_build: Option<&CustomBuild>,
-        trying: Option<bool>,
-        tapped: Option<Option<MacKey>>,
-        mac_keys: &[(MacKey, (f32, f32, f32, f32))],
-        mac_pressed: Option<MacKey>,
-        t: f64,
-    ) {
-        let s = fp::SCALE;
-        let has_custom = custom_build.is_some() || trying.is_some();
-        let busy = progress(phase).1;
-        let version = match phase {
-            Phase::Ready(v) | Phase::UpToDate(v) => v.to_string(),
-            _ => system.map_or("\u{2013}".into(), |v| v.to_string()),
-        };
-        let whole = custom_build.filter(|b| b.whole() && !busy && !matches!(phase, Phase::Ready(_)));
-        let from = whole.map(|b| b.heading());
-        let say = if trying.is_some() { "You are trying this system" } else if let Some(from) = &from { from.as_str() } else if busy { "building the next Violet OS from its source" } else { "Violet OS, built from its source" };
-        studio::figure(cv, f, studio::PAGE_TOP, &version, "", say);
-        // the four parts
-        let states = steps(phase);
-        let (x, w) = (studio::X, studio::W);
-        let sh = step_h(has_custom);
-        let st_top = steps_top(has_custom);
-        for (j, [name, what]) in interactions::updates::STEPS.iter().enumerate() {
-            let top = st_top + j as f32 * (sh + studio::seam());
-            st::tile(cv, x, top, w, sh, st::TILE);
-            let what = what.replace("{apps}", &apps.to_string());
-            let words = top + (sh - 40.0) / 2.0;
-            let room = w - STEP_IN - STEP_END - DISC - 12.0;
-            fp::parts::one_line(cv, f, name_style(), name, x + STEP_IN, words, room, st::INK);
-            fp::parts::one_line(cv, f, what_style(), &what, x + STEP_IN, words + 20.0, room, st::SOFT);
-            let (cx, cy) = (x + w - STEP_END - DISC / 2.0, top + sh / 2.0);
-            match states[j] {
-                Step::Done => {
-                    cv.circle(cx * s, cy * s, DISC / 2.0 * s, st::KEY);
-                    tick(cv, cx, cy, st::ON_KEY);
-                }
-                Step::Busy => fp::ring::draw(cv, cx, cy, RING, fp::ring::Mode::Load, t, st::INK),
-                Step::Waits => cv.circle(cx * s, cy * s, DISC / 2.0 * s, WAITS),
-            }
-        }
-        // the card at the foot
-        let said = tapped.map(tapped_lines);
-        let (first, second, mark) = match whole {
-            _ if said.is_some() => {
-                let (first, second) = said.unwrap_or_default();
-                // (the arrow only where the card itself is the key)
-                (first, second.into(), if tapped == Some(None) { "download" } else { "tick" })
-            }
-            _ if trying.is_some() => trying_words(phase, trying == Some(true)),
-            Some(_) if server && *phase == Phase::Idle => ("Download and install", "official VioletOS over your build".into(), "download"),
-            Some(b) if *phase == Phase::Idle => ("Installed", b.title.clone(), "tick"),
-            _ => card_words(phase, server),
-        };
-        let first = if first.is_empty() { line_of(phase).0 } else { first.to_string() };
-        let (top, h) = card(f, &second, has_custom);
-        let down = pressed && trying.is_none() && pressable(phase, server);
-        cv.round_rect(st::rect(x, top, w, h), st::ROW_RADIUS * s, if down { st::KEY_PRESSED } else { st::KEY });
-        let (cx, cy) = (x + CARD_IN + CARD_DISC / 2.0, top + h / 2.0);
-        match mark {
-            "ring" => fp::ring::draw(cv, cx, cy, RING, fp::ring::Mode::Load, t, st::ON_KEY),
-            _ => {
-                cv.circle(cx * s, cy * s, CARD_DISC / 2.0 * s, st::ON_KEY);
-                if mark == "tick" {
-                    tick(cv, cx, cy, st::INK);
-                } else {
-                    fp::icon(cv, "download", cx - 9.0, cy - 9.0, 18.0, st::INK);
-                }
-            }
-        }
-        let tx = x + CARD_IN + CARD_DISC + CARD_GAP;
-        let rows = lines(f, &second);
-        let words = top + (h - 20.0 - 20.0 * rows.len() as f32) / 2.0;
-        fp::parts::clip(cv, f, title_style(), &first, tx, words, card_w(), st::ON_KEY);
-        for (i, line) in rows.iter().enumerate() {
-            f.label(cv, what_style(), line, tx, words + 20.0 + 20.0 * i as f32, CARD_SOFT);
-        }
-        // Separate lower personal Mac build status + revert action (never mixed into Official VioletOS vN)
-        let before = custom_build.is_some_and(|b| b.before);
-        let heading = custom_build.map(CustomBuild::heading).unwrap_or_default();
-        for &(key, (kx, ky, kw, kh)) in mac_keys {
-            let cr = st::rect(kx, ky, kw, kh);
-            cv.round_rect(cr, st::ROW_RADIUS * s, if mac_pressed == Some(key) { WHITE_PRESSED } else { WHITE });
-            draw_dashed_rect(cv, cr, DASH_INK);
-            let (first, second) = match key {
-                _ if mac_keys.len() > 1 => key.lines(before),
-                MacKey::Official if custom_build.is_some_and(CustomBuild::whole) && !server => ("Official VioletOS", "comes over USB from your Mac"),
-                _ => (heading.as_str(), key.word(before)),
-            };
-            let (inset, wy) = (if mac_keys.len() > 1 { 20.0 } else { STEP_IN }, ky + (kh - 40.0) / 2.0);
-            fp::parts::one_line(cv, f, name_style(), first, kx + inset, wy, kw - 2.0 * inset, st::INK);
-            fp::parts::one_line(cv, f, what_style(), second, kx + inset, wy + 20.0, kw - 2.0 * inset, st::SOFT);
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn a_dashed_key_has_its_corners() {
-            let mut cv = Canvas::new(360, 160);
-            let all = cv.bounds();
-            cv.fill(all, WHITE);
-            draw_dashed_rect(&mut cv, all, DASH_INK);
-            let corner = (st::ROW_RADIUS * fp::SCALE) as i32;
-            for (x, y) in [(0, 0), (360 - corner, 0), (0, 160 - corner), (360 - corner, 160 - corner)] {
-                let inked = (y..y + corner).flat_map(|y| (x..x + corner).map(move |x| (x, y))).filter(|(x, y)| cv.px[(y * 360 + x) as usize] & 0xff < 0x80).count();
-                assert!(inked > corner as usize, "{x},{y}: {inked}");
-            }
-        }
-
-        #[test]
-        fn the_parts_follow_the_update() {
-            use Step::*;
-            assert_eq!(steps(&Phase::Idle), [Done; 4]);
-            assert_eq!(steps(&Phase::Checking), [Busy, Waits, Waits, Waits]);
-            assert_eq!(steps(&Phase::Downloading { done: 1, total: 2 }), [Done, Busy, Waits, Waits]);
-            assert_eq!(steps(&Phase::Verifying { done: 1, total: 2 }), [Done, Done, Done, Busy]);
-            assert_eq!(steps(&Phase::Ready(3)), [Done; 4]);
-        }
-
-        #[test]
-        fn what_is_said_of_a_try_fits() {
-            let _look = fp::look::hold_worn();
-            fp::look::wear(fp::look::settings_from(&[("look", "Studio"), ("form", "studio"), ("theme", "studio")]));
-            let f = Typography::load();
-            for words in [trying_words(&Phase::Idle, false), trying_words(&Phase::Idle, true), trying_words(&Phase::Failed("The phone cannot keep it now".into()), true)] {
-                assert!(f.width(title_style(), words.0) <= card_w() && f.width(what_style(), &words.1) <= card_w(), "{words:?}");
-            }
-            let (_, _, w, _) = custom_cards(2)[0];
-            for key in [MacKey::Keep, MacKey::Restart] {
-                let (a, b) = key.lines(false);
-                assert!(f.width(name_style(), a) <= w - 40.0 && f.width(what_style(), b) <= w - 40.0, "{a} {b}");
-            }
-        }
-
-        #[test]
-        fn the_card_says_where_the_phone_stands() {
-            let _look = fp::look::hold_worn();
-            fp::look::wear(fp::look::settings_from(&[("look", "Studio"), ("form", "studio"), ("theme", "studio")]));
-            let failed = Phase::Failed(super::super::UPDATE_STORAGE_UNAVAILABLE.into());
-            let (title, hint, _) = card_words(&failed, true);
-            assert_eq!(title, "Update storage unavailable");
-            assert_eq!(hint, "Connect to a Mac for repair");
-            // the last touch came from a computer: both lines whole, whichever key it was
-            let f = Typography::load();
-            for key in [None, Some(MacKey::Keep), Some(MacKey::Restart), Some(MacKey::GoBack)] {
-                let (title, line) = tapped_lines(key);
-                assert!(f.width(title_style(), title) <= card_w() && f.width(what_style(), line) <= card_w(), "{title}");
-            }
-            assert_eq!(card_words(&Phase::Idle, false).0, "Up to date");
-            assert_eq!(card_words(&Phase::UpToDate(2), true).0, "Up to date");
-            assert_eq!(card_words(&Phase::Idle, true).0, "Download and install");
-            assert_eq!(card_words(&Phase::Ready(3), true).0, "Tap to restart");
-            assert_eq!(card_words(&Phase::Ready(3), true).1, "Version 3 is ready to start");
-            assert!(pressable(&Phase::Idle, true) && pressable(&Phase::Failed("x".into()), true) && pressable(&Phase::UpToDate(2), true) && pressable(&Phase::Ready(3), true) && pressable(&Phase::Ready(3), false));
-            assert!(!pressable(&Phase::Idle, false) && !pressable(&Phase::Checking, true));
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -2189,8 +1839,8 @@ mod tests {
                 _ => panic!("{line}"),
             }
         };
-        for look in LOOKS {
-            fp::look::wear(fp::look::settings_from(look));
+        {
+            fp::look::wear(fp::look::Settings::default());
             let mut app = App::new();
             let middles = |app: &App| {
                 app.mac_keys().into_iter().map(|(key, (x, y, w, h))| {
@@ -2207,7 +1857,7 @@ mod tests {
             assert!((0..80).all(|y| !app.on_key(180.0, y as f32 * 10.0)));
             app.start();
             assert_eq!(app.phase(), Phase::Idle);
-            assert_eq!(app.rows()[1].caption.as_deref(), Some("trying it"));
+            assert_eq!(app.rows()[1].caption.as_deref(), Some("until you restart"));
             // Display's answer is on its way
             app.leaving.store(true, Ordering::Relaxed);
             let (_, (x, y, ..)) = app.mac_keys()[0];
@@ -2230,8 +1880,8 @@ mod tests {
     #[test]
     fn a_whole_build_has_a_way_back_where_there_is_one() {
         let _look = violet::faceplate::look::hold_worn();
-        for look in LOOKS {
-            fp::look::wear(fp::look::settings_from(look));
+        {
+            fp::look::wear(fp::look::Settings::default());
             let mut app = App::new();
             app.slot = "Running from slot B".into();
             // what a press in the middle of each key does, all of them on the screen
@@ -2258,50 +1908,34 @@ mod tests {
     }
 
     /// Keep, Go back and Go back now after a touch from the cable: the page names the key for a
-    /// minute or until a hand taps, and what else went wrong is not taken away by that.
+    /// moment or until the next tap, and what else went wrong is not taken away by that.
     #[test]
     fn a_key_tapped_by_a_computer_says_so_until_a_hand_taps() {
         let _look = violet::faceplate::look::hold_worn();
+        fp::look::wear(fp::look::Settings::default());
         let mut app = App::new();
-        for (key, says) in [(None, violet::A_HAND), (Some(MacKey::Keep), "A computer tapped Keep. Wait a minute, then tap again")] {
+        for (key, says) in [(None, violet::A_HAND), (Some(MacKey::Keep), "A computer tapped Keep. Tap on the phone")] {
             app.trying = key.map(|_| true);
             assert!(!app.heard(key, violet::TOUCH_THE_PHONE));
             assert_eq!(app.line(&app.phase()), (says.into(), true));
             assert!(app.heard(key, "ok") && app.tapped().is_none() && !app.line(&app.phase()).1);
-            // the minute is over
+            // the notice has cleared
             app.heard(key, violet::TOUCH_THE_PHONE);
-            app.tapped.lock().unwrap().as_mut().unwrap().1 -= violet::hand_wait();
+            app.tapped.lock().unwrap().as_mut().unwrap().1 -= violet::HAND_NOTICE;
             assert!(app.tapped().is_none() && !app.line(&app.phase()).1);
         }
         *app.phase.lock().unwrap() = Phase::Failed("The phone cannot keep it now".into());
         assert!(app.heard(None, "ok") && matches!(app.phase(), Phase::Failed(_)));
-
-        // Studio's card speaks of Go back and is no key meanwhile: a tap on it would put the
-        // official system over the one to go back to. Go back itself is one all along.
-        fp::look::wear(fp::look::settings_from(LOOKS[0]));
-        let mut app = App::new();
-        app.custom_build = CustomBuild::parse_setting("Studio~Mac|My~system|b");
-        (app.slot, app.can_back) = ("Running from slot B".into(), true);
-        *app.phase.lock().unwrap() = Phase::Ready(2);
-        let on_card = |app: &App| (0..80).any(|y| app.on_key(180.0, y as f32 * 10.0));
-        assert!(on_card(&app));
-        app.heard(Some(MacKey::GoBack), violet::TOUCH_THE_PHONE);
-        assert!(!on_card(&app));
-        *app.phase.lock().unwrap() = Phase::Idle;
-        let (key, (x, y, ..)) = app.mac_keys()[0];
-        assert_eq!((key, app.on_mac_key(x + 5.0, y + 5.0), on_card(&app)), (MacKey::GoBack, Some(MacKey::GoBack), false));
-        app.heard(None, violet::TOUCH_THE_PHONE);
-        assert_eq!(on_card(&app), URL.is_some(), "the update's own words are on its own key");
     }
 
     #[test]
     fn a_system_stopped_half_sent_leaves_only_the_official_one_to_return_to() {
         let _look = violet::faceplate::look::hold_worn();
-        fp::look::wear(fp::look::settings_from(LOOKS[0]));
+        fp::look::wear(fp::look::Settings::default());
         let mut app = App::new();
-        let keys = |app: &App| app.mac_keys().into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+        let keys = |app: &App| app.keys().to_vec();
         // (what the runtime says once the other slot was written to: tests/integration/scenarios/ota.rs)
-        for (can_back, official_too) in [("ok yes", URL.is_some()), ("ok no", true)] {
+        for (can_back, official_too) in [("ok yes", URL.is_some()), ("ok no", URL.is_some())] {
             app.look(&mut |line| match line {
                 "update info" => "slot=8192 running=b trial=0".into(),
                 "get agent.custom_os" => "Studio~Mac|My~system|b|mac".into(),
@@ -2311,8 +1945,6 @@ mod tests {
             assert_eq!((keys(&app).contains(&MacKey::GoBack), keys(&app).contains(&MacKey::Official)), (can_back == "ok yes", official_too), "{can_back}");
         }
     }
-
-    const LOOKS: [&[(&str, &str)]; 2] = [&[("look", "Studio"), ("form", "studio"), ("theme", "studio"), ("appearance", "light")], &[]];
 
     #[test]
     fn clock_not_set_tls_error_shows_hint() {
@@ -2343,35 +1975,33 @@ mod tests {
             let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
             std::fs::write(format!("{dir}/{name}.rgba"), bytes).unwrap();
         }
-        // and the Mac's builds in both looks: a whole one with a way back and without, and apps
+        // and the Mac's builds: a whole one with a way back and without, and apps
         let _look = violet::faceplate::look::hold_worn();
         *app.phase.lock().unwrap() = Phase::Idle;
-        for (look, name) in LOOKS.into_iter().zip(["studio", "faceplate"]) {
-            fp::look::wear(fp::look::settings_from(look));
-            for (n, (setting, can_back)) in [("Studio~Mac|My~blue~system|b|mac", true), ("Studio~Mac|My~blue~system|b", false), ("Studio~Mac|Blue~Home", false)].into_iter().enumerate() {
-                (app.custom_build, app.can_back) = (CustomBuild::parse_setting(setting), can_back);
-                app.draw(&mut c, &fonts);
-                let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
-                std::fs::write(format!("{dir}/updates-mac-{name}-{n}.rgba"), bytes).unwrap();
-            }
-            // and with a key that a computer tapped
-            (app.custom_build, app.can_back) = (CustomBuild::parse_setting("Studio~Mac|My~blue~system|b"), true);
-            for (n, key) in [Some(MacKey::GoBack), None].into_iter().enumerate() {
-                app.heard(key, violet::TOUCH_THE_PHONE);
-                app.draw(&mut c, &fonts);
-                let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
-                std::fs::write(format!("{dir}/updates-tapped-{name}-{n}.rgba"), bytes).unwrap();
-            }
-            app.heard(None, "ok");
-            // and one being tried, before it can be kept and after
-            (app.custom_build, app.slot) = (None, "Running from slot B".into());
-            for runs in [false, true] {
-                app.trying = Some(runs);
-                app.draw(&mut c, &fonts);
-                let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
-                std::fs::write(format!("{dir}/updates-try-{name}-{}.rgba", runs as u8), bytes).unwrap();
-            }
-            app.trying = None;
+        fp::look::wear(fp::look::Settings::default());
+        for (n, (setting, can_back)) in [("Studio~Mac|My~blue~system|b|mac", true), ("Studio~Mac|My~blue~system|b", false), ("Studio~Mac|Blue~Home", false)].into_iter().enumerate() {
+            (app.custom_build, app.can_back) = (CustomBuild::parse_setting(setting), can_back);
+            app.draw(&mut c, &fonts);
+            let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(format!("{dir}/updates-mac-{n}.rgba"), bytes).unwrap();
         }
+        // and with a key that a computer tapped
+        (app.custom_build, app.can_back) = (CustomBuild::parse_setting("Studio~Mac|My~blue~system|b"), true);
+        for (n, key) in [Some(MacKey::GoBack), None].into_iter().enumerate() {
+            app.heard(key, violet::TOUCH_THE_PHONE);
+            app.draw(&mut c, &fonts);
+            let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(format!("{dir}/updates-tapped-{n}.rgba"), bytes).unwrap();
+        }
+        app.heard(None, "ok");
+        // and one being tried, before it can be kept and after
+        (app.custom_build, app.slot) = (None, "Running from slot B".into());
+        for runs in [false, true] {
+            app.trying = Some(runs);
+            app.draw(&mut c, &fonts);
+            let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(format!("{dir}/updates-try-{}.rgba", runs as u8), bytes).unwrap();
+        }
+        app.trying = None;
     }
 }

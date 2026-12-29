@@ -1153,6 +1153,8 @@ struct AppStudioSheet: View {
     @State private var loadedSourceText = ""
     @State private var busy = false
     @State private var statusMessage: String?
+    /// the errors of the last failed build, under its one line
+    @State private var buildErrors = ""
     @State private var statusIsError = false
     @State private var installedOnEmulator = false
 
@@ -1266,6 +1268,14 @@ struct AppStudioSheet: View {
                             .fill(statusIsError ? Violet.problemTile : Violet.fill)
                     )
                     .accessibilityIdentifier("appStudioStatusBanner")
+                    if statusIsError, statusMessage.hasPrefix("Build failed"), !buildErrors.isEmpty {
+                        ScrollView {
+                            Text(buildErrors).font(.system(size: 11.5, design: .monospaced)).textSelection(.enabled)
+                                .foregroundStyle(Violet.ink).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 190)
+                        .accessibilityIdentifier("appStudioBuildErrors")
+                    }
                 }
 
                 HStack(spacing: 8) {
@@ -1439,6 +1449,7 @@ struct AppStudioSheet: View {
     private func buildAndInstall() {
         guard let ws = workspaceURL, let app = selectedApp else { return }
         busy = true
+        buildErrors = ""
         statusMessage = nil
         statusIsError = false
         let currentSource = sourceText
@@ -1454,7 +1465,9 @@ struct AppStudioSheet: View {
                 }.value
                 let secs = String(format: "%.1fs", result.seconds)
                 guard result.ok, let builtPath = result.path else {
-                    statusMessage = "Build failed (\(secs)): \(result.tail)"
+                    let failure = BuildFailure(stdout: result.output)
+                    statusMessage = "Build failed (\(secs)): \(failure.summary)"
+                    buildErrors = failure.diagnostics
                     statusIsError = true
                     return
                 }

@@ -9,6 +9,9 @@ use violet::{
     Canvas,
 };
 
+mod course;
+pub use course::{Course, H as COURSE_H};
+
 type Fields = HashMap<String, String>;
 
 pub fn level(status: &Fields, power: &Fields) -> i32 {

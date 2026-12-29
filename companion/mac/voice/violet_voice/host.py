@@ -536,6 +536,14 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
+    def handset(conductor, request):
+        # Do not block the frame reader. The same tools call back over this connection.
+        try:
+            result = conductor.handset_action(request["action"], request["args"], server.chat_route())
+        except Exception as exc:
+            result = {"ok": False, "reason": str(exc)}
+        frames.event(ev="handset", id=request["id"], result=result)
+
     def commands():
         for kind, body, c in iter(pending.get, None):
             if kind == frames.MIC:
@@ -572,6 +580,8 @@ def main() -> int:
                     server.bus.emit("instruction_settings", **conductor.instruction_settings())
                 except (OSError, ValueError) as exc:
                     server.bus.emit("instruction_error", message=str(exc))
+            elif cmd == "handset" and conductor is not None:
+                conductor._background(handset, conductor, c)
             elif cmd == "answer":
                 bridge.answer(c.get("id"), c.get("result") or {})
             elif cmd == "build_progress" and conductor is not None:

@@ -25,7 +25,7 @@ from test_mac_typed_audio import _FakeBridge, _wait_for
 from violet_voice.bus import Bus
 from violet_voice.codex_client import CodexClient
 from test_mac_typed_audio import _FakeSpeaker, _FakeUtterance
-from violet_voice.codex_conductor import TaskAnnouncement
+from violet_voice.codex_conductor import CONVERSATION_POLICY, TaskAnnouncement
 from violet_voice.conductor import VioletConductor
 from violet_voice.local_inkling import InklingUnavailable, LocalInklingChat
 from violet_voice.transcripts import Transcripts
@@ -355,6 +355,21 @@ class CodexBridgeTests(unittest.TestCase):
         self.codex.set(pages=[[model("gpt-6.1-terra", tiers=())]])
         with self.assertRaisesRegex(RuntimeError, "^fast_unavailable$"):
             self.open(per_turn=False)
+
+    def test_live_web_for_conversation_and_user_app_tasks(self):
+        (self.codex.dir / "models.json").write_text(json.dumps({"models": [{"tool_mode": "code_mode_only"}]}))
+        for session, online in (("conversation", True), ("app-1", True), ("other", False)):
+            self.client.request("open", session, cwd=str(self.codex.dir), model="gpt-6.1-terra",
+                                instructions=CONVERSATION_POLICY, tools=[], modelPerTurn=True)
+            start = self.codex.calls("thread/start")[-1]
+            self.assertEqual(start["developerInstructions"], CONVERSATION_POLICY)
+            self.assertEqual(start["config"]["web_search"], "live" if online else "disabled")
+            args = self.codex.calls("argv")[-1]
+            self.assertIn('"network" = {"enabled" = ' + str(online).lower() + '}', ' '.join(args))
+            self.assertEqual("features.code_mode_host=true" in args, online)
+            self.assertEqual(any("model_catalog_json=" in arg for arg in args), not online)
+            self.assertIn("features.shell_tool=false", args)
+            self.assertEqual(start["runtimeWorkspaceRoots"], [])
 
     def test_isolation_is_checked_for_every_kind_of_session_and_every_turn(self):
         loose = {**CONFIG, "sandbox_mode": "danger-full-access"}

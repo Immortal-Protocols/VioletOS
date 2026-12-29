@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -250,6 +251,23 @@ class PublishR2Tests(unittest.TestCase):
             ]
         )
         return dmg, sha_path, meta_path, appcast, sign_update, priv_key
+
+    def test_daily_source_in_signed_dry_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            dmg, _, metadata, appcast, tool, key = self._make_release_bundle(Path(td))
+            commit = "a" * 40
+            pin = "release/2028-02-29@" + commit
+            meta = dict(json.loads(metadata.read_text()), source_commit=commit, release_source=pin)
+            metadata.write_text(json.dumps(meta))
+            args = ["--dmg", str(dmg), "--metadata", str(metadata), "--appcast", str(appcast),
+                    "--sign-update", str(tool), "--ed-key-file", str(key), "--dry-run"]
+            with mock.patch.object(publish_r2.daily_release, "check", return_value=pin):
+                self.assertEqual(publish_r2.main(args), 0)
+                manifest = publish_r2.build_latest_manifest(meta, public_base_url=publish_r2.DEFAULT_PUBLIC_BASE)
+                self.assertEqual(manifest["release_source"], pin)
+                metadata.write_text(json.dumps(dict(meta, source_commit="b" * 40)))
+                with self.assertRaisesRegex(SystemExit, "Artifact"):
+                    publish_r2.main(args)
 
     def test_atomic_multipart_publish_order_and_headers(self) -> None:
         srv = MockR2Server(fail_part_once=2)

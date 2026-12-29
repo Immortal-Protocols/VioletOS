@@ -31,6 +31,9 @@ pub const BONDS_FILE: &str = "/data/.bluetooth";
 pub trait Edge {
     /// The controller is on (hci.rs `up`).
     fn up(&self) -> bool;
+    /// Asks for the controller, or lets it go, before a place is open: a
+    /// board may power it only while it is asked for (moto-g-play-2024/bt.rs).
+    fn power(&mut self, _on: bool) {}
     /// A multiplexer client for the host (a system one: hci.rs `open`).
     fn open(&mut self) -> Option<u8>;
     fn close(&mut self, c: u8);
@@ -82,6 +85,9 @@ impl Service {
                 break;
             }
             self.host.feed(&b);
+        }
+        if self.place.is_none() {
+            e.power(self.host.needed());
         }
         let up = e.up();
         if self.place.is_none() && self.host.needed() && up {

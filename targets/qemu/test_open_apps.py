@@ -6,7 +6,8 @@ kept in /data), the Wi-Fi page scans the virtual networks, and Agent Apps
 opens. Back on Home, Music opens and starts (when the image has it). Then the
 watchdog was kept fed and Touch met no controller faults (what
 test_guest.py --spi normal --watchdog-enabled checks; make test-ci runs only
-this test, so CI boots once fewer). Second boot on the same disk: Settings
+this test, so CI boots once fewer). With VIOLET_BOOT_SMOKE=1 stop after opening Settings and checking the touch
+fixture and watchdog. Otherwise, second boot on the same disk: Settings
 starts with New York still chosen.
 
 `--arch aarch64` runs the same two boots on the AArch64 build of the system
@@ -82,6 +83,17 @@ def back_to_menu(what):
     until(what, lambda: count("settings: Menu") > before)
     time.sleep(1.5)
 
+def check_fixture():
+    # The checks test_guest.py --spi normal --watchdog-enabled makes, on this boot:
+    # the watchdog was armed and kept fed, and Touch met no controller faults.
+    mode, _, reload, _, scenario, injections, resets, reads, invalid, _ = struct.unpack_from("<10I", fixture, 0)
+    if (mode, reload) != (1, 0x1971):
+        fail(f"watchdog register fixture: mode {mode}, reload {reload:#x}")
+    if (scenario, injections, resets, reads, invalid) != (0, 0, 0, 0, 0):
+        fail(f"touch fixture: scenario {scenario}, {injections} faults, {resets} controller recoveries, "
+             f"{reads} SRAM reads, {invalid} register violations")
+    print("touch: 0 faults; watchdog register fixture verified (enabled)", file=sys.stderr)
+
 until("Home starts", lambda: "home: ready" in everything(), 90)
 time.sleep(2)
 
@@ -111,6 +123,9 @@ for attempt in range(3):
         cancel_home_open()
 until("Home opens Settings", settings_opened, 12)
 until("Settings root shown", lambda: "settings: root shown, city=" in everything(), 60)
+if STAGE == "smoke":
+    check_fixture()
+    sys.exit(0)
 if STAGE == "second":
     if "settings: root shown, city=New York" not in everything():
         fail("the city chosen before the restart was lost")
@@ -150,15 +165,7 @@ if "music" in HOME_ICONS:
     until("Music starts", lambda: "music: Locomo Music starting" in everything(), 60)
     print("music: started from Home", file=sys.stderr)
 time.sleep(2)  # the runtime writes /data back on its next pass
-# The checks test_guest.py --spi normal --watchdog-enabled makes, on this boot:
-# the watchdog was armed and kept fed, and Touch met no controller faults.
-mode, _, reload, _, scenario, injections, resets, reads, invalid, _ = struct.unpack_from("<10I", fixture, 0)
-if (mode, reload) != (1, 0x1971):
-    fail(f"watchdog register fixture: mode {mode}, reload {reload:#x}")
-if (scenario, injections, resets, reads, invalid) != (0, 0, 0, 0, 0):
-    fail(f"touch fixture: scenario {scenario}, {injections} faults, {resets} controller recoveries, "
-         f"{reads} SRAM reads, {invalid} register violations")
-print("touch: 0 faults; watchdog register fixture verified (enabled)", file=sys.stderr)
+check_fixture()
 '''
 
 
@@ -189,10 +196,15 @@ with TemporaryDirectory() as tmp:
         raise SystemExit("fingerid must not ship as a standalone app (integrated into Settings)")
     viewer.write_text(home_grid.viewer(SCRIPT, cpio, apps))
     viewer.chmod(0o755)
-    for stage in ("first", "second"):
+    smoke = os.environ.get("VIOLET_BOOT_SMOKE") == "1"
+    stages = ("smoke",) if smoke else ("first", "second")
+    for stage in stages:
         os.environ["OPEN_STAGE"] = stage
         # The watchdog armed, as test_guest.py --watchdog-enabled boots it.
         status = run.main(str(viewer), watchdog=True)
         if status != 0:
             raise SystemExit(f"open apps test failed in the {stage} boot (viewer status {status})")
-    print(("AArch64: " if ARCH == "aarch64" else "") + "Open apps verified: Home, Settings (a setting kept across a restart, Wi-Fi, Agent Apps)" + (", Music" if "music" in apps else ""))
+    if smoke:
+        print(f"{ARCH}: Home opened Settings, touch and watchdog verified")
+    else:
+        print(("AArch64: " if ARCH == "aarch64" else "") + "Open apps verified: Home, Settings (a setting kept across a restart, Wi-Fi, Agent Apps)" + (", Music" if "music" in apps else ""))

@@ -5,8 +5,11 @@ pub mod agent;
 pub mod app_api;
 pub mod camera;
 pub mod canvas;
+pub mod clip;
 pub mod compositor;
+pub mod corner;
 pub mod device;
+pub mod dusk;
 mod emoji;
 pub mod faceplate;
 pub mod frame;
@@ -16,17 +19,26 @@ pub mod haptic;
 pub mod http;
 pub mod keyboard;
 pub mod location;
+/// What the phone says of itself: its charge, its room, its Mac.
+pub mod phone;
 pub mod paper;
 pub mod previous;
+/// Text one can take hold of: two taps, a drop at each end, the menu, the letter over the finger.
+pub mod select;
+#[cfg(feature = "net")]
+pub mod shop;
+/// For tests: whether what moves is one and the same picture all the way.
+pub mod still;
 pub mod store;
 pub mod text;
 pub mod time;
+pub mod top;
 pub mod ui;
 pub mod wifi;
 
 pub use canvas::{mix, rgb, Canvas, Color, Rect};
 pub use compositor::Compositor;
-pub use device::{events, enable_multitouch, fields, hand_wait, home, log, sys, A_HAND, A_HAND_LINES, TOUCH_THE_PHONE, Event, Events, Pinch, PinchEvent, Screen, H, MT_DOWN, MT_MOVE, MT_UP, W};
+pub use device::{events, enable_multitouch, fields, HAND_NOTICE, home, log, sys, A_HAND, A_HAND_LINES, TOUCH_THE_PHONE, Event, Events, Pinch, PinchEvent, Screen, H, MT_DOWN, MT_MOVE, MT_UP, W};
 pub use haptic::haptic;
 pub use text::{Face, Fonts};
 
@@ -40,14 +52,7 @@ pub mod colors {
     pub const ACCENT: Color = paper::VIOLET;
 }
 
-/// The cities Settings offers for the clock; Home shows the date there. The
-/// chosen index is the shared setting time.city.
-pub const CITIES: [&str; 20] = [
-    "San Francisco", "Oakland", "Los Angeles", "Seattle", "New York",
-    "Chicago", "Austin", "Miami", "Denver", "Boston",
-    "Honolulu", "Anchorage", "Mexico City", "London", "Paris",
-    "Berlin", "Tokyo", "Sydney", "Mumbai", "Cairo",
-];
+pub use time::CITIES;
 
 /// Where every app draws its "‹ Home" button (below the 72 px notch bar).
 pub const HOME_BOX: Rect = Rect::new(28, 84, 188, 142);
@@ -70,3 +75,6 @@ mod python_https;
 
 /// App-bound wrapping under the authenticated OS storage key.
 pub mod credential_vault;
+
+#[cfg(feature = "store-index")]
+pub mod store_index;

@@ -78,6 +78,7 @@ class PreviewImagePolicyTests(unittest.TestCase):
         recipe = makefile.split("mac-emulator-image: setup $(MUSL64)\n", 1)[1].split("# The 32-bit", 1)[0]
         self.assertIn("VIOLET_ARCH=aarch64 $(PYTHON) tools/build_python.py ensure", recipe)
         self.assertIn("VIOLET_EMULATOR_STUDIO_DEFAULT=1", recipe)
+        self.assertIn('VIOLET_SYMBOL_DIR="$${VIOLET_SYMBOL_DIR:-$$HOME/.violet-symbols}"', recipe)
         self.assertIn("VIOLET_OPEN_LDSO=1", recipe)
         generic = makefile.split("qemu-image: setup $(MUSL64)\n", 1)[1].split("#", 1)[0]
         self.assertNotIn("VIOLET_OPEN_LDSO", generic)
@@ -1113,7 +1114,7 @@ class BundleRuntimeTests(unittest.TestCase):
             self.assertEqual(manifest["schema_version"], 1)
             self.assertEqual(manifest["runtime_sha256"], rep["runtime_sha256"])
             self.assertIn("apps/open/home/src/main.rs", manifest["files"])
-            self.assertIn("apps/open/home/src/glide.rs", manifest["files"])
+            self.assertIn("apps/open/home/src/board.rs", manifest["files"])
             self.assertTrue((rt / "apps" / "Cargo.toml").is_file())
             self.assertTrue((rt / "apps" / "open" / "home" / "src" / "main.rs").is_file())
             self.assertTrue((rt / "apps" / "lib" / "violet" / "Cargo.toml").is_file())

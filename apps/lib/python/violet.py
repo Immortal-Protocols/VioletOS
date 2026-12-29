@@ -542,6 +542,30 @@ def sys_command(line):
         os.close(fd)
 
 
+def _main_error_line(trace):
+    """Only a line in the launched script. Never serialize frames, filenames, values, or messages."""
+    line = None
+    main = getattr(sys.modules.get("__main__"), "__dict__", None)
+    while trace is not None:
+        if main is not None and trace.tb_frame.f_globals is main:
+            line = trace.tb_lineno
+        trace = trace.tb_next
+    return line
+
+
+if not FAKE and not _HOST_SESSION and sys.excepthook is sys.__excepthook__:
+    def _violet_exception(kind, value, trace):
+        try:
+            line = _main_error_line(trace)
+            if line and not issubclass(kind, (KeyboardInterrupt, SystemExit)):
+                sys_command("python-fault " + str(line))
+        except Exception:
+            pass  # Reporting must never mask the original error.
+        sys.__excepthook__(kind, value, trace)
+
+    sys.excepthook = _violet_exception
+
+
 def home():
     """Back to the Home screen."""
     sys_command("home")

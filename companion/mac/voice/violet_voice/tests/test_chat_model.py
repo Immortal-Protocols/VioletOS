@@ -139,6 +139,7 @@ class ConductorCase(unittest.TestCase):
         self.c = c = VioletConductor(FakePhone(), bus, speaker, self.store, client_factory=FakeCodexClient,
                                      life=FakeLife())
         c.bridge, c.assistant, c.phone_control, c.local = _FakeBridge(), assistant, True, local
+        c.phone.inventory = lambda: c.bridge.call("list_apps", {})
         c.start()
         self.addCleanup(c.stop)
         self.codex = c.client
@@ -168,6 +169,37 @@ class ConductorCase(unittest.TestCase):
 
 
 class TurnRouteTests(ConductorCase):
+    def test_typed_handset_dispatch_uses_phone_packages_and_shared_controls(self):
+        c = self.conductor()
+        apps = [{"name": "store", "title": "App Store", "builtIn": True},
+                {"name": "sample", "title": "Sample", "builtIn": False}]
+        c.bridge.call = Mock(return_value={"ok": True, "apps": apps})
+        c.phone.apps = Mock(return_value=[{"packageName": a["name"]} for a in apps])
+        self.assertEqual(c.handset_action("list_apps", {}, SOL)["apps"], apps)
+        c.bridge.call.assert_called_once_with("list_apps", {})
+        c.bridge.call.reset_mock()
+        for action, name in [("open_app", "App Store"), ("remove_app", "sam"),
+                             ("build_app", "sample"), ("emulator_capability", "store")]:
+            self.assertFalse(c.handset_action(action, {"name": name}, SOL)["ok"])
+        c.bridge.call.assert_not_called()
+        for action, name in [("open_app", "store"), ("remove_app", "sample")]:
+            c.handset_action(action, {"name": name}, SOL)
+            c.bridge.call.assert_called_with(action, {"name": name}, timeout=20)
+        c.start_phone = Mock(return_value=types.SimpleNamespace(id=45, status="failed", result="offline"))
+        self.assertFalse(c.handset_action("phone_task", {"name": "sample", "goal": "read"}, SOL)["ok"])
+        c.start_phone.assert_called_once_with("sample", "read", route=SOL)
+        self.assertIn((c.conversation, 45), c._reported_tasks)
+        c.start_phone.return_value = types.SimpleNamespace(id=46, status="running", result="")
+        with patch("violet_voice.conductor.time") as clock:
+            clock.monotonic.side_effect = [0, 46]
+            self.assertFalse(c.handset_action("phone_task", {"name": "sample", "goal": "read"}, SOL)["ok"])
+        self.assertNotIn((c.conversation, 46), c._reported_tasks)
+        c.phone_control = False
+        c.bridge.call.reset_mock()
+        self.assertFalse(c.handset_action("list_apps", {}, SOL)["ok"])
+        c.bridge.call.assert_not_called()
+
+
     def test_home_named_edit_then_failed_build_status_on_followup(self):
         c = self.conductor()
         c.bridge.call = Mock(side_effect=[
@@ -205,6 +237,19 @@ class TurnRouteTests(ConductorCase):
         self.assertTrue(_wait_for(lambda: len(self.codex.ops("submit")) == 3))
         self.assertIn('"latest_build": {"id": 2, "status": "running"}', self.codex.ops("submit")[-1][1]["text"])
 
+
+    def test_mac_and_phone_voice_allow_builtin_search_in_the_effective_policy(self):
+        c = self.conductor()
+        for emulator_tools in (False, True):  # Mac-only voice and the paired phone's Preview tools
+            with self.subTest(emulator_tools=emulator_tools):
+                c.emulator_tools = emulator_tools
+                policy = c.instruction_settings()["effective"]
+                self.assertIn("supplied dynamic tools and built-in web search when available", policy)
+                self.assertIn("Use built-in web search for requested live lookups", policy)
+                self.assertNotIn("Use only the supplied dynamic tools.", policy)
+                self.assertIn("Never use shell, filesystem, browser, external apps or delegation tools.", policy)
+                self.assertIn("Act only on the user's requests", policy)
+                self.assertNotIn("web_search", [t["name"] for t in c._conversation_tools()])
 
     def test_appearance_requests_have_image_tool_guidance_without_forcing_unrelated_capture(self):
         for provider in ("codex", "claude", "antigravity"):

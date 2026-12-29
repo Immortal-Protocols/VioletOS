@@ -299,6 +299,11 @@ class Manifests(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=text):
                 build_initfs.read_manifest(text, "x", {"other"})
         self.assertEqual(build_initfs.read_manifest("data: networks relay.saved", "x", {"other"}), ["data: networks relay.saved"])
+        # What the phone is used for is refused to an app that has the network, on one line or on two.
+        self.assertEqual(build_initfs.read_manifest("caps: phone-data install-apps", "x"), ["caps: phone-data install-apps"])
+        for text in ["caps: phone-data net", "caps: net\ncaps: phone-data"]:
+            with self.assertRaises(SystemExit, msg=text):
+                build_initfs.read_manifest(text, "x")
         # Reserved /tmp names start with '.' (runtime/open/policy.rs path_rule).
         self.assertEqual(build_initfs.read_manifest("tmp: .ota-chunk, .locomo", "x"), ["tmp: .ota-chunk .locomo"])
         for text in ["tmp: plain", "tmp: ./x", "tmp: .a/b", "tmp: ."]:
@@ -315,7 +320,7 @@ class Manifests(unittest.TestCase):
 
     def test_reserved_tmp_names_are_declared_by_both_ends(self):
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
-        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth biometrics\ndata: networks relay certificates\ntmp: .ota-chunk .faceplate-ask .faceplate-open\n", text)
+        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth biometrics\ndata: networks relay certificates\ntmp: .ota-chunk .faceplate-ask .faceplate-open .agent-models.json .home-tiles .home-wants .clip\n", text)
         def tmp_names(app):
             section = text.split(f"@{app}\n", 1)[1].split("@", 1)[0]
             return {name for line in section.splitlines() if line.startswith("tmp:") for name in line[4:].split()}
@@ -323,6 +328,8 @@ class Manifests(unittest.TestCase):
             self.assertIn(".locomo", tmp_names(app), app)
         for app in ("agent", "home", "music", "store"):
             self.assertIn(".faceplate-ask", tmp_names(app), app)
+        self.assertIn(".clip", tmp_names("home"))
+        self.assertEqual([a.name for a in (ROOT / "apps/open").iterdir() if a.is_dir() and f"@{a.name}\n" in text and ".app-picture" in tmp_names(a.name)], ["myviolet"])
         # The two ends of the Locomo exchange (the music app's is in sync.rs since d774b54).
         for app, file in (("agent", "locomo.rs"), ("music", "sync.rs")):
             src = (ROOT / f"apps/open/{app}/src/{file}").read_text()

@@ -40,7 +40,7 @@ mod memory {
 mod wire;
 
 mod policy {
-    pub use super::wire::{envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
+    pub use super::wire::{declared_caps, CAPS, PRIVILEGED, MANIFEST_MAX, envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
 }
 
 #[path = "../sort.rs"]
@@ -118,6 +118,8 @@ struct HostMedium {
     write_budget: Option<usize>,
     refuse_check: bool,
     fail_read: Option<u32>,
+    /// The most sectors that were asked for at once.
+    largest: u32,
 }
 
 impl HostMedium {
@@ -130,6 +132,7 @@ impl HostMedium {
             write_budget: None,
             refuse_check: false,
             fail_read: None,
+            largest: 0,
         }
     }
 
@@ -154,6 +157,7 @@ impl appstore::Medium for HostMedium {
         for s in &self.sectors[first as usize..end as usize] {
             out.extend_from_slice(s);
         }
+        self.largest = self.largest.max(count);
         true
     }
     fn write(&mut self, first: u32, data: &[u8]) -> bool {
@@ -451,6 +455,9 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
             artifact: sha256(&bundle), slots: vec!["account".into(), "messages".into()] };
         (provenance, bundle.len() as u32, sha256(&program))
     }
+    // A provisioned store needs its first refresh before a protected install.
+    let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
+    store.accept_verdicts(&mut medium, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
     let (p1, len1, d1) = stage(&mut store, &mut fs, &mut medium, 1);
     let initial = store.prepare_release(&mut medium, "chat", len1, p1).unwrap();
     assert!(!initial.requires_migration_approval());
@@ -465,6 +472,9 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert_eq!(u32::from_le_bytes(directory[24..28].try_into().unwrap()), 64);
     assert_eq!(&directory[96..115], b".protected-releases");
     assert!(!store.list().contains(".protected-releases"));
+    // What Settings shows as free is what the list says, of the place without its directory.
+    let (all, free) = store.room();
+    assert!(free < all && store.list().ends_with(&format!(".free\t{free}\t\n")));
     let bundle_sector = u32::from_le_bytes(directory[80..84].try_into().unwrap());
     let records_sector = u32::from_le_bytes(directory[144..148].try_into().unwrap());
     assert_eq!(&medium.sectors[records_sector as usize][..4], b"VGZ1");
@@ -649,4 +659,190 @@ fn standalone_is_refused_and_a_bundled_script_survives_restart() {
     assert_eq!(mounted(&reboot, &mut medium, "counter"), body);
     assert_eq!(reopened.entries[0].manifest, "data: count\n");
     assert!(reopened.twin_bundle("counter", &reboot).is_some());
+}
+
+/// A phone with nothing installed, and a program put on it as the App Store does.
+fn plain(sectors: usize) -> (HostMedium, fs::Fs, appstore::Store) {
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"store\tStore\n", 0o100644)]);
+    let mut medium = HostMedium::new(sectors);
+    let mut fs = fs::Fs::new(image);
+    let store = appstore::Store::load(&mut fs, &mut medium);
+    (medium, fs, store)
+}
+fn put(store: &mut appstore::Store, fs: &mut fs::Fs, medium: &mut HostMedium, name: &str, program: &[u8]) -> Result<bool, &'static str> {
+    let download = wrapped(program);
+    let hash = hex_lower(&sha256(&download));
+    *fs.writable(&format!("/tmp/get-{hash}"), true, true, 0).unwrap() = download;
+    store.add_app(fs, medium, name, name, &hash, 7)
+}
+fn titles(fs: &fs::Fs) -> String {
+    String::from_utf8_lossy(fs.contents("/apps/.home").unwrap()).into_owned()
+}
+
+/// `uninstall NAME undo` and `uninstall undo NAME`: the program and its title are there again as they were, also after a restart,
+/// whether it is small or has files of its own; once, and not after `let_go`.
+#[test]
+fn a_deleted_app_comes_back_as_it_was() {
+    let (mut medium, mut fs, mut store) = plain(4096);
+    let tide = [b"\x7fELF tide ".to_vec(), vec![0x5a; 3000]].concat();
+    put(&mut store, &mut fs, &mut medium, "tide", &tide).unwrap();
+    put(&mut store, &mut fs, &mut medium, "rounds", b"\x7fELF rounds").unwrap();
+    let raw = bundle::encode("bin/kino", "net\n", &[("bin/kino", 0o755, b"\x7fELF kino"), ("lib/film.so", 0o644, &[7; 4096])]).unwrap();
+    store.push_bundle_chunk(&mut fs, &mut medium, "kino", "Kino", 0, &raw, 1).unwrap();
+    store.push_bundle_finish_verified(&mut fs, &mut medium, "kino", raw.len() as u32, sha256(&raw), 1).unwrap();
+    let before = titles(&fs);
+
+    for name in ["tide", "kino"] {
+        assert!(store.keep(name).is_some());
+        store.remove(&mut fs, &mut medium, name).unwrap();
+        assert!(!store.has(name) && fs.stat(&format!("/apps/{name}")).is_none() && !titles(&fs).contains(name));
+        store.bring_back(&mut fs, &mut medium, name).unwrap();
+        assert!(store.has(name));
+        assert!(store.bring_back(&mut fs, &mut medium, name).is_err(), "once");
+    }
+    let sorted = |t: &str| { let mut l: Vec<String> = t.lines().map(String::from).collect(); l.sort(); l };
+    assert_eq!(sorted(&titles(&fs)), sorted(&before));
+    assert_eq!(mounted(&fs, &mut medium, "tide"), tide);
+    assert_eq!(fs.resolve_app_entry("/apps/kino"), Some("/apps/kino/bin/kino"));
+    assert_eq!(store.entries.iter().find(|e| e.name == "kino").unwrap().manifest, "net\n");
+    // and after a restart
+    let mut fs2 = fs::Fs::new(leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"store\tStore\n", 0o100644)]));
+    let store2 = appstore::Store::load(&mut fs2, &mut medium);
+    assert!(store2.has("tide") && store2.has("kino") && store2.has("rounds"));
+    assert_eq!(mounted(&fs2, &mut medium, "tide"), tide);
+
+    assert!(store.keep("tide").is_some());
+    store.remove(&mut fs, &mut medium, "tide").unwrap();
+    store.let_go();
+    assert!(store.bring_back(&mut fs, &mut medium, "tide").is_err(), "not after it was let go");
+    assert_eq!(store.keep("nothing"), None);
+}
+
+/// What comes back is only looked through where it lies, piece by piece. (Read in one piece it needed as much memory as it is large, and a
+/// phone in use had none: it could not be taken back.)
+#[test]
+fn what_comes_back_needs_no_memory_of_its_own() {
+    let (mut medium, mut fs, mut store) = plain(8192);
+    let film = [b"\x7fELF film ".to_vec(), (0..900_000u32).map(|i| (i * 7 >> 3) as u8).collect()].concat();
+    put(&mut store, &mut fs, &mut medium, "film", &film).unwrap();
+    assert!(store.keep("film").is_some());
+    store.remove(&mut fs, &mut medium, "film").unwrap();
+    assert!(fs.stat("/apps/film").is_none());
+    // (another one is installed in between)
+    put(&mut store, &mut fs, &mut medium, "tide", b"\x7fELF tide").unwrap();
+    medium.largest = 0;
+    store.bring_back(&mut fs, &mut medium, "film").unwrap();
+    assert!((1..=appstore::WINDOW_SECTORS).contains(&medium.largest), "{} sectors at once", medium.largest);
+    assert!(mounted(&fs, &mut medium, "film") == film);
+
+    // its place on the disk is not what it was: it does not come back
+    assert!(store.keep("film").is_some());
+    store.remove(&mut fs, &mut medium, "film").unwrap();
+    let at = medium.sectors.iter().position(|s| s.windows(9).any(|w| w == b"\x7fELF film")).unwrap() + 700;
+    medium.sectors[at][3] ^= 1;
+    assert!(store.bring_back(&mut fs, &mut medium, "film").is_err());
+    assert!(!store.has("film") && fs.stat("/apps/film").is_none());
+}
+
+/// Its place on the disk goes to another app only when there is no other room; then it does not come back, and what is in its place
+/// is the other app's.
+#[test]
+fn a_deleted_apps_place_is_the_last_that_is_given_away() {
+    // (two directories of 4, the hash tables, and room for three programs of 40)
+    let (mut medium, mut fs, mut store) = plain(8 + 2 + 3 * 40);
+    let program = |k: u8| [b"\x7fELF ".to_vec(), vec![k; 32 * 512 - 5]].concat();
+    assert_eq!(wrapped(&program(1)).len().div_ceil(512), 40);
+    put(&mut store, &mut fs, &mut medium, "one", &program(1)).unwrap();
+    assert!(store.keep("one").is_some());
+    store.remove(&mut fs, &mut medium, "one").unwrap();
+    // there is other room: it is taken, and the one that was deleted comes back
+    put(&mut store, &mut fs, &mut medium, "two", &program(2)).unwrap();
+    store.bring_back(&mut fs, &mut medium, "one").unwrap();
+    assert_eq!(mounted(&fs, &mut medium, "one"), program(1));
+    // there is none: the new one gets the place
+    put(&mut store, &mut fs, &mut medium, "three", &program(3)).unwrap();
+    assert!(store.keep("one").is_some());
+    store.remove(&mut fs, &mut medium, "one").unwrap();
+    put(&mut store, &mut fs, &mut medium, "four", &program(4)).unwrap();
+    assert!(store.bring_back(&mut fs, &mut medium, "one").is_err());
+    assert!(!store.has("one") && fs.stat("/apps/one").is_none());
+    for (name, k) in [("two", 2), ("three", 3), ("four", 4)] {
+        assert_eq!(mounted(&fs, &mut medium, name), program(k), "{name}");
+    }
+    // another app of its name is there now: it keeps the name
+    let (mut medium, mut fs, mut store) = plain(4096);
+    put(&mut store, &mut fs, &mut medium, "one", &program(1)).unwrap();
+    assert!(store.keep("one").is_some());
+    store.remove(&mut fs, &mut medium, "one").unwrap();
+    put(&mut store, &mut fs, &mut medium, "one", &program(9)).unwrap();
+    assert!(store.bring_back(&mut fs, &mut medium, "one").is_err());
+    assert_eq!(mounted(&fs, &mut medium, "one"), program(9));
+}
+
+/// The power goes while the directory is written: without the app, or with it again. It is there or it is not, and whole.
+#[test]
+fn a_power_cut_leaves_a_deleted_app_there_or_gone() {
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"", 0o100644)]);
+    for back in [false, true] {
+        for budget in 0..=3 {
+            let (mut medium, mut fs, mut store) = plain(4096);
+            put(&mut store, &mut fs, &mut medium, "tide", b"\x7fELF tide").unwrap();
+            let without = store.keep("tide").unwrap();
+            if back {
+                store.remove(&mut fs, &mut medium, "tide").unwrap();
+            }
+            medium.write_budget = Some(budget);
+            let done = if back { store.bring_back(&mut fs, &mut medium, "tide") } else { store.remove(&mut fs, &mut medium, "tide") }.is_ok();
+            medium.write_budget = None;
+            let mut fs = fs::Fs::new(image);
+            let store = appstore::Store::load(&mut fs, &mut medium);
+            assert!(store.writable());
+            assert_eq!(store.has("tide"), back == done, "back {back}, {budget} writes");
+            assert_eq!(store.went("tide", without), Some(!store.has("tide")), "whose data is left over is known at the next start");
+            assert_eq!(fs.resolve_app_entry("/apps/tide").is_some(), store.has("tide"));
+        }
+    }
+}
+
+/// Nobody says that an app went whose directory could not be read: its data stays.
+#[test]
+fn an_unread_directory_says_nothing_of_a_deleted_app() {
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"", 0o100644)]);
+    let (mut medium, mut fs, mut store) = plain(4096);
+    put(&mut store, &mut fs, &mut medium, "tide", b"\x7fELF tide").unwrap();
+    let without = store.keep("tide").unwrap();
+    store.remove(&mut fs, &mut medium, "tide").unwrap();
+    let say = |m: &mut HostMedium| appstore::Store::load(&mut fs::Fs::new(image), m).went("tide", without);
+    assert_eq!(say(&mut medium), Some(true), "the only app there was");
+    medium.refuse_check = true;
+    assert_eq!(say(&mut medium), None);
+    medium.refuse_check = false;
+    // put back from an older state: refused as a whole
+    medium.sealed_gen = medium.sealed_gen.map(|g| g + 1);
+    assert_eq!(say(&mut medium), None);
+}
+
+#[test]
+fn lazy_program_id_uses_only_verified_file_chunks_and_the_length() {
+    let mut data = vec![b'a'; 65536];
+    data.extend_from_slice(b"xyz");
+    // Same two-chunk test vector as test_violet_symbols.py. Move the
+    // program after a license and change its path and manifest.
+    let first = 331;
+    for license in [b"".as_slice(), b"license".as_slice()] {
+        let program = if license.is_empty() { "bin/one" } else { "bin/two" };
+        let files = [("LICENSE", 0o644, license), (program, 0o755, data.as_slice())];
+        let raw = bundle::encode_with(program, program, &files, true).unwrap();
+        let meta = bundle::parse_metadata(&raw).unwrap();
+        let f = meta.files.iter().find(|f| f.path == program).unwrap();
+        bundle::sealed::register("sample", first, &raw);
+        let id = bundle::sealed::program_id(first, f.offset, f.len).unwrap();
+        let hex: String = id.iter().map(|v| format!("{v:02x}")).collect();
+        assert_eq!(hex, "3e6972364aebc1a0090ac1edb3ce4cfd2ff21872d2aef5befd55a6c1a1e3582a");
+        assert_ne!(bundle::sealed::program_id(first, f.offset, f.len - 1), Some(id));
+        assert!(bundle::sealed::program_id(first, f.offset + 1, f.len).is_none());
+        assert!(bundle::sealed::program_id(first, f.offset, u32::MAX).is_none());
+        bundle::sealed::forget("sample");
+        assert!(bundle::sealed::program_id(first, f.offset, f.len).is_none());
+    }
 }

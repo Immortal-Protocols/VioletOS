@@ -51,6 +51,8 @@ pub struct Phone {
     pub key: Option<[u8; 32]>,
     pub generation: u32,
     pub prompt_up: bool,
+    /// The board powers its controller only while asked (moto-g-play-2024).
+    pub on_demand: bool,
 }
 impl server::Board for Phone {
     fn now_us(&self) -> u64 {
@@ -58,6 +60,11 @@ impl server::Board for Phone {
     }
     fn up(&self) -> bool {
         self.air.on
+    }
+    fn power(&mut self, on: bool) {
+        if self.on_demand {
+            self.air.on = on;
+        }
     }
     fn open(&mut self, pid: u32, app: &[u8], system: bool) -> Option<u8> {
         self.air.mux.open(pid, app, system)
@@ -137,7 +144,7 @@ impl btremote::Link for Wire {
         let mut s = self.0.borrow_mut();
         if std::mem::take(&mut s.fault_next) {
             let b = &mut s.server.b;
-            let phone = Phone { air: std::mem::replace(&mut b.air, Air::new()), display: b.display, key: b.key, generation: b.generation, prompt_up: b.prompt_up };
+            let phone = Phone { air: std::mem::replace(&mut b.air, Air::new()), display: b.display, key: b.key, generation: b.generation, on_demand: b.on_demand, prompt_up: b.prompt_up };
             s.server = server::Server::new(phone);
             return server::after_fault(&mut s.server.b);
         }
@@ -153,7 +160,7 @@ impl btremote::Link for Wire {
 
 /// A Bluetooth service for this thread's Open Runtime side, its air given.
 pub fn service(air: Air, display: bool) -> Rc<RefCell<Svc>> {
-    let phone = Phone { air, display, key: None, generation: 0, prompt_up: false };
+    let phone = Phone { air, display, key: None, generation: 0, prompt_up: false, on_demand: false };
     let s = Rc::new(RefCell::new(Svc { server: server::Server::new(phone), window: vec![0; proto::WINDOW], fault_next: false }));
     btremote::host::set(Box::new(Wire(s.clone())));
     s
