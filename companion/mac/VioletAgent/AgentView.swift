@@ -2130,8 +2130,9 @@ struct BuildDetails: View {
         let failed = build.status == .failed || build.status == .stopped
         if failed {
             // what went wrong, once, in one sentence; the rest of what the build said is under Details
-            let said = BuildName.firstSentence(build.detail, limit: 160)
-            Text(said.isEmpty || AgentActivity.technical(said) ? "See Details for the last reported step." : said)
+            let said = BuildName.firstSentence(build.detail, limit: 220)
+            let compiler = said.hasPrefix(BuildFailure.lead)
+            Text(said.isEmpty || (!compiler && AgentActivity.technical(said)) ? "See Details for the last reported step." : said)
                 .font(Violet.text(13)).foregroundStyle(Violet.problemInk).lineLimit(3)
         }
         if build.title != build.displayTitle || !build.steps.isEmpty || failed {

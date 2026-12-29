@@ -102,6 +102,8 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
     case internalError(String)
     case unavailable(String)
     case timeout(String)
+    /// the app's own source did not build: the message holds the errors, for the caller to fix
+    case buildFailed(String)
 
     var httpStatus: Int {
         switch self {
@@ -113,6 +115,7 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
         case .internalError: return 500
         case .unavailable: return 503
         case .timeout: return 504
+        case .buildFailed: return 422
         }
     }
 
@@ -126,6 +129,7 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
         case .internalError: return "internal_error"
         case .unavailable: return "unavailable"
         case .timeout: return "timeout"
+        case .buildFailed: return "build_failed"
         }
     }
 
@@ -138,7 +142,8 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
              .payloadTooLarge(let msg),
              .internalError(let msg),
              .unavailable(let msg),
-             .timeout(let msg):
+             .timeout(let msg),
+             .buildFailed(let msg):
             return msg
         }
     }

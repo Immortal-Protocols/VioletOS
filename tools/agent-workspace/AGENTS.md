@@ -37,7 +37,7 @@ are separate. See `tools/vulkan/app-client/README.md` in the developer checkout.
 
 1. Make `apps/NAME/` (NAME: up to 12 lowercase letters, digits, `-`; not `example`). Copy `apps/example` (a working Stopwatch) as the starting point: `Cargo.toml` (rename the package to NAME), `app.txt` (the title shown on the phone, e.g. `Scorekeeper`) and `src/main.rs`.
 2. Write `src/main.rs`. Use only `std` and the `violet` crate; nothing else is available (builds are offline).
-3. Run `./build NAME`. It prints one JSON line with `path`, `bytes` and `seconds`, or the compiler errors. Fix errors and rebuild.
+3. Run `./build NAME`. It prints one JSON line with `path`, `bytes` and `seconds`, or the compiler errors (first ones first, warnings left out) and a JSON line whose `error` names the first. Fix errors and rebuild. With `"setup": true` this Mac lacks a tool: do not change the app, say so in your reply. An error `from another app in this workspace` is not in your app: say which app it names.
 4. Call `install_app` with `name`, `title` and `path`. It sends the program to the phone and returns when it is installed.
 
 ### The phone, from Rust
