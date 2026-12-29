@@ -14,6 +14,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+#[path = "topedge.rs"]
+pub mod topedge;
+#[path = "moving.rs"]
+pub mod moving;
+#[path = "turning.rs"]
+pub mod turning;
+
 pub const WIDTH: usize = 720;
 pub const HEIGHT: usize = 1600;
 pub const STRIDE: usize = WIDTH * 4;
@@ -34,7 +41,15 @@ pub enum Kind {
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
     /// `at` the stream's place in the ring, where its next frame is mixed in
     /// (pcmmix.rs; None until it first writes).
-    Audio { channels: u32, pending: Vec<u8>, at: Option<u32> },
+    Audio {
+        channels: u32,
+        pending: Vec<u8>,
+        at: Option<u32>,
+        #[cfg(target_arch = "aarch64")]
+        media: bool,
+        #[cfg(target_arch = "aarch64")]
+        interrupted: u32,
+    },
     /// Frames from the Camera service; `seen` is the last frame returned.
     Camera { seen: u32 },
     /// The microphone stream (16 kHz s16 mono); `seen` counts samples read.
@@ -208,345 +223,7 @@ impl Surface {
             bytes -= chunk;
         }
     }
-    fn dim_span(&self, mut offset: usize, out: &mut [u32], keep: u32) {
-        let mut pos = 0usize;
-        while pos < out.len() {
-            let chunk_bytes = (PAGE - offset % PAGE).min((out.len() - pos) * 4);
-            let n = chunk_bytes / 4;
-            let src = unsafe { core::slice::from_raw_parts(self.byte(offset) as *const u32, n) };
-            super::motion_draw::dim_copy(&mut out[pos..pos + n], src, keep);
-            offset += n * 4;
-            pos += n;
-        }
-    }
 }
-
-/// A surface's frame on show, as motion_draw reads frames.
-struct Shown<'a>(&'a Surface);
-impl super::motion_draw::Frame for Shown<'_> {
-    fn read(&self, y: usize, x0: usize, out: &mut [u32]) {
-        let s = self.0;
-        s.copy_span(s.shown as usize * BUFFER_BYTES + y * STRIDE + x0 * 4, out.as_mut_ptr() as usize, out.len() * 4);
-    }
-    fn read_dim(&self, y: usize, x0: usize, out: &mut [u32], keep: u32) {
-        let s = self.0;
-        let off = s.shown as usize * BUFFER_BYTES + y * STRIDE + x0 * 4;
-        if keep < 32 {
-            s.dim_span(off, out, keep);
-        } else {
-            s.copy_span(off, out.as_mut_ptr() as usize, out.len() * 4);
-        }
-    }
-}
-
-/// The app's frame made half size (motion_draw `halve`), for a window drawn small: sampled from
-/// it, a small window's text and lines do not crawl from frame to frame. Made a part a frame
-/// while the window is on its way to small (app_motion SMALL_SOON); kept, and drawn from in the
-/// next swipe at once if the app drew nothing since (motion_draw `HalfState`).
-struct Half {
-    px: Vec<u32>,
-    state: super::motion_draw::HalfState,
-}
-
-/// Half rows made a frame (spread over 4 frames so no single close frame spikes).
-const HALF_ROWS: usize = super::motion_draw::HH / 4;
-
-/// The next part of `app`'s frame made half size (`Half`), and the whole of it once it may be
-/// drawn from. None also when there is no room for it: the window is then sampled as it was,
-/// nearest.
-fn half_step<'h>(half: &'h mut Option<Half>, owner: u32, app: &Surface) -> Option<&'h [u32]> {
-    use super::motion_draw::{HalfState, HH, HW};
-    if half.is_none() {
-        // (once, kept: 1.1 MiB of the 48 MiB heap, never a failed allocation that takes the
-        // runtime down)
-        let mut px = Vec::new();
-        if px.try_reserve_exact(HW * HH).is_err() {
-            return None;
-        }
-        px.resize(HW * HH, 0);
-        *half = Some(Half { px, state: HalfState::default() });
-    }
-    let h = half.as_mut()?;
-    h.state.step(&mut h.px, owner, app.presents, &Shown(app), HALF_ROWS).then_some(&h.px[..])
-}
-
-// Never inlined: its scratch rows are kept out of the event loop's own frame (Runtime::run),
-// which with `run`'s 36 KiB once left 7 KiB of the then 64 KiB stack (supervisor.c
-// OPEN_STACK_PAGES, now 128 KiB) for every system call: on the 64-bit handset "open /apps/NAME"
-// from Home ran off its end. `home` is what is drawn round the movement (Home, or the app that
-// opened this one) and where its face comes from; `over`: the rows round it are drawn already (an
-// app still closing under this one), and only the cut is drawn. `small`: the app's frame made
-// half size, when it is made.
-#[inline(never)]
-fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32, over: bool, clip: Option<super::motion_draw::Rect>) {
-    use super::motion_draw::{draw_clipped, Plan, Rect};
-    let look = motion.look(corner);
-    let rect = |t: super::app_motion::Tile| Rect { x: t.x, y: t.y, w: t.w, h: t.h };
-    // With no tile of its own on the glass (the middle: an app opened from search, the agent or
-    // another app, or one whose tile is scrolled away) there is no face to enlarge: what is round
-    // it shows through in place instead (os/shell.js draws the app's own face there, which this
-    // cannot), so the app fades from and into exactly what is under it, never into an enlarged
-    // crop of other tiles. The cut has the face's corner (Faceplate round 18), grown with it
-    // while it is the tile's shape, the glass's own made small while it is a screen
-    // (app_motion `look`). Before the app's first frame only the tile's face is drawn.
-    let plan = Plan {
-        rect: rect(look.rect),
-        tile: rect(motion.tile),
-        corner: look.corner,
-        cover: look.cover,
-        plain: look.plain,
-        keep: look.keep,
-        hole: look.hole.zip(motion.ground).map(|(t, g)| (rect(t), g)),
-        in_place: !motion.at_home,
-        over,
-        band: band as usize,
-        small: look.small,
-        zoom: look.zoom,
-        ground: motion.ground.unwrap_or(0xff00_0000),
-    };
-    // the writable back buffer, all of it (scanout `target`)
-    let dst = unsafe { core::slice::from_raw_parts_mut(dst as *mut u32, WIDTH * HEIGHT) };
-    let face = |y: i32| motion.tile.face_row(look.rect, y);
-    draw_clipped(dst, &plan, clip, app.map(Shown).as_ref(), &Shown(home), small, face);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_motion_cpu(
-    dst: usize,
-    half: &mut Option<Half>,
-    motion: &super::app_motion::Motion,
-    app: Option<&Surface>,
-    home: &Surface,
-    under: Option<(&super::app_motion::Motion, &Surface)>,
-    home_surface: Option<&Surface>,
-    small_soon: bool,
-    band: u32,
-    corner: i32,
-    clip: Option<super::motion_draw::Rect>,
-) {
-    let small = match (app, small_soon) {
-        (Some(a), true) => half_step(half, motion.owner, a),
-        _ => {
-            if let Some(h) = half.as_mut() {
-                h.state.rest();
-            }
-            None
-        }
-    };
-    match (under, home_surface) {
-        (Some((c, c_app)), Some(h)) => {
-            render_motion(dst, Some(c_app), None, h, c, band, corner, false, None);
-            render_motion(dst, app, small, home, motion, band, corner, true, None);
-        }
-        _ => render_motion(dst, app, small, home, motion, band, corner, false, clip),
-    }
-}
-
-fn motion_gpu_layer(
-    motion: &super::app_motion::Motion,
-    corner: i32,
-    home: &Surface,
-    has_app: bool,
-    over: bool,
-    app_slot: u8,
-    home_slot: u8,
-) -> super::gpu::proto::MotionGpuLayer {
-    let look = motion.look(corner);
-    let tile = motion.tile;
-    let plain = look.plain.min(256);
-    let cover = if has_app { look.cover.min(256 - plain) } else { 256 - plain };
-    let clean = cover > 0 && motion.at_home && look.hole.is_some();
-    let tone = if plain > 0 || clean {
-        super::motion_draw::box_tone(
-            &Shown(home),
-            super::motion_draw::Rect { x: tile.x, y: tile.y, w: tile.w, h: tile.h },
-        )
-    } else {
-        0
-    };
-    super::gpu::proto::MotionGpuLayer {
-        rect_x: look.rect.x,
-        rect_y: look.rect.y,
-        rect_w: look.rect.w,
-        rect_h: look.rect.h,
-        tile_x: tile.x,
-        tile_y: tile.y,
-        tile_w: tile.w,
-        tile_h: tile.h,
-        corner: look.corner,
-        cover,
-        plain,
-        face_keep: if !motion.at_home && !over { look.keep.min(32) } else { 32 },
-        tone,
-        ground: if clean { motion.ground.unwrap_or(0xff00_0000) } else { 0 },
-        fy0: tile.face_row(look.rect, look.rect.y),
-        fy_end: tile.face_row(look.rect, look.rect.y + look.rect.h),
-        has_app: u8::from(has_app),
-        in_place: u8::from(!motion.at_home),
-        over: u8::from(over),
-        clean_ground: u8::from(clean),
-        app_slot,
-        home_slot,
-        _pad: [0, 0],
-    }
-}
-
-fn bounce_to_back(surf: &Surface, dst_idx: usize) {
-    surf.copy_span(
-        surf.shown as usize * BUFFER_BYTES,
-        super::scanout::surface(dst_idx),
-        STRIDE * HEIGHT,
-    );
-    super::scanout::clean_invalidate_back(dst_idx);
-}
-
-enum GpuMotionOutcome {
-    Done { tx0: u32, ty0: u32, tx1: u32, ty1: u32, dt_ns: u64 },
-    Busy,
-    FallbackPreTarget,
-    FallbackPostTarget { dst: usize, tx0: u32, ty0: u32, tx1: u32, ty1: u32, widened: bool },
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_gpu_motion(
-    motion: &super::app_motion::Motion,
-    app: Option<&Surface>,
-    home_id: u32,
-    home: &Surface,
-    home_pid: u32,
-    under: Option<(&super::app_motion::Motion, &Surface)>,
-    home_surface: Option<&Surface>,
-    band: u32,
-    corner: i32,
-    dirty_clip: Option<super::motion_draw::Rect>,
-) -> GpuMotionOutcome {
-    use super::gpu::proto::{STAGE_APP, STAGE_CLOSING, STAGE_HOME, MotionGpuCmd};
-    if !super::gpu::present() {
-        return GpuMotionOutcome::FallbackPreTarget;
-    }
-    let two_layers = matches!((under, home_surface), (Some(_), Some(_)));
-    if two_layers && home_id != home_pid {
-        return GpuMotionOutcome::FallbackPreTarget;
-    }
-
-    let bg_surf = match (under, home_surface) {
-        (Some(_), Some(h)) => h,
-        _ => home,
-    };
-    let reqs: [Option<(u32, u32, &Surface)>; 3] = [
-        Some((STAGE_HOME, home_id, bg_surf)),
-        app.map(|a| (STAGE_APP, motion.owner, a)),
-        match (under, home_surface) {
-            (Some((c, c_app)), Some(_)) => Some((STAGE_CLOSING, c.owner, c_app)),
-            _ => None,
-        },
-    ];
-
-    let mut needs_bounce = false;
-    for entry in reqs.iter().flatten() {
-        let &(slot, pid, surf) = entry;
-        if super::gpu::is_staged(slot, pid, surf.presents, surf.shown) {
-            continue;
-        }
-        if let Some(clean_buf) = super::scanout::find_clean_surface(pid, surf.presents, surf.shown) {
-            super::scanout::clean_for_gpu_read(clean_buf);
-            if !super::gpu::stage_surface(slot, clean_buf as u32, 0, HEIGHT as u32) {
-                return GpuMotionOutcome::FallbackPreTarget;
-            }
-            super::gpu::note_staged(slot, pid, surf.presents, surf.shown);
-        } else {
-            needs_bounce = true;
-        }
-    }
-
-    let (tx0, ty0, tx1, ty1) = if needs_bounce {
-        (0u32, 0u32, WIDTH as u32, HEIGHT as u32)
-    } else {
-        match dirty_clip {
-            Some(c) => (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32),
-            None => (0, band, WIDTH as u32, HEIGHT as u32),
-        }
-    };
-
-    let Some(dst_idx) = super::scanout::target_gpu_rect(tx0, ty0, tx1, ty1) else {
-        return GpuMotionOutcome::Busy;
-    };
-
-    let t0 = sys::now_ns();
-    if needs_bounce {
-        for entry in reqs.iter().flatten() {
-            let &(slot, pid, surf) = entry;
-            if super::gpu::is_staged(slot, pid, surf.presents, surf.shown) {
-                continue;
-            }
-            bounce_to_back(surf, dst_idx);
-            if !super::gpu::stage_surface(slot, dst_idx as u32, 0, HEIGHT as u32) {
-                let dst = super::scanout::fallback_cpu_target(dst_idx);
-                return GpuMotionOutcome::FallbackPostTarget { dst, tx0, ty0, tx1, ty1, widened: true };
-            }
-            super::gpu::note_staged(slot, pid, surf.presents, surf.shown);
-        }
-    }
-
-    let behind_m = match (under, home_surface) {
-        (Some((c, _)), Some(_)) => c,
-        _ => motion,
-    };
-    let b_look = behind_m.look(corner);
-    let (has_hole, hole_x, hole_y, hole_w, hole_h, hole_ground) =
-        match b_look.hole.zip(behind_m.ground) {
-            Some((h, g)) => (1, h.x, h.y, h.w, h.h, g),
-            None => (0, 0, 0, 0, 0, 0),
-        };
-    let (layer_count, layers) = match (under, home_surface) {
-        (Some((c, _)), Some(h)) => (
-            2,
-            [
-                motion_gpu_layer(c, corner, h, true, false, STAGE_CLOSING as u8, STAGE_HOME as u8),
-                motion_gpu_layer(motion, corner, home, app.is_some(), true, STAGE_APP as u8, STAGE_HOME as u8),
-            ],
-        ),
-        _ => (
-            1,
-            [
-                motion_gpu_layer(motion, corner, home, app.is_some(), false, STAGE_APP as u8, STAGE_HOME as u8),
-                Default::default(),
-            ],
-        ),
-    };
-    let cmd = MotionGpuCmd {
-        dst_surf: dst_idx as u32,
-        clip_x0: tx0 as i32,
-        clip_y0: ty0 as i32,
-        clip_x1: tx1 as i32,
-        clip_y1: ty1 as i32,
-        home_slot: STAGE_HOME,
-        zoom: b_look.zoom,
-        keep: b_look.keep,
-        ground: behind_m.ground.unwrap_or(0xff00_0000),
-        has_hole,
-        hole_x,
-        hole_y,
-        hole_w,
-        hole_h,
-        hole_ground,
-        layer_count,
-        layers,
-    };
-    if !super::gpu::motion_composite(&cmd) {
-        let dst = super::scanout::fallback_cpu_target(dst_idx);
-        return GpuMotionOutcome::FallbackPostTarget {
-            dst,
-            tx0,
-            ty0,
-            tx1,
-            ty1,
-            widened: needs_bounce,
-        };
-    }
-    GpuMotionOutcome::Done { tx0, ty0, tx1, ty1, dt_ns: sys::now_ns().saturating_sub(t0) }
-}
-
 
 impl Shell {
     /// Arm for taps now unless a finger is already down (it must lift first).
@@ -567,156 +244,13 @@ impl Shell {
     }
 }
 
-/// How the last open or close went, for the log (`tools/moto.py meter`): when it began, how
-/// many frames, the time drawing them, the gaps between them, the wait for a cold app.
-#[derive(Default, Clone, Copy)]
-struct MotionMeter {
-    began: u64,
-    frames: u32,
-    draw_ns: u64,
-    draw_max: u64,
-    last: u64,
-    gap_max: u64,
-    over: u32,
-    waited: u64,
-    /// While the movement waits for a cold app's first frame: since when.
-    wait_from: u64,
-    first: u64,
-    /// Where the longest gap ended (a frame's number) and where the finger let go of a
-    /// closing (0: it did not): a stall before the release is the finger's (the cable's
-    /// moves), at or after it the hand-over to Home's.
-    gap_at: u32,
-    released: u32,
-    /// gaps over 20 ms after the finger let go, and the longest of them (the hand's own frames before)
-    over_free: u32,
-    gap_free: u64,
-    /// The longest time the display held the buffer, a frame retried meanwhile.
-    busy_from: u64,
-    busy_max: u64,
-    /// The time the hand-over to Home took (its focus and the closing app's loss of it).
-    handed: u64,
-    /// When the finger let go of a closing, and the time before it when nothing was due to be
-    /// drawn (the finger held still, the movement at rest under it): that wait is the finger's,
-    /// not a slow frame, so the gap across the release is counted from the release.
-    release_at: u64,
-    still: u64,
-    /// A closing: how far its tile gave way as it landed (0: it went to the middle, no tile).
-    nudge: f32,
-}
-
-impl MotionMeter {
-    /// Whether the app in front has drawn yet (the movement goes on while it has not).
-    fn app_drawn(&mut self, drawn: bool, now: u64) {
-        if !drawn && self.wait_from == 0 {
-            self.wait_from = now;
-        } else if drawn && self.wait_from != 0 {
-            self.waited += now.saturating_sub(self.wait_from);
-            self.wait_from = 0;
-        }
-    }
-    fn frame(&mut self, at: u64, drew: u64) {
-        if self.busy_from != 0 {
-            self.busy_max = self.busy_max.max(at.saturating_sub(self.busy_from));
-            self.busy_from = 0;
-        }
-        if self.frames == 0 {
-            self.first = at.saturating_sub(self.began);
-        } else {
-            let from = if self.release_at > self.last {
-                self.still += self.release_at - self.last;
-                self.release_at
-            } else {
-                self.last
-            };
-            let gap = at.saturating_sub(from);
-            if gap > self.gap_max {
-                self.gap_at = self.frames;
-            }
-            self.gap_max = self.gap_max.max(gap);
-            if gap > 20_000_000 {
-                self.over += 1;
-            }
-            if self.released != 0 && self.frames > self.released {
-                self.gap_free = self.gap_free.max(gap);
-                self.over_free += (gap > 20_000_000) as u32;
-            }
-        }
-        self.last = at;
-        self.frames += 1;
-        self.draw_ns += drew;
-        self.draw_max = self.draw_max.max(drew);
-    }
-    fn report(&self, what: &str) {
-        if self.frames == 0 {
-            return;
-        }
-        let span = self.last.saturating_sub(self.began);
-        let gaps = self.frames.saturating_sub(1).max(1) as u64;
-        crate::log!(
-            "{what}: movement {} frames in {} ms, first after {} ms (waited for the app {} ms), gap avg {} max {} ms, over 20 ms {}, draw avg {} max {} ms",
-            self.frames,
-            span / 1_000_000,
-            self.first / 1_000_000,
-            self.waited / 1_000_000,
-            Tenths::ms((self.last.saturating_sub(self.began).saturating_sub(self.first).saturating_sub(self.still)) / gaps),
-            Tenths::ms(self.gap_max),
-            self.over,
-            Tenths::ms(self.draw_ns / self.frames.max(1) as u64),
-            Tenths::ms(self.draw_max),
-        );
-        crate::log!(
-            "{what}: longest gap at frame {} of {}, let go at {} after {} ms still (after it: over 20 ms {}, longest {} ms), display held {} ms, hand-over {} ms{}",
-            self.gap_at,
-            self.frames,
-            self.released,
-            (self.still + 500_000) / 1_000_000,
-            self.over_free,
-            Tenths::ms(self.gap_free),
-            Tenths::ms(self.busy_max),
-            Tenths::ms(self.handed),
-            match (what, self.nudge) {
-                ("close", n) if n > 0.0 => {
-                    let tenths = (n * 1000.0 + 0.5) as u64;
-                    let mut s = String::from(", landed in its tile, which gave ");
-                    super::appstore::push_u64(&mut s, tenths / 10);
-                    s.push('.');
-                    super::appstore::push_u64(&mut s, tenths % 10);
-                    s.push_str(" %");
-                    s
-                }
-                ("close", _) => String::from(", landed in the middle (no tile)"),
-                _ => String::new(),
-            },
-        );
-    }
-}
-
-/// A count of tenths written as "16.7", with integers alone: printing a float links core's
-/// float formatting (12 KiB) into the Open Runtime, whose catalog has a fixed window on the
-/// handset (image/packages/package_format.py HANDSET_LIMIT). The movement lines read as before
-/// (tools/moto.py meter and smooth parse them).
-struct Tenths(u64);
-
-impl Tenths {
-    /// Nanoseconds as milliseconds, rounded to a tenth.
-    fn ms(ns: u64) -> Tenths {
-        Tenths((ns + 50_000) / 100_000)
-    }
-}
-
-impl core::fmt::Display for Tenths {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        write!(f, "{}.{}", self.0 / 10, self.0 % 10)
-    }
-}
-
 /// Home's tiles, where each stands now (apps/open/home: written whenever something comes in
 /// front of Home; app_motion.rs `Tile::from_home` reads a line).
 const HOME_TILES: &str = "/tmp/.home-tiles";
-/// Sent to Home alone (a lifecycle event) the frame an application lands in its tile: x and y
-/// the tile's middle, `code` how far it gives way in ten-thousandths of its size
-/// (app_motion.rs `nudge`). Home answers it by drawing that tile giving way and coming back.
-const LIFECYCLE_LANDED: i32 = 6;
+/// What an application of the image wants Home to open (apps/lib/violet/src/faceplate/mod.rs `request_open`): it is written, then `home` is said.
+const HOME_OPENS: &str = "/tmp/.faceplate-open";
+/// What an application looks like, for My Violet (`picture_of`): only its manifest names this file.
+const PICTURE: &str = "/tmp/.app-picture";
 
 /// The agent's screen held from the bottom edge (os/agent.js `lip`): the agent stays in front
 /// while the finger drags, and Display draws the screen as the liquid's outline at its p.
@@ -734,26 +268,13 @@ struct LipHold {
 /// Below this p the app under the agent's screen is soon seen round the outline: the surface
 /// holds Home's frame from here down. From LIP_PAGE_FROM (Display's SEEN_FROM, 0.88) up the
 /// agent's page is seen through the outline: the surface holds the page from there. Between
-/// them the outline covers all of the screen (beside the key, from 0.853 up) and the surface
+/// them the outline covers all of the screen (from 0.86 up: belly.rs `COVERS`) and the surface
 /// keeps what it held, so a finger resting at the line does not copy a frame at each move.
 const LIP_HOME_BELOW: f32 = 0.865;
 const LIP_PAGE_FROM: f32 = 0.88;
 /// The outline over all of the screen in the tone, the page not seen through it: where it
 /// stands while what the surface holds changes.
 const LIP_COVER: f32 = 0.872;
-
-/// Last drawn motion rectangle and background parameters (`keep`, `zoom`, `hole`), enabling
-/// pixel-exact dirty-rect updates whenever Home behind the window is unchanged between frames.
-#[derive(Clone, Copy)]
-struct MotionDirty {
-    rect: super::motion_draw::Rect,
-    home_pid: u32,
-    home_presents: u32,
-    band: u32,
-    keep: u32,
-    zoom: u32,
-    hole: Option<(super::motion_draw::Rect, u32)>,
-}
 
 /// Cached parsed contents of `/tmp/.home-tiles`, refreshed only when the raw bytes change.
 #[derive(Default)]
@@ -803,35 +324,36 @@ impl HomeTilesCache {
     }
 }
 
-/// A cold `open` whose `Motion::opening()` frame 0 has already started while `launch()`
-/// is deferred until frame 0 is presented.
-struct PendingOpen {
-    caller: usize,
-    path: String,
-    pid: u32,
-}
-
 #[derive(Default)]
 pub struct Shell {
+    pub(super) replacement: Option<super::replacement::Replacement>,
+    replacement_open: Option<super::replacement::Receipt>,
+    /// The phone's top edge, over whatever is in front (topedge.rs).
+    pub top: topedge::Top,
+    /// The application that was in front before the one that is now: slot and process (`front before`).
+    before: Option<(usize, u32)>,
+    /// What each application's page stands on, as it was last seen (`page_ground`), and the ground of the look it was seen in:
+    /// what the screen is filled with until its first frame (moving.rs `known_ground`). A dark game from a light Home, or a
+    /// light page from a dark one, came with a flash.
+    grounds: alloc::collections::BTreeMap<String, (u32, Option<u32>)>,
+    /// The window that opens, closes or is held, and what its last frame left on the glass (None:
+    /// all of the next is drawn); the closings under it and what they are drawn with (moving.rs).
     motion: Option<super::app_motion::Motion>,
-    /// Dirty-rect state for the previous motion frame when Home behind it is static.
-    motion_dirty: Option<MotionDirty>,
+    motion_dirty: Option<super::motion_draw::Last>,
+    moving: moving::Moving,
+    /// Light turns into dark (turning.rs).
+    turning: turning::Turning,
     /// Cached parsed `/tmp/.home-tiles`.
     home_tiles: HomeTilesCache,
-    /// Cold app open deferred until frame 0 of `Motion::opening()` has been shown.
-    pending_open: Option<PendingOpen>,
     /// A finger holding the agent's screen from the bottom edge.
     lip: Option<LipHold>,
     /// Let go short, the agent's screen goes back to 1 over Home's frame: whose, and when its
     /// outline covers the screen again (the agent's page goes into the surface then).
     lip_back: Option<(u32, u64)>,
-    /// An app still closing into its tile when another was opened (os/shell.js: the old one's
-    /// glide goes on while the new one opens): drawn under `motion` until it lands.
-    closing: Option<super::app_motion::Motion>,
-    /// Home has been told when the app of this pid lands in its tile (`tell_landing`).
-    told: Option<u32>,
-    meter: MotionMeter,
-    origin: Option<(u32,super::app_motion::Tile)>,
+    /// Where the applications one came to since Home was last there came from (places.rs: they go back there).
+    pub places: super::places::Places,
+    /// Violet is in front, under the top edge's black, which still runs down over what was there before (`on_glass`).
+    under: Option<super::places::Under>,
     pub dirty: bool,
     /// A touch counts only after the finger has been lifted since coming to the front.
     pub armed: bool,
@@ -839,8 +361,6 @@ pub struct Shell {
     /// let go by Display, a hold taken by another app in front): the rest of it is no one's
     /// until the lift (app_motion `swallowed`), never a fresh press mid-screen.
     swallow: bool,
-    /// The app's frame made half size, for a small window (render_motion).
-    half: Option<Half>,
     /// The press began on the band (trusted_ui.rs): the app never sees it.
     in_band: bool,
     held: bool,
@@ -1184,7 +704,7 @@ pub mod mic {
     const _: () = assert!(mic_policy::MIC_KEEP_ASLEEP == MIC_KEEP_ASLEEP);
     const HEADER: *mut u32 = 0x0910_0000 as *mut u32;
     const RING: *const i16 = 0x0911_1000 as *const i16;
-    pub const SAMPLES: u32 = 8 * 4096 / 2;
+    pub const SAMPLES: u32 = if cfg!(fogona_board) { 4096 * 2 } else { 4096 * 4 };
     static READERS: AtomicU32 = AtomicU32::new(0);
     pub fn written() -> u32 {
         unsafe { HEADER.add(17).read_volatile() }
@@ -1206,6 +726,9 @@ pub mod mic {
     }
     pub fn single_reader() -> bool {
         READERS.load(Ordering::Relaxed) == 1
+    }
+    pub fn readers() -> u32 {
+        READERS.load(Ordering::Relaxed)
     }
     /// The microphone again after the app in front changed (it turns off then).
     pub fn resume(keep_asleep: bool) {
@@ -1232,18 +755,23 @@ pub mod mic {
             request(EXECUTE, MICROPHONE, MIC_OFF);
         }
     }
-    /// Samples after `seen`, up to `max`; an overrun skips to the newest second.
-    pub fn take(seen: &mut u32, max: usize) -> alloc::vec::Vec<u8> {
+    /// Samples after `seen`, up to `max`; an overrun skips to the oldest retained frame.
+    pub fn take(seen: &mut u32, max: usize, paired: bool) -> alloc::vec::Vec<u8> {
         let w = written();
         core::sync::atomic::fence(Ordering::Acquire);
         if w.wrapping_sub(*seen) > SAMPLES {
             *seen = w.wrapping_sub(SAMPLES);
         }
         let n = (w.wrapping_sub(*seen) as usize).min(max);
-        let mut v = alloc::vec::Vec::with_capacity(n * 2);
+        let mut v = alloc::vec::Vec::with_capacity(n * if paired { 4 } else { 2 });
         for k in 0..n as u32 {
             let s = unsafe { RING.add((seen.wrapping_add(k) % SAMPLES) as usize).read_volatile() };
             v.extend_from_slice(&s.to_le_bytes());
+            if paired {
+                let index = SAMPLES + seen.wrapping_add(k) % SAMPLES;
+                let r = unsafe { RING.add(index as usize).read_volatile() };
+                v.extend_from_slice(&r.to_le_bytes());
+            }
         }
         *seen = seen.wrapping_add(n as u32);
         v
@@ -1251,7 +779,7 @@ pub mod mic {
 }
 
 /// The PCM ring shared with Audio (see services/audio/process.rs).
-const PCM_HEADER: *mut u32 = 0x0910_0000 as *mut u32;
+pub(super) const PCM_HEADER: *mut u32 = 0x0910_0000 as *mut u32;
 const PCM_RING: *mut [i16; 2] = 0x0910_1000 as *mut [i16; 2];
 const PCM_FRAMES: u32 = 16 * 4096 / 4;
 /// Audio writes its magic when it starts; the pages exist only with Audio.
@@ -1264,6 +792,12 @@ fn pcm_heads() -> (u32, u32) {
 /// Frames the stream at `at` may still queue (pcmmix.rs).
 fn pcm_room(at: Option<u32>) -> u32 {
     let (written, played) = pcm_heads();
+    // Bound command-to-silence latency. Bluetooth already has a relay
+    // queue and the sink has its own media buffer.
+    #[cfg(target_arch = "aarch64")]
+    if super::btlink::streaming() {
+        return super::pcmmix::room(at, written, played, 48 * 60);
+    }
     super::pcmmix::room(at, written, played, PCM_FRAMES)
 }
 /// Mix whole frames from `data` (after any partial frame left over) into the
@@ -1274,10 +808,32 @@ pub fn audio_write(channels: u32, pending: &mut Vec<u8>, at: &mut Option<u32>, d
     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     // The ring is this runtime's to write; Audio only reads it.
     let ring = unsafe { core::slice::from_raw_parts_mut(PCM_RING, PCM_FRAMES as usize) };
+    #[cfg(target_arch = "aarch64")]
+    let data = if super::btlink::streaming() {
+        let bytes = super::pcmmix::room(*at, written, played, 48 * 60) as usize * channels as usize * 2;
+        &data[..data.len().min(bytes.saturating_sub(pending.len()))]
+    } else { data };
     let take = super::pcmmix::write(ring, &mut written, played, at, channels, pending, data);
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     unsafe { PCM_HEADER.add(2).write_volatile(written) };
     take
+}
+
+/// AUDIO_IOC_DROP: what the stream at `at` wrote and has not been heard is not to be heard. Audio looks at PCM_DROP_GENERATION a thousand
+/// times a second, ends the sound and skips to the frame in PCM_DROP_TO, the end of the ring (services/audio/process.rs). What another
+/// application had queued there goes with it, a third of a second at most.
+pub fn audio_drop(at: &mut Option<u32>) {
+    let (written, played) = pcm_heads();
+    if !super::pcmmix::to_be_heard(*at, played) {
+        return;
+    }
+    unsafe {
+        PCM_HEADER.add(PCM_DROP_TO).write_volatile(written);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        PCM_HEADER.add(PCM_DROP_GENERATION).write_volatile(PCM_HEADER.add(PCM_DROP_GENERATION).read_volatile().wrapping_add(1));
+    }
+    // (what it writes next goes behind that, also before Audio has looked)
+    *at = Some(written);
 }
 
 pub const ROW_Y: usize = 260;
@@ -1311,8 +867,21 @@ fn is_ephemeral_setting(k: &str) -> bool {
 
 impl Runtime {
     /// The voice agent has a Mac: "peer" in its state, /data/agent.
+    /// Read each time: what may be installed over USB and whether the agent
+    /// starts depend on it.
     pub fn agent_paired(&self) -> bool {
-        self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true)
+        let paired = self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true);
+        self.agent_paired_cache.set(Some(paired));
+        paired
+    }
+    /// The same for a status report, which apps ask for again and again.
+    /// `/data/agent` is stored on Storage, not resident in the file bridge, so
+    /// reading it while a Storage commit is in flight waits for the commit and
+    /// holds every app's calls behind it. Reuse the last known value while a
+    /// commit is in flight and refresh on the next call after it finishes.
+    fn agent_paired_lately(&self) -> bool {
+        let known = self.agent_paired_cache.get().filter(|_| super::data::waiting() || super::data::wanted());
+        known.unwrap_or_else(|| self.agent_paired())
     }
     pub(super) fn settings_text(&self) -> String {
         self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
@@ -1345,7 +914,7 @@ impl Runtime {
         for (n, _) in self.fs.list("/apps") {
             if !n.starts_with('.') && !titled.contains(&n) {
                 let p = super::appstore::app_path(&n);
-                if p != super::HOME_APP {
+                if p != super::HOME_APP && p != topedge::APP {
                     out.push(p);
                 }
             }
@@ -1379,6 +948,7 @@ impl Runtime {
     }
     /// Show the Home app when nothing else is in front (or the list without one).
     pub fn show_home(&mut self) {
+        self.shell.replacement = None;
         match self.home {
             Some(h) if self.apps[h].is_some() => {
                 if self.foreground != Some(h) {
@@ -1485,118 +1055,6 @@ impl Runtime {
         }
     }
 
-    // Own the contact until release, including when the user catches an opening or returning app.
-    fn home_contact(&mut self, i: usize, x: i32, y: i32, down: bool, now: u64) -> bool {
-        use super::app_motion::{Edge, Motion, Tile, EDGE, H, MARGIN};
-        if self.home == Some(i) || !self.focused || super::trusted_ui::covers() { return false; }
-        let Some(app) = self.apps[i].as_ref() else { return false };
-        let owner = app.pid;
-        let agent = cfg!(band_over_app) && self.started_from(i, "/apps/agent");
-        // the agent's screen held from the bottom edge: the finger draws its outline in until
-        // it lets go
-        if let Some(hold) = self.shell.lip.filter(|h| h.owner == owner) {
-            if !(down && !self.shell.held) {
-                self.lip_contact(i, hold, x, y, down, now);
-                return true;
-            }
-            // a finger come down while the hold thought one was still on the glass (its lift
-            // never reached the shell): the old hold is over, and this is a contact of its own
-            self.lip_cancel();
-        }
-        // A finger down in the strip (or the margin above it, where only a flick whose first
-        // move carries back into the strip becomes the gesture): undecided until it moves, the
-        // same for every app, the agent too (app_motion `touch`).
-        if down && !self.shell.held && y >= H - EDGE - MARGIN {
-            if !self.shell.motion.is_some_and(|m| m.owner == owner) {
-                let tile = self.home_tile(i, owner);
-                let mut motion = Motion::opened(owner, tile.unwrap_or(Tile::fallback()), now);
-                motion.at_home = tile.is_some();
-                motion.ground = self.home_ground();
-                motion.corner = self.home_corner();
-                self.shell.motion = Some(motion);
-            }
-            self.shell.motion.as_mut().unwrap().grab(x, y, now);
-            self.shell.held = true;
-            self.shell.last_xy = (x, y);
-            return true;
-        }
-        let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == owner && m.has_contact()) else { return false };
-        let edge = m.touch(x, y, down, now);
-        let lip = m.lip();
-        let idle = m.shows_app() && !m.has_contact();
-        let decided = m.decided;
-        match edge {
-            Edge::Kept => {}
-            // The agent's own screen is left from the bottom edge as any application is, but it
-            // runs back into the liquid (Faceplate rounds 34 and 35), and it follows the finger
-            // there (os/agent.js `lip`): once the drag is the Home gesture the screen IS the
-            // liquid's outline at the finger's p, drawn by Display, while the agent stays in
-            // front; let go, it closes from there or goes back (`lip_contact`). One movement:
-            // no app shrinks under it. Where Display draws no liquid it goes to Home at once
-            // and Display's closing is that movement; the rest of the contact is no one's.
-            Edge::Began if agent => {
-                self.shell.motion = None;
-                self.shell.last_xy = (x, y);
-                self.shell.held = true;
-                if lip.is_some_and(|lip| self.lip_begin(i, owner, lip)) {
-                    return true;
-                }
-                crate::log!("agent screen: Display draws no liquid here, Home at once");
-                self.shell.swallow = true;
-                self.hand_to_home();
-                return true;
-            }
-            Edge::Began => {}
-            // A contact in the edge strip that did not become the Home gesture is the app's: a
-            // tap there (space, 123, the action key in the keyboard's bottom padding) or a drag
-            // that went sideways or down. It reaches the app as it happened, from its start.
-            Edge::Hand { origin: (ox, oy) } => {
-                if idle {
-                    self.shell.motion = None;
-                }
-                // a lift is where the finger last was (the controller's release need not carry a
-                // place: QEMU's is 0, 0), as touch_at's own lifts are
-                let (x, y) = if down { (x, y) } else { self.shell.last_xy };
-                self.shell.held = down;
-                self.shell.last_xy = (x, y);
-                let t = now / 1000;
-                self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_DOWN, code: 0, x: ox, y: oy, value: 0 });
-                self.event(i, InputEvent { timestamp_us: t, kind: if down { EVENT_TOUCH_MOVE } else { EVENT_TOUCH_UP }, code: 0, x, y, value: 0 });
-                return true;
-            }
-            Edge::Let { home } | Edge::Jumped { home } => {
-                if let Some(d) = decided {
-                    crate::log!(
-                        "swipe let go: {} ({}), rise {} px at {} {} px/s, {} moves, the last {} ms before the lift, ring={}",
-                        if home { "home" } else { "back" }, d.why, d.rise as i32, d.vx as i32, d.vy as i32, d.moves, d.quiet_ms,
-                        if self.ring.live() { "live" } else { "off" },
-                    );
-                }
-                // (last_xy stays where the finger was last seen: a lift need not carry a place, and
-                // another finger's press sets its own below)
-                self.shell.held = false;
-                self.shell.meter.released = self.shell.meter.frames;
-                self.shell.meter.release_at = now;
-                if home {
-                    // Committed to Home: from now on every touch is Home's, while the closing
-                    // movement goes on drawing (os/shell.js close(): `current` is cleared at once).
-                    let t0 = sys::now_ns();
-                    self.hand_to_home();
-                    self.shell.meter.handed = sys::now_ns().saturating_sub(t0);
-                }
-                if let Edge::Jumped { .. } = edge {
-                    // another finger: a contact of its own, routed as a new press
-                    crate::log!("swipe: another finger at {},{}", x, y);
-                    self.touch_at(x, y, true, now);
-                }
-                return true;
-            }
-        }
-        self.shell.held = down;
-        self.shell.last_xy = (x, y);
-        true
-    }
-
     /// The finger was lost without its lift (`why`: Display's word says no finger is down while
     /// the shell thinks one is, and every report waiting was taken; or Display owed a lift for a
     /// contact it took away: mod.rs). A swipe it held goes back to its app, never home; the
@@ -1611,6 +1069,10 @@ impl Runtime {
             return;
         }
         if !self.shell.held && !self.shell.swallow {
+            return;
+        }
+        if self.shell.top.held() {
+            self.top_touch(0, 0, false, sys::now_ns());
             return;
         }
         crate::log!("touch: {}, the finger is let go at {},{}", why, self.shell.last_xy.0, self.shell.last_xy.1);
@@ -1629,22 +1091,6 @@ impl Runtime {
         let (x, y) = self.shell.last_xy;
         self.touch_at(x, y, false, now);
         self.shell.held = false;
-    }
-
-    /// Make Home the app in front without ending the movement in progress: the app that is
-    /// closing loses focus, Home gains it and takes every touch, and motion_tick keeps
-    /// drawing the closing app's last frame over Home's live one until it lands.
-    fn hand_to_home(&mut self) {
-        let Some(h) = self.home.filter(|&h| self.apps[h].is_some()) else { return };
-        if self.foreground == Some(h) {
-            return;
-        }
-        // (it goes into Home: Home is drawn round it from now on, not the app that opened it)
-        if let Some(m) = self.shell.motion.as_mut() {
-            m.under = None;
-        }
-        self.front(Some(h), true);
-        self.lifecycle(h, LIFECYCLE_FOCUS_GAINED);
     }
 
     /// The drag up from the bottom edge on the agent's screen is recognised: Display takes the
@@ -1753,7 +1199,8 @@ impl Runtime {
             // back over Home, seen round the outline until it covers the screen again: the page
             // goes into the surface then (`lip_tick`), and is seen through the outline from then
             lip_call(LIP_BACK, v, false, true);
-            let t = super::app_motion::Lip::back_after(hold.lip.p, v, LIP_HOME_BELOW).unwrap_or(0.0);
+            // (and a refresh more: what is seen of the outline is the picture before)
+            let t = super::app_motion::Lip::back_after(hold.lip.p, v, LIP_HOME_BELOW).unwrap_or(0.0) + 1.0 / 60.0;
             self.shell.lip_back = Some((hold.owner, sys::now_ns() + (t * 1e9) as u64));
         } else {
             // the agent's latest page in the surface before the outline lets it be seen again
@@ -1838,15 +1285,36 @@ impl Runtime {
         }
     }
 
-    /// The tile an app goes home into: the one Home shows for it now (its list, written whenever
-    /// something came in front of it: after a scroll, a resize in edit mode, for an app opened
-    /// from search, the agent or another app); else the tile it was opened from; None: the
-    /// middle of the glass.
-    fn home_tile(&mut self, i: usize, owner: u32) -> Option<super::app_motion::Tile> {
+    /// Where application `i` goes when it is left (places.rs: back to where it came from). Its sign is the one Home shows for it
+    /// now (its list, written whenever something came in front of it: after a scroll, a resize in edit
+    /// mode), else the one it was opened from.
+    pub(super) fn way_of(&mut self, i: usize, owner: u32) -> super::places::Way {
         self.sync_home_tiles();
         let listed = self.shell.home_tiles.tiles.iter().find_map(|(path, t)| self.started_from(i, path).then_some(*t));
-        let opened_from = self.shell.origin.filter(|&(pid, t)| pid == owner && t.on_glass()).map(|(_, t)| t);
-        listed.or(opened_from)
+        let violet = self.started_from(i, super::places::VIOLET);
+        match self.shell.places.way(owner, violet, listed) {
+            // (the page it came out of is not there any more)
+            super::places::Way::Page { of, .. } if self.on_page(of).is_none() => {
+                self.shell.places.over(owner);
+                self.shell.places.way(owner, violet, listed)
+            }
+            way => way,
+        }
+    }
+
+    /// Application `n`, which has just come in front, came out of the right side: it goes back there.
+    pub(super) fn from_the_side(&mut self, n: usize) {
+        if let Some(pid) = self.apps[n].as_ref().map(|a| a.pid) {
+            self.shell.places.comes(pid, super::places::Place::Side);
+        }
+    }
+
+    /// The tile it goes home into, if it goes into one.
+    fn home_tile(&mut self, i: usize, owner: u32) -> Option<super::app_motion::Tile> {
+        match self.way_of(i, owner) {
+            super::places::Way::Sign(tile) => Some(tile),
+            _ => None,
+        }
     }
 
     /// Home's ground (0xAARRGGBB), the first line of its list of tiles ("ground 0x..."): the
@@ -1858,7 +1326,18 @@ impl Runtime {
 
     /// Active fill color when clearing before an app's first frame, falling back to `LAUNCH_GROUND`.
     pub(super) fn launch_ground(&mut self) -> u32 {
-        self.active_ground().unwrap_or(LAUNCH_GROUND)
+        let path = self.foreground.and_then(|i| self.apps[i].as_ref()).map(|a| a.path.clone());
+        let own = path.and_then(|path| self.known_ground(&path));
+        own.or_else(|| self.active_ground()).unwrap_or(LAUNCH_GROUND)
+    }
+
+    /// The ground of the page application `i` shows: beside what stands on it, 3 pt in from each side, two of three points
+    /// agreeing (as Display sees the agent's).
+    fn page_ground(&self, i: usize) -> Option<u32> {
+        let s = self.apps[i].as_ref()?.surface.as_ref().filter(|s| s.has_frame)?;
+        let at = |x: usize, y: usize| unsafe { (s.byte(s.shown as usize * BUFFER_BYTES + y * STRIDE + x * 4) as *const u32).read_volatile() } | 0xff00_0000;
+        let (a, b, c) = (at(6, 600), at(6, 1000), at(713, 800));
+        if a == b || a == c { Some(a) } else { (b == c).then_some(b) }
     }
 
     /// The corner of Home's tiles (device px), from its list of tiles ("corner N").
@@ -1866,504 +1345,6 @@ impl Runtime {
         self.sync_home_tiles();
         self.shell.home_tiles.corner
     }
-
-    /// Home's surface, once it has drawn.
-    fn home_surface(&self) -> Option<&Surface> {
-        self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame)
-    }
-
-    /// Send the app in front home on the closing movement, as a swipe's release does (its spring
-    /// into its tile, the landing felt, the tile giving way): the band held for a second and
-    /// `home` are os/shell.js close() as well. An opening still under way turns back from where
-    /// it is, at its speed. False when there is nothing to move (Home in front, no Home, the
-    /// agent's screen, which Display takes away): the caller goes home at once.
-    #[inline(never)]
-    pub(super) fn close_to_home(&mut self) -> bool {
-        use super::app_motion::{Motion, Tile};
-        let Some(i) = self.foreground else { return false };
-        if self.home == Some(i) || !self.focused || super::trusted_ui::covers() || self.home_surface().is_none() {
-            return false;
-        }
-        if self.started_from(i, "/apps/agent") {
-            return false;
-        }
-        let Some(owner) = self.apps[i].as_ref().map(|a| a.pid) else { return false };
-        let now = sys::now_ns();
-        // (a finger holding the window: the rest of its contact is no one's, not Home's)
-        if self.shell.held && self.shell.motion.is_some_and(|m| m.owner == owner && m.has_contact()) {
-            self.shell.held = false;
-            self.shell.swallow = true;
-        }
-        match self.shell.motion.as_mut().filter(|m| m.owner == owner) {
-            Some(m) => m.retarget(0.0, true, now),
-            None => {
-                let tile = self.home_tile(i, owner);
-                let (ground, corner) = (self.home_ground(), self.home_corner());
-                self.shell.motion = Some(Motion::closing(owner, tile.unwrap_or(Tile::fallback()), now));
-                if let Some(m) = self.shell.motion.as_mut() {
-                    m.at_home = tile.is_some();
-                    m.ground = ground;
-                    m.corner = corner;
-                }
-            }
-        }
-        self.shell.meter = MotionMeter::default();
-        self.shell.motion_dirty = None;
-        self.hand_to_home();
-        true
-    }
-
-    pub(super) fn clear_motion_retry(&mut self) {
-        if let Some(m) = self.shell.motion.as_mut() {
-            m.clear_retry();
-        }
-    }
-
-    pub(super) fn motion_deadline(&self, now: u64) -> Option<u64> {
-        let motion = self.shell.motion.as_ref().and_then(|motion| motion.draw_deadline(now));
-        // (the agent's page into the surface as its screen goes back over Home)
-        let lip = self.shell.lip_back.map(|(_, due)| due);
-        match (motion, lip) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-
-    /// Render Home under the foreground surface through the existing double-buffered display path.
-    /// An opening or closing is under way.
-    pub fn shell_moving(&self) -> bool {
-        self.shell.motion.is_some()
-    }
-
-    /// The app in front is shown as it is: no opening or closing moves it.
-    pub fn app_shown(&self) -> bool {
-        self.shell.motion.is_none_or(|m| m.shows_app()) && self.shell.lip.is_none() && self.shell.lip_back.is_none()
-    }
-
-    /// Whether a deferred cold `open` is ready to launch (frame 0 has been drawn and shown).
-    pub(super) fn pending_open_ready(&self) -> bool {
-        self.shell.pending_open.is_some()
-            && (self.shell.meter.frames >= 1 || self.shell.motion.is_none())
-            && super::scanout::drawn_pending().is_none()
-    }
-
-    /// Complete a deferred cold `open` once frame 0 of `Motion::opening()` has been presented.
-    pub(super) fn pending_open_tick(&mut self) {
-        if !self.pending_open_ready() {
-            return;
-        }
-        let Some(p) = self.shell.pending_open.take() else { return };
-        if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, &p.path)) {
-            if let Some(pid) = self.apps[n].as_ref().map(|a| a.pid) {
-                if let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == p.pid) {
-                    m.owner = pid;
-                }
-            }
-            if self.foreground != Some(n) {
-                self.front(Some(n), true);
-                self.shield_fronted(p.caller, n);
-                self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
-            }
-            return;
-        }
-        match self.launch_with_pid(&p.path, &[], Some(p.caller), Some(p.pid)) {
-            Ok(n) => {
-                self.front(Some(n), true);
-                self.shield_fronted(p.caller, n);
-                if self.shell.motion.is_none_or(|m| m.owner != p.pid) {
-                    let bg = self.launch_ground();
-                    fill(0, 0, WIDTH, HEIGHT, bg);
-                }
-            }
-            Err(e) => {
-                crate::log!("deferred open {} failed: {}", p.path, e);
-                if self.shell.motion.is_some_and(|m| m.owner == p.pid) {
-                    self.shell.motion = None;
-                    self.shell.closing = None;
-                    self.shell.motion_dirty = None;
-                    if let Some(h) = self.home {
-                        self.refresh(h);
-                    }
-                }
-            }
-        }
-    }
-
-    // Never inlined: its movements (a KiB each, the finger's samples) stay out of the event
-    // loop's own frame (see render_motion).
-    #[inline(never)]
-    pub fn motion_tick(&mut self, now: u64) {
-        use super::app_motion::{W, H};
-        self.lip_tick(now);
-        let Some(mut motion) = self.shell.motion else {
-            self.shell.closing = None;
-            self.shell.motion_dirty = None;
-            // (no window: the next small one draws from the half frame once it is its own)
-            if let Some(h) = self.shell.half.as_mut() {
-                h.state.rest();
-            }
-            return;
-        };
-        // The app the movement is about: in front while it opens or is dragged, behind Home
-        // once its closing is decided (hand_to_home).
-        let pending_owner = self.shell.pending_open.as_ref().is_some_and(|p| p.pid == motion.owner);
-        let alive = pending_owner || self.apps.iter().flatten().any(|a| a.pid == motion.owner);
-        let front_pid = self.foreground.and_then(|i| self.apps[i].as_ref()).map(|a| a.pid);
-        let home_pid = self.home.and_then(|i| self.apps[i].as_ref()).map(|a| a.pid);
-        let in_place = pending_owner || front_pid == Some(motion.owner) || (motion.goal == 0.0 && front_pid.is_some() && front_pid == home_pid);
-        if !self.focused || super::trusted_ui::covers() || !alive || !in_place {
-            // (a finger the edge strip held: the rest of its contact is no one's until it lifts)
-            if motion.has_contact() && self.shell.held {
-                self.shell.held = false;
-                self.shell.swallow = true;
-            }
-            self.shell.motion = None;
-            self.shell.closing = None;
-            self.shell.motion_dirty = None;
-            return;
-        }
-        // A finger resting undecided in the edge strip has become a press: the app's, from where
-        // it came down (app_motion PENDING_MAX; a moment, above the strip).
-        if let Some(((ox, oy), (x, y))) = motion.press_due(now) {
-            let shows = motion.shows_app();
-            self.shell.motion = (!shows).then_some(motion);
-            if shows {
-                self.shell.motion_dirty = None;
-            }
-            if let Some(i) = self.foreground.filter(|_| self.shell.held) {
-                let t = now / 1000;
-                self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_DOWN, code: 0, x: ox, y: oy, value: 0 });
-                if (x, y) != (ox, oy) {
-                    self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_MOVE, code: 0, x, y, value: 0 });
-                }
-                self.shell.last_xy = (x, y);
-            }
-            if shows {
-                return;
-            }
-        }
-        if motion.draw_deadline(now).is_none_or(|due| now < due) { return; }
-        let owner = self.apps.iter().flatten().find(|a| a.pid == motion.owner);
-        let period = (u64::from(self.beam.period_us()) * 1000).max(1_000_000);
-        // Lock motion frames to the panel's VSync on both double-buffered scanout and
-        // `fogona_beam` (where `Beam::vsync_at` returns `INTF_1` `Pos::frame_start()`).
-        // On `fogona_beam`, active scanout is rows 0..1600 (~9.2 ms) followed by VBlank (~7.5 ms):
-        // waking 3/4 of a period ahead (~4.2 ms after VSync) draws into the back buffer during
-        // active scanout so `clean_back()` finishes BEFORE VBlank starts and `show_drawn()`
-        // commits cleanly at `leave_row` instead of missing VBlank and stalling 33 ms.
-        let vsync = if super::scanout::double_buffered() || cfg!(fogona_beam) { self.beam.vsync_at(now) } else { None };
-        let budget = if cfg!(fogona_beam) { period * 3 / 4 } else if super::scanout::double_buffered() { period.saturating_sub(400_000) } else { period / 2 };
-        let least = if super::scanout::double_buffered() { period / 4 } else { period / 8 };
-        let at = motion.frame_at(now, period, least, vsync);
-        let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
-        let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
-        let home_surface = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
-        // round it: Home, or the app that opened it while that one is still there to draw
-        let (home_id, home) = match motion.under.and_then(|pid| drawn(pid).map(|s| (pid, s))) {
-            Some(pair) => (pair.0, Some(pair.1)),
-            None => (home_pid.unwrap_or(0), home_surface),
-        };
-        // (counted from when the movement shows: a finger resting in the edge strip, a tap there
-        // that goes to the app, is not a movement; it once read as a close begun 35 s early)
-        if self.shell.meter.began == 0 && !motion.shows_app() {
-            self.shell.meter = MotionMeter { began: now, ..Default::default() };
-        }
-        // A cold app may take longer than the whole spring to publish its first frame. The
-        // movement starts at the tap all the same (os/shell.js open()) and runs as designed: the
-        // tile's face grows alone, and the app shows through once it has drawn.
-        motion.surface(app.is_some());
-        if motion.goal == 1.0 {
-            self.shell.meter.app_drawn(app.is_some(), now);
-        }
-        let done = motion.advance(at) && !pending_owner;
-        // An app still closing under this one goes on into its tile, read at the same refresh
-        // (in place: read twice at one refresh, as after a retry, it does not move).
-        let closing_app = self.shell.closing.as_ref().and_then(|c| drawn(c.owner));
-        if closing_app.is_none() {
-            self.shell.closing = None;
-        }
-        let closing_done = self.shell.closing.as_mut().is_some_and(|c| c.advance(at));
-        let under = self.shell.closing.as_ref().filter(|_| !closing_done).zip(closing_app);
-        // When `done == true`, the landing path below calls `refresh()` / `show_home()` in this
-        // same tick, which copies the final full-screen frame; skip `render_motion` here so we
-        // never overwrite 4.6 MB twice on the landing frame.
-        if !done {
-            if let (Some(home), true) = (home, motion.dirty || under.is_some()) {
-                // (on the Moto G Play the app's top rows are its own, under the band drawn over them)
-                let band = if cfg!(band_over_app) { 0 } else { super::sysui::BAND_H };
-                // the tile's own corner, as Home draws its tiles (its list's "corner"); 8 logical
-                // from a Home that does not say (os/shell.js uses 8 / s0 whatever the look says)
-                let corner = motion.corner.unwrap_or(16);
-                let look = motion.look(corner);
-                let curr_rect = super::motion_draw::Rect { x: look.rect.x, y: look.rect.y, w: look.rect.w, h: look.rect.h };
-                let look_hole = look.hole.zip(motion.ground).map(|(t, g)| (super::motion_draw::Rect { x: t.x, y: t.y, w: t.w, h: t.h }, g));
-                let can_dirty = under.is_none();
-                let dirty_clip = if can_dirty && !self.shell.dirty {
-                    self.shell.motion_dirty
-                        .filter(|d| {
-                            d.home_pid == home_id
-                                && d.home_presents == home.presents
-                                && d.band == band
-                                && d.keep == look.keep
-                                && d.zoom == look.zoom
-                                && d.hole == look_hole
-                        })
-                        .map(|prev| {
-                            let x0 = prev.rect.x.min(curr_rect.x).clamp(0, W);
-                            let y0 = prev.rect.y.min(curr_rect.y).max(band as i32).clamp(0, H);
-                            let x1 = (prev.rect.x + prev.rect.w).max(curr_rect.x + curr_rect.w).clamp(x0, W);
-                            let y1 = (prev.rect.y + prev.rect.h).max(curr_rect.y + curr_rect.h).clamp(y0, H);
-                            super::motion_draw::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
-                        })
-                        .filter(|c| c.w > 0 && c.h > 0)
-                } else {
-                    None
-                };
-                let outcome = try_gpu_motion(
-                    &motion,
-                    app,
-                    home_id,
-                    home,
-                    home_pid.unwrap_or(0),
-                    under,
-                    home_surface,
-                    band,
-                    corner,
-                    dirty_clip,
-                );
-                let (mx0, my0, mx1, my1, frame_ns) = match outcome {
-                    GpuMotionOutcome::Busy => {
-                        if self.shell.meter.busy_from == 0 {
-                            self.shell.meter.busy_from = now;
-                        }
-                        self.shell.motion.as_mut().unwrap().retry_at(now);
-                        return;
-                    }
-                    GpuMotionOutcome::Done { tx0, ty0, tx1, ty1, dt_ns } => {
-                        if let Some(h) = self.shell.half.as_mut() {
-                            h.state.rest();
-                        }
-                        (tx0, ty0, tx1, ty1, dt_ns)
-                    }
-                    GpuMotionOutcome::FallbackPreTarget => {
-                        let (tx0, ty0, tx1, ty1) = match dirty_clip {
-                            Some(c) => (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32),
-                            None => (0, band, W as u32, H as u32),
-                        };
-                        let Some(dst) = super::scanout::target(tx0, ty0, tx1, ty1) else {
-                            // Leave the last visible position and spring time intact while Display owns the buffer.
-                            if self.shell.meter.busy_from == 0 {
-                                self.shell.meter.busy_from = now;
-                            }
-                            self.shell.motion.as_mut().unwrap().retry_at(now);
-                            return;
-                        };
-                        let t0 = sys::now_ns();
-                        render_motion_cpu(
-                            dst,
-                            &mut self.shell.half,
-                            &motion,
-                            app,
-                            home,
-                            under,
-                            home_surface,
-                            look.small_soon,
-                            band,
-                            corner,
-                            dirty_clip,
-                        );
-                        (tx0, ty0, tx1, ty1, sys::now_ns().saturating_sub(t0))
-                    }
-                    GpuMotionOutcome::FallbackPostTarget { dst, tx0, ty0, tx1, ty1, widened } => {
-                        let t0 = sys::now_ns();
-                        let cpu_clip = if widened { None } else { dirty_clip };
-                        render_motion_cpu(
-                            dst,
-                            &mut self.shell.half,
-                            &motion,
-                            app,
-                            home,
-                            under,
-                            home_surface,
-                            look.small_soon,
-                            band,
-                            corner,
-                            cpu_clip,
-                        );
-                        (tx0, ty0, tx1, ty1, sys::now_ns().saturating_sub(t0))
-                    }
-                };
-                // Keep dirty strips >= 64 rows full-width so Display uses GPU A2D blit + `clean_back()`
-                // on `fogona_beam`; `Flip::begin` already carried any stale side strips into `back`.
-                if my1 >= my0 + 64 {
-                    super::scanout::mark_dirty(0, my0, W as u32, my1);
-                } else {
-                    super::scanout::mark_dirty(mx0, my0, mx1, my1);
-                }
-                self.shell.motion_dirty = can_dirty.then_some(MotionDirty {
-                    rect: curr_rect,
-                    home_pid: home_id,
-                    home_presents: home.presents,
-                    band,
-                    keep: look.keep,
-                    zoom: look.zoom,
-                    hole: look_hole,
-                });
-                self.shell.meter.frame(now, frame_ns);
-            }
-        }
-        let done_ns = sys::now_ns();
-        let painted_at = if super::scanout::double_buffered() && done_ns + 400_000 > at {
-            at + (done_ns + 400_000 - at).div_ceil(period) * period
-        } else {
-            at
-        };
-        motion.dirty = false;
-        motion.painted(painted_at, period, budget);
-        if let Some(c) = self.shell.closing.as_mut() {
-            c.dirty = false;
-            c.painted(painted_at, period, budget);
-        }
-        // (after the frame: Home hears of the landing as this frame goes up)
-        self.tell_landing(&motion, at);
-        if closing_done {
-            let landing = self.shell.closing.as_ref().filter(|c| c.landed()).map(|c| (c.at_home, c.tile, c.landed_code(), c.owner));
-            self.shell.closing = None;
-            if let Some((at_home, tile, code, owner)) = landing {
-                self.landed_in_tile(at_home, tile, code, owner, now);
-            }
-        }
-        if done {
-            self.shell.motion = None;
-            // (an app closing under it is covered now)
-            self.shell.closing = None;
-            self.shell.motion_dirty = None;
-            super::scanout::clear_drawn();
-            if motion.landed() {
-                self.shell.meter.nudge = if motion.at_home { motion.nudge() } else { 0.0 };
-                self.landed_in_tile(motion.at_home, motion.tile, motion.landed_code(), motion.owner, now);
-            }
-            self.shell.meter.report(if motion.goal == 0.0 { "close" } else if motion.went_back() { "back" } else { "open" });
-            self.shell.meter = MotionMeter::default();
-            if motion.goal == 0.0 {
-                // Home is in front already when the close was decided by a release: show
-                // its own frame over the last drawing of the movement
-                match (self.foreground, self.home) {
-                    (Some(f), Some(h)) if f == h => self.refresh(h),
-                    _ => self.show_home(),
-                }
-            } else if let Some(i) = self.foreground { self.refresh(i); }
-        } else { self.shell.motion = Some(motion); }
-    }
-
-    /// The app is in its tile on this frame: Home's tile gives way under it (no motor buzz on
-    /// dismiss back to Home).
-    fn landed_in_tile(&mut self, at_home: bool, tile: super::app_motion::Tile, code: u16, owner: u32, now: u64) {
-        // (told at the release already: its tile gives way on this frame)
-        if self.shell.told.take_if(|&mut p| p == owner).is_some() {
-            return;
-        }
-        if let (true, Some(h)) = (at_home, self.home.filter(|&h| self.apps[h].is_some())) {
-            let (x, y) = tile.centre();
-            self.event(h, InputEvent { timestamp_us: now / 1000, kind: EVENT_LIFECYCLE, code: code.max(1), x, y, value: LIFECYCLE_LANDED });
-        }
-    }
-
-    /// Home is told of a landing the moment the window is let go toward its tile, with the
-    /// time it will arrive (the event's stamp, ahead) and how hard: Home has its tile ready
-    /// and gives way from that very frame, at the speed the window comes in with, instead of
-    /// a frame or two after the landing (the owner, 4 December). Caught again, or sent back,
-    /// the landing is taken back (code 0).
-    fn tell_landing(&mut self, m: &super::app_motion::Motion, at: u64) {
-        let Some(h) = self.home.filter(|&h| self.apps[h].is_some()) else { return };
-        if self.shell.told == Some(m.owner) {
-            if m.goal != 0.0 || m.has_contact() {
-                self.shell.told = None;
-                let (x, y) = m.tile.centre();
-                self.event(h, InputEvent { timestamp_us: at / 1000, kind: EVENT_LIFECYCLE, code: 0, x, y, value: LIFECYCLE_LANDED });
-            }
-            return;
-        }
-        if !m.at_home || self.foreground != Some(h) {
-            return;
-        }
-        let Some((ahead, rate)) = m.landing_ahead() else { return };
-        let (x, y) = m.tile.centre();
-        let when = at + (ahead * 1e9) as u64;
-        self.shell.told = Some(m.owner);
-        let code = m.landing_code_for(rate);
-        self.event(h, InputEvent { timestamp_us: when / 1000, kind: EVENT_LIFECYCLE, code, x, y, value: LIFECYCLE_LANDED });
-    }
-
-    /// Bring `n` to the front for `i` (`open`) with a movement. An app still closing into Home
-    /// that is opened again turns back from where it is, at the speed it has (os/shell.js would
-    /// start it again from its tile; the owner's rule: a movement caught in flight keeps its
-    /// speed). Any other grows from `tile` (else the middle) while the one still closing goes on
-    /// into its tile under it. False: no movement (the caller shows the app at once). (Never
-    /// inlined, and the movements changed where they are: the `open` command's frame is the one
-    /// that once ran off the stack.)
-    #[inline(never)]
-    fn bring_moving(&mut self, i: usize, n: usize, tile: Option<super::app_motion::Tile>) -> bool {
-        let opener = self.foreground;
-        let pid = self.apps[n].as_ref().map(|a| a.pid);
-        let closing = self.shell.motion.is_some_and(|m| m.goal == 0.0 && !m.has_contact());
-        let again = closing && self.shell.motion.is_some_and(|m| Some(m.owner) == pid);
-        self.front(Some(n), true);
-        self.shield_fronted(i, n); // Violet Shield: who put it in front
-        if again {
-            self.shell.closing = None;
-            if let Some(m) = self.shell.motion.as_mut() {
-                m.retarget(1.0, false, sys::now_ns());
-            }
-            self.shell.meter = MotionMeter::default();
-            return true;
-        }
-        self.shell.closing = if closing { self.shell.motion.take() } else { None };
-        self.shell.motion = None;
-        if !self.animate_open(n, tile, opener) {
-            self.shell.closing = None;
-            return false;
-        }
-        true
-    }
-
-    /// Grow `i` from `tile`, Home's own for it; or, without one (from search, the agent, another
-    /// app, a request), from the middle of the glass as os/shell.js rectOf() does, over the app
-    /// that opened it (`opener`) if that was not Home. Every open moves on the same spring.
-    fn animate_open(&mut self, i: usize, tile: Option<super::app_motion::Tile>, opener: Option<usize>) -> bool {
-        use super::app_motion::{Motion, Tile};
-        // (Home is drawn round the movement: without it there is nothing to draw it over; the
-        // agent's own screen comes in on Display's liquid, its one movement, unless Home gave it a
-        // tile to grow out of: search's Ask Violet key (9 Dec, night, the owner: "when I tap on it,
-        // it just opens instantly"))
-        if self.home_surface().is_none() || (self.started_from(i, "/apps/agent") && tile.is_none()) {
-            return false;
-        }
-        let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return false };
-        let under = opener
-            .filter(|&o| o != i && Some(o) != self.home)
-            .and_then(|o| self.apps[o].as_ref())
-            .filter(|a| a.surface.as_ref().is_some_and(|s| s.has_frame))
-            .map(|a| a.pid);
-        match tile {
-            Some(tile) => self.shell.origin = Some((pid, tile)),
-            None if self.shell.origin.is_some_and(|(p, _)| p == pid) => self.shell.origin = None,
-            None => {}
-        }
-        let (ground, corner) = (self.home_ground(), self.home_corner());
-        self.shell.motion = Some(Motion::opening(pid, tile.unwrap_or(Tile::fallback()), sys::now_ns()));
-        if let Some(m) = self.shell.motion.as_mut() {
-            // (Home's own tile: caught while it opens and swiped home, it lands back in it)
-            m.at_home = tile.is_some();
-            m.under = if tile.is_some() { None } else { under };
-            m.ground = ground;
-            m.corner = corner;
-        }
-        self.shell.meter = MotionMeter::default();
-        self.shell.motion_dirty = None;
-        true
-    }
-
 
     /// Release any held multi-touch slots when leaving the foreground or covered by system UI.
     fn release_mt_slots(&mut self, now: u64) {
@@ -2396,11 +1377,14 @@ impl Runtime {
 
     /// Deliver multi-touch slot changes (`EVENT_TOUCH_SLOT_*`) to an opted-in foreground app.
     pub fn touch_slots(&mut self, slots: &[super::touch::MultiSlot], now: u64) {
+        if self.shell.top.held() {
+            return;
+        }
         let active_count = slots.iter().filter(|s| s.down).count() as i32;
         if active_count > 0 {
             self.last_touch_ns = now;
         }
-        if !self.shell.armed {
+        if !self.shell.armed || self.shell.replacement.is_some() {
             return;
         }
         if !self.focused || super::trusted_ui::covers() {
@@ -2477,6 +1461,13 @@ impl Runtime {
         if down {
             self.last_touch_ns = now;
         }
+        if self.shell.replacement.is_some() {
+            if super::replacement::Replacement::home_contact(x, y, down) {
+                self.show_home();
+            }
+            self.shell.arm_with(down);
+            return;
+        }
         if !self.shell.armed {
             self.shell.armed = !down;
             self.shell.held = down;
@@ -2494,6 +1485,7 @@ impl Runtime {
             self.shell.held = down;
             return;
         };
+        if self.top_touch(x, y, down, now) { return; }
         if self.home_contact(i, x, y, down, now) { return; }
         // Holding the top edge for a second returns to the app list.
         if down && !self.shell.held {
@@ -2536,6 +1528,15 @@ impl Runtime {
         if self.shell.in_band && !cfg!(band_over_app) {
             return;
         }
+        if self.home == Some(i) {
+            let trail = &mut self.shell.top.trail;
+            match kind {
+                EVENT_TOUCH_DOWN => trail.down(now / 1000, x, y),
+                EVENT_TOUCH_MOVE => trail.moved(now / 1000, x, y),
+                _ => trail.up(now / 1000),
+            }
+            self.motion_soon(x, y, kind, now);
+        }
         self.event(i, InputEvent { timestamp_us: now / 1000, kind, code: 0, x, y, value: 0 });
         if emit_mt && self.apps[i].as_ref().is_some_and(|a| a.multitouch) {
             if let Some(sid) = slot_id.filter(|&id| (id as usize) < 16) {
@@ -2551,6 +1552,9 @@ impl Runtime {
     }
 
     pub fn event(&mut self, i: usize, e: InputEvent) {
+        if self.foreground == Some(i) && matches!(e.kind, EVENT_TOUCH_DOWN | EVENT_TOUCH_MOVE | EVENT_TOUCH_UP) {
+            self.shell.top.waits.felt(sys::now_ns());
+        }
         if self.foreground == Some(i) && matches!(e.kind, EVENT_TOUCH_DOWN | EVENT_TOUCH_UP) {
             let now = sys::now_ns();
             self.frames.input_delivered(now);
@@ -2578,13 +1582,17 @@ impl Runtime {
         if self.foreground == next {
             return;
         }
+        self.shell.replacement = None;
         super::usb_serial::revoke();
+        self.app_api.cancel_current();
         let now = sys::now_ns();
+        self.shell.before = self.foreground.and_then(|f| self.apps[f].as_ref().map(|a| (f, a.pid)));
         if let Some(f) = self.foreground {
             if let Some(app) = self.apps[f].as_mut() {
                 app.used_ns = now;
                 self.lifecycle(f, LIFECYCLE_FOCUS_LOST);
             }
+            self.note_ground(f);
         }
         if let Some(app) = next.and_then(|n| self.apps[n].as_mut()) {
             app.used_ns = now;
@@ -2597,7 +1605,6 @@ impl Runtime {
         let edge_held = self.shell.held && self.shell.motion.is_some_and(|m| m.has_contact());
         if !keep {
             self.shell.motion = None;
-            self.shell.closing = None;
         } else if edge_held {
             if let Some(m) = self.shell.motion.as_mut() {
                 m.cancel(now);
@@ -2611,9 +1618,16 @@ impl Runtime {
             self.shell.swallow = true;
         }
         self.shell.lip_back = None;
+        self.shell.under = None;
         self.location.cancel();
         self.shell.mt_slots = [None; 16];
         self.foreground = next;
+        // (with a window on its way there it is over once that has landed: a finger may take it and open it again)
+        if !keep && (next.is_none() || next == self.home) {
+            self.shell.places.home();
+        }
+        super::scanout::page_is_the_agents(next.is_some_and(|n| self.started_from(n, super::appstore::INSTALLER)));
+        self.top_front();
     }
     /// App memory in KiB: the pool left, and per running app its pages plus its
     /// screen surface, its page tables and lifecycle state (mod.rs). Every
@@ -2685,11 +1699,23 @@ impl Runtime {
     }
 
     pub fn lifecycle(&mut self, i: usize, value: i32) {
+        // Revoke before notifying/parking client workers. Family helpers share
+        // their foreground parent's lifecycle, including a separate GPU process.
+        if value==LIFECYCLE_FOCUS_LOST||value==LIFECYCLE_FOCUS_GAINED {
+            let root=self.root(i);
+            for n in 0..MAX_APPS {
+                if self.apps[n].is_none() || self.root(n) != root { continue; }
+                if value == LIFECYCLE_FOCUS_LOST { super::gpu::suspend_owner(n); }
+                else { super::gpu::resume_owner(n); }
+            }
+            if value==LIFECYCLE_FOCUS_LOST{super::gpu::retry_retirements();super::gpu::clear_stage_cache();}
+        }
         let now_ns = sys::now_ns();
         let now = now_ns / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.foreground == Some(i) {
             #[cfg(target_os = "none")]
             self.credentials.exit(i);
+            self.app_api.cancel_current();
             self.release_mt_slots(now_ns);
         }
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
@@ -2719,9 +1745,15 @@ impl Runtime {
     // as a band over the top wherever the first frame did not reach)
     /// Show the buffer an app presented last, after it comes back to the front.
     pub fn refresh(&mut self, i: usize) {
-        let shown = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).map(|s| s.shown);
+        if self.shell.replacement.is_some() && self.foreground == Some(i) { return; }
+        // (one that has drawn nothing yet, or nothing in this look, has none: what lies in its buffer is not its page)
+        let shown = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame).map(|s| s.shown);
         match shown {
-            Some(b) => self.present(i, PresentRect { x: 0, y: 0, width: WIDTH as u32, height: HEIGHT as u32, buffer_index: b, flags: 0 }),
+            Some(b) => self.show_frame(i, PresentRect { x: 0, y: 0, width: WIDTH as u32, height: HEIGHT as u32, buffer_index: b, flags: 0 }),
+            // An app that only draws on the GPU has nothing here to show again.
+            // After a question or a passcode its last picture is still there.
+            #[cfg(fogona_vulkan)]
+            None if super::gpu::still_shows(self, i, super::scanout::latest_index()) => {}
             None => {
                 let bg = self.launch_ground();
                 fill(0, 0, WIDTH, HEIGHT, bg);
@@ -2729,25 +1761,60 @@ impl Runtime {
         }
     }
 
-    pub fn present(&mut self, i: usize, mut r: PresentRect) {
+    /// Application `i` drew a frame, `r` of it new.
+    pub fn present(&mut self, i: usize, r: PresentRect) {
+        if self.is_top(i) {
+            return; // (its frames come with their place: syscall.rs, topedge.rs)
+        }
+        if let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()).filter(|_| r.buffer_index <= 1) {
+            s.presents = s.presents.wrapping_add(1);
+            self.motion_presented(i, &r);
+        }
+        self.show_frame(i, r);
+        self.violet_drew(i);
+    }
+
+    /// `r` of the frame application `i` has in buffer `r.buffer_index` is shown, if it is the one in front.
+    fn show_frame(&mut self, i: usize, mut r: PresentRect) {
         if let Some(full) = self.on_hotswap_present(i, r.buffer_index) {
             r = full;
         }
-        let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
-        let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return };
+        let on_glass = self.on_glass() == Some(i);
+        let on_screen = self.focused && on_glass;
+        // (focused aside, it would have been shown: a frame the screen then lacks)
+        let whole_dropped = !self.focused && !self.power.asleep && on_glass && !super::trusted_ui::covers()
+            && r.width as usize >= WIDTH && r.height as usize >= HEIGHT;
+        let Some(app) = self.apps[i].as_mut() else { return };
+        let Some(s) = app.surface.as_mut() else { return };
+        if on_screen && self.shell.replacement.as_ref().is_some_and(|r| r.first_frame(app.pid)) {
+            r.x = 0; r.y = 0; r.width = WIDTH as u32; r.height = HEIGHT as u32;
+        }
         if r.buffer_index > 1 {
             return;
         }
         s.shown = r.buffer_index;
-        s.has_frame = true;
-        s.presents = s.presents.wrapping_add(1);
+        let first = !core::mem::replace(&mut s.has_frame, true);
         if !on_screen {
+            if whole_dropped {
+                crate::log!("present: the whole frame of the app in front dropped (not focused)");
+            }
             s.pending = None;
             s.copy = None;
+            // (one that was started ahead, mod.rs `warm_tick`, believes that it is in front and would draw on for nobody: Music, which
+            // holds the speaker and so is never frozen, drew 80 pictures a second. It has its first one now, and hears that it is behind)
+            if first && self.apps[i].as_ref().is_some_and(|a| a.warm) {
+                self.event(i, InputEvent { timestamp_us: sys::now_ns() / 1000, kind: EVENT_LIFECYCLE, code: 0, x: 0, y: 0, value: LIFECYCLE_FOCUS_LOST });
+            }
             self.on_hotswap_flushed(i);
             self.on_overlay_flushed(i);
             return;
         }
+        if self.turn_has(i, &r) {
+            self.on_hotswap_flushed(i);
+            self.on_overlay_flushed(i);
+            return;
+        }
+        let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return };
         let x0 = r.x.min(WIDTH as u32);
         let x1 = r.x.saturating_add(r.width).min(WIDTH as u32);
         let y0 = r.y.min(HEIGHT as u32);
@@ -2755,6 +1822,8 @@ impl Runtime {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        // (and what the phone's top edge wants laid again: the page is whole now, toplayer.rs `Waits`)
+        let [x0, y0, x1, y1] = self.shell.top.waits.drew(sys::now_ns()).map_or([x0, y0, x1, y1], |t| [x0.min(t[0]), y0.min(t[1]), x1.max(t[2]), y1.max(t[3])]);
         let union = |p: [u32; 4]| [p[0].min(x0), p[1].min(y0), p[2].max(x1), p[3].max(y1)];
         s.pending = Some(match s.pending {
             Some((p, since, took)) => (union(p), since, took),
@@ -2777,7 +1846,7 @@ impl Runtime {
     /// hardware layer Display changes surfaces between the panel's frames and
     /// the beam does not matter. True when nothing is left pending.
     pub fn flush_present(&mut self, i: usize) -> bool {
-        let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
+        let on_screen = self.focused && self.on_glass() == Some(i);
         let Some(app_entry) = self.apps[i].as_mut() else { return true };
         let pid = app_entry.pid;
         let Some(s) = app_entry.surface.as_mut() else { return true };
@@ -2794,9 +1863,20 @@ impl Runtime {
         // presented too: they are shown with the rest.
         if let Some([x0, y0, x1, y1]) = s.copy {
             let t = sys::now_ns();
+            let full_screen = x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32;
+            let carried_clean = !full_screen && super::scanout::carried_clean_for(pid, s.shown);
             let Some(fb) = super::scanout::target(x0, y0, x1, y1) else { return false };
             let base = s.shown as usize * BUFFER_BYTES;
-            for y in y0 as usize..y1 as usize {
+            let turn = self.shell.turning.turn.as_ref().filter(|t| t.pid == pid);
+            if let Some(turn) = turn {
+                // (light turns into dark: the page as it was, or as much of the new one in it as there is by now)
+                let page = super::stage::Whole { page: &moving::Shown(s), owner: pid, parts: &self.shell.moving.parts };
+                for y in y0 as usize..y1 as usize {
+                    // SAFETY: the writable back surface (scanout `target`), which nothing else writes meanwhile.
+                    turn.row(y, x0 as usize, &page, unsafe { core::slice::from_raw_parts_mut((fb + y * STRIDE) as *mut u32, WIDTH) }.get_mut(x0 as usize..x1 as usize).unwrap_or_default());
+                }
+            }
+            for y in (y0 as usize..y1 as usize).filter(|_| turn.is_none()) {
                 let mut off = base + y * STRIDE + x0 as usize * 4;
                 let end = base + y * STRIDE + x1 as usize * 4;
                 let mut dst = fb + y * STRIDE + x0 as usize * 4;
@@ -2807,8 +1887,14 @@ impl Runtime {
                     dst += n;
                 }
             }
+            // (as a window lands: what the application is drawing just now is put there as it was last whole, stage.rs `Parts`)
+            let part = super::motion_draw::Rect { x: x0 as i32, y: y0 as i32, w: (x1 - x0) as i32, h: (y1 - y0) as i32 };
+            // SAFETY: the writable back surface, all of it (scanout `target`), which nothing else writes meanwhile.
+            if turn.is_none() {
+                self.shell.moving.parts.over(pid, part, unsafe { core::slice::from_raw_parts_mut(fb as *mut u32, WIDTH * HEIGHT) });
+            }
             super::scanout::wrote(x0, y0, x1, y1);
-            if x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32 {
+            if turn.is_none() && (full_screen || carried_clean) {
                 super::scanout::mark_clean_current(pid, s.presents, s.shown);
             }
             s.copy = None;
@@ -2834,6 +1920,7 @@ impl Runtime {
             return true;
         }
         let end = sys::now_ns();
+        if shown.is_some() { self.replacement_presented(i); }
         if let Some(us) = shown {
             self.frames.compose.add(us as u64 * 1000);
         }
@@ -2841,6 +1928,15 @@ impl Runtime {
         // The present's cost: the copies to the surface and Display's composition.
         self.frames.presented(start.saturating_sub(copied), end, ((x1 - x0) * (y1 - y0)) as u64);
         true
+    }
+
+    pub(super) fn replacement_presented(&mut self, i: usize) {
+        if self.focused && self.foreground == Some(i) && !self.power.asleep
+            && !super::trusted_ui::covers() && !super::trusted_ui::locked()
+            && self.apps[i].as_ref().is_some_and(|a| self.shell.replacement.as_ref()
+                .is_some_and(|r| r.first_frame(a.pid))) {
+            self.shell.replacement = None;
+        }
     }
 
     /// Presents waiting for the panel to move on.
@@ -2866,7 +1962,12 @@ impl Runtime {
         // addresses, and the app may map: the only app pages this process sees.
         let n = 2 * BUFFER_BYTES / PAGE;
         while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
-        let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
+        let (pages, recycled) = super::memory::surface_with_recycled(i, n).map_err(|_| super::syscall::ENOMEM)?;
+        if recycled {
+            for &p in &pages {
+                unsafe { core::ptr::write_bytes(super::pool::page_va(p) as *mut u8, 0, PAGE) };
+            }
+        }
         let pid = self.apps[i].as_ref().unwrap().pid;
         super::gpu::invalidate_pid(pid);
         self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, has_frame: false, presents: 0, pending: None, copy: None });
@@ -2877,17 +1978,13 @@ impl Runtime {
     pub fn map_surface(&mut self, i: usize, va: Va, len: Va, offset: u32) -> Result<(), i32> {
         self.surface(i)?;
         let app = self.apps[i].as_mut().unwrap();
-        let pages = app.surface.as_ref().unwrap().pages.clone();
+        let pages = app.surface.as_ref().unwrap().pages.len();
         let first = offset as usize / PAGE;
         let count = usize::try_from(len).map_err(|_| super::syscall::EINVAL)?.div_ceil(PAGE);
-        if first + count > pages.len() {
+        if first + count > pages {
             return Err(super::syscall::EINVAL);
         }
-        for n in 0..count {
-            let at = va + (n * PAGE) as Va;
-            app.space.map(&mut self.k, &self.pool, at, pages[first + n], false)?;
-        }
-        Ok(())
+        app.space.map_surface(va, first, count)
     }
 
     /// Whether a wait can finish now, and with what result.
@@ -2895,6 +1992,9 @@ impl Runtime {
         match wait {
             // (Wait::Page: the loop wakes it when its fill lands, mod.rs `page_ins`.)
             Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Signal | Wait::Page => None,
+            // (The loop ends these, mod.rs `gpu_tick` and `gpu_turns`.)
+            #[cfg(fogona_vulkan)]
+            Wait::GpuDraw { .. } | Wait::GpuTurn { .. } => None,
             Wait::Yield => Some(0),
             // Answered while its app was frozen (mod.rs `wake`); check_waiters skips frozen apps.
             Wait::Held { result } => Some(*result),
@@ -2939,7 +2039,18 @@ impl Runtime {
                     }
                 })
             }
-            Wait::Vsync { after, ptr } => {
+            Wait::Vsync { after, ptr, hold_motion } => {
+                // Off-screen GPU present paced while a shell motion hides the foreground app
+                // (`hold_motion == true`): hold until the motion finishes (`app_shown() || !shell_moving()`)
+                // or foreground changes, rather than waking every VSync to submit discarded 3D draws.
+                if *hold_motion {
+                    if self.foreground == Some(i) && !self.app_shown() && self.shell_moving() {
+                        return None;
+                    }
+                    if self.app_shown() || !self.shell_moving() {
+                        return Some(0);
+                    }
+                }
                 if self.beam.frame <= *after {
                     return None;
                 }
@@ -2958,6 +2069,19 @@ impl Runtime {
             Wait::Send { fd, buf, len } => {
                 let r = self.write(i, *fd, *buf, *len, None);
                 (r != super::syscall::EAGAIN).then_some(r)
+            }
+            Wait::SendMsg { fd, carrier, buf, len, rights } => {
+                let Some(sock) = self.matching_carrier(i, *fd, carrier) else {
+                    return Some(super::syscall::EBADF);
+                };
+                let r = self.write(i, *fd, *buf, *len, None);
+                if r == super::syscall::EAGAIN {
+                    return None;
+                }
+                if r >= 0 {
+                    Self::push_unix_fds(&sock, rights.clone());
+                }
+                Some(r)
             }
             Wait::Read { fd, buf, len } => {
                 let r = self.read_now(i, *fd, *buf, *len);
@@ -3041,6 +2165,8 @@ impl Runtime {
                 let room = super::lifecycle::pipe_room(buffer.borrow().len(), super::pipe_bytes(app), super::lifecycle::PIPE_BUF);
                 if room > 0 { 4 } else { 0 }
             }
+            #[cfg(target_arch = "aarch64")]
+            Kind::Audio { interrupted, media, .. } if *interrupted != 0 => if *media { 0 } else { 8 },
             Kind::Audio { at, .. } => if pcm_room(*at) > 0 { 4 } else { 0 },
             Kind::Camera { seen } => (camera::frames() != *seen && self.focused && self.foreground == Some(i) && !super::trusted_ui::covers()) as u32,
             Kind::Mic { seen, revoked } => {
@@ -3321,7 +2447,8 @@ impl Runtime {
                     }
                     return EACCES;
                 }
-                let v = mic::take(seen, len as usize / 2);
+                let paired = cfg!(fogona_board) && self.holds(i, Cap::System) && self.started_from(i, "/apps/agent");
+                let v = mic::take(seen, len as usize / if paired { 4 } else { 2 }, paired);
                 if v.is_empty() {
                     return if len < 2 { EINVAL } else { EAGAIN };
                 }
@@ -3383,6 +2510,14 @@ impl Runtime {
             Some(Some(f)) => f.clone(),
             _ => return EBADF,
         };
+        #[cfg(target_arch = "aarch64")]
+        if let Kind::Audio { interrupted, media, .. } = &f.borrow().kind {
+            if *interrupted != 0 {
+                // Media players can explicitly resume, other streams must
+                // reopen. A stalled blocking write must not leak on fallback.
+                return if *media { 0 } else { EPIPE };
+            }
+        }
         let data = {
             let app = self.apps[i].as_mut().unwrap();
             let mut v = alloc::vec![0u8; len.min(64 << 10) as usize];
@@ -3392,7 +2527,7 @@ impl Runtime {
             v
         };
         let mut f = f.borrow_mut();
-        let Kind::Audio { channels, pending, at } = &mut f.kind else { return EBADF };
+        let Kind::Audio { channels, pending, at, .. } = &mut f.kind else { return EBADF };
         audio_write(*channels, pending, at, &data) as i32
     }
 
@@ -3425,6 +2560,95 @@ impl Runtime {
         })
     }
 
+    /// The last whole frame of the application `name`, half its size (360 x 800, as the glass has its pixels), into `PICTURE`: "ok 360 800".
+    /// Nothing is kept of it here; whoever asked takes the file away.
+    ///
+    /// It is no way to look at what somebody does. Who may ask is who may read that file, which is the Sentinel's to say by the manifest: an
+    /// application of the image, and of those My Violet alone, which has no network. It has to be in front (sysui.rs), so the application is not.
+    /// And that is one a person put on this phone and that still runs: never one of the image, not Settings, not messages, not Violet.
+    #[inline(never)]
+    fn picture_of(&mut self, i: usize, name: &str) -> String {
+        let path = super::appstore::app_path(name);
+        let runs = (0..MAX_APPS).find(|&n| self.started_from(n, &path));
+        if self.path_allowed(i, PICTURE, false).is_err() || runs.is_some_and(|n| !self.put_here(n)) {
+            return String::from("error not allowed\n");
+        }
+        let _ = self.fs.unlink(PICTURE, false);
+        match runs {
+            None => String::from("error it does not run\n"),
+            Some(n) if self.picture_into(n, PICTURE) => String::from("ok 360 800\n"),
+            Some(_) => String::from("error it has drawn nothing\n"),
+        }
+    }
+    /// A person put it on this phone: it is none of the image's own, nor one of those a system brought anew.
+    fn put_here(&self, n: usize) -> bool {
+        self.apps[n].as_ref().is_some_and(|a| self.fs.from_layer(&a.path) && !self.is_authentic_layer(&a.path, &a.digest))
+    }
+
+    /// Bring `path` to the front, started if it does not run, coming from where `asks` says; to Violet Shield it is `i` who does it.
+    // (never inlined: `system`'s frame once ran off the stack)
+    #[inline(never)]
+    fn open_as(&mut self, i: usize, path: &str, asks: super::places::Asks) -> String {
+        if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, path)) {
+            if self.foreground != Some(n) {
+                // in front, with Violet Shield told who put it there
+                if !self.bring_moving(i, n, asks) { self.refresh(n); }
+                self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
+            }
+            return String::from("ok\n");
+        }
+        // (started first, then moved: moving.rs)
+        match self.launch(path, &[], Some(i)) {
+            Ok(n) => {
+                // in front, with Violet Shield told who put it there
+                if !self.bring_moving(i, n, asks) {
+                    let bg = self.launch_ground();
+                    fill(0, 0, WIDTH, HEIGHT, bg);
+                }
+                String::from("ok\n")
+            }
+            Err(e) => err_line(&e),
+        }
+    }
+
+    /// Handle a `/dev/violet/sys` line, returning raw bytes (used for binary
+    /// `twin-apps read` chunks while delegating all text commands to `system`).
+    pub(super) fn system_bytes(&mut self, i: usize, line: &str) -> Vec<u8> {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("twin-apps") && words.next() == Some("read") {
+            if self.sys_refused(i, line).is_some() || !self.is_image_installer(i) {
+                return b"ERR\n".to_vec();
+            }
+            let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
+                return b"ERR\n".to_vec();
+            };
+            let (Ok(offset), Ok(req_len)) = (off_s.parse::<u64>(), len_s.parse::<usize>()) else {
+                return b"ERR\n".to_vec();
+            };
+            if req_len > super::twin::MAX_TWIN_BUNDLE_READ_BYTES {
+                return b"ERR\n".to_vec();
+            }
+            let Some(backing) = self.store.twin_bundle(name, self.fs.local()) else {
+                return b"ERR\n".to_vec();
+            };
+            let Some(bytes) = super::appstore::Store::read_bundle_archive_slice(
+                &mut super::data::AppWindow,
+                backing.first_sector,
+                backing.len,
+                offset,
+                req_len,
+            ) else {
+                return b"ERR\n".to_vec();
+            };
+            let mut out = Vec::with_capacity(8 + bytes.len());
+            out.extend_from_slice(b"OK\0\0");
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
+            return out;
+        }
+        self.system(i, line).into_bytes()
+    }
+
     /// A command written to /dev/violet/sys. Answers are read back from it.
     pub fn system(&mut self, i: usize, line: &str) -> String {
         // The capability each command needs (policy.rs `sys_cap`).
@@ -3440,11 +2664,22 @@ impl Runtime {
             // Back to the Home app (or, without one, the classic launcher).
             Some("home") => {
                 // set_foreground: the app leaving hears FOCUS_LOST and its grace counts from now.
-                if self.home.is_some() && self.home != Some(i) {
+                let search = words.next() == Some("search");
+                if let Some(h) = self.home.filter(|&h| h != i) {
+                    // (whoever is not in front means Home itself, and so does one that left word for it: it goes there, whatever page it came out of)
+                    if search || self.foreground != Some(i) || self.fs.stat(HOME_OPENS).is_some() {
+                        if let Some(pid) = self.foreground.and_then(|f| self.apps[f].as_ref()).map(|a| a.pid) {
+                            self.shell.places.over(pid);
+                        }
+                    }
                     // on the closing movement into its tile (os/shell.js os.home: close())
-                    if !self.close_to_home() {
+                    // (the search of a Home that is in front already opens there and then)
+                    if !(search && self.foreground == Some(h)) && !self.close_to_home() {
                         self.set_foreground(None);
                         self.show_home();
+                    }
+                    if search {
+                        self.lifecycle(h, LIFECYCLE_SEARCH);
                     }
                     return String::from("ok\n");
                 }
@@ -3470,13 +2705,17 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The list of every program in /apps.
-            // "power off", "power reboot" and "power sheet" (power.rs); plain "power" is Power's state
+            // "power off" and "power reboot" (power.rs); plain "power" is Power's state
             // (powerctl.rs, below).
-            Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "reboot" | "sheet")) => self.power_command(i, &mut words),
+            Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "reboot")) => self.power_command(i, &mut words),
             Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
             Some("location") => String::from("unavailable\n"),
             // What the phone is (Settings › About › Device).
-            Some("device") if words.next().is_none() => line_nl(device_label(cfg!(fogona_board), cfg!(moto_board))),
+            Some("device") => match (words.next(), words.next()) {
+                (None, _) => line_nl(device_label(cfg!(fogona_board), cfg!(moto_board))),
+                (Some("model"), None) => line_nl(device_model(cfg!(fogona_board), cfg!(moto_board))),
+                _ => err_line("usage: device [model]"),
+            },
             Some("apps") => {
                 self.set_foreground(None);
                 self.shell.dirty = true;
@@ -3492,6 +2731,8 @@ impl Runtime {
                     (" open=", super::hci::is_open() as u64),
                     (" host=", ready as u64),
                     (" bonds=", bonds as u64),
+                    // (whether this board's Radio drives a controller at all: off is not the same as not there)
+                    (" here=", cfg!(any(moto_board, fogona_board)) as u64),
                 ]);
                 s.push('\n');
                 s
@@ -3526,69 +2767,35 @@ impl Runtime {
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
                 Some(path) => {
-                    let tile = if self.home == Some(i) && self.foreground == Some(i) && self.focused { super::app_motion::Tile::read(&mut words) } else { None };
-                    if self.shell.pending_open.as_ref().is_some_and(|p| p.path == path) {
+                    // (a paired update that has put its app back in front has opened it already)
+                    if self.apps[i].as_ref().is_some_and(|a| self.shell.replacement_open.as_ref()
+                        .is_some_and(|r| r.matches(path, a.pid, sys::now_ns(), words.clone().next() == Some("explicit")))) {
+                        self.shell.replacement_open = None;
                         return String::from("ok\n");
                     }
-                    if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, path)) {
-                        if self.foreground != Some(n) {
-                            // in front, with Violet Shield told who put it there
-                            if !self.bring_moving(i, n, tile) { self.refresh(n); }
-                            self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
-                        }
-                        return String::from("ok\n");
-                    }
-                    // Fast synchronous validation so invalid/missing apps still return "error ...".
-                    if let Err(e) = self.can_launch(path) {
-                        return alloc::format!("error {}\n", e);
-                    }
-                    // When Home is visible, start `Motion::opening()` frame 0 immediately and
-                    // defer the heavy `launch()` until after frame 0 is presented.
-                    let can_animate = self.home_surface().is_some()
-                        && self.focused
-                        && !super::trusted_ui::covers()
-                        && !(path == "/apps/agent" && tile.is_none());
-                    if can_animate {
-                        use super::app_motion::{Motion, Tile};
-                        let opener = self.foreground;
-                        let closing = self.shell.motion.is_some_and(|m| m.goal == 0.0 && !m.has_contact());
-                        let pid = self.next_pid;
-                        self.next_pid += 1;
-                        self.shell.closing = if closing { self.shell.motion.take() } else { None };
-                        let under = opener
-                            .filter(|&o| Some(o) != self.home)
-                            .and_then(|o| self.apps[o].as_ref())
-                            .filter(|a| a.surface.as_ref().is_some_and(|s| s.has_frame))
-                            .map(|a| a.pid);
-                        if let Some(t) = tile {
-                            self.shell.origin = Some((pid, t));
-                        }
-                        let (ground, corner) = (self.home_ground(), self.home_corner());
-                        let mut m = Motion::opening(pid, tile.unwrap_or(Tile::fallback()), sys::now_ns());
-                        m.at_home = tile.is_some();
-                        m.under = if tile.is_some() { None } else { under };
-                        m.ground = ground;
-                        m.corner = corner;
-                        self.shell.motion = Some(m);
-                        self.shell.motion_dirty = None;
-                        self.shell.meter = MotionMeter::default();
-                        self.shell.pending_open = Some(PendingOpen { caller: i, path: String::from(path), pid });
-                        return String::from("ok\n");
-                    }
-                    match self.launch(path, &[], Some(i)) {
-                        Ok(n) => {
-                            // in front, with Violet Shield told who put it there
-                            if !self.bring_moving(i, n, tile) {
-                                let bg = self.launch_ground();
-                                fill(0, 0, WIDTH, HEIGHT, bg);
-                            }
-                            String::from("ok\n")
-                        }
-                        Err(e) => err_line(&e),
-                    }
+                    let front = self.foreground == Some(i) && self.focused;
+                    let sign = if self.home == Some(i) && front { super::app_motion::Tile::read(&mut words) } else { None };
+                    let asks = super::places::Asks { pid: self.apps[i].as_ref().map_or(0, |a| a.pid), front, edge: self.is_top(i), sign, here: None };
+                    self.open_as(i, path, asks)
                 }
                 None => String::from("error usage: open PATH\n"),
             },
+            // "open-here NAME X Y W H CORNER EDGE": the same out of a place on the page of the application in front, and back into it when that is left
+            // (places.rs `Place::Page`). Whoever may have Home open something may ask for this, and may no more by it: the Sentinel says who
+            // (path_rule, by the manifest's `tmp:`), the application has to be one that Home lists or Violet, whom Home opens for anybody, and to
+            // Violet Shield it is Home that opens it.
+            Some("open-here") => {
+                let (name, here) = (words.next().unwrap_or(""), super::places::Spot::read(&mut words));
+                let (Some(home), Some(here), None) = (self.home.filter(|&h| h != i), here, words.next()) else {
+                    return String::from("error usage: open-here NAME X Y W H CORNER EDGE\n");
+                };
+                let path = super::appstore::app_path(name);
+                if self.path_allowed(i, HOME_OPENS, true).is_err() || path != super::places::VIOLET && !self.titles().iter().any(|(n, _)| n == name) {
+                    return String::from("error not allowed\n");
+                }
+                let asks = super::places::Asks { pid: self.apps[i].as_ref().map_or(0, |a| a.pid), front: true, here: Some(here), ..Default::default() };
+                self.open_as(home, &path, asks)
+            }
             // Frame-pipeline measurements since the last `frames` (frames.rs).
             // The serve loop's costs since the last `loop` (meter.rs; tools/loop_bench.py).
             Some("loop") => {
@@ -3614,12 +2821,23 @@ impl Runtime {
                 if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     return String::from("error unavailable\n");
                 }
-                let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
+                // (`front before`: what one came from, so that the agent can step aside to it when a person wants it
+                // looked at; the picture itself is the paired agent's look at the glass: `screenshot display paired`)
+                let front = if words.next() == Some("before") {
+                    let was = self.shell.before.and_then(|(n, pid)| self.apps[n].as_ref().filter(|a| a.pid == pid && Some(n) != self.foreground));
+                    match was {
+                        Some(a) => a.name.as_str(),
+                        None => return String::from("error nothing before\n"),
+                    }
+                } else {
+                    self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str())
+                };
                 let mut out = String::from("ok ");
                 out.push_str(front);
                 out.push('\n');
                 return out;
             }
+            Some("app-api") => return self.app_api_command(i, words),
             // Semantic UI Tree (`violet.ui_tree.v1`): aggregates live foreground/lock/compositor
             // state with `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home).
             Some("ui-tree") => {
@@ -3630,6 +2848,7 @@ impl Runtime {
             }
             // Explicit screen-share control: revoke immediately or query active share.
             Some("agent-unpair") => {
+                self.app_api.cancel_current();
                 self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("settings{}:unpair", sys::now_ns()));
                 String::from("ok\n")
             }
@@ -3637,7 +2856,8 @@ impl Runtime {
                 let app = self.apps[i].as_ref().unwrap();
                 let image = !app.new_hash
                     && (!self.fs.from_layer(&app.path) || self.is_authentic_layer(&app.path, &app.digest));
-                return self.screen_access_command(app.pid, image && app.path == super::wifi::SETTINGS_APP, image && app.path == super::appstore::INSTALLER, words)
+                let who = [image && app.path == super::wifi::SETTINGS_APP, self.is_my_violet(i), image && app.path == super::appstore::INSTALLER];
+                return self.screen_access_command(app.pid, who, words)
             }
             Some("screen-share") => match words.next() {
                 Some("stop") => {
@@ -3658,6 +2878,11 @@ impl Runtime {
                     };
                 }
                 _ => return String::from("error usage: screen-share stop|status\n"),
+            },
+            // "picture NAME": what an application of one's own looks like, for the phones on My Violet's pages.
+            Some("picture") => match (words.next(), words.next()) {
+                (Some(name), None) => self.picture_of(i, name),
+                _ => String::from("error usage: picture NAME\n"),
             },
             // The agent's eyes and finger, for the owner's requests:
             // "screenshot [once|app]" captures ONLY the explicitly user-authorized foreground
@@ -3706,12 +2931,48 @@ impl Runtime {
             // app with the system capability (the agent, which takes installs from
             // the paired Mac and alone may write the staged program, and Settings)
             // gives them (checked above, policy.rs `sys_cap`).
-            Some(verb @ ("install" | "uninstall")) => self.sys_install(verb, &mut words),
-            Some("install-app") => match self.sys_install_app(i, &mut words) {
-                Ok(()) => String::from("ok\n"),
-                Err(e) => err_line(e),
-            },
+            Some(verb @ ("install" | "uninstall")) => {
+                self.diary.hand = super::diary::Hand::Violet;
+                let answer = self.sys_install(i, verb, &mut words);
+                self.diary.hand = Default::default();
+                answer
+            }
+            // (deleting and taking it back: what the App Store and My Violet do as well)
+            Some("install-app") if matches!(line.split_whitespace().nth(1), Some(".remove" | ".undo" | ".clear")) => {
+                removed_line(self.sys_remove_app(i, &mut words))
+            }
+            Some("install-app") => {
+                self.diary.hand = super::diary::Hand::Store;
+                let done = self.sys_install_app(i, &mut words);
+                self.diary.hand = Default::default();
+                match done {
+                    Ok(()) => String::from("ok\n"),
+                    Err(e) => err_line(e),
+                }
+            }
             Some("installed") => self.store.list(),
+            // My Violet, on the page of an app somebody put here: how much that keeps in its files. (For the same ones as the next, and for the same reason.)
+            #[cfg(not(small_catalog))]
+            Some("storage") if words.clone().count() == 1 => self.sys_keeps(i, words.next().unwrap_or("")),
+            // Settings › Storage: how much there is and how much of it is free, in bytes. The installed apps have a place of
+            // their own, everything the apps keep is in /data, and the system has its two slots. Not every app's to ask: what
+            // is free now says what the others write.
+            #[cfg(not(small_catalog))]
+            Some("storage") if words.next().is_none() => {
+                if !self.holds(i, Cap::System) && !self.holds(i, Cap::PhoneData) {
+                    return String::from("error not allowed (needs phone-data)\n");
+                }
+                let ((apps, apps_free), Some((files, files_free))) = (self.store.room(), super::data::room()) else {
+                    return String::from("error unavailable\n");
+                };
+                let mut s = String::new();
+                push_kv_list(&mut s, &[("apps=", apps), (" apps_free=", apps_free), (" files=", files), (" files_free=", files_free), (" system=", super::update::slots())]);
+                s.push('\n');
+                s
+            }
+            // My Violet: what the phone was used for (diary.rs; `phone-data`: policy.rs `sys_cap`).
+            #[cfg(not(small_catalog))]
+            Some("diary") if words.next().is_none() => self.diary_text(),
             // Settings › Privacy: what every app was answered when the system asked for one of its
             // powers (manifest.rs `consents`), and an answer taken back. Settings only
             // (the system capability: policy.rs `sys_cap`).
@@ -3757,9 +3018,27 @@ impl Runtime {
                 if !self.is_image_installer(i) {
                     return String::from("error only the agent may list twin apps\n");
                 }
-                let mut paths: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+                if let Some(sub) = words.next() {
+                    if sub == "stat" {
+                        let (Some(name), None) = (words.next(), words.next()) else {
+                            return String::from("error usage: twin-apps stat NAME\n");
+                        };
+                        let Some(backing) = self.store.twin_bundle(name, self.fs.local()) else {
+                            return String::from("error not found\n");
+                        };
+                        return alloc::format!("ok {} {}\n", backing.len, backing.time);
+                    }
+                    return String::from("error invalid twin-apps subcommand\n");
+                }
+                let mut paths = super::fs::PathSet::new();
                 for e in &self.store.entries {
-                    if e.package || e.bundle {
+                    if e.package {
+                        continue;
+                    }
+                    if e.bundle {
+                        if self.store.twin_bundle(&e.name, self.fs.local()).is_some() {
+                            paths.insert(super::appstore::app_path(&e.name));
+                        }
                         continue;
                     }
                     let p = super::appstore::app_path(&e.name);
@@ -3781,8 +3060,8 @@ impl Runtime {
                     }
                 }
                 let mut out = String::new();
-                for p in paths {
-                    out.push_str(&p);
+                for p in paths.iter() {
+                    out.push_str(p);
                     out.push('\n');
                 }
                 out
@@ -3859,11 +3138,25 @@ impl Runtime {
             Some("get-prefix") => {
                 let prefix = words.next().filter(|k| setting_key(k));
                 match (prefix, words.next()) {
-                    (Some(prefix), None) => self.sys_get_prefix(prefix),
+                    (Some(prefix), None) => {
+                        // (an application reads the look: the next whole page it hands over is in that)
+                        let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
+                        if let Some(turn) = self.shell.turning.turn.as_mut().filter(|_| prefix == "fp.") {
+                            turn.reads(pid);
+                        }
+                        self.sys_get_prefix(prefix)
+                    }
                     _ => String::from("error\n"),
                 }
             }
-            Some("set") => self.sys_set(words),
+            Some("set") => {
+                let looks = words.clone().next() == Some("fp.rev");
+                let out = self.sys_set(words);
+                if looks && out.starts_with("ok") {
+                    self.look_changed(i);
+                }
+                out
+            }
             // Off unless Settings turned the Mac link on (shield.rs `LINK_FILE`).
             Some("shield-agent") if !self.shield.link => String::from("error off"),
             Some("shield-agent") =>
@@ -3925,6 +3218,10 @@ impl Runtime {
             }
             Some("wifi") => {
                 let admin = self.holds(i, Cap::WifiAdmin);
+                if admin && words.clone().eq(["saved"]) {
+                    // (is there a network it knows: the key at the top edge leads to Settings without one)
+                    return String::from(if self.fs.with(super::wifi::SAVED, |d| !d.trim_ascii().is_empty()).unwrap_or(false) { "1\n" } else { "0\n" });
+                }
                 self.wifi.command(admin, &mut words)
             }
             // Wake locks and Power's governors (powerctl.rs); the wall clock (timesync.rs).
@@ -3933,6 +3230,16 @@ impl Runtime {
                 super::powerctl::command(pid, path, line)
             }
             Some("time") if words.next().is_none() => super::timesync::command(sys::now_ns()),
+            // The night light (night.rs): what it does now, and how warm it is while a finger moves that.
+            Some("night") if words.next().is_none() => self.night_line(),
+            Some("warm") => match words.next().and_then(|w| w.parse::<u32>().ok()).filter(|w| *w <= 100) {
+                Some(warm) => {
+                    self.night.show(warm, sys::now_ns());
+                    self.night_tick(sys::now_ns());
+                    String::from("ok\n")
+                }
+                None => String::from("error usage: warm 0..100\n"),
+            },
             Some("log") => {
                 crate::log!("{}", join_words(&mut words));
                 String::from("ok\n")
@@ -3953,16 +3260,107 @@ impl Runtime {
                     s
                 }
             }
+            Some("top") => self.top_command(i, line),
             Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
             // the motor, for the app in front (apps/lib/violet/src/haptic.rs)
             Some("haptic") => match words.next() {
-                Some(kind) if self.foreground == Some(i) || self.home == Some(i) => {
+                Some(kind) if self.foreground == Some(i) || self.home == Some(i) || self.is_top(i) => {
                     if super::haptic::play(kind) { String::from("ok\n") } else { String::from("error no motor\n") }
                 }
                 Some(_) => String::from("error not in front\n"),
                 None => String::from("error usage: haptic tick|press|commit|success|warning|error\n"),
             },
             _ => String::from("error unknown command\n"),
+        }
+    }
+
+    fn app_api_front(&mut self) -> Option<u32> {
+        if !self.focused || self.power.asleep || super::trusted_ui::locked() || super::trusted_ui::covers() { return None; }
+        let i = self.foreground?;
+        if self.quarantined(i) { return None; }
+        self.apps[i].as_ref().map(|a| a.pid)
+    }
+
+    /// Check Display at the actual request/reply boundary. A physical idle lock
+    /// or trusted question may have arrived since Runtime's last ordinary sync.
+    fn app_api_live_front(&mut self) -> Option<u32> {
+        let front = self.app_api_front().filter(|&pid| {
+            super::trusted_ui::call(Message::new(GET, SCREEN_APP_QUERY, 0).with_arg(pid)).op == OK
+        });
+        self.app_api.retain_preview_session(self.shm.live_session());
+        self.app_api.observe(front, sys::now_ns());
+        front
+    }
+
+    pub(super) fn app_api_refresh(&mut self) {
+        if !self.app_api.active() { return; }
+        self.app_api.retain_preview_session(self.shm.live_session());
+        let front = self.app_api_front();
+        self.app_api.observe(front, sys::now_ns());
+        if !self.agent_paired() { self.app_api.revoke_agent(); }
+    }
+
+    fn app_api_command(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>) -> String {
+        let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return "error unavailable\n".into() };
+        let verb = words.next().unwrap_or("");
+        self.app_api_refresh();
+        match verb {
+            "expose" if !self.quarantined(i) && self.profile(i).origin != super::policy::Origin::Other => {
+                // Cap the allocation even on a hostile syscall with many words.
+                let methods: Vec<_> = words.take(17).collect();
+                self.app_api.expose(pid, &methods)
+            }
+            "withdraw" if words.next().is_none() => { self.app_api.remove(pid); "ok\n".into() }
+            "take" if words.next().is_none() && self.app_api_live_front() == Some(pid) => self.app_api.take(pid),
+            "reply" if self.app_api_live_front() == Some(pid) => match (words.next().and_then(|n| n.parse().ok()), words.next(), words.next()) {
+                (Some(id), Some(payload), None) => self.app_api.reply(pid, id, payload),
+                _ => "error invalid_request\n".into(),
+            },
+            "disconnect" if self.is_image_installer(i) && words.next().is_none() => { self.app_api.revoke_agent(); "ok\n".into() }
+            "discover" | "call" | "result" | "cancel" if self.is_image_installer(i) && self.agent_paired() && !self.quarantined(i) => {
+                self.app_api_owner(super::app_api::Caller::Agent(pid), verb, words)
+            }
+            _ => "error not_allowed\n".into(),
+        }
+    }
+
+    /// The signed agent's paired owner channel and the developer Preview use
+    /// the same mailbox. A process can only receive its own advertised calls.
+    pub(super) fn app_api_owner(&mut self, caller: super::app_api::Caller, verb: &str,
+                               mut words: core::str::SplitWhitespace<'_>) -> String {
+        let front = self.app_api_live_front();
+        if matches!(caller, super::app_api::Caller::Preview(session) if self.shm.live_session() != Some(session)) {
+            return "error unavailable\n".into();
+        }
+        match verb {
+            "discover" if words.next().is_none() => {
+                let identity = front.and_then(|pid| {
+                    let app = self.apps[self.foreground?].as_ref()?;
+                    Some((pid, app.owner.as_str()))
+                });
+                self.app_api.discover(identity)
+            },
+            "call" => {
+                let (Some(pid), Some(method), Some(payload), None) = (words.next().and_then(|n| n.parse::<u32>().ok()), words.next(), words.next(), words.next()) else {
+                    return "error invalid_request\n".into();
+                };
+                let Some(i) = self.foreground.filter(|&i| self.apps[i].as_ref().is_some_and(|a| a.pid == pid && a.events.len() < 256)) else {
+                    return "error wrong_app_or_busy\n".into();
+                };
+                match self.app_api.call(caller, front, pid, method, payload, sys::now_ns()) {
+                    Ok(id) => {
+                        self.event(i, InputEvent { timestamp_us: sys::now_ns() / 1000, kind: EVENT_APP_API, code: 0, x: 0, y: 0, value: 0 });
+                        alloc::format!("ok {id}\n")
+                    }
+                    Err(reason) => alloc::format!("error {reason}\n"),
+                }
+            }
+            "result" | "cancel" => match (words.next().and_then(|n| n.parse().ok()), words.next()) {
+                (Some(id), None) if verb == "result" => self.app_api.result(caller, id),
+                (Some(id), None) => self.app_api.cancel(caller, id),
+                _ => "error invalid_request\n".into(),
+            },
+            _ => "error invalid_request\n".into(),
         }
     }
 
@@ -4281,6 +3679,15 @@ pub fn device_label(fogona: bool, moto: bool) -> &'static str {
     }
 }
 
+/// What its maker calls it ("device model"): the line under the version in Settings › System, for whoever has it in the hand.
+pub fn device_model(fogona: bool, moto: bool) -> &'static str {
+    match (fogona, moto) {
+        (true, _) => "Moto G Play",
+        (_, true) => "Moto G Pure",
+        _ => "QEMU",
+    }
+}
+
 #[inline(never)]
 fn err_line(msg: &str) -> String {
     let mut s = String::with_capacity(7 + msg.len());
@@ -4356,6 +3763,14 @@ fn chunk_path(owner: &str) -> String {
     p
 }
 
+/// What a deletion says: "ok undo" while it can be taken back.
+fn removed_line(done: Result<bool, &'static str>) -> String {
+    match done {
+        Ok(back) => String::from(if back { "ok undo\n" } else { "ok\n" }),
+        Err(e) => err_line(e),
+    }
+}
+
 fn invalid_title(title: &str) -> bool {
     title.is_empty() || title.chars().any(char::is_control)
 }
@@ -4369,10 +3784,11 @@ impl Runtime {
 
     #[inline(never)]
     pub(super) fn reap_named(&mut self, name: &str) {
-        let installed = super::appstore::app_path(name);
-        if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, &installed)) {
-            self.reap(n);
-        }
+        // A replacement may change its entrypoint. Match the bundle root,
+        // including all its processes, instead of resolving the new entrypoint.
+        let slots = super::lifecycle::replaced_processes(true, name,
+            self.apps.iter().enumerate().filter_map(|(slot, app)| app.as_ref().map(|a| (slot, a.path.as_str()))));
+        for slot in slots { self.reap(slot); }
     }
 
     /// Stop every process in the protected owner's namespace, including
@@ -4387,10 +3803,15 @@ impl Runtime {
 
     #[inline(never)]
     pub(super) fn finish_app_change(&mut self, name: &str, wipe_data: bool) {
-        if wipe_data {
-            self.forget_app(name);
-        } else {
-            self.forget_consent(name);
+        self.reap_named(name);
+        self.settle_app(name, wipe_data);
+        // (a package, Python's, is no app)
+        if !self.store.entries.iter().any(|e| e.name == name && e.package) {
+            let there = self.fs.stat(&super::appstore::app_path(name)).is_some();
+            self.diary_app(name, there);
+            if !there {
+                self.diary_forget(name);
+            }
         }
         self.apps_changed();
     }
@@ -4402,72 +3823,11 @@ impl Runtime {
             let requester = self.apps[i].as_ref().unwrap().pid;
             return self.screenshot_display(requester, words);
         }
+        // Per-app and one-shot Agent screen approvals are retired: screen capture is governed
+        // solely by Settings > Agent > Allow screen access via `screenshot display paired <key>`.
         let _ = self.fs.unlink("/tmp/.agent-screen", false);
-        if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
-            return String::from("error the open apps are not on screen\n");
-        }
-        let one_shot = match words.next() {
-            None | Some("app") => false,
-            Some("once") => true,
-            _ => return String::from("error usage: screenshot [app|once]\n"),
-        };
-        let Some(fg) = self.foreground else {
-            return String::from("error no_foreground_app\n");
-        };
-        let Some((fg_pid, fg_owner, fg_name)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone(), a.name.clone())) else {
-            return String::from("error no_foreground_app\n");
-        };
-        let fg_image = self.profile(fg).origin == super::policy::Origin::Image;
-        let fg_priv = fg_image
-            && (self.holds(fg, Cap::System)
-                || self.holds(fg, Cap::WifiAdmin)
-                || self.holds(fg, Cap::Hci)
-                || self.holds(fg, Cap::Biometrics));
-        if !super::sysui::screen_share_target_allowed(&fg_owner, fg_image, fg_priv) {
-            return String::from("error sensitive_ui\n");
-        }
-        match super::trusted_ui::screen_share_consume(fg_pid, &fg_owner) {
-            Ok(_) => {}
-            Err("wrong_app") => return String::from("error wrong_app\n"),
-            Err("revoked") => return String::from("error revoked\n"),
-            Err(_) => {
-                let reason = self.request_screen_share(fg, one_shot);
-                return err_line(reason);
-            }
-        }
-        let Some(s) = self.apps[fg].as_ref().and_then(|a| a.surface.as_ref()) else {
-            return String::from("error no_frame\n");
-        };
-        if !s.has_frame {
-            return String::from("error no_frame\n");
-        }
-        let cap_bytes = (WIDTH / 2) * (HEIGHT / 2) * 3;
-        let mut rgb = Vec::new();
-        if rgb.try_reserve_exact(cap_bytes).is_err() {
-            return String::from("error no_memory\n");
-        }
-        let mut row = [0u32; WIDTH];
-        let base = s.shown as usize * BUFFER_BYTES;
-        for y in (0..HEIGHT).step_by(2) {
-            s.copy_span(base + y * STRIDE, row.as_mut_ptr() as usize, STRIDE);
-            for &p in row.iter().step_by(2) {
-                rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
-            }
-        }
-        if let Some(f) = self.fs.writable("/tmp/.agent-screen", true, true, 0) {
-            *f = rgb;
-        }
-        let mut out = String::from("ok");
-        push_kv_list(&mut out, &[
-            (" ", (WIDTH / 2) as u64),
-            (" ", (HEIGHT / 2) as u64),
-            (" ", WIDTH as u64),
-            (" ", HEIGHT as u64),
-        ]);
-        out.push(' ');
-        out.push_str(&fg_name);
-        out.push('\n');
-        out
+        super::trusted_ui::screen_share_revoke();
+        String::from("error denied\n")
     }
 
     #[inline(never)]
@@ -4515,6 +3875,13 @@ impl Runtime {
     }
 
     pub(super) fn sync_trusted_ui_setting(key: &str, value: &str) {
+        if key.starts_with("fp.night") || key == "time.city" {
+            super::trusted_ui::night_set();
+        }
+        // Faceplate writes this last, after all parts of a look or preset are stored.
+        if key == "fp.rev" {
+            super::trusted_ui::appearance_committed();
+        }
         if key == "fp.edgeRows" {
             super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
         }
@@ -4523,7 +3890,7 @@ impl Runtime {
         }
         if matches!(
             key,
-            "fp.agentDrop" | "fp.form" | "fp.agentKey" | "fp.theme" | "fp.appearance" | "fp.ground" | "fp.box" | "fp.depth" | "fp.look"
+            "fp.agentDrop" | "fp.agentEdge" | "fp.form" | "fp.agentKey" | "fp.theme" | "fp.appearance" | "fp.ground" | "fp.box" | "fp.depth" | "fp.look"
         ) {
             super::trusted_ui::drop_top_set();
         }
@@ -4534,6 +3901,9 @@ impl Runtime {
         }
         if key == "fp.unlock" {
             super::trusted_ui::fp_unlock_set(matches!(value.trim(), "1" | "on" | "true"));
+        }
+        if key == "fp.battery" {
+            super::trusted_ui::battery_set(value);
         }
         if key == "time.24h" {
             super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));
@@ -4563,8 +3933,11 @@ impl Runtime {
             }
             return String::from("ok\n");
         }
-        Self::sync_trusted_ui_setting(key, value);
         let prev_raw = self.settings_text();
+        if key == "fp.appearance" {
+            let was = prev_raw.lines().find_map(|l| l.strip_prefix("fp.appearance=")).unwrap_or("light");
+            self.shell.turning.other_light |= (was.trim() == "dark") != (value == "dark");
+        }
         let mut text = String::new();
         for l in prev_raw.lines() {
             if l.split_once('=').is_some_and(|(k, _)| k != key) {
@@ -4577,6 +3950,7 @@ impl Runtime {
         text.push_str(value);
         text.push('\n');
         if text.len() <= super::twin::MAX_PREFS_BYTES && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+            Self::sync_trusted_ui_setting(key, value);
             self.sync_twin_dirty();
             String::from("ok\n")
         } else {
@@ -4642,19 +4016,30 @@ impl Runtime {
     #[inline(never)]
     fn sys_status(&mut self, i: usize) -> String {
         let power = request(GET, POWER, 0);
+        let (percent, millivolts) = super::powerctl::battery(&power);
         let volume = request(GET, VOLUME, 0);
         let mut s = String::new();
-        push_kv_i(&mut s, "battery=", if power.op == OK { i64::from(power.value as i32) } else { -1 });
+        push_kv_i(&mut s, "battery=", percent.map(i64::from).unwrap_or(-1));
         push_kv_i(&mut s, " volume=", if volume.op == OK { i64::from(volume.value as i32) } else { -1 });
         push_kv_list(&mut s, &[
             (" headphones=", (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u64),
+            #[cfg(target_arch = "aarch64")]
+            (" bluetooth=", (volume.op == OK && volume.arg & AUDIO_BLUETOOTH != 0) as u64),
             (" focused=", (self.focused && self.foreground == Some(i)) as u64),
             (" listening=", self.background_listener().is_some() as u64),
-            (" paired=", self.agent_paired() as u64),
+            (" paired=", self.agent_paired_lately() as u64),
             (" emulator=", (!cfg!(any(moto_board, fogona_board))) as u64),
         ]);
         if cfg!(band_over_app) {
             s.push_str(" band=over");
+        }
+        // Only the authenticated Settings image while visible may see the
+        // detailed readings. No synthetic values when the board lacks a gauge.
+        if let Some(mv) = millivolts.filter(|_| super::sysui::battery_detail_allowed(&self.caller(i))) {
+            push_kv_u(&mut s, " battery_mv=", u64::from(mv));
+            if let Some(ma) = power.battery_current() {
+                push_kv_i(&mut s, " battery_ma=", i64::from(ma));
+            }
         }
         #[cfg(fogona_usb_status)]
         push_kv_u(&mut s, " usb_phase=", u64::from(unsafe { (0x09b10000 as *const u32).read_volatile() }));
@@ -4708,6 +4093,8 @@ impl Runtime {
                     ("volume=", u64::from(volume.value)),
                     (" max=", u64::from(VOLUME_MAX)),
                     (" headphones=", (f & AUDIO_HEADPHONES != 0) as u64),
+                    #[cfg(target_arch = "aarch64")]
+                    (" bluetooth=", (f & AUDIO_BLUETOOTH != 0) as u64),
                     (" speaker=", (f & AUDIO_SPEAKER_OUT != 0) as u64),
                     (" headphone_out=", (f & AUDIO_HEADPHONE_OUT != 0) as u64),
                     (" mic=", (f & AUDIO_MIC != 0) as u64),
@@ -4749,8 +4136,13 @@ impl Runtime {
         }
     }
 
-    #[inline(never)]
     pub(super) fn remove_installed(&mut self, name: &str, protect_image: bool) -> Result<(), &'static str> {
+        self.remove_app(name, protect_image, false).map(|_| ())
+    }
+    /// Delete app `name`. `undo`: so that it can be taken back for two minutes
+    /// (manifest.rs `note_removed`), if it can; the answer says whether.
+    #[inline(never)]
+    fn remove_app(&mut self, name: &str, protect_image: bool, undo: bool) -> Result<bool, &'static str> {
         if !self.store.writable() { return Err("app directory unavailable or incompatible; retry after restart"); }
         let installed = super::appstore::app_path(name);
         let has_image = self.fs.local().has_image_app(name);
@@ -4771,17 +4163,158 @@ impl Runtime {
             self.store.remove_erased_protected(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
             self.finish_app_change(name, false);
         } else {
-            self.reap_named(name);
+            // (where an app of the image has the name too, the data is not this one's alone)
+            let wipe = !(has_image || self.book.reserved(name));
+            if undo && wipe && !cfg!(small_catalog) && self.note_removed(name, sys::now_ns()) {
+                if let Err(why) = self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name) {
+                    self.unnote_removed();
+                    return Err(why);
+                }
+                self.reap_named(name);
+                self.forget_consent(name);
+                self.diary_app(name, false);
+                self.apps_changed();
+                return Ok(true);
+            }
             self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
-            self.finish_app_change(name, !(has_image || self.book.reserved(name)));
+            self.finish_app_change(name, wipe);
         }
+        Ok(false)
+    }
+    /// Put back the app that was deleted last, as it was, with its data.
+    #[inline(never)]
+    fn take_back(&mut self, name: &str) -> Result<(), &'static str> {
+        if cfg!(small_catalog) || !self.comes_back(name, sys::now_ns()) {
+            return Err("it cannot be taken back any more");
+        }
+        self.store.bring_back(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
+        self.unnote_removed();
+        self.diary.back(name);
+        self.apps_changed();
         Ok(())
+    }
+    /// My Violet as it came with the system, and not something that says it
+    /// is.
+    fn is_my_violet(&self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|a| {
+            a.path == "/apps/myviolet" && !a.new_hash && (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
+        })
+    }
+    /// "storage NAME": how much an app that somebody put here keeps in its
+    /// files, in bytes (manifest.rs `keeps`).
+    #[cfg(not(small_catalog))]
+    #[inline(never)]
+    fn sys_keeps(&self, i: usize, name: &str) -> String {
+        if !self.holds(i, Cap::System) && !self.holds(i, Cap::PhoneData) {
+            return String::from("error not allowed (needs phone-data)\n");
+        }
+        if !self.store.entries.iter().any(|e| e.name == name && !e.package) {
+            return String::from("error no such app\n");
+        }
+        let Some(bytes) = self.keeps(name) else { return String::from("error too many files\n") };
+        let mut s = String::from("keeps=");
+        super::appstore::push_u64(&mut s, bytes);
+        s.push('\n');
+        s
+    }
+    /// What app `name` keeps goes; it stays, closed, and begins anew when it is
+    /// opened. Only one that somebody put here and whose data is its own alone;
+    /// that of a protected release is erased with it (`remove_app`).
+    #[inline(never)]
+    fn clear_app(&mut self, name: &str) -> Result<(), &'static str> {
+        let own = self.store.entries.iter().any(|e| e.name == name && !e.package);
+        if !own || self.fs.local().has_image_app(name) || self.book.reserved(name) || self.store.is_protected(name) {
+            return Err("its data cannot be cleared");
+        }
+        self.reap_named(name);
+        if self.clear_data(name) { Ok(()) } else { Err("the storage did not answer") }
+    }
+    /// "install-app .remove NAME [undo]", "install-app .undo NAME" and
+    /// "install-app .clear NAME", from the App Store and the other apps that
+    /// install, and from My Violet, which may do no more than this with them.
+    #[inline(never)]
+    fn sys_remove_app(&mut self, i: usize, words: &mut core::str::SplitWhitespace<'_>) -> Result<bool, &'static str> {
+        if !self.is_my_violet(i) && !self.is_trusted_installer(i) {
+            return Err("not allowed");
+        }
+        let what = words.next();
+        let name = words.next().filter(|n| super::appstore::valid_name(n)).ok_or("bad arguments")?;
+        let undo = words.next();
+        if words.next().is_some() || undo.is_some_and(|w| what != Some(".remove") || w != "undo") {
+            return Err("bad arguments");
+        }
+        let _lowered = sys::Lowered::new();
+        match what {
+            Some(".undo") => self.take_back(name).map(|()| false),
+            Some(".clear") => self.clear_app(name).map(|()| false),
+            _ => self.remove_app(name, false, undo.is_some()),
+        }
+    }
+
+    /// Capture the exact foreground process before committing changes to the mount.
+    fn refresh_candidate(&self, caller: usize, name: &str) -> Option<u32> {
+        let front = self.foreground?;
+        if self.home == Some(front) { return None; }
+        let app = self.apps[front].as_ref()?;
+        let path = super::appstore::app_path(name);
+        // gpu_has_frame is set before the service/display can reject a present.
+        // Eligibility needs a picture the panel actually showed, not a request.
+        #[cfg(fogona_vulkan)]
+        let gpu_frame = super::gpu::still_shows(self, front, super::scanout::latest_index());
+        #[cfg(not(fogona_vulkan))]
+        let gpu_frame = false;
+        let state = super::replacement::Eligibility {
+            paired_agent: self.is_image_installer(caller),
+            exact_front: self.started_from(front, &path),
+            framed: gpu_frame || app.surface.as_ref().is_some_and(|s| s.has_frame),
+            focused: self.focused,
+            awake: !self.power.asleep,
+            uncovered: !super::trusted_ui::covers() && !super::trusted_ui::locked(),
+            stable: self.app_shown() && self.shell.motion.is_none() && self.shell.under.is_none(),
+            released: self.shell.armed && !self.shell.held && !self.shell.swallow,
+        };
+        state.allowed().then_some(app.pid)
+    }
+
+    fn finish_paired_app_change(&mut self, caller: usize, name: &str, candidate: Option<u32>) {
+        // The commit is synchronous, but recheck focus and identity before retiring
+        // anything. An ineligible/background install keeps the ordinary Home path.
+        // Do not resolve started_from again: a successful commit may change
+        // the bundle entrypoint, so only the captured process identity is stable.
+        let refresh = candidate.is_some_and(|pid| self.foreground.and_then(|n| self.apps[n].as_ref())
+                .is_some_and(|a| a.pid == pid))
+            && self.focused && !self.power.asleep && !super::trusted_ui::covers()
+            && !super::trusted_ui::locked() && self.app_shown()
+            && self.shell.motion.is_none() && self.shell.under.is_none()
+            && self.shell.armed && !self.shell.held && !self.shell.swallow;
+        self.shell.replacement_open = None;
+        if refresh { self.set_foreground(None); }
+        self.finish_app_change(name, false);
+        if !refresh { return; }
+        let path = super::appstore::app_path(name);
+        // Usual validation/manifest consent remains authoritative, with no grants
+        // copied from the old code. A failed launch does not turn install into failure.
+        let launched = self.can_launch(&path).and_then(|()| self.launch(&path, &[], Some(caller)));
+        match launched {
+            Ok(n) if self.focused && !self.power.asleep && !super::trusted_ui::covers()
+                && !super::trusted_ui::locked() => {
+                self.set_foreground(Some(n));
+                self.shield_fronted(caller, n);
+                self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
+                let pid = self.apps[n].as_ref().unwrap().pid;
+                self.shell.replacement = Some(super::replacement::Replacement::launched(pid, sys::now_ns()));
+                if let Some(agent) = self.apps[caller].as_ref() {
+                    self.shell.replacement_open = Some(super::replacement::Receipt::new(path, agent.pid, sys::now_ns()));
+                }
+            }
+            _ => self.show_home(),
+        }
     }
 
     #[inline(never)]
-    fn sys_install(&mut self, verb: &str, words: &mut core::str::SplitWhitespace<'_>) -> String {
+    fn sys_install(&mut self, i: usize, verb: &str, words: &mut core::str::SplitWhitespace<'_>) -> String {
         let Some(name) = words.next().filter(|n| super::appstore::valid_name(n)) else {
-            return err_line(if verb == "install" { "usage: install NAME TITLE" } else { "usage: uninstall NAME" });
+            return err_line(if verb == "install" { "usage: install NAME TITLE" } else { "usage: uninstall NAME [undo] | uninstall undo NAME" });
         };
         let title = join_words(words);
         let now = (self.clock(0) / 1_000_000_000) as u32;
@@ -4794,9 +4327,9 @@ impl Runtime {
             if installed == super::appstore::INSTALLER || has_image || image || self.book.reserved(name) {
                 return String::from("error a built-in app has that name\n");
             }
+            let refresh = self.refresh_candidate(i, name);
             self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, now).map(|(bytes, after_restart)| {
-                self.reap_named(name);
-                self.finish_app_change(name, false);
+                self.finish_paired_app_change(i, name, if after_restart { None } else { refresh });
                 let mut out = String::from("ok ");
                 super::appstore::push_u64(&mut out, bytes as u64);
                 if after_restart {
@@ -4805,8 +4338,10 @@ impl Runtime {
                 out.push('\n');
                 out
             })
+        } else if name == "undo" && !title.is_empty() {
+            self.take_back(&title).map(|()| String::from("ok\n"))
         } else {
-            self.remove_installed(name, true).map(|()| String::from("ok\n"))
+            self.remove_app(name, true, title == "undo").map(|back| removed_line(Ok(back)))
         };
         match res {
             Ok(s) => {
@@ -4843,13 +4378,6 @@ impl Runtime {
         let now = (self.clock(0) / 1_000_000_000) as u32;
         let _lowered = sys::Lowered::new();
         match first {
-            Some(".remove") => {
-                let name = words
-                    .next()
-                    .filter(|n| super::appstore::valid_name(n) && words.next().is_none())
-                    .ok_or("bad arguments")?;
-                self.remove_installed(name, false)
-            }
             Some(".bundle-chunk") => {
                 let (Some(name), Some(off_s)) = (words.next(), words.next()) else {
                     return Err("bad arguments");
@@ -4909,9 +4437,13 @@ impl Runtime {
                 if !self.can_install_name(name) {
                     return Err("invalid app details");
                 }
+                // Preserve the Store's create-only check at commit time.
+                if words.next() == Some("new") && self.store.entries.iter().any(|e| e.name == name) {
+                    return Err("remove existing version first");
+                }
+                let refresh = self.refresh_candidate(i, name);
                 self.store.push_bundle_finish_verified(self.fs.local_mut(), &mut super::data::AppWindow, name, total_len, expected, now)?;
-                self.reap_named(name);
-                self.finish_app_change(name, false);
+                self.finish_paired_app_change(i, name, refresh);
                 Ok(())
             }
             _ => {
@@ -4924,16 +4456,14 @@ impl Runtime {
                 if invalid_title(&title) {
                     return Err("invalid app details");
                 }
+                let refresh = self.refresh_candidate(i, name);
                 let changed = if replace {
                     self.store.update_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
                 } else {
                     self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
                 };
                 if changed {
-                    if replace {
-                        self.reap_named(name);
-                    }
-                    self.finish_app_change(name, false);
+                    self.finish_paired_app_change(i, name, refresh);
                 } else if !replace {
                     self.apps_changed();
                 }

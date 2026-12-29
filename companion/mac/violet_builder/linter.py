@@ -124,12 +124,17 @@ def lint_and_fix_rust(code: str, caps: list[str]) -> tuple[str, list[str], str |
 
 
 def route_language(request: str) -> str:
-    """Choose Python (fastest) by default, or Rust when requested / needed for 60fps games/BLE/camera."""
+    """Use Rust for new apps unless the owner explicitly requests Python."""
     low = request.lower()
     if re.search(r"\brust\b", low):
         return "rust"
     if re.search(r"\bpython\b", low):
         return "python"
-    if any(k in low for k in ("60fps", "60 fps", "bluetooth", "ble ", "camera", "snake", "pong", "breakout", "arcade")):
-        return "rust"
-    return "python"
+    return "rust"
+
+
+def select_language(request: str, requested: str | None = None, existing: str | None = None) -> str:
+    """An edit keeps its source language; new apps honor an explicit choice."""
+    if requested not in (None, "python", "rust"):
+        raise ValueError("Unsupported app language; choose rust or python")
+    return existing or requested or route_language(request)

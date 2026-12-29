@@ -3,12 +3,12 @@
 //! A short press of the power key turns the screen off; the next turns it on.
 //! Turning the screen off locks the phone if a passcode is set: the trusted
 //! UI (trusted_ui.rs) then owns the screen and every touch until the right
-//! passcode is typed on its own keypad. Holding the key brings Home's power
-//! sheet, which can power the phone off. The key's rules are in lock.rs.
+//! passcode is typed on its own keypad. Holding the key brings the agent.
+//! Powering off is in Settings. The key's rules are in lock.rs.
 //!
 //! In /dev/violet/sys:
-//!   power off               Home and Settings: save /data and power down
-//!   power reboot            Home and Settings: save /data and warm reboot
+//!   power off               Home, Settings and the phone's top edge: save /data and power down
+//!   power reboot            the same three: save /data and warm reboot
 use alloc::string::String;
 
 use super::abi::*;
@@ -40,7 +40,14 @@ impl Runtime {
             if key.op != OK {
                 return;
             }
-            match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
+            #[allow(unused_mut)]
+            let mut down = key.value & 1 != 0;
+            // A test image's cable may hold the key (usb_access.h FG_USB_KEY).
+            #[cfg(cable_key)]
+            {
+                down |= unsafe { (0x0950_0000 as *const u32).add(57).read_volatile() } == 1;
+            }
+            match self.power.key.update(down, key.arg, now, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
                 // (9 Dec, the owner: "to close the agent you should just need to press the button again
                 // once: while the agent is on you can't put the phone out until you close the agent
@@ -50,9 +57,12 @@ impl Runtime {
                     log!("power key pressed: the agent goes ({verb})");
                 }
                 Some(Press::Short) => self.screen_off(),
-                // (9 Dec, the owner: a press turns the screen on or off, a hold brings the agent at
-                // once, two presses power off; os/interactions.js powerKey)
-                Some(Press::Double) => self.power_sheet(),
+                // (9 Dec, the owner: a press turns the screen on or off, a hold brings the agent at once;
+                // 25 Dec: and two presses bring nothing. Power off is in Settings, which asks first)
+                // (Settings, Agent: with "Hold the power key" off a hold is a press like any other)
+                Some(Press::Long) if self.setting("fp.agentHold").is_some_and(|v| v.trim() == "off") => {
+                    if self.power.asleep { self.screen_on() } else { self.screen_off() }
+                }
                 Some(Press::Long) => self.power_hold(now),
                 None => {}
             }
@@ -125,6 +135,9 @@ impl Runtime {
     pub(super) fn screen_on(&mut self) {
         self.power.asleep = false;
         trusted_ui::screen_on();
+        // (its hours may have come or gone meanwhile: the first thing seen is as warm as it should be)
+        self.night.again();
+        self.night.look_now();
         super::device::fp::sync_lock_sensor(
             self.fp,
             trusted_ui::locked(),
@@ -161,6 +174,7 @@ impl Runtime {
             {
                 if self.foreground != Some(n) {
                     self.set_foreground(Some(n));
+                    self.from_the_side(n);
                     if self.focused {
                         self.refresh(n);
                         self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
@@ -168,6 +182,7 @@ impl Runtime {
                 }
             } else if let Ok(n) = self.launch(super::appstore::INSTALLER, &[], None) {
                 self.set_foreground(Some(n));
+                self.from_the_side(n);
                 if self.focused {
                     let bg = self.launch_ground();
                     super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, bg);
@@ -186,46 +201,23 @@ impl Runtime {
                 }
             }
         }
+        // (somebody who has "At your thumb" or "From below" from the OS Store: she comes to the thumb, and what is chosen there opens her page. The top edge draws that, over whatever is in front:
+        // apps/open/topedge/src/thumb.rs. While she talks already the key does what it always does.)
+        if self.shell.top.shown() && !self.agent_on() && self.setting("fp.violet").is_some_and(|v| matches!(v.trim(), "thumb" | "below")) {
+            return self.top_news(String::from("thumb"));
+        }
+        self.shell.places.side.calls();
         self.summon_agent_voice_call(now);
     }
 
-    /// Two presses: Home shows its power sheet (not over the lock screen,
-    /// which owns the screen: there the press only turns the screen on).
-    fn power_sheet(&mut self) {
-        if self.power.asleep {
-            self.screen_on();
-        }
-        if trusted_ui::locked() {
-            return;
-        }
-        if self.home.is_none() {
-            self.start_home(false);
-        }
-        let Some(home) = self.home else { return };
-        if self.foreground != Some(home) {
-            self.set_foreground(Some(home));
-            if self.focused {
-                self.refresh(home);
-                self.lifecycle(home, LIFECYCLE_FOCUS_GAINED);
-            }
-        }
-        log!("power key held");
-        self.event(home, InputEvent { timestamp_us: sys::now_ns() / 1000, kind: EVENT_KEY_DOWN, code: KEY_POWER, x: 0, y: 0, value: 1 });
-    }
-
-    /// "power off" and "power reboot" in /dev/violet/sys (Home and Settings;
-    /// the policy also asks for the system capability).
+    /// "power off" and "power reboot" in /dev/violet/sys (Home, Settings and the phone's
+    /// top edge; the policy also asks for the system capability).
     pub fn power_command(&mut self, i: usize, words: &mut core::str::SplitWhitespace) -> String {
         let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
-        if path != HOME_APP && path != super::wifi::SETTINGS_APP {
+        if path != HOME_APP && path != super::wifi::SETTINGS_APP && !self.is_top(i) {
             return String::from("error not allowed\n");
         }
         match (words.next(), words.next()) {
-            // Settings › Power › Power off: the sheet the held key brings (hold to power off)
-            (Some("sheet"), None) => {
-                self.power_sheet();
-                String::from("ok\n")
-            }
             (Some(verb @ ("off" | "reboot")), None) => {
                 let code = if verb.as_bytes()[0] == b'r' { 3 } else { 2 };
                 if code == 3 {

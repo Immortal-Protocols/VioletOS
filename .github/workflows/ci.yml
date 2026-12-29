@@ -1,10 +1,7 @@
 name: Build and test
 
-# Keep CI under 5 minutes: the 32-bit seL4 build and host unit tests on Linux,
-# and on macOS the AArch64 system and one QEMU test on it, two boots (`make test-ci`). The other QEMU suites (make
-# test-emulator, test-open, test-agent, test-ladybird, test-shield, ...) run
-# locally. Don't add QEMU suites or jobs here (README, Continuous integration).
-
+# Pushes and PRs run focused host tests and one real Home-to-Settings boot.
+# Manual runs retain the complete host suite and both emulator boots.
 on:
   pull_request:
   # Every branch push, so a fork shows green or red before a pull request is opened (CONTRIBUTING.md).
@@ -57,7 +54,9 @@ jobs:
       # The 32-bit image (AArch64, the default, is built and booted by the mac job).
       - name: Build the 32-bit QEMU image
         run: make qemu32-image
-      - name: Unit tests
+      - name: Host tests
+        env:
+          VIOLET_PRESUBMIT: ${{ github.event_name != 'workflow_dispatch' && '1' || '0' }}
         run: make test-unit
 
   mac:
@@ -69,7 +68,7 @@ jobs:
       # The QEMU test needs Home and Settings; leave out
       # the apps that are slow to build, and skip whole-program optimisation.
       NDK_VERSION: "28.2.13676358"
-      VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community,chopper
+      VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community,chopper,violet3d
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
@@ -135,8 +134,12 @@ jobs:
           key: qemu-cas-${{ runner.os }}-${{ steps.envkey.outputs.id }}-${{ hashFiles('kernel/sel4/**', 'platform/sel4/**', 'runtime/**', 'services/**', 'system/**', 'image/**', 'boot/**', 'targets/qemu64/**', 'tools/violet_build_cas.py') }}
           restore-keys: qemu-cas-${{ runner.os }}-${{ steps.envkey.outputs.id }}-
       - name: Companion Swift host tests
+        env:
+          VIOLET_PRESUBMIT: ${{ github.event_name != 'workflow_dispatch' && '1' || '0' }}
         run: python3 tools/run_unit_tests.py --swift-only
       - name: QEMU tests on AArch64 (supervisor boot, open apps)
+        env:
+          VIOLET_BOOT_SMOKE: ${{ github.event_name != 'workflow_dispatch' && '1' || '0' }}
         run: |
           # A restored venv is current: checkout made its requirements look newer.
           if [[ -f build/sel4/venv/.deps ]]; then touch build/sel4/venv/.deps; fi

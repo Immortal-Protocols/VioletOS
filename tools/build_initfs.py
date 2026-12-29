@@ -308,14 +308,28 @@ def cargo_package(folder):
     return re.search(r'^name\s*=\s*"([^"]+)"', section, re.M).group(1)
 
 
-def build_cargo(work, arch="aarch32"):
+def speaker_aec_enabled(arch, board, skip=()):
+    return arch == "aarch64" and board == "play" and "agent" not in skip
+
+
+# What one looks at all day. apps/Cargo.toml builds it for size, and every loop over pixels of its own then runs at a third
+# of its pace. For speed it is 4 MB more: too much for the slot of the 32-bit system.
+QUICK = ("agent", "settings", "store", "myviolet", "missions", "arcade", "music", "recorder", "notes")
+
+
+def build_cargo(work, arch="aarch32", board=None, skip=()):
     cargo, env = cargo_build_env(arch)
     TARGET = ARCHES[arch]["target"]
-    skip = {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
+    skip = set(skip) | {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
     listed = re.search(r"members\s*=\s*\[(.*?)\]", (ROOT / "apps/Cargo.toml").read_text(), re.S).group(1)
     members = [ROOT / "apps" / m for m in re.findall(r'"([^"]+)"', listed)]
     chosen = [arg for folder in members if folder.name not in skip for arg in ("-p", cargo_package(folder))] if skip else ["--workspace"]
-    subprocess.run([cargo, "build", "--release", "--target", TARGET, "--features", "violet/image-fonts", *chosen], cwd=ROOT / "apps", env=env, check=True)
+    features = ["violet/image-fonts"]
+    if speaker_aec_enabled(arch, board, skip):
+        features.append("agent/speaker-aec")
+    quick = arch == "aarch64" and board != "pure"
+    speed = [arg for name in QUICK if quick for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
+    subprocess.run([cargo, "build", *speed, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
     return ROOT / "build/open-cargo" / TARGET / "release"
 
 
@@ -698,7 +712,7 @@ def root_certificates():
 # question: runtime/open/sysui.rs `manifest_why`); '#' starts a comment.
 # An app without one gets only its own /data, the screen and touch.
 MANIFEST = "manifest.txt"
-CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm", "usb-serial")
+CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm", "usb-serial", "phone-data")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
 SERVE = ("apps", "lan")
 WHY = 96
@@ -745,6 +759,10 @@ def read_manifest(text, where, others=()):
                 if not SHARE.fullmatch(w) or owner in others:
                     raise SystemExit(f"{where}:{n}: cannot share /data/{w} (a hidden name, a path, or another app's own)")
         out.append(f"{key.strip()}: {' '.join(words)}")
+    # The Sentinel refuses it (system/sentinel/decide.rs `ask`): what the phone is used for never goes out.
+    caps = {w for line in out if line.startswith("caps:") for w in line.split()[1:]}
+    if {"phone-data", "net"} <= caps:
+        raise SystemExit(f"{where}: phone-data is refused to an app that also has net")
     return out
 
 
@@ -821,10 +839,22 @@ def refresh_python_api(files):
     """The cached interpreter can predate the SDK used by the Mac app builder."""
     if "bin/python3" not in files:
         return
-    files["lib/python3.12/violet.py"] = ((ROOT / "apps/lib/python/violet.py").read_bytes(), 0o100644)
-    for name in list(files):
-        if name.startswith("lib/python3.12/__pycache__/violet.") and name.endswith(".pyc"):
-            del files[name]
+    for module in ("violet", "violet_gpu"):
+        files[f"lib/python3.12/{module}.py"] = ((ROOT / f"apps/lib/python/{module}.py").read_bytes(), 0o100644)
+        for name in list(files):
+            if name.startswith(f"lib/python3.12/__pycache__/{module}.") and name.endswith(".pyc"):
+                del files[name]
+
+
+def include_python_bytecode(files, python_root):
+    """Precompile Preview imports with complete packages and source fallbacks.
+
+    Keep every encoding, source-mode assertions and docstrings. Excluded
+    whole packages and Violet's editable API keep their original source paths.
+    """
+    if "bin/python3" in files:
+        from build_python_package import stdlib_zip
+        files["lib/python312.zip"] = (stdlib_zip(python_root, preview=True), 0o100644)
 
 
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
@@ -883,6 +913,8 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
 
     active_apps = [a for a in apps if a.is_dir() and a.name not in skip and
                    (a.name != "wireguard" or (arch == "aarch64" and board == "play"))]
+    if speaker_aec_enabled(arch, board, skip):
+        files["etc/licenses/speexdsp.txt"] = ((ROOT / "apps/open/agent/vendor/speexdsp/COPYING").read_bytes(), 0o100444)
     standalone = {"ladybird", "wireguard"}
     need_cargo = any((a / "Cargo.toml").exists() for a in active_apps if a.name not in standalone)
     if pie():
@@ -952,7 +984,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
         certs_fut = pool.submit(root_certificates)
         font_futs = [pool.submit(_load_asset, asset) for asset in font_assets]
-        cargo_fut = pool.submit(build_cargo, work, arch) if need_cargo else None
+        cargo_fut = pool.submit(build_cargo, work, arch, board, skip) if need_cargo else None
         app_futs = [(app, pool.submit(_build_one, app)) for app in active_apps if not (app / "Cargo.toml").exists() or app.name in standalone]
 
         for ff in font_futs:
@@ -963,6 +995,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
         for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
             files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
+        files["etc/words/words.bin"] = ((ROOT / "apps/lib/violet/words/words.bin").read_bytes(), 0o100444)
 
         fixed_ok = set()
         for _, af in app_futs:
@@ -1072,6 +1105,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                 files[rel] = (path.read_bytes(), 0o100755 if os.access(path, os.X_OK) else 0o100644)
         if Path(extra) == build_python.TARGETS[arch].pyroot:
             refresh_python_api(files)
+            include_python_bytecode(files, Path(extra))
         if "bin/python3" in files and "lib/python3.12/violet.py" in files and "lib/python3.12/violet_font.bin" not in files:
             from build_python_package import font
             files["lib/python3.12/violet_font.bin"] = (font(), 0o100644)

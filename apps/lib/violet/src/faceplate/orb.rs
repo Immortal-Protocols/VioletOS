@@ -3,7 +3,7 @@
 //!
 //!   orb    points spread evenly over a ball, seen from a little above and turning; a voice
 //!          enters at the top and runs down over the surface
-//!   ring   dust on a circle; a voice enters at the top and runs round both sides
+//!   ring   dust on a circle; a voice enters at the top and runs round both sides, as light
 //!   grain  a ball on a square grid of dots, shaded like a halftone print; every dot stays
 //!          in its place and changes size only; a voice starts in the middle and runs outward
 //!
@@ -161,6 +161,8 @@ impl Orb {
                 let radius = side * 0.33 * (1.0 + 0.08 * eased);
                 let px = (side / if side > 60.0 { 140.0 } else { 30.0 }).max(0.5);
                 let comet = t * 4.2;
+                // (a voice runs round it as light; its line goes out as one, or it would be an egg)
+                let all = if think { 0.0 } else { self.hist.iter().sum::<f32>() / HIST as f32 };
                 for d in &self.dust {
                     let a = d.a + self.spin * d.v * 0.5;
                     let (s, c) = a.sin_cos();
@@ -177,7 +179,7 @@ impl Orb {
                         0.0
                     };
                     let breath = 0.014 * (t * 1.3 + d.ph).sin();
-                    let r = radius * (1.0 + d.o * (1.0 + 2.4 * level * d.k + 0.5 * eased + 0.8 * near) + 0.18 * level + breath);
+                    let r = radius * (1.0 + d.o * (1.0 + 2.4 * all * d.k + 0.5 * eased) + 0.18 * all + breath);
                     let size = px * d.s * (0.8 + 0.9 * level + 0.7 * near);
                     let alpha = ((if think { 0.3 + 0.7 * near } else { 0.55 + 0.45 * level + if self.mode == Mode::Idle { -0.1 } else { 0.0 } }) * d.faint * (1.0 - (d.o.abs() * 1.6).min(0.6))).min(1.0);
                     square(cv, cx + c * r, cy + s * r, size, color, alpha);

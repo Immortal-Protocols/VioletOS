@@ -12,7 +12,9 @@ SPM_PACKAGES="${VIOLET_SPM_PACKAGES:-$REPO_ROOT/build/spm-packages}"
 XCODE_CAS="${VIOLET_XCODE_CAS:-$REPO_ROOT/build/xcode-cas}"
 OUT_DIR="${VIOLET_RELEASE_DIR:-$REPO_ROOT/build/release-mac}"
 OUT_APP="$OUT_DIR/Violet Agent.app"
-SPARKLE_STAGE="${VIOLET_SPARKLE_STAGE:-$REPO_ROOT/build/sparkle}"
+# Xcode resolves both the framework and license relative to this checkout.
+SPARKLE_STAGE="$REPO_ROOT/build/sparkle"
+SPARKLE_CACHE="${VIOLET_SPARKLE_STAGE:-$SPARKLE_STAGE}"
 CLI_ARCHIVES="${VIOLET_CLI_ARCHIVES:-$REPO_ROOT/build/cli-archives}"
 SHIELD_STAGE="${VIOLET_SHIELD_STAGE:-$REPO_ROOT/build/shield}"
 SPARKLE_PUBLIC_ED_KEY="${VIOLET_SPARKLE_PUBLIC_ED_KEY:-V7WLxh8CtcT3P/8WCpCcBxxtrWmK/6rLcwagxslgPcg=}"
@@ -33,7 +35,7 @@ fi
 SOURCE_COMMIT="$(/usr/bin/python3 "$SCRIPT_DIR/mac_whats_new.py" source)"
 
 echo "Staging pinned Sparkle 2 framework and tools..."
-/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" $STAGE_FETCH_ARG --tools
+/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" --cache-dir "$SPARKLE_CACHE" $STAGE_FETCH_ARG --tools
 
 XCODEGEN="${XCODEGEN:-}"
 if [[ -z "$XCODEGEN" ]]; then
@@ -91,8 +93,14 @@ fi
 /usr/bin/python3 "$SCRIPT_DIR/mac_whats_new.py" stamp-build --app "$BUILT_APP" --source-commit "$SOURCE_COMMIT"
 
 EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
-EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/qemu-aarch64}"
+EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/mac-emulator}"
 TOOLCHAIN_CACHE="${VIOLET_TOOLCHAIN_CACHE:-$REPO_ROOT/build/toolchain/staged}"
+
+if ! cpio -it < "$EMULATOR_IMAGE_DIR/initfs.cpio" 2>/dev/null | grep -qx "bin/python3"; then
+  echo "ERROR: $EMULATOR_IMAGE_DIR/initfs.cpio has no bin/python3: the Preview phone could not run Python apps." >&2
+  echo "Build Python first (VIOLET_ARCH=aarch64 python3 tools/build_python.py python), then make mac-emulator-image." >&2
+  exit 1
+fi
 
 ASM_ARGS=(
   --built-app "$BUILT_APP"
@@ -123,4 +131,6 @@ fi
 
 echo "Assembling clean Release app via single-pass APFS clone..."
 /usr/bin/python3 "$SCRIPT_DIR/assemble_release_app.py" assemble "${ASM_ARGS[@]}"
+# The build, the typecheck and the host tests all pass on an app that ends at launch: start it once.
+/usr/bin/python3 "$SCRIPT_DIR/check_app_starts.py" "$OUT_APP"
 echo "Staged clean Release app at: $OUT_APP"

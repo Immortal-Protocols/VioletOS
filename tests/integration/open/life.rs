@@ -77,6 +77,7 @@ impl Runtime {
             return;
         }
         self.life.last_ns = now;
+        super::gpu::retry_retirements();
         let p = self.update_pressure();
         for i in 0..MAX_APPS {
             let Some(app) = self.apps[i].as_ref() else { continue };
@@ -85,8 +86,11 @@ impl Runtime {
                 continue;
             }
             if next == State::Frozen {
+                super::gpu::suspend_owner(i);
+                super::gpu::retry_retirements();
                 crate::log!("lifecycle: froze {} (pid {}) in the background", app.name, app.pid);
             }
+            if cur==State::Frozen&&next!=State::Frozen{super::gpu::resume_owner(i);}
             self.apps[i].as_mut().unwrap().life.state = next;
         }
         if p == Pressure::Critical {
@@ -115,15 +119,44 @@ impl Runtime {
     pub fn set_foreground(&mut self, next: Option<usize>) {
         let now = clock::now_ns();
         if let Some(old) = self.foreground.filter(|&o| Some(o) != next) {
+            let root=self.root(old);let family:Vec<usize>=(0..MAX_APPS).filter(|&n|self.apps[n].is_some()&&self.root(n)==root).collect();for n in family{super::gpu::suspend_owner(n);}super::gpu::retry_retirements();super::gpu::clear_stage_cache();
             if let Some(app) = self.apps[old].as_mut() {
                 app.used_ns = now;
             }
         }
         self.foreground = next;
+        if next.is_none() || next == self.home {
+            self.places.home();
+        }
+        if let Some(n)=next{let root=self.root(n);let family:Vec<usize>=(0..MAX_APPS).filter(|&n|self.apps[n].is_some()&&self.root(n)==root).collect();for n in family{super::gpu::resume_owner(n);}}
         if let Some(app) = next.and_then(|n| self.apps[n].as_mut()) {
             app.used_ns = now;
             app.life.state = State::Foreground;
         }
+    }
+    /// device.rs `way_of`: with the list of its signs that Home wrote (/tmp/.home-tiles), and whether the page it came out of is there still.
+    pub fn way_of(&self, i: usize) -> super::places::Way {
+        let app = self.apps[i].as_ref().unwrap();
+        let list = String::from_utf8_lossy(self.fs.contents("/tmp/.home-tiles").unwrap_or(&[])).into_owned();
+        let listed = super::app_motion::Tile::from_home(&list, |p| p == app.path);
+        let violet = app.path == super::places::VIOLET;
+        match self.places.way(app.pid, violet, listed) {
+            super::places::Way::Page { of, .. } if !self.apps.iter().flatten().any(|a| a.pid == of) => super::places::Places::default().way(app.pid, violet, listed),
+            way => way,
+        }
+    }
+    /// trusted_ui.rs `agent_pull` for EV_AGENT_OPEN, and power.rs `power_hold`: Violet comes out of the right side.
+    pub fn agent_from_the_side(&mut self) -> usize {
+        let n = match self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.path == super::INSTALLER)) {
+            Some(n) => n,
+            None => self.launch(super::INSTALLER, None).unwrap(),
+        };
+        if self.foreground != Some(n) {
+            self.set_foreground(Some(n));
+            let pid = self.apps[n].as_ref().unwrap().pid;
+            self.places.comes(pid, super::places::Place::Side);
+        }
+        n
     }
 
     /// mod.rs `launch` and `start`: the program's owner and identity
@@ -199,11 +232,40 @@ impl Runtime {
             entry: loaded.entry as u32,
             sp: loaded.sp as u32,
             frame_color: None,
+            gpu_has_frame: false,
         });
+        self.gpu_started(slot, caller);
         Ok(slot)
     }
     /// Home, Settings or the Agent from the image asked (they open apps for the user).
     fn system_caller(&self, c: usize) -> bool {
         self.subject(c).role & super::shield::ROLE_CORE != 0
+    }
+
+    /// mod.rs `lifecycle_report`: pool stats, each process's entry via the
+    /// shipped `lifecycle::write_proc` (including its owning app), then
+    /// pressure and closings. `only`: a non-system caller sees only its own
+    /// process entry and the pressure.
+    pub fn lifecycle_report(&self, only: Option<usize>) -> String {
+        let page_kib = crate::kernel::sys::PAGE >> 10;
+        let running = self.apps.iter().flatten().count();
+        let mut out = alloc::format!(
+            "free={} total={} apps_pool={} heap_free=0 heap=0 pm_heap_free=0 apps={}/{} refused=0",
+            self.pool.available() * page_kib,
+            self.pool.total * page_kib,
+            self.pool.total * page_kib,
+            running,
+            self.app_limit(),
+        );
+        for (i, a) in self.apps.iter().enumerate() {
+            let Some(a) = a.as_ref().filter(|_| only.map_or(true, |o| o == i)) else { continue };
+            let (pages, tables) = a.space.usage();
+            lifecycle::write_proc(&mut out, &a.name, pages * page_kib, 0, tables, a.life.state, &a.owner);
+        }
+        match only {
+            None => self.life.report(&mut out),
+            Some(_) => out += [" pressure=normal", " pressure=low", " pressure=critical"][self.life.pressure as usize],
+        }
+        out
     }
 }

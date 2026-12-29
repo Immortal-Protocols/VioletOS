@@ -19,6 +19,8 @@ pub mod fileops;
 pub mod data;
 #[path = "../../../runtime/open/mapsync.rs"]
 pub mod mapsync;
+#[path = "../../../runtime/open/small.rs"]
+pub mod small;
 #[path = "../../../runtime/open/twin.rs"]
 pub mod twin;
 #[path = "../../../runtime/open/vfs.rs"]
@@ -69,6 +71,7 @@ pub struct Bridge {
     /// services/files/process.rs do then, the request gets EIO, the
     /// write-back and the heap start afresh, /data unloaded.
     pub fault_next: bool,
+    pub fault_op: Option<u32>,
     /// Requests the bridge was sent, by op.
     pub seen: Vec<u32>,
 }
@@ -77,7 +80,8 @@ impl data::Link for Wire {
     fn call(&mut self, m: Message) -> Message {
         let mut b = self.0.borrow_mut();
         b.seen.push(m.op);
-        if std::mem::take(&mut b.fault_next) {
+        if std::mem::take(&mut b.fault_next) || b.fault_op == Some(m.op) {
+            b.fault_op = None;
             let starts = b.server.starts + 1;
             bridge::data::after_fault();
             b.server = bridge::server::Server::new(starts);
@@ -102,7 +106,7 @@ pub fn phone(apps: Vec<Option<App>>) -> (Runtime, Rc<RefCell<Bridge>>) {
 pub fn phone_with(sectors: usize, apps: Vec<Option<App>>) -> (Runtime, Rc<RefCell<Bridge>>) {
     crate::storage::start(crate::testdisk::TestDisk::new(sectors), crate::storage::mount::Root::Given(crate::storage::root_key()));
     let entropy: Vec<u8> = (0..bridge::data::writeback::proto::ENTROPY).map(|i| (i as u8).wrapping_mul(37) ^ 0xa5).collect();
-    let b = Rc::new(RefCell::new(Bridge { server: bridge::server::Server::new(1), window: vec![0; bridge::proto::WINDOW], fault_next: false, seen: Vec::new() }));
+    let b = Rc::new(RefCell::new(Bridge { server: bridge::server::Server::new(1), window: vec![0; bridge::proto::WINDOW], fault_next: false, fault_op: None, seen: Vec::new() }));
     data::host::set(Box::new(Wire(b.clone())));
     // The Open Runtime's volume key request at boot (volume.rs `unlock`),
     // relayed by the bridge to Storage.

@@ -939,6 +939,15 @@ final class ModelChoices {
         }
     }
 
+    /// A failed owner rotation leaves the persisted mismatch in force. A
+    /// worker, model list or sign-in can retry after storage recovers.
+    @discardableResult
+    func switchAccount(rotating: () -> Bool) -> Bool {
+        guard rotating() else { return false }
+        newChat()
+        return true
+    }
+
     /// A new chat belongs to the account(s) signed in now.
     func newChat() {
         for provider in [ModelProvider.codex, .claude, .antigravity] {

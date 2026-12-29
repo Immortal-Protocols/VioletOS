@@ -29,6 +29,7 @@ pub mod elf;
 #[path = "frames.rs"]
 pub mod frames;
 use super::pool::{page_va, Kernel, Pool};
+use super::small::Small;
 use super::signal::{GATE, GATE_OFFSET};
 use super::sys::{self, Object, PAGE, PAGE_BITS};
 use super::syscall::{EACCES, EEXIST, ENOMEM};
@@ -62,7 +63,7 @@ struct Page {
 pub struct Space {
     pub pd: u32,
     pub untyped: u32,
-    tables: BTreeMap<u64, u32>,
+    tables: Small<u32, u64>,
     /// Page tables unmapped when the last page under them went (`unmap_page`),
     /// to map at the next address that needs one: a table's memory cannot
     /// go back to the slice while the process lives.
@@ -76,6 +77,8 @@ pub struct Space {
     pub layout: Layout,
     /// The last fault that changed nothing, and how often it repeated.
     spin: (u64, u32),
+    /// The page after those that came with the last fault in a row, and how many it brought.
+    run: (u64, u64),
     /// Capability slots holding this app's kernel objects (freed by revoking `untyped`).
     pub object_slots: Vec<u32>,
     /// Pool pages it owns now, and the most it may (the runtime sets it from
@@ -103,6 +106,10 @@ pub struct Loaded {
 /// (8 MiB) below which a fault brings in just its own page.
 const AHEAD: u64 = if PAGE_BITS == 12 { 4 } else { 1 };
 const AHEAD_FLOOR: usize = (8 << 20) / PAGE;
+/// The most of them: a run that goes on where the last fault's pages ended brings twice as many each time, so that a picture of the whole
+/// screen (1,125 pages) is filled with some twenty faults instead of three hundred. An application's first picture waited for those. Only
+/// while the pool has four times the floor and the application a floor's room below its cap, so that nobody goes short for it.
+const AHEAD_MOST: u64 = 64;
 
 /// A fault that leaves the mapping as it was may be a stale TLB entry or a
 /// second thread arriving at a page the first just got. This many in a row
@@ -219,7 +226,7 @@ impl Space {
         Ok(Space {
             pd,
             untyped,
-            tables: BTreeMap::new(),
+            tables: Small::new(),
             spare_tables: Vec::new(),
             pages: BTreeMap::new(),
             vmas: Vec::new(),
@@ -227,6 +234,7 @@ impl Space {
             brk: 0,
             layout: Layout::native(),
             spin: (0, 0),
+            run: (0, 0),
             object_slots: alloc::vec![pd],
             owned: 0,
             cap: u32::MAX,
@@ -666,16 +674,23 @@ impl Space {
             }
             // First touches in a row (the page below is there already): the
             // next few pages of the region come with this fault, so filling
-            // a buffer costs a fault every AHEAD pages, not one a page. A
+            // a buffer costs a fault every AHEAD pages, not one a page, and
+            // fewer the longer it goes on (AHEAD_MOST). A
             // touch on its own gets its one page; none of this when memory
             // is short.
             if ahead && AHEAD > 1 && self.pages.contains_key(&p.wrapping_sub(1)) {
-                for q in p + 1..p + AHEAD {
+                let room = (self.cap as u64).saturating_sub(u64::from(self.family.get()) + u64::from(self.owned));
+                let roomy = pool.available() >= 4 * AHEAD_FLOOR && room >= AHEAD_FLOOR as u64;
+                let most = if self.run.0 == p && roomy { (self.run.1 * 2).clamp(AHEAD, AHEAD_MOST) } else { AHEAD };
+                let mut q = p + 1;
+                while q < p + most {
                     let at = q << PAGE_BITS;
                     if at >= end || pool.available() < AHEAD_FLOOR || self.pages.contains_key(&q) || self.page(k, pool, at, false).is_none() {
                         break;
                     }
+                    q += 1;
                 }
+                self.run = (q, most);
             }
             return true;
         }

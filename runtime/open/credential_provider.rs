@@ -4,11 +4,10 @@ use super::credential_exchange::{wire::*, *};
 use super::{
     abi, policy, sys,
     syscall::{EACCES, EFAULT, EINVAL},
-    trusted_ui,
     vma::Va,
     Runtime,
 };
-use alloc::{vec, vec::Vec};
+use alloc::vec;
 const PATH: &str = "/data/.credential-roles";
 const LABEL: &str = "credential-roles";
 impl Runtime {

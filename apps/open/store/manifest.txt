@@ -1,2 +1,6 @@
+# /tmp/.osstore.*: a star, which the Agent hands to the Mac that is signed in to GitHub, and how it went
+# (../../lib/violet/src/shop/stars.rs, ../agent/src/store.rs). /tmp/.clip: the address of an application on GitHub, copied here and
+# pasted here (../../lib/violet/src/clip.rs).
+# /tmp/.faceplate-mine.known: what came out of its owner's own apps, for My Violet, which has no network (src/made.rs `known`).
 caps: net install-apps
-tmp: .faceplate-ask .faceplate-open .faceplate-suggestion .faceplate-mine
+tmp: .faceplate-ask .faceplate-open .faceplate-suggestion .faceplate-mine .osstore .clip

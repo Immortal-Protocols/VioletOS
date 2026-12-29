@@ -15,21 +15,24 @@ FILES = """
 rsn_supp/wpa rsn_supp/wpa_ie rsn_supp/pmksa_cache
 common/wpa_common common/ieee802_11_common utils/common utils/wpabuf
 crypto/aes-unwrap crypto/aes-wrap crypto/aes-internal crypto/aes-internal-dec crypto/aes-internal-enc
-crypto/aes-omac1 crypto/md5 crypto/md5-internal crypto/sha1 crypto/sha1-internal
-crypto/sha1-prf crypto/sha256 crypto/sha256-internal crypto/sha256-prf
+crypto/aes-omac1 crypto/md5 crypto/sha1 crypto/sha1-prf crypto/sha256 crypto/sha256-prf
 """.split()
+# hostap's own hashes, for a program without BearSSL (hashes.c).
+OWN_HASHES = ["crypto/md5-internal", "crypto/sha1-internal", "crypto/sha256-internal"]
 
-def objects(repo, out, common):
+def objects(repo, out, common, own_hashes=False):
     src = repo / "build/sel4/wpa_supplicant-2.11/src"
     target = out / "wpa2"
     target.mkdir(exist_ok=True)
     flags = [*common, android_target(common), "-I", src,
-             "-I", src / "utils", "-Dos_snprintf=station_format_disabled", "-include", Path(__file__).with_name("supplicant_port.h"), "-DCONFIG_NO_STDOUT_DEBUG", "-DCONFIG_NO_RANDOM_POOL",
+             "-I", src / "utils", "-I", repo / "build/sel4/bearssl-0.6/inc", "-Dos_snprintf=station_format_disabled", "-include", Path(__file__).with_name("supplicant_port.h"), "-DCONFIG_NO_STDOUT_DEBUG", "-DCONFIG_NO_RANDOM_POOL",
              "-DCONFIG_CRYPTO_INTERNAL", "-DCONFIG_NO_RC4", "-DCONFIG_INTERNAL_AES", "-DCONFIG_INTERNAL_SHA1", "-DCONFIG_INTERNAL_SHA256",
              "-DCONFIG_INTERNAL_MD5", "-DCONFIG_NO_WPA_MSG", "-DCONFIG_NO_WPA_TRACE",
              # Key management 00-0F-AC:8 (SAE) in the 4-way handshake: its MIC and key data.
              "-DCONFIG_SAE"]
-    sources = [src / (name + ".c") for name in FILES]
+    sources = [src / (name + ".c") for name in FILES + (OWN_HASHES if own_hashes else [])]
+    if not own_hashes:
+        sources.append(Path(__file__).with_name("hashes.c"))
     sources.append(Path(__file__).with_name("supplicant.c"))
     sources.append(Path(__file__).with_name("supplicant_os.c"))
     sources.append(Path(__file__).with_name("ap_wpa.c"))

@@ -41,6 +41,9 @@ pub struct Board {
     /// it over as surface 0; scenarios/swap.rs draws into both.
     pub surface: Vec<u32>,
     pub surface1: Vec<u32>,
+    /// The Moto G Play 2024's third, when a scenario gives the board one.
+    pub surface2: Vec<u32>,
+    pub three: bool,
     /// The handset's hardware layer (planes.rs), when a scenario gives the
     /// board one: the rows and the surface it shows, and whether Display
     /// asked for the end of the panel's frame.
@@ -76,12 +79,15 @@ impl Hardware for Board {
     fn open_rows(&mut self, buf: usize, r: Rect) {
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
-            let src = if buf == 1 { &self.surface1 } else { &self.surface };
+            let src = [&self.surface, &self.surface1, &self.surface2][buf];
             self.screen[a..b].copy_from_slice(&src[a..b]);
         }
     }
     fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
-        self.layer_capable.then_some(if buf == 1 { &self.surface1 } else { &self.surface })
+        self.layer_capable.then_some([&self.surface, &self.surface1, &self.surface2][buf])
+    }
+    fn open_surfaces(&self) -> usize {
+        if self.three { 3 } else { 2 }
     }
     fn has_open_layer(&mut self) -> bool {
         self.layer_capable
@@ -177,6 +183,8 @@ pub fn start() {
         screen: vec![0; PIXELS + TAIL_WORDS],
         surface: vec![0; PIXELS],
         surface1: vec![0; PIXELS],
+        surface2: vec![0; PIXELS],
+        three: false,
         layer_capable: false,
         layer: None,
         layer_buf: 0,
@@ -206,7 +214,7 @@ pub fn blank() {
 /// layer is on.
 pub fn pixel(x: usize, y: usize) -> u32 {
     with(|_, b| match b.layer {
-        Some(r) if r.contains(x as i32, y as i32) => if b.layer_buf == 1 { b.surface1[y * W as usize + x] } else { b.surface[y * W as usize + x] },
+        Some(r) if r.contains(x as i32, y as i32) => [&b.surface, &b.surface1, &b.surface2][b.layer_buf][y * W as usize + x],
         _ => b.screen[y * W as usize + x],
     })
 }

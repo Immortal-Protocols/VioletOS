@@ -1,100 +1,31 @@
-//! An application closing lands in its tile (runtime/open/app_motion.rs, device.rs
-//! `motion_tick`), as an app on the iPhone settles into its icon: the tile gives way under it
-//! by a few percent and comes back, and the phone's motor answers the landing (the runtime
-//! plays it on that frame).
+//! What Home and the runtime do together as an application opens over Home and goes home again.
+//! (The window's movement is the runtime's alone, runtime/open/moving.rs: it comes out of the tile
+//! and lands in it, and nothing of Home moves for that.)
 //!
-//! The runtime knows where the tile is from Home's own list (`publish`): every tile and where
-//! it stands, written whenever something comes in front of Home, so the app goes back to the
-//! tile as Home shows it now (scrolled, resized in edit mode, a row or a tile), whichever way
-//! the app was opened. The moment the app is let go toward its tile, the runtime tells Home
-//! (a lifecycle event, `LANDED`) when it will arrive (the event's stamp, ahead) and how hard:
-//! x and y the tile's middle, `code` how far it gives way in ten-thousandths (low nine bits)
-//! and how fast, its spring in 1/s (above them; `unpack`). Home has the tile ready and gives
-//! way from the frame the app arrives, at the speed it came in with. Caught again, the landing
-//! is taken back (`code` 0). (A close Home could not be told of ahead is told on its frame.)
+//! - The runtime knows where the tile is from Home's own list (`publish`): every tile and where it
+//!   stands, written whenever something comes in front of Home, so the app goes back to the tile as
+//!   Home shows it now (scrolled, resized in edit mode, a row or a tile), whichever way the app was
+//!   opened.
+//! - Home in front again takes touches first and catches up with what changed later (since.rs).
+//! - Home's surface is read by the runtime at any moment, so nothing half drawn may stand in it
+//!   (`draw_apart`).
 //!
-//! What it costs: the tile is drawn once on its own (glide.rs `draw_alone`); each frame its
-//! pixels are set smaller about its middle within its own box, nothing else of Home is drawn.
+//! And a tile that is new on Home arrives (`Landing`): drawn once on its own (glide.rs
+//! `draw_alone_in`), each frame its pixels are set at its size about its middle within its own box.
 use std::time::Instant;
 
 use crate::bento::Home;
 use crate::ui::State;
 use violet::{Canvas, Rect};
 
-/// The lifecycle value of the landing (runtime/open/device.rs `LIFECYCLE_LANDED`).
-pub const LANDED: i32 = 6;
 /// Where the runtime reads Home's tiles (runtime/open/device.rs `HOME_TILES`; Home's manifest
 /// lets it write there).
 pub const TILES: &str = "/tmp/.home-tiles";
-/// How fast the tile gives way and comes back (1/s) when the runtime does not say, its
-/// `LAND_OMEGA`: a critically damped spring struck by the landing, at its deepest after 1/ω
-/// (45 ms here; the runtime's are 25 ms to 12.5 ms, the harder the throw the sooner), no swing
-/// past its size.
-const OMEGA: f32 = 22.0;
-/// When it is over, in 1/ω: a quarter of a pixel from its size on a tile 330 high, a few
-/// percent deep (then it is drawn whole). 0.30 s at OMEGA.
-const SETTLE: f32 = 6.6;
+/// How long a new tile takes to arrive (s).
 const INSTALL_ARRIVAL: f32 = 0.20;
-/// The most it may give way, whatever the runtime says.
-const MOST: f32 = 0.05;
 /// One frame of the panel (s): a frame drawn now is on the glass this much later, so it is
 /// drawn for then.
 const LEAD: f32 = 1.0 / 60.0;
-/// The landing's own time is believed this far back at most (s): a frame and a half, and the
-/// time the event took to come.
-const LATE_MOST: f32 = 0.05;
-/// And this far ahead (s): a slow window let go far from its tile.
-const AHEAD_MOST: f32 = 1.5;
-
-/// The depth (a part of the tile's size) and the spring (1/s) of a landing's `code`
-/// (runtime/open/app_motion.rs `landing_code`). An older runtime's code is the depth alone.
-pub fn unpack(code: u16) -> (f32, f32) {
-    let omega = (code >> 9) as f32;
-    let depth = if omega > 0.0 { code & 511 } else { code } as f32 / 10_000.0;
-    (depth, if omega > 0.0 { omega } else { OMEGA })
-}
-
-/// The phone's CLOCK_MONOTONIC in µs: the clock the runtime stamps its events with
-/// (runtime/open/sys.rs `now_ns`, which the applications' own clock reads too). None where
-/// it is not that clock (the Mac).
-fn monotonic_us() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        #[repr(C)]
-        struct Timespec {
-            sec: i64,
-            nsec: i64,
-        }
-        extern "C" {
-            fn clock_gettime(clock: i32, at: *mut Timespec) -> i32;
-        }
-        let mut at = Timespec { sec: 0, nsec: 0 };
-        // (CLOCK_MONOTONIC is 1 on Linux)
-        if unsafe { clock_gettime(1, &mut at) } == 0 && at.sec >= 0 {
-            return Some(at.sec as u64 * 1_000_000 + at.nsec as u64 / 1000);
-        }
-        None
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
-/// When the app landed, on this process's clock: the event's own stamp (`t_us`, the runtime's
-/// frame of the landing) read against the clock now, believed up to `LATE_MOST` back; `now`
-/// where there is no stamp to read.
-pub fn landed_at(now: Instant, clock_us: Option<u64>, t_us: u64) -> Instant {
-    match clock_us {
-        Some(c) if t_us != 0 && c >= t_us => {
-            let late = std::time::Duration::from_micros(c - t_us).min(std::time::Duration::from_secs_f32(LATE_MOST));
-            now.checked_sub(late).unwrap_or(now)
-        }
-        // told ahead: the app arrives then
-        Some(c) if t_us != 0 => now + std::time::Duration::from_micros(t_us - c).min(std::time::Duration::from_secs_f32(AHEAD_MOST)),
-        _ => now,
-    }
-}
 
 /// Home's tiles as the runtime reads them: "/apps/NAME x y w h" a line, device pixels, under a
 /// first line "ground 0xAARRGGBB", the tone of Home's ground (the look's `chassis`): the runtime
@@ -103,12 +34,11 @@ pub fn landed_at(now: Instant, clock_us: Option<u64>, t_us: u64) -> Instant {
 /// know it.
 pub fn list(home: &Home, s: &State) -> String {
     let mut out = format!("ground 0x{:08X}\n", violet::faceplate::look().ground.chassis | 0xff00_0000);
-    // (9 Dec) the tiles' corner as Home draws them (fp::tile: the look's `corner.tile`, 23 in
-    // Studio), device px: the window opening out of a tile and closing into it is cut round
-    // from it to the glass's own (app_motion `cut_corner`, `corner_of`)
+    // (9 Dec) the tiles' corner as Home draws them (fp::tile: the look's `corner.tile`, 20 in
+    // Studio), device px: a window has it while it is its tile (app_motion.rs `corner_of`, `look`)
     out.push_str(&format!("corner {}\n", corner()));
     for (i, app) in s.apps.iter().enumerate() {
-        if app.name.starts_with(crate::edit::SUGGEST) || home.gone.as_deref() == Some(app.name.as_str()) {
+        if app.name.starts_with(crate::edit::SUGGEST) {
             continue;
         }
         if let Some(r) = home.tile_rect(i) {
@@ -126,6 +56,8 @@ pub fn corner() -> i32 {
 /// Tell the runtime where every tile stands now (both `/tmp/.home-tiles` for app-motion
 /// landing and `/tmp/.ui-tree-home.json` for semantic UI tree inspection).
 pub fn publish(home: &Home, s: &State) {
+    #[cfg(test)]
+    crate::phone::tiles_are(&list(home, s));
     // (on the Mac too: the host's scenes of the landing read it, tools/faceplate_scenes_home30.py)
     if let Err(err) = std::fs::write(TILES, list(home, s)) {
         println!("home: tiles not told: {err}");
@@ -138,7 +70,7 @@ pub fn ui_tree(home: &Home, s: &State) -> violet::faceplate::semantics::UiTreeSn
     use violet::faceplate::semantics::{UiElement, UiTreeSnapshot};
     let mut elements = Vec::with_capacity(s.apps.len() + 3);
     for (i, app) in s.apps.iter().enumerate() {
-        if app.name.starts_with(crate::edit::SUGGEST) || home.gone.as_deref() == Some(app.name.as_str()) {
+        if app.name.starts_with(crate::edit::SUGGEST) {
             continue;
         }
         if let Some(r) = home.tile_rect(i) {
@@ -176,153 +108,60 @@ pub fn ui_tree(home: &Home, s: &State) -> violet::faceplate::semantics::UiTreeSn
     }
 }
 
-/// How far the tile has given way `t` s after the landing, for a deepest `depth` on a spring
-/// of `omega` (1/s): the impulse response of a critically damped spring,
-/// depth · e · ωt · e^(−ωt). It starts at depth · e · ω a second: the app's own rate.
-pub fn give(depth: f32, omega: f32, t: f32) -> f32 {
-    if t <= 0.0 {
-        return 0.0;
-    }
-    let x = omega * t;
-    depth * std::f32::consts::E * x * (-x).exp()
-}
-
-/// A landing told ahead, waiting to be made ready: the tile is drawn alone (and the first frame
-/// of it) only shortly before the app arrives, not while the window is still on its way, when
-/// that work took a frame from the window's movement on the phone (a 26 ms gap after a flick).
-#[derive(Clone, Copy, Debug)]
-pub struct Told {
-    pub x: i32,
-    pub y: i32,
-    pub code: u16,
-    pub began: Instant,
-}
-
-/// How long before the app arrives its tile is made ready.
-pub const READY: std::time::Duration = std::time::Duration::from_millis(12);
-
-impl Told {
-    /// From the event (its stamp: when the app arrives).
-    pub fn of(x: i32, y: i32, code: u16, t_us: u64, now: Instant) -> Told {
-        Told { x, y, code, began: landed_at(now, monotonic_us(), t_us) }
-    }
-
-    /// When to make it ready.
-    pub fn due(&self) -> Instant {
-        self.began.checked_sub(READY).unwrap_or(self.began)
-    }
-}
-
+/// A tile that is new on Home, as it arrives.
 pub struct Landing {
     pub name: String,
     pub rect: Rect,
     sprite: Canvas,
     began: Instant,
-    depth: f32,
-    omega: f32,
-    new_install: bool,
     /// the last frame drawn
     pub drawn: Instant,
-    /// frames, the time drawing them and the longest, for the log ("home: landing")
+    /// frames, the time drawing them and the longest, for the log ("home: arrival")
     frames: u32,
     drawing: std::time::Duration,
     longest: std::time::Duration,
 }
 
 impl Landing {
-    /// The app landed in the tile whose middle is (`x`, `y`), at `t_us` (the event's own
-    /// stamp): the tile there, if it is the same (its middle within two pixels: Home did not
-    /// move it meanwhile). Its clock starts at the landing itself, not when Home has the event
-    /// and has drawn the tile: the tile gives way at the rate the app was shrinking, one
-    /// movement, instead of standing a frame or two and then dipping.
-    pub fn start(home: &Home, s: &State, x: i32, y: i32, code: u16, t_us: u64) -> Option<Landing> {
-        Self::start_at(home, s, x, y, code, landed_at(Instant::now(), monotonic_us(), t_us))
-    }
-
-    /// `start`, the app arriving at `began`.
-    pub fn start_at(home: &Home, s: &State, x: i32, y: i32, code: u16, began: Instant) -> Option<Landing> {
-        Self::start_at_with(home, s, x, y, code, began, None)
-    }
-
-    /// `start_at`, taking its tile canvas from `stage` instead of allocating fresh memory.
-    pub fn start_at_in(home: &Home, s: &State, x: i32, y: i32, code: u16, began: Instant, stage: &mut crate::glide::Stage) -> Option<Landing> {
-        Self::start_at_with(home, s, x, y, code, began, Some(stage))
-    }
-
-    fn start_at_with(home: &Home, s: &State, x: i32, y: i32, code: u16, began: Instant, stage: Option<&mut crate::glide::Stage>) -> Option<Landing> {
-        let i = home.hit(&s.apps, x, y).filter(|&i| i < s.apps.len())?;
-        let rect = home.tile_rect(i)?;
-        if ((rect.x0 + rect.x1) / 2 - x).abs() > 2 || ((rect.y0 + rect.y1) / 2 - y).abs() > 2 {
-            return None;
-        }
-        let (w, h) = (rect.width().max(1) as usize, rect.height().max(1) as usize);
-        let canvas = match stage {
-            Some(st) => st.canvas(w, h),
-            None => Canvas::new(w, h),
-        };
-        let sprite = crate::glide::draw_alone_in(home, s, i, canvas)?;
-        let now = Instant::now();
-        let (depth, omega) = unpack(code);
-        Some(Landing { name: s.apps[i].name.clone(), rect, sprite, began, depth: depth.clamp(0.0, MOST), omega, new_install: false, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() })
-    }
-
-    /// Give the newly installed top tile a brief entrance. It uses the same
-    /// cached tile and partial-frame renderer as an app returning to Home.
-    pub fn install_arrival_in(home: &Home, s: &State, stage: &mut crate::glide::Stage) -> Option<Self> {
-        let app = s.apps.first()?;
-        if !home.layout.new_apps.contains(&app.name) {
-            return None;
-        }
+    /// Give the newly installed top tile a brief entrance, on a canvas of `stage`.
+    pub fn install_arrival_in(home: &Home, s: &State, stage: &mut crate::stage::Stage) -> Option<Self> {
+        // (one that was made here stands there already: build.rs)
+        let app = s.apps.first().filter(|app| home.layout.new_apps.contains(&app.name) && !crate::build::lands(&app.title))?;
         let rect = home.tile_rect(0)?;
-        let mut landing = Self::start_at_in(
-            home, s, (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2, 0, Instant::now(), stage,
-        )?;
-        landing.new_install = true;
-        Some(landing)
+        let canvas = stage.canvas(rect.width().max(1) as usize, rect.height().max(1) as usize);
+        let sprite = crate::stage::draw_alone_in(home, s, 0, canvas)?;
+        let now = Instant::now();
+        Some(Landing { name: app.name.clone(), rect, sprite, began: now, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() })
     }
 
-    /// Return the pooled tile canvas when the landing finishes.
+    /// Return the pooled tile canvas when it is there.
     pub fn into_canvas(self) -> Canvas {
         self.sprite
     }
 
-    /// Seconds into the landing for a frame drawn at `now`: the time it will be on the glass.
-    /// (Below 0 before the app arrives.)
+    /// Seconds into it for a frame drawn at `now`: the time it will be on the glass.
     fn t(&self, now: Instant) -> f32 {
-        let ahead = self.began.saturating_duration_since(now).as_secs_f32();
-        now.saturating_duration_since(self.began).as_secs_f32() - ahead + LEAD
+        now.saturating_duration_since(self.began).as_secs_f32() + LEAD
     }
 
     pub fn over(&self, now: Instant) -> bool {
-        let end = if self.new_install { INSTALL_ARRIVAL } else { SETTLE / self.omega };
-        self.t(now) >= end
+        self.t(now) >= INSTALL_ARRIVAL
     }
 
     /// Its size at `now`, a part of its own.
     pub fn scale(&self, now: Instant) -> f32 {
-        if self.new_install {
-            let remaining = 1.0 - (self.t(now) / INSTALL_ARRIVAL).clamp(0.0, 1.0);
-            1.0 - 0.06 * remaining.powi(3)
-        } else {
-            1.0 - give(self.depth, self.omega, self.t(now))
-        }
+        1.0 - 0.06 * (1.0 - (self.t(now) / INSTALL_ARRIVAL).clamp(0.0, 1.0)).powi(3)
     }
 
-    /// How fast its size changes at `now` (a part of its own a second; below 0 while it gives
-    /// way).
+    /// How fast its size changes at `now` (a part of its own a second).
     pub fn rate(&self, now: Instant) -> f32 {
-        let t = self.t(now);
         let h = 0.001;
-        (give(self.depth, self.omega, t) - give(self.depth, self.omega, t + h)) / h
+        (self.scale(now + std::time::Duration::from_secs_f32(h)) - self.scale(now)) / h
     }
 
     /// One frame into `out`: the ground of its box, and the tile in it at its size of the moment.
     pub fn frame(&mut self, out: &mut Canvas, now: Instant) {
         self.drawn = now;
-        // (the app has not arrived: the tile is as it stands, under the window)
-        if self.t(now) <= 0.0 && self.frames > 0 {
-            return;
-        }
         let began = Instant::now();
         scaled(out, &self.sprite, self.rect, self.scale(now), violet::faceplate::g().chassis);
         let took = began.elapsed();
@@ -334,12 +173,10 @@ impl Landing {
     /// For the log, when it is over.
     pub fn report(&self) -> String {
         format!(
-            "home: landing in {} {}x{}, gave {:.1} % on {:.0}/s, {} frames, drawn avg {:.1} ms, longest {:.1} ms",
+            "home: arrival of {} {}x{}, {} frames, drawn avg {:.1} ms, longest {:.1} ms",
             self.name,
             self.rect.width(),
             self.rect.height(),
-            self.depth * 100.0,
-            self.omega,
             self.frames,
             self.drawing.as_secs_f64() * 1000.0 / self.frames.max(1) as f64,
             self.longest.as_secs_f64() * 1000.0
@@ -348,11 +185,11 @@ impl Landing {
 }
 
 /// Home's surface is read by the runtime at any moment: round an application opening or closing
-/// over Home, and for the face of the tile it goes into (runtime/open/device.rs `render_motion`).
+/// over Home, and for the sign it goes into (runtime/open/stage.rs).
 /// Home drawn whole straight into it (the ground over everything first, then tile by tile: 50 to
 /// 85 ms on the phone) was seen half drawn there, its tiles missing or half there round the window
 /// and in its face (the owner, 9 December). So Home is drawn whole apart, into `apart` (a canvas
-/// of the screen's size, `glide::Stage::screen`), and only then put into the surface `c`, row by
+/// of the screen's size, `stage::Stage::screen`), and only then put into the surface `c`, row by
 /// row and only where it changed: every row the runtime reads is Home as it was or as it is.
 /// `draw` draws what is within the rectangle it is given. The rows that changed.
 pub fn draw_apart(c: &mut Canvas, apart: &mut Canvas, r: Rect, draw: impl FnOnce(&mut Canvas, Rect)) -> u32 {
@@ -435,7 +272,7 @@ pub fn scaled_in(out: &mut Canvas, sprite: &Canvas, rect: Rect, k: f32, ground: 
                 if let Some((top, bottom)) = rows.filter(|_| sx >= 0 && sx + 1 < w) {
                     let (sxu, c) = (sx as usize, top[sx as usize]);
                     if top[sxu + 1] == c && bottom[sxu] == c && bottom[sxu + 1] == c {
-                        let last = sxu + 1 + crate::tremble::same_run(&top[sxu + 2..], &bottom[sxu + 2..], c);
+                        let last = sxu + 1 + same_run(&top[sxu + 2..], &bottom[sxu + 2..], c);
                         let mut m = n + 1;
                         while m < len && (cols[m] >> 8) as usize + 1 <= last {
                             m += 1;
@@ -466,64 +303,30 @@ pub fn scaled_in(out: &mut Canvas, sprite: &Canvas, rect: Rect, k: f32, ground: 
     });
 }
 
+/// How many pixels from the start of `top` and `bottom` (as long as each other) are both `c`.
+#[inline(always)]
+fn same_run(top: &[u32], bottom: &[u32], c: u32) -> usize {
+    let n = top.len().min(bottom.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let mut all = true;
+        for j in 0..8 {
+            all &= (top[i + j] == c) & (bottom[i + j] == c);
+        }
+        if !all {
+            break;
+        }
+        i += 8;
+    }
+    while i < n && top[i] == c && bottom[i] == c {
+        i += 1;
+    }
+    i
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_tile_gives_way_a_few_percent_and_is_whole_again_within_a_quarter_second() {
-        let depth = 0.03;
-        let deepest = (1..300).map(|ms| give(depth, OMEGA, ms as f32 / 1000.0)).fold(0.0f32, f32::max);
-        assert!((deepest - depth).abs() < 2e-4, "deepest {deepest}");
-        // at its deepest about 45 ms after the landing
-        let at = (1..300).max_by(|a, b| give(depth, OMEGA, *a as f32 / 1000.0).total_cmp(&give(depth, OMEGA, *b as f32 / 1000.0))).unwrap();
-        assert!((40..=50).contains(&at), "{at} ms");
-        // never larger than it is (no swing past its size), and within a third of a pixel of
-        // a tile 330 high by 250 ms
-        assert!((0..1000).all(|ms| give(depth, OMEGA, ms as f32 / 1000.0) >= 0.0));
-        assert!(give(depth, OMEGA, 0.25) * 330.0 < 0.75, "{}", give(depth, OMEGA, 0.25) * 330.0);
-        assert!(give(depth, OMEGA, SETTLE / OMEGA) * 330.0 < 0.34);
-        assert_eq!(give(depth, OMEGA, 0.0), 0.0, "it starts from its own size");
-    }
-
-    /// A landing told as the app is let go: its depth and spring travel in the code, the
-    /// spring the harder the throw the faster (the hardest deepest after 12.5 ms); the tile
-    /// stands as it is until the app arrives.
-    #[test]
-    fn a_hard_throw_gives_way_at_once_and_a_soft_one_slowly() {
-        assert_eq!(unpack((80 << 9) | 350), (0.035, 80.0));
-        assert_eq!(unpack(120), (0.012, OMEGA), "an older runtime's code is the depth alone");
-        let deepest_at = |omega: f32| (1..300).max_by(|a, b| give(0.035, omega, *a as f32 / 1000.0).total_cmp(&give(0.035, omega, *b as f32 / 1000.0))).unwrap();
-        assert!((12..=13).contains(&deepest_at(80.0)), "{}", deepest_at(80.0));
-        assert!((44..=46).contains(&deepest_at(OMEGA)));
-        // its first speed is depth · e · ω: 7.6 a second for the hardest
-        let v0 = give(0.035, 80.0, 1e-4) / 1e-4;
-        assert!((v0 - 0.035 * std::f32::consts::E * 80.0).abs() < 0.1, "{v0}");
-        // told 40 ms ahead, a frame drawn now is not into it yet
-        let now = Instant::now();
-        let began = landed_at(now, Some(10_000_000), 10_040_000);
-        assert!(began > now && began - now <= std::time::Duration::from_millis(40));
-        assert_eq!(give(0.035, 80.0, -0.02), 0.0);
-    }
-
-    /// The landing's clock is the event's: a landing Home hears of 30 ms late, and draws for
-    /// the next refresh, is already well into giving way on its first frame (it stood still
-    /// for a frame or two, then dipped) (runtime-app-motion-4).
-    #[test]
-    fn the_landing_starts_at_the_landing_not_when_home_hears_of_it() {
-        let now = Instant::now();
-        let began = landed_at(now, Some(10_030_000), 10_000_000);
-        assert_eq!(now.duration_since(began).as_micros(), 30_000);
-        // never further back than LATE_MOST, nor with no clock or no stamp
-        let began = landed_at(now, Some(20_000_000), 10_000_000);
-        assert_eq!(now.duration_since(began).as_secs_f32(), LATE_MOST);
-        assert_eq!(landed_at(now, None, 10_000_000), now);
-        assert_eq!(landed_at(now, Some(10_000_000), 0), now);
-        // the first frame drawn the moment Home has it is drawn for the glass: given way
-        let l = Landing { name: "a".into(), rect: Rect::new(0, 0, 10, 10), sprite: Canvas::new(10, 10), began: now, depth: 0.03, omega: OMEGA, new_install: false, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() };
-        assert!(1.0 - l.scale(now) > 0.5 * 0.03, "{}", 1.0 - l.scale(now));
-        assert!(l.rate(now) < 0.0, "still giving way (its size going down)");
-    }
 
     #[test]
     fn a_tile_at_its_own_size_is_its_own_pixels_and_smaller_has_ground_round_it() {
@@ -604,7 +407,6 @@ mod tests {
             apps,
             running: Default::default(),
             pressed: None,
-            launch_error: None,
             notice: None,
             can_lock: false,
             shield: Default::default(),
@@ -618,12 +420,69 @@ mod tests {
             setup: crate::ui::Setup::Ready,
             anim_tick: 0,
             row_scroll: [0; crate::ui::CATEGORY_COUNT],
-            sheet: None,
             build: None,
             built: None,
             update: None,
             mac_offer: None,
             offer_sheet: None,
+        }
+    }
+
+    /// Home as the runtime finds it when an application opens over it, for the films of opening
+    /// and closing (tests/integration/scenarios/closing.rs): with HOME_OUT set to a folder its
+    /// frame, light and dark, as raw 720 x 1600 0xAARRGGBB, and beside each the list of its tiles.
+    #[test]
+    #[ignore]
+    fn home_for_the_films() {
+        let Ok(out) = std::env::var("HOME_OUT") else { return };
+        let _look = violet::faceplate::look::hold_worn();
+        let fonts = violet::Fonts::load();
+        let listing: String = [("missions", "Missions"), ("music", "Music"), ("recorder", "Recorder"), ("store", "App Store"), ("osstore", "OS Store"), ("compass", "Compass"), ("calculator", "Calculator"), ("notes", "Notes"), ("arcade", "Arcade"), ("settings", "Settings"), ("ladybird", "Browser")]
+            .iter()
+            .map(|(n, t)| format!("{n}\t{t}\n"))
+            .collect();
+        for look in ["light", "dark"] {
+            // (as the phone is dressed: Studio)
+            let mut dress = violet::faceplate::look::PHONE_BASE.to_vec();
+            dress.push(("appearance", look));
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&dress));
+            let mut home = Home::new();
+            let s = state(crate::ui::apps(&listing));
+            home.arrange(&s.apps);
+            let mut c = Canvas::new(violet::W, violet::H);
+            let all = c.bounds();
+            home.draw(&mut c, &fonts, &s, all);
+            let raw: Vec<u8> = c.px.iter().flat_map(|p| (p | 0xff00_0000).to_le_bytes()).collect();
+            std::fs::write(format!("{out}/home-{look}.raw"), raw).unwrap();
+            std::fs::write(format!("{out}/home-{look}.txt"), list(&home, &s)).unwrap();
+        }
+    }
+
+    /// The runtime draws an application's window as its tile when it is there: with the corner the
+    /// list says, a circle (motion_draw.rs `CIRCLE`). So that nothing is seen to change as it
+    /// lands, that has to be the corner Home draws.
+    #[test]
+    fn the_corner_the_list_says_is_the_one_that_is_drawn() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(violet::faceplate::look::PHONE_BASE));
+        let fonts = violet::Fonts::load();
+        let s = crate::pull::tests::state();
+        let mut home = Home::new();
+        home.arrange(&s.apps);
+        let mut c = Canvas::new(violet::W, violet::H);
+        let all = c.bounds();
+        home.draw(&mut c, &fonts, &s, all);
+        let (r, t) = (corner() as f32, home.tile_rect(0).unwrap());
+        assert_eq!((t.width(), t.height()), (332, 332), "a tile of Studio");
+        let at = |x: i32, y: i32| (c.px[y as usize * c.w + x as usize] & 255) as f32;
+        let (ground, tone) = (at(t.x0 - 4, t.y0 + 166), at(t.x0 + 3, t.y0 + 100));
+        assert!((ground - tone).abs() > 8.0, "{ground} {tone}");
+        for row in [1, 4, 12, 20, 30, 45] {
+            // how far in the tile begins there: what is not covered of the row's first pixels
+            let drawn: f32 = (0..60).map(|x| (at(t.x0 + x, t.y0 + row) - tone) / (ground - tone)).sum();
+            let up = r - row as f32 - 0.5;
+            let circle = r - (r * r - up * up).sqrt();
+            assert!((drawn - circle).abs() < 0.8, "row {row}: {drawn} for {circle}");
         }
     }
 
@@ -637,7 +496,6 @@ mod tests {
             apps: crate::ui::apps(&listing),
             running: Default::default(),
             pressed: None,
-            launch_error: None,
             notice: None,
             can_lock: false,
             shield: Default::default(),
@@ -651,7 +509,6 @@ mod tests {
             setup: crate::ui::Setup::Ready,
             anim_tick: 0,
             row_scroll: [0; crate::ui::CATEGORY_COUNT],
-            sheet: None,
             build: None,
             built: None,
             update: None,

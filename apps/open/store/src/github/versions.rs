@@ -2,8 +2,10 @@
 use super::*;
 use std::io::Write;
 
-pub(super) const VERSION_LIMIT: usize = 8;
+pub const VERSION_LIMIT: usize = 8;
 const POLICY_ASSET: &str = "violet-install.json";
+const RECEIPT_MAX_BYTES: usize = 1024;
+const INSTALL_PENDING: &[u8] = b"install pending\n";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyAsset {
@@ -154,7 +156,14 @@ pub(super) fn policy_asset(rel: &json::Val) -> Result<Option<PolicyAsset>, Strin
     }))
 }
 
-fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<bool, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum InstallPolicy {
+    Replace,
+    FreshOnly,
+    CredentialMigration(Vec<String>),
+}
+
+fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<InstallPolicy, String> {
     let root = json::parse(bytes).map_err(|_| "Invalid install policy")?;
     if root.get("schema").and_then(json::Val::as_u64) != Some(1)
         || root.get("package").and_then(json::Val::as_str) != Some(pkg)
@@ -163,15 +172,27 @@ fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<bool, String> {
         return Err("Install policy does not match this artifact".into());
     }
     match root.get("update_policy").and_then(json::Val::as_str) {
-        Some("fresh-install-only") => Ok(true),
-        Some("replace") => Ok(false),
+        Some("fresh-install-only") => Ok(InstallPolicy::FreshOnly),
+        Some("replace") => Ok(InstallPolicy::Replace),
+        Some("credential-migration") => {
+            let list = root.get("credential_slots").and_then(json::Val::as_arr).ok_or("Missing protected slots")?;
+            if !(1..=4).contains(&list.len()) { return Err("Invalid protected slots".into()); }
+            let mut slots = Vec::new();
+            for item in list {
+                let slot = item.as_str().filter(|s| !s.is_empty() && s.len() <= 32
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))).ok_or("Invalid protected slot")?;
+                if slots.iter().any(|s| s == slot) { return Err("Repeated protected slot".into()); }
+                slots.push(slot.to_string());
+            }
+            Ok(InstallPolicy::CredentialMigration(slots))
+        },
         _ => Err("Unsupported install policy".into()),
     }
 }
 
-pub(super) fn fresh_only(pkg: &str, asset: &ReleaseAsset) -> Result<bool, String> {
+pub(super) fn install_policy(pkg: &str, asset: &ReleaseAsset) -> Result<InstallPolicy, String> {
     let Some(policy) = &asset.policy else {
-        return Ok(false);
+        return Ok(InstallPolicy::Replace);
     };
     let digest = asset
         .digest
@@ -182,6 +203,46 @@ pub(super) fn fresh_only(pkg: &str, asset: &ReleaseAsset) -> Result<bool, String
         return Err("Install policy SHA-256 or size mismatch".into());
     }
     parse_policy(&bytes, pkg, digest)
+}
+
+/// Resolve protected provenance from GitHub directly. The artifact, exact
+/// tag commit and the publisher/repository identities all come from its API.
+/// A repository transfer to a different publisher cannot inherit the account.
+pub(super) fn protected_release(repo: &str, asset: &ReleaseAsset, commit: &str, slots: &[String]) -> Result<String, String> {
+    if asset.kind != AssetKind::Vbdl || asset.digest.is_none() || !is_commit(commit) {
+        return Err("Protected installs require an exact native bundle release".into());
+    }
+    let tag = asset.tag.as_deref().ok_or("Missing protected release tag")?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    let parts = version.split('.').collect::<Vec<_>>();
+    if parts.len() != 3 || parts.iter().any(|v| v.is_empty() || (v.len() > 1 && v.starts_with('0'))
+        || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u32>().is_err()) {
+        return Err("Protected installs require a numeric major.minor.patch version".into());
+    }
+    let repository = github_json(&format!("https://api.github.com/repos/{repo}"))?;
+    let repository_id = repository.get("id").and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing repository identity")?;
+    let owner = repository.get("owner").and_then(|o| o.get("id")).and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing publisher identity")?;
+    if !repository.get("full_name").and_then(json::Val::as_str).is_some_and(|name| name.eq_ignore_ascii_case(repo)) {
+        return Err("Repository identity changed".into());
+    }
+    let release = github_json(&format!("https://api.github.com/repos/{repo}/releases/tags/{}", escaped_ref(tag)))?;
+    let release_id = release.get("id").and_then(json::Val::as_u64).filter(|id| *id != 0).ok_or("Missing release identity")?;
+    if release.get("tag_name").and_then(json::Val::as_str) != Some(tag)
+        || release.get("draft") == Some(&json::Val::Bool(true))
+        || release.get("prerelease") == Some(&json::Val::Bool(true))
+        || resolve_ref(repo, "tags", tag)? != commit {
+        return Err("Protected release tag changed or is not stable".into());
+    }
+    let matches = release.get("assets").and_then(json::Val::as_arr).is_some_and(|assets| assets.iter().any(|a| {
+        a.get("name").and_then(json::Val::as_str) == Some(asset.name.as_str())
+            && a.get("browser_download_url").and_then(json::Val::as_str) == Some(asset.url.as_str())
+            && a.get("size").and_then(json::Val::as_u64) == Some(asset.size)
+            && asset_digest(a.get("digest")).is_ok_and(|d| d == asset.digest)
+    }));
+    if !matches || policy_asset(&release)? != asset.policy {
+        return Err("Protected release artifact or policy changed".into());
+    }
+    Ok(format!("{owner} {repository_id} {release_id} {version} {commit} {}", slots.join(",")))
 }
 
 pub(super) fn guard_update(existing: bool, prior: bool, selected: bool) -> Result<(), String> {
@@ -195,25 +256,28 @@ pub(super) fn guard_update(existing: bool, prior: bool, selected: bool) -> Resul
     }
 }
 
+/// What of a release this phone could have, if anything.
+fn candidate(release: &json::Val, pkg_id: &str, arch: TargetArch) -> Result<Option<ReleaseAsset>, String> {
+    let named = release.get("tag_name").and_then(json::Val::as_str).is_some_and(safe_tag);
+    if !named || release.get("draft") == Some(&json::Val::Bool(true)) {
+        return Ok(None);
+    }
+    Ok(pick_asset_in_release(release, pkg_id, arch)?.filter(|asset| asset.digest.is_some()))
+}
+/// Whether this phone could have it. (Of those that came out before the last `VERSION_LIMIT` it is never asked.)
+pub fn fits(release: &json::Val, pkg_id: &str) -> bool {
+    matches!(candidate(release, pkg_id, TargetArch::current()), Ok(Some(_)))
+}
+
 fn candidates(data: &[u8], pkg_id: &str, arch: TargetArch) -> Result<Vec<ReleaseAsset>, String> {
     let json = json::parse(data).map_err(|_| "Malformed GitHub release list")?;
     let releases = json.as_arr().ok_or("Malformed GitHub release list")?;
     let mut out = Vec::new();
     let mut first_error = None;
     for release in releases.iter().take(VERSION_LIMIT) {
-        if release.get("draft") == Some(&json::Val::Bool(true)) {
-            continue;
-        }
-        if !release
-            .get("tag_name")
-            .and_then(json::Val::as_str)
-            .is_some_and(safe_tag)
-        {
-            continue;
-        }
-        match pick_asset_in_release(release, pkg_id, arch) {
-            Ok(Some(asset)) if asset.digest.is_some() => out.push(asset),
-            Ok(_) => {},
+        match candidate(release, pkg_id, arch) {
+            Ok(Some(asset)) => out.push(asset),
+            Ok(None) => {},
             Err(error) => { first_error.get_or_insert(error); }
         }
     }
@@ -329,7 +393,7 @@ fn receipt_name(pkg: &str, prefix: char) -> Option<String> {
 }
 
 fn receipt_path(pkg: &str, prefix: char) -> Option<PathBuf> {
-    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return None;
     }
     Some(cache_path().with_file_name(receipt_name(pkg, prefix)?))
@@ -374,7 +438,7 @@ fn encode_receipt(r: &Receipt) -> String {
 }
 
 fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
-    if bytes.len() > 1024 {
+    if bytes.len() > RECEIPT_MAX_BYTES {
         return None;
     }
     let root = json::parse(bytes).ok()?;
@@ -404,12 +468,17 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
     })
 }
 
-fn read_receipt(path: &Path) -> Option<Receipt> {
+pub(super) fn read_receipt(path: &Path) -> Option<Receipt> {
     decode_receipt(&fs::read(path).ok()?)
 }
 
 pub fn load_receipt(pkg: &str) -> Option<Receipt> {
     read_receipt(&receipt_path(pkg, 'p')?)
+}
+
+/// Whether the store installed what goes by this name, though it may have lost the receipt (`commit_receipt`).
+pub fn came_through_store(pkg: &str) -> bool {
+    receipt_path(pkg, 'p').is_some_and(|path| present_or_uncertain(&path))
 }
 
 pub fn protected_update(pkg: &str) -> bool {
@@ -421,7 +490,7 @@ pub fn protected_update(pkg: &str) -> bool {
 /// Record it before the installer commits; it is cleared only after a successful
 /// removal or a new unprotected install into a previously empty package slot.
 pub(super) fn persist_update_guard(pkg: &str) -> Result<(), String> {
-    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return Ok(());
     }
     let path = receipt_path(pkg, 'r').ok_or("Invalid update protection package")?;
@@ -432,12 +501,60 @@ pub(super) fn persist_update_guard(pkg: &str) -> Result<(), String> {
 /// Mark a possibly mutating install before calling Runtime. A crash after the
 /// package commit cannot expose the previous receipt as the new release.
 pub(super) fn begin_receipt(pkg: &str) -> Result<(), String> {
-    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return Ok(());
     }
     let path = receipt_path(pkg, 'p').ok_or("Invalid install receipt package")?;
-    write_synced(&path, b"install pending\n")
+    let scratch = receipt_path(pkg, 'q').ok_or("Invalid install receipt package")?;
+    stage_receipt(&path, &scratch)
         .map_err(|e| format!("Could not record pending install: {e}"))
+}
+
+pub(super) fn restore_previous_receipt(pkg: &str) -> Result<(), String> {
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+        return Ok(());
+    }
+    let path = receipt_path(pkg, 'p').ok_or("Invalid install receipt package")?;
+    let scratch = receipt_path(pkg, 'q').ok_or("Invalid install receipt package")?;
+    restore_receipt(&path, &scratch)
+        .map_err(|e| format!("Could not restore previous receipt: {e}"))
+}
+
+fn replace_receipt_bytes(path: &Path, scratch: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_synced(scratch, bytes)?;
+    fs::rename(scratch, path)?;
+    fs::File::open(path)?.sync_all()
+}
+
+pub(super) fn stage_receipt(path: &Path, scratch: &Path) -> std::io::Result<()> {
+    let mut previous = Vec::new();
+    match fs::File::open(path) {
+        Ok(file) => {
+            file.take((RECEIPT_MAX_BYTES + 1) as u64).read_to_end(&mut previous)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut staged = INSTALL_PENDING.to_vec();
+    // A previous ambiguous install is not a valid receipt and cannot be
+    // revived by declining a later one.
+    if decode_receipt(&previous).is_some() {
+        staged.extend_from_slice(&previous);
+    }
+    replace_receipt_bytes(path, scratch, &staged)
+}
+
+pub(super) fn restore_receipt(path: &Path, scratch: &Path) -> std::io::Result<()> {
+    let mut staged = Vec::new();
+    fs::File::open(path)?
+        .take((INSTALL_PENDING.len() + RECEIPT_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut staged)?;
+    if let Some(previous) = staged.strip_prefix(INSTALL_PENDING) {
+        if decode_receipt(previous).is_some() {
+            replace_receipt_bytes(path, scratch, previous)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn clear_update_guard(pkg: &str) {
@@ -456,10 +573,8 @@ pub(super) fn remove_receipt(pkg: &str) {
 }
 
 fn commit_receipt(path: &Path, pending: &Path, receipt: &Receipt) -> bool {
-    if write_synced(pending, encode_receipt(receipt).as_bytes())
-        .and_then(|_| fs::rename(pending, path))
-        .and_then(|_| fs::File::open(path)?.sync_all())
-        .is_ok() && read_receipt(path).as_ref() == Some(receipt)
+    if replace_receipt_bytes(path, pending, encode_receipt(receipt).as_bytes()).is_ok()
+        && read_receipt(path).as_ref() == Some(receipt)
     {
         return true;
     }
@@ -503,9 +618,13 @@ mod tests {
         );
         assert_eq!(
             parse_policy(policy.as_bytes(), "checklist", &digest),
-            Ok(true)
+            Ok(InstallPolicy::FreshOnly)
         );
         assert!(parse_policy(policy.as_bytes(), "another", &digest).is_err());
+        let protected = format!(r#"{{"schema":1,"package":"checklist","update_policy":"credential-migration","artifact_sha256":"{digest}","credential_slots":["account","messages"]}}"#);
+        assert_eq!(parse_policy(protected.as_bytes(), "checklist", &digest), Ok(InstallPolicy::CredentialMigration(vec!["account".into(), "messages".into()])));
+        assert!(parse_policy(protected.replace("messages", "account").as_bytes(), "checklist", &digest).is_err());
+
         assert!(guard_update(true, false, true).is_err());
         assert!(guard_update(true, true, false).is_err());
         assert!(guard_update(false, true, true).is_ok());
@@ -541,7 +660,7 @@ mod tests {
         let prepare = |asset: &ReleaseAsset| {
             if asset.policy.is_some() {
                 parse_policy(b"{ malformed", "app", &digest)
-            } else { Ok(false) }
+            } else { Ok(InstallPolicy::Replace) }
         };
         let choose = |updating, installed| select_release_asset(
             releases.as_bytes(), "app", TargetArch::Aarch64, updating, installed, prepare,

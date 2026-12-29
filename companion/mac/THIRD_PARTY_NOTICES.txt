@@ -89,6 +89,17 @@ this file in Contents/Resources/ of the application bundle.
       and others) under their own licenses
     - Full texts bundled as: Contents/Resources/Node-LICENSE
 
+16. Git (v2.56.1), standalone local history executable
+    - Copyright the Git contributors. Distributed under GNU GPL version 2.
+    - Source: https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz
+    - Contents/Resources/Git-Source includes COPYING, the complete unmodified
+      source archive (including component notices), and build_git_helper.sh.
+    - To rebuild on an Apple silicon Mac with Apple command line tools, copy
+      Git-Source to a writable location, open Terminal there and run
+      tar -xf git-2.56.1.tar.xz
+      cd git-2.56.1
+      /bin/sh ../build_git_helper.sh
+
 --------------------------------------------------------------------------------
 Apache License 2.0 (summary notice)
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use

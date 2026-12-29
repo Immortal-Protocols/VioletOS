@@ -2721,6 +2721,8 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
 static void connect(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx,
                     void (*log_value)(const char *, unsigned long))
 {
+    if (log_value) log_value("modem: GLINK queue before start, sent/received ",
+                             (unsigned long)(ctrl[TX_HEAD] | ctrl[TX_TAIL]) << 32 | (ctrl[RX_HEAD] | ctrl[RX_TAIL]));
     ctrl[TX_HEAD] = 0;
     ctrl[RX_TAIL] = 0;
     if (!send(ctrl, tx, GLINK_VERSION, 1, 0)) {

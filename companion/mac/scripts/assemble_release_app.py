@@ -21,6 +21,7 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import bundle_git  # noqa: E402
 import bundle_emulator  # noqa: E402
 import bundle_runtime  # noqa: E402
 import companion_accounts  # noqa: E402
@@ -146,6 +147,7 @@ def assemble_app(
 
     # 2. Pre-stage Shield & Emulator caches before parallel assembly if requested
     def _stage_and_bundle_clis() -> None:
+        bundle_git.bundle(out_app / "Contents", cli_archives, fetch)
         companion_accounts.bundle(res_dir, ["arm64"], helpers=helpers_dir, cache_dir=cli_archives)
 
     def _stage_and_bundle_shield() -> None:
@@ -183,7 +185,7 @@ def assemble_app(
         if emulator_cache is None or emulator_image_dir is None or not (emulator_image_dir / "qemu64.json").is_file():
             raise SystemExit(
                 f"ERROR: Missing bundled emulator image ({emulator_image_dir}/qemu64.json). "
-                "Run 'make qemu-image' or set VIOLET_EMULATOR_IMAGE_DIR (or pass VIOLET_BUNDLE_EMULATOR=0 to opt out)."
+                "Run 'make mac-emulator-image' or set VIOLET_EMULATOR_IMAGE_DIR (or pass VIOLET_BUNDLE_EMULATOR=0 to opt out)."
             )
         bundle_emulator.bundle_emulator(
             out_app,

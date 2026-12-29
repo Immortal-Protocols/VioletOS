@@ -420,7 +420,10 @@ class Floor(unittest.TestCase):
                 before = ota_boot.read_control(disk, g).encode()
                 with disk.open("r+b") as f:
                     f.seek(sector * 512 + at)
-                    f.write(b"\x7f")
+                    byte = f.read(1)
+                    self.assertEqual(len(byte), 1)
+                    f.seek(-1, 1)
+                    f.write(bytes([byte[0] ^ 1]))
                 self.assertIsNone(ota_boot.boot(disk, out, geometry=g))
                 self.assertEqual(ota_boot.read_control(disk, g).encode(), before)
 

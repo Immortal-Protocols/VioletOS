@@ -113,7 +113,11 @@ pub const FIRST: [&str; 0] = [];
 /// The games that have a tile on Home, as stored now (never stored: `FIRST`; stored as none:
 /// "-" in every part).
 pub fn read() -> Vec<String> {
-    let parts: Vec<String> = (0..PARTS).map(|k| violet::sys(&format!("get {}", key(k)))).collect();
+    read_with(&mut violet::sys)
+}
+
+pub fn read_with(sys: &mut impl FnMut(&str) -> String) -> Vec<String> {
+    let parts: Vec<String> = (0..PARTS).map(|k| sys(&format!("get {}", key(k)))).collect();
     stored_or_first(&parts)
 }
 
@@ -124,7 +128,7 @@ pub fn stored_or_first<S: AsRef<str>>(parts: &[S]) -> Vec<String> {
         p.is_empty() || p.starts_with("error")
     });
     // (on the phone only: the Mac draws the reference's Home, which has no game on it)
-    if never && cfg!(not(target_os = "macos")) {
+    if never && cfg!(target_env = "musl") {
         return FIRST.iter().map(|s| s.to_string()).collect();
     }
     parse(parts)

@@ -12,6 +12,8 @@ const FILE: &str = "/data/home.layout";
 const TEMP: &str = "/data/home.layout.tmp";
 const MANIFESTS_FILE: &str = "/apps/.manifests";
 pub const SUGGEST: &str = "suggest-";
+/// What My Violet leaves for Home to do about its tiles (`wanted`).
+pub const WANTS: &str = "/tmp/.home-wants";
 /// The reference's offer of an application that is not there (the Mac draws the design's
 /// scenes with it; the phone shows only what is built: `on_home`).
 const CATALOG: [(&str, &str, &str); 5] = [
@@ -27,6 +29,8 @@ const CATALOG: [(&str, &str, &str); 5] = [
 pub struct Layout {
     pub order: Vec<String>,
     pub hidden: HashSet<String>,
+    /// Applications of the phone that Home does not show by itself (Maps, Icons), and that somebody wanted there: Settings › Apps has a switch for every application.
+    pub asked: HashSet<String>,
     pub sizes: HashMap<String, TileSize>,
     /// None on upgrade, so the first catalog read does not relabel existing apps.
     known_installed: Option<HashSet<String>>,
@@ -35,7 +39,7 @@ pub struct Layout {
     /// in the shared settings (games.rs), not in this file. Read when Home is shown.
     #[serde(skip)]
     pub games: Vec<String>,
-    /// (9 Dec) the names their owner gave applications (the hold menu's Rename, os/appsheets.js
+    /// (9 Dec) the names their owner gave applications (rename.rs, os/appsheets.js
     /// `renameSheet`), by id: kept in the shared settings `fp.names.<id>` as My Violet keeps them
     /// (apps/open/myviolet/src/mine.rs: spaces as `+`, `-` no new name), read when Home is shown
     #[serde(skip)]
@@ -43,6 +47,9 @@ pub struct Layout {
     /// (9 Dec) the applications opened from Home last, the newest first (os/shell.js
     /// `state.recent`, four): what search offers before anything is typed, in Studio
     pub recent: Vec<String>,
+    /// What was thrown away and is not gone yet (app_remove.rs): it has no tile.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub thrown: Vec<crate::app_remove::Thrown>,
 }
 
 /// A name as one word for a setting, and back (as My Violet writes it).
@@ -205,12 +212,34 @@ impl LayoutSaver {
             .as_deref()
             .and_then(|s| serde_json::from_slice(s).ok())
             .unwrap_or_default();
-        let migrated = layout.normalize_sizes();
-        if migrated {
-            if let Ok(bytes) = serde_json::to_vec(&layout) { self.save(bytes); }
-        }
         layout.games = crate::games::read();
         (layout, external)
+    }
+
+    /// The layout as it is kept, if somebody else wrote it since Home last read or wrote it. (It is
+    /// not taken over by that: `took`.)
+    fn elsewhere(&self) -> Option<Kept> {
+        let (lock, cvar) = &*self.state;
+        loop {
+            let known = {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.in_flight || guard.pending.is_some() {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                guard.known_disk.clone()
+            };
+            // (read without the lock: Home, which may save meanwhile, waits for nobody)
+            let disk = fs::read(&self.file).ok();
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.in_flight && guard.pending.is_none() && guard.known_disk == known {
+                return known.is_some_and(|known| known != disk).then_some(Kept(disk));
+            }
+        }
+    }
+
+    /// Home has `kept` now.
+    fn took(&self, kept: &Kept) {
+        self.state.0.lock().unwrap_or_else(|e| e.into_inner()).known_disk = Some(kept.0.clone());
     }
 
     #[cfg(test)]
@@ -229,33 +258,42 @@ impl LayoutSaver {
     }
 }
 
+/// The layout as it is kept (None: there is none).
+#[derive(Clone, Default)]
+pub struct Kept(Option<Vec<u8>>);
+
+impl Kept {
+    fn layout(&self) -> Layout {
+        self.0.as_deref().and_then(|s| serde_json::from_slice(s).ok()).unwrap_or_default()
+    }
+}
+
+/// For a test that has a phone of its own (phone.rs): its layout is kept in `file` from now on.
+#[cfg(test)]
+pub fn keeps_in(file: Option<PathBuf>) {
+    *KEEPS_IN.lock().unwrap_or_else(|e| e.into_inner()) = file.map(|f| &*Box::leak(Box::new(LayoutSaver::new(f.clone(), f.with_extension("tmp")))));
+}
+#[cfg(test)]
+static KEEPS_IN: Mutex<Option<&'static LayoutSaver>> = Mutex::new(None);
+
 fn default_saver() -> &'static LayoutSaver {
+    #[cfg(test)]
+    if let Some(own) = *KEEPS_IN.lock().unwrap_or_else(|e| e.into_inner()) {
+        return own;
+    }
     static SAVER: OnceLock<LayoutSaver> = OnceLock::new();
     SAVER.get_or_init(|| LayoutSaver::new(PathBuf::from(FILE), PathBuf::from(TEMP)))
 }
 
 impl Layout {
-    /// Normalize any legacy `Full` or `Quarter` size entries to `TileSize::Half` while keeping
-    /// card order, hidden apps, custom names, install tracking, and recents intact.
-    pub fn normalize_sizes(&mut self) -> bool {
-        let mut changed = false;
-        for size in self.sizes.values_mut() {
-            if *size != TileSize::Half {
-                *size = TileSize::Half;
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    pub fn load_from(path: &Path) -> (Self, bool) {
+    #[cfg(test)]
+    pub fn load_from(path: &Path) -> Self {
         let mut layout: Self = fs::read(path)
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or_default();
-        let migrated = layout.normalize_sizes();
         layout.games = crate::games::read();
-        (layout, migrated)
+        layout
     }
 
     pub fn load() -> Self {
@@ -268,12 +306,32 @@ impl Layout {
     pub fn load_checking_external() -> (Self, bool) {
         default_saver().load_checking_external()
     }
-    /// The names given are what the tiles print from here on.
+
+    /// What somebody else wrote since, on whatever thread that is asked (since.rs); and Home takes
+    /// it (its games and names, which are kept elsewhere, stay as they are, and so does what was thrown away here).
+    pub fn elsewhere() -> Option<Kept> {
+        default_saver().elsewhere()
+    }
+    pub fn take(&mut self, kept: &Kept) {
+        default_saver().took(kept);
+        let mut layout = kept.layout();
+        (layout.games, layout.names, layout.thrown) = (std::mem::take(&mut self.games), std::mem::take(&mut self.names), std::mem::take(&mut self.thrown));
+        *self = layout;
+    }
+
+    /// The names given are what the tiles print from here on. (Their generation is another only if
+    /// they are: Home draws itself anew for it.)
     pub fn publish_names(&self) {
-        if let Ok(mut n) = NAMES.lock() {
-            *n = self.names.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let same = NAMES.lock().is_ok_and(|mut n| {
+            let same = n.len() == self.names.len() && n.iter().all(|(k, v)| self.names.get(k) == Some(v));
+            if !same {
+                *n = self.names.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            }
+            same
+        });
+        if !same {
+            NAMES_GEN.fetch_add(1, Ordering::Release);
         }
-        NAMES_GEN.fetch_add(1, Ordering::Release);
     }
     /// The application `id` is called `name` from now on (its own `title` again: forgotten).
     pub fn rename(&mut self, id: &str, name: &str, title: &str) {
@@ -310,57 +368,7 @@ impl Layout {
     }
 
     pub(crate) fn read_names_with<'a>(&mut self, ids: impl Iterator<Item = &'a str>, sys_fn: &mut impl FnMut(&str) -> String) {
-        self.names.clear();
-        let wanted: Vec<&'a str> = ids.collect();
-        if wanted.is_empty() {
-            self.publish_names();
-            return;
-        }
-        let bulk = sys_fn("get-prefix fp.names.");
-        if bulk == "empty" || bulk.is_empty() {
-            self.publish_names();
-            return;
-        }
-        let parsed = if !bulk.starts_with("error") && bulk.len() < 3900 {
-            let wanted_set: HashSet<&str> = wanted.iter().copied().collect();
-            let mut ok = true;
-            let mut pairs = Vec::new();
-            for line in bulk.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let Some((k, v)) = line.split_once('=') else {
-                    ok = false;
-                    break;
-                };
-                if let Some(id) = k.strip_prefix("fp.names.") {
-                    let v = v.trim();
-                    if wanted_set.contains(id) && !v.is_empty() && v != "-" {
-                        pairs.push((id.to_string(), decode(v)));
-                    }
-                }
-            }
-            if ok {
-                for (id, name) in pairs {
-                    self.names.insert(id, name);
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if !parsed {
-            for id in wanted {
-                let v = sys_fn(&format!("get fp.names.{id}"));
-                let v = v.trim();
-                if !v.is_empty() && v != "-" && !v.starts_with("error") {
-                    self.names.insert(id.to_string(), decode(v));
-                }
-            }
-        }
+        self.names = names_given(ids, sys_fn);
         self.publish_names();
     }
 
@@ -457,6 +465,7 @@ impl Layout {
     /// only in the Arcade (it is taken out of `homeGames`); anything else is hidden.
     pub fn take_off(&mut self, id: &str) {
         self.new_apps.remove(id);
+        self.asked.remove(id);
         if crate::games::is_game(id) {
             self.games = crate::games::with(&self.games, id, false);
             if !crate::games::write(&self.games) {
@@ -466,16 +475,47 @@ impl Layout {
             self.hidden.insert(id.to_string());
         }
     }
+    /// The application `id` is to stand on Home, also if it is one that does not by itself.
+    pub fn put_on(&mut self, id: &str) {
+        self.hidden.remove(id);
+        if !on_home(id) {
+            self.asked.insert(id.to_string());
+        }
+    }
+    /// What was switched "On Home" in My Violet or in Settings since Home was seen last (`WANTS`), a line for each
+    /// app: "+ music" puts its tile back, "- music" takes it off. True when anything is another now.
+    pub fn wanted(&mut self, wants: &str) -> bool {
+        let before = (self.hidden.clone(), self.games.clone(), self.asked.clone());
+        for (on, id) in wants.lines().filter_map(|l| l.split_once(' ')) {
+            match on {
+                "-" => self.take_off(id),
+                "+" if crate::games::is_game(id) => {
+                    self.games = crate::games::with(&self.games, id, true);
+                    if !crate::games::write(&self.games) {
+                        println!("home: the games on Home could not be kept");
+                    }
+                }
+                "+" => self.put_on(id),
+                _ => {}
+            }
+        }
+        before != (self.hidden.clone(), self.games.clone(), self.asked.clone())
+    }
+    /// The application `id` was thrown away and is wanted back: it stands where it stood among the tiles `before`. `closed`: the order there was once it was gone; if that still stands, every tile goes back to where it was.
+    pub fn put_back(&mut self, id: &str, before: &[String], closed: &[String]) {
+        if self.order == closed {
+            self.order = before.to_vec();
+        } else if let Some(at) = before.iter().position(|n| n == id) {
+            // (after the nearest of those before it that is still there)
+            let after = before[..at].iter().rev().find_map(|n| self.order.iter().position(|o| o == n));
+            self.order.retain(|n| n != id);
+            self.order.insert(after.map_or(0, |k| k + 1).min(self.order.len()), id.to_string());
+        }
+    }
     /// Serialize the layout in memory and hand the write+rename to a single background
     /// writer thread (coalescing back-to-back saves) so flash I/O never stalls the UI thread.
     pub fn save(&self) -> io::Result<()> {
-        let bytes = if self.sizes.values().any(|size| *size != TileSize::Half) {
-            let mut normalized = self.clone();
-            normalized.normalize_sizes();
-            serde_json::to_vec(&normalized)?
-        } else {
-            serde_json::to_vec(self)?
-        };
+        let bytes = serde_json::to_vec(self)?;
         default_saver().save(bytes);
         Ok(())
     }
@@ -489,7 +529,7 @@ impl Layout {
         let mut apps: Vec<_> = installed
             .iter()
             // Faceplate opens the system Agent from the power key or Settings.
-            .filter(|a| a.name != "agent")
+            .filter(|a| a.name != "agent" && !self.thrown.iter().any(|t| t.id == a.name))
             // Legacy violet-repos is suppressed when the built-in Store is present.
             .filter(|a| !(has_store && a.name == "violet-repos"))
             // a game lives in the Arcade; it has a tile on Home only if its owner put one there
@@ -501,7 +541,7 @@ impl Layout {
                 // (no manifests to read, as on the Mac that draws the owner's scenes: everything is
                 // the image's, and Home shows only what is built for this design)
                 let is_image = image.is_empty() || image.contains(&a.name) || a.name == "community";
-                (!phone || !is_image || on_home(&a.name)) && (!self.hidden.contains(&a.name) || protected(&a.name))
+                (!phone || !is_image || on_home(&a.name) || self.asked.contains(&a.name)) && (!self.hidden.contains(&a.name) || protected(&a.name))
             })
             .cloned()
             .collect();
@@ -554,6 +594,60 @@ impl Layout {
     }
 }
 
+/// The names given to `ids`, by id, read with `sys_fn`.
+pub fn names_given<'a>(ids: impl Iterator<Item = &'a str>, sys_fn: &mut impl FnMut(&str) -> String) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let wanted: Vec<&'a str> = ids.collect();
+    if wanted.is_empty() {
+        return names;
+    }
+    let bulk = sys_fn("get-prefix fp.names.");
+    if bulk == "empty" || bulk.is_empty() {
+        return names;
+    }
+    let parsed = if !bulk.starts_with("error") && bulk.len() < 3900 {
+        let wanted_set: HashSet<&str> = wanted.iter().copied().collect();
+        let mut ok = true;
+        let mut pairs = Vec::new();
+        for line in bulk.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                ok = false;
+                break;
+            };
+            if let Some(id) = k.strip_prefix("fp.names.") {
+                let v = v.trim();
+                if wanted_set.contains(id) && !v.is_empty() && v != "-" {
+                    pairs.push((id.to_string(), decode(v)));
+                }
+            }
+        }
+        if ok {
+            for (id, name) in pairs {
+                names.insert(id, name);
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !parsed {
+        for id in wanted {
+            let v = sys_fn(&format!("get fp.names.{id}"));
+            let v = v.trim();
+            if !v.is_empty() && v != "-" && !v.starts_with("error") {
+                names.insert(id.to_string(), decode(v));
+            }
+        }
+    }
+    names
+}
+
 /// Parse built-in image app names (`@<name>` headers) from `/apps/.manifests`.
 pub fn image_apps(manifests: &str) -> HashSet<String> {
     manifests
@@ -602,12 +696,12 @@ fn read_image_apps_at(path: &Path, cache: &Mutex<Option<ImageAppsCache>>) -> Arc
     parsed
 }
 
-fn read_image_apps() -> Arc<HashSet<String>> {
+pub(crate) fn read_image_apps() -> Arc<HashSet<String>> {
     read_image_apps_at(Path::new(MANIFESTS_FILE), &IMAGE_APPS_CACHE)
 }
 
 /// The phone (and its emulator), not the Mac that draws the design's scenes.
-const PHONE: bool = cfg!(not(target_os = "macos"));
+const PHONE: bool = cfg!(target_env = "musl");
 /// The phone's Home also on the Mac, to draw the owner's scenes (FACEPLATE_PHONE=1).
 fn phone() -> bool {
     PHONE || std::env::var_os("FACEPLATE_PHONE").is_some()
@@ -625,7 +719,7 @@ pub fn on_home(name: &str) -> bool {
             name,
             "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
                 | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
-                | "abi64" | "sounds"
+                | "violet3d" | "abi64" | "sounds"
         );
     }
     matches!(
@@ -634,19 +728,22 @@ pub fn on_home(name: &str) -> bool {
         // then health, calculator, arcade, notes, store, settings"): Maps and Icons are off Home
         // (9 Dec) My Violet, your applications (faceplate os/shell.js CORE)
         "missions" | "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "arcade"
-            | "health" | "store" | "violet-repos" | "settings" | "myviolet"
+            | "health" | "store" | "osstore" | "violet-repos" | "settings" | "myviolet"
             // (9 Dec) Messages is built (bitchat in Studio): its real tile, not the page of one not built
             | "bitchat"
-            | "abi64" | "sounds"
+            | "violet3d" | "abi64" | "sounds"
     )
 }
 pub fn protected(id: &str) -> bool {
     // (9 Dec, night, the owner: "Recorder should be a system app") Recorder stays on Home with Settings and
     // the Store; it is in the image, so it cannot be uninstalled either (runtime: "a built-in app")
-    matches!(id, "settings" | "store" | "violet-repos" | "recorder")
+    violet::phone::stays_on_home(id)
+}
+pub fn is_suggestion(app: &App) -> bool {
+    app.name.starts_with(SUGGEST)
 }
 pub fn open_suggestion(app: &App) -> bool {
-    if app.name.starts_with(SUGGEST) {
+    if is_suggestion(app) {
         let path = "/tmp/.faceplate-suggestion";
         if fs::write(path, app.name.trim_start_matches(SUGGEST)).is_ok() {
             if violet::sys("open /apps/store") != "ok" {
@@ -661,6 +758,30 @@ pub fn open_suggestion(app: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app that was thrown away and is wanted back stands where it stood, among what is there now.
+    #[test]
+    fn an_app_taken_back_stands_where_it_stood() {
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let (before, closed) = (names(&["notes", "tide", "music", "pond"]), names(&["notes", "music", "pond"]));
+        let put = |order: &[&str]| {
+            let mut l = Layout { order: names(order), ..Layout::default() };
+            l.put_back("tide", &before, &closed);
+            l.order
+        };
+        assert_eq!(put(&["notes", "music", "pond"]), before, "nobody moved anything: all as it was");
+        assert_eq!(put(&["pond", "notes", "music"]), ["pond", "notes", "tide", "music"], "after the one it stood after");
+        assert_eq!(put(&["music", "pond"]), ["tide", "music", "pond"], "that is gone too");
+        assert_eq!(put(&["music", "tide", "pond"]), ["tide", "music", "pond"], "it is there once");
+    }
+    #[test]
+    fn my_violet_s_switches_are_done_when_home_is_seen() {
+        let mut layout = Layout::default();
+        layout.hidden.insert("notes".into());
+        assert!(layout.wanted("+ notes\n- music\n- weather\n+ weather\nno\n? lake\n"));
+        assert_eq!(layout.hidden.iter().map(String::as_str).collect::<Vec<_>>(), ["music"]);
+        assert!(!layout.wanted("- music\n") && !layout.wanted(""), "nothing is another");
+    }
     #[test]
     fn hides_and_restores_without_reinstalling() {
         let _look = violet::faceplate::look::hold_worn();
@@ -779,6 +900,10 @@ mod tests {
         assert!(!names(&layout).contains(&"kino".to_string()));
         layout.hidden.remove("kino");
         assert!(names(&layout).contains(&"kino".to_string()));
+
+        // One of the phone's own that does not stand there by itself does once somebody wants it to, and goes again.
+        assert!(layout.wanted("+ community\n") && names(&layout).contains(&"community".to_string()));
+        assert!(layout.wanted("- community\n") && !names(&layout).contains(&"community".to_string()) && layout.asked.is_empty());
     }
 
     #[test]
@@ -898,6 +1023,54 @@ mod tests {
     }
 
     #[test]
+    fn what_somebody_else_wrote_is_found_until_home_takes_it() {
+        let dir = std::env::temp_dir().join(format!("violet_home_since_{}_{:?}", std::process::id(), std::thread::current().id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("home.layout");
+        let saver = LayoutSaver::new(file.clone(), dir.join("home.layout.tmp"));
+        assert!(saver.elsewhere().is_none(), "nothing is known yet: nothing to compare with");
+        saver.load_checking_external();
+        assert!(saver.elsewhere().is_none(), "there is none, and Home knows that");
+        // what Home wrote itself is no news, however soon it is asked
+        saver.save(br#"{"order":["music","notes"]}"#.to_vec());
+        assert!(saver.elsewhere().is_none());
+        // Phone Twin writes it: found, and found again while nobody took it (an answer that was lost)
+        fs::write(&file, br#"{"order":["notes","music"],"sizes":{"music":"Full"}}"#).unwrap();
+        let kept = saver.elsewhere().expect("another layout");
+        assert_eq!(kept.layout().order, ["notes", "music"]);
+        assert!(saver.elsewhere().is_some(), "looking takes nothing over");
+        // and until then what Home saves does not write over it
+        saver.save(br#"{"order":["music"]}"#.to_vec());
+        saver.wait_idle();
+        assert_eq!(fs::read(&file).unwrap(), br#"{"order":["notes","music"],"sizes":{"music":"Full"}}"#);
+        saver.took(&kept);
+        assert!(saver.elsewhere().is_none(), "Home has it now");
+        // it was taken away altogether
+        fs::remove_file(&file).unwrap();
+        assert!(saver.elsewhere().is_some_and(|k| k.layout().order.is_empty()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_names_are_new_only_when_one_is() {
+        let _look = violet::faceplate::look::hold_worn();
+        let mut layout = Layout::default();
+        layout.names = [("music", "Songs"), ("notes", "Mine")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        layout.publish_names();
+        let gen = names_gen();
+        // (Home drew itself completely anew at every return, only because the same names were read again)
+        layout.publish_names();
+        layout.read_names_with(["notes", "music"].into_iter(), &mut |_| "fp.names.notes=Mine\nfp.names.music=Songs\n".into());
+        assert_eq!(names_gen(), gen);
+        layout.names.remove("notes");
+        layout.publish_names();
+        assert_eq!((names_gen(), renamed("notes"), renamed("music").as_deref()), (gen + 1, None, Some("Songs")));
+        layout.names.clear();
+        layout.publish_names();
+    }
+
+    #[test]
     fn layout_saver_guards_against_stale_overwrite_and_reloads_external_twin() {
         let dir = std::env::temp_dir().join(format!(
             "violet_home_saver_{}_{:?}",
@@ -1014,47 +1187,28 @@ mod tests {
         assert_eq!(layout.names.get("calculator-advanced").map(String::as_str), Some("Calc Pro"));
         assert!(!layout.names.contains_key("ladybird"));
     }
+    /// How wide each tile is is kept with everything else, in one line, and is what it was after a restart and after an update; an app that is gone takes its width along.
     #[test]
-    fn migration_normalizes_full_and_quarter_to_half_preserving_metadata() {
+    fn how_wide_the_tiles_are_is_kept() {
         let _look = violet::faceplate::look::hold_worn();
-        let dir = std::env::temp_dir().join(format!("violet-home-layout-mig-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("violet-home-layout-wide-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("home.layout");
-        let raw = r#"{"order":["missions","music","compass","settings"],"hidden":["notes"],"sizes":{"missions":"Full","music":"Half","compass":"Quarter"},"known_installed":["missions","music","compass","settings"],"new_apps":["compass"],"recent":["music","settings"]}"#;
+        // (as version 25 wrote it)
+        let raw = r#"{"order":["missions","music","compass","settings"],"hidden":["notes"],"sizes":{"music":"Half"},"known_installed":["missions","music","compass","settings"],"new_apps":["compass"],"recent":["music","settings"]}"#;
         fs::write(&file, raw).unwrap();
-
-        let (mut loaded, migrated) = Layout::load_from(&file);
-        assert!(migrated, "Full and Quarter entries must trigger size migration");
-        assert_eq!(loaded.order, vec!["missions", "music", "compass", "settings"]);
-        assert_eq!(loaded.hidden, HashSet::from(["notes".to_string()]));
-        assert_eq!(loaded.new_apps, HashSet::from(["compass".to_string()]));
-        assert_eq!(loaded.known_installed, Some(HashSet::from(["missions".into(), "music".into(), "compass".into(), "settings".into()])));
-        assert_eq!(loaded.recent, vec!["music", "settings"]);
-        assert_eq!(
-            loaded.sizes,
-            HashMap::from([
-                ("missions".into(), TileSize::Half),
-                ("music".into(), TileSize::Half),
-                ("compass".into(), TileSize::Half),
-            ])
-        );
-        // Custom names via shared settings survive intact across layout migration.
-        loaded.read_names_with(["missions", "compass"].into_iter(), &mut |cmd| {
-            if cmd == "get-prefix fp.names." { "fp.names.compass=Wayfinder\n".into() } else { "error".into() }
-        });
-        assert_eq!(loaded.names.get("compass").map(String::as_str), Some("Wayfinder"));
-
-        // Persist normalized JSON and confirm re-loading requires no further migration.
-        let serialized = serde_json::to_vec(&loaded).unwrap();
-        assert!(!String::from_utf8_lossy(&serialized).contains('\n'), "single-line JSON for Twin mirror");
-        fs::write(&file, &serialized).unwrap();
-        let (reloaded, migrated_again) = Layout::load_from(&file);
-        assert!(!migrated_again);
-        assert_eq!(reloaded.sizes, loaded.sizes);
-        assert_eq!(reloaded.order, loaded.order);
-        assert_eq!(reloaded.hidden, loaded.hidden);
-
+        let saver = LayoutSaver::new(file.clone(), dir.join("home.layout.tmp"));
+        let mut layout = saver.load_checking_external().0;
+        assert_eq!(layout.sizes, HashMap::from([("music".into(), TileSize::Half)]));
+        layout.sizes.insert("missions".into(), TileSize::Full);
+        layout.sizes.insert("compass".into(), TileSize::Quarter);
+        saver.save(serde_json::to_vec(&layout).unwrap());
+        saver.wait_idle();
+        assert!(!fs::read_to_string(&file).unwrap().contains('\n'), "single-line JSON for Twin mirror");
+        let again = Layout::load_from(&file);
+        assert_eq!((&again.sizes, &again.order, &again.hidden, &again.new_apps, &again.recent), (&layout.sizes, &layout.order, &layout.hidden, &layout.new_apps, &layout.recent));
+        assert_eq!(again.sizes["compass"], TileSize::Quarter);
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]

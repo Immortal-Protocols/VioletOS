@@ -35,6 +35,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -52,10 +53,27 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import ota_bundle  # noqa: E402
 import ota_feed  # noqa: E402
+import r2_guard  # noqa: E402
 import sign  # noqa: E402
+
+ArtifactExistsError = r2_guard.ArtifactExistsError
+BackendVerificationError = r2_guard.BackendVerificationError
+S3Client = r2_guard.S3Client
+S3RequestError = r2_guard.S3RequestError
 
 DEFAULT_BUCKET = "violet-downloads"
 DEFAULT_BASE_URL = "https://downloads.tellviolet.com"
+
+_CF_HARD_ERROR_RE = re.compile(
+    r"(?:\b(?:401|403|500|502|503|504)\b|unauthorized|forbidden|access\s*denied|"
+    r"internal server error|timed out|connection refused)",
+    re.IGNORECASE,
+)
+_CF_NOT_FOUND_RE = re.compile(
+    r"(?:HTTP(?:/[0-9.]+)?\s+404\b|status(?:\s+code)?\s*[:=]?\s*404\b|API Error 404\b|"
+    r"\bNoSuchKey\b|The specified key does not exist|object not found|\"code\"\s*:\s*10007)",
+    re.IGNORECASE,
+)
 
 CHANNEL_PREFIXES = {
     "rc": "os/{board}/rc",
@@ -98,6 +116,23 @@ class ReleaseGit:
 
     def local_tag_commit(self, name: str) -> str | None:
         return self._git("rev-parse", "--quiet", "--verify", f"refs/tags/{name}^{{commit}}", absent_ok=True) or None
+
+    def highest_prod_tag(self, board: str) -> tuple[int, str, str] | None:
+        """Highest local production release tag for `board` as (version, tag_name, commit), or None."""
+        prefix = "os-v" if board == "fogona" else f"os-{board}-v"
+        out = self._git("tag", "-l", f"{prefix}*")
+        best: tuple[int, str] | None = None
+        for line in out.splitlines():
+            name = line.strip()
+            suffix = name[len(prefix):]
+            if name.startswith(prefix) and suffix.isdigit():
+                ver = int(suffix)
+                if best is None or ver > best[0]:
+                    best = (ver, name)
+        if best is None:
+            return None
+        commit = self.local_tag_commit(best[1])
+        return (best[0], best[1], commit) if commit else None
 
     def remote_tag_commit(self, name: str) -> str | None:
         ref = f"refs/tags/{name}"
@@ -189,6 +224,70 @@ def release_tag_name(board: str, channel: str, version: int) -> str | None:
     return "os" + (f"-{board}" if board != "fogona" else "") + ("-rc" if channel == "rc" else "") + f"-v{version}"
 
 
+def check_stale_release_version(
+    git,
+    board: str,
+    channel: str,
+    version: int,
+    image_path: Path,
+    *,
+    allow_existing_version: bool = False,
+) -> None:
+    """Fail closed before publishing if `version` is stale against local release tags.
+
+    On `prod` and `rc` channels, phones already running a released version `V`
+    treat a feed with `version == V` as "Up to date" and refuse `version < V`
+    as a downgrade. Reject any new artifact whose version is `<=` the highest
+    locally tagged production release (or collides with an existing channel tag
+    for a different commit), while still allowing idempotent retries/rollbacks
+    of the exact same tagged commit or explicit `--allow-existing-version`.
+    """
+    if channel == "test" or allow_existing_version:
+        return
+    if git is None:
+        git = ReleaseGit()
+    commit = read_image_commit(image_path)
+    tag = release_tag_name(board, channel, version)
+    if tag:
+        existing = git.local_tag_commit(tag)
+        if existing is not None and (commit is None or existing != commit):
+            found = commit[:12] if commit else "unknown"
+            raise SystemExit(
+                f"Refusing stale same-version artifact on --channel {channel}: {tag} already tags "
+                f"commit {existing[:12]}, but this image is from {found}. "
+                f"Rebuild with VIOLET_SYSTEM_VERSION={version + 1} (or pass --allow-existing-version "
+                "for an intentional rollback)."
+            )
+    prod_tag = release_tag_name(board, "prod", version)
+    if channel == "rc" and prod_tag:
+        existing_prod = git.local_tag_commit(prod_tag)
+        if existing_prod is not None and (commit is None or existing_prod != commit):
+            found = commit[:12] if commit else "unknown"
+            raise SystemExit(
+                f"Refusing stale same-version artifact on --channel rc: production tag {prod_tag} "
+                f"already tags commit {existing_prod[:12]}, but this image is from {found}. "
+                f"Phones running v{version} treat a v{version} feed as Up to date; rebuild with "
+                f"VIOLET_SYSTEM_VERSION={version + 1} (or pass --allow-existing-version)."
+            )
+    highest = git.highest_prod_tag(board)
+    if highest is not None:
+        high_ver, high_tag, high_commit = highest
+        if version <= high_ver:
+            same_as_tagged_prod = bool(prod_tag and commit is not None and git.local_tag_commit(prod_tag) == commit)
+            if not same_as_tagged_prod:
+                why = (
+                    f"Phones running v{high_ver} treat a v{high_ver} feed as Up to date"
+                    if version == high_ver
+                    else f"Phones running v{high_ver} refuse v{version} as a downgrade"
+                )
+                raise SystemExit(
+                    f"Refusing stale version {version} on --channel {channel}: {high_tag} "
+                    f"(v{high_ver}, commit {high_commit[:12]}) is already released. {why}; "
+                    f"rebuild with VIOLET_SYSTEM_VERSION={high_ver + 1} (or pass "
+                    "--allow-existing-version for an intentional rollback)."
+                )
+
+
 def _say(line: str) -> None:
     """One line on stderr. A stderr that has gone away must not turn a finished publish into a failure."""
     try:
@@ -261,6 +360,48 @@ def _find_cf_cmd(cf_cwd: Path | None) -> tuple[list[str], Path | None]:
     raise RuntimeError("Cloudflare `cf` CLI not found on PATH (or pass --cf-cwd pointing to a directory with cf installed)")
 
 
+def _r2_get_bytes(cf_cmd: list[str], cwd: Path | None, bucket: str, key: str) -> bytes | None:
+    """Fetch an existing object via `cf r2 objects get`.
+
+    Returns object bytes if present, or None ONLY when the backend explicitly
+    reports 404 / not found. Fails closed with BackendVerificationError on all
+    other CLI, auth, network, or server errors.
+    """
+    cmd = [
+        *cf_cmd,
+        "-q",
+        "r2", "objects", "get", key,
+        "--bucket-name", bucket,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BackendVerificationError(
+            f"cf r2 objects get {bucket}/{key} timed out after {exc.timeout:g} s"
+        ) from None
+    except OSError as exc:
+        raise BackendVerificationError(f"cf r2 objects get {bucket}/{key} failed: {exc}") from exc
+
+    if proc.returncode == 0:
+        return proc.stdout
+
+    stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+    stdout_text = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+    combined = f"{stderr_text}\n{stdout_text}".strip()
+    if combined and not _CF_HARD_ERROR_RE.search(combined) and _CF_NOT_FOUND_RE.search(combined):
+        return None
+    detail = stderr_text or stdout_text or f"exit {proc.returncode}"
+    raise BackendVerificationError(
+        f"Existence check failed for {bucket}/{key} via cf CLI (exit {proc.returncode}): {detail[:400]}"
+    )
+
+
 def _r2_put(cf_cmd: list[str], cwd: Path | None, bucket: str, key: str, file_path: Path, content_type: str) -> None:
     cmd = [
         *cf_cmd,
@@ -270,6 +411,77 @@ def _r2_put(cf_cmd: list[str], cwd: Path | None, bucket: str, key: str, file_pat
         "--content-type", content_type,
     ]
     subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=True)
+
+
+def _publish_bundle_cf(
+    cf_cmd: list[str],
+    cf_cwd: Path | None,
+    bucket: str,
+    bundle_key: str,
+    bundle_path: Path,
+    bundle_bytes: bytes,
+    bundle_sha256: str,
+) -> str:
+    """Upload a versioned `.vota` bundle via `cf` CLI without replacing existing content.
+
+    Note: Cloudflare's `cf r2 objects put` REST endpoint does not support
+    server-side `If-None-Match: *`. For cross-host concurrent-attempt atomicity,
+    use the R2 S3-compatible backend (`--backend s3` / `VIOLET_R2_S3_ENDPOINT`).
+    """
+    existing = _r2_get_bytes(cf_cmd, cf_cwd, bucket, bundle_key)
+    if existing is not None:
+        existing_sha = hashlib.sha256(existing).hexdigest()
+        if len(existing) == len(bundle_bytes) and existing_sha == bundle_sha256:
+            return "already_present"
+        raise ArtifactExistsError(
+            bucket=bucket,
+            key=bundle_key,
+            expected_size=len(bundle_bytes),
+            expected_sha256=bundle_sha256,
+            actual_size=len(existing),
+            actual_sha256=existing_sha,
+            reason="existing object differs",
+        )
+    _r2_put(cf_cmd, cf_cwd, bucket, bundle_key, bundle_path, "application/octet-stream")
+    return "uploaded"
+
+
+def _publish_s3(
+    client: S3Client,
+    bucket: str,
+    bundle_key: str,
+    feed_key: str,
+    bundle_bytes: bytes,
+    bundle_sha256: str,
+    feed_bytes: bytes,
+) -> str:
+    """Atomically publish a versioned `.vota` bundle with `If-None-Match: *`, then update `feed.json`."""
+    bundle_action, _ = r2_guard.put_immutable_bytes(
+        client,
+        bucket,
+        bundle_key,
+        bundle_bytes,
+        content_type="application/octet-stream",
+        cache_control=r2_guard.IMMUTABLE_CACHE_CONTROL,
+        expected_sha256=bundle_sha256,
+    )
+    # Verify the versioned bundle is present with exact byte length before updating the channel pointer.
+    head_hdrs = client.head_object(bucket, bundle_key)
+    got_len = int(head_hdrs.get("content-length", "-1"))
+    if got_len != len(bundle_bytes):
+        raise BackendVerificationError(
+            f"Uploaded bundle size mismatch on S3 HEAD for {bucket}/{bundle_key}: "
+            f"{got_len} != {len(bundle_bytes)}"
+        )
+    # Channel pointer (`feed.json`) is intentionally mutable.
+    client.put_bytes(
+        bucket,
+        feed_key,
+        feed_bytes,
+        content_type="application/json",
+        cache_control=r2_guard.FEED_CACHE_CONTROL,
+    )
+    return bundle_action
 
 
 def _verify_http(url: str, expected_size: int | None = None) -> None:
@@ -287,7 +499,31 @@ def _verify_http(url: str, expected_size: int | None = None) -> None:
                 raise RuntimeError(f"{url}: Content-Length {length!r} != expected {expected_size}")
 
 
-def main(argv: list[str] | None = None, git=None) -> int:
+def check_games_key(board: str, channel: str, image: Path, keys: Path) -> dict | None:
+    """The record of the key that signs this image's Vulkan games, once package-keys.json
+    and the image agree on it. Production refuses a development key; elsewhere it is said."""
+    if board != "fogona":
+        return None
+    try:
+        pinned = ota_bundle.games_key(image.read_bytes())
+    except ValueError as e:
+        raise SystemExit(f"{image}: {e}")
+    record = json.loads(keys.read_text()).get("vulkan_games")
+    if (pinned.hex() if pinned else None) != (record or {}).get("key"):
+        raise SystemExit(f"{keys} and {image} do not agree on the key that signs Vulkan games: use the files of one build")
+    if pinned is None:
+        return None
+    fingerprint = hashlib.sha256(pinned).hexdigest()
+    development = bool(record.get("development")) or fingerprint in sign.DEVELOPMENT_GAMES_KEYS
+    if development and channel == "prod":
+        raise SystemExit(f"Refusing --channel prod: the image runs games signed by a development key ({fingerprint[:16]}). "
+                         "See image/keys/README.md")
+    if development:
+        print(f"Note: this image runs games signed by a development key ({fingerprint[:16]}); production refuses it.", file=sys.stderr)
+    return {"sha256": fingerprint, "source": record.get("source"), "development": development}
+
+
+def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
     p = argparse.ArgumentParser(description="Package, verify, and publish signed VioletOS OTA updates.")
     p.add_argument("--board", default="fogona", choices=("fogona", "moto", "qemu"))
     p.add_argument("--channel", required=True, choices=("rc", "prod", "test"))
@@ -297,10 +533,24 @@ def main(argv: list[str] | None = None, git=None) -> int:
     p.add_argument("--out-dir", type=Path, help="Output directory for .vota and feed.json (default: <build>/ota-<channel>)")
     p.add_argument("--bucket", default=DEFAULT_BUCKET)
     p.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    p.add_argument("--backend", default="auto", choices=("auto", "s3", "cf"),
+                   help="Upload backend: 's3' uses R2 S3 API with atomic If-None-Match: *, 'cf' uses cf CLI, 'auto' picks s3 when endpoint is set")
+    p.add_argument("--endpoint-url", default=os.environ.get("VIOLET_R2_S3_ENDPOINT", ""),
+                   help="R2 S3-compatible endpoint URL (or VIOLET_R2_S3_ENDPOINT)")
+    p.add_argument("--access-key", default=os.environ.get("R2_ACCESS_KEY_ID", ""),
+                   help="R2 S3 access key ID (or R2_ACCESS_KEY_ID)")
+    p.add_argument("--secret-key", default=os.environ.get("R2_SECRET_ACCESS_KEY", ""),
+                   help="R2 S3 secret access key (or R2_SECRET_ACCESS_KEY)")
+    p.add_argument("--session-token", default=os.environ.get("R2_SESSION_TOKEN", ""),
+                   help="Optional S3 session token (or R2_SESSION_TOKEN)")
     p.add_argument("--cf-cwd", type=Path, default=Path.home() / ".gemini/antigravity/scratch/violet-web",
                    help="Fallback directory containing node_modules/.bin/cf when cf is not globally on PATH")
+    p.add_argument("--allow-non-atomic-cf", action="store_true",
+                   help="Explicitly allow non-atomic cf CLI upload on prod/rc (cf r2 objects put lacks If-None-Match: *)")
     p.add_argument("--allow-dev-key", action="store_true",
                    help="Allow developer key (ID 2) on test/rc channels (never allowed on prod)")
+    p.add_argument("--allow-existing-version", action="store_true",
+                   help="Explicitly allow publishing an existing/older system version (e.g. intentional channel rollback)")
     p.add_argument("--publish", action="store_true", help="Upload verified bundle and feed.json to R2")
     p.add_argument("--confirm-prod", action="store_true", help="Required guard alongside --publish for --channel prod")
     args = p.parse_args(argv)
@@ -320,6 +570,20 @@ def main(argv: list[str] | None = None, git=None) -> int:
     # Whoever signs it: a computer can answer the questions of a phone that runs one.
     if args.channel != "test" and ota_bundle.TEST_MARK in image_path.read_bytes():
         raise SystemExit(f"Refusing a test image (VIOLET_TEST_USB_PROMPTS) on --channel {args.channel}: {image_path}")
+
+    # Catch stale same-version or downgrade artifacts before packaging or uploading.
+    if version_git is not None or git is None:
+        check_stale_release_version(
+            version_git,
+            args.board,
+            args.channel,
+            args.version,
+            image_path,
+            allow_existing_version=args.allow_existing_version,
+        )
+    if args.publish and args.channel != "test" and os.environ.get("VIOLET_GAMES_PUBLIC_KEY"):
+        raise SystemExit("VIOLET_GAMES_PUBLIC_KEY is for rehearsals: a published release trusts the committed games key")
+    games = check_games_key(args.board, args.channel, image_path, keys_path)
 
     out_dir = (args.out_dir or (build_dir / f"ota-{args.channel}")).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -370,17 +634,24 @@ def main(argv: list[str] | None = None, git=None) -> int:
         check=True,
     )
 
+    bundle_sha256 = hashlib.sha256(bundle_bytes).hexdigest()
+    feed_bytes = feed_path.read_bytes()
+    backend = ("s3" if args.endpoint_url else "cf") if args.backend == "auto" else args.backend
+
     summary = {
         "board": args.board,
         "channel": args.channel,
         "version": version,
         "key_id": key_id,
+        "games_key": games,
         "image_bytes": image_len,
         "bundle_bytes": len(bundle_bytes),
+        "bundle_sha256": bundle_sha256,
         "bundle_path": str(bundle_path),
         "feed_path": str(feed_path),
         "bundle_url": bundle_url,
         "feed_url": feed_url,
+        "backend": backend,
         "published": False,
     }
 
@@ -390,10 +661,50 @@ def main(argv: list[str] | None = None, git=None) -> int:
         print("Dry-run verified locally. Pass --publish to upload to R2.", file=sys.stderr)
         return 0
 
-    # 4. Atomic publish: upload .vota bundle first, then feed.json last
-    cf_cmd, cf_cwd = _find_cf_cmd(args.cf_cwd)
-    _r2_put(cf_cmd, cf_cwd, args.bucket, bundle_key, bundle_path, "application/octet-stream")
-    _r2_put(cf_cmd, cf_cwd, args.bucket, feed_key, feed_path, "application/json")
+    # 4. Protected atomic publish: protect versioned .vota bundle against overwrite, then update feed.json
+    if backend == "s3":
+        if not args.endpoint_url or not args.access_key or not args.secret_key:
+            raise SystemExit(
+                "S3 backend requires --endpoint-url, --access-key, and --secret-key "
+                "(or VIOLET_R2_S3_ENDPOINT / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY)"
+            )
+        client = S3Client(
+            endpoint_url=args.endpoint_url,
+            access_key=args.access_key,
+            secret_key=args.secret_key,
+            session_token=args.session_token or None,
+        )
+        bundle_action = _publish_s3(
+            client,
+            args.bucket,
+            bundle_key,
+            feed_key,
+            bundle_bytes,
+            bundle_sha256,
+            feed_bytes,
+        )
+    else:
+        if args.channel in ("prod", "rc") and not args.allow_non_atomic_cf:
+            raise SystemExit(
+                f"Refusing non-atomic `cf` CLI publish on --channel {args.channel}: "
+                "`cf r2 objects put` does not support server-side `If-None-Match: *` create-only uploads. "
+                "Configure the R2 S3-compatible endpoint (--endpoint-url / VIOLET_R2_S3_ENDPOINT with "
+                "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY), or pass --allow-non-atomic-cf to acknowledge the race window."
+            )
+        cf_cmd, cf_cwd = _find_cf_cmd(args.cf_cwd)
+        bundle_action = _publish_bundle_cf(
+            cf_cmd,
+            cf_cwd,
+            args.bucket,
+            bundle_key,
+            bundle_path,
+            bundle_bytes,
+            bundle_sha256,
+        )
+        _r2_put(cf_cmd, cf_cwd, args.bucket, feed_key, feed_path, "application/json")
+
+    summary["bundle_action"] = bundle_action
+    summary["feed_action"] = "updated"
 
     # 5. Verify both public HTTPS endpoints respond HTTP 200 with exact size
     _verify_http(bundle_url, expected_size=len(bundle_bytes))

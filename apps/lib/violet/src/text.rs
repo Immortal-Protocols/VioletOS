@@ -53,12 +53,23 @@ pub struct Fonts {
     bold: Rc<Family>,
 }
 
+thread_local! {
+    static FAMILIES: RefCell<HashMap<&'static str, Rc<Family>>> = RefCell::new(HashMap::new());
+}
+
+/// Discard the old scale's bitmaps and widths, retaining parsed outlines and live faces.
+pub(crate) fn clear_sizes() {
+    FAMILIES.with(|all| {
+        for family in all.borrow().values() {
+            family.cache.borrow_mut().clear();
+            family.advances.borrow_mut().clear();
+        }
+    });
+}
+
 /// The family of a named font file, one for the whole application (the Faceplate faces and the
 /// keyboard's fonts are the same files: they were parsed twice), parsed on first use.
 pub(crate) fn family_named(key: &'static str, load: impl Fn() -> std::borrow::Cow<'static, [u8]> + 'static) -> Rc<Family> {
-    thread_local! {
-        static FAMILIES: RefCell<HashMap<&'static str, Rc<Family>>> = RefCell::new(HashMap::new());
-    }
     FAMILIES.with(|all| {
         all.borrow_mut()
             .entry(key)
@@ -191,12 +202,24 @@ impl Face {
         self.family.font().horizontal_line_metrics(self.size).map_or((self.size * 0.8, self.size * 0.2), |m| (m.ascent, -m.descent))
     }
 
+    /// How high a capital is, not rounded.
+    pub fn capital(&self) -> f32 {
+        self.family.font().metrics('H', self.size).bounds.height
+    }
+
     /// Draw s with its baseline at y; returns the x where it ended.
     pub fn draw(&self, c: &mut Canvas, s: &str, x: i32, y: i32, color: Color) -> i32 {
         self.draw_run(c, s, x, y, color, 0.0, false)
     }
 
     pub(crate) fn draw_run(&self, c: &mut Canvas, s: &str, x: i32, y: i32, color: Color, tracking: f32, kern: bool) -> i32 {
+        self.lay_run(c, s, x, y, color, tracking, kern, |c, x, y, row| c.blend_row(x, y, row, color))
+    }
+
+    /// The same line, each row of each of its letters laid down by `lay`: where it begins, and how much of each pixel is letter.
+    /// (`color` is for what comes as a picture, an emoji.)
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lay_run(&self, c: &mut Canvas, s: &str, x: i32, y: i32, color: Color, tracking: f32, kern: bool, mut lay: impl FnMut(&mut Canvas, i32, i32, &[u8])) -> i32 {
         let mut previous = None;
         let mut pen = x as f32;
         let clip = c.clip();
@@ -233,7 +256,7 @@ impl Face {
             let r = crate::canvas::Rect::new(gx, gy, gx + m.width as i32, gy + m.height as i32);
             if r.touches(clip) {
                 for row in 0..m.height {
-                    c.blend_row(gx, gy + row as i32, &g.coverage[row * m.width..(row + 1) * m.width], color);
+                    lay(c, gx, gy + row as i32, &g.coverage[row * m.width..(row + 1) * m.width]);
                 }
             }
             pen += m.advance_width + tracking;
@@ -241,18 +264,63 @@ impl Face {
         pen.round() as i32
     }
 
+    /// Only the units `part` of the line `s` (a unit is a letter or an emoji), each exactly where the whole line has it.
+    pub(crate) fn draw_part(&self, c: &mut Canvas, s: &str, x: i32, y: i32, color: Color, tracking: f32, part: std::ops::Range<usize>) {
+        let (mut previous, mut pen) = (None, x as f32);
+        for (i, unit) in emoji::units(s).enumerate() {
+            if i >= part.end {
+                break;
+            }
+            let ch = match unit {
+                Unit::Emoji(glyph) => {
+                    if part.contains(&i) {
+                        let size = self.size.round() as i32;
+                        emoji::draw(c, glyph, pen.round() as i32, y - (size * 11 / 12), size, color);
+                    }
+                    pen += self.size + tracking;
+                    previous = None;
+                    continue;
+                }
+                Unit::Text(ch) => ch,
+            };
+            if let Some(last) = previous {
+                pen += self.family.font().horizontal_kern(last, ch, self.size).unwrap_or(0.0);
+            }
+            previous = Some(ch);
+            if !part.contains(&i) {
+                pen += self.advance(ch) + tracking;
+                continue;
+            }
+            let g = self.glyph(ch);
+            let m = &g.metrics;
+            let (gx, gy) = ((pen + m.xmin as f32).round() as i32, y - m.ymin - m.height as i32);
+            for row in 0..m.height {
+                c.blend_row(gx, gy + row as i32, &g.coverage[row * m.width..(row + 1) * m.width], color);
+            }
+            pen += m.advance_width + tracking;
+        }
+    }
+
     pub(crate) fn tracked_width(&self, s: &str, tracking: f32) -> f32 {
-        let mut previous = None;
-        emoji::units(s).map(|unit| {
-            match unit {
+        let mut wide = 0.0;
+        self.steps(s, tracking, |_, to| wide = to);
+        wide
+    }
+
+    /// Where each letter of a line ends, one after the other: its place in the text, and how far along the line that is.
+    pub(crate) fn steps(&self, s: &str, tracking: f32, mut each: impl FnMut(usize, f32)) {
+        let (mut previous, mut wide) = (None, 0.0);
+        for (end, unit) in emoji::units_to(s) {
+            wide += match unit {
                 Unit::Emoji(_) => { previous = None; self.size + tracking }
                 Unit::Text(ch) => {
                     let kern = previous.and_then(|last| self.family.font().horizontal_kern(last, ch, self.size)).unwrap_or(0.0);
                     previous = Some(ch);
                     self.advance(ch) + tracking + kern
                 }
-            }
-        }).sum()
+            };
+            each(end, wide);
+        }
     }
 
     pub fn width(&self, s: &str) -> i32 {
@@ -287,6 +355,24 @@ impl Face {
 mod tests {
     use super::*;
     use crate::Rect;
+
+    #[test]
+    fn switching_text_size_drops_glyphs_and_widths_but_keeps_the_parsed_family() {
+        use crate::faceplate::look::{hold_worn, settings_from, wear, Settings};
+        let _held = hold_worn();
+        wear(Settings::default());
+        let face = Fonts::faceplate().regular(30.0);
+        let glyph = Rc::downgrade(&face.glyph('A'));
+        let parsed = face.family.font();
+        wear(settings_from(&[("typeScale", "100%")]));
+        assert!(glyph.upgrade().is_some(), "an equivalent size keeps cached text");
+        assert!(!face.family.advances.borrow().is_empty());
+        wear(settings_from(&[("typeScale", "125%")]));
+        assert!(glyph.upgrade().is_none());
+        assert!(face.family.advances.borrow().is_empty());
+        assert!(std::ptr::eq(parsed, face.family.font()));
+        wear(Settings::default());
+    }
 
     #[test]
     fn color_sequences_have_one_advance_and_respect_the_clip() {

@@ -19,12 +19,7 @@ const CONSENT_POLL_MS: u64 = 200;
 /// The answer to one phone command.
 pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, connected: impl Fn() -> bool) -> Value {
     match action {
-        "screenshot_display" => screenshot_display(shot, pairing, connected),
-        "screenshot" if args["mode"].as_str() == Some("display") => screenshot_display(shot, pairing, connected),
-        "screenshot" => {
-            let mode = args["mode"].as_str().unwrap_or("app");
-            screenshot(shot, mode)
-        }
+        "screenshot_display" | "screenshot" => screenshot_display(shot, pairing, connected),
         "screen_share_stop" => {
             let r = violet::sys("screen-share stop");
             if r.starts_with("ok") {
@@ -48,12 +43,12 @@ pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, co
             if !crate::secure_name(name) && name != "agent" {
                 return json!({"status": "rejected", "reason": "not an app name"});
             }
-            let r = violet::sys(&format!("open /apps/{name}"));
+            let r = violet::sys(&format!("open /apps/{name} explicit"));
             if !r.starts_with("ok") {
                 return json!({"status": "failed", "reason": r.trim_start_matches("error ").trim()});
             }
             std::thread::sleep(Duration::from_millis(900));
-            json!({"status": "opened", "observation": screenshot(shot, "app")})
+            json!({"status": "opened", "observation": screenshot_display(shot, pairing, connected)})
         }
         "home" => {
             violet::sys("home");
@@ -94,13 +89,62 @@ pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, co
     }
 }
 
+/// Bridge structured owner requests without letting a remote string become a
+/// different Runtime command. Payloads are opaque hex (or "-" for empty).
+pub fn app_api(args: &Value, connected: impl Fn() -> bool) -> Value {
+    if !connected() {
+        return json!({"status": "offline"});
+    }
+    let invalid = || json!({"status": "failed", "errorCode": "invalid_request"});
+    let id = || args["id"].as_u64();
+    let verb = args["verb"].as_str();
+    let line = match verb {
+        Some("discover") => "app-api discover".to_string(),
+        Some("call") => {
+            let (Some(pid), Some(method), Some(payload)) = (
+                args["pid"].as_u64().and_then(|n| u32::try_from(n).ok()),
+                args["method"].as_str(), args["payload"].as_str(),
+            ) else { return invalid() };
+            if method.is_empty() || method.len() > 32
+                || !method.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || !(payload == "-" || (!payload.is_empty() && payload.len() <= 2048
+                    && payload.len() % 2 == 0 && payload.bytes().all(|b| b.is_ascii_hexdigit()))) {
+                return invalid();
+            }
+            format!("app-api call {pid} {method} {payload}")
+        }
+        Some("result") => match id() { Some(id) => format!("app-api result {id}"), _ => return invalid() },
+        Some("cancel") => match id() { Some(id) => format!("app-api cancel {id}"), _ => return invalid() },
+        _ => return invalid(),
+    };
+    let answer = violet::sys(&line);
+    let (status, rest) = answer.split_once(' ').unwrap_or((&answer, ""));
+    match status {
+        "ok" if verb == Some("discover") => {
+            let mut fields = rest.split_whitespace();
+            let (Some(pid), Some(app)) = (fields.next().and_then(|s| s.parse::<u32>().ok()), fields.next()) else {
+                return json!({"status": "failed", "errorCode": "invalid_response"});
+            };
+            json!({"status": "ok", "pid": pid, "app": app, "methods": fields.collect::<Vec<_>>()})
+        }
+        "ok" if verb == Some("call") => match rest.parse::<u64>() {
+            Ok(id) => json!({"status": "ok", "id": id}),
+            Err(_) => json!({"status": "failed", "errorCode": "invalid_response"}),
+        },
+        "ok" if verb == Some("result") => json!({"status": "ok", "payload": rest}),
+        "ok" => json!({"status": "ok"}),
+        "pending" => json!({"status": "pending"}),
+        _ => json!({"status": "failed", "errorCode": rest}),
+    }
+}
+
 /// Map a `/dev/violet/sys` screenshot refusal to a structured protocol response.
 fn screenshot_error(raw: &str) -> Value {
     let code = raw.trim().strip_prefix("error ").unwrap_or(raw.trim());
     match code {
         "credential_active" => json!({"status": "restricted", "errorCode": code, "reason": "Finish or cancel credential entry or Bluetooth pairing before sharing."}),
         "display_busy" => json!({"status": "unavailable", "errorCode": code, "reason": "The display is off or changing. Try again with the screen awake and steady."}),
-        "denied" => json!({"status": "denied", "errorCode": "consent_denied", "reason": "Screen sharing was declined on the phone."}),
+        "denied" => json!({"status": "denied", "errorCode": "consent_denied", "reason": "Screen access is turned off on the phone."}),
         "consent_required" | "pending" => json!({"status": "consent_required", "errorCode": "consent_timeout", "reason": "Approve the screen-sharing prompt on your phone and try again."}),
         "sensitive_ui" => json!({"status": "restricted", "errorCode": "sensitive_ui", "reason": "Sensitive system screens cannot be shared."}),
         "wrong_app" => json!({"status": "restricted", "errorCode": "wrong_app", "reason": "Screen sharing is limited to the authorized app. Switch back to that app or stop sharing first."}),
@@ -137,19 +181,6 @@ fn encode_png_bounded(w: u32, h: u32, rgb: &[u8]) -> (u32, u32, Vec<u8>) {
     (nw, nh, png(nw, nh, &small))
 }
 
-/// What the explicitly authorized foreground app shows, as a PNG at half size.
-fn screenshot(shot: &mut u64, mode: &str) -> Value {
-    let cmd = if mode == "once" { "screenshot once" } else { "screenshot" };
-    let mut r = violet::sys(cmd);
-    let mut polls = 0;
-    while matches!(r.trim(), "error consent_required" | "error pending") && polls < CONSENT_WAIT_POLLS {
-        std::thread::sleep(Duration::from_millis(CONSENT_POLL_MS));
-        r = violet::sys(cmd);
-        polls += 1;
-    }
-    read_screenshot(shot, &r, "/tmp/.agent-screen")
-}
-
 fn screenshot_display(shot: &mut u64, pairing: Option<&str>, connected: impl Fn() -> bool) -> Value {
     const PATH: &str = "/tmp/.agent-display";
     static CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -172,8 +203,10 @@ fn screenshot_display(shot: &mut u64, pairing: Option<&str>, connected: impl Fn(
         return screenshot_error(&begin);
     };
     let cmd = format!("screenshot display {id}");
-    for _ in 0..CONSENT_WAIT_POLLS {
-        std::thread::sleep(Duration::from_millis(CONSENT_POLL_MS));
+    for poll in 0..=CONSENT_WAIT_POLLS {
+        if poll > 0 {
+            std::thread::sleep(Duration::from_millis(CONSENT_POLL_MS));
+        }
         if !connected() {
             break;
         }
@@ -197,10 +230,18 @@ fn screenshot_display(shot: &mut u64, pairing: Option<&str>, connected: impl Fn(
 
 /// Recheck the grant at the point the main loop hands the result to the paired link.
 pub fn release_display(result: &mut Value) {
+    release_display_with(result, |id| violet::sys(&format!("screen-access release {id}")) == "ok");
+}
+
+fn release_display_with(result: &mut Value, mut check: impl FnMut(u64) -> bool) {
     if let Some(id) = result.as_object_mut().and_then(|fields| fields.remove("releaseTicket")).and_then(|v| v.as_u64()) {
-        if violet::sys(&format!("screen-access release {id}")) != "ok" {
+        if !check(id) {
             *result = screenshot_error("error revoked");
+            return;
         }
+    }
+    if let Some(obs) = result.as_object_mut().and_then(|fields| fields.get_mut("observation")) {
+        release_display_with(obs, check);
     }
 }
 
@@ -307,6 +348,22 @@ pub fn base64(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::app_api;
+    use serde_json::json;
+
+    #[test]
+    fn app_api_rejects_disconnected_and_malformed_owner_requests() {
+        assert_eq!(app_api(&json!({"verb": "discover"}), || false)["status"], "offline");
+        for args in [
+            json!({"verb": "call", "pid": 1, "method": "read\nlock", "payload": "-"}),
+            json!({"verb": "call", "pid": 1, "method": "read", "payload": "00 11"}),
+            json!({"verb": "call", "pid": 1, "method": "read", "payload": "f"}),
+            json!({"verb": "result", "id": "1"}),
+        ] {
+            assert_eq!(app_api(&args, || true)["errorCode"], "invalid_request");
+        }
+    }
+
     #[test]
     fn base64_matches_the_standard() {
         assert_eq!(super::base64(b"Rose"), "Um9zZQ==");
@@ -336,5 +393,22 @@ mod tests {
         let rgb = vec![10u8; 4 * 6 * 3];
         let (w, h, out) = super::downsample2(4, 6, &rgb);
         assert_eq!((w, h, out.len()), (2, 3, 2 * 3 * 3));
+    }
+    #[test]
+    fn release_display_rechecks_top_level_and_nested_open_app_observation() {
+        let mut top = serde_json::json!({"status": "ok", "releaseTicket": 7});
+        super::release_display_with(&mut top, |id| id == 7);
+        assert_eq!(top["status"], "ok");
+        assert!(top.get("releaseTicket").is_none());
+
+        let mut nested = serde_json::json!({
+            "status": "opened",
+            "observation": {"status": "ok", "releaseTicket": 9, "imageBase64": "AA=="}
+        });
+        super::release_display_with(&mut nested, |_| false);
+        assert_eq!(nested["status"], "opened");
+        assert_eq!(nested["observation"]["status"], "revoked");
+        assert!(nested["observation"].get("imageBase64").is_none());
+        assert!(nested["observation"].get("releaseTicket").is_none());
     }
 }

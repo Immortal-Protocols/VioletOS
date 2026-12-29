@@ -3,6 +3,12 @@
 #
 #   tests/integration/run.sh [test-name-filter] [options of the test binary]
 #
+# INTEGRATION_CFG adds --cfg flags to both builds. The mesh draws of a Vulkan
+# image (scenarios/gpu_joined.rs, gpu_parked.rs) are in the 64 KiB build, and
+# in the 4 KiB one, which ships, only with
+#   INTEGRATION_CFG="fogona_vulkan" (or as the W4 image, "fogona_vulkan
+#   fogona_gpu_governor fogona_gpu_rate_diag gpu_async_meter")
+#
 # One rustc invocation builds tests/integration/main.rs, which pulls the
 # shipped sources in by path. It is built twice, in parallel: with the 4 KiB
 # pages runtime/open/sys.rs ships, and with `--cfg page64` for the 64 KiB
@@ -34,19 +40,23 @@ VIOLET_SYSTEM_VERSION=4 VIOLET_PACKAGE_KEYS_RS="$abs_out/fixtures/package_keys.r
   HOST_RUSTC="$RUSTC" "$PYTHON" tools/run_unit_tests.py --cas-rustc "$out/libviolet_verify.rlib" -- \
   --edition=2021 -O --crate-type=rlib --crate-name violet_verify system/package-manager/verify.rs \
   -L "$out" -l static=packagecrypto  # its own link to BearSSL, so a linker that minds the order (GNU ld) finds it after the rlib
+cfgs=()
+for c in ${INTEGRATION_CFG:-}; do cfgs+=(--cfg "$c"); done
 build() {
   local dest="$1"
   shift
   VIOLET_PACKAGE_KEYS_RS="$abs_out/fixtures/package_keys.rs" \
     HOST_RUSTC="$RUSTC" "$PYTHON" tools/run_unit_tests.py --cas-rustc "$dest" -- \
-    --edition=2021 --test -O "$@" tests/integration/main.rs -L "$out" \
+    --edition=2021 --test -O ${cfgs[@]+"${cfgs[@]}"} "$@" tests/integration/main.rs -L "$out" \
     -l static=packagecrypto -l static=btcrypto -l static=wifitls -l static=watchdoggate \
     -l static=fogonausb --extern violet_verify="$out/libviolet_verify.rlib"
 }
 build "$out/integration" &
 small=$!
 # The 64 KiB build also turns on the serve loop's meter (runtime/open/meter.rs), so both forms build and its report is tested.
-build "$out/integration-page64" --cfg page64 --cfg loop_meter &
+# It is also a Vulkan image's (scenarios/gpu_joined.rs, gpu_parked.rs), so those run on every `make test-unit`.
+build "$out/integration-page64" --cfg page64 --cfg loop_meter --cfg fogona_vulkan --cfg fogona_gpu_governor \
+  --cfg fogona_gpu_rate_diag --cfg gpu_async_meter &
 large=$!
 status=0
 wait "$small" || status=1

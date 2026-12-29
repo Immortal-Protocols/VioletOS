@@ -156,6 +156,15 @@ impl PreparedRelease {
     pub fn requires_migration_approval(&self) -> bool { self.predecessor.is_some() }
 }
 
+/// Read-only handle to a mounted, verified, bounded VBDL1 bundle for Phone Twin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TwinBundleRef {
+    pub first_sector: u32,
+    pub len: u32,
+    pub time: u32,
+    pub hash: [u8; 32],
+}
+
 #[derive(Default)]
 pub struct Store {
     /// Sectors in the extent; 0 when there is none (no Storage, or a small disk).
@@ -168,6 +177,9 @@ pub struct Store {
     pub entries: Vec<Entry>,
     /// A read or unrecognized directory must never be interpreted as free space.
     write_blocked: bool,
+    /// The app that was deleted last and may come back (`keep`): its place is
+    /// given to another one only when there is no other room (`place`).
+    kept: Option<Entry>,
     upload: Option<BundleUpload>,
     /// Large sealed bundles found at start whose bytes are still being hashed
     /// (`verify_step`): in `entries`, so nothing is placed over them, but not
@@ -590,9 +602,21 @@ impl Store {
                 store.entries.push(e);
                 continue;
             }
-            // Reserved whole: read into a growing vector, a 5 MB package
-            // leaves the blocks it outgrew between it and the free space,
-            // and the block its unpacking needs is no longer there.
+            // Reserve old app extents so Settings can remove them or a bundle
+            // can replace them. Never mount a legacy executable or inflate it.
+            if !is_package(&head) {
+                let mut e = e;
+                if !tagged {
+                    let Some((digest, crc)) = hash_extent(m, e.first, e.len) else { continue };
+                    if crc != e.crc { continue; }
+                    e.hash = digest;
+                }
+                kept.push(e.clone());
+                log!("installed apps: {} needs reinstall as a bundle", e.name);
+                store.entries.push(e);
+                continue;
+            }
+            // System packages (e.g. the Python runtime) are not apps.
             let mut data = Vec::new();
             if data.try_reserve_exact(sectors as usize * 512).is_err() {
                 log!("installed apps: not enough memory to read {}", e.name);
@@ -617,32 +641,14 @@ impl Store {
                 e.hash = super::sha256(&data);
             }
             kept.push(e.clone());
-            if is_package(&data) {
-                match unpack(fs, &data) {
-                    Ok(n) => log!("installed apps: package {} ({} files)", e.name, n),
-                    Err(why) => {
-                        log!("installed apps: package {}: {}", e.name, why);
-                        continue;
-                    }
-                }
-                e.package = true;
-            } else {
-                let decoded = if is_compressed(&data) { expand(&data) } else { Ok(data) };
-                let program = match decoded {
-                    Ok(p) => p,
-                    Err(why) => {
-                        log!("installed apps: {}: {}", e.name, why);
-                        continue;
-                    }
-                };
-                // Its manifest goes to the policy (manifest.rs); /apps/NAME is the program.
-                let (manifest, program) = unwrap_manifest(program);
-                e.manifest = manifest;
-                let path = app_path(&e.name);
-                if let Some(f) = fs.writable(&path, true, true, 0) {
-                    *f = program;
+            match unpack(fs, &data) {
+                Ok(n) => log!("installed apps: package {} ({} files)", e.name, n),
+                Err(why) => {
+                    log!("installed apps: package {}: {}", e.name, why);
+                    continue;
                 }
             }
+            e.package = true;
             store.entries.push(e);
         }
         for mut e in protected {
@@ -698,7 +704,7 @@ impl Store {
         if let Some(img) = fs.image_contents(TITLES).and_then(|d| core::str::from_utf8(d).ok()) {
             push_from(img, &mut text, true);
         }
-        for e in self.entries.iter().filter(|e| !e.package) {
+        for e in self.entries.iter().filter(|e| e.bundle && !e.package) {
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -762,6 +768,13 @@ impl Store {
         if let Some(upload) = &self.upload {
             used.push((upload.first, upload.first + upload.total_len.div_ceil(512)));
         }
+        // The app that was deleted last keeps its place as long as there is another.
+        let kept = self.kept.as_ref().map(|e| (e.first, e.first + e.len.div_ceil(512)));
+        self.free_run(&used, kept, sectors).or_else(|| kept.and_then(|_| self.free_run(&used, None, sectors)))
+    }
+    fn free_run(&self, used: &[(u32, u32)], kept: Option<(u32, u32)>, sectors: u32) -> Option<u32> {
+        let mut used = used.to_vec();
+        used.extend(kept);
         super::sort::small(&mut used);
         let mut at = FIRST_DATA;
         for (a, b) in used {
@@ -771,6 +784,67 @@ impl Store {
             at = at.max(b);
         }
         (at + sectors <= self.sectors).then_some(at)
+    }
+
+    /// Before app `name` is removed: it may come back (`bring_back`) until
+    /// `let_go`. The number of the directory that will be the first without
+    /// it; None: it cannot come back (a package, whose files stay unpacked;
+    /// an app with credentials, whose data has to be erased first; none).
+    pub fn keep(&mut self, name: &str) -> Option<u32> {
+        self.kept = self.entries.iter().find(|e| e.name == name && !e.package && e.protected.is_none() && name != PROTECTION_ENTRY).cloned();
+        self.kept.as_ref().and_then(|_| self.generation.checked_add(1))
+    }
+    /// The app that might have come back does not: its place is free.
+    pub fn let_go(&mut self) {
+        self.kept = None;
+    }
+    /// Did app `name` go, with directory `generation` as the first without
+    /// it? False: the power went before that directory was written, or the
+    /// app is there again. None: no directory could be read, so nobody knows.
+    pub fn went(&self, name: &str, generation: u32) -> Option<bool> {
+        (!self.write_blocked && self.table.0 != 0).then(|| self.generation >= generation && !self.has(name))
+    }
+    pub fn has(&self, name: &str) -> bool {
+        self.entries.iter().any(|e| e.name == name)
+    }
+
+    /// Put the app `keep` and `remove` took away back, as it was: its bytes
+    /// are read and checked before the directory names it again, since its
+    /// place may have been needed.
+    #[inline(never)]
+    pub fn bring_back(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str) -> Result<(), &'static str> {
+        const GONE: &str = "it cannot be taken back any more";
+        let entry = self.kept.as_ref().filter(|e| e.name == name).cloned().ok_or(GONE)?;
+        if self.write_blocked { return Err("app directory unavailable or incompatible; retry after restart"); }
+        if self.has(name) || fs.has_image_app(name) || fs.stat(&app_path(name)).is_some() || self.upload.as_ref().is_some_and(|u| u.name == name) {
+            return Err("name already in use");
+        }
+        if self.entries.len() >= ENTRIES {
+            return Err("too many installed apps");
+        }
+        let back = if entry.bundle {
+            let mut head = Vec::new();
+            if !m.read(entry.first, 1, &mut head) { return Err(GONE); }
+            let header = super::bundle::parse_header(&head).ok().filter(|h| h.total_size == entry.len).ok_or(GONE)?;
+            // (a chunked one is held to its metadata's hash, and its chunks as they are read)
+            if !header.chunked() && hash_extent(m, entry.first, entry.len).map(|h| h.0) != Some(entry.hash) {
+                return Err(GONE);
+            }
+            let end = header.metadata_end().ok_or(GONE)?;
+            let (bytes, meta) = read_bundle_meta(m, entry.first, end, header.chunked().then_some(&entry.hash)).map_err(|_| GONE)?;
+            Some((meta, bytes))
+        } else {
+            // One of before the bundles is in the list to be removed, and nothing of it is run or read into memory (`load`).
+            if hash_extent(m, entry.first, entry.len).map(|h| h.0) != Some(entry.hash) { return Err(GONE); }
+            None
+        };
+        self.upsert_entry(m, entry.clone())?;
+        self.kept = None;
+        if let Some((meta, bytes)) = back {
+            mount_bundle(fs, name, entry.first, &meta, &bytes);
+        }
+        self.titles(fs, None);
+        Ok(())
     }
 
     /// Commit the agent's staged program, then publish it at /apps/NAME. The
@@ -785,7 +859,7 @@ impl Store {
         self.commit_program(fs, m, name, title, time, &mut data, None)
     }
 
-    /// Persist a raw program (ELF or `#!` script) directly from a staged byte buffer
+    /// Persist a bundle or system package directly from a staged byte buffer
     /// into the app store on `userdata` and mount it at `/apps/<name>`.
     pub fn install_bytes(
         &mut self,
@@ -846,7 +920,7 @@ impl Store {
             if entry.package {
                 return Err("cannot replace package");
             }
-            if entry.hash == hash && !entry.bundle {
+            if entry.bundle && entry.hash == hash {
                 return Ok(false);
             }
             if !allow_replace {
@@ -921,8 +995,8 @@ impl Store {
         } else {
             None
         };
-        let program = if bundle {
-            None
+        let (manifest, entrypoint) = if let Some(meta) = &bundle_meta {
+            (meta.manifest.clone(), meta.entrypoint.clone())
         } else if package {
             // Unpacked first: a package that does not unpack is never stored. One
             // that replaces a package but finds no room to unpack is stored if its
@@ -932,23 +1006,9 @@ impl Store {
                 Err(NO_MEMORY) if replaces_package && package_whole(data) => after_restart = true,
                 Err(why) => return Err(why),
             }
-            None
-        } else if is_compressed(data) {
-            Some(expand(data)?)
+            (String::new(), String::new())
         } else {
-            None
-        };
-        // A damaged manifest is refused here, before anything is stored.
-        let (manifest, entrypoint, program_len) = if let Some(meta) = &bundle_meta {
-            (meta.manifest.clone(), meta.entrypoint.clone(), 0)
-        } else if package {
-            (String::new(), String::new(), 0)
-        } else {
-            let (manifest, body) = super::policy::envelope(program.as_deref().unwrap_or(data));
-            if manifest == Some("") && body.is_empty() {
-                return Err("damaged manifest");
-            }
-            (String::from(manifest.unwrap_or("")), String::new(), body.len())
+            return Err("app bundle required");
         };
         if !m.write(first, data) || !m.flush() {
             return Err("write failed");
@@ -966,20 +1026,8 @@ impl Store {
         if let Some(meta) = bundle_meta {
             let _ = fs.unlink(&path, false);
             mount_bundle(fs, name, first, &meta, data.get(..seal_end).unwrap_or(&[]));
-        } else if package {
-            if replacing_bundle {
-                unmount_bundle(fs, name);
-            }
-            let _ = fs.unlink(&path, false);
-        } else {
-            if replacing_bundle {
-                unmount_bundle(fs, name);
-            }
-            if let Some(file) = fs.writable(&path, true, true, time) {
-                *file = program.unwrap_or_else(|| core::mem::take(data));
-                file.truncate(program_len);
-                file.shrink_to_fit();
-            }
+        } else if replacing_bundle {
+            unmount_bundle(fs, name);
         }
         self.titles(fs, None);
         Ok((bytes, after_restart))
@@ -1478,6 +1526,72 @@ impl Store {
 
     /// "name<TAB>bytes<TAB>title" lines (bytes as stored), then ".free<TAB>bytes<TAB>"
     /// with the room left for programs.
+    /// Look up a mounted, verified, bounded VBDL1 app bundle eligible for Phone Twin.
+    /// Excludes system packages, pending/unmounted bundles, oversized bundles (> 16 MiB),
+    /// unmounted/replaced chunked extents, and non-mirrorable paths.
+    pub fn twin_bundle(&self, name: &str, fs: &Fs) -> Option<TwinBundleRef> {
+        if !super::twin::is_mirrorable_bundle_name(name) {
+            return None;
+        }
+        if self.pending.iter().any(|p| p.name == name) {
+            return None;
+        }
+        let e = self.entries.iter().find(|e| e.name == name)?;
+        if e.package || !e.bundle || e.len == 0 || e.len > super::twin::MAX_TWIN_BUNDLE_BYTES {
+            return None;
+        }
+        if super::bundle::sealed::gone(e.first) {
+            return None;
+        }
+        let path = app_path(name);
+        if !fs.stat(&path).is_some_and(|st| st.mode & super::fs::S_IFMT == super::fs::S_IFDIR) {
+            return None;
+        }
+        Some(TwinBundleRef { first_sector: e.first, len: e.len, time: e.time, hash: e.hash })
+    }
+
+    /// Read a verified slice of the original VBDL1 archive bytes for a mounted bundle.
+    /// For chunked bundles, metadata comes from the SHA-256-verified in-memory prefix and
+    /// every 64 KiB payload chunk is verified against the sealed chunk table on read.
+    pub fn read_bundle_archive_slice(
+        m: &mut dyn Medium,
+        first_sector: u32,
+        total_len: u32,
+        offset: u64,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        if total_len == 0 || total_len > super::twin::MAX_TWIN_BUNDLE_BYTES {
+            return None;
+        }
+        let total = u64::from(total_len);
+        if offset > total {
+            return None;
+        }
+        if offset == total || len == 0 {
+            return Some(Vec::new());
+        }
+        if super::bundle::sealed::gone(first_sector) {
+            return None;
+        }
+        let want = (total - offset).min(len as u64).min(super::twin::MAX_TWIN_BUNDLE_READ_BYTES as u64) as usize;
+        if let Some((_meta_len, payload_start)) = super::bundle::sealed::meta_info(first_sector) {
+            let ps = u64::from(payload_start);
+            if offset < ps {
+                let meta_want = want.min((ps - offset) as usize);
+                let mut out = super::bundle::sealed::read_meta_slice(first_sector, offset, meta_want)?;
+                let rem = want - out.len();
+                if rem > 0 {
+                    let backing = super::fs::BundleBacking { first_sector, offset: 0, len: total_len, mode: super::fs::S_IFREG | 0o444 };
+                    let tail = read_bundle_slice(m, &backing, ps, rem)?;
+                    out.extend_from_slice(&tail);
+                }
+                return Some(out);
+            }
+        }
+        let backing = super::fs::BundleBacking { first_sector, offset: 0, len: total_len, mode: super::fs::S_IFREG | 0o444 };
+        read_bundle_slice(m, &backing, offset, want)
+    }
+
     pub fn list(&self) -> String {
         let mut s = String::new();
         for e in &self.entries {
@@ -1493,12 +1607,17 @@ impl Store {
             }
             s.push('\n');
         }
-        let used: u32 = self.entries.iter().map(|e| (e.len + 511) / 512).sum::<u32>() + self.table.1;
-        let free = self.sectors.saturating_sub(FIRST_DATA).saturating_sub(used);
         s.push_str(".free\t");
-        push_u64(&mut s, u64::from(free) * 512);
+        push_u64(&mut s, self.room().1);
         s.push_str("\t\n");
         s
+    }
+
+    /// The place for programs and what of it is left, in bytes.
+    pub fn room(&self) -> (u64, u64) {
+        let used: u32 = self.entries.iter().map(|e| (e.len + 511) / 512).sum::<u32>() + self.table.1;
+        let all = self.sectors.saturating_sub(FIRST_DATA);
+        (u64::from(all) * 512, u64::from(all.saturating_sub(used)) * 512)
     }
 }
 
@@ -1701,31 +1820,6 @@ pub fn read_bundle_slice(
         sec_done += n;
     }
     Some(out)
-}
-
-pub fn is_compressed(data: &[u8]) -> bool {
-    data.len() > 8 && &data[..4] == b"VZ1\0"
-}
-
-/// Inflate a stored VZ1 program.
-fn expand(data: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let len = word(data, 4) as usize;
-    if len > MAX_PROGRAM * 2 {
-        return Err("compressed program too large");
-    }
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| "not enough memory to expand program")?;
-    out.resize(len, 0);
-    let n = super::inflate::inflate_into(&data[8..], &mut out)?;
-    if n != len {
-        return Err("compressed program damaged");
-    }
-    Ok(out)
-}
-
-/// Split an Agent-built program's manifest off it (policy.rs `split_manifest`, host-tested).
-fn unwrap_manifest(program: Vec<u8>) -> (String, Vec<u8>) {
-    super::policy::split_manifest(program)
 }
 
 pub fn is_package(data: &[u8]) -> bool {

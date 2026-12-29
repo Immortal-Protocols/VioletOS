@@ -219,7 +219,8 @@ static int enable_gpucc_pll0_320mhz(void) {
     const uint64_t pll = FG_GPU_GPUCC_PA;
     uint32_t cfa = (r32(pll + 0x1cu) >> 16) & 1u;
     uint32_t lock_bit = cfa ? (1u << 29) : (1u << 31);
-    if ((r32(pll + 0x00u) & lock_bit) == 0u) {
+    /* Locked is not enough: a reset that kept the PLL may have kept a governor's step. */
+    if ((r32(pll + 0x00u) & lock_bit) == 0u || r32(pll + 0x04u) != 0x21u || r32(pll + 0x08u) != 0x5555u) {
         w32(pll + 0x04u, 0x21u);        /* L_VAL = 33 */
         w32(pll + 0x08u, 0x5555u);      /* ALPHA_VAL -> 19.2 * 33.333 = 640 MHz */
         w32(pll + 0x10u, 0x08200800u);  /* CONFIG_CTL */
@@ -364,9 +365,15 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
     l1[3] = (uint64_t)GPU_PT_L2_GPU_PA | 3ull;
 
     /* 2 MiB block descriptor: bits[1:0]=01 (block), AttrIdx=0 (NC), AP=01 (RW), SH=3 (IS), AF=1. */
-    const uint64_t blk_rw  = 0x741ull;
-    const uint64_t page_rw = 0x743ull; /* L3 4 KiB page: AP=01 (RW, NC) */
-    const uint64_t page_rx = 0x7c3ull; /* L3 4 KiB page: AP=11 (RO+X for both PNU=1 & PNU=0) */
+    /* Distinct ASIDs for system graphics and the dev game queue. */
+#ifdef FOGONA_VULKAN
+    const uint64_t ng = 1ull << 11;
+#else
+    const uint64_t ng = 0;
+#endif
+    const uint64_t blk_rw  = 0x741ull | ng;
+    const uint64_t page_rw = 0x743ull | ng; /* L3 4 KiB page: AP=01 (RW, NC) */
+    const uint64_t page_rx = 0x7c3ull | ng; /* L3 4 KiB page: AP=11 (RO+X for both PNU=1 & PNU=0) */
     const uint32_t fb_l2_idx = (0x5c000000u >> 21) & 511u; /* 0x0e0 */
     for (uint32_t b = 0; b < 6u; ++b) {
         uint64_t pa = 0x5c000000ull + ((uint64_t)b << 21);
@@ -379,9 +386,11 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
     }
     const uint32_t gpu_l2_idx = (0xf1000000u >> 21) & 511u; /* 0x188 */
     l2_gpu[gpu_l2_idx] = (uint64_t)GPU_PT_L3_GPU0_PA | 3ull;
-    for (uint32_t p = 0; p < 512u; ++p) {
+    /* Leave p = 0..15 (0xf1000000..0xf100ffff, CB0's own SMMU L1/L2/L3 page tables!)
+     * UNMAPPED (0) so GPU DMA can never modify SMMU translation tables. */
+    for (uint32_t p = 16u; p < 512u; ++p) {
         uint64_t pa = 0xf1000000ull + ((uint64_t)p << 12);
-        /* 0xf1010000..0xf101ffff (SQE) and 0xf1040000..0xf11fffff (shaders) are RO+X. */
+        /* 0xf1010000..0xf101ffff (SQE) and 0xf1040000..0xf11fffff (shaders + built-in RO tex) are RO+X. */
         uint64_t attr = ((p >= 16u && p < 32u) || p >= 64u) ? page_rx : page_rw;
         l3_gpu0[p] = pa | attr;
     }
@@ -389,8 +398,15 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
         /* 0xf2000000..0xf2bfffff is the Fingerprint service's TA and SHMBridge
          * (fogona_supervisor.h FG_PA_FP_TA, FG_PA_FP_SHM): the GPU has no mapping of it. */
         if (b >= 8u && b < 14u) continue;
+#ifdef FOGONA_VULKAN
+        /* No system GPU alias to private scratch, seed pages, tables or private app code. */
+        if (b >= 14u && b < 18u) continue;
+#endif
         uint64_t pa = 0xf1000000ull + ((uint64_t)b << 21);
-        l2_gpu[gpu_l2_idx + b] = pa | blk_rw;
+        /* Client 3D pool (0xf2c00000..0xf3ffffff, b >= 14) is strictly non-executable (UXN|PXN):
+         * all shaders live in immutable RO+X 0xf1040000..0xf11fffff. */
+        uint64_t xn = (b >= 14u) ? (3ull << 53) : 0ull;
+        l2_gpu[gpu_l2_idx + b] = pa | xn | blk_rw;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 
@@ -530,6 +546,10 @@ static void poison_surface_samples(uint64_t surf_pa) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+#ifdef FOGONA_TURNIP_QUALIFY
+#include "../../../tools/vulkan/record/qualify.h"
+#endif
+
 void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     volatile struct FgGpuHandoff *ho = (volatile struct FgGpuHandoff *)(uintptr_t)FG_GPU_HANDOFF_PA;
     mem_zero_words(FG_GPU_HANDOFF_PA, 4096u);
@@ -634,11 +654,11 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     gpu_w32(A6XX_TPL1_NC_MODE_CNTL,    0x0000000bu);
     gpu_w32(A6XX_SP_NC_MODE_CNTL,      0x0000000bu);
 
-    /* Perf counters + hang detector + masked IRQs (polling in loader). */
+    /* Perf counters + hang detector (0x401fffff Linux A6xx std) + masked IRQs (polling in loader). */
     gpu_w32(A6XX_RBBM_PERFCTR_CNTL,          0x1u);
     gpu_w32(A6XX_RBBM_PERFCTR_GPU_BUSY_MASK, 0xffffffffu);
     gpu_w32(A6XX_CP_PERFCTR_CP_SEL_0,        0x0u);
-    gpu_w32(A6XX_RBBM_INTERFACE_HANG_INT_CTL, 0x4003ffffu);
+    gpu_w32(A6XX_RBBM_INTERFACE_HANG_INT_CTL, 0x401fffffu);
     gpu_w32(A6XX_RBBM_INT_0_MASK,            0x0u);
 
     /* 6. Stage SQE microcode (strip 4-byte file header -> 32,500 B) and initialize RB0. */
@@ -1343,6 +1363,47 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
         goto fail;
     }
 
+#ifdef FOGONA_TURNIP_QUALIFY
+    if (!turnip_check(&rb, 0, logx) || !turnip_check(&rb, 1, logx)) {
+        log_smmu_fault_if_any(logx);
+        ho->gpu_sqe_ok = 0;
+        err = 0x0901u;
+        detail = gpu_r32(A6XX_RBBM_STATUS);
+        goto fail;
+    }
+    ho->gpu_rptr_wptr = (gpu_r32(A6XX_CP_RB_RPTR) << 16) | (rb.wptr & 0xffffu);
+#endif
+#ifdef FOGONA_VULKAN
+    /* Keep the four immutable programs and compact initializer images.
+     * A client switch never copies another client's writable data. */
+    extern const uint32_t vk_neon[], vk_neon_end[], vk_prism[], vk_prism_end[], vk_moon[], vk_moon_end[], vk_sunset[], vk_sunset_end[];
+    const uint32_t *begin[] = { vk_neon, vk_prism, vk_moon, vk_sunset };
+    const uint32_t *end[] = { vk_neon_end, vk_prism_end, vk_moon_end, vk_sunset_end };
+    const uint32_t lengths[] = { 24744u, 23880u, 30672u, 24088u };
+    err = 0x0902u;
+    for (unsigned i = 0; i < 4; i++) {
+        if ((uintptr_t)end[i] - (uintptr_t)begin[i] != lengths[i]) goto fail;
+        mem_zero_words(0xf1100000u + i * 0x20000u, 0x20000u);
+        const uint32_t seed = 0xf3160000u + i * 0x20000u;
+        mem_zero_words(seed, 0x20000u);
+        for (const uint32_t *p = begin[i]; (uintptr_t)p < (uintptr_t)end[i]; p += 2) {
+            uint32_t addr;
+            if (p[0] & 3u) goto fail;
+            if (p[0] - 0xf1100000u < 0x20000u)
+                addr = p[0] + i * 0x20000u;
+            else if (p[0] - 0xf2c00000u < 0xc000u)
+                addr = seed + (p[0] - 0xf2c00000u);
+            else if (p[0] - 0xf2ca0000u < 0xc000u)
+                addr = seed + 0x10000u + (p[0] - 0xf2ca0000u);
+            else goto fail; /* The rest of the client image must start zero. */
+            w32(addr, p[1]);
+            if (r32(addr) != p[1]) goto fail;
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    mem_zero_words(FG_GPU_HANDOFF_PA + 256u, 44u);
+    logx("vk: games ready  ", 4);
+#endif
     ho->gpu_3d_ok = 1u;
     ho->gpu_err = 0u;
     ho->gpu_detail = 0u;

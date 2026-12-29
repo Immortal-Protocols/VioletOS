@@ -17,10 +17,15 @@ Currently only 3 identifiers exist in the entire Mac app (`Shield/ShieldView.swi
 | `Sidebar.swift` | Sidebar toggle (in top bar when hidden) | `"sidebar.toggle.show"` | `AgentShell.topKeys` |
 | `Sidebar.swift` | Top-bar New Chat button | `"topbar.new_chat"` | Visible when sidebar hidden |
 | `Sidebar.swift` | Top-bar Phone panel toggle | `"topbar.phone_panel_toggle"` | Already has `.accessibilityLabel("Phone")` |
+| `Sidebar.swift` | New chat | `"sidebar.nav.chat"` | Start a fresh conversation and focus the composer |
 | `Sidebar.swift` | Nav row: Missions | `"sidebar.nav.missions"` | `place = .missions` |
 | `Sidebar.swift` | Nav row: Your apps | `"sidebar.nav.apps"` | `place = .apps` |
 | `Sidebar.swift` | Nav row: active builder | `"sidebar.builder.\(b.id)"` | Dynamic per build |
-| `Sidebar.swift` | Sidebar New Chat button | `"sidebar.new_chat"` | Already has `.accessibilityLabel("New chat")` |
+| `Sidebar.swift` | Pinned build overflow | `"sidebar.all_builds"` | Opens Your apps |
+| `Sidebar.swift` | Chat history | `"sidebar.chat_history"` | Scroll this region while the build rows and Chats heading stay in place |
+| `AgentView.swift` | Live status | `"chat.activity"` | Alongside the current ring |
+| `Missions.swift` | Mission result | `"chat.mission.\(mission.id)"` | Starts the selected app or plan |
+| `Sidebar.swift` | Chats heading | `"sidebar.chats_heading"` | Fixed above history, with New chat in the main navigation |
 | `Sidebar.swift` | Current chat row | `"sidebar.chat.current"` | `place = .current` |
 | `Sidebar.swift` | Device chat group header | `"sidebar.group.\(group.key)"` | `emulator` vs `physical:...` |
 | `Sidebar.swift` | Non-default live device chat row | `"sidebar.live_device.\(group.key)"` | Physical phone live turn |
@@ -159,3 +164,27 @@ We add **one tiny, unified JSON schema (`violet.ui_tree.v1`)** published by Viol
    - Add `"ui_tree"` action in `apps/open/agent/src/control.rs` for Physical Device PhoneLink parity.
 3. **Eval Harness (`tools/ui_eval/`):**
    - Move `violet_ax_driver.swift`, `ui_eval_harness.py`, and `test_harness_selfcheck.py` from `scratch/ui_eval_draft/` into `tools/ui_eval/`.
+
+## One conversation acceptance
+
+`run_emulator_eval.py` keeps the Chat, Missions and Apps navigation checks. Chat
+now opens the current conversation. The removed chat list heading is no longer
+required. Preview OS editing continues in that same conversation.
+
+Record `live_one_conversation_continuity` with `record-live --conversation-proof
+proof.json`. Capture the exact candidate on a paired phone through these stages
+in order: `baseline`, `restart`, `reconnect`, `model_switch`. Follow a real app task
+while switching providers. Save copies of `chats/state.json`, the active
+`chats/<id>.json`, and the visible Mac accessibility tree after each stage.
+
+The proof JSON contains `candidate_binary_sha256`, `phone_key`, `task_ids` and
+`snapshots`. Each snapshot supplies `stage`, `captured_at` (UTC), `state_artifact`,
+`chat_artifact` and `ui_artifact`. Artifact paths are relative to the proof file.
+Use completed turns. The check rejects replaced or reordered messages, duplicate
+message IDs, missing tasks, changed project folders or phone destinations, and
+visible navigation for multiple chats. Clear-conversation and account changes
+are separate destructive test cases and should not occur inside this continuity
+sequence.
+
+These files are evidence captured from the app. The offline self-tests only
+validate the auditor and never count as a live test result.

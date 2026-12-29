@@ -33,7 +33,7 @@ pub const GLASS_RADIUS: f32 = 34.0;
 
 /// The corner the rows follow on this device.
 pub fn glass_radius() -> f32 {
-    if cfg!(target_os = "linux") { GLASS_RADIUS } else { RADIUS }
+    if cfg!(target_env = "musl") { GLASS_RADIUS } else { RADIUS }
 }
 
 /// What the agent is doing: what the edge, the grille and the island show.

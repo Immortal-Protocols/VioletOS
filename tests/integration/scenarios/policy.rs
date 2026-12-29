@@ -30,6 +30,45 @@ fn phone() -> (World, usize) {
 }
 
 #[test]
+fn home_and_notes_exchange_only_titles_and_the_selected_slot() {
+    let manifest = include_str!("../../../apps/open/notes/manifest.txt");
+    let mut w = World::boot(Image::new().app("notes", manifest));
+    let notes = w.open_app("notes");
+    let index = "/data/violet-note-titles";
+    let request = "/tmp/.notes-open";
+    let snapshot = "/data/notes.faceplate.1";
+    let staging = "/data/violet-note-titles.new";
+    let mut n = w.app(notes);
+    n.write_file(snapshot, b"private body").unwrap();
+    n.write_file(staging, br#"[1,[[0,"Radio"]]]"#).unwrap();
+    n.rename(staging, index).unwrap();
+    n.sys("home");
+
+    let home = w.rt.home.unwrap();
+    let mut h = w.app(home);
+    assert_eq!(h.read_file(snapshot), Err(ENOENT));
+    assert!(HIDDEN.contains(&h.write_file(staging, b"x").unwrap_err()));
+    assert_eq!(h.read_file(index).unwrap(), br#"[1,[[0,"Radio"]]]"#);
+    h.write_file("/tmp/.notes-open.new", b"[1,0]").unwrap();
+    h.rename("/tmp/.notes-open.new", request).unwrap();
+    assert_eq!(h.sys("open /apps/notes"), "ok");
+    assert_eq!(w.app(notes).read_file(request).unwrap(), b"[1,0]");
+
+    // Even copying the image manifest gives an installed app no share.
+    w.install("copy", manifest);
+    for app in ["settings", "copy"] {
+        let i = w.open_app(app);
+        let mut other = w.app(i);
+        for path in [snapshot, index, request, "/tmp/.notes-open.new"] {
+            assert_eq!(other.read_file(path), Err(ENOENT), "{app} reads {path}");
+            assert!(HIDDEN.contains(&other.write_file(path, b"change").unwrap_err()), "{app} writes {path}");
+        }
+    }
+    w.app(notes).unlink(request).unwrap();
+    assert_eq!(w.app(home).read_file(request), Err(ENOENT));
+}
+
+#[test]
 fn an_app_reaches_only_its_own_data() {
     let (mut w, probe) = phone();
     let mut p = w.app(probe);
@@ -249,6 +288,86 @@ fn a_bundles_helpers_run_under_its_manifest_and_nothing_else_does() {
 }
 
 #[test]
+fn twin_apps_mirrors_verified_bounded_vbdl1_bundles_only_for_agent() {
+    let mut w = World::boot(Image::new());
+    w.rt.fs.writable("/apps/.home", true, true, 0).unwrap().extend_from_slice(b"v22sand\tSandwake v22\nnotes\tNotes\n");
+    w.install("notes", "caps: net\n");
+    let asset = vec![0x5au8; 80_000]; // spans > 64 KiB chunk boundary
+    let files = [("bin/game", program("sandwake")), ("assets/dunes.bin", asset)];
+    let expected_vbdl = crate::open::bundle::encode(
+        "bin/game",
+        "caps: audio\n",
+        &[("bin/game", 0o755, files[0].1.as_slice()), ("assets/dunes.bin", 0o644, files[1].1.as_slice())],
+    )
+    .expect("encode vbdl1");
+    w.install_bundle("v22sand", "caps: audio\n", "bin/game", &files);
+
+    let agent = w.start("/apps/agent", None).unwrap();
+    let notes = w.open_app("notes");
+
+    // 1. Only built-in /apps/agent can list, stat, or read twin bundles.
+    assert!(w.app(notes).sys("twin-apps").starts_with("error"));
+    assert!(w.app(notes).sys("twin-apps stat v22sand").starts_with("error"));
+    let denied_read = w.app(notes).sys("twin-apps read v22sand 0 64");
+    assert_eq!(denied_read, "ERR");
+
+    // 2. twin-apps includes the mounted VBDL1 bundle alongside regular apps and metadata.
+    let list = w.app(agent).sys("twin-apps");
+    let lines: Vec<&str> = list.lines().collect();
+    assert!(lines.contains(&"/apps/v22sand"), "bundle missing from twin-apps: {list}");
+    assert!(lines.contains(&"/apps/notes"), "regular app missing from twin-apps: {list}");
+    assert!(lines.contains(&"/apps/.home"), ".home missing from twin-apps: {list}");
+    assert!(lines.contains(&"/apps/.manifests"), ".manifests missing from twin-apps: {list}");
+
+    // 3. twin-apps stat reports exact original VBDL1 size and rejects non-bundles/traversal.
+    let stat = w.app(agent).sys("twin-apps stat v22sand");
+    let parts: Vec<&str> = stat.split_whitespace().collect();
+    assert_eq!(parts.first().copied(), Some("ok"));
+    let total: usize = parts[1].parse().unwrap();
+    assert_eq!(total, expected_vbdl.len());
+    assert!(w.app(agent).sys("twin-apps stat notes").starts_with("error"));
+    assert!(w.app(agent).sys("twin-apps stat ../data/agent").starts_with("error"));
+    assert!(w.app(agent).sys("twin-apps stat .home").starts_with("error"));
+
+    // 4. twin-apps read streams exact byte-for-byte original VBDL1 archive in <= 64 KiB chunks.
+    let mut streamed = Vec::with_capacity(total);
+    let mut offset = 0usize;
+    while offset < total {
+        let want = (total - offset).min(64 * 1024);
+        let fd = w.app(agent).open("/dev/violet/sys", 2).unwrap();
+        let cmd = format!("twin-apps read v22sand {offset} {want}\n");
+        assert!(w.app(agent).write(fd, cmd.as_bytes()).unwrap() > 0);
+        let mut frame = Vec::new();
+        loop {
+            let chunk = w.app(agent).read(fd, 4096).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            frame.extend_from_slice(&chunk);
+        }
+        w.app(agent).close(fd).unwrap();
+        assert_eq!(&frame[..4], b"OK\0\0");
+        let n = u32::from_le_bytes(frame[4..8].try_into().unwrap()) as usize;
+        assert_eq!(n, want);
+        assert_eq!(frame.len(), 8 + n);
+        streamed.extend_from_slice(&frame[8..]);
+        offset += n;
+    }
+    assert_eq!(streamed, expected_vbdl);
+    assert!(streamed.starts_with(b"VBDL1\0\0\0"));
+
+    // 5. Rejects > 64 KiB single read and out-of-bounds offset.
+    assert_eq!(w.app(agent).sys("twin-apps read v22sand 0 65537"), "ERR");
+    assert_eq!(w.app(agent).sys(&format!("twin-apps read v22sand {} 16", total + 1)), "ERR");
+
+    // 6. Uninstalling removes the bundle from twin-apps and blocks further stat/read.
+    w.uninstall("v22sand");
+    assert!(!w.app(agent).sys("twin-apps").lines().any(|l| l == "/apps/v22sand"));
+    assert!(w.app(agent).sys("twin-apps stat v22sand").starts_with("error"));
+    assert_eq!(w.app(agent).sys("twin-apps read v22sand 0 64"), "ERR");
+}
+
+#[test]
 fn uninstalling_an_app_removes_its_data_and_answers() {
     let mut w = World::boot(Image::new());
     w.install("notes", "caps: mic\n");
@@ -265,6 +384,151 @@ fn uninstalling_an_app_removes_its_data_and_answers() {
     let fresh = w.open_app("notes");
     assert_eq!(w.app(fresh).read_file("/data/notes"), Err(ENOENT));
     assert_eq!(w.app(fresh).sys("consent mic"), "pending", "asked again");
+}
+
+// ---- an app that is deleted and may come back (manifest.rs `note_removed`) ----
+
+/// A phone with an app that has kept something and was allowed the microphone.
+fn with_notes() -> World {
+    let mut w = World::boot(Image::new().app("other", ""));
+    w.install("notes", "caps: mic\n");
+    let notes = w.open_app("notes");
+    w.app(notes).write_file("/data/notes", b"mine").unwrap();
+    w.app(notes).write_file("/data/notes.cache", b"c").unwrap();
+    assert_eq!(w.app(notes).sys("consent mic"), "pending");
+    w.answer_prompt(true);
+    w.rt.end(notes, 0);
+    w.front(None);
+    w
+}
+fn kept(w: &World) -> bool {
+    let all = ["/data/notes", "/data/notes.cache"].map(|p| w.rt.fs.contents(p).is_some());
+    assert_eq!(all[0], all[1]);
+    all[0]
+}
+
+#[test]
+fn a_deleted_app_comes_back_with_its_data_once_and_within_two_minutes() {
+    let mut w = with_notes();
+    assert!(w.uninstall_for_now("notes", false));
+    assert!(kept(&w));
+    w.advance_secs(100);
+    assert!(w.take_back("notes", false));
+    assert!(!w.take_back("notes", false), "it is there already");
+    w.advance_secs(200);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).read_file("/data/notes"), Ok(b"mine".to_vec()));
+    assert_eq!(w.app(notes).sys("consent mic"), "pending", "what it may do is asked again");
+    w.rt.end(notes, 0);
+    // two minutes, and it is gone with all it kept
+    assert!(w.uninstall_for_now("notes", false));
+    w.advance_secs(119);
+    assert!(kept(&w));
+    w.advance_secs(3);
+    assert!(!kept(&w) && w.rt.fs.stat("/data/.removed").is_none());
+    assert!(!w.take_back("notes", false));
+}
+
+#[test]
+fn what_a_deleted_app_kept_is_nobody_elses() {
+    // another app is deleted: the first does not come back
+    let mut w = with_notes();
+    w.install("tide", "");
+    assert!(w.uninstall_for_now("notes", false));
+    assert!(w.uninstall_for_now("tide", false));
+    assert!(!kept(&w) && !w.take_back("notes", false));
+    // another app of its name is installed: it starts with nothing
+    let mut w = with_notes();
+    assert!(w.uninstall_for_now("notes", false));
+    w.install("notes", "caps: mic\n");
+    assert!(!kept(&w) && !w.take_back("notes", false));
+    assert!(w.rt.store.entries.iter().any(|e| e.name == "notes"));
+    // it cannot be noted (the disk): it goes for good at once
+    let mut w = with_notes();
+    crate::open::data::fail_next_sync();
+    assert!(!w.uninstall_for_now("notes", false));
+    assert!(!kept(&w) && w.rt.fs.stat("/data/.removed").is_none());
+}
+
+#[test]
+fn a_start_knows_whose_data_is_left_over() {
+    let after = |w: World| {
+        let mut w = w.reboot();
+        w.advance_secs(2);
+        assert!(w.rt.fs.stat("/data/.removed").is_none());
+        (w.rt.store.entries.iter().any(|e| e.name == "notes"), kept(&w), w.take_back("notes", false))
+    };
+    // deleted: a restart ends the time in which it could come back
+    let mut w = with_notes();
+    w.uninstall_for_now("notes", false);
+    assert_eq!(after(w), (false, false, false));
+    // the power went when it was noted and still installed: nothing happened to it
+    let mut w = with_notes();
+    w.uninstall_for_now("notes", true);
+    assert_eq!(after(w), (true, true, false));
+    // the power went when it was installed again and still noted
+    let mut w = with_notes();
+    w.uninstall_for_now("notes", false);
+    assert!(w.take_back("notes", true));
+    assert_eq!(after(w), (true, true, false));
+}
+
+#[test]
+fn what_an_app_keeps_is_counted_and_cleared_and_the_app_stays() {
+    let mut w = with_notes();
+    w.install("tide", "");
+    let tide = w.open_app("tide");
+    w.app(tide).write_file("/data/tide", b"another").unwrap();
+    w.rt.end(tide, 0);
+    let notes = w.open_app("notes");
+    w.app(notes).mkdir("/data/notes.d").unwrap();
+    w.app(notes).mkdir("/data/notes.d/deep").unwrap();
+    w.app(notes).write_file("/data/notes.d/deep/page", b"0123456789").unwrap();
+    w.rt.end(notes, 0);
+    w.front(None);
+    // ("mine", "c" and the page; not what the other one keeps)
+    assert_eq!((w.rt.keeps("notes"), w.rt.keeps("tide"), w.rt.keeps("nobody")), (Some(15), Some(7), Some(0)));
+    assert!(w.rt.clear_data("notes"));
+    assert_eq!((w.rt.keeps("notes"), w.rt.keeps("tide"), kept(&w), w.rt.fs.is_dir("/data/notes.d")), (Some(0), Some(7), false, false));
+    // it is there, begins anew, and may what it might before
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).read_file("/data/notes"), Err(ENOENT));
+    assert_eq!(w.app(notes).sys("consent mic"), "allow");
+    // so many files that everything would wait for them: nobody says how much that is
+    w.app(notes).mkdir("/data/notes.d").unwrap();
+    for n in 0..620 {
+        w.app(notes).write_file(&format!("/data/notes.d/{n}"), b"x").unwrap();
+    }
+    assert_eq!(w.rt.keeps("notes"), None);
+}
+
+// ---- what the phone was used for (diary.rs) ----
+
+#[test]
+fn the_diary_is_one_apps_to_read_and_never_one_with_the_network() {
+    let image = Image::new().app("myviolet", "caps: phone-data install-apps\n").app("leaky", "caps: phone-data net\n").app("plain", "").app("notes", "").app("settings", "caps: net system\n");
+    let mut w = World::boot(image);
+    crate::open::trusted_ui::with(|s| (s.wall, s.charge, s.paired) = (Some(1_798_200_000), Some(64), Some(false)));
+    w.install("made", "caps: phone-data\n");
+    let notes = w.open_app("notes");
+    w.advance_secs(61);
+    w.rt.end(notes, 0);
+    for name in ["leaky", "plain", "made", "settings"] {
+        let i = w.open_app(name);
+        assert_eq!(w.app(i).sys("diary"), "error not allowed (needs phone-data)", "{name}");
+        assert_eq!(w.app(i).read_file("/data/.diary"), Err(ENOENT));
+        w.rt.end(i, 0);
+    }
+    let mine = w.open_app("myviolet");
+    let said = w.app(mine).sys("diary");
+    assert!(said.starts_with("today 20812 "), "{said}");
+    assert!(said.contains(" notes:6") && said.contains("a made c c 1 ") && !said.contains("home"), "{said}");
+    // the screen goes off: it is on the disk, and there after a restart
+    crate::open::trusted_ui::with(|s| s.asleep = true);
+    w.advance_secs(2);
+    let mut w = w.reboot();
+    let mine = w.open_app("myviolet");
+    assert!(w.app(mine).sys("diary").contains(" notes:6"), "{}", w.app(mine).sys("diary"));
 }
 
 // ---- the Sentinel (system/sentinel): the process that decides ----

@@ -47,6 +47,18 @@ use alloc::vec::Vec;
 
 /// Full speed after leaving the front, to save state.
 pub const GRACE_NS: u64 = 5_000_000_000;
+/// Processes belonging to a committed app replacement, independent of the
+/// newly mounted bundle's entrypoint. Failed installs leave every process alone.
+pub fn replaced_processes<'a>(committed: bool, name: &str, paths: impl Iterator<Item = (usize, &'a str)>) -> Vec<usize> {
+    if !committed || name.is_empty() || name.contains('/') {
+        return Vec::new();
+    }
+    paths.filter_map(|(slot, path)| {
+        let relative = path.strip_prefix("/apps/")?;
+        (relative == name || relative.strip_prefix(name).is_some_and(|tail| tail.starts_with('/'))).then_some(slot)
+    }).collect()
+}
+
 /// Then cached, still running, this long before it is frozen.
 pub const CACHED_RUN_NS: u64 = 10_000_000_000;
 /// EVENT_LIFECYCLE value: memory is low, free what you can (caches, buffers).
@@ -263,6 +275,34 @@ pub fn pipe_room(in_pipe: usize, app_total: usize, want: usize) -> usize {
 /// (anything else is '_', at most 32), so a name cannot forge fields.
 pub fn clean(name: &str) -> String {
     name.chars().take(32).map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect()
+}
+
+/// Append one running process's entry to a `memory` report:
+/// ` name=pages+surface(tN,state,owner)` (KiB). Keeping `owner` at the end of
+/// the parenthesized tuple preserves the existing field order while letting
+/// callers group multi-process apps (such as a browser and its helper
+/// processes) under their owning app.
+pub fn write_proc(
+    out: &mut String,
+    name: &str,
+    pages_kib: usize,
+    surface_kib: usize,
+    tables: usize,
+    state: State,
+    owner: &str,
+) {
+    use core::fmt::Write;
+    let owner = if owner.is_empty() { name } else { owner };
+    let _ = write!(
+        out,
+        " {}={}+{}(t{},{},{})",
+        clean(name),
+        pages_kib,
+        surface_kib,
+        tables,
+        state.name(),
+        clean(owner),
+    );
 }
 
 /// How many apps may run at once: the table's `capacity`, the kernel-memory
@@ -558,6 +598,14 @@ mod tests {
         assert_eq!(clean("music"), "music");
         assert_eq!(clean("a b=1:x,y"), "a_b_1_x_y");
         assert_eq!(clean(&"x".repeat(100)).len(), 32);
+        let mut proc_out = String::new();
+        write_proc(&mut proc_out, "WebContent", 48128, 0, 40, State::Visible, "ladybird");
+        write_proc(&mut proc_out, "evil a=1)", 64, 16, 2, State::Cached, "bad,owner=2)");
+        write_proc(&mut proc_out, "solo", 128, 0, 3, State::Foreground, "");
+        assert_eq!(
+            proc_out,
+            " WebContent=48128+0(t40,visible,ladybird) evil_a_1_=64+16(t2,cached,bad_owner_2_) solo=128+0(t3,fg,solo)"
+        );
         let mut b = Book::default();
         b.note(Closed { name: alloc::format!("evil cache=1 x"), reason: "low memory", kib: 1, at_s: 0 });
         let mut out = String::new();

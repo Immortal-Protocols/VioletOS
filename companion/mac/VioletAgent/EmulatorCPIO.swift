@@ -96,6 +96,61 @@ enum EmulatorCPIO {
         }
     }
 
+    /// Supplemental resources needed by a paired phone, without rebasing its owner's OS override.
+    /// Only the two preview-compatible built-ins with explicit fallbacks are eligible.
+    static func pairedBuiltinSupplement(
+        active: [CPIOEntry], bundled: [CPIOEntry], requiredNames: Set<String>, protectedNames: Set<String>
+    ) throws -> PatchOperation? {
+        let eligible = requiredNames.intersection(["violet3d", "wireguard"]).subtracting(protectedNames)
+        let existing = Set(active.map(\.path))
+        let missing = eligible.filter { name in
+            !existing.contains("apps/" + name) && !existing.contains { $0.hasPrefix("apps/" + name + "/") }
+        }.sorted()
+        guard !missing.isEmpty else { return nil }
+        let sourceManifests = bundled.first { $0.path == "apps/.manifests" }
+        guard let sourceManifests, let sourceText = String(data: sourceManifests.data, encoding: .utf8) else {
+            throw CPIOError.malformedHeader("Bundled app manifests are missing or unreadable")
+        }
+        let destination = active.first { $0.path == "apps/.manifests" }
+        guard let oldText = String(data: destination?.data ?? Data(), encoding: .utf8) else {
+            throw CPIOError.malformedHeader("Active app manifests are unreadable")
+        }
+        func sections(_ text: String) -> [(String, String)] {
+            var result: [(String, String)] = []
+            var name: String?, body = ""
+            for line in text.components(separatedBy: "\n") {
+                if line.hasPrefix("@") {
+                    if let name { result.append((name, body)) }
+                    name = String(line.dropFirst())
+                    body = String(line.dropFirst()) + "\n"
+                } else if name != nil { body += line + "\n" }
+            }
+            if let name { result.append((name, body)) }
+            return result
+        }
+        let sourceSections = sections(sourceText)
+        let existingSections = Set(sections(oldText).map { $0.0 })
+        var merged = oldText
+        var files: [(path: String, data: Data, mode: UInt32)] = []
+        for name in missing {
+            guard let executable = bundled.first(where: { $0.path == "apps/" + name }),
+                  !executable.isDirectory, executable.mode & 0o111 != 0,
+                  let section = sourceSections.first(where: { $0.0 == name }) else { continue }
+            try validateAArch64ELF(executable.data, requireELF: true)
+            files.append((executable.path, executable.data, executable.mode))
+            if !existingSections.contains(name) {
+                if !merged.isEmpty && !merged.hasSuffix("\n") { merged += "\n" }
+                merged += "@" + section.1
+                if !merged.hasSuffix("\n") { merged += "\n" }
+            }
+        }
+        guard !files.isEmpty else { return nil }
+        if merged != oldText {
+            files.append(("apps/.manifests", Data(merged.utf8), destination?.mode ?? 0o100644))
+        }
+        return PatchOperation(setFiles: files)
+    }
+
     private static let newcMagic = Array("070701".utf8)
     private static let trailerName = "TRAILER!!!"
     private static let sIfDir: UInt32 = 0o040000
@@ -638,7 +693,8 @@ enum EmulatorVBDL1 {
     private static let chunkSize = 1 << 16
     private static let flagExec: UInt16 = 1
 
-    static func packSingleApp(name: String, binaryData: Data, manifestText: String? = nil) throws -> Data {
+    static func packSingleApp(name: String, binaryData: Data, manifestText: String? = nil,
+                              notices: (musl: Data, rust: Data, dependencies: Data)? = nil) throws -> Data {
         guard !name.isEmpty, name.count <= 12,
               name != ".", name != "..",
               !name.contains("/"), !name.contains("\\"), !name.contains("\0"),
@@ -660,14 +716,22 @@ enum EmulatorVBDL1 {
         let entryRel = "bin/\(name)"
         let entryBytes = Array(entryRel.utf8)
         let manifestBytes = Array(finalManifest.utf8)
-        let mode: UInt32 = 0o100755
+        // Fixed, sorted paths as in the West3D release. No caller-selected file names.
+        var files: [(path: [UInt8], data: Data, executable: Bool)] = []
+        if let notices {
+            files.append((Array("LICENSE-musl.txt".utf8), notices.musl, false))
+            files.append((Array("LICENSE-rust.txt".utf8), notices.rust, false))
+            files.append((Array("NOTICES.txt".utf8), notices.dependencies, false))
+        }
+        files.append((entryBytes, cleanBinary, true))
 
         let entryPathOffset = headerSize
         let entryPathLen = entryBytes.count
         let manifestOffset = align(entryPathOffset + entryPathLen, to: 4)
         let manifestLen = manifestBytes.count
         let indexOffset = align(manifestOffset + manifestLen, to: 4)
-        let indexLen = 16 + align(entryBytes.count, to: 4)
+        let indexLen = files.reduce(0) { $0 + 16 + align($1.path.count, to: 4) }
+        let payloadBytes = files.reduce(0) { $0 + align($1.data.count, to: chunkSize) }
 
         var tableLen = 0
         var metaEnd = 0
@@ -676,7 +740,7 @@ enum EmulatorVBDL1 {
         while true {
             metaEnd = indexOffset + indexLen + tableLen
             payloadStart = align(metaEnd, to: chunkSize)
-            totalSize = align(payloadStart + cleanBinary.count, to: chunkSize)
+            totalSize = payloadStart + payloadBytes
             let neededTable = 32 * ((totalSize - payloadStart) / chunkSize)
             if neededTable == tableLen {
                 break
@@ -691,7 +755,7 @@ enum EmulatorVBDL1 {
         let headerWords: [UInt32] = [
             version,
             hdrChunked,
-            1, // entry_count
+            UInt32(files.count), // entry_count
             UInt32(indexOffset),
             UInt32(indexLen),
             UInt32(manifestOffset),
@@ -713,15 +777,19 @@ enum EmulatorVBDL1 {
             out.replaceSubrange(manifestOffset..<(manifestOffset + manifestLen), with: manifestBytes)
         }
 
-        // Index entry: u16 path_len, u16 flags, u32 mode, u32 offset, u32 size, padded path
-        writeLE16(&out, at: indexOffset, value: UInt16(entryBytes.count))
-        writeLE16(&out, at: indexOffset + 2, value: flagExec)
-        writeLE32(&out, at: indexOffset + 4, value: mode)
-        writeLE32(&out, at: indexOffset + 8, value: UInt32(payloadStart))
-        writeLE32(&out, at: indexOffset + 12, value: UInt32(cleanBinary.count))
-        out.replaceSubrange((indexOffset + 16)..<(indexOffset + 16 + entryBytes.count), with: entryBytes)
-
-        out.replaceSubrange(payloadStart..<(payloadStart + cleanBinary.count), with: cleanBinary)
+        var index = indexOffset
+        var offset = payloadStart
+        for file in files {
+            writeLE16(&out, at: index, value: UInt16(file.path.count))
+            writeLE16(&out, at: index + 2, value: file.executable ? flagExec : 0)
+            writeLE32(&out, at: index + 4, value: file.executable ? 0o100755 : 0o100644)
+            writeLE32(&out, at: index + 8, value: UInt32(offset))
+            writeLE32(&out, at: index + 12, value: UInt32(file.data.count))
+            out.replaceSubrange((index + 16)..<(index + 16 + file.path.count), with: file.path)
+            out.replaceSubrange(offset..<(offset + file.data.count), with: file.data)
+            index += 16 + align(file.path.count, to: 4)
+            offset += align(file.data.count, to: chunkSize)
+        }
 
         let chunkCount = (totalSize - payloadStart) / chunkSize
         for k in 0..<chunkCount {

@@ -9,13 +9,15 @@ use crate::testdisk::*;
 use crate::vfs_tests::disk;
 use crate::writeback::{Saver, View};
 use crate::writeback_tests::Wire;
-use std::collections::BTreeSet;
 
 /// As runtime/open/data.rs has it (that file reaches the window and is not
 /// built here): every call goes straight to `Fs`.
 impl View for Fs {
-    fn changed(&self) -> &BTreeSet<String> {
-        &self.changed
+    fn changed(&self) -> Box<dyn Iterator<Item = &String> + '_> {
+        Box::new(self.changed.iter())
+    }
+    fn is_changed(&self, path: &str) -> bool {
+        self.changed.contains(path)
     }
     fn set_changed(&mut self, path: &str, on: bool) {
         if on {

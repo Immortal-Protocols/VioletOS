@@ -25,12 +25,18 @@ On a Mac (no /dev/violet), or with VIOLET_FAKE=1, the screen is an in-memory
 buffer and events() plays VIOLET_FAKE_EVENTS ("x,y;x,y;..." taps) then ends
 the app, so `./build NAME` can run it once before installing.
 """
-import json
 import mmap
 import os
 import struct
 import sys
 import time
+
+def _json():
+    # Screen, touch and sound do not need JSON. Its standard-library imports
+    # are costly on the phone, so load it only for storage or Agent messages.
+    import json
+    return json
+
 
 W, H = 720, 1600
 
@@ -267,11 +273,17 @@ class Screen:
 
     def pixels(self, x, y, w, h, data):
         """Copy raw pixels (w*h*4 bytes, 0xAARRGGBB little-endian) to x, y."""
-        for row in range(h):
-            yy = y + row
-            if 0 <= yy < H:
-                at = (yy * W + x) * 4
-                self.fb[at:at + w * 4] = data[row * w * 4:(row + 1) * w * 4]
+        x, y, w, h = int(x), int(y), int(w), int(h)
+        c0, c1 = max(0, -x), min(w, W - x)
+        r0, r1 = max(0, -y), min(h, H - y)
+        if c1 <= c0 or r1 <= r0:
+            return
+        fb = self.fb
+        span = (c1 - c0) * 4
+        for row in range(r0, r1):
+            at = ((y + row) * W + x + c0) * 4
+            src = (row * w + c0) * 4
+            fb[at:at + span] = data[src:src + span]
 
     # Text
     def text(self, x, y, s, size=40, color=INK, bold=False, bg=None):
@@ -298,11 +310,11 @@ class Screen:
                 for i, color_index in enumerate(record[n:]):
                     if color_index:
                         at = 1 + 3 * (color_index - 1)
-                        color = rgb(*record[at:at+3])
+                        px_color = rgb(*record[at:at+3])
                         col, row = i % 12, i // 12
                         x0, y0 = col * f.size // 12, row * f.size // 12
                         self.rect(gx + x0, gy + y0, (col+1) * f.size // 12 - x0,
-                                  (row+1) * f.size // 12 - y0, color)
+                                  (row+1) * f.size // 12 - y0, px_color)
                 pen += f.size
                 continue
             g = f.glyphs.get(ch) or unknown
@@ -638,14 +650,14 @@ def llm(prompt, system=None, images=None, schema=None, max_tokens=None, on_statu
     header["images"] = [{"type": t, "width": w, "height": h, "bytes": len(d)} for t, w, h, d in pics]
     fd = _agent_open()
     try:
-        body = json.dumps(header).encode()
+        body = _json().dumps(header).encode()
         out = struct.pack("<I", len(body)) + body
         for _, _, _, d in pics:
             out += struct.pack("<I", len(d)) + d
         _write_all(fd, out)
         while True:
             (n,) = struct.unpack("<I", _read_exact(fd, 4))
-            msg = json.loads(_read_exact(fd, n))
+            msg = _json().loads(_read_exact(fd, n))
             t = msg.get("t")
             if t == "done":
                 return msg.get("json", msg.get("text", "")) if schema is not None else msg.get("text", "")
@@ -703,14 +715,14 @@ def _file(name):
 def save(name, value):
     """Keep a small JSON value across restarts (/data/APP.NAME, up to 4 KiB)."""
     with open(os.path.join(_data_dir(), _file(name)), "w") as f:
-        json.dump(value, f, separators=(",", ":"))
+        _json().dump(value, f, separators=(",", ":"))
 
 
 def load(name, default=None):
     """What save(name, ...) kept, or default."""
     try:
         with open(os.path.join(_data_dir(), _file(name))) as f:
-            return json.load(f)
+            return _json().load(f)
     except (OSError, ValueError):
         return default
 
@@ -790,7 +802,7 @@ class Journal:
         self.data = self.load()
 
     def _copy(self, val):
-        return json.loads(json.dumps(val))
+        return _json().loads(_json().dumps(val))
 
     def load(self):
         best_seq = -1
@@ -987,12 +999,12 @@ class _UI:
         """Run a declarative VioletOS Python app with automatic layout, header, and hit-testing."""
         scr = Screen()
         hits = []
-        data = state.data if isinstance(state, Journal) else state
 
         def draw():
             hits.clear()
             scr.fill(bg)
             scr.header(title)
+            data = state.data if isinstance(state, Journal) else state
             root = view_fn(data)
             if root is not None:
                 _render_widget(scr, root, 40, 260, W - 80, bg, hits)

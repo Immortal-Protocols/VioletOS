@@ -1,6 +1,8 @@
 //! Host unit & red-team tests for `runtime/open/twin.rs` (Phone Twin OS boundary).
 extern crate alloc;
 
+#[path = "../small.rs"]
+mod small;
 #[path = "../twin.rs"]
 mod twin;
 
@@ -385,4 +387,16 @@ fn prefs_apply_propagates_write_and_durable_sync_failures() {
         !matches!(op, twin::PrefsWrite::Unlink(_))
     }));
     assert_eq!(writes, 1, "failed layout reset must not replace settings");
+}
+
+#[test]
+fn twin_bundle_name_and_size_bounds() {
+    assert!(twin::MAX_TWIN_BUNDLE_BYTES >= 17_104_896, "must cover 17.1 MiB dead-west.vbdl");
+    assert!(twin::MAX_TWIN_BUNDLE_BYTES <= 64 * 1024 * 1024, "must stay within Mac maxAppBytes");
+    for ok in ["v22sand", "dead-west", "night_shift", "sunslip.v22"] {
+        assert!(twin::is_mirrorable_bundle_name(ok), "should allow {ok}");
+    }
+    for bad in ["", "agent", ".home", ".manifests", "..", ".", ".hidden", "a/b", "foo.key", "foo.tmp", "a\0b"] {
+        assert!(!twin::is_mirrorable_bundle_name(bad), "MUST reject {bad:?}");
+    }
 }

@@ -1,31 +1,8 @@
 //! Local wall-clock timezone & 12/24-hour conversion for the trusted status bar.
 //!
-//! Pure `no_std` integer math matching `apps/lib/violet/src/time.rs`'s 20 Settings
-//! cities (`time.city` index `0..20`) and POSIX DST rules.
+//! Pure `no_std` integer math matching `apps/lib/violet/src/time.rs`: the same cities (`time.city` is a place in `TOWNS`) and the same POSIX DST rules.
 
-/// POSIX TZ rules for the 20 cities in Settings (`apps/lib/violet/src/time.rs::ZONES`).
-pub const ZONES: [&str; 20] = [
-    "PST8PDT,M3.2.0,M11.1.0",        // 0  San Francisco
-    "PST8PDT,M3.2.0,M11.1.0",        // 1  Oakland
-    "PST8PDT,M3.2.0,M11.1.0",        // 2  Los Angeles
-    "PST8PDT,M3.2.0,M11.1.0",        // 3  Seattle
-    "EST5EDT,M3.2.0,M11.1.0",        // 4  New York
-    "CST6CDT,M3.2.0,M11.1.0",        // 5  Chicago
-    "CST6CDT,M3.2.0,M11.1.0",        // 6  Austin
-    "EST5EDT,M3.2.0,M11.1.0",        // 7  Miami
-    "MST7MDT,M3.2.0,M11.1.0",        // 8  Denver
-    "EST5EDT,M3.2.0,M11.1.0",        // 9  Boston
-    "HST10",                         // 10 Honolulu
-    "AKST9AKDT,M3.2.0,M11.1.0",      // 11 Anchorage
-    "CST6",                          // 12 Mexico City
-    "GMT0BST,M3.5.0/1,M10.5.0",      // 13 London
-    "CET-1CEST,M3.5.0,M10.5.0/3",    // 14 Paris
-    "CET-1CEST,M3.5.0,M10.5.0/3",    // 15 Berlin
-    "JST-9",                         // 16 Tokyo
-    "AEST-10AEDT,M10.1.0,M4.1.0/3",  // 17 Sydney
-    "IST-5:30",                      // 18 Mumbai
-    "EET-2EEST,M4.5.5/0,M10.5.4/24", // 19 Cairo
-];
+include!("../../apps/lib/violet/src/towns.rs");
 
 fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -174,9 +151,9 @@ fn change_at(c: Change, year: i64) -> i64 {
     (first + day as i64 - 1) * 86_400 + c.time
 }
 
-/// Offset in seconds east of UTC for `city` (`0..ZONES.len()`) at `utc_secs`.
+/// Offset in seconds east of UTC for `city` (`0..TOWNS.len()`) at `utc_secs`.
 pub fn offset_secs(city: usize, utc_secs: i64) -> i64 {
-    let tz = ZONES[city.min(ZONES.len() - 1)];
+    let tz = TOWNS[city.min(TOWNS.len() - 1)].2;
     let Some(z) = parse(tz) else { return 0 };
     let Some((dst_offset, start, end)) = z.dst else { return z.offset };
     let (year, _, _) = civil((utc_secs + z.offset).div_euclid(86_400));
@@ -194,6 +171,13 @@ pub fn offset_secs(city: usize, utc_secs: i64) -> i64 {
 pub fn local_minute_of_day(utc_secs: i64, city: usize) -> u32 {
     let local = utc_secs + offset_secs(city, utc_secs);
     (local.rem_euclid(86_400) / 60) as u32
+}
+
+/// The day of the year there, from 1.
+pub fn local_day_of_year(utc_secs: i64, city: usize) -> u32 {
+    let day = (utc_secs + offset_secs(city, utc_secs)).div_euclid(86_400);
+    let (year, _, _) = civil(day);
+    (day - days_from_civil(year, 1, 1)) as u32 + 1
 }
 
 /// Status-band minute value (`hour * 60 + minute`) for Display's `status_band::time`.
@@ -223,7 +207,7 @@ mod tests {
 
     #[test]
     fn all_zones_parse() {
-        for tz in ZONES {
+        for (_, _, tz, ..) in TOWNS {
             assert!(parse(tz).is_some(), "zone failed to parse: {tz}");
         }
     }
@@ -271,7 +255,9 @@ mod tests {
         // Sydney (index 17, AEDT in Dec = UTC+11): 06:55 UTC -> 17:55 AEDT -> 5:55 PM
         assert_eq!(band_minute(t, 17, false), 5 * 60 + 55);
         assert_eq!(band_minute(t, 17, true), 17 * 60 + 55);
-        // Clamping out-of-range city falls back to Cairo (index 19, EET = UTC+2): 08:55
-        assert_eq!(band_minute(t, 999, false), 8 * 60 + 55);
+        // Cairo (index 19, EET = UTC+2): 08:55
+        assert_eq!(band_minute(t, 19, false), 8 * 60 + 55);
+        // A place past the end of the list is its last one (Suva, UTC+12): 18:55 -> 6:55 PM
+        assert_eq!(band_minute(t, 999, false), 6 * 60 + 55);
     }
 }

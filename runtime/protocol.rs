@@ -69,6 +69,7 @@ extern "C" {
     pub fn ticks() -> u32;
     pub static ticks_per_ms: u32;
     pub fn delay_ms(ms: u32);
+    pub fn delay_us(us: u32);
     /// Radio only: run above every other thread (1) or as before (0); see transport.c.
     pub fn hold_cpu(on: u32);
 }
@@ -138,6 +139,26 @@ pub const RADIO_CANCEL: u32 = 0x40e1;
 pub const RADIO_AUTO_JOIN: u32 = 0x40e2;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
+
+impl Message {
+    /// GET POWER, selector 0. A gauge providing percentage and millivolts
+    /// may also report signed mA (positive into the cell). Older replies
+    /// have a zero tail, so the presence byte is separate from the reading.
+    pub fn with_battery_current(mut self, ma: Option<i32>) -> Self {
+        self.tail[..4].copy_from_slice(&ma.unwrap_or_default().to_le_bytes());
+        self.tail[4] = ma.is_some() as u8;
+        self
+    }
+    pub fn battery_current(&self) -> Option<i32> {
+        if self.op != OK || self.value > 100 || !(2500..=5000).contains(&self.arg) || self.tail[4] != 1 {
+            return None;
+        }
+        let ma = i32::from_le_bytes([self.tail[0], self.tail[1], self.tail[2], self.tail[3]]);
+        // CW2217B, 5 mOhm sense resistor, 0.32 mA per signed 16-bit count.
+        (-10_485..=10_485).contains(&ma).then_some(ma)
+    }
+}
+
 // Power sub-requests in `value` under the POWER key (services/power/process.rs).
 // GET POWER_INFO: thermal level, flags and governor state. GET POWER_LOCKS|index:
 // a held wake lock, or with arg 1 an owner's accounting. EXECUTE
@@ -469,13 +490,20 @@ pub const VOLUME_MAX: u32 = 15;
 /// EXECUTE VOLUME values beside an absolute level 0..=VOLUME_MAX.
 pub const VOLUME_UP: u32 = 0x100;
 pub const VOLUME_DOWN: u32 = 0x101;
-/// VOLUME replies: value is the level, arg carries these flags.
+/// VOLUME replies: value is the level, arg carries these flags. tail[0] counts the presses of the hardware volume keys (at either end of the scale too), tail[1..3] says for how long the one that is
+/// down has been (milliseconds, little endian): services/audio/keys.rs.
 pub const AUDIO_HEADPHONES: u32 = 1 << 0; // A plug is in the jack; output follows it.
 pub const AUDIO_SPEAKER_OUT: u32 = 1 << 1; // The speaker path is available.
 pub const AUDIO_HEADPHONE_OUT: u32 = 1 << 2; // The headphone path is available.
 pub const AUDIO_BUTTONS: u32 = 1 << 3; // Hardware volume buttons are being read.
 pub const AUDIO_JACK: u32 = 1 << 4; // Jack detection is being read.
 pub const AUDIO_MIC: u32 = 1 << 5; // The microphone can record.
+pub const AUDIO_BLUETOOTH: u32 = 1 << 6; // The active output is A2DP.
+/// Private PCM header words, after the Bluetooth relay (5..=12), before microphone control (16).
+pub const PCM_DROP_TO: usize = 13;
+pub const PCM_DROP_GENERATION: usize = 14;
+pub const AUDIO_KEY_UP: u32 = 1 << 7; // The key for louder is down.
+pub const AUDIO_KEY_DOWN: u32 = 1 << 8; // The key for quieter is down.
 /// PLAYBACK: EXECUTE value is a sound (SOUND_STOP stops). For SOUND_TONE, arg is
 /// frequency in hertz in the low 16 bits and duration in milliseconds in the high 16.
 /// Replies carry the sound now playing in value (0 when idle) and, in arg, the
@@ -563,13 +591,17 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// data[31] bit 7 selects the three-row Edge ramp.
 pub const SCREEN_SYNC: u32 = 0x5c01;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
-/// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
+/// Runtime's two; the Moto G Play 2024 has a third, 2), of which rows changed: value x0 | y0 << 16, arg x1 | y1
 /// << 16. Reply arg: what the composition took, in microseconds. DENIED:
 /// not in front; BUSY: system UI covers the screen (nothing of the surface
 /// is shown). Every reply, refusals too, says where to draw next: data[0]
 /// the surface, data[1] 1 if it may be written now (0: Display still shows
 /// it until the panel's frame ends; ask SCREEN_BACK), data[2] 1 if the front
-/// surface is the hardware layer.
+/// surface is the hardware layer. The request's data[3] says whose page it is:
+/// 1 the agent's, 2 another's (0: not said, then the title of the last
+/// SCREEN_SYNC is taken, which may be one frame behind). With three surfaces:
+/// data[5] 1 if it may be drawn into although data[1] is 0 (it may only not be
+/// handed over yet), data[6] 1 + another surface that is free too (0: none).
 pub const SCREEN_SHOW: u32 = 0x5c02;
 /// Touch reports for the Open Runtime (value TOUCH_SAMPLE: also ask the
 /// controller now). Reply arg: how many (0..=6); data: 6 bytes each, x and y
@@ -698,6 +730,8 @@ pub const LIP_CLOSE: u32 = 3;
 /// each: x (u16 LE), y (u16 LE), slot_id (u8), flags (bit 0: down, bit 1: primary,
 /// bits 2..4: controller event 0..=4). Only Open Runtime contacts are included.
 pub const SCREEN_TOUCH_SLOTS: u32 = 0x5c09;
+/// Fresh, non-consuming authorization check for app operations (arg: PID).
+pub const SCREEN_APP_QUERY: u32 = 0x5c12;
 /// Explicit app-scoped screen share control at the trusted Display boundary.
 /// value SHARE_REVOKE (0): clear any active grant.
 /// value SHARE_CONSUME (1) with arg == foreground pid: authorize one frame capture
@@ -730,6 +764,10 @@ pub const SCREEN_OS_BACK: u32 = 0x5c0f;
 pub const SCREEN_USB: u32 = 0x5c10;
 /// Fresh app credential authorization from trusted Display.
 pub const SCREEN_VAULT_QUERY: u32 = 0x5c11;
+/// The night light (runtime/open/night.rs): how much of red, green and blue every pixel keeps on its way to the glass, 255 all of it, in
+/// the value's bytes from the lowest. Reply arg 1: the display engine does it, on everything there is to see; 0: this board's cannot,
+/// and whoever draws has to.
+pub const SCREEN_NIGHT: u32 = 0x5c12;
 /// What Display says a computer on the cable may do, in one word of its
 /// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
 /// blank page, a word from something else or a Display that has not got there
@@ -769,9 +807,11 @@ pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
 pub const SYNC_HAS_GROUND: u32 = 1 << 6;
+/// An fp.rev commit is waiting for Display to apply the associated band settings.
+pub const SYNC_CONFIG_CHANGED: u32 = 1 << 7;
 
 /// Pack an active theme ground color (`0xAARRGGBB` / `0x00RRGGBB`) into `SCREEN_SYNC` `value`
-/// bits 6 and 8..=31 (`SYNC_*` flags keep bits 0..=5).
+/// bits 6 and 8..=31 (bits 0..=5 and 7 are other SYNC flags).
 pub const fn sync_ground_bits(ground: u32) -> u32 {
     SYNC_HAS_GROUND | ((ground & 0x00ff_ffff) << 8)
 }
@@ -786,13 +826,16 @@ pub const fn sync_ground(value: u32) -> Option<u32> {
     }
 }
 /// The band's status word (SYNC data[24..28]; system/compositor/status_band.rs `paint_over`,
-/// runtime/open/trusted_ui.rs `band_status`), past the minute (0..16), Wi-Fi (16), the battery
+/// runtime/open/trusted_ui.rs `band_status`), past the minute (0..14) and what is in the battery (14, 15), Wi-Fi (16), the battery
 /// (17, its charge 18..25) and the mobile signal (25..28): the data goes over the mobile network,
 /// LTE ("LTE" after the bars); the battery is charging (the bolt); the radio has no SIM ("No
 /// SIM" where the bars stand). Bit 31: the word is valid.
 pub const BAND_LTE: u32 = 1 << 28;
 pub const BAND_CHARGING: u32 = 1 << 29;
 pub const BAND_NO_SIM: u32 = 1 << 30;
+/// No figure in the battery; or the figure while it charges too, and a small bolt beside it.
+pub const BAND_PLAIN: u32 = 1 << 14;
+pub const BAND_BOTH: u32 = 1 << 15;
 pub const SCREEN_MODE: u32 = 3;
 pub const ST_LOCKED: u32 = 1 << 8;
 pub const ST_OPENED: u32 = 1 << 9;
@@ -830,6 +873,8 @@ pub const EV_ALLOW: u32 = 64;
 /// A pending question went away without a user answer (SCREEN_SYNC data[16..20] is its pid).
 /// Leave bits 13–15 available for the typed consent answers in the credential stack.
 pub const EV_PROMPT_GONE: u32 = 1 << 16;
+/// Display has applied this SYNC's appearance. Applications may redraw on their next frame.
+pub const EV_CONFIG_CHANGED: u32 = 1 << 17;
 /// The band was held for a second: go Home.
 pub const EV_HOME: u32 = 128;
 /// Short tap on the left ear of the top band (start when off, stop when on).
@@ -845,8 +890,15 @@ pub const EV_SCREEN_REVOKED: u32 = 4096;
 /// Consent answer belonging to a protected app update, never an ordinary grant.
 pub const EV_CREDENTIAL_MIGRATION: u32 = 1 << 15;
 pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
-/// Voice glow state flags in SCREEN_SYNC request tail[4].
+/// Voice glow state flags in SCREEN_SYNC request tail[4], and what else is told in that byte.
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;
 /// Runtime verified the Agent is the sole mic reader. SYNC_MIC still reports actual use.
 pub const VOICE_AGENT_MIC_ONLY: u8 = 4;
+/// (the same byte) The agent's page is in front and goes back to where it came from by itself, up into the top edge or into its key
+/// on Home (runtime/open/places.rs): Display's liquid does not come for it when it leaves.
+pub const AGENT_OWN_WAY: u8 = 8;
+/// (the same byte) While the agent listens her drop stands at the power key: she was called there, or her owner wants it so (runtime/open/places.rs `Side`).
+pub const AGENT_AT_SIDE: u8 = 16;
+/// (the same byte) A finger that comes in from the right edge is the app's (Settings, Agent: "Swipe from the right edge" is off).
+pub const SIDE_APPS: u8 = 32;

@@ -26,6 +26,21 @@ pub const GRANTS: &str = "/data/.grants";
 /// /data/settings, which is the Settings app's own name now.
 pub const SETTINGS: &str = "/data/.settings";
 const OLD_SETTINGS: &str = "/data/settings";
+/// The app that was deleted last while it may still come back, and the number
+/// of the installed apps' directory that is the first without it: "NAME N".
+/// It is on the disk before that directory is written (`note_removed`), so a
+/// start after a power cut knows whose data is left over (`drop_removed`).
+pub const REMOVED: &str = "/data/.removed";
+/// How long it may.
+pub const COMES_BACK_NS: u64 = 120_000_000_000;
+/// So many files and folders of an app are looked at to say how much it keeps.
+const COUNTED: usize = 600;
+struct Removed {
+    name: String,
+    generation: u32,
+    /// (0: noted before this start, so it does not)
+    until: u64,
+}
 
 #[derive(Default)]
 pub struct Book {
@@ -34,6 +49,7 @@ pub struct Book {
     /// (pid, capability bit) already logged as refused, so a retrying app
     /// does not fill the log.
     told: Vec<(u32, u16)>,
+    removed: Option<Removed>,
 }
 
 impl Book {
@@ -51,7 +67,11 @@ impl Book {
             }
         }
         log!("policy: {} app manifests in the image, {} apps with answers", table.matches("\n@").count() + table.starts_with('@') as usize, grants.rows.len());
-        Book { table, grants, told: Vec::new() }
+        let removed = fs.with(REMOVED, |d| {
+            let (name, generation) = core::str::from_utf8(d).ok()?.trim_end().split_once(' ')?;
+            Some(Removed { name: String::from(name), generation: generation.parse().ok()?, until: 0 })
+        });
+        Book { table, grants, told: Vec::new(), removed: removed.flatten() }
     }
     /// A built-in app shares /data that an app of this name would own.
     pub fn reserved(&self, name: &str) -> bool {
@@ -312,12 +332,103 @@ impl Runtime {
     /// none of its answers and none of its /data.
     pub fn forget_app(&mut self, name: &str) {
         self.forget_consent(name);
+        self.wipe(name);
+    }
+    fn wipe(&mut self, name: &str) {
+        self.wipe_data(name);
+        self.diary_forget(name);
+    }
+    fn wipe_data(&mut self, name: &str) {
         for (n, dir) in self.fs.list("/data") {
             if policy::owns_data(name, &n) {
                 self.remove_tree(&alloc::format!("/data/{}", n), dir);
             }
         }
     }
+
+    /// How much app `name` keeps in its files, in bytes ("storage NAME"). None:
+    /// they are more than are counted while everything else on the phone waits.
+    pub fn keeps(&self, name: &str) -> Option<u64> {
+        let under = |dir: &str, own: &dyn Fn(&str) -> bool| -> Vec<(String, bool)> {
+            self.fs.list(dir).into_iter().filter(|(n, _)| own(n)).map(|(n, d)| (alloc::format!("{}/{}", dir, n), d)).collect()
+        };
+        let mut work = under("/data", &|n| policy::owns_data(name, n));
+        let (mut bytes, mut left) = (0, COUNTED);
+        while let Some((path, dir)) = work.pop() {
+            left = left.checked_sub(1)?;
+            if dir {
+                work.extend(under(&path, &|_| true));
+            } else {
+                bytes += self.fs.stat(&path).map_or(0, |s| s.size as u64);
+            }
+        }
+        Some(bytes)
+    }
+    /// What app `name` keeps goes, and it stays with what it was allowed
+    /// ("install-app .clear NAME"). Whoever asks for that has closed it first:
+    /// an app that is open would write all of it again.
+    pub fn clear_data(&mut self, name: &str) -> bool {
+        self.wipe_data(name);
+        super::data::sync(&mut self.fs)
+    }
+
+    /// App `name` was installed, replaced or uninstalled (`wipe`: its data
+    /// goes too): whatever has that name next starts with none of the answers
+    /// given to it. An app of that name that was deleted and might have come
+    /// back does not any more, and what it left is not the new one's.
+    pub fn settle_app(&mut self, name: &str, wipe: bool) {
+        if self.book.removed.as_ref().is_some_and(|r| r.name == name) {
+            self.drop_removed();
+        }
+        if wipe { self.forget_app(name) } else { self.forget_consent(name) }
+    }
+
+    // ---- an app that was deleted and may come back (`uninstall NAME undo`) ----
+
+    /// App `name` is about to be deleted: for COMES_BACK_NS its program keeps
+    /// its place on the disk and its data stays. What was deleted before it
+    /// goes now. False: it cannot come back, or that could not be noted.
+    pub fn note_removed(&mut self, name: &str, now: u64) -> bool {
+        self.drop_removed();
+        let Some(generation) = self.store.keep(name) else { return false };
+        let note = alloc::format!("{} {}\n", name, generation);
+        if !self.fs.replace(REMOVED, note.as_bytes(), 0) || !super::data::sync(&mut self.fs) {
+            self.unnote_removed();
+            return false;
+        }
+        self.book.removed = Some(Removed { name: String::from(name), generation, until: now + COMES_BACK_NS });
+        true
+    }
+    /// It is there again, or it never went: its data is its own.
+    pub fn unnote_removed(&mut self) {
+        self.store.let_go();
+        self.book.removed = None;
+        let _ = self.fs.unlink(REMOVED, false);
+    }
+    /// It does not come back: its data goes, unless the directory still has
+    /// it (the power went before it was written without it).
+    fn drop_removed(&mut self) {
+        let Some(r) = self.book.removed.take() else { return };
+        self.store.let_go();
+        match self.store.went(&r.name, r.generation) {
+            // (nobody can say: at the next start)
+            None => return,
+            Some(true) => self.wipe(&r.name),
+            Some(false) => {}
+        }
+        let _ = self.fs.unlink(REMOVED, false);
+    }
+    /// Its time is over (looked at once a second).
+    pub fn removed_tick(&mut self, now: u64) {
+        if self.book.removed.as_ref().is_some_and(|r| now >= r.until) {
+            self.drop_removed();
+        }
+    }
+    /// May app `name` still be taken back?
+    pub fn comes_back(&self, name: &str, now: u64) -> bool {
+        self.book.removed.as_ref().is_some_and(|r| r.name == name && now < r.until)
+    }
+
     /// Protected removal must establish durable account erasure before the
     /// APPSTORE provenance record can be removed. A bridge failure leaves the
     /// old release guard in force and removal may be retried.

@@ -107,6 +107,9 @@ impl server::Board for Phone {
     fn up(&self) -> bool {
         hci::up()
     }
+    fn power(&mut self, on: bool) {
+        hci::power(on);
+    }
     fn open(&mut self, pid: u32, app: &[u8], system: bool) -> Option<u8> {
         hci::open(pid, app, system)
     }

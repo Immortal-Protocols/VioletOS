@@ -463,6 +463,22 @@ fn notifications_are_private_on_the_lock_screen() {
 }
 
 #[test]
+fn battery_details_are_only_for_settings_while_visible() {
+    let settings = Caller { settings: true, system: true, front: true, ..Default::default() };
+    assert!(battery_detail_allowed(&settings));
+    for caller in [
+        Caller { front: true, ..Default::default() },
+        Caller { settings: false, ..settings },
+        Caller { front: false, ..settings },
+        Caller { locked: true, ..settings },
+        Caller { covered: true, ..settings },
+        Caller { usb: true, ..Default::default() },
+    ] {
+        assert!(!battery_detail_allowed(&caller));
+    }
+}
+
+#[test]
 fn sys_command_table() {
     let app = Caller::default();
     let front = Caller { front: true, ..app };
@@ -501,6 +517,12 @@ fn sys_command_table() {
     assert!(may("power", Some("off"), &Caller { locked: true, ..front }).is_err());
     assert!(may("power", None, &app).is_ok(), "plain power (the state) is anyone's");
     assert!(may("open", None, &Caller { covered: true, ..opener }).is_err());
+    // what an application of one's own looks like: for the page a person looks at, on an unlocked phone
+    assert!(may("picture", None, &front).is_ok() && may("picture", None, &app).is_err() && may("picture", None, &system).is_err());
+    assert!(may("picture", None, &Caller { locked: true, ..front }).is_err() && may("picture", None, &Caller { covered: true, ..front }).is_err());
+    // out of a place on a page: from the page a person looks at, whoever else may open something
+    assert!(may("open-here", None, &front).is_ok() && may("open-here", None, &app).is_err() && may("open-here", None, &opener).is_err());
+    assert!(may("open-here", None, &Caller { locked: true, ..front }).is_err() && may("open-here", None, &Caller { covered: true, ..front }).is_err());
     assert!(may("home", None, &app).is_err());
     assert!(may("home", None, &front).is_ok());
     assert!(may("apps", None, &system).is_err());
@@ -514,6 +536,11 @@ fn sys_command_table() {
     assert!(may("set", Some("time.city"), &front).is_ok());
     assert!(may("set", Some("relay"), &front).is_err());
     assert!(may("set", Some("relay"), &usb).is_ok() && may("set", Some("stun"), &system).is_ok());
+    // Whose an app is: the App Store's to say behind Home too, and nobody else's; from there it says nothing else.
+    let store = Caller { store: true, ..app };
+    assert!(may("set", Some("fp.mine.tides"), &store).is_ok());
+    assert!(may("set", Some("fp.mine.tides"), &app).is_err());
+    assert!(["fp.mineApps", "fp.look", "fp.unlock", "relay", "time.city"].iter().all(|k| may("set", Some(k), &store).is_err()));
     // Biometric unlock toggle: only Settings in front while unlocked, or USB.
     assert!(may("set", Some("fp.unlock"), &settings).is_ok());
     assert!(may("set", Some("fp.unlock"), &usb).is_ok());
@@ -738,6 +765,13 @@ fn home_delete_requires_unlocked_foreground_home() {
     }
     // The independent capability check still authorizes existing installers.
     assert!(may("uninstall", Some("notes"), &Caller { system: true, ..Default::default() }).is_ok());
+    // Undo is touched at the top edge, whatever is in front by then; not on a locked phone.
+    let settings = Caller { settings: true, system: true, covered: true, ..Default::default() };
+    for (verb, arg, caller) in [("uninstall", "undo", Caller { front: false, covered: true, ..home }), ("uninstall", "undo", settings), ("install-app", ".undo", Caller::default())] {
+        assert!(may(verb, Some(arg), &caller).is_ok());
+        assert!(may(verb, Some(arg), &Caller { locked: true, ..caller }).is_err());
+    }
+    assert!(may("install-app", Some(".remove"), &Caller::default()).is_err());
 }
 
 /// USB access: Settings on screen asks for the question or turns it off, nobody else, and not
@@ -807,4 +841,67 @@ fn the_cable_does_not_agree_to_an_install() {
     assert_eq!([100, 99 + CABLE_TOUCH_NS, 100 + CABLE_TOUCH_NS].map(|now| t.wait(now)), [60, 1, 0]);
     t.seen(0, 1000 + CABLE_TOUCH_NS); // another generation of the page
     assert!(t.recent(1000 + CABLE_TOUCH_NS));
+}
+
+#[test]
+fn usb_tap_ordinary_app_offer_allowlist_and_agent_offer_authority() {
+    use sysui::{is_ordinary_app_offer, may, usb_tap_may_accept_app_offer, Caller};
+
+    for ok in ["app|ready|0|Timer", "app|building|40|Timer", "app|failed|0|Timer"] {
+        assert!(is_ordinary_app_offer(Some(ok)), "{ok}");
+    }
+    for no in [
+        "app|installing|20|Timer",
+        "os|ready|0|My~system",
+        "os_full|ready|0|My~system",
+        "os_overlay|ready|0|Blue~Home",
+        "mixed|ready|0|Combo",
+        "unknown|ready|0|Mystery",
+        "-",
+        "",
+        "app|ready|101|Timer",
+        "app|ready|0|-",
+    ] {
+        assert!(!is_ordinary_app_offer(Some(no)), "{no}");
+    }
+    assert!(!is_ordinary_app_offer(None));
+
+    let home_front = Caller { front: true, system: true, opener: true, home: true, ..Caller::default() };
+    let settings_front = Caller { front: true, system: true, settings: true, ..Caller::default() };
+    let agent = Caller { system: true, opener: true, ..Caller::default() };
+    let third_party = Caller { front: true, ..Caller::default() };
+    let usb_caller = Caller { usb: true, ..Caller::default() };
+
+    // Only authentic Agent (never Home, Settings, third-party, or USB) may write agent.offer.
+    assert_eq!(may("set", Some("agent.offer"), &agent), Ok(()));
+    for other in [home_front, settings_front, third_party, usb_caller] {
+        assert_eq!(may("set", Some("agent.offer"), &other), Err("error not allowed\n"));
+    }
+
+    // Ordinary app offer accept from Home in front with USB access ON is allowed immediately.
+    assert!(usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &home_front, true, Some("app|ready|0|Timer")));
+    // USB access OFF, direct USB caller, non-Home, background, locked, or covered: all denied.
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &home_front, false, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { usb: true, ..home_front }, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &settings_front, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &third_party, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { front: false, ..home_front }, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { locked: true, ..home_front }, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { covered: true, ..home_front }, true, Some("app|ready|0|Timer")));
+    // Non-ordinary offers, offer_try, OS updates, meter, and malformed tokens: all denied.
+    for (line, offer) in [
+        ("set agent.cmd home1:offer_try", Some("app|ready|0|Timer")),
+        ("set agent.cmd :offer_accept", Some("app|ready|0|Timer")),
+        ("set agent.cmd home1:offer_accept extra", Some("app|ready|0|Timer")),
+        ("update manifest", Some("app|ready|0|Timer")),
+        ("update keep", Some("app|ready|0|Timer")),
+        ("update back", Some("app|ready|0|Timer")),
+        ("meter allow", Some("app|ready|0|Timer")),
+        ("set agent.cmd home1:offer_accept", Some("os|ready|0|My~system")),
+        ("set agent.cmd home1:offer_accept", Some("mixed|ready|0|Combo")),
+        ("set agent.cmd home1:offer_accept", Some("unknown|ready|0|Mystery")),
+        ("set agent.cmd home1:offer_accept", None),
+    ] {
+        assert!(!usb_tap_may_accept_app_offer(line, &home_front, true, offer), "{line} / {offer:?}");
+    }
 }

@@ -23,6 +23,9 @@ use core::mem::size_of;
 fn audio_abi_constants_and_structs_match_apps() {
     assert_eq!(abi::DEV_AUDIO, "/dev/violet/audio");
     assert_eq!(abi::AUDIO_IOC_CONFIG, 0x5610);
+    assert_eq!(abi::AUDIO_IOC_DROP, 0x5612);
+    assert_eq!(abi::AUDIO_IOC_MEDIA, 0x5611);
+    assert_ne!(abi::AUDIO_IOC_DROP, abi::AUDIO_IOC_MEDIA);
     assert_eq!(abi::AUDIO_FMT_S16LE, 1);
     assert_eq!(abi::AUDIO_FMT_F32LE, 2);
     assert_eq!(size_of::<abi::AudioConfig>(), 16);

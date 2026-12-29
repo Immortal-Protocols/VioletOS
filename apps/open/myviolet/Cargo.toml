@@ -5,3 +5,5 @@ edition = "2021"
 
 [dependencies]
 violet.workspace = true
+# (what an app looked like last is kept as a small PNG: looks.rs)
+miniz_oxide = "0.8"

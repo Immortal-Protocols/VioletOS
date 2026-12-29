@@ -2,23 +2,37 @@
 //! devices as ordinary Linux files (runtime/open/abi.rs), drawing on a
 //! 720x1600 canvas, text in the Go fonts, and HTTPS with rustls.
 pub mod agent;
+pub mod app_api;
 pub mod camera;
 pub mod canvas;
+pub mod clip;
 pub mod compositor;
+pub mod corner;
 pub mod device;
+pub mod dusk;
 mod emoji;
 pub mod faceplate;
 pub mod frame;
+pub mod gpu;
 pub mod haptic;
 #[cfg(feature = "net")]
 pub mod http;
 pub mod keyboard;
 pub mod location;
+/// What the phone says of itself: its charge, its room, its Mac.
+pub mod phone;
 pub mod paper;
 pub mod previous;
+/// Text one can take hold of: two taps, a drop at each end, the menu, the letter over the finger.
+pub mod select;
+#[cfg(feature = "net")]
+pub mod shop;
+/// For tests: whether what moves is one and the same picture all the way.
+pub mod still;
 pub mod store;
 pub mod text;
 pub mod time;
+pub mod top;
 pub mod ui;
 pub mod wifi;
 
@@ -38,14 +52,7 @@ pub mod colors {
     pub const ACCENT: Color = paper::VIOLET;
 }
 
-/// The cities Settings offers for the clock; Home shows the date there. The
-/// chosen index is the shared setting time.city.
-pub const CITIES: [&str; 20] = [
-    "San Francisco", "Oakland", "Los Angeles", "Seattle", "New York",
-    "Chicago", "Austin", "Miami", "Denver", "Boston",
-    "Honolulu", "Anchorage", "Mexico City", "London", "Paris",
-    "Berlin", "Tokyo", "Sydney", "Mumbai", "Cairo",
-];
+pub use time::CITIES;
 
 /// Where every app draws its "‹ Home" button (below the 72 px notch bar).
 pub const HOME_BOX: Rect = Rect::new(28, 84, 188, 142);

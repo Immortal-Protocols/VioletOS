@@ -1,10 +1,39 @@
 // Minimal Codex app-server stdio adapter for Violet voice & journal sessions.
 import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, renameSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { researchConfig, verifyResearchMcp } from './life-research.mjs';
 import { supportsSessionPermissionsVersion, voiceSessionPermissions } from './session-permissions.mjs';
+
+// Match CodexDirectTools.swift for sessions without conversational web access.
+// On first launch voice may reach Codex before typed chat creates its catalog.
+function directToolsArgs(bin) {
+  const home = process.env.CODEX_HOME;
+  if (!home || !process.env.VIOLET_CODEX_BIN) return [];
+  const file = join(home, 'violet-direct-tools-models.json');
+  if (!existsSync(file)) {
+    const tmp = file + '.' + process.pid + '.tmp';
+    try {
+      const listed = spawnSync(bin, ['debug', 'models'], {
+        encoding: 'utf8', timeout: 8000, maxBuffer: 16 * 1024 * 1024,
+      });
+      if (listed.status !== 0) return [];
+      const catalog = JSON.parse(listed.stdout);
+      if (!Array.isArray(catalog.models) || !catalog.models.some(m => m.tool_mode != null)) return [];
+      for (const model of catalog.models) model.tool_mode = null;
+      writeFileSync(tmp, JSON.stringify(catalog), { mode: 0o600, flag: 'wx' });
+      renameSync(tmp, file);
+    } catch {
+      if (!existsSync(file)) return [];
+    } finally {
+      try { rmSync(tmp, { force: true }); } catch {}
+    }
+  }
+  return ['-c', 'model_catalog_json=' + JSON.stringify(file)];
+}
 
 const refuse = (code, message) => Object.assign(Error(message), { code });
 
@@ -30,6 +59,7 @@ export class Codex extends EventEmitter {
     super();
     this.root = root;
     this.runtime = runtime;
+    this.permissions = voiceSessionPermissions(runtime.online);
     this.authMode = null;
     this.seq = 0;
     this.pending = new Map();
@@ -42,12 +72,14 @@ export class Codex extends EventEmitter {
 
   async init() {
     const bin = process.env.VIOLET_CODEX_WRAPPER || process.env.VIOLET_CODEX_BIN || 'codex';
-    const version = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 3000, maxBuffer: 4096 });
+    const version = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 15000, maxBuffer: 4096 });
     if (version.status !== 0 || !supportsSessionPermissionsVersion(version.stdout || '')) {
       throw this.isolationError();
     }
     this.clientVersion = version.stdout.trim().split(' ')[1];
     const providerArgs = [
+      // The direct-tools catalog makes the service reject web.run on every turn.
+      ...(this.runtime.online ? ['-c', 'features.code_mode_host=true'] : directToolsArgs(bin)),
       '-c', 'features.hooks=false',
       '-c', 'features.memories=false',
       '-c', 'features.apps=false',
@@ -57,7 +89,7 @@ export class Codex extends EventEmitter {
       '-c', 'features.shell_tool=false',
       '-c', 'project_doc_max_bytes=0',
       '-c', 'mcp_servers.node_repl.enabled=false',
-      ...voiceSessionPermissions.launchArgs(),
+      ...this.permissions.launchArgs(),
     ];
     this.child = spawn(
       bin,
@@ -157,7 +189,7 @@ export class Codex extends EventEmitter {
     let r;
     try {
       isolated = await this.isolatedVoiceConfig(cwd);
-      await voiceSessionPermissions.verifyListed(this.rpc.bind(this), cwd);
+      await this.permissions.verifyListed(this.rpc.bind(this), cwd);
       r = await this.rpc('thread/start', {
         cwd,
         approvalPolicy: 'never',
@@ -166,13 +198,13 @@ export class Codex extends EventEmitter {
         model,
         modelProvider: 'openai',
         ephemeral: true,
-        permissions: voiceSessionPermissions.id,
-        runtimeWorkspaceRoots: voiceSessionPermissions.roots(cwd),
+        permissions: this.permissions.id,
+        runtimeWorkspaceRoots: this.permissions.roots(cwd),
         serviceTier: this.serviceTier,
         environments: [],
         config: isolated,
       });
-      voiceSessionPermissions.checkActive(r, cwd);
+      this.permissions.checkActive(r, cwd);
       const current = await this.isolatedVoiceConfig(cwd);
       if (JSON.stringify(current) !== JSON.stringify(isolated)) throw Error('Effective configuration changed');
       const names = Object.keys(isolated)
@@ -295,9 +327,9 @@ export class Codex extends EventEmitter {
 
   async isolatedVoiceConfig(cwd) {
     const { config } = await this.rpc('config/read', { cwd, includeLayers: false });
-    voiceSessionPermissions.checkConfig(config);
+    this.permissions.checkConfig(config);
     const isolated = researchConfig(config);
-    if (!this.runtime.publicResearch) isolated.web_search = 'disabled';
+    if (!this.runtime.publicResearch && !this.runtime.online) isolated.web_search = 'disabled';
     return isolated;
   }
 
@@ -443,7 +475,7 @@ export class Codex extends EventEmitter {
     } catch {
       throw this.isolationError();
     }
-    const execution = { permissions: voiceSessionPermissions.id, environments: [], runtimeWorkspaceRoots: [] };
+    const execution = { permissions: this.permissions.id, environments: [], runtimeWorkspaceRoots: [] };
     const input = [{ type: 'text', text }, ...attachments];
     if (this.active) {
       const running = this.turnRoutes.get(this.active);

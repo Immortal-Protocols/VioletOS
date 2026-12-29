@@ -101,6 +101,7 @@ pub struct Scene<'a> {
     pub level: f32,
     /// The system's volume, 0 to 15.
     pub volume: u32,
+    pub output: Option<&'static str>,
     /// Mac Locomo connection mode (LAN, Relay, Offline).
     pub link: &'a LinkMode,
     /// Active sync progress text (e.g. "Saving favorites 2/5…", "Downloading over Wi-Fi…").
@@ -150,6 +151,7 @@ pub enum Action {
     GenStart,
     GenStop,
     OpenPlayer,
+    ChooseOutput,
     ClosePlayer,
     Toggle,
     /// The next track (1) or the one before (-1).
@@ -176,6 +178,7 @@ enum Hit {
     RowHeart(usize),
     /// Heart toggle at the top right of the pocket-radio player.
     PlayerHeart,
+    Output,
     Back,
     Close,
     Mini,
@@ -254,6 +257,7 @@ fn press_feel(hit: Hit) -> Option<&'static str> {
         | Hit::SaveAll
         | Hit::RowHeart(_)
         | Hit::PlayerHeart
+        | Hit::Output
         | Hit::GenCountDec
         | Hit::GenCountInc
         | Hit::GenPreset(_)
@@ -1301,6 +1305,7 @@ impl Music {
                         if down.moved && down.drag == Drag::Edge(list) {
                             // the page follows the finger one to one; leftward it resists
                             let v = down.from + dx - down.ox;
+                            fp::back::detent(self.carry.value, v, W);
                             self.carry.set(if v < 0. { rubberband(v, W) } else { v });
                             self.carry_right = true;
                         }
@@ -1384,10 +1389,9 @@ impl Music {
                         Drag::Edge(_) => {
                             let at = self.carry.value;
                             // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
-                            let (leaves, thrown) = fp::back::release(&down.trail, at / W, W);
+                            let (leaves, thrown) = fp::back::finish(&down.trail, at / W, W);
                             if leaves {
                                 self.thrown = (thrown.max(0.), at.max(0.));
-                                fp::feel::haptic("tick");
                                 asked.push(Action::Back);
                             } else {
                                 self.carry.release(0., true, vx, now);
@@ -1418,7 +1422,7 @@ impl Music {
                     }
                     _ => self.set_typing(false),
                 }
-                if Self::studio() && *s.view != View::Generate && !matches!(hit, Hit::Row(_) | Hit::Back | Hit::Close | Hit::Mini | Hit::MiniKey | Hit::Play | Hit::Prev | Hit::Next | Hit::PlayerHeart) {
+                if Self::studio() && *s.view != View::Generate && !matches!(hit, Hit::Row(_) | Hit::Back | Hit::Close | Hit::Mini | Hit::MiniKey | Hit::Play | Hit::Prev | Hit::Next | Hit::PlayerHeart | Hit::Output) {
                     asked.extend(self.s_action(hit, s));
                     return asked;
                 }
@@ -1442,6 +1446,7 @@ impl Music {
                         None => return asked,
                     },
                     Hit::PlayerHeart => Action::ToggleCurrentFavorite,
+                    Hit::Output => Action::ChooseOutput,
                     Hit::Back => {
                         if *s.view == View::Generate && s.gen_picker.is_some() {
                             Action::GenClosePicker
@@ -2407,9 +2412,22 @@ pub fn level_now(player: Option<&crate::player::Player>) -> f32 {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/live_appearance.rs"]
+mod live_appearance;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use violet::faceplate::look::{settings_from, wear};
+
+    #[test]
+    fn live_appearance_music_shelf() {
+        let _look = crate::kit::tests::wearing();
+        let tracks = library();
+        let scene = scene(&View::Stations, &tracks, &[], None);
+        let mut face = Music::new();
+        live_appearance::verify("music", |cv| face.draw(cv, &scene));
+    }
 
     fn library() -> Vec<Track> {
         let (mut tracks, mut local) = (Vec::new(), Default::default());
@@ -2436,6 +2454,7 @@ mod tests {
             bands: [0.; BANDS],
             level: 0.,
             volume: 12,
+            output: None,
             link: &OFFLINE,
             sync_msg: "",
             mac_status: "",

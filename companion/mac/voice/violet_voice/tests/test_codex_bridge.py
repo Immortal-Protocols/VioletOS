@@ -25,7 +25,7 @@ from test_mac_typed_audio import _FakeBridge, _wait_for
 from violet_voice.bus import Bus
 from violet_voice.codex_client import CodexClient
 from test_mac_typed_audio import _FakeSpeaker, _FakeUtterance
-from violet_voice.codex_conductor import TaskAnnouncement
+from violet_voice.codex_conductor import CONVERSATION_POLICY, TaskAnnouncement
 from violet_voice.conductor import VioletConductor
 from violet_voice.local_inkling import InklingUnavailable, LocalInklingChat
 from violet_voice.transcripts import Transcripts
@@ -63,9 +63,14 @@ class FakeCodex:
         self.set(account=account(), pages=[[TERRA, SOL], [ASTRA]], config=CONFIG, turns=[{}])
         program = self.dir / "codex"
         # the version without starting Python: the bridge waits 3 s for it, which a busy machine can exceed
-        program.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.169.0' && exit\nexec '{sys.executable}' '{HERE / 'fake_codex_voice.py'}' \"$@\"\n")
+        program.write_text(f"""#!/bin/sh
+[ "$1" = --version ] && echo 'codex-cli 0.169.0' && exit
+if [ "$1" = debug ]; then cat "$CODEX_HOME/models.json"; exit; fi
+exec '{sys.executable}' '{HERE / 'fake_codex_voice.py'}' "$@"
+""")
         program.chmod(program.stat().st_mode | stat.S_IXUSR)
         env = patch.dict(os.environ, {"VIOLET_CODEX_BIN": str(program), "FAKE_CODEX_DIR": str(self.dir),
+                                      "CODEX_HOME": str(self.dir),
                                       "VIOLET_NODE_BIN": NODE})
         env.start()
         case.addCleanup(env.stop)
@@ -121,6 +126,22 @@ class CodexBridgeTests(unittest.TestCase):
             self.say(*args, **kwargs)
         self.assertEqual(str(caught.exception), code)
         self.assertEqual(len(self.codex.calls("turn/start", "turn/steer")), before, "a refused route reached Codex")
+
+    def test_voice_first_launch_creates_direct_catalog(self):
+        model = {"slug": "test", "tool_mode": "code_mode_only", "other": 7}
+        (self.codex.dir / "models.json").write_text(json.dumps({"models": [model]}))
+        self.open()
+        catalog = self.codex.dir / "violet-direct-tools-models.json"
+        self.assertEqual(json.loads(catalog.read_text()), {"models": [dict(model, tool_mode=None)]})
+        self.assertIn("model_catalog_json=" + json.dumps(str(catalog)), self.codex.calls("argv")[-1])
+        self.assertIn("features.shell_tool=false", self.codex.calls("argv")[-1])
+
+    def test_voice_uses_existing_typed_catalog(self):
+        catalog = self.codex.dir / "violet-direct-tools-models.json"
+        catalog.write_text('{"models":[]}')
+        self.open()
+        self.assertIn("model_catalog_json=" + json.dumps(str(catalog)), self.codex.calls("argv")[-1])
+        self.assertEqual(catalog.read_text(), '{"models":[]}')
 
     def test_each_turn_carries_its_own_model_level_and_speed_on_one_thread(self):
         opened = self.open()
@@ -334,6 +355,21 @@ class CodexBridgeTests(unittest.TestCase):
         self.codex.set(pages=[[model("gpt-6.1-terra", tiers=())]])
         with self.assertRaisesRegex(RuntimeError, "^fast_unavailable$"):
             self.open(per_turn=False)
+
+    def test_live_web_for_conversation_and_user_app_tasks(self):
+        (self.codex.dir / "models.json").write_text(json.dumps({"models": [{"tool_mode": "code_mode_only"}]}))
+        for session, online in (("conversation", True), ("app-1", True), ("other", False)):
+            self.client.request("open", session, cwd=str(self.codex.dir), model="gpt-6.1-terra",
+                                instructions=CONVERSATION_POLICY, tools=[], modelPerTurn=True)
+            start = self.codex.calls("thread/start")[-1]
+            self.assertEqual(start["developerInstructions"], CONVERSATION_POLICY)
+            self.assertEqual(start["config"]["web_search"], "live" if online else "disabled")
+            args = self.codex.calls("argv")[-1]
+            self.assertIn('"network" = {"enabled" = ' + str(online).lower() + '}', ' '.join(args))
+            self.assertEqual("features.code_mode_host=true" in args, online)
+            self.assertEqual(any("model_catalog_json=" in arg for arg in args), not online)
+            self.assertIn("features.shell_tool=false", args)
+            self.assertEqual(start["runtimeWorkspaceRoots"], [])
 
     def test_isolation_is_checked_for_every_kind_of_session_and_every_turn(self):
         loose = {**CONFIG, "sandbox_mode": "danger-full-access"}
@@ -618,7 +654,7 @@ class StoppedCodexTests(unittest.TestCase):
         self.assertEqual(self.history(), [(True, edit), (False, "Which colors?")])
         submitted, = self.codex.calls("turn/start")
         self.assertIn("Rainbows.", submitted["input"][0]["text"])
-        self.assertEqual(c.bridge.sent, [("build", {"task": 1, "request": request})])
+        self.assertEqual(c.bridge.sent, [("build", {"task": 1, "request": request, "phone_turn": 1})])
         local.tool_executor.assert_not_called()
 
     def test_a_message_that_was_not_sent_is_not_in_the_chat_so_far(self):

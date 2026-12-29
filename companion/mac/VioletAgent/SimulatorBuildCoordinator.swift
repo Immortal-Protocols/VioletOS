@@ -153,7 +153,8 @@ final class SimulatorBuildCoordinator {
             )
         }
 
-        // Phone-originated user apps: hidden simulator smoke-test passed -> auto-deliver to physical phone.
+        // Phone-originated user apps: hidden simulator smoke-test passed -> honor receiving phone autoApps.
+        // ON installs directly; OFF or unknown shows an approval card (never silently approves).
         if case .physical(let phoneKey) = origin,
            Self.shouldAutoDeliver(origin: origin, kind: target.promotionKind),
            case .userApp(let name, let title, let workspace, let artifactURL) = target {
@@ -169,6 +170,34 @@ final class SimulatorBuildCoordinator {
                         autoDeliveredPhoneKey: nil
                     )
                 }
+            }
+            let delivery = await MainActor.run {
+                BuildPlace.decide(host.buildPlaceFacts(.handset(phoneKey))).delivery
+            }
+            if delivery == .card {
+                let staged = promotionService.stage(
+                    kind: .app,
+                    targetName: name,
+                    title: title,
+                    summary: summary,
+                    screenshotPath: resolvedScreenshot,
+                    artifactPath: artifactURL?.path,
+                    workspacePath: workspace?.path
+                )
+                let offered: (Bool, String) = await withCheckedContinuation { cont in
+                    DispatchQueue.main.async {
+                        host.promoteDraftToPhysicalPhone(id: staged.id, forceApprovalCard: true) { ok, msg in
+                            cont.resume(returning: (ok, msg))
+                        }
+                    }
+                }
+                return SimulatorVerificationOutcome(
+                    ok: offered.0,
+                    screenshotPath: resolvedScreenshot,
+                    summary: offered.0 ? offered.1 : offered.1,
+                    stagedPromotion: staged,
+                    autoDeliveredPhoneKey: nil
+                )
             }
             let delivered: (Bool, String) = await withCheckedContinuation { cont in
                 host.sendAppToPhysicalViolet(
@@ -280,6 +309,247 @@ final class SimulatorBuildCoordinator {
         throw PromotionSafetyError.releaseBuildFailed("Release build for '\(name)' did not return an output artifact path.")
     }
 
+    /// Rebuilds a native user app with `--release` for the physical phone's exact architecture
+    /// (supporting `os-workspace/<name>`, `os-workspace/apps/open/<name>`, and `<workspace>/apps/<name>`).
+    /// Never ships `emu-fast` or `VBDL1`, and never falls back to stale `python/<name>`.
+    static func buildReleaseUserApp(
+        promotion: StagedPromotion,
+        targetArch: String,
+        osWorkspaceRoot: URL?,
+        localRepo: URL?,
+        supportDirectory: URL
+    ) async throws -> URL {
+        guard let arch = LocalMacOverlaySigner.buildArch(from: targetArch) else {
+            throw PromotionSafetyError.releaseBuildFailed("Unsupported physical phone architecture '\(targetArch)'.")
+        }
+        guard let project = PromotionService.resolveNativeAppProject(
+            name: promotion.targetName,
+            artifactPath: promotion.artifactPath,
+            workspacePath: promotion.workspacePath,
+            osWorkspaceRoot: osWorkspaceRoot,
+            localRepo: localRepo
+        ) else {
+            throw PromotionSafetyError.releaseBuildFailed(
+                "Could not locate native Rust source for '\(promotion.targetName)' to build a release binary for your phone."
+            )
+        }
+
+        let repoRoot: URL
+        switch project.layout {
+        case .osOpenApp(let r), .standaloneCargo(let r):
+            repoRoot = r
+        }
+
+        let releaseRoot = supportDirectory.appendingPathComponent("release-builds", isDirectory: true)
+        try FileManager.default.createDirectory(at: releaseRoot, withIntermediateDirectories: true)
+        let outURL = releaseRoot.appendingPathComponent("\(project.name)-\(arch)-release")
+
+        var baseEnv = ProcessInfo.processInfo.environment
+        baseEnv["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (baseEnv["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        var env = HermeticToolchain.shared.buildEnvironment(
+            base: baseEnv,
+            workspace: nil,
+            support: supportDirectory
+        )
+        env["VIOLET_RELEASE"] = "1"
+        let hermeticPython = env["VIOLET_HOST_PYTHON"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
+        let pythonPath = hermeticPython ?? "/usr/bin/python3"
+
+        let bundledRuntime = Bundle.main.resourceURL?.appendingPathComponent("violet-runtime", isDirectory: true)
+        let toolsCandidates = [localRepo, bundledRuntime, repoRoot, osWorkspaceRoot].compactMap { $0 }
+        guard let toolsDir = toolsCandidates.first(where: {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("tools/build_initfs.py").path)
+        }) else {
+            throw PromotionSafetyError.releaseBuildFailed("VioletOS build tools (tools/build_initfs.py) not found for release rebuild of '\(project.name)'.")
+        }
+
+        let helperScript = #"""
+import json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+repo_root = Path(sys.argv[1]).resolve()
+tools_root = Path(sys.argv[2]).resolve()
+project_dir = Path(sys.argv[3]).resolve()
+app_name = sys.argv[4]
+arch = sys.argv[5]
+out_path = Path(sys.argv[6]).resolve()
+cargo_target_dir = Path(sys.argv[7]).resolve()
+
+sys.path.insert(0, str(tools_root / "tools"))
+import build_initfs
+import elf_check
+import violet_emu
+
+violet_emu._bind_module_root(build_initfs, repo_root)
+arch = build_initfs.arch_of(arch)
+target = build_initfs.ARCHES[arch]["target"]
+env_boot = violet_emu._configured_build_env(target, repo=repo_root)
+os.environ.update(env_boot)
+
+if build_initfs.pie():
+    build_initfs.relro_seal(arch=arch)
+cargo, cenv = build_initfs.cargo_build_env(arch)
+cenv["CARGO_TARGET_DIR"] = str(cargo_target_dir)
+pkg = build_initfs.cargo_package(project_dir)
+
+violet_crate = tools_root / "apps" / "lib" / "violet"
+if not violet_crate.is_dir():
+    violet_crate = repo_root / "apps" / "lib" / "violet"
+if not violet_crate.is_dir():
+    raise SystemExit(f"violet crate not found under {tools_root / 'apps/lib/violet'}")
+
+atlas_crate = tools_root / "apps" / "lib" / "atlas"
+if not atlas_crate.is_dir():
+    atlas_crate = repo_root / "apps" / "lib" / "atlas"
+
+with tempfile.TemporaryDirectory(prefix=f"violet-rel-{app_name}-") as td:
+    tmp_ws = Path(td)
+    os.symlink(project_dir, tmp_ws / app_name)
+    ws_deps = [f'violet = {{ path = "{violet_crate.as_posix()}" }}']
+    if atlas_crate.is_dir():
+        ws_deps.append(f'atlas = {{ path = "{atlas_crate.as_posix()}" }}')
+    cargo_toml = (
+        '[workspace]\n'
+        'resolver = "2"\n'
+        f'members = ["{app_name}"]\n\n'
+        '[workspace.dependencies]\n'
+        + "\n".join(ws_deps) + "\n\n"
+        '[profile.release]\n'
+        'opt-level = "z"\n'
+        'strip = true\n'
+        'lto = true\n'
+        'codegen-units = 1\n'
+        'panic = "abort"\n\n'
+        '[profile.release.package.violet]\n'
+        'opt-level = 3\n'
+    )
+    (tmp_ws / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
+    for lock_cand in (repo_root / "apps" / "Cargo.lock", tools_root / "apps" / "Cargo.lock"):
+        if lock_cand.is_file():
+            shutil.copy2(lock_cand, tmp_ws / "Cargo.lock")
+            break
+    cmd = [
+        str(cargo), "build", "--release", "--offline",
+        "--target", target,
+        "--features", "violet/image-fonts",
+        "-p", pkg,
+    ]
+    proc = subprocess.run(cmd, cwd=tmp_ws, env=cenv)
+    if proc.returncode != 0:
+        raise SystemExit(proc.returncode)
+
+built_bin = cargo_target_dir / target / "release" / pkg
+if not built_bin.is_file():
+    raise SystemExit(f"Release binary not found at {built_bin}")
+data = built_bin.read_bytes()
+elf_check.check({f"apps/{app_name}": data}, fixed_ok=set(), allow_fixed=elf_check.fixed_allowed(), arch=arch)
+manifest_file = project_dir / build_initfs.MANIFEST
+if manifest_file.is_file() and not data.endswith(b"VMF1"):
+    data = build_initfs.envelope(manifest_file.read_text(encoding="utf-8"), data)
+out_path.parent.mkdir(parents=True, exist_ok=True)
+tmp_out = out_path.with_suffix(".tmp")
+tmp_out.write_bytes(data)
+tmp_out.chmod(0o755)
+tmp_out.replace(out_path)
+print(json.dumps({"ok": True, "path": str(out_path), "bytes": len(data), "arch": arch, "profile": "release"}))
+"""#
+
+        let cargoTargetDir = releaseRoot.appendingPathComponent("cargo-target", isDirectory: true)
+        let result = try await Emulator.runSubprocess(
+            executableURL: URL(fileURLWithPath: pythonPath),
+            arguments: [
+                "-c", helperScript,
+                repoRoot.path,
+                toolsDir.path,
+                project.projectDir.path,
+                project.name,
+                arch,
+                outURL.path,
+                cargoTargetDir.path,
+            ],
+            currentDirectoryURL: repoRoot,
+            environment: env
+        )
+        guard result.exitCode == 0 else {
+            let tail = (result.stderr.isEmpty ? result.stdout : result.stderr)
+                .split(separator: "\n").suffix(6).joined(separator: " ")
+            throw PromotionSafetyError.releaseBuildFailed("Release build for '\(project.name)' (\(arch)) failed: \(tail)")
+        }
+        try PromotionService.validatePhysicalArtifact(url: outURL, profile: "release")
+        return outURL
+    }
+
+    /// Starts a background `--release` rebuild for a native user app whose Preview artifact is
+    /// simulator-only (`emu-fast` / `VBDL1`), then publishes the release blob to the physical phone.
+    func prebuildReleaseApp(
+        promotion: StagedPromotion,
+        phoneKey: String,
+        targetArch: String,
+        host: HostModel
+    ) {
+        guard promotion.kind == .app else { return }
+        let offerId = promotion.id
+        guard let buildArch = LocalMacOverlaySigner.buildArch(from: targetArch) else {
+            promotionService.overlayBuildFailed(id: offerId, message: "Unsupported physical phone architecture '\(targetArch)'.")
+            return
+        }
+
+        prebuildLock.lock()
+        if inFlightPrebuilds[offerId] != nil {
+            prebuildLock.unlock()
+            return
+        }
+
+        let buildTask = Task<URL, Error> { [weak self] in
+            let (osWS, localRepo, expectedArch): (URL?, URL?, String?) = await MainActor.run {
+                (
+                    Emulator.shared.osWorkspaceURL,
+                    host.effectiveLocalRepo,
+                    host.tenants[phoneKey]?.phoneArch ?? buildArch
+                )
+            }
+            let releaseURL = try await Self.buildReleaseUserApp(
+                promotion: promotion,
+                targetArch: buildArch,
+                osWorkspaceRoot: osWS,
+                localRepo: localRepo,
+                supportDirectory: host.support
+            )
+            let raw = try Data(contentsOf: releaseURL)
+            _ = try AppBuildDeployPipeline.validateProgram(
+                raw,
+                name: promotion.targetName,
+                sourceDir: nil,
+                expectedArch: expectedArch,
+                isEmulator: false
+            )
+            if let self {
+                self.prebuildLock.lock()
+                self.prebuiltBinaries[offerId] = releaseURL
+                self.prebuildLock.unlock()
+                self.promotionService.appBuilt(id: offerId, raw: raw, releaseArtifactURL: releaseURL)
+            }
+            return releaseURL
+        }
+        inFlightPrebuilds[offerId] = buildTask
+        prebuildLock.unlock()
+
+        Task { [weak self] in
+            do {
+                _ = try await buildTask.value
+                self?.prebuildLock.lock()
+                self?.inFlightPrebuilds.removeValue(forKey: offerId)
+                self?.prebuildLock.unlock()
+            } catch {
+                guard let self else { return }
+                self.prebuildLock.lock()
+                self.inFlightPrebuilds.removeValue(forKey: offerId)
+                self.prebuildLock.unlock()
+                self.promotionService.overlayBuildFailed(id: offerId, message: error.localizedDescription)
+            }
+        }
+    }
+
     /// Immediately starts a background target-architecture `--release` build when the user clicks
     /// `Send to Violet`, streaming inline `building` progress ticks to the phone card and flipping
     /// the card to `ready` once the binary is cached (or handing straight off to an already-accepted install).
@@ -290,12 +560,19 @@ final class SimulatorBuildCoordinator {
         host: HostModel
     ) {
         guard promotion.kind == .osOverlay else { return }
-        guard let buildArch = LocalMacOverlaySigner.buildArch(from: targetArch) else { return }
         let offerId = promotion.id
+        guard let buildArch = LocalMacOverlaySigner.buildArch(from: targetArch) else {
+            promotionService.overlayBuildFailed(id: offerId, message: "Unsupported physical phone architecture '\(targetArch)'.")
+            return
+        }
 
         prebuildLock.lock()
         if let existing = prebuiltBinaries[offerId], FileManager.default.fileExists(atPath: existing.path) {
             prebuildLock.unlock()
+            // Published to a phone that pulls: signed, stored and published again.
+            if promotionService.isPublished(offerId) {
+                return built(existing, offerId: offerId, buildArch: buildArch)
+            }
             _ = promotionService.sendPhoneJSON?(phoneKey, [
                 "t": "offer_status",
                 "offer_id": offerId,
@@ -321,7 +598,7 @@ final class SimulatorBuildCoordinator {
                     if Task.isCancelled { break }
                     await MainActor.run {
                         guard let self else { return }
-                        if let current = self.promotionService.promotion(id: offerId),
+                        if let current = self.promotionService.promotion(id: offerId), current.publishedTo == nil,
                            current.state == .offered || current.state == .promoting {
                             _ = self.promotionService.sendPhoneJSON?(phoneKey, [
                                 "t": "offer_status",
@@ -353,7 +630,9 @@ final class SimulatorBuildCoordinator {
                 self.inFlightPrebuilds.removeValue(forKey: offerId)
                 self.prebuildLock.unlock()
                 await MainActor.run {
-                    if self.promotionService.promotion(id: offerId)?.state == .offered {
+                    if self.promotionService.isPublished(offerId) {
+                        self.built(builtURL, offerId: offerId, buildArch: buildArch)
+                    } else if self.promotionService.promotion(id: offerId)?.state == .offered {
                         _ = self.promotionService.sendPhoneJSON?(phoneKey, [
                             "t": "offer_status",
                             "offer_id": offerId,
@@ -369,7 +648,9 @@ final class SimulatorBuildCoordinator {
                 self.inFlightPrebuilds.removeValue(forKey: offerId)
                 self.prebuildLock.unlock()
                 await MainActor.run {
-                    if self.promotionService.promotion(id: offerId)?.state == .offered {
+                    if self.promotionService.isPublished(offerId) {
+                        self.promotionService.overlayBuildFailed(id: offerId, message: error.localizedDescription)
+                    } else if self.promotionService.promotion(id: offerId)?.state == .offered {
                         self.promotionService.markFailed(id: offerId, error: error.localizedDescription)
                         _ = self.promotionService.sendPhoneJSON?(
                             phoneKey, PromotionService.endedPayload(offerId: offerId, reason: error.localizedDescription))
@@ -379,7 +660,19 @@ final class SimulatorBuildCoordinator {
         }
     }
 
+    /// A published overlay's ELF: checked, then signed for the phone and published with its blob.
+    private func built(_ url: URL, offerId: String, buildArch: String) {
+        do {
+            try PromotionService.validatePhysicalArtifact(url: url, profile: "release")
+            let elf = try Data(contentsOf: url)
+            promotionService.overlayBuilt(id: offerId, elf: elf, arch: LocalMacOverlaySigner.overlayArch(from: buildArch) ?? buildArch)
+        } catch {
+            promotionService.overlayBuildFailed(id: offerId, message: error.localizedDescription)
+        }
+    }
+
     /// Executes a phone-accepted promotion (`accept_offer`) — NEVER re-sends `staged_offer`.
+    /// A phone that pulls an app or overlay never comes here: PromotionService answers its accept itself.
     /// - `.app`: streams & installs live over PhoneLink via `host.sendAppToPhysicalViolet`.
     /// - `.osOverlay`: ensures P-256 key enrollment, builds `--release` ELF, signs canonical `VOVL1\0`
     ///   payload, and streams `overlay_install` + `0x30` chunks + `overlay_install_end`.
@@ -395,20 +688,58 @@ final class SimulatorBuildCoordinator {
         case .app:
             let fileURL = promotion.artifactPath.map { URL(fileURLWithPath: $0) }
             let workspaceURL = promotion.workspacePath.map { URL(fileURLWithPath: $0) }
+            let deviceProof = fileURL.flatMap { try? Data(contentsOf: $0) }.flatMap {
+                try? West3DPhoneBuild.verifiedProof(support: host.support, package: promotion.targetName, bytes: $0)
+            }
+            if PromotionService.isSimulatorArtifactPath(promotion.artifactPath) && deviceProof == nil {
+                Task {
+                    do {
+                        let (osWS, localRepo): (URL?, URL?) = await MainActor.run {
+                            (Emulator.shared.osWorkspaceURL, host.effectiveLocalRepo)
+                        }
+                        let releaseURL = try await Self.buildReleaseUserApp(
+                            promotion: promotion,
+                            targetArch: targetArch,
+                            osWorkspaceRoot: osWS,
+                            localRepo: localRepo,
+                            supportDirectory: host.support
+                        )
+                        try PromotionService.validatePhysicalArtifact(url: releaseURL, profile: "release")
+                        await MainActor.run {
+                            host.sendAppToPhysicalViolet(
+                                name: promotion.targetName,
+                                title: promotion.title,
+                                fileURL: releaseURL,
+                                fromWorkspace: workspaceURL,
+                                done: done
+                            )
+                        }
+                    } catch {
+                        await MainActor.run { done(false, error.localizedDescription) }
+                    }
+                }
+                return
+            }
             do {
-                try PromotionService.validatePhysicalArtifact(url: fileURL)
+                try PromotionService.validatePhysicalArtifact(url: fileURL, verifiedDeviceBuild: deviceProof)
             } catch {
                 done(false, error.localizedDescription)
                 return
             }
+            // Carry only the checked chat draft across the queue hop.
+            let origin = HandsetInstallOrigin.current.flatMap { $0.draft == nil ? nil : $0 }
             DispatchQueue.main.async {
-                host.sendAppToPhysicalViolet(
-                    name: promotion.targetName,
-                    title: promotion.title,
-                    fileURL: fileURL,
-                    fromWorkspace: workspaceURL,
-                    done: done
-                )
+                HandsetInstallOrigin.$current.withValue(origin) {
+                    PromotionService.$acceptedOffer.withValue(promotion) {
+                        host.sendAppToPhysicalViolet(
+                            name: promotion.targetName,
+                            title: promotion.title,
+                            fileURL: fileURL,
+                            fromWorkspace: workspaceURL,
+                            done: done
+                        )
+                    }
+                }
             }
 
         case .osOverlay:
@@ -496,6 +827,8 @@ final class SimulatorBuildCoordinator {
                                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                                 if Task.isCancelled { break }
                                 await MainActor.run {
+                                    // (not for an overlay removed, failed or ended on the phone meanwhile)
+                                    guard self.promotionService.stillSending(promotion.id) else { return }
                                     _ = self.promotionService.sendPhoneJSON?(phoneKey, [
                                         "t": "offer_status",
                                         "offer_id": promotion.id,
@@ -532,6 +865,11 @@ final class SimulatorBuildCoordinator {
 
                     // 5. Transition phone card inline to Installing and stream overlay_install -> 0x30 chunks -> overlay_install_end.
                     await MainActor.run {
+                        // Removed on the phone, or ended here, while it was built: none of it goes.
+                        guard self.promotionService.stillSending(promotion.id) else {
+                            done(false, self.promotionService.promotion(id: promotion.id)?.lastError ?? "Stopped on your phone.")
+                            return
+                        }
                         guard let tenant = host.tenants[phoneKey], tenant.online else {
                             done(false, "Violet phone went offline before the signed overlay could be streamed.")
                             return

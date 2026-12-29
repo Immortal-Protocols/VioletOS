@@ -210,6 +210,7 @@ export class Antigravity extends EventEmitter {
   }
 
   handleUpdate(params) {
+    if (this.switchingTurns.has(this.active)) return;
     if (params.sessionId && params.sessionId !== this.thread) return;
     const u = params.update || {};
     if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && u.content.text) {
@@ -244,6 +245,7 @@ export class Antigravity extends EventEmitter {
   }
 
   async submit(text, route) {
+    if (this.interrupting) await this.interrupting;
     if (this.ended) throw refuse('turn_failed', 'Antigravity process stopped');
     if (this.active) throw refuse('turn_in_progress', 'A turn is already in progress');
     if (this.runtime.modelPerTurn && !route?.model) throw refuse('model_required', 'Choose a Google Antigravity model on your Mac.');
@@ -263,7 +265,7 @@ export class Antigravity extends EventEmitter {
 
     this.rpc('session/prompt', { sessionId: this.thread, prompt: [{ type: 'text', text }] }, 300000)
       .then(res => {
-        if (this.turnText) this.emit('message', this.turnText, 'final_answer', turnId);
+        if (!this.switchingTurns.has(turnId) && this.turnText) this.emit('message', this.turnText, 'final_answer', turnId);
         this.finishTurn(turnId, res?.stopReason === 'cancelled' ? 'interrupted' : 'completed', null);
       })
       .catch(err => this.finishTurn(turnId, 'failed', { message: err.message || 'Antigravity turn failed', code: classifyError(err) }));
@@ -280,10 +282,26 @@ export class Antigravity extends EventEmitter {
   }
 
   async interruptForModelSwitch() {
+    if (this.interrupting) return this.interrupting;
     if (!this.active || !this.thread) return {};
-    this.switchingTurns.add(this.active);
+    const turn = this.active;
+    this.switchingTurns.add(turn);
+    // session/cancel is a notification. Consume the old prompt response before
+    // another turn can use the same session's untagged updates.
+    let ended, timer;
+    const waiting = new Promise((resolve, reject) => {
+      ended = event => { if (event.id === turn) resolve({}); };
+      this.on('turnEnded', ended);
+      timer = setTimeout(() => reject(refuse('turn_failed', 'Antigravity did not stop the previous reply')), 15000);
+    });
+    this.interrupting = waiting;
     this.write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this.thread } });
-    return {};
+    try { return await waiting; }
+    finally {
+      clearTimeout(timer);
+      this.off('turnEnded', ended);
+      if (this.interrupting === waiting) this.interrupting = null;
+    }
   }
 
   write(obj) { if (this.child && !this.ended) this.child.stdin.write(JSON.stringify(obj) + '\n'); }

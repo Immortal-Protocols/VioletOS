@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -18,6 +19,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import bundle_toolchain as bt  # noqa: E402
+import source_toolchain  # noqa: E402
 import mac_build_utils as mbu  # noqa: E402
 import scan_macos_bundle as smb  # noqa: E402
 import sign_and_notarize_macos as snm  # noqa: E402
@@ -63,6 +65,14 @@ def _make_minimal_app(root: Path) -> Path:
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
     (app / "Contents" / "Helpers").mkdir()
     _compile_macho(app / "Contents" / "Helpers" / "node")  # the scan requires the bundled Node
+    _compile_macho(app / "Contents" / "Helpers" / "git")
+    # Synthetic Git payload; the scan test supplies its expected source hashes.
+    source = res / smb.bundle_git.SOURCE_DIR
+    source.mkdir()
+    (source / "COPYING").write_text("synthetic Git license\n", encoding="utf-8")
+    with tarfile.open(source / smb.bundle_git.ARCHIVE, "w:xz") as archive:
+        archive.add(source / "COPYING", arcname=f"git-{smb.bundle_git.VERSION}/COPYING")
+    shutil.copyfile(smb.bundle_git.RECIPE, source / smb.bundle_git.RECIPE.name)
     return app
 
 
@@ -175,6 +185,65 @@ def _make_synthetic_staged_toolchain(tc: Path, lock: dict) -> Path:
 
 
 class BundleToolchainTests(unittest.TestCase):
+    def test_source_build_rejects_bad_download_before_mount(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(source_toolchain.subprocess, "run") as run:
+            dest = Path(td) / "staged"
+            with mock.patch.object(source_toolchain, "sha256_file", return_value="wrong"), \
+                    self.assertRaisesRegex(SystemExit, "checksum mismatch"):
+                source_toolchain.ensure(dest)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][0], "/usr/bin/curl")
+            self.assertFalse(dest.exists())
+
+    def test_source_build_publishes_only_after_compilation_and_reuses_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "staged"
+
+            def populate(work: Path, target: Path) -> None:
+                target.mkdir()
+                (target / "manifest.json").write_text("{}")
+
+            with mock.patch.object(source_toolchain, "fetch", side_effect=populate) as fetch, \
+                    mock.patch.object(bt, "verify_toolchain") as verify:
+                verify.return_value = {"passed": False, "problems": ["bad compiler"]}
+                with self.assertRaisesRegex(SystemExit, "bad compiler"):
+                    source_toolchain.ensure(dest)
+                self.assertTrue(verify.call_args.kwargs["compile_smoke"])
+                self.assertFalse(dest.exists())
+                verify.return_value = {"passed": True}
+                source_toolchain.ensure(dest)
+                self.assertTrue((dest / "manifest.json").is_file())
+                source_toolchain.ensure(dest)
+                self.assertEqual(fetch.call_count, 2)
+                verify.assert_called_with(dest)
+
+                verify.return_value = {"passed": False, "problems": ["broken cache"]}
+                with self.assertRaisesRegex(SystemExit, "broken cache"):
+                    source_toolchain.ensure(dest)
+                self.assertEqual(fetch.call_count, 2)
+                self.assertEqual((dest / "manifest.json").read_text(), "{}")
+
+    def test_source_registry_uses_locked_fetch_and_retries_after_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(source_toolchain.subprocess, "run") as run:
+            repo = Path(td)
+            tools = repo / "build/toolchain/staged"
+            for part in ("index", "cache"):
+                (tools / "cargo-home/registry" / part).mkdir(parents=True)
+            home = repo / "build/cargo-home"
+            run.side_effect = subprocess.CalledProcessError(1, "cargo")
+            with self.assertRaises(subprocess.CalledProcessError):
+                source_toolchain.prepare_app_registry(repo, tools)
+            self.assertFalse(home.exists())
+            run.side_effect = None
+            source_toolchain.prepare_app_registry(repo, tools)
+            self.assertTrue((home / "registry/cache").is_dir())
+            (home / "existing").touch()
+            source_toolchain.prepare_app_registry(repo, tools)
+            self.assertTrue((home / "existing").exists())
+            self.assertEqual(run.call_args.args[0], [str(tools / "bin/cargo"), "fetch", "--locked",
+                                                     "--manifest-path", str(repo / "apps/Cargo.toml")])
+            self.assertEqual(run.call_args.kwargs["env"]["CARGO_HOME"], str(home))
+
     def test_lockfile_and_cargo_lock_parser(self) -> None:
         lock = bt.load_lockfile()
         self.assertEqual(lock["schema_version"], 1)
@@ -191,6 +260,7 @@ class BundleToolchainTests(unittest.TestCase):
         self.assertIn("ring", names)
         self.assertIn("cc", names)
         self.assertIn("serde", names)
+        self.assertTrue({"symphonia-bundle-mp3", "symphonia-format-riff", "symphonia-codec-pcm", "extended"} <= names)
         self.assertGreater(len(names), 50)
         self.assertEqual(bt._crate_cache_relpath("a").as_posix(), "1/a")
         self.assertEqual(bt._crate_cache_relpath("cc").as_posix(), "2/cc")
@@ -399,17 +469,35 @@ class BundleToolchainTests(unittest.TestCase):
             rep_tc = bt.verify_toolchain(helpers_tc, check_codesign=True)
             self.assertTrue(rep_tc["passed"], rep_tc["problems"])
 
+            # A checkout needs one standalone tree after the disk image unmounts.
+            restored = root / "restored"
+            source_toolchain.unpack(app, restored)
+            app.rename(root / "unmounted")
+            try:
+                report = bt.verify_toolchain(restored)
+                self.assertTrue(report["passed"], report["problems"])
+                self.assertTrue((restored / "bin/python3").is_symlink())
+                self.assertTrue((restored / "bin/python-speech").is_file())
+            finally:
+                (root / "unmounted").rename(app)
+
             # Verify scan_macos_bundle accepts the split-bundled app cleanly
-            scan_rep = smb.scan_bundle(
-                app,
-                expected_bundle_id="com.immortal.violet.agent",
-                expected_arch="arm64",
-                team_id="3UGCLFLDJ6",
-                verify_signed=False,
-                allow_resource_macho=False,
-                extra_forbidden_terms=[],
-            )
-            self.assertTrue(scan_rep["passed"], scan_rep["problems"])
+            source = app / "Contents/Resources" / smb.bundle_git.SOURCE_DIR
+            with mock.patch.object(smb.bundle_git, "SHA256", mbu.sha256_file(source / smb.bundle_git.ARCHIVE)), \
+                 mock.patch.object(smb.bundle_git, "LICENSE_SHA256", mbu.sha256_file(source / "COPYING")):
+                scan_rep = smb.scan_bundle(
+                    app,
+                    expected_bundle_id="com.immortal.violet.agent",
+                    expected_arch="arm64",
+                    team_id="3UGCLFLDJ6",
+                    verify_signed=False,
+                    allow_resource_macho=False,
+                    extra_forbidden_terms=[],
+                )
+                self.assertTrue(scan_rep["passed"], scan_rep["problems"])
+                (source / "COPYING").write_text("tampered\n", encoding="utf-8")
+                self.assertEqual(smb.bundle_git.verify_sources(app / "Contents"),
+                                 ["Missing or incorrect Git source file: COPYING"])
 
             # Mutating a manifest-tracked file breaks verify_toolchain
             (res_tc / "THIRD_PARTY_TOOLCHAIN_NOTICES.txt").write_text("tampered\n", encoding="utf-8")

@@ -7,7 +7,7 @@ use crate::world::*;
 fn phone() -> (World, usize) {
     let mut w = World::boot(
         Image::new()
-            .app("wallet", "caps: net\ntmp: .ui-tree-wallet.json\n")
+            .app("wallet", "caps: net location\ntmp: .ui-tree-wallet.json\n")
             .app("evil", "tmp: .ui-tree-evil.json\n"),
     );
     let agent = w.start("/apps/agent", None).expect("agent starts");
@@ -92,8 +92,9 @@ fn sys_ui_tree_omits_tree_when_locked_covered_asleep_or_unfocused() {
     assert!(open_resp.contains("Secret Balance $9999"), "{open_resp}");
 
     // 1. Covered by Display's trusted consent prompt (`covers == true`, `locked == false`).
-    // Requesting screen sharing over `wallet` opens Display's trusted prompt directly over it.
-    assert_eq!(w.app(agent).sys("screenshot once"), "error consent_required");
+    // Location permission still raises a real trusted prompt over the app.
+    // Screen access itself is now governed by the Settings switch alone.
+    assert!(w.app(wallet).sys("location").starts_with("error"));
     w.settle();
     assert_eq!(w.mode(), Mode::Prompt);
     let covered_resp = w.app(agent).sys("ui-tree");

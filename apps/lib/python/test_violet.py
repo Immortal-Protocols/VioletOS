@@ -1,6 +1,7 @@
 """The violet Python module against its fake screen (make test-unit; no phone needed)."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,30 @@ class Violet(unittest.TestCase):
 
     def tearDown(self):
         self.data.cleanup()
+
+    def test_screen_import_does_not_load_json_but_storage_uses_real_json(self):
+        source = os.path.dirname(os.path.abspath(__file__))
+        code = r"""
+import os, sys, tempfile
+assert 'json' not in sys.modules
+sys.path.insert(0, sys.argv[1])
+import violet
+screen = violet.Screen()
+screen.fill(violet.WHITE)
+assert 'json' not in sys.modules
+with tempfile.TemporaryDirectory() as directory:
+    os.environ['VIOLET_FAKE_DATA'] = directory
+    payload = {'score': 7, 'title': 'Opal Tap', 'items': [True, None, 'café']}
+    violet.save('startup', payload)
+    assert 'json' in sys.modules
+    assert violet.load('startup') == payload
+    value = violet._json()
+    assert value.__name__ == 'json' and value.dumps({'a': 1}) == '{"a": 1}'
+"""
+        result = subprocess.run([sys.executable, '-S', '-c', code, source],
+                                capture_output=True, text=True, timeout=15,
+                                env={**os.environ, 'VIOLET_FAKE': '1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_shapes(self):
         s = violet.Screen()
@@ -64,6 +89,58 @@ class Violet(unittest.TestCase):
             self.assertEqual(list(violet._emoji_units("©©️⚙︎"))[0], "©")
         finally:
             violet._faces = old
+
+    def test_emoji_preserves_text_color_and_glyph_cache(self):
+        old_faces, old_atlas = violet._faces, violet._atlas
+        try:
+            size, ascent, glyph_h = 48, 44, 2
+            face = violet._Face(size, False, ascent, -4)
+            face.glyphs["A"] = (20, 0, 0, 2, glyph_h, 0)
+            violet._faces = [face]
+            violet._atlas = bytes([255] * 4)
+            s = violet.Screen()
+            x, y = 10, 80
+            gy = y + ascent - glyph_h
+            s.fill(violet.WHITE)
+            s.text(x, y, "😀A", size=size, color=violet.ACCENT, bg=violet.WHITE)
+            self.assertEqual(pixel(s, x + size, gy), violet.ACCENT & 0xFFFFFF)
+            s.fill(violet.WHITE)
+            s.text(x, y, "A", size=size, color=violet.ACCENT, bg=violet.WHITE)
+            self.assertEqual(pixel(s, x, gy), violet.ACCENT & 0xFFFFFF)
+        finally:
+            violet._faces, violet._atlas = old_faces, old_atlas
+
+    def test_pixels_clips_horizontally(self):
+        s = violet.Screen()
+        s.fill(violet.BACKGROUND)
+        fb_len = violet.W * violet.H * 4
+        red = violet._px(violet.RED) * 8
+        green = violet._px(violet.GREEN) * 8
+        s.pixels(-2, 0, 4, 2, red)
+        self.assertEqual(len(s.fb), fb_len)
+        self.assertEqual(pixel(s, 0, 0), violet.RED & 0xFFFFFF)
+        self.assertEqual(pixel(s, 1, 0), violet.RED & 0xFFFFFF)
+        self.assertEqual(pixel(s, 2, 0), violet.BACKGROUND & 0xFFFFFF)
+        s.pixels(violet.W - 2, 10, 4, 2, green)
+        self.assertEqual(pixel(s, violet.W - 1, 10), violet.GREEN & 0xFFFFFF)
+        self.assertEqual(pixel(s, 0, 11), violet.BACKGROUND & 0xFFFFFF)
+        s.pixels(violet.W - 2, violet.H - 1, 4, 2, green)
+        s.pixels(-10, 0, 4, 2, red)
+        s.pixels(violet.W + 10, 0, 4, 2, red)
+        self.assertEqual(len(s.fb), fb_len)
+        self.assertEqual(pixel(s, violet.W - 1, violet.H - 1), violet.GREEN & 0xFFFFFF)
+
+    def test_ui_run_reads_updated_journal_data(self):
+        os.environ["VIOLET_FAKE_EVENTS"] = "360,300"
+        journal = violet.Journal("counter", {"n": 0})
+        seen = []
+
+        def view(data):
+            seen.append(data["n"])
+            return violet.Button("Inc", on_tap=lambda: journal.save({"n": journal.data["n"] + 1}))
+
+        violet.ui.run("Test", journal, view)
+        self.assertEqual(seen[-1], 1)
 
     def test_events_and_home_taps(self):
         os.environ["VIOLET_FAKE_EVENTS"] = "100,113;300,700"

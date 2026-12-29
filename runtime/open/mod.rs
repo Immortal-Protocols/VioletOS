@@ -5,6 +5,7 @@
 //! map memory on demand. Built-in apps keep using Runtime, which knows this
 //! process as client 9 (OPEN_APPS).
 pub mod abi;
+mod app_api;
 #[cfg(target_os = "none")]
 mod credential_runtime;
 #[cfg(target_os = "none")]
@@ -28,13 +29,22 @@ pub mod data;
 pub mod display;
 pub mod device;
 mod usb_serial;
+#[cfg(usb_coherent_shot)]
+mod usb_shot_frame;
 pub mod gpu;
 /// Open apps' PCM streams mixed into Audio's ring.
 pub mod pcmmix;
 pub mod flip;
 mod app_motion;
-/// One frame of an app's movement, drawn (device.rs `render_motion`).
+mod replacement;
+#[cfg(fogona_vulkan)]
+mod launch_cover;
+/// One frame of an app's movement, drawn (stage.rs has what of it).
 mod motion_draw;
+/// What a frame of openings and closings is made of (moving.rs joins it to the screen).
+mod stage;
+/// Where what is in front came from, and so where it goes.
+mod places;
 pub mod haptic;
 mod location;
 pub mod frames;
@@ -78,10 +88,12 @@ pub mod shm_ring;
 pub mod shm;
 pub mod sysui;
 pub mod mic_policy;
+pub mod night;
 pub mod trusted_ui;
 mod snapshot;
 pub mod policy;
 pub mod manifest;
+pub mod diary;
 pub mod shield;
 // scorer.rs and scorer_model.rs are built into the Sentinel (system/sentinel/), not here.
 pub mod guard;
@@ -118,6 +130,12 @@ pub mod tz;
 pub mod update;
 pub mod hotswap;
 pub mod overlay;
+/// The phone's top edge: how its frames lie over the app in front (device.rs `topedge`).
+pub mod toplayer;
+/// Where Violet looks at a page it goes softly out of focus.
+pub mod fog;
+/// Light turns into dark on all of the glass (device.rs `turning`).
+pub mod turn;
 pub mod twin;
 pub mod lock;
 pub mod power;
@@ -224,6 +242,13 @@ pub enum Wait {
     /// A blocking connect, or a send waiting for room in the socket's ring.
     Connect { fd: i32 },
     Send { fd: i32, buf: vma::Va, len: u32 },
+    SendMsg {
+        fd: i32,
+        carrier: alloc::rc::Weak<RefCell<device::OpenFile>>,
+        buf: vma::Va,
+        len: u32,
+        rights: Vec<FileRef>,
+    },
     /// Held by a Violet Shield freeze; answered with EACCES when the app thaws.
     Frozen,
     /// A call that finished while its app was frozen (lifecycle or Shield):
@@ -242,7 +267,9 @@ pub enum Wait {
     /// answers the write with `result`.
     Present { result: i32 },
     /// SCREEN_IOC_WAIT_VSYNC: until a frame after `after` starts; VsyncInfo to `ptr`.
-    Vsync { after: u64, ptr: vma::Va },
+    /// When `hold_motion` is true (off-screen GPU present), hold while foreground is
+    /// hidden by a shell motion and wake immediately once the motion ends.
+    Vsync { after: u64, ptr: vma::Va, hold_motion: bool },
     /// An open or socket that needs the user's answer to the consent prompt
     /// up for it (trusted_ui.rs `pending`): run again once it is answered
     /// or withdrawn, when policy has the answer.
@@ -257,10 +284,29 @@ pub enum Wait {
     /// when it lands or fails, and the thread faults again. Never
     /// interrupted, never timed out.
     Page,
+    /// The 0x8a ioctl whose draw is on the GPU: `gpu_tick` answers it, and
+    /// writes the fence and pixel into the structure at `ptr`. Never interrupted.
+    #[cfg(fogona_vulkan)]
+    GpuDraw { token: u64, ptr: vma::Va },
+    /// Another GPU ioctl made meanwhile: nothing of it was done. `gpu_turns`
+    /// makes it once the GPU is free, the lowest `order` first. (The client,
+    /// not its descriptor: a vfork child has those only while it calls.)
+    #[cfg(fogona_vulkan)]
+    GpuTurn { order: u64, client: Rc<RefCell<gpu::GpuClient>>, cmd: u32, ptr: vma::Va },
     /// For a signal or a child (Thread.sig.waiting says which: pause,
     /// sigsuspend, sigtimedwait, wait4, a vfork parent); only syscall.rs
     /// wakes it. A timeout (sigtimedwait) answers EAGAIN.
     Signal,
+}
+
+impl Wait {
+    /// A wait for the GPU, which no signal ends.
+    fn on_gpu(&self) -> bool {
+        #[cfg(fogona_vulkan)]
+        return matches!(self, Wait::GpuDraw { .. } | Wait::GpuTurn { .. });
+        #[cfg(not(fogona_vulkan))]
+        false
+    }
 }
 
 /// The outcome of the Shield check at the choke point.
@@ -336,6 +382,8 @@ pub struct App {
     pub cwd: String,
     pub events: alloc::collections::VecDeque<abi::InputEvent>,
     pub surface: Option<device::Surface>,
+    /// True once the app has presented a 3D frame via `/dev/violet/gpu`.
+    pub gpu_has_frame: bool,
     pub exit_code: Option<i32>,
     /// SHA-256 of the program file (the script, for interpreted programs).
     pub digest: [u8; 32],
@@ -364,6 +412,7 @@ pub struct Runtime {
     pub fs: Files,
     /// Installed apps kept on disk (appstore.rs).
     pub store: appstore::Store,
+    pub diary: diary::Diary,
     pub apps: [Option<App>; MAX_APPS],
     untypeds: Vec<u32>,
     /// The capability policy: the image's manifests and the user's answers (manifest.rs).
@@ -392,6 +441,8 @@ pub struct Runtime {
     /// The apps frozen when the waits were last looked at (a change looks at all of them).
     frozen_seen: u32,
     usb_serial: u32,
+    #[cfg(usb_coherent_shot)]
+    usb_frame: usb_shot_frame::Frame,
     #[cfg(all(qemu_board, target_arch = "aarch64"))]
     resume_gen: u32,
     /// Audio is installed, so its PCM ring is mapped at 0x09100000.
@@ -418,6 +469,7 @@ pub struct Runtime {
     /// The "wifi" commands' running Radio requests.
     pub wifi: wifi::Wifi,
     location: location::Location,
+    night: night::Night,
     /// Present cost, input-to-frame latency and touch polling (frames.rs).
     pub frames: frames::Frames,
     /// The agent's finger in progress (frames.rs Gesture).
@@ -432,13 +484,17 @@ pub struct Runtime {
     pub app_limit: usize,
     /// Memory pressure and the apps closed for memory (lifecycle.rs).
     pub life: lifecycle::Book,
-    /// The power key: screen off and on, the power sheet (power.rs).
+    /// The power key: screen off and on, held the agent (power.rs).
     pub power: power::Power,
     /// QEMU-only unified shared-memory ring state (zero-sized elsewhere).
     pub shm: shm::Shm,
     /// Ephemeral RAM-only shared keys (e.g. `agent.*` live UI IPC) so high-frequency
     /// updates never thrash UFS flash storage.
     screen_access: snapshot::ScreenAccess,
+    app_api: app_api::Api,
+    /// Last observed `/data/agent` pairing state (None: never read) so status polls during an in-flight
+    /// Storage commit do not block the serve loop on `data::settle()`.
+    agent_paired_cache: core::cell::Cell<Option<bool>>,
     pub ephemeral_settings: small::Small<String>,
     pub hotswap: hotswap::State,
     pub overlay: overlay::State,
@@ -662,6 +718,7 @@ impl Runtime {
             pool,
             fs,
             store,
+            diary: diary::Diary::default(),
             apps: core::array::from_fn(|_| None),
             home: None,
             home_tried: false,
@@ -705,12 +762,15 @@ impl Runtime {
             tx_stats: (0..net::SLOTS).map(|_| None).collect(),
             last_sentinel: 0,
             screen_access: snapshot::ScreenAccess::default(),
+            app_api: app_api::Api::default(),
+            agent_paired_cache: core::cell::Cell::new(None),
             ephemeral_settings: small::Small::new(),
             hotswap: hotswap::State::new(),
             overlay: overlay::State::new(base_os_digest),
             twin: twin::TwinState::new(),
             wifi: wifi::Wifi::default(),
             location: location::Location::default(),
+            night: night::Night::default(),
             frames: frames::Frames::default(),
             gesture: None,
             beam: scanout::Beam::default(),
@@ -720,6 +780,8 @@ impl Runtime {
             shm: shm::Shm::new(),
             // Requests made before this boot are not repeated.
             usb_serial: if cfg!(moto_board) { unsafe { (0x0900_1000 as *const u32).read_volatile() } } else { 0 },
+            #[cfg(usb_coherent_shot)]
+            usb_frame: usb_shot_frame::Frame::default(),
             last_flush_ns: 0,
             last_focus_ns: 0,
             focus_locked_sent: false,
@@ -784,7 +846,7 @@ impl Runtime {
     fn warm_tick(&mut self, now: u64) {
         /// Home's own applications (the Faceplate ones); a browser or a test is not warmed.
         /// In the order they are warmed: the most used first (there are not slots for all).
-        const WARM: [&str; 14] = ["settings", "notes", "music", "locomo", "recorder", "store", "calculator", "compass", "maps", "health", "chess", "pixels", "missions", "myviolet"];
+        const WARM: [&str; 15] = ["settings", "notes", "music", "locomo", "recorder", "store", "calculator", "compass", "maps", "health", "chess", "pixels", "missions", "myviolet", "arcade"];
         if now < self.warm_next {
             return;
         }
@@ -800,6 +862,9 @@ impl Runtime {
         if now.saturating_sub(self.last_touch_ns) < 1_500_000_000 || self.apps[h].as_ref().is_none_or(|a| a.surface.as_ref().is_none_or(|s| !s.has_frame)) {
             return;
         }
+        // Keep 1 prepared screen surface ready in `procmgr`'s surface pool while Home is idle
+        // so even the very first cold open after boot skips 4,608 `runtime_show` syscalls.
+        let _ = memory::surface_prewarm(2 * device::BUFFER_BYTES / sys::PAGE, 4 * RESERVE_PAGES);
         let limit = self.app_limit.min(self.untypeds.len());
         if self.apps[..limit].iter().filter(|a| a.is_none()).count() < 2 || self.pool.available() < 4 * RESERVE_PAGES {
             return;
@@ -807,7 +872,7 @@ impl Runtime {
         let running: Vec<String> = self.apps.iter().flatten().map(|a| String::from(self.started_as(&a.path))).collect();
         let entries = self.app_entries();
         let next = WARM.iter().map(|name| alloc::format!("/apps/{}", name)).find(|p| {
-            entries.contains(p) && !running.iter().any(|r| r == p) && !self.warm_failed.contains(p)
+            entries.contains(p) && !running.iter().any(|r| r == p) && !self.warm_failed.contains(p) && !gpu::has_failed(&p["/apps/".len()..])
         });
         let Some(path) = next else { return };
         match self.launch(&path, &[], None) {
@@ -988,21 +1053,66 @@ impl Runtime {
         }
         // A bundle's dynamic program: the loader maps it (syscall.rs bundle_via_loader).
         let via = self.bundle_via_loader(&program);
+        let t_read = sys::now_ns();
+        let mut bundle_len: Option<u32> = None;
+        let mut static_backed: Option<(Vec<u8>, fs::BundleBacking, Rc<memory::FileObj>)> = None;
         let owned_first: Option<Vec<u8>> = if via.is_some() || self.fs.contents(&program).is_some() {
             None
-        } else if let Some(b) = self.fs.local().bundle_file(&program) {
-            appstore::read_bundle_slice(&mut data::AppWindow, b, 0, b.len as usize)
+        } else if let Some(b) = self.fs.local().bundle_file(&program).copied() {
+            bundle_len = Some(b.len);
+            // Fix B: For immutable sealed static ELF bundles, read only the 4 KiB
+            // header and demand-page PT_LOAD segments through `FileObj` + `pagein.rs`
+            // (which enforces `sealed::check` per 64 KiB chunk). Cleanly fall back to
+            // the eager read+load path if segments are not page-congruent/disjoint
+            // (e.g. 4 KiB ELF on 64 KiB pages) or if it's a script (`#!` / `.py`).
+            let head = appstore::read_bundle_slice(&mut data::AppWindow, &b, 0, (b.len as usize).min(4096));
+            let eligible = head.as_ref().is_some_and(|h| {
+                !h.starts_with(b"#!")
+                    && !program.ends_with(".py")
+                    && procmgr::elf::plan_head(h, u64::from(b.len))
+                        .ok()
+                        .is_some_and(|p| procmgr::static_backed_ok(&p, u64::from(b.len)))
+            });
+            if eligible {
+                if let (Some(h), Some(obj)) = (head, self.file_object(&program)) {
+                    static_backed = Some((h, b, obj));
+                    None
+                } else {
+                    appstore::read_bundle_slice(&mut data::AppWindow, &b, 0, b.len as usize)
+                }
+            } else if head.is_some() {
+                appstore::read_bundle_slice(&mut data::AppWindow, &b, 0, b.len as usize)
+            } else {
+                None
+            }
         } else {
             None
         };
+        let read_ms = sys::now_ns().saturating_sub(t_read) / 1_000_000;
         let image = match owned_first.as_deref() {
             Some(bytes) => bytes,
+            None if static_backed.is_some() => static_backed.as_ref().unwrap().0.as_slice(),
             None if via.is_some() => &[][..],
             None => self.fs.contents(&program).ok_or("not a file")?,
         };
-        let digest = via.or(preset_digest).unwrap_or_else(|| sentinel::sha256(image));
+        let t_digest = sys::now_ns();
+        let digest = via.or(preset_digest).unwrap_or_else(|| {
+            if let Some(blen) = bundle_len {
+                // Sealed static bundle (read through `read_bundle_slice` / `pagein.rs`,
+                // which enforce `sealed::check` on chunked bundles; unchunked bundles
+                // were verified at mount): reuse the header+path+len digest matching
+                // `bundle_via_loader`.
+                let mut id = image[..image.len().min(4096)].to_vec();
+                id.extend_from_slice(program.as_bytes());
+                id.extend_from_slice(&u64::from(blen).to_le_bytes());
+                sentinel::sha256(&id)
+            } else {
+                sentinel::sha256(image)
+            }
+        });
+        let digest_ms = sys::now_ns().saturating_sub(t_digest) / 1_000_000;
         let authentic = self.is_authentic_layer(&program, &digest);
-        let new_hash = !authentic && (self.fs.from_layer(&program) || owned_first.is_some() || via.is_some());
+        let new_hash = !authentic && (self.fs.from_layer(&program) || owned_first.is_some() || static_backed.is_some() || via.is_some());
         let owner = self.shield_owner(path, &digest, caller); // Violet Shield
         let measured = program.clone();
         if via.is_some() {
@@ -1029,7 +1139,9 @@ impl Runtime {
             argv.push(program.clone());
         }
         argv.extend(args.iter().cloned());
-        let owned_exec: Option<Vec<u8>> = if program == measured && owned_first.is_some() {
+        let owned_exec: Option<Vec<u8>> = if static_backed.is_some() {
+            None
+        } else if program == measured && owned_first.is_some() {
             owned_first
         } else if self.fs.contents(&program).is_some() {
             None
@@ -1038,9 +1150,13 @@ impl Runtime {
         } else {
             None
         };
-        let image_slice = match owned_exec.as_deref() {
-            Some(bytes) => bytes,
-            None => self.fs.contents(&program).ok_or_else(|| alloc::format!("{} not found", program))?,
+        let image_slice: &[u8] = if static_backed.is_some() {
+            &[]
+        } else {
+            match owned_exec.as_deref() {
+                Some(bytes) => bytes,
+                None => self.fs.contents(&program).ok_or_else(|| alloc::format!("{} not found", program))?,
+            }
         };
         // The image is either part of the file system or `owned_exec`, both of which outlive the load below.
         let image: &'static [u8] = unsafe { core::slice::from_raw_parts(image_slice.as_ptr(), image_slice.len()) };
@@ -1090,14 +1206,38 @@ impl Runtime {
         .collect();
         // A dynamically linked program: musl's loader, as the system image has it.
         // (Never a copy an app wrote there: syscall.rs `loader`.)
-        let interp = procmgr::interp(image).filter(|l| !self.fs.from_layer(l)).and_then(|l| self.fs.contents(l));
-        let loaded = match procmgr::load(&mut space, k, &mut self.pool, image, interp, &argv, &env, random, layout) {
-            Ok(l) => l,
-            Err(e) => {
-                self.release_objects(index, core::mem::take(&mut space.object_slots));
-                return Err(alloc::format!("{}: {}", program, e));
+        let t_load = sys::now_ns();
+        let loaded = if let Some((head_bytes, backing, file_obj)) = static_backed {
+            match procmgr::load_static_backed(
+                &mut space,
+                k,
+                &mut self.pool,
+                &head_bytes,
+                u64::from(backing.len),
+                file_obj,
+                &argv,
+                &env,
+                random,
+                layout,
+                |off, len| appstore::read_bundle_slice(&mut data::AppWindow, &backing, off, len),
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    self.release_objects(index, core::mem::take(&mut space.object_slots));
+                    return Err(alloc::format!("{}: {}", program, e));
+                }
+            }
+        } else {
+            let interp = procmgr::interp(image).filter(|l| !self.fs.from_layer(l)).and_then(|l| self.fs.contents(l));
+            match procmgr::load(&mut space, k, &mut self.pool, image, interp, &argv, &env, random, layout) {
+                Ok(l) => l,
+                Err(e) => {
+                    self.release_objects(index, core::mem::take(&mut space.object_slots));
+                    return Err(alloc::format!("{}: {}", program, e));
+                }
             }
         };
+        let load_ms = sys::now_ns().saturating_sub(t_load) / 1_000_000;
         // ARM-mode trampolines: `ldr pc, [pc, #-4]` then the target, per thread.
         // The app has the page read-execute; the runtime writes it through its own mapping.
         space.add(layout.stubs, layout.stubs + procmgr::WINDOW, procmgr::PROT_READ | procmgr::PROT_EXEC);
@@ -1127,6 +1267,7 @@ impl Runtime {
             cwd,
             events: Default::default(),
             surface: None,
+            gpu_has_frame: false,
             exit_code: None,
             digest,
             new_hash,
@@ -1142,6 +1283,7 @@ impl Runtime {
             app.fds.push(Some(Rc::new(RefCell::new(device::OpenFile::new(device::Kind::Log, 2)))));
         }
         self.apps[index] = Some(app);
+        let t_spawn = sys::now_ns();
         #[cfg(not(target_arch = "aarch64"))]
         let started = match (u32::try_from(loaded.sp), u32::try_from(loaded.entry)) {
             (Ok(sp), Ok(entry)) => self.spawn(index, pid, sys::Regs { sp, ..Default::default() }, entry),
@@ -1149,11 +1291,21 @@ impl Runtime {
         };
         #[cfg(target_arch = "aarch64")]
         let started = self.spawn64(index, pid, arch::NATIVE.start_context(loaded.entry, loaded.sp, 0, 0));
+        let spawn_ms = sys::now_ns().saturating_sub(t_spawn) / 1_000_000;
         if let Err(e) = started {
             self.reap(index);
             return Err(alloc::format!("thread: {}", e));
         }
-        log!("started {} as pid {} in {} ms ({} KiB free)", program, pid, (sys::now_ns() - began) / 1_000_000, self.pool.available() * sys::PAGE_KIB);
+        let total_ms = (sys::now_ns() - began) / 1_000_000;
+        if total_ms > 50 {
+            log!(
+                "started {} as pid {} in {} ms (read {} digest {} load {} spawn {} ms, {} KiB free)",
+                program, pid, total_ms, read_ms, digest_ms, load_ms, spawn_ms,
+                self.pool.available() * sys::PAGE_KIB
+            );
+        } else {
+            log!("started {} as pid {} in {} ms ({} KiB free)", program, pid, total_ms, self.pool.available() * sys::PAGE_KIB);
+        }
         let app_name = self.apps[index].as_ref().unwrap().name.clone();
         self.sentinel.note_exec(pid, &app_name, &digest);
         let _ = measured;
@@ -1168,6 +1320,7 @@ impl Runtime {
             }
             _ => {}
         }
+        self.gpu_started(index, caller);
         Ok(index)
     }
 
@@ -1343,6 +1496,7 @@ impl Runtime {
         if self.apps[index].as_ref().is_some_and(|a| !a.shared_files.is_empty()) {
             self.sync_shared(index, 0, vma::Va::MAX, true);
         }
+        self.gpu_ended(index);
         // The programs an installed bundle's program started from its own
         // bundle (a browser's network, GPU and render processes) end with
         // it, as an app's processes do: an orphan the lifecycle freezes in
@@ -1366,6 +1520,7 @@ impl Runtime {
             )
         });
         let Some(mut app) = self.apps[index].take() else { return };
+        self.app_api.remove(app.pid);
         // Its descriptors close with it: their peers' waits may end.
         self.waits.full();
         let began = sys::now_ns();
@@ -1641,6 +1796,82 @@ impl Runtime {
         }
     }
 
+    /// Collect the mesh draw on the GPU if it is time to (gpu.rs `collect`)
+    /// and answer the thread that waits for it. Found by the draw's token,
+    /// which no other wait ever has: its app may have ended, run another
+    /// program or left its slot to a new one. True if a draw ended.
+    #[cfg(fogona_vulkan)]
+    fn gpu_tick(&mut self, serving: bool) -> bool {
+        let Some(done) = gpu::collect(sys::now_ns(), serving) else { return false };
+        let found = self.apps.iter().enumerate().find_map(|(i, a)| {
+            a.as_ref()?.threads.iter().enumerate().find_map(|(slot, t)| match t.wait {
+                Some(Wait::GpuDraw { token, ptr }) if token == done.token => Some((i, slot, ptr)),
+                _ => None,
+            })
+        });
+        if let Some((i, slot, ptr)) = found {
+            contain::STATE.serve(i);
+            memory::new_call();
+            let result = match done.result {
+                Ok(answer) if self.wr(i, ptr + gpu::DRAW_ANSWER, &answer) => 0,
+                Ok(_) => syscall::EFAULT,
+                Err(e) => e,
+            };
+            // (Held if its app is frozen. Nothing to forget: it was filed under no key.)
+            self.wake(i, slot, result);
+            contain::STATE.done();
+        }
+        // What had to wait for the draw's end: clients that closed, then Home's
+        // motion; parked calls have their turn after it (`gpu_turns`).
+        gpu::retry_retirements();
+        self.clear_motion_retry();
+        true
+    }
+
+    /// Make the GPU calls that were parked behind a draw, now that it ended:
+    /// here, not by their threads, whose calls would come behind the next draw
+    /// of the thread `gpu_tick` woke, each time. Until one is a draw, and a few
+    /// a pass; the rest go on from the next.
+    #[cfg(fogona_vulkan)]
+    fn gpu_turns(&mut self) {
+        for _ in 0..8 {
+            if !gpu::turns() {
+                return;
+            }
+            let (mut first, mut waiting) = ((u64::MAX, usize::MAX, 0), 0); // no such app
+            for (i, app) in self.apps.iter().enumerate() {
+                let Some(app) = app.as_ref().filter(|a| !lifecycle::held(a.frozen.is_some(), &a.life)) else { continue };
+                for (slot, t) in app.threads.iter().enumerate() {
+                    if let Some(Wait::GpuTurn { order, .. }) = t.wait {
+                        waiting += 1;
+                        first = first.min((order, i, slot));
+                    }
+                }
+            }
+            let (_, i, slot) = first;
+            let Some(Wait::GpuTurn { client, cmd, ptr, .. }) = self.apps.get(i).and_then(|a| a.as_ref()).and_then(|a| a.threads.get(slot)).and_then(|t| t.wait.clone()) else { return };
+            contain::STATE.serve(i);
+            memory::new_call();
+            let answer = client.borrow_mut().ioctl(self, i, cmd, ptr);
+            match answer {
+                gpu::Answer::Done(r) => self.wake(i, slot, r),
+                gpu::Answer::Draw(token) => self.apps[i].as_mut().unwrap().threads[slot].wait = Some(Wait::GpuDraw { token, ptr }),
+                gpu::Answer::Turn(_) => {}
+                gpu::Answer::Vsync { after, deadline } => {
+                    if let Some(t) = self.apps[i].as_mut().and_then(|a| a.threads.get_mut(slot)) {
+                        t.wait = Some(Wait::Vsync { after, ptr: 0, hold_motion: true });
+                        t.deadline = Some(deadline);
+                    }
+                    self.file_wait(i, slot);
+                }
+            }
+            contain::STATE.done();
+            if waiting > 1 {
+                gpu::hold();
+            }
+        }
+    }
+
     /// Wake threads whose wait finished or timed out.
     fn check_waiters(&mut self) {
         let now = sys::now_ns();
@@ -1652,6 +1883,8 @@ impl Runtime {
         if frozen != self.frozen_seen {
             self.frozen_seen = frozen;
             self.waits.full();
+            #[cfg(fogona_vulkan)]
+            gpu::hold(); // `gpu_turns` passed over the frozen
         }
         let due: Vec<waitset::Who> = match self.waits.due(now) {
             waitset::Due::Some(v) => v,
@@ -1699,7 +1932,7 @@ impl Runtime {
                 let result = match wait {
                     Wait::Futex { .. } => syscall::ETIMEDOUT,
                     Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,
-                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
+                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } | Wait::SendMsg { .. } => syscall::EAGAIN,
                     Wait::Accept { .. } => syscall::EAGAIN,
                     Wait::Connect { .. } => -110,
                     Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
@@ -1707,6 +1940,9 @@ impl Runtime {
                     Wait::Vsync { .. } => 0,
                     Wait::Signal => syscall::EAGAIN,
                     Wait::Sync { .. } | Wait::File { .. } => syscall::EIO,
+                    // (Never: they have no deadline.)
+                    #[cfg(fogona_vulkan)]
+                    Wait::GpuDraw { .. } | Wait::GpuTurn { .. } => syscall::EIO,
                     Wait::Page => PAGE_RESUME,
                 };
                 self.wake(index, slot, result);
@@ -1743,7 +1979,13 @@ impl Runtime {
         };
         let followed = match w {
             Wait::Futex { .. } | Wait::Sleep | Wait::Signal | Wait::Frozen => true,
+            #[cfg(fogona_vulkan)]
+            Wait::GpuDraw { .. } | Wait::GpuTurn { .. } => true,
             Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
+            Wait::SendMsg { fd: f, carrier, .. } => match self.matching_carrier(index, *f, carrier) {
+                Some(file) => file_keys(&file, &mut out),
+                None => return None,
+            },
             Wait::Poll { fds, .. } => fds.iter().all(|&(f, _)| f < 0 || fd(f, &mut out)),
             Wait::Epoll { epfd, .. } => match app.fds.get(*epfd as usize) {
                 Some(Some(e)) => {
@@ -1781,7 +2023,10 @@ impl Runtime {
     /// started the thread again and `run` found the runtime as the fault left
     /// it (contain.rs). The app being served is closed; the others go on.
     fn recover(&mut self, served: Option<usize>) {
+        #[cfg(fogona_vulkan)]
+        gpu::hold(); // `gpu_turns` may have been in the call: the others parked still wait
         trusted_ui::forget_usb();
+        memory::surface_trim();
         // What the lost stack would have undone: a lowered priority
         // (sys::Lowered), and with MCS a Reply object taken for a saved call:
         // made from the untyped kept for Replies (pool.rs `Kernel::replies`;
@@ -1900,19 +2145,37 @@ impl Runtime {
     /// rows per strip, rows here). The nonce is written last, so the host knows
     /// when the strip is complete.
     #[cfg(moto_board)]
-    fn usb_shot(&self, args: &str) {
+    fn usb_shot(&mut self, args: &str) {
         let mut words = args.split_whitespace().map(|w| w.parse::<usize>().unwrap_or(0));
         let (strip, scale, nonce) = (words.next().unwrap_or(0), words.next().unwrap_or(2).clamp(1, 8), words.next().unwrap_or(0));
         let (w, h) = (device::WIDTH / scale, device::HEIGHT / scale);
         let per = (65536 - 32) / (w * 2);
         let (y0, y1) = ((strip * per).min(h), (strip * per + per).min(h));
+        #[cfg(usb_coherent_shot)]
+        let snapshot = {
+            let now = sys::now_ns();
+            if strip == 0 {
+                let source = scanout::latest();
+                if !self.usb_frame.capture(w, h, scale, now, |x, y| unsafe {
+                    ((source + y * device::STRIDE) as *const u32).add(x).read_volatile()
+                }) { return }
+            }
+            let Some(rows) = self.usb_frame.rows(w, h, scale, y0, y1, now) else { return };
+            rows
+        };
         let window = 0x0950_1000 as *mut u8;
         let mut at = 32;
         for y in y0..y1 {
+            #[cfg(not(usb_coherent_shot))]
             let row = (scanout::latest() + y * scale * device::STRIDE) as *const u32;
             for x in 0..w {
-                let p = unsafe { row.add(x * scale).read_volatile() };
-                let v = (((p >> 19) & 0x1f) << 11 | ((p >> 10) & 0x3f) << 5 | ((p >> 3) & 0x1f)) as u16;
+                #[cfg(not(usb_coherent_shot))]
+                let v = {
+                    let p = unsafe { row.add(x * scale).read_volatile() };
+                    (((p >> 19) & 0x1f) << 11 | ((p >> 10) & 0x3f) << 5 | ((p >> 3) & 0x1f)) as u16
+                };
+                #[cfg(usb_coherent_shot)]
+                let v = snapshot[(y - y0) * w + x];
                 unsafe {
                     window.add(at).write_volatile(v as u8);
                     window.add(at + 1).write_volatile((v >> 8) as u8);
@@ -2292,7 +2555,7 @@ impl Runtime {
             let slice = if len == 0 { &[][..] } else { data };
             let ok = match self.store.push_bundle_chunk(self.fs.local_mut(), &mut data::AppWindow, app_name, title, offset as u32, slice, now) {
                 Ok(true) => {
-                    self.apps_changed();
+                    self.finish_app_change(app_name, false);
                     log!("usb bundle-push installed /apps/{} ({} bytes)", app_name, offset);
                     true
                 }
@@ -2369,13 +2632,21 @@ impl Runtime {
     #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
     pub fn poll_resume_info(&mut self) {}
 
+    /// The write-back lets a window that opens or closes go by, half a second at most: what an application asks of a file meanwhile waits
+    /// for the piece that is on its way to Storage, 5 to 9 ms, and with it this loop and the window. Not while somebody waits for what is
+    /// written (fsync), or for a read of an open file: the bridge lets the write-back have its turn before the next of those.
+    fn saving_waits(&self) -> bool {
+        self.window_flies() && !data::wanted() && !data::files_busy()
+    }
+
     fn poll_runtime(&mut self) {
+        self.app_api_refresh();
         self.poll_resume_info();
         let w = sys::now_ns();
         // Do not synchronously ping FILES on every 4/8/16 ms touch poll when
         // write-back is idle; run when work is active or periodically (250 ms)
         // to notice new dirty /data entries.
-        let flushed = if data::busy() || data::waiting() || data::wanted() || w.wrapping_sub(self.last_flush_ns) >= 250_000_000 {
+        let flushed = if !self.saving_waits() && (data::busy() || data::waiting() || data::wanted() || w.wrapping_sub(self.last_flush_ns) >= 250_000_000) {
             self.last_flush_ns = w;
             data::flush(&mut self.fs);
             true
@@ -2467,8 +2738,16 @@ impl Runtime {
             // Display passes on changes only, never idle samples that would
             // arm the shell: a finger already lifted counts as lifted.
             self.shell.arm_with(trusted_ui::word() & ST_DOWN != 0);
+            // In front from here: the refresh below reaches the screen (`present` drops a frame
+            // while not focused). Set only after it, the app's whole frame was dropped on every
+            // wake, and the screen the screen-off had blanked showed only the rectangles the
+            // app redrew since (the Mac's Preview, 18 December: Home's tiles in a black frame).
+            self.focused = true;
             // Not under system UI: the app hears FOCUS_GAINED when it goes (trusted_ui.rs).
             if let Some(i) = self.foreground.filter(|_| !trusted_ui::shown_over()) {
+                // (from here on it is in front: its last picture is shown at once, not when it has drawn a new one, and Home, which
+                // draws nothing when nothing has changed, would have stayed black)
+                self.focused = true;
                 self.refresh(i);
                 self.lifecycle(i, abi::LIFECYCLE_FOCUS_GAINED);
             }
@@ -2505,7 +2784,7 @@ impl Runtime {
             self.take_touches(sample);
             self.stats.step(2, sys::now_ns() - t);
         }
-        if self.foreground.is_none() && self.shell.dirty {
+        if self.foreground.is_none() && self.shell.dirty && self.shell.replacement.is_none() {
             self.draw_shell();
         }
     }
@@ -2552,6 +2831,10 @@ impl Runtime {
         if front == Some(i) {
             return sys::tier_foreground();
         }
+        // (what stands over the app in front keeps up with it, beside it; it sleeps while nothing moves)
+        if self.is_top(i) {
+            return sys::Tier { core: sys::tier_family(i).core, ..sys::tier_foreground() };
+        }
         let owner = |j: usize| self.apps.get(j).and_then(|a| a.as_ref()).map(|a| a.owner.as_str());
         match (front.and_then(owner), owner(i)) {
             (Some(f), Some(o)) if f == o => sys::tier_family(i),
@@ -2572,6 +2855,11 @@ impl Runtime {
         #[cfg(all(qemu_board, target_arch = "aarch64"))]
         if self.hotswap.ready && self.hotswap.is_hot(self.last_poll) {
             return 1_000_000;
+        }
+        // Keep A2DP moving at 48 kHz even with a dark display.
+        #[cfg(target_arch = "aarch64")]
+        if btlink::streaming() {
+            return 4_000_000;
         }
         if !busy {
             return 50_000_000;
@@ -2751,11 +3039,22 @@ impl Runtime {
             loop {
                 // Cap fault batching while shell motion is active or touch arrived so
                 // motion/touch deadlines are never starved by background syscalls.
-                let limit = if self.shell_moving() || self.ring.signalled { 8 } else { 64 };
+                let moving = self.shell_moving();
+                let limit = if moving || self.ring.signalled { 8 } else { 64 };
                 if handled >= limit {
                     break;
                 }
+                if moving {
+                    let now = sys::now_ns();
+                    if self.motion_deadline(now).is_some_and(|due| now >= due) {
+                        break;
+                    }
+                }
+                #[cfg(gpu_async_meter)]
+                gpu::draw_meter::receiving();
                 let r = sys::receive(false);
+                #[cfg(gpu_async_meter)]
+                gpu::draw_meter::received(r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0);
                 if r.badge == 0 {
                     queue_empty = true;
                     break;
@@ -2767,18 +3066,51 @@ impl Runtime {
                     if r.badge & sys::TOUCH_BADGE != 0 {
                         self.on_wake_badge();
                     }
-                    if r.badge & sys::SHM_BADGE != 0 {
-                        self.on_shm_badge();
+                    #[cfg(fogona_vulkan)]
+                    if r.badge & sys::GPU_BADGE != 0 {
+                        gpu::signalled();
+                        // Home's motion may have waited for it: its turn is in the pass.
+                        if self.gpu_tick(handled > 0) && self.shell_moving() {
+                            break;
+                        }
                     }
+                    // Leave Preview commands for shm_poll below. Acknowledging
+                    // each chunk here lets the next doorbell keep us in this
+                    // loop indefinitely, starving app calls and the focus poll.
                     continue;
                 }
+                let slow_pid = if moving {
+                    sender::fault_sender(r.badge)
+                        .and_then(|(idx, _)| self.apps.get(idx).and_then(|a| a.as_ref()).map(|a| a.pid))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                #[cfg(target_arch = "aarch64")]
+                let slow_nr = if moving && r.label == sys::FAULT_UNKNOWN_SYSCALL {
+                    sys::wide()[sys::MR_SYSCALL]
+                } else {
+                    r.label as u64
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let slow_nr = if moving && r.label == sys::FAULT_UNKNOWN_SYSCALL {
+                    r.mrs[7] as u64
+                } else {
+                    r.label as u64
+                };
                 let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
                 memory::new_call();
                 self.handle_fault(r);
                 contain::STATE.done();
-                self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
+                let dt = sys::now_ns().wrapping_sub(t);
+                self.meter.served(dt, meter::PROCMGR.count() - h);
+                if moving && dt > 15_000_000 {
+                    log!("slow_syscall: pid={} nr={} ({}) {} ms", slow_pid, slow_nr, self.meter.current, dt / 1_000_000);
+                }
                 handled += 1;
             }
+            #[cfg(fogona_vulkan)]
+            self.gpu_tick(handled > 0);
             self.meter.passes += 1;
             // Timers, and signals for threads not in a call (syscall.rs).
             self.signal_pass(queue_empty);
@@ -2805,6 +3137,8 @@ impl Runtime {
                     self.stats.slowest_step[0] / 1000, self.stats.slowest_step[1] / 1000, self.stats.slowest_step[2] / 1000, self.stats.slowest_step[3] / 1000,
                     threads, waiting, blocks, free / 1024
                 );
+                #[cfg(gpu_async_meter)]
+                gpu::draw_meter::log(true);
                 self.stats = Stats { since: now, meter_asked: self.stats.meter_asked, ..Stats::default() };
                 // The eMMC's throughput so far, once the write-back is idle (the
                 // request would wait behind it).
@@ -2844,20 +3178,23 @@ impl Runtime {
             self.gesture_tick(now);
             self.beam.tick();
             self.motion_tick(sys::now_ns());
+            self.turn_tick(sys::now_ns());
+            self.top_tick(sys::now_ns());
+            self.night_tick(sys::now_ns());
             self.warm_tick(now);
             self.flush_presents();
             self.location.tick(self.foreground.filter(|_| self.focused && !trusted_ui::covers()), now);
             // What the runtime drew itself this pass, through Display (routed through
             // `beam.clear_of()` + `clean_back()` on `fogona_beam`).
             scanout::show_drawn(&mut self.beam, trusted_ui::covers());
-            // Launch any deferred cold `open` once frame 0 of `Motion::opening()` is shown.
-            self.pending_open_tick();
             // Before the waiters: an app back in front runs again this pass.
             self.lifecycle_tick(now);
             net::linger_tick(now);
             // The write-back's request with Storage: heard as soon as it is
             // answered, so the next piece goes (data.rs), between app calls.
-            if data::busy() || data::waiting() || data::wanted() {
+            // Defer background dirty write-back while a window moves or a finger has it (`saving_waits`),
+            // but always flush when `data::wanted()` (it waits for none then) so `fsync`/`Wait::Sync` never stalls.
+            if !self.saving_waits() && (data::busy() || data::waiting() || data::wanted()) {
                 let t = sys::now_ns();
                 data::flush(&mut self.fs);
                 self.stats.step(3, sys::now_ns().wrapping_sub(t));
@@ -2883,6 +3220,11 @@ impl Runtime {
             self.meter.rest_ns += t.wrapping_sub(rest);
             self.check_waiters();
             self.meter.wait_ns += sys::now_ns().wrapping_sub(t);
+            // After motion, which had its chance in this pass.
+            #[cfg(fogona_vulkan)]
+            self.gpu_turns();
+            #[cfg(gpu_async_meter)]
+            gpu::draw_meter::log(false);
             if now.wrapping_sub(self.last_sentinel) >= 100_000_000 {
                 self.last_sentinel = now;
                 self.shield_tick(now);
@@ -2934,7 +3276,11 @@ impl Runtime {
             return;
         }
         sys::timer_arm(sleep);
+        #[cfg(gpu_async_meter)]
+        gpu::draw_meter::receiving();
         let r = sys::receive(true);
+        #[cfg(gpu_async_meter)]
+        gpu::draw_meter::received(r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0);
         sys::timer_disarm();
         let woke = sys::now_ns();
         self.meter.slept_ns += woke - now;
@@ -2945,6 +3291,10 @@ impl Runtime {
         if r.badge & sys::SHM_BADGE != 0 {
             self.on_shm_badge();
         }
+        #[cfg(fogona_vulkan)]
+        if r.badge & sys::GPU_BADGE != 0 {
+            gpu::signalled();
+        }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
             let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
             memory::new_call();
@@ -2952,6 +3302,9 @@ impl Runtime {
             contain::STATE.done();
             self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
         }
+        // The caller is answered first: the draw's end is not its wait.
+        #[cfg(fogona_vulkan)]
+        self.gpu_tick(false);
     }
 
     /// When the loop must run next: the Runtime poll (touch, focus), the
@@ -2969,7 +3322,16 @@ impl Runtime {
         if let Some(b) = self.frames.bench {
             wake = wake.min(b.next_ns);
         }
+        if let Some(due) = self.top_deadline() {
+            wake = wake.min(due);
+        }
+        if !self.power.asleep {
+            wake = wake.min(self.night.deadline());
+        }
         if let Some(due) = self.motion_deadline(now) {
+            wake = wake.min(due);
+        }
+        if let Some(due) = self.turn_deadline() {
             wake = wake.min(due);
         }
         if let Some([_, y0, _, y1]) = scanout::drawn_pending() {
@@ -2984,9 +3346,6 @@ impl Runtime {
         }
         if self.shm.has_pending_cmd() {
             return now;
-        }
-        if self.pending_open_ready() {
-            wake = now;
         }
         let next_frame = self.beam.next_vsync_ns(now);
         for app in self.apps.iter().flatten().filter(|a| a.life.state != lifecycle::State::Frozen) {
@@ -3005,6 +3364,10 @@ impl Runtime {
                 };
                 wake = wake.min(now + wait);
             }
+        }
+        #[cfg(fogona_vulkan)]
+        if let Some(due) = gpu::next_poll() {
+            wake = wake.min(due); // the draw on the GPU, should its signal be lost, or parked calls left
         }
         // Deadlines from the wait set, and the waits looked at every pass
         // (waitset.rs): never a walk over every thread.
@@ -3036,7 +3399,7 @@ impl Runtime {
         }
         if data::wanted() {
             wake = wake.min(now + 100_000); // a sync waits on the write-back's passes
-        } else if data::busy() || data::waiting() {
+        } else if !self.saving_waits() && (data::busy() || data::waiting()) {
             wake = wake.min(now + 1_000_000); // Storage's next piece or answer to the write-back
         }
         #[cfg(all(qemu_board, target_arch = "aarch64"))]
@@ -3125,7 +3488,7 @@ impl Runtime {
                 // A connection offered or bytes sent to it lately (sockets.rs), so a server's clients do not hang.
                 ref k => self.socket_wakes(k, now),
             });
-        lifecycle::Facts { front: self.foreground == Some(i), home: self.home == Some(i), reason, shield: app.frozen.is_some(), left_ns }
+        lifecycle::Facts { front: self.foreground == Some(i), home: self.home == Some(i) || self.is_top(i), reason, shield: app.frozen.is_some(), left_ns }
     }
 
     /// Its own facts, or for a child process those it takes from the app
@@ -3170,7 +3533,7 @@ impl Runtime {
                 let app = self.apps[i].as_ref()?;
                 let f = self.life_facts(i, app, now);
                 let r = self.root(i);
-                let kept = self.foreground == Some(r) || self.home == Some(r) || Some(r) == family
+                let kept = self.foreground == Some(r) || self.home == Some(r) || self.is_top(r) || Some(r) == family
                     || (front_bundle.is_some() && self.bundle_of(i) == front_bundle);
                 Some(lifecycle::Candidate {
                     state: lifecycle::next_state(&f, now, self.life.pressure),
@@ -3195,7 +3558,7 @@ impl Runtime {
     fn fault_victim_for(&self, i: usize) -> Option<usize> {
         let r = self.root(i);
         let front_bundle = self.foreground.and_then(|f| self.bundle_of(f));
-        let privileged = self.foreground == Some(r) || self.home == Some(r) || self.apps[r].as_ref().is_some_and(|a| a.path == appstore::INSTALLER)
+        let privileged = self.foreground == Some(r) || self.home == Some(r) || self.is_top(r) || self.apps[r].as_ref().is_some_and(|a| a.path == appstore::INSTALLER)
             || (front_bundle.is_some() && self.bundle_of(i) == front_bundle);
         lifecycle::fault_victim(&self.candidates(Some(i)), privileged)
     }
@@ -3254,6 +3617,8 @@ impl Runtime {
     /// Freeze app `i`: suspend its running threads; the rest are blocked in
     /// a call, whose wait is not served until it thaws.
     fn park(&mut self, i: usize) {
+        gpu::suspend_owner(i);
+        gpu::retry_retirements();
         let Some(app) = self.apps[i].as_mut() else { return };
         let parked: Vec<usize> = (0..app.threads.len()).filter(|&s| app.threads[s].alive && app.threads[s].reply.is_none()).collect();
         for &s in &parked {
@@ -3266,6 +3631,10 @@ impl Runtime {
     /// Thaw app `i` into `state`. A Shield freeze that began meanwhile owns
     /// the threads; they stay as the Shield left them.
     fn unpark(&mut self, i: usize, state: lifecycle::State) {
+        // A background thaw for a service is not a display-focus grant.
+        if self.focused && self.foreground.is_some_and(|f| self.root(f) == self.root(i)) {
+            gpu::resume_owner(i);
+        }
         let Some(app) = self.apps[i].as_mut() else { return };
         let parked = core::mem::take(&mut app.life.parked);
         if app.frozen.is_none() {
@@ -3302,6 +3671,7 @@ impl Runtime {
             return;
         }
         self.life.last_ns = now;
+        gpu::retry_retirements();
         // The page cache kept for apps that ran: within its bound, and none
         // while the process manager's heap (or this one's) runs low.
         if (memory::manager_heap_free() as usize) < sys::MANAGER_HEAP_PAGES * sys::PAGE_KIB / 8 || heap::HEAP.stats().1 < heap::LOW_BYTES {
@@ -3341,9 +3711,10 @@ impl Runtime {
     /// it even when one fault drains the pool between two ticks.
     fn update_pressure(&mut self, now: u64) -> lifecycle::Pressure {
         let was = self.life.pressure;
-        // Memory short: the page cache no app maps goes first (memory.rs pagein.rs).
+        // Memory short: the page cache and prepared surface pool go first.
         if lifecycle::pressure(self.pool.available(), RESERVE_PAGES, was) != lifecycle::Pressure::Normal {
             memory::pagein::release_all();
+            memory::surface_trim();
         }
         let p = lifecycle::pressure(self.pool.available(), RESERVE_PAGES, was);
         self.life.pressure = p;
@@ -3357,10 +3728,11 @@ impl Runtime {
         p
     }
 
-    /// `memory`: the pool, the heap, the app limit and each app's pages,
-    /// screen surface, page tables and state, then pressure and closings (KiB).
-    /// `only`: an app without the system capability sees its own entry and
-    /// the pressure, not which other apps run, their states or closings.
+    /// `memory`: the pool, the heap, the app limit and each process's pages,
+    /// screen surface, page tables, state and owning app, then pressure and
+    /// closings (KiB). `only`: an app without the system capability sees its
+    /// own entry and the pressure, not which other apps run, their states or
+    /// closings.
     pub fn lifecycle_report(&self, only: Option<usize>) -> String {
         let (_, heap_free) = heap::HEAP.stats();
         let running = self.apps.iter().flatten().count();
@@ -3373,7 +3745,7 @@ impl Runtime {
             let Some(a) = a.as_ref().filter(|_| only.map_or(true, |o| o == i)) else { continue };
             let (pages, tables) = a.space.usage();
             let surface = a.surface.as_ref().map_or(0, |s| s.pages.len());
-            out += &alloc::format!(" {}={}+{}(t{},{})", lifecycle::clean(&a.name), pages * sys::PAGE_KIB, surface * sys::PAGE_KIB, tables, a.life.state.name());
+            lifecycle::write_proc(&mut out, &a.name, pages * sys::PAGE_KIB, surface * sys::PAGE_KIB, tables, a.life.state, &a.owner);
         }
         match only {
             None => self.life.report(&mut out),
