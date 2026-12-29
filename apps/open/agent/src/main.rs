@@ -1461,7 +1461,18 @@ impl Agent {
     }
 
     fn poll_bundle_install(&mut self, now: Instant) {
-        if self.bundle_install.as_ref().is_some_and(|i| i.expired(now)) { self.abort_bundle_install("bundle transfer timed out", true); }
+        if self.bundle_install.as_ref().is_some_and(|i| i.expired(now)) {
+            self.abort_bundle_install("bundle transfer timed out", true);
+        } else if let Some(transfer) = self.bundle_install.as_mut() {
+            if let Some(offset) = transfer.progress_retry(now) {
+                println!("agent: retry bundle progress {} at {offset}", transfer.spec.name);
+                let packet = json!({"t":"install_progress", "name":transfer.spec.name,
+                    "request":transfer.spec.request, "offset":offset, "stream":true, "retry":true});
+                // The direct path may still look open during a handoff. Use
+                // the existing dual-path control send for this bounded retry.
+                self.send_json_sure(packet);
+            }
+        }
     }
 
     fn bundle_install_result(&mut self, spec: bundle_install::Spec, result: Result<(), String>) {
@@ -3544,6 +3555,22 @@ pub(crate) mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn stalled_bundle_progress_is_reannounced_for_the_exact_request() {
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        let now = Instant::now();
+        let spec = super::bundle_install::Spec::checked("game", "Game", "req-1", 64, 64, &"0".repeat(64)).unwrap();
+        a.bundle_install = Some(super::bundle_install::Transfer::new(spec, now));
+        a.poll_bundle_install(now);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+        a.poll_bundle_install(now + super::bundle_install::PROGRESS_RETRY);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![serde_json::json!({
+            "t":"install_progress", "name":"game", "request":"req-1", "offset":0, "stream":true, "retry":true
+        })]);
+        a.poll_bundle_install(now + super::bundle_install::PROGRESS_RETRY);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
     }
 
     #[test]

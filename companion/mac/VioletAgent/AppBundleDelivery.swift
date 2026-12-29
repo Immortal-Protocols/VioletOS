@@ -121,6 +121,11 @@ enum AppBundleDelivery {
             guard packet["name"] as? String == name, phone == self.phone, packet["stream"] as? Bool == true,
                   (packet["request"] as? String).flatMap(UUID.init(uuidString:)) == request,
                   let offset = packet["offset"] as? Int else { return nil }
+            // A retry of the final durable ACK recovers a lost finish control
+            // packet. Only an installed receipt completes the pending request.
+            if packet["retry"] as? Bool == true, stream.finished, !stream.cancelled, offset == stream.bytes.count {
+                return .finish
+            }
             return stream.acknowledge(offset)
         }
     }

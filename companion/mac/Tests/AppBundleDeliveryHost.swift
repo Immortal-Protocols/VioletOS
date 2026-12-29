@@ -78,6 +78,35 @@ import Foundation
         precondition(received == data && AppBundleDelivery.hash(received) == digest)
         precondition(maxOutstanding == min(4, acknowledgements))
         precondition(pending.stream.finished && pending.progress(packet(data.count), phone: "phone-a") == nil)
+        // Drop the ready and every burst-tail ACK once, as during a path
+        // handoff. Periodic receiver progress must continue the same bytes.
+        var recovering = AppBundleDelivery.Pending(name: "dead-west", request: request, phone: "phone-a", stream: stream)
+        var recovered = Data()
+        var recoveredFinish = false
+        while !recoveredFinish {
+            var retry = packet(recovered.count); retry["retry"] = true
+            guard let next = recovering.progress(retry, phone: "phone-a") else { fatalError("lost ACK could not recover") }
+            switch next {
+            case .chunks(let chunks):
+                precondition(!chunks.isEmpty)
+                for chunk in chunks {
+                    precondition(chunk.offset == recovered.count)
+                    recovered.append(chunk.bytes)
+                }
+            case .finish: recoveredFinish = true
+            }
+        }
+        precondition(recovered == data)
+        // A lost finish control can be repeated only on the receiver's
+        // explicit durable final retry, with matching peer/name/request.
+        precondition(recovering.progress(packet(data.count), phone: "phone-a") == nil)
+        var finalRetry = packet(data.count); finalRetry["retry"] = true
+        guard case .finish? = recovering.progress(finalRetry, phone: "phone-a") else { fatalError("lost finish not recovered") }
+        precondition(recovering.progress(finalRetry, phone: "phone-b") == nil)
+        var staleFinal = finalRetry; staleFinal["request"] = UUID().uuidString
+        precondition(recovering.progress(staleFinal, phone: "phone-a") == nil)
+        recovering.stream.cancel()
+        precondition(recovering.progress(finalRetry, phone: "phone-a") == nil)
         var cancelled = stream
         guard case .chunks(let first)? = cancelled.acknowledge(0) else { fatalError("missing initial window") }
         cancelled.cancel()

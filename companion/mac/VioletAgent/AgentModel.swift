@@ -838,6 +838,7 @@ final class AgentModel: ObservableObject {
     }
     private var installs: [String: InFlightInstall] = [:]
     private var bundleTransfers: [String: AppBundleDelivery.Pending] = [:]
+    private let installQueue = HostJobQueue()
     private var phoneSupportsAppBundleStream = false
     var canStreamAppBundles: Bool { online && phoneHelloDone && phoneSupportsAppBundleStream }
     private var unconfirmedInstalls = UnconfirmedAppInstallTracker()
@@ -5836,7 +5837,7 @@ final class AgentModel: ObservableObject {
                 return done(false, "The selected phone changed before installation.")
             }
             self.send(name: name, title: title, data: data, timeout: 90, request: delivery, origin: origin, draft: previewDraft,
-                      verifiedDeviceBuild: deviceProof, bundleProgram: true) { ok, error in
+                      verifiedDeviceBuild: deviceProof, bundleProgram: true, builderID: builderID) { ok, error in
                 finish(ok, ok && afterRestart ? "Installed \(title) on the phone, but Python on the phone is new: ask the user to restart the phone (hold the power button) before opening \(title)." : error)
             }
         }
@@ -6001,7 +6002,34 @@ final class AgentModel: ObservableObject {
     private func send(name: String, title: String, data: Data, timeout: Double, request delivery: UUID? = nil,
                       origin: HandsetInstallOrigin? = nil, draft: PromotionService.AppInstallConfirmation? = nil,
                       verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild? = nil, bundleProgram: Bool = false,
-                      _ done: @escaping (Bool, String) -> Void) {
+                      builderID: UUID? = nil, _ done: @escaping (Bool, String) -> Void) {
+        let peerKey = phone?.key
+        let job = UUID()
+        installQueue.submit(job) { [weak self] in
+            guard let self else { return }
+            let finish: (Bool, String) -> Void = { [weak self] ok, detail in
+                defer { self?.installQueue.finish(job) }
+                done(ok, detail)
+            }
+            guard self.online, self.phone?.key == peerKey else {
+                return finish(false, "The phone changed or disconnected before the install started.")
+            }
+            guard delivery == nil || self.missionDelivery?.token == delivery,
+                  VoiceAppEdit.canTransfer(builderID, active: self.building?.id, cancelled: self.building?.cancelled) else {
+                return finish(false, "The build stopped before the app was sent.")
+            }
+            self.sendQueued(name: name, title: title, data: data, timeout: timeout, request: delivery,
+                            origin: origin, draft: draft, verifiedDeviceBuild: verifiedDeviceBuild,
+                            bundleProgram: bundleProgram, finish)
+        }
+    }
+
+    /// The phone has one app staging slot. Start the next send only after the
+    /// previous exact-request receipt, failure or disconnect has released it.
+    private func sendQueued(name: String, title: String, data: Data, timeout: Double, request delivery: UUID?,
+                            origin: HandsetInstallOrigin?, draft: PromotionService.AppInstallConfirmation?,
+                            verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild?, bundleProgram: Bool,
+                            _ done: @escaping (Bool, String) -> Void) {
         guard installs[name] == nil else { return done(false, "an install for this app is already in progress") }
         let peerKey = phone?.key
         if let origin, origin.phoneKey != peerKey || origin.name != name {
@@ -6088,6 +6116,9 @@ final class AgentModel: ObservableObject {
               installs[name]?.request == pending.request, installs[name]?.phoneKey == pending.phone,
               let action = pending.progress(packet, phone: phone?.key) else { return }
         bundleTransfers[name] = pending
+        if packet["retry"] as? Bool == true {
+            log("recovered bundle progress for \(name) at \(pending.stream.lastAcknowledged)")
+        }
         switch action {
         case .chunks(let chunks):
             for chunk in chunks {
