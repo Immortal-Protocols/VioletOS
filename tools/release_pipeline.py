@@ -274,6 +274,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit(f"Built Release app not found at {built_app}")
 
     mac_whats_new.stamp_build(built_app, release_source, repo=REPO_ROOT)
+    import violet_symbols
+    violet_symbols.archive_mac(built_app, release_source, root=violet_symbols.archive_root())
 
     # Stage 2a: Single-pass APFS assembly (skipping intermediate ad-hoc sign when sign_and_notarize_macos signs inside-out!)
     asm_cmd = [

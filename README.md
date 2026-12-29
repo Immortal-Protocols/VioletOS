@@ -11,6 +11,8 @@ The look is dark layered paper with cream icons pressed into it ([paper.rs](apps
 
 **Rust is the preferred language for new VioletOS code**, including services, drivers and application logic.
 
+[Inspect or report a problem](docs/reporting.md) on a phone or Mac.
+
 ## Run it on the Mac
 
 | Command | What you get |

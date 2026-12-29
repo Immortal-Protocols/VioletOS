@@ -368,7 +368,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             s = s.replace(str(rustc_sys), "/violet-rust")
         return s
 
-    common_mapped = list(common) + c_remap
+    # Keep line tables in the host ELF only. package_image copies allocated sections.
+    retain_symbols = os.environ.get("VIOLET_RELEASE") == "1" or bool(os.environ.get("VIOLET_SYMBOL_DIR"))
+    common_mapped = list(common) + c_remap + (["-gline-tables-only"] if retain_symbols else [])
 
     def run(args, env=None):
         subprocess.run([str(a) for a in args], check=True, cwd=out, env=env)
@@ -586,6 +588,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "--crate-type=staticlib",
             "--target=" + violet_arch.rust_target(),
             "-Cpanic=abort",
+            *(["-Cdebuginfo=line-tables-only"] if retain_symbols else []),
             *(["--cfg", "fogona_vulkan"] if play and name in ("open", "gpu", "procmgr", "files") else []),
             *(["--cfg", "gpu_async_meter"] if rate_diag and name == "open" else []),
             *(["--cfg", "gpu_submit_" + gpu_submit] if gpu_submit and name == "open" else []),
@@ -894,6 +897,12 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     ]
     with ThreadPoolExecutor(min(len(selected_items) or 1, os.cpu_count() or 1)) as pool:
         list(pool.map(_build_component, selected_items))
+    if retain_symbols:
+        import violet_symbols
+        for item in selected_items:
+            name = item["name"]
+            violet_symbols.archive_component(dest / (name + ".elf"), dest / (name + ".vpk"),
+                                             target, arch, root=violet_symbols.archive_root())
     if only:
         return
     from package_format import factory_limit, pack
