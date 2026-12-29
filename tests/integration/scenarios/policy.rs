@@ -712,6 +712,12 @@ fn maps_keeps_viewed_tiles_private_and_compass_has_no_network() {
     app.write_file("/data/maps.ofm-new", b"private tile").unwrap();
     app.rename("/data/maps.ofm-new", "/data/maps.ofm0").unwrap();
     app.write_file("/tmp/.faceplate-target", b"chosen point").unwrap();
+
+    // Revoking network access must leave previously viewed tiles usable.
+    assert_eq!(w.rt.consent_set("maps", Cap::Net, "deny"), "ok\n");
+    assert_eq!(w.app(maps).sys("consent net"), "deny");
+    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    assert_eq!(w.app(maps).read_file("/data/maps.ofm0").unwrap(), b"private tile");
     w.front(None);
     let compass = w.open_app("compass");
     let mut dial = w.app(compass);
