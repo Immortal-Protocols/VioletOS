@@ -242,6 +242,8 @@ impl Scroller {
 
     /// `resize` for a list whose length is only known as it is seen, or whose rows change (`list::List`): one that runs on by itself runs to the end there
     /// is now, not to the one there was as it was thrown. `shifted`: it was carried elsewhere (`shifts`). `at`: its last picture.
+    // (inline: only programs with a List compile it; else it changes what is inlined, and adds 2 KB, in the others)
+    #[inline]
     pub(super) fn goes_to(&mut self, view: f32, max: f32, shifted: bool, at: Option<Instant>) {
         let other = shifted || max.max(0.0) != self.max;
         self.resize(view, max);
