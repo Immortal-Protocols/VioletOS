@@ -109,11 +109,10 @@ impl Things {
 fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
     let installed = violet::sys("installed");
-    let mut all = catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote);
-    all.extend(yours(&mine::State::read()));
-    all
+    catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote)
 }
 
+#[cfg(test)]
 /// (8 Dec) Your applications as entries of the kind Mine (store.js, os/mine.js): by the name
 /// they go by now; "here" when they are on Home (their key says Open, else Add).
 fn yours(state: &mine::State) -> Vec<Entry> {

@@ -423,6 +423,7 @@ dependencies = [
 name = "myviolet"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "violet",
 ]
 
