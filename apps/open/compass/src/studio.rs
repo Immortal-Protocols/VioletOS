@@ -113,7 +113,6 @@ pub struct Compass {
     fix: Option<Point>,
     catalog: Vec<Atlas>,
     places: Vec<Place>,
-    shared_places: bool,
     points: Vec<Mark>,
     /// The heading, kept unwrapped (it may pass 360) so the dial never spins back.
     heading: Sprung,
@@ -152,7 +151,6 @@ impl Compass {
             fix: None,
             catalog,
             places: Vec::new(),
-            shared_places: false,
             points: Vec::new(),
             heading: Sprung::at(0.0, &named::MOVE, 0.02),
             pick: [0, 0],
@@ -204,11 +202,6 @@ impl Compass {
     fn stand(&mut self, fix: Point) {
         if self.places.is_empty() || self.fix.is_none() {
             self.places = self.catalog.iter().filter_map(|db| db.places(fix, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
-            self.shared_places = false;
-            if self.places.is_empty() {
-                self.places = super::destination::shared(fix);
-                self.shared_places = !self.places.is_empty();
-            }
         }
         self.fix = Some(fix);
         self.points = marks(&self.places, fix);
@@ -242,7 +235,6 @@ impl Compass {
             Location::Denied => "Location access is off",
             Location::Unavailable => "Location unavailable",
             Location::Acquiring => "Finding your location",
-            _ if self.shared_places => "Saved places · partial coverage",
             _ if self.catalog.is_empty() => "No offline map installed",
             _ if self.places.is_empty() => "Outside the installed map",
             Location::TestFix(_) => "Simulator location",
@@ -328,9 +320,6 @@ impl Compass {
         let full = area == cv.bounds();
         cv.set_clip(area);
         st::page(cv);
-        if self.shared_places && self.fix.is_some() {
-            f.label_mid(cv, fp::t().fine, "OpenFreeMap © OpenMapTiles · Data from OpenStreetMap", 0., HANDSET.width, 48., ink());
-        }
         let heading = self.heading();
         let (cx, cy) = at.centre;
         if area.touches(at.dial()) {

@@ -147,7 +147,6 @@ fn key_feel(hold: Hold) -> Option<&'static str> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hold {
     Map,
-    Coverage(usize),
     Locate,
     /// The pen: the list of the ways the map is drawn.
     Pen,
@@ -405,8 +404,6 @@ impl Maps {
     pub fn forget(&mut self) {
         self.online.cancel();
         self.online.showing = false;
-        self.online.enabled = false;
-        self.online.panel = false;
         self.manual = false;
         self.outside = false;
         self.query.clear();
@@ -463,10 +460,6 @@ impl Maps {
     fn load(&mut self) {
         let Some(origin) = self.origin else { return };
         let cam = self.camera();
-        if self.online.enabled {
-            self.online.update(origin, cam, self.style);
-            return;
-        }
         let Some((ground, reach)) = local_ground(origin, cam, self.loaded, |centre, reach| {
             self.catalog.iter().filter_map(|db| db.around(centre, reach).ok()).find(|scene| !scene.shapes.is_empty())
         }) else {
@@ -493,12 +486,10 @@ impl Maps {
     }
 
     fn receive_tiles(&mut self) -> bool {
-        let clearing = self.online.clearing;
         let Some(frame) = self.online.poll() else { return false };
-        if clearing { return true; }
         let Some(origin) = self.origin else { return false };
         if frame.ground.is_empty() && frame.places.is_empty() && !self.online.showing {
-            return self.online.enabled || self.sites.is_empty();
+            return self.sites.is_empty();
         }
         let chosen = self.picked.map(|i| self.sites[i].id.clone());
         self.online.showing = !frame.ground.is_empty() || !frame.places.is_empty();
@@ -520,6 +511,7 @@ impl Maps {
     pub fn status(&self) -> &'static str {
         if self.online.showing || (self.manual && !self.ground.is_empty()) { return ""; }
         if self.online.waiting && self.ground.is_empty() { return "Loading map…"; }
+        if self.outside && self.ground.is_empty() && !self.online.note.is_empty() { return "No map available here"; }
         if self.manual && self.ground.is_empty() { return "No saved map here"; }
         match self.location {
             Location::Denied => "Location access is off",
@@ -720,7 +712,7 @@ impl Maps {
         if self.touch.is_none() {
             self.load();
             moving |= self.receive_tiles();
-        } else if self.dragging_map() && (self.online.enabled || self.outside) {
+        } else if self.dragging_map() && self.outside {
             if let Some(origin) = self.origin {
                 self.online.update(origin, self.camera(), self.style);
             }
@@ -823,7 +815,6 @@ impl Maps {
         // the pen under it: how the map is drawn
         let on = pressed == Some(Hold::Pen);
         square_key(cv, (PEN.0, PEN.1, PEN.2), "edit", if on { b.key_pressed } else { b.key }, b.ink_1, on);
-        self.draw_source(cv);
         let status = self.status();
         if !status.is_empty() {
             if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
@@ -843,7 +834,6 @@ impl Maps {
                 self.draw_ways_on_their_way(cv, pressed, scale, alpha);
             }
         }
-        if self.online.panel { self.draw_coverage(cv); }
         if self.typing {
             self.keys.draw(cv, old);
         } else {
@@ -851,86 +841,8 @@ impl Maps {
         }
     }
 
-    fn draw_source(&self, cv: &mut Canvas) {
-        let b = fp::b();
-        let caption = if self.online.waiting { "Loading…" } else if self.online.enabled { "Online · Options" }
-            else if self.online.showing { "Saved · Options" } else { "Online maps" };
-        fp::plate(cv, fp::bounds(12., TOP+8., 152., 40.), b.key);
-        self.fonts.label(cv, fp::t().label, caption, 24., TOP+17., b.ink_1);
-        if !self.online.note.is_empty() {
-            fp::plate(cv, fp::bounds(12., TOP+50., 245., 24.), b.key);
-            self.fonts.label(cv, fp::t().fine, &self.online.note, 20., TOP+54., b.ink_2);
-        }
-    }
-
-    fn draw_coverage(&self, cv: &mut Canvas) {
-        let (b,t) = (fp::b(),fp::t());
-        fp::plate(cv, fp::bounds(12., 96., 336., 548.), b.key);
-        self.fonts.label(cv, t.label, "Online maps", 28., 114., b.ink_1);
-        let usage = format!("{:.1} / 32 MiB session budget · all networks", self.online.used() as f64 / 1048576.);
-        for (i,line) in [
-            "OpenFreeMap and its CDN see your IP",
-            "and the area you view. This can reveal",
-            "your location. Data charges may apply.",
-            "Viewed tiles may stay on this phone.",
-            "openfreemap.org/privacy/", &usage,
-            "© OpenMapTiles · OpenStreetMap (ODbL)",
-            "openstreetmap.org/copyright",
-        ].iter().enumerate() {
-            self.fonts.label(cv, t.caption, line, 28., 150.+i as f32*22., b.ink_2);
-        }
-        for (i,label) in [
-            if self.online.enabled { "Turn off online maps" } else { "Use online maps" },
-            "Browse Amsterdam", "Clear saved maps and places", "Share places with Compass · 7 days", "Done"
-        ].iter().enumerate() {
-            let y=340.+i as f32*56.;
-            fp::plate(cv, fp::bounds(24., y, 312., 48.), b.key_well);
-            self.fonts.label(cv, t.label, label, 36., y+13., b.ink_1);
-        }
-    }
-
-    fn coverage_action(&mut self, row: usize) {
-        self.typing = false;
-        self.online.panel = row == 5;
-        match row {
-            0 => {
-                let enable = !self.online.enabled;
-                self.online.cancel();
-                self.online.enabled = enable;
-                self.loaded = None;
-                if self.origin.is_none() && enable { self.browse_dam(); }
-            }
-            1 => self.browse_dam(),
-            2 => {
-                if self.online.showing {
-                    self.tiles = None;
-                    self.ground = Arc::default();
-                    if let Some(origin) = self.origin { self.place(Vec::new(),origin); }
-                }
-                self.loaded = None;
-                self.online.showing = false;
-                self.online.clear();
-            }
-            3 if self.online.showing => {
-                self.online.note = match super::destination::share(self.sites.iter().map(|s| s.place.clone())) {
-                    Ok(0) => "No nearby Compass places".into(),
-                    Ok(n) => format!("{n} places shared with Compass"),
-                    Err(_) => "Could not share places".into(),
-                };
-            }
-            3 => self.online.note = "Load online places first".into(),
-            _ => {}
-        }
-    }
-
-    fn browse_dam(&mut self) {
-        self.browse(super::online::DAM);
-    }
-
     fn browse(&mut self, point: Point) {
-        let enabled = self.online.enabled;
         self.forget();
-        self.online.enabled = enabled;
         self.manual = true;
         self.origin = Some(point);
         self.query.clear();
@@ -1309,10 +1221,7 @@ impl Maps {
         if way.is_none() {
             self.show_list(false, now);
         }
-        let hold = if self.online.panel {
-            let row = (0..5).find(|i| inside(x,y,24.,340.+*i as f32*56.,312.,48.)).unwrap_or(4);
-            Hold::Coverage(row)
-        } else if let Some(row) = way {
+        let hold = if let Some(row) = way {
             Hold::Ways(row)
         } else if self.typing && y * fp::SCALE >= keyboard::TOP as f32 {
             let context = self.query.clone();
@@ -1320,8 +1229,6 @@ impl Maps {
                 self.key(key);
             }
             Hold::Keys
-        } else if inside(x,y,12.,TOP+8.,152.,40.) {
-            Hold::Coverage(5)
         } else if inside(x, y, KEY.0, KEY.1, KEY.2, KEY.2) {
             Hold::Locate
         } else if inside(x, y, PEN.0, PEN.1, PEN.2, PEN.2) {
@@ -1389,9 +1296,9 @@ impl Maps {
         touch.way += dx.abs() + dy.abs();
         let off = (x - touch.start.0).hypot(y - touch.start.1);
         // A tap belongs to the floating control, but a drag belongs to
-        // the map beneath it. Never transfer presses from an open panel.
+        // the map beneath it.
         if self.origin.is_some() && off > gesture::SLOP && off >= 6.0
-            && matches!(touch.hold, Hold::Coverage(5) | Hold::Locate | Hold::Pen)
+            && matches!(touch.hold, Hold::Locate | Hold::Pen)
         {
             let cam = self.camera();
             self.look_at(cam.x, cam.y, cam.z);
@@ -1444,7 +1351,7 @@ impl Maps {
                     touch.hold = Hold::Nothing;
                 }
             }
-            Hold::Coverage(_) | Hold::Locate | Hold::Pen | Hold::Search | Hold::Layers | Hold::Close | Hold::Guide | Hold::Offer => {
+            Hold::Locate | Hold::Pen | Hold::Search | Hold::Layers | Hold::Close | Hold::Guide | Hold::Offer => {
                 // a press is let go once the finger has left the part
                 if off > fp::tokens::press::CANCEL_DISTANCE + size::CONTROL_MD / 2.0 {
                     touch.hold = Hold::Nothing;
@@ -1458,7 +1365,6 @@ impl Maps {
     pub fn up(&mut self, x: f32, y: f32, now: Instant) {
         let Some(touch) = self.touch.take() else { return };
         match touch.hold {
-            Hold::Coverage(row) => self.coverage_action(row),
             Hold::Map => self.lift(&touch, x, y, now),
             Hold::Pen => {
                 self.show_list(true, now);
@@ -1472,9 +1378,7 @@ impl Maps {
             }
             Hold::Locate => {
                 if self.manual {
-                    let enabled = self.online.enabled;
                     self.forget();
-                    self.online.enabled = enabled;
                     self.poll();
                     return;
                 }
@@ -1696,29 +1600,20 @@ mod tests {
     }
 
     #[test]
-    fn manual_browse_never_creates_a_fix_and_consent_ends_on_leave() {
+    fn manual_browse_never_creates_a_fix_and_ends_on_leave() {
         let mut maps = Maps::with(vec![]);
         maps.location = Location::Denied;
-        let now = Instant::now();
-        maps.down(60., 62., now);
-        maps.up(60., 62., now);
-        assert!(maps.online.panel && !maps.online.enabled);
-        maps.down(100., 415., now);
-        maps.up(100., 415., now);
-        assert_eq!(maps.origin, Some(super::super::online::DAM));
-        assert!(maps.manual && maps.fix.is_none() && !maps.online.enabled);
-        maps.coverage_action(0);
-        assert!(maps.online.enabled);
+        maps.browse(super::super::online::DAM);
+        assert!(maps.manual && maps.fix.is_none());
         maps.query = "52.37, 4.89".into();
         maps.leave();
-        assert!(!maps.online.enabled && maps.origin.is_none() && maps.query.is_empty());
+        assert!(maps.origin.is_none() && maps.query.is_empty());
     }
 
     #[test]
     fn acquiring_between_fixes_preserves_the_drag_but_revocation_clears_the_map() {
         let mut maps = town();
         maps.location = Location::TestFix(HOME);
-        maps.online.enabled = true;
         maps.online.showing = true;
         let now = Instant::now();
         maps.down(200., 300., now);
@@ -1731,13 +1626,13 @@ mod tests {
         assert_eq!(maps.camera().x, x);
         maps.update_location(Location::Acquiring);
         maps.update_location(Location::Denied);
-        assert!(maps.origin.is_none() && maps.sites.is_empty() && !maps.online.enabled);
+        assert!(maps.origin.is_none() && maps.sites.is_empty());
     }
 
     #[test]
     fn dragging_from_a_floating_control_moves_the_map_before_release() {
         let start = Instant::now();
-        for (x, y) in [(40., TOP + 26.), (KEY.0 + 16., KEY.1 + 16.), (PEN.0 + 16., PEN.1 + 16.)] {
+        for (x, y) in [(KEY.0 + 16., KEY.1 + 16.), (PEN.0 + 16., PEN.1 + 16.)] {
             let mut maps = town();
             let cam = maps.camera();
             maps.down(x, y, start);
@@ -1747,15 +1642,8 @@ mod tests {
             assert!(maps.dragging_map());
             assert!(((maps.camera().y - cam.y) * cam.z - 80.).abs() < 0.01);
             maps.up(x, y + 80., start + Duration::from_millis(100));
-            assert!(!maps.online.panel && !maps.styles_open && maps.panned);
+            assert!(!maps.styles_open && maps.panned);
         }
-        let mut maps = town();
-        maps.down(40., TOP + 26., start);
-        maps.up(40., TOP + 26., start);
-        assert!(maps.online.panel);
-        maps.down(40., 360., start);
-        maps.moved(40., 480., start);
-        assert!(!maps.dragging_map());
     }
 
     #[test]

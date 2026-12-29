@@ -154,6 +154,11 @@ pub const CONSENT: u16 = 1 << Cap::InstallApps as u8
     | 1 << Cap::Location as u8
     | 1 << Cap::UsbSerial as u8;
 
+/// Built-in apps with location access must ask separately before going online.
+pub fn image_consent(cap: Cap, declares_location: bool) -> bool {
+    matches!(cap, Cap::Location | Cap::UsbSerial) || (cap == Cap::Net && declares_location)
+}
+
 /// Where the running program's bytes came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

@@ -19,6 +19,7 @@ use violet::{http, location::Point};
 
 const BASE: &str = "https://tiles.openfreemap.org/planet";
 const CAP: usize = 32 << 20;
+#[cfg(test)]
 pub const DAM: Point = Point {
     lat: 52.37308,
     lon: 4.89255,
@@ -146,7 +147,6 @@ pub struct Frame {
 }
 enum Task {
     Load(Job),
-    Clear,
     Cancel,
 }
 // A parent covers 8 × 8 detailed tiles. Request only parents intersecting
@@ -420,7 +420,6 @@ struct Worker {
     receive: mpsc::Receiver<(usize, Frame)>,
     generation: Arc<AtomicUsize>,
     wanted: Arc<Mutex<Vec<Tile>>>,
-    used: Arc<AtomicUsize>,
 }
 impl Worker {
     fn start() -> Option<Self> {
@@ -430,8 +429,6 @@ impl Worker {
         let seq = generation.clone();
         let wanted = Arc::new(Mutex::new(Vec::<Tile>::new()));
         let latest = wanted.clone();
-        let used = Arc::new(AtomicUsize::new(0));
-        let counter = used.clone();
         std::thread::Builder::new()
             .name("atlas source".into())
             .spawn(move || {
@@ -447,23 +444,6 @@ impl Worker {
                 for (id, task) in jobs {
                     let current = || seq.load(SeqCst) == id;
                     match task {
-                        Task::Clear => {
-                            mem = Memory::default();
-                            let ok = source.store.clear() & super::destination::clear_shared();
-                            if current() {
-                                let _ = done.send((
-                                    id,
-                                    Frame {
-                                        ground: Arc::default(),
-                                        cache: None,
-                                        preview: false,
-                                        places: vec![],
-                                        note: if ok { "Cache cleared" } else { "Clear failed" }
-                                            .into(),
-                                    },
-                                ));
-                            }
-                        }
                         Task::Cancel => mem = Memory::default(),
                         Task::Load(job) if current() => {
                             let result = mem.stream(
@@ -477,7 +457,6 @@ impl Worker {
                                     }
                                 },
                             );
-                            counter.store(source.used, SeqCst);
                             if let Some(frame) = result.filter(|_| current()) {
                                 if done.send((id, frame)).is_err() {
                                     break;
@@ -494,7 +473,6 @@ impl Worker {
             receive,
             generation,
             wanted,
-            used,
         })
     }
     fn submit(&self, task: Task) {
@@ -525,11 +503,9 @@ pub struct Online {
     worker: Option<Worker>,
     view: Option<View>,
     refresh: Option<Instant>,
-    pub enabled: bool,
-    pub panel: bool,
+    permission: Option<bool>,
     pub note: String,
     pub waiting: bool,
-    pub clearing: bool,
     pub showing: bool,
 }
 impl Online {
@@ -540,12 +516,9 @@ impl Online {
             while w.receive.try_recv().is_ok() {}
         }
         self.view = None;
+        self.permission = None;
         self.waiting = false;
-        self.clearing = false;
         self.note.clear();
-    }
-    pub fn used(&self) -> usize {
-        self.worker.as_ref().map_or(0, |w| w.used.load(SeqCst))
     }
     fn submit(&mut self, t: Task) {
         if self.worker.is_none() {
@@ -556,18 +529,20 @@ impl Online {
             w.submit(t)
         } else {
             self.note = "Worker unavailable".into();
-            self.clearing = false
         }
     }
-    pub fn clear(&mut self) {
-        self.cancel();
-        self.enabled = false;
-        self.clearing = true;
-        self.submit(Task::Clear);
-    }
     pub fn update(&mut self, origin: Point, cam: Camera, style: usize) {
-        if self.clearing {
-            return;
+        // Only a local coverage miss reaches this path. Ask the system
+        // before DNS or HTTP. Cached tiles remain usable after a denial.
+        if self.permission.is_none() {
+            match violet::sys("consent net").trim() {
+                "pending" => {
+                    self.waiting = true;
+                    return;
+                }
+                "allow" => self.permission = Some(true),
+                _ => self.permission = Some(false),
+            }
         }
         let tiles = vector::visible(origin, cam);
         let mut key = tiles.clone();
@@ -575,7 +550,7 @@ impl Online {
         let view = View {
             origin,
             tiles: key,
-            net: self.enabled,
+            net: self.permission == Some(true),
             style,
         };
         if self.view.as_ref() == Some(&view) && self.refresh.is_none_or(|t| t > Instant::now()) {
@@ -594,8 +569,7 @@ impl Online {
         while let Ok((id, f)) = worker.receive.try_recv() {
             if id == worker.generation.load(SeqCst) {
                 self.waiting = f.preview;
-                self.clearing = false;
-                if !f.preview && self.enabled {
+                if !f.preview && self.permission == Some(true) {
                     let delay = if f.note.starts_with("Saved coverage")
                         || f.note.starts_with("Connection unavailable")
                         || f.note.starts_with("Tile unavailable")

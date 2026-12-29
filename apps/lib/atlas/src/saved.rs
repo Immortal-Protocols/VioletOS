@@ -174,6 +174,7 @@ impl Store {
         });
         Ok(())
     }
+    #[cfg(test)]
     pub fn clear(&mut self) -> bool {
         self.items.clear();
         let mut ok = true;

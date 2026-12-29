@@ -153,7 +153,6 @@ pub struct Compass {
     fix: Option<Point>,
     catalog: Vec<Atlas>,
     places: Vec<Place>,
-    shared_places: bool,
     pub points: Vec<Mark>,
     shown: Vec<f64>,
     /// The heading, kept unwrapped (it may pass 360) so the dial never spins back.
@@ -190,7 +189,6 @@ impl Compass {
             fix: None,
             catalog,
             places: Vec::new(),
-            shared_places: false,
             points: Vec::new(),
             shown: Vec::new(),
             heading: Sprung::at(0.0, &named::MOVE, 0.02),
@@ -235,11 +233,6 @@ impl Compass {
     fn stand(&mut self, fix: Point) {
         if self.places.is_empty() || self.fix.is_none() {
             self.places = self.catalog.iter().filter_map(|db| db.places(fix, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
-            self.shared_places = false;
-            if self.places.is_empty() {
-                self.places = super::destination::shared(fix);
-                self.shared_places = !self.places.is_empty();
-            }
         }
         self.fix = Some(fix);
         self.points = marks(&self.places, fix);
@@ -275,7 +268,6 @@ impl Compass {
             Location::Denied => "Location access is off",
             Location::Unavailable => "Location unavailable",
             Location::Acquiring => "Finding your location",
-            _ if self.shared_places => "Saved places · partial coverage",
             _ if self.catalog.is_empty() => "No offline map installed",
             _ if self.places.is_empty() => "Outside the installed map",
             Location::TestFix(_) => "Simulator location",
@@ -336,9 +328,6 @@ impl Compass {
             let a = (degrees - heading).to_radians();
             (cx + r * a.sin() as f32, cy - r * a.cos() as f32)
         };
-        if self.shared_places && self.fix.is_some() {
-            f.label_mid(cv, t.fine, "OpenFreeMap © OpenMapTiles · Data from OpenStreetMap", 0., HANDSET.width, 48., g.ink_2);
-        }
         // the ring: a tick every 2° and a heavy one every 30°
         let hair = g.line_strong;
         let faint = mix(g.chassis, hair | 0xff00_0000, (hair >> 24) as f32 / 255.0);

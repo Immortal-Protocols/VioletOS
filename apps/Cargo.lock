@@ -116,7 +116,6 @@ name = "compass"
 version = "0.1.0"
 dependencies = [
  "atlas",
- "serde_json",
  "violet",
 ]
 

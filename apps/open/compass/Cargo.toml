@@ -6,4 +6,3 @@ edition = "2021"
 [dependencies]
 violet.workspace = true
 atlas = { path = "../../lib/atlas" }
-serde_json = "1"
