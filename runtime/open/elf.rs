@@ -148,10 +148,6 @@ pub const LOADER64: &str = "/lib/ld-musl-aarch64.so.1";
 /// e_machine EM_AARCH64.
 pub const EM_AARCH64: u32 = 183;
 
-/// A 64-bit program's segments and plan are the same types (whole addresses).
-pub type Seg64 = Seg;
-pub type Plan64 = Plan;
-
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     let s = b.get(at..at.checked_add(8)?)?;
     let mut w = [0u8; 8];
