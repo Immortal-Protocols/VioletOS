@@ -439,10 +439,6 @@ fn a_flower_becomes_the_sign_of_the_app_while_one_looks_on() {
     // (it comes while its build is on its way, or only then said to be: both were seen)
     // (and it is whatever one has for an app that is made: her ring, or one of the flowers of the OS Store)
     for (on_its_way, work) in [("ready", "ring"), ("installing", "ring"), ("ready", "flower"), ("installing", "blossom")] {
-        // Both build stages use the shipping ring. Exercise optional skins locally.
-        if work != "ring" && std::env::var_os("VIOLET_VISUAL_SMOKE").is_some() {
-            continue;
-        }
         becomes_its_sign(on_its_way, work);
     }
 }
@@ -539,8 +535,7 @@ impl Chance {
 fn whatever_opens_and_comes_home_home_is_one_picture_at_rest() {
     // (`SEEDS=7,26,3,5 ROUNDS=14` tries many more of them, for five minutes: of 42 rounds 15 left something behind before that was cured)
     let seeds: Vec<u64> = std::env::var("SEEDS").ok().map_or(vec![3], |s| s.split(',').filter_map(|n| n.parse().ok()).collect());
-    let rounds = if std::env::var_os("VIOLET_VISUAL_SMOKE").is_some() { 2 } else { 7 };
-    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(rounds);
+    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(7);
     let mut wrong = Vec::new();
     for seed in seeds {
         wrong.extend(comes_home(seed, rounds));

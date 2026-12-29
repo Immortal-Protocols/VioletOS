@@ -2,8 +2,8 @@
 """Parallel 32-core DAG + sound compile-CAS runner for VioletOS host unit tests.
 
 Replaces the serial bash loop in `make test-unit` with a dependency-aware task
-DAG while keeping EVERY test binary, Python suite, Swift host check, Cargo
-test, and AArch64 cross-compile executing on every run. Only compilation
+DAG. By default it keeps every test binary, Python suite, Swift host check, Cargo
+test, and AArch64 cross-compile. CI can explicitly select a presubmit subset. Only compilation
 artifacts (`rustc`, `cc`, `ar`, `swiftc`) are cached in a content-addressed
 store (`build/tests/cas` or `$VIOLET_UNIT_CAS`) keyed on toolchain identity,
 SDK version, normalized flags, relevant env vars, and transitive dep-info /
@@ -1984,6 +1984,33 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
     )
 
 
+# Routine pushes exercise both sides of the paired path. The unfiltered runner
+# remains the local and release gate (including both memory configurations).
+MAC_CORE = "UnifiedChat ChatSendRouter MacVoiceRoute PairingRecovery PhoneAppsRequests ExplicitBuildEdit AppBundleDelivery PhoneTwinSync PreviewAppLaunch".split()
+HOST_CORE = "audio_host bt_fogona mic wifi_pmf pairing_test twin_host verify_test boot_verified_test policy_host appstore_reconcile paging4 paging64 sysui_host hci_host storage_host".split()
+PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants".split()
+
+
+def select_presubmit(dag: DAGRunner, swift: bool) -> None:
+    """Keep the fixed core groups and only their build and fixture dependencies."""
+    if swift:
+        roots = {f"run:swift:{name}Host" for name in MAC_CORE}
+    else:
+        roots = {f"run:{name}" for name in HOST_CORE} | {f"py:test_{name}" for name in PACKAGE_CORE}
+    print(f"Presubmit: {len(roots)} test groups: {', '.join(sorted(roots))}", flush=True)
+    keep = set()
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        if name in keep:
+            continue
+        if name not in dag.nodes:
+            raise SystemExit(f"Missing required presubmit check: {name}")
+        keep.add(name)
+        pending.extend(dag.nodes[name][1])
+    dag.nodes = {name: node for name, node in dag.nodes.items() if name in keep}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="VioletOS parallel DAG host unit test runner")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("VIOLET_UNIT_JOBS", min(16, os.cpu_count() or 4))))
@@ -2026,6 +2053,9 @@ def main() -> None:
         cargo_bin = resolve_cargo(rustc_bin, options.cargo)
         dag = build_dag(options.jobs, rustc_bin, cargo_bin, cc_bin, cas)
         register_swift_tests(dag, cas)
+    presubmit = os.environ.get("VIOLET_PRESUBMIT") == "1"
+    if presubmit:
+        select_presubmit(dag, options.swift_only)
     ok, timings = dag.run()
     # Run microbenchmark-sensitive `agent` test binary sequentially after the parallel DAG
     # so `faceplate` frame timing checks aren't perturbed by concurrent compilers/tests.
@@ -2040,7 +2070,8 @@ def main() -> None:
             ok = False
             print(f"\nFAIL [{node_name}] ({a_dur:.2f}s):\n{a_out}", flush=True)
     wall = time.monotonic() - t0
-    save_durations(dag.results)
+    if not presubmit:
+        save_durations(dag.results)
     passed = sum(1 for _, (node_ok, _, _) in dag.results.items() if node_ok)
     failed = len(dag.results) - passed
     top = sorted(timings, key=lambda x: x[1], reverse=True)[:6]
