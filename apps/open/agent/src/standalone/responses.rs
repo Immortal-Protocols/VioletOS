@@ -44,7 +44,7 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         .collect();
     let mut v = json!({"model":model,"store":false,"stream":true,"input":input,
         "instructions":"You are Violet, a concise text assistant on a Violet phone. You can suggest opening an app when explicitly asked. The phone asks the user first. Never claim a device action has succeeded. You cannot use a Mac, build apps or access personal files."});
-    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Use list_apps when an app name is incomplete or uncertain. If multiple apps could fit, ask which one; do not guess or claim it is missing without checking. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Read native_c_api before creating a new single-file C app with prepare_c_app. It compiles on this phone and requires an Install tap. Reuse a verified phone-owned native project name to update that same app; do not change its language. Read its project first. Read native_rust_api before creating a new single-file Rust app with prepare_rust_app. It uses the same compile and Install approval path. Native history restores exact compiled bytes without rebuilding. Cargo, dependencies and voice transcription are unavailable through chat in this trial.");
+    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Use list_apps when an app name is incomplete or uncertain. If multiple apps could fit, ask which one; do not guess or claim it is missing without checking. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Read native_c_api before creating a new single-file C app with prepare_c_app. It compiles on this phone and requires an Install tap. Reuse a verified phone-owned native project name to update that same app; do not change its language. Read its project first. Read native_rust_api before creating a new single-file Rust app with prepare_rust_app. It uses the same compile and Install approval path. Native history restores exact compiled bytes without rebuilding. Read native_project_api to build bounded multiple source files and embedded binary assets using prepare_native_project. Existing source trees must be read and preserved as complete trees for edits. External Cargo dependencies, build scripts and voice transcription are unavailable through chat in this trial.");
     let no_args =
         json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
     let named = json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false});
@@ -65,10 +65,33 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
             {"type":"function","name":"open_app","description":"Suggest opening an exact installed app name or title. Use list_apps for uncertain names and ask the user when ambiguous. The user approves on the phone.","strict":true,"parameters":{"type":"object","properties":{"app":{"type":"string"}},"required":["app"],"additionalProperties":false}}
         ]}
     ]);
+    let project_tools = json!([
+            {"type":"function","name":"read_native_project_file","description":"Read one file and hash from a verified installed phone-owned native project. Binary assets return size/hash only.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"}},"required":["name","path"],"additionalProperties":false}},
+            {"type":"function","name":"prepare_native_edit","description":"Edit the selected owned native project in place using exact text replacements. Every old text must match once in that file. Full source tree, runtime assets, license and original attribution are retained. Compiles locally and offers Install. Read the file first.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"changes":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"],"additionalProperties":false}}},"required":["name","changes"],"additionalProperties":false}},
+            {"type":"function","name":"prepare_native_project","description":"Compile a bounded C or Rust project with local modules and embedded assets on the phone. Read native_project_api first. Each file has a safe relative path and hex bytes. Existing owned name updates in place. No Cargo dependencies, build scripts, arbitrary flags, shell, or command paths.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"language":{"type":"string","enum":["c","rust"]},"entry":{"type":"string"},"units":{"type":"array","items":{"type":"string"}},"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"hex":{"type":"string"}},"required":["path","hex"],"additionalProperties":false}}},"required":["name","title","language","entry","units","files"],"additionalProperties":false}},
+            {"type":"function","name":"prepare_store_mod","description":"Build a distinct private mod of an imported immutable Store source. Read source files first. Supply exact text replacements, each matching once; other original files/assets/license are copied intact. Use a new name. Does not upload or publish.","strict":true,"parameters":{"type":"object","properties":{"import_id":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"language":{"type":"string","enum":["c","rust"]},"entry":{"type":"string"},"units":{"type":"array","items":{"type":"string"}},"changes":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"],"additionalProperties":false}}},"required":["import_id","name","title","language","entry","units","changes"],"additionalProperties":false}},
+            {"type":"function","name":"read_import_file","description":"Read one exact UTF-8 file and hash from an imported source. Binary files return their size and hash.","strict":true,"parameters":{"type":"object","properties":{"import_id":{"type":"string"},"path":{"type":"string"}},"required":["import_id","path"],"additionalProperties":false}},
+            {"type":"function","name":"import_store_source","description":"Read an exact public Store repository at an immutable 40-character commit into a private source workspace. Returns original files, license, source hashes and import ID. Missing license, mutable refs, links, submodules, changed contents or oversized trees fail. No publish/build/install occurs.","strict":true,"parameters":{"type":"object","properties":{"package":{"type":"string"},"repo":{"type":"string"},"commit":{"type":"string"}},"required":["package","repo","commit"],"additionalProperties":false}},
+            {"type":"function","name":"native_project_api","description":"Read multi-file project limits, local modules, binary assets and exact restore behavior.","strict":true,"parameters":no_args}
+    ]);
+    v["tools"][1]["tools"]
+        .as_array_mut()
+        .expect("fixed tool namespace")
+        .extend(
+            project_tools
+                .as_array()
+                .expect("fixed project tools")
+                .iter()
+                .cloned(),
+        );
     v
 }
 fn completed(response: &Value, partial: String) -> Result<Reply> {
-    completed_with_apps(response, partial, &std::fs::read_to_string("/apps/.home").unwrap_or_default())
+    completed_with_apps(
+        response,
+        partial,
+        &std::fs::read_to_string("/apps/.home").unwrap_or_default(),
+    )
 }
 fn completed_with_apps(response: &Value, partial: String, catalog: &str) -> Result<Reply> {
     if response["status"] != "completed" {
@@ -115,6 +138,49 @@ fn completed_with_apps(response: &Value, partial: String, catalog: &str) -> Resu
                             native::list_history(name)
                         } else {
                             projects::list_history(name)
+                        }
+                    }
+                    "read_native_project_file" => {
+                        native::read_file(auth::field(&args, "name")?, auth::field(&args, "path")?)
+                    }
+                    "prepare_native_edit" if action.is_none() => {
+                        match native::prepare_edit(auth::field(&args, "name")?, &args["changes"]) {
+                            Ok(p) => {
+                                action = Some(Reply::Native(p));
+                                continue;
+                            }
+                            Err(e) => json!({"error":e}),
+                        }
+                    }
+                    "prepare_store_mod" if action.is_none() => {
+                        match native::prepare(native::Source::from_store_args(&args)?) {
+                            Ok(p) => {
+                                action = Some(Reply::Native(p));
+                                continue;
+                            }
+                            Err(e) => json!({"error":e}),
+                        }
+                    }
+                    "import_store_source" => match super::store_source::acquire(
+                        auth::field(&args, "package")?,
+                        auth::field(&args, "repo")?,
+                        auth::field(&args, "commit")?,
+                    ) {
+                        Ok(v) => super::store_source::summary(v),
+                        Err(e) => json!({"error":e}),
+                    },
+                    "read_import_file" => super::store_source::read_file(
+                        auth::field(&args, "import_id")?,
+                        auth::field(&args, "path")?,
+                    ),
+                    "native_project_api" => json!({"source":include_str!("native-project-api.md")}),
+                    "prepare_native_project" if action.is_none() => {
+                        match native::prepare(native::Source::from_tree_args(&args)?) {
+                            Ok(p) => {
+                                action = Some(Reply::Native(p));
+                                continue;
+                            }
+                            Err(error) => json!({"error":error}),
                         }
                     }
                     "native_c_api" => json!({"source":include_str!("native-c-api.md")}),
@@ -252,9 +318,15 @@ impl StreamOutput {
 }
 
 fn stream(r: impl Read, delta: impl FnMut(&str)) -> Result<Reply> {
-    stream_with(r, delta, |output, response, partial| output.finish(response, partial))
+    stream_with(r, delta, |output, response, partial| {
+        output.finish(response, partial)
+    })
 }
-fn stream_with<T>(r: impl Read, mut delta: impl FnMut(&str), finish: impl FnOnce(StreamOutput, &Value, String) -> Result<T>) -> Result<T> {
+fn stream_with<T>(
+    r: impl Read,
+    mut delta: impl FnMut(&str),
+    finish: impl FnOnce(StreamOutput, &Value, String) -> Result<T>,
+) -> Result<T> {
     let mut lines = BufReader::new(r.take(8 * 1024 * 1024)).lines();
     let mut data = String::new();
     let mut partial = String::new();
@@ -352,31 +424,47 @@ pub fn ask(
 }
 
 fn app_request(model: &str, question: &super::app_model::TextQuestion) -> Value {
-    let content = if question.system.is_empty() { question.prompt.clone() }
-        else { format!("App-provided context:\n{}\n\n{}", question.system, question.prompt) };
+    let content = if question.system.is_empty() {
+        question.prompt.clone()
+    } else {
+        format!(
+            "App-provided context:\n{}\n\n{}",
+            question.system, question.prompt
+        )
+    };
     let instructions = format!("Answer this one request from app {} concisely. Use read-only web search when useful. Only app-supplied content is available.", question.app);
     let mut body = json!({"model":model,"store":false,"stream":true,
         "instructions":instructions,
         "input":[{"role":"user","content":content}],"tools":[{"type":"web_search"}]});
-    if let Some(n) = question.max_tokens { body["max_output_tokens"] = json!(n); }
+    if let Some(n) = question.max_tokens {
+        body["max_output_tokens"] = json!(n);
+    }
     body
 }
 fn app_completed(response: &Value, partial: String) -> Result<String> {
-    if response["status"] != "completed" { return Err(INTERRUPTED); }
+    if response["status"] != "completed" {
+        return Err(INTERRUPTED);
+    }
     let mut text = String::new();
     for item in response["output"].as_array().ok_or(INTERRUPTED)? {
         match item["type"].as_str() {
             Some("message") => {
                 for content in item["content"].as_array().ok_or(INTERRUPTED)? {
-                    if content["type"] == "output_text" { text.push_str(content["text"].as_str().ok_or(INTERRUPTED)?); }
+                    if content["type"] == "output_text" {
+                        text.push_str(content["text"].as_str().ok_or(INTERRUPTED)?);
+                    }
                 }
             }
-            Some("reasoning" | "web_search_call") => {},
+            Some("reasoning" | "web_search_call") => {}
             _ => return Err("The app model returned an unsupported action."),
         }
     }
-    if text.is_empty() { text = partial; }
-    if text.is_empty() || text.len() > 65536 { return Err("The app model returned no usable text."); }
+    if text.is_empty() {
+        text = partial;
+    }
+    if text.is_empty() || text.len() > 65536 {
+        return Err("The app model returned no usable text.");
+    }
     Ok(text)
 }
 pub(super) fn ask_app(
@@ -389,19 +477,49 @@ pub(super) fn ask_app(
     let token = auth::access_controlled(control.as_ref())?;
     let bearer = format!("Bearer {token}");
     let auth = ("Authorization", bearer.as_str());
-    let (code, reader) = http::stream_controlled("GET", "https://api.openai.com/v1/models", &[auth], &[], control.as_ref()).map_err(|_| NETWORK)?;
+    let (code, reader) = http::stream_controlled(
+        "GET",
+        "https://api.openai.com/v1/models",
+        &[auth],
+        &[],
+        control.as_ref(),
+    )
+    .map_err(|_| NETWORK)?;
     status(code)?;
     let mut catalog = Vec::new();
-    reader.take((4 << 20) + 1).read_to_end(&mut catalog).map_err(|_| NETWORK)?;
-    if catalog.len() > 4 << 20 { return Err(NETWORK); }
+    reader
+        .take((4 << 20) + 1)
+        .read_to_end(&mut catalog)
+        .map_err(|_| NETWORK)?;
+    if catalog.len() > 4 << 20 {
+        return Err(NETWORK);
+    }
     let catalog = serde_json::from_slice(&catalog).map_err(|_| NETWORK)?;
     let model = model(&catalog)?.to_owned();
     control.remaining().map_err(|_| INTERRUPTED)?;
     let body = app_request(&model, question);
-    let (code, reader) = http::stream_controlled("POST", "https://api.openai.com/v1/responses",
-        &[auth,("Content-Type","application/json"),("Accept","text/event-stream")], body.to_string().as_bytes(), control.as_ref()).map_err(|_| NETWORK)?;
+    let (code, reader) = http::stream_controlled(
+        "POST",
+        "https://api.openai.com/v1/responses",
+        &[
+            auth,
+            ("Content-Type", "application/json"),
+            ("Accept", "text/event-stream"),
+        ],
+        body.to_string().as_bytes(),
+        control.as_ref(),
+    )
+    .map_err(|_| NETWORK)?;
     status(code)?;
-    let text = stream_with(reader, |s| { if control.live() { delta(s); } }, |out, response, partial| app_completed(&out.value(response)?, partial))?;
+    let text = stream_with(
+        reader,
+        |s| {
+            if control.live() {
+                delta(s);
+            }
+        },
+        |out, response, partial| app_completed(&out.value(response)?, partial),
+    )?;
     control.remaining().map_err(|_| INTERRUPTED)?;
     Ok(super::app_model::Answer { text, model })
 }
@@ -481,7 +599,9 @@ mod tests {
     fn streamed_items_survive_an_empty_terminal_output() {
         let item = json!({"type":"function_call","namespace":"violet","name":"open_app","call_id":"o1","arguments":"{\"app\":\"Calculator\"}"});
         let s = events(&[item], Some(json!({"status":"completed","output":[]})));
-        assert!(matches!(stream_with(s.as_bytes(), |_| {}, |o,r,p|completed_with_apps(&o.value(r)?,p,"calc\tCalculator\n")),Ok(Reply::Open(name)) if name=="Calculator"));
+        assert!(
+            matches!(stream_with(s.as_bytes(), |_| {}, |o,r,p|completed_with_apps(&o.value(r)?,p,"calc\tCalculator\n")),Ok(Reply::Open(name)) if name=="Calculator")
+        );
         let s = events(&[read_call()], Some(json!({"status":"completed"})));
         assert!(
             matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Read{results,..}) if results.len()==1 && results[0]["call_id"]=="r1")
@@ -496,15 +616,21 @@ mod tests {
                 assert_eq!(output.len(), 1);
                 assert_eq!(results.len(), 1);
                 assert_eq!(results[0]["call_id"], "open7");
-                let feedback: Value = serde_json::from_str(results[0]["output"].as_str().unwrap()).unwrap();
+                let feedback: Value =
+                    serde_json::from_str(results[0]["output"].as_str().unwrap()).unwrap();
                 assert!(feedback["error"].as_str().unwrap().contains("list_apps"));
             }
             _ => panic!("An unresolved name must not become an Open action"),
         }
         let duplicate = "one\tCounter\ntwo\tCounter\n";
-        assert!(matches!(completed_with_apps(&reply, String::new(), duplicate), Ok(Reply::Read { .. })));
+        assert!(matches!(
+            completed_with_apps(&reply, String::new(), duplicate),
+            Ok(Reply::Read { .. })
+        ));
         let exact = "one\tCounter\n";
-        assert!(matches!(completed_with_apps(&reply, String::new(), exact), Ok(Reply::Open(name)) if name=="counter"));
+        assert!(
+            matches!(completed_with_apps(&reply, String::new(), exact), Ok(Reply::Open(name)) if name=="counter")
+        );
     }
     #[test]
     fn duplicate_items_produce_one_tool_result() {
@@ -569,12 +695,20 @@ mod tests {
     }
     #[test]
     fn app_request_has_only_its_own_text_and_read_only_search() {
-        let q = super::super::app_model::TextQuestion { app: "counter".into(), prompt: "weather".into(), system: "brief".into(), max_tokens: Some(100) };
+        let q = super::super::app_model::TextQuestion {
+            app: "counter".into(),
+            prompt: "weather".into(),
+            system: "brief".into(),
+            max_tokens: Some(100),
+        };
         let body = app_request("fake", &q);
         assert_eq!(body["tools"], json!([{"type":"web_search"}]));
         assert_eq!(body["store"], false);
         assert_eq!(body["input"].as_array().unwrap().len(), 1);
-        assert_eq!(body["input"][0]["content"], "App-provided context:\nbrief\n\nweather");
+        assert_eq!(
+            body["input"][0]["content"],
+            "App-provided context:\nbrief\n\nweather"
+        );
         assert_eq!(body["max_output_tokens"], 100);
         assert!(!body.to_string().contains("prepare_python_app"));
         assert!(!body.to_string().contains("read_project"));
@@ -585,18 +719,44 @@ mod tests {
         let streamed = |items: Vec<Value>| {
             let mut bytes = String::new();
             for (i, item) in items.into_iter().enumerate() {
-                bytes.push_str(&format!("data: {}\n\n", json!({"type":"response.output_item.done","output_index":i,"item":item})));
+                bytes.push_str(&format!(
+                    "data: {}\n\n",
+                    json!({"type":"response.output_item.done","output_index":i,"item":item})
+                ));
             }
             bytes.push_str("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n");
             bytes
         };
         let text = json!({"type":"message","content":[{"type":"output_text","text":"Sunny"}]});
-        let good = streamed(vec![json!({"type":"web_search_call","id":"read-only-search"}), text.clone()]);
-        assert_eq!(stream_with(good.as_bytes(), |_| {}, |o,r,p|app_completed(&o.value(r)?,p)).unwrap(), "Sunny");
-        let action = streamed(vec![json!({"type":"function_call","call_id":"not-dispatched","name":"open_app","arguments":"{}"}), text]);
-        assert!(stream_with(action.as_bytes(), |_| {}, |o,r,p|app_completed(&o.value(r)?,p)).is_err());
-        assert!(stream_with(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n".as_slice(), |_| {}, |o,r,p|app_completed(&o.value(r)?,p)).is_err());
+        let good = streamed(vec![
+            json!({"type":"web_search_call","id":"read-only-search"}),
+            text.clone(),
+        ]);
+        assert_eq!(
+            stream_with(
+                good.as_bytes(),
+                |_| {},
+                |o, r, p| app_completed(&o.value(r)?, p)
+            )
+            .unwrap(),
+            "Sunny"
+        );
+        let action = streamed(vec![
+            json!({"type":"function_call","call_id":"not-dispatched","name":"open_app","arguments":"{}"}),
+            text,
+        ]);
+        assert!(stream_with(
+            action.as_bytes(),
+            |_| {},
+            |o, r, p| app_completed(&o.value(r)?, p)
+        )
+        .is_err());
+        assert!(stream_with(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n".as_slice(),
+            |_| {},
+            |o, r, p| app_completed(&o.value(r)?, p)
+        )
+        .is_err());
         assert!(app_completed(&json!({"status":"failed","output":[]}), "partial".into()).is_err());
     }
-
 }

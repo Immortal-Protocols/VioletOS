@@ -427,6 +427,57 @@ mod tests {
         ))
     }
     #[test]
+    fn full_tree_assets_and_exact_binary_survive_restore_and_redo() {
+        use violet_native_build::{
+            tree::{File, Tree},
+            Language,
+        };
+        let repo = temp();
+        let tree = Tree {
+            entry: "src/main.rs".into(),
+            units: vec![],
+            origin: None,
+            files: vec![
+                File {
+                    path: "src/main.rs".into(),
+                    hex: secure::hex(b"fn main(){}"),
+                },
+                File {
+                    path: "assets/image.bin".into(),
+                    hex: "0080ff".into(),
+                },
+            ],
+        };
+        let mut a = project("Tree game", "", &[]);
+        a.kind = Kind::Rust;
+        a.project.source = tree.encode(Language::Rust).unwrap();
+        a.program = Some(b"exact program A".to_vec());
+        let first = record(&repo, None, &a, None, None).unwrap();
+        let mut b = a.clone();
+        let mut changed = tree.clone();
+        changed.files[1].hex = "aabbcc".into();
+        b.project.source = changed.encode(Language::Rust).unwrap();
+        b.program = Some(b"exact program B".to_vec());
+        let second = record(&repo, Some(&a), &b, Some(&first), None).unwrap();
+        let restored = load(&repo, &first).unwrap();
+        assert_eq!(restored.source, a.source);
+        assert_eq!(restored.program, a.program);
+        let undo = record(&repo, Some(&b), &restored, Some(&second), Some(&first)).unwrap();
+        let redone = load(&repo, &second).unwrap();
+        let redo = record(&repo, Some(&restored), &redone, Some(&undo), Some(&second)).unwrap();
+        assert_eq!(load(&repo, &redo).unwrap().source, b.source);
+        assert_eq!(load(&repo, &redo).unwrap().program, b.program);
+        assert_eq!(
+            versions(&repo, "counter")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        fs::remove_dir_all(repo).unwrap();
+    }
+    #[test]
     fn exact_source_metadata_and_parentage_match_desktop_git() {
         let repo = temp();
         let a = project("First counter", "print(1)", &["net"]);
