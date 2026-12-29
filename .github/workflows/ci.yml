@@ -16,6 +16,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Build results are kept under a key with the commit in it, so each run on main saves
+# its own and the next run starts from it. Pull requests only read them, or save
+# their own when there was nothing to read. An image here is never published, so its
+# signing keys come from a fixed seed: with new keys every signed part is built again.
+
 jobs:
   linux:
     name: seL4 build and unit tests
@@ -37,28 +42,53 @@ jobs:
         id: toolchain
         run: |
           python3 -c 'import hashlib, subprocess; print("rustc=" + hashlib.sha256(subprocess.check_output(["rustc", "-vV"])).hexdigest()[:12])' >> "$GITHUB_OUTPUT"
-      # The open apps' host tests (make test-unit) compile their dependencies
-      # once per Cargo.lock; only the workspace's own crates build each run.
-      - name: Cache the apps' host test build and CAS
+          python3 -c 'import hashlib, sys; print("python=" + hashlib.sha256((sys.executable + sys.version).encode()).hexdigest()[:12])' >> "$GITHUB_OUTPUT"
+      - name: Restore the 32-bit image and host test build
+        id: built
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &linux-built |
+            build/cas
+            build/tests/cas
+            build/sel4/downloads
+            build/sel4/venv
+          key: linux-built-${{ steps.toolchain.outputs.rustc }}-${{ steps.toolchain.outputs.python }}-${{ hashFiles('tools/requirements-sel4.txt', 'kernel/sel4/build.py') }}-${{ github.sha }}
+          restore-keys: linux-built-${{ steps.toolchain.outputs.rustc }}-${{ steps.toolchain.outputs.python }}-${{ hashFiles('tools/requirements-sel4.txt', 'kernel/sel4/build.py') }}-
+      # The open apps' host tests compile their dependencies once per
+      # Cargo.lock. Only a manual run (the complete suite) has them.
+      - name: Cache the apps' host test build
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             build/host-tests
-            build/tests/cas
             build/tests/formal
             build/tests/runtime-verify
-            build/sel4/downloads
           key: host-tests-${{ runner.os }}-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('apps/Cargo.lock', 'apps/Cargo.toml', 'runtime/verify/Cargo.lock', 'tests/formal/Cargo.toml') }}
           restore-keys: host-tests-${{ runner.os }}-${{ steps.toolchain.outputs.rustc }}-
       # The 32-bit image (AArch64, the default, is built and booted by the mac job).
       - name: Build the 32-bit QEMU image
-        run: make qemu32-image
+        env:
+          VIOLET_DEV_KEY_SEED: ci
+        run: |
+          # A restored venv is current: checkout made its requirements look newer.
+          if [[ -f build/sel4/venv/.deps ]]; then touch build/sel4/venv/.deps; fi
+          make qemu32-image
       - name: Host tests
         env:
           VIOLET_PRESUBMIT: ${{ github.event_name != 'workflow_dispatch' && '1' || '0' }}
         run: make test-unit
+      - name: Drop outdated build results
+        if: &save github.ref == 'refs/heads/main' || steps.built.outputs.cache-matched-key == ''
+        run: python3 tools/prune_build_cache.py
+      - name: Save the 32-bit image and host test build
+        if: *save
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *linux-built
+          key: ${{ steps.built.outputs.cache-primary-key }}
 
   mac:
     name: QEMU tests
@@ -116,26 +146,27 @@ jobs:
         with:
           path: build/open-toolchain/aarch64/sysroot
           key: musl64-${{ runner.os }}-${{ env.NDK_VERSION }}-${{ hashFiles('tools/build_python.py', 'targets/qemu64/musl.py') }}
-      - name: Cache the Rust apps' build and Swift test CAS
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the image, Rust app and Swift test builds
+        id: built
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &mac-built |
+            build/cas
             build/cargo-home/registry
             build/open-cargo
             build/tests/cas
-          key: open-apps-${{ runner.os }}-${{ steps.envkey.outputs.id }}-${{ hashFiles('apps/Cargo.lock', 'apps/Cargo.toml') }}
-          restore-keys: open-apps-${{ runner.os }}-${{ steps.envkey.outputs.id }}-
+          key: mac-built-${{ steps.envkey.outputs.id }}-${{ hashFiles('apps/Cargo.lock', 'apps/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: |
+            mac-built-${{ steps.envkey.outputs.id }}-${{ hashFiles('apps/Cargo.lock', 'apps/Cargo.toml') }}-
+            mac-built-${{ steps.envkey.outputs.id }}-
+      # Checkout makes every file new, so Cargo would build the apps' own crates again.
+      - name: Give unchanged sources their old times
+        run: python3 tools/source_times.py restore build/open-cargo
       - name: Cache pinned seL4 downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/sel4/downloads
           key: sel4-downloads-${{ hashFiles('kernel/sel4/build.py') }}
-      - name: Cache the AArch64 kernel and guest component CAS
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/cas
-          key: qemu-cas-${{ runner.os }}-${{ steps.envkey.outputs.id }}-${{ hashFiles('kernel/sel4/**', 'platform/sel4/**', 'runtime/**', 'services/**', 'system/**', 'image/**', 'boot/**', 'targets/qemu64/**', 'tools/violet_build_cas.py') }}
-          restore-keys: qemu-cas-${{ runner.os }}-${{ steps.envkey.outputs.id }}-
       - name: Companion Swift host tests
         env:
           VIOLET_PRESUBMIT: ${{ github.event_name != 'workflow_dispatch' && '1' || '0' }}
@@ -143,7 +174,19 @@ jobs:
       - name: QEMU tests on AArch64 (supervisor boot, open apps)
         env:
           VIOLET_BOOT_SMOKE: ${{ github.event_name != 'workflow_dispatch' && '1' || '0' }}
+          VIOLET_DEV_KEY_SEED: ci
         run: |
           # A restored venv is current: checkout made its requirements look newer.
           if [[ -f build/sel4/venv/.deps ]]; then touch build/sel4/venv/.deps; fi
           make test-ci
+      - name: Drop outdated build results
+        if: *save
+        run: |
+          python3 tools/prune_build_cache.py
+          python3 tools/source_times.py save build/open-cargo
+      - name: Save the image, Rust app and Swift test builds
+        if: *save
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *mac-built
+          key: ${{ steps.built.outputs.cache-primary-key }}
