@@ -5047,6 +5047,10 @@ impl Runtime {
         if cfg!(band_over_app) {
             s.push_str(" band=over");
         }
+        if let Some(code) = self.last_incident.and_then(|incident| incident.visible_code(&self.caller(i))) {
+            s.push_str(" incident=");
+            s.push_str(code);
+        }
         // Only the authenticated Settings image while visible may see the
         // detailed readings. No synthetic values when the board lacks a gauge.
         if let Some(mv) = millivolts.filter(|_| super::sysui::battery_detail_allowed(&self.caller(i))) {

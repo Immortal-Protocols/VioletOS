@@ -887,3 +887,22 @@ fn usb_tap_ordinary_app_offer_allowlist_and_agent_offer_authority() {
         assert!(!usb_tap_may_accept_app_offer(line, &home_front, true, offer), "{line} / {offer:?}");
     }
 }
+
+#[test]
+fn only_visible_unlocked_settings_can_read_the_runtime_incident() {
+    let c = Caller { settings: true, system: true, front: true, ..Default::default() };
+    for (incident, code) in [
+        (Incident::for_signal(11), "V1-A11"), (Incident::for_signal(4), "V1-A04"),
+        (Incident::for_signal(6), "V1-A06"), (Incident::for_signal(7), "V1-A00"),
+        (Incident::RuntimeRecovered, "V1-R01"), (Incident::OutOfMemory, "V1-M01"),
+    ] {
+        assert_eq!(incident.visible_code(&c), Some(code));
+        for denied in [
+            Caller { settings: false, ..c }, Caller { front: false, ..c },
+            Caller { covered: true, ..c }, Caller { locked: true, ..c },
+            Caller { usb: true, ..c },
+        ] {
+            assert_eq!(incident.visible_code(&denied), None);
+        }
+    }
+}

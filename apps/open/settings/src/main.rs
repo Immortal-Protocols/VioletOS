@@ -74,6 +74,7 @@ fn status(mut history: battery::History) -> Status {
     let mut out = Status {
         shield_mode: if on { pages::parse_shield_mode(&violet::sys("shield-mode")) } else { None },
         uses: None,
+        incident: st.get("incident").cloned(),
         usb_phase: st.get("usb_phase").and_then(|s| s.parse().ok()),
         wifi: wifi::App::summary(),
         vpn: violet::sys("vpn status").trim().into(),
@@ -1310,7 +1311,7 @@ mod preview {
         Status {
             shield_mode: Some(1), uses: None,
             wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3,
-            usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, relay_on: false, code: "3FA94C0B17DE".into(), battery: 82, charge: "charging".into(), volume: 8, brightness: 100, city: 1,
+            incident: None, usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, relay_on: false, code: "3FA94C0B17DE".into(), battery: 82, charge: "charging".into(), volume: 8, brightness: 100, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
             passcode: true,

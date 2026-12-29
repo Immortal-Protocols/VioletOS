@@ -3077,6 +3077,9 @@ impl Runtime {
     fn kill_app(&mut self, i: usize, sig: u32, core: bool) {
         let Some(app) = self.apps[i].as_mut() else { return };
         crate::log!("{} (pid {}) killed by signal {}", app.name, app.pid, sig);
+        if core {
+            self.last_incident = Some(super::sysui::Incident::for_signal(sig));
+        }
         app.exit_code = Some(128 + sig as i32);
         app.sig.term = signal::signaled(sig, core);
         self.reap(i);

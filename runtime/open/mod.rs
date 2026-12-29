@@ -391,6 +391,7 @@ pub struct App {
 const RESERVE_PAGES: usize = 32 * sys::MIB_PAGES;
 
 pub struct Runtime {
+    last_incident: Option<sysui::Incident>,
     pub k: Kernel,
     pub pool: Pool,
     pub fs: Files,
@@ -692,6 +693,7 @@ impl Runtime {
         // apps' pool at most (the process manager's page cache holds a quarter).
         memory::pagein::set_limit((pool.app_pages / 8) as u64);
         Ok(Runtime {
+            last_incident: None,
             app_limit,
             life: lifecycle::Book::default(),
             k,
@@ -1712,6 +1714,7 @@ impl Runtime {
                     let app = self.apps[index].as_mut().unwrap();
                     let (pages, tables) = app.space.usage();
                     log!("{} (pid {}): bad memory access ({:?}) at {:#x}, pc {:#x} ({} KiB free; it held {} KiB in {} tables)", app.name, app.pid, access, addr, pc, self.pool.available() * sys::PAGE_KIB, pages * sys::PAGE_KIB, tables);
+                    self.last_incident = Some(sysui::Incident::BadAccess);
                     app.exit_code = Some(139);
                     self.reap(index);
                 }
@@ -1721,6 +1724,11 @@ impl Runtime {
             _ => {
                 let app = self.apps[index].as_mut().unwrap();
                 log!("{} (pid {}): fault {} at pc {:#x}", app.name, app.pid, r.label, r.mrs[0]);
+                self.last_incident = Some(if r.label == sys::FAULT_USER_EXCEPTION {
+                    sysui::Incident::IllegalInstruction
+                } else {
+                    sysui::Incident::FatalSignal
+                });
                 app.exit_code = Some(132);
                 self.reap(index);
             }
@@ -2018,6 +2026,7 @@ impl Runtime {
             log!("runtime fault {} in no app's call: stopped", n);
             halt()
         }
+        self.last_incident = Some(sysui::Incident::RuntimeRecovered);
     }
 
     /// On the handset, USB Diagnostics can ask for a program to be started.
@@ -3540,6 +3549,10 @@ impl Runtime {
     /// Opening it again starts it afresh.
     fn close_for_memory(&mut self, i: usize, reason: &'static str) {
         let Some(app) = self.apps[i].as_mut() else { return };
+        // Routine background eviction and app slot pressure are expected.
+        if reason == "out of memory" {
+            self.last_incident = Some(sysui::Incident::OutOfMemory);
+        }
         app.exit_code = Some(lifecycle::EXIT_CLOSED);
         let pages = app.space.usage().0 + app.surface.as_ref().map_or(0, |s| s.pages.len());
         let (name, state) = (app.name.clone(), app.life.state.name());

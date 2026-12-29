@@ -470,6 +470,43 @@ const RULES: [(&str, u8); 17] = [
     ("gesture", SYSTEM | NOT_LOCKED | NOT_COVERED),
 ];
 
+/// A local, volatile summary. No app identity, message, fault address or register
+/// contents cross into Settings. Only the runtime can record one of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Incident {
+    BadAccess,
+    IllegalInstruction,
+    Abort,
+    FatalSignal,
+    OutOfMemory,
+    RuntimeRecovered,
+}
+
+impl Incident {
+    pub fn for_signal(sig: u32) -> Self {
+        match sig {
+            11 => Self::BadAccess,
+            4 => Self::IllegalInstruction,
+            6 => Self::Abort,
+            _ => Self::FatalSignal,
+        }
+    }
+
+    pub fn visible_code(self, c: &Caller) -> Option<&'static str> {
+        if !c.settings || !c.front || c.locked || c.covered || c.usb {
+            return None;
+        }
+        Some(match self {
+            Self::BadAccess => "V1-A11",
+            Self::IllegalInstruction => "V1-A04",
+            Self::Abort => "V1-A06",
+            Self::FatalSignal => "V1-A00",
+            Self::OutOfMemory => "V1-M01",
+            Self::RuntimeRecovered => "V1-R01",
+        })
+    }
+}
+
 /// The existing status percentage is public. Only the visible Settings image
 /// gets the more precise voltage and current measurements.
 pub fn battery_detail_allowed(c: &Caller) -> bool {

@@ -172,6 +172,7 @@ pub struct Status {
     pub wifi: String,
     pub vpn: String,
     pub usb_phase: Option<u32>,
+    pub incident: Option<String>,
     pub bt_on: bool,
     pub bt_open: bool,
     pub bt_bonds: usize,

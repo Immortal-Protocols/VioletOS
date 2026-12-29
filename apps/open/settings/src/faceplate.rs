@@ -102,6 +102,7 @@ pub enum Page {
     Time,
     Power,
     About,
+    Problems,
     Apps,
     /// One application (Settings › Applications › one): which is `Menu::app`.
     App,
@@ -125,7 +126,7 @@ pub enum Page {
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 23] = [
+const PAGES: [Page; 24] = [
     Page::Type,
     Page::Spacing,
     Page::Bluetooth,
@@ -147,6 +148,7 @@ const PAGES: [Page; 23] = [
     Page::Usb,
     Page::Time,
     Page::About,
+    Page::Problems,
     Page::Link,
     Page::Power,
 ];
@@ -350,6 +352,7 @@ fn title(page: Page) -> &'static str {
         Page::Time => "Date and time",
         Page::Power => "Power",
         Page::About => "About",
+        Page::Problems => "Report a problem",
         Page::Apps => "Applications",
         Page::App => "Application",
         Page::Type => "Type",
@@ -721,6 +724,25 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             vec![
                 rows(None, vec![info("System", "VioletOS"), info("Device", &device_name()), info("Kernel", "seL4 · AArch64")]),
                 rows(None, second),
+                rows(None, vec![nav("Report a problem", "info", String::new(), Act::Open(Page::Problems))]),
+            ]
+        }
+        Page::Problems => {
+            let (code, tip) = match st.incident.as_deref() {
+                Some("V1-M01") => ("V1-M01", "An app ran out of memory. Close unused apps, then reopen it."),
+                Some("V1-R01") => ("V1-R01", "The app runtime restarted. Reopen the interrupted app from Home."),
+                Some(code @ ("V1-A04" | "V1-A06" | "V1-A11" | "V1-A00")) =>
+                    (code, "An app stopped unexpectedly. Try reopening it once. If it stops again, note the last step."),
+                _ => ("None recorded", "You can still report a problem. Describe what happened and what you expected."),
+            };
+            vec![
+                rows(None, vec![info("Latest runtime code", code), info("Device", &device_name()),
+                    info("Architecture", if cfg!(target_pointer_width = "64") { "AArch64" } else { "ARM32" })]),
+                Part::Note(tip),
+                Part::Note("This code clears when the runtime starts fresh. Nothing is sent automatically."),
+                rows(Some("Report from another device"), vec![info("Private email", "bugs@tellviolet.com")]),
+                Part::Note("For a public report, open GitHub and go to Immortal-Protocols/VioletOS → Issues. You can also use Help → Report a Problem in Violet Agent on Mac."),
+                Part::Note("Include the code and steps. Leave out private information, passwords and logs."),
             ]
         }
         Page::Apps if st.installed.is_empty() => vec![
@@ -3189,7 +3211,7 @@ impl Menu {
                 // Memory reads the runtime's pool and per-app memory report)
                 match page {
                     Page::NetTest => Some(Action::NetTest),
-                    Page::Privacy | Page::Memory | Page::Battery => Some(Action::App),
+                    Page::Privacy | Page::Memory | Page::Battery | Page::Problems => Some(Action::App),
                     _ => None,
                 }
             }
@@ -5153,6 +5175,22 @@ mod tests {
         assert!(root.iter().any(|p| matches!(p, Part::Rows { rows, .. } if rows.iter().any(|(r, a)| r.label == "Privacy" && *a == Act::Open(Page::Privacy)))));
         st.consents = None;
         assert!(matches!(page(Page::Privacy, &st).as_slice(), [Part::Note(_)]));
+    }
+
+    #[test]
+    fn problems_shows_only_known_codes_and_never_the_network_name() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let mut st = Status { wifi: "private-name".into(), ..Default::default() };
+        assert!(page(Page::About, &st).iter().any(|p| matches!(p, Part::Rows { rows, .. }
+            if rows.iter().any(|(_, a)| *a == Act::Open(Page::Problems)))));
+        for (input, expected) in [("V1-A11", "V1-A11"), ("V1-R01", "V1-R01"), ("private-name", "None recorded")] {
+            st.incident = Some(input.into());
+            let parts = page(Page::Problems, &st);
+            assert!(matches!(&parts[0], Part::Rows { rows, .. } if rows[0].0.value.as_deref() == Some(expected)));
+            assert!(!parts.iter().any(|p| matches!(p, Part::Rows { rows, .. }
+                if rows.iter().any(|(r, _)| r.value.as_deref() == Some("private-name")))));
+        }
     }
 
     #[test]
