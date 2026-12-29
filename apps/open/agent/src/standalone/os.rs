@@ -211,7 +211,7 @@ fn assemble(dir: &Path, expected_pins: &str, message: &str) -> Result<Image> {
         return Err("OS input kit does not match this system's trusted manifest.");
     }
     let pins: Value = serde_json::from_slice(&pins_bytes).map_err(|_| BAD)?;
-    let mut k = read_bound(&dir.join("template.bin"), 8 * 1024 * 1024)?;
+    let mut k = read_bound(&dir.join("template.bin"), 32 * 1024 * 1024)?;
     let original = read_bound(&dir.join("initfs.vgz"), 32 * 1024 * 1024)?;
     let source = pins["source"]
         .as_str()
@@ -227,19 +227,49 @@ fn assemble(dir: &Path, expected_pins: &str, message: &str) -> Result<Image> {
         || k.get(72..104) != Some([0u8; 32].as_slice())
         || k.get(104..112) != Some(b"FGINITFS".as_slice())
         || original.get(..4) != Some(b"VGZ1".as_slice())
-        || u32_at(&original, 4)? as usize != original.len() - 8
+        || (u32_at(&original, 4)? as usize)
+            .checked_add(8)
+            .is_none_or(|end| end > original.len())
     {
         return Err(BAD);
     }
-    // Bench prompt shortcuts must never reach an owner-signed candidate.
-    let raw = violet::http::gunzip_with_limit(&original[8..], MAX_RAW).map_err(|_| BAD)?;
-    if k.windows(18)
-        .chain(raw.windows(18))
-        .any(|b| b == b"VIOLETUSBTESTIMAGE")
-    {
+    let packed_end = 8 + u32_at(&original, 4)? as usize;
+    if original[packed_end..].iter().any(|&b| b != 0) {
+        return Err(BAD);
+    }
+    let embedded = match pins["layout"].as_str() {
+        Some("embedded") => {
+            let offset = pins["embedded_offset"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(BAD)?;
+            if offset < 152
+                || k.get(offset..offset.checked_add(original.len()).ok_or(BAD)?)
+                    != Some(original.as_slice())
+                || k[112..152].iter().any(|&b| b != 0)
+            {
+                return Err(BAD);
+            }
+            Some(offset)
+        }
+        None | Some("ramdisk") => None,
+        _ => return Err(BAD),
+    };
+    let code = if let Some(offset) = embedded {
+        let mut code = k[..offset].to_vec();
+        code.extend_from_slice(&k[offset + original.len()..]);
+        code
+    } else {
+        k.clone()
+    };
+    // Hardware's marker belongs to loader code, never to ordinary archived
+    // app strings (including this validator) or zero-filled reserved space.
+    if code.windows(18).any(|b| b == b"VIOLETUSBTESTIMAGE") {
         return Err("Build OS inputs without USB test prompts first.");
     }
-    let v = version(&k)?;
+    let raw =
+        violet::http::gunzip_with_limit(&original[8..packed_end], MAX_RAW).map_err(|_| BAD)?;
+    let v = version(&code)?;
     let entries = archive(&raw)?;
     let before = entries
         .iter()
@@ -274,20 +304,39 @@ fn assemble(dir: &Path, expected_pins: &str, message: &str) -> Result<Image> {
     let mut initfs = b"VGZ1".to_vec();
     initfs.extend_from_slice(&(packed.len() as u32).to_le_bytes());
     initfs.extend_from_slice(&packed);
-    k[112..120].copy_from_slice(&(initfs.len() as u64).to_le_bytes());
-    k[120..152].copy_from_slice(&secure::sha256(&[&initfs]));
+    if let Some(offset) = embedded {
+        if initfs.len() > original.len() {
+            return Err(
+                "OS note exceeds the reserved embedded image span. Use a larger qualified base.",
+            );
+        }
+        k[offset..offset + original.len()].fill(0);
+        k[offset..offset + initfs.len()].copy_from_slice(&initfs);
+    } else {
+        k[112..120].copy_from_slice(&(initfs.len() as u64).to_le_bytes());
+        k[120..152].copy_from_slice(&secure::sha256(&[&initfs]));
+    }
     let stamp = secure::sha256(&[&k]);
     k[72..104].copy_from_slice(&stamp);
     let mut image = vec![0u8; 4096];
     image[..8].copy_from_slice(b"ANDROID!");
     image[8..12].copy_from_slice(&(k.len() as u32).to_le_bytes());
-    image[12..16].copy_from_slice(&(initfs.len() as u32).to_le_bytes());
+    image[12..16].copy_from_slice(
+        &(if embedded.is_some() {
+            0u32
+        } else {
+            initfs.len() as u32
+        })
+        .to_le_bytes(),
+    );
     image[20..24].copy_from_slice(&1584u32.to_le_bytes());
     image[40..44].copy_from_slice(&4u32.to_le_bytes());
     image.extend_from_slice(&k);
     image.resize(align(image.len(), 4096)?, 0);
-    image.extend_from_slice(&initfs);
-    image.resize(align(image.len(), 4096)?, 0);
+    if embedded.is_none() {
+        image.extend_from_slice(&initfs);
+        image.resize(align(image.len(), 4096)?, 0);
+    }
     if image.len() > MAX_IMAGE {
         return Err("OS image does not fit this board.");
     }
@@ -629,6 +678,33 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "manual pinned public input-kit fixture, no device or account"]
+    fn real_pinned_input_kit_assembles_and_signs() {
+        let dir = PathBuf::from(
+            std::env::var("VIOLET_OS_REAL_INPUTS").expect("input kit package directory"),
+        );
+        let out = PathBuf::from(
+            std::env::var("VIOLET_OS_REAL_OUTPUT").expect("new public evidence directory"),
+        );
+        fs::create_dir(&out).unwrap();
+        let fixture = Fixture::new();
+        let anchor = sha(&fs::read(dir.join("pins.json")).unwrap());
+        let start = Instant::now();
+        let p = prepare_at(
+            &dir,
+            &anchor,
+            &fixture.out,
+            &fixture.key,
+            "Violet OS QA marker",
+        )
+        .unwrap();
+        fs::write(out.join("boot.img"), p.read(0, p.size).unwrap()).unwrap();
+        fs::write(out.join("manifest.bin"), &p.manifest).unwrap();
+        fs::write(out.join("summary.txt"), &p.summary).unwrap();
+        fs::write(out.join("receipt.json"),json!({"bytes":p.size,"sha256":p.image_sha,"elapsed_ms":start.elapsed().as_millis(),"input_pins_sha256":anchor,"assembly_only":true,"applied":false}).to_string()).unwrap();
+        p.verify().unwrap();
+    }
+    #[test]
     fn pinned_image_diff_hash_signature_and_private_owner_key() {
         let f = Fixture::new();
         let p = f.prepare();
@@ -695,6 +771,70 @@ mod tests {
         raw.extend_from_slice(&entry("same", b"b"));
         raw.extend_from_slice(&entry("TRAILER!!!", &[]));
         assert!(archive(&raw).is_err());
+    }
+    #[test]
+    fn hardware_test_marker_is_checked_in_loader_not_archived_app_strings() {
+        let f = Fixture::new();
+        let old = fs::read(f.inputs.join("initfs.vgz")).unwrap();
+        let raw = violet::http::gunzip_with_limit(&old[8..], MAX_RAW).unwrap();
+        let mut changed = Vec::new();
+        for e in archive(&raw).unwrap() {
+            if e.name == "TRAILER!!!" {
+                changed.extend_from_slice(&entry("apps/validator", b"VIOLETUSBTESTIMAGE"));
+            }
+            changed.extend_from_slice(e.blob);
+        }
+        let zipped = gzip(&changed);
+        let mut archive = b"VGZ1".to_vec();
+        archive.extend_from_slice(&(zipped.len() as u32).to_le_bytes());
+        archive.extend_from_slice(&zipped);
+        fs::write(f.inputs.join("initfs.vgz"), &archive).unwrap();
+        let mut pins: Value =
+            serde_json::from_slice(&fs::read(f.inputs.join("pins.json")).unwrap()).unwrap();
+        pins["initfs"] = json!(sha(&archive));
+        fs::write(f.inputs.join("pins.json"), pins.to_string()).unwrap();
+        assert!(assemble(&f.inputs, &f.anchor(), "safe note").is_ok());
+        let mut kernel = fs::read(f.inputs.join("template.bin")).unwrap();
+        kernel[300..318].copy_from_slice(b"VIOLETUSBTESTIMAGE");
+        pins["kernel"] = json!(sha(&kernel));
+        fs::write(f.inputs.join("template.bin"), kernel).unwrap();
+        fs::write(f.inputs.join("pins.json"), pins.to_string()).unwrap();
+        assert!(matches!(
+            assemble(&f.inputs, &f.anchor(), "safe note"),
+            Err("Build OS inputs without USB test prompts first.")
+        ));
+    }
+    #[test]
+    fn embedded_span_preserves_code_and_rejects_bad_offset_or_capacity() {
+        let f = Fixture::new();
+        let mut k = fs::read(f.inputs.join("template.bin")).unwrap();
+        let mut gz = fs::read(f.inputs.join("initfs.vgz")).unwrap();
+        gz.resize(4096, 0);
+        let offset = k.len();
+        k.extend_from_slice(&gz);
+        let mut pins: Value =
+            serde_json::from_slice(&fs::read(f.inputs.join("pins.json")).unwrap()).unwrap();
+        pins["kernel"] = json!(sha(&k));
+        pins["initfs"] = json!(sha(&gz));
+        pins["layout"] = json!("embedded");
+        pins["embedded_offset"] = json!(offset);
+        fs::write(f.inputs.join("template.bin"), &k).unwrap();
+        fs::write(f.inputs.join("initfs.vgz"), &gz).unwrap();
+        fs::write(f.inputs.join("pins.json"), pins.to_string()).unwrap();
+        let p = f.prepare();
+        let bytes = p.read(0, p.size).unwrap();
+        assert_eq!(u32_at(&bytes, 12).unwrap(), 0);
+        let updated = &bytes[4096..4096 + k.len()];
+        assert_eq!(&updated[..72], &k[..72]);
+        assert_eq!(&updated[104..offset], &k[104..offset]);
+        let inner = &updated[offset..offset + gz.len()];
+        let end = 8 + u32_at(inner, 4).unwrap() as usize;
+        assert!(inner[end..].iter().all(|&b| b == 0));
+        let raw = violet::http::gunzip_with_limit(&inner[8..end], MAX_RAW).unwrap();
+        assert!(archive(&raw).unwrap().iter().any(|e| e.name == NOTE));
+        pins["embedded_offset"] = json!(offset + 1);
+        fs::write(f.inputs.join("pins.json"), pins.to_string()).unwrap();
+        assert!(assemble(&f.inputs, &f.anchor(), "note").is_err());
     }
     #[test]
     fn canceled_review_discards_only_its_private_artifact() {
