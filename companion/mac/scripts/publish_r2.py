@@ -410,7 +410,10 @@ def main(argv: list[str] | None = None) -> int:
             public_base_url=args.public_base_url,
             allow_unnotarized=args.allow_unnotarized,
         )
-        print(json.dumps({"dry_run": True, "release_source": meta.get("release_source"), "filename": meta["filename"], "sha256": sha, "size_bytes": meta["size_bytes"]}, indent=2))
+        summary = {"dry_run": True, "filename": meta["filename"], "sha256": sha, "size_bytes": meta["size_bytes"]}
+        if "release_source" in meta:
+            summary["release_source"] = meta["release_source"]
+        print(json.dumps(summary, indent=2))
         return 0
 
     if not args.endpoint_url or not args.access_key or not args.secret_key:

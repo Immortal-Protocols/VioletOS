@@ -69,6 +69,14 @@ class Candidate(unittest.TestCase):
         with mock.patch.dict(os.environ, VIOLET_BASE_COMMIT="0" * 40), self.assertRaisesRegex(SystemExit, "Artifact"):
             build_initfs.stamp_source({}, self.pin)
 
+    def test_preview_without_release_tools(self):
+        del os.environ[daily.VARIABLE]
+        with mock.patch.dict(sys.modules, daily_release=None):
+            files = {}
+            build_initfs.stamp_source(files, None)
+            self.assertEqual(files["etc/violet-commit"][0], (self.sha + "\n").encode())
+            self.assertNotIn("etc/violet-release", files)
+
     def test_no_floating_or_invented_source(self):
         for branch in ("main", "release/2027-02-29", "release/2028-02-29/fix", "release/mac-1.3.3",
                        "release/2028-02-28"):

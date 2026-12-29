@@ -858,7 +858,6 @@ def include_python_bytecode(files, python_root):
 
 
 def stamp_source(files, pin):
-    import daily_release
     # Bake OS git commit SHA for Phone Twin base_commit identification (zero Rust rebuild cost).
     base_commit = os.environ.get("VIOLET_BASE_COMMIT", "").strip()
     if not base_commit:
@@ -869,6 +868,7 @@ def stamp_source(files, pin):
         except Exception:
             base_commit = ""
     if pin:
+        import daily_release
         daily_release.verify_artifact(daily_release.check(ROOT), pin, base_commit)
         files["etc/violet-release"] = (f"{pin}\n".encode(), 0o100444)
     if base_commit:
@@ -884,8 +884,11 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     arch = arch_of(arch)
     sys.path.insert(0, str(ROOT / "tools"))
     import build_python
-    import daily_release
-    pin = daily_release.check(ROOT)
+    # Preview also ships this builder without the release operator tools.
+    pin = None
+    if "VIOLET_RELEASE_SOURCE" in os.environ:
+        import daily_release
+        pin = daily_release.check(ROOT)
     out = Path(out)
     work = out.parent / "initfs-build"
     work.mkdir(parents=True, exist_ok=True)
