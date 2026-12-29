@@ -107,7 +107,7 @@ fn the_wall_is_three_across_with_only_names() {
     let _look = fp::look::hold_worn();
     let mut s = Stage::wearing("wall", true);
     let all = cards(&s);
-    assert_eq!(all[..4].iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["Soft light", "Close keys", "Black keys", "Once round"], "the newest first");
+    assert_eq!(all[..4].iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["A drop", "Only Violet", "A small tile", "A hole"], "the newest first");
     assert!(all.iter().all(|c| c.1.is_empty() && !c.0.contains('\n')));
     assert_eq!(words(&s), [""; 0]);
     let e = all[0].2[0] - page::ALL;
@@ -161,7 +161,7 @@ fn by_part_begins_with_the_owners_phone() {
     assert_eq!(words(&s), ["Control center", "Icons", "Violet", "Keyboard and text", "At the top", "Pages"]);
     let after = |name: &str| all.iter().skip_while(|c| c.0 != name).skip(1).map(|c| c.0.as_str()).collect::<Vec<_>>();
     assert_eq!(after("Ivory")[..4], ["Hill", "Wave", "Slim", "Firm sliders"], "the sliders after what has a form of its own");
-    assert_eq!(after("Thread")[..6], ["At your thumb", "From below", "Soft light", "Once round", "Black inside", "Far side"], "the button beside the way she sits there");
+    assert_eq!(after("Thread")[..6], ["At your thumb", "From below", "A drop", "Only Violet", "A small tile", "A hole"], "the button beside the way she sits there");
     // every group begins at the left, and its word stands 12 over it
     let page = s.app.page(&s.f, Scr::Main);
     for (n, q) in page.put.iter().enumerate().filter(|(_, q)| matches!(q.el, El::Sub(_))) {
@@ -356,10 +356,12 @@ fn late(front: &'static str, reads: f32, after: f32) -> (usize, usize) {
     let mut wants = Wants::default();
     let (mut late, mut most) = (0, 0);
     let stands = (after * 60.0) as usize;
+    // (one clock for all of it: with the Mac's own added in every picture a busy one was late here now and then)
+    let begins = violet::frame::time();
     for n in 0..stands + 144 {
         let t = n.saturating_sub(stands) as f32 / 72.0;
         s.app.list().set(ends * if t < 1.0 { t } else { 2.0 - t });
-        let now = violet::frame::time() + std::time::Duration::from_micros(16_667 * n as u64);
+        let now = begins + std::time::Duration::from_micros(16_667 * n as u64);
         if let Some([near, soon]) = wants.now(&s.app, &s.f, 0, now) {
             for gone in violet::shop::pics::trim(&mut s.app.pics, &near.iter().chain(&soon).cloned().collect::<Vec<_>>()) {
                 asked.remove(&gone);

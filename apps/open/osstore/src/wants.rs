@@ -9,7 +9,7 @@ use violet::faceplate::Typography;
 
 /// So many pictures are asked for before anybody sees them, each only as large as a list shows it (ships.rs `TWO`, `THREE`): all the store comes with, so a finger that throws the first page finds none empty.
 /// (What is not among them is let go of as soon as there are too many: it was 30 while there were 28 looks, and with 33 three went whenever somebody typed a letter. A test asks that it is enough.)
-pub const AHEAD: usize = 40;
+pub const AHEAD: usize = 50;
 /// So many of the large ones are read before the rest of the small ones: those of the first phones. The others come after them. (Each picture takes the phone some 64 ms, so there are 46 in the three seconds in which all of the first page is to be there.
 /// Three across, the small ones of all 33 looks and the large ones of twelve phones and what they had before are more than that, and whoever threw the page to its end found it empty there.) A finger that comes down on a phone has its large one at once all the same.
 const FIRST: usize = 4;

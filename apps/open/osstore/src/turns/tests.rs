@@ -185,3 +185,48 @@ fn a_page_that_is_not_there_yet_is_not_touched() {
     (0..40).for_each(|_| p.frame());
     assert!(p.glass.px[..] == p.whole(false).px[..]);
 }
+
+/// (The log of the owner's phone, 28 December: a page that opens was drawn in one turn, and again where it stood.) It is drawn a part a turn, from the touch on or before it sets out; that is dot for dot the page as it opens, and where it
+/// stands nothing is drawn for it again. If something is another meanwhile, that is drawn.
+#[test]
+fn a_page_that_opens_is_there_before_it_sets_out() {
+    let _look = fp::look::hold_worn();
+    for (open, to) in [(vec![], Scr::Item(2)), (vec![], Scr::Person(0)), (vec![], Scr::Board), (vec![], Scr::Add), (vec![Scr::Item(1)], Scr::Person(0)), (vec![Scr::Item(1)], Scr::Full)] {
+        for touched in [true, false] {
+            let mut p = Phone::new(&open);
+            let (glass, n) = (p.glass.px.to_vec(), p.app.stack.len());
+            let mut turns = 0;
+            if touched {
+                while p.turns.prepares(&mut p.app, &p.f, &p.fonts, to) { turns += 1 }
+                assert_eq!((turns, p.app.stack.len(), p.turns.may_set_out()), (BANDS, n, false), "{to:?}: nobody has opened it yet");
+            }
+            p.turns.asks_for(to);
+            let mut more = 1;
+            while !p.turns.goes_on(&mut p.app, &p.f, &p.fonts, &p.glass) { more += 1 }
+            assert_eq!(more, if touched { 1 } else { BANDS + 1 }, "{to:?}: what was drawn is not drawn again");
+            assert!(p.app.stack.len() == n && p.whole(false).px[..] == glass[..], "{to:?}: the page in front is what it was");
+            p.app.open(&p.f, to);
+            assert!(p.turns.pages.top.px[..] == p.whole(false).px[..] && p.turns.pages.under.px[..] == glass[..], "{to:?}");
+            p.turns.sets_out(&p.app, p.now);
+            assert!(p.turns.pages.on_its_way() && p.turns.coming().is_none());
+            while p.turns.pages.on_its_way() {
+                p.now += Duration::from_micros(16_667);
+                p.turns.frame(&p.app, &p.f, &p.fonts, &mut p.glass, p.now);
+            }
+            assert!(p.turns.stands_as_it_came() && p.glass.px[..] == p.whole(false).px[..], "{to:?}: it stands there");
+        }
+    }
+    // a picture came, or the Mac said something, before all of it was there: it begins anew; and one that comes while it is on its way is drawn once it stands
+    let mut p = Phone::new(&[]);
+    (0..4).for_each(|_| assert!(p.turns.prepares(&mut p.app, &p.f, &p.fonts, Scr::Item(2))));
+    p.turns.asof += 1;
+    let mut turns = 0;
+    while p.turns.prepares(&mut p.app, &p.f, &p.fonts, Scr::Item(2)) { turns += 1 }
+    assert_eq!(turns, BANDS);
+    p.turns.asks_for(Scr::Item(2));
+    while !p.turns.goes_on(&mut p.app, &p.f, &p.fonts, &p.glass) {}
+    p.app.open(&p.f, Scr::Item(2));
+    p.turns.sets_out(&p.app, p.now);
+    p.turns.asof += 1;
+    assert!(!p.turns.stands_as_it_came());
+}

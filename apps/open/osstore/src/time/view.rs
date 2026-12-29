@@ -70,6 +70,8 @@ const LEVEL: f32 = 1.6;
 /// It comes in and goes in this time; before that share of the way it is the page one sees, after it Time Machine; and so far (points) the phones rise.
 const ENTERS: Spring = spring(0.40, 1.0);
 const TURNS: f32 = 0.42;
+/// The one gives way to the other while so much of it is left: there is no picture that is only black.
+const HINT: f32 = 0.12;
 const RISE: f32 = 14.0;
 const FILLS: Spring = spring(0.62, 1.0);
 /// So long after its yes the box that asks has left the page clear again: the page out of focus is kept as it stood when the box came, and a phone that grew before that had another picture of itself over it.
@@ -200,7 +202,8 @@ impl Time {
     /// How much is seen of the page it was opened from, and of this one: never of both.
     pub fn seen_of(&self) -> [f32; 2] {
         let way = self.view.enter.value;
-        [1.0 - smoothstep(0.0, TURNS, way), smoothstep(TURNS, 1.0, way)]
+        let seen = |share: f32| HINT + (1.0 - HINT) * share;
+        if way < TURNS { [seen(1.0 - smoothstep(0.0, TURNS, way)), 0.0] } else { [0.0, seen(smoothstep(TURNS, 1.0, way))] }
     }
     /// All but all of it is there: a finger may swipe it back.
     pub fn is_in(&self) -> bool {
@@ -517,8 +520,8 @@ impl Time {
     /// This page, and what is on its way over it.
     pub fn draw(&self, cv: &mut Canvas, f: &Typography, app: &App, key: &Arrival, pressed: &dyn Fn(Hit) -> Pressed) {
         let out = self.view.fills.value;
-        // (after a yes nothing but that phone comes out from behind the box)
-        let there = if self.view.puts.is_some() { 0.0 } else { 1.0 - smoothstep(0.0, 0.35, out) };
+        // (after a yes nothing but that phone comes out from behind the box: the rest goes with the box, as far as that is down)
+        let there = self.stays() * (1.0 - smoothstep(0.0, 0.35, out));
         // (the phone that grows to the glass: how it stands, and Home as large as that, as soon as there is a picture of it)
         let grows = (out > 0.0).then(|| self.front().toward_glass(out));
         let whole = self.moments.get(self.chosen()).and_then(|m| self.view.phones.whole(&app.home_of(m))).filter(|_| out > 0.0).map(|px| (px, smoothstep(0.0, 0.5, out)));
@@ -549,6 +552,10 @@ impl Time {
             ask.draw(cv, f);
         }
     }
+    /// How much is left of all but the phone that is put on, once there was a yes to it.
+    fn stays(&self) -> f32 {
+        if self.view.puts.is_none() { 1.0 } else { self.ask.as_ref().map_or(0.0, |a| (a.veil() / fp::ask::VEIL.1).clamp(0.0, 1.0)) }
+    }
     /// The page it was opened from goes into the black and this one comes out of it, or the other way round.
     pub fn from_page(&self, cv: &mut Canvas, page: &Canvas) {
         turn::through(cv, page, self.seen_of(), violet::H, &[]);
@@ -558,9 +565,9 @@ impl Time {
     fn stage(&self, cv: &mut Canvas, app: &App, blur: f32, grows: Option<Stand>) {
         let was = cv.clip();
         cv.set_clip(was.intersect(st::rect(0.0, FIELD[0], 360.0, FIELD[1] - FIELD[0])));
-        let (at, but, goes) = (self.place().0, grows.map(|_| self.chosen()), self.view.puts.is_some());
+        let (at, but, goes) = (self.place().0, grows.map(|_| self.chosen()), self.view.puts.is_some().then(|| self.stays()));
         let from = (at - 0.999).ceil().max(0.0) as usize;
-        let share = |i: usize| if !goes { 1.0 - self.view.fills.value } else if i == self.chosen() { 1.0 } else { 0.0 };
+        let share = |i: usize| match goes { None => 1.0 - self.view.fills.value, Some(_) if i == self.chosen() => 1.0, Some(left) => left * (1.0 - self.view.fills.value) };
         for i in (from..self.moments.len().min(from + 6)).rev().filter(|i| Some(*i) != but) {
             let (m, d) = (&self.moments[i], i as f32 - at);
             let (stand, light) = (self.stand(d), light(d) * share(i));

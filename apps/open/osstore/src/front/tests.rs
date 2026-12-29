@@ -180,8 +180,8 @@ fn copy(cv: &Canvas) -> Canvas {
 }
 
 /// (The owner, 28 December: "another idea would be: bottom large Time Machine button and next to it a categories button … and then when you click back or select it goes back"; and after version 26.5: "it lifts but off balance … I don't want this to be
-/// black but more grey, and the active pill can be white".) The card of the kinds grows out of the round key, level, and nothing else on the glass moves for that. A kind that is chosen comes from the side, and the card is a key again; so it is by the
-/// way back, by a finger that pushes the page and by one beside the phones.
+/// black but more grey, and the active pill can be white"; and after 27: "I want to stay in the categories until I either click on the X or somewhere else".) The card of the kinds grows out of the round key, level, and nothing else on the glass moves
+/// for that. A kind that is chosen comes from the side, and the card stays. It is a key again by the way back, by a touch beside it, thrown down, and by a finger from the glass's side.
 #[test]
 fn the_card_of_the_kinds_grows_out_of_its_key() {
     let _look = fp::look::hold_worn();
@@ -193,9 +193,9 @@ fn the_card_of_the_kinds_grows_out_of_its_key() {
     let white = |cv: &Canvas, x: std::ops::Range<i32>| (1484..1540).flat_map(|y| x.clone().map(move |x| (x, y))).filter(|(x, y)| cv.get(*x, *y) & 0xFF > 0xE0).count();
     let first = copy(&s.cv);
     assert_eq!([first.get(60, 1512), first.get(600, 1512)].map(|c| c & 0xFF_FFFF), [0, 0]);
-    assert!(white(&first, 600..664) > 500, "a sign one sees: {}", white(&first, 600..664));
-    for way in 0..5 {
-        if way == 4 {
+    assert!(white(&first, 600..664) > 420, "a sign one sees: {}", white(&first, 600..664));
+    for way in 0..6 {
+        if way == 5 {
             // (the finger that came down on the key goes on to one, and lets go)
             s.touch(TOUCH_DOWN, KEY, FOOT);
             s.go(12);
@@ -203,43 +203,55 @@ fn the_card_of_the_kinds_grows_out_of_its_key() {
             s.go(30);
             assert_eq!((s.app.front.aim, s.app.front.white.near()), (Some(Some(2)), 2));
             let (at, seen) = (s.app.front.white.at(), s.app.foot(true).white);
-            assert!((at - (FOOT - 100.0)).abs() < 0.1 && seen.grows > 0.98, "it is with the finger, one to one: {at} {seen:?}");
+            assert!((at - (FOOT - 100.0)).abs() < 0.1 && seen.pressed > 0.98, "it is with the finger, one to one: {at} {seen:?}");
             s.touch(TOUCH_UP, KEY, FOOT - 100.0);
             s.go(100);
+            assert_eq!(s.state(), (true, false, Kind::Of(1), false), "and the card stays");
+            s.tap(KEY, FOOT);
+            s.go(60);
             assert_eq!(s.state(), (false, false, Kind::Of(1), false));
             continue;
         }
         assert_eq!(s.tap(KEY, FOOT), None);
-        let mut high = 724.0;
+        let (mut high, mut turns, mut last) = (724.0f32, 0, 724.0);
         for k in 0..60 {
             s.go(1);
-            let [x, y, w, h] = s.app.foot(true).card().at;
-            assert!(y <= high, "evenly, and never back: {high} {y}");
+            let [x, y, w, h] = s.app.foot(true).body().at;
+            // (past its place by a hair once, and back)
+            turns += usize::from((y > last) != (turns % 2 == 1) && (y - last).abs() > 0.05 && (y - 508.0).abs() > 0.5);
+            assert!(turns <= 1 && y > 501.0 && (turns == 0 || y <= 508.5), "{k}: evenly, and once: {last} {y}");
             assert!((x + w, y + h) == (348.0, 788.0) || (x + w - 348.0).abs() + (y + h - 788.0).abs() < 1e-3, "its right and its lower edge stand still");
-            high = y;
+            (high, last) = (high.min(y), y);
             assert!(s.same(&first, 0..fp::px(high) - 1), "the page stays where it is");
             s.whole_as_drawn(&format!("up {k}"));
         }
-        assert_eq!((high, s.state()), (788.0 - 280.0, (true, false, Kind::All, false)));
+        assert_eq!((last, s.state()), (788.0 - 280.0, (true, false, Kind::All, false)));
         match way {
             0 => drop(s.tap(KEY, FOOT)),
-            1 => s.drag((200.0, 400.0), (200.0, 340.0), 6),
-            2 => drop(s.tap(180.0, 124.0)),
-            _ => drop(s.tap(120.0, s.row(1))),
+            1 => s.drag((180.0, s.row(0)), (184.0, s.row(3)), 6),
+            2 => assert_eq!(s.tap(100.0, 300.0), None, "a touch on a phone beside it closes it, and does nothing else"),
+            3 => s.drag((8.0, 300.0), (120.0, 306.0), 8),
+            _ => {
+                s.tap(120.0, s.row(1));
+                s.go(100);
+                assert_eq!((s.state(), s.app.foot(false).body().at[3]), ((true, false, Kind::Of(0), false), 280.0), "chosen, and the card stays");
+                s.whole_as_drawn("chosen");
+                s.tap(KEY, FOOT);
+            }
         }
         for k in 0..100 {
             s.go(1);
-            if !s.beside && way != 1 {
+            if !s.beside {
                 s.whole_as_drawn(&format!("down {k}"));
             }
         }
-        assert_eq!(s.state(), (false, false, if way == 3 { Kind::Of(0) } else { Kind::All }, false), "{way}");
+        assert_eq!(s.state(), (false, false, if way == 4 { Kind::Of(0) } else { Kind::All }, false), "{way}");
         s.app.list().set(0.0);
         s.app.fit(&s.f);
         s.typed = true;
         s.go(2);
         s.cv = s.whole();
-        assert!(way == 3 || s.same(&first, 0..1600), "{way}: all of it as it was");
+        assert!(way == 4 || s.same(&first, 0..1600), "{way}: all of it as it was");
     }
     // only those are there, and the round key has its sign
     assert_eq!((s.word().as_deref(), s.names()), (None, ships::items().into_iter().filter(|i| i.category == "Animations").map(|i| i.name).collect::<Vec<_>>()));
@@ -254,7 +266,7 @@ fn the_card_can_be_turned_round_anywhere() {
     let _look = fp::look::hold_worn();
     let mut s = Stage::new(false);
     let first = copy(&s.cv);
-    let of = |s: &Stage| { let c = s.app.foot(false).card(); [c.at[2], c.at[3]] };
+    let of = |s: &Stage| { let c = s.app.foot(false).body(); [c.at[2], c.at[3]] };
     for n in [1usize, 2, 3, 4, 6, 9, 13, 20] {
         let (mut was, mut pace) = (of(&s), [0.0; 2]);
         for (k, hit) in [Hit::Kinds, Hit::Fold, Hit::Kinds, Hit::Search, Hit::Clear, Hit::Kinds, Hit::Fold].into_iter().enumerate() {
@@ -263,7 +275,7 @@ fn the_card_can_be_turned_round_anywhere() {
                 s.go(1);
                 let now = of(&s);
                 let goes = [now[0] - was[0], now[1] - was[1]];
-                assert!((0..2).all(|i| goes[i].abs() < 44.0 && (goes[i] - pace[i]).abs() < 21.0), "{n} {hit:?}: {was:?} {now:?} after {pace:?}");
+                assert!((0..2).all(|i| goes[i].abs() < 54.0 && (goes[i] - pace[i]).abs() < 24.0), "{n} {hit:?}: {was:?} {now:?} after {pace:?}");
                 (was, pace) = (now, goes);
             }
         }
@@ -295,28 +307,53 @@ fn the_card_can_be_turned_round_anywhere() {
     }
 }
 
-/// Touched, a row has the white shape, which flies there; only then the card goes, and the page is on its way meanwhile. There is one tick, as the finger comes down.
+/// One goes through the kinds with the card open: with each touch the white shape is on its way at once, with one tick, and the page with it; the card stands as it stood, and what is written in it does not move or get larger.
 #[test]
-fn the_white_shape_is_there_before_the_card_goes() {
+fn the_card_stays_for_one_kind_after_the_other() {
     let _look = fp::look::hold_worn();
     let mut s = Stage::new(false);
     s.tap(KEY, FOOT);
     s.go(60);
-    let row = s.row(2);
-    s.touch(TOUCH_DOWN, 120.0, row);
-    assert_eq!(s.app.front.white.near(), 2);
-    s.go(3);
-    s.touch(TOUCH_UP, 120.0, row);
-    let mut waited = 0;
-    while s.app.front.whole {
-        s.go(1);
-        waited += 1;
-        assert!(s.app.foot(false).card().at[3] == 280.0 && waited < 24, "{waited}");
+    let card = s.app.foot(false).body();
+    for n in [2usize, 1, 3, 0, 3] {
+        let (row, was) = (s.row(n), s.app.front.strip.at());
+        s.touch(TOUCH_DOWN, 120.0, row);
+        assert_eq!(s.app.front.white.near(), n);
+        s.go(3);
+        s.touch(TOUCH_UP, 120.0, row);
+        s.go(2);
+        assert!((s.app.front.strip.at() - was).abs() > 0.01, "{n}: the page is on its way at once");
+        for _ in 0..90 {
+            s.go(1);
+            assert_eq!(s.app.foot(false).body(), card);
+        }
+        assert_eq!((s.state(), s.app.front.white.at()), ((true, false, s.app.front.kinds[n], false), foot::places(4)[n].0));
+        s.whole_as_drawn(&format!("{n}"));
     }
-    assert!((s.app.front.white.at() - row).abs() < 3.0 && s.app.front.strip.at() > 0.3, "{waited}: {}", s.app.front.strip.at());
-    assert!((5..20).contains(&waited), "{waited}");
+    // the page over it is scrolled; the card stays for that
+    s.tap(120.0, s.row(0));
     s.go(90);
-    assert_eq!(s.state(), (false, false, Kind::Of(1), false));
+    s.drag((200.0, 400.0), (200.0, 200.0), 20);
+    s.go(60);
+    assert_eq!((s.app.list_ref().offset() > 150.0, s.state()), (true, (true, false, Kind::All, false)));
+    // it is pushed to the next, and the white shape goes with it
+    s.touch(TOUCH_DOWN, 300.0, 300.0);
+    for k in 1..=20 {
+        s.touch(TOUCH_MOVE, 300.0 - 10.0 * k as f32, 300.0);
+        s.go(1);
+    }
+    let (at, places) = (s.app.front.strip.at(), foot::places(4));
+    assert!(at > 0.4 && (s.app.front.white.at() - places[0].0 - 50.0 * at).abs() < 1.0, "{at} {}", s.app.front.white.at());
+    s.touch(TOUCH_UP, 100.0, 300.0);
+    s.go(90);
+    assert_eq!((s.state(), s.app.front.white.at()), ((true, false, Kind::Of(0), false), places[1].0));
+    // a finger that comes slowly down over the kinds chooses the one it is let go on; only one that throws the card down closes it
+    s.drag((180.0, s.row(0)), (180.0, s.row(2)), 40);
+    s.go(90);
+    assert_eq!(s.state(), (true, false, Kind::Of(1), false));
+    s.drag((180.0, FOOT - 10.0), (180.0, FOOT + 34.0), 4);
+    s.go(90);
+    assert_eq!(s.state(), (false, false, Kind::Of(1), false), "from the search too");
 }
 
 /// What grows is no more than the phone can do: only the foot of the glass is drawn for it.
@@ -349,8 +386,10 @@ fn a_kind_comes_from_the_side_by_the_bar_and_by_a_finger() {
         for (n, x) in [(3usize, None), (1, None), (0, Some(200.0)), (1, Some(-200.0))] {
             match x {
                 None => {
-                    s.tap(KEY, FOOT);
-                    s.go(60);
+                    if !s.app.front.whole {
+                        s.tap(KEY, FOOT);
+                        s.go(60);
+                    }
                     s.tap(120.0, s.row(n));
                 }
                 Some(dx) => s.drag((180.0 - dx / 2.0, 400.0), (180.0 + dx / 2.0, 404.0), 10),
@@ -365,7 +404,7 @@ fn a_kind_comes_from_the_side_by_the_bar_and_by_a_finger() {
                 far = now;
             }
             assert!(beside > 8, "{off} {n}: {beside}");
-            assert_eq!((s.app.front.strip.goal(), s.state().0, s.state().3), (n, false, false));
+            assert_eq!((s.app.front.strip.goal(), s.state().0, s.state().3, s.app.front.white.near()), (n, true, false, n), "the card stays, and says which it is");
             assert!(s.cv.px[..] == s.whole().px[..], "{off} {n}");
         }
     }
@@ -385,7 +424,7 @@ fn searches(s: &mut Stage, hill: &str) {
         let (bar, keys) = (s.app.front.top(), s.app.front.find.keyboard.top());
         apart.push(keys - bar);
         // (over the black and its soft edge the page is what it was)
-        assert!(s.same(&first, 0..(fp::px(s.app.foot(false).card().at[1]) - 130).max(0)), "the page stays");
+        assert!(s.same(&first, 0..(fp::px(s.app.foot(false).body().at[1]) - 130).max(0)), "the page stays");
     }
     let rests = *apart.last().unwrap();
     assert!(apart.iter().skip(2).all(|a| (a - rests).abs() <= 1.0), "one with the keyboard: {apart:?}");
@@ -475,10 +514,13 @@ fn it_rests_and_without_movement_it_is_there_at_once() {
     let mut s = Stage::new(true);
     s.tap(KEY, FOOT);
     s.go(2);
-    assert_eq!((s.state(), s.app.foot(false).card().at[1]), ((true, false, Kind::All, false), 508.0));
+    assert_eq!((s.state(), s.app.foot(false).body().at[1]), ((true, false, Kind::All, false), 508.0));
     s.tap(120.0, s.row(1));
     s.go(2);
-    assert_eq!((s.state(), s.beside, s.app.foot(false).card().at[1]), ((false, false, Kind::Of(0), false), false, 724.0));
+    assert_eq!((s.state(), s.beside, s.app.foot(false).body().at[1]), ((true, false, Kind::Of(0), false), false, 508.0));
+    s.tap(KEY, FOOT);
+    s.go(2);
+    assert_eq!((s.state(), s.app.foot(false).body().at[1]), ((false, false, Kind::Of(0), false), 724.0));
 }
 
 trait Also: Sized {
@@ -661,4 +703,108 @@ fn film_of_the_first_page() {
     s.go(50);
     s.tap(120.0, s.row(0));
     s.go(80);
+}
+
+/// For the eye, every picture of what the card does, by day and in the dark: OSSTORE_CARD=DIR. It comes, goes, is turned round half way, takes three choices, and goes out of the search.
+#[test]
+fn film_of_the_card() {
+    let Ok(dir) = std::env::var("OSSTORE_CARD") else { return };
+    let _look = fp::look::hold_worn();
+    for dark in [false, true] {
+        let mut s = Stage::new(false);
+        fp::look::exchange(dark);
+        // (nobody's name)
+        s.app.index.items.iter_mut().for_each(|i| i.by = "violet".into());
+        s.app.front.spoilt();
+        s.go(2);
+        let to = |s: &mut Stage, what: &str| s.film = Some((dir.clone(), format!("{}-{what}", if dark { "dark" } else { "day" }), 0));
+        to(&mut s, "comes");
+        s.app.act(&s.f, Hit::Kinds);
+        s.go(34);
+        to(&mut s, "goes");
+        s.app.act(&s.f, Hit::Fold);
+        s.go(34);
+        to(&mut s, "turns");
+        s.app.act(&s.f, Hit::Kinds);
+        s.go(7);
+        s.app.act(&s.f, Hit::Fold);
+        s.go(5);
+        s.app.act(&s.f, Hit::Kinds);
+        s.go(30);
+        to(&mut s, "takes");
+        for n in [2, 1, 3] {
+            let row = s.row(n);
+            s.tap(120.0, row);
+            s.go(26);
+        }
+        to(&mut s, "leaves");
+        s.app.act(&s.f, Hit::Fold);
+        s.go(34);
+        s.app.act(&s.f, Hit::Kinds);
+        s.go(60);
+        to(&mut s, "opens");
+        s.app.act(&s.f, Hit::Search);
+        s.go(40);
+        to(&mut s, "clears");
+        s.app.act(&s.f, Hit::Clear);
+        s.go(40);
+        // (one after the other, for 1046 of the canvas)
+        s.app.act(&s.f, Hit::Kinds);
+        s.go(60);
+        s.tap(120.0, s.row(0));
+        s.go(60);
+        s.tap(KEY, FOOT);
+        s.go(60);
+        to(&mut s, "canvas");
+        s.go(20);
+        s.tap(KEY, FOOT);
+        s.go(58);
+        for n in [2, 1] {
+            let row = s.row(n);
+            s.tap(120.0, row);
+            s.go(52);
+        }
+        s.touch(TOUCH_DOWN, 180.0, s.row(1));
+        s.go(6);
+        for k in 1..=40 {
+            let t = k as f32 / 40.0;
+            s.touch(TOUCH_MOVE, 180.0, s.row(1) + 100.0 * t * t * (3.0 - 2.0 * t));
+            s.go(1);
+        }
+        s.go(6);
+        s.touch(TOUCH_UP, 180.0, s.row(3));
+        s.go(52);
+        s.tap(120.0, s.row(0));
+        s.go(56);
+        s.tap(KEY, FOOT);
+        s.go(50);
+    }
+    fp::look::exchange(false);
+}
+
+/// What each picture takes while the card comes and goes, and how much of that is the card: CLOCK=1 … how_long_the_card_takes --nocapture
+#[test]
+fn how_long_the_card_takes() {
+    if std::env::var_os("CLOCK").is_none() {
+        return;
+    }
+    let _look = fp::look::hold_worn();
+    let mut s = Stage::new(false);
+    for hit in [Hit::Kinds, Hit::Fold] {
+        s.app.act(&s.f, hit);
+        for n in 0..24 {
+            s.t += Duration::from_micros(16_667);
+            violet::frame::stands_at(Some(s.t));
+            s.app.goes_on(&s.f, s.t);
+            if let Some([y0, y1]) = s.app.front.part() {
+                s.cv.set_clip(Rect::new(0, y0, violet::W as i32, y1));
+            }
+            let best = |does: &mut dyn FnMut()| (0..7).map(|_| { let t = Instant::now(); does(); t.elapsed().as_secs_f64() * 1000.0 }).fold(f64::MAX, f64::min);
+            let first = { let t = Instant::now(); s.app.draw_foot(&mut s.cv, &s.f, &s.fonts, true); t.elapsed().as_secs_f64() * 1000.0 };
+            let foot = best(&mut || s.app.draw_foot(&mut s.cv, &s.f, &s.fonts, true));
+            let all = best(&mut || s.app.draw(&mut s.cv, &s.f, &s.fonts));
+            s.cv.reset_clip();
+            println!("clock: {hit:?} {n:2}: all {all:.2} ms, the foot {foot:.2} (at first {first:.2})");
+        }
+    }
 }

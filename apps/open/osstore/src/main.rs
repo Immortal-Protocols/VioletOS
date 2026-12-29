@@ -18,6 +18,8 @@ mod net;
 #[path = "../../missions/src/pic.rs"]
 #[allow(dead_code)]
 mod pic;
+#[cfg(test)]
+mod phone;
 mod seam;
 mod ships;
 mod time;
@@ -58,6 +60,8 @@ struct Live {
     left: Instant,
     /// Pictures that came while one page slid over another: both are drawn already, so they wait until it stands.
     late: Vec<(String, pics::Picture)>,
+    /// A picture came for the page of a change that is open: it fades in on its phone, and nothing else of the page is another.
+    pictured: bool,
     /// Which pictures the pages want.
     wants: Wants,
 }
@@ -77,9 +81,10 @@ impl Live {
             self.net.list();
         }
         if !slides {
+            let alone = self.fades(app);
             for (path, pic) in std::mem::take(&mut self.late) {
                 app.came(f, path, pic);
-                new = true;
+                (new, self.pictured) = (new || !alone, true);
             }
         }
         while let Ok(got) = self.net.got.try_recv() {
@@ -91,7 +96,9 @@ impl Live {
                 got => got,
             };
             // (a large picture is on none of the phones of the first page: that is not drawn again for it)
-            new |= !matches!(&got, Got::Picture(path, _) if app.scr() == Scr::Main && path.ends_with(ships::LARGE));
+            let fades = matches!(got, Got::Picture(..)) && self.fades(app);
+            self.pictured |= fades;
+            new |= !fades && !matches!(&got, Got::Picture(path, _) if app.scr() == Scr::Main && path.ends_with(ships::LARGE));
             match got {
                 Got::List(Ok(list)) => {
                     self.net.busy = false;
@@ -150,6 +157,11 @@ impl Live {
             app.fit(f);
         }
         new
+    }
+
+    /// A picture that comes now is drawn where its phone is, by itself (`App::flow`).
+    fn fades(&self, app: &App) -> bool {
+        matches!(app.scr(), Scr::Item(_)) && !app.still
     }
 
     /// What the Agent wrote: how far the job is, and what was made on the Mac.
@@ -291,7 +303,7 @@ fn main() {
         app.pics.insert("home".into(), home);
     }
     let said = job::Said::now();
-    let mut live = Live { net: Net::start(), watch: job::Watch::start(&said), said, heard: false, opened: Instant::now(), asked: None, failed: None, left: Instant::now(), late: Vec::new(), wants: Wants::default() };
+    let mut live = Live { net: Net::start(), watch: job::Watch::start(&said), said, heard: false, opened: Instant::now(), asked: None, failed: None, left: Instant::now(), late: Vec::new(), pictured: false, wants: Wants::default() };
     live.seen(&mut app, &f);
     faces(&mut app);
     #[cfg(target_os = "macos")]
@@ -399,6 +411,20 @@ enum Draw {
     All,
 }
 
+/// So much of a turn may have gone by when a part more of a page that opens is begun: it is over with that well before the next picture.
+const SPARE: Duration = Duration::from_millis(5);
+
+/// That page is in front from now on.
+fn opens(app: &mut App, live: &mut Live, turns: &Turns, f: &Typography, to: Scr) {
+    app.open(f, to);
+    if let (Scr::Item(i), true) = (to, app.index.github) {
+        if let Some(repo) = app.item(i).filter(|t| t.public()).map(|t| t.repo.clone()) {
+            live.net.about(&repo);
+        }
+    }
+    live.pictures(app, f, turns.asof);
+}
+
 #[allow(clippy::too_many_lines)]
 fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts, app: &mut App, live: &mut Live) {
     let mut c = scr.canvas();
@@ -415,14 +441,24 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
     // whether the keyboard of the search was drawn where nobody saw it
     let mut warm = false;
     loop {
-        if meter::part("poll", || live.poll(app, f, turns.pages.on_its_way() || app.front.beside())) {
+        // (all of it is there: it comes in from this picture on)
+        if let Some(to) = turns.coming().filter(|_| active && turns.may_set_out()) {
+            meter::part("opens", || {
+                opens(app, live, &turns, f, to);
+                turns.sets_out(app, violet::frame::time());
+            });
+        }
+        if meter::part("poll", || live.poll(app, f, turns.pages.on_its_way() || turns.coming().is_some() || app.front.beside())) {
             draw = Draw::All;
             turns.asof += 1;
         }
+        turns.asof += u32::from(std::mem::take(&mut live.pictured));
         // (the page under this one is drawn ahead, a part a turn, while nothing moves)
         let (mut more, mut waits) = (false, Duration::ZERO);
         let said_so = std::mem::take(&mut said);
         let now = violet::frame::time();
+        // (the page that is about to come in, or that a finger which is down would open)
+        let next = turns.coming().or_else(|| app.leads_to()).filter(|_| active && !turns.pages.on_its_way() && !app.list_ref().tracking());
         if active {
             meter::part("pictures", || live.pictures(app, f, turns.asof));
             if app.list_ref().moving() {
@@ -498,15 +534,22 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
             waits = if goes && !said_so { violet::frame::due() } else { Duration::ZERO };
             if !waits.is_zero() {
             } else if turns.pages.on_its_way() {
-                if turns.frame(app, f, fonts, &mut c, now) {
-                    scr.show_all(&c);
+                if meter::part("way", || turns.frame(app, f, fonts, &mut c, now)) {
+                    meter::part("show", || scr.show_all(&c));
                 }
                 if !turns.pages.on_its_way() {
-                    draw = Draw::All;
+                    if turns.stands_as_it_came() {
+                        // (what is on the glass is that page: only its signs begin to move)
+                        rooms.clear();
+                        breath = Instant::now();
+                    } else {
+                        draw = Draw::All;
+                    }
                 }
             } else if draw != Draw::Nothing && app.scr() == Scr::Main && app.front.beside() && !app.time.through() {
                 // (two of the first pages side by side: each is drawn once, where the pages over them are drawn otherwise)
                 turns.pages.have();
+                turns.spoilt();
                 meter::part("beside", || app.draw_beside(&mut c, f, fonts, [&mut turns.pages.top, &mut turns.pages.under], turns.asof));
                 fp::home_indicator(&mut c);
                 turns.pages.spoilt();
@@ -555,7 +598,8 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                     }
                 }
                 // (on the canvas of the page in front, whose picture is the glass's own when it is wanted)
-                if live.settled() {
+                if live.settled() && next.is_none() {
+                    turns.spoilt();
                     meter::part("rehearsal", || {
                         turns.pages.have();
                         // (its letters are read from their files once: not in the picture in which it comes up)
@@ -572,13 +616,24 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                     });
                 }
                 breath = Instant::now() + again(app);
-            } else {
+            } else if next.is_none() {
                 more = meter::part("ahead", || turns.ahead(app, f, fonts));
             }
+            // a page that opens is drawn a part at a time, in what is left of each turn: before the finger lifts, and what is missing then before it sets out
+            if let Some(to) = next {
+                let mut comes = turns.coming().is_some();
+                while comes || began.elapsed() < SPARE {
+                    comes = false;
+                    more = meter::part("opens", || if turns.coming().is_some() { !turns.goes_on(app, f, fonts, &c) } else { turns.prepares(app, f, fonts, to) });
+                    if !more {
+                        break;
+                    }
+                }
+            }
         }
-        let moving = turns.pages.on_its_way() || draw != Draw::Nothing || glide.is_some() || app.turn.moving() || app.list_ref().moving() || keyed || goes_through_time(app) || app.scr() == Scr::Main && app.front.moving() || (app.scr() == Scr::Edit && app.edit.moving());
+        let moving = turns.pages.on_its_way() || turns.may_set_out() || draw != Draw::Nothing || glide.is_some() || app.turn.moving() || app.list_ref().moving() || keyed || goes_through_time(app) || app.scr() == Scr::Main && app.front.moving() || (app.scr() == Scr::Edit && app.edit.moving());
         // (`moving` is also a light that runs through a row for as long as the Mac works)
-        pics::moves(active && (turns.pages.on_its_way() || app.scr() == Scr::Main && app.front.moving() || app.turn.moving() || goes_through_time(app)), app.list_ref().moving() || app.list_ref().tracking());
+        pics::moves(active && (turns.pages.on_its_way() || next.is_some() || app.scr() == Scr::Main && app.front.moving() || app.turn.moving() || goes_through_time(app)), app.list_ref().moving() || app.list_ref().tracking());
         let timeout = if !active {
             Duration::from_secs(2)
         } else if !waits.is_zero() {
@@ -644,6 +699,11 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                     glide = None;
                     app.edit.room.stops();
                 }
+                // (whoever touches it again does not wait for it: it is on its way with this)
+                if let Some(to) = turns.coming().filter(|_| e.kind == TOUCH_DOWN) {
+                    opens(app, live, &turns, f, to);
+                    turns.opens(app, f, fonts, &c, violet::frame::time());
+                }
                 // (the page that comes out of Time Machine is not there yet)
                 if app.scr() != Scr::Time && app.time.through() && app.time.early() {
                     continue;
@@ -692,6 +752,14 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
             }
             let Some(ask) = ask else { continue };
             let now = violet::frame::time();
+            if let Ask::Open(to) = ask {
+                if to != Scr::Time && !turns.pages.on_its_way() {
+                    // (from the finger's lifting on it is late, not from the picture in which it came down)
+                    violet::frame::nothing_new();
+                    turns.asks_for(to);
+                    continue;
+                }
+            }
             // (whatever it is, the page under this one may say it too)
             turns.asof += 1;
             match ask {
@@ -712,13 +780,7 @@ fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts,
                     draw = Draw::All;
                 }
                 Ask::Open(to) => {
-                    app.open(f, to);
-                    if let (Scr::Item(i), true) = (to, app.index.github) {
-                        if let Some(repo) = app.item(i).filter(|t| t.public()).map(|t| t.repo.clone()) {
-                            live.net.about(&repo);
-                        }
-                    }
-                    live.pictures(app, f, turns.asof);
+                    opens(app, live, &turns, f, to);
                     turns.opens(app, f, fonts, &c, now);
                 }
                 Ask::Close | Ask::Keep => {

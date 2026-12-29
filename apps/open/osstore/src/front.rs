@@ -4,14 +4,17 @@
 //!
 //! So it is phones and nothing else, two across, the newest first, as many as there are, no word over them; and over their soft edge at the foot two black keys: Time Machine's, and a round one out of which the card of the kinds grows (violet's
 //! shop/foot.rs), with all that have something in them, the search and the way back. The finger that pressed the key can go on to one of them and let go: the white shape goes with it (shop/selector.rs). A kind that is chosen comes from the side, as a
-//! page beside this one (a finger pushes it as well), the card is a key again, and its sign is drawn there. The search is the card's lowest row (shop/find.rs): the page stays, and what does not fit goes (shop/sift.rs).
+//! page beside this one (a finger pushes it as well). The search is the card's lowest row (shop/find.rs): the page stays, and what does not fit goes (shop/sift.rs).
+//!
+//! **The card stays.** (The owner, 28 December, of version 27: "when I click a category right now, it like automatically closes the categories, but I want to stay in the categories until I either click on the X or somewhere else or something".) One
+//! goes through the kinds with it, each page is there at once over it, and may be scrolled or pushed to the next. It goes by the cross, by a touch beside it, which does nothing else, or thrown down; and by a finger from the glass's side.
 use crate::app::{App, El, Hit, Own, Page};
 use crate::data::{Index, Item, CATEGORIES};
 use crate::wall;
 use std::time::Instant;
 use violet::{
     device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
-    faceplate::{self as fp, edges, scroll::Scroller, spring::{spring, Motion}, studio as st, tokens::{gesture, Spring}, touch::Pressed, Typography, SCALE},
+    faceplate::{self as fp, edges, pours::{Pour, Shape}, scroll::Scroller, spring::{spring, Motion}, studio as st, tokens::{gesture, Spring}, touch::Pressed, Typography, SCALE},
     keyboard::Key,
     shop::{
         bar,
@@ -53,11 +56,12 @@ impl Kind {
     }
 }
 
-/// The card of the kinds grows out of its key, and quicker back into it; the field comes.
-const GROWS: [Spring; 2] = [spring(0.40, 1.0), spring(0.29, 1.0)];
+/// The field of the search comes.
 const FIELD: Spring = spring(0.40, 1.0);
-/// A chosen kind's sign begins to be drawn so many seconds after the card began to go: when it is a key again.
-const SIGNED: f64 = 0.13;
+/// The sign on the round key becomes another kind's in so many seconds: there is one in every picture.
+const SIGNED: f64 = 0.18;
+/// Thrown down so fast (points a second) and so far, the card goes: from its lowest row, and from one of the kinds, where a finger goes up and down to choose.
+const THROWN: [(f32, f32); 2] = [(500.0, 20.0), (900.0, 60.0)];
 /// The head of the page is gone once it is so far up; what was found begins where the round keys stood.
 const LOW: f32 = st::HEAD_END;
 const FOUND: f32 = st::HEAD_TOP;
@@ -80,6 +84,14 @@ enum Hold {
     Page,
 }
 
+/// The sign on the round key: it draws itself with the page; it comes in the place of another one since then; or it is there.
+#[derive(Clone, Copy)]
+enum Signed {
+    WithPage,
+    Over(&'static str, Instant),
+    Stands,
+}
+
 /// Which page is drawn on one of two canvases: which, how far down, with its head, and as of when.
 type Drawn = (usize, i32, bool, u32, bool);
 
@@ -98,20 +110,23 @@ pub struct Front {
     pub(super) other: bool,
     /// The foot is one, or will be, with the kinds in it or the search.
     pub whole: bool,
-    grown: Motion,
-    /// It goes as soon as the white shape lies on what was chosen.
-    folds: bool,
+    pour: Pour,
+    /// The last picture of its way.
+    poured: Option<Instant>,
+    /// The finger that is down came down beside the card: lifted where it is, it closes that.
+    beside: bool,
     /// The white shape, and where it may lie; the row under a finger (the search is the last; None: it is over all of them).
     pub(super) white: Selector,
     places: Vec<Place>,
     aim: Option<Option<usize>>,
-    /// Since when the sign on the round key is another.
-    signed: Option<Instant>,
+    signed: Signed,
     /// The field of the search; the head gone for what was found.
     field: Motion,
     away: Motion,
     hold: Option<Hold>,
+    /// Where the finger came down, and how far across it was last.
     at: (f32, f32),
+    last: f32,
     trail: fp::spring::Tracker,
     drawn: [Option<Drawn>; 2],
     /// The page as it was laid out for the movement that goes on: nothing is laid out anew for every picture of it.
@@ -133,16 +148,19 @@ impl Front {
             way: wall::Front::worn(),
             other: false,
             whole: false,
-            grown: Motion::at(0.0),
-            folds: false,
+            // (where the two are is the foot's to say)
+            pour: Pour::new(Shape::round([0.0, 0.0, 1.0, 1.0], 0), Shape::round([0.0, 0.0, 1.0, 1.0], 0)).itself(),
+            poured: None,
+            beside: false,
             white: Selector::default(),
             places: Vec::new(),
             aim: None,
-            signed: None,
+            signed: Signed::WithPage,
             field: Motion::at(0.0),
             away: Motion::at(0.0),
             hold: None,
             at: (0.0, 0.0),
+            last: 0.0,
             trail: Default::default(),
             drawn: [None; 2],
             laid: Default::default(),
@@ -181,15 +199,22 @@ impl Front {
         self.laid.take();
     }
     /// All that goes somewhere, and where that is.
-    fn ends(&mut self) -> [(&mut Motion, f32); 3] {
-        let (open, finding, grown) = (self.find.open, self.find.finding(), on(self.whole));
+    fn ends(&mut self) -> [(&mut Motion, f32); 2] {
+        let (open, finding) = (self.find.open, self.find.finding());
         // (a search that is over goes into the key as it is: the kinds do not come up again for that)
-        let field = if open { 1.0 } else if !self.whole && self.grown.value > 0.0 { self.field.value } else { 0.0 };
-        [(&mut self.grown, grown), (&mut self.field, field), (&mut self.away, on(finding))]
+        let field = if open { 1.0 } else if !self.whole && !self.pour.gone() { self.field.value } else { 0.0 };
+        [(&mut self.field, field), (&mut self.away, on(finding))]
+    }
+    /// The key becomes the card, or the card the key again: whichever is asked for.
+    fn pours(&mut self) {
+        if self.whole != self.pour.goes() {
+            return;
+        }
+        if self.whole { self.pour.opens() } else { self.pour.closes() }
     }
     /// The card, and what lies in it.
     fn foot_moves(&self) -> bool {
-        self.grown.moving() || self.white.moving()
+        self.pour.moving() || self.white.moving() || self.whole == self.pour.goes()
     }
     fn page_moves(&self) -> bool {
         self.away.moving() || self.strip.moving() || self.strip.held() || self.sift.moving()
@@ -221,7 +246,7 @@ impl Front {
         (self.finds, self.whole) = (false, false);
         self.strip.put(0);
         self.strip.lists.iter_mut().for_each(|l| l.set(0.0));
-        self.signed = None;
+        self.signed = Signed::WithPage;
         self.settle();
     }
     /// The finger on the rows is somebody else's now: they stand there, and none of them is meant.
@@ -233,11 +258,13 @@ impl Front {
     }
     /// Everything is where it is going, at once.
     pub fn settle(&mut self) {
-        self.hold = None;
+        (self.hold, self.beside) = (None, false);
         self.strip.put(self.strip.goal());
         self.sift.stands();
-        (self.aim, self.whole, self.folds) = (None, self.whole && !self.folds, false);
+        self.aim = None;
         self.white.stands(&self.places, self.strip.goal());
+        self.pours();
+        self.pour.at_once();
         self.ends().into_iter().for_each(|(m, to)| m.set(to));
         self.spoilt();
     }
@@ -393,12 +420,16 @@ impl App {
     /// The card of the kinds grows out of the round key, or shrinks into it.
     pub(super) fn grows(&mut self, whole: bool) {
         let front = &mut self.front;
-        if whole && !front.grown.moving() && front.grown.value <= 0.0 {
+        if whole && front.pour.gone() {
             front.white.stands(&front.places, front.strip.goal());
         } else if front.white.held() {
             front.white.flies(&front.places, front.strip.goal());
         }
-        (front.whole, front.aim, front.folds) = (whole, None, false);
+        (front.whole, front.aim) = (whole, None);
+        if whole {
+            // (it was seen: what comes back of it is all of it)
+            front.signed = Signed::Stands;
+        }
     }
     /// The search opens in the lowest row, or ends: then there are two keys again.
     pub(super) fn searches(&mut self, f: &Typography, open: bool) {
@@ -411,35 +442,36 @@ impl App {
         self.front.find.opens(open);
         self.look_for(f);
     }
-    /// The `n`th kind: its page comes, the white shape goes there, and with that the card has done what it was opened for.
+    /// The `n`th kind: its page comes, and the white shape goes there. The card stays for the next.
     pub(super) fn turns_to(&mut self, f: &Typography, n: usize) {
         let was = self.front.strip.goal();
         self.front.strip.go(n);
         self.front.white.flies(&self.front.places, n);
-        if self.front.whole && !self.front.find.open && !self.still {
-            (self.front.folds, self.front.aim) = (true, None);
-        } else {
-            self.grows(false);
-        }
+        self.front.aim = None;
         self.turned(f, was);
     }
     fn turned(&mut self, f: &Typography, was: usize) {
-        if self.front.strip.goal() != was {
-            self.front.signed = Some(violet::frame::time());
+        let s = &mut self.front;
+        if s.strip.goal() != was {
+            // (under the card nobody sees it change)
+            let unseen = s.whole || !s.pour.gone();
+            s.signed = if unseen { Signed::Stands } else { Signed::Over(s.kinds[was].sign(), violet::frame::time()) };
         }
         if self.still {
             self.front.strip.put(self.front.strip.goal());
         }
         self.fit(f);
     }
-    /// The page is pushed up or down: what stands at the foot makes room.
+    /// The page is pushed up or down, or touched where nothing is: the keyboard goes.
     fn scrolls(&mut self, f: &Typography) {
         if self.front.typing() {
             self.front.find.keys(false);
             self.fit(f);
-        } else if self.front.whole && !self.front.find.open {
-            self.grows(false);
         }
+    }
+    /// The card of the kinds stands there, or will, and not as the search.
+    pub(super) fn chooses(&self) -> bool {
+        self.front.whole && !self.front.find.open
     }
     pub fn typed_key(&mut self, f: &Typography, key: Key) {
         if key == Key::Go {
@@ -459,21 +491,30 @@ impl App {
         Foot {
             y: s.top(),
             rows: &s.rows,
-            grown: part(&s.grown),
+            pour: &s.pour,
             white: s.white.seen(&s.places, None),
             open: part(&s.field),
             typed: s.find.shows(),
             leaves: !s.find.open && !s.find.shows().is_empty(),
             sign: s.kind().sign(),
-            drawn: self.sign_drawn(),
+            gone: match s.signed {
+                Signed::Over(was, _) if !self.still => Some((was, 1.0 - turn::ramp((self.sign_drawn() / SIGNED) as f32, 0.0, 1.0))).filter(|g| g.1 > 0.0),
+                _ => None,
+            },
+            drawn: if let Signed::WithPage = s.signed { self.t() } else { f64::MAX },
             still: self.still,
             time: of(Hit::Time),
-            cross: of(Hit::Clear),
+            search: of(Hit::Search),
+            cross: if s.find.open { of(Hit::Clear) } else { of(Hit::Fold) },
         }
     }
-    /// For how long the sign on the round key has been drawn (seconds): with the page, or since another kind was chosen.
+    /// For how long the sign on the round key has been there (seconds): with the page, or since another kind was chosen.
     fn sign_drawn(&self) -> f64 {
-        self.front.signed.map_or(self.t(), |at| violet::frame::time().saturating_duration_since(at).as_secs_f64() - SIGNED)
+        match self.front.signed {
+            Signed::WithPage => self.t(),
+            Signed::Over(_, at) => violet::frame::time().saturating_duration_since(at).as_secs_f64(),
+            Signed::Stands => f64::MAX,
+        }
     }
     /// What of the foot is at (x, y), as it is or will be. None: the page is; Some(None): Time Machine's key.
     fn at_foot(&self, x: f32, y: f32) -> Option<Option<Part>> {
@@ -494,7 +535,8 @@ impl App {
     pub(super) fn foot_key(&self, hit: Hit) -> Option<[f32; 4]> {
         match hit {
             Hit::Time => Some([X, bar::TOP, foot::OTHER, bar::HIGH]),
-            Hit::Clear => Some(self.foot(false).place(Part::Cross)),
+            Hit::Clear | Hit::Fold => Some(self.foot(false).place(Part::Cross)),
+            Hit::Search => Some(self.foot(false).place(Part::Search)),
             _ => None,
         }
     }
@@ -519,10 +561,11 @@ impl App {
         }
         match kind {
             TOUCH_DOWN => {
-                self.front.at = (x, y);
+                (self.front.at, self.front.last) = ((x, y), x);
                 self.front.trail.start(t_us, x, y);
                 let Some(part) = self.at_foot(x, y) else {
-                    self.front.hold = Some(Hold::Page);
+                    // (one that catches the page on its way does only that)
+                    (self.front.hold, self.front.beside) = (Some(Hold::Page), self.chooses() && !self.front.list_ref().moving());
                     return None;
                 };
                 self.quiet = true;
@@ -536,6 +579,9 @@ impl App {
                         self.takes_white(y);
                     }
                     self.front.hold = Some(Hold::Rows(came));
+                    if let Some(hit) = (!came).then(|| self.lowest(self.front.aim, x)).flatten() {
+                        self.press.down(hit);
+                    }
                     return Some(None);
                 }
                 self.front.hold = Some(Hold::Key(part));
@@ -549,7 +595,8 @@ impl App {
                 let (dx, dy) = (x - self.front.at.0, y - self.front.at.1);
                 self.front.trail.add(t_us, x, y);
                 match self.front.hold? {
-                    Hold::Rows(_) => {
+                    Hold::Rows(came) => {
+                        let was = if came && self.front.aim.is_none() { None } else { self.lowest(self.front.aim, self.front.last) };
                         if self.front.aim.is_some() || dx.hypot(dy) > gesture::SLOP {
                             let aim = self.foot(false).row_at(y);
                             self.front.aim = Some(aim);
@@ -559,7 +606,16 @@ impl App {
                                 // (off the kinds: the one that is chosen stays that)
                                 self.front.white.flies(&self.front.places, self.front.strip.goal());
                             }
+                            // (the search and the way back are pressed while the finger is on them)
+                            let is = self.lowest(self.front.aim, x).filter(|h| !came || *h != Hit::Fold);
+                            if is != was {
+                                self.press.up();
+                                if let Some(hit) = is {
+                                    self.press.down(hit);
+                                }
+                            }
                         }
+                        self.front.last = x;
                     }
                     Hold::Key(part) => {
                         self.quiet = true;
@@ -577,16 +633,31 @@ impl App {
                     }
                     Hold::Side => self.front.strip.pull(dx),
                     Hold::Page => {
-                        let may = !self.front.find.open && self.front.kinds.len() > 1 && (SIDE..360.0 - SIDE).contains(&self.front.at.0) && !self.front.list_ref().tracking();
-                        if !may || dx.hypot(dy) <= gesture::SLOP || dx.abs() <= dy.abs() * ACROSS {
+                        if self.front.beside && dx.hypot(dy) > gesture::SLOP {
+                            self.front.beside = false;
+                        }
+                        if self.front.list_ref().tracking() || dx.hypot(dy) <= gesture::SLOP || dx.abs() <= dy.abs() * ACROSS {
+                            return None;
+                        }
+                        if self.chooses() && self.front.at.0 < SIDE && dx > 0.0 {
+                            // (from the glass's side, as one leaves any page: here it is the card one leaves)
+                            self.cancel_touch();
+                            self.front.hold = None;
+                            self.grows(false);
+                            return Some(None);
+                        }
+                        if self.front.find.open || self.front.kinds.len() < 2 || !(SIDE..360.0 - SIDE).contains(&self.front.at.0) {
                             return None;
                         }
                         // (one to one from here on, what it took to know that taken out)
                         self.cancel_touch();
                         self.front.hold = Some(Hold::Side);
                         self.front.at.0 += dx.signum() * gesture::SLOP;
-                        self.grows(false);
                         self.front.strip.grab();
+                        if self.front.whole {
+                            // (the white shape goes with the pages)
+                            self.front.white.goes_with_pages(&self.front.places, self.front.strip.at());
+                        }
                         self.front.strip.pull(x - self.front.at.0);
                     }
                 }
@@ -597,7 +668,10 @@ impl App {
                 let hold = self.front.hold.take()?;
                 match hold {
                     Hold::Page => return None,
-                    Hold::Rows(came) => return Some(self.picks(came, x)),
+                    Hold::Rows(came) => {
+                        self.press.up();
+                        return Some(self.picks(came, x, y));
+                    }
                     Hold::Side => {
                         let (speed, was) = (self.front.trail.velocity().0, self.front.strip.goal());
                         if self.front.strip.let_go(speed) {
@@ -629,9 +703,19 @@ impl App {
             fp::feel::haptic("tick");
         }
     }
-    /// A finger lifts off the rows, at x: what it asks for. `came`: it came down on the round key.
-    fn picks(&mut self, came: bool, x: f32) -> Option<Hit> {
+    /// The key of the lowest row a finger means that is on that row, or never left where it came down on it.
+    fn lowest(&self, aim: Option<Option<usize>>, x: f32) -> Option<Hit> {
+        aim.unwrap_or(Some(self.front.rows.len())).filter(|n| *n >= self.front.rows.len()).map(|_| if x >= X + W - bar::HIGH { Hit::Fold } else { Hit::Search })
+    }
+    /// A finger lifts off the rows, at (x, y): what it asks for. `came`: it came down on the round key.
+    fn picks(&mut self, came: bool, x: f32, y: f32) -> Option<Hit> {
         let (aim, search, back) = (self.front.aim.take(), self.front.rows.len(), x >= X + W - bar::HIGH);
+        let ((_, speed), way) = (self.front.trail.velocity(), y - self.front.at.1);
+        let (fast, far) = THROWN[usize::from(self.foot(false).row_at(self.front.at.1).is_some_and(|n| n < search))];
+        if speed > fast && way > far {
+            // (thrown down: the one that was chosen stays that)
+            return Some(Hit::Fold);
+        }
         match aim {
             // (it never left its place: on the key, and the kinds stand there now; or on the lowest row)
             None if came => None,
@@ -648,8 +732,14 @@ impl App {
         if self.front.hold == Some(Hold::Page) && self.front.list_ref().tracking() && kind == TOUCH_MOVE {
             self.scrolls(f);
         }
-        // (a tap beside the phones: the keyboard goes, or the bar)
-        if kind == TOUCH_UP && tapped && !self.front.list_ref().moving() {
+        if kind != TOUCH_UP {
+            return;
+        }
+        if std::mem::take(&mut self.front.beside) {
+            fp::feel::haptic("tick");
+            self.grows(false);
+        } else if tapped && !self.front.list_ref().moving() {
+            // (a tap beside the phones: the keyboard goes)
             self.scrolls(f);
         }
     }
@@ -673,25 +763,29 @@ impl App {
             s.white.at_once();
             leapt = true;
         }
+        s.pours();
+        if still && s.pour.moving() {
+            s.pour.at_once();
+            leapt = true;
+        }
         s.moved |= leapt;
         if !s.moving() {
             return false;
         }
         s.part = s.parts().filter(|_| !still);
         // (each by as much of a point as it carries: it begins to brake where the last of them are left)
-        if s.folds && s.white.is_there() {
-            (s.whole, s.folds) = (false, false);
-            s.grown.aim_at(0.0, now);
-            s.signed = s.signed.map(|_| now);
-        }
-        s.grown.advance_evenly(now, &GROWS[usize::from(!s.whole)], 30.0 / (W - bar::HIGH));
-        s.white.step(now, &s.places, None);
-        if !s.whole && s.grown.value <= 0.0 {
+        // (the first picture of its way is one already)
+        let dt = s.poured.map_or(1.0 / 60.0, |then| now.saturating_duration_since(then).as_secs_f32().min(0.05));
+        s.pour.step(dt);
+        // (one that begins later begins with its first picture, however long ago this was)
+        s.poured = s.pour.moving().then_some(now);
+        s.strip.advance(now);
+        s.white.step(now, &s.places, Some((s.strip.at(), !s.strip.moving() && !s.strip.held())));
+        if !s.whole && s.pour.gone() {
             s.field.set(0.0);
         }
         s.field.advance_evenly(now, &FIELD, 30.0 / bar::HIGH);
         s.away.advance_evenly(now, &sift::GOES, 30.0 / LOW);
-        s.strip.advance(now);
         s.sift.step(now);
         let stood = s.find.step(now);
         s.moved = s.moves();
@@ -861,7 +955,7 @@ impl App {
 
     /// Where the keys of the foot are drawn otherwise than at rest.
     pub(super) fn foot_rooms(&self) -> Vec<Rect> {
-        [Hit::Time, Hit::Clear].into_iter().filter(|h| !self.press.of(h).rests()).filter_map(|h| self.foot_key(h)).map(page::room).collect()
+        [Hit::Time, Hit::Clear, Hit::Search, Hit::Fold].into_iter().filter(|h| !self.press.of(h).rests()).filter_map(|h| self.foot_key(h)).map(page::room).collect()
     }
     /// Where the signs of the two keys are, while they draw themselves.
     pub(super) fn foot_signs(&self, f: &Typography) -> Vec<Rect> {

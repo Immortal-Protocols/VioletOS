@@ -221,7 +221,7 @@ fn a_word_in_the_bar_leads_there_and_its_white_tile_can_be_held() {
     assert_eq!(app.scr(), Scr::Kind(2));
 }
 
-/// (The owner, 28 December: "the selector should also have some animation and feedback".) A finger in the bar has the white shape: it comes from where it is, goes one to one with the finger, over the edge of the bar, and only the bar is drawn for
+/// (The owner, 28 December: "the selector should also have some animation and feedback".) A finger in the bar has the white shape: it comes from where it is, goes one to one with the finger, no larger than it was, and only the bar is drawn for
 /// that, which is what all of it would be. The page of the word it is let go on comes then. Taken by a finger that came down on it, it takes the pages along. Off the bar nothing is chosen.
 #[test]
 fn a_finger_takes_the_white_shape_along_the_bar() {
@@ -236,7 +236,7 @@ fn a_finger_takes_the_white_shape_along_the_bar() {
         high = high.max(s.go(16));
         assert!(is_whole(&mut s), "{k}: a part is what all of it is");
     }
-    assert!((mid(&s).mid - WORDS[2]).abs() < 0.5 && mid(&s).grows > 0.98 && s.app.shop.at() == 0.0, "{:?}", mid(&s));
+    assert!((mid(&s).mid - WORDS[2]).abs() < 0.5 && mid(&s).pressed > 0.98 && s.app.shop.at() == 0.0, "{:?}", mid(&s));
     assert!((1..=180).contains(&high), "only the bar is drawn: {high} rows");
     for k in 1..=17 {
         s.touch(TOUCH_MOVE, WORDS[2] + 4.0 * k as f32, LINE - 1.0);
@@ -247,7 +247,7 @@ fn a_finger_takes_the_white_shape_along_the_bar() {
     s.touch(TOUCH_UP, WORDS[3], LINE);
     assert_eq!(s.app.shop.goal(), 3);
     s.settles();
-    assert!((mid(&s).mid - WORDS[3]).abs() < 0.6 && mid(&s).grows == 0.0 && s.app.shop.at() == 3.0 && is_whole(&mut s));
+    assert!((mid(&s).mid - WORDS[3]).abs() < 0.6 && mid(&s).pressed == 0.0 && s.app.shop.at() == 3.0 && is_whole(&mut s));
     // off the bar it goes home, and comes back; let go there, nothing was chosen
     s.touch(TOUCH_DOWN, WORDS[1], LINE);
     s.go(16);
@@ -1607,6 +1607,7 @@ fn what_is_on_its_way_can_be_turned_round_and_scrolled() {
     let mut s = Stage::new(&mut store, &f, &fonts);
     let n = no(&s.app, "Dead West");
     s.show.opens(&mut s.app, &f, &fonts, Scr::App(n), Hit::App(n));
+    s.show.sets_out(&s.app, &f, &fonts);
     s.go(60);
     let half = s.show.progress().unwrap().0;
     assert!(half > 0.1 && half < 0.95, "{half}");
@@ -1618,6 +1619,7 @@ fn what_is_on_its_way_can_be_turned_round_and_scrolled() {
 
     // a finger scrolls it while it opens: it is there as far down as the finger has it
     s.show.opens(&mut s.app, &f, &fonts, Scr::App(n), Hit::App(n));
+    s.show.sets_out(&s.app, &f, &fonts);
     s.go(40);
     s.app.touch(&f, TOUCH_DOWN, 180.0, 600.0, 1_000);
     s.app.touch(&f, TOUCH_MOVE, 180.0, 580.0, 17_000);
@@ -1843,6 +1845,51 @@ fn one_swipe_may_follow_another_at_once() {
     assert!(s.app.stack.is_empty());
 }
 
+/// Two pages were drawn in the turn in which a finger lifted. What lies under the one that comes is drawn from the touch on, a part a turn, the other one before it sets out; what is on the glass stands meanwhile, and both are dot for dot
+/// what they are drawn at once.
+#[test]
+fn a_page_that_opens_is_drawn_a_part_a_turn() {
+    let _held = hold_worn();
+    let (f, fonts) = (Typography::load(), Fonts::load());
+    let mut both: Vec<[Vec<u32>; 2]> = Vec::new();
+    for touched in [false, true] {
+        let mut store = world();
+        let mut s = Stage::new(&mut store, &f, &fonts);
+        let n = no(&s.app, "Dead West");
+        let [x, y, w] = s.app.origin(&f, s.app.scr(), 0.0, Hit::App(n)).unwrap().1.unwrap().at;
+        let glass = s.c.px.to_vec();
+        let mut turns = 0;
+        if touched {
+            s.touch(TOUCH_DOWN, x + w / 2.0, y + w);
+            assert_eq!(s.app.pressed, Some(Hit::App(n)));
+            while s.show.prepares(&s.app, &f, &fonts) { turns += 1 }
+            assert_eq!(turns, 8, "what will lie under it");
+            assert!(s.touch(TOUCH_UP, x + w / 2.0, y + w) == Some(Ask::Open(Scr::App(n), Hit::App(n))));
+        }
+        s.show.opens(&mut s.app, &f, &fonts, Scr::App(n), Hit::App(n));
+        assert!(s.show.opening() && s.show.on_its_way() && s.show.progress().is_none() && s.c.px[..] == glass[..], "nothing moves yet");
+        let mut more = 0;
+        while s.show.opens_on(&s.app, &f, &fonts) { more += 1 }
+        assert_eq!(more, 16 - turns, "and what is there is not drawn again");
+        assert!(!s.show.opening() && s.show.progress().is_some_and(|p| p.0 == 0.0));
+        let [a, b, _] = s.show.pictures();
+        both.push([a.px.to_vec(), b.px.to_vec()]);
+    }
+    assert!(both[0] == both[1]);
+    // drawn at once they are the same
+    let mut store = world();
+    let mut s = Stage::new(&mut store, &f, &fonts);
+    let n = no(&s.app, "Dead West");
+    s.show.opens(&mut s.app, &f, &fonts, Scr::App(n), Hit::App(n));
+    s.show.sets_out(&s.app, &f, &fonts);
+    s.show.settle(&mut s.app);
+    let key = s.app.app(n).unwrap().key.clone();
+    let [a, ..] = s.show.pictures();
+    a.px.fill(0);
+    crate::show::still(&s.app, a, &f, &fonts, Scr::App(n), 0.0, false, Some(&key));
+    assert!(a.px[..] == both[0][0][..]);
+}
+
 #[test]
 fn only_what_moved_is_drawn_again() {
     let (f, fonts) = (Typography::load(), Fonts::load());
@@ -1852,7 +1899,8 @@ fn only_what_moved_is_drawn_again() {
     // a page that is there while its phone still goes on: the phone's own place and its key
     let n = no(&s.app, "Dead West");
     s.show.opens(&mut s.app, &f, &fonts, Scr::App(n), Hit::App(n));
-    s.go(200);
+    s.show.sets_out(&s.app, &f, &fonts);
+    s.go(220);
     s.go(16);
     let late = s.go(16);
     assert!(s.show.on_its_way() && late > 0 && late < 1000, "{late}");

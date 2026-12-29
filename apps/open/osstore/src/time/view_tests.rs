@@ -372,7 +372,10 @@ fn one_comes_in_through_the_black_and_goes_back_the_same_way() {
         let (mut steps, mut was) = (Vec::new(), copy(&p.glass));
         for _ in 0..120 {
             p.frame();
-            assert!(p.app.time.seen_of().contains(&0.0), "never both of them: {:?}", p.app.time.seen_of());
+            let [page, time] = p.app.time.seen_of();
+            assert!((page == 0.0) != (time == 0.0) && page + time >= 0.119, "never both of them, and never nothing: {page} {time}");
+            // (seen on the glass, not only counted: something in it is light)
+            assert!(p.glass.px.iter().any(|c| c & 255 > 0x14), "a picture that is only black");
             steps.push(apart(&p.glass, &was));
             was = copy(&p.glass);
             if !p.app.time.through() && !crate::goes_through_time(&p.app) {
@@ -630,5 +633,48 @@ fn what_a_frame_is_made_of() {
         });
         println!("at {at}, in {enter} ms: {}", took.join(", "));
     }
+    look::wear(look::Settings::default());
+}
+
+/// (The audit of 28 December: the other phones, the words and the wheel were gone in one picture as the box began to fall.) After a yes all but the phone that is put on goes with the box, a part in each picture.
+#[test]
+fn what_goes_after_a_yes_goes_with_the_box() {
+    let _look = look::hold_worn();
+    let mut p = Phone::new();
+    p.enter();
+    p.app.time.start(2);
+    p.go(2);
+    p.says_go_back();
+    let mut left = vec![1.0f32];
+    while p.app.time.view.fills.value == 0.0 {
+        p.frame();
+        left.push(p.app.time.stays());
+    }
+    assert!(left.windows(2).all(|w| w[1] <= w[0] + 1e-4 && w[0] - w[1] < 0.24), "{left:?}");
+    assert!(*left.last().unwrap() < 0.08, "{left:?}");
+    look::wear(look::Settings::default());
+}
+
+/// For the eye, every picture: TIME_FILM=DIR. In from the store, back to it, and a yes to an older phone.
+#[test]
+fn film_of_the_black() {
+    let Ok(dir) = std::env::var("TIME_FILM") else { return };
+    let _look = look::hold_worn();
+    let film = |p: &mut Phone, name: &str, n: usize| (0..n).for_each(|k| {
+        p.frame();
+        crate::shot(&p.glass, std::path::Path::new(&dir), &format!("{name}-{k:03}"));
+    });
+    let mut p = Phone::new();
+    p.tap(180.0, 756.0);
+    film(&mut p, "enters", 30);
+    p.rests();
+    while p.turns.ahead(&mut p.app, &p.f, &p.fonts) {}
+    p.tap(34.0, 66.0);
+    film(&mut p, "leaves", 30);
+    p.enter();
+    p.app.time.start(2);
+    p.go(2);
+    p.says_go_back();
+    film(&mut p, "yes", 70);
     look::wear(look::Settings::default());
 }

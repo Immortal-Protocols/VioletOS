@@ -1421,7 +1421,10 @@ impl<'a> Front<'a> {
 
     pub fn act(&mut self, f: &Typography, hit: Hit) -> Option<Ask> {
         fp::feel::haptic("tick");
-        self.changed();
+        // (to ask for a page changes nothing on this one: what was drawn of it since the touch is as it is)
+        if !matches!(hit, Hit::App(_) | Hit::Person(_) | Hit::Plus) {
+            self.changed();
+        }
         let app = self.shown().cloned();
         let entry = app.as_ref().and_then(|a| self.entry(a));
         match hit {

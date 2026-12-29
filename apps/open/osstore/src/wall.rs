@@ -54,9 +54,9 @@ impl Front {
 
 /// What of the phone stands together, under which word: the parts of what comes with it (violet::shop::worn) and those a change of somebody else's may name (tools/os_store.py `PARTS`). What is in none of them stands last.
 const TOGETHER: [(&str, &[&str]); 6] = [
-    ("Control center", &["control", "sliders"]),
+    ("Control center", &["control", "sliders", "behind"]),
     ("Icons", &["iconTheme"]),
-    ("Violet", &["violet", "button", "side", "talk", "sees", "work"]),
+    ("Violet", &["violet", "button", "side", "talk", "work"]),
     ("Keyboard and text", &["keyboard", "words", "textmenu", "lens"]),
     ("At the top", &["volume", "battery", "herword", "notifications"]),
     ("Pages", &["pages", "look", "home", "lock", KEY, violet::shop::bar::KEY]),

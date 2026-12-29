@@ -16,7 +16,7 @@ use violet::{
     keyboard::Keyboard,
     select::Field,
     shop::{
-        arrival::{self, Arrival, Goal},
+        arrival::{self, Arrival, Goal, Line},
         bar,
         page::{self, Card, Pen},
         parts::{self as p, Says, INK, SOFT, TW, TX, W, X},
@@ -122,6 +122,8 @@ pub enum Own {
     Both(u16),
     /// The second key on its way out, so far (0 to 1), with the line under it; and the line that comes under the key that stays.
     Turns(f32, [String; 2], String),
+    /// A line in the middle that is on its way from one thing it says to the next (`Line`).
+    Says(String, p::There),
 }
 
 pub type El = page::El<Hit, Own>;
@@ -213,9 +215,13 @@ pub struct App {
     pub fading: fp::parts::Fading<Hit>,
     pub press: Touch<Hit>,
     arrivals: HashMap<String, Arrival>,
+    /// The lines under those of a change's page, and the word in the corner of yours (`EDIT`).
+    lines: HashMap<String, Line>,
     rehearsed: bool,
     /// So many parts of Time Machine have been drawn where nobody saw it.
     timed: usize,
+    /// A page is drawn as it is in the picture in which it comes in (`draw_coming`).
+    begins: bool,
     /// The touch that came last did nothing but press one of them.
     pub quiet: bool,
     down: Option<Down>,
@@ -270,6 +276,7 @@ struct Making {
 /// the one at the foot of what one made, and Time Machine's.
 const AGAIN: &str = "again";
 const YOURS: &str = "yours";
+const EDIT: &str = "edit";
 const TIME: &str = "time";
 
 /// What the second key on the page of `repo` is about.
@@ -333,8 +340,10 @@ impl App {
             fading: Default::default(),
             press: Touch::default(),
             arrivals: HashMap::new(),
+            lines: HashMap::new(),
             rehearsed: false,
             timed: 0,
+            begins: false,
             quiet: false,
             down: None,
             loading: index.items.is_empty(),
@@ -801,13 +810,16 @@ impl App {
             if one <= 0.0 || one >= 1.0 {
                 // (as long as the second key is still there, so is what stood under it)
                 let was = self.leaf(item).filter(|_| one <= 0.0 && ships::came(&item.repo) && self.on(item)).map(|l| l.two[1].clone());
-                page.say(SAYS, &was.unwrap_or_else(|| self.under(item)));
+                match was {
+                    Some(was) => page.say(SAYS, &was),
+                    None => self.says(page, item),
+                }
             }
             return;
         } else if let Some(n) = self.own_of(item).filter(|_| !self.job.going() && !matches!(self.job.state, State::Restart | State::Leaving)) {
             page.key(p::GAP, "Remove", "", false, Some(Hit::Remove(n)));
         }
-        page.say(SAYS, &self.under(item));
+        self.says(page, item);
         if self.job.state == State::Restart && self.job.of(&item.repo) {
             self.note(page, f);
         }
@@ -820,6 +832,25 @@ impl App {
         }
     }
 
+    /// The line under that key, as it stands now.
+    fn says(&self, page: &mut Page, item: &Item) {
+        match self.lines.get(&item.repo).map(Line::seen) {
+            Some((words, there)) if there != p::There::WHOLE => {
+                page.add(SAYS, 20.0, El::Own(Own::Says(words.into(), there)), None);
+            }
+            // (what it is to say from now on it says from the next picture on, as the key does: not once before the old words go)
+            Some((words, _)) if !self.still => page.say(SAYS, words),
+            _ => page.say(SAYS, &self.under(item)),
+        }
+    }
+    /// What those on a page are to say; None: at once, for something else moves there.
+    fn lines_of(&self, scr: Scr) -> Option<(String, String, bool)> {
+        match scr {
+            Scr::Item(i) => self.item(i).map(|item| (item.repo.clone(), self.under(item), self.leaf(item).is_some_and(|l| ships::came(&item.repo) && (l.one.moving() || l.was != l.one.value)))),
+            Scr::Page => Some((EDIT.into(), if self.goal_yours().1 { "Edit".into() } else { String::new() }, false)),
+            _ => None,
+        }
+    }
     /// A key that fetches something, as it stands now: on its way there, if its page is or was open.
     fn arrival(&self, about: &str, goal: &Goal) -> Arrival {
         self.arrivals.get(about).cloned().unwrap_or_else(|| first(about, goal))
@@ -845,6 +876,9 @@ impl App {
             let new = first(&about, &goal);
             self.arrivals.entry(about).and_modify(|a| a.again(&goal)).or_insert(new);
         }
+        if let Some((about, says, _)) = self.lines_of(scr) {
+            self.lines.insert(about, Line::stands(says));
+        }
     }
     /// One frame of them and of the keys under a finger. True while something of it moves.
     pub fn flow(&mut self, now: Instant) -> bool {
@@ -858,6 +892,10 @@ impl App {
             if arrival.arrived() {
                 fp::feel::haptic("success");
             }
+        }
+        if let Some((about, says, at_once)) = self.lines_of(self.scr()) {
+            let line = self.lines.entry(about).or_insert_with(|| Line::stands(says.clone()));
+            moves |= line.go(&says, now, self.still || at_once);
         }
         if let (Scr::Working, Some(m)) = (self.scr(), self.making.get_mut()) {
             let dt = now.saturating_duration_since(std::mem::replace(&mut m.at, now)).as_secs_f32();
@@ -1383,8 +1421,10 @@ impl App {
             page.text(f, if self.sheet.shots.len() > 1 { 24.0 } else { 14.0 }, &self.sheet.text);
         }
         let (goal, on) = self.goal_yours();
-        if on {
-            page.word = Some(page::Word { text: "Edit", dark: false, off: self.keeping.is_some(), hit: Hit::Edit });
+        // (it goes and comes back with what the key says)
+        let (word, there) = self.lines.get(EDIT).map_or((if on { "Edit" } else { "" }, 1.0), |l| (l.seen().0, l.seen().1.seen));
+        if !word.is_empty() {
+            page.word = Some(page::Word { text: "Edit", dark: false, off: !on || self.keeping.is_some(), hit: Hit::Edit, there });
         }
         // (it goes from here into the store: its pictures stay as they are)
         page.foot = Some((El::Arrival(Box::new(self.arrival(YOURS, &goal)), Hit::Do), on.then_some(Hit::Do)));
@@ -1411,7 +1451,7 @@ impl App {
 
 impl App {
     pub fn t(&self) -> f64 {
-        if self.still { 0.0 } else { self.since.elapsed().as_secs_f64() }
+        if self.still || self.begins { 0.0 } else { self.since.elapsed().as_secs_f64() }
     }
 
     pub fn draw(&self, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
@@ -1433,6 +1473,45 @@ impl App {
     /// The same with nothing on it under a finger.
     pub fn draw_at_rest(&self, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         self.draw_scr(cv, f, fonts, self.scr(), self.list_ref().shown(), false);
+    }
+    /// The page a finger that is down would open, as soon as all of its pictures are there: it is drawn before that lifts (turns.rs `prepares`).
+    pub fn leads_to(&self) -> Option<Scr> {
+        let to = match self.pressed? {
+            Hit::Item(i) => Scr::Item(i),
+            Hit::Person(i) => Scr::Person(i),
+            Hit::Board => Scr::Board,
+            Hit::Plus => Scr::Add,
+            _ => return None,
+        };
+        (self.has_of(to) == self.pictures_of(to).len()).then_some(to)
+    }
+    /// The pictures on that page as it comes in, and how many of them are there.
+    fn pictures_of(&self, scr: Scr) -> Vec<String> {
+        let Scr::Item(i) = scr else { return self.pictures(scr) };
+        let Some(item) = self.item(i) else { return Vec::new() };
+        let leaf = self.new_leaf(item);
+        if leaf.seam.is_none() && leaf.wide <= page::ONE {
+            return item.pictures().into_iter().take(1).filter(|p| !p.is_empty()).collect();
+        }
+        leaf.seam.filter(Seam::there).map(|s| s.yours).into_iter().chain([Self::theirs(item)]).collect()
+    }
+    pub fn has_of(&self, scr: Scr) -> usize {
+        self.pictures_of(scr).iter().filter(|p| self.pics.contains_key(*p)).count()
+    }
+    /// That page as it is when it comes in, before it is opened: at its top, its signs still to be drawn, and no finger on it. Nothing is another for that.
+    pub fn draw_coming(&mut self, cv: &mut Canvas, f: &Typography, fonts: &Fonts, scr: Scr) {
+        let leaf = if let Scr::Item(i) = scr { self.item(i).map(|item| self.new_leaf(item)) } else { None };
+        let turn = self.turn;
+        if scr != Scr::Full {
+            self.turn.set(0.0);
+        }
+        self.stack.push(Over { scr, scroll: Scroller::new(800.0, 0.0), leaf });
+        self.stands(scr);
+        self.begins = true;
+        self.draw_scr(cv, f, fonts, scr, 0.0, false);
+        self.begins = false;
+        self.stack.pop();
+        self.turn = turn;
     }
     /// The page under the one in front, and how far down it is.
     pub fn below(&self) -> Option<(Scr, f32)> {
@@ -1621,6 +1700,7 @@ impl App {
             match &q.el {
                 // (all that is under it closes up)
                 El::Own(Own::Turns(..)) => out.push(st::rect(0.0, q.y - off - 12.0, 360.0, 800.0)),
+                El::Own(Own::Says(..)) => out.push(st::rect(0.0, q.y - off - 6.0, 360.0, 32.0)),
                 El::Own(Own::Both(i)) if self.both_move(*i) => out.push(page::room([q.x, q.y - off, q.w, q.h])),
                 _ => {}
             }
@@ -1652,6 +1732,10 @@ impl App {
                 }
             }
             Own::Turns(one, two, then) => turns(cv, f, [x, y], *one, two, then),
+            Own::Says(words, there) => {
+                let words = f.fit(p::body(), words, w);
+                p::clear(cv, f, p::body(), &words, fp::snap(180.0 - f.width(p::body(), &words) / 2.0), y, p::SOFT, *there);
+            }
             yours => edit::draw(cv, f, yours, [x, y, w, h], down, pressed, t),
         }
     }
@@ -1711,6 +1795,10 @@ impl App {
                 return self.act(f, hit?);
             }
             let ask = self.touch_page(f, kind, x, y, t_us, now);
+            if self.chooses() {
+                // (over the card the page scrolls, and nothing on it is pressed: a touch beside a card only closes that)
+                self.lets_go();
+            }
             self.touched_front(f, kind, ask.is_none());
             return ask;
         }

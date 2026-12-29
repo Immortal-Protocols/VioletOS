@@ -52,11 +52,11 @@ const PARTS: [Part; 19] = [
     Part { at: "own.pages/", key: "pages", category: 0, came: "home", back: ("Your pages are white again", "look"), asks: "Make my own page colours out of NAME and change this: ", dark: false, seen_in: "" },
     Part { at: "own.sliders/", key: "sliders", category: 1, came: "own.sliders/weight.png", back: ("Your sliders swing again", "pill"), asks: "Change how my sliders move. Start from NAME and change this: ", dark: true, seen_in: "" },
     Part { at: "own.battery/", key: "battery", category: 0, came: "home", back: ("Your battery is back", "look"), asks: "Make my own battery sign out of NAME and change this: ", dark: false, seen_in: "" },
-    Part { at: "own.sees/", key: "sees", category: 1, came: "own.sees/focus.png", back: ("Pages blur again", "motion"), asks: "Change what a page does when you look at it. Start from NAME and change this: ", dark: false, seen_in: "" },
+    Part { at: "own.behind/", key: "behind", category: 1, came: "own.control/hill.png", back: ("Pages stay sharp again", "motion"), asks: "Change what a page does while something is over it. Start from NAME and change this: ", dark: false, seen_in: "" },
     Part { at: "own.word/", key: "herword", category: 0, came: "own.side/called.png", back: ("Your word is first again", "words"), asks: "Change how your word stands at the top. Start from NAME and change this: ", dark: true, seen_in: "" },
     Part { at: "own.work/", key: "work", category: 1, came: "own.work/ring.png", back: ("Violet works as a ring again", "round"), asks: "Change what I see while you make an app. Start from NAME and change this: ", dark: false, seen_in: "" },
     Part { at: "own.lens/", key: "lens", category: 0, came: "own.lens/glass.png", back: ("Your glass is back", "lens"), asks: "Change what stands over my finger in a text. Start from NAME and change this: ", dark: false, seen_in: "faceplate-notes" },
-    Part { at: "own.talk/", key: "talk", category: 0, came: "own.talk/left.png", back: ("Words begin at the left", "letters"), asks: "Change how your words stand while we talk. Start from NAME and change this: ", dark: true, seen_in: "" },
+    Part { at: "own.talk/", key: "talk", category: 0, came: "own.talk/middle.png", back: ("Words stand in the middle", "letters"), asks: "Change how your words stand while we talk. Start from NAME and change this: ", dark: true, seen_in: "" },
     Part { at: "own.store/", key: "osfront", category: 0, came: "own.store/all.png", back: ("Your store is back", "system"), asks: "Change the first page of my OS Store. Start from NAME and change this: ", dark: false, seen_in: "osstore" },
     Part { at: "own.button/", key: "button", category: 0, came: "own.button/plain.png", back: ("Violet\u{2019}s button is plain again", "round"), asks: "Change the button you sit in on Home. Start from NAME and change this: ", dark: false, seen_in: "" },
     Part { at: "own.words/", key: "words", category: 0, came: "own.words/plain.png", back: ("Words are plain again", "letters"), asks: "Change the words over my keyboard. Start from NAME and change this: ", dark: false, seen_in: "faceplate-notes" },
@@ -67,6 +67,11 @@ fn parts() -> impl Iterator<Item = &'static Part> {
     PARTS.iter().filter(|p| worn::parts().any(|w| w.0 == p.key))
 }
 const ICONS: usize = 0;
+/// Her button (it is there with each of its looks but the plain one: look.rs `violet_stands`), and whether she stands there without one.
+const BUTTON: &str = "button";
+fn at_thumb(form: Form) -> bool {
+    (form.key, form.value) == ("violet", "thumb")
+}
 
 /// The line in the middle of the phone, its drop too.
 const MIDDLE: [f32; 2] = [0.5; 2];
@@ -99,27 +104,31 @@ const KEYS: i64 = 1_798_452_000;
 const LIKED: i64 = 1_798_455_600;
 /// Ten more ways, that evening (version 27): five buttons in her light, three keyboards, two bars of the App Store; no two alike beside each other.
 const EVENING: i64 = 1_798_480_800;
-const ALL: [One; 38] = [
-    One { part: 16, id: "glow", name: "Soft light", line: "Violet as soft light alone", text: "Of Violet\u{2019}s ring you see the light, and only a little of its dust. It goes round in the black button at the foot of Home, if you have At your thumb. Touch the button and it gets brighter.", sign: "round", made: EVENING + 9, cut: [0.0, 0.5] },
-    One { part: 6, id: "close", name: "Close keys", line: "Large keys, a hair apart", text: "The keys of the keyboard are as large as there is room for and lie a hair apart, like one slab. Touch the text of a note to see them.", sign: "keyboard", made: EVENING + 8, cut: MIDDLE },
+/// And that night (version 28): four things her button can be. (Soft light, a sixth way for its light, was here for an evening: "that looks weird", the owner.)
+const NIGHT: i64 = 1_798_491_600;
+const ALL: [One; 40] = [
+    One { part: 16, id: "drop", name: "A drop", line: "Black on the glass\u{2019}s edge", text: "Violet\u{2019}s button is a drop of black that stands on the lower edge of the glass, and her ring lights it. Touch it: it swells, lets go of the edge and opens. As it closes it flows back. It stands at the foot of Home.", sign: "round", made: NIGHT + 3, cut: [0.0, 0.5] },
+    One { part: 16, id: "bare", name: "Only Violet", line: "Her ring, and no button", text: "There is no button any more, only Violet\u{2019}s ring on your page, black by day and white in the dark. Touch her, and the black fills her ring and opens. She stands at the foot of Home.", sign: "round", made: NIGHT + 2, cut: [0.0, 0.5] },
+    One { part: 16, id: "tile", name: "A small tile", line: "As flat as your other tiles", text: "Violet sits in a small tile, in the tone of your other tiles and with a gap round it as between them. Touch it, and it turns black and opens. It stands at the foot of Home.", sign: "round", made: NIGHT + 1, cut: [0.0, 0.5] },
+    One { part: 16, id: "hole", name: "A hole", line: "Violet, deep in your page", text: "The page is cut open: you see how thick it is, and Violet deep down in it. Touch her and she comes up. It is at the foot of Home.", sign: "round", made: NIGHT + 0, cut: [0.0, 0.5] },
     One { part: 6, id: "black", name: "Black keys", line: "White letters on black", text: "The keys of the keyboard are black and their letters white, by day and at night. Touch the text of a note to see them.", sign: "keyboard", made: EVENING + 7, cut: MIDDLE },
-    One { part: 16, id: "turn", name: "Once round", line: "A light runs round the edge", text: "A light runs along the edge of Violet\u{2019}s button, once round in five seconds, and gets less behind it. Touch the button and all of the edge is lit. You see it at the foot of Home, if you have At your thumb.", sign: "round", made: EVENING + 6, cut: [0.0, 0.5] },
-    One { part: 16, id: "brim", name: "Black inside", line: "Light outside Violet\u{2019}s ring", text: "Violet\u{2019}s ring is where the light begins: inside it the button is black, outside it is lit, up to its edge. You see it at the foot of Home, if you have At your thumb.", sign: "round", made: EVENING + 5, cut: [0.0, 0.5] },
+    One { part: 16, id: "turn", name: "Once round", line: "A light runs round the edge", text: "A light runs along the edge of Violet\u{2019}s button, once round in five seconds, and gets less behind it. Touch the button and all of the edge is lit. It stands at the foot of Home.", sign: "round", made: EVENING + 6, cut: [0.0, 0.5] },
+    One { part: 16, id: "brim", name: "Black inside", line: "Light outside Violet\u{2019}s ring", text: "Violet\u{2019}s ring is where the light begins: inside it the button is black, outside it is lit, up to its edge. It stands at the foot of Home.", sign: "round", made: EVENING + 5, cut: [0.0, 0.5] },
     One { part: 18, id: "ink", name: "Black bar", line: "The App Store bar, black", text: "The bar at the foot of the App Store is as black as a key, with the kind you are in on white. In the dark it is white.", sign: "look", made: EVENING + 4, cut: MIDDLE },
     One { part: 6, id: "open", name: "Open letters", line: "Letters without boxes", text: "The letters of the keyboard stand on plain grey with no box round them. Only the space bar and the keys beside it have one. Touch the text of a note to see them.", sign: "keyboard", made: EVENING + 3, cut: MIDDLE },
-    One { part: 16, id: "across", name: "Far side", line: "Light lands across from her", text: "Violet\u{2019}s light goes through the button, lands on the edge across from it, and goes round there as she turns. You see it at the foot of Home, if you have At your thumb.", sign: "round", made: EVENING + 2, cut: [0.0, 0.5] },
+    One { part: 16, id: "across", name: "Far side", line: "Light lands across from her", text: "Violet\u{2019}s light goes through the button, lands on the edge across from it, and goes round there as she turns. It stands at the foot of Home.", sign: "round", made: EVENING + 2, cut: [0.0, 0.5] },
     One { part: 18, id: "bare", name: "No bar", line: "Words at its foot, no bar", text: "At the foot of the App Store the words stand on the page itself, and only the kind you are in lies in black. A finger takes that along from word to word.", sign: "look", made: EVENING + 1, cut: MIDDLE },
-    One { part: 16, id: "day", name: "Grey by day", line: "A light grey button", text: "On light pages Violet\u{2019}s button is grey, her ring is black, and her light on it is white. On dark pages it is dark, and she is white. You see it at the foot of Home, if you have At your thumb.", sign: "round", made: EVENING, cut: [0.0, 0.5] },
+    One { part: 16, id: "day", name: "Grey by day", line: "A light grey button", text: "On light pages Violet\u{2019}s button is grey, her ring is black, and her light on it is white. On dark pages it is dark, and she is white. It stands at the foot of Home.", sign: "round", made: EVENING, cut: [0.0, 0.5] },
     One { part: 1, id: "wave", name: "Wave", line: "Control center, a wide wave", text: "The control center from side to side, and its lower edge one wide wave that runs out level at both sides. All that stands in it is as you know it.", sign: "pill", made: LIKED + 17, cut: MIDDLE },
     One { part: 7, id: "ivory", name: "Ivory", line: "Warm, light pages", text: "Pages in ivory and boxes a shade lighter, on Home and in every app. In the dark everything stays black, and in the morning it is ivory again.", sign: "look", made: LIKED + 16, cut: MIDDLE },
     One { part: 12, id: "flower", name: "Flower", line: "A hand-drawn flower grows", text: "While Violet makes an app for you a seed goes to work, drawn by hand: it peeps out, looks round, jumps up, stretches its leaves and holds its breath. When your app is done it bursts into bloom. You see it on Home, at the top and on her page.", sign: "sprout", made: LIKED + 15, cut: [0.0, 0.5] },
     One { part: 12, id: "blossom", name: "Blossom", line: "A hand-drawn bud opens", text: "While Violet makes an app for you a bud opens, drawn by hand, and turns its face to you. In full bloom your app is done. You see it on Home, at the top and on her page.", sign: "sprout", made: LIKED + 14, cut: [0.0, 0.5] },
     One { part: 12, id: "dots", name: "Dots", line: "Dots draw your new app", text: "While Violet makes an app for you the dots leave her ring one by one and set down as the outline of the app. How far that is closed is how far she is.", sign: "dots", made: LIKED + 13, cut: [0.0, 0.5] },
-    One { part: 14, id: "middle", name: "In the middle", line: "Talk with centered words", text: "While you talk to Violet every line stands in the middle of the screen, and glides a little as the next word comes.", sign: "letters", made: LIKED + 12, cut: [0.0, 0.5] },
-    One { part: 10, id: "shade", name: "A shade", line: "The page darkens, no blur", text: "When Violet begins to listen, or looks at a page, the page gets a little darker for a moment. It is not blurred.", sign: "motion", made: LIKED + 11, cut: MIDDLE },
+    One { part: 14, id: "column", name: "At the left", line: "Words that stand still", text: "While you talk to Violet every line begins at the left and stays where it is. Up to nine lines are there at once, and the first ones go up.", sign: "letters", made: LIKED + 12, cut: [0.0, 0.5] },
+    One { part: 10, id: "focus", name: "Out of focus", line: "The page behind blurs", text: "Pull down the control center, and the page behind it goes out of focus under a grey veil, as far as you pull. When Violet begins to listen, or looks at a page, that is out of focus for a moment.", sign: "motion", made: LIKED + 11, cut: MIDDLE },
     One { part: 11, id: "ring", name: "Ring first", line: "Violet\u{2019}s ring, then her word", text: "At the top Violet\u{2019}s ring stands before the camera and her word behind it: Listening, Thinking, Building.", sign: "round", made: LIKED + 10, cut: [0.0, 0.5] },
     One { part: 13, id: "letter", name: "Plain lens", line: "Large letters, no glass", text: "Move an end of marked text, and the words under your finger stand over it, large, on plain grey and not under glass. Touch a word twice, then pull a black dot.", sign: "lens", made: LIKED + 9, cut: [0.0, 0.5] },
-    One { part: 16, id: "lit", name: "Her own light", line: "Violet lights her button", text: "Violet\u{2019}s ring lights the black button it sits in, and the light goes round with it. You see it at the foot of Home, if you have At your thumb. Touch the button and it gets brighter.", sign: "round", made: LIKED + 8, cut: [0.0, 0.5] },
+    One { part: 16, id: "lit", name: "Her own light", line: "Violet lights her button", text: "Violet\u{2019}s ring lights the black button it sits in, and the light goes round with it. It stands at the foot of Home. Touch the button and it gets brighter.", sign: "round", made: LIKED + 8, cut: [0.0, 0.5] },
     One { part: 8, id: "firm", name: "Firm sliders", line: "Sliders that do not swing", text: "Volume, brightness and every other slider go where you leave them and stand there. At their ends they stop, and nothing gives.", sign: "pill", made: LIKED + 2, cut: MIDDLE },
     One { part: 9, id: "both", name: "Small bolt", line: "Number stays while charging", text: "The battery keeps its number while it charges, with a small bolt beside it.", sign: "look", made: LIKED + 1, cut: [0.0, 0.5] },
     One { part: 9, id: "plain", name: "Plain battery", line: "No number in it", text: "The battery at the top without its number. How full it is you still see, and while it charges the bolt is there as ever.", sign: "look", made: LIKED, cut: [0.0, 0.5] },
@@ -143,7 +152,7 @@ const MAKER: &str = "Leanderlorenzo";
 
 /// Their pictures, drawn by the applications themselves, 408 by 907, dot for dot what a page shows (tools/osstore_pictures.py). What is in `stand-in` is drawn on the canvas,
 /// until an application can.
-const PICTURES: [(&str, &[u8]); 53] = [
+const PICTURES: [(&str, &[u8]); 54] = [
     ("home", include_bytes!("ships/home.png")),
     ("icons/loop.png", include_bytes!("ships/loop.png")),
     ("icons/crayon.png", include_bytes!("ships/crayon.png")),
@@ -164,7 +173,6 @@ const PICTURES: [(&str, &[u8]); 53] = [
     ("own.volume/card.png", include_bytes!("ships/volcard.png")),
     ("own.keys/own.png", include_bytes!("ships/ownkeys.png")),
     ("own.keys/round.png", include_bytes!("ships/roundkeys.png")),
-    ("own.keys/close.png", include_bytes!("ships/closekeys.png")),
     ("own.keys/open.png", include_bytes!("ships/openkeys.png")),
     ("own.keys/black.png", include_bytes!("ships/blackkeys.png")),
     ("own.pages/ivory.png", include_bytes!("ships/ivory.png")),
@@ -172,8 +180,7 @@ const PICTURES: [(&str, &[u8]); 53] = [
     ("own.sliders/firm.png", include_bytes!("ships/firm.png")),
     ("own.battery/plain.png", include_bytes!("ships/plain.png")),
     ("own.battery/both.png", include_bytes!("ships/both.png")),
-    ("own.sees/focus.png", include_bytes!("ships/focus.png")),
-    ("own.sees/shade.png", include_bytes!("ships/shade.png")),
+    ("own.behind/focus.png", include_bytes!("ships/focus.png")),
     ("own.word/ring.png", include_bytes!("ships/ringfirst.png")),
     ("own.work/ring.png", include_bytes!("ships/ring.png")),
     ("own.work/flower.png", include_bytes!("ships/flower.png")),
@@ -181,7 +188,7 @@ const PICTURES: [(&str, &[u8]); 53] = [
     ("own.work/dots.png", include_bytes!("ships/dots.png")),
     ("own.lens/glass.png", include_bytes!("ships/glass.png")),
     ("own.lens/letter.png", include_bytes!("ships/letter.png")),
-    ("own.talk/left.png", include_bytes!("ships/left.png")),
+    ("own.talk/column.png", include_bytes!("ships/left.png")),
     ("own.talk/middle.png", include_bytes!("ships/middle.png")),
     ("own.bar/grey.png", include_bytes!("ships/bargrey.png")),
     ("own.bar/ink.png", include_bytes!("ships/barink.png")),
@@ -191,7 +198,10 @@ const PICTURES: [(&str, &[u8]); 53] = [
     ("own.store/parts.png", include_bytes!("ships/storeparts.png")),
     ("own.button/plain.png", include_bytes!("ships/plainbutton.png")),
     ("own.button/lit.png", include_bytes!("ships/litbutton.png")),
-    ("own.button/glow.png", include_bytes!("ships/glowbutton.png")),
+    ("own.button/drop.png", include_bytes!("ships/dropbutton.png")),
+    ("own.button/bare.png", include_bytes!("ships/barebutton.png")),
+    ("own.button/tile.png", include_bytes!("ships/tilebutton.png")),
+    ("own.button/hole.png", include_bytes!("ships/holebutton.png")),
     ("own.button/brim.png", include_bytes!("ships/brimbutton.png")),
     ("own.button/across.png", include_bytes!("ships/acrossbutton.png")),
     ("own.button/turn.png", include_bytes!("ships/turnbutton.png")),
@@ -260,9 +270,9 @@ fn usual() -> Form {
 pub fn icons(at: &str) -> bool {
     at.starts_with(PARTS[ICONS].at)
 }
-/// What the store had once and the phone has no more: what grew while Violet made something. (27 December, the owner, of the plant: "not needed"; 28 December, of the text menu as a liquid: "not a fan of". Whoever has that on gets the phone's own back: faceplate/look.rs `WITHDRAWN`. And clear pages: nothing is out of focus where a page ends any more, on any phone, so it was no other form.)
+/// What the store had once and the phone has no more: what grew while Violet made something. (27 December, the owner, of the plant: "not needed"; 28 December, of the text menu as a liquid: "not a fan of". Whoever has that on gets the phone's own back: faceplate/look.rs `WITHDRAWN`. And clear pages: nothing is out of focus where a page ends any more, on any phone, so it was no other form. And what a page did as Violet looked at it: it got a shade darker for whoever wanted that, and does so on every phone now.)
 pub fn gone(repo: &str) -> bool {
-    repo.starts_with("own.makes/") || matches!(repo, "own.text/liquid" | "own.edges/clear")
+    repo.starts_with("own.makes/") || repo.starts_with("own.sees/") || matches!(repo, "own.text/liquid" | "own.edges/clear")
 }
 /// What puts the one at this address on.
 pub fn form(repo: &str) -> Option<Form> {
@@ -369,7 +379,12 @@ pub fn kept(tried: Option<&Tried>) -> Vec<Kept> {
 /// came with. None: that is Home as it looks now (an icon set, with whatever else changes how Home looks).
 pub fn shown(repo: &str, tried: Option<&Tried>) -> Option<String> {
     let part = part_of(repo).filter(|p| p.came != "home")?;
-    let now = on(tried).find(|f| f.key == part.key).and_then(of_form).map(|o| format!("{}.png", o.at().repo));
+    let now = on(tried).find(|f| f.key == part.key).and_then(of_form);
+    // (nobody has a plain button who has not got her at the thumb: there is none, and it is Home as it looks now)
+    if part.key == BUTTON && now.is_none_or(One::came) && !on(tried).any(at_thumb) {
+        return None;
+    }
+    let now = now.map(|o| format!("{}.png", o.at().repo));
     Some(now.unwrap_or_else(|| part.came.into()))
 }
 
@@ -411,6 +426,8 @@ fn told(form: Form, was: Form, off: bool) -> Option<Word> {
     };
     let back = match old {
         Some(o) => Say::note(&format!("{} is back", o.name), "").sign(&o.sign()),
+        // (her button goes with its look, where she was not there before)
+        None if form.key == BUTTON && !Form::on("violet").is_some_and(at_thumb) => Say::note("Violet\u{2019}s button is gone", "").sign("round"),
         None => PARTS.iter().find(|p| p.key == form.key).map(|p| Say::note(p.back.0, "").sign(p.back.1))?,
     };
     (form != was).then_some(Word::Put { before: was, said, back })

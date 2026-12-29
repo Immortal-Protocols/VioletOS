@@ -346,7 +346,9 @@ fn what_goes_into_the_store_says_so_at_the_foot_of_its_page() {
     let mut drawn = 0;
     for _ in 0..120 {
         let parts = s.go(1);
-        assert!(parts.iter().all(|r| r.y0 >= (page::FOOT_KEY * 2.0) as i32 - 24), "{parts:?}");
+        // (and as it begins Edit in the corner, which goes with it)
+        let corner = |r: &Rect| r.x0 > 500 && r.y1 <= 210;
+        assert!(parts.iter().all(|r| r.y0 >= (page::FOOT_KEY * 2.0) as i32 - 24 || corner(r)), "{parts:?}");
         drawn += usize::from(!parts.is_empty());
         assert!(s.cv.px[..] == s.whole().px[..]);
     }
@@ -691,8 +693,8 @@ fn the_clock_in_time_machines_key_draws_itself_once_and_rests() {
     assert!(at(0.3).1.contains(sign.x0 + 20, sign.y0 + 20) && at(6.0).1.is_empty(), "drawn again while it moves, and not after that");
     let rests = at(6.0).0;
     assert!(rests.px[..] == at(9.0).0.px[..]);
-    let lit: Vec<i32> = (40..540).filter(|x| (sign.y0 - 4..sign.y1 + 4).any(|y| rests.get(*x, y) & 255 > 100)).collect();
-    let (a, b) = (lit[0] - 24, 552 - lit[lit.len() - 1]);
+    let lit: Vec<i32> = (40..544).filter(|x| (sign.y0 - 4..sign.y1 + 4).any(|y| rests.get(*x, y) & 255 > 100)).collect();
+    let (a, b) = (lit[0] - 24, 560 - lit[lit.len() - 1]);
     assert!((a - b).abs() <= 3, "in the middle: {a} and {b} from its ends");
     violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
 }
@@ -1407,4 +1409,67 @@ fn a_keyboard_that_is_here_is_used_and_removed() {
     assert_eq!(keys(&app, &f).iter().map(|k| k.0.as_str()).collect::<Vec<_>>(), ["Install", "Try"]);
     violet::device::answers(None);
     look::wear(look::Settings::default());
+}
+
+/// (The audit of 28 December: "Your Mac builds it" was "Asking your Mac" in the next picture, under a key whose word went out of focus and came back.) The line under the key goes and comes with the key's word, and nothing else of the page
+/// is drawn for it.
+#[test]
+fn the_line_under_the_key_changes_as_its_word_does() {
+    let _look = violet::faceplate::look::hold_worn();
+    let (f, fonts) = (Typography::load(), Fonts::load());
+    let film = std::env::var("LINE_FILM").ok();
+    let mut s = Stage::new(&f, &fonts, |a| a.open(&f, Scr::Item(0)));
+    let mut n = 0;
+    let line = |s: &Stage| s.app.lines["ann/Snow"].seen().1.seen;
+    let words = |s: &Stage| s.app.lines["ann/Snow"].seen().0.to_string();
+    for (state, message, says) in [(State::Asked, "", "Asking your Mac"), (State::Working, "Building the apps", "Building the apps"), (State::Working, "Putting it together", "Putting it together"), (State::Restart, "", "One restart, and it is there")] {
+        s.job(state, "install", "ann/Snow", 30);
+        s.app.job.message = message.into();
+        let (mut was, mut last, mut empty) = (words(&s), 1.0, 0);
+        for _ in 0..30 {
+            s.go(1);
+            let (now, there) = (words(&s), line(&s));
+            assert!((there - last).abs() < 0.42, "{says}: {last} to {there}");
+            assert!(now == was || last < 0.3 && there < 0.5, "{was} to {now}: {last} to {there}");
+            empty += usize::from(there < 0.08);
+            (was, last) = (now, there);
+            if let Some(dir) = &film {
+                crate::shot(&s.cv, std::path::Path::new(dir), &format!("line-{n:03}"));
+                n += 1;
+            }
+        }
+        assert_eq!((was.as_str(), last), (says, 1.0));
+        assert!(empty <= 2, "{says}: {empty}");
+        assert!(s.cv.px[..] == s.whole().px[..], "{says}: what was drawn again is what the page is");
+    }
+    // a page that comes up says what is so, at once
+    s.app.stack.pop();
+    s.app.open(&f, Scr::Item(0));
+    s.app.stands(Scr::Item(0));
+    assert_eq!((words(&s).as_str(), line(&s)), ("One restart, and it is there", 1.0));
+}
+
+/// And so does the word in the corner of what is yours: it goes as it is added, and is no key any more from then on.
+#[test]
+fn edit_goes_with_the_key() {
+    let _look = violet::faceplate::look::hold_worn();
+    let (f, fonts) = (Typography::load(), Fonts::load());
+    let mut s = Stage::new(&f, &fonts, |a| {
+        a.job.page = Some(Default::default());
+        a.sheet.name = "Snow".into();
+        a.open(&f, Scr::Page);
+    });
+    let word = |s: &Stage| s.app.page(&f, Scr::Page).word.map(|w| (w.there, w.off));
+    assert_eq!(word(&s), Some((1.0, false)));
+    s.app.goes = true;
+    let mut last = 1.0;
+    for _ in 0..40 {
+        s.go(1);
+        let now = word(&s);
+        assert!(now.is_none_or(|w| w.1), "nobody can edit what goes");
+        let there = now.map_or(0.0, |w| w.0);
+        assert!(there <= last && last - there < 0.42, "{last} {there}");
+        last = there;
+    }
+    assert!(word(&s).is_none() && s.cv.px[..] == s.whole().px[..]);
 }

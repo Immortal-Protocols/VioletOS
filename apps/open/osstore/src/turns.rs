@@ -8,12 +8,16 @@ use violet::{
     device::{TOUCH_DOWN, TOUCH_MOVE},
     faceplate::{self as fp, Typography, SCALE},
     keyboard,
-    shop::pages::{Pages, Swipe},
+    shop::{pages::{Pages, Swipe}, ready::Ready},
     Canvas, Fonts,
 };
 
 /// All that says how the page under the one in front looks: which it is, how far down, as of when, in which light.
 type Under = (usize, i32, u32, bool);
+/// And one that is opened, as it comes in: which, as of when, in which light, and how many of its pictures are there.
+type Comes = (Scr, u32, bool, usize);
+/// It is drawn in so many bands, a part of the glass each.
+const BANDS: i32 = 16;
 
 pub struct Turns {
     pub pages: Pages<Under>,
@@ -22,6 +26,12 @@ pub struct Turns {
     /// How far down the page that will be there in the end is on its picture; and where the one on its way was shown last.
     off: f32,
     shown: Option<f32>,
+    /// What of a page that is opened is on `pages.top` already: from the touch on, a part whenever there is time (`prepares`).
+    made: Ready<Comes>,
+    /// Which one is to come in as soon as all of it is there, and whether what is on the glass is kept as the page under it.
+    coming: Option<(Scr, bool)>,
+    /// The one that came in last, as of when it was drawn: it need not be drawn again where it stands, as long as nothing is another.
+    came: Option<u32>,
 }
 
 /// What a finger does.
@@ -35,7 +45,59 @@ pub struct Touched {
 
 impl Turns {
     pub fn begin() -> Turns {
-        Turns { pages: Pages::begin(), asof: 0, off: 0.0, shown: None }
+        Turns { pages: Pages::begin(), asof: 0, off: 0.0, shown: None, made: Ready::in_bands(BANDS), coming: None, came: None }
+    }
+
+    // ------------------------------------------------------------ a page that opens
+
+    /// (Drawn all at once as the finger lifted, with the glass copied beside it, a page held the loop for 70 ms between the first and the second picture of its way, each time. The owner's phone, 28 December.)
+    ///
+    /// A part more of `to`, as it comes in. False: all of it is there.
+    pub fn prepares(&mut self, app: &mut App, f: &Typography, fonts: &Fonts, to: Scr) -> bool {
+        let what = (to, self.asof, fp::look::exchanged(), app.has_of(to));
+        if self.made.has(&what) {
+            return false;
+        }
+        self.pages.have();
+        if !self.made.is(&what) {
+            // (two of the first pages may have been drawn there, for a finger that pushes them)
+            app.front.spoilt();
+        }
+        self.made.more(&mut self.pages.top, what, |c| app.draw_coming(c, f, fonts, to))
+    }
+    /// Somebody else draws on `pages.top`.
+    pub fn spoilt(&mut self) {
+        self.made.gone();
+    }
+    /// That one is to come in: soon, if not at once.
+    pub fn asks_for(&mut self, to: Scr) {
+        self.coming = Some((to, false));
+    }
+    pub fn coming(&self) -> Option<Scr> {
+        self.coming.map(|c| c.0)
+    }
+    /// One thing more for the one that is to come in: a part of it, or the glass as it is now. True: it may set out in the next turn.
+    pub fn goes_on(&mut self, app: &mut App, f: &Typography, fonts: &Fonts, glass: &Canvas) -> bool {
+        let Some((to, kept)) = self.coming else { return false };
+        if !self.prepares(app, f, fonts, to) && !kept {
+            self.pages.from_glass(glass);
+            self.coming = Some((to, true));
+        }
+        self.may_set_out()
+    }
+    pub fn may_set_out(&self) -> bool {
+        self.coming.is_some_and(|c| c.1)
+    }
+    /// The page in front was opened just now, and all of it is there already.
+    pub fn sets_out(&mut self, app: &App, now: Instant) {
+        self.coming = None;
+        self.pages.comes_in(now);
+        (self.off, self.shown, self.came) = (app.list_ref().shown(), None, Some(self.asof));
+        self.made.gone();
+    }
+    /// It stands there, as it was drawn before: nothing has to be drawn for that.
+    pub fn stands_as_it_came(&mut self) -> bool {
+        self.came.take() == Some(self.asof)
     }
 
     /// Whether a finger that comes down at (x, y) may swipe the page back.
@@ -46,7 +108,8 @@ impl Turns {
     /// The page in front has been opened just now; `glass` shows the one it opened from.
     pub fn opens(&mut self, app: &App, f: &Typography, fonts: &Fonts, glass: &Canvas, now: Instant) {
         self.pages.opens(glass, now, |c| app.draw(c, f, fonts));
-        (self.off, self.shown) = (app.list_ref().shown(), None);
+        self.made.gone();
+        (self.off, self.shown, self.came, self.coming) = (app.list_ref().shown(), None, None, None);
     }
     /// The page in front is about to go off the one under it.
     pub fn takes(&mut self, app: &mut App, f: &Typography, fonts: &Fonts, glass: &Canvas, now: Instant) {
@@ -54,7 +117,8 @@ impl Turns {
         app.rests();
         let Some((scr, off)) = app.below() else { return };
         app.stands(scr);
-        (self.off, self.shown) = (app.list_ref().shown(), None);
+        self.made.gone();
+        (self.off, self.shown, self.came) = (app.list_ref().shown(), None, None);
         let app = &*app;
         let rest = |c: &mut Canvas| {
             for part in pressed.unwrap_or_else(|| vec![c.bounds()]) {
@@ -142,7 +206,7 @@ impl Turns {
         let off = app.list_ref().shown();
         if fp::px(off) != fp::px(self.off) {
             app.draw(self.pages.last(), f, fonts);
-            (self.off, self.shown) = (off, None);
+            (self.off, self.shown, self.came) = (off, None, None);
         }
         let at = self.pages.at();
         if self.shown.replace(at) == Some(at) && self.pages.on_its_way() {

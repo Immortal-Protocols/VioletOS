@@ -245,7 +245,7 @@ impl Edit {
     pub fn page(&self, f: &Typography) -> Page {
         let mut page = Page { fixed: page::HEAD, close: true, ..Page::new(self.view(), true) };
         page.head("Edit", "");
-        page.word = Some(page::Word { text: "Done", dark: true, off: !self.sheet.whole() || self.taking.is_some(), hit: Hit::Done });
+        page.word = Some(page::Word { text: "Done", dark: true, off: !self.sheet.whole() || self.taking.is_some(), hit: Hit::Done, there: 1.0 });
         let shots = &self.sheet.shots;
         for (n, shot) in shots.iter().enumerate() {
             let x = FIRST.0 + STEP * n as f32;

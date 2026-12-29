@@ -82,7 +82,8 @@ enum Way {
     /// the screne opens when you click plus icon on the app store"; 946 of the canvas.)
     Side(Slide),
     /// Out of what was touched, or back into it. `full`: it is the picture alone.
-    Out { p: Motion, by: Spring, from: Origin, fly: Option<Fly>, full: bool },
+    /// `light`: which of the two pages is seen while a phone flies (turn.rs `left`, `there`).
+    Out { p: Motion, by: Spring, light: Motion, from: Origin, fly: Option<Fly>, full: bool },
 }
 impl Way {
     /// Whether the page comes, or goes.
@@ -93,6 +94,18 @@ impl Way {
         }
     }
 }
+
+/// A page that opens and is not on its way yet: it and the one under it are drawn a part a turn first, and what is on the glass stands meanwhile. (Both in the turn in which the finger lifted held the loop as long as two or three pictures.)
+struct Opening {
+    to: Scr,
+    under: (Scr, f32),
+    way: Way,
+    /// The page that comes; and what lies under it, which may be there since the finger came down (`prepares`).
+    comes: Ready<()>,
+    beneath: Beneath,
+}
+/// A page without the phone of that application, for another one to come over it.
+type Beneath = (Under, Option<String>);
 
 /// One of the first pages as a picture: which, how far down, as of when, and whether its head is on it.
 type Sheet = (Scr, i32, u32, bool);
@@ -130,6 +143,9 @@ pub struct Show {
     made: Option<std::thread::JoinHandle<[Canvas; 3]>>,
     holds: [Option<Sheet>; 2],
     way: Option<Way>,
+    opening: Option<Opening>,
+    /// What of the page under one that opens is on `b`.
+    beneath: Ready<Beneath>,
     /// How far down the two pages are that it leads between, as they are drawn; and how far it was when a finger took it.
     offs: [f32; 2],
     taken: f32,
@@ -164,8 +180,8 @@ pub struct Show {
     known: Vec<(String, String)>,
     bands: usize,
 }
-/// A page is rehearsed in so many bands, one a turn: a finger that comes meanwhile waits for one of them at the most.
-const BANDS: usize = 8;
+/// A page is rehearsed in so many bands, one a turn: a finger that comes meanwhile waits for one of them at the most. (In eight, the first of them with all of the page laid out, a turn took the phone 49 ms as the store opened, 28 December.)
+const BANDS: usize = 20;
 
 fn between(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -185,6 +201,8 @@ impl Show {
             made: Some(std::thread::spawn(three)),
             holds: [None; 2],
             way: None,
+            opening: None,
+            beneath: Ready::default(),
             offs: [0.0; 2],
             taken: 0.0,
             open: still,
@@ -219,7 +237,7 @@ impl Show {
         app.link_room.set(app.link_room.target);
         app.sift.stands();
         app.white = [Selector::of_pages(), Selector::of_pages()];
-        self.way = None;
+        (self.way, self.opening) = (None, None);
         (self.edge, self.drawn) = (None, false);
         self.glide = None;
         self.open.set(on(app.find.open));
@@ -232,6 +250,7 @@ impl Show {
     /// Whether anything is on its way: the next frame is wanted then.
     pub fn moving(&self, app: &Front) -> bool {
         self.dirty
+            || self.opening.is_some()
             || self.way.is_some() && !self.drawn
             || self.glide.is_some()
             || [&self.open, &self.finds, &self.behind].iter().any(|m| m.moving())
@@ -252,7 +271,7 @@ impl Show {
 
     /// Pages or phones are on their way (and not only a light in a key): nothing else is to take the time of that.
     pub fn carries(&self, app: &Front) -> bool {
-        self.way.is_some() || self.glide.is_some() || [&self.open, &self.finds, &self.behind].iter().any(|m| m.moving()) || app.shop.moving() || app.phone.moving() || app.sift.moving() || app.find.keyboard.moving() || app.link_moves()
+        self.on_its_way() || self.glide.is_some() || [&self.open, &self.finds, &self.behind].iter().any(|m| m.moving()) || app.shop.moving() || app.phone.moving() || app.sift.moving() || app.find.keyboard.moving() || app.link_moves()
     }
 
     // ------------------------------------------------------------ one frame
@@ -273,6 +292,7 @@ impl Show {
     pub fn frame(&mut self, app: &mut Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) -> Option<Rect> {
         let whole = c.bounds();
         c.in_the_dark(fp::look::exchanged());
+        self.sets_out(app, f, fonts);
         let rests = !self.dirty;
         let moves = meter::part("step", || self.step(app, f, now));
         if moves == Moves::Nothing {
@@ -312,14 +332,14 @@ impl Show {
         let whole = c.bounds();
         match &self.way {
             Some(Way::Side(slide)) => turn::compose(c, &self.a, &self.b, slide.x.value.clamp(0.0, violet::W as f32)),
-            Some(way @ Way::Out { p, fly: Some(fly), full, .. }) => {
-                let p = p.value.clamp(0.0, 1.0);
+            Some(way @ Way::Out { p, light, fly: Some(fly), full, .. }) => {
+                let (p, light, lit) = (p.value.clamp(0.0, 1.0), light.value, !light.moving() && light.value >= 1.0);
                 let [x, y, w] = std::array::from_fn(|i| between(fly.from.at[i], fly.to.at[i], p));
                 let blur = between(fly.from.blur, fly.to.blur, p);
-                let (by, there) = (pics::body(w) + 1.0, turn::there(p));
+                let (by, there) = (pics::body(w) + 1.0, turn::there(light));
                 let at = st::rect(x - by, y - by, w + 2.0 * by, pics::tall(w) + 2.0 * by);
-                let key = |c: &mut Canvas| round_key(c, [X, p::DISC_Y], if *full { "x" } else { "left" }, app.press.of(&Hit::Back), ramp(p, 0.5, 0.9));
-                if there >= 1.0 {
+                let key = |c: &mut Canvas| round_key(c, [X, p::DISC_Y], if *full { "x" } else { "left" }, app.press.of(&Hit::Back), ramp(p, 0.5, 0.9) * there);
+                if lit {
                     // only the phone goes on, and its key comes
                     let part = flew.map_or(whole, |was| was.union(at).union(st::rect(X, p::DISC_Y, 44.0, 44.0)));
                     c.set_clip(part);
@@ -330,12 +350,12 @@ impl Show {
                     self.flew = Some(at);
                     return part;
                 }
-                turn::fade(c, &self.a, &self.b, p);
+                turn::fade(c, &self.a, &self.b, light);
                 phone(app, c, &fly.to.key, [x, y, w], blur);
                 // (on the page it leaves it goes out of sight at the head and at the foot, and lies under the bar, as long as that page is to be seen)
                 if app.stack.len() == way.comes() as usize {
                     let mut was = std::mem::take(&mut self.was);
-                    turn::laid(c, &mut was, at, 1.0 - there, |c| {
+                    turn::laid(c, &mut was, at, turn::left(light), |c| {
                         edge(app, self.stand(app)).over(c);
                         foot(app, c, f, fonts, self.stand(app));
                     });
@@ -399,9 +419,14 @@ impl Show {
                     s.x.advance(now);
                     !s.x.moving()
                 }
-                Way::Out { p, by, .. } => {
+                Way::Out { p, by, light, .. } => {
                     p.advance(now, by, CLOSE);
-                    !p.moving()
+                    light.advance(now, &turn::LIGHT, 0.01);
+                    // (what is left of its way is no shade any more: from here on only the phone is drawn)
+                    if light.moving() && (light.target - light.value).abs() < 0.04 {
+                        light.set(light.target);
+                    }
+                    !p.moving() && !light.moving()
                 }
             };
             if there {
@@ -604,6 +629,9 @@ impl Show {
             return;
         }
         self.holds[n] = holds;
+        if n == 1 {
+            self.beneath.gone();
+        }
         let c = if n == 0 { &mut self.a } else { &mut self.b };
         leaf(app, c, f, scr, false);
         if head {
@@ -619,6 +647,7 @@ impl Show {
     /// application; on that, its key through all it may say. False: there is nothing left to be done.
     pub fn rehearse(&mut self, app: &Front, f: &Typography, fonts: &Fonts) -> bool {
         self.have();
+        self.beneath.gone();
         if self.pressed && app.question.is_some() && self.way.is_none() && !self.moving(app) {
             self.pressed = false;
             self.under(app, f, fonts, (app.scr(), app.list_ref().shown()), None);
@@ -627,11 +656,17 @@ impl Show {
         if app.still || self.way.is_some() || self.moving(app) || app.question.is_some() {
             return false;
         }
-        if let Some(n) = app.first_in_sight().filter(|_| self.bands < BANDS) {
+        if let Some(n) = app.first_in_sight().filter(|_| self.bands == 0) {
+            // (first only where everything on it stands: every word of it is measured for that)
+            drop(app.page(f, Scr::App(n)));
+            self.bands = 1;
+            return true;
+        }
+        if let Some(n) = app.first_in_sight().filter(|_| self.bands <= BANDS) {
             // (on the canvas of the page behind, which is drawn anew before it is seen again)
             self.holds[1] = None;
             let high = violet::H.div_ceil(BANDS) as i32;
-            self.b.set_clip(Rect::new(0, self.bands as i32 * high, violet::W as i32, (self.bands as i32 + 1) * high));
+            self.b.set_clip(Rect::new(0, (self.bands as i32 - 1) * high, violet::W as i32, self.bands as i32 * high));
             still(app, &mut self.b, f, fonts, Scr::App(n), 0.0, false, None);
             self.b.reset_clip();
             self.bands += 1;
@@ -672,6 +707,7 @@ impl Show {
     pub fn opens(&mut self, app: &mut Front, f: &Typography, fonts: &Fonts, to: Scr, by: Hit) {
         self.finish(app);
         let (under, off) = (app.scr(), app.list_ref().shown());
+        let what = Show::what(app, (under, off, [app.find.open, app.finding(), app.behind]));
         let from = meter::part("origin", || app.origin(f, under, off, by));
         app.pressed = None;
         app.press.rest();
@@ -681,21 +717,68 @@ impl Show {
             return self.arrive();
         }
         let fly = Fly::between(from.as_ref().and_then(|(_, small)| small.clone()), app.large(f, to, 0.0));
-        meter::part("two", || self.two(app, f, fonts, (to, 0.0), (under, off), fly.as_ref()));
-        self.way = Some(match from {
+        self.have();
+        self.holds = [None; 2];
+        self.offs = [0.0, off];
+        let way = match from {
             Some((from, _)) if by != Hit::Plus => {
                 let mut p = Motion::at(0.0);
                 p.to(1.0, 0.0);
-                Way::Out { p, by: OPENS, from, fly, full: to == Scr::Full }
+                let mut light = Motion::at(-1.0);
+                light.to(1.0, 0.0);
+                Way::Out { p, by: OPENS, light, from, fly, full: to == Scr::Full }
             }
             _ => Way::Side(Slide::arrive(violet::W as f32, 0.0, app.time())),
+        };
+        // (from the finger's lifting on it is late, not from the picture in which that came down)
+        violet::frame::nothing_new();
+        let phone = if let Way::Out { fly: Some(fly), .. } = &way { Some(fly.to.key.clone()) } else { None };
+        self.opening = Some(Opening { to, under: (under, off), way, comes: Ready::default(), beneath: (what, phone) });
+    }
+    /// A part more of the page that opens, or of the one under it. False: it is on its way, or none opens.
+    pub fn opens_on(&mut self, app: &Front, f: &Typography, fonts: &Fonts) -> bool {
+        let stands = self.stand(app);
+        let Some(o) = &mut self.opening else { return false };
+        let (to, under, phone) = (o.to, o.under, o.beneath.1.as_deref());
+        if self.beneath.more(&mut self.b, o.beneath.clone(), |c| whole(app, c, f, fonts, under, stands, phone)) || o.comes.more(&mut self.a, (), |c| still(app, c, f, fonts, to, 0.0, false, phone)) {
+            return true;
+        }
+        // (its way begins now, and not when it was asked for)
+        self.way = self.opening.take().map(|o| match o.way {
+            Way::Side(_) => Way::Side(Slide::arrive(violet::W as f32, 0.0, violet::frame::time())),
+            Way::Out { mut p, by, mut light, from, fly, full } => {
+                p.to(1.0, 0.0);
+                light.to(1.0, 0.0);
+                Way::Out { p, by, light, from, fly, full }
+            }
         });
+        self.beneath.gone();
         self.dirty = true;
+        false
+    }
+    /// The page of an application a finger that is down would open: what will lie under it is drawn meanwhile, a part a turn. True: there may be more of it.
+    pub fn prepares(&mut self, app: &Front, f: &Typography, fonts: &Fonts) -> bool {
+        let (scr, off) = (app.scr(), app.list_ref().shown());
+        let Some(hit @ Hit::App(_)) = app.pressed.filter(|_| !self.on_its_way() && app.question.is_none() && !app.list_ref().tracking() && !app.list_ref().moving()) else { return false };
+        let what = (Show::what(app, (scr, off, [app.find.open, app.finding(), app.behind])), app.origin(f, scr, off, hit).and_then(|o| o.1).map(|p| p.key));
+        self.have();
+        self.holds[1] = None;
+        let stands = self.stand(app);
+        let phone = what.1.clone();
+        self.beneath.more(&mut self.b, what, |c| whole(app, c, f, fonts, (scr, off), stands, phone.as_deref()))
+    }
+    /// What of it is missing is drawn now: somebody wants the next picture, or does something else.
+    pub fn sets_out(&mut self, app: &Front, f: &Typography, fonts: &Fonts) {
+        while self.opens_on(app, f, fonts) {}
+    }
+    pub fn opening(&self) -> bool {
+        self.opening.is_some()
     }
 
     /// The page in front and the one under it as pictures, and the way back between them, all of it still to go (`p` 1). One that is
     /// not there yet turns round where it is.
     fn way_back(&mut self, app: &mut Front, f: &Typography, fonts: &Fonts) -> Way {
+        self.sets_out(app, f, fonts);
         match self.way.take() {
             Some(way) if way.comes() => return way,
             _ => self.finish(app),
@@ -709,7 +792,7 @@ impl Show {
         let fly = Fly::between(from.as_ref().and_then(|(_, small)| small.clone()), app.large(f, scr, off));
         self.two(app, f, fonts, (scr, off), (under, down), fly.as_ref());
         match from {
-            Some((from, _)) if !app.still => Way::Out { p: Motion::at(1.0), by: CLOSES, from, fly, full: scr == Scr::Full },
+            Some((from, _)) if !app.still => Way::Out { p: Motion::at(1.0), by: CLOSES, light: Motion::at(1.0), from, fly, full: scr == Scr::Full },
             _ => Way::Side(Slide::leave(0.0, 0.0, app.time())),
         }
     }
@@ -723,9 +806,10 @@ impl Show {
         let mut way = self.way_back(app, f, fonts);
         app.close(f);
         match &mut way {
-            Way::Out { p, by, .. } => {
+            Way::Out { p, by, light, .. } => {
                 *by = CLOSES;
                 p.to(0.0, p.velocity);
+                light.to(-1.0, light.velocity);
             }
             Way::Side(slide) => *slide = Slide::leave(slide.x.value, 0.0, app.time()),
         }
@@ -744,6 +828,7 @@ impl Show {
         let now = app.time();
         let front = (app.scr(), app.list_ref().shown());
         self.offs = [front.1; 2];
+        self.beneath.gone();
         self.way = Some(Way::Side(if app.stack.len() < pages {
             self.a.copy_rows(c, 0, violet::H as i32);
             self.under(app, f, fonts, front, None);
@@ -767,13 +852,14 @@ impl Show {
     fn under(&mut self, app: &Front, f: &Typography, fonts: &Fonts, (scr, off): (Scr, f32), gone: Option<&str>) {
         self.have();
         self.holds = [None; 2];
+        self.beneath.gone();
         let stands = self.stand(app);
         whole(app, &mut self.b, f, fonts, (scr, off), stands, gone);
     }
 
     /// Whatever is on its way is there now.
     fn finish(&mut self, app: &mut Front) {
-        self.way = None;
+        (self.way, self.opening) = (None, None);
         self.drawn = false;
         self.glide = None;
         app.sift.stands();
@@ -878,6 +964,7 @@ impl Show {
             std::mem::swap(&mut self.b, &mut self.c);
         }
         self.ready.gone();
+        self.beneath.gone();
         (self.holds, self.offs, self.taken) = ([None; 2], [front.1, under.1], from);
         self.way = Some(Way::Side(Slide::arrive(from, 0.0, now)));
     }
@@ -932,6 +1019,7 @@ impl Show {
     /// glass's left edge at once, and from anywhere else once it goes clearly across, unless what it is on takes it sideways itself.
     #[allow(clippy::too_many_arguments)]
     pub fn touched(&mut self, app: &mut Front, f: &Typography, fonts: &Fonts, glass: &Canvas, kind: u16, x: f32, y: f32, t_us: u64) -> bool {
+        self.sets_out(app, f, fonts);
         match kind {
             TOUCH_DOWN => {
                 // (a list that goes somewhere by itself stops)
@@ -982,6 +1070,7 @@ impl Show {
         if stands && self.asked.is_none() && app.closes.is_none() {
             // (to draw it anew takes some fifty milliseconds on the phone, and the box came that much later. What was pressed is pressed in this one: `rehearse` draws it again once all of it stands)
             self.b.copy_rows(c, 0, violet::H as i32);
+            self.beneath.gone();
             (self.holds, self.asked, self.pressed) = ([None; 2], Some(app.version), true);
         } else if app.closes.is_some() || self.asked != Some(app.version) {
             self.pressed = false;
@@ -1028,7 +1117,7 @@ impl Show {
     }
     /// A page is on its way.
     pub fn on_its_way(&self) -> bool {
-        self.way.is_some()
+        self.way.is_some() || self.opening.is_some()
     }
     /// What a swipe goes between, and what is drawn ahead for one.
     #[cfg(test)]
@@ -1305,6 +1394,9 @@ fn own(app: &Front, cv: &mut Canvas, f: &Typography, what: &Own, [x, y, w, h]: [
     }
 }
 
+/// So much of a turn may have gone by when a part more of a page that opens is begun.
+const SPARE: Duration = Duration::from_millis(5);
+
 /// Runs the App Store's pages until the phone gets another look (true) or the application ends (false).
 #[allow(clippy::too_many_lines)]
 pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fonts, store: &mut Store) -> bool {
@@ -1353,7 +1445,18 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fo
                     app.cancel_touch();
                 }
             }
-            if show.dirty || show.moving(&app) {
+            // a page that opens is drawn a part at a time before it sets out, and nothing else is
+            let (opens, begins) = (show.opening(), Instant::now());
+            if opens {
+                more = meter::part("opens", || loop {
+                    let more = show.opens_on(&app, f, fonts);
+                    if !more || begins.elapsed() >= SPARE {
+                        break more;
+                    }
+                });
+            }
+            if opens {
+            } else if show.dirty || show.moving(&app) {
                 // (on the panel's grid, however many touches came since the last frame)
                 let due = if said_so { Duration::ZERO } else { violet::frame::due() };
                 if !due.is_zero() {
@@ -1371,16 +1474,23 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fo
                     scr.show(&c, part);
                 }
                 breath = Instant::now() + again(&app);
-                // (its letters are read from their files once: not in the frame in which it comes up)
-                if !std::mem::replace(&mut warm, true) {
-                    app.find.keyboard.draw_grey(&mut Canvas::new(violet::W, violet::H), fonts);
+                // (what a finger that is down may open comes first)
+                if app.pressed.is_some() {
+                } else if !std::mem::replace(&mut warm, true) {
+                    // (its letters are read from their files once, in a turn of their own: not in the frame in which it comes up)
+                    meter::part("letters", || app.find.keyboard.draw_grey(&mut Canvas::new(violet::W, violet::H), fonts));
                     turn::warms();
-                }
-                if !meter::part("rehearsal", || show.rehearse(&app, f, fonts)) {
+                } else if !meter::part("rehearsal", || show.rehearse(&app, f, fonts)) {
                     meter::part("ready", || show.ready(&mut app, f));
                 }
             } else {
                 more = meter::part("ahead", || show.ahead(&mut app, f, fonts));
+            }
+            while !opens && began.elapsed() < SPARE {
+                if !meter::part("opens", || show.prepares(&app, f, fonts)) {
+                    break;
+                }
+                more = true;
             }
         }
         pics::moves(active && show.carries(&app), app.list_ref().moving() || app.list_ref().tracking());
@@ -1391,6 +1501,8 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, fonts: &Fo
             Duration::from_millis(if busy { 500 } else { 2000 })
         } else if show.held() {
             Duration::from_millis(400)
+        } else if show.opening() {
+            Duration::ZERO
         } else if show.moving(&app) {
             let due = violet::frame::due();
             said = due.is_zero();
