@@ -7,8 +7,10 @@ use super::draw;
 use super::gather::{self, Gathering, Glide, Glides, Spot};
 use super::ground::{self, Ground, Taken, Tones};
 use super::sheets::{self, STYLES};
+use super::tiles::Cache;
 use super::world::*;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use violet::faceplate::tokens::{gesture, layout, size, space, spring as named};
 use violet::faceplate::{self as fp, parts, spring::{self as glides, project}, Typography};
@@ -183,7 +185,8 @@ pub struct Maps {
     origin: Option<Point>,
     you: (f64, f64),
     catalog: Vec<Atlas>,
-    ground: Ground,
+    ground: Arc<Ground>,
+    tiles: Option<Cache>,
     loaded: Option<(f64, f64, f64)>,
     pub sites: Vec<Site>,
     names: Vec<(Place, f64, f64)>,
@@ -254,7 +257,8 @@ impl Maps {
             origin: None,
             you: (0.0, 0.0),
             catalog,
-            ground: Ground::default(),
+            ground: Arc::default(),
+            tiles: None,
             loaded: None,
             sites: Vec::new(),
             names: Vec::new(),
@@ -353,7 +357,8 @@ impl Maps {
     pub fn forget(&mut self) {
         self.fix = None;
         self.origin = None;
-        self.ground = Ground::default();
+        self.tiles = None;
+        self.ground = Arc::default();
         self.loaded = None;
         self.sites.clear();
         self.names.clear();
@@ -401,12 +406,13 @@ impl Maps {
         }
         let reach = (need * 1.6).clamp(1200.0, 9000.0).max(need);
         let centre = moved(origin, cam.x, cam.y);
+        self.tiles = None;
         self.ground = self
             .catalog
             .iter()
             .filter_map(|db| db.around(centre, reach).ok())
             .find(|scene| !scene.shapes.is_empty())
-            .map(|scene| Ground::of(&scene, origin))
+            .map(|scene| Arc::new(Ground::of(&scene, origin)))
             .unwrap_or_default();
         self.loaded = Some((cam.x, cam.y, reach));
         self.stamp += 1;
@@ -576,7 +582,10 @@ impl Maps {
     pub fn advance(&mut self, now: Instant) -> bool {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
-        let mut moving = false;
+        let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now));
+        if moving {
+            self.cached = None;
+        }
         for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown] {
             moving |= sprung.advance(now);
         }
@@ -660,7 +669,8 @@ impl Maps {
     }
 
     pub fn wake(&self) -> Option<Instant> {
-        self.keys.next_tick().filter(|_| self.typing)
+        let keys = self.keys.next_tick().filter(|_| self.typing);
+        keys.into_iter().chain(self.tiles.as_ref().and_then(Cache::wake)).min()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -843,6 +853,7 @@ impl Maps {
     pub fn draw_as(&mut self, style: usize) {
         let style = style.min(STYLES.len() - 1);
         if style != self.style {
+            self.tiles = None;
             self.style = style;
             sheets::keep(style);
             self.stamp += 1;
@@ -855,7 +866,14 @@ impl Maps {
         if self.cached == Some(key) {
             return;
         }
-        ground::paint(&mut self.cache, &self.ground, cam, tones);
+        if self.tiles.is_none() && !self.ground.is_empty() {
+            if let Some(region) = self.loaded {
+                self.tiles = Cache::new(&self.ground, tones, cam, region);
+            }
+        }
+        if !self.tiles.as_mut().is_some_and(|tiles| tiles.show(&mut self.cache, cam, self.frame.unwrap_or_else(Instant::now))) {
+            ground::paint(&mut self.cache, &self.ground, cam, tones);
+        }
         // what has its room already: you, and every marker and disc (each keeps 42 by 42 free)
         let mut taken: Taken = Vec::new();
         if self.fix.is_some() {
@@ -1375,6 +1393,7 @@ impl Maps {
     /// The application comes to the front: the look may have changed.
     pub fn arrive(&mut self) {
         fp::refresh();
+        self.tiles = None;
         self.style = sheets::chosen();
         self.stamp += 1;
         self.frame = None;
@@ -1447,6 +1466,23 @@ mod tests {
 
     fn groups(maps: &Maps) -> Vec<Vec<String>> {
         maps.gathering.groups().iter().map(|g| g.members.iter().map(|&m| maps.sites[maps.shown[m]].id.clone()).collect()).collect()
+    }
+
+    #[test]
+    fn the_map_drops_the_old_tiles_even_with_a_paint_in_flight() {
+        let _look = crate::worn();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap");
+        let mut maps = Maps::with(vec![Atlas::open(Path::new(path)).unwrap()]);
+        maps.stand(HOME);
+        let cam = maps.camera();
+        maps.lay_ground(&cam, &Tones::drawn(STYLES[maps.style].sheet.as_ref()));
+        assert!(maps.wake().is_some());
+        maps.draw_as((maps.style + 1) % STYLES.len());
+        assert!(maps.tiles.is_none() && maps.wake().is_none());
+        maps.lay_ground(&cam, &Tones::drawn(STYLES[maps.style].sheet.as_ref()));
+        assert!(maps.tiles.is_some());
+        maps.forget();
+        assert!(maps.tiles.is_none() && maps.wake().is_none());
     }
 
     #[test]

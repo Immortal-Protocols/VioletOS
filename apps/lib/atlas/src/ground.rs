@@ -102,7 +102,7 @@ impl Ground {
 }
 
 /// The tones of the map: role tokens and mixtures of them, or a sheet's own paper and inks.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Tones {
     pub land: Color,
     /// The tone below the land: `level` on a light ground, `recess` on a dark one.
