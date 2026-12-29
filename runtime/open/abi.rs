@@ -4,6 +4,16 @@
 //! (Python, Go, Rust, C, Zig, ...) uses these exact layouts directly—no
 //! VioletOS-specific FFI or SDK required.
 
+/// The API level: one number for the whole device ABI (the Linux calls the
+/// Open Runtime answers and the `/dev/violet` devices). It goes up by one
+/// whenever the ABI grows; nothing in it changes or goes away except in a
+/// breaking release (README "SDK and runtime policies"). An app reads it
+/// with the line `api` to /dev/violet/sys, answered `level=N`; a system
+/// from before API levels answers that line with an error, which is level 0.
+/// tools/abi_snapshot.py keeps what each level added (abi.levels) and
+/// `make test-unit` fails when this file and that record disagree.
+pub const API_LEVEL: u32 = 1;
+
 pub const DEV_SCREEN: &str = "/dev/violet/screen";
 pub const DEV_AUDIO: &str = "/dev/violet/audio";
 pub const DEV_EVENTS: &str = "/dev/violet/events";

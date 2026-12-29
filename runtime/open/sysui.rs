@@ -403,6 +403,17 @@ pub fn manifest_why(text: &str) -> ([u8; WHY], usize) {
     (out, n)
 }
 
+/// The lowest API level a manifest says its app needs ("min-api: 2", as the
+/// other lines are written; abi.rs `API_LEVEL`). 0 when it names none or the
+/// line is not a number: an app that says nothing runs on any system.
+pub fn manifest_min_api(text: &str) -> u32 {
+    text.lines()
+        .filter_map(|l| l.split('#').next().unwrap_or("").split_once(':'))
+        .find(|(key, _)| key.trim() == "min-api")
+        .and_then(|(_, rest)| rest.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// A number in decimal (smaller than formatting it).
 pub fn dec(mut n: u64) -> String {
     let mut b = [0u8; 20];

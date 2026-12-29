@@ -36,7 +36,7 @@ Outside developers write open apps. The contract they build against is the **dev
 
 **Architecture.** The public SDK is AArch64 only. The 32-bit system stays in the tree for the test suites that only it carries, and is not a target for outside apps.
 
-**Not built yet.** The API level, the app manifest's lowest API level, the crate's statement of the lowest API level it needs, the Store's filter by API level and a host test that fails when the device ABI changes without a new API level. Until they land, these are the rules new work follows.
+**How the API level works.** It is `API_LEVEL` in [runtime/open/abi.rs](runtime/open/abi.rs), now 1. An app reads it with the line `api` to `/dev/violet/sys` (`violet::api_level()` in Rust, `violet.api_level()` in Python); a system from before API levels gives 0. An app states the lowest level it runs on with a `min-api: N` line in its manifest, and the Open Runtime does not start an app that asks for more than the system has. A Store release states it as `min_api` in its [install descriptor](docs/store-releases.md#apps-that-need-a-newer-system), and the Store does not give a phone a release above its level. The crate names the lowest level it needs as `violet::MIN_API_LEVEL`. [runtime/open/abi.levels](runtime/open/abi.levels) records what each level added, and `make test-unit` fails when the device ABI and that record disagree ([tools/abi_snapshot.py](tools/abi_snapshot.py)): an addition needs a new level, and a change or a removal is refused outside a breaking release. The record covers the constants and layouts of `abi.rs` and the device names, not yet which system calls are answered or the text commands of `/dev/violet/sys`.
 
 ## Run it on the Mac
 

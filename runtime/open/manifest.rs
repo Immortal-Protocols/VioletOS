@@ -125,6 +125,20 @@ impl Runtime {
         }
     }
 
+    /// The API level the app at `path` (/apps/NAME or a file of it) asks for
+    /// in its manifest ("min-api:"), when this system is below it: such an
+    /// app is not started (`launch`), so it never runs against calls and
+    /// devices that are not there. The manifest is the one installed with
+    /// the app, else the image's.
+    pub fn needs_newer_system(&self, path: &str) -> Option<u32> {
+        let name = path.strip_prefix("/apps/")?.split('/').next()?;
+        let text = match self.store.entries.iter().find(|e| e.name == name && !e.package) {
+            Some(e) => e.manifest.as_str(),
+            None => policy::image_manifest(self.book.table, name)?,
+        };
+        Some(super::sysui::manifest_min_api(text)).filter(|&need| need > super::abi::API_LEVEL)
+    }
+
     /// Does app `i` hold `cap` now, without asking anyone?
     pub fn holds(&self, i: usize, cap: Cap) -> bool {
         self.apps[i].as_ref().is_some_and(|a| policy::ask(&self.profile(i), &self.book.grants, &a.owner, cap) == Decision::Allow)

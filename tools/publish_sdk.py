@@ -5,9 +5,11 @@
 
 In this tree the crate is the package `violet` at apps/lib/violet, and the
 name `violet` on crates.io belongs to someone else. So the published package
-is a staged copy under build/sdk-crate with two changes: the package is named
+is a staged copy under build/sdk-crate with three changes: the package is named
 violet-os-sdk and its library stays `violet`, so `use violet::...` is the
-same in both; and every file the sources include from outside the crate
+same in both; its version is the first one apps/lib/violet/CHANGELOG.md
+lists (the in-tree version stays, because the tree's builds are locked to
+it); and every file the sources include from outside the crate
 (a shared module, Store keys, test fixtures) is copied to vendored/ in the copy and the path
 that names it rewritten, because a published crate holds only its own folder.
 """
@@ -26,11 +28,20 @@ NAME = "violet-os-sdk"
 INCLUDE = re.compile(r'((?:include_(?:bytes|str)!\(\s*|#\[path\s*=\s*)")([^"]+)(")')
 
 
-def manifest(text):
-    """The staged Cargo.toml: the published name, and the library still `violet`."""
+def release(changelog):
+    """The version to publish: the first one CHANGELOG.md lists."""
+    found = re.search(r"(?m)^## (\d+\.\d+\.\d+)$", changelog)
+    if not found:
+        raise ValueError("apps/lib/violet/CHANGELOG.md: no `## X.Y.Z` heading")
+    return found.group(1)
+
+
+def manifest(text, version):
+    """The staged Cargo.toml: the published name and version, and the library still `violet`."""
     out, count = re.subn(r'(?m)^name = "violet"$', f'name = "{NAME}"', text, count=1)
-    if count != 1 or "\n[lib]" in text:
-        raise ValueError("apps/lib/violet/Cargo.toml: expected one `name = \"violet\"` and no [lib] table")
+    out, versions = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{version}"', out, count=1)
+    if count != 1 or versions != 1 or "\n[lib]" in text:
+        raise ValueError("apps/lib/violet/Cargo.toml: expected one `name = \"violet\"`, one version and no [lib] table")
     return out.replace("\n[dependencies]", '\n[lib]\nname = "violet"\n\n[dependencies]', 1)
 
 
@@ -65,7 +76,8 @@ def stage():
                 shutil.copyfile(source, kept)
         else:
             shutil.copyfile(CRATE / name, to)
-    (STAGE / "Cargo.toml").write_text(manifest((CRATE / "Cargo.toml").read_text()) + "\n[workspace]\n")
+    version = release((CRATE / "CHANGELOG.md").read_text())
+    (STAGE / "Cargo.toml").write_text(manifest((CRATE / "Cargo.toml").read_text(), version) + "\n[workspace]\n")
     shutil.copyfile(ROOT / "LICENSE", STAGE / "LICENSE")
     return STAGE
 

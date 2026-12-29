@@ -1065,6 +1065,9 @@ impl Runtime {
                 None => alloc::format!("{} not found", path),
             }
         })?;
+        if let Some(need) = self.needs_newer_system(path) {
+            return Err(alloc::format!("{} needs API level {}; this system has {}", path, need, abi::API_LEVEL));
+        }
         let mut program = String::from(path);
         let mut argv: Vec<String> = Vec::new();
         // What the app runs as (App::path: /proc/self/exe, so musl's $ORIGIN):

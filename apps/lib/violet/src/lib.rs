@@ -39,6 +39,7 @@ pub mod wifi;
 pub use canvas::{mix, rgb, Canvas, Color, Rect};
 pub use compositor::Compositor;
 pub use device::{events, enable_multitouch, fields, hand_wait, home, log, sys, A_HAND, A_HAND_LINES, TOUCH_THE_PHONE, Event, Events, Pinch, PinchEvent, Screen, H, MT_DOWN, MT_MOVE, MT_UP, W};
+pub use device::{api_level, MIN_API_LEVEL};
 pub use haptic::haptic;
 pub use text::{Face, Fonts};
 

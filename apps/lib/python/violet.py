@@ -542,6 +542,16 @@ def sys_command(line):
         os.close(fd)
 
 
+
+def api_level():
+    """The system's API level: one number for everything an app may count on
+    from it, which only goes up. 0 on a system from before API levels."""
+    for word in sys_command("api").split():
+        key, _, value = word.partition("=")
+        if key == "level" and value.isdigit():
+            return int(value)
+    return 0
+
 def _main_error_line(trace):
     """Only a line in the launched script. Never serialize frames, filenames, values, or messages."""
     line = None

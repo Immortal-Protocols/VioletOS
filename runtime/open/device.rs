@@ -3223,6 +3223,8 @@ impl Runtime {
             Some("shield-link") => self.shield_link_sys(words.next()),
             // Violet Shield: the companion link, live rules and frozen apps, for Home.
             Some("shield") => self.sys_shield_summary(),
+            // The API level (abi.rs `API_LEVEL`), any app's to ask: what it may count on from this system.
+            Some("api") => alloc::format!("level={}\n", super::abi::API_LEVEL),
             Some("status") => self.sys_status(i),
             Some("volume") => self.sys_volume(line, words),
             // Audio state in one line, sound playback, and microphone control.
