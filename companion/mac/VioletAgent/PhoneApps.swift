@@ -9,8 +9,6 @@ struct PhoneApp: Identifiable, Codable, Equatable, Hashable {
     let bytes: Int?
     let builtIn: Bool
     var runningOnPhone: Bool
-    /// The phone retained an old app format for removal or replacement, without mounting it.
-    var needsReinstall: Bool? = nil
 }
 
 /// Exact artifact identity reported after an installation succeeds, retained on its build task.
@@ -218,8 +216,7 @@ enum PhoneAppCatalog {
         homeApps: [(package: String, label: String)],
         installed: [(name: String, title: String, bytes: Int)],
         running: Set<String>,
-        installedKnown: Bool = true,
-        needsReinstall: Set<String> = []
+        installedKnown: Bool = true
     ) -> [PhoneApp] {
         var installedByName: [String: (title: String, bytes: Int)] = [:]
         for item in installed where !internalPackages.contains(item.name.lowercased()) {
@@ -260,8 +257,7 @@ enum PhoneAppCatalog {
                 title: $0.title,
                 bytes: $0.bytes,
                 builtIn: $0.builtIn,
-                runningOnPhone: running.contains($0.name) || running.contains("/apps/\($0.name)"),
-                needsReinstall: needsReinstall.contains($0.name) ? true : nil
+                runningOnPhone: running.contains($0.name) || running.contains("/apps/\($0.name)")
             )
         }
     }

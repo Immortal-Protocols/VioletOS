@@ -1604,9 +1604,6 @@ impl Store {
             s.push_str(&e.title);
             if e.package {
                 s.push_str("\tpackage");
-            } else if !e.bundle {
-                // Kept for removal or replacement, but not mounted or launchable.
-                s.push_str("\treinstall");
             }
             s.push('\n');
         }

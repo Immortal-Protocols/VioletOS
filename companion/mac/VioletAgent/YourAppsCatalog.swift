@@ -107,13 +107,6 @@ enum YourAppsCatalog {
             }
         }
 
-        var needsReinstall: Bool {
-            switch self {
-            case .build(_, let app): return app?.needsReinstall == true
-            case .installed(let app, _): return app.needsReinstall == true
-            }
-        }
-
         var appName: String? {
             switch self {
             case .build(_, let matched): return matched?.name

@@ -17,21 +17,8 @@ enum DeviceCoexistenceHost {
         testAssistantSelectionTargets()
         try testAssistantSelectionPersistsAndReconnects()
         try testSameNameAppsNoConflationAndDistinctOpenRouting()
-        testRetainedLegacyAppsStayVisibleWithoutOpen()
         testUnifiedChatRowLabels()
         print("DeviceCoexistenceHost: all tests passed")
-    }
-
-    private static func testRetainedLegacyAppsStayVisibleWithoutOpen() {
-        let apps = PhoneAppCatalog.merge(homeApps: [("new", "New")],
-            installed: [("old", "Old", 1553), ("new", "New", 1911)], running: [],
-            needsReinstall: ["old"])
-        let source = CoexistingAppsCatalog.DeviceSource(origin: .physical(deviceID: physicalKey, name: "Phone"),
-            builds: [], inventory: .synced(deviceID: physicalKey, apps: apps), workspace: nil)
-        let snapshot = CoexistingAppsCatalog.reconcile(emulator: nil, physical: source)
-        precondition(snapshot.items.count == 2)
-        precondition(snapshot.items.first { $0.appName == "old" }?.canOpen == false)
-        precondition(snapshot.items.first { $0.appName == "new" }?.canOpen == true)
     }
 
     private static let physicalKey = String(repeating: "a", count: 64)

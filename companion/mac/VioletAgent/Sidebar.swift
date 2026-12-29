@@ -680,7 +680,7 @@ struct AgentShell<PhonePage: View>: View {
                      phoneName: phone?.name ?? state.phoneName,
                      physicalVioletName: host.physicalPhone?.displayName,
                      directory: directory,
-                     installed: Set(state.phoneApps.apps.filter { $0.needsReinstall != true }.map(\.name)),
+                     installed: Set(state.phoneApps.apps.map(\.name)),
                      open: { place = .builder($0) },
                      openApp: { openPairedApp($0) },
                      openBuilderApp: { openBuilderApp($0) },
@@ -692,7 +692,7 @@ struct AgentShell<PhonePage: View>: View {
                      mod: startMod, canMod: canStartMod)
         case .games:
             GamesPage(directory: directory,
-                      installed: Set(state.phoneApps.apps.filter { $0.needsReinstall != true }.map(\.name)),
+                      installed: Set(state.phoneApps.apps.map(\.name)),
                       canOpenOnPhone: coexistingApps.canOpenOnPhone,
                       openApp: { openPairedApp($0) },
                       get: installFromDirectory, mod: startMod, canMod: canStartMod)
