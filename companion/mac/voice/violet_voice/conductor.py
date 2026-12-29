@@ -494,6 +494,23 @@ class VioletConductor(CodexConductor):
             )
         return super().start_phone(app, goal, **kw)
 
+    def handset_action(self, action, args, route):
+        """Expose only handset actions to a typed turn, using the existing voice dispatcher."""
+        if not self.phone_control or action not in ("list_apps", "open_app", "remove_app", "phone_task"):
+            return {"ok": False, "reason": "Phone action unavailable."}
+        if action == "list_apps":
+            return self._conversation_tool(action, {})[0]
+        package = args.get("name")
+        if not package or not any(app["packageName"] == package for app in self.phone.apps()):
+            return {"ok": False, "reason": "Request the current package name from list_apps."}
+        if action != "phone_task":
+            return self._conversation_tool(action, {"name": package})[0]
+        task = self.start_phone(package, args["goal"], route=route)
+        deadline = time.monotonic() + 45
+        while task.status == "running" and time.monotonic() < deadline:
+            time.sleep(0.2)
+        return {"ok": task.status == "done", "status": task.status, "result": task.result}
+
     # ------------------------------------------------------------- tools
     def _conversation_tool(self, name, a, page=None, call_id=None, route=None, caller=None):
         if name == "build_app":

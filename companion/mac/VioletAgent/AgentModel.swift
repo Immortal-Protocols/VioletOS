@@ -5146,6 +5146,13 @@ final class AgentModel: ObservableObject {
     // MARK: voice tool calls for the phone
 
     /// open_app, list_apps, remove_app from the conversation, answered from the phone.
+    func chatAction(_ action: String, arguments: [String: Any], reply: @escaping ([String: Any]) -> Void) {
+        guard online, backendKind == .codex, let worker = agent as? VoiceAgent, worker.ready else {
+            return reply(["ok": false, "reason": "Phone controls are offline."])
+        }
+        worker.chatAction(action, arguments: arguments, reply: reply)
+    }
+
     private func call(_ id: Int, _ name: String, _ args: [String: Any]) {
         let worker = agent
         let answer: ([String: Any]) -> Void = { [weak self, weak worker] result in
