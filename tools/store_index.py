@@ -187,7 +187,7 @@ def repositories(api):
     found = {}
     page = 1
     while True:
-        doc, more = api(f"{API}/search/repositories?q=topic:violetos&per_page=100&page={page}")
+        doc, more = api(f"{API}/search/repositories?q=topic:violetos+is:public&per_page=100&page={page}")
         require(doc["incomplete_results"] is False and doc["total_count"] <= 1000, "Incomplete GitHub search")
         for repo in doc["items"]:
             if repo["private"] is False and repo.get("visibility", "public") == "public":
