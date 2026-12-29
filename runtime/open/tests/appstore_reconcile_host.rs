@@ -298,6 +298,86 @@ fn ota_reconciles_superseded_bundle_without_mounting_or_pending_verification() {
 }
 
 #[test]
+fn preview_checks_capacity_before_reading_and_rechecks_after_an_intervening_install() {
+    use appstore::InstallError;
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/store", b"builtin", 0o100755)]);
+    let payload = bundle::encode("notes", "", &[("notes", 0o755, b"test")]).unwrap();
+    let len = payload.len() as u32;
+    let mut fs = fs::Fs::new(image);
+    // Enough for two payloads but only one hash table.
+    let mut medium = HostMedium::new(8 + 2 * payload.len().div_ceil(512) + 1);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    for invalid in [0, 63, bundle::MAX_BUNDLE + 1] {
+        assert!(matches!(store.preflight_bundle(&fs, "notes", invalid), Err(InstallError::Invalid(_))));
+    }
+    assert!(matches!(store.preflight_bundle(&fs, "store", len), Err(InstallError::Invalid(_))));
+    assert!(matches!(appstore::Store::default().preflight_bundle(&fs, "notes", len), Err(InstallError::Unavailable(_))));
+    assert_eq!(store.preflight_bundle(&fs, "notes", len), Ok(()));
+    assert_eq!(store.push_preview_bundle(&mut fs, &mut medium, "notes", "Notes", 0, &payload, 1, None, len + 1), Err("bundle length mismatch"));
+
+    // Another installer wins the race. A second request cannot evict it.
+    assert_eq!(store.push_bundle_chunk(&mut fs, &mut medium, "other", "Other", 0, &payload, 1), Ok(false));
+    assert_eq!(store.preflight_bundle(&fs, "notes", len), Err(InstallError::Busy));
+    assert_eq!(store.preflight_bundle(&fs, "other", len), Err(InstallError::Busy));
+    assert_eq!(store.push_preview_bundle(&mut fs, &mut medium, "notes", "Notes", 0, &payload, 1, None, len), Err("bundle transfer in progress"));
+    store.abort_preview_upload();
+    store.push_bundle_finish_verified(&mut fs, &mut medium, "other", len, sha256(&payload), 1).unwrap();
+
+    let disk = medium.sectors.clone();
+    assert_eq!(store.preflight_bundle(&fs, "other", len),
+               Err(InstallError::Space { part: "directory hash table", needed: 1, largest: 0, free: 0 }));
+    assert!(store.install_bundle_stream(&mut fs, &mut medium, "other", "Update", 2, len, |_| panic!("read before capacity check")).is_err());
+    assert_eq!(store.push_bundle_chunk(&mut fs, &mut medium, "notes", "Notes", 0, &payload, 2), Err("insufficient app storage"));
+    assert_eq!(medium.sectors, disk);
+    assert_eq!(fs.resolve_app_entry("/apps/other"), Some("/apps/other/notes"));
+
+    // One more sector exactly fits the new table and the update survives reboot.
+    medium.sectors.push([0; 512]);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    assert_eq!(store.preflight_bundle(&fs, "other", len), Ok(()));
+    let split = 512;
+    assert_eq!(store.push_preview_bundle(&mut fs, &mut medium, "other", "Updated", 0, &payload[..split], 3, None, len), Ok(false));
+    store.abort_bundle_upload("other"); // A competing Store abort cannot cancel Preview.
+    assert_eq!(store.push_bundle_chunk(&mut fs, &mut medium, "other", "Other", 0, &payload, 3), Err("bundle transfer in progress"));
+    assert_eq!(store.push_preview_bundle(&mut fs, &mut medium, "other", "Updated", split as u32, &payload[split..], 3, None, len), Ok(false));
+    assert_eq!(store.push_preview_bundle(&mut fs, &mut medium, "other", "Updated", len, &[], 3, Some(sha256(&payload)), len), Ok(true));
+    let mut fs = fs::Fs::new(image);
+    let store = appstore::Store::load(&mut fs, &mut medium);
+    assert_eq!(store.entries[0].title, "Updated");
+}
+
+#[test]
+fn preview_refuses_a_github_bound_app_before_upload() {
+    let (mut medium, mut fs, mut store) = plain(4096);
+    let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
+    store.accept_verdicts(&mut medium, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
+    // Even without a protected app, the next directory must preserve the verdicts.
+    let free = store.room().1 as u32;
+    assert!(matches!(store.preflight_bundle(&fs, "notes", free),
+                     Err(appstore::InstallError::Space { part: "protected release metadata", .. })));
+
+    let payload = bundle::encode("notes", "", &[("notes", 0o755, b"test")]).unwrap();
+    let len = payload.len() as u32;
+    assert_eq!(store.preflight_bundle(&fs, "notes", len), Ok(()));
+
+    // Store binds the name after BEGIN but before the first Preview chunk.
+    store.push_bundle_chunk(&mut fs, &mut medium, "notes", "Notes", 0, &payload, 1).unwrap();
+    let digest = sha256(&payload);
+    store.finish_github(&mut fs, &mut medium, "notes", len, digest, 12, 34, digest, 1).unwrap();
+    let reason = "different install origin, remove first";
+    assert_eq!(store.push_preview_bundle(&mut fs, &mut medium, "notes", "Notes", 0, &payload, 2, None, len), Err(reason));
+    assert_eq!(store.preflight_bundle(&fs, "notes", len), Err(appstore::InstallError::Invalid(reason)));
+
+    // A local install rewrites the directory. The GitHub binding must survive that commit and a restart.
+    put(&mut store, &mut fs, &mut medium, "tide", b"\x7fELF tide").unwrap();
+    let mut reboot = fs::Fs::new(leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"store\tStore\n", 0o100644)]));
+    let reopened = appstore::Store::load(&mut reboot, &mut medium);
+    assert!(reopened.has("tide"));
+    assert_eq!(reopened.preflight_bundle(&reboot, "notes", len), Err(appstore::InstallError::Invalid(reason)));
+}
+
+#[test]
 fn deleting_a_bundle_from_full_store_frees_a_durable_slot() {
     let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"", 0o100644)]);
     let mut medium = HostMedium::new(4096);
@@ -315,6 +395,8 @@ fn deleting_a_bundle_from_full_store_frees_a_durable_slot() {
         assert_eq!(store.add_app(&mut fs, &mut medium, &format!("game{n}"), "Game", &hash, 1), Ok(true));
     }
     assert_eq!(store.entries.len(), 31);
+    assert_eq!(store.preflight_bundle(&fs, "dots", 8192), Err(appstore::InstallError::Slots));
+    assert_eq!(store.preflight_bundle(&fs, "notes", 8192), Ok(()));
     *fs.writable(&staged, true, true, 0).unwrap() = program.clone();
     assert_eq!(store.add_app(&mut fs, &mut medium, "dots", "Dots", &hash, 1), Err("too many installed apps"));
     assert_eq!(store.remove(&mut fs, &mut medium, "notes"), Ok(()));
@@ -463,6 +545,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert!(!initial.requires_migration_approval());
     store.commit_release(&mut fs, &mut medium, initial, 1).unwrap();
     assert_eq!(store.previous_credential("chat", &d1, "account"), None);
+    assert_eq!(store.preflight_bundle(&fs, "chat", len1), Err(appstore::InstallError::Protected));
 
     // The VAPPS1 directory has one normal app and one reserved VGZ1 package,
     // and the old reader sees the exact legacy table length.
@@ -486,6 +569,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
         let mut recovery_fs = fs::Fs::new(image);
         let mut recovery = appstore::Store::load(&mut recovery_fs, &mut medium);
         assert!(!recovery.writable());
+        assert!(matches!(recovery.preflight_bundle(&recovery_fs, "notes", len1), Err(appstore::InstallError::Unavailable(_))));
         assert!(recovery.remove(&mut recovery_fs, &mut medium, "chat").is_err());
         medium.fail_read = None;
     }

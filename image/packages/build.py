@@ -463,6 +463,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     if "VIOLET_BUILD_EPOCH" not in os.environ:
         stamp = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=repo, capture_output=True, text=True).stdout.strip()
         os.environ["VIOLET_BUILD_EPOCH"] = os.environ.get("SOURCE_DATE_EPOCH", stamp or "1795000000")
+    build_epoch = os.environ["VIOLET_BUILD_EPOCH"]
+    build_epoch = int(build_epoch) if re.fullmatch(r"[0-9]{1,18}", build_epoch) else 1795000000
     # Package manager is always loaded from the factory recovery image.
     manifest.append({"id": 9, "name": "package_manager"})
     scripts["package_manager"] = repo / "system/package-manager/process.rs"
@@ -487,12 +489,15 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     env_kv = {
         k: env_snapshot.get(k, "")
         for k in (
-            "VIOLET_TURNIP_PLAY", "VIOLET_GPU_RATE_DIAG", "VIOLET_GPU_GOVERNOR", "VIOLET_GPU_CHECK_STAGING", "VIOLET_GPU_SUBMIT", "VIOLET_TEST_USB_PROMPTS", "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
+            "VIOLET_TURNIP_PLAY", "VIOLET_GPU_RATE_DIAG", "VIOLET_GPU_GOVERNOR", "VIOLET_GPU_CHECK_STAGING", "VIOLET_GPU_SUBMIT", "VIOLET_TEST_USB_PROMPTS", "VIOLET_ARCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
             "VIOLET_PHONE_BAND", "VIOLET_DISPLAY_OVERLAY", "VIOLET_SENTINEL_FAULT",
             "VIOLET_TEST_FAULT", "VIOLET_RELEASE", "VIOLET_CORES", "VIOLET_RELEASE_PARITY",
             "VIOLET_NO_BLUETOOTH", "VIOLET_OPEN_OPT",
         )
     }
+    # VIOLET_BUILD_EPOCH is not here: it changes with every commit. Only the Open Runtime has it, from
+    # a C file (runtime/open/sel4.c): its Rust is kept and linked again (`_compiled`). Each hit checks
+    # the variables the compiler says it read.
     for env_file_var in ("VIOLET_GLYPHS_RS", "VIOLET_FIRMWARE_RS", "VIOLET_CATALOG_VOLUME_RS"):
         p = env_snapshot.get(env_file_var)
         env_kv[env_file_var + ":sha"] = cas.sha256_file(p) if p and Path(p).is_file() else ""
@@ -720,7 +725,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         ) if moto_radio else ld_text
         pub_hex = package_signer.keys[package_signer.key_id].hex()
         comp_digest = hashlib.sha256(json.dumps({
-            "v": 3,
+            "v": 5,
             "name": name,
             "id": item["id"],
             "title": item.get("title", ""),
@@ -749,13 +754,22 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         meta_path = comp_cas / "manifest.json"
         cas_a, cas_elf, cas_vpk = comp_cas / f"{name}.a", comp_cas / f"{name}.elf", comp_cas / f"{name}.vpk"
 
-        def _hit():
-            if not (meta_path.is_file() and cas_a.is_file() and cas_elf.is_file() and cas_vpk.is_file()):
-                return False
+        linked_epoch = build_epoch if name == "open" else None
+
+        def _compiled():
+            """The manifest of a kept build whose compiled Rust (`cas_a`) is still current, or None."""
+            if not (meta_path.is_file() and cas_a.is_file()):
+                return None
             meta = json.loads(meta_path.read_text())
-            if not cas.verify_closure(meta["deps"], repo_res, out_res):
+            if not cas.verify_env(meta["env"], env_snapshot) or not cas.verify_closure(meta["deps"], repo_res, out_res):
+                return None
+            return meta if cas.sha256_file(cas_a) == meta["a"] else None
+
+        def _hit():
+            meta = _compiled()
+            if meta is None or meta["epoch"] != linked_epoch or not (cas_elf.is_file() and cas_vpk.is_file()):
                 return False
-            if (cas.sha256_file(cas_a) != meta["a"] or cas.sha256_file(cas_elf) != meta["elf"]
+            if (cas.sha256_file(cas_elf) != meta["elf"]
                     or cas.sha256_file(cas_vpk) != meta["vpk"]):
                 return False
             for src_p, dst_p, expected_h in ((cas_a, lib, meta["a"]), (cas_elf, elf, meta["elf"]), (cas_vpk, vpk, meta["vpk"])):
@@ -763,24 +777,32 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                     cas.apfs_clone_file(src_p, dst_p)
             return True
 
-        if _hit():
+        # (the Open Runtime's kept files are replaced at a new epoch: read under the lock only)
+        if linked_epoch is None and _hit():
             return name
 
         with cas.cas_lock(comp_cas / ".lock"):
             if _hit():
                 return name
-            run(rustc_cmd, env=env_snapshot)
-            dep_paths = list(cas.parse_dep_info(dep_file))
+            kept = _compiled() if linked_epoch is not None else None
+            if kept is not None:
+                cas.apfs_clone_file(cas_a, lib)
+                dep_paths, env_deps = [], {}
+            else:
+                run(rustc_cmd, env=env_snapshot)
+                dep_paths = list(cas.parse_dep_info(dep_file))
+                env_deps = cas.parse_env_deps(dep_file)
             tls_objects = []
             if name == "open":
                 shim = dest / "open-sel4.o"
                 shim_d = dest / "open-sel4.d"
-                run([*common_mapped, *incs, "-DNDEBUG", "-std=gnu11", "-I", platform_include, "-MMD", "-MF", shim_d, "-c", repo / "runtime/open/sel4.c", "-o", shim], env=env_snapshot)
+                run([*common_mapped, *incs, "-DNDEBUG", f"-DVIOLET_BUILD_EPOCH={build_epoch}ull", "-std=gnu11", "-I", platform_include, "-MMD", "-MF", shim_d, "-c", repo / "runtime/open/sel4.c", "-o", shim], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(shim_d))
                 tls_objects.append(shim)
                 if pixels_cmd:
                     run(pixels_cmd, env=env_snapshot)
                     dep_paths.extend(cas.parse_dep_info(pixels_dep))
+                    env_deps.update(cas.parse_env_deps(pixels_dep))
                     tls_objects.append(pixels)
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
@@ -894,7 +916,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 binascii.crc32(image),
             )
             vpk.write_bytes(package_signer.sign(header + image, version))
-            closure = cas.encode_closure(dep_paths, repo_res, out_res)
+            # (relinked: the C files' dependencies are in the kept closure too, just checked)
+            closure = kept["deps"] if kept is not None else cas.encode_closure(dep_paths, repo_res, out_res)
             if closure is not None and not package_signer.command:
                 cas.apfs_clone_file(lib, cas_a)
                 cas.apfs_clone_file(elf, cas_elf)
@@ -905,6 +928,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                     "elf": cas.sha256_file(cas_elf),
                     "vpk": cas.sha256_file(cas_vpk),
                     "deps": closure,
+                    # A path's contents are in the key (env_kv ":sha"); its place may differ.
+                    "env": kept["env"] if kept is not None else {k: v for k, v in env_deps.items() if k + ":sha" not in env_kv},
+                    "epoch": linked_epoch,
                 }))
                 os.replace(tmp_m, meta_path)
             return name

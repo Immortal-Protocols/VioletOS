@@ -21,7 +21,7 @@ pub mod kdf;
 mod keys;
 pub mod provision;
 mod sha;
-mod xts;
+#[cfg_attr(all(test, host_aes), path = "tests/host_aes.rs")] mod xts; // one line: package line numbers stay
 
 #[allow(unused_imports)]
 pub use keys::{backoff_secs, format, params, set_access, set_pin, unlock, unlock_or_format, Error, NewPin, Params, PinSecret, RootKey, Secret, Throttle, VolumeKey, APPS, DATA, HEADER_SECTORS};

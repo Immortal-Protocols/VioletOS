@@ -392,7 +392,7 @@ struct AppsPage: View {
         return selection.applyBuiltIns(system)
     }
     private var featured: DirectoryApp? {
-        AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, pictured: { !DirectoryArt.shots(for: $0).isEmpty })
+        AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, rank: directory.rank, pictured: { !DirectoryArt.shots(for: $0).isEmpty })
     }
 
     var body: some View {
@@ -608,7 +608,7 @@ struct AppsPage: View {
     // MARK: from everyone
 
     @ViewBuilder private var everyone: some View {
-        let apps = AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, featured: featured)
+        let apps = AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, featured: featured, rank: directory.rank)
         VStack(alignment: .leading, spacing: 0) {
             Text("From everyone").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                 .accessibilityAddTraits(.isHeader)
@@ -1032,7 +1032,8 @@ extension AppDirectoryStore {
     static let shared: AppDirectoryStore = PreviewScreen.requested != nil
         ? AppDirectoryStore(cache: nil, fetch: { previewAnswer })
         : AppDirectoryStore(cache: Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json"),
-                            hosted: { try await HostedDirectory.request() })
+                            hosted: { try await HostedDirectory.request() },
+                            fetchRank: { try await DirectoryRank.Snapshot.request() })
 
     private static var previewAnswer: Data {
         // a few of the apps that are really shared, so the preview shows their real icons and screens

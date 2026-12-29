@@ -23,11 +23,11 @@ struct GamesPage: View {
         }
     }
     private var featured: DirectoryApp? {
-        AppDirectory.featured(shared: available, builtIn: AppsPage.builtIn, games: true, pictured: pictured)
+        AppDirectory.featured(shared: available, builtIn: AppsPage.builtIn, games: true, rank: directory.rank, pictured: pictured)
     }
     var body: some View {
         let top = featured
-        let games = AppDirectory.games(shared: available, builtIn: AppsPage.builtIn, featured: top, pictured: pictured)
+        let games = AppDirectory.games(shared: available, builtIn: AppsPage.builtIn, featured: top, rank: directory.rank, pictured: pictured)
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Games").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
