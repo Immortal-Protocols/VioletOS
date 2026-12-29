@@ -786,7 +786,8 @@ fn system_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
         p.centered(y + 120, b"TURN ON", 4, INK);
         p.centered(y + 170, b"USB ACCESS", 4, INK);
         p.centered(y + 260, b"A COMPUTER CAN THEN SEE AND TAP", 3, INK);
-        p.centered(y + 300, b"THE SCREEN AND INSTALL APPS.", 3, INK);
+        p.centered(y + 300, b"THE SCREEN, INSTALL APPS AND", 3, INK);
+        p.centered(y + 340, b"APPROVE SYSTEM CHANGES.", 3, INK);
         return prompt_keys(p, b"DENY", b"ALLOW");
     } else {
         p.centered(y + 120, b"GO BACK TO THE", 4, INK);
@@ -900,7 +901,7 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool, lift: u32)
         return studio_card(p, false, b"Keep this system?", b"It will start from now on. You can still go back in Settings.", None, None, [b"Keep", b"Not now"], lift);
     }
     if ask.cap == trusted::CAP_USB {
-        return studio_card(p, false, b"Turn on USB access?", b"A computer on the cable can then see the screen, tap it and install apps.", None, None, [b"Allow", DONT_ALLOW], lift);
+        return studio_card(p, false, b"Turn on USB access?", b"Any connected computer can see and tap the screen, install apps and approve system changes.", None, None, [b"Allow", DONT_ALLOW], lift);
     }
     if ask.cap == trusted::CAP_OS_BACK {
         return studio_card(p, false, b"Go back to the previous system?", b"The phone restarts. Your files stay.", None, None, [b"Allow", DONT_ALLOW], lift);

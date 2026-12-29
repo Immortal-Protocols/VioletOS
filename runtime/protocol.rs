@@ -779,7 +779,7 @@ pub const USB_TAG: u32 = 0x5553_4200;
 pub const USB_ON: u32 = 1;
 /// The phone is not locked behind a passcode.
 pub const USB_UNLOCKED: u32 = 2;
-/// No passcode pad and no question of Display's is, or just was, on the glass.
+/// Display permits USB viewing and taps, including ordinary approval prompts.
 pub const USB_CLEAR: u32 = 4;
 /// /data is open and no passcode is set: a phone being set up may look like this.
 pub const USB_SETUP: u32 = 8;

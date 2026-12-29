@@ -58,12 +58,20 @@ impl Cable {
     }
     /// fogona_supervisor.h `fg_usb_finger`: what the Touch service reads, and the count of it.
     fn finger(next: u32) {
-        let last = MAILBOX.replace(next);
-        if unsafe { violet_fogona_usb_touched(last, next, false) } != 0 {
-            trusted_ui::with(|s| s.cable_sent += 1);
-        }
+        MAILBOX.set(next);
         let at = ((next & 0x7fff) as i32, (next >> 15 & 0x7fff) as i32);
         crate::display::with(|_, b| b.finger = (next >> 30 == 3).then_some(at));
+    }
+    pub(super) fn answer(&self, w: &mut World, allow: bool) {
+        w.advance_ms(1200);
+        assert_eq!(w.mode(), sysui::Mode::Prompt);
+        assert!(self.open());
+        let [x, y, width, height] = sysui::prompt_rect(if allow { sysui::ALLOW } else { sysui::DENY });
+        for down in [true, false] {
+            assert!(self.touch((x + width / 2) as i32, (y + height / 2) as i32, down));
+            w.rt.display_touch();
+            w.advance_ms(if down { 150 } else { 50 });
+        }
     }
     /// The computer resets the bus, or the cable is pulled out.
     fn reset(&self) {
@@ -409,24 +417,18 @@ fn a_disk_that_fails_never_leaves_it_on() {
 }
 
 #[test]
-fn the_pad_and_the_phones_questions_are_never_the_cables() {
+fn usb_can_answer_permissions_but_not_enter_passcodes() {
     let mut w = phone(Some("1357"));
     turn_on(&mut w, Some("1357"));
     w.install("game", "caps: net mic\n");
     let game = w.open_app("game");
     assert!(Cable.open());
-    // An app's question. No row and no touch while it is up, nor just after.
     assert_eq!(w.app(game).sys("consent mic"), "pending");
-    w.settle();
-    assert_eq!(w.mode(), sysui::Mode::Prompt);
-    assert!(Cable.row(800).is_none() && !Cable.touch(360, 800, true));
-    // (the logs and installs go on: there is no question in them)
-    assert!(Cable::ok(0xc0, 0x52));
-    w.answer_prompt(true);
+    Cable.answer(&mut w, true);
     assert_eq!(w.mode(), sysui::Mode::App);
-    assert!(Cable.row(800).is_none() && !Cable.touch(360, 800, true), "its last frame may still be there");
     w.advance_ms(500);
-    assert!(Cable.open(), "{:#x}", word());
+    assert!(Cable.open());
+    assert_eq!(w.app(game).sys("consent mic"), "allow");
     let settings = w.open_app("settings");
     w.advance_ms(500);
     assert!(Cable.open());
@@ -508,122 +510,31 @@ fn a_phone_nobody_has_set_up_takes_its_publishing_keys_once_and_nothing_else() {
 }
 
 #[test]
-fn an_install_is_not_agreed_to_with_a_touch_from_the_cable() {
+fn authorized_usb_taps_never_start_a_cooldown() {
     let mut w = phone(None);
     let (settings, home, agent) = (w.open_app("settings"), w.open_app("home"), w.open_app("agent"));
-    let refused = |w: &mut World| {
-        // (this phone has no slot to write: only whether the command may run)
-        let update = w.rt.ui_may(settings, "update manifest") == Err("error touch the phone\n");
-        let asks = ["update hand", "update manifest", "update keep", "update back"];
-        for (app, line) in asks.iter().flat_map(|l| [(settings, *l), (home, *l)]) {
-            w.front(Some(app));
-            assert_eq!(update, w.rt.ui_may(app, line) == Err("error touch the phone\n"), "{line}");
-        }
-        for verb in ["offer_accept", "offer_try"] {
-            assert_eq!(update, w.app(home).sys(&format!("set agent.cmd home1:{verb}")) == "error touch the phone", "{verb}");
-        }
-        // the rest of what either says is not the install
-        assert_eq!(w.app(home).sys("set agent.cmd home1:talk"), "ok");
-        assert_eq!(w.rt.ui_may(settings, "update info"), Ok(()));
-        // nor are the Agent's systems, which wait for Display's question
-        for line in ["update manifest", "update ask", "update ask try"] {
-            assert_eq!(w.rt.ui_may(agent, line), Ok(()), "{line}");
-        }
-        update
-    };
-    assert!(!refused(&mut w), "no computer has touched it");
+    assert!(!Cable.touch(360, 800, true));
     turn_on(&mut w, None);
-    assert!(!refused(&mut w));
+    w.front(Some(settings));
     assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
     w.settle();
-    assert!(refused(&mut w) && w.logged("refused: the last touch came from the cable") == 11, "{}", w.log());
-    w.advance_secs(58);
-    assert!(refused(&mut w));
-    // a refused tap does not start the minute anew, and the app can say when it is over
-    let left = |w: &mut World| w.app(home).sys("usb").rsplit_once("wait=").and_then(|(_, s)| s.parse::<u32>().ok()).unwrap();
-    assert!((1..=2).contains(&left(&mut w)));
-    w.advance_secs(3);
-    assert_eq!(left(&mut w), 0);
-    assert!(!refused(&mut w), "a minute later it is the person's hand again");
-    // Sent after the runtime last looked: it looks again as it is asked.
-    assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
-    assert!(refused(&mut w));
-    w.advance_secs(61);
-    assert!(!refused(&mut w));
-    // A finger held for longer than that and let go by a bus reset, or by the pad coming up:
-    // the app has its release only now.
-    for end in [|| Cable.reset(), || Cable::finger(unsafe { violet_fogona_usb_lift(MAILBOX.get(), USB_TAG, false) })] {
-        assert!(Cable.touch(360, 800, true));
-        w.advance_secs(61);
-        end();
-        assert!(refused(&mut w));
-        w.advance_secs(61);
-        Cable.reset();
-        assert!(!refused(&mut w), "nothing was held");
+    for line in ["update hand", "update manifest", "update keep", "update back", "incident read"] {
+        assert_eq!(w.rt.ui_may(settings, line), Ok(()), "{line}");
     }
-    // Moto G Pure: the cable says it itself, and no touch at all was sent.
-    trusted_ui::with(|s| s.usb = true);
-    assert!(w.app(home).sys("set agent.cmd home1:offer_accept").starts_with("error touch the phone"));
-    assert_eq!(w.app(home).sys("set agent.cmd home1:talk"), "ok");
-}
-
-#[test]
-fn usb_tap_accepts_ordinary_app_offer_immediately_without_weakening_other_guards() {
-    let mut w = phone(None);
-    let (settings, home, agent) = (w.open_app("settings"), w.open_app("home"), w.open_app("agent"));
-    w.front(Some(home));
-
-    // Only authentic Agent may publish agent.offer; Home/Settings cannot spoof an app offer.
-    assert_eq!(w.app(home).sys("set agent.offer app|ready|0|Fake"), "error not allowed");
+    assert!(w.app(settings).sys("usb").ends_with("wait=0"));
     assert_eq!(w.app(settings).sys("set agent.offer app|ready|0|Fake"), "error not allowed");
     assert_eq!(w.app(agent).sys("set agent.offer app|ready|0|Timer"), "ok");
-
-    // USB access OFF: injected taps are blocked at the USB gate.
-    assert!(!Cable.touch(360, 800, true));
-
-    // Enable existing USB access and inject a USB tap on Home's ordinary app install card.
-    turn_on(&mut w, None);
     w.front(Some(home));
-    assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
-    w.settle();
-
-    // Ordinary app offer accept succeeds immediately (no 60s wait).
-    assert_eq!(w.app(home).sys("set agent.cmd home1:offer_accept"), "ok");
-
-    // Every OS update, try, keep, rollback, meter, and direct cable @sys guard stays 60s-blocked.
-    assert_eq!(w.app(home).sys("set agent.cmd home1:offer_try"), "error touch the phone");
-    for line in ["update hand", "update manifest", "update keep", "update back", "meter allow", "meter revoke"] {
-        assert_eq!(w.rt.ui_may(home, line), Err("error touch the phone\n"), "{line}");
+    for verb in ["offer_try", "offer_accept"] {
+        assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
+        assert_eq!(w.app(home).sys(&format!("set agent.cmd home1:{verb}")), "ok");
     }
-    w.front(Some(settings));
-    for line in ["update hand", "update manifest", "update keep", "update back"] {
-        assert_eq!(w.rt.ui_may(settings, line), Err("error touch the phone\n"), "{line}");
-    }
-    w.front(Some(home));
-
-    // OS, mixed, unknown, and cleared offers stay 60s-blocked even with USB access ON.
-    for offer in ["os|ready|0|My~system", "mixed|ready|0|Combo", "unknown|ready|0|Mystery", "-"] {
-        assert_eq!(w.app(agent).sys(&format!("set agent.offer {offer}")), "ok");
-        assert_eq!(w.app(home).sys("set agent.cmd home2:offer_accept"), "error touch the phone", "{offer}");
-    }
-
-    // Moto G Pure direct cable @sys stays blocked even when an ordinary app offer is pending.
-    assert_eq!(w.app(agent).sys("set agent.offer app|ready|0|Timer"), "ok");
     trusted_ui::with(|s| s.usb = true);
-    assert_eq!(w.app(home).sys("set agent.cmd home3:offer_accept"), "error touch the phone");
+    assert!(w.rt.ui_may(home, "set agent.cmd home1:offer_accept").is_err());
     trusted_ui::with(|s| s.usb = false);
-
-    // Turning USB access OFF during the 60s window blocks both new USB taps and ordinary app offer_accept.
     w.front(Some(settings));
     assert_eq!(w.app(settings).sys("usb off"), "ok");
-    w.front(Some(home));
     assert!(!Cable.touch(360, 800, true));
-    assert_eq!(w.app(home).sys("set agent.cmd home4:offer_accept"), "error touch the phone");
-
-    // Once the 60s window expires, a human hand tap can accept OS offers again.
-    assert_eq!(w.app(agent).sys("set agent.offer os|ready|0|My~system"), "ok");
-    w.advance_secs(61);
-    assert_eq!(w.app(home).sys("set agent.cmd home5:offer_accept"), "ok");
 }
 
 #[test]

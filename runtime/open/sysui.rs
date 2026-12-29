@@ -276,39 +276,8 @@ pub fn usb_install(name: &str, offset: usize, len: usize, s: UsbState) -> bool {
     (offset, len) == (65, 0) || (offset, len) == (0, 65) && (!s.key_there || s.same_key)
 }
 
-/// Touches a computer sent over the cable: what an app's own page agrees to
-/// (`needs_a_hand`) is not agreed to with one of those.
-#[derive(Default)]
-pub struct CableTouches {
-    count: u32,
-    at: Option<u64>,
-}
-/// How long after the last one a person's own touch is asked for.
-pub const CABLE_TOUCH_NS: u64 = 60_000_000_000;
-impl CableTouches {
-    /// The worker's count of them, as it stands now.
-    pub fn seen(&mut self, count: u32, now: u64) {
-        if count != self.count {
-            self.count = count;
-            self.at = Some(now);
-        }
-    }
-    pub fn recent(&self, now: u64) -> bool {
-        self.wait(now) != 0
-    }
-    /// Seconds until a touch counts as a hand's again, begun ones too.
-    pub fn wait(&self, now: u64) -> u64 {
-        self.at.map_or(0, |t| CABLE_TOUCH_NS.saturating_sub(now.saturating_sub(t)).div_ceil(1_000_000_000))
-    }
-}
-
-/// The commands a tap on an app's page gives about the system: the official
-/// update in Settings and on Home, an offer on Home, to install or only to
-/// try, and Display's questions as those two raise them (keeping the system
-/// being tried, going back to the one before). Not the Agent's update: its
-/// systems were agreed to on Home, and wait for Display's question (update.rs).
-/// Both apps ask "update hand" as the key is tapped, before anything is fetched.
-pub fn needs_a_hand(line: &str, agent: bool) -> bool {
+/// Reserve these commands for the phone UI, never raw USB @sys requests.
+pub fn direct_usb_blocked(line: &str, agent: bool) -> bool {
     let mut w = line.split_whitespace();
     match (w.next(), w.next(), w.next()) {
         (Some("incident"), _, _) => true,
@@ -317,33 +286,6 @@ pub fn needs_a_hand(line: &str, agent: bool) -> bool {
         (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
         _ => false,
     }
-}
-
-/// True when `agent.offer` is an ordinary app install card (never OS, mixed, unknown, or empty).
-pub fn is_ordinary_app_offer(offer: Option<&str>) -> bool {
-    let Some(raw) = offer.map(str::trim) else { return false };
-    let mut parts = raw.splitn(4, '|');
-    let Some("app") = parts.next() else { return false };
-    let Some(state) = parts.next() else { return false };
-    let Some(_) = parts.next().and_then(|p| p.parse::<u8>().ok()).filter(|&p| p <= 100) else { return false };
-    let Some(_) = parts.next().map(str::trim).filter(|t| !t.is_empty() && *t != "-") else { return false };
-    matches!(state, "building" | "ready" | "failed")
-}
-
-/// True when Home's `set agent.cmd <tok>:offer_accept` is accepting a pending ordinary app
-/// install card while existing USB access is enabled (never `offer_try`, never OS/mixed/unknown,
-/// and never Moto G Pure's direct cable `@sys`).
-pub fn usb_tap_may_accept_app_offer(line: &str, c: &Caller, usb_on: bool, pending_offer: Option<&str>) -> bool {
-    if !usb_on || c.usb || !c.home || !c.front || c.locked || c.covered {
-        return false;
-    }
-    let mut w = line.split_whitespace();
-    let is_accept = matches!(
-        (w.next(), w.next(), w.next(), w.next()),
-        (Some("set"), Some("agent.cmd"), Some(value), None)
-            if value.split_once(':').is_some_and(|(tok, verb)| !tok.is_empty() && verb == "offer_accept")
-    );
-    is_accept && is_ordinary_app_offer(pending_offer)
 }
 
 // ---- notifications ----
