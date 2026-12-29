@@ -328,6 +328,11 @@ impl App {
         }
         // Privacy open: every application's answers (runtime/open/manifest.rs `consents`)
         if self.menu.on_privacy() {
+            self.status.auto_internet = match violet::sys("auto-internet").trim() {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
             self.status.consents = pages::parse_consents(&violet::sys("consents"), &self.status.installed);
             let answered = |a: &(String, &str)| self.status.consents.iter().flatten().any(|c| c.name == a.0 && c.cap == a.1);
             self.asks.retain(|a| !answered(a));
@@ -623,6 +628,12 @@ impl App {
                     println!("settings: phone internet {}", if on { "on" } else { "off" });
                 } else {
                     self.menu.tell("The radio is busy", "try again in a moment");
+                }
+                self.refresh();
+            }
+            Action::AutoInternet(on) => {
+                if violet::sys(if on { "auto-internet on" } else { "auto-internet off" }).trim() != "ok" {
+                    self.menu.tell("Could not save internet setting", "Try again in a moment");
                 }
                 self.refresh();
             }

@@ -68,7 +68,7 @@ struct BuilderSummary {
             }
             return project
         }
-        let direct = chat.scratch.appendingPathComponent("new")
+        let direct = chat.projectWorkspace("fresh")!
         _ = try seed(direct, "fresh")
         try check(try history.beginToolBuild(workspace: direct, package: "fresh") == nil, "implicit adoption")
         try check(!fm.fileExists(atPath: catalogFile.path), "implicit catalog")

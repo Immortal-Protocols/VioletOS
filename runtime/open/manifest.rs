@@ -22,6 +22,8 @@ pub const MANIFESTS: &str = "/apps/.manifests";
 /// The user's answers to consent prompts (policy.rs `Grants`). No app can
 /// reach a /data name that starts with '.' (policy.rs `path_rule`).
 pub const GRANTS: &str = "/data/.grants";
+// Settings owns this device preference. Never record automatic access as a user grant.
+const INTERNET_PREF: &str = "/data/.auto-internet";
 /// Shared settings ("get" and "set" in /dev/violet/sys). They used to be
 /// /data/settings, which is the Settings app's own name now.
 pub const SETTINGS: &str = "/data/.settings";
@@ -46,6 +48,7 @@ struct Removed {
 pub struct Book {
     table: &'static str,
     pub grants: Grants,
+    ask_internet: bool,
     /// (pid, capability bit) already logged as refused, so a retrying app
     /// does not fill the log.
     told: Vec<(u32, u16)>,
@@ -71,7 +74,8 @@ impl Book {
             let (name, generation) = core::str::from_utf8(d).ok()?.trim_end().split_once(' ')?;
             Some(Removed { name: String::from(name), generation: generation.parse().ok()?, until: 0 })
         });
-        Book { table, grants, told: Vec::new(), removed: removed.flatten() }
+        let ask_internet = fs.with(INTERNET_PREF, |bytes| bytes != b"on").unwrap_or(false);
+        Book { table, grants, ask_internet, told: Vec::new(), removed: removed.flatten() }
     }
     /// A built-in app shares /data that an app of this name would own.
     pub fn reserved(&self, name: &str) -> bool {
@@ -125,16 +129,41 @@ impl Runtime {
         }
     }
 
+    pub fn auto_internet(&mut self, i: usize, choice: Option<&str>) -> String {
+        if !self.apps[i].as_ref().is_some_and(|a| a.path == "/apps/settings") || !self.holds(i, Cap::System) {
+            return String::from("error not allowed\n");
+        }
+        match choice {
+            None => String::from(if self.book.ask_internet { "off\n" } else { "on\n" }),
+            Some(value @ ("on" | "off")) if self.fs.replace(INTERNET_PREF, value.as_bytes(), 0) => {
+                self.book.ask_internet = value == "off";
+                String::from("ok\n")
+            }
+            _ => String::from("error\n"),
+        }
+    }
+
+    // The policy still checks the manifest and any explicit denial first.
+    // Only an unanswered network request is affected by the global default.
+    fn app_decision(&self, i: usize, owner: &str, cap: Cap) -> Decision {
+        let decision = policy::ask(&self.profile(i), &self.book.grants, owner, cap);
+        if cap == Cap::Net && decision == Decision::Ask && !self.book.ask_internet {
+            Decision::Allow
+        } else {
+            decision
+        }
+    }
+
     /// Does app `i` hold `cap` now, without asking anyone?
     pub fn holds(&self, i: usize, cap: Cap) -> bool {
-        self.apps[i].as_ref().is_some_and(|a| policy::ask(&self.profile(i), &self.book.grants, &a.owner, cap) == Decision::Allow)
+        self.apps[i].as_ref().is_some_and(|a| self.app_decision(i, &a.owner, cap) == Decision::Allow)
     }
 
     /// May app `i` use `cap`? Asks the user (the trusted UI) when only the
     /// user can say; anything but a plain yes is a no.
     pub fn may(&mut self, i: usize, cap: Cap) -> bool {
         let Some((pid, owner)) = self.apps[i].as_ref().map(|a| (a.pid, a.owner.clone())) else { return false };
-        let d = match policy::ask(&self.profile(i), &self.book.grants, &owner, cap) {
+        let d = match self.app_decision(i, &owner, cap) {
             // An Allow from the prompt is always the user's, and is kept. A
             // Deny may only mean "not now" (the app is not in front, the
             // phone is locked): the prompt keeps a user's no with
@@ -207,7 +236,7 @@ impl Runtime {
     /// anything else is the policy's answer as it stands.
     pub fn consent_verb(&mut self, i: usize, cap: Cap) -> Decision {
         let Some((pid, owner)) = self.apps[i].as_ref().map(|a| (a.pid, a.owner.clone())) else { return Decision::Deny };
-        match policy::ask(&self.profile(i), &self.book.grants, &owner, cap) {
+        match self.app_decision(i, &owner, cap) {
             Decision::Ask => consent(pid, &owner, cap),
             d => d,
         }

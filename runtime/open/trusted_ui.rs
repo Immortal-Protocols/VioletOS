@@ -152,11 +152,8 @@ struct State {
     enroll_prompt: Option<(u32, [u8; 65], String)>,
     /// The prompt about a whole system (`ask_system`).
     system: sysui::SystemAsk,
-    /// The question about USB access is up (`usb on`), and the touches the cable sent.
+    /// The question about USB access is up (`usb on`),.
     usb_asking: bool,
-    cable: sysui::CableTouches,
-    #[cfg(moto_board)]
-    cable_sent: u32,
 }
 
 const ENROLL_PROMPT_PID: u32 = 0x7fff_fffe;
@@ -208,9 +205,6 @@ fn st() -> &'static mut State {
             enroll_prompt: None,
             system: sysui::SystemAsk::default(),
             usb_asking: false,
-            cable: sysui::CableTouches::default(),
-            #[cfg(moto_board)]
-            cable_sent: 0,
         })
     }
 }
@@ -307,24 +301,6 @@ pub fn forget_usb() {
 #[cfg_attr(not(any(moto_board, fogona_board)), allow(dead_code))]
 pub fn usb_access() -> bool {
     st().word & ST_USB != 0
-}
-/// The cable sent a touch (Moto G Pure: "@sys bench", which the runtime itself plays).
-#[cfg(moto_board)]
-pub fn cable_touch(now: u64) {
-    let s = st();
-    s.cable_sent = s.cable_sent.wrapping_add(1);
-    s.cable.seen(s.cable_sent, now);
-}
-/// The last touch may have come from the cable and not from the person's hand.
-fn cable_touched(now: u64) -> bool {
-    cable_wait(now) != 0
-}
-/// How many seconds that lasts yet.
-fn cable_wait(now: u64) -> u64 {
-    // the Moto G Play's worker counts them (usb_access.h FG_USB_TOUCHES)
-    #[cfg(fogona_board)]
-    st().cable.seen(unsafe { (0x0950_0000 as *const u32).add(56).read_volatile() }, now);
-    st().cable.wait(now)
 }
 /// Keep the state word from a call made elsewhere (touches, presents).
 pub fn note_word(w: u32) {
@@ -852,7 +828,6 @@ impl Runtime {
         self.diary_tick(now);
         let front = if self.focused { self.foreground.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid) } else { 0 };
         st().front = front;
-        cable_touched(now);
         let owner = if self.focused { self.foreground.and_then(|f| self.bundle_of(f)) } else { None };
         if st().front_owner.as_str() != owner.unwrap_or("") {
             st().front_owner = String::from(owner.unwrap_or(""));
@@ -1036,7 +1011,7 @@ impl Runtime {
             return;
         }
         let Some(r) = self.store.review.as_mut() else { return };
-        let blocked = !self.focused || self.power.asleep || locked() || !opened() || cable_touched(now);
+        let blocked = !self.focused || self.power.asleep || locked() || !opened();
         if r.shown {
             if gone || blocked {
                 if r.answer.is_none() { call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(INSTALL_PID)); }
@@ -1144,7 +1119,7 @@ impl Runtime {
             }
         } else if events & EV_ANSWER != 0 && answered == INSTALL_PID {
             if let Some(r) = self.store.review.as_mut().filter(|r| r.shown && r.answer.is_none() && now < r.until) {
-                r.answer = Some(events & EV_ALLOW != 0 && !locked() && opened() && !cable_touched(now));
+                r.answer = Some(events & EV_ALLOW != 0 && !locked() && opened());
             }
         } else if bt_answered {
         } else if events & EV_ANSWER != 0 && answered == sysui::SystemAsk::PID {
@@ -1571,13 +1546,8 @@ impl Runtime {
         let caller = self.caller(i);
         sysui::may(verb, w.next(), &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER);
-        let offer = self.setting("agent.offer");
-        // (Moto G Pure: the cable can also send the command itself)
-        if sysui::needs_a_hand(line, agent)
-            && (caller.usb || cable_touched(sys::now_ns()))
-            && !sysui::usb_tap_may_accept_app_offer(line, &caller, usb_access(), offer.as_deref())
-        {
-            note("refused: the last touch came from the cable");
+        if caller.usb && sysui::direct_usb_blocked(line, agent) {
+            note("refused: direct USB command");
             return Err("error touch the phone\n");
         }
         Ok(())
@@ -1605,7 +1575,7 @@ impl Runtime {
     /// "passcode" (set=0|1 busy=0|1), "passcode set", "passcode off" (Settings
     /// in front; Display's keypad asks for the digits), "lock", "consent
     /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home),
-    /// "usb" (on=0|1 busy=0|1 here=0|1 wait=SECONDS until a touch is a hand's), "usb on" (Settings: Display asks), "usb off".
+    /// "usb" (on=0|1 busy=0|1 here=0|1 wait=0 for older clients), "usb on" (Settings: Display asks), "usb off".
     pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
         let mut words = line.split_whitespace().skip(1);
         let ok = |b: bool| String::from(if b { "ok\n" } else { "error\n" });
@@ -1632,7 +1602,7 @@ impl Runtime {
             ("usb", None) => {
                 let bit = |b: bool| if b { "1" } else { "0" };
                 // (the emulator has no cable: Settings leaves the row out)
-                alloc::format!("on={} busy={} here={} wait={}\n", bit(usb_access()), bit(st().usb_asking), bit(cfg!(any(moto_board, fogona_board))), cable_wait(sys::now_ns()))
+                alloc::format!("on={} busy={} here={} wait=0\n", bit(usb_access()), bit(st().usb_asking), bit(cfg!(any(moto_board, fogona_board))))
             }
             ("usb", Some("on")) => String::from(ask_usb()),
             ("usb", Some("off")) => {
@@ -1680,4 +1650,4 @@ impl Runtime {
 pub fn credential_display_ready(pid:u32)->bool {
     pid!=0 && call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, 0).with_arg(pid)).op==OK
 }
-pub fn credential_cable()->bool { st().usb || cable_touched(sys::now_ns()) }
+pub fn credential_cable()->bool { st().usb }
