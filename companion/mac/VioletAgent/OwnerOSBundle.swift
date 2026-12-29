@@ -10,7 +10,6 @@ enum OwnerOSBundle {
     static let keyID: UInt32 = 3
     static let sector = 512
     static let manifestBytes = 224
-    static let signedBytes = 64
     static let nameBytes = 24
     private static let layoutAndroidV4: UInt32 = 3
 
