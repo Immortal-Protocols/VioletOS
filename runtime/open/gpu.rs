@@ -563,7 +563,7 @@ pub fn lane_busy() -> bool {
     #[cfg(not(fogona_vulkan))]
     false
 }
-/// Whether Home's motion must wait for the draw on the GPU; it is then next.
+/// Whether a motion that is composed by the GPU must wait for the draw on it; it is then next. (Applications open and close without the GPU: moving.rs.)
 pub fn motion_waits() -> bool {
     #[cfg(fogona_vulkan)]
     if lane_busy() {
@@ -1372,12 +1372,11 @@ impl GpuClient {
         }
         if with_ownership(|r|r.phase(self.client_id))==Some(ownership::Phase::Paused){return Answer::Done(0);}
         // Drop off-screen presents cleanly (matching /dev/violet/screen present()).
-        // Also drop while Home's swipe moves the app away so a 3D app cannot
-        // draw over the closing gesture; finish a waiting GPU-only opening motion
-        // once it reaches full size (`p >= 1.0`).
-        // While a shell motion is active (`!rt.app_shown() && rt.shell_moving()`),
-        // pace the caller on `Wait::Vsync` instead of returning 0 unthrottled so
-        // active 3D apps don't spin submitting frames and starving `SLOT_GPU`.
+        // (nor while a movement of Home's draws, or the top edge over another: a 3D application that drew every
+        // frame over them could not be closed. Its first frame ends an opening that waits for it)
+        // While such a movement goes on (`!rt.app_shown() && rt.shell_moving()`) the caller is
+        // paced on `Wait::Vsync` instead of returning 0 unthrottled, so active 3D apps don't spin
+        // submitting frames and starving `SLOT_GPU`.
         if !rt.gpu_present_ready(i) {
             if !rt.app_shown() && rt.shell_moving() {
                 return Answer::Vsync {
@@ -1387,9 +1386,10 @@ impl GpuClient {
             }
             return Answer::Done(0);
         }
-        // All of a picture that could have gone straight there, at its place.
+        // All of a picture that could have gone straight there, at its place. (Under the top edge or the
+        // night light none can: those are laid over it on the surface, and never twice over one pixel.)
         #[cfg(fogona_vulkan)]
-        let here = self.direct_top(target) == Some(y_req) && y_req + h == LINES;
+        let here = rt.gpu_direct_ready(i) && self.direct_top(target) == Some(y_req) && y_req + h == LINES;
         #[cfg(fogona_vulkan)]
         {
             if let Some(p) = self.picture_of(target) {

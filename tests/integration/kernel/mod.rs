@@ -199,6 +199,9 @@ pub mod sys {
     pub fn pause() {
         super::clock::advance_ns(1_000_000);
     }
+    pub fn pause_us(us: u32) {
+        super::clock::advance_ns(u64::from(us) * 1000);
+    }
     pub fn yield_now() {
         super::clock::advance_ns(1_000);
     }
@@ -320,12 +323,14 @@ pub mod pool {
     use std::cell::RefCell;
     /// 16 MiB per machine unless the test asks for another size.
     pub const PAGES: usize = (16 << 20) / PAGE;
+    /// What a test can have in all (`Pool::grow`); memory nobody touches costs nothing.
+    pub const MOST: usize = (64 << 20) / PAGE;
     thread_local!(static MEMORY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) });
     pub fn page_va(index: u32) -> usize {
         MEMORY.with(|m| {
             let mut m = m.borrow_mut();
             if m.is_empty() {
-                m.resize(PAGES * PAGE, 0);
+                *m = vec![0; MOST * PAGE];
             }
             m.as_mut_ptr() as usize + index as usize * PAGE
         })
@@ -368,6 +373,13 @@ pub mod pool {
         pub fn with_pages(pages: usize) -> Pool {
             assert!(pages <= PAGES);
             Pool { free: (0..pages as u32).rev().collect(), total: pages }
+        }
+        /// `pages` more, which are taken last.
+        pub fn grow(&mut self, pages: usize) {
+            assert!(self.total + pages <= MOST);
+            let more = (self.total as u32..(self.total + pages) as u32).rev();
+            self.free.splice(0..0, more);
+            self.total += pages;
         }
         pub fn cap(&self, index: u32) -> u32 {
             index

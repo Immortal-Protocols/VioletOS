@@ -2,7 +2,7 @@
 use super::*;
 use std::io::Write;
 
-pub(super) const VERSION_LIMIT: usize = 8;
+pub const VERSION_LIMIT: usize = 8;
 const POLICY_ASSET: &str = "violet-install.json";
 const RECEIPT_MAX_BYTES: usize = 1024;
 const INSTALL_PENDING: &[u8] = b"install pending\n";
@@ -256,25 +256,28 @@ pub(super) fn guard_update(existing: bool, prior: bool, selected: bool) -> Resul
     }
 }
 
+/// What of a release this phone could have, if anything.
+fn candidate(release: &json::Val, pkg_id: &str, arch: TargetArch) -> Result<Option<ReleaseAsset>, String> {
+    let named = release.get("tag_name").and_then(json::Val::as_str).is_some_and(safe_tag);
+    if !named || release.get("draft") == Some(&json::Val::Bool(true)) {
+        return Ok(None);
+    }
+    Ok(pick_asset_in_release(release, pkg_id, arch)?.filter(|asset| asset.digest.is_some()))
+}
+/// Whether this phone could have it. (Of those that came out before the last `VERSION_LIMIT` it is never asked.)
+pub fn fits(release: &json::Val, pkg_id: &str) -> bool {
+    matches!(candidate(release, pkg_id, TargetArch::current()), Ok(Some(_)))
+}
+
 fn candidates(data: &[u8], pkg_id: &str, arch: TargetArch) -> Result<Vec<ReleaseAsset>, String> {
     let json = json::parse(data).map_err(|_| "Malformed GitHub release list")?;
     let releases = json.as_arr().ok_or("Malformed GitHub release list")?;
     let mut out = Vec::new();
     let mut first_error = None;
     for release in releases.iter().take(VERSION_LIMIT) {
-        if release.get("draft") == Some(&json::Val::Bool(true)) {
-            continue;
-        }
-        if !release
-            .get("tag_name")
-            .and_then(json::Val::as_str)
-            .is_some_and(safe_tag)
-        {
-            continue;
-        }
-        match pick_asset_in_release(release, pkg_id, arch) {
-            Ok(Some(asset)) if asset.digest.is_some() => out.push(asset),
-            Ok(_) => {},
+        match candidate(release, pkg_id, arch) {
+            Ok(Some(asset)) => out.push(asset),
+            Ok(None) => {},
             Err(error) => { first_error.get_or_insert(error); }
         }
     }
@@ -390,7 +393,7 @@ fn receipt_name(pkg: &str, prefix: char) -> Option<String> {
 }
 
 fn receipt_path(pkg: &str, prefix: char) -> Option<PathBuf> {
-    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return None;
     }
     Some(cache_path().with_file_name(receipt_name(pkg, prefix)?))
@@ -473,6 +476,11 @@ pub fn load_receipt(pkg: &str) -> Option<Receipt> {
     read_receipt(&receipt_path(pkg, 'p')?)
 }
 
+/// Whether the store installed what goes by this name, though it may have lost the receipt (`commit_receipt`).
+pub fn came_through_store(pkg: &str) -> bool {
+    receipt_path(pkg, 'p').is_some_and(|path| present_or_uncertain(&path))
+}
+
 pub fn protected_update(pkg: &str) -> bool {
     receipt_path(pkg, 'r').is_some_and(|path| present_or_uncertain(&path))
         || load_receipt(pkg).is_some_and(|receipt| receipt.fresh_only)
@@ -482,7 +490,7 @@ pub fn protected_update(pkg: &str) -> bool {
 /// Record it before the installer commits; it is cleared only after a successful
 /// removal or a new unprotected install into a previously empty package slot.
 pub(super) fn persist_update_guard(pkg: &str) -> Result<(), String> {
-    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return Ok(());
     }
     let path = receipt_path(pkg, 'r').ok_or("Invalid update protection package")?;
@@ -493,7 +501,7 @@ pub(super) fn persist_update_guard(pkg: &str) -> Result<(), String> {
 /// Mark a possibly mutating install before calling Runtime. A crash after the
 /// package commit cannot expose the previous receipt as the new release.
 pub(super) fn begin_receipt(pkg: &str) -> Result<(), String> {
-    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return Ok(());
     }
     let path = receipt_path(pkg, 'p').ok_or("Invalid install receipt package")?;
@@ -503,7 +511,7 @@ pub(super) fn begin_receipt(pkg: &str) -> Result<(), String> {
 }
 
 pub(super) fn restore_previous_receipt(pkg: &str) -> Result<(), String> {
-    if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
+    if cfg!(not(target_env = "musl")) && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return Ok(());
     }
     let path = receipt_path(pkg, 'p').ok_or("Invalid install receipt package")?;

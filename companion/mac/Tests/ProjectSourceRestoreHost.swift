@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 @main enum ProjectSourceRestoreHost {
     struct Unexpected: Error { let detail: String }
@@ -128,8 +129,20 @@ import Foundation
         let nextTicket = try fresh.beginToolBuild(workspace: next.workspace, package: project.packageName)!
         try check(nextTicket.basedOnCheckpoint == restored && nextTicket.inputs.files == next.files, "stale next build")
         fresh.cancelToolBuild(nextTicket)
+        let digest = SHA256.hash(data: Data("test artifact 3".utf8)).map { String(format: "%02x", $0) }.joined()
+        func installed(_ device: String, _ hash: String) throws -> ProjectCatalog.Project? {
+            try fresh.installedVoiceProject(package: project.packageName, phone: device,
+                                            digest: hash, confirmedPromotion: false)
+        }
+        // The first restore is a different version than the installed artifact.
+        try refused { _ = try installed("mock-preview", digest) }
         let again = try restarted.restore(projectID: id, checkpoint: second, expectedCurrent: restored)
         try check(again.versions.count == 4 && again.versions.first?.restoredFrom == second, "later version unavailable")
+        let matched = try installed("mock-preview", digest)
+        try check(matched?.id == id && matched?.currentCheckpoint == again.currentCheckpoint &&
+                  matched?.installedRevisions["mock-preview"] == second, "restore lost installed identity")
+        try refused { _ = try installed("other", digest) }
+        try refused { _ = try installed("mock-preview", String(repeating: "0", count: 64)) }
         let latest = try fresh.nativeSource(identity: id.uuidString, editableRoot: edits)!
         try check(latest.files[source.entry] == bytes && latest.files[source.directory + "/manifest.txt"] != nil,
                   "restoring later version lost its files")

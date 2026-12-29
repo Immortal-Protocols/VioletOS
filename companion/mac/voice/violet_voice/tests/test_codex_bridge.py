@@ -25,7 +25,7 @@ from test_mac_typed_audio import _FakeBridge, _wait_for
 from violet_voice.bus import Bus
 from violet_voice.codex_client import CodexClient
 from test_mac_typed_audio import _FakeSpeaker, _FakeUtterance
-from violet_voice.codex_conductor import TaskAnnouncement
+from violet_voice.codex_conductor import CONVERSATION_POLICY, TaskAnnouncement
 from violet_voice.conductor import VioletConductor
 from violet_voice.local_inkling import InklingUnavailable, LocalInklingChat
 from violet_voice.transcripts import Transcripts
@@ -360,8 +360,9 @@ class CodexBridgeTests(unittest.TestCase):
         (self.codex.dir / "models.json").write_text(json.dumps({"models": [{"tool_mode": "code_mode_only"}]}))
         for session, online in (("conversation", True), ("app-1", True), ("other", False)):
             self.client.request("open", session, cwd=str(self.codex.dir), model="gpt-6.1-terra",
-                                instructions="", tools=[], modelPerTurn=True)
+                                instructions=CONVERSATION_POLICY, tools=[], modelPerTurn=True)
             start = self.codex.calls("thread/start")[-1]
+            self.assertEqual(start["developerInstructions"], CONVERSATION_POLICY)
             self.assertEqual(start["config"]["web_search"], "live" if online else "disabled")
             args = self.codex.calls("argv")[-1]
             self.assertIn('"network" = {"enabled" = ' + str(online).lower() + '}', ' '.join(args))

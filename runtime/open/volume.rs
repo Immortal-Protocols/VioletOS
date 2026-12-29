@@ -1,6 +1,6 @@
 //! The Open Runtime's requests to Storage that are not /data's files: the
-//! volume key at boot, the eMMC facts for the log, and the installed apps'
-//! extent (appstore.rs `Medium`: its sectors and its directory's tag). The
+//! volume key at boot, the eMMC facts for the log, how much of it is free,
+//! and the installed apps' extent (appstore.rs `Medium`: its sectors and its directory's tag). The
 //! module that includes this one (data.rs on AArch32, which reaches Storage
 //! through Runtime and the window itself; datalink.rs on AArch64, which asks
 //! the file bridge to) names `Storage` (a writeback `Port`), `app_call`
@@ -170,6 +170,13 @@ fn log_card() {
         if c[15] == 1 { "instructions" } else { "bitsliced" }
     );
     rate_line(c);
+}
+
+/// /data whole and what of it is free, in bytes (writeback.rs `volume_room`); None
+/// while there is no volume or it is closed. Settings' Storage shows it.
+#[cfg(not(small_catalog))]
+pub fn room() -> Option<(u64, u64)> {
+    writeback::volume_room(&mut Storage(0))
 }
 
 /// What the eMMC driver's multi-block runs moved since start and how fast

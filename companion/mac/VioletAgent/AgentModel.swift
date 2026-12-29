@@ -432,7 +432,7 @@ final class AgentModel: ObservableObject {
     private var chatModelSequence: UInt64 = 0
     private var chatModelFingerprint: Data?
     private var modelPickerReplyInFlight = false
-    private var modelSelectionReceipts: [String: (id: String, revision: String, error: String?)] = [:]
+    private var modelSelectionReceipts: [String: (id: String, revision: String, model: String?, level: String?, error: String?)] = [:]
     private var modelSelectionReceiptOrder: [String] = []
 
     private let handsetDictation = HandsetDictation()
@@ -702,6 +702,12 @@ final class AgentModel: ObservableObject {
         var install: (ok: Bool, text: String, title: String?)?
         var previewInstall: PreviewBuildConfirmation.Receipt?
         var historyOutputs: [String: PreviewToolBuild] = [:]
+        /// the last build that failed, until the same app builds
+        var failure: (name: String, why: BuildFailure)?
+        mutating func record(_ name: String, failure why: BuildFailure?, built: Bool) {
+            if let why { failure = (name, why) }
+            else if built, failure?.name == name { failure = nil }
+        }
         var voiceWorkspace: BuildCardHistory.VoiceWorkspace?
         var localInputs: BuildCardHistory.Snapshot?
         var phoneInstallAttempted = false
@@ -717,6 +723,8 @@ final class AgentModel: ObservableObject {
     private var building: Build?
     private var pendingBuildLink: (label: String, url: String)?
     private var builderReply = ""
+    /// the errors behind a failed build's card, by task: the voice server's result is spoken, so it carries none
+    private(set) var buildFailures: [Int: BuildFailure] = [:]
     @Published private(set) var missionBook = MissionBook()
     var missionBuilds: [MissionBuild] { missionBook.jobs }
     /// what the builder said it did for each mission build, as it went (the build's steps on the Mac)
@@ -838,6 +846,7 @@ final class AgentModel: ObservableObject {
     }
     private var installs: [String: InFlightInstall] = [:]
     private var bundleTransfers: [String: AppBundleDelivery.Pending] = [:]
+    private let installQueue = HostJobQueue()
     private var phoneSupportsAppBundleStream = false
     var canStreamAppBundles: Bool { online && phoneHelloDone && phoneSupportsAppBundleStream }
     private var unconfirmedInstalls = UnconfirmedAppInstallTracker()
@@ -2435,6 +2444,11 @@ final class AgentModel: ObservableObject {
             guard let self, let builder, self.builder === builder else { return }
             self.builderReply = text
         }
+        // `./build NAME` in the builder's shell, which is how it builds in a workspace
+        (builder as? Codex)?.onCommand = { [weak self, weak builder] output in
+            guard let self, let builder, self.builder === builder, let ran = BuildFailure.shell(output) else { return }
+            self.building?.record(ran.name, failure: ran.failure, built: ran.failure == nil)
+        }
         builder.onProgress = { [weak self, weak builder] p in
             guard let self, let builder, self.builder === builder, let b = self.building else { return }
             self.log("builder: \(p)")
@@ -2617,6 +2631,10 @@ final class AgentModel: ObservableObject {
                     }
                     await MainActor.run {
                         if let buildID, self.building?.id == buildID {
+                            if tool == "emulator_apps_build", let package = normalizedArgs["name"] as? String {
+                                self.building?.record(package, failure: BuildFailure(toolResponse: result),
+                                                      built: result["success"] as? Bool == true)
+                            }
                             if let package = normalizedArgs["name"] as? String,
                                let output = PreviewToolBuild.result(result, package: package)?.build {
                                 self.building?.historyOutputs[package] = output
@@ -2926,6 +2944,12 @@ final class AgentModel: ObservableObject {
         guard let result = localCompletion, !localInstallPending else { return }
         localCompletion = nil
         builderReply = result.summary
+        if !result.ok, let split = result.summary.range(of: "\n\n") {
+            // one line, then the errors (violet_builder/server.py): the line is spoken, the errors go on the card
+            builderReply = BuildFailure.spoken
+            building?.failure = ("", BuildFailure(summary: String(result.summary[..<split.lowerBound]),
+                                                  diagnostics: String(result.summary[split.upperBound...])))
+        }
         buildEnded(result.ok, expectsInstall: result.ok)
     }
 
@@ -3541,6 +3565,7 @@ final class AgentModel: ObservableObject {
         }
         idleBuilder?.cancel()
         builderReply = ""
+        buildFailures[task] = nil   // (the voice server counts its tasks from one again when it restarts)
         cardSent.remove(task)
         installedTaskApps.removeValue(forKey: task)
         guard let choice = PhoneBuilderRoute.choice(selected: backendKind.rawValue,
@@ -3817,6 +3842,7 @@ final class AgentModel: ObservableObject {
         host.buildServices.builds.finish(b.id)
         idleBuilder?.cancel()
         if let mission = b.mission {
+            if let failure = b.failure { builderReply = "It didn’t build: " + failure.why.summary }
             finishMissionBuild(mission)
             reapBuilder()
             if refreshBuilderAfterBuild {
@@ -3860,6 +3886,11 @@ final class AgentModel: ObservableObject {
         else if let preview { logOutcomes.append(preview.text) }
         else if expectsInstall { logOutcomes.append("Installation was not confirmed.") }
         if !reply.isEmpty { logOutcomes.append(reply) }
+        if status == "failed", let failure = b.failure {
+            logOutcomes.append("Build error: \(failure.why.summary)")
+            // (kept before the voice server says the task ended, which is when its card is drawn again)
+            buildFailures[b.task] = failure.why
+        }
         let logSummary = logOutcomes.joined(separator: " ")
 
         let spoken: String
@@ -3890,6 +3921,8 @@ final class AgentModel: ObservableObject {
             spoken = Self.stripURLs(install.text)
         } else if !cleanReply.isEmpty {
             spoken = cleanReply
+        } else if status == "failed", b.failure != nil {
+            spoken = BuildFailure.spoken
         } else if !ok {
             spoken = "The builder stopped before finishing."
         } else if expectsInstall {
@@ -4367,28 +4400,44 @@ final class AgentModel: ObservableObject {
 
     private var handsetChatModelOptions: [HandsetModelPickerPolicy.Option] {
         let localReady = speechEnabled && voiceModelsDownloaded && inklingAssetsInstalled
-        let localReason = !speechEnabled ? "Enable Violet on your Mac first."
-            : (!voiceModelsDownloaded ? "Finish voice model setup on your Mac first."
-               : (!inklingAssetsInstalled ? "Set up Inkling in Models on your Mac first." : ""))
+        // (as short as a row on a phone has room for)
+        let localReason = !speechEnabled ? "Off on your Mac" : (localReady ? "" : "Set up on your Mac")
         let cloudReady = codexInstalled && codexSignIn == .signedIn && activeLogin != nil
         let claudeReady = claudeSignIn == .signedIn && activeClaudeLogin != nil
         let antigravityReady = antigravitySignIn == .signedIn && activeAntigravityLogin != nil
+        let gpt = handsetModels(.codex, codexSignIn), claude = handsetModels(.claude, claudeSignIn), gemini = handsetModels(.antigravity, antigravitySignIn)
         return [
             .init(id: "local", label: "Inkling", available: localReady, reason: localReason),
-            .init(id: "codex", label: "ChatGPT", available: cloudReady, reason: cloudReady ? "" : "Sign in to ChatGPT on your Mac first."),
-            .init(id: "claude", label: "Claude", available: claudeReady, reason: claudeReady ? "" : "Sign in to Claude Code on your Mac first."),
-            .init(id: "antigravity", label: "Antigravity", available: antigravityReady, reason: antigravityReady ? "" : "Sign in to Google Antigravity on your Mac first.")
+            .init(id: "codex", label: "ChatGPT", available: cloudReady, reason: cloudReady ? "" : "Sign in on your Mac",
+                  models: gpt.models, model: gpt.model, level: gpt.level),
+            .init(id: "claude", label: "Claude", available: claudeReady, reason: claudeReady ? "" : "Sign in on your Mac",
+                  models: claude.models, model: claude.model, level: claude.level),
+            .init(id: "antigravity", label: "Antigravity", available: antigravityReady, reason: antigravityReady ? "" : "Sign in on your Mac",
+                  models: gemini.models, model: gemini.model, level: gemini.level)
         ]
+    }
+
+    /// The path the phone's messages take now: each has its own usual model until somebody picks one.
+    private var handsetPath: ChatPath { usesTypedChat ? .typedChat : .voiceWorker }
+
+    /// The models of a service as this Mac has them for its account, the one that answers and how hard it thinks.
+    private func handsetModels(_ provider: ModelProvider, _ signIn: CodexSignIn) -> (models: [HandsetModelPickerPolicy.Model], model: String?, level: String?) {
+        let choices = host.modelChoices
+        let decision = choices.decision(provider) { $0.path = handsetPath; $0.signedIn = signIn.signedIn }
+        let listed = (provider == .antigravity ? choices.antigravityCatalog : provider == .claude ? choices.claudeCatalog : choices.catalog)?.models ?? []
+        let models = decision.rows.prefix(12).map { row in
+            HandsetModelPickerPolicy.Model(id: row.id, name: row.name,
+                                           levels: listed.first { $0.id == row.id }?.efforts ?? (row.selected ? decision.levels : []),
+                                           usable: !row.unavailable)
+        }
+        return (Array(models), decision.route?.model, decision.level)
     }
 
     /// Snapshot belongs to this authenticated tenant and this Mac profile.
     /// A fresh opaque revision invalidates requests prepared against older choices.
     func sendChatModels(force: Bool = false, requestID: String? = nil, error: String? = nil) {
         guard phone != nil else { return }
-        let options = handsetChatModelOptions.map { option -> [String: Any] in
-            ["id": option.id, "label": option.label, "available": option.available, "reason": option.reason]
-        }
-        let state: [String: Any] = ["selected": backendKind.rawValue, "options": options]
+        let state: [String: Any] = ["selected": backendKind.rawValue, "options": handsetChatModelOptions.map(\.json)]
         let fingerprint = try? JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
         let changed = fingerprint != chatModelFingerprint
         if changed {
@@ -4411,13 +4460,14 @@ final class AgentModel: ObservableObject {
         let id = packet["id"] as? String ?? ""
         let revision = packet["revision"] as? String ?? ""
         let requestID = packet["request_id"] as? String ?? ""
+        let model = packet["model"] as? String, level = packet["level"] as? String
         sendChatModels()
         guard let key = phone?.key, online, host.tenants[key] === self else {
             sendChatModels(force: true, requestID: requestID, error: "Check your pairing on the Mac.")
             return
         }
         if let receipt = modelSelectionReceipts[requestID] {
-            let error = receipt.id == id && receipt.revision == revision ? receipt.error
+            let error = receipt.id == id && receipt.revision == revision && receipt.model == model && receipt.level == level ? receipt.error
                 : "This request identifier was already used for another model choice."
             sendChatModels(force: true, requestID: requestID, error: error)
             return
@@ -4426,14 +4476,20 @@ final class AgentModel: ObservableObject {
         let busy = targetKeys.contains { host.tenants[$0]?.handsetModelPickerBusy == true }
         var error = HandsetModelPickerPolicy.validate(id: id, revision: revision, requestID: requestID,
             currentRevision: chatModelRevision, options: handsetChatModelOptions, busy: busy,
-            identityBound: !targetKeys.isEmpty && targetKeys.contains(key))
-        if error == nil, let kind = AgentBackendKind(rawValue: id) {
+            identityBound: !targetKeys.isEmpty && targetKeys.contains(key), selected: backendKind.rawValue, model: model, level: level)
+        if error == nil, let kind = AgentBackendKind(rawValue: id), kind != backendKind || model == nil {
             error = host.setConversationBackend(kind, source: self)
+        }
+        // One of the service's own models, and how hard it thinks: the choice this Mac keeps for its account.
+        if error == nil, let model, let provider = ModelProvider(rawValue: id), provider == .codex || provider == .claude || provider == .antigravity {
+            let path = handsetPath
+            if host.modelChoices.route(path, provider: provider).model != model { host.modelChoices.choose(provider, model: model, path: path) }
+            if let level, host.modelChoices.route(path, provider: provider).effort != level { host.modelChoices.choose(provider, effort: level, path: path) }
         }
         // Invalid IDs never occupy the receipt cache. The profile revision changes
         // whenever a saved choice changes, including across process restarts.
         if requestID.utf8.count == 32 && requestID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
-            modelSelectionReceipts[requestID] = (id, revision, error)
+            modelSelectionReceipts[requestID] = (id, revision, model, level, error)
             modelSelectionReceiptOrder.append(requestID)
             if modelSelectionReceiptOrder.count > 256 {
                 let old = modelSelectionReceiptOrder.removeFirst()
@@ -5813,7 +5869,7 @@ final class AgentModel: ObservableObject {
                 return done(false, "The selected phone changed before installation.")
             }
             self.send(name: name, title: title, data: data, timeout: 90, request: delivery, origin: origin, draft: previewDraft,
-                      verifiedDeviceBuild: deviceProof, bundleProgram: true) { ok, error in
+                      verifiedDeviceBuild: deviceProof, bundleProgram: true, builderID: builderID) { ok, error in
                 finish(ok, ok && afterRestart ? "Installed \(title) on the phone, but Python on the phone is new: ask the user to restart the phone (hold the power button) before opening \(title)." : error)
             }
         }
@@ -5978,7 +6034,34 @@ final class AgentModel: ObservableObject {
     private func send(name: String, title: String, data: Data, timeout: Double, request delivery: UUID? = nil,
                       origin: HandsetInstallOrigin? = nil, draft: PromotionService.AppInstallConfirmation? = nil,
                       verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild? = nil, bundleProgram: Bool = false,
-                      _ done: @escaping (Bool, String) -> Void) {
+                      builderID: UUID? = nil, _ done: @escaping (Bool, String) -> Void) {
+        let peerKey = phone?.key
+        let job = UUID()
+        installQueue.submit(job) { [weak self] in
+            guard let self else { return }
+            let finish: (Bool, String) -> Void = { [weak self] ok, detail in
+                defer { self?.installQueue.finish(job) }
+                done(ok, detail)
+            }
+            guard self.online, self.phone?.key == peerKey else {
+                return finish(false, "The phone changed or disconnected before the install started.")
+            }
+            guard delivery == nil || self.missionDelivery?.token == delivery,
+                  VoiceAppEdit.canTransfer(builderID, active: self.building?.id, cancelled: self.building?.cancelled) else {
+                return finish(false, "The build stopped before the app was sent.")
+            }
+            self.sendQueued(name: name, title: title, data: data, timeout: timeout, request: delivery,
+                            origin: origin, draft: draft, verifiedDeviceBuild: verifiedDeviceBuild,
+                            bundleProgram: bundleProgram, finish)
+        }
+    }
+
+    /// The phone has one app staging slot. Start the next send only after the
+    /// previous exact-request receipt, failure or disconnect has released it.
+    private func sendQueued(name: String, title: String, data: Data, timeout: Double, request delivery: UUID?,
+                            origin: HandsetInstallOrigin?, draft: PromotionService.AppInstallConfirmation?,
+                            verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild?, bundleProgram: Bool,
+                            _ done: @escaping (Bool, String) -> Void) {
         guard installs[name] == nil else { return done(false, "an install for this app is already in progress") }
         let peerKey = phone?.key
         if let origin, origin.phoneKey != peerKey || origin.name != name {
@@ -6066,6 +6149,9 @@ final class AgentModel: ObservableObject {
               installs[name]?.request == pending.request, installs[name]?.phoneKey == pending.phone,
               let action = pending.progress(packet, phone: phone?.key) else { return }
         bundleTransfers[name] = pending
+        if packet["retry"] as? Bool == true {
+            log("recovered bundle progress for \(name) at \(pending.stream.lastAcknowledged)")
+        }
         switch action {
         case .chunks(let chunks):
             for chunk in chunks {
@@ -6732,6 +6818,77 @@ extension AgentModel {
         }
         voiceDiagnostic(.source, .ready, turn: request.turn)
         return target
+    }
+
+    /// A Home Mod action always forks the exact selected installed package. Existing
+    /// derivatives of an original are candidates only when the owner selects them.
+    @MainActor func preparePhoneMod(package: String, chatID: String) async throws -> ModTarget {
+        guard let peer = phone?.key, peer == host.physicalPhone?.key, online, phoneAppsSyncedLive,
+              let root = Emulator.shared.resolvedOSWorkspaceURL,
+              let chat = host.chatStore.folder(of: chatID) else { throw BuildCardHistory.Failure.staleBuild }
+        let manifest = try await host.phoneTwinSync.voiceManifest(phoneKey: peer)
+        let entries = manifest.apps.filter { $0.safeAppName == package }
+        let apps = phoneApps.filter { $0.name == package }
+        guard phone?.key == peer, host.physicalPhone?.key == peer, apps.count == 1, let app = apps.first,
+              entries.count <= 1, app.builtIn || entries.count == 1 else { throw BuildCardHistory.Failure.staleBuild }
+        let digest = entries.first?.sha256
+        let history = BuildCardHistory(support: host.support, workspace: AgentIsolation.macBuildsDirectory(support: host.support),
+                                       gitExecutable: BuildCardHistory.bundledGit())
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let catalog: DirectoryApp
+        let source: URL
+        var verified: GitHubApps.ModInput?
+        if let digest, let project = try history.installedVoiceProject(package: package, phone: peer, digest: digest, confirmedPromotion: false),
+           let local = try history.nativeSource(identity: project.id.uuidString, editableRoot: root) {
+            guard local.project.packageName == package, local.checkpoint == project.currentCheckpoint, !local.workingChanged, !local.canonicalWorkingChanged else { throw BuildCardHistory.Failure.changedSource }
+            guard let language = AppLanguagePolicy.Language(rawValue: project.language.rawValue) else { throw BuildCardHistory.Failure.changedSource }
+            catalog = DirectoryApp(repo: project.origin?.repository ?? "", owner: project.origin?.attribution ?? "Made by you", package: package, title: app.title, blurb: "", kind: .tools, updated: nil)
+            source = local.workspace.appendingPathComponent(BuildCardSource(language: language, package: package).directory)
+            verified = .init(folder: source, repository: catalog.repo, release: project.origin?.release,
+                revision: project.currentCheckpoint ?? "", artifactDigest: digest)
+        } else if app.builtIn, digest == nil {
+            catalog = DirectoryApp(repo: "", owner: "", package: package, title: app.title, blurb: "", kind: .tools, updated: nil, builtIn: true)
+            let checkout = host.repo
+            source = try await Task.detached {
+                try VoiceAppEdit.builtinSource(package: package, base: manifest.baseCommit, repo: checkout, destination: temporary)
+            }.value
+        } else if !app.builtIn, let selected = AppDirectory.phoneStoreMod(package: package) {
+            catalog = selected
+            let input = try await ModSourceIdentity.phoneStoreSource(package: package, installedDigest: digest, workspace: temporary)
+            verified = input
+            source = input.folder
+        } else {
+            let candidates = AppDirectoryStore.shared.installedModCandidates(package: package)
+            guard !app.builtIn, let digest, candidates.count == 1, let selected = candidates.first else { throw BuildCardHistory.Failure.missingSource }
+            catalog = selected
+            let input = try await GitHubApps.modSource(selected, installedDigest: digest, workspace: temporary,
+                sourceHelper: host.repo.appendingPathComponent("companion/mac/scripts/github_source.py"))
+            verified = input
+            source = input.folder
+        }
+        var mod = ModRequest(catalog)
+        mod.verifiedSource = verified
+        let folders = ChatFolders(chat: chat, work: nil)
+        guard let folder = folders.projectWorkspace(mod.id),
+              await host.buildServices.prepareMod(host: host, chat: chat, projectID: mod.id),
+              phone?.key == peer, host.physicalPhone?.key == peer, MacChat.shared.chatID == chatID else { throw BuildCardHistory.Failure.staleBuild }
+        let newID = mod.id
+        mod.prepare(support: host.support, checkout: host.repo, privateWorkspace: folder, fetched: source,
+            prepareFork: { leaf, title, preparation in
+                try history.prepareMod(workspace: folder, leaf: leaf, package: newID, original: package, title: title,
+                    origin: .init(attribution: catalog.maker, repository: catalog.repo.isEmpty ? nil : catalog.repo,
+                        release: verified?.release, sourceRevision: catalog.builtIn ? manifest.baseCommit : verified?.revision),
+                    parentWorkspace: nil, requiresPreparation: preparation)
+            })
+        guard mod.privateSource != nil else { throw BuildCardHistory.Failure.missingSource }
+        let selected: VoiceAppEdit.Source
+        if let pending = try history.pendingMod(identity: newID, chatScratch: folders.scratch) { selected = .init(pending) }
+        else if let ready = try history.nativeSource(identity: newID, editableRoot: root, chatScratch: folders.scratch) { selected = .init(ready) }
+        else { throw BuildCardHistory.Failure.missingSource }
+        guard selected.package == newID, selected.package != package else { throw BuildCardHistory.Failure.changedSource }
+        return ModTarget(project: selected.project, package: selected.package, workspace: selected.folder,
+            context: mod.prompt(changeSupplied: true))
     }
 
     @MainActor private func prepareVoiceMod(app: PhoneApp, digest: String?, base: String, peer: String,

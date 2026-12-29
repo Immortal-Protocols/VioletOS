@@ -63,6 +63,7 @@ enum BuildCardTemplateHost {
             precondition(BuildCardSource.cUIExample.contains(token), "missing C screen or event operation: \(token)")
         }
         precondition(cRepair.contains("error: undeclared identifier") && !cRepair.contains("App::run"))
+        buildFailures()
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--write-c-example" {
             try BuildCardSource.cUIExample.write(toFile: CommandLine.arguments[2], atomically: true, encoding: .utf8)
         }
@@ -70,5 +71,53 @@ enum BuildCardTemplateHost {
             try BuildCardSource.rustUIExample.write(toFile: CommandLine.arguments[2], atomically: true, encoding: .utf8)
         }
         print("BuildCardTemplateHost: readiness and writer repair regressions passed")
+    }
+
+    /// What the owner's card and the agent are each told about a build that failed.
+    static func buildFailures() {
+        let errors = "error[E0308]: mismatched types\n --> apps/one/src/main.rs:4:31\n  |\n4 | ui.card_stat(\"Count\", *n);\n  | expected `&str`, found `i32`"
+        let line = "mismatched types: expected `&str`, found `i32` (src/main.rs line 4)"
+        let json = "{\"ok\": false, \"name\": \"one\", \"error\": \"\(line)\", \"errors\": 1, \"seconds\": 0.1}"
+        let split = BuildFailure(stdout: json + "\n", stderr: errors + "\n")
+        precondition(split.summary == line && split.diagnostics == errors && !split.setup)
+        precondition(BuildFailure(stdout: errors + "\n" + json) == split, "one pipe or two, the same failure; the result line is not shown")
+        precondition(split.card.hasPrefix(BuildFailure.lead + line + "\n\n") && split.card.hasSuffix(errors))
+
+        // through the tool's answer to the agent and back to the card
+        let answer: [String: Any] = CapabilityErrorPayload.buildFailed(split.forAgent)
+        precondition(split.forAgent.contains(errors) && split.forAgent.hasSuffix(BuildFailure.repair))
+        precondition(BuildFailure(toolResponse: answer) == split)
+        precondition(BuildFailure(toolResponse: ["success": true, "contentItems": []]) == nil)
+        precondition(BuildFailure(toolResponse: CapabilityErrorPayload.other) == nil, "a refused tool says nothing about the app")
+
+        let setup = BuildFailure(stdout: #"{"ok": false, "name": "c", "error": "Install cargo", "setup": true}"#, stderr: "Install cargo")
+        precondition(setup.setup && setup.forAgent.hasSuffix(BuildFailure.noRepair) && !setup.forAgent.contains(BuildFailure.repair))
+        precondition(BuildFailure(toolResponse: CapabilityErrorPayload.buildFailed(setup.forAgent))?.setup == true)
+
+        // tools that give no summary: cargo itself, clang, Python, silence
+        let cargo = "   Compiling one\nwarning: unused\n" + errors + "\nerror: could not compile `one`"
+        precondition(BuildFailure(stdout: "", stderr: cargo).summary == "mismatched types")
+        precondition(BuildFailure(stdout: "", stderr: "In file included\nphone.c:3:5: error: expected ';'\n").summary == "phone.c:3:5: error: expected ';'")
+        precondition(BuildFailure(stdout: "", stderr: "Traceback (most recent call last):\n  File \"main.py\", line 4\nNameError: x").summary == "NameError: x")
+        precondition(BuildFailure(stdout: "", stderr: "").summary == "The build tools gave no reason.")
+
+        // `./build NAME` in an agent's shell, and commands that are no build
+        precondition(BuildFailure.shell(errors + "\n" + json)?.failure == split)
+        let worked = BuildFailure.shell(#"{"ok": true, "name": "one", "path": "/w/one"}"#)
+        precondition(worked?.name == "one" && worked?.failure == nil)
+        for other in ["", "total 4", #"{"ok": true}"#, #"{"ok": false, "name": "x"}"#] { precondition(BuildFailure.shell(other) == nil) }
+
+        let many = BuildFailure(summary: line, diagnostics: String(repeating: errors + "\n\n", count: 60))
+        precondition(many.card.count < 4_300 && many.card.contains(errors), "a kept card stays small")
+    }
+}
+
+/// The shapes CapabilityError.aiToolPayload gives (CapabilityCatalog.swift).
+enum CapabilityErrorPayload {
+    static func buildFailed(_ message: String) -> [String: Any] { payload("build_failed", message) }
+    static let other = payload("forbidden", "Only the selected app may be changed.")
+    private static func payload(_ code: String, _ message: String) -> [String: Any] {
+        let data = try! JSONSerialization.data(withJSONObject: ["ok": false, "errorCode": code, "error": message])
+        return ["success": false, "contentItems": [["type": "inputText", "text": String(decoding: data, as: UTF8.self)]]]
     }
 }

@@ -256,6 +256,10 @@ start = len(everything())
 open_icon("victim")
 until("the victim did not write its files", lambda: "victim: wrote" in everything()[start:], 60)
 until("the victim did not go Home", lambda: home_shown() > shown, 30)
+# Home says so while the window is still on its way there, and a tap on that
+# takes hold of it and opens it again (runtime/open/app_motion.rs).
+until("the victim did not end", lambda: re.search(r"victim \(pid \d+\) exited", everything()[start:]), 30)
+time.sleep(1)
 start = len(everything())
 open_icon("probe")
 until("the probe did not finish", lambda: re.search(r"policy: (ok|FAILED) \d+ checks", everything()[start:]), 90)
@@ -746,7 +750,8 @@ def budget():
     return w
 def px(x, y):
     return struct.unpack_from("<I", screen, (y * 720 + x) * 4)[0]
-BAND_BG, ACCENT, PANEL = 0xffdddddb, 0xffd1b0fe, 0xff302a39
+# Classic uses the warm ground. Ash has a different status band.
+BAND_BG, ACCENT, PANEL = 0xffe0dfd8, 0xffd1b0fe, 0xff302a39
 low = mmap.mmap(ram.fileno(), 0x4000, offset=0x49000000 - 0x40000000)
 def power():
     # targets/qemu/power.rs words 17 (held) and 18 (presses); 13 bit 0 the wake line.

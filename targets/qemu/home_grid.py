@@ -4,7 +4,7 @@ ORDER = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps"
          "arcade", "chess", "meld", "health", "pixels",
          "violet-repos", "store", "settings", "community", "ladybird", "missions"]
 STUDIO_ORDER = [
-    "missions", "store", "violet-repos", "arcade", "settings", "locomo", "music",
+    "missions", "store", "osstore", "violet-repos", "arcade", "settings", "locomo", "music",
     "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
     "myviolet", "maps", "chess", "meld", "hypernova", "moonlander", "pixels",
     "community", "ladybird",
@@ -18,7 +18,7 @@ ON_HOME = {
 }
 STUDIO_ON_HOME = {
     "missions", "music", "locomo", "recorder", "calculator", "compass", "notes",
-    "faceplate-notes", "arcade", "health", "store", "violet-repos", "settings",
+    "faceplate-notes", "arcade", "health", "store", "osstore", "violet-repos", "settings",
     "myviolet", "bitchat", "violet3d", "abi64", "sounds",
 }
 GAMES = {"chess", "meld", "hypernova", "moonlander", "orbit", "stack", "bastion", "skybreak", "violetcity"}

@@ -8,7 +8,8 @@
 //!                Power's lock table is full.
 //!   wakelock 0   release it.
 //!   wakelocks    who holds locks now and each holder's totals.
-//!   power        the thermal level, operating point and battery estimate.
+//!   power        the thermal level, operating point and battery estimate,
+//!                and how fast the charge goes (`Drain`).
 //!   power hw [n] the board's power hardware as raw words (bring-up).
 //!   power dvfs auto|off|N  the frequency governor by the load, off (the
 //!                board's boot point) or held at point N (developer).
@@ -87,6 +88,53 @@ pub fn holds(pid: u32, now_ns: u64) -> bool {
 pub fn left_ns(pid: u32, left: u64, now_ns: u64) -> u64 {
     // (In the first GRACE_NS after boot this is in the future: Visible.)
     if holds(pid, now_ns) { left.max(now_ns.wrapping_sub(GRACE_NS)) } else { left }
+}
+
+/// How fast the charge goes while no cable brings power: when each of the
+/// last ten percents went, from step to step, so that neither the first nor
+/// the last counts in part, and a night that cost little does not hide a day
+/// that costs much.
+struct Drain {
+    /// When the charge came down to this percent, the earliest first.
+    steps: [(u64, u32); 11],
+    n: usize,
+    seen: Option<u32>,
+}
+impl Drain {
+    const NEW: Drain = Drain { steps: [(0, 0); 11], n: 0, seen: None };
+    /// The charge at `now`; None: a cable brings power, or it cannot be read.
+    fn see(&mut self, percent: Option<u32>, now: u64) {
+        match (percent, self.seen) {
+            (Some(p), Some(was)) if p == was => {}
+            (Some(p), Some(was)) if p < was => {
+                if self.n == self.steps.len() {
+                    self.steps.copy_within(1.., 0);
+                    self.n -= 1;
+                }
+                self.steps[self.n] = (now, p);
+                self.n += 1;
+            }
+            // (the first after a cable, or one that went up: from here on)
+            _ => self.n = 0,
+        }
+        self.seen = percent;
+    }
+    /// How many percent went, and in how many seconds; (0, 0) before two steps.
+    fn rate(&self) -> (u32, u64) {
+        match &self.steps[..self.n] {
+            [first, .., last] => (first.1 - last.1, last.0.saturating_sub(first.0) / 1_000_000_000),
+            _ => (0, 0),
+        }
+    }
+}
+static mut DRAIN: Drain = Drain::NEW;
+fn drain() -> &'static mut Drain {
+    // The Open Runtime is single-threaded.
+    unsafe { &mut *core::ptr::addr_of_mut!(DRAIN) }
+}
+/// What the band just read of the battery (trusted_ui.rs `ui_tick`).
+pub fn battery_seen(percent: Option<u32>, now: u64) {
+    drain().see(percent, now);
 }
 
 fn word(m: &Message, i: usize) -> u32 {
@@ -202,12 +250,13 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             let charge = u32::from_le_bytes([r.tail[0], r.tail[1], r.tail[2], r.tail[3]]);
             let volts = u32::from_le_bytes([r.tail[4], r.tail[5], r.tail[6], r.tail[7]]);
             alloc::format!(
-                "sensor={} temp_mc={} level={} dvfs={} opp={} khz={} battery={} locks={} held={} screen={} deferred={} charge={} source={} input_ma={} charge_ma={} vreg_mv={}\n",
+                "sensor={} temp_mc={} level={} dvfs={} opp={} khz={} battery={} locks={} held={} screen={} deferred={} charge={} source={} input_ma={} charge_ma={} vreg_mv={} drain={} drain_s={}\n",
                 sensor, word(&r, 0) as i32, r.value, (r.arg & POWER_INFO_DVFS != 0) as u32, word(&r, 1), word(&r, 2),
                 word(&r, 5) as i32, word(&r, 4), word(&r, 3),
                 (r.arg & POWER_INFO_SCREEN_OFF == 0) as u32, (r.arg & POWER_INFO_SLEEP_DEFERRED != 0) as u32,
                 charge_state(charge & 0xf), ["none", "usb", "adapter", "detecting"][((charge >> 4) & 3) as usize],
-                ((charge >> 12) & 0xff) * 100, ((charge >> 20) & 0xff) * 20, volts & 0xffff
+                ((charge >> 12) & 0xff) * 100, ((charge >> 20) & 0xff) * 20, volts & 0xffff,
+                drain().rate().0, drain().rate().1
             )
         }
         (Some("power"), Some("dvfs"), Some(mode)) => {

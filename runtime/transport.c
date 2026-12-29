@@ -156,8 +156,8 @@ void system_wake(unsigned reason) {
 // signal left from an earlier sleep only costs a pass of the loop. Without
 // the timekeeper (an older supervisor, a timer that does not fire), and
 // while Radio holds the CPU, it yields, as it always did.
-void delay_ms(unsigned ms) {
-  unsigned start = ticks(), span = ms * ticks_per_ms, gone;
+static void delay_ticks(unsigned span) {
+  unsigned start = ticks(), gone;
   while ((gone = ticks() - start) < span) {
     if (tk_on == TK_LIVE) {
       tk_arm(span - gone);
@@ -167,6 +167,9 @@ void delay_ms(unsigned ms) {
     }
   }
 }
+void delay_ms(unsigned ms) { delay_ticks(ms * ticks_per_ms); }
+// For what is there in a fraction of a millisecond (Storage's answers).
+void delay_us(unsigned us) { delay_ticks((unsigned)((unsigned long long)us * ticks_per_ms / 1000)); }
 
 /* Radio's WMT handshake polls the connectivity chip's UART, which has a small
    FIFO and no flow control: a thread that preempts Radio mid-exchange (the

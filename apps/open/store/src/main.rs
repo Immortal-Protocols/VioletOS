@@ -14,9 +14,22 @@
 //! application that is not here, touched anywhere but its key, opens its page from the right:
 //! its picture large, its name and maker, three figures, a line about it, what it may use,
 //! its kind and where it comes from, and at the foot Get and the agent's key.
+/// Who is who: faces and the owner's GitHub name, as Missions and the OS Store know them.
+#[allow(dead_code)]
+mod board;
 mod catalogue;
+mod front;
+#[cfg(test)]
+mod front_tests;
 mod github;
+mod looks;
+mod made;
 mod motion;
+#[path = "../../missions/src/pic.rs"]
+#[allow(dead_code)]
+mod pic;
+mod shelf;
+mod show;
 mod studio;
 /// (8 Dec) Your own applications, as My Violet keeps them (its list and the shared settings).
 #[path = "../../myviolet/src/mine.rs"]
@@ -58,14 +71,48 @@ fn mark_mine(pkg_id: &str) {
     violet::sys(&format!("set fp.mineApps {}", names.join(",")));
 }
 
+/// What the phone says of its applications, and what the store wrote down of those it installed. Each of these is an answer of the
+/// runtime or a file; with thirty applications they take a third of a second. So the loop that draws asks for them and goes on
+/// (`Store::rebuild_catalog`), and looks only at what came last. (It read all of it at every step of a download, and what showed how far
+/// that was stood still meanwhile.)
+pub struct Things {
+    entries: Vec<Entry>,
+    /// Who the owner is on GitHub.
+    me: String,
+    /// What came through the store, by its name on the phone, and from where, as far as the store still knows.
+    receipts: HashMap<String, Option<github::versions::Receipt>>,
+    /// What may only be installed anew, not over what is there.
+    guarded: HashSet<String>,
+}
+
+impl Things {
+    /// What the first picture of the store needs: which applications there are. The rest comes with the first reading beside it.
+    fn first(remote: &[github::RemoteRepo]) -> Things {
+        Things { entries: catalog(remote), me: board::me(), receipts: HashMap::new(), guarded: HashSet::new() }
+    }
+    fn read(remote: &[github::RemoteRepo]) -> Things {
+        use github::versions::{came_through_store, load_receipt, protected_update};
+        let entries = catalog(remote);
+        let (mut receipts, mut guarded) = (HashMap::new(), HashSet::new());
+        for id in entries.iter().filter(|e| e.installed && e.removable).map(|e| &e.id) {
+            if came_through_store(id) {
+                receipts.insert(id.clone(), load_receipt(id));
+            }
+            if protected_update(id) {
+                guarded.insert(id.clone());
+            }
+        }
+        Things { entries, me: board::me(), receipts, guarded }
+    }
+}
+
 fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
     let installed = violet::sys("installed");
-    let mut all = catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote);
-    all.extend(yours(&mine::State::read()));
-    all
+    catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote)
 }
 
+#[cfg(test)]
 /// (8 Dec) Your applications as entries of the kind Mine (store.js, os/mine.js): by the name
 /// they go by now; "here" when they are on Home (their key says Open, else Add).
 fn yours(state: &mine::State) -> Vec<Entry> {
@@ -296,6 +343,8 @@ struct Page {
     versions: Option<Result<Vec<github::versions::Version>, String>>,
     versions_loading: bool,
     confirm_version: Option<usize>,
+    /// Where it is on GitHub, as the shelf has it: the Store did not install every application one finds there (front.rs `inspects`).
+    repo: Option<String>,
     /// Scroll-independent vertical hit bands `(target, doc_y0, doc_y1)` for Page rows.
     action_bands: std::cell::RefCell<Vec<(Target, f32, f32)>>,
 }
@@ -318,6 +367,7 @@ impl Page {
             versions: None,
             versions_loading: false,
             confirm_version: None,
+            repo: None,
             action_bands: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -545,8 +595,12 @@ struct Store {
     fetching: HashMap<String, Instant>,
     /// Active direct GitHub downloads/installs by entry key (or `SHEET_KEY`).
     downloading: HashMap<String, github::InstallStage>,
+    /// The page in front shows an application come and lets it be felt itself (front.rs `flow`).
+    felt: bool,
     /// Active Store-triggered removals by entry key.
     removing: HashSet<String>,
+    /// What was deleted last, as long as it can be taken back or nobody has said so yet.
+    deleted: Option<Deleted>,
     /// Entries whose GitHub repo had no matching `.elf` release asset (offer Agent fallback).
     no_release: HashSet<String>,
     /// Remote `topic:violetos` catalog entries (cached + refreshed from GitHub).
@@ -555,8 +609,21 @@ struct Store {
     last_refresh: Option<Instant>,
     worker_tx: Sender<github::WorkerMsg>,
     worker_rx: Receiver<github::WorkerMsg>,
+    /// What `Things` says beside the entries.
+    me: String,
+    receipts: HashMap<String, Option<github::versions::Receipt>>,
+    guarded: HashSet<String>,
+    /// They are read on a thread (front.rs draws beside it): how many readings were asked for, whether one is on its way, and what the
+    /// installer has done that is told once the reading of that number shows it.
+    apart: bool,
+    renewed: bool,
+    asked_for: u64,
+    reading: bool,
+    done: Vec<(u64, github::InstallOutcome)>,
     sheet_busy: bool,
     sheet_no_release: Option<String>,
+    /// (24 Dec) What came by its address, by its name on the phone, until its page is shown (front.rs).
+    came: Option<String>,
     /// What the Agent was asked for and has not arrived yet.
     asked: HashSet<String>,
     /// What has just arrived, and when.
@@ -589,11 +656,23 @@ struct Store {
     notice: Option<(String, String, parts::Dropping)>,
 }
 
+/// An application that was deleted here.
+struct Deleted {
+    id: String,
+    key: String,
+    title: String,
+    undo: bool,
+    receipt: Option<github::versions::Receipt>,
+}
+
 impl Store {
     fn new() -> Self {
         let (worker_tx, worker_rx) = mpsc::channel();
+        violet::frame::start_mark("list begin");
         let remote = github::load_cache();
-        let entries = catalog(&remote);
+        violet::frame::start_mark("list");
+        let Things { entries, me, receipts, guarded } = Things::first(&remote);
+        violet::frame::start_mark("applications");
         Self {
             suggestion: None,
             suggested: None,
@@ -602,7 +681,7 @@ impl Store {
             query: String::new(),
             address: String::new(),
             typing: None,
-            keyboard: Keyboard::with_action("search"),
+            keyboard: Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY),
             on_keys: false,
             scroll: 0.0,
             list: fp::scroll::Scroller::new(1.0, 0.0),
@@ -618,15 +697,26 @@ impl Store {
             sheet: Glide::at(0.0),
             fetching: HashMap::new(),
             downloading: HashMap::new(),
+            felt: false,
             removing: HashSet::new(),
+            deleted: None,
             no_release: HashSet::new(),
             remote,
             refreshing: false,
             last_refresh: None,
             worker_tx,
             worker_rx,
+            me,
+            receipts,
+            guarded,
+            apart: false,
+            renewed: false,
+            asked_for: 0,
+            reading: false,
+            done: Vec::new(),
             sheet_busy: false,
             sheet_no_release: None,
+            came: None,
             asked: HashSet::new(),
             landed: HashMap::new(),
             building: None,
@@ -653,8 +743,32 @@ impl Store {
         github::spawn_catalog_fetch(self.worker_tx.clone());
     }
 
+    /// What is on the phone is read anew: at once, or apart from the loop that draws (`apart`), and then it is there when it comes.
     fn rebuild_catalog(&mut self) {
-        self.entries = catalog(&self.remote);
+        if self.apart {
+            self.asked_for += 1;
+            return self.read_apart();
+        }
+        let things = Things::read(&self.remote);
+        self.take(things);
+    }
+    fn read_apart(&mut self) {
+        if std::mem::replace(&mut self.reading, true) {
+            // (one is on its way; the next begins when it is here)
+            return;
+        }
+        let (tx, remote, n) = (self.worker_tx.clone(), self.remote.clone(), self.asked_for);
+        std::thread::spawn(move || {
+            let _ = tx.send(github::WorkerMsg::Things(n, Box::new(Things::read(&remote))));
+        });
+    }
+    fn take(&mut self, things: Things) {
+        (self.entries, self.me, self.receipts, self.guarded) = (things.entries, things.me, things.receipts, things.guarded);
+        if let Some(page) = self.page.as_mut() {
+            if let Some(entry) = self.entries.iter().find(|e| e.key == page.id) {
+                (page.receipt, page.protected_update) = (self.receipts.get(&entry.id).cloned().flatten(), self.guarded.contains(&entry.id));
+            }
+        }
         self.arrivals();
         if self.page.as_ref().is_some_and(|p| !self.entries.iter().any(|e| e.key == p.id)) {
             self.page = None;
@@ -662,14 +776,35 @@ impl Store {
         self.mark_build();
     }
 
+    /// What the threads have done since: whether anything else is to be seen now than how far a download is. (`renewed`: what is on the
+    /// phone or on GitHub is not what it was.)
     fn poll_worker(&mut self) -> bool {
         let mut changed = false;
+        self.renewed = false;
         while let Ok(msg) = self.worker_rx.try_recv() {
+            if let github::WorkerMsg::InstallProgress { key, stage } = msg {
+                // (the key it fills draws itself; only what it says may stand elsewhere too)
+                let part = |s: Option<github::InstallStage>| s.map(|s| s == github::InstallStage::Installing);
+                let was = self.downloading.insert(key, stage);
+                changed |= !self.apart || part(was) != part(Some(stage));
+                continue;
+            }
             changed = true;
+            self.renewed |= !matches!(msg, github::WorkerMsg::Versions { .. }) && !(self.apart && matches!(msg, github::WorkerMsg::InstallDone(_)));
             match msg {
+                github::WorkerMsg::InstallProgress { .. } => {}
+                github::WorkerMsg::Things(n, things) => {
+                    self.reading = false;
+                    self.take(*things);
+                    let (now, later) = std::mem::take(&mut self.done).into_iter().partition(|(at, _)| *at <= n);
+                    self.done = later;
+                    now.into_iter().for_each(|(_, outcome): (u64, _)| self.over(outcome));
+                    if self.asked_for > n {
+                        self.read_apart();
+                    }
+                }
                 github::WorkerMsg::Catalog(Ok(repos)) => {
                     self.refreshing = false;
-                    github::save_cache(&repos);
                     self.remote = repos;
                     self.rebuild_catalog();
                 }
@@ -683,87 +818,127 @@ impl Store {
                         page.confirm_version = None;
                     }
                 }
-                github::WorkerMsg::InstallProgress { key, stage } => {
-                    self.downloading.insert(key, stage);
+                github::WorkerMsg::InstallDone(outcome) => {
+                    // (it is there, or gone, when the phone says so: until then its key goes on as it does)
+                    if self.apart && matches!(outcome, github::InstallOutcome::Ok { .. } | github::InstallOutcome::Uninstalled { .. }) {
+                        match &outcome {
+                            github::InstallOutcome::Uninstalled { key, pkg_id, undo, receipt } => self.deleted = Some(self.gone(key, pkg_id, *undo, receipt.clone())),
+                            github::InstallOutcome::Ok { key, .. } => drop(self.downloading.insert(key.clone(), github::InstallStage::Installing)),
+                            _ => {}
+                        }
+                        self.rebuild_catalog();
+                        self.done.push((self.asked_for, outcome));
+                    } else {
+                        self.over(outcome);
+                    }
                 }
-                github::WorkerMsg::InstallDone(outcome) => match outcome {
-                    github::InstallOutcome::Ok { key, pkg_id, receipt_saved } => {
-                        // (9 Dec, night) one of your own applications: Home's hold menu then offers its
-                        // Open source (hold.rs `rows_for` reads `fp.mineApps`)
-                        if self.entries.iter().any(|e| e.key == key && e.mine()) {
-                            mark_mine(&pkg_id);
-                        }
-                        self.fetching.remove(&key);
-                        self.downloading.remove(&key);
-                        self.removing.remove(&key);
-                        self.no_release.remove(&key);
-                        if let Some(page) = self.page.as_mut().filter(|p| p.id == key) {
-                            page.receipt = if receipt_saved { github::versions::load_receipt(&pkg_id) } else { None };
-                            page.protected_update = github::versions::protected_update(&pkg_id);
-                            page.confirm_version = None;
-                        }
-                        self.asked.insert(pkg_id);
-                        if key != SHEET_KEY {
-                            self.asked.insert(key.clone());
-                        } else {
-                            self.sheet_busy = false;
-                            self.sheet_no_release = None;
-                            self.address.clear();
-                            if self.sheet_open {
-                                self.hide_sheet(0.0);
-                            }
-                        }
-                        self.message.clear();
-                        self.rebuild_catalog();
-                        if !receipt_saved { self.tell("Installed; source receipt unavailable"); }
-                    }
-                    github::InstallOutcome::Uninstalled { key, pkg_id } => {
-                        self.fetching.remove(&key);
-                        self.downloading.remove(&key);
-                        self.removing.remove(&key);
-                        self.asked.remove(&key);
-                        self.asked.remove(&pkg_id);
-                        self.landed.remove(&key);
-                        self.message.clear();
-                        if self.page.as_ref().is_some_and(|p| p.id == key) {
-                            self.close_page(0.0);
-                        }
-                        self.rebuild_catalog();
-                    }
-                    github::InstallOutcome::NoRelease { key, repo, reason } => {
-                        self.fetching.remove(&key);
-                        self.downloading.remove(&key);
-                        self.removing.remove(&key);
-                        self.message = reason;
-                        if key == SHEET_KEY {
-                            self.sheet_busy = false;
-                            self.sheet_no_release = Some(repo);
-                        } else {
-                            self.no_release.insert(key.clone());
-                            if self.page.as_ref().is_none_or(|p| p.id != key) {
-                                self.inspect(&key);
-                            }
-                        }
-                    }
-                    github::InstallOutcome::Error { key, message } => {
-                        self.fetching.remove(&key);
-                        self.downloading.remove(&key);
-                        self.removing.remove(&key);
-                        if key == SHEET_KEY {
-                            self.sheet_busy = false;
-                        }
-                        if let Some(page) = self.page.as_mut().filter(|page| page.id == key) {
-                            if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
-                                page.receipt = github::versions::load_receipt(&entry.id);
-                                page.protected_update = github::versions::protected_update(&entry.id);
-                            }
-                        }
-                        self.message = message;
-                    }
-                },
             }
         }
         changed
+    }
+
+    /// The installer is done with one.
+    #[allow(clippy::too_many_lines)]
+    fn over(&mut self, outcome: github::InstallOutcome) {
+        match outcome {
+            github::InstallOutcome::Ok { key, pkg_id, receipt_saved } => {
+                // (9 Dec, night) one of your own applications: at the foot of Home, while tiles are moved, stands
+                // Open source for it (hold.rs `Knows` reads `fp.mineApps`)
+                if self.entries.iter().any(|e| e.key == key && e.mine()) {
+                    mark_mine(&pkg_id);
+                }
+                self.fetching.remove(&key);
+                self.downloading.remove(&key);
+                self.removing.remove(&key);
+                self.no_release.remove(&key);
+                if let Some(page) = self.page.as_mut().filter(|p| p.id == key) {
+                    if !self.apart {
+                        page.receipt = if receipt_saved { github::versions::load_receipt(&pkg_id) } else { None };
+                        page.protected_update = github::versions::protected_update(&pkg_id);
+                    }
+                    page.confirm_version = None;
+                }
+                if key == SHEET_KEY {
+                    self.came = Some(pkg_id.clone());
+                }
+                self.asked.insert(pkg_id);
+                if key != SHEET_KEY {
+                    self.asked.insert(key.clone());
+                } else {
+                    self.sheet_busy = false;
+                    self.sheet_no_release = None;
+                    self.address.clear();
+                    if self.sheet_open {
+                        self.hide_sheet(0.0);
+                    }
+                }
+                self.message.clear();
+                self.seen_again();
+                if !receipt_saved { self.tell("Installed; source receipt unavailable"); }
+            }
+            github::InstallOutcome::Uninstalled { key, pkg_id, undo, receipt } => {
+                if !self.apart {
+                    self.deleted = Some(self.gone(&key, &pkg_id, undo, receipt));
+                }
+                self.fetching.remove(&key);
+                self.downloading.remove(&key);
+                self.removing.remove(&key);
+                self.asked.remove(&key);
+                self.asked.remove(&pkg_id);
+                self.landed.remove(&key);
+                self.message.clear();
+                if self.page.as_ref().is_some_and(|p| p.id == key) {
+                    self.close_page(0.0);
+                }
+                self.seen_again();
+            }
+            github::InstallOutcome::NoRelease { key, repo, reason } => {
+                self.fetching.remove(&key);
+                self.downloading.remove(&key);
+                self.removing.remove(&key);
+                self.message = reason;
+                if key == SHEET_KEY {
+                    self.sheet_busy = false;
+                    self.sheet_no_release = Some(repo);
+                } else {
+                    self.no_release.insert(key.clone());
+                    if self.page.as_ref().is_none_or(|p| p.id != key) {
+                        self.inspect(&key);
+                    }
+                }
+            }
+            github::InstallOutcome::Error { key, message } => {
+                self.fetching.remove(&key);
+                self.downloading.remove(&key);
+                self.removing.remove(&key);
+                if key == SHEET_KEY {
+                    self.sheet_busy = false;
+                }
+                if self.apart {
+                    // (what was there before may not be what it was: its page hears of it)
+                    self.rebuild_catalog();
+                } else if let Some(page) = self.page.as_mut().filter(|page| page.id == key) {
+                    if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
+                        page.receipt = github::versions::load_receipt(&entry.id);
+                        page.protected_update = github::versions::protected_update(&entry.id);
+                    }
+                }
+                self.message = message;
+            }
+        }
+    }
+    fn gone(&self, key: &str, pkg_id: &str, undo: bool, receipt: Option<github::versions::Receipt>) -> Deleted {
+        let title = self.entries.iter().find(|e| e.key == key).map_or_else(|| pkg_id.to_string(), |e| e.title.clone());
+        Deleted { title, id: pkg_id.into(), key: key.into(), undo, receipt }
+    }
+    /// What the installer did is on the phone, or gone from it. (Read apart, the phone has said so already.)
+    fn seen_again(&mut self) {
+        if self.apart {
+            self.arrivals();
+            self.mark_build();
+        } else {
+            self.rebuild_catalog();
+        }
     }
 
     /// The Store has the screen again, or the applications on the handset changed.
@@ -800,7 +975,7 @@ impl Store {
             .map(|e| (e.key.clone(), e.id.clone()))
             .collect();
         // an application installed (store.js: as its bar is full)
-        if !here.is_empty() {
+        if !here.is_empty() && !self.felt {
             fp::feel::haptic("success");
         }
         for (key, id) in here {
@@ -1367,8 +1542,12 @@ impl Store {
         let from = self.page.as_ref().map_or(W, |p| p.at.value);
         let mut page = Page::new(id, from);
         if let Some(entry) = self.entries.iter().find(|e| e.key == id && e.installed && e.removable) {
-            page.receipt = github::versions::load_receipt(&entry.id);
-            page.protected_update = github::versions::protected_update(&entry.id);
+            if self.apart {
+                (page.receipt, page.protected_update) = (self.receipts.get(&entry.id).cloned().flatten(), self.guarded.contains(&entry.id));
+            } else {
+                page.receipt = github::versions::load_receipt(&entry.id);
+                page.protected_update = github::versions::protected_update(&entry.id);
+            }
         }
         self.page = Some(page);
     }
@@ -1376,7 +1555,7 @@ impl Store {
     fn page_repo(&self, entry: &Entry) -> Option<String> {
         entry.from.as_deref().and_then(github::normalize_repo).or_else(|| {
             self.page.as_ref().filter(|p| p.id == entry.key)
-                .and_then(|p| p.receipt.as_ref()).map(|receipt| receipt.repo.clone())
+                .and_then(|p| p.receipt.as_ref().map(|receipt| receipt.repo.clone()).or_else(|| p.repo.clone()))
         })
     }
 
@@ -1438,7 +1617,7 @@ impl Store {
             // (Studio) the card comes with the keyboard, its field typed in at once (store.js
             // `addSheet` focuses it), and rides on the keyboard
             self.typing = Some(Field::Address);
-            self.keyboard = Keyboard::with_action("done");
+            self.keyboard = Keyboard::with_action("done").without_words().travels(violet::keyboard::FOOT_WAY);
         }
         // round 27: the sheet rises on the one glide (tau 0.085 s), never past its place
         self.sheet.set(self.sheet_travel());
@@ -1528,7 +1707,7 @@ impl Store {
                 }
                 if self.typing != Some(Field::Search) {
                     self.typing = Some(Field::Search);
-                    self.keyboard = Keyboard::with_action("search");
+                    self.keyboard = Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY);
                 }
             }
             Target::Add => self.show_sheet(),
@@ -1636,7 +1815,7 @@ impl Store {
             Target::SheetField => {
                 if !self.sheet_busy && self.typing != Some(Field::Address) {
                     self.typing = Some(Field::Address);
-                    self.keyboard = Keyboard::with_action("done");
+                    self.keyboard = Keyboard::with_action("done").without_words().travels(violet::keyboard::FOOT_WAY);
                 }
             }
             Target::SheetKey => {
@@ -1653,7 +1832,7 @@ impl Store {
                 self.sheet_no_release = None;
                 if !self.sheet_busy && self.typing != Some(Field::Address) {
                     self.typing = Some(Field::Address);
-                    self.keyboard = Keyboard::with_action("done");
+                    self.keyboard = Keyboard::with_action("done").without_words().travels(violet::keyboard::FOOT_WAY);
                 }
             }
             Target::Scrim => self.hide_sheet(0.0),
@@ -2284,9 +2463,9 @@ impl Store {
             // ring, as search's Ask Violet: the words it builds from in it
             let _ = frame;
             let style = fp::Style { mono: false, size: 15.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
-            let words = fp::parts::one_line_text(f, style, &format!("Build with Violet: {}", self.query.trim()), studio::W - 48.0 - 38.0);
+            let words = fp::parts::one_line_text(f, style, &format!("Build with Violet: {}", self.query.trim()), studio::W - 48.0 - fp::ring::KEY_AHEAD);
             let t = 0.0;
-            fp::studio::key(cv, f, studio::X, self.row_top(0), studio::W, 63.0, &words, true, self.pressed == Some(Target::Build), 28.0, |cv, x, top, side, ink| {
+            fp::studio::key(cv, f, studio::X, self.row_top(0), studio::W, 63.0, &words, true, self.pressed == Some(Target::Build), fp::ring::KEY_BOX, |cv, x, top, side, ink| {
                 fp::ring::draw(cv, x + side / 2.0, top + side / 2.0, side, fp::ring::Mode::Hand, t, ink);
             });
         } else {
@@ -2294,11 +2473,8 @@ impl Store {
         }
         cv.set_shift_y(shift);
         cv.set_clip(outer);
-        // the ground under the status band once the page is scrolled, and over the last of what
-        // runs under the key, each only while something is under it
-        let (head, low) = fp::studio::edges(lift, self.most_scroll());
-        fp::studio::head_edge(cv, 0.0, fp::studio::HEAD_EDGE, head);
-        fp::studio::foot_edge(cv, self.add_key().0, low);
+        // the ground over the last of what runs under the key, only while something is under it
+        fp::studio::foot_edge(cv, self.add_key().0, fp::studio::foot_share(lift, self.most_scroll()));
         if !self.sheet_open {
             let (top, h) = self.add_key();
             studio::plus_key(cv, f, studio::X, top, studio::W, h, "Add an app", self.tone(Target::Add));
@@ -2429,7 +2605,7 @@ impl Store {
             let travel = self.sheet_travel();
             let (word, ring) = if self.sheet_busy {
                 match self.downloading.get(SHEET_KEY) {
-                    Some(github::InstallStage::Downloading) => ("Downloading\u{2026}", false),
+                    Some(github::InstallStage::Downloading(_)) => ("Downloading\u{2026}", false),
                     Some(github::InstallStage::Installing) => ("Installing\u{2026}", false),
                     _ => ("Checking\u{2026}", false),
                 }
@@ -2494,7 +2670,7 @@ impl Store {
         }
         let (sheet_word, sheet_glyph) = if self.sheet_busy {
             match self.downloading.get(SHEET_KEY) {
-                Some(github::InstallStage::Downloading) => ("Downloading…", None),
+                Some(github::InstallStage::Downloading(_)) => ("Downloading…", None),
                 Some(github::InstallStage::Installing) => ("Installing…", None),
                 _ => ("Checking…", None),
             }
@@ -2829,12 +3005,20 @@ impl Store {
 }
 
 fn main() {
+    // (Studio's pages are drawn in the light's greys; in the dark each is exchanged as it is drawn)
+    violet::faceplate::look::dark_by_exchange();
+    violet::faceplate::look::by_day();
     let mut scr = Screen::open().expect("display");
-    let mut cv = scr.canvas();
     let events = violet::events().expect("input");
-    let f = Typography::load();
-    let old = Fonts::load();
+    let (f, old) = (Typography::load(), Fonts::load());
     let mut app = Store::new();
+    // Studio has the pages of its own (front.rs, show.rs); any other look the one below. Each until the phone gets the other.
+    while if studio_on() { show::run(&mut scr, &events, &f, &old, &mut app) } else { app.apart = false; list(&mut scr, &events, &f, &old, &mut app) } {}
+}
+
+/// The Store as Faceplate draws it, until the phone gets another look (true) or the application ends (false).
+fn list(scr: &mut Screen, events: &violet::Events, f: &Typography, old: &Fonts, app: &mut Store) -> bool {
+    let mut cv = scr.canvas();
     app.enter();
     app.start_refresh();
     let mut active = true;
@@ -2843,6 +3027,8 @@ fn main() {
     let mut grain = parts::grain_step();
     // nothing but what moves by itself asked for this frame (a timeout while it moved)
     let mut clocks_only = false;
+    // the next frame was said to be due as the loop went to sleep (`due` says "now" once for each)
+    let mut said = false;
     println!("store: ready");
     loop {
         if app.poll_worker() {
@@ -2860,13 +3046,16 @@ fn main() {
             dirty = true;
             clocks_only = false;
         }
-        if active && dirty {
+        // (on the panel's grid, however many touches came since the last frame)
+        let said_so = std::mem::take(&mut said);
+        let early = if active && dirty && !said_so { violet::frame::due() } else { Duration::ZERO };
+        if active && dirty && early.is_zero() {
             match app.clock_rows().filter(|_| clocks_only) {
                 // only rows that move by themselves: those rows are drawn and shown
                 Some(rows) if !rows.is_empty() => {
                     let clip = cv.clip();
                     cv.set_clip(rows);
-                    app.draw(&mut cv, &f, &old);
+                    app.draw(&mut cv, f, old);
                     cv.set_clip(clip);
                     if app.film_wait().is_some() {
                         // (the build film's frame at its own 12 a second: not a movement for the meter)
@@ -2877,20 +3066,30 @@ fn main() {
                 // (the film has not stepped: nothing to show)
                 Some(_) => {}
                 None => {
-                    app.draw(&mut cv, &f, &old);
+                    app.draw(&mut cv, f, old);
                     scr.show_all(&cv);
                 }
             }
             dirty = false;
         }
-        clocks_only = true;
+        clocks_only |= !dirty;
         // a key is turned on its spring as it is drawn (let go, or the finger slid off it while
         // it stood all the way down): it moves from this frame on, so the next frame is asked
         // for now, not when the grain next steps
         let moving = moving || app.presses.moving();
         // one frame at a time while something moves (the build film alone: when it steps);
         // else until the keyboard needs its time
-        let timeout = if active && moving { Some(app.film_wait().unwrap_or_else(violet::frame::due)) } else { app.wait().filter(|_| active) };
+        let timeout = if !early.is_zero() {
+            Some(early)
+        } else if active && moving {
+            Some(app.film_wait().unwrap_or_else(|| {
+                let due = violet::frame::due();
+                said = due.is_zero();
+                due
+            }))
+        } else {
+            app.wait().filter(|_| active)
+        };
         // while in front, the live grain steps on the clock, eight times a second
         let timeout = match (timeout, parts::grain_wait().filter(|_| active)) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -2903,11 +3102,11 @@ fn main() {
                     dirty |= moving;
                     None
                 }
-                Err(_) => return,
+                Err(_) => return false,
             },
             None => match events.recv() {
                 Ok(e) => Some(e),
-                Err(_) => return,
+                Err(_) => return false,
             },
         };
         // handle everything that queued up, then draw once
@@ -2918,6 +3117,9 @@ fn main() {
             } else if e.focus_gained() {
                 active = true;
                 fp::refresh();
+                if studio_on() {
+                    return true;
+                }
                 app.enter();
                 if app.last_refresh.is_none_or(|at| at.elapsed() > Duration::from_secs(60)) {
                     app.start_refresh();
@@ -3256,16 +3458,16 @@ mod tests {
     #[test]
     fn the_key_that_adds_follows_the_keyboard_in_the_same_frame_and_nothing_else() {
         // (9 Dec) Studio's dark key "Add an app" (owner-store-add): 63 high, 12 over the edge; with
-        // the keyboard up a control high, 8 over the keyboard's top edge (the 9 Dec keyboard)
+        // the keyboard up a control high, 12 over the keyboard's tray
         assert_eq!(studio::add_key(0.0), (725.0, 63.0));
         let kb = keyboard::TOP as f32 / fp::SCALE;
         let (top, h) = studio::add_key(1.0);
         assert_eq!(h, size::CONTROL_MD);
-        assert!((top + h + 8.0 - kb).abs() < 0.5, "8 over the keyboard: {top} + {h} against {kb}");
+        assert!((top + h + 12.0 - kb).abs() < 0.5, "12 over the keyboard: {top} + {h} against {kb}");
         // halfway, the same movement: height and place in the same frame
         let (mid, mh) = studio::add_key(0.5);
         assert!(mid > top && mid < 725.0 && mh > h && mh < 63.0);
-        // the default look's key: a module, and over the keyboard a control high, 8 above it
+        // the default look's key: a module, and over the keyboard a control high, 12 above it
         let mut s = store();
         assert_eq!(s.add_key(), (707.0, 81.0));
         // text in the field no longer lowers it (the design, 2 December: the Store has no rule of its own)
@@ -3275,7 +3477,7 @@ mod tests {
         s.keyboard.stand();
         let (top, h) = s.add_key();
         assert_eq!(h, size::CONTROL_MD);
-        assert!((top + h + 8.0 - kb).abs() < 0.5, "8 over the keyboard: {top} + {h} against {kb}");
+        assert!((top + h + 12.0 - kb).abs() < 0.5, "12 over the keyboard: {top} + {h} against {kb}");
     }
 
 
@@ -3574,6 +3776,7 @@ mod tests {
         assert!(!s.sheet_busy);
         assert!(s.address.is_empty());
         assert!(s.message.is_empty());
+        assert_eq!(s.came.as_deref(), Some("hypernova"));
     }
 
     #[test]
@@ -3636,6 +3839,8 @@ mod tests {
         let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::Uninstalled {
             key: "browser".into(),
             pkg_id: "ladybird".into(),
+            undo: false,
+            receipt: None,
         }));
         assert!(s.poll_worker());
         assert!(!s.removing.contains("browser"));

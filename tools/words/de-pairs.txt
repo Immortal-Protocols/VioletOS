@@ -1,0 +1,492 @@
+# What comes after a German word, the likeliest first (`^`: at the beginning of a sentence). Written for Violet OS.
+^: Ich Ja Hallo Hey Das Und Was Wie Wir Hi Nein Danke Aber Kannst Wo Wann Okay Guten Hast Bist Kein Es Du Die Dann Gut Bitte Ok Wenn Der Oder Super Alles Morgen Heute Er Sie Genau Mir Also So Liebe Lieber Warum Wer Da Bin Kommst Habe Hab Willst Schön Vielleicht Klar Ach Oh Haha Man In Mein Meine Gibt Geht Können Sollen Soll Muss Ist Im Am Wollen Nur Noch Jetzt Viel Viele Cool Sorry Moin Auf Mach Leander
+ich: bin habe hab kann will muss weiß würde komme gehe freue denke glaube war möchte hatte mache dich mag liebe finde brauche es werde bin's auch hoffe wollte melde schreibe wünsche könnte sollte dir ja nicht noch mir das gerade wäre schicke nehme fahre verstehe arbeite schaue meine sehe bekomme warte höre kenne jetzt mich konnte musste heute hätte fühle bleibe rufe
+du: bist hast kannst willst musst das dich mir noch auch ja es heute mal weißt mich denn morgen schon da die magst möchtest gerade könntest solltest eine dir was wieder nicht sollst den würdest wirst gehst kommst machst denkst brauchst siehst findest warst hattest zu einen nach etwas Lust Zeit
+er: ist hat war kann will wird hatte sagt nicht kommt auch muss sich es mir das soll geht macht würde noch mich braucht wollte ja sagte möchte weiß
+sie: ist hat sind haben war sich nicht kann will wird auch es mir noch das kommt müssen können hatte sagt wollen waren muss möchte macht würden werden mich
+es: ist war gibt geht nicht wird auch mir dir noch wäre sein ja so sind schon tut heute hat sich regnet kann kommt das dann einfach macht um für am zu schneit klappt funktioniert reicht passt gut wieder jetzt gab ging doch
+wir: haben sind können müssen uns werden gehen noch das wollen auch sollten könnten waren es dann heute morgen treffen fahren machen brauchen hatten würden sehen ja nicht mal alle freuen essen
+ihr: seid habt noch könnt euch auch das heute kommt morgen wollt es beide da mich was denn wart müsst geht macht schon alle
+man: kann das muss nicht sich auch es ja sagt hat sieht den die sollte könnte noch da will nur
+das: ist war wäre ist's nicht wird kann Wetter mit geht auch hat Auto Wochenende habe Haus Problem Buch Bild Kind heißt klingt Essen hier Leben ich macht ganze sieht beste alles neue tut Spiel Geld ja gleiche muss würde passt funktioniert freut stimmt kommt reicht war's Foto Video Handy Ganze Beste Gefühl Zimmer Bett Fenster Licht sind was
+die: ist sind Zeit Frau Kinder nächste Schule Sonne ganze ich sich Stadt Arbeit Tür neue Leute Uhr Musik beiden anderen Welt erste Idee Frage Küche Katze Sache Woche Wohnung letzten meisten letzte haben Straße Bahn Party Adresse Nummer Bilder war mir man App Fotos Nacht Zukunft Familie Polizei Liebe Rechnung Mutter Prüfung alte wichtigsten Seite Farbe Farben
+der: ist Mann Arbeit Schule Stadt Tag war hat ganze Zug Hund neue erste sich Küche Weg Nähe letzte Vater Bahn beste Film Junge Termin Kaffee Bus nächsten Welt Zeit Woche Name Uni Regen Sommer Winter Preis Chef Schlüssel Kopf Party Post Sonne letzten Lehrer Text
+den: Tag Hund ganzen ich Weg nächsten Schlüssel letzten Termin Film Zug Müll Kopf anderen Bus Link neuen Kuchen Abend Mann Kaffee ersten Garten Kindern Text Leuten Preis Arzt Berg Bergen Laden USA Urlaub Strom Sommer Winter
+dem: Weg Hund Auto Zug Fahrrad Handy Bus Haus ich Kopf Tisch Boden neuen Motto Essen Arzt Mann Kind Balkon Dach Laufenden Markt Bild Bett Film Urlaub
+ein: paar bisschen schönes neues Problem guter gutes neuer Tag Foto Kind Bild Haus Mann Auto großer großes anderes wenig tolles Buch Teil Stück anderer Hund kleines kleiner Geschenk Handy Bier Termin Traum Video echter Eis Kuchen
+eine: gute Frage Stunde Woche neue schöne kleine Idee große andere Frau Nachricht Pause Mail Katze ganze Sache halbe tolle Karte Minute Wohnung Möglichkeit Party App Seite Lösung kurze Antwort Tasse Liste Einladung Rechnung
+einen: schönen Tag guten Kaffee neuen Termin Hund Tee anderen Moment kleinen großen Film Kuchen Freund ganzen Kuss Mann Brief Plan Fehler Job Parkplatz tollen Platz Tisch
+einem: Freund Tag Jahr anderen guten neuen kleinen Monat großen Restaurant Hotel Satz
+einer: Woche Stunde Freundin anderen der von neuen guten Seite Frau kleinen großen Party Minute
+eines: Tages der Jahres
+kein: Problem Geld Wunder Internet Bock Thema Mensch Plan Bier Wort Auto Stress Netz Interesse Essen Kind Platz Brot WLAN
+keine: Ahnung Zeit Lust Sorge Angst Antwort Frage Sorgen Nachricht Idee gute Milch Rolle Eile Chance Panik Lösung Kinder Probleme Arbeit andere Schule Termine
+keinen: Bock Hunger Plan Fall Termin Platz Kaffee Sinn Appetit Stress Spaß Parkplatz Alkohol
+nicht: mehr so ganz schlecht gut wirklich da schlimm das nur sicher vergessen zu schlafen immer schon wissen sein weiter mal auf mit genug wahr kommen schaffen kann viel sagen geht klar funktioniert verstehen einmal möglich wieder machen heute richtig glauben einfach zuhause leicht
+und: ich dann das die wir du der wie es was so wenn sie mit er dir in ist jetzt auch danach nicht bin habe hab ein eine wo bei viel noch freue zwar wünsche alles liebe am bitte schon warum mein meine auf
+oder: so nicht was doch morgen wir auch ist du eher soll willst lieber ich das einfach erst im in
+aber: ich das nicht auch es nur die wir das ist wenn dann ja jetzt du sonst mir ganz er gut leider heute trotzdem schön der
+wenn: du ich es wir das ihr man sie die er der nicht dir alles möglich noch jemand
+dass: ich du es wir das sie die er der ihr man mir alles
+weil: ich es das du wir sie die er der ihr man mir
+ob: du ich es das wir er sie die der ihr man
+als: ich wir du er sie das ob die der es wäre ein eine nächstes erstes Geschenk
+wie: geht geht's du viel ist es war lange ich das wäre immer die wir spät man sieht heißt gehts alt oft war's kann läuft der gut schön
+was: ist machst ich du das hast für willst war machen wir die meinst denkst möchtest gibt's er ist denn sagst man los passiert ihr soll kann hältst sie wäre brauchst kostet
+wo: bist ist du ich wir sind seid die das der er wohnst es kann hast man treffen
+wann: kommst bist du hast ist kommt fährt geht wir ich können treffen seid hättest gehst das soll die ihr fängt wollen
+warum: nicht ist hast bist ich das du auch denn bin so habe die
+wer: ist hat kommt will bin war kann bist weiß das noch mag
+wen: hast meinst willst
+welche: Farbe Größe Nummer Uhrzeit Musik
+welcher: Tag ist Film
+wieso: nicht hast bist ist das denn
+bin: ich gerade auf ich's schon um in auch noch so da jetzt gleich heute nicht zuhause sehr dabei mir müde unterwegs krank morgen gespannt total froh bereit mit fertig ein zu bei etwas im am erst dann bald wieder
+bist: du ein auch der heute so schon ja die jetzt noch eingeladen morgen
+ist: das es nicht ja der die ein so auch noch gut eine schon mir sehr alles heute wirklich echt schön da gerade klar zu für mein richtig in okay doch super toll morgen immer wichtig mit kein cool jetzt eigentlich nur einfach nichts egal ganz perfekt kaputt besser möglich fertig viel
+sind: wir die sie alle das ja noch nicht auch in da so schon es jetzt gerade heute sehr im zu meine
+seid: ihr
+war: es das ich so der sehr nicht die gestern ein heute eine ja schön echt auch gut richtig super noch wirklich ganz nur er mein sie toll schon bei mit
+waren: wir die sie noch es gestern sehr da
+hab: ich dich es ich's das noch gerade dir heute ja schon mir mich keine nicht auch den die eine einen Spaß jetzt kein mal gestern gehört lieb Hunger
+habe: ich gerade noch dich das heute keine es mich schon auch dir die einen eine den nicht mir kein gestern morgen ein Hunger gehört jetzt gedacht viel gesehen immer leider Lust
+hast: du recht Recht dich es das noch heute dir schon die
+hat: er sie sich mir das es nicht ein noch die auch mich Spaß heute der einen eine ja schon jemand keine gut den gestern geschrieben angerufen gesagt geklappt
+haben: wir sie noch sich uns die heute das morgen ein keine es auch einen Sie eine schon nicht ja kein alle Zeit gestern
+habt: ihr noch
+hatte: ich er sie noch keine heute gestern eine einen das ein schon viel
+hatten: wir einen eine sie
+hätte: ich gerne gern noch da eine es auch nicht Lust das
+hättest: du Lust
+kann: ich man es nicht das er auch leider heute sie dir nur ja sein morgen dich noch mir gerne wirklich schon gut mich erst jemand die sich
+kannst: du mir ja das auch mich dich es dir gerne
+können: wir uns gerne das ja auch Sie dann es noch die nicht heute morgen
+könnt: ihr
+könnte: ich man es auch das sein wir dir morgen heute vielleicht mir
+könnten: wir uns ja auch
+könntest: du mir
+muss: ich noch man das heute nicht jetzt morgen es mich leider sagen erst auch nur er mal arbeiten sein mir los dann zum
+musst: du dir das mir nicht dich
+müssen: wir noch uns das die
+will: ich nicht dich das auch er mir es sie dir noch mit nur einfach heute jetzt ein
+willst: du mich dich mit
+wollen: wir uns sie die
+wollt: ihr
+wollte: ich dich nur dir fragen mal das eigentlich noch gerade es
+möchte: ich gerne nicht dich das mir gern dir eine einen
+möchtest: du
+soll: ich das es er man wir morgen heute dir sie die
+sollen: wir das
+sollte: ich man es das wir
+sollten: wir uns
+würde: ich gerne mich sagen gern es mir das auch dir gehen sehr dich
+wird: es das schon heute nicht der morgen er immer sicher bestimmt gut ein sich die
+werde: ich dir das es mich dich
+werden: wir die sie
+wirst: du
+gehe: ich jetzt heute gleich ins nach morgen in zum mal gerade schlafen
+geh: jetzt ich mal schlafen
+gehen: wir in die nach ins heute zum zur und
+gehst: du
+geht: es nach das nicht so dir mir heute leider auch in um ja gut klar los er ab
+geht's: dir euch ihnen heute gut los
+gehts: dir euch
+ging: es nicht mir das um
+komme: ich gleich gerade um heute zu etwas nicht erst später morgen auch mit bald dann in ein aus
+komm: ich mal gut zu ich's vorbei mit
+kommen: wir und zu heute Sie die kann
+kommst: du
+kommt: er sie der ihr drauf noch es heute die das aus zu mit um dann morgen
+kommst: du
+mache: ich das mir mich gerade dir es heute jetzt
+mach: ich das es dir mal keinen bitte
+machen: wir und das es Sie kann die Spaß sollen
+machst: du
+macht: das nichts ihr Spaß er mir sie es sich der keinen Sinn
+gemacht: und hat habe
+melde: mich ich
+melden: und
+freue: mich ich
+freu: mich
+freuen: uns
+freut: mich uns sich
+wünsche: dir ich euch Ihnen
+wünsch: dir euch
+liebe: dich Grüße ich es Leander Mama Freunde das deine
+lieber: nicht Leander Papa Herr ein morgen
+liebste: Grüße
+lieben: Dank Gruß
+liebes: Team
+denke: ich an dass mal das auch nicht
+denk: an ich dran
+denkst: du
+glaube: ich nicht das es dir schon er wir
+glaub: ich mir
+glaubst: du
+finde: ich das es die den nicht ich's
+findest: du
+weiß: ich nicht es noch gar wie das auch ob was nur jemand
+weißt: du
+brauche: ich noch ein eine einen dich nur Hilfe
+brauchst: du
+brauchen: wir noch
+brauch: ich noch
+schreib: mir ich dir mal
+schreibe: dir ich
+schreibst: du
+ruf: mich ich dich
+rufe: dich ich gleich
+rufst: du
+schick: mir dir ich
+schicke: dir ich es
+schickst: du
+schau: mal dir ich
+schaue: ich mal
+schaut: gut
+sag: mir mal Bescheid ihm ihr ich
+sage: dir ich
+sagen: dass und Sie wir ob
+sagt: er sie mir man
+sagst: du
+gesagt: dass hat und
+warte: auf ich mal noch kurz bis
+warten: auf wir
+wart: ihr mal
+fahre: ich jetzt mit heute nach morgen gleich los
+fahren: wir mit und nach
+fährt: der um ab nach
+fährst: du
+arbeite: ich heute gerade an bis
+arbeiten: und muss bis gehen
+arbeitest: du
+lass: uns mich das mal es dir
+lasst: uns
+lassen: wir Sie uns
+gib: mir ihm Bescheid
+gibt: es ja keine da auch
+gibt's: noch was heute da denn hier
+nimm: dir das
+nehme: ich den das die
+nehmen: wir Sie
+hoffe: es du ich dir das wir dass alles
+hoffentlich: ist bald nicht geht
+passt: das gut mir es dir perfekt ja
+klingt: gut super nach interessant das
+sieht: gut aus super das es sehr so echt toll
+siehst: du
+sehe: ich gerade es
+sehen: uns wir und Sie ob
+gesehen: habe hast hat und
+hört: sich
+höre: ich gerade
+tut: mir es weh
+heißt: das es er sie du
+heiße: ich
+stimmt: das nicht ja so
+steht: auf in da im noch
+stehe: ich gerade auf vor
+liegt: im am an auf in
+bleib: ich gesund
+bleibe: ich
+bleibt: es ihr
+bleiben: wir
+Lust: auf zu heute und
+Zeit: für hast und mit zu heute ist habe ich haben hätte
+Bock: auf
+Angst: vor
+Hunger: und
+Spaß: gemacht beim und mit heute
+auf: jeden dem dich der den die mich das deine dein einen Deutsch meine Wiedersehen einmal euch einer keinen mein ein meinem Englisch einem
+in: der die den einer Berlin ein einem Ordnung meinem meiner das deiner zwei zehn München eine Hamburg fünf diesem deinem dem Köln einen Ruhe Zukunft Deutschland Wien dieser Kontakt
+an: der dich die den dem das mich einem alle einen deine und sich dir diesem deinem meine
+am: Wochenende Montag Freitag Samstag Sonntag besten Abend Dienstag Donnerstag Mittwoch Morgen Ende liebsten Bahnhof Handy Nachmittag Anfang Telefon Tag Strand Meer Flughafen meisten See Arbeiten
+im: Moment Büro Auto Bett Zug Sommer Urlaub Haus Kopf Winter Garten Internet Kino Januar Restaurant Park Bus Dezember Laden Prinzip Juni Oktober Juli August September März April Mai November Februar Hotel Keller Anhang Supermarkt
+ins: Bett Kino Büro Haus Auto Restaurant Wasser Fitnessstudio Gym Schwimmbad Internet
+zum: Beispiel Geburtstag Glück Arzt Bahnhof Essen Frühstück Einkaufen Friseur Thema Mittagessen Flughafen Sport Training Abendessen ersten Zahnarzt Schluss Strand Kaffee Meer nächsten
+zur: Arbeit Schule Zeit Uni Party Not Bahn Post Apotheke Verfügung Hochzeit Bank Seite
+beim: Arzt Essen nächsten Einkaufen Sport Friseur Training Bäcker Zahnarzt
+vom: Bahnhof Arzt Flughafen Wochenende
+zu: Hause dir spät viel mir machen sein haben gehen sehen essen dem der uns tun kommen meinem meiner früh teuer schlafen Fuß lange euch Besuch groß den schnell Mittag zweit Ende deinem schreiben müde arbeiten kaufen Weihnachten weit
+nach: Hause der dem Berlin Hamburg München Köln links rechts dir oben Italien unten Wien Deutschland Spanien draußen einem Frankreich London und Paris mir
+mit: dir mir dem der den uns meinem ihm meiner einem einer euch ihr freundlichen deinem deiner ihnen und zu meinen zwei Freunden viel ganz nach Kindern Milch Zucker rein auf
+von: dir mir der den dem uns hier meinem meiner einem ihm deinem Leander euch heute ihr Anfang zu
+für: dich mich die das den uns heute eine einen morgen dein alle deine euch meine ein mein ihn sie Kinder immer deinen meinen
+bei: mir dir uns der dem euch ihm meinen meiner einem den Fragen meinem Ihnen ihr diesem
+aus: der dem Berlin und den meiner einem Versehen meinem München Deutschland Spaß
+um: die acht sieben sechs neun zehn wie das was halb fünf zwölf elf den drei zwei vier mich dich zu eins ein viertel
+über: die das den dich mich alles eine einen Nacht dir
+unter: der dem den anderem die
+vor: der dem allem mir einer ein zwei den mich kurzem einem allen drei
+ohne: dich mich dir Probleme Zucker die das ein
+gegen: die den acht sieben Mittag das Abend sechs neun
+seit: gestern heute dem einer wann einem der zwei drei Jahren Tagen Montag
+bis: morgen dann später bald gleich zum nächste zur Montag heute Freitag Sonntag Samstag jetzt Dienstag Donnerstag Mittwoch wann ich du nachher dahin
+durch: die den das
+wegen: dem der des dir mir
+mal: wieder sehen schauen was gucken wie kurz ein eine so bei ob nicht bitte in das richtig mit
+schon: wieder mal gut so lange da ein klar auf fertig gegessen zu eine seit sehr ganz immer bald
+noch: nicht ein nie einen eine mal was so etwas kurz keine zu einmal nichts mehr da kein die in auf immer nen viel bei schnell
+sehr: gut gerne schön viel lieb lecker freuen müde süß nett interessant cool wichtig lange groß spät
+ganz: gut schön viel normal lieb liebe genau einfach anders kurz sicher doll ehrlich toll alleine
+so: viel gut lange schön ein was weit eine süß schnell ist sehr und oft spät gegen wie dass etwas einen sein müde ich
+zuhause: und bin ist sein
+viel: zu Spaß Glück Erfolg besser Zeit mehr Arbeit Geld Liebe Kraft schlafen los Stress
+viele: Grüße Leute liebe Menschen Dinge andere Jahre Kinder Fragen Sachen
+vielen: Dank lieben herzlichen
+herzlichen: Glückwunsch Dank
+herzliche: Grüße
+beste: Grüße Freundin
+besten: Dank Freund
+freundlichen: Grüßen
+danke: dir für schön ich euch sehr nochmal schonmal auch
+Danke: dir für schön ich euch sehr nochmal
+Dank: für dir
+bitte: noch nicht mal ein sag um eine schreib komm auch
+gute: Nacht Idee Besserung Reise Frage Fahrt Laune Zeit Freunde
+guten: Morgen Tag Rutsch Abend Appetit Start Flug
+gutes: Gelingen Neues Essen neues
+schönen: Tag Abend guten Urlaub Sonntag Feierabend Samstag Gruß Start Dank Nachmittag
+schöne: Grüße Woche Ferien Zeit Feiertage Weihnachten Bilder
+schönes: Wochenende Wetter Bild
+frohe: Weihnachten Ostern
+frohes: neues Fest Neues
+alles: gut Gute klar gute okay in was Liebe andere ist zusammen liebe so wieder fertig
+alle: anderen da zusammen meine Menschen die sind Kinder haben
+allen: anderen
+aller: Zeiten
+heute: Abend nicht Morgen Nachmittag noch morgen mal ist keine nur wieder so Nacht zu Mittag schon in früh um mit auch im frei bei
+morgen: früh Abend um wieder noch ist nicht in habe zu frei Nachmittag mal bei muss arbeiten schon kommen Vormittag nach
+gestern: Abend war noch habe in Nacht im mit
+heut: Abend
+jetzt: nicht erst schon gleich noch mal ist auch in so los wieder nur auf gerade ins
+gleich: da los mal wieder noch im zu bei nach
+gerade: nicht im in auf noch am bei erst beim zu von so dabei was ein keine
+immer: noch wieder so mehr nur gut da für in das alles schön
+wieder: da zu gesund mal in ein gut zuhause zurück nach so auf nicht eine
+nie: wieder mehr so
+nur: noch ein ich so eine kurz das für die einen mal weil mit nicht wenn
+auch: nicht noch wenn so gut immer in mal ein sehr schon nur ich mit das wieder gerne nichts die eine schön
+dann: ist kann bis ich geht noch machen auch bin gehen komme sehen so können mal habe mit einfach
+da: ist bin bist war sind hast ja kann ich sein drin noch hat du wir muss gibt freue
+hier: ist und in sind ein bin im noch die war das auch
+doch: nicht noch gut mal auch einfach ein so klar schon
+ja: ich klar das auch genau nicht und gut gerne wir schon so noch bitte mal voll stimmt
+nein: ich das danke nicht alles leider
+okay: dann ich danke gut super bis alles
+ok: dann ich danke super bis gut
+klar: ich gerne kein können
+genau: das so wie richtig die der
+super: dann danke lieb gut ich freue schön
+leider: nicht noch keine kein nur ist immer krank auch
+vielleicht: noch auch können ist kann nicht sollten mal hast
+eigentlich: nicht nur ganz ist schon auch immer
+einfach: nur so mal nicht zu ein
+etwas: anderes zu mehr essen später ist für
+nichts: mehr zu anderes ist passiert
+niemand: mehr
+jemand: der anderes da von
+erst: mal um morgen am nach heute in wenn
+bald: wieder ist mal
+später: noch nochmal wieder als
+lange: nicht noch dauert her
+mehr: als so und nicht Zeit da zu
+besser: als so nicht ist
+fertig: mit und bin ist
+letzte: Woche Nacht Mal
+letzten: Tage Tagen Jahr Monat Freitag Wochen
+letztes: Jahr Mal Wochenende
+nächste: Woche Mal
+nächsten: Tag Tagen Monat Woche Montag Freitag Wochen
+nächstes: Jahr Mal Wochenende
+erste: Mal Hilfe Tag
+ersten: Mal Tag
+jeden: Tag Fall Morgen Abend Monat
+jede: Menge Woche
+jedes: Mal Jahr
+dieses: Jahr Mal Wochenende
+diese: Woche Nacht
+diesen: Monat Sommer
+halbe: Stunde
+halben: Stunde
+paar: Tage Minuten Leute Sachen Wochen Stunden Fotos
+bisschen: mehr was später Zeit müde
+Stunde: später und
+Stunden: und später
+Minuten: da und bin später
+Uhr: ist und am bei im da zuhause
+Tag: und noch ist war gehabt mit für
+Tage: und
+Woche: und ist im in noch
+Wochenende: und ist mit
+Abend: noch und ist gehabt mit
+Morgen: und zusammen
+Jahre: alt und
+Jahren: und
+Mal: wieder sehen
+zwei: Stunden Wochen Tage Jahre Minuten Kinder Tagen
+drei: Tage Stunden Wochen Jahre Tagen
+fünf: Minuten Uhr
+zehn: Minuten Uhr
+acht: Uhr
+sieben: Uhr
+mein: Handy Schatz Freund Auto Bruder Vater Name Leben Lieber Zimmer Chef Papa Kopf Hund Mann Sohn Akku Bett
+meine: Mutter Eltern Freundin Mama Schwester Frau Kinder Nummer Familie Liebe Oma Tochter Adresse Freunde
+meinen: Eltern Freund Hund Bruder Schlüssel Freunden Vater
+meinem: Bruder Freund Vater Handy Zimmer
+meiner: Mutter Freundin Schwester Mama Meinung Familie Oma
+dein: Handy Tag Name Freund Geburtstag Bruder Geschenk Auto
+deine: Mutter Nachricht Eltern Hilfe Adresse Freundin Nummer Schwester Meinung
+deinen: Geburtstag Eltern Schlüssel Vater
+deinem: Geburtstag Handy Bruder Freund
+deiner: Mutter Freundin Familie
+unser: Haus Hund
+unsere: Wohnung Kinder Katze
+Handy: ist und
+Hause: gehen und bin kommen fahren zu ist
+Bescheid: wenn geben sagen und
+mir: leid das gut nicht geht auch ist die bitte ein einen eine noch nur den dein so sicher auf mal vorstellen Sorgen egal gerade deine Bescheid sagen
+dir: das auch einen noch ein die gut nicht was eine den alles und schöne sagen ganz gerne geht ja helfen später mal vorbei
+dich: nicht auch so noch und schon mal sehr morgen an auf gerne heute bald vermisst bei später lieb zu
+mich: auch nicht an auf sehr schon so noch über mal gerade gleich um bei morgen zu melden
+uns: morgen heute treffen auf noch auch am nicht um mal sehen dann im die bei das
+sich: nicht das auch gut an auf die um so noch
+Leander: geht ist hat und kommt Geilenbrügge
+Ahnung: was wie ob
+Frage: ist
+Grüße: aus an und
+Glück: gehabt und
+Sinn: machen
+Ordnung: ist
+Weihnachten: und
+Geburtstag: und mein liebe
+Kaffee: trinken und oder
+Bier: trinken
+Film: gucken schauen
+essen: gehen wir und was
+schlafen: gehen und
+einkaufen: gehen und
+spazieren: gehen
+Bilder: und schicken
+los: und mit geht
+drauf: an
+total: schön gut müde
+echt: gut schön jetzt nicht
+richtig: gut schön cool
+voll: gut schön
+zusammen: mit und essen
+sicher: dass nicht
+schön: dass dich zu und warm ist war
+schade: dass
+gut: dass und geschlafen so gemacht ist dann an für aus angekommen
+schlecht: und
+egal: was wie ob
+fast: fertig alles
+irgendwie: nicht
+irgendwas: mit
+wirklich: nicht sehr gut schön
+bestimmt: nicht auch
+natürlich: nicht auch
+gerne: auch mal mit noch
+gern: geschehen
+kurz: vor was mal anrufen
+weit: weg
+spät: dran bist
+früh: aufstehen
+sofort: los
+allein: zuhause
+alleine: zuhause
+Sie: haben können sich mir bitte sind
+Ihnen: einen
+Sehr: geehrte geehrter gut gerne
+geehrte: Damen Frau
+geehrter: Herr
+Damen: und
+Herr: Doktor
+rufen: wir
+kaufen: und
+kaufe: ich
+bekommen: habe hast
+bekomme: ich
+vergessen: habe zu
+gefunden: habe
+angekommen: und
+gewesen: und sein
+worden: ist
+geworden: ist
+gegessen: habe
+geschlafen: hast habe
+gegangen: und bin
+gefahren: und bin
+Zug: ist hat nach
+Auto: ist und
+Arzt: gehen
+Arbeit: und ist
+Schule: und ist
+Haus: und ist
+Wetter: ist wird
+Link: zum
+Foto: von
+Kinder: sind und
+Eltern: sind
+Mutter: ist hat
+Vater: ist hat
+Freundin: ist und
+Freund: ist und
+Freunde: und
+Freunden: und
+Ende: des der
+Anfang: an
+Teil: des
+des: Tages Jahres Monats
+trotzdem: noch
+obwohl: ich es
+damit: ich wir du es
+sobald: ich du
+bevor: ich du wir
+nachdem: ich
+während: ich
+falls: du ich
+sonst: noch nichts
+außer: dir
+nochmal: anrufen
+endlich: wieder mal
+plötzlich: war
+gleichen: Zeit
+anderes: Mal
+neues: Jahr Handy Auto
+neue: Wohnung Version
+neuen: Job
+kleine: Pause
+großes: Problem
+großen: Dank
+lang: nicht
+daran: denken
+darauf: freuen
+darüber: reden
+davon: aus
+dafür: dass
+dabei: sein
+hin: und
+hinter: mir
+neben: mir dem
+zwischen: den
+rein: und
+raus: und gehen
+vorbei: kommen und
+weiter: so geht
+zurück: nach und
+weg: und von
+los: gehts gehen
+oben: links rechts
+unten: links rechts
+links: und oben
+rechts: und oben
+dort: ist
+überall: in
+draußen: ist
+online: bestellen
+App: ist
+Version: ist
+Design: ist
+Tastatur: ist
+Update: ist

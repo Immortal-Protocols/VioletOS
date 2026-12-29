@@ -325,7 +325,7 @@ The [handset README](targets/moto-g-pure/README.md) records the bring-up and eac
 | --- | --- |
 | `make test-unit` | Every host test, starting with the [integration tests](tests/integration/README.md): the shipped sources of the Open Runtime, Storage, Power and the package manager, built for the Mac and joined by in-memory fakes of the kernel and hardware edges, twice (the shipped 4 KiB pages and the 64 KiB configuration). CI runs this. The whole of `test-unit`: about 50 s measured. |
 | `make test-system` | The AArch64 end-to-end test: four short verified-boot boots, then one boot through every layer and the 64-bit programs. |
-| `make test-ci` | The QEMU test CI runs (`test_open_apps.py`, two boots), on the AArch64 image `test-system` built. |
+| `make test-ci` | The complete QEMU test (`test_open_apps.py`, two boots), on the AArch64 image `test-system` built. |
 | `make test-system32` | The 32-bit end-to-end test: one image, two boots, for what needs the real kernel, MMU, boot path or the real system call dispatch; it rebuilds the normal 32-bit image afterwards. |
 
 The target is the whole loop in under 10 minutes. `make test-local` as one command took 362 s (6 min 2 s) on November 28, 2026, on an Apple Silicon Mac with the images already built once (the builds are incremental), with the AArch64 system on four QEMU cores and other agents' builds running beside it (261 s before, on one core and an idle Mac).
@@ -338,11 +338,11 @@ The older suites (`test-open`, `test-audio`, `test-memory`, `test-wifi-app`, `te
 
 ## Continuous integration
 
-[GitHub Actions](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/ci.yml) runs on pull requests and pushes to `main`, and in a fork on every branch push, so a contributor sees the result before opening a pull request ([CONTRIBUTING.md](CONTRIBUTING.md)). The Linux job builds the 32-bit QEMU image and runs the host unit tests (`make test-unit`); the macOS job builds the AArch64 system with the open apps it needs and runs one QEMU test on it (`make test-ci`: `test_open_apps.py`, whose first boot also makes `test_guest.py --spi normal --watchdog-enabled`'s checks, and a second boot on the same disk). Every other QEMU suite (`make test-open`, `test-agent`, `test-ladybird`, `test-shield`, ...) runs locally.
+[GitHub Actions](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/ci.yml) runs on pull requests, pushes to `main` and branch pushes in forks. Linux builds the 32-bit image and runs 19 core host groups. macOS runs nine companion groups and boots AArch64 once to open Settings from Home and check the touch and watchdog fixtures.
 
-The AArch64 move was sized before it was made: from an empty tree with CI's settings (no caches, `VIOLET_OPEN_SKIP`, Rust 1.91.1 with the two AArch64 targets), `make test-ci` took 55 s for the 32-bit image and 83 s for the AArch64 one on the same Mac (November 28, 2026). The last 32-bit CI run's `make test-ci` step took 100 s of a 157 s macOS job, so about 150 s and a job near 3.5 minutes are expected; the first AArch64 run will tell.
+The presubmit list is fixed. The job log lists selected groups. Build prerequisites count separately in the final summary.
 
-On November 30, 2026 CI jobs took 5.5 to 6.5 minutes, and up to 10.6 on a slow macOS runner (the same steps two to three times slower). The macOS job sets the pace. It now boots once fewer (`test_guest.py`'s checks moved into `test_open_apps.py`'s first boot), builds the system's components in parallel (`image/packages/build.py`, the Open Runtime first), and keeps the build's Python packages and the apps' musl C library between runs; the Linux job keeps the apps' host test dependencies (`build/host-tests`).
+Run `make test-local` before pushing. For complete host coverage and both AArch64 boots in GitHub, choose **Build and test → Run workflow**. The full run covers both memory configurations, the full visual simulations and Settings persistence across restart. Device qualification remains separate.
 
 **Keep CI under 5 minutes.** Don't add QEMU suites to `test-ci` or new jobs to the workflow. If CI must cover something new, add a host integration test (`tests/integration`, run by `make test-unit`) or another host test that runs in seconds, and leave apps CI doesn't need out of its build (`VIOLET_OPEN_SKIP` in the workflow).
 

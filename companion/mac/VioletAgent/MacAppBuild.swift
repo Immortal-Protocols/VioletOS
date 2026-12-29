@@ -11,6 +11,8 @@ enum MacAppBuild {
         /// the check never ran (its folder or name was refused, or the build tool did not start): `error` says why,
         /// for the log. Nothing in the app's source can fix it.
         var couldNotRun = false
+        /// why it failed, in one line for the card (`error` is what the writer gets)
+        var failure: BuildFailure? = nil
     }
 
     /// a Python new enough for the build tools (hermetic toolchain first, then checkout venv, uv, or Homebrew)
@@ -105,10 +107,10 @@ enum MacAppBuild {
                 json = last.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
             }
             guard let json, json["ok"] as? Bool == true else {
-                let detail = result.stderr.isEmpty ? result.stdout : result.stderr
-                let reason = chatGPT && result.exitCode != 0 ? "Compiler exited with status \(result.exitCode).\n" : ""
+                let failure = BuildFailure(stdout: result.stdout, stderr: result.stderr)
                 return Result(ok: false, path: nil, seconds: 0, check: "",
-                              error: reason + BuildCardSource.compilerFeedback(detail))
+                              error: failure.diagnostics.isEmpty ? failure.summary : failure.diagnostics,
+                              couldNotRun: failure.setup, failure: failure)
             }
             return Result(ok: true, path: json["path"] as? String, seconds: json["seconds"] as? Double ?? 0,
                           check: json["check"] as? String ?? "", error: "")

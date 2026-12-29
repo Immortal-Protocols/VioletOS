@@ -206,6 +206,19 @@ class TurnRouteTests(ConductorCase):
         self.assertIn('"latest_build": {"id": 2, "status": "running"}', self.codex.ops("submit")[-1][1]["text"])
 
 
+    def test_mac_and_phone_voice_allow_builtin_search_in_the_effective_policy(self):
+        c = self.conductor()
+        for emulator_tools in (False, True):  # Mac-only voice and the paired phone's Preview tools
+            with self.subTest(emulator_tools=emulator_tools):
+                c.emulator_tools = emulator_tools
+                policy = c.instruction_settings()["effective"]
+                self.assertIn("supplied dynamic tools and built-in web search when available", policy)
+                self.assertIn("Use built-in web search for requested live lookups", policy)
+                self.assertNotIn("Use only the supplied dynamic tools.", policy)
+                self.assertIn("Never use shell, filesystem, browser, external apps or delegation tools.", policy)
+                self.assertIn("Act only on the user's requests", policy)
+                self.assertNotIn("web_search", [t["name"] for t in c._conversation_tools()])
+
     def test_appearance_requests_have_image_tool_guidance_without_forcing_unrelated_capture(self):
         for provider in ("codex", "claude", "antigravity"):
             with self.subTest(provider=provider):

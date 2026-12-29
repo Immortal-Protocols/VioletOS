@@ -279,6 +279,8 @@ final class MacChat: ObservableObject {
     }
 
     private var turnApps: [String: (build: PreviewToolBuild?, installed: Bool)] = [:]
+    /// apps whose last build in this turn failed: fixed and built again, they leave; the rest get a failed card
+    private var turnBuildFailures: [String: BuildFailure] = [:]
     static let previewAppTools: Set<String> = ["emulator_apps_build", "emulator_apps_install", "emulator_apps_hotswap"]
     /// who asked for the reply being written: a build it proposes or makes goes where BuildPlace says for them
     private var turnAsker: BuildPlace.Asker = .mac
@@ -489,6 +491,7 @@ final class MacChat: ObservableObject {
     private var generalRequest: Line?
     private var proposalTurn: ChatProjectProposal.Turn?
     private var proposalRequests: [UUID: ChatProjectProposal.Turn] = [:]
+    private var activeModTarget: ModTarget?
 
     private func beginProposalTurn(_ request: Line, messageID: UUID? = nil) {
         if let messageID, let captured = proposalRequests.removeValue(forKey: messageID) {
@@ -682,6 +685,9 @@ final class MacChat: ObservableObject {
                     guard let self, let s, self.session === s else { return done(["success": false, "contentItems": []]) }
                     do {
                         let identity = args["name"] as? String ?? ""
+                        if let target = self.activeModTarget, identity != target.package && identity.lowercased() != target.project.uuidString.lowercased() {
+                            throw BuildCardHistory.Failure.changedSource
+                        }
                         let (native, pending) = try await Task.detached(priority: .userInitiated) { () -> (BuildCardHistory.NativeSource?, BuildCardHistory.PendingModSource?) in
                             if let pending = try sourceHistory.pendingMod(identity: identity, chatScratch: folders.scratch) {
                                 return (nil, pending)
@@ -737,6 +743,9 @@ final class MacChat: ObservableObject {
                 self.transcript.characters += text.count
                 return done(["success": true, "contentItems": [["type": "inputText", "text": text]]])
             }
+            if let target = self.activeModTarget, Self.previewAppTools.contains(name), args["name"] as? String != target.package {
+                return done(["success": false, "contentItems": [["type": "inputText", "text": "Use only the selected private Mod package " + target.package + ". Earlier projects are not this request’s destination."]]])
+            }
             self.recordTurnTool(name)
             let began = self.turn.began
             self.reportActivity("calling " + name)
@@ -784,6 +793,11 @@ final class MacChat: ObservableObject {
                 let result = await Emulator.shared.coordinator.executeCodexTool(name: name, arguments: prepared.1, context: prepared.0)
                 await MainActor.run {
                     if self.session === s, self.turn.active, self.turn.began == began,
+                       name == "emulator_apps_build", let package = args["name"] as? String {
+                        self.recordBuild(package, failure: BuildFailure(toolResponse: result),
+                                         built: result["success"] as? Bool == true)
+                    }
+                    if self.session === s, self.turn.active, self.turn.began == began,
                        Self.previewAppTools.contains(name), let package = args["name"] as? String,
                        let result = PreviewToolBuild.result(result, package: package) {
                         if let output = result.build {
@@ -795,6 +809,11 @@ final class MacChat: ObservableObject {
                     done(result)
                 }
             }
+        }
+        // `./build NAME` in the chat's shell is a build like the tool's
+        (s as? Codex)?.onCommand = { [weak self, weak s] output in
+            guard let self, let s, self.session === s, self.turn.active, let ran = BuildFailure.shell(output) else { return }
+            self.recordBuild(ran.name, failure: ran.failure, built: ran.failure == nil)
         }
         s.modelPerTurn = true
         s.use(model: first.model)
@@ -913,6 +932,12 @@ final class MacChat: ObservableObject {
         }
     }
 
+    /// A build a tool of this turn ran. `failure` nil and not `built`: the tool was refused, which says nothing about the app.
+    func recordBuild(_ package: String, failure: BuildFailure?, built: Bool) {
+        if let failure { turnBuildFailures[package] = failure }
+        else if built { turnBuildFailures[package] = nil }
+    }
+
     /// Suppress proposals on invocation. Only a successful install or swap supplies an app for placement.
     func recordTurnTool(_ name: String, app: String? = nil) {
         turnTools.insert(name)
@@ -962,6 +987,7 @@ final class MacChat: ObservableObject {
     private func say(_ message: QueuedMessage) {
         let text = message.text
         guard let session, let route = turn.route else { return }
+        activeModTarget = message.modTarget
         generalRequest = pendingGeneralRequests.removeValue(forKey: message.id)
         if let request = generalRequest { beginProposalTurn(request, messageID: message.id) } else { proposalTurn = nil }
         let fileRequestID = generalRequest?.id
@@ -969,7 +995,8 @@ final class MacChat: ObservableObject {
         turnTaskModel = route.model
         session.use(model: route.model)
         session.effort = route.effort
-        let send = transcript.prepare(text, mission: message.missionContext, memory: memory,
+        let context = [message.missionContext, message.modTarget?.context].compactMap { $0 }.joined(separator: "\n\n")
+        let send = transcript.prepare(text, mission: context.isEmpty ? nil : context, memory: memory,
                                       lineID: fileRequestID ?? UUID().uuidString) {
             choices.mayShare($0, provider: cloudProvider)
         }
@@ -1032,6 +1059,8 @@ final class MacChat: ObservableObject {
         planningMission = false
         turnTools.removeAll()
         if why == .finished, listener == nil { placeToolBuilds() } else { turnApps.removeAll() }
+        // (a turn the model broke off says nothing of its own, so its card matters most; a stopped one was meant)
+        if listener == nil, why == .finished || failed { placeFailedToolBuilds() } else { turnBuildFailures.removeAll() }
         let spoken = voiceTurn
         voiceTurn = nil
         spoken?.complete(spoken?.card)
@@ -2471,18 +2500,18 @@ final class MacChat: ObservableObject {
                 AppDelegate.shared.log("Mac check could not run for \(b.name) in \(b.folder.path): \(built.error)")
                 finishWriter(id)
                 finishBuildQueueSlot(id)
-                return updateBuild(id) { $0.status = .failed; $0.detail = Self.checkCouldNotRun }
+                return updateBuild(id) { $0.status = .failed; $0.detail = Self.checkCouldNotRun + (built.error.isEmpty ? "" : "\n\n" + built.error) }
             }
             if b.fixes < 2, let writer = writers[id] {
                 // the error goes back to the writer once or twice: it answers with the whole file again
-                updateBuild(id) { b in b.fixes += 1; b.code = ""; b.position = 2; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
+                updateBuild(id) { b in b.fixes += 1; b.code = ""; b.position = 2; b.steps.append("Fixing what the check found" + (built.failure.map { ": " + $0.summary } ?? "")); b.detail = "Fixing it" }
                 seen[id] = Date()
                 writer.say(editingFiles ? "Compilation failed. Fix the staged project files with project_file, preserving the requested edit.\n" + built.error : file.repairPrompt(built.error), refused: nil)
                 return
             }
             finishWriter(id)
             finishBuildQueueSlot(id)
-            return updateBuild(id) { $0.status = .failed; $0.detail = "It didn’t pass its check: " + String(built.error.suffix(300)) }
+            return updateBuild(id) { $0.status = .failed; $0.detail = (built.failure ?? BuildFailure(stdout: built.error)).card }
         }
         do { try await checkpointBuild(b, inputs: historyInputs, artifact: URL(fileURLWithPath: builtPath)) }
         catch {
@@ -2900,6 +2929,10 @@ final class MacChat: ObservableObject {
                     authored: folders.work, scratch: folders.scratch, installed: workspace) ?? workspace
             }
             let id = output?.buildID.uuidString ?? UUID().uuidString
+            if let target = activeModTarget, !target.accepts(project: output?.projectID, package: name) {
+                problem = "The build does not belong to the selected Mod copy."
+                continue
+            }
             if let target = voiceTurn?.target, target.project != output?.projectID || target.package != name {
                 problem = "Could not verify the selected phone project."
                 continue
@@ -2940,6 +2973,38 @@ final class MacChat: ObservableObject {
             keepCards()
             deliver(b.id)
         }
+    }
+
+    /// An app the turn could not get to build has a card that says why: until now only a build that worked had one,
+    /// and the errors stayed in the agent's tool call.
+    func placeFailedToolBuilds() {
+        let failures = turnBuildFailures.sorted { $0.key < $1.key }
+        turnBuildFailures.removeAll()
+        guard !failures.isEmpty else { return }
+        _ = ensureChat()
+        for (name, failure) in failures {
+            let workspace = AppDelegate.shared.emulatorTenant?.workspace
+            let folders = ChatFolders(chat: chatFolder, work: AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL)
+            let source = workspace.flatMap {
+                MacLocalBuildSteps.toolWorkspace(name: name, explicit: nil, authored: folders.work, scratch: folders.scratch, installed: $0)
+            } ?? workspace ?? folders.scratch
+            let id = UUID().uuidString
+            var b = MacBuild(id: id, jobID: UUID(), title: name.prefix(1).uppercased() + name.dropFirst(), brief: "", started: Date(), folder: source)
+            b.language = BuildCardSource.existing(name, in: source) ?? .rust
+            b.ended = Date()
+            b.detail = failure.card
+            b.status = .failed
+            b.position = 3
+            b.name = name
+            b.chat = chatID
+            b.asker = turnAsker
+            b.fromTools = true
+            b.tasks = [TaskLifecycle.Record(id: id, attemptID: id, kind: .build, owner: chatID ?? "unknown",
+                provider: turnTaskProvider, model: turnTaskModel, target: "mac", status: .failed, nextStep: .retry)]
+            builds.append(b)
+            if let asked = voiceTurn, asked.card == nil, asked.target?.package == name || asked.target == nil { voiceTurn?.card = id }
+        }
+        keepCards()
     }
 
     // MARK: written by Inkling

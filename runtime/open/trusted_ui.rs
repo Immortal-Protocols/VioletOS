@@ -109,9 +109,13 @@ struct State {
     pub(super) prefer_home_ground: bool,
     /// Last `ground` value observed in `/tmp/.home-tiles`.
     pub(super) last_home_ground: Option<u32>,
-    /// Cached `time.city` index (`0..20`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
+    /// Cached `time.city` (a place in tz.rs `TOWNS`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
     pub(super) time_city: Option<usize>,
     pub(super) time_24h: Option<bool>,
+    /// What the owner has in the battery (`fp.battery`), as Display's status word says it.
+    battery_form: Option<u32>,
+    /// The night light's settings have to be read (again).
+    night_stale: bool,
     pub(super) fp_unlock: Option<bool>,
     battery_checked: Option<u64>,
     battery_present: bool,
@@ -172,6 +176,8 @@ fn st() -> &'static mut State {
             last_home_ground: None,
             time_city: None,
             time_24h: None,
+            battery_form: None,
+            night_stale: true,
             fp_unlock: None,
             battery_checked: None,
             battery_present: false,
@@ -225,6 +231,11 @@ pub(super) fn call(m: Message) -> Message {
         }
     }
     r
+}
+
+/// Whether a Mac is paired, as it was last read or told (`agent.ui`): `read` looks into the agent's file, once.
+pub fn paired_as_known(read: impl FnOnce() -> bool) -> bool {
+    *st().agent_paired.get_or_insert_with(read)
 }
 
 /// At start: Display reads the key block (a passcode locks the phone before
@@ -469,6 +480,11 @@ pub fn voice_header_set() {
     st().header_options = None;
 }
 
+/// The night light's settings, or the city its hours go by, changed.
+pub fn night_set() {
+    st().night_stale = true;
+}
+
 pub(super) fn appearance_committed() {
     st().config_changed = true;
 }
@@ -483,7 +499,7 @@ pub fn drop_top_set() {
     s.prefer_home_ground = false;
 }
 
-/// `time.city` was set: city index `0..20` for status-bar local time.
+/// `time.city` was set: a place in tz.rs `TOWNS`, for status-bar local time.
 pub fn time_city_set(city: usize) {
     st().time_city = Some(city);
 }
@@ -491,6 +507,15 @@ pub fn time_city_set(city: usize) {
 /// `time.24h` was set: true for 24-hour clock, false for 12-hour clock (default).
 pub fn time_24h_set(hour_24: bool) {
     st().time_24h = Some(hour_24);
+}
+
+/// `fp.battery` was set: no figure in it (`plain`), or the figure while it charges too (`both`); anything else is the phone's own.
+pub fn battery_set(form: &str) {
+    st().battery_form = Some(match form.trim() {
+        "plain" => BAND_PLAIN,
+        "both" => BAND_BOTH,
+        _ => 0,
+    });
 }
 
 /// Mirror Home's voice commands in the header immediately.
@@ -514,7 +539,7 @@ fn demo_wave(ms: u64, period: u64) -> f32 {
 /// BAND_NO_SIM (wifi.rs `cell_band_words`) and BAND_CHARGING (protocol.rs).
 fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32, words: u32) -> u32 {
     let charge = if battery { percent.min(100) << 18 } else { 0 };
-    let words = words & (BAND_LTE | BAND_NO_SIM | if battery { BAND_CHARGING } else { 0 });
+    let words = words & (BAND_LTE | BAND_NO_SIM | BAND_PLAIN | BAND_BOTH | if battery { BAND_CHARGING } else { 0 });
     (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge | ((cell & 7) << 25) | words
 }
 
@@ -660,6 +685,12 @@ fn put_title(m: &mut Message, title: &str) {
     m.put_text(&t);
 }
 
+/// One setting of the file's text. (Whoever wants several reads the text once: every reading goes through the file bridge and to Storage,
+/// a millisecond or two in which nothing else happens here.)
+fn setting_in<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
+}
+
 impl Runtime {
     /// Synchronize cached `fp.*` look state and `/tmp/.home-tiles` ground, preferring whichever
     /// changed more recently so both Settings toggles and Home renders take effect immediately.
@@ -672,24 +703,22 @@ impl Runtime {
             }
         }
         if st().drop_top.is_none() {
-            let is = |key, value| self.setting(key).is_some_and(|v| v.trim() == value) as u8;
-            let keyed = self.setting("fp.agentKey").is_some_and(|v| !matches!(v.trim(), "" | "off")) as u8;
-            let form = self.setting("fp.form");
-            let theme = self.setting("fp.theme");
-            let appearance = self.setting("fp.appearance");
-            let ground = self.setting("fp.ground");
-            let boxes = self.setting("fp.box");
-            let depth = self.setting("fp.depth");
+            let text = self.settings_text();
+            let of = |key| setting_in(&text, key);
+            let is = |key, value| of(key).is_some_and(|v| v.trim() == value) as u8;
+            let keyed = of("fp.agentKey").is_some_and(|v| !matches!(v.trim(), "" | "off")) as u8;
             let look = sysui::resolve_band_look(
-                form.as_deref(),
-                theme.as_deref(),
-                appearance.as_deref(),
-                ground.as_deref(),
-                boxes.as_deref(),
-                depth.as_deref(),
+                of("fp.form"),
+                of("fp.theme"),
+                of("fp.appearance"),
+                of("fp.ground"),
+                of("fp.box"),
+                of("fp.depth"),
                 cfg!(band_over_app),
             );
-            st().drop_top = Some(is("fp.agentDrop", "top") | (look.studio as u8) << 1 | keyed << 2);
+            // (bit 3: "Swipe from the right edge" is off)
+            st().drop_top = Some(is("fp.agentDrop", "top") | (look.studio as u8) << 1 | keyed << 2 | is("fp.agentEdge", "off") << 3);
+            self.shell.places.side.stays = is("fp.side", "stays") != 0;
             st().non_classic = look.non_classic;
             st().fp_ground = look.ground;
         }
@@ -702,10 +731,107 @@ impl Runtime {
         self.sync_band_look().2
     }
 
+    /// Once a second: what the phone is used for (diary.rs), and an app that
+    /// was deleted and might have come back goes when its time is over
+    /// (manifest.rs `removed_tick`).
+    fn diary_tick(&mut self, now: u64) {
+        if cfg!(small_catalog) || !opened() || !self.diary_due(now) {
+            return;
+        }
+        let s = st();
+        let utc = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
+        let seen = super::diary::Seen {
+            clock: super::timesync::synced().then(|| super::diary::Clock::at(utc, s.time_city.unwrap_or(0))),
+            open: !s.asleep && !covers(),
+            charge: s.battery_present.then_some(s.battery_percent as u8),
+            paired: s.agent_paired,
+        };
+        self.diary_look(now, seen);
+        self.removed_tick(now);
+    }
+
+    /// The night light (night.rs): its settings, its hours, and one step of its way, told to Display, whose display engine does it, or
+    /// else laid over the frames (scanout.rs).
+    pub fn night_tick(&mut self, now: u64) {
+        if self.power.asleep {
+            return;
+        }
+        if core::mem::take(&mut st().night_stale) {
+            let text = self.settings_text();
+            let on = setting_in(&text, "fp.nightLight").is_some_and(|v| matches!(v.trim(), "1" | "on"));
+            let warm = setting_in(&text, "fp.nightWarm").and_then(|v| v.trim().parse().ok()).unwrap_or(50);
+            self.night.set(on, warm, now);
+            self.night.look_now();
+        }
+        if self.night.looks(now) {
+            // (until a network has told the time nobody knows whether it is night)
+            let (hours, minute) = if super::timesync::synced() { self.night_hours(now) } else { (None, 0) };
+            let was = self.setting("fp.nightIn").and_then(|v| match v.trim() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
+            if super::timesync::synced() {
+                let turned = self.night.hour(hours, minute, was, now);
+                if let Some(on) = turned {
+                    self.sys_set(if on { "fp.nightLight 1" } else { "fp.nightLight 0" }.split_whitespace());
+                }
+                // (kept, so that an end it was off for is not missed)
+                if self.night.inside() != was {
+                    let word = match self.night.inside() {
+                        Some(true) => "fp.nightIn 1",
+                        Some(false) => "fp.nightIn 0",
+                        None => "fp.nightIn -",
+                    };
+                    if was.is_some() || self.night.inside().is_some() {
+                        self.sys_set(word.split_whitespace());
+                        st().night_stale = turned.is_some();
+                    }
+                }
+            } else {
+                self.night.hour(None, 0, None, now);
+            }
+        }
+        if let Some(gains) = self.night.step(now) {
+            let r = call(Message::new(EXECUTE, SCREEN_NIGHT, super::night::packed(gains)));
+            let done = r.op == OK && r.arg == 1;
+            self.night.hardware = done;
+            if super::scanout::set_warm((!done && gains != super::night::DAY).then_some(gains)) {
+                self.recompose([0, 0, device::WIDTH as u32, device::HEIGHT as u32]);
+            }
+        }
+    }
+    /// From when to when it is on today, and what minute of the day it is, both by the city the clock goes by.
+    fn night_hours(&self, now: u64) -> (Option<(u32, u32)>, u32) {
+        let utc = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
+        let text = self.settings_text();
+        let city = setting_in(&text, "time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let sun = super::night::sun(city, super::tz::local_day_of_year(utc, city), (super::tz::offset_secs(city, utc) / 60) as i32);
+        let when = setting_in(&text, "fp.nightWhen").unwrap_or_default();
+        (super::night::hours(when.trim(), sun), super::tz::local_minute_of_day(utc, city))
+    }
+    /// `night`: "on=1 warm=50 from=962 to=495 sunset=962 sunrise=495 engine=1", minutes of the day; what is not known is left out.
+    pub fn night_line(&self) -> String {
+        let now = sys::now_ns();
+        let mut line = alloc::format!("on={} warm={}", self.night.on as u8, self.night.warm);
+        if super::timesync::synced() {
+            let utc = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
+            let city = self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if let (Some((from, to)), _) = self.night_hours(now) {
+                line += &alloc::format!(" from={from} to={to}");
+            }
+            if let Some((set, rise)) = super::night::sun(city, super::tz::local_day_of_year(utc, city), (super::tz::offset_secs(city, utc) / 60) as i32) {
+                line += &alloc::format!(" sunset={set} sunrise={rise}");
+            }
+        }
+        line + if self.night.hardware { " engine=1\n" } else { " engine=0\n" }
+    }
+
     /// One pass of the loop: the prompt Display should show, what the band
     /// says, a slice of a running passcode check (Display's, done in its
     /// SYNC), and overlays coming and going.
     pub fn ui_tick(&mut self, now: u64) {
+        self.diary_tick(now);
         let front = if self.focused { self.foreground.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid) } else { 0 };
         st().front = front;
         cable_touched(now);
@@ -739,7 +865,9 @@ impl Runtime {
         #[cfg(not(target_arch = "aarch64"))]
         bt_prompt();
         let app = self.foreground.filter(|&f| self.apps[f].is_some());
-        let indicators = (device::mic::active() as u32) * SYNC_MIC | ((self.camera && device::camera::wanted()) as u32) * SYNC_CAM;
+        // Keep the microphone visible even when the paired agent is the only listener.
+        let listens = device::mic::active();
+        let indicators = (listens as u32) * SYNC_MIC | ((self.camera && device::camera::wanted()) as u32) * SYNC_CAM;
         let mut flags = indicators | (self.focused as u32) * SYNC_FOCUSED | (st().asleep as u32) * SYNC_ASLEEP;
         let (title, installed) = app.map_or((String::new(), false), |f| self.app_title(f));
         if app.is_some() {
@@ -747,9 +875,7 @@ impl Runtime {
         }
         let counts = (st().notes.list.len() as u32).min(0xffff) | (self.sentinel.warnings.min(0xffff) as u32) << 16;
         let key = sysui::band_key(Mode::App, app.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid), title.as_bytes(), flags);
-        if st().agent_paired.is_none() {
-            st().agent_paired = Some(self.agent_paired());
-        }
+        paired_as_known(|| self.agent_paired());
         let host_demo = !cfg!(any(moto_board, fogona_board)) && st().agent_paired == Some(false);
         let was_live = st().voice.active;
         let (mut v_flags, v_out, v_in) = voice_pack(now, host_demo);
@@ -759,6 +885,14 @@ impl Runtime {
             && self.background_listener().is_some_and(|n| self.started_from(n, "/apps/agent"))
         {
             v_flags |= VOICE_AGENT_MIC_ONLY;
+        }
+        if app.is_some_and(|f| self.goes_by_itself(f)) {
+            v_flags |= AGENT_OWN_WAY;
+        }
+        // (her drop at the power key: only where she was called there)
+        let hers = app.is_some_and(|f| self.started_from(f, super::places::VIOLET));
+        if self.shell.places.side.stands(st().voice.active, hers) {
+            v_flags |= AGENT_AT_SIDE;
         }
         if was_live && !st().voice.active {
             // A stalled Agent must process End before it can resume the old call.
@@ -781,9 +915,12 @@ impl Runtime {
         if st().charge_checked.is_none_or(|t| now.saturating_sub(t) >= CHARGE_EVERY_NS) {
             // POWER_INFO's tail word 0: the charger's state in its low four bits
             let info = super::request_with(GET, POWER, POWER_INFO, 0);
-            let state = u32::from_le_bytes([info.tail[0], info.tail[1], info.tail[2], info.tail[3]]) & 0xf;
+            let charger = u32::from_le_bytes([info.tail[0], info.tail[1], info.tail[2], info.tail[3]]);
             st().charge_checked = Some(now);
-            st().charging = info.op == OK && matches!(state, POWER_CHARGE_CHARGING | POWER_CHARGE_FULL);
+            st().charging = info.op == OK && matches!(charger & 0xf, POWER_CHARGE_CHARGING | POWER_CHARGE_FULL);
+            // (bits 4 and 5, what is on the cable: how fast the charge goes is only told without one)
+            let alone = info.op == OK && charger >> 4 & 3 == 0 && st().battery_present;
+            super::powerctl::battery_seen(alone.then_some(st().battery_percent), now);
         }
         if st().time_city.is_none() {
             st().time_city = Some(self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0));
@@ -791,13 +928,16 @@ impl Runtime {
         if st().time_24h.is_none() {
             st().time_24h = Some(self.setting("time.24h").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")));
         }
+        if st().battery_form.is_none() {
+            battery_set(&self.setting("fp.battery").unwrap_or_default());
+        }
         if st().fp_unlock.is_none() && opened() {
             let on = self.setting("fp.unlock").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"));
             fp_unlock_set(on);
         }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
-        let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 };
+        let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 } | st().battery_form.unwrap_or(0);
         let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent, words);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         let (drop_top, non_classic, active_ground) = self.sync_band_look();
@@ -807,17 +947,19 @@ impl Runtime {
         // style, bit 6 is reduced motion, and bit 7 is a connecting live voice session.
         let home_front = app.is_some() && app == self.home;
         let layout = drop_top & if home_front { 7 } else { 3 };
+        let side = if drop_top & 8 != 0 { SIDE_APPS } else { 0 };
         if st().header_options.is_none() {
-            let style = self.setting("fp.agentLook").unwrap_or_default();
-            let reduce = self.setting("fp.reduce").is_some_and(|v| v.trim() == "on");
-            st().header_options = Some(voice_header::options(0, &style, reduce, false));
+            let text = self.settings_text();
+            let style = setting_in(&text, "fp.agentLook").unwrap_or_default();
+            let reduce = setting_in(&text, "fp.reduce").is_some_and(|v| v.trim() == "on");
+            st().header_options = Some(voice_header::options(0, style, reduce, false));
         }
         let drop = voice_header::options(layout, "", false, st().voice.active && st().voice.connecting && !st().voice.demo(host_demo))
             | st().header_options.unwrap_or(0);
         if let Some(rgb) = sysui::select_sync_ground(home_front, non_classic, active_ground) {
             flags |= sync_ground_bits(rgb);
         }
-        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island, drop as u32];
+        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word | side as u32, status, island, drop as u32];
         let sync_period = if !st().asleep && v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }
         } else {
@@ -847,7 +989,7 @@ impl Runtime {
             m.data[28..32].copy_from_slice(&island.to_be_bytes());
             // The app in front, which a pairing prompt is shown over (Display's rule).
             m.tail[..4].copy_from_slice(&st().front.to_le_bytes());
-            m.tail[4] = v_flags;
+            m.tail[4] = v_flags | side;
             m.tail[5] = v_out;
             m.tail[6] = v_in;
             m.tail[7] = drop;
@@ -911,11 +1053,8 @@ impl Runtime {
     /// What happened in Display since the last SYNC.
     fn ui_events(&mut self, events: u32, answered: u32, now: u64) {
         if events & EV_CONFIG_CHANGED != 0 {
-            for i in 0..self.apps.len() {
-                if self.apps[i].is_some() {
-                    self.lifecycle(i, super::abi::LIFECYCLE_CONFIG_CHANGED);
-                }
-            }
+            // (who hears of it when: the page in front first, then Home, then the rest)
+            self.config_applied();
         }
         if events & EV_WRONG != 0 {
             note("wrong passcode");
@@ -1035,26 +1174,29 @@ impl Runtime {
         }
     }
 
-    /// The top strip pulled down (EV_AGENT_OPEN) or pushed up (EV_AGENT_AWAY) while the agent
-    /// is there (Faceplate 0.22: "the island is a sign, not the only handle").
+    /// The agent's droplet pulled open (EV_AGENT_OPEN) or pushed back into the edge (EV_AGENT_AWAY). A finger that comes in
+    /// from the right edge pulls it out of there by itself, also while the agent is not called (25 December).
     fn agent_pull(&mut self, events: u32, now: u64) {
-        if !self.focused || covers() || !st().voice.active {
+        if !self.focused || covers() || events & EV_AGENT_OPEN == 0 && !st().voice.active {
             return;
         }
         if events & EV_AGENT_AWAY != 0 {
             self.dispatch_voice_action(now, VoiceAction::ToggleStop, "top strip");
         } else if events & EV_AGENT_OPEN != 0 {
             let path = "/apps/agent";
+            // (before anything else: she may have to be started first, and the edge said "Listening" over her until she was in front)
+            self.top_news(super::places::she_comes());
             if let Some(n) = (0..self.apps.len()).find(|&n| self.started_from(n, path)) {
                 if self.foreground != Some(n) {
                     self.set_foreground(Some(n));
+                    self.from_the_side(n);
                     self.refresh(n);
                     self.lifecycle(n, super::abi::LIFECYCLE_FOCUS_GAINED);
                 }
             } else if let Ok(n) = self.launch(path, &[], None) {
                 self.set_foreground(Some(n));
+                self.from_the_side(n);
             }
-            crate::log!("top strip: the agent's screen");
         }
     }
 
@@ -1064,9 +1206,9 @@ impl Runtime {
         st().voice.active
     }
 
-    /// Start or end the live Agent voice call (used by Power double-press).
+    /// Start or end the live Agent voice call (a press of the power key while it is on).
     pub fn toggle_agent_voice_call(&mut self, now: u64) -> &'static str {
-        self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power double")
+        self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power press")
     }
 
     /// The power key held: start the live Agent voice call; if it is on already, leave it on.
@@ -1249,13 +1391,16 @@ impl Runtime {
             .is_some_and(|a| !a.new_hash && (!self.fs.from_layer(path) || self.is_authentic_layer(path, &a.digest)));
         let is = |p: &str| image && path == p;
         let (home, settings, agent) = (is(super::HOME_APP), is(super::wifi::SETTINGS_APP), is(super::appstore::INSTALLER));
+        let edge = is(super::device::topedge::APP);
         let covered = covers();
         sysui::Caller {
             front: self.focused && self.foreground == Some(i) && !covered,
-            system: home || settings || agent,
-            opener: home || agent,
+            system: home || settings || agent || edge,
+            opener: home || agent || edge,
             settings,
             home,
+            store: is(super::STORE_APP),
+            edge,
             usb: st().usb,
             locked: locked(),
             covered,
@@ -1470,6 +1615,10 @@ impl Runtime {
                 // An installed app's notification says so (sysui.rs `post`).
                 let (title, installed) = self.app_title(i);
                 let text = line.trim_start().strip_prefix("notify").unwrap_or("").trim();
+                let front = self.foreground == Some(i) && self.focused && !covers();
+                let clean: String = text.chars().take(160).map(|c| if c.is_control() { ' ' } else { c }).collect();
+                let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
+                self.top_news(alloc::format!("note {} {}{} {}\t{}", path, if front { "front" } else { "behind" }, if installed { ",installed" } else { "" }, title, clean));
                 st().notes.post(&title, installed, text);
                 ok(true)
             }
