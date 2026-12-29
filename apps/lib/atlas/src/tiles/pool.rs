@@ -40,6 +40,7 @@ impl Pool {
             .wide_mask
             .get_or_insert_with(|| Mask::new(Rect::new(0, 0, WIDE, WIDE)));
         let spare = self.wide.pop();
+        #[cfg(feature = "atlas-perf")]
         if spare.is_some() {
             count!(WIDE_REUSE, 1);
         } else {
@@ -50,6 +51,7 @@ impl Pool {
 
     pub fn take(&mut self) -> Option<Canvas> {
         let cell = self.cells.pop();
+        #[cfg(feature = "atlas-perf")]
         if cell.is_some() {
             count!(REUSE, 1);
         } else {

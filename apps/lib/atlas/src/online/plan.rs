@@ -123,3 +123,25 @@ fn warm_and_local_work_precede_network_and_deep_views_prefer_detail() {
     let (queue, _) = schedule(&[a, b], &[parent], 2., true, |_| true, |_| false, |_| false);
     assert_eq!(queue, [a, b, parent]);
 }
+
+#[test]
+fn street_zoom_warms_the_other_side_of_the_amsterdam_boundary() {
+    let detail = Tile(14, 8416, 5384);
+    let parents = preloaded(&[detail], 3.2);
+    assert!(parents.contains(&Tile(11, 1052, 673)));
+    assert!(parents.contains(&Tile(11, 1052, 672)));
+    assert_eq!(parents.len(), 4);
+    assert!(parents.iter().all(|t| t.0 == 11));
+    assert_eq!(
+        preloaded(&[Tile(14, 0, 0)], 2.),
+        vec![Tile(11, 0, 0), Tile(11, 2047, 0)]
+    );
+}
+
+#[test]
+fn neighbouring_views_share_the_same_overview() {
+    let t = Tile(14, 8414, 5384);
+    let next = Tile(14, 8415, 5384);
+    assert_eq!(overview(&[t, next]), vec![Tile(11, 1051, 673)]);
+    assert_eq!(overview(&[t]), overview(&[next]));
+}

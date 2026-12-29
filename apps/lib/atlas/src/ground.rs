@@ -100,7 +100,8 @@ impl Ground {
         ground
     }
     pub fn is_empty(&self) -> bool {
-        self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty() && self.buildings.is_empty()
+        self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty()
+            && self.buildings.is_empty() && self.rail.is_empty() && self.streams.is_empty()
     }
 }
 
@@ -531,9 +532,16 @@ fn shore(cv: &mut Canvas, mask: &mut Mask, water: &[&Feature], device: &impl Fn(
     });
 }
 
+/// Street geometry and place names can arrive independently of the basemap.
+pub struct Names<'a> {
+    pub streets: &'a Ground,
+    pub places: &'a [(Place, f64, f64)],
+}
+
 /// The names of places close by, which give way to what has its room already, and the names
 /// of streets, lying along their longest piece, once each.
-pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place, f64, f64)], cam: &Camera, tones: &Tones, taken: &mut Taken, mut opacity: impl FnMut(&str) -> f32) {
+pub fn names(cv: &mut Canvas, f: &Typography, names: Names<'_>, cam: &Camera, tones: &Tones, taken: &mut Taken, mut opacity: impl FnMut(&str) -> f32) {
+    let Names { streets: ground, places } = names;
     let area = fp::bounds(0.0, camera::TOP, camera::WIDTH, camera::HEIGHT);
     let before = cv.clip();
     cv.set_clip(area.intersect(before));
@@ -712,6 +720,16 @@ mod tests {
         // half a gap east: the lines lie between the old ones
         let half = Ruling::new(5.0, &Camera { x: f64::from(rule.gap) / 2.0 / cam.z, ..cam });
         assert!((0..720).filter(|&x| first[x as usize] > 0.9).all(|x| half.cover(x, 400) == 0.0));
+    }
+
+    #[test]
+    fn rail_and_streams_each_count_as_local_map_coverage() {
+        let mut ground = Ground::default();
+        assert!(ground.is_empty());
+        ground.rail.push(square(1., 1., 1.));
+        assert!(!ground.is_empty());
+        ground.streams.append(&mut ground.rail);
+        assert!(!ground.is_empty());
     }
 
     #[test]

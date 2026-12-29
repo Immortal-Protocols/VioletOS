@@ -1,6 +1,11 @@
 //! One decoder owns the source and its caches. The UI replaces pending
 //! work instead of queueing intermediate views during a gesture.
-use super::{layers, supporting, Interest, Job, Memory, Source, Task, Update};
+use super::{
+    layers,
+    plan::supporting,
+    source::{Interest, Memory, Source},
+    Job, Update,
+};
 use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
     mpsc, Arc, Mutex,
@@ -15,14 +20,14 @@ impl Pending {
     // Each view owns its reply channel. Dropping the previous receiver
     // discards queued results and unblocks a sender even if Maps never
     // polls again (focus loss, or a switch to an installed archive).
-    fn replace(&mut self, id: usize, task: Task) -> Option<mpsc::Receiver<Update>> {
+    fn replace(&mut self, id: usize, task: Option<Job>) -> Option<mpsc::Receiver<Update>> {
         match task {
-            Task::Cancel => {
+            None => {
                 self.clear = true;
                 self.next = None;
                 None
             }
-            Task::Load(job) => {
+            Some(job) => {
                 let (send, receive) = mpsc::sync_channel(1);
                 self.next = Some((id, job, send));
                 Some(receive)
@@ -123,9 +128,9 @@ impl Worker {
         result
     }
 
-    pub(super) fn submit(&mut self, task: Task) {
+    pub(super) fn submit(&mut self, task: Option<Job>) {
         let tiles = match &task {
-            Task::Load(job) if job.view.net => {
+            Some(job) if job.view.net => {
                 let mut v = job.view.tiles.clone();
                 v.extend(supporting(
                     &v,
@@ -164,8 +169,8 @@ mod tests {
         online::{View, DAM},
     };
 
-    fn task() -> Task {
-        Task::Load(Job {
+    fn task() -> Option<Job> {
+        Some(Job {
             reuse: false,
             view: View {
                 corridor: None,
@@ -189,7 +194,7 @@ mod tests {
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
         let mut slot = Pending::default();
         let _first = slot.replace(1, task());
-        assert!(slot.replace(2, Task::Cancel).is_none());
+        assert!(slot.replace(2, None).is_none());
         let third = slot.replace(3, task()).unwrap();
         let fourth = slot.replace(4, task()).unwrap();
         assert!(slot.clear);
@@ -217,7 +222,7 @@ mod tests {
             let closed = sender.send(Update::Pins(vec![])).is_err();
             finished.send(closed).unwrap();
         });
-        worker.submit(Task::Cancel);
+        worker.submit(None);
         assert!(worker.receive.is_none());
         assert!(result
             .recv_timeout(std::time::Duration::from_secs(2))

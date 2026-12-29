@@ -54,8 +54,10 @@ impl Maps {
         ground::names(
             cv,
             &self.fonts,
-            streets,
-            &self.names,
+            ground::Names {
+                streets,
+                places: &self.names,
+            },
             cam,
             tones,
             &mut taken,

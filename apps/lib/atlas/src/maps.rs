@@ -560,7 +560,7 @@ impl Maps {
                     if let Some(old) = self.tiles.take() {
                         next.reuse(old, &self.ground, &frame.ground);
                     }
-                    self.tiles = Some(next);
+                    self.tiles = Some(*next);
                 } else if frame.ground.is_empty() {
                     self.tiles = None;
                 } else if let Some(tiles) = &mut self.tiles {

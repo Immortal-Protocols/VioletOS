@@ -391,6 +391,25 @@ fn parse(
     Some(scene)
 }
 
+impl Tile {
+    pub fn bounds(self, origin: Point) -> [f64; 4] {
+        let Tile(z, x, y) = self;
+        let n = (1 << z) as f64;
+        let p = |i: f64, j: f64| Point {
+            lon: i * 360. / n - 180.,
+            lat: ((1. - 2. * j / n) * std::f64::consts::PI)
+                .sinh()
+                .atan()
+                .to_degrees(),
+        };
+        let (cx, _) = super::world::offset(origin, p(x as f64 + 0.5, y as f64));
+        let half = 180. * super::world::METRES_PER_DEGREE * origin.lat.to_radians().cos() / n;
+        let north = super::world::offset(origin, p(x as f64, y as f64)).1;
+        let south = super::world::offset(origin, p(x as f64, y as f64 + 1.)).1;
+        [cx - half, south, cx + half, north]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,24 +483,5 @@ mod tests {
                 assert!(!s.shapes.is_empty() && !s.places.is_empty());
             }
         }
-    }
-}
-
-impl Tile {
-    pub fn bounds(self, origin: Point) -> [f64; 4] {
-        let Tile(z, x, y) = self;
-        let n = (1 << z) as f64;
-        let p = |i: f64, j: f64| Point {
-            lon: i * 360. / n - 180.,
-            lat: ((1. - 2. * j / n) * std::f64::consts::PI)
-                .sinh()
-                .atan()
-                .to_degrees(),
-        };
-        let (cx, _) = super::world::offset(origin, p(x as f64 + 0.5, y as f64));
-        let half = 180. * super::world::METRES_PER_DEGREE * origin.lat.to_radians().cos() / n;
-        let north = super::world::offset(origin, p(x as f64, y as f64)).1;
-        let south = super::world::offset(origin, p(x as f64, y as f64 + 1.)).1;
-        [cx - half, south, cx + half, north]
     }
 }
