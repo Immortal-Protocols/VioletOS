@@ -1082,10 +1082,9 @@ impl Maps {
             draw::print_from(cv, &self.fonts, fine, &label, layout::MARGIN, edge - 7.0, tones.ink_1, false);
         }
         if self.online.showing {
-            let credit = "OpenFreeMap © OpenMapTiles · Data from OpenStreetMap";
-            let y = edge - 25.;
-            cv.fill(fp::bounds(0.,y-15.,WIDTH,20.),tones.land);
-            draw::print_from(cv,&self.fonts,fine,credit,8.,y,tones.ink_1,false);
+            let credit = draw::stamp(&self.fonts, fine, "© OpenMapTiles · © OpenStreetMap (ODbL)");
+            credit.set(cv, WIDTH - layout::MARGIN - credit.width / 2., edge - credit.base,
+                       0., tones.ink_1, Some(tones.land), 1.);
             return;
         }
         draw::print_from(cv, &self.fonts, fine, "© OpenStreetMap", WIDTH - layout::MARGIN, edge, tones.ink_3, true);

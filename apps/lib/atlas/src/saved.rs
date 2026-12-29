@@ -41,7 +41,24 @@ impl Store {
             items: vec![],
             clock: now(),
         };
+        // One directory listing avoids opening dozens of absent slots on
+        // first launch. Some runtimes only allow opening known paths.
+        let present = fs::read_dir(&store.dir).ok().and_then(|entries| {
+            let mut slots = [false; SLOTS];
+            for entry in entries {
+                let name = entry.ok()?.file_name();
+                if let Some(i) = name.to_str().and_then(|s| s.strip_prefix("maps.ofm"))
+                    .and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < SLOTS)
+                {
+                    slots[i] = true;
+                }
+            }
+            Some(slots)
+        });
         for i in 0..SLOTS {
+            if present.as_ref().is_some_and(|slots| !slots[i]) {
+                continue;
+            }
             if let Some(item) = store.header(i) {
                 store.clock = store.clock.max(item.used);
                 store.items.push(item)

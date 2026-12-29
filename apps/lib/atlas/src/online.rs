@@ -144,6 +144,7 @@ pub struct Frame {
     pub places: Vec<Place>,
     pub note: String,
     preview: bool,
+    complete: bool,
 }
 enum Task {
     Load(Job),
@@ -210,6 +211,22 @@ impl Memory {
         wanted: &dyn Fn(Tile) -> bool,
         preview: &mut dyn FnMut(Frame),
     ) -> Option<Frame> {
+        // A fresh worker has no provider metadata yet. Show valid local
+        // coverage first, even when the network is allowed but slow.
+        if current() && job.view.net && self.key.is_none() && source.revision.is_none()
+            && source.store.best(&job.view.tiles).is_some()
+        {
+            let mut saved = job.clone();
+            saved.view.net = false;
+            let mut frame = self.stream(source, saved, current, wanted, preview)?;
+            if frame.complete {
+                return Some(frame);
+            }
+            if current() && !frame.ground.is_empty() {
+                frame.preview = true;
+                preview(frame);
+            }
+        }
         let View {
             origin, tiles, net, ..
         } = job.view;
@@ -254,7 +271,6 @@ impl Memory {
                 && !previewed
                 && !ground.parts.is_empty()
                 && current()
-                && fetching
             {
                 previewed = true;
                 let base = Arc::new(Ground {
@@ -271,6 +287,7 @@ impl Memory {
                         places: vec![],
                         note: "Overview · Loading detail".into(),
                         preview: true,
+                        complete: false,
                     });
                 }
             }
@@ -411,6 +428,7 @@ impl Memory {
             places,
             note: format!("{status}  {date}"),
             preview: false,
+            complete: complete == tiles.len(),
         })
     }
 }
@@ -664,6 +682,12 @@ mod tests {
             .unwrap();
         assert!(saved.note.contains("Saved"));
         assert_eq!(saved.ground.parts.len(), 1);
+        // Restart with network permission and no TileJSON in memory.
+        // The fetch function still panics on any network request.
+        let rev = source.revision.take();
+        let warm = Memory::default().load(&mut source, job(true), || true).unwrap();
+        assert!(warm.complete && warm.cache.is_some());
+        source.revision = rev;
         // Change the camera while the first detail response is in flight.
         // Only the parent may be published. Keep the overlapping response
         // for the next view without repeating its network request.
