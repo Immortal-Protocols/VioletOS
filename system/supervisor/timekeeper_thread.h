@@ -101,8 +101,8 @@ static void tk_main(void) {
     }
 #endif
 #ifdef VIOLET_FOGONA
-    extern void fogona_usb_tick(void);
-    fogona_usb_tick();
+    extern void fogona_usb_tick(unsigned);
+    fogona_usb_tick((unsigned)badge);
 #endif
     unsigned long long now = tk_now(), next = 0;
     unsigned fire = tk_scan(&tk, now, badge & ((1u << TK_CLIENTS) - 1), &next);

@@ -28,7 +28,9 @@ fn the_words_are_who_they_are_said_to_be() {
     unsafe { battery(p.as_mut_ptr(), [1, 2, 3, 4]); keys(p.as_mut_ptr(), Some(1), Some(0)); }
     for (i, v) in p.iter().enumerate() { assert_eq!(*v != 7, [0, 1, 2, 3, 4, SAMPLES].contains(&i), "word {i}"); }
     let c = include_str!("fogona_supervisor.h");
-    assert!(c.contains(&format!("#define FG_POWER_SAMPLES {SAMPLES}u")));
+    for (name, word) in [("SAMPLES", SAMPLES), ("MAH", MAH), ("ON_BATTERY", ON_BATTERY), ("ON_BATTERY_LEFT", ON_BATTERY_LEFT)] {
+        assert!(c.contains(&format!("#define FG_POWER_{name} {word}u\n")), "{name}");
+    }
     assert!(c.contains(".battery_seq = fg_power_sample ? fg_power_sample[FG_POWER_SAMPLES]"));
     for used in 5..=16 { assert!(used != SAMPLES); }
     assert!(!c.contains(&format!("fg_power_sample[{SAMPLES}]")));

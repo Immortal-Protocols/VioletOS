@@ -147,6 +147,8 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
                     let want = match (bm, b) {
                         (0xc0, 0x51) => HEALTH,
                         (0x40, 0x5e | 0x5f) => YES,
+                        // Off USB power for a while: with the switch on, locked or not.
+                        (0x40, 0x5d) if w == single(USB_ON) => YES,
                         _ => REFUSE,
                     };
                     assert_eq!(may(bm, b, value, w), want, "{bm:#x}/{b:#x} value {value} word {w:#x}");
@@ -157,7 +159,7 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
     // On, and everything clear: the list and nothing else, each in its own direction.
     let on = USB_TAG | USB_ON | USB_UNLOCKED | USB_CLEAR;
     let reads = [0x48, 0x51, 0x52, 0x55, 0x57];
-    let writes = [0x49, 0x4a, 0x4b, 0x4e, 0x54, 0x56, 0x5e, 0x5f];
+    let writes = [0x49, 0x4a, 0x4b, 0x4e, 0x54, 0x56, 0x5d, 0x5e, 0x5f];
     for bm in 0..256 {
         for b in 0..256u32 {
             let want = bm == 0xc0 && reads.contains(&b) || bm == 0x40 && writes.contains(&b);
@@ -241,7 +243,7 @@ fn the_health_text_says_how_the_phone_is_and_nothing_about_who_has_it() {
     let keys: Vec<&str> = t.lines().skip(1).map(|l| l.split_whitespace().next().unwrap()).collect();
     assert_eq!(keys, [
         "prev_epoch", "prev_usb", "prev_stage", "prev_wire", "prev_usb_phase", "prev_usb_reset", "prev_usb_connect", "prev_usb_setup", "prev_usb_cmd_error",
-        "mark_attempts", "mark_result", "watchdog_on", "slot_trial", "battery_sample", "battery_temp", "battery_ma", "tsens_big_mc", "tsens_little_mc",
+        "mark_attempts", "mark_result", "watchdog_on", "slot_trial", "battery_sample", "battery_temp", "battery_ma", "battery_mah", "on_battery_s", "tsens_big_mc", "tsens_little_mc",
         "reboot_error", "wire_stage", "tk_ready", "usb_phase", "usb_reset", "usb_connect", "usb_setup", "usb_cmd_error", "usb_reinit",
         "started_mask", "generation", "check_line", "check_err", "stop_caller", "last_fault0", "open_fault0",
         "healthy", "usb_access", "usb_private", "usb_test_image",

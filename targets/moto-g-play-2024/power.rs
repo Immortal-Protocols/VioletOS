@@ -449,6 +449,7 @@ pub const ZONE: Zone = Zone {
 };
 pub struct Hardware {
     pub charger: Charger,
+    on_battery: charger::OnBattery,
     se1: Se1Bus,
     motor: Motor,
     dvdd: Dvdd,
@@ -468,6 +469,7 @@ impl Hardware {
         unsafe { gauge::telemetry::rest(gauge::TELEMETRY_BASE as *mut u32, false) };
         Self {
             charger: Charger::new(),
+            on_battery: charger::OnBattery::new(),
             se1: Se1Bus::new(),
             motor: Motor::start(),
             dvdd: Dvdd { state: motor::STATE_UNKNOWN, survey: motor::Survey::default(), refusal: None },
@@ -490,6 +492,13 @@ impl Board for Hardware {
         // Bootstrap writes 1 to telemetry word 16 on USB SET_CONFIGURATION, 0 on disconnect/reset.
         let usb_host = unsafe { (gauge::TELEMETRY_BASE as *const u32).add(16).read_volatile() != 0 };
         self.charger.usb_host(usb_host);
+        let base = gauge::TELEMETRY_BASE as *mut u32;
+        let (ask, sample) = unsafe { (base.add(gauge::telemetry::ON_BATTERY).read_volatile(), base.read_volatile()) };
+        // No reading (u32::MAX) is no charge known: not on the battery then.
+        let percent = if sample == u32::MAX { -1 } else { (sample >> 16) as i32 };
+        let left = self.on_battery.left(ask, percent, now);
+        self.charger.on_battery(left != 0);
+        unsafe { base.add(gauge::telemetry::ON_BATTERY_LEFT).write_volatile(left) };
         let report = self.charger.tick(&mut self.se1, &FOGONA_CANDIDATES, battery_mc, now);
         self.se1.publish_diag();
         let words = report.words();

@@ -452,6 +452,10 @@ int main(int argc, char **argv) {
         else if (rc >= 0) printf("\nInstalled bundle /apps/%.*s (%zu bytes in %.1f s, %.2f MB/s).\n",
                             colon ? (int)(colon - spec) : (int)strlen(spec), spec, total, secs, secs > 0 ? total / secs / 1e6 : 0);
         if (bulk) libusb_release_interface(h, 0);
+    } else if (strcmp(cmd, "on-battery") == 0 && argi + 1 < argc) {
+        /* Seconds (0 ends it): the charger's input off, the cable's data on. */
+        ask = ASK_BENCH;
+        rc = libusb_control_transfer(h, 0x40, 0x5d, (uint16_t)atoi(argv[argi + 1]), 0, NULL, 0, 1000);
     } else if (strcmp(cmd, "reboot-bootloader") == 0) {
         rc = libusb_control_transfer(h, 0x40, 0x5e, 0, 0, NULL, 0, 500);
         if (rc == 0) fprintf(stderr, "Sent reboot-bootloader (0x5e)\n");
@@ -460,7 +464,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|power-key DOWN|gpu-fault MODE DELAY|fp ...|screenshot OUT|screenshot-full OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|power-key DOWN|gpu-fault MODE DELAY|fp ...|screenshot OUT|screenshot-full OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|on-battery SECONDS|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     /* Nothing refuses `status`: a stall there is a fault of the cable or the phone. */

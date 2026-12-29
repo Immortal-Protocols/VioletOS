@@ -24,6 +24,18 @@ pub unsafe fn rest(page: *mut u32, rests: bool) {
     }
 }
 
+/// The charge left in the cell, mAh (0: this gauge does not say).
+pub const MAH: usize = 19;
+/// The supervisor's ask to run from the battery with the cable in (USB request
+/// 0x5d): a count in the high half, seconds in the low one.
+pub const ON_BATTERY: usize = 20;
+/// Power's answer: the seconds left of it, 0 when the charger's input is on.
+pub const ON_BATTERY_LEFT: usize = 21;
+
+pub unsafe fn charge_left(page: *mut u32, mah: u32) {
+    page.add(MAH).write_volatile(mah);
+}
+
 /// A reading: charge and voltage, temperature, current, vendor. Then the
 /// count, so that a service that stopped is told from a battery that does not
 /// change (gpu_ceiling.h).

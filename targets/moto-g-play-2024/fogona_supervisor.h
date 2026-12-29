@@ -741,6 +741,9 @@ static struct fg_gpu_thermal_sample fg_gpu_thermal_sample_now(void) {
 #define FG_GG_GRADE (FG_VA_GPU_HANDOFF + 0x4c0u)
 /* Of Power's page (telemetry.rs). */
 #define FG_POWER_SAMPLES 17u
+#define FG_POWER_MAH 19u
+#define FG_POWER_ON_BATTERY 20u
+#define FG_POWER_ON_BATTERY_LEFT 21u
 static volatile unsigned *fg_gc_page;
 static struct fg_gc fg_gc_state;
 static struct fg_gv fg_gv_state;
@@ -996,6 +999,8 @@ static unsigned fg_build_health(unsigned char *dst, unsigned cap, unsigned word)
     h.battery_sample = fg_power_sample[0];
     h.battery_temp = fg_power_sample[2];
     h.battery_ma = fg_power_sample[3];
+    h.battery_mah = fg_power_sample[FG_POWER_MAH];
+    h.on_battery_s = fg_power_sample[FG_POWER_ON_BATTERY_LEFT];
   }
   int big = 0, little = 0;
   if (fg_tsens_mapped && fg_tsens_big_max_mc(&big) && fg_tsens_read_mc(12u, &little)) {
@@ -1032,6 +1037,9 @@ static bool fg_gpu_rate_snapshot(const volatile uint32_t *src, uint32_t out[12])
 }
 #endif
 
+/* Who asks the timekeeper to wake: each client's kicks (its bit in the badge). */
+static unsigned fg_tk_kicks[TK_CLIENTS];
+
 static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word) {
   unsigned p = 0;
   /* Not while the passcode pad or a question is up: taps on the glass can be
@@ -1065,6 +1073,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "battery_sample ", fg_power_sample[0]);
     p = fg_append_kv(dst, p, cap, "battery_temp ", fg_power_sample[2]);
     p = fg_append_kv(dst, p, cap, "battery_ma   ", fg_power_sample[3]);
+    p = fg_append_kv(dst, p, cap, "battery_mah  ", fg_power_sample[FG_POWER_MAH]);
+    p = fg_append_kv(dst, p, cap, "on_battery_s ", fg_power_sample[FG_POWER_ON_BATTERY_LEFT]);
     p = fg_append_kv(dst, p, cap, "gauge_vendor ", fg_power_sample[4]);
     p = fg_append_kv(dst, p, cap, "charger_w0   ", fg_power_sample[5]);
     p = fg_append_kv(dst, p, cap, "charger_w1   ", fg_power_sample[6]);
@@ -1228,6 +1238,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
+  for (unsigned i = 0; i < TK_CLIENTS; i++) {
+    if (!fg_tk_kicks[i]) continue;
+    char key[] = "tk_kicks_00 "; /* timekeeper client i (system/runtime/ids) */
+    key[9] = (char)('0' + i / 10u), key[10] = (char)('0' + i % 10u);
+    p = fg_append_kv(dst, p, cap, key, fg_tk_kicks[i]);
+  }
   p = fg_append_kv(dst, p, cap, "usb_polls    ", fg_usb_polls);
   p = fg_append_kv(dst, p, cap, "usb_phase    ", fg_trace->usb_phase);
   p = fg_append_kv(dst, p, cap, "usb_reset    ", fg_trace->usb_reset);
@@ -1868,6 +1884,15 @@ static void fg_handle_setup(void) {
       }
     }
 #endif
+    if (bReq == 0x5d && !wLen && fg_power_sample) {
+      /* The charger's input off for wVal seconds, 0 on again: Power's
+       * (telemetry.rs ON_BATTERY; the count makes the same request new). */
+      static unsigned count;
+      count = (count + 1u) & 0xffffu;
+      fg_power_sample[FG_POWER_ON_BATTERY] = count << 16 | wVal;
+      __asm__ volatile("dsb sy" ::: "memory");
+      fg_ep0_state = 2; return;
+    }
     if (bReq == 0x54) {
       /* Synthetic touch inject: wVal = x | (down<<15), wIdx = y. */
       fg_usb_finger((1u << 31) | ((wVal >> 15) << 30) | ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu));
@@ -2343,8 +2368,9 @@ static void fg_dwc3_poll(void) {
 
 static volatile unsigned long long fg_boot_start;
 
-void fogona_usb_tick(void) {
+void fogona_usb_tick(unsigned badge) {
   fg_tk_ticks++;
+  for (unsigned bits = badge & ((1u << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctz(bits)]++;
   fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;
