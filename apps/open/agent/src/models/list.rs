@@ -1,5 +1,4 @@
-//! The Studio picker presents the paired Mac's choices. Only its acknowledged
-//! snapshot changes the displayed selection. No conversation state lives here.
+//! Scrollable model list for local phone chat and paired Mac services.
 use super::*;
 const X: f32 = 60.;
 const W: f32 = 234.;
@@ -52,6 +51,7 @@ impl ModelPicker {
         };
         if let Some(row) = self.rows().into_iter().find(|r| r.selected) {
             if let Some(m) = row.model {
+                if id == "phone" { return m.name.clone(); }
                 let name = m.name.trim_start_matches("GPT-");
                 if let Some(l) = row.service.level.as_deref() {
                     return format!("{name} {}", level(l));
@@ -59,6 +59,7 @@ impl ModelPicker {
                 return name.into();
             }
         }
+        if id == "phone" { return "Phone".into(); }
         label(id).into()
     }
     fn geometry(&self, y: f32) -> (f32, f32, f32) {
@@ -144,6 +145,14 @@ impl ModelPicker {
                     "Unavailable"
                 } else {
                     &r.service.reason
+                }
+            } else if r.service.id == "phone" && r.model.is_none() {
+                if r.selected { "Loading models…" } else { "Switch to phone" }
+            } else if r.model.is_none() && matches!(r.service.id.as_str(), "account" | "new-phone" | "mac") {
+                match r.service.id.as_str() {
+                    "account" => "Manage sign-in",
+                    "new-phone" => "Clear phone chat",
+                    _ => "Switch to Mac models",
                 }
             } else if r.service.id == "local" {
                 "On your Mac"

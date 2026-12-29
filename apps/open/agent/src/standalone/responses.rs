@@ -31,14 +31,55 @@ fn status(n: u16) -> Result<()> {
         _ => Err(NETWORK),
     }
 }
-fn model(catalog: &Value) -> Result<&str> {
-    catalog["models"]
-        .as_array()
-        .and_then(|list| list.iter().find(|m| m["visibility"] == "list"))
-        .and_then(|m| m["slug"].as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or("No chat models available for this account.")
+fn visible_models(catalog: &Value) -> Result<Vec<crate::models::Model>> {
+    let mut rows = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for m in catalog["models"].as_array().into_iter().flatten() {
+        if m["visibility"] != "list" {
+            continue;
+        }
+        let Some(id) = m["slug"].as_str() else {
+            continue;
+        };
+        if id.is_empty()
+            || id.len() > 256
+            || id.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !seen.insert(id)
+        {
+            continue;
+        }
+        let name = m["display_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .unwrap_or(id);
+        rows.push(crate::models::Model {
+            id: id.into(),
+            name: name.chars().take(80).collect(),
+            levels: vec![],
+            usable: true,
+        });
+    }
+    if rows.is_empty() {
+        return Err("No chat models available for this account.");
+    }
+    Ok(rows)
 }
+
+pub(super) fn catalog(token: &str) -> Result<Vec<crate::models::Model>> {
+    let bearer = format!("Bearer {token}");
+    let r = http::request_with_limit(
+        "GET",
+        "https://api.openai.com/v1/models",
+        &[("Authorization", bearer.as_str())],
+        &[],
+        4 << 20,
+    )
+    .map_err(|_| NETWORK)?;
+    status(r.status)?;
+    visible_models(&serde_json::from_slice(&r.body).map_err(|_| NETWORK)?)
+}
+
 fn request(model: &str, lines: &[(bool, String)]) -> Value {
     let input: Vec<_> = lines
         .iter()
@@ -406,29 +447,17 @@ fn stream_events<T>(
 }
 pub fn ask(
     lines: &[(bool, String)],
-    cached: &mut Option<String>,
+    models: &super::chat_models::ChatModels,
+    invalidate: &mut bool,
     mut delta: impl FnMut(&str),
     mut tool: impl FnMut(),
 ) -> Result<Reply> {
+    models.load()?;
     let token = auth::access()?;
-
+    models.check_account()?;
     let bearer = format!("Bearer {token}");
     let header = ("Authorization", bearer.as_str());
-    if cached.is_none() {
-        let r = http::request_with_limit(
-            "GET",
-            "https://api.openai.com/v1/models",
-            &[header],
-            &[],
-            4 << 20,
-        )
-        .map_err(|_| NETWORK)?;
-        status(r.status)?;
-        let catalog = serde_json::from_slice(&r.body).map_err(|_| NETWORK)?;
-        *cached = Some(model(&catalog)?.to_owned());
-    }
-
-    let mut body = request(cached.as_deref().ok_or(NETWORK)?, lines);
+    let mut body = request(models.selected().ok_or(NETWORK)?, lines);
     for _ in 0..12 {
         let (code, reader) = http::post_stream(
             "https://api.openai.com/v1/responses",
@@ -441,8 +470,8 @@ pub fn ask(
         )
         .map_err(|_| NETWORK)?;
 
-        if code != 200 {
-            *cached = None;
+        if matches!(code, 400 | 401 | 403 | 404) {
+            *invalidate = true;
         }
         status(code)?;
         match stream_events(reader, &mut delta, &mut tool, StreamOutput::finish)? {
@@ -531,7 +560,7 @@ pub(super) fn ask_app(
         return Err(NETWORK);
     }
     let catalog = serde_json::from_slice(&catalog).map_err(|_| NETWORK)?;
-    let model = model(&catalog)?.to_owned();
+    let model = visible_models(&catalog)?.remove(0).id;
     control.remaining().map_err(|_| INTERRUPTED)?;
     let body = app_request(&model, question);
     let (code, reader) = http::stream_controlled(
@@ -575,6 +604,23 @@ mod tests {
         assert_eq!(calls, 1);
     }
     #[test]
+    fn phone_catalog_and_request_use_listed_slugs() {
+        let rows = visible_models(&json!({"models":[
+            {"visibility":"hidden","slug":"internal"},
+            {"visibility":"list","slug":""},
+            {"visibility":"list","slug":"first","display_name":"First"},
+            {"visibility":"list","slug":"first"},
+            {"visibility":"list","slug":"other"},
+            {"slug":"missing"}
+        ]}))
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "First");
+        assert_eq!(rows[1].name, "other");
+        assert_eq!(request(&rows[1].id, &[])["model"], "other");
+        assert!(visible_models(&json!({"models":[]})).is_err());
+    }
+    #[test]
     fn real_completion_required() {
         let d="event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\r\n\r\n";
         assert!(stream(d.as_bytes(), |_| {}).is_err());
@@ -615,7 +661,7 @@ mod tests {
         assert_eq!(r["tools"][0]["type"], "web_search");
         let r = request("test", &[(true, String::from("Open Settings"))]);
         assert_eq!(r["tools"][1]["type"], "namespace");
-        assert_eq!(model(&json!({"models":[{"slug":"no","visibility":"hidden"},{"slug":"ok","visibility":"list"}]})).unwrap(),"ok");
+        assert_eq!(visible_models(&json!({"models":[{"slug":"no","visibility":"hidden"},{"slug":"ok","visibility":"list"}]})).unwrap()[0].id,"ok");
         let bad = json!({"status":"completed","output":[{"type":"function_call","name":"shell"}]});
         assert!(completed(&bad, String::new()).is_err());
     }

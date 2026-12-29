@@ -71,6 +71,16 @@ impl Agent {
             return;
         };
         let page = &phone.page;
+        if let Some(option) = self.models.options.iter_mut().find(|o| o.id == "phone") {
+            let snapshot = page.models.snapshot();
+            let rows = snapshot.and_then(Result::ok).unwrap_or_default();
+            if option.models != rows {
+                option.models = rows.to_vec();
+            }
+            option.model = page.models.selected().map(String::from);
+            option.available = !matches!(snapshot, Some(Err(_)));
+            option.reason = snapshot.and_then(Result::err).unwrap_or("").into();
+        }
         self.lines.clone_from(&page.lines);
         self.partial = (!page.partial.is_empty()).then(|| page.partial.clone());
         self.activity = if matches!(page.busy, Busy::Reply | Busy::Install) {
@@ -198,6 +208,20 @@ impl Agent {
             if terminal { timing::end(); }
             changed = true;
         }
+        let page = &mut phone.page;
+        if page.account.is_some()
+            && !page.settings
+            && !page.loading_models
+            && page.models.snapshot().is_none()
+        {
+            page.loading_models = true;
+            let models = page.models.clone();
+            let tx = phone.tx.clone();
+            std::thread::spawn(move || {
+                let _ = models.load();
+                let _ = tx.send(Update::ModelsReady);
+            });
+        }
         if changed {
             self.refresh_phone();
         }
@@ -236,6 +260,31 @@ impl Agent {
             self.refresh_phone();
         }
     }
+    pub(crate) fn choose_phone_model(&mut self, id: &str) {
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        if !phone.idle() {
+            self.composer.message = "Finish the current request first.".into();
+            return;
+        }
+        let page = &mut phone.page;
+        page.notice = page
+            .models
+            .check_account()
+            .and_then(|_| page.models.choose(id, std::path::Path::new("/data")))
+            .err()
+            .unwrap_or("");
+        self.refresh_phone();
+    }
+    pub(crate) fn retry_phone_models(&mut self) {
+        if let Some(phone) = self.phone.as_mut() {
+            if matches!(phone.page.models.snapshot(), Some(Err(_))) {
+                phone.page.models.invalidate();
+                self.refresh_phone();
+            }
+        }
+    }
     pub(crate) fn phone_menu(&mut self, id: &str) {
         self.dirty = true;
         if !self.chat.pending.is_empty()
@@ -264,7 +313,6 @@ impl Agent {
                     page.notice = page.conversation.clear().err().unwrap_or("");
                     page.lines.clear();
                     page.partial.clear();
-                    page.model = None;
                     page.retry = false;
                     self.composer.draft.clear();
                     self.refresh_phone();
@@ -356,7 +404,7 @@ impl Agent {
                 page.lines.clear();
                 page.partial.clear();
                 page.action = None;
-                page.model = None;
+                page.models = ChatModels::default();
                 page.busy = Busy::Logout;
                 let tx = tx.clone();
                 std::thread::spawn(move || {
@@ -425,6 +473,31 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn standalone_dropdown_selects_locally_in_both_layouts() {
+        for studio in [false, true] {
+            let mut a = crate::test_agent();
+            a.phone = Some(Box::new(Phone::new(false)));
+            a.models.phone_menu();
+            let page = &mut a.phone.as_mut().unwrap().page;
+            page.models.seed(&["first", "second"]);
+            a.refresh_phone();
+            a.composer.draft = "keep me".into();
+            assert!(a.model_tap(160., 610., 600., studio));
+            // Five rows ending at y=584, second row starts at 360.
+            assert!(a.model_tap(100., 380., 600., studio));
+            assert_eq!(a.models.options[0].model.as_deref(), Some("second"));
+            assert_eq!(
+                a.phone.as_ref().unwrap().page.models.selected(),
+                Some("second")
+            );
+            assert_eq!(a.composer.draft, "keep me");
+            assert!(!a.models.open && !a.models.pending() && !a.change_route);
+            assert!(a.model_tap(160., 610., 600., studio));
+            assert!(a.model_tap(100., 440., 600., studio));
+            assert!(a.change_route);
+        }
+    }
     #[test]
     fn phone_chat_does_not_create_a_pairing_or_use_mac_outbox() {
         let mut a = crate::test_agent();
