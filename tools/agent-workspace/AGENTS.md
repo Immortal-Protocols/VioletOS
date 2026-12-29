@@ -8,6 +8,13 @@ Most apps come from GitHub: public repositories tagged with the `violetos` topic
 
 An app is either **Rust** (native, fastest) or **Python** (a single script, no compiling, a tiny install). Use Python when the request asks for Python; otherwise use Rust. When changing an app you built before, keep its language and name.
 
+## Store verification
+
+For the Store’s Reviewed badge, the publisher must build the release with the
+Violet Docker builder in a trusted VioletOS checkout and provide both the Rust
+ELF and violet-build.json for independent review. Preview and standard publishing
+work without Docker. See https://github.com/Immortal-Protocols/VioletOS/blob/main/docs/store-releases.md#store-verification
+
 ## Native GPU games and local Vulkan builds
 
 Use the ordinary Rust recipe with `violet::gpu` for games using the built-in

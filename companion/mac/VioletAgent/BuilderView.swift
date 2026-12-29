@@ -999,7 +999,7 @@ struct YourAppSheet: View {
             VStack(spacing: 2) {
                 SheetLine(name: builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel,
                           value: running ? builder.stage : (builder.isOfflineCached ? "Offline cache" : builder.line))
-                SheetLine(name: "The directory", value: "Publish a downloadable release to make this app eligible for the Store.")
+                SheetLine(name: "The directory", value: "Publish a download for listing. The Reviewed badge requires a Violet Docker build and independent review.")
             }
             .clipShape(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))
         }
