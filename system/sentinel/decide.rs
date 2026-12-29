@@ -55,15 +55,11 @@ impl Profile {
         if origin == Origin::Other {
             return p;
         }
+        p.caps = super::common::declared_caps(text);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("");
             let Some((key, rest)) = line.split_once(':') else { continue };
             match key.trim() {
-                "caps" => {
-                    for c in rest.split(|c: char| c.is_whitespace() || c == ',').filter_map(Cap::parse) {
-                        p.caps |= c.bit();
-                    }
-                }
                 "data" if origin == Origin::Image => {
                     for n in rest.split(|c: char| c.is_whitespace() || c == ',').filter(|n| share_name(n)) {
                         if p.shared.len() < 8 && !p.shared.iter().any(|s| s == n) {

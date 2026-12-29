@@ -40,7 +40,7 @@ mod memory {
 mod wire;
 
 mod policy {
-    pub use super::wire::{envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
+    pub use super::wire::{declared_caps, CAPS, PRIVILEGED, MANIFEST_MAX, envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
 }
 
 #[path = "../sort.rs"]

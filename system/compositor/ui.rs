@@ -716,6 +716,21 @@ pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool, studio: Optio
         return system_prompt(p, ask);
     }
     let title: &[u8] = if ask.len == 0 { b"AN APP" } else { ask.title() };
+    if matches!(ask.cap, trusted::CAP_INSTALL_CHANGE | trusted::CAP_CREDENTIAL_MIGRATION) {
+        p.centered(y + 92, title, 4, INK);
+        p.centered(y + 142, trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), 3, INK);
+        let mut text = ask.why();
+        let mut row = y + 192;
+        while !text.is_empty() {
+            let n = if text.len() <= 48 { text.len() } else {
+                text[..48].iter().rposition(|&c| c == b' ').unwrap_or(48)
+            };
+            p.centered(row, &text[..n], 2, INK);
+            text = text[n..].strip_prefix(b" ").unwrap_or(&text[n..]);
+            row += 28;
+        }
+        return prompt_keys(p, b"DENY", b"ALLOW");
+    }
     p.centered(y + 110, title, 5, INK);
     if ask.installed || ask.len == 0 {
         p.centered(y + 170, b"INSTALLED BY VIOLET AGENT", 2, AMBER);
@@ -892,6 +907,10 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool, lift: u32)
     }
     let pair = ask.cap == trusted::CAP_PAIR;
     let title: &[u8] = if ask.len == 0 { if pair { b"a device" } else { b"an app" } } else { ask.title() };
+    if ask.cap == trusted::CAP_INSTALL_CHANGE {
+        let n = join(&mut line, &[b"Update ", title, b"?"]);
+        return studio_card(p, false, &line[..n], ask.why(), None, None, [b"Update", DONT_ALLOW], lift);
+    }
     if pair {
         // (9 Dec, the owner: "the pair screen should look like the allow screen ... not three
         // pills, but two")
@@ -1026,7 +1045,7 @@ fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8],
 
 /// The lines a question of Studio's is set in.
 #[cfg(all(band_over_app, test))]
-pub fn question_lines(ask: &[u8]) -> ([(usize, usize); 4], usize) {
+pub fn question_lines(ask: &[u8]) -> ([(usize, usize); 8], usize) {
     QUESTION.balanced(ask, 544)
 }
 
