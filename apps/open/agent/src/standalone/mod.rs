@@ -1,6 +1,7 @@
 //! Developer trial, entered before any Mac relay, microphone or speaker starts.
 //! Nothing here changes the phone's existing Mac pairing or forwards a queued request.
 mod auth;
+mod app_model;
 mod history;
 mod native;
 mod projects;
@@ -491,9 +492,10 @@ impl Page {
 }
 
 /// Continue into the Mac client only when explicitly selected.
-pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, _owner: &crate::llm::Owner) {
+pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, owner: &crate::llm::Owner) -> std::io::Result<()> {
     let (tx, rx) = mpsc::sync_channel(32);
     let mut page = Page::new(auth::account(), paired);
+    let app_models = app_model::Session::start(owner, page.account.is_some())?;
     let mut cancel = Arc::new(AtomicBool::new(false));
     let mut canvas = screen.canvas();
     let mut dirty = true;
@@ -504,6 +506,7 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, _o
     loop {
         for msg in rx.try_iter() {
             page.update(msg);
+            app_models.available(page.account.is_some() && page.busy != Busy::Logout);
             dirty = true;
         }
         let mut wait = Duration::from_millis(if page.busy == Busy::Idle { 250 } else { 36 });
@@ -524,7 +527,7 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, _o
         }
         let e = match ui.recv_timeout(wait) {
             Ok(e) => e,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Agent events ended.")),
             Err(_) => continue,
         };
         if e.focus_gained() {
@@ -595,7 +598,7 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, _o
         }
         if page.settings {
             if hit(MAC) {
-                return;
+                return Ok(());
             }
             if hit(LOGIN) {
                 if page.account.is_some() {
@@ -612,6 +615,7 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, _o
                     let _ = tx.send(Update::Login(auth::login(&stop)));
                 });
             } else if hit(DISCONNECT) && page.account.is_some() {
+                app_models.available(false);
                 page.busy = Busy::Logout;
                 let tx = tx.clone();
                 std::thread::spawn(move || {

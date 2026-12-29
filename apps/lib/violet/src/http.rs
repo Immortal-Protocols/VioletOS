@@ -115,13 +115,28 @@ fn split_authority(authority: &str) -> io::Result<(&str, u16)> {
     }
 }
 
+/// A caller may bound a request and retain a socket handle for cancellation.
+/// The hook runs before TLS or HTTP bytes are written.
+pub trait RequestControl {
+    fn remaining(&self) -> io::Result<Duration>;
+    fn connected(&self, socket: &TcpStream) -> io::Result<()>;
+}
+struct Uncontrolled;
+impl RequestControl for Uncontrolled {
+    fn remaining(&self) -> io::Result<Duration> { Ok(Duration::MAX) }
+    fn connected(&self, _: &TcpStream) -> io::Result<()> { Ok(()) }
+}
 fn connect(authority: &str) -> io::Result<BufReader<Tls>> {
+    connect_controlled(authority, &Uncontrolled)
+}
+fn connect_controlled(authority: &str, control: &dyn RequestControl) -> io::Result<BufReader<Tls>> {
+    control.remaining()?;
     let (host, port) = split_authority(authority)?;
     let mut addrs = (host, port).to_socket_addrs()?;
     let mut last_err = None;
     let mut sock = None;
     for addr in addrs.by_ref() {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(control.remaining()?)) {
             Ok(s) => {
                 sock = Some(s);
                 break;
@@ -133,6 +148,8 @@ fn connect(authority: &str) -> io::Result<BufReader<Tls>> {
         Some(s) => s,
         None => return Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses"))),
     };
+    control.connected(&sock)?;
+    control.remaining()?;
     // Not every system call is supported; a missing timeout is not fatal.
     let _ = sock.set_read_timeout(Some(READ_TIMEOUT));
     let _ = sock.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -206,19 +223,32 @@ pub fn post_stream(url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Resu
     Ok((status, reader))
 }
 
+/// A single controlled GET or POST, with no redirect or automatic resend.
+pub fn stream_controlled(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], control: &dyn RequestControl) -> io::Result<(u16, Box<dyn Read + Send>)> {
+    let body = match method {
+        "GET" if body.is_empty() => None,
+        "POST" => Some(body),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported streaming method")),
+    };
+    let (status, _, _, reader) = open_stream_controlled(url, headers, body, control)?;
+    Ok((status, reader))
+}
 fn open_stream_once(url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> io::Result<(u16, Option<u64>, Option<String>, Box<dyn Read + Send>)> {
+    open_stream_controlled(url, headers, body, &Uncontrolled)
+}
+fn open_stream_controlled(url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, control: &dyn RequestControl) -> io::Result<(u16, Option<u64>, Option<String>, Box<dyn Read + Send>)> {
     if has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
     }
     let (host, path) = split(url)?;
-    let mut conn = connect(host)?;
+    let mut conn = connect_controlled(host, control)?;
     let method = if body.is_some() { "POST" } else { "GET" };
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(body) = body {
-        let _ = conn.get_mut().sock.set_read_timeout(Some(Duration::from_secs(90)));
+        let _ = conn.get_mut().sock.set_read_timeout(Some(Duration::from_secs(90).min(control.remaining()?)));
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
@@ -642,6 +672,17 @@ fn request_head(method: &str, host: &str, path: &str, headers: &[(&str, &str)], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_control_refuses_request_before_resolving_or_connecting() {
+        struct Stopped;
+        impl RequestControl for Stopped {
+            fn remaining(&self) -> io::Result<Duration> { Err(io::Error::new(io::ErrorKind::Interrupted, "stopped")) }
+            fn connected(&self, _: &TcpStream) -> io::Result<()> { panic!("must not connect") }
+        }
+        let error = connect_controlled("unused.invalid", &Stopped).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
 
     #[test]
     fn post_carries_its_length() {

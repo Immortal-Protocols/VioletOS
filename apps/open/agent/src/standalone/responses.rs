@@ -221,7 +221,7 @@ impl StreamOutput {
         }
         Ok(())
     }
-    fn finish(mut self, response: &Value, partial: String) -> Result<Reply> {
+    fn value(mut self, response: &Value) -> Result<Value> {
         if response["status"] != "completed" {
             return Err(INTERRUPTED);
         }
@@ -235,11 +235,17 @@ impl StreamOutput {
         self.0.sort_by_key(|(index, _)| index.unwrap_or(u64::MAX));
         let mut final_response = response.clone();
         final_response["output"] = Value::Array(self.0.into_iter().map(|(_, item)| item).collect());
-        completed(&final_response, partial)
+        Ok(final_response)
+    }
+    fn finish(self, response: &Value, partial: String) -> Result<Reply> {
+        completed(&self.value(response)?, partial)
     }
 }
 
-fn stream(r: impl Read, mut delta: impl FnMut(&str)) -> Result<Reply> {
+fn stream(r: impl Read, delta: impl FnMut(&str)) -> Result<Reply> {
+    stream_with(r, delta, |output, response, partial| output.finish(response, partial))
+}
+fn stream_with<T>(r: impl Read, mut delta: impl FnMut(&str), finish: impl FnOnce(StreamOutput, &Value, String) -> Result<T>) -> Result<T> {
     let mut lines = BufReader::new(r.take(8 * 1024 * 1024)).lines();
     let mut data = String::new();
     let mut partial = String::new();
@@ -273,7 +279,7 @@ fn stream(r: impl Read, mut delta: impl FnMut(&str)) -> Result<Reply> {
                         .ok_or(INTERRUPTED)?;
                     output.push(ev["output_index"].as_u64(), item.clone())?;
                 }
-                Some("response.completed") => return output.finish(&ev["response"], partial),
+                Some("response.completed") => return finish(output, &ev["response"], partial),
                 Some("response.failed" | "response.incomplete" | "error") => {
                     return Err(INTERRUPTED)
                 }
@@ -334,6 +340,61 @@ pub fn ask(
         }
     }
     Err("Too many tool steps. Try a smaller request.")
+}
+
+fn app_request(model: &str, question: &super::app_model::TextQuestion) -> Value {
+    let content = if question.system.is_empty() { question.prompt.clone() }
+        else { format!("App-provided context:\n{}\n\n{}", question.system, question.prompt) };
+    let instructions = format!("Answer this one request from app {} concisely. Use read-only web search when useful. Only app-supplied content is available.", question.app);
+    let mut body = json!({"model":model,"store":false,"stream":true,
+        "instructions":instructions,
+        "input":[{"role":"user","content":content}],"tools":[{"type":"web_search"}]});
+    if let Some(n) = question.max_tokens { body["max_output_tokens"] = json!(n); }
+    body
+}
+fn app_completed(response: &Value, partial: String) -> Result<String> {
+    if response["status"] != "completed" { return Err(INTERRUPTED); }
+    let mut text = String::new();
+    for item in response["output"].as_array().ok_or(INTERRUPTED)? {
+        match item["type"].as_str() {
+            Some("message") => {
+                for content in item["content"].as_array().ok_or(INTERRUPTED)? {
+                    if content["type"] == "output_text" { text.push_str(content["text"].as_str().ok_or(INTERRUPTED)?); }
+                }
+            }
+            Some("reasoning" | "web_search_call") => {},
+            _ => return Err("The app model returned an unsupported action."),
+        }
+    }
+    if text.is_empty() { text = partial; }
+    if text.is_empty() || text.len() > 65536 { return Err("The app model returned no usable text."); }
+    Ok(text)
+}
+pub(super) fn ask_app(
+    question: &super::app_model::TextQuestion,
+    control: &std::sync::Arc<super::app_model::Control>,
+    delta: &mut dyn FnMut(&str),
+) -> Result<super::app_model::Answer> {
+    use violet::http::RequestControl;
+    control.remaining().map_err(|_| INTERRUPTED)?;
+    let token = auth::access_controlled(control.as_ref())?;
+    let bearer = format!("Bearer {token}");
+    let auth = ("Authorization", bearer.as_str());
+    let (code, reader) = http::stream_controlled("GET", "https://api.openai.com/v1/models", &[auth], &[], control.as_ref()).map_err(|_| NETWORK)?;
+    status(code)?;
+    let mut catalog = Vec::new();
+    reader.take((4 << 20) + 1).read_to_end(&mut catalog).map_err(|_| NETWORK)?;
+    if catalog.len() > 4 << 20 { return Err(NETWORK); }
+    let catalog = serde_json::from_slice(&catalog).map_err(|_| NETWORK)?;
+    let model = model(&catalog)?.to_owned();
+    control.remaining().map_err(|_| INTERRUPTED)?;
+    let body = app_request(&model, question);
+    let (code, reader) = http::stream_controlled("POST", "https://api.openai.com/v1/responses",
+        &[auth,("Content-Type","application/json"),("Accept","text/event-stream")], body.to_string().as_bytes(), control.as_ref()).map_err(|_| NETWORK)?;
+    status(code)?;
+    let text = stream_with(reader, |s| { if control.live() { delta(s); } }, |out, response, partial| app_completed(&out.value(response)?, partial))?;
+    control.remaining().map_err(|_| INTERRUPTED)?;
+    Ok(super::app_model::Answer { text, model })
 }
 
 #[cfg(test)]
@@ -478,4 +539,35 @@ mod tests {
             matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Restore(name,id)) if name=="counter" && id==revision)
         );
     }
+    #[test]
+    fn app_request_has_only_its_own_text_and_read_only_search() {
+        let q = super::super::app_model::TextQuestion { app: "counter".into(), prompt: "weather".into(), system: "brief".into(), max_tokens: Some(100) };
+        let body = app_request("fake", &q);
+        assert_eq!(body["tools"], json!([{"type":"web_search"}]));
+        assert_eq!(body["store"], false);
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(body["input"][0]["content"], "App-provided context:\nbrief\n\nweather");
+        assert_eq!(body["max_output_tokens"], 100);
+        assert!(!body.to_string().contains("prepare_python_app"));
+        assert!(!body.to_string().contains("read_project"));
+    }
+    #[test]
+    fn pure_app_stream_accepts_search_and_text_but_never_dispatches_actions() {
+        let streamed = |items: Vec<Value>| {
+            let mut bytes = String::new();
+            for (i, item) in items.into_iter().enumerate() {
+                bytes.push_str(&format!("data: {}\n\n", json!({"type":"response.output_item.done","output_index":i,"item":item})));
+            }
+            bytes.push_str("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n");
+            bytes
+        };
+        let text = json!({"type":"message","content":[{"type":"output_text","text":"Sunny"}]});
+        let good = streamed(vec![json!({"type":"web_search_call","id":"read-only-search"}), text.clone()]);
+        assert_eq!(stream_with(good.as_bytes(), |_| {}, |o,r,p|app_completed(&o.value(r)?,p)).unwrap(), "Sunny");
+        let action = streamed(vec![json!({"type":"function_call","call_id":"not-dispatched","name":"open_app","arguments":"{}"}), text]);
+        assert!(stream_with(action.as_bytes(), |_| {}, |o,r,p|app_completed(&o.value(r)?,p)).is_err());
+        assert!(stream_with(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n".as_slice(), |_| {}, |o,r,p|app_completed(&o.value(r)?,p)).is_err());
+        assert!(app_completed(&json!({"status":"failed","output":[]}), "partial".into()).is_err());
+    }
+
 }

@@ -8,10 +8,12 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{atomic::{AtomicBool, Ordering}, Mutex},
     time::{Duration, Instant},
 };
 use violet::{http, time::now_utc};
+
+static SESSION_WRITE: Mutex<()> = Mutex::new(());
 
 const ISSUER: &str = "https://auth.openai.com";
 const RESOURCE: &str = "https://api.openai.com/v1";
@@ -267,7 +269,11 @@ fn granted(token: &Value) -> bool {
     scopes.clone().any(|s| s == "chatgpt.tokens.use.direct")
         && scopes.any(|s| s == "resource.invoke")
 }
-fn store_token(token: &Value, mut registration: Value) -> Result<String> {
+fn store_token(token: &Value, registration: Value) -> Result<String> {
+    let _write = SESSION_WRITE.lock().map_err(|_| STORAGE)?;
+    store_token_unlocked(token, registration)
+}
+fn store_token_unlocked(token: &Value, mut registration: Value) -> Result<String> {
     if !granted(token) {
         return Err(PLAN);
     }
@@ -300,30 +306,55 @@ pub fn account() -> Option<String> {
     )
 }
 pub fn access() -> Result<String> {
+    access_with(|fields| get_token(fields).map(|(token, _)| token))
+}
+pub(super) fn access_controlled(control: &dyn http::RequestControl) -> Result<String> {
+    control.remaining().map_err(|_| NETWORK)?;
+    access_with(|fields| {
+        let (status, reader) = http::stream_controlled(
+            "POST", TOKEN, &[("Content-Type", "application/x-www-form-urlencoded")],
+            form(fields).as_bytes(), control,
+        ).map_err(|_| NETWORK)?;
+        if status != 200 { return Err(if matches!(status, 400 | 401 | 403) { RECONNECT } else { NETWORK }); }
+        let mut body = Vec::new();
+        reader.take(65537).read_to_end(&mut body).map_err(|_| NETWORK)?;
+        control.remaining().map_err(|_| NETWORK)?;
+        if body.len() > 65536 { return Err(INVALID); }
+        serde_json::from_slice(&body).map_err(|_| INVALID)
+    })
+}
+fn unchanged_session(original: &Value, current: &Value) -> Result<()> {
+    if original == current { Ok(()) } else { Err(RECONNECT) }
+}
+fn access_with(mut refresh: impl FnMut(&[(&str, &str)]) -> Result<Value>) -> Result<String> {
     let v = load()?;
     if v["expires"].as_i64().unwrap_or(0) > now_utc() + 120 {
         return Ok(field(&v, "access")?.to_owned());
     }
-    let (mut token, _) = get_token(&[
+    let mut token = refresh(&[
         ("grant_type", "refresh_token"),
         ("client_id", field(&v, "client")?),
         ("refresh_token", field(&v, "refresh")?),
         ("resource", RESOURCE),
     ])?;
-    // OAuth omits scope when unchanged.
-    if token.get("scope").is_none() {
-        token["scope"] = v["scope"].clone();
-    }
-    store_token(&token, v)
+    if token.get("scope").is_none() { token["scope"] = v["scope"].clone(); }
+    // A refresh finishing after sign-out/reconnection must never recreate the old session.
+    let _write = SESSION_WRITE.lock().map_err(|_| STORAGE)?;
+    unchanged_session(&v, &load()?)?;
+    store_token_unlocked(&token, v)
 }
 pub fn disconnect() -> Result<()> {
-    let old = load()?;
-    save(
-        SESSION,
-        json!({"client":old["client"],"sub":old["sub"]})
-            .to_string()
-            .as_bytes(),
-    )?;
+    let old = {
+        let _write = SESSION_WRITE.lock().map_err(|_| STORAGE)?;
+        let old = load()?;
+        save(
+            SESSION,
+            json!({"client":old["client"],"sub":old["sub"]})
+                .to_string()
+                .as_bytes(),
+        )?;
+        old
+    };
     let body = form(&[
         ("client_id", field(&old, "client")?),
         ("token", field(&old, "refresh")?),
@@ -489,6 +520,15 @@ pub fn login(cancel: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_refresh_cannot_restore_signed_out_or_replaced_session() {
+        let old = json!({"client":"fake", "refresh":"old", "access":"fake"});
+        assert!(unchanged_session(&old, &old).is_ok());
+        assert!(unchanged_session(&old, &json!({"client":"fake"})).is_err());
+        assert!(unchanged_session(&old, &json!({"client":"other", "refresh":"new"})).is_err());
+        assert!(unchanged_session(&old, &json!({"client":"fake", "refresh":"rotated"})).is_err());
+    }
 
     #[test]
     fn only_first_registration_sends_name_and_never_the_verifier() {

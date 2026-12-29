@@ -177,7 +177,21 @@ pub fn chunks(id: u32, index: u8, data: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// Read one app's request from its connection (after the runtime's line).
+struct RequestReader<'a> { stream: &'a mut TcpStream, until: Instant }
+impl Read for RequestReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(io::Error::new(io::ErrorKind::TimedOut, "app request timed out")); }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(out)
+    }
+}
 fn read_request(s: &mut TcpStream) -> Result<(String, Value, Vec<Image>), Value> {
+    let until = Instant::now() + TIMEOUT;
+    let result = read_request_from(&mut RequestReader { stream: s, until });
+    if result.is_err() && Instant::now() >= until { Err(error("timeout", "The app request timed out.")) } else { result }
+}
+fn read_request_from(s: &mut impl Read) -> Result<(String, Value, Vec<Image>), Value> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while line.last() != Some(&b'\n') {
@@ -274,7 +288,7 @@ fn relay_answers(s: &mut TcpStream, answers: &Receiver<Value>, id: &Receiver<u32
                         cancel(id);
                     }
                     if gave_up {
-                        send(s, &error("timeout", "The Mac did not answer in time."));
+                        send(s, &error("timeout", "The model did not answer in time."));
                     }
                     return;
                 }
@@ -335,7 +349,7 @@ pub fn serve(
                         if stopped.load(Ordering::Acquire) { let _ = stream.shutdown(Shutdown::Both); break; }
                         // Some hosts inherit the listener's nonblocking flag.
                         // Request reads use their own lifetime and are woken on stop.
-                        if stream.set_nonblocking(false).is_err() { continue; }
+                        if stream.set_nonblocking(false).is_err() || stream.set_write_timeout(Some(TIMEOUT)).is_err() { continue; }
                         let Ok(held) = stream.try_clone() else { continue };
                         next = next.wrapping_add(1);
                         let id = next;

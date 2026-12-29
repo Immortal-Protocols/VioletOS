@@ -2,7 +2,7 @@
 use std::{
     io,
     net::TcpListener,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, Weak},
+    sync::{atomic::AtomicBool, Arc, Mutex, Weak},
 };
 
 type Registry = Mutex<Option<Weak<Lease>>>;
@@ -40,7 +40,7 @@ impl Owner {
     pub fn acquire() -> io::Result<Self> {
         register(&WRITER, TcpListener::bind(("127.0.0.1", super::PORT))?)
     }
-    pub(super) fn worker(&self) -> WriterGuard { WriterGuard { lease: self.lease.clone() } }
+    pub(crate) fn worker(&self) -> WriterGuard { WriterGuard { lease: self.lease.clone() } }
 }
 /// Keep the listener bound throughout the whole operation, including registry promotion.
 pub(crate) fn writer_guard() -> Result<WriterGuard, &'static str> { guard(&WRITER) }

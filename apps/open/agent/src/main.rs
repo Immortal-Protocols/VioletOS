@@ -2751,7 +2751,10 @@ fn main() {
     let saved = Saved::load();
     if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1") {
         violet::sys("set agent.mode text");
-        standalone::run(&mut screen, &ui, &fonts, saved.peer.is_some(), &model_owner);
+        if let Err(e) = standalone::run(&mut screen, &ui, &fonts, saved.peer.is_some(), &model_owner) {
+            println!("agent: standalone model service unavailable: {e}");
+            return;
+        }
         violet::sys("set agent.mode mac");
     }
     let typography = violet::faceplate::Typography::load();
