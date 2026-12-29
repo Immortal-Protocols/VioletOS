@@ -172,6 +172,13 @@ impl Budget {
     /// `open`, for the app in front when `front`: past `APP_PIPES` it may
     /// take every pipe but the floor pool, which stays the other apps'.
     pub fn open_for(&self, owner: &str, front: bool) -> Result<(End, End), i32> {
+        let lease = self.reserve_for(owner, front)?;
+        let pipe = Pipe { to: [VecDeque::new(), VecDeque::new()], open: [true; 2], shut: [false; 2], fed: [0; 2], _lease: lease };
+        let pipe = Rc::new(RefCell::new(pipe));
+        Ok((End { pipe: pipe.clone(), side: 0 }, End { pipe, side: 1 }))
+    }
+    /// One reservation shared by both ends, released only when the connection dies.
+    pub(super) fn reserve_for(&self, owner: &str, front: bool) -> Result<Lease, i32> {
         let mut v = self.0.borrow_mut();
         let mine = v.iter().filter(|o| *o == owner).count();
         if v.len() >= MAX_PIPES || (mine >= PIPE_FLOOR && v.len() >= MAX_PIPES - FLOOR_POOL) {
@@ -185,9 +192,7 @@ impl Budget {
         }
         v.push(String::from(owner));
         drop(v);
-        let pipe = Pipe { to: [VecDeque::new(), VecDeque::new()], open: [true; 2], shut: [false; 2], fed: [0; 2], owner: String::from(owner), budget: self.clone() };
-        let pipe = Rc::new(RefCell::new(pipe));
-        Ok((End { pipe: pipe.clone(), side: 0 }, End { pipe, side: 1 }))
+        Ok(Lease { owner: String::from(owner), budget: self.clone() })
     }
 }
 
@@ -199,10 +204,14 @@ struct Pipe {
     shut: [bool; 2],
     /// When bytes were last queued to side 0, and to side 1 (ns).
     fed: [u64; 2],
+    _lease: Lease,
+}
+
+pub(super) struct Lease {
     owner: String,
     budget: Budget,
 }
-impl Drop for Pipe {
+impl Drop for Lease {
     fn drop(&mut self) {
         let mut v = self.budget.0.borrow_mut();
         if let Some(k) = v.iter().position(|o| *o == self.owner) {

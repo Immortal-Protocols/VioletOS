@@ -68,6 +68,7 @@ pub mod names;
 #[cfg_attr(target_arch = "aarch64", path = "netlink.rs")]
 pub mod net;
 pub mod loopback;
+pub mod seqpacket;
 pub mod sockaddr;
 pub mod slots;
 pub mod small;
@@ -215,7 +216,10 @@ pub enum Wait {
     Read { fd: i32, buf: vma::Va, len: u32 },
     /// recvfrom/recvmsg: a read whose source address goes to `name`
     /// (`name_len`: the address of its length).
-    RecvFrom { fd: i32, buf: vma::Va, len: u32, name: vma::Va, name_len: vma::Va },
+    RecvFrom { fd: i32, buf: vma::Va, len: u32, name: vma::Va, name_len: vma::Va, flags: u32 },
+    /// A record operation retries whole, never one vector at a time.
+    PacketVectors { fd: i32, carrier: alloc::rc::Weak<RefCell<device::OpenFile>>, vectors: vma::Va, count: u32, send: bool },
+    PacketMessage { fd: i32, carrier: alloc::rc::Weak<RefCell<device::OpenFile>>, msg: vma::Va, flags: u32, send: bool },
     /// recvmsg: run again whole when bytes come, so the descriptors queued
     /// with them and msg_controllen are answered too (sockets.rs `message_call`).
     RecvMsg { fd: i32, msg: vma::Va, flags: u32 },
@@ -1906,7 +1910,7 @@ impl Runtime {
                 let result = match wait {
                     Wait::Futex { .. } => syscall::ETIMEDOUT,
                     Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,
-                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } | Wait::SendMsg { .. } => syscall::EAGAIN,
+                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::PacketVectors { .. } | Wait::PacketMessage { .. } | Wait::Audio { .. } | Wait::Send { .. } | Wait::SendMsg { .. } => syscall::EAGAIN,
                     Wait::Accept { .. } => syscall::EAGAIN,
                     Wait::Connect { .. } => -110,
                     Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
@@ -1955,7 +1959,7 @@ impl Runtime {
             Wait::Futex { .. } | Wait::Sleep | Wait::Signal | Wait::Frozen => true,
             #[cfg(fogona_vulkan)]
             Wait::GpuDraw { .. } | Wait::GpuTurn { .. } => true,
-            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
+            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::PacketVectors { fd: f, .. } | Wait::PacketMessage { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
             Wait::SendMsg { fd: f, carrier, .. } => match self.matching_carrier(index, *f, carrier) {
                 Some(file) => file_keys(&file, &mut out),
                 None => return None,
@@ -3375,6 +3379,7 @@ fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
     match &b.kind {
         Pipe { buffer, .. } => out.push(Rc::as_ptr(buffer) as *const u8 as usize as u64),
         Tcp { slot: None, lo: Some(loopback::Lo::Conn(e)), .. } => out.push(e.key()),
+        Seqpacket(e) => out.push(e.key()),
         EventFd { .. } | Epoll { .. } | File { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
             out.push(Rc::as_ptr(f) as *const u8 as usize as u64)
         }

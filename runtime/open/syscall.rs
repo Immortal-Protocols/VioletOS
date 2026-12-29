@@ -841,7 +841,7 @@ impl Runtime {
                 }
                 let blocking_socket = r == EAGAIN && self.file(i, a[0] as i32).map_or(false, |f| {
                     let f = f.borrow();
-                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
+                    matches!(f.kind, Kind::Tcp { .. } | Kind::Seqpacket(_) | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
                 });
                 if blocking_socket {
                     return Block(Wait::Send { fd: a[0] as i32, buf: v[1], len: a[2] }, None);
@@ -854,6 +854,9 @@ impl Runtime {
                 Done(r)
             }
             145 | 146 => {
+                if self.is_packet(i, a[0] as i32) {
+                    return self.packet_vectors_call(i, a[0] as i32, v[1], a[2], n == 146, false);
+                }
                 // The walk over the buffers, with its limits: iov.rs.
                 struct Io<'a> {
                     rt: &'a mut Runtime,
@@ -919,7 +922,7 @@ impl Runtime {
                 if let Some(o) = self.stored_io(i, a[0] as i32, v[1], a[2], n == 181, Some(offset)) { return o; }
                 let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                 // A socket has no offset, as on Linux (and pwrite is not a way around send).
-                if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. }) { return Done(ESPIPE); }
+                if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. } | Kind::Seqpacket(_)) { return Done(ESPIPE); }
                 let saved = f.borrow().offset;
                 f.borrow_mut().offset = offset;
                 let r = if n == 180 {
@@ -1826,7 +1829,7 @@ impl Runtime {
             let r = self.write_audio(i, fd, buf, len);
             return if r == 0 { EAGAIN } else { r };
         }
-        if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. }) {
+        if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. } | Kind::Seqpacket(_)) {
             // Violet Shield: every write to a socket comes through here (write, writev,
             // pwrite64, a send that was waiting), so this is where a quarantine cuts it.
             if self.quarantined(i) { return EACCES; }
@@ -2157,6 +2160,7 @@ impl Runtime {
                 let n = match &f.borrow().kind {
                     Kind::Pipe { buffer, .. } => buffer.borrow().len() as u32,
                     Kind::Tcp { lo: Some(super::loopback::Lo::Conn(end)), .. } => end.pending() as u32,
+                    Kind::Seqpacket(end) => end.pending() as u32,
                     Kind::Tcp { slot: Some(s), lo: None, .. } => self.net.rx_ready(*s) as u32,
                     _ => 0,
                 };
@@ -2577,7 +2581,7 @@ impl Runtime {
             // Sockets and pipes say what they are, as on Linux: a helper that
             // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
             // checks S_ISSOCK.
-            Kind::Tcp { .. } | Kind::Udp { .. } => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1 }),
+            Kind::Tcp { .. } | Kind::Udp { .. } | Kind::Seqpacket(_) => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1 }),
             Kind::Pipe { .. } => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: fd as u64 + 1 }),
             _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1 }),
         };

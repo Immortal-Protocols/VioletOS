@@ -32,6 +32,8 @@ SOURCE = r'''
 extern crate alloc;
 use alloc::{rc::Rc, string::String, vec::Vec};
 use core::cell::RefCell;
+mod device { pub struct OpenFile; }
+type FileRef = Rc<RefCell<device::OpenFile>>;
 #[path = "ROOT/runtime/open/signal.rs"]
 mod signal;
 #[path = "ROOT/runtime/open/lifecycle.rs"]

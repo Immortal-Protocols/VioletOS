@@ -25,6 +25,8 @@ pub const BUFFER_BYTES: usize = (STRIDE * HEIGHT + 0xffff) & !0xffff;
 pub const RW_SLICE: u32 = 1 << 20;
 
 pub enum Kind {
+    /// AF_UNIX SOCK_SEQPACKET socketpair; bounded records, no ancillary rights.
+    Seqpacket(super::seqpacket::End),
     File { path: String },
     /// An open regular file after its last name was removed. Descriptions
     /// share the same contents but retain their access modes and positions.
@@ -3222,10 +3224,24 @@ impl Runtime {
                 let r = self.read_now(i, *fd, *buf, *len);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
-            Wait::RecvFrom { fd, buf, len, name, name_len } => {
-                let r = self.recv_from(i, *fd, *buf, *len, *name, *name_len);
+            Wait::RecvFrom { fd, buf, len, name, name_len, flags } => {
+                let r = self.recv_from(i, *fd, *buf, *len, *name, *name_len, *flags);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
+            Wait::PacketVectors { fd, carrier, vectors, count, send } => {
+                if self.matching_carrier(i, *fd, carrier).is_none() { return Some(super::syscall::EBADF); }
+                match self.packet_vectors_call(i, *fd, *vectors, *count, *send, true) {
+                    super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
+                    _ => None,
+                }
+            },
+            Wait::PacketMessage { fd, carrier, msg, flags, send } => {
+                if self.matching_carrier(i, *fd, carrier).is_none() { return Some(super::syscall::EBADF); }
+                match self.message_call(i, *fd, *msg, *flags | 0x40, *send) {
+                    super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
+                    _ => None,
+                }
+            },
             Wait::RecvMsg { fd, msg, flags } => match self.message_call(i, *fd, *msg, *flags | 0x40, false) {
                 super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
                 _ => None,
@@ -3317,6 +3333,7 @@ impl Runtime {
             Kind::Vpn { owner, claim } => {
                 if app.pid == *owner && self.vpn_service(i) { super::net::vpn_poll(*owner, *claim) } else { 0x18 }
             },
+            Kind::Seqpacket(end) => end.poll(),
             Kind::Udp { replies, slot, .. } => 4 | (!replies.is_empty() || slot.is_some_and(|s| self.net.rx_ready(s) > 0)) as u32,
             // A listener or a loopback connection (sockets.rs): a listener is
             // readable when a connection waits here or in Radio.
@@ -3427,6 +3444,10 @@ impl Runtime {
 
     /// Read without blocking; EAGAIN when nothing is available yet.
     pub fn read_now(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> i32 {
+        if self.is_packet(i, fd) {
+            if len == 0 { return 0; }
+            return self.packet_plain(i, fd, buf, len, false, 0).map_or_else(|e| e, |r| r.value as i32);
+        }
         use super::syscall::*;
         let f = match self.apps[i].as_ref().unwrap().fds.get(fd as usize) {
             Some(Some(f)) => f.clone(),

@@ -397,3 +397,174 @@ fn only_ipv4_answers_for_a_name() {
     assert_eq!(&local6[local6.len() - 16..], &LOCALHOST6);
     assert!(names::answer(&mut w.rt.names, pid, &[0; 5], &mut |_| false).is_none(), "not a DNS question");
 }
+
+#[test]
+fn seqpacket_records_truncation_peek_empty_and_eof_are_distinct() {
+    use crate::open::seqpacket;
+    let budget = Budget::new();
+    let (a, b) = seqpacket::pair(&budget, "qa", false).unwrap();
+    assert_eq!(b.recv(10, false).err(), Some(-11));
+    a.send(b"first", 1).unwrap();
+    a.send(b"next", 2).unwrap();
+    assert_eq!(b.recv(2, true).unwrap().data, b"fi");
+    let truncated = b.recv(2, false).unwrap();
+    assert_eq!(truncated.data, b"fi");
+    assert_eq!(truncated.length, 5);
+    assert!(truncated.truncated());
+    assert_eq!(b.recv(20, false).unwrap().data, b"next");
+    a.send(b"", 3).unwrap();
+    assert_ne!(b.poll() & 1, 0);
+    assert_eq!(b.pending(), 0);
+    let zero = b.recv(0, false).unwrap();
+    assert!(zero.record);
+    assert_eq!(zero.length, 0);
+    assert_eq!(b.recv(0, false).err(), Some(-11));
+    a.send(b"last", 4).unwrap();
+    drop(a);
+    assert_ne!(b.poll() & 0x10, 0);
+    assert_eq!(b.recv(20, false).unwrap().data, b"last");
+    assert!(!b.recv(20, false).unwrap().record);
+    assert_eq!(b.send(b"x", 5).err(), Some(-32));
+    drop(b);
+    assert_eq!(budget.live(), 0);
+}
+#[test]
+fn seqpacket_atomic_limits_empty_record_limit_and_shared_budget() {
+    use crate::open::seqpacket;
+    let budget = Budget::new();
+    let (a, b) = seqpacket::pair(&budget, "qa", false).unwrap();
+    assert_eq!(budget.held("qa"), 1);
+    assert_eq!(a.send(&vec![0; loopback::CAP + 1], 0).err(), Some(-90));
+    assert_eq!(b.recv(1, false).err(), Some(-11));
+    a.send(&vec![1; loopback::CAP], 0).unwrap();
+    assert_eq!(a.poll() & 4, 0);
+    assert_eq!(a.send(b"x", 0).err(), Some(-11));
+    assert_eq!(
+        b.recv(loopback::CAP, false).unwrap().data.len(),
+        loopback::CAP
+    );
+    assert_ne!(a.poll() & 4, 0);
+    for _ in 0..seqpacket::MAX_RECORDS {
+        a.send(b"", 0).unwrap();
+    }
+    assert_eq!(a.send(b"", 0).err(), Some(-11));
+    assert_eq!(a.poll() & 4, 0);
+    b.recv(0, false).unwrap();
+    a.send(b"", 0).unwrap();
+    let mut held = vec![];
+    for _ in 1..loopback::APP_PIPES {
+        held.push(budget.open("qa").unwrap());
+    }
+    assert_eq!(seqpacket::pair(&budget, "qa", false).err(), Some(-24));
+    drop(a);
+    drop(b);
+    assert!(seqpacket::pair(&budget, "qa", false).is_ok());
+}
+#[test]
+fn seqpacket_duplicate_description_lifetime_and_shutdown() {
+    use crate::open::seqpacket;
+    use std::rc::Rc;
+    let budget = Budget::new();
+    let (a, b) = seqpacket::pair(&budget, "qa", false).unwrap();
+    let a = Rc::new(a);
+    let inherited = a.clone();
+    drop(a);
+    assert_eq!(budget.live(), 1);
+    assert_eq!(b.recv(1, false).err(), Some(-11));
+    inherited.send(b"before shutdown", 0).unwrap();
+    inherited.shutdown(1).unwrap();
+    assert_ne!(b.poll() & 1, 0);
+    assert_ne!(b.poll() & 0x2000, 0);
+    assert_eq!(b.recv(20, false).unwrap().data, b"before shutdown");
+    assert!(!b.recv(20, false).unwrap().record);
+    assert_eq!(inherited.send(b"x", 0).err(), Some(-32));
+    b.send(b"response", 0).unwrap();
+    assert_eq!(inherited.recv(20, false).unwrap().data, b"response");
+    b.shutdown(0).unwrap();
+    assert_eq!(inherited.send(b"x", 0).err(), Some(-32));
+    assert_eq!(b.shutdown(3).err(), Some(-22));
+    drop(inherited);
+    assert_ne!(b.poll() & 0x10, 0);
+    drop(b);
+    assert_eq!(budget.live(), 0);
+}
+#[test]
+fn seqpacket_vectored_transfer_preserves_one_record_and_copy_failures() {
+    use crate::open::seqpacket::{self, Buffer, Memory, MSG_EOR, MSG_PEEK, MSG_TRUNC};
+    struct Bytes(Vec<u8>);
+    impl Memory for Bytes {
+        fn read(&mut self, a: u64, b: &mut [u8]) -> bool {
+            let Some(s) = self.0.get(a as usize..(a as usize).saturating_add(b.len())) else {
+                return false;
+            };
+            b.copy_from_slice(s);
+            true
+        }
+        fn write(&mut self, a: u64, b: &[u8]) -> bool {
+            let Some(s) = self
+                .0
+                .get_mut(a as usize..(a as usize).saturating_add(b.len()))
+            else {
+                return false;
+            };
+            s.copy_from_slice(b);
+            true
+        }
+    }
+    let budget = Budget::new();
+    let (a, b) = seqpacket::pair(&budget, "qa", false).unwrap();
+    let mut m = Bytes(b"abcXYZ..........".to_vec());
+    let v = [
+        Buffer {
+            address: 0,
+            length: 3,
+        },
+        Buffer {
+            address: 3,
+            length: 3,
+        },
+    ];
+    assert_eq!(
+        seqpacket::transfer(&a, &v, &mut m, true, 0, 0)
+            .unwrap()
+            .value,
+        6
+    );
+    let bad = [Buffer {
+        address: 999,
+        length: 1,
+    }];
+    assert_eq!(
+        seqpacket::transfer(&b, &bad, &mut m, false, 0, 0).err(),
+        Some(-14)
+    );
+    assert_eq!(b.pending(), 6);
+    let v = [
+        Buffer {
+            address: 8,
+            length: 1,
+        },
+        Buffer {
+            address: 10,
+            length: 2,
+        },
+    ];
+    let r = seqpacket::transfer(&b, &v, &mut m, false, MSG_PEEK | MSG_TRUNC, 0).unwrap();
+    assert_eq!(r.value, 6);
+    assert_eq!(r.flags, MSG_EOR | MSG_TRUNC);
+    assert_eq!(&m.0[8..9], b"a");
+    assert_eq!(&m.0[10..12], b"bc");
+    assert_eq!(b.pending(), 6);
+    let r = seqpacket::transfer(&b, &v, &mut m, false, 0, 0).unwrap();
+    assert_eq!(r.value, 3);
+    assert_eq!(b.recv(1, false).err(), Some(-11));
+    assert_eq!(
+        seqpacket::transfer(&a, &bad, &mut m, true, 0, 0).err(),
+        Some(-14)
+    );
+    assert_eq!(b.recv(1, false).err(), Some(-11));
+    assert_eq!(
+        seqpacket::transfer(&a, &[], &mut m, true, 0x8000_0000, 0).err(),
+        Some(-95)
+    );
+}

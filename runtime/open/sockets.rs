@@ -25,6 +25,7 @@ use Outcome::*;
 
 const SOCK_STREAM: u32 = 1;
 const SOCK_DGRAM: u32 = 2;
+const SOCK_SEQPACKET: u32 = 5;
 const SOCK_NONBLOCK: u32 = 0o4000;
 const O_NONBLOCK: u32 = 0o4000;
 const MSG_DONTWAIT: u32 = 0x40;
@@ -150,6 +151,7 @@ impl Runtime {
     /// has a connection waiting on its listener. Its app is kept running.
     pub fn socket_wakes(&self, kind: &Kind, now: u64) -> bool {
         match kind {
+            Kind::Seqpacket(end) => end.wakes(now),
             Kind::Tcp { lo: Some(lo), slot, .. } => lo.wakes(now) || (matches!(lo, Lo::Listen(_)) && slot.is_some_and(|s| self.net.waiting(s) > 0)),
             _ => false,
         }
@@ -179,6 +181,7 @@ impl Runtime {
             293 => {
                 let Some(f) = self.socket_file(i, a[0] as i32) else { return Done(EBADF) };
                 match &f.borrow().kind {
+                    Kind::Seqpacket(end) => return Done(end.shutdown(a[1]).map_or_else(|e| e, |_| 0)),
                     Kind::Tcp { lo: Some(Lo::Conn(end)), .. } if a[1] >= 1 => end.shutdown(),
                     Kind::Tcp { slot: Some(slot), lo: None, .. } if a[1] >= 1 => self.net.shutdown_send(*slot),
                     _ => {}
@@ -187,6 +190,7 @@ impl Runtime {
             }
             294 => {
                 let Some(f) = self.socket_file(i, a[0] as i32) else { return Done(EBADF) };
+                if self.is_packet(i, a[0] as i32) && !(a[1] == 1 && matches!(a[2], 20 | 66)) { return Done(-92); }
                 // SOL_SOCKET SO_RCVTIMEO: struct timeval with 32-bit (20) or
                 // 64-bit (66, musl's time64 form) fields. Other options are accepted.
                 if a[1] == 1 && (a[2] == 20 || a[2] == 66) {
@@ -208,14 +212,14 @@ impl Runtime {
             }
             295 => self.getsockopt(i, a[0] as i32, a[1], a[2], v[3], v[4]),
             296 | 297 => self.message_call(i, a[0] as i32, v[1], a[2], n == 296),
-            288 => Done(self.socketpair(i, a[0], a[1], v[3])),
+            288 => Done(self.socketpair(i, a[0], a[1], a[2], v[3])),
             _ => Done(ENOSYS),
         }
     }
 
     fn socket_file(&self, i: usize, fd: i32) -> Option<super::FileRef> {
         let f = self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()?;
-        let socket = matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. });
+        let socket = matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. } | Kind::Seqpacket(_));
         socket.then_some(f)
     }
     fn is_socket(&self, i: usize, fd: i32) -> bool {
@@ -348,7 +352,11 @@ impl Runtime {
     }
 
     /// socketpair(2): AF_UNIX stream sockets, as a loopback connection with SCM_RIGHTS queues.
-    fn socketpair(&mut self, i: usize, domain: u32, kind: u32, sv: Va) -> i32 {
+    fn socketpair(&mut self, i: usize, domain: u32, kind: u32, protocol: u32, sv: Va) -> i32 {
+        if domain == AF_UNIX && kind & 0xf == SOCK_SEQPACKET {
+            if protocol != 0 { return EPROTONOSUPPORT; }
+            return self.packet_socketpair(i, kind, sv);
+        }
         if domain != AF_UNIX || kind & 0xf != SOCK_STREAM {
             return EOPNOTSUPP;
         }
@@ -423,6 +431,7 @@ impl Runtime {
     /// addresses is not offered (EADDRNOTAVAIL). A UDP socket bound to the
     /// wildcard also takes its port on the network when the phone is online.
     fn bind(&mut self, i: usize, fd: i32, addr: Va, len: u32) -> Outcome {
+        if self.is_packet(i, fd) { return Done(EOPNOTSUPP); }
         let Some(f) = self.socket_file(i, fd) else { return Done(EBADF) };
         let (udp, bound) = match &f.borrow().kind {
             Kind::Tcp { local, slot, lo, .. } => (false, local.1 != 0 || slot.is_some() || lo.is_some()),
@@ -493,6 +502,7 @@ impl Runtime {
     /// the wildcard while the phone is on a network, from the network through
     /// Radio (one of the app's slots; not through the phone's relay).
     fn listen(&mut self, i: usize, fd: i32, backlog: i32) -> Outcome {
+        if self.is_packet(i, fd) { return Done(EOPNOTSUPP); }
         let Some(f) = self.socket_file(i, fd) else { return Done(EBADF) };
         let mut local = match &mut f.borrow_mut().kind {
             Kind::Tcp { lo: Some(Lo::Listen(l)), .. } => {
@@ -704,6 +714,7 @@ impl Runtime {
     }
 
     fn connect(&mut self, i: usize, fd: i32, addr: Va, len: u32) -> Outcome {
+        if self.is_packet(i, fd) { return Done(EISCONN); }
         let Some(f) = self.socket_file(i, fd) else { return Done(EBADF) };
         let (ip, port) = match self.read_sockaddr(i, fd, addr, len) {
             Ok(a) => a,
@@ -885,6 +896,10 @@ impl Runtime {
     }
 
     fn socket_send_now(&mut self, i: usize, fd: i32, buf: Va, len: u32, to: Option<(u32, u16)>) -> i32 {
+        if self.is_packet(i, fd) {
+            if to.is_some() { return EISCONN; }
+            return self.packet_plain(i, fd, buf, len, true, 0).map_or_else(|e| e, |r| r.value as i32);
+        }
         let Some(f) = self.socket_file(i, fd) else { return EBADF };
         let data = {
             let app = self.apps[i].as_mut().unwrap();
@@ -1024,7 +1039,10 @@ impl Runtime {
                 return o;
             }
         }
-        let r = self.socket_send(i, fd, buf, len, to);
+        let r = if self.is_packet(i, fd) {
+            if to.is_some() { return Done(EISCONN); }
+            self.packet_plain(i, fd, buf, len, true, flags).map_or_else(|e| e, |r| r.value as i32)
+        } else { self.socket_send(i, fd, buf, len, to) };
         let nonblock = flags & MSG_DONTWAIT != 0
             || self.socket_file(i, fd).map_or(true, |f| f.borrow().flags & O_NONBLOCK != 0);
         if r == EAGAIN && !nonblock {
@@ -1039,17 +1057,22 @@ impl Runtime {
         if !self.is_socket(i, fd) {
             return Done(EBADF);
         }
-        let r = self.recv_from(i, fd, buf, len, name, name_len);
+        let r = self.recv_from(i, fd, buf, len, name, name_len, flags);
         let nonblock = flags & MSG_DONTWAIT != 0
             || self.socket_file(i, fd).map_or(true, |f| f.borrow().flags & O_NONBLOCK != 0);
         if r == EAGAIN && !nonblock {
-            return Block(Wait::RecvFrom { fd, buf, len, name, name_len }, self.recv_deadline(i, fd));
+            return Block(Wait::RecvFrom { fd, buf, len, name, name_len, flags }, self.recv_deadline(i, fd));
         }
         Done(r)
     }
 
     /// One read, and the sender's address to `name` when something came.
-    pub fn recv_from(&mut self, i: usize, fd: i32, buf: Va, len: u32, name: Va, name_len: Va) -> i32 {
+    pub fn recv_from(&mut self, i: usize, fd: i32, buf: Va, len: u32, name: Va, name_len: Va, flags: u32) -> i32 {
+        if self.is_packet(i, fd) {
+            let r = self.packet_plain(i, fd, buf, len, false, flags).map_or_else(|e| e, |r| r.value as i32);
+            if r >= 0 && name != 0 && !self.packet_name(i, name, name_len) { return EFAULT; }
+            return r;
+        }
         self.net.last_from = (0, 0);
         let r = self.read_now(i, fd, buf, len);
         if r >= 0 && name != 0 {
@@ -1089,6 +1112,7 @@ impl Runtime {
         let Some(h) = self.app_bytes(i, msg, &mut hb).then(|| compat::msghdr(abi, &hb)).flatten() else { return Done(EFAULT) };
         let (name, iov) = (h.name, h.iov);
         let namelen = h.namelen;
+        if self.is_packet(i, fd) { return self.packet_message(i, fd, msg, h, flags, send); }
         if h.iovlen == 0 {
             return Done(0);
         }
@@ -1263,11 +1287,14 @@ impl Runtime {
             },
             (1, 3) => match f.borrow().kind {
                 Kind::Tcp { .. } => SOCK_STREAM,
+                Kind::Seqpacket(_) => SOCK_SEQPACKET,
                 _ => SOCK_DGRAM,
             },
+            (1, 39) if self.is_packet(i, fd) => AF_UNIX,
             (1, 7) | (1, 8) => 65536, // SO_SNDBUF, SO_RCVBUF
             // SO_ACCEPTCONN
             (1, 30) => matches!(f.borrow().kind, Kind::Tcp { lo: Some(Lo::Listen(_)), .. }) as u32,
+            _ if self.is_packet(i, fd) => return Done(-92),
             _ => 0,
         };
         let app = self.apps[i].as_mut().unwrap();
@@ -1293,6 +1320,7 @@ impl Runtime {
     }
 
     fn socket_name(&mut self, i: usize, fd: i32, ptr: Va, len_ptr: Va, peer: bool) -> Outcome {
+        if self.is_packet(i, fd) { return Done(if self.packet_name(i, ptr, len_ptr) { 0 } else { EFAULT }); }
         let Some(f) = self.socket_file(i, fd) else { return Done(EBADF) };
         let (bound, v6, udp_slot) = match &f.borrow().kind {
             Kind::Tcp { local, v6, .. } => (*local, *v6, None),
@@ -1314,5 +1342,303 @@ impl Runtime {
         };
         self.put_sockaddr(i, ptr, len_ptr, addr, v6);
         Done(0)
+    }
+}
+
+// Record socketpairs deliberately bypass the stream byte/SCM_RIGHTS queues.
+impl Runtime {
+    pub(super) fn is_packet(&self, i: usize, fd: i32) -> bool {
+        self.file(i, fd)
+            .is_some_and(|f| matches!(f.borrow().kind, Kind::Seqpacket(_)))
+    }
+    fn packet_socketpair(&mut self, i: usize, kind: u32, sv: Va) -> i32 {
+        if kind & !(0xf | SOCK_NONBLOCK | 0o2000000) != 0 {
+            return EINVAL;
+        }
+        let front = self.apps[i]
+            .as_ref()
+            .is_some_and(|a| self.shield_front(&a.owner));
+        let (a, b) = match super::seqpacket::pair(&self.net.pipes, self.owner_of(i), front) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let flags = 2 | if kind & SOCK_NONBLOCK != 0 {
+            O_NONBLOCK
+        } else {
+            0
+        };
+        let x = self.add_fd(i, OpenFile::new(Kind::Seqpacket(a), flags));
+        if x < 0 {
+            return x;
+        }
+        let y = self.add_fd(i, OpenFile::new(Kind::Seqpacket(b), flags));
+        if y >= 0 && kind & 0o2000000 != 0 {
+            self.set_cloexec(i, x, true);
+            self.set_cloexec(i, y, true);
+        }
+        let app = self.apps[i].as_mut().unwrap();
+        if y < 0
+            || !app.space.write(
+                &mut self.k,
+                &mut self.pool,
+                sv,
+                &[(x as u32).to_le_bytes(), (y as u32).to_le_bytes()].concat(),
+            )
+        {
+            app.fds[x as usize] = None;
+            if y >= 0 {
+                app.fds[y as usize] = None;
+            }
+            return if y < 0 { y } else { EFAULT };
+        }
+        0
+    }
+    fn packet_buffers(
+        &mut self,
+        i: usize,
+        at: Va,
+        count: u64,
+    ) -> Result<Vec<super::seqpacket::Buffer>, i32> {
+        use super::arch::compat;
+        if count > super::seqpacket::IOV_MAX as u64 {
+            return Err(EINVAL);
+        }
+        let abi = super::arch::NATIVE;
+        let bytes = compat::iovec_bytes(abi);
+        let mut out = Vec::new();
+        out.try_reserve(count as usize).map_err(|_| -12)?;
+        for k in 0..count {
+            let mut raw = [0u8; 16];
+            let address = at.checked_add(k * bytes as u64).ok_or(EFAULT)?;
+            if !self.app_bytes(i, address, &mut raw[..bytes]) {
+                return Err(EFAULT);
+            }
+            let (base, len) = compat::iovec(abi, &raw[..bytes], 0).ok_or(EFAULT)?;
+            let length = usize::try_from(len).map_err(|_| EINVAL)?;
+            out.push(super::seqpacket::Buffer {
+                address: base,
+                length,
+            });
+        }
+        Ok(out)
+    }
+    fn packet_transfer(
+        &mut self,
+        i: usize,
+        fd: i32,
+        buffers: &[super::seqpacket::Buffer],
+        send: bool,
+        flags: u32,
+    ) -> Result<super::seqpacket::Transfer, i32> {
+        if send && self.quarantined(i) {
+            return Err(-13);
+        }
+        let file = self.file(i, fd).ok_or(EBADF)?;
+        let file = file.borrow();
+        let Kind::Seqpacket(end) = &file.kind else {
+            return Err(EBADF);
+        };
+        struct Memory<'a> {
+            rt: &'a mut Runtime,
+            i: usize,
+        }
+        impl super::seqpacket::Memory for Memory<'_> {
+            fn read(&mut self, address: u64, bytes: &mut [u8]) -> bool {
+                let Some(app) = self.rt.apps[self.i].as_mut() else {
+                    return false;
+                };
+                app.space
+                    .read(&mut self.rt.k, &mut self.rt.pool, address, bytes)
+            }
+            fn write(&mut self, address: u64, bytes: &[u8]) -> bool {
+                let Some(app) = self.rt.apps[self.i].as_mut() else {
+                    return false;
+                };
+                app.space
+                    .write(&mut self.rt.k, &mut self.rt.pool, address, bytes)
+            }
+        }
+        let result = super::seqpacket::transfer(
+            end,
+            buffers,
+            &mut Memory { rt: self, i },
+            send,
+            flags,
+            super::sys::now_ns(),
+        );
+        drop(file);
+        if send && matches!(result, Err(EAGAIN)) {
+            self.epoll_rearm(i, fd);
+        }
+        result
+    }
+    pub(super) fn packet_plain(
+        &mut self,
+        i: usize,
+        fd: i32,
+        buf: Va,
+        len: u32,
+        send: bool,
+        flags: u32,
+    ) -> Result<super::seqpacket::Transfer, i32> {
+        self.packet_transfer(
+            i,
+            fd,
+            &[super::seqpacket::Buffer {
+                address: buf,
+                length: len as usize,
+            }],
+            send,
+            flags,
+        )
+    }
+    fn packet_nonblock(&self, i: usize, fd: i32, flags: u32) -> bool {
+        flags & MSG_DONTWAIT != 0
+            || self
+                .file(i, fd)
+                .is_none_or(|f| f.borrow().flags & O_NONBLOCK != 0)
+    }
+    pub(super) fn packet_vectors_call(
+        &mut self,
+        i: usize,
+        fd: i32,
+        vectors: Va,
+        count: u32,
+        send: bool,
+        retry: bool,
+    ) -> Outcome {
+        if count == 0 {
+            return Done(0);
+        }
+        let buffers = match self.packet_buffers(i, vectors, count as u64) {
+            Ok(v) => v,
+            Err(e) => return Done(e),
+        };
+        if buffers.iter().all(|b| b.length == 0) {
+            return Done(0);
+        }
+        let r = self
+            .packet_transfer(i, fd, &buffers, send, 0)
+            .map_or_else(|e| e, |v| v.value as i32);
+        if r == EAGAIN && !retry && !self.packet_nonblock(i, fd, 0) {
+            let Some(carrier) = self.file(i, fd) else {
+                return Done(EBADF);
+            };
+            return Block(
+                Wait::PacketVectors {
+                    fd,
+                    carrier: alloc::rc::Rc::downgrade(&carrier),
+                    vectors,
+                    count,
+                    send,
+                },
+                if send {
+                    None
+                } else {
+                    self.recv_deadline(i, fd)
+                },
+            );
+        }
+        Done(r)
+    }
+    /// Unnamed AF_UNIX socketpair addresses consist only of the family field.
+    fn packet_name(&mut self, i: usize, address: Va, length: Va) -> bool {
+        let mut raw = [0u8; 4];
+        if !self.app_bytes(i, length, &mut raw) {
+            return false;
+        }
+        let cap = u32::from_le_bytes(raw);
+        let Some(app) = self.apps[i].as_mut() else {
+            return false;
+        };
+        (cap == 0
+            || app.space.write(
+                &mut self.k,
+                &mut self.pool,
+                address,
+                &(AF_UNIX as u16).to_le_bytes()[..(cap as usize).min(2)],
+            ))
+            && app.space.write_u32(&mut self.k, &mut self.pool, length, 2)
+    }
+    fn packet_message(
+        &mut self,
+        i: usize,
+        fd: i32,
+        msg: Va,
+        h: super::arch::compat::Msghdr,
+        flags: u32,
+        send: bool,
+    ) -> Outcome {
+        if send && h.controllen != 0 {
+            return Done(EOPNOTSUPP);
+        }
+        if send && h.name != 0 {
+            return Done(EISCONN);
+        }
+        let buffers = match self.packet_buffers(i, h.iov, h.iovlen) {
+            Ok(v) => v,
+            Err(e) => return Done(e),
+        };
+        let result = match self.packet_transfer(i, fd, &buffers, send, flags) {
+            Ok(r) => r,
+            Err(EAGAIN) if !self.packet_nonblock(i, fd, flags) => {
+                let Some(carrier) = self.file(i, fd) else {
+                    return Done(EBADF);
+                };
+                return Block(
+                    Wait::PacketMessage {
+                        fd,
+                        carrier: alloc::rc::Rc::downgrade(&carrier),
+                        msg,
+                        flags,
+                        send,
+                    },
+                    if send {
+                        None
+                    } else {
+                        self.recv_deadline(i, fd)
+                    },
+                );
+            }
+            Err(e) => return Done(e),
+        };
+        if !send {
+            use super::arch::compat;
+            let abi = super::arch::NATIVE;
+            let mut raw = [0u8; 56];
+            let bytes = compat::msghdr_bytes(abi);
+            if !self.app_bytes(i, msg, &mut raw[..bytes]) {
+                return Done(EFAULT);
+            }
+            if h.name != 0 {
+                let n = (h.namelen as usize).min(2);
+                let app = self.apps[i].as_mut().unwrap();
+                if n > 0
+                    && !app.space.write(
+                        &mut self.k,
+                        &mut self.pool,
+                        h.name,
+                        &(AF_UNIX as u16).to_le_bytes()[..n],
+                    )
+                {
+                    return Done(EFAULT);
+                }
+            }
+            compat::msghdr_outputs(
+                abi,
+                &mut raw[..bytes],
+                if h.name != 0 { 2 } else { 0 },
+                0,
+                result.flags,
+            );
+            let app = self.apps[i].as_mut().unwrap();
+            if !app
+                .space
+                .write(&mut self.k, &mut self.pool, msg, &raw[..bytes])
+            {
+                return Done(EFAULT);
+            }
+        }
+        Done(result.value as i32)
     }
 }
