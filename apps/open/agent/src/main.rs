@@ -2739,6 +2739,19 @@ fn draw_lines(c: &mut Canvas, fonts: &Fonts, a: &Agent) {
     }
 }
 
+// Voice takes precedence. Build stages tell us when to animate, never how far to fill a ring.
+fn edge_status(phase: &str, activity: Activity, building: bool) -> Option<(&'static str, violet::top::With)> {
+    use violet::top::With::{Dots, Voice};
+    match phase {
+        "speaking" => Some(("Speaking", Voice)),
+        "connecting" => Some(("Connecting", Dots)),
+        "listening" if activity == Activity::Thinking => Some(("Thinking", Dots)),
+        "listening" => Some(("Listening", Voice)),
+        "idle" | "muted" if building => Some(("Building", Dots)),
+        _ => None,
+    }
+}
+
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
@@ -2955,6 +2968,7 @@ fn main() {
     let mut last_voice_command_token = String::new();
     let mut last_voice_muted = true;
     let mut last_voice_connecting = false;
+    let mut last_edge = None;
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
     let mut last_home_build: Option<String> = None;
@@ -3200,6 +3214,16 @@ fn main() {
             } else {
                 "listening"
             };
+            let building = a.session.is_some() && (a.builds.building(Instant::now())
+                || (a.builds.unknown() && a.activity == Activity::Building));
+            let edge = edge_status(phase, a.activity, building);
+            if edge != last_edge {
+                let ok = match edge {
+                    Some((word, sign)) => violet::top::say("agent", &violet::top::Say::word(word, sign).opens("/apps/agent")),
+                    None => violet::sys("top say agent") == "ok",
+                };
+                if ok { last_edge = edge; }
+            }
             let out_peak = playing.load(Ordering::Relaxed).min(32767) as f32;
             let out_norm = (out_peak / 7500.0).clamp(0.0, 1.0);
             let active_lvl = if phase == "speaking" {

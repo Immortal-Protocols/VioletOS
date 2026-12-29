@@ -224,6 +224,10 @@ impl Builds {
         Some(if job.live() && self.waiting(now) { building::WAITING } else { job.stage.label() })
     }
 
+    pub(crate) fn building(&self, now: Instant) -> bool {
+        !self.waiting(now) && self.jobs.iter().any(|j| j.stage == Stage::Building)
+    }
+
     /// What Home is told (the setting `agent.build`): the one live build furthest along, or that one was installed.
     pub(crate) fn home(&self, now: Instant) -> String {
         // The first of those equally far along: they go in this order.
