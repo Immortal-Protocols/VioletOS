@@ -65,7 +65,7 @@ fn field() -> Rect {
 
 impl Rename {
     pub fn open(id: &str, title: &str, shown: &str, under: Canvas, now: Instant) -> Rename {
-        let mut keyboard = Keyboard::with_action("done");
+        let mut keyboard = Keyboard::with_action("done").with_settings_launcher(crate::open_keyboard_settings);
         keyboard.show();
         let field = Field::new(MAX);
         field.all();

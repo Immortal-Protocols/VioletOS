@@ -229,3 +229,18 @@ fn pictures_of_both_menus() {
     raw.extend(out.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
     std::fs::write(file, raw).unwrap();
 }
+
+#[test]
+fn home_launches_both_settings_pages_directly_and_clears_failed_requests() {
+    let (_held, phone) = held();
+    for (key, row, page) in [(Key::Next, "Languages\u{2026}", "languages"), (Key::Mod, "Keyboard settings", "keyboard")] {
+        for ok in [true, false] {
+            let launch: fn() -> bool = if ok { || true } else { || false };
+            let mut s = Stage::new(Keyboard::with_action("search").with_settings_launcher(launch));
+            s.tap(Stage::sign(key));
+            s.tap(s.row(row));
+            assert_eq!(phone.0.lock().unwrap()["ui.settings"], if ok { page } else { "-" });
+            assert_eq!(s.text, "hello");
+        }
+    }
+}

@@ -400,7 +400,7 @@ impl Home {
             wished: false,
             query: String::new(),
             notes: Default::default(),
-            keyboard: violet::keyboard::Keyboard::with_action("search"),
+            keyboard: violet::keyboard::Keyboard::with_action("search").with_settings_launcher(crate::open_keyboard_settings),
             field: violet::select::Field::new(256),
             let_go: false,
             put: false,

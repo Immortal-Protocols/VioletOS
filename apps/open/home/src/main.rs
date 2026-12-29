@@ -723,6 +723,11 @@ fn called(app: &ui::App) -> String {
     edit::renamed(&app.name).unwrap_or_else(|| ui::display_label(app).to_string())
 }
 
+// Home must not ask the runtime to return to Home while already in front.
+fn open_keyboard_settings() -> bool {
+    opens("settings", "Settings", "open /apps/settings")
+}
+
 /// `command` brings the application `id`, called `title`, in front. False: it does not open, and that is said.
 fn opens(id: &str, title: &str, command: &str) -> bool {
     let answer = violet::sys(command);

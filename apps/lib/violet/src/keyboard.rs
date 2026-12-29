@@ -137,6 +137,7 @@ pub struct Keyboard {
     address: bool,
     typeface: OnceCell<Typography>,
     action: Option<&'static str>,
+    open_settings: Option<fn() -> bool>,
     pub page: Page,
     pub shift: Shift,
     /// Take every touch at its word: codes and passwords.
@@ -844,6 +845,12 @@ impl Keyboard {
         Self { action: Some(label), ..Self::default() }
     }
 
+    /// Home can launch Settings itself. Other apps delegate to Home as usual.
+    pub fn with_settings_launcher(mut self, launch: fn() -> bool) -> Self {
+        self.open_settings = Some(launch);
+        self
+    }
+
     /// What the key at its foot says from now on.
     pub fn acts(&mut self, label: &'static str) { self.action = Some(label); }
 
@@ -1165,8 +1172,12 @@ impl Keyboard {
                 self.emoji.open();
             }
             choose::Act::Settings(page) => {
-                let _ = crate::sys(&format!("set ui.settings {page}"));
-                if let Err(e) = fp::request_open("settings") {
+                let reply = crate::sys(&format!("set ui.settings {page}"));
+                if let Some(launch) = self.open_settings {
+                    if reply.trim() == "ok" && !launch() {
+                        let _ = crate::sys("set ui.settings -");
+                    }
+                } else if let Err(e) = fp::request_open("settings") {
                     println!("keyboard: {e}");
                 }
             }
