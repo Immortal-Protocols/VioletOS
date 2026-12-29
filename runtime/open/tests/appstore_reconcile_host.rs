@@ -1063,3 +1063,64 @@ fn chunked_bundle_retry_returns_false_for_add_and_update() {
         Ok(true)
     );
 }
+
+#[test]
+fn chunked_bundle_update_repairs_corrupted_payload_and_preserves_app_data() {
+    let big_asset = vec![0x5cu8; 80_000];
+    let raw = bundle::encode_with(
+        "bin/app",
+        "data: counter\n",
+        &[("bin/app", 0o755, b"#!/bin/python3\nprint(1)\n".as_slice()), ("assets/blob.bin", 0o644, big_asset.as_slice())],
+        true,
+    )
+    .expect("chunked bundle");
+    let raw_hash = sha256(&raw);
+    let digest: String = raw_hash.iter().map(|b| format!("{b:02x}")).collect();
+    let stage = format!("/tmp/get-{digest}");
+    let payload_start = bundle::parse_header(&raw).unwrap().payload_start().unwrap();
+
+    for streamed in [false, true] {
+        let mut medium = HostMedium::new(8192);
+        let image = leaked_cpio(&[("apps", &[], 0o040755), ("data", &[], 0o040755), ("tmp", &[], 0o040777)]);
+        let mut fs = fs::Fs::new(image);
+        let mut store = appstore::Store::load(&mut fs, &mut medium);
+        *fs.writable("/data/counter", true, true, 1).unwrap() = b"saved-state".to_vec();
+
+        if streamed {
+            for (off, part) in raw.chunks(65536).enumerate() {
+                assert_eq!(store.push_bundle_chunk(&mut fs, &mut medium, "counter", "Counter", (off * 65536) as u32, part, 1), Ok(false));
+            }
+            assert_eq!(store.push_bundle_finish_verified(&mut fs, &mut medium, "counter", raw.len() as u32, raw_hash, 1), Ok(()));
+        } else {
+            *fs.writable(&stage, true, true, 1).unwrap() = raw.clone();
+            assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 1), Ok(true));
+        }
+
+        let gen_before = medium.sealed_gen;
+        *fs.writable(&stage, true, true, 2).unwrap() = raw.clone();
+        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 2), Ok(false));
+        assert_eq!(medium.sealed_gen, gen_before);
+
+        let backing = store.twin_bundle("counter", &fs).unwrap();
+        let payload_sector = backing.first_sector as usize + (payload_start as usize / 512);
+        medium.sectors[payload_sector + 128][0] ^= 0xff;
+        assert!(appstore::Store::read_bundle_archive_slice(&mut medium, backing.first_sector, backing.len, u64::from(payload_start) + 65536, 4096).is_none());
+
+        *fs.writable(&stage, true, true, 3).unwrap() = raw.clone();
+        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 3), Ok(true));
+        assert_ne!(medium.sealed_gen, gen_before);
+        assert_eq!(fs.contents("/data/counter"), Some(b"saved-state".as_slice()));
+
+        let mut fs2 = fs::Fs::new(image);
+        let store2 = appstore::Store::load(&mut fs2, &mut medium);
+        let b2 = store2.twin_bundle("counter", &fs2).unwrap();
+        let mut restored = Vec::with_capacity(raw.len());
+        let mut pos = 0u64;
+        while (pos as usize) < raw.len() {
+            let piece = appstore::Store::read_bundle_archive_slice(&mut medium, b2.first_sector, b2.len, pos, 64 * 1024).unwrap();
+            restored.extend_from_slice(&piece);
+            pos += piece.len() as u64;
+        }
+        assert_eq!(restored, raw);
+    }
+}

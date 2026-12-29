@@ -1181,10 +1181,17 @@ impl Store {
     ) -> Result<bool, &'static str> {
         self.check_target(fs, name)?;
         let hash = parse_hex32(digest).ok_or("bad download digest")?;
-        let existing_bundle_hash = match self.entries.iter().find(|e| e.name == name) {
+        let existing_bundle = match self.entries.iter().find(|e| e.name == name) {
             Some(entry) if entry.package => return Err("cannot replace package"),
-            Some(entry) if entry.origin == Origin::Local && entry.bundle && entry.hash == hash => return Ok(false),
-            Some(entry) if entry.origin == Origin::Local && entry.bundle => Some(entry.hash),
+            Some(entry)
+                if entry.origin == Origin::Local
+                    && entry.bundle
+                    && entry.hash == hash
+                    && bundle_intact_on_disk(m, entry.first, entry.len, hash) =>
+            {
+                return Ok(false);
+            }
+            Some(entry) if entry.origin == Origin::Local && entry.bundle => Some((entry.first, entry.len, entry.hash)),
             Some(_) if !allow_replace => return Err("remove existing version first"),
             Some(_) => None,
             None if fs.stat(&app_path(name)).is_some() => return Err("name already in use"),
@@ -1193,7 +1200,7 @@ impl Store {
         let mut path = String::from("/tmp/get-");
         path.push_str(digest);
         let Some(data) = fs.contents(&path) else {
-            return Err(if existing_bundle_hash.is_some() && !allow_replace {
+            return Err(if existing_bundle.is_some() && !allow_replace {
                 "remove existing version first"
             } else {
                 "download missing"
@@ -1206,8 +1213,11 @@ impl Store {
         if super::sha256(data) != hash {
             return Err("download changed");
         }
-        if let Some(entry_hash) = existing_bundle_hash {
-            if entry_hash == sealed_hash(data, hash) {
+        if let Some((entry_first, entry_len, entry_hash)) = existing_bundle {
+            if entry_len as usize == data.len()
+                && entry_hash == sealed_hash(data, hash)
+                && bundle_intact_on_disk(m, entry_first, entry_len, hash)
+            {
                 return Ok(false);
             }
             if !allow_replace {
@@ -1991,6 +2001,29 @@ fn sealed_hash(meta: &[u8], whole: [u8; 32]) -> [u8; 32] {
         Some(end) if meta.len() >= end as usize => super::sha256(&meta[..end as usize]),
         _ => whole,
     }
+}
+
+fn bundle_intact_on_disk(m: &mut dyn Medium, first: u32, len: u32, expected: [u8; 32]) -> bool {
+    let mut hasher = super::bundle::Sha256::new();
+    let mut buf = Vec::new();
+    let mut done = 0usize;
+    let total = len as usize;
+    let mut sec = first;
+    while done < total {
+        let want = (total - done).div_ceil(512).min(WINDOW_SECTORS as usize) as u32;
+        buf.clear();
+        if !m.read(sec, want, &mut buf) || buf.len() < (want as usize) * 512 {
+            return false;
+        }
+        let take = (total - done).min((want as usize) * 512);
+        hasher.update(&buf[..take]);
+        done += take;
+        let Some(next) = sec.checked_add(want) else {
+            return false;
+        };
+        sec = next;
+    }
+    hasher.finish() == expected
 }
 
 fn unmount_bundle(fs: &mut Fs, name: &str) {
