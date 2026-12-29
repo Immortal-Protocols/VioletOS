@@ -268,6 +268,15 @@ class AcceptanceSuiteSelfTests(unittest.TestCase):
             path = root / "proof.json"
             path.write_text(json.dumps(proof))
             self.assertTrue(acc.audit_paired_preview_inventory(path)["ok"])
+            phone = root / "cold_start-phone.json"
+            original = phone.read_text()
+            physical = json.loads(original)
+            for name, built_in, expected in (("wireguard", True, True), ("wireguard", False, False),
+                                             ("other", True, False)):
+                physical["apps"] = json.loads(original)["apps"] + [{"name": name, "builtIn": built_in}]
+                phone.write_text(json.dumps(physical))
+                self.assertEqual(acc.audit_paired_preview_inventory(path)["ok"], expected)
+            phone.write_text(original)
             preview = root / "cold_start-preview.json"
             capture = json.loads(preview.read_text())
             capture["apps"].append({"name": "old-test-game"})

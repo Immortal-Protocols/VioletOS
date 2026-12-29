@@ -171,7 +171,7 @@ Record the case with `record-live --case live_paired_preview_inventory --status 
 }
 ```
 
-Each inventory capture contains `source` (`physical_phone` or `mac_preview`), the actual `phone_key`, `captured_at`, `online: true`, and the captured `apps` array with each app's `name`. Save inventories from live device and Preview responses. The verifier rejects absent stages, a different handset, extra or missing apps, and a run whose before capture never contained stale apps. Offline self-tests exercise these failures permanently. A release with this case unrun remains incomplete.
+Each inventory capture contains `source` (`physical_phone` or `mac_preview`), the actual `phone_key`, `captured_at`, `online: true`, and the captured `apps` array with each app's `name`. Save inventories from live device and Preview responses. The verifier allows the phone-only built-in WireGuard app to be absent from Preview when the physical record marks it as built in. It rejects absent stages, a different handset, any other extra or missing app, and a run whose before capture never contained stale apps. Offline self-tests exercise these failures permanently. A release with this case unrun remains incomplete.
 
 ## Physical side-button voice: natural foreground-app edits
 

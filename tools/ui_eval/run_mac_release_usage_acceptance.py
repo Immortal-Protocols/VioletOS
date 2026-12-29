@@ -1952,10 +1952,17 @@ def audit_paired_preview_inventory(proof_path: Path) -> Dict[str, Any]:
                 if any(not isinstance(name, str) or not name for name in names) or len(set(names)) != len(names):
                     raise ValueError(f"{phase} {side} inventory has invalid or duplicate names.")
                 inventories[side] = set(names)
+                # Only the physical Play image includes the bundled WireGuard app.
+                if side == "phone":
+                    play_vpn = any(row["name"] == "wireguard" and row.get("builtIn") is True
+                                   for row in rows)
             if inventories["phone"] != inventories["preview"]:
                 extra = sorted(inventories["preview"] - inventories["phone"])
-                missing = sorted(inventories["phone"] - inventories["preview"])
-                issues.append(f"{phase} Preview inventory mismatch: extra={extra}, missing={missing}.")
+                missing = inventories["phone"] - inventories["preview"]
+                if play_vpn:
+                    missing.discard("wireguard")
+                if extra or missing:
+                    issues.append(f"{phase} Preview inventory mismatch: extra={extra}, missing={sorted(missing)}.")
             before_path = Path(stage["preview_before_inventory"]).expanduser()
             if not before_path.is_absolute():
                 before_path = proof_path.parent / before_path
