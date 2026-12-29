@@ -77,7 +77,12 @@ def archive(key, artifact, metadata, *, root):
             # A concurrent or repeated build may have already published this exact pair.
             if not dest.is_dir():
                 raise
-            if read_entry(root, key)[0] != manifest:
+            existing, _ = read_entry(root, key)
+            if (key.startswith("app-") and "vbdl_code" in manifest and "vbdl_code" not in existing
+                    and dict(existing, vbdl_code=manifest["vbdl_code"]) == manifest):
+                # Same ELF, line tables and metadata. Add just the new lookup ID.
+                os.replace(entry / "manifest.json", dest / "manifest.json")
+            elif existing != manifest:
                 raise FileExistsError(f"{key}: ambiguous source mapping, kept existing symbols") from None
     return dest
 
@@ -123,6 +128,28 @@ def llvm_tool(name):
     return str(path)
 
 
+def bundle_program_id(data):
+    """runtime/open/bundle.rs sealed::program_id, for a chunked VBDL1 executable."""
+    size = 1 << 16
+    state = hashlib.sha256(struct.pack("<I", len(data)))
+    for start in range(0, len(data), size):
+        state.update(hashlib.sha256(data[start:start+size].ljust(size, b"\0")).digest())
+    return state.hexdigest()
+
+
+def app_key(root, key):
+    """An installed lazy app may supply its verified chunk ID instead of a flat file SHA."""
+    if not re.fullmatch(r"app-[0-9a-f]{64}", key) or (root / key).is_dir():
+        return key
+    match = None
+    for path in root.glob("app-*/manifest.json"):
+        if json.loads(path.read_text()).get("vbdl_code") == key[4:]:
+            if match is not None:
+                raise ValueError("Ambiguous installed app code ID")
+            match = path.parent.name
+    return match or key
+
+
 def split_elf(elf, arch, kind, *, root, strip="--strip-all"):
     """Return the actual distribution bytes and key binding their detached line tables."""
     with elf.open("rb") as stream:
@@ -143,7 +170,10 @@ def split_elf(elf, arch, kind, *, root, strip="--strip-all"):
         key = kind + "-" + hashlib.sha256(data).hexdigest()
         # Only debug sections may go into the archive. Neither the app nor its
         # packaging metadata (URLs, permissions, developer identity) goes in.
-        archive(key, debug, {"arch": arch}, root=root)
+        metadata = {"arch": arch}
+        if kind == "app":
+            metadata["vbdl_code"] = bundle_program_id(data)
+        archive(key, debug, metadata, root=root)
         return data, key
 
 
@@ -313,6 +343,7 @@ def archive_component(elf, vpk, target, arch, *, root):
 def resolve(root, key, addresses):
     if not addresses or any(not 0 <= n < 2**64 for n in addresses):
         raise ValueError("Expected unsigned code locations")
+    key = app_key(root, key)
     manifest, binary = read_entry(root, key)
     if key.startswith("js-"):
         return script_location(json.loads(binary.read_text()), addresses)
@@ -393,6 +424,7 @@ def rebuild(target, commit, key, locations, shipped=None):
         verify()
         if shipped:
             key = matching_package(root, key, shipped)
+        key = app_key(root, key)
         if not (root / key).is_dir():
             raise ValueError("No exact artifact match. Check target, flags, dependencies and compiler versions.")
         return resolve(root, key, locations)

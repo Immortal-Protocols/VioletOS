@@ -67,26 +67,24 @@ impl Incident {
 pub enum Program {
     #[default]
     Unknown,
-    Native { bias: u64, start: u64, size: u64 },
-    Python(u32),
+    Native { bias: u64, start: u64, size: u64, digest: [u8; 32] },
+    Python { line: u32, digest: [u8; 32] },
 }
 
 impl Program {
-    pub fn identify(text: Option<(u64, u64, u64)>, main: bool, python: bool, exact: bool) -> Self {
-        if !exact {
-            return Self::Unknown;
-        }
+    pub fn identify(text: Option<(u64, u64, u64)>, main: bool, python: bool, digest: Option<[u8; 32]>) -> Self {
+        let Some(digest) = digest else { return Self::Unknown };
         if python && !main {
-            return Self::Python(0);
+            return Self::Python { line: 0, digest };
         }
         match text {
-            Some((bias, start, size)) if main => Self::Native { bias, start, size },
+            Some((bias, start, size)) if main => Self::Native { bias, start, size, digest },
             _ => Self::Unknown,
         }
     }
 
     pub fn linked_pc(self, pc: u64) -> Option<u64> {
-        let Self::Native { bias, start, size } = self else { return None };
+        let Self::Native { bias, start, size, .. } = self else { return None };
         let linked = pc.checked_sub(bias)?;
         (linked.checked_sub(start)? < size).then_some(linked)
     }
@@ -94,7 +92,7 @@ impl Program {
     /// Untrusted hint from this process alone, consumed only on a failed
     /// interpreter exit. The caller cannot name a program or forge its hash.
     pub fn traceback(&mut self, arg: &str) -> bool {
-        let Self::Python(last) = self else { return false };
+        let Self::Python { line: last, .. } = self else { return false };
         let Ok(line @ 1..=1_000_000) = arg.parse::<u32>() else { return false };
         *last = line;
         true

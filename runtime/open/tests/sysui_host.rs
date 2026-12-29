@@ -947,19 +947,19 @@ fn only_main_text_pcs_are_relocated_and_interpreter_hints_are_scoped() {
     use incident::Program;
     for base in [0, 0x3310_0000, 0x7234_5600_0000] {
         let text = Some((base, 0x10000, 4096));
-        let mut program = Program::identify(text, true, false, true);
+        let mut program = Program::identify(text, true, false, Some([1; 32]));
         assert_eq!(program.linked_pc(base + 0x10ffc), Some(0x10ffc));
         for outside in [0, base + 0xffff, base + 0x11000, u64::MAX] {
             assert!(program.linked_pc(outside).is_none());
         }
         assert!(!program.traceback("42"));
-        assert!(Program::identify(text, true, false, false).linked_pc(base + 0x10000).is_none());
-        let mut script = Program::identify(text, false, true, true);
+        assert!(Program::identify(text, true, false, None).linked_pc(base + 0x10000).is_none());
+        let mut script = Program::identify(text, false, true, Some([2; 32]));
         assert_eq!(script.linked_pc(base + 0x10000), None);
         for invalid in ["", "0", "12 SECRET", "-1", "1000001", "é", "2\n3"] {
             assert!(!script.traceback(invalid));
         }
-        assert!(script.traceback("123") && matches!(script, Program::Python(123)));
+        assert!(script.traceback("123") && matches!(script, Program::Python { line: 123, digest } if digest == [2; 32]));
     }
 }
 

@@ -401,9 +401,10 @@ pub struct App {
 
 impl App {
     fn location(&self, pc: u64) -> Option<sysui::incident::Location> {
+        let sysui::incident::Program::Native { digest, .. } = self.diagnostic else { return None };
         let value = self.diagnostic.linked_pc(pc)?;
         let v = self.space.find(pc)?;
-        (v.prot & procmgr::PROT_EXEC != 0).then_some(sysui::incident::Location { digest: self.digest, value })
+        (v.prot & procmgr::PROT_EXEC != 0).then_some(sysui::incident::Location { digest, value })
     }
 }
 
@@ -1142,6 +1143,18 @@ impl Runtime {
                 sentinel::sha256(image)
             }
         });
+        // Shield's bundle measurement includes the path. Keep it independent
+        // of a diagnostic ID, which must identify the code alone. A dynamic
+        // program loaded via ld.so has no verified main text range here.
+        let diagnostic_digest = if via.is_some() {
+            None
+        } else if let Some((_, backing, _)) = &static_backed {
+            bundle::sealed::program_id(backing.first_sector, backing.offset, backing.len)
+        } else if bundle_len.is_some() {
+            Some(bundle::chunk_digest(image)) // complete eager file, including Python scripts
+        } else {
+            Some(digest)
+        };
         let digest_ms = sys::now_ns().saturating_sub(t_digest) / 1_000_000;
         let authentic = self.is_authentic_layer(&program, &digest);
         let new_hash = !authentic && (self.fs.from_layer(&program) || owned_first.is_some() || static_backed.is_some() || via.is_some());
@@ -1291,9 +1304,7 @@ impl Runtime {
             pid,
             name,
             path: app_path,
-            // Lazy bundles use a header/path/length measurement, not the ELF hash.
-            diagnostic: sysui::incident::Program::identify(loaded.text, program == measured, program == "/bin/python3",
-                                                         via.is_none() && bundle_len.is_none()),
+            diagnostic: sysui::incident::Program::identify(loaded.text, program == measured, program == "/bin/python3", diagnostic_digest),
             space,
             cnode,
             threads: Vec::new(),

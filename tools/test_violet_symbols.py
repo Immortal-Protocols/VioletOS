@@ -118,6 +118,26 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vs.resolve(self.root, path.name, [1, 25])
 
+    def test_verified_lazy_app_alias_does_not_guess_by_name_or_prefix(self):
+        data = b"a"*65536 + b"xyz"
+        alias = vs.bundle_program_id(data)
+        self.assertEqual(alias, "3e6972364aebc1a0090ac1edb3ce4cfd2ff21872d2aef5befd55a6c1a1e3582a")
+        self.assertNotEqual(alias, vs.bundle_program_id(data + b"\0"))
+        self.assertNotEqual(alias, vs.bundle_program_id(data[:-1] + b"b"))
+        key = "app-" + hashlib.sha256(data).hexdigest()
+        meta = {"arch": "aarch64", "vbdl_code": alias}
+        vs.archive(key, self.elf, {"arch": "aarch64"}, root=self.root)
+        vs.archive(key, self.elf, meta, root=self.root)
+        with self.assertRaisesRegex(FileExistsError, "ambiguous"):
+            vs.archive(key, self.elf, dict(meta, vbdl_code="0"*64), root=self.root)
+        self.assertEqual(vs.app_key(self.root, "app-" + alias), key)
+        self.assertEqual(vs.app_key(self.root, key), key)
+        with self.assertRaisesRegex(ValueError, "Invalid symbol ID"):
+            vs.resolve(self.root, "app-" + alias[:8], [1])
+        vs.archive("app-" + "1"*64, self.elf, meta, root=self.root)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            vs.app_key(self.root, "app-" + alias)
+
     def test_wrong_architecture_before_using_host_tools(self):
         self.elf.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00")
         with self.assertRaisesRegex(ValueError, "architecture"):

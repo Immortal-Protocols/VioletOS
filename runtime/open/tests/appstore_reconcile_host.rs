@@ -818,3 +818,28 @@ fn an_unread_directory_says_nothing_of_a_deleted_app() {
     medium.sealed_gen = medium.sealed_gen.map(|g| g + 1);
     assert_eq!(say(&mut medium), None);
 }
+
+#[test]
+fn lazy_program_id_uses_only_verified_file_chunks_and_the_length() {
+    let mut data = vec![b'a'; 65536];
+    data.extend_from_slice(b"xyz");
+    // Same two-chunk test vector as test_violet_symbols.py. Move the
+    // program after a license and change its path and manifest.
+    let first = 331;
+    for license in [b"".as_slice(), b"license".as_slice()] {
+        let program = if license.is_empty() { "bin/one" } else { "bin/two" };
+        let files = [("LICENSE", 0o644, license), (program, 0o755, data.as_slice())];
+        let raw = bundle::encode_with(program, program, &files, true).unwrap();
+        let meta = bundle::parse_metadata(&raw).unwrap();
+        let f = meta.files.iter().find(|f| f.path == program).unwrap();
+        bundle::sealed::register("sample", first, &raw);
+        let id = bundle::sealed::program_id(first, f.offset, f.len).unwrap();
+        let hex: String = id.iter().map(|v| format!("{v:02x}")).collect();
+        assert_eq!(hex, "3e6972364aebc1a0090ac1edb3ce4cfd2ff21872d2aef5befd55a6c1a1e3582a");
+        assert_ne!(bundle::sealed::program_id(first, f.offset, f.len - 1), Some(id));
+        assert!(bundle::sealed::program_id(first, f.offset + 1, f.len).is_none());
+        assert!(bundle::sealed::program_id(first, f.offset, u32::MAX).is_none());
+        bundle::sealed::forget("sample");
+        assert!(bundle::sealed::program_id(first, f.offset, f.len).is_none());
+    }
+}

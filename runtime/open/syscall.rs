@@ -477,9 +477,9 @@ impl Runtime {
             248 => {
                 let app = self.apps[i].as_mut().unwrap();
                 let code = a[0] as i32 & 0xff;
-                if let super::sysui::incident::Program::Python(line @ 1..) = app.diagnostic {
+                if let super::sysui::incident::Program::Python { line: line @ 1.., digest } = app.diagnostic {
                     if code != 0 {
-                        let location = super::sysui::incident::Location { digest: app.digest, value: u64::from(line) };
+                        let location = super::sysui::incident::Location { digest, value: u64::from(line) };
                         self.incidents.note(super::sysui::Incident::Python, Some(location));
                     }
                 }
@@ -4114,7 +4114,7 @@ impl Runtime {
             exit_code: None,
             digest: p.digest,
             diagnostic: match p.diagnostic {
-                super::sysui::incident::Program::Python(_) => super::sysui::incident::Program::Python(0),
+                super::sysui::incident::Program::Python { digest, .. } => super::sysui::incident::Program::Python { line: 0, digest },
                 native => native,
             },
             new_hash: p.new_hash,
@@ -4549,7 +4549,7 @@ impl Runtime {
             }
         }
         let diagnostic = |text| super::sysui::incident::Program::identify(
-            text, program == path, program == "/bin/python3", via.is_none() && digest == original_digest);
+            text, program == path, program == "/bin/python3", (via.is_none() && digest == original_digest).then_some(digest));
         let owned_exec: Option<Vec<u8>> = if program == path && owned_first.is_some() {
             owned_first
         } else if self.fs.contents(&program).is_some() {
