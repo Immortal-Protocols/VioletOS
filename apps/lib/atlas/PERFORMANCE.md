@@ -9,6 +9,23 @@ cargo test --release --manifest-path apps/Cargo.toml -p atlas atlas_replay -- --
 cargo test --release --manifest-path apps/Cargo.toml -p atlas how_long_the_ground_takes -- --ignored --nocapture
 ```
 
+## Following a view through Atlas
+
+1. [Maps](src/maps.rs) checks local coverage. [Online](src/online.rs) checks
+   system network consent and suppresses duplicate requests for the same view.
+2. The [worker](src/online/worker.rs) keeps only the newest pending view.
+   Replacing a view closes its reply channel, so a full channel cannot hold
+   the decoder after a pan or focus loss.
+3. The [planner](src/online/plan.rs) ranks visible and supporting tiles.
+   The [source](src/online/source.rs) chooses one revision, consults the
+   [disk cache](src/saved.rs) and dispatches [downloads](src/online/source/downloads.rs).
+   Overlapping transfers can outlive a view. Only the current view can draw.
+4. [Geometry storage](src/online/source/memory.rs) tracks the active view,
+   recent tiles and the budgets for each resolution. The basemap can reach
+   the [raster worker](src/tiles.rs) before street names or pins are decoded.
+5. [Map layers](src/maps/layers.rs) draw the latest accepted data. Measure
+   the individual passes before attributing a slow frame to tile fetching.
+
 ## Repeatable layer measurements
 
 The replay uses the bundled Berlin data and a 720 × 1600 surface. It samples
