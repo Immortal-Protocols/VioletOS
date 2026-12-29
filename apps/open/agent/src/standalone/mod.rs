@@ -1,5 +1,5 @@
 //! Developer trial, entered before any Mac relay, microphone or speaker starts.
-//! Nothing here changes the phone's existing Mac pairing or forwards a queued request.
+//! Existing built-in request handoffs enter this chat; Mac pairing stays unchanged.
 mod auth;
 mod conversation;
 mod app_model;
@@ -355,6 +355,29 @@ impl Page {
         );
         self.keyboard.draw_dark(c, f);
     }
+    /// Reuse the built-in draft/send contract without replacing an unfinished
+    /// draft or an action awaiting approval. The files stay queued while busy.
+    fn receive_handoff_from(&mut self, ask: &str, send: &str) -> Option<bool> {
+        if self.account.is_none() || self.busy != Busy::Idle || self.action.is_some()
+            || !self.draft.trim().is_empty() {
+            return None;
+        }
+        let draft = crate::faceplate::Composer::take_send_from(ask);
+        let immediate = crate::faceplate::Composer::take_send_from(send);
+        // Like paired chat, an explicit send takes precedence over a draft;
+        // consume both so the older draft cannot replay at the next focus.
+        if let Some((request, auto_send)) = immediate.map(|s| (s, true))
+            .or_else(|| draft.map(|s| (s, false))) {
+            self.settings = false;
+            self.draft = request;
+            self.retry = false;
+            self.notice = "";
+            self.offset = 0;
+            Some(auto_send)
+        } else {
+            Some(false)
+        }
+    }
     fn send(&mut self, tx: mpsc::SyncSender<Update>, retry: bool) {
         if self.busy != Busy::Idle || self.settings || self.action.is_some() {
             return;
@@ -540,6 +563,7 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, ow
     let mut canvas = screen.canvas();
     let mut dirty = true;
     let mut down = None;
+    let mut handoff_pending = true;
     let mut focused = violet::fields(&violet::sys("status"))
         .get("focused")
         .is_none_or(|v| v == "1");
@@ -548,6 +572,13 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, ow
             page.update(msg);
             app_models.available(page.account.is_some() && page.busy != Busy::Logout);
             dirty = true;
+        }
+        if focused && handoff_pending {
+            if let Some(auto_send) = page.receive_handoff_from("/tmp/.faceplate-ask", violet::faceplate::AGENT_SEND) {
+                handoff_pending = false;
+                if auto_send { page.send(tx.clone(), false); }
+                dirty = true;
+            }
         }
         let mut wait = Duration::from_millis(if page.busy == Busy::Idle { 250 } else { 36 });
         if focused && !page.settings {
@@ -572,6 +603,7 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool, ow
         };
         if e.focus_gained() {
             focused = true;
+            handoff_pending = true;
             dirty = true;
             continue;
         }
@@ -744,4 +776,49 @@ fn only_resolve_a_unique_home_entry() {
     ] {
         assert_eq!(app(catalog, name), None);
     }
+}
+
+#[test]
+fn builtin_handoffs_preserve_drafts_actions_and_submit_at_most_once() {
+    let root = std::env::temp_dir().join(format!("standalone-handoff-{}", crate::secure::hex(&crate::secure::random::<8>())));
+    std::fs::create_dir(&root).unwrap();
+    let ask = root.join("ask");
+    let send = root.join("send");
+    let a = ask.to_str().unwrap();
+    let b = send.to_str().unwrap();
+    let mut page = Page::new(None, false);
+    std::fs::write(&ask, "open counter").unwrap();
+    assert_eq!(page.receive_handoff_from(a, b), None);
+    assert!(ask.exists());
+    page.account = Some("QA account".into());
+    page.busy = Busy::Reply;
+    assert_eq!(page.receive_handoff_from(a, b), None);
+    page.busy = Busy::Idle;
+    page.action = Some(Action::Open("qaorbit".into(), "Orbit Counter".into()));
+    assert_eq!(page.receive_handoff_from(a, b), None);
+    page.action = None;
+    page.draft = "my unfinished words".into();
+    assert_eq!(page.receive_handoff_from(a, b), None);
+    assert_eq!(page.draft, "my unfinished words");
+    assert!(ask.exists());
+    page.draft.clear();
+    assert_eq!(page.receive_handoff_from(a, b), Some(false));
+    assert_eq!(page.draft, "open counter");
+    assert!(!page.settings);
+    assert!(!ask.exists());
+    page.draft.clear();
+    std::fs::write(&ask, "older draft").unwrap();
+    std::fs::write(&send, " submit this once ").unwrap();
+    assert_eq!(page.receive_handoff_from(a, b), Some(true));
+    assert_eq!(page.draft, "submit this once");
+    assert!(!ask.exists() && !send.exists());
+    page.draft.clear();
+    assert_eq!(page.receive_handoff_from(a, b), Some(false));
+    assert!(page.draft.is_empty());
+    std::fs::write(&send, "x".repeat(4097)).unwrap();
+    std::fs::write(&ask, "valid draft").unwrap();
+    assert_eq!(page.receive_handoff_from(a, b), Some(false));
+    assert_eq!(page.draft, "valid draft");
+    assert!(!send.exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
