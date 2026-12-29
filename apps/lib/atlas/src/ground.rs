@@ -720,6 +720,11 @@ mod tests {
             }],
             ..Ground::default()
         };
+        let ground = std::sync::Arc::new(ground);
+        let mut streamed = Ground { parts: vec![
+            ([-500., -500., 0., 500.], ground.clone()),
+            ([0., -500., 500., 500.], ground.clone()),
+        ], ..Ground::default() };
         let area = Rect::new(240, 560, 480, 800);
         for style in &STYLES {
             let tones = Tones::drawn(style.sheet.as_ref());
@@ -732,6 +737,12 @@ mod tests {
                 }
             }
             assert!(whole.px.iter().eq(pieces.px.iter()), "{}", style.id);
+            for _ in 0..2 {
+                let mut tiled = Canvas::new(480, 800);
+                paint_area(&mut tiled, &streamed, &cam, &tones, area);
+                assert!(whole.px.iter().eq(tiled.px.iter()), "source seam in {}",style.id);
+                streamed.parts.reverse();
+            }
         }
     }
 

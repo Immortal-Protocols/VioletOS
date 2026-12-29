@@ -43,6 +43,7 @@ impl Store {
         };
         for i in 0..SLOTS {
             if let Some(item) = store.header(i) {
+                store.clock = store.clock.max(item.used);
                 store.items.push(item)
             }
         }
@@ -64,7 +65,7 @@ impl Store {
         );
         let revision = it.next()?.to_owned();
         let expires = it.next()?.parse().ok()?;
-        let used = it.next()?.parse().ok()?;
+        let used = it.next()?.parse::<u64>().ok()?.min(i64::MAX as u64);
         Some(Entry {
             slot,
             tile,
@@ -73,6 +74,21 @@ impl Store {
             used,
             size,
         })
+    }
+    // A provider release can change midway through a journey. Choose the
+    // most complete still-usable edition, never mosaic two different dates.
+    pub fn best(&self, tiles: &[Tile]) -> Option<String> {
+        let time = now();
+        let mut counts = std::collections::BTreeMap::new();
+        for entry in &self.items {
+            if time < entry.expires && tiles.contains(&entry.tile) {
+                *counts.entry(&entry.revision).or_insert(0usize) += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(r, _)| r.clone())
     }
     pub fn read(&mut self, tile: Tile, rev: Option<&str>) -> Option<(Vec<u8>, String)> {
         let i = self.items.iter().position(|v| {
@@ -102,7 +118,11 @@ impl Store {
         if data.len() > BODY {
             return Err(std::io::Error::other("tile too large"));
         }
-        let old = self.items.iter().find(|e| e.tile == tile).map(|e| e.slot);
+        let old = self
+            .items
+            .iter()
+            .find(|e| e.tile == tile && e.revision == rev)
+            .map(|e| e.slot);
         while self
             .items
             .iter()
@@ -185,6 +205,11 @@ fn restart_revision_eviction_corruption_and_clear() {
     assert_eq!(store.read(t, None).unwrap().0, b"tile");
     fs::write(store.path(1), b"bad").unwrap();
     assert!(store.read(t, None).is_none());
+    let pair = [Tile(14, 21, 0), Tile(14, 22, 0)];
+    store.put(pair[0], "v2", now() + 600, b"next").unwrap();
+    assert_eq!(store.best(&pair).as_deref(), Some("test"));
+    store.put(pair[1], "v2", now() + 600, b"next").unwrap();
+    assert_eq!(store.best(&pair).as_deref(), Some("v2"));
     assert!(store.clear());
     fs::remove_dir(dir).unwrap();
 }

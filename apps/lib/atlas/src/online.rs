@@ -80,6 +80,7 @@ struct Source {
 impl Source {
     fn get(&mut self, url: &str, limit: usize) -> Option<http::Response> {
         if Instant::now() < self.retry {
+            self.detail = "Connection unavailable";
             return None;
         }
         let limit = limit.min(CAP - self.used);
@@ -114,7 +115,11 @@ impl Source {
             }
         }
         let r = self.get(BASE, 256 << 10)?;
-        let rev = revision(&r.body)?;
+        let Some(rev) = revision(&r.body) else {
+            self.retry = Instant::now() + Duration::from_secs(60);
+            self.detail = "Unsupported map source";
+            return None;
+        };
         self.revision = Some((rev.clone(), Instant::now()));
         Some(rev)
     }
@@ -126,6 +131,7 @@ struct View {
     net: bool,
     style: usize,
 }
+#[derive(Clone)]
 struct Job {
     view: View,
     cam: Camera,
@@ -136,6 +142,7 @@ pub struct Frame {
     pub cache: Option<Cache>,
     pub places: Vec<Place>,
     pub note: String,
+    preview: bool,
 }
 enum Task {
     Load(Job),
@@ -174,7 +181,7 @@ struct Memory {
     parts: Vec<Part>,
 }
 impl Memory {
-    fn load(&mut self, source: &mut Source, job: Job, current: impl Fn() -> bool) -> Option<Frame> {
+    fn load(&mut self, source: &mut Source, mut job: Job, current: impl Fn() -> bool) -> Option<Frame> {
         let View {
             origin, tiles, net, ..
         } = job.view;
@@ -188,6 +195,9 @@ impl Memory {
             None
         };
         let fetching = net && rev.is_some();
+        if !fetching {
+            rev = source.store.best(&tiles);
+        }
         if self
             .key
             .as_ref()
@@ -282,6 +292,20 @@ impl Memory {
         if !current() {
             return None;
         }
+        if fetching && self.parts.len() < tiles.len() {
+            if let Some(other) = source
+                .store
+                .best(&tiles)
+                .filter(|r| Some(r) != rev.as_ref())
+            {
+                job.view.tiles = tiles;
+                let mut saved = job;
+                saved.view.net = false;
+                let mut f = self.load(source, saved, current)?;
+                f.note = format!("Saved coverage  {}", other.get(..8).unwrap_or(""));
+                return Some(f);
+            }
+        }
         let ground = Arc::new(ground);
         let cam = job.cam;
         let cache = if ground.is_empty() {
@@ -312,6 +336,7 @@ impl Memory {
             cache,
             places,
             note: format!("{status}  {date}"),
+            preview: false,
         })
     }
 }
@@ -354,6 +379,7 @@ impl Worker {
                                     Frame {
                                         ground: Arc::default(),
                                         cache: None,
+                                        preview: false,
                                         places: vec![],
                                         note: if ok { "Cache cleared" } else { "Clear failed" }
                                             .into(),
@@ -363,6 +389,19 @@ impl Worker {
                         }
                         Task::Cancel => mem = Memory::default(),
                         Task::Load(job) if current() => {
+                            // Cold start: show the centre without waiting for the
+                            // rest of the viewport. Never replace a warm pan with
+                            // just one tile, or build a new layer per response.
+                            if job.view.net && job.view.tiles.len() > 1 && mem.parts.is_empty() {
+                                let mut centre = job.clone();
+                                centre.view.tiles.truncate(1);
+                                if let Some(mut f) = mem.load(&mut source, centre, current) {
+                                    if current() && !f.ground.is_empty() {
+                                        f.preview = true;
+                                        let _ = done.try_send((id, f));
+                                    }
+                                }
+                            }
                             let result = mem.load(&mut source, job, current);
                             counter.store(source.used, SeqCst);
                             if let Some(frame) = result.filter(|_| current()) {
@@ -398,6 +437,7 @@ impl Drop for Worker {
 pub struct Online {
     worker: Option<Worker>,
     view: Option<View>,
+    refresh: Option<Instant>,
     pub enabled: bool,
     pub panel: bool,
     pub note: String,
@@ -440,7 +480,7 @@ impl Online {
         if self.clearing {
             return;
         }
-        let mut tiles = vector::visible(origin, cam);
+        let tiles = vector::visible(origin, cam);
         let mut key = tiles.clone();
         key.sort();
         let view = View {
@@ -449,15 +489,13 @@ impl Online {
             net: self.enabled,
             style,
         };
-        if self.view.as_ref() == Some(&view) {
+        if self.view.as_ref() == Some(&view) && self.refresh.is_none_or(|t| t > Instant::now()) {
             return;
         }
+        self.refresh = None;
         self.view = Some(view.clone());
         self.submit(Task::Load(Job {
-            view: View {
-                tiles: std::mem::take(&mut tiles),
-                ..view
-            },
+            view: View { tiles, ..view },
             cam,
             tones: Tones::drawn(super::sheets::STYLES[style].sheet.as_ref()),
         }));
@@ -466,8 +504,19 @@ impl Online {
         let worker = self.worker.as_ref()?;
         while let Ok((id, f)) = worker.receive.try_recv() {
             if id == worker.generation.load(SeqCst) {
-                self.waiting = false;
+                self.waiting = f.preview;
                 self.clearing = false;
+                if !f.preview && self.enabled {
+                    let delay = if f.note.starts_with("Saved coverage")
+                        || f.note.starts_with("Connection unavailable")
+                        || f.note.starts_with("Tile unavailable")
+                    {
+                        60
+                    } else {
+                        3600
+                    };
+                    self.refresh = Some(Instant::now() + Duration::from_secs(delay));
+                }
                 self.note = f.note.clone();
                 return Some(f);
             }

@@ -244,6 +244,19 @@ fn inside(x: f32, y: f32, left: f32, top: f32, w: f32, h: f32) -> bool {
     x >= left && x < left + w && y >= top && y < top + h
 }
 
+fn coordinates(query: &str) -> Option<Point> {
+    let (a,b) = query.split_once(',')?;
+    let lat = a.trim().parse().ok()?;
+    let lon = b.trim().parse().ok()?;
+    ((-85.05113..=85.05113).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some(Point { lat, lon })
+}
+
+#[test]
+fn manual_coordinates_are_bounded() {
+    assert_eq!(coordinates("52.37308, 4.89255"),Some(super::online::DAM));
+    for q in ["NaN,2","90,0","0,181","Berlin"] { assert!(coordinates(q).is_none()); }
+}
+
 fn local_ground(origin: Point, cam: Camera, loaded: Option<(f64, f64, f64)>,
                 lookup: impl FnOnce(Point, f64) -> Option<Scene>) -> Option<(Arc<Ground>, f64)> {
     let need = f64::from((WIDTH / 2.0 + 12.0).hypot(BOTTOM - MIDDLE.1 + 12.0)) / cam.z;
@@ -341,6 +354,12 @@ impl Maps {
     /// The handset stands here. The first fix is the origin of the map's ground.
     pub fn stand(&mut self, fix: Point) {
         let Some(origin) = self.origin.filter(|o| distance(*o, fix) < REGION / 2.0) else {
+            if self.online.showing || self.online.waiting {
+                self.online.cancel();
+                self.online.showing = false;
+                self.ground = Arc::default();
+                self.tiles = None;
+            }
             self.origin = Some(fix);
             self.fix = Some(fix);
             self.you = (0.0, 0.0);
@@ -456,8 +475,10 @@ impl Maps {
             }
             self.online.showing = false;
         }
-        self.tiles = None;
-        self.ground = ground;
+        if !self.outside || !self.online.showing {
+            self.tiles = None;
+            self.ground = ground;
+        }
         self.loaded = Some((cam.x, cam.y, reach));
     }
 
@@ -471,7 +492,11 @@ impl Maps {
         }
         let chosen = self.picked.map(|i| self.sites[i].id.clone());
         self.online.showing = !frame.ground.is_empty() || !frame.places.is_empty();
-        self.tiles = frame.cache;
+        let mut cache = frame.cache;
+        if let (Some(next), Some(old)) = (&mut cache, self.tiles.take()) {
+            next.reuse(old, &self.ground, &frame.ground);
+        }
+        self.tiles = cache;
         self.ground = frame.ground;
         self.place(frame.places, origin);
         if let Some(id) = chosen {
@@ -483,9 +508,9 @@ impl Maps {
     }
 
     pub fn status(&self) -> &'static str {
-        if self.online.showing { return ""; }
+        if self.online.showing || (self.manual && !self.ground.is_empty()) { return ""; }
         if self.online.waiting && self.ground.is_empty() { return "Loading map…"; }
-        if self.manual && self.ground.is_empty() { return "Amsterdam · No saved map"; }
+        if self.manual && self.ground.is_empty() { return "No saved map here"; }
         match self.location {
             Location::Denied => "Location access is off",
             Location::Unavailable => "Location unavailable",
@@ -878,11 +903,18 @@ impl Maps {
     }
 
     fn browse_dam(&mut self) {
+        self.browse(super::online::DAM);
+    }
+
+    fn browse(&mut self, point: Point) {
         let enabled = self.online.enabled;
         self.forget();
         self.online.enabled = enabled;
         self.manual = true;
-        self.origin = Some(super::online::DAM);
+        self.origin = Some(point);
+        self.query.clear();
+        let places = self.catalog.iter().filter_map(|db| db.places(point, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
+        self.place(places, point);
         self.you = (0.,0.);
         self.look_at(0.,0.,camera::FIRST);
     }
@@ -999,7 +1031,7 @@ impl Maps {
     pub fn draw_as(&mut self, style: usize) {
         let style = style.min(STYLES.len() - 1);
         if style != self.style {
-            self.tiles = None;
+            if !self.online.showing { self.tiles = None; }
             self.style = style;
             sheets::keep(style);
         }
@@ -1008,7 +1040,7 @@ impl Maps {
     /// Lay the tiles straight into the app surface. An intermediate map would
     /// copy another 720 × 1520 pixels for every movement on the handset.
     fn lay_ground(&mut self, cv: &mut Canvas, cam: &Camera, tones: &Tones) {
-        if self.tiles.is_none() && !self.ground.is_empty() {
+        if !self.online.showing && self.tiles.is_none() && !self.ground.is_empty() {
             if let Some(region) = self.loaded {
                 self.tiles = Cache::new(&self.ground, tones, cam, region);
             }
@@ -1105,7 +1137,7 @@ impl Maps {
 
     /// The scale and whose map this is, just above the tray.
     fn draw_foot(&self, cv: &mut Canvas, cam: &Camera, tones: &Tones) {
-        if self.ground.is_empty() {
+        if self.ground.is_empty() && !self.online.showing {
             return;
         }
         let edge = self.tray_top() - 10.0;
@@ -1145,7 +1177,7 @@ impl Maps {
             f.label(cv, t.readout_sm, &f.fit(t.readout_sm, &place.label(), key - space::S12 - inset), inset, y, b.ink_1);
             let metres = self.away(site);
             let bearing = (site.x - self.you.0).atan2(site.y - self.you.1).to_degrees().rem_euclid(360.0);
-            let facts = if self.manual { format!("{} · {} from Dam Square", place.kind_name(), far(metres)) }
+            let facts = if self.manual { format!("{} · {} from map origin", place.kind_name(), far(metres)) }
                 else { format!("{} · {} · {:.0}° from you", place.kind_name(), far(metres), bearing.round() % 360.0) };
             f.label(cv, t.label, &f.fit(t.label, &facts, key - space::S12 - inset), inset, y + t.readout_sm.line + space::S4, b.ink_2);
             let on = pressed == Some(Hold::Close);
@@ -1169,7 +1201,7 @@ impl Maps {
         fp::plate(cv, fp::bounds(left, y, parts::FULL, field), b.key_well);
         let line_top = y + (field - t.label.line) / 2.0;
         if self.query.is_empty() {
-            f.label(cv, t.label, if self.online.showing { "Search loaded places" } else { "Search the map" }, left + space::S16, line_top, b.ink_4);
+            f.label(cv, t.label, if self.online.showing { "Loaded places or lat, lon" } else { "Search the map or enter lat, lon" }, left + space::S16, line_top, b.ink_4);
         } else {
             f.label(cv, t.label, &f.fit(t.label, &self.query, parts::FULL - space::S16 - field), left + space::S16, line_top, b.ink_1);
             fp::icon(cv, "close", left + parts::FULL - space::S4 - size::CONTROL_SM + (size::CONTROL_SM - size::ICON_XS) / 2.0, y + (field - size::ICON_XS) / 2.0, size::ICON_XS, b.ink_2);
@@ -1229,6 +1261,7 @@ impl Maps {
 
     fn key(&mut self, key: Key) -> bool {
         if key == Key::Go {
+            if let Some(p) = coordinates(&self.query) { self.browse(p); }
             self.typing = false;
             return true;
         }

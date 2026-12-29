@@ -100,6 +100,7 @@ struct Request {
     z: f64,
     area: Rect,
     missing: Vec<Rect>,
+    retained: Vec<Tile>,
 }
 
 impl Request {
@@ -118,7 +119,7 @@ impl Request {
                 }
             }
         }
-        Self { z: cam.z, area, missing }
+        Self { z: cam.z, area, missing, retained: Vec::new() }
     }
 }
 
@@ -166,7 +167,7 @@ impl Cache {
             let mut first = true;
             let mut mask = Mask::new(Rect::new(0, 0, SIDE, SIDE));
             while let Ok(job) = jobs.recv() {
-                let mut layer = Layer { z: job.z, area: job.area, tiles: Vec::new() };
+                let mut layer = Layer { z: job.z, area: job.area, tiles: job.retained };
                 for at in job.missing {
                     // A change of region, sheet, or permission drops the owner.
                     let Some(inks) = client.upgrade() else { return };
@@ -191,6 +192,33 @@ impl Cache {
         let front = Layer { z: cam.z, area, tiles: vec![Tile::paint(area, cam.z, ground, &tones)] };
         let first = Some(Request::new(cam, cam.z, &[]));
         Some(Self { send, receive, first, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None })
+    }
+
+    /// Reuse the old grid under a new streamed view. Only a source tile
+    /// that was added or removed can change its clipped rectangle. Moving
+    /// pixels through the first job leaves the opening frame intact.
+    pub fn reuse(&mut self, old: Cache, before: &Ground, after: &Ground) {
+        let Some(job) = &mut self.first else { return };
+        if old.front.z != job.z || self.tones.sheet != old.tones.sheet || before.parts.is_empty() || after.parts.is_empty() {
+            return;
+        }
+        let k = job.z * f64::from(fp::SCALE);
+        let mut dirty = Vec::new();
+        for (a, b) in [(before, after), (after, before)] {
+            for ([w, s, e, n], part) in &a.parts {
+                if !b.parts.iter().any(|(_, peer)| Arc::ptr_eq(part, peer)) {
+                    dirty.push(Rect::new((w*k).floor() as i32, (-n*k).floor() as i32,
+                                         (e*k).ceil() as i32, (-s*k).ceil() as i32).inset(-2));
+                }
+            }
+        }
+        for tile in old.front.tiles {
+            if dirty.iter().any(|area| area.touches(tile.at)) { continue; }
+            if let Some(i) = job.missing.iter().position(|at| *at == tile.at) {
+                job.missing.swap_remove(i);
+                job.retained.push(tile);
+            }
+        }
     }
 
     pub fn wake(&self) -> Option<Instant> {
@@ -316,6 +344,27 @@ mod tests {
             assert!(Instant::now() < until, "no tile reply");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn new_source_data_repaints_only_the_changed_side() {
+        let _look = crate::worn();
+        let tones = Tones::now();
+        let left = ([-1000., -1000., 0., 1000.], Arc::new(Ground::default()));
+        let right = ([0., -1000., 1000., 1000.], Arc::new(Ground::default()));
+        let before = Arc::new(Ground { parts: vec![left.clone()], ..Ground::default() });
+        let after = Arc::new(Ground { parts: vec![left, right], ..Ground::default() });
+        let cam = Camera { x: 0., y: 0., z: 0.5 };
+        let mut old = Cache::new(&before, &tones, &cam, (0.,0.,1000.)).unwrap();
+        finish(&mut old);
+        let mut next = Cache::new(&after, &tones, &cam, (0.,0.,1000.)).unwrap();
+        next.reuse(old, &before, &after);
+        let job = next.first.as_ref().unwrap();
+        assert!(!job.retained.is_empty() && !job.missing.is_empty());
+        assert!(job.retained.iter().all(|tile| tile.at.x1 < 0));
+        let total = job.retained.len() + job.missing.len();
+        finish(&mut next);
+        assert_eq!(next.front.tiles.len(), total);
     }
 
     #[test]
