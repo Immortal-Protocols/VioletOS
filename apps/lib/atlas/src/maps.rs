@@ -430,7 +430,10 @@ impl Maps {
     }
 
     pub fn poll(&mut self) -> bool {
-        let read = Location::read();
+        self.update_location(Location::read())
+    }
+
+    fn update_location(&mut self, read: Location) -> bool {
         let changed = read != self.location;
         self.location = read;
         if self.manual { return changed; }
@@ -441,8 +444,13 @@ impl Maps {
                     return true;
                 }
             }
-            _ => {
-                if self.fix.is_some() {
+            // The foreground service can report "acquiring" between fixes.
+            // Hide the dot, but keep the camera, tiles and active gesture.
+            Location::Acquiring => {
+                self.fix = None;
+            }
+            Location::Denied | Location::Unavailable => {
+                if self.origin.is_some() {
                     self.forget();
                     return true;
                 }
@@ -1470,6 +1478,7 @@ impl Maps {
                     self.poll();
                     return;
                 }
+                if self.fix.is_none() { return; }
                 fp::feel::haptic("tick");
                 // back to where you are, at the first scale
                 self.fly(self.you.0, self.you.1, camera::FIRST);
@@ -1703,6 +1712,26 @@ mod tests {
         maps.query = "52.37, 4.89".into();
         maps.leave();
         assert!(!maps.online.enabled && maps.origin.is_none() && maps.query.is_empty());
+    }
+
+    #[test]
+    fn acquiring_between_fixes_preserves_the_drag_but_revocation_clears_the_map() {
+        let mut maps = town();
+        maps.location = Location::TestFix(HOME);
+        maps.online.enabled = true;
+        maps.online.showing = true;
+        let now = Instant::now();
+        maps.down(200., 300., now);
+        maps.moved(120., 300., now);
+        let x = maps.camera().x;
+        assert!(maps.update_location(Location::Acquiring));
+        assert!(maps.fix.is_none() && maps.online.showing && maps.dragging_map());
+        assert_eq!(maps.origin, Some(HOME));
+        assert!(maps.update_location(Location::TestFix(HOME)));
+        assert_eq!(maps.camera().x, x);
+        maps.update_location(Location::Acquiring);
+        maps.update_location(Location::Denied);
+        assert!(maps.origin.is_none() && maps.sites.is_empty() && !maps.online.enabled);
     }
 
     #[test]
