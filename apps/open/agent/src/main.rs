@@ -2752,6 +2752,24 @@ fn edge_status(phase: &str, activity: Activity, building: bool) -> Option<(&'sta
     }
 }
 
+#[test]
+fn top_edge_prioritizes_live_voice_and_never_reports_a_build_percentage() {
+    use Activity::*;
+    use violet::top::With::{Dots, Voice};
+    for (phase, activity, building, expected) in [
+        ("connecting", Listening, false, Some(("Connecting", Dots))),
+        ("listening", Listening, false, Some(("Listening", Voice))),
+        ("listening", Thinking, true, Some(("Thinking", Dots))),
+        ("speaking", Speaking, true, Some(("Speaking", Voice))),
+        ("idle", Building, true, Some(("Building", Dots))),
+        ("idle", Building, false, None),
+        ("muted", Listening, false, None),
+        ("unpaired", Speaking, true, None),
+    ] {
+        assert_eq!(edge_status(phase, activity, building), expected);
+    }
+}
+
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");

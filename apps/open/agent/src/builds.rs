@@ -283,6 +283,7 @@ mod tests {
         ].into_iter().enumerate() {
             let n = n as u64 + 1;
             assert_eq!(b.take(&list(n, &[(178, "Focus Timer", stage)])), Some(n));
+            assert_eq!(b.building(t), stage == "building", "{stage}");
             assert_eq!(b.home(t), home, "{stage}");
         }
         assert_eq!(b.label(178, t), Some("Installed on this phone"));
