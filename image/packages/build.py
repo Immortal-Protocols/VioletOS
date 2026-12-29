@@ -445,8 +445,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         if arch != "aarch64" or target != "moto":
             sys.exit("VIOLET_NO_BLUETOOTH=1 is for the 64-bit Moto G Pure image (make moto) only")
         manifest = [item for item in manifest if item["name"] != "bluetooth"]
-    # VIOLET_OPEN_OPT=z builds the Open Runtime for size where it is built for
-    # speed by default (the 64-bit Moto G Pure, below).
+    # The Open Runtime is built for size (z) everywhere: built for speed it is
+    # over its window on the Moto G Pure. VIOLET_OPEN_OPT=s is for comparing.
     open_opt = os.environ.get("VIOLET_OPEN_OPT", "")
     if open_opt not in ("", "s", "z"):
         sys.exit("VIOLET_OPEN_OPT is s (speed and size) or z (size)")
@@ -592,7 +592,6 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "fogona_gpu_rate_diag"] if rate_diag and name in ("gpu", "display") else []),
             f"-Copt-level={open_opt}" if name == "open" and open_opt else
             "-Copt-level=z" if play and name == "gpu" else
-            "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "moto" else
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
             # Preview draws the full handset overlay. Use the same size profile as
             # the Play display to keep the catalog inside the QEMU root window.
