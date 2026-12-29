@@ -68,6 +68,9 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
     v
 }
 fn completed(response: &Value, partial: String) -> Result<Reply> {
+    completed_with_apps(response, partial, &std::fs::read_to_string("/apps/.home").unwrap_or_default())
+}
+fn completed_with_apps(response: &Value, partial: String, catalog: &str) -> Result<Reply> {
     if response["status"] != "completed" {
         return Err(INTERRUPTED);
     }
@@ -86,8 +89,14 @@ fn completed(response: &Value, partial: String) -> Result<Reply> {
                 let name = item["name"].as_str().ok_or(INTERRUPTED)?;
                 let result = match name {
                     "open_app" if action.is_none() => {
-                        action = Some(Reply::Open(auth::field(&args, "app")?.into()));
-                        continue;
+                        let wanted = auth::field(&args, "app")?;
+                        if super::app(catalog, wanted).is_some() {
+                            action = Some(Reply::Open(wanted.into()));
+                            continue;
+                        }
+                        // An unsuccessful lookup is a tool result, so the model
+                        // can inspect the catalog or ask instead of ending the turn.
+                        json!({"error":"No unique exact installed app matched. Use list_apps to inspect names and titles; ask which app if more than one fits."})
                     }
                     "prepare_python_app" if action.is_none() => {
                         action = Some(Reply::Project(projects::Project::from_args(&args)?));
@@ -472,11 +481,30 @@ mod tests {
     fn streamed_items_survive_an_empty_terminal_output() {
         let item = json!({"type":"function_call","namespace":"violet","name":"open_app","call_id":"o1","arguments":"{\"app\":\"Calculator\"}"});
         let s = events(&[item], Some(json!({"status":"completed","output":[]})));
-        assert!(matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Open(name)) if name=="Calculator"));
+        assert!(matches!(stream_with(s.as_bytes(), |_| {}, |o,r,p|completed_with_apps(&o.value(r)?,p,"calc\tCalculator\n")),Ok(Reply::Open(name)) if name=="Calculator"));
         let s = events(&[read_call()], Some(json!({"status":"completed"})));
         assert!(
             matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Read{results,..}) if results.len()==1 && results[0]["call_id"]=="r1")
         );
+    }
+    #[test]
+    fn unmatched_open_returns_tool_feedback_without_an_action() {
+        let reply = json!({"status":"completed","output":[{"type":"function_call","namespace":"violet","name":"open_app","call_id":"open7","arguments":"{\"app\":\"counter\"}"}]});
+        let catalog = "qaorbit\tOrbit Counter\nqacnext\tC Counter One\n";
+        match completed_with_apps(&reply, String::new(), catalog).unwrap() {
+            Reply::Read { output, results } => {
+                assert_eq!(output.len(), 1);
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0]["call_id"], "open7");
+                let feedback: Value = serde_json::from_str(results[0]["output"].as_str().unwrap()).unwrap();
+                assert!(feedback["error"].as_str().unwrap().contains("list_apps"));
+            }
+            _ => panic!("An unresolved name must not become an Open action"),
+        }
+        let duplicate = "one\tCounter\ntwo\tCounter\n";
+        assert!(matches!(completed_with_apps(&reply, String::new(), duplicate), Ok(Reply::Read { .. })));
+        let exact = "one\tCounter\n";
+        assert!(matches!(completed_with_apps(&reply, String::new(), exact), Ok(Reply::Open(name)) if name=="counter"));
     }
     #[test]
     fn duplicate_items_produce_one_tool_result() {
