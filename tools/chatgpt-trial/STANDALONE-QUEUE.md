@@ -5,38 +5,32 @@ Branch: work/phone-git-probe. Only SGL3, direct device tools. Preserve account, 
 
 ## Current state
 
-- Physical SGL3 normal34 RAM build, session 6769364698622 at 0x05100000, signed in. Normal test-prompt mode is off. Orbit qaorbit8/history8; C qacnext7/history7; Rust qarustnext8/history5. Only disposable QA projects changed. Both installed Violet slots untouched; active A and both recorded successful/bootable.
+- Physical SGL3 normal34 RAM build, session 6769364698622 at 0x05100000, signed in. Normal test-prompt mode is off. Orbit qaorbit8/history8; C qacnext7/history9; Rust qarustnext8/history5. Only disposable QA projects changed. Both installed Violet slots untouched; active A and both recorded successful/bootable.
 - Parser, source ownership, Python Git, C and Rust integration committed locally through 10dd84b9. No merge/push. Native Tools package contains verified C/Rust assets, initially provisioned by Mac USB; generated app compile/package/install ran on phone.
 
-## Active order
+## Current remaining work and stop boundaries
 
-| Item | Status and evidence | Next action / blocker |
+All primary Python/C/Rust create/edit/approved-install/launch/touch/save/exact-Git-restore/restart cases are physically proven. Current local source includes303 passing Agent host tests; device is normal34/source d9aa0d08, not a release. The following are individual remaining implementation or qualification gaps, rather than more repeats of those app tests.
+
+| Area | Actual result | Remaining next step / boundary |
 | --- | --- | --- |
-| 1. OS artifact build | Existing A/B owner-signed Try/Keep researched; no OS mod through chat. os-mod-research/README.md | PASSED phone assembly/readback: 39,186,432-byte boot-v4 with Home note, hash matches host reference; no sign/apply/boot. Evidence os-mod-research/artifact-proof. Full source compilation blocked on complete toolchain; proceed native lifecycle. |
-| 2. Native lifecycle | C/Rust create→compile→approve→install→launch/touch physically passed. signed-chat/native-c and native-rust | Extend same-project editing, program/source verification, Git history and exact restore. Host/emulator first; temporary physical app-test boot permitted after host/emulator verification. |
-| 3. Real native projects | Night Gates full Rust and Arrakis/Pluck C previously tool-tested on phone. native-worker and real-apps reports | Reconcile prior evidence, test Cargo/std/multi-file/dependency feasibility and Store source/mod orchestration. Do not count tool-only as chat. |
-| 4. Provisioning/Git | Official Rust download and real command/library Git probes passed; supported ownership fixes documented. Git history now in-process standard objects | Audit clean preinstalled/offline startup, tool updates, capacity/failed downloads and production image gaps. Do not disable Shield. |
-| 5. Chat parity | Python lifecycle, context, sourced searches, Open approval passed; C/Rust creation passed | Audit attachments, controls, cancellation, retries/network behavior, persistence and mic dictation. Work on unblocked items and identify explicit gaps. |
+| First use | User signed in on SGL3; account survives temporary boots. Helper preflight validates locked browser/SDK/initfs artifacts. | Factory versus first-use installer is not implemented/chosen. Fresh compiled flag/pin and blank-data setup need isolated rehearsal. Do not log out the user's phone to simulate it. |
+| Conversation | Completed ordinary text survives restart, scoped by verified account. New chat clears active scope. | Cross-account/refresh/sign-out races are fake-tested; no live account swap. Completed text retention on sign-out is documented. |
+| Search | Actual sourced answer→same app footer; app-request Search, known source and unavailable-page UI checks pass. | Offline cloud turn honestly fails; saved-network rejoin/Retry physically passes. No offline brain. |
+| Targeting/input | Exact app approval and ambiguous Open→clarification→correct follow-up pass; Home and Store Ask drafts arrive correctly. | Existing immediate-send/busy-order permutations are host-tested. Store title-only draft is not exact source provenance. |
+| Lifecycle/history | Python/C/Rust same-ID repeated edits, saved data, exact executable/source restore, temporary reboot, cancel/double approval and failed compile/retry pass. Offline prepared restore/install/launch also passes. | No Preview stage or build Stop/concurrent-follow-up UI. These need explicit separate ownership/UI work. |
+| Failed app | Missing Python module installed, launch failed, reported error→approved exact Git restore preserved count/source. | Error came from QA-only USB diagnostic. No scoped per-owned-launch runtime error reader; proposal is evidence signed-chat/missing-module/RUNTIME-DIAGNOSTICS.md. |
+| Native SDK | Existing std/no_std C/Rust tool package qualified physically. Multi-file and Cargo/local-dependency package/launch proved separately. | Single-source chat worker cannot express Cargo trees/assets. Build scripts/proc macros remain blocked by mutable-code execution policy; do not bypass. |
+| C compatibility | Generic atomic and incbin component proofs pass in isolated emulators, no game rewrites. | Combined package frozen after installer Storage errors before execution. No phone rollout or combined success claim. |
+| Store/private Mod | Existing independent Store works; helper source-proof demonstrates immutable private workspace from a fake provider. | Actual owner-approved provenance handoff, immutable acquisition and multi-file build/history API absent. No chat Store game install/edit/restore proof. |
+| Tool provisioning | Official Rust downloads and old Git command/library probes pass; current history uses in-process Git objects. | Browser251MiB + baseline SDK497.125MiB need normal sealed appstore provisioning, not96MiB initfs; shipping first use/update/rollback not qualified. Stock512MiB QEMU cannot hold both. SDK-only installer error is a separate blocker. |
+| Installed-app model | Real Python Ask/Search/isolation/deny/re-ask/allow works; startup and fake cancellation/race fixtures pass. | In-flight live revocation, export/reimport and paired reconciliation unproven. Native samples intentionally capless. Text/search only; images/schema unsupported. |
+| Attachments/device controls | Exact app Open works; source contracts audited. | Attachment input/tools and other phone controls absent. Do not simulate absent APIs as broken live tests. |
+| Voice | Dictation assessed as a later possible text input. | Live voice/TTS deferred by user; no new live-voice work. |
+| OS modification | Genuine phone image assembly/hash proof, exact installed A/B read-only backups and signing-route audit pass. | Unsigned artifact never applied. Phone signer/chat pipeline, fresh known-good fallback health/shared-data recovery and pre-write clearance remain required. See current OS gate below. |
+| Full rehearsal/performance | Repeated real lifecycle, cold/warm Cargo timings and safe failures measured. | No fresh shipping first-use/full Mac replacement claim; above missing contracts and OS gates remain. No stress test against personal data. |
 
-## Fifteen-capability audit carried forward
-
-| Capability | Coverage | Remaining gap |
-| --- | --- | --- |
-| ChatGPT login | Physical user's own sign-in, survives temp image boots | Browser first-use provisioning, broader accounts; no credential handling |
-| Text conversation | Physical greeting/followup/recent context | Durable transcript/account boundaries |
-| Web search | Physical sourced answers, earlier live route probes | Independent search invocation telemetry/accuracy and search→phone app integration |
-| Create/edit Python apps | Physical counter repeated updates and persisted count | Broader apps/dependencies/error cases |
-| Approved installation | Physical Python/C/Rust, exact native output verification | Broader interrupted install/recovery coverage |
-| Project history | Physical Python three real Git commits, cancel/restore/reboot passed; desktop interoperability host tests | Native lifecycle/history integration |
-| Original protection | Python current source checks; native create-only refuses existing names | Store private fork/source provenance |
-| Native games | C and no_std Rust chat sample passed; full game tool probes exist | Cargo/std/multi-file/assets and real chat game build |
-| Voice input | Prior local Whisper emulator probes | Dictation assessment only; live voice deferred |
-| Spoken replies | Phone audio works separately | Direct-chat TTS integration, deferred |
-| Device actions/controls | Open card works; Calculator absent, Settings cancel and counter Open tested | Shared control tools/app APIs/capability approvals |
-| Store/modding | Independent Store works | Model source acquisition, private fork and original isolation, native history |
-| Installed-app model calls | Existing paired protocol exists | Direct-account per-app routing/scope |
-| OS development | Existing updater supports owner Try/Keep/Go Back on dedicated Play A/B | Phone build pipeline, provenance, signing/UI integration; no apply tests authorized |
-| Publication/memory/continuity | Network available, source/Git durable, Mac pairing retained | Separate GitHub auth (no publication authorized), durable chat, Mac/phone ownership reconciliation |
+Historical milestone sections below retain chronology. Their earlier WIP descriptions are superseded by this current table and the final normal34 evidence.
 
 ## Milestone ledger
 
@@ -71,6 +65,8 @@ Use the actual signed-in Violet UI with the Mac companion unavailable. Distingui
 Continue with the next feasible item after each milestone. Update evidence here and report actual user decisions promptly. Do not wait on a blocked stage when other checks remain.
 
 ## OS installation/recovery stage — not cleared for writes
+
+Current normal34 clarification: exact A/B identity/backups are complete (os-mod-research/READINESS.md and slot-image-identities.json). A security1 is active, B security19 is distinct, both successful/bootable. Neither installed image includes the current standalone Agent. RAM update-storage refusal is the intended image-stamp gate. Owner key-ID3 carries its own public key and uses physical per-manifest approval; no production key is needed. Fresh installed fallback health and shared-data backup/compatibility remain unqualified. The historical checklist below is a plan, not permission for writes; identity/backup portions have been completed read-only.
 
 The phone-built note artifact is unsigned, has not booted, and is not an installation candidate. The initial kernel/services template was host-built. No owner signature, signed-in OS tool, candidate qualification, exact fallback-image identification or shared-data backup/recovery validation exists for this candidate.
 
@@ -149,7 +145,7 @@ Current action: build-only artifact evidence is complete; all installation gates
 
 - OS read-only inventory completed. Dedicated Violet data ownership; UFS bootLUN1; flags unchanged Aactive/bothsuccessful/bothbootable. Both96MiB boot partitions backed up without private-data reads. Valid self-hashed A security1/payload19,017,728B SHA c96e98d5...63e2dd; B security19/payload18,956,288B SHA a419bed3...113568. From installed A, OTA would replace distinct B19. Exact normal32 restored healthy session6731777883815. Public receipt os-mod-research/slot-image-identities.json; full readiness report updated. Fresh installed-fallback boot and signature/build integration remain unproven; no slot writes.
 
-## Completion-case status after normal32
+## Completion-case status (updated through normal34)
 
 | Check | Result | Concrete remaining work |
 | --- | --- | --- |
