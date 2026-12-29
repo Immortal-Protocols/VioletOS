@@ -1,0 +1,94 @@
+# Profiling Atlas
+
+Run these commands from the repository root. Normal builds have no profiling
+timers or counters. The replay is opt-in and adds no QEMU boot to CI.
+
+```sh
+cargo test --manifest-path apps/Cargo.toml -p atlas
+cargo test --release --manifest-path apps/Cargo.toml -p atlas atlas_replay -- --ignored --nocapture
+cargo test --release --manifest-path apps/Cargo.toml -p atlas how_long_the_ground_takes -- --ignored --nocapture
+```
+
+## Repeatable layer measurements
+
+The replay uses the bundled Berlin data and a 720 × 1600 surface. It samples
+a 3 km eastward pan, a zoom from 0.24 to 3.2 logical pixels per metre and
+the flight home at 60 samples per second. A second zoom covers the denser centre. A warm-up pass precedes the timed
+pass. Compare p50, p95 and maximum microseconds for each gesture and layer on
+the same host, build profile and fixture. The advance phase includes grouping.
+Vectors measure full vector painting, bypassing cached tile compositing.
+The replay deliberately excludes network, background scheduling, display and
+frame pacing. Use the second benchmark for the five styles.
+
+## Instrumented runs
+
+Enable Cargo feature `atlas/atlas-perf` when building Maps, or add
+`--features atlas-perf` before the host test filter when testing Atlas.
+The feature logs aggregate counts, elapsed microseconds and peaks at the
+end of a burst of motion. Counters contain no coordinates, tile IDs or labels.
+Read worker totals over several bursts because sampling can straddle a job.
+Durations overlap across threads and nested stages. Do not sum them.
+
+- Source planning and availability live in `online/plan.rs`. MEMORY_HIT
+  counts retained detail, DISK includes decompression, DECODE parses the
+  base geometry and WAIT_DOWNLOAD includes waiting for a worker reply.
+- RASTER measures individual grid cells. ALLOCATE and REUSE count
+  worker buffer requests. DEFER counts frames where a fade still holds
+  cells needed by a paint request. TRIM times individual releases after
+  idle, including opening frames and excess wide images. It excludes
+  cache teardown.
+- BASEMAP, LABELS, POINTS and LOCATION are separate passes in
+  `maps/layers.rs`. DRAW includes those passes and app controls.
+- INTERVAL measures consecutive motion submissions after presentation.
+  PRESENT includes the display call. For a stall, compare against the
+  framebuffer sequence and runtime memory activity before assigning CPU cost.
+
+## Keeping frames responsive
+
+- Maps sends at most one location request at a time. READ_FIX measures
+  service time off the UI thread. Discarding the reader on focus loss
+  also discards its reply channel. The next session starts a new reader.
+- The raster worker checks for foreground work between cells. A new
+  frame can request an immediate yield. During motion the worker gets
+  half the time left after the last update, draw and present, clamped
+  to 2–8 ms between yields. This is a cooperative time slice, not a
+  deadline for an individual cell. Idle raster work runs unrestricted.
+  RASTER_YIELD measures elapsed time across the yield itself.
+- SKIP_COVERED counts frames where an opaque previous scale covers
+  some or all of the new grid. Intermediate blend weights still sample
+  both. Compare clipped output with the full-overdraw reference test.
+- On the first disk hit, the source worker reserves up to 2 MiB plus
+  the header for compressed input and 2 MiB for checked zlib output.
+  Reads borrow those buffers until the next decode. They are separate
+  from the pixel budget and the on-disk cache. Check a first flight after
+  boot separately from repeated flights that reuse decoded geometry.
+
+## Stress check
+
+In the AArch64 emulator use the Dam test fix (52.37308, 4.89255), warm the
+map, pan east three times by 240 logical pixels at 0.24, then double-tap
+until the scale reads 20 m. Press Locate. Repeat with ten CPU workers for
+seven seconds starting half a second before pressing. Record the guest
+frame sequence and video, noting cache state and any skipped samples.
+Measure only moving frames, excluding the stationary end of the recording.
+Check edges, detail at arrival, pin transitions, and the next gesture after
+idle trimming. Compare to an uninstrumented build and validate on both
+phones before treating emulator measurements as handset performance.
+
+## Pixel storage
+
+The grid budget covers three 5 × 8 grids (120 cells, 30 MiB of pixels)
+across the visible scale, previous scale, transitions, worker and spare
+cells together. Nothing is preallocated. The UI admits one replacement
+job at a time. If fades still own too many cells, the UI keeps drawing
+and retries with the latest view when a fade advances. Returned cells
+precede new paint requests on the worker queue and are reused first.
+This avoids freeing a burst of pixel allocations in the shared runtime.
+
+Opening frames, wide images, masks and decoded geometry are separate.
+WIDE_ALLOCATE and WIDE_REUSE refer to the image, not its mask. The worker
+waits for a quiet two-second interval, then releases at most one buffer
+per 100 ms. Jobs interrupt the wait. A frame even without a job restarts
+the grace period at the next check. One wide spare and the wide mask
+count toward the warm reserve of about 10 MiB. The pool is discarded
+with its cache.

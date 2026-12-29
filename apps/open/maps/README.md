@@ -1,27 +1,65 @@
 # Maps
 
-Atlas draws the five native sheets. It opens the owner's `/data/lastbook-map.vmap` first, then the image's `/etc/lastbook-map.vmap`. A local read with shapes wins. Where both reads miss, Maps tries online and saved tiles. Existing archives do not define reliable coverage polygons, so partial edges may be incomplete.
+Atlas draws all five native map styles. Maps looks for shapes in the owner's
+`/data/lastbook-map.vmap` first and the bundled `/etc/lastbook-map.vmap` second.
+If neither provides shapes, it looks for saved or online vector tiles. A local
+archive can have incomplete edges because it lacks a reliable coverage polygon.
 
-## Browse beyond an installed map
+## Beyond an installed map
 
-VioletOS asks for network access separately from location when a built-in app declares both. Maps checks the system answer before contacting [OpenFreeMap](https://openfreemap.org/). Allowing access loads missing areas automatically. Denying it leaves installed maps and valid cached tiles available. Change the answer in Settings under Privacy.
+Maps starts at the current fix. To browse manually, enter latitude and longitude
+separated by a comma and press Search (for example 52.37308, 4.89255). Tap
+Locate to resume positioning. Pan, double-tap to zoom and use the pen to
+change styles. Search uses loaded places. Choosing a destination can hand it
+to Compass. Compass cannot read the tile cache or use the network.
 
-The provider and CDN can infer the viewed area from tile URLs and receive your IP address. All connections, including tethered links, count. See [privacy](https://openfreemap.org/privacy/) and [terms](https://openfreemap.org/tos/).
+VioletOS asks separately for network access when a built-in app declares both
+location and network capabilities. Maps checks the system answer before
+contacting [OpenFreeMap](https://openfreemap.org/). Allowing access loads
+missing areas automatically. Denying it leaves installed maps and valid saved
+tiles available. Change the answer in Settings under Privacy.
 
-With a fix, start where you are. To browse manually enter latitude and longitude separated by a comma and press Search (for example 52.37308, 4.89255). Tap Locate to resume positioning. Pan, double-tap to zoom and use the pen to change sheets. Place search runs over currently loaded data. Choose one place to guide to it in Compass. Compass cannot read the tile cache or use the network.
+The provider and CDN receive the IP address and can infer the viewed area
+from tile requests. This includes coarse coverage near the viewport and
+along long camera moves. See the provider's [privacy notice](https://openfreemap.org/privacy/)
+and [terms](https://openfreemap.org/tos/).
 
-Leaving the foreground stops new requests. A transfer already underway may finish. A pan can reuse an in-flight tile that still intersects the new view. Superseded frames are discarded.
+## Loading and limits
 
-## Resource limits and freshness
+Maps reads the versioned HTTPS template from [TileJSON](https://tiles.openfreemap.org/planet).
+It selects visible XYZ tiles up to zoom 14 and scales the same geometry above
+that zoom. A broad view can load overview tiles first. At street scale, detail
+takes priority over warming adjacent coarse coverage. The app can reuse an
+in-flight tile after a pan. It cancels obsolete transfers and rejects stale
+frames. Leaving the foreground stops new requests. A request already in
+progress may finish.
 
-The app requests visible XYZ tiles only, centre first, with up to four concurrent downloads. For wider views it first requests lower-resolution tiles covering that view. These add some data on a cold load and keep major features visible during sweeps as street detail arrives. It checks the provider's [TileJSON](https://tiles.openfreemap.org/planet) for the versioned HTTPS template. Above z14 Atlas scales the same geometry. The visible view has an 8 MiB decoded tile budget. Recently visible tiles can use the rest of a shared 16 MiB budget for decoded geometry and encoded annotations. The app remembers the last 64 size estimates to skip tiles that would exceed the active budget. A change of data revision, source zoom or projection origin clears this history.
-
-Pixel storage, in-flight work and the displayed scene use additional memory. The painter reuses up to 16 retired 256 × 256 pixel buffers (4 MiB) and frees the excess off the UI thread during grid updates.
-
-The process budgets 32 MiB for response bodies, reserving each tile’s maximum size before dispatch and accounting for received bytes on completion. This is separate from network billing, which includes protocol overhead and retries. The disk cache holds up to 48 compressed responses and 32 MiB plus a temporary replacement. Storage can fill earlier. Reuse depends on cache directives and available space. Old revisions can be used offline while valid. This is best-effort reuse of visited areas. There is no bulk download or guaranteed region pinning.
+- Up to four downloads can run at once. The source reserves each tile's
+  maximum body size against a 32 MiB session budget before dispatch. This
+  is separate from network billing, which includes protocol overhead and retries.
+- The private disk cache holds up to 48 compressed responses and 32 MiB,
+  plus a temporary replacement. Storage can fill earlier. Offline reuse
+  depends on expiry, cache directives and available space. Old revisions
+  can be used while valid. There is no bulk download or region pinning.
+- Visible detail has an 8 MiB limit within a 12 MiB detail cache. Coarse
+  geometry has a separate 4 MiB limit. Decoded street names and places,
+  displayed snapshots, in-flight work and pixel buffers use additional memory.
+- A single raster worker reuses up to 120 grid cells (30 MiB of pixels
+  across all scales and transitions). After motion it gradually reduces
+  spare storage toward 10 MiB. See [Atlas profiling](../../lib/atlas/PERFORMANCE.md)
+  for buffer accounting and the repeatable 3 km flight.
 
 ## Validation
 
-From `apps/` run `cargo test -p atlas -p maps -p compass`. From the repository root run `tests/integration/run.sh maps_keeps` for the real manifests and storage policy. The optional ignored `dam_sample` test reads six decompressed PBF files from `ATLAS_SAMPLE` named `8414-5383.pbf` through `8415-5385.pbf`. No test contacts the provider.
+From `apps/` run `cargo test -p atlas -p maps -p compass`. From the repository
+root run `tests/integration/run.sh maps_keeps` for the real manifests and
+storage policy. The optional ignored `dam_sample` test reads six decompressed
+PBF files from `ATLAS_SAMPLE` named `8414-5383.pbf` through `8415-5385.pbf`.
+No test needs to contact the provider.
 
-On both AArch64 Moto boards compare a 30-second pan and zoom trace against the pixel-cache baseline. Include offline Berlin, cold and saved Amsterdam, a pan across tile edges, a sheet change, a dropped link, revocation, backgrounding and an offline restart. Record first useful frame, p95 frame interval, peak memory and bytes used. The targets are 33 ms p95, no 100 ms input stalls and stable memory across ten repeats.
+On both AArch64 Moto boards compare a 30-second pan and zoom trace against
+the pixel-cache baseline. Include offline Berlin, cold and saved Amsterdam,
+a pan across tile edges, a style change, a dropped link, revocation,
+backgrounding and an offline restart. Record first useful frame, p95 frame
+interval, peak memory and bytes used. The targets are 33 ms p95, no 100 ms
+input stalls and stable memory across ten repeats.
