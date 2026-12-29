@@ -106,3 +106,6 @@ Normal33 additional actual failure case: missing-module update to disposable qao
 Built-in handoff adapterd9aa0d08 now passes303 Agent host tests and actual normal34 Home Ask→draft→manual Send→fresh Git result8→approved Open Orbit Counter→saved8. Existing completed QA text and exact restore survived reboot. Immediate-send and busy/draft/approval ordering are host fixtures only; Store source fetching/import is still absent. Recovery artifact build/recovery-normal34, boot8bba5026...e81381. No permanent OS writes.
 
 Store detail Ask was physically checked too: its title-only informational request enters the same standalone draft, without auto-submission. It was cleared without sending/installing. This is input-route parity, not trusted source provenance or a functioning Store Mod import.
+
+### Normal34 offline/reconnect physical closure
+Prepared exact C Git restore/install/launch passed with Wi-Fi disconnected and saved count7 retained. Fresh cloud request failed honestly; saved-network rejoin plus one Retry succeeded. Original exact C ELF/source restored, count7 retained and fresh history readback9 (two expected restores only). Account, other apps and network settings preserved. This does not supply an offline brain. Evidence signed-chat/offline/README.md.
