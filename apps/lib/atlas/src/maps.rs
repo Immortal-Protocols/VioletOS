@@ -240,6 +240,32 @@ fn inside(x: f32, y: f32, left: f32, top: f32, w: f32, h: f32) -> bool {
     x >= left && x < left + w && y >= top && y < top + h
 }
 
+fn local_ground(origin: Point, cam: Camera, loaded: Option<(f64, f64, f64)>,
+                lookup: impl FnOnce(Point, f64) -> Option<Scene>) -> Option<(Arc<Ground>, f64)> {
+    let need = f64::from((WIDTH / 2.0 + 12.0).hypot(BOTTOM - MIDDLE.1 + 12.0)) / cam.z;
+    if loaded.is_some_and(|(x, y, reach)| (cam.x - x).hypot(cam.y - y) + need <= reach) {
+        return None;
+    }
+    let reach = (need * 1.6).clamp(1200.0, 9000.0).max(need);
+    let centre = moved(origin, cam.x, cam.y);
+    let ground = lookup(centre, reach).map(|s| Arc::new(Ground::of(&s, origin))).unwrap_or_default();
+    Some((ground, reach))
+}
+
+#[test]
+fn local_lookup_follows_camera_only_beyond_loaded_radius() {
+    let origin = Point { lat: 52.37308, lon: 4.89255 };
+    let db = Atlas::open(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap"))).unwrap();
+    let mut cam = Camera { x: 0., y: 0., z: camera::FIRST };
+    let (ground, reach) = local_ground(origin, cam, None, |p, r| Some(db.around(p, r).unwrap())).unwrap();
+    assert!(ground.is_empty());
+    let loaded = Some((0., 0., reach));
+    cam.x = 5.;
+    assert!(local_ground(origin, cam, loaded, |_, _| panic!()).is_none());
+    cam.x = reach;
+    assert!(local_ground(origin, cam, loaded, |p, _| { assert!(p.lon > origin.lon); None }).is_some());
+}
+
 impl Maps {
     pub fn new() -> Self {
         let catalog = ["/data/lastbook-map.vmap", "/etc/lastbook-map.vmap"].iter().filter_map(|p| Atlas::open(Path::new(p)).ok()).collect();
@@ -392,20 +418,11 @@ impl Maps {
     fn load(&mut self) {
         let Some(origin) = self.origin else { return };
         let cam = self.camera();
-        let need = f64::from((WIDTH / 2.0 + 12.0).hypot(BOTTOM - MIDDLE.1 + 12.0)) / cam.z;
-        if self.loaded.is_some_and(|(x, y, reach)| (cam.x - x).hypot(cam.y - y) + need <= reach) {
-            return;
-        }
-        let reach = (need * 1.6).clamp(1200.0, 9000.0).max(need);
-        let centre = moved(origin, cam.x, cam.y);
+        let Some((ground, reach)) = local_ground(origin, cam, self.loaded, |centre, reach| {
+            self.catalog.iter().filter_map(|db| db.around(centre, reach).ok()).find(|scene| !scene.shapes.is_empty())
+        }) else { return };
         self.tiles = None;
-        self.ground = self
-            .catalog
-            .iter()
-            .filter_map(|db| db.around(centre, reach).ok())
-            .find(|scene| !scene.shapes.is_empty())
-            .map(|scene| Arc::new(Ground::of(&scene, origin)))
-            .unwrap_or_default();
+        self.ground = ground;
         self.loaded = Some((cam.x, cam.y, reach));
     }
 
