@@ -185,9 +185,15 @@ class TurnRouteTests(ConductorCase):
         for action, name in [("open_app", "store"), ("remove_app", "sample")]:
             c.handset_action(action, {"name": name}, SOL)
             c.bridge.call.assert_called_with(action, {"name": name}, timeout=20)
-        c.start_phone = Mock(return_value=types.SimpleNamespace(status="failed", result="offline"))
+        c.start_phone = Mock(return_value=types.SimpleNamespace(id=45, status="failed", result="offline"))
         self.assertFalse(c.handset_action("phone_task", {"name": "sample", "goal": "read"}, SOL)["ok"])
         c.start_phone.assert_called_once_with("sample", "read", route=SOL)
+        self.assertIn((c.conversation, 45), c._reported_tasks)
+        c.start_phone.return_value = types.SimpleNamespace(id=46, status="running", result="")
+        with patch("violet_voice.conductor.time") as clock:
+            clock.monotonic.side_effect = [0, 46]
+            self.assertFalse(c.handset_action("phone_task", {"name": "sample", "goal": "read"}, SOL)["ok"])
+        self.assertNotIn((c.conversation, 46), c._reported_tasks)
         c.phone_control = False
         c.bridge.call.reset_mock()
         self.assertFalse(c.handset_action("list_apps", {}, SOL)["ok"])

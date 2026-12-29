@@ -506,10 +506,18 @@ class VioletConductor(CodexConductor):
         if action != "phone_task":
             return self._conversation_tool(action, {"name": package})[0]
         task = self.start_phone(package, args["goal"], route=route)
+        # Typed chat owns the answer while it waits. Hand reporting back to
+        # the worker only if the task outlives this synchronous tool call.
+        key = (self.conversation, task.id)
+        with self._lock:
+            self._reported_tasks.add(key)
         deadline = time.monotonic() + 45
         while task.status == "running" and time.monotonic() < deadline:
             time.sleep(0.2)
-        return {"ok": task.status == "done", "status": task.status, "result": task.result}
+        with self._lock:
+            if task.status == "running":
+                self._reported_tasks.discard(key)
+            return {"ok": task.status == "done", "status": task.status, "result": task.result}
 
     # ------------------------------------------------------------- tools
     def _conversation_tool(self, name, a, page=None, call_id=None, route=None, caller=None):
