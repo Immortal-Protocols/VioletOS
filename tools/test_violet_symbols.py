@@ -164,6 +164,32 @@ class ArchiveTests(unittest.TestCase):
                     vs.archive(key, self.elf, meta, root=self.root)
         self.assertEqual(vs.read_entry(self.root, key)[1].read_bytes(), first)
 
+    def test_only_source_line_changed_produces_a_distinct_app_id(self):
+        # Keep machine code fixed while a mapped line moves in the same file.
+        header = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00"
+        self.elf.write_bytes(header + b"code")
+        def copy(args, check):
+            if args[1] == "--only-keep-debug":
+                args[-1].write_bytes(b".debug_line\0private/path:" + line)
+            elif args[1] == "--remove-section=.symtab":
+                args[-1].write_bytes(args[-2].read_bytes())
+            else:
+                self.assertEqual(args[1], "--strip-all")
+                self.assertTrue(args[2].startswith("--add-section=.violet.id="))
+                marker = Path(args[2].split("=", 2)[2]).read_bytes()
+                self.assertEqual(len(marker), 32)
+                args[-1].write_bytes(args[-2].read_bytes() + marker)
+        ids = []
+        with patch.object(vs, "llvm_tool", return_value="llvm-objcopy"), patch.object(vs.subprocess, "run", copy):
+            for line in (b"1", b"4", b"1"):
+                app, key = vs.split_elf(self.elf, "aarch64", "app", root=self.root)
+                self.assertNotIn(b"private/path", app)
+                self.assertEqual(key, "app-" + hashlib.sha256(app).hexdigest())
+                self.assertTrue(vs.read_entry(self.root, key)[1].read_bytes().endswith(b":" + line))
+                ids.append(key)
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertEqual(ids[0], ids[2])
+
     def test_wrong_architecture_before_using_host_tools(self):
         self.elf.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00")
         with self.assertRaisesRegex(ValueError, "architecture"):

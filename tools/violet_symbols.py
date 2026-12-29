@@ -55,17 +55,23 @@ def private_dir(root):
     return root
 
 
+def debug_map_digest(path, scratch):
+    # The same machine code can refer to new source lines. Bind this mapping
+    # to the app, independent of ThinLTO's unstable private symbol suffixes.
+    subprocess.run([llvm_tool("llvm-objcopy"), "--remove-section=.symtab",
+                    "--remove-section=.strtab", path, scratch], check=True)
+    return digest(scratch)
+
+
 def same_app_symbols(left, right, stage):
     """ThinLTO may change private .llvm.<hash> suffixes on an identical relink.
     Require every DWARF byte to match and compare the complete multiset of
     symbol addresses, sizes, types and names with just those suffixes removed.
     """
     def identity(path, name):
-        debug = stage / name
-        subprocess.run([llvm_tool("llvm-objcopy"), "--remove-section=.symtab",
-                        "--remove-section=.strtab", path, debug], check=True)
+        mapping = debug_map_digest(path, stage / name)
         rows = subprocess.check_output([llvm_tool("llvm-nm"), "-anS", path]).splitlines()
-        return digest(debug), sorted(re.sub(rb"\.llvm\.[0-9]+$", b"", row) for row in rows)
+        return mapping, sorted(re.sub(rb"\.llvm\.[0-9]+$", b"", row) for row in rows)
 
     return identity(left, "old") == identity(right, "new")
 
@@ -185,10 +191,16 @@ def split_elf(elf, arch, kind, *, root, strip="--strip-all"):
         clean = Path(tmp) / "image"
         debug = Path(tmp) / "symbols"
         copy = llvm_tool("llvm-objcopy")
-        subprocess.run([copy, strip, elf, clean], check=True)
         subprocess.run([copy, "--only-keep-debug", elf, debug], check=True)
         if b".debug_line\0" not in debug.read_bytes():
             raise ValueError(f"{elf.name}: missing line tables")
+        options = []
+        if kind == "app":
+            # Non-allocated ELF section. No paths, source, DWARF or loaded bytes.
+            marker = Path(tmp) / "map-id"
+            marker.write_bytes(bytes.fromhex(debug_map_digest(debug, Path(tmp) / "map")))
+            options = ["--add-section=.violet.id=" + str(marker)]
+        subprocess.run([copy, strip, *options, elf, clean], check=True)
         data = clean.read_bytes()
         key = kind + "-" + hashlib.sha256(data).hexdigest()
         # Only debug sections may go into the archive. Neither the app nor its

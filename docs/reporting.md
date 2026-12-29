@@ -76,7 +76,8 @@ and `VIOLET_RELEASE=1` OS builds retain private symbols on the builder.
 Set `VIOLET_SYMBOL_DIR` to enable them on developer builds. The default is
 `~/.violet-symbols`, restricted to the owner (0700). Keep supported release
 artifacts on encrypted storage accessible only to release maintainers.
-There is no cloud archive or automatic backup. [SDK builders](../tools/agent_build.py)
+Use separate directories for distinct releases if the same package has
+different symbols. There is no cloud archive or automatic backup. [SDK builders](../tools/agent_build.py)
 default to `$WORK/target/.violet-symbols`. Third-party authors keep their own
 files and point `VIOLET_SYMBOL_DIR` there for lookups.
 
@@ -92,8 +93,10 @@ python3 tools/violet_symbols.py python "$ID" "$LINE"
 python3 tools/violet_symbols.py js "$BUNDLE_SHA256" "$LINE" "$COLUMN"
 ```
 
-- **ARM apps** — Rust and C use detached ELF line tables. The ID is the
-  stripped program SHA-256 before the manifest, or the verified executable
+- **ARM apps** — Rust, C and supported Go builds use detached ELF line tables.
+  A non-loaded `.violet.id` digest distinguishes identical instructions with
+  different source lines. The ID is the stripped program SHA-256 before
+  the manifest, or the verified executable
   chunk ID for [installed bundles](../runtime/open/bundle.rs). The runtime
   subtracts the load bias only for a PC inside the main executable. Never
   guess the location of a library or JIT fault.
