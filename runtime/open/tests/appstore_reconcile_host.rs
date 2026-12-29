@@ -774,6 +774,20 @@ fn a_deleted_apps_place_is_the_last_that_is_given_away() {
     put(&mut store, &mut fs, &mut medium, "one", &program(9)).unwrap();
     assert!(store.bring_back(&mut fs, &mut medium, "one").is_err());
     assert_eq!(mounted(&fs, &mut medium, "one"), program(9));
+
+    // an active upload that reserved the deleted app's sectors must block undo even when the on-disk bytes still match
+    let (mut medium, mut fs, mut store) = plain(160);
+    put(&mut store, &mut fs, &mut medium, "one", &program(1)).unwrap();
+    put(&mut store, &mut fs, &mut medium, "two", &program(2)).unwrap();
+    put(&mut store, &mut fs, &mut medium, "three", &program(3)).unwrap();
+    assert!(store.keep("one").is_some());
+    store.remove(&mut fs, &mut medium, "one").unwrap();
+    let incoming = wrapped(&program(1));
+    assert!(!store
+        .push_bundle_chunk(&mut fs, &mut medium, "four", "Four", 0, &incoming[..512], 0)
+        .unwrap());
+    assert!(store.bring_back(&mut fs, &mut medium, "one").is_err());
+    assert!(!store.has("one"));
 }
 
 /// The power goes while the directory is written: without the app, or with it again. It is there or it is not, and whole.

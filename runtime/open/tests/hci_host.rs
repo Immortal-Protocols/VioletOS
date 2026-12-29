@@ -973,3 +973,29 @@ fn a_classic_link_has_an_owner_and_its_own_credits() {
     b.from_controller(&ev(0x05, &[0, 11, 0, 8]));
     assert_eq!(b.write(host, &acl(11, &[5])), Err(Refusal::Denied));
 }
+
+#[test]
+fn early_classic_cancel_before_command_status_is_accepted() {
+    let mut b = Bench::new(8);
+    let host = open(&mut b, 0, true);
+    let addr = [1, 2, 3, 4, 5, 6];
+    let create = cmd(0x0405, &[1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+    let cancel = cmd(0x0408, &addr);
+
+    b.ctl.silent = true;
+    b.write(host, &create).unwrap();
+    b.write(host, &cancel).unwrap();
+    assert!(b.read(host).is_empty(), "early BR_CANCEL must be queued, not refused");
+    assert_eq!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0405));
+
+    // Controller acknowledges BR_CREATE: queued BR_CANCEL is sent next.
+    b.from_controller(&ev(0x0f, &[0, 1, 0x05, 0x04]));
+    assert_eq!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0408));
+    b.from_controller(&ev(0x0e, &[1, 0x08, 0x04, 0, 1, 2, 3, 4, 5, 6]));
+    assert_eq!(answers(&mut b, host), [(0x0405, 0), (0x0408, 0)]);
+
+    // Paging state is clear, so a new BR_CREATE is accepted.
+    b.ctl.silent = false;
+    b.write(host, &create).unwrap();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
+}

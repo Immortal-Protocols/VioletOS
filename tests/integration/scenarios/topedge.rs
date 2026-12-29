@@ -489,3 +489,12 @@ fn milk_a_breath_and_a_part_of_a_row() {
     haze.reads(&Flat { px: &grey, w: W }, (8, 1));
     assert!(!haze.ready());
 }
+
+#[test]
+fn bye_news_keeps_distinct_keys() {
+    let mut news = News::default();
+    news.add("bye app1".into());
+    news.add("bye app2".into());
+    news.add("bye app1".into());
+    assert_eq!(news.take(), "bye app2\nbye app1\n");
+}

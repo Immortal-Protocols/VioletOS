@@ -822,6 +822,15 @@ impl Store {
         if self.entries.len() >= ENTRIES {
             return Err("too many installed apps");
         }
+        let kept_end = entry.first + entry.len.div_ceil(512);
+        let overlaps = |a: u32, sectors: u32| sectors != 0 && entry.first < a + sectors && a < kept_end;
+        if overlaps(self.table.0, self.table.1)
+            || self.entries.iter().any(|e| overlaps(e.first, e.len.div_ceil(512)))
+            || self.upload.as_ref().is_some_and(|u| overlaps(u.first, u.total_len.div_ceil(512)))
+        {
+            self.kept = None;
+            return Err(GONE);
+        }
         let back = if entry.bundle {
             let mut head = Vec::new();
             if !m.read(entry.first, 1, &mut head) { return Err(GONE); }
