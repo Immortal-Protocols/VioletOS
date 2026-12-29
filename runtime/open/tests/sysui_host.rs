@@ -816,56 +816,26 @@ fn installs_over_the_cable_need_usb_access() {
     }
 }
 
-/// What an app's own page agrees to about the system, and how long the cable's last touch counts.
 #[test]
-fn the_cable_does_not_agree_to_an_install() {
-    use sysui::{needs_a_hand, CableTouches, CABLE_TOUCH_NS};
+fn raw_usb_commands_are_distinct_from_ui_taps() {
+    use sysui::direct_usb_blocked;
     // Settings and Home both install an official update from one tap, keep the system being
     // tried and go back to the one before. (The Agent's systems wait for Display's own question.)
     for line in ["update hand", "update manifest", "update ask", "update ask try", "update keep", "update back"] {
-        assert!(needs_a_hand(line, false) && !needs_a_hand(line, true), "{line}");
+        assert!(direct_usb_blocked(line, false) && !direct_usb_blocked(line, true), "{line}");
     }
     for line in ["meter allow", "meter revoke", "set agent.cmd home7:offer_accept", "set agent.cmd home7:offer_try"] {
-        assert!(needs_a_hand(line, false) && needs_a_hand(line, true), "{line}");
+        assert!(direct_usb_blocked(line, false) && direct_usb_blocked(line, true), "{line}");
     }
     // (back-apply only follows the person's yes to Display)
     for line in ["update info", "update answer", "update can-back", "update back-apply", "update", "set agent.cmd home7:talk", "set agent.cmd offer_accept", "set other x:offer_accept", "get agent.cmd", ""] {
-        assert!(!needs_a_hand(line, false), "{line}");
+        assert!(!direct_usb_blocked(line, false), "{line}");
     }
-    let mut t = CableTouches::default();
-    t.seen(0, 5);
-    assert!(!t.recent(5));
-    t.seen(2, 100);
-    t.seen(2, 100 + CABLE_TOUCH_NS / 2);
-    assert!(t.recent(100) && t.recent(99 + CABLE_TOUCH_NS) && !t.recent(100 + CABLE_TOUCH_NS));
-    assert_eq!([100, 99 + CABLE_TOUCH_NS, 100 + CABLE_TOUCH_NS].map(|now| t.wait(now)), [60, 1, 0]);
-    t.seen(0, 1000 + CABLE_TOUCH_NS); // another generation of the page
-    assert!(t.recent(1000 + CABLE_TOUCH_NS));
 }
 
 #[test]
-fn usb_tap_ordinary_app_offer_allowlist_and_agent_offer_authority() {
-    use sysui::{is_ordinary_app_offer, may, usb_tap_may_accept_app_offer, Caller};
-
-    for ok in ["app|ready|0|Timer", "app|building|40|Timer", "app|failed|0|Timer"] {
-        assert!(is_ordinary_app_offer(Some(ok)), "{ok}");
-    }
-    for no in [
-        "app|installing|20|Timer",
-        "os|ready|0|My~system",
-        "os_full|ready|0|My~system",
-        "os_overlay|ready|0|Blue~Home",
-        "mixed|ready|0|Combo",
-        "unknown|ready|0|Mystery",
-        "-",
-        "",
-        "app|ready|101|Timer",
-        "app|ready|0|-",
-    ] {
-        assert!(!is_ordinary_app_offer(Some(no)), "{no}");
-    }
-    assert!(!is_ordinary_app_offer(None));
-
+fn agent_offer_authority() {
+    use sysui::{may, Caller};
     let home_front = Caller { front: true, system: true, opener: true, home: true, ..Caller::default() };
     let settings_front = Caller { front: true, system: true, settings: true, ..Caller::default() };
     let agent = Caller { system: true, opener: true, ..Caller::default() };
@@ -878,32 +848,7 @@ fn usb_tap_ordinary_app_offer_allowlist_and_agent_offer_authority() {
         assert_eq!(may("set", Some("agent.offer"), &other), Err("error not allowed\n"));
     }
 
-    // Ordinary app offer accept from Home in front with USB access ON is allowed immediately.
-    assert!(usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &home_front, true, Some("app|ready|0|Timer")));
-    // USB access OFF, direct USB caller, non-Home, background, locked, or covered: all denied.
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &home_front, false, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { usb: true, ..home_front }, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &settings_front, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &third_party, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { front: false, ..home_front }, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { locked: true, ..home_front }, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { covered: true, ..home_front }, true, Some("app|ready|0|Timer")));
-    // Non-ordinary offers, offer_try, OS updates, meter, and malformed tokens: all denied.
-    for (line, offer) in [
-        ("set agent.cmd home1:offer_try", Some("app|ready|0|Timer")),
-        ("set agent.cmd :offer_accept", Some("app|ready|0|Timer")),
-        ("set agent.cmd home1:offer_accept extra", Some("app|ready|0|Timer")),
-        ("update manifest", Some("app|ready|0|Timer")),
-        ("update keep", Some("app|ready|0|Timer")),
-        ("update back", Some("app|ready|0|Timer")),
-        ("meter allow", Some("app|ready|0|Timer")),
-        ("set agent.cmd home1:offer_accept", Some("os|ready|0|My~system")),
-        ("set agent.cmd home1:offer_accept", Some("mixed|ready|0|Combo")),
-        ("set agent.cmd home1:offer_accept", Some("unknown|ready|0|Mystery")),
-        ("set agent.cmd home1:offer_accept", None),
-    ] {
-        assert!(!usb_tap_may_accept_app_offer(line, &home_front, true, offer), "{line} / {offer:?}");
-    }
+
 }
 
 #[test]
@@ -930,7 +875,7 @@ fn only_an_explicit_on_phone_action_can_inspect_or_clear_details() {
     let owner = Caller { settings: true, system: true, front: true, ..Default::default() };
     for arg in ["details", "clear"] {
         assert!(may("incident", Some(arg), &owner).is_ok());
-        assert!(needs_a_hand(&format!("incident {arg}"), false));
+        assert!(direct_usb_blocked(&format!("incident {arg}"), false));
         for denied in [
             Caller { settings: false, ..owner }, Caller { locked: true, ..owner },
             Caller { front: false, ..owner }, Caller { covered: true, ..owner },

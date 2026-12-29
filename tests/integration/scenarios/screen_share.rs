@@ -86,6 +86,7 @@ fn assert_standing_capture(w: &mut World, agent: usize, pairing: &str, expected_
 fn new_pairing_is_on_by_default_and_captures_whole_display_across_surfaces() {
     let (mut w, agent) = phone();
     let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("auto-internet off"), "ok");
     w.present(settings, GREEN);
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
     assert_eq!(w.app(settings).sys("screen-access on"), "error pair first");

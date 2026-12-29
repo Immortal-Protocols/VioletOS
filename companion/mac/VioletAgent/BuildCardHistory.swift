@@ -858,7 +858,6 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
         guard path == scratch.path || roots.contains(where: { path.hasPrefix($0.standardizedFileURL.path + "/") }),
               !folder.pathComponents.contains("project-edits"),
               !folder.pathComponents.contains("source-restores"),
-              !path.hasPrefix(scratch.appendingPathComponent("projects").path + "/"),
               let candidate = freshCandidate(in: folder, package: package, title: title) else { return nil }
         let source = BuildCardSource(language: candidate.language, package: package)
         let app = folder.appendingPathComponent(source.directory)

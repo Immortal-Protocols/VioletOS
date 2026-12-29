@@ -622,7 +622,11 @@ fn apps(st: &Status) -> Vec<P> {
     let mut group = |name: &str, rows: Vec<P>| if !rows.is_empty() { out.push(label(name)); out.extend(rows) };
     group("Stopped", st.frozen.iter().map(|name| Piece::Row(Row::new(titled(st, name)).sign(sign_of(name, &titled(st, name))).end(End::Pill("Let it run")).act(Act::Release(name.clone())))).collect());
     group(NOT_ON_HOME, away(st).map(|a| Piece::Row(Row::new(a.title.clone()).key(format!("away {}", a.name)).sign(sign_of(&a.name, &a.title)).end(End::Pill("Put on Home")).act(Act::OnHome(a.name.clone(), true)))).collect());
-    group(MAY_USE, uses(st));
+    let mut permissions = uses(st);
+    if let Some(on) = st.auto_internet {
+        permissions.insert(0, switch("Allow internet automatically", on, Act::AutoInternet(!on)));
+    }
+    group(MAY_USE, permissions);
     let there = |all: &[Installed]| -> Vec<P> { all.iter().map(|a| Piece::Row(one(a))).collect() };
     let none = st.installed.is_empty().then(|| key("Make an app", Front::Ring, Fill::Full, Act::Build));
     group("Yours", there(&st.installed).into_iter().chain(none).collect());

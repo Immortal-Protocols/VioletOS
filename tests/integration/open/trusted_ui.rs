@@ -50,9 +50,6 @@ pub struct State {
     pub answers: u32,
     pub system: sysui::SystemAsk,
     pub usb_asking: bool,
-    pub cable: sysui::CableTouches,
-    /// Word 56 of the install control page: the touches the USB worker took.
-    pub cable_sent: u32,
     /// For the diary: the time (seconds since 1970) when the phone started, once a network has said it, the charge, and
     /// whether a Mac is paired.
     pub wall: Option<i64>,
@@ -61,7 +58,7 @@ pub struct State {
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default(), usb_asking: false, cable: sysui::CableTouches::default(), cable_sent: 0, wall: None, charge: None, paired: None }
+    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default(), usb_asking: false, wall: None, charge: None, paired: None }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -138,7 +135,7 @@ pub fn ask_system(by: &str, what: sysui::System) -> u32 {
     }
     r.op
 }
-/// trusted_ui.rs `usb_access`, `ask_usb` and `cable_touched`.
+/// trusted_ui.rs `usb_access`, `ask_usb`.
 pub fn usb_access() -> bool {
     with(|s| s.word & ST_USB != 0)
 }
@@ -155,15 +152,6 @@ fn ask_usb() -> &'static str {
         INVALID => "error no storage\n",
         _ => "error not now\n",
     }
-}
-fn cable_touched(now: u64) -> bool {
-    cable_wait(now) != 0
-}
-fn cable_wait(now: u64) -> u64 {
-    with(|s| {
-        s.cable.seen(s.cable_sent, now);
-        s.cable.wait(now)
-    })
 }
 pub fn system_ask<R>(f: impl FnOnce(&mut sysui::SystemAsk) -> R) -> R {
     with(|s| f(&mut s.system))
@@ -398,12 +386,8 @@ impl Runtime {
         let caller = self.caller(i);
         sysui::may(verb, w.next(), &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::INSTALLER);
-        let offer = self.setting("agent.offer");
-        if sysui::needs_a_hand(line, agent)
-            && (caller.usb || cable_touched(clock::now_ns()))
-            && !sysui::usb_tap_may_accept_app_offer(line, &caller, usb_access(), offer.as_deref())
-        {
-            crate::log!("trusted ui: refused: the last touch came from the cable");
+        if caller.usb && sysui::direct_usb_blocked(line, agent) {
+            crate::log!("trusted ui: refused: direct USB command");
             return Err("error touch the phone\n");
         }
         Ok(())
@@ -463,7 +447,7 @@ impl Runtime {
                 }
                 ok(r.op == OK)
             }
-            ("usb", None) => format!("on={} busy={} here=1 wait={}\n", usb_access() as u8, with(|s| s.usb_asking) as u8, cable_wait(clock::now_ns())),
+            ("usb", None) => format!("on={} busy={} here=1 wait=0\n", usb_access() as u8, with(|s| s.usb_asking) as u8),
             ("usb", Some("on")) => String::from(ask_usb()),
             ("usb", Some("off")) => String::from(if call(Message::new(EXECUTE, SCREEN_USB, 0)).op == OK { "ok\n" } else { "error not saved\n" }),
             ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),

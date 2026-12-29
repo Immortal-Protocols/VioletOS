@@ -1938,27 +1938,10 @@ impl Agent {
         if self.os_install.is_some() || self.os_restart_waits() {
             return;
         }
-        let Some((ordinary_app, offer_id, raw_kind)) = self
-            .staged_offer
-            .as_ref()
-            .filter(|o| !matches!(o.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back"))
-            .map(|o| (o.is_ordinary_app(), o.offer_id.clone(), o.raw_kind.clone()))
-        else {
-            return;
-        };
-        // `offer_accept` is shared across ordinary app installs and OS/mixed/unknown offers:
-        // validate the actual pending offer kind at consumption so a cable touch window can
-        // only ever accept an ordinary app offer while existing USB access is enabled.
-        let usb = violet::fields(&(self.sys_hook)("usb"));
-        let cable_wait = usb.get("wait").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        let usb_on = usb.get("on").is_some_and(|v| v == "1");
-        if cable_wait > 0 && (as_try || !ordinary_app || !usb_on) {
-            println!("agent: refused {} for {offer_id} ({raw_kind}) during cable touch window (usb_on={usb_on})", if as_try { "offer_try" } else { "offer_accept" });
+        let Some(offer) = self.staged_offer.as_mut() else { return };
+        if matches!(offer.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back") {
             return;
         }
-        let Some(offer) = self.staged_offer.as_mut() else {
-            return;
-        };
         // The owner chose already, and the Mac builds it: that choice stands. (Any app in front can
         // write `agent.cmd`, and would turn a try into an install.)
         if offer.raw_kind == "os_full" && offer.accepted && offer.state == "building" {
@@ -4336,24 +4319,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn offer_accept_validates_actual_pending_kind_at_consumption() {
+    fn offers_do_not_consult_the_last_usb_touch() {
         use serde_json::json;
-        use std::sync::{Arc, Mutex};
-
-        let usb_reply = Arc::new(Mutex::new(String::from("on=1 busy=0 here=1 wait=45\n")));
         let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
-        {
-            let usb_reply = usb_reply.clone();
-            a.sys_hook = Box::new(move |cmd| {
-                if cmd == "usb" {
-                    usb_reply.lock().unwrap().clone()
-                } else {
-                    String::from("ok\n")
-                }
-            });
-        }
-
-        // Ordinary app offer: allowed immediately during cable touch window when USB access is ON.
+        a.sys_hook = Box::new(|cmd| {
+            assert_ne!(cmd, "usb");
+            String::from("ok\n")
+        });
         a.on_json(json!({"t": "staged_offer", "offer_id": "app-1", "kind": "app", "target_name": "timer", "title": "Timer"}));
         let _ = drain_json(&rx, &mut mac_s);
         assert!(a.staged_offer.as_ref().unwrap().is_ordinary_app());
@@ -4364,48 +4336,6 @@ pub(crate) mod tests {
         let msgs = drain_json(&rx, &mut mac_s);
         assert!(msgs.iter().any(|m| m["t"] == "accept_offer" && m["offer_id"] == "app-1"));
 
-        // USB access OFF during cable touch window: even ordinary app offer is refused at consumption.
-        *usb_reply.lock().unwrap() = String::from("on=0 busy=0 here=1 wait=45\n");
-        a.on_json(json!({"t": "staged_offer", "offer_id": "app-2", "kind": "app", "target_name": "timer", "title": "Timer"}));
-        let _ = drain_json(&rx, &mut mac_s);
-        a.handle_agent_cmd("offer_accept");
-        assert!(!a.staged_offer.as_ref().unwrap().accepted);
-        assert_eq!(a.staged_offer.as_ref().unwrap().state, "ready");
-        assert!(drain_json(&rx, &mut mac_s).is_empty());
-
-        // USB access ON during cable touch window: offer_try is always refused.
-        *usb_reply.lock().unwrap() = String::from("on=1 busy=0 here=1 wait=45\n");
-        a.handle_agent_cmd("offer_try");
-        assert!(!a.staged_offer.as_ref().unwrap().accepted);
-        assert!(drain_json(&rx, &mut mac_s).is_empty());
-
-        // OS, mixed, unknown, missing-kind, and restart-requiring offers:
-        // never treated as ordinary apps, always publish "os|...", and always refused during cable touch window.
-        let protected = [
-            json!({"t": "staged_offer", "offer_id": "os-1", "kind": "os", "title": "OS Build"}),
-            json!({"t": "staged_offer", "offer_id": "ov-1", "kind": "os_overlay", "target_name": "home", "title": "Overlay"}),
-            json!({"t": "staged_offer", "offer_id": "full-1", "kind": "os_full", "title": "Full OS"}),
-            json!({"t": "staged_offer", "offer_id": "mix-1", "kind": "mixed", "title": "Mixed"}),
-            json!({"t": "staged_offer", "offer_id": "unk-1", "kind": "unknown", "title": "Unknown"}),
-            json!({"t": "staged_offer", "offer_id": "none-1", "title": "No Kind"}),
-            json!({"t": "staged_offer", "offer_id": "app-r", "kind": "app", "requires_restart": true, "title": "Restart App"}),
-        ];
-        for offer in protected {
-            // Simulate a race where an ordinary app offer was present first, then replaced before consumption.
-            a.on_json(json!({"t": "staged_offer", "offer_id": "app-pre", "kind": "app", "title": "Timer"}));
-            let _ = drain_json(&rx, &mut mac_s);
-            a.on_json(offer.clone());
-            let _ = drain_json(&rx, &mut mac_s);
-            let cur = a.staged_offer.as_ref().unwrap();
-            assert!(!cur.is_ordinary_app(), "{offer}");
-            assert!(a.offer_pub.as_deref().unwrap().starts_with("os|"), "{offer}: {:?}", a.offer_pub);
-            a.handle_agent_cmd("offer_accept");
-            assert!(!a.staged_offer.as_ref().unwrap().accepted, "must refuse during cable touch window: {offer}");
-            assert!(drain_json(&rx, &mut mac_s).is_empty(), "must not send accept_offer: {offer}");
-        }
-
-        // Once the 60s cable touch window expires (wait=0), accepting the pending OS offer succeeds.
-        *usb_reply.lock().unwrap() = String::from("on=1 busy=0 here=1 wait=0\n");
         a.on_json(json!({"t": "staged_offer", "offer_id": "ov-ok", "kind": "os_overlay", "target_name": "home", "title": "Overlay"}));
         let _ = drain_json(&rx, &mut mac_s);
         a.handle_agent_cmd("offer_accept");

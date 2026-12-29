@@ -199,6 +199,8 @@ fn an_image_apps_prompt_says_why_in_its_manifests_words() {
 #[test]
 fn installed_clients_consent_to_network_access_independently() {
     let mut w = phone();
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     for (name, allow) in [("sketchfeed", true), ("scorekeeper", false)] {
         w.install(name, "caps: net\n");
         let app = w.open_app(name);

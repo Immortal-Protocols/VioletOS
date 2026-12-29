@@ -375,6 +375,7 @@ pub struct Status {
     /// Every application's answers to the system's questions (Settings › Privacy), read while
     /// that page is open; None while the system has not said.
     pub consents: Option<Vec<Consent>>,
+    pub auto_internet: Option<bool>,
     /// Runtime memory report (Settings › Memory), read only while that page is open.
     pub memory: Option<super::memory::Report>,
     /// Who was turned on again here and will be asked the next time: the application, and for what.

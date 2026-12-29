@@ -1715,6 +1715,12 @@ final class HostModel: ObservableObject {
     }
 
     private func wirePlaces() {
+        MacChat.shared.phoneAction = { [weak self] peer, action, arguments, reply in
+            guard let phone = self?.physicalTenant, phone.phone?.key == peer else {
+                return reply(["ok": false, "reason": "The requesting phone is no longer selected."])
+            }
+            phone.chatAction(action, arguments: arguments, reply: reply)
+        }
         MacChat.shared.places = MacChat.Places(
             facts: { [weak self] asker in self?.buildPlaceFacts(asker) ?? BuildPlace.Facts() },
             isHandset: { [weak self] key in self?.saved.phones.contains { $0.key == key && !$0.isEmulator } ?? false },

@@ -1109,6 +1109,7 @@ impl Runtime {
                 }
                 out
             }
+            "auto-internet" => self.auto_internet(i, words.next()),
             "passcode" | "usb" | "lock" | "consent" | "notify" | "notifications" => self.ui_sys(i, verb, line),
             // device.rs: "shield-agent" is off unless the Mac link is on;
             // guard.rs `shield_link_sys` (the Sentinel's link is not here).

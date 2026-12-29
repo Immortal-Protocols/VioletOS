@@ -5178,6 +5178,13 @@ final class AgentModel: ObservableObject {
     // MARK: voice tool calls for the phone
 
     /// open_app, list_apps, remove_app from the conversation, answered from the phone.
+    func chatAction(_ action: String, arguments: [String: Any], reply: @escaping ([String: Any]) -> Void) {
+        guard online, backendKind == .codex, let worker = agent as? VoiceAgent, worker.ready else {
+            return reply(["ok": false, "reason": "Phone controls are offline."])
+        }
+        worker.chatAction(action, arguments: arguments, reply: reply)
+    }
+
     private func call(_ id: Int, _ name: String, _ args: [String: Any]) {
         let worker = agent
         let answer: ([String: Any]) -> Void = { [weak self, weak worker] result in
@@ -5284,20 +5291,21 @@ final class AgentModel: ObservableObject {
         guard online else { return answer(["ok": false, "reason": "The phone is offline."]) }
         switch name {
         case "list_apps":
+            guard let peer = phone?.key else { return answer(["ok": false, "reason": "No paired phone."]) }
             let turn = currentVoiceTurn
-            let listRequest = appLists.append(peer: phone?.key) { [weak self, weak worker] o in
-                guard let self, let worker, self.agent === worker else { return }
-                let apps = (o["apps"] as? [[String: Any]] ?? []).filter { ($0["name"] as? String) != "python" }
-                if let turn, self.foregroundEdit?.request.turn == turn {
-                    self.foregroundEdit?.listed = Set(apps.compactMap { $0["name"] as? String })
+            Task { @MainActor in
+                guard await self.refreshInventory(for: peer) else {
+                    return answer(["ok": false, "reason": "Phone inventory unavailable."])
                 }
-                answer(["ok": true, "apps": apps.map { ["name": $0["name"] ?? "", "title": $0["title"] ?? "",
-                                                         "kilobytes": ($0["bytes"] as? Int ?? 0) / 1024] },
-                        "free_kilobytes": (o["free"] as? Int ?? 0) / 1024, "python_installed": o["python"] as? Bool ?? false])
-            }
-            link.send(["t": "apps"])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-                self?.appLists.remove(listRequest)?(["apps": [], "free": 0])
+                let apps = self.phoneApps.filter { $0.name != "agent" }
+                if let turn, self.foregroundEdit?.request.turn == turn {
+                    self.foregroundEdit?.listed = Set(apps.filter { !$0.builtIn }.map(\.name))
+                }
+                answer(["ok": true, "apps": apps.map { app -> [String: Any] in
+                    ["name": app.name, "title": app.builtIn ? PhoneAppCatalog.displayLabel(for: app) : app.title,
+                     "builtIn": app.builtIn, "kilobytes": (app.bytes ?? 0) / 1024]
+                }, "free_kilobytes": (self.phoneAppsFreeBytes ?? 0) / 1024,
+                   "python_installed": self.phoneAppsPythonInstalled ?? false])
             }
         case "remove_app":
             let app = args["name"] as? String ?? ""
@@ -6321,6 +6329,13 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    @MainActor private func refreshInventory(for peer: String) async -> Bool {
+        await VoiceInventoryRefresh.wait(peer: peer, state: {
+            .init(peer: self.phone?.key, selectedPeer: self.phone?.isEmulator == true ? self.phone?.key : self.host.physicalPhone?.key, online: self.online,
+                  live: self.phoneAppsSyncedLive, revision: self.phoneAppsSyncRevision)
+        }, refresh: { self.refreshPhoneApps(fresh: true) })
+    }
+
     func refreshPhoneApps(fresh: Bool = false) {
         guard online else { return }
         if fresh, let pending = phoneAppsRefreshRequests {
@@ -6681,10 +6696,7 @@ extension AgentModel {
             guard let front = await self.voiceObservation("front", peer: peer) else {
                 self.voiceDiagnostic(.foreground, .unavailable); return nil
             }
-            guard await VoiceInventoryRefresh.wait(peer: peer, state: {
-                .init(peer: self.phone?.key, selectedPeer: self.host.physicalPhone?.key, online: self.online,
-                      live: self.phoneAppsSyncedLive, revision: self.phoneAppsSyncRevision)
-            }, refresh: { self.refreshPhoneApps(fresh: true) }) else {
+            guard await self.refreshInventory(for: peer) else {
                 self.voiceDiagnostic(.inventory, .unavailable); return nil
             }
             let apps = self.phoneApps

@@ -2160,9 +2160,6 @@ impl Runtime {
             if line.starts_with("frames") || line.starts_with("bench ") || line.starts_with("set ") || line.starts_with("get ") || line.starts_with("bt ") || line == "installed" || line == "memory"
                 || line.starts_with("power") || line == "wakelocks" {
                 // The trusted UI knows it is the cable, not the app in front.
-                if line.starts_with("bench ") {
-                    trusted_ui::cable_touch(sys::now_ns());
-                }
                 trusted_ui::set_usb(true);
                 // "memory" over the cable is every app's, whatever app is in front.
                 let answer = if line == "memory" { self.lifecycle_report(None) + "\n" } else { self.system(self.foreground.unwrap_or(0), line) };
