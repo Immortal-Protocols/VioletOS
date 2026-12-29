@@ -15,7 +15,9 @@ Version 1 supports standalone Rust 2021 app repositories with a root
 `Cargo.toml`, a single `src/main.rs` binary and only `violet.workspace = true`
 under dependencies. Use a lowercase package name and a numeric x.y.z version.
 Put source and embedded assets under `src/`. Include `manifest.txt` at the root
-when requesting capabilities. The builder uses the SDK’s locked dependencies.
+when requesting capabilities or setting the minimum API level. If you specify
+`min-api: N`, use the same number in the [release descriptor](#apps-that-need-a-newer-system).
+The builder uses the SDK’s locked dependencies.
 It rejects build scripts, custom Cargo configuration and injected backend URLs.
 Python, VBDL and other project layouts remain eligible for ordinary publication.
 

@@ -336,6 +336,13 @@ class Manifests(unittest.TestCase):
             self.assertNotIn('"/tmp/locomo', src)
             self.assertIn('"/tmp/.locomo.', src)
 
+    def test_min_api(self):
+        self.assertEqual(build_initfs.read_manifest("min-api : 2 # future API\ncaps: net", "app"),
+                         ["min-api: 2", "caps: net"])
+        for value in ("", "two", "-1", "1,2", "4294967296", "1\nmin-api: 2"):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                build_initfs.read_manifest("min-api: " + value, "app")
+
     def test_envelope(self):
         blob = build_initfs.envelope("caps: net camera # scans codes\n", b"#!/bin/python3\n")
         self.assertTrue(blob.startswith(b"#!/bin/python3\n") and blob.endswith(b"VMF1"))

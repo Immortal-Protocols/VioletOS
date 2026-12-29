@@ -100,7 +100,7 @@ class Rebuild(unittest.TestCase):
             app, out = Path(tmp) / "demo", Path(tmp) / "out"
             (app / "src").mkdir(parents=True)
             (app / "src/main.rs").write_text("fn main() {}")
-            (app / "manifest.txt").write_text("caps: net\nwhy: Download weather\n")
+            (app / "manifest.txt").write_text("min-api: 1\ncaps: net\nwhy: Download weather\n")
             (app / "Cargo.toml").write_text('[package]\nname="demo"\nversion="1.0.0"\n'
                                            'edition="2021"\n[dependencies]\nviolet.workspace=true\n')
             b.git(app, "init", "-q")
@@ -111,7 +111,7 @@ class Rebuild(unittest.TestCase):
             self.info = json.loads((out / b.MANIFEST).read_bytes())
             self.program = (out / self.info["artifact"]).read_bytes()
             self.assertTrue(self.program.endswith(b"VMF1"))
-            self.assertIn(b"caps: net", self.program[-64:])
+            self.assertIn(b"min-api: 1\ncaps: net", self.program[-64:])
             self.commit = b.git(app, "rev-parse", "HEAD").decode().strip()
             self.source = b.git(app, "archive", "--format=zip", "--prefix=demo-tag/", self.commit)
             with patch.object(b, "bounded", self.fetch):
