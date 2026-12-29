@@ -28,9 +28,10 @@ jobs:
           persist-credentials: false
       - name: Install build tools
         run: |
+          rustup toolchain install 1.91.1 --profile minimal --target armv7a-none-eabi --target aarch64-unknown-none &
           sudo apt-get update
           sudo apt-get install -y device-tree-compiler libxml2-utils ninja-build python3-venv
-          rustup toolchain install 1.91.1 --profile minimal --target armv7a-none-eabi --target aarch64-unknown-none
+          wait $!
           rustup override set 1.91.1
       - name: Fingerprint Rust toolchain
         id: toolchain
@@ -77,12 +78,14 @@ jobs:
           persist-credentials: false
       - name: Install build and emulator tools
         run: |
+          rustup toolchain install 1.91.1 --profile minimal --target aarch64-unknown-none --target aarch64-unknown-linux-musl &
+          rust=$!
           brew install dtc ninja qemu
           if [[ ! -f "$ANDROID_HOME/ndk/$NDK_VERSION/source.properties" ]]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
           fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          rustup toolchain install 1.91.1 --profile minimal --target aarch64-unknown-none --target aarch64-unknown-linux-musl
+          wait "$rust"
           rustup override set 1.91.1
       - name: Fingerprint Mac toolchain and build env
         id: envkey
