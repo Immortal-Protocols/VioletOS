@@ -784,10 +784,13 @@ n = everything().count("screen on")
 power()
 until("the power key turns the screen off", lambda: "screen off" in everything()[start:], 15)
 time.sleep(0.3)
+# From here on: as the screen goes off, a frame may be dropped. Runtime has taken the open apps
+# from the front by then, and the Open Runtime says "screen off" once no second press has come.
+off = len(everything())
 power()
 until("the power key turns the screen on", lambda: everything().count("screen on") > n, 15)
 time.sleep(0.5)
-if "whole frame of the app in front dropped" in everything()[start:]:
+if "whole frame of the app in front dropped" in everything()[off:]:
     fail("waking dropped the whole frame of the app in front")
 if px(360, 700) != 0xfff3f2ed:
     fail(f"Settings is not whole after the screen came on ({px(360, 700):#x} below the band)")
