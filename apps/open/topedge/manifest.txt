@@ -1,4 +1,4 @@
 # What the phone's top edge may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
-# system: a message opens the application it is of. wifi-admin: the Wi-Fi key of what is pulled down leaves the network
-# and joins it again. audio-out: the volume, and the sound at the end of a timer (src/phone.rs, src/edge.rs).
-caps: system wifi-admin audio-out
+# system: open an application from a message and switch the radios from Control Center.
+# audio-out: the volume and the sound at the end of a timer (src/phone.rs, src/edge.rs).
+caps: system audio-out

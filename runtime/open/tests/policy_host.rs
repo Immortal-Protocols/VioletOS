@@ -262,6 +262,8 @@ fn devices_and_commands() {
     }
     assert_eq!(sys_cap("wifi join 3 abcd"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("wifi leave"), Some(Cap::WifiAdmin));
+    assert_eq!(sys_cap("radios wifi off"), Some(Cap::System));
+    assert_eq!(sys_cap("radios bluetooth on"), Some(Cap::System));
     assert_eq!(sys_cap("wifi forget"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("relay on 1234"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("relay off"), Some(Cap::WifiAdmin));
@@ -495,6 +497,9 @@ fn built_in_manifests_grant_what_the_apps_use() {
         assert!(agent.has(c), "{:?}", c);
     }
     assert!(!agent.has(Cap::WifiAdmin) && !home.has(Cap::WifiAdmin));
+    let edge = m(include_str!("../../../apps/open/topedge/manifest.txt"));
+    assert!(edge.has(Cap::System) && !edge.has(Cap::WifiAdmin));
+    assert_eq!(path_rule("topedge", &edge, "/data/.wifi-power", true), Err(ENOENT));
     assert!(m(include_str!("../../../apps/open/bitchat/manifest.txt")).has(Cap::Hci));
     assert_eq!(m(include_str!("../../../apps/open/music/manifest.txt")).caps, Cap::Net.bit() | Cap::AudioOut.bit());
     assert_eq!(m(include_str!("../../../apps/open/ladybird/manifest.txt")).caps, Cap::Net.bit() | Cap::AudioOut.bit());

@@ -479,6 +479,22 @@ fn battery_details_are_only_for_settings_while_visible() {
 }
 
 #[test]
+fn only_the_uncovered_top_edge_may_switch_radios() {
+    let edge = Caller { system: true, edge: true, ..Default::default() };
+    for arg in [None, Some("wifi"), Some("bluetooth")] {
+        assert!(may("radios", arg, &edge).is_ok());
+        for caller in [
+            Caller { edge: false, front: true, ..edge },
+            Caller { usb: true, ..edge },
+            Caller { locked: true, ..edge },
+            Caller { covered: true, ..edge },
+        ] {
+            assert!(may("radios", arg, &caller).is_err());
+        }
+    }
+}
+
+#[test]
 fn sys_command_table() {
     let app = Caller::default();
     let front = Caller { front: true, ..app };

@@ -256,9 +256,13 @@ impl Panel {
 
 /// Which of them are on, as the phone is.
 pub fn switched(e: &Edge) -> [bool; ALL.len()] {
-    ALL.map(|c| match c.does {
-        Does::Wifi => !e.facts.wifi.is_empty() || e.facts.wifi_busy,
-        Does::Bluetooth => e.facts.bluetooth,
+    use crate::phone::Radio;
+    // A pending write or read is not an acknowledgement. Keep the last light.
+    std::array::from_fn(|i| match ALL[i].does {
+        Does::Wifi if e.facts.wifi == Radio::Pending => e.panel.lit[i].target > 0.0,
+        Does::Bluetooth if e.facts.bluetooth == Radio::Pending => e.panel.lit[i].target > 0.0,
+        Does::Wifi => e.facts.wifi == Radio::On,
+        Does::Bluetooth => e.facts.bluetooth == Radio::On,
         Does::Night => e.facts.night,
         Does::Dark => e.facts.dark,
         Does::Silent => e.volume.level() <= 0.0,

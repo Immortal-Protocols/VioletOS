@@ -3269,6 +3269,18 @@ impl Runtime {
                     _ => String::from("error not allowed\n"),
                 }
             }
+            Some("radios") => {
+                let set = match (words.next(), words.next(), words.next()) {
+                    (None, None, None) => None,
+                    (Some(name @ ("wifi" | "bluetooth")), Some(state @ ("on" | "off")), None) => Some((name, state == "on")),
+                    _ => return String::from("error usage: radios [wifi|bluetooth on|off]\n"),
+                };
+                let bt = cfg!(any(moto_board, fogona_board)).then(super::hci::up);
+                match self.wifi.switches(set, bt) {
+                    Some((wifi, bluetooth)) => alloc::format!("wifi={wifi} bluetooth={bluetooth}\n"),
+                    None => String::from("error radio unavailable or busy\n"),
+                }
+            }
             Some("wifi") => {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 if admin && words.clone().eq(["saved"]) {
