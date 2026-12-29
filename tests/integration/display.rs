@@ -51,6 +51,13 @@ pub struct Board {
     pub layer: Option<Rect>,
     pub layer_buf: usize,
     pub frame_wanted: bool,
+    /// Two print buffers (the Moto G Play 2024), when a scenario gives the
+    /// board them: the frame shown, and the rows in which the buffer drawn
+    /// into (`screen`) is behind it. Those are copied over when Display asks,
+    /// or at the first commit after something was drawn, as on the handset
+    /// (services/display/process.rs `sync_fb_back`, `scanout_commit`).
+    pub behind: Option<(scene::Damage, Vec<u32>)>,
+    pub drawn: bool,
     /// Where a finger is on the glass now.
     pub finger: Option<(i32, i32)>,
     /// Multi-touch snapshot override when set (None delegates to `self.sample()`).
@@ -106,6 +113,27 @@ impl Hardware for Board {
     }
     fn want_frame_done(&mut self, on: bool) {
         self.frame_wanted = on;
+    }
+    fn scanout_wrote(&mut self, r: Rect) {
+        if let Some((stale, _)) = &mut self.behind {
+            stale.subtract(r);
+            self.drawn = true;
+        }
+    }
+    fn scanout_sync_back(&mut self) {
+        if let Some((stale, shown)) = &mut self.behind {
+            for r in stale.take().rects() {
+                for y in r.y0..r.y1 {
+                    let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
+                    self.screen[a..b].copy_from_slice(&shown[a..b]);
+                }
+            }
+        }
+    }
+    fn scanout_commit(&mut self) {
+        if core::mem::take(&mut self.drawn) {
+            self.scanout_sync_back();
+        }
     }
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
         font().iter().find(|(a, _)| *a == c).map(|(_, g)| *g)
@@ -194,6 +222,8 @@ pub fn start() {
         layer: None,
         layer_buf: 0,
         frame_wanted: false,
+        behind: None,
+        drawn: false,
         finger: None,
         mt_sample: None,
         ring: VecDeque::new(),

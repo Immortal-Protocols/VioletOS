@@ -4177,9 +4177,11 @@ impl Display {
             self.dirty = false;
             let t0 = hw.ticks();
             // Studio's prompt lies over all of the app's rows (its scrim reads them): the buffer
-            // as it will be shown, all of it written again
+            // as it will be shown, all of it written again. The other prompt writes a box within
+            // them: what is stale around it is one rectangle with it (scene.rs `Damage::add`), so
+            // brought up to date only at the commit, the last frame's rows would go over the box.
             let studio = mode == Mode::Prompt && self.ui.studio;
-            if studio {
+            if mode == Mode::Prompt {
                 hw.scanout_sync_back();
             }
             let was_clear = self.clear || studio;

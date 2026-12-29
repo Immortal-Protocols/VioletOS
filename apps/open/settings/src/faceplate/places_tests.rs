@@ -281,7 +281,7 @@ fn a_page_is_rows() {
     assert_eq!(on(Page::Model), ["Violet", "GPT-6.2 Sol", "GPT-6.1 Terra", "Thinking"]);
     assert_eq!(on(Page::Cellular), ["Mobile data", "[Connected]", "Violet Mobile", "Test the connection", CALLS]);
     assert_eq!(on(Page::Display), ["Brightness", "Night light", "Reduce motion", "[Text size]"]);
-    assert_eq!(on(Page::Night), ["Night light", "Warmth", "[When]"]);
+    assert_eq!(on(Page::Night), ["Night light", "Pause", "Warmth", "[When]", "Adaptive", super::super::ADAPTIVE_NOTE]);
     assert_eq!(on(Page::Time), ["18:02, Thursday 24 December", "24-hour time", "City: San Francisco"]);
     // (off, a carrier is nothing one is connected with)
     let off = Status { cell_enabled: false, ..full() };

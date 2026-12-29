@@ -448,7 +448,7 @@ def build_python(t=None):
                 (str(plain(unwind)), "libunwind.a")]
     prefixes.extend((str(tool), tool.name) for tool in (ar, ranlib, readelf, strip, cc))
     portable_sysconfig(lib, prefixes)
-    for name in ("violet.py", "violet_gpu.py"):
+    for name in ("violet.py", "violet_gpu.py", "violet_list.py"):
         shutil.copyfile(ROOT / "apps/lib/python" / name, lib / name)
     (lib / "violet-https-v1").write_text("1\n")
     # Tests, IDLE and the Tk and Windows support are not needed on the phone.

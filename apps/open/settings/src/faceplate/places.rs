@@ -408,7 +408,7 @@ fn display(st: &Status) -> Vec<P> {
     let (dark, night) = (fp::look().settings.dark_appearance(), &st.night);
     let tile = |face: Face, name: &str, on: bool, to: &str| Tile::new(face, name, on, Act::Set("appearance", to.into()));
     // (that it is off now and comes by itself is something one needs to know)
-    let when = if night.when == When::Never { String::new() } else { night.says() };
+    let when = if !night.paused && night.when == When::Never { String::new() } else { night.says() };
     vec![
         Piece::Tiles { key: "appearance", across: 2, high: 128.0, all: vec![tile(Face::Light, "Light", !dark, "light"), tile(Face::Dark, "Dark", dark, "dark")] },
         Piece::Slider(slide("brightness", st)),
@@ -435,6 +435,7 @@ fn night(st: &Status) -> Vec<P> {
     let (night, when) = (&st.night, [When::Never, When::Sun, When::Hours]);
     let mut out = vec![
         switch("Night light", night.on, Act::Night(!night.on)),
+        switch("Pause", night.paused, Act::NightPause(!night.paused)),
         Piece::Slider(slide("nightWarm", st)),
         label("When"),
         Piece::Choice {
@@ -447,6 +448,8 @@ fn night(st: &Status) -> Vec<P> {
     if night.when != When::Never {
         out.push(Piece::Sky(night.clone()));
     }
+    out.push(switch("Adaptive", night.adaptive, Act::NightAdaptive(!night.adaptive)));
+    out.push(note(super::ADAPTIVE_NOTE));
     out
 }
 
@@ -897,6 +900,8 @@ const WORDS: &[(&str, &str)] = &[
     ("Brightness", "light sun screen display"),
     ("Night light", "night shift blue light filter warm amber evening sunset eyes sleep moon"),
     ("Warmth", "night light blue amber colour"),
+    ("Adaptive", "night light ambient sensor"),
+    ("Pause", "pause night light resume"),
     ("When the night light is on", "sunset sunrise schedule hours automatic by itself hand"),
     ("Reduce motion", "animations animation move"),
     (TEXT_SIZE, "font letters larger smaller large small read type"),

@@ -531,6 +531,17 @@ impl App {
                 }
             }
             Action::Brightness(pct) => self.set_brightness(pct),
+            Action::PreviewWarmth(pct) => {
+                self.status.night.warm = pct;
+                let _ = violet::sys(&format!("warm {pct}"));
+            }
+            Action::NightSetting(key, value) => {
+                let saved = |name| violet::sys(&format!("set fp.{name} {value}")).trim() == "ok";
+                if !saved(key) || (key == "nightHours" && !saved("nightWhen")) {
+                    self.menu.tell("Could not save Night light", "Try again in a moment");
+                }
+                self.refresh();
+            }
             // (she comes out of the row that was touched: faceplate/leads.rs)
             Action::OpenAgent => {
                 let _ = violet::faceplate::request_open("agent");

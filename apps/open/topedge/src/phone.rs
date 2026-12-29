@@ -138,7 +138,7 @@ pub fn look(drain: &mut Drain) -> Facts {
         time: if time.is_empty() { "–:––".into() } else { time },
         day,
         mac: mac(&sys("get agent.mac")),
-        night: matches!(sys("get fp.nightLight").trim(), "1" | "on"),
+        night: matches!(sys("get fp.nightLight").trim(), "1" | "on") && sys("get fp.nightPause").trim() != "1",
         warm: sys("get fp.nightWarm").trim().parse().unwrap_or(50).clamp(0, 100),
         dark: sys("get fp.appearance").trim() == "dark",
         controls: sys("get fp.controls").trim().into(),

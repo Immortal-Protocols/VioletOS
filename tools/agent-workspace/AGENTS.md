@@ -56,6 +56,7 @@ are separate. See `tools/vulkan/app-client/README.md` in the developer checkout.
 - Use the Studio example in apps/example/src/main.rs for all new screens. Use violet::faceplate::Typography::load() for Inter and violet::faceplate::studio for page, name, row, key and figure. Values passed to Studio are points (360 × 800). Touch and Rect coordinates are pixels at 2×.
 - Use the example's header with detail enabled on inner screens. Include its Back hit target and chevron-left icon. Keep the root title centered without a Home control. Draw faceplate::home_indicator last. Reserve the bottom 112 pixels for the system gesture.
 - For lists, use studio::EDGE, studio::ROW_H and studio::gap(). Keep one dark primary action and use the lighter key for secondary actions. Fit long names with Typography::fit.
+- A list longer than the screen: `violet::faceplate::list::List` lays out and draws only the rows in view, scrolls as the phone's own lists do, and says which row was tapped (its loop is in the comment at the top of list.rs). Wake for `list.wait(now)`, and step at each picture while `list.moving()`.
 - Send diagnostics to logs. Never put debug values, probe output or Rust Result strings on the canvas, even temporarily. Test probes separately from the app launched in Preview.
 - Colours in `violet::colors` (`BACKGROUND`, `PANEL`, `INK`, `MUTED`, `ACCENT`); `violet::rgb(r, g, b)` for others.
 - Shapes: `c.fill(Rect::new(x0, y0, x1, y1), color)`, `c.round_rect(rect, radius, color)`, `c.circle(cx, cy, r, color)`, `c.line(x0, y0, x1, y1, width, color)`. Buttons: `violet::button(c, &face, rect, label, bg, ink)`.
@@ -163,6 +164,20 @@ violet.save("name", value)              # JSON, kept across restarts (up to 4 Ki
 ok = violet.ask("net")                  # wait for the user's answer to a manifest power; True if allowed
 value = violet.load("name", default)
 violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz stereo 16-bit
+```
+
+- A list longer than the screen: `violet.List` lays out and draws only the rows in view and scrolls as the phone's own lists do. Give it every event, and draw only when `e is None`:
+
+```python
+names = violet.List(40, 260, 640, 1200, gap=12)   # its window; long_press=True for ("press", key) too
+names.rows(range(10000), 96)            # keys (each once) and the height, or a function of the key; again when they change
+def row(s, key, x, y, w, h, pressed): ...          # draw one row; nothing lands outside the window
+for e in violet.events(timeout=names.wait):
+    did = names.step() if e is None else names.touch(e)
+    if did: kind, key = did             # ("tap", key)
+    if e is None and names.changed:
+        names.draw(s, row); s.show(names.y, names.h)
+names.jump(key, "top")                  # or "foot", or "near" (only if it is not all in view)
 ```
 
 - Text sizes are baked at 24, 32, 40, 48, 64, 88 and 120 px (others use the nearest). Pass `bg=` the colour behind the text whenever it is not the screen's fill colour (on a panel or button).

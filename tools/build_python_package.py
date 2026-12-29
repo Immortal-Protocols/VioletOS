@@ -62,7 +62,7 @@ HOST_PYTHON = _find_host_python()
 # Parts of the standard library that need what the phone lacks (a terminal,
 # Tk, a compiler, pip) or that only test CPython.
 # The two Violet modules ship as source next to the font atlas, outside the zip.
-LEAVE_OUT = {"violet.py", "violet_gpu.py", "idlelib", "tkinter", "turtledemo", "test", "ensurepip", "lib2to3", "venv", "site-packages",
+LEAVE_OUT = {"violet.py", "violet_gpu.py", "violet_list.py", "idlelib", "tkinter", "turtledemo", "test", "ensurepip", "lib2to3", "venv", "site-packages",
              "pydoc_data", "curses", "dbm", "sqlite3", "__phello__", "turtle.py", "idle.py",
              # No processes, consoles, mail or debuggers on the phone.
              "multiprocessing", "concurrent", "unittest", "doctest.py", "pdb.py", "pydoc.py", "bdb.py", "profile.py",
@@ -201,6 +201,7 @@ def runtime_files(arch):
         "lib/python3.12/lib-dynload/.keep": (b"", 0o100644),
         "lib/python3.12/violet.py": ((ROOT / "apps/lib/python/violet.py").read_bytes(), 0o100644),
         "lib/python3.12/violet_gpu.py": ((ROOT / "apps/lib/python/violet_gpu.py").read_bytes(), 0o100644),
+        "lib/python3.12/violet_list.py": ((ROOT / "apps/lib/python/violet_list.py").read_bytes(), 0o100644),
         "lib/python3.12/violet_font.bin": (font(), 0o100644),
     }
 

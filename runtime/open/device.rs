@@ -3200,7 +3200,9 @@ impl Runtime {
             }
             Some("set") => {
                 let looks = words.clone().next() == Some("fp.rev");
-                let out = self.sys_set(words);
+                // A manual switch in Settings or Control Center ends Pause.
+                // Internal schedule changes use sys_set and leave it intact.
+                let out = self.write_setting(words, true);
                 if looks && out.starts_with("ok") {
                     self.look_changed(i);
                 }
@@ -3962,10 +3964,18 @@ impl Runtime {
     }
 
     #[inline(never)]
-    pub(super) fn sys_set(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
+    pub(super) fn sys_set(&mut self, words: core::str::SplitWhitespace<'_>) -> String {
+        self.write_setting(words, false)
+    }
+
+    #[inline(never)]
+    fn write_setting(&mut self, mut words: core::str::SplitWhitespace<'_>, manual: bool) -> String {
         let (Some(key), Some(value)) = (words.next().filter(|k| setting_key(k)), words.next()) else {
             return String::from("error\n");
         };
+        if matches!(key, "fp.nightPause" | "fp.nightAdaptive") && !matches!(value, "0" | "1") {
+            return String::from("error\n");
+        }
         if value.len() > 64 || words.next().is_some() {
             return String::from("error\n");
         }
@@ -3990,8 +4000,9 @@ impl Runtime {
             self.shell.turning.other_light |= (was.trim() == "dark") != (value == "dark");
         }
         let mut text = String::new();
+        let resume = manual && key == "fp.nightLight";
         for l in prev_raw.lines() {
-            if l.split_once('=').is_some_and(|(k, _)| k != key) {
+            if l.split_once('=').is_some_and(|(k, _)| k != key && !(resume && k == "fp.nightPause")) {
                 text.push_str(l);
                 text.push('\n');
             }

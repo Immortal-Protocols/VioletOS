@@ -20,6 +20,8 @@ pub mod sets;
 pub mod orb;
 pub mod parts;
 pub mod scroll;
+/// A long list: only the rows in its window are laid out and drawn.
+pub mod list;
 pub mod semantics;
 pub mod slider;
 pub mod spring;

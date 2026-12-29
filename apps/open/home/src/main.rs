@@ -2039,6 +2039,21 @@ fn lives(mut screen: Screen, events: violet::Events) {
                     if key == "offer" {
                         match (s.mac_offer.as_ref().map(|o| o.state), what.as_str()) {
                             (Some(mac_offer::OfferState::Restart), "yes") => restart(),
+                            (Some(mac_offer::OfferState::Ready), "yes") => {
+                                s.offer_sheet = s.mac_offer.clone().map(|o| mac_offer::ConfirmSheet::new(o, false));
+                                if focused {
+                                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                                } else {
+                                    violet::home();
+                                }
+                            }
+                            (Some(mac_offer::OfferState::Ready), "no") => {
+                                if let Some(o) = &s.mac_offer {
+                                    dismissed_offer = Some((o.offer_id.clone(), o.title.clone(), Instant::now()));
+                                }
+                                send_agent_cmd(&mut cmd_seq, "offer_dismiss");
+                                take_mac_offer(&mut home, &mut s, None);
+                            }
                             (Some(mac_offer::OfferState::Trying(true)), "key") if hand::here(hand::Card::Mac) => ask_display(mac_offer::Act::Keep, s.mac_offer.as_ref()),
                             (Some(mac_offer::OfferState::Unreachable), "key") if violet::previous::can_back() => {
                                 if hand::here(hand::Card::Mac) {

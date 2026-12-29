@@ -65,7 +65,7 @@ def sources(data):
                 continue
             require(path not in ("build.rs", "backend_url.txt", ".cargo/config", ".cargo/config.toml"),
                     f"Unsupported Store build input: {path}")
-            if path not in ("Cargo.toml", "manifest.txt") and not path.startswith("src/"):
+            if path not in ("Cargo.toml", "Cargo.lock", "manifest.txt") and not path.startswith("src/"):
                 continue
             total += entry.file_size
             require(total <= 16 << 20 and len(files) < 1024, "App source too large")
@@ -78,20 +78,56 @@ def sources(data):
     return files
 
 
-def compile_app(recipe, files):
+def builder_image(recipe):
     # No publisher Dockerfile, build context, host mounts or credentials.
     with tempfile.TemporaryDirectory() as tmp:
         iid = Path(tmp) / "image"
         subprocess.run(["docker", "build", "--platform", PLATFORM, "--iidfile", iid,
                         "-f", "tools/store-builder/Dockerfile", "-"],
                        input=recipe, check=True, stdout=sys.stderr)
-        image = iid.read_text().strip()
-    payload = {k: base64.b64encode(v).decode() for k, v in files.items()}
-    result = subprocess.check_output([
-        "docker", "run", "--rm", "--pull=never", "--platform", PLATFORM, "--network=none",
+        return iid.read_text().strip()
+
+
+def run_builder(image, files, action="build", volume=None):
+    offline = action not in ("lock", "download")
+    options = ["--network=none" if offline else "--network=bridge"]
+    if volume:
+        options += ["--env", "CARGO_HOME=/deps", "--mount",
+                    f"type=volume,src={volume},dst=/deps" + (",readonly" if offline else "")]
+    elif not offline:
+        options += ["--env", "CARGO_HOME=/work/cache"]
+    payload = {k: base64.b64encode(v).decode() for k, v in files.items()
+               if offline or k in ("Cargo.toml", "Cargo.lock")}
+    return subprocess.check_output([
+        "docker", "run", "--rm", "--pull=never", "--platform", PLATFORM, *options,
         "--read-only", "--tmpfs", "/work:rw,exec,nosuid,nodev,size=1500m,mode=1777",
         "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256",
-        "--memory=3g", "--cpus=3", "-i", image], input=json.dumps(payload).encode())
+        "--memory=3g", "--cpus=3", "-i", image, action], input=json.dumps(payload).encode())
+
+
+def lock(repo):
+    manifest = repo / "Cargo.toml"
+    output = repo / "Cargo.lock"
+    require(manifest.is_file() and not manifest.is_symlink(), "Expected the app's root Cargo.toml")
+    require(not output.exists(), "Move the existing Cargo.lock aside before regenerating it")
+    data = run_builder(builder_image(context()), {"Cargo.toml": manifest.read_bytes()}, "lock")
+    with output.open("xb") as dest:
+        dest.write(data)
+    return {"lockfile": str(output), "sha256": sha(data)}
+
+
+def compile_app(recipe, files):
+    image = builder_image(recipe)
+    if "Cargo.lock" in files:
+        # No host paths or persistent cache shared between publishers.
+        volume = subprocess.check_output(["docker", "volume", "create"], text=True).strip()
+        try:
+            run_builder(image, files, "download", volume)
+            result = run_builder(image, files, "build", volume)
+        finally:
+            subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)
+    else:
+        result = run_builder(image, files)
     require(result.startswith(b"\x7fELF") and len(result) <= 8 << 20, "Invalid Store ELF")
     return result
 
@@ -179,6 +215,9 @@ def verify(repo, tag):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
+    generate = commands.add_parser("lock", help="Generate Cargo.lock for an app with crates.io dependencies")
+    generate.add_argument("repo", type=Path)
+    generate.set_defaults(action=lock)
     local = commands.add_parser("build", help="Build from a clean app repository")
     local.add_argument("repo", type=Path)
     local.add_argument("--out", type=Path, required=True)
