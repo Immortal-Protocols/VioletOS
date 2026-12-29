@@ -55,6 +55,8 @@ pub enum Action {
     UnpairAgent,
     Sound,
     Brightness(u8),
+    NightSetting(&'static str, String),
+    PreviewWarmth(u8),
     /// Violet Shield's link to the Mac, on or off.
     Shield(bool),
     ScreenAccess(bool),
@@ -175,13 +177,14 @@ pub enum Page {
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 20] = [
+const PAGES: [Page; 21] = [
     Page::Cellular,
     Page::Apn,
     Page::NetTest,
     Page::Agent,
     Page::Apps,
     Page::Display,
+    Page::Night,
     Page::Look,
     Page::Colours,
     Page::Home,
@@ -206,6 +209,9 @@ enum Act {
     System(Section),
     /// The night light on or off, and when it turns itself on.
     Night(bool),
+    NightPause(bool),
+    NightAdaptive(bool),
+    NightStep(usize),
     NightWhen(crate::pages::When),
     Set(&'static str, String),
     /// A switch on a setting of the look: thrown, the setting takes the other value (`on` when
@@ -439,7 +445,8 @@ fn title(page: Page) -> &'static str {
         Page::NetTest => "Connection test",
         Page::Privacy => "Privacy",
         Page::Usb => "USB access",
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => "",
+        Page::Night => "Night light",
+        Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => "",
     }
 }
 
@@ -488,6 +495,31 @@ fn problem_step(code: &str) -> Option<(&'static str, &'static str, Act)> {
             Some(("Review applications", "grid", Act::Open(Page::Apps))),
         _ => None,
     }
+}
+
+const ADAPTIVE_NOTE: &str = "No light sensor is available. Adaptive uses your schedule.";
+
+fn night_action(act: Act, st: &Status) -> Option<Action> {
+    let (key, value) = match act {
+        Act::Night(on) => ("nightLight", u8::from(on).to_string()),
+        Act::NightPause(on) => ("nightPause", u8::from(on).to_string()),
+        Act::NightAdaptive(on) => ("nightAdaptive", u8::from(on).to_string()),
+        Act::NightWhen(when) => ("nightWhen", match when {
+            pages::When::Never => "-".into(),
+            pages::When::Sun => "sun".into(),
+            pages::When::Hours => pages::Night::setting(st.night.hours),
+        }),
+        Act::NightStep(i) => {
+            let (mut start, mut end) = st.night.hours;
+            let (at, other) = if i < 2 { (&mut start, end) } else { (&mut end, start) };
+            let step = if i % 2 == 0 { 1440 - 15 } else { 15 };
+            *at = (*at + step) % 1440;
+            if *at == other { *at = (*at + step) % 1440; }
+            ("nightHours", pages::Night::setting((start, end)))
+        }
+        _ => return None,
+    };
+    Some(Action::NightSetting(key, value))
 }
 
 fn page(page: Page, st: &Status) -> Vec<Part> {
@@ -644,7 +676,10 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         }
         Page::Display => vec![
             Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
+            rows(None, vec![
+                switch("Dark appearance", None, "appearance", "dark", "light"),
+                nav("Night light", "moon", st.night.says(), Act::Open(Page::Night)),
+            ]),
             Part::Themes { label: "Theme" },
         ],
         // settings.js `sound`: the volume, touch signals and reduced motion. "Key click" is left
@@ -660,6 +695,27 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 ],
             ),
         ],
+        Page::Night => {
+            let n = &st.night;
+            let toggle = |name, on: bool, act| (Row::new(name).trail(Trail::Switch(if on { 1.0 } else { 0.0 })), act);
+            let mut parts = vec![
+                rows(None, vec![toggle("Night light", n.on, Act::Night(!n.on)), toggle("Pause", n.paused, Act::NightPause(!n.paused))]),
+                Part::Slider { key: "warmth", glyph: "moon" },
+                Part::Choice { id: "nightWhen", label: "When", options: vec!["By hand", "With the sun", "Hours"],
+                    chosen: n.when as usize, caption: "Switch Night light on or off to override the schedule." },
+            ];
+            if n.when == pages::When::Hours {
+                let (from, to) = n.hours;
+                let step = |label, minute, i| (Row::new(label).value(crate::night::clock(minute, n.all_day)), Act::NightStep(i));
+                parts.push(rows(Some("Adjust by 15 minutes"), vec![
+                    step("Start earlier", from, 0), step("Start later", from, 1),
+                    step("End earlier", to, 2), step("End later", to, 3),
+                ]));
+            }
+            parts.push(rows(None, vec![toggle("Adaptive", n.adaptive, Act::NightAdaptive(!n.adaptive))]));
+            parts.push(Part::Note(ADAPTIVE_NOTE));
+            parts
+        }
         Page::Cellular => cellular_page(st),
         Page::Apn => apn_page(st),
         Page::NetTest => nettest_page(st),
@@ -793,7 +849,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             parts
         },
         Page::App => app_page(st),
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => Vec::new(),
+        Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => Vec::new(),
     }
 }
 
@@ -2931,12 +2987,16 @@ impl Menu {
                     let raw = start + (dx - ox) / FULL;
                     let over = if raw < 0.0 { raw } else if raw > 1.0 { raw - 1.0 } else { 0.0 };
                     self.shift(key).set(rubberband(over * FULL, FULL) / 10.0);
-                    self.set_share(key, raw.clamp(0.0, 1.0))
+                    if key == "warmth" {
+                        Some(Action::PreviewWarmth((raw.clamp(0.0, 1.0) * 100.0).round() as u8))
+                    } else {
+                        self.set_share(key, raw.clamp(0.0, 1.0))
+                    }
                 }
                 (TOUCH_UP, Some(_)) => {
                     self.down = None;
                     self.shift(key).to(0.0, 0.0);
-                    None
+                    (key == "warmth").then(|| Action::NightSetting("nightWarm", st.night.warm.to_string()))
                 }
                 (TOUCH_UP, None) => {
                     // a tap: the bar is set there, and its fill goes there on `snap`
@@ -3158,6 +3218,8 @@ impl Menu {
                 Some(Action::App)
             }
             Act::May(k, allow) => Some(Action::May(self.app()?, pages::MAY[k].0, allow)),
+            Act::Choose("nightWhen", i) => night_action(Act::NightWhen(*[pages::When::Never, pages::When::Sun, pages::When::Hours].get(i)?), st),
+            Act::Night(_) | Act::NightPause(_) | Act::NightAdaptive(_) | Act::NightStep(_) | Act::NightWhen(_) => night_action(act, st),
             Act::Choose("shieldMode", i) => Some(Action::ShieldMode(i)),
             Act::Choose("apnPreset", i) => Some(Action::CellularApnPreset(i)),
             Act::Choose("ipFamily", i) => Some(Action::CellularIpFamily(i)),
@@ -3180,7 +3242,7 @@ impl Menu {
                 }
             }
             // (Studio's alone: rooms.rs)
-            Act::Night(_) | Act::NightWhen(_) | Act::BuildPart(_) | Act::AskRestart | Act::AskForgetWords | Act::Board(_) | Act::Tongue(..) | Act::AgentAt(_) | Act::Model(_) | Act::AllDay(_) | Act::Goto(..) | Act::GotoIn(..) | Act::About(..) | Act::Pin(_)
+            Act::BuildPart(_) | Act::AskRestart | Act::AskForgetWords | Act::Board(_) | Act::Tongue(..) | Act::AgentAt(_) | Act::Model(_) | Act::AllDay(_) | Act::Goto(..) | Act::GotoIn(..) | Act::About(..) | Act::Pin(_)
             | Act::AskCity | Act::Install | Act::Online | Act::OnHome(..) | Act::Start(_) | Act::StartApp(_) => None,
         }
     }
@@ -3214,6 +3276,7 @@ impl Menu {
     fn shift(&self, key: &'static str) -> std::cell::RefMut<'_, Motion> {
         let name = match key {
             "brightness" => "shift:brightness",
+            "warmth" => "shift:warmth",
             _ => "shift:volume",
         };
         std::cell::RefMut::map(self.moving.borrow_mut(), |m| m.entry(name).or_insert_with(|| Motion::at(0.0)))
@@ -3225,6 +3288,7 @@ impl Menu {
         let dragging = self.down.as_ref().is_some_and(|d| d.slider.is_some_and(|(k, _)| k == key) && d.ox.is_some());
         let (fill, shift) = match key {
             "brightness" => ("fill:brightness", "shift:brightness"),
+            "warmth" => ("fill:warmth", "shift:warmth"),
             _ => ("fill:volume", "shift:volume"),
         };
         let mut moving = self.moving.borrow_mut();
@@ -3245,10 +3309,11 @@ impl Menu {
     /// The bar `key` set to `share` (0 to 1).
     fn set_share(&mut self, key: &'static str, share: f32) -> Option<Action> {
         // a step of the bar is felt, a firmer one at either end (slider.js)
-        let steps = if key == "brightness" { 100.0 } else { 15.0 };
+        let steps = if matches!(key, "brightness" | "warmth") { 100.0 } else { 15.0 };
         self.notches.moved((share * steps).round() / steps);
         match key {
             "brightness" => Some(Action::Brightness((share * 100.0).round() as u8)),
+            "warmth" => Some(Action::NightSetting("nightWarm", ((share * 100.0).round() as u8).to_string())),
             "volume" => {
                 let _ = violet::sys(&format!("volume {}", (share * 15.0).round() as u32));
                 Some(Action::Sound)
@@ -3277,6 +3342,7 @@ pub fn model_name() -> String {
 fn slider_share(key: &str, st: &Status) -> f32 {
     match key {
         "brightness" => st.brightness as f32 / 100.0,
+        "warmth" => st.night.warm as f32 / 100.0,
         _ => st.volume.clamp(0, 15) as f32 / 15.0,
     }
 }
@@ -3661,7 +3727,7 @@ mod tests {
         assert_eq!(rows[0].0.caption.as_deref(), Some("The handset answers a press with a tap"));
         let display = page(Page::Display, &st);
         assert!(matches!(display[0], Part::Slider { key: "brightness", .. }));
-        assert_eq!(row_labels(&display[1]), ["Dark appearance"]);
+        assert_eq!(row_labels(&display[1]), ["Dark appearance", "Night light"]);
         assert!(matches!(display[2], Part::Themes { label: "Theme" }));
         // thrown: the setting takes the other value
         let mut menu = Menu::new();
