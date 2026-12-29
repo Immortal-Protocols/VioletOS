@@ -111,6 +111,10 @@ impl Session {
         self.pending = Some((ticket, prompt.into()));
         ticket
     }
+    #[cfg(feature = "phone-voice")]
+    pub(super) fn current_ticket(&self) -> Option<Ticket> {
+        self.pending.as_ref().map(|(ticket, _)| *ticket)
+    }
     pub fn accepts(&self, ticket: Ticket) -> bool {
         self.pending.as_ref().is_some_and(|(id, _)| *id == ticket)
     }
@@ -162,7 +166,7 @@ impl Session {
             .root
             .join(format!(".next-{}", secure::hex(&secure::random::<8>())));
         let bytes = json!({"format":1,"turns":pairs}).to_string();
-        let result = (|| {
+        let result: Result<()> = (|| {
             let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

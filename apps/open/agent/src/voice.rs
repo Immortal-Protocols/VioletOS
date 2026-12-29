@@ -673,7 +673,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
     });
 }
 
-fn open_audio() -> Option<File> {
+pub(crate) fn open_audio() -> Option<File> {
     let f = OpenOptions::new().write(true).open("/dev/violet/audio").ok()?;
     // AudioConfig: 48 kHz, mono, s16le, stop in the background.
     let config: [u32; 4] = [48_000, 1, 1, 0];

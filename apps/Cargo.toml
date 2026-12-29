@@ -67,3 +67,9 @@ opt-level = 3
 
 [profile.release.package.tinyasr]
 opt-level = 3
+
+[profile.release.package.ptts]
+opt-level = 3
+
+[profile.release.package.xn]
+opt-level = 3

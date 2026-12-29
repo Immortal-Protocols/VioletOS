@@ -5,6 +5,8 @@ pub(crate) struct Phone {
     page: Page,
     #[cfg(feature = "phone-voice")]
     speech: Option<speech::Turn>,
+    #[cfg(feature = "phone-voice")]
+    playback: playback::Playback,
     tx: mpsc::SyncSender<Update>,
     rx: mpsc::Receiver<Update>,
     cancel: Arc<AtomicBool>,
@@ -17,6 +19,8 @@ impl Phone {
         Self {
             #[cfg(feature = "phone-voice")]
             speech: None,
+            #[cfg(feature = "phone-voice")]
+            playback: playback::Playback::default(),
             page: Page::new(auth::account(), paired),
             tx,
             rx,
@@ -32,7 +36,7 @@ impl Phone {
     }
     pub(crate) fn close(&mut self) {
         #[cfg(feature = "phone-voice")]
-        self.speech.take();
+        { self.speech.take(); self.playback.stop(); }
         self.service.take();
     }
 }
@@ -87,6 +91,7 @@ impl Agent {
             || phone.page.retry || self.models.open || self.change_route {
             self.composer.message = "Finish the current action first.".into();
         } else {
+            phone.playback.stop();
             match speech::Turn::start() {
                 Ok(turn) => {
                     phone.speech = Some(turn);
@@ -106,7 +111,9 @@ impl Agent {
     }
     #[cfg(feature = "phone-voice")]
     pub(crate) fn cancel_phone_mic(&mut self) {
-        if self.phone.as_mut().and_then(|p| p.speech.take()).is_some() {
+        let Some(p) = self.phone.as_mut() else { return };
+        p.playback.stop();
+        if p.speech.take().is_some() {
             self.composer.message = "Recording cancelled.".into();
             self.dirty = true;
         }
@@ -122,7 +129,11 @@ impl Agent {
             self.composer.message = "Voice input cancelled.".into();
         } else {
             match result {
-                Ok(line) => self.phone_send(line),
+                Ok(line) => {
+                    self.phone_send(line);
+                    let p = self.phone.as_mut().unwrap();
+                    p.playback.waiting = p.page.conversation.current_ticket();
+                }
                 Err(e) => self.composer.message = e.into(),
             }
         }
@@ -133,8 +144,25 @@ impl Agent {
         self.poll_phone_mic();
         let phone = self.phone.as_mut().unwrap();
         let mut changed = false;
+        #[cfg(feature = "phone-voice")]
+        if let Some(Err(e)) = phone.playback.poll() {
+            phone.page.notice = e;
+            changed = true;
+        }
         while let Ok(event) = phone.rx.try_recv() {
+            #[cfg(feature = "phone-voice")]
+            let speak = match &event {
+                Update::Reply(ticket, _, _) => phone.page.conversation.accepts(*ticket)
+                    && phone.playback.take(*ticket) && self.focused && !self.change_route,
+                _ => false,
+            };
             phone.page.update(event);
+            #[cfg(feature = "phone-voice")]
+            if speak && !phone.page.retry && phone.page.busy == Busy::Idle {
+                if let Some((false, text)) = phone.page.lines.last() {
+                    if let Err(e) = phone.playback.play(text.clone()) { phone.page.notice = e; }
+                }
+            }
             changed = true;
         }
         if changed {
@@ -148,6 +176,8 @@ impl Agent {
             self.dirty = true;
             return;
         }
+        #[cfg(feature = "phone-voice")]
+        phone.playback.stop();
         phone.page.draft = request;
         phone.page.send(phone.tx.clone(), false);
         self.composer.draft.clear();
@@ -183,6 +213,8 @@ impl Agent {
             self.composer.message = "Finish the current request first.".into();
             return;
         }
+        #[cfg(feature = "phone-voice")]
+        if let Some(p) = self.phone.as_mut() { p.playback.stop(); }
         match id {
             "phone" | "mac" => self.change_route = true,
             "account" => {
