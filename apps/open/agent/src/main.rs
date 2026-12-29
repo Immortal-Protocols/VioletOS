@@ -2948,7 +2948,8 @@ fn main() {
         view
     });
     if enabled { a.models.offer_phone(); }
-    let mut on_phone = enabled && !a.paired();
+    // An old pairing is not a live connection. Prefer the owner's last route.
+    let mut on_phone = enabled && (!a.paired() || std::fs::read_to_string("/data/agent.route").as_deref().ok()!=Some("mac"));
     if on_phone { a.focused=false; }
     if let Some(pairing) = a.saved.screenshot_pairing() {
         let (chat, lines) = chat::Chat::load(chat::PATH, &pairing);
@@ -3031,7 +3032,7 @@ fn main() {
             if on_phone { view.phone_handoff(); }
             else {
                 view.receive_handoff();
-                if active.is_none() || !view.paired() { view.connect(); }
+                if view.link.is_none() && view.session.is_none() { view.connect(); }
             }
             active = Some(on_phone);
         }
@@ -3229,6 +3230,7 @@ fn main() {
                 to.composer.draft = std::mem::take(&mut from.composer.draft);
                 to.composer.typing = from.composer.typing;
                 on_phone = !on_phone;
+                let _ = std::fs::write("/data/agent.route", if on_phone { "phone" } else { "mac" });
                 continue;
             }
         }

@@ -285,7 +285,7 @@ impl ModelPicker {
         // Center the model control on the same axis as the round voice and send keys.
         let (center, height) = if studio { (tools_y + 22., 36.) } else { (tools_y + 19., 32.) };
         fp::plate(cv, fp::bounds(x, center - height / 2., width, height), key);
-        let caption = self.caption();
+        let caption = if self.selected.as_deref()==Some("phone") { "Phone".into() } else { self.caption() };
         let text = if self.pending() {
             "Changing"
         } else {
@@ -309,7 +309,7 @@ impl ModelPicker {
         for (i, id) in visible.iter().enumerate() {
             let y = top + 44. + i as f32 * row_h;
             let option = self.options.iter().find(|option| option.id == *id);
-            let available = self.ready && option.is_some_and(|option| option.available);
+            let available = (self.ready || *id=="phone") && option.is_some_and(|option| option.available);
             let title = if *id=="codex" && self.models_include_phone(){ "ChatGPT · Mac" } else {label(id)};
             if self.selected.as_deref() == Some(*id) {
                 fp::icon(cv, "check", 312., y + 4., 12., ink);
@@ -350,7 +350,7 @@ impl ModelPicker {
         let status = if self.pending() {
             "Waiting for your Mac…"
         } else if !self.ready && self.error.is_empty() {
-            "Connect your Mac to choose a model."
+            if self.models_include_phone() { "Mac offline · Phone is available" } else { "Connect your Mac to choose a model." }
         } else if self
             .options
             .iter()
