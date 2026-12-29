@@ -245,7 +245,7 @@ fn inside(x: f32, y: f32, left: f32, top: f32, w: f32, h: f32) -> bool {
 }
 
 fn coordinates(query: &str) -> Option<Point> {
-    let (a,b) = query.split_once(',')?;
+    let (a, b) = query.split_once(',')?;
     let lat = a.trim().parse().ok()?;
     let lon = b.trim().parse().ok()?;
     ((-85.05113..=85.05113).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some(Point { lat, lon })
@@ -409,6 +409,7 @@ impl Maps {
         self.online.panel = false;
         self.manual = false;
         self.outside = false;
+        self.query.clear();
         self.fix = None;
         self.origin = None;
         self.tiles = None;
@@ -464,11 +465,12 @@ impl Maps {
             if self.outside { self.online.update(origin, cam, self.style); }
             return;
         };
+        let was_outside = self.outside;
         self.outside = ground.is_empty();
         if self.outside {
             self.online.update(origin, cam, self.style);
         } else {
-            if self.online.showing || self.online.waiting {
+            if self.online.showing || self.online.waiting || was_outside {
                 self.online.cancel();
                 let places = self.catalog.iter().filter_map(|db| db.places(origin, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
                 self.place(places, origin);
@@ -705,9 +707,16 @@ impl Maps {
                 self.glide = None;
             }
         }
-        if self.touch.is_none() || self.touch.as_ref().is_some_and(|t| t.hold == Hold::Map) {
-            if self.touch.is_none() || self.online.enabled { self.load(); }
-            if self.touch.is_none() { moving |= self.receive_tiles(); }
+        // A map drag can accept new ground. While a row or marker is
+        // pressed its index must continue to refer to the same place.
+        if self.touch.is_none() {
+            self.load();
+            moving |= self.receive_tiles();
+        } else if self.dragging_map() && (self.online.enabled || self.outside) {
+            if let Some(origin) = self.origin {
+                self.online.update(origin, self.camera(), self.style);
+            }
+            moving |= self.receive_tiles();
         }
         let cam = self.camera();
         self.seen.clear();
@@ -754,10 +763,14 @@ impl Maps {
         moving
     }
 
+    fn dragging_map(&self) -> bool {
+        self.touch.as_ref().is_some_and(|t| t.hold == Hold::Map && t.way >= 6.)
+    }
+
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
         keys.into_iter().chain(self.tiles.as_ref().and_then(Cache::wake))
-            .chain((self.online.waiting && self.touch.is_none()).then(|| Instant::now() + std::time::Duration::from_millis(45))).min()
+            .chain((self.online.waiting && (self.touch.is_none() || self.dragging_map())).then(|| Instant::now() + std::time::Duration::from_millis(45))).min()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -1660,6 +1673,25 @@ mod tests {
 
     fn groups(maps: &Maps) -> Vec<Vec<String>> {
         maps.gathering.groups().iter().map(|g| g.members.iter().map(|&m| maps.sites[maps.shown[m]].id.clone()).collect()).collect()
+    }
+
+    #[test]
+    fn manual_browse_never_creates_a_fix_and_consent_ends_on_leave() {
+        let mut maps = Maps::with(vec![]);
+        maps.location = Location::Denied;
+        let now = Instant::now();
+        maps.down(60., 62., now);
+        maps.up(60., 62., now);
+        assert!(maps.online.panel && !maps.online.enabled);
+        maps.down(100., 415., now);
+        maps.up(100., 415., now);
+        assert_eq!(maps.origin, Some(super::super::online::DAM));
+        assert!(maps.manual && maps.fix.is_none() && !maps.online.enabled);
+        maps.coverage_action(0);
+        assert!(maps.online.enabled);
+        maps.query = "52.37, 4.89".into();
+        maps.leave();
+        assert!(!maps.online.enabled && maps.origin.is_none() && maps.query.is_empty());
     }
 
     #[test]

@@ -448,7 +448,9 @@ pub struct Online {
 impl Online {
     pub fn cancel(&mut self) {
         if let Some(w) = &self.worker {
-            w.submit(Task::Cancel)
+            w.submit(Task::Cancel);
+            // Drop any queued painted view, including its place index.
+            while w.receive.try_recv().is_ok() {}
         }
         self.view = None;
         self.waiting = false;
