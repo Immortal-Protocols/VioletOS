@@ -1,0 +1,563 @@
+//! One foreground worker. Coalesce camera changes before starting another
+//! transfer. All disk, HTTP, decoding and first-frame raster work stays here.
+use super::{
+    camera::Camera,
+    ground::{Ground, Tones},
+    saved::{now, Store, BODY},
+    tiles::Cache,
+    vector::{self, Tile},
+    world::Place,
+};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
+use violet::{http, location::Point};
+
+const BASE: &str = "https://tiles.openfreemap.org/planet";
+const CAP: usize = 32 << 20;
+pub const DAM: Point = Point {
+    lat: 52.37308,
+    lon: 4.89255,
+};
+type Fetch = fn(&str, usize) -> std::io::Result<http::Response>;
+fn https(url: &str, limit: usize) -> std::io::Result<http::Response> {
+    http::request_with_limit(
+        "GET",
+        url,
+        &[("User-Agent", "VioletOS-Maps/1.0")],
+        &[],
+        limit,
+    )
+}
+fn revision(data: &[u8]) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_slice(data).ok()?;
+    if doc["maxzoom"] != 14 || doc["minzoom"] != 0 {
+        return None;
+    }
+    let rev = doc["tiles"][0]
+        .as_str()?
+        .strip_prefix(BASE)?
+        .strip_prefix('/')?
+        .strip_suffix("/{z}/{x}/{y}.pbf")?;
+    (!rev.is_empty()
+        && rev.len() <= 32
+        && rev.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    .then(|| rev.to_owned())
+}
+fn expiry(r: &http::Response) -> Option<u64> {
+    let mut seconds = None;
+    for (_, v) in r
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+    {
+        for part in v.split(',') {
+            let p = part.trim().to_ascii_lowercase();
+            if matches!(p.as_str(), "no-store" | "no-cache" | "must-revalidate") {
+                return None;
+            }
+            if let Some(s) = p.strip_prefix("max-age=") {
+                seconds = s.parse::<u64>().ok()
+            }
+        }
+    }
+    let left = seconds?.saturating_sub(r.header("age").unwrap_or("0").parse().ok()?);
+    (left > 0).then(|| now().saturating_add(left.min(365 * 86400)))
+}
+
+struct Source {
+    fetch: Fetch,
+    store: Store,
+    revision: Option<(String, Instant)>,
+    retry: Instant,
+    used: usize,
+    detail: &'static str,
+}
+impl Source {
+    fn get(&mut self, url: &str, limit: usize) -> Option<http::Response> {
+        if Instant::now() < self.retry {
+            return None;
+        }
+        let limit = limit.min(CAP - self.used);
+        if limit == 0 {
+            self.detail = "Session limit reached";
+            return None;
+        }
+        let response = (self.fetch)(url, limit);
+        self.used += response.as_ref().map_or(limit, |r| r.body.len().min(limit));
+        match response {
+            Ok(r) if r.status == 200 && r.body.len() <= limit => Some(r),
+            Ok(r) if r.status == 404 => {
+                self.revision = None;
+                self.detail = "Tile unavailable";
+                None
+            }
+            other => {
+                let delay = other
+                    .ok()
+                    .and_then(|r| r.header("retry-after")?.parse::<u64>().ok())
+                    .unwrap_or(30);
+                self.retry = Instant::now() + Duration::from_secs(delay.clamp(1, 86400));
+                self.detail = "Connection unavailable";
+                None
+            }
+        }
+    }
+    fn version(&mut self) -> Option<String> {
+        if let Some((rev, t)) = &self.revision {
+            if t.elapsed() < Duration::from_secs(3600) {
+                return Some(rev.clone());
+            }
+        }
+        let r = self.get(BASE, 256 << 10)?;
+        let rev = revision(&r.body)?;
+        self.revision = Some((rev.clone(), Instant::now()));
+        Some(rev)
+    }
+}
+#[derive(PartialEq, Clone)]
+struct View {
+    origin: Point,
+    tiles: Vec<Tile>,
+    net: bool,
+    style: usize,
+}
+struct Job {
+    view: View,
+    cam: Camera,
+    tones: Tones,
+}
+pub struct Frame {
+    pub ground: Arc<Ground>,
+    pub cache: Option<Cache>,
+    pub places: Vec<Place>,
+    pub note: String,
+}
+enum Task {
+    Load(Job),
+    Clear,
+    Cancel,
+}
+struct Part {
+    tile: Tile,
+    ground: Arc<Ground>,
+    places: Vec<Place>,
+    cost: usize,
+}
+fn cost(g: &Ground) -> usize {
+    [
+        &g.land,
+        &g.roads,
+        &g.buildings,
+        &g.labels,
+        &g.water,
+        &g.streams,
+        &g.rail,
+    ]
+    .iter()
+    .map(|list| {
+        list.capacity() * std::mem::size_of::<super::ground::Feature>()
+            + list
+                .iter()
+                .map(|f| f.points.capacity() * 8 + f.name.capacity())
+                .sum::<usize>()
+    })
+    .sum()
+}
+#[derive(Default)]
+struct Memory {
+    key: Option<(Point, String)>,
+    parts: Vec<Part>,
+}
+impl Memory {
+    fn load(&mut self, source: &mut Source, job: Job, current: impl Fn() -> bool) -> Option<Frame> {
+        let View {
+            origin, tiles, net, ..
+        } = job.view;
+        source.detail = "";
+        if !current() {
+            return None;
+        }
+        let mut rev = if net && !tiles.is_empty() {
+            source.version()
+        } else {
+            None
+        };
+        let fetching = net && rev.is_some();
+        if self
+            .key
+            .as_ref()
+            .is_some_and(|(o, r)| *o != origin || Some(r) != rev.as_ref())
+        {
+            self.parts.clear()
+        }
+        self.parts.retain(|p| tiles.contains(&p.tile));
+        let mut bytes = self.parts.iter().map(|p| p.cost).sum::<usize>();
+        let mut ground = Ground::default();
+        let mut places = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for &tile in &tiles {
+            if !current() {
+                return None;
+            }
+            if !self.parts.iter().any(|p| p.tile == tile) {
+                let saved = source
+                    .store
+                    .read(tile, rev.as_deref())
+                    .and_then(|(data, r)| {
+                        let scene = vector::decode(tile, &data)?;
+                        rev = Some(r);
+                        Some(scene)
+                    });
+                let scene = if let Some(scene) = saved {
+                    scene
+                } else if fetching {
+                    if !current() {
+                        return None;
+                    }
+                    let Tile(z, x, y) = tile;
+                    let r = rev.as_deref()?;
+                    let Some(response) = source.get(&format!("{BASE}/{r}/{z}/{x}/{y}.pbf"), BODY)
+                    else {
+                        continue;
+                    };
+                    if !current() {
+                        return None;
+                    }
+                    let Some(scene) = vector::decode(tile, &response.body) else {
+                        source.detail = "Invalid map data";
+                        continue;
+                    };
+                    if let Some(until) = expiry(&response) {
+                        if source.store.put(tile, r, until, &response.body).is_err() {
+                            source.detail = "Could not save tiles"
+                        }
+                    }
+                    scene
+                } else {
+                    continue;
+                };
+                let piece = Ground::of(&scene, origin);
+                let cost = cost(&piece)
+                    + scene
+                        .places
+                        .iter()
+                        .map(|p| 128 + p.kind.len() + p.name.len())
+                        .sum::<usize>();
+                if bytes + cost > 8 << 20 {
+                    source.detail = "Detail limited";
+                    continue;
+                }
+                bytes += cost;
+                self.parts.push(Part {
+                    tile,
+                    ground: Arc::new(piece),
+                    places: scene.places,
+                    cost,
+                });
+                self.key = Some((origin, rev.clone()?));
+            }
+            let part = self.parts.iter().find(|p| p.tile == tile)?;
+            if !part.ground.is_empty()
+                || !part.ground.rail.is_empty()
+                || !part.ground.streams.is_empty()
+            {
+                ground
+                    .parts
+                    .push((tile.bounds(origin), part.ground.clone()));
+            }
+            for p in &part.places {
+                if places.len() >= 1024 {
+                    break;
+                }
+                if seen.insert(p.id()) {
+                    places.push(p.clone())
+                }
+            }
+        }
+        if !current() {
+            return None;
+        }
+        let ground = Arc::new(ground);
+        let cam = job.cam;
+        let cache = if ground.is_empty() {
+            None
+        } else {
+            Cache::new(&ground, &job.tones, &cam, (cam.x, cam.y, 900. / cam.z))
+        };
+        let status = if tiles.is_empty() {
+            "Outside map bounds"
+        } else if !source.detail.is_empty() {
+            source.detail
+        } else if self.parts.len() < tiles.len() {
+            if self.parts.is_empty() {
+                "No saved coverage"
+            } else {
+                "Partial coverage"
+            }
+        } else if ground.is_empty() {
+            "No features here"
+        } else if fetching {
+            "Online"
+        } else {
+            "Saved map"
+        };
+        let date = rev.as_deref().and_then(|r| r.get(..8)).unwrap_or("");
+        Some(Frame {
+            ground,
+            cache,
+            places,
+            note: format!("{status}  {date}"),
+        })
+    }
+}
+
+struct Worker {
+    send: mpsc::Sender<(usize, Task)>,
+    receive: mpsc::Receiver<(usize, Frame)>,
+    generation: Arc<AtomicUsize>,
+    used: Arc<AtomicUsize>,
+}
+impl Worker {
+    fn start() -> Option<Self> {
+        let (send, jobs) = mpsc::channel::<(usize, Task)>();
+        let (done, receive) = mpsc::sync_channel(1);
+        let generation = Arc::new(AtomicUsize::new(0));
+        let seq = generation.clone();
+        let used = Arc::new(AtomicUsize::new(0));
+        let counter = used.clone();
+        std::thread::Builder::new()
+            .name("atlas source".into())
+            .spawn(move || {
+                let mut source = Source {
+                    fetch: https,
+                    store: Store::open("/data".into()),
+                    revision: None,
+                    retry: Instant::now(),
+                    used: 0,
+                    detail: "",
+                };
+                let mut mem = Memory::default();
+                for (id, task) in jobs {
+                    let current = || seq.load(SeqCst) == id;
+                    match task {
+                        Task::Clear => {
+                            mem = Memory::default();
+                            let ok = source.store.clear();
+                            if current() {
+                                let _ = done.send((
+                                    id,
+                                    Frame {
+                                        ground: Arc::default(),
+                                        cache: None,
+                                        places: vec![],
+                                        note: if ok { "Cache cleared" } else { "Clear failed" }
+                                            .into(),
+                                    },
+                                ));
+                            }
+                        }
+                        Task::Cancel => mem = Memory::default(),
+                        Task::Load(job) if current() => {
+                            let result = mem.load(&mut source, job, current);
+                            counter.store(source.used, SeqCst);
+                            if let Some(frame) = result.filter(|_| current()) {
+                                if done.send((id, frame)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            send,
+            receive,
+            generation,
+            used,
+        })
+    }
+    fn submit(&self, task: Task) {
+        let id = self.generation.fetch_add(1, SeqCst) + 1;
+        let _ = self.send.send((id, task));
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, SeqCst);
+    }
+}
+
+#[derive(Default)]
+pub struct Online {
+    worker: Option<Worker>,
+    view: Option<View>,
+    pub enabled: bool,
+    pub panel: bool,
+    pub note: String,
+    pub waiting: bool,
+    pub clearing: bool,
+    pub showing: bool,
+}
+impl Online {
+    pub fn cancel(&mut self) {
+        if let Some(w) = &self.worker {
+            w.submit(Task::Cancel)
+        }
+        self.view = None;
+        self.waiting = false;
+        self.clearing = false;
+        self.note.clear();
+    }
+    pub fn used(&self) -> usize {
+        self.worker.as_ref().map_or(0, |w| w.used.load(SeqCst))
+    }
+    fn submit(&mut self, t: Task) {
+        if self.worker.is_none() {
+            self.worker = Worker::start()
+        }
+        if let Some(w) = &self.worker {
+            self.waiting = true;
+            w.submit(t)
+        } else {
+            self.note = "Worker unavailable".into();
+            self.clearing = false
+        }
+    }
+    pub fn clear(&mut self) {
+        self.cancel();
+        self.enabled = false;
+        self.clearing = true;
+        self.submit(Task::Clear);
+    }
+    pub fn update(&mut self, origin: Point, cam: Camera, style: usize) {
+        if self.clearing {
+            return;
+        }
+        let mut tiles = vector::visible(origin, cam);
+        let mut key = tiles.clone();
+        key.sort();
+        let view = View {
+            origin,
+            tiles: key,
+            net: self.enabled,
+            style,
+        };
+        if self.view.as_ref() == Some(&view) {
+            return;
+        }
+        self.view = Some(view.clone());
+        self.submit(Task::Load(Job {
+            view: View {
+                tiles: std::mem::take(&mut tiles),
+                ..view
+            },
+            cam,
+            tones: Tones::drawn(super::sheets::STYLES[style].sheet.as_ref()),
+        }));
+    }
+    pub fn poll(&mut self) -> Option<Frame> {
+        let worker = self.worker.as_ref()?;
+        while let Ok((id, f)) = worker.receive.try_recv() {
+            if id == worker.generation.load(SeqCst) {
+                self.waiting = false;
+                self.clearing = false;
+                self.note = f.note.clone();
+                return Some(f);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use violet::faceplate::look::{settings_from, wear};
+
+    fn fixture(url: &str, _: usize) -> std::io::Result<http::Response> {
+        let body = if url == BASE {
+            br#"{"tiles":["https://tiles.openfreemap.org/planet/20261227_test/{z}/{x}/{y}.pbf"],"minzoom":0,"maxzoom":14}"#.to_vec()
+        } else {
+            assert_eq!(
+                url,
+                "https://tiles.openfreemap.org/planet/20261227_test/14/8415/5384.pbf"
+            );
+            b"\x1a\x18\x0a\x05water\x12\x0d\x18\x03\x22\x09\x09\x00\x00\x12\x10\x00\x00\x10\x0f\x28\x10".to_vec()
+        };
+        Ok(http::Response {
+            status: 200,
+            headers: vec![("Cache-Control".into(), "public, max-age=3600".into())],
+            body,
+        })
+    }
+
+    #[test]
+    fn foreground_cache_no_network_and_stale_generation() {
+        let _lock = crate::worn();
+        wear(settings_from(&[]));
+        let dir = std::env::temp_dir().join(format!("atlas-flow-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut source = Source {
+            fetch: fixture,
+            store: Store::open(dir.clone()),
+            revision: None,
+            retry: Instant::now(),
+            used: 0,
+            detail: "",
+        };
+        let job = |net| Job {
+            view: View {
+                origin: DAM,
+                tiles: vec![Tile(14, 8415, 5384)],
+                net,
+                style: 0,
+            },
+            cam: Camera {
+                x: 0.,
+                y: 0.,
+                z: 0.24,
+            },
+            tones: Tones::drawn(None),
+        };
+        let mut memory = Memory::default();
+        assert!(memory
+            .load(&mut source, job(false), || true)
+            .unwrap()
+            .ground
+            .is_empty());
+        assert_eq!(source.used, 0);
+        assert!(memory.load(&mut source, job(true), || false).is_none());
+        let f = memory.load(&mut source, job(true), || true).unwrap();
+        assert_eq!(f.ground.parts.len(), 1);
+        assert!(f.cache.is_some());
+        source.fetch = |_, _| panic!("offline");
+        source.store = Store::open(dir.clone());
+        let saved = Memory::default()
+            .load(&mut source, job(false), || true)
+            .unwrap();
+        assert!(saved.note.contains("Saved"));
+        assert_eq!(saved.ground.parts.len(), 1);
+        source.used = CAP;
+        assert!(source.get(BASE, 100).is_none());
+        assert!(source.store.clear());
+        std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn reject_other_hosts_and_non_cacheable_responses() {
+        assert_eq!(
+            revision(&fixture(BASE, 1).unwrap().body).as_deref(),
+            Some("20261227_test")
+        );
+        assert!(revision(br#"{"tiles":["https://example.org/planet/x/{z}/{x}/{y}.pbf"],"minzoom":0,"maxzoom":14}"#).is_none());
+        let mut r = fixture(BASE, 1).unwrap();
+        r.headers.push(("cache-control".into(), "no-store".into()));
+        assert!(expiry(&r).is_none());
+    }
+}

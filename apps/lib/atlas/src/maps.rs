@@ -147,6 +147,7 @@ fn key_feel(hold: Hold) -> Option<&'static str> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hold {
     Map,
+    Coverage(usize),
     Locate,
     /// The pen: the list of the ways the map is drawn.
     Pen,
@@ -185,6 +186,9 @@ pub struct Maps {
     origin: Option<Point>,
     you: (f64, f64),
     catalog: Vec<Atlas>,
+    online: super::online::Online,
+    manual: bool,
+    outside: bool,
     ground: Arc<Ground>,
     tiles: Option<Cache>,
     loaded: Option<(f64, f64, f64)>,
@@ -280,6 +284,9 @@ impl Maps {
             origin: None,
             you: (0.0, 0.0),
             catalog,
+            online: Default::default(),
+            manual: false,
+            outside: false,
             ground: Arc::default(),
             tiles: None,
             loaded: None,
@@ -374,6 +381,12 @@ impl Maps {
 
     /// The location is gone: nothing of where the handset was is kept.
     pub fn forget(&mut self) {
+        self.online.cancel();
+        self.online.showing = false;
+        self.online.enabled = false;
+        self.online.panel = false;
+        self.manual = false;
+        self.outside = false;
         self.fix = None;
         self.origin = None;
         self.tiles = None;
@@ -397,6 +410,7 @@ impl Maps {
         let read = Location::read();
         let changed = read != self.location;
         self.location = read;
+        if self.manual { return changed; }
         match read {
             Location::Fix(p) | Location::TestFix(p) => {
                 if self.fix.is_none_or(|old| distance(old, p) > 2.0) {
@@ -418,15 +432,57 @@ impl Maps {
     fn load(&mut self) {
         let Some(origin) = self.origin else { return };
         let cam = self.camera();
+        if self.online.enabled {
+            self.online.update(origin, cam, self.style);
+            return;
+        }
         let Some((ground, reach)) = local_ground(origin, cam, self.loaded, |centre, reach| {
             self.catalog.iter().filter_map(|db| db.around(centre, reach).ok()).find(|scene| !scene.shapes.is_empty())
-        }) else { return };
+        }) else {
+            if self.outside { self.online.update(origin, cam, self.style); }
+            return;
+        };
+        self.outside = ground.is_empty();
+        if self.outside {
+            self.online.update(origin, cam, self.style);
+        } else {
+            if self.online.showing || self.online.waiting {
+                self.online.cancel();
+                let places = self.catalog.iter().filter_map(|db| db.places(origin, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
+                self.place(places, origin);
+            }
+            self.online.showing = false;
+        }
         self.tiles = None;
         self.ground = ground;
         self.loaded = Some((cam.x, cam.y, reach));
     }
 
+    fn receive_tiles(&mut self) -> bool {
+        let clearing = self.online.clearing;
+        let Some(frame) = self.online.poll() else { return false };
+        if clearing { return true; }
+        let Some(origin) = self.origin else { return false };
+        if frame.ground.is_empty() && frame.places.is_empty() && !self.online.showing {
+            return self.online.enabled || self.sites.is_empty();
+        }
+        let chosen = self.picked.map(|i| self.sites[i].id.clone());
+        self.online.showing = !frame.ground.is_empty() || !frame.places.is_empty();
+        self.tiles = frame.cache;
+        self.ground = frame.ground;
+        self.place(frame.places, origin);
+        if let Some(id) = chosen {
+            self.picked = self.sites.iter().position(|s| s.id == id);
+            if self.picked.is_none() { self.pick(None, false); }
+        }
+        self.scroll.set(0.);
+        true
+    }
+
     pub fn status(&self) -> &'static str {
+        if self.online.showing { return ""; }
+        if self.online.waiting && self.ground.is_empty() { return "Loading map…"; }
+        if self.manual && self.ground.is_empty() { return "Amsterdam · No saved map"; }
         match self.location {
             Location::Denied => "Location access is off",
             Location::Unavailable => "Location unavailable",
@@ -621,8 +677,9 @@ impl Maps {
                 self.glide = None;
             }
         }
-        if self.touch.is_none() {
-            self.load();
+        if self.touch.is_none() || self.touch.as_ref().is_some_and(|t| t.hold == Hold::Map) {
+            if self.touch.is_none() || self.online.enabled { self.load(); }
+            if self.touch.is_none() { moving |= self.receive_tiles(); }
         }
         let cam = self.camera();
         self.seen.clear();
@@ -671,7 +728,8 @@ impl Maps {
 
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
-        keys.into_iter().chain(self.tiles.as_ref().and_then(Cache::wake)).min()
+        keys.into_iter().chain(self.tiles.as_ref().and_then(Cache::wake))
+            .chain((self.online.waiting && self.touch.is_none()).then(|| Instant::now() + std::time::Duration::from_millis(45))).min()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -716,10 +774,11 @@ impl Maps {
         // the pen under it: how the map is drawn
         let on = pressed == Some(Hold::Pen);
         square_key(cv, (PEN.0, PEN.1, PEN.2), "edit", if on { b.key_pressed } else { b.key }, b.ink_1, on);
+        self.draw_source(cv);
         let status = self.status();
         if !status.is_empty() {
             if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
-                self.fonts.label(cv, fp::t().fine, status, layout::MARGIN, TOP + space::S8, g.ink_2);
+                self.fonts.label(cv, fp::t().fine, status, layout::MARGIN, TOP + 55., g.ink_2);
             } else {
                 self.fonts.label(cv, fp::t().body, status, layout::PAD_LG, 202.0, g.ink_2);
             }
@@ -735,11 +794,86 @@ impl Maps {
                 self.draw_ways_on_their_way(cv, pressed, scale, alpha);
             }
         }
+        if self.online.panel { self.draw_coverage(cv); }
         if self.typing {
             self.keys.draw(cv, old);
         } else {
             fp::home_indicator(cv);
         }
+    }
+
+    fn draw_source(&self, cv: &mut Canvas) {
+        let b = fp::b();
+        let caption = if self.online.waiting { "Loading…" } else if self.online.enabled { "Online · Options" }
+            else if self.online.showing { "Saved · Options" } else { "Online maps" };
+        fp::plate(cv, fp::bounds(12., TOP+8., 152., 40.), b.key);
+        self.fonts.label(cv, fp::t().label, caption, 24., TOP+17., b.ink_1);
+        if !self.online.note.is_empty() {
+            fp::plate(cv, fp::bounds(12., TOP+50., 245., 24.), b.key);
+            self.fonts.label(cv, fp::t().fine, &self.online.note, 20., TOP+54., b.ink_2);
+        }
+    }
+
+    fn draw_coverage(&self, cv: &mut Canvas) {
+        let (b,t) = (fp::b(),fp::t());
+        fp::plate(cv, fp::bounds(12., 96., 336., 490.), b.key);
+        self.fonts.label(cv, t.label, "Online maps", 28., 114., b.ink_1);
+        let usage = format!("{:.1} / 32 MiB session budget · all networks", self.online.used() as f64 / 1048576.);
+        for (i,line) in [
+            "OpenFreeMap and its CDN see your IP",
+            "and the area you view. This can reveal",
+            "your location. Data charges may apply.",
+            "Viewed tiles may stay on this phone.",
+            "openfreemap.org/privacy/", &usage,
+            "© OpenMapTiles · OpenStreetMap (ODbL)",
+            "openstreetmap.org/copyright",
+        ].iter().enumerate() {
+            self.fonts.label(cv, t.caption, line, 28., 150.+i as f32*22., b.ink_2);
+        }
+        for (i,label) in [
+            if self.online.enabled { "Turn off online maps" } else { "Use online maps" },
+            "Browse Amsterdam", "Clear saved tiles and go offline", "Done"
+        ].iter().enumerate() {
+            let y=340.+i as f32*56.;
+            fp::plate(cv, fp::bounds(24., y, 312., 48.), b.key_well);
+            self.fonts.label(cv, t.label, label, 36., y+13., b.ink_1);
+        }
+    }
+
+    fn coverage_action(&mut self, row: usize) {
+        self.typing = false;
+        self.online.panel = row == 4;
+        match row {
+            0 => {
+                let enable = !self.online.enabled;
+                self.online.cancel();
+                self.online.enabled = enable;
+                self.loaded = None;
+                if self.origin.is_none() && enable { self.browse_dam(); }
+            }
+            1 => self.browse_dam(),
+            2 => {
+                if self.online.showing {
+                    self.tiles = None;
+                    self.ground = Arc::default();
+                    if let Some(origin) = self.origin { self.place(Vec::new(),origin); }
+                }
+                self.loaded = None;
+                self.online.showing = false;
+                self.online.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn browse_dam(&mut self) {
+        let enabled = self.online.enabled;
+        self.forget();
+        self.online.enabled = enabled;
+        self.manual = true;
+        self.origin = Some(super::online::DAM);
+        self.you = (0.,0.);
+        self.look_at(0.,0.,camera::FIRST);
     }
 
     /// The list of the ways the map is drawn (`fp-menu`): what floats is the strong surface,
@@ -971,6 +1105,13 @@ impl Maps {
             let label = if len < 1000.0 { format!("{len:.0} m") } else { format!("{} km", len / 1000.0) };
             draw::print_from(cv, &self.fonts, fine, &label, layout::MARGIN, edge - 7.0, tones.ink_1, false);
         }
+        if self.online.showing {
+            let credit = "OpenFreeMap © OpenMapTiles · Data from OpenStreetMap";
+            let y = edge - 25.;
+            cv.fill(fp::bounds(0.,y-15.,WIDTH,20.),tones.land);
+            draw::print_from(cv,&self.fonts,fine,credit,8.,y,tones.ink_1,false);
+            return;
+        }
         draw::print_from(cv, &self.fonts, fine, "© OpenStreetMap", WIDTH - layout::MARGIN, edge, tones.ink_3, true);
     }
 
@@ -993,7 +1134,8 @@ impl Maps {
             f.label(cv, t.readout_sm, &f.fit(t.readout_sm, &place.label(), key - space::S12 - inset), inset, y, b.ink_1);
             let metres = self.away(site);
             let bearing = (site.x - self.you.0).atan2(site.y - self.you.1).to_degrees().rem_euclid(360.0);
-            let facts = format!("{} · {} · {:.0}° from you", place.kind_name(), far(metres), bearing.round() % 360.0);
+            let facts = if self.manual { format!("{} · {} from Dam Square", place.kind_name(), far(metres)) }
+                else { format!("{} · {} · {:.0}° from you", place.kind_name(), far(metres), bearing.round() % 360.0) };
             f.label(cv, t.label, &f.fit(t.label, &facts, key - space::S12 - inset), inset, y + t.readout_sm.line + space::S4, b.ink_2);
             let on = pressed == Some(Hold::Close);
             square_key(cv, (key, y, size::CONTROL_MD), "close", if on { fp::parts::sunk() } else { b.key_well }, b.ink_1, on);
@@ -1016,7 +1158,7 @@ impl Maps {
         fp::plate(cv, fp::bounds(left, y, parts::FULL, field), b.key_well);
         let line_top = y + (field - t.label.line) / 2.0;
         if self.query.is_empty() {
-            f.label(cv, t.label, "Search the map", left + space::S16, line_top, b.ink_4);
+            f.label(cv, t.label, if self.online.showing { "Search loaded places" } else { "Search the map" }, left + space::S16, line_top, b.ink_4);
         } else {
             f.label(cv, t.label, &f.fit(t.label, &self.query, parts::FULL - space::S16 - field), left + space::S16, line_top, b.ink_1);
             fp::icon(cv, "close", left + parts::FULL - space::S4 - size::CONTROL_SM + (size::CONTROL_SM - size::ICON_XS) / 2.0, y + (field - size::ICON_XS) / 2.0, size::ICON_XS, b.ink_2);
@@ -1102,7 +1244,10 @@ impl Maps {
         if way.is_none() {
             self.show_list(false, now);
         }
-        let hold = if let Some(row) = way {
+        let hold = if self.online.panel {
+            let row = (0..4).find(|i| inside(x,y,24.,340.+*i as f32*56.,312.,48.)).unwrap_or(3);
+            Hold::Coverage(row)
+        } else if let Some(row) = way {
             Hold::Ways(row)
         } else if self.typing && y * fp::SCALE >= keyboard::TOP as f32 {
             let context = self.query.clone();
@@ -1110,6 +1255,8 @@ impl Maps {
                 self.key(key);
             }
             Hold::Keys
+        } else if inside(x,y,12.,TOP+8.,152.,40.) {
+            Hold::Coverage(4)
         } else if inside(x, y, KEY.0, KEY.1, KEY.2, KEY.2) {
             Hold::Locate
         } else if inside(x, y, PEN.0, PEN.1, PEN.2, PEN.2) {
@@ -1221,7 +1368,7 @@ impl Maps {
                     touch.hold = Hold::Nothing;
                 }
             }
-            Hold::Locate | Hold::Pen | Hold::Search | Hold::Layers | Hold::Close | Hold::Guide | Hold::Offer => {
+            Hold::Coverage(_) | Hold::Locate | Hold::Pen | Hold::Search | Hold::Layers | Hold::Close | Hold::Guide | Hold::Offer => {
                 // a press is let go once the finger has left the part
                 if off > fp::tokens::press::CANCEL_DISTANCE + size::CONTROL_MD / 2.0 {
                     touch.hold = Hold::Nothing;
@@ -1235,6 +1382,7 @@ impl Maps {
     pub fn up(&mut self, x: f32, y: f32, now: Instant) {
         let Some(touch) = self.touch.take() else { return };
         match touch.hold {
+            Hold::Coverage(row) => self.coverage_action(row),
             Hold::Map => self.lift(&touch, x, y, now),
             Hold::Pen => {
                 self.show_list(true, now);
@@ -1247,6 +1395,13 @@ impl Maps {
                 self.show_list(false, now);
             }
             Hold::Locate => {
+                if self.manual {
+                    let enabled = self.online.enabled;
+                    self.forget();
+                    self.online.enabled = enabled;
+                    self.poll();
+                    return;
+                }
                 fp::feel::haptic("tick");
                 // back to where you are, at the first scale
                 self.fly(self.you.0, self.you.1, camera::FIRST);
