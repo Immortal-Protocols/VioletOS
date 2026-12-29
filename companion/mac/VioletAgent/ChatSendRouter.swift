@@ -446,15 +446,39 @@ enum ChatGPTLoginRefresh: Equatable {
 
 /// Authorization for the paired handset's synchronized assistant picker.
 enum HandsetModelPickerPolicy {
+    /// One model of a service, with the levels of thinking it offers, lightest first.
+    struct Model: Equatable {
+        let id: String
+        let name: String
+        var levels: [String] = []
+        /// false: the service refused it, or no longer lists it
+        var usable = true
+    }
     struct Option: Equatable {
         let id: String
         let label: String
         let available: Bool
         let reason: String
+        /// What this one has to choose from (none: it is one model), which of them answers, and how hard it thinks.
+        var models: [Model] = []
+        var model: String?
+        var level: String?
+
+        /// As `chat_models` carries it. A phone that knows no models of a service ignores them.
+        var json: [String: Any] {
+            var o: [String: Any] = ["id": id, "label": label, "available": available, "reason": reason]
+            guard available, !models.isEmpty else { return o }
+            o["models"] = models.map { ["id": $0.id, "name": $0.name, "levels": $0.levels, "usable": $0.usable] as [String: Any] }
+            o["model"] = model
+            o["level"] = level
+            return o
+        }
     }
+    /// `selected`: the one that answers now. Another model or level of the same service may be chosen while a reply is written
+    /// (it answers the next message), and by what is offered now, not by the list it was chosen from.
     static func validate(id: String, revision: String, requestID: String,
                          currentRevision: String, options: [Option], busy: Bool,
-                         identityBound: Bool) -> String? {
+                         identityBound: Bool, selected: String? = nil, model: String? = nil, level: String? = nil) -> String? {
         guard identityBound else { return "Check your pairing on the Mac." }
         guard requestID.utf8.count == 32, requestID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             return "Invalid model request. Try again."
@@ -465,6 +489,14 @@ enum HandsetModelPickerPolicy {
         }
         guard option.available else { return option.reason.isEmpty ? "Set up this model on your Mac first." : option.reason }
         guard !busy else { return "Try again when the reply or task ends." }
+        if let model {
+            guard let chosen = option.models.first(where: { $0.id == model }), chosen.usable else {
+                return "That model is not available right now."
+            }
+            if let level, !chosen.levels.contains(level) { return "\(chosen.name) does not think that way. Choose another level." }
+        } else if level != nil {
+            return "Invalid model request. Try again."
+        }
         return nil
     }
 }

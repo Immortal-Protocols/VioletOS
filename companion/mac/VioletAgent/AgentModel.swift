@@ -432,7 +432,7 @@ final class AgentModel: ObservableObject {
     private var chatModelSequence: UInt64 = 0
     private var chatModelFingerprint: Data?
     private var modelPickerReplyInFlight = false
-    private var modelSelectionReceipts: [String: (id: String, revision: String, error: String?)] = [:]
+    private var modelSelectionReceipts: [String: (id: String, revision: String, model: String?, level: String?, error: String?)] = [:]
     private var modelSelectionReceiptOrder: [String] = []
 
     private let handsetDictation = HandsetDictation()
@@ -4367,28 +4367,44 @@ final class AgentModel: ObservableObject {
 
     private var handsetChatModelOptions: [HandsetModelPickerPolicy.Option] {
         let localReady = speechEnabled && voiceModelsDownloaded && inklingAssetsInstalled
-        let localReason = !speechEnabled ? "Enable Violet on your Mac first."
-            : (!voiceModelsDownloaded ? "Finish voice model setup on your Mac first."
-               : (!inklingAssetsInstalled ? "Set up Inkling in Models on your Mac first." : ""))
+        // (as short as a row on a phone has room for)
+        let localReason = !speechEnabled ? "Off on your Mac" : (localReady ? "" : "Set up on your Mac")
         let cloudReady = codexInstalled && codexSignIn == .signedIn && activeLogin != nil
         let claudeReady = claudeSignIn == .signedIn && activeClaudeLogin != nil
         let antigravityReady = antigravitySignIn == .signedIn && activeAntigravityLogin != nil
+        let gpt = handsetModels(.codex, codexSignIn), claude = handsetModels(.claude, claudeSignIn), gemini = handsetModels(.antigravity, antigravitySignIn)
         return [
             .init(id: "local", label: "Inkling", available: localReady, reason: localReason),
-            .init(id: "codex", label: "ChatGPT", available: cloudReady, reason: cloudReady ? "" : "Sign in to ChatGPT on your Mac first."),
-            .init(id: "claude", label: "Claude", available: claudeReady, reason: claudeReady ? "" : "Sign in to Claude Code on your Mac first."),
-            .init(id: "antigravity", label: "Antigravity", available: antigravityReady, reason: antigravityReady ? "" : "Sign in to Google Antigravity on your Mac first.")
+            .init(id: "codex", label: "ChatGPT", available: cloudReady, reason: cloudReady ? "" : "Sign in on your Mac",
+                  models: gpt.models, model: gpt.model, level: gpt.level),
+            .init(id: "claude", label: "Claude", available: claudeReady, reason: claudeReady ? "" : "Sign in on your Mac",
+                  models: claude.models, model: claude.model, level: claude.level),
+            .init(id: "antigravity", label: "Antigravity", available: antigravityReady, reason: antigravityReady ? "" : "Sign in on your Mac",
+                  models: gemini.models, model: gemini.model, level: gemini.level)
         ]
+    }
+
+    /// The path the phone's messages take now: each has its own usual model until somebody picks one.
+    private var handsetPath: ChatPath { usesTypedChat ? .typedChat : .voiceWorker }
+
+    /// The models of a service as this Mac has them for its account, the one that answers and how hard it thinks.
+    private func handsetModels(_ provider: ModelProvider, _ signIn: CodexSignIn) -> (models: [HandsetModelPickerPolicy.Model], model: String?, level: String?) {
+        let choices = host.modelChoices
+        let decision = choices.decision(provider) { $0.path = handsetPath; $0.signedIn = signIn.signedIn }
+        let listed = (provider == .antigravity ? choices.antigravityCatalog : provider == .claude ? choices.claudeCatalog : choices.catalog)?.models ?? []
+        let models = decision.rows.prefix(12).map { row in
+            HandsetModelPickerPolicy.Model(id: row.id, name: row.name,
+                                           levels: listed.first { $0.id == row.id }?.efforts ?? (row.selected ? decision.levels : []),
+                                           usable: !row.unavailable)
+        }
+        return (Array(models), decision.route?.model, decision.level)
     }
 
     /// Snapshot belongs to this authenticated tenant and this Mac profile.
     /// A fresh opaque revision invalidates requests prepared against older choices.
     func sendChatModels(force: Bool = false, requestID: String? = nil, error: String? = nil) {
         guard phone != nil else { return }
-        let options = handsetChatModelOptions.map { option -> [String: Any] in
-            ["id": option.id, "label": option.label, "available": option.available, "reason": option.reason]
-        }
-        let state: [String: Any] = ["selected": backendKind.rawValue, "options": options]
+        let state: [String: Any] = ["selected": backendKind.rawValue, "options": handsetChatModelOptions.map(\.json)]
         let fingerprint = try? JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
         let changed = fingerprint != chatModelFingerprint
         if changed {
@@ -4411,13 +4427,14 @@ final class AgentModel: ObservableObject {
         let id = packet["id"] as? String ?? ""
         let revision = packet["revision"] as? String ?? ""
         let requestID = packet["request_id"] as? String ?? ""
+        let model = packet["model"] as? String, level = packet["level"] as? String
         sendChatModels()
         guard let key = phone?.key, online, host.tenants[key] === self else {
             sendChatModels(force: true, requestID: requestID, error: "Check your pairing on the Mac.")
             return
         }
         if let receipt = modelSelectionReceipts[requestID] {
-            let error = receipt.id == id && receipt.revision == revision ? receipt.error
+            let error = receipt.id == id && receipt.revision == revision && receipt.model == model && receipt.level == level ? receipt.error
                 : "This request identifier was already used for another model choice."
             sendChatModels(force: true, requestID: requestID, error: error)
             return
@@ -4426,14 +4443,20 @@ final class AgentModel: ObservableObject {
         let busy = targetKeys.contains { host.tenants[$0]?.handsetModelPickerBusy == true }
         var error = HandsetModelPickerPolicy.validate(id: id, revision: revision, requestID: requestID,
             currentRevision: chatModelRevision, options: handsetChatModelOptions, busy: busy,
-            identityBound: !targetKeys.isEmpty && targetKeys.contains(key))
-        if error == nil, let kind = AgentBackendKind(rawValue: id) {
+            identityBound: !targetKeys.isEmpty && targetKeys.contains(key), selected: backendKind.rawValue, model: model, level: level)
+        if error == nil, let kind = AgentBackendKind(rawValue: id), kind != backendKind || model == nil {
             error = host.setConversationBackend(kind, source: self)
+        }
+        // One of the service's own models, and how hard it thinks: the choice this Mac keeps for its account.
+        if error == nil, let model, let provider = ModelProvider(rawValue: id), provider == .codex || provider == .claude || provider == .antigravity {
+            let path = handsetPath
+            if host.modelChoices.route(path, provider: provider).model != model { host.modelChoices.choose(provider, model: model, path: path) }
+            if let level, host.modelChoices.route(path, provider: provider).effort != level { host.modelChoices.choose(provider, effort: level, path: path) }
         }
         // Invalid IDs never occupy the receipt cache. The profile revision changes
         // whenever a saved choice changes, including across process restarts.
         if requestID.utf8.count == 32 && requestID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
-            modelSelectionReceipts[requestID] = (id, revision, error)
+            modelSelectionReceipts[requestID] = (id, revision, model, level, error)
             modelSelectionReceiptOrder.append(requestID)
             if modelSelectionReceiptOrder.count > 256 {
                 let old = modelSelectionReceiptOrder.removeFirst()

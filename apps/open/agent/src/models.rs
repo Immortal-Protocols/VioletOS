@@ -15,13 +15,40 @@ pub fn label(id: &str) -> &'static str {
         _ => "Model",
     }
 }
+pub fn level(id: &str) -> String {
+    match id {
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Higher".into(),
+        "max" => "Max".into(),
+        _ => id.chars().take(1).flat_map(char::to_uppercase).chain(id.chars().skip(1)).collect(),
+    }
+}
+
+/// One of a service's own models, and the levels of thinking it offers, lightest first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub levels: Vec<String>,
+    /// The service still has it.
+    pub usable: bool,
+}
+
 #[derive(Clone)]
 pub struct ModelOption {
     pub id: String,
     pub available: bool,
     pub reason: String,
+    pub models: Vec<Model>,
+    pub model: Option<String>,
+    pub level: Option<String>,
 }
+mod list;
 pub struct ModelPicker {
+    offset: f32,
+    drag: Option<(f32,f32)>,
     pub selected: Option<String>,
     pub options: Vec<ModelOption>,
     pub revision: String,
@@ -35,6 +62,7 @@ pub struct ModelPicker {
 impl ModelPicker {
     pub fn new() -> Self {
         Self {
+            offset: 0., drag: None,
             selected: None,
             options: Vec::new(),
             revision: String::new(),
@@ -48,6 +76,7 @@ impl ModelPicker {
     }
     pub fn disconnected(&mut self) {
         self.uncertain = self.pending.is_some() || self.uncertain;
+        self.offset = 0.; self.drag = None;
         self.selected = None;
         self.options.clear();
         self.revision.clear();
@@ -92,17 +121,33 @@ impl ModelPicker {
             let Some(available) = option["available"].as_bool() else {
                 return false;
             };
-            parsed.push(ModelOption {
-                id: id.into(),
-                available,
-                reason: option["reason"]
-                    .as_str()
-                    .unwrap_or("")
-                    .chars()
-                    .take(100)
-                    .collect(),
-            });
-        }
+        // (names go into a setting and a file: nothing but plain letters)
+        let plain = |v: &Value, most: usize| v.as_str().filter(|s| !s.is_empty() && s.len() <= most && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))).map(String::from);
+        let models: Vec<Model> = option["models"].as_array().map_or(Vec::new(), |all| {
+            all.iter()
+                .filter_map(|m| {
+                    let id = plain(&m["id"], 64)?;
+                    let name: String = m["name"].as_str().unwrap_or(&id).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+                    let levels = m["levels"].as_array().map_or(Vec::new(), |l| l.iter().filter_map(|v| plain(v, 16)).take(5).collect());
+                    Some(Model { id, name, levels, usable: m["usable"] != false })
+                })
+                .take(12)
+                .collect()
+        });
+        parsed.push(ModelOption {
+            id: id.into(),
+            available,
+            reason: option["reason"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(100)
+                .collect(),
+            model: plain(&option["model"], 64).filter(|id| models.iter().any(|m| m.id == *id)),
+            level: plain(&option["level"], 16),
+            models,
+        });
+    }
         if selected != "bro" && !parsed.iter().any(|o| o.id == selected) {
             return false;
         }
@@ -139,6 +184,9 @@ impl ModelPicker {
         true
     }
     pub fn choose(&mut self, id: &str, now: Instant) -> Result<Value, String> {
+        self.choose_detail(id, None, None, now)
+    }
+    fn choose_detail(&mut self, id: &str, model: Option<&str>, level: Option<&str>, now: Instant) -> Result<Value,String> {
         if !self.ready {
             return Err("Connect your Mac to choose a model.".into());
         }
@@ -155,7 +203,11 @@ impl ModelPicker {
                 option.reason.clone()
             });
         }
-        if self.selected.as_deref() == Some(id) {
+        if let Some(name) = model {
+            let Some(m) = option.models.iter().find(|m| m.usable && m.id == name) else { return Err("Model unavailable.".into()) };
+            if level.is_some_and(|l| !m.levels.iter().any(|x| x == l)) { return Err("Thinking level unavailable.".into()) }
+        } else if level.is_some() { return Err("Choose a model first.".into()) }
+        if self.selected.as_deref() == Some(id) && model.is_none() {
             self.open = false;
             return Err(String::new());
         }
@@ -163,7 +215,10 @@ impl ModelPicker {
         self.pending = Some((request.clone(), now));
         self.error.clear();
         self.open = false;
-        Ok(json!({"t":"select_chat_model","id":id,"revision":self.revision,"request_id":request}))
+        let mut packet = json!({"t":"select_chat_model","id":id,"revision":self.revision,"request_id":request});
+        if let Some(m) = model { packet["model"] = m.into(); }
+        if let Some(l) = level { packet["level"] = l.into(); }
+        Ok(packet)
     }
     pub fn timed_out(&mut self, now: Instant) -> bool {
         if self
@@ -215,24 +270,24 @@ impl ModelPicker {
         // Center the model control on the same axis as the round voice and send keys.
         let (center, height) = if studio { (tools_y + 22., 36.) } else { (tools_y + 19., 32.) };
         fp::plate(cv, fp::bounds(x, center - height / 2., width, height), key);
+        let caption = self.caption();
         let text = if self.pending() {
             "Changing"
         } else {
-            self.selected.as_deref().map(label).unwrap_or("Model")
+            &caption
         };
         f.label_mid(
             cv,
             fp::t().caption,
-            text,
+            &f.fit(fp::t().caption, text, width - 24.),
             x + 4.,
             x + width - 20.,
             center - 9.,
             if self.ready { ink } else { dim },
         );
         fp::icon(cv, "chevron-down", x + width - 18., center - 5., 10., dim);
-        if !self.open {
-            return;
-        }
+        if !self.open { return; }
+        if studio && self.detailed() { return self.paint_list(cv,f,tools_y); }
         let (top, height, row_h, visible) = self.popup_layout(tools_y);
         fp::plate(cv, fp::bounds(20., top, 320., height), key);
         f.label(cv, fp::t().label, "Choose model", 32., top + 12., ink);
@@ -357,6 +412,24 @@ impl super::Agent {
         }
     }
     pub(crate) fn model_tap(&mut self, x: f32, y: f32, tools_y: f32, studio: bool) -> bool {
+        if self.models.open && studio && self.models.detailed() {
+            let choice = self.models.at(x,y,tools_y);
+            self.models.open = false;
+            self.models.error.clear();
+            if let Some((id,model,level)) = choice {
+                if !self.chat.pending.is_empty() { self.show_picker_error("Wait for your messages to send."); }
+                else if self.session.is_none() { self.show_picker_error("Connect your Mac to choose a model."); }
+                else {
+                    match self.models.choose_detail(&id,model.as_deref(),level.as_deref(),Instant::now()) {
+                        Ok(packet) => self.send_json_sure(packet),
+                        Err(e) if !e.is_empty() => self.show_picker_error(&e),
+                        _ => (),
+                    }
+                }
+            }
+            self.dirty = true;
+            return true;
+        }
         if self.models.open {
             let (top, _, row_h, visible) = self.models.popup_layout(tools_y);
             self.models.open = false;
@@ -388,6 +461,7 @@ impl super::Agent {
         }
         let (left, width) = ModelPicker::button(studio);
         if (left..left + width).contains(&x) && (tools_y..tools_y + if studio { 44. } else { 38. }).contains(&y) {
+            self.models.center_selection(tools_y);
             self.models.open = true;
             self.composer.attachment_menu = false;
             self.dirty = true;

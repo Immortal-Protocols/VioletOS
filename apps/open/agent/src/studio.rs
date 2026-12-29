@@ -55,7 +55,7 @@ const TIPS_CUT: (f32, f32) = (4., 348.);
 /// The empty conversation's window ends 60 over the composer; a conversation's words end 47
 /// over it (the log's 20 under them).
 const HELLO_FOOT: f32 = 60.;
-const TALK_FOOT: f32 = 27.;
+const TALK_FOOT: f32 = 20.;
 const TALK_PAD: f32 = 20.;
 /// The ring with an answer: 32 across, 28 in (the words' 34 less 6), the words 10 under it;
 /// "Thinking" in the second column, 10 after the ring's.
@@ -291,7 +291,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     cv.reset_clip();
     let (plus, mic, send) = (edit.press == Some(Press::Plus), edit.press == Some(Press::Mic), edit.press == Some(Press::Send));
     let grey = |on: bool| if on { KEY_PRESSED } else { KEY };
-    round_key(cv, PLUS_X, tools_y, grey(plus), "plus", WHITE, plus, 1.);
+    round_key(cv, PLUS_X, tools_y, if plus { KEY_PRESSED } else { TILE }, if edit.attachment_menu { "close" } else { "plus" }, WHITE, plus, 1.);
     if edit.dictation.is_some() {
         round_key(cv, MIC_X, tools_y, if mic { WHITE_PRESSED } else { WHITE }, "check", BLACK, mic, 1.);
     } else {
@@ -333,8 +333,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     if let Some((scale, alpha)) = pop.frame(now) {
         let start = tools_y - ATTACH_MENU_ABOVE;
         let frame = fp::bounds(20., start, attach_menu_w(f), ATTACH_MENU_H);
-        let dress = &fp::look().opposite;
-        popped(edit, cv, &[(frame, fp::look().corner.key, dress.strong)], (20., start + ATTACH_MENU_H), scale, alpha, |cv| draw_attach_menu(cv, f, start));
+        popped(edit, cv, &[(frame, 24., TILE)], (20., start + ATTACH_MENU_H), scale, alpha, |cv| draw_attach_menu(cv, f, start));
     }
     edit.attach_pop.set(pop);
     edit.menu_pop.set(motion::Pop::default());

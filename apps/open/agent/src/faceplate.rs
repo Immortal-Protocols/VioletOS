@@ -1963,6 +1963,16 @@ fn draw_attach_menu(cv: &mut Canvas, f: &Typography, start: f32) {
     let dress = &fp::look().opposite;
     let (row, label, icon_side) = (tokens::size::ROW_SM, fp::t().label, tokens::size::ICON_SM);
     let menu_w = attach_menu_w(f);
+    if studio::on() {
+        cv.round_rect(fp::bounds(20., start, menu_w, ATTACH_MENU_H), 24. * fp::SCALE, studio::TILE);
+        for (i, (name, _, icon)) in ATTACHMENTS.iter().enumerate() {
+            let y = start + i as f32 * row;
+            fp::icon(cv, icon, 38., y + (row - icon_side) / 2., icon_side, studio::INK);
+            let style = fp::t().caption;
+            f.label(cv, style, name, 38. + icon_side + 12., y + (row - style.line) / 2., studio::INK);
+        }
+        return;
+    }
     fp::plate(cv, fp::bounds(20., start, menu_w, ATTACH_MENU_H), dress.strong);
     for (i, (name, _, icon)) in ATTACHMENTS.iter().enumerate() {
         let y = start + i as f32 * row;
@@ -2150,6 +2160,7 @@ impl Agent {
             return self.sheet_down(f, x, y);
         }
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        if studio::on() && self.models.begin_drag(ly) { return; }
         let now = std::time::Instant::now();
         let talk = has_talk(self);
         let paired = self.paired();
@@ -2216,6 +2227,7 @@ impl Agent {
     pub fn touch_move(&mut self, x: i32, y: i32, t_us: u64) {
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let edit = &mut self.composer;
+        if self.models.drag_to(ly,edit.tool_y()) { self.dirty = true; return; }
         let Some(touch) = edit.touch.as_mut() else { return };
         if touch.keys {
             // (sliding from key to key, a second thumb: the keyboard's own model)
@@ -2270,6 +2282,7 @@ impl Agent {
 
     /// The finger lifted. True when the touch was the conversation's (it presses nothing).
     pub fn touch_up(&mut self, t_us: u64) -> bool {
+        self.models.end_drag();
         if let Some(s) = self.sheet.as_mut() {
             if s.press_take() {
                 self.dirty = true;
