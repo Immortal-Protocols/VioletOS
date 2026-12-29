@@ -687,7 +687,7 @@ def main() -> int:
     source_commit = args.source_commit or git_head_commit(repo_dir)
     # Refuse stale/absent notes before copying, signing or contacting notarization.
     import mac_whats_new
-    if source_commit != mac_whats_new.source_identity(repo_dir):
+    if source_commit != mac_whats_new.source_identity(repo_dir, release=True):
         raise SystemExit("--source-commit must identify the clean current release source")
     if version != str(info["CFBundleShortVersionString"]):
         raise SystemExit("--version must match the compiled app version")

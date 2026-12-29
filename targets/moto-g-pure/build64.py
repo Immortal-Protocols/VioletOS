@@ -197,8 +197,8 @@ def build(out, stock_path, probe_stage=None):
     packages.refuse_diagnostics(os.environ)
     if os.environ.get("VIOLET_RELEASE") == "1":
         import daily_release
-        daily_release.check(REPO)
         packages.companion_key_path(REPO, os.environ)
+        daily_release.check(REPO, publishing=True)
     os.environ["VIOLET_ARCH"] = ARCH
     import violet_arch
     violet_arch.require_components()

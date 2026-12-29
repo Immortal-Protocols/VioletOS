@@ -12,8 +12,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 VARIABLE = "VIOLET_RELEASE_SOURCE"
-# Switch in a separate rollout after the first cut and both builder rehearsals.
-REQUIRE_DAILY_FOR_PUBLICATION = False
+REQUIRE_DAILY_FOR_PUBLICATION = True
 ORIGINS = {"https://github.com/Immortal-Protocols/VioletOS", "git@github.com:Immortal-Protocols/VioletOS",
            "ssh://git@github.com/Immortal-Protocols/VioletOS"}
 
