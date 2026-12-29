@@ -110,6 +110,8 @@ pub trait Hardware {
     }
     /// Inform hardware overlay pipe (`DMA0`) how many rows from row 0 it should scan (`BAND_H..=H`).
     fn set_overlay_height(&mut self, _h: u32) {}
+    /// The plane under the transparent one, the Open Runtime's surface, keeps so much of its light (255: all of it), and `white` of 255 comes to it: from the next commit on, together with what is on the plane over it. The display engine does it; nothing of the surface is read or written.
+    fn page_keeps(&mut self, _keep: u8, _white: u8) {}
     /// Active overlay height in rows (`0` unless dual-pipe alpha overlay is active).
     fn overlay_height(&self) -> u32 {
         0

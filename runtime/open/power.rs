@@ -190,16 +190,8 @@ impl Runtime {
             }
             return;
         }
-        let agent_running = (0..super::MAX_APPS)
-            .any(|n| self.apps[n].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER));
-        if !agent_running && self.fs.stat(super::appstore::INSTALLER).is_some() {
-            match self.launch(super::appstore::INSTALLER, &[], None) {
-                Ok(_) => log!("power key held: started agent in background"),
-                Err(e) => {
-                    log!("power key held: could not start agent: {}", e);
-                    return;
-                }
-            }
+        if !self.agent_behind() {
+            return;
         }
         // (somebody who has "At your thumb" or "From below" from the OS Store: she comes to the thumb, and what is chosen there opens her page. The top edge draws that, over whatever is in front:
         // apps/open/topedge/src/thumb.rs. While she talks already the key does what it always does.)

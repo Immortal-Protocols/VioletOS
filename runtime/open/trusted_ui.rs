@@ -202,6 +202,9 @@ fn st() -> &'static mut State {
 pub(super) fn call(m: Message) -> Message {
     let r = m.call(sys::SLOT_DISPLAY);
     st().word = r.value;
+    if m.key == SCREEN_SYNC && r.op == OK && r.data[SYNC_MOVED] != 0 {
+        super::device::moving::of_display(&r.data[SYNC_MOVED..]);
+    }
     // Every SYNC consumes Display events, including the immediate screen-off call.
     if m.key == SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
         let gone = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
@@ -1059,6 +1062,8 @@ impl Runtime {
         }
         if events & EV_WRONG != 0 {
             note("wrong passcode");
+            // (felt, too: its dots shake in Display)
+            super::haptic::play("error");
         }
         if events & EV_WAITED != 0 {
             note("passcode not checked: waiting");

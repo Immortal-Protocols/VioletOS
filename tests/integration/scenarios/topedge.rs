@@ -26,7 +26,7 @@ fn only_the_edge_says_how_it_stands_and_only_the_phones_own_apps_speak_there() {
     let edge = Caller { system: true, opener: true, edge: true, ..Caller::default() };
     let home = Caller { front: true, system: true, opener: true, home: true, ..Caller::default() };
     let app = Caller { front: true, ..Caller::default() };
-    for verb in ["take", "tell", "ground"] {
+    for verb in ["take", "tell", "ground", "calls"] {
         assert_eq!(may("top", Some(verb), &edge), Ok(()), "{verb}");
         assert!(may("top", Some(verb), &home).is_err() && may("top", Some(verb), &app).is_err(), "{verb}");
     }
@@ -85,6 +85,31 @@ fn whoever_is_in_front_says_that_something_was_copied_and_nothing_else() {
     w.front(Some(tides));
     assert_eq!(w.app(tides).sys("top copied"), "ok");
     assert!(w.app(rounds).sys("top copied").starts_with("error"));
+}
+
+/// The OS Store puts on what Violet's button is, and that alone is what the edge reads to have it stand on Home (apps/lib/violet/src/faceplate/look.rs `violet_stands`), after a restart too. How she comes when the side key is held is another word
+/// (`fp.violet`, power.rs), and nobody has said that: she comes out of the side as before. Taken off, there is nothing of it left to stand there.
+#[test]
+fn a_button_from_the_store_is_there_for_the_edge_and_says_nothing_of_the_side_key() {
+    let edge = include_str!("../../../apps/open/topedge/manifest.txt");
+    let store = include_str!("../../../apps/open/osstore/manifest.txt");
+    let mut w = World::boot(Image::new().app("topedge", edge).app("osstore", store));
+    let of = w.open_app("osstore");
+    w.front(Some(of));
+    for line in ["set fp.button drop", "set fp.rev 7"] {
+        assert!(w.app(of).sys(line).starts_with("ok"), "{line}");
+    }
+    let reads = |w: &mut World| {
+        let i = w.start("/apps/topedge", None).unwrap();
+        ["get fp.button", "get fp.violet"].map(|l| w.app(i).sys(l).trim().to_string())
+    };
+    assert_eq!(reads(&mut w), ["drop", ""]);
+    let mut w = w.reboot();
+    assert_eq!(reads(&mut w), ["drop", ""], "and after a restart");
+    let of = w.open_app("osstore");
+    w.front(Some(of));
+    assert!(w.app(of).sys("set fp.button plain").starts_with("ok"));
+    assert_eq!(reads(&mut w), ["plain", ""]);
 }
 
 /// The agent says it with `top say`, as before; what copies for it says it, too, and that is one word on the glass.
