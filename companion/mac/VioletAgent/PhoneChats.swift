@@ -154,6 +154,7 @@ enum PhoneChats {
     struct Say: Equatable {
         var id: String, mid: String, text: String
         var new = false
+        var modPackage: String?
 
         init?(_ message: [String: Any]) {
             guard let id = message["id"] as? String, let mid = message["mid"] as? String, let text = message["text"] as? String else { return nil }
@@ -161,6 +162,11 @@ enum PhoneChats {
             self.mid = mid
             self.text = text
             new = message["new"] as? Bool ?? false
+            if let raw = message["modPackage"], !(raw is NSNull) {
+                guard let package = raw as? String,
+                      package.range(of: "^[a-z0-9_-]{1,23}$", options: .regularExpression) != nil else { return nil }
+                modPackage = package
+            }
         }
     }
 

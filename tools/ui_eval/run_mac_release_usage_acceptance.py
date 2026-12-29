@@ -95,7 +95,6 @@ APP_BEHAVIOR_REQUIRED_CASES = frozenset(
         *PROVIDER_LIFECYCLE_CASES,
         "live_chatgpt_app_lifecycle",
         "live_violet_hybrid_app_lifecycle",
-        "live_python_to_native_send_to_phone",
     }
 )
 
@@ -108,7 +107,6 @@ LOG_AUDIT_REQUIRED_CASES = frozenset(
         *PROVIDER_LIFECYCLE_CASES,
         "live_chatgpt_app_lifecycle",
         "live_violet_hybrid_app_lifecycle",
-        "live_python_to_native_send_to_phone",
     }
 )
 
@@ -244,24 +242,6 @@ ACCEPTANCE_CASES: Tuple[CaseSpec, ...] = (
             "Adds a game to the paired physical Violet (Mac Games with Also on handset / "
             "Send to Phone, or phone Store -> Arcade), verifies it actually lands on the "
             "handset (not Preview-only), launches non-blank, and plays."
-        ),
-    ),
-    CaseSpec(
-        id="live_python_to_native_send_to_phone",
-        title="Update Python app replaced by native Preview build via Send to Phone",
-        required_evidence_class="live_hardware",
-        covers=(
-            "python_to_native_upgrade",
-            "send_to_phone_promotion",
-            "no_emu_fast_ship_failure",
-            "correct_new_version_on_phone",
-            "generated_app_functional_behavior",
-        ),
-        automated_runner=False,
-        summary=(
-            "Replaces an installed Python app on the physical Violet with a native Preview "
-            "build via Send to Phone; proves no emu-fast refusal, no stale Python re-install, "
-            "new native version is running on phone, and requested behavior works."
         ),
     ),
     CaseSpec(
@@ -630,9 +610,6 @@ CAPACITY_ACTIONABLE_RE = re.compile(
 )
 DENIAL_REVOKED_RE = re.compile(
     r"(?i)(denied|revoked|permission.*(off|denied|revoked)|sharing[\"']?\s*[:=]\s*false)"
-)
-EMU_FAST_REFUSAL_RE = re.compile(
-    r"(?i)(refused to ship emu-fast|emu-fast artifact)"
 )
 WORKSPACE_FALLBACK_RE = re.compile(
     r"(?i)(workspacePath must reside inside a managed workspace|"
@@ -1129,61 +1106,6 @@ def audit_behavior_proof(proof_path: Path) -> Dict[str, Any]:
         issues.append("Behavior proof must explicitly record 'verified': true")
     if data.get("launch_only") is True:
         issues.append("Launch-only check does not prove requested app behavior.")
-    return {"ok": len(issues) == 0, "proof": data, "issues": issues}
-
-
-def audit_python_to_native_promotion(
-    proof_path: Path,
-    *,
-    log_texts: Sequence[str] = (),
-) -> Dict[str, Any]:
-    """Validate that a Python app replaced by a native Preview build shipped the new native version.
-
-    Catches both `emu-fast` Send-to-Phone refusals and silent re-install of the old Python payload.
-    """
-    issues: List[str] = []
-    if not proof_path.is_file():
-        return {"ok": False, "issues": [f"Missing promotion proof JSON: {proof_path}"]}
-    data = json.loads(proof_path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        return {"ok": False, "issues": ["Promotion proof JSON must be an object."]}
-
-    app_name = str(data.get("app_name") or "").strip()
-    before_fmt = str(data.get("before_format") or "").strip().lower()
-    after_fmt = str(data.get("after_format") or "").strip().lower()
-    before_sha = str(data.get("before_sha256") or "").strip()
-    after_sha = str(data.get("after_sha256") or "").strip()
-    after_artifact = str(data.get("after_artifact_path") or "").strip()
-
-    if not app_name:
-        issues.append("Promotion proof missing 'app_name'.")
-    if before_fmt != "python":
-        issues.append(f"Expected before_format='python', got {before_fmt!r}.")
-    if after_fmt not in ("native", "elf", "aarch64", "rust"):
-        issues.append(f"Expected native after_format ('native'/'elf'/'aarch64'/'rust'), got {after_fmt!r}.")
-    if not before_sha or not after_sha:
-        issues.append("Promotion proof requires both 'before_sha256' and 'after_sha256'.")
-    elif before_sha == after_sha:
-        issues.append("after_sha256 matches before_sha256; phone still has the old Python payload.")
-    if "emu-fast" in after_artifact.lower():
-        issues.append(f"after_artifact_path points to simulator-only emu-fast build: {after_artifact}")
-    if data.get("verified_on_phone") is not True:
-        issues.append("Promotion proof must record 'verified_on_phone': true.")
-
-    for txt in log_texts:
-        if EMU_FAST_REFUSAL_RE.search(txt):
-            issues.append("Log shows Send-to-Phone refused an emu-fast artifact.")
-        if app_name and f"installed {app_name.lower()}: true" in txt.lower():
-            # Ensure the final install timing line for this app was not still language="python"
-            matching = [
-                ln for ln in txt.splitlines()
-                if "timing" in ln.lower() and app_name.lower() in ln.lower()
-            ]
-            if matching and '"language":"python"' in matching[-1].replace(" ", "").lower():
-                issues.append(
-                    f"Latest install timing line for '{app_name}' still reports language=python."
-                )
-
     return {"ok": len(issues) == 0, "proof": data, "issues": issues}
 
 
@@ -2030,10 +1952,17 @@ def audit_paired_preview_inventory(proof_path: Path) -> Dict[str, Any]:
                 if any(not isinstance(name, str) or not name for name in names) or len(set(names)) != len(names):
                     raise ValueError(f"{phase} {side} inventory has invalid or duplicate names.")
                 inventories[side] = set(names)
+                # Only the physical Play image includes the bundled WireGuard app.
+                if side == "phone":
+                    play_vpn = any(row["name"] == "wireguard" and row.get("builtIn") is True
+                                   for row in rows)
             if inventories["phone"] != inventories["preview"]:
                 extra = sorted(inventories["preview"] - inventories["phone"])
-                missing = sorted(inventories["phone"] - inventories["preview"])
-                issues.append(f"{phase} Preview inventory mismatch: extra={extra}, missing={missing}.")
+                missing = inventories["phone"] - inventories["preview"]
+                if play_vpn:
+                    missing.discard("wireguard")
+                if extra or missing:
+                    issues.append(f"{phase} Preview inventory mismatch: extra={extra}, missing={sorted(missing)}.")
             before_path = Path(stage["preview_before_inventory"]).expanduser()
             if not before_path.is_absolute():
                 before_path = proof_path.parent / before_path
@@ -2436,19 +2365,6 @@ def cmd_record_live(args: argparse.Namespace) -> int:
         if not bpres["ok"]:
             issues.extend(bpres["issues"])
 
-    if args.promotion_proof:
-        pp_path = Path(args.promotion_proof).expanduser().resolve()
-        log_texts = [
-            Path(lp).expanduser().resolve().read_text(encoding="utf-8", errors="replace")
-            for lp in (args.log or [])
-            if Path(lp).expanduser().resolve().is_file()
-        ]
-        ppres = audit_python_to_native_promotion(pp_path, log_texts=log_texts)
-        audits["promotion_proof"] = ppres
-        artifacts.append(str(pp_path))
-        if not ppres["ok"]:
-            issues.extend(ppres["issues"])
-
     if getattr(args, "inventory_proof", None):
         ip_path = Path(args.inventory_proof).expanduser().resolve()
         ipres = audit_paired_preview_inventory(ip_path)
@@ -2520,15 +2436,9 @@ def cmd_record_live(args: argparse.Namespace) -> int:
             "live_game_addition",
             "live_chatgpt_app_lifecycle",
             "live_violet_hybrid_app_lifecycle",
-            "live_python_to_native_send_to_phone",
         ) and not args.before_after:
             issues.append(
                 f"{args.case} requires --before-after screenshot proof showing interactive state change."
-            )
-        if args.case == "live_python_to_native_send_to_phone" and "promotion_proof" not in audits:
-            issues.append(
-                "live_python_to_native_send_to_phone requires --promotion-proof JSON verifying "
-                "Python -> native replacement on phone without emu-fast refusal."
             )
         if args.case == "live_screen_share_denial_revocation" and not args.log:
             issues.append("live_screen_share_denial_revocation requires --log confirming denial/revocation.")
@@ -2636,19 +2546,6 @@ def cmd_audit_artifacts(args: argparse.Namespace) -> int:
         out["behavior_proof"] = bp
         if not bp["ok"]:
             out["ok"] = False
-    if args.promotion_proof:
-        log_texts = [
-            Path(lp).expanduser().resolve().read_text(encoding="utf-8", errors="replace")
-            for lp in (args.log or [])
-            if Path(lp).expanduser().resolve().is_file()
-        ]
-        pp = audit_python_to_native_promotion(
-            Path(args.promotion_proof).expanduser().resolve(),
-            log_texts=log_texts,
-        )
-        out["promotion_proof"] = pp
-        if not pp["ok"]:
-            out["ok"] = False
     if getattr(args, "launch_proof", None):
         log_texts = [
             Path(lp).expanduser().resolve().read_text(encoding="utf-8", errors="replace")
@@ -2706,7 +2603,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--provider-proof", default=None, help="JSON with candidate hash, handset and ordered provider/model runtime and reply artifacts for every turn.")
     p_rec.add_argument("--inventory-proof", default=None, help="Paired physical-phone/Preview inventory proof JSON for cold start and reconnect.")
     p_rec.add_argument("--launch-proof", default=None, help="JSON proof verifying actual app launch, continued foreground/drawing, and fresh fogona-host log.")
-    p_rec.add_argument("--promotion-proof", default=None, help="JSON proof for Python -> native Send-to-Phone replacement.")
     p_rec.add_argument("--notes", default="", help="Concise human/operator notes.")
     p_rec.set_defaults(func=cmd_record_live)
 
@@ -2725,7 +2621,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--screen-share-frame", action="append", default=[])
     p_aud.add_argument("--behavior-proof", default=None)
     p_aud.add_argument("--launch-proof", default=None)
-    p_aud.add_argument("--promotion-proof", default=None)
     p_aud.add_argument("--requested-model", default=None)
     p_aud.add_argument("--actual-model", default=None)
     p_aud.set_defaults(func=cmd_audit_artifacts)

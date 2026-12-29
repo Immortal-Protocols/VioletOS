@@ -27,6 +27,21 @@ class Violet(unittest.TestCase):
     def tearDown(self):
         self.data.cleanup()
 
+    def test_unhandled_script_hint_has_no_message_filename_or_locals(self):
+        program = r"""
+import sys, violet
+assert sys.excepthook is sys.__excepthook__  # importing the SDK on a host is inert
+def outer():
+    secret = 'do not report this'
+    exec(compile("raise ValueError('private')", "/private/file", "exec"), {})
+try:
+    outer()
+except ValueError:
+    print(violet._main_error_line(sys.exc_info()[2]))
+"""
+        out = subprocess.check_output([sys.executable, "-c", program], cwd=os.path.dirname(os.path.abspath(__file__)))
+        self.assertEqual(out, b"6\n")
+
     def test_screen_import_does_not_load_json_but_storage_uses_real_json(self):
         source = os.path.dirname(os.path.abspath(__file__))
         code = r"""
@@ -249,6 +264,23 @@ class Llm(unittest.TestCase):
         with self.assertRaises(violet.AgentError) as e:
             violet.llm("hi")
         self.assertEqual(e.exception.code, "unavailable", "the fake screen has no Agent")
+
+
+
+class ApiLevel(unittest.TestCase):
+    def answer(self, said):
+        real, violet.sys_command = violet.sys_command, lambda line: said if line == "api" else ""
+        try:
+            return violet.api_level()
+        finally:
+            violet.sys_command = real
+
+    def test_the_level_the_system_says(self):
+        self.assertEqual(self.answer("level=3"), 3)
+
+    def test_a_system_from_before_api_levels_is_level_zero(self):
+        for said in ("", "error unknown command", "level=", "level=x"):
+            self.assertEqual(self.answer(said), 0, said)
 
 
 if __name__ == "__main__":

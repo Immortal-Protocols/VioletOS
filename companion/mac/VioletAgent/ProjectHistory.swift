@@ -123,6 +123,17 @@ final class ProjectHistory {
         return revision
     }
 
+    /// A restore moves the history head without producing a new binary.
+    func isExactRestore(projectID: UUID, head: String, of built: String) throws -> Bool {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        guard Self.validObject(head), Self.validObject(built) else { return false }
+        let repo = try repository(projectID, create: false)
+        guard try current(repo) == head,
+              try revision(head, repo: repo).metadata.restoredFrom == built else { return false }
+        let tree = try output(repo, ["rev-parse", "--verify", head + "^{tree}"])
+        return try Self.validObject(tree) && tree == output(repo, ["rev-parse", "--verify", built + "^{tree}"])
+    }
+
     func revisions(projectID: UUID) throws -> [Revision] {
         Self.lock.lock(); defer { Self.lock.unlock() }
         let repo = try repository(projectID, create: false)

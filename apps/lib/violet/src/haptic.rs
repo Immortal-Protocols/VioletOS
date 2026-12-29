@@ -92,7 +92,7 @@ pub fn haptic(kind: &str) {
     let Some(signal) = waveform(kind) else {
         return;
     };
-    if cfg!(target_os = "macos") {
+    if cfg!(not(target_env = "musl")) {
         return;
     }
     if !allowed() {

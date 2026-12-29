@@ -150,6 +150,8 @@ pub struct World {
     image: Image,
     installed: Vec<(Entry, Vec<u8>)>,
     root: Option<RootFrom>,
+    /// The app `uninstall_for_now` took away.
+    gone: Option<(Entry, Vec<u8>)>,
 }
 
 /// Seeds differ per World so two phones never share a layout by accident.
@@ -229,6 +231,7 @@ impl World {
             pool,
             fs,
             store,
+            diary: Default::default(),
             apps: core::array::from_fn(|_| None),
             book,
             focused: true,
@@ -243,13 +246,16 @@ impl World {
             names: names::Names::new(),
             screen_access: open::snapshot::ScreenAccess::default(),
             pipes: open::loopback::Budget::new(),
+            places: Default::default(),
+            said: Default::default(),
+            told: Vec::new(),
             app_shown: true,
             motion: None,
             gpu_parked: Vec::new(),
             gpu_frozen: 0,
             gpu_vsync_paced: 0,
         };
-        let mut w = World { rt, screen: Screen, touch: Touch::default(), image, installed: kept.installed, root: kept.root };
+        let mut w = World { rt, screen: Screen, touch: Touch::default(), image, installed: kept.installed, root: kept.root, gone: None };
         // guard.rs `shield_tick`'s first turn: the saved Mac link.
         w.rt.shield.link = shield::link_at_boot(w.rt.fs.contents(shield::LINK_FILE));
         // Home starts once /data is open (mod.rs `poll_runtime`).
@@ -324,7 +330,8 @@ impl World {
     /// manifest it was installed with (appstore.rs keeps it).
     pub fn install(&mut self, name: &str, manifest: &str) {
         let bytes = program(&format!("installed-{name}"));
-        self.rt.forget_consent(name);
+        self.rt.settle_app(name, false);
+        self.rt.diary_app(name, true);
         let f = self.rt.fs.writable(&format!("/apps/{name}"), true, true, 0).expect("/apps is there");
         f.extend_from_slice(&bytes);
         let entry = Entry { name: name.to_string(), package: false, bundle: false, manifest: manifest.to_string() };
@@ -359,11 +366,48 @@ impl World {
         self.committed_replacement(name, true);
     }
     pub fn uninstall(&mut self, name: &str) {
+        self.take_out(name);
+        self.rt.settle_app(name, true);
+        self.rt.diary_app(name, false);
+        self.rt.diary_forget(name);
+    }
+    /// The installed apps' directory without `name`.
+    fn take_out(&mut self, name: &str) {
         self.rt.store.entries.retain(|e| e.name != name);
+        self.gone = self.installed.iter().find(|e| e.0.name == name).cloned();
         self.rt.store.bundle_archives.retain(|(n, _)| n != name);
         self.installed.retain(|e| e.0.name != name);
         let _ = self.rt.fs.unlink(&format!("/apps/{name}"), false);
-        self.rt.forget_app(name);
+    }
+    /// "uninstall NAME undo" (device.rs `remove_app`): whether it can be
+    /// taken back. `cut`: the power goes before the directory is written.
+    pub fn uninstall_for_now(&mut self, name: &str, cut: bool) -> bool {
+        if !self.rt.note_removed(name, clock::now_ns()) {
+            self.uninstall(name);
+            return false;
+        }
+        if !cut {
+            self.take_out(name);
+            self.rt.forget_consent(name);
+            self.rt.diary_app(name, false);
+        }
+        true
+    }
+    /// "uninstall undo NAME" (device.rs `take_back`): whether it is there
+    /// again. `cut`: the power goes right after the directory is written.
+    pub fn take_back(&mut self, name: &str, cut: bool) -> bool {
+        if !self.rt.comes_back(name, clock::now_ns()) {
+            return false;
+        }
+        let Some((entry, bytes)) = self.gone.take().filter(|g| g.0.name == name) else { return false };
+        self.rt.fs.writable(&format!("/apps/{name}"), true, true, 0).unwrap().extend_from_slice(&bytes);
+        self.rt.store.entries.push(entry.clone());
+        self.installed.push((entry, bytes));
+        if !cut {
+            self.rt.unnote_removed();
+            self.rt.diary.back(name);
+        }
+        true
     }
     /// Bring app `i` to the front (None: Home).
     pub fn front(&mut self, i: Option<usize>) {

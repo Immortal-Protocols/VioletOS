@@ -35,8 +35,12 @@ mod app_motion;
 mod replacement;
 #[cfg(fogona_vulkan)]
 mod launch_cover;
-/// One frame of an app's movement, drawn (device.rs `render_motion`).
+/// One frame of an app's movement, drawn (stage.rs has what of it).
 mod motion_draw;
+/// What a frame of openings and closings is made of (moving.rs joins it to the screen).
+mod stage;
+/// Where what is in front came from, and so where it goes.
+mod places;
 pub mod haptic;
 mod location;
 pub mod frames;
@@ -80,10 +84,12 @@ pub mod shm_ring;
 pub mod shm;
 pub mod sysui;
 pub mod mic_policy;
+pub mod night;
 pub mod trusted_ui;
 mod snapshot;
 pub mod policy;
 pub mod manifest;
+pub mod diary;
 pub mod shield;
 // scorer.rs and scorer_model.rs are built into the Sentinel (system/sentinel/), not here.
 pub mod guard;
@@ -120,6 +126,12 @@ pub mod tz;
 pub mod update;
 pub mod hotswap;
 pub mod overlay;
+/// The phone's top edge: how its frames lie over the app in front (device.rs `topedge`).
+pub mod toplayer;
+/// Where Violet looks at a page it goes softly out of focus.
+pub mod fog;
+/// Light turns into dark on all of the glass (device.rs `turning`).
+pub mod turn;
 pub mod twin;
 pub mod lock;
 pub mod power;
@@ -371,6 +383,7 @@ pub struct App {
     pub exit_code: Option<i32>,
     /// SHA-256 of the program file (the script, for interpreted programs).
     pub digest: [u8; 32],
+    pub diagnostic: sysui::incident::Program,
     /// Not part of the boot image (written or pushed since boot).
     pub new_hash: bool,
     /// Violet Shield: the app this program belongs to (shield.rs `owner_of`).
@@ -386,16 +399,27 @@ pub struct App {
     pub multitouch: bool,
 }
 
+impl App {
+    fn location(&self, pc: u64) -> Option<sysui::incident::Location> {
+        let sysui::incident::Program::Native { digest, .. } = self.diagnostic else { return None };
+        let value = self.diagnostic.linked_pc(pc)?;
+        let v = self.space.find(pc)?;
+        (v.prot & procmgr::PROT_EXEC != 0).then_some(sysui::incident::Location { digest, value })
+    }
+}
+
 /// Room the pool keeps for the app in front: a launch closes background apps
 /// until this much is free (32 MiB).
 const RESERVE_PAGES: usize = 32 * sys::MIB_PAGES;
 
 pub struct Runtime {
+    incidents: sysui::incident::Book,
     pub k: Kernel,
     pub pool: Pool,
     pub fs: Files,
     /// Installed apps kept on disk (appstore.rs).
     pub store: appstore::Store,
+    pub diary: diary::Diary,
     pub apps: [Option<App>; MAX_APPS],
     untypeds: Vec<u32>,
     /// The capability policy: the image's manifests and the user's answers (manifest.rs).
@@ -450,6 +474,7 @@ pub struct Runtime {
     /// The "wifi" commands' running Radio requests.
     pub wifi: wifi::Wifi,
     location: location::Location,
+    night: night::Night,
     /// Present cost, input-to-frame latency and touch polling (frames.rs).
     pub frames: frames::Frames,
     /// The agent's finger in progress (frames.rs Gesture).
@@ -464,7 +489,7 @@ pub struct Runtime {
     pub app_limit: usize,
     /// Memory pressure and the apps closed for memory (lifecycle.rs).
     pub life: lifecycle::Book,
-    /// The power key: screen off and on, the power sheet (power.rs).
+    /// The power key: screen off and on, held the agent (power.rs).
     pub power: power::Power,
     /// QEMU-only unified shared-memory ring state (zero-sized elsewhere).
     pub shm: shm::Shm,
@@ -560,6 +585,16 @@ fn badge(app: usize, thread: usize) -> u32 {
     sender::fault_badge(app, thread)
 }
 
+/// Only read the reserved tail of an existing status page. Earlier
+/// supervisors leave the words zero. No extra capabilities for Open.
+fn supervisor_word(i: usize) -> u32 {
+    #[cfg(fogona_usb_status)]
+    let page = (0x09b1_0000 + 128 * 4) as *const u32;
+    #[cfg(not(fogona_usb_status))]
+    let page = (0x0917_0000 + 960 * 4) as *const u32;
+    unsafe { page.add(i).read_volatile() }
+}
+
 impl Runtime {
     fn new() -> Result<Runtime, i32> {
         let mut k = Kernel::new();
@@ -575,12 +610,17 @@ impl Runtime {
         log!("memory: the process manager holds the pool ({} MiB for apps, {} app slots); this process sees its heap and the screen surfaces only", boot.app_pages / sys::MIB_PAGES, boot.slots);
         #[cfg(target_arch = "aarch64")]
         log!("net: the network bridge (component 28) answers (online {}); it holds the socket pages and the resolver, this process maps neither", net::Net::new(true).online());
+        let mut incidents = sysui::incident::Book::default();
         // Emulator test images only (cfg net_fault_probe): the bridge faults
         // on a request, the supervisor starts it alone again, this call gets
         // EIO and the next is answered (services/net/process.rs).
         #[cfg(all(target_arch = "aarch64", net_fault_probe))]
         {
+            let before = supervisor_word(0);
             let (got, online) = net::probe_fault();
+            if got == -5 && online == 3 {
+                incidents.acknowledge_probe(before, 28, supervisor_word);
+            }
             log!("net: a fault in the network bridge (probe) restarted it alone: the request got {}, then online {}", got, online);
         }
         #[cfg(target_arch = "aarch64")]
@@ -592,7 +632,11 @@ impl Runtime {
         // Bluetooth service (services/bluetooth/process.rs).
         #[cfg(all(target_arch = "aarch64", bt_fault_probe))]
         {
+            let before = supervisor_word(0);
             let (got, answered) = btlink::probe_fault();
+            if got == -5 && answered {
+                incidents.acknowledge_probe(before, 23, supervisor_word);
+            }
             log!("bluetooth: a fault in the Bluetooth service (probe) restarted it alone: the request got {}, then {}", got, if answered { "answered" } else { "silent" });
         }
         // 64 KiB of this process's own kernel memory for Reply objects (MCS).
@@ -668,7 +712,11 @@ impl Runtime {
             // again, this call gets EIO and /data is read into it again.
             #[cfg(all(target_arch = "aarch64", files_fault_probe))]
             {
+                let before = supervisor_word(0);
                 let got = data::probe_fault();
+                if got == -5 && data::kept() && data::restarts() == 1 {
+                    incidents.acknowledge_probe(before, 29, supervisor_word);
+                }
                 log!("files: a fault in the file bridge (probe) restarted it alone: the request got {}, then {} restart, /data kept {}", got, data::restarts(), data::kept());
             }
             btlink::data_ready();
@@ -692,12 +740,19 @@ impl Runtime {
         // apps' pool at most (the process manager's page cache holds a quarter).
         memory::pagein::set_limit((pool.app_pages / 8) as u64);
         Ok(Runtime {
+            incidents: {
+                if trusted_ui::opened() {
+                    fs.with(sysui::incident::FILE, |bytes| incidents.restore(bytes));
+                }
+                incidents
+            },
             app_limit,
             life: lifecycle::Book::default(),
             k,
             pool,
             fs,
             store,
+            diary: diary::Diary::default(),
             apps: core::array::from_fn(|_| None),
             home: None,
             home_tried: false,
@@ -747,6 +802,7 @@ impl Runtime {
             twin: twin::TwinState::new(),
             wifi: wifi::Wifi::default(),
             location: location::Location::default(),
+            night: night::Night::default(),
             frames: frames::Frames::default(),
             gesture: None,
             beam: scanout::Beam::default(),
@@ -768,6 +824,7 @@ impl Runtime {
     /// and the answers kept in /data come in now, before Home starts.
     pub fn open_data(&mut self) {
         let listed = data::load(&mut self.fs);
+        self.fs.with(sysui::incident::FILE, |bytes| self.incidents.restore(bytes));
         btlink::data_ready();
         self.store = appstore::Store::load(self.fs.local_mut(), &mut data::AppWindow);
         self.book = manifest::Book::load(&mut self.fs);
@@ -822,7 +879,7 @@ impl Runtime {
     fn warm_tick(&mut self, now: u64) {
         /// Home's own applications (the Faceplate ones); a browser or a test is not warmed.
         /// In the order they are warmed: the most used first (there are not slots for all).
-        const WARM: [&str; 14] = ["settings", "notes", "music", "locomo", "recorder", "store", "calculator", "compass", "maps", "health", "chess", "pixels", "missions", "myviolet"];
+        const WARM: [&str; 15] = ["settings", "notes", "music", "locomo", "recorder", "store", "calculator", "compass", "maps", "health", "chess", "pixels", "missions", "myviolet", "arcade"];
         if now < self.warm_next {
             return;
         }
@@ -1008,6 +1065,7 @@ impl Runtime {
                 None => alloc::format!("{} not found", path),
             }
         })?;
+        self.fits_api_level(path)?;
         let mut program = String::from(path);
         let mut argv: Vec<String> = Vec::new();
         // What the app runs as (App::path: /proc/self/exe, so musl's $ORIGIN):
@@ -1086,6 +1144,18 @@ impl Runtime {
                 sentinel::sha256(image)
             }
         });
+        // Shield's bundle measurement includes the path. Keep it independent
+        // of a diagnostic ID, which must identify the code alone. A dynamic
+        // program loaded via ld.so has no verified main text range here.
+        let diagnostic_digest = if via.is_some() {
+            None
+        } else if let Some((_, backing, _)) = &static_backed {
+            bundle::sealed::program_id(backing.first_sector, backing.offset, backing.len)
+        } else if bundle_len.is_some() {
+            Some(bundle::chunk_digest(image)) // complete eager file, including Python scripts
+        } else {
+            Some(digest)
+        };
         let digest_ms = sys::now_ns().saturating_sub(t_digest) / 1_000_000;
         let authentic = self.is_authentic_layer(&program, &digest);
         let new_hash = !authentic && (self.fs.from_layer(&program) || owned_first.is_some() || static_backed.is_some() || via.is_some());
@@ -1235,6 +1305,7 @@ impl Runtime {
             pid,
             name,
             path: app_path,
+            diagnostic: sysui::incident::Program::identify(loaded.text, program == measured, program == "/bin/python3", diagnostic_digest),
             space,
             cnode,
             threads: Vec::new(),
@@ -1284,7 +1355,6 @@ impl Runtime {
         }
         let app_name = self.apps[index].as_ref().unwrap().name.clone();
         self.sentinel.note_exec(pid, &app_name, &digest);
-        let _ = measured;
         let line = argv.join(" ");
         match self.gate(index, &Action::SpawnApp { path: &line }) {
             Gate::Deny | Gate::Killed => {
@@ -1635,6 +1705,13 @@ impl Runtime {
             }
             unsafe { ((r.mrs[0] & 0xffc) as usize as *mut u32).write_volatile(0) };
         }
+        // Save the full instruction pointer before servicing a signal can
+        // reuse the IPC buffer. Never use the VM fault's data address.
+        #[cfg(target_arch = "aarch64")]
+        let fault_pc = sys::wide()[0];
+        #[cfg(not(target_arch = "aarch64"))]
+        let fault_pc = sysui::incident::instruction_pc(r.mrs[0],
+            r.label == sys::FAULT_USER_EXCEPTION && r.length >= 3 && signal::thumb(r.mrs[2]));
         match r.label {
             #[cfg(target_arch = "aarch64")]
             sys::FAULT_UNKNOWN_SYSCALL => {
@@ -1712,6 +1789,7 @@ impl Runtime {
                     let app = self.apps[index].as_mut().unwrap();
                     let (pages, tables) = app.space.usage();
                     log!("{} (pid {}): bad memory access ({:?}) at {:#x}, pc {:#x} ({} KiB free; it held {} KiB in {} tables)", app.name, app.pid, access, addr, pc, self.pool.available() * sys::PAGE_KIB, pages * sys::PAGE_KIB, tables);
+                    self.incidents.note(sysui::Incident::BadAccess, app.location(u64::from(pc)));
                     app.exit_code = Some(139);
                     self.reap(index);
                 }
@@ -1721,6 +1799,11 @@ impl Runtime {
             _ => {
                 let app = self.apps[index].as_mut().unwrap();
                 log!("{} (pid {}): fault {} at pc {:#x}", app.name, app.pid, r.label, r.mrs[0]);
+                if r.label == sys::FAULT_USER_EXCEPTION {
+                    self.incidents.note(sysui::Incident::IllegalInstruction, app.location(fault_pc));
+                } else {
+                    self.incidents.note(sysui::Incident::FatalSignal, None);
+                }
                 app.exit_code = Some(132);
                 self.reap(index);
             }
@@ -2018,6 +2101,7 @@ impl Runtime {
             log!("runtime fault {} in no app's call: stopped", n);
             halt()
         }
+        self.incidents.note(sysui::Incident::RuntimeRecovered, None);
     }
 
     /// On the handset, USB Diagnostics can ask for a program to be started.
@@ -2076,9 +2160,6 @@ impl Runtime {
             if line.starts_with("frames") || line.starts_with("bench ") || line.starts_with("set ") || line.starts_with("get ") || line.starts_with("bt ") || line == "installed" || line == "memory"
                 || line.starts_with("power") || line == "wakelocks" {
                 // The trusted UI knows it is the cable, not the app in front.
-                if line.starts_with("bench ") {
-                    trusted_ui::cable_touch(sys::now_ns());
-                }
                 trusted_ui::set_usb(true);
                 // "memory" over the cable is every app's, whatever app is in front.
                 let answer = if line == "memory" { self.lifecycle_report(None) + "\n" } else { self.system(self.foreground.unwrap_or(0), line) };
@@ -2469,6 +2550,12 @@ impl Runtime {
                         return (true, true);
                     }
                     Err(why) => {
+                        // A RAM shadow must never bypass the persistent install gate.
+                        if !self.store.writable() || self.store.entries.iter().any(|e| e.name == name)
+                            || bundle::is_bundle(&bytes) {
+                            log!("install {} refused ({})", name, why);
+                            return (false, false);
+                        }
                         log!("store persist {} fell back to RAM ({})", path, why);
                         if let Some(f) = self.fs.writable(&staged, true, true, now) {
                             *f = bytes;
@@ -2606,6 +2693,13 @@ impl Runtime {
     #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
     pub fn poll_resume_info(&mut self) {}
 
+    /// The write-back lets a window that opens or closes go by, half a second at most: what an application asks of a file meanwhile waits
+    /// for the piece that is on its way to Storage, 5 to 9 ms, and with it this loop and the window. Not while somebody waits for what is
+    /// written (fsync), or for a read of an open file: the bridge lets the write-back have its turn before the next of those.
+    fn saving_waits(&self) -> bool {
+        self.window_flies() && !data::wanted() && !data::files_busy()
+    }
+
     fn poll_runtime(&mut self) {
         self.app_api_refresh();
         self.poll_resume_info();
@@ -2613,8 +2707,16 @@ impl Runtime {
         // Do not synchronously ping FILES on every 4/8/16 ms touch poll when
         // write-back is idle; run when work is active or periodically (250 ms)
         // to notice new dirty /data entries.
-        let flushed = if data::busy() || data::waiting() || data::wanted() || w.wrapping_sub(self.last_flush_ns) >= 250_000_000 {
+        let flushed = if !self.saving_waits() && (data::busy() || data::waiting() || data::wanted() || w.wrapping_sub(self.last_flush_ns) >= 250_000_000) {
             self.last_flush_ns = w;
+            self.incidents.supervisor(supervisor_word);
+            if self.incidents.last.is_some() && trusted_ui::opened() && data::kept() {
+                if let Some(bytes) = self.incidents.save_due(w) {
+                    if !self.fs.replace(sysui::incident::FILE, &bytes, 0) {
+                        self.incidents.retry();
+                    }
+                }
+            }
             data::flush(&mut self.fs);
             true
         } else {
@@ -2715,6 +2817,9 @@ impl Runtime {
             self.focused = true;
             // Not under system UI: the app hears FOCUS_GAINED when it goes (trusted_ui.rs).
             if let Some(i) = self.foreground.filter(|_| !trusted_ui::shown_over()) {
+                // (from here on it is in front: its last picture is shown at once, not when it has drawn a new one, and Home, which
+                // draws nothing when nothing has changed, would have stayed black)
+                self.focused = true;
                 self.refresh(i);
                 self.lifecycle(i, abi::LIFECYCLE_FOCUS_GAINED);
             }
@@ -2797,6 +2902,10 @@ impl Runtime {
     fn tier_with(&self, front: Option<usize>, i: usize) -> sys::Tier {
         if front == Some(i) {
             return sys::tier_foreground();
+        }
+        // (what stands over the app in front keeps up with it, beside it; it sleeps while nothing moves)
+        if self.is_top(i) {
+            return sys::Tier { core: sys::tier_family(i).core, ..sys::tier_foreground() };
         }
         let owner = |j: usize| self.apps.get(j).and_then(|a| a.as_ref()).map(|a| a.owner.as_str());
         match (front.and_then(owner), owner(i)) {
@@ -3144,22 +3253,23 @@ impl Runtime {
             self.gesture_tick(now);
             self.beam.tick();
             self.motion_tick(sys::now_ns());
+            self.turn_tick(sys::now_ns());
+            self.top_tick(sys::now_ns());
+            self.night_tick(sys::now_ns());
             self.warm_tick(now);
             self.flush_presents();
             self.location.tick(self.foreground.filter(|_| self.focused && !trusted_ui::covers()), now);
             // What the runtime drew itself this pass, through Display (routed through
             // `beam.clear_of()` + `clean_back()` on `fogona_beam`).
             scanout::show_drawn(&mut self.beam, trusted_ui::covers());
-            // Launch any deferred cold `open` once frame 0 of `Motion::opening()` is shown.
-            self.pending_open_tick();
             // Before the waiters: an app back in front runs again this pass.
             self.lifecycle_tick(now);
             net::linger_tick(now);
             // The write-back's request with Storage: heard as soon as it is
             // answered, so the next piece goes (data.rs), between app calls.
-            // Defer background dirty write-back while `shell_moving()`, but
-            // always flush when `data::wanted()` so `fsync`/`Wait::Sync` never stalls.
-            if data::wanted() || (!self.shell_moving() && (data::busy() || data::waiting())) {
+            // Defer background dirty write-back while a window moves or a finger has it (`saving_waits`),
+            // but always flush when `data::wanted()` (it waits for none then) so `fsync`/`Wait::Sync` never stalls.
+            if !self.saving_waits() && (data::busy() || data::waiting() || data::wanted()) {
                 let t = sys::now_ns();
                 data::flush(&mut self.fs);
                 self.stats.step(3, sys::now_ns().wrapping_sub(t));
@@ -3290,7 +3400,16 @@ impl Runtime {
         if let Some(b) = self.frames.bench {
             wake = wake.min(b.next_ns);
         }
+        if let Some(due) = self.top_deadline() {
+            wake = wake.min(due);
+        }
+        if !self.power.asleep {
+            wake = wake.min(self.night.deadline());
+        }
         if let Some(due) = self.motion_deadline(now) {
+            wake = wake.min(due);
+        }
+        if let Some(due) = self.turn_deadline() {
             wake = wake.min(due);
         }
         if let Some([_, y0, _, y1]) = scanout::drawn_pending() {
@@ -3305,9 +3424,6 @@ impl Runtime {
         }
         if self.shm.has_pending_cmd() {
             return now;
-        }
-        if self.pending_open_ready() {
-            wake = now;
         }
         let next_frame = self.beam.next_vsync_ns(now);
         for app in self.apps.iter().flatten().filter(|a| a.life.state != lifecycle::State::Frozen) {
@@ -3361,7 +3477,7 @@ impl Runtime {
         }
         if data::wanted() {
             wake = wake.min(now + 100_000); // a sync waits on the write-back's passes
-        } else if data::busy() || data::waiting() {
+        } else if !self.saving_waits() && (data::busy() || data::waiting()) {
             wake = wake.min(now + 1_000_000); // Storage's next piece or answer to the write-back
         }
         #[cfg(all(qemu_board, target_arch = "aarch64"))]
@@ -3451,7 +3567,7 @@ impl Runtime {
                 ref k => self.socket_wakes(k, now),
             });
         let front = lifecycle::in_front(self.foreground == Some(i), self.power.asleep);
-        lifecycle::Facts { front, home: self.home == Some(i), reason, shield: app.frozen.is_some(), left_ns }
+        lifecycle::Facts { front, home: self.home == Some(i) || self.is_top(i), reason, shield: app.frozen.is_some(), left_ns }
     }
 
     /// Its own facts, or for a child process those it takes from the app
@@ -3496,7 +3612,7 @@ impl Runtime {
                 let app = self.apps[i].as_ref()?;
                 let f = self.life_facts(i, app, now);
                 let r = self.root(i);
-                let kept = self.foreground == Some(r) || self.home == Some(r) || Some(r) == family
+                let kept = self.foreground == Some(r) || self.home == Some(r) || self.is_top(r) || Some(r) == family
                     || (front_bundle.is_some() && self.bundle_of(i) == front_bundle);
                 Some(lifecycle::Candidate {
                     state: lifecycle::next_state(&f, now, self.life.pressure),
@@ -3521,7 +3637,7 @@ impl Runtime {
     fn fault_victim_for(&self, i: usize) -> Option<usize> {
         let r = self.root(i);
         let front_bundle = self.foreground.and_then(|f| self.bundle_of(f));
-        let privileged = self.foreground == Some(r) || self.home == Some(r) || self.apps[r].as_ref().is_some_and(|a| a.path == appstore::INSTALLER)
+        let privileged = self.foreground == Some(r) || self.home == Some(r) || self.is_top(r) || self.apps[r].as_ref().is_some_and(|a| a.path == appstore::INSTALLER)
             || (front_bundle.is_some() && self.bundle_of(i) == front_bundle);
         lifecycle::fault_victim(&self.candidates(Some(i)), privileged)
     }
@@ -3550,6 +3666,10 @@ impl Runtime {
     /// Opening it again starts it afresh.
     fn close_for_memory(&mut self, i: usize, reason: &'static str) {
         let Some(app) = self.apps[i].as_mut() else { return };
+        // Routine background eviction and app slot pressure are expected.
+        if reason == "out of memory" {
+            self.incidents.note(sysui::Incident::OutOfMemory, None);
+        }
         app.exit_code = Some(lifecycle::EXIT_CLOSED);
         let pages = app.space.usage().0 + app.surface.as_ref().map_or(0, |s| s.pages.len());
         let (name, state) = (app.name.clone(), app.life.state.name());

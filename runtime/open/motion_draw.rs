@@ -1,55 +1,65 @@
-//! One frame of an app's movement (device.rs `render_motion`): the app's window over what is
-//! round it, from a plan's numbers (app_motion.rs `Look`). It reads frames through `Frame`, so
-//! the same code draws on the phone (the surfaces' pool pages) and in the host's tests and
-//! timings (plain buffers).
+//! One frame of an application's movement: what is behind its window, out of focus and darker, and
+//! the window over it (app_motion.rs says where it stands and what stands in it, stage.rs puts the
+//! two together). It reads frames through `Frame`, so the same code draws
+//! on the phone (the surfaces' pool pages) and in the host's tests and timings (plain buffers).
 //!
-//! Round the window Home is copied, darkened by the plan's `keep` (a packed-channel multiply
-//! in the same pass), with the tile's place filled with Home's ground while the window is away.
-//! The window samples the app between its pixels (bilinear, from the app's frame or, when the
-//! window is small, from that frame made half size by `halve`), so its text and lines move
-//! smoothly with it instead of jumping a pixel from frame to frame as nearest sampling made
-//! them (the owner, 4 December: "we still have pixel shift"); at its own size it is copied.
-//! The tile's face is laid over it by `cover`; going home the app goes first into the tile's
-//! plain box (`plain`, its tone `box_tone`), never under the face's name and picture.
+//! **Between pixels.** The window's edges stand between pixels and are drawn by how much of a pixel
+//! they cover, its corners are the superellipse every corner of the phone is (violet's corner.rs),
+//! and its page is read from between its own pixels. Close to its full size the page's rows and
+//! columns are taken whole but for the few where one is left out (`steep`), so its print is as sharp
+//! as at rest and the last frame is the page itself, pixel by pixel.
+//!
+//! **What a frame costs** on the Moto G Play is what is reckoned for each of its 1.15 million pixels, at
+//! most twice a row read between its own pixels (README.md has the times); a refresh has 16.7 ms. So
+//! every pixel is written once, in its place, the loops are compiled for speed (pixels.rs), and as
+//! little is done as can be:
+//! - what is behind is read once and made small (`Behind`); its frames come from pictures a quarter
+//!   its size, which stay in the processor's cache. Once it is all out of focus, or back in it, it
+//!   stands still and only the window is drawn;
+//! - nothing is drawn under the window's whole part, only its edges are mixed with what is behind;
+//! - a small window is read from its page made half size once (`HalfState`);
+//! - a curtain's page is not read between its pixels: its rows are put where they are now, straight from it.
+extern crate alloc;
+use alloc::vec::Vec;
+
+#[path = "../../system/compositor/motion_math.rs"]
+#[allow(dead_code)]
+mod math;
+/// The loops over rows of pixels, compiled for speed.
+#[path = "pixels.rs"]
+pub mod pixels;
+/// The line of a page's foot that goes up into the top edge.
+#[path = "curtain.rs"]
+#[allow(dead_code)]
+pub mod curtain;
+use curtain::Curtain;
+use pixels::mix;
+
 pub const W: usize = 720;
 pub const H: usize = 1600;
-
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../services/gpu/proto.rs"]
-mod gpu_proto_test;
-/// The half-size frame: `halve` makes it, `draw` samples it.
+/// The half-size frame: `halve` makes it.
 pub const HW: usize = W / 2;
 pub const HH: usize = H / 2;
+/// The pictures of what is behind, out of focus.
+const QW: usize = W / 4;
+const QH: usize = H / 4;
 
-/// A frame of W x H pixels, read a span of a row at a time.
+/// A frame, read a span of a row at a time.
 pub trait Frame {
     /// `out.len()` pixels of row `y` from column `x0`.
     fn read(&self, y: usize, x0: usize, out: &mut [u32]);
-
-    /// `out.len()` pixels of row `y` from column `x0`, dimmed by `keep` 32nds (0xff alpha).
-    /// Implementations reading from separate memory can fuse the load and dim in a single pass
-    /// so `out` is never read back from cache/RAM.
-    fn read_dim(&self, y: usize, x0: usize, out: &mut [u32], keep: u32) {
-        self.read(y, x0, out);
-        if keep < 32 {
-            simd::dim_slice(out, keep);
-        }
-    }
 }
 
-impl Frame for [u32] {
+/// A frame in plain memory, `w` wide.
+pub struct Flat<'a> {
+    pub px: &'a [u32],
+    pub w: usize,
+}
+
+impl Frame for Flat<'_> {
     fn read(&self, y: usize, x0: usize, out: &mut [u32]) {
-        let at = y * W + x0;
-        out.copy_from_slice(&self[at..at + out.len()]);
-    }
-    fn read_dim(&self, y: usize, x0: usize, out: &mut [u32], keep: u32) {
-        let at = y * W + x0;
-        if keep < 32 {
-            simd::dim_copy(out, &self[at..at + out.len()], keep);
-        } else {
-            out.copy_from_slice(&self[at..at + out.len()]);
-        }
+        let at = y * self.w + x0;
+        pixels::copy(out, &self.px[at..at + out.len()]);
     }
 }
 
@@ -61,371 +71,69 @@ pub struct Rect {
     pub h: i32,
 }
 
-/// What one frame draws.
-#[derive(Clone, Copy, Debug)]
-pub struct Plan {
-    /// The window, and the tile its face is read from.
-    pub rect: Rect,
-    pub tile: Rect,
-    /// The window's corner (device px).
-    pub corner: i32,
-    /// The face over the app, 0 to 256 (256: the face alone).
-    pub cover: u32,
-    /// The tile's plain box between the app and the face, 0 to 256 (a closing: the app goes
-    /// into the box's tone before the tile's name and picture come, so the two are never seen
-    /// over each other). The app's share is what `cover` and `plain` leave.
-    pub plain: u32,
-    /// How much of Home's light is kept round the window, in 32nds.
-    pub keep: u32,
-    /// The tile's place on Home, and Home's ground to fill it with.
-    pub hole: Option<(Rect, u32)>,
-    /// No tile of its own: the face is what is under the window in place.
-    pub in_place: bool,
-    /// The rows round the window are drawn already (an app still closing under this one).
-    pub over: bool,
-    /// The first row drawn (the band's rows are Display's).
-    pub band: usize,
-    /// Sample the app from its half-size frame (`small` given to `draw`).
-    pub small: bool,
-    /// Home behind the window at this part of its size, in 1024ths, about the glass's middle
-    /// (closeToTile.behind.scale: 0.95 behind a held window, whole as it lands); 1024: as it is.
-    pub zoom: u32,
-    /// Home's ground: what is round Home made smaller.
-    pub ground: u32,
-}
+impl Rect {
+    pub const GLASS: Rect = Rect { x: 0, y: 0, w: W as i32, h: H as i32 };
 
-/// `a` toward `b` by `w` 256ths (0xff alpha).
-#[inline(always)]
-fn mix(a: u32, b: u32, w: u32) -> u32 {
-    let v = 256 - w;
-    let rb = (((a & 0x00ff_00ff) * v + (b & 0x00ff_00ff) * w) >> 8) & 0x00ff_00ff;
-    let g = (((a & 0x0000_ff00) * v + (b & 0x0000_ff00) * w) >> 8) & 0x0000_ff00;
-    0xff00_0000 | rb | g
-}
+    /// The smallest that holds both.
+    pub fn with(self, o: Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect { x, y, w: (self.x + self.w).max(o.x + o.w) - x, h: (self.y + self.h).max(o.y + o.h) - y }
+    }
 
-/// Sample between pixels (`between`) whenever a motion frame scales away from
-/// 1:1 (`rw != wi`), avoiding the 4/5 nearest-to-bilinear quality pop while
-/// keeping exact 1:1 unscaled frames (`rw == wi`) on the fast copy path.
+    /// What of it is on the glass, from row `band` on.
+    pub fn on_glass(self, band: usize) -> Rect {
+        let (x0, y0) = (self.x.clamp(0, W as i32), self.y.clamp(band as i32, H as i32));
+        Rect { x: x0, y: y0, w: (self.x + self.w).clamp(x0, W as i32) - x0, h: (self.y + self.h).clamp(y0, H as i32) - y0 }
+    }
 
-/// Where the middle of pixel `d` of a window `rw` wide falls in a frame `src` wide, in 256ths
-/// of the frame's pixels: its column (at most `src` − 2) and how far toward the next.
-#[inline(always)]
-fn between(d: i32, src: i32, rw: i32) -> (usize, u32) {
-    let f = ((2 * d + 1) as i64 * src as i64 * 128 / rw as i64 - 128).max(0) as i32;
-    let i = (f >> 8).min(src - 2);
-    let w = if f >> 8 > src - 2 { 255 } else { (f & 255) as u32 };
-    (i as usize, w)
-}
-
-/// `between` for rows: the window's row `d` falls in the frame's rows by the same scale as its
-/// columns (the window is the app at one scale), up to its last row but one (`src_h` − 2). (9
-/// December: rows were held at the frame's width, 718: the lower half of every window drawn
-/// between pixels repeated one row of the app, a grey box with two lines down it on the phone.)
-#[inline(always)]
-fn between_rows(d: i32, src_w: i32, rw: i32, src_h: i32) -> (usize, u32) {
-    let f = ((2 * d + 1) as i64 * src_w as i64 * 128 / rw as i64 - 128).max(0) as i32;
-    let i = (f >> 8).min(src_h - 2);
-    let w = if f >> 8 > src_h - 2 { 255 } else { (f & 255) as u32 };
-    (i as usize, w)
-}
-
-/// A pixel with `keep` 32nds of its light (0xff alpha).
-#[inline(always)]
-pub fn dim(px: u32, keep: u32) -> u32 {
-    0xff00_0000 | ((((px & 0x00ff_00ff) * keep) >> 5) & 0x00ff_00ff) | ((((px & 0x0000_ff00) * keep) >> 5) & 0x0000_ff00)
-}
-
-/// Fused single-pass copy + dim (`keep` 32nds, 0xff alpha) from `src` into `dst`.
-pub fn dim_copy(dst: &mut [u32], src: &[u32], keep: u32) {
-    if keep < 32 {
-        simd::dim_copy(dst, src, keep);
-    } else {
-        let n = dst.len().min(src.len());
-        dst[..n].copy_from_slice(&src[..n]);
+    /// The columns of row `y` that are in it, within `x0..x1`.
+    fn columns(&self, y: usize, x0: usize, x1: usize) -> Option<(usize, usize)> {
+        if (y as i32) < self.y || y as i32 >= self.y + self.h {
+            return None;
+        }
+        let a = (self.x.max(0) as usize).max(x0);
+        let b = ((self.x + self.w).max(0) as usize).min(x1);
+        (a < b).then_some((a, b))
     }
 }
 
-mod scalar {
-    use super::{dim, mix};
-
-    #[inline(never)]
-    pub fn dim_slice(span: &mut [u32], keep: u32) {
-        for p in span.iter_mut() {
-            *p = dim(*p, keep);
-        }
-    }
-
-    #[inline(never)]
-    pub fn dim_copy(dst: &mut [u32], src: &[u32], keep: u32) {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d = dim(s, keep);
-        }
-    }
-
-    #[inline(never)]
-    pub fn halve_row(a: &[u32], b: &[u32], out: &mut [u32]) {
-        for (c, o) in out.iter_mut().enumerate() {
-            let (p, q, s, t) = (a[2 * c], a[2 * c + 1], b[2 * c], b[2 * c + 1]);
-            let rb = (((p & 0x00ff_00ff) + (q & 0x00ff_00ff) + (s & 0x00ff_00ff) + (t & 0x00ff_00ff) + 0x0002_0002) >> 2) & 0x00ff_00ff;
-            let g = (((p & 0x0000_ff00) + (q & 0x0000_ff00) + (s & 0x0000_ff00) + (t & 0x0000_ff00) + 0x0000_0200) >> 2) & 0x0000_ff00;
-            *o = 0xff00_0000 | rb | g;
-        }
-    }
-
-    /// Mix two packed ARGB rows (`top` toward `below` by `wy` 256ths, `wy` in 1..=255).
-    #[inline(never)]
-    pub fn mix_rows(top: &[u32], below: &[u32], wy: u32, out: &mut [u32]) {
-        for i in 0..out.len() {
-            out[i] = mix(top[i], below[i], wy);
-        }
-    }
-
-    /// Horizontal bilinear sample of `app_row` at `(app_x[x], app_w[x])` for `x in left..right`.
-    #[inline(never)]
-    pub fn horiz_smooth(app_row: &[u32], app_x: &[u16], app_w: &[u8], left: usize, right: usize, out: &mut [u32]) {
-        for (dst, x) in out.iter_mut().zip(left..right) {
-            let c = app_x[x] as usize;
-            *dst = mix(app_row[c], app_row[c + 1], app_w[x] as u32);
-        }
-    }
-
-    /// Blend `app_px` (weight `inv`), `face_px` (weight `fw`), and constant `tone` (weight `plain`).
-    #[inline(never)]
-    pub fn blend_cover(dst: &mut [u32], app_px: &[u32], face_px: &[u32], fw: u32, inv: u32, plain: u32, tone: u32) {
-        let (trb, tg) = ((tone & 0x00ff_00ff) * plain, (tone & 0x0000_ff00) * plain);
-        for i in 0..dst.len() {
-            let p = app_px[i];
-            let face = if fw > 0 { face_px[i] } else { 0 };
-            let rb = (((face & 0x00ff_00ff) * fw + (p & 0x00ff_00ff) * inv + trb) >> 8) & 0x00ff_00ff;
-            let g = (((face & 0x0000_ff00) * fw + (p & 0x0000_ff00) * inv + tg) >> 8) & 0x0000_ff00;
-            dst[i] = 0xff00_0000 | rb | g;
-        }
-    }
+fn floor(x: f32) -> i32 {
+    let i = x as i32;
+    if (i as f32) > x { i - 1 } else { i }
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-mod simd {
-    use core::arch::aarch64::*;
-
-    #[inline(never)]
-    pub fn dim_slice(span: &mut [u32], keep: u32) {
-        let n = span.len();
-        let mut i = 0usize;
-        if n >= 4 {
-            unsafe {
-                let k = vdup_n_u8(keep as u8);
-                let alpha = vdupq_n_u32(0xff00_0000);
-                let ptr = span.as_mut_ptr();
-                while i + 4 <= n {
-                    let v = vld1q_u8(ptr.add(i) as *const u8);
-                    let lo = vshrn_n_u16::<5>(vmull_u8(vget_low_u8(v), k));
-                    let hi = vshrn_n_u16::<5>(vmull_u8(vget_high_u8(v), k));
-                    let packed = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(lo, hi)), alpha);
-                    vst1q_u32(ptr.add(i), packed);
-                    i += 4;
-                }
-            }
-        }
-        if i < n {
-            super::scalar::dim_slice(&mut span[i..], keep);
-        }
-    }
-
-    /// Fused single-pass load + dim + store so `dst` is write-only.
-    #[inline(never)]
-    pub fn dim_copy(dst: &mut [u32], src: &[u32], keep: u32) {
-        let n = dst.len().min(src.len());
-        let mut i = 0usize;
-        if n >= 4 {
-            unsafe {
-                let k = vdup_n_u8(keep as u8);
-                let alpha = vdupq_n_u32(0xff00_0000);
-                let sp = src.as_ptr();
-                let dp = dst.as_mut_ptr();
-                while i + 4 <= n {
-                    let v = vld1q_u8(sp.add(i) as *const u8);
-                    let lo = vshrn_n_u16::<5>(vmull_u8(vget_low_u8(v), k));
-                    let hi = vshrn_n_u16::<5>(vmull_u8(vget_high_u8(v), k));
-                    let packed = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(lo, hi)), alpha);
-                    vst1q_u32(dp.add(i), packed);
-                    i += 4;
-                }
-            }
-        }
-        if i < n {
-            super::scalar::dim_copy(&mut dst[i..n], &src[i..n], keep);
-        }
-    }
-
-    #[inline(never)]
-    pub fn halve_row(a: &[u32], b: &[u32], out: &mut [u32]) {
-        let n = out.len();
-        let mut c = 0usize;
-        if n >= 4 {
-            unsafe {
-                let alpha = vdupq_n_u32(0xff00_0000);
-                let ap = a.as_ptr();
-                let bp = b.as_ptr();
-                let op = out.as_mut_ptr();
-                while c + 4 <= n {
-                    let ab = vld2q_u32(ap.add(2 * c));
-                    let cd = vld2q_u32(bp.add(2 * c));
-                    let p = vreinterpretq_u8_u32(ab.0);
-                    let q = vreinterpretq_u8_u32(ab.1);
-                    let s = vreinterpretq_u8_u32(cd.0);
-                    let t = vreinterpretq_u8_u32(cd.1);
-                    let sum_lo = vaddq_u16(vaddl_u8(vget_low_u8(p), vget_low_u8(q)), vaddl_u8(vget_low_u8(s), vget_low_u8(t)));
-                    let sum_hi = vaddq_u16(vaddl_u8(vget_high_u8(p), vget_high_u8(q)), vaddl_u8(vget_high_u8(s), vget_high_u8(t)));
-                    let res = vorrq_u32(
-                        vreinterpretq_u32_u8(vcombine_u8(vrshrn_n_u16::<2>(sum_lo), vrshrn_n_u16::<2>(sum_hi))),
-                        alpha,
-                    );
-                    vst1q_u32(op.add(c), res);
-                    c += 4;
-                }
-            }
-        }
-        if c < n {
-            super::scalar::halve_row(&a[2 * c..], &b[2 * c..], &mut out[c..]);
-        }
-    }
-
-    #[inline(never)]
-    pub fn mix_rows(top: &[u32], below: &[u32], wy: u32, out: &mut [u32]) {
-        let n = out.len();
-        let mut i = 0usize;
-        if n >= 4 && wy > 0 && wy < 256 {
-            unsafe {
-                let w = vdup_n_u8(wy as u8);
-                let v = vdup_n_u8((256 - wy) as u8);
-                let alpha = vdupq_n_u32(0xff00_0000);
-                let tp = top.as_ptr();
-                let bp = below.as_ptr();
-                let op = out.as_mut_ptr();
-                while i + 4 <= n {
-                    let tv = vld1q_u8(tp.add(i) as *const u8);
-                    let bv = vld1q_u8(bp.add(i) as *const u8);
-                    let lo = vshrn_n_u16::<8>(vmlal_u8(vmull_u8(vget_low_u8(tv), v), vget_low_u8(bv), w));
-                    let hi = vshrn_n_u16::<8>(vmlal_u8(vmull_u8(vget_high_u8(tv), v), vget_high_u8(bv), w));
-                    let res = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(lo, hi)), alpha);
-                    vst1q_u32(op.add(i), res);
-                    i += 4;
-                }
-            }
-        }
-        if i < n {
-            super::scalar::mix_rows(&top[i..], &below[i..], wy, &mut out[i..]);
-        }
-    }
-
-    #[inline(never)]
-    pub fn horiz_smooth(app_row: &[u32], app_x: &[u16], app_w: &[u8], left: usize, right: usize, out: &mut [u32]) {
-        let n = right - left;
-        let mut i = 0usize;
-        if n >= 4 {
-            unsafe {
-                let alpha = vdupq_n_u32(0xff00_0000);
-                let c256 = vdupq_n_u16(256);
-                let w_idx: uint8x16_t = vld1q_u8([0u8, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3].as_ptr());
-                let rp = app_row.as_ptr();
-                let wp = app_w.as_ptr();
-                let op = out.as_mut_ptr();
-                while i + 4 <= n {
-                    let x = left + i;
-                    let c0 = *app_x.get_unchecked(x) as usize;
-                    let c1 = *app_x.get_unchecked(x + 1) as usize;
-                    let c2 = *app_x.get_unchecked(x + 2) as usize;
-                    let c3 = *app_x.get_unchecked(x + 3) as usize;
-                    // Load each (app_row[c], app_row[c + 1]) pair in a single 64-bit load,
-                    // then deinterleave into p0 = [p0_0..p0_3] and p1 = [p1_0..p1_3].
-                    let ab01 = vreinterpretq_u32_u64(vcombine_u64(
-                        vld1_u64(rp.add(c0) as *const u64),
-                        vld1_u64(rp.add(c1) as *const u64),
-                    ));
-                    let ab23 = vreinterpretq_u32_u64(vcombine_u64(
-                        vld1_u64(rp.add(c2) as *const u64),
-                        vld1_u64(rp.add(c3) as *const u64),
-                    ));
-                    let p0 = vreinterpretq_u8_u32(vuzp1q_u32(ab01, ab23));
-                    let p1 = vreinterpretq_u8_u32(vuzp2q_u32(ab01, ab23));
-                    let w4 = core::ptr::read_unaligned(wp.add(x) as *const u32);
-                    let w16 = vqtbl1q_u8(vreinterpretq_u8_u32(vdupq_n_u32(w4)), w_idx);
-                    let w_lo = vmovl_u8(vget_low_u8(w16));
-                    let w_hi = vmovl_u8(vget_high_u8(w16));
-                    let v_lo = vsubq_u16(c256, w_lo);
-                    let v_hi = vsubq_u16(c256, w_hi);
-                    let lo = vshrn_n_u16::<8>(vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(p0)), v_lo), vmovl_u8(vget_low_u8(p1)), w_lo));
-                    let hi = vshrn_n_u16::<8>(vmlaq_u16(vmulq_u16(vmovl_u8(vget_high_u8(p0)), v_hi), vmovl_u8(vget_high_u8(p1)), w_hi));
-                    let res = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(lo, hi)), alpha);
-                    vst1q_u32(op.add(i), res);
-                    i += 4;
-                }
-            }
-        }
-        if i < n {
-            super::scalar::horiz_smooth(app_row, app_x, app_w, left + i, right, &mut out[i..]);
-        }
-    }
-
-    #[inline(never)]
-    pub fn blend_cover(dst: &mut [u32], app_px: &[u32], face_px: &[u32], fw: u32, inv: u32, plain: u32, tone: u32) {
-        let n = dst.len();
-        let mut i = 0usize;
-        if n >= 4 {
-            unsafe {
-                let alpha = vdupq_n_u32(0xff00_0000);
-                let fw_v = vdupq_n_u16(fw as u16);
-                let inv_v = vdupq_n_u16(inv as u16);
-                let tone_u8 = vget_low_u8(vreinterpretq_u8_u32(vdupq_n_u32(tone)));
-                let t_u16 = vmulq_u16(vmovl_u8(tone_u8), vdupq_n_u16(plain as u16));
-                let ap = app_px.as_ptr();
-                let fp = face_px.as_ptr();
-                let dp = dst.as_mut_ptr();
-                if fw > 0 {
-                    while i + 4 <= n {
-                        let av = vld1q_u8(ap.add(i) as *const u8);
-                        let fv = vld1q_u8(fp.add(i) as *const u8);
-                        let s_lo = vmlaq_u16(vmlaq_u16(t_u16, vmovl_u8(vget_low_u8(av)), inv_v), vmovl_u8(vget_low_u8(fv)), fw_v);
-                        let s_hi = vmlaq_u16(vmlaq_u16(t_u16, vmovl_u8(vget_high_u8(av)), inv_v), vmovl_u8(vget_high_u8(fv)), fw_v);
-                        let res = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(vshrn_n_u16::<8>(s_lo), vshrn_n_u16::<8>(s_hi))), alpha);
-                        vst1q_u32(dp.add(i), res);
-                        i += 4;
-                    }
-                } else {
-                    while i + 4 <= n {
-                        let av = vld1q_u8(ap.add(i) as *const u8);
-                        let s_lo = vmlaq_u16(t_u16, vmovl_u8(vget_low_u8(av)), inv_v);
-                        let s_hi = vmlaq_u16(t_u16, vmovl_u8(vget_high_u8(av)), inv_v);
-                        let res = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(vshrn_n_u16::<8>(s_lo), vshrn_n_u16::<8>(s_hi))), alpha);
-                        vst1q_u32(dp.add(i), res);
-                        i += 4;
-                    }
-                }
-            }
-        }
-        if i < n {
-            super::scalar::blend_cover(&mut dst[i..], &app_px[i..], &face_px[i..], fw, inv, plain, tone);
-        }
-    }
+fn ceil(x: f32) -> i32 {
+    -floor(-x)
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-use scalar as simd;
+fn ln(x: f32) -> f32 {
+    if x <= 0.0 {
+        return -87.0;
+    }
+    let bits = x.to_bits();
+    let (mut e, mut m) = ((bits >> 23) as i32 - 127, f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000));
+    if m > 1.414_213_6 {
+        (e, m) = (e + 1, m / 2.0);
+    }
+    let s = (m - 1.0) / (m + 1.0);
+    let q = s * s;
+    2.0 * s * (1.0 + q * (1.0 / 3.0 + q * (0.2 + q * (1.0 / 7.0 + q / 9.0)))) + e as f32 * core::f32::consts::LN_2
+}
+
+fn powf(x: f32, n: f32) -> f32 {
+    if x <= 0.0 { 0.0 } else { math::expf(n * ln(x)) }
+}
 
 /// Rows `rows` of the half-size frame `out` (HW x HH) from `src`: each pixel the mean of the
 /// four under it. (Never inlined: its two scratch rows stay out of the caller's frame.)
 #[inline(never)]
-pub fn halve<F: Frame + ?Sized>(src: &F, out: &mut [u32], rows: core::ops::Range<usize>) {
+pub fn halve(src: &dyn Frame, out: &mut [u32], rows: core::ops::Range<usize>) {
     let mut a = [0u32; W];
     let mut b = [0u32; W];
-    for r in rows {
-        if r >= HH {
-            break;
-        }
+    for r in rows.start..rows.end.min(HH) {
         src.read(2 * r, 0, &mut a);
         src.read(2 * r + 1, 0, &mut b);
-        let row = &mut out[r * HW..(r + 1) * HW];
-        simd::halve_row(&a, &b, row);
+        pixels::halve_row(&a, &b, &mut out[r * HW..(r + 1) * HW]);
     }
 }
 
@@ -448,7 +156,7 @@ pub struct HalfState {
 impl HalfState {
     /// The next `rows` rows of `src` (app `owner`'s `frame`th frame) made half size into `px`
     /// (HW x HH). Whether `px` may be drawn from now.
-    pub fn step<F: Frame + ?Sized>(&mut self, px: &mut [u32], owner: u32, frame: u32, src: &F, rows: usize) -> bool {
+    pub fn step(&mut self, px: &mut [u32], owner: u32, frame: u32, src: &dyn Frame, rows: usize) -> bool {
         if !self.begun || self.owner != owner {
             *self = HalfState { owner, frame, rows: 0, whole: false, begun: true };
         } else if self.frame != frame {
@@ -464,161 +172,1073 @@ impl HalfState {
         self.whole
     }
 
+    /// `rows` of `src`, the app's `frame`th, were handed over, and nothing else of it changed: they are made again.
+    pub fn again(&mut self, px: &mut [u32], frame: u32, src: &dyn Frame, rows: core::ops::Range<usize>) {
+        halve(src, px, rows.start.min(HH)..rows.end.min(HH));
+        self.frame = frame;
+    }
+    /// All of a frame of app `owner`'s is in it, whichever: it may be drawn from.
+    pub fn as_handed(&mut self, owner: u32) -> bool {
+        self.whole |= self.is_of(owner) && self.rows >= HH;
+        self.whole_of(owner) && self.rows >= HH
+    }
+
     /// The window is not small (or there is none): the next use draws from the copy only once it
     /// is whole for that use (made again if the app drew since; at once if it did not).
     pub fn rest(&mut self) {
         self.whole = false;
     }
+
+    /// All of app `owner`'s `frame`th frame is in it.
+    pub fn is_all_of(&self, owner: u32, frame: u32) -> bool {
+        self.is_of(owner) && self.frame == frame && self.rows >= HH
+    }
+    /// It is app `owner`'s; and may be drawn from.
+    pub fn is_of(&self, owner: u32) -> bool {
+        self.begun && self.owner == owner
+    }
+    pub fn whole_of(&self, owner: u32) -> bool {
+        self.whole && self.is_of(owner)
+    }
 }
 
-/// Home made smaller behind the window: for each column of the glass the column of Home's frame
-/// it shows (−1: round Home, the ground), contiguous run lengths for bulk copy, and the row span
-/// Home's frame last read for it.
-struct Behind {
-    k: f32,
-    cols: [i16; W],
-    run_end: [u16; W],
-    x_lo: usize,
-    x_hi: usize,
-    row: [u32; W],
-    held: usize,
-    held_x0: usize,
-    held_x1: usize,
-    ground: u32,
+/// `n` zeros, or nothing where there is no room for them (never a failed allocation that takes
+/// the runtime down).
+fn room<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> bool {
+    if v.len() < n {
+        if v.try_reserve_exact(n - v.len()).is_err() {
+            return false;
+        }
+        v.resize(n, T::default());
+    }
+    true
+}
+
+// ---- what is behind the windows
+
+/// All the way out of focus: 12 pt, and this much darker. (A third darker made a heavy grey of a white Home.)
+const DARK: f32 = 0.18;
+/// How far out of focus the pictures of it are (device px, one standard deviation): as it is; read half its size; read a quarter its size
+/// and spread again; and each further one is a few running means of the one before (how often, over how many of its pixels). Between two
+/// of them stands every one that is needed: nothing of it goes in steps.
+const FOCUS: [f32; LEVELS + 2] = [0.0, 1.0, 2.0, 5.0, 11.0, 24.5];
+const MEANS: [(usize, usize); LEVELS - 1] = [(2, 3), (3, 5), (3, 11)];
+const LEVELS: usize = 4;
+const LEVEL: usize = QW * QH;
+/// The columns of the glass that are looked at together for what half its size does not show (`fine`), and by how much a colour may be
+/// another one there that is the same to the eye.
+const BLOCK: usize = 16;
+const ALIKE: u8 = 3;
+/// With more of it in the picture than this (a photograph) it is shown as it is or half its size, never both over each other.
+const BUSY: usize = H * W / BLOCK * 5 / 8;
+/// Signs that can be away from it at once.
+pub const AWAY: usize = 4;
+pub type Away = [Option<(Rect, u32)>; AWAY];
+/// What is under a sign's place, as its colour (no page has this one): in each row what the page has beside the place there. (A key at the foot of a page
+/// stands on what scrolls and grows pale under it: one colour in its place was a box with four edges, 27 December.)
+pub const BESIDE: u32 = 0;
+
+/// Columns `a..` of the glass in `out`, of a place from column `x0` to `x1` with these colours left and right of it.
+fn as_beside(out: &mut [u32], a: usize, [x0, x1]: [i32; 2], sides: [Option<u32>; 2]) {
+    let (l, r) = match sides {
+        [Some(l), Some(r)] => (l, r),
+        [Some(one), None] | [None, Some(one)] => (one, one),
+        [None, None] => return,
+    };
+    if l == r {
+        return pixels::fill(out, l);
+    }
+    let wide = (x1 - x0).max(1);
+    for (i, p) in out.iter_mut().enumerate() {
+        let k = ((a as i32 + i as i32 - x0) * 256 / wide).clamp(0, 256) as u32;
+        let of = |by: u32| ((l >> by & 255) * (256 - k) + (r >> by & 255) * k) >> 8;
+        *p = 0xff00_0000 | of(16) << 16 | of(8) << 8 | of(0);
+    }
+}
+
+/// How what is behind is shown: while this stays the same, nothing of it need be drawn. It never moves: it only gets out of focus and
+/// darker. (Version 13 of the canvas pushed Home's signs aside as one of them opened. 25 December, the owner: "all the apps gliding in the
+/// center on the home screen is not really smooth".)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Focus {
+    /// As it is.
+    Clear,
+    /// Between two of its pictures (`FOCUS`; 256ths of a step), with this much of its light (of 256).
+    Soft { step: u32, keep: u32 },
+}
+
+impl Focus {
+    /// A colour in the light what is behind has.
+    pub fn lit(&self, colour: u32) -> u32 {
+        match self {
+            Focus::Soft { keep, .. } if *keep < 256 => mix(0, colour, *keep),
+            _ => colour | 0xff00_0000,
+        }
+    }
+}
+
+/// How far out of focus it is (device px) `v` of the way. How sharp a picture looks changes most over the first pixels it is out of focus
+/// and hardly any more after ten of them: so the first come slowly and the last fast, and it is lost and found as evenly over the whole
+/// way as its light is, not in three pictures of it.
+fn blur(v: f32) -> f32 {
+    const EVEN: f32 = 9.0;
+    EVEN * v * math::sqrtf(v) + (FOCUS[LEVELS + 1] - EVEN) * v * v * v * v * v * v
+}
+
+/// How what is behind is shown `veil` of the way out of focus and dark (app_motion.rs `Look`).
+pub fn focus(veil: f32) -> Focus {
+    let v = veil.clamp(0.0, 1.0);
+    let (keep, blur) = (256 - (DARK * v * 256.0 + 0.5) as u32, blur(v));
+    if keep == 256 && blur < 0.05 || cfg!(small_catalog) {
+        return Focus::Clear;
+    }
+    let mut step = 0;
+    for k in 0..LEVELS + 1 {
+        if blur >= FOCUS[k] {
+            // (two pictures over each other are out of focus as far as the mean of their squares is)
+            let (a, b) = (FOCUS[k] * FOCUS[k], FOCUS[k + 1] * FOCUS[k + 1]);
+            step = k as u32 * 256 + (((blur * blur - a) / (b - a)).min(1.0) * 256.0 + 0.5) as u32;
+        }
+    }
+    Focus::Soft { step, keep }
+}
+
+/// Which of its pictures a step begins at, and how far it is to the next (of 256).
+fn between(step: u32) -> (usize, u32) {
+    let k = (step / 256) as usize;
+    if k > LEVELS { (LEVELS, 256) } else { (k, step % 256) }
+}
+
+/// A picture that is seen out of focus, read once and made small: what is behind the windows. (Any application's; and every row of
+/// it may be shown at a step of its own: `at`.)
+#[derive(Default)]
+pub struct Behind {
+    /// Half its size (HW x HH), as it was read, down to this row.
+    half: Vec<u32>,
+    rows: usize,
+    /// Where that does not show all there is: for each row of the glass a bit for every `BLOCK` of its columns. Only there it is read again
+    /// when it is all but clear (a sixth of Home). And whether that is most of it (`BUSY`).
+    fine: Vec<u64>,
+    busy: bool,
+    /// A quarter of its size, `LEVELS` times, each further out of focus than the one before, with
+    /// the signs that are away left out of it; how many of them are made.
+    soft: Vec<u32>,
+    made: usize,
+    away: Away,
+    /// As large as one of them, while they are made.
+    side: Vec<u32>,
+    /// The row that is being drawn, between two of the half picture's, and between two of one or two quarter ones', a pixel more at either
+    /// end; of which row, step and light that is; and one row of the glass.
+    line: Vec<u32>,
+    below: Vec<u32>,
+    other: Vec<u32>,
+    line_of: Option<(usize, u32, u32)>,
+    spare: Vec<u32>,
 }
 
 impl Behind {
-    fn new(zoom: u32, ground: u32) -> Behind {
-        let k = zoom.clamp(512, 1024) as f32 / 1024.0;
-        let mut cols = [0i16; W];
-        let c = W as f32 / 2.0;
-        let mut x_lo = W;
-        let mut x_hi = 0usize;
-        for (x, col) in cols.iter_mut().enumerate() {
-            let sx = c + (x as f32 + 0.5 - c) / k;
-            if sx < 0.0 || sx >= W as f32 {
-                *col = -1;
-            } else {
-                *col = sx as i16;
-                if x_lo == W {
-                    x_lo = x;
-                }
-                x_hi = x + 1;
-            }
-        }
-        let mut run_end = [0u16; W];
-        for x in (x_lo..x_hi).rev() {
-            run_end[x] = if x + 1 < x_hi && cols[x + 1] == cols[x] + 1 {
-                run_end[x + 1]
-            } else {
-                (x + 1) as u16
-            };
-        }
-        Behind { k, cols, run_end, x_lo, x_hi, row: [0; W], held: usize::MAX, held_x0: 0, held_x1: 0, ground }
+    /// Another picture stands behind now: it is read anew.
+    pub fn forget(&mut self) {
+        (self.rows, self.made) = (0, 0);
     }
 
-    /// The row of Home's frame row `y` of the glass shows (None: round Home).
-    fn source_row(&self, y: usize) -> Option<usize> {
-        let c = H as f32 / 2.0;
-        let sy = c + (y as f32 + 0.5 - c) / self.k;
-        (sy >= 0.0 && sy < H as f32).then_some(sy as usize)
+    /// It is read and small.
+    pub fn ready(&self) -> bool {
+        self.rows >= HH
     }
 
-    /// `home_span`, of Home made smaller: nearest pixels dimmed on load into L1-hot `self.row`
-    /// and copied in contiguous runs into write-only `row`, with the hole filled pre-dimmed.
+    /// Some of it is.
+    pub fn begun(&self) -> bool {
+        self.rows > 0
+    }
+
+    /// The next `rows` half rows of it read from `of`. Whether it is all there.
+    pub fn take(&mut self, of: &dyn Frame, rows: usize) -> bool {
+        if self.rows < HH && room(&mut self.half, HW * HH) && room(&mut self.fine, H) && self.lines_there() {
+            let to = (self.rows + rows).min(HH);
+            self.read(of, self.rows..to);
+            self.rows = to;
+        }
+        self.ready()
+    }
+
+    /// The next part of all its pictures, with nothing left out of them: `rows` half rows of it read from `of`, or one of the four. Whether
+    /// they are all there: from then on `at` shows any row of it at any step.
+    #[allow(dead_code)]
+    pub fn ahead(&mut self, of: &dyn Frame, rows: usize) -> bool {
+        if !self.ready() {
+            self.take(of, rows);
+            return false;
+        }
+        self.soften(&[None; AWAY], 1)
+    }
+
+    /// It changed in `part`, a little: that is read again.
+    pub fn again(&mut self, of: &dyn Frame, part: Rect) {
+        let part = part.on_glass(0);
+        if self.rows < HH || part.w <= 0 || part.h <= 0 {
+            return; // (all of it is, when it is needed)
+        }
+        // (a row beside it is read between what changed and what did not)
+        self.read(of, (part.y as usize / 2).saturating_sub(1)..((part.y + part.h + 1) as usize / 2 + 1).min(HH));
+        self.made = 0;
+    }
+
+    fn lines_there(&mut self) -> bool {
+        room(&mut self.line, HW + 2) && room(&mut self.below, QW + 2) && room(&mut self.other, QW) && room(&mut self.spare, W)
+    }
+
+    /// Its half rows `rows`, and what of it they do not show. (Never inlined: its rows stay out of the caller's frame.)
     #[inline(never)]
-    fn span<F: Frame + ?Sized>(&mut self, home: &F, row: &mut [u32], y: usize, x0: usize, x1: usize, keep: u32, hole: Option<(Rect, u32)>) {
-        if x0 >= x1 {
-            return;
+    fn read(&mut self, of: &dyn Frame, rows: core::ops::Range<usize>) {
+        let (mut over, mut a, mut b) = ([0u32; W], [0u32; W], [0u32; W]);
+        let last = rows.end;
+        if rows.start > 0 {
+            of.read(2 * rows.start - 1, 0, &mut over);
         }
-        let ground_dim = if keep < 32 { dim(self.ground, keep) } else { self.ground };
-        match self.source_row(y) {
-            None => row[x0..x1].fill(ground_dim),
-            Some(sy) => {
-                let ix0 = x0.max(self.x_lo).min(x1);
-                let ix1 = x1.min(self.x_hi).max(ix0);
-                if x0 < ix0 {
-                    row[x0..ix0].fill(ground_dim);
-                }
-                if ix1 < x1 {
-                    row[ix1..x1].fill(ground_dim);
-                }
-                if ix0 >= ix1 {
-                    return;
-                }
-                let sc0 = self.cols[ix0] as usize;
-                let sc1 = self.cols[ix1 - 1] as usize + 1;
-                if self.held != sy || sc0 < self.held_x0 || sc1 > self.held_x1 {
-                    home.read_dim(sy, sc0, &mut self.row[sc0..sc1], keep);
-                    self.held = sy;
-                    self.held_x0 = sc0;
-                    self.held_x1 = sc1;
-                }
-                let mut x = ix0;
-                while x < ix1 {
-                    let stop = ix1.min(self.run_end[x] as usize);
-                    let sx = self.cols[x] as usize;
-                    row[x..stop].copy_from_slice(&self.row[sx..sx + (stop - x)]);
-                    x = stop;
-                }
-                if let Some((h, g)) = hole.filter(|(h, _)| (sy as i32) >= h.y && (sy as i32) < h.y + h.h) {
-                    // Find glass columns in `ix0..ix1` whose source column falls inside `h.x..h.x+h.w`.
-                    let (hx0, hx1) = (h.x, h.x + h.w);
-                    if (self.cols[ix1 - 1] as i32) >= hx0 && (self.cols[ix0] as i32) < hx1 {
-                        let a = ix0 + self.cols[ix0..ix1].partition_point(|&c| (c as i32) < hx0);
-                        let b = a + self.cols[a..ix1].partition_point(|&c| (c as i32) < hx1);
-                        if a < b {
-                            row[a..b].fill(if keep < 32 { dim(g, keep) } else { g });
-                        }
+        for r in rows {
+            of.read(2 * r, 0, &mut a);
+            of.read(2 * r + 1, 0, &mut b);
+            pixels::halve_row(&a, &b, &mut self.half[r * HW..(r + 1) * HW]);
+            // (the last row of the pair lies between this one and the next)
+            if r > 0 {
+                self.look(2 * r - 1, &over);
+            }
+            self.look(2 * r, &a);
+            if r + 1 == HH {
+                self.look(2 * r + 1, &b);
+            }
+            pixels::copy(&mut over, &b);
+        }
+        self.line_of = None;
+        if last == HH || self.ready() {
+            self.busy = self.fine.iter().map(|bits| bits.count_ones() as usize).sum::<usize>() > BUSY;
+        }
+    }
+
+    /// Where half its size, read back, is not what its row `y` `is`.
+    fn look(&mut self, y: usize, is: &[u32]) {
+        self.lines(0, 0, 256, y);
+        fold(&self.line, 2, 0, W, &mut self.spare);
+        self.fine[y] = pixels::unlike(&self.spare, is, ALIKE);
+    }
+
+    /// It is to be shown so, without the signs `away`: what is needed for that is made. How it can
+    /// be shown (as it is, where there is no room for the pictures).
+    #[inline(never)]
+    pub fn show(&mut self, of: &dyn Frame, focus: Focus, away: &Away) -> Focus {
+        let Focus::Soft { step, .. } = focus else { return focus };
+        if !self.take(of, HH) || step > 256 && !self.soften(away, LEVELS) {
+            return Focus::Clear;
+        }
+        self.line_of = None;
+        focus
+    }
+
+    /// The next `n` of the four pictures a quarter its size, without the signs `away`. Whether they are all there.
+    #[inline(never)]
+    fn soften(&mut self, away: &Away, n: usize) -> bool {
+        if !(room(&mut self.soft, LEVELS * LEVEL) && room(&mut self.side, LEVEL)) {
+            return false;
+        }
+        if self.made > 0 && self.away != *away {
+            self.made = 0;
+        }
+        for k in self.made..(self.made + n).min(LEVELS) {
+            if k == 0 {
+                self.away = *away;
+                self.quarter();
+            } else {
+                let (times, over) = MEANS[k - 1];
+                let (from, to) = self.soft[(k - 1) * LEVEL..(k + 1) * LEVEL].split_at_mut(LEVEL);
+                // down the picture, turned on its side, down it again, and turned back
+                means(from, to, &mut self.side, QW, QH, times, over);
+                pixels::turn(to, &mut self.side, QW, QH);
+                pixels::copy(to, &self.side);
+                means_in(to, &mut self.side, QH, QW, times, over);
+                pixels::turn(to, &mut self.side, QH, QW);
+                pixels::copy(to, &self.side);
+            }
+            self.made = k + 1;
+        }
+        self.made == LEVELS
+    }
+
+    /// The first of them: a quarter of its size, and no more.
+    fn quarter(&mut self) {
+        let mut a = [0u32; HW];
+        let mut b = [0u32; HW];
+        for y in 0..QH {
+            for (row, y) in [(&mut a, 2 * y), (&mut b, 2 * y + 1)] {
+                pixels::copy(row, &self.half[y * HW..(y + 1) * HW]);
+                for (r, ground) in self.away.iter().flatten() {
+                    let r = halved(*r);
+                    let Some((x0, x1)) = r.columns(y, 0, HW) else { continue };
+                    if *ground == BESIDE {
+                        let sides = [x0.checked_sub(1).filter(|_| r.x > 0), Some(x1).filter(|x| *x < HW)].map(|x| x.map(|x| row[x]));
+                        as_beside(&mut row[x0..x1], x0, [r.x, r.x + r.w], sides);
+                    } else {
+                        pixels::fill(&mut row[x0..x1], *ground);
                     }
                 }
             }
+            pixels::halve_row(&a, &b, &mut self.soft[y * QW..(y + 1) * QW]);
+        }
+    }
+
+    /// The rows of the small pictures that row `y` of the glass lies between are read between them: those of the picture `k` and, `w` of
+    /// the way (of 256), of the next.
+    fn lines(&mut self, k: usize, w: u32, keep: u32, y: usize) {
+        if k < 2 {
+            // (the glass's rows lie a quarter to either side of a small row's middle)
+            let (r, at) = ((y + 1) / 2, if y % 2 == 1 { 1 } else { 3 });
+            let (up, down) = (r.saturating_sub(1), r.min(HH - 1));
+            pixels::rows_between(&self.half[up * HW..(up + 1) * HW], &self.half[down * HW..(down + 1) * HW], at, 2, &mut self.line[1..HW + 1]);
+            (self.line[0], self.line[HW + 1]) = (self.line[1], self.line[HW]);
+        }
+        if k > 1 || k == 1 && w > 0 {
+            let (r, at) = ((y + 2) / 4, 1 + 2 * ((y + 2) % 4) as u32);
+            let (up, down) = (r.saturating_sub(1), r.min(QH - 1));
+            let soft = &self.soft;
+            let line = |level: usize, out: &mut [u32]| pixels::rows_between(&soft[level * LEVEL + up * QW..][..QW], &soft[level * LEVEL + down * QW..][..QW], at, 3, out);
+            let below = &mut self.below[1..QW + 1];
+            match (k, w) {
+                (1, _) => line(0, below),
+                (_, 256..) => line(k - 1, below),
+                _ => line(k - 2, below),
+            }
+            if k > 1 && w > 0 && w < 256 {
+                line(k - 1, &mut self.other[..QW]);
+                pixels::blend(below, &self.other[..QW], w);
+            }
+            if k > 1 && keep < 256 {
+                pixels::dim(below, keep);
+            }
+            (self.below[0], self.below[QW + 1]) = (self.below[1], self.below[QW]);
+        }
+    }
+
+    /// Row `y` of it, read from `of` where that is needed, as far out of focus as `step` says (`FOCUS`; 256ths, up to 5 * 256) and with `keep`
+    /// of its light (of 256): from `x0` to `x1`, into `out` (all of the glass's row). The step may be another one in every row. (What it
+    /// needs is made: `show`, or `ahead`.)
+    pub fn at(&mut self, of: &dyn Frame, step: u32, keep: u32, y: usize, x0: usize, x1: usize, out: &mut [u32]) {
+        let (k, w) = between(step);
+        if self.line_of != Some((y, step, keep)) {
+            self.lines(k, w, keep, y);
+            self.line_of = Some((y, step, keep));
+        }
+        if k > 1 {
+            return fold(&self.below, 4, x0, x1, out);
+        }
+        fold(&self.line, 2, x0, x1, out);
+        if k == 0 {
+            self.nearly(of, y, w, x0, x1, out);
+        } else if w > 0 {
+            fold(&self.below, 4, x0, x1, &mut self.spare);
+            pixels::blend(&mut out[x0..x1], &self.spare[x0..x1], w);
+        }
+        if keep < 256 {
+            pixels::dim(&mut out[x0..x1], keep);
+        }
+    }
+
+    /// Row `y` of what is behind from `x0` to `x1`, into `out` (all of the glass's row).
+    fn row(&mut self, of: &dyn Frame, focus: Focus, away: &Away, y: usize, x0: usize, x1: usize, out: &mut [u32]) {
+        if x0 >= x1 {
+            return;
+        }
+        // (the signs that are away are left out of the quarter pictures; read half its size, the two pixels round one have something of it too)
+        let by = match focus {
+            Focus::Clear => {
+                of.read(y, x0, &mut out[x0..x1]);
+                0
+            }
+            Focus::Soft { step, keep } => {
+                // (a photograph is as it is, or half its size: both of it, all over the glass, is more than a frame has time for)
+                let step = if self.busy && step < 256 { (step + 128) / 256 * 256 } else { step };
+                self.at(of, step, keep, y, x0, x1, out);
+                if step >= 512 {
+                    return;
+                }
+                2
+            }
+        };
+        for (r, ground) in away.iter().flatten() {
+            let r = Rect { x: r.x - by, y: r.y - by, w: r.w + 2 * by, h: r.h + 2 * by };
+            let Some((a, b)) = r.columns(y, x0, x1) else { continue };
+            if *ground == BESIDE {
+                let side = |x: i32| {
+                    let mut one = [0u32; 1];
+                    (0..W as i32).contains(&x).then(|| of.read(y, x as usize, &mut one))?;
+                    Some(focus.lit(one[0] | 0xff00_0000))
+                };
+                as_beside(&mut out[a..b], a, [r.x, r.x + r.w], [side(r.x - 1), side(r.x + r.w)]);
+            } else {
+                pixels::fill(&mut out[a..b], focus.lit(*ground));
+            }
+        }
+    }
+
+    /// `out` has the row half its size: where it has detail it is as it is, but for `soft` of 256.
+    fn nearly(&mut self, of: &dyn Frame, y: usize, soft: u32, x0: usize, x1: usize, out: &mut [u32]) {
+        let bits = self.fine[y];
+        let mut k = x0 / BLOCK;
+        while k * BLOCK < x1 {
+            let on = (bits >> k).trailing_ones() as usize;
+            if on == 0 {
+                k += 1;
+                continue;
+            }
+            let (a, b) = ((k * BLOCK).max(x0), ((k + on) * BLOCK).min(x1));
+            if soft == 0 {
+                of.read(y, a, &mut out[a..b]);
+            } else {
+                of.read(y, a, &mut self.spare[a..b]);
+                pixels::blend(&mut out[a..b], &self.spare[a..b], 256 - soft);
+            }
+            k += on;
         }
     }
 }
 
-/// What the glass shows of Home on row `y` round a window drawn by `plan`, into `row` (for the
-/// tests: the same rule as `draw`).
-pub fn behind_row<F: Frame + ?Sized>(home: &F, plan: &Plan, y: usize, row: &mut [u32]) {
-    let keep = plan.keep.min(32);
-    if plan.zoom < 1024 {
-        Behind::new(plan.zoom, plan.ground).span(home, row, y, 0, W, keep, plan.hole);
-    } else {
-        home_span(home, row, y, 0, W, keep, plan.hole.map(|(h, g)| (h, dim(g, keep))));
-    }
+/// A sign's place in the half-size picture: all of what it touches (round it is Home's ground).
+fn halved(r: Rect) -> Rect {
+    let (x0, y0) = (r.x.div_euclid(2), r.y.div_euclid(2));
+    Rect { x: x0, y: y0, w: (r.x + r.w + 1).div_euclid(2) - x0, h: (r.y + r.h + 1).div_euclid(2) - y0 }
 }
 
-/// Home's row `y` from `x0` to `x1` into `row`, with `keep` of its light, and the hole's span of
-/// it filled with the ground (already dimmed).
-#[inline(never)]
-fn home_span<F: Frame + ?Sized>(home: &F, row: &mut [u32], y: usize, x0: usize, x1: usize, keep: u32, hole: Option<(Rect, u32)>) {
-    if x0 >= x1 {
-        return;
+/// Columns `x0..x1` of a row read from one `by` (2 or 4) times smaller, a pixel more at either end
+/// of it: the glass's pixels lie between two of its own.
+fn fold(line: &[u32], by: usize, x0: usize, x1: usize, out: &mut [u32]) {
+    let half = by / 2;
+    let (first, last) = ((x0 + half) / by, (x1 + half).div_ceil(by));
+    // the pairs that lie within the span whole, in one go; those at its ends pixel by pixel
+    let (a, b) = ((x0 + half).div_ceil(by), (x1 + half) / by);
+    if a < b {
+        let at = by * a - half;
+        if by == 4 {
+            pixels::four_fold(&line[a..], b - a, &mut out[at..]);
+        } else {
+            pixels::two_fold(&line[a..], b - a, &mut out[at..]);
+        }
     }
-    let span = &mut row[x0..x1];
-    home.read_dim(y, x0, span, keep);
-    if let Some((h, ground)) = hole {
-        if (y as i32) >= h.y && (y as i32) < h.y + h.h {
-            let a = (h.x.max(0) as usize).max(x0);
-            let b = ((h.x + h.w).clamp(0, W as i32) as usize).min(x1);
-            if a < b {
-                row[a..b].fill(ground);
+    for k in (first..a.min(last)).chain(b.max(a)..last) {
+        for i in 0..by {
+            let x = by * k + i;
+            if x >= x0 + half && x < x1 + half {
+                out[x - half] = pixels::between(line[k], line[k + 1], 1 + 2 * i as u32, if by == 4 { 3 } else { 2 });
             }
         }
     }
 }
 
-/// The tone of the tile's own box: the commonest of 49 points inside it (a tile is its box
-/// with a name and a picture on it), read from Home's frame.
-pub fn box_tone<F: Frame + ?Sized>(home: &F, tile: Rect) -> u32 {
+/// Running means down a picture `w` wide and `h` high, `times` one after the other, each over
+/// `over` of its rows; `spare` is as large.
+fn means(from: &[u32], to: &mut [u32], spare: &mut [u32], w: usize, h: usize, times: usize, over: usize) {
+    mean(from, to, w, h, over);
+    for _ in 1..times {
+        pixels::copy(spare, to);
+        mean(spare, to, w, h, over);
+    }
+}
+
+fn means_in(px: &mut [u32], spare: &mut [u32], w: usize, h: usize, times: usize, over: usize) {
+    for _ in 0..times {
+        pixels::copy(spare, px);
+        mean(spare, px, w, h, over);
+    }
+}
+
+#[inline(never)]
+fn mean(from: &[u32], to: &mut [u32], w: usize, h: usize, over: usize) {
+    let r = over / 2;
+    let row = |y: isize| {
+        let y = y.clamp(0, h as isize - 1) as usize;
+        &from[y * w..(y + 1) * w]
+    };
+    let mut sums = [0u16; 4 * QH];
+    let sums = &mut sums[..4 * w];
+    // (as if row 0 were the one before it already)
+    for y in -(r as isize) - 1..r as isize {
+        for (s, px) in sums.chunks_exact_mut(4).zip(row(y)) {
+            for (c, s) in s.iter_mut().enumerate() {
+                *s += (px >> (8 * c) & 255) as u16;
+            }
+        }
+    }
+    let share = (32768 / over + (32768 % over * 2 / over)) as i16;
+    for y in 0..h {
+        pixels::mean_step(sums, row(y as isize + r as isize), row(y as isize - r as isize - 1), share, &mut to[y * w..(y + 1) * w]);
+    }
+}
+
+// ---- the window
+
+/// The curve of the phone's corners (violet's corner.rs `CURVE`): |x|^n + |y|^n = 1. Home's signs
+/// are circles (its canvas's `round_rect`).
+pub const CURVE: f32 = 2.639;
+pub const CIRCLE: f32 = 2.0;
+
+/// The window's outline.
+struct Cut {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    /// How far along its sides the bend of a corner reaches, and its curve.
+    bend: f32,
+    n: f32,
+}
+
+/// What of a row the outline takes in: a part of each pixel from `o0`, all of them from `i0` to
+/// `i1`, a part of each again to `o1`.
+#[derive(Clone, Copy)]
+struct Span {
+    o0: usize,
+    i0: usize,
+    i1: usize,
+    o1: usize,
+}
+
+impl Cut {
+    /// Corners on the curve `n` that look as round as `corner`: the circle that cuts as much off at
+    /// 45 degrees. Where a side is too short for the soft bend it is a rounder one, up to the circle
+    /// itself.
+    fn new(x0: f32, y0: f32, x1: f32, y1: f32, corner: f32, n: f32) -> Cut {
+        const HALF: f32 = 1.0 - core::f32::consts::FRAC_1_SQRT_2;
+        let half = (x1 - x0).min(y1 - y0) / 2.0;
+        let corner = corner.min(half);
+        if corner < 0.05 {
+            return Cut { x0, y0, x1, y1, bend: 0.0, n };
+        }
+        let soft = HALF / (1.0 - powf(0.5, 1.0 / n));
+        if corner * soft <= half {
+            return Cut { x0, y0, x1, y1, bend: corner * soft, n };
+        }
+        let n = (core::f32::consts::LN_2 / -ln(1.0 - HALF * corner / half)).clamp(CIRCLE, n);
+        Cut { x0, y0, x1, y1, bend: half, n }
+    }
+
+    /// How far in from its side the outline stands `t` below its top (or above its foot).
+    fn inset(&self, t: f32) -> f32 {
+        if t >= self.bend {
+            return 0.0;
+        }
+        let u = 1.0 - t.max(0.0) / self.bend;
+        self.bend * (1.0 - powf(1.0 - powf(u, self.n), 1.0 / self.n))
+    }
+
+    /// How far outside the outline the middle of pixel (x, y) stands (negative: inside). A pixel
+    /// half a pixel in or more is whole, one half a pixel out is none of it: as Home and every page
+    /// draw their own corners (violet's canvas.rs, corner.rs), so that a window in its sign's place
+    /// has the sign's own edge.
+    fn out(&self, x: usize, y: usize) -> f32 {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let a = (px - self.x0).min(self.x1 - px);
+        let b = (py - self.y0).min(self.y1 - py);
+        if a >= self.bend || b >= self.bend {
+            return -a.min(b);
+        }
+        let (u, v) = (1.0 - a / self.bend, 1.0 - b / self.bend);
+        let (un, vn) = (powf(u, self.n), powf(v, self.n));
+        let g = un + vn;
+        if g < 0.25 {
+            return -self.bend * 0.25;
+        }
+        let far = powf(g, 1.0 / self.n);
+        let (du, dv) = (if u > 0.0 { un / u } else { 0.0 }, if v > 0.0 { vn / v } else { 0.0 });
+        self.bend * (far - 1.0) * (g / far) / math::sqrtf(du * du + dv * dv)
+    }
+
+    /// Row `y` of it, and `by` more all round.
+    fn row(&self, y: usize, by: f32) -> Option<Span> {
+        let (top, foot) = (y as f32 - self.y0, self.y1 - y as f32 - 1.0);
+        if top <= -1.0 - by || foot <= -1.0 - by {
+            return None;
+        }
+        // (from the nearer of its two ends: where the outline may enter the row, and by where it
+        // has left it; an edge half a pixel to either side of it reaches 0.21 rows further at most)
+        let t = top.min(foot);
+        let (far, near) = if self.bend == 0.0 { (0.0, 0.0) } else { (self.inset(t - 0.21), self.inset(t + 1.21 + by)) };
+        let (slack, on) = (if far > 0.0 { 0.21 } else { 0.0 }, |x: i32| x.clamp(0, W as i32) as usize);
+        // (never a pixel beyond its own, `Window::bounds`: no column is made ready for one)
+        let (o0, o1) = (on(floor(self.x0 - by + (near - slack).max(0.0))), on(ceil(self.x1 + by - (near - slack).max(0.0))));
+        let (i0, i1) = (on(ceil(self.x0 + far + slack)), on(floor(self.x1 - far - slack)));
+        // (a row at its top or foot that is not all in it has no whole pixel)
+        let (i0, i1) = if t < 0.0 || i0 >= i1 { (o1, o1) } else { (i0, i1) };
+        (o0 < o1).then_some(Span { o0, i0, i1, o1 })
+    }
+}
+
+/// How sharply the pixels between two of a picture's are told apart: read `scale` times its size
+/// it is 1, evenly between them; from 0.93 on more and more of them are one or the other, whole,
+/// until at full size all of them are. (A page at 0.99 of its size read evenly is soft in bands
+/// that wander over it as it grows, and sharp at once when it arrives.)
+fn steep(scale: f32) -> f32 {
+    1.0 + ((scale - 0.93) / 0.07).clamp(0.0, 1.0) * 11.0
+}
+
+/// Reads a picture larger or smaller than it is, a row of the glass at a time.
+#[derive(Default)]
+struct Reader {
+    /// For each column of the glass: which of the picture's, and how far toward the next (256ths);
+    /// and where the run of whole ones ends that begins there.
+    at: Vec<u16>,
+    toward: Vec<u8>,
+    run: Vec<u16>,
+    runs: bool,
+    steep: f32,
+    /// The picture's columns that are read, and its size.
+    from: usize,
+    to: usize,
+    high: usize,
+    /// Two of its rows, one after the other, a pixel more at their end, and the one between them.
+    rows: Vec<u32>,
+    held: [usize; 2],
+    /// Which of the three the glass's row is.
+    line: usize,
+    /// A curtain's line: how deep it is at each column, and how much of a depth is a distance there; where it is lowest; and between which
+    /// columns it only gets less deep from there. (Beside those the page under it has its round corners.)
+    foot: Vec<[f32; 2]>,
+    low: usize,
+    sides: (usize, usize),
+    /// The same in whole rows, and how much of the page is gone so many rows over it (of 256).
+    deep: Vec<i16>,
+    sinks: Vec<u16>,
+}
+
+const LINE: usize = W + 2;
+/// Runs at least this long on average are copied.
+const LONG: usize = 20;
+
+impl Reader {
+    fn room(&mut self) -> bool {
+        room(&mut self.at, W) && room(&mut self.toward, W) && room(&mut self.run, W) && room(&mut self.rows, 3 * LINE)
+    }
+
+    /// The line of a curtain, worked out once a frame. False: there is no room for it.
+    fn hangs(&mut self, c: &Curtain, drop: bool) -> bool {
+        if !(room(&mut self.foot, W) && room(&mut self.deep, W) && room(&mut self.sinks, Curtain::CLEAR as usize)) {
+            return false;
+        }
+        c.line(drop, &mut self.foot[..W]);
+        self.deep.iter_mut().zip(&self.foot).for_each(|(deep, foot)| *deep = foot[0] as i16);
+        self.sinks.iter_mut().enumerate().for_each(|(over, by)| *by = (c.rim(over as f32) * 256.0 + 0.5) as u16);
+        let deep = |x: usize| self.foot[x][0];
+        self.low = (0..W).fold(0, |low, x| if deep(x) > deep(low) { x } else { low });
+        let left = (0..self.low).fold(self.low, |least, x| if deep(x) < deep(least) { x } else { least });
+        let right = (self.low..W).fold(self.low, |least, x| if deep(x) <= deep(least) { x } else { least });
+        self.sides = (left, right + 1);
+        true
+    }
+
+    /// How far outside that line the middle of pixel (x, y) stands (negative: inside).
+    fn past(&self, x: usize, y: usize) -> f32 {
+        (y as f32 + 0.5 - self.foot[x][0]) * self.foot[x][1]
+    }
+
+    /// Row `y` of what hangs above it, and `by` more: what hangs round its lowest place, and the corners beside that where they are by themselves.
+    fn hanging(&self, y: usize, by: f32) -> [Option<Span>; 3] {
+        let past = |p: &[f32; 2]| (y as f32 + 0.5 - p[0]) * p[1];
+        let (a, b) = self.sides;
+        // (towards its lowest place it only gets deeper, and from there less deep)
+        let deeper = |from: usize, to: usize| {
+            let part = &self.foot[from..to];
+            (from + part.partition_point(|p| past(p) >= 0.5 + by), from + part.partition_point(|p| past(p) > -0.5))
+        };
+        let shallower = |from: usize, to: usize| {
+            let part = &self.foot[from..to];
+            (from + part.partition_point(|p| past(p) < 0.5 + by), from + part.partition_point(|p| past(p) <= -0.5))
+        };
+        let ((mut o0, i0), (mut o1, i1)) = (deeper(a, self.low), shallower(self.low, b));
+        let (mut i0, mut i1) = if i0 >= i1 { (o1, o1) } else { (i0, i1) };
+        let ((l1, l), (r1, r)) = (shallower(0, a), deeper(b, W));
+        // (a row that is in it as far as a corner goes on into that)
+        let (mut left, mut right) = (l1 > 0, r1 < W);
+        if i0 == a && l == a {
+            (o0, i0, left) = (0, 0, false);
+        }
+        if i1 == b && r == b {
+            (o1, i1, right) = (W, W, false);
+        }
+        [
+            (o0 < o1).then_some(Span { o0, i0, i1, o1 }),
+            left.then_some(Span { o0: 0, i0: 0, i1: l, o1: l1 }),
+            right.then_some(Span { o0: r1, i0: r, i1: W, o1: W }),
+        ]
+    }
+
+    /// The glass's columns `u..v` of a picture `wide` by `high` whose left edge stands at `x0`,
+    /// `k` of its pixels to one of the glass's.
+    #[inline(never)]
+    fn columns(&mut self, u: usize, v: usize, x0: f32, k: f32, steep: f32, wide: usize, high: usize) {
+        for x in u..v {
+            let (i, w) = part((x as f32 + 0.5 - x0) * k - 0.5, wide, steep);
+            (self.at[x], self.toward[x]) = (i as u16, w as u8);
+        }
+        self.runs = steep > 2.0;
+        if self.runs {
+            let mut count = 0;
+            for x in (u..v).rev() {
+                let on = x + 1 < v && self.toward[x] == 0 && self.toward[x + 1] == 0 && self.at[x + 1] == self.at[x] + 1;
+                self.run[x] = if on { self.run[x + 1] } else { x as u16 + 1 };
+                count += usize::from(!on);
+            }
+            // (short runs take longer one by one than all of the row read between its pixels, which is the same: a closing began with a
+            // frame of 17 ms on the Moto G Play, 9 of them for runs of a few pixels)
+            self.runs = count * LONG < v - u;
+        }
+        (self.from, self.to) = if u < v { (self.at[u] as usize, (self.at[v - 1] as usize + 2).min(wide)) } else { (0, 0) };
+        (self.steep, self.high, self.held) = (steep, high, [usize::MAX; 2]);
+    }
+
+    /// The picture's row at `at` (its rows' middles at whole numbers), read as it is needed.
+    fn row(&mut self, of: &dyn Frame, at: f32) {
+        let (r, w) = part(at, self.high, self.steep);
+        let k = self.fetch(of, r, r + 1);
+        self.line = k;
+        if w > 0 {
+            let j = self.fetch(of, r + 1, r);
+            let (rows, between) = self.rows.split_at_mut(2 * LINE);
+            pixels::mix_rows(&rows[k * LINE + self.from..k * LINE + self.to], &rows[j * LINE + self.from..j * LINE + self.to], w, &mut between[self.from..self.to]);
+            between[self.to] = between[self.to - 1];
+            self.line = 2;
+        }
+    }
+
+    /// Row `want` of the picture in one of the two, without letting go of `keep`.
+    fn fetch(&mut self, of: &dyn Frame, want: usize, keep: usize) -> usize {
+        if let Some(k) = self.held.iter().position(|&h| h == want) {
+            return k;
+        }
+        let k = usize::from(self.held[0] == keep);
+        let row = &mut self.rows[k * LINE..(k + 1) * LINE];
+        of.read(want, self.from, &mut row[self.from..self.to]);
+        row[self.to] = row[self.to - 1];
+        self.held[k] = want;
+        k
+    }
+
+    /// The glass's columns `u..v` of the row.
+    fn across(&self, u: usize, v: usize, out: &mut [u32]) {
+        let row = &self.rows[self.line * LINE..(self.line + 1) * LINE];
+        if !self.runs {
+            return pixels::stretch(row, &self.at, &self.toward, u, v, out);
+        }
+        let mut x = u;
+        while x < v {
+            let (end, i, w) = ((self.run[x] as usize).clamp(x + 1, v), self.at[x] as usize, self.toward[x] as u32);
+            if w == 0 {
+                pixels::copy(&mut out[x - u..end - u], &row[i..i + end - x]);
+            } else {
+                out[x - u] = mix(row[i], row[i + 1], w);
+            }
+            x = end;
+        }
+    }
+}
+
+/// Which of a picture's `n` rows or columns `at` falls on, and how far toward the next (256ths).
+fn part(at: f32, n: usize, steep: f32) -> (usize, u32) {
+    let at = at.clamp(0.0, n as f32 - 1.0);
+    let i = at as usize;
+    let f = (at - i as f32) * 256.0;
+    if steep <= 1.0 {
+        return (i, (f as u32).min(255));
+    }
+    let f = (f - 128.0) * steep + 128.0;
+    if f <= 0.0 {
+        (i, 0)
+    } else if f >= 255.0 {
+        ((i + 1).min(n - 1), 0)
+    } else {
+        (i, f as u32)
+    }
+}
+
+/// The sign a window comes out of or goes into.
+#[derive(Clone, Copy)]
+pub struct Sign<'a> {
+    /// The picture it is in, and where.
+    pub of: &'a dyn Frame,
+    pub at: Rect,
+    /// Its corner: this much of its foot stays the window's foot, what the window is longer by goes in above it.
+    pub corner: i32,
+    /// The rows from its top that hold its name, and the tone of its box.
+    pub name_rows: i32,
+    pub tone: u32,
+}
+
+/// A window, and what stands in it (app_motion.rs `Look`; shares of 256).
+pub struct Window<'a> {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub corner: f32,
+    /// The curve its corners are on (`CURVE`, `CIRCLE`).
+    pub curve: f32,
+    pub there: u32,
+    /// How light a line runs round it, one pixel wide (of 256 to white).
+    pub line: u32,
+    /// The page's ground, the page, and the page half its size, when that is made and the window
+    /// is small.
+    pub paper: u32,
+    pub page: u32,
+    pub of: Option<&'a dyn Frame>,
+    pub half: Option<Flat<'a>>,
+    pub sign: u32,
+    pub name: u32,
+    pub from: Option<Sign<'a>>,
+    /// It is a curtain (curtain.rs): all of the glass above this line, the rows of its page gone up with it. And whether it is as black as
+    /// the drop round the camera, and there is one.
+    pub curtain: Option<(Curtain, bool)>,
+}
+
+impl Window<'_> {
+    /// The pixels of the glass it touches.
+    pub fn bounds(&self) -> Rect {
+        let by = if self.line > 0 { 1.0 } else { 0.0 };
+        if let Some((c, drop)) = self.curtain {
+            return Rect { x: 0, y: 0, w: W as i32, h: ceil(c.low(drop) + by) };
+        }
+        let (x, y) = (floor(self.x0 - by), floor(self.y0 - by));
+        Rect { x, y, w: ceil(self.x1 + by) - x, h: ceil(self.y1 + by) - y }
+    }
+
+    /// What is seen round it, `by` wide: a window of one colour under it, `there` of 256.
+    pub fn round(&self, by: f32, colour: u32, there: u32) -> Window<'static> {
+        let (x0, y0, x1, y1) = (self.x0 - by, self.y0 - by, self.x1 + by, self.y1 + by);
+        let corner = if self.corner > 0.0 { self.corner + by } else { 0.0 };
+        Window { x0, y0, x1, y1, corner, curve: self.curve, there, line: 0, paper: colour, page: 0, of: None, half: None, sign: 0, name: 0, from: None, curtain: None }
+    }
+}
+
+/// What a frame of a movement left on the glass: how what is behind was shown, and all of the glass
+/// that its windows stood on and the signs they are away from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Last {
+    pub focus: Focus,
+    pub away: Away,
+    pub windows: Option<Rect>,
+}
+
+impl Last {
+    /// No movement yet: what is behind it is on the glass as it is.
+    pub const NONE: Last = Last { focus: Focus::Clear, away: [None; AWAY], windows: None };
+
+    pub fn of(focus: Focus, away: Away, windows: &[Window]) -> Last {
+        let all = windows.iter().map(|w| w.bounds()).chain(away.iter().flatten().map(|(r, _)| *r));
+        Last { focus, away, windows: all.reduce(Rect::with) }
+    }
+
+    /// What has to be drawn of the frame `next` after it, from row `band` on: all of it, or, while
+    /// what is behind stands still, only where the windows were and are, and where what is behind
+    /// `changed` itself.
+    pub fn to(&self, next: &Last, changed: Option<Rect>, band: usize) -> Rect {
+        let still = self.focus == next.focus && (next.focus == Focus::Clear || self.away == next.away);
+        if !still {
+            return Rect::GLASS.on_glass(band);
+        }
+        let changed = changed.filter(|_| next.focus == Focus::Clear);
+        let all = [self.windows, next.windows, changed].into_iter().flatten().reduce(Rect::with);
+        all.unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 }).on_glass(band)
+    }
+}
+
+/// The readers of a frame's windows, kept from frame to frame (12 KiB each: not on the stack).
+#[derive(Default)]
+pub struct Readers(Vec<Reader>);
+
+/// One window's drawing.
+struct Painter<'a, 'r> {
+    w: &'a Window<'a>,
+    cut: Cut,
+    page: Option<(&'a dyn Frame, f32)>,
+    /// Or its page, and how many rows that has gone up: read straight from it.
+    risen: Option<(&'a dyn Frame, usize)>,
+    /// A curtain, and the row of its page from which on it sinks into the rim.
+    rim: Option<(Curtain, usize)>,
+    y: usize,
+    sign: Option<(Sign<'a>, f32)>,
+    reader: &'r mut Reader,
+    /// The columns of the glass it is drawn in: only for these is its reader ready.
+    cols: (usize, usize),
+    /// How much of the row of the moment is what the reader has, and of its ink; a sign's own
+    /// corners lie before the first of these columns and from the second on.
+    share: u32,
+    ink: u32,
+    box_from: usize,
+    box_to: usize,
+}
+
+impl<'a, 'r> Painter<'a, 'r> {
+    fn new(w: &'a Window<'a>, reader: &'r mut Reader, clip: Rect) -> Self {
+        let cut = Cut::new(w.x0, w.y0, w.x1, w.y1, w.corner, w.curve);
+        let wide = (w.x1 - w.x0).max(1.0);
+        let on = w.bounds().on_glass(0);
+        let (u, v) = ((on.x.max(clip.x)) as usize, (on.x + on.w).min(clip.x + clip.w).max(0) as usize);
+        let v = v.max(u);
+        let mut p = Painter { w, cut, page: None, risen: None, rim: None, y: 0, sign: None, reader, cols: (u, v), share: 0, ink: 256, box_from: 0, box_to: W };
+        if let Some((c, drop)) = w.curtain {
+            if !p.reader.hangs(&c, drop) {
+                p.cols = (0, 0);
+            }
+            p.risen = w.of.filter(|_| w.page > 0).map(|of| (of, c.up()));
+            let (a, b) = p.reader.sides;
+            let least = p.reader.foot.get(a).map_or(0.0, |f| f[0]).min(p.reader.foot.get(b.max(1) - 1).map_or(0.0, |f| f[0]));
+            p.rim = p.risen.map(|_| (c, (least - Curtain::CLEAR).max(0.0) as usize));
+            return p;
+        }
+        if u == v || w.page == 0 && w.sign == 0 || !p.reader.room() {
+            return p;
+        }
+        if let (true, Some(of)) = (w.page > 0, w.of) {
+            let (of, src, high): (&dyn Frame, _, _) = match &w.half {
+                Some(h) => (h, HW, HH),
+                None => (of, W, H),
+            };
+            let k = src as f32 / wide;
+            p.reader.columns(u, v, w.x0, k, if w.half.is_some() { 1.0 } else { steep(1.0 / k) }, src, high);
+            p.page = Some((of, k));
+        } else if let (true, Some(s)) = (w.sign > 0, w.from) {
+            let k = s.at.w as f32 / wide;
+            p.reader.columns(u, v, w.x0, k, 1.0, s.at.w.max(1) as usize, s.at.h.max(1) as usize);
+            p.sign = Some((s, k));
+        }
+        p
+    }
+
+    /// Row `y` of what stands in it is read.
+    fn read(&mut self, y: usize) {
+        let from_top = y as f32 + 0.5 - self.w.y0;
+        if self.risen.is_some() {
+            (self.share, self.y) = (self.w.page, y);
+        } else if let Some((of, k)) = self.page {
+            self.share = self.w.page;
+            self.reader.row(of, from_top * k - 0.5);
+        } else if let Some((s, k)) = self.sign {
+            // at its own proportions from the top; its foot at the window's foot; between them its
+            // box, as it is just above its foot
+            let foot = s.at.h as f32 - s.corner.min(s.at.h / 4) as f32;
+            let at = (from_top * k - 0.5).min(foot).max(s.at.h as f32 - (self.w.y1 - y as f32 - 0.5) * k - 0.5);
+            self.share = self.w.sign;
+            self.ink = if at < s.name_rows as f32 { self.w.name } else { 256 };
+            // (its corners as Home has them, with Home's ground beside them, are not the window's: its
+            // box fills them, and the pixel after them, which is read with its neighbour)
+            let r = s.corner.min(s.at.h / 2) as f32;
+            let t = at.min(s.at.h as f32 - 1.0 - at).max(0.0);
+            let by = if t < r { r - math::sqrtf(r * r - (r - t) * (r - t)) + 1.5 } else { 0.0 };
+            self.box_from = ceil(self.w.x0 + by / k - 0.5).clamp(0, W as i32) as usize;
+            self.box_to = floor(self.w.x1 - by / k + 0.5).clamp(0, W as i32) as usize;
+            self.reader.row(&Place { of: s.of, x: s.at.x, y: s.at.y }, at);
+        } else {
+            self.share = 0;
+        }
+    }
+
+    /// Its columns `u..v` of that row.
+    fn fill(&self, u: usize, v: usize, out: &mut [u32]) {
+        if self.share == 0 {
+            return pixels::fill(out, self.w.paper | 0xff00_0000);
+        }
+        match self.risen {
+            // (under the page's own foot the body is its ground)
+            Some((_, up)) if self.y + up >= H => pixels::fill(out, self.w.paper | 0xff00_0000),
+            Some((of, up)) => of.read(self.y + up, u, out),
+            None => self.reader.across(u, v, out),
+        }
+        if let Some((s, _)) = self.sign {
+            match self.ink {
+                0 => pixels::fill(out, s.tone | 0xff00_0000),
+                256.. => {}
+                ink => pixels::toward(out, s.tone, 256 - ink),
+            }
+            let (a, b) = (self.box_from.clamp(u, v), self.box_to.clamp(u, v));
+            pixels::fill(&mut out[..a - u], s.tone | 0xff00_0000);
+            pixels::fill(&mut out[b - u..], s.tone | 0xff00_0000);
+        }
+        if self.share < 256 {
+            pixels::toward(out, self.w.paper, 256 - self.share);
+        }
+        match self.rim.map_or(0, |(c, _)| (c.band(self.y as f32) * 256.0 + 0.5) as u32) {
+            0 => {}
+            256.. => pixels::fill(out, self.w.paper | 0xff00_0000),
+            by => pixels::toward(out, self.w.paper, by),
+        }
+        if self.rim.is_some_and(|(_, from)| self.y >= from) {
+            pixels::sink(out, &self.reader.deep[u..v], self.y as i32, &self.reader.sinks, self.w.paper);
+        }
+    }
+
+    /// Its row `y`, if it has one there; the first is the largest of it.
+    fn spans(&self, y: usize) -> [Option<Span>; 3] {
+        let (u, v) = self.cols;
+        let by = if self.w.line > 0 { 1.0 } else { 0.0 };
+        if u >= v {
+            return [None; 3];
+        }
+        let all = if self.w.curtain.is_some() { self.reader.hanging(y, by) } else { [self.cut.row(y, by), None, None] };
+        all.map(|s| s.map(|s| Span { o0: s.o0.clamp(u, v), i0: s.i0.clamp(u, v), i1: s.i1.clamp(u, v), o1: s.o1.clamp(u, v) }))
+    }
+
+    /// Its part of columns `x0..x1` of row `y`, over what is there.
+    fn row(&self, span: &Span, y: usize, x0: usize, x1: usize, out: &mut [u32], line: &mut [u32]) {
+        let there = self.w.there;
+        let (a, b) = (span.i0.clamp(x0, x1), span.i1.clamp(x0, x1));
+        if a < b && there >= 256 {
+            self.fill(a, b, &mut out[a..b]);
+        } else if a < b && there > 0 {
+            self.fill(a, b, &mut line[a..b]);
+            for x in a..b {
+                out[x] = mix(out[x], line[x], there);
+            }
+        }
+        for (a, b) in [(span.o0.clamp(x0, x1), a), (b, span.o1.clamp(x0, x1))] {
+            if a >= b {
+                continue;
+            }
+            self.fill(a, b, &mut line[a..b]);
+            for x in a..b {
+                let d = if self.w.curtain.is_some() { self.reader.past(x, y) } else { self.cut.out(x, y) };
+                let share = |d: f32, of: u32| ((0.5 - d).clamp(0.0, 1.0) * of as f32 + 0.5) as u32;
+                if self.w.line > 0 {
+                    out[x] = mix(out[x], 0xffff_ffff, share(d - 1.0, self.w.line));
+                }
+                out[x] = mix(out[x], line[x], share(d, there));
+            }
+        }
+    }
+}
+
+/// A part of a frame, read from its own corner.
+struct Place<'a> {
+    of: &'a dyn Frame,
+    x: i32,
+    y: i32,
+}
+
+impl Frame for Place<'_> {
+    fn read(&self, y: usize, x0: usize, out: &mut [u32]) {
+        // (a sign scrolled part way off the glass is Home's edge there)
+        let y = (self.y + y as i32).clamp(0, H as i32 - 1) as usize;
+        let x = (self.x + x0 as i32).max(0) as usize;
+        let n = out.len().min(W.saturating_sub(x));
+        self.of.read(y, x, &mut out[..n]);
+    }
+}
+
+/// The tone of a sign's box: the commonest of 49 points inside it (a sign is its box with a name
+/// and a picture on it).
+pub fn box_tone(of: &dyn Frame, sign: Rect) -> u32 {
     let mut seen = [(0u32, 0u32); 49];
     let mut kinds = 0;
     let mut px = [0u32; 1];
     for j in 1..=7 {
         for i in 1..=7 {
-            let x = (tile.x + tile.w * i / 8).clamp(0, W as i32 - 1) as usize;
-            let y = (tile.y + tile.h * j / 8).clamp(0, H as i32 - 1) as usize;
-            home.read(y, x, &mut px);
+            let x = (sign.x + sign.w * i / 8).clamp(0, W as i32 - 1) as usize;
+            let y = (sign.y + sign.h * j / 8).clamp(0, H as i32 - 1) as usize;
+            of.read(y, x, &mut px);
             match seen[..kinds].iter_mut().find(|(c, _)| *c == px[0]) {
                 Some((_, n)) => *n += 1,
                 None => {
@@ -631,346 +1251,55 @@ pub fn box_tone<F: Frame + ?Sized>(home: &F, tile: Rect) -> u32 {
     seen[..kinds].iter().max_by_key(|(_, n)| *n).map_or(0xff00_0000, |(c, _)| *c | 0xff00_0000)
 }
 
-/// Draw one frame into `dst` (W x H). `app`: the app's frame, None before it has drawn (the face
-/// alone); `small`: its half-size frame, when made; `face_row`: the tile's row the face shows at
-/// a row of the window.
+/// Draw `clip` of a frame into `dst` (W x H): what is behind, read from `of`, and the windows over
+/// it, the last on top. (Its scratch rows are kept out of the caller's frame: never inlined.)
 #[inline(never)]
-pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
-    dst: &mut [u32],
-    plan: &Plan,
-    app: Option<&A>,
-    home: &B,
-    small: Option<&[u32]>,
-    face_row: impl Fn(i32) -> i32,
-) {
-    draw_clipped(dst, plan, None, app, home, small, face_row);
-}
-
-/// Draw one frame into `dst` (W x H), optionally restricted to dirty rectangle `clip`.
-// (Its scratch rows are kept out of the caller's frame: never inlined.)
-#[cfg(small_catalog)]
-#[inline(never)]
-pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
-    dst: &mut [u32],
-    plan: &Plan,
-    clip: Option<Rect>,
-    app: Option<&A>,
-    home: &B,
-    _small: Option<&[u32]>,
-    _face_row: impl Fn(i32) -> i32,
-) {
-    let (wi, hi) = (W as i32, H as i32);
-    let (cy0, cy1) = match clip {
-        Some(c) => (c.y.max(plan.band as i32).clamp(0, hi), (c.y + c.h).clamp(0, hi)),
-        None => (plan.band as i32, hi),
-    };
-    let r = plan.rect;
-    let keep = plan.keep.min(32);
-    let hole = plan.hole.map(|(h, g)| (h, dim(g, keep)));
-    let start = r.x.clamp(0, wi) as usize;
-    let end = (r.x + r.w).clamp(start as i32, wi) as usize;
-    let rw = r.w.max(1);
-    let mut app_row = [0u32; W];
-    for y in cy0..cy1 {
-        let row = &mut dst[y as usize * W..(y as usize + 1) * W];
-        if !plan.over {
-            home_span(home, row, y as usize, 0, W, keep, hole);
-        }
-        if y >= r.y && y < r.y + r.h && start < end {
-            if let Some(app) = app {
-                let sy = ((y - r.y) * wi / rw).clamp(0, hi - 1) as usize;
-                app.read(sy, 0, &mut app_row);
-                for x in start..end {
-                    let sx = ((x as i32 - r.x) * wi / rw).clamp(0, wi - 1) as usize;
-                    row[x] = app_row[sx];
-                }
-            }
-        }
-    }
-}
-
-/// Draw one frame into `dst` (W x H), optionally restricted to dirty rectangle `clip`.
-// (Its scratch rows are kept out of the caller's frame: never inlined.)
-#[cfg(not(small_catalog))]
-#[inline(never)]
-pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
-    dst: &mut [u32],
-    plan: &Plan,
-    clip: Option<Rect>,
-    app: Option<&A>,
-    home: &B,
-    small: Option<&[u32]>,
-    face_row: impl Fn(i32) -> i32,
-) {
-    let (wi, hi) = (W as i32, H as i32);
-    let (cy0, cy1, cx0, cx1) = match clip {
-        Some(c) => {
-            let y0 = c.y.max(plan.band as i32).clamp(0, hi);
-            let y1 = (c.y + c.h).clamp(y0, hi);
-            let x0 = c.x.clamp(0, wi) as usize;
-            let x1 = (c.x + c.w).clamp(x0 as i32, wi) as usize;
-            (y0, y1, x0, x1)
-        }
-        None => (plan.band as i32, hi, 0usize, W),
-    };
-    if cy0 >= cy1 || cx0 >= cx1 {
+#[allow(clippy::too_many_arguments)]
+pub fn draw(dst: &mut [u32], clip: Rect, of: &dyn Frame, behind: &mut Behind, focus: Focus, away: &Away, windows: &[Window], readers: &mut Readers) {
+    let clip = clip.on_glass(0);
+    let (x0, x1) = (clip.x as usize, (clip.x + clip.w) as usize);
+    if x0 >= x1 || readers.0.len() < windows.len() && readers.0.try_reserve(windows.len()).is_err() {
         return;
     }
-    let r = plan.rect;
-    let tile = plan.tile;
-    let start = r.x.clamp(0, wi);
-    let end = (r.x + r.w).clamp(start, wi);
-    // (no app yet: its share is the face's, but the box keeps its own)
-    let plain = plan.plain.min(256);
-    let cover = if app.is_none() { 256 - plain } else { plan.cover.min(256 - plain) };
-    // The face of a tile on Home grown past it is its box with its name and picture on it: what
-    // the tile has no row for, and Home's ground round its corners, are the box's tone (while the
-    // window is away from the tile, `hole`; in it, the tile exactly as Home draws it).
-    let clean = if cover > 0 && !plan.in_place { plan.hole.map(|(_, g)| g) } else { None };
-    // (the box's tone, its share of a pixel weighed once for the frame)
-    let tone = if plain > 0 || clean.is_some() { box_tone(home, tile) } else { 0 };
-    let keep = plan.keep.min(32);
-    let hole = plan.hole.map(|(h, g)| (h, dim(g, keep)));
-    // (Home made smaller behind the window: a column map for the frame; never inlined into the
-    // rows' loop, Home's own rows read once a row)
-    let mut behind = (plan.zoom < 1024 && !plan.over).then(|| Behind::new(plan.zoom, plan.ground));
-    // What is under the window in place is its face: darkened as what is round it, or the window
-    // would fade into a lighter box than what is round it. (Drawn over a closing below, what is
-    // under it is that drawing, darkened already; a tile's face is the tile, which Home keeps
-    // whole where it is.)
-    let face_keep = if plan.in_place && !plan.over { keep } else { 32 };
-    let small = small.filter(|s| plan.small && cover < 256 && s.len() >= HW * HH);
-    let rw = r.w.max(1);
-    // the frame the app is read from: its own, or half size
-    let (src_w, src_h) = if small.is_some() { (HW as i32, HH as i32) } else { (wi, hi) };
-    // Between pixels whenever the window is scaled away from 1:1 (or sampled
-    // from the half frame), eliminating the 4/5 quality pop on motion frames.
-    let smooth = small.is_some() || rw != wi;
-    // The columns sampled: the app's (in its frame's pixels, and how far toward the next) and
-    // the face's.
-    let mut app_x = [0u16; W];
-    let mut app_w = [0u8; W];
-    let mut cover_x = [0u16; W];
-    for x in start..end {
-        let (i, w) = if smooth { between(x - r.x, src_w, rw) } else { (((x - r.x) * wi / rw).clamp(0, wi - 1) as usize, 0) };
-        // (a weight of 255 is the next pixel's: 256ths kept in a byte)
-        app_x[x as usize] = i as u16;
-        app_w[x as usize] = w as u8;
-        cover_x[x as usize] = if plan.in_place { x as u16 } else { (tile.x + (x - r.x) * tile.w / rw).clamp(0, wi - 1) as u16 };
+    while readers.0.len() < windows.len() {
+        readers.0.push(Reader::default());
     }
-    // At the beginning of a swipe, most adjacent output pixels sample adjacent source pixels:
-    // those runs are found once per frame and each row copied in runs.
-    let bulk = cover == 0 && plain == 0 && !smooth && r.w >= wi * 7 / 8;
-    let mut run_end = [0u16; W];
-    if bulk {
-        for x in (start as usize..end as usize).rev() {
-            run_end[x] = if x + 1 < end as usize && app_x[x + 1] == app_x[x] + 1 { run_end[x + 1] } else { (x + 1) as u16 };
-        }
+    let mut painters = Vec::new();
+    if painters.try_reserve(windows.len()).is_err() {
+        return;
     }
-    let mut app_samples = [0u32; W];
-    // The two packed ARGB rows of the app's frame the window's row lies between, kept from row
-    // to row so a row read once serves two rows of the window.
-    let mut rows = [[0u32; W]; 2];
-    let mut held = [usize::MAX; 2];
-    let (span0, span1) = if start < end { (app_x[start as usize] as usize, (app_x[end as usize - 1] as usize + 2).min(src_w as usize)) } else { (0, 0) };
-    // the app's row of the moment (packed ARGB), plus gathered scratch for blended rows
-    let mut app_row = [0u32; W];
-    let mut app_out = [0u32; W];
-    let mut face_samples = [0u32; W];
-    let mut face_out = [0u32; W];
-    let mut face_held_cy = usize::MAX;
-    let mut face_held_c0 = 0usize;
-    let mut face_held_c1 = 0usize;
-    let rounded = plan.corner.max(0);
-    for y in cy0..cy1 {
-        let row = &mut dst[y as usize * W..(y as usize + 1) * W];
-        if y < r.y || y >= r.y + r.h || start >= end {
-            if !plan.over {
-                match behind.as_mut() {
-                    Some(b) => b.span(home, row, y as usize, cx0, cx1, keep, plan.hole),
-                    None => home_span(home, row, y as usize, cx0, cx1, keep, hole),
-                }
-            }
-            continue;
-        }
-        let dy = (y - r.y).min(r.y + r.h - 1 - y);
-        let mut inset = 0;
-        if dy < rounded {
-            while inset < rounded && (rounded - inset) * (rounded - inset) + (rounded - dy) * (rounded - dy) > rounded * rounded {
-                inset += 1;
-            }
-        }
-        let left = (r.x + inset).clamp(start, end) as usize;
-        let right = (r.x + r.w - inset).clamp(left as i32, end) as usize;
-        if !plan.over {
-            let l1 = left.min(cx1);
-            let r0 = right.max(cx0);
-            match behind.as_mut() {
-                Some(b) => {
-                    b.span(home, row, y as usize, cx0, l1, keep, plan.hole);
-                    b.span(home, row, y as usize, r0, cx1, keep, plan.hole);
-                }
-                None => {
-                    home_span(home, row, y as usize, cx0, l1, keep, hole);
-                    home_span(home, row, y as usize, r0, cx1, keep, hole);
-                }
-            }
-        }
-        let wleft = left.max(cx0);
-        let wright = right.min(cx1);
-        if wleft >= wright {
-            continue;
-        }
-        if !smooth {
-            let sy = ((y - r.y) * wi / rw).clamp(0, hi - 1) as usize;
-            if bulk {
-                if let Some(app) = app {
-                    let (a0, a1) = (app_x[wleft] as usize, app_x[wright - 1] as usize + 1);
-                    if a1 - a0 == wright - wleft {
-                        // 1:1 span: copy directly into `row` in a single read.
-                        app.read(sy, a0, &mut row[wleft..wright]);
-                    } else {
-                        // Single read into L1-hot `app_samples`, then run-copy into `row`
-                        // (avoids 60+ `Surface::copy_span` calls per row at s=0.90).
-                        app.read(sy, a0, &mut app_samples[a0..a1]);
-                        let mut x = wleft;
-                        while x < wright {
-                            let stop = wright.min(run_end[x] as usize);
-                            let sx = app_x[x] as usize;
-                            row[x..stop].copy_from_slice(&app_samples[sx..sx + (stop - x)]);
-                            x = stop;
-                        }
-                    }
-                }
-                continue;
-            }
-            if cover < 256 {
-                if let Some(app) = app {
-                    let (a0, a1) = (app_x[wleft] as usize, app_x[wright - 1] as usize + 1);
-                    app.read(sy, a0, &mut app_samples[a0..a1]);
-                }
-            }
-        }
-        // The two rows the window's row falls between, mixed by how far it lies toward the
-        // second, over the columns sampled only (from the first to one past the last).
-        let mut smooth_src: Option<usize> = None;
-        if smooth && cover < 256 {
-            let (sy, wy) = between_rows(y - r.y, src_w, rw, src_h);
-            let (a0, a1) = (span0, span1);
-            // rows sy and sy + 1 in `rows`, each read at most once while it is needed
-            let fetch = |want: usize, rows: &mut [[u32; W]; 2], held: &mut [usize; 2]| -> usize {
-                if let Some(k) = held.iter().position(|&h| h == want) {
-                    return k;
-                }
-                // the slot not holding the other row wanted
-                let k = if held[0] == want + 1 || held[0] + 1 == want { 1 } else { 0 };
-                match small {
-                    Some(h) => rows[k][a0..a1].copy_from_slice(&h[want * HW + a0..want * HW + a1]),
-                    None => {
-                        if let Some(app) = app {
-                            app.read(want, a0, &mut rows[k][a0..a1]);
-                        }
-                    }
-                }
-                held[k] = want;
-                k
-            };
-            let top = fetch(sy, &mut rows, &mut held);
-            if wy > 0 {
-                let below = fetch(sy + 1, &mut rows, &mut held);
-                simd::mix_rows(&rows[top][a0..a1], &rows[below][a0..a1], wy, &mut app_row[a0..a1]);
-            } else {
-                smooth_src = Some(top);
-            }
-        }
-        if cover > 0 {
-            let (c0, c1) = (cover_x[wleft] as usize, cover_x[wright - 1] as usize + 1);
-            if plan.in_place && plan.over {
-                // what is under it in place is what the closing below drew into this row
-                face_samples[c0..c1].copy_from_slice(&row[c0..c1]);
-                face_held_cy = usize::MAX;
-            } else if plan.in_place {
-                home.read(y.clamp(0, hi - 1) as usize, c0, &mut face_samples[c0..c1]);
-                face_held_cy = usize::MAX;
-            } else {
-                let fy = face_row(y);
-                let outside = fy < tile.y || fy >= tile.y + tile.h;
-                match clean {
-                    Some(_) if outside => {
-                        if face_held_cy != usize::MAX - 1 || c0 < face_held_c0 || c1 > face_held_c1 {
-                            face_samples[c0..c1].fill(tone);
-                            face_held_cy = usize::MAX - 1;
-                            face_held_c0 = c0;
-                            face_held_c1 = c1;
-                        }
-                    }
-                    _ => {
-                        let cy = fy.clamp(tile.y, tile.y + tile.h - 1).clamp(0, hi - 1) as usize;
-                        if cy != face_held_cy || c0 < face_held_c0 || c1 > face_held_c1 {
-                            home.read(cy, c0, &mut face_samples[c0..c1]);
-                            if let Some(g) = clean {
-                                let g_op = g | 0xff00_0000;
-                                for p in face_samples[c0..c1].iter_mut() {
-                                    if *p | 0xff00_0000 == g_op {
-                                        *p = tone;
-                                    }
-                                }
-                            }
-                            face_held_cy = cy;
-                            face_held_c0 = c0;
-                            face_held_c1 = c1;
-                        }
-                    }
-                }
-            }
-        }
-        let wn = wright - wleft;
-        let smooth_row: &[u32] = match smooth_src {
-            Some(k) => &rows[k],
-            None => &app_row,
+    for (w, reader) in windows.iter().zip(readers.0.iter_mut()) {
+        painters.push(Painter::new(w, reader, clip));
+    }
+    let mut line = [0u32; W];
+    for y in clip.y as usize..(clip.y + clip.h) as usize {
+        let row = &mut dst[y * W..(y + 1) * W];
+        // under the whole part of the topmost window there is nothing to draw
+        let top = painters.last().map_or([None; 3], |p| p.spans(y));
+        let hidden = match (&top[0], painters.last()) {
+            (Some(s), Some(p)) if p.w.there >= 256 => (s.i0.clamp(x0, x1), s.i1.clamp(x0, x1)),
+            _ => (x1, x1),
         };
-        if cover == 0 && plain == 0 {
-            if smooth {
-                simd::horiz_smooth(smooth_row, &app_x, &app_w, wleft, wright, &mut row[wleft..wright]);
-            } else {
-                for x in wleft..wright {
-                    row[x] = app_samples[app_x[x] as usize];
+        for (a, b) in [(x0, hidden.0), (hidden.1, x1)] {
+            behind.row(of, focus, away, y, a, b, row);
+        }
+        let under = painters.len().saturating_sub(1);
+        for p in &mut painters[..under] {
+            for (i, span) in p.spans(y).iter().flatten().enumerate() {
+                if i == 0 {
+                    p.read(y);
                 }
+                p.row(span, y, x0, hidden.0, row, &mut line);
+                p.row(span, y, hidden.1, x1, row, &mut line);
             }
-        } else if cover == 256 {
-            for x in wleft..wright {
-                row[x] = face_samples[cover_x[x] as usize];
-            }
-            if face_keep < 32 {
-                simd::dim_slice(&mut row[wleft..wright], face_keep);
-            }
-        } else if cover == 0 && plain == 256 {
-            row[wleft..wright].fill(tone);
-        } else {
-            let inv = 256 - cover - plain;
-            let fw = cover * face_keep / 32;
-            if inv > 0 {
-                if smooth {
-                    simd::horiz_smooth(smooth_row, &app_x, &app_w, wleft, wright, &mut app_out[..wn]);
-                } else {
-                    for (dst, x) in app_out[..wn].iter_mut().zip(wleft..wright) {
-                        *dst = app_samples[app_x[x] as usize];
-                    }
+        }
+        if let Some(p) = painters.last_mut() {
+            for (i, span) in top.iter().flatten().enumerate() {
+                if i == 0 {
+                    p.read(y);
                 }
+                p.row(span, y, x0, x1, row, &mut line);
             }
-            let face_slice: &[u32] = if fw > 0 {
-                if plan.in_place {
-                    &face_samples[wleft..wright]
-                } else {
-                    for (dst, x) in face_out[..wn].iter_mut().zip(wleft..wright) {
-                        *dst = face_samples[cover_x[x] as usize];
-                    }
-                    &face_out[..wn]
-                }
-            } else {
-                &face_out[..wn]
-            };
-            simd::blend_cover(&mut row[wleft..wright], &app_out[..wn], face_slice, fw, inv, plain, tone);
         }
     }
 }
@@ -978,421 +1307,521 @@ pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec::Vec;
+    use alloc::vec;
 
-    fn frame(seed: u32) -> Vec<u32> {
+    const NOTHING: Away = [None; AWAY];
+
+    fn noise(seed: u32) -> Vec<u32> {
         (0..W * H).map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) & 0x00ff_ffff)).collect()
     }
-    fn plan(rect: Rect) -> Plan {
-        Plan { rect, tile: Rect { x: 24, y: 700, w: 328, h: 330 }, corner: 0, cover: 0, plain: 0, keep: 32, hole: None, in_place: false, over: false, band: 0, small: false, zoom: 1024, ground: 0xff00_0000 }
+    /// Something as a page or Home is: grounds, boxes, lines one pixel wide.
+    fn drawn(seed: u32) -> Vec<u32> {
+        let tone = |k: u32| 0xff00_0000 | (k.wrapping_mul(2_654_435_761) >> 8 & 0x3f_3f3f) + 0x20_2020 * (1 + seed % 5);
+        (0..W * H)
+            .map(|i| {
+                let (x, y) = ((i % W) as u32, (i / W) as u32);
+                if y % 57 == 3 || x % 91 == 7 { 0xff00_0000 } else { tone(y / 40 * 7 + x / 90 + seed) }
+            })
+            .collect()
+    }
+    fn flat(px: &[u32]) -> Flat<'_> {
+        Flat { px, w: W }
+    }
+    fn window(x0: f32, y0: f32, x1: f32, y1: f32) -> Window<'static> {
+        Window { x0, y0, x1, y1, corner: 0.0, curve: CURVE, there: 256, line: 0, paper: 0xffff_ffff, page: 0, of: None, half: None, sign: 0, name: 256, from: None, curtain: None }
+    }
+    fn whole(of: &dyn Frame, focus: Focus, away: &Away, windows: &[Window]) -> Vec<u32> {
+        let mut dst = vec![0u32; W * H];
+        let mut behind = Behind::default();
+        let focus = behind.show(of, focus, away);
+        draw(&mut dst, Rect::GLASS, of, &mut behind, focus, away, windows, &mut Readers::default());
+        dst
+    }
+    fn levels(a: u32, b: u32) -> u32 {
+        (0..4).map(|c| (a >> (8 * c) & 255).abs_diff(b >> (8 * c) & 255)).max().unwrap()
+    }
+    struct Dice(u32);
+    impl Dice {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+        fn from(&mut self, a: f32, b: f32) -> f32 {
+            a + (b - a) * (self.next() >> 8) as f32 / (1u32 << 24) as f32
+        }
+        fn one(&mut self, of: u32) -> bool {
+            self.next() >> 8 & 0xffff < 0x1_0000 / of
+        }
+    }
+
+    /// A round box as Home draws its signs (violet's canvas.rs `round_rect`).
+    fn sign_on(home: &mut [u32], at: Rect, corner: f32, tone: u32) {
+        for y in at.y..at.y + at.h {
+            for x in at.x..at.x + at.w {
+                let near = |v: i32, a: i32, len: i32| (a as f32 + corner - (v as f32 + 0.5)).max(v as f32 + 0.5 - (a + len) as f32 + corner).max(0.0);
+                let (dx, dy) = (near(x, at.x, at.w), near(y, at.y, at.h));
+                let share = (0.5 - ((dx * dx + dy * dy).sqrt() - corner)).clamp(0.0, 1.0);
+                let i = y as usize * W + x as usize;
+                home[i] = mix(home[i], tone, (share * 256.0) as u32);
+            }
+        }
     }
 
     #[test]
-    fn round_the_window_home_is_kept_or_darkened_and_nothing_else_changes() {
-        let (app, home) = (frame(1), frame(2));
-        let rect = Rect { x: 100, y: 300, w: 400, h: 889 };
-        let hole = Rect { x: 24, y: 1300, w: 328, h: 160 };
-        // (under SMOOTH_BELOW: between pixels)
-        let ground = 0xff20_3040;
-        for keep in [32u32, 16, 26] {
+    fn at_full_size_it_is_the_page_and_in_its_signs_place_it_is_the_sign() {
+        let (page, mut home) = (noise(1), vec![0xff0f_0f11u32; W * H]);
+        let of = flat(&page);
+        let full = Window { page: 256, of: Some(&of), ..window(0.0, 0.0, W as f32, H as f32) };
+        assert!(whole(&flat(&home), focus(1.0), &NOTHING, &[full]) == page, "every pixel of it, whatever stands behind");
+        // the sign with its name and its picture, among its neighbours
+        let at = Rect { x: 24, y: 760, w: 332, h: 332 };
+        for (x, y) in [(24, 760), (364, 760), (24, 420), (24, 1100)] {
+            sign_on(&mut home, Rect { x, y, ..at }, 46.0, 0xff2d_2d30);
+        }
+        for y in 820..1000 {
+            for x in 80..300 {
+                home[y * W + x] = page[y * W + x];
+            }
+        }
+        let live = flat(&home);
+        let sign = Sign { of: &live, at, corner: 46, name_rows: 132, tone: box_tone(&live, at) };
+        assert_eq!(sign.tone, 0xff2d_2d30);
+        let mut away = NOTHING;
+        away[0] = Some((at, 0xff0f_0f11));
+        let w = Window { corner: 46.0, curve: CIRCLE, sign: 256, from: Some(sign), ..window(24.0, 760.0, 356.0, 1092.0) };
+        let got = whole(&live, Focus::Clear, &away, &[w.round(8.0, 0xff0f_0f11, 256), w]);
+        let most = got.iter().zip(&home).map(|(a, b)| levels(*a, *b)).max().unwrap();
+        assert!(most <= 1, "its own edge too: {most} levels");
+        // moved a hundredth of a pixel, as in the frame before, it is seen by no more than that
+        let w = Window { corner: 46.0, curve: CIRCLE, sign: 256, from: Some(sign), ..window(24.01, 760.01, 355.99, 1091.99) };
+        let got = whole(&live, Focus::Clear, &away, &[w.round(8.0, 0xff0f_0f11, 256), w]);
+        assert!(got.iter().zip(&home).all(|(a, b)| levels(*a, *b) <= 8));
+    }
+
+    #[test]
+    fn its_edges_cover_as_much_of_the_glass_as_it_does() {
+        let black = vec![0xff00_0000u32; W * H];
+        let light = |w: Window| whole(&flat(&black), Focus::Clear, &NOTHING, &[w]).iter().map(|p| (p & 255) as f64 / 255.0).sum::<f64>();
+        let mut dice = Dice(0x1234_5678);
+        for _ in 0..6 {
+            let (x, y, w, h) = (dice.from(2.0, 200.0), dice.from(2.0, 700.0), dice.from(150.0, 400.0), dice.from(150.0, 700.0));
+            let area = (w * h) as f64;
+            let got = light(window(x, y, x + w, y + h));
+            assert!((got - area).abs() < 4.0 + 0.003 * 2.0 * (w + h) as f64, "{got} for {area}");
+            // cut by four quarters of a circle, and by the softer curve
+            let r = dice.from(10.0, 70.0);
+            let cut = (4.0 - core::f64::consts::PI) * (r * r) as f64;
+            let round = light(Window { corner: r, curve: CIRCLE, ..window(x, y, x + w, y + h) });
+            assert!((got - round - cut).abs() < 6.0, "a corner of {r}: {} for {cut}", got - round);
+            let soft = light(Window { corner: r, ..window(x, y, x + w, y + h) });
+            assert!(soft < round && round - soft < 0.35 * cut, "as round to the eye, and longer: {}", (round - soft) / cut);
+        }
+    }
+
+    #[test]
+    fn what_stands_in_it_moves_as_it_does_between_the_pixels() {
+        // a dark bar across a white page, forty rows of it about row 1500, in the last tenth of an
+        // opening: where it is seen, against where it should be
+        let page: Vec<u32> = (0..W * H).map(|i| if (1480..1520).contains(&(i / W)) { 0xff00_0000 } else { 0xffff_ffff }).collect();
+        let (of, white) = (flat(&page), vec![0xffff_ffffu32; W * H]);
+        let mut off = 0.0f32;
+        let mut was: Option<(f32, f32)> = None;
+        for k in 0..=80 {
+            let s = 0.90 + k as f32 / 800.0;
+            let (w, h) = (W as f32 * s, H as f32 * s);
+            let (x0, y0) = ((W as f32 - w) / 2.0, (H as f32 - h) * 0.47);
             let mut dst = vec![0u32; W * H];
-            let p = Plan { keep, hole: Some((hole, ground)), ..plan(rect) };
-            draw(&mut dst, &p, Some(&app[..]), &home[..], None, |y| y);
-            for y in 0..H as i32 {
-                for x in 0..W as i32 {
-                    let inside = x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h;
-                    let at = y as usize * W + x as usize;
-                    let in_hole = x >= hole.x && x < hole.x + hole.w && y >= hole.y && y < hole.y + hole.h;
-                    if inside {
-                        // between the four pixels round where its middle falls
-                        let (sx, wx) = between(x - rect.x, W as i32, rect.w);
-                        let (sy, wy) = between_rows(y - rect.y, W as i32, rect.w, H as i32);
-                        let a = |c: usize, r: usize| app[r * W + c];
-                        let left = mix(a(sx, sy), a(sx, sy + 1), wy);
-                        let right = mix(a(sx + 1, sy), a(sx + 1, sy + 1), wy);
-                        assert_eq!(dst[at], mix(left, right, wx), "the app at {x},{y}");
-                    } else if in_hole {
-                        assert_eq!(dst[at], dim(ground, keep), "the ground at {x},{y}");
-                    } else {
-                        assert_eq!(dst[at], dim(home[at], keep), "Home at {x},{y}");
-                    }
+            let mut b = Behind::default();
+            let clip = Rect { x: 300, y: 1200, w: 1, h: 400 };
+            let win = Window { page: 256, of: Some(&of), ..window(x0, y0, x0 + w, y0 + h) };
+            draw(&mut dst, clip, &flat(&white), &mut b, Focus::Clear, &NOTHING, &[win], &mut Readers::default());
+            let (mut sum, mut at) = (0.0f32, 0.0f32);
+            for y in 1200..1560 {
+                let dark = 255.0 - (dst[y * W + 300] & 255) as f32;
+                (sum, at) = (sum + dark, at + dark * (y as f32 + 0.5));
+            }
+            let (seen, should) = (at / sum, y0 + 1500.0 * s);
+            off = off.max((seen - should).abs());
+            if let Some((a, b)) = was {
+                assert!((seen - a) * (should - b) >= -0.12, "{s}: it goes back: {a} to {seen}, for {b} to {should}");
+            }
+            was = Some((seen, should));
+        }
+        assert!(off < 0.35, "never a third of a pixel off: {off}");
+    }
+
+    #[test]
+    fn a_part_of_a_frame_is_what_all_of_it_would_show_there_whatever_its_windows() {
+        // windows of every size and place, on the glass, over its edges and beside it: a part of the
+        // frame is the same as in the whole, nothing outside it is touched, and nothing panics (one a
+        // fifth of a pixel over a whole one once read a column that was not made ready)
+        let (home, page) = (drawn(3), drawn(8));
+        let (hf, pf) = (flat(&home), flat(&page));
+        let mut small = vec![0u32; HW * HH];
+        halve(&pf, &mut small, 0..HH);
+        let mut dice = Dice(0x9e37_79b9);
+        let (mut all, mut behind, mut readers) = (vec![0u32; W * H], Behind::default(), Readers::default());
+        for case in 0..60 {
+            let mut windows = Vec::new();
+            for _ in 0..1 + dice.next() % 4 {
+                let (w, h) = (dice.from(4.0, 760.0), dice.from(4.0, 1700.0));
+                let (mut x, mut y) = (dice.from(-w - 20.0, 740.0), dice.from(-h - 20.0, 1620.0));
+                if dice.one(3) {
+                    (x, y) = (dice.from(-3.0, 3.0), dice.from(-3.0, 3.0));
+                }
+                if dice.one(4) {
+                    (x, y) = ((x as i32) as f32, (y as i32) as f32);
+                }
+                let share = |d: &mut Dice| [0, 90, 256][(d.next() >> 9) as usize % 3];
+                let sign = Sign { of: &hf, at: Rect { x: 24, y: dice.from(-150.0, 1500.0) as i32, w: 332, h: 332 }, corner: 46, name_rows: 132, tone: 0xff33_4455 };
+                let picture = dice.one(2);
+                windows.push(Window {
+                    corner: if dice.one(4) { 0.0 } else { dice.from(0.0, 400.0) },
+                    curve: if dice.one(2) { CIRCLE } else { dice.from(CIRCLE, CURVE) },
+                    there: if dice.one(3) { 130 } else { 256 },
+                    line: if dice.one(3) { 23 } else { 0 },
+                    page: if picture { share(&mut dice) } else { 0 },
+                    of: Some(&pf),
+                    half: dice.one(2).then(|| Flat { px: &small, w: HW }),
+                    sign: if picture { 0 } else { share(&mut dice) },
+                    name: share(&mut dice),
+                    from: Some(sign),
+                    ..window(x, y, x + w, y + h)
+                });
+            }
+            let mut away = NOTHING;
+            away[1] = Some((Rect { x: 360, y: [-200, 611, 1400][case / 20], w: 340, h: 340 }, 0xff10_1018));
+            let f = behind.show(&hf, focus([0.0, 0.05, 0.12, 0.25, 0.4, 0.77, 1.0][dice.next() as usize % 7]), &away);
+            // (eighty rows across the glass, and a part of them)
+            let top = dice.from(-20.0, 1580.0) as i32;
+            let across = Rect { x: 0, y: top, w: W as i32, h: 80 };
+            draw(&mut all, across, &hf, &mut behind, f, &away, &windows, &mut readers);
+            let clip = Rect { x: dice.from(-60.0, 700.0) as i32, y: top + dice.from(0.0, 40.0) as i32, w: dice.from(1.0, 760.0) as i32, h: dice.from(1.0, 40.0) as i32 };
+            let mut dst = vec![7u32; W * H];
+            draw(&mut dst, clip, &hf, &mut behind, f, &away, &windows, &mut readers);
+            let on = clip.on_glass(0);
+            for y in 0..H {
+                let row = &dst[y * W..(y + 1) * W];
+                let (u, v) = on.columns(y, 0, W).unwrap_or((0, 0));
+                assert!(row[u..v] == all[y * W + u..y * W + v], "case {case}, row {y} of {clip:?}, windows at {:?}", windows.iter().map(|w| w.bounds()).collect::<Vec<_>>());
+                assert!(row[..u].iter().chain(&row[v..]).all(|p| *p == 7), "case {case}: row {y} is touched outside {clip:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_frame_after_the_other_only_what_changed_is_drawn() {
+        // each drawn over the one before in the part `Last::to` gives, against each drawn whole
+        let (home, page) = (drawn(5), drawn(6));
+        let (hf, pf) = (flat(&home), flat(&page));
+        let at = Rect { x: 24, y: 420, w: 332, h: 332 };
+        let mut away = NOTHING;
+        away[0] = Some((at, 0xff10_1010));
+        let (mut dst, mut last, mut behind, mut readers) = (home.clone(), Last::NONE, Behind::default(), Readers::default());
+        let mut parts = 0;
+        // a closing's end: Home comes back into focus, then only the window moves; then it is gone
+        for (k, veil) in [0.2f32, 0.1, 0.05, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0].into_iter().enumerate() {
+            let g = 40.0 / (1 << k) as f32;
+            let w = Window { corner: 46.0, sign: 0, page: 200, of: Some(&pf), ..window(24.0 - g, 420.0 - g, 356.0 + g, 752.0 + g) };
+            let windows = if k == 8 { vec![] } else { vec![w.round(8.0, 0xff10_1010, 256), w] };
+            let away = if k == 8 { NOTHING } else { away };
+            let f = behind.show(&hf, focus(veil), &away);
+            let next = Last::of(f, away, &windows);
+            let part = last.to(&next, None, 0);
+            draw(&mut dst, part, &hf, &mut behind, f, &away, &windows, &mut readers);
+            assert!(dst == whole(&hf, focus(veil), &away, &windows), "frame {k}");
+            parts += (part != Rect::GLASS) as i32;
+            last = next;
+        }
+        assert!(parts >= 4 && dst == home, "{parts} of them a part only, and Home at the end");
+        // Home's own changes are part of it, and rows above the band are never touched
+        let same = last.to(&last, Some(Rect { x: 300, y: 0, w: 60, h: 90 }), 64);
+        assert_eq!(same, Rect { x: 300, y: 64, w: 60, h: 26 });
+        assert!(last.to(&last, None, 0).w == 0 || last.windows.is_some());
+        let soft = Last { focus: focus(0.5), ..last };
+        assert_eq!(last.to(&soft, None, 64), Rect { x: 0, y: 64, w: W as i32, h: H as i32 - 64 });
+    }
+
+    /// Home as it is: a light ground, boxes on it, and small dark things on these.
+    fn boxes() -> Vec<u32> {
+        let mut px = vec![0xffff_ffffu32; W * H];
+        for (k, (x, y)) in (0..5).flat_map(|j| [(24, 96 + 340 * j), (364, 96 + 340 * j)]).enumerate() {
+            sign_on(&mut px, Rect { x, y, w: 332, h: 332.min(H as i32 - y) }, 46.0, 0xfff0_f0f0);
+            for (dx, dy, w, h) in [(48, 50, 6, 24), (60, 50, 4, 24), (72, 56, 90, 5), (90, 170 + k as i32 * 3, 70, 8), (120, 180, 8, 70)] {
+                for y in y + dy..(y + dy + h).min(H as i32) {
+                    px[y as usize * W + (x + dx) as usize..][..w].fill(0xff18_1818);
                 }
             }
         }
-        assert_eq!(dim(0xffff_ffff, 32), 0xffff_ffff);
-        assert_eq!(dim(0xff80_4020, 16), 0xff40_2010);
+        px
     }
 
     #[test]
-    fn a_small_window_is_sampled_from_the_half_frame_and_holds_still_on_a_thin_line() {
-        // a frame of one-pixel lines (text, rules): drawn small by nearest sampling, a line is
-        // seen or not by where the window stands, and flickers as it moves a pixel; from the
-        // half frame its light is shared with its neighbour and stays
-        let mut app = vec![0xff00_0000u32; W * H];
+    fn what_is_behind_goes_out_of_focus_and_dark_step_by_step() {
+        // a light half and a dark one: how far apart a tenth and nine tenths of the way are
+        let half: Vec<u32> = (0..W * H).map(|i| if i % W < 360 { 0xffe0_e0e0 } else { 0xff20_2020 }).collect();
+        let of = flat(&half);
+        let (mut dst, mut behind) = (vec![0u32; W * H], Behind::default());
+        let mut row = |veil: f32| {
+            let f = behind.show(&of, focus(veil), &NOTHING);
+            draw(&mut dst, Rect { y: 800, h: 1, ..Rect::GLASS }, &of, &mut behind, f, &NOTHING, &[], &mut Readers::default());
+            dst[800 * W..801 * W].iter().map(|p| (p & 255) as f32).collect::<Vec<_>>()
+        };
+        let (mut wide, mut light) = (0, 256.0);
+        let mut was = row(0.0);
+        assert_eq!((was[10], was[700]), (224.0, 32.0), "as it is");
+        for k in 1..=100 {
+            let r = row(k as f32 / 100.0);
+            let (hi, lo) = (r[60], r[660]);
+            assert!(hi <= light + 0.5, "never lighter again: {light} then {hi}");
+            let at = |s: f32| r.iter().position(|v| *v < lo + (hi - lo) * s).unwrap();
+            let now = at(0.1) - at(0.9);
+            assert!(now + 1 >= wide, "{k}: never sharper again: {wide} then {now}");
+            // no step is seen: from one to the next, a hundredth of the way, no pixel changes much, those at the edge least of all where it
+            // begins to be soft (as it is and half its size are other pictures of one: they are never changed for each other at once)
+            let most = r.iter().zip(&was).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(most < 9.0, "{k}: a step of {most} levels");
+            (wide, light, was) = (now.max(wide), hi, r);
+        }
+        // (24 px, 12 pt: a tenth to nine tenths are 2.56 of it apart; and `DARK` darker)
+        assert!((52..=72).contains(&wide), "{wide}");
+        assert!((light - 224.0 * (1.0 - DARK)).abs() < 2.0, "{light}");
+        // a sign that is away leaves nothing of itself, out of focus or not
+        let mut home = vec![0xff40_4040u32; W * H];
+        let at = Rect { x: 200, y: 600, w: 333, h: 331 };
+        sign_on(&mut home, at, 46.0, 0xffff_ffff);
+        let mut away = NOTHING;
+        away[2] = Some((at, 0xff40_4040));
+        let (of, mut behind) = (flat(&home), Behind::default());
+        for veil in [0.0, 0.03, 0.08, 0.12, 0.22, 0.3, 0.6, 1.0] {
+            let f = behind.show(&of, focus(veil), &away);
+            let about = Rect { x: 150, y: 560, w: 440, h: 410 };
+            draw(&mut dst, about, &of, &mut behind, f, &away, &[], &mut Readers::default());
+            let first = dst[560 * W + 150];
+            assert!((560..970).all(|y| dst[y * W + 150..y * W + 590].iter().all(|p| levels(*p, first) <= 1)), "{veil}: its place is Home's ground");
+        }
+    }
+
+    /// Every row may be out of focus by a step of its own, and is then as it would be in a picture that all is so; the pictures are made in parts
+    /// before, of any application's frame.
+    #[test]
+    fn each_row_may_have_a_step_of_its_own() {
+        let page = boxes();
+        let of = flat(&page);
+        let (mut one, mut parts) = (Behind::default(), 0);
+        while !one.ahead(&of, HH / 8) {
+            parts += 1;
+            assert!(parts < 20);
+        }
+        assert_eq!(parts, 8 + LEVELS - 1, "half its size in eight parts, then the four pictures one by one");
+        // (a band of it, soft in its middle and as it is at both ends)
+        let step = |y: usize| if (200..1480).contains(&y) { ((640 - (y as i32 - 840).abs()) * 2) as u32 } else { 0 };
+        let (mut got, mut want) = (vec![0u32; W], vec![0u32; W * H]);
         for y in (0..H).step_by(7) {
-            app[y * W..(y + 1) * W].fill(0xffff_ffff);
+            let mut all = Behind::default();
+            let (s, keep) = (step(y), if y % 2 == 0 { 256 } else { 200 });
+            one.at(&of, s, keep, y, 0, W, &mut got);
+            if y % 49 == 0 {
+                let f = all.show(&of, Focus::Soft { step: s, keep }, &NOTHING);
+                draw(&mut want, Rect { x: 0, y: y as i32, w: W as i32, h: 1 }, &of, &mut all, f, &NOTHING, &[], &mut Readers::default());
+                assert!(got == want[y * W..(y + 1) * W], "row {y} at {s}");
+            }
+            if s == 0 && keep == 256 {
+                assert!(got.iter().zip(&page[y * W..]).all(|(a, b)| levels(*a, *b) <= ALIKE as u32), "row {y} is as it is");
+            }
+            // and a part of it is that part
+            let mut part = vec![7u32; W];
+            one.at(&of, s, keep, y, 100, 333, &mut part);
+            assert!(part[100..333] == got[100..333] && part[..100].iter().chain(&part[333..]).all(|p| *p == 7), "row {y}");
         }
-        let home = frame(3);
-        let mut half = vec![0u32; HW * HH];
-        halve(&app[..], &mut half, 0..HH);
-        let light = |small: bool, top: i32| {
-            let mut dst = vec![0u32; W * H];
-            let rect = Rect { x: 180, y: top, w: 360, h: 800 };
-            let p = Plan { small, ..plan(rect) };
-            draw(&mut dst, &p, Some(&app[..]), &home[..], Some(&half), |y| y);
-            // the light in a band of the window's rows, in its own place
-            (0..40).map(|k| dst[(top as usize + 200 + k) * W + 360] & 0xff).sum::<u32>()
+    }
+
+    /// How sharp a picture looks: how much its pixels differ from the ones beside them. And how light it is.
+    fn looks(px: &[u32]) -> (f64, f64) {
+        let l = |i: usize| (px[i] >> 8 & 255) as f64;
+        let all = (100..H - 1).flat_map(|y| (0..W - 1).map(move |x| y * W + x));
+        let (sharp, light) = all.fold((0.0, 0.0), |(s, m), i| (s + (l(i) - l(i + 1)).abs() + (l(i) - l(i + W)).abs(), m + l(i)));
+        (sharp, light)
+    }
+
+    /// As a window goes (0.3 s, critically damped, sixty pictures a second) Home gets dark and out of focus, or light and clear again, evenly: no two
+    /// pictures after each other differ by much, and there is no rush at the end. (An opening lost 60 of 100 parts of its sharpness in one picture,
+    /// and a closing found the last 40 in two.)
+    #[test]
+    fn it_is_lost_and_found_evenly() {
+        let home = boxes();
+        let of = flat(&home);
+        let (mut dst, mut behind) = (vec![0u32; W * H], Behind::default());
+        let mut at = |veil: f32| {
+            let f = behind.show(&of, focus(veil), &NOTHING);
+            draw(&mut dst, Rect::GLASS, &of, &mut behind, f, &NOTHING, &[], &mut Readers::default());
+            looks(&dst)
         };
-        let swing = |small: bool| {
-            let l: Vec<u32> = (0..8).map(|k| light(small, 300 + k)).collect();
-            l.iter().max().unwrap() - l.iter().min().unwrap()
+        let whole = at(0.0);
+        // the window's way by itself, a sixtieth of a second at a time (app_motion.rs `SIZE`), and what of it is seen behind it (`veiled`)
+        let way = |n: i32| {
+            let wt = core::f32::consts::TAU / 0.30 * n as f32 / 60.0;
+            1.0 - (1.0 + wt) * (-wt).exp()
         };
-        assert!(swing(true) * 3 < swing(false).max(1), "half frame {} against nearest {}", swing(true), swing(false));
+        let veiled = |x: f32| ((if x < 0.05 { 0.0 } else if x < 0.15 { (x - 0.05) * (x - 0.05) / 0.2 } else { x - 0.1 }) / 0.9).min(1.0);
+        let goes: Vec<(f64, f64)> = (0..=24).map(|n| at(veiled(way(n)))).map(|(s, l)| (s / whole.0, l / whole.1)).collect();
+        let comes: Vec<(f64, f64)> = (0..=24).map(|n| at(veiled(1.0 - way(n)))).map(|(s, l)| (s / whole.0, l / whole.1)).collect();
+        assert_eq!(goes[0], (1.0, 1.0));
+        for (what, all, sign) in [("goes", &goes, -1.0), ("comes", &comes, 1.0)] {
+            let steps: Vec<(f64, f64)> = all.windows(2).map(|w| ((w[1].0 - w[0].0) * sign, (w[1].1 - w[0].1) * sign)).collect();
+            // (a hair of it is the eight bits of a colour)
+            assert!(steps.iter().all(|s| s.0 > -0.02 && s.1 > -0.006), "{what}: never back: {steps:.3?}");
+            assert!(steps.iter().all(|s| s.0 < 0.27 && s.1 < 0.06), "{what}: no step of it is seen: {steps:.3?}");
+            assert!(steps[0].0 < 0.05 && steps[0].1 < 0.05 && steps[steps.len() - 4..].iter().all(|s| s.0 < 0.03 && s.1 < 0.02), "{what}: slow at both ends: {steps:.3?}");
+        }
+        // (what is left to see of it in the end, for as light as it is then)
+        assert!(goes[24].0 / goes[24].1 < 0.18 && (goes[24].1 - 1.0 + DARK as f64).abs() < 0.01, "{:?}", goes[24]);
+        assert_eq!(comes[24], (1.0, 1.0));
     }
 
-    /// A one-pixel line in the app, the window shrinking a pixel a frame: where the line is
-    /// drawn (its weighted middle) moves on smoothly, never back and never by more than a
-    /// little over the window's own change; nearest sampling made it stand still and then
-    /// jump (the owner, 4 December: pixel shift).
+    /// Nothing of it moves, however far it is out of focus: neither beside the sign that opens nor anywhere else. (25 December, the owner: "all
+    /// the apps gliding in the center on the home screen is not really smooth".)
     #[test]
-    fn a_line_in_a_shrinking_window_glides() {
-        let mut app = vec![0xff00_0000u32; W * H];
-        for y in 0..H {
-            app[y * W + 500] = 0xffff_ffff;
-        }
-        let home = vec![0xff00_0000u32; W * H];
-        let mut was: Option<f32> = None;
-        for w in (460..560).rev() {
-            let rect = Rect { x: 0, y: 0, w, h: 1200 };
-            let mut dst = vec![0u32; W * H];
-            draw(&mut dst, &plan(rect), Some(&app[..]), &home[..], None, |y| y);
-            let row = &dst[700 * W..701 * W];
-            let (mut sum, mut at) = (0.0f32, 0.0f32);
-            for (x, &p) in row.iter().enumerate() {
-                let v = (p & 0xff) as f32;
-                sum += v;
-                at += v * x as f32;
+    fn what_is_behind_stands_still() {
+        // upright lines and lines across, near and far; and a sign that is away in their middle
+        let (xs, ys) = ([40usize, 150, 420, 560, 690], [120usize, 560, 1180, 1500]);
+        let px: Vec<u32> = (0..W * H).map(|i| if xs.iter().any(|x| (i % W).abs_diff(*x) < 6) || ys.iter().any(|y| (i / W).abs_diff(*y) < 6) { 0xffff_ffff } else { 0xff20_2020 }).collect();
+        let mut away = NOTHING;
+        away[0] = Some((Rect { x: 200, y: 700, w: 160, h: 331 }, 0xff20_2020));
+        let (of, mut dst, mut behind) = (flat(&px), vec![0u32; W * H], Behind::default());
+        for k in 0..=20 {
+            let f = behind.show(&of, focus(k as f32 / 20.0), &away);
+            draw(&mut dst, Rect::GLASS, &of, &mut behind, f, &away, &[], &mut Readers::default());
+            // where each line is: the middle of all its light, thirty pixels to each side (what of another line reaches there is on both)
+            let middle = |of: &dyn Fn(usize) -> u32, at: usize| {
+                let (a, b) = (at.saturating_sub(30), at + 30);
+                let least = (a..b).map(|i| of(i) & 255).min().unwrap() as f32;
+                let (sum, all) = (a..b).fold((0.0, 0.0), |(s, m), i| { let v = (of(i) & 255) as f32 - least; (s + v, m + v * (i as f32 + 0.5)) });
+                all / sum
+            };
+            for x in xs.into_iter().filter(|x| (100..600).contains(x)) {
+                let is = middle(&|i| dst[900 * W + i], x);
+                assert!((is - x as f32).abs() < 0.8, "{k}: the line at {x} stands at {is}");
             }
-            let middle = at / sum;
-            let exact = (500.5 * w as f32 / W as f32) - 0.5;
-            assert!((middle - exact).abs() < 0.35, "w {w}: drawn at {middle}, belongs at {exact}");
-            if let Some(m) = was {
-                assert!(m - middle >= 0.0 && m - middle < 1.1, "w {w}: {m} to {middle}");
+            for y in ys {
+                let is = middle(&|i| dst[i * W + 490], y);
+                assert!((is - y as f32).abs() < 0.8, "{k}: the line at row {y} stands at {is}");
             }
-            was = Some(middle);
         }
     }
 
     #[test]
-    fn the_face_and_the_app_are_blended_by_the_cover() {
-        let (app, home) = (frame(4), frame(5));
-        let rect = Rect { x: 24, y: 700, w: 328, h: 330 };
-        let mut dst = vec![0u32; W * H];
-        draw(&mut dst, &Plan { cover: 256, ..plan(rect) }, Some(&app[..]), &home[..], None, |y| y);
-        // at the tile, the face alone is Home's own tile: the frame is Home's, exactly
-        assert!(dst == home, "the window in its tile is the tile");
-        // with no app yet, the face whatever the cover
-        let mut a = vec![0u32; W * H];
-        draw(&mut a, &Plan { cover: 0, ..plan(rect) }, None::<&[u32]>, &home[..], None, |y| y);
-        assert!(a == home);
+    fn a_window_that_is_not_all_there_and_a_line_round_it_are_blended_over_what_is_under_them() {
+        let home = drawn(4);
+        let hf = flat(&home);
+        let w = Window { there: 100, paper: 0xff12_3456, ..window(100.0, 300.0, 500.0, 900.0) };
+        let got = whole(&hf, Focus::Clear, &NOTHING, &[w]);
+        for (x, y) in [(100, 300), (499, 899), (300, 600)] {
+            assert_eq!(got[y * W + x], mix(home[y * W + x], 0xff12_3456, 100));
+        }
+        assert!(got[600 * W + 99] == home[600 * W + 99] && got[600 * W + 500] == home[600 * W + 500]);
+        // one pixel round it, no more, and none of it in the window
+        let w = Window { line: 64, paper: 0xff00_0000, ..window(100.0, 300.0, 500.0, 900.0) };
+        assert_eq!(w.bounds(), Rect { x: 99, y: 299, w: 402, h: 602 });
+        let got = whole(&hf, Focus::Clear, &NOTHING, &[w]);
+        let at = |x: usize, y: usize| (got[y * W + x], home[y * W + x]);
+        for (x, y) in [(99, 600), (500, 600), (300, 299), (300, 900)] {
+            assert_eq!(at(x, y).0, mix(at(x, y).1, 0xffff_ffff, 64), "{x},{y}");
+        }
+        for (x, y) in [(98, 600), (501, 600), (300, 298), (300, 901)] {
+            assert_eq!(at(x, y).0, at(x, y).1, "{x},{y}");
+        }
+        assert_eq!(at(100, 600).0, 0xff00_0000);
     }
 
-    /// Going home the app goes into the tile's plain box, and the face comes out of the box: the
-    /// app is never under the face (9 December: Settings' name twice, offset, as it closed).
     #[test]
-    fn the_app_goes_into_the_tiles_box_before_its_face_comes() {
-        let tile = Rect { x: 24, y: 700, w: 328, h: 330 };
-        // Home: the ground, the tile's box in its tone with a name on it; the app: blue 0xaa
-        let tone = 0xffef_efef;
-        let mut home = vec![0xffff_ffffu32; W * H];
-        for y in tile.y..tile.y + tile.h {
-            for x in tile.x..tile.x + tile.w {
-                let name = y < tile.y + 40 && x < tile.x + 120 && (x + y) % 3 == 0;
-                home[y as usize * W + x as usize] = if name { 0xff30_3030 } else { tone };
-            }
-        }
-        assert_eq!(box_tone(&home[..], tile), tone);
-        let app: Vec<u32> = (0..W * H).map(|i| 0xff00_0000 | ((i as u32 * 7) & 0xff) << 16 | 0xaa).collect();
-        let rect = Rect { x: 20, y: 690, w: 340, h: 350 };
-        let mut dst = vec![0u32; W * H];
-        let at = |d: &[u32]| d[(rect.y + 100) as usize * W + (rect.x + 100) as usize];
-        // all the box: its tone, nothing of the app nor the face
-        draw(&mut dst, &Plan { cover: 0, plain: 256, ..plan(rect) }, Some(&app[..]), &home[..], None, |y| y);
-        assert!((rect.y..rect.y + rect.h).all(|y| (rect.x..rect.x + rect.w).all(|x| dst[y as usize * W + x as usize] == tone)));
-        // half the box, half the app: the app's blue goes toward the box's
-        draw(&mut dst, &Plan { cover: 0, plain: 128, ..plan(rect) }, Some(&app[..]), &home[..], None, |y| y);
-        assert_eq!(at(&dst) & 0xff, (0xaa + 0xef) / 2);
-        // the face out of the box: what is not the name is the box's tone exactly
-        draw(&mut dst, &Plan { cover: 128, plain: 128, ..plan(tile) }, Some(&app[..]), &home[..], None, |y| y);
-        assert_eq!(dst[(tile.y + 200) as usize * W + (tile.x + 200) as usize], tone, "no app under the face");
-    }
-
-    /// A tile's face grown past the tile is its box with its name on it: no row of the tile's
-    /// edge repeated down the window, no ground of its round corners inside the window; at the
-    /// tile itself it is the tile exactly (9 December: notches of the ground down the window's
-    /// sides as an app opened out of a short tile).
-    #[test]
-    fn a_grown_face_is_the_tiles_box_with_its_name_and_nothing_of_the_ground() {
-        let (tile, ground, tone, name) = (Rect { x: 24, y: 1270, w: 332, h: 162 }, 0xffff_ffffu32, 0xffef_efef, 0xff30_3030);
-        let mut home = vec![ground; W * H];
-        for y in tile.y..tile.y + tile.h {
-            for x in tile.x..tile.x + tile.w {
-                let (dx, dy) = ((x - tile.x).min(tile.x + tile.w - 1 - x), (y - tile.y).min(tile.y + tile.h - 1 - y));
-                // round corners of 40: the ground outside them
-                let off = dx < 40 && dy < 40 && (40 - dx) * (40 - dx) + (40 - dy) * (40 - dy) > 1600;
-                let label = (60..70).contains(&(y - tile.y)) && (48..140).contains(&(x - tile.x));
-                home[y as usize * W + x as usize] = if off { ground } else if label { name } else { tone };
-            }
-        }
-        let rect = Rect { x: 20, y: 1200, w: 380, h: 250 };
-        let k = tile.w as f32 / rect.w as f32;
-        let face = |y: i32| {
-            let fy = ((y - rect.y) as f32 * k) as i32;
-            let height = (rect.h as f32 * k) as i32;
-            tile.y + fy - (height - tile.h) / 2
+    fn a_small_window_shows_the_same_from_its_page_half_its_size() {
+        let page = drawn(9);
+        let pf = flat(&page);
+        let mut small = vec![0u32; HW * HH];
+        halve(&pf, &mut small, 0..HH);
+        let of = |half: bool, x: f32| {
+            let w = Window { page: 256, of: Some(&pf), half: half.then(|| Flat { px: &small, w: HW }), ..window(x, 300.0, x + 360.0, 1100.0) };
+            whole(&pf, Focus::Clear, &NOTHING, &[w])
         };
-        let mut dst = vec![0u32; W * H];
-        let p = Plan { cover: 256, tile, hole: Some((tile, ground)), ..plan(rect) };
-        draw(&mut dst, &p, None::<&[u32]>, &home[..], None, face);
-        let mut named = 0;
-        for y in rect.y..rect.y + rect.h {
-            for x in rect.x..rect.x + rect.w {
-                let px = dst[y as usize * W + x as usize];
-                assert!(px == tone || px == name || (px & 0xff) < 0xff, "ground inside the grown face at {x},{y}: {px:08x}");
-                assert_ne!(px, ground, "at {x},{y}");
-                named += (px == name) as u32;
-            }
-        }
-        assert!(named > 0, "its name is on it");
-        // in its tile, the tile exactly as Home draws it, its corners' ground and all
-        draw(&mut dst, &Plan { cover: 256, tile, ..plan(tile) }, None::<&[u32]>, &home[..], None, |y| y);
-        assert!(dst == home);
+        let mean = |px: &[u32]| (300..1100).flat_map(|y| px[y * W + 101..y * W + 459].iter()).map(|p| (p >> 8 & 255) as f64).sum::<f64>() / (800.0 * 358.0);
+        let (a, b) = (of(false, 100.0), of(true, 100.0));
+        assert!((mean(&a) - mean(&b)).abs() < 1.0, "as light: {} {}", mean(&a), mean(&b));
+        // exactly half its size, on whole pixels: the small page itself
+        assert!((0..800).all(|y| b[(300 + y) * W + 100..(300 + y) * W + 460] == small[y * HW..(y + 1) * HW]));
     }
 
     #[test]
     fn the_half_frame_is_never_drawn_stale_and_never_toggles_while_in_use() {
-        let (a, b) = (frame(10), frame(11));
+        let (a, b) = (noise(10), noise(11));
+        let (af, bf) = (flat(&a), flat(&b));
         let (mut half, mut want) = (vec![0u32; HW * HH], vec![0u32; HW * HH]);
         let mut s = HalfState::default();
+        assert!(!s.is_of(7));
         // made in two parts: drawn from only once whole
-        assert!(!s.step(&mut half, 7, 1, &a[..], HH / 2));
-        assert!(s.step(&mut half, 7, 1, &a[..], HH / 2));
-        halve(&a[..], &mut want, 0..HH);
+        assert!(!s.step(&mut half, 7, 1, &af, HH / 2) && !s.whole_of(7));
+        assert!(s.step(&mut half, 7, 1, &af, HH / 2) && s.whole_of(7) && !s.whole_of(8));
+        halve(&af, &mut want, 0..HH);
         assert!(half == want);
         // the app draws a new frame while its window is small: made again, drawn from all along
-        // (no frame goes back to nearest sampling)
-        assert!(s.step(&mut half, 7, 2, &b[..], HH / 2));
-        assert!(s.step(&mut half, 7, 2, &b[..], HH / 2));
-        halve(&b[..], &mut want, 0..HH);
+        // (no frame goes back to the whole one)
+        assert!(s.step(&mut half, 7, 2, &bf, HH / 2));
+        assert!(s.step(&mut half, 7, 2, &bf, HH / 2));
+        halve(&bf, &mut want, 0..HH);
         assert!(half == want);
         // the window big again, then small in the next swipe: the same frame is drawn from at
         // once; one drawn since (even into the same buffer) only once made again whole
         s.rest();
-        assert!(s.step(&mut half, 7, 2, &b[..], HH / 2), "nothing new: at once");
+        assert!(s.is_of(7) && s.step(&mut half, 7, 2, &bf, HH / 2), "nothing new: at once");
         s.rest();
-        assert!(!s.step(&mut half, 7, 4, &a[..], HH / 2), "a later frame: not the old copy");
-        assert!(s.step(&mut half, 7, 4, &a[..], HH / 2));
-        halve(&a[..], &mut want, 0..HH);
+        assert!(!s.step(&mut half, 7, 4, &af, HH / 2), "a later frame: not the old copy");
+        assert!(s.step(&mut half, 7, 4, &af, HH / 2));
+        halve(&af, &mut want, 0..HH);
         assert!(half == want);
         // another app: made from the start
-        assert!(!s.step(&mut half, 8, 4, &b[..], HH / 2));
+        assert!(!s.step(&mut half, 8, 4, &bf, HH / 2));
     }
 
     #[test]
-    fn a_window_fading_into_what_is_under_it_in_place_is_no_lighter_than_round_it() {
-        // (an app with no tile of its own goes home into the middle: its face is what is under
-        // it, darkened as everything round it is, so no lighter box shows while it fades)
-        let (app, home) = (frame(8), frame(9));
-        let rect = Rect { x: 200, y: 600, w: 320, h: 400 };
-        for keep in [32u32, 29, 20] {
-            let mut dst = vec![0u32; W * H];
-            let p = Plan { cover: 256, keep, in_place: true, ..plan(rect) };
-            draw(&mut dst, &p, Some(&app[..]), &home[..], None, |y| y);
-            assert!(dst.iter().zip(&home).all(|(d, h)| *d == dim(*h, keep)), "keep {keep}: the window is Home darkened as round it");
-        }
-    }
-
-    #[test]
-    fn neon_kernels_are_pixel_exact_with_scalar() {
-        let a = frame(101);
-        let b = frame(202);
-        for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 63, 720] {
-            for keep in [0u32, 1, 15, 16, 21, 31, 32] {
-                let mut got = a[..len].to_vec();
-                let mut want = a[..len].to_vec();
-                simd::dim_slice(&mut got, keep);
-                scalar::dim_slice(&mut want, keep);
-                assert_eq!(got, want, "dim_slice len={len} keep={keep}");
-            }
-            for wy in [1u32, 17, 128, 255] {
-                let mut got = vec![0u32; len];
-                let mut want = vec![0u32; len];
-                simd::mix_rows(&a[..len], &b[..len], wy, &mut got);
-                scalar::mix_rows(&a[..len], &b[..len], wy, &mut want);
-                assert_eq!(got, want, "mix_rows len={len} wy={wy}");
-            }
-            for &(fw, inv, plain) in &[(0u32, 128u32, 128u32), (128, 128, 0), (96, 80, 80), (64, 0, 192), (0, 0, 256)] {
-                let mut got = vec![0u32; len];
-                let mut want = vec![0u32; len];
-                let tone = 0xffef_e8dc;
-                simd::blend_cover(&mut got, &a[..len], &b[..len], fw, inv, plain, tone);
-                scalar::blend_cover(&mut want, &a[..len], &b[..len], fw, inv, plain, tone);
-                assert_eq!(got, want, "blend_cover len={len} fw={fw} inv={inv} plain={plain}");
+    fn what_is_behind_is_read_once_a_slice_at_a_time() {
+        use core::cell::Cell;
+        struct Count<'a>(Flat<'a>, Cell<usize>);
+        impl Frame for Count<'_> {
+            fn read(&self, y: usize, x0: usize, out: &mut [u32]) {
+                self.1.set(self.1.get() + out.len());
+                self.0.read(y, x0, out);
             }
         }
-        for half_len in [0usize, 1, 3, 4, 5, 7, 360] {
-            let mut got = vec![0u32; half_len];
-            let mut want = vec![0u32; half_len];
-            simd::halve_row(&a[..half_len * 2], &b[..half_len * 2], &mut got);
-            scalar::halve_row(&a[..half_len * 2], &b[..half_len * 2], &mut want);
-            assert_eq!(got, want, "halve_row len={half_len}");
+        let home = drawn(2);
+        let of = Count(flat(&home), Cell::new(0));
+        let mut b = Behind::default();
+        for k in 1..=8 {
+            assert!(!b.ready());
+            assert_eq!(b.take(&of, HH / 8), k == 8);
+            // (and the row over each slice once more: it lies between this and the one before)
+            assert_eq!(of.1.get(), k * W * H / 8 + (k - 1) * W);
         }
-        // Horizontal bilinear smooth vs scalar
-        let mut app_x = [0u16; W];
-        let mut app_w = [0u8; W];
-        for x in 0..W {
-            let (i, w) = between(x as i32, W as i32, 413);
-            app_x[x] = i as u16;
-            app_w[x] = w as u8;
-        }
-        for (left, right) in [(0usize, 1), (0, 3), (0, 4), (3, 19), (17, 413)] {
-            let mut got = vec![0u32; right - left];
-            let mut want = vec![0u32; right - left];
-            simd::horiz_smooth(&a[..W], &app_x, &app_w, left, right, &mut got);
-            scalar::horiz_smooth(&a[..W], &app_x, &app_w, left, right, &mut want);
-            assert_eq!(got, want, "horiz_smooth {left}..{right}");
-        }
-    }
-
-    #[test]
-    fn draw_clipped_union_matches_full_screen_draw() {
-        let (app, home) = (frame(31), frame(32));
-        let prev = Rect { x: 80, y: 240, w: 360, h: 780 };
-        let curr = Rect { x: 40, y: 420, w: 330, h: 600 };
-        let ux0 = prev.x.min(curr.x);
-        let uy0 = prev.y.min(curr.y);
-        let ux1 = (prev.x + prev.w).max(curr.x + curr.w);
-        let uy1 = (prev.y + prev.h).max(curr.y + curr.h);
-        let dirty = Rect { x: ux0, y: uy0, w: ux1 - ux0, h: uy1 - uy0 };
-
-        let mut clipped = vec![0u32; W * H];
-        let p_prev = Plan { corner: 28, cover: 64, keep: 32, hole: None, ..plan(prev) };
-        let p_curr = Plan { corner: 24, cover: 128, keep: 32, hole: None, ..plan(curr) };
-        draw(&mut clipped, &p_prev, Some(&app[..]), &home[..], None, |y| y);
-        draw_clipped(&mut clipped, &p_curr, Some(dirty), Some(&app[..]), &home[..], None, |y| y);
-
-        let mut full = vec![0u32; W * H];
-        draw(&mut full, &p_curr, Some(&app[..]), &home[..], None, |y| y);
-        assert_eq!(clipped, full, "dirty-rect draw must be pixel-identical to full-screen draw");
-
-        // Also verify dirty-rect + zoomed/dimmed/hole background (SWIPE_CARD close path).
-        let hole = Some((Rect { x: 24, y: 700, w: 328, h: 330 }, 0xff10_2030));
-        let p_prev_z = Plan { corner: 28, cover: 64, keep: 21, zoom: 973, hole, ..plan(prev) };
-        let p_curr_z = Plan { corner: 24, cover: 128, keep: 21, zoom: 973, hole, ..plan(curr) };
-        let mut clipped_z = vec![0u32; W * H];
-        draw(&mut clipped_z, &p_prev_z, Some(&app[..]), &home[..], None, |y| y);
-        draw_clipped(&mut clipped_z, &p_curr_z, Some(dirty), Some(&app[..]), &home[..], None, |y| y);
-        let mut full_z = vec![0u32; W * H];
-        draw(&mut full_z, &p_curr_z, Some(&app[..]), &home[..], None, |y| y);
-        assert_eq!(clipped_z, full_z, "dirty-rect draw with zoom+dim+hole must be pixel-identical");
-    }
-
-    #[test]
-    fn behind_span_run_copy_matches_scalar_reference() {
-        let home = frame(55);
-        let hole = Some((Rect { x: 24, y: 700, w: 328, h: 330 }, 0xff11_2233));
-        let ground = 0xff05_0607;
-        for (zoom, keep) in [(973u32, 21u32), (998, 32), (960, 17)] {
-            let mut b = Behind::new(zoom, ground);
-            let k = zoom.clamp(512, 1024) as f32 / 1024.0;
-            let (cx, cy) = (W as f32 / 2.0, H as f32 / 2.0);
-            for y in [0usize, 15, 40, 700, 850, 1560, 1599] {
-                let mut got = vec![0u32; W];
-                // Split row into left and right spans as `draw` does around a window.
-                b.span(&home[..], &mut got, y, 0, 123, keep, hole);
-                b.span(&home[..], &mut got, y, 541, W, keep, hole);
-                let sy_f = cy + (y as f32 + 0.5 - cy) / k;
-                let sy = (sy_f >= 0.0 && sy_f < H as f32).then_some(sy_f as usize);
-                for x in (0..123).chain(541..W) {
-                    let want = match sy {
-                        None => dim(ground, keep),
-                        Some(sy) => {
-                            let sx_f = cx + (x as f32 + 0.5 - cx) / k;
-                            let px = if sx_f < 0.0 || sx_f >= W as f32 {
-                                ground
-                            } else {
-                                let sx = sx_f as usize;
-                                match hole {
-                                    Some((h, g)) if (sy as i32) >= h.y && (sy as i32) < h.y + h.h && (sx as i32) >= h.x && (sx as i32) < h.x + h.w => g,
-                                    _ => home[sy * W + sx],
-                                }
-                            };
-                            if keep < 32 { dim(px, keep) } else { px }
-                        }
-                    };
-                    assert_eq!(got[x], want, "Behind::span zoom={zoom} keep={keep} y={y} x={x}");
-                }
-            }
-        }
-    }
-
-    /// Mac timings of one frame (`cargo`-less: rustc --test -O ... -- --ignored --nocapture).
-    #[test]
-    #[ignore]
-    fn timings() {
-        let (app, home) = (frame(6), frame(7));
-        let mut half = vec![0u32; HW * HH];
+        // out of focus, and further: nothing more of it is read, whatever is drawn
         let mut dst = vec![0u32; W * H];
-        let hole = Some((Rect { x: 24, y: 700, w: 328, h: 330 }, 0xff10_1010));
-        let cases = [
-            ("drag start s 0.95, no dim (bulk)", Plan { rect: Rect { x: 18, y: 0, w: 684, h: 1520 }, keep: 32, ..plan(Rect { x: 0, y: 0, w: 0, h: 0 }) }),
-            ("drag start s 0.95, dimmed", Plan { rect: Rect { x: 18, y: 0, w: 684, h: 1520 }, keep: 17, ..plan(Rect { x: 0, y: 0, w: 0, h: 0 }) }),
-            ("held s 0.7, dimmed, hole, corner", Plan { rect: Rect { x: 108, y: 224, w: 504, h: 1120 }, keep: 21, corner: 34, hole, ..plan(Rect { x: 0, y: 0, w: 0, h: 0 }) }),
-            ("held s 0.45, half frame, hole", Plan { rect: Rect { x: 198, y: 400, w: 324, h: 720 }, keep: 25, corner: 22, hole, small: true, ..plan(Rect { x: 0, y: 0, w: 0, h: 0 }) }),
-            ("held s 0.45, nearest", Plan { rect: Rect { x: 198, y: 400, w: 324, h: 720 }, keep: 25, corner: 22, hole, small: false, ..plan(Rect { x: 0, y: 0, w: 0, h: 0 }) }),
-            ("flight, face blended", Plan { rect: Rect { x: 60, y: 500, w: 400, h: 600 }, keep: 28, corner: 20, cover: 128, hole, small: true, ..plan(Rect { x: 0, y: 0, w: 0, h: 0 }) }),
-            ("flight into the middle, in place, dimmed", Plan { rect: Rect { x: 160, y: 500, w: 400, h: 890 }, keep: 28, corner: 20, cover: 128, in_place: true, small: true, ..plan(Rect { x: 0, y: 0, w: 0, h: 0 }) }),
-        ];
-        let n = 200;
-        let t = std::time::Instant::now();
-        for _ in 0..n {
-            halve(&app[..], &mut half, 0..HH);
+        for veil in [0.3, 0.8, 1.0] {
+            let f = b.show(&of, focus(veil), &NOTHING);
+            assert_ne!(f, Focus::Clear);
+            draw(&mut dst, Rect::GLASS, &of, &mut b, f, &NOTHING, &[], &mut Readers::default());
         }
-        println!("halve, the whole frame: {:.3} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
-        for (name, p) in cases {
-            let t = std::time::Instant::now();
-            for _ in 0..n {
-                draw(&mut dst, &p, Some(&app[..]), &home[..], Some(&half), |y| y);
-            }
-            println!("{name}: {:.3} ms a frame", t.elapsed().as_secs_f64() * 1e3 / n as f64);
-        }
-    }
-
-    #[test]
-    fn scaled_above_four_fifths_uses_bilinear_without_quality_pop() {
-        let (app, home) = (frame(11), frame(12));
-        // 600px > 576px (previously nearest under SMOOTH_BELOW = 4/5): now smoothly interpolated.
-        let rect = Rect { x: 60, y: 100, w: 600, h: 1333 };
-        let mut dst = vec![0u32; W * H];
-        let p = Plan { rect, keep: 32, ..plan(rect) };
-        draw(&mut dst, &p, Some(&app[..]), &home[..], None, |y| y);
-        let y = 500;
-        let x = 200;
-        let (sx, wx) = between(x - rect.x, W as i32, rect.w);
-        let (sy, wy) = between_rows(y - rect.y, W as i32, rect.w, H as i32);
-        let a = |c: usize, r: usize| app[r * W + c];
-        let want = mix(mix(a(sx, sy), a(sx, sy + 1), wy), mix(a(sx + 1, sy), a(sx + 1, sy + 1), wy), wx);
-        assert_eq!(dst[y as usize * W + x as usize], want);
-    }
-
-    #[test]
-    fn gpu_proto_fence_and_motion_cmd_bounds() {
-        use super::gpu_proto_test;
-        assert!(gpu_proto_test::fence_is_submitted(0, 0));
-        assert!(gpu_proto_test::fence_is_submitted(5, 5));
-        assert!(!gpu_proto_test::fence_is_submitted(6, 5));
-        assert!(!gpu_proto_test::fence_is_submitted(u32::MAX, 10));
-        assert!(core::mem::size_of::<gpu_proto_test::MotionGpuCmd>() <= gpu_proto_test::WINDOW_BYTES);
-        assert_eq!(gpu_proto_test::COMP_MAX_QUADS, 64);
+        assert_eq!(of.1.get(), W * H + 7 * W, "read once");
+        // all but clear, only where it has detail; and there it is as it is
+        let boxes = boxes();
+        let of = Count(flat(&boxes), Cell::new(0));
+        let mut b = Behind::default();
+        while !b.take(&of, HH) {}
+        let was = of.1.get();
+        let f = b.show(&of, Focus::Soft { step: 0, keep: 256 }, &NOTHING);
+        draw(&mut dst, Rect::GLASS, &of, &mut b, f, &NOTHING, &[], &mut Readers::default());
+        assert!(of.1.get() - was < W * H / 4, "{} of {}", of.1.get() - was, W * H);
+        assert!(dst.iter().zip(&boxes).all(|(a, b)| levels(*a, *b) <= ALIKE as u32));
+        b.forget();
+        assert!(!b.ready() && !b.begun());
     }
 }

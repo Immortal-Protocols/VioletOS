@@ -4,8 +4,8 @@
 //!
 //! The Mac tells the agent of every build (agent/builds.rs); only the agent hears it, so it tells
 //! Home through the runtime's shared settings, as it tells Home its voice (`agent.ui`):
-//! `agent.build` is "STAGE|TITLE", the title's spaces as `~` (a setting is one word of at most 64
-//! bytes), or "-" when nothing is going on. Home shows builds only while they go on: how one
+//! `agent.build` is "STAGE|TITLE|PER CENT" (the last only while it is known), the title's spaces as
+//! `~` (a setting is one word of at most 64 bytes), or "-" when nothing is going on. Home shows builds only while they go on: how one
 //! ended is the chat's and the Mac's to say, and an app that was installed arrives on Home itself.
 //! It is kept in memory only (`agent.*` settings never reach storage).
 use super::interactions::building;
@@ -73,30 +73,33 @@ impl Stage {
 pub struct Build {
     pub title: String,
     pub stage: Stage,
+    /// How far it is, in per cent, as far as anybody knows.
+    pub share: Option<u8>,
 }
 
 impl Build {
-    /// What the agent writes: "STAGE|TITLE", within the setting's 64 bytes (the title cut on a
+    /// What the agent writes: "STAGE|TITLE|PER CENT", within the setting's 64 bytes (the title cut on a
     /// character).
     pub fn wire(&self) -> String {
-        let head = format!("{}|", self.stage.wire());
-        let mut out = head.clone();
+        let tail = self.share.map(|p| format!("|{}", p.min(100))).unwrap_or_default();
+        let mut out = format!("{}|", self.stage.wire());
         for ch in self.title.trim().chars() {
             let ch = if ch.is_whitespace() || ch == '|' { '~' } else { ch };
-            if out.len() + ch.len_utf8() > MOST {
+            if out.len() + ch.len_utf8() + tail.len() > MOST {
                 break;
             }
             out.push(ch);
         }
-        out
+        out + &tail
     }
 
     /// What Home reads; None for "-", an error or anything it cannot read.
     pub fn parse(value: &str) -> Option<Self> {
-        let (stage, title) = value.trim().split_once('|')?;
-        let stage = Stage::from_wire(stage)?;
-        let title = title.replace('~', " ").trim().to_string();
-        (!title.is_empty()).then_some(Build { title, stage })
+        let mut parts = value.trim().split('|');
+        let stage = Stage::from_wire(parts.next()?)?;
+        let title = parts.next()?.replace('~', " ").trim().to_string();
+        let share = parts.next().and_then(|p| p.parse().ok()).filter(|p| *p <= 100);
+        (!title.is_empty()).then_some(Build { title, stage, share })
     }
 
     /// The tile's first line: "Building Rounds", or only its name while nobody can say that it is.
@@ -146,9 +149,13 @@ mod tests {
 
     #[test]
     fn a_stage_goes_to_the_wire_and_back() {
-        let b = Build { title: "Focus Timer".into(), stage: Stage::Building };
+        let b = Build { title: "Focus Timer".into(), stage: Stage::Building, share: None };
         assert_eq!(b.wire(), "building|Focus~Timer");
+        assert_eq!(Build::parse(&b.wire()), Some(b.clone()));
+        let b = Build { share: Some(37), ..b };
+        assert_eq!(b.wire(), "building|Focus~Timer|37");
         assert_eq!(Build::parse(&b.wire()), Some(b));
+        assert_eq!(Build::parse("building|Rounds|far").map(|b| b.share), Some(None));
         assert_eq!(Build::parse("queued|Rounds\n").map(|b| b.stage), Some(Stage::Queued));
         assert_eq!(Build::parse("ready|Rounds").map(|b| b.stage), Some(Stage::Ready));
         assert_eq!(Build::parse("installing|Rounds").map(|b| b.stage), Some(Stage::Installing));
@@ -165,17 +172,17 @@ mod tests {
 
     #[test]
     fn a_long_title_is_cut_to_the_settings_64_bytes() {
-        let b = Build { title: "A very long name for an app that somebody asked the agent for, with more".into(), stage: Stage::Installing };
+        let b = Build { title: "A very long name for an app that somebody asked the agent for, with more".into(), stage: Stage::Installing, share: Some(88) };
         let w = b.wire();
-        assert!(w.len() <= 64 && w.starts_with("installing|A~very~long"));
+        assert!(w.len() <= 64 && w.starts_with("installing|A~very~long") && w.ends_with("|88"));
         assert!(!w.contains(' '));
-        let b = Build { title: "Ünïcödé ".repeat(10), stage: Stage::Queued };
+        let b = Build { title: "Ünïcödé ".repeat(10), stage: Stage::Queued, share: None };
         assert!(b.wire().len() <= 64 && Build::parse(&b.wire()).is_some());
     }
 
     #[test]
     fn the_tile_says_the_design_s_words() {
-        let at = |stage| Build { title: "Rounds".into(), stage };
+        let at = |stage| Build { title: "Rounds".into(), stage, share: None };
         assert_eq!(at(Stage::Queued).heading(), "Building Rounds");
         assert_eq!(at(Stage::Queued).says(), "Waiting its turn · 1 of 3");
         assert_eq!(at(Stage::Building).says(), "Creating the app · 2 of 3");
@@ -191,7 +198,7 @@ mod tests {
 
     #[test]
     fn without_the_agent_nobody_knows_how_far_it_is() {
-        let b = Build { title: "Rounds".into(), stage: Stage::Building };
+        let b = Build { title: "Rounds".into(), stage: Stage::Building, share: None };
         assert_eq!(b.clone().heard("/apps/home /apps/agent\n").stage, Stage::Building);
         assert_eq!(b.clone().heard("/apps/home /apps/notes\n").stage, Stage::Waiting);
         assert_eq!(b.heard("").stage, Stage::Building, "no answer is no news");

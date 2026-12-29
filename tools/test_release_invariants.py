@@ -319,6 +319,7 @@ class ReleaseBuildGuardrailsTests(unittest.TestCase):
             self.assertEqual(board.require_release_system_version(rel_env), 22)
             sentinel = RuntimeError("reached-downstream-board-setup")
             with mock.patch.dict(os.environ, {**rel_env, "VIOLET_TURNIP_PLAY": "1", "VIOLET_GPU_GOVERNOR": "auto"}, clear=False), \
+                    mock.patch("daily_release.check", return_value="fixture"), \
                     mock.patch.object(board, "require_touch", side_effect=sentinel):
                 with self.assertRaisesRegex(RuntimeError, "reached-downstream-board-setup"):
                     board.build(Path(tmp) / "out", gpu_firmware=Path(tmp) / "gpu", wlan_firmware=Path(tmp) / "wlan")
@@ -520,6 +521,13 @@ class ReleaseBuildGuardrailsTests(unittest.TestCase):
             wlan_tar = root / "wlan.tar"
             sentinel = RuntimeError("reached-downstream-board-setup")
 
+            moto64 = self._load("violet_moto64_pin", self.MOTO64_BUILD)
+            with mock.patch.dict(os.environ, rel_env, clear=True):
+                with self.assertRaisesRegex(SystemExit, "VIOLET_RELEASE_SOURCE"):
+                    board.build(root / "out", gpu_firmware=gpu_dir, wlan_firmware=wlan_tar)
+                with self.assertRaisesRegex(SystemExit, "VIOLET_RELEASE_SOURCE"):
+                    moto64.build(root / "moto-out", root / "unused-stock.img")
+
             # Positive release checks: valid complete release profiles (both default Vulkan and VIOLET_TURNIP_PLAY=0).
             board.refuse_release_options(
                 rel_env, timeout_sec=0, audio_bench=False, fp_probe=False,
@@ -530,6 +538,7 @@ class ReleaseBuildGuardrailsTests(unittest.TestCase):
                 {"VIOLET_TURNIP_PLAY": "0"},
             ):
                 with mock.patch.dict(os.environ, {**rel_env, **extra_env}, clear=False), \
+                        mock.patch("daily_release.check", return_value="fixture"), \
                         mock.patch.object(board, "require_touch", side_effect=sentinel):
                     with self.assertRaisesRegex(RuntimeError, "reached-downstream-board-setup", msg=extra_env):
                         board.build(root / "out", gpu_firmware=gpu_dir, wlan_firmware=wlan_tar)

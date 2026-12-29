@@ -1,5 +1,7 @@
 # In-App Updater for Violet Agent (macOS, Sparkle 2)
 
+**[Branch policy](../../docs/daily-releases.md)** — Keep `main` stable. Review the exact commit and dogfood results before cutting a release. Build VioletOS and companion releases only from the same reviewed `release/YYYY-MM-DD` branch and pinned commit. **@wonderdawg, @nskpaun and @Leanderlorenzo should stay on `main` for daily dogfooding** of both products. Everyone else should use a reviewed release branch or the installed release for everyday builds. Use topic branches for development and testing.
+
 Violet Agent for macOS uses a pinned **Sparkle 2.10.1** (`Sparkle.framework`) integration with a custom SwiftUI `SPUUserDriver` (`AppUpdater.swift`, `UpdaterPolicy.swift`, `UpdateView.swift`).
 
 ## Product behavior

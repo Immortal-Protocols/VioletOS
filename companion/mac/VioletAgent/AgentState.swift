@@ -368,6 +368,10 @@ enum TaskCards {
             guard var card = DeviceCards.card(task, building: tenant.buildingApp, known: known) else { continue }
             card.deviceID = phone
             card.canStop = n == building && (card.status == .running || card.status == .queued)
+            if card.status == .failed, let why = tenant.buildFailures[n] {
+                // the reason first, then what the builder said about it
+                card.detail = why.card + (card.detail.isEmpty || card.detail == BuildFailure.spoken ? "" : "\n\n" + card.detail)
+            }
             let started = (task["started"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
             items.append(ConversationItem(id: tenant.voiceTasks.attempts[n]?.cardID ?? BuildCardID.task(key, n), at: started, kind: .build(card)))
         }

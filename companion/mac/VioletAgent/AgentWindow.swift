@@ -389,6 +389,7 @@ private struct PairingCode: View {
                 Button("Try again") { host.cancelCode(); shownAt = Date(); now = Date(); host.showCode(allowInteraction: true) }
                     .accessibilityIdentifier("pairing.retry")
                     .buttonStyle(Pill(kind: .dark))
+                ReportProblemButton(area: .connection)
             }
         }
         .onAppear { if !preview { shownAt = Date(); if host.showingCode == nil { host.showCode() } } }

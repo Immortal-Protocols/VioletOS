@@ -38,6 +38,13 @@ def emit(**data) -> None:
         sys.stdout.flush()
 
 
+def failure_text(res) -> str:
+    """The card's words: what went wrong in one line, then the errors themselves for its Details."""
+    error = res.error.strip() or "The builder gave no reason."
+    summary = res.summary or error.splitlines()[0]
+    return summary if summary == error else f"{summary}\n\n{error}"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--workspace", type=Path, required=True)
@@ -77,27 +84,32 @@ def main() -> int:
                 emit(ev="done", id=req_id, ok=False,
                      summary="Unsupported app language; choose rust or python.")
                 continue
-            res = build_app_local(
-                request,
-                args.workspace.resolve(),
-                port=args.port,
-                model=args.model,
-                lang=lang,
-                forced_name=name,
-                forced_title=msg.get("title"),
-                host_python=args.host_python,
-                on_progress=lambda detail: emit(ev="progress", id=req_id, detail=detail),
-                on_source_inputs=lambda name, language, files: emit(
-                    ev="source_inputs", id=req_id, name=name, lang=language,
-                    files={path: base64.b64encode(data).decode("ascii") for path, data in files.items()}),
-            )
+            try:
+                res = build_app_local(
+                    request,
+                    args.workspace.resolve(),
+                    port=args.port,
+                    model=args.model,
+                    lang=lang,
+                    forced_name=name,
+                    forced_title=msg.get("title"),
+                    host_python=args.host_python,
+                    on_progress=lambda detail: emit(ev="progress", id=req_id, detail=detail),
+                    on_source_inputs=lambda name, language, files: emit(
+                        ev="source_inputs", id=req_id, name=name, lang=language,
+                        files={path: base64.b64encode(data).decode("ascii") for path, data in files.items()}),
+                )
+            except Exception as exc:
+                # Nobody reads this process's stderr: say it on the card, and stay up for the next request.
+                emit(ev="done", id=req_id, ok=False, summary=f"The local builder failed: {type(exc).__name__}: {exc}"[:400])
+                continue
             if res.ok and res.path:
                 emit(ev="install", id=req_id, name=res.name, title=res.title, path=res.path)
                 emit(ev="done", id=req_id, ok=True, lang=res.lang, seconds=res.total_s,
                      summary=f"Built {res.title} ({res.lang}) in {res.total_s:.1f}s.")
             else:
                 emit(ev="done", id=req_id, ok=False, lang=res.lang, seconds=res.total_s,
-                     summary=f"Build failed for {res.name}: {res.error[:220]}")
+                     summary=failure_text(res))
     return 0
 
 

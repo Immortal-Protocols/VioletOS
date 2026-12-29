@@ -1,12 +1,134 @@
 # Store versions and provenance
 
+## Store verification
+
+**To earn the Store’s Reviewed badge, build the release with the Violet Docker
+builder.** A maintainer must independently reproduce the exact download and
+complete a documented review of source, permissions and behavior. Each new
+digest needs its own review. You can still develop, use Preview, share source
+and publish an unreviewed release without Docker. Violet Agent’s **Build and
+publish** makes a standard release.
+
+### Publish a review candidate
+
+Version 1 supports standalone Rust 2021 app repositories with a root
+`Cargo.toml`, a single `src/main.rs` binary and only `violet.workspace = true`
+under dependencies. Use a lowercase package name and a numeric x.y.z version.
+Put source and embedded assets under `src/`. Include `manifest.txt` at the root
+when requesting capabilities or setting the minimum API level. If you specify
+`min-api: N`, use the same number in the [release descriptor](#apps-that-need-a-newer-system).
+The builder uses the SDK’s locked dependencies.
+It rejects build scripts, custom Cargo configuration and injected backend URLs.
+Python, VBDL and other project layouts remain eligible for ordinary publication.
+
+Use a trusted, clean VioletOS checkout, Git, Python 3.11+ and Docker with
+Linux ARM64 support (native or emulated). Allow at least three CPUs and 3 GiB
+for the build. Commit the app in its own repository first. Run from VioletOS
+with an empty output directory outside the app. For example, for the app
+`demo` in `../demo` run
+
+```sh
+git rev-parse HEAD  # record this VioletOS revision for reviewers
+python3 tools/store_build.py build ../demo --out ../demo-release
+```
+
+Test the resulting `demo-violet-aarch64.elf` in Preview, including its permission
+prompts. Push the app commit and tag the exact `source_commit` printed by the
+command. Publish a stable GitHub release for that tag with **both** the
+unchanged ELF and `violet-build.json`. Record the VioletOS revision in the
+release notes and use the `violetos` repository topic for discovery. For
+example, after pushing the tag and checking the release destination, run
+
+```sh
+gh release create v1.0.0 --verify-tag --repo OWNER/REPO \
+  ../demo-release/demo-violet-aarch64.elf ../demo-release/violet-build.json \
+  --notes "Built with VioletOS $(git rev-parse HEAD)"
+```
+
+### Independently reproduce a release
+
+From a trusted VioletOS revision matching the builder used by the publisher,
+run
+
+```sh
+python3 tools/store_build.py verify OWNER/REPO v1.0.0
+```
+
+The verifier resolves the Git tag, checks GitHub’s asset hashes, fetches the
+source by commit, rebuilds and compares every byte including the capability
+trailer. It checks the tag, release and numeric identities again before
+printing evidence for the [maintainer review](../store/README.md). A missing
+asset, different recipe, moved tag or byte mismatch stops verification. For
+an old standard release, publish a new Docker-built version under a new tag.
+
+The builder fingerprint covers the Dockerfile, pinned Rust base, SDK sources,
+lockfile and build helpers. The first build needs network access for these
+dependencies. App compilation runs as an unprivileged user with a fresh
+temporary workspace, frozen dependencies, no network and no host mounts.
+Never run a publisher-supplied builder or give the build signing keys.
+A match demonstrates that the trusted Docker environment reproduces the
+release. A manifest alone cannot prove which machine the author used or
+whether the program is safe.
+
+## Catalogue rollout
+
+A provisioned image uses the [signed Pages catalogue](../store/README.md)
+for discovery. Search works locally by title, install name, publisher,
+repository and description. The Store rereads and verifies its saved copy
+before a conditional GET. A failed refresh keeps the previous copy. The
+expiry warning permits browsing but stops indexed installs until refresh.
+The Runtime verdict floor survives a missing Store cache. Resetting or
+corrupting the entire catalogue loses its separate discovery sequence.
+
+An app page shows the compatible file's declared capabilities, its publisher's
+reason, the change from the installed manifest and the offline review status.
+Reviewed is specific to that repository and SHA-256. Revoked installations
+are flagged even when no longer listed. URL adds outside the index have no
+trusted permission preview or review mark. Opening their details never
+downloads an application. The page and version picker are previews. The
+installer owns enforcement.
+
+Keep the existing discovery path only while both image pins are empty.
+Provisioning either pin disables live search, the legacy unsigned cache and
+the starter listings, even on errors. Verify the combined site and the new
+client on the rollout image before deleting the old code and retiring the
+empty-pin build. Do not switch to an unsigned fallback on outages.
+
+## Installation
+
 The Store's application page can browse up to eight recent GitHub releases from the
 app's repository. A selectable release needs a compatible asset with its published
 GitHub SHA-256 digest. The Store resolves the release's actual Git tag to a full
 commit, including annotated tags, and checks the ref again before installing. It
-checks asset length and SHA-256 before committing installation. The existing Get
-and Update routes continue to support older releases without published digests
-and Python source fallback.
+checks asset length and SHA-256 before committing installation. Get and Update require a published digest for binary releases. Source-only
+Python fallback uses an exact commit. The boot-image Store resolves numeric
+owner and repository IDs directly from GitHub, checks the release asset and
+policy against the numeric repository endpoint and rechecks ownership.
+It is a trusted HTTPS resolver. Its UI, receipts and any catalogue do not
+decide whether a replacement may commit.
+
+## Installer decisions
+
+The Open Runtime verifies the staged bundle and, for a wrapped download,
+reconstructs the original program digest including its VMF1 trailer. Only
+the image Store can attest to GitHub metadata. USB, Agent and other
+installers use a local origin. Only a matching pair of numeric IDs or a
+local-to-local update can replace an app. To change origin, remove it first.
+
+The authenticated VAPPS1 directory reserves one bit per local slot in the
+unused word at offset 28. GitHub apps share the existing protected-release
+metadata slot, so the first one needs a free slot. Older protected records
+supply their original IDs. An old Runtime that cannot decode VGITHUB1 refuses
+writes. Other old installs need a one-time binding on the VIOLET SYSTEM band.
+Declining keeps the previous bytes, data and binding. The same question
+lists newly effective capabilities from the staged manifest, including
+changes on credential migrations. First-use prompts remain independent.
+
+The Store waits for the answer. For a local push that returns
+`install approval pending`, approve on the phone and retry the identical
+push within two minutes. A different digest, target, title, origin or
+directory generation cannot consume the answer. An unanswered request
+expires. Restarting drops all pending approvals.
 
 Last Store install records the repository, release tag (or source fallback), source
 commit when available, artifact length and digest. Before asking Runtime to commit,
@@ -49,6 +171,29 @@ consent, VBDL chunk transaction and installation service remain responsible for
 installation. Updates made by another installer require the same safeguards there;
 this descriptor does not implement executable-bound key migration. Removing an
 app through Store removes its app data.
+
+## Apps that need a newer system
+
+The same `violet-install.json` descriptor may name the lowest API level the
+release runs on ([SDK and runtime policies](../README.md#sdk-and-runtime-policies)):
+
+```json
+{
+  "schema": 1,
+  "package": "example",
+  "update_policy": "replace",
+  "min_api": 2,
+  "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+```
+
+Use the number of the app manifest's `min-api:` line. On a phone whose API
+level is lower, the Store refuses the release before downloading it and says
+that it needs a newer VioletOS. A descriptor without `min_api` is offered to
+every phone. The Store does not then look for an older release that would
+run: the owner picks one on the application page. The Open Runtime applies
+the manifest's line itself when the app is started, so a release that leaves
+`min_api` out of its descriptor is still not run on a system below it.
 
 ## Credential-bound updates
 

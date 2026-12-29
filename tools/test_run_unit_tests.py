@@ -152,5 +152,30 @@ class RunnerRules(unittest.TestCase):
         self.assertEqual(order, ["slow", "medium", "quick"])
 
 
+class PresubmitRules(unittest.TestCase):
+    def select(self, dag, swift):
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.select_presubmit(dag, swift)
+        return set(dag.nodes)
+
+    def test_core_counts_and_transitive_dependencies(self):
+        for swift in (True, False):
+            dag = runner.DAGRunner(1)
+            core = ({f"run:swift:{name}Host" for name in runner.MAC_CORE} if swift else
+                    {f"run:{name}" for name in runner.HOST_CORE} | {f"py:test_{name}" for name in runner.PACKAGE_CORE})
+            self.assertEqual(len(core), 9 if swift else 20)
+            for name in core:
+                dag.add(name, lambda: None)
+            dag.add("prepare", lambda: None)
+            dag.add("compile", lambda: None, deps=["prepare"])
+            dag.add(sorted(core)[0], lambda: None, deps=["compile"])
+            dag.add("unrelated", lambda: None)
+            self.assertEqual(self.select(dag, swift), core | {"prepare", "compile"})
+
+    def test_missing_required_group_fails(self):
+        with self.assertRaisesRegex(SystemExit, "Missing required presubmit"):
+            self.select(runner.DAGRunner(1), True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -38,6 +38,14 @@ pub fn room(at: Option<u32>, written: u32, played: u32, frames: u32) -> u32 {
     frames.saturating_sub(at.wrapping_sub(played))
 }
 
+/// How much the board can hold of what Audio took from the ring (services/audio, targets/*/audio.rs: 171 ms at most).
+const BOARD: u32 = 8 * 1024 + LEAD;
+
+/// Something of the stream at `at` is still to be heard: in the ring, or on its way to the speaker.
+pub fn to_be_heard(at: Option<u32>, played: u32) -> bool {
+    at.is_some_and(|at| (at.wrapping_sub(played) as i32) > -(BOARD as i32))
+}
+
 /// C1-smooth soft-limiting sample mix: bit-exact linear sum below 75% full scale,
 /// smooth rational knee compression above 75% so overlapping Music + Agent voice
 /// never flat-top hard-clips.

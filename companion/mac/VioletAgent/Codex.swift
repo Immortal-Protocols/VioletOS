@@ -62,6 +62,8 @@ final class Codex: CloudAgentSession {
     var onLog: (String) -> Void = { _ in }
     /// What the thread is doing: a command it runs or a file it changes.
     var onProgress: (String) -> Void = { _ in }
+    /// what a shell command it ran printed (stdout and stderr together), once it ended
+    var onCommand: (_ output: String) -> Void = { _ in }
     struct PlanItem: Equatable {
         enum Status: String { case pending, inProgress, completed }
         let step: String
@@ -611,6 +613,8 @@ final class Codex: CloudAgentSession {
                 break
             }
         case "item/completed":
+            if let item = p["item"] as? [String: Any], item["type"] as? String == "commandExecution",
+               let output = item["aggregatedOutput"] as? String { onCommand(output) }
             if let item = p["item"] as? [String: Any], item["type"] as? String == "agentMessage",
                let id = item["id"] as? String, let text = item["text"] as? String {
                 onMessage(id, text)

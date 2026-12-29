@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Create a structured **VioletOS Mission** that appears live inside the **Missions** app on VioletOS.
+        Propose a **VioletOS Mission** publicly. Maintainers review proposals before adding missions and points to the app.
         Apply one category label (`mission:app`, `mission:os`, or `mission:security`) and one tier label (`tier:small`, `tier:medium`, or `tier:boss`).
         > **Security note:** Never post live exploits or zero-day vulnerabilities in a public issue. Use GitHub's private **Security Advisories** tab instead.
 

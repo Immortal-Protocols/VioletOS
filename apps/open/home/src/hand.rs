@@ -1,7 +1,4 @@
-//! What needs a hand: when the last touch came from a computer on the cable, the system refuses
-//! to start an install or a try, to keep a system or to go back to the one before
-//! (runtime/open/sysui.rs `needs_a_hand`). The card that was tapped stays as it was and says so
-//! until a hand's tap counts again; the other one keeps its own words, for a tap on it does something else.
+//! Show a phone-only refusal on the affected card. Never delay the next tap.
 use std::cell::Cell;
 use std::time::Instant;
 
@@ -24,8 +21,7 @@ pub fn wanted(card: Card, answer: &str) -> bool {
     if wanted {
         println!("home: this needs a hand on the phone");
     }
-    // (as long as the system still refuses: a tap in between does not start that minute anew)
-    UNTIL.set(wanted.then(|| (card, Instant::now() + violet::hand_wait())));
+    UNTIL.set(wanted.then(|| (card, Instant::now() + violet::HAND_NOTICE)));
     wanted
 }
 
@@ -53,7 +49,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_card_asks_for_a_hand_for_a_minute() {
+    fn the_card_shows_a_refusal_without_blocking_a_retry() {
         use Card::{Mac, Update};
         let touch = "error touch the phone";
         assert!(!wanted(Mac, "ok") && !wanted(Mac, "error not allowed") && !wanted(Mac, "") && words(Mac).is_none());
@@ -62,7 +58,7 @@ mod tests {
             assert!(words(other).is_none(), "{other:?} was not tapped");
         }
         assert!(!over(Instant::now()) && words(Update).is_some());
-        let later = Instant::now() + violet::hand_wait();
+        let later = Instant::now() + violet::HAND_NOTICE;
         assert!(over(later) && !over(later) && words(Update).is_none());
         assert!(wanted(Mac, touch) && !wanted(Mac, "ok") && words(Mac).is_none(), "a hand did it");
     }

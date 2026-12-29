@@ -157,7 +157,6 @@ pub struct State {
     pub apps: Vec<App>,
     pub running: HashSet<String>,
     pub pressed: Option<usize>,
-    pub launch_error: Option<String>,
     pub notice: Option<String>,
     pub can_lock: bool,
     pub shield: Shield,
@@ -173,7 +172,6 @@ pub struct State {
     pub setup: Setup,
     pub anim_tick: u32,
     pub row_scroll: [i32; CATEGORY_COUNT],
-    pub sheet: Option<crate::sheet::Sheet>,
     /// (9 Dec) The app the Mac is building for the phone, as the agent tells it (build.rs).
     pub build: Option<violet::faceplate::building::Build>,
     /// (9 Dec) The app last built and installed, and when Home heard it was (key.rs `installed`).
@@ -240,18 +238,15 @@ pub fn apps(listing: &str) -> Vec<App> {
 /// Editorial display label for known apps.
 pub fn display_label(a: &App) -> &str {
     match a.name.as_str() {
-        "locomo" | "music" => "Music",
-        "afterglow" => "TV",
+        "violet-repos" | "store" if !violet::faceplate::studio::on() => "Store",
+        "agent" => "Agent",
         "kino" => "Kino",
         "podcasts" => "Podcasts",
         "books" => "Books",
-        "violet-repos" | "store" => if violet::faceplate::studio::on() { "Apps" } else { "Store" },
-        "agent" => "Agent",
-        "obskura" => "Camera",
-        "buzz" => "Chat",
-        "bitchat" => "Messages",
         "settings" => "Settings",
         "missions" => "Missions",
+        // (the same everywhere: Settings and My Violet say it too)
+        id if violet::phone::own_name(id).is_some() => violet::phone::own_name(id).unwrap_or(id),
         // the games' names, as the Arcade prints them (games.rs)
         game if crate::games::is_game(game) => crate::games::name(game).unwrap_or(if a.title.is_empty() { &a.name } else { &a.title }),
         _ => if a.title.is_empty() { &a.name } else { &a.title },

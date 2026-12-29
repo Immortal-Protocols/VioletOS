@@ -51,17 +51,19 @@ enum AppBundleDelivery {
         return Stream(bytes: data, piece: piece)
     }
 
-    /// Package an ordinary program only after the install pipeline has checked
-    /// its architecture and VMF1 manifest. Keep the compiler output unchanged:
-    /// this archive is transport/storage, not a new source build.
-    static func packageProgram(_ data: Data, package: String, architecture: String) throws
-        -> (archive: Data, proof: VerifiedDeviceBuild) {
+    /// Only ordinary programs validated by the install pipeline can use the
+    /// original install protocol. Never downgrade a prebuilt archive.
+    static func programTransfer(_ data: Data, package: String, architecture: String, supportsStreaming: Bool) throws
+        -> (bytes: Data, proof: VerifiedDeviceBuild?) {
         let isELF = data.count >= 52 && data.starts(with: Data([127, 69, 76, 70])) && data[5] == 1 && data[19] == 0 &&
             ((architecture == "aarch64" && data[4] == 2 && data[18] == 183) ||
              (architecture == "aarch32" && data[4] == 1 && data[18] == 40))
         guard ["aarch64", "aarch32"].contains(architecture), isELF || data.starts(with: Data("#!/bin/python3\n".utf8)) else {
             throw Failure.wrongIdentity
         }
+        // Keep the executable and VMF1 permissions intact on older phones.
+        // A streaming failure must never trigger a second, buffered install.
+        guard supportsStreaming else { return (data, nil) }
         let archive = try EmulatorVBDL1.packSingleApp(name: package, binaryData: data)
         guard archive.count <= maxBytes else { throw Failure.invalidBundle }
         return (archive, .init(package: package, artifactSHA256: hash(archive), architecture: architecture, profile: "release"))
@@ -121,6 +123,11 @@ enum AppBundleDelivery {
             guard packet["name"] as? String == name, phone == self.phone, packet["stream"] as? Bool == true,
                   (packet["request"] as? String).flatMap(UUID.init(uuidString:)) == request,
                   let offset = packet["offset"] as? Int else { return nil }
+            // A retry of the final durable ACK recovers a lost finish control
+            // packet. Only an installed receipt completes the pending request.
+            if packet["retry"] as? Bool == true, stream.finished, !stream.cancelled, offset == stream.bytes.count {
+                return .finish
+            }
             return stream.acknowledge(offset)
         }
     }

@@ -15,6 +15,9 @@ Mulholland Drive retains its original Mac edition until the native port is ready
 
 ## Updating a catalog title
 
+For Store verification (Reviewed), use the [Violet Docker builder](../../../docs/store-releases.md#store-verification)
+and request independent review. Ordinary catalog updates can still use the steps below.
+
 Publish a stable GitHub release in the public repository assigned to that package
 in `VioletAgent/catalog-selection.json`. Keep its `violetos` topic. Use
 `<package>-aarch64.elf` (up to 32 MiB) or, for Python apps,

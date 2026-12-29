@@ -857,6 +857,7 @@ final class EmulatorControlServer: @unchecked Sendable {
         case 404: reason = "Not Found"
         case 409: reason = "Conflict"
         case 413: reason = "Payload Too Large"
+        case 422: reason = "Unprocessable Content"
         case 500: reason = "Internal Server Error"
         case 503: reason = "Service Unavailable"
         case 504: reason = "Gateway Timeout"

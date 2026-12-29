@@ -1,15 +1,15 @@
 # Package manager
 
-To build and install the example fourth app, run the following from the repository root.
+To build and install a component's package, for example Radio, run the following from the repository root.
 
 ```sh
-make app APP=targets/qemu/test-app
-VIOLET_INBOX=build/sel4/qemu/packages/app-11.vpk make emulator
+make component NAME=radio
+VIOLET_INBOX=build/sel4/qemu/packages/radio.vpk make emulator
 ```
 
-Open **Apps** and tap **Install Package**. The inbox supplies the distribution bytes. The guest package manager asks the supervisor to validate the VPK, commit the new catalog, and restart the managed processes. Select **Next** to find Notebook and **Open** to launch it. Subsequent boots read installed packages from the QEMU package disk. Use **Uninstall** on an optional component to remove it. The user-data disk retains its files.
+Open **Apps** and tap **Install Package**. The inbox supplies the distribution bytes. The guest package manager asks the supervisor to validate the VPK, commit the new catalog, and restart the managed processes. Subsequent boots read installed packages from the QEMU package disk. Use **Uninstall** on an optional component to remove it. The user-data disk retains its files. Packages are for system components only: apps from outside developers are open apps, installed through the Store ([SDK and runtime policies](../../README.md#sdk-and-runtime-policies)).
 
-The same path updates services. For example, use `make component NAME=radio` and supply `build/sel4/qemu/packages/radio.vpk` as the inbox. The [catalog volume](volume.rs) preserves the prior version across an interrupted write. A fault or unanswered service request restarts the group, and rolls back a catalog that is still on trial (below). The launcher, Runtime, display and touch accept replacements and are required for a bootable catalog.
+The [catalog volume](volume.rs) preserves the prior version across an interrupted write. A fault or unanswered service request restarts the group, and rolls back a catalog that is still on trial (below). The launcher, Runtime, display and touch accept replacements and are required for a bootable catalog.
 
 The loader, kernel, supervisor and package manager ship in the recovery image. The host [staging tool](manage.py) can prepare a base catalog before boot. Valid guest-installed catalogs take precedence. The staging tool checks a package's signature and version as the supervisor does, using `package-keys.json` from the image build.
 
@@ -44,7 +44,7 @@ Tests: `make test-unit` runs [the verifier's host tests](test_verify.sh) against
 Packages replace components inside one boot image. A **full-system update** replaces the boot image itself (loader, kernel, supervisor with its pinned keys and factory catalog, and `/apps`) by writing it to the other boot slot and switching to it, A/B style.
 
 - **Bundle.** [tools/ota_bundle.py](../../tools/ota_bundle.py) makes one: a 512-byte manifest (format in [ota.rs](ota.rs)) signed with the same keys and target tags as packages, then the slot image. `python3 tools/ota_bundle.py qemu -o build/ota/qemu.vota` (or `moto`, from `build/sel4/moto/boot.img`). The version is the system's security version, and it is the image's own: the supervisor carries the `VIOLET_SYSTEM_VERSION` it was built with (1 by default) as a note ([ota.rs](ota.rs) `version_note`), the tool reads it from the image and refuses a `--version` that differs, so a bundle can never be labelled newer than the rollback floor it installs. The phone does not check the note itself: a bundle signed outside this tool with a mismatched version is still accepted.
-- **Getting it.** Settings › Updates downloads it over HTTPS from the server the image was built with (`VIOLET_UPDATE_URL`), streaming 64 KiB at a time, through the `update` commands of `/dev/violet/sys` ([update.rs](../../runtime/open/update.rs)). Only Settings, Home and the Agent may use them, and the Agent may write and apply only a system the phone's owner built and approved (below). A Home or Settings the Mac replaced may write and apply only that or a release (key ID 1).
+- **Getting it.** Settings › Software update downloads it over HTTPS from the server the image was built with (`VIOLET_UPDATE_URL`), streaming 64 KiB at a time, through the `update` commands of `/dev/violet/sys` ([update.rs](../../runtime/open/update.rs)). Only Settings, Home and the Agent may use them, and the Agent may write and apply only a system the phone's owner built and approved (below). A Home or Settings the Mac replaced may write and apply only that or a release (key ID 1).
 - **Staging.** Storage writes only the **inactive** slot ([slotwrite.rs](../../services/storage/slotwrite.rs)); the first image write marks that slot unbootable before any byte of it changes. Storage holds the manifest in memory, and the supervisor checks it (signature, target, version) before the image is sent, so a refused bundle changes nothing on the disk, not even the other slot's metadata; the manifest reaches the slot's last sector only at the switch. Settings and the Agent each stage pieces in their own `/data/NAME.ota-staging`, which no other app can read or write.
 - **No update during a trial.** Storage refuses to write the inactive slot or switch to it while the running slot is not yet marked successful (as AOSP's update_engine does): during a trial the other slot is the only system known to start. `update info` says `trial=1`, and Settings asks the user to wait.
 - **Verify after write.** Storage reads the whole image back from the disk and hashes it; the supervisor checks the manifest's signature again and that this read-back digest is the signed one, and only then asks Storage to switch. A write after the hash cancels it.

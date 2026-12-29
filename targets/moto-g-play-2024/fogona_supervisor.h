@@ -324,7 +324,7 @@ static volatile unsigned fg_fb1_top_mapped, fg_mdss_root_mapped, fg_mdss_ro_mapp
 static volatile unsigned fg_touch_gpio80_mapped, fg_touch_ring_mapped;
 static volatile seL4_CPtr fg_touch_inject_note;
 static volatile const unsigned *fg_disp_status;
-static seL4_CPtr fg_mdss_caps[8], fg_mdss_cb3_cap;
+static seL4_CPtr fg_mdss_caps[8], fg_mdss_pcc_cap, fg_mdss_cb3_cap;
 static unsigned fg_mdss_boot_layer0;
 static const unsigned fg_mdss_pas[8] = {
     0x05e00000u, 0x05e01000u, 0x05e02000u, 0x05e05000u,
@@ -361,6 +361,11 @@ static volatile unsigned fg_usb_polls;
 static struct fg_trace fg_previous;
 static volatile struct fg_trace *const fg_trace =
     (volatile struct fg_trace *)(FG_VA_LOG + FG_TRACE_OFFSET);
+static volatile struct fg_reset_note *const fg_pending =
+    (volatile struct fg_reset_note *)(FG_VA_LOG + FG_NOTE_OFFSET);
+static void fg_note_fault(unsigned kind) {
+  if (fg_log_mapped && kind) fg_note_store(fg_pending, fg_trace->epoch, kind);
+}
 #ifdef FOGONA_USB_HOST
 static unsigned fg_scratch[4];
 static char fg_usb_stack[16384] __attribute__((aligned(16)));
@@ -1839,7 +1844,7 @@ static void fg_handle_setup(void) {
       if (fg_log_mapped) {
         volatile unsigned *hdr = (volatile unsigned *)FG_VA_LOG;
         volatile unsigned char *data = (volatile unsigned char *)(FG_VA_LOG + 12);
-        unsigned total = (hdr[0] == 0x43474244u && hdr[2] < 0x10000u - 16u) ? hdr[2] : 0;
+        unsigned total = (hdr[0] == 0x43474244u && hdr[2] <= FG_NOTE_OFFSET - 16u) ? hdr[2] : 0;
         unsigned off = (unsigned)wVal * 256u;
         len = off < total ? total - off : 0;
         if (len > wLen) len = wLen;
@@ -2404,6 +2409,8 @@ static void fogona_watchdog_tick(void) {
     if (fg_wdt[2] & 1) fg_wdt[1] = 1, fg_wdt[2] = 0;
     break;
   case TRIAL_WATCHDOG_BITE:
+    // Evidence of the expired trial deadline, not an inference from a reboot.
+    fg_note_fault(VR_TRIAL);
     break;
   }
 #endif
@@ -2736,6 +2743,12 @@ static void fogona_wire_devices(void) {
     unsigned va = (k >= 1u && k <= 3u)
                       ? (FG_VA_MDSS_MDP_TOP + (k - 1u) * PAGE)
                       : (0x0c0d0000u + k * PAGE);
+    /* The page of DSPP_0 with its colour matrix (PCC, 0x05e55000 + 0x1700), between
+     * LM_0 and INTF_1: Display's night light (services/display/process.rs `tint`). */
+    if (k == 6u) {
+      device(0, 0x05e56000u, 0x0c0d0000u + 8u * PAGE, 12);
+      fg_mdss_pcc_cap = WINDOW_FIRST;
+    }
     device(0, fg_mdss_pas[k], va, 12);
     fg_mdss_caps[k] = WINDOW_FIRST;
   }
@@ -3010,6 +3023,14 @@ static void fogona_map_devices(void) {
                               FG_OPEN_INTF_VA, seL4_CanRead, seL4_ARM_ExecuteNever));
     }
   }
+  check(seL4_ARM_Page_Unmap(fg_mdss_pcc_cap));
+  if (procs[DISPLAY].task.pd) {
+    seL4_CPtr pcc_copy = next_slot++;
+    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, pcc_copy, SEL4_DEPTH,
+                          seL4_CapInitThreadCNode, fg_mdss_pcc_cap, SEL4_DEPTH, seL4_AllRights));
+    check(seL4_ARM_Page_Map(pcc_copy, procs[DISPLAY].task.pd,
+                            FG_DISPLAY_MDSS_VA + 9u * PAGE, seL4_AllRights, seL4_ARM_ExecuteNever));
+  }
   if (fg_mdss_cb3_mapped && procs[DISPLAY].task.pd) {
     seL4_CPtr cb3_copy = next_slot++;
     check(seL4_CNode_Copy(seL4_CapInitThreadCNode, cb3_copy, SEL4_DEPTH,
@@ -3148,6 +3169,8 @@ static void fogona_open_memory(struct task *t) {
   map_shared(usb_status, &bootstrap, 0x0e007000u, seL4_AllRights);
   map_shared(usb_status, t, 0x09b10000u, seL4_CanRead);
   fg_usb_public_phase = (volatile unsigned *)0x0e007000u;
+  // Word zero is USB phase. Optional host replies start at word 256.
+  vr_connect(fg_usb_public_phase + VR_USB_WORD);
   /* Installs over USB (fogona-host bundle-push): a control page and a 64 KiB
    * data window, filled here by endpoint 0's DMA and read by the Open Runtime
    * at 0x09500000 (runtime/open/mod.rs `usb_installs`), as USB Diagnostics
@@ -3283,6 +3306,11 @@ static void fogona_display_map(void) {
     fg_previous = *fg_trace;
   else
     fg_previous = (struct fg_trace){0};
+  unsigned previous_kind = fg_note_take(fg_pending, fg_previous.epoch);
+  if (fg_previous.magic == FG_TRACE_MAGIC && previous_kind && !vr_last.serial) {
+    vr_last = (struct vr_note){.serial = 2, .kind = previous_kind};
+    vr_publish(vr_page, &vr_last);
+  }
   fg_trace->magic = 0;
   fg_trace->version = FG_TRACE_VERSION;
   fg_trace->tk = fg_trace->usb = fg_trace->enter = fg_trace->exit = 0;

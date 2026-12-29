@@ -1285,8 +1285,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             HermeticToolchain.shared.osWorkspace.rebuild(component: clean)
         }.value
         guard build.ok, let path = build.path else {
-            let reason = build.tail.isEmpty ? "Build failed for \(clean)." : build.tail
-            throw EmulatorControlError.internalError(reason)
+            throw CapabilityError.buildFailed(BuildFailure(stdout: build.output).forAgent)
         }
         let elfData = try Data(contentsOf: URL(fileURLWithPath: path))
         guard !elfData.isEmpty else {
@@ -4586,10 +4585,7 @@ extension Emulator {
               (parsed?["ok"] as? Bool) != false,
               var builtPath = parsed?["path"] as? String,
               !builtPath.isEmpty else {
-            let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
-            throw CapabilityError.internalError(
-                "Building built-in OS app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
-            )
+            throw CapabilityError.buildFailed(BuildFailure(stdout: res.stdout, stderr: res.stderr).forAgent)
         }
         if let locked {
             guard let produced = locked.lock.produced(builtPath) else { throw CapabilityError.forbidden(ChatLock.buildOutside) }
@@ -4757,10 +4753,7 @@ extension Emulator {
             environment: locked?.environment ?? env
         )
         guard let (parsed, path) = BuildCardSource.compilerResult(stdout: res.stdout, exitCode: res.exitCode) else {
-            let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
-            throw CapabilityError.internalError(
-                "Building app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
-            )
+            throw CapabilityError.buildFailed(BuildFailure(stdout: res.stdout, stderr: res.stderr).forAgent)
         }
         var builtPath = path
         if let locked {
@@ -5059,7 +5052,7 @@ extension Emulator {
         if context.verifyProjectInstall || VoiceBuildHistory.isVoiceBuilder(caller: context.caller.rawValue) {
             tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
                 support: context.supportDirectory, history: history,
-                requiresCheckpoint: VoiceBuildHistory.authoring != nil)
+                requiresCheckpoint: context.verifyProjectInstall || VoiceBuildHistory.authoring != nil)
             if context.verifyProjectInstall && tracked &&
                 (registered?.artifact.standardizedFileURL.path != artifactURL?.standardizedFileURL.path || bundleData != nil) {
                 throw VoiceBuildHistory.Failure.managedBuildRequired
@@ -5389,12 +5382,6 @@ extension Emulator {
                 cont.resume(returning: (proc.terminationStatus, out, err))
             }
         }
-    }
-
-    private static func tailSummary(_ text: String, maxChars: Int = 500) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > maxChars else { return trimmed }
-        return String(trimmed.suffix(maxChars))
     }
 }
 
@@ -6632,6 +6619,10 @@ extension Emulator: PhoneTwinPreviewApplier {
             self.lastTwinApplyAllPersisted = allPersisted
             self.lastTwinUnsupportedApps = unsupportedApps
             self.twinAppliedLaunchGeneration = self.currentLaunchGeneration()
+            // A launch-time inventory request can predate the mirror repair.
+            if !addedOrUpdatedApps.isEmpty || !removedAppNames.isEmpty {
+                AppDelegate.shared.emulatorTenant?.refreshPhoneApps(fresh: true)
+            }
         }
     }
 

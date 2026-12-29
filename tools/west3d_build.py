@@ -109,7 +109,7 @@ def build(source, output, toolchain):
         (fixed / "dead-west/app.c").write_bytes((app / ENTRY).read_bytes())
         sysroot = tc / "sysroot/aarch64-unknown-linux-musl"
         lib = sysroot / "lib"
-        flags = [tc / "bin/clang", "--target=aarch64-linux-musl", "--sysroot=" + str(sysroot),
+        flags = [tc / "bin/clang", "-gline-tables-only", "-ffile-prefix-map=" + str(fixed) + "=/west3d", "--target=aarch64-linux-musl", "--sysroot=" + str(sysroot),
                  "-isystem", sysroot / "include", "-mcpu=cortex-a53", "-mno-outline-atomics", "-fPIE"]
         subprocess.run([*flags, "-O3", "-D_GNU_SOURCE", "-DVIOLET_MESH_PHONE", "-DVG_WARM_MB=24",
                         "-DVG_LARGE_ARENA", "-DVG_FULL_SCREEN", "-Iinclude", "-MD", "-MF", "app.d", "-MT", "app.o",
@@ -117,7 +117,7 @@ def build(source, output, toolchain):
         validate_dependencies(fixed / "app.d", fixed, tc)
         elf = out / "west3d-aarch64.elf"
         builtins = next(tc.glob("lib/clang/*/lib/linux/libclang_rt.builtins-aarch64.a"))
-        subprocess.run([*flags, "-static-pie", "-nostdlib", "-Wl,--gc-sections,-z,text,-z,relro,-z,max-page-size=65536,-s",
+        subprocess.run([*flags, "-static-pie", "-nostdlib", "-Wl,--gc-sections,-z,text,-z,relro,-z,max-page-size=65536",
                         "-fuse-ld=lld", "-B" + str(tc / "bin"), lib / "rcrt1.o", lib / "crti.o",
                         sysroot / "relro-seal.o", "app.o", *sorted((fixed / "objects").glob("*.o")),
                         "program.S", "-L" + str(lib), "-lm", "-lc", builtins, lib / "crtn.o",

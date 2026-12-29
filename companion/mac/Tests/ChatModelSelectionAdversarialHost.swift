@@ -52,6 +52,25 @@ enum ChatModelSelectionAdversarialHost {
         let fresh = "revision-new-after-reconnect"
         try check(refusal(revision: fresh, current: fresh) == nil, "fresh reconnect snapshot must authorize new request")
         try check(refusal(revision: "revision-A", current: fresh) != nil, "pre-reconnect revision must lose authority")
+
+        // A service's own models, and how hard each thinks.
+        let gpt = HandsetModelPickerPolicy.Option(id: "codex", label: "ChatGPT", available: true, reason: "", models: [
+            .init(id: "gpt-a", name: "GPT-A", levels: ["low", "medium", "high"]), .init(id: "gpt-b", name: "GPT-B"),
+            .init(id: "gpt-c", name: "GPT-C", levels: ["low"], usable: false)
+        ], model: "gpt-a", level: "medium")
+        func pick(_ model: String?, _ level: String? = nil, selected: String = "codex", revision: String = "revision-A", busy: Bool = false) -> String? {
+            HandsetModelPickerPolicy.validate(id: "codex", revision: revision, requestID: valid, currentRevision: "revision-A",
+                                              options: [options[0], gpt], busy: busy, identityBound: true, selected: selected, model: model, level: level)
+        }
+        try check(pick("gpt-b") == nil && pick("gpt-a", "high") == nil, "an offered model and level must pass")
+        try check(pick("gpt-b", revision: "older") != nil && pick("gpt-b", busy: true) != nil, "same-provider changes respect revision and busy checks")
+        try check(pick("gpt-b", selected: "local", busy: true) != nil, "another service waits for the reply to end")
+        try check(pick("gpt-b", selected: "local", revision: "older") != nil, "another service needs the snapshot of now")
+        try check(pick("gpt-c") != nil && pick("gpt-x") != nil && pick("") != nil, "a model that is not offered must fail")
+        try check(pick("gpt-a", "max") != nil && pick("gpt-b", "low") != nil, "a level that the model has not must fail")
+        try check(pick(nil, "low") != nil, "a level of no model must fail")
+        try check((gpt.json["models"] as? [[String: Any]])?.count == 3 && gpt.json["level"] as? String == "medium", "the phone gets what there is to choose")
+        try check(options[0].json["models"] == nil && options[1].json["models"] == nil, "one that is a single model has none to list")
         print("ChatModelSelectionAdversarialHost: all tests passed")
     }
 }

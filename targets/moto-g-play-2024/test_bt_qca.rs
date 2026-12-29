@@ -520,3 +520,11 @@ fn the_factory_files_start_every_chip() {
         println!("{:#x}: on after {} pieces", w(0), f.segments.len());
     }
 }
+
+#[test]
+fn wait_for_wlan_init_before_pulsing_the_shared_chip() {
+    assert!(!can_power_on([0; 6], 0));
+    assert!(!can_power_on([0xff; 6], 29_999));
+    assert!(can_power_on([2, 1, 2, 3, 4, 5], 1));
+    assert!(can_power_on([0; 6], 30_000));
+}

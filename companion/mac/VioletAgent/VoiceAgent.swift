@@ -285,6 +285,17 @@ final class VoiceAgent: VoiceBackend {
         queue.async { try? h?.write(contentsOf: head + data) }
     }
 
+    private var handsetReplies: [String: ([String: Any]) -> Void] = [:]
+
+    func chatAction(_ action: String, arguments: [String: Any], reply: @escaping ([String: Any]) -> Void) {
+        let id = UUID().uuidString
+        handsetReplies[id] = reply
+        command(["cmd": "handset", "id": id, "action": action, "args": arguments])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 65) { [weak self] in
+            self?.handsetReplies.removeValue(forKey: id)?(["ok": false, "reason": "No result yet. Do not repeat the action."])
+        }
+    }
+
     private func command(_ c: [String: Any]) {
         guard let d = try? JSONSerialization.data(withJSONObject: c) else { return }
         frame(1, d)
@@ -456,6 +467,10 @@ final class VoiceAgent: VoiceBackend {
             onBus(m)
         case "control":
             if let m = e["msg"] as? [String: Any] { onControl(m) }
+        case "handset":
+            if let id = e["id"] as? String {
+                handsetReplies.removeValue(forKey: id)?(e["result"] as? [String: Any] ?? ["ok": false])
+            }
         case "call":
             onCall(e["id"] as? Int ?? 0, e["name"] as? String ?? "", e["args"] as? [String: Any] ?? [:])
         case "build":

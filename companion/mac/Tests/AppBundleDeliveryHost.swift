@@ -78,6 +78,35 @@ import Foundation
         precondition(received == data && AppBundleDelivery.hash(received) == digest)
         precondition(maxOutstanding == min(4, acknowledgements))
         precondition(pending.stream.finished && pending.progress(packet(data.count), phone: "phone-a") == nil)
+        // Drop the ready and every burst-tail ACK once, as during a path
+        // handoff. Periodic receiver progress must continue the same bytes.
+        var recovering = AppBundleDelivery.Pending(name: "dead-west", request: request, phone: "phone-a", stream: stream)
+        var recovered = Data()
+        var recoveredFinish = false
+        while !recoveredFinish {
+            var retry = packet(recovered.count); retry["retry"] = true
+            guard let next = recovering.progress(retry, phone: "phone-a") else { fatalError("lost ACK could not recover") }
+            switch next {
+            case .chunks(let chunks):
+                precondition(!chunks.isEmpty)
+                for chunk in chunks {
+                    precondition(chunk.offset == recovered.count)
+                    recovered.append(chunk.bytes)
+                }
+            case .finish: recoveredFinish = true
+            }
+        }
+        precondition(recovered == data)
+        // A lost finish control can be repeated only on the receiver's
+        // explicit durable final retry, with matching peer/name/request.
+        precondition(recovering.progress(packet(data.count), phone: "phone-a") == nil)
+        var finalRetry = packet(data.count); finalRetry["retry"] = true
+        guard case .finish? = recovering.progress(finalRetry, phone: "phone-a") else { fatalError("lost finish not recovered") }
+        precondition(recovering.progress(finalRetry, phone: "phone-b") == nil)
+        var staleFinal = finalRetry; staleFinal["request"] = UUID().uuidString
+        precondition(recovering.progress(staleFinal, phone: "phone-a") == nil)
+        recovering.stream.cancel()
+        precondition(recovering.progress(finalRetry, phone: "phone-a") == nil)
         var cancelled = stream
         guard case .chunks(let first)? = cancelled.acknowledge(0) else { fatalError("missing initial window") }
         cancelled.cancel()
@@ -94,21 +123,28 @@ import Foundation
         var enveloped = elf; enveloped.append(manifest)
         enveloped.append(UInt8(manifest.count)); enveloped.append(0); enveloped.append(Data("VMF1".utf8))
         for (name, program) in [("flowerpod", enveloped), ("game", elf), ("tally", Data("#!/bin/python3\nprint('hello')\n".utf8))] {
-            let packaged = try AppBundleDelivery.packageProgram(program, package: name, architecture: "aarch64")
+            let legacy = try AppBundleDelivery.programTransfer(program, package: name, architecture: "aarch64", supportsStreaming: false)
+            precondition(legacy.bytes == program && legacy.proof == nil)
+            let transfer = try AppBundleDelivery.programTransfer(program, package: name, architecture: "aarch64", supportsStreaming: true)
             let expected = try EmulatorVBDL1.packSingleApp(name: name, binaryData: program)
-            precondition(packaged.archive == expected)
-            precondition(packaged.proof.artifactSHA256 == AppBundleDelivery.hash(packaged.archive))
-            precondition(packaged.archive.range(of: Data(("bin/" + name).utf8)) != nil)
+            precondition(transfer.bytes == expected)
+            precondition(transfer.proof?.artifactSHA256 == AppBundleDelivery.hash(transfer.bytes))
+            precondition(transfer.bytes.range(of: Data(("bin/" + name).utf8)) != nil)
             let (payload, permissions) = EmulatorVBDL1.stripVMF1Trailer(program)
-            precondition(packaged.archive.range(of: payload) != nil)
-            if let permissions { precondition(packaged.archive.range(of: Data(permissions.utf8)) != nil) }
-            _ = try AppBundleDelivery.plan(packaged.archive, package: name, supportsStreaming: true, proof: packaged.proof, piece: 14_336)
+            precondition(transfer.bytes.range(of: payload) != nil)
+            if let permissions { precondition(transfer.bytes.range(of: Data(permissions.utf8)) != nil) }
+            _ = try AppBundleDelivery.plan(transfer.bytes, package: name, supportsStreaming: true, proof: transfer.proof, piece: 14_336)
         }
-        refusal { _ = try AppBundleDelivery.packageProgram(data, package: "archive", architecture: "aarch64") }
-        refusal { _ = try AppBundleDelivery.packageProgram(elf, package: "oldphone", architecture: "aarch32") }
+        refusal { _ = try AppBundleDelivery.programTransfer(data, package: "archive", architecture: "aarch64", supportsStreaming: false) }
+        refusal { _ = try AppBundleDelivery.programTransfer(data, package: "archive", architecture: "aarch64", supportsStreaming: true) }
+        for streaming in [false, true] {
+            refusal { _ = try AppBundleDelivery.programTransfer(elf, package: "oldphone", architecture: "aarch32", supportsStreaming: streaming) }
+        }
         var elf32 = elf; elf32[4] = 1; elf32[18] = 40
-        let oldPhone = try AppBundleDelivery.packageProgram(elf32, package: "oldphone", architecture: "aarch32")
-        _ = try AppBundleDelivery.plan(oldPhone.archive, package: "oldphone", supportsStreaming: true, proof: oldPhone.proof, piece: 14_336)
+        let legacy32 = try AppBundleDelivery.programTransfer(elf32, package: "oldphone", architecture: "aarch32", supportsStreaming: false)
+        precondition(legacy32.bytes == elf32 && legacy32.proof == nil)
+        let oldPhone = try AppBundleDelivery.programTransfer(elf32, package: "oldphone", architecture: "aarch32", supportsStreaming: true)
+        _ = try AppBundleDelivery.plan(oldPhone.bytes, package: "oldphone", supportsStreaming: true, proof: oldPhone.proof, piece: 14_336)
         print("AppBundleDeliveryHost: \(data.count) exact bytes, SHA256 \(digest), \(acknowledgements) bounded chunks; stale/duplicate/target/identity/provenance/capability/cancel guards passed")
     }
 }

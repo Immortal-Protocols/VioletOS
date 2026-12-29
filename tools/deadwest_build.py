@@ -35,7 +35,7 @@ def compile_game(source, output, tc, tmp):
         media.append("extern const unsigned char raw_%s[]; enum {len_%s=%d};" % (symbol, symbol, size))
     (tmp / "media.h").write_text("\n".join(media))
     rust = [tc / "bin/rustc", "--sysroot", tc, "--edition=2021", "--target", target,
-            "-Copt-level=3", "-Crelocation-model=pic", "-Cpanic=abort", "-Ctarget-cpu=cortex-a53",
+            "-Copt-level=3", "-Cdebuginfo=line-tables-only", "-Crelocation-model=pic", "-Cpanic=abort", "-Ctarget-cpu=cortex-a53",
             "-Ccodegen-units=1", "-Adead_code", "-Aunused_imports", "--remap-path-prefix", str(tmp)+"=dead-west"]
 
     def engine():
@@ -52,7 +52,7 @@ def compile_game(source, output, tc, tmp):
     inputs += [vg / "source" / ("plutovg-"+n+".c") for n in
                "blend canvas font ft-math ft-raster ft-stroker matrix paint path rasterize surface".split()]
     inputs.append(Path("src/dead-west.c"))
-    flags = [clang, "--target=aarch64-linux-musl", "--sysroot="+str(sysroot), "-isystem", sysroot/"include",
+    flags = [clang, "-gline-tables-only", "-ffile-prefix-map="+str(tmp)+"=/engine", "--target=aarch64-linux-musl", "--sysroot="+str(sysroot), "-isystem", sysroot/"include",
              "-mcpu=cortex-a53", "-mno-outline-atomics", "-fPIE", "-O3", "-ffunction-sections", "-fdata-sections",
              "-DNDEBUG", "-I"+str(tmp), "-Ibuild", "-Isrc", "-I"+str(z), "-I"+str(q), "-I"+str(vg/"include"),
              "-D_GNU_SOURCE", "-DPLUTOVG_BUILD_STATIC", "-D__STDC_NO_ATOMICS__=1",
@@ -70,7 +70,7 @@ def compile_game(source, output, tc, tmp):
         renderer.result()
     elf = output / "dead-west-aarch64.elf"
     builtins = next(tc.glob("lib/clang/*/lib/linux/libclang_rt.builtins-aarch64.a"))
-    subprocess.run([*flags, "-static-pie", "-nostdlib", "-Wl,--gc-sections,-z,text,-z,relro,-z,max-page-size=65536,-s",
+    subprocess.run([*flags, "-static-pie", "-nostdlib", "-Wl,--gc-sections,-z,text,-z,relro,-z,max-page-size=65536",
                     "-fuse-ld=lld", "-B"+str(tc/"bin"), lib/"rcrt1.o", lib/"crti.o", sysroot/"relro-seal.o",
                     *objects, tmp/"libwest.a", tc/"lib/rustlib"/target/"lib/self-contained/libunwind.a",
                     "-L"+str(lib), "-lc", builtins, lib/"crtn.o", "-o", elf], cwd=source, check=True)
