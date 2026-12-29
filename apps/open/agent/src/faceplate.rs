@@ -795,6 +795,10 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             } else {
                 let words = if *ring { y + PENDING_SIDE + tokens::space::S8 } else { y };
                 for (i, row) in rows.iter().enumerate() {
+                    if a.phone.is_some() && n+1==said.len() && !row.trim().is_empty()
+                        && words+body.line*(i+1) as f32>WINDOW_TOP && words+body.line*(i as f32)<foot {
+                        crate::standalone::timing::visible();
+                    }
                     f.label(cv, body, row, x + pad, words + body.line * i as f32, dress.ink_1);
                 }
             }

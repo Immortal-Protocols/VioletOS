@@ -183,6 +183,7 @@ fn speak(synth: &Synth, text: &str, stopped: &AtomicBool) -> Result<()> {
     if stopped.load(Ordering::Acquire) {
         return Ok(());
     }
+    super::timing::mark("synth_start",text.len());
     let stream = synth.stream(text).map_err(|_| FAILED)?;
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
@@ -196,6 +197,10 @@ fn speak(synth: &Synth, text: &str, stopped: &AtomicBool) -> Result<()> {
         pcm.len() / 24,
         start.elapsed().as_millis()
     );
+    super::timing::mark("synth_end",pcm.len());
+    let lead=pcm.chunks_exact(240).position(|samples|samples.iter().map(|s|i64::from(*s).pow(2)).sum::<i64>()*10000 >= 240*32768i64.pow(2));
+    super::timing::mark("lead_ms",lead.map(|i|i*10).unwrap_or(usize::MAX));
+    let mut first=true;
     let mut out = crate::voice::open_audio().ok_or(FAILED)?;
     let playing = Instant::now();
     let mut last = 0;
@@ -204,7 +209,9 @@ fn speak(synth: &Synth, text: &str, stopped: &AtomicBool) -> Result<()> {
             return Ok(());
         }
         let data = crate::voice::upsample(chunk, &mut last);
+        if first {super::timing::mark("write_begin",data.len());}
         out.write_all(&data).map_err(|_| FAILED)?;
+        if first {super::timing::mark("write_done",data.len());first=false;super::timing::end();}
     }
     println!(
         "agent: phonon output written in {} ms",

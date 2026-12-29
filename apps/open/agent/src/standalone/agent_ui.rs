@@ -110,6 +110,7 @@ impl Agent {
     #[cfg(feature = "phone-voice")]
     pub(crate) fn release_phone_mic(&mut self) {
         if self.phone.as_ref().and_then(|p| p.speech.as_ref()).is_some_and(speech::Turn::release) {
+            timing::release();
             self.composer.message = "Transcribing on phone…".into();
             self.dirty = true;
         }
@@ -136,6 +137,7 @@ impl Agent {
         } else {
             match result {
                 Ok(line) => {
+                    timing::mark("asr_done",0);
                     self.phone_send(line);
                     let p = self.phone.as_mut().unwrap();
                     p.playback.waiting = p.page.conversation.current_ticket();
@@ -162,10 +164,14 @@ impl Agent {
                     && phone.playback.take(*ticket) && self.focused && !self.change_route,
                 _ => false,
             };
+            let partial = matches!(&event, Update::Delta(ticket,_) if phone.page.conversation.accepts(*ticket));
             phone.page.update(event);
+            if partial && timing::active() { timing::changed(phone.page.partial.len(),false); }
             #[cfg(feature = "phone-voice")]
             if speak && !phone.page.retry && phone.page.busy == Busy::Idle {
                 if let Some((false, text)) = phone.page.lines.last() {
+                    timing::changed(text.len(),true);
+                    timing::mark("final_ui",text.len());
                     if let Err(e) = phone.playback.play(text.clone()) { phone.page.notice = e; }
                 }
             }

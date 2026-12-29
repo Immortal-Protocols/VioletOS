@@ -1,6 +1,7 @@
 //! Phone ChatGPT backend. Agent owns the composer, keyboard, rendering and input loop.
 #[cfg(feature="phone-voice")]
 mod speech;
+pub(crate) mod timing;
 #[cfg(feature="phone-voice")]
 mod playback;
 #[cfg(all(feature="phone-voice",target_arch="aarch64",target_os="linux"))]
@@ -309,9 +310,21 @@ impl Page {
         let ticket = self.conversation.begin(lines.last().map(|(_,s)|s.as_str()).unwrap_or(""));
         let mut model = self.model.clone();
         std::thread::spawn(move || {
+            let tracing = timing::active();
+            if tracing { timing::mark("request",0); }
+            let (mut last,mut count)=(0,0);
             let r = responses::ask(&lines, &mut model, |s| {
+                if tracing && !s.is_empty() {
+                    last = device::monotonic_us();
+                    count += 1;
+                    if count==1 {timing::at("first_delta",last,s.len());}
+                }
                 let _ = tx.send(Update::Delta(ticket, s.into()));
             });
+            if tracing {
+                if count>0 { timing::at("last_delta",last,count); }
+                timing::mark("reply_ready",count);
+            }
             let _ = tx.send(Update::Reply(ticket, r, model));
         });
     }

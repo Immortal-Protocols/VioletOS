@@ -67,6 +67,7 @@ struct FgWifiTotals {
     uint32_t assoc_fail, eapol_m1, eapol_ok, eapol_fail, peer_disconnect, kickout, key_install_fail;
     uint32_t keepalive_capability, keepalive_submissions, keepalive_interval;
     uint32_t link_sample;
+    uint32_t voice_ack; /* Previously padding. Low 20 bits of 16 kHz clock and 12 bits of frame count. */
     uint64_t last_scan_sample;
     uint32_t gtk_install_seen;
     uint32_t rx_wpa2_ccmp_confirmed, rx_wpa2_unclassified, rx_wpa2_rejected;

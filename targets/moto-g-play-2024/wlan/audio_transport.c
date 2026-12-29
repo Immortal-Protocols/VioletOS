@@ -439,6 +439,12 @@ void fg_audio_poll(void)
                     stats->audio_frames += q[32 + slot];
                     q[48 + slot] = (unsigned)(read_counter() / (read_cntfrq()/16000));
                     q[58 + slot] = q[2]+1u;
+                    static unsigned last_ack;
+                    unsigned tick = q[48 + slot];
+                    if (!last_ack || tick - last_ack > 8000u) {
+                        fg_wifi_totals(stats)->voice_ack = (tick & 0xfffffu) | (q[32 + slot] << 20);
+                    }
+                    last_ack = tick;
                     unsigned peak = q[40 + slot];
                     if (peak > stats->audio_peak) stats->audio_peak = peak;
                     fence();

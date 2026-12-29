@@ -373,7 +373,10 @@ fn stream_with<T>(
                         .ok_or(INTERRUPTED)?;
                     output.push(ev["output_index"].as_u64(), item.clone())?;
                 }
-                Some("response.completed") => return finish(output, &ev["response"], partial),
+                Some("response.completed") => {
+                    if super::timing::active() { super::timing::mark("completed",partial.len()); }
+                    return finish(output, &ev["response"], partial);
+                },
                 Some("response.failed" | "response.incomplete" | "error") => {
                     return Err(INTERRUPTED)
                 }

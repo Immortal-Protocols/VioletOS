@@ -3447,6 +3447,7 @@ fn main() {
                         if !a.phone_settings() { faceplate::frame(&a, &mut c, &typography, &fonts); }
                         a.draw_phone_overlay(&mut c,&fonts);
                         screen.show_all(&c);
+                        if a.phone.is_some() { standalone::timing::submitted(); }
                     }
                 }
                 // still moving: the next frame of the grid is asked for at once, not after the
