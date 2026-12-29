@@ -466,6 +466,11 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             } else {
                 let words = if it.ring { y + RING + 10. } else { y };
                 for (i, row) in it.rows.iter().enumerate() {
+                    let top = words + body.line * i as f32;
+                    if a.phone.is_some() && n + 1 == said.len() && !row.trim().is_empty()
+                        && top + body.line > LOG_TOP && top < foot {
+                        crate::standalone::timing::visible();
+                    }
                     f.label(cv, body, row, WORDS_X, words + body.line * i as f32, INK);
                 }
                 if it.acts {
