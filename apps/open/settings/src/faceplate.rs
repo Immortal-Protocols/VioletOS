@@ -4208,6 +4208,8 @@ mod tests {
     /// it asks for no frame, only to be woken when it is to leave.
     #[test]
     fn a_notice_comes_and_goes_on_the_glide() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
         let mut menu = Menu::new();
         menu.tell("Maps", "runs again");
         let n = menu.notice.as_ref().unwrap();
@@ -4692,6 +4694,8 @@ mod tests {
     /// Round 27: a dialog rises on the glide: never past its place.
     #[test]
     fn a_dialog_rises_without_passing_its_place() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
         let d = Dialog::new("Delete Weather?", "", "Delete", Tone::Fault);
         let mut most: f32 = 0.0;
         let start = Instant::now();
@@ -4746,6 +4750,7 @@ mod tests {
 
     #[test]
     fn home_battery_shortcut_replaces_a_previous_page_and_accepts_only_the_fixed_name() {
+        let _held = look::hold_worn();
         let mut menu = Menu::new();
         menu.open("display");
         assert_eq!(crate::requested_page("battery updates-start", &mut menu), None);
@@ -5157,6 +5162,7 @@ mod tests {
 
     #[test]
     fn about_device_name_omits_moto_branding() {
+        let _held = look::hold_worn();
         assert_eq!(device_name(), "Violet phone");
         let mut menu = Menu::new();
         menu.open("about");

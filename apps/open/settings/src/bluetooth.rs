@@ -765,6 +765,8 @@ mod tests {
 
     #[test]
     fn lines_become_the_page() {
+        // The paired event checks the current look before giving haptic feedback.
+        let _guard = fp::look::hold_worn();
         let mut m = Model::default();
         m.line("ready 00:00:46:76:63:01/p");
         assert!(m.ready);
@@ -842,6 +844,7 @@ mod tests {
         assert!(!dialog.moving());
         dialog.close();
         assert!(dialog.gone());
+        fp::look::wear(fp::look::Settings::default());
     }
 
     /// SETTINGS_PREVIEW=dir also draws this page (bluetooth-*.rgba).
