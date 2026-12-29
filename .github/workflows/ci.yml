@@ -110,7 +110,9 @@ jobs:
         run: |
           rustup toolchain install 1.91.1 --profile minimal --target aarch64-unknown-none --target aarch64-unknown-linux-musl &
           rust=$!
-          brew install dtc ninja qemu
+          brew install dtc ninja
+          # The emulator takes 20 seconds and only the boot needs it: the last test step waits for it.
+          nohup bash -c 'brew install qemu > "$RUNNER_TEMP/qemu.log" 2>&1; echo $? > "$RUNNER_TEMP/qemu.done"' > /dev/null 2>&1 < /dev/null &
           if [[ ! -f "$ANDROID_HOME/ndk/$NDK_VERSION/source.properties" ]]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
           fi
@@ -178,6 +180,10 @@ jobs:
         run: |
           # A restored venv is current: checkout made its requirements look newer.
           if [[ -f build/sel4/venv/.deps ]]; then touch build/sel4/venv/.deps; fi
+          make qemu-image
+          until [[ -f "$RUNNER_TEMP/qemu.done" ]]; do sleep 1; done
+          cat "$RUNNER_TEMP/qemu.log"
+          [[ "$(cat "$RUNNER_TEMP/qemu.done")" == 0 ]]
           make test-ci
       - name: Drop outdated build results
         if: *save
