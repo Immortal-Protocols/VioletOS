@@ -15,7 +15,7 @@ def main():
  for f in sorted((out/'target/aarch64-unknown-linux-musl/release/deps').glob('*.rlib')):
   d=stage/'lib'/f.name;shutil.copyfile(f,d);files[str(d.relative_to(stage))]=hashlib.sha256(d.read_bytes()).hexdigest()
  pins={'schema':1,'target':'aarch64-unknown-linux-musl','rustc':'1.98.0','files':files,'violet_source_tree':subprocess.check_output(['git','rev-parse','HEAD:apps/lib/violet'],cwd=ROOT,text=True).strip(),'cargo_lock_sha256':hashlib.sha256((ROOT/'apps/Cargo.lock').read_bytes()).hexdigest()}
- (stage/'pins.json').write_text(json.dumps(pins,sort_keys=True,indent=2)+'\n');(stage/'main.py').write_text('#!/bin/python3\nprint("Violet SDK 1; Rust 1.98.0 AArch64 musl libraries")\n');(stage/'main.py').chmod(0o755)
+ (stage/'pins.json').write_text(json.dumps(pins,sort_keys=True,indent=2)+'\n');(stage/'main.py').write_text("#!/bin/python3\nimport json,violet\np=json.loads(open('/apps/violet-sdk/pins.json').read())\ns=violet.Screen();s.fill(violet.rgb(18,28,38));s.header('Violet SDK')\ns.text(28,240,'Game build libraries',size=40)\ns.text(28,330,'Rust '+p['rustc'],size=30)\ns.text(28,395,str(len(p['files']))+' installed library files',size=27)\ns.text(28,490,'Used by Violet to build Rust games.',size=24)\ns.show()\nfor e in violet.events():pass\n");(stage/'main.py').chmod(0o755)
  sys.path.insert(0,str(ROOT/'tools'));import vbundle
  raw=vbundle.pack_bundle(stage,'main.py','caps:\n');bundle=out/'violet-sdk.vbdl';bundle.write_bytes(raw);receipt={'package':'violet-sdk','path':str(bundle),'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()};(out/'receipt.json').write_text(json.dumps(receipt,indent=2)+'\n');print(json.dumps(receipt))
 if __name__=='__main__':main()
