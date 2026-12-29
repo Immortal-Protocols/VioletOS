@@ -156,91 +156,214 @@ fn cached(cache: &OnceLock<Result<Synth>>) -> Result<&Synth> {
         .map_err(|e| *e)
 }
 
-// Decoder batches can arrive late even when faster than real time. Keep the
-// speaker closed until every sample is ready. Bound the extra PCM to 14 MiB.
-fn buffer(
+// One decoder batch can span four 80 ms frames. Start two batches ahead,
+// then let generation build up to another two seconds of reserve. Keep the
+// same five-minute limit even though PCM is no longer held for the whole turn.
+const FRAME: usize = 480;
+const RESERVE: usize = 32;
+const MAX_SAMPLES: usize = 24_000 * 300;
+
+fn produce(
     blocks: impl Iterator<Item = Result<Vec<f32>>>,
     stopped: &AtomicBool,
-) -> Result<Vec<i16>> {
-    let mut pcm = Vec::new();
-    for block in blocks {
-        if stopped.load(Ordering::Acquire) {
-            return Ok(Vec::new());
-        }
-        let samples = block?;
-        if samples.len() > 24_000 * 300 - pcm.len() {
-            return Err(FAILED);
-        }
-        pcm.extend(samples.iter().map(|v| (v * 32767.) as i16));
-    }
-    if pcm.is_empty() {
-        return Err(FAILED);
-    }
-    Ok(pcm)
-}
-fn speak(synth: &Synth, text: &str, stopped: &AtomicBool) -> Result<()> {
+    tx: &mpsc::SyncSender<Result<Vec<i16>>>,
+) -> Result<()> {
     let start = Instant::now();
-    if stopped.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    super::timing::mark("synth_start",text.len());
-    let stream = synth.stream(text).map_err(|_| FAILED)?;
-    if stream.sample_rate() != 24_000 {
-        return Err(FAILED);
-    }
-    let pcm = buffer(stream.map(|part| part.map_err(|_| FAILED)), stopped)?;
-    if stopped.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    println!(
-        "agent: phonon generated {} ms in {} ms",
-        pcm.len() / 24,
-        start.elapsed().as_millis()
-    );
-    super::timing::mark("synth_end",pcm.len());
-    let lead=pcm.chunks_exact(240).position(|samples|samples.iter().map(|s|i64::from(*s).pow(2)).sum::<i64>()*10000 >= 240*32768i64.pow(2));
-    super::timing::mark("lead_ms",lead.map(|i|i*10).unwrap_or(usize::MAX));
-    let mut first=true;
-    let mut out = crate::voice::open_audio().ok_or(FAILED)?;
-    let playing = Instant::now();
-    let mut last = 0;
-    for chunk in pcm.chunks(480) {
+    let mut frame = Vec::with_capacity(FRAME);
+    let mut count = 0;
+    let mut loud = false;
+    for block in blocks {
         if stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        let data = crate::voice::upsample(chunk, &mut last);
-        if first {super::timing::mark("write_begin",data.len());}
-        out.write_all(&data).map_err(|_| FAILED)?;
-        if first {super::timing::mark("write_done",data.len());first=false;super::timing::end();}
+        let samples = block?;
+        if samples.len() > MAX_SAMPLES - count {
+            return Err(FAILED);
+        }
+        if count == 0 && !samples.is_empty() {
+            super::timing::mark("first_pcm", samples.len());
+        }
+        for v in samples {
+            frame.push((v * 32767.) as i16);
+            count += 1;
+            if !loud && frame.len() % 240 == 0 {
+                let window = &frame[frame.len() - 240..];
+                if window.iter().map(|s| i64::from(*s).pow(2)).sum::<i64>() * 10000
+                    >= 240 * 32768i64.pow(2)
+                {
+                    super::timing::mark("lead_ms", count / 24 - 10);
+                    loud = true;
+                }
+            }
+            if frame.len() == FRAME {
+                if tx.send(Ok(frame)).is_err() {
+                    return Ok(());
+                }
+                frame = Vec::with_capacity(FRAME);
+            }
+        }
     }
+    if count == 0 {
+        return Err(FAILED);
+    }
+    if !frame.is_empty() && tx.send(Ok(frame)).is_err() {
+        return Ok(());
+    }
+    if !loud {
+        super::timing::mark("lead_ms", usize::MAX);
+    }
+    super::timing::mark("synth_end", count);
+    println!(
+        "agent: phonon generated {} ms in {} ms",
+        count / 24,
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+fn pump<W: Write>(
+    blocks: impl Iterator<Item = Result<Vec<f32>>> + Send,
+    stopped: &AtomicBool,
+    open: impl FnOnce() -> Option<W>,
+) -> Result<()> {
+    let (tx, rx) = mpsc::sync_channel(100);
+    std::thread::scope(|scope| {
+        let producer = std::thread::Builder::new()
+            .name("zoey-pcm".into())
+            .spawn_scoped(scope, move || {
+                if let Err(e) = produce(blocks, stopped, &tx) {
+                    let _ = tx.send(Err(e));
+                }
+            })
+            .map_err(|_| FAILED)?;
+        // Drop rx before joining on any exit, including output errors. This
+        // also wakes a blocked send and releases Phonon's own bounded queues.
+        let result = consume(rx, stopped, open);
+        producer.join().map_err(|_| FAILED)?;
+        result
+    })
+}
+
+fn consume<W: Write>(
+    rx: mpsc::Receiver<Result<Vec<i16>>>,
+    stopped: &AtomicBool,
+    open: impl FnOnce() -> Option<W>,
+) -> Result<()> {
+    let mut frames = rx.into_iter();
+    let head: Vec<_> = frames.by_ref().take(RESERVE).collect::<Result<_>>()?;
+    if head.is_empty() || stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    super::timing::mark("reserve_frames", head.len());
+    let mut out = open().ok_or(FAILED)?;
+    let playing = Instant::now();
+    let mut last = 0;
+    let mut previous = playing;
+    let mut max_gap = 0;
+    for (i, chunk) in head.into_iter().map(Ok).chain(frames).enumerate() {
+        if stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let data = crate::voice::upsample(&chunk?, &mut last);
+        if i == 0 {
+            super::timing::mark("write_begin", data.len());
+        } else {
+            max_gap = max_gap.max(previous.elapsed().as_millis());
+        }
+        out.write_all(&data).map_err(|_| FAILED)?;
+        previous = Instant::now();
+        if i == 0 {
+            super::timing::mark("write_done", data.len());
+            super::timing::end();
+        }
+    }
+    super::timing::mark("max_feed_wait_ms", max_gap as usize);
     println!(
         "agent: phonon output written in {} ms",
         playing.elapsed().as_millis()
     );
     Ok(())
 }
+
+fn speak(synth: &Synth, text: &str, stopped: &AtomicBool) -> Result<()> {
+    if stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    super::timing::mark("synth_start", text.len());
+    let stream = synth.stream(text).map_err(|_| FAILED)?;
+    if stream.sample_rate() != 24_000 {
+        return Err(FAILED);
+    }
+    pump(
+        stream.map(|part| part.map_err(|_| FAILED)),
+        stopped,
+        crate::voice::open_audio,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn output_requires_a_complete_uncancelled_buffer() {
+    fn reserve_precedes_output_and_preserves_signal_across_blocks() {
         let stop = AtomicBool::new(false);
-        let sample = || Ok(vec![0., 1., -1.]);
-        let pcm = buffer([sample(), sample()].into_iter(), &stop).unwrap();
-        assert_eq!(pcm, [0, 32767, -32767, 0, 32767, -32767]);
-        assert!(buffer([sample(), Err(FAILED)].into_iter(), &stop).is_err());
-        let cancelled = [sample(), sample()]
+        let mut audio = Vec::new();
+        let samples = [0., 1., -1.]
             .into_iter()
-            .enumerate()
-            .map(|(index, part)| {
-                if index == 1 {
-                    stop.store(true, Ordering::Release);
-                }
-                part
-            });
-        assert!(buffer(cancelled, &stop).unwrap().is_empty());
+            .cycle()
+            .take(RESERVE * FRAME + 17)
+            .collect::<Vec<_>>();
+        let expected = samples
+            .iter()
+            .map(|v| (v * 32767.) as i16)
+            .collect::<Vec<_>>();
+        pump(samples.chunks(791).map(|s| Ok(s.to_vec())), &stop, || {
+            Some(&mut audio)
+        })
+        .unwrap();
+        assert_eq!(audio, crate::voice::upsample(&expected, &mut 0));
+        assert!(pump(std::iter::empty(), &stop, || Some(Vec::new())).is_err());
     }
-
+    #[test]
+    fn short_reply_drains_but_decoder_failure_before_reserve_stays_silent() {
+        let stop = AtomicBool::new(false);
+        let mut audio = Vec::new();
+        let sample = || Ok(vec![0., 1., -1.]);
+        pump([sample()].into_iter(), &stop, || Some(&mut audio)).unwrap();
+        assert_eq!(audio, crate::voice::upsample(&[0, 32767, -32767], &mut 0));
+        assert!(pump(
+            [Ok(vec![0.; FRAME]), Err(FAILED)].into_iter(),
+            &stop,
+            || panic_open()
+        )
+        .is_err());
+        fn panic_open() -> Option<Vec<u8>> {
+            panic!("unexpected audio")
+        }
+    }
+    #[test]
+    fn starts_before_eof_and_cancels_a_full_queue() {
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let blocks = (0..500).map(move |i| {
+            if i == RESERVE {
+                rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            }
+            Ok(vec![0.; FRAME])
+        });
+        pump(blocks, &stop, || {
+            tx.send(()).unwrap();
+            stop.store(true, Ordering::Release);
+            Some(Vec::new())
+        })
+        .unwrap();
+        assert!(pump(
+            std::iter::repeat_with(|| Ok(vec![0.; FRAME])).take(500),
+            &AtomicBool::new(false),
+            || None::<Vec<u8>>
+        )
+        .is_err());
+    }
     #[test]
     fn only_the_exact_voice_turn_can_play_once() {
         let mut state = Playback::default();
@@ -269,7 +392,21 @@ mod tests {
             prime(&synth).unwrap();
             let stream = synth.stream(line).unwrap();
             assert_eq!(stream.sample_rate(), 24000);
-            stream.flat_map(|part| part.unwrap()).collect::<Vec<_>>()
+            let mut pcm = Vec::new();
+            let mut audio = Vec::new();
+            pump(
+                stream.map(|part| {
+                    let samples = part.unwrap();
+                    pcm.extend_from_slice(&samples);
+                    Ok(samples)
+                }),
+                &AtomicBool::new(false),
+                || Some(&mut audio),
+            )
+            .unwrap();
+            let expected = pcm.iter().map(|v| (v * 32767.) as i16).collect::<Vec<_>>();
+            assert_eq!(audio, crate::voice::upsample(&expected, &mut 0));
+            pcm
         };
         let fixed = render(load_with_decoder(root, true).unwrap());
         assert_eq!(expected.len(), fixed.len());
