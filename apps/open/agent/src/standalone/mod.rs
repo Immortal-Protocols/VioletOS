@@ -318,10 +318,21 @@ impl Page {
         let models = self.models.clone();
         std::thread::spawn(move || {
             let tracing = timing::active();
+            if tracing { timing::mark("request",0); }
+            let (mut last,mut count)=(0,0);
             let mut invalidate = false;
             let r = responses::ask(&lines, &models, &mut invalidate, |s| {
+                if tracing && !s.is_empty() {
+                    last = device::monotonic_us();
+                    count += 1;
+                    if count==1 {timing::at("first_delta",last,s.len());}
+                }
                 let _ = tx.send(Update::Delta(ticket, s.into()));
-            });
+            }, || { let _ = tx.send(Update::Tool(ticket)); });
+            if tracing {
+                if count>0 { timing::at("last_delta",last,count); }
+                timing::mark("reply_ready",count);
+            }
             let _ = tx.send(Update::Reply(ticket, r, invalidate));
         });
     }
