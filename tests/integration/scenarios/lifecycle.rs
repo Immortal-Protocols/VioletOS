@@ -264,3 +264,16 @@ fn committed_replacement_matches_only_exact_app_roots() {
     assert_eq!(crate::open::lifecycle::replaced_processes(true, "game", paths.into_iter()), [0,1,2]);
     assert!(crate::open::lifecycle::replaced_processes(false, "game", paths.into_iter()).is_empty());
 }
+
+#[test]
+fn configured_standalone_and_paired_agent_start_once_without_inspecting_auth() {
+    use crate::open::lifecycle::start_agent;
+    assert!(start_agent(true, false, true, false), "unpaired standalone trial starts behind Home");
+    assert!(start_agent(true, true, false, false), "existing paired startup remains");
+    assert!(start_agent(true, true, true, false), "combined configuration still needs one Agent");
+    assert!(!start_agent(false, false, true, false), "explicit startup suppression wins");
+    assert!(!start_agent(false, true, false, false), "paired recovery/resume also stays suppressed");
+    assert!(!start_agent(true, false, false, false), "no backend configuration does not start Agent");
+    assert!(!start_agent(true, false, true, true), "standalone restart does not create a duplicate");
+    assert!(!start_agent(true, true, false, true), "paired restart does not create a duplicate");
+}

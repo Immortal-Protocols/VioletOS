@@ -1418,10 +1418,14 @@ impl Runtime {
             }
             Err(e) => crate::log!("could not start Home: {}", e),
         }
-        // A paired voice agent starts behind Home, so it hears the user without
-        // being opened first (its state is /data/agent; "peer" once paired).
+        // Use the existing background service for either configured backend.
+        // No authentication/account files are read by Runtime. An explicitly
+        // suppressed startup (recovery/resume) and an existing Agent stay put.
         let paired = agent && self.agent_paired();
-        if paired && self.fs.stat(super::appstore::INSTALLER).is_some() {
+        let standalone = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
+        let running = (0..MAX_APPS).any(|n| self.started_from(n, super::appstore::INSTALLER));
+        if super::lifecycle::start_agent(agent, paired, standalone, running)
+            && self.fs.stat(super::appstore::INSTALLER).is_some() {
             match self.launch(super::appstore::INSTALLER, &[], None) {
                 Ok(_) => crate::log!("started the agent in the background"),
                 Err(e) => crate::log!("could not start the agent: {}", e),
