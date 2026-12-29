@@ -396,23 +396,25 @@ struct AppsPage: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .center, spacing: Phi.s21) {
-                    Text("Apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: Phi.s13)
-                    Picker("Apps", selection: $personalApps) {
-                        Text("All apps").tag(false)
-                        Text("Your apps").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
-                    .accessibilityIdentifier("apps.section")
+        DirectoryScroll { proxy in
+            HStack(alignment: .center, spacing: Phi.s21) {
+                Text("Apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: Phi.s13)
+                Picker("Apps", selection: $personalApps) {
+                    Text("All apps").tag(false)
+                    Text("Your apps").tag(true)
                 }
-                if personalApps {
-                    mine.padding(.top, Phi.s34)
-                } else {
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 210)
+                .accessibilityIdentifier("apps.section")
+            }
+            if personalApps {
+                mine.padding(.top, Phi.s34)
+            } else {
+                DirectorySearchView(directory: directory, scope: .apps, proxy: proxy, showingDetails: boxShown,
+                                    actionLabel: actionLabel, busy: busy, open: { shownApp = $0 }, act: act) {
                     if let featured {
                         FeaturedApp(app: featured, action: actionLabel(featured), busy: busy(featured), open: { shownApp = featured }, act: { act(featured) })
                             .padding(.top, Phi.s21)
@@ -420,16 +422,8 @@ struct AppsPage: View {
                     everyone.padding(.top, Phi.s34)
                 }
             }
-            .padding(.top, Phi.s55)
-            .padding(.bottom, Phi.s89)
-            .padding(.horizontal, textInset)
-            .frame(maxWidth: Violet.column, alignment: .leading)
-            .padding(.horizontal, 32)
-            .frame(maxWidth: .infinity)
         }
         .id(personalApps)
-        .scrollIndicators(.never)
-        .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
         .task(id: installed) { await install.refreshInventory() }
         .task { await directory.refreshWhileVisible() }
@@ -616,7 +610,9 @@ struct AppsPage: View {
             if case .failed(let message) = directory.status {
                 HStack(spacing: Phi.s13) {
                     Text(message).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
-                    Button("Try again") { Task { await directory.refresh(force: true) } }.buttonStyle(Pill(height: 30))
+                    if directory.offersManualRetry {
+                        Button("Try again") { Task { await directory.refresh(force: true) } }.buttonStyle(Pill(height: 30))
+                    }
                 }
                 .padding(.bottom, Phi.s13)
             }
@@ -913,7 +909,7 @@ struct DirectoryAppSheet: View {
             }
         }
         .padding(Phi.s34)
-        .frame(width: 544)
+        .frame(maxWidth: 544)
         .background(Violet.ground)
     }
 
@@ -922,8 +918,11 @@ struct DirectoryAppSheet: View {
             let shots = DirectoryArt.detailShots(for: app)
             if !shots.isEmpty {
                 HStack(alignment: .top, spacing: Phi.s13) {
-                    // three across the box: its 476 inside, less two gaps, over three
-                    ForEach(Array(shots.enumerated()), id: \.offset) { _, shot in ShotView(image: shot, width: 150) }
+                    ForEach(Array(shots.enumerated()), id: \.offset) { _, shot in
+                        Image(nsImage: shot).resizable().scaledToFit().frame(maxWidth: 150)
+                            .clipShape(RoundedRectangle(cornerRadius: Phi.s13, style: .continuous))
+                            .accessibilityHidden(true)
+                    }
                 }
                 .padding(.top, Phi.s21)
             }

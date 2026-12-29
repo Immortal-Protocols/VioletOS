@@ -491,6 +491,9 @@ final class AppDirectoryStore: ObservableObject {
 
     @Published private(set) var apps: [DirectoryApp] = []
     @Published private(set) var status: Status = .idle
+    // Hosted catalogs have a one-minute cooldown, even for forced requests.
+    // refreshWhileVisible handles their next attempt.
+    var offersManualRetry: Bool { hosted == nil }
     private var fetched: Date?
     private let cache: URL?
     private let hosted: (() async throws -> Data)?
@@ -573,8 +576,8 @@ final class AppDirectoryStore: ObservableObject {
                 apps = selected
                 status = .idle
             } catch {
-                status = .failed(apps.isEmpty ? "The catalog could not be loaded. Try again shortly."
-                                             : "Showing the saved catalog. Updates are temporarily unavailable.")
+                status = .failed(apps.isEmpty ? "The catalog is unavailable. Retrying automatically."
+                                             : "Showing the saved catalog. Retrying automatically.")
             }
             return
         }

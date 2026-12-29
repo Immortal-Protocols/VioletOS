@@ -1858,6 +1858,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ModReleaseSourceHost", [va / "AppLanguagePolicy.swift", va / "BuildCardSource.swift", va / "ReleasedAppDownload.swift", va / "AppDirectory.swift", va / "ModSource.swift", va / "GitHubApps.swift", ts / "ModReleaseSourceHost.swift"], REPO / "build/tests/companion-store/mod-release-source", 8),
         ("AppBundleDeliveryHost", [va / "AppBundleDelivery.swift", ts / "AppBundleDeliveryHost.swift"], REPO / "build/tests/companion-store/app-bundle-delivery", 8),
         ("AppDirectoryHost", [va / "AppDirectory.swift", ts / "AppDirectoryHost.swift"], REPO / "build/tests/companion-store/app-directory", 10),
+        ("DirectorySearchHost", [va / "AppDirectory.swift", va / "DirectorySearch.swift", ts / "DirectorySearchHost.swift"], REPO / "build/tests/companion-store/directory-search", 10),
         ("MultiPhoneRoutingHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "MultiPhoneRoutingHost.swift"], REPO / "build/tests/companion-store/routing", 8),
         ("PairingCameraHost", [va / "Secure.swift", va / "PairingCamera.swift", ts / "PairingCameraHost.swift"], REPO / "build/tests/companion-pairing-camera/host", 8),
         ("PairingRecoveryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "PairingRecoveryHost.swift"], REPO / "build/tests/companion-store/pairing-recovery", 8),
