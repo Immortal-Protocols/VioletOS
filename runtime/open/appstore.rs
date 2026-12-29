@@ -49,6 +49,10 @@ mod credential_release;
 pub use credential_release::{Provenance, Release};
 #[path = "install_review.rs"]
 mod install_review;
+#[path = "../../store/verdict.rs"]
+mod verdict;
+use verdict::Verdicts;
+pub const MAX_VERDICTS: usize = verdict::MAX;
 pub use install_review::{Origin, Review, REVIEW_PENDING};
 
 pub const WINDOW_SECTORS: u32 = 128;
@@ -188,6 +192,9 @@ pub struct Store {
     kept: Option<Entry>,
     upload: Option<BundleUpload>,
     pub review: Option<Review>,
+    // The authenticated directory, not the Store's cache, owns this floor.
+    verdicts: Vec<u8>,
+    verdicts_dirty: bool,
     /// Large sealed bundles found at start whose bytes are still being hashed
     /// (`verify_step`): in `entries`, so nothing is placed over them, but not
     /// mounted until their SHA-256 matches the sealed directory.
@@ -373,12 +380,18 @@ fn decode_hashes(entries: &mut [Entry], table: &[u8]) -> bool {
 /// The directory and hash table stay byte-compatible with rollback readers.
 /// Protected records live in a separately allocated package whose complete
 /// bytes are covered by the existing sealed hash table.
-fn protection_data(entries: &[Entry]) -> Vec<u8> {
+fn protection_data(entries: &[Entry], verdicts: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"VGZ1");
     out.extend_from_slice(&(PROTECTION_MARKER.len() as u32).to_le_bytes());
     out.extend_from_slice(PROTECTION_MARKER);
-    out.extend_from_slice(PROTECTION_MAGIC);
+    if verdicts.is_empty() {
+        out.extend_from_slice(PROTECTION_MAGIC);
+    } else {
+        out.extend_from_slice(b"VPR2");
+        out.extend_from_slice(&(verdicts.len() as u32).to_le_bytes());
+        out.extend_from_slice(verdicts);
+    }
     for e in entries {
         if let Origin::Github { owner, repo } = e.origin {
             let at = out.len();
@@ -402,20 +415,30 @@ fn protection_data(entries: &[Entry]) -> Vec<u8> {
     out
 }
 
-fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, size: u32) -> bool {
+fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, size: u32, verdicts: &mut Vec<u8>) -> bool {
     let Some(meta) = entries.iter().find(|e| e.name == PROTECTION_ENTRY) else { return true; };
     let start = 8 + PROTECTION_MARKER.len() + PROTECTION_MAGIC.len();
     let sectors = meta.len.div_ceil(512);
     let mut data = Vec::new();
     if !tagged || meta.first < FIRST_DATA || meta.first.saturating_add(sectors) > size
-        || (meta.len as usize) < start || (meta.len as usize) > start + ENTRIES * PROTECTION_RECORD
+        || (meta.len as usize) < start || (meta.len as usize) > start + ENTRIES * PROTECTION_RECORD + 4 + verdict::MAX
         || !m.read(meta.first, sectors, &mut data) || data.len() < meta.len as usize { return false; }
     data.truncate(meta.len as usize);
     if super::sha256(&data) != meta.hash || &data[..4] != b"VGZ1"
         || word(&data, 4) as usize != PROTECTION_MARKER.len()
-        || &data[8..start - 4] != PROTECTION_MARKER || &data[start - 4..start] != PROTECTION_MAGIC
-        || data[start..].is_empty() || data[start..].len() % PROTECTION_RECORD != 0 { return false; }
-    for record in data[start..].chunks_exact(PROTECTION_RECORD) {
+        || &data[8..start - 4] != PROTECTION_MARKER { return false; }
+    let records = if &data[start - 4..start] == b"VPR2" && data.len() >= start + 4 {
+        let len = word(&data, start) as usize;
+        if len > verdict::MAX || data.len() < start + 4 + len { return false; }
+        let bytes = &data[start+4..start+4+len];
+        if Verdicts::parse(bytes).is_none() { return false; }
+        verdicts.extend_from_slice(bytes);
+        &data[start+4+len..]
+    } else if &data[start - 4..start] == PROTECTION_MAGIC && data.len() > start {
+        &data[start..]
+    } else { return false };
+    if records.len() % PROTECTION_RECORD != 0 { return false; }
+    for record in records.chunks_exact(PROTECTION_RECORD) {
         let name = text(&record[..24]);
         let Some(e) = entries.iter_mut().find(|e| e.name == name && e.name != PROTECTION_ENTRY) else { return false; };
         if e.origin != Origin::Legacy || e.hash != record[24..56] { return false; }
@@ -437,6 +460,27 @@ fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, s
 }
 
 impl Store {
+    /// Verify before advancing. A failed write retains the stricter decision
+    /// in RAM and a retry must actually persist it, even for the same bytes.
+    pub fn accept_verdicts(&mut self, m: &mut dyn Medium, bytes: &[u8], signature: &[u8],
+        verify: impl FnOnce(&[u8], &[u8]) -> bool) -> Result<(), &'static str> {
+        let next = Verdicts::parse(bytes).ok_or("invalid verdicts")?;
+        if !verify(bytes, signature) { return Err("invalid verdict signature"); }
+        if Verdicts::parse(&self.verdicts).is_some_and(|old| !next.follows(old)) {
+            return Err("verdict rollback");
+        }
+        if !self.verdicts_dirty && self.verdicts == bytes { return Ok(()) }
+        self.verdicts = bytes.to_vec();
+        self.verdicts_dirty = true;
+        if !self.commit(m, self.entries.clone()) { return Err("cannot persist verdicts") }
+        Ok(())
+    }
+
+    pub fn revoked(&self, e: &Entry) -> bool {
+        let repo = match e.origin { Origin::Github { repo, .. } => Some(repo), _ => None };
+        Verdicts::parse(&self.verdicts).is_some_and(|v| v.blocks(repo, &e.artifact) || v.blocks(repo, &e.hash))
+    }
+
     /// Read the directory, have Storage judge it, and put every intact
     /// program into /apps.
     pub fn load(fs: &mut Fs, m: &mut dyn Medium) -> Store {
@@ -520,7 +564,7 @@ impl Store {
         if let Some((first, bytes)) = dir.table {
             store.table = (first, bytes.div_ceil(512));
         }
-        if !restore_protection(m, &mut dir.entries, tagged, size) {
+        if !restore_protection(m, &mut dir.entries, tagged, size, &mut store.verdicts) {
             log!("installed apps: protected release directory unavailable or incompatible; no apps loaded, writes refused");
             store.write_blocked = true;
             store.entries = dir.entries;
@@ -764,7 +808,7 @@ impl Store {
     fn commit(&mut self, m: &mut dyn Medium, mut entries: Vec<Entry>) -> bool {
         if self.write_blocked { return false; }
         entries.retain(|entry| entry.name != PROTECTION_ENTRY);
-        let has_protected = entries.iter().any(|e| matches!(e.origin, Origin::Github { .. }));
+        let has_protected = !self.verdicts.is_empty() || entries.iter().any(|e| matches!(e.origin, Origin::Github { .. }));
         if entries.len() + usize::from(has_protected) > ENTRIES { return false; }
         let Some(generation) = self.generation.checked_add(1) else { return false };
         let target = 1 - self.copy;
@@ -773,7 +817,7 @@ impl Store {
         let mut other: Vec<(u32, u32)> = self.entries.iter().map(|e| (e.first, e.len.div_ceil(512))).collect();
         other.push(self.table);
         if has_protected {
-            let data = protection_data(&entries);
+            let data = protection_data(&entries, &self.verdicts);
             let Some(first) = self.place(&entries, &other, (data.len() as u32).div_ceil(512)) else { return false };
             if !m.write(first, &data) || !m.flush() { return false; }
             entries.push(Entry { name: PROTECTION_ENTRY.into(), title: "Protected release records".into(),
@@ -794,6 +838,7 @@ impl Store {
         self.copy = target;
         self.table = (first, sectors);
         self.entries = entries;
+        self.verdicts_dirty = false;
         true
     }
 
@@ -1024,6 +1069,9 @@ impl Store {
         // The previous directory still references the old program and table until commit.
         let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
         let package = !bundle && is_package(data);
+        if package && Verdicts::parse(&self.verdicts).is_some_and(|v| v.blocks(None, &super::sha256(data))) {
+            return Err("release revoked");
+        }
         let replaces_package = existing.is_some_and(|i| self.entries[i].package);
         if existing.is_some() && replaces_package != package { return Err("cannot change package type"); }
         let mut after_restart = false;
@@ -1516,6 +1564,13 @@ impl Store {
 
     #[inline(never)]
     fn upsert_entry(&mut self, m: &mut dyn Medium, entry: Entry, whole: [u8;32]) -> Result<(), &'static str> {
+        if self.revoked(&entry) || Verdicts::parse(&self.verdicts).is_some_and(|v| v.blocks(None, &whole)) {
+            return Err("release revoked");
+        }
+        if matches!(entry.origin, Origin::Github { .. }) && self.verdicts.is_empty()
+            && !include_str!("../../store/verdict.pub").trim().is_empty() {
+            return Err("refresh Store verdicts first");
+        }
         self.authorize(&entry, whole)?;
         let mut entries = self.entries.clone();
         if let Some(index) = entries.iter().position(|e| e.name == entry.name) {
@@ -1926,7 +1981,7 @@ mod tests {
     use super::*;
     #[test]
     fn protection_marker_is_an_ordinary_legacy_package() {
-        let bytes = protection_data(&[]);
+        let bytes = protection_data(&[], &[]);
         let mut fs = Fs::new(&[]);
         assert!(package_whole(&bytes));
         assert_eq!(unpack(&mut fs, &bytes), Ok(1));

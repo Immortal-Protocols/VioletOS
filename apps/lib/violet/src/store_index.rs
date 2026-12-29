@@ -1,0 +1,295 @@
+//! Verify the exact Pages bytes and the independent offline verdicts before
+//! making a catalogue available to Store. Expiry permits stale browsing only.
+use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ED25519};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "../../../../store/verdict.rs"]
+mod verdict;
+use verdict::Verdicts;
+
+pub const LIMIT: usize = 2 << 20;
+pub const INDEX_KEY: &str = include_str!("../../../../store/index.pub");
+pub const VERDICT_KEY: &str = include_str!("../../../../store/verdict.pub");
+
+#[derive(Debug, Deserialize)]
+pub struct Catalogue {
+    pub schema_version: u32,
+    pub sequence: u64,
+    pub generated_at: u64,
+    pub expires: u64,
+    pub apps: Vec<App>,
+    pub names: BTreeMap<String, String>,
+    verdicts: Signed,
+    #[serde(skip)]
+    pub decisions: Vec<u8>,
+    #[serde(skip)]
+    pub signature: Vec<u8>,
+    #[serde(skip)]
+    digest: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Signed {
+    body: String,
+    signature: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct App {
+    pub repo_id: u64,
+    pub owner_id: u64,
+    pub owner: String,
+    pub repo: String,
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub stars: u32,
+    pub releases: Vec<Release>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Release {
+    pub tag: String,
+    pub asset: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+    pub caps: Vec<String>,
+    pub why: String,
+}
+
+fn hex(value: &str) -> Result<Vec<u8>, &'static str> {
+    if value.len() % 2 != 0 || !value.is_ascii() {
+        return Err("Invalid hex");
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&value[i..i + 2], 16).map_err(|_| "Invalid hex"))
+        .collect()
+}
+
+impl Catalogue {
+    pub fn verify(
+        body: &[u8],
+        signature: &[u8],
+        index_key: &str,
+        verdict_key: &str,
+    ) -> Result<Self, &'static str> {
+        if body.len() > LIMIT {
+            return Err("Catalogue too large");
+        }
+        UnparsedPublicKey::new(&ED25519, hex(index_key.trim())?)
+            .verify(body, signature)
+            .map_err(|_| "Invalid catalogue signature")?;
+        let mut doc: Self = serde_json::from_slice(body).map_err(|_| "Invalid catalogue")?;
+        if doc.schema_version != 1
+            || doc.sequence == 0
+            || doc.expires <= doc.generated_at
+            || doc.expires - doc.generated_at > 48 * 3600
+        {
+            return Err("Unsupported catalogue");
+        }
+        doc.decisions = hex(&doc.verdicts.body)?;
+        doc.signature = hex(&doc.verdicts.signature)?;
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, hex(verdict_key.trim())?)
+            .verify(&doc.decisions, &doc.signature)
+            .map_err(|_| "Invalid verdict signature")?;
+        Verdicts::parse(&doc.decisions).ok_or("Invalid verdicts")?;
+        doc.digest = ring::digest::digest(&ring::digest::SHA256, body)
+            .as_ref()
+            .to_vec();
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for (id, name) in &doc.names {
+            if !id
+                .parse::<u64>()
+                .is_ok_and(|n| n != 0 && id == &n.to_string())
+                || !names.insert(name)
+                || !(1..=12).contains(&name.len())
+                || matches!(
+                    name.as_str(),
+                    "agent" | "home" | "settings" | "store" | "python"
+                )
+                || !name
+                    .bytes()
+                    .all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || b"-_".contains(&x))
+            {
+                return Err("Invalid name reservation");
+            }
+        }
+        for app in &doc.apps {
+            let slug = |s: &str| {
+                !matches!(s, "" | "." | "..")
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            };
+            if app.owner_id == 0
+                || !ids.insert(app.repo_id)
+                || !slug(&app.owner)
+                || !slug(&app.repo)
+                || doc.names.get(&app.repo_id.to_string()) != Some(&app.name)
+            {
+                return Err("Invalid listing");
+            }
+            let prefix = format!(
+                "https://github.com/{}/{}/releases/download/",
+                app.owner, app.repo
+            );
+            for r in &app.releases {
+                if !r.url.starts_with(&prefix)
+                    || r.size == 0
+                    || r.size > 512 << 20
+                    || hex(&r.sha256)?.len() != 32
+                    || r.tag.is_empty()
+                    || r.asset.is_empty()
+                {
+                    return Err("Invalid release");
+                }
+            }
+        }
+        Ok(doc)
+    }
+
+    pub fn stale(&self, now: u64) -> bool {
+        now >= self.expires || now.saturating_add(300) < self.generated_at
+    }
+
+    pub fn accept(&self, old: Option<&Self>, now: u64) -> Result<(), &'static str> {
+        if self.stale(now) {
+            return Err("Catalogue out of date");
+        }
+        if let Some(old) = old {
+            if self.sequence < old.sequence
+                || (self.sequence == old.sequence && self.digest != old.digest)
+                || !self.verdicts().follows(old.verdicts())
+                || old
+                    .names
+                    .iter()
+                    .any(|(id, name)| self.names.get(id) != Some(name))
+            {
+                return Err("Catalogue or verdict rollback");
+            }
+        }
+        Ok(())
+    }
+
+    fn verdicts(&self) -> Verdicts<'_> {
+        Verdicts::parse(&self.decisions).unwrap()
+    }
+
+    pub fn status(&self, repo: u64, release: &Release) -> &'static str {
+        let Ok(hash) =
+            hex(&release.sha256).and_then(|x| x.try_into().map_err(|_| "Invalid digest"))
+        else {
+            return "Not reviewed";
+        };
+        let verdicts = self.verdicts();
+        if verdicts.blocks(Some(repo), &hash) {
+            "Revoked"
+        } else if verdicts.reviewed(repo, &hash) {
+            "Reviewed"
+        } else {
+            "Not reviewed"
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::{
+        rand::SystemRandom,
+        signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
+    };
+    use serde_json::json;
+
+    #[test]
+    fn reads_python_publisher_output() {
+        let doc = Catalogue::verify(
+            include_bytes!("../../../../store/tests/catalogue.json"),
+            &hex(include_str!("../../../../store/tests/signature.hex").trim()).unwrap(),
+            include_str!("../../../../store/tests/index.pub"),
+            include_str!("../../../../store/tests/verdict.pub"),
+        )
+        .unwrap();
+        doc.accept(None, 121).unwrap();
+        let release = &doc.apps[0].releases[0];
+        assert_eq!(release.caps, ["mic", "net"]);
+        assert_eq!(doc.status(100, release), "Not reviewed");
+        assert_eq!(doc.status(200, release), "Revoked");
+    }
+
+    fn encode(data: &[u8]) -> String {
+        data.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn independent_keys_rollback_expiry_and_schema() {
+        let rng = SystemRandom::new();
+        let index = Ed25519KeyPair::from_seed_unchecked(&[13; 32]).unwrap();
+        let key = encode(index.public_key().as_ref());
+        let pk = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let offline =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pk.as_ref(), &rng).unwrap();
+        let vkey = encode(offline.public_key().as_ref());
+        let make = |sequence: u64, floor: u64, revoked: bool| {
+            let mut v = b"VVT1".to_vec();
+            v.extend(floor.to_le_bytes());
+            v.extend([1, 0, revoked as u8, 0]);
+            v.extend(9u64.to_le_bytes());
+            v.extend([17; 32]);
+            if revoked {
+                v.extend(9u64.to_le_bytes());
+                v.extend([0; 32]);
+            }
+            let sig = offline.sign(&rng, &v).unwrap();
+            json!({"schema_version":1,"sequence":sequence,"generated_at":1000,"expires":2000,
+                "apps":[],"names":{},"verdicts":{"body":encode(&v),"signature":encode(sig.as_ref())}})
+        };
+        let check = |doc: serde_json::Value| {
+            let bytes = doc.to_string();
+            Catalogue::verify(
+                bytes.as_bytes(),
+                index.sign(bytes.as_bytes()).as_ref(),
+                &key,
+                &vkey,
+            )
+        };
+        let old = check(make(2, 2, true)).unwrap();
+        assert!(old.accept(None, 1999).is_ok());
+        assert!(old.stale(2000));
+        assert!(old.accept(None, 2001).is_err());
+        for doc in [
+            make(1, 3, true),
+            make(3, 1, false),
+            make(3, 2, false),
+            make(3, 3, false),
+        ] {
+            assert!(check(doc).unwrap().accept(Some(&old), 1500).is_err());
+        }
+        assert!(check(make(3, 3, true))
+            .unwrap()
+            .accept(Some(&old), 1500)
+            .is_ok());
+        let mut bad = make(4, 4, true);
+        bad["schema_version"] = json!(2);
+        assert!(check(bad).is_err());
+        let mut bad = make(4, 4, true);
+        bad["verdicts"]["signature"] = json!("00");
+        assert!(check(bad).is_err());
+        assert!(Catalogue::verify(b"{}", &[0; 64], &key, &vkey).is_err());
+        let release = Release {
+            tag: "v1".into(),
+            asset: "demo.elf".into(),
+            url: String::new(),
+            size: 3,
+            sha256: "11".repeat(32),
+            caps: vec![],
+            why: String::new(),
+        };
+        let clean = check(make(1, 1, false)).unwrap();
+        assert_eq!(clean.status(9, &release), "Reviewed");
+        assert_eq!(clean.status(8, &release), "Not reviewed");
+        assert_eq!(old.status(9, &release), "Revoked");
+    }
+}

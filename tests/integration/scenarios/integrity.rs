@@ -1172,3 +1172,44 @@ fn local_origin_survives_restart_and_usb_cannot_skip_growth_approval() {
     assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", size, &[], 0), Ok(true));
     assert_eq!(app(&w, "demo"), Some(b"local2".to_vec()));
 }
+
+#[test]
+fn offline_revocations_survive_replay_failed_persistence_and_a_reboot_without_store() {
+    use crate::open::sha256;
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let raw = bundled(b"withdrawn");
+    let hash = sha256(&raw);
+    let verdicts = |seq: u64, blocked: bool| {
+        let mut v = b"VVT1".to_vec();
+        v.extend(seq.to_le_bytes());
+        v.extend([0, 0, if blocked { 2 } else { 0 }, 0]);
+        if blocked {
+            v.extend(0u64.to_le_bytes());
+            v.extend(hash);
+            v.extend(7u64.to_le_bytes());
+            v.extend([0;32]);
+        }
+        v
+    };
+    // Only the cryptographic edge is a fake. The companion ring tests
+    // exercise valid and invalid signatures with independent test keys.
+    let check = |_: &[u8], s: &[u8]| s == b"signed";
+    assert!(store.accept_verdicts(&mut Io, &verdicts(1, true), b"bad", check).is_err());
+    let update = verdicts(2, true);
+    assert!(store.accept_verdicts(&mut Cut::new(0, false), &update, b"signed", check).is_err());
+    assert_eq!(store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut raw.clone()), Err("release revoked"));
+    store.accept_verdicts(&mut Io, &update, b"signed", check).unwrap();
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    for seq in [1,2,3] {
+        assert_eq!(store.accept_verdicts(&mut Io, &verdicts(seq, false), b"signed", check), Err("verdict rollback"));
+    }
+    assert_eq!(store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut raw.clone()), Err("release revoked"));
+    let other = bundled(b"another");
+    store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &other, 0).unwrap();
+    assert_eq!(store.finish_github(&mut w.rt.fs, &mut Io, "demo", other.len() as u32, sha256(&other), 42, 7, sha256(&other), 0), Err("release revoked"));
+    store.accept_verdicts(&mut Io, &verdicts(3, true), b"signed", check).unwrap();
+    store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut other.clone()).unwrap();
+}
