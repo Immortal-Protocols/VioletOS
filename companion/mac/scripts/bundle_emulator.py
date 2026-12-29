@@ -30,7 +30,6 @@ from collections.abc import Iterable
 import argparse
 import concurrent.futures
 import fcntl
-import hashlib
 import json
 import os
 import re

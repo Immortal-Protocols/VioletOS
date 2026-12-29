@@ -1,6 +1,6 @@
 """Collect real target ELF objects after the Turnip compile into a static archive."""
 from pathlib import Path
-import subprocess,json,os,argparse
+import subprocess,json,argparse
 ROOT=Path(__file__).resolve().parents[3];parser=argparse.ArgumentParser();parser.add_argument('--out',type=Path,default=ROOT/'build/vulkan-cross');options=parser.parse_args();out=options.out.resolve();build=out/'mbuild';llvm=Path.home()/'Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin';ninja=ROOT/'build/turnip-tools/.venv/bin/ninja'
 target='src/freedreno/vulkan/libvulkan_freedreno.so'
 inputs=subprocess.check_output([ninja,'-C',build,'-t','inputs',target],text=True).splitlines()

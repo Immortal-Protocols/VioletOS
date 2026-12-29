@@ -14,13 +14,11 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
-import hashlib
 import json
 import os
 import platform
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tarfile
