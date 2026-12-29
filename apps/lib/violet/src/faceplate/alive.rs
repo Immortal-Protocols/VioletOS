@@ -85,6 +85,7 @@ impl Answer {
         let (least, most_px) = (px - (GIVES + FAR) * r / OF * SCALE - 1.0, px + most(r) * SCALE + 1.0);
         // light on a dark key, and a shadow on a white one
         let (light, much) = if fill >> 8 & 255 < 0x80 { (0xFFFF_FFFF, LIGHT) } else { (0xFF00_0000, 0.7 * LIGHT) };
+        let alpha = if fill >> 24 == 0xFE { 0xFE00_0000 } else { 0xFF00_0000 };
         let much = much * self.down.clamp(0.0, 1.0);
         let within = |v: f32| v.clamp(-r, r) * SCALE;
         let spot = (mx + within(self.from.0 - at.0 + 0.7 * self.way.0), my + within(self.from.1 - at.1 + 0.7 * self.way.1));
@@ -105,7 +106,7 @@ impl Answer {
                     // (all of it in the middle, half of it not quite half way out, and nothing at the end)
                     let t = (x as f32 + 0.5 - spot.0).hypot(y as f32 + 0.5 - spot.1) / reach;
                     let lit = if t < 0.45 { 1.0 - t / 0.9 } else { (0.5 * (1.0 - t) / 0.55).max(0.0) };
-                    cv.blend8(x, y, if lit * much > 0.002 { crate::mix(fill, light, lit * much) | 0xFF00_0000 } else { fill }, own);
+                    cv.blend8(x, y, if lit * much > 0.002 { (crate::mix(fill, light, lit * much) & 0x00FF_FFFF) | alpha } else { fill }, own);
                 }
             }
         }

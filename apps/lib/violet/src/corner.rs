@@ -121,7 +121,9 @@ impl Cut {
         }
         let row = &self.bend.cover[j as usize * self.bend.side..(j as usize + 1) * self.bend.side];
         let inside = row.iter().take_while(|&&a| a == 255).count() as i32;
-        (self.r.x0 + s - inside, self.r.x1 - s + inside)
+        let a = self.r.x0 + s - inside;
+        let b = self.r.x1 - s + inside;
+        (a, b.max(a))
     }
 }
 
@@ -147,10 +149,11 @@ impl Canvas {
                 line[b.side - 1 - i] = a;
                 line[b.side + i] = a;
             }
+            let overlap = (2 * s - r.width()).max(0) as usize;
             for y in [r.y0 + s - 1 - j, r.y1 - s + j] {
                 self.blend_row(r.x0, y, &line[..b.side], c);
                 self.fill_over(Rect::new(r.x0 + s, y, r.x1 - s, y + 1), c);
-                self.blend_row(r.x1 - s, y, &line[b.side..], c);
+                self.blend_row(r.x1 - s + overlap as i32, y, &line[b.side + overlap..], c);
                 if r.y1 - s + j == r.y0 + s - 1 - j {
                     break;
                 }

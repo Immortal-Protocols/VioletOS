@@ -68,7 +68,8 @@ impl App {
         // (one that is paired goes up to the others: it is the same row there)
         out.extend(m.nearby.iter().map(|n| {
             let row = Row::new(n.name.clone()).key(format!("device {}{}", n.addr, if n.audio { "/audio" } else { "" })).sign(sign(&n.name, false));
-            Piece::Row(if m.pairing.as_deref() == Some(n.addr.as_str()) { row.end(End::Going) } else { row.end(End::Pill("Pair")).act(Act::Pair(n.addr.clone(), n.audio)) })
+            let going = if n.audio { m.connecting.as_deref() } else { m.pairing.as_deref() } == Some(n.addr.as_str());
+            Piece::Row(if going { row.end(End::Going) } else { row.end(End::Pill("Pair")).act(Act::Pair(n.addr.clone(), n.audio)) })
         }));
         if m.nearby.is_empty() {
             out.push(note("What you want to pair has to be ready for it."));
