@@ -27,6 +27,7 @@ struct ReportProblemButton: View {
             openWindow(id: "problem-report")
         }
         .buttonStyle(.link)
+        .help("Open a local check for \(area.rawValue) \(area.operation ?? "")")
         .accessibilityLabel("Inspect and report a problem with \(area.rawValue)")
     }
 }
@@ -233,6 +234,9 @@ struct ProblemReportView: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "ips") ?? .data]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        // Never leave the prior file in the preview when a replacement is invalid.
+        report.crash = nil
+        report.includeFrames = false
         notice = "Choose a Violet Agent .ips crash report up to 4 MB."
         guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
               let file = try? FileHandle(forReadingFrom: url) else { return }

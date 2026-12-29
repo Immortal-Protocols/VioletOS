@@ -1051,6 +1051,11 @@ fn report_on_system_is_local_details_are_separate_and_clear_asks_first() {
     rest(&mut rooms, &st);
     assert_eq!(rooms.page(), Page::ProblemDetails);
     shot(&still_frame(&rooms, &st), "report-details");
+    let memory = Status { incident: Some("V1-M01".into()), ..st.clone() };
+    let mut check = at("problems", &memory);
+    tap(&mut check, &memory, |a| *a == Act::Open(Page::Memory));
+    rest(&mut check, &memory);
+    assert_eq!(check.page(), Page::Memory);
     for yes in [false, true] {
         let mut rooms = at("problems", &st);
         assert_eq!(tap(&mut rooms, &st, |a| *a == Act::AskClearIncident), None);

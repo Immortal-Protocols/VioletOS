@@ -212,7 +212,9 @@ struct ProblemReport {
     var crash: Crash?
     static let noteLimit = 4000
     var notes = ""
-    var includeBuild = true
+    var includeBuild = true {
+        didSet { if !includeBuild { includeFrames = false } }
+    }
     var includeFrames = false
     var destination: Destination = .local {
         didSet { if destination != .email { includeFrames = false; includePhone = false } }

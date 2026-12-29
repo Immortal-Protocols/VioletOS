@@ -35,6 +35,7 @@ enum ProblemReportHost {
         precondition(!report.body(currentBuild: nil).contains("0x"))
         report.includeFrames = true
         report.includeBuild = false
+        precondition(!report.includeFrames)
         precondition(!report.body(currentBuild: nil).contains("Image:") && !report.body(currentBuild: nil).contains("0x"))
         report.area = .phone
         report.code = .memory

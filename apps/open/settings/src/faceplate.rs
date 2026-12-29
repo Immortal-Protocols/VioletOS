@@ -475,6 +475,19 @@ fn vpn_rows(st: &Status) -> Vec<(Row, Act)> {
     rows
 }
 
+// Let the user inspect an existing local page. These actions never start an
+// update, quit an app or change permissions.
+fn problem_step(code: &str) -> Option<(&'static str, &'static str, Act)> {
+    match code {
+        "V1-M01" => Some(("Check memory", "box", Act::Open(Page::Memory))),
+        "V1-S01" | "V1-S02" | "V1-S03" | "V1-B01" | "V1-R01" =>
+            Some(("Review system version", "download", Act::System(Section::Updates))),
+        "V1-A04" | "V1-A06" | "V1-A11" | "V1-A00" | "V1-P01" =>
+            Some(("Review applications", "grid", Act::Open(Page::Apps))),
+        _ => None,
+    }
+}
+
 fn page(page: Page, st: &Status) -> Vec<Part> {
     let s = &fp::look().settings;
     let nav = |label: &str, icon: &'static str, value: String, to: Act| (Row::new(label).icon(icon).value(value).trail(Trail::Chevron), to);
@@ -741,11 +754,15 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         }
         Page::Problems => {
             let (code, tip) = pages::problem(st.incident.as_deref());
+            let mut checks = vec![nav("Technical details", "info", String::new(), Act::Open(Page::ProblemDetails))];
+            if let Some((name, icon, act)) = problem_step(code) {
+                checks.push(nav(name, icon, String::new(), act));
+            }
             let mut out = vec![
                 rows(None, vec![info("Latest code", code), info("Occurrences", &st.repeats.to_string()), info("Device", &device_name())]),
                 Part::Note(tip),
                 Part::Note("Only the code and count can survive a restart. Nothing is sent automatically."),
-                rows(None, vec![nav("Technical details", "info", String::new(), Act::Open(Page::ProblemDetails))]),
+                rows(None, checks),
                 rows(Some("Report from another device"), vec![info("Private email", "bugs@tellviolet.com")]),
                 Part::Note("For a public report, open Issues in Immortal-Protocols/VioletOS on GitHub. On Mac, choose Report a Problem from the Help menu in Violet Agent."),
                 Part::Note("Include the code and steps. Leave out private information, passwords and logs."),
@@ -4894,6 +4911,14 @@ mod tests {
         menu.draw(&mut cv, &st, &Fonts::faceplate());
         st.consents = None;
         assert!(matches!(page(Page::Privacy, &st).as_slice(), [Part::Note(_)]));
+    }
+
+    #[test]
+    fn troubleshooting_opens_local_views_without_mutating_the_phone() {
+        assert!(matches!(problem_step("V1-M01"), Some((_, _, Act::Open(Page::Memory)))));
+        assert!(matches!(problem_step("V1-A04"), Some((_, _, Act::Open(Page::Apps)))));
+        assert!(matches!(problem_step("V1-S03"), Some((_, _, Act::System(Section::Updates)))));
+        assert!(problem_step("unexpected command").is_none());
     }
 
     #[test]

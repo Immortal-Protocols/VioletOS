@@ -775,8 +775,11 @@ fn problems(st: &Status) -> Vec<P> {
     if st.repeats > 1 {
         out.push(Piece::Row(Row::new("Occurrences").value(st.repeats.to_string())));
     }
+    out.push(leads(title(Page::ProblemDetails), "", Act::Open(Page::ProblemDetails)));
+    if let Some((name, _, act)) = super::problem_step(code) {
+        out.push(leads(name, "", act));
+    }
     out.extend([
-        leads(title(Page::ProblemDetails), "", Act::Open(Page::ProblemDetails)),
         note("Only the code and count can survive a restart. Nothing is sent automatically."),
         label("Report from another device"),
         Piece::Row(Row::new("Private email").value("bugs@tellviolet.com")),
