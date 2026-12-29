@@ -262,6 +262,36 @@ fn an_app_store_an_earlier_build_wrote_is_taken_once_and_sealed() {
 }
 
 #[test]
+fn retained_legacy_apps_report_reinstall_and_replace_without_losing_data() {
+    let mut w = phone();
+    let old = program("legacy original");
+    assert!(Io.write(8, &old) && Io.write(0, &untagged(3, &[("old", 8, &old)])) && Io.flush());
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let line = store.list().lines().find(|l| l.starts_with("old\t")).unwrap().to_string();
+    assert_eq!(line.split('\t').last(), Some("reinstall"));
+    assert!(app(&w, "old").is_none());
+    assert!(store.twin_bundle("old", &w.rt.fs).is_none());
+    assert!(!String::from_utf8_lossy(w.rt.fs.contents(appstore::TITLES).unwrap()).lines()
+        .any(|l| l.split('\t').next() == Some("old")));
+    *w.rt.fs.writable("/data/old.state", true, true, 0).unwrap() = b"score=8".to_vec();
+
+    // Removal and undo keep the record and its format, without making it runnable.
+    assert!(store.keep("old").is_some());
+    store.remove(&mut w.rt.fs, &mut Io, "old").unwrap();
+    store.bring_back(&mut w.rt.fs, &mut Io, "old").unwrap();
+    assert!(store.list().lines().any(|l| l.starts_with("old\t") && l.ends_with("\treinstall")));
+    assert!(app(&w, "old").is_none());
+
+    // A normal same-name bundle install replaces the executable and clears the flag.
+    let next = program("bundled replacement");
+    install(&mut w, &mut store, "old", &next);
+    assert_eq!(app(&w, "old"), Some(next));
+    assert!(store.twin_bundle("old", &w.rt.fs).is_some());
+    assert!(store.list().lines().any(|l| l.starts_with("old\t") && !l.ends_with("\treinstall")));
+    assert_eq!(w.rt.fs.contents("/data/old.state"), Some(&b"score=8"[..]));
+}
+
+#[test]
 fn data_metadata_put_back_from_an_earlier_boot_keeps_the_phone_locked() {
     let w = phone();
     assert_eq!(crate::storage::seal_event(), Some(SealEvent::First));

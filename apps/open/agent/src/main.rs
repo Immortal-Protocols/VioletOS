@@ -1262,16 +1262,7 @@ impl Agent {
             }
             // The installed apps and the room left, for the Mac to list or free space.
             "apps" => {
-                let mut apps = Vec::new();
-                let mut free = 0u64;
-                for line in violet::sys("installed").lines() {
-                    let f: Vec<&str> = line.split('\t').collect();
-                    match f.as_slice() {
-                        [".free", n, ..] => free = n.parse().unwrap_or(0),
-                        [name, n, title, ..] => apps.push(json!({"name": name, "bytes": n.parse::<u64>().unwrap_or(0), "title": title})),
-                        _ => {}
-                    }
-                }
+                let (apps, free) = installed_inventory(&violet::sys("installed"));
                 self.send_json(json!({"t": "apps", "apps": apps, "free": free, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true}));
             }
             "uninstall" => {
@@ -3465,8 +3456,36 @@ fn agent_focus_lost(a: &mut Agent) {
     a.sync_wakelock();
 }
 
+/// Preserve the store's distinction between mounted apps and retained old formats.
+fn installed_inventory(text: &str) -> (Vec<Value>, u64) {
+    let mut apps = Vec::new();
+    let mut free = 0;
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.as_slice() {
+            [".free", n, ..] => free = n.parse().unwrap_or(0),
+            [name, n, title, rest @ ..] => apps.push(json!({
+                "name": name, "bytes": n.parse::<u64>().unwrap_or(0), "title": title,
+                "needs_reinstall": rest.contains(&"reinstall")
+            })),
+            _ => {}
+        }
+    }
+    (apps, free)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn installed_inventory_keeps_legacy_records_with_their_reinstall_status() {
+        let (apps, free) = super::installed_inventory("old\t1553\tOld\treinstall\nnew\t4096\tNew\npython\t10000\tPython\tpackage\n.free\t9000\t\n");
+        assert_eq!(free, 9000);
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[0]["name"], "old");
+        assert_eq!(apps[0]["needs_reinstall"], true);
+        assert_eq!(apps[1]["needs_reinstall"], false);
+        assert_eq!(apps[2]["needs_reinstall"], false);
+    }
     use std::sync::{atomic::Ordering, Arc, Mutex};
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};

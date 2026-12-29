@@ -15,6 +15,24 @@ enum YourAppsCatalogHost {
             ("dailyquote", "Daily Quote"),
         ]
 
+        // The phone explicitly reports retained legacy records. They stay listed for recovery,
+        // without being mistaken for a runnable app or inferred from size or Home membership.
+        let retained = PhoneAppCatalog.merge(homeApps: [("new", "New")],
+            installed: [("old", "Old", 1553), ("new", "New", 1911)], running: [],
+            needsReinstall: ["old"])
+        precondition(retained.count == 3)
+        precondition(retained.first { $0.name == "old" }?.needsReinstall == true)
+        precondition(retained.first { $0.name == "new" }?.needsReinstall == nil)
+        let retainedSnapshot = YourAppsCatalog.reconcile(builds: [], inventory: .synced(deviceID: phoneA, apps: retained))
+        precondition(retainedSnapshot.entries.count == 2)
+        precondition(retainedSnapshot.entries.first { $0.appName == "old" }?.needsReinstall == true)
+        precondition(retainedSnapshot.entries.first { $0.appName == "new" }?.needsReinstall == false)
+        let cachedRetained = try JSONDecoder().decode([PhoneApp].self, from: JSONEncoder().encode(retained))
+        precondition(cachedRetained == retained)
+        let oldCache = Data("{\"name\":\"old\",\"title\":\"Old\",\"bytes\":1553,\"builtIn\":false,\"runningOnPhone\":false}".utf8)
+        let decodedOldCache = try JSONDecoder().decode(PhoneApp.self, from: oldCache)
+        precondition(decodedOldCache.needsReinstall == nil)
+
         // 1. Live sync of 17 apps (15 home built-ins + agent + Daily Quote) + internal packages (python, violetfont)
         let syncedPhoneA = PhoneAppCatalog.merge(
             homeApps: builtInHome,

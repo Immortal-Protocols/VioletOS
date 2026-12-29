@@ -233,7 +233,7 @@ enum CoexistingAppsCatalog {
                     origin: emulator.origin,
                     entry: entry,
                     isOfflineCached: snap.isOfflineCached,
-                    canOpen: snap.canOpenOnPhone
+                    canOpen: snap.canOpenOnPhone && !entry.needsReinstall
                 ))
             }
         }
@@ -252,7 +252,7 @@ enum CoexistingAppsCatalog {
                     origin: physical.origin,
                     entry: entry,
                     isOfflineCached: snap.isOfflineCached,
-                    canOpen: snap.canOpenOnPhone
+                    canOpen: snap.canOpenOnPhone && !entry.needsReinstall
                 ))
             }
         }

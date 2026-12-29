@@ -54,12 +54,16 @@ struct BuilderView: View {
                 }
                 BuildPanel(build: build, workspace: builder.sourceWorkspace)
                 if builder.isOfflineCached { Text("Currently offline").foregroundStyle(Violet.inkSoft) }
+                if builder.needsReinstall && build.status == .done {
+                    Text("This app uses an older format. Reinstall it to open it.")
+                        .foregroundStyle(Violet.inkSoft)
+                }
                 StudioActions {
                     switch build.status {
                     case .done:
                         if build.installed, let openOnPhone {
                             Button(action: openOnPhone) {
-                                Label(canOpenOnPhone ? (builder.origin.isEmulator ? "Open in Preview" : "Open on phone") : "\(originLabel) is offline", systemImage: builder.origin.isEmulator ? "play.rectangle" : "iphone")
+                                Label(builder.needsReinstall ? "Reinstall to open" : canOpenOnPhone ? (builder.origin.isEmulator ? "Open in Preview" : "Open on phone") : "\(originLabel) is offline", systemImage: builder.origin.isEmulator ? "play.rectangle" : "iphone")
                             }
                             .buttonStyle(Pill(kind: .dark, height: 40))
                             .disabled(!canOpenOnPhone)

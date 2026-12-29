@@ -6304,6 +6304,7 @@ final class AgentModel: ObservableObject {
         let activeKey = phone?.key
 
         var installedRaw: [(name: String, title: String, bytes: Int)] = []
+        var needsReinstall = Set<String>()
         var freeBytes: Int64?
         var pyInstalled: Bool?
         var homeRaw: [(package: String, label: String)] = []
@@ -6322,7 +6323,7 @@ final class AgentModel: ObservableObject {
                 phoneAppsSyncedLive = false
                 return
             }
-            let merged = PhoneAppCatalog.merge(homeApps: homeRaw, installed: installedRaw, running: [], installedKnown: true)
+            let merged = PhoneAppCatalog.merge(homeApps: homeRaw, installed: installedRaw, running: [], installedKnown: true, needsReinstall: needsReinstall)
             phoneApps = merged
             phoneAppsHasSnapshot = true
             phoneAppsSyncedLive = true
@@ -6341,6 +6342,9 @@ final class AgentModel: ObservableObject {
             handledApps = true
             receivedApps = o["apps"] is [[String: Any]]
             let list = o["apps"] as? [[String: Any]] ?? []
+            needsReinstall = Set(list.compactMap { item in
+                item["needs_reinstall"] as? Bool == true ? item["name"] as? String : nil
+            })
             installedRaw = list.compactMap { item in
                 guard let name = item["name"] as? String else { return nil }
                 return (name, item["title"] as? String ?? name, item["bytes"] as? Int ?? 0)
@@ -6396,6 +6400,10 @@ final class AgentModel: ObservableObject {
         }
         guard let name = PhoneScreenAccess.openPackage(requestedName, apps: phoneApps.map { (name: $0.name, title: $0.title) }) else {
             completion(false, "No unambiguous installed app matches '\(requestedName)'. Use its exact package name.")
+            return
+        }
+        guard phoneApps.first(where: { $0.name == name })?.needsReinstall != true else {
+            completion(false, "This app uses an older format. Reinstall it to open it.")
             return
         }
         guard opens[name] == nil else {

@@ -52,6 +52,7 @@ struct BuilderSummary: Identifiable, Equatable {
     var origin: DeviceOrigin = .emulator
     /// Whether this entry can currently be opened on its owning device.
     var canOpen: Bool = true
+    var needsReinstall: Bool = false
     /// Original un-scoped build/entry ID (for stop/retry on the owning device).
     var rawID: String? = nil
     /// how many times this app was tried since it last built, when this is a build that failed or was stopped
@@ -68,6 +69,7 @@ struct BuilderSummary: Identifiable, Equatable {
     }
 
     var stage: String {
+        if needsReinstall && build.status == .done { return "Needs reinstall" }
         switch build.status {
         case .queued: return "Waiting"
         case .running: return build.activity
@@ -80,6 +82,7 @@ struct BuilderSummary: Identifiable, Equatable {
 
     /// one plain line for the sidebar
     var line: String {
+        if needsReinstall && build.status == .done { return "Reinstall to open" }
         switch build.status {
         case .queued: return "Waiting to start"
         case .running: return "Making it now"
@@ -143,7 +146,7 @@ struct BuilderSummary: Identifiable, Equatable {
                         card.file = YourAppsCatalog.localShareFile(for: matchedApp.name, in: workspace)
                     }
                 }
-                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil,
+                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil, canOpen: !entry.needsReinstall, needsReinstall: entry.needsReinstall,
                                       tries: standing[id]?.tries ?? 1, stands: standing[id]?.ids ?? [id], sourceWorkspace: card.sourceWorkspace ?? workspace)
             case .installed(let app, let file):
                 let card = BuildCardState(
@@ -162,7 +165,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     file: file,
                     deviceID: inventory.deviceID
                 )
-                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached, sourceWorkspace: card.sourceWorkspace ?? workspace)
+                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached, canOpen: !entry.needsReinstall, needsReinstall: entry.needsReinstall, sourceWorkspace: card.sourceWorkspace ?? workspace)
             }
         }
         return (builders, snapshot)
@@ -250,6 +253,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
+                    needsReinstall: item.entry.needsReinstall,
                     rawID: rawID,
                     tries: standing[rawID]?.tries ?? 1,
                     stands: standing[rawID]?.ids ?? [rawID],
@@ -272,6 +276,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
+                    needsReinstall: item.entry.needsReinstall,
                     rawID: item.rawEntryID, sourceWorkspace: card.sourceWorkspace ?? workspace
                 ))
             }

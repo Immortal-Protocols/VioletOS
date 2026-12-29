@@ -2111,7 +2111,7 @@ mod preview {
     fn installed_lines() {
         let _look = violet::faceplate::look::hold_worn();
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
-        let a = pages::parse_installed("dice\t2048\tDice\nbad\nraw\t10\t\npython\t5000000\tPython\tpackage\n.free\t9000\t\n");
+        let a = pages::parse_installed("dice\t2048\tDice\nbad\nraw\t10\t\treinstall\npython\t5000000\tPython\tpackage\n.free\t9000\t\n");
         assert_eq!(a.len(), 2);
         assert_eq!(a[0].title, "Dice");
         assert_eq!(a[1].title, "raw");
