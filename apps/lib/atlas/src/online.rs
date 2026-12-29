@@ -11,7 +11,7 @@ use super::{
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -149,6 +149,22 @@ enum Task {
     Clear,
     Cancel,
 }
+// A parent covers 8 × 8 detailed tiles. Request only parents intersecting
+// the current screen. Their pixels keep the streets visible across fast pans.
+fn overview(tiles: &[Tile]) -> Vec<Tile> {
+    let mut parents = Vec::new();
+    for &Tile(z, x, y) in tiles {
+        if z < 3 {
+            continue;
+        }
+        let parent = Tile(z - 3, x / 8, y / 8);
+        if !parents.contains(&parent) {
+            parents.push(parent)
+        }
+    }
+    parents
+}
+
 struct Part {
     tile: Tile,
     ground: Arc<Ground>,
@@ -181,7 +197,19 @@ struct Memory {
     parts: Vec<Part>,
 }
 impl Memory {
-    fn load(&mut self, source: &mut Source, mut job: Job, current: impl Fn() -> bool) -> Option<Frame> {
+    #[cfg(test)]
+    fn load(&mut self, source: &mut Source, job: Job, current: impl Fn() -> bool) -> Option<Frame> {
+        self.stream(source, job, &current, &|_| false, &mut |_| {})
+    }
+
+    fn stream(
+        &mut self,
+        source: &mut Source,
+        mut job: Job,
+        current: &dyn Fn() -> bool,
+        wanted: &dyn Fn(Tile) -> bool,
+        preview: &mut dyn FnMut(Frame),
+    ) -> Option<Frame> {
         let View {
             origin, tiles, net, ..
         } = job.view;
@@ -205,12 +233,47 @@ impl Memory {
         {
             self.parts.clear()
         }
-        self.parts.retain(|p| tiles.contains(&p.tile));
+        let parents = if job.cam.z < 0.6 && tiles.len() > 1 {
+            overview(&tiles)
+        } else {
+            Vec::new()
+        };
+        let new_area = !parents.is_empty() && !self.parts.iter().any(|p| tiles.contains(&p.tile));
+        self.parts
+            .retain(|p| tiles.contains(&p.tile) || parents.contains(&p.tile));
         let mut bytes = self.parts.iter().map(|p| p.cost).sum::<usize>();
         let mut ground = Ground::default();
         let mut places = vec![];
         let mut seen = std::collections::HashSet::new();
-        for &tile in &tiles {
+        let mut complete = 0;
+        let mut previewed = false;
+        for &tile in parents.iter().chain(&tiles) {
+            let coarse = parents.contains(&tile);
+            if !coarse
+                && new_area
+                && !previewed
+                && !ground.parts.is_empty()
+                && current()
+                && fetching
+            {
+                previewed = true;
+                let base = Arc::new(Ground {
+                    parts: ground.parts.clone(),
+                    ..Ground::default()
+                });
+                let cam = job.cam;
+                if let Some(cache) =
+                    Cache::new(&base, &job.tones, &cam, (cam.x, cam.y, 2400. / cam.z))
+                {
+                    preview(Frame {
+                        ground: base,
+                        cache: Some(cache),
+                        places: vec![],
+                        note: "Overview · Loading detail".into(),
+                        preview: true,
+                    });
+                }
+            }
             if !current() {
                 return None;
             }
@@ -235,7 +298,10 @@ impl Memory {
                     else {
                         continue;
                     };
-                    if !current() {
+                    // A change of viewport invalidates a frame, but a response
+                    // still in the latest view can be reused. Cancel clears
+                    // the wanted set before advancing the generation.
+                    if !current() && !wanted(tile) {
                         return None;
                     }
                     let Some(scene) = vector::decode(tile, &response.body) else {
@@ -251,14 +317,18 @@ impl Memory {
                 } else {
                     continue;
                 };
-                let piece = Ground::of(&scene, origin);
+                let mut piece = Ground::of(&scene, origin);
+                if coarse {
+                    piece.labels = Vec::new();
+                    piece.roads.retain(|f| f.class >= 2);
+                }
                 let cost = cost(&piece)
                     + scene
                         .places
                         .iter()
                         .map(|p| 128 + p.kind.len() + p.name.len())
                         .sum::<usize>();
-                if bytes + cost > 8 << 20 {
+                if bytes + cost > 8 << 20 || (coarse && cost > 2 << 20) {
                     source.detail = "Detail limited";
                     continue;
                 }
@@ -280,6 +350,10 @@ impl Memory {
                     .parts
                     .push((tile.bounds(origin), part.ground.clone()));
             }
+            if coarse {
+                continue;
+            }
+            complete += 1;
             for p in &part.places {
                 if places.len() >= 1024 {
                     break;
@@ -292,7 +366,7 @@ impl Memory {
         if !current() {
             return None;
         }
-        if fetching && self.parts.len() < tiles.len() {
+        if fetching && complete < tiles.len() {
             if let Some(other) = source
                 .store
                 .best(&tiles)
@@ -301,7 +375,7 @@ impl Memory {
                 job.view.tiles = tiles;
                 let mut saved = job;
                 saved.view.net = false;
-                let mut f = self.load(source, saved, current)?;
+                let mut f = self.stream(source, saved, current, wanted, preview)?;
                 f.note = format!("Saved coverage  {}", other.get(..8).unwrap_or(""));
                 return Some(f);
             }
@@ -317,7 +391,7 @@ impl Memory {
             "Outside map bounds"
         } else if !source.detail.is_empty() {
             source.detail
-        } else if self.parts.len() < tiles.len() {
+        } else if complete < tiles.len() {
             if self.parts.is_empty() {
                 "No saved coverage"
             } else {
@@ -345,6 +419,7 @@ struct Worker {
     send: mpsc::Sender<(usize, Task)>,
     receive: mpsc::Receiver<(usize, Frame)>,
     generation: Arc<AtomicUsize>,
+    wanted: Arc<Mutex<Vec<Tile>>>,
     used: Arc<AtomicUsize>,
 }
 impl Worker {
@@ -353,6 +428,8 @@ impl Worker {
         let (done, receive) = mpsc::sync_channel(1);
         let generation = Arc::new(AtomicUsize::new(0));
         let seq = generation.clone();
+        let wanted = Arc::new(Mutex::new(Vec::<Tile>::new()));
+        let latest = wanted.clone();
         let used = Arc::new(AtomicUsize::new(0));
         let counter = used.clone();
         std::thread::Builder::new()
@@ -389,20 +466,17 @@ impl Worker {
                         }
                         Task::Cancel => mem = Memory::default(),
                         Task::Load(job) if current() => {
-                            // Cold start: show the centre without waiting for the
-                            // rest of the viewport. Never replace a warm pan with
-                            // just one tile, or build a new layer per response.
-                            if job.view.net && job.view.tiles.len() > 1 && mem.parts.is_empty() {
-                                let mut centre = job.clone();
-                                centre.view.tiles.truncate(1);
-                                if let Some(mut f) = mem.load(&mut source, centre, current) {
-                                    if current() && !f.ground.is_empty() {
-                                        f.preview = true;
-                                        let _ = done.try_send((id, f));
+                            let result = mem.stream(
+                                &mut source,
+                                job,
+                                &current,
+                                &|tile| latest.lock().unwrap().contains(&tile),
+                                &mut |frame| {
+                                    if current() {
+                                        let _ = done.try_send((id, frame));
                                     }
-                                }
-                            }
-                            let result = mem.load(&mut source, job, current);
+                                },
+                            );
                             counter.store(source.used, SeqCst);
                             if let Some(frame) = result.filter(|_| current()) {
                                 if done.send((id, frame)).is_err() {
@@ -419,16 +493,29 @@ impl Worker {
             send,
             receive,
             generation,
+            wanted,
             used,
         })
     }
     fn submit(&self, task: Task) {
+        let tiles = match &task {
+            Task::Load(job) if job.view.net => {
+                let mut v = job.view.tiles.clone();
+                if job.cam.z < 0.6 && v.len() > 1 {
+                    v.extend(overview(&v))
+                }
+                v
+            }
+            _ => vec![],
+        };
+        *self.wanted.lock().unwrap() = tiles;
         let id = self.generation.fetch_add(1, SeqCst) + 1;
         let _ = self.send.send((id, task));
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.wanted.lock().unwrap().clear();
         self.generation.fetch_add(1, SeqCst);
     }
 }
@@ -550,6 +637,14 @@ mod tests {
     }
 
     #[test]
+    fn neighbouring_views_share_the_same_overview() {
+        let t = Tile(14, 8414, 5384);
+        let next = Tile(14, 8415, 5384);
+        assert_eq!(overview(&[t, next]), vec![Tile(11, 1051, 673)]);
+        assert_eq!(overview(&[t]), overview(&[next]));
+    }
+
+    #[test]
     fn foreground_cache_no_network_and_stale_generation() {
         let _lock = crate::worn();
         wear(settings_from(&[]));
@@ -595,6 +690,43 @@ mod tests {
             .unwrap();
         assert!(saved.note.contains("Saved"));
         assert_eq!(saved.ground.parts.len(), 1);
+        // Change the camera while the first detail response is in flight.
+        // Only the parent may be published. Keep the overlapping response
+        // for the next view without repeating its network request.
+        source.fetch = |_, n| {
+            fixture(
+                "https://tiles.openfreemap.org/planet/20261227_test/14/8415/5384.pbf",
+                n,
+            )
+        };
+        let mut sweep = job(true);
+        sweep.view.tiles = vec![Tile(14, 8414, 5384), Tile(14, 8415, 5384)];
+        let mut mem = Memory::default();
+        let previews = std::cell::Cell::new(0);
+        let checks = std::cell::Cell::new(0);
+        let result = mem.stream(
+            &mut source,
+            sweep.clone(),
+            &|| {
+                if previews.get() == 0 {
+                    return true;
+                }
+                checks.set(checks.get() + 1);
+                checks.get() <= 2
+            },
+            &|t| t == Tile(14, 8414, 5384),
+            &mut |f| {
+                assert!(f.preview);
+                assert_eq!(f.ground.parts.len(), 1);
+                previews.set(previews.get() + 1);
+            },
+        );
+        assert!(result.is_none());
+        assert_eq!(previews.get(), 1);
+        assert!(mem.parts.iter().any(|p| p.tile == Tile(14, 8414, 5384)));
+        source.fetch = |_, _| panic!("repeated request");
+        let complete = mem.load(&mut source, sweep, || true).unwrap();
+        assert_eq!(complete.ground.parts.len(), 3);
         source.used = CAP;
         assert!(source.get(BASE, 100).is_none());
         assert!(source.store.clear());

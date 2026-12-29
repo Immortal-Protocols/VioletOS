@@ -20,6 +20,9 @@ panic = "abort"
 [profile.release.package.violet]
 opt-level = 3
 
+[profile.release.package.atlas]
+opt-level = 3
+
 [profile.release.package.home]
 opt-level = 3
 
