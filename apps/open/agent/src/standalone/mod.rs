@@ -2,6 +2,10 @@
 //! Nothing here changes the phone's existing Mac pairing or forwards a queued request.
 mod auth;
 mod app_model;
+mod recovery;
+pub(crate) fn recover_startup(token: &crate::llm::StartupRecovery) {
+    recovery::run(token, std::path::Path::new("/data/agent.projects"));
+}
 mod history;
 mod native;
 mod projects;

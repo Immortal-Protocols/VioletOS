@@ -16,9 +16,9 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 #[path = "llm_owner.rs"]
 mod owner;
-pub(crate) use owner::{writer_guard, Owner, WriterGuard};
+pub(crate) use owner::{writer_guard, Owner, StartupRecovery, WriterGuard};
 #[cfg(test)]
-pub(crate) use owner::test_owner;
+pub(crate) use owner::{test_owner, startup_fixture};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 

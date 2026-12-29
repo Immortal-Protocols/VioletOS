@@ -148,7 +148,7 @@ pub fn head(repo: &Path) -> Result<Option<String>> {
         Err(_) => Err("Couldn’t read project history."),
     }
 }
-fn commit_parts(repo: &Path, id: &str) -> Result<(String, Option<String>)> {
+pub(super) fn commit_parts(repo: &Path, id: &str) -> Result<(String, Option<String>)> {
     let b = read_object(repo, id, "commit")?;
     let c = std::str::from_utf8(&b).map_err(|_| "Invalid history commit.")?;
     let mut lines = c.lines();
