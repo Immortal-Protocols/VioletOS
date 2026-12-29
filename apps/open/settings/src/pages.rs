@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use violet::CITIES;
 /// (the toolkit reads them, for My Violet as well)
-pub use violet::phone::{drain as parse_drain, mac as parse_mac, plain, size, Room};
+pub use violet::phone::{drain as parse_drain, plain, size, Room};
 
 /// The pages Settings draws outside the Faceplate menu: they hold devices of their own.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -321,9 +321,6 @@ pub struct Status {
     pub memory: Option<super::memory::Report>,
     /// Who was turned on again here and will be asked the next time: the application, and for what.
     pub asks: Vec<(String, &'static str)>,
-    /// What the agent says of the Mac it is paired with: its name, and whether they talk now.
-    pub mac: String,
-    pub mac_here: bool,
     /// The model that answers, by the name the agent shows, and the list it can be chosen from.
     pub model: String,
     pub models: Vec<Models>,

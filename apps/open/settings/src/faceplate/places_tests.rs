@@ -276,8 +276,8 @@ fn a_page_is_rows() {
     studio(false);
     let st = full();
     let on = |p: Page| words(&page(p, &st, &Seen::default()));
-    assert_eq!(on(Page::Agent), ["MacBook Pro: Connected", "[She may]", "See the screen", "Listen through the microphone", "Look through the camera", "Install apps when they are ready", "Speak replies to Mac messages", "[Call her]", "Hold the side key", "Swipe in from the right edge", "Model: GPT-6.2 Sol"]);
-    assert_eq!((heading(Page::Mac, &st, &Seen::default()).as_str(), on(Page::Mac)), ("MacBook Pro", vec!["Pair another Mac".to_string(), "Unpair this Mac".into()]));
+    assert_eq!(on(Page::Agent), ["Your Mac: Paired", "[She may]", "See the screen", "Listen through the microphone", "Look through the camera", "Install apps when they are ready", "Speak replies to Mac messages", "[Call her]", "Hold the side key", "Swipe in from the right edge", "Model: GPT-6.2 Sol"]);
+    assert_eq!((heading(Page::Mac, &st, &Seen::default()).as_str(), on(Page::Mac)), ("Your Mac", vec!["Pair another Mac".to_string(), "Unpair this Mac".into()]));
     assert_eq!(on(Page::Model), ["Violet", "GPT-6.2 Sol", "GPT-6.1 Terra", "Thinking"]);
     assert_eq!(on(Page::Cellular), ["Mobile data", "[Connected]", "Violet Mobile", "Test the connection", CALLS]);
     assert_eq!(on(Page::Display), ["Brightness", "Night light", "Reduce motion", "[Text size]"]);

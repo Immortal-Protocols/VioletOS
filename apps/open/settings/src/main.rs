@@ -176,7 +176,6 @@ fn status(mut history: battery::History) -> Status {
     out.night = pages::Night::of(&violet::sys("night"), &get("nightLight"), &get("nightWhen"), &get("nightHours"), out.clock_set.then(|| pages::minute_of_day(out.minute, out.city)).flatten(), out.all_day);
     out.tongues = violet::keyboard::tongue::on().iter().map(|t| t.id).collect();
     out.boards = [&boards::KEYS[..], &boards::MORE].iter().flat_map(|all| boards::here(all)).collect();
-    (out.mac, out.mac_here) = pages::parse_mac(&violet::sys("get agent.mac"));
     out.model = pages::plain(&violet::sys("get agent.model"));
     out.models = std::fs::read_to_string("/tmp/.agent-models.json").map(|t| pages::parse_models(&t)).unwrap_or_default();
     out.meter_allowed = violet::fields(&violet::sys("meter")).get("allowed").map(|s| s == "1");
@@ -1600,7 +1599,7 @@ mod swipe_back {
             let pages: [(&str, Open); 3] = [("lock", |a| a.go(Section::Fingerprint)), ("agent", |a| assert!(a.menu.show("agent", &Status::default()))), ("time", |a| assert!(a.menu.show("time", &Status::default())))];
             for (name, open) in pages {
                 let mut app = app();
-                app.status = Status { agent_paired: true, mac: "MacBook Pro".into(), ..Status::default() };
+                app.status = Status { agent_paired: true, ..Status::default() };
                 let (mut c, mut p) = (Canvas::new(violet::W, violet::H), Pages::new(app.section));
                 app.draw(&mut c, &fonts);
                 let start = Instant::now();
@@ -1666,11 +1665,11 @@ mod swipe_back {
         let fonts = Fonts::faceplate();
         let model = |id: &str, on: bool| pages::Model { id: id.into(), name: id.into(), line: String::new(), on, can: true, title: String::new(), ask: String::new() };
         type Change = fn(&mut App);
-        let changes: [(&str, Change); 3] = [("model", |a| pages::choose(&mut a.status.models, "Terra")), ("mac", |a| a.status.agent_paired = false), ("mac", |a| a.status.mac = "Mac mini".into())];
+        let changes: [(&str, Change); 3] = [("model", |a| pages::choose(&mut a.status.models, "Terra")), ("mac", |a| a.status.agent_paired = false), ("mac", |a| a.status.model = "Terra".into())];
         // (with the page, and while it goes already)
         for (n, (over, change), late) in changes.into_iter().enumerate().flat_map(|(n, c)| [(n, c, false), (n, c, true)]) {
             let mut app = app();
-            app.status = Status { agent_paired: true, mac: "MacBook Pro".into(), model: "Sol".into(), models: vec![pages::Models { label: "ChatGPT".into(), rows: vec![model("Sol", true), model("Terra", false)] }], ..Status::default() };
+            app.status = Status { agent_paired: true, model: "Sol".into(), models: vec![pages::Models { label: "ChatGPT".into(), rows: vec![model("Sol", true), model("Terra", false)] }], ..Status::default() };
             let st = app.status.clone();
             assert!(app.menu.show("agent", &st));
             let (mut c, mut p, start) = (Canvas::new(violet::W, violet::H), Pages::new(app.section), Instant::now());

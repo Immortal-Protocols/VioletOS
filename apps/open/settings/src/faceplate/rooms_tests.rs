@@ -55,8 +55,6 @@ pub fn full() -> Status {
         fp_unlock: true,
         agent_paired: true,
         screen_pair_ready: true,
-        mac: "MacBook Pro".into(),
-        mac_here: true,
         model: "GPT-6.2 Sol".into(),
         relay_at: "relay.violet".into(),
         usb_here: true,
@@ -154,7 +152,6 @@ fn every_page_can_be_drawn() {
 pub fn busy() -> Status {
     let mut st = full();
     st.wifi = "A network with a name that is as long as one can be".into();
-    st.mac = "Studio Mac on the third floor by the window".into();
     st.model = "GPT-6.2 Sol extra long".into();
     st.frozen = vec!["rounds".into()];
     st.newest = Some(23);

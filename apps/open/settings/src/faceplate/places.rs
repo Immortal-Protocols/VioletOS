@@ -99,7 +99,7 @@ pub fn heading(page: Page, st: &Status, seen: &Seen) -> String {
     match page {
         Page::App => titled(st, &seen.about),
         Page::May => pages::power_words(&seen.about).0.into(),
-        Page::Mac => mac(st).into(),
+        Page::Mac => "Your Mac".into(),
         page => title(page).into(),
     }
 }
@@ -293,11 +293,10 @@ fn volume_says(st: &Status) -> String {
     }
 }
 fn violet_says(st: &Status) -> String {
-    let mac = if st.mac.is_empty() { "Paired" } else { &st.mac };
     match (st.agent_paired, st.model.as_str()) {
         (false, _) => "No Mac".into(),
-        (_, "") => mac.into(),
-        (_, model) => format!("{mac}, {model}"),
+        (_, "") => "Paired".into(),
+        (_, model) => format!("Paired, {model}"),
     }
 }
 fn lock_says(st: &Status) -> String {
@@ -473,7 +472,7 @@ fn agent(st: &Status) -> Vec<P> {
         return [key("Pair a Mac", Front::None, Fill::Full, Act::AgentAt("pair")), note("Violet works on your Mac.")].into_iter().chain(calls()).collect();
     }
     let mut out = vec![
-        Piece::Row(Row::new(mac(st)).key("mac").value(if st.mac_here { "Connected" } else { "Not connected" }).leads(Act::Open(Page::Mac))),
+        Piece::Row(Row::new("Your Mac").key("mac").value("Paired").leads(Act::Open(Page::Mac))),
         label("She may"),
         Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).off(!st.screen_pair_ready).act(Act::ScreenAccess(!st.screen_access))),
     ];
@@ -490,9 +489,6 @@ fn agent(st: &Status) -> Vec<P> {
     let now = if st.model.is_empty() { "On your Mac" } else { &st.model };
     out.extend([Piece::Gap, leads(title(Page::Model), now, if st.models.is_empty() { Act::AgentAt("model") } else { Act::Open(Page::Model) })]);
     out
-}
-fn mac(st: &Status) -> &str {
-    if st.mac.is_empty() { "Your Mac" } else { &st.mac }
 }
 /// Who answers, of those one can have, and how long it thinks.
 fn models(st: &Status) -> Vec<P> {
