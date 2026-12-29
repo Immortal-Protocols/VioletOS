@@ -63,3 +63,46 @@ Violet service packages. It needs Xcode tools for Mac or llvm-symbolizer for
 ARM. For raw supervisor records first distinguish VM fault PCs from stalls,
 data addresses and packed process-manager panic candidates. Never feed a
 runtime address from a relocated open app to the fixed-address decoder.
+
+## Remaining work and acceptance checks
+
+The critical path is a build identity that survives installation, matching
+symbols that survive the build machine, then a way to collect just enough
+evidence to look up a location. Keep self-inspection available without an
+account, a network or a working companion.
+
+- [ ] **Release engineering** — Record a manifest for each shipped image and
+  update. Map the board, architecture, source revision, toolchain, boot slot,
+  service hashes and app IDs to exact artifacts. Cover the loader, seL4 and
+  supervisor as separate linked images. Extend [the release pipeline](../tools/release_pipeline.py)
+  and [the package builder](../image/packages/build.py). Decide who can
+  restore encrypted backups and how long to keep old builds. Before release,
+  resolve a known fault on a second offline machine, refuse the wrong build,
+  and scan public downloads for private symbols.
+- [ ] **OS and phone** — Distinguish a service restart, a watchdog stall and
+  a panic using [the supervisor](../system/supervisor/supervisor.c) and
+  [existing USB diagnostics](../services/usb-diagnostics/host/moto_debug.c).
+  Keep the existing unlock and consent checks. Decode the AArch64 fault
+  label before interpreting its words. Test both Moto boards with a recovered
+  service, an unresponsive device and an interrupted boot. Decide whether a
+  single clearable next-boot record is worth a storage write. Power loss or
+  a dead kernel may leave only a witness account.
+- [ ] **SDK and runtime** — Extend [agent builds](../tools/agent_build.py)
+  and [system app packaging](../tools/build_initfs.py) before stripping.
+  For native Rust, C and other ELF apps keep matching DWARF, module hashes
+  and linked addresses. Record the load bias from [the loader](../runtime/open/elf.rs)
+  so relocated PCs resolve on both ARM widths. For Python keep the exact
+  source revision and sanitized traceback locations, never locals. Only
+  transformed scripts need a source map paired with the generated bundle
+  hash and line/column. Keep third-party symbols with the app author.
+  Test a caught error, a fatal fault and two versions with the same app name.
+- [ ] **Companion and support** — Give ordinary build, connection and
+  Preview errors a short code and one safe next step at the failure site.
+  Reuse [Preview diagnostics](../companion/mac/VioletAgent/Emulator.swift)
+  and the same report window. Test offline inspection, cancel, unavailable
+  mail, and private-to-public switching with synthetic secrets. Confirm the
+  forwarded mailbox receives a harmless test before announcing it.
+
+No background uploads, raw log bundles, memory dumps, automated issue filing,
+silent repairs or new telemetry service. A suggested fix must say what it
+changes, ask before interrupting work, and let the user check the result.
