@@ -385,7 +385,7 @@ impl Memory {
         let cache = if ground.is_empty() {
             None
         } else {
-            Cache::new(&ground, &job.tones, &cam, (cam.x, cam.y, 900. / cam.z))
+            Cache::new(&ground, &job.tones, &cam, (cam.x, cam.y, 2400. / cam.z))
         };
         let status = if tiles.is_empty() {
             "Outside map bounds"
