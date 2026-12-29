@@ -1376,10 +1376,21 @@ impl Maps {
 
     pub fn moved(&mut self, x: f32, y: f32, now: Instant) {
         let Some(mut touch) = self.touch.take() else { return };
-        let (dx, dy) = (x - touch.last.0, y - touch.last.1);
+        let (mut dx, mut dy) = (x - touch.last.0, y - touch.last.1);
         touch.last = (x, y);
         touch.way += dx.abs() + dy.abs();
         let off = (x - touch.start.0).hypot(y - touch.start.1);
+        // A tap belongs to the floating control, but a drag belongs to
+        // the map beneath it. Never transfer presses from an open panel.
+        if self.origin.is_some() && off > gesture::SLOP && off >= 6.0
+            && matches!(touch.hold, Hold::Coverage(5) | Hold::Locate | Hold::Pen)
+        {
+            let cam = self.camera();
+            self.look_at(cam.x, cam.y, cam.z);
+            touch.hold = Hold::Map;
+            dx = x - touch.start.0;
+            dy = y - touch.start.1;
+        }
         match touch.hold {
             Hold::Map => {
                 if touch.way >= 4.0 {
@@ -1692,6 +1703,30 @@ mod tests {
         maps.query = "52.37, 4.89".into();
         maps.leave();
         assert!(!maps.online.enabled && maps.origin.is_none() && maps.query.is_empty());
+    }
+
+    #[test]
+    fn dragging_from_a_floating_control_moves_the_map_before_release() {
+        let start = Instant::now();
+        for (x, y) in [(40., TOP + 26.), (KEY.0 + 16., KEY.1 + 16.), (PEN.0 + 16., PEN.1 + 16.)] {
+            let mut maps = town();
+            let cam = maps.camera();
+            maps.down(x, y, start);
+            maps.moved(x, y + 2., start + Duration::from_millis(8));
+            assert!(!maps.dragging_map());
+            maps.moved(x, y + 80., start + Duration::from_millis(32));
+            assert!(maps.dragging_map());
+            assert!(((maps.camera().y - cam.y) * cam.z - 80.).abs() < 0.01);
+            maps.up(x, y + 80., start + Duration::from_millis(100));
+            assert!(!maps.online.panel && !maps.styles_open && maps.panned);
+        }
+        let mut maps = town();
+        maps.down(40., TOP + 26., start);
+        maps.up(40., TOP + 26., start);
+        assert!(maps.online.panel);
+        maps.down(40., 360., start);
+        maps.moved(40., 480., start);
+        assert!(!maps.dragging_map());
     }
 
     #[test]
