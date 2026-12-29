@@ -14,6 +14,16 @@
 /// `make test-unit` fails when this file and that record disagree.
 pub const API_LEVEL: u32 = 1;
 
+/// The commands of /dev/violet/sys that are part of the device ABI, by their
+/// first word: the ones an app from outside may count on. Every other
+/// command there is the system's own, for its built-in apps, and may change
+/// with the system. A new command is private until it is listed here, which
+/// takes a new API level like any other addition. tools/abi_snapshot.py
+/// checks that each of these is still answered (device.rs `system`).
+pub const SYS_COMMANDS: &[&str] = &[
+    "api", "consent", "device", "get", "haptic", "home", "location", "log", "multitouch", "python-fault", "running", "set", "time", "top",
+];
+
 pub const DEV_SCREEN: &str = "/dev/violet/screen";
 pub const DEV_AUDIO: &str = "/dev/violet/audio";
 pub const DEV_EVENTS: &str = "/dev/violet/events";

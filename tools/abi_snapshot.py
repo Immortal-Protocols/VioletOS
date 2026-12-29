@@ -4,17 +4,24 @@
     python3 tools/abi_snapshot.py --update            record what the new API level adds
     python3 tools/abi_snapshot.py --update --breaking  the same for a breaking release: also what it removes
 
-The device ABI only grows (README "SDK and runtime policies"). This reads the
-part of it that is data: every constant and struct of runtime/open/abi.rs and
-the name of every /dev/violet device the Open Runtime serves. The record,
-runtime/open/abi.levels, lists what each level added. `make test-unit`
-(tools/test_abi_snapshot.py) fails when the sources and the record disagree,
-so an addition needs a new API_LEVEL and a recorded line, and a change or a
-removal needs --breaking, which only a breaking release may use.
+The device ABI only grows (README "SDK and runtime policies"). This reads it
+from the sources:
 
-Not covered: which Linux system calls are answered, and the text commands of
-/dev/violet/sys. A level that adds only those has an empty section, or `note`
-lines saying what it adds.
+  const, struct  every constant and #[repr(C)] struct of runtime/open/abi.rs
+  device         the name of every /dev/violet device the Open Runtime serves
+  call           every Linux system call an AArch64 program can make, by name
+                 and number (runtime/arch/linux.rs `CALLS`)
+  sys            the public commands of /dev/violet/sys (abi.rs `SYS_COMMANDS`),
+                 each of which device.rs `system` must still answer
+
+The record, runtime/open/abi.levels, lists what each level added. `make
+test-unit` (tools/test_abi_snapshot.py) fails when the sources and the record
+disagree, so an addition needs a new API_LEVEL and a recorded line, and a
+change or a removal needs --breaking, which only a breaking release may use.
+
+Not covered: what a call or a command does with its arguments, and its
+answer. A call in the table may still answer ENOSYS for some arguments. A
+level that changes only those has an empty section, or `note` lines.
 """
 import argparse
 import re
@@ -25,6 +32,8 @@ ROOT = Path(__file__).resolve().parent.parent
 ABI = ROOT / "runtime/open/abi.rs"
 LEVELS = ROOT / "runtime/open/abi.levels"
 SERVED = [ROOT / "runtime/open", ROOT / "runtime/arch"]
+CALLS = ROOT / "runtime/arch/linux.rs"
+SYSTEM = ROOT / "runtime/open/device.rs"
 HEAD = """# What each API level added to the device ABI (runtime/open/abi.rs and the
 # /dev/violet devices). Written by tools/abi_snapshot.py --update and checked
 # by `make test-unit`. Lines are never edited or deleted: a level only adds,
@@ -43,7 +52,7 @@ def items(source, served=()):
     """The ABI as one line a thing: constants, structs with their fields in order, device names."""
     out = set()
     for name, kind, value in re.findall(r"(?m)^pub const (\w+): ([^=;]+?) = ([^;]+);", source):
-        if name != "API_LEVEL":
+        if name not in ("API_LEVEL", "SYS_COMMANDS"):
             out.add(f"const {name}: {' '.join(kind.split())} = {' '.join(value.split())}")
     for name, body in re.findall(r"(?ms)^#\[repr\(C\)\]\n(?:#\[[^\n]*\]\n)*pub struct (\w+) \{\n(.*?)^\}", source):
         fields = re.findall(r"(?m)^\s*pub (\w+): ([^,]+),", body)
@@ -51,6 +60,38 @@ def items(source, served=()):
     for text in served:
         out.update(f"device {path}" for path in re.findall(r'"(/dev/violet/[a-z0-9_-]+)"', text))
     return out
+
+
+def calls(table):
+    """The system calls of runtime/arch/linux.rs `CALLS`: `call NAME = NUMBER`, the AArch64 number."""
+    return {f"call {name} = {number}" for name, number in re.findall(r'Call \{ name: "(\w+)", aarch64: (\d+),', table)}
+
+
+def public_commands(source):
+    """The words of abi.rs `SYS_COMMANDS`."""
+    found = re.search(r"(?s)^pub const SYS_COMMANDS: &\[&str\] = &\[(.*?)\];", source, re.M)
+    if not found:
+        raise ValueError("runtime/open/abi.rs: no `pub const SYS_COMMANDS: &[&str] = &[...];`")
+    return re.findall(r'"([^"]+)"', found.group(1))
+
+
+def answered(device):
+    """The first words device.rs `system` answers: the arms of its outer match."""
+    start = device.index("    pub fn system(&mut self, i: usize, line: &str) -> String {")
+    body = device[start:device.index("\n    }\n", start)]
+    words = set()
+    for arm in re.findall(r'(?m)^            Some\((?:\w+ @ )?\(?((?:"[^"]+"(?: \| )?)+)\)?\)', body):
+        words.update(re.findall(r'"([^"]+)"', arm))
+    return words
+
+
+def commands(source, device):
+    """`sys WORD` for each public command; raises when one is listed and no longer answered."""
+    listed, have = public_commands(source), answered(device)
+    gone = [word for word in listed if word not in have]
+    if gone:
+        raise ValueError("abi.rs SYS_COMMANDS lists commands that device.rs `system` does not answer: " + ", ".join(gone))
+    return {f"sys {word}" for word in listed}
 
 
 def recorded(text):
@@ -87,7 +128,7 @@ def differences(now_level, now, top, have):
 def current():
     served = [path.read_text() for folder in SERVED for path in sorted(folder.glob("*.rs"))]
     source = ABI.read_text()
-    return level(source), items(source, served)
+    return level(source), items(source, served) | calls(CALLS.read_text()) | commands(source, SYSTEM.read_text())
 
 
 def update(now_level, now, text, breaking=False, note=None):
