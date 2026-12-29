@@ -232,8 +232,30 @@ pub const POWER_LOCK_FULL: u32 = 1;
 pub const POWER_LOCK_SCREEN_OFF: u32 = 2;
 /// The power key, for the Open Runtime (runtime/open/power.rs). GET: value bit 0
 /// is set while the key is held; arg counts presses where the board latches them
-/// (QEMU), so a press shorter than a poll is still seen.
+/// (QEMU), so a press shorter than a poll is still seen. With value bit 31,
+/// key says when Power read the key (`with_key_time`).
 pub const POWER_KEY: u32 = 34;
+pub const POWER_KEY_HAS_TIME: u32 = 1 << 31;
+impl Message {
+    /// A reading of the power key made at `now_us`: the low 32 bits, as the
+    /// last of SCREEN_TOUCH's reports carries its own.
+    pub fn with_key_time(mut self, now_us: u64) -> Self {
+        if self.op == OK {
+            self.value |= POWER_KEY_HAS_TIME;
+            self.key = now_us as u32;
+        }
+        self
+    }
+    /// When the key was read, a little before or after `now_ns`; `now_ns`
+    /// itself if Power did not say.
+    pub fn key_time_ns(&self, now_ns: u64) -> u64 {
+        if self.value & POWER_KEY_HAS_TIME == 0 {
+            return now_ns;
+        }
+        let ahead_us = self.key.wrapping_sub((now_ns / 1000) as u32) as i32;
+        now_ns.saturating_add_signed(i64::from(ahead_us) * 1000)
+    }
+}
 pub const CATALOG: u32 = 9;
 pub const QUIT: u32 = 10;
 pub fn serve(mut dispatch: impl FnMut(Message) -> Message) -> ! {
