@@ -2,6 +2,10 @@
 // at every alignment, overlapping both ways and not at all.
 #include <stdio.h>
 #include <string.h>
+// The macOS SDK can define fortified string operations as macros.
+#undef memcpy
+#undef memset
+#undef memmove
 #define memcpy own_memcpy
 #define memset own_memset
 #define memcmp own_memcmp
