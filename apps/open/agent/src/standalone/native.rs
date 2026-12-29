@@ -352,7 +352,9 @@ fn recover_at(root: &Path, app: &Path, repo: &Path, name: &str) -> super::Result
 pub fn read(name: &str) -> Value {
     match current(name) {
         Ok(Some(p)) => {
-            json!({"name":p.name,"title":p.title,"source":p.source,"language":p.kind.name(),"capabilities":[],"program_sha256":secure::hex(&secure::sha256(&[p.program.as_deref().unwrap_or_default()]))})
+            let language=if p.kind==super::history::Kind::C{violet_native_build::Language::C}else{violet_native_build::Language::Rust};
+            let origin=violet_native_build::tree::Tree::parse(&p.source,language).ok().flatten().and_then(|t|t.origin).map(|id|match super::store_source::original(&id){Ok(v)=>super::store_source::summary(v),Err(e)=>json!({"id":id,"error":e})});
+            json!({"name":p.name,"title":p.title,"source":p.source,"language":p.kind.name(),"origin":origin,"capabilities":[],"program_sha256":secure::hex(&secure::sha256(&[p.program.as_deref().unwrap_or_default()]))})
         }
         Ok(None) => json!({"error":"No installed native project."}),
         Err(e) => json!({"error":e}),
