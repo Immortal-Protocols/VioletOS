@@ -89,7 +89,10 @@ struct CapabilityExecutionContext {
 }
 final class Emulator {
     final class Coordinator {
-        func executeCodexTool(name: String, arguments: [String: Any], context: CapabilityExecutionContext) async -> [String: Any] { [:] }
+        var installReply: [String: Any] = [:]
+        func executeCodexTool(name: String, arguments: [String: Any], context: CapabilityExecutionContext) async -> [String: Any] {
+            name == "emulator_apps_install" && context.verifyProjectInstall ? installReply : [:]
+        }
     }
     static let shared = Emulator()
     let coordinator = Coordinator()

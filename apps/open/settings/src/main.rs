@@ -75,6 +75,7 @@ fn asked(word: &str) -> Option<Asked> {
         "" | "-" | "error" => return None,
         "wifi" => Asked::Section(Section::Wifi, false),
         "bluetooth" => Asked::Section(Section::Bluetooth, false),
+        "output" => Asked::Section(Section::Bluetooth, true),
         "fingerprint" => Asked::Section(Section::Fingerprint, false),
         "updates" => Asked::Section(Section::Updates, false),
         "updates-start" => Asked::Section(Section::Updates, true),
@@ -389,6 +390,7 @@ impl App {
             Asked::Section(Section::Bluetooth, _) if studio::on() && self.status.bt_missing => self.open_at(Asked::Page("no-bluetooth".into())),
             Asked::Section(section, start) => {
                 self.go(section);
+                if start && section == Section::Bluetooth { self.bt.show_output(); }
                 if start && section == Section::Updates {
                     self.updates.start();
                 }
@@ -1351,9 +1353,11 @@ fn main() {
                     app.refresh();
                 } else {
                     app.refresh();
+                    // First focus can follow a request to show the output
+                    // sheet. Keep its state and drain pending host events.
                     if app.section == Section::Fingerprint {
                         app.fp.set_behind(false, app.status.passcode);
-                    } else {
+                    } else if app.section != Section::Bluetooth {
                         app.go(app.section);
                     }
                 }

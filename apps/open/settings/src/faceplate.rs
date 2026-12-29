@@ -1470,6 +1470,8 @@ pub struct Notice {
 }
 
 impl Notice {
+    pub fn still(&mut self) { self.drop.set(1.0); }
+
     /// A new notice; one still on screen (`was`) is taken over from where it is.
     pub fn new(heading: impl Into<String>, message: impl Into<String>, was: Option<Notice>) -> Self {
         let now = Instant::now();
@@ -1565,7 +1567,11 @@ impl Dialog {
     }
     /// Up, or away again.
     fn go(&self, up: bool) {
-        self.rise.borrow_mut().to(if up { 1.0 } else { 0.0 }, up, 0.0, Instant::now());
+        if fp::look().settings.is("reduce", "on") {
+            self.rise.borrow_mut().set(if up { 1.0 } else { 0.0 });
+        } else {
+            self.rise.borrow_mut().to(if up { 1.0 } else { 0.0 }, up, 0.0, Instant::now());
+        }
     }
 
     /// Where nothing is given up by a no, its key does not say Cancel.

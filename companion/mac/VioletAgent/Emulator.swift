@@ -5041,6 +5041,7 @@ extension Emulator {
             throw CapabilityError.invalidArgument("Provide either bundlePath or binaryPath/dataBase64.")
         }
 
+        let installGeneration = currentLaunchGeneration()
         let (previewKey, output) = await MainActor.run {
             (AppDelegate.shared.emulatorPhone?.key, self.toolOutputs[cleanName])
         }
@@ -5054,8 +5055,9 @@ extension Emulator {
             registered = PreviewToolBuild.recover(cards: cards, package: cleanName, artifact: artifactURL,
                                                   support: context.supportDirectory, history: history)
         }
+        var tracked = false
         if context.verifyProjectInstall || VoiceBuildHistory.isVoiceBuilder(caller: context.caller.rawValue) {
-            let tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
+            tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
                 support: context.supportDirectory, history: history,
                 requiresCheckpoint: VoiceBuildHistory.authoring != nil)
             if context.verifyProjectInstall && tracked &&
@@ -5088,11 +5090,13 @@ extension Emulator {
         }
 
         // Both transports have acknowledged the payload. Launch is a separate operation.
+        let matched = context.isEmulatorTarget && bundleData == nil &&
+            registered?.matches(package: cleanName, file: artifactURL, binary: binaryData) == true
+        let afterKey = await MainActor.run { AppDelegate.shared.emulatorPhone?.key }
         var installedBuild: PreviewToolBuild?
-        if let registered, context.isEmulatorTarget, bundleData == nil,
-           registered.matches(package: cleanName, file: artifactURL, binary: binaryData),
-           let target = PreviewToolBuild.confirmedTarget(requested: context.caller == .macChat ? context.activePhoneKey : previewKey, before: previewKey,
-               after: await MainActor.run { AppDelegate.shared.emulatorPhone?.key }) {
+        if matched, let registered,
+           let target = PreviewToolBuild.confirmedTarget(requested: context.caller == .macChat ? context.activePhoneKey : previewKey,
+                                                        before: previewKey, after: afterKey) {
             do {
                 try history.recordInstalled(buildID: registered.buildID, device: target)
                 installedBuild = registered
@@ -5128,22 +5132,29 @@ extension Emulator {
         }
 
         var launched = false
+        var launchWarning: String?
         if input.launch {
             do {
                 _ = try await launchApp(name: cleanName)
                 launched = true
+            } catch EmulatorControlError.unavailable(let reason) {
+                // PhoneLink can be offline even though the independent RAM install succeeded.
+                launchWarning = reason
             } catch {
                 throw CapabilityError.internalError("Installed \(resolvedTitle), but its launch was not confirmed: \(error.localizedDescription)")
             }
         }
-        var result: [String: Any] = ["ok": true, "name": cleanName, "method": "vbdl1",
-            "rebooted": false, "launched": launched, "installed": true]
+        if matched, tracked, context.caller == .macChat,
+           PreviewToolBuild.localInstall(requested: context.activePhoneKey, before: previewKey, after: afterKey,
+               sameGuest: !isLaunchCancelled(expectedGen: installGeneration) && ramInspector.isAttached, stagedID: stagedID) {
+            installedBuild = registered
+        }
+        var result = PreviewToolBuild.installResult(package: cleanName, build: installedBuild,
+            launched: launched, launchWarning: launchWarning)
         if context.caller == .ui, let stagedID, retainedSource != nil || artifactURL != nil {
             result["previewDraftID"] = stagedID
         }
-        if let installedBuild {
-            for (key, value) in installedBuild.fields { result[key] = value }
-        } else if context.caller == .macChat {
+        if installedBuild == nil, context.caller == .macChat {
             // An install after a restart, or of an unrelated binary with the
             // same package, cannot manufacture a new card for a known project.
             let file = context.supportDirectory.appendingPathComponent("project-history/catalog.json")

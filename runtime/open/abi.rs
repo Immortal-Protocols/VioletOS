@@ -70,8 +70,11 @@ pub struct PresentRect {
 // Audio service mixes all open streams and applies hardware volume & headphone routing.
 
 pub const AUDIO_IOC_CONFIG: u32 = 0x5610;
+/// With zero, opt into EVENT_MEDIA. A nonzero argument is the loss
+/// generation from EVENT_MEDIA, supplied on an explicit resume.
+pub const AUDIO_IOC_MEDIA: u32 = 0x5611;
 /// What this stream wrote and has not been heard is not to be heard: the sound ends now, not when the queue does. No argument.
-pub const AUDIO_IOC_DROP: u32 = 0x5611;
+pub const AUDIO_IOC_DROP: u32 = 0x5612;
 pub const AUDIO_FMT_S16LE: u32 = 1;
 pub const AUDIO_FMT_F32LE: u32 = 2;
 
@@ -154,6 +157,9 @@ pub const EVENT_TOUCH_SLOT_MOVE: u16 = 11;
 pub const EVENT_TOUCH_SLOT_UP: u16 = 12;
 /// One app-advertised operation is waiting in the process mailbox.
 pub const EVENT_APP_API: u16 = 13;
+/// code 0: route lost, value = resume token. 1: volume, value = 0..15.
+/// 2: output (0 local, 1 wired, 2 Bluetooth). The remaining codes are AVRCP operation IDs 0x44, 0x46, 0x4b and 0x4c.
+pub const EVENT_MEDIA: u16 = 14;
 // (14 is the control sheet's on a branch of its own)
 /// The top edge has news (`top take`), or what an app said there was answered (`top answers`).
 pub const EVENT_TOP: u16 = 15;

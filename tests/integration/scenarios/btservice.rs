@@ -406,6 +406,27 @@ fn the_bond_store_is_sealed_and_a_planted_or_older_one_is_not_loaded() {
     assert!(disk.opened().is_some_and(|b| !b.contains(MAC)));
 }
 
+/// Moto G Play 2024's controller is off until it is asked for, and nothing
+/// opens a multiplexer to one that is off: the service asks first, and lets
+/// go of it once nothing needs it.
+#[test]
+fn a_controller_that_is_off_until_asked_for_is_asked_for() {
+    let (w, settings, s, mut disk) = phone();
+    s.borrow_mut().server.b.on_demand = true;
+    s.borrow_mut().server.b.air.on = false;
+    run_ms(&s, &mut disk, 600);
+    assert!(!s.borrow().server.b.air.on, "nobody needs it");
+    let c = btlink::open(pid(&w, settings), true, b"settings").expect("a place for Settings");
+    run_ms(&s, &mut disk, 600);
+    assert!(s.borrow().server.b.air.on);
+    btlink::write(c, b"status\n");
+    run_ms(&s, &mut disk, 50);
+    assert!(first(&lines(c), "status ready").is_some());
+    btlink::close(c);
+    run_ms(&s, &mut disk, 600);
+    assert!(!s.borrow().server.b.air.on, "let go");
+}
+
 /// hci.rs itself, over its two pages: after a fault the service resets the
 /// controller at once (whatever the old multiplexer left running), drops
 /// the power request, and opens no multiplexer until the reset is answered.
@@ -423,11 +444,18 @@ fn the_controller_is_reset_at_once_after_a_fault() {
         }
         set(6, head + bytes.len() as u32);
     };
+    // The service asks for a controller that is off (hci.rs `power`).
+    hci::power(true);
+    assert_eq!(word(3), 1);
+    hci::power(false);
+    assert_eq!(word(3), 0);
     // Radio has the controller on ("HCI1", ON).
     set(0, 0x3149_4348);
     set(1, 2);
     let c = hci::open(7, b"bitchat", true).expect("a place");
     assert_eq!(word(3), 1, "the power request");
+    hci::power(false);
+    assert_eq!(word(3), 1, "an open multiplexer keeps it");
     // The app advertises (LE Set Advertising Enable), then the service faults.
     let _ = hci::send(c, &[1, 0x0a, 0x20, 1, 1]);
     sys::advance_ms(5);

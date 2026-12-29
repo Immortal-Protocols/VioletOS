@@ -430,7 +430,7 @@ def usb_test_defines(environ):
     return ["-DFOGONA_USB_TEST_PROMPTS"]
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto"):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto", bt_firmware=None):
     pkg = packages_build()
     pkg.refuse_diagnostics(os.environ)
     refuse_release_options(
@@ -806,6 +806,16 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                     blob.write_bytes(content)
                 modem_inc += (f'.balign 16\n.global {symbol},{symbol}_end\n'
                               f'{symbol}: .incbin "{blob}"\n{symbol}_end:\n')
+        bt_pack = b""
+        if bt_firmware is not None:
+            bt_mod = module("fogona_bt_firmware", HERE / "bt_firmware.py")
+            bt_pack = bt_mod.pack(bt_mod.read(bt_firmware))
+        bt_blob = out / "bt-pack.bin"
+        bt_blob.write_bytes(bt_pack)
+        print(f"fogona Bluetooth firmware: {len(bt_pack)} bytes" if bt_pack else
+              "fogona Bluetooth firmware: none, Bluetooth will not start")
+        modem_inc += ('.balign 16\n.global bt_pack_blob,bt_pack_blob_end\n'
+                      f'bt_pack_blob: .incbin "{bt_blob}"\nbt_pack_blob_end:\n')
     audio_inc = ""
     if audio_firmware is not None:
         if use_ufs_fw:
@@ -1230,6 +1240,7 @@ def main():
     p.add_argument("--no-radio", action="store_true",
                    help="bare display and touch bring-up image: no Wi-Fi, audio DSP, speakers or microphone")
     p.add_argument("--wlan-firmware", type=Path, help="the extracted WLAN firmware tar (default: the shared firmware cache)")
+    p.add_argument("--bt-firmware", type=Path, help="the Bluetooth controller's firmware tar (bt_firmware.py; default: the shared firmware cache)")
     p.add_argument("--audio-firmware", type=Path, help="the signed Khaje audio DSP firmware tar (default: the shared firmware cache)")
     p.add_argument("--ipa-firmware", type=Path, help="optional signed SM6225 ipa_fws firmware tar (from extract_ipa.py)")
     p.add_argument("--audio-bench", action="store_true", help="allow bounded microphone capture and route overrides over diagnostic USB")
@@ -1280,6 +1291,15 @@ def main():
         cached_ipa = firmware_cache() / "ipa-firmware.tar"
         if cached_ipa.exists():
             args.ipa_firmware = cached_ipa
+    if not args.no_radio and args.bt_firmware is None:
+        cached_bt = firmware_cache() / "bt-firmware.tar"
+        how = ("build/sel4/venv/bin/python targets/moto-g-play-2024/bt_firmware.py FACTORY.zip")
+        if cached_bt.is_file():
+            args.bt_firmware = cached_bt
+        elif os.environ.get("VIOLET_RELEASE") == "1":
+            p.error(f"A release needs the Bluetooth firmware. Missing: {cached_bt}\n  {how}")
+        else:
+            print(f"No Bluetooth firmware at {cached_bt}: this image will have no Bluetooth. To add it:\n  {how}")
     require_gpu = (
         args.require_gpu
         or os.environ.get("VIOLET_REQUIRE_GPU") == "1"
@@ -1292,7 +1312,7 @@ def main():
         gpu_zap_dir=args.gpu_zap_dir,
         require_gpu=require_gpu,
     )
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout, bt_firmware=args.bt_firmware)
 
 
 if __name__ == "__main__":

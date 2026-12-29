@@ -46,6 +46,7 @@ curl -fL --retry 3 -C - -o "$factory_zip.part" \
 | Audio DSP firmware | `audio-dsp.tar` (generate below if missing) |
 | Speaker amplifier profile | `service-ref/vendor-files/firmware/aw882xx_acf.bin` |
 | Speaker calibration | `service-ref/vendor-files/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb` |
+| Bluetooth firmware | `bt-firmware.tar` ([generate it](#bluetooth) if missing) |
 
 After the shared build prerequisites below, run the extractors for any missing inputs. Touch, WLAN and audio use the primary checkout's shared cache. The builder requires the verified Chipone firmware and checks that the kernel contains it. The OTA signer checks the kernel again.
 
@@ -495,6 +496,42 @@ VioletOS boot includes it in the `prev_*` fields of USB status.
 ### GPU clock
 
 The loader leaves the GPU at 320 MHz. A Vulkan development image built with `VIOLET_GPU_GOVERNOR=auto` raises it for a foreground game that needs it: [services/gpu/README.md](../../services/gpu/README.md), "The clock governor".
+
+## Bluetooth
+
+On December 28, 2026, in a RAM trial on one XT2413-2, the controller (SoC `40020150`, ROM `0201`) took its firmware, reported the phone's own address and found nearby devices with Wi-Fi joined. It powered off after its idle time and started again. Beats Studio Pro paired, reconnected with the saved key after a restart, and took about 240 packets a second from Music with no framing errors for 30 seconds. Long use, and playback during heavy Wi-Fi traffic, have not been tried.
+
+The controller is a Qualcomm WCN39xx, the Bluetooth half of the Wi-Fi chip, on TOP QUP serial engine 3 (`0x04a8c000`, GPIO 8-11: CTS, RTS, TX, RX). Radio drives it, because Radio votes the supplies it shares with Wi-Fi. Wi-Fi need not be joined.
+
+| Part | Where |
+| --- | --- |
+| Pins and clock, once, before seL4 | [loader.c](loader/loader.c) `fogona_bluetooth_uart` |
+| This phone's address, from the bootloader's `androidboot.btmacaddr` | [wlan/bt_address.h](wlan/bt_address.h) |
+| The I/O supply (L9, 1.8 V); L16, L17 and L23 are already on for Wi-Fi | [wlan/power.inc](wlan/power.inc) `fg_bt_supply` |
+| The UART, polled, in FIFO mode | [bt_uart.rs](bt_uart.rs) |
+| Power pulses, version, firmware download, H4 framing, restart after an error | [bt_qca.rs](bt_qca.rs) |
+| The HCI pages the [Bluetooth service](../../services/bluetooth/README.md) uses, power on request | [bt.rs](bt.rs) |
+
+Radio is given the UART's page, GPIO 87 (SW_CTRL) read-only, and no clock controller or other pin.
+
+**Firmware.** Extract it once from the factory ZIP. The builder takes it from the shared cache and says so when it is missing: that image has no Bluetooth, and a release refuses to build.
+
+```sh
+build/sel4/venv/bin/python targets/moto-g-play-2024/bt_firmware.py "$factory_zip"
+```
+
+The controller names itself when it starts, and [bt_firmware.py](bt_firmware.py) `CHIPS` maps that to a patch and an NVM file. The table is the stock Bluetooth HAL's. The driver changes three things in the NVM, as that HAL does with in-band sleep off: the address, the sleep bits and the rate (3.2 Mbaud).
+
+**Power.** With in-band sleep off the controller does not sleep, so Radio powers it off 15 s after the last use. A saved headset counts as a use, since the service keeps looking for it.
+
+**What a boot shows.** `fogona-host log` has the loader's four `bt:` lines. `fogona-host status` has these, with [USB access](#usb-access) on and Settings › Bluetooth open (all numbers are hexadecimal):
+
+| Field | Working | Otherwise |
+| --- | --- | --- |
+| `bt_uart_baud` | about `1be6e` (114,286); `1b622` to `1b649` on the handset | `0`: nothing has asked for Bluetooth, or the engine has no UART firmware. `1`: bytes did not come back in loopback. Any other: the clock is wrong. |
+| `bt_state` | `d02....` | The first byte is the step it is at (bt_qca.rs `Step`): `4` waits for the version, `7` and `9` download. The second is 1 starting, 2 on, 3 failed. |
+| `bt_error` | `0` | The step, then the reason (bt_qca.rs `error`): `10` supply, `11` UART, `12` no answer, `13` could not send (CTS), `14` a chip with no firmware here, `15` a damaged file, `1xx` refused by the chip. |
+| `bt_chip` | a SoC ID in `CHIPS`, then ROM and patch versions | With `bt_error` `..14`, the ID to look up. |
 
 ## Boot slots and handset acceptance
 

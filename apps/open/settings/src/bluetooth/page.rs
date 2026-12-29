@@ -13,6 +13,9 @@ pub(super) enum Act {
     /// A device by its address: the list may change under a finger.
     Open(String),
     Pair(String),
+    Connect(String),
+    Disconnect,
+    Output,
     AskForget(String),
     WifiOn,
 }
@@ -46,9 +49,20 @@ impl App {
             };
         }
         let mut out = Vec::new();
+        if !m.unavailable {
+            let destination = m.connected.as_ref().filter(|_| m.active).map_or_else(|| m.local().to_string(), |a| m.name(a));
+            out.push(Piece::Row(Row::new("Audio output").value(destination).leads(Act::Output)));
+        }
         if !m.bonds.is_empty() {
             out.push(Piece::label("Yours"));
-            out.extend(m.bonds.iter().map(|b| Piece::Row(Row::new(b.name.clone()).key(format!("device {}", b.addr)).sign(sign(&b.name, b.hid)).leads(Act::Open(b.addr.clone())))));
+            out.extend(m.bonds.iter().map(|b| {
+                let row = Row::new(b.name.clone()).key(format!("device {}", b.addr))
+                    .sign(sign(&b.name, b.hid)).leads(Act::Open(b.addr.clone()));
+                Piece::Row(if b.audio && m.connected.as_ref() != Some(&b.addr) {
+                    if m.connecting.as_ref() == Some(&b.addr) { row.end(End::Going) }
+                    else { row.also(End::Pill("Connect"), Act::Connect(b.addr.clone())) }
+                } else if b.audio { row.value("Connected") } else { row })
+            }));
         }
         out.push(Piece::Label { key: "near", text: "Near".into(), going: self.scanning() });
         // (one that is paired goes up to the others: it is the same row there)
@@ -67,8 +81,18 @@ impl App {
         match self.model.bonds.iter().find(|b| b.addr == self.open).filter(|_| !under) {
             None => Sheet::lay(f, "Bluetooth", self.pieces(), sheet::FOOT),
             Some(b) => {
-                let how = b.hid.then(|| Piece::Note("It connects by itself when it is near.".into()));
-                Sheet::lay(f, b.name.clone(), std::iter::once(Piece::Row(Row::new("Forget this device").act(Act::AskForget(b.addr.clone())))).chain(how).collect(), sheet::FOOT)
+                let mut pieces = Vec::new();
+                if b.audio {
+                    if self.model.connected.as_ref() == Some(&b.addr) {
+                        pieces.push(Piece::Row(Row::new("Audio output").leads(Act::Output)));
+                        pieces.push(Piece::Row(Row::new("Disconnect").act(Act::Disconnect)));
+                    } else {
+                        pieces.push(Piece::Row(Row::new("Connect").act(Act::Connect(b.addr.clone()))));
+                    }
+                }
+                pieces.push(Piece::Row(Row::new("Forget this device").act(Act::AskForget(b.addr.clone()))));
+                if b.hid { pieces.push(Piece::Note("It connects by itself when it is near.".into())); }
+                Sheet::lay(f, b.name.clone(), pieces, sheet::FOOT)
             }
         }
     }
@@ -94,10 +118,12 @@ impl App {
         self.pages.draw_under(c, &self.sheet_of(true));
     }
     pub fn lively(&self) -> Vec<violet::Rect> {
-        self.pages.lively(&self.sheet())
+        if self.output.visible() || self.feedback.width.moving() {
+            vec![fp::studio::rect(0., 0., 360., 800.)]
+        } else { self.pages.lively(&self.sheet()) }
     }
     pub(super) fn tick_studio(&mut self) -> bool {
-        if self.model.ready && !self.scanning() && self.model.pairing.is_none() && self.rests.is_none_or(|at| at.elapsed() > RESTS) {
+        if self.model.ready && !self.scanning() && self.scan_until.is_none() && self.model.connecting.is_none() && self.model.pairing.is_none() && self.rests.is_none_or(|at| at.elapsed() > RESTS) {
             self.scan();
         }
         if self.scanning() {
@@ -123,7 +149,9 @@ impl App {
             Did::Back => self.close(),
             Did::Yes => {
                 let addr = std::mem::take(&mut self.asks);
-                self.say(&format!("forget {addr}"));
+                if let Some(b) = self.model.bonds.iter().find(|b| b.addr == addr) {
+                    self.say(&format!("{}forget {addr}", if b.audio { "audio " } else { "" }));
+                }
             }
             Did::Act(Act::Open(addr)) => {
                 self.open = addr;
@@ -136,6 +164,9 @@ impl App {
                     self.asks = addr;
                 }
             }
+            Did::Act(Act::Connect(addr)) => self.connect(&addr),
+            Did::Act(Act::Disconnect) => self.say("audio disconnect"),
+            Did::Act(Act::Output) => self.show_output(),
             Did::Act(Act::WifiOn) => self.wants = Some(Action::Online),
             Did::Act(Act::Pair(_)) | Did::Slid(..) | Did::Rests(..) | Did::Hours(..) => {}
         }
@@ -192,12 +223,12 @@ mod tests {
             shot(&drawn(&app), &name("bt-off"));
             touch(&mut app, |a| *a == Act::WifiOn);
             assert_eq!(app.wants.take(), Some(Action::Online), "it is on with Wi-Fi, and that is what one is offered");
+            app.scan();
             for l in ["ready 00:00:46:76:63:01/p", "bond e1:00:00:00:00:0b/p hid authenticated 4b6579626f617264", "bond e1:00:00:00:00:0c/p app authenticated 4d6f757365",
                       "adv d0:01:02:03:04:05/p -60 4 0b094865616470686f6e6573", "adv c0:01:02:03:04:06/r -70 4 0809537065616b6572"] {
                 app.model.line(l);
             }
             app.pages = Stack::new();
-            app.scan();
             shot(&drawn(&app), &name("bt-full"));
             touch(&mut app, |a| matches!(a, Act::Pair(at) if at.starts_with("d0")));
             assert_eq!(app.model.pairing.as_deref(), Some("d0:01:02:03:04:05/p"));
