@@ -3740,6 +3740,30 @@ static void watch_map(void) {
   }
 }
 #endif
+// Optional unfiltered canvas for Display (services/display/process.rs).
+// Take large, zeroed RAM frames only after the boot allocations, including
+// Open's pools. Never grant a client a mapping. Display learns the VA in
+// its IPC buffer's userData only on complete success. An older supervisor
+// or a machine short of RAM leaves zero there and ordinary scanout intact.
+static void display_canvas(void) {
+  struct task *d = &procs[DISPLAY].task;
+  if (!d->pd || !d->ipc) return;
+#if VM_AARCH64
+  enum { BITS = 21, TYPE = seL4_ARM_LargePageObject };
+#else
+  enum { BITS = 20, TYPE = seL4_ARM_SectionObject };
+#endif
+  enum { VA = 0x03000000, BYTES = 720 * 1600 * 4 };
+  if (boot->empty.end - next_slot < (BYTES + (1u << BITS) - 1) >> BITS) return;
+  for (unsigned off = 0; off < BYTES; off += 1u << BITS) {
+    seL4_CPtr frame = spare_ram(TYPE, BITS);
+    if (!frame || seL4_ARM_Page_Map(frame, d->pd, VA + off, seL4_AllRights,
+                                   seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever)) return;
+  }
+  const seL4_IPCBuffer init = {.userData = VA};
+  fill_frame(d->ipc, (const unsigned char *)&init, sizeof init);
+}
+
 void root_main(seL4_BootInfo *bi) {
   unsigned freq = vm_counter_frequency();
   ticks_per_ms = freq / 1000;
@@ -3776,6 +3800,7 @@ void root_main(seL4_BootInfo *bi) {
     check(seL4_TCB_WriteRegisters(procs[LAUNCHER].task.thread, 1, 0,
                                   sizeof(regs) / sizeof(seL4_Word), &regs));
 #else
+    display_canvas();
     for (unsigned i = RUNTIME; i < COUNT; i++)
       if (i <= PACKAGES && procs[i].package) {
 #if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE

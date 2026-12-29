@@ -45,6 +45,9 @@ process_entry(unsigned identity, unsigned timekeeper, unsigned watch) {
   for (;;)
     seL4_Yield();
 }
+// The supervisor can pass a process a private startup value in this
+// kernel-reserved IPC buffer field. Message traffic never overwrites it.
+unsigned component_data(void) { return seL4_GetUserData(); }
 static seL4_MessageInfo_t send_words(unsigned *words) {
   for (unsigned i = 0; i < WORDS; i++)
     seL4_SetMR(i, words[i]);

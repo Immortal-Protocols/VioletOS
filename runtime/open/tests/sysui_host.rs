@@ -10,6 +10,10 @@ extern crate alloc;
 
 #[path = "../sysui.rs"]
 mod sysui;
+#[path = "../tz.rs"]
+mod tz;
+#[path = "../night_light.rs"]
+mod night_light;
 use sysui::*;
 
 fn hex(b: &[u8]) -> String {
@@ -530,6 +534,14 @@ fn sys_command_table() {
     assert!(may("set", Some("time.city"), &front).is_ok());
     assert!(may("set", Some("relay"), &front).is_err());
     assert!(may("set", Some("relay"), &usb).is_ok() && may("set", Some("stun"), &system).is_ok());
+    // Only foreground Settings can change the tint of all applications.
+    assert!(may("set", Some("display.night"), &settings).is_ok());
+    // A cable command can carry the foreground app's identity.
+    for other in [&front, &app, &home, &usb, &Caller { usb: true, ..settings },
+        &Caller { front: false, ..settings },
+        &Caller { covered: true, ..settings }, &Caller { locked: true, ..settings }] {
+        assert!(may("set", Some("display.night"), other).is_err());
+    }
     // Biometric unlock toggle: only Settings in front while unlocked, or USB.
     assert!(may("set", Some("fp.unlock"), &settings).is_ok());
     assert!(may("set", Some("fp.unlock"), &usb).is_ok());
@@ -886,4 +898,42 @@ fn usb_tap_ordinary_app_offer_allowlist_and_agent_offer_authority() {
     ] {
         assert!(!usb_tap_may_accept_app_offer(line, &home_front, true, offer), "{line} / {offer:?}");
     }
+}
+
+#[test]
+fn night_light_uses_the_band_clock_and_only_sends_new_gains() {
+    use night_light::{policy::Tone, Controller};
+    let mut c = Controller::default();
+    let never = || panic!("unexpected sensor poll");
+    assert_eq!(c.tick(0, 0, 0, never), None);
+    c.load("off,20:00,07:00,100,run");
+    for t in 0..100 { assert_eq!(c.tick(t * S, 0, 0, never), None); }
+    // 03:00 UTC on 1 Jan 1970 is 19:00 in California, 22:00 in New York.
+    let utc = 3 * 3600;
+    c.invalidate();
+    c.load("scheduled,20:00,07:00,100,run");
+    assert_eq!(c.tick(100 * S, utc, 0, never), None);
+    let warm = c.tick(101 * S, utc, 4, never).unwrap();
+    assert_eq!(warm.encode(), 0x285a);
+    assert_eq!(c.tick(101 * S + 999_999_999, utc, 4, never), None);
+    // Retry only if Display did not accept. Steady state sends no messages.
+    assert_eq!(c.tick(102 * S, utc, 4, never), Some(warm));
+    c.accepted(warm);
+    assert_eq!(c.tick(103 * S, utc + 1, 4, never), None);
+    // Editing the setting takes effect even within this same second.
+    c.invalidate();
+    c.load("adaptive,20:00,07:00,100,pause");
+    assert_eq!(c.tick(103 * S, utc, 4, never), Some(Tone::NEUTRAL));
+    c.accepted(Tone::NEUTRAL);
+    c.invalidate();
+    c.load("adaptive,20:00,07:00,100,warm");
+    assert_eq!(c.tick(103 * S, utc, 0, never), Some(warm));
+    c.accepted(warm);
+    c.invalidate();
+    c.load("adaptive,20:00,07:00,100,run");
+    assert_eq!(c.tick(103 * S, utc, 4, night_light::ambient_lux), None);
+    assert_eq!(c.tick(103 * S, utc, 4, never), None);
+    c.invalidate();
+    c.load("invalid");
+    assert_eq!(c.tick(103 * S, utc, 4, never), Some(Tone::NEUTRAL));
 }

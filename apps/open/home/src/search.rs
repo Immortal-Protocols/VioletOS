@@ -14,6 +14,7 @@ struct Page {
 // Keep this in step with Settings' requested_section. Never request updates-start.
 const PAGES: &[Page] = &[
     Page { title: "Wi-Fi", aliases: &["wireless", "network", "settings wifi"], command: "set ui.settings wifi" },
+    Page { title: "Night Light", aliases: &["warmth", "blue light", "nightlight", "settings night light"], command: "set ui.settings night-light" },
     Page { title: "Fingerprint", aliases: &["biometrics", "settings fingerprint"], command: "set ui.settings fingerprint" },
     Page { title: "Updates", aliases: &["software update", "system update", "settings updates"], command: "set ui.settings updates" },
     Page { title: "Battery", aliases: &["charge", "charging", "settings battery"], command: "set ui.settings battery" },
@@ -248,6 +249,7 @@ mod tests {
         for (q, expected) in [
             ("nts", vec!["open /apps/notes"]),
             ("wi‑fi", vec!["set ui.settings wifi", "open /apps/settings"]),
+            ("warmth", vec!["set ui.settings night-light", "open /apps/settings"]),
             ("fngprt", vec!["set ui.settings fingerprint", "open /apps/settings"]),
             ("software update", vec!["set ui.settings updates", "open /apps/settings"]),
             ("battery", vec!["set ui.settings battery", "open /apps/settings"]),

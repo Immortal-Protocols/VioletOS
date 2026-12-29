@@ -21,7 +21,7 @@
 //! While one is up the Open Runtime is not woken for a touch and its state
 //! word says no finger is down, so it learns neither where nor when a key
 //! of the lock screen or the pad was pressed.
-use super::display::{self, beam_write, Compositor, Hardware};
+use super::display::{self, beam_write, night_light::Tone, Compositor, Hardware};
 use super::scene::{Rect, Refusal, Route, H, W};
 use super::trusted::{self, Ask, Info, Mode, State, Ui, Vault, BAND_H, TITLE};
 use super::ui::{self, Pen};
@@ -834,6 +834,8 @@ pub struct Display {
     bt_state: u32,
     /// Panel backlight brightness (0..=100 percent), restored on screen wake.
     brightness: u8,
+    /// Last requested output gains. Apply together when both planes are free.
+    night_light: Tone,
     /// Ephemeral user-authorized screen share grant bound to a foreground pid.
     screen_share: Option<ScreenShare>,
     /// The person is being asked about a whole system or USB access (trusted.rs `is_system_cap`).
@@ -943,6 +945,7 @@ impl Display {
             open_buf_pid: [0; 3],
             bt_state: 0,
             brightness: 100,
+            night_light: Tone::NEUTRAL,
             screen_share: None,
             system: None,
             usb_word: None,
@@ -1361,6 +1364,14 @@ impl Display {
                 }
             }
             SCREEN_LIP => self.lip(&m, now),
+            SCREEN_NIGHT_LIGHT => match (m.op, Tone::decode(m.value), hw.night_light()) {
+                (GET, _, Some(_)) => Message::result(0),
+                (EXECUTE, Some(tone), Some(_)) => {
+                    self.night_light = tone;
+                    Message::result(0)
+                }
+                _ => Message::error(INVALID),
+            },
             SCREEN_BRIGHTNESS => {
                 if m.value <= 100 {
                     self.brightness = m.value as u8;
@@ -2528,6 +2539,29 @@ impl Display {
         }
     }
 
+    /// Re-render even a static app on a schedule change. The shadow must
+    /// start from the last complete frame. With a direct app layer, sync_layer
+    /// below also restores the app from its surface before we repaint its ink.
+    fn settle_night_light(&mut self, hw: &mut impl Board) {
+        let Some(old) = hw.night_light() else { return };
+        if old == self.night_light || self.off || !hw.scanout_pair_ready() || self.question_closing() {
+            return;
+        }
+        let t0 = hw.ticks();
+        if !old.active() { hw.scanout_sync_back(); }
+        hw.set_night_light(self.night_light);
+        hw.scanout_wrote(super::scene::SCREEN);
+        self.comp.finish(hw, t0, (W * H) as u64, 0, H);
+        if old.active() != self.night_light.active() && hw.has_open_layer() {
+            self.drawn_band = None;
+            self.band_dirty = true;
+            self.alpha_band_live = false;
+            self.comp.top_wanted = true;
+            self.drop_dirty |= self.droplet.visible();
+            self.drop_force = true;
+        }
+    }
+
     fn settle<B: Board>(&mut self, hw: &mut B, now: u64) {
         self.sync_credential_vault(hw);
         self.check_fp(hw, now);
@@ -2644,6 +2678,7 @@ impl Display {
             self.wait = wait;
             self.dirty |= mode != Mode::App;
         }
+        self.settle_night_light(hw);
         // The band over the app (the owner, 3 December: "it should flow beyond that, at the whole
         // screen"): on a board whose app rows are copied, or with alpha-blended `DMA0`, the app has
         // every row, and the band is the time, charge, and lamps over its pixels. System UI keeps its own band.

@@ -329,3 +329,20 @@ fn usb_serial_permission_is_per_app_and_distinct_from_screen_capture() {
         assert!(!w.app(app).holds(Cap::Camera));
     }
 }
+
+#[test]
+fn night_light_is_a_single_protected_preference_across_reboot() {
+    use crate::display::display::night_light::{Ambient, Settings, Tone};
+    let mut w = phone();
+    let config = "adaptive,20:15,06:45,78,pause";
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys(&format!("set display.night {config}")), "ok");
+    let probe = w.open_app("uiprobe");
+    assert!(w.app(probe).sys("set display.night scheduled,20:00,07:00,100,warm").starts_with("error"));
+    let mut w = w.reboot();
+    let settings = w.open_app("settings");
+    let saved = w.app(settings).sys("get display.night");
+    assert_eq!(saved, config);
+    let cfg = saved.parse::<Settings>().unwrap();
+    assert_eq!(Ambient::default().sample(cfg, 0, 1000, None), Tone::NEUTRAL);
+}

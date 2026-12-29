@@ -193,6 +193,8 @@ pub struct Status {
     pub charge: String,
     pub volume: i32,
     pub brightness: u8,
+    pub night: super::night::Settings,
+    pub night_unavailable: bool,
     pub city: usize,
     pub clock_set: bool,
     pub minute: i64,

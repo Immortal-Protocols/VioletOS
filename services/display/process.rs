@@ -32,13 +32,16 @@ mod scanout_cache;
 #[cfg(fogona_gpu_rate_diag)]
 mod flip_meter;
 mod shm_touch;
-use display::{Hardware, CLASSIC_W, FLIP_LATE_MS, PIXELS, TAIL_WORDS};
+use display::{night_light::Tone, Hardware, CLASSIC_W, FLIP_LATE_MS, PIXELS, TAIL_WORDS};
 use scene::{Damage, Rect, SCREEN, W};
 
 /// Scanout (cached on moto, double-buffered uncached on Fogona), built-in app
 /// surfaces, the Open Runtime's surfaces (read-only), Touch's interrupt ring
 /// (handset, read-only) and the page shared with Storage for the key block.
 const SCANOUT: usize = 0x0800_0000;
+// Display alone maps this RAM, only when advertised by the supervisor
+// (display_canvas). It never aliases a client surface, GPU or scanout.
+const CANVAS: usize = 0x0300_0000;
 const SCANOUT_BUFFERS: [usize; 2] = [SCANOUT, 0x0880_0000];
 const SURFACES: usize = 0x0600_0000;
 const SURFACE_STEP: usize = 0x10_0000;
@@ -227,6 +230,7 @@ const UART_CR: usize = 0x030;
 const UART_IMSC: usize = 0x038;
 
 extern "C" {
+    fn component_data() -> u32;
     fn vspace_clean(cap: u32, start: usize, end: usize) -> i32;
     /// The supervisor's timekeeper (runtime/transport.c): whether it serves
     /// this process, and a signal `ms` from now on the bound notification.
@@ -255,6 +259,7 @@ const MT_DATA: usize = 264;
 const MT_WORDS: usize = 14;
 
 struct Board {
+    night_light: Option<Tone>,
     shm: shm_touch::ShmTouch,
     /// Reports of the ring read so far (None: not looked at yet).
     read: Option<u32>,
@@ -549,6 +554,10 @@ impl Board {
 }
 
 impl Board {
+    fn draw_va(&self) -> usize {
+        if self.night_light.is_some_and(Tone::active) { CANVAS } else { self.fb_back_va() }
+    }
+
     fn fb_back_va(&self) -> usize {
         if FLIPS && self.scanout_db {
             SCANOUT_BUFFERS[self.fb_back & 1]
@@ -1175,10 +1184,26 @@ impl Hardware for Board {
         }
     }
     fn scanout(&mut self) -> &mut [u32] {
-        unsafe { core::slice::from_raw_parts_mut(self.fb_back_va() as *mut u32, PIXELS + TAIL_WORDS) }
+        unsafe { core::slice::from_raw_parts_mut(self.draw_va() as *mut u32, PIXELS) }
+    }
+    fn scanout_tail(&mut self) -> &mut [u32] {
+        unsafe { core::slice::from_raw_parts_mut((self.fb_back_va() as *mut u32).add(PIXELS), TAIL_WORDS) }
+    }
+    fn night_light(&self) -> Option<Tone> { self.night_light }
+    fn set_night_light(&mut self, tone: Tone) {
+        let Some(old) = self.night_light else { return };
+        // Both planes are idle. The private canvas holds the current raw
+        // frame across subsequent page flips, including partial updates.
+        unsafe {
+            let canvas = core::slice::from_raw_parts_mut(CANVAS as *mut u32, PIXELS);
+            let panel = core::slice::from_raw_parts_mut(self.fb_back_va() as *mut u32, PIXELS);
+            display::switch_canvas(old, tone, canvas, panel);
+        }
+        self.night_light = Some(tone);
     }
     fn scanout_row(&mut self, y: usize) -> &[u32] {
-        let base = if self.scanout_double_buffered() { SCANOUT_BUFFERS[self.fb_front] } else { SCANOUT };
+        let base = if self.night_light.is_some_and(Tone::active) { CANVAS }
+            else if self.scanout_double_buffered() { SCANOUT_BUFFERS[self.fb_front] } else { SCANOUT };
         let row = (base as *const u32).wrapping_add(y * W as usize);
         unsafe { core::slice::from_raw_parts(row, W as usize) }
     }
@@ -1192,7 +1217,7 @@ impl Hardware for Board {
         self.invalidate_open(buf, r.y0, r.y1);
         let n = (r.x1 - r.x0) as usize;
         let surface = OPEN_SURFACE[open_index(buf)];
-        let dst_base = self.fb_back_va();
+        let dst_base = self.draw_va();
         for y in r.y0..r.y1 {
             let at = (y * W + r.x0) as usize * 4;
             let (src, dst) = ((surface + at) as *const u32, (dst_base + at) as *mut u32);
@@ -1228,7 +1253,7 @@ impl Hardware for Board {
             return;
         }
         // (the buffer written next: with page-flipped scanout, not the one shown)
-        let dst = (self.fb_back_va() + (y * W + x0) as usize * 4) as *mut u32;
+        let dst = (self.draw_va() + (y * W + x0) as usize * 4) as *mut u32;
         #[cfg(target_arch = "arm")]
         unsafe {
             blit::copy(core::slice::from_raw_parts_mut(dst, px.len()), px);
@@ -1239,6 +1264,8 @@ impl Hardware for Board {
         }
     }
     fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
+        // A hardware blit to physical scanout would skip the transform.
+        if self.night_light.is_some_and(Tone::active) { return false; }
         if !self.ensure_gpu_active() || r.x0 != 0 || r.x1 != W || r.y0 >= r.y1 || (r.y1 - r.y0) < 64 {
             return false;
         }
@@ -1281,6 +1308,17 @@ impl Hardware for Board {
         ok
     }
     fn clean(&mut self, y0: u32, y1: u32) {
+        if let Some(tone) = self.night_light.filter(|tone| tone.active()) {
+            let at = (y0 * W) as usize;
+            let count = (y1.min(scene::H).saturating_sub(y0) * W) as usize;
+            if count == 0 { return; }
+            // Rows are 64-byte aligned, even in uncached Device scanout.
+            unsafe {
+                let src = core::slice::from_raw_parts((CANVAS as *const u32).add(at), count);
+                let dst = core::slice::from_raw_parts_mut((self.fb_back_va() as *mut u32).add(at), count);
+                tone.render(dst, src);
+            }
+        }
         // Moto G Play 2024, scanout cached: the rows to memory, where the
         // display engine reads them, and out of this cache (the GPU writes
         // the same memory behind it: scanout_cache.rs). (The tail words, the
@@ -2044,6 +2082,7 @@ pub fn run() -> ! {
     use server::Board as _;
     let mut d = server::Display::new();
     let mut board = Board {
+        night_light: (unsafe { component_data() } as usize == CANVAS).then_some(Tone::NEUTRAL),
         read: None,
         mt_read: None,
         engine: None,

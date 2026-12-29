@@ -249,7 +249,9 @@ pub fn seg(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, options: &[&
     cv.round_rect(st::rect(x + 4.0 + cell * at, y + 4.0, cell, SEG_H - 8.0), st::KEY_RADIUS * fp::SCALE, st::GROUND);
     for (i, o) in options.iter().enumerate() {
         let left = x + 4.0 + cell * i as f32;
-        f.label_mid(cv, fp::t().label, o, left, left + cell, y + (SEG_H - LINE) / 2.0, if i == chosen { ink() } else { ink_2() });
+        // The selection tile stays white in dark appearance, unlike the row.
+        let text = if i == chosen { st::INK } else { ink_2() };
+        f.label_mid(cv, fp::t().label, o, left, left + cell, y + (SEG_H - LINE) / 2.0, text);
     }
 }
 

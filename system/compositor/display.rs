@@ -23,6 +23,10 @@
 //! now (runtime/open/flip.rs keeps its side).
 use super::blit;
 use super::planes;
+#[allow(dead_code)]
+#[path = "night_light.rs"]
+pub mod night_light;
+use night_light::Tone;
 use super::scene::{Budget, Rect, Refusal, Scene, H, SCREEN, STATS_WORDS, W};
 
 /// Visible pixels, and the words after them that the panel never shows (the
@@ -49,11 +53,34 @@ pub const CLASSIC_H: usize = 400;
 const CLASSIC_SX: u32 = W / CLASSIC_W as u32;
 const CLASSIC_SY: u32 = H / CLASSIC_H as u32;
 
+/// Transfer ownership of the unfiltered frame only on entry/exit. In
+/// particular, stepping between two nonzero strengths never reads back the
+/// last transformed pixels. Clear the private image when relinquishing it.
+pub fn switch_canvas(old: Tone, next: Tone, canvas: &mut [u32], panel: &mut [u32]) {
+    match (old.active(), next.active()) {
+        (false, true) => blit::copy(canvas, panel),
+        (true, false) => {
+            blit::copy(panel, canvas);
+            blit::fill(canvas, 0);
+        }
+        _ => {}
+    }
+}
+
 pub trait Hardware {
     /// Row `y` of built-in app `client`'s surface.
     fn classic_row(&mut self, client: u32, y: usize, out: &mut [u32; CLASSIC_W]);
-    /// Scanout: PIXELS pixels, then TAIL_WORDS words.
+    /// Draw target. While Night Light is active this is a private, unfiltered
+    /// canvas. Only clean() writes the transformed pixels to the physical panel.
     fn scanout(&mut self) -> &mut [u32];
+    /// The viewer and budget always use the physical framebuffer's tail.
+    fn scanout_tail(&mut self) -> &mut [u32] {
+        self.scanout().get_mut(PIXELS..).unwrap_or_default()
+    }
+    /// None when the supervisor could not provide a private canvas.
+    fn night_light(&self) -> Option<Tone> { None }
+    /// Called with both planes idle and the back buffer up to date.
+    fn set_night_light(&mut self, _tone: Tone) {}
     /// Read the committed scanout row (the front buffer on page-flipped boards).
     fn scanout_row(&mut self, y: usize) -> &[u32] {
         &self.scanout()[y * W as usize..(y + 1) * W as usize]
@@ -569,7 +596,9 @@ impl Compositor {
         // over the client's pixels: a layer over scanout would hide it).
         let alpha = hw.open_layer_alpha();
         let blocking_overlay = !alpha && (!self.overlay.is_empty() || self.ring != [0; 4]);
-        let want = if hw.has_open_layer() && shown && !blocking_overlay {
+        // An app shown directly would bypass the output transform. Use the
+        // existing single-plane composition path until output is neutral.
+        let want = if hw.has_open_layer() && shown && !blocking_overlay && !hw.night_light().is_some_and(Tone::active) {
             planes::open_layer_rows(&self.scene, open)
                 .map(|r| if self.scene.under() && !alpha { Rect::new(r.x0, r.y0.max(self.scene.band_rows()), r.x1, r.y1) } else { r })
                 .filter(|r| !r.is_empty())
@@ -907,11 +936,12 @@ impl Compositor {
                 hw.clean(y0, y1.min(H));
             }
             let armed = hw.doorbell_armed();
-            let ring = hw.scanout().get_mut(PIXELS..).is_some_and(|tail| {
+            let ring = {
+                let tail = hw.scanout_tail();
                 publish_bell(tail, armed);
                 let old = mark_dirty(tail, y0, y1);
                 armed && old.is_some_and(|old| host_caught_up(tail, old))
-            });
+            };
             if ring {
                 hw.ring_doorbell();
             }
@@ -919,7 +949,7 @@ impl Compositor {
         let (t1, rate) = (hw.ticks(), hw.ticks_per_ms());
         self.budget.record(t0, t1, rate, pixels);
         let words = self.budget.words();
-        if let Some(stats) = hw.scanout().get_mut(PIXELS + STATS_AT..PIXELS + STATS_AT + STATS_WORDS) {
+        if let Some(stats) = hw.scanout_tail().get_mut(STATS_AT..STATS_AT + STATS_WORDS) {
             // The magic last: a reader that sees it sees a whole record.
             for (i, d) in stats.iter_mut().enumerate().skip(1) {
                 unsafe { core::ptr::write_volatile(d, words[i % STATS_WORDS]) };

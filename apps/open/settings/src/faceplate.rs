@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use super::pages::{self, Section, Status};
-use super::studio;
+use super::{night, studio};
 /// (9 Dec) The page of what is not built yet is the Store's (store/src/studio.rs `ask_layout`,
 /// `ring_key`), taken in here as it is, as Health takes it.
 #[allow(dead_code)]
@@ -47,6 +47,8 @@ pub enum Action {
     UnpairAgent,
     Sound,
     Brightness(u8),
+    Night(night::Settings),
+    Warmth(u8),
     /// Violet Shield's link to the Mac, on or off.
     Shield(bool),
     ScreenAccess(bool),
@@ -94,6 +96,7 @@ pub enum Page {
     Home,
     Agent,
     Display,
+    NightLight,
     Sound,
     Battery,
     Memory,
@@ -125,7 +128,7 @@ pub enum Page {
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 23] = [
+const PAGES: [Page; 24] = [
     Page::Type,
     Page::Spacing,
     Page::Bluetooth,
@@ -136,6 +139,7 @@ const PAGES: [Page; 23] = [
     Page::Agent,
     Page::Apps,
     Page::Display,
+    Page::NightLight,
     Page::Look,
     Page::Colours,
     Page::Home,
@@ -240,6 +244,7 @@ enum Part {
     Ramp { key: &'static str, label: &'static str },
     Presets { label: &'static str },
     Themes { label: &'static str },
+    NightTimes,
     Slider { key: &'static str, glyph: &'static str },
     Note(&'static str),
     /// The bounded series of battery levels sampled while Settings is visible.
@@ -342,6 +347,7 @@ fn title(page: Page) -> &'static str {
         Page::Home => "Home screen",
         Page::Agent => "Agent",
         Page::Display => "Display",
+        Page::NightLight => "Night Light",
         Page::Sound => "Sound and touch",
         Page::Battery => "Battery",
         Page::Memory => "Memory",
@@ -409,6 +415,96 @@ fn vpn_rows(st: &Status) -> Vec<(Row, Act)> {
         rows.push((Row::new("Disconnect VPN").caption("Restore the ordinary network route"), Act::VpnStop));
     }
     rows
+}
+
+fn night_summary(st: &Status) -> &'static str {
+    if st.night_unavailable { return "Unavailable"; }
+    match (st.night.mode, st.night.control) {
+        (night::Mode::Off, _) => "Off",
+        (_, night::Control::Pause) => "Paused",
+        (_, night::Control::Warm) => "Warm now",
+        (night::Mode::Scheduled, _) => "Scheduled",
+        (night::Mode::Adaptive, _) => "Adaptive",
+    }
+}
+
+fn night_page(st: &Status) -> Vec<Part> {
+    use night::{Control, Mode};
+    if st.night_unavailable {
+        return vec![Part::Note("Night Light is unavailable on this system.")];
+    }
+    let setting = st.night;
+    let (chosen, caption) = match setting.mode {
+        Mode::Off => (0, "Choose a mode to warm the display after dark."),
+        Mode::Scheduled => (1, "Each fade takes up to 30 minutes."),
+        Mode::Adaptive => (2, "No light sensor is available. Adaptive uses your schedule."),
+    };
+    let mut out = vec![Part::Choice {
+        id: "nightMode", label: "Mode", options: vec!["Off", "Scheduled", "Adaptive"], chosen, caption,
+    }];
+    if setting.mode != Mode::Off {
+        let (chosen, caption) = match setting.control {
+            Control::Run => (0, "Uses your phone’s local time."),
+            Control::Warm => (1, "Warm until you choose Auto."),
+            Control::Pause => (2, "Paused until you choose Auto."),
+        };
+        out.push(Part::Choice {
+            id: "nightControl", label: "Override", options: vec!["Auto", "Warm now", "Pause"], chosen, caption,
+        });
+    }
+    out.push(Part::Slider { key: "warmth", glyph: "moon" });
+    out.push(Part::NightTimes);
+    out
+}
+
+// One pair of keys for each endpoint. Wrap at midnight and step over the
+// other endpoint, so a tap can never create an ambiguous zero-length day.
+fn night_step(mut setting: night::Settings, i: usize) -> night::Settings {
+    let (at, other) = if i < 2 { (&mut setting.start, setting.end) } else { (&mut setting.end, setting.start) };
+    let step = if i % 2 == 0 { 86_400 - 900 } else { 900 };
+    *at = (*at + step) % 86_400;
+    if *at == other { *at = (*at + step) % 86_400; }
+    setting
+}
+
+const NIGHT_STEP: f32 = size::CONTROL_MD;
+fn control_label_height() -> f32 {
+    if studio::on() { studio::label_height() } else { parts::caption_style().line + LABEL_GAP }
+}
+
+fn night_label(cv: &mut Canvas, f: &Typography, label: &str, y: f32) -> f32 {
+    if studio::on() { studio::part_name(cv, f, label, y) }
+    else { y + parts::note(cv, f, label, layout::MARGIN, y, FULL) + LABEL_GAP }
+}
+
+fn night_button(i: usize) -> (f32, f32) {
+    let x = layout::MARGIN + FULL - NIGHT_STEP - if i % 2 == 0 { 154.0 } else { 0.0 };
+    (x, (i / 2) as f32 * (NIGHT_STEP + space::S8))
+}
+
+fn night_step_at(x: f32, y: f32) -> Option<usize> {
+    let y = y - control_label_height();
+    (0..4).find(|&i| {
+        let (left, top) = night_button(i);
+        (left..left + NIGHT_STEP).contains(&x) && (top..top + NIGHT_STEP).contains(&y)
+    })
+}
+
+fn night_times(cv: &mut Canvas, f: &Typography, setting: night::Settings, y: f32, pressed: Option<usize>) {
+    let top = night_label(cv, f, "Schedule", y);
+    let style = fp::t().label;
+    for (n, (name, time)) in [("Starts", setting.start), ("Ends", setting.end)].into_iter().enumerate() {
+        let (minus, dy) = night_button(n * 2);
+        let (plus, _) = night_button(n * 2 + 1);
+        let y = top + dy + (NIGHT_STEP - style.line) * 0.5;
+        let pad = if studio::on() { studio::LABEL_IN } else { layout::PAD };
+        let clock = format!("{:02}:{:02}", time / 3600, time / 60 % 60);
+        f.label(cv, style, name, layout::MARGIN + pad, y, fp::g().ink_1);
+        parts::one_line_mid(cv, f, style, &clock, minus + NIGHT_STEP, plus, y, fp::g().ink_1);
+        for (i, (x, glyph)) in [(minus, "minus"), (plus, "plus")].into_iter().enumerate() {
+            parts::key(cv, f, x, top + dy, NIGHT_STEP, NIGHT_STEP, "", Some(glyph), Tone::Key, pressed == Some(n * 2 + i));
+        }
+    }
 }
 
 fn page(page: Page, st: &Status) -> Vec<Part> {
@@ -593,26 +689,19 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 seg("edgeRows", "Edge rows", Some("Used by Edge. Two rows of dots, or a ramp of three that thin out toward the screen.")),
             ]
         }
-        // settings.js `display`: the brightness, dark appearance, the theme. "Adapt to the light"
-        // is left out (VioletOS reads no light sensor), as are the typeface (the handset
-        // carries one) and the status bar (Display draws the band, not an application).
-        // (9 Dec, settings.js `display` in Studio: no theme to pick, Studio has no colour)
-        Page::Display if studio::on() => vec![
-            Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
-        ],
-        // (9 Dec, settings.js `display`: "in Studio no theme to pick, Studio has no colour") the
-        // owner's phone: the themes' list stood unseen under Dark appearance in Studio, and a touch
-        // there put Ivory on every app
-        Page::Display if studio::on() => vec![
-            Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
-        ],
-        Page::Display => vec![
-            Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
-            Part::Themes { label: "Theme" },
-        ],
+        Page::Display => {
+            let mut parts = vec![
+                Part::Slider { key: "brightness", glyph: "sun" },
+                rows(None, vec![
+                    switch("Dark appearance", None, "appearance", "dark", "light"),
+                    nav("Night Light", "moon", night_summary(st).into(), Act::Open(Page::NightLight)),
+                ]),
+            ];
+            // Studio has no colour theme picker.
+            if !studio::on() { parts.push(Part::Themes { label: "Theme" }); }
+            parts
+        }
+        Page::NightLight => night_page(st),
         // settings.js `sound`: the volume, touch signals and reduced motion. "Key click" is left
         // out: the system's click is played by the one sound service and would stop a sound
         // that is playing.
@@ -1390,6 +1479,7 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                     out.extend(options.iter().map(|o| (o.to_string(), at)));
                 }
                 Part::Ramp { label, .. } | Part::Presets { label } | Part::Themes { label } => out.push((label.to_string(), at)),
+                Part::NightTimes => out.push(("Schedule".into(), at)),
                 Part::Slider { key, .. } => out.push((capital(key), at)),
                 Part::Code { label, .. } => out.push((label.to_string(), at)),
                 Part::Key { word, .. } => out.push((word.to_string(), at)),
@@ -1832,6 +1922,8 @@ struct Down {
     /// It came down on a bar (brightness, volume): which, and its share then. The bar is
     /// dragged by the finger's travel from there, not set to where the finger is (slider.js).
     slider: Option<(&'static str, f32)>,
+    /// While dragging, the slider follows the finger. Persist once at lift.
+    warmth: Option<f32>,
     /// The slop taken out once the bar's drag was recognised (logical px).
     ox: Option<f32>,
     /// The list was moving: this touch caught it, and presses nothing.
@@ -2313,6 +2405,7 @@ impl Menu {
                 Part::Empty(_) => return studio::LINE,
                 Part::Note(text) => return studio::note_height(f, text),
                 Part::Readout { .. } => return studio::FIGURE_H,
+                Part::Slider { key: "warmth", .. } => return studio::label_height() + SLIDER_H,
                 Part::Slider { .. } => return SLIDER_H,
                 Part::Themes { .. } => return studio::label_height() + THEMES.len() as f32 * (studio::ROW + studio::seam()) - studio::seam(),
                 Part::Key { .. } => return studio::KEY_H,
@@ -2347,6 +2440,8 @@ impl Menu {
                 labelled(rows * (chip_size().1 + space::S8 + fp::t().caption.line) + (rows - 1.0) * space::S16)
             }
             Part::Themes { .. } => labelled(THEMES.len() as f32 * fp::look().row),
+            Part::NightTimes => control_label_height() + 2.0 * NIGHT_STEP + space::S8,
+            Part::Slider { key: "warmth", .. } => labelled(size::CONTROL_LG),
             Part::Slider { .. } => size::CONTROL_LG,
             Part::Note(text) => parts::note_height(f, text, FULL),
             Part::Offer => parts::offer_height(),
@@ -2715,8 +2810,15 @@ impl Menu {
                         }
                     }
                 }
+                Part::NightTimes => night_times(cv, f, st.night, y, self.pressed.filter(|&(part, _)| part == n).map(|(_, i)| i)),
                 Part::Slider { key, glyph } => {
-                    let share = slider_share(key, st);
+                    let (y, share) = if *key == "warmth" {
+                        let y = night_label(cv, f, "Warmth", y);
+                        let share = self.down.as_ref().and_then(|d| d.warmth).unwrap_or_else(|| slider_share(key, st));
+                        (y, share)
+                    } else {
+                        (y, slider_share(key, st))
+                    };
                     let value = ((share * 100.0).round() as u32).to_string();
                     let (shown, shift) = self.bar_at(key, share);
                     if studio {
@@ -2858,6 +2960,7 @@ impl Menu {
                     let i = segment(options.len());
                     (n, i, Act::Set(key, options[i].to_string()))
                 }),
+                Part::NightTimes => night_step_at(x, inner).map(|i| (n, i, Act::Choose("nightTime", i))),
                 Part::Choice { id, options, .. } => (0.0..seg_h).contains(&seg_y).then(|| {
                     let i = if studio { segment(options.len()) } else { choice_segment_at(f, x, layout::MARGIN, FULL, options) };
                     (n, i, Act::Choose(id, i))
@@ -2894,7 +2997,10 @@ impl Menu {
         let cy = y - top + self.scroll();
         let label = parts::caption_style().line + LABEL_GAP;
         list.iter().zip(&tops).find_map(|(part, at)| match part {
-            Part::Slider { key, .. } if cy >= *at && cy < at + if studio::on() { SLIDER_H } else { size::CONTROL_LG } => Some(*key),
+            Part::Slider { key, .. } => {
+                let y = at + if *key == "warmth" { control_label_height() } else { 0.0 };
+                (cy >= y && cy < at + self.height(part)).then_some(*key)
+            }
             Part::Spacing { key, .. } if cy >= at + label && cy < at + label + if studio::on() { SLIDER_H } else { studio::BAR_H } => Some(*key),
             _ => None,
         })
@@ -2971,7 +3077,7 @@ impl Menu {
                 self.adding_pressed = true;
                 // "Add a setting" is an accent key: felt as it goes down
                 fp::feel::haptic("press");
-                self.down = Some(Down { x, y, dragged: false, slider: None, ox: None, caught: false, foot: true });
+                self.down = Some(Down { x, y, dragged: false, slider: None, warmth: None, ox: None, caught: false, foot: true });
                 return None;
             }
         }
@@ -2986,7 +3092,7 @@ impl Menu {
             }
             // (on a bar too: a vertical move that starts there is the list's)
             let caught = y >= reach && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
-            self.down = Some(Down { x, y, dragged: false, slider: slider.filter(|_| !caught), ox: None, caught, foot: false });
+            self.down = Some(Down { x, y, dragged: false, slider: slider.filter(|_| !caught), warmth: None, ox: None, caught, foot: false });
             if caught {
                 self.held.cancel();
                 self.show_held();
@@ -3068,12 +3174,20 @@ impl Menu {
                     // (9 Dec) Studio's slider stretches toward the pull (fp::studio::slider_stretch);
                     // the system's own bar gives a little at its ends, no more
                     self.shift(key).set(if studio::on() { violet::faceplate::studio::slider_stretch(over * FULL) } else { rubberband(over * FULL, FULL) / 10.0 });
-                    self.set_share(key, raw.clamp(0.0, 1.0))
+                    let share = raw.clamp(0.0, 1.0);
+                    if key == "warmth" {
+                        self.down.as_mut()?.warmth = Some(share);
+                        self.notches.moved((share * 100.0).round() / 100.0);
+                        None
+                    } else {
+                        self.set_share(key, share)
+                    }
                 }
                 (TOUCH_UP, Some(_)) => {
+                    let warmth = down.warmth;
                     self.down = None;
                     self.shift(key).to(0.0, 0.0);
-                    None
+                    warmth.map(|share| Action::Warmth((share * 100.0).round() as u8))
                 }
                 (TOUCH_UP, None) => {
                     // a tap: the bar is set there, and its fill goes there on `snap`
@@ -3285,6 +3399,16 @@ impl Menu {
                 Some(Action::App)
             }
             Act::May(k, allow) => Some(Action::May(self.app()?, pages::MAY[k].0, allow)),
+            Act::Choose("nightMode", i) => Some(Action::Night(night::Settings {
+                mode: *[night::Mode::Off, night::Mode::Scheduled, night::Mode::Adaptive].get(i)?,
+                control: night::Control::Run,
+                ..st.night
+            })),
+            Act::Choose("nightControl", i) => Some(Action::Night(night::Settings {
+                control: *[night::Control::Run, night::Control::Warm, night::Control::Pause].get(i)?,
+                ..st.night
+            })),
+            Act::Choose("nightTime", i) => Some(Action::Night(night_step(st.night, i))),
             Act::Choose("shieldMode", i) => Some(Action::ShieldMode(i)),
             Act::Choose("apnPreset", i) => Some(Action::CellularApnPreset(i)),
             Act::Choose("ipFamily", i) => Some(Action::CellularIpFamily(i)),
@@ -3326,7 +3450,7 @@ impl Menu {
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
             Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
-            Act::Respace | Act::Retest => Some("tick"),
+            Act::Respace | Act::Retest | Act::Choose("nightTime", _) => Some("tick"),
             Act::Grant(..) => Some("commit"),
             Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
@@ -3348,6 +3472,7 @@ impl Menu {
     fn shift(&self, key: &'static str) -> std::cell::RefMut<'_, Motion> {
         let name = match key {
             "brightness" => "shift:brightness",
+            "warmth" => "shift:warmth",
             "seam" => "shift:seam",
             "homeGap" => "shift:homeGap",
             "homePad" => "shift:homePad",
@@ -3362,6 +3487,7 @@ impl Menu {
         let dragging = self.down.as_ref().is_some_and(|d| d.slider.is_some_and(|(k, _)| k == key) && d.ox.is_some());
         let (fill, shift) = match key {
             "brightness" => ("fill:brightness", "shift:brightness"),
+            "warmth" => ("fill:warmth", "shift:warmth"),
             "seam" => ("fill:seam", "shift:seam"),
             "homeGap" => ("fill:homeGap", "shift:homeGap"),
             "homePad" => ("fill:homePad", "shift:homePad"),
@@ -3388,6 +3514,7 @@ impl Menu {
         let held = self.down.as_ref().is_some_and(|d| d.slider.is_some_and(|(k, _)| k == key));
         let name = match key {
             "brightness" => "held:brightness",
+            "warmth" => "held:warmth",
             "seam" => "held:seam",
             "homeGap" => "held:homeGap",
             "homePad" => "held:homePad",
@@ -3411,10 +3538,11 @@ impl Menu {
             return None;
         }
         // a step of the bar is felt, a firmer one at either end (slider.js)
-        let steps = if key == "brightness" { 100.0 } else { 15.0 };
+        let steps = if matches!(key, "brightness" | "warmth") { 100.0 } else { 15.0 };
         self.notches.moved((share * steps).round() / steps);
         match key {
             "brightness" => Some(Action::Brightness((share * 100.0).round() as u8)),
+            "warmth" => Some(Action::Warmth((share * 100.0).round() as u8)),
             "volume" => {
                 let _ = violet::sys(&format!("volume {}", (share * 15.0).round() as u32));
                 Some(Action::Sound)
@@ -3469,6 +3597,7 @@ fn slider_share(key: &str, st: &Status) -> f32 {
     }
     match key {
         "brightness" => st.brightness as f32 / 100.0,
+        "warmth" => st.night.percent as f32 / 100.0,
         _ => st.volume.clamp(0, 15) as f32 / 15.0,
     }
 }
@@ -3577,6 +3706,87 @@ fn choice_segment_at(f: &Typography, x: f32, left: f32, w: f32, options: &[&str]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn night_light_controls_work_in_both_forms() {
+        use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+        let _held = look::hold_worn();
+        for form in ["faceplate", "studio"] {
+            for appearance in ["light", "dark"] {
+                let mut settings = vec![("form", form), ("appearance", appearance)];
+                if form == "studio" {
+                    settings.extend([("look", "Studio"), ("theme", "studio"), ("seam", "4")]);
+                }
+                look::wear(look::settings_from(&settings));
+                let mut menu = Menu::new();
+                let mut st = Status::default();
+                menu.open("display");
+                let (_, _, y) = row_middle(&menu, &st, |_, _, act| matches!(act, Act::Open(Page::NightLight)));
+                menu.activate(&st, 120.0, y);
+                assert_eq!(menu.page(), Page::NightLight);
+                assert!(names(&st).contains(&("Warmth".into(), Page::NightLight)));
+                assert_eq!(crate::requested_page("night-light", &mut menu), Some((Section::Menu, false)));
+                menu.reset();
+                assert_eq!(menu.page(), Page::NightLight);
+                let choose = |menu: &mut Menu, st: &mut Status, part, x| {
+                    let (top, _) = menu.window(st);
+                    let (tops, _) = menu.place(&menu.parts(st));
+                    let y = top + tops[part] + control_label_height() + 20.0;
+                    let Some(Action::Night(next)) = menu.activate(st, x, y) else { panic!("choice {x} {y}") };
+                    st.night = next;
+                };
+                choose(&mut menu, &mut st, 0, 175.0);
+                assert_eq!(night_summary(&st), "Scheduled");
+                choose(&mut menu, &mut st, 0, 297.0);
+                assert_eq!(night_summary(&st), "Adaptive");
+                choose(&mut menu, &mut st, 1, 175.0);
+                assert_eq!(night_summary(&st), "Warm now");
+                choose(&mut menu, &mut st, 1, 297.0);
+                assert_eq!(night_summary(&st), "Paused");
+                choose(&mut menu, &mut st, 1, 54.0);
+                assert_eq!(st.night.control, night::Control::Run);
+                let (top, bottom) = menu.window(&st);
+                let (tops, _) = menu.place(&menu.parts(&st));
+                let y = top + tops[2] + control_label_height() + 24.0;
+                assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 120.0, y), None);
+                assert_eq!(touch_at(&mut menu, &st, TOUCH_MOVE, 164.0, y), None);
+                assert!(matches!(touch_at(&mut menu, &st, TOUCH_UP, 164.0, y), Some(Action::Warmth(80))));
+                let initial = st.night;
+                for i in 0..4 {
+                    let (x, dy) = night_button(i);
+                    let y = top + tops[3] + control_label_height() + dy + 24.0;
+                    assert!(y + 24.0 <= bottom, "{form} schedule clipped at {y} / {bottom}");
+                    let Some(Action::Night(next)) = menu.activate(&st, x + 24.0, y) else { panic!("button {i}") };
+                    assert_ne!(next, st.night);
+                    st.night = next;
+                }
+                assert_eq!(st.night, initial);
+                if let Ok(dir) = std::env::var("SETTINGS_PREVIEW") {
+                    let mut cv = Canvas::new(violet::W, violet::H);
+                    let mut clean = Menu::new();
+                    clean.open("NightLight");
+                    clean.draw(&mut cv, &st, &Fonts::faceplate());
+                    let rgba: Vec<u8> = cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                    std::fs::write(format!("{dir}/night-{form}-{appearance}.rgba"), rgba).unwrap();
+                }
+                choose(&mut menu, &mut st, 0, 55.0);
+                assert_eq!(night_summary(&st), "Off");
+                assert!(menu.back());
+                assert_eq!(menu.page(), Page::Root);
+            }
+        }
+        look::wear(Settings::default());
+    }
+
+    #[test]
+    fn night_light_steps_wrap_and_never_create_equal_endpoints() {
+        let setting: night::Settings = "adaptive,00:00,00:15,70,pause".parse().unwrap();
+        assert_eq!(night_step(setting, 0).start, 23 * 3600 + 45 * 60);
+        assert_eq!(night_step(setting, 1).start, 30 * 60);
+        assert_eq!(night_step(setting, 2).end, 23 * 3600 + 45 * 60);
+        let unavailable = Status { night_unavailable: true, ..Status::default() };
+        assert!(matches!(night_page(&unavailable).as_slice(), [Part::Note(_)]));
+    }
 
     /// The keys a page sets, in order (segmented controls, ramps, presets, themes, picks and
     /// switches of the look).
@@ -3859,7 +4069,7 @@ mod tests {
         assert_eq!(rows[0].0.caption.as_deref(), Some("The handset answers a press with a tap"));
         let display = page(Page::Display, &st);
         assert!(matches!(display[0], Part::Slider { key: "brightness", .. }));
-        assert_eq!(row_labels(&display[1]), ["Dark appearance"]);
+        assert_eq!(row_labels(&display[1]), ["Dark appearance", "Night Light"]);
         assert!(matches!(display[2], Part::Themes { label: "Theme" }));
         // thrown: the setting takes the other value
         let mut menu = Menu::new();

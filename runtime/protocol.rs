@@ -701,6 +701,8 @@ pub const SCREEN_BACK: u32 = 0x5c07;
 /// Set or query panel backlight brightness (value 0..=100, or u32::MAX to query).
 /// Reply arg is the active brightness percent (0..=100).
 pub const SCREEN_BRIGHTNESS: u32 = 0x5c08;
+/// Display-only warmth. Value is Tone::encode() from compositor/night_light.rs.
+pub const SCREEN_NIGHT_LIGHT: u32 = 0x5c13;
 /// The agent's screen held from the bottom edge (os/agent.js `lip`): while
 /// the finger drags, the screen is the liquid's outline at p, which Display
 /// draws over what the surface holds. value LIP_HOLD: arg the finger's way up

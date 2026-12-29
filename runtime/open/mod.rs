@@ -81,6 +81,7 @@ pub mod shm;
 pub mod sysui;
 pub mod mic_policy;
 pub mod trusted_ui;
+mod night_light;
 mod snapshot;
 pub mod policy;
 pub mod manifest;
@@ -2304,6 +2305,8 @@ impl Runtime {
             }
         }
         trusted_ui::drop_top_set();
+        // A mirrored snapshot may also remove display.night entirely.
+        trusted_ui::night_changed();
         self.apps_changed();
         log!("twin prefs applied to {} (fp.rev={}, {} bytes)",
             manifest::SETTINGS, plan.bumped_rev, plan.merged_settings.len());

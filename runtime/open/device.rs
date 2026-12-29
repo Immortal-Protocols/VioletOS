@@ -4217,6 +4217,13 @@ impl Runtime {
                 }
             }
             Some("set") => self.sys_set(words),
+            Some("night-light") => {
+                if super::trusted_ui::night_available() {
+                    self.setting(super::night_light::KEY).unwrap_or_default() + "\n"
+                } else {
+                    String::from("error unavailable\n")
+                }
+            }
             // Off unless Settings turned the Mac link on (shield.rs `LINK_FILE`).
             Some("shield-agent") if !self.shield.link => String::from("error off"),
             Some("shield-agent") =>
@@ -4941,6 +4948,11 @@ impl Runtime {
         if key == "agent.cmd" && !super::sysui::agent_command_setting_allowed(value) {
             return String::from("error use agent-unpair\n");
         }
+        if key == super::night_light::KEY {
+            if value.parse::<super::night_light::policy::Settings>().is_err() || !super::trusted_ui::night_available() {
+                return String::from("error\n");
+            }
+        }
         if is_ephemeral_setting(key) {
             self.ephemeral_settings.insert(String::from(key), String::from(value));
             if key == "agent.cmd" {
@@ -4965,6 +4977,7 @@ impl Runtime {
         text.push('\n');
         if text.len() <= super::twin::MAX_PREFS_BYTES && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
             Self::sync_trusted_ui_setting(key, value);
+            if key == super::night_light::KEY { super::trusted_ui::night_changed(); }
             self.sync_twin_dirty();
             String::from("ok\n")
         } else {

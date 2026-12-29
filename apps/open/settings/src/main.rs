@@ -6,6 +6,9 @@ mod battery;
 mod bluetooth;
 mod fingerprint;
 mod memory;
+#[allow(dead_code)]
+#[path = "../../../../system/compositor/night_light.rs"]
+mod night;
 mod pages;
 mod faceplate;
 mod wifi;
@@ -52,6 +55,7 @@ fn requested_page(asked: &str, menu: &mut faceplate::Menu) -> Option<(Section, b
         "fingerprint" => (Section::Fingerprint, false),
         "updates" => (Section::Updates, false),
         "updates-start" => (Section::Updates, true),
+        "night-light" => { menu.open_shortcut(faceplate::Page::NightLight); (Section::Menu, false) }
         "battery" => { menu.open_shortcut(faceplate::Page::Battery); (Section::Menu, false) }
         _ => return None,
     };
@@ -71,7 +75,10 @@ fn status(mut history: battery::History) -> Status {
     let screen = violet::fields(&violet::sys("screen-access status"));
     let usb = violet::fields(&violet::sys("usb"));
     let (fp_ready, fp_enrolled, fp_unlock) = fingerprint::probe_summary();
+    let night = violet::sys("night-light");
     let mut out = Status {
+        night: night.trim().parse().unwrap_or_default(),
+        night_unavailable: night.trim().starts_with("error"),
         shield_mode: if on { pages::parse_shield_mode(&violet::sys("shield-mode")) } else { None },
         uses: None,
         usb_phase: st.get("usb_phase").and_then(|s| s.parse().ok()),
@@ -214,6 +221,8 @@ impl App {
         match action {
             Action::System(section) => self.go(section),
             Action::Brightness(pct) => self.set_brightness(pct),
+            Action::Night(setting) => self.set_night(setting),
+            Action::Warmth(percent) => self.set_night(night::Settings { percent, ..self.status.night }),
             Action::OpenAgent => {
                 let _ = violet::sys("open /apps/agent");
             }
@@ -431,6 +440,15 @@ impl App {
                     self.menu.tell("Could not power off", "");
                 }
             }
+        }
+    }
+
+    fn set_night(&mut self, setting: night::Settings) {
+        if setting == self.status.night { return; }
+        if violet::sys(&format!("set display.night {setting}")).trim() == "ok" {
+            self.status.night = setting;
+        } else {
+            self.menu.tell("Could not save Night Light", "Try again in a moment");
         }
     }
 

@@ -23,6 +23,7 @@
 //! prompt, read their pixels, see the passcode's keys, or try a passcode.
 use super::device;
 use super::mic_policy;
+use super::night_light;
 use super::policy::{Cap, Decision};
 use super::sysui::{self, Mode};
 use super::{sys, Runtime};
@@ -112,6 +113,8 @@ struct State {
     /// Cached `time.city` index (`0..20`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
     pub(super) time_city: Option<usize>,
     pub(super) time_24h: Option<bool>,
+    night: night_light::Controller,
+    night_available: Option<bool>,
     pub(super) fp_unlock: Option<bool>,
     battery_checked: Option<u64>,
     battery_present: bool,
@@ -172,6 +175,8 @@ fn st() -> &'static mut State {
             last_home_ground: None,
             time_city: None,
             time_24h: None,
+            night: night_light::Controller::default(),
+            night_available: None,
             fp_unlock: None,
             battery_checked: None,
             battery_present: false,
@@ -486,6 +491,18 @@ pub fn drop_top_set() {
 /// `time.city` was set: city index `0..20` for status-bar local time.
 pub fn time_city_set(city: usize) {
     st().time_city = Some(city);
+    night_changed();
+}
+
+pub fn night_changed() { st().night.invalidate(); }
+
+/// A Display that predates the private canvas, or booted without room for
+/// one, cannot apply a filter. Probe once, only if used or asked by Settings.
+pub fn night_available() -> bool {
+    if let Some(available) = st().night_available { return available; }
+    let available = call(Message::new(GET, SCREEN_NIGHT_LIGHT, 0)).op == OK;
+    st().night_available = Some(available);
+    available
 }
 
 /// `time.24h` was set: true for 24-hour clock, false for 12-hour clock (default).
@@ -785,10 +802,10 @@ impl Runtime {
             st().charge_checked = Some(now);
             st().charging = info.op == OK && matches!(state, POWER_CHARGE_CHARGING | POWER_CHARGE_FULL);
         }
-        if st().time_city.is_none() {
+        if st().time_city.is_none() && opened() {
             st().time_city = Some(self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0));
         }
-        if st().time_24h.is_none() {
+        if st().time_24h.is_none() && opened() {
             st().time_24h = Some(self.setting("time.24h").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")));
         }
         if st().fp_unlock.is_none() && opened() {
@@ -796,7 +813,20 @@ impl Runtime {
             fp_unlock_set(on);
         }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
-        let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
+        let city = st().time_city.unwrap_or(0);
+        let minute = super::tz::band_minute(utc_secs, city, st().time_24h.unwrap_or(false));
+        if st().night.unloaded() && opened() {
+            let saved = self.setting(night_light::KEY).unwrap_or_default();
+            st().night.load(&saved);
+        }
+        if !st().asleep && st().night_available != Some(false) {
+            let update = st().night.tick(now, utc_secs, city, night_light::ambient_lux);
+            if let Some(tone) = update {
+                if night_available() && call(Message::new(EXECUTE, SCREEN_NIGHT_LIGHT, tone.encode())).op == OK {
+                    st().night.accepted(tone);
+                }
+            }
+        }
         let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 };
         let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent, words);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);

@@ -4,7 +4,7 @@
 //! screen, the pad and the prompts before the Open Runtime sees any; the
 //! passcode checked against a model of Storage's key block through the
 //! window. tests/integration runs the same server against the shipped Storage.
-use crate::display::{Hardware, CLASSIC_W, PIXELS, TAIL_WORDS};
+use crate::display::{night_light::Tone, switch_canvas, Hardware, CLASSIC_W, PIXELS, TAIL_WORDS};
 use crate::protocol::*;
 use crate::scene::{Rect, H, W};
 use crate::server::{self, vfsproto, Board, Display, FpState, OPEN, RUNTIME_BADGE};
@@ -47,6 +47,9 @@ struct Systems {
 
 struct Phone {
     screen: Vec<u32>,
+    canvas: Vec<u32>,
+    tone: Option<Tone>,
+    rendered: usize,
     /// What the Open Runtime draws (its next frame), and its two surfaces:
     /// `show` draws the frame into the one Display gives it and hands it over.
     surface: Vec<u32>,
@@ -141,6 +144,9 @@ impl Phone {
     fn new() -> Phone {
         Phone {
             screen: vec![0; PIXELS + TAIL_WORDS],
+            canvas: Vec::new(),
+            tone: Some(Tone::NEUTRAL),
+            rendered: 0,
             surface: vec![0; PIXELS],
             surfaces: [vec![0; PIXELS], vec![0; PIXELS]],
             now: 1_000_000_000,
@@ -259,7 +265,17 @@ impl Hardware for Phone {
             // (a read of device memory, or a write the caller makes through it)
             self.now += 150;
         }
-        &mut self.screen
+        if self.tone.is_some_and(Tone::active) { &mut self.canvas } else { &mut self.screen }
+    }
+    fn scanout_tail(&mut self) -> &mut [u32] {
+        if self.tone.is_some_and(Tone::active) { &mut self.screen[PIXELS..] } else { &mut self.scanout()[PIXELS..] }
+    }
+    fn night_light(&self) -> Option<Tone> { self.tone }
+    fn set_night_light(&mut self, tone: Tone) {
+        assert!(self.scanout_pair_ready());
+        self.canvas.resize(PIXELS, 0);
+        switch_canvas(self.tone.unwrap(), tone, &mut self.canvas, &mut self.screen[..PIXELS]);
+        self.tone = Some(tone);
     }
     fn ticks(&mut self) -> u32 {
         (self.now / 1000) as u32
@@ -271,7 +287,8 @@ impl Hardware for Phone {
         self.at_call();
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
-            self.screen[a..b].copy_from_slice(&self.surfaces[buf][a..b]);
+            let target = if self.tone.is_some_and(Tone::active) { &mut self.canvas } else { &mut self.screen };
+            target[a..b].copy_from_slice(&self.surfaces[buf][a..b]);
         }
         self.wrote(r.y0, r.y1, r.area());
     }
@@ -283,7 +300,8 @@ impl Hardware for Phone {
     fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
         self.at_call();
         let at = (y * W + x0) as usize;
-        self.screen[at..at + px.len()].copy_from_slice(px);
+        let target = if self.tone.is_some_and(Tone::active) { &mut self.canvas } else { &mut self.screen };
+        target[at..at + px.len()].copy_from_slice(px);
         self.put_rows += 1;
         self.put_px += px.len() as u64;
         if y < 128 {
@@ -291,7 +309,12 @@ impl Hardware for Phone {
         }
         self.wrote(y, y + 1, px.len() as u64);
     }
-    fn clean(&mut self, _y0: u32, _y1: u32) {
+    fn clean(&mut self, y0: u32, y1: u32) {
+        if let Some(tone) = self.tone.filter(|tone| tone.active()) {
+            let range = (y0 * W) as usize..(y1 * W) as usize;
+            self.rendered += range.len();
+            tone.render(&mut self.screen[range.clone()], &self.canvas[range]);
+        }
         self.at_call();
     }
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
@@ -5438,4 +5461,133 @@ fn dual_pipe_vulkan_snapshot_captures_completed_front_while_overlay_flips_and_pr
     assert_eq!(rep.op, OK);
     let rgb = read_rgb(&mut d, &mut p, rep.arg, 7);
     assert_eq!(&rgb[mid..mid + 3], &[0x22, 0x66, 0xaa]);
+}
+
+#[test]
+fn night_light_preserves_sources_and_captures_through_damage_and_prompts() {
+    let (mut d, mut p) = phone(None);
+    let warmth = Tone::decode(0x285a).unwrap();
+    let set = |d: &mut Display, p: &mut Phone, tone: Tone| {
+        assert_eq!(call(d, p, Message::new(EXECUTE, SCREEN_NIGHT_LIGHT, tone.encode())).op, OK);
+    };
+    let white = 0xffff_ffff;
+    p.surface.fill(white);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let raw = p.screen[..PIXELS].to_vec();
+    assert!(p.canvas.is_empty() && p.rendered == 0);
+    set(&mut d, &mut p, warmth);
+    assert_eq!(p.rendered, PIXELS);
+    assert_eq!(p.canvas, raw);
+    assert!(p.screen.iter().zip(&raw).all(|(&px, &src)| px == warmth.pixel(src)));
+    set(&mut d, &mut p, warmth);
+    assert_eq!(p.rendered, PIXELS, "identical gains do not repaint");
+    let at = (200 * W + 100) as usize;
+    let patch = 0xff00_aabb;
+    p.surface[at] = patch;
+    show(&mut d, &mut p, Rect::new(100, 200, 101, 201));
+    assert_eq!(p.screen[at], warmth.pixel(patch));
+    assert_eq!(p.screen[at + 1], warmth.pixel(white), "a partial update never compounds the filter");
+    assert_eq!(p.rendered, PIXELS + W as usize);
+    assert_eq!(p.surfaces[d.comp.front.unwrap()], p.surface);
+    let mut request = Message::new(EXECUTE, SCREEN_SNAPSHOT, SNAPSHOT_BEGIN_GRANTED);
+    request.data[..4].copy_from_slice(&7u32.to_le_bytes());
+    let reply = call(&mut d, &mut p, request);
+    assert_eq!(reply.op, OK);
+    let mut read = Message::new(EXECUTE, SCREEN_SNAPSHOT, SNAPSHOT_READ).with_arg(reply.arg);
+    read.data[..4].copy_from_slice(&7u32.to_le_bytes());
+    let mut rgb = vec![];
+    while rgb.len() < SNAPSHOT_BYTES {
+        let got = call(&mut d, &mut p, read);
+        assert_eq!(got.op, OK);
+        rgb.extend_from_slice(&got.text()[..got.arg as usize]);
+    }
+    let pixel = 3 * (100 * SNAPSHOT_W + 50);
+    assert_eq!(&rgb[pixel..pixel + 6], &[0, 0xaa, 0xbb, 255, 255, 255]);
+    let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(321);
+    m.put_text(b"RECORDER");
+    m.tail[0] = 1;
+    assert_eq!(call(&mut d, &mut p, m).op, OK);
+    assert_eq!(p.pixel(2, 2), warmth.pixel(ui::ACCENT));
+    assert_eq!(p.pixel(50, trusted::PROMPT_Y + 20), warmth.pixel(ui::PANEL));
+    let prompt = p.canvas.clone();
+    let mild = Tone::decode(0x142d).unwrap();
+    set(&mut d, &mut p, mild);
+    assert!(p.screen.iter().zip(&prompt).all(|(&px, &src)| px == mild.pixel(src)));
+    set(&mut d, &mut p, Tone::NEUTRAL);
+    assert_eq!(&p.screen[..PIXELS], &prompt);
+    assert!(p.canvas.iter().all(|&px| px == 0));
+}
+
+#[test]
+fn night_light_switches_direct_app_layers_only_when_ready() {
+    for alpha in [false, true] {
+        let mut p = Phone::new();
+        p.layer_capable = true;
+        p.layer_alpha = alpha;
+        p.double_buffered = alpha;
+        p.cached = true;
+        let mut d = Display::new();
+        let mut sync_app = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        sync_app.put_text(b"NOTES");
+        sync_app.data[24..28].copy_from_slice(&((1u32 << 31) | 8 * 60 + 14).to_le_bytes());
+        call(&mut d, &mut p, sync_app);
+        let original = 0xff99_eeff;
+        p.surface.fill(original);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        d.comp.frame_done(&mut p, false);
+        assert!(p.layer.is_some());
+        let warm = Tone::decode(0x285a).unwrap();
+        p.flip_pending = true;
+        assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_NIGHT_LIGHT, warm.encode())).op, OK);
+        assert!(p.layer.is_some() && p.canvas.is_empty());
+        p.flip_pending = false;
+        d.tick(&mut p);
+        assert!(p.layer.is_none());
+        assert_eq!(p.pixel(100, 800), warm.pixel(original));
+        if cfg!(band_over_app) && alpha {
+            assert_eq!(p.pixel(2, 2), warm.pixel(original));
+            assert!(p.screen[..(BAND_H * W) as usize].iter().any(|&px| px != warm.pixel(original)));
+        }
+        assert!(p.screen.iter().zip(&p.canvas).all(|(&px, &src)| px == warm.pixel(src)));
+        assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_NIGHT_LIGHT, 0)).op, OK);
+        assert!(p.layer.is_some());
+        assert_eq!(p.pixel(100, 800), original);
+        assert!(p.canvas.iter().all(|&px| px == 0));
+    }
+}
+
+#[test]
+fn night_light_rejects_invalid_gains_untrusted_callers_and_absent_canvas() {
+    let (mut d, mut p) = phone_with(None, true);
+    let warm = Message::new(EXECUTE, SCREEN_NIGHT_LIGHT, 0x285a);
+    assert_ne!(d.call(&mut p, RUNTIME_BADGE, warm).op, OK);
+    for word in [u32::MAX, 0x2800, 0x005a, 0x295b] {
+        assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_NIGHT_LIGHT, word)).op, INVALID);
+    }
+    p.tone = None;
+    assert_eq!(call(&mut d, &mut p, warm).op, INVALID);
+    assert!(p.layer.is_some() && p.canvas.is_empty() && p.rendered == 0);
+}
+
+#[test]
+fn night_light_reaches_classic_apps_and_survives_lock_sleep_and_wake() {
+    let tone = Tone::decode(0x285a).unwrap();
+    let (mut d, mut p) = phone(Some("1357"));
+    assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_NIGHT_LIGHT, tone.encode())).op, OK);
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    assert_eq!(p.pixel(2, 2), tone.pixel(ui::ACCENT));
+    assert_eq!(p.pixel(45, 805), tone.pixel(ui::PANEL));
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, BUSY);
+    assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
+    assert!(p.screen[..PIXELS].iter().all(|&px| px == 0));
+    assert!(p.canvas.iter().all(|&px| px == 0));
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    assert_eq!(p.pixel(45, 805), tone.pixel(ui::PANEL));
+
+    let (mut d, mut p) = phone(None);
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_NIGHT_LIGHT, tone.encode()));
+    let frame = Message::new(EXECUTE, PRESENT, 1).with_arg(400);
+    assert_eq!(d.call(&mut p, RUNTIME_BADGE, frame).op, OK);
+    assert_eq!(p.pixel(360, 800), tone.pixel(0xff00_ff00));
 }
