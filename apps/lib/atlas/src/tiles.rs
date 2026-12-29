@@ -149,7 +149,8 @@ pub struct Cache {
     // The ground of the last submitted grid and the newest source snapshot.
     submitted: Arc<Ground>,
     latest: Arc<Ground>,
-    receive: Receiver<(Layer, Option<Layer>)>,
+    receive: Receiver<Layer>,
+    fallback: Receiver<Layer>,
     first: Option<Request>,
     pending: bool,
     last_scale: f64,
@@ -163,6 +164,7 @@ impl Cache {
     pub fn new(ground: &Arc<Ground>, tones: &Tones, cam: &Camera, region: (f64, f64, f64)) -> Option<Self> {
         let (send, jobs) = mpsc::channel::<(Request, Arc<Ground>)>();
         let (done, receive) = mpsc::channel();
+        let (early, fallback) = mpsc::channel();
         let tones = Arc::new(tones.clone());
         let client = Arc::downgrade(&tones);
         std::thread::Builder::new().name("map tiles".into()).spawn(move || {
@@ -170,19 +172,18 @@ impl Cache {
             let mut mask = Mask::new(Rect::new(0, 0, SIDE, SIDE));
             while let Ok((job, data)) = jobs.recv() {
                 let mut layer = Layer { z: job.z, area: job.area, tiles: job.retained };
+                // Make the wide fallback available before rasterising the margins.
+                if first {
+                    let Some(inks) = client.upgrade() else { return };
+                    first = false;
+                    if early.send(overview(&data, &inks, region)).is_err() { return; }
+                }
                 for at in job.missing {
                     // A change of region, sheet, or permission drops the owner.
                     let Some(inks) = client.upgrade() else { return };
                     layer.tiles.push(Tile::paint_with(at, job.z, &data, &inks, &mut mask));
                 }
-                let overview = if first {
-                    let Some(inks) = client.upgrade() else { return };
-                    first = false;
-                    Some(overview(&data, &inks, region))
-                } else {
-                    None
-                };
-                if done.send((layer, overview)).is_err() {
+                if done.send(layer).is_err() {
                     return;
                 }
             }
@@ -193,7 +194,7 @@ impl Cache {
         let area = map().offset(x.round() as i32, y.round() as i32);
         let front = Layer { z: cam.z, area, tiles: vec![Tile::paint(area, cam.z, ground, &tones)] };
         let first = Some(Request::new(cam, cam.z, &[]));
-        Some(Self { send, submitted: ground.clone(), latest: ground.clone(), receive, first, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None })
+        Some(Self { send, submitted: ground.clone(), latest: ground.clone(), receive, fallback, first, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None })
     }
 
     /// Reuse the old grid under a new streamed view. Only a source tile
@@ -235,6 +236,11 @@ impl Cache {
         self.latest = ground.clone();
     }
 
+    pub fn covers(&self, cam: &Camera, style: usize) -> bool {
+        self.tones.sheet == super::sheets::STYLES[style].sheet.as_ref()
+            && self.overview.as_ref().is_some_and(|o| o.bounds(cam).intersect(map()) == map())
+    }
+
     pub fn settled(&self) -> bool {
         !self.pending && self.first.is_none() && Arc::ptr_eq(&self.submitted, &self.latest)
     }
@@ -260,18 +266,18 @@ impl Cache {
         if !self.pending {
             return self.settle.is_some_and(|at| now >= at);
         }
-        let (batch, overview) = match self.receive.try_recv() {
+        let early = self.fallback.try_recv().ok();
+        let fresh = early.is_some();
+        if fresh { self.overview = early; }
+        let batch = match self.receive.try_recv() {
             Ok(batch) => batch,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return fresh && !self.latest.parts.is_empty(),
             Err(TryRecvError::Disconnected) => {
                 self.pending = false;
                 return true;
             }
         };
         self.pending = false;
-        if overview.is_some() {
-            self.overview = overview;
-        }
         let front = &mut self.front;
         front.tiles.retain(|t| front.z == batch.z && t.at.width() == SIDE
             && batch.area.contains(t.at.x0, t.at.y0) && !batch.tiles.iter().any(|new| new.at == t.at));
@@ -370,7 +376,7 @@ mod tests {
 
     fn finish(cache: &mut Cache) {
         let until = Instant::now() + Duration::from_secs(5);
-        while !cache.ready(Instant::now()) {
+        while !cache.ready(Instant::now()) || cache.pending {
             assert!(Instant::now() < until, "no tile reply");
             std::thread::sleep(Duration::from_millis(1));
         }

@@ -134,6 +134,7 @@ struct View {
 }
 #[derive(Clone)]
 struct Job {
+    reuse: bool,
     view: View,
     cam: Camera,
     tones: Tones,
@@ -317,11 +318,12 @@ impl Memory {
         {
             self.parts.clear()
         }
-        let parents = if job.cam.z < 0.6 && tiles.len() > 1 {
+        let mut parents = if job.cam.z < 0.6 && tiles.len() > 1 {
             overview(&tiles)
         } else {
             Vec::new()
         };
+        parents.sort_by_key(|t| !self.parts.iter().any(|p| p.tile == *t));
         let new_area = !parents.is_empty() && !self.parts.iter().any(|p| tiles.contains(&p.tile));
         self.parts
             .retain(|p| tiles.contains(&p.tile) || parents.contains(&p.tile));
@@ -329,11 +331,21 @@ impl Memory {
         let mut ground = Ground::default();
 
         let mut complete = 0;
-        let mut previewed = false;
+        // Only the first view needs a synchronous opening raster. Nearby
+        // pans can feed the existing painter while it shows the overview.
+        let mut previewed = job.reuse;
         // Reuse already decoded detail first. A preview must not cover an
         // existing sharp street with a coarse parent during a short pan.
         let mut order = tiles.clone();
-        order.sort_by_key(|t| !self.parts.iter().any(|p| p.tile == *t));
+        order.sort_by_key(|t| {
+            if self.parts.iter().any(|p| p.tile == *t) {
+                0
+            } else if source.store.best(&[*t]).is_some() {
+                1
+            } else {
+                2
+            }
+        });
         let retained = order
             .iter()
             .take_while(|t| self.parts.iter().any(|p| p.tile == **t))
@@ -427,7 +439,7 @@ impl Memory {
                 let cache = if previewed {
                     None
                 } else {
-                    Cache::new(&base, &job.tones, &cam, (cam.x, cam.y, 2400. / cam.z))
+                    Cache::new(&base, &job.tones, &cam, (cam.x, cam.y, 4000. / cam.z))
                 };
                 if previewed || cache.is_some() {
                     preview(Frame {
@@ -463,7 +475,7 @@ impl Memory {
         let cache = if previewed || ground.is_empty() {
             None
         } else {
-            Cache::new(&ground, &job.tones, &cam, (cam.x, cam.y, 2400. / cam.z))
+            Cache::new(&ground, &job.tones, &cam, (cam.x, cam.y, 4000. / cam.z))
         };
         let status = if tiles.is_empty() {
             "Outside map bounds"
@@ -493,15 +505,35 @@ impl Memory {
     }
 }
 
+#[derive(Default)]
+struct Pending {
+    clear: bool,
+    next: Option<(usize, Job)>,
+}
+impl Pending {
+    fn replace(&mut self, id: usize, task: Task) {
+        self.next = match task {
+            Task::Cancel => {
+                self.clear = true;
+                None
+            }
+            Task::Load(job) => Some((id, job)),
+        };
+    }
+}
+
 struct Worker {
-    send: mpsc::Sender<(usize, Task)>,
+    send: mpsc::SyncSender<()>,
+    pending: Arc<Mutex<Pending>>,
     receive: mpsc::Receiver<(usize, Update)>,
     generation: Arc<AtomicUsize>,
     wanted: Arc<Mutex<Vec<Tile>>>,
 }
 impl Worker {
     fn start() -> Option<Self> {
-        let (send, jobs) = mpsc::channel::<(usize, Task)>();
+        let (send, jobs) = mpsc::sync_channel(1);
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let slot = pending.clone();
         let (done, receive) = mpsc::sync_channel(1);
         let generation = Arc::new(AtomicUsize::new(0));
         let seq = generation.clone();
@@ -519,44 +551,48 @@ impl Worker {
                     detail: "",
                 };
                 let mut mem = Memory::default();
-                for (id, task) in jobs {
+                for () in jobs {
+                    let pending = std::mem::take(&mut *slot.lock().unwrap());
+                    if pending.clear {
+                        mem = Memory::default();
+                    }
+                    let Some((id, job)) = pending.next else {
+                        continue;
+                    };
                     let current = || seq.load(SeqCst) == id;
-                    match task {
-                        Task::Cancel => mem = Memory::default(),
-                        Task::Load(job) if current() => {
-                            let view = job.view.clone();
-                            let result = mem.stream(
-                                &mut source,
-                                job,
-                                &current,
-                                &|tile| latest.lock().unwrap().contains(&tile),
-                                &mut |frame| {
-                                    if current() {
-                                        // Never drop the first cache. Later previews are cumulative.
-                                        if frame.cache.is_some() {
-                                            let _ = done.send((id, Update::Base(frame)));
-                                        } else {
-                                            let _ = done.try_send((id, Update::Base(frame)));
-                                        }
+                    if current() {
+                        let view = job.view.clone();
+                        let result = mem.stream(
+                            &mut source,
+                            job,
+                            &current,
+                            &|tile| latest.lock().unwrap().contains(&tile),
+                            &mut |frame| {
+                                if current() {
+                                    // Never drop the first cache. Later previews are cumulative.
+                                    if frame.cache.is_some() {
+                                        let _ = done.send((id, Update::Base(frame)));
+                                    } else {
+                                        let _ = done.try_send((id, Update::Base(frame)));
                                     }
-                                },
-                            );
-                            if let Some(frame) = result.filter(|_| current()) {
-                                if done.send((id, Update::Base(frame))).is_err() {
-                                    break;
                                 }
-                                mem.annotations(&view, current, |update| {
-                                    let _ = done.send((id, update));
-                                });
+                            },
+                        );
+                        if let Some(frame) = result.filter(|_| current()) {
+                            if done.send((id, Update::Base(frame))).is_err() {
+                                break;
                             }
+                            mem.annotations(&view, current, |update| {
+                                let _ = done.send((id, update));
+                            });
                         }
-                        _ => {}
                     }
                 }
             })
             .ok()?;
         Some(Self {
             send,
+            pending,
             receive,
             generation,
             wanted,
@@ -575,7 +611,9 @@ impl Worker {
         };
         *self.wanted.lock().unwrap() = tiles;
         let id = self.generation.fetch_add(1, SeqCst) + 1;
-        let _ = self.send.send((id, task));
+        self.pending.lock().unwrap().replace(id, task);
+        // A queued wake already covers the latest position.
+        let _ = self.send.try_send(());
     }
 }
 impl Drop for Worker {
@@ -622,7 +660,7 @@ impl Online {
             self.note = "Worker unavailable".into();
         }
     }
-    pub fn update(&mut self, origin: Point, cam: Camera, style: usize) {
+    pub fn update(&mut self, origin: Point, cam: Camera, style: usize, reuse: bool) {
         // Only a local coverage miss reaches this path. Ask the system
         // before DNS or HTTP. Cached tiles remain usable after a denial.
         if self.permission.is_none() {
@@ -651,6 +689,7 @@ impl Online {
         self.view = Some(view.clone());
         self.deferred = None;
         self.submit(Task::Load(Job {
+            reuse,
             view: View { tiles, ..view },
             cam,
             tones: Tones::drawn(super::sheets::STYLES[style].sheet.as_ref()),
@@ -740,6 +779,7 @@ mod tests {
             detail: "",
         };
         let job = |net| Job {
+            reuse: false,
             view: View {
                 origin: DAM,
                 tiles: vec![Tile(14, 8415, 5384)],
@@ -753,6 +793,12 @@ mod tests {
             },
             tones: Tones::drawn(None),
         };
+        let mut queue = Pending::default();
+        queue.replace(1, Task::Load(job(true)));
+        queue.replace(2, Task::Cancel);
+        queue.replace(3, Task::Load(job(false)));
+        queue.replace(4, Task::Load(job(false)));
+        assert!(queue.clear && matches!(queue.next, Some((4, _))));
         let mut memory = Memory::default();
         assert!(memory
             .load(&mut source, job(false), || true)
@@ -780,7 +826,7 @@ mod tests {
         assert!(warm.complete && warm.cache.is_some());
         source.revision = rev;
         // Change the camera while the first detail response is in flight.
-        // Only the parent may be published. Keep the overlapping response
+        // Publish the parent and saved detail first. Keep the overlapping response
         // for the next view without repeating its network request.
         source.fetch = |_, n| {
             fixture(
@@ -797,7 +843,7 @@ mod tests {
             &mut source,
             sweep.clone(),
             &|| {
-                if previews.get() == 0 {
+                if previews.get() < 2 {
                     return true;
                 }
                 checks.set(checks.get() + 1);
@@ -806,17 +852,22 @@ mod tests {
             &|t| t == Tile(14, 8414, 5384),
             &mut |f| {
                 assert!(f.preview);
-                assert_eq!(f.ground.parts.len(), 1);
+                assert_eq!(f.ground.parts.len(), previews.get() + 1);
                 previews.set(previews.get() + 1);
             },
         );
         assert!(result.is_none());
-        assert_eq!(previews.get(), 1);
+        assert_eq!(previews.get(), 2);
         assert!(mem.parts.iter().any(|p| p.tile == Tile(14, 8414, 5384)));
         source.fetch = |_, _| panic!("repeated request");
+        let mut pan = sweep.clone();
+        pan.reuse = true;
         let view = sweep.view.clone();
         let complete = mem.load(&mut source, sweep, || true).unwrap();
         assert_eq!(complete.ground.parts.len(), 3);
+        let reused = mem.load(&mut source, pan, || true).unwrap();
+        assert!(reused.cache.is_none());
+        assert_eq!(reused.ground.parts.len(), 3);
         let mut layers = Vec::new();
         mem.annotations(&view, || false, |_| panic!("obsolete view"));
         mem.annotations(&view, || true, |layer| layers.push(layer));

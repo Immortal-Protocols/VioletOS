@@ -463,13 +463,13 @@ impl Maps {
         let Some((ground, reach)) = local_ground(origin, cam, self.loaded, |centre, reach| {
             self.catalog.iter().filter_map(|db| db.around(centre, reach).ok()).find(|scene| !scene.shapes.is_empty())
         }) else {
-            if self.outside { self.online.update(origin, cam, self.style); }
+            if self.outside { self.request_view(origin, cam); }
             return;
         };
         let was_outside = self.outside;
         self.outside = ground.is_empty();
         if self.outside {
-            self.online.update(origin, cam, self.style);
+            self.request_view(origin, cam);
         } else {
             if self.online.showing || self.online.waiting || was_outside {
                 self.online.cancel();
@@ -483,6 +483,11 @@ impl Maps {
             self.ground = ground;
         }
         self.loaded = Some((cam.x, cam.y, reach));
+    }
+
+    fn request_view(&mut self, origin: Point, cam: Camera) {
+        let reuse = self.online.showing && self.tiles.as_ref().is_some_and(|c| c.covers(&cam, self.style));
+        self.online.update(origin, cam, self.style, reuse);
     }
 
     fn receive_tiles(&mut self) -> bool {
@@ -737,7 +742,7 @@ impl Maps {
             moving |= self.receive_tiles();
         } else if self.dragging_map() && self.outside {
             if let Some(origin) = self.origin {
-                self.online.update(origin, self.camera(), self.style);
+                self.request_view(origin, self.camera());
             }
             moving |= self.receive_tiles();
         }
