@@ -308,6 +308,12 @@ fn overview(tiles: &[Tile]) -> Vec<Tile> {
     parents
 }
 
+const ACTIVE_BYTES: usize = 8 << 20;
+// Spare room in a small view can keep more neighbours decoded. The
+// active view is still capped separately, even when the LRU is empty.
+const DECODED_BYTES: usize = 16 << 20;
+const OVERVIEW_BYTES: usize = 2 << 20;
+
 struct Part {
     tile: Tile,
     ground: Arc<Ground>,
@@ -338,8 +344,65 @@ fn cost(g: &Ground) -> usize {
 struct Memory {
     key: Option<(Point, String)>,
     parts: Vec<Part>,
+    zoom: Option<u8>,
+    // Most recently visible at the back. Never shared across map revisions.
+    recent: std::collections::VecDeque<Part>,
+    sizes: std::collections::VecDeque<(Tile, usize)>,
 }
 impl Memory {
+    fn select(&mut self, tiles: &[Tile], parents: &[Tile]) {
+        // The same xyz can be a stripped overview or full detail at
+        // different source zooms. Do not mix the two representations.
+        if let Some(&Tile(z, _, _)) = tiles.first() {
+            if self.zoom.is_some_and(|prev| prev != z) {
+                self.parts.clear();
+                self.recent.clear();
+                self.sizes.clear();
+            }
+            self.zoom = Some(z);
+        }
+        let visible = |t| tiles.contains(&t) || parents.contains(&t);
+        let mut bytes = 0;
+        for part in std::mem::take(&mut self.parts) {
+            if visible(part.tile) {
+                bytes += part.cost;
+                self.parts.push(part);
+            } else {
+                self.recent.push_back(part);
+            }
+        }
+        for t in parents.iter().chain(tiles) {
+            if let Some(i) = self.recent.iter().position(|p| p.tile == *t) {
+                if bytes + self.recent[i].cost <= ACTIVE_BYTES {
+                    let part = self.recent.remove(i).unwrap();
+                    bytes += part.cost;
+                    self.parts.push(part);
+                }
+            }
+        }
+        self.trim(bytes);
+    }
+
+    fn trim(&mut self, active: usize) {
+        let mut total: usize = self.recent.iter().map(|p| p.cost).sum();
+        while active + total > DECODED_BYTES || self.recent.len() > 32 {
+            total -= self.recent.pop_front().unwrap().cost;
+        }
+    }
+
+    fn fits(&self, tile: Tile, bytes: usize, overview: bool) -> bool {
+        if self.recent.iter().any(|p| p.tile == tile) {
+            // select already promoted every cached tile that fit.
+            return false;
+        }
+        self.sizes
+            .iter()
+            .find(|(t, _)| *t == tile)
+            .is_none_or(|(_, size)| {
+                bytes + size <= ACTIVE_BYTES && (!overview || *size <= OVERVIEW_BYTES)
+            })
+    }
+
     // Annotation work starts only after the last base update has been sent.
     // Keep it interruptible between tiles, and never annotate parent tiles.
     fn annotations(&self, view: &View, current: impl Fn() -> bool, mut send: impl FnMut(Update)) {
@@ -452,17 +515,16 @@ impl Memory {
             .as_ref()
             .is_some_and(|(o, r)| *o != origin || Some(r) != rev.as_ref())
         {
-            self.parts.clear()
+            *self = Self::default();
         }
         let mut parents = if job.cam.z < 0.6 && tiles.len() > 1 {
             overview(&tiles)
         } else {
             Vec::new()
         };
+        self.select(&tiles, &parents);
         parents.sort_by_key(|t| !self.parts.iter().any(|p| p.tile == *t));
         let new_area = !parents.is_empty() && !self.parts.iter().any(|p| tiles.contains(&p.tile));
-        self.parts
-            .retain(|p| tiles.contains(&p.tile) || parents.contains(&p.tile));
         let mut bytes = self.parts.iter().map(|p| p.cost).sum::<usize>();
         let mut ground = Ground::default();
 
@@ -500,6 +562,11 @@ impl Memory {
                 return None;
             }
             if !self.parts.iter().any(|p| p.tile == tile) {
+                // Only a known size from this revision can veto a decode.
+                if !self.fits(tile, bytes, parents.contains(&tile)) {
+                    source.detail = "Detail limited";
+                    continue;
+                }
                 let saved = source
                     .store
                     .read(tile, rev.as_deref())
@@ -525,6 +592,7 @@ impl Memory {
                             .filter(|t| {
                                 *t == tile
                                     || (!self.parts.iter().any(|p| p.tile == *t)
+                                        && self.fits(*t, bytes, parents.contains(t))
                                         && source.store.best(&[*t]).as_deref() != Some(r))
                             })
                             .collect();
@@ -572,19 +640,44 @@ impl Memory {
                     overlays = vector::Overlays::default();
                     piece.roads.retain(|f| f.class >= 2);
                 }
-                let cost = cost(&piece) + overlays.streets.capacity() + overlays.pins.capacity();
-                if bytes + cost > 8 << 20 || (parents.contains(&tile) && cost > 2 << 20) {
+                // Discard geometric Vec growth slack before charging the tile.
+                for features in [
+                    &mut piece.land,
+                    &mut piece.water,
+                    &mut piece.roads,
+                    &mut piece.rail,
+                    &mut piece.buildings,
+                    &mut piece.streams,
+                    &mut piece.labels,
+                ] {
+                    features.shrink_to_fit();
+                }
+                overlays.streets.shrink_to_fit();
+                overlays.pins.shrink_to_fit();
+                let cost = cost(&piece)
+                    + overlays.streets.capacity()
+                    + overlays.pins.capacity()
+                    + std::mem::size_of::<Part>()
+                    + std::mem::size_of::<Ground>();
+                self.key = Some((origin, rev.clone()?));
+                self.sizes.retain(|(t, _)| *t != tile);
+                self.sizes.push_back((tile, cost));
+                if self.sizes.len() > 64 {
+                    self.sizes.pop_front();
+                }
+                if bytes + cost > ACTIVE_BYTES || (parents.contains(&tile) && cost > OVERVIEW_BYTES)
+                {
                     source.detail = "Detail limited";
                     continue;
                 }
                 bytes += cost;
+                self.trim(bytes);
                 self.parts.push(Part {
                     tile,
                     ground: Arc::new(piece),
                     overlays,
                     cost,
                 });
-                self.key = Some((origin, rev.clone()?));
             }
             let coarse = parents.contains(&tile);
             let part = self.parts.iter().find(|p| p.tile == tile)?;
@@ -975,6 +1068,36 @@ mod tests {
         assert!(reply.is_ok());
         assert_eq!(STARTED.load(SeqCst), 4);
         assert_eq!(STOPPED.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn backtracking_promotes_recent_geometry_within_both_budgets() {
+        let mut mem = Memory::default();
+        let tile = |x| Tile(14, x, 1);
+        let part = |x| Part {
+            tile: tile(x),
+            ground: Arc::new(Ground::default()),
+            overlays: vector::Overlays::default(),
+            cost: 3 << 20,
+        };
+        mem.parts = vec![part(0), part(1)];
+        let one = mem.parts[1].ground.clone();
+        mem.select(&[tile(2), tile(3)], &[]);
+        mem.parts = vec![part(2), part(3)];
+        mem.select(&[tile(1), tile(2)], &[]);
+        assert!(mem.parts.iter().any(|p| Arc::ptr_eq(&one, &p.ground)));
+        assert_eq!(mem.recent.len(), 2);
+        mem.select(&[tile(4)], &[]);
+        assert_eq!(mem.recent.len(), 4);
+        mem.trim(ACTIVE_BYTES);
+        assert_eq!(mem.recent.len(), 2);
+        assert!(mem.recent.iter().all(|p| p.tile != tile(0)));
+        mem.sizes.push_back((tile(5), 3 << 20));
+        assert!(!mem.fits(tile(5), 6 << 20, false));
+        assert!(mem.fits(tile(5), 5 << 20, false));
+        assert!(!mem.fits(tile(5), 0, true));
+        mem.select(&[Tile(11, 0, 0)], &[]);
+        assert!(mem.parts.is_empty() && mem.recent.is_empty() && mem.sizes.is_empty());
     }
 
     #[test]

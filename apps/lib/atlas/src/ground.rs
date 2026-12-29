@@ -81,7 +81,7 @@ impl Ground {
             for p in &points {
                 bounds = [bounds[0].min(p.0), bounds[1].min(p.1), bounds[2].max(p.0), bounds[3].max(p.1)];
             }
-            let feature = |class: u8| Feature { class, name: shape.name.clone(), bounds, points: points.clone() };
+            let feature = |class: u8| Feature { class, name: shape.name.clone(), bounds, points };
             match shape.layer.as_str() {
                 "land" | "beach" => {
                     if let Some(class) = land_class(&shape.class) {

@@ -44,11 +44,12 @@ struct Tile {
 impl Tile {
     fn paint(at: Rect, z: f64, ground: &Ground, tones: &Tones) -> Self {
         let area = Rect::new(0, 0, at.width(), at.height());
-        Self::paint_with(at, z, ground, tones, &mut Mask::new(area))
+        Self::paint_with(at, z, ground, tones, &mut Mask::new(area), None)
     }
 
-    fn paint_with(at: Rect, z: f64, ground: &Ground, tones: &Tones, mask: &mut Mask) -> Self {
-        let mut image = Canvas::new(at.width() as usize, at.height() as usize);
+    fn paint_with(at: Rect, z: f64, ground: &Ground, tones: &Tones, mask: &mut Mask, spare: Option<Canvas>) -> Self {
+        // paint_masked starts by filling the complete cell with opaque land.
+        let mut image = spare.unwrap_or_else(|| Canvas::new(at.width() as usize, at.height() as usize));
         let k = f64::from(fp::SCALE) * z;
         let cam = Camera {
             x: (f64::from(at.x0) + f64::from(camera::MIDDLE.0 * fp::SCALE)) / k,
@@ -142,10 +143,18 @@ impl Layer {
     }
 }
 
+// Only the painter frees pixel allocations. Up to 16 ordinary cells (4 MiB)
+// can be carried into the next job, never a full-screen opening frame.
+const SPARES: usize = 16;
+enum Work {
+    Paint(Request, Arc<Ground>),
+    Recycle(Vec<Tile>),
+}
+
 /// The worker belongs to one loaded scene and one sheet. Dropping the cache also
 /// drops its reply channel, so an old location or look can never reappear.
 pub struct Cache {
-    send: Sender<(Request, Arc<Ground>)>,
+    send: Sender<Work>,
     // The ground of the last submitted grid and the newest source snapshot.
     submitted: Arc<Ground>,
     latest: Arc<Ground>,
@@ -162,7 +171,7 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(ground: &Arc<Ground>, tones: &Tones, cam: &Camera, region: (f64, f64, f64)) -> Option<Self> {
-        let (send, jobs) = mpsc::channel::<(Request, Arc<Ground>)>();
+        let (send, jobs) = mpsc::channel::<Work>();
         let (done, receive) = mpsc::channel();
         let (early, fallback) = mpsc::channel();
         let tones = Arc::new(tones.clone());
@@ -170,7 +179,19 @@ impl Cache {
         std::thread::Builder::new().name("map tiles".into()).spawn(move || {
             let mut first = true;
             let mut mask = Mask::new(Rect::new(0, 0, SIDE, SIDE));
-            while let Ok((job, data)) = jobs.recv() {
+            let mut spares = Vec::with_capacity(SPARES);
+            while let Ok(work) = jobs.recv() {
+                let (job, data) = match work {
+                    Work::Paint(job, data) => (job, data),
+                    Work::Recycle(tiles) => {
+                        for t in tiles {
+                            if spares.len() < SPARES && t.at.width() == SIDE && t.at.height() == SIDE {
+                                spares.push(t.image);
+                            }
+                        }
+                        continue;
+                    }
+                };
                 let mut layer = Layer { z: job.z, area: job.area, tiles: job.retained };
                 // Make the wide fallback available before rasterising the margins.
                 if first {
@@ -181,7 +202,7 @@ impl Cache {
                 for at in job.missing {
                     // A change of region, sheet, or permission drops the owner.
                     let Some(inks) = client.upgrade() else { return };
-                    layer.tiles.push(Tile::paint_with(at, job.z, &data, &inks, &mut mask));
+                    layer.tiles.push(Tile::paint_with(at, job.z, &data, &inks, &mut mask, spares.pop()));
                 }
                 if done.send(layer).is_err() {
                     return;
@@ -207,13 +228,20 @@ impl Cache {
         }
         let dirty = Self::changed(before, after, job.z);
         self.overview = old.overview;
+        let mut retired = Vec::new();
         for tile in old.front.tiles {
-            if dirty.iter().any(|area| area.touches(tile.at)) { continue; }
+            if dirty.iter().any(|area| area.touches(tile.at)) {
+                retired.push(tile);
+                continue;
+            }
             if let Some(i) = job.missing.iter().position(|at| *at == tile.at) {
                 job.missing.swap_remove(i);
                 job.retained.push(tile);
+            } else {
+                retired.push(tile);
             }
         }
+        let _ = self.send.send(Work::Recycle(retired));
     }
 
     fn changed(before: &Ground, after: &Ground, z: f64) -> Vec<Rect> {
@@ -260,7 +288,7 @@ impl Cache {
         // The worker can share the drawing thread's core. Let the opening
         // frame reach the display before asking it to fill the grid.
         if let Some(first) = self.first.take() {
-            self.pending = self.send.send((first, self.submitted.clone())).is_ok();
+            self.pending = self.send.send(Work::Paint(first, self.submitted.clone())).is_ok();
             return !self.pending;
         }
         if !self.pending {
@@ -279,9 +307,19 @@ impl Cache {
         };
         self.pending = false;
         let front = &mut self.front;
-        front.tiles.retain(|t| front.z == batch.z && t.at.width() == SIDE
-            && batch.area.contains(t.at.x0, t.at.y0) && !batch.tiles.iter().any(|new| new.at == t.at));
+        let mut retired = Vec::new();
+        for i in (0..front.tiles.len()).rev() {
+            let at = front.tiles[i].at;
+            if front.z != batch.z || at.width() != SIDE || !batch.area.contains(at.x0, at.y0)
+                || batch.tiles.iter().any(|new| new.at == at)
+            {
+                retired.push(front.tiles.swap_remove(i));
+            }
+        }
         front.tiles.extend(batch.tiles);
+        if !retired.is_empty() {
+            let _ = self.send.send(Work::Recycle(retired));
+        }
         front.area = batch.area;
         front.z = batch.z;
         true
@@ -335,7 +373,7 @@ impl Cache {
                 self.submitted = self.latest.clone();
             }
             if !job.missing.is_empty() {
-                if self.send.send((job, self.latest.clone())).is_err() {
+                if self.send.send(Work::Paint(job, self.latest.clone())).is_err() {
                     return false;
                 }
                 self.pending = true;
@@ -464,6 +502,19 @@ mod tests {
         assert!(cache.wake().is_none());
         ground::paint(&mut reference, &ground, &cam, &tones);
         assert!(cv.px.iter().eq(reference.px.iter()));
+    }
+
+    #[test]
+    fn recycled_pixels_are_fully_repainted() {
+        let _look = crate::worn();
+        let tones = Tones::now();
+        let at = Rect::new(0, 0, SIDE, SIDE);
+        let mut image = Canvas::new(SIDE as usize, SIDE as usize);
+        image.px.fill(!tones.land);
+        let address = image.px.as_ptr();
+        let tile = Tile::paint_with(at, 0.5, &Ground::default(), &tones, &mut Mask::new(at), Some(image));
+        assert_eq!(tile.image.px.as_ptr(), address);
+        assert!(tile.image.px.iter().all(|&pixel| pixel == tones.land));
     }
 
     #[test]

@@ -14,9 +14,11 @@ Leaving the foreground stops new requests. A transfer already underway may finis
 
 ## Resource limits and freshness
 
-The app requests visible XYZ tiles only, centre first, one request at a time. For wider views it first requests lower-resolution tiles covering that view. These add some data on a cold load and keep major features visible during sweeps as street detail arrives. It checks the provider's [TileJSON](https://tiles.openfreemap.org/planet) for the versioned HTTPS template. Above z14 Atlas scales the same geometry. Memory holds a bounded set of decoded parts plus the pixel cache, the displayed scene and transient decoding and painting buffers.
+The app requests visible XYZ tiles only, centre first, with up to four concurrent downloads. For wider views it first requests lower-resolution tiles covering that view. These add some data on a cold load and keep major features visible during sweeps as street detail arrives. It checks the provider's [TileJSON](https://tiles.openfreemap.org/planet) for the versioned HTTPS template. Above z14 Atlas scales the same geometry. The visible view has an 8 MiB decoded tile budget. Recently visible tiles can use the rest of a shared 16 MiB budget for decoded geometry and encoded annotations. The app remembers the last 64 size estimates to skip tiles that would exceed the active budget. A change of data revision, source zoom or projection origin clears this history.
 
-The process budgets 32 MiB for response bodies, counting expanded bytes and charging the request limit for errors. This is separate from network billing, which includes protocol overhead and retries. The disk cache holds up to 48 compressed responses and 32 MiB plus a temporary replacement. Storage can fill earlier. Reuse depends on cache directives and available space. Old revisions can be used offline while valid. This is best-effort reuse of visited areas. There is no bulk download or guaranteed region pinning.
+Pixel storage, in-flight work and the displayed scene use additional memory. The painter reuses up to 16 retired 256 × 256 pixel buffers (4 MiB) and frees the excess off the UI thread during grid updates.
+
+The process budgets 32 MiB for response bodies, reserving each tile’s maximum size before dispatch and accounting for received bytes on completion. This is separate from network billing, which includes protocol overhead and retries. The disk cache holds up to 48 compressed responses and 32 MiB plus a temporary replacement. Storage can fill earlier. Reuse depends on cache directives and available space. Old revisions can be used offline while valid. This is best-effort reuse of visited areas. There is no bulk download or guaranteed region pinning.
 
 ## Validation
 
