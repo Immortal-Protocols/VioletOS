@@ -157,6 +157,7 @@ class SelfEchoWiringTest(unittest.TestCase):
 
     def test_speech_start_is_live_under_violets_voice_and_just_after(self):
         from violet_voice.listener import FRAME
+        from violet_voice.selfecho import SR, TAIL_S
 
         listener, events = self._listener()
         self.assertEqual(self._start(listener, events), (False, False))
@@ -166,8 +167,8 @@ class SelfEchoWiringTest(unittest.TestCase):
         listener._pushed = listener.heard_samples + 32 * FRAME
         listener.set_assistant_audible(False)
         self.assertEqual(self._start(listener, events, quiet_frames=20), (True, True))
-        self.assertEqual(self._start(listener, events, quiet_frames=20), (True, False))   # the 0.8 s tail
-        self.assertEqual(self._start(listener, events, quiet_frames=30), (False, False))
+        self.assertEqual(self._start(listener, events, quiet_frames=20), (True, False))   # inside the TAIL_S tail
+        self.assertEqual(self._start(listener, events, quiet_frames=int(TAIL_S * SR / FRAME) + 5), (False, False))
 
     def test_push_counts_samples_and_a_restart_forgets_the_queue(self):
         listener, _ = self._listener()

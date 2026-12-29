@@ -5,7 +5,7 @@ Runs independent stages in parallel cleanly:
   - Stage 1 (parallel fan-out):
       * Mac Release build (`xcodegen` stamp + `xcodebuild` w/ VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS=1)
       * Parallel staging of Sparkle, CLIs, Shield (.mlmodelc), and QEMU emulator
-      * Optional host unit tests (`make test-unit`) and AArch64 QEMU guest image (`make qemu-image`)
+      * Optional host unit tests (`make test-unit`) and AArch64 QEMU guest image (`make mac-emulator-image`)
   - Stage 2:
       * Single-pass APFS assembly (`assemble_release_app.py assemble`)
       * Inside-out signing, bundle scan, DMG packaging, and notarization (`sign_and_notarize_macos.py`)
@@ -148,7 +148,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     cli_archives = build_dir / "cli-archives"
     shield_stage = build_dir / "shield"
     emulator_cache = build_dir / "emulator-cache"
-    emulator_image_dir = build_dir / "sel4" / "qemu-aarch64"
+    emulator_image_dir = build_dir / "sel4" / "mac-emulator"
 
     if args.cold:
         shutil.rmtree(derived_data, ignore_errors=True)
@@ -236,7 +236,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         return _run_step("unit-tests", ["make", "test-unit"], env=_toolchain_env())
 
     def _job_qemu_image() -> dict[str, Any]:
-        return _run_step("qemu-image", ["make", "qemu-image"], env=_toolchain_env())
+        return _run_step("qemu-image", ["make", "mac-emulator-image"], env=_toolchain_env())
 
     # Stage 1: Execute independent preparation & build jobs concurrently
     stage1_t0 = time.monotonic()
@@ -444,9 +444,9 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mac-only", action="store_true", help="Skip make test-unit and make qemu-image (Mac pipeline only)")
+    ap.add_argument("--mac-only", action="store_true", help="Skip make test-unit and make mac-emulator-image (Mac pipeline only)")
     ap.add_argument("--skip-unit", action="store_true", help="Skip make test-unit")
-    ap.add_argument("--skip-qemu-build", action="store_true", help="Skip make qemu-image (reuse staged build/sel4/qemu-aarch64)")
+    ap.add_argument("--skip-qemu-build", action="store_true", help="Skip make mac-emulator-image (reuse staged build/sel4/mac-emulator)")
     ap.add_argument("--no-emulator", action="store_true", help="Do not bundle QEMU emulator into Violet Agent.app")
     ap.add_argument("--cold", action="store_true", help="Clean DerivedData and dist output before running")
     ap.add_argument("--cold-cas", action="store_true", help="Also clear Xcode CompilationCache CAS when --cold is set")

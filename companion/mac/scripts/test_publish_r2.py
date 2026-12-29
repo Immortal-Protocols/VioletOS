@@ -66,6 +66,11 @@ class MockR2Server:
                             self.end_headers()
                             return
                         up = srv.uploads.pop(uid)
+                        if self.headers.get("If-None-Match") == "*" and up["key"] in srv.objects:
+                            srv.events.append(("CONFLICT_MPU", up["key"]))
+                            self.send_response(412)
+                            self.end_headers()
+                            return
                         root = ET.fromstring(body)
                         assembled = bytearray()
                         for part_el in root.findall("Part"):
@@ -112,6 +117,11 @@ class MockR2Server:
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
+                    if self.headers.get("If-None-Match") == "*" and key in srv.objects:
+                        srv.events.append(("CONFLICT_PUT", key))
+                        self.send_response(412)
+                        self.end_headers()
+                        return
                     if "If-Match" in self.headers:
                         etag = hashlib.md5(srv.objects[key]).hexdigest()
                         if self.headers["If-Match"] != f'"{etag}"':
@@ -122,6 +132,7 @@ class MockR2Server:
                     srv.headers[key] = {
                         "content-type": self.headers.get("Content-Type", ""),
                         "cache-control": self.headers.get("Cache-Control", ""),
+                        "x-amz-meta-violet-sha256": self.headers.get("x-amz-meta-violet-sha256", ""),
                     }
                     srv.events.append(("PUT", key))
                     etag = hashlib.md5(body).hexdigest()

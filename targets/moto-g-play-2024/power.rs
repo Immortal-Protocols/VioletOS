@@ -318,11 +318,7 @@ pub fn key() -> Message {
         // PM6125 GPIO5 is active low (PPID 0xc4, APID 0x98).
         // RESIN is volume-down on PON Gen2, bit 1 of RT_STS.
         let up = observer_read(0x0900_0c00, RT_STS);
-        let sample = match (up, keys) {
-            (Some(gpio), Some(pon)) => 4 | u32::from(gpio & 1 == 0) | u32::from(pon & 2),
-            _ => 0,
-        };
-        unsafe { (0x0901_5004 as *mut u32).write_volatile(sample) };
+        unsafe { gauge::telemetry::keys(gauge::TELEMETRY_BASE as *mut u32, up.map(u32::from), keys.map(u32::from)) };
     }
     match (pon_read(SUBTYPE), keys) {
         (Some(4), Some(keys)) => Message::result(u32::from(keys & 1)),

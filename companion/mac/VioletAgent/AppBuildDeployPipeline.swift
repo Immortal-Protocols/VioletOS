@@ -20,6 +20,8 @@ enum AppBuildDeployPipeline {
         let fromBuilder: Bool
         let deployedBackendURL: String?
         let deliveryToken: UUID?
+        let sourceBuild: PreviewToolBuild?
+        let builderID: UUID?
 
         init(
             name: String,
@@ -31,7 +33,9 @@ enum AppBuildDeployPipeline {
             launch: Bool = false,
             fromBuilder: Bool = false,
             deployedBackendURL: String? = nil,
-            deliveryToken: UUID? = nil
+            deliveryToken: UUID? = nil,
+            sourceBuild: PreviewToolBuild? = nil,
+            builderID: UUID? = nil
         ) {
             self.name = name
             self.title = title
@@ -43,6 +47,8 @@ enum AppBuildDeployPipeline {
             self.fromBuilder = fromBuilder
             self.deployedBackendURL = deployedBackendURL
             self.deliveryToken = deliveryToken
+            self.sourceBuild = sourceBuild
+            self.builderID = builderID
         }
     }
 
@@ -59,7 +65,8 @@ enum AppBuildDeployPipeline {
         sourceDir: URL?,
         expectedArch: String?,
         isEmulator: Bool,
-        deployedBackendURL: String? = nil
+        deployedBackendURL: String? = nil,
+        verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild? = nil
     ) throws -> String {
         let cleanName = try CapabilityPathValidator.validateAppName(name)
         guard !data.isEmpty else {
@@ -68,8 +75,13 @@ enum AppBuildDeployPipeline {
 
         let isVBDL = data.starts(with: vbdl1Magic)
         if isVBDL {
-            guard isEmulator else {
-                throw CapabilityError.invalidArgument("VBDL1 archives can only be installed on the VioletOS emulator.")
+            if isEmulator, verifiedDeviceBuild != nil {
+                throw CapabilityError.invalidArgument("This registered GPU build is phone-only; Preview was not changed.")
+            }
+            if !isEmulator {
+                guard expectedArch == nil || expectedArch == "aarch64" else { throw CapabilityError.invalidArgument("This GPU build requires an AArch64 phone.") }
+                _ = try AppBundleDelivery.plan(data, package: cleanName, supportsStreaming: true,
+                                               proof: verifiedDeviceBuild, piece: 14_336)
             }
             return cleanName
         }
@@ -314,7 +326,8 @@ enum AppBuildDeployPipeline {
         fileURL: URL,
         into workspace: URL,
         expectedArch: String?,
-        isEmulator: Bool
+        isEmulator: Bool,
+        verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild? = nil
     ) async throws -> (url: URL, data: Data, isPython: Bool) {
         let cleanName = try CapabilityPathValidator.validateAppName(name)
         return try await Task.detached(priority: .userInitiated) {
@@ -328,7 +341,8 @@ enum AppBuildDeployPipeline {
                 name: cleanName,
                 sourceDir: nil,
                 expectedArch: expectedArch,
-                isEmulator: isEmulator
+                isEmulator: isEmulator,
+                verifiedDeviceBuild: verifiedDeviceBuild
             )
             let isVBDL = data.starts(with: vbdl1Magic)
             let isPython = data.starts(with: shebangMagic)
@@ -364,6 +378,7 @@ enum AppBuildDeployPipeline {
         on tenant: AgentModel,
         completion: @escaping (Bool, String) -> Void
     ) async {
+        let sourceDevice = tenant.phone?.key
         let isEmulator = tenant.phone?.isEmulator == true
         let cleanName: String
         do {
@@ -373,7 +388,10 @@ enum AppBuildDeployPipeline {
                 sourceDir: request.sourceDirectory,
                 expectedArch: tenant.phoneArch,
                 isEmulator: isEmulator,
-                deployedBackendURL: request.deployedBackendURL
+                deployedBackendURL: request.deployedBackendURL,
+                verifiedDeviceBuild: isEmulator
+                    ? (try? tenant.verifiedDeviceBundle(name: request.name, data: request.binaryData))
+                    : (try tenant.verifiedDeviceBundle(name: request.name, data: request.binaryData))
             )
         } catch {
             completion(false, error.localizedDescription)
@@ -382,6 +400,13 @@ enum AppBuildDeployPipeline {
 
         let isVBDL = request.binaryData.starts(with: vbdl1Magic)
         let isPython = request.binaryData.starts(with: shebangMagic)
+        if isPython, isEmulator {
+            do { try InstalledPythonSources.checkIntegrity(package: cleanName, workspace: tenant.workspace) }
+            catch {
+                completion(false, InstalledPythonSources.damagedMessage)
+                return
+            }
+        }
         let allowRAMBypass = CommandLine.arguments.contains("--wait-direct")
 
         // Physical Fogona handset: SOLE path is PhoneLink. NEVER touch Emulator or ramInspector.
@@ -391,6 +416,9 @@ enum AppBuildDeployPipeline {
                     try? await tenant.ensureFontIfPossible()
                 }
                 let artifact = MissionBuild.Artifact(name: cleanName, title: request.title)
+                if !isEmulator, let sourceDevice, tenant.phone?.key == sourceDevice {
+                    PromotionService.InstallEvidence.current?.capturePhone(name: cleanName, phone: sourceDevice, data: request.binaryData)
+                }
                 tenant.installViaPhoneLink(
                     artifact,
                     data: request.binaryData,
@@ -398,6 +426,8 @@ enum AppBuildDeployPipeline {
                     fromBuilder: request.fromBuilder,
                     delivery: request.deliveryToken,
                     launchOnSuccess: request.launch,
+                    sourceBuild: request.sourceBuild,
+                    builderID: request.builderID,
                     completion: completion
                 )
             }
@@ -418,7 +448,7 @@ enum AppBuildDeployPipeline {
 
             if Emulator.shared.ramInspector.isAttached {
                 tenant.missionDeliversDirectly(request.deliveryToken)
-                let context = CapabilityExecutionContext(
+                var context = CapabilityExecutionContext(
                     caller: .ui,
                     supportDirectory: Emulator.shared.supportDirectory,
                     activeWorkspace: tenant.workspace,
@@ -427,6 +457,8 @@ enum AppBuildDeployPipeline {
                     isEmulatorTarget: true
                 )
 
+                // Preview reopens the workspace path. Check those bytes too.
+                context.expectedAppSHA256 = request.sourceBuild?.artifactSHA256
                 var bundlePath: String?
                 var binaryPath: String?
                 var dataBase64: String?
@@ -468,25 +500,30 @@ enum AppBuildDeployPipeline {
                     )
                     var launched = shouldLaunch
                     var rebooted = false
+                    var draftID: String?
                     if case .json(let jsonData) = payload,
                        let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
                         launched = (obj["launched"] as? Bool) ?? shouldLaunch
                         rebooted = (obj["rebooted"] as? Bool) ?? false
+                        draftID = obj["previewDraftID"] as? String
                     }
                     let secs = Date().timeIntervalSince(startedAt)
-                    AppDelegate.shared.syncEmulatorInstalledApp(
-                        name: cleanName,
-                        title: request.title,
-                        workspace: tenant.workspace,
-                        artifactURL: request.binaryURL,
-                        bytes: request.binaryData.count
-                    )
+                    // A RAM install stages before launching. Reuse its exact draft even
+                    // if another edit was staged while we waited for the first frame.
+                    if draftID == nil {
+                        draftID = AppDelegate.shared.syncEmulatorInstalledApp(
+                            name: cleanName, title: request.title, workspace: tenant.workspace,
+                            artifactURL: request.binaryURL, bytes: request.binaryData.count
+                        )
+                    }
+                    PromotionService.InstallEvidence.current?.capturePreview(name: cleanName, draftID: draftID)
                     tenant.recordPipelineInstallSuccess(
                         name: cleanName,
                         title: request.title,
                         bytes: request.binaryData.count,
                         elapsedSeconds: secs,
-                        fromBuilder: request.fromBuilder
+                        fromBuilder: request.fromBuilder,
+                        sourceBuild: request.sourceBuild, binaryData: request.binaryData, sourceDevice: sourceDevice
                     )
                     let msg: String
                     if rebooted {
@@ -510,6 +547,7 @@ enum AppBuildDeployPipeline {
                 fromBuilder: request.fromBuilder,
                 delivery: request.deliveryToken,
                 launchOnSuccess: request.launch,
+                sourceBuild: request.sourceBuild,
                 completion: completion
             )
         }

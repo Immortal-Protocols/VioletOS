@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Python for the phone as one installable package (runtime/open/appstore.rs).
 
-    python3 tools/build_python_package.py [OUT]   # default build/python-package-https-v1-aarch64.vgz
+    python3 tools/build_python_package.py [OUT]   # default build/python-package-gpu-v1-aarch64.vgz
 
-VIOLET_ARCH=aarch32 packs the 32-bit Python instead (build/python-package-https-v1-aarch32.vgz).
+VIOLET_ARCH=aarch32 packs the 32-bit Python instead (build/python-package-gpu-v1-aarch32.vgz).
 
 The Moto G Play image bundles these runtime files. On images that omit
 Python, the agent can install the same files as a package. Its format is
@@ -20,6 +20,8 @@ About 5 MB, unpacked into /bin and /lib at every start.
 """
 import gzip
 import io
+import json
+import re
 import os
 import py_compile
 import shutil
@@ -59,8 +61,8 @@ def _find_host_python():
 HOST_PYTHON = _find_host_python()
 # Parts of the standard library that need what the phone lacks (a terminal,
 # Tk, a compiler, pip) or that only test CPython.
-# violet.py is shipped alongside its font atlas and should resolve there.
-LEAVE_OUT = {"violet.py", "idlelib", "tkinter", "turtledemo", "test", "ensurepip", "lib2to3", "venv", "site-packages",
+# The two Violet modules ship as source next to the font atlas, outside the zip.
+LEAVE_OUT = {"violet.py", "violet_gpu.py", "idlelib", "tkinter", "turtledemo", "test", "ensurepip", "lib2to3", "venv", "site-packages",
              "pydoc_data", "curses", "dbm", "sqlite3", "__phello__", "turtle.py", "idle.py",
              # No processes, consoles, mail or debuggers on the phone.
              "multiprocessing", "concurrent", "unittest", "doctest.py", "pdb.py", "pydoc.py", "bdb.py", "profile.py",
@@ -80,7 +82,11 @@ ENCODINGS = {"__init__.py", "aliases.py", "utf_8.py", "utf_8_sig.py", "ascii.py"
 
 def font():
     """The glyph atlas from apps/lib/violet/examples/font_atlas.rs."""
-    if not FONT.exists():
+    # Also rebuild an atlas left by a previous version of the app generator.
+    library = ROOT / "apps/lib/violet"
+    inputs = (library / "examples/font_atlas.rs", library / "fonts/faceplate/Inter-Regular.ttf",
+              library / "fonts/faceplate/Inter-Medium.ttf")
+    if not FONT.exists() or any(path.exists() and path.stat().st_mtime_ns > FONT.stat().st_mtime_ns for path in inputs):
         rustc, _ = build_initfs.toolchain(build_initfs.app()["target"])   # any toolchain the build has: this runs on the Mac
         env = dict(os.environ, RUSTC=str(rustc), CARGO_HOME=str(ROOT / "build/cargo-home"))
         subprocess.run([str(rustc.parent / "cargo"), "run", "-q", "--release", "--example", "font_atlas", "-p", "violet",
@@ -90,43 +96,84 @@ def font():
 
 
 def default_out(arch):
-    """Where the package for `arch` goes: one file per architecture, so a Mac that
-    built for one phone never sends the other phone's Python."""
-    return ROOT / f"build/python-package-https-v1-{arch}.vgz"
+    """Keep older cached interpreters without _violet_gpu out of new installs.
+    The Mac companion uses the same versioned filename for each architecture."""
+    return ROOT / f"build/python-package-gpu-v1-{arch}.vgz"
 
 
-def stdlib_zip(python_root):
+def stdlib_zip(python_root, *, preview=False):
     """The standard library as sourceless .pyc files in a zip (zipimport reads them)."""
     lib = python_root / "lib/python3.12"
-    check = subprocess.run([HOST_PYTHON, "-c", "import sys; print(sys.version.split()[0])"], capture_output=True, text=True)
-    version = check.stdout.strip()
-    if not version.startswith("3.12."):
-        raise SystemExit(f"Need Python 3.12 on this Mac to compile the library (brew install python@3.12); {HOST_PYTHON} is {version or 'missing'}")
+    # Bytecode is independent of ARM word size, but must match the target
+    # interpreter's format. Read that format from the pinned CPython sources.
+    target_importer = lib / "importlib/_bootstrap_external.py"
+    if not target_importer.is_file():
+        raise SystemExit("Missing target Python bytecode format")
+    match = re.search(r"(?m)^MAGIC_NUMBER = \((\d+)\)\.to_bytes\(2, 'little'\) \+ b'\\r\\n'$",
+                      target_importer.read_text())
+    if match is None:
+        raise SystemExit("Cannot identify the target Python bytecode format")
+    expected_magic = int(match[1]).to_bytes(2, "little") + b"\r\n"
+    expected_version = tuple(map(int, build_python.PYTHON[0].split("-")[1].split(".")[:2]))
+    check = subprocess.run([HOST_PYTHON, "-c",
+        "import sys,json,importlib.util; print(json.dumps(dict(version=list(sys.version_info[:2]), "
+        "implementation=sys.implementation.name, magic=importlib.util.MAGIC_NUMBER.hex())))"],
+        capture_output=True, text=True)
+    try:
+        compiler = json.loads(check.stdout)
+    except (ValueError, TypeError):
+        compiler = {}
+    if not isinstance(compiler, dict):
+        compiler = {}
+    if (check.returncode != 0 or compiler.get("implementation") != "cpython"
+            or compiler.get("version") != list(expected_version)
+            or compiler.get("magic") != expected_magic.hex()):
+        raise SystemExit(f"Need CPython {'.'.join(map(str, expected_version))} matching target bytecode "
+                         f"{expected_magic.hex()}; incompatible compiler: {HOST_PYTHON}")
     def wanted(p):
-        parts = p.relative_to(lib).parts
+        rel = p.relative_to(lib)
+        if preview:
+            # A zip package hides its source directory. Keep every submodule
+            # of included packages, and retain excluded whole packages (e.g.
+            # venv, which reads adjacent scripts) at their existing source paths.
+            return rel.parts[0] not in LEAVE_OUT
+        parts = rel.parts
         if any(part in LEAVE_OUT for part in parts):
             return False
         return parts[0] != "encodings" or parts[-1] in ENCODINGS
     sources = [p for p in sorted(lib.rglob("*.py")) if wanted(p)]
+    resources = []
+    if preview:
+        resources = [p for p in sorted(lib.rglob("*"))
+            if p.is_file() and p.suffix not in {".py", ".pyc"}
+            and "__pycache__" not in p.relative_to(lib).parts
+            and p.relative_to(lib).parts[0] not in LEAVE_OUT
+            and (lib / p.relative_to(lib).parts[0] / "__init__.py").is_file()]
     buf = io.BytesIO()
     with tempfile.TemporaryDirectory() as tmp:
         # Compile with the Mac's 3.12 (the same bytecode as the phone's), one process.
         listing = Path(tmp) / "files.txt"
         listing.write_text("\n".join(f"{p}\t{Path(tmp) / p.relative_to(lib)}c\t/lib/python3.12/{p.relative_to(lib)}" for p in sources))
+        optimization = 0 if preview else 2
         script = ("import py_compile,sys\n"
                   "for line in open(sys.argv[1]).read().splitlines():\n"
                   "    src, out, shown = line.split('\\t')\n"
-                  "    try:\n"
-                  "        py_compile.compile(src, out, shown, doraise=True, optimize=2,\n"
-                  "            invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)\n"
-                  "    except py_compile.PyCompileError as e:\n"
-                  "        print('skipped', shown, e.msg.splitlines()[-1], file=sys.stderr)\n")
+                  f"    py_compile.compile(src, out, shown, doraise=True, optimize={optimization},\n"
+                  "        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)\n")
         subprocess.run([HOST_PYTHON, "-c", script, str(listing)], check=True)
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
             for p in sources:
                 pyc = Path(tmp) / f"{p.relative_to(lib)}c"
-                if pyc.exists():
-                    z.write(pyc, f"{p.relative_to(lib)}c")
+                if not pyc.is_file() or pyc.read_bytes()[:4] != expected_magic:
+                    raise SystemExit(f"Invalid target bytecode for {p.relative_to(lib)}")
+                # Without the time of this build: same sources, same image.
+                info = zipfile.ZipInfo(f"{p.relative_to(lib)}c")
+                info.external_attr = 0o100644 << 16
+                z.writestr(info, pyc.read_bytes(), zipfile.ZIP_DEFLATED, 9)
+            for p in resources:
+                info = zipfile.ZipInfo(str(p.relative_to(lib)))
+                info.external_attr = 0o100644 << 16
+                z.writestr(info, p.read_bytes(), zipfile.ZIP_DEFLATED, 9)
     return buf.getvalue()
 
 
@@ -153,6 +200,7 @@ def runtime_files(arch):
         "lib/python3.12/os.py": (b"", 0o100644),
         "lib/python3.12/lib-dynload/.keep": (b"", 0o100644),
         "lib/python3.12/violet.py": ((ROOT / "apps/lib/python/violet.py").read_bytes(), 0o100644),
+        "lib/python3.12/violet_gpu.py": ((ROOT / "apps/lib/python/violet_gpu.py").read_bytes(), 0o100644),
         "lib/python3.12/violet_font.bin": (font(), 0o100644),
     }
 

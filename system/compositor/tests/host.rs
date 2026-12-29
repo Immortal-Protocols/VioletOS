@@ -1394,7 +1394,7 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
             if let Some((open_buf, _)) = zc_done {
                 if open_buf != 0xff {
                     self.zc_vig0_buf = open_buf & 1;
-                    comp_done = d.comp.frame_done(self, false);
+                    comp_done = d.comp.latched(self, open_buf);
                 }
                 self.zc_flips += 1;
             }
@@ -1471,17 +1471,15 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
             true
         }
         fn scanout_ready(&self) -> bool {
-            self.fb_pending.is_none() && self.zc_pending.is_none()
+            self.fb_pending.is_none()
+        }
+        fn layer_flip_waits(&self) -> bool {
+            self.zc_pending.is_some()
         }
         fn wait_scanout_ready(&mut self) {
             if let Some((buf, _)) = self.fb_pending.take() {
                 self.fb_front = buf;
                 self.fb_back = 1 - buf;
-            }
-            if let Some((open_buf, _)) = self.zc_pending.take() {
-                if open_buf != 0xff {
-                    self.zc_vig0_buf = open_buf & 1;
-                }
             }
         }
         fn scanout_wrote(&mut self, r: Rect) {
@@ -1677,6 +1675,28 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
     assert_eq!(b.shown_pixel(360, 800), 0xffaa_bbcc);
     assert_eq!(b.blit_open_calls, 0, "entire steady-state scroll used 0 GPU blits");
 
+    // 4b. A SHOW while an older surface's own flip is on its way (the layer has just been turned
+    // on with it): that VSync puts the older one on the glass, so it is not the runtime's yet.
+    b.zc_pending = Some((1, b.clock));
+    b.fill_open(0, SCREEN, 0xff0a_0b0c);
+    let mut show4 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show4.arg = (H << 16) | W;
+    show4.data[0] = 0;
+    assert_eq!(d.call(&mut b, open, show4).data[1], 0);
+    assert!(b.vsync(&mut d));
+    assert_eq!(b.shown_pixel(360, 800), 0xffaa_bbcc, "still buf 1");
+    let held = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_BACK, 0));
+    assert_eq!(held.data[1], 0, "buf 1 is on the glass: not free");
+    assert!(b.vsync(&mut d));
+    assert_eq!(b.shown_pixel(360, 800), 0xff0a_0b0c);
+    let free = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_BACK, 0));
+    assert_eq!((free.data[0], free.data[1]), (1, 1));
+    b.fill_open(1, SCREEN, 0xffaa_bbcc);
+    let mut show5 = show4;
+    show5.data[0] = 1;
+    assert_eq!(d.call(&mut b, open, show5).op, protocol::OK);
+    assert!(b.vsync(&mut d));
+
     // 5. App -> Prompt (Covered) -> App cleanly exits and re-enters dual-pipe mode.
     let mut prompt = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, 1);
     prompt.arg = 77;
@@ -1700,6 +1720,39 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
     let _ = b.vsync(&mut d);
     assert!(b.zc_hw_active, "returning to Mode::App re-enables zero-copy dual-pipe mode");
     assert_eq!(b.shown_pixel(360, 800), 0xffaa_bbcc);
+
+    // 6. Covered while a flip is on its way: the surface before it is still on the glass, and free
+    // only when the layer's last flip has latched.
+    // (The answered question has left the glass first, or Display takes no other: the runtime
+    // collects the answer, and a few refreshes pass.)
+    d.call(&mut b, open, sync2);
+    for _ in 0..60 {
+        b.now += 16_000_000;
+        d.tick(&mut b);
+        b.vsync(&mut d);
+    }
+    let back = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_BACK, 0);
+    assert_eq!(b.zc_vig0_buf, 1);
+    b.fill_open(0, SCREEN, 0xff0a_0b0c);
+    let mut show6 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show6.arg = (H << 16) | W;
+    show6.data[0] = 0;
+    assert_eq!(d.call(&mut b, open, show6).op, protocol::OK);
+    assert!(b.zc_pending.is_some());
+    assert_eq!(d.call(&mut b, open, prompt).op, protocol::OK);
+    let mut refreshes = 0;
+    while b.zc_pending.is_some() {
+        let r = d.call(&mut b, open, back);
+        assert_eq!((r.data[0], r.data[1], r.data[2]), (1, 0, 0), "buf 1 is read until then");
+        b.vsync(&mut d);
+        refreshes += 1;
+    }
+    assert!((1..=3).contains(&refreshes), "{refreshes}");
+    while b.fb_pending.is_some() {
+        b.vsync(&mut d);
+    }
+    let r = d.call(&mut b, open, back);
+    assert_eq!((r.data[0], r.data[1]), (1, 1), "and then it is free");
 }
 
 // ---- the band's status (Faceplate 7be4554: bars.js FpBand) ----
@@ -1972,6 +2025,8 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
         fb_stale: [Damage; 2],
         alpha_clean_h: [u32; 2],
         copied_pixels: u64,
+        /// A game's draw is on the GPU: the service answers a copy BUSY.
+        gpu_busy: bool,
         zc_hw_active: bool,
         zc_vig0_rect: Option<Rect>,
         zc_vig0_buf: usize,
@@ -2006,6 +2061,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
                 fb_stale: [Damage::new(), s1],
                 alpha_clean_h: [0; 2],
                 copied_pixels: 0,
+                gpu_busy: false,
                 zc_hw_active: false,
                 zc_vig0_rect: None,
                 zc_vig0_buf: 0,
@@ -2113,7 +2169,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             if let Some((open_buf, _)) = zc_done {
                 if open_buf != 0xff {
                     self.zc_vig0_buf = open_buf & 1;
-                    comp_done = d.comp.frame_done(self, false);
+                    comp_done = d.comp.latched(self, open_buf);
                 }
             }
             if !comp_done {
@@ -2237,6 +2293,11 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             self.alpha_clean_h[self.fb_back & 1] = height;
             self.scanout_wrote(Rect::new(0, 0, W, height));
         }
+        fn scanout_rewrites(&mut self, r: Rect) {
+            if self.fb_pending.is_none() {
+                self.fb_stale[self.fb_back & 1].subtract(r);
+            }
+        }
         fn scanout_sync_back(&mut self) {
             if self.fb_pending.is_some() {
                 return;
@@ -2244,8 +2305,15 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             let h = if self.zc_target.is_some() { self.zc_dma_want_h } else { H };
             self.sync_fb_back(h);
         }
+        // process.rs: copies wait while the GPU draws (its text runs in
+        // services/display/test_fb_sync.py).
+        fn scanout_presync(&mut self) {
+            if !self.gpu_busy {
+                self.scanout_sync_back();
+            }
+        }
         fn scanout_commit(&mut self) {
-            if !self.fb_dirty && !self.zc_dirty && self.zc_dma_want_h == self.zc_dma_hw_h {
+            if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) {
                 return;
             }
             let (front, back) = (self.fb_front & 1, self.fb_back & 1);
@@ -2465,6 +2533,84 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
         assert!(d.comp.back().ready);
     }
 
+    // Voice over a full-screen game, the liquid at rest: an update of the header
+    // copies none of its rows from the other buffer and leaves both right.
+    if cfg!(band_over_app) {
+        let mut b = ZcAlphaBoard::new();
+        let mut d = server::Display::new();
+        let (mut copied, mut updates) = (0, 0);
+        for n in 0..240usize {
+            let mut sync = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+            sync.put_text(b"Game");
+            if n >= 8 {
+                sync.tail[4] = 1;
+                sync.tail[5] = (n * 37 % 200) as u8;
+                sync.tail[6] = (n * 53 % 200) as u8;
+            }
+            assert_eq!(d.call(&mut b, server::OPEN, sync).op, protocol::OK);
+            b.fill_open_gpu(n & 1, SCREEN, 0xff22_4488);
+            let mut show = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+            show.arg = (H << 16) | W;
+            show.data[0] = (n & 1) as u8;
+            show.data[1] = 1;
+            b.gpu_busy = true;
+            let before = b.copied_pixels;
+            assert_eq!(d.call(&mut b, server::OPEN, show).op, protocol::OK);
+            updates += (n >= 180 && b.fb_pending.is_some()) as u32;
+            b.vsync(&mut d);
+            // (the liquid has come to rest by then)
+            if n >= 180 { copied += b.copied_pixels - before }
+            b.gpu_busy = false;
+            b.now += 16_700_000;
+            b.clock += 16_700;
+        }
+        while b.fb_pending.is_some() { b.vsync(&mut d); }
+        assert!(updates >= 20, "the voice header moved {updates} times");
+        // (only the liquid's own patch, which the voice moves; the header's rows
+        // alone are 92,160 pixels)
+        assert!(copied < updates as u64 * 12_000, "copied {copied} for {updates} updates");
+        b.scanout_sync_back();
+        let rows = (b.zc_dma_hw_h * W) as usize;
+        assert!(b.fb[0][..rows] == b.fb[1][..rows], "the two buffers differ");
+    }
+
+    // A full-screen game: its next draw is on the GPU by the VSync, so the
+    // sync of the other print buffer waits there instead of being the CPU's.
+    // Whatever prints next still has every row right.
+    for busy in [false, true] {
+        let mut b = ZcAlphaBoard::new();
+        let mut d = server::Display::new();
+        let mut sync = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+        sync.put_text(b"Game");
+        assert_eq!(d.call(&mut b, server::OPEN, sync).op, protocol::OK);
+        let mut at_vsync = 0;
+        for n in 0..8usize {
+            // The top changes its brightness, so the header's ink is printed.
+            let px = if n / 2 % 2 == 0 { 0xff22_4488 } else { 0xffee_eeec };
+            b.fill_open_gpu(n & 1, SCREEN, px);
+            let mut show = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+            show.arg = (H << 16) | W;
+            show.data[0] = (n & 1) as u8;
+            show.data[1] = 1;
+            assert_eq!(d.call(&mut b, server::OPEN, show).op, protocol::OK);
+            b.gpu_busy = busy;
+            let before = b.copied_pixels;
+            b.vsync(&mut d);
+            at_vsync += b.copied_pixels - before;
+            b.gpu_busy = false;
+            assert_eq!(b.shown_pixel(360, 800), px, "busy {busy} frame {n}");
+            // Whole after a sync, whichever buffer comes next.
+            if b.fb_pending.is_none() {
+                b.scanout_sync_back();
+                let rows = (trusted::BAND_H * W) as usize;
+                assert!(b.fb[0][..rows] == b.fb[1][..rows], "busy {busy} frame {n}: a stale header row");
+            }
+            b.now += 17_700_000;
+            b.clock += 17_700;
+        }
+        assert_eq!(at_vsync == 0, busy, "copied at the VSync: {at_vsync}");
+    }
+
     let mut b = ZcAlphaBoard::new();
     let mut d = server::Display::new();
     let open = server::OPEN;
@@ -2555,7 +2701,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert!(!b.zc_hw_active);
     assert!(b.vsync(&mut d));
     assert_ne!(b.shown_pixel(360, trusted::PROMPT_Y + 40), 0xff11_3355);
-    assert_eq!(b.shown_pixel(360, 8), ui::ACCENT, "genuine trust cue on the single plane");
+    assert_eq!(b.shown_pixel(360, 8), ui::ACCENT, "classic prompt band has no software camera disk");
     // Dismiss prompt -> returns to full-screen VIG0 (0..1600) + fresh transparent DMA0 band (no Prompt/opaque leak!).
     let [bx, by, bw, bh] = trusted::prompt_rect(trusted::DENY);
     let (tx, ty) = ((bx + bw / 2) as i32, (by + bh / 2) as i32);
@@ -2580,9 +2726,9 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(b.zc_vig0_rect, Some(SCREEN));
     assert_eq!(b.fb[b.fb_front & 1][(40 * W + 394) as usize], 0x0000_0000, "transparent background restored cleanly after Prompt");
     assert_eq!(b.shown_pixel(394, 40), 0xff11_3355);
-    assert_eq!(b.shown_pixel(360, 8), ui::BG, "fixed opaque cue on alpha-over-app plane");
-    assert_eq!(b.fb[b.fb_front & 1][(8 * W + 360) as usize], ui::BG,
-        "idle cue stays opaque even when the rest of DMA0 is transparent");
+    assert_eq!(b.shown_pixel(360, 8), 0xff11_3355, "underlying app pixel restored on alpha-over-app plane");
+    assert_eq!(b.fb[b.fb_front & 1][(8 * W + 360) as usize], 0x0000_0000,
+        "camera cutout center stays transparent on alpha-over-app DMA0");
     assert_eq!(b.shown_pixel(360, 800), 0xff11_3355);
     let answer = d.call(&mut b, open, sync2);
     assert_eq!(answer.arg & (protocol::EV_ANSWER | protocol::EV_ALLOW), protocol::EV_ANSWER);
@@ -2627,7 +2773,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert!(b.fb_pending.is_some(), "buffered Prompt frame must still commit after zc_pending clears");
     assert!(b.vsync(&mut d));
     assert_ne!(b.shown_pixel(360, trusted::PROMPT_Y + 40), 0xff55_6677, "Prompt frame was not dropped");
-    assert_eq!(b.shown_pixel(360, 8), ui::ACCENT, "pending app flip cannot obscure cue");
+    assert_eq!(b.shown_pixel(360, 8), ui::ACCENT, "classic prompt band shows system accent after pending flip retires");
     // Dismiss `prompt2` so the UI returns to `Mode::App` before section #6.
     b.now += 1_000_000_000;
     b.clock += 1000;
@@ -2746,14 +2892,14 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(d.call(&mut b, open, malicious).op, protocol::OK);
     let _ = b.vsync(&mut d);
     let _ = b.vsync(&mut d);
-    assert_ne!(b.shown_pixel(360, 8), ui::ACCENT);
+    assert_eq!(b.shown_pixel(360, 8), if cfg!(band_over_app) { ui::ACCENT } else { ui::BAND_BG });
     let lost = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, 0);
     assert_eq!(d.call(&mut b, open, lost).op, protocol::OK);
     let _ = b.vsync(&mut d);
     let _ = b.vsync(&mut d);
     assert!(!b.zc_hw_active);
     assert_ne!(b.shown_pixel(360, 8), ui::ACCENT,
-        "unfocused app pixels must never replace the protected DMA0 cue");
+        "unfocused app pixels must never replace the system band");
 }
 
 #[test]
@@ -2853,7 +2999,12 @@ fn band_paints_active_theme_grounds_with_adaptive_ink_and_cutout() {
         }
         assert_eq!(hw.screen[0], ground, "row 0 background for {ground:#x}");
         assert_eq!(hw.screen[(35 * W + 394) as usize], ground, "outside ring matches {ground:#x}");
-        assert_eq!(hw.screen[(35 * W + 360) as usize], ui::BG, "camera ring remains fixed");
+        for y in 0..56u32 {
+            for x in 328..392u32 {
+                assert_eq!(hw.screen[(y * W + x) as usize], ground,
+                    "camera cutout area ({x},{y}) matches active ground {ground:#x} with no black disk");
+            }
+        }
         assert_eq!(hw.screen[((trusted::BAND_H - 1) * W + 360) as usize], ground, "bottom band row matches {ground:#x}");
         // Verify battery box interior uses adaptive ink and numeral cutout uses `ground` (or contrasting ink).
         let (bx, by, bw, bh) = ui::battery_box_in(87, false, studio);
@@ -2960,4 +3111,991 @@ fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
         for c in both { out.extend_from_slice(&c.to_be_bytes()[1..]); }
         std::fs::write(format!("{dir}/pixel-glow.ppm"), out).unwrap();
     }
+}
+
+/// Full-screen 3-surface Vulkan (`VIG0` full-screen GPU DMA + `DMA0` alpha overlay)
+/// permission prompt qualification across both display configurations (`default` and
+/// `--cfg band_over_app`, classic and Studio sheets):
+/// - camera disk & guard margin stay opaque dark (`ui::BG`) before, during, and after prompts
+/// - prompt provenance & identity stay immutable under bad badges, mutations, and Vulkan floods
+/// - early taps are rejected while `VIG0` flips, during Studio entrance, and during `QUIET_NS`
+/// - normal tap delivers the answer, retires coverage, restores `VIG0`+`DMA0`, and resumes the game
+/// - blur (focus loss) and sleep (`POWER 1`) withdraw with `EV_PROMPT_GONE` and resume the game
+#[test]
+fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
+    use scene::Damage;
+
+    struct VkThreeSurfaceBoard {
+        fb: [Vec<u32>; 2],
+        open: [Vec<u32>; 3],
+        fb_front: usize,
+        fb_back: usize,
+        fb_pending: Option<(usize, u32)>,
+        fb_dirty: bool,
+        fb_stale: [Damage; 2],
+        alpha_clean_h: [u32; 2],
+        zc_hw_active: bool,
+        zc_vig0_rect: Option<Rect>,
+        zc_vig0_buf: usize,
+        zc_target: Option<(Rect, usize)>,
+        zc_dirty: bool,
+        zc_pending: Option<(usize, u32)>,
+        zc_dma_want_h: u32,
+        zc_dma_hw_h: u32,
+        clock: u32,
+        now: u64,
+        key_win: [u8; 4096],
+        next_tap: Option<(i32, i32, bool)>,
+    }
+
+    impl VkThreeSurfaceBoard {
+        fn new() -> Self {
+            let mut s1 = Damage::new();
+            s1.add(SCREEN);
+            Self {
+                fb: [vec![0xffff_00ff; PIXELS + TAIL_WORDS], vec![0xffff_00ff; PIXELS + TAIL_WORDS]],
+                open: [vec![0; PIXELS], vec![0; PIXELS], vec![0; PIXELS]],
+                fb_front: 0,
+                fb_back: 1,
+                fb_pending: None,
+                fb_dirty: false,
+                fb_stale: [Damage::new(), s1],
+                alpha_clean_h: [0; 2],
+                zc_hw_active: false,
+                zc_vig0_rect: None,
+                zc_vig0_buf: 0,
+                zc_target: None,
+                zc_dirty: false,
+                zc_pending: None,
+                zc_dma_want_h: trusted::BAND_H,
+                zc_dma_hw_h: 0,
+                clock: 0,
+                now: 1_000_000_000,
+                key_win: [0; 4096],
+                next_tap: None,
+            }
+        }
+        fn fill_open(&mut self, buf: usize, px: u32) {
+            self.open[buf % 3].fill(px);
+        }
+        fn shown_pixel(&self, x: u32, y: u32) -> u32 {
+            if self.zc_hw_active {
+                let bg = self.open[self.zc_vig0_buf % 3][(y * W + x) as usize];
+                if y < self.zc_dma_hw_h {
+                    ui::overlay_blend(bg, self.fb[self.fb_front & 1][(y * W + x) as usize])
+                } else {
+                    bg
+                }
+            } else {
+                self.fb[self.fb_front & 1][(y * W + x) as usize]
+            }
+        }
+        fn assert_camera_area(&self, expected: u32, label: &str) {
+            for y in 0..56u32 {
+                for x in 328..392u32 {
+                    assert_eq!(self.shown_pixel(x, y), expected,
+                        "{label}: camera cutout area ({x},{y}) must match underlying background");
+                    if self.zc_hw_active && cfg!(band_over_app) {
+                        let ov = self.fb[self.fb_front & 1][(y * W + x) as usize];
+                        assert!(ov != ui::BG && ov != ui::ACCENT,
+                            "{label}: DMA0 camera cutout area ({x},{y}) must not paint a disk or ring (got {ov:#x})");
+                    }
+                }
+            }
+        }
+        fn assert_no_software_disk_during_transition(&self, raw_surface: u32, label: &str) {
+            // During Studio entrance/closing, every pixel in the former camera disk + margin
+            // is uniformly dimmed from `raw_surface` (never stamped with a dark circle or ring).
+            let ref_px = self.shown_pixel(360, 24);
+            for y in 0..56u32 {
+                for x in 328..392u32 {
+                    assert_eq!(self.shown_pixel(x, y), ref_px,
+                        "{label}: camera cutout area ({x},{y}) must be uniform with no outline");
+                }
+            }
+            if raw_surface == 0xffff_ffff {
+                assert_ne!(ref_px, ui::BG, "{label}: white surface must not have dark disk");
+            }
+        }
+        fn sync_fb_back(&mut self, max_h: u32) {
+            let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+            let max_h = max_h.min(H);
+            if self.zc_target.is_some() {
+                let copy_limit = self.alpha_clean_h[front].min(max_h);
+                if max_h > copy_limit {
+                    let y0 = planes::alpha_clear_start(trusted::BAND_H, copy_limit, self.alpha_clean_h[back], self.fb_dirty);
+                    if y0 < max_h {
+                        let clear_r = Rect::new(0, y0, W, max_h);
+                        self.fb[back][(y0 * W) as usize..(max_h * W) as usize].fill(0);
+                        self.fb_stale[back].subtract(clear_r);
+                        self.fb_stale[front].add(clear_r);
+                    }
+                }
+                let back_clean = self.alpha_clean_h[back];
+                if back_clean < copy_limit {
+                    let dirty_y0 = back_clean.max(trusted::BAND_H.min(copy_limit));
+                    if dirty_y0 < copy_limit {
+                        self.fb_stale[back].add(Rect::new(0, dirty_y0, W, copy_limit));
+                    }
+                }
+                let copy_rect = Rect::new(0, 0, W, copy_limit);
+                let mut sync = Damage::new();
+                for p in self.fb_stale[back].rects() {
+                    let hit = p.intersect(&copy_rect);
+                    if !hit.is_empty() {
+                        sync.add(hit);
+                    }
+                }
+                self.fb_stale[back].subtract(copy_rect);
+                for p in sync.rects() {
+                    for y in p.y0..p.y1 {
+                        let a = (y * W + p.x0) as usize;
+                        let b = (y * W + p.x1) as usize;
+                        let s = self.fb[front][a..b].to_vec();
+                        self.fb[back][a..b].copy_from_slice(&s);
+                    }
+                }
+                self.alpha_clean_h[back] = max_h;
+                return;
+            }
+            let sync = self.fb_stale[back].take();
+            for p in sync.rects() {
+                for y in p.y0..p.y1 {
+                    let a = (y * W + p.x0) as usize;
+                    let b = (y * W + p.x1) as usize;
+                    let s = self.fb[front][a..b].to_vec();
+                    self.fb[back][a..b].copy_from_slice(&s);
+                }
+            }
+        }
+        fn vsync(&mut self, d: &mut server::Display) -> bool {
+            let fb_done = self.fb_pending.take();
+            let zc_done = self.zc_pending.take();
+            if fb_done.is_none() && zc_done.is_none() {
+                return false;
+            }
+            if let Some((buf, _)) = fb_done {
+                self.fb_front = buf;
+                self.fb_back = 1 - buf;
+            }
+            let mut comp_done = false;
+            if let Some((open_buf, _)) = zc_done {
+                if open_buf != 0xff {
+                    self.zc_vig0_buf = open_buf % 3;
+                    comp_done = d.comp.latched(self, open_buf);
+                }
+            }
+            if !comp_done {
+                d.comp.flips = d.comp.flips.wrapping_add(1);
+            }
+            d.tick(self);
+            true
+        }
+        fn step_ms(&mut self, d: &mut server::Display, ms: u32) {
+            self.now += ms as u64 * 1_000_000;
+            self.clock += ms;
+            d.tick(self);
+            let _ = self.vsync(d);
+        }
+        fn tap(&mut self, d: &mut server::Display, x: i32, y: i32) {
+            self.next_tap = Some((x, y, true));
+            d.tick(self);
+            let _ = self.vsync(d);
+            self.now += 50_000_000;
+            self.clock += 50;
+            self.next_tap = Some((x, y, false));
+            d.tick(self);
+            self.next_tap = None;
+            let _ = self.vsync(d);
+        }
+        fn drain_vsync(&mut self, d: &mut server::Display) {
+            for _ in 0..8 {
+                if !self.vsync(d) {
+                    break;
+                }
+            }
+        }
+    }
+
+    impl Hardware for VkThreeSurfaceBoard {
+        fn classic_row(&mut self, _: u32, _: usize, _: &mut [u32; CLASSIC_W]) {}
+        fn scanout(&mut self) -> &mut [u32] { &mut self.fb[self.fb_back & 1] }
+        fn scanout_row(&mut self, y: usize) -> &[u32] {
+            let at = y * W as usize;
+            &self.fb[self.fb_front & 1][at..at + W as usize]
+        }
+        fn ticks(&mut self) -> u32 { self.clock }
+        fn ticks_per_ms(&mut self) -> u32 { 1000 }
+        fn open_surfaces(&self) -> usize { 3 }
+        fn open_surface(&mut self, buf: usize) -> Option<&[u32]> { Some(&self.open[buf % 3]) }
+        fn open_surface_rows(&mut self, buf: usize, _y0: u32, _y1: u32) -> Option<&[u32]> {
+            Some(&self.open[buf % 3])
+        }
+        fn open_rows(&mut self, buf: usize, r: Rect) {
+            let dst = self.fb_back & 1;
+            for y in r.y0..r.y1 {
+                let a = (y * W + r.x0) as usize;
+                let b = (y * W + r.x1) as usize;
+                self.fb[dst][a..b].copy_from_slice(&self.open[buf % 3][a..b]);
+            }
+        }
+        fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
+            self.open_rows(buf, r);
+            true
+        }
+        fn glyph(&self, c: u8) -> Option<[u8; 5]> { (c != b' ').then_some([0x7f; 5]) }
+        fn has_open_layer(&mut self) -> bool { true }
+        fn open_layer_shadow_latched(&self) -> bool { true }
+        fn open_layer_alpha(&self) -> bool { true }
+        fn set_overlay_height(&mut self, h: u32) { self.zc_dma_want_h = h.clamp(trusted::BAND_H, H); }
+        fn overlay_height(&self) -> u32 { if self.zc_hw_active { self.zc_dma_hw_h } else { 0 } }
+        fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
+            match rows {
+                Some(r) => {
+                    let want = Some((r, buf % 3));
+                    if !self.zc_hw_active || self.zc_target != want {
+                        self.zc_target = want;
+                        self.zc_dirty = true;
+                    }
+                    true
+                }
+                None => {
+                    if self.zc_hw_active || self.zc_target.is_some() {
+                        self.zc_target = None;
+                        self.zc_dirty = true;
+                    }
+                    true
+                }
+            }
+        }
+        fn scanout_double_buffered(&self) -> bool { true }
+        fn scanout_ready(&self) -> bool { self.fb_pending.is_none() }
+        fn scanout_pair_ready(&self) -> bool { self.fb_pending.is_none() && self.zc_pending.is_none() }
+        fn scanout_wrote(&mut self, r: Rect) {
+            let r = r.intersect(&SCREEN);
+            if r.is_empty() { return; }
+            self.fb_stale[self.fb_back & 1].subtract(r);
+            self.fb_stale[self.fb_front & 1].add(r);
+            if self.zc_target.is_none() && r.y1 > trusted::BAND_H {
+                self.alpha_clean_h[self.fb_back & 1] = 0;
+            }
+            self.fb_dirty = true;
+        }
+        fn scanout_replaced_overlay(&mut self, height: u32) {
+            self.alpha_clean_h[self.fb_back & 1] = height;
+            self.scanout_wrote(Rect::new(0, 0, W, height));
+        }
+        fn scanout_rewrites(&mut self, r: Rect) {
+            if self.fb_pending.is_none() {
+                self.fb_stale[self.fb_back & 1].subtract(r);
+            }
+        }
+        fn scanout_sync_back(&mut self) {
+            if self.fb_pending.is_some() { return; }
+            let h = if self.zc_target.is_some() { self.zc_dma_want_h } else { H };
+            self.sync_fb_back(h);
+        }
+        fn scanout_commit(&mut self) {
+            if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) {
+                return;
+            }
+            let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+            if let Some((rows, open_buf)) = self.zc_target {
+                let dma_h = self.zc_dma_want_h.clamp(trusted::BAND_H, H);
+                if !self.zc_hw_active {
+                    if self.fb_pending.is_some() || self.zc_pending.is_some() { return; }
+                    let fb_update = self.fb_dirty;
+                    if fb_update {
+                        self.sync_fb_back(dma_h);
+                        self.fb_dirty = false;
+                    }
+                    self.zc_dirty = false;
+                    self.zc_hw_active = true;
+                    self.zc_vig0_rect = Some(rows);
+                    self.zc_dma_hw_h = dma_h;
+                    self.zc_pending = Some((open_buf % 3, self.clock));
+                    if fb_update { self.fb_pending = Some((back, self.clock)); }
+                    return;
+                }
+                let dma_resize = dma_h != self.zc_dma_hw_h;
+                let do_zc = self.zc_dirty && self.zc_pending.is_none();
+                let do_fb = (self.fb_dirty || dma_resize) && self.fb_pending.is_none();
+                if !do_zc && !do_fb { return; }
+                if do_zc {
+                    self.zc_dirty = false;
+                    self.zc_vig0_rect = Some(rows);
+                    self.zc_pending = Some((open_buf % 3, self.clock));
+                }
+                if do_fb {
+                    let target_fb = if self.fb_dirty {
+                        self.sync_fb_back(dma_h);
+                        self.fb_dirty = false;
+                        back
+                    } else {
+                        front
+                    };
+                    self.zc_dma_hw_h = dma_h;
+                    self.fb_pending = Some((target_fb, self.clock));
+                }
+                return;
+            }
+            if self.fb_pending.is_some() || self.zc_pending.is_some() { return; }
+            self.sync_fb_back(H);
+            self.fb_dirty = false;
+            self.zc_dirty = false;
+            self.zc_hw_active = false;
+            self.zc_vig0_rect = None;
+            self.zc_dma_hw_h = 0;
+            self.fb_pending = Some((back, self.clock));
+        }
+        fn scanout_poll_hw(&mut self) -> Option<usize> { None }
+    }
+
+    impl server::Board for VkThreeSurfaceBoard {
+        fn now_ns(&mut self) -> u64 { self.now }
+        fn ring_live(&mut self) -> bool { false }
+        fn ring_next(&mut self) -> Option<(i32, i32, bool)> { None }
+        fn sample(&mut self) -> Option<(i32, i32, bool)> { self.next_tap }
+        fn key_window(&mut self) -> &mut [u8] { &mut self.key_win }
+        fn key_send(&mut self, len: usize) -> u32 {
+            self.key_win[..len].fill(0);
+            let info = server::vfsproto::KeyInfo {
+                state: server::vfsproto::OPEN, pin_set: false, alnum: false, formatted: false,
+                seal: 0, failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+            };
+            info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
+            server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
+            protocol::OK
+        }
+        fn kdf_iterations(&mut self) -> u32 { 1 }
+    }
+
+    let open = server::OPEN;
+    let status0: u32 = (1 << 31) | 91 | (1 << 16) | (1 << 17) | (88 << 18);
+
+    for studio in [false, cfg!(band_over_app)] {
+        let mut b = VkThreeSurfaceBoard::new();
+        let mut d = server::Display::new();
+        let mut sync_msg = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC,
+            protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+        sync_msg.put_text(b"Arrakis");
+        sync_msg.data[24..28].copy_from_slice(&status0.to_le_bytes());
+        sync_msg.tail[7] = (studio as u8) << 1;
+
+        assert_eq!(d.call(&mut b, open, sync_msg).op, protocol::OK);
+        b.drain_vsync(&mut d);
+
+        // 1. Cycle through all 3 full-screen Vulkan GPU-DMA surfaces (`0, 1, 2`) on
+        // contrasting backgrounds (white, bright green, violet) and verify zero software disk/ring.
+        for (idx, color) in [(0usize, 0xffff_ffffu32), (1, 0xff00_e040), (2, ui::ACCENT)] {
+            b.fill_open(idx, color);
+            let mut show = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+            show.arg = (H << 16) | W;
+            show.data[0] = idx as u8;
+            show.data[1] = 1; // GPU DMA
+            assert_eq!(d.call(&mut b, open, show).op, protocol::OK);
+            b.drain_vsync(&mut d);
+            assert_eq!(b.shown_pixel(360, 800), color, "studio={studio}: Vulkan surface {idx} shown");
+            let band_expected = if cfg!(band_over_app) { color } else { ui::BAND_BG };
+            b.assert_camera_area(band_expected, "idle 3-surface Vulkan");
+        }
+        assert!(b.zc_hw_active, "studio={studio}: VIG0 active for full-screen Vulkan");
+        assert_eq!(b.zc_vig0_buf, 2, "studio={studio}: third surface latched on VIG0");
+
+        // Submit an in-flight VIG0 flip on surface 0 (pure white) while raising a permission prompt.
+        let prompt_bg = 0xffff_ffffu32;
+        b.fill_open(0, prompt_bg);
+        let mut inflight = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+        inflight.arg = (H << 16) | W;
+        inflight.data[0] = 0;
+        inflight.data[1] = 1;
+        assert_eq!(d.call(&mut b, open, inflight).op, protocol::OK);
+        assert!(b.zc_pending.is_some(), "VIG0 flip in flight");
+
+        // 2. Prompt provenance: untrusted badges are denied.
+        let mut ask = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, trusted::CAP_CAMERA).with_arg(501);
+        ask.put_text(b"Arrakis");
+        for bad_badge in [0, 1, 22, 99, u32::MAX] {
+            assert_eq!(d.call(&mut b, bad_badge, ask).op, protocol::DENIED);
+        }
+        assert_eq!(d.call(&mut b, open, ask).op, protocol::OK);
+
+        // 3a. Early tap rejected while VIG0 flip is pending (prompt not yet painted; no vsync yet).
+        let [ax, ay, aw, ah] = if studio { trusted::studio_rect(trusted::ALLOW) } else { trusted::prompt_rect(trusted::ALLOW) };
+        let (tx, ty) = ((ax + aw / 2) as i32, (ay + ah / 2) as i32);
+        b.now += 100_000_000;
+        b.clock += 100;
+        b.next_tap = Some((tx, ty, true));
+        d.tick(&mut b);
+        b.now += 50_000_000;
+        b.clock += 50;
+        b.next_tap = Some((tx, ty, false));
+        d.tick(&mut b);
+        b.next_tap = None;
+        assert!(b.zc_pending.is_some() && b.zc_hw_active,
+            "studio={studio}: single-plane prompt must not take over while VIG0 flip is pending");
+        assert_eq!(d.call(&mut b, open, sync_msg).arg & protocol::EV_ANSWER, 0,
+            "studio={studio}: tap before VIG0 flip retires must be rejected");
+
+        // Retire VIG0 flip, then step prompt entrance (verify no software disk/ring + reject mid-entrance tap).
+        assert!(b.vsync(&mut d));
+        if studio && cfg!(band_over_app) {
+            let mut painted_frames = 0u32;
+            for step in 0..60 {
+                b.now += 17_000_000;
+                b.clock += 17;
+                d.tick(&mut b);
+                let flipped = b.vsync(&mut d);
+                b.assert_no_software_disk_during_transition(prompt_bg, "Studio prompt entrance");
+                if step == 2 {
+                    b.next_tap = Some((tx, ty, true));
+                    d.tick(&mut b);
+                    b.next_tap = Some((tx, ty, false));
+                    d.tick(&mut b);
+                    b.next_tap = None;
+                    assert_eq!(d.call(&mut b, open, sync_msg).arg & protocol::EV_ANSWER, 0,
+                        "tap during Studio prompt entrance must be rejected");
+                }
+                if flipped {
+                    painted_frames += 1;
+                } else if painted_frames > 0 {
+                    break;
+                }
+            }
+            assert!(painted_frames > 1, "Studio prompt must animate before settling ({painted_frames})");
+        }
+        b.drain_vsync(&mut d);
+        let settled_expected = if studio && cfg!(band_over_app) { ui::scrim_pixel(prompt_bg, 46) } else { ui::ACCENT };
+        b.assert_camera_area(settled_expected, "settled prompt");
+
+        // 3b. Early tap rejected during QUIET_NS (only 200 ms after paint/arm).
+        b.now += 200_000_000;
+        b.clock += 200;
+        b.tap(&mut d, tx, ty);
+        assert_eq!(d.call(&mut b, open, sync_msg).arg & protocol::EV_ANSWER, 0,
+            "studio={studio}: tap during QUIET_NS must be rejected");
+
+        // 4. Prompt identity stable & Vulkan present floods blocked while covered.
+        let mut mutated = ask;
+        mutated.put_text(b"Spoofed");
+        assert_eq!(d.call(&mut b, open, mutated).op, protocol::DENIED);
+        assert_eq!(d.ui.prompt.unwrap().title(), b"Arrakis");
+        b.fill_open(1, ui::ACCENT);
+        let mut flood = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+        flood.arg = (H << 16) | W;
+        flood.data[0] = 1;
+        flood.data[1] = 1;
+        assert_eq!(d.call(&mut b, open, flood).op, protocol::BUSY);
+        b.assert_camera_area(settled_expected, "settled prompt under Vulkan flood");
+
+        // 5. Normal tap after QUIET_NS delivers ALLOW, retires overlay, and resumes 3-surface Vulkan + touches.
+        b.now += 1_000_000_000;
+        b.clock += 1000;
+        b.tap(&mut d, tx, ty);
+        let ans = d.call(&mut b, open, sync_msg);
+        assert_eq!(ans.arg & (protocol::EV_ANSWER | protocol::EV_ALLOW), protocol::EV_ANSWER | protocol::EV_ALLOW);
+        assert_eq!(u32::from_le_bytes(ans.data[..4].try_into().unwrap()), 501);
+        for _ in 0..50 {
+            b.step_ms(&mut d, 17);
+            b.assert_no_software_disk_during_transition(prompt_bg, "prompt close / resume");
+        }
+        b.drain_vsync(&mut d);
+        assert_eq!(d.ui.mode(), trusted::Mode::App);
+        assert!(b.zc_hw_active, "studio={studio}: VIG0 re-enabled after normal prompt tap");
+        b.fill_open(2, 0xff33_7799);
+        let mut resume = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+        resume.arg = (H << 16) | W;
+        resume.data[0] = 2;
+        resume.data[1] = 1;
+        assert_eq!(d.call(&mut b, open, resume).op, protocol::OK);
+        b.drain_vsync(&mut d);
+        assert_eq!(b.shown_pixel(360, 800), 0xff33_7799, "studio={studio}: game resumed rendering after ALLOW");
+        b.assert_camera_area(if cfg!(band_over_app) { 0xff33_7799 } else { ui::BAND_BG }, "resumed Vulkan after ALLOW");
+        b.next_tap = Some((360, 800, true));
+        let t = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_TOUCH, protocol::TOUCH_SAMPLE));
+        assert_eq!(t.op, protocol::OK);
+        assert_eq!(t.arg, 1, "studio={studio}: resumed game receives touch down");
+        b.next_tap = Some((360, 800, false));
+        let _ = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_TOUCH, protocol::TOUCH_SAMPLE));
+        b.next_tap = None;
+
+        // 6. Dismiss on blur (focus loss) withdraws with EV_PROMPT_GONE and resumes game cleanly.
+        let mut ask_blur = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, trusted::CAP_MIC).with_arg(502);
+        ask_blur.put_text(b"Arrakis");
+        assert_eq!(d.call(&mut b, open, ask_blur).op, protocol::OK);
+        for _ in 0..40 { b.step_ms(&mut d, 17); }
+        b.drain_vsync(&mut d);
+        let blur_expected = if studio && cfg!(band_over_app) { ui::scrim_pixel(0xff33_7799, 46) } else { ui::ACCENT };
+        b.assert_camera_area(blur_expected, "prompt before blur");
+        let blur = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, 0));
+        assert_eq!(blur.arg & (protocol::EV_PROMPT_GONE | protocol::EV_ANSWER), protocol::EV_PROMPT_GONE,
+            "studio={studio}: blur withdraws prompt without allowing");
+        assert!(d.ui.prompt.is_none());
+        assert_eq!(d.call(&mut b, open, sync_msg).op, protocol::OK);
+        for _ in 0..40 { b.step_ms(&mut d, 17); }
+        b.drain_vsync(&mut d);
+        b.fill_open(1, 0xff44_88aa);
+        resume.data[0] = 1;
+        assert_eq!(d.call(&mut b, open, resume).op, protocol::OK);
+        b.drain_vsync(&mut d);
+        assert_eq!(b.shown_pixel(360, 800), 0xff44_88aa, "studio={studio}: game resumed after blur");
+        b.assert_camera_area(if cfg!(band_over_app) { 0xff44_88aa } else { ui::BAND_BG }, "resumed Vulkan after blur");
+
+        // 7. Dismiss on sleep (POWER 1) withdraws with EV_PROMPT_GONE and resumes game cleanly.
+        let mut ask_sleep = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, trusted::CAP_NET).with_arg(503);
+        ask_sleep.put_text(b"Arrakis");
+        assert_eq!(d.call(&mut b, open, ask_sleep).op, protocol::OK);
+        for _ in 0..40 { b.step_ms(&mut d, 17); }
+        b.drain_vsync(&mut d);
+        let sleep_expected = if studio && cfg!(band_over_app) { ui::scrim_pixel(0xff44_88aa, 46) } else { ui::ACCENT };
+        b.assert_camera_area(sleep_expected, "prompt before sleep");
+        assert_eq!(d.call(&mut b, server::RUNTIME_BADGE, protocol::Message::new(protocol::EXECUTE, protocol::POWER, 1)).op, protocol::OK);
+        assert!(d.ui.prompt.is_none());
+        let wake = d.call(&mut b, open, sync_msg);
+        assert_eq!(wake.arg & (protocol::EV_PROMPT_GONE | protocol::EV_ANSWER), protocol::EV_PROMPT_GONE,
+            "studio={studio}: sleep withdraws prompt without allowing");
+        for _ in 0..40 { b.step_ms(&mut d, 17); }
+        b.drain_vsync(&mut d);
+        b.fill_open(0, 0xff55_99bb);
+        resume.data[0] = 0;
+        assert_eq!(d.call(&mut b, open, resume).op, protocol::OK);
+        b.drain_vsync(&mut d);
+        assert_eq!(b.shown_pixel(360, 800), 0xff55_99bb, "studio={studio}: game resumed after sleep");
+        b.assert_camera_area(if cfg!(band_over_app) { 0xff55_99bb } else { ui::BAND_BG }, "resumed Vulkan after sleep");
+    }
+}
+
+/// Independent passcode interruption readiness in both display configurations
+/// (`default` and `--cfg band_over_app`) on 3-surface full-screen Vulkan + alpha `DMA0`:
+/// game -> lock (`POWER 1`) -> stale frame suppression -> wrong PIN rejected ->
+/// unlock -> clean status icons & cutout (zero stale lock pixels) -> game resume ->
+/// post-unlock permission prompt -> game resume.
+#[test]
+fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
+    use scene::Damage;
+
+    struct LockBoard {
+        fb: [Vec<u32>; 2],
+        open: [Vec<u32>; 3],
+        fb_front: usize,
+        fb_back: usize,
+        fb_pending: Option<(usize, u32)>,
+        fb_dirty: bool,
+        fb_stale: [Damage; 2],
+        alpha_clean_h: [u32; 2],
+        zc_hw_active: bool,
+        zc_vig0_buf: usize,
+        zc_target: Option<(Rect, usize)>,
+        zc_dirty: bool,
+        zc_pending: Option<(usize, u32)>,
+        zc_dma_want_h: u32,
+        zc_dma_hw_h: u32,
+        clock: u32,
+        now: u64,
+        key_win: [u8; 4096],
+        pin: Option<([u8; 32], [u8; 16], u32)>,
+        pin_failures: u32,
+        next_tap: Option<(i32, i32, bool)>,
+    }
+
+    impl LockBoard {
+        fn new() -> Self {
+            let mut s1 = Damage::new();
+            s1.add(SCREEN);
+            Self {
+                fb: [vec![0xffff_00ff; PIXELS + TAIL_WORDS], vec![0xffff_00ff; PIXELS + TAIL_WORDS]],
+                open: [vec![0; PIXELS], vec![0; PIXELS], vec![0; PIXELS]],
+                fb_front: 0,
+                fb_back: 1,
+                fb_pending: None,
+                fb_dirty: false,
+                fb_stale: [Damage::new(), s1],
+                alpha_clean_h: [0; 2],
+                zc_hw_active: false,
+                zc_vig0_buf: 0,
+                zc_target: None,
+                zc_dirty: false,
+                zc_pending: None,
+                zc_dma_want_h: trusted::BAND_H,
+                zc_dma_hw_h: 0,
+                clock: 0,
+                now: 1_000_000_000,
+                key_win: [0; 4096],
+                pin: None,
+                pin_failures: 0,
+                next_tap: None,
+            }
+        }
+        fn shown_pixel(&self, x: u32, y: u32) -> u32 {
+            if self.zc_hw_active {
+                let bg = self.open[self.zc_vig0_buf % 3][(y * W + x) as usize];
+                if y < self.zc_dma_hw_h {
+                    ui::overlay_blend(bg, self.fb[self.fb_front & 1][(y * W + x) as usize])
+                } else {
+                    bg
+                }
+            } else {
+                self.fb[self.fb_front & 1][(y * W + x) as usize]
+            }
+        }
+        fn sync_fb_back(&mut self, max_h: u32) {
+            let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+            let max_h = max_h.min(H);
+            if self.zc_target.is_some() {
+                let copy_limit = self.alpha_clean_h[front].min(max_h);
+                if max_h > copy_limit {
+                    let y0 = planes::alpha_clear_start(trusted::BAND_H, copy_limit, self.alpha_clean_h[back], self.fb_dirty);
+                    if y0 < max_h {
+                        let clear_r = Rect::new(0, y0, W, max_h);
+                        self.fb[back][(y0 * W) as usize..(max_h * W) as usize].fill(0);
+                        self.fb_stale[back].subtract(clear_r);
+                        self.fb_stale[front].add(clear_r);
+                    }
+                }
+                let copy_rect = Rect::new(0, 0, W, copy_limit);
+                let mut sync = Damage::new();
+                for p in self.fb_stale[back].rects() {
+                    let hit = p.intersect(&copy_rect);
+                    if !hit.is_empty() { sync.add(hit); }
+                }
+                self.fb_stale[back].subtract(copy_rect);
+                for p in sync.rects() {
+                    for y in p.y0..p.y1 {
+                        let a = (y * W + p.x0) as usize;
+                        let b = (y * W + p.x1) as usize;
+                        let s = self.fb[front][a..b].to_vec();
+                        self.fb[back][a..b].copy_from_slice(&s);
+                    }
+                }
+                self.alpha_clean_h[back] = max_h;
+                return;
+            }
+            let sync = self.fb_stale[back].take();
+            for p in sync.rects() {
+                for y in p.y0..p.y1 {
+                    let a = (y * W + p.x0) as usize;
+                    let b = (y * W + p.x1) as usize;
+                    let s = self.fb[front][a..b].to_vec();
+                    self.fb[back][a..b].copy_from_slice(&s);
+                }
+            }
+        }
+        fn vsync(&mut self, d: &mut server::Display) -> bool {
+            let fb_done = self.fb_pending.take();
+            let zc_done = self.zc_pending.take();
+            if fb_done.is_none() && zc_done.is_none() { return false; }
+            if let Some((buf, _)) = fb_done {
+                self.fb_front = buf;
+                self.fb_back = 1 - buf;
+            }
+            let mut comp_done = false;
+            if let Some((open_buf, _)) = zc_done {
+                if open_buf != 0xff {
+                    self.zc_vig0_buf = open_buf % 3;
+                    comp_done = d.comp.latched(self, open_buf);
+                }
+            }
+            if !comp_done { d.comp.flips = d.comp.flips.wrapping_add(1); }
+            d.tick(self);
+            true
+        }
+        fn drain_vsync(&mut self, d: &mut server::Display) {
+            for _ in 0..8 { if !self.vsync(d) { break; } }
+        }
+        fn tap_at(&mut self, d: &mut server::Display, x: i32, y: i32) {
+            self.now += 800_000_000;
+            self.clock += 800;
+            self.next_tap = Some((x, y, true));
+            d.tick(self);
+            let _ = self.vsync(d);
+            self.now += 50_000_000;
+            self.clock += 50;
+            self.next_tap = Some((x, y, false));
+            d.tick(self);
+            self.next_tap = None;
+            let _ = self.vsync(d);
+        }
+        fn enter_pin(&mut self, d: &mut server::Display, open: u32, code: &str) {
+            for c in code.bytes() {
+                let idx = if c == b'0' { 10 } else { (c - b'1') as usize };
+                let [x, y, w, h] = trusted::pad_rect(idx);
+                self.tap_at(d, (x + w / 2) as i32, (y + h / 2) as i32);
+            }
+            let [x, y, w, h] = trusted::pad_rect(11);
+            self.tap_at(d, (x + w / 2) as i32, (y + h / 2) as i32);
+            for _ in 0..20 {
+                let r = d.call(self, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED));
+                let _ = self.vsync(d);
+                if r.value & protocol::ST_CHECKING == 0 { break; }
+            }
+            self.drain_vsync(d);
+        }
+        fn assert_camera_area_clean(&self, expected: u32, label: &str) {
+            for y in 0..56u32 {
+                for x in 328..392u32 {
+                    assert_eq!(self.shown_pixel(x, y), expected, "{label}: cutout ({x},{y})");
+                }
+            }
+        }
+    }
+
+    impl Hardware for LockBoard {
+        fn classic_row(&mut self, _: u32, _: usize, _: &mut [u32; CLASSIC_W]) {}
+        fn scanout(&mut self) -> &mut [u32] { &mut self.fb[self.fb_back & 1] }
+        fn scanout_row(&mut self, y: usize) -> &[u32] {
+            let at = y * W as usize;
+            &self.fb[self.fb_front & 1][at..at + W as usize]
+        }
+        fn ticks(&mut self) -> u32 { self.clock }
+        fn ticks_per_ms(&mut self) -> u32 { 1000 }
+        fn open_surfaces(&self) -> usize { 3 }
+        fn open_surface(&mut self, buf: usize) -> Option<&[u32]> { Some(&self.open[buf % 3]) }
+        fn open_surface_rows(&mut self, buf: usize, _: u32, _: u32) -> Option<&[u32]> { Some(&self.open[buf % 3]) }
+        fn open_rows(&mut self, buf: usize, r: Rect) {
+            let dst = self.fb_back & 1;
+            for y in r.y0..r.y1 {
+                let a = (y * W + r.x0) as usize;
+                let b = (y * W + r.x1) as usize;
+                self.fb[dst][a..b].copy_from_slice(&self.open[buf % 3][a..b]);
+            }
+        }
+        fn blit_open(&mut self, buf: usize, r: Rect) -> bool { self.open_rows(buf, r); true }
+        fn glyph(&self, c: u8) -> Option<[u8; 5]> { (c != b' ').then_some([0x7f; 5]) }
+        fn has_open_layer(&mut self) -> bool { true }
+        fn open_layer_shadow_latched(&self) -> bool { true }
+        fn open_layer_alpha(&self) -> bool { true }
+        fn set_overlay_height(&mut self, h: u32) { self.zc_dma_want_h = h.clamp(trusted::BAND_H, H); }
+        fn overlay_height(&self) -> u32 { if self.zc_hw_active { self.zc_dma_hw_h } else { 0 } }
+        fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
+            match rows {
+                Some(r) => {
+                    let want = Some((r, buf % 3));
+                    if !self.zc_hw_active || self.zc_target != want {
+                        self.zc_target = want;
+                        self.zc_dirty = true;
+                    }
+                    true
+                }
+                None => {
+                    if self.zc_hw_active || self.zc_target.is_some() {
+                        self.zc_target = None;
+                        self.zc_dirty = true;
+                    }
+                    true
+                }
+            }
+        }
+        fn scanout_double_buffered(&self) -> bool { true }
+        fn scanout_ready(&self) -> bool { self.fb_pending.is_none() }
+        fn scanout_pair_ready(&self) -> bool { self.fb_pending.is_none() && self.zc_pending.is_none() }
+        fn scanout_wrote(&mut self, r: Rect) {
+            let r = r.intersect(&SCREEN);
+            if r.is_empty() { return; }
+            self.fb_stale[self.fb_back & 1].subtract(r);
+            self.fb_stale[self.fb_front & 1].add(r);
+            if self.zc_target.is_none() && r.y1 > trusted::BAND_H {
+                self.alpha_clean_h[self.fb_back & 1] = 0;
+            }
+            self.fb_dirty = true;
+        }
+        fn scanout_replaced_overlay(&mut self, height: u32) {
+            self.alpha_clean_h[self.fb_back & 1] = height;
+            self.scanout_wrote(Rect::new(0, 0, W, height));
+        }
+        fn scanout_rewrites(&mut self, r: Rect) {
+            if self.fb_pending.is_none() { self.fb_stale[self.fb_back & 1].subtract(r); }
+        }
+        fn scanout_sync_back(&mut self) {
+            if self.fb_pending.is_some() { return; }
+            let h = if self.zc_target.is_some() { self.zc_dma_want_h } else { H };
+            self.sync_fb_back(h);
+        }
+        fn scanout_commit(&mut self) {
+            if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) {
+                return;
+            }
+            let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+            if let Some((_, open_buf)) = self.zc_target {
+                let dma_h = self.zc_dma_want_h.clamp(trusted::BAND_H, H);
+                if !self.zc_hw_active {
+                    if self.fb_pending.is_some() || self.zc_pending.is_some() { return; }
+                    let fb_update = self.fb_dirty;
+                    if fb_update { self.sync_fb_back(dma_h); self.fb_dirty = false; }
+                    self.zc_dirty = false;
+                    self.zc_hw_active = true;
+                    self.zc_dma_hw_h = dma_h;
+                    self.zc_pending = Some((open_buf % 3, self.clock));
+                    if fb_update { self.fb_pending = Some((back, self.clock)); }
+                    return;
+                }
+                let do_zc = self.zc_dirty && self.zc_pending.is_none();
+                let do_fb = (self.fb_dirty || dma_h != self.zc_dma_hw_h) && self.fb_pending.is_none();
+                if do_zc {
+                    self.zc_dirty = false;
+                    self.zc_pending = Some((open_buf % 3, self.clock));
+                }
+                if do_fb {
+                    let target_fb = if self.fb_dirty { self.sync_fb_back(dma_h); self.fb_dirty = false; back } else { front };
+                    self.zc_dma_hw_h = dma_h;
+                    self.fb_pending = Some((target_fb, self.clock));
+                }
+                return;
+            }
+            if self.fb_pending.is_some() || self.zc_pending.is_some() { return; }
+            self.sync_fb_back(H);
+            self.fb_dirty = false;
+            self.zc_dirty = false;
+            self.zc_hw_active = false;
+            self.zc_dma_hw_h = 0;
+            self.fb_pending = Some((back, self.clock));
+        }
+        fn scanout_poll_hw(&mut self) -> Option<usize> { None }
+    }
+
+    impl server::Board for LockBoard {
+        fn now_ns(&mut self) -> u64 { self.now }
+        fn ring_live(&mut self) -> bool { false }
+        fn ring_next(&mut self) -> Option<(i32, i32, bool)> { None }
+        fn sample(&mut self) -> Option<(i32, i32, bool)> { self.next_tap }
+        fn key_window(&mut self) -> &mut [u8] { &mut self.key_win }
+        fn key_send(&mut self, len: usize) -> u32 {
+            let Some((r, parts)) = server::vfsproto::decode(&self.key_win, len) else { return protocol::INVALID; };
+            let (a, b) = parts[3];
+            let data = self.key_win[a..b].to_vec();
+            let mut state = server::vfsproto::OPEN;
+            if r.op == server::vfsproto::UNLOCK {
+                match (self.pin, data.get(server::vfsproto::ENTROPY..server::vfsproto::ENTROPY + 32)) {
+                    (Some(_), None) => state = server::vfsproto::LOCKED,
+                    (Some((want, _, _)), Some(secret)) => {
+                        self.pin_failures += 1;
+                        if secret == want { self.pin_failures = 0; } else { state = server::vfsproto::WRONG; }
+                    }
+                    (None, _) => {}
+                }
+            } else if r.op == server::vfsproto::SETPIN {
+                let rest = &data[server::vfsproto::ENTROPY..];
+                let flags = server::vfsproto::le32(rest, 0);
+                self.pin = (flags & server::vfsproto::KEY_NEW != 0).then(|| {
+                    (rest[56..88].try_into().unwrap(), rest[8..24].try_into().unwrap(), server::vfsproto::le32(rest, 4))
+                });
+            }
+            self.key_win[..len].fill(0);
+            let (pin_set, salt, iterations) = match self.pin {
+                Some((_, s, n)) => (true, s, n),
+                None => (false, [0; 16], 0),
+            };
+            let info = server::vfsproto::KeyInfo {
+                state, pin_set, alnum: false, formatted: false, seal: 0,
+                failures: self.pin_failures, iterations, wait: 0, salt, usb: false,
+            };
+            info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
+            server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);
+            protocol::OK
+        }
+        fn kdf_iterations(&mut self) -> u32 { 1 }
+    }
+
+    let open = server::OPEN;
+    let status0: u32 = (1 << 31) | 91 | (1 << 16) | (1 << 17) | (88 << 18);
+    let mut b = LockBoard::new();
+    let mut d = server::Display::new();
+
+    // 1. Set test passcode "1357".
+    let mut sync_msg = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC,
+        protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    sync_msg.put_text(b"Arrakis");
+    sync_msg.data[24..28].copy_from_slice(&status0.to_le_bytes());
+    sync_msg.tail[7] = (cfg!(band_over_app) as u8) << 1;
+    assert_eq!(d.call(&mut b, open, sync_msg).op, protocol::OK);
+    b.drain_vsync(&mut d);
+    let mut pass = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PASSCODE, 1);
+    pass.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 * 5 + 3));
+    assert_eq!(d.call(&mut b, open, pass).op, protocol::OK);
+    b.drain_vsync(&mut d);
+    b.enter_pin(&mut d, open, "1357");
+    b.enter_pin(&mut d, open, "1357");
+    assert_ne!(d.state(&mut b) & protocol::ST_PIN_SET, 0);
+
+    // 2. Run 3-surface full-screen Vulkan game on light surface, verify status icons & clean cutout.
+    assert_eq!(d.call(&mut b, open, sync_msg).op, protocol::OK);
+    b.open[2].fill(0xffff_ffff);
+    let mut show = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show.arg = (H << 16) | W;
+    show.data[0] = 2;
+    show.data[1] = 1;
+    assert_eq!(d.call(&mut b, open, show).op, protocol::OK);
+    b.drain_vsync(&mut d);
+    assert!(b.zc_hw_active && b.zc_vig0_buf == 2);
+    b.assert_camera_area_clean(if cfg!(band_over_app) { 0xffff_ffff } else { ui::BAND_BG }, "active game");
+    let left_ink = (16..52).flat_map(|y| (24..140).map(move |x| (x, y)))
+        .filter(|&(x, y)| ui::luma(b.shown_pixel(x, y)) < 80).count();
+    let right_ink = (16..52).flat_map(|y| (580..690).map(move |x| (x, y)))
+        .filter(|&(x, y)| ui::luma(b.shown_pixel(x, y)) < 80).count();
+    assert!(left_ink > 40 && right_ink > 40, "status icons visible in left/right ears ({left_ink}, {right_ink})");
+
+    // 3. Lock via POWER 1 -> wake -> verify VIG0 off, clean lock band, stale frame suppression, wrong PIN.
+    assert_eq!(d.call(&mut b, server::RUNTIME_BADGE, protocol::Message::new(protocol::EXECUTE, protocol::POWER, 1)).op, protocol::OK);
+    b.drain_vsync(&mut d);
+    assert_eq!(d.call(&mut b, open, sync_msg).op, protocol::OK);
+    b.drain_vsync(&mut d);
+    assert!(!b.zc_hw_active && (d.state(&mut b) & protocol::ST_LOCKED) != 0);
+    b.assert_camera_area_clean(ui::ACCENT, "lock screen band");
+    b.open[0].fill(0xffe0_1020);
+    show.data[0] = 0;
+    assert_eq!(d.call(&mut b, open, show).op, protocol::BUSY, "stale game present refused while locked");
+    assert_ne!(b.shown_pixel(360, 800), 0xffe0_1020);
+    b.enter_pin(&mut d, open, "0000");
+    assert_ne!(d.state(&mut b) & protocol::ST_LOCKED, 0, "wrong PIN keeps device locked");
+
+    // 4. Unlock -> VIG0 + DMA0 restored cleanly, status icons & clean cutout intact, game + touch resume.
+    b.enter_pin(&mut d, open, "1357");
+    assert_eq!(d.state(&mut b) & protocol::ST_LOCKED, 0);
+    assert_eq!(d.call(&mut b, open, sync_msg).op, protocol::OK);
+    b.open[1].fill(0xff33_7799);
+    show.data[0] = 1;
+    assert_eq!(d.call(&mut b, open, show).op, protocol::OK);
+    b.drain_vsync(&mut d);
+    assert!(b.zc_hw_active && b.zc_vig0_buf == 1);
+    assert_eq!(b.shown_pixel(360, 800), 0xff33_7799, "game resumed rendering after unlock");
+    b.assert_camera_area_clean(if cfg!(band_over_app) { 0xff33_7799 } else { ui::BAND_BG }, "post-unlock game");
+    b.next_tap = Some((360, 800, true));
+    let t = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_TOUCH, protocol::TOUCH_SAMPLE));
+    assert_eq!(t.op, protocol::OK);
+    assert_eq!(t.arg, 1, "resumed game receives touch after unlock");
+    b.next_tap = Some((360, 800, false));
+    let _ = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_TOUCH, protocol::TOUCH_SAMPLE));
+    b.next_tap = None;
+
+    // 5. Post-unlock permission prompt -> clean cutout, normal tap answers & resumes game cleanly.
+    let mut ask = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, trusted::CAP_CAMERA).with_arg(601);
+    ask.put_text(b"Arrakis");
+    assert_eq!(d.call(&mut b, open, ask).op, protocol::OK);
+    for _ in 0..45 {
+        b.now += 17_000_000;
+        b.clock += 17;
+        d.tick(&mut b);
+        let _ = b.vsync(&mut d);
+    }
+    b.drain_vsync(&mut d);
+    let prompt_cutout = if cfg!(band_over_app) { ui::scrim_pixel(0xff33_7799, 46) } else { ui::ACCENT };
+    b.assert_camera_area_clean(prompt_cutout, "post-unlock prompt");
+    let [ax, ay, aw, ah] = if cfg!(band_over_app) { trusted::studio_rect(trusted::ALLOW) } else { trusted::prompt_rect(trusted::ALLOW) };
+    b.tap_at(&mut d, (ax + aw / 2) as i32, (ay + ah / 2) as i32);
+    let ans = d.call(&mut b, open, sync_msg);
+    assert_eq!(ans.arg & (protocol::EV_ANSWER | protocol::EV_ALLOW), protocol::EV_ANSWER | protocol::EV_ALLOW);
+    for _ in 0..45 {
+        b.now += 17_000_000;
+        b.clock += 17;
+        d.tick(&mut b);
+        let _ = b.vsync(&mut d);
+    }
+    b.drain_vsync(&mut d);
+    assert_eq!(d.ui.mode(), trusted::Mode::App);
+    assert!(b.zc_hw_active, "VIG0 restored after post-unlock prompt");
+    b.open[0].fill(0xff44_88aa);
+    show.data[0] = 0;
+    assert_eq!(d.call(&mut b, open, show).op, protocol::OK);
+    b.drain_vsync(&mut d);
+    assert_eq!(b.shown_pixel(360, 800), 0xff44_88aa, "game resumed after post-unlock prompt");
+    b.assert_camera_area_clean(if cfg!(band_over_app) { 0xff44_88aa } else { ui::BAND_BG }, "post-prompt game");
 }

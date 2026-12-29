@@ -225,6 +225,29 @@ fn about_read(r: Message, want: usize, out: &mut Vec<u8>) -> Option<usize> {
     window(|win| out.extend_from_slice(&win[..n]));
     Some(n)
 }
+/// A runtime record whose absence has a meaning distinct from a failed read.
+/// Use the original STAT reply: a second lookup after a fault could hide the error.
+pub fn read_record(path: &str, limit: u64) -> Result<Option<Vec<u8>>, ()> {
+    let r = about(STAT, &Who::RUNTIME, path, "", &[], 0, &[]);
+    // The bridge may have restarted without managing to reload all of /data.
+    if r.key & KEPT == 0 {
+        return Err(());
+    }
+    if r.op == ENOENT as u32 {
+        return Ok(None);
+    }
+    let size = wide(&r, 1);
+    if r.op != 0 || word(&r, 0) & S_IFMT != super::fs::S_IFREG || size > limit {
+        return Err(());
+    }
+    let size = usize::try_from(size).map_err(|_| ())?;
+    let bytes = read_at(&Who::RUNTIME, path, 0, size).ok_or(())?;
+    if bytes.len() != size || !kept() {
+        return Err(());
+    }
+    Ok(Some(bytes))
+}
+
 /// The whole file.
 pub fn read(who: &Who, path: &str) -> Option<Vec<u8>> {
     // (Whole, in this process's memory: no more than a file in memory may be.)

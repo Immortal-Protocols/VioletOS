@@ -30,7 +30,7 @@ mod stream {
     pub const CAPTURE_WANTED: usize = 16;
     pub const CAPTURE_WRITTEN: usize = 17;
     pub const CAPTURE: *mut i16 = 0x0931_1000 as *mut i16;
-    pub const CAPTURE_SAMPLES: u32 = 8 * 4096 / 2;
+    pub const CAPTURE_SAMPLES: u32 = if cfg!(fogona_dsp_protect) { 4096 * 2 } else { 4096 * 4 };
 }
 
 extern "C" {
@@ -412,12 +412,19 @@ impl Audio {
             }
             for &raw in &block[..n] {
                 let s = self.meter.feed(raw);
+                #[cfg(fogona_dsp_protect)]
+                let reference = board::reference();
                 if self.settle > 0 {
                     self.settle -= 1;
                     continue;
                 }
                 if stream::reg(stream::CAPTURE_WANTED) == 1 {
                     let at = stream::reg(stream::CAPTURE_WRITTEN);
+                    #[cfg(fogona_dsp_protect)]
+                    {
+                        let index = stream::CAPTURE_SAMPLES + at % stream::CAPTURE_SAMPLES;
+                        unsafe { stream::CAPTURE.add(index as usize).write_volatile(reference) };
+                    }
                     unsafe { stream::CAPTURE.add((at % stream::CAPTURE_SAMPLES) as usize).write_volatile(s) };
                     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
                     stream::set(stream::CAPTURE_WRITTEN, at.wrapping_add(1));

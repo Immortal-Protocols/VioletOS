@@ -1,13 +1,14 @@
-//! Explicitly user-authorized, app-scoped screen sharing for Violet Agent,
-//! tested end-to-end against the shipped Display compositor/trusted UI,
-//! shipped Sentinel policy, shipped Agent manifest, and shipped sysui rules.
-use crate::open::sysui::{Mode, BAND_H};
-use crate::open::trusted_ui::{SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
+//! Whole-display screen access for the paired Violet Agent,
+//! governed solely by Settings > Agent > Allow screen access (ON by default for
+//! a new pairing, explicit Off preserved across restarts/reboots, and immediate
+//! denial without any per-app or per-shot prompts when Off).
+use crate::open::sysui::Mode;
 use crate::world::*;
 
 const BLUE: u32 = 0xff22_44ee;
 const GREEN: u32 = 0xff11_cc55;
 const RED: u32 = 0xffee_2211;
+const DISPLAY_FILE: &str = crate::open::snapshot::PATH;
 
 fn phone() -> (World, usize) {
     let mut w = World::boot(
@@ -18,246 +19,6 @@ fn phone() -> (World, usize) {
     );
     let agent = w.start("/apps/agent", None).expect("agent starts");
     (w, agent)
-}
-
-fn set_passcode(w: &mut World, pin: &str) {
-    let settings = w.open_app("settings");
-    assert_eq!(w.app(settings).sys("passcode set"), "ok");
-    w.settle();
-    assert_eq!(w.mode(), Mode::Entry);
-    w.enter(pin);
-    w.enter(pin);
-    assert_eq!(w.mode(), Mode::App);
-    w.front(None);
-}
-
-fn band_has_scr_pill(w: &World) -> bool {
-    (SCREEN_SHARE_X0 as usize..SCREEN_SHARE_X1 as usize).any(|x| (20..44).any(|y| w.screen.pixel(x, y) == SCREEN_SHARE_PILL))
-}
-
-#[test]
-fn no_capture_without_consent_and_deny_blocks_capture() {
-    let (mut w, agent) = phone();
-    w.install("myapp", "");
-    let app = w.open_app("myapp");
-    w.present(app, BLUE);
-
-    // Without user consent, screenshot raises Display's trusted prompt and captures nothing.
-    assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
-    w.settle();
-    assert_eq!(w.mode(), Mode::Prompt);
-    assert!(!band_has_scr_pill(&w));
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
-
-    // While the prompt is up, another screenshot call is refused as busy and captures nothing.
-    assert_eq!(w.app(agent).sys("screenshot"), "error busy");
-    // Anti-tapjacking: an instant tap on ALLOW before QUIET_NS does not authorize.
-    w.finger(510, 965, true);
-    w.finger(510, 965, false);
-    assert_eq!(w.mode(), Mode::Prompt);
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
-
-    // User explicitly taps DENY.
-    w.answer_prompt(false);
-    assert_eq!(w.mode(), Mode::App);
-    assert!(!band_has_scr_pill(&w));
-    assert_eq!(w.app(agent).sys("screen-share status"), "off");
-    assert_eq!(w.app(agent).sys("screenshot"), "error denied");
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
-}
-
-#[test]
-fn app_only_share_captures_authorized_app_and_blocks_unrelated_apps() {
-    let (mut w, agent) = phone();
-    w.install("myapp", "");
-    w.install("other", "");
-    let app = w.open_app("myapp");
-    w.present(app, BLUE);
-
-    // Request app-only share and approve on Display's trusted prompt.
-    assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
-    w.settle();
-    assert_eq!(w.mode(), Mode::Prompt);
-    w.answer_prompt(true);
-    assert_eq!(w.mode(), Mode::App);
-    assert_eq!(w.app(agent).sys("screen-share status"), "active myapp app");
-    assert!(band_has_scr_pill(&w), "trusted SCR indicator must be visible in Display band");
-
-    // Authorized capture succeeds and returns only myapp's pixels.
-    assert_eq!(w.app(agent).sys("screenshot"), "ok 360 800 720 1600 myapp");
-    let raw = w.app(agent).read_file("/tmp/.agent-screen").expect("shipped agent reads /tmp/.agent-screen");
-    assert_eq!(&raw[..3], &[0x22, 0x44, 0xee]);
-    assert_eq!(w.rt.fs.contents("/tmp/.agent-screen").map(|d| d.len()), Some(360 * 800 * 3));
-
-    // Non-agent apps cannot read /tmp/.agent-screen or invoke screenshot.
-    assert_eq!(w.app(app).read_file("/tmp/.agent-screen"), Err(ENOENT));
-    assert!(w.app(app).sys("screenshot").starts_with("error"));
-
-    // Switching to an unrelated app blocks capture and clears staged pixels.
-    let other = w.open_app("other");
-    w.present(other, RED);
-    assert_eq!(w.app(agent).sys("screenshot"), "error wrong_app");
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
-    // No surprise prompt was raised over the unrelated app.
-    assert_eq!(w.mode(), Mode::App);
-
-    // Returning to myapp still works while the app-only share is active.
-    w.front(Some(app));
-    w.present(app, GREEN);
-    assert_eq!(w.app(agent).sys("screenshot"), "ok 360 800 720 1600 myapp");
-    let raw2 = w.app(agent).read_file("/tmp/.agent-screen").unwrap();
-    assert_eq!(&raw2[..3], &[0x11, 0xcc, 0x55]);
-
-    // Ending/replacing myapp revokes the share so a new instance needs fresh consent.
-    w.rt.end(app, 0);
-    w.settle();
-    assert_eq!(w.app(agent).sys("screen-share status"), "off");
-    assert!(!band_has_scr_pill(&w));
-    let app2 = w.open_app("myapp");
-    w.present(app2, BLUE);
-    assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
-}
-
-#[test]
-fn one_shot_capture_consumes_authorization_immediately() {
-    let (mut w, agent) = phone();
-    w.install("myapp", "");
-    let app = w.open_app("myapp");
-    w.present(app, BLUE);
-
-    assert_eq!(w.app(agent).sys("screenshot once"), "error consent_required");
-    w.settle();
-    assert_eq!(w.mode(), Mode::Prompt);
-    w.answer_prompt(true);
-    assert_eq!(w.app(agent).sys("screen-share status"), "active myapp once");
-    assert!(band_has_scr_pill(&w));
-
-    // First capture succeeds and immediately consumes the one-shot grant.
-    assert_eq!(w.app(agent).sys("screenshot once"), "ok 360 800 720 1600 myapp");
-    w.settle();
-    assert_eq!(w.app(agent).sys("screen-share status"), "off");
-    assert!(!band_has_scr_pill(&w), "SCR indicator clears once one-shot is consumed");
-
-    // Second capture requires fresh user consent.
-    assert_eq!(w.app(agent).sys("screenshot once"), "error consent_required");
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
-}
-
-#[test]
-fn revoking_via_trusted_band_indicator_or_stop_blocks_capture() {
-    let (mut w, agent) = phone();
-    w.install("myapp", "");
-    let app = w.open_app("myapp");
-    w.present(app, BLUE);
-
-    assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
-    w.settle();
-    w.answer_prompt(true);
-    assert!(band_has_scr_pill(&w));
-    assert_eq!(w.app(agent).sys("screenshot"), "ok 360 800 720 1600 myapp");
-
-    // Tapping the SCR pill in Display's trusted band revokes immediately and never reaches the app.
-    let tap_x = ((SCREEN_SHARE_X0 + SCREEN_SHARE_X1) / 2) as i32;
-    assert_eq!(w.tap(tap_x, (BAND_H / 2) as i32), None);
-    w.settle();
-    assert!(!band_has_scr_pill(&w));
-    assert_eq!(w.app(agent).sys("screen-share status"), "off");
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
-    assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
-    w.settle();
-    w.answer_prompt(true);
-
-    // Explicit screen-share stop also revokes immediately.
-    assert_eq!(w.app(agent).sys("screen-share stop"), "ok");
-    w.settle();
-    assert!(!band_has_scr_pill(&w));
-    assert_eq!(w.app(agent).sys("screen-share status"), "off");
-    assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
-}
-
-#[test]
-fn lock_and_sleep_revoke_share_and_block_capture_before_and_after_unlock() {
-    let (mut w, agent) = phone();
-    set_passcode(&mut w, "1357");
-    w.install("myapp", "");
-    let app = w.open_app("myapp");
-    w.present(app, BLUE);
-
-    assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
-    w.settle();
-    w.answer_prompt(true);
-    assert_eq!(w.app(agent).sys("screenshot"), "ok 360 800 720 1600 myapp");
-    assert!(band_has_scr_pill(&w));
-
-    // Locking immediately revokes screen share and wipes staged pixels.
-    let home = w.rt.home.unwrap();
-    assert_eq!(w.app(home).sys("lock"), "ok");
-    w.settle();
-    assert!(w.locked());
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
-    assert_eq!(w.app(agent).sys("screenshot"), "error locked");
-    assert_eq!(w.app(agent).sys("front"), "error locked");
-
-    // Unlocking does NOT restore the revoked screen share.
-    w.enter("1357");
-    assert!(!w.locked());
-    w.settle();
-    assert_eq!(w.app(agent).sys("screen-share status"), "off");
-    assert!(!band_has_scr_pill(&w));
-    assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
-}
-
-#[test]
-fn sensitive_system_ui_can_never_be_captured_or_prompted() {
-    let (mut w, agent) = phone();
-
-    // Home (sensitive launcher)
-    let home = w.rt.home.unwrap();
-    w.front(Some(home));
-    w.present(home, BLUE);
-    assert_eq!(w.app(agent).sys("screenshot"), "error sensitive_ui");
-    assert_eq!(w.mode(), Mode::App, "no prompt raised for sensitive Home");
-    assert_eq!(w.app(agent).sys("front"), "ok home");
-
-    // Settings (Wi-Fi credentials, passcode, Shield settings)
-    let settings = w.open_app("settings");
-    w.present(settings, RED);
-    assert_eq!(w.app(agent).sys("screenshot"), "error sensitive_ui");
-    assert_eq!(w.mode(), Mode::App);
-
-    // Agent itself (pairing QR secret, private transcript)
-    w.front(Some(agent));
-    w.present(agent, GREEN);
-    assert_eq!(w.app(agent).sys("screenshot"), "error sensitive_ui");
-    assert_eq!(w.mode(), Mode::App);
-
-    // FingerID (biometrics)
-    let fingerid = w.open_app("fingerid");
-    w.present(fingerid, BLUE);
-    assert_eq!(w.app(agent).sys("screenshot"), "error sensitive_ui");
-    assert_eq!(w.mode(), Mode::App);
-
-    // Privileged built-in app holding raw HCI (bitchat)
-    let bitchat = w.open_app("bitchat");
-    w.present(bitchat, RED);
-    assert_eq!(w.app(agent).sys("screenshot"), "error sensitive_ui");
-    assert_eq!(w.mode(), Mode::App);
-
-    // Non-agent privileged apps (Home, Settings) and installed impostors cannot call screenshot.
-    let calc = w.open_app("calc");
-    w.present(calc, BLUE);
-    assert!(w.app(home).sys("screenshot").starts_with("error only the agent"));
-    assert!(w.app(settings).sys("screenshot").starts_with("error only the agent"));
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
-}
-
-const DISPLAY_FILE: &str = crate::open::snapshot::PATH;
-
-fn begin_display(w: &mut World, agent: usize) -> String {
-    let reply = w.app(agent).sys("screenshot display");
-    let id: u32 = reply.strip_prefix("pending ").expect("snapshot pending").parse().unwrap();
-    w.settle();
-    format!("screenshot display {id}")
 }
 
 fn answer_display(w: &mut World, allow: bool) {
@@ -288,118 +49,6 @@ fn assert_display_frame(w: &mut World, agent: usize, expected: &[u8]) {
     app.close(fd).unwrap();
 }
 
-#[test]
-fn full_display_shares_one_frozen_home_frame_with_the_system_band() {
-    let (mut w, agent) = phone();
-    let home = w.open_app("home");
-    w.present(home, BLUE);
-    let expected = composed(&w);
-    assert!(expected[..720].chunks_exact(3).any(|rgb| rgb != [0x22, 0x44, 0xee]));
-    assert!(w.app(home).sys("screenshot display").starts_with("error"));
-    let request = begin_display(&mut w, agent);
-    assert_eq!(w.mode(), Mode::Prompt);
-    assert!(w.app(agent).sys(&request).starts_with("pending "));
-    assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
-    // The ordinary consent coordinates cannot confirm this sheet.
-    w.answer_prompt(true);
-    assert_eq!(w.mode(), Mode::Prompt);
-    answer_display(&mut w, true);
-    assert_eq!(w.mode(), Mode::App);
-    assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &expected);
-    assert_eq!(w.app(home).read_file(DISPLAY_FILE), Err(ENOENT));
-    assert_eq!(w.app(agent).sys(&request), "error revoked");
-}
-
-#[test]
-fn full_display_can_show_a_pristine_lock_or_passcode_pad_and_blocks_active_entry() {
-    let (mut w, agent) = phone();
-    let settings = w.open_app("settings");
-    w.present(settings, GREEN);
-    assert_eq!(w.app(settings).sys("passcode set"), "ok");
-    w.settle();
-    assert_eq!(w.mode(), Mode::Entry);
-    let keypad = composed(&w);
-    let request = begin_display(&mut w, agent);
-    answer_display(&mut w, true);
-    assert_eq!(w.mode(), Mode::Entry);
-    assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &keypad);
-    assert_eq!(w.app(agent).sys("screen-share stop"), "ok");
-    w.key(0);
-    assert_eq!(w.app(agent).sys("screenshot display"), "error credential_active");
-    assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
-    for digit in [1, 2, 3, 11] {
-        w.key(digit);
-    }
-    w.enter("1234");
-    assert_eq!(w.mode(), Mode::App);
-    assert_eq!(w.app(settings).sys("lock"), "ok");
-    w.settle();
-    assert_eq!(w.mode(), Mode::Lock);
-    let lock = composed(&w);
-    let request = begin_display(&mut w, agent);
-    answer_display(&mut w, true);
-    assert_eq!(w.mode(), Mode::Lock);
-    assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &lock);
-}
-
-#[test]
-fn full_display_denial_timeout_and_stop_do_not_release_a_frame() {
-    let (mut w, agent) = phone();
-    let home = w.open_app("home");
-    w.present(home, BLUE);
-    let request = begin_display(&mut w, agent);
-    answer_display(&mut w, false);
-    assert_eq!(w.app(agent).sys(&request), "error denied");
-
-    let request = begin_display(&mut w, agent);
-    w.advance_secs(13);
-    assert_eq!(w.mode(), Mode::App);
-    assert_eq!(w.app(agent).sys(&request), "error revoked");
-
-    let request = begin_display(&mut w, agent);
-    answer_display(&mut w, true);
-    assert_eq!(w.app(agent).sys("screen-share stop"), "ok");
-    assert_eq!(w.app(agent).sys(&request), "error revoked");
-    assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
-}
-
-#[test]
-fn full_display_uses_the_committed_hardware_layer() {
-    let (mut w, agent) = phone();
-    let home = w.open_app("home");
-    crate::display::with(|_, b| b.layer_capable = true);
-    w.present(home, GREEN);
-    assert!(crate::display::with(|_, b| b.layer.is_some()));
-    let expected = composed(&w);
-    assert_eq!(&expected[expected.len() - 3..], &[0x11, 0xcc, 0x55]);
-    let request = begin_display(&mut w, agent);
-    answer_display(&mut w, true);
-    assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &expected);
-}
-
-#[test]
-fn full_display_shares_an_existing_permission_prompt_without_answering_it() {
-    let (mut w, agent) = phone();
-    w.install("myapp", "caps: net\n");
-    let app = w.open_app("myapp");
-    w.present(app, BLUE);
-    assert!(w.app(app).sys("consent net").starts_with("pending"));
-    w.settle();
-    assert_eq!(w.mode(), Mode::Prompt);
-    let original = composed(&w);
-    let request = begin_display(&mut w, agent);
-    answer_display(&mut w, true);
-    assert_eq!(w.mode(), Mode::Prompt);
-    assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &original);
-    w.answer_prompt(false);
-    assert_eq!(w.mode(), Mode::App);
-}
-
 fn write_pairing(w: &mut World, agent: usize, peer: char, generation: char) -> String {
     let peer = peer.to_string().repeat(64);
     let generation = generation.to_string().repeat(32);
@@ -423,10 +72,10 @@ fn enable_screen_access(w: &mut World, settings: usize) {
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
 }
 
-fn assert_standing_capture(w: &mut World, agent: usize, pairing: &str) {
+fn assert_standing_capture(w: &mut World, agent: usize, pairing: &str, expected_mode: Mode) {
     let expected = composed(w);
     let id = paired_capture(w, agent, pairing);
-    assert_eq!(w.mode(), Mode::App);
+    assert_eq!(w.mode(), expected_mode, "standing capture must never raise a prompt");
     assert_eq!(w.app(agent).sys(&format!("screenshot display {id}")), "ok 360 800 720 1600 display");
     assert_display_frame(w, agent, &expected);
     assert_eq!(w.app(agent).sys(&format!("screen-access release {id}")), "ok");
@@ -434,86 +83,323 @@ fn assert_standing_capture(w: &mut World, agent: usize, pairing: &str) {
 }
 
 #[test]
-fn standing_display_is_opt_in_and_survives_agent_restart_and_reboot() {
+fn new_pairing_is_on_by_default_and_captures_whole_display_across_surfaces() {
     let (mut w, agent) = phone();
     let settings = w.open_app("settings");
     w.present(settings, GREEN);
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
     assert_eq!(w.app(settings).sys("screen-access on"), "error pair first");
+    assert_eq!(w.app(agent).sys("screenshot display"), "error denied");
+    assert_eq!(w.mode(), Mode::App, "unpaired display capture denies without prompting");
 
+    // A new pairing starts with Allow screen access ON by default.
     let pairing = write_pairing(&mut w, agent, 'a', '1');
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
     assert_eq!(w.app(agent).sys("screen-access on"), "error not allowed");
-    assert_eq!(w.app(agent).read_file("/data/.screen-share"), Err(ENOENT));
-    let id = paired_capture(&mut w, agent, &pairing);
-    assert_eq!(w.mode(), Mode::Prompt);
-    answer_display(&mut w, false);
-    assert_eq!(w.app(agent).sys(&format!("screenshot display {id}")), "error denied");
 
-    enable_screen_access(&mut w, settings);
+    // Captures Settings, Home (with system band), installed apps, and app switches without prompts.
+    assert_standing_capture(&mut w, agent, &pairing, Mode::App);
+
     let home = w.open_app("home");
     w.present(home, BLUE);
-    assert_standing_capture(&mut w, agent, &pairing);
-    assert_standing_capture(&mut w, agent, &pairing);
+    assert_standing_capture(&mut w, agent, &pairing, Mode::App);
+    assert_eq!(w.app(home).read_file(DISPLAY_FILE), Err(ENOENT));
+
+    w.install("myapp", "caps: net\n");
+    w.install("other", "");
+    let app = w.open_app("myapp");
+    w.present(app, BLUE);
+    assert_standing_capture(&mut w, agent, &pairing, Mode::App);
+    let other = w.open_app("other");
+    w.present(other, RED);
+    assert_standing_capture(&mut w, agent, &pairing, Mode::App);
+
+    // Captures a settled permission prompt without answering it.
+    w.front(Some(app));
+    w.present(app, BLUE);
+    assert!(w.app(app).sys("consent net").starts_with("pending"));
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
+    assert_standing_capture(&mut w, agent, &pairing, Mode::Prompt);
+    w.answer_prompt(false);
+    assert_eq!(w.mode(), Mode::App);
+
+    // Survives Agent restart and full phone reboot.
     w.rt.end(agent, 0);
-    let agent = w.start("/apps/agent", None).expect("Agent can reconnect with its saved pairing");
-    assert_standing_capture(&mut w, agent, &pairing);
+    let agent = w.start("/apps/agent", None).expect("Agent reconnects with its saved pairing");
+    assert_standing_capture(&mut w, agent, &pairing, Mode::App);
     let mut w = w.reboot();
     let agent = w.start("/apps/agent", None).expect("paired Agent starts");
     let home = w.open_app("home");
     w.present(home, BLUE);
-    assert_standing_capture(&mut w, agent, &pairing);
+    assert_standing_capture(&mut w, agent, &pairing, Mode::App);
 }
 
 #[test]
-fn standing_display_revokes_pending_and_staged_frames_and_does_not_follow_pair_replacement() {
+fn full_display_uses_the_committed_hardware_layer() {
+    let (mut w, agent) = phone();
+    let pairing = write_pairing(&mut w, agent, 'a', '1');
+    let home = w.open_app("home");
+    crate::display::with(|_, b| b.layer_capable = true);
+    w.present(home, GREEN);
+    assert!(crate::display::with(|_, b| b.layer.is_some()));
+    let expected = composed(&w);
+    assert_eq!(&expected[expected.len() - 3..], &[0x11, 0xcc, 0x55]);
+    assert_standing_capture(&mut w, agent, &pairing, Mode::App);
+}
+
+#[test]
+fn explicit_off_denies_without_prompts_and_persists_across_restart_and_reboot() {
     let (mut w, agent) = phone();
     let pairing = write_pairing(&mut w, agent, 'a', '1');
     let settings = w.open_app("settings");
     w.present(settings, GREEN);
-    enable_screen_access(&mut w, settings);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+
+    // Revoking cancels pending and staged captures immediately.
     let pending = paired_capture(&mut w, agent, &pairing);
     assert_eq!(w.app(settings).sys("screen-access off"), "ok");
     assert_eq!(w.app(agent).sys(&format!("screenshot display {pending}")), "error revoked");
     assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
-    let id = paired_capture(&mut w, agent, &pairing);
-    assert_eq!(w.mode(), Mode::Prompt);
-    answer_display(&mut w, false);
-    assert_eq!(w.app(agent).sys(&format!("screenshot display {id}")), "error denied");
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
 
+    // When OFF, every capture command denies immediately with zero prompts.
+    for cmd in [
+        format!("screenshot display paired {pairing}"),
+        String::from("screenshot display"),
+        String::from("screenshot"),
+        String::from("screenshot app"),
+        String::from("screenshot once"),
+    ] {
+        assert_eq!(w.app(agent).sys(&cmd), "error denied", "cmd={cmd}");
+        w.settle();
+        assert_eq!(w.mode(), Mode::App, "no prompt allowed when Off for cmd={cmd}");
+        assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
+        assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    }
+
+    // Explicit Off survives Agent restart and full phone reboot (never silently re-enabled).
+    w.rt.end(agent, 0);
+    let agent = w.start("/apps/agent", None).expect("Agent restarts");
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
+    assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error denied");
+    assert_eq!(w.mode(), Mode::App);
+
+    let mut w = w.reboot();
+    let agent = w.start("/apps/agent", None).expect("Agent starts after reboot");
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
+    assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error denied");
+    assert_eq!(w.mode(), Mode::App);
+
+    // Re-enabling in Settings requires Display confirmation and restores whole-display access.
     enable_screen_access(&mut w, settings);
     let staged = paired_capture(&mut w, agent, &pairing);
     assert!(w.app(agent).sys(&format!("screenshot display {staged}")).starts_with("ok "));
     assert_eq!(w.app(settings).sys("screen-access off"), "ok");
     assert_eq!(w.app(agent).sys(&format!("screen-access release {staged}")), "error revoked");
     assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
+}
 
-    enable_screen_access(&mut w, settings);
+#[test]
+fn legacy_global_off_file_is_preserved_until_explicit_reenable_or_new_pairing() {
+    let (mut w, agent) = phone();
+    let pairing = write_pairing(&mut w, agent, 'a', '1');
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    // Simulate a phone upgraded from an older OS build where /data/.screen-share held b"off".
+    *w.rt.fs.writable("/data/.screen-share", true, true, 0).unwrap() = b"off".to_vec();
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
+    assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error denied");
+    assert_eq!(w.mode(), Mode::App);
+
+    // Unpairing (`forget`) and pairing a brand-new Mac starts ON by default.
+    w.app(agent).write_file("/data/agent", b"").unwrap();
+    assert_eq!(w.app(agent).sys("screen-access forget"), "error pairing unavailable");
+    assert_eq!(w.rt.fs.contents("/data/.screen-share"), Some(b"off".as_slice()));
+    let cleared = format!("seed {}\nname Violet\n", "a".repeat(64));
+    w.app(agent).write_file("/data/agent", cleared.as_bytes()).unwrap();
+    assert_eq!(w.app(agent).sys("screen-access forget"), "ok");
+    assert!(w.rt.fs.stat("/data/.screen-share").is_none());
+    let fresh = write_pairing(&mut w, agent, 'b', '2');
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    assert_standing_capture(&mut w, agent, &fresh, Mode::App);
+}
+
+#[test]
+fn pair_replacement_revokes_old_pairing_and_defaults_new_pairing_on() {
+    let (mut w, agent) = phone();
+    let pairing = write_pairing(&mut w, agent, 'a', '1');
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+
+    // A staged frame from the old pairing is revoked immediately when replaced.
     let staged = paired_capture(&mut w, agent, &pairing);
     assert!(w.app(agent).sys(&format!("screenshot display {staged}")).starts_with("ok "));
     let replacement = write_pairing(&mut w, agent, 'a', '2');
     assert_eq!(w.app(agent).sys(&format!("screen-access release {staged}")), "error revoked");
     assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error revoked");
+    // The new pairing starts ON by default even if the old one was explicitly Off.
+    assert_eq!(w.app(settings).sys("screen-access off"), "ok");
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
-    let id = paired_capture(&mut w, agent, &replacement);
-    assert_eq!(w.mode(), Mode::Prompt);
-    answer_display(&mut w, false);
-    assert_eq!(w.app(agent).sys(&format!("screenshot display {id}")), "error denied");
+    let third = write_pairing(&mut w, agent, 'a', '3');
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    assert_eq!(w.app(agent).sys(&format!("screenshot display paired {replacement}")), "error revoked");
+    assert_standing_capture(&mut w, agent, &third, Mode::App);
 }
 
 #[test]
-fn standing_display_still_blocks_active_passcode_entry() {
+fn legacy_per_app_screenshot_never_prompts_and_non_agent_apps_are_blocked() {
+    let (mut w, agent) = phone();
+    let _pairing = write_pairing(&mut w, agent, 'a', '1');
+    w.install("myapp", "");
+    let app = w.open_app("myapp");
+    w.present(app, BLUE);
+
+    // Direct legacy screenshot commands never raise a per-app prompt.
+    assert_eq!(w.app(agent).sys("screenshot"), "error denied");
+    assert_eq!(w.app(agent).sys("screenshot once"), "error denied");
+    assert_eq!(w.mode(), Mode::App);
+    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+
+    // Non-agent apps cannot call screenshot or screenshot display.
+    let home = w.rt.home.unwrap();
+    let settings = w.open_app("settings");
+    assert!(w.app(app).sys("screenshot").starts_with("error"));
+    assert!(w.app(home).sys("screenshot display").starts_with("error only the agent"));
+    assert!(w.app(settings).sys("screenshot display").starts_with("error only the agent"));
+}
+
+#[test]
+fn standing_display_shows_pristine_lock_and_blocks_active_passcode_entry() {
     let (mut w, agent) = phone();
     let pairing = write_pairing(&mut w, agent, 'a', '1');
     let settings = w.open_app("settings");
     w.present(settings, GREEN);
-    enable_screen_access(&mut w, settings);
     assert_eq!(w.app(settings).sys("passcode set"), "ok");
     w.settle();
     assert_eq!(w.mode(), Mode::Entry);
+
+    // Empty passcode pad can be captured; active digit entry is blocked as credential_active.
+    assert_standing_capture(&mut w, agent, &pairing, Mode::Entry);
     w.key(0);
     assert_eq!(
         w.app(agent).sys(&format!("screenshot display paired {pairing}")),
         "error credential_active"
     );
     assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
+
+    // Finish setting passcode and lock: pristine lock screen can be captured.
+    for digit in [1, 2, 3, 11] {
+        w.key(digit);
+    }
+    w.enter("1234");
+    assert_eq!(w.mode(), Mode::App);
+    assert_eq!(w.app(settings).sys("lock"), "ok");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Lock);
+    assert_standing_capture(&mut w, agent, &pairing, Mode::Lock);
+}
+
+#[test]
+fn screen_access_status_reuses_cached_pairing_during_storage_commit() {
+    let (mut w, agent) = phone();
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
+
+    // While a Storage commit is in flight, `screen-access status` must not read `/data/agent`
+    // (which would stall the Open Runtime serve loop on `data::settle()`).
+    crate::open::data::set_commit_in_flight(true);
+    let _ = write_pairing(&mut w, agent, 'a', '1');
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
+
+    // Once the commit finishes, the next status poll reads `/data/agent` fresh (ON by default).
+    crate::open::data::set_commit_in_flight(false);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+}
+
+#[test]
+fn only_status_reports_reuse_the_pairing_and_only_one_that_was_read() {
+    // Never read before: a report reads it although a commit is in flight.
+    let (mut w, agent) = phone();
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    write_pairing(&mut w, agent, 'a', '1');
+    crate::open::data::set_commit_in_flight(true);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+
+    // Unpaired during the commit: the report is behind, a decision is not.
+    w.app(agent).write_file("/data/agent", b"").unwrap();
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    assert_eq!(w.app(settings).sys("screen-access on"), "error pair first");
+    crate::open::data::set_commit_in_flight(false);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
+
+    // Paired anew, turned off, then paired anew while the re-enable question is open:
+    // the old pairing's confirm is cancelled.
+    write_pairing(&mut w, agent, 'a', '1');
+    assert_eq!(w.app(settings).sys("screen-access off"), "ok");
+    assert_eq!(w.app(settings).sys("screen-access on"), "pending");
+    crate::open::data::set_commit_in_flight(true);
+    write_pairing(&mut w, agent, 'b', '2');
+    answer_display(&mut w, true);
+    // The new pairing starts ON by default and the old confirm was cancelled rather than saving a1.
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    crate::open::data::set_commit_in_flight(false);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+}
+
+#[test]
+fn malformed_screen_preference_denies_at_every_capture_boundary() {
+    let (mut w, agent) = phone();
+    let pairing = write_pairing(&mut w, agent, 'a', '1');
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    let path = "/data/.screen-share";
+    let request = format!("screenshot display paired {pairing}");
+    let pending = paired_capture(&mut w, agent, &pairing);
+    for bad in [b"".as_slice(), b"of", b"off ", b"on", &[b'f'; 95], &[b'!'; 96],
+                &[b'A'; 96], &[b'a'; 101], format!("off {}", "z".repeat(96)).as_bytes()] {
+        *w.rt.fs.writable(path, true, true, 0).unwrap() = bad.to_vec();
+        assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
+        assert_eq!(w.app(agent).sys(&request), "error denied");
+        assert_eq!(w.mode(), Mode::App);
+    }
+    assert_eq!(w.app(agent).sys(&format!("screenshot display {pending}")), "error revoked");
+    // A legacy explicit On record still works. A bad read must not release an already staged frame.
+    *w.rt.fs.writable(path, true, true, 0).unwrap() = pairing.as_bytes().to_vec();
+    let staged = paired_capture(&mut w, agent, &pairing);
+    assert!(w.app(agent).sys(&format!("screenshot display {staged}")).starts_with("ok "));
+    *w.rt.fs.writable(path, true, true, 0).unwrap() = b"off broken".to_vec();
+    assert_eq!(w.app(agent).sys(&format!("screen-access release {staged}")), "error revoked");
+    assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
+    enable_screen_access(&mut w, settings);
+    assert_standing_capture(&mut w, agent, &pairing, Mode::App);
+}
+
+#[test]
+fn screen_preference_bridge_faults_are_not_absence() {
+    use crate::filebridge::{self as fb, bridge::proto};
+    let (mut rt, b) = fb::phone(vec![]);
+    let path = "/data/.screen-share";
+    let read = || fb::data::read_record(path, 100);
+    assert_eq!(read(), Ok(None));
+    b.borrow_mut().fault_next = true;
+    assert_eq!(read(), Err(()));
+    assert_eq!(read(), Ok(None));
+
+    let off = format!("off {}", "a".repeat(96)).into_bytes();
+    assert!(rt.fs.replace(path, &off, 0));
+    assert!(fb::data::sync(&mut rt.fs));
+    fb::power_cut(&b, &mut rt);
+    assert_eq!(read(), Ok(Some(off.clone())));
+    for op in [proto::STAT, proto::READ] {
+        b.borrow_mut().fault_op = Some(op);
+        assert_eq!(read(), Err(()));
+        assert_eq!(read(), Ok(Some(off.clone())));
+    }
+    assert!(rt.fs.replace(path, &[b'f'; 101], 0));
+    assert_eq!(read(), Err(()));
 }

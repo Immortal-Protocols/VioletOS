@@ -419,10 +419,15 @@ fn try_gpu_motion(
     band: u32,
     corner: i32,
     dirty_clip: Option<super::motion_draw::Rect>,
+    app_staged_motion: &mut bool,
 ) -> GpuMotionOutcome {
     use super::gpu::proto::{STAGE_APP, STAGE_CLOSING, STAGE_HOME, MotionGpuCmd};
     if !super::gpu::present() {
         return GpuMotionOutcome::FallbackPreTarget;
+    }
+    // A game's draw has the GPU: tried again when it ends, before the next one.
+    if super::gpu::motion_waits() {
+        return GpuMotionOutcome::Busy;
     }
     let two_layers = matches!((under, home_surface), (Some(_), Some(_)));
     if two_layers && home_id != home_pid {
@@ -442,10 +447,17 @@ fn try_gpu_motion(
         },
     ];
 
+    let latch_app = motion.goal == 1.0 && *app_staged_motion;
     let mut needs_bounce = false;
     for entry in reqs.iter().flatten() {
         let &(slot, pid, surf) = entry;
+        if slot == STAGE_APP && latch_app {
+            continue;
+        }
         if super::gpu::is_staged(slot, pid, surf.presents, surf.shown) {
+            if slot == STAGE_APP {
+                *app_staged_motion = true;
+            }
             continue;
         }
         if let Some(clean_buf) = super::scanout::find_clean_surface(pid, surf.presents, surf.shown) {
@@ -454,6 +466,9 @@ fn try_gpu_motion(
                 return GpuMotionOutcome::FallbackPreTarget;
             }
             super::gpu::note_staged(slot, pid, surf.presents, surf.shown);
+            if slot == STAGE_APP {
+                *app_staged_motion = true;
+            }
         } else {
             needs_bounce = true;
         }
@@ -476,7 +491,13 @@ fn try_gpu_motion(
     if needs_bounce {
         for entry in reqs.iter().flatten() {
             let &(slot, pid, surf) = entry;
+            if slot == STAGE_APP && latch_app {
+                continue;
+            }
             if super::gpu::is_staged(slot, pid, surf.presents, surf.shown) {
+                if slot == STAGE_APP {
+                    *app_staged_motion = true;
+                }
                 continue;
             }
             bounce_to_back(surf, dst_idx);
@@ -485,6 +506,9 @@ fn try_gpu_motion(
                 return GpuMotionOutcome::FallbackPostTarget { dst, tx0, ty0, tx1, ty1, widened: true };
             }
             super::gpu::note_staged(slot, pid, surf.presents, surf.shown);
+            if slot == STAGE_APP {
+                *app_staged_motion = true;
+            }
         }
     }
 
@@ -806,6 +830,8 @@ impl HomeTilesCache {
 /// A cold `open` whose `Motion::opening()` frame 0 has already started while `launch()`
 /// is deferred until frame 0 is presented.
 struct PendingOpen {
+    #[cfg(fogona_vulkan)]
+    cover: bool,
     caller: usize,
     path: String,
     pid: u32,
@@ -813,7 +839,12 @@ struct PendingOpen {
 
 #[derive(Default)]
 pub struct Shell {
+    pub(super) replacement: Option<super::replacement::Replacement>,
+    replacement_open: Option<super::replacement::Receipt>,
     motion: Option<super::app_motion::Motion>,
+    /// True once `STAGE_APP` has been verified/staged with `app.is_some()` during the
+    /// current `Motion` (reset on every new `Motion` start/clear).
+    app_staged_motion: bool,
     /// Dirty-rect state for the previous motion frame when Home behind it is static.
     motion_dirty: Option<MotionDirty>,
     /// Cached parsed `/tmp/.home-tiles`.
@@ -1184,7 +1215,7 @@ pub mod mic {
     const _: () = assert!(mic_policy::MIC_KEEP_ASLEEP == MIC_KEEP_ASLEEP);
     const HEADER: *mut u32 = 0x0910_0000 as *mut u32;
     const RING: *const i16 = 0x0911_1000 as *const i16;
-    pub const SAMPLES: u32 = 8 * 4096 / 2;
+    pub const SAMPLES: u32 = if cfg!(fogona_board) { 4096 * 2 } else { 4096 * 4 };
     static READERS: AtomicU32 = AtomicU32::new(0);
     pub fn written() -> u32 {
         unsafe { HEADER.add(17).read_volatile() }
@@ -1232,18 +1263,23 @@ pub mod mic {
             request(EXECUTE, MICROPHONE, MIC_OFF);
         }
     }
-    /// Samples after `seen`, up to `max`; an overrun skips to the newest second.
-    pub fn take(seen: &mut u32, max: usize) -> alloc::vec::Vec<u8> {
+    /// Samples after `seen`, up to `max`; an overrun skips to the oldest retained frame.
+    pub fn take(seen: &mut u32, max: usize, paired: bool) -> alloc::vec::Vec<u8> {
         let w = written();
         core::sync::atomic::fence(Ordering::Acquire);
         if w.wrapping_sub(*seen) > SAMPLES {
             *seen = w.wrapping_sub(SAMPLES);
         }
         let n = (w.wrapping_sub(*seen) as usize).min(max);
-        let mut v = alloc::vec::Vec::with_capacity(n * 2);
+        let mut v = alloc::vec::Vec::with_capacity(n * if paired { 4 } else { 2 });
         for k in 0..n as u32 {
             let s = unsafe { RING.add((seen.wrapping_add(k) % SAMPLES) as usize).read_volatile() };
             v.extend_from_slice(&s.to_le_bytes());
+            if paired {
+                let index = SAMPLES + seen.wrapping_add(k) % SAMPLES;
+                let r = unsafe { RING.add(index as usize).read_volatile() };
+                v.extend_from_slice(&r.to_le_bytes());
+            }
         }
         *seen = seen.wrapping_add(n as u32);
         v
@@ -1311,8 +1347,21 @@ fn is_ephemeral_setting(k: &str) -> bool {
 
 impl Runtime {
     /// The voice agent has a Mac: "peer" in its state, /data/agent.
+    /// Read each time: what may be installed over USB and whether the agent
+    /// starts depend on it.
     pub fn agent_paired(&self) -> bool {
-        self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true)
+        let paired = self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true);
+        self.agent_paired_cache.set(Some(paired));
+        paired
+    }
+    /// The same for a status report, which apps ask for again and again.
+    /// `/data/agent` is stored on Storage, not resident in the file bridge, so
+    /// reading it while a Storage commit is in flight waits for the commit and
+    /// holds every app's calls behind it. Reuse the last known value while a
+    /// commit is in flight and refresh on the next call after it finishes.
+    fn agent_paired_lately(&self) -> bool {
+        let known = self.agent_paired_cache.get().filter(|_| super::data::waiting() || super::data::wanted());
+        known.unwrap_or_else(|| self.agent_paired())
     }
     pub(super) fn settings_text(&self) -> String {
         self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
@@ -1379,6 +1428,7 @@ impl Runtime {
     }
     /// Show the Home app when nothing else is in front (or the list without one).
     pub fn show_home(&mut self) {
+        self.shell.replacement = None;
         match self.home {
             Some(h) if self.apps[h].is_some() => {
                 if self.foreground != Some(h) {
@@ -1514,6 +1564,7 @@ impl Runtime {
                 motion.ground = self.home_ground();
                 motion.corner = self.home_corner();
                 self.shell.motion = Some(motion);
+                self.shell.app_staged_motion = false;
             }
             self.shell.motion.as_mut().unwrap().grab(x, y, now);
             self.shell.held = true;
@@ -1536,6 +1587,7 @@ impl Runtime {
             // and Display's closing is that movement; the rest of the contact is no one's.
             Edge::Began if agent => {
                 self.shell.motion = None;
+                self.shell.app_staged_motion = false;
                 self.shell.last_xy = (x, y);
                 self.shell.held = true;
                 if lip.is_some_and(|lip| self.lip_begin(i, owner, lip)) {
@@ -1553,6 +1605,7 @@ impl Runtime {
             Edge::Hand { origin: (ox, oy) } => {
                 if idle {
                     self.shell.motion = None;
+                    self.shell.app_staged_motion = false;
                 }
                 // a lift is where the finger last was (the controller's release need not carry a
                 // place: QEMU's is 0, 0), as touch_at's own lifts are
@@ -1900,6 +1953,7 @@ impl Runtime {
                 let tile = self.home_tile(i, owner);
                 let (ground, corner) = (self.home_ground(), self.home_corner());
                 self.shell.motion = Some(Motion::closing(owner, tile.unwrap_or(Tile::fallback()), now));
+                self.shell.app_staged_motion = false;
                 if let Some(m) = self.shell.motion.as_mut() {
                     m.at_home = tile.is_some();
                     m.ground = ground;
@@ -1923,10 +1977,8 @@ impl Runtime {
         let motion = self.shell.motion.as_ref().and_then(|motion| motion.draw_deadline(now));
         // (the agent's page into the surface as its screen goes back over Home)
         let lip = self.shell.lip_back.map(|(_, due)| due);
-        match (motion, lip) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let replacement = self.shell.replacement.as_ref().map(|r| r.deadline());
+        [motion, lip, replacement].into_iter().flatten().min()
     }
 
     /// Render Home under the foreground surface through the existing double-buffered display path.
@@ -1935,9 +1987,88 @@ impl Runtime {
         self.shell.motion.is_some()
     }
 
+    /// Current display beam frame counter (used to pace off-screen GPU presents on `Wait::Vsync`).
+    pub fn beam_frame(&self) -> u64 {
+        self.beam.frame
+    }
+
     /// The app in front is shown as it is: no opening or closing moves it.
     pub fn app_shown(&self) -> bool {
         self.shell.motion.is_none_or(|m| m.shows_app()) && self.shell.lip.is_none() && self.shell.lip_back.is_none()
+    }
+
+    /// Whether a frame of app `i` presented now would land on screen: its next
+    /// draw may then go straight into the back surface. Changes nothing.
+    #[cfg(fogona_vulkan)]
+    pub fn gpu_direct_ready(&self, i: usize) -> bool {
+        self.focused && self.foreground == Some(i) && self.app_shown()
+    }
+
+    /// Record that foreground app `i` presented a GPU 3D frame and return whether
+    /// the present may land on screen now.
+    ///
+    /// A GPU-only app never writes to `/dev/violet/screen`, so a cold launch's
+    /// `Motion::opening()` stays in `face_only` once `p >= 1.0`. Finish that
+    /// waiting opening motion here without `refresh(i)` (which would paint
+    /// `launch_ground()` over the GPU frame) so the first GPU frame lands cleanly.
+    pub fn gpu_present_ready(&mut self, i: usize) -> bool {
+        if !(self.focused && self.foreground == Some(i)) {
+            return false;
+        }
+        let Some(pid) = self.apps[i].as_mut().map(|a| {
+            a.gpu_has_frame = true;
+            a.pid
+        }) else {
+            return false;
+        };
+        if self.app_shown() {
+            return true;
+        }
+        if self.shell.lip.is_none()
+            && self.shell.lip_back.is_none()
+            && self.shell.motion.is_some_and(|m| m.owner == pid && m.waiting_for_frame())
+        {
+            self.shell.motion = None;
+            self.shell.app_staged_motion = false;
+            self.shell.closing = None;
+            self.shell.motion_dirty = None;
+            super::scanout::clear_drawn();
+            self.shell.meter.report("open");
+            self.shell.meter = MotionMeter::default();
+            return true;
+        }
+        false
+    }
+
+    // Trial-only bundle opt-in, on a cold Home tap. Use the same sealed
+    // bundle reader as the executable. A missing or invalid card is optional.
+    #[cfg(fogona_vulkan)]
+    fn paint_launch_cover(&mut self, p: &PendingOpen) -> bool {
+        use super::{launch_cover, scanout, trusted_ui};
+        let band = super::sysui::BAND_H as usize;
+        if !self.focused || self.home != Some(p.caller) || self.foreground != self.home
+            || trusted_ui::covers() || self.shell.closing.is_some()
+            || !self.shell.motion.is_some_and(|m| m.owner == p.pid && m.at_home && !m.has_contact())
+            || self.fs.local().resolve_app_entry(&p.path).is_none()
+        {
+            return false;
+        }
+        let Some(file) = self.fs.local().bundle_file(&alloc::format!("{}/launch.idx", p.path)) else {
+            return false;
+        };
+        if file.len as usize != launch_cover::BYTES { return false; }
+        let start = sys::now_ns();
+        let Some(data) = super::appstore::read_bundle_slice(&mut super::data::AppWindow, file, 0, launch_cover::BYTES) else {
+            return false;
+        };
+        if data.len() != launch_cover::BYTES || trusted_ui::covers() { return false; }
+        let Some(fb) = scanout::target(0, band as u32, WIDTH as u32, HEIGHT as u32) else { return false };
+        // The same back buffer as fill(), excluding the trusted header.
+        let dst = unsafe { core::slice::from_raw_parts_mut((fb as *mut u32).add(band * WIDTH), (HEIGHT - band) * WIDTH) };
+        if !launch_cover::draw(&data, dst) { return false; }
+        scanout::mark_dirty(0, band as u32, WIDTH as u32, HEIGHT as u32);
+        crate::log!("launch cover queued in {} us", (sys::now_ns() - start) / 1000);
+        true
     }
 
     /// Whether a deferred cold `open` is ready to launch (frame 0 has been drawn and shown).
@@ -1966,10 +2097,25 @@ impl Runtime {
             }
             return;
         }
+        #[cfg(fogona_vulkan)]
+        if !p.cover && self.paint_launch_cover(&p) {
+            // Let the regular display loop commit this frame before reading
+            // the executable. No timer and no second process or user tap.
+            self.shell.pending_open = Some(PendingOpen { cover: true, ..p });
+            return;
+        }
         match self.launch_with_pid(&p.path, &[], Some(p.caller), Some(p.pid)) {
             Ok(n) => {
                 self.front(Some(n), true);
                 self.shield_fronted(p.caller, n);
+                #[cfg(fogona_vulkan)]
+                if p.cover && self.shell.motion.is_some_and(|m| m.owner == p.pid) {
+                    self.shell.motion = None;
+                    self.shell.app_staged_motion = false;
+                    self.shell.motion_dirty = None;
+                    self.shell.meter = MotionMeter::default();
+                    return;
+                }
                 if self.shell.motion.is_none_or(|m| m.owner != p.pid) {
                     let bg = self.launch_ground();
                     fill(0, 0, WIDTH, HEIGHT, bg);
@@ -1979,6 +2125,7 @@ impl Runtime {
                 crate::log!("deferred open {} failed: {}", p.path, e);
                 if self.shell.motion.is_some_and(|m| m.owner == p.pid) {
                     self.shell.motion = None;
+                    self.shell.app_staged_motion = false;
                     self.shell.closing = None;
                     self.shell.motion_dirty = None;
                     if let Some(h) = self.home {
@@ -1994,6 +2141,11 @@ impl Runtime {
     #[inline(never)]
     pub fn motion_tick(&mut self, now: u64) {
         use super::app_motion::{W, H};
+        let available = self.focused && !self.power.asleep && !super::trusted_ui::covers()
+            && !super::trusted_ui::locked();
+        if self.shell.replacement.as_ref().is_some_and(|r| r.expired(now, available)) {
+            self.show_home();
+        }
         self.lip_tick(now);
         let Some(mut motion) = self.shell.motion else {
             self.shell.closing = None;
@@ -2018,8 +2170,16 @@ impl Runtime {
                 self.shell.swallow = true;
             }
             self.shell.motion = None;
+            self.shell.app_staged_motion = false;
             self.shell.closing = None;
             self.shell.motion_dirty = None;
+            // (another screen over it, or none: whoever gives the screen back shows what is in front)
+            if let Some(h) = self.home.filter(|&h| {
+                self.focused && !super::trusted_ui::covers() && motion.leaves_home_undrawn(self.foreground == Some(h))
+            }) {
+                super::scanout::clear_drawn();
+                self.refresh(h);
+            }
             return;
         }
         // A finger resting undecided in the edge strip has become a press: the app's, from where
@@ -2028,6 +2188,7 @@ impl Runtime {
             let shows = motion.shows_app();
             self.shell.motion = (!shows).then_some(motion);
             if shows {
+                self.shell.app_staged_motion = false;
                 self.shell.motion_dirty = None;
             }
             if let Some(i) = self.foreground.filter(|_| self.shell.held) {
@@ -2057,12 +2218,17 @@ impl Runtime {
         let at = motion.frame_at(now, period, least, vsync);
         let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
+        let gpu_drawn = owner.is_some_and(|a| a.gpu_has_frame);
         let home_surface = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         // round it: Home, or the app that opened it while that one is still there to draw
         let (home_id, home) = match motion.under.and_then(|pid| drawn(pid).map(|s| (pid, s))) {
             Some(pair) => (pair.0, Some(pair.1)),
             None => (home_pid.unwrap_or(0), home_surface),
         };
+        #[cfg(fogona_vulkan)]
+        if self.shell.pending_open.as_ref().is_some_and(|p| p.pid == motion.owner && p.cover) {
+            return;
+        }
         // (counted from when the movement shows: a finger resting in the edge strip, a tap there
         // that goes to the app, is not a movement; it once read as a close begun 35 s early)
         if self.shell.meter.began == 0 && !motion.shows_app() {
@@ -2073,9 +2239,16 @@ impl Runtime {
         // tile's face grows alone, and the app shows through once it has drawn.
         motion.surface(app.is_some());
         if motion.goal == 1.0 {
-            self.shell.meter.app_drawn(app.is_some(), now);
+            self.shell.meter.app_drawn(app.is_some() || gpu_drawn, now);
         }
-        let done = motion.advance(at) && !pending_owner;
+        let mut done = motion.advance(at) && !pending_owner;
+        // A GPU-only app has no CPU surface (`app.is_none()`), so `motion.face_only`
+        // stays true until the opening spring reaches full size (`p >= 1.0`). Once
+        // it reaches full size and the app has already presented via `/dev/violet/gpu`,
+        // complete opening so its next GPU present lands on screen directly.
+        if !done && !pending_owner && gpu_drawn && app.is_none() && motion.waiting_for_frame() {
+            done = true;
+        }
         // An app still closing under this one goes on into its tile, read at the same refresh
         // (in place: read twice at one refresh, as after a retry, it does not move).
         let closing_app = self.shell.closing.as_ref().and_then(|c| drawn(c.owner));
@@ -2130,6 +2303,7 @@ impl Runtime {
                     band,
                     corner,
                     dirty_clip,
+                    &mut self.shell.app_staged_motion,
                 );
                 let (mx0, my0, mx1, my1, frame_ns) = match outcome {
                     GpuMotionOutcome::Busy => {
@@ -2235,6 +2409,7 @@ impl Runtime {
         }
         if done {
             self.shell.motion = None;
+            self.shell.app_staged_motion = false;
             // (an app closing under it is covered now)
             self.shell.closing = None;
             self.shell.motion_dirty = None;
@@ -2252,7 +2427,14 @@ impl Runtime {
                     (Some(f), Some(h)) if f == h => self.refresh(h),
                     _ => self.show_home(),
                 }
-            } else if let Some(i) = self.foreground { self.refresh(i); }
+            } else if let Some(i) = self.foreground {
+                let gpu_only = self.apps[i]
+                    .as_ref()
+                    .is_some_and(|a| a.gpu_has_frame && !a.surface.as_ref().is_some_and(|s| s.has_frame));
+                if !gpu_only {
+                    self.refresh(i);
+                }
+            }
         } else { self.shell.motion = Some(motion); }
     }
 
@@ -2320,6 +2502,7 @@ impl Runtime {
         }
         self.shell.closing = if closing { self.shell.motion.take() } else { None };
         self.shell.motion = None;
+        self.shell.app_staged_motion = false;
         if !self.animate_open(n, tile, opener) {
             self.shell.closing = None;
             return false;
@@ -2352,6 +2535,7 @@ impl Runtime {
         }
         let (ground, corner) = (self.home_ground(), self.home_corner());
         self.shell.motion = Some(Motion::opening(pid, tile.unwrap_or(Tile::fallback()), sys::now_ns()));
+        self.shell.app_staged_motion = false;
         if let Some(m) = self.shell.motion.as_mut() {
             // (Home's own tile: caught while it opens and swiped home, it lands back in it)
             m.at_home = tile.is_some();
@@ -2400,7 +2584,7 @@ impl Runtime {
         if active_count > 0 {
             self.last_touch_ns = now;
         }
-        if !self.shell.armed {
+        if !self.shell.armed || self.shell.replacement.is_some() {
             return;
         }
         if !self.focused || super::trusted_ui::covers() {
@@ -2476,6 +2660,13 @@ impl Runtime {
         // A finger on the glass (the idle samples between touches do not count).
         if down {
             self.last_touch_ns = now;
+        }
+        if self.shell.replacement.is_some() {
+            if super::replacement::Replacement::home_contact(x, y, down) {
+                self.show_home();
+            }
+            self.shell.arm_with(down);
+            return;
         }
         if !self.shell.armed {
             self.shell.armed = !down;
@@ -2578,7 +2769,9 @@ impl Runtime {
         if self.foreground == next {
             return;
         }
+        self.shell.replacement = None;
         super::usb_serial::revoke();
+        self.app_api.cancel_current();
         let now = sys::now_ns();
         if let Some(f) = self.foreground {
             if let Some(app) = self.apps[f].as_mut() {
@@ -2597,6 +2790,7 @@ impl Runtime {
         let edge_held = self.shell.held && self.shell.motion.is_some_and(|m| m.has_contact());
         if !keep {
             self.shell.motion = None;
+            self.shell.app_staged_motion = false;
             self.shell.closing = None;
         } else if edge_held {
             if let Some(m) = self.shell.motion.as_mut() {
@@ -2685,9 +2879,21 @@ impl Runtime {
     }
 
     pub fn lifecycle(&mut self, i: usize, value: i32) {
+        // Revoke before notifying/parking client workers. Family helpers share
+        // their foreground parent's lifecycle, including a separate GPU process.
+        if value==LIFECYCLE_FOCUS_LOST||value==LIFECYCLE_FOCUS_GAINED {
+            let root=self.root(i);
+            for n in 0..MAX_APPS {
+                if self.apps[n].is_none() || self.root(n) != root { continue; }
+                if value == LIFECYCLE_FOCUS_LOST { super::gpu::suspend_owner(n); }
+                else { super::gpu::resume_owner(n); }
+            }
+            if value==LIFECYCLE_FOCUS_LOST{super::gpu::retry_retirements();super::gpu::clear_stage_cache();}
+        }
         let now_ns = sys::now_ns();
         let now = now_ns / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.foreground == Some(i) {
+            self.app_api.cancel_current();
             self.release_mt_slots(now_ns);
         }
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
@@ -2717,9 +2923,14 @@ impl Runtime {
     // as a band over the top wherever the first frame did not reach)
     /// Show the buffer an app presented last, after it comes back to the front.
     pub fn refresh(&mut self, i: usize) {
+        if self.shell.replacement.is_some() && self.foreground == Some(i) { return; }
         let shown = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).map(|s| s.shown);
         match shown {
             Some(b) => self.present(i, PresentRect { x: 0, y: 0, width: WIDTH as u32, height: HEIGHT as u32, buffer_index: b, flags: 0 }),
+            // An app that only draws on the GPU has nothing here to show again.
+            // After a question or a passcode its last picture is still there.
+            #[cfg(fogona_vulkan)]
+            None if super::gpu::still_shows(self, i, super::scanout::latest_index()) => {}
             None => {
                 let bg = self.launch_ground();
                 fill(0, 0, WIDTH, HEIGHT, bg);
@@ -2732,7 +2943,14 @@ impl Runtime {
             r = full;
         }
         let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
-        let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return };
+        // (focused aside, it would have been shown: a frame the screen then lacks)
+        let whole_dropped = !self.focused && !self.power.asleep && self.foreground == Some(i) && self.app_shown() && !super::trusted_ui::covers()
+            && r.width as usize >= WIDTH && r.height as usize >= HEIGHT;
+        let Some(app) = self.apps[i].as_mut() else { return };
+        let Some(s) = app.surface.as_mut() else { return };
+        if on_screen && self.shell.replacement.as_ref().is_some_and(|r| r.first_frame(app.pid)) {
+            r.x = 0; r.y = 0; r.width = WIDTH as u32; r.height = HEIGHT as u32;
+        }
         if r.buffer_index > 1 {
             return;
         }
@@ -2740,6 +2958,9 @@ impl Runtime {
         s.has_frame = true;
         s.presents = s.presents.wrapping_add(1);
         if !on_screen {
+            if whole_dropped {
+                crate::log!("present: the whole frame of the app in front dropped (not focused)");
+            }
             s.pending = None;
             s.copy = None;
             self.on_hotswap_flushed(i);
@@ -2792,6 +3013,8 @@ impl Runtime {
         // presented too: they are shown with the rest.
         if let Some([x0, y0, x1, y1]) = s.copy {
             let t = sys::now_ns();
+            let full_screen = x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32;
+            let carried_clean = !full_screen && super::scanout::carried_clean_for(pid, s.shown);
             let Some(fb) = super::scanout::target(x0, y0, x1, y1) else { return false };
             let base = s.shown as usize * BUFFER_BYTES;
             for y in y0 as usize..y1 as usize {
@@ -2806,7 +3029,7 @@ impl Runtime {
                 }
             }
             super::scanout::wrote(x0, y0, x1, y1);
-            if x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32 {
+            if full_screen || carried_clean {
                 super::scanout::mark_clean_current(pid, s.presents, s.shown);
             }
             s.copy = None;
@@ -2832,6 +3055,7 @@ impl Runtime {
             return true;
         }
         let end = sys::now_ns();
+        if shown.is_some() { self.replacement_presented(i); }
         if let Some(us) = shown {
             self.frames.compose.add(us as u64 * 1000);
         }
@@ -2839,6 +3063,15 @@ impl Runtime {
         // The present's cost: the copies to the surface and Display's composition.
         self.frames.presented(start.saturating_sub(copied), end, ((x1 - x0) * (y1 - y0)) as u64);
         true
+    }
+
+    pub(super) fn replacement_presented(&mut self, i: usize) {
+        if self.focused && self.foreground == Some(i) && !self.power.asleep
+            && !super::trusted_ui::covers() && !super::trusted_ui::locked()
+            && self.apps[i].as_ref().is_some_and(|a| self.shell.replacement.as_ref()
+                .is_some_and(|r| r.first_frame(a.pid))) {
+            self.shell.replacement = None;
+        }
     }
 
     /// Presents waiting for the panel to move on.
@@ -2864,7 +3097,12 @@ impl Runtime {
         // addresses, and the app may map: the only app pages this process sees.
         let n = 2 * BUFFER_BYTES / PAGE;
         while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
-        let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
+        let (pages, recycled) = super::memory::surface_with_recycled(i, n).map_err(|_| super::syscall::ENOMEM)?;
+        if recycled {
+            for &p in &pages {
+                unsafe { core::ptr::write_bytes(super::pool::page_va(p) as *mut u8, 0, PAGE) };
+            }
+        }
         let pid = self.apps[i].as_ref().unwrap().pid;
         super::gpu::invalidate_pid(pid);
         self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, has_frame: false, presents: 0, pending: None, copy: None });
@@ -2875,17 +3113,13 @@ impl Runtime {
     pub fn map_surface(&mut self, i: usize, va: Va, len: Va, offset: u32) -> Result<(), i32> {
         self.surface(i)?;
         let app = self.apps[i].as_mut().unwrap();
-        let pages = app.surface.as_ref().unwrap().pages.clone();
+        let pages = app.surface.as_ref().unwrap().pages.len();
         let first = offset as usize / PAGE;
         let count = usize::try_from(len).map_err(|_| super::syscall::EINVAL)?.div_ceil(PAGE);
-        if first + count > pages.len() {
+        if first + count > pages {
             return Err(super::syscall::EINVAL);
         }
-        for n in 0..count {
-            let at = va + (n * PAGE) as Va;
-            app.space.map(&mut self.k, &self.pool, at, pages[first + n], false)?;
-        }
-        Ok(())
+        app.space.map_surface(va, first, count)
     }
 
     /// Whether a wait can finish now, and with what result.
@@ -2893,6 +3127,9 @@ impl Runtime {
         match wait {
             // (Wait::Page: the loop wakes it when its fill lands, mod.rs `page_ins`.)
             Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Signal | Wait::Page => None,
+            // (The loop ends these, mod.rs `gpu_tick` and `gpu_turns`.)
+            #[cfg(fogona_vulkan)]
+            Wait::GpuDraw { .. } | Wait::GpuTurn { .. } => None,
             Wait::Yield => Some(0),
             // Answered while its app was frozen (mod.rs `wake`); check_waiters skips frozen apps.
             Wait::Held { result } => Some(*result),
@@ -2937,7 +3174,18 @@ impl Runtime {
                     }
                 })
             }
-            Wait::Vsync { after, ptr } => {
+            Wait::Vsync { after, ptr, hold_motion } => {
+                // Off-screen GPU present paced while a shell motion hides the foreground app
+                // (`hold_motion == true`): hold until the motion finishes (`app_shown() || !shell_moving()`)
+                // or foreground changes, rather than waking every VSync to submit discarded 3D draws.
+                if *hold_motion {
+                    if self.foreground == Some(i) && !self.app_shown() && self.shell_moving() {
+                        return None;
+                    }
+                    if self.app_shown() || !self.shell_moving() {
+                        return Some(0);
+                    }
+                }
                 if self.beam.frame <= *after {
                     return None;
                 }
@@ -3319,7 +3567,8 @@ impl Runtime {
                     }
                     return EACCES;
                 }
-                let v = mic::take(seen, len as usize / 2);
+                let paired = cfg!(fogona_board) && self.holds(i, Cap::System) && self.started_from(i, "/apps/agent");
+                let v = mic::take(seen, len as usize / if paired { 4 } else { 2 }, paired);
                 if v.is_empty() {
                     return if len < 2 { EINVAL } else { EAGAIN };
                 }
@@ -3423,6 +3672,44 @@ impl Runtime {
         })
     }
 
+    /// Handle a `/dev/violet/sys` line, returning raw bytes (used for binary
+    /// `twin-apps read` chunks while delegating all text commands to `system`).
+    pub(super) fn system_bytes(&mut self, i: usize, line: &str) -> Vec<u8> {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("twin-apps") && words.next() == Some("read") {
+            if self.sys_refused(i, line).is_some() || !self.is_image_installer(i) {
+                return b"ERR\n".to_vec();
+            }
+            let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
+                return b"ERR\n".to_vec();
+            };
+            let (Ok(offset), Ok(req_len)) = (off_s.parse::<u64>(), len_s.parse::<usize>()) else {
+                return b"ERR\n".to_vec();
+            };
+            if req_len > super::twin::MAX_TWIN_BUNDLE_READ_BYTES {
+                return b"ERR\n".to_vec();
+            }
+            let Some(backing) = self.store.twin_bundle(name, self.fs.local()) else {
+                return b"ERR\n".to_vec();
+            };
+            let Some(bytes) = super::appstore::Store::read_bundle_archive_slice(
+                &mut super::data::AppWindow,
+                backing.first_sector,
+                backing.len,
+                offset,
+                req_len,
+            ) else {
+                return b"ERR\n".to_vec();
+            };
+            let mut out = Vec::with_capacity(8 + bytes.len());
+            out.extend_from_slice(b"OK\0\0");
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
+            return out;
+        }
+        self.system(i, line).into_bytes()
+    }
+
     /// A command written to /dev/violet/sys. Answers are read back from it.
     pub fn system(&mut self, i: usize, line: &str) -> String {
         // The capability each command needs (policy.rs `sys_cap`).
@@ -3524,6 +3811,11 @@ impl Runtime {
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
                 Some(path) => {
+                    if self.apps[i].as_ref().is_some_and(|a| self.shell.replacement_open.as_ref()
+                        .is_some_and(|r| r.matches(path, a.pid, sys::now_ns(), words.clone().next() == Some("explicit")))) {
+                        self.shell.replacement_open = None;
+                        return String::from("ok\n");
+                    }
                     let tile = if self.home == Some(i) && self.foreground == Some(i) && self.focused { super::app_motion::Tile::read(&mut words) } else { None };
                     if self.shell.pending_open.as_ref().is_some_and(|p| p.path == path) {
                         return String::from("ok\n");
@@ -3568,9 +3860,10 @@ impl Runtime {
                         m.ground = ground;
                         m.corner = corner;
                         self.shell.motion = Some(m);
+                        self.shell.app_staged_motion = false;
                         self.shell.motion_dirty = None;
                         self.shell.meter = MotionMeter::default();
-                        self.shell.pending_open = Some(PendingOpen { caller: i, path: String::from(path), pid });
+                        self.shell.pending_open = Some(PendingOpen { #[cfg(fogona_vulkan)] cover: false, caller: i, path: String::from(path), pid });
                         return String::from("ok\n");
                     }
                     match self.launch(path, &[], Some(i)) {
@@ -3618,6 +3911,7 @@ impl Runtime {
                 out.push('\n');
                 return out;
             }
+            Some("app-api") => return self.app_api_command(i, words),
             // Semantic UI Tree (`violet.ui_tree.v1`): aggregates live foreground/lock/compositor
             // state with `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home).
             Some("ui-tree") => {
@@ -3628,6 +3922,7 @@ impl Runtime {
             }
             // Explicit screen-share control: revoke immediately or query active share.
             Some("agent-unpair") => {
+                self.app_api.cancel_current();
                 self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("settings{}:unpair", sys::now_ns()));
                 String::from("ok\n")
             }
@@ -3704,7 +3999,7 @@ impl Runtime {
             // app with the system capability (the agent, which takes installs from
             // the paired Mac and alone may write the staged program, and Settings)
             // gives them (checked above, policy.rs `sys_cap`).
-            Some(verb @ ("install" | "uninstall")) => self.sys_install(verb, &mut words),
+            Some(verb @ ("install" | "uninstall")) => self.sys_install(i, verb, &mut words),
             Some("install-app") => match self.sys_install_app(i, &mut words) {
                 Ok(()) => String::from("ok\n"),
                 Err(e) => err_line(e),
@@ -3755,9 +4050,27 @@ impl Runtime {
                 if !self.is_image_installer(i) {
                     return String::from("error only the agent may list twin apps\n");
                 }
+                if let Some(sub) = words.next() {
+                    if sub == "stat" {
+                        let (Some(name), None) = (words.next(), words.next()) else {
+                            return String::from("error usage: twin-apps stat NAME\n");
+                        };
+                        let Some(backing) = self.store.twin_bundle(name, self.fs.local()) else {
+                            return String::from("error not found\n");
+                        };
+                        return alloc::format!("ok {} {}\n", backing.len, backing.time);
+                    }
+                    return String::from("error invalid twin-apps subcommand\n");
+                }
                 let mut paths: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
                 for e in &self.store.entries {
-                    if e.package || e.bundle {
+                    if e.package {
+                        continue;
+                    }
+                    if e.bundle {
+                        if self.store.twin_bundle(&e.name, self.fs.local()).is_some() {
+                            paths.insert(super::appstore::app_path(&e.name));
+                        }
                         continue;
                     }
                     let p = super::appstore::app_path(&e.name);
@@ -3961,6 +4274,96 @@ impl Runtime {
                 None => String::from("error usage: haptic tick|press|commit|success|warning|error\n"),
             },
             _ => String::from("error unknown command\n"),
+        }
+    }
+
+    fn app_api_front(&mut self) -> Option<u32> {
+        if !self.focused || self.power.asleep || super::trusted_ui::locked() || super::trusted_ui::covers() { return None; }
+        let i = self.foreground?;
+        if self.quarantined(i) { return None; }
+        self.apps[i].as_ref().map(|a| a.pid)
+    }
+
+    /// Check Display at the actual request/reply boundary. A physical idle lock
+    /// or trusted question may have arrived since Runtime's last ordinary sync.
+    fn app_api_live_front(&mut self) -> Option<u32> {
+        let front = self.app_api_front().filter(|&pid| {
+            super::trusted_ui::call(Message::new(GET, SCREEN_APP_QUERY, 0).with_arg(pid)).op == OK
+        });
+        self.app_api.retain_preview_session(self.shm.live_session());
+        self.app_api.observe(front, sys::now_ns());
+        front
+    }
+
+    pub(super) fn app_api_refresh(&mut self) {
+        if !self.app_api.active() { return; }
+        self.app_api.retain_preview_session(self.shm.live_session());
+        let front = self.app_api_front();
+        self.app_api.observe(front, sys::now_ns());
+        if !self.agent_paired() { self.app_api.revoke_agent(); }
+    }
+
+    fn app_api_command(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>) -> String {
+        let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return "error unavailable\n".into() };
+        let verb = words.next().unwrap_or("");
+        self.app_api_refresh();
+        match verb {
+            "expose" if !self.quarantined(i) && self.profile(i).origin != super::policy::Origin::Other => {
+                // Cap the allocation even on a hostile syscall with many words.
+                let methods: Vec<_> = words.take(17).collect();
+                self.app_api.expose(pid, &methods)
+            }
+            "withdraw" if words.next().is_none() => { self.app_api.remove(pid); "ok\n".into() }
+            "take" if words.next().is_none() && self.app_api_live_front() == Some(pid) => self.app_api.take(pid),
+            "reply" if self.app_api_live_front() == Some(pid) => match (words.next().and_then(|n| n.parse().ok()), words.next(), words.next()) {
+                (Some(id), Some(payload), None) => self.app_api.reply(pid, id, payload),
+                _ => "error invalid_request\n".into(),
+            },
+            "disconnect" if self.is_image_installer(i) && words.next().is_none() => { self.app_api.revoke_agent(); "ok\n".into() }
+            "discover" | "call" | "result" | "cancel" if self.is_image_installer(i) && self.agent_paired() && !self.quarantined(i) => {
+                self.app_api_owner(super::app_api::Caller::Agent(pid), verb, words)
+            }
+            _ => "error not_allowed\n".into(),
+        }
+    }
+
+    /// The signed agent's paired owner channel and the developer Preview use
+    /// the same mailbox. A process can only receive its own advertised calls.
+    pub(super) fn app_api_owner(&mut self, caller: super::app_api::Caller, verb: &str,
+                               mut words: core::str::SplitWhitespace<'_>) -> String {
+        let front = self.app_api_live_front();
+        if matches!(caller, super::app_api::Caller::Preview(session) if self.shm.live_session() != Some(session)) {
+            return "error unavailable\n".into();
+        }
+        match verb {
+            "discover" if words.next().is_none() => {
+                let identity = front.and_then(|pid| {
+                    let app = self.apps[self.foreground?].as_ref()?;
+                    Some((pid, app.owner.as_str()))
+                });
+                self.app_api.discover(identity)
+            },
+            "call" => {
+                let (Some(pid), Some(method), Some(payload), None) = (words.next().and_then(|n| n.parse::<u32>().ok()), words.next(), words.next(), words.next()) else {
+                    return "error invalid_request\n".into();
+                };
+                let Some(i) = self.foreground.filter(|&i| self.apps[i].as_ref().is_some_and(|a| a.pid == pid && a.events.len() < 256)) else {
+                    return "error wrong_app_or_busy\n".into();
+                };
+                match self.app_api.call(caller, front, pid, method, payload, sys::now_ns()) {
+                    Ok(id) => {
+                        self.event(i, InputEvent { timestamp_us: sys::now_ns() / 1000, kind: EVENT_APP_API, code: 0, x: 0, y: 0, value: 0 });
+                        alloc::format!("ok {id}\n")
+                    }
+                    Err(reason) => alloc::format!("error {reason}\n"),
+                }
+            }
+            "result" | "cancel" => match (words.next().and_then(|n| n.parse().ok()), words.next()) {
+                (Some(id), None) if verb == "result" => self.app_api.result(caller, id),
+                (Some(id), None) => self.app_api.cancel(caller, id),
+                _ => "error invalid_request\n".into(),
+            },
+            _ => "error invalid_request\n".into(),
         }
     }
 
@@ -4367,10 +4770,11 @@ impl Runtime {
 
     #[inline(never)]
     pub(super) fn reap_named(&mut self, name: &str) {
-        let installed = super::appstore::app_path(name);
-        if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, &installed)) {
-            self.reap(n);
-        }
+        // A replacement may change its entrypoint. Match the bundle root,
+        // including all its processes, instead of resolving the new entrypoint.
+        let slots = super::lifecycle::replaced_processes(true, name,
+            self.apps.iter().enumerate().filter_map(|(slot, app)| app.as_ref().map(|a| (slot, a.path.as_str()))));
+        for slot in slots { self.reap(slot); }
     }
 
     /// Stop every process in the protected owner's namespace, including
@@ -4385,6 +4789,7 @@ impl Runtime {
 
     #[inline(never)]
     pub(super) fn finish_app_change(&mut self, name: &str, wipe_data: bool) {
+        self.reap_named(name);
         if wipe_data {
             self.forget_app(name);
         } else {
@@ -4400,72 +4805,11 @@ impl Runtime {
             let requester = self.apps[i].as_ref().unwrap().pid;
             return self.screenshot_display(requester, words);
         }
+        // Per-app and one-shot Agent screen approvals are retired: screen capture is governed
+        // solely by Settings > Agent > Allow screen access via `screenshot display paired <key>`.
         let _ = self.fs.unlink("/tmp/.agent-screen", false);
-        if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
-            return String::from("error the open apps are not on screen\n");
-        }
-        let one_shot = match words.next() {
-            None | Some("app") => false,
-            Some("once") => true,
-            _ => return String::from("error usage: screenshot [app|once]\n"),
-        };
-        let Some(fg) = self.foreground else {
-            return String::from("error no_foreground_app\n");
-        };
-        let Some((fg_pid, fg_owner, fg_name)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone(), a.name.clone())) else {
-            return String::from("error no_foreground_app\n");
-        };
-        let fg_image = self.profile(fg).origin == super::policy::Origin::Image;
-        let fg_priv = fg_image
-            && (self.holds(fg, Cap::System)
-                || self.holds(fg, Cap::WifiAdmin)
-                || self.holds(fg, Cap::Hci)
-                || self.holds(fg, Cap::Biometrics));
-        if !super::sysui::screen_share_target_allowed(&fg_owner, fg_image, fg_priv) {
-            return String::from("error sensitive_ui\n");
-        }
-        match super::trusted_ui::screen_share_consume(fg_pid, &fg_owner) {
-            Ok(_) => {}
-            Err("wrong_app") => return String::from("error wrong_app\n"),
-            Err("revoked") => return String::from("error revoked\n"),
-            Err(_) => {
-                let reason = self.request_screen_share(fg, one_shot);
-                return err_line(reason);
-            }
-        }
-        let Some(s) = self.apps[fg].as_ref().and_then(|a| a.surface.as_ref()) else {
-            return String::from("error no_frame\n");
-        };
-        if !s.has_frame {
-            return String::from("error no_frame\n");
-        }
-        let cap_bytes = (WIDTH / 2) * (HEIGHT / 2) * 3;
-        let mut rgb = Vec::new();
-        if rgb.try_reserve_exact(cap_bytes).is_err() {
-            return String::from("error no_memory\n");
-        }
-        let mut row = [0u32; WIDTH];
-        let base = s.shown as usize * BUFFER_BYTES;
-        for y in (0..HEIGHT).step_by(2) {
-            s.copy_span(base + y * STRIDE, row.as_mut_ptr() as usize, STRIDE);
-            for &p in row.iter().step_by(2) {
-                rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
-            }
-        }
-        if let Some(f) = self.fs.writable("/tmp/.agent-screen", true, true, 0) {
-            *f = rgb;
-        }
-        let mut out = String::from("ok");
-        push_kv_list(&mut out, &[
-            (" ", (WIDTH / 2) as u64),
-            (" ", (HEIGHT / 2) as u64),
-            (" ", WIDTH as u64),
-            (" ", HEIGHT as u64),
-        ]);
-        out.push(' ');
-        out.push_str(&fg_name);
-        out.push('\n');
-        out
+        super::trusted_ui::screen_share_revoke();
+        String::from("error denied\n")
     }
 
     #[inline(never)]
@@ -4513,6 +4857,10 @@ impl Runtime {
     }
 
     pub(super) fn sync_trusted_ui_setting(key: &str, value: &str) {
+        // Faceplate writes this last, after all parts of a look or preset are stored.
+        if key == "fp.rev" {
+            super::trusted_ui::appearance_committed();
+        }
         if key == "fp.edgeRows" {
             super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
         }
@@ -4561,7 +4909,6 @@ impl Runtime {
             }
             return String::from("ok\n");
         }
-        Self::sync_trusted_ui_setting(key, value);
         let prev_raw = self.settings_text();
         let mut text = String::new();
         for l in prev_raw.lines() {
@@ -4575,6 +4922,7 @@ impl Runtime {
         text.push_str(value);
         text.push('\n');
         if text.len() <= super::twin::MAX_PREFS_BYTES && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+            Self::sync_trusted_ui_setting(key, value);
             self.sync_twin_dirty();
             String::from("ok\n")
         } else {
@@ -4648,7 +4996,7 @@ impl Runtime {
             (" headphones=", (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u64),
             (" focused=", (self.focused && self.foreground == Some(i)) as u64),
             (" listening=", self.background_listener().is_some() as u64),
-            (" paired=", self.agent_paired() as u64),
+            (" paired=", self.agent_paired_lately() as u64),
             (" emulator=", (!cfg!(any(moto_board, fogona_board))) as u64),
         ]);
         if cfg!(band_over_app) {
@@ -4769,15 +5117,74 @@ impl Runtime {
             self.store.remove_erased_protected(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
             self.finish_app_change(name, false);
         } else {
-            self.reap_named(name);
             self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
             self.finish_app_change(name, !(has_image || self.book.reserved(name)));
         }
         Ok(())
     }
 
+    /// Capture the exact foreground process before committing changes to the mount.
+    fn refresh_candidate(&self, caller: usize, name: &str) -> Option<u32> {
+        let front = self.foreground?;
+        if self.home == Some(front) { return None; }
+        let app = self.apps[front].as_ref()?;
+        let path = super::appstore::app_path(name);
+        // gpu_has_frame is set before the service/display can reject a present.
+        // Eligibility needs a picture the panel actually showed, not a request.
+        #[cfg(fogona_vulkan)]
+        let gpu_frame = super::gpu::still_shows(self, front, super::scanout::latest_index());
+        #[cfg(not(fogona_vulkan))]
+        let gpu_frame = false;
+        let state = super::replacement::Eligibility {
+            paired_agent: self.is_image_installer(caller),
+            exact_front: self.started_from(front, &path),
+            framed: gpu_frame || app.surface.as_ref().is_some_and(|s| s.has_frame),
+            focused: self.focused,
+            awake: !self.power.asleep,
+            uncovered: !super::trusted_ui::covers() && !super::trusted_ui::locked(),
+            stable: self.app_shown() && self.shell.motion.is_none() && self.shell.pending_open.is_none(),
+            released: self.shell.armed && !self.shell.held && !self.shell.swallow,
+        };
+        state.allowed().then_some(app.pid)
+    }
+
+    fn finish_paired_app_change(&mut self, caller: usize, name: &str, candidate: Option<u32>) {
+        // The commit is synchronous, but recheck focus and identity before retiring
+        // anything. An ineligible/background install keeps the ordinary Home path.
+        // Do not resolve started_from again: a successful commit may change
+        // the bundle entrypoint, so only the captured process identity is stable.
+        let refresh = candidate.is_some_and(|pid| self.foreground.and_then(|n| self.apps[n].as_ref())
+                .is_some_and(|a| a.pid == pid))
+            && self.focused && !self.power.asleep && !super::trusted_ui::covers()
+            && !super::trusted_ui::locked() && self.app_shown()
+            && self.shell.motion.is_none() && self.shell.pending_open.is_none()
+            && self.shell.armed && !self.shell.held && !self.shell.swallow;
+        self.shell.replacement_open = None;
+        if refresh { self.set_foreground(None); }
+        self.finish_app_change(name, false);
+        if !refresh { return; }
+        let path = super::appstore::app_path(name);
+        // Usual validation/manifest consent remains authoritative, with no grants
+        // copied from the old code. A failed launch does not turn install into failure.
+        let launched = self.can_launch(&path).and_then(|()| self.launch(&path, &[], Some(caller)));
+        match launched {
+            Ok(n) if self.focused && !self.power.asleep && !super::trusted_ui::covers()
+                && !super::trusted_ui::locked() => {
+                self.set_foreground(Some(n));
+                self.shield_fronted(caller, n);
+                self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
+                let pid = self.apps[n].as_ref().unwrap().pid;
+                self.shell.replacement = Some(super::replacement::Replacement::launched(pid, sys::now_ns()));
+                if let Some(agent) = self.apps[caller].as_ref() {
+                    self.shell.replacement_open = Some(super::replacement::Receipt::new(path, agent.pid, sys::now_ns()));
+                }
+            }
+            _ => self.show_home(),
+        }
+    }
+
     #[inline(never)]
-    fn sys_install(&mut self, verb: &str, words: &mut core::str::SplitWhitespace<'_>) -> String {
+    fn sys_install(&mut self, i: usize, verb: &str, words: &mut core::str::SplitWhitespace<'_>) -> String {
         let Some(name) = words.next().filter(|n| super::appstore::valid_name(n)) else {
             return err_line(if verb == "install" { "usage: install NAME TITLE" } else { "usage: uninstall NAME" });
         };
@@ -4792,9 +5199,9 @@ impl Runtime {
             if installed == super::appstore::INSTALLER || has_image || image || self.book.reserved(name) {
                 return String::from("error a built-in app has that name\n");
             }
+            let refresh = self.refresh_candidate(i, name);
             self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, now).map(|(bytes, after_restart)| {
-                self.reap_named(name);
-                self.finish_app_change(name, false);
+                self.finish_paired_app_change(i, name, if after_restart { None } else { refresh });
                 let mut out = String::from("ok ");
                 super::appstore::push_u64(&mut out, bytes as u64);
                 if after_restart {
@@ -4907,9 +5314,13 @@ impl Runtime {
                 if !self.can_install_name(name) {
                     return Err("invalid app details");
                 }
+                // Preserve the Store's create-only check at commit time.
+                if words.next() == Some("new") && self.store.entries.iter().any(|e| e.name == name) {
+                    return Err("remove existing version first");
+                }
+                let refresh = self.refresh_candidate(i, name);
                 self.store.push_bundle_finish_verified(self.fs.local_mut(), &mut super::data::AppWindow, name, total_len, expected, now)?;
-                self.reap_named(name);
-                self.finish_app_change(name, false);
+                self.finish_paired_app_change(i, name, refresh);
                 Ok(())
             }
             _ => {
@@ -4922,16 +5333,14 @@ impl Runtime {
                 if invalid_title(&title) {
                     return Err("invalid app details");
                 }
+                let refresh = self.refresh_candidate(i, name);
                 let changed = if replace {
                     self.store.update_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
                 } else {
                     self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
                 };
                 if changed {
-                    if replace {
-                        self.reap_named(name);
-                    }
-                    self.finish_app_change(name, false);
+                    self.finish_paired_app_change(i, name, refresh);
                 } else if !replace {
                     self.apps_changed();
                 }

@@ -360,3 +360,96 @@ fn close_frames_for_the_eye() {
         }
     }
 }
+
+/// On a phone, 24 December: Arrakis exits as it is swiped home. Home, in front since the finger let go,
+/// stood small and dim under two of its own pictures for a minute: the movement was dropped with
+/// its app and nobody showed Home again.
+#[test]
+fn an_app_gone_on_its_way_home_leaves_home_whole() {
+    let (home, app) = (home(), app());
+    let frame = 16_666_667u64;
+    let mut m = Motion::opened(1, TILES[1], 0);
+    m.at_home = true;
+    m.ground = Some(GROUND);
+    assert!(!m.leaves_home_undrawn(true) && !m.leaves_home_undrawn(false), "an app standing whole");
+    m.grab(360, 1590, 0);
+    for k in 1..=6 {
+        m.moved(360, 1590 - k as i32 * 70, k * frame);
+        m.advance(k * frame);
+    }
+    m.release(6 * frame + 2_000_000);
+    let mut dst = vec![0u32; W * H];
+    let mut t = 6 * frame + 2_000_000;
+    let mut dim = 0;
+    loop {
+        t += frame;
+        if m.advance(t) {
+            break;
+        }
+        compose(&mut dst, &m, &app, &home);
+        dim += u32::from(dst != home);
+        assert!(m.leaves_home_undrawn(true), "its last drawing is not Home");
+        assert!(!m.leaves_home_undrawn(false), "another app in front shows itself");
+    }
+    assert!(dim > 3, "{dim} frames of the way were not Home at rest");
+    // device.rs is not built for the host: its way out for a movement whose app is gone.
+    let shipped = include_str!("../../../runtime/open/device.rs");
+    let out = shipped.split("|| !alive || !in_place {").nth(1).and_then(|s| s.split("\n            return;").next()).unwrap();
+    let (cleared, shown) = (out.find("self.shell.motion = None;").unwrap(), out.find("self.refresh(h);").expect("Home is shown again"));
+    assert!(cleared < shown && out.contains("leaves_home_undrawn("), "present() shows nothing while a movement is on");
+}
+
+
+#[test]
+fn paired_refresh_requires_exact_visible_safe_released_app() {
+    use crate::open::replacement::Eligibility;
+    let ready = Eligibility { paired_agent: true, exact_front: true, framed: true,
+        focused: true, awake: true, uncovered: true, stable: true, released: true };
+    assert!(ready.allowed());
+    // Home/another package, no frame, untrusted installer, display focus, lock,
+    // permission sheet, gestures/pending opens and held touches all veto refresh.
+    for blocked in [Eligibility { paired_agent: false, ..ready },
+        Eligibility { exact_front: false, ..ready }, Eligibility { framed: false, ..ready },
+        Eligibility { focused: false, ..ready }, Eligibility { awake: false, ..ready },
+        Eligibility { uncovered: false, ..ready }, Eligibility { stable: false, ..ready },
+        Eligibility { released: false, ..ready }] {
+        assert!(!blocked.allowed());
+    }
+}
+
+#[test]
+fn paired_refresh_holds_only_until_its_frame_or_deadline() {
+    use crate::open::replacement::Replacement;
+    for pid in 1..50 {
+        let hold = Replacement::launched(pid, 100);
+        assert!(hold.first_frame(pid));
+        assert!(!hold.first_frame(pid + 1));
+        assert!(!hold.expired(101, true));
+        assert!(hold.expired(101, false)); // focus/lock/consent/power cancelled
+        assert!(hold.expired(hold.deadline(), true));
+        assert_eq!(hold.deadline(), 3_000_000_100);
+    }
+    assert_eq!(Replacement::launched(1, u64::MAX).deadline(), u64::MAX);
+}
+
+#[test]
+fn paired_refresh_never_replays_touches_and_home_edges_remain_available() {
+    use crate::open::{app_motion::{W,H}, replacement::Replacement};
+    assert!(!Replacement::home_contact(W/2, H/2, true));
+    assert!(!Replacement::home_contact(W/2, H-1, false));
+    assert!(Replacement::home_contact(W/2, H-1, true));
+    assert!(Replacement::home_contact(W/2, 1, true));
+    assert!(!Replacement::home_contact(-1, H-1, true));
+    assert!(!Replacement::home_contact(W, H-1, true));
+}
+
+#[test]
+fn paired_refresh_legacy_duplicate_open_is_exact_and_bounded() {
+    use crate::open::replacement::Receipt;
+    let done = Receipt::new("/apps/counter".into(), 7, 10);
+    assert!(!done.matches("/apps/counter", 7, 11, true));
+    assert!(done.matches("/apps/counter", 7, 11, false));
+    assert!(!done.matches("/apps/counter2", 7, 11, false));
+    assert!(!done.matches("/apps/counter", 8, 11, false));
+    assert!(!done.matches("/apps/counter", 7, 5_000_000_010, false));
+}

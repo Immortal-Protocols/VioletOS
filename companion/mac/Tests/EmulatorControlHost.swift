@@ -18,6 +18,7 @@ enum EmulatorControlHost {
         try testProcessGuardAndSupervisorSIGKILL()
         try testRAMInspectorAgentIsolationAndVioletGlass()
         try testEmulatorShmRing()
+        try testPreviewAppStoreInstallDiagnosis()
         try testHotSwapProtocolAndPersistence()
         print("EmulatorControlHost: all tests passed")
     }
@@ -795,17 +796,19 @@ enum EmulatorControlHost {
             let parentPid = parentProc.processIdentifier
             pidsToCleanup.append(parentPid)
 
-            // Wait up to 3s for mock-qemu to hold POSIX fcntl lock and pidFile to exist
-            let deadline = Date().addingTimeInterval(3.0)
+            // Wait up to 10s for mock-qemu to write its PID, hold POSIX fcntl lock, and pidFile to exist
+            let deadline = Date().addingTimeInterval(10.0)
+            var qemuPid: pid_t = 0
             while Date() < deadline {
-                if FileManager.default.fileExists(atPath: readyFlag.path),
-                   FileManager.default.fileExists(atPath: pidFile.path) {
+                if FileManager.default.fileExists(atPath: pidFile.path),
+                   let raw = try? String(contentsOf: readyFlag, encoding: .utf8),
+                   let pid = pid_t(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   pid > 0 {
+                    qemuPid = pid
                     break
                 }
                 Thread.sleep(forTimeInterval: 0.02)
             }
-            let qemuPidStr = (try? String(contentsOf: readyFlag, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let qemuPid = pid_t(qemuPidStr) ?? 0
             try check(qemuPid > 0, "mock-qemu failed to start (ignoreSignals=\(ignoreSignals))")
             pidsToCleanup.append(qemuPid)
 
@@ -912,8 +915,22 @@ enum EmulatorControlHost {
 
         // Power page check (0x4900_2000)
         try check(inspector.setBattery(percent: 42), "setBattery failed")
-        try check(inspector.wake(), "wake failed")
+        let wakeOffset = EmulatorRAMInspector.powerOffset + 13 * 4
+        func wakeLines() throws -> UInt32 {
+            var value: UInt32 = 0
+            let n = withUnsafeMutableBytes(of: &value) { Darwin.pread(rfd, $0.baseAddress!, 4, wakeOffset) }
+            try check(n == 4, "read power wake lines failed")
+            return UInt32(littleEndian: value)
+        }
+        // Wake must not synthesize a key press. Preserve any pending network wake.
+        try writeRAMU32(offset: wakeOffset, 8)
+        try check(inspector.wake() && inspector.wake(), "repeated wake failed")
+        let wakeMask = try wakeLines()
+        try check(wakeMask == 10, "expected network and touch wake lines only")
+        try writeRAMU32(offset: wakeOffset, 0)
         try check(inspector.pressPowerKey(holdMs: 30), "pressPowerKey failed")
+        let keyMask = try wakeLines()
+        try check(keyMask == 1, "intentional power key should still signal the key line")
         let pwr = inspector.readPowerState()
         try check(pwr?.batteryPercent == 42, "batteryPercent expected 42, got \(String(describing: pwr?.batteryPercent))")
         try check(pwr?.powerKeyPresses == 1, "powerKeyPresses expected 1, got \(String(describing: pwr?.powerKeyPresses))")
@@ -1085,6 +1102,8 @@ enum EmulatorControlHost {
 
         try check(shm.isDisplayReady, "expected isDisplayReady")
         try check(shm.isGuestReady, "expected isGuestReady")
+        let flags = gLoad32(EmulatorShmRing.offH2GCmdHdr + EmulatorShmRing.h2gFlagsOffset)
+        try check(flags & EmulatorShmRing.h2gFlagLargeAck != 0, "host must opt in to acknowledged replies")
 
         // 1. Multi-touch SPSC ring wraparound (>64 frames) + Display doorbell 0x5A + ACK wait
         for idx in 1...80 {
@@ -1130,6 +1149,17 @@ enum EmulatorControlHost {
                     continue
                 }
                 while cmdTail != cmdHead {
+                    let ack = gLoad32(EmulatorShmRing.offH2GCmdHdr + EmulatorShmRing.h2gLargeAckOffset)
+                    if largeSeq != ack {
+                        usleep(50)
+                        break
+                    }
+                    // The ping is followed by two concurrent list requests.
+                    // Keep both in the command ring before publishing either.
+                    if cmdTail == 1 && cmdHead == 2 {
+                        usleep(50)
+                        break
+                    }
                     let cSlot = Int(cmdTail & UInt32(EmulatorShmRing.cmdRingCap - 1))
                     let cBase = EmulatorShmRing.offH2GCmdRing + cSlot * EmulatorShmRing.cmdBytes
                     let reqId = gLoad32(cBase + 0x00)
@@ -1146,9 +1176,10 @@ enum EmulatorControlHost {
                     var body = Data("{\"ok\":true}".utf8)
 
                     if op == EmulatorShmRing.cmdListApps {
-                        let bigJson = "{\"ok\":true,\"apps\":[" + (0..<25).map { "\"app\($0)\"" }.joined(separator: ",") + "]}"
-                        body = Data(bigJson.utf8)
                         largeSeq &+= 1
+                        let bigJson = "{\"ok\":true,\"generation\":\(largeSeq),\"apps\":[" +
+                            (0..<25).map { "\"app\($0)\"" }.joined(separator: ",") + "]}"
+                        body = Data(bigJson.utf8)
                         memcpy(ringPtr + EmulatorShmRing.offG2HLargeResp, [UInt8](body), body.count)
                         gStore32(EmulatorShmRing.offG2HHdr + 0x34, largeSeq)
                         evFlags = EmulatorShmRing.evFlagLargeResp
@@ -1204,10 +1235,20 @@ enum EmulatorControlHost {
         let pingRes = shm.ping()
         try check(pingRes.ok, "shm.ping failed: \(pingRes.text)")
 
-        let listRes = shm.listApps()
-        try check(listRes.ok, "shm.listApps failed")
-        let appsArr = listRes.json?["apps"] as? [String]
-        try check(appsArr?.count == 25, "expected 25 apps from G2H_LARGE_RESP, got \(appsArr?.count ?? -1)")
+        let listLock = NSLock()
+        var lists: [ShmCmdResult] = []
+        DispatchQueue.concurrentPerform(iterations: 2) { _ in
+            let result = shm.listApps()
+            listLock.lock()
+            lists.append(result)
+            listLock.unlock()
+        }
+        try check(lists.allSatisfy { $0.ok && ($0.json?["apps"] as? [String])?.count == 25 },
+                  "both queued requests must copy a complete large reply")
+        try check(Set(lists.compactMap { $0.json?["generation"] as? Int }) == [1, 2],
+                  "both large replies must survive with distinct contents")
+        try check(gLoad32(EmulatorShmRing.offH2GCmdHdr + EmulatorShmRing.h2gLargeAckOffset) == 2,
+                  "copying the second reply must release the response window")
 
         // Bulk stream 320 KiB (exceeds 256 KiB H2G_BULK_RING capacity to force ring wraparound!)
         let bigPayload = Data((0..<(320 * 1024)).map { UInt8($0 & 0xff) })
@@ -1255,6 +1296,17 @@ enum EmulatorControlHost {
         guestRunning = false
         shm.rotateSessionBeforeReset(ramURL: ramURL)
         try check(!shm.isGuestReady && !shm.isDisplayReady, "reset must invalidate previous guest acks until reboot")
+        let beforeReconnect = gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08)
+        shm.detach()
+        try check(gLoad32(EmulatorShmRing.offH2GCmdHdr) == 0, "detach must revoke the host session")
+        // Also cover reconnecting to a guest left by a crashed host.
+        gStore32(EmulatorShmRing.offH2GCmdHdr + 0x04, EmulatorShmRing.vshmVersion)
+        gStore32(EmulatorShmRing.offH2GCmdHdr + 0x08, beforeReconnect)
+        gStore32(EmulatorShmRing.offH2GCmdHdr, EmulatorShmRing.vshmMagic)
+        try check(shm.attach(ramURL: ramURL), "reconnect failed")
+        try check(gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08) != beforeReconnect,
+                  "reconnect must use a new owner session")
+        try check(!shm.isGuestReady, "the old guest acknowledgement must not authorize the new session")
     }
 
     // MARK: - 6. Live RAM Hot-Swap (VHSP) Protocol & initfs Override Persistence
@@ -1497,5 +1549,97 @@ enum EmulatorControlHost {
         try checkThrows("persistHotSwappedApp must reject VBM1 appsBound overrides") {
             _ = try store.persistHotSwappedApp(name: "home", elfData: customELF1, bundled: bundledSrc)
         }
+    }
+
+    // MARK: - 7. PreviewAppStoreInventory & VBDL1 Install Failure Diagnosis
+
+    private static func testPreviewAppStoreInstallDiagnosis() throws {
+        var lines: [String] = ["python\t2400000\tPython\tpackage"]
+        for i in 1...30 {
+            lines.append(String(format: "app%02d\t131072\tApp %02d", i, i))
+        }
+        lines.append(".free\t500000000\t")
+        let fullOutput = lines.joined(separator: "\n") + "\n"
+
+        guard let fullInv = PreviewAppStoreInventory.parse(shellInstalledOutput: fullOutput) else {
+            throw AssertionFailure(message: "Failed to parse 31-entry shellQuery('installed') output")
+        }
+        try check(fullInv.entries.count == 31, "expected 31 entries including package, got \(fullInv.entries.count)")
+        try check(fullInv.entries.first?.isPackage == true, "python entry must be marked isPackage=true")
+        try check(fullInv.freeBytes == 500_000_000, "expected .free=500000000")
+
+        let chunkFail = ShmCmdResult(
+            ok: false, status: -5, arg0: 0, arg1: 0, guestTimestampNs: 0,
+            data: Data("{\"ok\":false,\"error\":\"chunk install failed\"}".utf8),
+            roundTripUs: 100
+        )
+
+        // New app at 31/31 -> actionable slot-full conflict (fits cleanly on build card)
+        let fullDiag = PreviewAppStoreInventory.diagnoseInstallFailure(
+            name: "littl_xmas",
+            payloadBytes: 131_072,
+            result: chunkFail,
+            installedInventory: fullInv
+        )
+        try check(fullDiag.isConflict, "31/31 new app failure must be a conflict")
+        try check(
+            fullDiag.message == "Preview is full (31/31 installed app slots used) — remove an app in Preview to install 'littl_xmas'.",
+            "unexpected 31/31 message: \(fullDiag.message)"
+        )
+        try check(fullDiag.message.count <= 160, "build card message must fit within 160-char firstSentence limit")
+        try check(fullDiag.message.filter({ $0 == "." }).count == 1 && fullDiag.message.hasSuffix("."), "build card message must be a single sentence")
+
+        // Legitimate update of existing app at 31/31 -> must NOT falsely claim slot-full
+        try check(
+            fullInv.installConflictMessage(for: "app01", payloadBytes: 131_072) == nil,
+            "updating an existing app at 31/31 must not be flagged as slot-full"
+        )
+        let updDiag = PreviewAppStoreInventory.diagnoseInstallFailure(
+            name: "app01",
+            payloadBytes: 131_072,
+            result: chunkFail,
+            installedInventory: fullInv
+        )
+        try check(!updDiag.isConflict, "existing app chunk failure with space available must not report slot conflict")
+        try check(updDiag.message.contains("chunk install failed"), "should surface guest error detail: \(updDiag.message)")
+
+        // Package name collision -> conflict
+        let pkgDiag = PreviewAppStoreInventory.diagnoseInstallFailure(
+            name: "python",
+            payloadBytes: 131_072,
+            result: chunkFail,
+            installedInventory: fullInv
+        )
+        try check(pkgDiag.isConflict && pkgDiag.message.contains("system package"), "package collision should be diagnosed: \(pkgDiag.message)")
+
+        // Free-space exhaustion -> conflict
+        let lowSpaceInv = PreviewAppStoreInventory.parse(shellInstalledOutput: "app01\t131072\tApp 1\n.free\t65536\t\n")
+        let spaceDiag = PreviewAppStoreInventory.diagnoseInstallFailure(
+            name: "littl_xmas",
+            payloadBytes: 131_072,
+            result: chunkFail,
+            installedInventory: lowSpaceInv
+        )
+        try check(spaceDiag.isConflict && spaceDiag.message.contains("storage is full"), "low space should be diagnosed: \(spaceDiag.message)")
+
+        // 30/31 with plenty of space -> no capacity conflict
+        let freeSlotOutput = (lines.dropLast(2) + [".free\t500000000\t"]).joined(separator: "\n") + "\n"
+        let freeInv = PreviewAppStoreInventory.parse(shellInstalledOutput: freeSlotOutput)
+        try check(freeInv?.entries.count == 30, "expected 30 entries")
+        try check(freeInv?.installConflictMessage(for: "littl_xmas", payloadBytes: 131_072) == nil, "30/31 must not flag full")
+
+        // Timeout without inventory -> preserves guest/transport error clearly
+        let timeoutRes = ShmCmdResult(
+            ok: false, status: -110, arg0: 0, arg1: 0, guestTimestampNs: 0,
+            data: Data("{\"ok\":false,\"error\":\"VSHM command timed out\"}".utf8),
+            roundTripUs: 15_000_000
+        )
+        let timeoutDiag = PreviewAppStoreInventory.diagnoseInstallFailure(
+            name: "littl_xmas",
+            payloadBytes: 131_072,
+            result: timeoutRes,
+            installedInventory: nil
+        )
+        try check(!timeoutDiag.isConflict && timeoutDiag.message.contains("VSHM command timed out"), "timeout should surface cleanly: \(timeoutDiag.message)")
     }
 }

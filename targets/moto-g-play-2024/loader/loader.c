@@ -473,6 +473,10 @@ static inline void mmio_w32(u64 a, u32 v) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+#ifdef FG_PRIVATE_CLOCK_OBSERVER
+#include "clock_observe.h"
+#endif
+
 /* Logs the bite time in 32 kHz ticks. 0: the register did not keep it, and the
  * watchdog stays off rather than biting early. */
 static void wdt_arm(void) {
@@ -1714,7 +1718,21 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #endif
 #ifdef FOGONA_GPU
     extern void fogona_gpu_init(void (*)(const char *, u64));
+    /* Diagnostic, read only. Log only GPU fields from the corrected mapping. */
+    logx("gpuqa: speed_bin ",(mmio_r32(0x01b46004ul)>>21)&0xffu);
+    logx("gpuqa: gaming_bin ",(mmio_r32(0x01b4602cul)>>13)&1u);
     fogona_gpu_init(logx);
+    /* The speed grade, for the supervisor's ceiling. The page was cleared above. */
+    *(volatile u32 *)0xf103f4c0ul = 0xfee10000u | ((mmio_r32(0x01b46004ul)>>21)&0xffu);
+    __asm__ volatile("dsb sy");
+#ifdef FG_PRIVATE_CLOCK_OBSERVER
+    obs_loader();
+#endif
+    logx("gpuqa: tm15 ",mmio_r32(0x044110dcul));
+    logx("gpuqa: L ",mmio_r32(0x05990004ul));
+    logx("gpuqa: alpha ",mmio_r32(0x05990008ul));
+    logx("gpuqa: user ",mmio_r32(0x0599000cul));
+    logx("gpuqa: cfg ",mmio_r32(0x05991020ul));
 #endif
 #ifdef FOGONA_WLAN_LOADER
     fogona_check_uim1_tlmm();

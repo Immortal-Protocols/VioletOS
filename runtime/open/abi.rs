@@ -150,6 +150,8 @@ pub const EVENT_POINTER: u16 = 9;
 pub const EVENT_TOUCH_SLOT_DOWN: u16 = 10;
 pub const EVENT_TOUCH_SLOT_MOVE: u16 = 11;
 pub const EVENT_TOUCH_SLOT_UP: u16 = 12;
+/// One app-advertised operation is waiting in the process mailbox.
+pub const EVENT_APP_API: u16 = 13;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;
@@ -167,6 +169,8 @@ pub const LIFECYCLE_QUIT: i32 = 3;
 pub const LIFECYCLE_LOW_MEMORY: i32 = 4;
 /// Refresh the installed app list after a successful installation or removal.
 pub const LIFECYCLE_APPS_CHANGED: i32 = 5;
+/// The shared Faceplate appearance changed. Value 6 is Home's landing event.
+pub const LIFECYCLE_CONFIG_CHANGED: i32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

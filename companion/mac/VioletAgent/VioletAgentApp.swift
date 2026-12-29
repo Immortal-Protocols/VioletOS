@@ -17,6 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // Retire persisted interface variants before the first frame. Keep appearance and ground.
+        let defaults = AgentIsolation.defaults
+        defaults.removeObject(forKey: "look")
+        defaults.removeObject(forKey: "texture")
         Violet.registerFonts()
     }
 
@@ -66,8 +70,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct VioletAgentApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @ObservedObject private var router = ShellRouter.shared
-    private var compact: Bool { router.previewOnly && !AppDelegate.shared.onboarding.needed && PreviewScreen.requested == nil }
     var body: some Scene {
         Window("Violet", id: "host") {
             if let screen = PreviewScreen.requested {
@@ -78,8 +80,8 @@ struct VioletAgentApp: App {
         }
         .defaultAppStorage(AgentIsolation.defaults)
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: compact ? 340 : 980, height: 760)
-        .windowResizability(compact ? .contentSize : .contentMinSize)
+        .defaultSize(width: 980, height: 760)
+        .windowResizability(.contentMinSize)
         Settings {
             HostPrivacySettings()
                 .defaultAppStorage(AgentIsolation.defaults)
@@ -97,7 +99,7 @@ struct LocomoView: View {
         Form {
             Section("Locomo Music") {
                 Text(model.locomoStatus)
-                Button("Enable One-Tap Generation…") { LocomoSetup.requestAccessibility() }
+                Button("Enable One-Tap Generation") { LocomoSetup.requestAccessibility() }
                 Button("Remove Plugin", action: remove)
                     .disabled(model.locomoRunning)
             }

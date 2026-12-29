@@ -1,0 +1,114 @@
+import Foundation
+
+@main enum AppBundleDeliveryHost {
+    static func main() throws {
+        let data: Data
+        if let path = CommandLine.arguments.dropFirst().first {
+            data = try Data(contentsOf: URL(fileURLWithPath: path))
+        } else {
+            var fixture = Data(repeating: 0, count: 131_072)
+            fixture.replaceSubrange(0..<8, with: AppBundleDelivery.magic)
+            func set(_ offset: Int, _ value: UInt32) {
+                for byte in 0..<4 { fixture[offset + byte] = UInt8(truncatingIfNeeded: value >> (8 * byte)) }
+            }
+            set(8, 1); set(12, 0); set(16, 1); set(20, 80); set(24, 16); set(36, 64); set(40, 4); set(44, UInt32(fixture.count))
+            fixture.replaceSubrange(64..<68, with: Data("main".utf8))
+            data = fixture
+        }
+        let digest = AppBundleDelivery.hash(data)
+        let proof = AppBundleDelivery.VerifiedDeviceBuild(package: "dead-west", artifactSHA256: digest, architecture: "aarch64", profile: "release")
+        func refusal(_ work: () throws -> Void) {
+            do { try work(); fatalError("unsafe bundle transfer accepted") } catch {}
+        }
+        refusal { _ = try AppBundleDelivery.plan(data, package: "dead-west", supportsStreaming: true, proof: nil, piece: 14_336) }
+        refusal { _ = try AppBundleDelivery.plan(data, package: "dead-west", supportsStreaming: false, proof: proof, piece: 14_336) }
+        refusal { _ = try AppBundleDelivery.plan(data, package: "original", supportsStreaming: true, proof: proof, piece: 14_336) }
+        let emulator = AppBundleDelivery.VerifiedDeviceBuild(package: "dead-west", artifactSHA256: digest, architecture: "aarch64", profile: "emu-fast")
+        refusal { _ = try AppBundleDelivery.plan(data, package: "dead-west", supportsStreaming: true, proof: emulator, piece: 14_336) }
+        let stream = try AppBundleDelivery.plan(data, package: "dead-west", supportsStreaming: true, proof: proof, piece: 14_336)
+        let request = UUID()
+        var pending = AppBundleDelivery.Pending(name: "dead-west", request: request, phone: "phone-a", stream: stream)
+        func packet(_ offset: Int, id: UUID = request) -> [String: Any] {
+            ["name": "dead-west", "stream": true, "request": id.uuidString, "offset": offset]
+        }
+        var wrongName = packet(0); wrongName["name"] = "original"
+        precondition(pending.progress(wrongName, phone: "phone-a") == nil)
+        precondition(pending.progress(packet(0), phone: "phone-b") == nil)
+        precondition(pending.progress(packet(0, id: UUID()), phone: "phone-a") == nil)
+        precondition(pending.progress(packet(1), phone: "phone-a") == nil)
+        var received = Data(), acknowledgements = 0, finished = false
+        var maxOutstanding = 0
+        var action = pending.progress(packet(0), phone: "phone-a")!
+        while !finished {
+            switch action {
+            case .chunks(let chunks):
+                precondition(!chunks.isEmpty && chunks.count <= 4)
+                maxOutstanding = max(maxOutstanding, chunks.count)
+                precondition(chunks.count == pending.stream.outstandingEnds.count)
+                let end = chunks.last!.offset + chunks.last!.bytes.count
+                // A future chunk not in this burst, and a non-boundary offset,
+                // cannot grant credit even though both are within the archive.
+                precondition(pending.progress(packet(end + 14_336), phone: "phone-a") == nil)
+                precondition(pending.progress(packet(chunks[0].offset + 1), phone: "phone-a") == nil)
+                for chunk in chunks {
+                    precondition(chunk.offset == received.count && chunk.bytes.count <= 14_336 && !chunk.bytes.isEmpty)
+                    received.append(chunk.bytes); acknowledgements += 1
+                }
+                // Return-path ACKs may reorder. A known later boundary proves
+                // its prefix persisted, but cannot trigger another burst yet.
+                if chunks.count > 1 {
+                    let later = chunks[chunks.count - 2]
+                    let offset = later.offset + later.bytes.count
+                    guard case .chunks(let refill)? = pending.progress(packet(offset), phone: "phone-a") else { fatalError("valid cumulative ack refused") }
+                    precondition(refill.isEmpty, "refilled before burst tail drained")
+                    precondition(pending.stream.nextOffset == end)
+                    for older in chunks.dropLast() {
+                        precondition(pending.progress(packet(older.offset + older.bytes.count), phone: "phone-a") == nil,
+                                     "old/reordered ACK replayed a side effect")
+                    }
+                }
+                guard let next = pending.progress(packet(end), phone: "phone-a") else { fatalError("burst end did not advance") }
+                precondition(pending.progress(packet(end), phone: "phone-a") == nil, "duplicate end replayed bytes or finish")
+                action = next
+            case .finish:
+                precondition(received.count == data.count)
+                finished = true
+            }
+        }
+        precondition(received == data && AppBundleDelivery.hash(received) == digest)
+        precondition(maxOutstanding == min(4, acknowledgements))
+        precondition(pending.stream.finished && pending.progress(packet(data.count), phone: "phone-a") == nil)
+        var cancelled = stream
+        guard case .chunks(let first)? = cancelled.acknowledge(0) else { fatalError("missing initial window") }
+        cancelled.cancel()
+        precondition(cancelled.acknowledge(first[0].bytes.count) == nil)
+        precondition(cancelled.acknowledge(0) == nil)
+        var bad = data; bad[44] ^= 1
+        let badProof = AppBundleDelivery.VerifiedDeviceBuild(package: "dead-west", artifactSHA256: AppBundleDelivery.hash(bad), architecture: "aarch64", profile: "release")
+        refusal { _ = try AppBundleDelivery.plan(bad, package: "dead-west", supportsStreaming: true, proof: badProof, piece: 14_336) }
+        // Ordinary Rust/C game outputs and Python use the same immutable bundle
+        // layout as Preview, retaining the executable and its VMF1 permissions.
+        var elf = Data(repeating: 0, count: 128)
+        elf.replaceSubrange(0..<6, with: [127, 69, 76, 70, 2, 1]); elf[18] = 183
+        let manifest = Data("caps: audio-out\n".utf8)
+        var enveloped = elf; enveloped.append(manifest)
+        enveloped.append(UInt8(manifest.count)); enveloped.append(0); enveloped.append(Data("VMF1".utf8))
+        for (name, program) in [("flowerpod", enveloped), ("game", elf), ("tally", Data("#!/bin/python3\nprint('hello')\n".utf8))] {
+            let packaged = try AppBundleDelivery.packageProgram(program, package: name, architecture: "aarch64")
+            let expected = try EmulatorVBDL1.packSingleApp(name: name, binaryData: program)
+            precondition(packaged.archive == expected)
+            precondition(packaged.proof.artifactSHA256 == AppBundleDelivery.hash(packaged.archive))
+            precondition(packaged.archive.range(of: Data(("bin/" + name).utf8)) != nil)
+            let (payload, permissions) = EmulatorVBDL1.stripVMF1Trailer(program)
+            precondition(packaged.archive.range(of: payload) != nil)
+            if let permissions { precondition(packaged.archive.range(of: Data(permissions.utf8)) != nil) }
+            _ = try AppBundleDelivery.plan(packaged.archive, package: name, supportsStreaming: true, proof: packaged.proof, piece: 14_336)
+        }
+        refusal { _ = try AppBundleDelivery.packageProgram(data, package: "archive", architecture: "aarch64") }
+        refusal { _ = try AppBundleDelivery.packageProgram(elf, package: "oldphone", architecture: "aarch32") }
+        var elf32 = elf; elf32[4] = 1; elf32[18] = 40
+        let oldPhone = try AppBundleDelivery.packageProgram(elf32, package: "oldphone", architecture: "aarch32")
+        _ = try AppBundleDelivery.plan(oldPhone.archive, package: "oldphone", supportsStreaming: true, proof: oldPhone.proof, piece: 14_336)
+        print("AppBundleDeliveryHost: \(data.count) exact bytes, SHA256 \(digest), \(acknowledgements) bounded chunks; stale/duplicate/target/identity/provenance/capability/cancel guards passed")
+    }
+}

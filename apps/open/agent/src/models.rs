@@ -3,12 +3,12 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use violet::faceplate as fp;
 
-pub const IDS: [&str; 5] = ["local", "bro", "codex", "claude", "antigravity"];
-pub const REQUIRED_IDS: [&str; 3] = ["local", "bro", "codex"];
+pub const IDS: [&str; 4] = ["local", "codex", "claude", "antigravity"];
+pub const REQUIRED_IDS: [&str; 2] = ["local", "codex"];
 pub fn label(id: &str) -> &'static str {
     match id {
-        "local" => "Violet",
-        "bro" => "Bro",
+        "local" => "Inkling",
+        "bro" => "Unavailable",
         "codex" => "ChatGPT",
         "claude" => "Claude",
         "antigravity" => "Antigravity",
@@ -30,7 +30,6 @@ pub struct ModelPicker {
     pub open: bool,
     pub error: String,
     pub pending: Option<(String, Instant)>,
-    pub confirming: Option<String>,
     pub uncertain: bool,
 }
 impl ModelPicker {
@@ -44,7 +43,6 @@ impl ModelPicker {
             open: false,
             error: String::new(),
             pending: None,
-            confirming: None,
             uncertain: false,
         }
     }
@@ -57,14 +55,13 @@ impl ModelPicker {
         self.ready = false;
         self.open = false;
         self.pending = None;
-        self.confirming = None;
         self.error.clear();
     }
     pub fn pending(&self) -> bool {
         self.pending.is_some()
     }
     pub fn blocks_send(&self) -> bool {
-        self.pending() || self.uncertain || self.confirming.is_some()
+        self.pending() || self.uncertain || self.selected.as_deref() == Some("bro")
     }
     pub fn receive(&mut self, value: &Value) -> bool {
         if let Some(request) = value["request_id"].as_str() {
@@ -72,7 +69,7 @@ impl ModelPicker {
                 return false;
             }
         }
-        let Some(selected) = value["selected"].as_str().filter(|id| IDS.contains(id)) else {
+        let Some(selected) = value["selected"].as_str().filter(|id| IDS.contains(id) || *id == "bro") else {
             return false;
         };
         let Some(revision) = value["revision"]
@@ -106,7 +103,7 @@ impl ModelPicker {
                     .collect(),
             });
         }
-        if !parsed.iter().any(|o| o.id == selected) {
+        if selected != "bro" && !parsed.iter().any(|o| o.id == selected) {
             return false;
         }
         // Authenticated records can cross when the direct and relay paths
@@ -119,9 +116,6 @@ impl ModelPicker {
                 return true;
             }
             return false;
-        }
-        if self.revision != revision {
-            self.confirming = None;
         }
         self.sequence = sequence;
         self.selected = Some(selected.into());
@@ -138,6 +132,7 @@ impl ModelPicker {
             .chars()
             .take(140)
             .collect();
+        if selected == "bro" { self.error = "This model is unavailable. Choose another model.".into(); }
         if !self.error.is_empty() {
             self.open = true;
         }
@@ -184,6 +179,11 @@ impl ModelPicker {
         }
         false
     }
+    // Keep the right edge clear of the mic, with room for every full provider name.
+    pub(super) fn button(studio: bool) -> (f32, f32) {
+        let right = if studio { 244. } else { 260. };
+        (right - 132., 132.)
+    }
     fn visible_ids(&self) -> Vec<&'static str> {
         if self.options.is_empty() {
             return IDS.to_vec();
@@ -211,18 +211,17 @@ impl ModelPicker {
             let d = fp::look().opposite;
             (d.ink_1, d.ink_2, d.key_well)
         };
-        let x = 144.;
-        let width = if studio { 100. } else { 116. };
+        let (x, width) = ModelPicker::button(studio);
         fp::plate(cv, fp::bounds(x, tools_y + 3., width, 32.), key);
         let text = if self.pending() {
-            "Changing…"
+            "Changing"
         } else {
             self.selected.as_deref().map(label).unwrap_or("Model")
         };
         f.label_mid(
             cv,
             fp::t().caption,
-            &f.fit(fp::t().caption, text, width - 30.),
+            text,
             x + 4.,
             x + width - 20.,
             tools_y + 10.,
@@ -235,39 +234,6 @@ impl ModelPicker {
         let (top, height, row_h, visible) = self.popup_layout(tools_y);
         fp::plate(cv, fp::bounds(20., top, 320., height), key);
         f.label(cv, fp::t().label, "Choose model", 32., top + 12., ink);
-        if let Some(id) = &self.confirming {
-            let title = format!("Use {}?", label(id));
-            f.label(cv, fp::t().body, &title, 32., top + 52., ink);
-            let explanation = match id.as_str() {
-                "local" => "Answers come from Violet on your Mac.",
-                "bro" => "Bro uses its own separate chat history.",
-                "claude" => "This chat’s context is shared with Claude Code through your Mac.",
-                "antigravity" => "This chat’s context is shared with Google Antigravity through your Mac.",
-                _ => "This chat’s context is shared with ChatGPT through your Mac.",
-            };
-            let words = super::faceplate::model_words(f, explanation, 288.);
-            for (i, line) in words.iter().enumerate() {
-                f.label(
-                    cv,
-                    fp::t().caption,
-                    line,
-                    32.,
-                    top + 92. + i as f32 * 20.,
-                    dim,
-                );
-            }
-            let btn_y = top + height - 48.;
-            f.label(cv, fp::t().label, "Cancel", 44., btn_y, ink);
-            f.label(
-                cv,
-                fp::t().label,
-                &format!("Use {}", label(id)),
-                192.,
-                btn_y,
-                ink,
-            );
-            return;
-        }
         for (i, id) in visible.iter().enumerate() {
             let y = top + 44. + i as f32 * row_h;
             let option = self.options.iter().find(|option| option.id == *id);
@@ -390,21 +356,7 @@ impl super::Agent {
     }
     pub(crate) fn model_tap(&mut self, x: f32, y: f32, tools_y: f32, studio: bool) -> bool {
         if self.models.open {
-            let (top, height, row_h, visible) = self.models.popup_layout(tools_y);
-            if let Some(id) = self.models.confirming.clone() {
-                if (top + height - 68. ..top + height - 8.).contains(&y) && (20. ..340.).contains(&x) {
-                    self.models.confirming = None;
-                    self.models.open = false;
-                    if x >= 180. {
-                        self.submit_model_choice(&id);
-                    }
-                } else if !(20. ..340.).contains(&x) || !(top..top + height).contains(&y) {
-                    self.models.confirming = None;
-                    self.models.open = false;
-                }
-                self.dirty = true;
-                return true;
-            }
+            let (top, _, row_h, visible) = self.models.popup_layout(tools_y);
             self.models.open = false;
             self.models.error.clear();
             let rows_end = top + 44. + visible.len() as f32 * row_h;
@@ -424,8 +376,7 @@ impl super::Agent {
                             self.models.error.clear();
                             self.models.open = true;
                         } else if self.models.selected.as_deref() != Some(*id) {
-                            self.models.confirming = Some((*id).into());
-                            self.models.open = true;
+                            self.submit_model_choice(id);
                         }
                     }
                 }
@@ -433,8 +384,8 @@ impl super::Agent {
             self.dirty = true;
             return true;
         }
-        let width = if studio { 100. } else { 116. };
-        if (144. ..144. + width).contains(&x) && (tools_y..tools_y + 38.).contains(&y) {
+        let (left, width) = ModelPicker::button(studio);
+        if (left..left + width).contains(&x) && (tools_y..tools_y + 38.).contains(&y) {
             self.models.open = true;
             self.composer.attachment_menu = false;
             self.dirty = true;
@@ -484,7 +435,7 @@ mod tests {
         assert!(picker.receive(&state()));
         assert_eq!(
             picker.choose("bro", Instant::now()).unwrap_err(),
-            "Sign in on Mac"
+            "Unknown model."
         );
         let request = picker.choose("codex", Instant::now()).unwrap();
         assert_eq!(picker.selected.as_deref(), Some("local"));

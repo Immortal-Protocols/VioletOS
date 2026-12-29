@@ -205,7 +205,7 @@ fn a_test_image_lifts_only_the_screens_own_questions() {
     let test = |bm, b, value, word| unsafe { violet_fogona_usb_may(bm, b, value, word, true) };
     let on = USB_TAG | USB_ON;
     // locked, and a question up: with the switch on it may look, tap and enrol
-    assert!([(0xc0, 0x55, 0), (0x40, 0x54, 0), (0x40, 0x56, 2), (0x40, 0x49, 0)].iter().all(|&(bm, b, v)| test(bm, b, v, on) == YES));
+    assert!([(0xc0, 0x55, 0), (0x40, 0x54, 0), (0x40, 0x56, 2), (0x40, 0x49, 0), (0x40, 0x53, 1)].iter().all(|&(bm, b, v)| test(bm, b, v, on) == YES));
     // off is off there too
     for w in [0, USB_TAG, USB_TAG | USB_UNLOCKED | USB_CLEAR] {
         for b in 0..256 {
@@ -565,6 +565,65 @@ fn an_install_is_not_agreed_to_with_a_touch_from_the_cable() {
     trusted_ui::with(|s| s.usb = true);
     assert!(w.app(home).sys("set agent.cmd home1:offer_accept").starts_with("error touch the phone"));
     assert_eq!(w.app(home).sys("set agent.cmd home1:talk"), "ok");
+}
+
+#[test]
+fn usb_tap_accepts_ordinary_app_offer_immediately_without_weakening_other_guards() {
+    let mut w = phone(None);
+    let (settings, home, agent) = (w.open_app("settings"), w.open_app("home"), w.open_app("agent"));
+    w.front(Some(home));
+
+    // Only authentic Agent may publish agent.offer; Home/Settings cannot spoof an app offer.
+    assert_eq!(w.app(home).sys("set agent.offer app|ready|0|Fake"), "error not allowed");
+    assert_eq!(w.app(settings).sys("set agent.offer app|ready|0|Fake"), "error not allowed");
+    assert_eq!(w.app(agent).sys("set agent.offer app|ready|0|Timer"), "ok");
+
+    // USB access OFF: injected taps are blocked at the USB gate.
+    assert!(!Cable.touch(360, 800, true));
+
+    // Enable existing USB access and inject a USB tap on Home's ordinary app install card.
+    turn_on(&mut w, None);
+    w.front(Some(home));
+    assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
+    w.settle();
+
+    // Ordinary app offer accept succeeds immediately (no 60s wait).
+    assert_eq!(w.app(home).sys("set agent.cmd home1:offer_accept"), "ok");
+
+    // Every OS update, try, keep, rollback, meter, and direct cable @sys guard stays 60s-blocked.
+    assert_eq!(w.app(home).sys("set agent.cmd home1:offer_try"), "error touch the phone");
+    for line in ["update hand", "update manifest", "update keep", "update back", "meter allow", "meter revoke"] {
+        assert_eq!(w.rt.ui_may(home, line), Err("error touch the phone\n"), "{line}");
+    }
+    w.front(Some(settings));
+    for line in ["update hand", "update manifest", "update keep", "update back"] {
+        assert_eq!(w.rt.ui_may(settings, line), Err("error touch the phone\n"), "{line}");
+    }
+    w.front(Some(home));
+
+    // OS, mixed, unknown, and cleared offers stay 60s-blocked even with USB access ON.
+    for offer in ["os|ready|0|My~system", "mixed|ready|0|Combo", "unknown|ready|0|Mystery", "-"] {
+        assert_eq!(w.app(agent).sys(&format!("set agent.offer {offer}")), "ok");
+        assert_eq!(w.app(home).sys("set agent.cmd home2:offer_accept"), "error touch the phone", "{offer}");
+    }
+
+    // Moto G Pure direct cable @sys stays blocked even when an ordinary app offer is pending.
+    assert_eq!(w.app(agent).sys("set agent.offer app|ready|0|Timer"), "ok");
+    trusted_ui::with(|s| s.usb = true);
+    assert_eq!(w.app(home).sys("set agent.cmd home3:offer_accept"), "error touch the phone");
+    trusted_ui::with(|s| s.usb = false);
+
+    // Turning USB access OFF during the 60s window blocks both new USB taps and ordinary app offer_accept.
+    w.front(Some(settings));
+    assert_eq!(w.app(settings).sys("usb off"), "ok");
+    w.front(Some(home));
+    assert!(!Cable.touch(360, 800, true));
+    assert_eq!(w.app(home).sys("set agent.cmd home4:offer_accept"), "error touch the phone");
+
+    // Once the 60s window expires, a human hand tap can accept OS offers again.
+    assert_eq!(w.app(agent).sys("set agent.offer os|ready|0|My~system"), "ok");
+    w.advance_secs(61);
+    assert_eq!(w.app(home).sys("set agent.cmd home5:offer_accept"), "ok");
 }
 
 #[test]

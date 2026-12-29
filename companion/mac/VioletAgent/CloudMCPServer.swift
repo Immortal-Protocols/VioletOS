@@ -260,6 +260,53 @@ enum CloudPathSandbox {
         return !denied.contains { under(resolved, $0) }
     }
 
+    /// `write_file`'s source text is data, not another filesystem access. Validate its target using
+    /// the CLI's explicit argument schema so a Cargo dependency path inside CodeContent is not rejected.
+    static func authorizeAntigravityWriteFile(
+        _ input: [String: Any], workspace: URL, additionalWriteRoots: [URL], deniedDirectories: [URL]
+    ) -> Bool {
+        // The live ACP request uses Path/Content. Never mix competing path fields.
+        let (pathKey, contentKey) = input["Path"] != nil ? ("Path", "Content") : ("TargetFile", "CodeContent")
+        let known: Set<String> = [pathKey, contentKey, "Overwrite", "Append"]
+        guard Set(input.keys).isSubset(of: known),
+              let target = input[pathKey] as? String,
+              target.hasPrefix("/"), target == target.trimmingCharacters(in: .whitespacesAndNewlines),
+              input[contentKey] is String,
+              isPathAuthorized(target, workspace: workspace, additionalWriteRoots: additionalWriteRoots,
+                               deniedDirectories: deniedDirectories) else { return false }
+        for key in ["Overwrite", "Append"] {
+            if let value = input[key], CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID() { return false }
+        }
+        guard !((input["Overwrite"] as? Bool) == true && (input["Append"] as? Bool) == true) else { return false }
+        return true
+    }
+
+    /// ACP edit_file carries literal code fragments and exactly one filesystem path.
+    /// Reuse the write_file gate and require an existing, unaliased regular file.
+    static func authorizeAntigravityEditFile(
+        _ input: [String: Any], workspace: URL, additionalWriteRoots: [URL], deniedDirectories: [URL]
+    ) -> Bool {
+        func literalPair(_ pair: [String: Any]) -> Bool {
+            guard Set(pair.keys) == ["Target", "Replacement"],
+                  let target = pair["Target"] as? String, !target.isEmpty, !target.contains("\0"),
+                  let replacement = pair["Replacement"] as? String, !replacement.contains("\0") else { return false }
+            return true
+        }
+        if let edits = input["Edits"] as? [[String: Any]] {
+            guard Set(input.keys) == ["Path", "Edits"], !edits.isEmpty, edits.allSatisfy(literalPair) else { return false }
+        } else {
+            guard literalPair(input.filter { $0.key != "Path" }) else { return false }
+        }
+        guard let path = input["Path"] as? String,
+              authorizeAntigravityWriteFile(["Path": path, "Content": ""], workspace: workspace,
+                  additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories),
+              URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path == path,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.referenceCount] as? NSNumber)?.intValue == 1 else { return false }
+        return true
+    }
+
     /// Returns true if any path-like value inside `value` escapes the authorized roots or touches a denied directory.
     static func argumentsEscapeAuthorizedRoots(
         _ value: Any,

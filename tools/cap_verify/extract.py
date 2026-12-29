@@ -50,6 +50,7 @@ class FogonaConfig:
     fp_service: bool = True
     gpu: bool = True
     audio_bench: bool = False
+    gpu_governor: bool = False
     timeout_sec: int = 0
     include_dynamic_open_app: bool = True
     profile_name: str = "fogona-full"
@@ -63,6 +64,11 @@ class FogonaConfig:
             gpu=True,
             profile_name="fogona-full",
         )
+
+    @classmethod
+    def governor(cls) -> "FogonaConfig":
+        """A development image whose GPU service sets its own clock."""
+        return cls(gpu_governor=True, profile_name="fogona-governor")
 
     @classmethod
     def daily(cls) -> "FogonaConfig":
@@ -112,6 +118,9 @@ class FogonaConfig:
             m["FOGONA_GPU"] = 1
         if self.audio_bench:
             m["FOGONA_AUDIO_BENCH"] = 1
+        if self.gpu_governor:
+            m["FOGONA_GPU_GOVERNOR"] = 1
+            m["FOGONA_VULKAN"] = 1
         return m
 
 
@@ -1090,6 +1099,7 @@ class FogonaExtractor:
         self.pa_objects: Dict[Tuple[int, int], str] = {}
         self.obj_counter: int = 0
         self.tk_attached: Set[int] = set()
+        self.gpu_timer_note: Optional[CapHandle] = None
         self.current_file: str = ""
         self._source_override: Optional[str] = None
         self._attrs_env: Dict[str, str] = {}
@@ -3419,10 +3429,11 @@ class FogonaExtractor:
         self.graph.add_edge(CapEdge("SUPERVISOR", tk_root_oid, Rights.ALL, "bound_ntfn", source=src))
         self.graph.add_edge(CapEdge("SUPERVISOR", irq_oid, Rights.ALL, "root_cap", source=src))
 
-    def _run_tk_attach(self, pid: int, notify: Optional[CapHandle]) -> None:
-        if pid >= self.env.get("TK_CLIENTS", 27) or pid in self.tk_attached or pid not in self.present_procs:
+    def _run_tk_attach(self, pid: int, notify: Optional[CapHandle], client: Optional[int] = None) -> None:
+        index = pid if client is None else client
+        if index >= self.env.get("TK_CLIENTS", 27) or index in self.tk_attached or pid not in self.present_procs:
             return
-        self.tk_attached.add(pid)
+        self.tk_attached.add(index)
         cname = self.id_to_name[pid]
         src = f"{self._rel_label(self.timekeeper_thread_path)}:tk_attach"
         page_oid = self._add_kernel_obj(
@@ -3435,7 +3446,7 @@ class FogonaExtractor:
         )
         ph = CapHandle(page_oid, Rights.ALL)
         self._op_map_page(pid, ph, self.env["TK_PAGE"], Rights.ALL, cached=True, executable=False, source=src)
-        self._op_map_page(0, ph, self.env["TK_ROOT_VA"] + pid * PAGE_SIZE, Rights.ALL, cached=True, executable=False, source=src)
+        self._op_map_page(0, ph, self.env["TK_ROOT_VA"] + index * PAGE_SIZE, Rights.ALL, cached=True, executable=False, source=src)
 
         if notify is None:
             if pid == self.env["DISPLAY"] and self.display_note is not None:
@@ -3447,7 +3458,7 @@ class FogonaExtractor:
             self.graph.add_edge(CapEdge("SUPERVISOR", own.obj_id, Rights.WRITE, "root_cap", badge=self.env["TK_BADGE"], source=src))
         if self.tk_ntfn is not None:
             self.graph.add_edge(
-                CapEdge(cname, self.tk_ntfn.obj_id, Rights.WRITE, "cnode_mint", slot=self.env["TK_KICK_SLOT"], badge=1 << pid, source=src)
+                CapEdge(cname, self.tk_ntfn.obj_id, Rights.WRITE, "cnode_mint", slot=self.env["TK_KICK_SLOT"], badge=1 << index, source=src)
             )
 
     def _run_timekeeper_open(self, wake: CapHandle, badged: CapHandle) -> None:
@@ -3469,6 +3480,14 @@ class FogonaExtractor:
         for pid in range(1, total):
             if pid < self.env.get("TK_CLIENTS", 27) and not ((excluded >> pid) & 1) and pid in self.present_procs:
                 self._run_tk_attach(pid, None)
+        if self.gpu_timer_note is not None:
+            config = re.sub(r"\s+", "", self.sources_pp["timekeeper_thread.h"])
+            if "tk_attach_client(GPU,SENTINEL,gpu_timer_note)" not in config:
+                raise ExprError("Unknown GPU timer attachment. Verify client index and rights.")
+            index = self.env["SENTINEL"]
+            if index in self.tk_attached or index >= self.env.get("TK_CLIENTS", 27):
+                raise ExprError("GPU timekeeper index is unavailable")
+            self._run_tk_attach(self.env["GPU"], self.gpu_timer_note, index)
 
     def _run_wire(self) -> None:
         prev_file = self.current_file
@@ -3564,13 +3583,26 @@ class FogonaExtractor:
         if not isinstance(body, BlockStmt):
             return
         for inner in body.stmts:
-            if isinstance(inner, IfStmt) and "seL4_IRQControl_GetTrigger" in inner.cond:
+            if isinstance(inner, IfStmt) and ("seL4_IRQControl_GetTrigger" in inner.cond
+                                                or inner.cond.strip() == "!gpu_irq_err"):
                 irq_num = self.env.get("GPU_IRQ_GIC", 209)
                 irq_oid = self._add_kernel_obj(f"irq_{irq_num}", ObjectKind.IRQ_HANDLER, f"Adreno GPU GIC IRQ {irq_num}", owner="GPU", source=f"{self.current_file}:{inner.line}")
                 self.graph.add_edge(CapEdge("GPU", irq_oid, Rights.ALL, "cnode_copy", slot=self.env.get("GPU_SLOT_IRQ", 2), source=f"{self.current_file}:{inner.line}"))
                 if "gpu_note" in lc:
                     self.graph.add_edge(CapEdge("GPU", lc["gpu_note"].obj_id, Rights.READ, "bound_ntfn", source=f"{self.current_file}:{inner.line}"))
                     self.graph.add_edge(CapEdge("GPU", lc["gpu_note"].obj_id, Rights.READ, "cnode_copy", slot=self.env.get("GPU_SLOT_NOTE", 3), source=f"{self.current_file}:{inner.line}"))
+                    src = f"{self.current_file}:{inner.line}"
+                    note = lc["gpu_note"]
+                    wire = re.sub(r"\s+", "", self.sources_pp["supervisor.c"])
+                    if "gpu_timer_note=tk_mint(gpu_note,seL4_AllRights,GPU_TIMER_BADGE)" not in wire:
+                        raise ExprError("Missing GPU timer notification")
+                    if "procs[GPU].task.caps,TK_WAIT_SLOT,CAP_BITS,seL4_CapInitThreadCNode,gpu_note,SEL4_DEPTH,seL4_CanRead" not in wire:
+                        raise ExprError("GPU timer notification must be receive-only")
+                    self.gpu_timer_note = note
+                    self.graph.add_edge(CapEdge("GPU", note.obj_id, Rights.READ, "cnode_copy",
+                                                 slot=self.env["TK_WAIT_SLOT"], source=src))
+                    self.graph.add_edge(CapEdge("SUPERVISOR", note.obj_id, Rights.ALL, "root_cap",
+                                                 badge=self.env["GPU_TIMER_BADGE"], source=src))
                 continue
             self._exec_stmt(inner, li, lc, lt, lr, lrow, context_tag="gpu_open_window")
 
@@ -3672,8 +3704,8 @@ class FogonaExtractor:
                     subject="SUPERVISOR",
                     summary=(
                         f"timekeeper_thread.h enforces id < TK_CLIENTS ({self.env.get('TK_CLIENTS', 27)}); "
-                        "components with id >= 27 (PROCMGR=27, NET=28, FILES=29, FINGERPRINT=30, GPU=31) do not "
-                        "receive a timekeeper page or kick capability."
+                        "the timer slot is normally the task id. GPU uses the reserved Sentinel slot "
+                        "when attached. PROCMGR, NET, FILES and FINGERPRINT have no timer slot."
                     ),
                     source="system/supervisor/timekeeper_thread.h:196",
                 ),

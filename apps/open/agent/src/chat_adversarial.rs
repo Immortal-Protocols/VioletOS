@@ -221,7 +221,7 @@ fn picker_unavailable_unknown_and_malformed_snapshot_cannot_change_good_state() 
     let mut picker = models::ModelPicker::new();
     let now = Instant::now();
     assert!(picker.receive(&picker_snapshot("local", "good-revision")));
-    assert!(picker.choose("bro", now).unwrap_err().contains("Connect Bro"));
+    assert!(picker.choose("bro", now).is_err());
     assert!(picker.choose("unknown", now).is_err());
     assert!(!picker.pending());
     for malformed in [
@@ -302,7 +302,7 @@ fn authenticated_picker_agent() -> Agent {
 }
 
 #[test]
-fn picker_confirmation_cancel_and_send_block_preserve_exact_connected_draft() {
+fn picker_one_tap_and_send_block_preserve_exact_connected_draft() {
     let _look = faceplate::classic();
     let mut a = authenticated_picker_agent();
     a.composer.draft = "  unfinished draft for selected model  ".into();
@@ -311,16 +311,9 @@ fn picker_confirmation_cancel_and_send_block_preserve_exact_connected_draft() {
     a.receive_chat_models(&picker_snapshot("local", "updated-options"));
     assert_eq!(a.composer.message, "An unrelated send failure");
     assert!(a.model_tap(160., 610., 600., false));
-    assert!(a.model_tap(80., 510., 600., false));
-    assert_eq!(a.models.confirming.as_deref(), Some("codex"));
-    assert!(!a.models.pending(), "opening confirmation cannot send a model change");
-    assert!(a.model_tap(70., 550., 600., false));
-    assert!(a.models.confirming.is_none());
+    assert!(a.model_tap(80., 450., 600., false));
+    assert!(!a.models.open);
     assert_eq!(a.models.selected.as_deref(), Some("local"));
-    assert!(!a.models.pending());
-    a.model_tap(160., 610., 600., false);
-    a.model_tap(80., 510., 600., false);
-    a.model_tap(240., 550., 600., false);
     assert!(a.models.pending());
     a.typed_key(violet::keyboard::Key::Go);
     assert_eq!(a.composer.draft, "  unfinished draft for selected model  ");
@@ -370,4 +363,129 @@ fn dismissed_model_error_does_not_linger_in_the_composer() {
     assert!(a.models.error.is_empty());
     a.receive_chat_models(&picker_snapshot("codex", "newer"));
     assert_eq!(a.composer.message, "An unrelated send failure");
+}
+
+fn timeline_list(id: &str, count: usize) -> Value {
+    json!({"t":"chat_list","v":1,"current":id,"chats":[{"id":id,"n":count}]})
+}
+fn timeline_part(id: &str, from: usize, total: usize, rows: Vec<Value>) -> Value {
+    json!({"t":"chat_part","v":1,"id":id,"from":from,"n":total,"lines":rows})
+}
+#[test]
+fn paired_timeline_reconnect_and_duplicate_pages_preserve_order() {
+    let mut a = test_agent();
+    let id = "00112233445566778899aabbccddeeff";
+    a.receive_timeline_list(&timeline_list(id, 2));
+    let page = timeline_part(id, 0, 2, vec![json!({"lid":"a","u":true,"text":"hello"}), json!({"lid":"b","u":false,"text":"hi"})]);
+    a.receive_timeline_part(&page);
+    a.receive_timeline_part(&page);
+    a.receive_timeline_list(&timeline_list(id, 2));
+    assert_eq!(a.lines, vec![(true,"hello".into()), (false,"hi".into())]);
+    assert_eq!(a.chat.timeline.as_ref().unwrap().next, 2);
+    a.receive_timeline_part(&timeline_part(id, 1, 3, vec![json!({"lid":"wrong","u":true,"text":"out of order"})]));
+    assert_eq!(a.lines.len(), 2);
+    a.receive_timeline_list(&timeline_list(id, 3));
+    a.receive_timeline_part(&timeline_part(id, 2, 3, vec![json!({"lid":"c","u":true,"text":"next"})]));
+    assert_eq!(a.lines.last().unwrap().1, "next");
+}
+#[test]
+fn paired_timeline_owner_reset_rejects_late_data_and_old_pending() {
+    let mut a = test_agent();
+    let first = "00112233445566778899aabbccddeeff";
+    let next = "ffeeddccbbaa99887766554433221100";
+    a.receive_timeline_list(&timeline_list(first, 0));
+    a.chat.enqueue("do not send to new owner".into()).unwrap();
+    a.receive_timeline_list(&timeline_list(next, 0));
+    assert!(a.chat.pending.is_empty());
+    a.receive_timeline_list(&timeline_list(first, 1));
+    a.receive_timeline_part(&timeline_part(first, 0, 1, vec![json!({"lid":"stale","u":true,"text":"old"})]));
+    assert_eq!(a.chat.conversation, next);
+    assert!(a.lines.is_empty());
+}
+#[test]
+fn first_sync_keeps_new_pending_and_matches_identical_text_by_id() {
+    let mut a = test_agent();
+    let id = "00112233445566778899aabbccddeeff";
+    let first = a.chat.enqueue("same words".into()).unwrap();
+    a.chat.enqueue("same words".into()).unwrap();
+    a.receive_timeline_list(&timeline_list(id, 1));
+    a.receive_timeline_part(&timeline_part(id, 0, 1, vec![json!({"lid":"one","mid":first,"u":true,"text":"same words"})]));
+    assert_eq!(a.lines.len(), 2, "two separate messages with identical text remain separate");
+    assert_eq!(a.chat.pending.len(), 1);
+    a.receive_timeline_receipt(&json!({"id":id,"mid":first,"status":"ok"}));
+    assert_eq!(a.chat.pending.len(), 1);
+}
+#[test]
+fn timeline_cache_survives_restart_but_legacy_chats_start_fresh() {
+    let mut a = test_agent();
+    let path = std::env::temp_dir().join(format!("agent-timeline-{}",secure::hex(&secure::random::<16>())));
+    a.chat.path = Some(path.to_string_lossy().into());
+    let id = "00112233445566778899aabbccddeeff";
+    a.receive_timeline_list(&timeline_list(id, 1));
+    a.receive_timeline_part(&timeline_part(id, 0, 1, vec![json!({"lid":"one","u":false,"text":"saved"})]));
+    let pair = a.saved.screenshot_pairing().unwrap_or_default();
+    let (restored, lines) = chat::Chat::load(path.to_str().unwrap(), &pair);
+    assert_eq!(restored.timeline.as_ref().unwrap().next, 1);
+    assert_eq!(lines, vec![(false,"saved".into())]);
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["version"] = json!(1);
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let (legacy, lines) = chat::Chat::load(path.to_str().unwrap(), &pair);
+    assert!(legacy.timeline.is_none() && lines.is_empty());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn timeline_tail_is_bounded_and_lost_page_can_be_requested_on_reconnect() {
+    let mut t = chat::Timeline::new("00112233445566778899aabbccddeeff".into(), 150);
+    assert_eq!(t.next, 70);
+    assert!(t.request(false).is_some());
+    assert!(t.request(false).is_none(), "avoid flooding the link while a page is in flight");
+    assert!(t.request(true).is_some(), "a hello or list after reconnect can request a lost page");
+    let rows = (70..150).map(|n|json!({"lid":format!("line-{n}"),"u":false,"text":format!("message {n}")})).collect();
+    assert!(t.part(&timeline_part(&t.id.clone(),70,150,rows)));
+    assert_eq!(t.rows.len(),chat::CACHE_LINES);
+    assert!(t.request(false).is_none());
+    assert!(!t.part(&timeline_part(&t.id.clone(),70,150,vec![])), "duplicate page has an old cursor");
+}
+#[test]
+fn accepted_but_unstored_message_remains_in_phone_outbox() {
+    let mut a = test_agent();
+    let id = "00112233445566778899aabbccddeeff";
+    a.receive_timeline_list(&timeline_list(id,0));
+    let mid = a.chat.enqueue("survive a Mac restart while queued".into()).unwrap();
+    a.receive_timeline_receipt(&json!({"id":id,"mid":mid,"status":"ok"}));
+    assert_eq!(a.chat.pending.len(),1);
+    a.receive_timeline_part(&timeline_part(id,0,1,vec![json!({"lid":"stored","u":true,"text":"survive a Mac restart while queued","mid":mid})]));
+    assert!(a.chat.pending.is_empty(), "the stored line confirms durability");
+}
+#[test]
+fn failed_timeline_persistence_keeps_pending_send_and_old_scope() {
+    let mut a = test_agent();
+    let blocker=std::env::temp_dir().join(format!("agent-timeline-blocked-{}",secure::hex(&secure::random::<16>())));
+    std::fs::write(&blocker,b"file").unwrap();
+    a.chat.path=Some(blocker.join("chat").to_string_lossy().into());
+    let scope=a.chat.conversation.clone();
+    a.chat.enqueue("keep pending".into()).unwrap();
+    a.receive_timeline_list(&timeline_list("00112233445566778899aabbccddeeff",0));
+    assert_eq!(a.chat.conversation,scope);
+    assert_eq!(a.chat.pending.len(),1);
+    assert!(a.chat.timeline.is_none());
+    assert!(a.composer.message.contains("Could not save"));
+    std::fs::remove_file(blocker).unwrap();
+}
+
+#[test]
+fn hidden_bro_from_legacy_mac_never_silently_changes_provider() {
+    let mut picker = models::ModelPicker::new();
+    assert!(picker.receive(&picker_snapshot("bro","old-host")));
+    assert_eq!(picker.selected.as_deref(),Some("bro"));
+    assert!(picker.blocks_send());
+    assert!(picker.options.iter().all(|o|o.id!="bro"));
+    assert!(picker.error.contains("Choose another model"));
+    let mut no_bro=picker_snapshot("local","new-host");
+    no_bro["options"].as_array_mut().unwrap().retain(|o|o["id"]!="bro");
+    assert!(picker.receive(&no_bro));
+    assert!(!picker.blocks_send());
+    assert_eq!(models::label("local"),"Inkling");
 }

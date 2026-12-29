@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Arrakis • Visual benchmarks</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#19191b;color:#faf7ef;font:15px/1.45 system-ui}
+main{max-width:1650px;margin:0 auto;padding:22px 3vw}header,nav,.bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{justify-content:space-between}h1{font-size:26px;letter-spacing:-1px;margin:0}a{color:#ead1a8}
+button,select{font:inherit;border:1px solid #656267;border-radius:8px;color:inherit;background:#29282b;padding:6px 12px;cursor:pointer}
+button:hover,button[aria-pressed=true]{background:#f0d6ac;color:#28231f}
+#shots{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:10px;margin:15px auto;max-width:calc((100vh - 222px)*var(--n)*.47);min-width:min(100%,750px)}
+figure{margin:0}figcaption{font-size:13px;color:#f8e3c0;margin:0 0 6px}figure div{aspect-ratio:360/764;overflow:hidden;border-radius:4px;background:#252327}img{display:block;width:100%}
+img.phone{margin-top:-10%}#shots.big{max-width:none}p{color:#c5c2be;margin:9px 0 14px;max-width:105ch}
+input{flex:1;min-width:120px;accent-color:#efcc91}output{font-variant-numeric:tabular-nums;min-width:9em}
+small{color:#bdb9b5}nav{gap:18px;margin-top:16px;font-size:14px}
+@media(max-width:720px){#shots{display:flex;overflow-x:auto;scroll-snap-type:x mandatory}figure{flex:0 0 69vw;scroll-snap-align:start}}
+</style>
+<main>
+<header><h1>Arrakis · The chase</h1><div class=bar><select id=variant aria-label="Vulkan candidate"></select><button id=size aria-pressed=false>Enlarge</button></div></header>
+<p>The same attack, from first contact through recovery. Compare the shell, sand spray, treads and distant silhouettes.</p>
+<div class=bar><button id=prev aria-label="Previous moment">←</button><button id=next aria-label="Next moment">→</button><input id=scrub type=range min=0 max=9 value=5 aria-label="Moment"><output id=pos></output></div>
+<section id=shots></section>
+<small>Fixed simulation clock · Matched scene, attack phase, distance and mass. These are held frames, so they show poses and appearance only. Phone captures are 360 × 764 after cropping system UI. Browser output is 720 × 1528.</small>
+<nav>
+<a href="../../vulkan-catalog/native-preview/index.html">Five other browser and GPU references</a>
+<a href="../../vulkan-catalog/detail/sunslip/index.html">Sunslip foliage</a>
+<a href="../../vulkan-catalog/detail/nightshift/index.html">Night Shift lighting</a>
+<a href="../../vulkan-catalog/sandwake/index.html">Sandwake materials</a>
+</nav>
+<p>Other games are host comparisons. The paired phone captures here use the G Play development build. The original GPU and first Vulkan versions both lack surface detail seen in the browser.</p>
+</main>
+<script>
+const [versions,frames]=/*DATA*/;
+const labels={browser:"Leander · Browser",legacy:"G Play · Original GPU",vulkan:"G Play · Vulkan baseline",art:"G Play · First restoration",tile:"G Play · Vehicle and sand",final:"G Play · Revised materials"};
+const $=id=>document.getElementById(id),scrub=$('scrub'),box=$('shots'),pick=$('variant');
+versions.slice(2).forEach(v=>pick.add(new Option(labels[v]||v,v)));
+pick.selectedIndex=pick.length-1;
+function show(){
+ const n=frames[+scrub.value],views=[...new Set([...versions.slice(0,3),pick.value])];
+ $('pos').textContent='Frame '+n+' · '+(n/60).toFixed(1)+' s';
+ box.style.setProperty('--n',views.length);
+ box.replaceChildren(...views.map(v=>{
+   const fig=document.createElement('figure'),caption=document.createElement('figcaption'),view=document.createElement('div'),img=new Image();
+   caption.textContent=labels[v]||v;img.alt=caption.textContent+' at frame '+n;img.src=v+'-'+n+'.png';
+   if(v!='browser')img.className='phone';
+   view.append(img);fig.append(caption,view);return fig;
+ }));
+}
+function step(d){scrub.value=(+scrub.value+d+frames.length)%frames.length;show()}
+$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
+$('size').onclick=e=>e.target.setAttribute('aria-pressed',box.classList.toggle('big'));
+scrub.oninput=pick.onchange=show;
+document.addEventListener("keydown",e=>{if(e.target===pick||e.target===scrub)return;if(e.key==="ArrowRight")step(1);if(e.key==="ArrowLeft")step(-1)});
+show();
+</script></html>

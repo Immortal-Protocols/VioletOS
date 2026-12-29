@@ -6,6 +6,11 @@
 #![allow(dead_code, unused_imports, unused_macros, static_mut_refs)]
 extern crate alloc;
 
+#[path = "../../runtime/open/usb_shot_frame.rs"]
+mod usb_shot_frame;
+#[path = "../../runtime/open/launch_cover.rs"]
+mod launch_cover;
+
 /// The Open Runtime's `log!` (runtime/open/mod.rs writes its log page): the
 /// same lines, kept per machine for the tests to read.
 #[macro_export]
@@ -67,6 +72,11 @@ pub mod radio;
 pub mod world;
 
 mod scenarios;
+#[path = "../../runtime/open/app_api.rs"]
+mod app_api;
+/// The GPU service's hardware, as services/gpu/process.rs names it.
+#[cfg(fogona_vulkan)]
+use scenarios::gpu_async as gpu_backend;
 
 /// What each test thread has allocated, counted as the phone's heap
 /// (runtime/open/heap.rs) costs it: the size rounded to 8 and a two-word

@@ -146,6 +146,12 @@ struct EmulatorAccelFallbackBanner: View {
 }
 
 struct EmulatorFallbackBanner: View {
+    enum Scope: String {
+        case system = "Reverted to Safe OS"
+        case app = "App change reverted"
+    }
+
+    let scope: Scope
     let reason: String
     let dismiss: () -> Void
 
@@ -156,7 +162,7 @@ struct EmulatorFallbackBanner: View {
                 .foregroundStyle(Violet.problemInk)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Reverted to Safe OS")
+                Text(scope.rawValue)
                     .font(Violet.text(11.5).weight(.medium))
                     .foregroundStyle(Violet.problemInk)
                 Text(reason)
@@ -240,7 +246,7 @@ struct EmulatorQuickControlsRow: View {
                             Label("Copy Screenshot", systemImage: "doc.on.doc")
                         }
                         Button { screenshotOptions = false; saveScreenshot() } label: {
-                            Label("Save Screenshot…", systemImage: "arrow.down.to.line")
+                            Label("Save Screenshot", systemImage: "arrow.down.to.line")
                         }
                     }
                     .buttonStyle(Pill(height: 30)).padding(10)
@@ -361,12 +367,12 @@ struct EmulatorControlsView: View {
             header
 
             if let fallback = status.bootState.lastFallbackReason, !emulator.watchdogBannerDismissed {
-                EmulatorFallbackBanner(reason: fallback) {
+                EmulatorFallbackBanner(scope: .system, reason: fallback) {
                     emulator.watchdogBannerDismissed = true
                 }
             }
             if let rollbackNotice = emulator.hotswapRollbackNotice {
-                EmulatorFallbackBanner(reason: rollbackNotice) {
+                EmulatorFallbackBanner(scope: .app, reason: rollbackNotice) {
                     emulator.clearHotSwapNotice()
                 }
             }
@@ -740,14 +746,14 @@ struct EmulatorControlsView: View {
             }
 
             HStack(spacing: 8) {
-                Button("Hot-Swap ELF…") {
+                Button("Hot-Swap ELF") {
                     pickHotSwapELF(triggerSwapImmediately: true)
                 }
                 .buttonStyle(Pill(kind: .raised, height: 28))
                 .disabled(busy || hotswapInFlight || !diagnostics.vhspReady)
                 .accessibilityIdentifier("emulator.controls.hotswap.apply")
 
-                Button(hotswapWatchedURL == nil ? "Watch ELF…" : "Change Watched ELF…") {
+                Button(hotswapWatchedURL == nil ? "Watch ELF" : "Change Watched ELF") {
                     pickHotSwapELF(triggerSwapImmediately: false)
                 }
                 .buttonStyle(Pill(kind: .plain, height: 28))
@@ -897,7 +903,7 @@ struct EmulatorControlsView: View {
             }
 
             HStack(spacing: 8) {
-                Button("Apply initfs.cpio / OS Image…") { pickAndApplyOS() }
+                Button("Apply initfs.cpio / OS Image") { pickAndApplyOS() }
                     .buttonStyle(Pill(kind: .raised, height: 28))
                     .disabled(busy)
                     .accessibilityIdentifier("emulator.controls.apply_os")
@@ -927,7 +933,7 @@ struct EmulatorControlsView: View {
 
                 Spacer()
 
-                Button("Factory Reset Disk…") { confirmFactoryReset = true }
+                Button("Factory Reset Disk") { confirmFactoryReset = true }
                     .buttonStyle(Pill(kind: .plain, height: 28))
                     .disabled(busy)
                     .accessibilityIdentifier("emulator.controls.factory_reset")

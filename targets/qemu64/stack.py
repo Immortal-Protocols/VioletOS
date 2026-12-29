@@ -73,12 +73,15 @@ def find_rustc(target):
 
 
 def build(out):
+    packages = module("violet_package_build", REPO / "image/packages/build.py")
+    packages.refuse_diagnostics(os.environ)
+    if os.environ.get("VIOLET_RELEASE") == "1":
+        packages.companion_key_path(REPO, os.environ)
     os.environ["VIOLET_ARCH"] = ARCH
     import violet_arch
     # Before minutes of kernel build: stop now if the components cannot be built for this architecture.
     violet_arch.require_components()
     image = module("qemu64_image_build", HERE / "build.py")
-    packages = module("violet_package_build", REPO / "image/packages/build.py")
     board = boards.load("qemu64")
     if board["arch"] != ARCH:
         sys.exit(f"the qemu64 board is {board['arch']}, not {ARCH}")

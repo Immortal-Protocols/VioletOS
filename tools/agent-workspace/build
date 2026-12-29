@@ -5,4 +5,9 @@ py="${VIOLET_HOST_PYTHON:-}"
 [ -x "$py" ] || py="@PYTHON@"
 [ -x "$py" ] || py=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
 export PYTHONDONTWRITEBYTECODE=1
-exec "$py" "@ROOT@/tools/agent_build.py" build "$1" "$here"
+root="@ROOT@"
+[ -f "$root/tools/agent_build.py" ] || root=$(cd "$here/../.." && pwd)
+case "$1" in
+    --vulkan-app|--vulkan-preset) exec "$py" "$root/tools/agent_build.py" build "$@" ;;
+    *) exec "$py" "$root/tools/agent_build.py" build "$1" "$here" ;;
+esac

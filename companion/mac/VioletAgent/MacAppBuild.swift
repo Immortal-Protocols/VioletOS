@@ -6,7 +6,12 @@ import AppKit
 import Foundation
 
 enum MacAppBuild {
-    struct Result { let ok: Bool; let path: String?; let seconds: Double; let check: String; let error: String }
+    struct Result {
+        let ok: Bool; let path: String?; let seconds: Double; let check: String; let error: String
+        /// the check never ran (its folder or name was refused, or the build tool did not start): `error` says why,
+        /// for the log. Nothing in the app's source can fix it.
+        var couldNotRun = false
+    }
 
     /// a Python new enough for the build tools (hermetic toolchain first, then checkout venv, uv, or Homebrew)
     static var python: String? {
@@ -21,13 +26,14 @@ enum MacAppBuild {
         _ name: String,
         in folder: URL,
         phoneKey: String? = nil,
-        workspace: URL? = nil
+        workspace: URL? = nil,
+        chatGPT: Bool = false
     ) async -> Result {
         let cleanName: String
         do {
             cleanName = try CapabilityPathValidator.validateAppName(name)
         } catch {
-            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription)
+            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription, couldNotRun: true)
         }
 
         let (supportDir, effectiveRepo, fallbackRepo) = await MainActor.run {
@@ -43,7 +49,7 @@ enum MacAppBuild {
             )
             validatedFolder = try CapabilityPathValidator.validateWorkspacePath(folder.path, context: ctx)
         } catch {
-            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription)
+            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription, couldNotRun: true)
         }
 
         let fm = FileManager.default
@@ -52,61 +58,62 @@ enum MacAppBuild {
             .first { fm.fileExists(atPath: $0.appendingPathComponent("tools/agent_build.py").path) }
         let pythonPath = Emulator.python(in: buildRepo)
 
-        return await withCheckedContinuation { done in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let fm = FileManager.default
-                let p = Process()
-                let resolvedPython = HermeticToolchain.shared.pythonExecutable ?? pythonPath
-                let buildScript = validatedFolder.appendingPathComponent("build")
-                let scriptText = (try? String(contentsOf: buildScript, encoding: .utf8)) ?? ""
-                if let buildRepo, let resolvedPython,
-                   !fm.fileExists(atPath: buildScript.path) || scriptText.contains("tools/agent_build.py") {
-                    let script = buildRepo.appendingPathComponent("tools/agent_build.py")
-                    p.executableURL = URL(fileURLWithPath: resolvedPython)
-                    p.arguments = [script.path, "build", cleanName, validatedFolder.path]
-                } else {
-                    p.executableURL = URL(fileURLWithPath: "/bin/sh")
-                    p.arguments = [buildScript.path, cleanName]
-                }
-                p.currentDirectoryURL = validatedFolder
-                var env = HermeticToolchain.shared.buildEnvironment(
-                    base: ProcessInfo.processInfo.environment,
-                    workspace: validatedFolder,
-                    support: supportDir
-                )
-                if let resolvedPython { env["VIOLET_HOST_PYTHON"] = resolvedPython }
-                env["PYTHONDONTWRITEBYTECODE"] = "1"
-                let parts = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
-                let extras = ["/opt/homebrew/bin", "/usr/local/bin"].filter { !parts.contains($0) }
-                if !extras.isEmpty {
-                    env["PATH"] = ((env["VIOLET_TOOLCHAIN_DIR"] ?? "").isEmpty ? extras + parts : parts + extras).joined(separator: ":")
-                }
-                p.environment = env
-                let out = Pipe()
-                p.standardOutput = out
-                p.standardError = out
-                do { try p.run() } catch {
-                    return done.resume(returning: Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription))
-                }
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                let text = String(decoding: data, as: UTF8.self)
-                let last = text.split(whereSeparator: \.isNewline)
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .last(where: { !$0.isEmpty }) ?? ""
-                if let json = try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any],
-                   json["ok"] as? Bool == true {
-                    done.resume(returning: Result(
-                        ok: true,
-                        path: json["path"] as? String,
-                        seconds: json["seconds"] as? Double ?? 0,
-                        check: json["check"] as? String ?? "",
-                        error: ""
-                    ))
-                } else {
-                    done.resume(returning: Result(ok: false, path: nil, seconds: 0, check: "", error: String(text.suffix(1500))))
-                }
+        do {
+            let executable: URL
+            let arguments: [String]
+            let resolvedPython = HermeticToolchain.shared.pythonExecutable ?? pythonPath
+            let buildScript = validatedFolder.appendingPathComponent("build")
+            let scriptText = (try? String(contentsOf: buildScript, encoding: .utf8)) ?? ""
+            if let buildRepo, let resolvedPython,
+               !fm.fileExists(atPath: buildScript.path) || scriptText.contains("tools/agent_build.py") {
+                let script = buildRepo.appendingPathComponent("tools/agent_build.py")
+                executable = URL(fileURLWithPath: resolvedPython)
+                arguments = [script.path, "build", cleanName, validatedFolder.path]
+            } else {
+                executable = URL(fileURLWithPath: "/bin/sh")
+                arguments = [buildScript.path, cleanName]
             }
+            var env = HermeticToolchain.shared.buildEnvironment(
+                base: ProcessInfo.processInfo.environment,
+                workspace: validatedFolder,
+                support: supportDir
+            )
+            if BuildCardSource.resolved(package: cleanName, in: validatedFolder)?.layout == .west3d {
+                guard let buildRepo, let root = env["VIOLET_TOOLCHAIN_DIR"] else {
+                    throw BuildCardHistory.Failure.missingSource
+                }
+                try West3DPhoneBuild.verifyRecipe(in: buildRepo)
+                env["VIOLET_TOOLCHAIN_DIR"] = try HermeticToolchain.compilerDataRoot(
+                    URL(fileURLWithPath: root), bundle: Bundle.main.bundleURL).path
+            }
+            if let resolvedPython { env["VIOLET_HOST_PYTHON"] = resolvedPython }
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            let parts = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
+            let extras = ["/opt/homebrew/bin", "/usr/local/bin"].filter { !parts.contains($0) }
+            if !extras.isEmpty {
+                env["PATH"] = ((env["VIOLET_TOOLCHAIN_DIR"] ?? "").isEmpty ? extras + parts : parts + extras).joined(separator: ":")
+            }
+            let result = try await Emulator.runSubprocess(executableURL: executable, arguments: arguments,
+                currentDirectoryURL: validatedFolder, environment: env, mergeDiagnostics: !chatGPT)
+            let json: [String: Any]?
+            if chatGPT {
+                json = BuildCardSource.compilerResult(stdout: result.stdout, exitCode: result.exitCode)?.fields
+            } else {
+                // Other writers retain their final-line protocol on combined output.
+                let last = result.stdout.split(whereSeparator: \.isNewline)
+                    .last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                json = last.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+            }
+            guard let json, json["ok"] as? Bool == true else {
+                let detail = result.stderr.isEmpty ? result.stdout : result.stderr
+                let reason = chatGPT && result.exitCode != 0 ? "Compiler exited with status \(result.exitCode).\n" : ""
+                return Result(ok: false, path: nil, seconds: 0, check: "",
+                              error: reason + BuildCardSource.compilerFeedback(detail))
+            }
+            return Result(ok: true, path: json["path"] as? String, seconds: json["seconds"] as? Double ?? 0,
+                          check: json["check"] as? String ?? "", error: "")
+        } catch {
+            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription, couldNotRun: true)
         }
     }
 

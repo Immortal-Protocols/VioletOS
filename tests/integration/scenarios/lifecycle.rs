@@ -170,3 +170,97 @@ fn a_closed_apps_memory_and_sockets_come_back() {
     assert_eq!(w.rt.pool.available(), before, "every page is back in the pool");
     assert_eq!(w.rt.slots.held(pid), 0);
 }
+
+#[test]
+fn memory_report_names_owning_app_and_restricts_non_system_callers() {
+    let mut w = World::boot(Image::new().app("settings", "caps: system\n").app("cache", ""));
+    // A multi-process bundle (like Ladybird) whose helper binary has a distinct
+    // program name keeps the owning app name on every process entry.
+    w.install_bundle(
+        "ladybird",
+        "",
+        "Ladybird",
+        &[("Ladybird", program("ladybird-main")), ("WebContent", program("ladybird-web"))],
+    );
+    let browser = w.open_app("ladybird");
+    let web = w.start("/apps/ladybird/WebContent", Some(browser)).expect("helper starts");
+    let cache = w.open_app("cache");
+    allocate(&mut w, cache, 32).expect("cache resident");
+    w.rt.close_for_memory(cache);
+
+    let settings = w.open_app("settings");
+    let full = w.app(settings).sys("memory");
+    assert!(full.contains("free=") && full.contains("apps_pool="), "{full}");
+    assert!(full.split_whitespace().any(|t| t.starts_with("ladybird=") && t.ends_with(",ladybird)")), "main browser entry with owner: {full}");
+    assert!(full.split_whitespace().any(|t| t.starts_with("WebContent=") && t.ends_with(",ladybird)")), "helper keeps owning app: {full}");
+    assert!(full.split_whitespace().any(|t| t.starts_with("settings=") && t.ends_with(",fg,settings)")), "foreground settings entry: {full}");
+    assert!(full.contains("pressure=") && full.contains("closed=1") && full.contains("last=cache:low_memory:"), "system caller sees closings: {full}");
+
+    // A non-system app sees only its own entry (with its owner) and pressure,
+    // never other running apps or closing history.
+    let own = w.app(web).sys("memory");
+    assert!(own.split_whitespace().any(|t| t.starts_with("WebContent=") && t.ends_with(",ladybird)")), "{own}");
+    assert!(!own.contains("settings=") && !own.contains("ladybird=") && !own.contains("home="), "other apps hidden: {own}");
+    assert!(own.contains("pressure=") && !own.contains("closed=") && !own.contains("last="), "closings hidden: {own}");
+}
+
+#[test]
+fn replacing_a_frozen_bundle_starts_new_code_and_keeps_neighbor_apps() {
+    let mut w = phone();
+    w.install_bundle("refresh", "", "main", &[("main", program("old"))]);
+    w.install_bundle("refresh2", "", "main", &[("main", program("neighbor"))]);
+    let neighbor = w.open_app("refresh2");
+    let old = w.open_app("refresh");
+    let old_pid = w.rt.apps[old].as_ref().unwrap().pid;
+    let home = w.rt.home.unwrap();
+    let home_pid = w.rt.apps[home].as_ref().unwrap().pid;
+    w.front(Some(home));
+    w.advance_secs(20);
+    assert_eq!(w.state(old), State::Frozen);
+    let neighbor_pid = w.rt.apps[neighbor].as_ref().unwrap().pid;
+    w.install_bundle("refresh", "", "main", &[("main", program("new"))]);
+    assert!(w.rt.apps[old].is_none(), "the cached process must not be resumed by Home");
+    assert_eq!(w.rt.apps[neighbor].as_ref().unwrap().pid, neighbor_pid);
+    assert_eq!(w.rt.apps[home].as_ref().unwrap().pid, home_pid);
+    let new = w.open_app("refresh");
+    assert_ne!(w.rt.apps[new].as_ref().unwrap().pid, old_pid);
+    assert_eq!(w.rt.apps[new].as_ref().unwrap().digest, crate::open::sha256(&program("new")));
+}
+
+#[test]
+fn replacing_a_bundle_with_a_new_entrypoint_closes_all_old_processes() {
+    let mut w = phone();
+    w.install_bundle("refresh", "", "old/main", &[("old/main", program("old"))]);
+    let old = w.open_app("refresh");
+    let child = w.fork(old);
+    w.front(w.rt.home);
+    w.advance_secs(20);
+    w.install_bundle("refresh", "", "new/main", &[("new/main", program("new"))]);
+    assert!(w.rt.apps[old].is_none());
+    assert!(w.rt.apps[child].is_none());
+    let new = w.open_app("refresh");
+    assert_eq!(w.rt.apps[new].as_ref().unwrap().path, "/apps/refresh/new/main");
+}
+
+#[test]
+fn an_uncommitted_or_failed_replacement_keeps_the_frozen_process() {
+    let mut w = phone();
+    w.install_bundle("refresh", "", "main", &[("main", program("old"))]);
+    let old = w.open_app("refresh");
+    let pid = w.rt.apps[old].as_ref().unwrap().pid;
+    w.front(w.rt.home);
+    w.advance_secs(20);
+    w.committed_replacement("refresh", false);
+    assert_eq!(w.rt.apps[old].as_ref().unwrap().pid, pid);
+    assert_eq!(w.state(old), State::Frozen);
+    w.front(Some(old));
+    assert_eq!(w.state(old), State::Foreground);
+}
+
+#[test]
+fn committed_replacement_matches_only_exact_app_roots() {
+    let paths = [(0, "/apps/game"), (1, "/apps/game/main"), (2, "/apps/game/lib/worker"),
+        (3, "/apps/game2/main"), (4, "/apps/home"), (5, "/bin/game"), (6, "/apps/gam")];
+    assert_eq!(crate::open::lifecycle::replaced_processes(true, "game", paths.into_iter()), [0,1,2]);
+    assert!(crate::open::lifecycle::replaced_processes(false, "game", paths.into_iter()).is_empty());
+}

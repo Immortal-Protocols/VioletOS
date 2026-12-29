@@ -10,12 +10,16 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "speaker-aec")]
+#[path = "echo.rs"]
+pub mod echo;
+
 /// 40 ms of microphone samples per message.
 pub const MIC_CHUNK: usize = 640;
 
 pub enum Mic {
     /// 16 kHz s16le samples, the chunk's peak, and when its last sample was read.
-    Samples(Vec<u8>, u16, Instant),
+    Samples(Vec<u8>, u16, Instant, Vec<i16>),
     /// Microphone capability or user consent was revoked (`EACCES` / `EPERM`).
     PermissionDenied(String),
     Failed(String),
@@ -54,7 +58,9 @@ pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
             }
         };
         let mut chunk = Vec::with_capacity(MIC_CHUNK * 2);
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; if cfg!(feature = "speaker-aec") { 4096 } else { 2048 }];
+        #[cfg(feature = "speaker-aec")]
+        let mut refs = Vec::new();
         while on.load(Ordering::Relaxed) {
             let n = match f.read(&mut buf) {
                 Ok(0) => break,
@@ -77,19 +83,34 @@ pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
                 }
             };
             let read_at = Instant::now();
+            #[cfg(feature = "speaker-aec")]
+            split_capture(&buf[..n], &mut chunk, &mut refs);
+            #[cfg(not(feature = "speaker-aec"))]
             chunk.extend_from_slice(&buf[..n & !1]);
             while chunk.len() >= MIC_CHUNK * 2 {
                 let rest = chunk.split_off(MIC_CHUNK * 2);
                 let peak = chunk.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap_or(0);
                 // One read can hold more than one chunk: the earlier ones ended sooner.
                 let at = read_at.checked_sub(Duration::from_micros(rest.len() as u64 / 2 * 1_000_000 / 16_000)).unwrap_or(read_at);
-                match out.try_send(Mic::Samples(std::mem::replace(&mut chunk, rest), peak, at)) {
+                #[cfg(feature = "speaker-aec")]
+                let paired = refs.drain(..MIC_CHUNK).collect();
+                #[cfg(not(feature = "speaker-aec"))]
+                let paired = Vec::new();
+                match out.try_send(Mic::Samples(std::mem::replace(&mut chunk, rest), peak, at, paired)) {
                     Ok(()) | Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => return,
                 }
             }
         }
     });
+}
+
+#[cfg(any(feature = "speaker-aec", test))]
+fn split_capture(input: &[u8], mic: &mut Vec<u8>, reference: &mut Vec<i16>) {
+    for pair in input.chunks_exact(4) {
+        mic.extend_from_slice(&pair[..2]);
+        reference.push(i16::from_le_bytes([pair[2], pair[3]]));
+    }
 }
 
 /// G.711 µ-law: 16 kHz speech in 8 bits a sample, half the bytes, fine for recognition.
@@ -237,6 +258,16 @@ impl Gate {
         self.held = None;
         self.hangover = 0;
         self.over = 0;
+    }
+
+    /// Flush buffered pre-roll / held chunks as a 16 kHz sample count and clear
+    /// stale hangover before bypassing the Gate during direct-UDP speaker playback,
+    /// preserving the Mac's sample clock without replaying stale pre-speaking audio.
+    pub fn flush_buffers_samples(&mut self) -> u32 {
+        let bytes: usize = self.preroll.iter().map(|c| c.len()).sum::<usize>()
+            + self.held.as_ref().map_or(0, |h| h.len());
+        self.reset_buffers();
+        (bytes / 2) as u32
     }
 
     /// The coupling at a volume step: learned there, or scaled from the
@@ -644,6 +675,22 @@ fn open_audio() -> Option<File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paired_capture_preserves_mic_and_signed_reference() {
+        let (mut mic, mut reference) = (Vec::new(), Vec::new());
+        super::split_capture(&[1, 2, 255, 255], &mut mic, &mut reference);
+        super::split_capture(&[3, 4, 0, 128, 5, 6, 1, 0], &mut mic, &mut reference);
+        assert_eq!(mic, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(reference, [-1, -32768, 1]);
+    }
+    #[test]
+    fn direct_playback_flush_accounts_for_buffered_samples_once() {
+        let mut gate = Gate::default();
+        gate.preroll.push_back(chunk(20));
+        gate.held = Some(chunk(40));
+        assert_eq!(gate.flush_buffers_samples(), 2 * MIC_CHUNK as u32);
+        assert_eq!(gate.flush_buffers_samples(), 0);
+    }
     #[test]
     fn mulaw_known_values() {
         let enc = |v: i16| super::mulaw(&v.to_le_bytes())[0];
