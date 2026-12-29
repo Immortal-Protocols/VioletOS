@@ -1066,6 +1066,10 @@ fn paired_bundle_stream_over_program_limit_keeps_prior_until_verified_finish() {
     assert_eq!(store.push_bundle_finish_verified(&mut w.rt.fs, &mut Io, "game", raw.len() as u32, [0;32], 0), Err("download changed"));
     assert_eq!(app(&w, "game"), Some(prior.clone()));
     for (i, bytes) in raw.chunks(14336).enumerate() { part(&mut w, &mut store, i * 14336, bytes); }
+    assert_eq!(store.push_bundle_finish_verified(&mut w.rt.fs, &mut Io, "game", raw.len() as u32, crate::open::sha256(&raw), 0), Err(appstore::REVIEW_PENDING));
+    assert_eq!(app(&w, "game"), Some(prior));
+    assert_eq!(store.review.as_ref().unwrap().reason, "Adds audio-out");
+    store.review.as_mut().unwrap().answer = Some(true);
     assert_eq!(store.push_bundle_finish_verified(&mut w.rt.fs, &mut Io, "game", raw.len() as u32, crate::open::sha256(&raw), 0), Ok(()));
     assert_eq!(w.rt.fs.resolve_app_entry("/apps/game"), Some("/apps/game/bin/game"));
     let backing = *w.rt.fs.bundle_file("/apps/game/bin/game").unwrap();
@@ -1101,4 +1105,70 @@ fn paired_bundle_stream_does_not_downgrade_a_protected_release() {
     store.abort_bundle_upload("game");
     assert_eq!(app(&w,"game"),Some(prior));
     assert_eq!(store.entries.iter().find(|e|e.name=="game").unwrap().protected,Some(protected));
+}
+
+#[test]
+fn github_binding_survives_reboot_and_only_the_exact_manifest_change_can_commit() {
+    use crate::open::{bundle, sha256};
+    use appstore::{Origin, REVIEW_PENDING};
+    fn push(w: &mut World, store: &mut Store, data: &[u8], owner: u64, repo: u64) -> Result<(), &'static str> {
+        store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, data, 1)?;
+        store.finish_github(&mut w.rt.fs, &mut Io, "demo", data.len() as u32, sha256(data), owner, repo, sha256(data), 1)
+    }
+    let mut w = phone();
+    let old = bundle::encode("bin/demo", "caps: net", &[("bin/demo", 0o755, b"old")]).unwrap();
+    let next = bundle::encode("bin/demo", "caps: net, mic # camera\\ncaps: net", &[("bin/demo", 0o755, b"new")]).unwrap();
+    assert!(Io.write(8, &old) && Io.write(0, &untagged(1, &[("demo", 8, &old)])) && Io.flush());
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    *w.rt.fs.writable("/data/demo.save", true, true, 0).unwrap() = b"score=23".to_vec();
+    assert_eq!(push(&mut w, &mut store, &next, 12, 34), Err(REVIEW_PENDING));
+    assert_eq!(store.review.as_ref().unwrap().reason, "Bind to GitHub owner 12 repo 34. Adds mic");
+    store.review.as_mut().unwrap().answer = Some(false);
+    assert_eq!(push(&mut w, &mut store, &next, 12, 34), Err("install approval denied"));
+    assert_eq!(app(&w, "demo"), Some(b"old".to_vec()));
+    assert_eq!(w.rt.fs.contents("/data/demo.save"), Some(b"score=23".as_slice()));
+    assert_eq!(store.entries[0].origin, Origin::Legacy);
+    assert_eq!(push(&mut w, &mut store, &next, 12, 34), Err(REVIEW_PENDING));
+    store.review.as_mut().unwrap().answer = Some(true);
+    assert!(push(&mut w, &mut store, &old, 12, 34).is_err());
+    assert!(push(&mut w, &mut store, &next, 13, 34).is_err());
+    push(&mut w, &mut store, &next, 12, 34).unwrap();
+    assert_eq!(app(&w, "demo"), Some(b"new".to_vec()));
+    assert_eq!(w.rt.fs.contents("/data/demo.save"), Some(b"score=23".as_slice()));
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(store.entries[0].origin, Origin::Github { owner: 12, repo: 34 });
+    for (owner, repo) in [(12,35), (15,34), (0,34)] {
+        assert!(push(&mut w, &mut store, &next, owner, repo).is_err());
+    }
+    assert!(store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut old.clone()).is_err());
+    push(&mut w, &mut store, &next, 12, 34).unwrap();
+    push(&mut w, &mut store, &old, 12, 34).unwrap();
+    assert_eq!(push(&mut w, &mut store, &next, 12, 34), Err(REVIEW_PENDING));
+    assert_eq!(store.review.as_ref().unwrap().reason, "Adds mic");
+    assert_eq!(app(&w, "demo"), Some(b"old".to_vec()));
+}
+
+#[test]
+fn local_origin_survives_restart_and_usb_cannot_skip_growth_approval() {
+    use crate::open::{bundle, sha256};
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "demo", b"local");
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 3);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(store.entries[0].origin, appstore::Origin::Local);
+    let raw = bundle::encode("bin/demo", "caps: camera", &[("bin/demo", 0o755, b"local2")]).unwrap();
+    let size = raw.len() as u32;
+    store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &raw, 0).unwrap();
+    assert_eq!(store.finish_github(&mut w.rt.fs, &mut Io, "demo", size, sha256(&raw), 1, 2, sha256(&raw), 0),
+        Err("different install origin, remove first"));
+    store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &raw, 0).unwrap();
+    assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", size, &[], 0), Err(appstore::REVIEW_PENDING));
+    assert_eq!(store.review.as_ref().unwrap().reason, "Adds camera");
+    store.review.as_mut().unwrap().answer = Some(true);
+    assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", size, &[], 0), Ok(true));
+    assert_eq!(app(&w, "demo"), Some(b"local2".to_vec()));
 }

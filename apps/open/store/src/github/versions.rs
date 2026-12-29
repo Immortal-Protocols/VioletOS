@@ -205,10 +205,60 @@ pub(super) fn install_policy(pkg: &str, asset: &ReleaseAsset) -> Result<InstallP
     parse_policy(&bytes, pkg, digest)
 }
 
+/// The image Store is the installer's HTTPS resolver. Catalogue data,
+/// receipts and URL input are hints only. Resolve every release again using
+/// GitHub's numeric route and check ownership on both sides of the lookup.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) struct Publisher {
+    pub owner: u64,
+    pub repo: u64,
+}
+
+fn identity(repo: &str, repository: &json::Val) -> Result<Publisher, String> {
+    let repository_id = repository.get("id").and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing repository identity")?;
+    let owner = repository.get("owner").and_then(|o| o.get("id")).and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing publisher identity")?;
+    if !repository.get("full_name").and_then(json::Val::as_str).is_some_and(|name| name.eq_ignore_ascii_case(repo)) {
+        return Err("Repository identity changed".into());
+    }
+    if owner >= 1 << 53 || repository_id >= 1 << 53 { return Err("Inexact GitHub identity".into()); }
+    Ok(Publisher { owner, repo: repository_id })
+}
+
+pub(super) fn publisher(repo: &str) -> Result<Publisher, String> {
+    identity(repo, &github_json(&format!("https://api.github.com/repos/{repo}"))?)
+}
+
+fn check_release(release: &json::Val, asset: &ReleaseAsset) -> Result<u64, String> {
+    if asset.digest.is_none() || asset.tag.is_none() || release.get("tag_name").and_then(json::Val::as_str) != asset.tag.as_deref()
+        || release.get("draft") != Some(&json::Val::Bool(false))
+        || release.get("prerelease") != Some(&json::Val::Bool(false)) {
+        return Err("Expected a stable release with a published SHA-256".into());
+    }
+    let matches = release.get("assets").and_then(json::Val::as_arr).is_some_and(|assets| assets.iter().any(|a| {
+        a.get("name").and_then(json::Val::as_str) == Some(asset.name.as_str())
+            && a.get("browser_download_url").and_then(json::Val::as_str) == Some(asset.url.as_str())
+            && a.get("size").and_then(json::Val::as_u64) == Some(asset.size)
+            && asset_digest(a.get("digest")).is_ok_and(|d| d == asset.digest)
+    }));
+    if !matches || policy_asset(release)? != asset.policy {
+        return Err("Release artifact or policy changed".into());
+    }
+    release.get("id").and_then(json::Val::as_u64).filter(|&id| id != 0 && id < 1 << 53)
+        .ok_or_else(|| "Missing release identity".into())
+}
+
+pub(super) fn verify_release(repo: &str, origin: Publisher, asset: &ReleaseAsset) -> Result<u64, String> {
+    let tag = asset.tag.as_deref().filter(|s| safe_tag(s)).ok_or("Missing release tag")?;
+    let release = github_json(&format!("https://api.github.com/repositories/{}/releases/tags/{}", origin.repo, escaped_ref(tag)))?;
+    let id = check_release(&release, asset)?;
+    if publisher(repo)? != origin { return Err("Repository ownership changed".into()); }
+    Ok(id)
+}
+
 /// Resolve protected provenance from GitHub directly. The artifact, exact
 /// tag commit and the publisher/repository identities all come from its API.
 /// A repository transfer to a different publisher cannot inherit the account.
-pub(super) fn protected_release(repo: &str, asset: &ReleaseAsset, commit: &str, slots: &[String]) -> Result<String, String> {
+pub(super) fn protected_release(origin: Publisher, release_id: u64, repo: &str, asset: &ReleaseAsset, commit: &str, slots: &[String]) -> Result<String, String> {
     if asset.kind != AssetKind::Vbdl || asset.digest.is_none() || !is_commit(commit) {
         return Err("Protected installs require an exact native bundle release".into());
     }
@@ -219,29 +269,8 @@ pub(super) fn protected_release(repo: &str, asset: &ReleaseAsset, commit: &str, 
         || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u32>().is_err()) {
         return Err("Protected installs require a numeric major.minor.patch version".into());
     }
-    let repository = github_json(&format!("https://api.github.com/repos/{repo}"))?;
-    let repository_id = repository.get("id").and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing repository identity")?;
-    let owner = repository.get("owner").and_then(|o| o.get("id")).and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing publisher identity")?;
-    if !repository.get("full_name").and_then(json::Val::as_str).is_some_and(|name| name.eq_ignore_ascii_case(repo)) {
-        return Err("Repository identity changed".into());
-    }
-    let release = github_json(&format!("https://api.github.com/repos/{repo}/releases/tags/{}", escaped_ref(tag)))?;
-    let release_id = release.get("id").and_then(json::Val::as_u64).filter(|id| *id != 0).ok_or("Missing release identity")?;
-    if release.get("tag_name").and_then(json::Val::as_str) != Some(tag)
-        || release.get("draft") == Some(&json::Val::Bool(true))
-        || release.get("prerelease") == Some(&json::Val::Bool(true))
-        || resolve_ref(repo, "tags", tag)? != commit {
-        return Err("Protected release tag changed or is not stable".into());
-    }
-    let matches = release.get("assets").and_then(json::Val::as_arr).is_some_and(|assets| assets.iter().any(|a| {
-        a.get("name").and_then(json::Val::as_str) == Some(asset.name.as_str())
-            && a.get("browser_download_url").and_then(json::Val::as_str) == Some(asset.url.as_str())
-            && a.get("size").and_then(json::Val::as_u64) == Some(asset.size)
-            && asset_digest(a.get("digest")).is_ok_and(|d| d == asset.digest)
-    }));
-    if !matches || policy_asset(&release)? != asset.policy {
-        return Err("Protected release artifact or policy changed".into());
-    }
+    if resolve_ref(repo, "tags", tag)? != commit { return Err("Protected release tag changed".into()); }
+    let Publisher { owner, repo: repository_id } = origin;
     Ok(format!("{owner} {repository_id} {release_id} {version} {commit} {}", slots.join(",")))
 }
 
@@ -597,6 +626,22 @@ pub(super) fn save_receipt(pkg: &str, receipt: &Receipt) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_identity_and_release_must_match_the_actual_asset() {
+        let repo = json::parse(br#"{"id":11,"owner":{"id":9},"full_name":"new/demo"}"#).unwrap();
+        assert_eq!(identity("New/demo", &repo), Ok(Publisher { owner: 9, repo: 11 }));
+        assert!(identity("old/demo", &repo).is_err());
+        let release = json::parse(format!(r#"{{"draft":false,"prerelease":false,"tag_name":"v1","id":22,
+            "assets":[{{"name":"demo.elf","size":10,"browser_download_url":"https://github.com/new/demo/releases/download/v1/demo.elf",
+            "digest":"sha256:{}"}}]}}"#, "a".repeat(64)).as_bytes()).unwrap();
+        let mut asset = pick_asset_in_release(&release, "demo", TargetArch::Aarch64).unwrap().unwrap();
+        assert_eq!(check_release(&release, &asset), Ok(22));
+        asset.digest = Some("b".repeat(64));
+        assert!(check_release(&release, &asset).is_err());
+        asset.digest = None;
+        assert!(check_release(&release, &asset).is_err());
+    }
 
     #[test]
     fn browsable_versions_require_published_digest_and_valid_tag() {

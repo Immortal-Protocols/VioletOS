@@ -52,6 +52,21 @@ enum VoiceAction {
 mod voice_header;
 use voice_header::VoiceUi;
 
+// Distinct from first-use, system, pairing and credential answers.
+const INSTALL_PID: u32 = 0x7fff_fffb;
+
+fn install_words(pid: u32, reason: &str) -> bool {
+    if reason.len() > 160 || call(Message::new(EXECUTE, SCREEN_PROMPT_WHY, 0).with_arg(pid)).op != OK {
+        return false;
+    }
+    for (i, part) in reason.as_bytes().chunks(32).enumerate() {
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, i as u32 + 1).with_arg(pid);
+        m.data[..part.len()].copy_from_slice(part);
+        if call(m).op != OK { return false; }
+    }
+    true
+}
+
 struct ReleasePrompt {
     pid: u32,
     until: u64,
@@ -80,6 +95,7 @@ struct State {
     /// Pending Display prompt for screen sharing: (pid, owner, one_shot).
     screen_prompt: Option<(u32, String, bool)>,
     release_prompt: Option<ReleasePrompt>,
+    install_gone: bool,
     /// Recent user denial on a screen-share prompt for `pid` (consumed once by caller).
     screen_denied: Option<u32>,
     /// What the last SYNC said, to send another when it changes.
@@ -160,6 +176,7 @@ fn st() -> &'static mut State {
             screen_share: None,
             screen_prompt: None,
             release_prompt: None,
+            install_gone: false,
             screen_denied: None,
             told: [u32::MAX; 10],
             answered: false,
@@ -208,6 +225,7 @@ pub(super) fn call(m: Message) -> Message {
         if gone != 0 {
             // A withdrawn question has no answer to save in /data/.grants.
             let s = st();
+            if gone == INSTALL_PID { s.install_gone = true; }
             if s.asked.is_some_and(|(pid, _)| pid == gone) {
                 s.asked = None;
                 s.consent.cancel(gone);
@@ -861,6 +879,7 @@ impl Runtime {
             st().screen_share = None;
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
         }
+        self.install_prompt(now);
         self.ui_prompt();
         #[cfg(not(target_arch = "aarch64"))]
         bt_prompt();
@@ -1006,6 +1025,30 @@ impl Runtime {
         }
     }
 
+    // USB, Agent and Store all reach this same question. USB may stage
+    // bytes, but injected touches must never confirm a replacement.
+    fn install_prompt(&mut self, now: u64) {
+        let gone = core::mem::take(&mut st().install_gone);
+        if self.store.review_stale(now) {
+            if self.store.review.take().is_some_and(|r| r.shown && r.answer.is_none()) {
+                call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(INSTALL_PID));
+            }
+            return;
+        }
+        let Some(r) = self.store.review.as_mut() else { return };
+        let blocked = !self.focused || self.power.asleep || locked() || !opened() || cable_touched(now);
+        if r.shown {
+            if gone || blocked {
+                if r.answer.is_none() { call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(INSTALL_PID)); }
+                r.answer = Some(false);
+            }
+        } else if !blocked && !covers() && st().asked.is_none() && st().release_prompt.is_none() {
+            let mut m = Message::new(EXECUTE, SCREEN_PROMPT, CAP_INSTALL_CHANGE).with_arg(INSTALL_PID);
+            put_title(&mut m, &r.name);
+            r.shown = install_words(INSTALL_PID, &r.reason) && call(m).op == OK;
+        }
+    }
+
     /// The prompt Display shows is the one Consent has up (or none).
     fn ui_prompt(&mut self) {
         let want = st().consent.prompt.as_ref().map(|p| (p.pid, p.cap.display_word()));
@@ -1098,6 +1141,10 @@ impl Runtime {
             let valid = st().front == answered && !locked() && opened() && !st().asleep && !credential_cable();
             if let Some(p) = st().release_prompt.as_mut().filter(|p| p.pid == answered) {
                 p.answer = Some(valid && events & EV_ALLOW != 0);
+            }
+        } else if events & EV_ANSWER != 0 && answered == INSTALL_PID {
+            if let Some(r) = self.store.review.as_mut().filter(|r| r.shown && r.answer.is_none() && now < r.until) {
+                r.answer = Some(events & EV_ALLOW != 0 && !locked() && opened() && !cable_touched(now));
             }
         } else if bt_answered {
         } else if events & EV_ANSWER != 0 && answered == sysui::SystemAsk::PID {
@@ -1430,6 +1477,7 @@ impl Runtime {
             return Err("credential migration busy");
         }
         let mut m = Message::new(EXECUTE, SCREEN_PROMPT, CAP_CREDENTIAL_MIGRATION).with_arg(pid);
+        if !install_words(pid, &candidate.additions) { return Err("credential migration busy"); }
         put_title(&mut m, candidate.name());
         if call(m).op != OK { return Err("credential migration busy"); }
         st().release_prompt = Some(ReleasePrompt { pid, until: now.saturating_add(120_000_000_000), candidate: candidate.clone(), answer: None });

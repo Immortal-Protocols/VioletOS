@@ -889,6 +889,7 @@ pub const EV_AGENT_AWAY: u32 = 2048;
 pub const EV_SCREEN_REVOKED: u32 = 4096;
 /// Consent answer belonging to a protected app update, never an ordinary grant.
 pub const EV_CREDENTIAL_MIGRATION: u32 = 1 << 15;
+pub const CAP_INSTALL_CHANGE: u32 = 1 << 24;
 pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
 /// Voice glow state flags in SCREEN_SYNC request tail[4], and what else is told in that byte.
 pub const VOICE_ACTIVE: u8 = 1;

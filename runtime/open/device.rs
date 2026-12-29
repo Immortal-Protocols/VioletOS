@@ -4426,6 +4426,33 @@ impl Runtime {
                 self.finish_app_change(name, false);
                 Ok(())
             }
+            Some(".github-end") => {
+                // Only the immutable image resolver may attest to GitHub API
+                // responses. Agent, USB and development overlays stay local.
+                if !self.apps[i].as_ref().is_some_and(|app| app.path == super::STORE_APP
+                    && !app.new_hash && !self.fs.from_layer(&app.path)) {
+                    return Err("GitHub install requires the image Store");
+                }
+                let (Some(name), Some(len), Some(hash), Some(owner), Some(repo), Some(asset)) =
+                    (words.next(), words.next(), words.next(), words.next(), words.next(), words.next())
+                    else { return Err("bad arguments"); };
+                self.check_install_name(name, super::appstore::NEW_NAME)?;
+                match (words.next(), words.next()) {
+                    (Some("new"), None) if self.store.entries.iter().any(|e| e.name == name) => return Err("remove existing version first"),
+                    (Some("new") | None, None) => {}
+                    _ => return Err("bad arguments"),
+                }
+                if self.store.review.as_ref().is_some_and(|r| r.name == name && r.answer.is_none()) {
+                    return Err(super::appstore::REVIEW_PENDING);
+                }
+                self.store.finish_github(self.fs.local_mut(), &mut super::data::AppWindow, name,
+                    len.parse().map_err(|_| "invalid length")?,
+                    super::appstore::parse_hex32(hash).ok_or("bad bundle digest")?,
+                    owner.parse().map_err(|_| "invalid publisher")?, repo.parse().map_err(|_| "invalid repository")?,
+                    super::appstore::parse_hex32(asset).ok_or("bad asset digest")?, now)?;
+                self.finish_app_change(name, false);
+                Ok(())
+            }
             Some(".bundle-end") => {
                 let (Some(name), Some(len_s), Some(digest)) = (words.next(), words.next(), words.next()) else {
                     return Err("bad arguments");

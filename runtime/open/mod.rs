@@ -2485,6 +2485,12 @@ impl Runtime {
                         return (true, true);
                     }
                     Err(why) => {
+                        // A RAM shadow must never bypass the persistent install gate.
+                        if !self.store.writable() || self.store.entries.iter().any(|e| e.name == name)
+                            || bundle::is_bundle(&bytes) {
+                            log!("install {} refused ({})", name, why);
+                            return (false, false);
+                        }
                         log!("store persist {} fell back to RAM ({})", path, why);
                         if let Some(f) = self.fs.writable(&staged, true, true, now) {
                             *f = bytes;
