@@ -14,18 +14,7 @@ pub struct Glance {
 pub struct Local {
     pub hour: u32,
     pub minute: u32,
-    pub weekday: usize, // 0 = Monday
-    pub month: usize,   // 1..=12
     pub day: u32,
-}
-
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-
-impl Local {
-    pub fn date(&self) -> String {
-        format!("{} {}, {}", MONTHS[self.month - 1], self.day, DAYS[self.weekday])
-    }
 }
 
 /// Days since 1970-01-01 to (year, month, day) (Howard Hinnant's algorithm).
@@ -56,12 +45,10 @@ impl Glance {
         let t = self.utc? + self.at.elapsed().as_secs() as i64 + self.offset;
         let days = t.div_euclid(86_400);
         let secs = t.rem_euclid(86_400);
-        let (_, month, day) = civil(days);
+        let (_, _, day) = civil(days);
         Some(Local {
             hour: (secs / 3600) as u32,
             minute: (secs / 60 % 60) as u32,
-            weekday: (days + 3).rem_euclid(7) as usize, // 1970-01-01 was a Thursday
-            month: month as usize,
             day,
         })
     }
@@ -108,7 +95,6 @@ mod tests {
         let t = parse_http_date("Tue, 24 Nov 2026 02:47:33 GMT").unwrap();
         let g = Glance { utc: Some(t), offset: parse_offset("18:47:32-0800"), at: Instant::now(), city: String::new() };
         let l = g.now().unwrap();
-        assert_eq!((l.hour, l.minute), (18, 47));
-        assert_eq!(l.date(), "Nov 23, Mon");
+        assert_eq!((l.day, l.hour, l.minute), (23, 18, 47));
     }
 }

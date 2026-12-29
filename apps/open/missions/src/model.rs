@@ -18,23 +18,6 @@ impl Category {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Category::App => "APP",
-            Category::Os => "OS",
-            Category::Security => "SEC",
-        }
-    }
-
-    pub fn eyebrow(self) -> &'static str {
-        match self {
-            Category::App => "APP",
-            Category::Os => "OS",
-            Category::Security => "SECURITY",
-        }
-    }
-
     pub fn key(self) -> &'static str {
         match self {
             Category::App => "app",
@@ -70,15 +53,6 @@ impl Tier {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Tier::Small => "Small",
-            Tier::Medium => "Med",
-            Tier::Boss => "Boss",
-        }
-    }
-
     pub fn key(self) -> &'static str {
         match self {
             Tier::Small => "small",
@@ -94,28 +68,6 @@ impl Tier {
             "boss" | "tier:boss" => Some(Tier::Boss),
             _ => None,
         }
-    }
-}
-
-/// Issue open/closed state.
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum MissionState {
-    Open,
-    Closed,
-}
-
-#[allow(dead_code)]
-impl MissionState {
-    pub fn label(self) -> &'static str {
-        match self {
-            MissionState::Open => "Open",
-            MissionState::Closed => "Done",
-        }
-    }
-
-    pub fn is_closed(self) -> bool {
-        matches!(self, MissionState::Closed)
     }
 }
 
@@ -136,17 +88,6 @@ pub struct Mission {
     pub hints: Vec<String>,
     pub url: String,
     pub updated_at: String,
-}
-
-impl Mission {
-    #[allow(dead_code)]
-    pub fn state(&self) -> MissionState {
-        if self.closed {
-            MissionState::Closed
-        } else {
-            MissionState::Open
-        }
-    }
 }
 
 /// A GitHub contributor on the VioletOS Leaderboard (zero-account, keyed by GitHub `@handle`).
