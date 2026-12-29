@@ -327,16 +327,51 @@ impl Report {
     }
 }
 
+/// The phone runs from its battery with the cable in (the charger's input at
+/// high impedance), so that its draw can be measured over that cable: for a
+/// bounded time, never on a low battery, and ended by the charger's own 40 s
+/// watchdog should Power stop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct OnBattery {
+    seen: u32,
+    until: u64,
+}
+
+/// The longest one request lasts, and the charge (percent) below which none does.
+pub const ON_BATTERY_MAX_S: u32 = 7200;
+pub const ON_BATTERY_MIN_PERCENT: i32 = 20;
+
+impl OnBattery {
+    pub const fn new() -> Self {
+        Self { seen: 0, until: 0 }
+    }
+    /// `ask`: a count in the high half that is new for each request, and the
+    /// seconds asked for (0 ends one). The seconds left, 0 when there is none.
+    pub fn left(&mut self, ask: u32, percent: i32, now: u64) -> u32 {
+        if ask != self.seen {
+            self.seen = ask;
+            let s = (ask & 0xffff).min(ON_BATTERY_MAX_S);
+            self.until = if s == 0 { 0 } else { now + u64::from(s) * 1000 };
+        }
+        if percent < ON_BATTERY_MIN_PERCENT {
+            self.until = 0;
+        }
+        (self.until.saturating_sub(now)).div_ceil(1000) as u32
+    }
+}
+
 /// Managed registers `(reg, mask, value)` for a tick.
-fn wanted(chip: Chip, enable: bool, input_ma: u32, ichg: u8, warm_v: bool) -> [(u8, u8, u8); 7] {
+fn wanted(chip: Chip, enable: bool, input_ma: u32, ichg: u8, warm_v: bool, hiz: bool) -> [(u8, u8, u8); 7] {
+    // EN_HIZ, bit 7 of the input register on both families.
+    let hiz = u8::from(hiz) << 7;
     match chip.family() {
         Family::Sgm25601 => {
             let iindpm = ((input_ma.clamp(100, 3200) - 100) / 100) as u8;
             let vreg = if warm_v { SGM_VREG_WARM_CODE } else { SGM_VREG_CODE };
             let vindpm = (OVP_6V5 << 6) | (((VINDPM_MV - 3900) / 100) as u8);
             [
-                // EN_HIZ=0, IINDPM 4:0
-                (SGM_REG_INPUT, 0x80 | 0x1f, iindpm),
+                // EN_HIZ, IINDPM 4:0
+                (SGM_REG_INPUT, 0x80 | 0x1f, hiz | iindpm),
                 // OTG=0, CHG_CONFIG=enable
                 (SGM_REG_CONTROL, 0x20 | 0x10, if enable { 0x10 } else { 0 }),
                 // ICHG 5:0
@@ -356,8 +391,8 @@ fn wanted(chip: Chip, enable: bool, input_ma: u32, ichg: u8, warm_v: bool) -> [(
             let vreg = if warm_v { BQ_VREG_WARM_CODE } else { BQ_VREG_CODE };
             let vindpm = 0x80 | (((VINDPM_MV - 2600) / 100) as u8);
             [
-                // EN_HIZ=0, EN_ILIM=0 (use I2C IINLIM), IINLIM 5:0
-                (BQ_REG_INPUT, 0xff, iinlim),
+                // EN_HIZ, EN_ILIM=0 (use I2C IINLIM), IINLIM 5:0
+                (BQ_REG_INPUT, 0xff, hiz | iinlim),
                 // OTG_CONFIG=0, CHG_CONFIG=enable
                 (BQ_REG_CONTROL, 0x20 | 0x10, if enable { 0x10 } else { 0 }),
                 // ICHG 6:0
@@ -396,6 +431,7 @@ pub struct Charger {
     typec_ma: u32,
     plugged_since: Option<u64>,
     host: bool,
+    hiz: bool,
     zone: Option<TempZone>,
     last: Report,
 }
@@ -411,6 +447,7 @@ impl Charger {
             typec_ma: 0,
             plugged_since: None,
             host: false,
+            hiz: false,
             zone: None,
             last: Report {
                 state: STATE_NONE,
@@ -430,6 +467,11 @@ impl Charger {
 
     pub fn usb_host(&mut self, configured: bool) {
         self.host = configured;
+    }
+
+    /// The input at high impedance: the phone runs from its battery (`OnBattery`).
+    pub fn on_battery(&mut self, on: bool) {
+        self.hiz = on;
     }
 
     /// Raw `(addr << 8) | id_reg` of the detected charger, or 0 if none found.
@@ -616,7 +658,7 @@ impl Charger {
         };
 
         let mut ok = true;
-        for (reg, mask, value) in wanted(chip, limits.is_some(), r.input_ma, ichg_code, warm_v) {
+        for (reg, mask, value) in wanted(chip, limits.is_some(), r.input_ma, ichg_code, warm_v, self.hiz) {
             ok &= self.keep(bus, addr, reg, mask, value);
         }
         // Kick the 40 s hardware watchdog (WD_RST bit 6 on both families; self-clears to 0).
@@ -681,6 +723,30 @@ pub fn source_name(source: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The input goes to high impedance for as long as asked, on either family, and comes
+    /// back by itself, on a low battery, or when told.
+    #[test]
+    fn on_battery_is_bounded_and_ends_by_itself() {
+        let mut o = OnBattery::new();
+        assert_eq!(o.left(0, 80, 5_000), 0, "nothing asked");
+        assert_eq!(o.left(1 << 16 | 60, 80, 5_000), 60);
+        assert_eq!(o.left(1 << 16 | 60, 80, 64_500), 1);
+        assert_eq!(o.left(1 << 16 | 60, 80, 65_000), 0);
+        assert_eq!(o.left(1 << 16 | 60, 80, 99_000), 0, "the same ask is not a new one");
+        assert_eq!(o.left(2 << 16 | 0xffff, 80, 100_000), ON_BATTERY_MAX_S);
+        assert_eq!(o.left(2 << 16 | 0xffff, 19, 101_000), 0, "a low battery");
+        assert_eq!(o.left(2 << 16 | 0xffff, 80, 102_000), 0, "and not again when it reads higher");
+        assert_eq!((o.left(3 << 16 | 60, 80, 0), o.left(4 << 16, 80, 1)), (60, 0), "told to end");
+        for (mut b, reg) in [(FakeBus::sgm41542(), SGM_REG_INPUT), (FakeBus::bq25890(), BQ_REG_INPUT)] {
+            let mut c = Charger::new();
+            for (n, on) in [false, true, true, false].into_iter().enumerate() {
+                c.on_battery(on);
+                c.tick(&mut b, &FOGONA_CANDIDATES, Some(25_000), n as u64 * 1000);
+                assert_eq!(b.regs[reg as usize] >> 7 == 1, on, "{n}");
+            }
+        }
+    }
 
     struct FakeBus {
         addr: u8,

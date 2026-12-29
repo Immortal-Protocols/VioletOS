@@ -31,13 +31,14 @@ pub fn run() -> ! {
     let mut scan_ticket: Option<Ticket> = None;
     let mut usb_request = 0;
     let mut usb_poll = unsafe { ticks() };
-    #[cfg(not(moto_board))]
+    #[cfg(not(any(moto_board, power_never_asks)))]
     let mut power_poll = usb_poll;
     loop {
         // Ten times a second, so a key press is acted on within a tenth.
-        // Not on the handset: its Power never asks (no key or suspend there
-        // yet), and each query would have it sample the battery.
-        #[cfg(not(moto_board))]
+        // Not on the handsets: their Power never asks (no key or suspend
+        // there yet), and each query would have it sample the battery (on
+        // the Moto G Play its fuel gauge, over I2C, ten times a second).
+        #[cfg(not(any(moto_board, power_never_asks)))]
         if unsafe { ticks().wrapping_sub(power_poll) >= ticks_per_ms * 100 } {
             power_poll = unsafe { ticks() };
             if let Some(command) = power_wants(&request(GET, POWER, POWER_INFO)) {

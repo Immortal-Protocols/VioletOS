@@ -3488,6 +3488,16 @@ class FogonaExtractor:
             if index in self.tk_attached or index >= self.env.get("TK_CLIENTS", 27):
                 raise ExprError("GPU timekeeper index is unavailable")
             self._run_tk_attach(self.env["GPU"], self.gpu_timer_note, index)
+        # Fingerprint (past the kick bits) takes the USB Diagnostics index where no such process exists.
+        fp = self.env.get("FINGERPRINT")
+        if fp is not None and fp in self.present_procs:
+            config = re.sub(r"\s+", "", self.sources_pp["timekeeper_thread.h"])
+            if "tk_attach_client(FINGERPRINT,USB_DIAG,0)" not in config:
+                raise ExprError("Unknown Fingerprint timer attachment. Verify client index and rights.")
+            index = self.env["USB_DIAG"]
+            if index >= self.env.get("TK_CLIENTS", 27):
+                raise ExprError("Fingerprint timekeeper index is unavailable")
+            self._run_tk_attach(fp, None, index)
 
     def _run_wire(self) -> None:
         prev_file = self.current_file
@@ -3705,7 +3715,8 @@ class FogonaExtractor:
                     summary=(
                         f"timekeeper_thread.h enforces id < TK_CLIENTS ({self.env.get('TK_CLIENTS', 27)}); "
                         "the timer slot is normally the task id. GPU uses the reserved Sentinel slot "
-                        "when attached. PROCMGR, NET, FILES and FINGERPRINT have no timer slot."
+                        "when attached, and FINGERPRINT the USB Diagnostics slot (Fogona has no such "
+                        "process). PROCMGR, NET and FILES have no timer slot."
                     ),
                     source="system/supervisor/timekeeper_thread.h:196",
                 ),

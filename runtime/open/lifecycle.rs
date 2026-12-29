@@ -160,6 +160,18 @@ pub enum Pressure {
     Critical,
 }
 
+/// Whether the app at the front of the stack counts as in front
+/// (`Facts::front`): not while the screen is off. Nobody is looking at it
+/// then, so it is an app that left the screen at that moment (the caller
+/// stamps `left_ns` then): its grace period, then cached, then frozen like
+/// any other, unless it has a reason to run (audio, the agent, an upload) or
+/// holds a wake lock. Before, it ran for as long as the screen stayed off,
+/// its timers and redraws keeping the CPU awake all night. It is in front
+/// again, and thawed on the same pass, the moment the screen comes on.
+pub fn in_front(foreground: bool, asleep: bool) -> bool {
+    foreground && !asleep
+}
+
 pub fn next_state(f: &Facts, now: u64, p: Pressure) -> State {
     if f.front {
         return State::Foreground;

@@ -18,6 +18,9 @@ use crate::log;
 use crate::protocol::*;
 
 const KEY_POLL_NS: u64 = 40_000_000;
+/// How soon the loop looks for Power's answer with the screen off (awake,
+/// its next pass is at most 16 ms away).
+const KEY_ANSWER_NS: u64 = 8_000_000;
 
 #[derive(Default)]
 pub struct Power {
@@ -47,7 +50,10 @@ impl Runtime {
             {
                 down |= unsafe { (0x0950_0000 as *const u32).add(57).read_volatile() } == 1;
             }
-            match self.power.key.update(down, key.arg, now, !self.power.asleep) {
+            // The answer is of when it was asked for. Read after a pass that took long, by the time
+            // now a tap would count as held for all of that pass (a stall of 450 ms opened the agent).
+            let asked = self.power.polled_ns;
+            match self.power.key.update(down, key.arg, asked, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
                 // (9 Dec, the owner: "to close the agent you should just need to press the button again
                 // once: while the agent is on you can't put the phone out until you close the agent
@@ -74,6 +80,37 @@ impl Runtime {
         self.power.polled_ns = now;
         if super::key_ask().is_err() {
             self.power.quiet = true;
+        }
+    }
+
+    /// The screen is off and nothing that runs has anything going that a
+    /// person hears or waits for: no sound, microphone, camera or Bluetooth
+    /// open, no upload, no wake lock. Home, the agent and the top edge run on
+    /// with the screen off, each on short timeouts of its own, and the agent
+    /// always waits on a socket, which nothing signals: together they kept
+    /// this loop at 900 wake-ups a second all night.
+    pub(super) fn dozes(&self, now: u64) -> bool {
+        use super::device::Kind::*;
+        self.power.asleep
+            && !self.apps.iter().enumerate().any(|(i, app)| {
+                let Some(app) = app.as_ref().filter(|a| a.life.state != super::lifecycle::State::Frozen) else { return false };
+                super::powerctl::holds(app.pid, now)
+                    || app.fds.iter().flatten().any(|f| matches!(f.borrow().kind, Audio { .. } | Mic { revoked: false, .. } | Camera { .. } | Hci { .. } | Bluetooth { .. } | UsbSerial { .. }))
+                    || self.tx_stats.iter().flatten().any(|t| t.index == i && t.pid == app.pid && t.pending > 0)
+            })
+    }
+
+    /// When the loop must run next for the key (`next_wake`, while the
+    /// screen is off and its other polls are slow): soon for Power's answer
+    /// to the question that is out, else when the next one is due. Power
+    /// latches no press on the handsets, so a tap shorter than the time
+    /// between two readings is lost; and Audio reads the volume keys from
+    /// the same reading (targets/moto-g-play-2024/power.rs `key`).
+    pub(super) fn key_wake(&self, now: u64) -> u64 {
+        if super::key_pending() {
+            now + KEY_ANSWER_NS
+        } else {
+            self.power.polled_ns + if self.power.quiet { 2_000_000_000 } else { KEY_POLL_NS }
         }
     }
 
@@ -122,6 +159,11 @@ impl Runtime {
                 self.lifecycle(i, LIFECYCLE_FOCUS_LOST);
             }
         }
+        // The app in front left the screen now (lifecycle.rs `in_front`): its
+        // grace period starts here, not when it came to the front.
+        if let Some(app) = self.foreground.and_then(|i| self.apps[i].as_mut()) {
+            app.used_ns = sys::now_ns();
+        }
         // Off the screen before Runtime says so, so nothing is drawn after the blank.
         self.focused = false;
         super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);
@@ -134,6 +176,9 @@ impl Runtime {
     /// the app in front, or the lock screen over it.
     pub(super) fn screen_on(&mut self) {
         self.power.asleep = false;
+        // The app in front thaws on this pass; its other processes on the
+        // next, not at the lifecycle's next second.
+        self.life.last_ns = 0;
         trusted_ui::screen_on();
         // (its hours may have come or gone meanwhile: the first thing seen is as warm as it should be)
         self.night.again();

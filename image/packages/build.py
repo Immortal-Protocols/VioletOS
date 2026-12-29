@@ -627,6 +627,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
             *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
             *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage", "display") else []),
+            # The Moto G Play's Power never asks for sleep or wake (apps/launcher/process.rs).
+            *(["--cfg", "power_never_asks"] if target == "fogona" and name == "launcher" else []),
             *(["--cfg", "fogona_beam"] if target == "fogona" and name in ("open", "display")
               and env_snapshot.get("VIOLET_FOGONA_BEAM") == "1" else []),
             *(["--cfg", "band_over_app"] if name in ("open", "display") and (target == "fogona" or (target == "qemu" and env_snapshot.get("VIOLET_PHONE_BAND") == "1")) else []),

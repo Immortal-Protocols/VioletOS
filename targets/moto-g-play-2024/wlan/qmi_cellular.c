@@ -1494,6 +1494,7 @@ static struct {
     /* DMS state */
     struct QmiTxnWait dms_wait;
     uint8_t dms_ids_done;
+    uint8_t resting; /* the screen is off: fg_cell_qmi_set_rest */
     uint8_t dms_mode_known;
     uint8_t dms_we_onlined;
     uint8_t dms_last_target;
@@ -2609,6 +2610,26 @@ static void cell_expire_wait(struct QmiTxnWait *w, unsigned long now_ms, unsigne
         w->waiting = 0;
 }
 
+/* How long until the modem is asked again for something it was just asked for. Every question wakes
+ * it, and with the screen off nobody reads the answers: half a minute then, ten seconds while there
+ * is no service to lose. What the modem has not answered yet is still asked at its own pace. */
+static unsigned long cell_poll_ms(unsigned long awake_ms)
+{
+    if (!cell.resting) return awake_ms;
+    return cell.st.nas_registered == 1u ? 30000ul : 10000ul;
+}
+
+void fg_cell_qmi_set_rest(int rest)
+{
+    if (cell.resting == (rest != 0)) return;
+    cell.resting = (uint8_t)(rest != 0);
+    if (cell.resting) return;
+    /* Awake: everything shown is asked for now. (0 means "not set yet" for the mode's.) */
+    cell.nas_sig_ms = cell.nas_band_ms = cell.nas_srv_ms = 0;
+    cell.wds_rate_ms = cell.uim_status_ms = 0;
+    cell.dms_mode_ms = 1;
+}
+
 static void cell_tick_dms(unsigned long now_ms)
 {
     if (!cell.dms.up) return;
@@ -2616,7 +2637,7 @@ static void cell_tick_dms(unsigned long now_ms)
     if (cell.dms_wait.waiting || now_ms < cell.dms_retry_ms) return;
 
     if (cell.dms_mode_known && cell.dms_mode_ms == 0)
-        cell.dms_mode_ms = now_ms + (cell.st.dms_mode >= 2u ? 1500ul : 5000ul);
+        cell.dms_mode_ms = now_ms + cell_poll_ms(cell.st.dms_mode >= 2u ? 1500ul : 5000ul);
 
     unsigned len = 0;
     if (!cell.dms_ids_done) {
@@ -2663,7 +2684,7 @@ static void cell_tick_dms(unsigned long now_ms)
         cell.dms_retry_ms = now_ms + 2000ul;
     } else if (now_ms >= cell.dms_mode_ms) {
         len = qmi_dms_build_get_op_mode(cell.tx_buf, sizeof(cell.tx_buf), cell_alloc_txn());
-        cell.dms_mode_ms = now_ms + (cell.st.dms_mode >= 2u ? 1500ul : 5000ul);
+        cell.dms_mode_ms = now_ms + cell_poll_ms(cell.st.dms_mode >= 2u ? 1500ul : 5000ul);
     }
     if (len) cell_send(QMI_CLIENT_DMS, &cell.dms, &cell.dms_wait, cell.tx_buf, len, now_ms);
 }
@@ -2688,7 +2709,7 @@ static void cell_tick_uim(unsigned long now_ms)
             cell.uim_retry_ms = now_ms + 1500ul;
         } else {
             len = qmi_uim_build_get_card_status(cell.tx_buf, sizeof(cell.tx_buf), cell_alloc_txn());
-            cell.uim_status_ms = now_ms + (cell.st.sim_state == FG_SIM_ABSENT ? 2000ul : 1500ul);
+            cell.uim_status_ms = now_ms + cell_poll_ms(cell.st.sim_state == FG_SIM_ABSENT ? 2000ul : 1500ul);
             cell.uim_retry_ms = now_ms + 500ul;
         }
     } else if (!cell.uim_iccid_done && cell.st.sim_state != FG_SIM_ABSENT) {
@@ -2729,7 +2750,7 @@ static void cell_tick_uim(unsigned long now_ms)
                cell.st.sim_state != FG_SIM_PUK_OR_BLOCKED &&
                now_ms >= cell.uim_status_ms) {
         len = qmi_uim_build_get_card_status(cell.tx_buf, sizeof(cell.tx_buf), cell_alloc_txn());
-        cell.uim_status_ms = now_ms + (cell.st.sim_state == FG_SIM_ABSENT ? 2000ul : 1500ul);
+        cell.uim_status_ms = now_ms + cell_poll_ms(cell.st.sim_state == FG_SIM_ABSENT ? 2000ul : 1500ul);
         cell.uim_retry_ms = now_ms + 500ul;
     }
     if (len && !cell_send(QMI_CLIENT_UIM, &cell.uim, &cell.uim_wait, cell.tx_buf, len, now_ms))
@@ -2961,7 +2982,7 @@ static void cell_tick_nas(unsigned long now_ms)
         len = qmi_nas_build_get_signal_info(cell.tx_buf, sizeof(cell.tx_buf), cell_alloc_txn());
         if (len) {
             int ok = cell_send(QMI_CLIENT_NAS, &cell.nas, &cell.nas_wait, cell.tx_buf, len, now_ms);
-            cell.nas_sig_ms = now_ms + (ok ? 3000ul : 250ul);
+            cell.nas_sig_ms = now_ms + (ok ? cell_poll_ms(3000ul) : 250ul);
         }
         return;
     }
@@ -2970,7 +2991,7 @@ static void cell_tick_nas(unsigned long now_ms)
         len = qmi_nas_build_get_rf_band_info(cell.tx_buf, sizeof(cell.tx_buf), cell_alloc_txn());
         if (len) {
             int ok = cell_send(QMI_CLIENT_NAS, &cell.nas, &cell.nas_wait, cell.tx_buf, len, now_ms);
-            cell.nas_band_ms = now_ms + (ok ? 5000ul : 250ul);
+            cell.nas_band_ms = now_ms + (ok ? cell_poll_ms(5000ul) : 250ul);
         }
         return;
     }
@@ -2980,7 +3001,7 @@ static void cell_tick_nas(unsigned long now_ms)
         len = qmi_nas_build_get_serving_system(cell.tx_buf, sizeof(cell.tx_buf), cell_alloc_txn());
         if (len) {
             int ok = cell_send(QMI_CLIENT_NAS, &cell.nas, &cell.nas_wait, cell.tx_buf, len, now_ms);
-            cell.nas_srv_ms = now_ms + (ok ? srv_period : 250ul);
+            cell.nas_srv_ms = now_ms + (ok ? cell_poll_ms(srv_period) : 250ul);
         }
     }
 }
@@ -3027,7 +3048,7 @@ static void cell_tick_wds_one(struct WdsClientState *wc, unsigned long now_ms, i
                                              cell_alloc_txn());
         if (len) {
             wc->retry_ms = now_ms + 1000ul;
-            cell.wds_rate_ms = now_ms + 3000ul;
+            cell.wds_rate_ms = now_ms + cell_poll_ms(3000ul);
             cell_send(wc->local_port, &cell.wds, &wc->wait, cell.tx_buf, len, now_ms);
         }
         return;
@@ -3184,6 +3205,9 @@ static uint64_t cell_handoff_digest(void)
 void fg_cell_qmi_poll(void)
 {
     unsigned long now_ms = fg_modem_now_ms();
+#ifdef FOGONA_RADIO
+    fg_cell_qmi_set_rest(fg_radio_rest());
+#endif
     fg_cell_qmi_tick(now_ms);
 #ifdef FOGONA_RADIO
     uint64_t sig = cell_handoff_digest();

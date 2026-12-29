@@ -237,6 +237,16 @@ int ssc_encode_accel_stream_req(uint8_t *out, size_t cap, size_t *len,
                           SSC_MSGID_STD_SENSOR_CONFIG, cfg, sizeof(cfg));
 }
 
+/* Ends the stream this client (the port it is sent from) asked the sensor for. No payload. */
+int ssc_encode_stream_off_req(uint8_t *out, size_t cap, size_t *len,
+                              const struct ssc_suid *suid)
+{
+    static const uint8_t none[1];
+    if (!suid || (suid->low == 0 && suid->high == 0)) return SSC_E_ARG;
+    return enc_client_req(out, cap, len, suid->low, suid->high,
+                          SSC_MSGID_CLIENT_DISABLE, none, 0);
+}
+
 static int parse_suid_payload(struct rd payload, const char *dt, size_t dtl, struct ssc_suid *out)
 {
     struct rd s;
