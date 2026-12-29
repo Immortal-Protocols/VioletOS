@@ -146,27 +146,42 @@ impl Store {
         if reason.is_empty() {
             return Ok(());
         }
+        if reason.len() > 160 {
+            reason.truncate(157);
+            while !reason.is_char_boundary(reason.len()) {
+                reason.pop();
+            }
+            reason.push_str("...");
+        }
         let now = sys::now_ns();
         if let Some(r) = &self.review {
-            if r.generation != self.generation || now >= r.until {
-                return Err("install approval expired");
-            }
-            if r.name != e.name
-                || r.origin != e.origin
-                || r.artifact != e.artifact
-                || r.bundle != whole
-                || r.title != e.title
-                || r.reason != reason
-            {
-                return Err("another install approval pending");
-            }
-            let allow = r.answer.ok_or(REVIEW_PENDING)?;
-            self.review = None;
-            return if allow {
-                Ok(())
+            let stale = r.generation != self.generation || now >= r.until;
+            let same = r.name == e.name
+                && r.origin == e.origin
+                && r.artifact == e.artifact
+                && r.bundle == whole
+                && r.title == e.title
+                && r.reason == reason;
+            if stale {
+                self.review = None;
+                if same {
+                    return Err("install approval expired");
+                }
+            } else if !same {
+                if r.answer == Some(false) {
+                    self.review = None;
+                } else {
+                    return Err("another install approval pending");
+                }
             } else {
-                Err("install approval denied")
-            };
+                let allow = r.answer.ok_or(REVIEW_PENDING)?;
+                self.review = None;
+                return if allow {
+                    Ok(())
+                } else {
+                    Err("install approval denied")
+                };
+            }
         }
         self.review = Some(Review {
             name: e.name.clone(),

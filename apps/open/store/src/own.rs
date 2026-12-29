@@ -72,7 +72,7 @@ impl Front<'_> {
 
     /// It is in the store, for everybody to find.
     fn listed(app: &App) -> bool {
-        !app.repo.is_empty() && !app.since.is_empty()
+        !app.repo.is_empty() && (app.indexed || !app.since.is_empty())
     }
     /// Those the store asks GitHub about by itself: one's own, and what is on this phone of others'.
     pub(super) fn followed(&self) -> Vec<&App> {

@@ -4498,6 +4498,7 @@ impl Runtime {
         if first == Some(".bundle-abort") {
             if let Some(name) = words.next() {
                 self.cancel_protected_release(name);
+                self.cancel_install_review(name);
                 self.store.abort_bundle_upload(name);
             }
             let _ = self.fs.unlink(&chunk_path(&owner), false);
