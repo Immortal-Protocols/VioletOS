@@ -14,6 +14,7 @@ use violet::{
     faceplate::{
         self as fp,
         parts::{self, Tone, FULL, H, W},
+        list::{Height, List},
         spring::Glide,
         swipe::{Moved, Swipe},
         tokens::{self, gesture, layout, size, space},
@@ -528,84 +529,58 @@ fn build_feed_layout(query: &str, category: Option<Category>, state: &AppState) 
     }
 }
 
-enum BoardBlock {
-    Row { index: usize, handle: String, rect: RectF },
-    YouSlot { rect: RectF },
-    LoadingCard { title: String, subtitle: String, rect: RectF },
-    OfflineCard { title: String, message: String, card: RectF, retry: RectF },
-    EmptyCard { title: String, subtitle: String, rect: RectF },
-    FootNote { text: String, y: f32 },
+/// What stands in the leaderboard, one under the other. People go by their place in it: as they pass each other the list lies still.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BoardRow {
+    Person(usize),
+    You,
+    Loading,
+    Offline,
+    Empty,
+    FootNote,
 }
 
-struct BoardLayout {
-    blocks: Vec<BoardBlock>,
-    total_h: f32,
+/// Room over the "you?" row and over the note under it, more than between two rows.
+const YOU_TOP: f32 = 6.0;
+const NOTE_TOP: f32 = 4.0;
+/// Room over a card that stands there instead of people.
+const CARD_TOP: f32 = 12.0;
+const OFFLINE_CARD_H: f32 = 244.0;
+
+/// All that says which rows there are, and how high.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct BoardShape {
+    people: usize,
+    loading: bool,
+    offline: bool,
 }
 
-fn build_board_layout(state: &AppState) -> BoardLayout {
-    let mut blocks = Vec::new();
-    let x = layout::MARGIN;
-    let mut y = 0.0f32;
-
-    if state.contributors.is_empty() {
-        if state.board_loading {
-            blocks.push(BoardBlock::LoadingCard {
-                title: "Loading leaderboard…".into(),
-                subtitle: "Fetching GitHub contributors".into(),
-                rect: RectF { x, y: y + 12.0, w: FULL, h: 180.0 },
-            });
-            y += 200.0;
-        } else if let Some(err) = &state.board_error {
-            let card = RectF { x, y: y + 12.0, w: FULL, h: 244.0 };
-            let retry = RectF {
-                x: x + layout::PAD_LG,
-                y: card.y + card.h - layout::PAD_LG - 48.0,
-                w: FULL - 2.0 * layout::PAD_LG,
-                h: 48.0,
-            };
-            blocks.push(BoardBlock::OfflineCard {
-                title: "Offline".into(),
-                message: err.clone(),
-                card,
-                retry,
-            });
-            y = card.y + card.h + 16.0;
-        } else {
-            blocks.push(BoardBlock::EmptyCard {
-                title: "No contributors yet".into(),
-                subtitle: "Ship a mission PR on GitHub to claim #1.".into(),
-                rect: RectF { x, y: y + 12.0, w: FULL, h: 172.0 },
-            });
-            y += 192.0;
-        }
-        return BoardLayout { blocks, total_h: y + LIST_FOOT };
+impl BoardShape {
+    fn of(state: &AppState) -> Self {
+        Self { people: state.contributors.len(), loading: state.board_loading, offline: state.board_error.is_some() }
     }
 
-    for (idx, c) in state.contributors.iter().enumerate() {
-        blocks.push(BoardBlock::Row {
-            index: idx,
-            handle: c.handle.clone(),
-            rect: RectF { x, y, w: FULL, h: BOARD_ROW_H },
-        });
-        y += BOARD_ROW_H + ROW_GAP;
+    /// (A card's row is as high as the room it is given, with what is under it.)
+    fn rows(self) -> impl Iterator<Item = (BoardRow, Height)> {
+        let card = match self {
+            Self { people: 1.., .. } => None,
+            Self { loading: true, .. } => Some((BoardRow::Loading, 200.0)),
+            Self { offline: true, .. } => Some((BoardRow::Offline, CARD_TOP + OFFLINE_CARD_H + 16.0)),
+            _ => Some((BoardRow::Empty, 192.0)),
+        };
+        let some = self.people > 0;
+        (0..self.people)
+            .map(|i| (BoardRow::Person(i), BOARD_ROW_H))
+            .chain(some.then_some((BoardRow::You, YOU_TOP + 72.0)))
+            .chain((some && self.offline).then_some((BoardRow::FootNote, NOTE_TOP + 20.0)))
+            .chain(card)
+            .map(|(row, h)| (row, Height::Exact(h)))
     }
+}
 
-    y += 6.0;
-    blocks.push(BoardBlock::YouSlot {
-        rect: RectF { x, y, w: FULL, h: 72.0 },
-    });
-    y += 72.0;
-
-    if state.board_error.is_some() {
-        y += 10.0;
-        blocks.push(BoardBlock::FootNote {
-            text: "Offline · showing cached leaderboard".into(),
-            y,
-        });
-        y += 20.0;
-    }
-
-    BoardLayout { blocks, total_h: y + LIST_FOOT }
+/// The key on the card that says there is no network, in that card's row.
+fn board_retry() -> RectF {
+    RectF { x: layout::MARGIN + layout::PAD_LG, y: CARD_TOP + OFFLINE_CARD_H - layout::PAD_LG - 48.0, w: FULL - 2.0 * layout::PAD_LG, h: 48.0 }
 }
 
 // ---------------------------------------------------------------- sliding panes
@@ -650,9 +625,8 @@ impl Pictures {
 struct BoardPane {
     at: Glide,
     leaving: bool,
-    scroll: f32,
-    scroller: fp::scroll::Scroller,
-    content_h: f32,
+    list: List<BoardRow>,
+    shape: Option<BoardShape>,
 }
 
 impl BoardPane {
@@ -664,9 +638,19 @@ impl BoardPane {
         Self {
             at,
             leaving: false,
-            scroll: 0.0,
-            scroller: fp::scroll::Scroller::new(1.0, 0.0),
-            content_h: 0.0,
+            list: List::new(ROW_GAP).pad(0.0, LIST_FOOT + layout::STACK_LG),
+            shape: None,
+        }
+    }
+
+    /// The list has the rows there are now.
+    fn sync(&mut self, state: &AppState) {
+        let shape = Some(BoardShape::of(state));
+        if self.shape != shape {
+            self.shape = shape;
+            let (top, foot) = board_window();
+            self.list.window(layout::MARGIN, top, FULL, foot - top);
+            self.list.rows(shape.into_iter().flat_map(BoardShape::rows));
         }
     }
 
@@ -1129,13 +1113,6 @@ impl Face {
             .map_or(0.0, |d| (d.content_h + layout::STACK_LG - (foot - top)).max(0.0))
     }
 
-    fn board_most_scroll(&self) -> f32 {
-        let (top, foot) = board_window();
-        self.board
-            .as_ref()
-            .map_or(0.0, |b| (b.content_h + layout::STACK_LG - (foot - top)).max(0.0))
-    }
-
     fn profile_most_scroll(&self) -> f32 {
         let (top, foot) = profile_window();
         self.profile
@@ -1190,24 +1167,15 @@ impl Face {
             if parts::back_hit(x, y) {
                 return Target::BoardBack;
             }
-            let (top, foot) = board_window();
-            if y >= top && y < foot && x >= layout::MARGIN && x < layout::MARGIN + FULL {
-                let local_y = y - top + fp::snap(board.scroll);
-                let layout = build_board_layout(state);
-                for block in layout.blocks {
-                    match block {
-                        BoardBlock::Row { handle, rect, .. } if rect.contains(x, local_y) => {
-                            return Target::BoardRow(handle);
-                        }
-                        BoardBlock::YouSlot { rect } if rect.contains(x, local_y) => {
-                            return Target::YouSlot;
-                        }
-                        BoardBlock::OfflineCard { retry, .. } if retry.contains(x, local_y) => {
-                            return Target::BoardRetry;
-                        }
-                        _ => {}
+            match board.list.hit(x, y) {
+                Some((BoardRow::Person(i), _)) => {
+                    if let Some(c) = state.contributors.get(i) {
+                        return Target::BoardRow(c.handle.clone());
                     }
                 }
+                Some((BoardRow::You, under)) if under >= YOU_TOP => return Target::YouSlot,
+                Some((BoardRow::Offline, under)) if board_retry().contains(x, under) => return Target::BoardRetry,
+                _ => {}
             }
             return Target::BoardBody;
         }
@@ -1500,6 +1468,9 @@ impl Face {
 
         match kind {
             TOUCH_DOWN => {
+                if let Some(b) = self.board.as_mut() {
+                    b.sync(state);
+                }
                 let target = self.hit(x, y, state);
                 if let Some(h) = target_feel(&target) {
                     fp::feel::haptic(h);
@@ -1517,11 +1488,8 @@ impl Face {
                         self.scroller.down(y, t_us, now);
                     }
                     Target::BoardBody | Target::BoardRow(_) | Target::YouSlot => {
-                        let (top, foot) = board_window();
-                        let most = self.board_most_scroll();
                         if let Some(b) = self.board.as_mut() {
-                            b.scroller.resize(foot - top, most);
-                            b.scroller.down(y, t_us, now);
+                            b.list.scroll.down(y, t_us, now);
                         }
                     }
                     Target::DetailBody => {
@@ -1573,7 +1541,7 @@ impl Face {
                             self.back.begins_at(here * fp::SCALE);
                         }
                         // (it is no list's any more)
-                        self.board.iter_mut().for_each(|p| p.scroller.cancel(now));
+                        self.board.iter_mut().for_each(|p| p.list.scroll.cancel(now));
                         self.detail.iter_mut().for_each(|p| p.scroller.cancel(now));
                         self.profile.iter_mut().for_each(|p| p.scroller.cancel(now));
                     }
@@ -1605,7 +1573,7 @@ impl Face {
                         Target::BoardRow(_) if !board_up => self.scroller.sample(y, t_us),
                         Target::BoardBody | Target::BoardRow(_) | Target::YouSlot => {
                             if let Some(b) = self.board.as_mut() {
-                                b.scroller.sample(y, t_us);
+                                b.list.scroll.sample(y, t_us);
                             }
                         }
                         Target::DetailBody => {
@@ -1635,8 +1603,7 @@ impl Face {
                     }
                     Target::BoardBody | Target::BoardRow(_) | Target::YouSlot => {
                         if let Some(b) = self.board.as_mut() {
-                            b.scroller.moved(y, t_us);
-                            b.scroll = b.scroller.offset();
+                            b.list.scroll.moved(y, t_us);
                         }
                         (true, None)
                     }
@@ -1690,7 +1657,7 @@ impl Face {
                     Target::List | Target::MissionRow(_) => up(&mut self.scroller, &mut self.scroll),
                     Target::BoardBody | Target::BoardRow(_) | Target::YouSlot => {
                         if let Some(b) = self.board.as_mut() {
-                            up(&mut b.scroller, &mut b.scroll);
+                            b.list.scroll.up(t_us, now);
                         }
                     }
                     Target::DetailBody => {
@@ -1751,18 +1718,13 @@ impl Face {
             self.scroll = self.scroll.clamp(0.0, self.feed_most_scroll());
         }
 
-        let (b_top, b_foot) = board_window();
-        let b_most = self.board_most_scroll();
         if let Some(b) = self.board.as_mut() {
             b.at.advance(now);
-            b.scroller.resize(b_foot - b_top, b_most);
-            if b.scroller.moving() {
-                b.scroller.step(now);
-                b.scroll = b.scroller.offset();
-            } else if !dragging {
-                b.scroll = b.scroll.clamp(0.0, b_most);
+            b.sync(state);
+            if b.list.moving() {
+                b.list.step(now);
             }
-            moving |= b.at.moving() || b.scroller.moving();
+            moving |= b.at.moving() || b.list.moving();
         }
         if self.board.as_ref().is_some_and(|b| b.leaving && !b.at.moving()) {
             self.board = None;
@@ -1907,7 +1869,7 @@ impl Face {
         let px = |scroll: Option<f32>| scroll.map(fp::px);
         match layer {
             Layer::Feed => (self.category, self.search_open, self.search_typing, &self.query, fp::px(self.scroll)).hash(&mut h),
-            Layer::Board => px(self.board.as_ref().map(|p| p.scroll)).hash(&mut h),
+            Layer::Board => px(self.board.as_ref().map(|p| p.list.scroll.offset())).hash(&mut h),
             Layer::Detail => (self.detail.as_ref().map(|p| p.number), px(self.detail.as_ref().map(|p| p.scroll))).hash(&mut h),
             Layer::Profile => (self.profile.as_ref().map(|p| &p.handle), px(self.profile.as_ref().map(|p| p.scroll))).hash(&mut h),
             Layer::Launch => self.launch.as_ref().map(|p| (p.number, &p.notes, p.typing)).hash(&mut h),
@@ -1937,10 +1899,10 @@ impl Face {
             Layer::Feed => self.draw_feed(cv, f, old, state),
             Layer::Launch => self.draw_launch(cv, f, old, state),
             Layer::Board => {
-                let reach = self.draw_board_pane(cv, f, state, self.board.as_ref().map_or(0.0, |p| p.scroll));
                 if let Some(p) = self.board.as_mut() {
-                    p.content_h = reach;
+                    p.sync(state);
                 }
+                self.draw_board_pane(cv, f, state);
             }
             Layer::Detail => {
                 let Some(mission) = self.mission(state) else { return };
@@ -2296,81 +2258,33 @@ impl Face {
 
     // ---------------------------------------------------------------- Screen 1B: Full Leaderboard Pane
 
-    fn draw_board_pane(
-        &self,
-        cv: &mut Canvas,
-        f: &Typography,
-        state: &AppState,
-        scroll: f32,
-    ) -> f32 {
+    fn draw_board_pane(&self, cv: &mut Canvas, f: &Typography, state: &AppState) {
         let (g, bx, t) = (fp::g(), fp::b(), fp::t());
         parts::ground(cv);
 
         let (top, foot) = board_window();
-        let scroll = fp::snap(scroll);
-        let layout = build_board_layout(state);
-        let outer = cv.clip();
-        cv.set_clip(outer.intersect(fp::bounds(layout::MARGIN, top, FULL, foot - top)));
-        let shift = cv.shift_by(-fp::px(scroll));
-
-        for block in &layout.blocks {
-            match block {
-                BoardBlock::Row { index, rect, .. } => {
-                    let y = top + rect.y - scroll;
-                    if y >= foot || y + rect.h <= top {
-                        continue;
+        if let Some(board) = &self.board {
+            board.list.draw(cv, |cv, row| {
+                let (x, y, w, h) = (row.x, row.y, row.w, row.h);
+                match row.key {
+                    BoardRow::Person(i) => {
+                        if let Some(c) = state.contributors.get(i) {
+                            self.draw_board_row(cv, f, x, y, w, h, c);
+                        }
                     }
-                    if let Some(c) = state.contributors.get(*index) {
-                        self.draw_board_row(cv, f, rect.x, y, rect.w, rect.h, c);
+                    BoardRow::You => self.draw_you_slot(cv, f, x, y + YOU_TOP, w, h - YOU_TOP),
+                    BoardRow::Loading => self.draw_loading_card(cv, f, x, y + CARD_TOP, w, 180.0, "Loading leaderboard…", "Fetching GitHub contributors"),
+                    BoardRow::Offline => {
+                        let (retry, message) = (board_retry(), state.board_error.as_deref().unwrap_or_default());
+                        self.draw_offline_card(cv, f, x, y + CARD_TOP, w, OFFLINE_CARD_H, "Offline", message, RectF { y: y + retry.y, ..retry }, Target::BoardRetry);
                     }
+                    BoardRow::Empty => {
+                        self.draw_empty_card(cv, f, x, y + CARD_TOP, w, 172.0, "No contributors yet", "Ship a mission PR on GitHub to claim #1.")
+                    }
+                    BoardRow::FootNote => f.label_mid(cv, t.caption, "Offline · showing cached leaderboard", x, x + w, y + NOTE_TOP, bx.ink_3),
                 }
-                BoardBlock::YouSlot { rect } => {
-                    let y = top + rect.y - scroll;
-                    if y < foot && y + rect.h > top {
-                        self.draw_you_slot(cv, f, rect.x, y, rect.w, rect.h);
-                    }
-                }
-                BoardBlock::LoadingCard { title, subtitle, rect } => {
-                    let y = top + rect.y - scroll;
-                    if y < foot && y + rect.h > top {
-                        self.draw_loading_card(cv, f, rect.x, y, rect.w, rect.h, title, subtitle);
-                    }
-                }
-                BoardBlock::OfflineCard { title, message, card, retry } => {
-                    let cy = top + card.y - scroll;
-                    let ry = top + retry.y - scroll;
-                    if cy < foot && cy + card.h > top {
-                        self.draw_offline_card(
-                            cv,
-                            f,
-                            card.x,
-                            cy,
-                            card.w,
-                            card.h,
-                            title,
-                            message,
-                            RectF { x: retry.x, y: ry, w: retry.w, h: retry.h },
-                            Target::BoardRetry,
-                        );
-                    }
-                }
-                BoardBlock::EmptyCard { title, subtitle, rect } => {
-                    let y = top + rect.y - scroll;
-                    if y < foot && y + rect.h > top {
-                        self.draw_empty_card(cv, f, rect.x, y, rect.w, rect.h, title, subtitle);
-                    }
-                }
-                BoardBlock::FootNote { text, y: by } => {
-                    let y = top + *by - scroll;
-                    if y < foot && y + 20.0 > top {
-                        f.label_mid(cv, t.caption, text, layout::MARGIN, layout::MARGIN + FULL, y, bx.ink_3);
-                    }
-                }
-            }
+            });
         }
-
-        cv.set_shift_y(shift);
-        cv.set_clip(outer);
         parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
 
         parts::back_moving(
@@ -2388,7 +2302,6 @@ impl Face {
         );
 
         fp::home_indicator(cv);
-        layout.total_h
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3495,16 +3408,8 @@ mod tests {
         assert_eq!(face.screen(), ScreenKind::Board);
 
         // Tap "you?" slot -> dismisses Board back to Feed
-        let b_layout = build_board_layout(&state);
-        let you = b_layout
-            .blocks
-            .iter()
-            .find_map(|b| match b {
-                BoardBlock::YouSlot { rect } => Some(*rect),
-                _ => None,
-            })
-            .expect("you slot");
-        tap_logical(&mut face, you.x + you.w / 2.0, b_top + you.y + you.h / 2.0, &state);
+        let you = state.contributors.len() as f32 * (BOARD_ROW_H + ROW_GAP) + YOU_TOP + 36.0;
+        tap_logical(&mut face, 180.0, b_top + you, &state);
         assert_eq!(face.screen(), ScreenKind::Feed);
 
         // Tap first mission row -> opens Detail
@@ -3920,6 +3825,35 @@ mod tests {
         face.scroll = 12_000.0;
         face.draw(&mut cv, &f, &old, &state);
         assert!(face.feed_most_scroll() > 30_000.0);
+    }
+
+    /// Hundreds of builders: a picture draws the few that are seen, and a tap opens who is under the finger, wherever the list stands.
+    #[test]
+    fn a_long_leaderboard_draws_what_is_seen_and_a_tap_opens_who_is_there() {
+        let _look = fp::look::hold_worn();
+        wear(settings_from(&[]));
+        let (f, old) = (Typography::load(), Fonts::load());
+        let mut state = sample_state();
+        let one = state.contributors[1].clone();
+        state.contributors = (1..=500).map(|rank| Contributor { rank, handle: format!("builder{rank}"), ..one.clone() }).collect();
+        let mut face = Face::new();
+        face.open_board_immediate();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        face.draw(&mut cv, &f, &old, &state);
+        let (top, foot) = board_window();
+        let (row, list) = (BOARD_ROW_H + ROW_GAP, |face: &mut Face| std::mem::replace(&mut face.board.as_mut().unwrap().list, List::new(0.0)));
+        let mut l = list(&mut face);
+        assert_eq!(l.len(), 501);
+        assert!(l.seen().len() <= ((foot - top) / row) as usize + 2);
+        l.scroll.set(300.0 * row);
+        face.board.as_mut().unwrap().list = l;
+        // somebody passes somebody: the list lies where it lay
+        state.contributors.swap(10, 11);
+        state.contributors.push(Contributor { rank: 501, handle: "last".into(), ..one });
+        face.advance(&state, Instant::now());
+        assert_eq!(face.board.as_ref().unwrap().list.scroll.offset(), 300.0 * row);
+        tap_logical(&mut face, 180.0, top + 2.0 * row + 30.0, &state);
+        assert_eq!(face.screen(), ScreenKind::Profile("builder303".into()));
     }
 
     fn maybe_dump_ppm(cv: &Canvas, name: &str) {
