@@ -19,6 +19,7 @@ import unicodedata
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'tools'))
+import daily_release
 from whats_new_shared import VALID_MARKS, MAX_LINE_CHARS, extract_json, run_llm_cli
 
 BASELINE = REPO / 'companion/mac/releases/public-baseline.json'
@@ -33,6 +34,7 @@ def git(*args: str, repo: pathlib.Path = REPO) -> str:
 
 
 def source_identity(repo: pathlib.Path = REPO) -> str:
+    daily_release.check(repo)
     if git('status', '--porcelain', '--untracked-files=all', repo=repo):
         raise ValueError('Release source is dirty. Commit the intended source before preparing notes. Dev builds do not generate notes.')
     return git('rev-parse', 'HEAD', repo=repo)
@@ -244,6 +246,9 @@ def stamp_build(app: pathlib.Path, source: str, *, repo: pathlib.Path = REPO) ->
     path = app / 'Contents/Info.plist'
     info = plistlib.loads(path.read_bytes())
     info['VioletSourceCommit'] = source
+    info.pop('VioletReleaseSource', None)
+    if daily_release.VARIABLE in os.environ:
+        info['VioletReleaseSource'] = os.environ[daily_release.VARIABLE]
     path.write_bytes(plistlib.dumps(info))
 
 
@@ -253,6 +258,7 @@ def verify_for_signing(app: pathlib.Path, source: str, *, repo: pathlib.Path = R
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     if info.get('VioletSourceCommit') != source:
         raise ValueError('Missing or stale compilation source stamp')
+    daily_release.verify_artifact(os.environ.get(daily_release.VARIABLE), info.get('VioletReleaseSource'), source)
     notes = read_bundle(app, source=source)
     receipt_path = os.environ.get('VIOLET_MAC_WHATS_NEW_BASELINE')
     baseline = load_baseline(pathlib.Path(receipt_path) if receipt_path else BASELINE,

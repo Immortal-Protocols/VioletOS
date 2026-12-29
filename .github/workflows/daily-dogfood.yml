@@ -1,0 +1,34 @@
+name: Morning dogfood issue
+
+on:
+  schedule:
+    - cron: '17 16 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: morning-dogfood
+  cancel-in-progress: false
+
+jobs:
+  dogfood:
+    if: github.repository == 'Immortal-Protocols/VioletOS' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: tools/daily_dogfood.py
+          sparse-checkout-cone-mode: false
+      - name: File the morning issue (manual runs only preview)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/daily_dogfood.py

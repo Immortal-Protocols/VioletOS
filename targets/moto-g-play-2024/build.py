@@ -441,6 +441,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         skip_initfs=skip_initfs,
     )
     if os.environ.get("VIOLET_RELEASE") == "1":
+        import daily_release
+        daily_release.check(REPO)
         pkg.companion_key_path(REPO, os.environ)
         require_release_system_version(os.environ)
         if gpu_firmware is None:
