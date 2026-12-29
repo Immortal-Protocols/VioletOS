@@ -121,6 +121,20 @@ pub const CAPS: [(Cap, &str); 15] = [
     (Cap::PhoneData, "phone-data"),
 ];
 
+/// Manifest vocabulary shared by Sentinel and the installer preview/diff.
+pub fn declared_caps(text: &str) -> u16 {
+    let mut bits = 0;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split('#').next().unwrap_or("").split_once(':') else { continue };
+        if key.trim() == "caps" {
+            for c in rest.split(|c: char| c.is_whitespace() || c == ',').filter_map(Cap::parse) {
+                bits |= c.bit();
+            }
+        }
+    }
+    bits
+}
+
 impl Cap {
     pub fn bit(self) -> u16 {
         1 << self as u8

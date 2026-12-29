@@ -5127,6 +5127,28 @@ fn band_handoff_is_cancelled_when_a_trusted_prompt_covers_the_screen() {
 }
 
 #[test]
+fn installation_change_is_a_separate_display_answer() {
+    let (mut d, mut p) = phone(None);
+    let sync = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    d.call(&mut p, OPEN, sync);
+    let pid = 0x7fff_fffb;
+    let mut prompt = Message::new(EXECUTE, SCREEN_PROMPT, CAP_INSTALL_CHANGE).with_arg(pid);
+    prompt.put_text(b"notes");
+    for (i, text) in [b"".as_slice(), b"Adds camera mic"].iter().enumerate() {
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, i as u32).with_arg(pid);
+        m.put_text(text);
+        assert_eq!(d.call(&mut p, OPEN, m).op, OK);
+    }
+    assert_eq!(d.call(&mut p, OPEN, prompt).op, OK);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    let r = d.call(&mut p, OPEN, sync);
+    assert_eq!(r.arg & (EV_ANSWER | EV_ALLOW | EV_CREDENTIAL_MIGRATION), EV_ANSWER | EV_ALLOW);
+    assert_eq!(u32::from_le_bytes(r.data[..4].try_into().unwrap()), pid);
+}
+
+#[test]
 fn protected_migration_prompt_checks_foreground_and_distinguishes_its_answer() {
     let (mut d, mut p) = phone(None);
     let sync_pid = |d: &mut Display, p: &mut Phone, pid: u32| {

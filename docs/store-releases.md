@@ -1,12 +1,64 @@
 # Store versions and provenance
 
+## Catalogue rollout
+
+A provisioned image uses the [signed Pages catalogue](../store/README.md)
+for discovery. Search works locally by title, install name, publisher,
+repository and description. The Store rereads and verifies its saved copy
+before a conditional GET. A failed refresh keeps the previous copy. The
+expiry warning permits browsing but stops indexed installs until refresh.
+The Runtime verdict floor survives a missing Store cache. Resetting or
+corrupting the entire catalogue loses its separate discovery sequence.
+
+An app page shows the compatible file's declared capabilities, its publisher's
+reason, the change from the installed manifest and the offline review status.
+Reviewed is specific to that repository and SHA-256. Revoked installations
+are flagged even when no longer listed. URL adds outside the index have no
+trusted permission preview or review mark. Opening their details never
+downloads an application. The page and version picker are previews. The
+installer owns enforcement.
+
+Keep the existing discovery path only while both image pins are empty.
+Provisioning either pin disables live search, the legacy unsigned cache and
+the starter listings, even on errors. Verify the combined site and the new
+client on the rollout image before deleting the old code and retiring the
+empty-pin build. Do not switch to an unsigned fallback on outages.
+
+## Installation
+
 The Store's application page can browse up to eight recent GitHub releases from the
 app's repository. A selectable release needs a compatible asset with its published
 GitHub SHA-256 digest. The Store resolves the release's actual Git tag to a full
 commit, including annotated tags, and checks the ref again before installing. It
-checks asset length and SHA-256 before committing installation. The existing Get
-and Update routes continue to support older releases without published digests
-and Python source fallback.
+checks asset length and SHA-256 before committing installation. Get and Update require a published digest for binary releases. Source-only
+Python fallback uses an exact commit. The boot-image Store resolves numeric
+owner and repository IDs directly from GitHub, checks the release asset and
+policy against the numeric repository endpoint and rechecks ownership.
+It is a trusted HTTPS resolver. Its UI, receipts and any catalogue do not
+decide whether a replacement may commit.
+
+## Installer decisions
+
+The Open Runtime verifies the staged bundle and, for a wrapped download,
+reconstructs the original program digest including its VMF1 trailer. Only
+the image Store can attest to GitHub metadata. USB, Agent and other
+installers use a local origin. Only a matching pair of numeric IDs or a
+local-to-local update can replace an app. To change origin, remove it first.
+
+The authenticated VAPPS1 directory reserves one bit per local slot in the
+unused word at offset 28. GitHub apps share the existing protected-release
+metadata slot, so the first one needs a free slot. Older protected records
+supply their original IDs. An old Runtime that cannot decode VGITHUB1 refuses
+writes. Other old installs need a one-time binding on the VIOLET SYSTEM band.
+Declining keeps the previous bytes, data and binding. The same question
+lists newly effective capabilities from the staged manifest, including
+changes on credential migrations. First-use prompts remain independent.
+
+The Store waits for the answer. For a local push that returns
+`install approval pending`, approve on the phone and retry the identical
+push within two minutes. A different digest, target, title, origin or
+directory generation cannot consume the answer. An unanswered request
+expires. Restarting drops all pending approvals.
 
 Last Store install records the repository, release tag (or source fallback), source
 commit when available, artifact length and digest. Before asking Runtime to commit,

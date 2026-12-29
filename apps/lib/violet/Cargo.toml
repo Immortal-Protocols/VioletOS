@@ -17,3 +17,13 @@ default = ["net"]
 net = ["dep:rustls", "dep:webpki-roots", "dep:miniz_oxide"]
 python-https = ["net"]
 image-fonts = []
+store-index = ["dep:serde", "dep:serde_json"]
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+optional = true
+
+[dependencies.serde_json]
+version = "1"
+optional = true

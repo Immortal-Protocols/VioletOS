@@ -109,7 +109,12 @@ impl Things {
 fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
     let installed = violet::sys("installed");
-    catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote)
+    let mut all = catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote);
+    if github::index::enabled() {
+        let report = violet::sys("store-status");
+        for entry in &mut all { entry.installed_status(&report); }
+    }
+    all
 }
 
 #[cfg(test)]
@@ -120,6 +125,7 @@ fn yours(state: &mine::State) -> Vec<Entry> {
         .iter()
         .enumerate()
         .map(|(i, a)| Entry {
+            preview: None, baseline: None, revoked: false,
             id: a.id.into(),
             key: a.id.into(),
             title: state.name(i).into(),
@@ -803,15 +809,40 @@ impl Store {
                         self.read_apart();
                     }
                 }
-                github::WorkerMsg::Catalog(Ok(repos)) => {
+                github::WorkerMsg::Catalog(Ok(mut repos)) => {
                     self.refreshing = false;
+                    // Keep an open URL preview across a background refresh.
+                    // Newly indexed listings supersede unsigned hints.
+                    if github::index::enabled() {
+                        for url in self.remote.iter().filter(|r| r.preview.is_none()) {
+                            if !repos.iter().any(|r| r.pkg_id == url.pkg_id || r.full_name.eq_ignore_ascii_case(&url.full_name)) {
+                                repos.push(url.clone());
+                            }
+                        }
+                        if let Some(p) = self.page.as_mut() {
+                            p.confirm_version = None;
+                            p.versions = None;
+                        }
+                    }
                     self.remote = repos;
                     self.rebuild_catalog();
                 }
                 github::WorkerMsg::Catalog(Err(_)) => {
                     self.refreshing = false;
+                    if github::index::enabled() {
+                        self.rebuild_catalog();
+                        self.tell(if self.remote.iter().any(|r| r.preview.as_ref().is_some_and(|p| p.stale())) {
+                            "Catalogue out of date"
+                        } else { "Could not refresh Store" });
+                    }
                 }
-                github::WorkerMsg::Versions { key, result } => {
+                github::WorkerMsg::Versions { key, mut result } => {
+                    if let Some(preview) = self.entries.iter().find(|e| e.key == key).and_then(|e| e.preview.as_ref()) {
+                        if let Ok(versions) = &mut result {
+                            versions.retain(|v| preview.contains(&v.asset));
+                            if versions.is_empty() { result = Err("No matching indexed release".into()); }
+                        }
+                    }
                     if let Some(page) = self.page.as_mut().filter(|p| p.id == key && p.versions_loading) {
                         page.versions_loading = false;
                         page.versions = Some(result);
@@ -1490,7 +1521,7 @@ impl Store {
                 repo,
                 Some(entry.id.clone()),
                 Some(entry.title.clone()),
-                branch,
+                branch, false, entry.preview.clone(),
             );
             return;
         }
@@ -1512,13 +1543,13 @@ impl Store {
         self.fetching.insert(entry.key.clone(), Instant::now());
         self.downloading.insert(entry.key.clone(), github::InstallStage::Checking);
         let branch = self.known_branch(&repo);
-        github::spawn_update(
+        github::spawn_install(
             self.worker_tx.clone(),
             entry.key.clone(),
             repo,
             Some(entry.id.clone()),
             Some(entry.title.clone()),
-            branch,
+            branch, true, entry.preview.clone(),
         );
     }
 
@@ -1593,7 +1624,7 @@ impl Store {
         self.downloading.insert(entry.key.clone(), github::InstallStage::Checking);
         github::spawn_version_install(
             self.worker_tx.clone(), entry.key.clone(), entry.id.clone(),
-            entry.title.clone(), entry.installed, version,
+            entry.title.clone(), entry.installed, version, entry.preview.clone(),
         );
     }
 
@@ -1636,6 +1667,34 @@ impl Store {
 
     /// Try direct GitHub Release install for `owner/repo`, or hand off to the Agent when no
     /// release binary exists.
+    fn inspect_url(&mut self, repo: &str) {
+        let Some((owner, name)) = repo.split_once('/') else { return; };
+        let key = if let Some(row) = self.remote.iter().find(|r| r.full_name.eq_ignore_ascii_case(repo)) {
+            row.pkg_id.clone()
+        } else {
+            let Some(pkg) = github::derive_pkg_id(repo, name) else {
+                self.message = "Invalid application name".into();
+                return;
+            };
+            if self.remote.iter().any(|r| r.pkg_id == pkg) || self.entries.iter().any(|e| e.id == pkg && (e.mine() || e.built_in)) {
+                self.message = "Another repository uses this name".into();
+                return;
+            }
+            self.remote.push(github::RemoteRepo {
+                full_name: repo.into(), name: name.into(), owner: owner.into(),
+                preview: None, description: "Not reviewed · Permissions unavailable".into(),
+                stars: 0, forks: 0, created: String::new(), pushed: 0, topics: Vec::new(), default_branch: String::new(),
+                title: github::derive_title(name, &pkg), kind: github::classify_kind(name, &pkg, "", &[]),
+                pkg_id: pkg.clone(),
+            });
+            self.take(Things::read(&self.remote));
+            pkg
+        };
+        self.address.clear();
+        self.hide_sheet(0.0);
+        self.inspect(&key);
+    }
+
     fn hand_over(&mut self) {
         if self.sheet_busy {
             return;
@@ -1651,12 +1710,16 @@ impl Store {
             self.message = "Enter a GitHub owner and repository".into();
             return;
         };
+        if github::index::enabled() {
+            self.inspect_url(&repo);
+            return;
+        }
         let branch = self.known_branch(&repo);
         self.message.clear();
         self.typing = None;
         self.sheet_busy = true;
         self.downloading.insert(SHEET_KEY.into(), github::InstallStage::Checking);
-        github::spawn_install(self.worker_tx.clone(), SHEET_KEY.into(), repo, None, None, branch);
+        github::spawn_install(self.worker_tx.clone(), SHEET_KEY.into(), repo, None, None, branch, false, None);
     }
 
     fn input(&mut self, key: Key) {
@@ -1736,6 +1799,8 @@ impl Store {
                 if matches!(target, Target::RowKey(_)) {
                     if entry.installed {
                         self.open(&entry.id);
+                    } else if entry.preview.is_some() || github::index::enabled() {
+                        self.inspect(&entry.key);
                     } else {
                         self.fetch(&entry);
                     }
@@ -2538,7 +2603,7 @@ impl Store {
             }
             // its name, and under it what it is: in Top its kind and how often it was fetched,
             // in a kind or a search who made it
-            let second = if let Some((made, open)) = entry.made {
+            let second = if let Some(status) = entry.status() { Some(status) } else if let Some((made, open)) = entry.made {
                 Some(format!("Made {made} \u{b7} {}", if open { "open source" } else { "private" }))
             } else if mix && entry.fetched > 0 {
                 // (one the catalogue has no count for, an application of the system's own, says
@@ -2733,6 +2798,17 @@ impl Store {
         }
         // what of the phone it may use, its kind, where it comes from
         let mut rows: Vec<Row> = entry.uses.iter().map(|cap| catalogue::use_row(cap)).map(|(icon, label)| Row::new(label).icon(icon)).collect();
+        if entry.revoked { rows.insert(0, Row::new("Installed version revoked")); }
+        if let Some(p) = &entry.preview {
+            if p.stale() { rows.push(Row::new("Catalogue out of date")); }
+            let label = p.release().map_or_else(|| "No compatible release".into(), |r| format!("Release {}", r.tag));
+            rows.push(Row::new(label).caption(p.summary(None, entry.baseline.as_deref())));
+            if let Some(r) = p.release().filter(|r| !r.why.is_empty()) {
+                rows.push(Row::new("Publisher’s reason").caption(&r.why));
+            }
+        } else if entry.from.is_some() && github::index::enabled() {
+            rows.push(Row::new("Not reviewed"));
+        }
         if let Some(kind) = entry.kind {
             rows.push(Row::new("Kind").value(kind.name()));
         }
@@ -2741,7 +2817,9 @@ impl Store {
             let room = FULL - 2.0 * layout::PAD_LG - size::ICON_MD - space::S12;
             rows.push(Row::new("From").caption(break_address(from, |part| f.width(t.caption, part) <= room)).icon("link"));
         }
-        let label = if entry.uses.is_empty() { "It uses nothing of the phone" } else { "It may use" };
+        let label = if !entry.uses.is_empty() { "It may use" }
+            else if entry.preview.as_ref().and_then(|p| p.release()).is_some() { "No permissions declared" }
+            else { "Permissions unavailable" };
         y = parts::group_label(cv, f, label, x, y, FULL);
         if !rows.is_empty() {
             y = *parts::list(cv, f, x, y, FULL, &rows, None).last().unwrap_or(&y);
@@ -2815,6 +2893,11 @@ impl Store {
                                     if entry.installed { "Tap again to replace app" } else { "Tap again to install" }
                                 } else { "Install version" };
                             let caption = format!("{} · {} · {}", action, &version.commit[..12], format_size(version.asset.size));
+                            let caption = match &entry.preview {
+                                Some(p) => format!("{}\n{caption}", p.summary(Some(&version.asset),entry.baseline.as_deref())),
+                                None if github::index::enabled() => format!("Not reviewed · Permissions unavailable\n{caption}"),
+                                None => caption,
+                            };
                             action_targets.push(if locked { Target::PageBody } else { Target::PageVersion(at) });
                             action_rows.push(Row::new(format!("Release {}", version.tag)).caption(caption));
                         }

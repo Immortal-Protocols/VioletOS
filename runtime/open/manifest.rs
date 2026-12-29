@@ -87,10 +87,7 @@ impl Book {
 /// (system/sentinel/decide.rs `Profile::parse`). Only to tell the person which powers an app
 /// was asked about (Settings › Privacy): what an app may do is still the Sentinel's answer.
 fn declares(text: &str, cap: Cap) -> bool {
-    text.lines()
-        .filter_map(|l| l.split('#').next().and_then(|l| l.split_once(':')))
-        .filter(|(key, _)| key.trim() == "caps")
-        .any(|(_, rest)| rest.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == cap.name()))
+    policy::declared_caps(text) & cap.bit() != 0
 }
 
 /// An answer as `consents` writes it.
