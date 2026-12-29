@@ -33,8 +33,8 @@ def git(*args: str, repo: pathlib.Path = REPO) -> str:
     return subprocess.check_output(['git', *args], cwd=repo, text=True).strip()
 
 
-def source_identity(repo: pathlib.Path = REPO) -> str:
-    daily_release.check(repo)
+def source_identity(repo: pathlib.Path = REPO, *, release: bool = False) -> str:
+    daily_release.check(repo, publishing=release)
     if git('status', '--porcelain', '--untracked-files=all', repo=repo):
         raise ValueError('Release source is dirty. Commit the intended source before preparing notes. Dev builds do not generate notes.')
     return git('rev-parse', 'HEAD', repo=repo)
@@ -284,7 +284,7 @@ def main() -> int:
         parser.error("--source-commit is required for stamp-build")
     try:
         if args.command == 'source':
-            print(source_identity())
+            print(source_identity(release=True))
         elif args.command == 'stamp-build':
             stamp_build(args.app, args.source_commit)
         elif args.command == 'prepare':

@@ -584,6 +584,8 @@ def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
     if args.channel != "test" and ota_bundle.TEST_MARK in image_path.read_bytes():
         raise SystemExit(f"Refusing a test image (VIOLET_TEST_USB_PROMPTS) on --channel {args.channel}: {image_path}")
 
+    if args.publish and args.channel != "test" and os.environ.get("VIOLET_GAMES_PUBLIC_KEY"):
+        raise SystemExit("VIOLET_GAMES_PUBLIC_KEY is for rehearsals: a published release trusts the committed games key")
     pin = daily_release.check(ROOT, publishing=args.publish and args.channel != "test")
     if args.channel != "test" or pin:
         check_source(image_path.read_bytes(), pin)
@@ -598,8 +600,6 @@ def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
             image_path,
             allow_existing_version=args.allow_existing_version,
         )
-    if args.publish and args.channel != "test" and os.environ.get("VIOLET_GAMES_PUBLIC_KEY"):
-        raise SystemExit("VIOLET_GAMES_PUBLIC_KEY is for rehearsals: a published release trusts the committed games key")
     games = check_games_key(args.board, args.channel, image_path, keys_path)
 
     out_dir = (args.out_dir or (build_dir / f"ota-{args.channel}")).resolve()

@@ -111,14 +111,28 @@ class Candidate(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "worktree"):
             daily.check(self.repo)
 
-    def test_rollout(self):
+    def test_unpinned_development_only(self):
         del os.environ[daily.VARIABLE]
-        with mock.patch.object(daily, "REQUIRE_DAILY_FOR_PUBLICATION", False):
-            self.assertIsNone(daily.check(self.repo, publishing=True))
-        with mock.patch.object(daily, "REQUIRE_DAILY_FOR_PUBLICATION", True):
-            self.assertIsNone(daily.check(self.repo))
+        self.assertIsNone(daily.check(self.repo))
+        self.assertEqual(mac_whats_new.source_identity(self.repo), self.sha)
+        with self.assertRaisesRegex(SystemExit, daily.VARIABLE):
+            mac_whats_new.source_identity(self.repo, release=True)
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_publishers_require_pin_before_packaging_or_upload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("boot.img", "package-keys.json"):
+                (Path(tmp) / name).touch()
+            for channel in ("rc", "prod"):
+                with self.subTest(channel=channel), self.assertRaisesRegex(SystemExit, daily.VARIABLE):
+                    publish_ota.main(["--build", tmp, "--version", "20", "--channel", channel,
+                                      "--publish", "--confirm-prod"])
+        with mock.patch.object(publish_r2, "S3Client") as client:
             with self.assertRaisesRegex(SystemExit, daily.VARIABLE):
-                daily.check(self.repo, publishing=True)
+                publish_r2.main(["--dmg", "fixture", "--metadata", "fixture", "--appcast", "fixture",
+                                 "--sign-update", "fixture", "--endpoint-url", "https://example.invalid",
+                                 "--access-key", "fixture", "--secret-key", "fixture", "--confirm-live-r2"])
+            client.assert_not_called()
 
     def test_mac_preflight_rejects_other_source_before_signature_or_upload(self):
         with tempfile.TemporaryDirectory() as tmp:

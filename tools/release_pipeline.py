@@ -136,7 +136,7 @@ def _read_external_notary_seconds(steps_path: Path) -> tuple[list[dict[str, Any]
 def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     sys.path.insert(0, str(MAC_SCRIPTS))
     import mac_whats_new
-    release_source = mac_whats_new.source_identity(REPO_ROOT)
+    release_source = mac_whats_new.source_identity(REPO_ROOT, release=True)
     t_pipeline_start = time.monotonic()
     build_dir = REPO_ROOT / "build"
     derived_data = Path(args.derived_data).resolve()

@@ -5,7 +5,7 @@ builds from `main` every day on both products. Everyone else uses a reviewed
 release branch or the installed release for everyday use. Develop changes on
 topic branches and merge through normal review. One daily branch, `release/YYYY-MM-DD`, supplies both products.
 A cut creates a candidate only. Most days can go by without shipping anything.
-The proposed cut is **08:17 UTC** every day, including weekends. The workflow uses
+The scheduled cut is **08:17 UTC** every day, including weekends. The workflow uses
 the UTC creation date of the original run and its event SHA on `main`. GitHub
 may start late. Re-running tomorrow keeps the original date and SHA. An existing
 branch always wins, even after fixes. Never reset it to catch up with main.
@@ -30,32 +30,21 @@ dogfood SHA separately. Hold the release for unresolved blockers. The daily
 snapshot alone gives no approval to build or ship. Everyone, including the
 three testers, uses the reviewed release branch for release builds.
 
-## Rollout
+## Daily cut and enforcement
 
-This change is staged. The [workflow template](../.github/workflows/daily-release.yml.disabled)
-is inert. During migration the existing tools still accept unpinned builds.
-Use the reviewed branch policy immediately. Keep traditional release branches
-in service until the first daily cut. Do not change existing
-release branches, tags, channel pointers or credentials during rollout.
+The [scheduled workflow](../.github/workflows/daily-release.yml) uses Actions read
+and Contents write on the existing GitHub runner. It has no checkout, signing
+keys or publish steps. Manual dispatch from main only previews the cut. Retry a
+failed run. For a missed day, wait for the next cut or have a maintainer create
+today’s missing branch from a reviewed main SHA. Never backdate a snapshot.
 
-1. After review, rename the template to `daily-release.yml` in a separate PR.
-   The existing GitHub Actions runner uses only run metadata and Git refs.
-   The scheduled job needs Actions read and Contents write. It has no checkout,
-   signing keys or publish steps. Manual dispatch from main only previews the cut.
-   If a run fails, retry it. If a day was missed, use the next cut or have a
-   maintainer create today's missing branch from a reviewed main SHA. Never
-   backdate a snapshot of today's main.
-2. Validate the first branch, run the existing tests, and rehearse on both existing
-   release builders. Verify branch access, review requirements, contributor approval
-   and the exact diff before running branch code with credentials. A matching name
-   and SHA alone do not authorize a release. A branch cut does not imply CI passed.
-3. After both publishers are ready, set `REQUIRE_DAILY_FOR_PUBLICATION = True` in
-   [daily_release.py](../tools/daily_release.py) via review on main. Start with the
-   next cut containing that change. This requires the pin for live OS RC/prod
-   and non-loopback Mac uploads. Older branches retain their own tooling.
-   Keep those out of the active release queue. To pause cuts, disable the schedule
-   independently. No device, signing service, repository permission or builder
-   changes are part of this proposal.
+Start with the first daily cut containing enforcement. Older branches retain
+their own tooling and must stay out of the active release queue. Handset release
+builds, Mac release builds and signing, live OS RC/prod and non-loopback Mac
+uploads require the pin. Development builds and local fixtures can run without it.
+Rehearse both products with the pin on the existing builders. Verify branch
+access, review requirements, contributor approval and the exact diff before
+running branch code with credentials. A branch cut does not imply CI passed.
 
 ## Select one candidate
 
