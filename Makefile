@@ -30,7 +30,7 @@ qemu-image: setup $(MUSL64)
 .PHONY: mac-emulator-image
 mac-emulator-image: setup $(MUSL64)
 	VIOLET_ARCH=aarch64 $(PYTHON) tools/build_python.py ensure
-	VIOLET_EMULATOR_STUDIO_DEFAULT=1 VIOLET_OPEN_LDSO=1 $(PYTHON) tools/build_sel4.py qemu --out build/sel4/mac-emulator
+	VIOLET_SYMBOL_DIR="$${VIOLET_SYMBOL_DIR:-$$HOME/.violet-symbols}" VIOLET_EMULATOR_STUDIO_DEFAULT=1 VIOLET_OPEN_LDSO=1 $(PYTHON) tools/build_sel4.py qemu --out build/sel4/mac-emulator
 # The 32-bit (AArch32) QEMU system, build/sel4/qemu.
 qemu32-image: setup
 	$(PYTHON) tools/build_sel4.py qemu32

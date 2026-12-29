@@ -17,7 +17,7 @@ import uuid
 
 
 REPO = Path(__file__).resolve().parents[1]
-REBUILD_TARGETS = ("qemu", "qemu32", "moto", "moto32", "fogona", "fogona-ram")
+REBUILD_TARGETS = ("qemu", "qemu32", "preview", "moto", "moto32", "fogona", "fogona-ram")
 
 
 def digest(path):
@@ -275,7 +275,8 @@ def system_image(out, target, arch, kernel, distribution, *, loader="loader", op
         if path:
             receipt[tool] = subprocess.check_output([path, "--version"], text=True).splitlines()[0]
     for env in ("VIOLET_SYSTEM_VERSION", "VIOLET_CORES", "VIOLET_RELEASE_PARITY", "VIOLET_OPEN_LDSO",
-                "VIOLET_BOOT_BIND_APPS", "VIOLET_MCS", "VIOLET_OPEN_NO_PYTHON"):
+                "VIOLET_BOOT_BIND_APPS", "VIOLET_MCS", "VIOLET_OPEN_NO_PYTHON",
+                "VIOLET_EMULATOR_STUDIO_DEFAULT", "VIOLET_TEST_FAULT", "VIOLET_TEST_USB_PROMPTS"):
         value = os.environ.get(env, "")
         if value.isdecimal() and len(value) <= 12:
             receipt["options"][env] = value
@@ -374,7 +375,7 @@ def rebuild_command(target):
         if target == "fogona-ram":
             args += ["--timeout-sec", "240", "--lightweight", "--no-radio", "--no-gpu", "--volatile-storage"]
         return args
-    args = [sys.executable, "tools/build_sel4.py", target]
+    args = [sys.executable, "tools/build_sel4.py", "qemu" if target == "preview" else target]
     if not target.endswith("32"):
         args.extend(["--out", "build/sel4/rebuild-" + target])
     return args
@@ -416,6 +417,8 @@ def rebuild(target, commit, key, locations, shipped=None):
         root = Path(tmp)
         env = dict(os.environ, VIOLET_SYMBOL_DIR=tmp, VIOLET_RELEASE="0",
                    VIOLET_ARCH="aarch32" if target.endswith("32") else "aarch64")
+        if target == "preview":
+            env.update(VIOLET_EMULATOR_STUDIO_DEFAULT="1", VIOLET_OPEN_LDSO="1")
         # Keep compile options from the local maintainer, never paths to release signing material.
         for name in list(env):
             if name.startswith("VIOLET_") and ("SIGN" in name or "PRIVATE" in name or name.endswith("_KEY")):

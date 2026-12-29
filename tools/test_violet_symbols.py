@@ -143,6 +143,17 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "architecture"):
             vs.split_elf(self.elf, "aarch32", "app", root=self.root)
 
+    def test_preview_rebuild_uses_its_own_output_and_settings(self):
+        commit = "a" * 40
+        with patch.object(vs.subprocess, "check_output", side_effect=[commit, "", commit, ""]), \
+                patch.object(vs.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "No exact artifact"):
+                vs.rebuild("preview", commit, "app-" + "0"*64, [0])
+            self.assertEqual(run.call_args.args[0][2:], ["qemu", "--out", "build/sel4/rebuild-preview"])
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["VIOLET_EMULATOR_STUDIO_DEFAULT"], "1")
+            self.assertEqual(env["VIOLET_OPEN_LDSO"], "1")
+
     def test_rebuild_uses_only_clean_current_commit_and_fixed_commands(self):
         commit = "3"*40
         key = "core-" + "b"*64
