@@ -2,6 +2,7 @@
 //! disk cache, revision, retry policy and session budget.
 mod layers;
 mod plan;
+mod worker;
 use super::{
     camera::Camera,
     ground::{Ground, Tones},
@@ -14,13 +15,11 @@ use plan::supporting;
 #[cfg(test)]
 use plan::{overview, preloaded};
 use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
-        mpsc, Arc, Mutex,
-    },
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use violet::{http, location::Point};
+use worker::Worker;
 
 const BASE: &str = "https://tiles.openfreemap.org/planet";
 const CAP: usize = 32 << 20;
@@ -824,138 +823,6 @@ impl Memory {
 }
 
 #[derive(Default)]
-struct Pending {
-    clear: bool,
-    next: Option<(usize, Job)>,
-}
-impl Pending {
-    fn replace(&mut self, id: usize, task: Task) {
-        self.next = match task {
-            Task::Cancel => {
-                self.clear = true;
-                None
-            }
-            Task::Load(job) => Some((id, job)),
-        };
-    }
-}
-
-struct Worker {
-    idle: Arc<layers::Idle>,
-    send: mpsc::SyncSender<()>,
-    pending: Arc<Mutex<Pending>>,
-    receive: mpsc::Receiver<(usize, Update)>,
-    generation: Arc<AtomicUsize>,
-    wanted: Arc<Mutex<Interest>>,
-}
-impl Worker {
-    fn start() -> Option<Self> {
-        let (send, jobs) = mpsc::sync_channel(1);
-        let pending = Arc::new(Mutex::new(Pending::default()));
-        let slot = pending.clone();
-        let (done, receive) = mpsc::sync_channel(1);
-        let generation = Arc::new(AtomicUsize::new(0));
-        let seq = generation.clone();
-        let idle = Arc::new(layers::Idle::default());
-        let gate = idle.clone();
-        let wanted = Arc::new(Mutex::new(Interest::default()));
-        let latest = wanted.clone();
-        std::thread::Builder::new()
-            .name("atlas source".into())
-            .spawn(move || {
-                let mut source = Source {
-                    downloads: Downloads::start(latest.clone(), download),
-                    fetch: https,
-                    store: Store::open("/data".into()),
-                    revision: None,
-                    retry: Instant::now(),
-                    used: 0,
-                    detail: "",
-                };
-                let mut mem = Memory::default();
-                for () in jobs {
-                    let pending = std::mem::take(&mut *slot.lock().unwrap());
-                    if pending.clear {
-                        mem = Memory::default();
-                    }
-                    let Some((id, job)) = pending.next else {
-                        continue;
-                    };
-                    let current = || seq.load(SeqCst) == id;
-                    if current() {
-                        let view = job.view.clone();
-                        let result = mem.stream(
-                            &mut source,
-                            job,
-                            &current,
-                            &|tile| latest.lock().unwrap().tiles.contains(&tile),
-                            &mut |frame| {
-                                if current() {
-                                    // Never drop the first cache. Later previews are cumulative.
-                                    if frame.cache.is_some() {
-                                        let _ = done.send((id, Update::Base(frame)));
-                                    } else {
-                                        let _ = done.try_send((id, Update::Base(frame)));
-                                    }
-                                }
-                            },
-                        );
-                        if let Some(frame) = result.filter(|_| current()) {
-                            if done.send((id, Update::Base(frame))).is_err() {
-                                break;
-                            }
-                            mem.annotations(
-                                &view,
-                                || gate.wait(current),
-                                |update| {
-                                    let _ = done.send((id, update));
-                                },
-                            );
-                        }
-                    }
-                }
-            })
-            .ok()?;
-        Some(Self {
-            idle,
-            send,
-            pending,
-            receive,
-            generation,
-            wanted,
-        })
-    }
-    fn submit(&self, task: Task) {
-        let tiles = match &task {
-            Task::Load(job) if job.view.net => {
-                let mut v = job.view.tiles.clone();
-                v.extend(supporting(
-                    &v,
-                    job.cam.z,
-                    job.view.corridor,
-                    job.view.origin,
-                ));
-                v
-            }
-            _ => vec![],
-        };
-        self.wanted.lock().unwrap().set(tiles);
-        let id = self.generation.fetch_add(1, SeqCst) + 1;
-        self.idle.set(false);
-        self.pending.lock().unwrap().replace(id, task);
-        // A queued wake already covers the latest position.
-        let _ = self.send.try_send(());
-    }
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.wanted.lock().unwrap().set(vec![]);
-        self.generation.fetch_add(1, SeqCst);
-        self.idle.set(false);
-    }
-}
-
-#[derive(Default)]
 pub struct Online {
     worker: Option<Worker>,
     view: Option<View>,
@@ -969,26 +836,24 @@ pub struct Online {
 }
 impl Online {
     pub fn cancel(&mut self) {
-        if let Some(w) = &self.worker {
+        if let Some(w) = &mut self.worker {
             w.submit(Task::Cancel);
-            // Drop any queued painted view, including its place index.
-            while w.receive.try_recv().is_ok() {}
         }
-        self.view = None;
-        self.deferred = None;
-        self.streets = Ground::default();
-        self.permission = None;
-        self.waiting = false;
-        self.note.clear();
+        *self = Self {
+            worker: self.worker.take(),
+            ..Self::default()
+        };
     }
     fn submit(&mut self, t: Task) {
         if self.worker.is_none() {
             self.worker = Worker::start()
         }
-        if let Some(w) = &self.worker {
+        if let Some(w) = &mut self.worker {
             self.waiting = true;
             w.submit(t)
         } else {
+            self.waiting = false;
+            self.refresh = Some(Instant::now() + Duration::from_secs(60));
             self.note = "Worker unavailable".into();
         }
     }
@@ -1043,48 +908,50 @@ impl Online {
         }));
     }
     pub fn poll(&mut self, allow_overlays: bool) -> Option<Update> {
-        let worker = self.worker.as_ref()?;
-        worker.idle.set(allow_overlays);
-        if self.deferred.is_some() {
+        let update = if self.deferred.is_some() {
             if !allow_overlays {
                 return None;
             }
-            let update = self.deferred.take()?;
-            self.waiting = !matches!(update, Update::Pins(_));
-            return Some(update);
-        }
-        while let Ok((id, update)) = worker.receive.try_recv() {
-            if id == worker.generation.load(SeqCst) {
-                let Update::Base(ref f) = update else {
-                    if !allow_overlays {
-                        self.deferred = Some(update);
-                        return None;
-                    }
-                    self.waiting = !matches!(update, Update::Pins(_));
-                    return Some(update);
-                };
-                if !f.preview && self.permission == Some(true) {
-                    let delay = if f.note.starts_with("Saved coverage")
-                        || f.note.starts_with("Connection unavailable")
-                        || f.note.starts_with("Tile unavailable")
-                    {
-                        60
-                    } else {
-                        3600
-                    };
-                    self.refresh = Some(Instant::now() + Duration::from_secs(delay));
+            self.deferred.take()?
+        } else {
+            match self.worker.as_mut()?.poll(allow_overlays) {
+                Ok(update) => update,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.waiting = false;
+                    self.worker = None;
+                    self.refresh = Some(Instant::now() + Duration::from_secs(60));
+                    self.note = "Worker unavailable".into();
+                    return None;
                 }
-                self.note = f.note.clone();
-                return Some(update);
             }
+        };
+        if let Update::Base(f) = &update {
+            if !f.preview && self.permission == Some(true) {
+                let delay = if f.note.starts_with("Saved coverage")
+                    || f.note.starts_with("Connection unavailable")
+                    || f.note.starts_with("Tile unavailable")
+                {
+                    60
+                } else {
+                    3600
+                };
+                self.refresh = Some(Instant::now() + Duration::from_secs(delay));
+            }
+            self.note = f.note.clone();
+        } else if !allow_overlays {
+            self.deferred = Some(update);
+            return None;
         }
-        None
+        self.waiting = !matches!(update, Update::Pins(_));
+        Some(update)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use violet::faceplate::look::{settings_from, wear};
 
     fn fixture(url: &str, _: usize) -> std::io::Result<http::Response> {
@@ -1332,12 +1199,6 @@ mod tests {
             },
             tones: Tones::drawn(None),
         };
-        let mut queue = Pending::default();
-        queue.replace(1, Task::Load(job(true)));
-        queue.replace(2, Task::Cancel);
-        queue.replace(3, Task::Load(job(false)));
-        queue.replace(4, Task::Load(job(false)));
-        assert!(queue.clear && matches!(queue.next, Some((4, _))));
         let mut memory = Memory::default();
         assert!(memory
             .load(&mut source, job(false), || true)

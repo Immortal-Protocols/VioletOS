@@ -1,7 +1,7 @@
 //! Maps (HANDOFF 7, the cell of Maps, and 7.1): the map under the whole screen, one key that
 //! floats at its edge, and a tray at the foot that is search and kinds of place when closed,
 //! the list of what is near when pulled up, and the card of a place when one is chosen.
-//! Ported from os/apps/maps.js; the Earth beyond the town is not built (see camera.rs).
+//! Installed archives and streamed tiles share the camera, styles and place layers.
 mod layers;
 mod location;
 #[cfg(test)]
@@ -366,7 +366,6 @@ impl Maps {
         let Some(origin) = self.origin.filter(|o| distance(*o, fix) < REGION / 2.0) else {
             if self.online.showing || self.online.waiting {
                 self.online.cancel();
-                self.online.showing = false;
                 self.ground = Arc::default();
                 self.tiles = None;
             }
@@ -424,12 +423,13 @@ impl Maps {
         self.show();
     }
 
-    /// The location is gone: nothing of where the handset was is kept.
+    /// Discard the active view and its location. The private disk cache survives.
     pub fn forget(&mut self) {
         self.reader = None;
         self.flight = None;
+        self.glide = None;
+        self.street_fade = Default::default();
         self.online.cancel();
-        self.online.showing = false;
         self.manual = false;
         self.outside = false;
         self.query.clear();
@@ -523,7 +523,6 @@ impl Maps {
                 let places = self.catalog.iter().filter_map(|db| db.places(origin, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
                 self.place(places, origin);
             }
-            self.online.showing = false;
         }
         if !self.outside || !self.online.showing {
             self.tiles = None;
@@ -1579,7 +1578,7 @@ impl Maps {
         }
     }
 
-    /// The application leaves the front: nothing of where the handset was is kept.
+    /// Leave the foreground and cancel the current view.
     pub fn leave(&mut self) {
         self.touch = None;
         self.styles_open = false;
@@ -1746,7 +1745,10 @@ mod tests {
         maps.browse(super::super::online::DAM);
         assert!(maps.manual && maps.fix.is_none());
         maps.query = "52.37, 4.89".into();
+        maps.street_fade.opacity("Damrak", Instant::now(), true);
+        maps.online.showing = true;
         maps.leave();
+        assert!(!maps.online.showing && !maps.street_fade.animating);
         assert!(maps.origin.is_none() && maps.query.is_empty());
     }
 
