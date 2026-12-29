@@ -9,9 +9,11 @@ This API is experimental. Test with fictional data on the matching developer ima
 | Your app | What to do |
 | --- | --- |
 | Native app | Pass `None` for the origin. The manager receives your app ID and executable digest. You need no role. |
-| Browser | Call `advertise(Role::Browser)` on foreground entry. The user must enable your build in **Settings → Privacy → Trusted browsers** before you can pass an HTTPS origin. |
-| Password manager | Call `advertise(Role::Provider)` on foreground entry. Ask to become the default during setup or let the user select you under **Settings → Privacy → Password manager**. |
+| Browser | Call `advertise(Role::Browser)` on foreground entry. The user must enable your build under **Trusted browsers** before you can pass an HTTPS origin. |
+| Password manager | Call `advertise(Role::Provider)` on foreground entry. Ask to become the default during setup or let the user choose your app under **Password manager**. |
 | System Settings | Show the requesting app ID and ask the user to decide. Settings can replace or disable the manager and revoke browser grants independently. |
+
+Open each app once to register its role. In Studio, go to **Settings → Apps** or search Settings for **Password manager** or **Trusted browsers**. In Classic, go to **Settings → Privacy**. Each group appears only after an app registers for that role. A browser can request its own native login without permission to name a website.
 
 ### Ask to become the default
 
