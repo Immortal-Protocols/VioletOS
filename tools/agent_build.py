@@ -239,7 +239,7 @@ def setup(work):
     shutil.copytree(TEMPLATE / "servers/rust-example", rust_server, dirs_exist_ok=True)
     pylib = work / "pylib"
     pylib.mkdir(exist_ok=True)
-    for name in ("violet.py", "violet_gpu.py"):
+    for name in ("violet.py", "violet_gpu.py", "violet_list.py"):
         shutil.copy2(ROOT / "apps/lib/python" / name, pylib / name)
         shutil.copy2(ROOT / "apps/lib/python" / name, work / name)
     font = ROOT / "build/violet-font.bin"
@@ -329,8 +329,8 @@ def refresh_sdk(template, work):
             manifest,
         )
     host_py = tc.workspace_python(ROOT)
-    paths = ("build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py", "violet_gpu.py",
-             "pylib/violet.py", "pylib/violet_gpu.py", "pylib/violet_font.bin", "python/tally/main.py",
+    paths = ("build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py", "violet_gpu.py", "violet_list.py",
+             "pylib/violet.py", "pylib/violet_gpu.py", "pylib/violet_list.py", "pylib/violet_font.bin", "python/tally/main.py",
              *sorted(str(f.relative_to(template)) for f in (template / ".agents/skills").rglob("*") if f.is_file()))
     if has_native:
         paths = ("Cargo.toml", *paths)

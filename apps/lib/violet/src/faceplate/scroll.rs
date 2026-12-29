@@ -252,6 +252,11 @@ impl Scroller {
             self.phase = Phase::Coast { x0, v, at: from };
         }
         match self.phase {
+            // (the throw began past where the list ends now: there is nowhere left to go)
+            Phase::Coast { x0, v, .. } if (v > 0.0 && x0 > self.max) || (v < 0.0 && x0 < 0.0) => {
+                self.phase = Phase::Still;
+                self.offset = self.offset.clamp(0.0, self.max);
+            }
             Phase::Coast { at, .. } => self.hand_over(at),
             Phase::Edge { edge, side, s0, u0, at: since } if side > 0.0 && edge != self.max => {
                 // it is past an end that is elsewhere now

@@ -31,6 +31,48 @@ fn flick(list: &mut List<usize>, t0: Instant, y: f32, dy: f32, n: u64) -> Instan
     at(n + 1)
 }
 
+/// The Python list (`apps/lib/python/violet.py`) has this physics written out again: both are held to
+/// the offsets in `moves.txt`. (`MOVES=1` prints them anew.)
+#[test]
+fn it_moves_as_moves_txt_says() {
+    let t0 = Instant::now();
+    let mut list = List::new(6.0);
+    list.window(0.0, 0.0, 340.0, VIEW);
+    let (mut ms, mut steps) = (0u64, 0);
+    for line in include_str!("moves.txt").lines().filter(|l| !l.starts_with('#')) {
+        let word: Vec<&str> = line.split_whitespace().collect();
+        let n = |i: usize| word[i].parse::<f32>().unwrap();
+        let (at, us) = (|ms: u64| t0 + MS(ms), |ms: u64| 1_000_000 + ms * 1000);
+        match word[0] {
+            "rows" => list.rows((0..n(1) as usize).map(|i| (i, Height::Exact(n(2) / 2.0)))),
+            "finger" => {
+                let (y, dy) = (n(1) / 2.0, n(2) / 2.0);
+                list.touch(TOUCH_DOWN, 50.0, y, us(ms), at(ms));
+                for k in 1..=n(3) as u64 {
+                    ms += 8;
+                    list.touch(TOUCH_MOVE, 50.0, y + dy * k as f32, us(ms), at(ms));
+                }
+                ms += n(4) as u64;
+                list.touch(TOUCH_UP, 50.0, 0.0, us(ms), at(ms));
+            }
+            _ => {
+                for _ in 0..n(1) as u64 {
+                    ms += 16;
+                    list.step(at(ms));
+                }
+                steps += 1;
+                let (is, moving) = (list.scroll.offset() * 2.0, list.moving());
+                if std::env::var_os("MOVES").is_some() {
+                    println!("steps {} {is:.2} {}", word[1], moving as u8);
+                } else {
+                    assert!((is - n(2)).abs() < 0.1 && moving == (n(3) == 1.0), "{line}: {is} {moving}");
+                }
+            }
+        }
+    }
+    assert!(steps > 20);
+}
+
 /// The physics is the Scroller's to the bit: dragged, thrown, against both ends.
 #[test]
 fn it_scrolls_as_the_scroller_does() {
