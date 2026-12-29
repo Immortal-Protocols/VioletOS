@@ -666,6 +666,212 @@ fn settings_leave_supersedes_a_busy_auto_check_without_starting_its_scan() {
 }
 
 #[test]
+fn control_center_switches_the_radio_over_real_tickets_and_follows_hardware_state() {
+    let writes = Rc::new(RefCell::new(Vec::new()));
+    let recorded = writes.clone();
+    let mut enabled = true;
+    let mut profile = 17;
+    serve_through_runtime(move |m| {
+        if m.op == EXECUTE { recorded.borrow_mut().push((m.key, m.value)); }
+        match (m.op, m.key) {
+            (GET, PROFILE) => Message::result(profile).with_arg(enabled as u32),
+            (EXECUTE, RADIO) => {
+                enabled = m.value != 0;
+                profile = 0;
+                Message::result(m.value)
+            }
+            (EXECUTE, BLUETOOTH_POWER) => Message::result(m.value),
+            (GET, SCAN) => Message::result(0),
+            _ => panic!("unexpected radio operation"),
+        }
+    });
+    let mut wifi = Wifi::default();
+    assert_eq!(wifi.switches(None, Some(true)), Some(("joined", "1")));
+    assert_eq!(wifi.switches(Some(("bluetooth", false)), Some(true)), Some(("joined", "pending")),
+        "the cached HCI has not seen the transition yet");
+    assert_eq!(wifi.switches(None, Some(false)), Some(("joined", "0")));
+    assert!(wifi.switches(Some(("bluetooth", true)), None).is_none());
+    assert_eq!(wifi.switches(Some(("bluetooth", true)), Some(false)), Some(("joined", "pending")));
+    assert_eq!(wifi.switches(None, Some(true)), Some(("joined", "1")));
+    assert_eq!(wifi.switches(Some(("wifi", false)), Some(true)), Some(("0", "-")));
+    assert!(wifi.switches(Some(("bluetooth", true)), Some(false)).is_none(), "the chip is down");
+    assert_eq!(wifi.command(false, &mut "scan".split_whitespace()), "error Wi-Fi is off\n");
+    assert_eq!(wifi.switches(Some(("wifi", true)), None), Some(("1", "-")), "enabled without a link");
+    assert_eq!(&*writes.borrow(), &[(BLUETOOTH_POWER, 0), (BLUETOOTH_POWER, 1), (RADIO, 0), (RADIO, 1)]);
+}
+
+#[test]
+fn control_center_wifi_off_survives_boot_and_automatic_settings_scans() {
+    let writes = Rc::new(RefCell::new(Vec::new()));
+    let start_radio = || {
+        let seen = writes.clone();
+        let mut on = true;
+        serve_through_runtime(move |m| match (m.op, m.key) {
+            (GET, PROFILE) => Message::result(0).with_arg(on as u32),
+            (EXECUTE, RADIO) => {
+                seen.borrow_mut().push(m.value);
+                on = m.value == 1;
+                Message::result(m.value)
+            }
+            (GET, SCAN) => Message::result(0),
+            _ => panic!("unexpected radio request"),
+        });
+        Wifi::boot()
+    };
+    let mut fs = Fs::new(&[]);
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    let mut wifi = start_radio();
+    wifi.sync_power(&mut fs, 0);
+    assert_eq!(wifi.switches(None, None), Some(("1", "-")));
+    assert_eq!(wifi.switches(Some(("wifi", false)), None), Some(("0", "-")));
+    wifi.sync_power(&mut fs, 1);
+    let mut wifi = start_radio();
+    // The saved choice cannot be read yet. Do not join, restore a relay,
+    // accept a scan or overwrite the pending choice, even after a long boot.
+    *fs.writable(crate::open::wifi::RELAY_SAVED, true, true, 0).unwrap() = b"on 123456789ABC".to_vec();
+    run_for(&mut wifi, &fs, 15);
+    assert_eq!(wifi.switches(None, None), Some(("pending", "-")));
+    assert!(wifi.switches(Some(("wifi", true)), None).is_none());
+    for line in ["scan", "resume"] {
+        assert!(wifi.command(true, &mut line.split_whitespace()).starts_with("error"));
+    }
+    assert_eq!(&*writes.borrow(), &[0]);
+    wifi.sync_power(&mut fs, 0);
+    run_for(&mut wifi, &fs, 15);
+    for line in ["scan", "join 7"] {
+        assert!(wifi.command(true, &mut line.split_whitespace()).starts_with("error"));
+    }
+    assert_eq!(&*writes.borrow(), &[0, 0]);
+    assert!(wifi.command(false, &mut "resume".split_whitespace()).starts_with("error"));
+    assert_eq!(wifi.command(true, &mut "resume".split_whitespace()), "ok\n");
+    wifi.sync_power(&mut fs, 20_000_000_000);
+    let mut wifi = start_radio();
+    wifi.sync_power(&mut fs, 0);
+    assert_eq!(&*writes.borrow(), &[0, 0, 1]);
+    assert_eq!(wifi.switches(None, None), Some(("1", "-")));
+}
+
+#[test]
+fn control_center_distinguishes_sleep_from_off_without_a_wifi_link() {
+    let mut policy = PROFILE_BT_AUTO;
+    serve_through_runtime(move |m| match (m.op, m.key) {
+        (GET, PROFILE) => {
+            let mut profile = Message::result(0).with_arg(PROFILE_SWITCH | policy);
+            profile.data[3] = 1;
+            profile
+        }
+        (EXECUTE, BLUETOOTH_POWER) => {
+            policy = if m.value == 0 { PROFILE_BT_OFF } else { PROFILE_BT_AUTO };
+            Message::result(m.value)
+        }
+        _ => panic!("unexpected radio operation"),
+    });
+    let mut wifi = Wifi::default();
+    assert_eq!(wifi.switches(None, Some(false)), Some(("0", "auto")));
+    assert_eq!(wifi.switches(None, Some(true)), Some(("0", "1")));
+    assert_eq!(wifi.switches(Some(("bluetooth", false)), Some(true)), Some(("0", "0")));
+    assert_eq!(wifi.switches(Some(("bluetooth", true)), Some(false)), Some(("0", "auto")));
+    assert_eq!(wifi.switches(None, None), Some(("0", "-")));
+}
+
+#[test]
+fn control_center_keeps_the_pending_radio_ticket_until_the_worker_finishes() {
+    let busy = Rc::new(std::cell::Cell::new(true));
+    let hold = busy.clone();
+    let mut power = true;
+    let mut switch = false;
+    kernel::ipc::serve(kernel::sys::SLOT_RUNTIME, move |m| {
+        match (m.op, m.key) {
+            (GET, PROFILE) => switch = false,
+            (EXECUTE, RADIO) => {
+                assert_eq!(m.value, 0);
+                assert!(power);
+                switch = true;
+            }
+            (POLL, _) if switch && hold.get() => return Message::error(BUSY),
+            (POLL, _) if switch => {
+                power = false;
+                return Message::result(0);
+            }
+            (POLL, _) => return Message::result(0).with_arg(power as u32),
+            _ => panic!("unexpected ticket"),
+        }
+        Message::result(1)
+    });
+    let mut wifi = Wifi::default();
+    assert_eq!(wifi.switches(None, None), Some(("1", "-")));
+    assert_eq!(wifi.switches(Some(("wifi", false)), None), Some(("pending", "-")));
+    assert!(wifi.switches(Some(("wifi", true)), None).is_none(), "no overlapping write");
+    assert_eq!(wifi.command(false, &mut "scan".split_whitespace()), "error Wi-Fi is off\n");
+    busy.set(false);
+    assert_eq!(wifi.switches(None, None), Some(("0", "-")));
+}
+
+#[test]
+fn control_center_keeps_wifi_off_when_the_driver_times_out_after_disabling_it() {
+    let mut on = true;
+    let mut lost = false;
+    serve_through_runtime(move |m| match (m.op, m.key) {
+        (GET, PROFILE) if !on && !std::mem::replace(&mut lost, true) => Message::error(OFFLINE),
+        (GET, PROFILE) => {
+            let mut p = Message::result(0).with_arg(PROFILE_SWITCH | on as u32);
+            p.data[3] = 1;
+            p
+        }
+        (EXECUTE, RADIO) if m.value == 0 => {
+            on = false;
+            Message::error(OFFLINE)
+        }
+        _ => panic!("a scan must not undo the disabled profile"),
+    });
+    let mut wifi = Wifi::default();
+    assert_eq!(wifi.switches(None, None), Some(("1", "-")));
+    assert_eq!(wifi.switches(Some(("wifi", false)), None), Some(("-", "-")));
+    assert!(wifi.command(true, &mut "scan".split_whitespace()).starts_with("error"));
+    assert_eq!(wifi.switches(None, None), Some(("0", "-")));
+    assert!(wifi.command(true, &mut "scan".split_whitespace()).starts_with("error"));
+    assert!(wifi.command(true, &mut "state".split_whitespace()).contains("paused=1"));
+}
+
+#[test]
+fn control_center_drops_a_stale_link_if_radio_stops_answering() {
+    let mut online = true;
+    serve_through_runtime(move |m| match (m.op, m.key) {
+        (GET, PROFILE) if online => Message::result(5).with_arg(1),
+        (EXECUTE, RADIO) if online => {
+            online = false;
+            Message::error(OFFLINE)
+        }
+        (GET, PROFILE) => Message::error(OFFLINE),
+        _ => panic!("must not switch using a stale profile"),
+    });
+    let mut wifi = Wifi::default();
+    assert_eq!(wifi.switches(None, Some(true)), Some(("joined", "1")));
+    assert_eq!(wifi.switches(Some(("wifi", false)), Some(true)), Some(("-", "-")));
+    assert!(wifi.switches(Some(("wifi", true)), Some(true)).is_none());
+    assert!(wifi.switches(Some(("bluetooth", false)), Some(true)).is_none());
+}
+
+#[test]
+fn control_center_never_claims_success_when_radio_refuses_or_is_unavailable() {
+    serve_through_runtime(|m| match (m.op, m.key) {
+        (GET, PROFILE) => Message::result(5).with_arg(1),
+        (EXECUTE, RADIO) => Message::error(OFFLINE),
+        _ => panic!("unexpected radio operation"),
+    });
+    let mut wifi = Wifi::default();
+    assert_eq!(wifi.switches(None, None), Some(("joined", "-")));
+    assert_eq!(wifi.switches(Some(("wifi", false)), None), Some(("joined", "-")));
+    serve_through_runtime(|m| {
+        assert_eq!((m.op, m.key), (GET, PROFILE));
+        Message::result(0).with_arg(PROFILE_SWITCH)
+    });
+    let mut wifi = Wifi::default();
+    assert_eq!(wifi.switches(None, None), Some(("-", "-")));
+    assert!(wifi.switches(Some(("wifi", true)), None).is_none());
+}
+
+#[test]
 fn status_distinguishes_fogona_radio_off_from_loss_of_transport_and_legacy_idle() {
     for (arg, available, expected) in [
         (PROFILE_SWITCH, 1, "off"), (PROFILE_SWITCH | 1, 1, "down"),
