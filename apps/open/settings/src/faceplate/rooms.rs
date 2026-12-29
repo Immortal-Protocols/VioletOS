@@ -630,6 +630,7 @@ impl Rooms {
             Act::Relay(on) => Some(Action::Relay(on)),
             Act::NewCode => Some(Action::NewCode),
             Act::Cellular(on) => Some(Action::Cellular(on)),
+            Act::AutoInternet(on) => Some(Action::AutoInternet(on)),
             Act::Meter(on) => Some(Action::Meter(on)),
             Act::AllDay(on) => Some(Action::AllDay(on)),
             Act::Passcode(what) => Some(Action::Passcode(what)),

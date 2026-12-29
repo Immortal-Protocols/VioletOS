@@ -212,6 +212,8 @@ fn another_apps_program_started_by_an_app_is_not_that_app() {
 #[test]
 fn an_installed_apps_declared_power_is_the_users_to_grant() {
     let mut w = World::boot(Image::new());
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     w.install("notes", "caps: net system wifi-admin\ndata: networks\n");
     let notes = w.open_app("notes");
     let pid = w.app(notes).pid();
@@ -248,6 +250,8 @@ fn an_installed_apps_declared_power_is_the_users_to_grant() {
 #[test]
 fn a_bundles_helpers_run_under_its_manifest_and_nothing_else_does() {
     let mut w = World::boot(Image::new());
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     w.install("notes", "caps: net\n");
     let files = [("bin/browser", program("browser")), ("libexec/net", program("browser-net"))];
     w.install_bundle("browser", "caps: net\n", "bin/browser", &files);
@@ -562,6 +566,8 @@ fn with_no_valid_answer_from_the_sentinel_everything_is_refused() {
 #[test]
 fn consent_answers_are_kept_sealed_and_an_edited_store_is_asked_again() {
     let mut w = World::boot(Image::new());
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     w.install("notes", "caps: net\n");
     let notes = w.open_app("notes");
     assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
@@ -602,6 +608,8 @@ fn consent_answers_are_kept_sealed_and_an_edited_store_is_asked_again() {
 fn a_sentinel_with_no_key_asks_every_boot_and_never_empties_the_store() {
     // A keyed boot leaves a sealed answer in /data.
     let mut w = World::boot(Image::new());
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     w.install("notes", "caps: net\n");
     let notes = w.open_app("notes");
     assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
@@ -628,6 +636,8 @@ fn a_sentinel_with_no_key_asks_every_boot_and_never_empties_the_store() {
     // An unkeyed first boot (empty /data): asked, allowed for the boot, and a
     // restart asks again; .grants is never a sealed store it could not make.
     let mut w = World::boot_unkeyed(image.clone(), Persisted::default(), 4);
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     w.install("notes", "caps: net\n");
     let notes = w.open_app("notes");
     assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
@@ -691,4 +701,27 @@ fn revoking_mic_consent_immediately_stops_capture_and_drops_background_reason() 
     assert_eq!(w.app(app).open("/dev/violet/mic", O_RDONLY), Err(EACCES));
     w.advance_secs(20);
     assert_eq!(w.state(app), State::Frozen, "revoked mic no longer holds background app alive");
+}
+
+#[test]
+fn automatic_internet_only_answers_undecided_declared_network_access() {
+    let mut w = World::boot(Image::new());
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("auto-internet"), "on");
+    w.install("forecast", "caps: net\n");
+    let app = w.open_app("forecast");
+    assert_eq!(w.app(app).sys("auto-internet off"), "error not allowed");
+    assert_eq!(w.app(app).sys("consent net"), "allow");
+    assert!(w.app(app).socket(AF_INET, SOCK_STREAM).is_ok());
+    assert_eq!(w.app(app).sys("consent mic"), "deny");
+    assert_eq!(w.app(settings).sys("auto-internet off"), "ok");
+    assert_eq!(w.app(app).sys("consent net"), "pending");
+    w.answer_prompt(false);
+    let mut w = w.reboot();
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("auto-internet"), "off");
+    assert_eq!(w.app(settings).sys("auto-internet on"), "ok");
+    let app = w.open_app("forecast");
+    assert_eq!(w.app(app).sys("consent net"), "deny");
+    assert_eq!(w.app(app).socket(AF_INET, SOCK_STREAM), Err(EACCES));
 }

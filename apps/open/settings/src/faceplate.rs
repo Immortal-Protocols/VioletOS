@@ -64,6 +64,7 @@ pub enum Action {
     Relay(bool),
     /// Cellular data, on or off.
     Cellular(bool),
+    AutoInternet(bool),
     Meter(bool),
     CellularApnPreset(usize),
     CellularIpFamily(usize),
@@ -222,6 +223,7 @@ enum Act {
     Usb(bool),
     Relay(bool),
     Cellular(bool),
+    AutoInternet(bool),
     Meter(bool),
     NewCode,
     City(usize),
@@ -3058,6 +3060,7 @@ impl Menu {
             }
             Act::Shield(on) => Some(Action::Shield(on)),
             Act::Relay(on) => Some(Action::Relay(on)),
+            Act::AutoInternet(on) => Some(Action::AutoInternet(on)),
             Act::Meter(on) => Some(Action::Meter(on)),
             Act::Cellular(on) => Some(Action::Cellular(on)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),

@@ -93,6 +93,8 @@ fn trusted_ui_never_paints_into_either_open_runtime_surface() {
     const SPARE: u32 = 0xff12_56ab;
     for layer in [false, true] {
         let mut w = phone();
+        let prefs = w.open_app("settings");
+        assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
         set_passcode(&mut w, "1357");
         w.install("notes", "caps: net\n");
         let app = w.open_app("notes");
@@ -233,6 +235,8 @@ fn the_screen_going_off_locks_in_display() {
 #[test]
 fn an_interrupted_question_is_cancelled_without_recording_a_user_answer() {
     let mut w = phone();
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     w.install("myapp", "caps: net\n");
     let app = w.open_app("myapp");
     w.present(app, RED);
