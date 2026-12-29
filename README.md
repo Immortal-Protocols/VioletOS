@@ -169,7 +169,7 @@ apps/                 Built-in apps (no_std Rust) and open apps
   open/               the phone's apps for /apps: home, settings, ladybird, bitchat, agent, music
   lib/violet/         the open apps' shared Rust crate: devices, drawing, the paper look and icons, text, HTTPS
   examples/           Sketches from the open app model RFC
-runtime/              Runtime: protocol.rs (wire format and keys), process.rs, lanes.rs (workers), sdk.rs (app side)
+runtime/              Runtime: protocol.rs (wire format and keys), process.rs, lanes.rs (workers), sdk.rs (the launcher's side; private)
   open/               Open Runtime: syscalls, devices, sockets, file system, memory pool
   arch/               What differs between AArch32 and AArch64 (the qemu64 bootstrap task and the Open Runtime's AArch64 calls)
 services/             One folder per service: touch, display, storage, radio, power, audio, camera, usb-diagnostics, net (the network bridge), files (the file bridge)

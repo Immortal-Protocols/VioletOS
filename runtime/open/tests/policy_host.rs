@@ -504,7 +504,7 @@ fn built_in_manifests_grant_what_the_apps_use() {
 }
 
 /// "min-api:" is read as the other manifest lines are; an app that names no
-/// level, or not a number, runs on any system (manifest.rs `needs_newer_system`).
+/// level, or not a number, runs on any system (manifest.rs `fits_api_level`).
 #[test]
 fn a_manifest_names_the_lowest_api_level_it_needs() {
     assert_eq!(sysui::manifest_min_api("caps: net\nmin-api: 2\n"), 2);

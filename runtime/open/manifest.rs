@@ -125,18 +125,21 @@ impl Runtime {
         }
     }
 
-    /// The API level the app at `path` (/apps/NAME or a file of it) asks for
-    /// in its manifest ("min-api:"), when this system is below it: such an
-    /// app is not started (`launch`), so it never runs against calls and
-    /// devices that are not there. The manifest is the one installed with
-    /// the app, else the image's.
-    pub fn needs_newer_system(&self, path: &str) -> Option<u32> {
-        let name = path.strip_prefix("/apps/")?.split('/').next()?;
+    /// Refuses the app at `path` (/apps/NAME or a file of it) when its
+    /// manifest asks for a higher API level ("min-api:") than this system
+    /// has: such an app is not started (`launch`), so it never runs against
+    /// calls and devices that are not there. The manifest is the one
+    /// installed with the app, else the image's.
+    pub fn fits_api_level(&self, path: &str) -> Result<(), String> {
+        let Some(name) = path.strip_prefix("/apps/").and_then(|rest| rest.split('/').next()) else { return Ok(()) };
         let text = match self.store.entries.iter().find(|e| e.name == name && !e.package) {
             Some(e) => e.manifest.as_str(),
-            None => policy::image_manifest(self.book.table, name)?,
+            None => policy::image_manifest(self.book.table, name).unwrap_or(""),
         };
-        Some(super::sysui::manifest_min_api(text)).filter(|&need| need > super::abi::API_LEVEL)
+        match super::sysui::manifest_min_api(text) {
+            need if need > super::abi::API_LEVEL => Err(alloc::format!("{} needs API level {}; this system has {}", path, need, super::abi::API_LEVEL)),
+            _ => Ok(()),
+        }
     }
 
     /// Does app `i` hold `cap` now, without asking anyone?
