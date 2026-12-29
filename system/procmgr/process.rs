@@ -131,7 +131,7 @@ pub fn panicked() -> ! {
         }
         st.add(ST_PANIC).write_volatile(PANIC_MAGIC);
     }
-    unsafe { core::arch::asm!("udf #1", options(noreturn)) }
+    unsafe { core::arch::asm!("udf #86", options(noreturn)) }
 }
 
 fn status_page() -> &'static mut [u32] {

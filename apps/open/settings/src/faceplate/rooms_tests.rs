@@ -1030,3 +1030,37 @@ fn pictures_of_the_keyboards_pages() {
     }
     look::wear(look::Settings::default());
 }
+
+#[test]
+fn report_on_system_is_local_details_are_separate_and_clear_asks_first() {
+    let _held = look::hold_worn();
+    calm(false);
+    let details = pages::problem_details(&format!(
+        "kind=app sha={} value=65540 commit={} arch=aarch64 log=PASSWORD", "ab".repeat(32), "cd".repeat(20)));
+    assert_eq!(details.len(), 10);
+    assert!(details.iter().all(|(_, v)| !v.contains("PASSWORD")));
+    assert!(pages::problem_details("kind=app sha=private value=99 commit=secret arch=password").is_empty());
+    assert_eq!(pages::problem_details("previous=1 arch=aarch64"), [("Earlier session", "Code only".into())]);
+    let st = Status { incident: Some("V1-A11".into()), repeats: 2, details, ..full() };
+    let mut rooms = at("about", &st);
+    tap(&mut rooms, &st, |a| *a == Act::Open(Page::Problems));
+    rest(&mut rooms, &st);
+    assert_eq!(rooms.page(), Page::Problems);
+    shot(&still_frame(&rooms, &st), "report");
+    tap(&mut rooms, &st, |a| *a == Act::Open(Page::ProblemDetails));
+    rest(&mut rooms, &st);
+    assert_eq!(rooms.page(), Page::ProblemDetails);
+    shot(&still_frame(&rooms, &st), "report-details");
+    let memory = Status { incident: Some("V1-M01".into()), ..st.clone() };
+    let mut check = at("problems", &memory);
+    tap(&mut check, &memory, |a| *a == Act::Open(Page::Memory));
+    rest(&mut check, &memory);
+    assert_eq!(check.page(), Page::Memory);
+    for yes in [false, true] {
+        let mut rooms = at("problems", &st);
+        assert_eq!(tap(&mut rooms, &st, |a| *a == Act::AskClearIncident), None);
+        rest(&mut rooms, &st);
+        assert_eq!(answer(&mut rooms, &st, yes), yes.then_some(Action::ClearIncident));
+    }
+    look::wear(look::Settings::default());
+}

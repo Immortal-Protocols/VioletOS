@@ -201,6 +201,7 @@ struct UpdateSheet: View {
                     .font(Violet.text(13))
                     .foregroundStyle(Violet.ink)
                     .fixedSize(horizontal: false, vertical: true)
+                ReportProblemButton(area: .update)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)

@@ -75,6 +75,7 @@ pub enum Action {
     /// "passcode set" or "passcode off": the system's own keypad takes the screen.
     Passcode(&'static str),
     PowerOff,
+    ClearIncident,
     Restart,
     /// The keyboard forgets what it has learned, in every application.
     ForgetWords,
@@ -132,6 +133,8 @@ pub enum Page {
     Time,
     Power,
     About,
+    Problems,
+    ProblemDetails,
     Apps,
     /// One application (Settings › Applications › one): which is `Menu::app`.
     App,
@@ -171,7 +174,7 @@ pub enum Page {
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 19] = [
+const PAGES: [Page; 20] = [
     Page::Cellular,
     Page::Apn,
     Page::NetTest,
@@ -189,6 +192,7 @@ const PAGES: [Page; 19] = [
     Page::Usb,
     Page::Time,
     Page::About,
+    Page::Problems,
     Page::Link,
     Page::Power,
 ];
@@ -231,6 +235,7 @@ enum Act {
     RestoreHome(usize),
     AskDeleteAll,
     AskPowerOff,
+    AskClearIncident,
     /// (Studio) Ask first: what the keyboard has learned goes.
     AskForgetWords,
     /// (Studio) A keyboard that is on this phone is put on; a language is switched on or off.
@@ -424,6 +429,8 @@ fn title(page: Page) -> &'static str {
         Page::Time => "Date and time",
         Page::Power => "Power",
         Page::About => "About",
+        Page::Problems => "Report a problem",
+        Page::ProblemDetails => "Technical details",
         Page::Apps => "Applications",
         Page::App => "Application",
         Page::Apn => "Access point",
@@ -466,6 +473,19 @@ fn vpn_rows(st: &Status) -> Vec<(Row, Act)> {
         rows.push((Row::new("Disconnect VPN").caption("Restore the ordinary network route"), Act::VpnStop));
     }
     rows
+}
+
+// Let the user inspect an existing local page. These actions never start an
+// update, quit an app or change permissions.
+fn problem_step(code: &str) -> Option<(&'static str, &'static str, Act)> {
+    match code {
+        "V1-M01" => Some(("Check memory", "box", Act::Open(Page::Memory))),
+        "V1-S01" | "V1-S02" | "V1-S03" | "V1-B01" | "V1-R01" =>
+            Some(("Review system version", "download", Act::System(Section::Updates))),
+        "V1-A04" | "V1-A06" | "V1-A11" | "V1-A00" | "V1-P01" =>
+            Some(("Review applications", "grid", Act::Open(Page::Apps))),
+        _ => None,
+    }
 }
 
 fn page(page: Page, st: &Status) -> Vec<Part> {
@@ -729,7 +749,37 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             vec![
                 rows(None, vec![info("System", "VioletOS"), info("Device", &device_name()), info("Kernel", "seL4 · AArch64")]),
                 rows(None, second),
+                rows(None, vec![nav("Report a problem", "info", String::new(), Act::Open(Page::Problems))]),
             ]
+        }
+        Page::Problems => {
+            let (code, tip) = pages::problem(st.incident.as_deref());
+            let mut checks = vec![nav("Technical details", "info", String::new(), Act::Open(Page::ProblemDetails))];
+            if let Some((name, icon, act)) = problem_step(code) {
+                checks.push(nav(name, icon, String::new(), act));
+            }
+            let mut out = vec![
+                rows(None, vec![info("Latest code", code), info("Occurrences", &st.repeats.to_string()), info("Device", &device_name())]),
+                Part::Note(tip),
+                Part::Note("Only the code and count can survive a restart. Nothing is sent automatically."),
+                rows(None, checks),
+                rows(Some("Report from another device"), vec![info("Private email", "bugs@tellviolet.com")]),
+                Part::Note("For a public report, open Issues in Immortal-Protocols/VioletOS on GitHub. On Mac, choose Report a Problem from the Help menu in Violet Agent."),
+                Part::Note("Include the code and steps. Leave out private information, passwords and logs."),
+            ];
+            if st.incident.is_some() {
+                out.push(rows(None, vec![(Row::new("Clear code"), Act::AskClearIncident)]));
+            }
+            out
+        }
+        Page::ProblemDetails => {
+            let mut out = vec![Part::Note("Share only by private email if needed. Join the SHA rows in order for the program hash and the OS rows for the system commit.")];
+            if st.details.is_empty() {
+                out.push(Part::Note("Details unavailable. Open this page on the unlocked phone."));
+            } else {
+                out.push(rows(None, st.details.iter().map(|(k, v)| info(k, v)).collect()));
+            }
+            out
         }
         Page::Apps if st.installed.is_empty() => vec![
             Part::Empty("No applications yet"),
@@ -2021,6 +2071,10 @@ impl Menu {
         self.stack.iter().any(|(p, _)| *p == Page::Privacy)
     }
 
+    pub fn on_details(&self) -> bool {
+        (if studio::on() { self.rooms.page() } else { self.page() }) == Page::ProblemDetails
+    }
+
     /// Memory is open (in view or under the page in view): `/dev/violet/sys memory` is polled.
     pub fn on_memory(&self) -> bool {
         if studio::on() {
@@ -3010,7 +3064,7 @@ impl Menu {
                 // Memory reads the runtime's pool and per-app memory report)
                 match page {
                     Page::NetTest => Some(Action::NetTest),
-                    Page::Privacy | Page::Memory | Page::Battery => Some(Action::App),
+                    Page::Privacy | Page::Memory | Page::Battery | Page::Problems | Page::ProblemDetails => Some(Action::App),
                     _ => None,
                 }
             }
@@ -3076,6 +3130,10 @@ impl Menu {
                 let all: Vec<String> = st.installed.iter().map(|a| a.name.clone()).collect();
                 let ask = Dialog::new(format!("Delete all {} applications?", all.len()), "They cannot be brought back.", "Delete all", Tone::Fault);
                 self.dialog = Some((ask, Action::Uninstall(all)));
+                None
+            }
+            Act::AskClearIncident => {
+                self.dialog = Some((Dialog::new("Clear code?", "The count and technical details go too.", "Clear", Tone::Fault), Action::ClearIncident));
                 None
             }
             Act::AskPowerOff => {
@@ -4853,6 +4911,30 @@ mod tests {
         menu.draw(&mut cv, &st, &Fonts::faceplate());
         st.consents = None;
         assert!(matches!(page(Page::Privacy, &st).as_slice(), [Part::Note(_)]));
+    }
+
+    #[test]
+    fn troubleshooting_opens_local_views_without_mutating_the_phone() {
+        assert!(matches!(problem_step("V1-M01"), Some((_, _, Act::Open(Page::Memory)))));
+        assert!(matches!(problem_step("V1-A04"), Some((_, _, Act::Open(Page::Apps)))));
+        assert!(matches!(problem_step("V1-S03"), Some((_, _, Act::System(Section::Updates)))));
+        assert!(problem_step("unexpected command").is_none());
+    }
+
+    #[test]
+    fn problems_shows_only_known_codes_and_never_the_network_name() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let mut st = Status { wifi: "private-name".into(), ..Default::default() };
+        assert!(page(Page::About, &st).iter().any(|p| matches!(p, Part::Rows { rows, .. }
+            if rows.iter().any(|(_, a)| *a == Act::Open(Page::Problems)))));
+        for (input, expected) in [("V1-A11", "V1-A11"), ("V1-R01", "V1-R01"), ("private-name", "None recorded")] {
+            st.incident = Some(input.into());
+            let parts = page(Page::Problems, &st);
+            assert!(matches!(&parts[0], Part::Rows { rows, .. } if rows[0].0.value.as_deref() == Some(expected)));
+            assert!(!parts.iter().any(|p| matches!(p, Part::Rows { rows, .. }
+                if rows.iter().any(|(r, _)| r.value.as_deref() == Some("private-name")))));
+        }
     }
 
     #[test]

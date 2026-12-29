@@ -13,6 +13,8 @@ The look is dark layered paper with cream icons pressed into it ([paper.rs](apps
 
 **Rust is the preferred language for new VioletOS code**, including services, drivers and application logic.
 
+[Inspect or report a problem](docs/reporting.md) on a phone or Mac.
+
 ## SDK and runtime policies
 
 Outside developers write open apps. The contract they build against is the **device ABI**: the Linux system calls the [Open Runtime](runtime/open/README.md) answers plus the `/dev/violet` devices, on AArch64. The [`violet` crate](apps/lib/violet) and the Python module are bindings over it. Each surface has its own rule, set by where its code lives: code built into the app may break at a major version, code shipped with the system only grows.

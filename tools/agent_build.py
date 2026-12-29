@@ -7,7 +7,7 @@ user asks for on the phone (docs/agent-protocol.md, companion/mac).
 
 `setup` copies tools/agent-workspace (the recipe in AGENTS.md and the build
 script), one working native example (Stopwatch, as apps/example), a Python
-example (apps/pyexample) with the violet Python module, and the crates the
+example (python/tally) with the violet Python module, and the crates the
 apps may use into DIR (default build/agent-workspace), then builds the native
 example once so later builds reuse the compiled violet crate. `build` works
 offline and writes only inside DIR, so it runs inside Codex's workspace-write
@@ -50,6 +50,14 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build_initfs  # noqa: E402
 import elf_check  # noqa: E402
 import violet_toolchain as tc  # noqa: E402
+import violet_symbols as symbols  # noqa: E402
+
+
+def symbol_dir(work):
+    # App authors keep their own symbols with local build products, never in an install bundle.
+    if os.environ.get("VIOLET_SYMBOL_DIR"):
+        return symbols.archive_root()
+    return work / "target" / ".violet-symbols"
 
 DEFAULT = ROOT / "build/agent-workspace"
 TEMPLATE = ROOT / "tools/agent-workspace"
@@ -194,10 +202,12 @@ def environment(work, *, target_flags=False):
         "TMPDIR": str(work / "target/tmp"),
     })
     if target_flags:
+        env.update(CARGO_PROFILE_AGENT_STRIP="none", CARGO_PROFILE_AGENT_DEBUG="line-tables-only")
         # The target's link inputs live in the phone's own workspace. Keep
         # Application Support paths intact when Cargo passes them to rustc.
         seal = build_initfs.relro_seal(work / "target" / target / "relro-seal.o", arch=arch) if build_initfs.pie() else None
         flags = ["-C", "linker-flavor=ld.lld", *a["cpu"], *build_initfs.pie_flags(rustc, seal=seal, arch=arch)]
+        flags.append(f"--remap-path-prefix={work}=/workspace")
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(map(str, flags))
     (work / "target/tmp").mkdir(parents=True, exist_ok=True)
     return cargo, env, arch
@@ -574,10 +584,8 @@ def build_python(work, name):
     except subprocess.TimeoutExpired:
         checked = f"still running after {CHECK_SECONDS} s of check taps, without errors"
     out = out_dir / name
-    if not source.startswith("#!"):
-        source = "#!/bin/python3\n" + source
     try:
-        out.write_bytes(with_manifest(app, source.encode()))
+        out.write_bytes(with_manifest(app, symbols.python_image(source, root=symbol_dir(work))))
     except SystemExit as e:
         return fail(f"{e}\n")
     seconds = round(time.monotonic() - start, 1)
@@ -610,6 +618,12 @@ def build_c_app(work, name):
     _, env, _ = environment(work)
     clang = tc.find_llvm_bin("clang", repo=ROOT)
     sysroot = tc.find_musl_sysroot(arch, repo=ROOT)
+    if sysroot is None:
+        # The source checkout's local musl build, also used by build_initfs.
+        import build_python
+        local = build_python.TARGETS[arch].sysroot
+        if (local / "lib/libc.a").is_file() and (local / "include").is_dir():
+            sysroot = local
     builtins = tc.find_builtins(arch, clang_bin=clang, repo=ROOT)
     if clang is None or sysroot is None or builtins is None:
         raise SetupProblem("C builds need the shipped clang, musl sysroot and compiler builtins")
@@ -632,7 +646,7 @@ def build_c_app(work, name):
          "--target", target, ROOT / "tools/relro_seal.rs", "-o", seal],
         [clang, *build_initfs.ARCHES[arch]["c_flags"], "--sysroot=" + str(sysroot),
          "-isystem", sysroot / "include", "-fPIE", "-static-pie", "-nostdlib",
-         "-Wl,-z,text,-z,relro,-z,max-page-size=65536,-s", "-fuse-ld=lld",
+         "-Wl,-z,text,-z,relro,-z,max-page-size=65536", "-gline-tables-only", "-fuse-ld=lld",
          "-B" + str(clang.parent), "-O3", *flags, "-fno-math-errno",
          "-fno-strict-aliasing", "-fwrapv", "-ffile-prefix-map=" + str(app) + "=/app",
          sysroot / "lib/rcrt1.o", sysroot / "lib/crti.o", seal, *sources,
@@ -643,8 +657,9 @@ def build_c_app(work, name):
                                 capture_output=True, text=True)
         if result.returncode:
             return failed(work, name, result.stderr, time.monotonic() - start, language="c")
-    elf_check.check({name: out.read_bytes()}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
-    out.write_bytes(with_manifest(app, out.read_bytes()))
+    program = symbols.app_image(out, arch, root=symbol_dir(work))
+    elf_check.check({name: program}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
+    out.write_bytes(with_manifest(app, program))
     title = (app / "app.txt").read_text().strip() if (app / "app.txt").exists() else name.title()
     print(json.dumps({"ok": True, "name": name, "title": title, "path": str(out),
                       "bytes": out.stat().st_size, "seconds": round(time.monotonic()-start, 1),
@@ -692,17 +707,19 @@ def build_game_app(work, name, game):
                 elf = deadwest_build.build(app, out, toolchain)
             else:
                 import roadkill_build
-                elf = roadkill_build.build(app, out, toolchain, ROOT / "tools/roadkill-renderer/renderer.a")
+                elf = roadkill_build.build(app, out, toolchain, ROOT / "tools/roadkill-renderer/renderer.a",
+                                           symbols_root=symbol_dir(work))
         except subprocess.CalledProcessError as e:
             said.seek(0)
             e.stderr = said.read() or None
             raise
-    info = elf_check.inspect(elf.read_bytes())
+    program = symbols.app_image(elf, "aarch64", root=symbol_dir(work))
+    info = elf_check.inspect(program)
     if info is None or elf_check.problems(info) or not info["pie"]:
         raise SystemExit("Native game output failed the VioletOS loader check")
     artifact = work / "target/agent-out" / name
     artifact.parent.mkdir(parents=True, exist_ok=True)
-    artifact.write_bytes(with_manifest(app, elf.read_bytes()))
+    artifact.write_bytes(with_manifest(app, program))
     print(json.dumps({"ok": True, "name": name, "title": (app / "app.txt").read_text().strip() if (app / "app.txt").is_file() else name,
                       "path": str(artifact), "bytes": artifact.stat().st_size,
                       "seconds": round(time.monotonic()-start,1), "arch":"aarch64"}))
@@ -780,18 +797,15 @@ def build(work, name):
     # The same gate as the system image: a position-independent program the
     # phone's loader takes (W^X, code in its own pages, relocations it can apply).
     try:
-        elf_check.check({name: out.read_bytes()}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
-    except SystemExit as e:
-        return failed(work, name, str(e), seconds)
-    if (app / build_initfs.MANIFEST).exists():
-        # Cargo's own output stays as it is; the phone gets the program with its manifest.
+        program = symbols.app_image(out, arch, root=symbol_dir(work))
+        elf_check.check({name: program}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
+        # Always ship the stripped copy, even without a manifest.
         packed = work / "target/agent-out" / name
         packed.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            packed.write_bytes(with_manifest(app, out.read_bytes()))
-        except SystemExit as e:
-            return failed(work, name, str(e), seconds)
+        packed.write_bytes(with_manifest(app, program))
         out = packed
+    except SystemExit as e:
+        return failed(work, name, str(e), seconds)
     title = (app / "app.txt").read_text().strip() if (app / "app.txt").exists() else name.title()
     print(json.dumps({"ok": True, "name": name, "title": title, "path": str(out), "bytes": out.stat().st_size, "seconds": seconds,
                       "arch": arch}))

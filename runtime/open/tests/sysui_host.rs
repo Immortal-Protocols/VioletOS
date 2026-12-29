@@ -905,3 +905,153 @@ fn usb_tap_ordinary_app_offer_allowlist_and_agent_offer_authority() {
         assert!(!usb_tap_may_accept_app_offer(line, &home_front, true, offer), "{line} / {offer:?}");
     }
 }
+
+#[test]
+fn only_visible_unlocked_settings_can_read_the_runtime_incident() {
+    let c = Caller { settings: true, system: true, front: true, ..Default::default() };
+    for (incident, code) in [
+        (Incident::for_signal(11), "V1-A11"), (Incident::for_signal(4), "V1-A04"),
+        (Incident::for_signal(6), "V1-A06"), (Incident::for_signal(7), "V1-A00"),
+        (Incident::RuntimeRecovered, "V1-R01"), (Incident::OutOfMemory, "V1-M01"),
+    ] {
+        assert_eq!(incident.visible_code(&c), Some(code));
+        for denied in [
+            Caller { settings: false, ..c }, Caller { front: false, ..c },
+            Caller { covered: true, ..c }, Caller { locked: true, ..c },
+            Caller { usb: true, ..c },
+        ] {
+            assert_eq!(incident.visible_code(&denied), None);
+        }
+    }
+}
+
+#[test]
+fn only_an_explicit_on_phone_action_can_inspect_or_clear_details() {
+    let owner = Caller { settings: true, system: true, front: true, ..Default::default() };
+    for arg in ["details", "clear"] {
+        assert!(may("incident", Some(arg), &owner).is_ok());
+        assert!(needs_a_hand(&format!("incident {arg}"), false));
+        for denied in [
+            Caller { settings: false, ..owner }, Caller { locked: true, ..owner },
+            Caller { front: false, ..owner }, Caller { covered: true, ..owner },
+            Caller { usb: true, ..owner },
+        ] {
+            assert!(may("incident", Some(arg), &denied).is_err());
+        }
+    }
+    assert!(may("python-fault", Some("42"), &Caller { usb: true, ..owner }).is_err());
+}
+
+#[test]
+fn only_main_text_pcs_are_relocated_and_interpreter_hints_are_scoped() {
+    use incident::Program;
+    for base in [0, 0x3310_0000, 0x7234_5600_0000] {
+        let text = Some((base, 0x10000, 4096));
+        let mut program = Program::identify(text, true, false, Some([1; 32]));
+        assert_eq!(program.linked_pc(base + 0x10ffc), Some(0x10ffc));
+        for outside in [0, base + 0xffff, base + 0x11000, u64::MAX] {
+            assert!(program.linked_pc(outside).is_none());
+        }
+        assert!(!program.traceback("42"));
+        assert!(Program::identify(text, true, false, None).linked_pc(base + 0x10000).is_none());
+        let mut script = Program::identify(text, false, true, Some([2; 32]));
+        assert_eq!(script.linked_pc(base + 0x10000), None);
+        for invalid in ["", "0", "12 SECRET", "-1", "1000001", "é", "2\n3"] {
+            assert!(!script.traceback(invalid));
+        }
+        assert!(script.traceback("123") && matches!(script, Program::Python { line: 123, digest } if digest == [2; 32]));
+    }
+}
+
+#[test]
+fn one_bounded_record_no_identifiers_on_disk_or_flood_of_writes() {
+    use incident::{Book, Location};
+    let here = Some(Location { digest: [0xbe; 32], value: 0xdeadc0de });
+    let mut book = Book::default();
+    assert_eq!(book.save_due(0), None);
+    book.note(Incident::BadAccess, here);
+    book.note(Incident::BadAccess, here);
+    assert_eq!(book.count, 2);
+    let saved = book.save_due(1).unwrap();
+    assert_eq!(&saved, &[b'V', 1, 1, 2, 0]);
+    book.note(Incident::BadAccess, Some(Location { digest: [0xcf; 32], value: 0xdeadc0de }));
+    assert_eq!(book.count, 1);
+    book.note(Incident::Python, here);
+    assert_eq!(book.save_due(200), None);
+    assert!(book.save_due(60_000_000_001).is_some());
+    let mut later = Book::default();
+    for bad in [&[][..], &[b'V', 1, 255, 2, 0], &[b'V', 1, 1, 0, 0], &[b'V', 2, 1, 1, 0], &[b'V', 1, 1, 1, 0, 1]] {
+        later.restore(bad);
+        assert_eq!(later.last, None);
+    }
+    later.restore(&saved);
+    assert_eq!(later.last, Some(Incident::BadAccess));
+    assert!(later.previous && later.location.is_none() && later.count == 2);
+    later.note(Incident::BadAccess, None);
+    assert!(!later.previous && later.count == 1);
+    later.restore(&saved);
+    assert_eq!(later.count, 1);
+    later.count = u16::MAX;
+    later.note(Incident::BadAccess, None);
+    assert_eq!(later.count, u16::MAX);
+}
+
+#[test]
+fn only_a_confirmed_boot_probe_is_consumed() {
+    let mut page = [0x1111_1111; 13];
+    page[..5].copy_from_slice(&[6, 0x31524956, 3, 29, 0x100084]);
+    let mut book = incident::Book::default();
+    book.acknowledge_probe(4, 29, |i| page[i]);
+    book.restore(&[b'V', 1, 2, 2, 0]);
+    book.supervisor(|i| page[i]);
+    assert_eq!(book.last, Some(Incident::IllegalInstruction));
+    assert!(book.previous && book.count == 2 && book.location.is_none());
+    for (before, id, kind) in [(4, 28, 3), (2, 29, 3), (4, 29, 2)] {
+        page[2] = kind;
+        let mut other = incident::Book::default();
+        other.acknowledge_probe(before, id, |i| page[i]);
+        other.supervisor(|i| page[i]);
+        assert_eq!(other.service, Some(29));
+    }
+    assert_eq!(incident::instruction_pc(0x100100, false), 0x100100);
+    assert_eq!(incident::instruction_pc(0x100100, true), 0x100102);
+    assert!(incident::instruction_pc(u32::MAX, true) > u64::from(u32::MAX));
+}
+
+#[test]
+fn service_evidence_is_typed_stable_and_consumed_once() {
+    let owner = Caller { settings: true, front: true, ..Default::default() };
+    let mut book = incident::Book::default();
+    let mut page = [0x1111_1111; 13];
+    page[..5].copy_from_slice(&[2, 0x31524956, 3, 24, 0x100084]);
+    let mut reads = 0;
+    book.supervisor(|i| {
+        if i == 0 {
+            reads += 1;
+            return reads * 2; // writer replaced the record during the copy
+        }
+        page[i]
+    });
+    assert!(book.last.is_none());
+    book.supervisor(|i| page[i]);
+    assert_eq!(book.last.unwrap().visible_code(&owner), Some("V1-S03"));
+    assert_eq!(book.service, Some(24));
+    assert_eq!(book.location, Some(incident::Location { digest: [0x11; 32], value: 0x100084 }));
+    book.supervisor(|i| page[i]);
+    assert_eq!(book.count, 1);
+    book.clear();
+    book.supervisor(|i| page[i]);
+    assert!(book.last.is_none());
+    for (serial, kind, id, code) in [(4, 2, 3, "V1-S02"), (6, 1, 3, "V1-S01"), (8, 4, 0, "V1-B01")] {
+        page[0] = serial;
+        page[2] = kind;
+        page[3] = id;
+        if kind == 1 {
+            page[4] = 0x700000; // not a service PC
+        }
+        book.supervisor(|i| page[i]);
+        assert_eq!(book.last.unwrap().visible_code(&owner), Some(code));
+        assert!(book.location.is_none());
+    }
+    assert!(book.previous);
+}

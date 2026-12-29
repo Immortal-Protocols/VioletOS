@@ -31,6 +31,7 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 import violet_build_cas as cas
 import violet_toolchain as tc
+import violet_symbols as symbols
 LIMIT = 0x06000000
 TARGET = "armv7-unknown-linux-musleabihf"
 
@@ -114,6 +115,8 @@ def pie():
 
 def _cargo_dev_profile_env(env):
     """In non-release builds, allow faster thin-LTO / multi-CGU codegen while preserving VIOLET_RELEASE=1 parity."""
+    if symbols.enabled():
+        env.update(CARGO_PROFILE_RELEASE_STRIP="none", CARGO_PROFILE_RELEASE_DEBUG="line-tables-only")
     if env.get("VIOLET_RELEASE") != "1" and env.get("VIOLET_RELEASE_PARITY") != "1":
         env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")
         env.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "4")
@@ -205,7 +208,7 @@ def build_rust(source, out, arch="aarch32"):
     rustc_sys = cas.rust_sysroot(rustc)
     seal = relro_seal(arch=arch) if pie() else None
     cmd = [
-        rustc, "--edition=2021", "-O", "-C", "strip=symbols", "--target", a["target"], *a["cpu"],
+        rustc, "--edition=2021", "-O", "-C", "debuginfo=line-tables-only" if symbols.enabled() else "strip=symbols", "--target", a["target"], *a["cpu"],
         *pie_flags(rustc, seal=seal, arch=arch), *cas.rust_remap_flags(ROOT, out.parent, sysroot=rustc_sys),
         "-C", f"linker={lld}", "-C", "linker-flavor=ld.lld",
     ]
@@ -437,7 +440,7 @@ def build_go(folder, out, arch="aarch32"):
                GOCACHE=str(out.parent / "go-cache"), GOPATH=str(out.parent / "go-path"), GOFLAGS="-trimpath")
     if not (folder / "go.mod").exists():
         env["GO111MODULE"] = "off"
-    subprocess.run([go, "build", "-ldflags=-s -w", "-o", out.resolve(), "."], cwd=folder, env=env, check=True)
+    subprocess.run([go, "build", *(["-ldflags=-compressdwarf=false"] if symbols.enabled() else ["-ldflags=-s -w"]), "-o", out.resolve(), "."], cwd=folder, env=env, check=True)
 
 
 def c_toolchain(arch="aarch32"):
@@ -468,6 +471,8 @@ def c_toolchain(arch="aarch32"):
         link = ["-static-pie", "-Wl,-z,text", "-Wl,-z,relro", "-fuse-ld=lld", "-nostdlib", str(sysroot / "lib/rcrt1.o"),
                 str(sysroot / "lib/crti.o"), str(relro_seal(arch=arch))]
     tail = [f"-L{sysroot / 'lib'}", "-lc", str(builtins), str(sysroot / "lib/crtn.o")]
+    if symbols.enabled():
+        flags.append("-gline-tables-only")
     return clang, flags, link, tail
 
 
@@ -956,10 +961,10 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                             "--manifest-path", str(app / "Cargo.toml"), "--bin", "wireguard",
                             "--features", "violet/image-fonts"], cwd=app, env=env, check=True)
             binary = Path(env["CARGO_TARGET_DIR"]) / target / "release" / "wireguard"
-            return ("bin", app.name, binary.read_bytes(), False)
+            return ("bin", app.name, symbols.app_image(binary, arch), False)
         if app.name == "ladybird":
             try:
-                return ("bin", app.name, build_ladybird(app, arch).read_bytes(), False)
+                return ("bin", app.name, symbols.app_image(build_ladybird(app, arch), arch), False)
             except (SystemExit, subprocess.CalledProcessError) as e:
                 if release_strict:
                     raise
@@ -974,7 +979,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                     raise
                 print(f"skipping {app.name}: {e}", file=sys.stderr)
                 return None
-            return ("bin", app.name, binary.read_bytes(), elf_check.fixed_test_program(ROOT, app))
+            return ("bin", app.name, symbols.app_image(binary, arch), elf_check.fixed_test_program(ROOT, app))
         if (app / "main.c").exists():
             binary = work / app.name
             try:
@@ -984,7 +989,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                     raise
                 print(f"skipping {app.name}: {e}", file=sys.stderr)
                 return None
-            return ("bin", app.name, binary.read_bytes(), False)
+            return ("bin", app.name, symbols.app_image(binary, arch), False)
         if (app / "main.rs").exists():
             binary = work / app.name
             try:
@@ -994,7 +999,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                     raise
                 print(f"skipping {app.name}: {e}", file=sys.stderr)
                 return None
-            return ("bin", app.name, binary.read_bytes(), False)
+            return ("bin", app.name, symbols.app_image(binary, arch), False)
         if (app / "Cargo.toml").exists():
             return ("cargo", app, None, False)
         tree = []
@@ -1045,7 +1050,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             if cargo_out:
                 for app in active_apps:
                     if app.name not in standalone and (app / "Cargo.toml").exists():
-                        files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
+                        files[f"apps/{app.name}"] = (symbols.app_image(cargo_out / cargo_package(app), arch), 0o100755)
     if board == "play" and (meter := os.environ.get("VIOLET_METER_DIR")):
         cargo, env = cargo_build_env(arch)
         target = ARCHES[arch]["target"]
@@ -1053,7 +1058,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                         "--manifest-path", str(Path(meter).resolve() / "Cargo.toml"),
                         "--features", "violet/image-fonts"], env=env, check=True)
         binary = Path(env["CARGO_TARGET_DIR"]) / target / "release" / "meter"
-        files["apps/meter"] = (binary.read_bytes(), 0o100755)
+        files["apps/meter"] = (symbols.app_image(binary, arch), 0o100755)
         files["etc/cell-meter"] = (b"1", 0o100444)
     # Ship the handoff's offline region by default: Lastbook's own map set, the centre of
     # Berlin (Faceplate round 23). A regional Lastbook import can replace it without changing
@@ -1167,6 +1172,15 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         tmp_out = out.with_name(f".{out.name}.{os.getpid()}.tmp")
         tmp_out.write_bytes(out_bytes)
         os.replace(tmp_out, out)
+    if symbols.enabled():
+        index = {"sha256": hashlib.sha256(out_bytes).hexdigest(),
+                 "apps": {name: "app-" + hashlib.sha256(data).hexdigest()
+                          for name, (data, _) in files.items()
+                          if name.startswith("apps/") and data.startswith(b"\x7fELF")}}
+        for name, (data, _) in files.items():
+            if name.startswith("apps/") and name.endswith("/main.py"):
+                index["apps"][name] = symbols.python_source(data, root=symbols.archive_root())
+        out.with_name(out.name + ".symbols.json").write_text(json.dumps(index, sort_keys=True))
     print(f"open apps image: {len(files)} files, {len(out_bytes)} bytes -> {out}")
 
 

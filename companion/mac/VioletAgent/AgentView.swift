@@ -1526,8 +1526,11 @@ private struct BuildRow: View {
                 time
             }
             if !running {
-                Text(label).font(Violet.text(13).weight(.medium))
-                    .foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.inkSoft)
+                HStack(alignment: .firstTextBaseline) {
+                    Text(label).font(Violet.text(13).weight(.medium))
+                        .foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.inkSoft)
+                    if build.status == .failed { ReportProblemButton(area: .build) }
+                }
             }
             // checked and not installed yet: why, in a sentence (nothing when it is about to be)
             if build.waitsToInstall { WaitingToInstallReason().environment(\.buildHandOff, handOff.about(build)) }
