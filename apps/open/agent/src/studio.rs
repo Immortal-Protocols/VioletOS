@@ -301,7 +301,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     let glyph = if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
         "arrow-up"
     } else if a.phone.is_some() {
-        "arrow-up"
+        if cfg!(feature = "phone-voice") { "mic" } else { "arrow-up" }
     } else if talking(a) {
         "stop"
     } else {

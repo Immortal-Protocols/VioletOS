@@ -3,6 +3,8 @@ use crate::{llm, Activity, Agent, Msg};
 
 pub(crate) struct Phone {
     page: Page,
+    #[cfg(feature = "phone-voice")]
+    speech: Option<speech::Turn>,
     tx: mpsc::SyncSender<Update>,
     rx: mpsc::Receiver<Update>,
     cancel: Arc<AtomicBool>,
@@ -13,6 +15,8 @@ impl Phone {
     pub(crate) fn new(paired: bool) -> Self {
         let (tx, rx) = mpsc::sync_channel(32);
         Self {
+            #[cfg(feature = "phone-voice")]
+            speech: None,
             page: Page::new(auth::account(), paired),
             tx,
             rx,
@@ -22,9 +26,13 @@ impl Phone {
         }
     }
     pub(crate) fn idle(&self) -> bool {
+        #[cfg(feature = "phone-voice")]
+        if self.speech.is_some() { return false; }
         self.page.busy == Busy::Idle && self.page.action.is_none()
     }
     pub(crate) fn close(&mut self) {
+        #[cfg(feature = "phone-voice")]
+        self.speech.take();
         self.service.take();
     }
 }
@@ -72,7 +80,57 @@ impl Agent {
         }
         self.dirty = true;
     }
+    #[cfg(feature = "phone-voice")]
+    pub(crate) fn press_phone_mic(&mut self) {
+        let Some(phone) = self.phone.as_mut() else { return };
+        if !self.focused || !phone.idle() || phone.page.settings || phone.page.account.is_none()
+            || phone.page.retry || self.models.open || self.change_route {
+            self.composer.message = "Finish the current action first.".into();
+        } else {
+            match speech::Turn::start() {
+                Ok(turn) => {
+                    phone.speech = Some(turn);
+                    self.composer.message = "Listening… Release to send.".into();
+                }
+                Err(e) => self.composer.message = e.into(),
+            }
+        }
+        self.dirty = true;
+    }
+    #[cfg(feature = "phone-voice")]
+    pub(crate) fn release_phone_mic(&mut self) {
+        if self.phone.as_ref().and_then(|p| p.speech.as_ref()).is_some_and(speech::Turn::release) {
+            self.composer.message = "Transcribing on phone…".into();
+            self.dirty = true;
+        }
+    }
+    #[cfg(feature = "phone-voice")]
+    pub(crate) fn cancel_phone_mic(&mut self) {
+        if self.phone.as_mut().and_then(|p| p.speech.take()).is_some() {
+            self.composer.message = "Recording cancelled.".into();
+            self.dirty = true;
+        }
+    }
+    #[cfg(feature = "phone-voice")]
+    fn poll_phone_mic(&mut self) {
+        let phone = self.phone.as_mut().unwrap();
+        let Some(result) = phone.speech.as_ref().and_then(speech::Turn::poll) else { return };
+        phone.speech.take();
+        if !self.focused || self.change_route || !phone.idle() || phone.page.settings
+            || phone.page.retry || self.models.open || phone.page.account.is_none()
+            || !self.composer.draft.trim().is_empty() || !self.composer.attachments.is_empty() {
+            self.composer.message = "Voice input cancelled.".into();
+        } else {
+            match result {
+                Ok(line) => self.phone_send(line),
+                Err(e) => self.composer.message = e.into(),
+            }
+        }
+        self.dirty = true;
+    }
     pub(crate) fn poll_phone(&mut self) {
+        #[cfg(feature = "phone-voice")]
+        self.poll_phone_mic();
         let phone = self.phone.as_mut().unwrap();
         let mut changed = false;
         while let Ok(event) = phone.rx.try_recv() {

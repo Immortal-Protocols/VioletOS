@@ -20,6 +20,7 @@ dependencies = [
  "rqrr",
  "rustls",
  "serde_json",
+ "tinyasr",
  "violet",
  "violet-native-build",
  "webpki-roots 0.26.11",
@@ -782,6 +783,10 @@ dependencies = [
  "libc",
  "violet",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "topedge"

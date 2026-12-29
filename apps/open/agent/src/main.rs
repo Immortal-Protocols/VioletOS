@@ -3052,6 +3052,8 @@ fn main() {
                         agent_focus_gained(view);
                         view.phone_handoff();
                     } else if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
+                        #[cfg(feature = "phone-voice")]
+                        view.cancel_phone_mic();
                         view.focused = false;
                         view.let_go();
                         touch_start = None;
@@ -3510,6 +3512,8 @@ fn chat_input(a:&mut Agent,e:&violet::Event,typography:&violet::faceplate::Typog
                 _ if e.kind == violet::device::TOUCH_UP => {
                     *touched = true;
                     // a touch the conversation took for a scroll presses nothing
+                    #[cfg(feature = "phone-voice")]
+                    a.release_phone_mic();
                     let taken = a.touch_up(e.t_us);
                     if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)) && !taken {a.tap(e.x,e.y,typography)}
                 }

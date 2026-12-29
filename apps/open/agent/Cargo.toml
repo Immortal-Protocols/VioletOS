@@ -6,6 +6,7 @@ edition = "2021"
 [features]
 default = []
 speaker-aec = []
+phone-voice = ["dep:tinyasr"]
 
 [dependencies]
 violet.workspace = true
@@ -20,3 +21,4 @@ miniz_oxide = "0.8"
 rqrr = { version = "0.11", default-features = false }
 
 violet-native-build = { path = "../../../tools/chatgpt-trial/native-builder" }
+tinyasr = { path = "../../../tools/chatgpt-trial/vendor/tinyasr", optional = true }

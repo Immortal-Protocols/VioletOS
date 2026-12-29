@@ -330,6 +330,8 @@ def build_cargo(work, arch="aarch32", board=None, skip=()):
     features = ["violet/image-fonts"]
     if speaker_aec_enabled(arch, board, skip):
         features.append("agent/speaker-aec")
+        if os.environ.get("VIOLET_CHATGPT_TRIAL") == "1" and os.environ.get("VIOLET_PHONE_VOICE") == "1":
+            features.append("agent/phone-voice")
     quick = arch == "aarch64" and board != "pure"
     speed = [arg for name in QUICK if quick for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
     subprocess.run([cargo, "build", *speed, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)

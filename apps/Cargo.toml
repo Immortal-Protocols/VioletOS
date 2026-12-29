@@ -64,3 +64,6 @@ opt-level = 2
 
 [profile.release.package.topedge]
 opt-level = 3
+
+[profile.release.package.tinyasr]
+opt-level = 3

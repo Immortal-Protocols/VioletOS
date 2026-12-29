@@ -1861,6 +1861,7 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
     let well = |on: bool| if on { violet::mix(dress.key_well, dress.ink_1, 0.3) } else { dress.key_well };
     let (plus, mic, send) = (edit.press == Some(Press::Plus), edit.press == Some(Press::Mic), edit.press == Some(Press::Send));
     square(cv, 20., tools_y, 32., "plus", well(plus), dress.ink_1, plus);
+    if a.phone.is_none() || !cfg!(feature = "phone-voice") {
     square(
         cv,
         272.,
@@ -1883,10 +1884,13 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
         },
         mic,
     );
+    }
     // the orange key: the accent of the agent's dress, lit from its corner and grained as
     // every accent key is (the library's surface, round 25)
     let glyph = if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
         "arrow-up"
+    } else if a.phone.is_some() && cfg!(feature = "phone-voice") {
+        "mic"
     } else if talking(a) {
         // talking with it here: the key stops
         "stop"
@@ -2220,6 +2224,11 @@ impl Agent {
             v
         });
         edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false, keys, send });
+        #[cfg(feature = "phone-voice")]
+        if self.phone.is_some() && edit.press == Some(Press::Send) && !self.models.open
+            && edit.draft.trim().is_empty() && edit.attachments.is_empty() {
+            self.press_phone_mic();
+        }
         for key in typed {
             self.typed_key(key);
         }
@@ -2828,7 +2837,7 @@ impl Agent {
                 } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
                     self.send_draft()
                 } else if key == Some(Press::Send) && edit.dictation.is_none() {
-                    if self.phone.is_some() { self.composer.typing=true; self.dirty=true; return; }
+                    if self.phone.is_some() { if !cfg!(feature = "phone-voice") { self.composer.typing=true; } self.dirty=true; return; }
                     self.toggle_voice();
                     if self.home_session {
                         violet::home();
@@ -2871,6 +2880,7 @@ impl Agent {
             {
                 self.send_draft()
             } else if ly >= tools_y && lx >= 306. && edit.dictation.is_none() {
+                if self.phone.is_some() { self.dirty = true; return; }
                 if self.orange_voice_tap() {
                     violet::home();
                 }
