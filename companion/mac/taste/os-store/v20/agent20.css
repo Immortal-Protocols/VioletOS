@@ -1,0 +1,23 @@
+/* version 20: Violet's own pages */
+/* one page after the other: the black lies over all of a page, under the time and the round keys of the head */
+.bk20 { position: absolute; inset: 0; background: #000; opacity: 0; z-index: 14; pointer-events: none; } .z20 .zdl, .z20 .zdr { z-index: 15; } .z20 > .band { z-index: 16; } .z20 .zttl { z-index: 6; } .z20 .zq { transition: none; }
+/* two keys in the field's bar */
+.f20 .ks20 { left: 48px; bottom: 10px; display: flex; gap: 4px; height: 36px; } .f20 [data-dict] { right: auto; left: 238px; }
+.k20 { height: 36px; display: flex; align-items: center; gap: 4px; padding: 0 9px 0 13px; font-size: 14px; line-height: 20px; letter-spacing: -.008em; background: var(--key); } .k20.asb20 { padding: 0 12px; } .cv20 { color: #9a9a9a; flex: none; }
+.br20 { display: flex; align-items: flex-end; gap: 3px; height: 16px; } .br20 i { width: 4px; border-radius: 2px; background: #4a4a4a; } .br20 i.on { background: #ececec; }
+.lb18k.lb20 { gap: 4px; padding: 0 9px 0 13px; justify-content: flex-start; } .lb18k.lb20:has(.br20) { padding: 0 12px; } .rw18.one { align-content: center; }
+/* what scrolls stands where its own list says: rows 8 from the glass, a talk 12 */
+.z20 .in18 > .scroll { padding: 0; }
+/* Mod an app: what runs down is gone before it comes to the search */
+.sc20 { clip-path: none; } .sc20 .lst18 { padding-bottom: 150px; } .ft20 { position: absolute; left: 0; right: 0; bottom: 0; height: 132px; background: linear-gradient(transparent, #000 56px); pointer-events: none; }
+/* she does something: her ring and one line, as over every answer */
+.wk20 { position: relative; min-height: 64px; } .th20 { position: absolute; left: 7px; top: 2px; transition: opacity 180ms ease-out; } .th20.out { opacity: 0; } .rg20 { position: relative; display: block; width: 30px; height: 30px; color: #fff; } .rg20 .zrin { left: -15px !important; top: -15px !important; }
+.ln20 { display: grid; justify-items: start; margin: 10px 0 0 5px; font-size: 16px; line-height: 24px; letter-spacing: -.008em; white-space: nowrap; } .ln20 > * { grid-area: 1 / 1; }
+.gw20 { display: grid; justify-items: center; padding-top: 12px; } .gw20 .do18 { min-height: 24px; }
+/* the short wishes over the field (v18's name for them is another part's, too) */
+.wc20 { height: 40px; padding: 0 16px; font-size: 14px; background: #171717; }
+/* the plant: one white liquid; words under it are white, words in it black */
+.pl20 { position: absolute; inset: 0; z-index: 4; pointer-events: none; } .pl20 .lq19 { z-index: 2; } .wh20 { position: absolute; inset: 0; z-index: 1; } .lw20 { position: absolute; left: 0; top: 0; margin: 0; line-height: 20px; letter-spacing: -.008em; text-align: center; white-space: nowrap; } .dk20 .lw20 { color: #000; } .lw20.no20 { color: #9a9a9a; }
+.hr20 { left: 0; top: 0; position: absolute; width: 60px; height: 60px; color: #000 !important; pointer-events: none !important; }
+.fs20 { width: 48px; height: 48px; } .tl20 { width: 166px; height: 166px; font-size: 14px; line-height: 20px; } .tl20 .nm { position: absolute; left: 24px; top: 22px; color: rgb(0 0 0 / .56); } .tl20 .sg { position: absolute; left: 24px; bottom: 24px; width: 48px; height: 48px; } .dk20 .mk { stroke: #000 !important; }
+.an20 { position: absolute; left: 0; right: 0; } .z20 .ks18 { width: 336px; } .an20 p { margin: 0; padding: 0 28px; font-size: 16px; line-height: 24px; letter-spacing: -.008em; text-align: center; text-wrap: balance; }

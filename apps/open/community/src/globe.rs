@@ -293,7 +293,13 @@ fn ring(cv: &mut Canvas, ball: (f32, f32, f32), cx: f32, cy: f32, r: f32, width:
 /// the people. `chosen` is the mark that was touched. The room round the ball is left as it is.
 pub fn draw(cv: &mut Canvas, ball: Ball, turn_now: Turn, marks: &[Mark], chosen: Option<usize>, t: f32) {
     let bx = fp::b();
-    let (sea, land_ink, hot_ink) = (bx.strong, bx.on_strong, bx.accent);
+    // (it is the Earth at night, on a dark page as well: there a ball in the grey of the boxes)
+    let own = violet::dusk::own;
+    let (sea, land_ink, hot_ink) = match (fp::studio::on(), fp::look::exchanged()) {
+        (true, true) => (own(fp::dark::BOX), own(fp::dark::WORDS), own(fp::dark::WHITE)),
+        (true, false) => (fp::studio::KEY, fp::studio::ON_KEY, fp::studio::ON_KEY),
+        _ => (bx.strong, bx.on_strong, bx.accent),
+    };
     let (cx, cy, r) = (ball.cx * SCALE, ball.cy * SCALE, ball.r * SCALE);
     let rim = (cx, cy, r);
     cv.circle(cx, cy, r, sea);

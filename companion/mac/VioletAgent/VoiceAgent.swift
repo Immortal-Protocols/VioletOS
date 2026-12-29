@@ -269,6 +269,7 @@ final class VoiceAgent: VoiceBackend {
         }
         process = p
         input = inPipe.fileHandleForWriting
+        (stopsTold, stopsHeard) = (0, 0)
         activeVoice = voice ?? "zoey"
         loadSeconds = [:]
         startupDetail = "Starting the local voice runtime"
@@ -319,8 +320,12 @@ final class VoiceAgent: VoiceBackend {
 
     func phone(online: Bool) { command(["cmd": "phone", "online": online]) }
     func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool) {}
-    func setSpeakMacReplies(_ enabled: Bool) { command(["cmd": "speak_mac_replies", "on": enabled]) }
     func client(_ msg: [String: Any]) { command(["cmd": "client", "msg": msg]) }
+    func readAloud(_ text: String) -> Bool {
+        guard ready else { return false }
+        command(["cmd": "read_aloud", "text": text])
+        return true
+    }
     func text(_ t: String, origin: TurnOrigin) { command(["cmd": "text", "text": t, "origin": origin.rawValue]) }
     /// Replaces provider context with the current device's active chat only.
     func setConversation(_ lines: [[String: Any]]) {
@@ -336,7 +341,15 @@ final class VoiceAgent: VoiceBackend {
     /// the number of the last choice sent; its `chat_model` event says the worker has it
     private(set) var chatModelSeq = 0
     private var chatModel: ModelRoute?
-    func interrupt() { command(["cmd": "interrupt"]) }
+    /// The worker does it at once and says so in its own order: all that comes before that is of before the stop.
+    func interrupt() {
+        guard input != nil else { return }
+        stopsTold += 1
+        command(["cmd": "interrupt", "stop": stopsTold])
+    }
+    func hush() { command(["cmd": "hush"]) }
+    private var stopsTold = 0, stopsHeard = 0
+    private var stopping: Bool { stopsHeard < stopsTold }
     func instructionSettings() { command(["cmd": "instructions"]) }
     func rename(_ name: String) { command(["cmd": "rename", "name": name]) }
     func answer(_ id: Int, _ result: [String: Any]) { command(["cmd": "answer", "id": id, "result": result]) }
@@ -358,7 +371,7 @@ final class VoiceAgent: VoiceBackend {
             buffer.removeSubrange(buffer.startIndex ..< buffer.startIndex + 5 + n)
             if b[0] == 2, body.count >= 4 {
                 let seg = body.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
-                onPCM(UInt32(littleEndian: seg), body.dropFirst(4))
+                if !stopping { onPCM(UInt32(littleEndian: seg), body.dropFirst(4)) }
             } else if b[0] == 1, let e = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
                 event(e)
             }
@@ -395,8 +408,12 @@ final class VoiceAgent: VoiceBackend {
     func event(_ e: [String: Any]) {
         switch e["ev"] as? String {
         case "bus":
-            guard let m = e["msg"] as? [String: Any] else { return }
+            guard var m = e["msg"] as? [String: Any] else { return }
+            if stopping { m["late"] = true }
             switch m["kind"] as? String {
+            case "stopped":
+                stopsHeard = max(stopsHeard, m["stop"] as? Int ?? stopsTold)
+                return
             case "ready":
                 ready = true
                 startupDetail = nil
@@ -457,7 +474,10 @@ final class VoiceAgent: VoiceBackend {
         case "control":
             if let m = e["msg"] as? [String: Any] { onControl(m) }
         case "call":
-            onCall(e["id"] as? Int ?? 0, e["name"] as? String ?? "", e["args"] as? [String: Any] ?? [:])
+            let name = e["name"] as? String ?? ""
+            var args = e["args"] as? [String: Any] ?? [:]
+            if stopping, name == "phone" { args["late"] = true }
+            onCall(e["id"] as? Int ?? 0, name, args)
         case "build":
             let task = e["task"] as? Int ?? 0, request = e["request"] as? String ?? ""
             if let turn = e["phone_turn"] as? Int, let onPhoneBuild {

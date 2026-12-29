@@ -146,7 +146,7 @@ int main(int argc, char **argv) {
                              : (k == SDLK_DOWN || k == SDLK_MINUS) ? 2 : 0;
                 if (bit) sound[0] = e.type == SDL_KEYDOWN ? sound[0] | bit : sound[0] & ~bit;
                 if (k == SDLK_h && e.type == SDL_KEYDOWN) { sound[1] ^= 1; title(window); }
-                // P is the power button: tap to turn the screen off or on, hold for the power sheet.
+                // P is the power button: tap to turn the screen off or on, hold for the agent.
                 if (k == SDLK_p) {
                     power[17] = e.type == SDL_KEYDOWN;
                     if (e.type == SDL_KEYDOWN) { power[18]++; __atomic_or_fetch(&power[13], 1u, __ATOMIC_SEQ_CST); }

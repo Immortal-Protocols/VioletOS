@@ -590,6 +590,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "gpu_async_meter"] if rate_diag and name == "open" else []),
             *(["--cfg", "gpu_submit_" + gpu_submit] if gpu_submit and name == "open" else []),
             *(["--cfg", "fogona_gpu_governor"] if governor and name == "gpu" else []),
+            # The Open Runtime draws applications that open and close by itself (runtime/open/moving.rs) and never asks
+            # the GPU service to: its 11 KB for that would not fit the catalog (package_format.py FACTORY_LIMIT).
+            *(["--cfg", "cpu_motion"] if name == "gpu" else []),
             *(["--cfg", "gpu_cycle" if governor == "cycle" else "gpu_fixed_" + governor] if governor not in ("", "auto") and name == "gpu" else []),
             *(["--cfg", "fogona_gpu_rate_diag"] if rate_diag and name in ("gpu", "display") else []),
             f"-Copt-level={open_opt}" if name == "open" and open_opt else
@@ -610,6 +613,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
             *(["--cfg", "files_bridge"] if name == "files" else []),
             *(["--cfg", "open_runtime"] if name == "open" else []),
+            # its loops over pixels are compiled by themselves, for speed (`pixels_cmd`)
+            *(["--cfg", "pixels_apart"] if name == "open" and arch == "aarch64" else []),
             *(["--cfg", "no_bluetooth"] if name == "open" and no_bluetooth else []),
             *(["--cfg", "small_catalog"] if target == "qemu" and arch == "aarch32" and name in ("open", "display") else []),
             *(["--cfg", "loop_meter"] if name == "open" and env_snapshot.get("VIOLET_LOOP_METER") == "1" else []),
@@ -671,6 +676,21 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "-o",
             lib,
         ]
+        # The Open Runtime is built small, and for memory in which an access across a boundary faults:
+        # a store of four pixels becomes four of one. Its loops over pixels work on ordinary memory
+        # only and are compiled for speed (runtime/open/pixels.rs says more).
+        pixels = pixels_dep = None
+        pixels_cmd = []
+        if name == "open" and arch == "aarch64":
+            pixels, pixels_dep, pixels_crate = dest / "open-pixels.o", dest / "open-pixels.d", dest / "open-pixels.rs"
+            pixels_text = f"#![no_std]\n#[path={json.dumps(cas.rel_module_path(repo / 'runtime/open/pixels.rs', dest, repo_res))}] pub mod pixels;\n"
+            if not pixels_crate.is_file() or pixels_crate.read_text() != pixels_text:
+                pixels_crate.write_text(pixels_text)
+            pixels_cmd = [
+                rustc, "--edition=2021", "--crate-type=lib", "--target=" + violet_arch.rust_target(), "-Cpanic=abort",
+                "-Copt-level=3", "-Ccodegen-units=1", "-Ctarget-feature=-strict-align", "--cfg", "pixels_alone", *rust_remap,
+                f"--emit=dep-info={pixels_dep},obj={pixels}", pixels_crate,
+            ]
         fogona_radio = bool(radio_objects) and name == "radio"
         moto_radio = (target == "moto" and name == "radio") or fogona_radio
         version = int(test_versions.get(name, item.get("version", 1)))
@@ -683,6 +703,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         extra_hashes.extend(cas.sha256_file(o) for o in (radio_objects if name == "radio" else ()) )
         extra_hashes.extend(cas.sha256_file(o) for o in (fingerprint_objects if name == "fingerprint" else ()))
         extra_hashes.extend(cas.sha256_file(v) for v in modules.values())
+        if name == "open" and pixels_cmd:
+            extra_hashes.append(cas.sha256_file(repo / "runtime/open/pixels.rs"))
+            extra_hashes.append(hashlib.sha256(json.dumps([_norm_tok(x) for x in pixels_cmd if not str(x).startswith("--emit=")]).encode()).hexdigest())
         if name == "open" or (play and name == "gpu"):
             bear_tar = repo / "build/sel4/downloads/bearssl-0.6.tar.gz"
             if bear_tar.is_file():
@@ -760,6 +783,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 run([*common_mapped, *incs, "-DNDEBUG", "-std=gnu11", "-I", platform_include, "-MMD", "-MF", shim_d, "-c", repo / "runtime/open/sel4.c", "-o", shim], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(shim_d))
                 tls_objects.append(shim)
+                if pixels_cmd:
+                    run(pixels_cmd, env=env_snapshot)
+                    dep_paths.extend(cas.parse_dep_info(pixels_dep))
+                    tls_objects.append(pixels)
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
                 bearssl = build_crypto(repo, out, common_mapped)[1]

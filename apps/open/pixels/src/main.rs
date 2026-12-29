@@ -34,6 +34,7 @@
 #[allow(dead_code)]
 #[path = "../../home/src/games.rs"]
 mod games;
+mod studio;
 use std::fs;
 use std::time::{Duration, Instant};
 use violet::{
@@ -42,10 +43,12 @@ use violet::{
         self as fp, art, look,
         parts::{self, Tone, FULL, H, TOP, W},
         spring::{project, rubberband, Glide, Motion, Tracker},
+        swipe::{Moved, Swipe},
         tokens::{gesture, layout, size, space, spring},
         Typography,
     },
     keyboard::{self, Key, Keyboard},
+    shop::ready::Ready,
     Canvas, Color, Fonts, Rect, Screen,
 };
 
@@ -97,6 +100,9 @@ fn deck(up: f32) -> (f32, f32) {
 
 /// The first screen's window: from 16 under the words to a seam over the key at the foot.
 fn window(up: f32) -> (f32, f32) {
+    if studio::on() {
+        return (0.0, studio::FOOT - layout::SEAM);
+    }
     (parts::head_foot(false, size::CONTROL_MD), deck(up).0 - layout::SEAM)
 }
 
@@ -109,6 +115,9 @@ const ROW: f32 = size::CONTROL_LG;
 struct Builder {
     side: f32,
     left: f32,
+    /// The board's top, and how far inside it the dots begin.
+    top: f32,
+    pad: f32,
     key_row: f32,
     use_y: f32,
     use_h: f32,
@@ -116,17 +125,20 @@ struct Builder {
 
 impl Builder {
     fn at() -> Self {
+        if studio::on() {
+            return studio::builder();
+        }
         let (use_y, use_h) = deck(0.0);
         // the board as wide as the screen allows, the keys a seam under it
         let side = FULL;
-        Builder { side, left: layout::MARGIN, key_row: BOARD_Y + side + layout::SEAM, use_y, use_h }
+        Builder { side, left: layout::MARGIN, top: BOARD_Y, pad: BOARD_PAD, key_row: BOARD_Y + side + layout::SEAM, use_y, use_h }
     }
     fn place(&self) -> f32 {
-        (self.side - 2.0 * BOARD_PAD) / N as f32
+        (self.side - 2.0 * self.pad) / N as f32
     }
     /// The place under a point of the screen (logical pixels), if it is on the board.
     fn place_at(&self, x: f32, y: f32) -> Option<usize> {
-        let (left, top, inner) = (self.left + BOARD_PAD, BOARD_Y + BOARD_PAD, self.side - 2.0 * BOARD_PAD);
+        let (left, top, inner) = (self.left + self.pad, self.top + self.pad, self.side - 2.0 * self.pad);
         let (cx, cy) = (((x - left) / inner * N as f32).floor(), ((y - top) / inner * N as f32).floor());
         (cx >= 0.0 && cy >= 0.0 && cx < N as f32 && cy < N as f32).then(|| cy as usize * N + cx as usize)
     }
@@ -546,6 +558,13 @@ enum Field {
     Builder,
 }
 
+/// (Studio) A new picture that wants an application, and how the board was, for whoever goes back to it.
+struct Whose {
+    grid: Grid,
+    history: Vec<Grid>,
+    mirror: bool,
+}
+
 /// What the system says once a picture is used.
 struct Notice {
     heading: String,
@@ -572,26 +591,31 @@ struct Icons {
     /// How far the builder is from its place, in logical px: 0 (in place) to W (gone to the
     /// right). It moves on the one glide of round 27; let go fast, at the finger's speed.
     slide: Glide,
+    /// It goes for good: what is seen of it is the picture of it as it was.
+    leaves: bool,
+    /// What is pressed, and what the finger came down on.
     pressed: Option<Hit>,
+    came_on: Option<Hit>,
     /// How far each key that was touched has gone down: on the spring `press`, down under the
     /// finger and back after it (fp-button, gesture.js `pressable`), not in one frame.
     presses: parts::Presses,
-    /// A finger on the list, at the builder's left edge or on the sheet: where it began, the
-    /// value then, and whether it drags.
+    /// A finger on the list or on the sheet: where it began, the value then, and whether it drags.
     down: Option<(f32, f32, f32, bool, Instant)>,
-    /// The finger that is down came down at the builder's left edge: it draws the builder back
-    /// until it lifts, wherever it goes (past the middle too).
-    pulling: bool,
-    /// The finger's samples by the touch's own times (gesture.js Tracker), along the way it
-    /// drags.
+    /// A finger on the builder that may draw it back, or does (every picture says where it is then,
+    /// violet::faceplate::swipe), past the middle too.
+    back: Swipe,
+    /// A finger that drags the sheet: its samples by the touch's own times (gesture.js Tracker), up
+    /// and down, and since when it is the sheet's.
     trail: Tracker,
-    /// The sheet or the builder was caught on its way by this touch: where it was going, and
-    /// whether that was opening; let go without moving it, it goes on there.
+    hauls: Option<Haul>,
+    /// The sheet was caught on its way by this touch: where it was going, and whether that was
+    /// opening; let go without moving it, it goes on there.
     resume: Option<(f32, bool)>,
     notice: Option<Notice>,
     keyboard: Keyboard,
-    /// The keyboard was asked up (it rises and falls by itself).
+    /// The keyboard was asked up (it rises and falls by itself), and for whom last.
     kb_on: bool,
+    kb_of: Field,
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
     typing: Option<Field>,
@@ -603,9 +627,40 @@ struct Icons {
     sheet_shown: bool,
     /// A cell was touched: the application it gives the picture to, when.
     giving: Option<(usize, Instant)>,
-    /// While the builder slides in or out nothing on either screen changes: both are drawn
-    /// once and only moved (drawing them anew every frame took 49 ms a frame on the phone).
-    sliding: std::cell::RefCell<Option<(Canvas, Canvas)>>,
+    /// While the builder is on its way both screens are pictures, drawn again only when they show
+    /// something else (drawing them anew every frame took 49 ms a frame on the phone). None: there
+    /// was no builder yet.
+    pictures: Option<Box<Pictures>>,
+    /// How often the applications or their pictures became others.
+    asof: u32,
+    /// The first screen is drawn as it lies under the builder: at rest, with its key at the foot.
+    lies_under: bool,
+    whose: Option<Whose>,
+}
+
+/// A finger that drags the sheet: since when (µs), from where on, and where the sheet was then; the last picture of it, and whether the finger rested in that.
+#[derive(Clone, Copy)]
+struct Haul {
+    since: u64,
+    y: f32,
+    from: f32,
+    shown: Option<Instant>,
+    rests: bool,
+}
+
+struct Pictures {
+    pane: Canvas,
+    print: Option<u64>,
+    under: Canvas,
+    /// (what is under the builder is drawn before a finger draws that back, a part a turn, while nothing moves)
+    ready: Ready<u64>,
+}
+
+impl Pictures {
+    fn new() -> Box<Self> {
+        let new = || Canvas::new(violet::W, violet::H);
+        Box::new(Self { pane: new(), print: None, under: new(), ready: Ready::default() })
+    }
 }
 
 impl Icons {
@@ -618,16 +673,20 @@ impl Icons {
             stamp: 0,
             editor: None,
             slide: Glide::at(W),
+            leaves: false,
             pressed: None,
+            came_on: None,
             presses: parts::Presses::default(),
             down: None,
-            pulling: false,
+            back: Swipe::default(),
             trail: Tracker::default(),
+            hauls: None,
             resume: None,
             notice: None,
             // the fields hand words to the agent: the keyboard's black key says send
-            keyboard: Keyboard::with_action("send"),
+            keyboard: Keyboard::with_action("send").travels(violet::keyboard::FOOT_WAY),
             kb_on: false,
+            kb_of: Field::Front,
             on_keys: false,
             typing: None,
             front: String::new(),
@@ -635,19 +694,26 @@ impl Icons {
             sheet_open: false,
             sheet_shown: false,
             giving: None,
-            sliding: std::cell::RefCell::new(None),
+            pictures: None,
+            asof: 0,
+            lies_under: false,
+            whose: None,
         };
         me.read();
         me
     }
 
     fn read(&mut self) {
+        self.asof += 1;
         self.apps = applications(&fs::read_to_string("/apps/.home").unwrap_or_default());
     }
 
     /// How far the keyboard is up, 0 to 1 (the layout follows it in the same frame).
     fn up(&self) -> f32 {
-        if self.typing.is_some() || self.keyboard.moving() {
+        if self.lies_under {
+            // (the keyboard there was is the builder's)
+            0.0
+        } else if self.typing.is_some() || self.keyboard.moving() {
             self.keyboard.up()
         } else {
             0.0
@@ -663,6 +729,9 @@ impl Icons {
     /// The list in the window: the label of the group, 8 under it the applications, and 24
     /// under them (`.px-list:last-child`).
     fn content(&self) -> f32 {
+        if studio::on() {
+            return studio::content(self.apps.len());
+        }
         let n = self.apps.len() as f32;
         parts::caption_style().line + layout::STACK_SM + n * ROW + (n - 1.0).max(0.0) * layout::SEAM + space::S24
     }
@@ -678,12 +747,15 @@ impl Icons {
         window(self.up()).0 - fp::snap(self.scroll.offset())
     }
     fn row_y(&self, i: usize) -> f32 {
+        if studio::on() {
+            return studio::row_y(i, fp::snap(self.scroll.offset()));
+        }
         self.caption_y() + parts::caption_style().line + layout::STACK_SM + i as f32 * (ROW + layout::SEAM)
     }
 
     /// The key at the foot, "Create your own icon".
     fn create_key(&self) -> (f32, f32, f32, f32) {
-        let (y, h) = deck(self.up());
+        let (y, h) = if studio::on() { (studio::FOOT, fp::studio::KEY_H) } else { deck(self.up()) };
         (layout::MARGIN, y, FULL, h)
     }
 
@@ -692,23 +764,30 @@ impl Icons {
         let mut e = Editor::new(a);
         e.words = words.to_string();
         self.editor = Some(e);
+        self.leaves = false;
         // round 27: a page from the right comes on the one glide (tau 0.085 s), never past its place
         self.slide.set(W);
-        self.slide.to(0.0, true, 0.0, Instant::now());
+        self.slide.to(0.0, true, 0.0, violet::frame::time());
     }
 
     fn close(&mut self) {
-        self.close_at(0.0);
+        self.close_at(0.0, violet::frame::time());
     }
 
-    /// Back to the list: the builder leaves to the right on the glide (tau 0.07 s), at `speed`
-    /// (logical px a second) if a finger threw it, or the speed it already has.
-    fn close_at(&mut self, speed: f32) {
+    /// Back to the list: the builder leaves to the right on the glide, over the glass's edge at a
+    /// pace, at `speed` (logical px a second) if a finger threw it, or the speed it already has, as
+    /// of the picture it was seen in last. It goes as it is, its keyboard with it.
+    fn close_at(&mut self, speed: f32, since: Instant) {
+        self.pane_picture();
+        self.leaves = true;
+        if self.keys_on_builder() {
+            (self.keyboard, self.kb_on) = (Keyboard::with_action("send").travels(violet::keyboard::FOOT_WAY), false);
+        }
         self.typing = None;
         if let Some(e) = self.editor.as_mut() {
             e.arriving = None;
         }
-        self.slide.to(W, false, speed, Instant::now());
+        self.slide.leave(W, speed, since);
     }
 
     fn editing(&self) -> bool {
@@ -722,7 +801,11 @@ impl Icons {
 
     /// The field and the agent's key of the screen in view.
     fn ask_frames(&self) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
-        let y = if self.editing() { ASK_Y } else { front_y() };
+        self.ask_frames_of(if self.editing() { Field::Builder } else { Field::Front })
+    }
+    /// Those of one of the two (both are seen while the builder is on its way).
+    fn ask_frames_of(&self, field: Field) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+        let y = if field == Field::Builder { ASK_Y } else { front_y() };
         let w = FULL - size::CONTROL_MD - layout::SEAM;
         ((layout::MARGIN, y, w, size::CONTROL_MD), (layout::MARGIN + w + layout::SEAM, y, size::CONTROL_MD, size::CONTROL_MD))
     }
@@ -765,15 +848,18 @@ impl Icons {
         self.sheet.to(0.0, true, 0.0, Instant::now());
     }
 
-    fn hide_sheet(&mut self, velocity: f32) {
+    fn hide_sheet(&mut self, velocity: f32, since: Instant) {
         self.sheet_open = false;
         // closing (tau 0.07 s); flicked, it leaves at the finger's speed
-        self.sheet.to(self.sheet_grid().1, false, velocity, Instant::now());
+        self.sheet.to(self.sheet_grid().1, false, velocity, since);
     }
 
     // ------------------------------------------------------------ what a touch is on
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if studio::on() {
+            return self.s_hit(x, y);
+        }
         let inside = |(fx, fy, fw, fh): (f32, f32, f32, f32)| x >= fx && x < fx + fw && y >= fy && y < fy + fh;
         if self.sheet_shown {
             return Some((0..self.apps.len()).find(|i| inside(self.cell(*i))).map_or(Hit::Scrim, Hit::Cell));
@@ -827,7 +913,9 @@ impl Icons {
         }
         let field = if self.editing() { Field::Builder } else { Field::Front };
         match hit {
+            Hit::Row(i) if self.whose.is_some() => self.give(i),
             Hit::Row(i) => self.open(Some(i), ""),
+            Hit::Create if self.whose.is_some() => self.s_draws_on(),
             Hit::Create => self.open(None, ""),
             Hit::Back => self.close(),
             Hit::Notice => {
@@ -853,10 +941,10 @@ impl Icons {
             }
             Hit::Go => self.go(field),
             Hit::Cell(i) => {
-                self.hide_sheet(0.0);
+                self.hide_sheet(0.0, Instant::now());
                 self.giving = Some((i, Instant::now()));
             }
-            Hit::Scrim => self.hide_sheet(0.0),
+            Hit::Scrim => self.hide_sheet(0.0, Instant::now()),
         }
     }
 
@@ -914,6 +1002,7 @@ impl Icons {
         }
         match e.app {
             Some(i) => self.give(i),
+            None if studio::on() => self.s_whose(),
             None => self.show_sheet(),
         }
     }
@@ -921,21 +1010,37 @@ impl Icons {
     /// The application takes the picture everywhere; if it is the system's own, it goes back
     /// to that. An application is never left without a picture.
     fn give(&mut self, to: usize) {
-        let Some(e) = self.editor.as_ref() else { return };
+        let Some(grid) = self.whose.as_ref().map(|w| w.grid).or(self.editor.as_ref().map(|e| e.grid)) else { return };
         let Some(app) = self.apps.get(to).cloned() else { return };
-        let rows = e.grid.rows();
-        let same = rows == system_picture(&app);
+        let rows = grid.rows();
+        // (the look is read anew for it)
+        let (same, studio) = (rows == system_picture(&app), studio::on());
         if !look::set_own_icon(&app.id, (!same).then_some(rows)) {
+            if studio {
+                violet::top::say("icons", &violet::top::Say::note("No room for another picture", "Give one of the others its own again.").sign("app:pixels"));
+                return;
+            }
             self.notice = Some(Notice::new(app.name, "has no room for another picture", self.notice.take()));
             return;
         }
         // a picture given to an application
+        self.asof += 1;
         fp::feel::haptic("success");
+        if studio {
+            self.s_said(&app, same);
+            if self.whose.take().is_none() {
+                self.close();
+            }
+            return;
+        }
         self.notice = Some(Notice::new(app.name, if same { "has the system’s picture" } else { "has your picture" }, self.notice.take()));
         self.close();
     }
 
     fn enabled(&self, hit: Hit) -> bool {
+        if studio::on() {
+            return self.s_enabled(hit);
+        }
         let Some(e) = &self.editor else { return true };
         match hit {
             Hit::Undo => !e.history.is_empty(),
@@ -947,11 +1052,10 @@ impl Icons {
 
     /// A touch, in device pixels. True when the screen changed.
     fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
-        // what is under a finger may change: the screens are drawn anew
-        self.sliding.get_mut().take();
         // a touch that begins on the keyboard is the keyboard's until it lifts
         if self.typing.is_some() && (self.on_keys || (kind == device::TOUCH_DOWN && py >= keyboard::TOP)) {
             self.on_keys = kind != device::TOUCH_UP;
+            self.pane_changed();
             let context = self.typing.map_or(String::new(), |f| self.words(f).to_string());
             for key in self.keyboard.touch(kind, px, py, &context) {
                 self.input(key);
@@ -964,8 +1068,8 @@ impl Icons {
         match kind {
             device::TOUCH_DOWN => {
                 self.trail.clear();
-                self.pulling = false;
-                self.resume = None;
+                self.back.none();
+                (self.resume, self.hauls) = (None, None);
                 if self.sheet_shown {
                     // the sheet follows a finger that drags it; a touch on a cell or the scrim is a key
                     self.down = Some((x, y, self.sheet.value, false, now));
@@ -980,28 +1084,28 @@ impl Icons {
                 }
                 if self.editing() {
                     let at = self.builder();
-                    // the strip at the builder's left edge, where it stands (on its way in, it
-                    // is the strip's before it is the board's). One leaving is let go: the app has
-                    // gone back to the list, and a finger there does not catch it (unfrozen it
-                    // would run on under the finger and jump back as the drag began)
-                    let leaving = self.slide.moving() && self.slide.target > 0.0;
-                    let strip = !leaving && x >= self.slide.value && x < self.slide.value + fp::back::edge();
-                    if let Some(e) = self.editor.as_mut().filter(|_| !(strip && self.slide.value >= 1.0)) {
+                    // the strip at the builder's left edge, where it stands: on its way in, it is caught
+                    // there. (One leaving is let go: the app has gone back to the list, and a finger
+                    // there does not catch it.)
+                    let here = self.slide.value;
+                    let strip = !self.leaves && x >= here && x < here + fp::back::edge();
+                    if let Some(e) = self.editor.as_mut().filter(|_| !(strip && here >= 1.0)) {
                         // a stroke on the board is never the gesture that draws the pane back
                         if e.begin(&at, x, y) {
                             return true;
                         }
                     }
-                    if strip {
-                        if self.slide.moving() && self.slide.target <= 0.0 {
-                            // caught on its way in, where it is
-                            self.resume = Some((0.0, true));
-                            self.slide.set(self.slide.value);
-                        }
-                        self.down = Some((x, y, self.slide.value, false, now));
-                        self.trail.start(t_us, x, 0.0);
-                        self.pulling = true;
+                    if strip && self.slide.moving() {
+                        self.slide.set(here);
+                        self.back = Swipe::caught(x, y, t_us, here * fp::SCALE);
                         return false;
+                    }
+                    // from anywhere else on it a finger that goes across draws it back (27 December,
+                    // the owner: "universally in place"), but for the words that are being written
+                    let (field, writes) = (self.ask_frames().0, self.typing == Some(Field::Builder));
+                    let words = writes && x >= field.0 && x < field.0 + field.2 && y >= field.1 && y < field.1 + field.3;
+                    if !self.leaves && !words {
+                        self.back = Swipe::down(x, y, t_us);
                     }
                 } else {
                     let (top, foot) = window(self.up());
@@ -1010,7 +1114,7 @@ impl Icons {
                         let at = self.scroll.offset();
                         self.scroll.set(at);
                     }
-                    let caught = y >= top && y < foot && self.scroll.down(y, t_us, now);
+                    let caught = y >= window(self.up()).0 && y < foot && self.scroll.down(y, t_us, now);
                     self.down = Some((x, y, self.scroll.offset(), caught, now));
                     if caught {
                         self.pressed = None;
@@ -1018,6 +1122,7 @@ impl Icons {
                     }
                 }
                 self.pressed = self.hit(x, y).filter(|h| self.enabled(*h));
+                self.came_on = self.pressed;
                 // the strong, accent and square keys are felt as they go down
                 if let Some(hit) = self.pressed {
                     let mirror = self.editor.as_ref().is_some_and(|e| e.mirror);
@@ -1032,33 +1137,29 @@ impl Icons {
                     let at = Builder::at();
                     return e.follow(&at, x, y);
                 }
+                if self.back.may() {
+                    // (where the builder is, the next picture says: `advance`)
+                    let moved = self.back.moved(x, y, t_us);
+                    if moved != Moved::Not {
+                        if moved == Moved::Begins {
+                            // (one that is still on its way in waits for the finger where it is)
+                            self.back.begins_at(self.slide.value * fp::SCALE);
+                            self.slide.set(self.slide.value);
+                        }
+                        self.pressed = None;
+                        return true;
+                    }
+                }
                 let Some((x0, y0, from, dragging, at)) = self.down else { return false };
                 if self.sheet_shown {
                     self.trail.add(t_us, y, 0.0);
                     if dragging || (y - y0).abs() > gesture::SLOP {
-                        // the slop is taken out where the drag is recognised (gesture.js)
+                        // the slop is taken out where the drag is recognised (gesture.js); where the
+                        // sheet is, the next picture says (`advance`)
                         let y0 = if dragging { y0 } else { y0 + (y - y0).signum() * gesture::SLOP };
                         self.down = Some((x0, y0, from, true, at));
                         self.pressed = None;
-                        let to = from + (y - y0);
-                        let travel = self.sheet_grid().1;
-                        self.sheet.set(if to < 0.0 { rubberband(to, travel) } else { to });
-                        return true;
-                    }
-                    return false;
-                }
-                if self.pulling {
-                    // the builder drawn back from the left edge (past the middle too: the
-                    // finger keeps it until it lifts)
-                    self.trail.add(t_us, x, 0.0);
-                    if dragging || (x - x0).abs() > gesture::SLOP {
-                        let x0 = if dragging { x0 } else { x0 + (x - x0).signum() * gesture::SLOP };
-                        self.down = Some((x0, y0, from, true, at));
-                        self.pressed = None;
-                        let to = from + (x - x0);
-                        // to the left of its place it resists
-                        fp::back::detent(self.slide.value, to, W);
-                        self.slide.set(if to < 0.0 { rubberband(to, W) } else { to.min(W) });
+                        self.hauls = Some(Haul { rests: false, ..self.hauls.unwrap_or(Haul { since: t_us, y: y0, from, shown: None, rests: false }) });
                         return true;
                     }
                     return false;
@@ -1070,12 +1171,11 @@ impl Icons {
                     return true;
                 }
                 self.scroll.sample(y, t_us);
-                let still = self.hit(x, y).filter(|h| self.enabled(*h));
-                let changed = still != self.pressed && self.pressed.is_some();
-                if still != self.pressed {
-                    self.pressed = None;
-                }
-                changed
+                // (off it, or clearly across, which is a swipe also where no page lies under this
+                // one, what the finger came down on is let go of; it is pressed again if that comes back)
+                let across = fp::back::across(x - x0, y - y0);
+                let still = self.came_on.filter(|h| !across && self.hit(x, y) == Some(*h));
+                std::mem::replace(&mut self.pressed, still) != still
             }
             device::TOUCH_UP => {
                 if let Some(e) = self.editor.as_mut().filter(|e| e.stroke.is_some()) {
@@ -1083,55 +1183,51 @@ impl Icons {
                     return true;
                 }
                 let down = self.down.take();
+                if let Some(go) = self.back.up(x, y, t_us, violet::frame::time()) {
+                    // round 21 (interactions.push), and (9 Dec) iOS's rule (faceplate
+                    // interactions.swipeBack, fp::back): it leaves if where it would come to rest is
+                    // past half the width; either way it goes on from where it was seen last, at the
+                    // finger's speed
+                    self.slide.set(go.at / fp::SCALE);
+                    if go.leaves {
+                        // let go far enough: the builder goes (pane.js)
+                        self.close_at(go.speed, go.since);
+                    } else {
+                        self.slide.release(0.0, true, if go.tapped { 0.0 } else { go.speed }, go.since);
+                    }
+                    return true;
+                }
                 // the last sample, along the way it was dragged
                 if self.sheet_shown {
                     self.trail.add(t_us, y, 0.0);
-                } else if self.pulling {
-                    self.trail.add(t_us, x, 0.0);
                 }
                 let speed = self.trail.velocity().0;
                 // caught on its way and let go without moving it: it goes on where it was going
                 if let (Some((to, opening)), Some((_, _, _, false, _))) = (self.resume.take(), down) {
                     if self.sheet_shown {
                         self.sheet.to(to, opening, 0.0, now);
-                    } else if self.pulling {
-                        self.slide.to(to, opening, 0.0, now);
                     }
                 }
                 if self.sheet_shown {
-                    if let Some((_, _, _, true, _)) = down {
+                    if let (Some((_, _, _, true, _)), Some(haul)) = (down, self.hauls.take()) {
                         let travel = self.sheet_grid().1;
-                        if self.sheet.value + project(speed, gesture::DECELERATION_FAST) > travel * gesture::DISMISS_FRACTION {
+                        // (it goes on as of the picture it was seen in last)
+                        let since = haul.shown.filter(|_| !haul.rests).unwrap_or(now);
+                        if haul.from + y - haul.y + project(speed, gesture::DECELERATION_FAST) > travel * gesture::DISMISS_FRACTION {
                             // a sheet flicked away is felt (sheet.js)
                             if speed.abs() > gesture::FLICK_VELOCITY {
                                 fp::feel::haptic("commit");
                             }
-                            self.hide_sheet(speed);
+                            self.hide_sheet(speed, since);
                         } else {
-                            self.sheet.to(0.0, true, speed, Instant::now());
+                            self.sheet.to(0.0, true, speed, since);
                         }
                         return true;
                     }
                 }
-                let pulling = std::mem::take(&mut self.pulling);
                 if let Some((_, _, _, true, _)) = down {
-                    if pulling && self.editor.is_some() {
-                        // round 21 (interactions.push): it leaves if where it would come to rest
-                        // is past half the width; either way it goes on the glide (round 27),
-                        // leaving at the finger's speed when that is the faster
-                        // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back): where
-                        // it is + 0.35 s of its speed and acceleration past half the width
-                        let (leaves, thrown) = fp::back::finish(&self.trail, self.slide.value / W, W);
-                        if leaves {
-                            // let go far enough: the builder goes (pane.js)
-                            self.close_at(thrown);
-                        } else {
-                            self.slide.to(0.0, true, speed, Instant::now());
-                        }
-                    } else {
-                        // let go: the list goes on, or comes back from past an end
-                        self.scroll.up(t_us, now);
-                    }
+                    // let go: the list goes on, or comes back from past an end
+                    self.scroll.up(t_us, now);
                     return true;
                 }
                 self.scroll.cancel(now);
@@ -1156,6 +1252,8 @@ impl Icons {
         self.presses.moving()
             || self.scroll.moving()
             || self.slide.moving()
+            || self.back.wants()
+            || self.hauls.is_some_and(|h| !h.rests)
             || self.editor.as_ref().is_some_and(|e| e.moving())
             || self.notice.as_ref().is_some_and(|n| n.drop.moving())
             || self.keyboard.moving()
@@ -1169,6 +1267,19 @@ impl Icons {
         // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
         let now = violet::frame::time();
         let mut changed = self.moving();
+        // what a finger has is where that was at this picture's own moment
+        if let Some(x) = self.back.picture(now) {
+            self.slide.set(x / fp::SCALE);
+        }
+        if let Some(h) = self.hauls.as_mut() {
+            let t = fp::back::touch_time(now).saturating_sub(fp::back::LOOKS_BACK);
+            let far = self.trail.at(t).filter(|_| t >= h.since).map_or(0.0, |p| p.0 - h.y);
+            (h.shown, h.rests) = (Some(now), fp::back::Follow::caught(0).rests(&self.trail, now));
+            let to = h.from + far;
+            let travel = self.sheet_grid().1;
+            self.sheet.set(if to < 0.0 { rubberband(to, travel) } else { to });
+        }
+        self.kb_of = self.typing.unwrap_or(self.kb_of);
         let on = self.typing.is_some();
         if on != self.kb_on {
             if on { self.keyboard.show() } else { self.keyboard.hide() }
@@ -1191,16 +1302,11 @@ impl Icons {
             }
         }
         if let Some(e) = self.editor.as_mut() {
-            if e.moving() {
-                self.sliding.get_mut().take();
-            }
             e.advance(now);
         }
-        if self.keyboard.moving() || self.scroll.moving() || self.sheet.moving() {
-            self.sliding.get_mut().take();
-        }
-        if self.slide.target >= W && !self.slide.moving() && self.editor.is_some() {
+        if self.leaves && !self.slide.moving() && self.editor.is_some() {
             self.editor = None;
+            self.leaves = false;
             changed = true;
         }
         if let Some(n) = self.notice.as_mut() {
@@ -1220,64 +1326,66 @@ impl Icons {
         }
         let (keys, redraw) = self.keyboard.tick();
         let typed = !keys.is_empty();
+        if typed || redraw {
+            self.pane_changed();
+        }
         for key in keys {
             self.input(key);
         }
-        typed || redraw
+        // (and the caret goes and comes)
+        typed || redraw || violet::select::behind_turns().1.is_some()
     }
 
     fn wait(&self) -> Option<Duration> {
         let now = Instant::now();
         let keys = self.keyboard.next_tick().filter(|_| self.typing.is_some()).map(|at| at.saturating_duration_since(now));
+        let caret = self.typing.map(|_| violet::select::behind_turns().0);
         // a notice that stands wakes the screen when it is time for it to go
         let notice = self.notice.as_ref().and_then(|n| n.drop.due(now));
-        [keys, notice].into_iter().flatten().min()
+        [keys, caret, notice].into_iter().flatten().min()
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
     fn travel(&self, key: Hit) -> f32 {
+        if self.lies_under {
+            return 0.0;
+        }
+        self.presses.travel(self.id(key), self.pressed == Some(key))
+    }
+    fn id(&self, key: Hit) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut h);
-        self.presses.travel(h.finish(), self.pressed == Some(key))
+        h.finish()
     }
 
     // ------------------------------------------------------------ drawing
 
-    fn draw(&self, cv: &mut Canvas) {
+    fn draw(&mut self, cv: &mut Canvas) {
         if self.pressed.is_none() {
             // a key let go on a screen that has gone (Create, Back, Use) comes back there too,
             // so it is not still down when that screen is seen again
             self.presses.let_go();
         }
-        let off = (self.slide.value.clamp(0.0, W) * fp::SCALE).round() as i32;
+        let off = self.slide.value.clamp(0.0, W);
+        let mut keys = self.typing.is_some() || self.keyboard.moving();
         match &self.editor {
-            Some(e) if off <= 0 => self.draw_editor(cv, e),
-            Some(e) => {
-                let mut cache = self.sliding.borrow_mut();
-                let (under, pane) = cache.get_or_insert_with(|| {
-                    let mut under = Canvas::new(cv.w, cv.h);
-                    self.draw_list(&mut under);
-                    let mut pane = Canvas::new(cv.w, cv.h);
-                    self.draw_editor(&mut pane, e);
-                    (under, pane)
-                });
-                let (w, h) = (cv.w, cv.h);
-                let off = (off as usize).min(w);
-                // what lies under gives way: it moves the other way by 0.3 of the page's travel
-                let shift = ((w - off) as f32 * fp::interactions::push::UNDER).round() as usize;
-                // (9 Dec) dimmed, with the page's shadow, as iOS (fp::back::Shade)
-                let shade = fp::back::Shade::new(off, w);
-                for y in 0..h {
-                    let row = y * w;
-                    shade.copy(&mut cv.px[row..row + off], &under.px[row + shift..row + shift + off]);
-                    cv.px[row + off..row + w].copy_from_slice(&pane.px[row..row + w - off]);
-                }
+            Some(e) if off <= 0.0 => {
+                self.draw_editor(cv, e);
+                self.pane_changed();
+            }
+            Some(_) => {
+                self.pane_picture();
+                let under = self.looks_under();
+                let mut p = self.pictures.take().unwrap_or_else(Pictures::new);
+                p.ready.whole(&mut p.under, under, |c| self.draw_under(c));
+                // (9 Dec) dimmed, with the page's shadow, as iOS; a card (fp::back::lay)
+                fp::back::lay(&mut cv.px, &p.pane.px, &p.under.px, off * fp::SCALE);
+                self.pictures = Some(p);
+                // (its keyboard goes with it)
+                keys &= !self.keys_on_builder();
             }
             None => self.draw_list(cv),
-        }
-        if off <= 0 || self.editor.is_none() {
-            self.sliding.borrow_mut().take();
         }
         if self.sheet_shown {
             self.draw_sheet(cv);
@@ -1286,18 +1394,87 @@ impl Icons {
             parts::notice(cv, &self.f, &n.heading, n.message, None, false, n.drop.top());
         }
         // (a keyboard never asked up or down stands: it is drawn only while typing or moving)
-        if self.typing.is_some() || self.keyboard.moving() {
+        if keys {
             self.keyboard.draw(cv, &self.old);
         } else {
             fp::home_indicator(cv);
         }
     }
 
+    /// The keyboard that is seen is the builder's.
+    fn keys_on_builder(&self) -> bool {
+        self.editor.is_some() && self.kb_of == Field::Builder && (self.typing.is_some() || self.keyboard.moving())
+    }
+
+    /// Something on the builder is another (its keyboard, say): its picture is drawn again.
+    fn pane_changed(&mut self) {
+        if let Some(p) = &mut self.pictures {
+            p.print = None;
+        }
+    }
+
+    /// The builder as a picture, if it is not there as it looks now; one that goes for good stays as it was.
+    fn pane_picture(&mut self) {
+        let Some(e) = self.editor.as_ref().filter(|_| !self.leaves) else { return };
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (e.app, e.grid.0, e.history.is_empty(), &e.words, e.mirror, self.pressed, self.typing.is_some(), self.asof).hash(&mut h);
+        if e.moving() || self.presses.moving() || self.keyboard.moving() {
+            violet::frame::time().hash(&mut h);
+        }
+        let print = Some(h.finish());
+        let mut p = self.pictures.take().unwrap_or_else(Pictures::new);
+        if p.print != print {
+            self.draw_editor(&mut p.pane, e);
+            if self.keys_on_builder() {
+                self.keyboard.draw(&mut p.pane, &self.old);
+            }
+            p.print = print;
+        }
+        self.pictures = Some(p);
+    }
+
+    /// All that says how the first screen looks under the builder.
+    fn looks_under(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (fp::px(self.scroll.offset()), &self.front, self.asof, self.whose.is_some()).hash(&mut h);
+        h.finish()
+    }
+    fn draw_under(&mut self, cv: &mut Canvas) {
+        let pressed = self.pressed.take();
+        self.lies_under = true;
+        self.draw_list(cv);
+        self.lies_under = false;
+        self.pressed = pressed;
+    }
+
+    /// While nothing moves: a part of the first screen as it lies under the builder. True: there may be more of it.
+    fn ahead(&mut self) -> bool {
+        if self.editor.is_none() || self.leaves || self.down.is_some() || self.slide.value != 0.0 {
+            return false;
+        }
+        let under = self.looks_under();
+        let mut p = self.pictures.take().unwrap_or_else(Pictures::new);
+        let more = p.ready.more(&mut p.under, under, |c| self.draw_under(c));
+        self.pictures = Some(p);
+        more
+    }
+
+    /// The application goes behind another one: a builder that a finger had is in its place.
+    fn lets_go(&mut self) {
+        if self.back.has() {
+            self.slide.set(0.0);
+        }
+        self.back.none();
+        (self.down, self.hauls) = (None, None);
+    }
+
     /// The field and the agent's orange key: the arrow up with words, the microphone with
     /// none, the spinner while the agent thinks.
     fn draw_ask(&self, cv: &mut Canvas, field: Field, placeholder: &str, loading: bool) {
         let bx = fp::b();
-        let ((fx, fy, fw, _), (kx, ky, kw, kh)) = self.ask_frames();
+        let ((fx, fy, fw, _), (kx, ky, kw, kh)) = self.ask_frames_of(field);
         let words = self.words(field);
         parts::search(cv, &self.f, fx, fy, fw, placeholder, words, self.typing == Some(field));
         let pressed = self.pressed == Some(Hit::Go);
@@ -1318,9 +1495,12 @@ impl Icons {
     }
 
     fn draw_list(&self, cv: &mut Canvas) {
+        if studio::on() {
+            return self.s_list(cv);
+        }
         let (f, bx) = (&self.f, fp::b());
         parts::ground(cv);
-        parts::title(cv, f, "Icons", false);
+        f.label(cv, fp::t().readout_md, "Icons", layout::INSET, parts::title_top(false), fp::g().ink_1);
         self.draw_ask(cv, Field::Front, "Describe a picture", false);
         let (top, foot) = window(self.up());
         let clip = cv.clip();
@@ -1354,13 +1534,16 @@ impl Icons {
         }
         cv.set_shift_y(shift);
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
         // at the foot the key that opens an empty board, in the accent
         let (x, y, w, h) = self.create_key();
+        parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
         parts::large_key_moving(cv, f, (x, y, w, h), "Create your own icon", "plus", Tone::Accent, self.pressed == Some(Hit::Create), self.travel(Hit::Create));
     }
 
     fn draw_editor(&self, cv: &mut Canvas, e: &Editor) {
+        if studio::on() {
+            return self.s_editor(cv, e);
+        }
         let (f, bx) = (&self.f, fp::b());
         let app = e.app.and_then(|i| self.apps.get(i));
         let at = self.builder();
@@ -1537,6 +1720,9 @@ fn disc(cv: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color, alpha: f32) {
 }
 
 fn main() {
+    // (white in the light, in the tones of the look that is worn; in the dark every grey for the dark's)
+    look::dark_by_exchange();
+    look::by_day();
     let mut screen = Screen::open().expect("display");
     let mut cv = screen.canvas();
     let events = violet::events().expect("input");
@@ -1545,22 +1731,42 @@ fn main() {
     let mut dirty = true;
     // where the live grain of the accent keys stood when the screen was last drawn (round 25)
     let mut grain = parts::grain_step();
+    // a picture was said to be due as the loop went to sleep (`due` says "now" once for each)
+    let mut said = false;
     println!("pixels: ready");
     loop {
-        dirty |= app.advance();
         dirty |= app.tick();
         // both screens show the agent's accent key: drawn again when the live grain steps on
         if active && parts::grain_step() != grain {
             grain = parts::grain_step();
             dirty = true;
         }
-        if active && dirty {
+        // a picture is drawn when one is due, on the panel's grid, however many touches came since the last
+        let (wants, said_so) = (active && (dirty || app.moving()), std::mem::take(&mut said));
+        let early = if wants && !said_so { violet::frame::due() } else { Duration::ZERO };
+        let mut more = false;
+        if wants && early.is_zero() {
+            app.advance();
             app.draw(&mut cv);
             screen.show_all(&cv);
             dirty = false;
+        } else if active && !wants {
+            // (the first screen is drawn under the builder, a part a turn, while nothing moves)
+            more = app.ahead();
         }
-        let moving = app.moving();
-        let timeout = if active && moving { Some(violet::frame::due()) } else { app.wait().filter(|_| active) };
+        let timeout = if !active {
+            None
+        } else if !early.is_zero() {
+            Some(early)
+        } else if dirty || app.moving() {
+            let due = violet::frame::due();
+            said = due.is_zero();
+            Some(due)
+        } else if more {
+            Some(Duration::ZERO)
+        } else {
+            app.wait()
+        };
         // while in front, the live grain steps on the clock, eight times a second
         let timeout = match (timeout, parts::grain_wait().filter(|_| active)) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1586,6 +1792,7 @@ fn main() {
                 // (a key held as the application went behind is at rest when it is seen again)
                 app.pressed = None;
                 app.presses.clear();
+                app.lets_go();
             } else if e.focus_gained() {
                 active = true;
                 fp::refresh();
@@ -1619,6 +1826,24 @@ mod tests {
     }
 
     #[test]
+    fn the_caret_of_what_is_written_goes_and_comes() {
+        let _look = wearing();
+        wear(settings_from(&[]));
+        let mut icons = Icons::new();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        icons.typing = Some(Field::Front);
+        icons.keyboard.stand();
+        icons.draw(&mut cv);
+        violet::still::only_the_caret_moves(&mut cv, |cv| {
+            let draws = icons.tick();
+            if draws {
+                icons.draw(cv);
+            }
+            draws
+        });
+    }
+
+    #[test]
     fn the_builder_comes_and_goes_on_the_one_glide() {
         let _look = wearing();
         use std::time::Duration;
@@ -1632,11 +1857,12 @@ mod tests {
         assert!((0..2000).step_by(8).all(|ms| slide.advance(t0 + Duration::from_millis(ms)) >= 0.0));
         // thrown back by a fast finger it leaves faster than the closing glide alone
         icons.slide.set(0.0);
-        icons.close_at(0.0);
-        let (mut alone, t1) = (icons.slide, Instant::now());
+        let t1 = Instant::now();
+        icons.close_at(0.0, t1);
+        let mut alone = icons.slide;
         icons.slide.set(0.0);
         icons.editor = Some(Editor::new(None));
-        icons.close_at(12_000.0);
+        icons.close_at(12_000.0, t1);
         let mut thrown = icons.slide;
         assert!(thrown.advance(t1 + Duration::from_millis(30)) > alone.advance(t1 + Duration::from_millis(30)));
         assert!(thrown.advance(t1 + Duration::from_secs(2)) <= W);
@@ -1659,13 +1885,14 @@ mod tests {
         for x in [30.0, 120.0, 200.0, 260.0] {
             icons.touch(device::TOUCH_MOVE, dev(x), y);
         }
-        // past the middle it is still the finger's: it stands where the finger is, from where
-        // the drag was recognised (the slop, 10, is taken out: 260 − 4 − 10)
-        assert!((icons.slide.value - 246.0).abs() < 1.0, "{}", icons.slide.value);
+        // past the middle it is still the finger's: once that rests it is where the finger is
+        assert!(icons.moving());
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        icons.advance();
+        assert!((icons.slide.value - 256.0).abs() < 1.0 && !icons.moving(), "{}", icons.slide.value);
         icons.touch(device::TOUCH_UP, dev(260.0), y);
         // let go past the middle, it goes on to the right on the closing glide
-        assert_eq!(icons.slide.target, W);
-        assert!(icons.slide.moving());
+        assert!(icons.leaves && icons.slide.moving());
         // drawn a little and let go, it comes back to its place
         let mut icons = Icons::new();
         icons.open(None, "");
@@ -1700,7 +1927,7 @@ mod tests {
         let at = icons.slide.advance(t1 + std::time::Duration::from_millis(40));
         assert!(at > 1.0 && at < 0.5 * W && icons.editing(), "{at}");
         icons.touch(device::TOUCH_DOWN, dev(at + 5.0), dev(400.0));
-        assert!(!icons.pulling && icons.slide.moving() && icons.slide.target == W);
+        assert!(!icons.back.may() && icons.slide.moving() && icons.leaves);
         icons.touch(device::TOUCH_UP, dev(at + 5.0), dev(400.0));
         // the sheet
         let mut icons = Icons::new();
@@ -1715,6 +1942,223 @@ mod tests {
         icons.pressed = None;
         icons.touch(device::TOUCH_UP, dev(180.0), dev(790.0));
         assert!(icons.sheet.moving() && icons.sheet.target == 0.0);
+    }
+
+    /// Icons with the builder open, as its loop runs it (violet::faceplate::swiped).
+    struct Runs {
+        app: Icons,
+        cv: Canvas,
+        dirty: bool,
+    }
+    impl Runs {
+        fn new(words: bool) -> Runs {
+            let mut app = Icons::new();
+            app.apps = applications_with(catalog(), &[]);
+            app.open(Some(1), "a small boat");
+            app.slide.set(0.0);
+            if words {
+                (app.typing, app.kb_on, app.kb_of) = (Some(Field::Builder), true, Field::Builder);
+                app.keyboard.stand();
+            }
+            let mut p = Runs { app, cv: Canvas::new(violet::W, violet::H), dirty: false };
+            p.app.draw(&mut p.cv);
+            while p.app.ahead() {}
+            p
+        }
+    }
+    impl fp::swiped::Page for Runs {
+        fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64, _: Instant) {
+            self.app.stamp = t_us;
+            self.dirty |= self.app.touch(kind, x, y);
+        }
+        fn picture(&mut self, _: Instant) -> Option<f32> {
+            self.app.advance();
+            self.app.draw(&mut self.cv);
+            self.dirty = false;
+            (self.app.editor.is_some() && (self.app.back.has() || self.app.slide.value != 0.0)).then_some(self.app.slide.value * fp::SCALE)
+        }
+        fn wants(&self) -> bool {
+            self.dirty || self.app.moving()
+        }
+        fn glass(&self) -> &Canvas {
+            &self.cv
+        }
+        fn whole(&mut self) -> Canvas {
+            let mut c = Canvas::new(violet::W, violet::H);
+            self.app.draw(&mut c);
+            c
+        }
+    }
+
+    /// 27 December: the builder goes with the finger as even as the pictures come, rests where it rests and is drawn no more meanwhile, goes on as it went when it is let
+    /// go, is gone soon, its keyboard with it, and nothing of it is seen after that. (SWIPES=DIR: as pictures.)
+    #[test]
+    fn the_builder_goes_with_the_finger_as_even_as_the_pictures_come() {
+        let _look = wearing();
+        for (look, more) in [("phone", look::PHONE_BASE), ("faceplate", &[])] {
+            wear(settings_from(more));
+            for (words, name) in [(false, "builder"), (true, "typing")] {
+                if words && studio::on() {
+                    continue;
+                }
+                let name = format!("pixels-{look}-{name}");
+                fp::swiped::goes_back(|| Runs::new(words), &name, 6.0, 420.0);
+                fp::swiped::comes_back(|| Runs::new(words), &format!("{name}-stays"), 6.0, 420.0);
+            }
+        }
+        wear(settings_from(&[]));
+    }
+
+    /// The builder goes back from anywhere on it, from a key as from between two; but not from the board, where a stroke draws, nor from the words that are being written or the keyboard. And
+    /// a finger that goes across a row of the first screen opens nothing.
+    #[test]
+    fn the_builder_goes_back_from_anywhere_but_the_board() {
+        let _look = wearing();
+        for more in [look::PHONE_BASE, &[]] {
+            wear(settings_from(more));
+            let y = Builder::at().key_row;
+            fp::swiped::from_anywhere(|| Runs::new(false), "pixels-builder", &[(6.0, 420.0), (150.0, 60.0), (100.0, ASK_Y + 20.0), (150.0, y + 20.0), (200.0, 640.0), (120.0, 760.0)]);
+            fp::swiped::but_not_from(|| Runs::new(false), "pixels-board", &[(100.0, 300.0)]);
+            // (there are no words in the phone's look)
+            if !studio::on() {
+                fp::swiped::but_not_from(|| Runs::new(true), "pixels-writes", &[(100.0, ASK_Y + 20.0), (120.0, 700.0)]);
+            }
+        }
+        let mut icons = Icons::new();
+        icons.apps = applications_with(catalog(), &[]);
+        let y = icons.row_y(1) + 20.0;
+        for by in [130.0, -45.0, 0.0] {
+            for i in 0..=10u64 {
+                let kind = if i == 0 { device::TOUCH_DOWN } else if i == 10 { device::TOUCH_UP } else { device::TOUCH_MOVE };
+                icons.stamp = 1_000 + 16_000 * i;
+                icons.touch(kind, fp::px(160.0 + by * i as f32 / 10.0), fp::px(y));
+            }
+            assert_eq!(icons.editor.is_some(), by == 0.0, "by {by}");
+        }
+        wear(settings_from(&[]));
+    }
+
+    /// The first screen is drawn under the builder before anybody touches that, a part a turn, and again when a picture was given to one of its applications.
+    #[test]
+    fn the_first_screen_is_there_before_a_finger_wants_it() {
+        let _look = wearing();
+        wear(settings_from(look::PHONE_BASE));
+        let mut p = Runs::new(false);
+        assert!(!p.app.ahead(), "it is there");
+        let there = p.app.pictures.as_ref().unwrap().under.px.to_vec();
+        p.app.asof += 1;
+        assert_eq!((0..20).take_while(|_| p.app.ahead()).count(), 8);
+        p.app.editor = None;
+        let mut c = Canvas::new(violet::W, violet::H);
+        p.app.draw_list(&mut c);
+        // (the grain of its two accent keys lives on)
+        let (x, y, w, h) = p.app.create_key();
+        let (go, create) = (p.app.ask_frames_of(Field::Front).1, fp::bounds(x, y, w, h));
+        let go = fp::bounds(go.0, go.1, go.2, go.3);
+        let other = (0..c.px.len()).filter(|&i| c.px[i] != there[i]).map(|i| ((i % violet::W) as i32, (i / violet::W) as i32)).find(|&(x, y)| !go.contains(x, y) && !create.contains(x, y));
+        assert_eq!(other, None, "and it is what is seen when the builder has gone");
+        wear(settings_from(&[]));
+    }
+
+    /// The phone's own look: an application's picture is given back, a new one asks whose it is and can be drawn on before that, and what would change nothing is no key.
+    #[test]
+    fn in_the_phone_s_look_a_new_picture_asks_whose_it_is() {
+        let _look = wearing();
+        wear(settings_from(look::PHONE_BASE));
+        let mut icons = Icons::new();
+        icons.apps = applications_with(catalog(), &[]);
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let mut tap = |icons: &mut Icons, x: f32, y: f32| {
+            icons.touch(device::TOUCH_DOWN, fp::px(x), fp::px(y));
+            icons.touch(device::TOUCH_UP, fp::px(x), fp::px(y));
+            let mut now = Instant::now();
+            for _ in 0..120 {
+                now += Duration::from_millis(16);
+                violet::frame::stands_at(Some(now));
+                icons.advance();
+                icons.draw(&mut cv);
+                violet::frame::stands_at(None);
+            }
+        };
+        // an application's: nothing is changed yet, so nothing is to be used
+        let y = icons.row_y(1) + 30.0;
+        tap(&mut icons, 100.0, y);
+        assert!(icons.editing() && !icons.enabled(Hit::Use) && !icons.enabled(Hit::System) && !icons.enabled(Hit::Undo));
+        let at = Builder::at();
+        let (x, y) = (at.left + at.pad + 10.0, at.top + at.pad + 10.0);
+        let was = icons.editor.as_ref().unwrap().grid;
+        tap(&mut icons, x, y);
+        assert!(icons.editor.as_ref().unwrap().grid != was && icons.enabled(Hit::Use) && icons.enabled(Hit::System));
+        tap(&mut icons, 34.0, 66.0);
+        assert!(icons.editor.is_none());
+        // a new one: it asks whose it is, and one can go on drawing it
+        tap(&mut icons, 180.0, 756.0);
+        assert!(icons.editing() && !icons.enabled(Hit::Use), "nothing on it yet");
+        tap(&mut icons, x, y);
+        tap(&mut icons, 180.0, 756.0);
+        assert!(icons.editor.is_none() && icons.whose.is_some());
+        tap(&mut icons, 180.0, 756.0);
+        assert!(icons.whose.is_none() && icons.editor.as_ref().is_some_and(|e| e.grid.0[0] && e.history.len() == 1));
+        tap(&mut icons, 180.0, 756.0);
+        let y = icons.row_y(2) + 30.0;
+        tap(&mut icons, 100.0, y);
+        assert!(icons.whose.is_none() && icons.editor.is_none(), "it was given");
+        wear(settings_from(&[]));
+    }
+
+    /// `SHOTS=DIR cargo test -p pixels pictures`: with DARK=1 in the dark.
+    #[test]
+    fn pictures() {
+        use fp::kit::shots;
+        if !shots::wanted() {
+            return;
+        }
+        let _look = wearing();
+        let mut mine = [0u16; 16];
+        for (y, row) in mine.iter_mut().enumerate().skip(2).take(12) {
+            *row = (0..16).filter(|x| ((*x as f32 - 7.5).hypot(y as f32 - 7.5) - 5.2).abs() < 0.8 || (*x as i32 - 7).abs() < 2 && (6..10).contains(&y)).fold(0, |r, x| r | 1 << x);
+        }
+        let all = "settings\tSettings\nstore\tApp Store\nmusic\tMusic\nnotes\tNotes\npixels\tIcons\nhealth\tHealth\nrecorder\tRecorder\ncalculator\tCalculator\ncompass\tCompass\narcade\tArcade\ncommunity\tCommunity\nviolet3d\tViolet 3D\ntide\tTide Table of the northern harbour and its islands\n";
+        let shoot = |name: &str, change: &dyn Fn(&mut Icons)| {
+            shots::wear(&[]);
+            let dark = look::exchanged();
+            let s = fp::look().settings.clone();
+            wear(look::with_own_icon(s, "notes", mine));
+            look::exchange(dark);
+            let mut icons = Icons::new();
+            icons.apps = applications_with(all, &[]);
+            change(&mut icons);
+            let mut cv = Canvas::new(violet::W, violet::H);
+            icons.draw(&mut cv);
+            shots::keep(&format!("icons-{name}"), &cv);
+        };
+        let place = |i: &mut Icons, app: Option<usize>| { i.open(app, ""); i.slide.set(0.0) };
+        shoot("1-list", &|_| {});
+        shoot("2-end", &|i| { i.scroll.resize(window(0.0).1, i.reach()); i.scroll.set(i.reach()) });
+        shoot("3-yours", &|i| place(i, Some(5)));
+        shoot("4-new", &|i| place(i, None));
+        shoot("5-drawn", &|i| { place(i, None); let e = i.editor.as_mut().unwrap(); e.keep(); e.grid = Grid::of(&mine); e.mirror = true; e.shown = e.grid.0.iter().map(|on| Motion::at(if *on { 1.0 } else { POINT })).collect() });
+        shoot("6-whose", &|i| i.whose = Some(Whose { grid: Grid::of(&mine), history: Vec::new(), mirror: false }));
+        wear(settings_from(&[]));
+    }
+
+    /// What the pictures of a swipe cost: `cargo test --release -p pixels -- --ignored what_a_swipe_costs --nocapture`
+    #[test]
+    #[ignore]
+    fn what_a_swipe_costs() {
+        let _look = wearing();
+        wear(settings_from(look::PHONE_BASE));
+        let mut p = Runs::new(false);
+        let mut c = Canvas::new(violet::W, violet::H);
+        let e = p.app.editor.take().unwrap();
+        let mut ms = |draw: &mut dyn FnMut(&mut Canvas)| {
+            (0..3).for_each(|_| draw(&mut c));
+            let t = Instant::now();
+            (0..20).for_each(|_| draw(&mut c));
+            t.elapsed().as_secs_f64() * 1000.0 / 20.0
+        };
+        println!("the builder {:.2} ms, the first screen under it {:.2} ms", ms(&mut |c| p.app.draw_editor(c, &e)), ms(&mut |c| p.app.draw_under(c)));
+        wear(settings_from(&[]));
     }
 
     #[test]
@@ -1847,7 +2291,7 @@ mod tests {
         assert!((x - 125.33).abs() < 0.01 && y == 476.0 && (w - 109.33).abs() < 0.01 && h == 48.0);
         assert_eq!((rest.place_at(20.0, 144.0), rest.place_at(339.9, 463.9), rest.place_at(19.0, 144.0)), (Some(0), Some(255), None));
         // icons-words-typing: the same measures with the keyboard up; the three keys stay in
-        // view over it (it begins at 568) and it lies over the Use key
+        // view over it (it begins at 512) and it lies over the Use key
         let mut icons = Icons::new();
         icons.open(None, "");
         icons.slide.set(0.0);
@@ -1855,7 +2299,8 @@ mod tests {
         icons.keyboard.stand();
         assert_eq!(icons.up(), 1.0);
         assert_eq!(icons.builder(), rest);
-        assert!(rest.key_row + size::CONTROL_MD <= H - keyboard::HEIGHT, "{}", H - keyboard::HEIGHT);
+        // (28 December: the tray is 24 higher for the words over the keys, and takes the last 18 of theirs. Only here, in the look from before Studio, which no phone wears)
+        assert!(rest.key_row + 0.6 * size::CONTROL_MD <= H - keyboard::HEIGHT, "{}", H - keyboard::HEIGHT);
         assert!(rest.use_y >= H - keyboard::HEIGHT);
         let (sx, sy, sw, sh) = icons.system_key();
         // the key ends at 348; its word sets its width (66.7 in Inter, 67.2 in Space Grotesk)

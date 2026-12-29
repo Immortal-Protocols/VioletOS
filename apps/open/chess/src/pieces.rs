@@ -120,15 +120,17 @@ pub fn draw(cv: &mut Canvas, piece: u8, studio: bool, set: Set, x: f32, y: f32, 
     }
 }
 
-/// Over what is there: grey + what is there × (1 − coverage), as the browser lays a layer over its page.
+/// Over what is there: grey + what is there × (1 − coverage), as the browser lays a layer over its page. On a dark page the figures are drawn with a white pencil on black (`dark`): line and
+/// paper change places.
 #[inline]
-fn over(under: Color, g: u32, a: u32) -> Color {
+fn over(under: Color, g: u32, a: u32, dark: bool) -> Color {
+    let g = if dark { a.saturating_sub(g) * 0xF2 / 255 } else { g };
     let lay = |c: u32| (g + (c * (255 - a) + 127) / 255).min(255);
     0xff00_0000 | lay((under >> 16) & 255) << 16 | lay((under >> 8) & 255) << 8 | lay(under & 255)
 }
 
 fn blit(cv: &mut Canvas, p: &Picture, x0: i32, y0: i32) {
-    let clip = cv.clip();
+    let (clip, dark) = (cv.clip(), cv.is_dark());
     let w = cv.w;
     for j in 0..p.h {
         let y = y0 + j as i32;
@@ -145,7 +147,7 @@ fn blit(cv: &mut Canvas, p: &Picture, x0: i32, y0: i32) {
                 continue;
             }
             let at = y as usize * w + x as usize;
-            cv.px[at] = over(cv.px[at], g as u32, a as u32);
+            cv.px[at] = over(cv.px[at], g as u32, a as u32, dark);
         }
     }
 }
@@ -154,7 +156,7 @@ fn blit(cv: &mut Canvas, p: &Picture, x0: i32, y0: i32) {
 fn scaled(cv: &mut Canvas, p: &Picture, ox: f32, oy: f32, k: f32, seen: f32) {
     // a pixel of the picture covers, in its box, [dx + i − phase, dx + i + 1 − phase)
     let (left, top) = (p.dx as f32 - p.phase.0, p.dy as f32 - p.phase.1);
-    let clip = cv.clip();
+    let (clip, dark) = (cv.clip(), cv.is_dark());
     let x0 = ((ox + left * k).floor() as i32 - 1).max(clip.x0);
     let y0 = ((oy + top * k).floor() as i32 - 1).max(clip.y0);
     let x1 = ((ox + (left + p.w as f32) * k).ceil() as i32 + 1).min(clip.x1);
@@ -181,7 +183,7 @@ fn scaled(cv: &mut Canvas, p: &Picture, ox: f32, oy: f32, k: f32, seen: f32) {
                 continue;
             }
             let at = y as usize * w + x as usize;
-            cv.px[at] = over(cv.px[at], g.round() as u32, al.round().min(255.0) as u32);
+            cv.px[at] = over(cv.px[at], g.round() as u32, al.round().min(255.0) as u32, dark);
         }
     }
 }

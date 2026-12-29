@@ -1,0 +1,6 @@
+/* ================ version 13 */
+.zbar13 { background: var(--box); display: flex; align-items: center; justify-content: space-between; padding: 8px; } .zbar13 canvas { flex: none; }
+.zwords.mid > .ln { position: absolute; left: 0; height: 0; white-space: pre; } .zwords.mid > .ln > span { position: absolute; white-space: pre; transform-origin: 0 60%; } .zwords.said { font: 300 24px/30px var(--taste-sans); letter-spacing: -.018em; color: #fff; }
+.zsl13b { position: relative; } .zsl13b > * { position: absolute; } .zsl13b .sgn { left: 0; top: 50%; margin-top: -12px; } .zsl13b .trk13 { background: #232323; overflow: hidden; } .zsl13b .trk13 i { display: block; height: 100%; background: #fff; border-radius: 0 3px 3px 0; } .zsl13b .fgr { right: 0; top: 50%; margin-top: -10px; width: 34px; text-align: right; line-height: 20px; }
+.z13t .zheard { top: 346px; } .z13t .zlarge { top: 132px; } .z13t .zcar.big { height: 24px; top: 3px; }
+.sg13 { position: absolute; left: 0; top: 0; width: 48px; height: 48px; transform-origin: 50% 50%; pointer-events: none; display: grid; place-items: center; } .nm13t { position: absolute; left: 0; top: 0; color: var(--second); white-space: nowrap; pointer-events: none; }

@@ -219,7 +219,8 @@ test-packages-floor: setup
 # image is built again afterwards. See targets/qemu/test_system.py and
 # docs/test-map.md.
 SYSTEM_TEST_APPS = $(abspath targets/qemu/abi-test-apps):$(abspath targets/qemu/wx-test-apps):$(abspath targets/qemu/policy-test-apps)
-SYSTEM_TEST_ENV = VIOLET_SYSTEM_VERSION=2 VIOLET_UPDATE_URL=https://updates.violet.test/latest.vota VIOLET_OPEN_LDSO=1 VIOLET_OPEN_EXTRA_APPS=$(SYSTEM_TEST_APPS)
+# (Without a few apps nobody opens in it: with its test apps the image has to go into a slot of 64 MiB, ota_boot.py QEMU.)
+SYSTEM_TEST_ENV = VIOLET_OPEN_SKIP=community,hypernova,violet3d,meld,moonlander,pixels,chess,bitchat,recorder,arcade VIOLET_SYSTEM_VERSION=2 VIOLET_UPDATE_URL=https://updates.violet.test/latest.vota VIOLET_OPEN_LDSO=1 VIOLET_OPEN_EXTRA_APPS=$(SYSTEM_TEST_APPS)
 # The AArch64 system (the default; test_system.py): verified boot refusing a
 # changed kernel, a changed root task and an old version (four short boots),
 # then one boot through the kernel, supervisor, services, /data, the Open

@@ -1,18 +1,42 @@
 {
   "version": "21",
-  "date": "22 December",
+  "date": "26 December",
   "features": [
     {
-      "title": "Violet 3D",
-      "line": "Drag to orbit the ring and compare GPU and CPU speeds.",
+      "title": "Control center",
+      "line": "Pull down from the top: search, light and sound, and Violet.",
       "phones": "play",
-      "mark": "orbit"
+      "mark": "settings"
+    },
+    {
+      "title": "More in the OS Store",
+      "line": "A second control center, Violet at your thumb, and a plant.",
+      "phones": "play",
+      "mark": "osstore"
+    },
+    {
+      "title": "Take hold of text",
+      "line": "Tap a word twice, then copy it, cut it or ask Violet.",
+      "phones": "play",
+      "mark": "notes"
+    },
+    {
+      "title": "Mod an app",
+      "line": "Choose an app and say what should change. Violet builds it.",
+      "phones": "play",
+      "mark": "plant"
+    },
+    {
+      "title": "My Violet",
+      "line": "Your apps with all their versions, and what fills your phone.",
+      "phones": "play",
+      "mark": "myviolet"
     },
     {
       "title": "Keyboard shortcuts",
       "line": "Double-tap Space after a word to end a sentence with a period.",
       "phones": "both",
-      "mark": "notes"
+      "mark": "messages"
     }
   ]
 }

@@ -37,6 +37,10 @@ enum MissionBuildsHost {
         oldPhones()
         resending()
         askingForTheHello()
+        whatWasDone()
+        adding()
+        whatItChanged()
+        askedFirst()
         print(failures == 0 ? "MissionBuildsHost: ok" : "MissionBuildsHost: \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -118,6 +122,130 @@ enum MissionBuildsHost {
         check(!b.stop(4) && b.job(4)!.stage == .installing, "an app on its way to the phone cannot be called back")
         check(!b.stop(99), "an unknown one is nobody else's")
         check(b.retry(1) && b.job(1)!.stopped == nil && b.job(1)!.stage == .ready, "the kept app can be installed after all")
+    }
+
+    /// The steps the phone shows: in plain words, with the seconds each took.
+    static func whatWasDone() {
+        for (report, words) in [
+            ("running /bin/zsh -lc \"cargo build --release\"", "Building it"), ("running cargo test -p tides", "Testing it"),
+            ("running sed -n 1,80p main.rs", "Reading the code"), ("running bash -lc 'rg canvas'", "Reading the code"),
+            ("running chmod +x x", "Working on it"), ("editing main.rs", "Writing main.rs"), ("editing a.rs, b.rs, c.rs", "Writing 3 files"),
+            ("calling install_app", "Handing it over"), ("calling view_image", "Using view image"),
+            ("fetching tides from GitHub.", "Fetching tides from GitHub"), ("Queued behind another build on this Mac…", "Queued behind another build on this Mac"),
+        ] { check(BuildStep.plain(report) == words, "\(report): \(BuildStep.plain(report) ?? "nothing")") }
+        check(BuildStep.plain(" \n") == nil && BuildStep.plain("…") == nil, "nothing is no step")
+        var b = book([1, 2])
+        check(!b.did(1, "running ls"), "a build that waits does nothing")
+        b.change(1) { $0.stage = .building }
+        let t = b.steps[1]![0].at
+        check(b.did(1, "running ls", at: t.addingTimeInterval(4)) && !b.did(1, "running cat main.rs", at: t.addingTimeInterval(6)), "the same thing twice is one step")
+        b.did(1, "editing main.rs", at: t.addingTimeInterval(13))
+        let row = b.snapshot().first { $0["id"] as? UInt64 == 1 }!, steps = row["steps"] as! [[String: Any]]
+        check(steps.map { $0["text"] as! String } == ["Starting", "Reading the code", "Writing main.rs"], "\(steps)")
+        check(steps[0]["s"] as! Double == 4 && steps[1]["s"] as! Double == 9, "each with what it took")
+        check(b.snapshot().first { $0["id"] as? UInt64 == 2 }!["steps"] == nil, "none where nothing was done")
+        b.change(1) { $0.artifact = app; $0.stage = .installing }
+        b.installed(1, attempt: 1)
+        let done = b.snapshot().first { $0["id"] as? UInt64 == 1 }!
+        check(done["app"] as? String == "focus" && (done["steps"] as? [Any])?.count == 4, "an installed one says how it is opened, and how it was made")
+        b.change(2) { $0.stage = .building }
+        b.finish(2, reply: "It does not compile.")
+        let rows = b.snapshot()
+        check(rows.last?["detail"] as? String == "The builder didn’t save an app for delivery. It does not compile.", "why it failed")
+        check(rows.first?["steps"] == nil && rows.last?["steps"] != nil, "of those that ended only the last keeps its steps")
+        check(b.messages().allSatisfy { $0["steps"] == nil }, "a phone that keeps one message is told none")
+        check(BuildStep.finished("running /bin/zsh -lc 'echo step-done-2'") == 2 && BuildStep.finished("running echo step-done-1 && echo step-done-3") == 3, "a finished step")
+        check(["step-done-2", "running echo step-done-", "running echo step-done-9", "running ls"].allSatisfy { BuildStep.finished($0) == nil }, "and what is none")
+        check(BuildStep.planned("Birds\n1. Listen\n2. Show\nrun: echo step-done-1") == 2 && BuildStep.planned("1. Listen\n2. Show") == 0, "how many a plan has")
+        var p = book([7])
+        p.change(7) { $0.stage = .building }
+        check(p.snapshot()[0]["done"] == nil && p.did(7, "running echo step-done-1") && p.did(7, "running echo step-done-2") && !p.did(7, "running echo step-done-1"), "they only go on")
+        check(p.snapshot()[0]["done"] as? Int == 2 && p.snapshot()[0]["of"] as? Int == 2 && p.steps[7]!.count == 1, "the phone is told, and it is no work of its own")
+        p.change(7) { $0.stage = .failed }
+        check(p.snapshot()[0]["done"] as? Int == 2 && p.retry(7) && p.snapshot()[0]["done"] == nil, "it stays when it fails, and begins again with it")
+        // (28 December: a builder wrote four steps in one go and told of none, and the phone never saw the plan)
+        var q = MissionBook()
+        _ = q.submit(AppMission(brief: "VioletOS Mission #9: Birds\nCategory: Apps | Tier: Mac\nIssue: https://example.com/9\n1. Listen\n2. Show\nrun: echo step-done-1")!, canRepeat: true)
+        q.change(9) { $0.stage = .building }
+        check(q.snapshot()[0]["done"] as? Int == 0 && q.snapshot()[0]["of"] as? Int == 2, "the plan is there from the beginning")
+        q.change(9) { $0.stage = .ready }
+        check(q.snapshot()[0]["done"] as? Int == 2, "what is built is all of it, whether its builder told or not")
+        for n in 0..<60 { b.change(2) { $0.stage = .building }; b.did(2, "step \(n)") }
+        check(b.steps[2]!.count == 24 && ((b.snapshot().last?["steps"] as? [Any])?.count ?? 0) == 12, "never too many")
+        check(b.retry(2) == false, "it goes on")
+        b.change(2) { $0.stage = .failed }
+        check(b.retry(2) && b.steps[2] == nil, "tried again, it begins again")
+    }
+
+    /// A few lines out of a diff, and never a secret.
+    static func whatItChanged() {
+        let diff = """
+        diff --git a/main.rs b/main.rs
+        --- a/main.rs
+        +++ b/main.rs
+        @@ -10,6 +10,6 @@
+             let a = 1;
+        -    const DROP: f32 = 5.0;
+        +    const DROP: f32 = 10.0;
+             // they run in from here
+        -    let edge = W - drop.x;
+        +    let edge = drop.x;
+             one();
+             two();
+             three();
+        +    four();
+        """
+        check(BuildStep.excerpt(diff) == ["  let a = 1;", "- const DROP: f32 = 5.0;", "+ const DROP: f32 = 10.0;", "  // they run in from here", "- let edge = W - drop.x;", "+ let edge = drop.x;", "  one();", "  two();"], "\(BuildStep.excerpt(diff))")
+        check(BuildStep.excerpt("fn main() {\n}\n") == ["+ fn main() {", "+ }"], "a new file is all new")
+        let secret = "+let API_KEY = \"abc\";\n+let t = \"ghp_a1B2c3D4e5F6g7H8i9J0k1L2\";\n+let x = 1;"
+        check(BuildStep.excerpt(secret) == ["+ let x = 1;"], "\(BuildStep.excerpt(secret))")
+        check(BuildStep.excerpt("+password: hunter2").isEmpty && BuildStep.excerpt("").isEmpty && BuildStep.excerpt(" same\n same").count <= 8, "nothing rather than that")
+        var b = book([1])
+        b.change(1) { $0.stage = .building }
+        b.did(1, "editing main.rs")
+        b.showed(1, diff)
+        b.did(1, "running cargo build")
+        let steps = b.snapshot()[0]["steps"] as! [[String: Any]]
+        check((steps[1]["diff"] as? [String])?.count == 8 && steps[2]["diff"] == nil, "it stands with the step that changed them")
+    }
+
+    /// Its owner is asked before it goes on the phone.
+    static func askedFirst() {
+        var b = book([1, 2, 3])
+        for n: UInt64 in [1, 2] {
+            b.change(n) { $0.stage = .building; $0.artifact = app }
+            b.finish(n, reply: "", asking: n == 1)
+        }
+        check(b.nextReady?.id == 2 && b.job(1)!.live, "the one that waits is not delivered, and is in no one's way")
+        let row = b.snapshot().first { $0["id"] as? UInt64 == 1 }!
+        check(row["waits"] as? Bool == true && row["stage"] as? String == "ready", "the phone is told that it waits")
+        check(!b.allow(2) && b.allow(1) && b.nextReady?.id == 1, "with a yes it goes")
+        check(b.snapshot().first { $0["id"] as? UInt64 == 1 }!["waits"] == nil, "and waits no more")
+        b.hold(mission(9, "Tides"), app)
+        check(b.job(9)!.held == true && b.job(9)!.stage == .ready && b.stop(9), "one built while talking waits as well, and can be left")
+        check(b.retry(9) && b.nextReady?.id == 1 && b.job(9)!.held == nil, "tried again, it was asked for")
+        // a change to the phone's own system has no app: the phone's store puts it on
+        b.change(3) { $0.stage = .building; $0.change = "bigger-drops" }
+        b.finish(3, reply: "", asking: true)
+        check(b.job(3)!.stage == .ready && b.job(3)!.held == true && b.nextReady?.id != 3, "nothing is delivered for it")
+        check(b.allow(3) && b.job(3)!.stage == .installed && b.snapshot().last { $0["id"] as? UInt64 == 3 }!["change"] as? String == "bigger-drops", "it is the store's from then on")
+    }
+
+    /// Words added to a build that goes on.
+    static func adding() {
+        var b = book([1])
+        check(b.job(1)!.request == b.job(1)!.brief, "nothing was added")
+        check(b.add(1, " slower, please\n", now: true) && b.job(1)!.request.hasSuffix("- slower, please"), "to this one: the builder is asked for it")
+        check(b.add(1, "and a sound", now: false) && !b.job(1)!.request.contains("sound"), "after this one: not yet")
+        check(!b.follow(1), "it is not on the phone")
+        b.change(1) { $0.stage = .building; $0.artifact = app }
+        check(b.add(1, "in blue", now: true) && !b.job(1)!.request.contains("blue"), "an app that is built already is delivered first")
+        b.change(1) { $0.stage = .installing }
+        b.installed(1, attempt: 1)
+        check(b.follow(1) && b.job(1)!.stage == .queued && b.job(1)!.tries == 2 && b.job(1)!.artifact == nil, "then it is built again")
+        check(b.job(1)!.request.hasSuffix("- slower, please\n- and a sound\n- in blue") && !b.follow(1), "with all of it, once: \(b.job(1)!.request)")
+        b.change(1) { $0.stage = .failed }
+        check(!b.add(1, "too late", now: true) && !b.add(9, "nobody", now: true) && !b.add(1, " ", now: false), "only to one that goes on")
     }
 
     static func askingAgain() {

@@ -91,6 +91,17 @@ const FG_LM_0: usize = 0x0983_5000;
 const FG_INTF_1: usize = 0x0983_6000;
 const FG_DSI0: usize = 0x0983_7000;
 const FG_SMMU_CB3: usize = 0x0983_8000;
+/// The page of the display engine's DSPP_0 with its colour matrix (PCC v4, 0x05e5_5000 + 0x1700; the mixer the panel is fed from,
+/// LM_0, goes through it): Linux's drm/msm dpu_hw_dspp.c, dpu_6_3_sm6115.h.
+const FG_DSPP0_PCC: usize = 0x0983_9000 + 0x700;
+const PCC_EN: usize = 0x00;
+/// Three constants, then what red, green and blue of a pixel give to red, to green and to blue of the glass (S3.15).
+const PCC_FIRST: usize = 0x04;
+const PCC_LAST: usize = 0x30;
+const PCC_RED: usize = 0x10;
+const PCC_GREEN: usize = 0x20;
+const PCC_BLUE: usize = 0x30;
+const PCC_ONE: u32 = 0x8000;
 const FG_SCANOUT_PA: [u32; 2] = [0x5c00_0000, 0x5c60_0000];
 const FG_OPEN_SURFACE_PA: [u32; 3] = [0xd600_0600, 0xd660_0600, 0xd6b0_0600];
 const FG_SMMU_CB3_L1_PA: u32 = 0xc690_9000;
@@ -115,6 +126,7 @@ const CTL_INTF_MASTER: usize = 0x134;
 const CTL_FLUSH_VIG0: u32 = 1 << 0;
 const CTL_FLUSH_LM0: u32 = 1 << 6;
 const CTL_FLUSH_DMA0: u32 = 1 << 11;
+const CTL_FLUSH_DSPP0: u32 = 1 << 13;
 const CTL_FLUSH_CTL: u32 = 1 << 17;
 const CTL_INTF1_BIT: u32 = 1 << 1;
 const CTL_LAYER0_DUAL: u32 = (1 << 24) | (2 << 0) | (3 << 18); // BORDER_OUT | VIG0@STG0 | DMA0@STG1
@@ -1510,6 +1522,12 @@ impl Hardware for Board {
     fn scanout_double_buffered(&self) -> bool {
         FLIPS && self.scanout_db
     }
+    fn scanout_back(&self) -> usize {
+        if self.scanout_double_buffered() { self.fb_back & 1 } else { 0 }
+    }
+    fn overlay_known(&self) -> u32 {
+        if self.zc_hw_active && self.zc_target.is_some() { self.alpha_clean_h[self.fb_back & 1] } else { 0 }
+    }
     fn scanout_ready(&self) -> bool {
         !self.scanout_double_buffered() || self.fb_pending.is_none()
     }
@@ -1887,6 +1905,29 @@ fn ring_ticks_ns(sample_ticks32: u32) -> u64 {
 }
 
 impl server::Board for Board {
+    /// The Moto G Play 2024's display engine multiplies the colours itself, after everything is mixed: the page, the band, the lock
+    /// screen, at no cost. The registers are taken over by the engine at the next frame (the flush), so no frame is half warm.
+    fn tint(&mut self, gains: [u8; 3]) -> bool {
+        if !cfg!(fogona_board) {
+            return false;
+        }
+        if gains == [255; 3] {
+            mdss_w32(FG_DSPP0_PCC + PCC_EN, 0);
+        } else {
+            for at in (PCC_FIRST..=PCC_LAST).step_by(4) {
+                let of = match at {
+                    PCC_RED => gains[0],
+                    PCC_GREEN => gains[1],
+                    PCC_BLUE => gains[2],
+                    _ => 0,
+                };
+                mdss_w32(FG_DSPP0_PCC + at, (of as u32 * PCC_ONE + 127) / 255);
+            }
+            mdss_w32(FG_DSPP0_PCC + PCC_EN, 1);
+        }
+        mdss_w32(FG_CTL_0 + CTL_FLUSH, CTL_FLUSH_DSPP0 | CTL_FLUSH_CTL);
+        true
+    }
     fn now_ns(&mut self) -> u64 {
         clock_ns()
     }

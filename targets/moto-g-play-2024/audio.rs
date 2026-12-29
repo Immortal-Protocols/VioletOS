@@ -21,6 +21,17 @@ const SLOT_PEAK_BASE: usize = 40;
 static mut PEAK: u32 = 0;
 static mut AMPS_ON: bool = false;
 static mut USED: usize = 0;
+/// The block the DSP plays, and since when as far as Audio has looked (it looks every millisecond while there is sound).
+static mut PLAYS: (u32, u32) = (0, 0);
+fn plays() -> u32 {
+    let tail = read(2);
+    unsafe {
+        if PLAYS.0 != tail {
+            PLAYS = (tail, ticks());
+        }
+    }
+    tail
+}
 fn read(i: usize) -> u32 {
     unsafe { CONTROL.add(i).read_volatile() }
 }
@@ -79,8 +90,37 @@ pub fn start(headphones: bool) -> bool {
     let enabled = init() != 0
         && read(3) == 0
         && route(headphones);
-    unsafe { AMPS_ON = enabled };
+    unsafe {
+        AMPS_ON = enabled;
+        PLAYS = (read(2), ticks());
+    }
     enabled
+}
+/// What is queued and not heard yet, as `to` has it of a sample and of how many frames from now it is heard. Where in its block
+/// the DSP is, is known by the time since that block began.
+pub fn fade(to: fn(i16, i32) -> i16) {
+    flush();
+    let (tail, head) = (plays(), read(1));
+    if head.wrapping_sub(tail) > SLOTS {
+        return;
+    }
+    barrier();
+    let mut at = -((unsafe { ticks().wrapping_sub(PLAYS.1) / (ticks_per_ms / 48).max(1) }).min(BLOCK as u32) as i32);
+    for block in 0..head.wrapping_sub(tail) {
+        let slot = (tail.wrapping_add(block) % SLOTS) as usize;
+        for i in 0..(read(SLOT_FRAMES_BASE + slot) as usize).min(BLOCK) {
+            if at >= 0 {
+                unsafe {
+                    let sample = PCM.add(slot * BLOCK + i);
+                    let old = sample.read_volatile();
+                    let (l, r) = (to(old as i16, at), to((old >> 16) as i16, at));
+                    sample.write_volatile(u32::from(l as u16) | u32::from(r as u16) << 16);
+                }
+            }
+            at += 1;
+        }
+    }
+    barrier();
 }
 pub fn stop() {
     unsafe {
@@ -94,7 +134,7 @@ pub fn stop() {
     Message::new(EXECUTE, AUDIO_SPEAKERS, 0).call(6);
 }
 pub fn writable() -> usize {
-    let tail=read(2);
+    let tail = plays();
     completed(tail);
     let queued = read(1).wrapping_sub(tail);
     barrier();
@@ -126,7 +166,7 @@ pub fn write(frames: &[[i16; 2]]) {
 }
 pub fn drained() -> bool {
     flush();
-    read(1) == read(2) || read(3) != 0
+    read(1) == plays() || read(3) != 0
 }
 pub fn publish(_: u32, _: u32, _: u32, _: u32) {}
 static mut MIC_GENERATION: u32 = 0;

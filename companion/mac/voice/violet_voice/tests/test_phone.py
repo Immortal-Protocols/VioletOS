@@ -169,7 +169,8 @@ class VioletPhoneTest(unittest.TestCase):
             {"frame_id": frame, "x": 500, "y": 600, "target": "the Flip button", "label": "Flip", "icon": "", "effect": "interact"},
         )
         self.assertTrue(tapped["ok"], tapped)
-        self.assertIn(("gesture", {"points": [360, 960]}), self.device.calls)
+        # (what stands there goes with it: the phone shows its owner where it is touched)
+        self.assertIn(("gesture", {"points": [360, 960], "what": "Flip"}), self.device.calls)
         self.assertNotEqual(view.frame_id, frame)
         reused = view.execute(
             "tap_point",

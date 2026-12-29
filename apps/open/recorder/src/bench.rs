@@ -6,6 +6,7 @@ use std::time::Instant;
 use violet::faceplate::look::{settings_from, wear};
 
 fn app_with(n: usize) -> Recorder {
+    crate::kit::alone();
     wear(settings_from(&[]));
     let mut book = Library::examples(1_796_000_000);
     for i in 0..n {
@@ -106,6 +107,34 @@ fn frame_costs() {
     println!("  rows shown {rows} of {h}");
     time("  the menu scaled alone at 0.95", 300, |_| app.draw_menu(&mut cv, &k, 0.95, 0.6));
     time("  the menu scaled alone at 0.6 (was draw_menu 0.418 at 0.6)", 300, |_| app.draw_menu(&mut cv, &k, 0.6, 0.6));
+}
+
+/// What a page drawn back by a finger costs (27 December): `cargo test --release -p recorder -- --ignored what_a_swipe_costs --nocapture`
+#[test]
+#[ignore]
+fn what_a_swipe_costs() {
+    let (k, fonts) = (Kit::load(), Fonts::load());
+    let mut app = app_with(14);
+    crate::kit::alone();
+    wear(settings_from(fp::look::PHONE_BASE));
+    let mut cv = Canvas::new(violet::W, violet::H);
+    let now = Instant::now();
+    app.book.clips[3].deleted = true;
+    for page in [Page::Deleted, Page::Detail] {
+        if page == Page::Detail { app.open(0) } else { app.page = page }
+        app.notice = None;
+        println!("--- {page:?}");
+        time("the page", 200, |_| app.draw(&mut cv, &k, &fonts));
+        time("the recordings under it", 200, |_| app.draw_under(&mut cv, &k, &fonts));
+        let mut turns = Turns::new(&app);
+        turns.picture(&mut app, &mut cv, &k, &fonts, now);
+        while turns.ahead(&mut app, &k, &fonts) {}
+        app.back = Swipe::down(6., 400., 1);
+        (1..5).for_each(|i| std::mem::drop(app.back.moved(6. + 30. * i as f32, 400., 1 + 16_000 * i)));
+        time("a picture under the finger", 200, |_| std::mem::drop(turns.picture(&mut app, &mut cv, &k, &fonts, now)));
+        app.back.none();
+        app.carry.set(0.);
+    }
 }
 
 /// perf-12: a frame of a scroll, once everything it uses is in place, allocates nothing (run

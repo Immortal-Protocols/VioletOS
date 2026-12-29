@@ -32,12 +32,12 @@ pub fn is_permission_denied(e: &std::io::Error) -> bool {
 
 /// Read the microphone while `on` is set; reopened after each pause (the
 /// Open Runtime turns the microphone off whenever the agent leaves the front).
-/// Uses a bounded SyncSender + try_send so stale mic chunks are dropped instead
-/// of piling up a multi-second backlog if the main loop is momentarily busy.
-pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
-    std::thread::spawn(move || loop {
+/// The thread it does it in: woken (`unpark`), it looks at once whether it is on.
+/// Uses a bounded SyncSender + try_send: what does not fit (the main loop has been busy for two seconds) is dropped.
+pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) -> std::thread::Thread {
+    let thread = std::thread::spawn(move || loop {
         while !on.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::park_timeout(Duration::from_millis(50));
         }
         // A silent device (especially Preview) may never complete a blocking read.
         // Check Mute/End even there, so the fd and its privacy indicator close together.
@@ -103,6 +103,7 @@ pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
             }
         }
     });
+    thread.thread().clone()
 }
 
 #[cfg(any(feature = "speaker-aec", test))]
@@ -464,6 +465,43 @@ impl PlayLog {
     }
 }
 
+/// Which samples of which piece of speech (`seg`) play when, for the words that go with them (said.rs).
+#[derive(Default)]
+pub struct Timeline(std::collections::VecDeque<Span>);
+#[derive(Clone, Copy)]
+struct Span {
+    seg: u32,
+    from: usize,
+    n: usize,
+    start: Instant,
+    end: Instant,
+}
+impl Timeline {
+    /// `n` samples of `seg`, from the sample `from` of it on, play from `start` to `end`.
+    pub fn push(&mut self, seg: u32, from: usize, n: usize, start: Instant, end: Instant) {
+        // (a minute of it: what was played longer ago has been read)
+        while self.0.front().is_some_and(|s| s.end + Duration::from_secs(60) < start) {
+            self.0.pop_front();
+        }
+        self.0.push_back(Span { seg, from, n, start, end });
+    }
+    /// How many samples of `seg` were played at `t`.
+    pub fn played(&self, seg: u32, t: Instant) -> usize {
+        self.0.iter().filter(|s| s.seg == seg && s.start < t).map(|s| {
+            let part = t.saturating_duration_since(s.start).as_secs_f32() / (s.end - s.start).as_secs_f32().max(1e-6);
+            s.from + (s.n as f32 * part.min(1.)) as usize
+        }).max().unwrap_or(0)
+    }
+    /// The player was stopped at `t`: what was to come does not.
+    fn cut(&mut self, t: Instant) {
+        self.0.retain(|s| s.start < t);
+        if let Some(last) = self.0.back_mut().filter(|s| s.end > t) {
+            let part = (t - last.start).as_secs_f32() / (last.end - last.start).as_secs_f32().max(1e-6);
+            (last.n, last.end) = ((last.n as f32 * part) as usize, t);
+        }
+    }
+}
+
 pub enum Speech {
     /// A piece of a segment: 24 kHz s16le mono (one message from the Mac).
     Pcm(u32, Vec<u8>),
@@ -495,6 +533,8 @@ pub fn upsample(pcm: &[i16], last: &mut i16) -> Vec<u8> {
 struct Piece {
     id: u64,
     seg: u32,
+    /// Where its samples begin among all of its `seg`.
+    from: usize,
     pcm: Vec<i16>,
     written: usize,
 }
@@ -540,14 +580,30 @@ fn played_of(chunks: &std::collections::VecDeque<Chunk>, piece: u64, now: Instan
 /// The phone's player for the Mac's speech.
 /// `level`: the peak of what the speaker plays around now (24 kHz sample
 /// units, 0 when quiet), for the screen; `log`: every part written, for the
-/// microphone gate's echo check.
-pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<AtomicU32>, log: Arc<PlayLog>) {
+/// microphone gate's echo check; `line`: which sample plays when.
+pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<AtomicU32>, log: Arc<PlayLog>, line: Arc<Mutex<Timeline>>) {
+    play(input, played, level, log, line, open_audio);
+}
+/// Where the samples go: /dev/violet/audio, or nowhere in a test.
+pub trait Output: Write {
+    /// What was written and has not been heard yet is not to be heard at all.
+    fn drop_queued(&mut self);
+}
+impl Output for File {
+    fn drop_queued(&mut self) {
+        // AUDIO_IOC_DROP. A system that does not know it plays its last tenths of a second to the end.
+        unsafe { libc::ioctl(self.as_raw_fd(), 0x5612) };
+    }
+}
+fn play<O: Output>(input: Receiver<Speech>, played: Sender<Played>, level: Arc<AtomicU32>, log: Arc<PlayLog>, line: Arc<Mutex<Timeline>>, open: impl Fn() -> Option<O> + Send + 'static) {
     std::thread::spawn(move || {
         use std::collections::VecDeque;
-        let mut out: Option<File> = None;
+        let mut out: Option<O> = None;
         let mut last = 0i16;
         let mut pieces: VecDeque<Piece> = VecDeque::new();
         let mut chunks: VecDeque<Chunk> = VecDeque::new();
+        // How much of the newest `seg` has come.
+        let mut come = (0u32, 0usize);
         let (mut gain, mut paused) = (1.0f32, false);
         let mut next_id = 0u64;
         let mut reported = Instant::now();
@@ -564,9 +620,14 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
             let now = Instant::now();
             match msg {
                 Some(Speech::Pcm(seg, bytes)) => {
-                    let pcm = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                    let pcm: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                     next_id += 1;
-                    pieces.push_back(Piece { id: next_id, seg, pcm, written: 0 });
+                    if come.0 != seg {
+                        come = (seg, 0);
+                    }
+                    let from = come.1;
+                    come.1 += pcm.len();
+                    pieces.push_back(Piece { id: next_id, seg, from, pcm, written: 0 });
                 }
                 Some(Speech::Control(kind, g)) => match kind.as_str() {
                     "duck" => gain = g,
@@ -583,10 +644,19 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                         pieces.clear();
                         chunks.clear();
                         tail.clear();
-                        // What Audio already holds still plays: the gate's log keeps it.
-                        out = None;
+                        line.lock().unwrap().cut(now);
+                        // (the gate's log keeps what Audio may still play, for its echo)
+                        if let Some(mut f) = out.take() {
+                            f.drop_queued();
+                        }
                         paused = false;
                         gain = 1.0;
+                        // it is silent from here on, and the next sound is a new one: nobody has to wait for a pause to know
+                        level.store(0, Ordering::Relaxed);
+                        quiet_since = None;
+                        if std::mem::take(&mut audible) {
+                            let _ = played.send(Played::Audible(false));
+                        }
                     }
                     _ => {}
                 },
@@ -603,7 +673,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                     let n = (p.pcm.len() - p.written).min(STEP);
                     let part: Vec<i16> = p.pcm[p.written..p.written + n].iter().map(|&v| (v as f32 * gain) as i16).collect();
                     if out.is_none() {
-                        out = open_audio();
+                        out = open();
                     }
                     if let Some(f) = out.as_mut() {
                         if let Err(err) = f.write_all(&upsample(&part, &mut last)) {
@@ -622,6 +692,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                     let peak = part.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
                     chunks.push_back(Chunk { piece: p.id, first: p.written, n, start: ahead_until, end: ahead_until + dur, peak });
                     log.push(ahead_until, ahead_until + dur, peak);
+                    line.lock().unwrap().push(p.seg, p.from + p.written, n, ahead_until, ahead_until + dur);
                     p.written += n;
                 }
             }
@@ -683,6 +754,70 @@ fn open_audio() -> Option<File> {
 
 #[cfg(test)]
 mod tests {
+    /// What is written to the output, and whether its rest was dropped.
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<(usize, u32)>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl super::Output for Sink {
+        fn drop_queued(&mut self) {
+            self.0.lock().unwrap().1 += 1;
+        }
+    }
+
+    /// Four seconds of speech are there; a stop: nothing more is written within a few milliseconds, what was written ahead is
+    /// dropped, the phone hears at once that it is silent, and what is said next is a new sound.
+    #[test]
+    fn a_stop_is_silent_at_once() {
+        use super::{Played, Speech};
+        let sink = Sink::default();
+        let (to, input) = std::sync::mpsc::channel();
+        let (played, reports) = std::sync::mpsc::channel();
+        let line = std::sync::Arc::new(std::sync::Mutex::new(super::Timeline::default()));
+        let level = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let out = sink.clone();
+        super::play(input, played, level.clone(), Default::default(), line.clone(), move || Some(out.clone()));
+        let part = |n: usize| (0..n).flat_map(|i| (((i % 90) as i16 - 45) * 200).to_le_bytes()).collect::<Vec<u8>>();
+        for _ in 0..40 {
+            to.send(Speech::Pcm(5, part(2_400))).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(level.load(std::sync::atomic::Ordering::Relaxed) > 1_000);
+        let began = Instant::now();
+        to.send(Speech::Control("stop".into(), 1.)).unwrap();
+        // (the reports from before the stop, then the word that it is silent)
+        loop {
+            match reports.recv_timeout(Duration::from_millis(500)).expect("it says that it is silent") {
+                Played::Audible(false) => break,
+                _ => {}
+            }
+        }
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(100), "silent after {took:?}");
+        let (written, dropped) = *sink.0.lock().unwrap();
+        assert_eq!((dropped, level.load(std::sync::atomic::Ordering::Relaxed)), (1, 0));
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(sink.0.lock().unwrap().0, written, "not a sample after it");
+        let heard = line.lock().unwrap().played(5, Instant::now() + Duration::from_secs(9));
+        assert!((4_000..14_000).contains(&heard), "a third of a second was heard, not the four that were there: {heard}");
+        to.send(Speech::Pcm(6, part(2_400))).unwrap();
+        loop {
+            match reports.recv_timeout(Duration::from_millis(500)).expect("the next one is a new sound") {
+                Played::Audible(on) => {
+                    assert!(on);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
     #[test]
     fn paired_capture_preserves_mic_and_signed_reference() {
         let (mut mic, mut reference) = (Vec::new(), Vec::new());

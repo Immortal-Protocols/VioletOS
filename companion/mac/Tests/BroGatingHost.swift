@@ -355,7 +355,6 @@ private final class ListeningBackend: VoiceBackend {
     }
     func feed(_ pcm: Data) { input.append(pcm) }
     func phone(online: Bool) {}
-    func setSpeakMacReplies(_ enabled: Bool) {}
     func client(_ msg: [String: Any]) {}
     func text(_ t: String, origin: TurnOrigin) {}
     func interrupt() {}

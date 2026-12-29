@@ -13,10 +13,16 @@
 use std::time::{Duration, Instant};
 
 use violet::keyboard::{self, Key, Keyboard};
+use crate::stack::Stack;
+use crate::studio;
 use crate::wifi_ui::{self as ui, Field, Form, Hit, Page};
 use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::wifi::{self, credential, Network, Security};
 use violet::{Canvas, Fonts};
+
+/// What they look like in Studio.
+mod page;
+pub use page::{Sees, RELAY};
 
 const SAVED: &str = "/data/networks";
 
@@ -228,11 +234,23 @@ pub struct App {
     /// frame.
     presses: violet::faceplate::parts::Presses,
     keyboard: Keyboard,
+    /// The caret of what is typed, and what is taken of it.
+    field: violet::select::Field,
     /// When the backspace key went down, for repeating while held.
     held_back: Option<Instant>,
-    /// (Studio) the password card is going down with the keyboard: the list is shown once they
-    /// have gone (`advance`).
-    closing: bool,
+    /// It was turned off, here or at the top edge: the phone stays away from the networks it knows.
+    off: bool,
+    /// Its pages in Studio.
+    pub pages: Stack,
+    /// (Studio, page.rs) What else brings the phone online: it is the menu's to know and to change, so what a touch asks for goes back to it.
+    pub sees: page::Sees,
+    pub wants: Option<crate::faceplate::Action>,
+    own: page::Own,
+}
+
+/// Whether Wi-Fi was turned off ("paused=1" of the runtime's `wifi`).
+fn paused() -> bool {
+    violet::fields(&violet::sys("wifi")).get("paused").is_some_and(|v| v == "1")
 }
 
 impl App {
@@ -252,9 +270,14 @@ impl App {
             touch: None,
             pressed: None,
             presses: violet::faceplate::parts::Presses::default(),
-            keyboard: Keyboard::default().without_emoji(),
+            keyboard: Keyboard::default().without_emoji().without_words(),
+            field: Default::default(),
             held_back: None,
-            closing: false,
+            off: paused(),
+            pages: Stack::new(),
+            sees: Default::default(),
+            wants: None,
+            own: Default::default(),
         };
         app.sort();
         println!("wifi: ready, {} saved networks", app.saved.0.len());
@@ -265,17 +288,23 @@ impl App {
     pub fn enter(&mut self) {
         self.exit = false;
         self.page = Page::List;
-        self.closing = false;
+        self.pages = Stack::new();
+        self.own = Default::default();
         self.pressed = None;
         // (the page is seen anew: a key held as it went is at rest)
         self.presses.clear();
         self.keyboard.pressed = None;
         self.refresh();
         self.message = None;
-        self.scan();
+        if !(self.off && studio::on()) {
+            self.scan();
+        }
     }
 
     pub fn draw(&self, c: &mut Canvas, f: &Fonts) {
+        if studio::on() {
+            return self.draw_studio(c, f);
+        }
         if self.pressed.is_none() {
             // a key let go on a page that has gone (Back, Connect) comes back there too
             self.presses.let_go();
@@ -283,36 +312,10 @@ impl App {
         ui::draw(c, f, &self.view());
     }
 
-    /// A key on its way down or back, or the keyboard (and the password card on it) on its way
-    /// up or down: it needs every frame until it rests.
+    /// A key on its way down or back, or what moves on a page of Studio: it needs every frame
+    /// until it rests.
     pub fn moving(&self) -> bool {
-        self.presses.moving() || self.keyboard.moving()
-    }
-
-    /// Move what moves on to the frame at `now` (the keyboard, and the password card riding on
-    /// it); once the card has gone down with the keyboard, the list.
-    pub fn advance(&mut self, now: Instant) {
-        self.keyboard.advance(now);
-        if self.closing && !self.keyboard.moving() {
-            self.closing = false;
-            self.page = Page::List;
-            self.keyboard = Keyboard::default().without_emoji();
-        }
-    }
-
-    /// Back to the list from the password page: in Studio the card goes down with the keyboard
-    /// first (the page changes once they have gone); otherwise at once.
-    fn leave_password(&mut self) {
-        if matches!(self.page, Page::Password { .. }) && super::studio::on() && self.keyboard.in_view() {
-            self.keyboard.hide();
-            self.closing = true;
-            self.pressed = None;
-            self.keyboard.pressed = None;
-            self.held_back = None;
-        } else {
-            self.closing = false;
-            self.page = Page::List;
-        }
+        self.presses.moving() || studio::on() && self.pages.moving()
     }
 
     /// Wants frequent redraws: a spinner turns or backspace repeats.
@@ -323,7 +326,7 @@ impl App {
     /// The periodic part of the loop: repeat backspace, follow the runtime.
     /// True when the screen needs drawing.
     pub fn tick(&mut self, last_poll: &mut Instant) -> bool {
-        let mut dirty = false;
+        let mut dirty = studio::on() && self.tick_studio();
         if let Some(t) = self.held_back {
             if t.elapsed() > Duration::from_millis(450) {
                 self.type_key(Key::Back);
@@ -379,6 +382,7 @@ impl App {
         if self.busy() {
             return;
         }
+        self.own.looked = Some(Instant::now());
         match wifi::scan() {
             Ok(()) => {
                 self.scanning = true;
@@ -386,11 +390,17 @@ impl App {
                 println!("wifi: scanning");
             }
             Err(e) if e == "busy" => {} // the runtime is already rejoining a saved network
-            Err(e) => self.message = Some(format!("Couldn't scan: {e}")),
+            Err(_) if studio::on() => {}
+            Err(e) => self.say("Could not scan", &format!("Couldn't scan: {e}")),
         }
     }
 
     fn join(&mut self, net: Network, key: Secret, typed: Option<String>, form: Option<Form>) {
+        if studio::on() && self.looks_around() {
+            // (it goes up to its place at once, and is joined as soon as the radio is free)
+            (self.joining, self.own.next) = (Some(Joining { net, key, typed, form }), Some(page::Next::Join));
+            return;
+        }
         if self.busy() {
             return;
         }
@@ -401,8 +411,8 @@ impl App {
                 self.state.busy = Some("joining".into());
                 self.joining = Some(Joining { net, key, typed, form });
             }
-            Err(e) if e == "busy" => self.message = Some("Wi-Fi is busy. Try again in a moment.".into()),
-            Err(e) => self.message = Some(format!("Couldn't connect: {e}")),
+            Err(e) if e == "busy" => self.say("Wi-Fi is busy", "Try again in a moment."),
+            Err(e) => self.say("Could not join", &format!("Couldn't connect: {e}")),
         }
     }
 
@@ -414,12 +424,17 @@ impl App {
 
     /// A tap on a network in the list.
     fn choose(&mut self, i: usize) {
-        let Some(net) = self.nets.get(i).cloned() else { return };
-        if self.busy() {
+        if let Some(net) = self.nets.get(i).cloned() {
+            self.choose_net(net);
+        }
+    }
+
+    fn choose_net(&mut self, net: Network) {
+        if self.busy() && !(studio::on() && self.looks_around()) {
             return;
         }
         if self.state.is_joined(&net) {
-            self.page = Page::Details { net };
+            self.open(Page::Details { net });
             self.detail_scroll = 0;
             return;
         }
@@ -431,33 +446,27 @@ impl App {
             s if s.personal() => self.ask_password(net, String::new(), None),
             Security::Enterprise => self.ask_sign_in(net, None, None),
             _ => {
-                self.message = Some(format!("{} uses security this phone can't join", net.name()));
+                self.say("Not supported", &format!("{} uses security this phone can't join", net.name()));
             }
         }
     }
 
     fn ask_password(&mut self, net: Network, text: String, error: Option<String>) {
-        // (Studio, faceplate owner-wifi-password: the keyboard's key at the foot says "done")
-        // (9 Dec) and the card rides on it, 12 over its keys: the two rise together from under the
-        // bottom edge on the keyboard's own movement, the scrim darkening with them (they appeared
-        // in one frame)
-        self.closing = false;
-        self.keyboard = if super::studio::on() {
-            let mut kb = Keyboard::with_action("done").without_emoji().carrying(ui::PW_CARRY);
-            kb.show();
-            kb
-        } else {
-            Keyboard::default().without_emoji()
-        };
+        self.keyboard = Self::keys();
         // a password is taken as typed: two spaces stay two spaces
         self.keyboard.exact = true;
-        self.page = Page::Password { net, text, show: false, error };
+        self.open(Page::Password { net, text, show: false, error });
+    }
+
+    /// The keyboard of a page one types on: in Studio it stands there as the page comes, and its last key joins.
+    fn keys() -> Keyboard {
+        if studio::on() { Keyboard::with_action("join").without_emoji().without_words() } else { Keyboard::default().without_emoji().without_words() }
     }
 
     /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
     fn ask_sign_in(&mut self, net: Network, form: Option<Form>, error: Option<String>) {
         // (credentials, taken as typed)
-        self.keyboard = Keyboard::default().without_emoji();
+        self.keyboard = Self::keys();
         self.keyboard.exact = true;
         let mut form = form.unwrap_or_default();
         form.certs = wifi::certificates();
@@ -469,7 +478,7 @@ impl App {
             form.client = form.clients().first().copied();
         }
         form.focus = Some(Field::Identity);
-        self.page = Page::Enterprise { net, form, error };
+        self.open(Page::Enterprise { net, form, error });
     }
 
     /// The credential the Enterprise page describes.
@@ -499,6 +508,10 @@ impl App {
         let was = std::mem::replace(&mut self.state, s);
         let finished = self.state.busy.is_none();
         let mut changed = was != self.state;
+        if studio::on() && !self.leaving && self.own.next.is_none() {
+            let off = paused();
+            changed |= off != std::mem::replace(&mut self.off, off);
+        }
         // The details page's rows come and go with what Radio reports: never scrolled past its end.
         if let Page::Details { net } = &self.page {
             self.detail_scroll = self.detail_scroll.min(ui::detail_max_scroll(&self.state, net, self.saved.contains(&net.ssid)));
@@ -520,8 +533,10 @@ impl App {
         if finished && self.scanning {
             self.scanning = false;
             match &self.state.last {
-                Some((what, false, code)) if what == "scan" => {
-                    self.message = Some(if *code == 3 { "Wi-Fi is unavailable right now".into() } else { "Scanning didn't work. Try again.".into() });
+                // (in Studio nobody asked for it: it looks by itself, and again in a while)
+                Some((what, false, code)) if what == "scan" && !studio::on() => {
+                    let why = if *code == 3 { "Wi-Fi is unavailable right now" } else { "Scanning didn't work. Try again." };
+                    self.say("Could not scan", why);
                 }
                 _ => {}
             }
@@ -530,12 +545,19 @@ impl App {
             self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             println!("wifi: found {} networks", self.nets.len());
             changed = true;
+            if self.goes_on() {
+                return true;
+            }
         }
         if finished && self.leaving {
             self.leaving = false;
-            self.message = Some(if self.state.connected == 0 { "Disconnected".into() } else { "Couldn't disconnect".into() });
+            let gone = self.state.connected == 0;
+            // (in Studio its switch says that it is off)
+            if !(gone && studio::on()) {
+                self.say(if gone { "Disconnected" } else { "Couldn't disconnect" }, "");
+            }
             if matches!(self.page, Page::Details { .. }) {
-                self.page = Page::List;
+                self.close();
             }
             changed = true;
         }
@@ -551,8 +573,7 @@ impl App {
                 self.saved.put_first(&j.net.ssid, key);
                 self.saved.store();
                 self.message = None;
-                // (the card goes down with the keyboard, then the list)
-                self.leave_password();
+                self.close();
             } else {
                 let code = self.state.last.as_ref().map_or(0, |l| l.2);
                 println!("wifi: joining {} failed ({code})", j.net.name());
@@ -570,7 +591,7 @@ impl App {
                         *t = text;
                     }
                 } else {
-                    self.message = Some(why);
+                    self.say(&format!("Could not join {}", j.net.name()), &why);
                 }
             }
             changed = true;
@@ -592,29 +613,15 @@ impl App {
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Hit> {
-        if violet::HOME_BOX.contains(x, y) || (super::studio::on() && super::studio::back_hit(x as f32 / 2.0, y as f32 / 2.0)) {
+        if violet::HOME_BOX.contains(x, y) {
             return Some(Hit::Home);
         }
         match &self.page {
-            Page::List if super::studio::on() => {
-                // (Studio) the whole page scrolls: nothing is touched outside its window
-                let (top, bottom) = ui::window();
-                if !(top..bottom).contains(&y) {
-                    return None;
-                }
-                if ui::scan_rect(self.nets.len(), self.scroll).contains(x, y) {
-                    return Some(Hit::Scan);
-                }
-                if ui::state_rect(self.scroll).contains(x, y) {
-                    return Some(Hit::Switch);
-                }
-                (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(Hit::Row)
-            }
             Page::List => {
-                if ui::scan_rect(self.nets.len(), 0).contains(x, y) {
+                if ui::scan_rect(self.nets.len()).contains(x, y) {
                     return Some(Hit::Scan);
                 }
-                if (ui::list_top()..ui::LIST_BOTTOM).contains(&y) {
+                if (ui::LIST_TOP..ui::LIST_BOTTOM).contains(&y) {
                     return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(Hit::Row);
                 }
                 None
@@ -625,7 +632,6 @@ impl App {
                 }
                 (0..ui::FIELDS.len()).find(|&i| ui::field_rect(i).contains(x, y)).map(Hit::Field)
             }
-            Page::Password { .. } if super::studio::on() => ui::pw_hit(x, y, self.keyboard.top()),
             Page::Password { .. } => {
                 if ui::SHOW.contains(x, y) {
                     Some(Hit::Show)
@@ -652,16 +658,12 @@ impl App {
         match hit {
             Hit::Home => match self.page {
                 Page::List => self.exit = true,
-                Page::Password { .. } => self.leave_password(),
-                _ => self.page = Page::List,
+                _ => self.close(),
             },
             Hit::Scan => {
                 self.message = None;
                 self.scan();
             }
-            // (Studio) the radio stays on: its switch says so
-            Hit::Switch => self.message = Some("Wi-Fi stays on on this phone".into()),
-            Hit::Cancel => self.leave_password(),
             Hit::Row(i) => self.choose(i),
             Hit::Show => {
                 if let Page::Password { show, .. } = &mut self.page {
@@ -727,37 +729,41 @@ impl App {
                         self.leaving = true;
                         self.state.busy = Some("leaving".into());
                     }
-                    Err(e) => self.message = Some(format!("Couldn't disconnect: {e}")),
+                    Err(e) => self.say("Could not disconnect", &format!("Couldn't disconnect: {e}")),
                 }
             }
             Hit::Forget => {
                 let Page::Details { net } = &self.page else { return };
                 let net = net.clone();
-                if self.saved.remove(&net.ssid) {
-                    self.saved.store();
-                }
-                if self.state.is_joined(&net) && !self.busy() && wifi::leave().is_ok() {
-                    self.leaving = true;
-                    self.state.busy = Some("leaving".into());
-                } else {
-                    // Radio may still hold its password from a join that failed.
-                    if !self.busy() {
-                        let _ = wifi::forget();
-                    }
-                    self.page = Page::List;
+                if !self.forget(&net) {
+                    self.close();
                 }
             }
         }
     }
 
+    /// Its password is not kept any more, and the phone leaves it if it is in it (true: it is on its way out).
+    fn forget(&mut self, net: &Network) -> bool {
+        if self.saved.remove(&net.ssid) {
+            self.saved.store();
+        }
+        if self.state.is_joined(net) && !self.busy() && wifi::leave().is_ok() {
+            self.leaving = true;
+            self.state.busy = Some("leaving".into());
+            return true;
+        }
+        // Radio may still hold its password from a join that failed.
+        if !self.busy() {
+            let _ = wifi::forget();
+        }
+        false
+    }
+
     /// A Bluetooth keyboard's key, into the field being typed (the same as a tap).
     pub fn hardware_key(&mut self, key: Key) {
-        if self.closing {
-            return;
-        }
         if self.keyboard.emoji_search_input(key) { return; }
         if key == Key::Go {
-            if matches!(self.page, Page::Password { .. }) {
+            if matches!(self.page, Page::Password { .. } | Page::Enterprise { .. }) {
                 self.activate(Hit::Connect);
             }
             return;
@@ -776,13 +782,13 @@ impl App {
                 Some(Field::Server) => (&mut form.server, credential::NAME_MAX),
                 _ => return,
             };
-            if self.keyboard.press(key, text, max) && key != Key::Shift && !matches!(key, Key::Page(_)) {
+            if self.field.press(&mut self.keyboard, key, text, max) && key != Key::Shift && !matches!(key, Key::Page(_)) {
                 *error = None;
             }
             return;
         }
         if let Page::Password { text, error, .. } = &mut self.page {
-            if self.keyboard.press(key, text, 63) && key != Key::Shift && !matches!(key, Key::Page(_)) {
+            if self.field.press(&mut self.keyboard, key, text, 63) && key != Key::Shift && !matches!(key, Key::Page(_)) {
                 *error = None;
             }
         }
@@ -797,7 +803,7 @@ impl App {
 
     /// At its first page (the networks), where the left edge draws it back to the menu.
     pub fn at_top(&self) -> bool {
-        matches!(self.page, Page::List)
+        matches!(self.page, Page::List) && !self.pages.asks()
     }
 
     /// A finger that was this page's draws the page back now: nothing it touched is pressed.
@@ -806,16 +812,22 @@ impl App {
         self.pressed = None;
         self.keyboard.pressed = None;
         self.held_back = None;
+        self.field.cancel();
+        self.pages.cancel();
     }
 
-    pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
-        // (the card on its way down with the keyboard takes no touch)
-        if self.closing {
-            self.cancel_touch();
-            return;
-        }
+    /// `t_us`: when the touch was sampled (`Event::t_us`).
+    pub fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64) {
         let typing = matches!(self.page, Page::Password { .. }) || matches!(&self.page, Page::Enterprise { form, .. } if form.focus.is_some());
         let on_keys = typing && y >= keyboard::TOP;
+        let from_keys = on_keys && kind == TOUCH_DOWN || kind != TOUCH_DOWN && typing && self.touch.as_ref().is_some_and(|t| t.start.1 >= keyboard::TOP);
+        if studio::on() && !from_keys {
+            self.touch = None;
+            if !self.touch_field(kind, x, y) {
+                self.touch_studio(kind, x, y, t_us);
+            }
+            return;
+        }
         match kind {
             TOUCH_DOWN => {
                 let scroll0 = if matches!(self.page, Page::Details { .. }) { self.detail_scroll } else { self.scroll };
@@ -845,7 +857,6 @@ impl App {
                 if let Some(t) = &mut self.touch {
                     t.last = (x, y);
                 }
-                let from_keys = typing && self.touch.as_ref().is_some_and(|t| t.start.1 >= keyboard::TOP);
                 if from_keys {
                     let k = self.keyboard.key_at(x, y);
                     if k != self.keyboard.pressed {
@@ -875,7 +886,9 @@ impl App {
             TOUCH_UP => {
                 self.held_back = None;
                 if let Some(k) = self.keyboard.pressed.take() {
-                    if k != Key::Back {
+                    if k == Key::Go && studio::on() {
+                        self.activate(Hit::Connect);
+                    } else if k != Key::Back {
                         self.type_key(k);
                     }
                     self.touch = None;
@@ -904,103 +917,6 @@ mod tests {
 
     fn net(security: Security) -> Network {
         Network { id: 7, channel: 6, rssi: None, security, ssid: b"Home".to_vec() }
-    }
-
-    /// (9 Dec, Studio) The password card rides on the keyboard: it rises from under the bottom
-    /// edge with it on the keyboard's own movement (the glide, 0.35 s) and goes down with it on
-    /// Cancel (0.32 s), the list shown once they have gone; they appeared and went in one frame.
-    /// In every frame, as drawn: the card's foot (8 under Cancel) is 12 over the keyboard's top,
-    /// and the scrim over the list is 0.68 times the share of the way they are up.
-    #[test]
-    fn the_password_card_rises_and_falls_with_the_keyboard() {
-        use violet::faceplate as fp;
-        let _l = fp::look::hold_worn();
-        fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
-        let fonts = Fonts::faceplate();
-        let mut app = App::new();
-        app.show(&["Harbour", "Low sun", "Glass"]);
-        let mut c = Canvas::new(violet::W, violet::H);
-        let at = |c: &Canvas, x: i32, y: i32| c.px[y as usize * violet::W + x as usize] & 0xFF_FFFF;
-        let channel = |p: u32| (p & 0xFF) as f32;
-        // the page's ground beside the head (4, 100), with nothing over it
-        app.draw(&mut c, &fonts);
-        let ground = channel(at(&c, 8, 200));
-        let h = violet::H as i32;
-        // one frame as drawn: the keyboard's tray where `top` says, the card's foot 12 over it,
-        // the scrim as the share up says; the share up
-        let frame = |app: &App, c: &mut Canvas| -> f32 {
-            app.draw(c, &fonts);
-            let (top, up) = (app.keyboard.top(), app.keyboard.up());
-            let (_, y, _, ch) = ui::pw_card(top);
-            assert!((top - (y + ch) - 12.0).abs() < 1e-3, "the card's foot {} under the keyboard's top {top}", y + ch);
-            let (tray, foot) = (fp::px(top), fp::px(y + ch));
-            assert_eq!(tray - foot, 24, "12 logical px between them");
-            if tray < h {
-                assert_eq!(at(c, 360, tray), 0xE8E8E8, "the tray's top at {tray}");
-            }
-            // the card's last 8 (16 device rows) white, Cancel's grey over them
-            for r in foot - 16..foot {
-                if (0..h).contains(&r) {
-                    assert_eq!(at(c, 360, r), 0xFFFFFF, "the card's foot at row {r} (foot {foot})");
-                }
-            }
-            if (0..h).contains(&(foot - 17)) {
-                assert_eq!(at(c, 360, foot - 17), 0xF0F0F0, "Cancel's foot at {}", foot - 17);
-            }
-            let want = ground * (1.0 - ui::pw_scrim(up));
-            assert!((channel(at(c, 8, 200)) - want).abs() <= 2.0, "scrim {} against {want} at {up}", channel(at(c, 8, 200)));
-            up
-        };
-        // asked for the password: at the first instant the card is under the bottom edge, no scrim
-        let t0 = violet::frame::time();
-        let net = app.nets[0].clone();
-        app.ask_password(net, String::new(), None);
-        assert!(ui::pw_card(app.keyboard.top()).1 >= violet::H as f32 / fp::SCALE - 0.5);
-        assert!(frame(&app, &mut c) < 0.01);
-        let (mut last, mut frames) = (0.0, 0);
-        for k in 1..=120 {
-            app.advance(t0 + Duration::from_secs_f32(k as f32 / 60.0));
-            let up = frame(&app, &mut c);
-            assert!(up >= last, "it rose without a bounce");
-            last = up;
-            frames += 1;
-            if !app.moving() {
-                break;
-            }
-        }
-        // risen over frames, not at once: up within the glide's response or so, with the card where
-        // the design has it (its top 186) and the scrim at .68
-        assert!((10..=40).contains(&frames), "{frames}");
-        assert_eq!(app.keyboard.up(), 1.0);
-        assert!((ui::pw_card(app.keyboard.top()).1 - 186.0).abs() < 1.0);
-        // Cancel: they go down together, the page still the card's until they have gone
-        app.activate(Hit::Cancel);
-        assert!(matches!(app.page, Page::Password { .. }) && app.moving());
-        let t1 = violet::frame::time();
-        let (mut last, mut frames) = (1.0, 0);
-        for k in 1..=120 {
-            let was = matches!(app.page, Page::Password { .. });
-            app.advance(t1 + Duration::from_secs_f32(k as f32 / 60.0));
-            if !matches!(app.page, Page::Password { .. }) {
-                assert!(was && !app.moving(), "the list once they have gone");
-                break;
-            }
-            let up = frame(&app, &mut c);
-            assert!(up <= last, "it fell without a bounce");
-            last = up;
-            frames += 1;
-        }
-        assert!(matches!(app.page, Page::List) && (8..=40).contains(&frames), "{frames}");
-        // a touch while they go down does nothing
-        let net = app.nets[1].clone();
-        let t2 = violet::frame::time();
-        app.ask_password(net, String::new(), None);
-        app.advance(t2 + Duration::from_millis(150));
-        app.activate(Hit::Cancel);
-        assert!(app.closing);
-        app.touch(TOUCH_DOWN, 360, 1500);
-        app.touch(TOUCH_UP, 360, 1500);
-        assert!(matches!(app.page, Page::Password { .. }));
     }
 
     #[test]
@@ -1033,7 +949,7 @@ mod tests {
     #[test]
     fn a_tap_never_chooses_the_network_that_took_the_pressed_rows_place() {
         let _l = violet::faceplate::look::hold_worn();
-        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
         let at = |id: u32, name: &str, rssi: i8| Network { id, channel: 6, rssi: Some(rssi), security: Security::Wpa2, ssid: name.as_bytes().to_vec() };
         // Home is joined and leads the list, though Cafe is the stronger.
         let listed = || {
@@ -1049,47 +965,47 @@ mod tests {
         // A tap on the joined network's row with the list at rest opens its page.
         let mut app = listed();
         let (x, y) = middle(&app, 0);
-        app.touch(TOUCH_DOWN, x, y);
+        app.touch(TOUCH_DOWN, x, y, 0);
         assert_eq!(app.pressed, Some(Hit::Row(0)));
-        app.touch(TOUCH_UP, x, y);
+        app.touch(TOUCH_UP, x, y, 0);
         assert!(matches!(&app.page, Page::Details { net } if net.name() == "Home"));
         // The same tap with the link lost between the press and the lift (no runtime here: Wi-Fi
         // reads as not joined): Cafe takes the first row, and is neither pressed nor chosen.
         let mut app = listed();
-        app.touch(TOUCH_DOWN, x, y);
+        app.touch(TOUCH_DOWN, x, y, 0);
         assert!(app.refresh(), "the list changed on screen");
         assert_eq!(app.nets[0].name(), "Cafe");
         assert_eq!(app.pressed, None, "the row is another network's now");
-        app.touch(TOUCH_UP, x, y);
+        app.touch(TOUCH_UP, x, y, 0);
         assert!(matches!(app.page, Page::List), "nothing was chosen: not Cafe's password page");
         // A scan that ends under the finger and finds other networks: the same.
         let mut app = listed();
-        app.touch(TOUCH_DOWN, x, y);
+        app.touch(TOUCH_DOWN, x, y, 0);
         (app.scanning, app.state.busy) = (true, Some("scanning".into()));
         app.refresh();
         assert_eq!((app.pressed, app.nets.len()), (None, 0));
-        app.touch(TOUCH_UP, x, y);
+        app.touch(TOUCH_UP, x, y, 0);
         assert!(matches!(app.page, Page::List));
         // The lift checks for itself too, however the list came to change.
         let mut app = listed();
-        app.touch(TOUCH_DOWN, x, y);
+        app.touch(TOUCH_DOWN, x, y, 0);
         app.nets.swap(0, 1);
-        app.touch(TOUCH_UP, x, y);
+        app.touch(TOUCH_UP, x, y, 0);
         assert!(matches!(app.page, Page::List));
         // A refresh that leaves the row's network where it was leaves the tap alone: one that
         // reads the same after a scan (another signal), and one on a list that did not change.
         let mut app = listed();
-        app.touch(TOUCH_DOWN, x, y);
+        app.touch(TOUCH_DOWN, x, y, 0);
         app.nets[0].rssi = Some(-60);
-        app.touch(TOUCH_UP, x, y);
+        app.touch(TOUCH_UP, x, y, 0);
         assert!(matches!(&app.page, Page::Details { net } if net.name() == "Home"));
         let mut app = App { state: wifi::State::default(), ..listed() };
         app.sort();
         let (x, y) = middle(&app, 1);
-        app.touch(TOUCH_DOWN, x, y);
+        app.touch(TOUCH_DOWN, x, y, 0);
         assert!(!app.refresh());
         assert_eq!(app.pressed, Some(Hit::Row(1)));
-        app.touch(TOUCH_UP, x, y);
+        app.touch(TOUCH_UP, x, y, 0);
         assert!(matches!(&app.page, Page::Password { net, .. } if net.name() == "Home"), "{:?}", app.nets[1].name());
     }
 
@@ -1151,9 +1067,9 @@ mod tests {
     #[test]
     fn the_joined_networks_page_scrolls_as_far_as_its_rows_go() {
         use crate::wifi_ui::{detail_max_scroll, detail_rects};
-        // The phone's look (Studio), in which the whole page scrolls under the band.
+        // (the form before Studio)
         let _l = violet::faceplate::look::hold_worn();
-        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
         let home = Network { id: 7, channel: 6, rssi: Some(-70), security: Security::Wpa2, ssid: b"Home".to_vec() };
         // The four rows the page always had, over Disconnect and Forget network, fit: nothing to scroll.
         let plain = wifi::State { connected: 7, ..Default::default() };
@@ -1179,16 +1095,16 @@ mod tests {
         let mut app = App { nets: vec![home.clone()], state: full.clone(), page: Page::Details { net: home.clone() }, ..App::new() };
         app.saved.0.push((b"Home".to_vec(), Secret::Psk([0; 32])));
         let max = detail_max_scroll(&app.state, &home, true);
-        app.touch(TOUCH_DOWN, 360, 1200);
-        app.touch(TOUCH_MOVE, 360, 200);
-        app.touch(TOUCH_UP, 360, 200);
+        app.touch(TOUCH_DOWN, 360, 1200, 0);
+        app.touch(TOUCH_MOVE, 360, 200, 0);
+        app.touch(TOUCH_UP, 360, 200, 0);
         assert_eq!((app.detail_scroll, app.scroll), (max, 0), "the details page scrolled to its end, the list untouched");
         assert!(matches!(app.page, Page::Details { .. }), "a drag is not a tap");
         let forget = detail_rects(&app.state, &home, true, max).1.unwrap();
         assert_eq!(app.hit((forget.x0 + forget.x1) / 2, (forget.y0 + forget.y1) / 2), Some(Hit::Forget));
-        app.touch(TOUCH_DOWN, 360, 300);
-        app.touch(TOUCH_MOVE, 360, 1500);
-        app.touch(TOUCH_UP, 360, 1500);
+        app.touch(TOUCH_DOWN, 360, 300, 0);
+        app.touch(TOUCH_MOVE, 360, 1500, 0);
+        app.touch(TOUCH_UP, 360, 1500, 0);
         assert_eq!(app.detail_scroll, 0);
     }
 
@@ -1287,9 +1203,9 @@ mod preview {
     #[test]
     fn preview() {
         let Ok(dir) = std::env::var("WIFI_PREVIEW") else { return };
-        // The phone's look, held from the first measurement to the last page drawn.
+        // (the form before Studio, held from the first measurement to the last page drawn)
         let _l = violet::faceplate::look::hold_worn();
-        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
         let fonts = Fonts::load();
         let nets = vec![
             net(7, "LouieDog", 6, Security::Wpa2),
@@ -1300,7 +1216,7 @@ mod preview {
             net(12, "Cafe 2", 11, Security::Wpa2Wpa3),
             net(13, "Old router", 6, Security::Other),
         ];
-        let kb = Keyboard::default().without_emoji();
+        let kb = Keyboard::default().without_emoji().without_words();
         let presses = violet::faceplate::parts::Presses::default();
         let joined = wifi::State {
             connected: 7, ssid: b"LouieDog".to_vec(), channel: 149, rssi: Some(-52), ip: "192.168.100.123/24".into(), router: "192.168.100.254".into(),

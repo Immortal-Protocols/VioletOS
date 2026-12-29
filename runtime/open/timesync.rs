@@ -31,7 +31,7 @@ fn state() -> &'static mut State {
     state.get_or_insert_with(|| State { client: Client::new(build_epoch()), slot: None })
 }
 
-#[cfg(fogona_board)]
+/// Has a network set the clock since the start?
 pub fn synced() -> bool {
     state().client.wall.synced
 }

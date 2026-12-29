@@ -159,6 +159,9 @@ fn power(op: u32, key: u32, value: u32, arg: u32) -> Message {
             }
         });
     }
+    if (op, key, value) == (GET, POWER, POWER_INFO) {
+        return Message::result(0);
+    }
     if (op, key) != (EXECUTE, POWER) || value & !0xff != POWER_LOCK {
         return Message::error(DENIED);
     }
@@ -206,6 +209,45 @@ fn locks() -> u32 {
 }
 fn logged() -> Vec<String> {
     LOG.with(|l| core::mem::take(&mut *l.borrow_mut()))
+}
+
+/// How fast the charge goes ("power"'s drain= and drain_s=): from step to step, of the last ten, and only
+/// while no cable brings power. (One test: powerctl keeps it in a static.)
+#[test]
+fn how_fast_the_charge_goes_is_measured_from_step_to_step() {
+    const MIN: u64 = 60_000_000_000;
+    let told = || {
+        let line = powerctl::command(1, "/apps/settings", "power");
+        let n = |k: &str| line.split_whitespace().find_map(|w| w.strip_prefix(k)).unwrap().parse::<u64>().unwrap();
+        (n("drain="), n("drain_s="))
+    };
+    assert_eq!(told(), (0, 0));
+    // The cable goes out at 80.9: what is left of that percent says nothing yet, nor does its end alone.
+    powerctl::battery_seen(None, 0);
+    powerctl::battery_seen(Some(80), MIN);
+    powerctl::battery_seen(Some(80), 5 * MIN);
+    powerctl::battery_seen(Some(79), 6 * MIN);
+    assert_eq!(told(), (0, 0));
+    powerctl::battery_seen(Some(79), 15 * MIN);
+    powerctl::battery_seen(Some(78), 16 * MIN);
+    assert_eq!(told(), (1, 600));
+    // A night asleep: nobody looked, and it is six less.
+    powerctl::battery_seen(Some(72), 496 * MIN);
+    assert_eq!(told(), (7, 490 * 60));
+    // Then a day of ten minutes a percent: after ten of them the night no longer counts.
+    for k in 1..=10u32 {
+        powerctl::battery_seen(Some(72 - k), (496 + 10 * u64::from(k)) * MIN);
+    }
+    assert_eq!(told(), (10, 100 * 60));
+    // One that went up, or a cable: from there on.
+    powerctl::battery_seen(Some(63), 600 * MIN);
+    assert_eq!(told(), (0, 0));
+    for (percent, at) in [(62, 610), (61, 620)] {
+        powerctl::battery_seen(Some(percent), at * MIN);
+    }
+    assert_eq!(told(), (1, 600));
+    powerctl::battery_seen(None, 621 * MIN);
+    assert_eq!(told(), (0, 0));
 }
 
 // One test: powerctl keeps its holders in a static, as the single-threaded

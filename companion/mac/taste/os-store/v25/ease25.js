@@ -1,0 +1,10 @@
+// Version 25: the law of every movement, today's and the new one (900). Three ways: a key's 20 points, a menu's 120, a page's 360. The line under each is its speed, picture by picture
+'use strict'
+const ease25 = (root) => {
+  const e = document.createElement('div'); e.className = 'es25'; root.append(e); const WAYS = [[20, 'A key, 20 points'], [120, 'A menu, 120 points'], [360, 'A page, 360 points']], all = []
+  const plot = (how, way) => { const p = { v: 0, to: way, s: 0, a: 0, br: 0, k: [.35, 1] }, T = 1 / 60, out = [0]; let was = 0
+    for (let n = 0; n < 40; n++) { if (how) for (let i = 0; i < 16; i++) { if (p.v !== p.to) step25(p, T / 16, 2.5) } else { const w = 2 * Math.PI / .35, had = way - p.v, from = p.v; for (let i = 0; i < 16; i++) { p.s += (-w * w * (p.v - way) - 2 * w * p.s) * T / 16; p.v += p.s * T / 16 } if (n > 3 && p.s < 30 && p.v !== way) { p.v = Math.min(way, from + Math.max(.5, p.v - from)); p.s = 30 } if (had < .01) { p.v = way; p.s = 0 } } out.push((p.v - was) / T); was = p.v }
+    const top = Math.max(...out); return out.map((v, i) => `${i ? 'L' : 'M'}${(i * 6.4).toFixed(1)} ${(44 - 40 * v / top).toFixed(2)}`).join('') }
+  WAYS.forEach(([way, name], n) => { const r = document.createElement('div'); r.style.top = 24 + n * 176 + 'px'; r.innerHTML = `<p>${name}</p><i></i><i class="n"></i><svg width="256" height="46" viewBox="0 -1 256 47" fill="none" stroke-width="1.7"><path d="${plot(0, way)}" stroke="#a6a6a6"/></svg><svg class="n" width="256" height="46" viewBox="0 -1 256 47" fill="none" stroke-width="1.7"><path d="${plot(1, way)}" stroke="#000"/></svg>`; e.append(r); const [a, b] = r.querySelectorAll('i'); const lay = (q) => (m) => { q.style.transform = `translateX(${m.x.toFixed(2)}px)` }; all.push([moves22old({ x: 0 }, lay(a)), moves22({ x: 0 }, lay(b)), way]) })
+  let on = false; const go = () => { on = !on; all.forEach(([a, b, way]) => { a.to({ x: on ? way : 0 }); b.to({ x: on ? way : 0 }) }) }; e.onclick = go; if (still) { go(); return } const t = setInterval(go, 1500 / (window.slow12 || 1)); return () => clearInterval(t)
+}

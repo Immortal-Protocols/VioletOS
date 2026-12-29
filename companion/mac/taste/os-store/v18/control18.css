@@ -1,0 +1,18 @@
+/* version 18: the control center with lines, a search and room */
+.fd18 { position: absolute; display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 16px; border-radius: 22px; background: #171717; color: #9a9a9a; font-size: 15px; line-height: 20px; letter-spacing: -.008em; pointer-events: auto; touch-action: none; }
+.fd18 .zsv { color: #ececec; }
+.pl18 { position: relative; } .pl18 > .trk { position: absolute; background: #232323; overflow: hidden; } .pl18 .trk > i { position: absolute; left: 0; top: 0; bottom: 0; background: #fff; border-radius: 0 3px 3px 0; }
+.pl18 .trk > b { position: absolute; inset: 0; font-weight: 400; color: #ececec; } .pl18 .trk > b.ov { color: #000; } .pl18 .trk > b .zsv { position: absolute; left: 14px; top: 50%; margin-top: -9px; } .pl18 .trk > b em { position: absolute; right: 14px; top: 50%; margin-top: -10px; font-style: normal; font-size: 14px; line-height: 20px; opacity: .6; }
+.hl18 { position: absolute; width: 84px; height: 84px; left: 40px; top: 40px; border-radius: 50%; background: radial-gradient(closest-side, #000 62%, rgb(0 0 0 / .8) 78%, transparent); pointer-events: none; z-index: -1; }
+.fg18 { position: absolute; inset: 0; pointer-events: none; } .fg18 .zk { pointer-events: auto; }
+.zi .c > .bg18 { pointer-events: none; will-change: transform, opacity; }
+/* the search one gets to from there: Home's own, white */
+.hs18 { position: absolute; inset: 0; background: var(--bg, #fff); z-index: 6; opacity: 0; pointer-events: none; color: #000; font-size: 14px; line-height: 20px; } .hs18.on { pointer-events: auto; }
+.hs18 .q { position: absolute; left: 8px; right: 8px; top: 46px; height: 44px; border-radius: 22px; background: #f0f0f0; padding: 12px 18px; font-size: 15px; line-height: 20px; color: rgb(0 0 0 / .56); } .hs18 .q.t { color: #000; } .hs18 .lb { position: absolute; left: 28px; top: 106px; color: rgb(0 0 0 / .5); }
+.hs18 .rs { position: absolute; left: 8px; right: 8px; top: 134px; display: grid; gap: 4px; } .hs18 .rw { display: flex; align-items: center; gap: 14px; height: 60px; padding: 0 20px; border-radius: var(--c23); corner-shape: var(--sq); background: #f0f0f0; } .hs18 .rw svg, .hs18 .rw .ic { width: 32px; height: 32px; flex: none; } .hs18 .rw span { flex: 1; white-space: nowrap; }
+.hs18 .ak { display: flex; align-items: center; justify-content: center; gap: 10px; height: 52px; margin-top: 12px; border-radius: 26px; background: #000; color: #fff; font-size: 15px; } .hs18 .ak .rg16 { color: #fff; }
+.hs18 .kb { position: absolute; left: 0; right: 0; bottom: 0; }
+/* an application that opens */
+.op18 { position: absolute; overflow: hidden; z-index: 8; color: #000; } .op18 .pg { position: absolute; left: 0; top: 0; width: 360px; height: 800px; transform-origin: 0 0; padding: 52px 8px 0; box-sizing: border-box; background: #fff; } .op18 h1 { margin: 0 0 22px; font-size: 17px; line-height: 22px; font-weight: 400; letter-spacing: -.012em; text-align: center; }
+.op18 .rw { display: flex; align-items: center; justify-content: space-between; height: 60px; padding: 0 20px; margin-bottom: 4px; border-radius: var(--c23); corner-shape: var(--sq); background: #f0f0f0; font-size: 14px; } .op18 .rw i { font-style: normal; color: rgb(0 0 0 / .5); }
+.op18 .tl { position: absolute; left: 0; top: 0; width: 166px; height: 166px; font-size: 14px; pointer-events: none; } .op18 .tl .nm { position: absolute; left: 24px; top: 24px; color: rgb(0 0 0 / .62); } .op18 .tl .sg { position: absolute; left: 24px; bottom: 24px; width: 48px; height: 48px; }

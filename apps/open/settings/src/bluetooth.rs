@@ -1,23 +1,40 @@
+//! Settings › Bluetooth: the system's Bluetooth host through
+//! /dev/violet/bluetooth (services/bluetooth/README.md has its lines).
+//!
 //! A bond, an encrypted link and a playing destination are different facts.
-//! Open Settings to discover, tap a name to pair or reconnect, and use its
-//! info key to disconnect or forget. Only Display owns the pairing question.
-//! The output sheet follows the host's acknowledgements, including when it
+//! The page looks for what is near; a device there is paired, one that is known
+//! connected again, and on its own page disconnected or forgotten. Only Display
+//! owns the pairing question: no digit of it is ever here, Settings hears what
+//! came of it and says so. What the sound plays on is chosen in a box over the
+//! page (output.rs), which follows the host's acknowledgements, also when it
 //! opens directly from Music. A disappearing route never resumes playback.
-use std::time::Instant;
-use violet::faceplate::{feel, scroll::{self, Scroller}, spring::Glide};
-use super::studio;
-mod output;
+//!
+//! The page is Faceplate's (os/apps/handset.js `bt`, `device`): rows in lists, a
+//! lamp and a word for the state, a spinner while it pairs or scans; in Studio it is
+//! bluetooth/page.rs. Bluetooth has no switch: the controller is on while somebody
+//! needs it (on the Moto G Pure only while Wi-Fi is).
+//!
+//! The parsing and the page's state are plain code (`Model`), tested here;
+//! the device is only opened in `App::enter`.
 use std::fs::File;
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 use super::faceplate::{self as fpage, Dialog, Lamp, Notice};
+use super::{before, stack::Stack, studio};
 use violet::faceplate::{
-    self as fp,
+    self as fp, feel,
     parts::{self, Row, Tone, Trail, FULL, H},
+    scroll::{self, Scroller},
     tokens::layout,
     Typography,
 };
 use violet::{Canvas, Fonts};
+
+/// What the sound plays on, and the box in which that is chosen.
+mod output;
+/// What it looks like in Studio.
+mod page;
 
 const DEVICE: &str = "/dev/violet/bluetooth";
 
@@ -34,6 +51,8 @@ pub struct Nearby {
     pub name: String,
     pub rssi: i32,
     pub audio: bool,
+    /// It was heard of since this look around began (`Model::looks_again`).
+    fresh: bool,
 }
 
 /// What the page knows, from the host's lines.
@@ -56,6 +75,8 @@ pub struct Model {
     pub note_bad: bool,
     /// A bonded device opened (its index).
     pub open: Option<usize>,
+    /// All there is to say of the bonds was said (the host's answer to `bonds`), the first thing the page asks for.
+    told: bool,
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -102,7 +123,19 @@ impl Model {
     fn name(&self, addr: &str) -> String {
         self.bonds.iter().find(|b| b.audio && b.addr == addr).map(|b| b.name.clone())
             .or_else(|| self.nearby.iter().find(|d| d.audio && d.addr == addr).map(|d| d.name.clone()))
-            .unwrap_or_else(|| addr.to_string())
+            .unwrap_or_else(|| plain(addr))
+    }
+
+    /// It looks around once more: what was not heard of the last time is not near any more. `audio`: for headphones as well.
+    fn looks_again(&mut self, audio: bool) {
+        self.nearby.retain(|n| n.fresh || n.audio && !audio);
+        for n in self.nearby.iter_mut().filter(|n| audio || !n.audio) {
+            n.fresh = false;
+        }
+    }
+    /// These headphones are among those the host has found now: it knows their name.
+    fn found(&self, addr: &str) -> bool {
+        self.nearby.iter().any(|n| n.audio && n.fresh && n.addr == addr)
     }
 
     fn clear_link(&mut self) {
@@ -122,15 +155,18 @@ impl Model {
             [kind @ ("found" | "bond"), addr, hex] => {
                 let name = unhex(hex).and_then(|n| String::from_utf8(n).ok())
                     .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
-                    .filter(|n| !n.trim().is_empty()).unwrap_or_else(|| addr.to_string());
-                self.nearby.retain(|n| n.addr != *addr || !n.audio);
+                    .filter(|n| !n.trim().is_empty() && n != addr).unwrap_or_else(|| plain(addr));
                 if *kind == "bond" {
+                    self.nearby.retain(|n| n.addr != *addr || !n.audio);
                     let b = Bonded { addr: addr.to_string(), name, hid: false, audio: true };
                     if let Some(old) = self.bonds.iter_mut().find(|b| b.audio && b.addr == *addr) {
                         *old = b;
                     } else { self.bonds.push(b); }
+                } else if let Some(n) = self.nearby.iter_mut().find(|n| n.audio && n.addr == *addr) {
+                    // (it keeps its place)
+                    (n.name, n.fresh) = (name, true);
                 } else if !self.bonds.iter().any(|b| b.audio && b.addr == *addr) && self.nearby.len() < 32 {
-                    self.nearby.push(Nearby { addr: addr.to_string(), name, rssi: 0, audio: true });
+                    self.nearby.push(Nearby { addr: addr.to_string(), name, rssi: 0, audio: true, fresh: true });
                 }
             }
             ["connecting" | "paired", addr] => self.connecting = Some(addr.to_string()),
@@ -141,7 +177,7 @@ impl Model {
                 self.connected = Some(addr.to_string());
                 self.active = *state == "active";
                 if requested || (switching && self.active != was_active) {
-                    self.note = if *state == "speaker" { self.local().into() }
+                    self.note = if *state == "speaker" { format!("Sound plays on {}", if self.wired { "wired headphones" } else { "this phone" }) }
                         else { format!("{} connected", self.name(addr)) };
                     self.note_bad = false;
                 }
@@ -161,7 +197,7 @@ impl Model {
                     "disconnected" => format!("{name} disconnected"),
                     _ => match reason.first().copied() {
                         Some("cancelled") => "Pairing cancelled",
-                        Some("profile") => "Stereo audio unavailable",
+                        Some("profile") => "It cannot play this phone’s sound",
                         Some("busy") => "Disconnect the other device first",
                         Some("timeout" | "unreachable") => "Couldn’t reach the headphones",
                         Some("key") => "Forget this device and pair again",
@@ -205,12 +241,14 @@ impl Model {
                     Some(n) => {
                         n.rssi = rssi;
                         n.name = name;
+                        n.fresh = true;
                     }
-                    None if !full => self.nearby.push(Nearby { addr: addr.to_string(), name, rssi, audio: false }),
+                    None if !full => self.nearby.push(Nearby { addr: addr.to_string(), name, rssi, audio: false, fresh: true }),
                     None => {}
                 }
                 self.nearby.sort_by(|a, b| b.rssi.cmp(&a.rssi));
             }
+            ["bonds", _] => self.told = true,
             ["bond", addr, kind, _auth, name] => {
                 let name = unhex(name).and_then(|n| String::from_utf8(n).ok()).filter(|n| !n.is_empty()).unwrap_or_else(|| addr.to_string());
                 let b = Bonded { addr: addr.to_string(), name, hid: *kind == "hid", audio: false };
@@ -242,6 +280,8 @@ impl Model {
                 self.note = "Couldn't reach it. Is it nearby and ready to pair?".into();
                 self.note_bad = true;
             }
+            // (that it cannot look around just now is nothing to say each time it does so by itself)
+            ["error", "busy"] if self.pairing.is_none() && studio::on() => {}
             ["error", "busy"] => {
                 self.pairing = None;
                 self.note = "Bluetooth is busy. Try again in a moment.".into();
@@ -271,20 +311,46 @@ pub struct App {
     /// How far the back key has gone down: on the spring `press`, not in one frame.
     presses: parts::Presses,
     pub exit: bool,
-    scan_until: Option<std::time::Instant>,
+    scan_until: Option<Instant>,
     checked_jack: Option<Instant>,
     fonts: Typography,
     scroll: Scroller,
     down_y: Option<f32>,
-    pressed_addr: Option<(String, bool)>,
+    pressed_addr: Option<Id>,
     output: output::Picker,
-    feedback: output::Feedback,
     /// "Forget {name}?", asked before the keys are deleted.
     dialog: Option<Dialog>,
     /// The dialog answered or cancelled, falling away (round 27: on the glide).
     closing: Option<Dialog>,
     /// What the host last said that the user should hear (paired, failed).
     notice: Option<Notice>,
+    /// Its pages in Studio, and over them, in either form, the box in which the output is chosen.
+    pub pages: Stack,
+    /// The controller runs only while Wi-Fi does (the Moto G Pure's: "wifi=1" of the system's `bluetooth`).
+    pub with_wifi: bool,
+    /// Another application is in front: nobody looks.
+    pub behind: bool,
+    /// (Studio, page.rs) The device whose page is open, and the one a question is about; those headphones that are paired as soon as they are heard of again; when the page was opened,
+    /// and when it looked around last; and what was asked for that is the menu's to do.
+    open: Option<Id>,
+    asks: Option<Id>,
+    later: Option<String>,
+    since: Instant,
+    rests: Option<Instant>,
+    looked: bool,
+    starting: bool,
+    pub wants: Option<fpage::Action>,
+    /// What was said to the host.
+    #[cfg(test)]
+    sent: Vec<String>,
+}
+
+/// Which device: its address, and whether it is that of headphones (one can be both, with a bond for each).
+type Id = (String, bool);
+
+/// A device's address as it is written on it, where it has no name.
+fn plain(addr: &str) -> String {
+    addr.split('/').next().unwrap_or(addr).to_uppercase()
 }
 
 /// One thing on the page: a label over a list, a list, or a line for an empty list.
@@ -294,25 +360,24 @@ enum Block {
     Empty(&'static str, f32),
 }
 
-/// Where the page's parts begin: under the name of the page (as every Settings page).
 fn reduced() -> bool { fp::look().settings.is("reduce", "on") }
 
+/// Where the page's parts begin: under the name of the page (as every Settings page).
 fn window_top() -> f32 {
-    if super::studio::on() {
-        return super::studio::PAGE_TOP;
-    }
     parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD
 }
 
 impl App {
     pub fn new() -> App {
-        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, checked_jack: None, fonts: Typography::load(), scroll: Scroller::new(H, 0.0), down_y: None, pressed_addr: None, output: output::Picker::new(), feedback: output::Feedback::default(), dialog: None, closing: None, notice: None }
+        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, checked_jack: None, fonts: Typography::load(), scroll: Scroller::new(H, 0.0), down_y: None, pressed_addr: None, output: output::Picker::default(), dialog: None, closing: None, notice: None, pages: Stack::new(), with_wifi: false, behind: false, open: None, asks: None, later: None, since: Instant::now(), rests: None, looked: false, starting: false, wants: None, #[cfg(test)] sent: Vec::new() }
     }
     fn say(&mut self, line: &str) {
         println!("settings: bluetooth {line}");
+        #[cfg(test)]
+        self.sent.push(line.into());
         if let Some(d) = self.dev.as_mut() {
             if d.write_all(format!("{line}\n").as_bytes()).is_err() {
-                self.model.note = "Bluetooth is busy. Try again.".into();
+                self.model.note = "Bluetooth is busy. Try again in a moment.".into();
                 self.model.note_bad = true;
                 self.model.pairing = None;
             }
@@ -325,9 +390,11 @@ impl App {
         self.scroll.set(0.0);
         self.down_y = None;
         self.pressed = None;
-        self.output = output::Picker::new();
-        self.feedback = output::Feedback::default();
+        self.output = output::Picker::default();
         self.scan_until = None;
+        self.pages = Stack::new();
+        (self.open, self.asks, self.later) = (None, None, None);
+        (self.since, self.rests, self.looked) = (Instant::now(), None, false);
         self.dialog = None;
         self.closing = None;
         self.notice = None;
@@ -346,10 +413,13 @@ impl App {
         if cfg!(target_pointer_width = "64") { self.say("audio status"); }
     }
     fn scan(&mut self) {
-        self.model.nearby.clear();
+        // (Studio looks again and again. Looking for headphones takes the air from the sound that plays on some: once they are connected it does so no more than once)
+        let audio = cfg!(target_pointer_width = "64") && !self.model.unavailable && !(studio::on() && self.looked && self.model.connected.is_some());
+        if studio::on() { self.model.looks_again(audio) } else { self.model.nearby.clear() }
+        self.looked = true;
         self.say("scan on");
-        if cfg!(target_pointer_width = "64") && !self.model.unavailable { self.say("audio scan"); }
-        self.scan_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(12));
+        if audio { self.say("audio scan"); }
+        self.scan_until = Some(Instant::now() + Duration::from_secs(12));
     }
     /// The page closes: the device goes (and with it the scan).
     pub fn leave(&mut self) {
@@ -361,7 +431,10 @@ impl App {
     /// A dialog rising or falling away, a notice coming or going, the back key going down or
     /// coming back: it needs every frame.
     pub fn moving(&self) -> bool {
-        self.feedback.width.moving() || self.output.rise.moving() || self.scroll.moving() || self.presses.moving() | self.dialog.as_ref().is_some_and(Dialog::moving) || self.closing.is_some() || self.notice.as_ref().is_some_and(Notice::moving)
+        if studio::on() && self.pages.moving() || self.output.waits() || self.pages.moving_over() {
+            return true;
+        }
+        self.scroll.moving() || self.presses.moving() | self.dialog.as_ref().is_some_and(Dialog::moving) || self.closing.is_some() || self.notice.as_ref().is_some_and(Notice::moving)
     }
     /// Reads what the host said. True when something changed.
     pub fn tick(&mut self) -> bool {
@@ -373,7 +446,6 @@ impl App {
             changed |= wired != self.model.wired;
             self.model.wired = wired;
         }
-        if self.output.rise.moving() { self.output.rise.advance(now); changed = true; }
         let mut buf = [0u8; 1024];
         let said = self.model.note.clone();
         while let Some(d) = self.dev.as_mut() {
@@ -406,17 +478,13 @@ impl App {
         // a result of pairing is a notice from the top edge (handset.js: "Paired with {name}")
         if self.model.note != said && !self.model.note.is_empty() && self.model.pairing.is_none() {
             if self.model.note_bad { feel::haptic("error"); }
-            if self.model.active && self.model.note.ends_with(" connected") {
-                feel::haptic("success");
-                self.notice = None;
-                self.feedback.show();
+            if self.model.active && self.model.note.ends_with(" connected") { feel::haptic("success"); }
+            if studio::on() {
+                self.pages.say(&self.model.note.clone(), "");
             } else {
-                let mut notice = Notice::new(self.model.note.clone(), "", self.notice.take());
-                if reduced() { notice.still(); }
-                self.notice = Some(notice);
+                self.notice = Some(Notice::new(self.model.note.clone(), "", self.notice.take()));
             }
         }
-        changed |= self.feedback.step(now, self.model.active);
         // it comes out of the island and goes back on the glide (round 27)
         changed |= self.notice.as_mut().is_some_and(|n| n.step(violet::frame::time()));
         if self.notice.as_ref().is_some_and(Notice::gone) {
@@ -427,14 +495,18 @@ impl App {
             self.closing = None;
             changed = true;
         }
-        if self.scan_until.is_some_and(|t| std::time::Instant::now() > t) && self.model.pairing.is_none() {
+        if self.scan_until.is_some_and(|t| Instant::now() > t) && self.model.pairing.is_none() {
             self.scan_until = None;
             self.say("scan off");
             if self.model.inquiry { self.say("audio stop"); }
             changed = true;
         }
+        changed |= self.tick_output();
+        if studio::on() {
+            return changed | self.tick_studio();
+        }
+        changed |= self.pages.tick_over();
         if changed {
-            self.output.refresh(&self.model);
             self.resize();
         }
         changed || (!reduced() && (self.scanning() || self.model.connecting.is_some() || self.model.pairing.is_some()))
@@ -443,15 +515,10 @@ impl App {
     fn resize(&mut self) {
         let view = H - 56.0 - window_top();
         let end = self.plan().last().map_or(0.0, |b| match b {
-            Block::List { y, rows, .. } => *y + studio::list_height_any(&self.fonts, rows),
-            Block::Empty(_, y) | Block::Label(_, y) => y + studio::LINE,
+            Block::List { y, rows, .. } => *y + before::list_height(&self.fonts, rows),
+            Block::Empty(_, y) | Block::Label(_, y) => y + fp::t().readout_sm.line,
         });
         self.scroll.resize(view, end - window_top() - view);
-    }
-
-    pub fn show_output(&mut self) {
-        self.output.refresh(&self.model);
-        self.output.aim(true, 0.0);
     }
 
     /// The page as blocks, top to bottom, in logical pixels.
@@ -463,7 +530,7 @@ impl App {
         let mut out = Vec::new();
         let mut y = window_top();
         let list = |out: &mut Vec<Block>, y: &mut f32, rows: Vec<(Row, Option<Hit>, Lamp, bool)>| {
-            let h = super::studio::list_height_any(f, &rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
+            let h = before::list_height(f, &rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
             let (rows, rest): (Vec<Row>, Vec<_>) = rows.into_iter().map(|(r, hit, lamp, spin)| (r, (hit, lamp, spin))).unzip();
             let hits = rest.iter().map(|r| r.0).collect();
             let lamps = rest.iter().map(|r| r.1).collect();
@@ -502,12 +569,12 @@ impl App {
                 .caption(name).trail(Trail::Chevron), Some(Hit::Output), Lamp::None, false));
         }
         list(&mut out, &mut y, head);
-        y += gap + studio::label_top();
+        y += gap;
         out.push(Block::Label("My devices", y));
         y += parts::caption_style().line + label_gap;
         if m.bonds.is_empty() {
             out.push(Block::Empty("No paired devices", y));
-            y += if studio::on() { studio::LINE } else { fp::t().readout_sm.line };
+            y += fp::t().readout_sm.line;
         } else {
             let rows = m.bonds.iter().enumerate().map(|(i, b)| {
                 let busy = b.audio && m.connecting.as_ref() == Some(&b.addr);
@@ -520,13 +587,13 @@ impl App {
             list(&mut out, &mut y, rows);
         }
         if !m.ready { return out; }
-        y += gap + studio::label_top();
+        y += gap;
         let scanning = self.scanning();
         out.push(Block::Label("Nearby", y));
         y += parts::caption_style().line + label_gap;
         if m.nearby.is_empty() {
             out.push(Block::Empty(if scanning { "Looking for devices…" } else { "No devices found" }, y));
-            y += if studio::on() { studio::LINE } else { fp::t().readout_sm.line };
+            y += fp::t().readout_sm.line;
         } else {
             let rows = m.nearby.iter().enumerate().map(|(i, n)| {
                 let here = if n.audio { m.connecting.as_ref() } else { m.pairing.as_ref() } == Some(&n.addr);
@@ -547,10 +614,10 @@ impl App {
 
     /// What is under a point, in logical pixels.
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        if super::studio::back_hit_any(x, y) {
+        if parts::back_hit(x, y) {
             return Some(Hit::Back);
         }
-        let inset = if studio::on() { studio::X } else { layout::MARGIN };
+        let inset = layout::MARGIN;
         if y < window_top() || y > H - 56.0 || !(inset..360.0 - inset).contains(&x) {
             return None;
         }
@@ -559,9 +626,8 @@ impl App {
             if let Block::List { y: top, rows, hits, .. } = block {
                 let mut edge = top;
                 for (row, hit) in rows.iter().zip(hits) {
-                    let h = super::studio::row_height_any(&self.fonts, row);
-                    // (in Studio a touch in the seam under a row is that row's)
-                    if y >= edge && y < edge + super::studio::pitch(h) {
+                    let h = row.height(&self.fonts, FULL);
+                    if y >= edge && y < edge + h {
                         if let Some(Hit::Bond(i)) = hit {
                             let b = &self.model.bonds[i];
                             if b.audio && x < 288.0 && self.model.connected.as_ref() != Some(&b.addr) {
@@ -570,14 +636,14 @@ impl App {
                         }
                         return hit;
                     }
-                    edge += super::studio::pitch(h);
+                    edge += h;
                 }
             }
         }
         None
     }
 
-    fn identity(&self, hit: Hit) -> Option<(String, bool)> {
+    fn identity(&self, hit: Hit) -> Option<Id> {
         match hit {
             Hit::Near(i) => self.model.nearby.get(i).map(|n| (n.addr.clone(), n.audio)),
             Hit::Bond(i) | Hit::Reconnect(i) => self.model.bonds.get(i).map(|b| (b.addr.clone(), b.audio)),
@@ -591,6 +657,15 @@ impl App {
         if cfg!(target_pointer_width = "64") { self.say("audio stop"); }
     }
 
+    /// A device that is no headphones.
+    fn pair(&mut self, addr: &str) {
+        let Some(n) = self.model.nearby.iter().find(|n| !n.audio && n.addr == addr) else { return };
+        self.model.note = format!("Pairing with {}\u{2026}", n.name);
+        self.model.note_bad = false;
+        self.model.pairing = Some(addr.into());
+        self.say(&format!("pair {addr}"));
+    }
+
     fn connect(&mut self, addr: &str) {
         if self.model.connecting.is_none() && self.model.pairing.is_none() {
             self.stop_scan();
@@ -598,17 +673,25 @@ impl App {
         }
     }
 
+    /// A finger that was this page's draws it away now: nothing it touched is pressed.
+    pub fn cancel_touch(&mut self) {
+        self.pressed = None;
+        self.pages.cancel();
+    }
+
+    /// `time_us`: when the touch was sampled (`Event::t_us`).
     pub fn touch(&mut self, kind: u16, x: i32, y: i32, time_us: u64) {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        if studio::on() {
+            return self.touch_studio(kind, x, y, time_us);
+        }
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let now = Instant::now();
         let stamp = scroll::stamp(time_us, now);
-        if self.output.visible() {
-            if let Some(cmd) = self.output.touch(kind, x, y, stamp, &self.model) {
-                if cmd.starts_with("audio connect") { self.stop_scan(); }
-                self.say(&cmd);
+        if self.pages.asks() {
+            if let Some(super::leaf::Did::Chose(n)) = self.pages.answer::<()>(kind, x, y, time_us) {
+                self.plays_on(n);
             }
-            if std::mem::take(&mut self.output.scan) && !self.scanning() && self.model.ready { self.scan(); }
             return;
         }
         if self.closing.is_some() && self.dialog.is_none() {
@@ -682,10 +765,7 @@ impl App {
                         if let Some(n) = self.model.nearby.get(i).cloned() {
                             if n.audio { self.connect(&n.addr); return; }
                             if self.model.connecting.is_some() { return; }
-                            self.model.pairing = Some(n.addr.clone());
-                            self.model.note = format!("Pairing with {}\u{2026}", n.name);
-                            self.model.note_bad = false;
-                            self.say(&format!("pair {}", n.addr));
+                            self.pair(&n.addr);
                         }
                     }
                     Hit::Scan => if self.scanning() { self.stop_scan(); } else { self.scan(); },
@@ -699,16 +779,19 @@ impl App {
     /// At its first page (no device opened, nothing asked), where the left edge draws it
     /// back to the menu.
     pub fn at_top(&self) -> bool {
-        self.model.open.is_none() && self.dialog.is_none() && !self.output.visible()
+        self.model.open.is_none() && self.dialog.is_none() && !self.pages.asks()
     }
 
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
+        if studio::on() {
+            return self.draw_studio(c);
+        }
         let f = &self.fonts;
         let m = &self.model;
         parts::ground(c);
         let back = self.pressed == Some(Hit::Back);
         let title = m.open.and_then(|i| m.bonds.get(i)).map_or("Bluetooth".to_string(), |b| b.name.clone());
-        super::studio::head(c, f, &title, back, self.presses.travel(0, back));
+        before::head(c, f, &title, back, self.presses.travel(0, back));
         let x = layout::MARGIN;
         let clip = c.clip();
         let dy = self.scroll.shown();
@@ -716,27 +799,23 @@ impl App {
         for block in self.plan() {
             match block {
                 Block::Label(text, y) => {
-                    studio::label_any(c, f, text, x, y - dy);
+                    before::label(c, f, text, x, y - dy);
                     if text == "Nearby" && self.scanning() && !reduced() {
-                        let left = if studio::on() { studio::X + studio::LABEL_IN } else { x + layout::PAD };
+                        let left = x + layout::PAD;
                         fpage::spinner(c, left + f.width(fp::t().label, text) + 16., y - dy + 10., 16., fp::g().ink_2, fp::g().chassis);
                     }
                 },
-                // (9 Dec) in Studio a group with nothing in it says so in one soft line, 28 in (as Wi-Fi's)
-                Block::Empty(text, y) if super::studio::on() => {
-                    super::studio::note(c, f, text, y - dy);
-                }
                 Block::Empty(text, y) => f.label(c, fp::t().readout_sm, text, x + layout::PAD, y - dy, fp::g().ink_1),
                 Block::List { y, rows, hits, lamps, spin } => {
                     let pressed = self.pressed.and_then(|p| hits.iter().position(|h| *h == Some(p)
                         || matches!((*h, p), (Some(Hit::Bond(i)), Hit::Reconnect(j)) if i == j)));
-                    let tops = super::studio::list_any(c, f, x, y - dy, &rows, pressed);
+                    let tops = before::list(c, f, x, y - dy, &rows, pressed);
                     for i in 0..rows.len() {
-                        let h = super::studio::row_span(&tops, i);
+                        let h = tops[i + 1] - tops[i];
                         fpage::row_lamp(c, x, FULL, tops[i], h, lamps[i]);
                         if let Some(Hit::Bond(j)) = hits[i] {
                             if m.bonds[j].audio && !spin[i] {
-                                fp::icon(c, "info", 302., tops[i] + (h - 20.) / 2., 20., fp::b().ink_2);
+                                fp::icon(c, "info", 312., tops[i] + (h - 20.) / 2., 20., fp::b().ink_2);
                             }
                         }
                         if spin[i] && !reduced() {
@@ -747,12 +826,11 @@ impl App {
             }
         }
         c.set_clip(clip);
-        self.output.draw(c, f, m);
         fp::home_indicator(c);
         if let Some(d) = self.dialog.as_ref().or(self.closing.as_ref()) {
             d.draw(c, f);
         }
-        self.feedback.draw(c, f);
+        self.pages.draw_over(c);
         if let Some(n) = &self.notice {
             n.draw(c, f);
         }
@@ -828,16 +906,25 @@ mod tests {
         assert_eq!(m.local(), "This phone");
         m.wired = true;
         assert_eq!(m.local(), "Wired headphones");
-        let mut sheet = output::Picker::new();
-        sheet.aim(true, 0.);
-        assert!(sheet.visible() && !sheet.rise.moving());
-        sheet.aim(false, 0.);
-        assert!(!sheet.visible());
-        let mut feedback = output::Feedback::default();
-        feedback.show();
-        assert_eq!(feedback.width.value, 1.);
-        feedback.step(violet::frame::time(), false);
-        assert_eq!(feedback.width.value, 0.);
+        let mut app = App::new();
+        app.model.line("audio bond a/p 42756473");
+        app.model.line("bonds 0");
+        app.show_output();
+        app.tick();
+        std::thread::sleep(Duration::from_millis(80));
+        app.tick();
+        assert!(app.pages.asks() && !app.at_top());
+        let mut c = Canvas::new(violet::W, violet::H);
+        app.draw(&mut c, &Fonts::load());
+        assert!(!app.pages.moving_over(), "it is there at once");
+        app.touch(violet::device::TOUCH_DOWN, 360, 1200, 0);
+        std::thread::sleep(Duration::from_millis(360));
+        app.touch(violet::device::TOUCH_DOWN, 360, 200, 0);
+        app.touch(violet::device::TOUCH_UP, 360, 200, 0);
+        app.tick();
+        assert!(!app.pages.asks() && app.at_top(), "and gone at once");
+        // (a question of the form before Studio is a plate of its own)
+        fp::look::wear(fp::look::settings_from(&[("reduce", "on"), ("haptics", "off")]));
         let dialog = Dialog::new("Forget?", "", "Forget", Tone::Fault);
         assert!(!dialog.moving());
         dialog.close();

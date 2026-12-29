@@ -50,9 +50,24 @@ pub const fn mic_fd_revoked(revoked: bool, still_holds_mic_cap: bool) -> bool {
     revoked || !still_holds_mic_cap
 }
 
+/// Whether the band's microphone lamp stays dark although somebody listens: only when every one of the `readers` open
+/// `/dev/violet/mic` handles is the agent's, whose listening stands in the phone's top edge as a word. One that cannot be
+/// told to be the agent's is somebody else's, and the lamp is on.
+pub const fn only_violet(readers: u32, violets: u32) -> bool {
+    readers > 0 && readers == violets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lamp_is_dark_only_while_nobody_but_violet_listens() {
+        assert!(only_violet(1, 1) && only_violet(2, 2));
+        assert!(!only_violet(2, 1), "a recorder beside her");
+        assert!(!only_violet(1, 0), "a recorder alone");
+        assert!(!only_violet(1, 2) && !only_violet(0, 0), "what does not add up is not hers");
+    }
 
     #[test]
     fn background_mic_requires_system_and_mic() {

@@ -274,12 +274,12 @@ short presses and the long-press power menu. A handset trial
 logged `screen off` and `screen on` from two physical button presses and
 returned to the foreground. Power reads the RT9426A on GENI I²C SE2 at
 address `0x55`. It checks chip ID `0x426a`, then returns percentage and cell
-voltage to Runtime. Settings → Power and About use the percentage. The
+voltage to Runtime. Settings → Battery uses the percentage. The
 `battery_sample` USB field packs percentage into the high 16 bits and
 millivolts into the low 16 bits. All ones indicates a failed sample. On
 the RETUS handset Power reported 93% and 4,357 mV.
 
-Settings → Power → Power off asks Power to configure the PM6125 Gen2
+Settings → About → Power off asks Power to configure the PM6125 Gen2
 PS_HOLD action and deassert PS_HOLD using the same SCM function and MMIO
 fallback as the RETUS factory driver. With USB attached, the handset
 disappeared and returned to VioletOS Home. In a separate unplugged test, the
@@ -859,7 +859,7 @@ that has both.
 - After going back, updates are refused for about 20 s, until the mark.
 
 On screen, Home’s sheet for a system from the Mac has *Try it first*, and its
-card and Settings > Updates have *Keep* while it is tried. They go by
+card and Settings > Software update have *Keep* while it is tried. They go by
 `update info` (`try=checking`, then `try=on` once it can be kept). What the
 owner sees is in the
 [developer guide](../../docs/developing-on-your-violet.md#try-it-first), and what

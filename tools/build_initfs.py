@@ -312,6 +312,11 @@ def speaker_aec_enabled(arch, board, skip=()):
     return arch == "aarch64" and board == "play" and "agent" not in skip
 
 
+# What one looks at all day. apps/Cargo.toml builds it for size, and every loop over pixels of its own then runs at a third
+# of its pace. For speed it is 4 MB more: too much for the slot of the 32-bit system.
+QUICK = ("agent", "settings", "store", "osstore", "myviolet", "missions", "arcade", "music", "recorder", "notes")
+
+
 def build_cargo(work, arch="aarch32", board=None, skip=()):
     cargo, env = cargo_build_env(arch)
     TARGET = ARCHES[arch]["target"]
@@ -322,7 +327,9 @@ def build_cargo(work, arch="aarch32", board=None, skip=()):
     features = ["violet/image-fonts"]
     if speaker_aec_enabled(arch, board, skip):
         features.append("agent/speaker-aec")
-    subprocess.run([cargo, "build", "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
+    quick = arch == "aarch64" and board != "pure"
+    speed = [arg for name in QUICK if quick for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
+    subprocess.run([cargo, "build", *speed, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
     return ROOT / "build/open-cargo" / TARGET / "release"
 
 
@@ -705,7 +712,7 @@ def root_certificates():
 # question: runtime/open/sysui.rs `manifest_why`); '#' starts a comment.
 # An app without one gets only its own /data, the screen and touch.
 MANIFEST = "manifest.txt"
-CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm", "usb-serial")
+CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm", "usb-serial", "phone-data")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
 SERVE = ("apps", "lan")
 WHY = 96
@@ -752,6 +759,10 @@ def read_manifest(text, where, others=()):
                 if not SHARE.fullmatch(w) or owner in others:
                     raise SystemExit(f"{where}:{n}: cannot share /data/{w} (a hidden name, a path, or another app's own)")
         out.append(f"{key.strip()}: {' '.join(words)}")
+    # The Sentinel refuses it (system/sentinel/decide.rs `ask`): what the phone is used for never goes out.
+    caps = {w for line in out if line.startswith("caps:") for w in line.split()[1:]}
+    if {"phone-data", "net"} <= caps:
+        raise SystemExit(f"{where}: phone-data is refused to an app that also has net")
     return out
 
 
@@ -984,6 +995,8 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
         for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
             files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
+        # the words of the keyboard (tools/build_words.py): once in the image, and mapped by whatever has a keyboard (violet::keyboard)
+        files["etc/words/words.bin"] = ((ROOT / "apps/lib/violet/words/words.bin").read_bytes(), 0o100444)
 
         fixed_ok = set()
         for _, af in app_futs:
@@ -1054,6 +1067,11 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             base_commit = ""
     if base_commit:
         files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
+    # What the OS Store put into this system (tools/os_store.py writes it): the phone reads from its own
+    # image which changes it runs, so the list is right after a restart, a removal or a way back.
+    changes = ROOT / "image/changes.json"
+    if changes.is_file():
+        files["etc/violet-changes.json"] = (changes.read_bytes(), 0o100444)
     # Optional "What's new" release notes for Home (never fails a build if absent). A handset's
     # image has only its board's features: the phone itself cannot tell which handset it is.
     wn_override = os.environ.get("VIOLET_WHATS_NEW_FILE", "").strip()

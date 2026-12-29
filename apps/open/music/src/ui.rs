@@ -96,7 +96,7 @@ pub fn length_label(length: Option<u32>) -> String {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum View {
     Stations,
     Playlist(PlaylistKind),
@@ -104,7 +104,7 @@ pub enum View {
     NowPlaying,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum PlaylistKind {
     Favorites,
     AllSongs,
@@ -126,7 +126,7 @@ impl PlaylistKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Picker {
     Station,
     Length,

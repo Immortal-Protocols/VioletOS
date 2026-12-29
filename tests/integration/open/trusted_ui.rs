@@ -53,10 +53,15 @@ pub struct State {
     pub cable: sysui::CableTouches,
     /// Word 56 of the install control page: the touches the USB worker took.
     pub cable_sent: u32,
+    /// For the diary: the time (seconds since 1970) when the phone started, once a network has said it, the charge, and
+    /// whether a Mac is paired.
+    pub wall: Option<i64>,
+    pub charge: Option<u8>,
+    pub paired: Option<bool>,
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default(), usb_asking: false, cable: sysui::CableTouches::default(), cable_sent: 0 }
+    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default(), usb_asking: false, cable: sysui::CableTouches::default(), cable_sent: 0, wall: None, charge: None, paired: None }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -346,13 +351,16 @@ impl Runtime {
         let image = self.apps[i].as_ref().is_some_and(|a| !a.new_hash) && !self.fs.from_layer(path);
         let is = |p: &str| image && path == p;
         let (home, settings, agent) = (is(super::HOME_APP), is(super::SETTINGS_APP), is(super::INSTALLER));
+        let edge = is("/apps/topedge");
         let covered = covers();
         sysui::Caller {
             front: self.focused && self.foreground == Some(i) && !covered,
-            system: home || settings || agent,
-            opener: home || agent,
+            system: home || settings || agent || edge,
+            opener: home || agent || edge,
             settings,
             home,
+            store: is("/apps/store"),
+            edge,
             usb: with(|s| s.usb),
             locked: locked(),
             covered,
@@ -510,8 +518,26 @@ impl Runtime {
         }
     }
 
+    /// trusted_ui.rs `diary_tick`.
+    fn diary_tick(&mut self) {
+        let now = crate::kernel::clock::now_ns();
+        if !opened() || !self.diary_due(now) {
+            return;
+        }
+        let open = !covers();
+        let seen = with(|s| super::diary::Seen {
+            clock: s.wall.map(|w| super::diary::Clock::at(w + (now / 1_000_000_000) as i64, 0)),
+            open: open && !s.asleep,
+            charge: s.charge,
+            paired: s.paired,
+        });
+        self.diary_look(now, seen);
+        self.removed_tick(now);
+    }
+
     /// trusted_ui.rs `ui_tick`, `ui_prompt`, `ui_events` and `ui_switch`.
     pub fn ui_tick(&mut self) {
+        self.diary_tick();
         let front = if self.focused { self.foreground.and_then(|i| self.apps[i].as_ref()).map_or(0, |a| a.pid) } else { 0 };
         with(|s| {
             s.front = front;

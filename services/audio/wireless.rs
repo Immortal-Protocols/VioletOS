@@ -5,7 +5,7 @@
 #![allow(dead_code)] // Producer and consumer each build one half.
 use core::sync::atomic::{fence, Ordering};
 
-// Unused words in the PCM1 header, before CAPTURE_WANTED (16).
+// Words of the PCM1 header (process.rs `stream`). 13 and 14 are AUDIO_IOC_DROP's, 16 and 17 the microphone's.
 const REQUEST: usize = 5;
 const ACK: usize = 6;
 const WRITTEN: usize = 7;
@@ -14,6 +14,8 @@ const LEVEL: usize = 9;
 const REMOTE: usize = 10;
 const GAIN: usize = 11;
 const JACK: usize = 12;
+/// Up to which frame of this ring nothing is to be heard any more.
+const SKIP: usize = 15;
 /// After the header, 16 PCM pages and 8 microphone pages.
 const OFFSET: usize = 25 * 4096;
 pub const FRAMES: u32 = 4096;
@@ -51,6 +53,7 @@ impl Link {
     /// consumer head before inviting the next read, never replay a stale tail.
     pub fn acknowledge(self, request: u32) {
         self.set(WRITTEN, self.get(READ));
+        self.set(SKIP, self.get(READ));
         self.set(ACK, request);
     }
     /// The Open Runtime calls this only after interrupting the old writers
@@ -90,9 +93,19 @@ impl Link {
     pub fn queued(self) -> u32 {
         self.get(WRITTEN).wrapping_sub(self.get(READ)).min(FRAMES)
     }
+    /// What is queued here is not to be heard any more (AUDIO_IOC_DROP). Only
+    /// the reader moves READ, so Audio says up to where, and the reader goes
+    /// there before it takes the next frames.
+    pub fn drop_queued(self) {
+        self.set(SKIP, self.get(WRITTEN));
+    }
     /// Only Audio advances WRITTEN.
     pub fn write(self, count: u32, mut next: impl FnMut() -> [i16; 2]) -> u32 {
         let mut at = self.get(WRITTEN);
+        // (an old SKIP comes along: once the counters have gone round it would mean frames again)
+        if at.wrapping_sub(self.get(SKIP)) > 2 * FRAMES {
+            self.set(SKIP, at.wrapping_sub(FRAMES));
+        }
         let n = count.min(FRAMES - self.queued());
         for _ in 0..n {
             unsafe { self.slot(at).write_volatile(next()) };
@@ -106,6 +119,10 @@ impl Link {
         let req = self.requested();
         if req & 3 != HEADSET || self.acknowledged() != req {
             return 0;
+        }
+        let ahead = self.get(SKIP).wrapping_sub(self.get(READ));
+        if (1..=FRAMES).contains(&ahead) {
+            self.retire(ahead);
         }
         let at = self.get(READ);
         let n = self.queued().min(limit).min(out.len() as u32 / 4);

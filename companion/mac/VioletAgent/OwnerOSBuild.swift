@@ -53,10 +53,12 @@ enum OwnerOSBuild {
         private let lock = NSLock()
         private let process = Process()
         private var cancelled = false
+        /// The last object it printed, also of a run that failed: what goes with the reason.
+        private(set) var last: [String: Any] = [:]
 
-        init(checkout: URL, python: String, environment: [String: String], arguments: [String]) {
+        init(checkout: URL, tool: String = "owner_os.py", python: String, environment: [String: String], arguments: [String]) {
             process.executableURL = URL(fileURLWithPath: python)
-            process.arguments = [checkout.appendingPathComponent("tools/owner_os.py").path] + arguments
+            process.arguments = [checkout.appendingPathComponent("tools/\(tool)").path] + arguments
             process.currentDirectoryURL = checkout
             process.environment = environment
             process.standardInput = FileHandle.nullDevice
@@ -71,8 +73,15 @@ enum OwnerOSBuild {
 
         /// The last object the tool printed; the ones before it go to `progress`, on a background queue.
         func result(progress: @escaping (Int, String) -> Void = { _, _ in }) async throws -> [String: Any] {
+            try await lines { o in
+                if let pct = o["pct"] as? Int, let message = o["message"] as? String { progress(pct, message) }
+            }
+        }
+
+        /// The same with every object as it came, to `each` on a background queue.
+        func lines(_ each: @escaping ([String: Any]) -> Void) async throws -> [String: Any] {
             let last = try await withCheckedThrowingContinuation { (done: CheckedContinuation<Data, Error>) in
-                DispatchQueue.global(qos: .userInitiated).async { done.resume(with: Result { try self.read(progress) }) }
+                DispatchQueue.global(qos: .userInitiated).async { done.resume(with: Result { try self.read(each) }) }
             }
             guard let object = (try? JSONSerialization.jsonObject(with: last)) as? [String: Any] else {
                 throw Problem.said("The build ended without an answer.")
@@ -80,7 +89,7 @@ enum OwnerOSBuild {
             return object
         }
 
-        private func read(_ progress: (Int, String) -> Void) throws -> Data {
+        private func read(_ each: ([String: Any]) -> Void) throws -> Data {
             let out = Pipe(), err = Pipe()
             process.standardOutput = out
             process.standardError = err
@@ -99,7 +108,8 @@ enum OwnerOSBuild {
             func take(_ line: Data) {
                 guard let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
                 last = line
-                if let pct = o["pct"] as? Int, let message = o["message"] as? String { progress(pct, message) }
+                self.last = o
+                each(o)
                 failure = o["error"] as? String ?? failure
             }
             while case let piece = out.fileHandleForReading.availableData, !piece.isEmpty {

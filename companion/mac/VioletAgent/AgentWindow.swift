@@ -155,7 +155,8 @@ struct PhoneDetails: View {
                 Text("One Violet is paired with this app.")
                     .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
                 HStack(spacing: 8) {
-                    Button("Replace phone") { confirmingReplace = true }
+                    // (the phone's own page says "choose Pair your phone": those words are here too)
+                    Button("Pair your phone again") { confirmingReplace = true }
                         .buttonStyle(Pill())
                         .accessibilityIdentifier("phone_details.replace")
                     Button("Unpair") { confirmingUnpair = true }
@@ -324,7 +325,7 @@ struct PairingGuide: View {
             switch mode {
             case .showCode:
                 PairingCode(host: host, preview: preview)
-                Text("On your Violet, open Agent and choose Scan the Mac’s code. Or use the Mac camera to scan the code on your phone. The code works once.")
+                Text("Or choose Use Mac camera and hold the code on your phone up to it. The code works once.")
                     .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)

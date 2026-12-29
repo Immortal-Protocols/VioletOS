@@ -397,6 +397,14 @@ final class EmulatorNetRelay {
         let host = name.isEmpty ? Self.ipv4String(ip) : name
         let local = companionProvider()
 
+        // The OS Store's service on this Mac (tools/os-store/host.mjs), when the emulator has no other one.
+        if host == "store.violet" {
+            let named = ProcessInfo.processInfo.environment["VIOLET_OS_STORE_SERVICE"].flatMap(URL.init(string:))
+            guard let named, named.host == "127.0.0.1", let port = named.port.flatMap(UInt16.init(exactly:)) else { return (-1, 111) }
+            let (fd, err) = Self.connectTCP(host: "127.0.0.1", port: port, timeoutSeconds: 2)
+            if fd >= 0 { Self.setNonBlocking(fd) }
+            return (fd, err)
+        }
         if let local, host == "agent-relay.violet", port == 80 {
             let (fd, err) = Self.connectTCP(host: "127.0.0.1", port: local.relayPort, timeoutSeconds: 2)
             if fd >= 0 { Self.setNonBlocking(fd) }

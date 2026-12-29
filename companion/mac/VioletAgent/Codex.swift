@@ -62,6 +62,8 @@ final class Codex: CloudAgentSession {
     var onLog: (String) -> Void = { _ in }
     /// What the thread is doing: a command it runs or a file it changes.
     var onProgress: (String) -> Void = { _ in }
+    /// The diff of the files it changes, right after `onProgress` named them.
+    var onDiff: (String) -> Void = { _ in }
     struct PlanItem: Equatable {
         enum Status: String { case pending, inProgress, completed }
         let step: String
@@ -487,6 +489,9 @@ final class Codex: CloudAgentSession {
     func say(_ text: String, refused: (() -> Void)? = nil) {
         say(text, images: [], refused: refused)
     }
+    func say(_ text: String, picture: URL, refused: (() -> Void)?) {
+        say(text, images: [picture.path], refused: refused)
+    }
 
     func say(_ text: String, images: [String], refused: (() -> Void)? = nil) {
         guard let thread else { return }
@@ -605,6 +610,8 @@ final class Codex: CloudAgentSession {
             case "fileChange":
                 let paths = ((item["changes"] as? [[String: Any]]) ?? []).compactMap { $0["path"] as? String }
                 onProgress("editing " + (paths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")))
+                let diffs = ((item["changes"] as? [[String: Any]]) ?? []).compactMap { $0["diff"] as? String }.filter { !$0.isEmpty }
+                if let first = diffs.first { onDiff(first) }
             case "mcpToolCall", "dynamicToolCall":
                 onProgress("calling " + (item["tool"] as? String ?? "a tool"))
             default:
@@ -639,6 +646,10 @@ final class Codex: CloudAgentSession {
             else if let error = turn?["error"] as? [String: Any] {
                 turnFailure = (error["codexErrorInfo"], error["message"] as? String ?? "")
             } else if turnFailure == nil { turnFailure = (nil, "") }
+            // The log says why a build stopped: the builder's own reply is empty when the request was refused.
+            if isBuilder, status == "failed", let why = turnFailure?.1, !why.isEmpty {
+                onLog("Codex builder turn failed: \(why.prefix(300))")
+            }
             if asking != nil {
                 finishQuestion(error: status == "completed" ? nil : "The turn \(status).")
                 return

@@ -63,33 +63,28 @@ enum MacTypedAudioHost {
         bro.handleMessage(jsonString(["type": "session.input_transcript.delta", "delta": "What time is it?"]))
         bro.handleMessage(jsonString(["type": "session.output_transcript.delta", "delta": "It is noon."]))
         bro.handleMessage(jsonString(["type": "session.output_audio.delta", "delta": loudAudio]))
-        assertTrue(!pcmChunks.isEmpty, "phone-spoken turn must still play phone PCM while opt-in is off")
+        assertTrue(!pcmChunks.isEmpty, "phone-spoken turn must still play phone PCM ")
         let pcmAfterPhone = pcmChunks.count
 
         // 3. Delayed buildDone for Mac build #7 after a phone turn: must stay silent on phone.
         bro.buildDone(7, status: "done", result: "Installed Daily Quote on your phone.")
         bro.handleMessage(jsonString(["type": "session.output_audio.delta", "delta": loudAudio]))
-        assertTrue(pcmChunks.count == pcmAfterPhone, "delayed Mac-origin buildDone must stay silent while opt-in is off")
+        assertTrue(pcmChunks.count == pcmAfterPhone, "delayed Mac-origin buildDone must stay silent ")
 
-        // 4. Opt-in enabled: Mac-typed turn routes speech to phone, and turning it off mid-speech stops playback.
-        bro.setSpeakMacReplies(true)
-        bro.text("Say hello on the phone", origin: .macText)
-        bro.handleMessage(jsonString(["type": "session.output_audio.delta", "delta": loudAudio]))
-        assertTrue(pcmChunks.count > pcmAfterPhone, "opt-in enabled must route Mac-typed speech to phone")
-
-        let controlsBeforeOff = controls.count
-        bro.setSpeakMacReplies(false)
-        assertTrue(controls.dropFirst(controlsBeforeOff).contains { ($0["type"] as? String) == "stop" },
-                   "disabling opt-in mid-speech must stop phone playback")
-
-        // Handset composer turns retain a distinct origin for receipt routing,
-        // and keep phone speech enabled when Mac reply speech is disabled.
+        // 4. Handset composer turns retain a distinct origin for receipt routing, and who types is answered in writing.
         let beforeHandsetText = pcmChunks.count
         bro.text("Receipt origin probe", origin: .phoneText)
         bro.handleMessage(jsonString(["type": "session.output_audio.delta", "delta": loudAudio]))
         assertTrue(busEvents.contains { ($0["kind"] as? String) == "user_turn" && ($0["origin"] as? String) == "phone_text" },
                    "handset typed turn must retain its origin for receipt binding")
-        assertTrue(pcmChunks.count > beforeHandsetText, "handset typed replies must still play phone speech")
+        assertTrue(pcmChunks.count == beforeHandsetText, "a typed message must not be answered aloud")
+        assertTrue([TurnOrigin.phone, .phoneText, .macText].filter(\.isSpoken) == [.phone], "only what is spoken is answered aloud")
+
+        // 5. Spoken again: heard again.
+        bro.handleMessage(jsonString(["type": "session.input_transcript.delta", "delta": "And tomorrow?"]))
+        bro.handleMessage(jsonString(["type": "session.output_transcript.delta", "delta": "Rain."]))
+        bro.handleMessage(jsonString(["type": "session.output_audio.delta", "delta": loudAudio]))
+        assertTrue(pcmChunks.count > beforeHandsetText, "a spoken question after a typed one must be answered aloud")
 
         bro.terminate()
         print("MacTypedAudioHost: ok")

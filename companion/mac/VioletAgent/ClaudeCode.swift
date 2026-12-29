@@ -155,7 +155,8 @@ final class ClaudeCode: CloudAgentSession {
             return args
         }
 
-        // Host mode alone denies prompts in print mode. Route them to handleControlRequest.
+        // Claude Code asks this app (`can_use_tool`, CloudPathSandbox decides) only with the prompt tool. Host mode alone denies prompts in print mode
+        // (2.1.301): a builder could not write one file ("you haven't granted it yet"), and every build ended without an app.
         args += ["--permission-prompts", "host", "--permission-prompt-tool", "stdio",
                  "--permission-mode", "manual"]
         switch toolMode {
@@ -295,7 +296,16 @@ final class ClaudeCode: CloudAgentSession {
         }
     }
 
-    func say(_ text: String, refused: (() -> Void)? = nil) {
+    func say(_ text: String, refused: (() -> Void)? = nil) { say([["type": "text", "text": text]], refused) }
+    func say(_ text: String, picture: URL, refused: (() -> Void)?) {
+        let kind = picture.pathExtension == "png" ? "image/png" : "image/jpeg"
+        let image = (try? Data(contentsOf: picture)).map {
+            [["type": "image", "source": ["type": "base64", "media_type": kind, "data": $0.base64EncodedString()]] as [String: Any]]
+        } ?? []
+        say(image + [["type": "text", "text": text]], refused)
+    }
+
+    private func say(_ content: [[String: Any]], _ refused: (() -> Void)?) {
         guard thread != nil else { return }
         if activeTurn != nil { refused?(); return }
         onActivity("thinking"); turnFailure = nil; turnBuffer = ""; sawStreamDelta = false
@@ -306,7 +316,7 @@ final class ClaudeCode: CloudAgentSession {
             self.armTurnTimeout(turnID: turnID, after: self.promptTimeout)
             self.write([
                 "type": "user",
-                "message": ["role": "user", "content": [["type": "text", "text": text]]],
+                "message": ["role": "user", "content": content],
             ])
         }
         let applyEffortThenSend = { [weak self] in
@@ -657,13 +667,33 @@ final class ClaudeCode: CloudAgentSession {
         } else if kind == "content_block_start", let block = event["content_block"] as? [String: Any],
                   block["type"] as? String == "tool_use", let name = block["name"] as? String, !name.isEmpty {
             lastProgress = ProcessInfo.processInfo.systemUptime
-            onProgress(name)
             if isBuilder { onActivity("building") }
+        } else if kind == "content_block_start", (event["content_block"] as? [String: Any])?["type"] as? String == "text",
+                  let last = turnBuffer.last, !last.isWhitespace {
+            // (it used a tool and says more: a paragraph of its own, not glued to the sentence before)
+            turnBuffer += "\n\n"
+            onDelta(activeMessageID, "\n\n")
+        }
+    }
+
+    /// A tool it uses, told as Codex tells of its own: the command, the files or the tool (`BuildStep.plain` puts that in words).
+    static func report(_ tool: String, _ input: [String: Any]) -> String {
+        switch tool {
+        case "Bash": return "running " + String((input["command"] as? String ?? "a command").prefix(120))
+        case "Edit", "MultiEdit", "Write", "NotebookEdit":
+            let path = (input["file_path"] as? String) ?? (input["notebook_path"] as? String) ?? ""
+            return "editing " + URL(fileURLWithPath: path).lastPathComponent
+        case "Read", "Grep", "Glob", "LS": return "Reading the code"
+        default: return "calling " + tool.replacingOccurrences(of: "mcp__violet__", with: "")
         }
     }
 
     private func handleAssistantMessage(_ message: [String: Any]) {
-        guard !sawStreamDelta, let blocks = message["content"] as? [[String: Any]] else { return }
+        guard let blocks = message["content"] as? [[String: Any]] else { return }
+        for b in blocks where b["type"] as? String == "tool_use" {
+            if let name = b["name"] as? String, !name.isEmpty { onProgress(Self.report(name, b["input"] as? [String: Any] ?? [:])) }
+        }
+        guard !sawStreamDelta else { return }
         let text = blocks.compactMap { b -> String? in
             (b["type"] as? String) == "text" ? (b["text"] as? String) : nil
         }.joined()

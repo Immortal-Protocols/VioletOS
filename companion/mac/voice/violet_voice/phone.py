@@ -203,6 +203,7 @@ class Workspace:
         self.stopped_by_owner = False
         self.stop_requested = threading.Event()
         self.in_use = lambda: False
+        self.by_itself = lambda: False  # the assistant's own doing, in its own time: no answer the owner can stop
         self.capabilities = {"visionText": False, "visionSearch": False, "multiSession": False, "maxSessions": 1}
         self.session = None
 
@@ -220,14 +221,19 @@ class Workspace:
             return {"status": "opened", "observation": self.screenshot()}
         return result
 
+    def _call(self, action, **args):
+        return self.phone.call(action, **args, **({"by_itself": True} if self.by_itself() else {}))
+
     def screenshot(self):
-        return self.phone.call("screenshot_display")
+        return self._call("screenshot_display")
 
     def command(self, action, **params):
         if self.stop_requested.is_set():
             return {"status": "stopped_by_owner"}
         if action == "screen_gesture":
-            return self.phone.call("gesture", points=params.get("points"))
+            # (what stands there, for the drop that shows the owner where it goes; an older phone does not read it)
+            what = " ".join(str(params.get("what") or "").split())[:40]
+            return self._call("gesture", points=params.get("points"), **({"what": what} if what else {}))
         return {"status": "unsupported", "reason": f"{action} is not available on VioletOS"}
 
     def request_stop(self):
@@ -369,6 +375,8 @@ class VisionSession:
                 points.append(min(extent - 1, round(value * extent / 1000)))
             action = "screen_gesture"
             command["points"] = points
+            if name == "tap_point":
+                command["what"] = label.strip() or icon.strip()
         elif name == "type_text":
             text = args.get("text")
             if not isinstance(text, str) or len(text) > 4000 or not isinstance(args.get("replace"), bool):
@@ -444,7 +452,9 @@ class VioletPhone:
     def call(self, action, **args):
         if not self.connected:
             return {"status": "offline", "reason": "The phone is not connected."}
-        result = self._call("phone", {"action": action, "args": args})
+        # (what is only read of the phone, and what is done in its own time, is of no answer: a stop does not reach it)
+        own = args.pop("by_itself", False) or action in ("front", "list_apps")
+        result = self._call("phone", {"action": action, "args": args, **({"by_itself": True} if own else {})})
         return result if isinstance(result, dict) else {"status": "failed"}
 
     def open_app(self, package: str) -> dict:

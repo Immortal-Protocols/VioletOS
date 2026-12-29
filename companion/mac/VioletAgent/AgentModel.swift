@@ -17,6 +17,8 @@ struct Line: Identifiable {
     var linkLabel: String? = nil
     /// When it was said (or restored), so the Mac can place builds and runs between the words.
     var at = Date()
+    /// The phone's conversation it was said in.
+    var chat: String? = nil
 }
 
 final class AgentModel: ObservableObject {
@@ -332,6 +334,21 @@ final class AgentModel: ObservableObject {
 
     /// something was said in this phone's own conversation
     var hasConversation: Bool { !handsetTexts.history.isEmpty }
+
+    /// A line of the talk with this phone, and in which of the phone's conversations it was said.
+    private func says(_ line: Line) {
+        var line = line
+        line.chat = handsetTexts.conversation
+        lines.append(line)
+    }
+
+    /// The phone threw these of its conversations away: what was said in them goes here, too (they stand in none of the Mac's own chats). The one that goes on now is none of them.
+    private func forgetChats(_ ids: [String]) {
+        let gone = Set(ids.filter(HandsetTextQueue.validID)).subtracting([handsetTexts.conversation].compactMap { $0 })
+        guard !gone.isEmpty else { return }
+        lines.removeAll { $0.chat.map(gone.contains) ?? false }
+        link.send(["t": "chats_forgotten", "ids": Array(gone)])
+    }
 
     /// The phone's saved conversation was said under another cloud account: it ends, on the phone as well. One
     /// that Violet or Bro answers goes on; what was said in it before now is never given to the new account.
@@ -700,6 +717,13 @@ final class AgentModel: ObservableObject {
         var seen = Date()
         var backend: (ok: Bool, text: String, url: String?, revision: Int?)?
         var install: (ok: Bool, text: String, title: String?)?
+        /// Built and saved: the phone asks its owner whether it goes on it.
+        var held: String?
+        var heldNumber: UInt64?
+        /// The last picture the builder took of the test phone.
+        var shot: URL?
+        /// What a change to the phone's own system was made from: its picture there is how it was before.
+        var mod: String?
         var previewInstall: PreviewBuildConfirmation.Receipt?
         var historyOutputs: [String: PreviewToolBuild] = [:]
         var voiceWorkspace: BuildCardHistory.VoiceWorkspace?
@@ -722,6 +746,19 @@ final class AgentModel: ObservableObject {
     /// what the builder said it did for each mission build, as it went (the build's steps on the Mac)
     @Published private(set) var missionSteps: [UInt64: [String]] = [:]
     @Published private(set) var missionBuildError: String?
+    /// The phone will be told of new steps in a moment.
+    private var missionStepsDue = false
+    /// What the phone's page says is being done, as it was told last.
+    private var toldWork = ""
+    /// Pictures the phone has since it connected, and one that is on its way from it.
+    private var sentPictures: Set<String> = []
+    private var comingPicture: HandsetPicture?
+    private var comingPictureAt = Date.distantPast
+    /// Held while the Mac must not fall asleep.
+    private var awake: NSObjectProtocol?
+    /// What was proposed to the phone, by the number its build will have, and what the voice agent proposed just now.
+    private var plans: [UInt64: HandsetPlan] = [:]
+    private var saidPlan: HandsetPlan?
     private let missionStore: MissionBuildStore
     /// `direct`: it goes into the emulator's memory, not over the phone's link, so a lost link does not end it.
     private var missionDelivery: (number: UInt64, token: UUID, direct: Bool, cut: Bool)?
@@ -812,10 +849,10 @@ final class AgentModel: ObservableObject {
     /// The phone takes Violet's speech as µ-law (record 0x24, half the bytes of
     /// 0x21's s16le), which matters through a relay: "speech_mulaw" in its hello.
     private var phoneMulaw = false
-    /// Settings › Agent › Speak replies to Mac messages on the paired phone (default off).
-    @Published private(set) var phoneSpeakMacReplies = false
-    /// Origin of the currently speaking reply ("phone" or "mac_text") for defense-in-depth audio gating.
+    /// Whose question the reply that is spoken now answers: only one that was spoken on the phone is heard there.
     private var currentSpeechOrigin: String = TurnOrigin.phone.rawValue
+    /// Reads an answer out with this Mac's own voice when Violet's is not running.
+    private let phoneReader = PhoneReader()
     private var request = ""
     private struct InFlightInstall {
         let request: UUID
@@ -1533,6 +1570,7 @@ final class AgentModel: ObservableObject {
         let previousAgent = agent
         needsNewChatFor = nil
         agent = VoiceAgent()
+        answers.forget()
         broUnpaired = false
         voiceReady = false
         voiceStarting = false
@@ -1729,7 +1767,6 @@ final class AgentModel: ObservableObject {
             if isCloudBackend { voice.setChatModel(host.modelChoices.route(.voiceWorker, provider: activeCloudModelProvider)) }
             voice.setConversation(voiceContext)
             voice.phone(online: online)
-            voice.setSpeakMacReplies(phoneSpeakMacReplies)
             voiceSession.restore(on: voice, online: online)
         }
         refreshLocalModels()
@@ -1800,6 +1837,9 @@ final class AgentModel: ObservableObject {
     /// where the turn being answered came from (TurnOrigin): spoken on the device, typed on it, or a test's `--say`
     private var turnOrigin = TurnOrigin.phone.rawValue
 
+    /// which answer is which, for the phone: nothing of one that was stopped goes there
+    private var answers = AnswerTurns()
+
     /// An event on the active backend's bus.
     private func bus(_ m: [String: Any]) {
         // the phone was told that its message failed: the reply's words stand in the chat here, but not there
@@ -1821,6 +1861,7 @@ final class AgentModel: ObservableObject {
         case "instruction_error":
             voiceInstructionError = m["message"] as? String
         case "ready":
+            answers.forget()
             if backendKind != .bro || (agent as? BroAgent)?.hasActiveCall == false {
                 modelPickerReplyInFlight = false
             }
@@ -1829,7 +1870,6 @@ final class AgentModel: ObservableObject {
             voiceReady = true
             lastPhoneVoiceNotice = nil
             if backendKind != .bro { voiceModelsDownloaded = true }
-            agent.setSpeakMacReplies(phoneSpeakMacReplies)
             (agent as? VoiceAgent)?.instructionSettings()
             if backendKind == .bro {
                 let modelLabel = m["model"] as? String ?? "Bro"
@@ -1869,13 +1909,18 @@ final class AgentModel: ObservableObject {
             if m["state"] as? String == "loading", let detail = m["detail"] as? String {
                 modelStartupDetail = detail
             }
-            setActivity(m["state"] as? String ?? "listening")
+            let state = m["state"] as? String ?? "listening"
+            // (it still thinks about an answer that was stopped)
+            if state == "thinking" || state == "speaking", answers.of(m) == nil { break }
+            setActivity(state)
             refreshLocalModels()
         case "text_status":
             switch m["state"] as? String {
             case "connecting": textTurnStatus = .connecting
             case "sending": textTurnStatus = .sending
-            case "working": textTurnStatus = .working(m["detail"] as? String ?? "")
+            case "working":
+                textTurnStatus = .working(m["detail"] as? String ?? "")
+                tellPhoneWork(m["detail"] as? String ?? "")
             case "interrupted":
                 modelPickerReplyInFlight = false
                 failHandsetTexts("The assistant connection ended before this reply finished. Send a new message to try again.")
@@ -1887,21 +1932,29 @@ final class AgentModel: ObservableObject {
         case "assistant_audio_start":
             let origin = m["origin"] as? String ?? TurnOrigin.phone.rawValue
             currentSpeechOrigin = origin
-            if origin == TurnOrigin.macText.rawValue && !phoneSpeakMacReplies {
-                break
-            }
-            setActivity("speaking", origin: origin)
+            guard TurnOrigin(rawValue: origin)?.isSpoken == true, let turn = answers.of(m) else { break }
+            setActivity("speaking", origin: origin, turn: turn)
+        case "assistant_say":
+            // Which words the sound that follows is: the phone shows them as they are said.
+            guard let piece = (m["seg"] as? NSNumber)?.uint32Value, let turn = answers.says(piece, m) else { break }
+            var packet: [String: Any] = ["t": "voice", "turn": turn, "seg": Int(piece), "text": m["text"] as? String ?? ""]
+            if let long = m["long"] as? [Any] { packet["long"] = long }
+            link.send(packet)
         case "partial":
             heard = m["text"] as? String ?? ""
+            // The phone shows the words while they are said. One that does not know this ignores it.
+            sendHandsetTranscript(user: true, text: heard, final: false)
         case "user_turn":
-            modelPickerReplyInFlight = true
+            // (nil: the assistant began with it before it heard of the stop, and nothing more comes of it)
+            let turn = answers.of(m)
+            modelPickerReplyInFlight = turn != nil
             modelNotice = nil
             failureSaid = nil
             answeringRoute = modelDecision.route
             suppressInterruptedAssistantTurn = false
             let t = m["text"] as? String ?? ""
             heard = ""
-            lines.append(Line(user: true, text: t))
+            says(Line(user: true, text: t))
             turnOrigin = m["origin"] as? String ?? TurnOrigin.phone.rawValue
             foregroundEdit = nil
             currentVoiceTurn = turnOrigin == TurnOrigin.phone.rawValue ? m["id"] as? Int : nil
@@ -1911,14 +1964,16 @@ final class AgentModel: ObservableObject {
                 foregroundEdit = .init(request: .init(turn: turn, peer: phone.key, words: t),
                     snapshot: valid ? pending.snapshot : Task { nil })
             }
-            if let active = activeHandsetText, turnOrigin == TurnOrigin.phoneText.rawValue {
+            if turn == nil {
+                // (it is no answer to a message that waits now)
+            } else if let active = activeHandsetText, turnOrigin == TurnOrigin.phoneText.rawValue {
                 handsetTextReplyID = "\(m["id"] ?? "")"
-                sendHandsetTranscript(user: true, text: t, final: true, messageID: active)
+                sendHandsetTranscript(user: true, text: t, final: true, messageID: active, turn: turn)
             } else {
                 // Bro answers each message by itself; a worker's reply is cut off by the next one
                 if backendKind != .bro, let active = activeHandsetText { finishHandsetText(active, error: "Reply interrupted. Please send again.") }
                 // (words typed on the Mac for this worker, a test's `--say`, are not the phone's to show)
-                if turnOrigin != TurnOrigin.macText.rawValue { sendHandsetTranscript(user: true, text: t, final: true) }
+                if turnOrigin != TurnOrigin.macText.rawValue { sendHandsetTranscript(user: true, text: t, final: true, turn: turn) }
                 // spoken on this device: a line of the Mac's current chat
                 if turnOrigin == TurnOrigin.phone.rawValue { MacChat.shared.appendHeard(user: true, text: t, from: phone?.key) }
             }
@@ -1928,12 +1983,18 @@ final class AgentModel: ObservableObject {
                 request = t
                 timing = ["request": t, "at": ISO8601DateFormatter().string(from: Date())]
             }
+        case "plan":
+            // The voice agent proposed something: it goes to the phone with the words it says of it.
+            let steps = (m["steps"] as? [String] ?? []).filter { !$0.isEmpty }
+            if let title = m["title"] as? String, let brief = m["brief"] as? String, !title.isEmpty, !brief.isEmpty {
+                saidPlan = HandsetPlan(number: Self.newMissionNumber(), title: String(title.prefix(40)), steps: steps, minutes: m["minutes"] as? Int, brief: brief)
+            }
         case "assistant_partial":
-            if abandoned { break }
-            let t = m["text"] as? String ?? ""
+            guard !abandoned, let turn = answers.of(m) else { break }
+            let t = HandsetPlan.shown(partial: m["text"] as? String ?? "")
             replyArrived("\(m["id"] ?? "")", t)
             if turnOrigin != TurnOrigin.macText.rawValue {
-                sendHandsetTranscript(user: false, text: t, final: false, messageID: handsetMessageID(for: m))
+                sendHandsetTranscript(user: false, text: t, final: false, messageID: handsetMessageID(for: m), turn: turn)
             }
         case "assistant_turn":
             modelPickerReplyInFlight = false
@@ -1942,20 +2003,33 @@ final class AgentModel: ObservableObject {
             let heardText = (beforeFailure ?? m["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let full = (takeReply("\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let interrupted = m["interrupted"] as? Bool ?? false
+            let turn = answers.of(m)
             if interrupted && suppressInterruptedAssistantTurn && beforeFailure == nil {
                 suppressInterruptedAssistantTurn = false
                 break
             }
             suppressInterruptedAssistantTurn = false
-            var t = Self.shownReply(heard: heardText, full: full)
+            // (of an answer that was stopped stays what was heard of it, as on the phone)
+            var t = turn == nil && interrupted && !heardText.isEmpty ? heardText : Self.shownReply(heard: heardText, full: full)
             if beforeFailure != nil {
                 t = [t, failureSaid ?? m["failure"] as? String ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
             }
             failureSaid = nil
+            // What it proposes is a page with a key on the phone, not lines to be read.
+            let read = HandsetPlan.read(t, newNumber: Self.newMissionNumber)
+            t = read.text
+            // (the words that were streamed can be more than the last message, which has the plan)
+            var plan = beforeFailure == nil && !interrupted ? read.plan ?? HandsetPlan.read(heardText, newNumber: Self.newMissionNumber).plan : nil
+            if beforeFailure == nil, let said = saidPlan, !t.isEmpty {
+                plan = plan ?? said
+                saidPlan = nil
+            }
+            if let plan { plans[plan.number] = plan }
+            if plan != nil, t.isEmpty { t = "I would do this:" }
             if !t.isEmpty {
                 let link = pendingBuildLink
                 pendingBuildLink = nil
-                lines.append(Line(user: false, text: t, linkURL: link?.url, linkLabel: link?.label))
+                says(Line(user: false, text: t, linkURL: link?.url, linkLabel: link?.label))
             }
             let messageID = handsetMessageID(for: m)
             // Bro did not run this one, and would not run the next; Violet was only busy for a moment
@@ -1966,11 +2040,11 @@ final class AgentModel: ObservableObject {
                 finishHandsetText(messageID, error: t)
             } else if let messageID, let error = HandsetTextQueue.replyError(text: t, interrupted: interrupted) {
                 finishHandsetText(messageID, error: error)
-            } else if !abandoned {
+            } else if !abandoned, turn != nil {
                 if turnOrigin != TurnOrigin.macText.rawValue || messageID != nil {
-                    sendHandsetTranscript(user: false, text: t, final: true, messageID: messageID)
+                    sendHandsetTranscript(user: false, text: t, final: true, messageID: messageID, plan: plan, turn: turn)
                 }
-                if let messageID { finishHandsetText(messageID, reply: t) }
+                if let messageID { finishHandsetText(messageID, reply: plan?.kept(with: t) ?? t) }
             }
             // the answer to what was spoken on this device: a line of the Mac's current chat
             if turnOrigin == TurnOrigin.phone.rawValue, messageID == nil { MacChat.shared.appendHeard(user: false, text: t, from: phone?.key) }
@@ -2000,7 +2074,11 @@ final class AgentModel: ObservableObject {
                 if tasks[id]?["status"] as? String != status {
                     log("task \(id) (\(t["kind"] ?? "")): \(status) \((t["result"] as? String ?? "").prefix(160))")
                 }
+                let worked = works
                 tasks[id] = installedTaskApps[id]?.applying(to: t) ?? t
+                // (the phone shows that she works there, and that it can be stopped, also when all is said)
+                if works != worked { setActivity(activity) }
+                if status == "running" { tellPhoneWork(t["detail"] as? String ?? "") }
                 noteBuild(id)
             }
         case "assistant_name":
@@ -2008,7 +2086,7 @@ final class AgentModel: ObservableObject {
             agentName = n
             updateProfile { $0.agentName = n }
             link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "shield": true, "typed_status": true,
-                       "chats": PhoneChats.version])
+                       "work": 1, "turns": 1, "forgets": 1, "chats": PhoneChats.version])
             log("the agent is now called \(n)")
         case "voice":
             updateProfile { $0.voice = m["voice"] as? String }
@@ -2067,7 +2145,9 @@ final class AgentModel: ObservableObject {
     URL from backend_url.txt or servers/NAME/deployment.json). On client-only edits to an existing full-stack app, \
     do not call deploy_backend again. Build the app, install it with install_app, then reply with one short plain \
     sentence without raw URLs (links are shown in the companion app). Keep sources in the workspace. Violet handles \
-    publication when the owner asks to share an app.
+    publication when the owner asks to share an app. \
+    A request to mod or make something for the OS Store, or to change how the phone itself looks, moves, feels or sounds, \
+    is no app: use get_os_change and save_os_change and follow "Changes to the phone's own system" in AGENTS.md. \
     For every new app you author, call emulator_apps_build in the current workspace and install its returned \
     artifact so the app has verified source history. Shell ./build alone cannot replace this step. \
     For an existing registered project, first use app_source with its exact package or project UUID. Preserve \
@@ -2099,6 +2179,25 @@ final class AgentModel: ObservableObject {
          "inputSchema": ["type": "object", "properties": [
             "repo": ["type": "string", "description": "OWNER/REPO"]],
                          "required": ["repo"]]],
+        ["type": "function", "name": "get_os_change",
+         "description": "Make a folder to change the phone's own system in: VioletOS's source, with the OS Store change OWNER/REPO already in it when one is named (to mod it). Returns the folder under os-changes/ and what the change is. Use it for every request to mod or make something for the OS Store; never write an app for that.",
+         "inputSchema": ["type": "object", "properties": [
+            "name": ["type": "string", "description": "A new folder's name: lowercase letters, digits, hyphens"],
+            "repo": ["type": "string", "description": "OWNER/REPO of the change to start from; leave it out to start from plain VioletOS"]],
+                         "required": ["name"]]],
+        ["type": "function", "name": "save_os_change",
+         "description": "Save the edits in a folder from get_os_change as a change of the person's, build the whole system with it, start it on a test phone and take its picture. Takes about a minute. Returns the first compiler errors, or that it works. It then waits in the phone's OS Store under the plus; the person installs or publishes it there.",
+         "inputSchema": ["type": "object", "properties": [
+            "folder": ["type": "string", "description": "The folder's name under os-changes/"],
+            "name": ["type": "string", "description": "At most 24 letters, plain words"],
+            "line": ["type": "string", "description": "What it does in at most 28 letters"],
+            "text": ["type": "string", "description": "Two short sentences for its page, at most 400 letters"],
+            "category": ["type": "string", "enum": ["Looks", "Animations", "Gestures", "Fun", "Other"]],
+            "part": ["type": "string", "description": "The part of the phone it changes, one change each", "enum": ["look", "animations", "gestures", "volume", "keyboard", "home", "lock", "notifications", "sounds", "other"]],
+            "sign": ["type": "string", "description": "The sign before its name, one of those in AGENTS.md"],
+            "mod": ["type": "string", "description": "OWNER/REPO of the change it was made from"],
+            "show": ["type": "array", "items": ["type": "string"], "description": "What to do on the test phone before its picture, e.g. [\"open music\", \"volume up\"]"]],
+                         "required": ["folder", "name", "line", "text", "category", "part", "sign"]]],
     ]
 
     /// ChatGPT sign-in in the default browser, through the Codex app server (no Terminal). Asked again while one
@@ -2425,6 +2524,10 @@ final class AgentModel: ObservableObject {
         }
         self.builder = builder
         self.builderProvider = providerChoice
+        (builder as? Codex)?.onDiff = { [weak self, weak builder] diff in
+            guard let self, let builder, self.builder === builder, let mission = self.building?.mission else { return }
+            self.missionBook.showed(mission, diff)
+        }
         self.builderLease = BuilderSessionReusePolicy(
             provider: providerChoice,
             architecture: architecture,
@@ -2443,6 +2546,7 @@ final class AgentModel: ObservableObject {
                 var steps = self.missionSteps[m] ?? []
                 if steps.last != p { steps.append(p) }
                 self.missionSteps[m] = Array(steps.suffix(40))
+                self.missionDid(m, p)
             } else { self.reportBuildProgress(b.task, p) }
         }
         builder.onTool = { [weak self, weak builder] tool, args, done in
@@ -2544,6 +2648,26 @@ final class AgentModel: ObservableObject {
                 }
                 return
             }
+            if tool == "get_os_change" || tool == "save_os_change" {
+                let name = (args[tool == "get_os_change" ? "name" : "folder"] as? String ?? "").replacingOccurrences(of: "os-changes/", with: "")
+                guard !name.isEmpty, name.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }) else {
+                    return done(["success": false, "contentItems": [["type": "inputText", "text": "A folder's name is lowercase letters, digits and hyphens."]]])
+                }
+                let folder = self.workspace.appendingPathComponent("os-changes/\(name)", isDirectory: true)
+                let task = self.building?.task, mission = self.building?.mission
+                if tool == "get_os_change" { self.building?.mod = args["repo"] as? String }
+                Task { @MainActor in
+                    let (ok, text) = tool == "get_os_change"
+                        ? await self.host.osStore.open(args["repo"] as? String ?? "", into: folder)
+                        : await self.host.osStore.save(args, from: folder) { [weak self] step in
+                            if let mission { self?.missionDid(mission, step) } else if let task { self?.agent.buildProgress(task, step) }
+                        }
+                    self.log("\(tool) \(name): \(ok ? "ok" : text)")
+                    if ok, tool == "save_os_change", let mission { await self.madeChange(mission, said: text) }
+                    done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
+                }
+                return
+            }
             if tool == "deploy_backend" {
                 let name = args["name"] as? String ?? ""
                 let explicitRevision = (args["revision"] as? NSNumber)?.intValue
@@ -2583,6 +2707,9 @@ final class AgentModel: ObservableObject {
                         done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
                     }
                 }
+                if self.asksBeforeInstall {
+                    return self.holdForOwner(args) { ok, text in done(["success": ok, "contentItems": [["type": "inputText", "text": text]]]) }
+                }
                 self.finishBuilderInstall(args, done: done)
                 return
             }
@@ -2600,6 +2727,8 @@ final class AgentModel: ObservableObject {
                     }
                     normalizedArgs["format"] = "json"
                 }
+                let shot = spec.id == .screenshot ? normalizedArgs["outputPath"] as? String : nil
+                let current = self.building?.id
                 let context = CapabilityExecutionContext(
                     caller: config.audience,
                     supportDirectory: Emulator.shared.supportDirectory,
@@ -2616,6 +2745,8 @@ final class AgentModel: ObservableObject {
                             name: tool, arguments: normalizedArgs, context: context)
                     }
                     await MainActor.run {
+                        // (the last one is of what it finished with)
+                        if let shot, result["success"] as? Bool == true, self.building?.id == current { self.building?.shot = URL(fileURLWithPath: shot) }
                         if let buildID, self.building?.id == buildID {
                             if let package = normalizedArgs["name"] as? String,
                                let output = PreviewToolBuild.result(result, package: package)?.build {
@@ -2849,6 +2980,7 @@ final class AgentModel: ObservableObject {
         worker.onProgress = { [weak self, weak worker] detail in
             guard let self, let worker, self.localBuilder === worker, let task = self.building?.task else { return }
             self.building?.seen = Date()
+            if let mission = self.building?.mission { self.missionDid(mission, detail) }
             self.reportBuildProgress(task, detail)
         }
         worker.onSourceInputs = { [weak self, weak worker] name, language, files in
@@ -2863,6 +2995,9 @@ final class AgentModel: ObservableObject {
             if let mission = self.building?.mission {
                 self.stageMissionArtifact(mission, ["name": name, "title": title, "path": path]) { _, _ in }
                 return
+            }
+            if self.asksBeforeInstall {
+                return self.holdForOwner(["name": name, "title": title, "path": path]) { _, _ in self.finishLocalBuild() }
             }
             self.localInstallPending = true
             let receiptGeneration = self.buildReceiptGeneration
@@ -2994,6 +3129,33 @@ final class AgentModel: ObservableObject {
         tellPhoneBuilds(changed: number)
     }
 
+    /// The builder does something else: the phone's page of the build says so, two seconds apart at the most.
+    private func missionDid(_ number: UInt64, _ report: String) {
+        guard missionBook.did(number, report), !missionStepsDue else { return }
+        missionStepsDue = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            self.missionStepsDue = false
+            // (a phone that keeps one message at a time has no page for steps)
+            if self.phoneTakesBuilds { self.tellPhoneBuilds(changed: number) }
+        }
+    }
+
+    /// Words from the phone for a build that goes on. The builder can take them in the middle of its work; one that
+    /// cannot begins again with them.
+    private func addToMission(_ number: UInt64, _ text: String, now: Bool) {
+        let built = missionBook.job(number)?.artifact != nil
+        guard missionBook.add(number, text, now: now) else { return }
+        saveMissions()
+        guard now, !built, let current = building, current.mission == number, current.writing else { return }
+        if useCloudBuilder { builder?.say("The owner adds, while you work: \(text)", refused: nil) }
+        else if missionBook.stop(number) {
+            missionChanged(number)
+            buildEnded(false)
+            retryMission(number)
+        }
+    }
+
     /// Tell the phone where its builds are. Nothing is said before its hello: what it understands is in there, and
     /// the hello is answered with everything.
     private func tellPhoneBuilds(changed: UInt64? = nil) {
@@ -3011,6 +3173,7 @@ final class AgentModel: ObservableObject {
     }
 
     private func sendBuilds(_ sequence: Int) {
+        sendBuildPictures()
         link.send(["t": "builds", "sequence": sequence, "builds": missionBook.snapshot()])
     }
 
@@ -3056,12 +3219,32 @@ final class AgentModel: ObservableObject {
     /// way a mission from the phone's Missions app is: the Codex builder writes and checks it in the phone's app
     /// workspace, and Violet Agent installs it. Needs this phone paired and ChatGPT signed in.
     @discardableResult func buildApp(title: String, brief: String) -> Bool {
-        let number = UInt64(Date().timeIntervalSince1970 * 1000) % 1_000_000_000_000
+        let number = Self.newMissionNumber()
         let text = "VioletOS Mission #\(number): \(title)\nCategory: Apps | Tier: Mac\nIssue: https://github.com/Immortal-Protocols/VioletOS\n\(brief)"
         guard let mission = AppMission(brief: text) else { return false }
         if !started { start() }
         submitMission(mission)
         return true
+    }
+
+    /// A build that comes from no list of missions is named by the time.
+    private static func newMissionNumber() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) % 1_000_000_000_000 }
+
+    /// "Build it" under a plan on the phone: that plan goes to the builder as it stands.
+    private func buildPlan(_ number: UInt64) {
+        let kept = { () -> HandsetPlan? in
+            // (after a restart it is read back from the answer it came with)
+            for turn in self.handsetTexts.turns.reversed() {
+                if let plan = turn.reply.flatMap({ HandsetPlan.read($0, newNumber: { 0 }).plan }), plan.number == number { return plan }
+            }
+            return nil
+        }
+        guard let plan = plans[number] ?? kept(), let mission = AppMission(brief: plan.mission) else {
+            link.send(["t": "plan_gone", "id": number])
+            return
+        }
+        if !started { start() }
+        submitMission(mission)
     }
 
     /// Installs a Python app written and checked on this Mac (MacChat): reuses `builtBinary` if already built,
@@ -3366,9 +3549,9 @@ final class AgentModel: ObservableObject {
               activeLogin != nil || !codexState.hasPrefix("Starting Local Inkling"),
               let job = missionBuilds.first(where: { $0.stage == .queued }) else { return }
         let instructions = """
-        Build and test this app in the current phone's app workspace. Use the install_app handoff once the verified artifact is ready. Violet Agent takes care of delivery to the paired phone. Keep the source local.
+        Build and test this app in the current phone's app workspace. Use the install_app handoff once the verified artifact is ready. Violet Agent takes care of delivery to the paired phone. Keep the source local. If you have a test phone (the emulator tools), let your last picture of it show the finished thing as its owner will see it: the owner is shown that picture beside the one from before.
 
-        \(job.brief)
+        \(job.request)
         """
         startBuild(-1, instructions, mission: job.id)
     }
@@ -3382,6 +3565,7 @@ final class AgentModel: ObservableObject {
             guard data.count <= 8 << 20 else { return done(false, "This app is larger than the phone’s install limit.") }
             do { try missionStore.saveArtifact(data, for: number) }
             catch { return done(false, "Violet Agent couldn’t save the compiled app.") }
+            missionStore.keep(picture: building?.shot, of: number, app: artifact.name)
             updateMission(number) { $0.artifact = artifact }
             guard !missionsUnsaved else {
                 updateMission(number) { $0.artifact = nil }
@@ -3392,8 +3576,68 @@ final class AgentModel: ObservableObject {
     }
 
     private func finishMissionBuild(_ number: UInt64) {
-        missionBook.finish(number, reply: Self.stripURLs(builderReply.trimmingCharacters(in: .whitespacesAndNewlines)))
+        missionBook.finish(number, reply: Self.stripURLs(builderReply.trimmingCharacters(in: .whitespacesAndNewlines)), asking: asksBeforeInstall)
         missionChanged(number)
+    }
+
+    /// The owner is asked before an app that was built goes on the phone. One that cannot ask gets it as before.
+    var asksBeforeInstall: Bool { phone?.canAsk == true && phone?.asksBeforeInstall != false }
+    var staysAwake: Bool { phone?.staysAwake != false }
+
+    /// An app that was built while talking: saved, and the phone asks whether it goes on it.
+    private func holdForOwner(_ args: [String: Any], _ done: @escaping (Bool, String) -> Void) {
+        prepareInstall(args, fromBuilder: true) { artifact, data, error in
+            guard let artifact, let data else { return done(false, error) }
+            guard data.count <= 8 << 20 else { return done(false, "This app is larger than the phone’s install limit.") }
+            // (a builder that corrects itself hands it over once more: it is the same one that waits)
+            let again = building?.heldNumber.flatMap { missionBook.job($0)?.held == true ? $0 : nil }
+            let number = again ?? Self.newMissionNumber()
+            guard let mission = AppMission(brief: "VioletOS Mission #\(number): \(artifact.title)\nCategory: Apps | Tier: Mac\nIssue: https://github.com/Immortal-Protocols/VioletOS\n\(building?.request ?? "")") else {
+                return done(false, "This app has no title.")
+            }
+            do { try missionStore.saveArtifact(data, for: number) }
+            catch { return done(false, "Violet Agent couldn’t save the compiled app.") }
+            missionStore.keep(picture: building?.shot, of: number, app: artifact.name)
+            if again != nil { missionBook.change(number) { $0.artifact = artifact } } else { missionBook.hold(mission, artifact) }
+            missionChanged(number)
+            building?.held = artifact.title
+            building?.heldNumber = number
+            done(true, "Saved. The phone asks its owner whether to install it: say that it is ready and waits for their yes.")
+        }
+    }
+
+    /// The owner said yes on the phone.
+    private func allowMission(_ number: UInt64) {
+        guard missionBook.allow(number) else { return }
+        missionChanged(number)
+        deliverReadyMission()
+    }
+
+    /// What the phone's page of this Mac can switch.
+    private func tellSettings() {
+        link.send(["t": "settings", "awake": staysAwake, "ask": phone?.asksBeforeInstall != false])
+    }
+
+    private func changeSetting(_ key: String, _ on: Bool) {
+        switch key {
+        case "awake": updateProfile { $0.staysAwake = on ? nil : false }
+        case "ask": updateProfile { $0.asksBeforeInstall = on ? nil : false }
+        default: return
+        }
+        keepAwake()
+        tellSettings()
+    }
+
+    /// The Mac stays awake while something is built for this phone or on its way to it.
+    private func keepAwake() {
+        let system = host.osStore.job.map { $0.phoneKey == phone?.key && $0.state == "working" } ?? false
+        let works = staysAwake && (building != nil || missionDelivery != nil || !installs.isEmpty || system)
+        if works, awake == nil {
+            awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Building for \(phone?.displayName ?? "a Violet phone")")
+        } else if !works, let was = awake {
+            ProcessInfo.processInfo.endActivity(was)
+            awake = nil
+        }
     }
 
     private func deliverReadyMission() {
@@ -3450,12 +3694,60 @@ final class AgentModel: ObservableObject {
         if let token, missionDelivery?.token == token { missionDelivery?.direct = true }
     }
 
+    /// A change to the phone's own system was made for a build: it stands among the things made here, with its picture.
+    private func madeChange(_ number: UInt64, said: String) async {
+        guard let at = said.range(of: #"Its picture is (.+)/phone\.png"#, options: .regularExpression).map({ String(said[$0].dropFirst(15).dropLast(10)) }) else { return }
+        let folder = URL(fileURLWithPath: at)
+        missionStore.keep(picture: folder.appendingPathComponent("phone.png"), of: number, app: "")
+        updateMission(number) { $0.change = folder.lastPathComponent }
+        // What it was made from has a picture of its own in the store: how it was before.
+        guard let repo = building?.mod?.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "github.com/", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
+              repo.split(separator: "/").count == 2, let url = URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/phone.png") else { return }
+        var ask = URLRequest(url: url)
+        ask.timeoutInterval = 8
+        guard let (data, answer) = try? await URLSession.shared.data(for: ask), (answer as? HTTPURLResponse)?.statusCode == 200, data.starts(with: [0x89, 0x50, 0x4e, 0x47]), data.count < 4 << 20 else { return }
+        try? data.write(to: missionStore.picture("before", of: number), options: .atomic)
+    }
+
+    /// The pictures of the builds a phone looks at go to it once, under a name of their own; the list says which they are.
+    private func sendBuildPictures() {
+        var shown: [UInt64: [String: String]] = [:]
+        for job in missionBuilds.suffix(6) where !job.live || job.held == true {
+            var names: [String: String] = [:]
+            for which in ["after", "before"] {
+                let file = missionStore.picture(which, of: job.id)
+                guard let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date else { continue }
+                let name = "build-\(job.id)-\(which)-\(Int(written.timeIntervalSince1970) % 100_000)"
+                if !sentPictures.contains(name) {
+                    guard let data = try? Data(contentsOf: file) else { continue }
+                    sendStorePicture(name, data)
+                    sentPictures.insert(name)
+                }
+                names[which] = name
+            }
+            if !names.isEmpty { shown[job.id] = names }
+        }
+        missionBook.pictures = shown
+    }
+
+    /// A message with a picture came: the picture is on this Mac whole, or it is still on its way.
+    private func handsetPicture(_ id: UInt32) -> URL? {
+        guard let p = comingPicture, p.id == id, p.complete else { return nil }
+        return p.save(in: workspace.deletingLastPathComponent().appendingPathComponent("handset-pictures", isDirectory: true))
+    }
+
     private func missionInstalled(_ number: UInt64, attempt: Int) {
         guard missionBook.installed(number, attempt: attempt) else { return }
+        if let app = missionBook.job(number)?.artifact { missionStore.installed(app: app.name, job: number) }
         missionChanged(number)
         // The saved app goes only once it is written down that the phone has it.
         if !missionsUnsaved { try? FileManager.default.removeItem(at: missionStore.artifact(for: number)) }
         refreshAppBackends()
+        if missionBook.follow(number) {
+            missionSteps[number] = nil
+            missionChanged(number)
+            runQueuedMission()
+        }
     }
 
     /// Nothing sent over an earlier connection arrives any more: end it now rather than at its timeout. A build's
@@ -3790,7 +4082,7 @@ final class AgentModel: ObservableObject {
         if online, voiceReady, let voice = agent as? VoiceAgent, build.voiceAttempt?.worker == voiceTasks.worker {
             voice.announceSlowBuild(build.task, text: text)
         } else {
-            lines.append(Line(user: false, text: text))
+            says(Line(user: false, text: text))
             sendPhoneVoiceNotice(text)
         }
     }
@@ -3848,7 +4140,7 @@ final class AgentModel: ObservableObject {
         let preview = PreviewBuildConfirmation.confirmed(b.previewInstall, request: b.request,
                                                         turnOK: ok, phoneInstall: b.install?.ok, cancelled: b.cancelled,
                                                         phoneInstallAttempted: b.phoneInstallAttempted)
-        let status = b.cancelled ? "cancelled" : ((installed || awaitingApproval || preview != nil) && b.backend?.ok != false ? "done" : "failed")
+        let status = b.cancelled ? "cancelled" : ((installed || awaitingApproval || b.held != nil || preview != nil) && b.backend?.ok != false ? "done" : "failed")
         let title = b.install?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let appLabel = (title?.isEmpty == false ? title! : "the app")
 
@@ -3865,6 +4157,8 @@ final class AgentModel: ObservableObject {
         let spoken: String
         if b.cancelled {
             spoken = "Stopped the build."
+        } else if let held = b.held {
+            spoken = "\(held) is ready. Your phone asks whether to put it on."
         } else if let preview, b.backend == nil {
             spoken = preview.text
         } else if let preview, b.backend?.ok == true {
@@ -3914,7 +4208,7 @@ final class AgentModel: ObservableObject {
                 log("Could not save Bro’s build result: \(error.localizedDescription)")
             }
             if (agent as? BroAgent)?.hasActiveCall == false {
-                lines.append(Line(user: false, text: receipt.text))
+                says(Line(user: false, text: receipt.text))
                 sendPhoneVoiceNotice(receipt.text)
             }
         }
@@ -3932,6 +4226,12 @@ final class AgentModel: ObservableObject {
             if codexConnectionMessage != nil { reportCodexConnection("Connecting ChatGPT…") }
             startBuilder()
         }
+    }
+
+    /// Stop a build that was asked for while talking.
+    private func cancelBuild(_ task: Int) {
+        guard building?.task == task else { return }
+        cancelBuilding()
     }
 
     /// Process queued installs once online; with --wait-direct, once the direct
@@ -3969,6 +4269,7 @@ final class AgentModel: ObservableObject {
 
     @discardableResult
     func tick() -> Bool {
+        keepAwake()
         if missionStoreUnreadable { restoreMissionBuilds() }
         if missionsUnsaved { saveMissions() }
         let changedBro = (backendKind == .bro) ? reconcileBroAvailability() : false
@@ -4103,6 +4404,12 @@ final class AgentModel: ObservableObject {
                 let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
                                             "agent_name": agentName, "shield": true, "locomo": locomoActive, "typed_status": true,
+                                            // It tells its steps, and stops, repeats or adds to a build when the phone asks.
+                                            "work": 1,
+                                            // Everything of an answer has its number.
+                                            "turns": 1,
+                                            // A chat that is thrown away on the phone goes here, too.
+                                            "forgets": 1,
                                             "llm": appModelAvailable, "chats": PhoneChats.version]
                 if locomoActive {
                     hello["locomo_lan"] = LocomoServer.shared.urls
@@ -4152,6 +4459,9 @@ final class AgentModel: ObservableObject {
                 recording!.append(pcm)
                 if recording!.count % (32000 * 5) < pcm.count { saveRecording() }
             }
+        case .picture(let body):
+            comingPicture = HandsetPicture.take(body, into: comingPicture) ?? comingPicture
+            comingPictureAt = Date()
         case .appImage(let data):
             if let key = phone?.key { appModel.part(data, phone: key) }
         case .twinChunk(let reqID, let offset, let data):
@@ -4367,28 +4677,44 @@ final class AgentModel: ObservableObject {
 
     private var handsetChatModelOptions: [HandsetModelPickerPolicy.Option] {
         let localReady = speechEnabled && voiceModelsDownloaded && inklingAssetsInstalled
-        let localReason = !speechEnabled ? "Enable Violet on your Mac first."
-            : (!voiceModelsDownloaded ? "Finish voice model setup on your Mac first."
-               : (!inklingAssetsInstalled ? "Set up Inkling in Models on your Mac first." : ""))
+        // (as short as a row on a phone has room for)
+        let localReason = !speechEnabled ? "Off on your Mac" : (localReady ? "" : "Set up on your Mac")
         let cloudReady = codexInstalled && codexSignIn == .signedIn && activeLogin != nil
         let claudeReady = claudeSignIn == .signedIn && activeClaudeLogin != nil
         let antigravityReady = antigravitySignIn == .signedIn && activeAntigravityLogin != nil
+        let gpt = handsetModels(.codex, codexSignIn), claude = handsetModels(.claude, claudeSignIn), gemini = handsetModels(.antigravity, antigravitySignIn)
         return [
             .init(id: "local", label: "Inkling", available: localReady, reason: localReason),
-            .init(id: "codex", label: "ChatGPT", available: cloudReady, reason: cloudReady ? "" : "Sign in to ChatGPT on your Mac first."),
-            .init(id: "claude", label: "Claude", available: claudeReady, reason: claudeReady ? "" : "Sign in to Claude Code on your Mac first."),
-            .init(id: "antigravity", label: "Antigravity", available: antigravityReady, reason: antigravityReady ? "" : "Sign in to Google Antigravity on your Mac first.")
+            .init(id: "codex", label: "ChatGPT", available: cloudReady, reason: cloudReady ? "" : "Sign in on your Mac",
+                  models: gpt.models, model: gpt.model, level: gpt.level),
+            .init(id: "claude", label: "Claude", available: claudeReady, reason: claudeReady ? "" : "Sign in on your Mac",
+                  models: claude.models, model: claude.model, level: claude.level),
+            .init(id: "antigravity", label: "Antigravity", available: antigravityReady, reason: antigravityReady ? "" : "Sign in on your Mac",
+                  models: gemini.models, model: gemini.model, level: gemini.level)
         ]
+    }
+
+    /// The path the phone's messages take now: each has its own usual model until somebody picks one.
+    private var handsetPath: ChatPath { usesTypedChat ? .typedChat : .voiceWorker }
+
+    /// The models of a service as this Mac has them for its account, the one that answers and how hard it thinks.
+    private func handsetModels(_ provider: ModelProvider, _ signIn: CodexSignIn) -> (models: [HandsetModelPickerPolicy.Model], model: String?, level: String?) {
+        let choices = host.modelChoices
+        let decision = choices.decision(provider) { $0.path = handsetPath; $0.signedIn = signIn.signedIn }
+        let listed = (provider == .antigravity ? choices.antigravityCatalog : provider == .claude ? choices.claudeCatalog : choices.catalog)?.models ?? []
+        let models = decision.rows.prefix(12).map { row in
+            HandsetModelPickerPolicy.Model(id: row.id, name: row.name,
+                                           levels: listed.first { $0.id == row.id }?.efforts ?? (row.selected ? decision.levels : []),
+                                           usable: !row.unavailable)
+        }
+        return (Array(models), decision.route?.model, decision.level)
     }
 
     /// Snapshot belongs to this authenticated tenant and this Mac profile.
     /// A fresh opaque revision invalidates requests prepared against older choices.
     func sendChatModels(force: Bool = false, requestID: String? = nil, error: String? = nil) {
         guard phone != nil else { return }
-        let options = handsetChatModelOptions.map { option -> [String: Any] in
-            ["id": option.id, "label": option.label, "available": option.available, "reason": option.reason]
-        }
-        let state: [String: Any] = ["selected": backendKind.rawValue, "options": options]
+        let state: [String: Any] = ["selected": backendKind.rawValue, "options": handsetChatModelOptions.map(\.json)]
         let fingerprint = try? JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
         let changed = fingerprint != chatModelFingerprint
         if changed {
@@ -4411,6 +4737,7 @@ final class AgentModel: ObservableObject {
         let id = packet["id"] as? String ?? ""
         let revision = packet["revision"] as? String ?? ""
         let requestID = packet["request_id"] as? String ?? ""
+        let model = packet["model"] as? String, level = packet["level"] as? String
         sendChatModels()
         guard let key = phone?.key, online, host.tenants[key] === self else {
             sendChatModels(force: true, requestID: requestID, error: "Check your pairing on the Mac.")
@@ -4426,9 +4753,15 @@ final class AgentModel: ObservableObject {
         let busy = targetKeys.contains { host.tenants[$0]?.handsetModelPickerBusy == true }
         var error = HandsetModelPickerPolicy.validate(id: id, revision: revision, requestID: requestID,
             currentRevision: chatModelRevision, options: handsetChatModelOptions, busy: busy,
-            identityBound: !targetKeys.isEmpty && targetKeys.contains(key))
-        if error == nil, let kind = AgentBackendKind(rawValue: id) {
+            identityBound: !targetKeys.isEmpty && targetKeys.contains(key), selected: backendKind.rawValue, model: model, level: level)
+        if error == nil, let kind = AgentBackendKind(rawValue: id), kind != backendKind || model == nil {
             error = host.setConversationBackend(kind, source: self)
+        }
+        // One of the service's own models, and how hard it thinks: the choice this Mac keeps for its account.
+        if error == nil, let model, let provider = ModelProvider(rawValue: id), provider == .codex || provider == .claude || provider == .antigravity {
+            let path = handsetPath
+            if host.modelChoices.route(path, provider: provider).model != model { host.modelChoices.choose(provider, model: model, path: path) }
+            if let level, host.modelChoices.route(path, provider: provider).effort != level { host.modelChoices.choose(provider, effort: level, path: path) }
         }
         // Invalid IDs never occupy the receipt cache. The profile revision changes
         // whenever a saved choice changes, including across process restarts.
@@ -4449,8 +4782,10 @@ final class AgentModel: ObservableObject {
         link.send(packet)
     }
 
-    private func sendHandsetTranscript(user: Bool, text: String, final: Bool, messageID: String? = nil) {
+    private func sendHandsetTranscript(user: Bool, text: String, final: Bool, messageID: String? = nil, plan: HandsetPlan? = nil, turn: UInt64? = nil) {
         var packet: [String: Any] = ["t": "transcript", "who": user ? "user" : "agent", "text": text, "final": final]
+        if let turn { packet["turn"] = turn }
+        if let plan { packet["plan"] = plan.wire }
         if handsetTypedPeer, let scope = handsetTexts.conversation { packet["conversation_id"] = scope }
         if let messageID { packet["message_id"] = messageID }
         link.send(packet)
@@ -4467,7 +4802,8 @@ final class AgentModel: ObservableObject {
         sendHandsetReceipt(turn.id, scope: scope, error: turn.error)
         if turn.state == "complete", let reply = turn.reply {
             sendHandsetTranscript(user: true, text: turn.text, final: true, messageID: turn.id)
-            sendHandsetTranscript(user: false, text: reply, final: true, messageID: turn.id)
+            let (text, plan) = HandsetPlan.read(reply, newNumber: Self.newMissionNumber)
+            sendHandsetTranscript(user: false, text: text, final: true, messageID: turn.id, plan: plan)
         }
     }
 
@@ -4518,7 +4854,9 @@ final class AgentModel: ObservableObject {
 
     private func drainHandsetTexts() {
         guard started, phone != nil, activeHandsetText == nil, handsetTexts.next != nil else { return }
-        let cloudText = isCloudBackend && usesTypedChat
+        // (a picture is looked at by the service itself: the voice takes words only)
+        let seen = handsetTexts.next?.picture.map { URL(fileURLWithPath: $0) }.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        let cloudText = isCloudBackend && (usesTypedChat || seen != nil)
         // the Mac's own message is being answered: the phone's goes after it
         let held = handsetHeld || typedChat.inTurn
         let refusal = handsetRefusal
@@ -4552,6 +4890,9 @@ final class AgentModel: ObservableObject {
         }
         activeHandsetText = turn.id
         handsetTextReplyID = nil
+        if turn.picture != nil, !cloudText {
+            return finishHandsetText(turn.id, error: "\(backendKind == .bro ? "Bro" : "The model on your Mac") cannot see pictures. Choose ChatGPT as the model.")
+        }
         let scope = handsetTexts.conversation
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.handsetTexts.conversation == scope, self.activeHandsetText == turn.id else { return }
@@ -4573,7 +4914,7 @@ final class AgentModel: ObservableObject {
             typedChat.setCloudProvider(activeCloudModelProvider)
             typedChat.setConversationContext(handsetContext)
             bus(["kind": "user_turn", "text": turn.text, "origin": TurnOrigin.phoneText.rawValue])
-            typedChat.ask(turn.text) { [weak self] partial, final, failed in
+            typedChat.ask(turn.text, picture: turn.picture.map { URL(fileURLWithPath: $0) }, phone: true) { [weak self] partial, final, failed in
                 guard let self, self.handsetTexts.conversation == scope, self.activeHandsetText == turn.id else { return }
                 if let partial { self.bus(["kind": "assistant_partial", "text": partial]) }
                 if let final, failed {
@@ -4581,7 +4922,7 @@ final class AgentModel: ObservableObject {
                     self.answeringRoute = nil
                     self.modelNotice = self.modelDecision.notice(final)
                     let words = (self.takeReply("") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.lines.append(Line(user: false, text: [words, final].filter { !$0.isEmpty }.joined(separator: "\n\n")))
+                    self.says(Line(user: false, text: [words, final].filter { !$0.isEmpty }.joined(separator: "\n\n")))
                     self.handsetHeld = self.typedChat.lastFailure?.holdsQueue == true
                     self.finishHandsetText(turn.id, error: final)
                 } else if let final { self.bus(["kind": "assistant_turn", "text": final]) }
@@ -4600,8 +4941,10 @@ final class AgentModel: ObservableObject {
         if backendKind != .bro && !voiceModelsDownloaded {
             if downloadingVoiceModels { return "Downloading voice models on your Mac…" }
             if modelSetupMessage != nil { return "Model download failed. Check Violet on your Mac." }
-            return "Voice models need setup. Open Violet on your Mac."
+            return "Violet’s voice is not downloaded on your Mac yet. Open Violet there to get it."
         }
+        if backendKind == .local && !inklingAssetsInstalled { return "Violet’s model is not on your Mac yet. Open Models in Violet there to get it." }
+        if backendKind == .bro && !BroAgent.hasPairToken() { return "Bro is not paired with your Mac yet." }
         if !speechEnabled { return "Voice replies are paused on your Mac." }
         if voiceStarting { return "Violet is starting on your Mac. Try again shortly." }
         return "Voice couldn’t start. Check Violet on your Mac."
@@ -4698,6 +5041,27 @@ final class AgentModel: ObservableObject {
         return true
     }
 
+    /// A picture of something made here, for the phone's OS Store: records of kind 0x35 (apps/open/agent/src/store.rs `store_picture`).
+    func sendStorePicture(_ name: String, _ data: Data) {
+        let label = Data(name.utf8)
+        var at = 0
+        while at < data.count {
+            let piece = data[data.startIndex + at..<data.startIndex + min(at + Self.bulkPiece, data.count)]
+            var body = Data([UInt8(label.count)]) + label
+            for word in [at, data.count] { withUnsafeBytes(of: UInt32(word).littleEndian) { body.append(contentsOf: $0) } }
+            link.send(kind: 0x35, body + piece, bulk: true)
+            at += piece.count
+        }
+    }
+
+    /// The picture of an offer, sent once a connection. What the phone has it under.
+    func sendOfferPicture(_ id: String, _ path: String) -> String? {
+        guard let data = FileManager.default.contents(atPath: path), data.starts(with: [0x89, 0x50, 0x4e, 0x47]), data.count < 4 << 20 else { return nil }
+        let name = "offer-" + String(id.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.suffix(40))
+        if sentPictures.insert(name).inserted { sendStorePicture(name, data) }
+        return name
+    }
+
     /// A binary record on the bulk queue (a published blob's `0x36` pieces).
     func sendBulk(kind: UInt8, _ body: Data) -> Bool {
         guard online else { return false }
@@ -4749,6 +5113,10 @@ final class AgentModel: ObservableObject {
             let arch = phoneArch ?? phone?.architecture ?? "aarch64"
             host.promotionService.handlePhoneMessage(o, fromPhoneKey: phone?.key, targetArch: arch)
             if let key = phone?.key { host.ownerOS.receive(o, phoneKey: key) }
+        case "store":
+            if let p = phone {
+                host.osStore.receive(o, phoneKey: p.key, emulator: p.isEmulator, version: ownerOSPhone?.version)
+            }
         case "os_need", "os_cancel":
             if let key = phone?.key { host.ownerOS.receive(o, phoneKey: key) }
         case "phone_state_changed":
@@ -4825,6 +5193,11 @@ final class AgentModel: ObservableObject {
             }
             if o["version"] != nil { phoneSupportsAppBundleStream = (o["app_bundle_stream"] as? Int) == 1 }
             if let staged = o["staged_offers"] as? Bool { phoneSupportsStagedOffers = staged }
+            // (kept: a build can end while the phone is away)
+            let asks = o["asks"] != nil
+            if asks != (phone?.canAsk == true) { updateProfile { $0.canAsk = asks ? true : nil } }
+            tellSettings()
+            sentPictures = []
             if let ver = o["version"] as? Int { phoneVersion = ver }
             if let enrolled = o["overlay_enrolled"] as? Bool {
                 overlayEnrolled = enrolled
@@ -4840,9 +5213,6 @@ final class AgentModel: ObservableObject {
             if let https = o["python_https"] as? Bool { phonePythonHTTPS = https }
             if let checks = o["python_arch"] as? Bool { phoneChecksPython = checks }
             if let m = o["speech_mulaw"] as? Bool { phoneMulaw = m }
-            let speakMac = o["speak_mac_replies"] as? Bool ?? false
-            phoneSpeakMacReplies = speakMac
-            agent.setSpeakMacReplies(speakMac)
             if let listening = o["listening"] as? Bool {
                 let explicitToggle = (o["version"] == nil)
                 log("phone listening=\(listening) (toggle=\(explicitToggle))")
@@ -4922,11 +5292,6 @@ final class AgentModel: ObservableObject {
             let on = o["on"] as? Bool == true
             log("Violet Shield \(on ? "on" : "off") on the phone")
             shield.setEnabled(on)
-        case "speak_mac_replies":
-            let on = o["on"] as? Bool == true
-            phoneSpeakMacReplies = on
-            log("phone speak replies to Mac messages \(on ? "on" : "off")")
-            agent.setSpeakMacReplies(on)
         case "locomo_control":
             guard let app = locomoApp, let peer = phone?.key,
                   let action = o["control"] as? String, ["stop", "disarm"].contains(action) else { return }
@@ -4972,6 +5337,9 @@ final class AgentModel: ObservableObject {
         case "install_prefs":
             peer.take(prefs: o)
         case "chat_models":
+            // (somebody opened the list: a stale one is fetched anew, and goes to the phone when it is here)
+            host.modelChoices.refreshModels(.stale)
+            host.modelChoices.refreshAntigravityModels(.stale)
             sendChatModels(force: true, requestID: o["request_id"] as? String)
         case "select_chat_model":
             selectHandsetChatModel(o)
@@ -5010,11 +5378,24 @@ final class AgentModel: ObservableObject {
             } catch {
                 link.send(["t": "conversation_status", "conversation_id": scope, "status": "error", "error": "The Mac could not save the new conversation."])
             }
+        case "forget_chats":
+            forgetChats(o["ids"] as? [String] ?? [])
         case "typed":
             if let id = o["message_id"] as? String, let scope = o["conversation_id"] as? String, let text = o["text"] as? String {
                 handsetTypedPeer = true
                 _ = try? handsetTexts.establish(scope)
-                switch handsetTexts.submit(id: id, scope: scope, text: text) {
+                // Its picture comes first, over the same link. Until it is whole the message is not accepted: the phone
+                // sends both again.
+                var picture: URL?
+                if let wanted = (o["picture"] as? NSNumber)?.uint32Value, !handsetTexts.turns.contains(where: { $0.id == id }) {
+                    picture = handsetPicture(wanted)
+                    if picture == nil {
+                        // (pieces still arrive: the phone says its message again in a moment, and need not send them twice)
+                        if comingPicture?.id != wanted || Date().timeIntervalSince(comingPictureAt) > 6 { link.send(["t": "picture_again", "id": wanted]) }
+                        return
+                    }
+                }
+                switch handsetTexts.submit(id: id, scope: scope, text: text, picture: picture?.path) {
                 case .queued:
                     handsetHeld = false
                     sendHandsetReceipt(id, scope: scope)
@@ -5052,8 +5433,38 @@ final class AgentModel: ObservableObject {
                 voiceSession.setListening(listening, explicitToggle: true, endSession: endSession, allowed: refusal == nil, on: agent)
             }
         case "stop":
-            log("tapped to interrupt")
-            agent.interrupt()
+            // (said once more, because the answer to it was lost: what came since then is not meant)
+            if o["again"] as? Bool == true, answers.newest > (o["turn"] as? NSNumber)?.uint64Value ?? 0 || answers.going == nil {
+                link.send(["t": "stopped", "turn": answers.stopped])
+                break
+            }
+            if o["voice"] as? Bool == true { quietPhone() } else { stopAnswer(typed: o["answer"] as? Bool == true) }
+        case "build_stop":
+            if let id = (o["id"] as? NSNumber)?.uint64Value { stopMission(id) }
+            else if let current = building, current.mission == nil { cancelBuild(current.task) }
+        case "build_install":
+            if let id = (o["id"] as? NSNumber)?.uint64Value { allowMission(id) }
+        case "setting":
+            if let key = o["key"] as? String, let on = o["on"] as? Bool { changeSetting(key, on) }
+        case "say":
+            let text = String((o["text"] as? String ?? "").prefix(8000))
+            phoneReader.stop()
+            guard !PhoneReader.said(text).isEmpty else { break }
+            setActivity("speaking", origin: TurnOrigin.phone.rawValue, turn: answers.begin())
+            if speechEnabled, voiceReady, agent.readAloud(text) { break }
+            phoneReader.read(text, send: { [weak self] id, pcm in self?.sendVoice(id, pcm) }, done: { [weak self] heard in
+                guard let self else { return }
+                if !heard { self.link.send(["t": "say_failed", "why": "Your Mac cannot read this out."]) }
+                if self.activity == "speaking" { self.setActivity("listening") }
+            })
+        case "build_plan":
+            if let id = (o["id"] as? NSNumber)?.uint64Value { buildPlan(id) }
+        case "build_retry":
+            if let id = (o["id"] as? NSNumber)?.uint64Value { retryMission(id) }
+        case "build_add":
+            if let id = (o["id"] as? NSNumber)?.uint64Value, let text = o["text"] as? String {
+                addToMission(id, text, now: o["now"] as? Bool ?? true)
+            }
         case "audio_report":
             if let m = o["msg"] as? [String: Any] {
                 if m["type"] as? String == "stopped" { log("the phone's player stopped: \(m)") }
@@ -5263,6 +5674,12 @@ final class AgentModel: ObservableObject {
         case "phone":
             let rawAction = args["action"] as? String ?? ""
             let rawArgs = args["args"] as? [String: Any] ?? [:]
+            var packet: [String: Any] = ["t": "phone"]
+            // (what the assistant does by itself, in its own time, is of no answer)
+            if args["by_itself"] as? Bool != true {
+                guard args["late"] as? Bool != true, let turn = answers.going else { return answer(["status": "stopped_by_owner"]) }
+                packet["turn"] = turn
+            }
             if rawAction == "open_app" {
                 let app = rawArgs["app"] as? String ?? rawArgs["name"] as? String ?? ""
                 queueAppLaunch(app) { [weak self] ok, err in
@@ -5281,10 +5698,13 @@ final class AgentModel: ObservableObject {
                 return
             }
             let normalized = PhoneScreenAccess.normalizePhoneAction(rawAction, args: rawArgs)
+            packet["action"] = normalized.action
+            packet["args"] = normalized.args
             let id = nextPhoneCall
             nextPhoneCall += 1
+            packet["id"] = id
             phoneCalls[id] = { o in answer(o["result"] as? [String: Any] ?? ["status": "failed"]) }
-            link.send(["t": "phone", "id": id, "action": normalized.action, "args": normalized.args])
+            link.send(packet)
             DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
                 self?.phoneCalls.removeValue(forKey: id)?(["result": ["status": "timeout", "reason": "the phone did not answer"]])
             }
@@ -5319,9 +5739,13 @@ final class AgentModel: ObservableObject {
     }
 
     private func sendSpeech(_ id: UInt32, _ pcm: Data) {
-        if currentSpeechOrigin == TurnOrigin.macText.rawValue && !phoneSpeakMacReplies {
-            return
-        }
+        guard TurnOrigin(rawValue: currentSpeechOrigin)?.isSpoken == true else { return }
+        sendVoice(id, pcm)
+    }
+
+    private func sendVoice(_ id: UInt32, _ pcm: Data) {
+        guard let piece = answers.sound(id) else { return }
+        if piece.new { link.send(["t": "voice", "turn": piece.turn, "seg": Int(id)]) }
         var body = Data()
         withUnsafeBytes(of: id.littleEndian) { body.append(contentsOf: $0) }
         if phoneMulaw {
@@ -5333,16 +5757,66 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    /// Stop, touched on the phone: the answer ends at once, all of it. What is said, what is written (and the messages that wait
+    /// behind it, `typed`), what is thought about and what is done on the phone for it. The phone hears up to which answer that
+    /// reaches, and nothing of those goes there any more.
+    private func stopAnswer(typed: Bool) {
+        log("stopped on the phone (answer \(answers.newest))")
+        phoneReader.stop()
+        agent.interrupt()
+        link.send(["t": "stopped", "turn": answers.stop()])
+        if typed, let scope = handsetTexts.conversation {
+            failQueued(handsetTexts.chats(isMission: Self.isMission), scope, "Stopped.")
+            if let active = activeHandsetText {
+                finishHandsetText(active, error: "Stopped.")
+                if typedChat.inTurn { typedChat.pause() }
+            }
+        }
+        modelPickerReplyInFlight = false
+        answeringRoute = nil
+        setActivity("listening")
+    }
+
+    /// Only what is said aloud ends: an answer that is being written goes on.
+    private func quietPhone() {
+        phoneReader.stop()
+        agent.hush()
+        link.send(["t": "stopped", "voice": answers.hush()])
+        if activity == "speaking" { setActivity(activeHandsetText == nil ? "listening" : "thinking") }
+    }
+
+    /// What is being done for the person, in plain words, for the phone's page: `state` with a `detail`.
+    private func tellPhoneWork(_ report: String) {
+        guard online, let text = BuildStep.plain(report), text != toldWork, activity == "thinking" || activity == "building" || works else { return }
+        var msg: [String: Any] = ["t": "state", "state": activity, "detail": text]
+        if works { msg["works"] = true }
+        if activity == "thinking" {
+            guard let turn = answers.going else { return }
+            msg["turn"] = turn
+        }
+        toldWork = text
+        if handsetTypedPeer, let scope = handsetTexts.conversation { msg["conversation_id"] = scope }
+        if let activeHandsetText { msg["message_id"] = activeHandsetText }
+        link.send(msg)
+    }
+
+    /// She does something on the phone for the answer that goes on.
+    private var works: Bool { answers.going != nil && PhoneTasks.forSomebody(tasks) }
+
     /// Agent state shown on the phone: listening, thinking, speaking, or building while listening.
-    private func setActivity(_ a: String, origin: String? = nil) {
+    private func setActivity(_ a: String, origin: String? = nil, turn: UInt64? = nil) {
         var state = a == "idle" ? "listening" : a
         if state == "listening" && building != nil { state = "building" }
         activity = state
         var msg: [String: Any] = ["t": "state", "state": state]
+        // (to listen, or to build, is no part of an answer)
+        if state == "thinking" || state == "speaking" { msg["turn"] = turn ?? answers.newest }
+        if works { msg["works"] = true }
         if handsetTypedPeer, let scope = handsetTexts.conversation { msg["conversation_id"] = scope }
         if let activeHandsetText { msg["message_id"] = activeHandsetText }
         if let origin { msg["origin"] = origin }
         link.send(msg)
+        if state != "thinking" && state != "building" { toldWork = "" }
         macRunner.updateAgentState(ui: hostAgentUIString(), line: hostAgentLineString())
         refreshLocalModels()
     }

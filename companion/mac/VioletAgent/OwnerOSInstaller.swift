@@ -26,6 +26,8 @@ final class OwnerOSInstaller {
     private let link: (_ phoneKey: String) -> Link?
     private var building: Building?
     private var transfer: OwnerOSTransfer?
+    /// One of the OS Store's (OSStoreHost.swift): no draft of the person's stands behind it, and it hears how it ends.
+    private var fromStore: (id: String, ended: (String) -> Void)?
     private var timer: Timer?
     private var watching: AnyCancellable?
 
@@ -101,7 +103,39 @@ final class OwnerOSInstaller {
         }
     }
 
+    /// A system the OS Store built: signed, described to the phone and sent, as the ones from Preview are. The tap on
+    /// Install in the phone's store stands for the tap on Home's card; the phone still asks its owner. `ended`: why it did not arrive.
+    func startPrebuilt(_ image: OwnerOSBuild.Image, id: String, title: String, phoneKey: String, ended: @escaping (String) -> Void) {
+        guard building == nil, transfer == nil else {
+            return ended("Another system is on its way to your phone. Finish or stop that one first.")
+        }
+        guard let phone = link(phoneKey)?.phone else { return ended("Your phone is not connected.") }
+        if let why = phone.refusal ?? phone.refusal(size: image.size) { return ended(why) }
+        fromStore = (id, ended)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let signer = try LocalMacOverlaySigner(supportDirectory: self.support)
+                let install = try await Task.detached { [folder = self.folder] in
+                    try Self.sign(image, id: id, title: title, phoneKey: phoneKey, signer: signer, folder: folder)
+                }.value
+                guard self.fromStore?.id == id else { return self.clean() }
+                try self.send(install)
+                self.log("system \(id) of the OS Store for the phone: version \(image.version), \(image.size) bytes, sha256 \(image.sha256)")
+            } catch {
+                self.fromStore = nil
+                self.clean()
+                ended(error.localizedDescription)
+            }
+        }
+    }
+
     private static func sign(_ image: OwnerOSBuild.Image, promotion: StagedPromotion, phoneKey: String,
+                             signer: LocalMacOverlaySigner, folder: URL) throws -> OwnerOSTransfer.Install {
+        try sign(image, id: promotion.id, title: promotion.title, phoneKey: phoneKey, signer: signer, folder: folder)
+    }
+
+    private static func sign(_ image: OwnerOSBuild.Image, id: String, title: String, phoneKey: String,
                              signer: LocalMacOverlaySigner, folder: URL) throws -> OwnerOSTransfer.Install {
         // A copy of our own: a later build in the checkout must not change what the phone is sent.
         let file = folder.appendingPathComponent("system.img")
@@ -116,17 +150,23 @@ final class OwnerOSInstaller {
         let manifest = try OwnerOSBundle.manifest(version: image.version, size: copy.size, sha256: copy.sha256, name: name,
                                                   publicKey: signer.uncompressedPublicKey, sign: signer.signOwnerBuild)
         return OwnerOSTransfer.Install(
-            offerID: promotion.id, phoneKey: phoneKey, title: promotion.title, macName: name, size: copy.size,
+            offerID: id, phoneKey: phoneKey, title: title, macName: name, size: copy.size,
             manifest: LocalMacOverlaySigner.encodeHex(manifest), keyCode: OwnerOSBundle.keyCode(publicKey: signer.uncompressedPublicKey),
             warnings: image.warnings, file: file, seen: Date())
     }
 
     private func tool(_ checkout: URL, _ arguments: [String]) -> OwnerOSBuild.Run {
+        let (python, env) = tools()
+        return OwnerOSBuild.Run(checkout: checkout, python: python, environment: env, arguments: arguments)
+    }
+
+    /// The Python and the environment a checkout's build runs in.
+    func tools() -> (python: String, environment: [String: String]) {
         var base = ProcessInfo.processInfo.environment
         base["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (base["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         let env = HermeticToolchain.shared.buildEnvironment(base: base, workspace: nil, support: support)
         let python = env["VIOLET_HOST_PYTHON"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
-        return OwnerOSBuild.Run(checkout: checkout, python: python ?? "/usr/bin/python3", environment: env, arguments: arguments)
+        return (python ?? "/usr/bin/python3", env)
     }
 
     private func report(_ id: String, _ phoneKey: String, pct: Int, message: String) {
@@ -183,6 +223,14 @@ final class OwnerOSInstaller {
 
     func receive(_ message: [String: Any], phoneKey: String) {
         if let transfer, transfer.install.phoneKey == phoneKey, transfer.install.offerID == message["offer_id"] as? String {
+            // (no draft to be told by PromotionService: the phone's own word ends one of the store's)
+            if fromStore?.id == transfer.install.offerID, message["t"] as? String == "offer_status" {
+                switch message["state"] as? String {
+                case "restart_ready": return stop()
+                case "failed", "rolled_back": return transfer.fail(message["message"] as? String ?? "It did not arrive.")
+                default: break
+                }
+            }
             return transfer.receive(message)
         }
         // It still wants one that ended here while it was away.
@@ -203,7 +251,14 @@ final class OwnerOSInstaller {
 
     private func ended(_ how: OwnerOSTransfer.End) {
         guard let install = transfer?.install else { return }
+        let store = fromStore?.id == install.offerID ? fromStore : nil
         stop()
+        if let store {
+            switch how {
+            case .failed(let why): return store.ended(why)
+            case .cancelledOnPhone: return store.ended("Stopped on your phone.")
+            }
+        }
         switch how {
         case .failed(let why): promotions.fail(id: install.offerID, phoneKey: install.phoneKey, reason: why)
         case .cancelledOnPhone:
@@ -214,7 +269,7 @@ final class OwnerOSInstaller {
 
     /// The draft was dismissed, replaced or finished elsewhere (PromotionService tells the phone).
     private func followDraft() {
-        guard let id = building?.id ?? transfer?.install.offerID else { return }
+        guard let id = building?.id ?? transfer?.install.offerID, id != fromStore?.id else { return }
         if promotions.promotion(id: id)?.state != .promoting { stop() }
     }
 
@@ -230,6 +285,7 @@ final class OwnerOSInstaller {
         building = nil
         transfer?.cancel()
         transfer = nil
+        fromStore = nil
         timer?.invalidate()
         timer = nil
         clean()

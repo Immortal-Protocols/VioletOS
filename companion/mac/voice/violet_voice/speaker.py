@@ -38,6 +38,7 @@ import numpy as np
 from .bus import Bus
 from .runtime import SPEAK, Job, Runtime, Sleep
 from .textnorm import speakable
+from .transcripts import redact
 from .transport import Transport
 from .voice_catalog import VOICES
 
@@ -375,7 +376,8 @@ class Utterance:
 
     def _speak(self, seg: _Seg) -> Iterator[Any]:
         sp = self.speaker
-        sp.bus.emit("assistant_say", id=self.id, seg=seg.id, text=seg.text, spoken=seg.spoken)
+        shown = redact(seg.text)
+        sp.bus.emit("assistant_say", id=self.id, seg=seg.id, text=shown, spoken=seg.spoken, long=_weights(shown))
         sp.models.call("speak", voice=sp.voice, text=seg.spoken)
         lead_keep = FIRST_MARGIN if self.first_audio_at is None else LEAD_KEEP
         held: list[np.ndarray] = []   # silent frames not sent yet
