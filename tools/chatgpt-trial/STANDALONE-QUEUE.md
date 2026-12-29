@@ -5,7 +5,7 @@ Branch: work/phone-git-probe. Only SGL3, direct device tools. Preserve account, 
 
 ## Current state
 
-- Physical SGL3 normal33 RAM build, session 6736219831313 at 0x05100000, signed in. Normal test-prompt mode is off. Orbit qaorbit8/history8; C qacnext7/history7; Rust qarustnext8/history5. Only disposable QA projects changed. Both installed Violet slots untouched; active A and both recorded successful/bootable.
+- Physical SGL3 normal34 RAM build, session 6769364698622 at 0x05100000, signed in. Normal test-prompt mode is off. Orbit qaorbit8/history8; C qacnext7/history7; Rust qarustnext8/history5. Only disposable QA projects changed. Both installed Violet slots untouched; active A and both recorded successful/bootable.
 - Parser, source ownership, Python Git, C and Rust integration committed locally through 10dd84b9. No merge/push. Native Tools package contains verified C/Rust assets, initially provisioned by Mac USB; generated app compile/package/install ran on phone.
 
 ## Active order
@@ -175,3 +175,9 @@ Current action: build-only artifact evidence is complete; all installation gates
 - Missing-module exact recovery verified physically: same qaorbit opens at8, one Home search result. Existing on-phone Native Audit reads3998B source SHA a13cc94c405f7f47c3e7517113fa1c7ef8fb36334e277649e341750ead22fdf5 matching the pre-test baseline. Neither edit nor restore used host build/package/install. Final signed-in Git readback confirms8 versions and no missing import; expected two versions only. Evidence signed-chat/missing-module.
 
 - Final missing-module test readback:8 Python Git versions (6baseline +1bad import +1exact restore), source missing import absent, count8 and pretest3998B hash restored. Phone normal33 atHome, signed-in, no pending action. Concrete remaining runtime-diagnostics gap: failed app silently returnsHome; module error was USB-observed and user-reported to chat, because no scoped runtime-log tool exists in the standalone API.
+
+- Small adjacent entry-point fix d9aa0d08: standalone now consumes the existing built-in .faceplate-ask draft and .faceplate-send immediate-send contract, using Composer’s existing reader. Requests remain queued while signed out/busy/approval pending/unsent draft; send precedence consumes both to avoid replay.303 Agent tests pass. Normal34 hardware build prepared, exact artifact preserved (bootSHA8bba502681f2deecf9bb4a5711d092dd5d909d4925c1316906dfc04940e81381), temporary boot underway for actual Home Ask QA. Store import/build remains absent; this is input routing only.
+
+- Normal34 Home Ask entry passes physically: stable HomeSearch QA question→AskViolet→exact draft in standalone→manual Send→fresh account/tool reply8 saved Git versions. This also verifies the failed-app edit/exact-restore history survived another temporary boot. Prior completed QA text restored, sign-in intact; no slot writes. ActualMissionsautoSend not intentionally invoked; ordering/busy/draftguard coveredhost. Evidence signed-chat/handoff.
+
+- Final normal34 post-handoff control: approved Open Orbit Counter reopened same restored app at8 with original controls/footer, then Home. No pending action, account retained, sourceSDK unchanged and both installed slots untouched. d9aa0d08 source +303 tests +actualHomehandoffclosed. Currentexactrecoverybuild/recovery-normal34. RemainingStore/workspace and runtimeerrorreader gaps documented, no broad contract changes made.
