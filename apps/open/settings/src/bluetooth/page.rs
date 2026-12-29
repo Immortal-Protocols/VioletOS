@@ -254,6 +254,41 @@ mod tests {
     }
 
     #[test]
+    fn studio_headphone_controls_use_host_audio_and_keep_confirmation() {
+        use std::io::{Seek, SeekFrom, Read};
+        let _held = look::hold_worn();
+        studio(false);
+        let path = std::env::temp_dir().join(format!("violet-headphone-ui-{}", std::process::id()));
+        let mut commands = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let mut app = App::new();
+        app.dev = Some(commands.try_clone().unwrap());
+        app.model.line("ready 00:00:46:76:63:01/p");
+        app.scan();
+        app.model.line("audio found a/p 42756473");
+        touch(&mut app, |a| matches!(a, Act::Pair(addr) if addr == "a/p"));
+        assert!(!app.model.active, "only a host reply confirms the destination");
+        app.model.line("audio bond a/p 42756473");
+        app.model.line("audio active a/p");
+        touch(&mut app, |a| matches!(a, Act::Open(addr) if addr == "a/p"));
+        assert_eq!(app.sheet().name, "Buds");
+        assert!(app.sheet().put.iter().enumerate().any(|(n, _)| app.sheet().act(n, 0) == Some(&Act::Disconnect)));
+        app.follow(Did::Act(Act::Output));
+        assert!(app.output.visible() && !app.at_top());
+        app.output.rise.set(0.);
+        touch(&mut app, |a| matches!(a, Act::AskForget(addr) if addr == "a/p"));
+        commands.seek(SeekFrom::Start(0)).unwrap();
+        let mut before = String::new(); commands.read_to_string(&mut before).unwrap();
+        assert!(!before.contains("forget"));
+        app.follow(Did::Yes);
+        commands.seek(SeekFrom::Start(0)).unwrap();
+        let mut after = String::new(); commands.read_to_string(&mut after).unwrap();
+        assert!(after.contains("audio connect a/p\n") && after.contains("audio forget a/p\n"));
+        assert!(!after.lines().any(|line| line == "pair a/p" || line == "forget a/p"));
+        drop(app); drop(commands); std::fs::remove_file(path).unwrap();
+        look::wear(look::Settings::default());
+    }
+
+    #[test]
     fn a_device_shows_what_it_is() {
         for (name, hid, is) in [("Magic Mouse", true, "mouse"), ("MX Keys", true, "keyboard"), ("AirPods Pro", false, "headphones"), ("Living room speaker", false, "loudspeaker"), ("Thermometer", false, "bluetooth")] {
             assert_eq!(sign(name, hid), Sign::Own(is), "{name}");

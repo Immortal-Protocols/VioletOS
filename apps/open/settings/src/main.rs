@@ -2059,6 +2059,13 @@ mod preview {
     /// speed is read from the touch's own times; caught on its way and let go still, it goes
     /// on to its place.
     #[test]
+    fn music_output_shortcut_uses_the_existing_bluetooth_launcher() {
+        assert_eq!(asked("output"), Some(Asked::Section(Section::Bluetooth, true)));
+        assert_eq!(asked("bluetooth"), Some(Asked::Section(Section::Bluetooth, false)));
+        assert_eq!(asked("output extra"), Some(Asked::Page("output extra".into())));
+    }
+
+    #[test]
     fn the_edge_drag_goes_as_far_as_the_finger_and_reads_the_touch_times() {
         use violet::{faceplate::SCALE, shop::turn::Edge};
         let mut e = Edge::down(10.0, 400.0, 0);

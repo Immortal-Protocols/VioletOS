@@ -4471,6 +4471,8 @@ mod tests {
 
     #[test]
     fn home_battery_shortcut_replaces_a_previous_page_and_accepts_only_the_fixed_name() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
         let mut menu = Menu::new();
         menu.open("display");
         // (what is asked for is read in `crate::asked`, and a page of the menu is opened by its name here)
