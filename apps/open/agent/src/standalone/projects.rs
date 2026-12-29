@@ -139,6 +139,10 @@ pub fn prepare_restore(name: &str, revision: &str) -> Result<InstallPlan> {
     Ok(plan)
 }
 impl InstallPlan {
+    fn checkpoint_before_replace(&self, repo: &Path, old: Option<&Project>) -> Result<Option<String>> {
+        super::history::checkpoint(repo, old.map(super::history::Snapshot::python).as_ref(), self.head.as_deref())
+    }
+
     fn validate(&self, current: Option<&Project>, head: Option<&str>) -> Result<()> {
         if current.map(fingerprint) != self.expected || head != self.head.as_deref() {
             return Err("Project changed. Prepare the install or restore again.");
@@ -374,6 +378,7 @@ pub fn install(plan: &InstallPlan) -> std::result::Result<(), String> {
     if exists && owned_project(&p.name).is_err() {
         return Err("Choose a new name to keep the original app intact.".into());
     }
+    let before = plan.checkpoint_before_replace(&repo, old.as_ref())?;
     let pending = Path::new(ROOT).join("pending");
     save_at(&pending, p).map_err(str::to_owned)?;
     let raw = p.bundle().map_err(str::to_owned)?;
@@ -385,9 +390,9 @@ pub fn install(plan: &InstallPlan) -> std::result::Result<(), String> {
         .map_err(|_| "App installed; source is preserved in pending recovery.")?;
     super::history::record(
         &repo,
-        old.as_ref().map(super::history::Snapshot::python).as_ref(),
+        None,
         &super::history::Snapshot::python(p),
-        plan.head.as_deref(),
+        before.as_deref(),
         plan.restored.as_deref(),
     )
     .map_err(|_| "App installed; Git history could not be saved. Keep the source and retry.")?;
@@ -433,6 +438,28 @@ mod tests {
     use super::*;
     fn project(name: &str) -> Project {
         Project::from_args(&json!({"name":name,"title":"Phone app","source":"#!/bin/python3\nimport violet\n","capabilities":[]})).unwrap()
+    }
+    #[test]
+    fn verified_python_install_survives_interrupted_final_history_save() {
+        crate::llm::test_owner();
+        let root = std::env::temp_dir().join(format!("violet-python-checkpoint-{}", secure::hex(&secure::random::<8>())));
+        let old = Project::from_args(&json!({"name":"counter","title":"Previous","source":"#!/bin/python3\nprint(7)\n","capabilities":[]})).unwrap();
+        let new = Project::from_args(&json!({"name":"counter","title":"Changed","source":"#!/bin/python3\nprint(8)\n","capabilities":[]})).unwrap();
+        let mut plan = InstallPlan { project: new.clone(), restored: None, expected: Some(fingerprint(&old)), head: None };
+        let before = plan.checkpoint_before_replace(&root, Some(&old)).unwrap();
+        assert_eq!(super::super::history::versions(&root, "counter").unwrap().as_array().unwrap().len(), 1);
+        // The payload replacement has succeeded, but the final ref cannot be saved.
+        fs::write(root.join("refs/heads/main.lock"), b"").unwrap();
+        assert!(super::super::history::record(&root, None, &super::super::history::Snapshot::python(&new), before.as_deref(), None).is_err());
+        assert_eq!(super::super::history::load(&root, before.as_deref().unwrap()).unwrap().source, old.source);
+        // An ordinary retry after startup recovery checkpoints the known previous
+        // version idempotently, including legacy Python bundles.
+        fs::remove_file(root.join("refs/heads/main.lock")).unwrap();
+        plan.head = before.clone();
+        assert_eq!(plan.checkpoint_before_replace(&root, Some(&old)).unwrap(), before);
+        super::super::history::record(&root, None, &super::super::history::Snapshot::python(&new), before.as_deref(), None).unwrap();
+        assert_eq!(super::super::history::versions(&root, "counter").unwrap().as_array().unwrap().len(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn bundle_is_the_shared_disk_format_and_keeps_exact_source() {
