@@ -13,8 +13,8 @@ Locate to resume positioning. Pan, double-tap to zoom and use the pen to
 change styles. Search uses loaded places. Choosing a destination can hand it
 to Compass. Compass cannot read the tile cache or use the network.
 
-VioletOS asks separately for network access when a built-in app declares both
-location and network capabilities. Maps checks the system answer before
+VioletOS treats location and network access as separate permissions.
+Maps checks the system network decision before
 contacting [OpenFreeMap](https://openfreemap.org/). Allowing access loads
 missing areas automatically. Denying it leaves installed maps and valid saved
 tiles available. Change the answer in Settings under Privacy.

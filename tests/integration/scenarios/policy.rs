@@ -199,6 +199,41 @@ fn image_apps_get_what_their_manifests_declare() {
 }
 
 #[test]
+fn maps_keeps_viewed_tiles_private_and_compass_has_no_network() {
+    // Exercise the prompt with automatic internet access turned off.
+    let mut w = World::boot(Image::new()
+        .file("/data/.auto-internet", b"off")
+        .app("maps", include_str!("../../../apps/open/maps/manifest.txt"))
+        .app("compass", include_str!("../../../apps/open/compass/manifest.txt")));
+    let maps = w.open_app("maps");
+    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
+    w.answer_prompt(false);
+    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    assert_eq!(w.rt.consent_set("maps", Cap::Net, "ask"), "ok\n");
+    assert_eq!(w.app(maps).sys("consent net"), "pending");
+    w.answer_prompt(true);
+    assert_eq!(w.app(maps).sys("consent net"), "allow");
+    let mut app = w.app(maps);
+    let fd = app.socket(AF_INET, SOCK_STREAM).unwrap();
+    app.close(fd).unwrap();
+    app.write_file("/data/maps.ofm-new", b"private tile").unwrap();
+    app.rename("/data/maps.ofm-new", "/data/maps.ofm0").unwrap();
+    app.write_file("/tmp/.faceplate-target", b"chosen point").unwrap();
+
+    // Revoking network access must leave previously viewed tiles usable.
+    assert_eq!(w.rt.consent_set("maps", Cap::Net, "deny"), "ok\n");
+    assert_eq!(w.app(maps).sys("consent net"), "deny");
+    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    assert_eq!(w.app(maps).read_file("/data/maps.ofm0").unwrap(), b"private tile");
+    w.front(None);
+    let compass = w.open_app("compass");
+    let mut dial = w.app(compass);
+    assert_eq!(dial.socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    assert!(HIDDEN.contains(&dial.read_file("/data/maps.ofm0").unwrap_err()));
+    assert_eq!(dial.read_file("/tmp/.faceplate-target").unwrap(), b"chosen point");
+}
+
+#[test]
 fn another_apps_program_started_by_an_app_is_not_that_app() {
     // policy.rs `exec_crosses`: Settings' program started by the probe runs
     // as the probe, with the minimal profile.
@@ -691,37 +726,4 @@ fn revoking_mic_consent_immediately_stops_capture_and_drops_background_reason() 
     assert_eq!(w.app(app).open("/dev/violet/mic", O_RDONLY), Err(EACCES));
     w.advance_secs(20);
     assert_eq!(w.state(app), State::Frozen, "revoked mic no longer holds background app alive");
-}
-
-#[test]
-fn maps_keeps_viewed_tiles_private_and_compass_has_no_network() {
-    let mut w = World::boot(Image::new()
-        .app("maps", include_str!("../../../apps/open/maps/manifest.txt"))
-        .app("compass", include_str!("../../../apps/open/compass/manifest.txt")));
-    let maps = w.open_app("maps");
-    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
-    w.answer_prompt(false);
-    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
-    assert_eq!(w.rt.consent_set("maps", Cap::Net, "ask"), "ok\n");
-    assert_eq!(w.app(maps).sys("consent net"), "pending");
-    w.answer_prompt(true);
-    assert_eq!(w.app(maps).sys("consent net"), "allow");
-    let mut app = w.app(maps);
-    let fd = app.socket(AF_INET, SOCK_STREAM).unwrap();
-    app.close(fd).unwrap();
-    app.write_file("/data/maps.ofm-new", b"private tile").unwrap();
-    app.rename("/data/maps.ofm-new", "/data/maps.ofm0").unwrap();
-    app.write_file("/tmp/.faceplate-target", b"chosen point").unwrap();
-
-    // Revoking network access must leave previously viewed tiles usable.
-    assert_eq!(w.rt.consent_set("maps", Cap::Net, "deny"), "ok\n");
-    assert_eq!(w.app(maps).sys("consent net"), "deny");
-    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
-    assert_eq!(w.app(maps).read_file("/data/maps.ofm0").unwrap(), b"private tile");
-    w.front(None);
-    let compass = w.open_app("compass");
-    let mut dial = w.app(compass);
-    assert_eq!(dial.socket(AF_INET, SOCK_STREAM), Err(EACCES));
-    assert!(HIDDEN.contains(&dial.read_file("/data/maps.ofm0").unwrap_err()));
-    assert_eq!(dial.read_file("/tmp/.faceplate-target").unwrap(), b"chosen point");
 }
