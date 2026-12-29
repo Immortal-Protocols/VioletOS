@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use violet::location::Point;
-use worker::Worker;
+use worker::{Task, Worker};
 
 #[cfg(test)]
 pub const DAM: Point = Point {
@@ -64,14 +64,22 @@ pub struct Frame {
 }
 pub enum Update {
     Base(Frame),
+    Margin(Arc<Ground>),
     Streets(Ground),
     Pins(Vec<Place>),
+}
+
+struct Prediction {
+    tiles: Vec<Tile>,
+    margin: mpsc::Receiver<Arc<Ground>>,
 }
 
 #[derive(Default)]
 pub struct Online {
     worker: Option<Worker>,
     view: Option<View>,
+    prediction: Option<Prediction>,
+    complete: bool,
     refresh: Option<Instant>,
     permission: Option<bool>,
     deferred: Option<Update>,
@@ -94,7 +102,7 @@ impl Online {
 
     pub fn cancel(&mut self) {
         if let Some(w) = &mut self.worker {
-            w.submit(None);
+            w.submit(Task::Clear);
         }
         *self = Self {
             worker: self.worker.take(),
@@ -107,7 +115,7 @@ impl Online {
         }
         if let Some(w) = &mut self.worker {
             self.waiting = true;
-            w.submit(Some(job))
+            w.submit(Task::View(job))
         } else {
             self.waiting = false;
             self.refresh = Some(Instant::now() + Duration::from_secs(60));
@@ -121,6 +129,7 @@ impl Online {
         style: usize,
         reuse: bool,
         corridor: Option<Camera>,
+        velocity: Option<(f32, f32)>,
     ) {
         // Only a local coverage miss reaches this path. Ask the system
         // before DNS or HTTP. Cached tiles remain usable after a denial.
@@ -152,8 +161,13 @@ impl Online {
                 && (corridor.is_none() || prev.corridor == corridor)
         }) && self.refresh.is_none_or(|t| t > Instant::now())
         {
+            if !self.waiting && self.complete && view.net && corridor.is_none() {
+                self.prefetch(view, cam, velocity);
+            }
             return;
         }
+        self.prediction = None;
+        self.complete = false;
         self.refresh = None;
         self.view = Some(view.clone());
         self.deferred = None;
@@ -164,7 +178,41 @@ impl Online {
             tones: Tones::drawn(super::sheets::STYLES[style].sheet.as_ref()),
         });
     }
+    // Only run after the visible map and annotations have been delivered.
+    // A turn or a real view change drops the private margin channel.
+    fn prefetch(&mut self, mut view: View, cam: Camera, velocity: Option<(f32, f32)>) {
+        let tiles =
+            velocity.map_or_else(Vec::new, |v| plan::ahead(view.origin, cam, &view.tiles, v));
+        if self.prediction.as_ref().map_or(&[][..], |p| &p.tiles[..]) == tiles {
+            return;
+        }
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
+        if tiles.is_empty() {
+            self.prediction = None;
+            worker.submit(Task::StopPrefetch);
+            return;
+        }
+        view.tiles.extend(&tiles);
+        let (send, margin) = mpsc::sync_channel(1);
+        self.prediction = Some(Prediction { tiles, margin });
+        let tones = Tones::drawn(super::sheets::STYLES[view.style].sheet.as_ref());
+        worker.submit(Task::Prefetch(
+            Job {
+                reuse: true,
+                view,
+                cam,
+                tones,
+            },
+            send,
+        ));
+    }
+
     pub fn poll(&mut self, budget: Budget) -> Option<Update> {
+        if let Some(prediction) = &self.prediction {
+            return prediction.margin.try_recv().ok().map(Update::Margin);
+        }
         let allow_overlays = budget != Budget::Paused;
         let update = if self.deferred.is_some() {
             if !allow_overlays {
@@ -186,6 +234,7 @@ impl Online {
         };
         if let Update::Base(f) = &update {
             if !f.preview {
+                self.complete = f.complete;
                 self.issue = f.issue;
                 self.refresh = f.refresh;
             }

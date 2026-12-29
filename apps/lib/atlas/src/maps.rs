@@ -534,7 +534,9 @@ impl Maps {
             (self.flight.is_some() && c.same_style(self.style)) || c.covers(&cam, self.style)
         });
         let corridor = self.flight.filter(|_| !self.tiles.as_ref().is_some_and(Cache::prepared)).map(|f| f.corridor());
-        self.online.update(origin, cam, self.style, reuse, corridor);
+        let velocity = self.touch.as_ref().filter(|_| self.dragging_map())
+            .and_then(|t| t.trail.speed(self.frame?));
+        self.online.update(origin, cam, self.style, reuse, corridor, velocity);
     }
 
     fn receive_tiles(&mut self) -> bool {
@@ -551,6 +553,9 @@ impl Maps {
         };
         let Some(update) = self.online.poll(budget) else { return false };
         let places = match update {
+            Update::Margin(ground) => {
+                return self.tiles.as_mut().is_some_and(|cache| cache.extend_margin(&self.ground, ground));
+            }
             Update::Base(mut frame) => {
                 if frame.preview && frame.cache.is_none() {
                     let target = self.flight.map_or_else(|| self.camera(), |f| f.end);
@@ -885,6 +890,7 @@ impl Maps {
                 && gy + radius > TOP && gy - radius < bottom;
             let mut label = prior.map_or_else(|| crate::transition::Blend::new(count, self.online.showing), |g| g.label);
             if visible || label.opacity() > 0. {
+                moving |= label.weight < 1.;
                 moving |= label.advance(count, if prior.is_some() { dt } else { 0. });
             }
             let mut centre = (0., 0.);

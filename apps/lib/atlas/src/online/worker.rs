@@ -11,28 +11,48 @@ use std::sync::{
     mpsc, Arc, Mutex,
 };
 
+pub(super) enum Task {
+    View(Job),
+    Prefetch(Job, mpsc::SyncSender<Arc<super::Ground>>),
+    StopPrefetch,
+    Clear,
+}
+
+enum Reply {
+    Visible(mpsc::SyncSender<Update>),
+    Margin(mpsc::SyncSender<Arc<super::Ground>>),
+}
+
+struct Work {
+    id: usize,
+    job: Job,
+    reply: Reply,
+}
+
 #[derive(Default)]
 struct Pending {
     clear: bool,
-    next: Option<(usize, Job, mpsc::SyncSender<Update>)>,
+    next: Option<Work>,
 }
 impl Pending {
     // Each view owns its reply channel. Dropping the previous receiver
     // discards queued results and unblocks a sender even if Maps never
     // polls again (focus loss, or a switch to an installed archive).
-    fn replace(&mut self, id: usize, task: Option<Job>) -> Option<mpsc::Receiver<Update>> {
-        match task {
-            None => {
-                self.clear = true;
+    fn replace(&mut self, id: usize, task: Task) -> Option<mpsc::Receiver<Update>> {
+        let (job, reply, receive) = match task {
+            Task::Clear | Task::StopPrefetch => {
+                self.clear |= matches!(task, Task::Clear);
                 self.next = None;
-                None
+                return None;
             }
-            Some(job) => {
+            Task::View(job) => {
                 let (send, receive) = mpsc::sync_channel(1);
-                self.next = Some((id, job, send));
-                Some(receive)
+                (job, Reply::Visible(send), Some(receive))
             }
-        }
+            Task::Prefetch(job, send) => (job, Reply::Margin(send), None),
+        };
+        self.next = Some(Work { id, job, reply });
+        receive
     }
 }
 
@@ -74,18 +94,30 @@ impl Worker {
                     if pending.clear {
                         mem = Memory::default();
                     }
-                    let Some((id, job, done)) = pending.next else {
+                    let Some(Work { id, job, reply }) = pending.next else {
                         continue;
                     };
                     let current = || seq.load(SeqCst) == id;
                     if current() {
+                        let wanted = |tile| latest.lock().unwrap().tiles.contains(&tile);
+                        let done = match reply {
+                            Reply::Visible(done) => done,
+                            Reply::Margin(send) => {
+                                // Only the final geometry can extend a raster margin.
+                                // Never send speculative frames, pins or search results.
+                                if let Some(frame) =
+                                    mem.stream(&mut source, job, &current, &wanted, &mut |_| {})
+                                {
+                                    if current() {
+                                        let _ = send.try_send(frame.ground);
+                                    }
+                                }
+                                continue;
+                            }
+                        };
                         let view = job.view.clone();
-                        let result = mem.stream(
-                            &mut source,
-                            job,
-                            &current,
-                            &|tile| latest.lock().unwrap().tiles.contains(&tile),
-                            &mut |frame| {
+                        let result =
+                            mem.stream(&mut source, job, &current, &wanted, &mut |frame| {
                                 if current() {
                                     // Never drop the first cache. Later previews are cumulative.
                                     if frame.cache.is_some() {
@@ -94,8 +126,7 @@ impl Worker {
                                         let _ = done.try_send(Update::Base(frame));
                                     }
                                 }
-                            },
-                        );
+                            });
                         if let Some(frame) = result.filter(|_| current()) {
                             if done.send(Update::Base(frame)).is_err() {
                                 continue;
@@ -129,9 +160,12 @@ impl Worker {
         result
     }
 
-    pub(super) fn submit(&mut self, task: Option<Job>) {
+    pub(super) fn submit(&mut self, task: Task) {
+        debug_assert!(
+            self.receive.is_none() || !matches!(task, Task::Prefetch(..) | Task::StopPrefetch)
+        );
         let tiles = match &task {
-            Some(job) if job.view.net => {
+            Task::View(job) | Task::Prefetch(job, _) if job.view.net => {
                 let mut v = job.view.tiles.clone();
                 v.extend(supporting(
                     &v,
@@ -170,8 +204,8 @@ mod tests {
         online::{View, DAM},
     };
 
-    fn task() -> Option<Job> {
-        Some(Job {
+    fn task() -> Task {
+        Task::View(Job {
             reuse: false,
             view: View {
                 corridor: None,
@@ -190,12 +224,36 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_has_no_ui_channel_and_stopping_preserves_decoded_tiles() {
+        let _lock = crate::worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+        let (mut worker, _jobs) = Worker::channels();
+        let Task::View(mut job) = task() else {
+            unreachable!()
+        };
+        job.view.net = true;
+        job.view.tiles = vec![crate::vector::Tile(14, 8416, 5384)];
+        let (send, receive) = mpsc::sync_channel(1);
+        worker.submit(Task::Prefetch(job, send));
+        assert!(worker.receive.is_none());
+        assert!(!worker.wanted.lock().unwrap().tiles.is_empty());
+        worker.submit(Task::StopPrefetch);
+        assert!(matches!(
+            receive.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(worker.wanted.lock().unwrap().tiles.is_empty());
+        let slot = worker.pending.lock().unwrap();
+        assert!(!slot.clear && slot.next.is_none());
+    }
+
+    #[test]
     fn cancellation_survives_coalescing_and_only_the_latest_view_can_reply() {
         let _lock = crate::worn();
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
         let mut slot = Pending::default();
         let _first = slot.replace(1, task());
-        assert!(slot.replace(2, None).is_none());
+        assert!(slot.replace(2, Task::Clear).is_none());
         let third = slot.replace(3, task()).unwrap();
         let fourth = slot.replace(4, task()).unwrap();
         assert!(slot.clear);
@@ -203,7 +261,10 @@ mod tests {
             third.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
-        let (id, _, reply) = slot.next.take().unwrap();
+        let Work { id, reply, .. } = slot.next.take().unwrap();
+        let Reply::Visible(reply) = reply else {
+            unreachable!()
+        };
         assert_eq!(id, 4);
         assert!(reply.send(Update::Pins(vec![])).is_ok());
         assert!(matches!(fourth.try_recv(), Ok(Update::Pins(_))));
@@ -216,14 +277,17 @@ mod tests {
         let (mut worker, jobs) = Worker::channels();
         worker.submit(task());
         jobs.try_recv().unwrap();
-        let (_, _, sender) = worker.pending.lock().unwrap().next.take().unwrap();
+        let work = worker.pending.lock().unwrap().next.take().unwrap();
+        let Reply::Visible(sender) = work.reply else {
+            unreachable!()
+        };
         assert!(sender.send(Update::Streets(Default::default())).is_ok());
         let (finished, result) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             let closed = sender.send(Update::Pins(vec![])).is_err();
             finished.send(closed).unwrap();
         });
-        worker.submit(None);
+        worker.submit(Task::Clear);
         assert!(worker.receive.is_none());
         assert!(result
             .recv_timeout(std::time::Duration::from_secs(2))

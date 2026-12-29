@@ -295,6 +295,21 @@ impl Cache {
         dirty
     }
 
+    /// Prime the existing border cells only if the visible scene is intact.
+    /// Pointer identity also rejects a re-decode from a different revision.
+    /// Keep the wide backdrop and the active search area unchanged.
+    pub fn extend_margin(&mut self, visible: &Ground, next: Arc<Ground>) -> bool {
+        if visible.parts.is_empty() || next.parts.len() <= visible.parts.len()
+            || !visible.parts.iter().all(|(area, part)| {
+                next.parts.iter().any(|(b, other)| b == area && Arc::ptr_eq(part, other))
+            })
+        {
+            return false;
+        }
+        self.latest = next;
+        true
+    }
+
     /// Keep the front grid visible while the worker fills changed cells.
     /// Multiple arrivals during a paint collapse into one new request.
     pub fn revise(&mut self, ground: &Arc<Ground>) {
@@ -589,6 +604,24 @@ mod tests {
             assert!(Instant::now() < until, "no tile reply");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn prefetch_can_only_extend_the_active_geometry() {
+        let _look = crate::worn();
+        let bounds = [-1000., -1000., 1000., 1000.];
+        let left = (bounds, Arc::new(Ground::default()));
+        let right = ([1000., -1000., 3000., 1000.], Arc::new(Ground::default()));
+        let scene = |parts| Arc::new(Ground { parts, ..Ground::default() });
+        let original = scene(vec![left.clone()]);
+        let cam = Camera { x: 0., y: 0., z: 0.5 };
+        let mut cache = Cache::new(&original, &Tones::now(), &cam, (0.,0.,1000.)).unwrap();
+        let changed = scene(vec![(bounds, Arc::new(Ground::default())), right.clone()]);
+        assert!(!cache.extend_margin(&original, changed));
+        assert!(Arc::ptr_eq(&cache.latest, &original));
+        let more = scene(vec![left, right]);
+        assert!(cache.extend_margin(&original, more.clone()));
+        assert!(Arc::ptr_eq(&cache.latest, &more));
     }
 
     #[test]

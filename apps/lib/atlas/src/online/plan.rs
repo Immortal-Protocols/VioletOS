@@ -1,4 +1,54 @@
 use super::{vector, Camera, Point, Tile};
+/// Predict a short strip at the leading edge. Input is finger velocity in
+/// logical pixels per second. Screen Y grows south, world Y grows north.
+/// Never turn a fast flick into a long corridor of detail downloads.
+pub(super) fn ahead(
+    origin: Point,
+    cam: Camera,
+    visible: &[Tile],
+    velocity: (f32, f32),
+) -> Vec<Tile> {
+    let (dx, dy) = velocity;
+    let speed = dx.hypot(dy);
+    if speed < 80. || !speed.is_finite() || visible.is_empty() {
+        return Vec::new();
+    }
+    let seconds = 0.6_f32.min(240. / speed);
+    let future = Camera {
+        x: cam.x - f64::from(dx * seconds) / cam.z,
+        y: cam.y + f64::from(dy * seconds) / cam.z,
+        ..cam
+    };
+    let mut extra: Vec<_> = vector::visible(origin, future)
+        .into_iter()
+        .filter(|t| t.0 == visible[0].0 && !visible.contains(t))
+        .take(3)
+        .collect();
+    extra.sort();
+    extra
+}
+
+#[test]
+fn dam_pan_warms_the_next_column_and_parent_before_crossing() {
+    use super::DAM;
+    let cam = Camera {
+        x: 700.,
+        y: 0.,
+        z: 0.24,
+    };
+    let visible = vector::visible(DAM, cam);
+    assert!(visible.iter().all(|t| t.1 < 8416));
+    let extra = ahead(DAM, cam, &visible, (-400., 0.));
+    assert!(!extra.is_empty() && extra.len() <= 3);
+    assert!(extra.iter().all(|t| t.1 == 8416));
+    assert!(overview(&extra).contains(&Tile(11, 1052, 673)));
+    assert!(ahead(DAM, cam, &visible, (3., -4.)).is_empty());
+    assert!(ahead(DAM, cam, &visible, (400., 0.))
+        .iter()
+        .all(|t| t.1 < 8416));
+    assert!(ahead(DAM, cam, &visible, (5000., 5000.)).len() <= 3);
+}
+
 // A single source generation owns both arrival and corridor. Do not
 // cancel the arrival downloads as the camera passes intermediate scales.
 pub(super) fn supporting(
