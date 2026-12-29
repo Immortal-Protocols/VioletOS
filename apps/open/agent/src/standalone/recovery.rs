@@ -134,7 +134,7 @@ fn owns(root: &Path, name: &str) -> Result<()> {
             continue;
         }
         ancestors(&dir)?;
-        let v: Value = serde_json::from_slice(&file(&path, 16 << 20)?)
+        let v: Value = serde_json::from_slice(&file(&path, violet_native_build::MAX_REQUEST as u64)?)
             .map_err(|_| "Invalid project recovery record.")?;
         let meta = if pending {
             if v["format"] != 1 {
@@ -255,6 +255,10 @@ mod tests {
     #[test]
     fn empty_lock_recovers_only_known_project_and_retry_does_not_duplicate() {
         let (root, repo, a) = setup();
+        fs::create_dir_all(repo.join("refs/heads")).unwrap();
+        fs::write(repo.join("refs/heads/main.lock"), b"").unwrap();
+        run_one(&root).unwrap(); // death immediately after acquiring the first ref
+        assert!(!repo.join("refs/heads/main.lock").exists());
         let first = history::record(&repo, None, &a, None, None).unwrap();
         let lock = repo.join("refs/heads/main.lock");
         fs::write(&lock, b"").unwrap();
