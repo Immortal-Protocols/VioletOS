@@ -12,9 +12,10 @@ Over the keys stand up to three words. The keyboard completes the word one is wr
 - With the caret in the middle of a word it keeps still.
 - **Liquid words** (`fp.words` = `liquid`, from the OS Store; off as the phone comes): the tray's upper edge sinks round the word a space would write, and what comes down there is the page: it has the colour of what is right over the keyboard, white on white, black on black
   ([liquid.rs](../apps/lib/violet/src/keyboard/liquid.rs)). That is the tone most of a band 2 to 20 pixels over the tray has, so text that scrolls by there does not change it; of a picture it is the average. As the page changes it follows in 0.2 s. One sees
-  where it ends by the tray round it and by nothing else (on a page as grey as the tray it is 18 of 255 apart from that). Its word is in the tray's ink, or in black or white where that would be less than 4.5 to 1; a letter half on it has both. It comes for a
-  correction that stays for 1.6 times as long as a letter takes whoever types (0.16 to 0.32 s), or that is still right with the next letter, and goes 0.12 s after there is none. A finger on another word calls it there at once. At the space, or a
-  tap, it goes back into the edge, the word goes up with it, and the next words begin when that is gone. At rest nothing is drawn.
+  where it ends by the tray round it and by nothing else (on a page as grey as the tray it is 18 of 255 apart from that). Its word is in the tray's ink, or in black or white where that would be less than 4.5 to 1; a letter half on it has both. Whoever types on
+  does not see it: it comes as soon as somebody hesitates, after twice the time a letter takes them (0.20 to 0.40 s). **It comes down in the shape it has, and only its depth grows**, in one movement; it stands there while other words come under it, carried by its
+  word as the letters are (0.30 s), and one that is shorter by less than 14 points at each side changes nothing. (In version 27 it spread out as a low wave and drew together again, every time.) It goes when nothing has been meant for nine tenths of that time. A
+  finger on another word calls it there at once, and there it runs along the edge as a wave. At the space, or a tap, it goes back into the edge, the word goes up with it, and the next words begin when that is gone. At rest nothing is drawn.
 
 ## Languages
 
@@ -33,7 +34,15 @@ A letter that is held for 0.42 s offers its marked ones, the language's own firs
 
 Both open the same card ([menu.rs](../apps/lib/violet/src/faceplate/menu.rs), what stands in it: [choose.rs](../apps/lib/violet/src/keyboard/choose.rs)). A finger rests on the sign, slides to a row and lets go there; or it taps the sign, and then a row. The globe has the languages, the emoji and the way to Settings' page "Languages"; the keyboard sign has the keyboards on this phone and the way to "Keyboard".
 
+The card comes out of its sign as a drop and goes back into it ([pours.rs](../apps/lib/violet/src/faceplate/pours.rs)): place, size and corner on one spring, what is written carried on it, so it can be turned round anywhere on its way. The sign stands still in every picture. Every menu that comes out of a key uses that (the OS Store's foot, Recorder's "…"). The card ends where the keys end. A key of which less than a letter's width would look out beside it goes as the card gets over it; one that looks out by more stays and is covered (`Menu::spares`).
+
 `fp.boards` says which keyboards were got ([boards.rs](../apps/lib/violet/src/keyboard/boards.rs)): the OS Store writes one down when it puts it on, and strikes it out when it takes it off or the change is taken back. One that rests has "Use" and "Remove" on its page in the store. A new keyboard is a `Board` in [keyboard.rs](../apps/lib/violet/src/keyboard.rs), a value of `keyboard` in [look.rs](../apps/lib/violet/src/faceplate/look.rs), a line in `boards::KEYS`, and an entry with its picture in [ships.rs](../apps/open/osstore/src/ships.rs); tests ask for all four.
+
+## The held space bar
+
+After 0.35 s the letters are gone from the keys and the finger leads the caret: one to one for the first 36 points, then 1.8 times as far, over lines too. Between two letters it stands where the finger has it; a pale one stands at the letter it would fall to, the magnifier over it, and each letter is felt. Let go, it falls there. Nothing is typed.
+
+The law is in [take.rs](../apps/lib/violet/src/select/take.rs), the magnifier in [loupe.rs](../apps/lib/violet/src/faceplate/loupe.rs). An application gets all of it with a keyboard that is `leading()` and a [`Field`](../apps/lib/violet/src/select/field.rs) that it steps in its loop (`step`), waits for (`wait`) and draws around what it writes (`around`). A loop that leaves one of them out has a space bar that does nothing: until 28 December that was Notes. The browser has no caret one can move yet.
 
 ## Where it does what
 

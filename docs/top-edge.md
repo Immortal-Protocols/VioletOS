@@ -38,7 +38,7 @@ top::say("built", &Say::note("Tide Table is ready", "Built in 3 minutes").sign("
 top::say("gone", &Say::note("Tide Table", "Deleted").undo("Undo", 6));        // for six seconds it can be taken back; nothing counts down
 top::say("work", &Say::note("Tide Table", "Violet makes it").share(45, "Tide Table")
     .steps(&[("Reading how tides are told", Step::Done), ("Drawing the curve", Step::Now), ("Trying it", Step::Next)]));
-top::say("agent", &Say::looks("Looking"));                                    // the page goes softly out of focus and back, once in that talk
+top::say("agent", &Say::looks("Looking"));                                    // the page gets darker and is as light as before, once in that talk
 top::say("agent", &Say::taps("Tapping Send", 300, 640));                      // a soft round mark lies there; then "landed" is answered
 top::hush("agent");
 ```
@@ -52,11 +52,11 @@ back (touched, or pulled out again): so `away` comes only once that is over, or 
 
 ## At the foot
 
-Violet may sit at the foot of Home (`fp.violet` = `thumb`, from the OS Store): a black drop with her ring in it. It is the same layer, so the system lays what
+Violet may sit at the foot of Home (`fp.violet` = `thumb`, from the OS Store): a black drop with her ring in it. So she does for whoever has chosen what that button is (`fp.button` other than `plain`; look.rs `violet_stands`). It is the same layer, so the system lays what
 the edge draws at the foot of the glass too. Home says whether there is room for her, `top foot 1` or `top foot 0`: with a search open, tiles being moved or a
 question over them there is none ([sits.rs](../apps/open/home/src/sits.rs)). Nobody else may say it, and in an application there is nothing at the foot.
 
-Or nothing sits there, and a finger pulls her up (`fp.violet` = `below`, "From below"): on Home the lowest 24 points of the glass are the edge's then, from side to side. The black comes up out of the glass's lower edge with the finger, which is in
+Or nothing sits there, and a finger pulls her up (`fp.violet` = `below`, "From below", and no button chosen): on Home the lowest 24 points of the glass are the edge's then, from side to side. The black comes up out of the glass's lower edge with the finger, which is in
 its tip all the way; 88 points up it lets go of the glass, and is her body with the four in it. Let go too soon it sinks back. A finger that only touched there was Home's, and the edge gives it back (`top gives X Y`). In an application the
 foot stays the way Home, from the moment it is in front: that is the system's to see to, not the edge's (`Place::owns`).
 
@@ -100,7 +100,7 @@ An application in another language writes the same line to the system: `top live
 | the control center | [panel.rs](../apps/open/topedge/src/panel.rs) |
 | what can stand in it, and that one puts it together another way (`fp.controls`) | [controls.rs](../apps/open/topedge/src/controls.rs), [arrange.rs](../apps/open/topedge/src/arrange.rs), [gallery.rs](../apps/open/topedge/src/gallery.rs) |
 | the phone is switched off, or starts again (`power off`, `power reboot`) | [power.rs](../apps/open/topedge/src/power.rs) |
-| looking and touching: a very soft blur over the page, a soft round mark | [see.rs](../apps/open/topedge/src/see.rs) says where, [fog.rs](../runtime/open/fog.rs) lays the blur |
+| the page behind: darker by one shade for whatever somebody opens over it and for a question that has to be answered first (what comes by itself changes nothing of it), or out of focus under a grey veil (`fp.behind`); looking, and a soft round mark where she touches | [afar.rs](../apps/lib/violet/src/faceplate/afar.rs) says how dark, [see.rs](../apps/open/topedge/src/see.rs) how far out of focus, [fog.rs](../runtime/open/fog.rs) lays that |
 | the greys, how a key answers the finger, words that come one by one | `dark`, `touch` and `words` in [apps/lib/violet/src/faceplate](../apps/lib/violet/src/faceplate) |
 
 Pictures of every case, over a light and a dark page, come out of its own tests:

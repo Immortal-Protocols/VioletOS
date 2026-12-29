@@ -1,6 +1,6 @@
 # OS Store and App Store: the design
 
-Status: versions 8 to 23 (24 to 27 December 2026) are built for Violet OS; every number in bold is what a phone shows. How it works: [docs/os-store.md](../../os-store.md), the
+Status: versions 8 to 28 (24 to 29 December 2026) are built for Violet OS; every number in bold is what a phone shows. What versions 24 to 28 (numbers 860 to 1081) are is in [v24](v24.md), [v25](v25.md), [v26](v26.md), [v27](v27.md) and [v28](v28.md), each with a table or list of its numbers; the next free one is 1082. How it works: [docs/os-store.md](../../os-store.md), the
 top edge: [apps/open/topedge](../../../apps/open/topedge/README.md), the agent: [docs/agent-protocol.md](../../agent-protocol.md).
 What the owner chose and turned down: [settled.md](settled.md).
 
