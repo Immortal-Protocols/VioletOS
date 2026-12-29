@@ -3769,7 +3769,8 @@ static void display_canvas(void) {
   enum { BITS = 20, TYPE = seL4_ARM_SectionObject };
 #endif
   enum { VA = 0x03000000, BYTES = 720 * 1600 * 4 };
-  if (boot->empty.end - next_slot < (BYTES + (1u << BITS) - 1) >> BITS) return;
+  enum { FRAMES = (BYTES + (1u << BITS) - 1) >> BITS };
+  if (next_slot >= boot->empty.end || boot->empty.end - next_slot < FRAMES) return;
   for (unsigned off = 0; off < BYTES; off += 1u << BITS) {
     seL4_CPtr frame = spare_ram(TYPE, BITS);
     if (!frame || seL4_ARM_Page_Map(frame, d->pd, VA + off, seL4_AllRights,

@@ -4,7 +4,7 @@
  * Source SHA-256 provenance:
  *   platform/sel4/include/tasks.h: 6c7ce9960e3d69f2
  *   platform/sel4/include/timekeeper.h: 529a96074339f70e
- *   system/supervisor/supervisor.c: ce049e7fbadd372e
+ *   system/supervisor/supervisor.c: 3e9a1c84adc2e85a
  *   system/supervisor/timekeeper_thread.h: 875b5ef3c1668791
  *   targets/moto-g-play-2024/fogona_supervisor.h: f930864f100a5515
  *   targets/moto-g-play-2024/gpu_handoff.h: 9b0e1ae82f28d33d
