@@ -26,7 +26,9 @@ class Shipped(unittest.TestCase):
         now_level, now = abi.current()
         wrong = abi.differences(now_level, now, *abi.recorded(abi.LEVELS.read_text()))
         self.assertEqual(wrong, [], "raise API_LEVEL in runtime/open/abi.rs, then python3 tools/abi_snapshot.py --update")
-        self.assertGreater(len(now), 60)
+        self.assertGreater(len(now), 230)
+        for kind in ("const ", "struct ", "device ", "call ", "sys "):
+            self.assertTrue(any(item.startswith(kind) for item in now), kind)
 
 
 class Rules(unittest.TestCase):
@@ -66,6 +68,39 @@ class Rules(unittest.TestCase):
             record = abi.update(*self.now(raised), RECORD, breaking=True)
             self.assertIn("\nlevel 2\nremoved ", record)
             self.assertEqual(self.wrong(raised, record), [])
+
+    def test_system_calls_are_read_from_the_table(self):
+        table = '''    Call { name: "getcwd", aarch64: 17, aarch32_name: "getcwd", aarch32: 183, layout: Layout::Same },
+    Call { name: "fcntl", aarch64: 25, aarch32_name: "fcntl64", aarch32: 221, layout: Layout::Words },'''
+        self.assertEqual(abi.calls(table), {"call getcwd = 17", "call fcntl = 25"})
+        # A call taken out of the table, or renumbered, is a removal.
+        record = abi.update(1, abi.calls(table), "")
+        for changed in (table.splitlines()[0], table.replace("aarch64: 25", "aarch64: 26")):
+            wrong = abi.differences(1, abi.calls(changed), *abi.recorded(record))
+            self.assertIn("removed or changed (only a breaking release may): call fcntl = 25", wrong)
+
+    def test_public_commands_must_still_be_answered(self):
+        source = 'pub const SYS_COMMANDS: &[&str] = &[\n    "api", "home", "top",\n];\n'
+        device = '''    pub fn system(&mut self, i: usize, line: &str) -> String {
+        match words.next() {
+            Some("home") => {
+                match words.next() {
+                    Some("search") => {}
+                }
+            }
+            Some(verb @ ("api" | "top")) => x,
+            Some("power") if y => z,
+            _ => e,
+        }
+    }
+'''
+        self.assertEqual(abi.answered(device), {"home", "api", "top", "power"})
+        self.assertEqual(abi.commands(source, device), {"sys api", "sys home", "sys top"})
+        self.assertEqual(abi.items("pub const API_LEVEL: u32 = 1;\n" + source), set(), "the list is recorded word by word")
+        with self.assertRaises(ValueError):
+            abi.commands(source, device.replace('"api" | "top"', '"api"'))
+        with self.assertRaises(ValueError):
+            abi.commands(source.replace('"home"', '"search"'), device)
 
     def test_the_record_is_in_order(self):
         with self.assertRaises(ValueError):
