@@ -97,11 +97,23 @@ fn load(root: &Path) -> Result<Synth> {
         .build()
         .map_err(|_| FAILED)
 }
+fn prime(synth: &Synth) -> Result<()> {
+    // Prime the voice prompt before the reply arrives. Synth caches the
+    // conditioning, but each later stream still gets its full text budget.
+    // Do not speak partial, unconfirmed text or retain the scratch session.
+    drop(
+        synth
+            .session_default(&Default::default())
+            .map_err(|_| FAILED)?,
+    );
+    Ok(())
+}
 fn cached(cache: &OnceLock<Result<Synth>>) -> Result<&Synth> {
     cache
         .get_or_init(|| {
             let start = Instant::now();
             let synth = load(Path::new(ROOT))?;
+            prime(&synth)?;
             println!("agent: phonon loaded in {} ms", start.elapsed().as_millis());
             Ok(synth)
         })
@@ -208,12 +220,22 @@ mod tests {
     fn zoey() {
         let dir = std::env::var("VIOLET_ZOEY").unwrap();
         let synth = load(Path::new(&dir)).unwrap();
-        let stream = synth.stream("Hello from Violet.").unwrap();
+        let line = "Hello from Violet.";
+        let expected = synth.say(line).unwrap();
+        drop(synth);
+        let synth = load(Path::new(&dir)).unwrap();
+        prime(&synth).unwrap();
+        let stream = synth.stream(line).unwrap();
         assert_eq!(stream.sample_rate(), 24000);
         let pcm = stream
             .map(|part| part.unwrap())
             .flatten()
             .collect::<Vec<_>>();
+        assert_eq!(expected.len(), pcm.len());
+        assert!(pcm
+            .iter()
+            .zip(expected)
+            .all(|(got, want)| (got - want).abs() < 0.0001));
         assert!(
             pcm.len() > 12000
                 && pcm.iter().all(|v| v.is_finite())
