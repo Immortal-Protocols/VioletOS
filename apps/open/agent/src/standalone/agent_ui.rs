@@ -36,7 +36,7 @@ impl Phone {
     }
     pub(crate) fn close(&mut self) {
         #[cfg(feature = "phone-voice")]
-        { self.speech.take(); self.playback.stop(); }
+        { self.speech.take(); self.playback.close(); }
         self.service.take();
     }
 }
@@ -79,6 +79,10 @@ impl Agent {
             Activity::Listening
         };
         self.composer.message = page.notice.into();
+        #[cfg(feature = "phone-voice")]
+        if page.notice.is_empty() && phone.playback.active() {
+            self.composer.message = "Voice reply…".into();
+        }
         if let Some(service) = &phone.service {
             service.available(page.account.is_some() && page.busy != Busy::Logout);
         }
@@ -95,6 +99,7 @@ impl Agent {
             match speech::Turn::start() {
                 Ok(turn) => {
                     phone.speech = Some(turn);
+                    phone.playback.warm();
                     self.composer.message = "Listening… Release to send.".into();
                 }
                 Err(e) => self.composer.message = e.into(),
@@ -112,7 +117,8 @@ impl Agent {
     #[cfg(feature = "phone-voice")]
     pub(crate) fn cancel_phone_mic(&mut self) {
         let Some(p) = self.phone.as_mut() else { return };
-        p.playback.stop();
+        if p.playback.active() { self.composer.message = p.page.notice.into(); }
+        p.playback.close();
         if p.speech.take().is_some() {
             self.composer.message = "Recording cancelled.".into();
             self.dirty = true;
@@ -145,8 +151,8 @@ impl Agent {
         let phone = self.phone.as_mut().unwrap();
         let mut changed = false;
         #[cfg(feature = "phone-voice")]
-        if let Some(Err(e)) = phone.playback.poll() {
-            phone.page.notice = e;
+        if let Some(result) = phone.playback.poll() {
+            if let Err(e) = result { phone.page.notice = e; }
             changed = true;
         }
         while let Ok(event) = phone.rx.try_recv() {
@@ -214,7 +220,10 @@ impl Agent {
             return;
         }
         #[cfg(feature = "phone-voice")]
-        if let Some(p) = self.phone.as_mut() { p.playback.stop(); }
+        if let Some(p) = self.phone.as_mut() {
+            if p.playback.active() { self.composer.message = p.page.notice.into(); }
+            p.playback.stop();
+        }
         match id {
             "phone" | "mac" => self.change_route = true,
             "account" => {

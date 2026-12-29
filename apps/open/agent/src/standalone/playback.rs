@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, OnceLock,
     },
     time::Instant,
 };
@@ -16,9 +16,32 @@ const ROOT: &str = "/apps/agent-zoey";
 #[derive(Default)]
 pub(super) struct Playback {
     pub(super) waiting: Option<Ticket>,
+    cache: Arc<OnceLock<Result<Synth>>>,
     active: Option<(Arc<AtomicBool>, mpsc::Receiver<Result<()>>)>,
 }
 impl Playback {
+    // Overlap the cold load with recording. The worker and the UI share only
+    // the cache handle, so focus loss never waits for a disk read or inference.
+    pub(super) fn warm(&mut self) {
+        match self.cache.get() {
+            Some(Ok(_)) => return,
+            Some(Err(_)) => self.cache = Arc::default(),
+            None => {}
+        }
+        let cache = self.cache.clone();
+        let _ = std::thread::Builder::new()
+            .name("zoey-load".into())
+            .spawn(move || {
+                cached(&cache).ok();
+            });
+    }
+    pub(super) fn close(&mut self) {
+        self.stop();
+        self.cache = Arc::default();
+    }
+    pub(super) fn active(&self) -> bool {
+        self.active.is_some()
+    }
     pub(super) fn stop(&mut self) {
         self.waiting = None;
         if let Some((cancel, _)) = self.active.take() {
@@ -36,11 +59,12 @@ impl Playback {
         self.stop();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
+        let cache = self.cache.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("phonon".into())
             .spawn(move || {
-                let _ = tx.send(speak(&text, &stopped));
+                let _ = tx.send(cached(&cache).and_then(|synth| speak(synth, &text, &stopped)));
             })
             .map_err(|_| FAILED)?;
         self.active = Some((cancel, rx));
@@ -68,13 +92,47 @@ fn load(root: &Path) -> Result<Synth> {
         .tokenizer_file(root.join("tokenizer.json"))
         .add_voice("zoey", root.join("zoey.safetensors"))
         .voice("zoey")
-        .inline_decode(true)
+        .quant(ptts::synth::Quant::Q80)
+        .quantize_mimi(true)
         .build()
         .map_err(|_| FAILED)
 }
-fn speak(text: &str, stopped: &AtomicBool) -> Result<()> {
+fn cached(cache: &OnceLock<Result<Synth>>) -> Result<&Synth> {
+    cache
+        .get_or_init(|| {
+            let start = Instant::now();
+            let synth = load(Path::new(ROOT))?;
+            println!("agent: phonon loaded in {} ms", start.elapsed().as_millis());
+            Ok(synth)
+        })
+        .as_ref()
+        .map_err(|e| *e)
+}
+
+// On Fogona, each 80 ms of audio takes over 160 ms to produce. Keep the
+// speaker closed until every sample is ready. Bound the extra PCM to 14 MiB.
+fn buffer(
+    blocks: impl Iterator<Item = Result<Vec<f32>>>,
+    stopped: &AtomicBool,
+) -> Result<Vec<i16>> {
+    let mut pcm = Vec::new();
+    for block in blocks {
+        if stopped.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        let samples = block?;
+        if samples.len() > 24_000 * 300 - pcm.len() {
+            return Err(FAILED);
+        }
+        pcm.extend(samples.iter().map(|v| (v * 32767.) as i16));
+    }
+    if pcm.is_empty() {
+        return Err(FAILED);
+    }
+    Ok(pcm)
+}
+fn speak(synth: &Synth, text: &str, stopped: &AtomicBool) -> Result<()> {
     let start = Instant::now();
-    let synth = load(Path::new(ROOT))?;
     if stopped.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -82,34 +140,53 @@ fn speak(text: &str, stopped: &AtomicBool) -> Result<()> {
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
-    let mut out = None;
-    let mut last = 0;
-    for block in stream {
-        if stopped.load(Ordering::Acquire) {
-            break;
-        }
-        let samples = block.map_err(|_| FAILED)?;
-        if out.is_none() {
-            out = Some(crate::voice::open_audio().ok_or(FAILED)?);
-            println!(
-                "agent: phonon first audio {} ms",
-                start.elapsed().as_millis()
-            );
-        }
-        for chunk in samples.chunks(480) {
-            if stopped.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let pcm: Vec<_> = chunk.iter().map(|v| (v * 32767.) as i16).collect();
-            let data = crate::voice::upsample(&pcm, &mut last);
-            out.as_mut().unwrap().write_all(&data).map_err(|_| FAILED)?;
-        }
+    let pcm = buffer(stream.map(|part| part.map_err(|_| FAILED)), stopped)?;
+    if stopped.load(Ordering::Acquire) {
+        return Ok(());
     }
+    println!(
+        "agent: phonon generated {} ms in {} ms",
+        pcm.len() / 24,
+        start.elapsed().as_millis()
+    );
+    let mut out = crate::voice::open_audio().ok_or(FAILED)?;
+    let playing = Instant::now();
+    let mut last = 0;
+    for chunk in pcm.chunks(480) {
+        if stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let data = crate::voice::upsample(chunk, &mut last);
+        out.write_all(&data).map_err(|_| FAILED)?;
+    }
+    println!(
+        "agent: phonon output written in {} ms",
+        playing.elapsed().as_millis()
+    );
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_requires_a_complete_uncancelled_buffer() {
+        let stop = AtomicBool::new(false);
+        let sample = || Ok(vec![0., 1., -1.]);
+        let pcm = buffer([sample(), sample()].into_iter(), &stop).unwrap();
+        assert_eq!(pcm, [0, 32767, -32767, 0, 32767, -32767]);
+        assert!(buffer([sample(), Err(FAILED)].into_iter(), &stop).is_err());
+        let cancelled = [sample(), sample()]
+            .into_iter()
+            .enumerate()
+            .map(|(index, part)| {
+                if index == 1 {
+                    stop.store(true, Ordering::Release);
+                }
+                part
+            });
+        assert!(buffer(cancelled, &stop).unwrap().is_empty());
+    }
+
     #[test]
     fn only_the_exact_voice_turn_can_play_once() {
         let mut state = Playback::default();

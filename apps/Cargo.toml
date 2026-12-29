@@ -73,3 +73,15 @@ opt-level = 3
 
 [profile.release.package.xn]
 opt-level = 3
+
+[profile.release.package.xn-gemm]
+opt-level = 3
+
+[profile.release.package.xn-gemm-common]
+opt-level = 3
+
+[profile.release.package.xn-gemm-f32]
+opt-level = 3
+
+[profile.release.package.xn-gemm-f16]
+opt-level = 3
