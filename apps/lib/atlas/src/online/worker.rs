@@ -1,14 +1,10 @@
 //! One decoder owns the source and its caches. The UI replaces pending
 //! work instead of queueing intermediate views during a gesture.
-use super::{
-    download, https, layers, supporting, Downloads, Interest, Job, Memory, Source, Store, Task,
-    Update,
-};
+use super::{layers, supporting, Interest, Job, Memory, Source, Task, Update};
 use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
     mpsc, Arc, Mutex,
 };
-use std::time::Instant;
 
 #[derive(Default)]
 struct Pending {
@@ -66,15 +62,7 @@ impl Worker {
         std::thread::Builder::new()
             .name("atlas source".into())
             .spawn(move || {
-                let mut source = Source {
-                    downloads: Downloads::start(latest.clone(), download),
-                    fetch: https,
-                    store: Store::open("/data".into()),
-                    revision: None,
-                    retry: Instant::now(),
-                    used: 0,
-                    detail: "",
-                };
+                let mut source = Source::open(latest.clone());
                 let mut mem = Memory::default();
                 for () in jobs {
                     let pending = std::mem::take(&mut *slot.lock().unwrap());

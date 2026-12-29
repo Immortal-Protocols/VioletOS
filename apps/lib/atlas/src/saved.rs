@@ -59,7 +59,8 @@ impl Scratch {
             std::iter::once(&self.packed[HEADER..]),
             true,  // zlib header
             false, // verify Adler-32
-        ).ok()?;
+        )
+        .ok()?;
         Some(&self.plain[..written])
     }
 }
@@ -81,8 +82,11 @@ impl Store {
             let mut slots = [false; SLOTS];
             for entry in entries {
                 let name = entry.ok()?.file_name();
-                if let Some(i) = name.to_str().and_then(|s| s.strip_prefix("maps.ofm"))
-                    .and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < SLOTS)
+                if let Some(i) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("maps.ofm"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&i| i < SLOTS)
                 {
                     slots[i] = true;
                 }
@@ -129,6 +133,12 @@ impl Store {
     // A provider release can change midway through a journey. Choose the
     // most complete still-usable edition, never mosaic two different dates.
     pub fn best(&self, tiles: &[Tile]) -> Option<String> {
+        self.better_than(tiles, 0)
+    }
+
+    // Some live tiles may exist only in memory (no-store, disk full).
+    // Only switch editions when saved coverage actually improves the view.
+    pub fn better_than(&self, tiles: &[Tile], visible: usize) -> Option<String> {
         let time = now();
         let mut counts = std::collections::BTreeMap::new();
         for entry in &self.items {
@@ -139,12 +149,22 @@ impl Store {
         counts
             .into_iter()
             .max_by_key(|(_, n)| *n)
+            .filter(|(_, n)| *n > visible)
             .map(|(r, _)| r.clone())
     }
+    // The scheduler probes individual tiles frequently. A different,
+    // newer edition in the same slot index must not hide an exact match.
+    pub fn contains(&self, tile: Tile, rev: Option<&str>) -> bool {
+        self.index(tile, rev).is_some()
+    }
+    fn index(&self, tile: Tile, rev: Option<&str>) -> Option<usize> {
+        let time = now();
+        self.items
+            .iter()
+            .position(|v| v.tile == tile && rev.is_none_or(|r| r == v.revision) && time < v.expires)
+    }
     pub fn read(&mut self, tile: Tile, rev: Option<&str>) -> Option<(&[u8], String)> {
-        let i = self.items.iter().position(|v| {
-            v.tile == tile && rev.is_none_or(|r| r == v.revision) && now() < v.expires
-        })?;
+        let i = self.index(tile, rev)?;
         let item = &self.items[i];
         let file = fs::File::open(self.path(item.slot)).ok()?;
         let body = self.scratch.read(file, item.size)?;
@@ -257,6 +277,28 @@ fn restart_revision_eviction_corruption_and_clear() {
     assert_eq!(store.best(&pair).as_deref(), Some("test"));
     store.put(pair[1], "v2", now() + 600, b"next").unwrap();
     assert_eq!(store.best(&pair).as_deref(), Some("v2"));
+    assert!(store.clear());
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn fallback_requires_better_coverage_from_a_single_unexpired_version() {
+    let dir = std::env::temp_dir().join(format!("atlas-versions-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut store = Store::open(dir.clone());
+    let tiles = [Tile(14, 1, 1), Tile(14, 1, 2), Tile(14, 1, 3)];
+    let until = now() + 600;
+    store.put(tiles[0], "v1", until, b"old").unwrap();
+    store.put(tiles[0], "v2", until, b"new").unwrap();
+    store.put(tiles[1], "v2", 0, b"expired").unwrap();
+    store.put(tiles[2], "v3", until, b"other").unwrap();
+    assert!(store.contains(tiles[0], Some("v1")));
+    assert!(store.contains(tiles[0], Some("v2")));
+    assert!(!store.contains(tiles[1], None));
+    assert_eq!(store.better_than(&tiles, 1), None);
+    store.put(tiles[1], "v1", until, b"old").unwrap();
+    assert_eq!(store.better_than(&tiles, 1).as_deref(), Some("v1"));
+    assert_eq!(store.better_than(&tiles, 2), None);
     assert!(store.clear());
     fs::remove_dir(dir).unwrap();
 }

@@ -517,12 +517,10 @@ impl Maps {
         self.outside = ground.is_empty();
         if self.outside {
             self.request_view(origin, cam);
-        } else {
-            if self.online.showing || self.online.waiting || was_outside {
-                self.online.cancel();
-                let places = self.catalog.iter().filter_map(|db| db.places(origin, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
-                self.place(places, origin);
-            }
+        } else if self.online.showing || self.online.waiting || was_outside {
+            self.online.cancel();
+            let places = self.catalog.iter().filter_map(|db| db.places(origin, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
+            self.place(places, origin);
         }
         if !self.outside || !self.online.showing {
             self.tiles = None;
@@ -594,7 +592,7 @@ impl Maps {
     pub fn status(&self) -> &'static str {
         if self.online.showing || (self.manual && !self.ground.is_empty()) { return ""; }
         if self.online.waiting && self.ground.is_empty() { return "Loading map…"; }
-        if self.outside && self.ground.is_empty() && !self.online.note.is_empty() { return "No map available here"; }
+        if self.outside && self.ground.is_empty() { return self.online.missing(); }
         if self.manual && self.ground.is_empty() { return "No saved map here"; }
         match self.location {
             Location::Denied => "Location access is off",

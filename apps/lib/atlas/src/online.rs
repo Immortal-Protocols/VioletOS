@@ -203,6 +203,18 @@ impl Downloads {
     }
 }
 
+// Failures are data. UI wording and tile retry policy are independent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Issue {
+    Unavailable,
+    SessionLimit,
+    Unsupported,
+    DetailLimit,
+    InvalidData,
+    Storage,
+    Worker,
+}
+
 struct Source {
     downloads: Option<Downloads>,
     fetch: Fetch,
@@ -210,17 +222,51 @@ struct Source {
     revision: Option<(String, Instant)>,
     retry: Instant,
     used: usize,
-    detail: &'static str,
+    issue: Option<Issue>,
 }
 impl Source {
+    fn open(interest: Arc<Mutex<Interest>>) -> Self {
+        Self {
+            downloads: Downloads::start(interest, download),
+            fetch: https,
+            store: Store::open("/data".into()),
+            revision: None,
+            retry: Instant::now(),
+            used: 0,
+            issue: None,
+        }
+    }
+
+    fn paused(&mut self) -> bool {
+        if Instant::now() >= self.retry {
+            return false;
+        }
+        self.issue = Some(Issue::Unavailable);
+        true
+    }
+
+    // A view requested during backoff still needs a retry when it stops
+    // moving. Keep successful views for an hour. Respect longer Retry-After.
+    fn refresh(&self, now: Instant, complete: bool) -> Instant {
+        if !complete && self.retry > now {
+            return self.retry;
+        }
+        let delay = match (complete, self.issue) {
+            (false, None | Some(Issue::Unavailable | Issue::Unsupported | Issue::InvalidData)) => {
+                60
+            }
+            _ => 3600,
+        };
+        now + Duration::from_secs(delay)
+    }
+
     fn get(&mut self, url: &str, limit: usize) -> Option<http::Response> {
-        if Instant::now() < self.retry {
-            self.detail = "Connection unavailable";
+        if self.paused() {
             return None;
         }
         let limit = limit.min(CAP - self.used);
         if limit == 0 {
-            self.detail = "Session limit reached";
+            self.issue = Some(Issue::SessionLimit);
             return None;
         }
         let response = (self.fetch)(url, limit);
@@ -236,7 +282,7 @@ impl Source {
             Ok(r) if r.status == 200 && r.body.len() <= limit => Some(r),
             Ok(r) if r.status == 404 => {
                 self.revision = None;
-                self.detail = "Tile unavailable";
+                self.issue = Some(Issue::Unavailable);
                 None
             }
             other => {
@@ -245,7 +291,7 @@ impl Source {
                     .and_then(|r| r.header("retry-after")?.parse::<u64>().ok())
                     .unwrap_or(30);
                 self.retry = Instant::now() + Duration::from_secs(delay.clamp(1, 86400));
-                self.detail = "Connection unavailable";
+                self.issue = Some(Issue::Unavailable);
                 None
             }
         }
@@ -259,7 +305,7 @@ impl Source {
         let r = self.get(BASE, 256 << 10)?;
         let Some(rev) = revision(&r.body) else {
             self.retry = Instant::now() + Duration::from_secs(60);
-            self.detail = "Unsupported map source";
+            self.issue = Some(Issue::Unsupported);
             return None;
         };
         self.revision = Some((rev.clone(), Instant::now()));
@@ -285,7 +331,8 @@ pub struct Frame {
     pub ground: Arc<Ground>,
     pub cache: Option<Cache>,
 
-    pub note: String,
+    issue: Option<Issue>,
+    refresh: Option<Instant>,
     pub(super) preview: bool,
     complete: bool,
 }
@@ -542,6 +589,7 @@ impl Memory {
             saved.view.net = false;
             let mut frame = self.stream(source, saved, current, wanted, preview)?;
             if frame.complete {
+                frame.refresh = Some(source.refresh(Instant::now(), true));
                 return Some(frame);
             }
             if current() && !frame.ground.is_empty() {
@@ -552,7 +600,7 @@ impl Memory {
         let View {
             origin, tiles, net, ..
         } = job.view;
-        source.detail = "";
+        source.issue = None;
         if !current() {
             return None;
         }
@@ -590,8 +638,8 @@ impl Memory {
                 job.cam.z,
                 source.downloads.is_some(),
                 |t| self.parts.iter().any(|p| p.tile == *t),
-                |t| source.store.best(&[*t]).is_some(),
-                |t| source.store.best(&[*t]).as_deref() == rev.as_deref(),
+                |t| source.store.contains(*t, None),
+                |t| source.store.contains(*t, rev.as_deref()),
             )
         );
         count!(MEMORY_HIT, retained as u64);
@@ -603,7 +651,7 @@ impl Memory {
             if !self.parts.iter().any(|p| p.tile == tile) {
                 // Only a known size from this revision can veto a decode.
                 if !self.fits(tile, bytes, parents.contains(&tile)) {
-                    source.detail = "Detail limited";
+                    source.issue = Some(Issue::DetailLimit);
                     continue;
                 }
                 let saved = measure!(DISK, source.store.read(tile, rev.as_deref())).and_then(
@@ -621,10 +669,10 @@ impl Memory {
                         return None;
                     }
                     let r = rev.as_deref()?;
+                    if source.paused() {
+                        continue;
+                    }
                     let response = if let Some(pool) = &source.downloads {
-                        if Instant::now() < source.retry {
-                            continue;
-                        }
                         let candidates: Vec<_> = queue[index..]
                             .iter()
                             .copied()
@@ -632,7 +680,7 @@ impl Memory {
                                 *t == tile
                                     || (!self.parts.iter().any(|p| p.tile == *t)
                                         && self.fits(*t, bytes, parents.contains(t))
-                                        && source.store.best(&[*t]).as_deref() != Some(r))
+                                        && !source.store.contains(*t, Some(r)))
                             })
                             .collect();
                         let Some((work, reply)) = measure!(
@@ -642,7 +690,7 @@ impl Memory {
                             if !current() {
                                 return None;
                             }
-                            source.detail = "Session limit reached";
+                            source.issue = Some(Issue::SessionLimit);
                             continue;
                         };
                         tile = work.tile;
@@ -664,12 +712,12 @@ impl Memory {
                     }
                     let Some(scene) = measure!(DECODE, self.decoder.base(tile, &response.body))
                     else {
-                        source.detail = "Invalid map data";
+                        source.issue = Some(Issue::InvalidData);
                         continue;
                     };
                     if let Some(until) = expiry(&response) {
                         if source.store.put(tile, r, until, &response.body).is_err() {
-                            source.detail = "Could not save tiles"
+                            source.issue = Some(Issue::Storage)
                         }
                     }
                     scene
@@ -709,7 +757,7 @@ impl Memory {
                     self.sizes.pop_front();
                 }
                 if !bytes.fits(coarse, cost) {
-                    source.detail = "Detail limited";
+                    source.issue = Some(Issue::DetailLimit);
                     continue;
                 }
                 bytes.charge(coarse, cost);
@@ -762,7 +810,8 @@ impl Memory {
                     preview(Frame {
                         ground: base,
                         cache,
-                        note: String::new(),
+                        issue: None,
+                        refresh: None,
                         preview: true,
                         complete: false,
                     });
@@ -773,19 +822,20 @@ impl Memory {
         if !current() {
             return None;
         }
-        if fetching && complete < tiles.len() {
-            if let Some(other) = source
+        if fetching
+            && complete < tiles.len()
+            && source
                 .store
-                .best(&tiles)
-                .filter(|r| Some(r) != rev.as_ref())
-            {
-                job.view.tiles = tiles;
-                let mut saved = job;
-                saved.view.net = false;
-                let mut f = self.stream(source, saved, current, wanted, preview)?;
-                f.note = format!("Saved coverage  {}", other.get(..8).unwrap_or(""));
-                return Some(f);
-            }
+                .better_than(&tiles, complete)
+                .is_some_and(|r| Some(&r) != rev.as_ref())
+        {
+            let retry = source.refresh(Instant::now(), false);
+            job.view.tiles = tiles;
+            let mut saved = job;
+            saved.view.net = false;
+            let mut f = self.stream(source, saved, current, wanted, preview)?;
+            f.refresh = Some(retry);
+            return Some(f);
         }
         let ground = Arc::new(ground);
         let cam = job.cam;
@@ -794,30 +844,14 @@ impl Memory {
         } else {
             Cache::new(&ground, &job.tones, &cam, (cam.x, cam.y, 4000. / cam.z))
         };
-        let status = if tiles.is_empty() {
-            "Outside map bounds"
-        } else if !source.detail.is_empty() {
-            source.detail
-        } else if complete < tiles.len() {
-            if self.parts.is_empty() {
-                "No saved coverage"
-            } else {
-                "Partial coverage"
-            }
-        } else if ground.is_empty() {
-            "No features here"
-        } else if fetching {
-            "Online"
-        } else {
-            "Saved map"
-        };
-        let date = rev.as_deref().and_then(|r| r.get(..8)).unwrap_or("");
+        let complete = complete == tiles.len();
         Some(Frame {
             ground,
             cache,
-            note: format!("{status}  {date}"),
+            issue: source.issue,
+            refresh: net.then(|| source.refresh(Instant::now(), complete)),
             preview: false,
-            complete: complete == tiles.len(),
+            complete,
         })
     }
 }
@@ -830,11 +864,22 @@ pub struct Online {
     permission: Option<bool>,
     deferred: Option<Update>,
     pub streets: Ground,
-    pub note: String,
+    issue: Option<Issue>,
     pub waiting: bool,
     pub showing: bool,
 }
 impl Online {
+    pub fn missing(&self) -> &'static str {
+        match self.issue {
+            Some(Issue::SessionLimit) => "Map data limit reached",
+            Some(Issue::Unavailable) => "Map service unavailable",
+            Some(Issue::Worker) => "Could not load map",
+            Some(Issue::Unsupported | Issue::InvalidData) => "Unsupported map data",
+            _ if self.permission == Some(false) => "No saved map here",
+            _ => "No map available here",
+        }
+    }
+
     pub fn cancel(&mut self) {
         if let Some(w) = &mut self.worker {
             w.submit(Task::Cancel);
@@ -854,7 +899,7 @@ impl Online {
         } else {
             self.waiting = false;
             self.refresh = Some(Instant::now() + Duration::from_secs(60));
-            self.note = "Worker unavailable".into();
+            self.issue = Some(Issue::Worker);
         }
     }
     pub fn update(
@@ -921,24 +966,16 @@ impl Online {
                     self.waiting = false;
                     self.worker = None;
                     self.refresh = Some(Instant::now() + Duration::from_secs(60));
-                    self.note = "Worker unavailable".into();
+                    self.issue = Some(Issue::Worker);
                     return None;
                 }
             }
         };
         if let Update::Base(f) = &update {
-            if !f.preview && self.permission == Some(true) {
-                let delay = if f.note.starts_with("Saved coverage")
-                    || f.note.starts_with("Connection unavailable")
-                    || f.note.starts_with("Tile unavailable")
-                {
-                    60
-                } else {
-                    3600
-                };
-                self.refresh = Some(Instant::now() + Duration::from_secs(delay));
+            if !f.preview {
+                self.issue = f.issue;
+                self.refresh = f.refresh;
             }
-            self.note = f.note.clone();
         } else if !allow_overlays {
             self.deferred = Some(update);
             return None;
@@ -1181,7 +1218,7 @@ mod tests {
             revision: None,
             retry: Instant::now(),
             used: 0,
-            detail: "",
+            issue: None,
         };
         let job = |net| Job {
             reuse: false,
@@ -1215,7 +1252,7 @@ mod tests {
         let saved = Memory::default()
             .load(&mut source, job(false), || true)
             .unwrap();
-        assert!(saved.note.contains("Saved"));
+        assert!(saved.refresh.is_none());
         assert_eq!(saved.ground.parts.len(), 1);
         // Restart with network permission and no TileJSON in memory.
         // The fetch function still panics on any network request.
@@ -1223,7 +1260,7 @@ mod tests {
         let warm = Memory::default()
             .load(&mut source, job(true), || true)
             .unwrap();
-        assert!(warm.complete && warm.cache.is_some());
+        assert!(warm.complete && warm.cache.is_some() && warm.refresh.is_some());
         source.revision = rev;
         // Change the camera while the first detail response is in flight.
         // Publish the parent and saved detail first. Keep the overlapping response
@@ -1305,6 +1342,60 @@ mod tests {
         assert!(source.store.clear());
         std::fs::remove_dir(dir).unwrap();
     }
+    #[test]
+    fn a_pan_during_backoff_retries_at_the_provider_deadline_without_fetching() {
+        let _lock = crate::worn();
+        wear(settings_from(&[]));
+        let dir = std::env::temp_dir().join(format!("atlas-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let now = Instant::now();
+        let mut source = Source {
+            downloads: None,
+            fetch: |_, _| panic!("backoff must cover a new view"),
+            store: Store::open(dir.clone()),
+            revision: Some(("test".into(), now)),
+            retry: now,
+            used: 0,
+            issue: None,
+        };
+        let mut busy = fixture(BASE, 1).unwrap();
+        busy.status = 429;
+        busy.headers.push(("retry-after".into(), "90".into()));
+        assert!(source.accept(Ok(busy), BODY).is_none());
+        let deadline = source.retry;
+        assert!(deadline >= now + Duration::from_secs(90));
+        let job = Job {
+            reuse: true,
+            view: View {
+                corridor: None,
+                origin: DAM,
+                tiles: vec![Tile(14, 1, 1)],
+                net: true,
+                style: 0,
+            },
+            cam: Camera {
+                x: 0.,
+                y: 0.,
+                z: 0.24,
+            },
+            tones: Tones::drawn(None),
+        };
+        let frame = Memory::default().load(&mut source, job, || true).unwrap();
+        assert_eq!(frame.issue, Some(Issue::Unavailable));
+        assert_eq!(frame.refresh, Some(deadline));
+        assert!(!frame.complete);
+        assert_eq!(source.used, 0);
+        assert_eq!(
+            source.refresh(deadline, false),
+            deadline + Duration::from_secs(60)
+        );
+        assert_eq!(
+            source.refresh(deadline, true),
+            deadline + Duration::from_secs(3600)
+        );
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn reject_other_hosts_and_non_cacheable_responses() {
         assert_eq!(
