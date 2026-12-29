@@ -210,6 +210,16 @@ import Foundation
         let mixed = PreviewToolBuild(buildID: output.buildID, projectID: output.projectID, package: output.package,
             checkpoint: after.successfulCheckpoints.first(where: { $0 != output.checkpoint })!,
             artifactSHA256: output.artifactSHA256, workspace: output.workspace, artifact: output.artifact)
+        // Streaming supplies the digest of the opened bundle instead of a second copy of its bytes.
+        try check(try VoiceBuildHistory.requireTrackedInstall(output, package: receipt.package, bytes: nil,
+            bundleSHA256: receipt.artifactSHA256, support: root, history: history), "streamed artifact matches the receipt")
+        for (proof, digest) in [(mixed, receipt.artifactSHA256), (output, String(repeating: "0", count: 64))] {
+            do {
+                _ = try VoiceBuildHistory.requireTrackedInstall(proof, package: receipt.package, bytes: nil,
+                    bundleSHA256: digest, support: root, history: history)
+                throw NSError(domain: "streamed artifact accepted a different checkpoint or digest", code: 1)
+            } catch VoiceBuildHistory.Failure.managedBuildRequired { checks += 1 }
+        }
         try check(try !VoiceBuildHistory.recordConfirmedInstall(mixed, package: receipt.package, bytes: bytes,
             confirmed: true, before: "phone", after: "phone", history: history), "a real checkpoint from a different build cannot be substituted")
         do {

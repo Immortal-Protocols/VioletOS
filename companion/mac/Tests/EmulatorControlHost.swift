@@ -1101,7 +1101,7 @@ enum EmulatorControlHost {
         gStore32(EmulatorShmRing.offG2HHdr + 0x00, EmulatorShmRing.vshmMagic)
 
         try check(shm.isDisplayReady, "expected isDisplayReady")
-        try check(shm.isGuestReady, "expected isGuestReady")
+        try check(shm.readyGuestSession == sess, "expected the prepared guest to be ready")
         let flags = gLoad32(EmulatorShmRing.offH2GCmdHdr + EmulatorShmRing.h2gFlagsOffset)
         try check(flags & EmulatorShmRing.h2gFlagLargeAck != 0, "host must opt in to acknowledged replies")
 
@@ -1185,6 +1185,8 @@ enum EmulatorControlHost {
                         evFlags = EmulatorShmRing.evFlagLargeResp
                         evArg0 = UInt32(body.count)
                         evArg1 = largeSeq
+                    } else if op == EmulatorShmRing.cmdInstallBegin {
+                        collectedBulk.removeAll()
                     } else if op == EmulatorShmRing.cmdInstallChunk {
                         let len = Int(arg1)
                         let mask = EmulatorShmRing.bulkRingBytes - 1
@@ -1199,7 +1201,10 @@ enum EmulatorControlHost {
                         gStore64(EmulatorShmRing.offG2HHdr + 0x20, bulkTail)
                         evArg0 = arg0 + arg1
                     } else if op == EmulatorShmRing.cmdInstallCommit {
-                        evArg0 = UInt32(collectedBulk.count)
+                        let digest = Data(bytes: ringPtr + cBase + 0x1c, count: 32)
+                        if digest == Data(SHA256.hash(data: collectedBulk)) {
+                            evArg0 = UInt32(collectedBulk.count)
+                        }
                     }
 
                     let eSlot = Int(evHead & UInt32(EmulatorShmRing.eventRingCap - 1))
@@ -1255,6 +1260,23 @@ enum EmulatorControlHost {
         let instRes = shm.installArtifact(name: "benchapp", title: "Bench", data: bigPayload, rawELF: false)
         try check(instRes.ok && instRes.arg0 == UInt32(bigPayload.count), "320 KiB wrapped bulk install failed")
 
+        // Phone Twin can try to mirror a second app between chunks of a file install.
+        let url = tmp.appendingPathComponent("transfer")
+        try bigPayload.write(to: url)
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let source = PreviewInstallPayload.bundle(file, length: bigPayload.count, digest: Data(SHA256.hash(data: bigPayload)))
+        var overlap: ShmCmdResult?
+        let streamed = shm.installArtifact(name: "stream", source: source, session: sess, progress: { sent in
+            if sent == PreviewInstallPayload.chunkBytes {
+                overlap = shm.installArtifact(name: "mirror", data: Data([1]), rawELF: true)
+            }
+        })
+        try check(overlap?.status == -16, "a second install must not take over the guest's pending upload")
+        try check(streamed.ok && streamed.arg0 == UInt32(bigPayload.count), "the first upload must complete intact")
+        let retry = shm.installArtifact(name: "mirror", data: Data([1]), rawELF: true)
+        try check(retry.ok && retry.arg0 == 1, "completing an upload must release its slot")
+
         // 3. 32 KiB log ring wraparound drain
         let logURL = tmp.appendingPathComponent("runtime.log")
         let logLine = Data(repeating: 0x41, count: 20_000) + Data("\nsecond\n".utf8)
@@ -1294,7 +1316,21 @@ enum EmulatorControlHost {
         stopGuest.signal()
         guestDone.wait()
         guestRunning = false
-        shm.rotateSessionBeforeReset(ramURL: ramURL)
+        // Reset while an installer is waiting for the guest to acknowledge BEGIN.
+        let previousHead = gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x10)
+        var interrupted: ShmCmdResult?
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            if index == 0 {
+                interrupted = shm.installArtifact(name: "waiting", data: Data([1]), rawELF: true, timeoutMs: 3000)
+            } else {
+                let deadline = DispatchTime.now() + .seconds(1)
+                while gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x10) == previousHead && DispatchTime.now() < deadline {
+                    usleep(50)
+                }
+                shm.rotateSessionBeforeReset(ramURL: ramURL)
+            }
+        }
+        try check(interrupted?.status == -125, "reset must release an outstanding install waiter")
         try check(!shm.isGuestReady && !shm.isDisplayReady, "reset must invalidate previous guest acks until reboot")
         let beforeReconnect = gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08)
         shm.detach()
@@ -1307,6 +1343,16 @@ enum EmulatorControlHost {
         try check(gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08) != beforeReconnect,
                   "reconnect must use a new owner session")
         try check(!shm.isGuestReady, "the old guest acknowledgement must not authorize the new session")
+
+        // Validation can finish after a replacement guest is already ready.
+        let newSession = gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08)
+        gStore32(EmulatorShmRing.offG2HHdr + 0x08, newSession)
+        OSMemoryBarrier()
+        gStore32(EmulatorShmRing.offG2HHdr, EmulatorShmRing.vshmMagic)
+        try check(shm.readyGuestSession == newSession, "replacement guest did not acknowledge")
+        let stale = shm.installArtifact(name: "stale", source: source, session: sess, timeoutMs: 100)
+        try check(stale.status == -125 && gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x10) == 0,
+                  "an upload validated for the old guest must not send BEGIN to its replacement")
     }
 
     // MARK: - 6. Live RAM Hot-Swap (VHSP) Protocol & initfs Override Persistence
