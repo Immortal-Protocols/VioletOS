@@ -50,7 +50,10 @@ impl Runtime {
             {
                 down |= unsafe { (0x0950_0000 as *const u32).add(57).read_volatile() } == 1;
             }
-            match self.power.key.update(down, key.arg, now, !self.power.asleep) {
+            // The answer is of when it was asked for. Read after a pass that took long, by the time
+            // now a tap would count as held for all of that pass (a stall of 450 ms opened the agent).
+            let asked = self.power.polled_ns;
+            match self.power.key.update(down, key.arg, asked, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
                 // (9 Dec, the owner: "to close the agent you should just need to press the button again
                 // once: while the agent is on you can't put the phone out until you close the agent
