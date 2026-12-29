@@ -38,6 +38,11 @@ class AuditTests(unittest.TestCase):
         self.assertIn('probe-math={path="math"}',f['Cargo.toml'])
 
     def test_failed_build_then_fresh_recovery(self):
+        for app_id in ['native-audit','nativeaudit']:
+            with self.subTest(app_id=app_id):
+                self.check_failed_build_then_fresh_recovery(app_id)
+
+    def check_failed_build_then_fresh_recovery(self,app_id):
         with tempfile.TemporaryDirectory() as td:
             tools=Path(td)/'tools'
             installed=Path(td)/'installed'
@@ -63,7 +68,7 @@ class AuditTests(unittest.TestCase):
                     out=Path(kw['env']['CARGO_TARGET_DIR'])/'release/cargo-local-probe'
                     out.parent.mkdir();out.write_bytes(b'\x7fELFknown fixture')
                 return subprocess.CompletedProcess(argv,rc)
-            with patch.object(a.config,'ROOT',td+'/work'),patch.object(a.config,'INSTALLED',str(installed)),patch.object(a.config,'TOOLS',str(tools)),patch.object(a,'file_hash',side_effect=fake_hash),patch.object(a.subprocess,'run',side_effect=fake_run):
+            with patch.object(a.config,'APP_ID',app_id),patch.object(a.config,'ROOT',td+'/work'),patch.object(a.config,'INSTALLED',str(installed)),patch.object(a.config,'TOOLS',str(tools)),patch.object(a,'file_hash',side_effect=fake_hash),patch.object(a.subprocess,'run',side_effect=fake_run):
                 fail=a.build();good=a.build()
             self.assertEqual(fail['returncode'],1)
             self.assertEqual(good['returncode'],0)
@@ -73,7 +78,8 @@ class AuditTests(unittest.TestCase):
             self.assertTrue(Path(fail['run']+'/receipt.json').is_file())
             self.assertTrue(Path(good['run']+'/receipt.json').is_file())
             self.assertTrue(Path(good['candidate']).is_file())
-            self.assertEqual(good['candidate_app_id'],'native-audit')
+            self.assertEqual(good['candidate_app_id'],app_id)
+            self.assertEqual(Path(good['candidate']).name,app_id+'.vbdl')
             self.assertEqual(good['candidate_caps'],[])
 
     def test_phone_candidate_matches_existing_bundler(self):
@@ -110,6 +116,41 @@ class AuditTests(unittest.TestCase):
             raw=Path(report['bundle']).read_bytes()
             self.assertEqual(raw[:8],b'VBDL1\0\0\0')
             self.assertEqual(hashlib.sha256(raw).hexdigest(),report['sha256'])
+
+    def test_sealed_app_id_variants_and_no_duplicate_target(self):
+        for app_id in ['native-audit','nativeaudit']:
+            with self.subTest(app_id=app_id),tempfile.TemporaryDirectory() as td:
+                report=prepare.prepare(td,app_id=app_id)
+                config={}
+                exec((Path(td)/'package/audit_config.py').read_text(),config)
+                self.assertEqual(config['APP_ID'],app_id)
+                self.assertEqual(config['ROOT'],'/data/'+app_id)
+                self.assertEqual(config['INSTALLED'],'/apps/'+app_id)
+                self.assertEqual(report['app_id'],app_id)
+                self.assertEqual(Path(report['bundle']).name,app_id+'.vbdl')
+                self.assertEqual(report['caps'],[])
+                before=Path(report['bundle']).read_bytes()
+                other='nativeaudit' if app_id=='native-audit' else 'native-audit'
+                with self.assertRaisesRegex(ValueError,'fresh output'):
+                    prepare.prepare(td,app_id=other)
+                self.assertEqual(Path(report['bundle']).read_bytes(),before)
+                self.assertFalse((Path(td)/(other+'.vbdl')).exists())
+
+    def test_invalid_app_ids_rejected_before_writes(self):
+        for app_id in ['',None,123,'Nativeaudit','native/audit','../audit','-audit','audit-','native--audit','abcdefghijklmn','audit1']:
+            with self.subTest(app_id=app_id),tempfile.TemporaryDirectory() as td:
+                out=Path(td)/'untouched'
+                with self.assertRaises(ValueError):
+                    prepare.prepare(out,app_id=app_id)
+                self.assertFalse(out.exists())
+
+    def test_proof_cannot_silently_change_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            proof=Path(td)/'proof';proof.mkdir()
+            (proof/'receipt.json').write_text(json.dumps({'returncode':0,'candidate_app_id':'nativeaudit'}))
+            with self.assertRaisesRegex(ValueError,'differs from the sealed target'):
+                prepare.prepare(Path(td)/'out',proof,app_id='native-audit')
+            self.assertFalse((Path(td)/'out/native-audit.vbdl').exists())
 
 
 if __name__=='__main__':unittest.main()

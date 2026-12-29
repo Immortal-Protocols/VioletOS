@@ -1,6 +1,8 @@
 # Native Audit offline Cargo QA
 
-This is a capless, disposable QA update to the **existing `native-audit` ID**. It preserves the original read-only `/apps/qacnext` and `/apps/qarustnext` program/source hash audit, including the C matching-prefix diagnostic. It adds **Build offline Cargo** and **Run installed proof** buttons. It never installs anything, executes `/data` output, opens a shell, uses the network, or changes the signed-in Agent or another project.
+This is a capless, disposable QA update to the **existing Audit ID**, defaulting to `native-audit` for the private emulator. It preserves the original read-only `/apps/qacnext` and `/apps/qarustnext` program/source hash audit, including the C matching-prefix diagnostic. It adds **Build offline Cargo** and **Run installed proof** buttons. It never installs anything, executes `/data` output, opens a shell, uses the network, or changes the signed-in Agent or another project.
+
+**Physical identity correction:** the actual existing SGL3 app ID is **`nativeaudit`**, without the hyphen. The default `native-audit` spelling and paths below describe this worker's private emulator only. For the physical same-slot replacement, explicitly prepare with `--app-id nativeaudit`; this seals `APP_ID='nativeaudit'`, `/data/nativeaudit`, `/apps/nativeaudit`, candidate filename `nativeaudit.vbdl`, and candidate receipt target `nativeaudit`. It never changes the read-only audit targets qacnext/qarustnext. The option is host-only, accepts at most 12 lowercase letters with single internal hyphens, and supplies no runtime/model path option. Always install under the exact ID in `assets.json`. Preparing another ID into an existing staging directory is refused.
 
 The build is the previously proven self-authored `cargo-local-probe` fixture: a normal std binary depending on a local `probe-math` library. Cargo runs `build --offline --release`, with an empty private Cargo home and fixed linker/sysroot flags. Each attempt writes a new `/data/native-audit/cargo-TIMESTAMP/` tree, file-backed stdout/stderr, and `receipt.json`. After success it also writes a **phone-packaged `native-audit.vbdl` candidate**, retaining the installed Audit entrypoint/modules and adding the exact Rust output as `cargo-proof` and its original receipt. The final receipt records candidate length/hash, same app ID and empty capabilities. Nothing is installed automatically. It preserves failed attempts. No model-facing API is added. Build scripts/proc macros and third-party crates are outside this test.
 
@@ -47,9 +49,17 @@ python3 -m unittest discover -s tools/chatgpt-trial/native-audit-cargo -v
 python3 tools/chatgpt-trial/native-audit-cargo/prepare.py --out build/native-worker/native-audit-cargo/host-package
 ```
 
+For **actual SGL3**, use a fresh directory and its existing ID instead:
+
+```sh
+python3 tools/chatgpt-trial/native-audit-cargo/prepare.py --app-id nativeaudit --out build/native-worker/native-audit-cargo/sgl3-package
+```
+
+The resulting file is `sgl3-package/nativeaudit.vbdl`, same ID `nativeaudit` in `assets.json`, no extra slot. All paths in the sealed config and guest candidate receipt derive from that ID. Pass the same `--app-id nativeaudit` when preparing a host fallback proof package for SGL3.
+
 Use a fresh `--out` directory on subsequent prepares. Staging copies the proven `build/native-worker/std/package/subprocess.py` (SHA-256 `85d29b2bf0249f5436838298c9a60ee93508b1102e9ac43b001f8a7e7ae8f375`) into the app, because Python's normal shipped stdlib excludes it. This is the only extra Python module. The resulting VBDL is made by the existing `tools/vbundle.py`, entry `main.py`, manifest `caps:\n`.
 
-The phone owner uses the **existing installer** to update `native-audit`, title Native Audit, in its same slot. Do not install under another ID, overwrite qacnext/qarustnext/native-tools, or change signed-in chat. Open Native Audit, verify both audits still display, then press **Build offline Cargo** once. A successful receipt is a useful physical proof even with no final installation. The build runs on the phone; host preparing this initial harness and bench tools is setup, not on-device compiler work.
+The phone owner uses the **existing installer** to update the exact existing Audit ID (`nativeaudit` on SGL3; `native-audit` only in this emulator), title Native Audit, in its same slot. Do not install under another ID, overwrite qacnext/qarustnext/native-tools, or change signed-in chat. Open Native Audit, verify both audits still display, then press **Build offline Cargo** once. A successful receipt is a useful physical proof even with no final installation. The build runs on the phone; host preparing this initial harness and bench tools is setup, not on-device compiler work.
 
 The runtime must preserve `/bin/cargo` caller ownership as `native-audit`, allowing only its own `/data/native-audit` workspace. A permission failure is evidence to investigate; do not switch workspace ownership or grant broad permissions to hide it.
 

@@ -2,6 +2,8 @@
 
 HOST/EMULATOR ONLY. No phone, account, Shield or execution-policy changes.
 
+Identity correction after this evidence was collected: **the physical SGL3 app is `nativeaudit` (no hyphen)**. The tests and hashes recorded below used this worker's private emulator ID `native-audit`. Host preparation now supports an explicit sealed `--app-id nativeaudit` variant; its package/hash must be recorded separately. No claim here describes the parent's physical variant or its subsequent AST-audit additions.
+
 The final capless Native Audit harness was installed through the existing emulator bundle installer under `native-audit`, opened from Home, and retained both original read-only audit panels. Emulator qacnext/qarustnext were explicitly self-authored known fixtures, not phone app material. The first UI had a header overlap; it was corrected and the final UI was reopened and inspected.
 
 `/bin/cargo` retained native-audit private ownership. A fresh private workspace compiled the fixed std binary plus offline local Rust dependency successfully in 69.587 seconds. The final harness repeated it in 56.717 seconds and **packaged the same-slot candidate on-device**, without invoking the installer or executing mutable output.

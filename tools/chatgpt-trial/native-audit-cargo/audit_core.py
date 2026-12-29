@@ -127,12 +127,12 @@ def build():
             files['cargo-proof'] = f.read()
         files['cargo-proof.json'] = json.dumps(receipt, sort_keys=True).encode()
         bundle = audit_bundle.pack(files)
-        candidate = run+'/native-audit.vbdl'
+        candidate = run+'/'+config.APP_ID+'.vbdl'
         with open(candidate,'wb') as f:
             f.write(bundle)
         receipt.update(candidate=candidate, candidate_bytes=len(bundle),
                        candidate_sha256=hashlib.sha256(bundle).hexdigest(),
-                       candidate_app_id='native-audit', candidate_entry='main.py',
+                       candidate_app_id=config.APP_ID, candidate_entry='main.py',
                        candidate_caps=[])
         with open(run+'/receipt.json','w') as f:
             json.dump(receipt,f,sort_keys=True)
