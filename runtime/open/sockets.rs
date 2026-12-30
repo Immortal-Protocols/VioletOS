@@ -29,6 +29,7 @@ const SOCK_SEQPACKET: u32 = 5;
 
 // Cargo's spawn error channel belongs to the standalone build trial. Keep
 // the record transport out of the fixed-size standard runtime package.
+#[inline(always)]
 fn record_pairs_enabled() -> bool {
     cfg!(test) || option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")
 }
@@ -1353,6 +1354,7 @@ impl Runtime {
 
 // Record socketpairs deliberately bypass the stream byte/SCM_RIGHTS queues.
 impl Runtime {
+    #[inline(always)]
     pub(super) fn is_packet(&self, i: usize, fd: i32) -> bool {
         record_pairs_enabled() && self.file(i, fd)
             .is_some_and(|f| matches!(f.borrow().kind, Kind::Seqpacket(_)))
