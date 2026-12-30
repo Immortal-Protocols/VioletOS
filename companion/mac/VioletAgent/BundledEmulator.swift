@@ -856,7 +856,6 @@ enum BundledEmulatorCommand {
         VirtualNetwork(name: "VIOLET HOME", password: "violet-home"),
     ]
 
-    static let doorbellParamAddress: UInt64 = 0x4900_5000
     static let doorbellMagic: UInt32 = 0x314C_4542 // "BEL1"
 
     static func arguments(
