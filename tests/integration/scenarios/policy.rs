@@ -76,7 +76,7 @@ fn an_app_reaches_only_its_own_data() {
     assert_eq!(p.write_file("/data/probe.state", b"x"), Ok(()));
     assert_eq!(p.read_file("/data/probe"), Ok(b"x".to_vec()));
     // Another app's files, Settings' and the runtime's own do not exist to it.
-    for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/data/agent", "/data/.settings", "/data/.grants", "/data/.shield-mode", "/data/.lock"] {
+    for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/data/agent", "/data/.settings", "/data/.grants", "/data/.shield-mode", "/data/.lock", "/data/.vault-networks", "/data/.vault-agent"] {
         assert_eq!(p.read_file(path), Err(ENOENT), "read {path}");
         assert_eq!(p.stat(path), Err(ENOENT), "stat {path}");
     }

@@ -102,6 +102,8 @@ shipped! {
     turn = "../../../runtime/open/turn.rs";
     powerctl = "../../../runtime/open/powerctl.rs";
     wifi = "../../../runtime/open/wifi.rs";
+    // The saved networks, the Agent's identity and the WireGuard profile in the vault (scenarios/secrets.rs).
+    secrets = "../../../runtime/open/secrets.rs";
     // The installed apps' directory and its integrity checks, over a
     // `Medium` (scenarios/integrity.rs gives it the shipped Storage). The
     // World below keeps its own stand-in `Store` for the policy's tests.
@@ -122,6 +124,7 @@ shipped! {
 pub type Files = fs::Fs;
 impl fs::Fs {
     pub fn local(&self) -> &Self { self }
+    pub fn absent(&self, path: &str) -> bool { self.stat(path).is_none() }
 }
 
 /// What server.rs and proto.rs name beside them.
@@ -133,6 +136,21 @@ use vma::{Layout, Vma};
 /// /data in memory; the separate file bridge tests exercise real writeback.
 pub mod data {
     pub use crate::filebridge::{bridge::proto, data::update};
+    pub use crate::storage::writeback;
+    use writeback::Port as _;
+
+    /// A request to this thread's Storage (data.rs `Storage`).
+    pub struct Storage(pub usize);
+    impl writeback::Port for Storage {
+        fn call(&mut self, r: &writeback::proto::Req, path: &[u8], data: &[u8]) -> writeback::Reply {
+            crate::storage::Port.call(r, path, data)
+        }
+        fn data(&self) -> &[u8] {
+            // (No Storage on this thread, no answer.)
+            if crate::storage::disk().is_some() { crate::storage::Port.data() } else { &[] }
+        }
+    }
+    pub fn wipe_credential_window() {}
     use std::cell::Cell;
 
     std::thread_local! {

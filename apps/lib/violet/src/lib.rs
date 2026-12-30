@@ -77,6 +77,7 @@ mod python_https;
 
 /// App-bound wrapping under the authenticated OS storage key.
 pub mod credential_vault;
+pub mod secret;
 
 #[cfg(feature = "store-index")]
 pub mod store_index;

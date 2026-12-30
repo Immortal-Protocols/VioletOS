@@ -41,8 +41,8 @@
 //! stays in Radio after the network is left. Radio also uses a credential
 //! only for the join request right after it.
 //!
-//! Saved networks rejoin on their own: the Wi-Fi app keeps them in
-//! /data/networks (most recently joined first), and the auto-connector here
+//! Saved networks rejoin on their own: the Wi-Fi app keeps them in Storage's
+//! vault (secrets.rs; most recently joined first), and the auto-connector here
 //! scans and joins the first one in range a few seconds after boot, and again
 //! with a growing wait (30 s up to 10 min) while none is in range or the link
 //! is gone. A leave from the Wi-Fi app pauses it until the app joins again.
@@ -395,14 +395,14 @@ struct Auto {
 /// How many scan results Radio reports (targets/moto-g-pure/passive_scan.rs).
 const SCAN_ROWS: u32 = 64;
 
-/// Saved networks, as the Wi-Fi app writes them: one per line, most recently
-/// joined first, the SSID in hex then
-///   KEY                 WPA2: the PMK in hex
-///   open                an open network
-///   sae PMK|- CRED      WPA3-Personal: the PMK (for transition mode) and the
-///                       credential with the password, in hex
-///   eap CRED            802.1X: the credential, in hex
-pub const SAVED: &str = "/data/networks";
+// Saved networks, as the Wi-Fi app writes them (secrets.rs `NETWORKS`): one per line, most recently
+// joined first, the SSID in hex then
+//   KEY                 WPA2: the PMK in hex
+//   open                an open network
+//   sae PMK|- CRED      WPA3-Personal: the PMK (for transition mode) and the
+//                       credential with the password, in hex
+//   eap CRED            802.1X: the credential, in hex
+
 const WIFI_POWER: &str = "/data/.wifi-power";
 /// How long after boot before the first look: Home turns Phone Internet back
 /// on in its first seconds, and that wins over a saved network.
@@ -849,7 +849,7 @@ impl Wifi {
         if self.job.is_some() || self.power_off_requested() || self.auto.paused || now < self.auto.next_ns {
             return;
         }
-        let saved = fs.with(SAVED, |d| String::from(core::str::from_utf8(d).unwrap_or(""))).unwrap_or_default();
+        let saved = super::secrets::load(fs, &super::secrets::NETWORKS).ok().and_then(|d| String::from_utf8(d).ok()).unwrap_or_default();
         let saved = saved.as_str();
         if core::mem::take(&mut self.auto.scanned) {
             self.auto_join(saved, now);
@@ -869,7 +869,7 @@ impl Wifi {
     }
 
     /// After an auto scan: join the first saved network in range. `saved` is
-    /// the Wi-Fi app's file (SAVED), most recently joined first.
+    /// the Wi-Fi app's list, most recently joined first.
     fn auto_join(&mut self, saved: &str, now: u64) {
         let pick = saved.lines().find_map(|line| {
             let mut w = line.split_whitespace();

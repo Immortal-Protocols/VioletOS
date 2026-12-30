@@ -8,6 +8,8 @@ pub mod abi;
 mod app_api;
 #[cfg(target_os = "none")]
 mod credential_runtime;
+/// The saved Wi-Fi networks, the Agent's identity and the WireGuard profile, in Storage's vault.
+pub mod secrets;
 #[cfg(target_arch = "aarch64")]
 pub mod abi64;
 /// What differs between AArch32 and AArch64 (runtime/arch), pure code.
@@ -762,6 +764,10 @@ impl Runtime {
                     incidents.acknowledge_probe(before, 29, supervisor_word);
                 }
                 log!("files: a fault in the file bridge (probe) restarted it alone: the request got {}, then {} restart, /data kept {}", got, data::restarts(), data::kept());
+                // The real Storage's vault, before anyone unlocked anything (skipped where a profile is saved).
+                if let Some(ok) = secrets::probe(&mut fs, &mut entropy) {
+                    log!("secrets: a plain file went into Storage's vault and came back (probe): {}", ok);
+                }
             }
             btlink::data_ready();
             let store = appstore::Store::load(fs.local_mut(), &mut data::AppWindow);
@@ -2208,6 +2214,12 @@ impl Runtime {
                 log!("{}: ok", line);
                 return;
             }
+            // Before an image from before the vault is flashed: its plain files again (secrets.rs).
+            if line == "secrets plain" {
+                let ok = trusted_ui::opened() && secrets::put_back(&mut self.fs, (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32);
+                log!("secrets plain: {}", if ok { "ok" } else { "error" });
+                return;
+            }
             // Shared settings too ("@sys set relay 192.168.1.20:8787" points the agent at a relay).
             if line.starts_with("frames") || line.starts_with("bench ") || line.starts_with("set ") || line.starts_with("get ") || line.starts_with("bt ") || line == "installed" || line == "memory"
                 || line.starts_with("power") || line == "wakelocks" {
@@ -2813,6 +2825,7 @@ impl Runtime {
         }
         if trusted_ui::opened() {
             self.wifi.sync_power(&mut self.fs, t0);
+            secrets::tick(&mut self.fs, &mut self.entropy, update::trying, t0, (timesync::wall_ns(t0) / 1_000_000_000) as u32);
         }
         self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
         #[cfg(fogona_board)]

@@ -6,7 +6,7 @@ use violet::{
     faceplate::{self as fp, Typography, parts, semantics::{publish, UiElement, UiTreeSnapshot}},
 };
 use wireguard_violet::engine::{Engine, CARRIER_RETRY};
-use super::{DEFAULT_CONFIG, Device, load_profile, prepare_engine};
+use super::{DEFAULT_CONFIG, Device, checked, load_profile, prepare_engine};
 
 const IMPORT: &str = "/data/wireguard.import";
 const APP: &str = "wireguard";
@@ -67,6 +67,15 @@ impl Action {
     fn id(self) -> &'static str {
         match self { Self::Connect => "connect", Self::Disconnect => "disconnect", Self::Import => "import", Self::Remove => "remove-profile" }
     }
+}
+
+/// Move the staged profile into the vault: validated first, and the staged
+/// file goes only once the vault has it (stopped in between, it is imported again).
+fn import() -> io::Result<()> {
+    let profile = zeroize::Zeroizing::new(fs::read(IMPORT)?);
+    checked(profile.as_slice())?;
+    violet::secret::save(DEFAULT_CONFIG, &profile)?;
+    fs::remove_file(IMPORT)
 }
 
 struct App {
@@ -150,9 +159,7 @@ impl App {
                 }
             },
             Action::Import => {
-                // Both filenames are in the image app's private flat /data
-                // namespace. Validate before replacing the active profile.
-                match load_profile(Path::new(IMPORT)).and_then(|_| fs::rename(IMPORT, DEFAULT_CONFIG)) {
+                match import() {
                     Ok(()) => self.notice = "Profile imported. Tap Connect when ready.".into(),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => self.notice = "Stage an owner-issued WireGuard config first at /data/wireguard.import.".into(),
                     Err(error) => self.notice = format!("Profile import failed. {error}"),
@@ -164,7 +171,7 @@ impl App {
             }
             Action::Remove => {
                 self.confirm_remove = false;
-                match fs::remove_file(DEFAULT_CONFIG) {
+                match violet::secret::save(DEFAULT_CONFIG, b"") {
                     Ok(()) => self.notice = "Saved profile removed.".into(),
                     Err(_) => self.notice = "Could not remove the saved profile.".into(),
                 }
@@ -304,7 +311,8 @@ pub fn run() -> io::Result<()> {
         let (moved, changed) = app.tick();
         dirty |= changed;
         if active && Instant::now() >= next_refresh {
-            dirty |= app.refresh(app.engine.is_none() && app.pending.is_none());
+            // (The profile changes only by this app's hand, or while it is not in front.)
+            dirty |= app.refresh(false);
             next_refresh = Instant::now() + Duration::from_millis(700);
         }
         if active && dirty {

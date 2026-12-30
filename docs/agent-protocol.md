@@ -16,7 +16,7 @@ The phone's agent ([apps/open/agent](../apps/open/agent)) and the Mac companion 
 
 ## Identities and pairing
 
-Each side has a long-term Ed25519 key. The phone keeps its seed and the paired Mac's public key in `/data/agent`; the Mac keeps its seed and the paired phones in the Keychain.
+Each side has a long-term Ed25519 key. The phone keeps its seed in Storage's vault ([secrets.rs](../runtime/open/secrets.rs)) and the paired Mac's public key in `/data/agent`; the Mac keeps its seed and the paired phones in the Keychain.
 
 An unpaired phone shows a QR code holding
 
