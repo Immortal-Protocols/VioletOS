@@ -17,10 +17,11 @@ IMAGE, WORK = ROOT / "build/sel4/android-art", ROOT / "build/android-art"
 NAME = "dexhello"
 EXPECTED = ["dex: hello from a .dex on Dalvik, aarch64", "dex: collections {and=2, dog=1, end=1, fox=1, lazy=1, quick=1, the=3}",
             "dex: null pointer caught", "dex: 4 threads counted 4000", "dex: garbage collected", "dex: ICU upper STRASSE, format 1,234,567.89",
-            "dex: file read back kept", "dex: microphone refused", "dex: network refused", "dex: its own code refused", "dex: fib(27) = 196418", "dex: done after"]
+            "dex: file read back kept", "dex: microphone refused", "dex: network refused", "dex: its own code refused", "dex: fib(27) = 196418", "dex: checks done",
+            "dex: resumed", "dex: first frame", "dex: tapped 3", "dex: stroke ended, "]
 
 SCRIPT = r'''#!/usr/bin/env python3
-import json, mmap, os, re, struct, sys, time, zlib
+import json, math, mmap, os, re, struct, sys, time, zlib
 ram = open(sys.argv[1], "r+b")
 log = mmap.mmap(ram.fileno(), 0x10000, offset=0x49220000 - 0x40000000)
 screen = mmap.mmap(ram.fileno(), 720 * 1600 * 4 + 4096, offset=0x79450000 - 0x40000000, prot=mmap.PROT_READ)
@@ -66,9 +67,22 @@ for _ in range(6):  # a tap is lost while Home draws its new tile
 def ended():  # the app itself, not a process it forked
     log = everything()[started:]
     pid = re.search(r"started /lib/ld-musl\S+ as pid (\d+)", log)
-    return re.search(r"dex: (done|failed) after", log) or (pid and re.search(rf"pid {pid.group(1)}\).* (exited|closed)", log))
-until("the app to end", ended, float(os.environ["DEX_TIMEOUT"]))
-time.sleep(.5)
+    return re.search(r"dex: (checks|done|failed) (done|failed|after)", log) or (pid and re.search(rf"pid {pid.group(1)}\).* (exited|closed)", log))
+def finger(points):
+    for x, y in points:
+        os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
+        time.sleep(.05)
+    os.write(1, bytes(6))
+if until("the first frame", lambda: "dex: first frame" in everything()[started:] or ended(), float(os.environ["DEX_TIMEOUT"])):
+    time.sleep(.3)
+    shot("first.png")
+if "dex: first frame" in everything()[started:] and until("the checks to end", ended, 30) and "dex: checks" in everything()[started:]:
+    for n in range(1, 4):
+        finger([(180, 300)] * 2)
+        until(f"tap {n}", lambda: f"dex: tapped {n}" in everything()[started:], 5)
+    finger([(140 + 9 * k, 900 + int(220 * math.sin(k / 8))) for k in range(50)])
+    until("the stroke", lambda: "dex: stroke ended" in everything()[started:], 5)
+    time.sleep(.3)
 shot("app.png")
 print(everything()[started:], file=sys.stderr)
 finish(0)

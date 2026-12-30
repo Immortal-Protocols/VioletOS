@@ -6,13 +6,17 @@
  * for executable memory of its own. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pwd.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 #include "jni.h"
@@ -46,6 +50,31 @@ int getpwuid_r(uid_t uid, struct passwd *pw, char *buf, size_t len, struct passw
     return 0;
 }
 
+/* How ART looks at a fault in compiled code (a null pointer, which it turns
+ * into a Java exception) without faulting again. VioletOS has no such call; a
+ * pipe takes the bytes instead, and answers EFAULT where there are none.
+ * Only for this process, a few bytes at a time, one thread at a time. */
+__attribute__((visibility("default")))
+ssize_t process_vm_readv(pid_t pid, const struct iovec *to, unsigned long nto, const struct iovec *from, unsigned long nfrom, unsigned long flags) {
+    static int busy, ends[2] = {-1, -1};
+    if (pid != getpid() || nto != 1 || nfrom < 1 || flags) return errno = EINVAL, -1;
+    while (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) sched_yield();
+    size_t done = 0;
+    if (ends[0] < 0 && pipe2(ends, O_CLOEXEC | O_NONBLOCK)) goto out;
+    for (unsigned long i = 0; i < nfrom && done < to->iov_len; i++) {
+        size_t n = from[i].iov_len < to->iov_len - done ? from[i].iov_len : to->iov_len - done;
+        for (size_t at = 0; at < n;) {
+            size_t part = n - at < 4096 ? n - at : 4096;
+            ssize_t put = write(ends[1], (char *)from[i].iov_base + at, part);
+            if (put <= 0 || read(ends[0], (char *)to->iov_base + done, put) != put) goto out;
+            at += put, done += put;
+        }
+    }
+out:
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+    return done ? (ssize_t)done : -1;
+}
+
 static long ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -68,9 +97,16 @@ int main(int argc, char **argv) {
     mkdir("/tmp/cache/art/arm64", 0700);
     setenv("ICU_DATA", HOME "/art/icu", 1);
     long start = ms();
+    char began[24];
+    snprintf(began, sizeof began, "%ld", start);
+    setenv("DEX_BEGAN_MS", began, 1);
     void *art = dlopen("libart.so", RTLD_NOW | RTLD_GLOBAL);
     if (!art) return fail("dlopen libart.so", dlerror());
     printf("dex: libart.so loaded in %ld ms\n", ms() - start);
+    /* Before ART has threads. VioletOS has no membarrier; without it musl's
+     * dlopen of a library with thread-local variables signals every thread
+     * and waits for each, and among ART's that does not end. */
+    if (!dlopen(HOME "/lib/libviolet_glass.so", RTLD_NOW)) return fail("dlopen libviolet_glass.so", dlerror());
     jint (*create)(JavaVM **, JNIEnv **, void *) = (jint (*)(JavaVM **, JNIEnv **, void *))dlsym(art, "JNI_CreateJavaVM");
     if (!create) return fail("dlsym JNI_CreateJavaVM", dlerror());
 
@@ -81,9 +117,10 @@ int main(int argc, char **argv) {
         {"-Xnoimage-dex2oat", 0},       /* no compiler process: interpret */
         {"-Xms4m", 0},
         {"-Xmx48m", 0},
-        {"-Ximage:" HOME "/boot/boot.art", 0}, /* libraries compiled ahead of time, if the bundle has them */
+        {"-Ximage:" HOME "/boot/boot.art", 0}, /* libraries compiled ahead of time, if the bundle has them, */
+        {"-Xnorelocate", 0},            /* at the address they were compiled for: ART would move them by a multiple of 4 KiB, off the 64 KiB windows the phone wants code in */
     };
-    JavaVMInitArgs args = {JNI_VERSION_1_6, sizeof options / sizeof *options - !!access(HOME "/boot", F_OK), options, JNI_FALSE};
+    JavaVMInitArgs args = {JNI_VERSION_1_6, sizeof options / sizeof *options - 2 * !!access(HOME "/boot", F_OK), options, JNI_FALSE};
     JavaVM *vm;
     JNIEnv *env;
     start = ms();

@@ -24,7 +24,21 @@ public class Main {
 
     static int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 
+    /** Opens the activity, and runs the checks beside it once its first frame is up. */
     public static void main(String[] args) throws Exception {
+        violet.Host.shown = () -> new Thread(() -> {
+            try {
+                checks(args);
+                System.out.println("dex: checks done");
+            } catch (Throwable e) {
+                e.printStackTrace();
+                System.out.println("dex: checks failed: " + e);
+            }
+        }).start();
+        violet.Host.run(SketchActivity.class);
+    }
+
+    static void checks(String[] args) throws Exception {
         Greeter g = who -> "hello from a .dex on " + who;
         System.out.println("dex: " + g.greet(System.getProperty("java.vm.name") + ", " + System.getProperty("os.arch")));
 

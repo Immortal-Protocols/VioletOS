@@ -7,7 +7,9 @@ its libraries unchanged, checked against the SHA-256 in packages.txt. The
 image is the ordinary one with musl's loader in it (VIOLET_OPEN_LDSO=1, as the
 Mac app's emulator and the Moto G Play have); it goes to build/sel4/android-art.
 
-    python3 spikes/android-art/build.py [--bundle-only]"""
+    python3 spikes/android-art/build.py [--bundle-only] [--dex2oat FILE]
+
+with FILE from dex2oat.sh: the .dex files as ARM64 code, too (README.md)."""
 from pathlib import Path
 import hashlib
 import os
@@ -73,10 +75,55 @@ def d8():
     return fetch(url, sha256)
 
 
+def glass(out, link):
+    """screen/: VioletOS's drawing library, as the native half of violet.Glass."""
+    import build_initfs
+    cargo, env = build_initfs.cargo_build_env("aarch64")
+    target = build_initfs.ARCHES["aarch64"]["target"]
+    # A library beside musl's shared libc: none of a static program's start files.
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(["-C", "target-cpu=cortex-a53", "-C", "target-feature=-outline-atomics,-crt-static",
+                                                  "-C", "relocation-model=pic", f"--remap-path-prefix={ROOT}=/violet"])
+    env["CARGO_TARGET_DIR"] = str(WORK / "cargo")
+    subprocess.run([cargo, "build", "--release", "--locked", "--target", target], cwd=HERE / "screen", env=env, check=True)
+    exports = WORK / "glass.map"
+    exports.write_text("{ global: Java_violet_*; local: *; };\n")
+    subprocess.run([*link, "-shared", "-Wl,-soname,libviolet_glass.so", f"-Wl,--version-script={exports},--gc-sections",
+                    "-Wl,-u,Java_violet_Glass_open", "-Wl,--whole-archive", WORK / f"cargo/{target}/release/libviolet_glass.a", "-Wl,--no-whole-archive",
+                    out.parent / "libgcc_s.so.1", "-lc", "-o", out], check=True)
+
+
+def allowed(path):
+    """The phone maps a bundle's code by the same rules as the image's: no segment
+    writable and executable, no code in a 64 KiB window with anything else."""
+    import elf_check
+    info = elf_check.inspect(path.read_bytes(), "aarch64")
+    bad = elf_check.problems(dict(info, interp=elf_check.ARCHES["aarch64"]["loader"]))
+    if bad:
+        raise SystemExit(f"{path.name}: {'; '.join(bad)}")
+
+
+def compiled(tree, dex2oat):
+    """The libraries' and the app's .dex as ARM64 code, by the dex2oat of
+    dex2oat.sh. The phone maps it from the bundle like any other code; without
+    it ART interprets, which works and is slow."""
+    root = Path(dex2oat).resolve().parents[1]
+    home = "/apps/dexhello"
+    env = dict(os.environ, LD_LIBRARY_PATH=f"{root}/lib64", ANDROID_ROOT=str(tree / "art"), ANDROID_DATA=str(WORK),
+               BOOTCLASSPATH=":".join(f"{home}/art/core-{n}-hostdex.jar" for n in ("oj", "libart")))
+    common = [dex2oat, "--instruction-set=arm64", "--instruction-set-variant=cortex-a53", "--host", "--compiler-filter=speed", "--strip",
+              "--avoid-storing-invocation", f"--android-root={home}/art", "--runtime-arg", "-Xms64m", "--runtime-arg", "-Xmx512m"]
+    jars = [f"art/core-{n}-hostdex.jar" for n in ("oj", "libart")]
+    (tree / "boot/arm64").mkdir(parents=True)
+    (tree / "oat/arm64").mkdir(parents=True)
+    subprocess.run([*common, *(f"--dex-file={tree / j}" for j in jars), *(f"--dex-location={home}/{j}" for j in jars),
+                    f"--oat-file={tree}/boot/arm64/boot.oat", f"--oat-location={home}/boot/arm64/boot.oat", f"--image={tree}/boot/arm64/boot.art", "--base=0x70000000"], env=env, check=True)
+    subprocess.run([*common, f"--dex-file={tree}/classes.dex", f"--dex-location={home}/classes.dex", f"--boot-image={tree}/boot/boot.art",
+                    f"--oat-file={tree}/oat/arm64/classes.odex", f"--oat-location={home}/oat/arm64/classes.odex", "--class-loader-context=PCL[]"], env=env, check=True)
+
+
 def main():
     import build_initfs
     import violet_toolchain as tc
-    import elf_check
     import vbundle
     tree = WORK / "bundle"
     for d in (tree, WORK / "classes"):
@@ -99,22 +146,23 @@ def main():
     subprocess.run([*link, "-fPIC", "-shared", "-Wl,-soname,libdl_bio.so.0", HERE / "launcher/libdl_bio.c", "-lc",
                     "-o", tree / "lib/libdl_bio.so.0"], check=True)
     subprocess.run([*link, "-fPIE", "-pie", sysroot / "lib/Scrt1.o", sysroot / "lib/crti.o", HERE / "launcher/main.c", "-lc",
-                    builtins, sysroot / "lib/crtn.o", "-Wl,-dynamic-linker,/lib/ld-musl-aarch64.so.1,--export-dynamic-symbol=mmap,--export-dynamic-symbol=getpwuid_r,-rpath,$ORIGIN/../lib",
+                    builtins, sysroot / "lib/crtn.o", "-Wl,-dynamic-linker,/lib/ld-musl-aarch64.so.1,--export-dynamic-symbol=mmap,--export-dynamic-symbol=getpwuid_r,--export-dynamic-symbol=process_vm_readv,-rpath,$ORIGIN/../lib",
                     "-o", tree / "bin/dexhello"], check=True)
-    # The phone maps a bundle's code by the same rules as the image's: no segment
-    # writable and executable, no code in a 64 KiB window with anything else.
+    glass(tree / "lib/libviolet_glass.so", link)
     for path in sorted([*(tree / "lib").iterdir(), tree / "bin/dexhello"]):
-        info = elf_check.inspect(path.read_bytes(), "aarch64")
-        bad = [why for why in elf_check.problems(dict(info, interp=elf_check.ARCHES["aarch64"]["loader"]))]
-        if bad:
-            raise SystemExit(f"{path.name}: {'; '.join(bad)}")
+        allowed(path)
 
     # Java to .dex, as the Android SDK does it.
     quiet = {k: v for k, v in os.environ.items() if k not in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")}
-    subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", WORK / "classes", *sorted((HERE / "java").glob("*.java"))],
+    subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", WORK / "classes", *sorted(f for d in ("java", "framework", "demo") for f in (HERE / d).rglob("*.java"))],
                    env=quiet, check=True)
     subprocess.run(["java", "-cp", d8(), "com.android.tools.r8.D8", "--release", "--min-api", "28", "--output", tree,
-                    *sorted((WORK / "classes").glob("*.class"))], env=quiet, check=True)
+                    *sorted((WORK / "classes").rglob("*.class"))], env=quiet, check=True)
+    if "--dex2oat" in sys.argv:
+        compiled(tree, sys.argv[sys.argv.index("--dex2oat") + 1])
+        for path in tree.glob("*/arm64/*.oat"):
+            allowed(path)
+        allowed(tree / "oat/arm64/classes.odex")
     BUNDLE.write_bytes(vbundle.pack_bundle(tree, "bin/dexhello", (HERE / "launcher/manifest.txt").read_text()))
     print(f"{BUNDLE.relative_to(ROOT)}: {BUNDLE.stat().st_size / 1048576:.1f} MiB, of them {(tree / 'classes.dex').stat().st_size} bytes of .dex")
     if "--bundle-only" in sys.argv:
