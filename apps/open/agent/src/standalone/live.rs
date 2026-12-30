@@ -79,8 +79,11 @@ fn models() -> Result<&'static Models> {
     let _lock = LOAD.lock().map_err(|_| FAILED)?;
     if MODELS.get().is_none() {
         let t = Instant::now();
-        let m = model_files(Path::new("/data"))?;
+        super::support::ensure("agent-zoey").map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
+        let root = if Path::new("/apps/agent-zoey/agent.turn-v3-a").exists() { "/apps/agent-zoey" } else { "/data" };
+        let m = model_files(Path::new(root))?;
         let _ = MODELS.set(m);
+        #[cfg(feature="phone-timing")]
         println!(
             "agent: live voice models loaded in {} ms",
             t.elapsed().as_millis()
@@ -94,6 +97,7 @@ fn pin(core: usize) {
         let mask = 1u64 << core;
         let rc =
             unsafe { libc::syscall(libc::SYS_sched_setaffinity, 0u64, 8u64, &mask as *const u64) };
+        #[cfg(feature="phone-timing")]
         println!("agent: live bind core={core} rc={rc}");
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
@@ -170,6 +174,7 @@ fn record(stop: &AtomicBool, tx: &mpsc::Sender<Result<Signal>>) -> Result<()> {
         move |audio| {
             let t = Instant::now();
             let result = turn.probability(audio).map_err(|e| e.to_string());
+            #[cfg(feature="phone-timing")]
             println!(
                 "agent: live turn {} ms probability {:?}",
                 t.elapsed().as_millis(),
@@ -218,10 +223,10 @@ fn record(stop: &AtomicBool, tx: &mpsc::Sender<Result<Signal>>) -> Result<()> {
             if used == FRAME {
                 used = 0;
                 let events = listener.ingest(&frame);
-                if events.is_empty() && listener.quiet_frames() == 0 {
+                if cfg!(feature="phone-timing") && events.is_empty() && listener.quiet_frames() == 0 {
                     last_voice = None;
                 }
-                if listener.quiet_frames() == 1 {
+                if cfg!(feature="phone-timing") && listener.quiet_frames() == 1 {
                     last_voice = Some(violet::device::monotonic_us().saturating_sub(32_000));
                 }
                 for event in events {

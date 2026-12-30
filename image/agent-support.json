@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "packages": [
+    {
+      "name": "violet-auth",
+      "title": "Violet Sign In",
+      "bytes": 263192576,
+      "sha256": "85b0b6fa43ccb5386477f4abac0ab0d2d57acbd48eb5982be17a68d750d9349a",
+      "metadata_sha256": "f84e25bcdea9042d58cb5c422904c1288df4f77a838393219b111b8257c18150",
+      "url": "https://downloads.tellviolet.com/os/support/85b0b6fa43ccb5386477f4abac0ab0d2d57acbd48eb5982be17a68d750d9349a/violet-auth.vbdl"
+    },
+    {
+      "name": "agent-zoey",
+      "title": "Violet Voice",
+      "bytes": 176488448,
+      "sha256": "b2c10d7da3200ba2bb0ea40d68093acbba3303109c469acb083dd53b2997ec6c",
+      "metadata_sha256": "105f2cbea49038b4633ecf6c0f43963d174d35ce6394c7b30d34d6ad432b350b",
+      "url": "https://downloads.tellviolet.com/os/support/b2c10d7da3200ba2bb0ea40d68093acbba3303109c469acb083dd53b2997ec6c/agent-zoey.vbdl",
+      "compatible_metadata_sha256": [
+        "4296ad3b2676d6d32c3bf211028e217cd634f0c3796cffcf7701cfad9786b1be"
+      ]
+    },
+    {
+      "name": "native-tools",
+      "title": "Build Tools",
+      "bytes": 521338880,
+      "sha256": "61e293b30f2372cb59c0ad14809449ad3bfba9d37ee7f8e8ec7f91bc31cb92e1",
+      "metadata_sha256": "20e622b14a00dcbc8a790e4ea1e260002db393779f2b6177394b47cfd7749743",
+      "url": "https://downloads.tellviolet.com/os/support/61e293b30f2372cb59c0ad14809449ad3bfba9d37ee7f8e8ec7f91bc31cb92e1/native-tools.vbdl"
+    },
+    {
+      "name": "violet-sdk",
+      "title": "Violet SDK",
+      "bytes": 34668544,
+      "sha256": "687ccd0ca34f813845fa2bf810b5c40e30f5d45cacde719c23cbcb27d3899169",
+      "metadata_sha256": "7013626dc895d3bc4883dd73c6688172e63f9e62481f9d1652637449dd9d6abc",
+      "url": "https://downloads.tellviolet.com/os/support/687ccd0ca34f813845fa2bf810b5c40e30f5d45cacde719c23cbcb27d3899169/violet-sdk.vbdl"
+    }
+  ]
+}

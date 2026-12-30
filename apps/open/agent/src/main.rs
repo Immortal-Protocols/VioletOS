@@ -2798,6 +2798,20 @@ fn top_edge_prioritizes_live_voice_and_never_reports_a_build_percentage() {
     }
 }
 
+// Existing paired phones keep Mac on their first upgrade. New, unpaired phones
+// can sign in and use Phone immediately; an explicit Phone selection persists.
+fn start_in_phone(paired: bool, saved: Option<&str>) -> bool {
+    !paired || saved == Some("phone")
+}
+
+#[test]
+fn startup_route_preserves_paired_macs_and_explicit_phone_choice() {
+    for saved in [None, Some("mac"), Some("phone"), Some("old-value")] {
+        assert!(start_in_phone(false, saved));
+        assert_eq!(start_in_phone(true, saved), saved == Some("phone"));
+    }
+}
+
 fn main() {
     let model_owner = match llm::Owner::acquire() {
         Ok(owner) => owner,
@@ -2973,9 +2987,10 @@ fn main() {
         view.refresh_phone();
         view
     });
-    if enabled { a.models.offer_phone(); }
+    if enabled { a.models.offer_phone(); standalone::prepare_support(); }
     // An old pairing is not a live connection. Prefer the owner's last route.
-    let mut on_phone = enabled && (!a.paired() || std::fs::read_to_string("/data/agent.route").as_deref().ok()!=Some("mac"));
+    let saved_route = std::fs::read_to_string("/data/agent.route").ok();
+    let mut on_phone = enabled && start_in_phone(a.paired(), saved_route.as_deref());
     if on_phone { a.focused=false; }
     if let Some(pairing) = a.saved.screenshot_pairing() {
         let (chat, lines) = chat::Chat::load(chat::PATH, &pairing);

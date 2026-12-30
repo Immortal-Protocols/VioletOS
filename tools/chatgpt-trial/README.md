@@ -1,4 +1,7 @@
-# Violet Agent direct text trial
+# Violet Agent direct ChatGPT implementation
+
+The standalone Agent and local voice are now part of standard AArch64 handset builds. See [Phone and Mac voice](../../docs/phone-voice.md) for the current setup and release assets. The build and prototype instructions below describe the earlier opt-in development workflow.
+
 
 This opt-in developer image lets the built-in Agent connect to OpenAI over Wi-Fi using [Sign in with ChatGPT for open-source clients](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). The phone remains the OAuth client. It needs the matching Violet Sign In browser installed once. It requires no Mac relay or developer API key for chat. An eligible ChatGPT account and permission to use the plan are required.
 

@@ -395,6 +395,7 @@ pub(super) fn start_workers() {
         let mask = 1u64 << core;
         let rc =
             unsafe { libc::syscall(libc::SYS_sched_setaffinity, 0u64, 8u64, &mask as *const u64) };
+        #[cfg(feature="phone-timing")]
         println!("agent: phonon bind core={core} rc={rc}");
     }
     static START: std::sync::Once = std::sync::Once::new();
@@ -414,6 +415,7 @@ pub(super) fn start_workers() {
                 });
             },
         );
+        #[cfg(feature="phone-timing")]
         println!("agent: phonon pool participants {size}");
     });
 }
@@ -450,8 +452,10 @@ fn cached(cache: &OnceLock<Result<Synth>>) -> Result<&Synth> {
     cache
         .get_or_init(|| {
             let start = Instant::now();
+            super::support::ensure("agent-zoey").map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
             let synth = load(Path::new(ROOT))?;
             prime(&synth)?;
+            #[cfg(feature="phone-timing")]
             println!("agent: phonon loaded in {} ms", start.elapsed().as_millis());
             Ok(synth)
         })
@@ -516,6 +520,7 @@ fn produce(
         super::timing::mark("lead_ms", usize::MAX);
     }
     super::timing::mark("synth_end", count);
+    #[cfg(feature="phone-timing")]
     println!(
         "agent: phonon generated {} ms in {} ms",
         count / 24,
@@ -583,6 +588,7 @@ fn consume<W: Write>(
         }
     }
     super::timing::mark("max_feed_wait_ms", max_gap as usize);
+    #[cfg(feature="phone-timing")]
     println!(
         "agent: phonon output written in {} ms",
         playing.elapsed().as_millis()

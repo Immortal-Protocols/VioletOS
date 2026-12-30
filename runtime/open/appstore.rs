@@ -518,6 +518,20 @@ impl Store {
         self.entries.iter().any(|e| e.bundle && e.name == "violet-auth" && e.hash == pin)
     }
 
+    /// Sealed bundle metadata identity, including all payload chunk hashes.
+    pub fn support_package(&self, name: &str) -> String {
+        if !matches!(name, "violet-auth" | "agent-zoey" | "native-tools" | "os-inputs" | "violet-sdk") {
+            return String::from("error unknown support package");
+        }
+        let Some(entry) = self.entries.iter().find(|e| e.bundle && e.name == name) else {
+            return String::from("error missing");
+        };
+        let mut out = String::from("ok ");
+        const HEX: &[u8] = b"0123456789abcdef";
+        for b in entry.hash { out.push(HEX[(b >> 4) as usize] as char); out.push(HEX[(b & 15) as usize] as char); }
+        out
+    }
+
     /// Verify before advancing. A failed write retains the stricter decision
     /// in RAM and a retry must actually persist it, even for the same bytes.
     pub fn accept_verdicts(&mut self, m: &mut dyn Medium, bytes: &[u8], signature: &[u8],
@@ -2103,6 +2117,18 @@ fn unpack(fs: &mut Fs, data: &[u8]) -> Result<usize, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn support_identity_comes_from_the_sealed_entry_and_requires_a_bundle() {
+        let store = Store {
+            entries: alloc::vec![
+                Entry { name: "agent-zoey".into(), bundle: true, hash: [0xab;32], ..Entry::default() },
+                Entry { name: "violet-auth".into(), bundle: false, hash: [0xab;32], ..Entry::default() },
+            ], ..Store::default()
+        };
+        assert_eq!(store.support_package("agent-zoey"), alloc::format!("ok {}", "ab".repeat(32)));
+        assert_eq!(store.support_package("violet-auth"), "error missing");
+        assert_eq!(store.support_package("notes"), "error unknown support package");
+    }
     #[test]
     fn preflight_counts_contiguous_space_and_keeps_the_old_version() {
         let fs = Fs::new(&[]);

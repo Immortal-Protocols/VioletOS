@@ -7,6 +7,7 @@ edition = "2021"
 default = []
 speaker-aec = []
 phone-voice = ["dep:regex", "dep:tinyasr", "dep:ptts", "dep:xn"]
+phone-timing = []
 phone-live = ["phone-voice", "dep:violet-live-turns"]
 
 [dependencies]

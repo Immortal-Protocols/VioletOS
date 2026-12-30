@@ -466,6 +466,8 @@ fn receive(socket: TcpListener, url: &str, cancel: &AtomicBool) -> Result<String
 }
 
 pub fn login(cancel: &AtomicBool) -> Result<()> {
+    super::support::ensure("violet-auth").map_err(|_| "Couldn’t prepare sign-in. Check Wi-Fi and retry.")?;
+    if cancel.load(Ordering::Acquire) { return Err("Sign-in cancelled."); }
     let old = load().ok();
     let client = old.as_ref().and_then(|v| v["client"].as_str());
     let a = Attempt::new();

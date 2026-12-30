@@ -1,4 +1,5 @@
-//! Temporary timing experiment. Never record conversation content.
+//! Optional timing diagnostics. Shipping builds perform no timing I/O.
+#![allow(dead_code, unused_variables)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use violet::device::monotonic_us as now;
 static ACTIVE:AtomicBool=AtomicBool::new(false);
@@ -7,9 +8,10 @@ static SEEN:AtomicUsize=AtomicUsize::new(0);
 static FINAL:AtomicBool=AtomicBool::new(false);
 static PAINT:AtomicBool=AtomicBool::new(false);
 static BYTES:AtomicUsize=AtomicUsize::new(0);
-pub fn at(event:&str,us:u64,n:usize){println!("VT {event} {us} {n}");}
-pub fn mark(event:&str,n:usize){at(event,now(),n);}
+pub fn at(event:&str,us:u64,n:usize){#[cfg(feature="phone-timing")] println!("VT {event} {us} {n}");}
+pub fn mark(event:&str,n:usize){if cfg!(feature="phone-timing"){at(event,now(),n);}}
 pub fn release(live: bool){
+    if !cfg!(feature="phone-timing") { return; }
     ACTIVE.store(true, Relaxed);
     NEW.store(false, Relaxed);
     SEEN.store(0, Relaxed);

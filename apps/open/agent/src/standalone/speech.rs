@@ -92,8 +92,11 @@ fn models() -> Result<&'static tinyasr::Models> {
     let _guard = LOAD.lock().map_err(|_| MODEL)?;
     if MODELS.get().is_none() {
         let t = Instant::now();
-        let models = load(Path::new("/data"))?;
+        super::support::ensure("agent-zoey").map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
+        let root = if Path::new("/apps/agent-zoey/agent.ptt-c2e03f26-vad").exists() { "/apps/agent-zoey" } else { "/data" };
+        let models = load(Path::new(root))?;
         let _ = MODELS.set(models);
+        #[cfg(feature="phone-timing")]
         println!(
             "agent: speech models loaded in {} ms",
             t.elapsed().as_millis()
@@ -222,6 +225,7 @@ fn recognize(models: &tinyasr::Models, pcm: &[f32]) -> Result<String> {
         }
         line.push_str(&w.text);
     }
+    #[cfg(feature="phone-timing")]
     println!(
         "agent: {} ms speech decoded in {} ms",
         pcm.len() / 16,

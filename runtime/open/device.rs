@@ -3028,6 +3028,12 @@ impl Runtime {
                 }
             }
             Some("installed") => self.store.list(),
+            Some("support-package") => {
+                if !self.is_image_installer(i) { return String::from("error only the agent may query support packages"); }
+                let Some(name) = words.next() else { return String::from("error missing package"); };
+                if words.next().is_some() { return String::from("error extra arguments"); }
+                self.store.support_package(name)
+            }
             // My Violet, on the page of an app somebody put here: how much that keeps in its files. (For the same ones as the next, and for the same reason.)
             #[cfg(not(small_catalog))]
             Some("storage") if words.clone().count() == 1 => self.sys_keeps(i, words.next().unwrap_or("")),
