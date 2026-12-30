@@ -1,0 +1,425 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1680 1805" width="1680" height="1805">
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+    <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950" />
+    </marker>
+    <marker id="arr-pri" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a371f7" />
+    </marker>
+    <marker id="arr-hw" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff" />
+    </marker>
+  </defs>
+
+  <!-- Opaque Dark-Layered Backdrop -->
+  <rect x="0" y="0" width="1680" height="1805" rx="14" fill="#0d1017" />
+
+  <!-- Title Header -->
+  <rect x="16" y="14" width="1648" height="58" rx="10" fill="#161b26" stroke="#2d3446" stroke-width="1.5" />
+  <rect x="30" y="26" width="210" height="22" rx="11" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1" />
+  <text x="135" y="41" font-size="12" font-weight="700" text-anchor="middle" fill="#3fb950">DIAGRAM 2 · TARGET DESIGN</text>
+  <text x="254" y="42" font-size="17" font-weight="700" fill="#f0f6fc">VioletOS Target — Hardened Security &amp; Privacy-First Architecture</text>
+  <text x="30" y="63" font-size="12" fill="#9aa4b2">2-Tier Open Runtime · Formally Proved Policy Cores · Fogona TEE + RPMB + AVB Lock · Full ARM SMMU  ·  Policies Met: 28 / 28</text>
+  <text x="1648" y="63" font-size="12" text-anchor="end" fill="#9aa4b2">✓ Enforced   ★ Formally Proved (BFS/Kani/CapDL)   ◆ Silicon / TEE Enforced</text>
+
+  <!-- Column Headers -->
+  <text x="24" y="92" font-size="12" font-weight="700" fill="#8b949e" letter-spacing="1">TARGET HARDENED ARCHITECTURE</text>
+  <text x="1346" y="92" font-size="12" font-weight="700" fill="#3fb950" letter-spacing="1">HIGH-LEVEL SECURITY POLICIES (TARGET)</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 1: HARDENED EXTERNAL, NETWORK & COMPANION (y: 102..330, h=228) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="102" width="1302" height="228" rx="12" fill="#131722" stroke="#2d3446" stroke-width="1.5" />
+  <text x="32" y="126" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 1 · HARDENED NETWORK, RELAYS, COMPANIONS &amp; AUTHENTICATED USB</text>
+  <text x="1300" y="126" font-size="12" text-anchor="end" fill="#3fb950">Zero Cleartext Links · Explicit Consent · Minimized Metadata</text>
+
+  <rect x="32" y="140" width="244" height="174" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <text x="44" y="161" font-size="13" font-weight="700" fill="#f0f6fc">Internet, DoH/DoT &amp; Store</text>
+  <text x="44" y="183" font-size="12" fill="#3fb950">✓ Encrypted DNS (DoH/DoT) default</text>
+  <text x="44" y="203" font-size="12" fill="#3fb950">✓ Signed Store bundles + dev keys</text>
+  <text x="44" y="223" font-size="12" fill="#3fb950">✓ Local-first AI default; explicit</text>
+  <text x="44" y="241" font-size="12" fill="#3fb950">  cloud opt-in badge when external</text>
+  <text x="44" y="261" font-size="12" fill="#3fb950">✓ STUN opt-in; no Google 204 ping</text>
+  <text x="44" y="281" font-size="12" fill="#3fb950">✓ VIOLET_FAKE_HTTP test-only</text>
+  <text x="44" y="301" font-size="12" fill="#3fb950">✓ Reject truncated TLS (no EOF)</text>
+
+  <rect x="290" y="140" width="236" height="174" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <text x="302" y="161" font-size="13" font-weight="700" fill="#f0f6fc">Chariot Relay v2</text>
+  <text x="302" y="183" font-size="12" fill="#3fb950">✓ Ed25519 challenge-response auth</text>
+  <text x="302" y="203" font-size="12" fill="#3fb950">  (kills unauth hijack/evict DoS)</text>
+  <text x="302" y="223" font-size="12" fill="#3fb950">✓ Rotating epoch room IDs (HKDF)</text>
+  <text x="302" y="243" font-size="12" fill="#3fb950">  breaks permanent IP correlation</text>
+  <text x="302" y="263" font-size="12" fill="#3fb950">✓ Strict https:// &amp; wss:// only</text>
+  <text x="302" y="283" font-size="12" fill="#3fb950">✓ Per-IP &amp; per-room Redis quotas</text>
+  <text x="302" y="303" font-size="12" fill="#3fb950">✓ AEAD AAD covers header + room</text>
+
+  <rect x="540" y="140" width="252" height="174" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <text x="552" y="161" font-size="13" font-weight="700" fill="#f0f6fc">Paired Mac Companion</text>
+  <text x="552" y="183" font-size="12" fill="#3fb950">✓ auto_apps=false (every app</text>
+  <text x="552" y="201" font-size="12" fill="#3fb950">  needs trusted Display consent!)</text>
+  <text x="552" y="221" font-size="12" fill="#3fb950">✓ Coding agents sandboxed &amp;</text>
+  <text x="552" y="239" font-size="12" fill="#3fb950">  confirmed; no approval:never)</text>
+  <text x="552" y="259" font-size="12" fill="#3fb950">✓ On-phone Shield PII scrubbing</text>
+  <text x="552" y="279" font-size="12" fill="#3fb950">✓ gesture blocked near prompts</text>
+  <text x="552" y="299" font-size="12" fill="#3fb950">✓ VioletGlass gated to Ladybird</text>
+
+  <rect x="806" y="140" width="248" height="174" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <text x="818" y="161" font-size="13" font-weight="700" fill="#f0f6fc">iOS Phone Internet v2</text>
+  <text x="818" y="183" font-size="12" fill="#3fb950">✓ VioletRelayOpen- RETIRED</text>
+  <text x="818" y="203" font-size="12" fill="#3fb950">✓ WPA2/WPA3-SAE AP (≥128-bit)</text>
+  <text x="818" y="223" font-size="12" fill="#3fb950">✓ Noise/TLS-wrapped SOCKS5 bound</text>
+  <text x="818" y="241" font-size="12" fill="#3fb950">  to QR key ("violet-dev" gone)</text>
+  <text x="818" y="261" font-size="12" fill="#3fb950">✓ Authenticated time inside tunnel</text>
+  <text x="818" y="281" font-size="12" fill="#3fb950">✓ Bound strictly to hotspot subnet</text>
+  <text x="818" y="301" font-size="12" fill="#3fb950">✓ No privacy:.public host logs</text>
+
+  <rect x="1068" y="140" width="236" height="174" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+  <text x="1080" y="161" font-size="13" font-weight="700" fill="#f0f6fc">Authenticated USB</text>
+  <text x="1080" y="183" font-size="12" fill="#3fb950">✓ Ed25519 host key + challenge</text>
+  <text x="1080" y="203" font-size="12" fill="#3fb950">✓ Auto-off on unplug / timeout</text>
+  <text x="1080" y="223" font-size="12" fill="#3fb950">✓ 0x5e/0x70 blocked while locked</text>
+  <text x="1080" y="243" font-size="12" fill="#a371f7">★ PROVED: ALL Lock/Entry/Prompt</text>
+  <text x="1080" y="261" font-size="12" fill="#a371f7">  hidden &amp; untouchable over USB</text>
+  <text x="1080" y="281" font-size="12" fill="#3fb950">✓ 0x5d &amp; EP1 OUT gated on auth</text>
+  <text x="1080" y="301" font-size="12" fill="#3fb950">✓ USB_SETUP requires Display tap</text>
+
+  <!-- LAYER 1 POLICY COLUMN -->
+  <rect x="1346" y="102" width="318" height="228" rx="12" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <rect x="1346" y="102" width="318" height="30" rx="10" fill="#3fb950" fill-opacity="0.16" />
+  <text x="1360" y="122" font-size="12" font-weight="700" fill="#f0f6fc">L1 POLICIES</text>
+  <text x="1650" y="122" font-size="12" font-weight="700" text-anchor="end" fill="#3fb950">5/5 MET</text>
+  <text x="1360" y="152" font-size="12" font-weight="700" fill="#3fb950">✓ Encrypted &amp; auth external links</text>
+  <text x="1376" y="168" font-size="12" fill="#9aa4b2">WPA2/3 + Noise SOCKS5 + DoH + wss</text>
+  <text x="1360" y="192" font-size="12" font-weight="700" fill="#3fb950">✓ No silent remote code execution</text>
+  <text x="1376" y="208" font-size="12" fill="#9aa4b2">auto_apps=false + signed Store</text>
+  <text x="1360" y="232" font-size="12" font-weight="700" fill="#a371f7">★ Authenticated, prompt-safe USB</text>
+  <text x="1376" y="248" font-size="12" fill="#9aa4b2">Ed25519 auth + proved prompt mask</text>
+  <text x="1360" y="272" font-size="12" font-weight="700" fill="#3fb950">✓ Minimized network metadata</text>
+  <text x="1376" y="288" font-size="12" fill="#9aa4b2">Rotating rooms, opt-in STUN, no 204</text>
+  <text x="1360" y="312" font-size="12" font-weight="700" fill="#3fb950">✓ Strict TLS integrity (no hooks)</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 2: SEGREGATED APP TIERS (y: 350..550, h=200) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="350" width="1302" height="200" rx="12" fill="#131722" stroke="#2d3446" stroke-width="1.5" />
+  <text x="32" y="374" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 2 · SEGREGATED APP TIERS (TRUSTED SYSTEM APPS ISOLATED FROM UNTRUSTED / WEB APPS)</text>
+
+  <rect x="32" y="388" width="444" height="148" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <rect x="32" y="388" width="444" height="24" rx="7" fill="#3fb950" fill-opacity="0.16" />
+  <text x="44" y="404" font-size="12" font-weight="700" fill="#3fb950">TIER A · TRUSTED SYSTEM APPS (Home, Settings, Agent, Store)</text>
+  <text x="44" y="430" font-size="12" fill="#c9d1d9">• Agent: NO 127.0.0.1:7842 (Glass via auth cap to Ladybird)</text>
+  <text x="44" y="452" font-size="12" fill="#c9d1d9">• Agent: NO global set agent.cmd (narrow auth Home/Edge IPC)</text>
+  <text x="44" y="474" font-size="12" fill="#c9d1d9">• Settings: fp.unlock &amp; bio enroll need Display passcode check</text>
+  <text x="44" y="496" font-size="12" fill="#3fb950">✓ Wi-Fi PSKs, EAP keys, Agent keys &amp; WireGuard in StorageVault</text>
+  <text x="44" y="518" font-size="12" fill="#3fb950">✓ Runs under dedicated OPEN_SYS seL4 badge</text>
+
+  <rect x="496" y="388" width="806" height="148" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+  <rect x="496" y="388" width="806" height="24" rx="7" fill="#a371f7" fill-opacity="0.16" />
+  <text x="508" y="404" font-size="12" font-weight="700" fill="#a371f7">TIER B · UNTRUSTED &amp; WEB APPS (Ladybird + Isolated FFmpeg, Store Apps, Agent-Built Apps, BitChat)</text>
+  <text x="508" y="430" font-size="12" fill="#c9d1d9">• Ladybird: Cap-less FFmpeg helper · strict HTTPS (no fallback/downgrade) · HTTPS SSRF blocked · Shield ON</text>
+  <text x="508" y="452" font-size="12" fill="#c9d1d9">• Store &amp; Agent Apps: Explicit Cap::Net consent (ask_internet=true) · Sentinel-gated serve: · private /tmp quotas</text>
+  <text x="508" y="474" font-size="12" fill="#c9d1d9">• BitChat: Noise_XX E2EE · offline-only (no caps:net or Google 204) · rotating BLE RPA · signed time &amp; bounded frag</text>
+  <text x="508" y="496" font-size="12" fill="#3fb950">✓ Full RCE in Ladybird or a Store app stays trapped in OPEN_APP — zero seL4 path to Settings, Agent, or system /data</text>
+  <text x="508" y="518" font-size="12" fill="#a371f7">★ Runs under restricted OPEN_APP seL4 badge (optional 3rd OPEN_BROWSER badge for Ladybird)</text>
+
+  <!-- LAYER 2 POLICY COLUMN -->
+  <rect x="1346" y="350" width="318" height="200" rx="12" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <rect x="1346" y="350" width="318" height="30" rx="10" fill="#3fb950" fill-opacity="0.16" />
+  <text x="1360" y="370" font-size="12" font-weight="700" fill="#f0f6fc">L2 POLICIES</text>
+  <text x="1650" y="370" font-size="12" font-weight="700" text-anchor="end" fill="#3fb950">5/5 MET</text>
+  <text x="1360" y="400" font-size="12" font-weight="700" fill="#3fb950">✓ Untrusted apps isolated from system</text>
+  <text x="1376" y="416" font-size="12" fill="#9aa4b2">Tier A/B split + auth Glass &amp; Agent</text>
+  <text x="1360" y="438" font-size="12" font-weight="700" fill="#a371f7">★ Explicit consent for net &amp; servers</text>
+  <text x="1376" y="454" font-size="12" fill="#9aa4b2">ask_internet=true + serve: proved</text>
+  <text x="1360" y="476" font-size="12" font-weight="700" fill="#3fb950">✓ Browser media &amp; transport safety</text>
+  <text x="1376" y="492" font-size="12" fill="#9aa4b2">Split FFmpeg, strict HTTPS, Shield</text>
+  <text x="1360" y="514" font-size="12" font-weight="700" fill="#3fb950">✓ Encrypted, private BitChat mesh</text>
+  <text x="1360" y="536" font-size="12" font-weight="700" fill="#3fb950">✓ Long-term secrets in StorageVault</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 3: 2-TIER OPEN RUNTIME + PROVED CORES (y: 574..788, h=214) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="574" width="1302" height="214" rx="12" fill="#131722" stroke="#a371f7" stroke-width="2" />
+  <text x="32" y="598" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 3 · TWO-TIER OPEN RUNTIME SPLIT + FORMALLY VERIFIED PURE-RUST POLICY CORES</text>
+  <text x="1300" y="598" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">Kernel-Enforced seL4 Badges Separate System vs Untrusted Tiers</text>
+
+  <rect x="32" y="612" width="444" height="160" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2.5" />
+  <text x="44" y="633" font-size="13" font-weight="700" fill="#3fb950">Open Runtime · SYSTEM (Badge: OPEN_SYS)</text>
+  <text x="44" y="654" font-size="12" fill="#c9d1d9">• Hosts ONLY boot-image apps (Home, Settings, Agent, Store)</text>
+  <text x="44" y="674" font-size="12" fill="#c9d1d9">• Zero untrusted web/third-party syscall or bundle exposure</text>
+  <text x="44" y="694" font-size="12" fill="#c9d1d9">• Hardware-seeded CSPRNG (ABL rng-seed / MTK TRNG / virtio-rng)</text>
+  <text x="44" y="714" font-size="12" fill="#3fb950">✓ Narrow explicit IPC to OPEN_APP (launch/stop/Glass proxy)</text>
+  <text x="44" y="734" font-size="12" fill="#3fb950">✓ Still CANNOT forge Display grants or Sentinel OP_RECORD</text>
+  <text x="44" y="754" font-size="12" fill="#a371f7">★ Compiled w/ -fstack-protector-strong on all C glue</text>
+
+  <rect x="496" y="612" width="464" height="160" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2.5" />
+  <text x="508" y="633" font-size="13" font-weight="700" fill="#a371f7">Open Runtime · APPS (Badge: OPEN_APP) [Chokepoint]</text>
+  <text x="508" y="654" font-size="12" fill="#c9d1d9">• Hosts Ladybird*, Store apps, Agent-built apps, BitChat, Music</text>
+  <text x="508" y="674" font-size="12" fill="#3fb950">✓ Preserves unified Shield monitoring, lifecycle &amp; OOM chokepoint</text>
+  <text x="508" y="694" font-size="12" fill="#a371f7">★ ZERO seL4 cap to FP_CMD_PAGE, OPEN_SYS memory, or admin APIs</text>
+  <text x="508" y="714" font-size="12" fill="#3fb950">✓ Per-app /tmp namespaces + hard byte/inode quotas</text>
+  <text x="508" y="734" font-size="12" fill="#3fb950">✓ Hardware-seeded CSPRNG · Mic/Camera mapped only w/ Display grant</text>
+  <text x="508" y="754" font-size="12" fill="#9aa4b2">*Optional 3rd badge OPEN_BROWSER isolates Ladybird from other apps</text>
+
+  <rect x="974" y="612" width="328" height="160" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2.5" />
+  <text x="986" y="633" font-size="13" font-weight="700" fill="#a371f7">★ Proved Policy Cores (BFS + CI Kani)</text>
+  <text x="986" y="654" font-size="12" fill="#c9d1d9">1. Default-deny sysui::may + decide::sys_cap</text>
+  <text x="986" y="672" font-size="12" fill="#c9d1d9">2. Non-escalation manifest + Cap::Net consent</text>
+  <text x="986" y="690" font-size="12" fill="#c9d1d9">3. Mic / Camera / Bio / Lock BFS state machine</text>
+  <text x="986" y="708" font-size="12" fill="#c9d1d9">4. Display snapshot &amp; USB prompt privacy BFS</text>
+  <text x="986" y="726" font-size="12" fill="#c9d1d9">5. Panic-free Kani proofs: elf/bundle/shm_ring</text>
+  <text x="986" y="748" font-size="12" fill="#a371f7">★ Typed proof tokens (no raw bool bypass)</text>
+
+  <line x1="254" y1="536" x2="254" y2="610" stroke="#3fb950" stroke-width="2.2" marker-end="url(#arr-ok)" />
+  <line x1="728" y1="536" x2="728" y2="610" stroke="#a371f7" stroke-width="2.2" marker-end="url(#arr-pri)" />
+
+  <!-- LAYER 3 POLICY COLUMN -->
+  <rect x="1346" y="574" width="318" height="214" rx="12" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+  <rect x="1346" y="574" width="318" height="30" rx="10" fill="#a371f7" fill-opacity="0.16" />
+  <text x="1360" y="594" font-size="12" font-weight="700" fill="#f0f6fc">L3 POLICIES</text>
+  <text x="1650" y="594" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">5/5 MET (3 ★)</text>
+  <text x="1360" y="626" font-size="12" font-weight="700" fill="#a371f7">★ Privilege separation across tiers</text>
+  <text x="1376" y="642" font-size="12" fill="#9aa4b2">OPEN_SYS vs OPEN_APP badges</text>
+  <text x="1360" y="666" font-size="12" font-weight="700" fill="#a371f7">★ Default-deny /dev/violet/sys</text>
+  <text x="1376" y="682" font-size="12" fill="#9aa4b2">sysui::may &amp; mic/bio BFS proved</text>
+  <text x="1360" y="706" font-size="12" font-weight="700" fill="#3fb950">✓ Bounded per-app /tmp quotas</text>
+  <text x="1360" y="730" font-size="12" font-weight="700" fill="#3fb950">✓ Hardware-seeded CSPRNG</text>
+  <text x="1360" y="754" font-size="12" font-weight="700" fill="#a371f7">★ Formally verified policy &amp; parsers</text>
+  <text x="1376" y="770" font-size="12" fill="#9aa4b2">BFS + CI Kani on all 5 core suites</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 4: BADGE-ENFORCING SYSTEM SERVICES (y: 820..1204, h=384) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="820" width="1302" height="384" rx="12" fill="#131722" stroke="#2d3446" stroke-width="1.5" />
+  <text x="32" y="844" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 4 · ZERO-BLIND-TRUST, BADGE-ENFORCING seL4 SERVICES + DEDICATED TEE SERVICE</text>
+  <text x="1300" y="844" font-size="12" text-anchor="end" fill="#3fb950">Every Service Verifies seL4 Caller Badge &amp; Display-Minted Grants</text>
+
+  <line x1="184" y1="772" x2="184" y2="856" stroke="#3fb950" stroke-width="2.2" marker-end="url(#arr-ok)" />
+  <rect x="96" y="790" width="176" height="20" rx="4" fill="#1a2030" stroke="#3fb950" stroke-width="1" />
+  <text x="184" y="804" font-size="12" font-weight="700" text-anchor="middle" fill="#3fb950">seL4 Badge: OPEN_SYS</text>
+
+  <line x1="728" y1="772" x2="728" y2="856" stroke="#a371f7" stroke-width="2.2" marker-end="url(#arr-pri)" />
+  <rect x="604" y="790" width="248" height="20" rx="4" fill="#1a2030" stroke="#a371f7" stroke-width="1" />
+  <text x="728" y="804" font-size="12" font-weight="700" text-anchor="middle" fill="#a371f7">seL4 Badge: OPEN_APP (Restricted)</text>
+
+  <!-- Row 1 -->
+  <rect x="32" y="858" width="304" height="160" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+  <text x="44" y="879" font-size="13" font-weight="700" fill="#f0f6fc">Display / Compositor</text>
+  <text x="326" y="879" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">★ PROVED</text>
+  <text x="44" y="900" font-size="12" fill="#a371f7">★ Proved scene.rs + trusted.rs BFS</text>
+  <text x="44" y="920" font-size="12" fill="#3fb950">✓ SNAPSHOT_BEGIN_GRANTED DELETED</text>
+  <text x="44" y="938" font-size="12" fill="#3fb950">  (Display tracks touch grants)</text>
+  <text x="44" y="958" font-size="12" fill="#3fb950">✓ USB blocked on ALL Lock/Entry/Prompt</text>
+  <text x="44" y="978" font-size="12" fill="#3fb950">✓ Display alone authorizes Sentinel</text>
+  <text x="44" y="996" font-size="12" fill="#3fb950">  OP_RECORD &amp; Fingerprint enroll/delete</text>
+
+  <rect x="350" y="858" width="306" height="160" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+  <text x="362" y="879" font-size="13" font-weight="700" fill="#f0f6fc">Sentinel (Policy, Grants &amp; Shield)</text>
+  <text x="646" y="879" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">★ PROVED</text>
+  <text x="362" y="900" font-size="12" fill="#3fb950">✓ Per-device key from TEE/Storage</text>
+  <text x="362" y="918" font-size="12" fill="#3fb950">  (dev key &amp; SEAL_SECRET deleted)</text>
+  <text x="362" y="938" font-size="12" fill="#3fb950">✓ OP_RECORD accepted ONLY from Display</text>
+  <text x="362" y="958" font-size="12" fill="#3fb950">✓ .grants &amp; Shield last_seq anti-rollback</text>
+  <text x="362" y="978" font-size="12" fill="#3fb950">✓ VSP1 companion pairing wired</text>
+  <text x="362" y="998" font-size="12" fill="#3fb950">✓ On-phone Shield PII scrubbing</text>
+
+  <rect x="670" y="858" width="306" height="160" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+  <text x="682" y="879" font-size="13" font-weight="700" fill="#f0f6fc">Process Manager (procmgr)</text>
+  <text x="966" y="879" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">★ PROVED</text>
+  <text x="682" y="900" font-size="12" fill="#a371f7">★ Proved frames.rs + vma.rs + badges</text>
+  <text x="682" y="920" font-size="12" fill="#3fb950">✓ Badge-to-slot ownership: OPEN_APP</text>
+  <text x="682" y="938" font-size="12" fill="#3fb950">  cannot READ/WRITE OPEN_SYS slots</text>
+  <text x="682" y="958" font-size="12" fill="#3fb950">✓ POKE_CODE locked post-load &amp; off</text>
+  <text x="682" y="976" font-size="12" fill="#3fb950">  pinned()/sealed pages; SHM checked</text>
+  <text x="682" y="998" font-size="12" fill="#3fb950">✓ PROT_NONE stack guard + 47b ASLR</text>
+
+  <rect x="990" y="858" width="312" height="160" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+  <text x="1002" y="879" font-size="13" font-weight="700" fill="#f0f6fc">File Bridge &amp; Net Bridge</text>
+  <text x="1292" y="879" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">★ BADGED</text>
+  <text x="1002" y="900" font-size="12" fill="#3fb950">✓ Files: OPEN_APP HARD-BLOCKED from</text>
+  <text x="1002" y="918" font-size="12" fill="#3fb950">  owner=="", settings, agent, .grants,</text>
+  <text x="1002" y="936" font-size="12" fill="#3fb950">  VAULT_UNWRAP &amp; raw /apps writes</text>
+  <text x="1002" y="956" font-size="12" fill="#a371f7">★ Proved path_rule + canonicalization</text>
+  <text x="1002" y="976" font-size="12" fill="#3fb950">✓ Net: Enforces Sentinel Cap::Net</text>
+  <text x="1002" y="996" font-size="12" fill="#3fb950">✓ Net: VPN_STOP restricted to OPEN_SYS</text>
+
+  <!-- Row 2 -->
+  <rect x="32" y="1030" width="304" height="160" rx="8" fill="#1a2030" stroke="#58a6ff" stroke-width="2" />
+  <text x="44" y="1051" font-size="13" font-weight="700" fill="#f0f6fc">Storage (Hardware-Bound Crypto)</text>
+  <text x="326" y="1051" font-size="12" font-weight="700" text-anchor="end" fill="#58a6ff">TEE+RPMB</text>
+  <text x="44" y="1072" font-size="12" fill="#58a6ff">◆ Keymaster-wrapped root key (no raw</text>
+  <text x="44" y="1090" font-size="12" fill="#58a6ff">  ROOT_SECTOR; dev key migrated)</text>
+  <text x="44" y="1110" font-size="12" fill="#3fb950">✓ Argon2id + Gatekeeper RPMB throttle</text>
+  <text x="44" y="1130" font-size="12" fill="#3fb950">✓ SealEvent::Reanchored bug REMOVED</text>
+  <text x="44" y="1150" font-size="12" fill="#3fb950">✓ Auth data + Keymaster rollback</text>
+  <text x="44" y="1170" font-size="12" fill="#3fb950">✓ Volatile crypt::wipe + full erase</text>
+
+  <rect x="350" y="1030" width="306" height="160" rx="8" fill="#1a2030" stroke="#58a6ff" stroke-width="2" />
+  <text x="362" y="1051" font-size="13" font-weight="700" fill="#f0f6fc">Dedicated TEE Service + Fingerprint</text>
+  <text x="646" y="1051" font-size="12" font-weight="700" text-anchor="end" fill="#58a6ff">SPLIT</text>
+  <text x="362" y="1072" font-size="12" fill="#58a6ff">◆ Tiny services/tee owns keymaster64,</text>
+  <text x="362" y="1090" font-size="12" fill="#58a6ff">  Gatekeeper &amp; LID_RPMB exclusively</text>
+  <text x="362" y="1110" font-size="12" fill="#3fb950">✓ Real user passcode in Gatekeeper</text>
+  <text x="362" y="1128" font-size="12" fill="#3fb950">  (hardcoded "violet" DELETED)</text>
+  <text x="362" y="1148" font-size="12" fill="#3fb950">✓ Enroll/delete needs Display approval</text>
+  <text x="362" y="1168" font-size="12" fill="#3fb950">✓ Real monotonic time (no static epoch)</text>
+
+  <rect x="670" y="1030" width="306" height="160" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <text x="682" y="1051" font-size="13" font-weight="700" fill="#f0f6fc">Radio (Wi-Fi/VPN) &amp; Bluetooth</text>
+  <text x="966" y="1051" font-size="12" font-weight="700" text-anchor="end" fill="#3fb950">HARDENED</text>
+  <text x="682" y="1072" font-size="12" fill="#3fb950">✓ Per-SSID randomized Wi-Fi MACs</text>
+  <text x="682" y="1090" font-size="12" fill="#3fb950">✓ wifi scan/list gated on Cap::Location</text>
+  <text x="682" y="1108" font-size="12" fill="#3fb950">✓ TLS 1.3 (no SHA-1/CBC) + SAE-only</text>
+  <text x="682" y="1126" font-size="12" fill="#3fb950">✓ Hardware TRNG distributed cleanly</text>
+  <text x="682" y="1144" font-size="12" fill="#3fb950">✓ BT: HW RNG, VolumeKey bond seal,</text>
+  <text x="682" y="1162" font-size="12" fill="#3fb950">  persisted GENERATION, RPA, wipe</text>
+  <text x="682" y="1180" font-size="12" fill="#3fb950">✓ WireGuard kill switch + DoH/DoT</text>
+
+  <rect x="990" y="1030" width="312" height="160" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <text x="1002" y="1051" font-size="13" font-weight="700" fill="#f0f6fc">GPU, Runtime Router &amp; OTA</text>
+  <text x="1292" y="1051" font-size="12" font-weight="700" text-anchor="end" fill="#3fb950">HARDENED</text>
+  <text x="1002" y="1072" font-size="12" fill="#3fb950">✓ GPU: Per-client SMMU CB0 + Adreno</text>
+  <text x="1002" y="1090" font-size="12" fill="#3fb950">  register protection + badge check</text>
+  <text x="1002" y="1110" font-size="12" fill="#3fb950">✓ Vulkan sigs bound to app/ver/expiry</text>
+  <text x="1002" y="1130" font-size="12" fill="#3fb950">✓ Router reads lock from Display</text>
+  <text x="1002" y="1150" font-size="12" fill="#3fb950">✓ OTA: ≥80-bit Key ID 3, strict v&gt;floor</text>
+  <text x="1002" y="1170" font-size="12" fill="#3fb950">✓ Signed VFL1 + scalable verdicts</text>
+
+  <!-- LAYER 4 POLICY COLUMN -->
+  <rect x="1346" y="820" width="318" height="384" rx="12" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+  <rect x="1346" y="820" width="318" height="30" rx="10" fill="#a371f7" fill-opacity="0.16" />
+  <text x="1360" y="840" font-size="12" font-weight="700" fill="#f0f6fc">L4 POLICIES</text>
+  <text x="1650" y="840" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">5/5 MET (2 ★)</text>
+
+  <text x="1360" y="876" font-size="12" font-weight="700" fill="#a371f7">★ Services enforce caller badge &amp; grants</text>
+  <text x="1376" y="894" font-size="12" fill="#9aa4b2">Files/Procmgr/Net verify seL4 badge;</text>
+  <text x="1376" y="910" font-size="12" fill="#9aa4b2">Sentinel OP_RECORD Display-only</text>
+
+  <text x="1360" y="942" font-size="12" font-weight="700" fill="#a371f7">★ Trusted UI &amp; passcode unspoofable</text>
+  <text x="1376" y="960" font-size="12" fill="#9aa4b2">Proved scene.rs + trusted.rs snapshot</text>
+  <text x="1376" y="976" font-size="12" fill="#9aa4b2">grants &amp; full USB prompt hiding</text>
+
+  <text x="1360" y="1008" font-size="12" font-weight="700" fill="#58a6ff">◆ Per-device tamper-evident storage</text>
+  <text x="1376" y="1026" font-size="12" fill="#9aa4b2">Keymaster HUK + Argon2id + RPMB</text>
+  <text x="1376" y="1042" font-size="12" fill="#9aa4b2">throttle + strict seal (no Reanchored)</text>
+
+  <text x="1360" y="1074" font-size="12" font-weight="700" fill="#58a6ff">◆ Passcode-gated biometrics &amp; TEE</text>
+  <text x="1376" y="1092" font-size="12" fill="#9aa4b2">Dedicated services/tee, real passcode</text>
+  <text x="1376" y="1108" font-size="12" fill="#9aa4b2">Gatekeeper, Display-approved enroll</text>
+
+  <text x="1360" y="1140" font-size="12" font-weight="700" fill="#3fb950">✓ RF privacy &amp; modern radio crypto</text>
+  <text x="1376" y="1158" font-size="12" fill="#9aa4b2">Per-SSID MAC, TLS 1.3, SAE-only,</text>
+  <text x="1376" y="1174" font-size="12" fill="#9aa4b2">WireGuard + VolumeKey BT seal</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 5: HARDENED seL4 KERNEL & SUPERVISOR (y: 1232..1414, h=182) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="1232" width="1302" height="182" rx="12" fill="#1a2030" stroke="#a371f7" stroke-width="2.5" />
+  <rect x="16" y="1232" width="1302" height="30" rx="10" fill="#a371f7" fill-opacity="0.16" />
+  <text x="32" y="1252" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 5 · HARDENED seL4 KERNEL (delta.py GOVERNED) &amp; SUPERVISOR (cap_verify THEOREMS A–F)</text>
+  <text x="1300" y="1252" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">Zero Unaudited SMCs · Zero Debug Syscalls in Release</text>
+
+  <rect x="32" y="1274" width="406" height="126" rx="8" fill="#131722" stroke="#3fb950" stroke-width="1.5" />
+  <text x="44" y="1294" font-size="12" font-weight="700" fill="#3fb950">Fogona Kernel Locked Down Under delta.py</text>
+  <text x="44" y="1314" font-size="12" fill="#c9d1d9">✓ KernelPrinting=OFF in VIOLET_RELEASE=1</text>
+  <text x="44" y="1332" font-size="12" fill="#c9d1d9">✓ 0x04 reboot &amp; 0x06 timer-kill REMOVED</text>
+  <text x="44" y="1350" font-size="12" fill="#c9d1d9">✓ handleDoubleFault() faults cleanly (no reset)</text>
+  <text x="44" y="1368" font-size="12" fill="#c9d1d9">✓ CI checks Fogona CMakeCache + file hashes</text>
+  <text x="44" y="1386" font-size="12" fill="#8b949e">Parity with Ellis/QEMU kernel/sel4/delta.json</text>
+
+  <rect x="452" y="1274" width="414" height="126" rx="8" fill="#131722" stroke="#58a6ff" stroke-width="1.5" />
+  <text x="464" y="1294" font-size="12" font-weight="700" fill="#58a6ff">Argument-Validating Narrow SMC Capability</text>
+  <text x="464" y="1314" font-size="12" fill="#c9d1d9">✓ KernelAllowSMCCalls=OFF in release</text>
+  <text x="464" y="1332" font-size="12" fill="#c9d1d9">✓ Dedicated fogona_tee_cap (like ellis_wifi_cap)</text>
+  <text x="464" y="1350" font-size="12" fill="#c9d1d9">✓ Kernel validates every PA arg ∈ TEE SHM</text>
+  <text x="464" y="1368" font-size="12" fill="#c9d1d9">✓ Post-link disassembly audit of all smc sites</text>
+  <text x="464" y="1386" font-size="12" fill="#c9d1d9">✓ Eliminates arbitrary-PA SHMBRIDGE TZ DMA</text>
+
+  <rect x="880" y="1274" width="422" height="126" rx="8" fill="#131722" stroke="#a371f7" stroke-width="1.5" />
+  <text x="892" y="1294" font-size="12" font-weight="700" fill="#a371f7">★ Extended cap_verify (Theorems A–F) &amp; Entropy</text>
+  <text x="892" y="1314" font-size="12" fill="#a371f7">★ Theorem F: ZERO seL4 path from OPEN_APP</text>
+  <text x="892" y="1332" font-size="12" fill="#a371f7">  to OPEN_SYS, TEE, FP, Storage, or Sentinel admin</text>
+  <text x="892" y="1350" font-size="12" fill="#3fb950">✓ Supervisor derives independent HW RNG seeds</text>
+  <text x="892" y="1368" font-size="12" fill="#3fb950">  for OPEN_SYS, OPEN_APP, Storage &amp; Bluetooth</text>
+  <text x="892" y="1386" font-size="12" fill="#3fb950">✓ Services built w/ -fstack-protector-strong</text>
+
+  <!-- LAYER 5 POLICY COLUMN -->
+  <rect x="1346" y="1232" width="318" height="182" rx="12" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+  <rect x="1346" y="1232" width="318" height="30" rx="10" fill="#a371f7" fill-opacity="0.16" />
+  <text x="1360" y="1252" font-size="12" font-weight="700" fill="#f0f6fc">L5 POLICIES</text>
+  <text x="1650" y="1252" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">4/4 MET (1 ★)</text>
+  <text x="1360" y="1282" font-size="12" font-weight="700" fill="#3fb950">✓ No EL0→EL1 debug/reset syscalls</text>
+  <text x="1376" y="1298" font-size="12" fill="#9aa4b2">KernelPrinting=OFF; 0x04/0x06 gone</text>
+  <text x="1360" y="1322" font-size="12" font-weight="700" fill="#3fb950">✓ Audited kernel delta &amp; SMC bounds</text>
+  <text x="1376" y="1338" font-size="12" fill="#9aa4b2">Fogona delta.py + PA-bounded TEE cap</text>
+  <text x="1360" y="1362" font-size="12" font-weight="700" fill="#a371f7">★ Static capability graph verified</text>
+  <text x="1376" y="1378" font-size="12" fill="#9aa4b2">cap_verify Theorems A–F (2-tier)</text>
+  <text x="1360" y="1402" font-size="12" font-weight="700" fill="#3fb950">✓ Hardened service builds (canaries)</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 6: LOCKED HARDWARE RoT & FULL SMMU (y: 1444..1668, h=224) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="1444" width="1302" height="224" rx="12" fill="#131722" stroke="#58a6ff" stroke-width="2" />
+  <text x="32" y="1468" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 6 · LOCKED HARDWARE ROOT OF TRUST, STRICT FIRMWARE &amp; FULL ARM SMMU DMA CONFINEMENT</text>
+  <text x="1300" y="1468" font-size="12" font-weight="700" text-anchor="end" fill="#58a6ff">Silicon Enforces Verified Boot, Key Binding &amp; DMA Walls</text>
+
+  <rect x="32" y="1482" width="406" height="170" rx="8" fill="#1a2030" stroke="#58a6ff" stroke-width="2" />
+  <text x="44" y="1503" font-size="13" font-weight="700" fill="#f0f6fc">Locked AVB Bootloader (Yellow State)</text>
+  <text x="44" y="1524" font-size="12" fill="#58a6ff">◆ avb_custom_key enrolled + bootloader LOCKED</text>
+  <text x="44" y="1542" font-size="12" fill="#58a6ff">◆ Owner-signed vbmeta covers boot, init_boot,</text>
+  <text x="44" y="1560" font-size="12" fill="#58a6ff">  vendor_boot, dtbo + monotonic rollback_index</text>
+  <text x="44" y="1580" font-size="12" fill="#3fb950">✓ ABL passes (deviceLocked=true, vbKey) to TZ</text>
+  <text x="44" y="1600" font-size="12" fill="#3fb950">✓ allow_any_signed_modem=False in RELEASE=1</text>
+  <text x="44" y="1618" font-size="12" fill="#3fb950">✓ Pinned SHA-256 for modem/adsp/wlan/ipa_fws</text>
+  <text x="44" y="1638" font-size="12" fill="#3fb950">✓ ufs_fw parser fuzzed / memory-safe Rust</text>
+
+  <rect x="452" y="1482" width="414" height="170" rx="8" fill="#1a2030" stroke="#58a6ff" stroke-width="2" />
+  <text x="464" y="1503" font-size="13" font-weight="700" fill="#f0f6fc">Full ARM SMMU DMA Confinement</text>
+  <text x="464" y="1524" font-size="12" fill="#58a6ff">◆ ipa_smmu_wlan (0x141) &amp; uc (0x142) moved</text>
+  <text x="464" y="1542" font-size="12" fill="#58a6ff">  OFF S2CR bypass → bounded Stage-1 banks!</text>
+  <text x="464" y="1562" font-size="12" fill="#3fb950">✓ USB DWC3, UFS, Camera in SMMU banks</text>
+  <text x="464" y="1582" font-size="12" fill="#3fb950">✓ GPU CB0 (per-client) + Display CB3 kept</text>
+  <text x="464" y="1602" font-size="12" fill="#3fb950">✓ Closed Qualcomm blobs boxed strictly inside</text>
+  <text x="464" y="1620" font-size="12" fill="#3fb950">  their own DMA rings (zero kernel/Storage PA)</text>
+  <text x="464" y="1640" font-size="12" fill="#3fb950">✓ Modem DSP powered off when cellular unused</text>
+
+  <rect x="880" y="1482" width="422" height="170" rx="8" fill="#1a2030" stroke="#58a6ff" stroke-width="2" />
+  <text x="892" y="1503" font-size="13" font-weight="700" fill="#f0f6fc">TrustZone Keymaster + UFS RPMB + HW RNG</text>
+  <text x="892" y="1524" font-size="12" fill="#58a6ff">◆ Storage root key wrapped by QSEE HUK</text>
+  <text x="892" y="1542" font-size="12" fill="#58a6ff">  &amp; bound to (deviceLocked, verifiedBootKey)</text>
+  <text x="892" y="1562" font-size="12" fill="#58a6ff">◆ Gatekeeper + RPMB enforces hardware PIN</text>
+  <text x="892" y="1580" font-size="12" fill="#58a6ff">  throttling (flash restore cannot reset retries)</text>
+  <text x="892" y="1600" font-size="12" fill="#3fb950">✓ TAG_ROLLBACK_RESISTANCE defeats replay</text>
+  <text x="892" y="1620" font-size="12" fill="#3fb950">✓ ABL /chosen/rng-seed + TRNG split at boot</text>
+  <text x="892" y="1640" font-size="12" fill="#8b949e">Future HW: StrongBox/Weaver + full IOMMU</text>
+
+  <!-- LAYER 6 POLICY COLUMN -->
+  <rect x="1346" y="1444" width="318" height="224" rx="12" fill="#1a2030" stroke="#58a6ff" stroke-width="2" />
+  <rect x="1346" y="1444" width="318" height="30" rx="10" fill="#58a6ff" fill-opacity="0.16" />
+  <text x="1360" y="1464" font-size="12" font-weight="700" fill="#f0f6fc">L6 POLICIES</text>
+  <text x="1650" y="1464" font-size="12" font-weight="700" text-anchor="end" fill="#58a6ff">4/4 MET (◆ HW)</text>
+  <text x="1360" y="1500" font-size="12" font-weight="700" fill="#58a6ff">◆ Locked verified boot to owner key</text>
+  <text x="1376" y="1516" font-size="12" fill="#9aa4b2">avb_custom_key yellow + vbmeta</text>
+  <text x="1360" y="1544" font-size="12" font-weight="700" fill="#3fb950">✓ Strict firmware pinning &amp; safe loader</text>
+  <text x="1376" y="1560" font-size="12" fill="#9aa4b2">Pinned hashes; fuzzed/Rust ufs_fw</text>
+  <text x="1360" y="1588" font-size="12" font-weight="700" fill="#58a6ff">◆ Hardware DMA confined by SMMU</text>
+  <text x="1376" y="1604" font-size="12" fill="#9aa4b2">WLAN/UC, USB, UFS, Cam, GPU, Disp</text>
+  <text x="1360" y="1632" font-size="12" font-weight="700" fill="#58a6ff">◆ Hardware-bound RoT &amp; anti-rollback</text>
+  <text x="1376" y="1648" font-size="12" fill="#9aa4b2">QSEE HUK + RPMB Gatekeeper/rollback</text>
+
+  <!-- Upward Hardware Trust Arrows -->
+  <line x1="234" y1="1482" x2="234" y2="1416" stroke="#58a6ff" stroke-width="2.2" marker-end="url(#arr-hw)" />
+  <line x1="658" y1="1482" x2="658" y2="1416" stroke="#58a6ff" stroke-width="2.2" marker-end="url(#arr-hw)" />
+  <line x1="1090" y1="1482" x2="1090" y2="1416" stroke="#58a6ff" stroke-width="2.2" marker-end="url(#arr-hw)" />
+
+  <!-- Bottom Summary Strip -->
+  <rect x="16" y="1690" width="1648" height="100" rx="10" fill="#161b26" stroke="#3fb950" stroke-width="1.5" />
+  <text x="32" y="1714" font-size="13" font-weight="700" fill="#3fb950">TARGET POLICY SCORECARD: 28 / 28 SATISFIED (8 FORMALLY PROVED ★ · 5 SILICON-ENFORCED ◆)</text>
+  <text x="32" y="1736" font-size="12" fill="#c9d1d9">1. Remote web/Store RCE → trapped in OPEN_APP (with Shield active); seL4 badges block Settings/Agent/system /data/mic/scanout/Mac pivot.</text>
+  <text x="32" y="1756" font-size="12" fill="#c9d1d9">2. Physical seizure + USB cable → locked AVB refuses foreign boot; QSEE Keymaster + RPMB Gatekeeper + Argon2id blocks flash dump &amp; GPU crack.</text>
+  <text x="32" y="1776" font-size="12" fill="#c9d1d9">3. RF / Network / Peripheral attack → SMMU blocks physical RAM DMA; DoH/DoT + MAC randomization + encrypted Phone Internet + auth Chariot protect metadata.</text>
+</svg>
