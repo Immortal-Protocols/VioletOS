@@ -4646,7 +4646,7 @@ extension Emulator {
             guard await isOwnerValid() else { return "error disconnected\n" }
             let ring = shmRing
             let session = ownerSession
-            let onLate: (@Sendable (ShmCmdResult) -> Void)? = cancelLateCallStart ? { lateRes in
+            let onLate: (@Sendable (ShmCmdResult) -> Void)? = cancelLateCallStart ? { @Sendable (lateRes: ShmCmdResult) in
                 guard lateRes.ok else { return }
                 let text = String(decoding: lateRes.data, as: UTF8.self)
                 if case let .started(lateID) = AppAPIWire.parseShmCall(text) {

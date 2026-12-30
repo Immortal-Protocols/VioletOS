@@ -4,6 +4,9 @@ use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ED25519};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "net")]
+pub mod cache;
+
 #[path = "../../../../store/verdict.rs"]
 mod verdict;
 use verdict::Verdicts;
@@ -45,11 +48,36 @@ pub struct App {
     pub title: String,
     pub description: String,
     pub stars: u32,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub language: String,
+    // Search also excludes projects with only revoked Mac assets. Keep these
+    // out of the phone's release selection and installation paths.
+    #[serde(default)]
+    mac_releases: Vec<MacDigest>,
     pub releases: Vec<Release>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MacDigest {
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Compatibility {
+    pub program: String,
+    pub min_api: u32,
+    pub requires: Vec<String>,
+    pub staged_bytes: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Release {
+    pub compatibility: Option<Compatibility>,
+    pub policy_api: Option<u32>,
+    pub policy_sha256: Option<String>,
+    pub update_policy: Option<String>,
     pub tag: String,
     #[serde(default)]
     pub published_at: String,
@@ -184,6 +212,52 @@ impl Catalogue {
         Verdicts::parse(&self.decisions).unwrap()
     }
 
+    /// Search project metadata, including source-only projects. A match never
+    /// grants an install, a review badge or a choice of release.
+    pub fn search(&self, query: &str) -> Vec<&App> {
+        let query = query.to_lowercase();
+        let verdicts = self.verdicts();
+        let mut hits: Vec<_> = self
+            .apps
+            .iter()
+            .filter(|a| {
+                if verdicts.blocks(Some(a.repo_id), &[0; 32]) {
+                    return false;
+                }
+                if !(a.releases.is_empty() && a.mac_releases.is_empty())
+                    && !a
+                        .releases
+                        .iter()
+                        .map(|r| &r.sha256)
+                        .chain(a.mac_releases.iter().map(|r| &r.sha256))
+                        .any(|digest| {
+                            hex(digest)
+                                .ok()
+                                .and_then(|d| d.try_into().ok())
+                                .is_some_and(|d| !verdicts.blocks(Some(a.repo_id), &d))
+                        })
+                {
+                    return false;
+                }
+                let fields = format!(
+                    "{}/{} {} {} {} {} {}",
+                    a.owner,
+                    a.repo,
+                    a.name,
+                    a.title,
+                    a.description,
+                    a.language,
+                    a.topics.join(" ")
+                )
+                .to_lowercase();
+                query.split_whitespace().all(|word| fields.contains(word))
+            })
+            .collect();
+        hits.sort_by_key(|a| std::cmp::Reverse(a.stars));
+        hits.truncate(10);
+        hits
+    }
+
     pub fn status(&self, repo: u64, release: &Release) -> &'static str {
         let Ok(hash) =
             hex(&release.sha256).and_then(|x| x.try_into().map_err(|_| "Invalid digest"))
@@ -223,6 +297,31 @@ mod tests {
         assert_eq!(release.caps, ["mic", "net"]);
         assert_eq!(doc.status(100, release), "Not reviewed");
         assert_eq!(doc.status(200, release), "Revoked");
+    }
+
+    #[test]
+    fn project_search_includes_source_only_matches_in_star_order() {
+        let mut doc = Catalogue::verify(
+            include_bytes!("../../../../store/tests/catalogue.json"),
+            &hex(include_str!("../../../../store/tests/signature.hex").trim()).unwrap(),
+            include_str!("../../../../store/tests/index.pub"),
+            include_str!("../../../../store/tests/verdict.pub"),
+        )
+        .unwrap();
+        doc.apps = (1..=12)
+            .map(|n| {
+                serde_json::from_value(json!({
+            "repo_id": n + 100, "owner_id": 42, "owner": "source", "repo": format!("meter-{n}"),
+            "name": format!("meter-{n}"), "title": "Sound meter", "description": "Decibel display",
+            "topics": ["audio"], "stars": n, "language": "Rust", "releases": []
+        })).unwrap()
+            })
+            .collect();
+        let hits = doc.search("SOUND  rust AUDIO decibel");
+        assert_eq!(hits.len(), 10);
+        assert_eq!(hits[0].repo, "meter-12");
+        assert_eq!(doc.search("source/meter-7").len(), 1);
+        assert!(doc.search("no-match").is_empty());
     }
 
     fn encode(data: &[u8]) -> String {
@@ -285,6 +384,7 @@ mod tests {
         assert!(check(bad).is_err());
         assert!(Catalogue::verify(b"{}", &[0; 64], &key, &vkey).is_err());
         let release = Release {
+            compatibility: None, policy_api: None, policy_sha256: None, update_policy: None,
             tag: "v1".into(),
             published_at: String::new(),
             asset: "demo.elf".into(),

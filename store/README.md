@@ -154,6 +154,19 @@ When multiple uncurated repositories target the same Mac package, only
 the one with that signed package name is eligible. Older clients still
 use the separate hosted catalog during rollout.
 
+Agent search uses the same signed project metadata, including repositories
+without releases. Search terms stay on the device running the tool. Each
+word must match the repository path, package, title, description, language
+or topics. Up to ten results appear by star count. Revoked repositories and
+projects whose indexed assets are all revoked are excluded. A search match
+never authorizes an install.
+
+Mac voice search uses the Apps and Games cache. The standalone phone Agent
+uses the Store reader with a separate file in its own sandbox. Each reader
+limits refresh attempts to once per minute. If a refresh fails, search may
+use an unexpired verified copy. An expired or missing catalog is reported
+as unavailable so an outage cannot masquerade as an empty search.
+
 Each inspected asset carries a signed `compatibility` object. Its
 `program` is `aarch64`, `aarch32` or `python`. The fields `min_api`,
 `requires` and `staged_bytes` describe the minimum system API, mandatory

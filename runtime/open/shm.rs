@@ -1034,6 +1034,18 @@ mod imp {
         fn shm_shell_query(&mut self, cmd: &str) -> String {
             let mut words = cmd.split_whitespace();
             match words.next() {
+                Some("store-target") => self.store.target_info(self.fs.local()),
+                Some("store-fit") => {
+                    let name = words.next().unwrap_or("");
+                    let size = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    if words.next() == Some("fresh-install-only") && self.store.has(name) {
+                        return String::from("Fresh installs only. Existing app kept.");
+                    }
+                    match self.store.preflight_bundle(self.fs.local(), name, size) {
+                        Ok(()) => String::from("ok"),
+                        Err(error) => error.message(),
+                    }
+                }
                 Some("installed") => self.store.list(),
                 Some("running") => {
                     let mut out = String::new();

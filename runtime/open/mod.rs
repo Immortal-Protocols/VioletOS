@@ -877,6 +877,7 @@ impl Runtime {
         self.fs.with(sysui::incident::FILE, |bytes| self.incidents.restore(bytes));
         btlink::data_ready();
         self.store = appstore::Store::load(self.fs.local_mut(), &mut data::AppWindow);
+        self.store.camera_mapped = self.camera;
         self.book = manifest::Book::load(&mut self.fs);
         self.overlay_load();
         self.twin_load();
@@ -4058,6 +4059,7 @@ fn boot() -> &'static mut Runtime {
     let inventory = request(GET, INVENTORY, 0);
     rt.audio = inventory.op == OK && inventory.value & (1 << AUDIO_COMPONENT) != 0;
     rt.camera = inventory.op == OK && inventory.value & (1 << CAMERA_COMPONENT) != 0;
+    rt.store.camera_mapped = rt.camera;
     rt.fp = inventory.op == OK && inventory.value & (1 << 30) != 0;
     if gpu::probe() {
         log!("gpu: /dev/dri/renderD128 ready");

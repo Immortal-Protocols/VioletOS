@@ -30,7 +30,7 @@ Everything else under `/data` is an app's, and stays on the volume. The bridge a
 - **fsync** commits what Storage holds. Storage counts its commits; the bridge only remembers whether anything was sent since the last one, and a bridge that started again after a fault assumes something was. So fsync cannot answer 0 for a write that no commit covers.
 - **Commit in the background**: a change that no fsync follows is committed by a pass of the write-back within about 64 passes, as the system's own files are.
 
-With no data volume (an emulator without a disk) or one that could not be read, nothing is passed on: all of `/data` is in memory here and nothing is kept, as before.
+With no data volume (an emulator without a disk) or one that could not be read, nothing is passed on: all of `/data` is in memory here and nothing is kept, as before. When Storage fails later, requests about the apps' files are answered `EIO` until the restart: the files are on the volume, so they are not said to be missing.
 
 ## Each app's view
 

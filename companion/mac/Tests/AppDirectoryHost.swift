@@ -208,20 +208,25 @@ enum AppDirectoryHost {
             let decisions = header + repoID + hash + (block ?? Data())
             let sig = try offline.signature(for: decisions).derRepresentation
             var release: [String: Any] = ["url": url, "size": 1000, "asset": name, "sha256": hex(hash)]
+            let facts: [String: Any] = ["program": "aarch64", "min_api": 1, "requires": [], "staged_bytes": 131072]
+            release["compatibility"] = facts
             release["asset_id"] = asset
             release["tag"] = "v1"
             release["published_at"] = "2026-12-19T00:00:00Z"
-            var releases = [release]
+            var entry: [String: Any] = ["repo_id": 11, "owner_id": 21, "owner": "maker", "repo": "radio", "releases": [release]]
             if newer {
-                releases.insert(["asset_id": 44, "tag": "v2", "published_at": "2026-12-20T00:00:00Z",
-                                 "asset": name, "size": 1100, "sha256": hex(Data(repeating: 8, count: 32)),
-                                 "url": url.replacingOccurrences(of: "/v1/", with: "/v2/")], at: 0)
+                var macFacts = facts
+                macFacts["staged_bytes"] = (9 << 20) + 65536
+                let mac: [String: Any] = ["compatibility": macFacts, "asset_id": 44, "tag": "v2", "published_at": "2026-12-20T00:00:00Z",
+                                 "asset": name, "size": 9 << 20, "sha256": hex(Data(repeating: 8, count: 32)),
+                                 "url": url.replacingOccurrences(of: "/v1/", with: "/v2/")]
+                entry["mac_releases"] = [mac]
             }
             let time = Int(now.timeIntervalSince1970)
             let body = try JSONSerialization.data(withJSONObject: [
                 "schema_version": 1, "sequence": seq, "generated_at": time, "expires": time + 3600,
                 "verdicts": ["body": hex(decisions), "signature": hex(sig)],
-                "apps": [["repo_id": 11, "owner_id": 21, "owner": "maker", "repo": "radio", "releases": releases]]])
+                "apps": [entry]])
             return try DirectoryRank.Snapshot(body: body, signature: index.signature(for: body))
         }
         let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -245,6 +250,27 @@ enum AppDirectoryHost {
             let body = try JSONSerialization.data(withJSONObject: doc)
             return try .init(body: body, signature: index.signature(for: body), etag: "test")
         }
+        let sources: [[String: Any]] = (1...12).map { n in
+            ["repo_id": n + 100, "owner_id": 42, "owner": "source", "repo": "meter-\(n)",
+             "title": "Sound meter", "description": "Decibel display", "topics": ["audio"],
+             "stars": n, "language": "Rust", "releases": [] as [String]]
+        }
+        let projects = try replaceApps(sources, sequence: 2)
+        var requests = 0
+        let directory = AppDirectoryStore(cache: nil, keys: keys, bundled: nil) { _ in
+            requests += 1
+            await Task.yield()
+            return projects
+        }
+        let opening = Task { @MainActor in await directory.refresh() }
+        await Task.yield()
+        let results = await directory.search("SOUND  rust AUDIO decibel")
+        await opening.value
+        precondition(results?.count == 10 && results?.first?["repo"] as? String == "source/meter-12")
+        let narrowed = await directory.search("source/meter-7")
+        precondition(narrowed?.count == 1 && requests == 1 && directory.gallery.isEmpty)
+        precondition(directory.rank?.search("no-match")?.isEmpty == true)
+        precondition(directory.rank?.search("", now: later) == nil)
         let original = try JSONSerialization.jsonObject(with: snapshot.body) as! [String: Any]
         var row = (original["apps"] as! [[String: Any]])[0]
         row["name"] = "radio"
@@ -253,9 +279,14 @@ enum AppDirectoryHost {
                                   "published_at": "2026-12-21T00:00:00Z", "updated_at": "2026-12-21T01:00:00Z",
                                   "url": "https://github.com/maker/radio/releases/download/v3/" + py,
                                   "sha256": hex(Data(repeating: 9, count: 32))]
+        mac["compatibility"] = ["program": "python", "min_api": 1, "requires": [], "staged_bytes": 131072] as [String: Any]
         row["mac_releases"] = [mac]
         next = try replaceApps([row], sequence: 2)
         await store.refresh(now: now.addingTimeInterval(61))
+        precondition(store.gallery[0].unavailable != nil)
+        let preview = StoreTarget("1 aarch64 500000 preview")
+        let room = ["store-fit radio 131072": "ok"]
+        store.previewInventory([], target: preview, storage: room)
         let reviewed = store.gallery[0]
         precondition(reviewed.release?.store?.tag == "v1" && store.permits(reviewed))
         let developer = reviewed.choosing(reviewed.alternative!)
@@ -265,6 +296,7 @@ enum AppDirectoryHost {
             precondition(previous?.etag == "test")
             return previous!
         }
+        cached.previewInventory([], target: preview, storage: room)
         await cached.refresh(now: now.addingTimeInterval(122))
         precondition(cached.status == .idle && cached.gallery == [reviewed])
         await cached.refresh(now: later)
@@ -300,11 +332,22 @@ enum AppDirectoryHost {
         precondition(empty.rank != nil && empty.gallery.isEmpty, "a removed listing must not return offline")
         let split = try DirectoryRank(signed(2, 2, newer: true), keys: keys)
         var raw = app
-        raw.release = split.listing(app).alternative
-        let primary = split.listing(raw)
+        let target = StoreTarget("1 aarch64 12000000 preview")
+        let storage = ["store-fit radio 131072": "ok", "store-fit radio 9502720": "ok"]
+        let limited = split.listing(app, target: StoreTarget("1 aarch64 500000 preview"), storage: storage)
+        precondition(limited.release?.store?.tag == "v1" && limited.alternative == nil)
+        precondition(split.storageQueries(for: [app], target: target!, installed: []) == Set(storage.keys))
+        precondition(split.listing(app, target: target, storage: [:]).unavailable != nil)
+        precondition(split.listing(app, target: target, storage: storage.mapValues { _ in "App storage full" }).unavailable == "App storage full")
+        precondition(split.listing(app, target: nil, storage: storage).unavailable != nil)
+        precondition(split.listing(app, target: StoreTarget("0 aarch64 500000 preview"), storage: storage).unavailable != nil)
+        precondition(split.listing(app, target: StoreTarget("1 aarch32 500000 phone"), storage: storage).unavailable != nil)
+        precondition(split.listing(app, target: StoreTarget("1 aarch64 1000 preview"), storage: storage).unavailable != nil)
+        raw.release = split.listing(app, target: target, storage: storage).alternative
+        let primary = split.listing(raw, target: target, storage: storage)
         precondition(primary.release?.store?.tag == "v1" && split.includes(primary))
         precondition(primary.alternative?.store?.tag == "v2" && primary.alternative?.store?.reviewed == false)
-        precondition(split.listing(raw, now: later).unavailable != nil)
+        precondition(split.listing(raw, target: target, storage: storage, now: later).unavailable != nil)
         let dev = primary.choosing(primary.alternative!)
         precondition(!split.includes(dev))
         var choices = CatalogReceipts(directory: cache)
@@ -349,6 +392,7 @@ enum AppDirectoryHost {
         precondition((try? DirectoryRank(.init(body: snapshot.body + Data([32]), signature: snapshot.signature), keys: keys)) == nil)
         for block in [repoID + Data(count: 32), Data(count: 8) + hash] {
             let revoked = try DirectoryRank(signed(2, 2, block: block), keys: keys)
+            precondition(revoked.search("radio")?.isEmpty == true)
             precondition(revoked.accepts(after: rank, now: now) && !revoked.includes(app))
             precondition(!rank.accepts(after: revoked, now: now))
             let rollback = try DirectoryRank(signed(3, 3), keys: keys)
