@@ -401,3 +401,30 @@ final class EmulatorProcessGuard {
         return TimeInterval(endNs - nowNs) / 1_000_000_000.0
     }
 }
+
+/// A checkout image needs the Mac's build tools. The signed app compiler's
+/// Python cannot load pip's lxml extension, and its linker uses a reduced SDK.
+enum CheckoutImageBuild {
+    static func run(repo: URL, log: URL) throws -> Int32 {
+        let process = Process()
+        process.currentDirectoryURL = repo
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/make")
+        // Recheck even an existing .deps stamp left by the old Terminal command.
+        process.arguments = ["-W", "tools/requirements-sel4.txt", "qemu-image"]
+        var env = ProcessInfo.processInfo.environment
+        env["VIOLET_HERMETIC_TOOLCHAIN"] = "0"
+        env["PATH"] = ["/opt/homebrew/opt/python@3.12/libexec/bin", "/opt/homebrew/bin",
+                       "/usr/local/bin", NSHomeDirectory() + "/.cargo/bin",
+                       env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"].joined(separator: ":")
+        process.environment = env
+        process.standardInput = FileHandle.nullDevice
+        let fd = Darwin.open(log.path, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+}
