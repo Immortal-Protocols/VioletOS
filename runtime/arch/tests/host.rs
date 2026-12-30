@@ -371,8 +371,8 @@ fn aarch64_calls_translate_to_one_numbering() {
     // Every table entry translates, and none lands on another entry's AArch32 number.
     let mut seen = std::collections::HashSet::new();
     for call in arch::linux::CALLS {
-        let (n, _) = internal_call(&AARCH64, call.aarch64.into()).unwrap();
-        assert_eq!(n, u32::from(call.aarch32));
+        let (n, layout) = internal_call(&AARCH64, call.aarch64.into()).unwrap();
+        assert_eq!((n, layout), (u32::from(call.aarch32), call.layout));
         assert!(seen.insert(n), "{} shares AArch32 number {n}", call.name);
     }
     // The fork helper's number gets through decode_syscall (below 0x10000) and is no Linux call.
