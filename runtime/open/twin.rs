@@ -7,7 +7,7 @@
 //! and defense-in-depth secret/transient exclusions.
 #![allow(dead_code)]
 
-use alloc::collections::BTreeMap;
+use super::small::Small;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -19,6 +19,12 @@ pub const COMMIT_FILE: &str = "/etc/violet-commit";
 pub const MAX_PREFS_BYTES: usize = 16 * 1024;
 /// Upper bound on serialized `/data/home.layout` mirrored via `twin.home_layout=`.
 pub const MAX_HOME_LAYOUT_BYTES: usize = 16 * 1024;
+/// Upper bound on a single VBDL1 bundle mirrored over Phone Twin (32 MiB;
+/// covers shipped v22 Vulkan game bundles such as 17,104,896-byte `dead-west.vbdl`
+/// while staying below Mac `maxAppBytes` = 64 MiB and excluding huge browsers).
+pub const MAX_TWIN_BUNDLE_BYTES: u32 = 32 * 1024 * 1024;
+/// Maximum raw VBDL1 bytes returned by a single `twin-apps read` call (64 KiB).
+pub const MAX_TWIN_BUNDLE_READ_BYTES: usize = 64 * 1024;
 /// Explicit sentinel emitted when `/data/home.layout` does not exist on the phone.
 pub const HOME_LAYOUT_ABSENT: &str = "-";
 
@@ -236,8 +242,19 @@ pub fn is_mirrorable_app_path(path: &str) -> bool {
     true
 }
 
-fn collect_mirrorable_entries(raw: &str) -> BTreeMap<&str, &str> {
-    let mut entries: BTreeMap<&str, &str> = BTreeMap::new();
+/// Strict single-segment app name validator for `twin-apps stat/read <name>`.
+pub fn is_mirrorable_bundle_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 120 || name.contains('/') {
+        return false;
+    }
+    let mut path = String::with_capacity(6 + name.len());
+    path.push_str("/apps/");
+    path.push_str(name);
+    !matches!(path.as_str(), "/apps/.home" | "/apps/.manifests") && is_mirrorable_app_path(&path)
+}
+
+fn collect_mirrorable_entries(raw: &str) -> Small<&str, &str> {
+    let mut entries: Small<&str, &str> = Small::new();
     for line in raw.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -258,13 +275,13 @@ fn collect_mirrorable_entries(raw: &str) -> BTreeMap<&str, &str> {
 /// for priority keys (such as `fp.rev`, `fp.form`, `fp.look`, `fp.theme`) and `keep_priority`
 /// entries first so optional tail entries cannot push critical keys out. Returns `(text, truncated)`.
 fn serialize_prefs_bounded<'a>(
-    entries: &BTreeMap<impl AsRef<str> + Ord, impl AsRef<str>>,
+    entries: &Small<impl AsRef<str>, impl AsRef<str> + Ord>,
     keep_priority: impl Fn(&str, &str) -> bool,
 ) -> (String, bool) {
-    let mut selected: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut selected: Small<&str, &str> = Small::new();
     let mut used = 0usize;
     let mut truncated = false;
-    for (k, v) in entries {
+    for (k, v) in entries.iter() {
         let (ks, vs) = (k.as_ref(), v.as_ref());
         if keep_priority(ks, vs) {
             let need = ks.len() + 1 + vs.len() + 1;
@@ -276,7 +293,7 @@ fn serialize_prefs_bounded<'a>(
             }
         }
     }
-    for (k, v) in entries {
+    for (k, v) in entries.iter() {
         let (ks, vs) = (k.as_ref(), v.as_ref());
         if !keep_priority(ks, vs) {
             let need = ks.len() + 1 + vs.len() + 1;
@@ -289,7 +306,7 @@ fn serialize_prefs_bounded<'a>(
         }
     }
     let mut out = String::with_capacity(used);
-    for (k, v) in selected {
+    for (k, v) in selected.iter() {
         out.push_str(k);
         out.push('=');
         out.push_str(v);
@@ -341,6 +358,8 @@ pub fn is_excluded_pref_entry(key: &str, value: &str) -> bool {
         "cellular.",
         "sim.",
         "twin.",
+        // what the OS Store put on this one phone, and since when (apps/open/home/src/changed.rs)
+        "osstore.",
     ];
     for p in EXCLUDED_PREFIXES {
         if key_lower.starts_with(p) {
@@ -713,7 +732,7 @@ fn is_priority_pref_key(k: &str) -> bool {
 /// `twin.home_layout=` / `twin.home_layout=-` unlinks it, valid JSON replaces it, and a
 /// non-empty blob omitting `twin.home_layout=` preserves any existing `/data/home.layout`.
 pub fn plan_twin_prefs_apply(existing_settings: &str, blob: &[u8]) -> TwinPrefsPlan {
-    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+    let mut entries: Small<String> = Small::new();
     let mut old_rev: u64 = 0;
     for line in existing_settings.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -752,7 +771,7 @@ pub fn plan_twin_prefs_apply(existing_settings: &str, blob: &[u8]) -> TwinPrefsP
             prefs_only.push_str(line);
             prefs_only.push('\n');
         }
-        for (k, v) in collect_mirrorable_entries(&prefs_only) {
+        for (&k, &v) in collect_mirrorable_entries(&prefs_only).iter() {
             if k == "fp.rev" {
                 new_rev = new_rev.max(v.trim().parse::<u64>().unwrap_or(0));
             }

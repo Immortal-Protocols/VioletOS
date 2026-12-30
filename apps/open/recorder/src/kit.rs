@@ -22,6 +22,8 @@ pub struct Kit {
 
 impl Kit {
     pub fn load() -> Self {
+        #[cfg(test)]
+        alone();
         Self { f: Typography::load(), metrics: Fonts::faceplate() }
     }
 
@@ -389,7 +391,8 @@ pub fn sheet(cv: &mut Canvas, k: &Kit, parts_: &[Part], foot: f32, pressed: Opti
                 let line_top = top + h - layout::PAD - style.line;
                 let shown = tail(f, style, value, parts::FULL - 2.0 * layout::PAD - space::S4);
                 f.label(cv, style, shown, x + layout::PAD, line_top, bx.ink_1);
-                cv.fill(fp::bounds(x + layout::PAD + f.width(style, shown), line_top, size::STROKE_MARK / 2.0 + 0.5, style.line), bx.accent);
+                // (its label stands over it, no hint in it: empty, the caret stands where its words begin)
+                violet::select::behind(cv, f, style, shown, x + layout::PAD + if shown.is_empty() { violet::select::BEFORE } else { 0.0 }, line_top, if fp::studio::on() { bx.ink_1 } else { bx.accent });
             }
             Part::Bar { share, value, unit, glyph } => bar(cv, f, x, top, parts::FULL, *share, value, unit, glyph, k),
             Part::Rows(rows) => {
@@ -463,47 +466,25 @@ pub fn notice(cv: &mut Canvas, f: &Typography, heading: &str, message: &str, act
     parts::notice(cv, f, heading, message, action, pressed, parts::NOTICE_TOP)
 }
 
-/// Cut the corners of a rectangle (device pixels) round with the corner of a key, by painting
-/// them back in the ground's tone: what a row is swiped aside in is clipped to the row's own
-/// rounded rectangle (HANDOFF 5.8).
-pub fn round_corners(cv: &mut Canvas, frame: Rect) {
-    let r = fp::look().corner.key * fp::SCALE;
-    let ri = r.ceil() as i32;
-    let ground = fp::g().chassis;
-    for (cx, cy, x0, y0) in [
-        (frame.x0 as f32 + r, frame.y0 as f32 + r, frame.x0, frame.y0),
-        (frame.x1 as f32 - r, frame.y0 as f32 + r, frame.x1 - ri, frame.y0),
-        (frame.x0 as f32 + r, frame.y1 as f32 - r, frame.x0, frame.y1 - ri),
-        (frame.x1 as f32 - r, frame.y1 as f32 - r, frame.x1 - ri, frame.y1 - ri),
-    ] {
-        for y in y0..y0 + ri {
-            for x in x0..x0 + ri {
-                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() - r;
-                cv.blend(x, y, ground, (d + 0.5).clamp(0.0, 1.0));
-            }
-        }
-    }
+/// A pane that arrives over a screen (os/pane.js): from the right when it goes deeper (a card, as
+/// everywhere on the phone: fp::back::lay), from the bottom when it is a task. `under` is the
+/// screen as it stood, `pane` the one arriving or leaving, `offset` how far the pane still is from
+/// its place, in device pixels.
+pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: f32, from_right: bool) {
+    if from_right { fp::back::lay(&mut cv.px, pane, under, offset) } else { fp::back::lay_from_below(&mut cv.px, pane, under, offset) }
 }
 
-/// A pane that arrives over a screen (os/pane.js): from the right when it goes deeper, from
-/// the bottom when it is a task. `shown` is the screen as it stood, `pane` the one arriving
-/// or leaving, `offset` how far the pane still is from its place, in device pixels.
-pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: i32, from_right: bool) {
-    let (w, h) = (cv.w, cv.h);
-    if from_right {
-        let off = offset.clamp(0, w as i32) as usize;
-        // (9 Dec) the page under it dimmed, with the page's shadow, as iOS (fp::back::Shade)
-        let shade = violet::faceplate::back::Shade::new(off, w);
-        for y in 0..h {
-            let row = y * w;
-            shade.copy(&mut cv.px[row..row + off], &under[row..row + off]);
-            cv.px[row + off..row + w].copy_from_slice(&pane[row..row + w - off]);
+/// The look is one for the whole process: a test that wears one, or measures by it, has it for itself until its thread ends. (One that measured while another put its own on failed now and then.)
+#[cfg(test)]
+pub(crate) fn alone() {
+    use std::{cell::RefCell, sync::MutexGuard};
+    thread_local!(static HELD: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) });
+    HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.is_none() {
+            *held = Some(violet::faceplate::look::hold_worn());
         }
-    } else {
-        let off = offset.clamp(0, h as i32) as usize;
-        cv.px[..off * w].copy_from_slice(&under[..off * w]);
-        cv.px[off * w..].copy_from_slice(&pane[..(h - off) * w]);
-    }
+    });
 }
 
 #[cfg(test)]
@@ -525,6 +506,7 @@ mod tests {
 
     #[test]
     fn keys_and_decks_measure_as_the_reference_s() {
+        alone();
         wear(settings_from(&[]));
         // handoff/screens/recorder-detail.json: "0:00.0" in readout-lg is 116.52 wide in the
         // design's Space Grotesk; the phone carries Inter alone since Studio came to it
@@ -547,6 +529,7 @@ mod tests {
 
     #[test]
     fn a_menu_opens_above_a_key_at_the_foot_and_keeps_inside_the_screen() {
+        alone();
         wear(settings_from(&[]));
         let f = Typography::load();
         let items = [Item { word: "Rename", glyph: Some("edit") }, Item { word: "Delete", glyph: None }];
@@ -559,6 +542,7 @@ mod tests {
     /// is the scrim laid with `over`, within one level a channel.
     #[test]
     fn the_quick_scrim_is_the_scrim() {
+        alone();
         wear(settings_from(&[]));
         let mut page = Canvas::new(64, 64);
         for (i, p) in page.px.iter_mut().enumerate() {
@@ -588,6 +572,7 @@ mod tests {
 
     #[test]
     fn a_sheet_stands_on_its_foot_with_its_parts_two_apart() {
+        alone();
         wear(settings_from(&[]));
         let f = Typography::load();
         let parts_ = [Part::Key { word: "Save", tone: Tone::Strong }, Part::Key { word: "Cancel", tone: Tone::Key }];

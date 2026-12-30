@@ -1,0 +1,280 @@
+"""Build the public Store catalogue. Never execute or unpack publisher files."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from missions_index import read_api
+
+ROOT = Path(__file__).resolve().parents[1]
+STORE = ROOT / "store"
+BASE = "https://immortal-protocols.github.io/VioletOS/store-index.json"
+API = "https://api.github.com"
+LIMIT = 2 << 20
+CAPS = set(re.findall(r'\(Cap::\w+, "([\w-]+)"\)', (ROOT / "system/sentinel/common.rs").read_text()))
+RESERVED = {"python", "agent", "home", "store", "settings"}
+HEX = re.compile("[0-9a-f]{64}")
+DER = {"index": "302a300506032b6570032100", "verdict": "3059301306072a8648ce3d020106082a8648ce3d030107034200"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def identity(n):
+    require(type(n) is int and 0 < n < 2**53, "Invalid numeric identity")
+    return n
+
+
+def public(kind, directory=STORE):
+    key = bytes.fromhex((directory / f"{kind}.pub").read_text())
+    require(len(key) == (32 if kind == "index" else 65), "Missing or invalid public key")
+    return key
+
+
+def openssl(kind, body, *, signature=None, private=None, directory=STORE):
+    """Use the runner's OpenSSL 3+. Private input is never a command argument."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        data = root / "data"
+        data.write_bytes(body)
+        signing = private is not None
+        key = root / "key"
+        if signing:
+            key.write_bytes(private)
+        else:
+            key.write_bytes(bytes.fromhex(DER[kind]) + public(kind, directory))
+            (root / "sig").write_bytes(signature)
+        args = ["openssl", "pkeyutl", "-rawin", "-in", str(data), "-inkey", str(key)]
+        if kind == "verdict":
+            args += ["-digest", "sha256"]
+        args += ["-sign"] if signing else ["-verify", "-pubin", "-keyform", "DER", "-sigfile", str(root / "sig")]
+        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        require(result.returncode == 0, f"{kind} signature failed")
+        return result.stdout
+
+
+def verdict_bytes(doc):
+    """Canonical, bounded offline payload shared with no_std Runtime.
+    Only decisions are transmitted. Review notes and reasons stay in git.
+    """
+    reviewed, revoked = doc["reviewed"], doc["revoked"]
+    require(len(reviewed) + len(revoked) <= 512, "Too many verdicts")
+    out = bytearray(struct.pack("<4sQHH", b"VVT1", identity(doc["sequence"]), len(reviewed), len(revoked)))
+    for reviewed_row, rows in [(True, reviewed), (False, revoked)]:
+        records = set()
+        for row in rows:
+            require(("repo_id" in row and "sha256" in row) if reviewed_row else
+                    (("repo_id" in row) != ("sha256" in row)), "Invalid verdict scope")
+            repo = identity(row["repo_id"]) if "repo_id" in row else 0
+            digest = row.get("sha256", "0" * 64)
+            require(HEX.fullmatch(digest) and ("sha256" not in row or int(digest, 16)), "Invalid verdict digest")
+            require(row.get("date" if reviewed_row else "reason"), "Missing verdict documentation")
+            if reviewed_row:
+                evidence = row.get("docker") or {}
+                require(evidence.get("rebuild_sha256") == digest and
+                        HEX.fullmatch(evidence.get("builder_sha256", "")) and
+                        re.fullmatch("[0-9a-f]{40}", evidence.get("source_commit", "")) and
+                        evidence.get("tag") and identity(evidence.get("owner_id")),
+                        "Reviewed requires matching Docker rebuild evidence")
+            records.add(struct.pack("<Q", repo) + bytes.fromhex(digest))
+        require(len(records) == len(rows), "Duplicate verdict")
+        out.extend(b"".join(sorted(records)))
+    return bytes(out)
+
+
+def check_verdicts(value, directory=STORE):
+    data = bytes.fromhex(value["body"])
+    openssl("verdict", data, signature=bytes.fromhex(value["signature"]), directory=directory)
+    magic, seq, nr, nx = struct.unpack("<4sQHH", data[:16])
+    require(magic == b"VVT1" and seq and nr + nx <= 512 and len(data) == 16 + 40 * (nr + nx), "Invalid verdicts")
+    return seq, data, {data[i:i + 40] for i in range(16 + nr * 40, len(data), 40)}
+
+
+def bounded(url, size):
+    with urlopen(Request(url, headers={"User-Agent": "VioletOS-Store"}), timeout=20) as resp:
+        data = resp.read(size + 1)
+        require(resp.status == 200 and len(data) <= size, "Invalid Pages response")
+        return data
+
+
+def previous(bootstrap=False, directory=STORE):
+    try:
+        body = bounded(BASE, LIMIT)
+    except HTTPError as exc:
+        if bootstrap and exc.code == 404:
+            return None
+        raise
+    openssl("index", body, signature=bounded(BASE + ".sig", 64), directory=directory)
+    doc = json.loads(body)
+    require(doc["schema_version"] == 1, "Unknown catalogue schema")
+    identity(doc["sequence"])
+    check_verdicts(doc["verdicts"], directory)
+    return doc
+
+
+def read_range(url, start, length, size):
+    require(0 < length <= 2048 and 0 <= start < start + length <= size, "Bad range")
+    end = start + length - 1
+    request = Request(url, headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"})
+    with urlopen(request, timeout=20) as response:
+        if response.status != 206 or response.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
+            raise IOError("GitHub ignored or changed requested range")
+        data = response.read(length + 1)
+        if len(data) != length:
+            raise IOError("Truncated release range")
+        return data
+
+
+def manifest(asset, read):
+    size = asset["size"]
+    get = lambda pos, count: read(asset["url"], pos, count, size)
+    if asset["asset"].lower().endswith(".elf"):
+        require(6 < size <= 8 << 20, "Bad ELF size")
+        trailer = get(size - 6, 6)
+        if trailer[2:] != b"VMF1":
+            return [], ""
+        length = int.from_bytes(trailer[:2], "little")
+        start = size - 6 - length
+        require(start > 0, "Bad VMF1 length")
+    else:
+        require(64 < size <= 512 << 20, "Bad VBDL size")
+        head = get(0, 64)
+        magic, version, flags, count, ix, ixlen, start, length, ep, eplen, total = struct.unpack("<8s10I", head[:48])
+        require(magic == b"VBDL1\0\0\0" and version == 1 and flags in (0, 1) and total == size
+                and 0 < count <= 16384 and ix >= 64 and ixlen and ep >= 64 and 0 < eplen <= 512
+                and max(ix + ixlen, ep + eplen, start + length) <= min(size, 4 << 20)
+                and (not length or start >= 64), "Bad VBDL header")
+    require(length <= 2048, "Manifest exceeds Sentinel limit")
+    text = get(start, length).decode("utf-8") if length else ""
+    caps, why = set(), ""
+    for line in text.splitlines():
+        key, _, value = line.partition("#")[0].partition(":")
+        if key.strip() == "caps":
+            caps.update(value.replace(",", " ").split())
+        if key.strip() == "why" and not why:
+            why = " ".join(value.split())[:96]
+    require(caps <= CAPS, "Unknown capability")
+    return sorted(caps), why
+
+
+def reserve(names, repo_id, repo):
+    key = str(identity(repo_id))
+    if key not in names:
+        base = re.sub(r"^violet(os)?-", "", repo.lower())
+        base = re.sub("[. ]+", "-", base)
+        base = re.sub("[^a-z0-9_-]", "", base)[:12].strip("-_") or "app"
+        used = RESERVED.union(names.values())
+        candidate = base
+        n = 2
+        while candidate in used:
+            suffix = str(n)
+            candidate = base[:12-len(suffix)] + suffix
+            n += 1
+        names[key] = candidate
+    return names[key]
+
+
+def repositories(api):
+    found = {}
+    page = 1
+    while True:
+        doc, more = api(f"{API}/search/repositories?q=topic:violetos&per_page=100&page={page}")
+        require(doc["incomplete_results"] is False and doc["total_count"] <= 1000, "Incomplete GitHub search")
+        for repo in doc["items"]:
+            if repo["private"] is False and repo.get("visibility", "public") == "public":
+                found[identity(repo["id"])] = repo
+        if not more:
+            require(len(found) == doc["total_count"], "Repository set changed during search")
+            return [found[k] for k in sorted(found)]
+        page += 1
+        require(page <= 10, "Incomplete search pagination")
+
+
+def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_range):
+    seq, body, blocks = check_verdicts(verdicts, directory)
+    names = json.loads((directory / "names.json").read_text())
+    cached = {}
+    if old:
+        prev, prior, revoked = check_verdicts(old["verdicts"], directory)
+        require(seq >= prev and (seq != prev or body == prior) and revoked <= blocks, "Verdict rollback")
+        for key, value in old["names"].items():
+            require(names.setdefault(key, value) == value, "Name reassigned")
+        cached = {a["sha256"]: a for app in old["apps"] for a in app["releases"]}
+    require(len(set(names.values())) == len(names) and all(re.fullmatch("[a-z0-9_-]{1,12}", name)
+            and name not in RESERVED for name in names.values()), "Invalid or duplicate reserved name")
+    apps = []
+    for repo in repositories(api):
+        rid, owner, slug = repo["id"], repo["owner"]["login"], repo["name"]
+        full = f"{owner}/{slug}"
+        require(re.fullmatch(r"[\w.-]+/[\w.-]+", full, re.ASCII) and full == repo["full_name"], "Invalid repository")
+        releases, _ = api(f"{API}/repositories/{rid}/releases?per_page=8")
+        rows = []
+        for release in releases:
+            if release["draft"] or release["prerelease"]:
+                continue
+            for asset in release["assets"]:
+                name, url = asset["name"], asset["browser_download_url"]
+                digest = (asset.get("digest") or "").removeprefix("sha256:")
+                if not (name.lower().endswith((".vbdl", ".elf")) and HEX.fullmatch(digest)
+                        and asset["digest"] == "sha256:" + digest and url.startswith(f"https://github.com/{full}/releases/download/")):
+                    continue
+                # A replacement upload can retain its release URL, name and byte count.
+                row = dict(tag=release["tag_name"], asset=name, asset_id=identity(asset["id"]),
+                           url=url, size=asset["size"], sha256=digest)
+                hit = cached.get(digest)
+                try:
+                    if hit and hit["size"] == row["size"] and hit["asset"].lower().endswith(".elf") == name.lower().endswith(".elf"):
+                        caps, why = hit["caps"], hit["why"]
+                    else:
+                        caps, why = manifest(row, read)
+                except ValueError:
+                    continue  # malformed publisher metadata, never invent a preview
+                rows.append(dict(row, caps=caps, why=why))
+        assigned = reserve(names, rid, slug)
+        apps.append(dict(repo_id=rid, owner_id=identity(repo["owner"]["id"]), owner=owner, repo=slug,
+                         name=assigned, title=assigned.replace("-", " ").title(), stars=repo["stargazers_count"],
+                         description=" ".join((repo.get("description") or "").split())[:256], releases=rows))
+    return dict(schema_version=1, sequence=identity(old["sequence"] + 1 if old else 1), generated_at=now,
+                expires=now + 48 * 3600, apps=apps, names=names, verdicts=verdicts)
+
+
+def build(directory, bootstrap):
+    require((directory / "missions.json").is_file(), "Missing Missions feed")
+    body = verdict_bytes(json.loads((STORE / "verdicts.json").read_text()))
+    verdicts = dict(body=body.hex(), signature=(STORE / "verdicts.sig").read_text().strip())
+    result = generate(previous(bootstrap), int(time.time()), verdicts)
+    data = json.dumps(result, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    require(len(data) <= LIMIT, "Catalogue too large")
+    (directory / "store-index.json").write_bytes(data)
+
+
+def sign(directory, private, keys=STORE):
+    data = (directory / "store-index.json").read_bytes()
+    require((directory / "missions.json").is_file() and len(data) <= LIMIT, "Invalid site")
+    check_verdicts(json.loads(data)["verdicts"], keys)
+    signature = openssl("index", data, private=private)
+    openssl("index", data, signature=signature, directory=keys)
+    (directory / "store-index.json.sig").write_bytes(signature)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["build", "sign", "verdict-payload"])
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--bootstrap", action="store_true")
+    args = parser.parse_args()
+    if args.command == "build":
+        build(args.path, args.bootstrap)
+    elif args.command == "sign":
+        sign(args.path, os.environ.pop("STORE_INDEX_KEY").encode())
+    else:
+        args.path.write_bytes(verdict_bytes(json.loads((STORE / "verdicts.json").read_text())))

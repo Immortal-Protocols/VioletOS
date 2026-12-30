@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
-import hashlib
 import json
 import os
 import plistlib
@@ -36,6 +35,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import bundle_git
 from mac_build_utils import clone_dir, inspect_macho, sha256_file
 from scan_macos_bundle import (
     BUNDLE_SUFFIXES,
@@ -477,6 +477,7 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
                 continue
             if (
                 name.startswith("codex")
+                or p == app / "Contents/Helpers/git"
                 or name == "node"
                 or name.startswith("gh-")
                 or name == "gh"
@@ -509,6 +510,8 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
         if p.name == "node":  # run a hot loop too: --version alone never reaches the JIT
             args = ["-e", NODE_SMOKE_SCRIPT]
         r = runner.run(f"smoke-{p.name}", [str(p), *args])
+        if p == app / "Contents/Helpers/git" and r.stdout.strip() != f"git version {bundle_git.VERSION}":
+            raise RuntimeError(f"Unexpected bundled Git version: {r.stdout!r}")
         return {
             "binary": p.relative_to(app).as_posix(),
             "version_output": (r.stdout or r.stderr).strip().splitlines()[0]
@@ -683,7 +686,7 @@ def main() -> int:
     source_commit = args.source_commit or git_head_commit(repo_dir)
     # Refuse stale/absent notes before copying, signing or contacting notarization.
     import mac_whats_new
-    if source_commit != mac_whats_new.source_identity(repo_dir):
+    if source_commit != mac_whats_new.source_identity(repo_dir, release=True):
         raise SystemExit("--source-commit must identify the clean current release source")
     if version != str(info["CFBundleShortVersionString"]):
         raise SystemExit("--version must match the compiled app version")
@@ -811,6 +814,7 @@ def main() -> int:
         "arch": args.arch,
         "min_macos": min_macos,
         "source_commit": source_commit,
+        **({"release_source": info["VioletReleaseSource"]} if "VioletReleaseSource" in info else {}),
         "whats_new": {"baseline": notes["baseline"], "features": len(notes["features"])},
         "filename": dmg_name,
         "sha256": dmg_sha,

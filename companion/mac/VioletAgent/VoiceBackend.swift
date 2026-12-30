@@ -146,14 +146,21 @@ enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    /// Returns the backends exposed in UI pickers given Bro pair-token availability. Bro stays listed while it is
-    /// the choice, so a pairing that went missing never looks like another choice.
-    static func availableCases(hasBroPairToken: Bool = BroAgent.hasPairToken(), chosen: AgentBackendKind? = nil) -> [AgentBackendKind] {
-        hasBroPairToken || chosen == .bro ? [.local, .codex, .claude, .antigravity, .bro] : [.local, .codex, .claude, .antigravity]
+    /// Backends offered in this build. A saved Bro route remains recognizable but cannot be selected.
+    static func availableCases(hasBroPairToken: Bool = false, chosen: AgentBackendKind? = nil) -> [AgentBackendKind] {
+        [.local, .codex, .claude, .antigravity]
     }
 
-    /// Whether it can be switched to now: Bro needs this Mac's pair token.
-    func canUse(hasBroPairToken: Bool = BroAgent.hasPairToken()) -> Bool { self != .bro || hasBroPairToken }
+    /// Bro stays disabled even if an older installation has a token.
+    func canUse(hasBroPairToken: Bool = false) -> Bool { self != .bro }
+
+    /// The shared timeline owns the picker. A disabled legacy route must stay
+    /// unavailable until its owner explicitly chooses a supported provider.
+    static func conversationBackend(saved: String?, timeline: String?, preferred: String?, fallback: String) -> AgentBackendKind {
+        if parse(saved) == .bro || parse(preferred) == .bro { return .bro }
+        if let timeline { return timeline == "chatgpt" ? .codex : (parse(timeline) ?? .local) }
+        return parse(preferred) ?? parse(saved) ?? parse(fallback) ?? .local
+    }
 
     /// The saved choice as it is. Bro without its pairing stays Bro, shown as unavailable.
     static func resolved(fromStored raw: String?) -> AgentBackendKind { parse(raw) ?? .local }
@@ -161,15 +168,15 @@ enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
 
 /// Pure model-picker choices and selection mapping for live paired conversations.
 enum AgentModelChoices {
-    /// Builds the composer model choices, omitting `"bro"` when no pair token exists and it is not the choice.
+    /// Builds the composer choices for the integrations shipped in this build.
     static func liveChoices(
         backendKind: AgentBackendKind,
         signedIn: Bool,
         antigravitySignedIn: Bool = false,
         claudeSignedIn: Bool = false,
-        hasBroPairToken: Bool = BroAgent.hasPairToken()
+        hasBroPairToken: Bool = false
     ) -> [ModelChoice] {
-        var choices = [
+        let choices = [
             ModelChoice(
                 id: "local",
                 name: "Violet",
@@ -195,17 +202,6 @@ enum AgentModelChoices {
                 selected: backendKind == .antigravity
             ),
         ]
-        if hasBroPairToken || backendKind == .bro {
-            choices.append(
-                ModelChoice(
-                    id: "bro",
-                    name: "Bro",
-                    line: hasBroPairToken ? "The Pixel Voice server on this Mac." : "Set up Bro again.",
-                    selected: backendKind == .bro,
-                    unavailable: !hasBroPairToken
-                )
-            )
-        }
         return choices
     }
 

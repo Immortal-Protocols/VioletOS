@@ -133,11 +133,28 @@ pub fn drop_slot(j: usize) {
     call(request(DROP, j, 0, 0, &[]));
 }
 /// The screen surface for slot `j`: `pages` pool pages this process sees
-/// at their pool addresses and the app may map (`Space::map`).
-pub fn surface(j: usize, pages: usize) -> Result<Vec<u32>, i32> {
+/// at their pool addresses and the app may map (`Space::map_surface`), plus
+/// whether the surface was recycled from `procmgr`'s prepared surface pool
+/// (in which case the caller must zero all `pages * PAGE` bytes before exposing
+/// them to the new app).
+pub fn surface_with_recycled(j: usize, pages: usize) -> Result<(Vec<u32>, bool), i32> {
     let r = call(request(SURFACE, j, pages as u32, 0, &[]));
     status(&r)?;
-    Ok(with(|l| l.window()[..4 * pages].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()))
+    let list = with(|l| l.window()[..4 * pages].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+    Ok((list, r.value != 0))
+}
+pub fn surface(j: usize, pages: usize) -> Result<Vec<u32>, i32> {
+    surface_with_recycled(j, pages).map(|(p, _)| p)
+}
+/// Drain all prepared screen surfaces from `procmgr`'s surface pool back to the pool.
+pub fn surface_trim() {
+    let _ = call(request(SURFACE_TRIM, 0, 0, 0, &[]));
+}
+/// Optionally pre-warm 1 prepared screen surface of `pages` pages into `procmgr`'s
+/// surface pool when empty and at least `pages + reserve_margin` pages are free.
+pub fn surface_prewarm(pages: usize, reserve_margin: usize) -> bool {
+    let r = call(request(SURFACE_PREWARM, 0, pages as u32, 0, &[reserve_margin as u64]));
+    status(&r).is_ok() && r.value != 0
 }
 /// The process manager's free heap, KiB (its page records and ledger).
 pub fn manager_heap_free() -> u32 {
@@ -169,6 +186,13 @@ impl Pool {
 pub struct Loaded {
     pub entry: Va,
     pub sp: Va,
+    /// Load bias, linked start and file length of the main executable segment.
+    pub text: Option<(Va, Va, Va)>,
+}
+
+fn text_range(plan: &elf::Plan, layout: Layout) -> Option<(Va, Va, Va)> {
+    let s = plan.segs.iter().find(|s| s.flags & 1 != 0 && plan.entry.checked_sub(s.vaddr).is_some_and(|d| d < s.filesz))?;
+    Some((if plan.pie { layout.pie_base } else { 0 }, s.vaddr, s.filesz))
 }
 
 /// The dynamic loader a program needs (procmgr.rs `interp`).
@@ -713,6 +737,11 @@ impl Space {
     pub fn map<K, P>(&mut self, _k: &mut K, _p: &P, va: Va, index: u32, _owned: bool) -> Result<(), i32> {
         status(&call(request(MAP, self.index, index, 0, &[va])))
     }
+    /// Batch-map surface pages `[first, first + count)` (of this app's `surface`) at `va`.
+    pub fn map_surface(&mut self, va: Va, first: usize, count: usize) -> Result<(), i32> {
+        new_call();
+        status(&call(request(SURFACE_MAP, self.index, 0, 0, &[va, first as u64, count as u64])))
+    }
 }
 
 fn access_code(access: Access) -> u32 {
@@ -750,7 +779,7 @@ impl Source {
     }
 }
 /// The page apps' memory comes in (procmgr.rs, sys::PAGE).
-fn sys_page() -> Va {
+pub fn sys_page() -> Va {
     1 << super::sys::PAGE_BITS
 }
 
@@ -770,6 +799,8 @@ pub struct FileObj {
     pub id: u32,
     /// The process manager's page size.
     pub page: u64,
+    /// Logical file bytes; the last cached page includes zero padding.
+    bytes: u64,
     /// The file's length in pages.
     pub pages: u64,
     /// Which file it holds (syscall.rs `file_object`): later mappings of
@@ -790,13 +821,13 @@ impl FileObj {
         status(&r)?;
         let page = words(&r)[0].max(1);
         let filled = core::cell::RefCell::new(alloc::vec![0; pages.div_ceil(64) as usize]);
-        Ok(FileObj { id: r.value, page, pages, key, source, filled, count: core::cell::Cell::new(0), failed: Default::default() })
+        Ok(FileObj { id: r.value, page, pages, bytes: len, key, source, filled, count: core::cell::Cell::new(0), failed: Default::default() })
     }
     /// `len` bytes at `off` from the page cache (FILE_READ), if every page
     /// they lie in is filled already: a read(2) of the file costs no Storage
     /// read then. None: some page is not, or the process manager refused.
     pub fn read_cached(&self, off: u64, len: usize) -> Option<Vec<u8>> {
-        let end = off.checked_add(len as u64)?.min(self.pages * self.page);
+        let end = off.saturating_add(len as u64).min(self.bytes);
         if off >= end {
             return Some(Vec::new());
         }
@@ -1040,7 +1071,140 @@ pub fn load<K, P>(space: &mut Space, _k: &mut K, _p: &mut P, image: &[u8], inter
     if !space.refresh() {
         return Err(LOAD_ERRORS[0]);
     }
-    Ok(Loaded { entry: w[0], sp: w[1] })
+    Ok(Loaded { entry: w[0], sp: w[1], text: text_range(&plan, layout) })
+}
+
+/// Whether a static ELF (`!plan.interp`) from an immutable sealed bundle can
+/// be demand-paged via `FileObj` + `pagein.rs` on the current page size
+/// (`sys_page()`): every `PT_LOAD` segment must be page-congruent
+/// (`offset % page == vaddr % page`), in bounds, and have mutually disjoint
+/// page ranges `[align_down(vaddr, page), align_up(vaddr + memsz, page))`.
+pub fn static_backed_ok(plan: &elf::Plan, file_len: u64) -> bool {
+    if plan.interp || plan.segs.is_empty() {
+        return false;
+    }
+    let page = sys_page();
+    let mut ranges: Vec<(Va, Va)> = Vec::with_capacity(plan.segs.len());
+    for s in &plan.segs {
+        if s.filesz > s.memsz {
+            return false;
+        }
+        if s.offset.checked_add(s.filesz).map_or(true, |e| e > file_len) {
+            return false;
+        }
+        if s.offset % page != s.vaddr % page {
+            return false;
+        }
+        let start = s.vaddr & !(page - 1);
+        let Some(end_raw) = s.vaddr.checked_add(s.memsz) else { return false };
+        let Some(end) = end_raw.checked_add(page - 1).map(|v| v & !(page - 1)) else { return false };
+        if ranges.iter().any(|&(a, b)| a < end && start < b) {
+            return false;
+        }
+        ranges.push((start, end));
+    }
+    true
+}
+
+/// Load a static ELF program from a sealed bundle (`FileObj`) into `space`
+/// without eagerly reading or copying its segments: `LOAD_HEAD` + `LOAD_BEGIN`
+/// create the W^X VMAs, whole file pages are demand-backed via `space.back()`
+/// (after `LOAD_FINISH` + `space.refresh()`), and only a partial BSS-tail page
+/// (`memsz > filesz && file_end % page != 0`) is read and placed via `LOAD_DATA`
+/// so trailing bytes `[file_end % page .. page)` are strictly zeroed.
+#[allow(clippy::too_many_arguments)]
+pub fn load_static_backed<K, P, F>(
+    space: &mut Space,
+    _k: &mut K,
+    _p: &mut P,
+    head: &[u8],
+    file_len: u64,
+    object: alloc::rc::Rc<FileObj>,
+    argv: &[String],
+    envp: &[String],
+    random: [u8; 16],
+    layout: Layout,
+    mut read_tail: F,
+) -> Result<Loaded, &'static str>
+where
+    F: FnMut(u64, usize) -> Option<Vec<u8>>,
+{
+    let plan = elf::plan_head(head, file_len)?;
+    if !static_backed_ok(&plan, file_len) {
+        return Err(LOAD_ERRORS[0]);
+    }
+    let j = space.index;
+    let refused = |r: &Message| LOAD_ERRORS.get(r.value as usize).copied().unwrap_or(LOAD_ERRORS[0]);
+    let step = |value: u32, arg: u32, w: &[u64]| call(request(LOAD, j, value, arg, w));
+    let n = head.len().min(proto::WINDOW);
+    with(|l| l.window()[..n].copy_from_slice(&head[..n]));
+    let r = step(LOAD_HEAD, 0, &[file_len, n as u64]);
+    status(&r).map_err(|_| refused(&r))?;
+
+    with(|l| encode_layout(&layout, &mut l.window()[..LAYOUT_BYTES]));
+    let r = step(LOAD_BEGIN, 0, &[]);
+    status(&r).map_err(|_| refused(&r))?;
+
+    let base = if plan.pie { layout.pie_base } else { 0 };
+    let page = sys_page();
+    let mut backings: Vec<(Va, Va, u64)> = Vec::with_capacity(plan.segs.len());
+    for s in &plan.segs {
+        if s.filesz == 0 {
+            continue;
+        }
+        let va = base.wrapping_add(s.vaddr);
+        let start = va & !(page - 1);
+        let file_end = va + s.filesz;
+        let whole_end = if s.memsz > s.filesz {
+            file_end & !(page - 1)
+        } else {
+            (file_end + page - 1) & !(page - 1)
+        };
+        if whole_end > start {
+            let file_page = (s.offset & !(page - 1)) / page;
+            backings.push((start, whole_end, file_page));
+        }
+        // Partial BSS-tail page: place only [tail_va .. file_end) via LOAD_DATA
+        // so [file_end % page .. page) remains strictly zeroed anonymous BSS.
+        if s.memsz > s.filesz && file_end % page != 0 {
+            let tail_va = va.max(whole_end);
+            let tail_len = (file_end - tail_va) as usize;
+            let tail_off = s.offset + (tail_va - va);
+            let tail = read_tail(tail_off, tail_len).ok_or(LOAD_ERRORS[0])?;
+            if tail.len() != tail_len {
+                return Err(LOAD_ERRORS[0]);
+            }
+            let mut done = 0usize;
+            while done < tail_len {
+                let chunk = (tail_len - done).min(proto::WINDOW);
+                with(|l| l.window()[..chunk].copy_from_slice(&tail[done..done + chunk]));
+                let r = step(LOAD_DATA, 0, &[tail_off + done as u64, chunk as u64]);
+                status(&r).map_err(|_| refused(&r))?;
+                done += chunk;
+            }
+        }
+    }
+
+    let args = encode_args(argv, envp, &random);
+    let mut at = 0;
+    while at < args.len() {
+        let n = (args.len() - at).min(proto::WINDOW);
+        with(|l| l.window()[..n].copy_from_slice(&args[at..at + n]));
+        let r = step(LOAD_ARGS, 0, &[at as u64, n as u64]);
+        status(&r).map_err(|_| refused(&r))?;
+        at += n;
+    }
+    let r = step(LOAD_FINISH, 0, &[]);
+    status(&r).map_err(|_| refused(&r))?;
+    let w = words(&r);
+    if !space.refresh() {
+        return Err(LOAD_ERRORS[0]);
+    }
+    // Attach FileObj backings ONLY after LOAD_FINISH + space.refresh() succeed.
+    for (start, end, file_page) in backings {
+        space.back(start, end, object.clone(), file_page);
+    }
+    Ok(Loaded { entry: w[0], sp: w[1], text: text_range(&plan, layout) })
 }
 
 /// AArch64: the A64 signal gate in the trampoline page (abi64.rs), and the

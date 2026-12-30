@@ -10,12 +10,16 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "speaker-aec")]
+#[path = "echo.rs"]
+pub mod echo;
+
 /// 40 ms of microphone samples per message.
 pub const MIC_CHUNK: usize = 640;
 
 pub enum Mic {
     /// 16 kHz s16le samples, the chunk's peak, and when its last sample was read.
-    Samples(Vec<u8>, u16, Instant),
+    Samples(Vec<u8>, u16, Instant, Vec<i16>),
     /// Microphone capability or user consent was revoked (`EACCES` / `EPERM`).
     PermissionDenied(String),
     Failed(String),
@@ -54,7 +58,9 @@ pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
             }
         };
         let mut chunk = Vec::with_capacity(MIC_CHUNK * 2);
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; if cfg!(feature = "speaker-aec") { 4096 } else { 2048 }];
+        #[cfg(feature = "speaker-aec")]
+        let mut refs = Vec::new();
         while on.load(Ordering::Relaxed) {
             let n = match f.read(&mut buf) {
                 Ok(0) => break,
@@ -77,19 +83,34 @@ pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
                 }
             };
             let read_at = Instant::now();
+            #[cfg(feature = "speaker-aec")]
+            split_capture(&buf[..n], &mut chunk, &mut refs);
+            #[cfg(not(feature = "speaker-aec"))]
             chunk.extend_from_slice(&buf[..n & !1]);
             while chunk.len() >= MIC_CHUNK * 2 {
                 let rest = chunk.split_off(MIC_CHUNK * 2);
                 let peak = chunk.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap_or(0);
                 // One read can hold more than one chunk: the earlier ones ended sooner.
                 let at = read_at.checked_sub(Duration::from_micros(rest.len() as u64 / 2 * 1_000_000 / 16_000)).unwrap_or(read_at);
-                match out.try_send(Mic::Samples(std::mem::replace(&mut chunk, rest), peak, at)) {
+                #[cfg(feature = "speaker-aec")]
+                let paired = refs.drain(..MIC_CHUNK).collect();
+                #[cfg(not(feature = "speaker-aec"))]
+                let paired = Vec::new();
+                match out.try_send(Mic::Samples(std::mem::replace(&mut chunk, rest), peak, at, paired)) {
                     Ok(()) | Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => return,
                 }
             }
         }
     });
+}
+
+#[cfg(any(feature = "speaker-aec", test))]
+fn split_capture(input: &[u8], mic: &mut Vec<u8>, reference: &mut Vec<i16>) {
+    for pair in input.chunks_exact(4) {
+        mic.extend_from_slice(&pair[..2]);
+        reference.push(i16::from_le_bytes([pair[2], pair[3]]));
+    }
 }
 
 /// G.711 µ-law: 16 kHz speech in 8 bits a sample, half the bytes, fine for recognition.
@@ -173,7 +194,7 @@ impl Route {
     /// From the system's `status` answer ("... volume=8 headphones=0 ...").
     pub fn parse(status: &str) -> Option<Route> {
         let field = |k: &str| status.split_whitespace().find_map(|w| w.strip_prefix(k)?.strip_prefix('=')?.parse::<i32>().ok());
-        if field("headphones") == Some(1) {
+        if field("headphones") == Some(1) || field("bluetooth") == Some(1) {
             return Some(Route::Headphones);
         }
         let v = field("volume")?;
@@ -237,6 +258,16 @@ impl Gate {
         self.held = None;
         self.hangover = 0;
         self.over = 0;
+    }
+
+    /// Flush buffered pre-roll / held chunks as a 16 kHz sample count and clear
+    /// stale hangover before bypassing the Gate during direct-UDP speaker playback,
+    /// preserving the Mac's sample clock without replaying stale pre-speaking audio.
+    pub fn flush_buffers_samples(&mut self) -> u32 {
+        let bytes: usize = self.preroll.iter().map(|c| c.len()).sum::<usize>()
+            + self.held.as_ref().map_or(0, |h| h.len());
+        self.reset_buffers();
+        (bytes / 2) as u32
     }
 
     /// The coupling at a volume step: learned there, or scaled from the
@@ -433,6 +464,43 @@ impl PlayLog {
     }
 }
 
+/// Which samples of which piece of speech (`seg`) play when, for the words that go with them (said.rs).
+#[derive(Default)]
+pub struct Timeline(std::collections::VecDeque<Span>);
+#[derive(Clone, Copy)]
+struct Span {
+    seg: u32,
+    from: usize,
+    n: usize,
+    start: Instant,
+    end: Instant,
+}
+impl Timeline {
+    /// `n` samples of `seg`, from the sample `from` of it on, play from `start` to `end`.
+    pub fn push(&mut self, seg: u32, from: usize, n: usize, start: Instant, end: Instant) {
+        // (a minute of it: what was played longer ago has been read)
+        while self.0.front().is_some_and(|s| s.end + Duration::from_secs(60) < start) {
+            self.0.pop_front();
+        }
+        self.0.push_back(Span { seg, from, n, start, end });
+    }
+    /// How many samples of `seg` were played at `t`.
+    pub fn played(&self, seg: u32, t: Instant) -> usize {
+        self.0.iter().filter(|s| s.seg == seg && s.start < t).map(|s| {
+            let part = t.saturating_duration_since(s.start).as_secs_f32() / (s.end - s.start).as_secs_f32().max(1e-6);
+            s.from + (s.n as f32 * part.min(1.)) as usize
+        }).max().unwrap_or(0)
+    }
+    /// The player was stopped at `t`: what was to come does not.
+    fn cut(&mut self, t: Instant) {
+        self.0.retain(|s| s.start < t);
+        if let Some(last) = self.0.back_mut().filter(|s| s.end > t) {
+            let part = (t - last.start).as_secs_f32() / (last.end - last.start).as_secs_f32().max(1e-6);
+            (last.n, last.end) = ((last.n as f32 * part) as usize, t);
+        }
+    }
+}
+
 pub enum Speech {
     /// A piece of a segment: 24 kHz s16le mono (one message from the Mac).
     Pcm(u32, Vec<u8>),
@@ -462,6 +530,7 @@ pub fn upsample(pcm: &[i16], last: &mut i16) -> Vec<u8> {
 }
 
 struct Piece {
+    from: usize,
     id: u64,
     seg: u32,
     pcm: Vec<i16>,
@@ -510,11 +579,12 @@ fn played_of(chunks: &std::collections::VecDeque<Chunk>, piece: u64, now: Instan
 /// `level`: the peak of what the speaker plays around now (24 kHz sample
 /// units, 0 when quiet), for the screen; `log`: every part written, for the
 /// microphone gate's echo check.
-pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<AtomicU32>, log: Arc<PlayLog>) {
+pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<AtomicU32>, log: Arc<PlayLog>, line: Arc<Mutex<Timeline>>) {
     std::thread::spawn(move || {
         use std::collections::VecDeque;
         let mut out: Option<File> = None;
         let mut last = 0i16;
+        let mut come = (0u32, 0usize);
         let mut pieces: VecDeque<Piece> = VecDeque::new();
         let mut chunks: VecDeque<Chunk> = VecDeque::new();
         let (mut gain, mut paused) = (1.0f32, false);
@@ -533,9 +603,14 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
             let now = Instant::now();
             match msg {
                 Some(Speech::Pcm(seg, bytes)) => {
-                    let pcm = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                    let pcm: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                     next_id += 1;
-                    pieces.push_back(Piece { id: next_id, seg, pcm, written: 0 });
+                    if come.0 != seg {
+                        come = (seg, 0);
+                    }
+                    let from = come.1;
+                    come.1 += pcm.len();
+                    pieces.push_back(Piece { id: next_id, seg, from, pcm, written: 0 });
                 }
                 Some(Speech::Control(kind, g)) => match kind.as_str() {
                     "duck" => gain = g,
@@ -549,6 +624,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                         let head = pieces.iter().find(|p| played_of(&chunks, p.id, now) < p.pcm.len());
                         let (seg, at) = head.map_or((-1i64, 0), |p| (p.seg as i64, played_of(&chunks, p.id, now)));
                         let _ = played.send(Played::Report(format!("{{\"type\":\"stopped\",\"seg\":{seg},\"samples\":{at}}}")));
+                        line.lock().unwrap().cut(now);
                         pieces.clear();
                         chunks.clear();
                         tail.clear();
@@ -575,13 +651,22 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                         out = open_audio();
                     }
                     if let Some(f) = out.as_mut() {
-                        if f.write_all(&upsample(&part, &mut last)).is_err() {
+                        if let Err(err) = f.write_all(&upsample(&part, &mut last)) {
                             out = None;
+                            // A lost private output interrupts this descriptor.
+                            // Reopening it for the next chunk would continue
+                            // the same reply on the speaker without a resume.
+                            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                                paused = true;
+                                last = 0;
+                                break;
+                            }
                         }
                     }
                     let dur = Duration::from_micros(n as u64 * 1_000_000 / RATE as u64);
                     let peak = part.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
                     chunks.push_back(Chunk { piece: p.id, first: p.written, n, start: ahead_until, end: ahead_until + dur, peak });
+                    line.lock().unwrap().push(p.seg, p.from + p.written, n, ahead_until, ahead_until + dur);
                     log.push(ahead_until, ahead_until + dur, peak);
                     p.written += n;
                 }
@@ -634,7 +719,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
     });
 }
 
-fn open_audio() -> Option<File> {
+pub(crate) fn open_audio() -> Option<File> {
     let f = OpenOptions::new().write(true).open("/dev/violet/audio").ok()?;
     // AudioConfig: 48 kHz, mono, s16le, stop in the background.
     let config: [u32; 4] = [48_000, 1, 1, 0];
@@ -644,6 +729,22 @@ fn open_audio() -> Option<File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paired_capture_preserves_mic_and_signed_reference() {
+        let (mut mic, mut reference) = (Vec::new(), Vec::new());
+        super::split_capture(&[1, 2, 255, 255], &mut mic, &mut reference);
+        super::split_capture(&[3, 4, 0, 128, 5, 6, 1, 0], &mut mic, &mut reference);
+        assert_eq!(mic, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(reference, [-1, -32768, 1]);
+    }
+    #[test]
+    fn direct_playback_flush_accounts_for_buffered_samples_once() {
+        let mut gate = Gate::default();
+        gate.preroll.push_back(chunk(20));
+        gate.held = Some(chunk(40));
+        assert_eq!(gate.flush_buffers_samples(), 2 * MIC_CHUNK as u32);
+        assert_eq!(gate.flush_buffers_samples(), 0);
+    }
     #[test]
     fn mulaw_known_values() {
         let enc = |v: i16| super::mulaw(&v.to_le_bytes())[0];
@@ -873,6 +974,7 @@ mod tests {
     fn route_from_status() {
         assert_eq!(Route::parse("battery=80 volume=8 headphones=0 focused=1"), Some(Route::Speaker(8)));
         assert_eq!(Route::parse("battery=80 volume=8 headphones=1"), Some(Route::Headphones));
+        assert_eq!(Route::parse("volume=8 headphones=0 bluetooth=1"), Some(Route::Headphones));
         assert_eq!(Route::parse("battery=80 volume=-1 headphones=0"), None);
         assert_eq!(Route::parse(""), None);
     }

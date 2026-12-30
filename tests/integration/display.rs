@@ -41,6 +41,9 @@ pub struct Board {
     /// it over as surface 0; scenarios/swap.rs draws into both.
     pub surface: Vec<u32>,
     pub surface1: Vec<u32>,
+    /// The Moto G Play 2024's third, when a scenario gives the board one.
+    pub surface2: Vec<u32>,
+    pub three: bool,
     /// The handset's hardware layer (planes.rs), when a scenario gives the
     /// board one: the rows and the surface it shows, and whether Display
     /// asked for the end of the panel's frame.
@@ -48,6 +51,13 @@ pub struct Board {
     pub layer: Option<Rect>,
     pub layer_buf: usize,
     pub frame_wanted: bool,
+    /// Two print buffers (the Moto G Play 2024), when a scenario gives the
+    /// board them: the frame shown, and the rows in which the buffer drawn
+    /// into (`screen`) is behind it. Those are copied over when Display asks,
+    /// or at the first commit after something was drawn, as on the handset
+    /// (services/display/process.rs `sync_fb_back`, `scanout_commit`).
+    pub behind: Option<(scene::Damage, Vec<u32>)>,
+    pub drawn: bool,
     /// Where a finger is on the glass now.
     pub finger: Option<(i32, i32)>,
     /// Multi-touch snapshot override when set (None delegates to `self.sample()`).
@@ -58,9 +68,14 @@ pub struct Board {
     window: Vec<u8>,
     /// What Display last told the USB worker (its status page's word 451).
     pub usb_word: u32,
+    /// The panel driven or not (`set_panel`), and whether the screen was black when it was told.
+    pub panel: Vec<(bool, bool)>,
 }
 
 impl Hardware for Board {
+    fn set_panel(&mut self, on: bool) {
+        self.panel.push((on, self.screen[..720 * 1600].iter().all(|&p| p & 0x00ff_ffff == 0)));
+    }
     fn classic_row(&mut self, _client: u32, _y: usize, out: &mut [u32; CLASSIC_W]) {
         out.fill(0);
     }
@@ -76,12 +91,15 @@ impl Hardware for Board {
     fn open_rows(&mut self, buf: usize, r: Rect) {
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
-            let src = if buf == 1 { &self.surface1 } else { &self.surface };
+            let src = [&self.surface, &self.surface1, &self.surface2][buf];
             self.screen[a..b].copy_from_slice(&src[a..b]);
         }
     }
     fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
-        self.layer_capable.then_some(if buf == 1 { &self.surface1 } else { &self.surface })
+        self.layer_capable.then_some([&self.surface, &self.surface1, &self.surface2][buf])
+    }
+    fn open_surfaces(&self) -> usize {
+        if self.three { 3 } else { 2 }
     }
     fn has_open_layer(&mut self) -> bool {
         self.layer_capable
@@ -95,6 +113,27 @@ impl Hardware for Board {
     }
     fn want_frame_done(&mut self, on: bool) {
         self.frame_wanted = on;
+    }
+    fn scanout_wrote(&mut self, r: Rect) {
+        if let Some((stale, _)) = &mut self.behind {
+            stale.subtract(r);
+            self.drawn = true;
+        }
+    }
+    fn scanout_sync_back(&mut self) {
+        if let Some((stale, shown)) = &mut self.behind {
+            for r in stale.take().rects() {
+                for y in r.y0..r.y1 {
+                    let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
+                    self.screen[a..b].copy_from_slice(&shown[a..b]);
+                }
+            }
+        }
+    }
+    fn scanout_commit(&mut self) {
+        if core::mem::take(&mut self.drawn) {
+            self.scanout_sync_back();
+        }
     }
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
         font().iter().find(|(a, _)| *a == c).map(|(_, g)| *g)
@@ -177,16 +216,21 @@ pub fn start() {
         screen: vec![0; PIXELS + TAIL_WORDS],
         surface: vec![0; PIXELS],
         surface1: vec![0; PIXELS],
+        surface2: vec![0; PIXELS],
+        three: false,
         layer_capable: false,
         layer: None,
         layer_buf: 0,
         frame_wanted: false,
+        behind: None,
+        drawn: false,
         finger: None,
         mt_sample: None,
         ring: VecDeque::new(),
         ring_live: false,
         window: vec![0; 4096],
         usb_word: 0,
+        panel: Vec::new(),
     };
     DISPLAY.with(|d| *d.borrow_mut() = Some((server::Display::new(), board)));
     crate::kernel::ipc::serve(SLOT_DISPLAY, |m| with(|d, b| d.call(b, server::OPEN, m)));
@@ -206,7 +250,7 @@ pub fn blank() {
 /// layer is on.
 pub fn pixel(x: usize, y: usize) -> u32 {
     with(|_, b| match b.layer {
-        Some(r) if r.contains(x as i32, y as i32) => if b.layer_buf == 1 { b.surface1[y * W as usize + x] } else { b.surface[y * W as usize + x] },
+        Some(r) if r.contains(x as i32, y as i32) => [&b.surface, &b.surface1, &b.surface2][b.layer_buf][y * W as usize + x],
         _ => b.screen[y * W as usize + x],
     })
 }

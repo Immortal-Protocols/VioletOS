@@ -7,14 +7,17 @@ Protocol (one JSON object per line on stdin/stdout):
   Server -> Swift:
     {"ev": "ready", "port": 8080, "model": "flint"}
     {"ev": "progress", "id": N, "detail": "..."}
+    {"ev": "source_inputs", "id": N, "name": "...", "lang": "rust", "files": {"relative/path": "base64"}}
     {"ev": "install", "id": N, "name": "...", "title": "...", "path": "..."}
     {"ev": "done", "id": N, "ok": true|false, "summary": "...", "seconds": 4.2, "lang": "python"}
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -33,6 +36,13 @@ def emit(**data) -> None:
     with _emit_lock:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
+
+
+def failure_text(res) -> str:
+    """The card's words: what went wrong in one line, then the errors themselves for its Details."""
+    error = res.error.strip() or "The builder gave no reason."
+    summary = res.summary or error.splitlines()[0]
+    return summary if summary == error else f"{summary}\n\n{error}"
 
 
 def main() -> int:
@@ -66,22 +76,40 @@ def main() -> int:
         if cmd == "build":
             request = str(msg.get("request") or "").strip()
             lang = msg.get("lang")
-            res = build_app_local(
-                request,
-                args.workspace.resolve(),
-                port=args.port,
-                model=args.model,
-                lang=lang,
-                host_python=args.host_python,
-                on_progress=lambda detail: emit(ev="progress", id=req_id, detail=detail),
-            )
+            name = msg.get("name")
+            if name is not None and (not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_-]{1,12}", name)):
+                emit(ev="done", id=req_id, ok=False, summary="Invalid app package name.")
+                continue
+            if lang not in (None, "python", "rust"):
+                emit(ev="done", id=req_id, ok=False,
+                     summary="Unsupported app language; choose rust or python.")
+                continue
+            try:
+                res = build_app_local(
+                    request,
+                    args.workspace.resolve(),
+                    port=args.port,
+                    model=args.model,
+                    lang=lang,
+                    forced_name=name,
+                    forced_title=msg.get("title"),
+                    host_python=args.host_python,
+                    on_progress=lambda detail: emit(ev="progress", id=req_id, detail=detail),
+                    on_source_inputs=lambda name, language, files: emit(
+                        ev="source_inputs", id=req_id, name=name, lang=language,
+                        files={path: base64.b64encode(data).decode("ascii") for path, data in files.items()}),
+                )
+            except Exception as exc:
+                # Nobody reads this process's stderr: say it on the card, and stay up for the next request.
+                emit(ev="done", id=req_id, ok=False, summary=f"The local builder failed: {type(exc).__name__}: {exc}"[:400])
+                continue
             if res.ok and res.path:
                 emit(ev="install", id=req_id, name=res.name, title=res.title, path=res.path)
                 emit(ev="done", id=req_id, ok=True, lang=res.lang, seconds=res.total_s,
                      summary=f"Built {res.title} ({res.lang}) in {res.total_s:.1f}s.")
             else:
                 emit(ev="done", id=req_id, ok=False, lang=res.lang, seconds=res.total_s,
-                     summary=f"Build failed for {res.name}: {res.error[:220]}")
+                     summary=failure_text(res))
     return 0
 
 

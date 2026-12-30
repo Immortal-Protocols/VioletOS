@@ -222,17 +222,24 @@ The boot history now tells which loader got how far: the AArch64 loader records 
 
 ### Building an image that fits (December 22, 2026)
 
-The full 64-bit image no longer fits this phone's limits: the Open Runtime built for speed is over its package window, the catalog with every service is over the catalog limit, and the compressed apps image is over the 16 MiB the boot image has before the storage marker. Until the layout grows, this builds one that fits:
+Three limits bound the 64-bit image. Service sizes below are from December 29, 2026 (Rust 1.91.1):
+
+| Limit | With `VIOLET_OPEN_OPT=s` | Default build |
+| --- | --- | --- |
+| Open Runtime in memory: 786,432 bytes | 888,832: over, the build stops | 741,376: fits |
+| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,779,672: over | 1,630,152: over, single installs are refused |
+| Compressed apps image, before the storage marker: 16 MiB | over with every app | the same |
+
+The Open Runtime is built for size by default. `VIOLET_OPEN_OPT=s` builds it for speed, for comparing; it no longer fits. The default serves the same load with about 2% more instructions (QEMU counting them, `-icount`, under the load of `tools/loop_bench.py`: 277 round trips a second against 282 on December 28). QEMU's ordinary timings make it look slower than that. On a Moto G Pure (December 29, one run each) this branch at 9564b591 did 3,310 round trips a second against 2,600 for main at 2cd7c1f6, both built for size. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
 
 ```sh
-VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_OPT=z VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto
+VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto
 ```
 
 - `VIOLET_NO_BLUETOOTH=1` leaves the Bluetooth service out of the catalog. The Supervisor accepts the catalog without it, nobody maps Radio's HCI pages, and the Open Runtime answers its apps that Bluetooth is off. It is refused with `VIOLET_RELEASE=1`.
-- `VIOLET_OPEN_OPT=z` builds the Open Runtime for size instead of speed.
 - `VIOLET_OPEN_NO_PYTHON=1` and `VIOLET_OPEN_SKIP` leave the bundled Python and the named apps out of the apps image ([tools/build_initfs.py](../../tools/build_initfs.py)).
 
-Sizes of that build: catalog 1,486,276 bytes of 1,507,328; apps image 14,458,427 bytes compressed; `boot.img` 20,844,032 bytes. It was installed and started on an XT2163DL on December 22, 2026.
+Sizes of that build on December 22, 2026: catalog 1,486,276 bytes of 1,507,328; apps image 14,458,427 bytes compressed; `boot.img` 20,844,032 bytes. It was installed and started on an XT2163DL on December 22, 2026.
 
 ### Suspend to RAM
 

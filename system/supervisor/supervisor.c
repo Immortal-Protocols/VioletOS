@@ -4,6 +4,7 @@
 #include "tasks.h"
 #include "mcs.h"
 #include "service_core.h"
+#include "incident.h"
 #include <stddef.h>
 
 #if VM_AARCH64 && defined(VIOLET_MOTO)
@@ -197,7 +198,7 @@ enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
 // 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
 // 64 KiB shared window for /dev/dri/renderD128 (drm/msm).
 enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
-       GPU_SLOT_NOTE = 3,
+       GPU_SLOT_NOTE = 3, GPU_SLOT_OPEN_WAKE = 4, GPU_TIMER_BADGE = 1u << 25,
        GPU_IRQ_GIC = 209, GPU_IRQ_BADGE = 1u << 24,
        GPU_OPEN_WINDOW = 0x09300000, OPEN_GPU_WINDOW = 0x091d0000,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
@@ -293,6 +294,9 @@ static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
 // The Open Runtime's timer interrupt handler and Touch's (handset), deleted
 // before the system is rebuilt.
 static seL4_CPtr open_timer_handler, touch_irq_handler, gpu_irq_handler;
+#ifdef VIOLET_FOGONA
+static seL4_CPtr gpu_timer_note;
+#endif
 // The supervisor's heartbeat, in the last word of Touch's ring page (mapped
 // here at 0x0970a000 while it exists): counted on every health tick, and
 // Touch kicks the SoC watchdog only while it moves (platform/sel4/include/
@@ -311,7 +315,7 @@ enum { TOUCH_GIC_IRQ = 33, TOUCH_EVENT_PRIORITY = 151, TOUCH_RING_VA = 0x0c0e000
 enum { TOUCH_GIC_IRQ = 203, TOUCH_EVENT_PRIORITY = OPEN_EVENT_PRIORITY };
 #endif
 enum { TOUCH_IRQ_BADGE = 1u << 20, OPEN_TOUCH_BADGE = 1u << 26,
-       OPEN_SHM_BADGE = 1u << 25,
+       OPEN_SHM_BADGE = 1u << 25, OPEN_GPU_BADGE = 1u << 24,
        TOUCH_SLOT_IRQ = 9, TOUCH_SLOT_OPEN = 10, TOUCH_SLOT_TCB = 11,
        TOUCH_SLOT_SHM_WAKE = 12 };
 static struct process procs[TOTAL];
@@ -443,9 +447,9 @@ static unsigned package_window(unsigned id) {
 // (image/packages/package_format.py ARCH_ABI): none for AArch32, 0x64 for
 // AArch64. Only exact words of this supervisor's own architecture are accepted.
 #define ABI_ARCH (VM_AARCH64 ? 0x64000000u : 0u)
+extern void package_sha256(const unsigned char *, size_t, unsigned char *);
 #ifdef VIOLET_MOTO
 extern const unsigned char touch_assets[], touch_assets_end[];
-extern void package_sha256(const unsigned char *, size_t, unsigned char *);
 enum { TOUCH_ASSET_VA = 0x180000, TOUCH_ASSET_ABI = 6 | ABI_ARCH };
 
 static bool touch_assets_match(const struct package *p) {
@@ -754,9 +758,10 @@ static void prepare_process(unsigned id) {
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else if (id == BT) {
     // Its stack is the heap section's last 64 KiB (above).
-  } else if (id == FINGERPRINT || id == DISPLAY) {
-    // Display's AArch64 overlay painting can exceed two pages. Keep a
-    // guard page below the enlarged stack, like the other private stacks.
+  } else if (id == FINGERPRINT || id == DISPLAY || id == FILES) {
+    // Display overlay painting and Files' directory merge/sort need more
+    // than two pages. Files' main/file frames alone use about 5 KiB; keep
+    // room for bounded sorting recursion and a guard page below the stack.
     for (unsigned i = 1; i <= 4; i++)
       private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else {
@@ -1552,8 +1557,14 @@ static seL4_CPtr spare_section(void) {
 // sections on AArch32; at 0x08000000 and 0x08800000 in the Open Runtime,
 // 0x0a200000 and 0x0aa00000 in Display. Device memory is not cleared: the
 // Open Runtime clears its first frame before it shows anything.
+// The Moto G Play 2024 maps all of the 16 MiB: it has three surfaces there,
+// 0, 6 and 11 MiB in (sys.rs FRAMEBUFFER..2, services/display/process.rs).
 enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000, SURFACE_STEP = 0x00800000,
+#ifdef VIOLET_FOGONA
+       SURFACE_BYTES = SURFACE_STEP };
+#else
        SURFACE_BYTES = 720 * 1600 * 4 + 4096 };
+#endif
 #ifdef VIOLET_FOGONA
 enum { FG_VA_OPEN_SURF_BASE = 0x10000000u };
 static volatile unsigned fg_open_surf_mapped;
@@ -1592,6 +1603,35 @@ static void open_surface(unsigned pa, unsigned n) {
 }
 // How far Open Runtime setup got, and the root CNode's use, for the boot harness.
 volatile unsigned open_setup[4], open_fault[6];
+static struct vr_note vr_last;
+static volatile unsigned *vr_page;
+static void vr_connect(volatile unsigned *page) {
+  vr_page = page;
+  vr_publish(page, &vr_last);
+}
+static void vr_fault(unsigned lane, bool stall, seL4_MessageInfo_t msg) {
+  if (lane >= TOTAL) return;
+  unsigned id = lane >= FIRST_WORKER && lane < USB_DIAG ? RUNTIME : lane;
+  const struct package *p = procs[id].package;
+  if (!p || p->id != id || p->size > package_window(id) || code_bytes(p) < code_padding(p)) return;
+  unsigned label = seL4_MessageInfo_get_label(msg);
+  unsigned words = seL4_MessageInfo_get_length(msg);
+  if (!stall && !label) return; // runtime stops itself after an earlier fault
+  struct vr_note next = {.serial = vr_last.serial + 2u, .kind = stall ? VR_STALL : VR_SERVICE, .id = id};
+  if (!next.serial) next.serial = 2;
+  if (!stall && words && (label == seL4_Fault_VMFault || label == seL4_Fault_UserException)) {
+    unsigned code = code_bytes(p) - code_padding(p);
+    bool thumb = !VM_AARCH64 && label == seL4_Fault_UserException && words >= 3 && (seL4_GetMR(2) & 32);
+    // AArch32 traps.S always saves LR - 4 for UDF. Adjust a Thumb UDF by two.
+    if (code <= p->size) next.pc = vr_site((uint64_t)seL4_GetMR(0) + (thumb ? 2 : 0), code);
+    if (next.pc && label == seL4_Fault_UserException &&
+        vr_panic(p->bytes, code, next.pc, VM_AARCH64, thumb))
+      next.kind = VR_PANIC;
+    if (next.pc) package_sha256((const unsigned char *)p, sizeof(*p) + p->size + SIGNATURE, (unsigned char *)next.hash);
+  }
+  vr_last = next;
+  vr_publish(vr_page, &vr_last);
+}
 #if VM_AARCH64
 volatile unsigned last_fault[6];
 // Whether this build mapped the process manager's status page at PM_STATUS_VIEW.
@@ -1661,9 +1701,14 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   map_shared(status, t, OPEN_PM_STATUS, seL4_CanRead);
   // Not on Fogona: its supervisor's USB controller pages are at 0x0e000000
   // (fogona_supervisor.h FG_VA_DWC3_C000) and its catalog at 0x09700000.
-#if VM_AARCH64 && !defined(VIOLET_FOGONA)
-  map_shared(status, &bootstrap, PM_STATUS_VIEW, seL4_CanRead);
+#ifndef VIOLET_FOGONA
+  // The trusted supervisor writes only the reserved tail. The process manager
+  // uses the first ST_WORDS. Open keeps a read-only mapping of this page.
+  map_shared(status, &bootstrap, PM_STATUS_VIEW, seL4_AllRights);
+  vr_connect((volatile unsigned *)PM_STATUS_VIEW + VR_PM_WORD);
+#if VM_AARCH64
   pm_status_view = true;
+#endif
 #endif
 }
 #ifdef VIOLET_FOGONA
@@ -1811,6 +1856,11 @@ static void open_runtime(void) {
     grant(&procs[DISPLAY].task, DISPLAY_SLOT_OPEN_WAKE, wake, OPEN_TOUCH_BADGE, false);
     display_open_wake_granted = true;
   }
+  // The GPU service says here that a draw it answered at the kick has ended.
+  // Write only: not grant(), whose GrantReply a signal has no use for.
+  if (procs[GPU].task.pd)
+    check(seL4_CNode_Mint(procs[GPU].task.caps, GPU_SLOT_OPEN_WAKE, CAP_BITS, seL4_CapInitThreadCNode, wake,
+                          SEL4_DEPTH, seL4_CanWrite, OPEN_GPU_BADGE));
 #endif
 #if defined(VIOLET_MOTO) || defined(VIOLET_FOGONA) || (defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA) && VM_AARCH64 && !defined(VIOLET_TEST_ISOLATION))
   // Touch interrupts (services/touch/events.c): the controller's interrupt line
@@ -1900,7 +1950,7 @@ static void open_runtime(void) {
 #endif
   // The apps' kernel memory is the process manager's; the Open Runtime keeps
   // a little for its own objects. On Fogona, place PROCMGR's pool/view page
-  // tables (~5 MiB for the 2 GiB pool) in a separate 8 MiB untyped so all
+  // tables (~7.5 MiB for the 2 GiB pool) in a separate 8 MiB untyped so all
   // 64 MiB of PM_SLOT_KERNEL stays aligned (16 x 4 MiB), then add 32 + 16 + 16
   // MiB of spare untypeds (strictly never from shared `ram`) for 32 x 4 MiB
   // total app kernel slices.
@@ -2462,6 +2512,7 @@ static void wire(void) {
     check(seL4_TCB_SetPriority(procs[GPU].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
 #ifdef VIOLET_FOGONA
     seL4_CPtr gpu_note = create(ram, seL4_NotificationObject);
+    gpu_timer_note = 0;
     seL4_CPtr gpu_badged = next_slot++, gpu_irq = next_slot++;
     check(seL4_CNode_Mint(seL4_CapInitThreadCNode, gpu_badged, SEL4_DEPTH,
                           seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH,
@@ -2484,6 +2535,11 @@ static void wire(void) {
                               seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH, seL4_AllRights));
         check(seL4_CNode_Copy(procs[GPU].task.caps, GPU_SLOT_NOTE, CAP_BITS,
                               seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH, seL4_CanRead));
+        // Timer fallback and IRQs wake the same bound notification. The short
+        // deadline remains urgent during suspend; no new timer authority.
+        check(seL4_CNode_Copy(procs[GPU].task.caps, TK_WAIT_SLOT, CAP_BITS,
+                              seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH, seL4_CanRead));
+        gpu_timer_note = tk_mint(gpu_note, seL4_AllRights, GPU_TIMER_BADGE);
       }
     }
 #endif
@@ -2510,7 +2566,9 @@ static void wire(void) {
     // Raw PCM from open apps: a header page and a 16-page ring, at 0x09300000
     // in Audio and 0x09100000 in the Open Runtime, then an 8-page ring of
     // microphone samples for /dev/violet/mic.
-    for (unsigned i = 0; i < 25; i++) {
+    // On AArch64 the last four pages relay the selected output to the
+    // Bluetooth service through the Open Runtime's existing IPC window.
+    for (unsigned i = 0; i < (VM_AARCH64 ? 29 : 25); i++) {
       unsigned frame = create(ram, seL4_ARM_SmallPageObject);
       map_shared(frame, &procs[AUDIO].task, 0x09300000 + i * PAGE, seL4_AllRights);
       if (procs[OPEN_RT].task.pd)
@@ -3028,6 +3086,7 @@ static void dismantle(void) {
   loadmeter_stop();
 #endif
   display_note = 0;
+  vr_page = 0;
 #if VM_AARCH64
   pm_status_view = false; // its page goes with the revoke below
 #endif
@@ -3135,6 +3194,20 @@ static bool files_warm_restart(void) {
     return false;
   seL4_UserContext regs = {.pc = BASE, .sp = stack_top(FILES), .VM_ARG0 = FILES};
   return !seL4_TCB_WriteRegisters(procs[FILES].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
+// Fault containment for the GPU service (services/gpu/process.rs), under the
+// same bounded limits (open_recover.h): on warm restart it halts and isolates
+// any in-flight GPU work, resets and proves the hardware at 320 MHz, wipes
+// stale private tables, replies OFFLINE to any caller that was blocked when
+// it faulted, and wakes Open Runtime. Past the limits a GPU fault falls
+// through to full system rewire so callers cannot deadlock.
+static struct open_warm gpu_warm;
+static bool gpu_warm_restart(void) {
+  if (!procs[GPU].task.thread ||
+      !open_warm_allowed(&gpu_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(GPU), .VM_ARG0 = GPU};
+  return !seL4_TCB_WriteRegisters(procs[GPU].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
 static unsigned stalled(unsigned timeout) {
   unsigned long long now64 = ticks64();
@@ -3740,10 +3813,17 @@ void root_main(seL4_BootInfo *bi) {
                                   sizeof(regs) / sizeof(seL4_Word), &regs));
 #else
     for (unsigned i = RUNTIME; i < COUNT; i++)
-      if (i <= PACKAGES && procs[i].package)
+      if (i <= PACKAGES && procs[i].package) {
+#if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE
+        if (fg_test_skips(i)) continue;
+#endif
         start(i);
+      }
     for (unsigned w = FIRST_WORKER; w < TOTAL; w++)
       if (procs[w].package) {
+#if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE
+        if (fg_test_skips(w)) continue;
+#endif
 #ifdef VIOLET_FOGONA
         fg_started_mask |= 1u << w;
 #endif
@@ -3766,6 +3846,7 @@ void root_main(seL4_BootInfo *bi) {
     for (;;) {
       // A whole word: the kernel stores one there (64 bits on AArch64).
       seL4_Word badge = 0;
+      bool timed_out = false;
 #ifdef VIOLET_TEST_ISOLATION
       seL4_MessageInfo_t msg = IPC_RECV(life, &badge, root_reply);
 #else
@@ -3773,6 +3854,9 @@ void root_main(seL4_BootInfo *bi) {
       watch_self(WATCH_WAIT, 0, 0);
       seL4_MessageInfo_t msg = timekeeper_receive(life, &badge);
       open_faulted = badge == 16 + OPEN_RT; // a fault message, not the stall check below
+#if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE
+      fg_test_note = (fg_test_note + 0x10000u) & 0xffff0000u | ((unsigned)badge & 0xffffu);
+#endif
       watch_self(WATCH_SERVE, (unsigned)badge, badge ? seL4_GetMR(0) << 24 | (seL4_GetMR(1) & 0xffff) << 8 | (seL4_GetMR(2) & 0xff) : 0);
 #ifdef VIOLET_MOTO
       if (usb_trial_bytes && ticks64() >= usb_deadline) {
@@ -3784,6 +3868,12 @@ void root_main(seL4_BootInfo *bi) {
       if (!badge) {
 #ifdef VIOLET_FOGONA
         fogona_watchdog_tick();
+#if FG_USB_TEST_IMAGE
+        if (fg_test_rewire & FG_TEST_REWIRE_NOW) {
+          fg_test_rewire &= ~FG_TEST_REWIRE_NOW;
+          break;
+        }
+#endif
 #endif
 #ifdef VIOLET_MOTO
         // Never 0, which Touch reads as no heartbeat at all.
@@ -3805,9 +3895,10 @@ void root_main(seL4_BootInfo *bi) {
         }
 #endif
         unsigned id = stalled(limit);
-        if (id)
+        if (id) {
+          timed_out = true;
           badge = 16 + id;
-        else {
+        } else {
           if (ticks() - healthy_since > limit) {
             faults = 0;
             // A healthy period ends the catalog's trial and keeps its floors.
@@ -3848,14 +3939,16 @@ void root_main(seL4_BootInfo *bi) {
         }
       }
 #endif
+      if (badge >= 16 && badge < 16 + TOTAL)
+        vr_fault((unsigned)badge - 16, timed_out, msg);
       // An Open Runtime fault stops open apps only: record it and suspend. A
       // just-installed catalog still rolls back, as for any other component.
       if (badge == 16 + OPEN_RT && source != 1) {
         // The first fault's label and words are kept: the runtime's own stop
         // after a fault it cannot contain (label 0) would hide them.
-        if (!open_fault[0] || seL4_MessageInfo_get_label(msg)) {
-          open_fault[1] = seL4_MessageInfo_get_label(msg);
-          for (unsigned i = 0; i < 4; i++) open_fault[2 + i] = seL4_GetMR(i);
+        if (timed_out || !open_fault[0] || seL4_MessageInfo_get_label(msg)) {
+          open_fault[1] = timed_out ? 0 : seL4_MessageInfo_get_label(msg);
+          for (unsigned i = 0; i < 4; i++) open_fault[2 + i] = !timed_out && i < seL4_MessageInfo_get_length(msg) ? seL4_GetMR(i) : 0;
         }
         open_fault[0] = 0x544c4146; // "FALT"
 #ifdef VIOLET_MOTO
@@ -3863,6 +3956,9 @@ void root_main(seL4_BootInfo *bi) {
 #endif
         if (open_warm_restart()) continue; // contained: the runtime closes one app and goes on
         check(seL4_TCB_Suspend(procs[OPEN_RT].task.thread));
+#ifdef VIOLET_FOGONA
+        if (vr_last.id == OPEN_RT) fg_note_fault(vr_last.kind);
+#endif
 #ifndef VIOLET_TEST_ISOLATION
         open_stopped = true;
 #endif
@@ -3873,12 +3969,13 @@ void root_main(seL4_BootInfo *bi) {
         // The last fault: who, the fault's label and its first message words
         // (on AArch64 a VM fault is pc, address, prefetch, status).
         last_fault[0] = (unsigned)badge - 16;
-        last_fault[1] = seL4_MessageInfo_get_label(msg);
-        for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = (unsigned)seL4_GetMR(i);
+        last_fault[1] = timed_out ? 0 : seL4_MessageInfo_get_label(msg);
+        for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = !timed_out && i < seL4_MessageInfo_get_length(msg) ? (unsigned)seL4_GetMR(i) : 0;
         // A process manager panic: in place of the handler's pc and stack,
         // the return addresses it found on its stack, two to a word
         // ((address - 0x100000) / 4, low half first; README "Faults").
-        if (badge == 16 + PROCMGR && pm_status_view) {
+        if (!timed_out && badge == 16 + PROCMGR && pm_status_view &&
+            last_fault[1] == seL4_Fault_UserException && vr_last.id == PROCMGR && vr_last.kind == VR_PANIC) {
           volatile unsigned *pm = (void *)PM_STATUS_VIEW;
           if (pm[PM_PANIC] == PM_PANIC_MAGIC)
             for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = pm[PM_PANIC + 1 + i];
@@ -3893,6 +3990,7 @@ void root_main(seL4_BootInfo *bi) {
         // So does the Bluetooth service.
         if (badge == 16 + BT && bt_warm_restart()) continue;
         if (badge == 16 + FILES && files_warm_restart()) continue;
+        if (badge == 16 + GPU && gpu_warm_restart()) continue;
 #ifdef VIOLET_TEST_ISOLATION
         if (seL4_MessageInfo_get_label(msg) == seL4_Fault_VMFault &&
             seL4_GetMR(1) == report[0])
@@ -3925,8 +4023,12 @@ void root_main(seL4_BootInfo *bi) {
           source=volume_bank?3:0;
         }
 #endif
-        if (++faults >= 5)
+        if (++faults >= 5) {
+#ifdef VIOLET_FOGONA
+          fg_note_fault(vr_last.kind);
+#endif
           stop();
+        }
         unsigned failed = badge - 16;
         report[4] = failed >= FIRST_WORKER && failed < USB_DIAG ? RUNTIME : failed;
 #ifdef VIOLET_QEMU

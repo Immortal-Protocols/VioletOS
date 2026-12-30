@@ -102,6 +102,8 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
     case internalError(String)
     case unavailable(String)
     case timeout(String)
+    /// the app's own source did not build: the message holds the errors, for the caller to fix
+    case buildFailed(String)
 
     var httpStatus: Int {
         switch self {
@@ -113,6 +115,7 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
         case .internalError: return 500
         case .unavailable: return 503
         case .timeout: return 504
+        case .buildFailed: return 422
         }
     }
 
@@ -126,6 +129,7 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
         case .internalError: return "internal_error"
         case .unavailable: return "unavailable"
         case .timeout: return "timeout"
+        case .buildFailed: return "build_failed"
         }
     }
 
@@ -138,7 +142,8 @@ enum CapabilityError: Error, LocalizedError, Equatable, Sendable {
              .payloadTooLarge(let msg),
              .internalError(let msg),
              .unavailable(let msg),
-             .timeout(let msg):
+             .timeout(let msg),
+             .buildFailed(let msg):
             return msg
         }
     }
@@ -852,6 +857,7 @@ struct AppInstallInput: Codable, Equatable, Sendable {
     var name: String
     var title: String?
     var bundlePath: String?
+    var bundleSHA256: Data?
     var binaryPath: String?
     var dataBase64: String?
     var manifestPath: String?
@@ -863,6 +869,7 @@ struct AppInstallInput: Codable, Equatable, Sendable {
         name: String,
         title: String? = nil,
         bundlePath: String? = nil,
+        bundleSHA256: Data? = nil,
         binaryPath: String? = nil,
         dataBase64: String? = nil,
         manifestPath: String? = nil,
@@ -873,6 +880,7 @@ struct AppInstallInput: Codable, Equatable, Sendable {
         self.name = name
         self.title = title
         self.bundlePath = bundlePath
+        self.bundleSHA256 = bundleSHA256
         self.binaryPath = binaryPath
         self.dataBase64 = dataBase64
         self.manifestPath = manifestPath
@@ -886,6 +894,7 @@ struct AppInstallInput: Codable, Equatable, Sendable {
         self.name = try c.decode(String.self, forKey: .name)
         self.title = try c.decodeIfPresent(String.self, forKey: .title)
         self.bundlePath = try c.decodeIfPresent(String.self, forKey: .bundlePath)
+        self.bundleSHA256 = try c.decodeIfPresent(Data.self, forKey: .bundleSHA256)
         self.binaryPath = try c.decodeIfPresent(String.self, forKey: .binaryPath)
         self.dataBase64 = try c.decodeIfPresent(String.self, forKey: .dataBase64)
         self.manifestPath = try c.decodeIfPresent(String.self, forKey: .manifestPath)
@@ -1299,12 +1308,12 @@ enum CapabilityCatalog {
             actionDiscriminator: nil,
             lane: .build,
             audiences: [.http, .macChat, .unifiedBuilder, .ui],
-            summary: "Build a workspace app (Python or Rust) for VioletOS inside a managed workspace.",
+            summary: AppLanguagePolicy.buildSummary,
             inputSchema: .object(
                 properties: [
                     "name": .string(description: "App package name (1..12 of a-z, 0-9, _, -)", pattern: "^[a-z0-9_-]{1,12}$"),
                     "title": .string(description: "Optional display title"),
-                    "language": .string(description: "Optional language hint (python or rust)", enumValues: ["python", "rust"]),
+                    "language": .string(description: AppLanguagePolicy.languageHint, enumValues: ["python", "rust", "c"]),
                     "workspacePath": .string(description: "Optional managed workspace path"),
                     "phoneKey": .string(description: "Optional target emulator phone key"),
                 ],
@@ -1764,8 +1773,16 @@ enum CapabilityPathValidator {
         let supportDirectory: URL
         let activeWorkspace: URL?
         let activePhoneKey: String?
+        /// the caller's own folder for screenshots, when it has one
+        let screenshotDirectory: URL?
+        /// For a caller that reads only its own folders (the typed chat): the only folders a file it names may
+        /// lie in. nil: any file the rules below do not refuse.
+        let readRoots: [URL]?
 
-        init(supportDirectory: URL, activeWorkspace: URL? = nil, activePhoneKey: String? = nil) {
+        init(supportDirectory: URL, activeWorkspace: URL? = nil, activePhoneKey: String? = nil, screenshotDirectory: URL? = nil,
+             readRoots: [URL]? = nil) {
+            self.readRoots = readRoots?.map(\.standardizedFileURL)
+            self.screenshotDirectory = screenshotDirectory?.standardizedFileURL
             self.supportDirectory = supportDirectory.standardizedFileURL
             self.activeWorkspace = activeWorkspace?.standardizedFileURL
             self.activePhoneKey = activePhoneKey?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1795,8 +1812,19 @@ enum CapabilityPathValidator {
         let expanded = try sanitizeRawPath(rawPath, label: label)
         try rejectLeafSymlink(at: expanded, label: label)
 
-        let canonical = try resolveExistingCanonicalPath(expanded, label: label)
-        try rejectDeniedPath(canonicalPath: canonical, context: context, label: label)
+        let canonical: String
+        if let roots = context.readRoots {
+            // (the same answer for a file that is not there and one that is: nothing is learned of what lies outside)
+            guard let resolved = try? resolveExistingCanonicalPath(expanded, label: label),
+                  isInside(resolved, roots: roots, context: context) else {
+                throw CapabilityPathError.forbidden("\(label) must be a file in this chat's own folders. Ask the owner to add the file with the + button.")
+            }
+            canonical = resolved
+            try rejectDeniedPath(canonicalPath: canonical, context: context, label: label, own: roots)
+        } else {
+            canonical = try resolveExistingCanonicalPath(expanded, label: label)
+            try rejectDeniedPath(canonicalPath: canonical, context: context, label: label)
+        }
 
         var st = Darwin.stat()
         guard Darwin.lstat(canonical, &st) == 0 else {
@@ -1814,14 +1842,16 @@ enum CapabilityPathValidator {
         return URL(fileURLWithPath: canonical)
     }
 
-    static func readValidatedFile(
+    /// Keep the checked descriptor open for callers that need bounded reads.
+    /// Never reopen the path after checking its type, size and location.
+    static func openValidatedFile(
         at rawPath: String,
         maxBytes: Int,
         context: Context,
         label: String = "path"
-    ) throws -> Data {
+    ) throws -> (url: URL, handle: FileHandle, count: Int) {
         let url = try validateReadableFile(at: rawPath, maxBytes: maxBytes, context: context, label: label)
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             let err = errno
             if err == ELOOP || err == EACCES || err == EPERM {
@@ -1832,7 +1862,7 @@ enum CapabilityPathValidator {
             }
             throw CapabilityPathError.invalidPath("Failed to open \(label): errno=\(err)")
         }
-        defer { Darwin.close(fd) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 
         var st = Darwin.stat()
         guard Darwin.fstat(fd, &st) == 0 else {
@@ -1841,11 +1871,27 @@ enum CapabilityPathValidator {
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw CapabilityPathError.invalidPath("Expected a regular file for \(label).")
         }
+        // (the file opened is the one that was checked: a folder on the way was not changed for a link meanwhile)
+        var opened = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard Darwin.fcntl(fd, F_GETPATH, &opened) == 0, String(cString: opened).lowercased() == url.path.lowercased() else {
+            throw CapabilityPathError.forbidden("Cannot open \(label): \(url.path)")
+        }
         guard st.st_size <= Int64(maxBytes) else {
             throw CapabilityPathError.payloadTooLarge("File for \(label) exceeds \(maxBytes) bytes.")
         }
 
-        let size = Int(st.st_size)
+        return (url, handle, Int(st.st_size))
+    }
+
+    static func readValidatedFile(
+        at rawPath: String,
+        maxBytes: Int,
+        context: Context,
+        label: String = "path"
+    ) throws -> Data {
+        let (_, handle, size) = try openValidatedFile(at: rawPath, maxBytes: maxBytes, context: context, label: label)
+        defer { try? handle.close() }
+        let fd = handle.fileDescriptor
         if size == 0 {
             return Data()
         }
@@ -1885,14 +1931,16 @@ enum CapabilityPathValidator {
         }
 
         let canonicalTarget = try canonicalizeTargetPath(expanded, label: "outputPath")
-        try rejectDeniedPath(canonicalPath: canonicalTarget, context: context, label: "outputPath")
+        // (the caller's own screenshots folder is its own wherever it lies, in a paired phone's folder too)
+        try rejectDeniedPath(canonicalPath: canonicalTarget, context: context, label: "outputPath",
+                             own: context.screenshotDirectory.map { [$0] } ?? [])
 
         let lowerTarget = canonicalTarget.lowercased()
         let allowedRoots = screenshotAllowedRoots(context: context)
         let allowed = allowedRoots.contains { matchesPrefix(lowerTarget, rootLower: $0) }
         guard allowed else {
             throw CapabilityPathError.forbidden(
-                "Screenshot outputPath must be inside temporaryDirectory, supportDir/screenshots/, or activeWorkspace/screenshots/."
+                "Screenshot outputPath must be inside temporaryDirectory, supportDir/screenshots/, activeWorkspace/screenshots/, or the caller's own screenshots folder."
             )
         }
         return URL(fileURLWithPath: canonicalTarget)
@@ -2068,10 +2116,24 @@ enum CapabilityPathValidator {
         if let ws = context.activeWorkspace {
             roots.append(canonicalizeRootPath(ws.appendingPathComponent("screenshots", isDirectory: true).path))
         }
+        if let own = context.screenshotDirectory {
+            roots.append(canonicalizeRootPath(own.path))
+        }
         return roots
     }
 
-    private static func rejectDeniedPath(canonicalPath: String, context: Context, label: String) throws {
+    /// Whether a file lies in one of `roots`, and not in a part of the app's own folder that none of them names:
+    /// a root around the app's folder (a developer's checkout with the app's folder in it) does not open it.
+    private static func isInside(_ canonicalPath: String, roots: [URL], context: Context) -> Bool {
+        let lower = canonicalPath.lowercased()
+        let around = roots.map { canonicalizeRootPath($0.path) }.filter { lower != $0 && matchesPrefix(lower, rootLower: $0) }
+        guard let innermost = around.map(\.count).max() else { return false }
+        let support = canonicalizeRootPath(context.supportDirectory.path)
+        return !matchesPrefix(lower, rootLower: support) || innermost > support.count
+    }
+
+    /// `own`: folders that are the caller's own, so the rule about other phones' folders does not apply in them.
+    private static func rejectDeniedPath(canonicalPath: String, context: Context, label: String, own: [URL] = []) throws {
         let lower = canonicalPath.lowercased()
         let home = NSHomeDirectory()
         let deniedRoots: [String] = [
@@ -2092,6 +2154,8 @@ enum CapabilityPathValidator {
                 throw CapabilityPathError.forbidden("Access to sensitive path is forbidden for \(label).")
             }
         }
+
+        if own.contains(where: { matchesPrefix(lower, rootLower: canonicalizeRootPath($0.path)) }) { return }
 
         // Block sibling `phones/<otherKey>` directories inside supportDirectory.
         let phonesRoot = canonicalizeRootPath(context.supportDirectory.appendingPathComponent("phones", isDirectory: true).path)

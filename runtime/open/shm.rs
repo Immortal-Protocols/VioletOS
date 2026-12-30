@@ -105,6 +105,7 @@ mod imp {
     }
 
     pub struct PendingInstall {
+        began_ns: u64,
         name: String,
         title: String,
         total_len: u32,
@@ -124,6 +125,8 @@ mod imp {
         telem_seq: u32,
         last_telem_ns: u64,
         last_telem_key: u64,
+        /// The agent has a Mac, when last asked (`shm_publish_telemetry`).
+        paired: bool,
         touch_seq: u32,
         pending_install: Option<PendingInstall>,
         bulk_scratch: Vec<u8>,
@@ -142,6 +145,7 @@ mod imp {
                 telem_seq: 0,
                 last_telem_ns: 0,
                 last_telem_key: 0,
+                paired: false,
                 touch_seq: 0,
                 pending_install: None,
                 bulk_scratch: Vec::new(),
@@ -329,7 +333,7 @@ mod imp {
                     self.shm.cmd_tail = head;
                     self.shm.bulk_tail = bulk_head;
                 }
-                self.shm.pending_install = None;
+                self.shm_abort_install();
                 rw_w32(G2H_HDR_VA + G2H_OFF_CMD_TAIL, self.shm.cmd_tail);
                 rw_w64(G2H_HDR_VA + G2H_OFF_BULK_TAIL, self.shm.bulk_tail);
                 rw_w32(G2H_HDR_VA + G2H_OFF_SESSION_ACK, sess);
@@ -350,7 +354,13 @@ mod imp {
             let covers = trusted_ui::covers();
             let asleep = self.power.asleep;
             let focused = self.focused;
-            let paired = self.agent_paired();
+            // Its file is on the volume: asked while Storage commits, the answer
+            // comes after the commit, and every app's calls wait with this loop.
+            // The pass after the commit asks again. (As the band knows it: the file is read once, not many times a second for the Mac's window.)
+            if !data::waiting() && !data::wanted() {
+                self.shm.paired = trusted_ui::paired_as_known(|| self.agent_paired());
+            }
+            let paired = self.shm.paired;
             let agent_on = self.agent_on();
             let home_ready = self.home.is_some();
 
@@ -473,6 +483,12 @@ mod imp {
             fence(Ordering::Release);
             rw_w64(G2H_HDR_VA + G2H_OFF_BULK_TAIL, self.shm.bulk_tail);
             Ok(len)
+        }
+
+        fn shm_abort_install(&mut self) {
+            if let Some(pi) = self.shm.pending_install.take() {
+                if !pi.raw_elf { self.store.abort_preview_upload(); }
+            }
         }
 
         fn shm_exec(&mut self, cmd: &ShmCmdRaw, payload: &[u8]) -> (i32, u32, u32, Vec<u8>) {
@@ -600,7 +616,6 @@ mod imp {
                             // (outside `self.store`). Support uninstalling them cleanly too.
                             let path = appstore::app_path(name);
                             if !self.fs.local().has_image_app(name) && self.fs.stat(&path).is_some() {
-                                self.reap_named(name);
                                 let _ = self.fs.unlink(&path, false);
                                 self.remove_home_title(name);
                                 self.finish_app_change(name, true);
@@ -642,10 +657,25 @@ mod imp {
                         return (-22, 0, 0, format_err_json("invalid install name"));
                     }
                     let title = if title.is_empty() { name } else { title };
+                    let now_ns = sys::now_ns();
+                    if self.shm.pending_install.as_ref().is_some_and(|pi| install_in_progress(pi.began_ns, pi.written, now_ns)) {
+                        return (-16, 0, 0, format_err_json("install already in progress"));
+                    }
                     if !raw_elf {
-                        self.store.abort_bundle_upload(name);
+                        use appstore::InstallError;
+                        if let Err(e) = self.store.preflight_bundle(self.fs.local(), name, cmd.arg0) {
+                            let status = match e {
+                                InstallError::Busy => -16,
+                                InstallError::Protected => -1,
+                                InstallError::Unavailable(_) => -5,
+                                InstallError::Invalid(_) => -22,
+                                InstallError::Slots | InstallError::Space { .. } => -28,
+                            };
+                            return (status, 0, 0, format_err_json(&e.message()));
+                        }
                     }
                     self.shm.pending_install = Some(PendingInstall {
+                        began_ns: now_ns,
                         name: String::from(name),
                         title: String::from(title),
                         total_len: cmd.arg0,
@@ -670,30 +700,28 @@ mod imp {
                         self.shm.bulk_scratch = scratch;
                         return (-22, 0, 0, format_err_json("no active install"));
                     };
+                    if !text.is_empty() && text != pi.name {
+                        self.shm.bulk_scratch = scratch;
+                        return (-22, 0, 0, format_err_json("chunk for another install"));
+                    }
                     let name = pi.name.clone();
                     let title = pi.title.clone();
                     let raw_elf = pi.raw_elf;
-                    let ok = if raw_elf {
-                        self.install_raw_app_chunk_slice(&name, offset, raw_bytes)
+                    let result = if raw_elf {
+                        self.install_raw_app_chunk_slice(&name, offset, raw_bytes).then_some(()).ok_or("chunk install failed")
+                    } else if len == 0 || cmd.arg0 != pi.written {
+                        Err("empty or out-of-order bundle chunk")
                     } else {
                         let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
-                        self.store.push_bundle_chunk(
-                            self.fs.local_mut(),
-                            &mut data::AppWindow,
-                            &name,
-                            &title,
-                            offset as u32,
-                            raw_bytes,
-                            now,
-                        ).is_ok()
+                        self.store.push_preview_bundle(
+                            self.fs.local_mut(), &mut data::AppWindow, &name, &title,
+                            cmd.arg0, raw_bytes, now, None, pi.total_len,
+                        ).map(|_| ())
                     };
                     self.shm.bulk_scratch = scratch;
-                    if !ok {
-                        self.shm.pending_install = None;
-                        if !raw_elf {
-                            self.store.abort_bundle_upload(&name);
-                        }
-                        return (-5, 0, 0, format_err_json("chunk install failed"));
+                    if let Err(e) = result {
+                        self.shm_abort_install();
+                        return (-5, 0, 0, format_err_json(e));
                     }
                     if let Some(pi) = self.shm.pending_install.as_mut() {
                         pi.written = (offset + len) as u32;
@@ -701,10 +729,18 @@ mod imp {
                     (0, (offset + len) as u32, 0, b"{\"ok\":true,\"stage\":\"chunk\"}".to_vec())
                 }
                 CMD_INSTALL_COMMIT => {
+                    // A late commit cannot consume a fresh BEGIN before its first chunk.
+                    if self.shm.pending_install.as_ref().is_some_and(|pi| pi.written == 0 && pi.total_len != 0) {
+                        return (-22, 0, 0, format_err_json("install has no data"));
+                    }
                     let Some(pi) = self.shm.pending_install.take() else {
                         return (-22, 0, 0, format_err_json("no active install"));
                     };
                     let total_len = if cmd.arg0 != 0 { cmd.arg0 } else { pi.written };
+                    if !pi.raw_elf && (pi.written != pi.total_len || total_len != pi.total_len) {
+                        self.store.abort_preview_upload();
+                        return (-22, 0, 0, format_err_json("bundle length mismatch"));
+                    }
                     let expected_sha = if payload.len() >= 32 {
                         let mut h = [0u8; 32];
                         h.copy_from_slice(&payload[..32]);
@@ -713,39 +749,19 @@ mod imp {
                         None
                     };
                     let (ok, persisted) = if pi.raw_elf {
-                        if pi.replace && !matches!(pi.name.as_str(), ".home" | ".manifests") {
-                            self.reap_named(&pi.name);
-                        }
                         self.finish_raw_app_install_titled(&pi.name, &pi.title, total_len as usize)
                     } else {
                         let _lowered = sys::Lowered::new();
                         let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
-                        let res = match expected_sha {
-                            Some(sha) => self.store.push_bundle_finish_verified(
-                                self.fs.local_mut(),
-                                &mut data::AppWindow,
-                                &pi.name,
-                                total_len,
-                                sha,
-                                now,
-                            ),
-                            None => self.store.push_bundle_chunk(
-                                self.fs.local_mut(),
-                                &mut data::AppWindow,
-                                &pi.name,
-                                &pi.title,
-                                total_len,
-                                &[],
-                                now,
-                            ).map(|_| ()),
-                        };
+                        let res = self.store.push_preview_bundle(
+                            self.fs.local_mut(), &mut data::AppWindow, &pi.name, &pi.title,
+                            total_len, &[], now, expected_sha, pi.total_len,
+                        );
                         if res.is_ok() {
-                            if pi.replace {
-                                self.reap_named(&pi.name);
-                            }
                             self.finish_app_change(&pi.name, false);
                             (true, true)
                         } else {
+                            self.store.abort_preview_upload();
                             (false, false)
                         }
                     };
@@ -760,13 +776,8 @@ mod imp {
                     }
                 }
                 CMD_INSTALL_ABORT => {
-                    if let Some(pi) = self.shm.pending_install.take() {
-                        if !pi.raw_elf {
-                            self.store.abort_bundle_upload(&pi.name);
-                        }
-                    }
-                    if !text.is_empty() {
-                        self.store.abort_bundle_upload(text);
+                    if text.is_empty() || self.shm.pending_install.as_ref().is_some_and(|pi| pi.name == text) {
+                        self.shm_abort_install();
                     }
                     (0, 0, 0, b"{\"ok\":true,\"aborted\":true}".to_vec())
                 }

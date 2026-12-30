@@ -10,8 +10,9 @@
 //! write-back runs there, one pass per pass of this loop (`flush`); an
 //! app's fsync waits as before (Wait::Sync), its answer asked for each pass.
 //! What is still this process's goes through the bridge, which relays it to
-//! Storage: the volume key at boot (UNLOCK, DISK_INFO) and the installed
-//! apps' extent and its tag (volume.rs: SECTORS, APPS_SEAL, APPS_CHECK).
+//! Storage: the volume key at boot (UNLOCK, DISK_INFO), how much of the
+//! volume is free (STATFS) and the installed apps' extent and its tag
+//! (volume.rs: SECTORS, APPS_SEAL, APPS_CHECK).
 //! Full-system updates (update.rs) are the bridge's own work: it writes the
 //! staged pieces it holds into the inactive boot slot (`update`).
 //!
@@ -225,6 +226,29 @@ fn about_read(r: Message, want: usize, out: &mut Vec<u8>) -> Option<usize> {
     window(|win| out.extend_from_slice(&win[..n]));
     Some(n)
 }
+/// A runtime record whose absence has a meaning distinct from a failed read.
+/// Use the original STAT reply: a second lookup after a fault could hide the error.
+pub fn read_record(path: &str, limit: u64) -> Result<Option<Vec<u8>>, ()> {
+    let r = about(STAT, &Who::RUNTIME, path, "", &[], 0, &[]);
+    // The bridge may have restarted without managing to reload all of /data.
+    if r.key & KEPT == 0 {
+        return Err(());
+    }
+    if r.op == ENOENT as u32 {
+        return Ok(None);
+    }
+    let size = wide(&r, 1);
+    if r.op != 0 || word(&r, 0) & S_IFMT != super::fs::S_IFREG || size > limit {
+        return Err(());
+    }
+    let size = usize::try_from(size).map_err(|_| ())?;
+    let bytes = read_at(&Who::RUNTIME, path, 0, size).ok_or(())?;
+    if bytes.len() != size || !kept() {
+        return Err(());
+    }
+    Ok(Some(bytes))
+}
+
 /// The whole file.
 pub fn read(who: &Who, path: &str) -> Option<Vec<u8>> {
     // (Whole, in this process's memory: no more than a file in memory may be.)
@@ -397,9 +421,10 @@ pub fn files_tick(alive: impl Fn(u32) -> bool) {
                 }
             }
         }
-        // The one served goes to the back: each waiting job gets its turn.
-        let e = state().jobs.remove(k);
-        if e.result.is_none() || alive(e.pid) {
+        if !alive(e.pid) {
+            state().jobs.remove(k);
+        } else if !(e.result.is_none() && matches!(e.job, Job::Write { append: true, .. })) {
+            let e = state().jobs.remove(k);
             state().jobs.push(e);
         }
     }
@@ -661,7 +686,7 @@ pub fn update(step: u32, path: &str, w: &[u32]) -> Result<(Message, u32), i32> {
 #[path = "volume.rs"]
 mod volume;
 #[cfg(target_os = "none")]
-pub use volume::{log_rate, unlock, AppWindow};
+pub use volume::{log_rate, room, unlock, AppWindow};
 
 #[cfg(target_os = "none")]
 pub fn wipe_credential_window() { window(|win| { for b in win { unsafe { core::ptr::write_volatile(b,0) } } }); }

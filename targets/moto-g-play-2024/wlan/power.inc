@@ -106,6 +106,12 @@ static int rpm_open_ms(struct RpmLink *link, unsigned timeout_ms)
         rpm_open_diag = 1u;
         return 1;
     }
+#ifdef FOGONA_RADIO
+    if (((const volatile struct FgWlanHandoff *)(uintptr_t)FG_WLAN_HANDOFF)->ready == FG_WLAN_LEFT) {
+        rpm_open_diag = 2u;
+        return 0;
+    }
+#endif
     if (!rpm_pipes(link)) {
         rpm_open_diag = 2u;
         return 0;
@@ -155,7 +161,7 @@ static int rpm_open(struct RpmLink *link)
 }
 
 /* Returns 1 on RPM ACK OK, 2 on RPM "err\0" NACK, 3 on TX error / timeout. */
-static unsigned rpm_send_wait_status(struct RpmLink *link, const u32 *packet, unsigned words,
+static unsigned rpm_send_wait_status_unlocked(struct RpmLink *link, const u32 *packet, unsigned words,
                                      unsigned seq, unsigned timeout_ms)
 {
     if (!rpm_send(link->tx, 9, RPM_LOCAL_CHANNEL, 0, packet, words)) return 3u;
@@ -181,6 +187,17 @@ static unsigned rpm_send_wait_status(struct RpmLink *link, const u32 *packet, un
         if (seen) return error ? 2u : 1u;
     }
     return 3u;
+}
+
+#if defined(FOGONA_RADIO) && defined(FOGONA_GPU_GOVERNOR)
+#include "gpu_votes.h"
+#endif
+static unsigned rpm_send_wait_status(struct RpmLink*l,const u32*p,unsigned words,unsigned seq,unsigned ms){
+#if defined(FOGONA_RADIO) && defined(FOGONA_GPU_GOVERNOR)
+    return fg_gv_send(l,p,words,seq,ms);
+#else
+    return rpm_send_wait_status_unlocked(l,p,words,seq,ms);
+#endif
 }
 
 static int rpm_send_wait_ack(struct RpmLink *link, const u32 *packet, unsigned words, unsigned seq)
@@ -287,6 +304,16 @@ u32 fg_ipa_rpm_diag(void)
            ((rpm_unhandled_cmd & 0xfu) << 24);
 }
 
+/* The GPU's supply votes, when the supervisor asks (gpu_votes.h). */
+void fg_gpu_votes_tick(unsigned long now_ms)
+{
+#ifdef FOGONA_GPU_GOVERNOR
+    fg_gv_tick(&link, (volatile void *)(uintptr_t)FG_WLAN_HANDOFF, now_ms);
+#else
+    (void)now_ms;
+#endif
+}
+
 int fg_ipa_clock_vote(int enable)
 {
     static unsigned sequence = 0x490000u;
@@ -371,6 +398,18 @@ int fg_headphone_supply(int enable)
 {
     static unsigned sequence = 0x480000;
     return link.peer && rpm_vote(&link, 14, enable ? 1800000 : 0, ++sequence, enable);
+}
+#endif
+#ifdef FOGONA_RADIO
+/* Bluetooth's supplies (bt.rs), the stock device tree's bt_wcn3990 node: L9 for
+ * its I/O at 1.8 V, and L16, L17 and L23, which wlan_power_rails holds on for
+ * Wi-Fi at voltages inside Bluetooth's ranges. L9 is voted on and stays on. */
+int fg_bt_supply(void)
+{
+    static unsigned sequence = 0x4a0000u;
+    static int on;
+    if (!on) on = link.peer && rpm_vote(&link, 9, 1800000, ++sequence, 1);
+    return on;
 }
 #endif
 int wlan_power_rails(void)

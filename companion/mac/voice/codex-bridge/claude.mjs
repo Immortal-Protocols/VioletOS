@@ -160,6 +160,7 @@ export class Claude extends EventEmitter {
       '--strict-mcp-config',
       '--mcp-config', JSON.stringify({ mcpServers: {} }),
       '--permission-prompts', 'host',
+      '--permission-prompt-tool', 'stdio',
       '--permission-mode', 'manual',
       '--tools', '',
       '--model', this.selectedModel,
@@ -200,7 +201,9 @@ export class Claude extends EventEmitter {
         return;
       }
       if (e.type === 'control_request') return this.handleControlRequest(e.request_id, e.request || {});
-      if (e.type === 'system' && e.session_id) { this.thread = e.session_id; return; }
+      // Claude may announce its session only after the first prompt. Keep the
+      // thread returned by open stable so the conductor can match later events.
+      if (e.type === 'system' && e.session_id) { this.thread ||= e.session_id; return; }
       if (e.type === 'stream_event') return this.handleStreamEvent(e.event || {});
       if (e.type === 'assistant') return this.handleAssistant(e.message || {});
       if (e.type === 'result') return this.handleResult(e);
@@ -236,6 +239,7 @@ export class Claude extends EventEmitter {
   }
 
   handleStreamEvent(ev) {
+    if (this.switchingTurns.has(this.active)) return;
     if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && ev.delta.text) {
       this.sawDelta = true;
       this.turnText += ev.delta.text;
@@ -246,6 +250,7 @@ export class Claude extends EventEmitter {
   }
 
   handleAssistant(message) {
+    if (this.switchingTurns.has(this.active)) return;
     if (this.sawDelta || !Array.isArray(message?.content)) return;
     const text = message.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('');
     if (text) this.turnText = text;
@@ -255,6 +260,7 @@ export class Claude extends EventEmitter {
     if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
     const turnId = this.active;
     if (!turnId) return;
+    if (this.switchingTurns.has(turnId)) return this.finishTurn(turnId, 'interrupted', null);
     const isError = e.is_error === true || String(e.subtype || '').startsWith('error');
     if (isError) {
       const msg = (Array.isArray(e.errors) && e.errors[0]) || e.result || 'Claude Code turn failed';
@@ -266,6 +272,7 @@ export class Claude extends EventEmitter {
   }
 
   async submit(text, route) {
+    if (this.interrupting) await this.interrupting;
     if (this.ended) throw refuse('turn_failed', 'Claude Code process stopped');
     if (this.active) throw refuse('turn_in_progress', 'A turn is already in progress');
     if (this.runtime.modelPerTurn && !route?.model) throw refuse('model_required', 'Choose a Claude Code model on your Mac.');
@@ -313,10 +320,26 @@ export class Claude extends EventEmitter {
   }
 
   async interruptForModelSwitch() {
+    if (this.interrupting) return this.interrupting;
     if (!this.active || !this.thread) return {};
-    this.switchingTurns.add(this.active);
-    this.write({ type: 'control_request', request_id: `int-${this.nextId++}`, request: { subtype: 'interrupt' } });
-    return {};
+    const turn = this.active;
+    this.switchingTurns.add(turn);
+    // The control acknowledgement only means the command arrived. The old
+    // result must be consumed before a new turn can use Claude's untagged stream.
+    let ended, timer;
+    const stopped = new Promise((resolve, reject) => {
+      ended = event => { if (event.id === turn) resolve({}); };
+      this.on('turnEnded', ended);
+      timer = setTimeout(() => reject(refuse('turn_failed', 'Claude Code did not stop the previous reply')), 15000);
+    });
+    const waiting = Promise.all([stopped, this.control({ subtype: 'interrupt' })]).then(() => ({}));
+    this.interrupting = waiting;
+    try { return await waiting; }
+    finally {
+      clearTimeout(timer);
+      this.off('turnEnded', ended);
+      if (this.interrupting === waiting) this.interrupting = null;
+    }
   }
 
   write(obj) { if (this.child && !this.ended) this.child.stdin.write(JSON.stringify(obj) + '\n'); }

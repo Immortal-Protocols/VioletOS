@@ -24,13 +24,13 @@ fn phone() -> World {
 }
 
 fn surface(b: &mut Board, n: usize) -> &mut Vec<u32> {
-    if n == 1 { &mut b.surface1 } else { &mut b.surface }
+    [&mut b.surface, &mut b.surface1, &mut b.surface2][n]
 }
 
 /// Display's answer, as scanout.rs reads it.
 fn answered(f: &mut Flip, r: &Message) {
     assert_eq!(r.data[3], 0x5f, "an answer that does not say where to draw");
-    f.answered(r.data[0] as usize, r.data[1] != 0, r.data[2] != 0);
+    f.answered(crate::open::flip::Told::read(&r.data), r.data[2] != 0);
 }
 fn ask(f: &mut Flip) {
     answered(f, &trusted_ui::call(Message::new(EXECUTE, SCREEN_BACK, 0)));
@@ -106,6 +106,80 @@ fn with_the_layer_the_runtime_never_draws_into_the_surface_the_panel_reads() {
         }
     }
     assert!(display::with(|d, _| d.comp.flips) >= 4, "the layer was never used");
+}
+
+/// Three surfaces (Moto G Play 2024), Display's half as shipped: whatever it
+/// says may be drawn into is neither on the layer nor waiting for it, also
+/// while a frame waits, when with two there was nothing to say.
+#[test]
+fn with_three_surfaces_there_is_always_one_to_draw_into() {
+    let _w = phone();
+    display::with(|_, b| b.three = true);
+    let mut f = Flip::new();
+    ask(&mut f);
+    let whole = Area::new(0, 0, W, H);
+    let mut seed = 0x1234_5677u32;
+    let mut next = |n: u32| {
+        seed = seed.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+        (seed >> 16) % n
+    };
+    let (mut early, mut used, mut color) = (0, [0; 3], 0xff00_0000u32);
+    for step in 0..400 {
+        color += 1;
+        let clear = |f: &Flip| display::with(|d, b| {
+            let waits = d.comp.pending.map(|p| p.0);
+            assert!(waits != Some(f.back) && (b.layer.is_none() || b.layer_buf != f.back), "step {step}");
+            waits
+        });
+        match next(8) {
+            // The system: a few rows, once `ready`.
+            0 => {
+                if f.ready {
+                    clear(&f);
+                }
+                let y = trusted::BAND_H + next(1000);
+                frame(&mut f, Area::new(0, y, W, y + 100), color);
+            }
+            1 => { frame_ends(); }
+            // Home and back: the layer goes and comes.
+            2 => display::with(|d, b| {
+                d.comp.sync_layer(b, 0);
+                d.comp.sync_layer(b, 9);
+            }),
+            // A game: begun at once, shown when `ready`.
+            _ => {
+                ask(&mut f);
+                if next(3) == 0 {
+                    f.take_spare();
+                }
+                let Some(b) = f.free() else { assert!(step < 12, "step {step}: nowhere to draw"); frame_ends(); continue };
+                early += usize::from(clear(&f).is_some());
+                assert_eq!(f.begin_early(whole, |_, _, _| ()), Some(b));
+                display::with(|_, d| surface(d, b).fill(color));
+                f.wrote(whole);
+                ask(&mut f);
+                if !f.ready {
+                    assert!(frame_ends());
+                    ask(&mut f);
+                }
+                assert!(f.ready && f.back == b);
+                clear(&f);
+                let (n, _) = f.commit().unwrap();
+                let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0).with_arg(W | H << 16);
+                m.data[0] = n as u8;
+                answered(&mut f, &trusted_ui::call(m));
+                used[b] += 1;
+            }
+        }
+    }
+    assert!(early > 60 && used.iter().all(|&n| n > 40), "{early} {used:?}");
+    // A number that is no surface is refused, with two and with three.
+    for (three, n) in [(true, 3), (false, 2)] {
+        display::with(|_, b| b.three = three);
+        let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0).with_arg(W | H << 16);
+        m.data[0] = n;
+        assert_ne!(trusted_ui::call(m).op, OK);
+    }
 }
 
 #[test]

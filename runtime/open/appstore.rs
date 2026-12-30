@@ -47,6 +47,13 @@ use super::fs::Fs;
 #[path = "credential_release.rs"]
 mod credential_release;
 pub use credential_release::{Provenance, Release};
+#[path = "install_review.rs"]
+mod install_review;
+#[path = "../../store/verdict.rs"]
+mod verdict;
+use verdict::Verdicts;
+pub const MAX_VERDICTS: usize = verdict::MAX;
+pub use install_review::{Origin, Review, REVIEW_PENDING};
 
 pub const WINDOW_SECTORS: u32 = 128;
 const DIR_SECTORS: u32 = 4;
@@ -107,6 +114,8 @@ pub trait Medium {
 
 #[derive(Clone, Default)]
 pub struct Entry {
+    pub origin: Origin,
+    pub artifact: [u8; 32],
     pub name: String,
     pub title: String,
     first: u32,
@@ -126,8 +135,17 @@ pub struct Entry {
     pub protected: Option<Release>,
 }
 
+// Store and USB send chunks before the final origin is known. Only Preview
+// declares its size up front and owns its upload from the first chunk.
+enum BundleSource {
+    Local,
+    Preview { len: u32 },
+    Github { owner: u64, repo: u64, artifact: [u8; 32] },
+}
+
 /// In-flight incremental upload of a VBDL1 bundle (64 KiB chunks from USB/IPC).
 struct BundleUpload {
+    preview: bool,
     name: String,
     title: String,
     first: u32,
@@ -137,6 +155,49 @@ struct BundleUpload {
     meta_prefix: Vec<u8>,
     sha: super::bundle::Sha256,
     crc: u32,
+}
+
+/// The next directory must fit *alongside* the current directory and its data.
+struct DirectoryPlan {
+    generation: u32,
+    protection: Option<(u32, Vec<u8>)>,
+    table: (u32, u32),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallError {
+    Invalid(&'static str),
+    Unavailable(&'static str),
+    Busy,
+    Protected,
+    Slots,
+    /// All sizes in sectors. For metadata these are the gaps remaining
+    /// after placing the bundle and any earlier metadata.
+    Space { part: &'static str, needed: u32, largest: u32, free: u32 },
+}
+
+impl InstallError {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Invalid(msg) | Self::Unavailable(msg) => msg,
+            Self::Busy => "bundle transfer in progress",
+            Self::Protected => "protected update requires approval",
+            Self::Slots => "too many installed apps",
+            Self::Space { needed, free, .. } if needed <= free => "app storage is fragmented",
+            Self::Space { .. } => "insufficient app storage",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Slots => alloc::format!("all {} app directory slots are in use", ENTRIES),
+            Self::Space { part, needed, largest, free } => alloc::format!(
+                "{}: {} needs {} contiguous bytes, largest gap {} of {} available",
+                self.reason(), part, u64::from(*needed) * 512, u64::from(*largest) * 512, u64::from(*free) * 512,
+            ),
+            _ => String::from(self.reason()),
+        }
+    }
 }
 
 /// Runtime holds an immutable candidate while Display asks about the exact
@@ -149,11 +210,21 @@ pub struct PreparedRelease {
     total_len: u32,
     predecessor: Option<Release>,
     next: Release,
+    pub additions: String,
 }
 
 impl PreparedRelease {
     pub fn name(&self) -> &str { &self.name }
     pub fn requires_migration_approval(&self) -> bool { self.predecessor.is_some() }
+}
+
+/// Read-only handle to a mounted, verified, bounded VBDL1 bundle for Phone Twin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TwinBundleRef {
+    pub first_sector: u32,
+    pub len: u32,
+    pub time: u32,
+    pub hash: [u8; 32],
 }
 
 #[derive(Default)]
@@ -168,7 +239,14 @@ pub struct Store {
     pub entries: Vec<Entry>,
     /// A read or unrecognized directory must never be interpreted as free space.
     write_blocked: bool,
+    /// The app that was deleted last and may come back (`keep`): its place is
+    /// given to another one only when there is no other room (`place`).
+    kept: Option<Entry>,
     upload: Option<BundleUpload>,
+    pub review: Option<Review>,
+    // The authenticated directory, not the Store's cache, owns this floor.
+    verdicts: Vec<u8>,
+    verdicts_dirty: bool,
     /// Large sealed bundles found at start whose bytes are still being hashed
     /// (`verify_step`): in `entries`, so nothing is placed over them, but not
     /// mounted until their SHA-256 matches the sealed directory.
@@ -286,12 +364,15 @@ fn decode(raw: &[u8]) -> Option<Dir> {
         return None;
     }
     let mut entries = Vec::new();
-    for e in raw[32..32 + ENTRIES * 64].chunks_exact(64) {
+    // The previously unused, authenticated word at 28 is a per-slot
+    // local-origin bitmap. Old directories have zero here (unbound).
+    for (i, e) in raw[32..32 + ENTRIES * 64].chunks_exact(64).enumerate() {
         let name = text(&e[..24]);
         if name.is_empty() {
             continue;
         }
-        entries.push(Entry { name, title: text(&e[24..48]), first: word(e, 48), len: word(e, 52), crc: word(e, 56), time: word(e, 60), ..Entry::default() });
+        let origin = if word(raw, 16) == SEALED && word(raw, 28) & (1 << i) != 0 { Origin::Local } else { Origin::Legacy };
+        entries.push(Entry { origin, name, title: text(&e[24..48]), first: word(e, 48), len: word(e, 52), crc: word(e, 56), time: word(e, 60), ..Entry::default() });
     }
     let sealed = word(raw, 16) == SEALED;
     let table = sealed.then(|| (word(raw, 20), word(raw, 24)));
@@ -307,6 +388,8 @@ fn encode(generation: u32, entries: &[Entry], table: (u32, u32)) -> Vec<u8> {
     for (k, v) in [SEALED, table.0, table.1].iter().enumerate() {
         raw[16 + 4 * k..20 + 4 * k].copy_from_slice(&v.to_le_bytes());
     }
+    let local = entries.iter().enumerate().fold(0u32, |bits, (i,e)| bits | (u32::from(e.origin == Origin::Local) << i));
+    raw[28..32].copy_from_slice(&local.to_le_bytes());
     for (e, slot) in entries.iter().zip(raw[32..32 + ENTRIES * 64].chunks_exact_mut(64)) {
         let n = e.name.len().min(23);
         slot[..n].copy_from_slice(&e.name.as_bytes()[..n]);
@@ -349,48 +432,176 @@ fn decode_hashes(entries: &mut [Entry], table: &[u8]) -> bool {
 /// The directory and hash table stay byte-compatible with rollback readers.
 /// Protected records live in a separately allocated package whose complete
 /// bytes are covered by the existing sealed hash table.
-fn protection_data(entries: &[Entry]) -> Vec<u8> {
+fn protection_data(entries: &[Entry], verdicts: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"VGZ1");
     out.extend_from_slice(&(PROTECTION_MARKER.len() as u32).to_le_bytes());
     out.extend_from_slice(PROTECTION_MARKER);
-    out.extend_from_slice(PROTECTION_MAGIC);
+    if verdicts.is_empty() {
+        out.extend_from_slice(PROTECTION_MAGIC);
+    } else {
+        out.extend_from_slice(b"VPR2");
+        out.extend_from_slice(&(verdicts.len() as u32).to_le_bytes());
+        out.extend_from_slice(verdicts);
+    }
     for e in entries {
-        if let Some(release) = &e.protected {
+        if let Origin::Github { owner, repo } = e.origin {
             let at = out.len();
             out.resize(at + 24, 0);
             out[at..at + e.name.len()].copy_from_slice(e.name.as_bytes());
             out.extend_from_slice(&e.hash);
-            release.encode(&mut out);
+            if let Some(release) = &e.protected {
+                release.encode(&mut out);
+            } else {
+                // A distinct record magic is invalid in a credential release. Older
+                // readers therefore refuse writes instead of losing identity.
+                let at = out.len();
+                out.resize(at + Release::size(), 0);
+                out[at..at+8].copy_from_slice(b"VGITHUB1");
+                out[at+8..at+16].copy_from_slice(&owner.to_le_bytes());
+                out[at+16..at+24].copy_from_slice(&repo.to_le_bytes());
+                out[at+24..at+56].copy_from_slice(&e.artifact);
+            }
         }
     }
     out
 }
 
-fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, size: u32) -> bool {
+fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, size: u32, verdicts: &mut Vec<u8>) -> bool {
     let Some(meta) = entries.iter().find(|e| e.name == PROTECTION_ENTRY) else { return true; };
     let start = 8 + PROTECTION_MARKER.len() + PROTECTION_MAGIC.len();
     let sectors = meta.len.div_ceil(512);
     let mut data = Vec::new();
     if !tagged || meta.first < FIRST_DATA || meta.first.saturating_add(sectors) > size
-        || (meta.len as usize) < start || (meta.len as usize) > start + ENTRIES * PROTECTION_RECORD
+        || (meta.len as usize) < start || (meta.len as usize) > start + ENTRIES * PROTECTION_RECORD + 4 + verdict::MAX
         || !m.read(meta.first, sectors, &mut data) || data.len() < meta.len as usize { return false; }
     data.truncate(meta.len as usize);
     if super::sha256(&data) != meta.hash || &data[..4] != b"VGZ1"
         || word(&data, 4) as usize != PROTECTION_MARKER.len()
-        || &data[8..start - 4] != PROTECTION_MARKER || &data[start - 4..start] != PROTECTION_MAGIC
-        || data[start..].is_empty() || data[start..].len() % PROTECTION_RECORD != 0 { return false; }
-    for record in data[start..].chunks_exact(PROTECTION_RECORD) {
+        || &data[8..start - 4] != PROTECTION_MARKER { return false; }
+    let records = if &data[start - 4..start] == b"VPR2" && data.len() >= start + 4 {
+        let len = word(&data, start) as usize;
+        if len > verdict::MAX || data.len() < start + 4 + len { return false; }
+        let bytes = &data[start+4..start+4+len];
+        if Verdicts::parse(bytes).is_none() { return false; }
+        verdicts.extend_from_slice(bytes);
+        &data[start+4+len..]
+    } else if &data[start - 4..start] == PROTECTION_MAGIC && data.len() > start {
+        &data[start..]
+    } else { return false };
+    if records.len() % PROTECTION_RECORD != 0 { return false; }
+    for record in records.chunks_exact(PROTECTION_RECORD) {
         let name = text(&record[..24]);
         let Some(e) = entries.iter_mut().find(|e| e.name == name && e.name != PROTECTION_ENTRY) else { return false; };
-        if e.protected.is_some() || e.hash != record[24..56] { return false; }
-        let Some(release) = Release::decode(&record[56..]) else { return false; };
-        e.protected = Some(release);
+        if e.origin != Origin::Legacy || e.hash != record[24..56] { return false; }
+        let payload = &record[56..];
+        if &payload[..8] == b"VGITHUB1" {
+            let owner = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+            let repo = u64::from_le_bytes(payload[16..24].try_into().unwrap());
+            if owner == 0 || repo == 0 || payload[56..].iter().any(|&b| b != 0) { return false; }
+            e.artifact.copy_from_slice(&payload[24..56]);
+            e.origin = Origin::Github { owner, repo };
+        } else {
+            let Some(release) = Release::decode(payload) else { return false; };
+            e.origin = Origin::from_release(&release);
+            e.artifact = release.provenance.artifact;
+            e.protected = Some(release);
+        }
     }
     true
 }
 
+pub type SupportRow = (&'static str, &'static str, [u8;32], &'static [[u8;32]]);
+fn image_support() -> &'static [SupportRow] {
+    #[cfg(agent_support)] { crate::agent_support::ROWS }
+    #[cfg(not(agent_support))] { &[] }
+}
+
 impl Store {
+    /// The signed OS selects one immutable version while older slots retain theirs.
+    #[inline(never)]
+    fn selected_support<'a>(&'a self, row: &SupportRow) -> Option<&'a Entry> {
+        self.entries.iter().find(|e| e.bundle && e.name == row.1 && e.hash == row.2 && !self.revoked(e))
+            .or_else(|| self.entries.iter().find(|e| e.bundle && e.name == row.0
+                && (e.hash == row.2 || row.3.contains(&e.hash)) && !self.revoked(e)))
+    }
+    /// Capabilities and API requirements follow the same image-selected entry
+    /// as the canonical mount. An arbitrary similar package name grants no alias.
+    pub fn entry_for_owner(&self, owner: &str) -> Option<&Entry> {
+        self.entry_for_owner_with(owner, image_support())
+    }
+    pub(crate) fn entry_for_owner_with(&self, owner: &str, rows: &[SupportRow]) -> Option<&Entry> {
+        if let Some(row) = rows.iter().find(|r| r.0 == owner) {
+            self.selected_support(row)
+        } else {
+            self.entries.iter().find(|e| e.name == owner && !e.package)
+        }
+    }
+    pub fn trusted_auth_browser(&self) -> bool {
+        let Some(pin) = option_env!("VIOLET_AUTH_BROWSER_SHA256").and_then(parse_hex32) else { return false };
+        let entry = image_support().iter().find(|r| r.0 == "violet-auth")
+            .and_then(|r| self.selected_support(r))
+            .or_else(|| self.entries.iter().find(|e| e.bundle && e.name == "violet-auth"));
+        entry.is_some_and(|e| e.hash == pin && !self.revoked(e))
+    }
+    #[inline(never)]
+    fn digest_reply(entry: Option<&Entry>) -> String {
+        let Some(entry) = entry else { return String::from("error bundle not installed") };
+        let mut out = String::from("ok ");
+        const HEX: &[u8] = b"0123456789abcdef";
+        for b in entry.hash { out.push(HEX[(b >> 4) as usize] as char); out.push(HEX[(b & 15) as usize] as char); }
+        out
+    }
+    pub fn bundle_digest(&self, name: &str) -> String {
+        Self::digest_reply(self.entries.iter().find(|e| e.bundle && e.name == name && !self.revoked(e)))
+    }
+    pub fn support_package(&self, name: &str) -> String {
+        if let Some(row) = image_support().iter().find(|r| r.0 == name) {
+            Self::digest_reply(self.selected_support(row))
+        } else if matches!(name,"violet-auth"|"agent-zoey"|"native-tools"|"os-inputs"|"violet-sdk") {
+            self.bundle_digest(name)
+        } else { String::from("error unknown support package") }
+    }
+    /// Mount aliases from the image's pins, never from a mutable user setting.
+    #[inline(never)]
+    pub fn mount_support(&self, fs: &mut Fs, m: &mut dyn Medium, rows: &[SupportRow]) {
+        for row in rows {
+            let Some(entry) = self.selected_support(row) else { unmount_bundle(fs,row.0); continue };
+            if entry.name == row.0 { continue; }
+            let alias_entry=alloc::format!("/apps/{}/{}",row.0,entry.entrypoint);
+            if fs.bundle_file(&alias_entry).is_some_and(|b|b.first_sector==entry.first) { continue; }
+            let mut head=Vec::new();
+            if !m.read(entry.first,1,&mut head) { continue; }
+            let Ok(header)=super::bundle::parse_header(&head) else { continue };
+            if !header.chunked() || header.total_size != entry.len { continue; }
+            let Some(end)=header.metadata_end() else { continue };
+            if let Ok((bytes,meta))=read_bundle_meta(m,entry.first,end,Some(&entry.hash)) {
+                mount_bundle(fs,row.0,entry.first,&meta,&bytes);
+            }
+        }
+    }
+
+    /// Verify before advancing. A failed write retains the stricter decision
+    /// in RAM and a retry must actually persist it, even for the same bytes.
+    pub fn accept_verdicts(&mut self, m: &mut dyn Medium, bytes: &[u8], signature: &[u8],
+        verify: impl FnOnce(&[u8], &[u8]) -> bool) -> Result<(), &'static str> {
+        let next = Verdicts::parse(bytes).ok_or("invalid verdicts")?;
+        if !verify(bytes, signature) { return Err("invalid verdict signature"); }
+        if Verdicts::parse(&self.verdicts).is_some_and(|old| !next.follows(old)) {
+            return Err("verdict rollback");
+        }
+        if !self.verdicts_dirty && self.verdicts == bytes { return Ok(()) }
+        self.verdicts = bytes.to_vec();
+        self.verdicts_dirty = true;
+        if !self.commit(m, self.entries.clone()) { return Err("cannot persist verdicts") }
+        Ok(())
+    }
+
+    pub fn revoked(&self, e: &Entry) -> bool {
+        let repo = match e.origin { Origin::Github { repo, .. } => Some(repo), _ => None };
+        Verdicts::parse(&self.verdicts).is_some_and(|v| v.blocks(repo, &e.artifact) || v.blocks(repo, &e.hash))
+    }
+
     /// Read the directory, have Storage judge it, and put every intact
     /// program into /apps.
     pub fn load(fs: &mut Fs, m: &mut dyn Medium) -> Store {
@@ -452,10 +663,15 @@ impl Store {
             }
         }
         let Some((generation, copy, mut dir, tagged)) = best else {
+            // Even if both copies were unreadable, an existing Storage
+            // generation means this is not a fresh volume.
+            if refused.is_some() || m.check(0, &[0; 32], None).is_none_or(|(_, _, present)| present) {
+                store.write_blocked = true;
+            }
             match (refused, record) {
                 (Some((g, v)), Some((want, true))) => {
                     log!("installed apps: the directory was {} (generation {}, the record has {}); no app is loaded", if v == CHECK_STALE { "put back from an older state" } else { "changed outside VioletOS" }, g, want);
-                    // The next install is above the record, over copy 0.
+                    store.write_blocked = true;
                     store.generation = want;
                     store.copy = 1;
                 }
@@ -469,15 +685,15 @@ impl Store {
         if let Some((first, bytes)) = dir.table {
             store.table = (first, bytes.div_ceil(512));
         }
-        if !restore_protection(m, &mut dir.entries, tagged, size) {
+        if !restore_protection(m, &mut dir.entries, tagged, size, &mut store.verdicts) {
             log!("installed apps: protected release directory unavailable or incompatible; no apps loaded, writes refused");
             store.write_blocked = true;
             store.entries = dir.entries;
             return store;
         }
-        // Reserve every protected extent even if its executable cannot be
-        // read or mounted during this boot. The owner can retry after reboot.
-        let protected: Vec<Entry> = dir.entries.iter().filter(|e| e.protected.is_some() || e.name == PROTECTION_ENTRY).cloned().collect();
+        // A damaged app or failed read must not turn a sealed name into a
+        // fresh install over the owner's data. Only reserve authenticated extents.
+        let reserved = if tagged { dir.entries.clone() } else { Vec::new() };
         let start = super::sys::now_ns();
         // What stays in the directory when it is sealed again: every entry
         // whose stored bytes were read whole and not superseded by /apps in
@@ -515,7 +731,7 @@ impl Store {
         for (e, head) in order {
             let sectors = (e.len + 511) / 512;
             if !is_package(&head) && fs.has_image_app(&e.name) {
-                if e.protected.is_some() {
+                if matches!(e.origin, Origin::Github { .. }) {
                     // Keep the registered release and its guard authenticated
                     // even if an OTA image temporarily occupies its name. The
                     // image app keeps its distinct credential origin; neither
@@ -590,9 +806,21 @@ impl Store {
                 store.entries.push(e);
                 continue;
             }
-            // Reserved whole: read into a growing vector, a 5 MB package
-            // leaves the blocks it outgrew between it and the free space,
-            // and the block its unpacking needs is no longer there.
+            // Reserve old app extents so Settings can remove them or a bundle
+            // can replace them. Never mount a legacy executable or inflate it.
+            if !is_package(&head) {
+                let mut e = e;
+                if !tagged {
+                    let Some((digest, crc)) = hash_extent(m, e.first, e.len) else { continue };
+                    if crc != e.crc { continue; }
+                    e.hash = digest;
+                }
+                kept.push(e.clone());
+                log!("installed apps: {} needs reinstall as a bundle", e.name);
+                store.entries.push(e);
+                continue;
+            }
+            // System packages (e.g. the Python runtime) are not apps.
             let mut data = Vec::new();
             if data.try_reserve_exact(sectors as usize * 512).is_err() {
                 log!("installed apps: not enough memory to read {}", e.name);
@@ -617,35 +845,18 @@ impl Store {
                 e.hash = super::sha256(&data);
             }
             kept.push(e.clone());
-            if is_package(&data) {
-                match unpack(fs, &data) {
-                    Ok(n) => log!("installed apps: package {} ({} files)", e.name, n),
-                    Err(why) => {
-                        log!("installed apps: package {}: {}", e.name, why);
-                        continue;
-                    }
-                }
-                e.package = true;
-            } else {
-                let decoded = if is_compressed(&data) { expand(&data) } else { Ok(data) };
-                let program = match decoded {
-                    Ok(p) => p,
-                    Err(why) => {
-                        log!("installed apps: {}: {}", e.name, why);
-                        continue;
-                    }
-                };
-                // Its manifest goes to the policy (manifest.rs); /apps/NAME is the program.
-                let (manifest, program) = unwrap_manifest(program);
-                e.manifest = manifest;
-                let path = app_path(&e.name);
-                if let Some(f) = fs.writable(&path, true, true, 0) {
-                    *f = program;
+            match unpack(fs, &data) {
+                Ok(n) => log!("installed apps: package {} ({} files)", e.name, n),
+                Err(why) => {
+                    log!("installed apps: package {}: {}", e.name, why);
+                    continue;
                 }
             }
+            e.package = true;
             store.entries.push(e);
         }
-        for mut e in protected {
+        for mut e in reserved {
+            if fs.has_image_app(&e.name) && !matches!(e.origin, Origin::Github { .. }) { continue; }
             if !kept.iter().any(|known| known.name == e.name) { kept.push(e.clone()); }
             if !store.entries.iter().any(|known| known.name == e.name) {
                 e.package = e.name == PROTECTION_ENTRY;
@@ -666,6 +877,7 @@ impl Store {
             }
             store.entries = loaded;
         }
+        store.mount_support(fs,m,image_support());
         store.titles(fs, None);
         if tagged && !reclaimed {
             log!("installed apps: directory generation {} checked", generation);
@@ -675,6 +887,15 @@ impl Store {
     }
 
     /// Keep /apps/.home's titles for installed apps in step with the directory.
+    // System support bundles are launched by the OS, never as Home apps.
+    // Include versions retained for rollback, even when absent from this image.
+    fn support_bundle_name(name: &str) -> bool {
+        matches!(name, "violet-auth" | "agent-zoey" | "native-tools" | "violet-sdk" | "os-inputs")
+            || matches!(name.as_bytes(), [b'v', b'a', b'u', ..] | [b'v', b'v', b'o', ..]
+                | [b'v', b'n', b't', ..] | [b'v', b's', b'k', ..] | [b'v', b'o', b's', ..])
+                && name.len() == 12 && name.bytes().skip(3).all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     fn titles(&self, fs: &mut Fs, dropped: Option<&str>) {
         let old = fs.contents(TITLES).map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default();
         let mut text = String::new();
@@ -683,6 +904,7 @@ impl Store {
             for l in src.lines() {
                 let name = l.split('\t').next().unwrap_or("");
                 if !name.is_empty()
+                    && !Self::support_bundle_name(name)
                     && !is_listed(name)
                     && Some(name) != dropped
                     && (!dedup || !buf.lines().any(|existing| existing.split('\t').next() == Some(name)))
@@ -698,7 +920,7 @@ impl Store {
         if let Some(img) = fs.image_contents(TITLES).and_then(|d| core::str::from_utf8(d).ok()) {
             push_from(img, &mut text, true);
         }
-        for e in self.entries.iter().filter(|e| !e.package) {
+        for e in self.entries.iter().filter(|e| e.bundle && !e.package && !Self::support_bundle_name(&e.name)) {
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -712,30 +934,49 @@ impl Store {
         }
     }
 
+    /// Plan all metadata before any writes. A dry run supplies just the new
+    /// app's extent, without cloning manifests or discarding the old version.
+    /// A protected release is still checked and planned in full at commit.
+    fn plan_directory(&self, entries: &[Entry], staged: Option<(&str, u32, u32)>) -> Result<DirectoryPlan, InstallError> {
+        let generation = self.generation.checked_add(1).ok_or(InstallError::Unavailable("app directory generation exhausted"))?;
+        let mut next: Vec<_> = entries.iter()
+            .filter(|e| e.name != PROTECTION_ENTRY && staged.is_none_or(|(name, _, _)| e.name != name))
+            .map(|e| (e.first, e.len.div_ceil(512))).collect();
+        if let Some((_, first, sectors)) = staged { next.push((first, sectors)); }
+        let has_protected = !self.verdicts.is_empty() || entries.iter().any(|e| matches!(e.origin, Origin::Github { .. }));
+        let count = next.len() + usize::from(has_protected);
+        if count > ENTRIES { return Err(InstallError::Slots); }
+        next.push(self.table);
+        let protection = if has_protected {
+            let data = protection_data(entries, &self.verdicts);
+            let sectors = (data.len() as u32).div_ceil(512);
+            let first = self.place(&next, sectors, "protected release metadata")?;
+            next.push((first, sectors));
+            Some((first, data))
+        } else {
+            None
+        };
+        let sectors = ((count * 32) as u32).div_ceil(512).max(1);
+        let first = self.place(&next, sectors, "directory hash table")?;
+        Ok(DirectoryPlan { generation, protection, table: (first, sectors) })
+    }
+
     /// Write `entries` as the next directory: its hash table into free
     /// sectors, then the directory, tagged by Storage, over the older copy,
     /// flushed, and Storage told (the record moves up to it).
     fn commit(&mut self, m: &mut dyn Medium, mut entries: Vec<Entry>) -> bool {
         if self.write_blocked { return false; }
         entries.retain(|entry| entry.name != PROTECTION_ENTRY);
-        let has_protected = entries.iter().any(|e| e.protected.is_some());
-        if entries.len() + usize::from(has_protected) > ENTRIES { return false; }
-        let Some(generation) = self.generation.checked_add(1) else { return false };
+        let Ok(plan) = self.plan_directory(&entries, None) else { return false };
+        let generation = plan.generation;
         let target = 1 - self.copy;
-        // Never overwrite the old directory's table, programs or metadata
-        // before the new directory is durable.
-        let mut other: Vec<(u32, u32)> = self.entries.iter().map(|e| (e.first, e.len.div_ceil(512))).collect();
-        other.push(self.table);
-        if has_protected {
-            let data = protection_data(&entries);
-            let Some(first) = self.place(&entries, &other, (data.len() as u32).div_ceil(512)) else { return false };
+        if let Some((first, data)) = plan.protection {
             if !m.write(first, &data) || !m.flush() { return false; }
             entries.push(Entry { name: PROTECTION_ENTRY.into(), title: "Protected release records".into(),
                 first, len: data.len() as u32, crc: crc32(&data), hash: super::sha256(&data), package: true, ..Entry::default() });
         }
         let table = hashes(&entries);
-        let sectors = (table.len() as u32).div_ceil(512).max(1);
-        let Some(first) = self.place(&entries, &other, sectors) else { return false };
+        let (first, sectors) = plan.table;
         let mut raw = encode(generation, &entries, (first, table.len() as u32));
         let d = digest(&raw, &table);
         let Some(tag) = m.seal(generation, &d) else { return false };
@@ -748,29 +989,137 @@ impl Store {
         self.copy = target;
         self.table = (first, sectors);
         self.entries = entries;
+        self.verdicts_dirty = false;
         true
     }
 
-    /// First free run of `sectors` after the directories, between the
-    /// programs kept and the `other` runs (first, sectors) in use.
-    fn place(&self, keep: &[Entry], other: &[(u32, u32)], sectors: u32) -> Option<u32> {
-        if self.write_blocked { return None; }
-        let mut used: Vec<(u32, u32)> = keep.iter().map(|e| (e.first, e.first + (e.len + 511) / 512)).collect();
+    /// First fit outside both the live directory and all proposed runs.
+    /// On failure, distinguish fragmentation from an aggregate shortfall.
+    fn place(&self, other: &[(u32, u32)], sectors: u32, part: &'static str) -> Result<u32, InstallError> {
+        if self.write_blocked { return Err(InstallError::Unavailable("app directory unavailable")); }
+        let mut used: Vec<_> = self.entries.iter().map(|e| (e.first, e.first + e.len.div_ceil(512))).collect();
         used.extend(other.iter().filter(|r| r.1 != 0).map(|r| (r.0, r.0 + r.1)));
         // A USB bundle spans multiple requests. Its data must remain reserved
         // while an app or a new directory is committed between chunks.
         if let Some(upload) = &self.upload {
             used.push((upload.first, upload.first + upload.total_len.div_ceil(512)));
         }
+        // The app that was deleted last keeps its place as long as there is another.
+        if let Some(e) = &self.kept {
+            let mut reserved = used.clone();
+            reserved.push((e.first, e.first + e.len.div_ceil(512)));
+            if let Ok(first) = self.free_run(reserved, sectors, part) { return Ok(first); }
+        }
+        self.free_run(used, sectors, part)
+    }
+
+    fn free_run(&self, mut used: Vec<(u32, u32)>, sectors: u32, part: &'static str) -> Result<u32, InstallError> {
         super::sort::small(&mut used);
-        let mut at = FIRST_DATA;
-        for (a, b) in used {
-            if a >= at + sectors {
-                break;
-            }
+        let (mut at, mut largest, mut free) = (FIRST_DATA, 0, 0);
+        for (a, b) in used.into_iter().chain(core::iter::once((self.sectors, self.sectors))) {
+            let gap = a.min(self.sectors).saturating_sub(at);
+            if gap >= sectors { return Ok(at); }
+            free += gap;
+            largest = largest.max(gap);
             at = at.max(b);
         }
-        (at + sectors <= self.sectors).then_some(at)
+        Err(InstallError::Space { part, needed: sectors, largest, free })
+    }
+
+    /// Check an ordinary Preview upload without changing a pending transfer,
+    /// the mounted app or the disk. This is advice, never a reservation.
+    pub fn preflight_bundle(&self, fs: &Fs, name: &str, total_len: u32) -> Result<(), InstallError> {
+        self.check_slot(fs, name).map_err(|why| {
+            if self.write_blocked || self.sectors == 0 { InstallError::Unavailable(why) }
+            else { InstallError::Invalid(why) }
+        })?;
+        if self.upload.is_some() { return Err(InstallError::Busy); }
+        self.check_preview_target(name)?;
+        self.plan_bundle(name, total_len).map(|_| ())
+    }
+
+    fn check_preview_target(&self, name: &str) -> Result<(), InstallError> {
+        if let Some(old) = self.entries.iter().find(|e| e.name == name) {
+            if old.protected.is_some() { return Err(InstallError::Protected); }
+            old.origin.check_update(Origin::Local).map_err(InstallError::Invalid)?;
+        }
+        Ok(())
+    }
+
+    fn plan_bundle(&self, name: &str, total_len: u32) -> Result<u32, InstallError> {
+        if total_len < super::bundle::HEADER_SIZE as u32 || total_len > super::bundle::MAX_BUNDLE {
+            return Err(InstallError::Invalid("invalid bundle length"));
+        }
+        let existing = self.entries.iter().find(|e| e.name == name);
+        if existing.is_some_and(|e| e.package) { return Err(InstallError::Invalid("cannot replace package")); }
+        if existing.is_none() && self.entries.len() >= ENTRIES { return Err(InstallError::Slots); }
+        let sectors = total_len.div_ceil(512);
+        let first = self.place(&[self.table], sectors, "bundle")?;
+        self.plan_directory(&self.entries, Some((name, first, sectors)))?;
+        Ok(first)
+    }
+
+    /// Before app `name` is removed: it may come back (`bring_back`) until
+    /// `let_go`. The number of the directory that will be the first without
+    /// it; None: it cannot come back (a package, whose files stay unpacked;
+    /// an app with credentials, whose data has to be erased first; none).
+    pub fn keep(&mut self, name: &str) -> Option<u32> {
+        self.kept = self.entries.iter().find(|e| e.name == name && !e.package && e.protected.is_none() && name != PROTECTION_ENTRY).cloned();
+        self.kept.as_ref().and_then(|_| self.generation.checked_add(1))
+    }
+    /// The app that might have come back does not: its place is free.
+    pub fn let_go(&mut self) {
+        self.kept = None;
+    }
+    /// Did app `name` go, with directory `generation` as the first without
+    /// it? False: the power went before that directory was written, or the
+    /// app is there again. None: no directory could be read, so nobody knows.
+    pub fn went(&self, name: &str, generation: u32) -> Option<bool> {
+        (!self.write_blocked && self.table.0 != 0).then(|| self.generation >= generation && !self.has(name))
+    }
+    pub fn has(&self, name: &str) -> bool {
+        self.entries.iter().any(|e| e.name == name)
+    }
+
+    /// Put the app `keep` and `remove` took away back, as it was: its bytes
+    /// are read and checked before the directory names it again, since its
+    /// place may have been needed.
+    #[inline(never)]
+    pub fn bring_back(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str) -> Result<(), &'static str> {
+        const GONE: &str = "it cannot be taken back any more";
+        let entry = self.kept.as_ref().filter(|e| e.name == name).cloned().ok_or(GONE)?;
+        if self.write_blocked { return Err("app directory unavailable or incompatible; retry after restart"); }
+        if self.has(name) || fs.has_image_app(name) || fs.stat(&app_path(name)).is_some() || self.upload.as_ref().is_some_and(|u| u.name == name) {
+            return Err("name already in use");
+        }
+        if self.entries.len() >= ENTRIES {
+            return Err("too many installed apps");
+        }
+        let back = if entry.bundle {
+            let mut head = Vec::new();
+            if !m.read(entry.first, 1, &mut head) { return Err(GONE); }
+            let header = super::bundle::parse_header(&head).ok().filter(|h| h.total_size == entry.len).ok_or(GONE)?;
+            // (a chunked one is held to its metadata's hash, and its chunks as they are read)
+            if !header.chunked() && hash_extent(m, entry.first, entry.len).map(|h| h.0) != Some(entry.hash) {
+                return Err(GONE);
+            }
+            let end = header.metadata_end().ok_or(GONE)?;
+            let (bytes, meta) = read_bundle_meta(m, entry.first, end, header.chunked().then_some(&entry.hash)).map_err(|_| GONE)?;
+            Some((meta, bytes))
+        } else {
+            // One of before the bundles is in the list to be removed, and nothing of it is run or read into memory (`load`).
+            if hash_extent(m, entry.first, entry.len).map(|h| h.0) != Some(entry.hash) { return Err(GONE); }
+            None
+        };
+        let whole = hash_extent(m, entry.first, entry.len).ok_or(GONE)?.0;
+        self.upsert_entry(m, entry.clone(), whole)?;
+        self.kept = None;
+        if let Some((meta, bytes)) = back {
+            mount_bundle(fs, name, entry.first, &meta, &bytes);
+        }
+        self.mount_support(fs,m,image_support());
+        self.titles(fs, None);
+        Ok(())
     }
 
     /// Commit the agent's staged program, then publish it at /apps/NAME. The
@@ -785,7 +1134,7 @@ impl Store {
         self.commit_program(fs, m, name, title, time, &mut data, None)
     }
 
-    /// Persist a raw program (ELF or `#!` script) directly from a staged byte buffer
+    /// Persist a bundle or system package directly from a staged byte buffer
     /// into the app store on `userdata` and mount it at `/apps/<name>`.
     pub fn install_bytes(
         &mut self,
@@ -842,28 +1191,48 @@ impl Store {
     ) -> Result<bool, &'static str> {
         self.check_target(fs, name)?;
         let hash = parse_hex32(digest).ok_or("bad download digest")?;
-        if let Some(entry) = self.entries.iter().find(|e| e.name == name) {
-            if entry.package {
-                return Err("cannot replace package");
-            }
-            if entry.hash == hash && !entry.bundle {
+        let existing_bundle = match self.entries.iter().find(|e| e.name == name) {
+            Some(entry) if entry.package => return Err("cannot replace package"),
+            Some(entry)
+                if entry.origin == Origin::Local
+                    && entry.bundle
+                    && entry.hash == hash
+                    && bundle_intact_on_disk(m, entry.first, entry.len, hash) =>
+            {
                 return Ok(false);
             }
-            if !allow_replace {
-                return Err("remove existing version first");
-            }
-        } else if fs.stat(&app_path(name)).is_some() {
-            return Err("name already in use");
-        }
+            Some(entry) if entry.origin == Origin::Local && entry.bundle => Some((entry.first, entry.len, entry.hash)),
+            Some(_) if !allow_replace => return Err("remove existing version first"),
+            Some(_) => None,
+            None if fs.stat(&app_path(name)).is_some() => return Err("name already in use"),
+            None => None,
+        };
         let mut path = String::from("/tmp/get-");
         path.push_str(digest);
-        let data = fs.contents(&path).ok_or("download missing")?;
+        let Some(data) = fs.contents(&path) else {
+            return Err(if existing_bundle.is_some() && !allow_replace {
+                "remove existing version first"
+            } else {
+                "download missing"
+            });
+        };
         let limit = if super::bundle::is_bundle(data) { super::bundle::MAX_BUNDLE as usize } else { MAX_PROGRAM };
         if data.is_empty() || data.len() > limit || is_package(data) {
             return Err("expected an app program or bundle");
         }
         if super::sha256(data) != hash {
             return Err("download changed");
+        }
+        if let Some((entry_first, entry_len, entry_hash)) = existing_bundle {
+            if entry_len as usize == data.len()
+                && entry_hash == sealed_hash(data, hash)
+                && bundle_intact_on_disk(m, entry_first, entry_len, hash)
+            {
+                return Ok(false);
+            }
+            if !allow_replace {
+                return Err("remove existing version first");
+            }
         }
         // Hand the staged allocation to the installer. A failed commit returns
         // the same bytes to staging so the caller can retry a storage failure.
@@ -894,7 +1263,6 @@ impl Store {
         if self.entries.iter().any(|e| e.name == name && e.protected.is_some()) {
             return Err("protected update requires approval");
         }
-        self.drop_pending(name);
         let path = app_path(name);
         let existing = self.entries.iter().position(|e| e.name == name);
         let replacing_bundle = existing.is_some_and(|i| self.entries[i].bundle);
@@ -908,9 +1276,13 @@ impl Store {
         }
         let sectors = ((data.len() + 511) / 512) as u32;
         // The previous directory still references the old program and table until commit.
-        let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
+        let first = self.place(&[self.table], sectors, "program").map_err(|_| "no room to stage the program")?;
         let package = !bundle && is_package(data);
+        if package && Verdicts::parse(&self.verdicts).is_some_and(|v| v.blocks(None, &super::sha256(data))) {
+            return Err("release revoked");
+        }
         let replaces_package = existing.is_some_and(|i| self.entries[i].package);
+        if existing.is_some() && replaces_package != package { return Err("cannot change package type"); }
         let mut after_restart = false;
         let bundle_meta = if bundle {
             let meta = super::bundle::parse_metadata(data)?;
@@ -921,8 +1293,8 @@ impl Store {
         } else {
             None
         };
-        let program = if bundle {
-            None
+        let (manifest, entrypoint) = if let Some(meta) = &bundle_meta {
+            (meta.manifest.clone(), meta.entrypoint.clone())
         } else if package {
             // Unpacked first: a package that does not unpack is never stored. One
             // that replaces a package but finds no room to unpack is stored if its
@@ -932,23 +1304,9 @@ impl Store {
                 Err(NO_MEMORY) if replaces_package && package_whole(data) => after_restart = true,
                 Err(why) => return Err(why),
             }
-            None
-        } else if is_compressed(data) {
-            Some(expand(data)?)
+            (String::new(), String::new())
         } else {
-            None
-        };
-        // A damaged manifest is refused here, before anything is stored.
-        let (manifest, entrypoint, program_len) = if let Some(meta) = &bundle_meta {
-            (meta.manifest.clone(), meta.entrypoint.clone(), 0)
-        } else if package {
-            (String::new(), String::new(), 0)
-        } else {
-            let (manifest, body) = super::policy::envelope(program.as_deref().unwrap_or(data));
-            if manifest == Some("") && body.is_empty() {
-                return Err("damaged manifest");
-            }
-            (String::from(manifest.unwrap_or("")), String::new(), body.len())
+            return Err("app bundle required");
         };
         if !m.write(first, data) || !m.flush() {
             return Err("write failed");
@@ -961,26 +1319,16 @@ impl Store {
             Some(_) if data.len() >= seal_end => super::sha256(&data[..seal_end]),
             _ => whole,
         };
-        let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, hash, package, bundle, entrypoint, manifest, protected: None };
-        self.upsert_entry(m, entry)?;
+        let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, hash, package, bundle, entrypoint, manifest, protected: None, origin: Origin::Local, artifact: whole };
+        self.upsert_entry(m, entry, whole)?;
+        self.drop_pending(name);
         if let Some(meta) = bundle_meta {
             let _ = fs.unlink(&path, false);
             mount_bundle(fs, name, first, &meta, data.get(..seal_end).unwrap_or(&[]));
-        } else if package {
-            if replacing_bundle {
-                unmount_bundle(fs, name);
-            }
-            let _ = fs.unlink(&path, false);
-        } else {
-            if replacing_bundle {
-                unmount_bundle(fs, name);
-            }
-            if let Some(file) = fs.writable(&path, true, true, time) {
-                *file = program.unwrap_or_else(|| core::mem::take(data));
-                file.truncate(program_len);
-                file.shrink_to_fit();
-            }
+        } else if replacing_bundle {
+            unmount_bundle(fs, name);
         }
+        self.mount_support(fs,m,image_support());
         self.titles(fs, None);
         Ok((bytes, after_restart))
     }
@@ -1002,18 +1350,7 @@ impl Store {
         F: FnMut(&mut [u8]) -> Result<usize, &'static str>,
     {
         self.check_slot(fs, name)?;
-        if total_len < super::bundle::HEADER_SIZE as u32 || total_len > super::bundle::MAX_BUNDLE {
-            return Err("program too large or empty");
-        }
-        let existing = self.entries.iter().position(|e| e.name == name);
-        if existing.is_some_and(|i| self.entries[i].package) {
-            return Err("cannot replace package");
-        }
-        if existing.is_none() && self.entries.len() >= ENTRIES {
-            return Err("too many installed apps");
-        }
-        let sectors = total_len.div_ceil(512);
-        let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
+        let first = self.plan_bundle(name, total_len).map_err(|e| e.reason())?;
 
         let chunk_bytes = (WINDOW_SECTORS as usize) * 512;
         let mut buf = alloc::vec![0u8; chunk_bytes];
@@ -1058,7 +1395,7 @@ impl Store {
         if !m.flush() {
             return Err("write failed");
         }
-        self.finish_bundle_install(fs, m, name, clean_title(title), first, total_len, !crc, time, sha.finish(), &meta_prefix, None)?;
+        self.finish_bundle_install(fs, m, name, clean_title(title), first, total_len, !crc, time, sha.clone().finish(), &meta_prefix, None, Origin::Local, sha.finish())?;
         Ok(total_len as usize)
     }
 
@@ -1077,7 +1414,7 @@ impl Store {
         data: &[u8],
         time: u32,
     ) -> Result<bool, &'static str> {
-        self.push_bundle_chunk_inner(fs, m, name, title, offset, data, time, None)
+        self.push_bundle_chunk_inner(fs, m, name, title, offset, data, time, None, BundleSource::Local)
     }
 
     /// Finish an active chunked bundle upload after verifying its full-payload SHA-256.
@@ -1090,7 +1427,7 @@ impl Store {
         expected_sha256: [u8; 32],
         time: u32,
     ) -> Result<(), &'static str> {
-        self.push_bundle_chunk_inner(fs, m, name, name, total_len, &[], time, Some(expected_sha256))
+        self.push_bundle_chunk_inner(fs, m, name, name, total_len, &[], time, Some(expected_sha256), BundleSource::Local)
             .map(|_| ())
     }
 
@@ -1101,7 +1438,7 @@ impl Store {
                            provenance: Provenance) -> Result<PreparedRelease, &'static str> {
         if self.write_blocked { return Err("app directory unavailable or incompatible; retry after restart"); }
         let u = self.upload.as_ref().ok_or("no active bundle upload")?;
-        if !provenance.valid() || u.name != name || u.written != u.total_len
+        if u.preview || !provenance.valid() || u.name != name || u.written != u.total_len
             || total_len != u.total_len || u.sha.clone().finish() != provenance.artifact {
             return Err("protected release download changed");
         }
@@ -1137,7 +1474,7 @@ impl Store {
             None => Release::initial(provenance, digest),
         }.ok_or("protected release did not advance")?;
         Ok(PreparedRelease { name: name.into(), generation: self.generation, first: u.first,
-                             total_len, predecessor, next })
+                             total_len, predecessor, next, additions: self.additions(name, &meta.manifest) })
     }
 
     /// Called only by the trusted-provenance installer after the bound user
@@ -1149,7 +1486,7 @@ impl Store {
         if current != prepared { return Err("protected release changed"); }
         let u = self.upload.take().ok_or("no active bundle upload")?;
         self.finish_bundle_install(fs, m, &u.name, u.title, u.first, u.total_len,
-            !u.crc, time, u.sha.finish(), &u.meta_prefix, Some(prepared.next))
+            !u.crc, time, u.sha.finish(), &u.meta_prefix, Some(prepared.next.clone()), Origin::from_release(&prepared.next), prepared.next.provenance.artifact)
     }
 
     pub fn permits_credential(&self, owner: &str, executable: &[u8; 32], slot: &str) -> bool {
@@ -1179,9 +1516,23 @@ impl Store {
 
     /// Discard an aborted chunked bundle upload.
     pub fn abort_bundle_upload(&mut self, name: &str) {
-        if self.upload.as_ref().is_some_and(|u| u.name == name) {
+        if self.upload.as_ref().is_some_and(|u| !u.preview && u.name == name) {
             self.upload = None;
         }
+    }
+
+    pub fn abort_preview_upload(&mut self) {
+        if self.upload.as_ref().is_some_and(|u| u.preview) {
+            self.upload = None;
+        }
+    }
+
+    /// Only the shared-memory installer owns a Preview upload.
+    pub(super) fn push_preview_bundle(
+        &mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str,
+        offset: u32, data: &[u8], time: u32, expected_sha256: Option<[u8; 32]>, len: u32,
+    ) -> Result<bool, &'static str> {
+        self.push_bundle_chunk_inner(fs, m, name, title, offset, data, time, expected_sha256, BundleSource::Preview { len })
     }
 
     #[inline(never)]
@@ -1195,42 +1546,54 @@ impl Store {
         data: &[u8],
         time: u32,
         expected_sha256: Option<[u8; 32]>,
+        source: BundleSource,
     ) -> Result<bool, &'static str> {
         self.check_slot(fs, name)?;
-        self.drop_pending(name);
+        let preview = matches!(source, BundleSource::Preview { .. });
+        if self.upload.as_ref().is_some_and(|u| u.preview != preview || (preview && offset == 0)) {
+            return Err("bundle transfer in progress");
+        }
+        // Keep background verification of the old app alive on rejection
+        // or cancellation. finish_bundle_install drops it after commit.
         if data.is_empty() {
             if self.entries.iter().any(|e| e.name == name && e.protected.is_some()) {
                 return Err("protected update requires approval");
             }
-            let u = self.upload.take().ok_or("no active bundle upload")?;
+            let u = self.upload.as_ref().ok_or("no active bundle upload")?;
             if u.name != name || u.written != u.total_len || offset != u.total_len {
                 return Err("bundle length mismatch");
             }
             if !m.flush() {
                 return Err("write failed");
             }
-            let whole = u.sha.finish();
+            let whole = u.sha.clone().finish();
             if expected_sha256.is_some_and(|expected| whole != expected) {
                 return Err("download changed");
             }
-            self.finish_bundle_install(fs, m, &u.name, u.title, u.first, u.total_len, !u.crc, time, whole, &u.meta_prefix, None)?;
+            let u = self.upload.take().unwrap();
+            let (origin, artifact) = match source {
+                BundleSource::Github { owner, repo, artifact } => (Origin::Github { owner, repo }, artifact),
+                BundleSource::Local | BundleSource::Preview { .. } => (Origin::Local, whole),
+            };
+            let result = self.finish_bundle_install(fs, m, &u.name, u.title.clone(), u.first, u.total_len, !u.crc,
+                time, whole, &u.meta_prefix, None, origin, artifact);
+            if result == Err(REVIEW_PENDING) { self.upload = Some(u); }
+            result?;
             return Ok(true);
         }
         if offset == 0 {
             self.upload = None;
             let hdr = super::bundle::parse_header(data)?;
-            let existing = self.entries.iter().position(|e| e.name == name);
-            if existing.is_some_and(|i| self.entries[i].package) {
-                return Err("cannot replace package");
+            if let BundleSource::Preview { len } = source {
+                if len != hdr.total_size { return Err("bundle length mismatch"); }
+                self.check_preview_target(name).map_err(|e| e.reason())?;
             }
-            if existing.is_none() && self.entries.len() >= ENTRIES {
-                return Err("too many installed apps");
-            }
-            let sectors = hdr.total_size.div_ceil(512);
-            let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
+            // Re-evaluate with the validated header, even after a host preflight.
+            let first = self.plan_bundle(name, hdr.total_size).map_err(|e| e.reason())?;
             let meta_end = hdr.metadata_end().ok_or("bundle metadata overflow")? as usize;
             let clean_title = clean_title(title);
             self.upload = Some(BundleUpload {
+                preview,
                 name: String::from(name),
                 title: clean_title,
                 first,
@@ -1328,7 +1691,6 @@ impl Store {
         let Some(buf) = bytes else {
             log!("installed apps: cannot verify bundle {}", p.name);
             self.pending.remove(0);
-            if self.entries[i].protected.is_none() { self.entries.remove(i); }
             return;
         };
         let take = ((len - p.done) as usize).min(buf.len());
@@ -1340,7 +1702,6 @@ impl Store {
         let p = self.pending.remove(0);
         if p.sha.finish() != self.entries[i].hash {
             log_refused(&p.name);
-            if self.entries[i].protected.is_none() { self.entries.remove(i); }
             return;
         }
         let mut head = Vec::new();
@@ -1359,11 +1720,11 @@ impl Store {
                 e.manifest = meta.manifest.clone();
                 mount_bundle(fs, &e.name, e.first, &meta, &[]);
                 log!("installed apps: bundle {} ({} files, entry {}) checked and mounted", e.name, meta.files.len(), meta.entrypoint);
+                self.mount_support(fs,m,image_support());
                 self.titles(fs, None);
             }
             Err(why) => {
                 log_bundle_err(&p.name, why);
-                if self.entries[i].protected.is_none() { self.entries.remove(i); }
             }
         }
     }
@@ -1406,12 +1767,14 @@ impl Store {
         }
         if restored_builtin {
             fs.unshadow(&path);
+            self.mount_support(fs,m,image_support());
             self.titles(fs, None);
         } else {
             if !was_bundle {
                 // A removed package's files stay until the next restart.
                 let _ = fs.unlink(&path, false);
             }
+            self.mount_support(fs,m,image_support());
             self.titles(fs, Some(name));
         }
         Ok(())
@@ -1423,7 +1786,15 @@ impl Store {
     }
 
     #[inline(never)]
-    fn upsert_entry(&mut self, m: &mut dyn Medium, entry: Entry) -> Result<(), &'static str> {
+    fn upsert_entry(&mut self, m: &mut dyn Medium, entry: Entry, whole: [u8;32]) -> Result<(), &'static str> {
+        if self.revoked(&entry) || Verdicts::parse(&self.verdicts).is_some_and(|v| v.blocks(None, &whole)) {
+            return Err("release revoked");
+        }
+        if matches!(entry.origin, Origin::Github { .. }) && self.verdicts.is_empty()
+            && !include_str!("../../store/verdict.pub").trim().is_empty() {
+            return Err("refresh Store verdicts first");
+        }
+        self.authorize(&entry, whole)?;
         let mut entries = self.entries.clone();
         if let Some(index) = entries.iter().position(|e| e.name == entry.name) {
             if entries[index].protected.is_some() && entry.protected.is_none() { return Err("protected update requires approval"); }
@@ -1451,8 +1822,13 @@ impl Store {
         whole: [u8; 32],
         meta_prefix: &[u8],
         protected: Option<Release>,
+        origin: Origin,
+        artifact: [u8; 32],
     ) -> Result<(), &'static str> {
         let meta = super::bundle::parse_metadata(meta_prefix)?;
+        if artifact != whole && !install_review::matches_wrapped(m, first, &meta, artifact) {
+            return Err("original asset digest mismatch");
+        }
         let hash = sealed_hash(meta_prefix, whole);
         let entry = Entry {
             name: String::from(name),
@@ -1466,18 +1842,85 @@ impl Store {
             bundle: true,
             entrypoint: meta.entrypoint.clone(),
             manifest: meta.manifest.clone(),
-            protected,
+            protected, origin, artifact,
         };
-        self.upsert_entry(m, entry)?;
+        self.upsert_entry(m, entry, whole)?;
         self.drop_pending(name);
         let _ = fs.unlink(&app_path(name), false);
         mount_bundle(fs, name, first, &meta, meta_prefix);
+        self.mount_support(fs,m,image_support());
         self.titles(fs, None);
         Ok(())
     }
 
     /// "name<TAB>bytes<TAB>title" lines (bytes as stored), then ".free<TAB>bytes<TAB>"
     /// with the room left for programs.
+    /// Look up a mounted, verified, bounded VBDL1 app bundle eligible for Phone Twin.
+    /// Excludes system packages, pending/unmounted bundles, oversized bundles (> 16 MiB),
+    /// unmounted/replaced chunked extents, and non-mirrorable paths.
+    pub fn twin_bundle(&self, name: &str, fs: &Fs) -> Option<TwinBundleRef> {
+        if !super::twin::is_mirrorable_bundle_name(name) {
+            return None;
+        }
+        if self.pending.iter().any(|p| p.name == name) {
+            return None;
+        }
+        let e = self.entries.iter().find(|e| e.name == name)?;
+        if e.package || !e.bundle || e.len == 0 || e.len > super::twin::MAX_TWIN_BUNDLE_BYTES {
+            return None;
+        }
+        if super::bundle::sealed::gone(e.first) {
+            return None;
+        }
+        let path = app_path(name);
+        if !fs.stat(&path).is_some_and(|st| st.mode & super::fs::S_IFMT == super::fs::S_IFDIR) {
+            return None;
+        }
+        Some(TwinBundleRef { first_sector: e.first, len: e.len, time: e.time, hash: e.hash })
+    }
+
+    /// Read a verified slice of the original VBDL1 archive bytes for a mounted bundle.
+    /// For chunked bundles, metadata comes from the SHA-256-verified in-memory prefix and
+    /// every 64 KiB payload chunk is verified against the sealed chunk table on read.
+    pub fn read_bundle_archive_slice(
+        m: &mut dyn Medium,
+        first_sector: u32,
+        total_len: u32,
+        offset: u64,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        if total_len == 0 || total_len > super::twin::MAX_TWIN_BUNDLE_BYTES {
+            return None;
+        }
+        let total = u64::from(total_len);
+        if offset > total {
+            return None;
+        }
+        if offset == total || len == 0 {
+            return Some(Vec::new());
+        }
+        if super::bundle::sealed::gone(first_sector) {
+            return None;
+        }
+        let want = (total - offset).min(len as u64).min(super::twin::MAX_TWIN_BUNDLE_READ_BYTES as u64) as usize;
+        if let Some((_meta_len, payload_start)) = super::bundle::sealed::meta_info(first_sector) {
+            let ps = u64::from(payload_start);
+            if offset < ps {
+                let meta_want = want.min((ps - offset) as usize);
+                let mut out = super::bundle::sealed::read_meta_slice(first_sector, offset, meta_want)?;
+                let rem = want - out.len();
+                if rem > 0 {
+                    let backing = super::fs::BundleBacking { first_sector, offset: 0, len: total_len, mode: super::fs::S_IFREG | 0o444 };
+                    let tail = read_bundle_slice(m, &backing, ps, rem)?;
+                    out.extend_from_slice(&tail);
+                }
+                return Some(out);
+            }
+        }
+        let backing = super::fs::BundleBacking { first_sector, offset: 0, len: total_len, mode: super::fs::S_IFREG | 0o444 };
+        read_bundle_slice(m, &backing, offset, want)
+    }
+
     pub fn list(&self) -> String {
         let mut s = String::new();
         for e in &self.entries {
@@ -1493,12 +1936,17 @@ impl Store {
             }
             s.push('\n');
         }
-        let used: u32 = self.entries.iter().map(|e| (e.len + 511) / 512).sum::<u32>() + self.table.1;
-        let free = self.sectors.saturating_sub(FIRST_DATA).saturating_sub(used);
         s.push_str(".free\t");
-        push_u64(&mut s, u64::from(free) * 512);
+        push_u64(&mut s, self.room().1);
         s.push_str("\t\n");
         s
+    }
+
+    /// The place for programs and what of it is left, in bytes.
+    pub fn room(&self) -> (u64, u64) {
+        let used: u32 = self.entries.iter().map(|e| (e.len + 511) / 512).sum::<u32>() + self.table.1;
+        let all = self.sectors.saturating_sub(FIRST_DATA);
+        (u64::from(all) * 512, u64::from(all.saturating_sub(used)) * 512)
     }
 }
 
@@ -1565,6 +2013,29 @@ fn sealed_hash(meta: &[u8], whole: [u8; 32]) -> [u8; 32] {
     }
 }
 
+fn bundle_intact_on_disk(m: &mut dyn Medium, first: u32, len: u32, expected: [u8; 32]) -> bool {
+    let mut hasher = super::bundle::Sha256::new();
+    let mut buf = Vec::new();
+    let mut done = 0usize;
+    let total = len as usize;
+    let mut sec = first;
+    while done < total {
+        let want = (total - done).div_ceil(512).min(WINDOW_SECTORS as usize) as u32;
+        buf.clear();
+        if !m.read(sec, want, &mut buf) || buf.len() < (want as usize) * 512 {
+            return false;
+        }
+        let take = (total - done).min((want as usize) * 512);
+        hasher.update(&buf[..take]);
+        done += take;
+        let Some(next) = sec.checked_add(want) else {
+            return false;
+        };
+        sec = next;
+    }
+    hasher.finish() == expected
+}
+
 fn unmount_bundle(fs: &mut Fs, name: &str) {
     forget_pages(name);
     super::bundle::sealed::forget(name);
@@ -1605,6 +2076,10 @@ pub fn parse_hex32(digest: &str) -> Option<[u8; 32]> {
 
 /// Hash `len` bytes starting at `first` sector in 64 KiB streaming chunks.
 fn hash_extent(m: &mut dyn Medium, first: u32, len: u32) -> Option<([u8; 32], u32)> {
+    hash_prefix(m, first, len).map(|(sha, crc)| (sha.finish(), crc))
+}
+
+fn hash_prefix(m: &mut dyn Medium, first: u32, len: u32) -> Option<(super::bundle::Sha256, u32)> {
     let mut sha = super::bundle::Sha256::new();
     let mut crc = !0u32;
     let mut done: u32 = 0;
@@ -1617,12 +2092,13 @@ fn hash_extent(m: &mut dyn Medium, first: u32, len: u32) -> Option<([u8; 32], u3
             return None;
         }
         let take = (rem as usize).min(buf.len());
+        if take == 0 { return None; }
         let slice = &buf[..take];
         sha.update(slice);
         crc = crc32_update(crc, slice);
         done += take as u32;
     }
-    Some((sha.finish(), !crc))
+    Some((sha, !crc))
 }
 
 /// Demand-read up to `len` bytes from a mounted VBDL1 bundle file at `offset`.
@@ -1703,31 +2179,6 @@ pub fn read_bundle_slice(
     Some(out)
 }
 
-pub fn is_compressed(data: &[u8]) -> bool {
-    data.len() > 8 && &data[..4] == b"VZ1\0"
-}
-
-/// Inflate a stored VZ1 program.
-fn expand(data: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let len = word(data, 4) as usize;
-    if len > MAX_PROGRAM * 2 {
-        return Err("compressed program too large");
-    }
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| "not enough memory to expand program")?;
-    out.resize(len, 0);
-    let n = super::inflate::inflate_into(&data[8..], &mut out)?;
-    if n != len {
-        return Err("compressed program damaged");
-    }
-    Ok(out)
-}
-
-/// Split an Agent-built program's manifest off it (policy.rs `split_manifest`, host-tested).
-fn unwrap_manifest(program: Vec<u8>) -> (String, Vec<u8>) {
-    super::policy::split_manifest(program)
-}
-
 pub fn is_package(data: &[u8]) -> bool {
     data.len() > 8 && &data[..4] == b"VGZ1"
 }
@@ -1776,8 +2227,73 @@ fn unpack(fs: &mut Fs, data: &[u8]) -> Result<usize, &'static str> {
 mod tests {
     use super::*;
     #[test]
+    fn support_identity_comes_from_the_sealed_entry_and_requires_a_bundle() {
+        let store = Store {
+            entries: alloc::vec![
+                Entry { name: "agent-zoey".into(), bundle: true, hash: [0xab;32], ..Entry::default() },
+                Entry { name: "violet-auth".into(), bundle: false, hash: [0xab;32], ..Entry::default() },
+            ], ..Store::default()
+        };
+        assert_eq!(store.support_package("agent-zoey"), alloc::format!("ok {}", "ab".repeat(32)));
+        assert_eq!(store.support_package("violet-auth"), "error bundle not installed");
+        assert_eq!(store.support_package("notes"), "error unknown support package");
+    }
+    #[test]
+    fn preflight_counts_contiguous_space_and_keeps_the_old_version() {
+        let fs = Fs::new(&[]);
+        // Free runs [8,20), [21,26), [28,38). Even an update must keep
+        // the current two-sector app and the old table at sector 20.
+        let store = Store {
+            sectors: 38, table: (20, 1),
+            entries: alloc::vec![Entry { name: "atlas".into(), first: 26, len: 513, ..Entry::default() }],
+            ..Store::default()
+        };
+        assert_eq!(store.preflight_bundle(&fs, "atlas", 12 * 512), Ok(()));
+        let err = store.preflight_bundle(&fs, "atlas", 12 * 512 + 1).unwrap_err();
+        assert_eq!(err, InstallError::Space { part: "bundle", needed: 13, largest: 12, free: 27 });
+        assert_eq!(err.message(), "app storage is fragmented: bundle needs 6656 contiguous bytes, largest gap 6144 of 13824 available");
+        let err = store.preflight_bundle(&fs, "atlas", 28 * 512).unwrap_err();
+        assert_eq!(err.reason(), "insufficient app storage");
+    }
+
+    #[test]
+    fn large_update_depends_on_other_installed_apps() {
+        // Model a 512 MiB extent without allocating a disk image.
+        let fs = Fs::new(&[]);
+        let len = 252 << 20;
+        let end = FIRST_DATA + len / 512;
+        let mut store = Store {
+            sectors: 512 * 2048, table: (end, 1),
+            entries: alloc::vec![Entry { name: "atlas".into(), first: FIRST_DATA, len, ..Entry::default() }],
+            ..Store::default()
+        };
+        assert_eq!(store.preflight_bundle(&fs, "atlas", len), Ok(()));
+        store.entries.push(Entry { name: "extra".into(), first: end + 1, len: 8 << 20, ..Entry::default() });
+        assert_eq!(store.preflight_bundle(&fs, "atlas", len).unwrap_err().reason(), "insufficient app storage");
+    }
+
+    #[test]
+    fn preflight_reserves_a_larger_hash_table_at_the_sixteenth_entry_boundary() {
+        let fs = Fs::new(&[]);
+        let mut store = Store {
+            sectors: 42, table: (24, 1),
+            entries: (0..16).map(|i| Entry {
+                name: alloc::format!("app{}", i), first: 8 + i, len: 512, ..Entry::default()
+            }).collect(),
+            ..Store::default()
+        };
+        // Seventeen sectors remain. Updating uses a one-sector table, adding
+        // the seventeenth app requires two consecutive sectors.
+        assert_eq!(store.preflight_bundle(&fs, "app1", 16 * 512), Ok(()));
+        assert_eq!(store.preflight_bundle(&fs, "new", 16 * 512),
+                   Err(InstallError::Space { part: "directory hash table", needed: 2, largest: 1, free: 1 }));
+        store.entries[0].package = true;
+        assert_eq!(store.preflight_bundle(&fs, "app0", 512), Err(InstallError::Invalid("cannot replace package")));
+    }
+
+    #[test]
     fn protection_marker_is_an_ordinary_legacy_package() {
-        let bytes = protection_data(&[]);
+        let bytes = protection_data(&[], &[]);
         let mut fs = Fs::new(&[]);
         assert!(package_whole(&bytes));
         assert_eq!(unpack(&mut fs, &bytes), Ok(1));

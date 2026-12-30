@@ -26,6 +26,7 @@ final class Antigravity: CloudAgentSession {
     var architecture: String?
     var deniedDirectories: [URL] = []
     var additionalWriteRoots: [URL] = []
+    var additionalReadRoots: [URL] = []
     var rpcTimeout: TimeInterval = 30
     var promptTimeout: TimeInterval = 300
     let label: String
@@ -36,8 +37,9 @@ final class Antigravity: CloudAgentSession {
     private var buffer = Data()
     private var nextID = 1
     private var pending: [Int: (done: ([String: Any]?, String?) -> Void, timer: DispatchWorkItem)] = [:]
-    private var activeMessageID = "step-1"
+    private var lastPromptActivity: TimeInterval = 0
     private var turnBuffer = ""
+    private var chatTextStarted = false
     private var currentModelId: String?
     private var modelVariants: [String: (standalone: String?, efforts: [String: String])] = [:]
     private var rawModelIDs: Set<String> = []
@@ -119,7 +121,14 @@ final class Antigravity: CloudAgentSession {
 
     private func launchACP(login: AntigravityLogin, listOnly: Bool, ready: @escaping (String?) -> Void) {
         let server: LoopbackMCPServer? = (!listOnly && !isAppAnswerer && !tools.isEmpty)
-            ? LoopbackMCPServer(tools: tools) { [weak self] n, a, d in self?.onTool(n, a, d) } : nil
+            ? LoopbackMCPServer(tools: tools) { [weak self] n, a, d in
+                self?.markPromptActivity()
+                self?.onTool(n, a) { [weak self] result in
+                    if Thread.isMainThread { self?.markPromptActivity() }
+                    else { DispatchQueue.main.async { self?.markPromptActivity() } }
+                    d(result)
+                }
+            } : nil
         mcpServer = server
         let startProc = { [weak self] (mcpOk: Bool) in
             guard let self, !self.stopped else { return }
@@ -203,10 +212,11 @@ final class Antigravity: CloudAgentSession {
         guard let sid = thread else { return }
         if activeTurn != nil { refused?(); return }
         onActivity("thinking"); turnFailure = nil; turnBuffer = ""
-        let turnID = UUID().uuidString; activeTurn = turnID; activeMessageID = turnID
+        chatTextStarted = false
+        let turnID = UUID().uuidString; activeTurn = turnID
         let sendPrompt = { [weak self] in
             guard let self, self.activeTurn == turnID, let sid = self.thread else { return }
-            self.call("session/prompt", ["sessionId": sid, "prompt": [["type": "text", "text": text]]], timeout: self.promptTimeout) { [weak self] r, err in
+            self.call("session/prompt", ["sessionId": sid, "prompt": [["type": "text", "text": text]]], timeout: self.promptTimeout, resetOnActivity: true) { [weak self] r, err in
                 guard let self, self.activeTurn == turnID else { return }
                 self.activeTurn = nil; self.onActivity("idle")
                 if let err {
@@ -214,8 +224,20 @@ final class Antigravity: CloudAgentSession {
                     self.onLog("Antigravity \(self.label) turn failed: \(err)")
                     return self.onTurnEnd(false)
                 }
-                if !self.turnBuffer.isEmpty { self.onMessage(self.activeMessageID, self.turnBuffer) }
-                self.onTurnEnd((r?["stopReason"] as? String) != "cancelled")
+                let reason = r?["stopReason"] as? String ?? ""
+                let cancelled = reason == "cancelled"
+                // A successful tool call alone is not a chat reply. Never replay the
+                // prompt automatically, since its tools may already have run.
+                if self.label == "chat", !self.chatTextStarted {
+                    if !cancelled {
+                        self.turnFailure = ("turn_failed", "Google Antigravity returned no text.")
+                        let known = ["end_turn", "max_tokens", "max_turn_requests", "refusal"]
+                        self.onLog("Antigravity chat ended without a text reply (stop: \(known.contains(reason) ? reason : "unknown"))")
+                    }
+                    return self.onTurnEnd(false)
+                }
+                if !self.turnBuffer.isEmpty { self.onMessage(turnID, self.turnBuffer) }
+                self.onTurnEnd(!cancelled)
             }
         }
         if let target = resolvedModelID(), target != currentModelId {
@@ -244,7 +266,7 @@ final class Antigravity: CloudAgentSession {
             if let err { return self.finishQuestion(error: err) }
             guard let sid = r?["sessionId"] as? String else { return self.finishQuestion(error: "Antigravity did not start a session.") }
             self.thread = sid; self.activeTurn = req.uuidString
-            self.call("session/prompt", ["sessionId": sid, "prompt": blocks], timeout: self.promptTimeout) { [weak self] _, err in
+            self.call("session/prompt", ["sessionId": sid, "prompt": blocks], timeout: self.promptTimeout, resetOnActivity: true) { [weak self] _, err in
                 guard let self, self.asking?.id == req else { return }
                 if let err { return self.finishQuestion(error: err) }
                 self.asking?.reply = self.turnBuffer; self.finishQuestion(error: nil)
@@ -289,14 +311,43 @@ final class Antigravity: CloudAgentSession {
         try? stdin?.write(contentsOf: d + Data("\n".utf8))
     }
 
-    private func call(_ method: String, _ params: [String: Any], timeout: TimeInterval? = nil, _ done: @escaping ([String: Any]?, String?) -> Void) {
-        let id = nextID; nextID += 1
+    private func markPromptActivity() {
+        lastPromptActivity = ProcessInfo.processInfo.systemUptime
+    }
+
+    private func armIdleTimeout(id: Int, method: String, timeout: TimeInterval, delay: TimeInterval) {
         let timer = DispatchWorkItem { [weak self] in
-            guard let self, let e = self.pending.removeValue(forKey: id) else { return }
-            e.done(nil, "Antigravity request timed out (\(method))")
+            guard let self, let entry = self.pending[id] else { return }
+            let idle = ProcessInfo.processInfo.systemUptime - self.lastPromptActivity
+            if idle < timeout {
+                self.armIdleTimeout(id: id, method: method, timeout: timeout, delay: max(0.01, timeout - idle))
+                return
+            }
+            self.pending.removeValue(forKey: id)
+            if method == "session/prompt" { self.interrupt() }
+            entry.done(nil, "Antigravity request timed out (\(method))")
         }
-        pending[id] = (done, timer)
-        DispatchQueue.main.asyncAfter(deadline: .now() + (timeout ?? rpcTimeout), execute: timer)
+        pending[id]?.timer.cancel()
+        pending[id]?.timer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timer)
+    }
+
+    private func call(_ method: String, _ params: [String: Any], timeout: TimeInterval? = nil, resetOnActivity: Bool = false, _ done: @escaping ([String: Any]?, String?) -> Void) {
+        let id = nextID; nextID += 1
+        let limit = timeout ?? rpcTimeout
+        if resetOnActivity {
+            markPromptActivity()
+            let placeholder = DispatchWorkItem {}
+            pending[id] = (done, placeholder)
+            armIdleTimeout(id: id, method: method, timeout: limit, delay: limit)
+        } else {
+            let timer = DispatchWorkItem { [weak self] in
+                guard let self, let e = self.pending.removeValue(forKey: id) else { return }
+                e.done(nil, "Antigravity request timed out (\(method))")
+            }
+            pending[id] = (done, timer)
+            DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: timer)
+        }
         write(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
     }
 
@@ -326,14 +377,45 @@ final class Antigravity: CloudAgentSession {
     }
 
     private func handlePermission(id: Any, params: [String: Any]) {
+        markPromptActivity()
         let tc = params["toolCall"] as? [String: Any] ?? [:]
         let args = (tc["args"] as? [String: Any]) ?? (tc["rawInput"] as? [String: Any]) ?? [:]
         let opts = params["options"] as? [[String: Any]] ?? []
         let mcpToolName = (args["ToolName"] as? String) ?? (args["toolName"] as? String) ?? ""
         let isRegisteredMcpTool = mcpToolName.isEmpty || tools.contains { ($0["name"] as? String) == mcpToolName }
         let isVioletMcp = (tc["name"] as? String) == "call_mcp_tool" && (args["ServerName"] as? String) == "violet" && isRegisteredMcpTool
-        let allowed = !isAppAnswerer && (isVioletMcp || ((isBuilder || sandbox == "workspace-write")
-            && !CloudPathSandbox.argumentsEscapeAuthorizedRoots(args, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories, allowSystemBinaries: isBuilder)))
+        let toolName = tc["name"] as? String ?? ""
+        let canUseWorkspace = isBuilder || sandbox == "workspace-write"
+        let permittedArguments: Bool
+        if toolName == "write_file" {
+            permittedArguments = canUseWorkspace && CloudPathSandbox.authorizeAntigravityWriteFile(args, workspace: workspace,
+                additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)
+        } else if toolName == "edit_file" {
+            permittedArguments = canUseWorkspace && CloudPathSandbox.authorizeAntigravityEditFile(args, workspace: workspace,
+                additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)
+        } else if CloudPathSandbox.antigravityReadOnlyTools.contains(toolName) {
+            if canUseWorkspace {
+                let readRoots = additionalWriteRoots + additionalReadRoots + [CloudPathSandbox.antigravityMCPSchemaDirectory]
+                permittedArguments = CloudPathSandbox.authorizeAntigravityReadOnlyTool(
+                    name: toolName, input: args, workspace: workspace,
+                    additionalReadRoots: readRoots, deniedDirectories: deniedDirectories
+                )
+            } else if !tools.isEmpty {
+                // Read-only chat sessions with MCP tools still inspect lazy-loaded MCP tool schemas under ~/.gemini/antigravity-cli/mcp.
+                let mcpDir = CloudPathSandbox.antigravityMCPSchemaDirectory
+                permittedArguments = CloudPathSandbox.authorizeAntigravityReadOnlyTool(
+                    name: toolName, input: args, workspace: mcpDir,
+                    additionalReadRoots: [], deniedDirectories: deniedDirectories,
+                    requireAbsolutePath: true
+                )
+            } else {
+                permittedArguments = false
+            }
+        } else {
+            permittedArguments = canUseWorkspace && !CloudPathSandbox.argumentsEscapeAuthorizedRoots(args, workspace: workspace,
+                additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories, allowSystemBinaries: isBuilder)
+        }
+        let allowed = !isAppAnswerer && (isVioletMcp || permittedArguments)
         let chosen = allowed
             ? (opts.first { ($0["kind"] as? String) == "allow_once" || ($0["kind"] as? String) == "allow_always" } ?? opts.first)
             : opts.first { ($0["kind"] as? String) == "reject_once" || ($0["kind"] as? String) == "reject_always" }
@@ -348,10 +430,21 @@ final class Antigravity: CloudAgentSession {
     private func handleUpdate(_ params: [String: Any]) {
         if let sid = params["sessionId"] as? String, sid != thread { return }
         guard let u = params["update"] as? [String: Any], let kind = u["sessionUpdate"] as? String else { return }
+        markPromptActivity()
         if kind == "agent_message_chunk", let c = u["content"] as? [String: Any], c["type"] as? String == "text", let delta = c["text"] as? String, !delta.isEmpty {
-            activeMessageID = (u["messageId"] as? String) ?? activeMessageID
+            // ACP step IDs repeat across sessions. Violet saves one reply per
+            // turn, so use its UUID from the first chunk through the final line.
+            guard let turnID = activeTurn else { return }
             turnBuffer += delta
-            onDelta(activeMessageID, delta)
+            // Mac chat saves partial streams on failure. Hold leading whitespace
+            // until there is real text, preserving it for formatted answers.
+            if label == "chat", !chatTextStarted {
+                guard delta.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted) != nil else { return }
+                chatTextStarted = true
+                onDelta(turnID, turnBuffer)
+            } else {
+                onDelta(turnID, delta)
+            }
         } else if kind == "tool_call" || kind == "tool_call_update" {
             if let title = u["title"] as? String, !title.isEmpty { onProgress(title) }
             if isBuilder { onActivity("building") }

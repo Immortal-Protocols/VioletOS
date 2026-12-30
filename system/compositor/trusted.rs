@@ -4,8 +4,9 @@
 //! and in tests/integration against the shipped Storage.
 //!
 //! - The band: Display owns the top BAND_H rows while the Open Runtime is
-//!   in front. On Play its header is drawn over the app; Display still owns
-//!   the opaque camera cue and its margin on every frame.
+//!   in front. On Play its header is drawn over the app; status icons sit in
+//!   the left and right ears clear of the centered physical camera cutout,
+//!   with no software black disk, margin, or ring painted around the cutout.
 //! - Secure prompts (`Ask`), the passcode pad (`Pass`) and the lock screen
 //!   own every touch while they are up: Display reads the touch controller
 //!   first and the Open Runtime is handed none of these touches. A tap
@@ -22,35 +23,6 @@
 pub const BAND_H: u32 = 72;
 pub const WIDTH: u32 = 720;
 pub const HEIGHT: u32 = 1600;
-/// The camera's reserved cue is a small, opaque disk in the centered status-bar gap.
-/// The lit ring keeps the same size. On the board with a transparent band, reserve
-/// another twelve pixels around the disk so a larger app-drawn ring sits apart.
-pub const TRUST_RING_X: u32 = WIDTH / 2;
-pub const TRUST_RING_Y: u32 = 24;
-pub const TRUST_RING_RADIUS: u32 = 20;
-pub const TRUST_RING_GUARD_RADIUS: u32 = if cfg!(band_over_app) { 32 } else { TRUST_RING_RADIUS };
-pub const TRUST_RING_TOP: u32 = TRUST_RING_Y.saturating_sub(TRUST_RING_GUARD_RADIUS);
-pub const TRUST_RING_BOTTOM: u32 = TRUST_RING_Y + TRUST_RING_GUARD_RADIUS;
-
-/// The columns of a circle in the camera gap at this row, using pixel centers.
-/// Returns a half-open span: the first included column and the first outside it.
-pub fn trust_circle_span(y: u32, radius: u32) -> Option<(u32, u32)> {
-    if y < TRUST_RING_Y.saturating_sub(radius) || y >= TRUST_RING_Y + radius {
-        return None;
-    }
-    let dy = (2 * y + 1).abs_diff(2 * TRUST_RING_Y);
-    let mut half = radius;
-    let diameter = 2 * radius;
-    while half != 0 && (2 * half - 1).pow(2) + dy.pow(2) > diameter.pow(2) {
-        half -= 1;
-    }
-    (half != 0).then_some((TRUST_RING_X - half, TRUST_RING_X + half))
-}
-
-/// The full span owned by Display, including the guard on a transparent band.
-pub fn trust_ring_span(y: u32) -> Option<(u32, u32)> {
-    trust_circle_span(y, TRUST_RING_GUARD_RADIUS)
-}
 
 /// The rows y0..y1 of an app's present that may reach the screen: none while
 /// an overlay is up, and never the band (scene.rs enforces the same in Display).
@@ -76,7 +48,7 @@ pub const CAP_PAIR: u32 = 1 << 8;
 pub const CAP_INSTALL_APPS: u32 = 1 << 9;
 /// Code memory it writes itself (a JavaScript JIT): policy.rs `Cap::Jit`.
 pub const CAP_JIT: u32 = 1 << 10;
-/// Requests to the paired Agent's model: policy.rs `Cap::Llm`.
+/// Requests to the configured Agent model (paired or standalone): policy.rs `Cap::Llm`.
 pub const CAP_LLM: u32 = 1 << 12;
 /// The phone's position, from the app in front only: policy.rs `Cap::Location`.
 pub const CAP_LOCATION: u32 = 1 << 13;
@@ -99,6 +71,7 @@ pub const CAP_OS_KEEP: u32 = 1 << 19;
 pub const CAP_USB: u32 = 1 << 20;
 /// Separate from the system USB diagnostics switch and the one-shot screen prompt.
 pub const CAP_USB_SERIAL: u32 = 1 << 21;
+pub const CAP_INSTALL_CHANGE: u32 = 1 << 24;
 pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
@@ -108,6 +81,7 @@ pub const PAIR_PASSKEY: u8 = 3;
 /// screen shares). The old look prints it in its capitals.
 pub fn cap_words(cap: u32) -> Option<&'static str> {
     Some(match cap {
+        CAP_INSTALL_CHANGE => "install this update",
         CAP_INSTALL_APPS => "install apps",
         CAP_CREDENTIAL_MIGRATION => "keep protected data when updated",
         CAP_NET => "use the internet",
@@ -115,7 +89,7 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_CAMERA => "use the camera",
         CAP_BLUETOOTH => "use Bluetooth",
         CAP_JIT => "run code it writes",
-        CAP_LLM => "use the paired agent",
+        CAP_LLM => "use the Agent model",
         CAP_USB_SERIAL => "read and write the serial port",
         CAP_LOCATION => "use where you are",
         CAP_SCREEN_ONCE => "share this screen once",
@@ -294,12 +268,13 @@ pub fn prompt_rect(button: u8) -> [u32; 4] {
 pub fn prompt_hit(x: i32, y: i32) -> Option<u8> {
     [DENY, ALLOW].into_iter().find(|&b| inside(prompt_rect(b), x, y))
 }
-/// Studio's keys (Faceplate os/system.js `allow` and `pairPrompt`): one under the other at the
-/// foot of the card, 4 apart, the one that allows first, 320 x 63 (device px: scale 2). (9 Dec) A
-/// pairing's are the Allow card's own (owner-pair): Pair where Allow is, Cancel where Don't allow.
-pub fn studio_rect(button: u8) -> [u32; 4] {
-    let (x, y, h) = (40, 1300, 126);
-    [x, if button == ALLOW { y } else { y + h + 8 }, WIDTH - 2 * x, h]
+/// The keys of the card a question is in on the phone (ask_card.rs): two beside each other at its foot, the one that allows at the right, 136 by 52,
+/// 12 in from its sides and its foot and 8 apart (device px: scale 2). `y`: their first row, which is another one for every question, since the card
+/// is as deep as what stands on it (`Ui::studio_y`). They are drawn at, and judged by, this and nothing else.
+pub const STUDIO_KEY: u32 = 104;
+pub const STUDIO_IN: u32 = 24;
+pub fn studio_rect(button: u8, y: u32) -> [u32; 4] {
+    [if button == ALLOW { 368 } else { 80 }, y, 272, STUDIO_KEY]
 }
 
 // The screenshot confirmation is above the outlying keypad keys and uses
@@ -308,9 +283,9 @@ pub fn snapshot_rect(button: u8) -> [u32; 4] {
     [if button == ALLOW { 80 } else { 380 }, PROMPT_Y + 160, 260, 75]
 }
 
-/// `studio`: the confirmation is Studio's card, its keys where an Allow prompt's are.
-pub fn snapshot_hit(x: i32, y: i32, studio: bool) -> Option<u8> {
-    [DENY, ALLOW].into_iter().find(|&b| inside(if studio { studio_rect(b) } else { snapshot_rect(b) }, x, y))
+/// `studio`: the confirmation is a card as every question's, its keys from that row on.
+pub fn snapshot_hit(x: i32, y: i32, studio: Option<u32>) -> Option<u8> {
+    [DENY, ALLOW].into_iter().find(|&b| inside(studio.map_or(snapshot_rect(b), |top| studio_rect(b, top)), x, y))
 }
 
 // ---- the passcode ----
@@ -818,7 +793,7 @@ impl Pass {
 pub const TITLE: usize = 24;
 /// The longest reason a prompt gives, and the longest name of a picture (runtime/open/sysui.rs
 /// `manifest_why`, protocol SCREEN_PROMPT_WHY).
-pub const WHY: usize = 96;
+pub const WHY: usize = 160;
 pub const PICTURE_NAME: usize = 16;
 
 /// What a prompt says besides its title, as the Open Runtime gives it just before the prompt
@@ -835,7 +810,7 @@ pub struct Words {
 impl Words {
     pub const NONE: Words = Words { pid: 0, picture: [0; PICTURE_NAME], picture_len: 0, why: [0; WHY], why_len: 0 };
     /// Piece `k` of SCREEN_PROMPT_WHY for app `pid`: 0 the picture's name (and the words start
-    /// afresh), 1, 2 and 3 why's 32-byte pieces in turn; a piece for another app, or out of
+    /// afresh), 1 through 5 why's 32-byte pieces in turn; a piece for another app, or out of
     /// turn, is not taken.
     pub fn take(&mut self, pid: u32, k: u32, data: &[u8; 32]) -> bool {
         let text = &data[..data.iter().position(|&b| b == 0).unwrap_or(32)];
@@ -850,7 +825,7 @@ impl Words {
             }
             return true;
         }
-        if pid == 0 || pid != self.pid || k > 3 || self.why_len > (k as usize - 1) * 32 {
+        if pid == 0 || pid != self.pid || k as usize > WHY / 32 || self.why_len > (k as usize - 1) * 32 {
             return false;
         }
         self.why_len = self.why_len.max((k as usize - 1) * 32).min(WHY);
@@ -979,6 +954,8 @@ pub struct Ui {
     armed: Mode,
     /// Prompts in Studio (the Open Runtime's SYNC: the look's `form`).
     pub studio: bool,
+    /// Where the keys of the card that is up begin (server.rs sets it from what is drawn, before a touch is judged; nothing is up: past the glass).
+    pub studio_y: u32,
 }
 
 /// What the band shows, to redraw it when any of it changes: the overlay,
@@ -991,7 +968,7 @@ pub fn band_key(mode: Mode, pid: u32, path: &[u8], indicators: u32) -> [u32; 4] 
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { pass: Pass::new(), prompt: None, snapshot_prompt: false, answer: None, answer_by: 0, answer_cap: 0, taps: Taps::default(), armed: Mode::App, studio: false }
+        Ui { pass: Pass::new(), prompt: None, snapshot_prompt: false, answer: None, answer_by: 0, answer_cap: 0, taps: Taps::default(), armed: Mode::App, studio: false, studio_y: HEIGHT }
     }
     /// The overlay now up has just been drawn: its buttons arm from `now`.
     /// `held`: a finger is on the glass.
@@ -1061,7 +1038,7 @@ impl Ui {
             Mode::Lock | Mode::Entry if self.pass.keyboard => kb_hit(x, y, mode == Mode::Entry),
             Mode::Lock | Mode::Entry => pad_hit(x, y, mode == Mode::Entry),
             Mode::Prompt => match self.prompt {
-                Some(_) if self.studio => [DENY, ALLOW].into_iter().find(|&b| inside(studio_rect(b), x, y)),
+                Some(_) if self.studio => [DENY, ALLOW].into_iter().find(|&b| inside(studio_rect(b, self.studio_y), x, y)),
                 _ => prompt_hit(x, y),
             },
             Mode::App => return 0,

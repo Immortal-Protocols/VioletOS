@@ -64,7 +64,7 @@ pub struct Render {
 }
 
 /// The Moto G Play 2024's motor. Played: tick 26, press 34, commit 42 ms;
-/// success 38 · 80 · 38; warning 58 · 100 · 58; error 78 · 80 · 78 · 80 · 78.
+/// success 38 · 80 · 38; warning 58 · 100 · 58; error 78 · 80 · 78.
 /// The stock system never runs it under 50 ms (Motorola's floor), so commit
 /// is just under what Android's lightest touch feels like on this phone and
 /// tick a little more than half of it. Too faint on the phone: raise `kick`
@@ -710,14 +710,14 @@ mod tests {
         steps.iter().flat_map(|s| s.to_le_bytes()).collect()
     }
 
-    /// The design's six (tokens/motion.json › haptic), as Runtime sends them.
+    /// The six signals sent by Runtime (apps/lib/violet/src/haptic/waveform.rs).
     const DESIGN: [(&str, &[u16]); 6] = [
         ("tick", &[4]),
         ("press", &[8]),
         ("commit", &[12]),
         ("success", &[10, 40, 10]),
         ("warning", &[20, 60, 20]),
-        ("error", &[30, 40, 30, 40, 30]),
+        ("error", &[30, 40, 30]),
     ];
 
     #[test]
@@ -736,7 +736,7 @@ mod tests {
             .collect();
         assert_eq!(
             played,
-            [vec![26], vec![34], vec![42], vec![38, 80, 38], vec![58, 100, 58], vec![78, 80, 78, 80, 78]]
+            [vec![26], vec![34], vec![42], vec![38, 80, 38], vec![58, 100, 58], vec![78, 80, 78]]
         );
         // Three strengths, each clearly more than the last, commit near Motorola's 50 ms
         // floor and not over it; every pause long enough for the motor to run down; the

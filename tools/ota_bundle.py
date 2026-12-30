@@ -64,6 +64,11 @@ VERSION_NOTE = b"VIOLETSYSVER"
 # usb_access.h FG_USB_TEST_MARK: a computer can answer this image's questions and
 # see its passcode pad (VIOLET_TEST_USB_PROMPTS).
 TEST_MARK = b"VIOLETUSBTESTIMAGE"
+# ota.rs flavour_note: who built the image. Only VIOLET_RELEASE=1 writes the first.
+RELEASE_MARK = b"VIOLETIMAGEISRELEASE"
+DEVELOPER_MARK = b"VIOLETIMAGEISDEVELOP"
+# image/packages/build.py GAMES_MARK: the key that signs Vulkan games follows it.
+GAMES_MARK = b"VIOLETGAMESKEY1"
 FGIMAGE_MAGIC = b"FGIMAGE1"
 # ota.rs OWNER_KEY_ID and owner_block: a manifest that carries its own key.
 OWNER_KEY_ID = 3
@@ -180,10 +185,56 @@ def image_version(image):
     return found.pop()
 
 
+def games_key(image):
+    """The 65-byte key whose Vulkan games the image runs, or None if it says none;
+    ValueError if it names several, or something that is not a key."""
+    image, found, at = bytes(image), set(), 0
+    while (at := image.find(GAMES_MARK, at)) >= 0:
+        at += len(GAMES_MARK)
+        found.add(image[at:at + 65])
+    if len(found) > 1:
+        raise ValueError("the image names several games keys")
+    if not found:
+        return None
+    point = found.pop()
+    if len(point) != 65 or point[0] != 4:
+        raise ValueError("the image's games key is malformed")
+    return point
+
+
+def require_games_key(image, want):
+    """ValueError unless the image pins exactly the games key `want` (None: no Vulkan games)."""
+    have = games_key(image)
+    if have == want:
+        return
+    if have is None:
+        raise ValueError("the image does not say which key signs its Vulkan games (older builds do not): build it "
+                         "again, or set VIOLET_TURNIP_PLAY=0 here too if it was built without them")
+    if want is None:
+        raise ValueError("the image runs Vulkan games, but VIOLET_TURNIP_PLAY=0 says it has none")
+    raise ValueError(f"the image runs games signed by another key ({hashlib.sha256(have).hexdigest()[:16]}) than "
+                     f"the release's ({hashlib.sha256(want).hexdigest()[:16]})")
+
+
+def require_release(image, root):
+    """ValueError unless a release build (VIOLET_RELEASE=1) made this image and
+    it trusts the public key `root`, the one that is about to sign it.
+
+    Every phone installs what the release key signed, and from then on trusts
+    the keys pinned in it: a developer's, or a rehearsal's throwaway root."""
+    image = bytes(image)
+    if DEVELOPER_MARK in image:
+        raise ValueError("this is a developer image: the release key signs only what VIOLET_RELEASE=1 built")
+    if RELEASE_MARK not in image:
+        raise ValueError("the image does not say it is a release (older builds do not): build it again with VIOLET_RELEASE=1")
+    if root not in image:
+        raise ValueError("the image trusts another release key than the one signing it (VIOLET_RELEASE_PUBLIC_KEY)")
+
+
 def manifest(signer, version, layout, image, check_version=True):
     """The signed 512-byte manifest sector for `image`. Unless `check_version`
     is false (tests' deliberately wrong bundles), `version` must be the one
-    the image was built with."""
+    the image was built with, and the release key signs only a release."""
     if not 0 < version < 1 << 32:
         raise ValueError("an OTA version is 1 or more")
     if check_version and image_version(bytes(image)) != version:
@@ -193,6 +244,10 @@ def manifest(signer, version, layout, image, check_version=True):
         raise ValueError("bad layout or image")
     if signer.key_id == sign.RELEASE_KEY_ID and TEST_MARK in bytes(image):
         raise ValueError("this is a test image (VIOLET_TEST_USB_PROMPTS): the release key never signs one. Build it again without that")
+    if signer.key_id == sign.RELEASE_KEY_ID and check_version:
+        require_release(image, signer.keys[signer.key_id])
+        if layout == LAYOUT_ANDROID_V4:
+            require_games_key(image, signer.games)
     if (signer.target == sign.TARGETS["fogona"]) != (layout == LAYOUT_ANDROID_V4):
         raise ValueError("manifest layout does not match target")
     digest = hashlib.sha256(pad(image)).digest()

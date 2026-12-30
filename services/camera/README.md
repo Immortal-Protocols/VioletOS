@@ -1,6 +1,6 @@
 # Camera service
 
-Camera (component 25) runs the image sensor and delivers raw frames to open apps. Apps read them from `/dev/violet/camera` (see the [Open Runtime](../../runtime/open/README.md) and [abi.rs](../../runtime/open/abi.rs)); the built-in **Camera** app ([apps/open/camera](../../apps/open/camera/src/main.rs)) shows a live viewfinder from them.
+Camera (component 25) runs the image sensor and delivers raw frames to open apps. Apps read them from `/dev/violet/camera` (see the [Open Runtime](../../runtime/open/README.md) and [abi.rs](../../runtime/open/abi.rs)); the Agent app reads pairing codes from them ([scan.rs](../../apps/open/agent/src/scan.rs)).
 
 Only the Open Runtime talks to Camera, through one page the supervisor shares between them and a 4 MiB frame window:
 

@@ -17,6 +17,7 @@ extern "C" {
     fn violet_fogona_usb_lift(sample: u32, word: u32, test: bool) -> u32;
     fn violet_fogona_usb_touched(last: u32, next: u32, test: bool) -> i32;
     fn violet_fogona_usb_test_image() -> i32;
+    fn violet_fogona_usb_due(now: u64, woken: u64, event: u64, hz: u64, rest: u32) -> i32;
     fn violet_fogona_usb_health(dst: *mut u8, cap: u32, word: u32, faults: bool) -> u32;
 }
 const REFUSE: i32 = 0;
@@ -58,12 +59,20 @@ impl Cable {
     }
     /// fogona_supervisor.h `fg_usb_finger`: what the Touch service reads, and the count of it.
     fn finger(next: u32) {
-        let last = MAILBOX.replace(next);
-        if unsafe { violet_fogona_usb_touched(last, next, false) } != 0 {
-            trusted_ui::with(|s| s.cable_sent += 1);
-        }
+        MAILBOX.set(next);
         let at = ((next & 0x7fff) as i32, (next >> 15 & 0x7fff) as i32);
         crate::display::with(|_, b| b.finger = (next >> 30 == 3).then_some(at));
+    }
+    pub(super) fn answer(&self, w: &mut World, allow: bool) {
+        w.advance_ms(1200);
+        assert_eq!(w.mode(), sysui::Mode::Prompt);
+        assert!(self.open());
+        let [x, y, width, height] = sysui::prompt_rect(if allow { sysui::ALLOW } else { sysui::DENY });
+        for down in [true, false] {
+            assert!(self.touch((x + width / 2) as i32, (y + height / 2) as i32, down));
+            w.rt.display_touch();
+            w.advance_ms(if down { 150 } else { 50 });
+        }
     }
     /// The computer resets the bus, or the cable is pulled out.
     fn reset(&self) {
@@ -139,6 +148,8 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
                     let want = match (bm, b) {
                         (0xc0, 0x51) => HEALTH,
                         (0x40, 0x5e | 0x5f) => YES,
+                        // Off USB power for a while: with the switch on, locked or not.
+                        (0x40, 0x5d) if w == single(USB_ON) => YES,
                         _ => REFUSE,
                     };
                     assert_eq!(may(bm, b, value, w), want, "{bm:#x}/{b:#x} value {value} word {w:#x}");
@@ -149,7 +160,7 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
     // On, and everything clear: the list and nothing else, each in its own direction.
     let on = USB_TAG | USB_ON | USB_UNLOCKED | USB_CLEAR;
     let reads = [0x48, 0x51, 0x52, 0x55, 0x57];
-    let writes = [0x49, 0x4a, 0x4b, 0x4e, 0x54, 0x56, 0x5e, 0x5f];
+    let writes = [0x49, 0x4a, 0x4b, 0x4e, 0x54, 0x56, 0x5d, 0x5e, 0x5f];
     for bm in 0..256 {
         for b in 0..256u32 {
             let want = bm == 0xc0 && reads.contains(&b) || bm == 0x40 && writes.contains(&b);
@@ -205,7 +216,7 @@ fn a_test_image_lifts_only_the_screens_own_questions() {
     let test = |bm, b, value, word| unsafe { violet_fogona_usb_may(bm, b, value, word, true) };
     let on = USB_TAG | USB_ON;
     // locked, and a question up: with the switch on it may look, tap and enrol
-    assert!([(0xc0, 0x55, 0), (0x40, 0x54, 0), (0x40, 0x56, 2), (0x40, 0x49, 0)].iter().all(|&(bm, b, v)| test(bm, b, v, on) == YES));
+    assert!([(0xc0, 0x55, 0), (0x40, 0x54, 0), (0x40, 0x56, 2), (0x40, 0x49, 0), (0x40, 0x53, 1)].iter().all(|&(bm, b, v)| test(bm, b, v, on) == YES));
     // off is off there too
     for w in [0, USB_TAG, USB_TAG | USB_UNLOCKED | USB_CLEAR] {
         for b in 0..256 {
@@ -233,7 +244,7 @@ fn the_health_text_says_how_the_phone_is_and_nothing_about_who_has_it() {
     let keys: Vec<&str> = t.lines().skip(1).map(|l| l.split_whitespace().next().unwrap()).collect();
     assert_eq!(keys, [
         "prev_epoch", "prev_usb", "prev_stage", "prev_wire", "prev_usb_phase", "prev_usb_reset", "prev_usb_connect", "prev_usb_setup", "prev_usb_cmd_error",
-        "mark_attempts", "mark_result", "watchdog_on", "slot_trial", "battery_sample", "battery_temp", "battery_ma", "tsens_big_mc", "tsens_little_mc",
+        "mark_attempts", "mark_result", "watchdog_on", "slot_trial", "battery_sample", "battery_temp", "battery_ma", "battery_mah", "on_battery_s", "tsens_big_mc", "tsens_little_mc",
         "reboot_error", "wire_stage", "tk_ready", "usb_phase", "usb_reset", "usb_connect", "usb_setup", "usb_cmd_error", "usb_reinit",
         "started_mask", "generation", "check_line", "check_err", "stop_caller", "last_fault0", "open_fault0",
         "healthy", "usb_access", "usb_private", "usb_test_image",
@@ -409,24 +420,18 @@ fn a_disk_that_fails_never_leaves_it_on() {
 }
 
 #[test]
-fn the_pad_and_the_phones_questions_are_never_the_cables() {
+fn usb_can_answer_permissions_but_not_enter_passcodes() {
     let mut w = phone(Some("1357"));
     turn_on(&mut w, Some("1357"));
     w.install("game", "caps: net mic\n");
     let game = w.open_app("game");
     assert!(Cable.open());
-    // An app's question. No row and no touch while it is up, nor just after.
     assert_eq!(w.app(game).sys("consent mic"), "pending");
-    w.settle();
-    assert_eq!(w.mode(), sysui::Mode::Prompt);
-    assert!(Cable.row(800).is_none() && !Cable.touch(360, 800, true));
-    // (the logs and installs go on: there is no question in them)
-    assert!(Cable::ok(0xc0, 0x52));
-    w.answer_prompt(true);
+    Cable.answer(&mut w, true);
     assert_eq!(w.mode(), sysui::Mode::App);
-    assert!(Cable.row(800).is_none() && !Cable.touch(360, 800, true), "its last frame may still be there");
     w.advance_ms(500);
-    assert!(Cable.open(), "{:#x}", word());
+    assert!(Cable.open());
+    assert_eq!(w.app(game).sys("consent mic"), "allow");
     let settings = w.open_app("settings");
     w.advance_ms(500);
     assert!(Cable.open());
@@ -508,63 +513,31 @@ fn a_phone_nobody_has_set_up_takes_its_publishing_keys_once_and_nothing_else() {
 }
 
 #[test]
-fn an_install_is_not_agreed_to_with_a_touch_from_the_cable() {
+fn authorized_usb_taps_never_start_a_cooldown() {
     let mut w = phone(None);
     let (settings, home, agent) = (w.open_app("settings"), w.open_app("home"), w.open_app("agent"));
-    let refused = |w: &mut World| {
-        // (this phone has no slot to write: only whether the command may run)
-        let update = w.rt.ui_may(settings, "update manifest") == Err("error touch the phone\n");
-        let asks = ["update hand", "update manifest", "update keep", "update back"];
-        for (app, line) in asks.iter().flat_map(|l| [(settings, *l), (home, *l)]) {
-            w.front(Some(app));
-            assert_eq!(update, w.rt.ui_may(app, line) == Err("error touch the phone\n"), "{line}");
-        }
-        for verb in ["offer_accept", "offer_try"] {
-            assert_eq!(update, w.app(home).sys(&format!("set agent.cmd home1:{verb}")) == "error touch the phone", "{verb}");
-        }
-        // the rest of what either says is not the install
-        assert_eq!(w.app(home).sys("set agent.cmd home1:talk"), "ok");
-        assert_eq!(w.rt.ui_may(settings, "update info"), Ok(()));
-        // nor are the Agent's systems, which wait for Display's question
-        for line in ["update manifest", "update ask", "update ask try"] {
-            assert_eq!(w.rt.ui_may(agent, line), Ok(()), "{line}");
-        }
-        update
-    };
-    assert!(!refused(&mut w), "no computer has touched it");
+    assert!(!Cable.touch(360, 800, true));
     turn_on(&mut w, None);
-    assert!(!refused(&mut w));
+    w.front(Some(settings));
     assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
     w.settle();
-    assert!(refused(&mut w) && w.logged("refused: the last touch came from the cable") == 11, "{}", w.log());
-    w.advance_secs(58);
-    assert!(refused(&mut w));
-    // a refused tap does not start the minute anew, and the app can say when it is over
-    let left = |w: &mut World| w.app(home).sys("usb").rsplit_once("wait=").and_then(|(_, s)| s.parse::<u32>().ok()).unwrap();
-    assert!((1..=2).contains(&left(&mut w)));
-    w.advance_secs(3);
-    assert_eq!(left(&mut w), 0);
-    assert!(!refused(&mut w), "a minute later it is the person's hand again");
-    // Sent after the runtime last looked: it looks again as it is asked.
-    assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
-    assert!(refused(&mut w));
-    w.advance_secs(61);
-    assert!(!refused(&mut w));
-    // A finger held for longer than that and let go by a bus reset, or by the pad coming up:
-    // the app has its release only now.
-    for end in [|| Cable.reset(), || Cable::finger(unsafe { violet_fogona_usb_lift(MAILBOX.get(), USB_TAG, false) })] {
-        assert!(Cable.touch(360, 800, true));
-        w.advance_secs(61);
-        end();
-        assert!(refused(&mut w));
-        w.advance_secs(61);
-        Cable.reset();
-        assert!(!refused(&mut w), "nothing was held");
+    for line in ["update hand", "update manifest", "update keep", "update back", "incident read"] {
+        assert_eq!(w.rt.ui_may(settings, line), Ok(()), "{line}");
     }
-    // Moto G Pure: the cable says it itself, and no touch at all was sent.
+    assert!(w.app(settings).sys("usb").ends_with("wait=0"));
+    assert_eq!(w.app(settings).sys("set agent.offer app|ready|0|Fake"), "error not allowed");
+    assert_eq!(w.app(agent).sys("set agent.offer app|ready|0|Timer"), "ok");
+    w.front(Some(home));
+    for verb in ["offer_try", "offer_accept"] {
+        assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
+        assert_eq!(w.app(home).sys(&format!("set agent.cmd home1:{verb}")), "ok");
+    }
     trusted_ui::with(|s| s.usb = true);
-    assert!(w.app(home).sys("set agent.cmd home1:offer_accept").starts_with("error touch the phone"));
-    assert_eq!(w.app(home).sys("set agent.cmd home1:talk"), "ok");
+    assert!(w.rt.ui_may(home, "set agent.cmd home1:offer_accept").is_err());
+    trusted_ui::with(|s| s.usb = false);
+    w.front(Some(settings));
+    assert_eq!(w.app(settings).sys("usb off"), "ok");
+    assert!(!Cable.touch(360, 800, true));
 }
 
 #[test]
@@ -584,6 +557,24 @@ extern "C" {
     fn violet_fogona_ep0_end(ep: u32);
     fn violet_fogona_ep0_stuck(idle: bool) -> bool;
     fn violet_fogona_ep0_needs_empty(sent: u32, asked: u32) -> bool;
+}
+
+/// How often the USB worker looks (targets/moto-g-play-2024/usb_schedule.h): on every pass while a
+/// computer talks, every 5 ms otherwise, and every 40 with the screen off.
+#[test]
+fn fogona_usb_looks_less_often_when_nobody_talks_and_least_at_rest() {
+    const HZ: u64 = 19_200_000;
+    const MS: u64 = HZ / 1000;
+    let due = |now, woken, event, rest| unsafe { violet_fogona_usb_due(now, woken, event, HZ, rest) } != 0;
+    let at = 100 * HZ;
+    for rest in [0, 1] {
+        // a computer that spoke 999 ms ago is answered at once, rest or not; one second ago, not
+        assert!(due(at, at, at - 999 * MS, rest));
+        assert!(!due(at, at, at - 1000 * MS, rest));
+        assert!(!due(at, at, 0, rest)); // never heard from
+    }
+    let first = |rest| (0..100).find(|&ms| due(at + ms * MS, at, 0, rest)).unwrap();
+    assert_eq!((first(0), first(1)), (5, 40));
 }
 
 /// The Moto G Play's control endpoint (targets/moto-g-play-2024/usb_ep0.h): a request the

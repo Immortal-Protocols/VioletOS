@@ -351,7 +351,11 @@ impl Server {
                         Ok(stored) => names.extend(stored.into_iter().filter(|(n, _)| !writeback::system_name(n))),
                         Err(e) => return answer(Err(e)),
                     }
-                    names.sort();
+                    // Files has an 8 KiB private stack. Stable slice sorting
+                    // reserves a 4 KiB scratch array before choosing a path,
+                    // overflowing that stack during ordinary /data listings.
+                    // Equal (name, directory) tuples are indistinguishable.
+                    names.sort_unstable();
                 }
                 let names: alloc::vec::Vec<(String, bool)> = names.into_iter().filter(|(n, _)| mine(n)).collect();
                 let mut at = 0;
@@ -569,9 +573,10 @@ impl Server {
     }
 
     /// A request for Storage's filesystem server the runtime may still make
-    /// (the volume key at boot, the eMMC facts, the app store's tag), copied
-    /// into Storage's window and its answer back. Anything else, a path or
-    /// an app named, is refused: /data's files are reached only above.
+    /// (the volume key at boot, the eMMC facts, how much of the volume is
+    /// free, the app store's tag), copied into Storage's window and its
+    /// answer back. Anything else, a path or an app named, is refused:
+    /// /data's files are reached only above.
     fn relay(&mut self, m: &Message, win: &mut [u8]) -> Message {
         let n = (m.arg as usize).min(vfs::WINDOW).min(win.len());
         let Some((r, parts)) = vfs::decode(win, n) else { return answer(Err(EINVAL)) };
@@ -606,7 +611,7 @@ impl Server {
             return if valid { with_words(answer(Ok(0)), &[0, a.epoch, 0, 0, 0, len as u32]) }
                 else { answer(Err(if a.status != 0 { a.status } else { EIO })) };
         }
-        if !matches!(r.op, vfs::UNLOCK | vfs::DISK_INFO | vfs::APPS_SEAL | vfs::APPS_CHECK) || parts[..3].iter().any(|&(start, end)| end != start) {
+        if !matches!(r.op, vfs::UNLOCK | vfs::DISK_INFO | vfs::STATFS | vfs::APPS_SEAL | vfs::APPS_CHECK) || parts[..3].iter().any(|&(start, end)| end != start) {
             return answer(Err(EINVAL));
         }
         super::data::settle();

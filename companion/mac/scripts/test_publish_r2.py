@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -66,6 +67,11 @@ class MockR2Server:
                             self.end_headers()
                             return
                         up = srv.uploads.pop(uid)
+                        if self.headers.get("If-None-Match") == "*" and up["key"] in srv.objects:
+                            srv.events.append(("CONFLICT_MPU", up["key"]))
+                            self.send_response(412)
+                            self.end_headers()
+                            return
                         root = ET.fromstring(body)
                         assembled = bytearray()
                         for part_el in root.findall("Part"):
@@ -112,6 +118,11 @@ class MockR2Server:
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
+                    if self.headers.get("If-None-Match") == "*" and key in srv.objects:
+                        srv.events.append(("CONFLICT_PUT", key))
+                        self.send_response(412)
+                        self.end_headers()
+                        return
                     if "If-Match" in self.headers:
                         etag = hashlib.md5(srv.objects[key]).hexdigest()
                         if self.headers["If-Match"] != f'"{etag}"':
@@ -122,6 +133,7 @@ class MockR2Server:
                     srv.headers[key] = {
                         "content-type": self.headers.get("Content-Type", ""),
                         "cache-control": self.headers.get("Cache-Control", ""),
+                        "x-amz-meta-violet-sha256": self.headers.get("x-amz-meta-violet-sha256", ""),
                     }
                     srv.events.append(("PUT", key))
                     etag = hashlib.md5(body).hexdigest()
@@ -239,6 +251,23 @@ class PublishR2Tests(unittest.TestCase):
             ]
         )
         return dmg, sha_path, meta_path, appcast, sign_update, priv_key
+
+    def test_daily_source_in_signed_dry_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            dmg, _, metadata, appcast, tool, key = self._make_release_bundle(Path(td))
+            commit = "a" * 40
+            pin = "release/2028-02-29@" + commit
+            meta = dict(json.loads(metadata.read_text()), source_commit=commit, release_source=pin)
+            metadata.write_text(json.dumps(meta))
+            args = ["--dmg", str(dmg), "--metadata", str(metadata), "--appcast", str(appcast),
+                    "--sign-update", str(tool), "--ed-key-file", str(key), "--dry-run"]
+            with mock.patch.object(publish_r2.daily_release, "check", return_value=pin):
+                self.assertEqual(publish_r2.main(args), 0)
+                manifest = publish_r2.build_latest_manifest(meta, public_base_url=publish_r2.DEFAULT_PUBLIC_BASE)
+                self.assertEqual(manifest["release_source"], pin)
+                metadata.write_text(json.dumps(dict(meta, source_commit="b" * 40)))
+                with self.assertRaisesRegex(SystemExit, "Artifact"):
+                    publish_r2.main(args)
 
     def test_atomic_multipart_publish_order_and_headers(self) -> None:
         srv = MockR2Server(fail_part_once=2)

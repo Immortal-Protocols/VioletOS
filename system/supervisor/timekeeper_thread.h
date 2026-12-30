@@ -46,6 +46,8 @@ enum {
   TK_FREEZE_MS = 500,
   // except waits shorter than this: a process polling a device mid-work.
   TK_HOLD_MIN_MS = 3,
+  // At rest (Moto G Play) idle loops wake together, this often.
+  TK_REST_MS = 40,
   // The guard (timekeeper.h): the priority every process and app thread
   // runs at without MCS, how late the timer may be before it kicks, and
   // health checks in a row stuck in its first WFI before it yields instead.
@@ -61,6 +63,8 @@ static seL4_CPtr tk_ntfn, tk_irq, tk_thread, tk_root_ntfn, tk_root_kick, tk_noti
 static seL4_CPtr tk_guard, tk_guard_kick;
 static unsigned tk_per_ms, tk_guard_looks;
 static volatile unsigned tk_ready;
+// Fogona: Fingerprint holds the USB Diagnostics client index (timekeeper_attach_all).
+static bool tk_fingerprint;
 static char tk_stack[4096] __attribute__((aligned(16)));
 static char tk_guard_stack[1024] __attribute__((aligned(16)));
 
@@ -99,17 +103,24 @@ static void tk_main(void) {
     }
 #endif
 #ifdef VIOLET_FOGONA
-    extern void fogona_usb_tick(void);
-    fogona_usb_tick();
+    extern void fogona_usb_tick(unsigned);
+    fogona_usb_tick((unsigned)badge);
 #endif
     unsigned long long now = tk_now(), next = 0;
+#ifdef VIOLET_FOGONA
+    // Audio, Launcher and Camera only look whether there is something to do.
+    extern unsigned fogona_resting(void);
+    tk_rest(&tk, 1u << AUDIO | 1u << LAUNCHER | 1u << CAMERA, fogona_resting() ? TK_REST_MS * tk_per_ms : 0);
+#endif
     unsigned fire = tk_scan(&tk, now, badge & ((1u << TK_CLIENTS) - 1), &next);
     for (unsigned i = 0; fire; i++, fire >>= 1)
       if ((fire & 1) && tk_notify[i]) tk_signal(tk_notify[i]);
     // The timer is level-triggered: move it on before taking the interrupt again.
     unsigned value = tk_timer_value(now, next);
 #ifdef VIOLET_FOGONA
-    unsigned fg_max = 5u * tk_per_ms;
+    // USB has no interrupt here: its worker is woken from this loop.
+    extern unsigned fogona_usb_wait_ms(void);
+    unsigned fg_max = fogona_usb_wait_ms() * tk_per_ms;
     if (fg_max && (!value || value > fg_max)) value = fg_max;
 #endif
     tk_program(value);
@@ -191,9 +202,9 @@ static void tk_arm_root(unsigned ticks) {
 // capability to signal its deadlines on, or 0 for a notification of its own
 // at TK_WAIT_SLOT. All or nothing: a process is told TK_LIVE only if this
 // returned true.
-static bool tk_attach(unsigned id, seL4_CPtr notify) {
+static bool tk_attach_client(unsigned id, unsigned client, seL4_CPtr notify) {
   struct task *t = &procs[id].task;
-  if (!tk_ready || id >= TK_CLIENTS || !t->pd || !t->caps || tk.c[id].page) return false;
+  if (!tk_ready || client >= TK_CLIENTS || !t->pd || !t->caps || tk.c[client].page) return false;
   unsigned bits = t->cap_bits ? t->cap_bits : CAP_BITS;
   seL4_CPtr frame = tk_make(seL4_ARM_SmallPageObject);
   if (!frame || boot->empty.end - next_slot <= TK_SLOT_RESERVE) return false;
@@ -205,7 +216,7 @@ static bool tk_attach(unsigned id, seL4_CPtr notify) {
   if (seL4_ARM_Page_Map(frame, t->pd, TK_PAGE, seL4_AllRights,
                         seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever))
     return false;
-  unsigned va = TK_ROOT_VA + id * PAGE;
+  unsigned va = TK_ROOT_VA + client * PAGE;
   ensure_table(&bootstrap, va);
   if (seL4_ARM_Page_Map(copy, bootstrap.pd, va, seL4_AllRights,
                         seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever))
@@ -223,13 +234,15 @@ static bool tk_attach(unsigned id, seL4_CPtr notify) {
     if (id == POWER && seL4_TCB_BindNotification(t->thread, own)) return false;
   }
   if (seL4_CNode_Mint(t->caps, TK_KICK_SLOT, bits, seL4_CapInitThreadCNode, tk_ntfn, SEL4_DEPTH,
-                      seL4_CapRights_new(0, 0, 0, 1), 1u << id))
+                      seL4_CapRights_new(0, 0, 0, 1), 1u << client))
     return false;
-  tk_notify[id] = notify;
-  tk.c[id].page = (struct tk_page *)(uintptr_t)va;
-  if (id == POWER) tk.power = POWER;
+  tk_notify[client] = notify;
+  tk.c[client].page = (struct tk_page *)(uintptr_t)va;
+  if (id == POWER) tk.power = client;
   return true;
 }
+
+static bool tk_attach(unsigned id, seL4_CPtr notify) { return tk_attach_client(id, id, notify); }
 
 // Before the Open Runtime is wired: the thread, the timer and a check that
 // it fires.
@@ -239,6 +252,7 @@ static void timekeeper_start(void) {
   memset(tk_notify, 0, sizeof(tk_notify));
   memset(&tk_watch, 0, sizeof(tk_watch));
   tk_ready = 0;
+  tk_fingerprint = false;
   tk_ntfn = tk_irq = tk_thread = tk_root_ntfn = tk_root_kick = tk_guard = tk_guard_kick = 0;
   tk_guard_looks = 0;
   // A kernel that does not export the physical timer to user level
@@ -334,10 +348,31 @@ static bool timekeeper_open(struct task *t, seL4_CPtr wake, seL4_CPtr badged) {
 static void timekeeper_attach_all(void) {
   for (unsigned id = 1; id < TOTAL && tk_ready; id++)
     if (tk_serves(id, TOTAL, 1u << OPEN_RT | 1u << SENTINEL | 1u << PROCMGR)) tk_attach(id, 0);
+#ifdef VIOLET_FOGONA
+  // GPU's process ID31 exceeds the27 kick bits. Index26 is deliberately
+  // unused: Sentinel never sleeps or receives a timekeeper page.
+  _Static_assert(SENTINEL == 26 && GPU >= TK_CLIENTS, "review GPU timer client alias");
+  if (gpu_timer_note && tk_attach_client(GPU, SENTINEL, gpu_timer_note))
+    // Only root grants this exemption. Clients cannot change it via pages.
+    tk.urgent_mask |= 1u << SENTINEL;
+  // Fingerprint's ID30 exceeds the kick bits as well, and it polls its sensor
+  // between delay_ms calls: without a page each delay is a loop of yields
+  // (runtime/transport.c), so its core never reached the idle thread, screen
+  // on or off. Fogona has no USB Diagnostics process (the supervisor serves
+  // USB itself), so that index is free; where one is attached this refuses.
+  _Static_assert(USB_DIAG < TK_CLIENTS && FINGERPRINT >= TK_CLIENTS, "review Fingerprint timer client alias");
+  tk_fingerprint = procs[FINGERPRINT].task.pd && tk_attach_client(FINGERPRINT, USB_DIAG, 0);
+#endif
 }
 
 // What a process is started with in r1: TK_LIVE if it may sleep on the timekeeper.
 static unsigned timekeeper_token(unsigned id) {
+#ifdef VIOLET_FOGONA
+  if (id == SENTINEL) return 0;
+  if (id == GPU) id = SENTINEL;
+  if (id == USB_DIAG && tk_fingerprint) return 0;
+  if (id == FINGERPRINT) return tk_ready && tk_fingerprint ? TK_LIVE : 0;
+#endif
   return tk_ready && id < TK_CLIENTS && tk.c[id].page ? TK_LIVE : 0;
 }
 

@@ -58,6 +58,27 @@ class RunnerRules(unittest.TestCase):
                 # Python 3.12 and later fail such a file themselves ("NO TESTS RAN", exit 5); before that the runner does, naming the file.
                 self.assertTrue("test_scratch.py" in out or "NO TESTS RAN" in out, out)
 
+    def test_a_test_defined_below_unittest_main_fails_the_file(self):
+        # unittest.main() exits before the second class exists: "Ran 1 test ... OK" while two are written.
+        late_class = CASE + MAIN + "\n\nclass Late(unittest.TestCase):\n    def test_two(self):\n        self.assertTrue(False)\n"
+        late_method = CASE + MAIN + "\n\nclass Late(Base):\n    def test_two(self):\n        pass\n"
+        for what, source in (("a class", late_class), ("a method on some base", late_method)):
+            with self.subTest(what):
+                ok, out = self.run_file(source)
+                self.assertFalse(ok, out)
+                self.assertIn("test_scratch.py defines tests after unittest.main(); they never run", out)
+                self.assertIn("Ran 1 test", out)
+        moved = late_class.replace(MAIN, "") + MAIN
+        ok, out = self.run_file(moved)
+        self.assertFalse(ok)  # now it runs, and fails as written
+        self.assertIn("Ran 2 tests", out)
+        self.assertIn("FAILED (failures=1)", out)
+        # Not tests: helpers below the block, an indented check for __main__, and a block that is not the last.
+        for source in (CASE + MAIN + "\n\ndef helper():\n    return 1\n",
+                       CASE.replace("        self.assertTrue(True)\n", '        if __name__ == "__main__":\n            pass\n') + MAIN,
+                       'if __name__ == "__main__":\n    import sys\n' + CASE + MAIN):
+            self.assertIsNone(runner.python_test_guard(source, "Ran 1 test in 0.001s\n\nOK\n"), source)
+
     def test_unittest_saying_it_ran_nothing_fails(self):
         for out in ("Ran 0 tests in 0.000s\n\nOK\n", "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n", ""):
             self.assertIsNotNone(runner.python_test_guard(CASE + MAIN, out), out)
@@ -129,6 +150,31 @@ class RunnerRules(unittest.TestCase):
             dag.add(name, lambda name=name: order.append(name), priority=runner.python_test_priority(name, mine, took))
         dag.run()
         self.assertEqual(order, ["slow", "medium", "quick"])
+
+
+class PresubmitRules(unittest.TestCase):
+    def select(self, dag, swift):
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.select_presubmit(dag, swift)
+        return set(dag.nodes)
+
+    def test_core_counts_and_transitive_dependencies(self):
+        for swift in (True, False):
+            dag = runner.DAGRunner(1)
+            core = ({f"run:swift:{name}Host" for name in runner.MAC_CORE} if swift else
+                    {f"run:{name}" for name in runner.HOST_CORE} | {f"py:test_{name}" for name in runner.PACKAGE_CORE})
+            self.assertEqual(len(core), 9 if swift else 20)
+            for name in core:
+                dag.add(name, lambda: None)
+            dag.add("prepare", lambda: None)
+            dag.add("compile", lambda: None, deps=["prepare"])
+            dag.add(sorted(core)[0], lambda: None, deps=["compile"])
+            dag.add("unrelated", lambda: None)
+            self.assertEqual(self.select(dag, swift), core | {"prepare", "compile"})
+
+    def test_missing_required_group_fails(self):
+        with self.assertRaisesRegex(SystemExit, "Missing required presubmit"):
+            self.select(runner.DAGRunner(1), True)
 
 
 if __name__ == "__main__":

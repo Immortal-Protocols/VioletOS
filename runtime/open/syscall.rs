@@ -72,7 +72,7 @@ const MAP_FIXED_NOREPLACE: u32 = 0x100000;
 
 /// Seconds since 1970 when this image was built, as the wall clock's start.
 fn epoch() -> u64 {
-    option_env!("VIOLET_BUILD_EPOCH").and_then(|s| s.parse().ok()).unwrap_or(1_795_000_000)
+    sys::build_epoch()
 }
 
 /// A developer trace (USB "@sys trace NAME"): every failed call of the apps
@@ -310,7 +310,8 @@ impl Runtime {
         let vfork_child = app.threads.get(slot).is_some_and(|t| t.sig.vfork.is_some());
         let outcome = match outcome {
             // A vfork child's descriptors are only its own while it calls: it may not wait on one.
-            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. } | Wait::File { .. }) => Done(EAGAIN),
+            // (A GPU wait needs none, and its draw is already made.)
+            Block(w, _) if vfork_child && !w.on_gpu() && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. } | Wait::File { .. }) => Done(EAGAIN),
             o => o,
         };
         match outcome {
@@ -475,7 +476,14 @@ impl Runtime {
             1 => self.exit_thread(i, slot),
             248 => {
                 let app = self.apps[i].as_mut().unwrap();
-                app.exit_code = Some(a[0] as i32 & 0xff);
+                let code = a[0] as i32 & 0xff;
+                if let super::sysui::incident::Program::Python { line: line @ 1.., digest } = app.diagnostic {
+                    if code != 0 {
+                        let location = super::sysui::incident::Location { digest, value: u64::from(line) };
+                        self.incidents.note(super::sysui::Incident::Python, Some(location));
+                    }
+                }
+                app.exit_code = Some(code);
                 self.reap(i);
                 Gone
             }
@@ -514,6 +522,24 @@ impl Runtime {
             256 => {
                 self.apps[i].as_mut().unwrap().threads[slot].clear_tid = v[0];
                 Done(tid as i32)
+            }
+            // Agent speech workers can start behind another app. Pin only the
+            // calling worker, retaining its current priority and CPU budget.
+            #[cfg(all(fogona_board, target_arch = "aarch64"))]
+            241 if self.apps[i].as_ref().is_some_and(|app| app.path == "/apps/agent") => {
+                if slot == 0 || a[0] != 0 || a[1] != 8 || sys::cores() != 8 {
+                    return Done(EPERM);
+                }
+                let Some(mask) = self.rd(i, v[2], 8) else { return Done(EFAULT) };
+                if !mask[0].is_power_of_two() || mask[1..].iter().any(|b| *b != 0) { return Done(EINVAL); }
+                let core = mask[0].trailing_zeros();
+                if core < 2 { return Done(EPERM); }
+                let t = &self.apps[i].as_ref().unwrap().threads[slot];
+                let tier = sys::Tier { core, ..sys::tier_thread(self.tier_of(i), slot) };
+                if sys::tcb_schedule(t.tcb, t.sc, 0, tier).is_err() { return Done(EIO); }
+                self.apps[i].as_mut().unwrap().threads[slot].voice_core = Some(core);
+                crate::log!("ZOAffinity tid={} slot={} core={} priority={}", tid, slot, core, tier.priority);
+                Done(0)
             }
             338 | 172 | 97 | 96 | 241 | 154 | 156 => Done(0),
             155 | 157 => Done(0),
@@ -840,7 +866,7 @@ impl Runtime {
                 }
                 let blocking_socket = r == EAGAIN && self.file(i, a[0] as i32).map_or(false, |f| {
                     let f = f.borrow();
-                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
+                    matches!(f.kind, Kind::Tcp { .. } | Kind::Seqpacket(_) | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
                 });
                 if blocking_socket {
                     return Block(Wait::Send { fd: a[0] as i32, buf: v[1], len: a[2] }, None);
@@ -853,6 +879,9 @@ impl Runtime {
                 Done(r)
             }
             145 | 146 => {
+                if self.is_packet(i, a[0] as i32) {
+                    return self.packet_vectors_call(i, a[0] as i32, v[1], a[2], n == 146, false);
+                }
                 // The walk over the buffers, with its limits: iov.rs.
                 struct Io<'a> {
                     rt: &'a mut Runtime,
@@ -918,7 +947,7 @@ impl Runtime {
                 if let Some(o) = self.stored_io(i, a[0] as i32, v[1], a[2], n == 181, Some(offset)) { return o; }
                 let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                 // A socket has no offset, as on Linux (and pwrite is not a way around send).
-                if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. }) { return Done(ESPIPE); }
+                if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. } | Kind::Seqpacket(_)) { return Done(ESPIPE); }
                 let saved = f.borrow().offset;
                 f.borrow_mut().offset = offset;
                 let r = if n == 180 {
@@ -1033,7 +1062,7 @@ impl Runtime {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                if matches!(p.as_str(), "/dev/dri/renderD128" | "/dev/violet/gpu") {
+                if p == "/dev/violet/gpu" {
                     return Done(if super::gpu::present() { 0 } else { ENOENT });
                 }
                 Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { 0 } else { ENOENT })
@@ -1608,7 +1637,13 @@ impl Runtime {
                     return Done(ENODEV);
                 }
                 crate::log!("audio: {} (pid {}) opened the output", self.apps[i].as_ref().map_or("?", |a| a.name.as_str()), self.apps[i].as_ref().map_or(0, |a| a.pid));
-                Kind::Audio { channels: 2, pending: Vec::new(), at: None }
+                Kind::Audio {
+                    channels: 2, pending: Vec::new(), at: None,
+                    #[cfg(target_arch = "aarch64")]
+                    media: false,
+                    #[cfg(target_arch = "aarch64")]
+                    interrupted: 0,
+                }
             }
             "/dev/violet/camera" => {
                 if !super::device::camera::present(self.camera) {
@@ -1657,21 +1692,15 @@ impl Runtime {
             "/dev/null" => Kind::Null,
             "/dev/urandom" | "/dev/random" => Kind::Random,
             "/dev/tty" | "/dev/stdout" | "/dev/stderr" | "/dev/console" => Kind::Log,
-            "/dev/dri/renderD128" | "/dev/violet/gpu" => {
+            "/dev/violet/gpu" => {
                 if !super::gpu::present() {
                     return Done(ENOENT);
                 }
-                Kind::Gpu(Rc::new(RefCell::new(super::gpu::GpuClient::new(i))))
-            }
-            "/dev/dri" => {
-                if flags & O_ACCMODE != 0 {
-                    return Done(EISDIR);
-                }
-                let mut entries = Vec::new();
-                if super::gpu::present() {
-                    entries.push((String::from("renderD128"), false));
-                }
-                Kind::Dir { path, entries, pos: 0 }
+                let client = match super::gpu::GpuClient::new(i, &self.apps[i].as_ref().unwrap().owner) {
+                    Ok(client) => client,
+                    Err(e) => return Done(e),
+                };
+                Kind::Gpu(Rc::new(RefCell::new(client)))
             }
             "/proc/self/fd" => {
                 let entries: Vec<(String, bool)> = self.apps[i]
@@ -1838,7 +1867,7 @@ impl Runtime {
             let r = self.write_audio(i, fd, buf, len);
             return if r == 0 { EAGAIN } else { r };
         }
-        if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. }) {
+        if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. } | Kind::Seqpacket(_)) {
             // Violet Shield: every write to a socket comes through here (write, writev,
             // pwrite64, a send that was waiting), so this is where a quarantine cuts it.
             if self.quarantined(i) { return EACCES; }
@@ -1965,19 +1994,25 @@ impl Runtime {
                 let word = |k: usize| u32::from_le_bytes(data[k * 4..k * 4 + 4].try_into().unwrap());
                 let rect = PresentRect { x: word(0), y: word(1), width: word(2), height: word(3), buffer_index: word(4), flags: word(5) };
                 drop(f);
-                self.present(i, rect);
+                if self.is_top(i) {
+                    // (the phone's top edge says with its frame how it stands: topedge.rs)
+                    let Some(place) = super::toplayer::Place::read(&data[24..]) else { return EINVAL };
+                    self.top_present(i, rect, place);
+                } else {
+                    self.present(i, rect);
+                }
                 len as i32
             }
             Kind::Sys { .. } => {
                 let text = String::from_utf8_lossy(&data).into_owned();
                 drop(f);
-                let mut answer = String::new();
+                let mut answer = Vec::new();
                 for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                    answer.push_str(&self.system(i, line));
+                    answer.extend_from_slice(&self.system_bytes(i, line));
                 }
                 if let Some(f) = self.file(i, fd) {
                     if let Kind::Sys { pending } = &mut f.borrow_mut().kind {
-                        pending.extend_from_slice(answer.as_bytes());
+                        pending.extend_from_slice(&answer);
                     }
                 }
                 len as i32
@@ -2103,7 +2138,18 @@ impl Runtime {
             _ => None,
         };
         if let Some(client) = gpu_client {
-            return Done(client.borrow_mut().ioctl(self, i, cmd, ptr));
+            // (The client's borrow ends here, before the thread waits.)
+            let answer = client.borrow_mut().ioctl(self, i, cmd, ptr);
+            return match answer {
+                super::gpu::Answer::Done(r) => Done(r),
+                #[cfg(fogona_vulkan)]
+                super::gpu::Answer::Draw(token) => Block(Wait::GpuDraw { token, ptr }, None),
+                #[cfg(fogona_vulkan)]
+                super::gpu::Answer::Turn(order) => Block(Wait::GpuTurn { order, client, cmd, ptr }, None),
+                super::gpu::Answer::Vsync { after, deadline } => {
+                    Block(Wait::Vsync { after, ptr: 0, hold_motion: true }, Some(deadline))
+                }
+            };
         }
         #[cfg(target_os = "none")]
         if matches!(cmd, 0x56b0..=0x56b3) {
@@ -2123,13 +2169,23 @@ impl Runtime {
             // SCREEN_IOC_WAIT_VSYNC: until the next frame starts; VsyncInfo (16 bytes) to arg if not 0.
             0x5604 if is_screen => {
                 let deadline = super::sys::now_ns() + 100_000_000;
-                Block(Wait::Vsync { after: self.beam.frame, ptr }, Some(deadline))
+                Block(Wait::Vsync { after: self.beam.frame, ptr, hold_motion: false }, Some(deadline))
             }
             // SCREEN_IOC_VSYNC_INFO: non-blocking latest hardware VsyncInfo (16 bytes).
             0x5605 if is_screen => {
                 let info = self.vsync_info();
                 Done(if self.wr(i, ptr, &info) { 0 } else { EFAULT })
             }
+            #[cfg(target_arch = "aarch64")]
+            AUDIO_IOC_MEDIA => match &mut f.borrow_mut().kind {
+                Kind::Audio { media, interrupted, .. } if *interrupted == arg => {
+                    *media = true;
+                    *interrupted = 0;
+                    Done(0)
+                }
+                Kind::Audio { .. } => Done(EAGAIN),
+                _ => Done(ENOTTY),
+            },
             // AUDIO_IOC_CONFIG: 48 kHz s16, one or two channels.
             0x5610 => {
                 let Some(b) = self.rd(i, ptr, 16) else { return Done(EFAULT) };
@@ -2147,6 +2203,15 @@ impl Runtime {
                     _ => Done(ENOTTY),
                 }
             }
+            // AUDIO_IOC_DROP: what was written and not heard yet is not to be heard.
+            AUDIO_IOC_DROP => match &mut f.borrow_mut().kind {
+                Kind::Audio { pending, at, .. } => {
+                    pending.clear();
+                    super::device::audio_drop(at);
+                    Done(0)
+                }
+                _ => Done(ENOTTY),
+            },
             0x5421 => {
                 let on = self.rd32(i, ptr).unwrap_or(0) != 0;
                 let mut f = f.borrow_mut();
@@ -2158,6 +2223,7 @@ impl Runtime {
                 let n = match &f.borrow().kind {
                     Kind::Pipe { buffer, .. } => buffer.borrow().len() as u32,
                     Kind::Tcp { lo: Some(super::loopback::Lo::Conn(end)), .. } => end.pending() as u32,
+                    Kind::Seqpacket(end) => end.pending() as u32,
                     Kind::Tcp { slot: Some(s), lo: None, .. } => self.net.rx_ready(*s) as u32,
                     _ => 0,
                 };
@@ -2221,12 +2287,6 @@ impl Runtime {
             let app = self.apps[i].as_ref().unwrap();
             crate::log!("jit: {} (pid {}) maps {} KiB of code memory", app.name, app.pid, len >> 10);
         }
-        // A mapping placed over a shared file mapping ends that one: its
-        // bytes go to the file first.
-        #[cfg(target_arch = "aarch64")]
-        if fixed && flags & MAP_FIXED_NOREPLACE == 0 && addr & 0xfff == 0 {
-            self.sync_shared(i, addr, addr.saturating_add(len), true);
-        }
         let app = self.apps[i].as_mut().unwrap();
         // A hint is taken above the low addresses (above 4 GiB for a 64-bit app,
         // whose regions are all there) and below the mmap area's top.
@@ -2260,6 +2320,13 @@ impl Runtime {
         if !app.space.room(start, start + len, 1) {
             return Done(ENOMEM);
         }
+        // A mapping placed over a shared file mapping ends that one: its
+        // bytes go to the file first.
+        #[cfg(target_arch = "aarch64")]
+        if fixed && flags & MAP_FIXED_NOREPLACE == 0 {
+            self.sync_shared(i, start, start + len, true);
+        }
+        let app = self.apps[i].as_mut().unwrap();
         if fixed {
             app.space.remove(&mut self.k, &mut self.pool, start, start + len);
         }
@@ -2281,26 +2348,9 @@ impl Runtime {
         }
         if flags & MAP_ANONYMOUS == 0 {
             let Some(f) = self.file(i, fd) else { return Done(EBADF) };
-            let gpu_shm = match &f.borrow().kind {
-                Kind::Gpu(client) => client.borrow().find_bo_by_offset(u64::from(offset)),
-                _ => None,
-            };
-            if let Some((shm, bo_off)) = gpu_shm {
-                let mapped = if bo_off % shm.page != 0 || start % shm.page != 0 {
-                    Err(EINVAL)
-                } else {
-                    let first = bo_off / shm.page;
-                    let count = len.div_ceil(shm.page).min(shm.size().div_ceil(shm.page).saturating_sub(first));
-                    let app = self.apps[i].as_mut().unwrap();
-                    if count == 0 { Ok(()) } else { app.space.map_shm(start, &shm, first, count) }
-                };
-                match mapped {
-                    Ok(()) => return address_answer(start),
-                    Err(e) => {
-                        self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, start, start + len);
-                        return Done(e);
-                    }
-                }
+            if matches!(f.borrow().kind, Kind::Gpu(_)) {
+                self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, start, start + len);
+                return Done(ENODEV);
             }
             let memfd = match &f.borrow().kind {
                 Kind::MemFd { shm, seals } => Some((shm.clone(), *seals.borrow())),
@@ -2426,7 +2476,7 @@ impl Runtime {
     /// system image, or a sealed bundle's file): the object kept for it (an
     /// app maps it, or one did: memory.rs pagein.rs `object`), else a new
     /// one. None for any other file (its mapping is read in at mmap, as before).
-    fn file_object(&self, path: &str) -> Option<Rc<super::memory::FileObj>> {
+    pub(super) fn file_object(&self, path: &str) -> Option<Rc<super::memory::FileObj>> {
         use super::memory::{pagein, Source};
         let local = self.fs.local();
         if !local.is_immutable_code(path) {
@@ -2510,12 +2560,6 @@ impl Runtime {
             return Done(EINVAL);
         }
         let (Some(ol), Some(nl)) = (round_up(old_len, 4096), round_up(new_len, 4096)) else { return Done(EINVAL) };
-        // A shared file mapping that is resized is written back and followed
-        // no further: map the file again for the new range to be the file's.
-        #[cfg(target_arch = "aarch64")]
-        if self.apps[i].as_ref().is_some_and(|a| a.shared_files.iter().any(|m| m.map.start < old.saturating_add(ol) && old < m.map.end)) {
-            self.sync_shared(i, old, old.saturating_add(ol), true);
-        }
         let app = self.apps[i].as_mut().unwrap();
         let Some(old_end) = old.checked_add(ol) else { return Done(EFAULT) };
         if ol == 0 || !super::vma::permits(&app.space.vmas, old, ol as usize, super::vma::ANY) {
@@ -2532,7 +2576,9 @@ impl Runtime {
                 if !app.space.room(old + nl, old_end, 0) {
                     return Done(ENOMEM);
                 }
-                app.space.remove(&mut self.k, &mut self.pool, old + nl, old_end);
+                #[cfg(target_arch = "aarch64")]
+                self.sync_shared(i, old + nl, old_end, true);
+                self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, old + nl, old_end);
             }
             return address_answer(old);
         }
@@ -2546,7 +2592,9 @@ impl Runtime {
         });
         match grows {
             Some(end) => {
-                app.space.add(old_end, end, prot);
+                #[cfg(target_arch = "aarch64")]
+                self.sync_shared(i, old, old_end, true);
+                self.apps[i].as_mut().unwrap().space.add(old_end, end, prot);
                 address_answer(old)
             }
             None => Done(ENOMEM),
@@ -2572,7 +2620,7 @@ impl Runtime {
         if let Err(e) = self.path_allowed(i, path, false) {
             return e; // policy (manifest.rs): another app's files do not exist
         }
-        if matches!(path, "/dev/dri/renderD128" | "/dev/violet/gpu") {
+        if path == "/dev/violet/gpu" {
             return if super::gpu::present() {
                 self.put_stat(i, fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980 }, buf)
             } else {
@@ -2595,7 +2643,7 @@ impl Runtime {
             // Sockets and pipes say what they are, as on Linux: a helper that
             // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
             // checks S_ISSOCK.
-            Kind::Tcp { .. } | Kind::Udp { .. } => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1 }),
+            Kind::Tcp { .. } | Kind::Udp { .. } | Kind::Seqpacket(_) => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1 }),
             Kind::Pipe { .. } => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: fd as u64 + 1 }),
             _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1 }),
         };
@@ -3079,6 +3127,9 @@ impl Runtime {
     fn kill_app(&mut self, i: usize, sig: u32, core: bool) {
         let Some(app) = self.apps[i].as_mut() else { return };
         crate::log!("{} (pid {}) killed by signal {}", app.name, app.pid, sig);
+        if core {
+            self.incidents.note(super::sysui::Incident::for_signal(sig), None);
+        }
         app.exit_code = Some(128 + sig as i32);
         app.sig.term = signal::signaled(sig, core);
         self.reap(i);
@@ -3249,10 +3300,10 @@ impl Runtime {
 
     /// Whether a thread waiting in `w` may be interrupted (not one whose work
     /// is done or that must not run yet: a present, a Shield freeze, a
-    /// connect under way, a vfork parent).
+    /// connect under way, a vfork parent, a GPU draw, which must not be made twice).
     fn interruptible(&self, i: usize, slot: usize, w: &Wait) -> bool {
         let vfork_parent = self.apps[i].as_ref().is_some_and(|a| matches!(a.threads[slot].sig.waiting, signal::WaitFor::Vfork { .. }));
-        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::File { .. } | Wait::Page | Wait::Yield)
+        !vfork_parent && !w.on_gpu() && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::File { .. } | Wait::Page | Wait::Yield)
     }
 
     /// Resume a stopped thread at `ctx`, through the handler of the next
@@ -4087,8 +4138,13 @@ impl Runtime {
             cwd: p.cwd.clone(),
             events: Default::default(),
             surface: None,
+            gpu_has_frame: false,
             exit_code: None,
             digest: p.digest,
+            diagnostic: match p.diagnostic {
+                super::sysui::incident::Program::Python { digest, .. } => super::sysui::incident::Program::Python { line: 0, digest },
+                native => native,
+            },
             new_hash: p.new_hash,
             owner: p.owner.clone(),
             frozen: None,
@@ -4493,6 +4549,7 @@ impl Runtime {
         if args.is_empty() {
             args.push(program.clone());
         }
+        let original_digest = digest;
         let mut digest = digest;
         let mut new_hash = new_hash;
         if program != path {
@@ -4519,6 +4576,8 @@ impl Runtime {
                 digest = self.fs.contents(&program).map_or(digest, super::sentinel::sha256);
             }
         }
+        let diagnostic = |text| super::sysui::incident::Program::identify(
+            text, program == path, program == "/bin/python3", (via.is_none() && digest == original_digest).then_some(digest));
         let owned_exec: Option<Vec<u8>> = if program == path && owned_first.is_some() {
             owned_first
         } else if self.fs.contents(&program).is_some() {
@@ -4604,6 +4663,7 @@ impl Runtime {
             (sig.actions, sig.children, sig.pending) = (v.actions, v.children, v.pending);
             sig.exec_reset();
             let mut app = self.child_app(i, v.pid, space, cnode, sig);
+            app.diagnostic = diagnostic(loaded.text);
             (app.name, app.path, app.fds, app.cwd, app.digest, app.new_hash, app.owner) = (name, path, fds, v.cwd, digest, new_hash, owner);
             self.apps[j] = Some(app);
             self.exec_start(j, v.pid, loaded, blocked, pending, &program);
@@ -4625,6 +4685,12 @@ impl Runtime {
         // Its memory goes: what it wrote into shared file mappings is the files'.
         #[cfg(target_arch = "aarch64")]
         self.sync_shared(i, 0, Va::MAX, true);
+        // exec replaces the image without reaping its slot. Retire the old
+        // graphics lease even if a descriptor survives close-on-exec.
+        super::gpu::close_owner(i);
+        if !self.focused || !self.foreground.is_some_and(|f| self.root(f) == self.root(i)) {
+            super::gpu::suspend_owner(i);
+        }
         let mut app = self.retire(i);
         let pid = app.pid;
         self.app_api.remove(pid);
@@ -4634,6 +4700,7 @@ impl Runtime {
                 (app.space, app.cnode, app.threads) = (space, cnode, Vec::new());
                 Self::close_on_exec(&mut app.fds, &app.sig.cloexec);
                 app.sig.exec_reset();
+                app.diagnostic = diagnostic(loaded.text);
                 (app.name, app.path, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, digest, new_hash, owner, None);
                 self.apps[i] = Some(app);
                 self.exec_start(i, pid, loaded, blocked, pending, &program);
@@ -4725,8 +4792,11 @@ impl super::mapsync::Store for StoredFiles {
     fn read(&mut self, handle: u64, at: u64, len: usize) -> Option<Vec<u8>> {
         super::data::hread(handle, at, len).ok()
     }
-    fn write(&mut self, handle: u64, at: u64, data: &[u8]) -> bool {
-        self.wrote = true;
-        super::data::hwrite(handle, at, false, data, self.now).is_ok_and(|w| w.count == data.len())
+    fn write(&mut self, handle: u64, at: u64, data: &[u8]) -> usize {
+        let count = super::data::hwrite(handle, at, false, data, self.now).map_or(0, |w| w.count);
+        if count > 0 {
+            self.wrote = true;
+        }
+        count
     }
 }

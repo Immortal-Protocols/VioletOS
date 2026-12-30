@@ -4,7 +4,7 @@ ORDER = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps"
          "arcade", "chess", "meld", "health", "pixels",
          "violet-repos", "store", "settings", "community", "ladybird", "missions"]
 STUDIO_ORDER = [
-    "missions", "store", "violet-repos", "arcade", "settings", "locomo", "music",
+    "missions", "store", "osstore", "violet-repos", "arcade", "settings", "locomo", "music",
     "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
     "myviolet", "maps", "chess", "meld", "hypernova", "moonlander", "pixels",
     "community", "ladybird",
@@ -14,12 +14,12 @@ STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
 ON_HOME = {
     "music", "locomo", "recorder", "calculator", "compass", "notes",
     "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
-    "violet-repos", "settings", "missions", "abi64", "sounds",
+    "violet-repos", "settings", "missions", "violet3d", "abi64", "sounds",
 }
 STUDIO_ON_HOME = {
     "missions", "music", "locomo", "recorder", "calculator", "compass", "notes",
-    "faceplate-notes", "arcade", "health", "store", "violet-repos", "settings",
-    "myviolet", "bitchat", "abi64", "sounds",
+    "faceplate-notes", "arcade", "health", "store", "osstore", "violet-repos", "settings",
+    "myviolet", "bitchat", "violet3d", "abi64", "sounds",
 }
 GAMES = {"chess", "meld", "hypernova", "moonlander", "orbit", "stack", "bastion", "skybreak", "violetcity"}
 
@@ -195,9 +195,14 @@ def open_icon(name):
     x, y = HOME_ICONS[name]
     # Setup::needed_for returns Ready in QEMU. Stay within the grid's
     # own scroll range even when an optional agent key adds more room.
-    wanted = min(HOME_SCROLL_LIMIT, max(0, y - 800))
+    # A tile within one row of center is fully visible. A short drag just
+    # to center it can leave Home coasting and consume the following tap.
+    wanted = _home_scroll
+    if abs(y - _home_scroll - 800) > 340:
+        wanted = min(HOME_SCROLL_LIMIT, max(0, y - 800))
     # Home's Scroller::moved absorbs gesture::SLOP (10 logical = 20 output px) before scrolling.
     SLOP_PX = 20
+    before_scroll = _home_scroll
     while abs(wanted - _home_scroll) >= 20:
         step = max(-480, min(480, wanted - _home_scroll))
         if step > 0:
@@ -205,6 +210,11 @@ def open_icon(name):
         else:
             _drag(400, 400 + (-step + SLOP_PX))
         _home_scroll += step
+    if _home_scroll != before_scroll:
+        # A tap during the last drag's coast stops the list without opening
+        # the tile. Allow the animation to finish, including cold app warmup.
+        import time as _t
+        _t.sleep(.65)
     _home_shown_seen = home_shown()
     _home_opened_app = True
     tap(x, y - _home_scroll)

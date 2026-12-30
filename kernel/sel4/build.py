@@ -10,6 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/"tools"))
+import violet_symbols as symbols
 import violet_toolchain as tc
 PORT = ROOT / "platform/sel4"
 BUILD = ROOT / "build/sel4"
@@ -170,7 +171,7 @@ def build_target(target,out):
     delta.enforce_tree(src,BUILD/"downloads"/(KERNEL[0]+".tar.gz"),derived)
     kernel=out/"kernel"
     run(cmake or "cmake","-GNinja","-S",src,"-B",kernel,"-DCMAKE_TOOLCHAIN_FILE="+str(src/"llvm.cmake"),
-        "-DTRIPLE=arm-none-eabi","-DPYTHON3="+str(py),"-DKernelPlatform=ellis",
+        symbols.kernel_flags(src),"-DTRIPLE=arm-none-eabi","-DPYTHON3="+str(py),"-DKernelPlatform=ellis",
         "-DVioletQemuBoard="+("ON" if target=="qemu" else "OFF"),"-DKernelSel4Arch=aarch32","-DKernelIsMCS="+("ON" if os.environ.get("VIOLET_MCS")=="1" else "OFF"),"-DKernelPrinting=OFF",
         "-DKernelDebugBuild=OFF","-DKernelVerificationBuild=OFF","-DKernelArmExportVCNTUser=ON",
         # MCS (VIOLET_MCS=1): scheduling contexts give the app in front a budget

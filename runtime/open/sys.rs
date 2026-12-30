@@ -36,6 +36,12 @@ extern "C" {
     fn open_irq_ack(handler: u32) -> i32;
     fn open_wait(notification: u32) -> u32;
     fn open_poll(notification: u32) -> u32;
+    fn open_build_epoch() -> u64;
+}
+
+/// Seconds since 1970 when this image was built.
+pub fn build_epoch() -> u64 {
+    unsafe { open_build_epoch() }
 }
 
 /// The timer the supervisor wires to a notification bound to this thread
@@ -50,7 +56,9 @@ pub const TIMER_BADGE: u32 = 1 << 27;
 pub const TOUCH_BADGE: u32 = 1 << 26;
 /// The badge Touch signals on QEMU VSHM command/bulk doorbells (0xA5).
 pub const SHM_BADGE: u32 = 1 << 25;
-pub const NOTIFY_BADGES: u32 = TIMER_BADGE | TOUCH_BADGE | SHM_BADGE;
+/// The badge the GPU service signals with when a mesh draw retired or failed (gpu.rs `collect`).
+pub const GPU_BADGE: u32 = 1 << 24;
+pub const NOTIFY_BADGES: u32 = TIMER_BADGE | TOUCH_BADGE | SHM_BADGE | GPU_BADGE;
 /// Above the 100 every process runs at, while the timer works: the Open
 /// Runtime then sleeps between events and wakes ahead of polling services.
 pub const EVENT_PRIORITY: u32 = 150;
@@ -131,10 +139,14 @@ pub fn timer_disarm() {
 /// timer: only it wakes this wait, app calls stay queued), so a Runtime
 /// worker can finish a request. Without the timer, yield.
 pub fn pause() {
+    pause_us(500)
+}
+/// The same for so many microseconds.
+pub fn pause_us(us: u32) {
     if !timer_ready() {
         return yield_now();
     }
-    timer_arm(500_000);
+    timer_arm(u64::from(us) * 1000);
     unsafe { open_wait(SLOT_WAKE) };
     timer_disarm();
 }
@@ -207,7 +219,11 @@ pub use pages::*;
 /// showing it as the display engine's layer. This process does not map
 /// scanout.
 pub const FRAMEBUFFER: usize = 0x0800_0000;
-pub const FRAMEBUFFER1: usize = 0x0880_0000;
+/// The Moto G Play 2024 has three, in the same 16 MiB (supervisor.c `open_surface`).
+pub const FRAMEBUFFER1: usize = if cfg!(fogona_board) { 0x0860_0000 } else { 0x0880_0000 };
+pub const FRAMEBUFFER2: usize = 0x08b0_0000;
+/// Where a surface begins in its first page (services/display/process.rs `OPEN_SURFACE`).
+pub const SURFACE_START: usize = if cfg!(fogona_board) { 1536 } else { 0 };
 pub const LOG_PAGE: usize = 0x0900_0000;
 /// The 64 KiB window shared with Storage (data.rs): AArch32 only. On
 /// AArch64 the file bridge (services/files) maps it, not this process, and
@@ -362,10 +378,16 @@ pub fn tier_foreground() -> Tier {
 /// (10 Dec: Home's Edit mode drew a frame every 25 ms on its one core while the two big cores beside
 /// it stood idle) thread `slot` of an app in `tier`: the app in front's first thread on its core, its
 /// other threads on the big cores of its family (cores.rs `family`), so work it splits runs side by side.
+/// With fewer cores all of them share the one of the app in front (the emulator, the Moto G Pure): there its first thread, which draws and
+/// takes the touches, goes before the others by one step, and they have what it leaves: a list that is read or a download that is unpacked
+/// beside it does not hold a frame up. (Only with budgets: without them they would be under the apps behind.)
 pub fn tier_thread(tier: Tier, slot: usize) -> Tier {
     let front = super::cores::front(cores());
-    if slot == 0 || tier.core != front || cores() < 8 {
+    if slot == 0 || tier.core != front {
         return tier;
+    }
+    if cores() < 8 {
+        return if mcs() { Tier { priority: tier.priority - 1, ..tier } } else { tier };
     }
     Tier { core: super::cores::family(slot - 1, cores()), ..tier }
 }
@@ -515,7 +537,7 @@ pub use calls::{reply, send, set_result, show, wide, widened};
 #[cfg(target_arch = "aarch64")]
 mod calls {
     use super::{receive64, reply64, send64, Received, SLOT_FAULT_EP};
-    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
 
     const WORDS: usize = 16;
     #[derive(Clone, Copy)]
@@ -529,11 +551,22 @@ mod calls {
     const NONE: Call = Call { syscall: true, wide: [0; WORDS], shown: [0; WORDS], result: None };
     // One thread serves every fault, and no caller keeps a reference.
     static mut CURRENT: Call = NONE;
-    static mut SAVED: BTreeMap<u32, Call> = BTreeMap::new();
+    /// The calls whose threads wait, by the slot of their saved reply. One row
+    /// per waiting thread, so a look through the slots is quick.
+    struct Saved {
+        slots: Vec<u32>,
+        calls: Vec<Call>,
+    }
+    impl Saved {
+        fn find(&self, slot: u32) -> Option<usize> {
+            self.slots.iter().position(|&s| s == slot)
+        }
+    }
+    static mut SAVED: Saved = Saved { slots: Vec::new(), calls: Vec::new() };
     fn current() -> &'static mut Call {
         unsafe { &mut *core::ptr::addr_of_mut!(CURRENT) }
     }
-    fn saved() -> &'static mut BTreeMap<u32, Call> {
+    fn saved() -> &'static mut Saved {
         unsafe { &mut *core::ptr::addr_of_mut!(SAVED) }
     }
 
@@ -561,7 +594,14 @@ mod calls {
         current().result = Some((low, whole));
     }
     pub fn keep(slot: u32) {
-        saved().insert(slot, *current());
+        let s = saved();
+        match s.find(slot) {
+            Some(i) => s.calls[i] = *current(),
+            None => {
+                s.slots.push(slot);
+                s.calls.push(*current());
+            }
+        }
     }
     fn widen(call: &Call, mrs: &[u32], out: &mut [u64; WORDS]) -> usize {
         super::super::arch::enter64::widen(call.syscall, &call.wide, &call.shown, mrs, call.result, out)
@@ -575,7 +615,7 @@ mod calls {
     /// saved reply `cap` (None: the call being served), without sending it.
     pub fn widened(cap: Option<u32>, mrs: &[u32]) -> [u64; WORDS] {
         let call = match cap {
-            Some(c) => saved().get(&c).copied().unwrap_or(NONE),
+            Some(c) => saved().find(c).map_or(NONE, |i| saved().calls[i]),
             None => *current(),
         };
         let mut out = [0u64; WORDS];
@@ -583,7 +623,11 @@ mod calls {
         out
     }
     pub fn send(cap: u32, mrs: &[u32]) {
-        let call = saved().remove(&cap).unwrap_or(NONE);
+        let s = saved();
+        let call = s.find(cap).map_or(NONE, |i| {
+            s.slots.swap_remove(i);
+            s.calls.swap_remove(i)
+        });
         let mut out = [0u64; WORDS];
         let n = widen(&call, mrs, &mut out);
         send64(cap, &out[..n]);
@@ -697,6 +741,8 @@ pub fn entropy_boot() -> super::entropy::Drbg {
 
 /// CLOCK_MONOTONIC. AArch64 apps' vDSO computes the same from the same
 /// counter and frequency (arch/vdso64.rs `ns`), without a system call.
+/// Called, not inlined: 18 instructions at about 160 places.
+#[inline(never)]
 pub fn now_ns() -> u64 {
     super::arch::vdso64::ns(counter(), counter_hz())
 }

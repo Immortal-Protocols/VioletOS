@@ -20,6 +20,17 @@ fn weather() -> Option<App> {
 const ENOENT: i32 = -2;
 const EACCES: i32 = -13;
 
+/// Storage's answers are looked for soon: a file's name and its first bytes are there within a few tenths of a millisecond. One that takes
+/// longer is looked for once a millisecond, as ever.
+#[test]
+fn an_answer_of_storage_is_looked_for_soon() {
+    use crate::filebridge::bridge::data::patience;
+    let by = |looks: u32| (0..looks).map(patience).sum::<u32>();
+    assert!(by(2) <= 100 && by(4) <= 200, "{} {}", by(2), by(4));
+    assert!((14..40).all(|n| patience(n) == 1000) && by(14) < 2000);
+    assert!((1..40).all(|n| patience(n) >= patience(n - 1)));
+}
+
 #[test]
 fn factory_code_is_visible_only_to_the_image_agent_after_a_restart() {
     for path in ["/data/.publish-code", "/data/.publish-key"] {
@@ -92,6 +103,36 @@ fn an_apps_calls_reach_only_its_own_view() {
     }
     // A request with an owner that can own nothing reaches no file.
     assert_eq!(ask("/", "/data/notes"), ENOENT);
+}
+
+#[test]
+fn notes_publishes_titles_across_a_restart_without_sharing_snapshots() {
+    let image = |owner: &str, manifest: &str| Some(App { owner: owner.into(), origin: 0, manifest: manifest.into() });
+    let (mut rt, bridge) = fb::phone(vec![
+        image("notes", include_str!("../../../apps/open/notes/manifest.txt")),
+        image("home", include_str!("../../../apps/open/home/manifest.txt")),
+        weather(),
+    ]);
+    let index = "/data/violet-note-titles";
+    let stage = "/data/violet-note-titles.new";
+    let snapshot = "/data/notes.faceplate.0";
+    let notes = rt.who(0, index);
+    assert!(rt.fs.create_as(&notes, snapshot, true, true, 1));
+    assert!(rt.fs.write_as(&notes, snapshot, 0, false, b"private", 1).is_ok());
+    // The volume only allows atomic rename within one storage owner.
+    for data in [b"old", b"new"] {
+        assert!(rt.fs.create_as(&notes, stage, true, true, 2));
+        assert!(rt.fs.write_as(&notes, stage, 0, false, data, 2).is_ok());
+        assert_eq!(rt.fs.rename_as(&notes, stage, index), Ok(()));
+    }
+    assert!(fb::data::sync(&mut rt.fs));
+    fb::restart(&bridge, &mut rt);
+    let home = rt.who(1, index);
+    assert_eq!(rt.fs.read_at_as(&home, index, 0, 64).as_deref(), Some(&b"new"[..]));
+    assert!(rt.fs.read_at_as(&home, snapshot, 0, 64).is_none());
+    assert!(!rt.fs.create_as(&home, stage, true, true, 3));
+    let other = rt.who(2, index);
+    assert!(rt.fs.read_at_as(&other, index, 0, 64).is_none());
 }
 
 #[test]
@@ -208,7 +249,7 @@ fn the_bridge_relays_only_what_the_runtime_still_asks_of_storage() {
     assert_eq!(port.call(&vfs::Req { op: vfs::DISK_INFO, ..Default::default() }, b"", &[]).status, 0);
     // A request for /data's files, or one with a path or an app named, is
     // not relayed: those are reached through the bridge's own requests only.
-    for (op, path) in [(vfs::LIST, &b""[..]), (vfs::READ, b"notes"), (vfs::PUT, b"notes"), (vfs::REMOVE, b".grants"), (vfs::SETPIN, b""), (vfs::DISK_INFO, b"x")] {
+    for (op, path) in [(vfs::LIST, &b""[..]), (vfs::READ, b"notes"), (vfs::PUT, b"notes"), (vfs::REMOVE, b".grants"), (vfs::SETPIN, b""), (vfs::DISK_INFO, b"x"), (vfs::STATFS, b"weather")] {
         assert_eq!(port.call(&vfs::Req { op, ..Default::default() }, path, &[]).status, proto::EINVAL, "op {op}");
     }
     // Sectors: never with the filesystem's bit, never another op.
@@ -216,6 +257,28 @@ fn the_bridge_relays_only_what_the_runtime_still_asks_of_storage() {
     assert_eq!(fb::data::app_call(7, 0, 0).op, crate::protocol::OFFLINE);
     let refused = b.borrow().server.refused;
     assert!(refused >= 8, "{refused}");
+}
+
+/// Settings › Storage: the volume's own counts, whatever mount the bridge
+/// and Storage are at (writeback.rs `volume_room`), and nothing of a single app's.
+#[test]
+fn how_much_of_data_is_free_is_storages_own_count() {
+    let (mut rt, b) = fb::phone(vec![notes()]);
+    let room = || fb::data::writeback::volume_room(&mut fb::data::Storage(0));
+    let (all, before) = room().expect("the volume is open");
+    assert!(all % 4096 == 0 && before < all && all as usize <= crate::storage::SECTORS * 512, "{before} of {all}");
+    let me = rt.who(0, "/data/notes");
+    assert!(rt.fs.create_as(&me, "/data/notes", true, true, 5));
+    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, false, &[7; 60_000], 5).map(|w| w.end), Ok(60_000));
+    assert!(fb::data::sync(&mut rt.fs));
+    let after = room().unwrap();
+    assert!(after.0 == all && (60_000..100_000).contains(&(before - after.1)), "{before} -> {}", after.1);
+    // Storage mounted the volume again (another epoch): asked again, it says the same.
+    fb::power_cut(&b, &mut rt);
+    assert_eq!(room(), Some(after));
+    assert_eq!(rt.fs.unlink_as(&rt.who(0, "/data/notes"), "/data/notes", false), Ok(()));
+    assert!(fb::data::sync(&mut rt.fs));
+    assert!(room().unwrap().1 > after.1);
 }
 
 /// A page-in's read of the app extent that neither side waits for
@@ -635,8 +698,8 @@ impl fb::mapsync::Store for Stored {
     fn read(&mut self, h: u64, at: u64, len: usize) -> Option<Vec<u8>> {
         fb::data::hread(h, at, len).ok()
     }
-    fn write(&mut self, h: u64, at: u64, data: &[u8]) -> bool {
-        fb::data::hwrite(h, at, false, data, 9).is_ok_and(|w| w.count == data.len())
+    fn write(&mut self, h: u64, at: u64, data: &[u8]) -> usize {
+        fb::data::hwrite(h, at, false, data, 9).map_or(0, |w| w.count)
     }
 }
 
@@ -923,4 +986,200 @@ fn twin_storage_boundary_tracks_home_layout_and_settings() {
     assert!(rt.fs.replace("/data/.twin-gen", b"42\n", 3));
     assert!(!rt.fs.take_twin_dirty());
     assert!(!rt.fs.take_settings_dirty());
+}
+
+#[test]
+fn failed_mapsync_write_leaves_peer_mappings_unchanged() {
+    use fb::mapsync::{sync, Map, Mem, Store};
+    struct FailingStore(Vec<u8>);
+    impl Store for FailingStore {
+        fn size(&mut self, _: u64) -> u64 { self.0.len() as u64 }
+        fn read(&mut self, _: u64, at: u64, n: usize) -> Option<Vec<u8>> {
+            let a = at as usize;
+            Some(self.0[a..self.0.len().min(a + n)].to_vec())
+        }
+        fn write(&mut self, _: u64, _: u64, _: &[u8]) -> usize { 0 }
+    }
+    let mut mem = Memory::default();
+    let m = Map { start: 0x10000, end: 0x11000, offset: 0, handle: 1, ino: 1, writes: true };
+    for k in 0..4096 {
+        mem.0.insert((0, 0x10000 + k), b'a');
+        mem.0.insert((1, 0x10000 + k), b'a');
+    }
+    let maps = vec![(0, m), (1, m)];
+    let mut store = FailingStore(vec![b'a'; 4096]);
+    mem.poke(0, 0x10000, b"FAIL");
+    assert!(!sync(&maps, 0, 0x10000, 0x11000, 4096, &mut mem, &mut store));
+    assert_eq!(mem.read(1, 0x10000, 4).as_deref(), Some(&b"aaaa"[..]));
+}
+
+#[test]
+fn files_tick_drops_dead_process_multi_piece_write() {
+    let (rt, _b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE | proto::OPEN_EMPTY;
+    let Ok(fb::data::Opened::Stored(h, _)) = fb::data::open(&me, "/data/notes.dead", rw, 1) else { panic!("open") };
+    let piece = proto::DATA_MAX;
+    let id = fb::data::submit(9, fb::data::Job::Write { h, at: 0, append: false, data: vec![1; piece + 4096], done: 0, end: 0, now: 1 });
+    fb::data::files_tick(|_| true);
+    fb::data::flush(&mut fb::Files::new(&[]));
+    assert!(fb::data::finished(id).is_none());
+    for _ in 0..10 {
+        fb::data::files_tick(|pid| pid != 9);
+        fb::data::flush(&mut fb::Files::new(&[]));
+        if !fb::data::files_busy() {
+            break;
+        }
+    }
+    assert!(!fb::data::files_busy());
+    assert_eq!(fb::data::hstat(h).map(|s| s.size), Some(piece as u64));
+    fb::data::hclose(h);
+}
+
+#[test]
+fn files_tick_keeps_concurrent_append_writes_intact() {
+    let (rt, _b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE | proto::OPEN_EMPTY;
+    let Ok(fb::data::Opened::Stored(a, _)) = fb::data::open(&me, "/data/notes.append", rw, 1) else { panic!("open") };
+    let Ok(fb::data::Opened::Stored(b, _)) = fb::data::open(&me, "/data/notes.append", proto::OPEN_READ | proto::OPEN_WRITE, 1) else { panic!("open") };
+    let first = vec![0xaa; 100_000];
+    let second = vec![0xbb; 10_000];
+    let j1 = fb::data::submit(1, fb::data::Job::Write { h: a, at: 0, append: true, data: first.clone(), done: 0, end: 0, now: 2 });
+    let j2 = fb::data::submit(2, fb::data::Job::Write { h: b, at: 0, append: true, data: second.clone(), done: 0, end: 0, now: 2 });
+    for _ in 0..100 {
+        fb::data::files_tick(|_| true);
+        fb::data::flush(&mut fb::Files::new(&[]));
+        if !fb::data::files_busy() {
+            break;
+        }
+    }
+    assert!(fb::data::finished(j1).is_some_and(|r| r.is_ok()));
+    assert!(fb::data::finished(j2).is_some_and(|r| r.is_ok()));
+    let got = fb::data::hread(a, 0, first.len() + second.len()).unwrap();
+    assert_eq!(got.len(), first.len() + second.len());
+    assert!(got[..first.len()].iter().all(|&x| x == 0xaa));
+    assert!(got[first.len()..].iter().all(|&x| x == 0xbb));
+    fb::data::hclose(a);
+    fb::data::hclose(b);
+}
+
+#[test]
+fn files_tick_keeps_append_contiguous_across_intervening_resize() {
+    let (rt, _b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE | proto::OPEN_EMPTY;
+    let Ok(fb::data::Opened::Stored(a, _)) = fb::data::open(&me, "/data/notes.resize", rw, 1) else { panic!("open") };
+    let Ok(fb::data::Opened::Stored(b, _)) = fb::data::open(&me, "/data/notes.resize", proto::OPEN_READ | proto::OPEN_WRITE, 1) else { panic!("open") };
+    let prefix = 4096usize;
+    fb::data::hwrite(a, 0, false, &vec![0x11; prefix], 1).unwrap();
+    let payload = vec![0xaa; proto::DATA_MAX + 4096];
+    let j = fb::data::submit(1, fb::data::Job::Write { h: a, at: 0, append: true, data: payload.clone(), done: 0, end: 0, now: 2 });
+    fb::data::files_tick(|_| true);
+    fb::data::flush(&mut fb::Files::new(&[]));
+    fb::data::hresize(b, (prefix + proto::DATA_MAX + 8192) as u64, 3).unwrap();
+    for _ in 0..100 {
+        fb::data::files_tick(|_| true);
+        fb::data::flush(&mut fb::Files::new(&[]));
+        if !fb::data::files_busy() {
+            break;
+        }
+    }
+    let Some(Ok(fb::data::Job::Write { done, end, .. })) = fb::data::finished(j) else { panic!("append finished") };
+    assert_eq!(done, payload.len());
+    assert_eq!(end, (prefix + payload.len()) as u64);
+    let got = fb::data::hread(a, 0, prefix + proto::DATA_MAX + 8192).unwrap();
+    assert!(got[..prefix].iter().all(|&x| x == 0x11));
+    assert!(got[prefix..prefix + payload.len()].iter().all(|&x| x == 0xaa));
+    assert!(got[prefix + payload.len()..].iter().all(|&x| x == 0x00));
+    fb::data::hclose(a);
+    fb::data::hclose(b);
+}
+
+#[test]
+fn saved_root_listing_stays_sorted_and_scoped_after_repeated_restarts() {
+    let (mut rt, bridge) = fb::phone_with(32_768, vec![notes(), weather()]);
+    // Mix persisted app names and system names, in reverse insertion order.
+    // Enough entries to use the sort that exceeded Files' 8 KiB stack on SHS5.
+    for i in (0..24).rev() {
+        assert!(rt.fs.replace(&format!("/data/notes.{i:03}"), b"n", 1));
+        assert!(rt.fs.replace(&format!("/data/weather.{i:03}"), b"w", 1));
+    }
+    for i in (0..8).rev() {
+        assert!(rt.fs.replace(&format!("/data/.system{i:03}"), b"s", 1));
+    }
+    assert!(fb::data::sync(&mut rt.fs));
+    for _ in 0..5 {
+        fb::restart(&bridge, &mut rt);
+        let mine = rt.who(0, "/data");
+        let expected: Vec<_> = (0..24).map(|i| (format!("notes.{i:03}"), false)).collect();
+        for _ in 0..12 {
+            assert_eq!(rt.fs.list_as(&mine, "/data"), expected);
+            let all = rt.fs.list_as(&Who::RUNTIME, "/data");
+            assert_eq!(all.len(), 56);
+            assert!(all.windows(2).all(|p| p[0] <= p[1]));
+            assert_eq!(bridge.borrow().server.starts, 1, "listing must not restart Files");
+        }
+    }
+}
+
+#[test]
+fn partial_mapsync_write_preserves_accepted_bytes_across_peer_sync() {
+    use fb::mapsync::{sync, Mem, Store};
+    const LEN: usize = 56 << 10;
+    const ACCEPTED: usize = 36_864;
+
+    struct ShortWriteStore {
+        cap: usize,
+    }
+    impl Store for ShortWriteStore {
+        fn size(&mut self, h: u64) -> u64 { Stored.size(h) }
+        fn read(&mut self, h: u64, at: u64, len: usize) -> Option<Vec<u8>> { Stored.read(h, at, len) }
+        fn write(&mut self, h: u64, at: u64, data: &[u8]) -> usize {
+            let take = data.len().min(self.cap);
+            if take == 0 {
+                return 0;
+            }
+            let wrote = fb::data::hwrite(h, at, false, &data[..take], 9).map_or(0, |w| w.count);
+            self.cap -= wrote;
+            wrote
+        }
+    }
+
+    let (mut rt, b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE;
+    let Ok(fb::data::Opened::Stored(h0, _)) = fb::data::open(&me, "/data/notes.partial", rw, 1) else {
+        panic!("open");
+    };
+    assert_eq!(fb::data::hwrite(h0, 0, false, &vec![0x11u8; LEN], 1).unwrap().count, LEN);
+    let Ok(fb::data::Opened::Stored(h1, _)) = fb::data::open(&me, "/data/notes.partial", rw, 2) else {
+        panic!("open peer");
+    };
+
+    let mut mem = Memory::default();
+    let maps = vec![
+        mem.map(0, 0x10000, LEN as u64, h0, 0),
+        mem.map(1, 0x20000, LEN as u64, h1, 0),
+    ];
+    mem.poke(0, 0x10000, &vec![0x22u8; LEN]);
+
+    let mut partial = ShortWriteStore { cap: ACCEPTED };
+    assert!(!sync(&maps, 0, 0, u64::MAX, LEN, &mut mem, &mut partial));
+    let peer = mem.read(1, 0x20000, LEN).unwrap();
+    assert!(peer[..ACCEPTED].iter().all(|&b| b == 0x22));
+    assert!(peer[ACCEPTED..].iter().all(|&b| b == 0x11));
+
+    // Syncing the untouched peer view and remounting must preserve the accepted prefix.
+    assert!(sync(&maps, 1, 0, u64::MAX, LEN, &mut mem, &mut Stored));
+    fb::data::hclose(h0);
+    fb::data::hclose(h1);
+    assert!(fb::data::sync(&mut rt.fs));
+    fb::restart(&b, &mut rt);
+
+    let me = rt.who(0, "/data/notes");
+    let stored = rt.fs.read_at_as(&me, "/data/notes.partial", 0, LEN).unwrap();
+    assert_eq!(stored.len(), LEN);
+    assert!(stored[..ACCEPTED].iter().all(|&b| b == 0x22));
+    assert!(stored[ACCEPTED..].iter().all(|&b| b == 0x11));
 }

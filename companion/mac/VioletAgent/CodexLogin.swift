@@ -100,6 +100,12 @@ final class ChatGPTSignIn {
     private var nextID = 1
     private var pending: [Int: ([String: Any]?, String?) -> Void] = [:]
     private var loginID: String?
+    // Keep the OAuth URL only for this active browser handoff. Never persist or log it.
+    private var browserURL: URL?
+    func reopenBrowser() -> Bool {
+        guard active, let browserURL else { return false }
+        return openBrowser(browserURL)
+    }
     private var completion: ((Outcome) -> Void)?
     private var deadline: DispatchWorkItem?
 
@@ -165,6 +171,7 @@ final class ChatGPTSignIn {
     private func end(_ outcome: Outcome) {
         guard active else { return }
         guard let id = loginID, let p = process else { return finish(outcome) }
+        browserURL = nil
         loginID = nil
         process = nil
         call("account/login/cancel", ["loginId": id]) { _, _ in if p.isRunning { p.terminate() } }
@@ -184,6 +191,7 @@ final class ChatGPTSignIn {
             }
             self.loginID = id
             guard self.openBrowser(url) else { return self.end(.failed(Failure.browser)) }
+            self.browserURL = url
             self.onBrowserOpened()
         }
     }
@@ -191,6 +199,7 @@ final class ChatGPTSignIn {
     private func loginCompleted(_ p: [String: Any]) {
         guard let ours = loginID else { return }
         if let id = p["loginId"] as? String, id != ours { return }
+        browserURL = nil
         loginID = nil
         guard p["success"] as? Bool == true else {
             let error = (p["error"] as? String ?? "").lowercased()
@@ -209,6 +218,7 @@ final class ChatGPTSignIn {
         self.completion = nil
         deadline?.cancel()
         deadline = nil
+        browserURL = nil
         loginID = nil
         pending = pending.filter { _ in keepPipe }
         if let p = process {

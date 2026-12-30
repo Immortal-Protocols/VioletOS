@@ -12,6 +12,8 @@ struct PhoneMirrorView: View {
     @State private var dragCurrent: CGPoint?
     @State private var tapPulse: (point: CGPoint, id: UUID)?
     @State private var streamLoopID = UUID()
+    /// the phone's screen as last read: taken from the model's mirror, which only this view watches
+    @State private var frame: NSImage?
 
     var body: some View {
         VStack(spacing: 10) {
@@ -21,7 +23,7 @@ struct PhoneMirrorView: View {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .fill(Color(red: 0.08, green: 0.08, blue: 0.09))
 
-                    if let frame = model.activeMirrorFrame {
+                    if let frame {
                         Image(nsImage: frame)
                             .resizable()
                             .interpolation(.high)
@@ -60,17 +62,16 @@ struct PhoneMirrorView: View {
                                 Image(systemName: "lock.iphone")
                                     .font(.system(size: 32, weight: .light))
                                     .foregroundStyle(VioletPalette.amber)
-                                Text(err.contains("not on screen") ? "Phone Screen Asleep or Locked" : "Screen Unavailable")
+                                Text(model.activeMirrorErrorState?.title ?? "Screen Unavailable")
                                     .font(.headline)
                                     .foregroundStyle(.white)
-                                Text(err.contains("not on screen")
-                                     ? "Wake & unlock your Violet screen to mirror and tap live."
-                                     : err)
+                                Text(model.activeMirrorErrorState?.message ?? err)
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.72))
                                     .multilineTextAlignment(.center)
                                     .padding(.horizontal, 20)
                                 Button("Try Again") {
+                                    autoStream = true
                                     Task { await openOrRefresh() }
                                 }
                                 .buttonStyle(VioletEditorialButtonStyle(variant: .primary))
@@ -141,8 +142,8 @@ struct PhoneMirrorView: View {
                 .accessibilityIdentifier("phone_mirror.live_toggle")
             }
 
-            if let err = model.activeMirrorError, model.activeMirrorFrame != nil {
-                Text(err.contains("not on screen") ? "Phone screen asleep/locked — unlock phone to resume live control." : err)
+            if let err = model.activeMirrorError, frame != nil {
+                Text(model.activeMirrorErrorState?.message ?? err)
                     .font(.caption)
                     .foregroundStyle(VioletPalette.vermilion)
                     .lineLimit(2)
@@ -153,6 +154,7 @@ struct PhoneMirrorView: View {
             }
         }
         .environment(\.colorScheme, .light)
+        .onReceive(model.mirror.$frame) { frame = $0 }
         .task(id: "\(targetApp?.name ?? "_screen_")-\(model.online)") {
             await runLoop()
         }
@@ -220,11 +222,15 @@ struct PhoneMirrorView: View {
         guard model.online else { return }
         if let app = targetApp {
             model.activeMirrorError = nil
+            model.activeMirrorErrorState = nil
             model.activeMirrorFrame = nil
             busyAction = true
             await withCheckedContinuation { cont in
                 model.openAppOnPhone(app.name) { _, _, _, _ in
                     busyAction = false
+                    if model.activeMirrorErrorState?.shouldStopAutoRefresh == true {
+                        autoStream = false
+                    }
                     cont.resume()
                 }
             }
@@ -238,6 +244,9 @@ struct PhoneMirrorView: View {
         guard model.online else { return }
         await withCheckedContinuation { cont in
             model.capturePhoneScreen { _, _ in
+                if model.activeMirrorErrorState?.shouldStopAutoRefresh == true {
+                    autoStream = false
+                }
                 cont.resume()
             }
         }

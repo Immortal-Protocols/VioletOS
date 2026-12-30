@@ -202,3 +202,17 @@ fn an_aarch64_program_meets_the_same_policy_through_its_own_numbers() {
     assert_eq!(p.syscall64(63, [0xffff_fff7, u64::from(mic), 4, 0, 0, 0]), i64::from(crate::open::syscall::EBADF));
     assert!(w.running(i));
 }
+
+/// The API level (abi.rs `API_LEVEL`): any app reads it from /dev/violet/sys,
+/// and an app whose manifest asks for a higher one ("min-api:") is not started.
+#[test]
+fn an_app_that_needs_a_newer_system_is_not_started() {
+    use crate::open::abi::API_LEVEL;
+    let newer = format!("min-api: {}\n", API_LEVEL + 1);
+    let mut w = World::boot(Image::new().app("fits", &format!("min-api: {API_LEVEL}\n")).app("plain", "").app("newer", &newer));
+    let fits = w.open_app("fits");
+    assert_eq!(w.app(fits).sys("api"), format!("level={API_LEVEL}"));
+    w.open_app("plain");
+    let refused = w.start("/apps/newer", None).unwrap_err();
+    assert_eq!(refused, format!("/apps/newer needs API level {}; this system has {API_LEVEL}", API_LEVEL + 1));
+}

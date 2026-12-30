@@ -15,7 +15,6 @@ import email.utils
 import html
 import json
 import subprocess
-import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 

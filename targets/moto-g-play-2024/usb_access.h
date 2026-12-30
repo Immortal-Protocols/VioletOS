@@ -26,12 +26,16 @@ enum {
   FG_USB_TAG = 0x55534200u,
   FG_USB_ON = 1u,       /* turned on, and /data is open */
   FG_USB_UNLOCKED = 2u, /* not locked behind a passcode */
-  FG_USB_CLEAR = 4u,    /* no passcode pad and no question on the glass */
+  FG_USB_CLEAR = 4u,    /* Display permits viewing and tapping this screen */
   FG_USB_SETUP = 8u,    /* not set up yet: no passcode, /data open */
 };
 /* The word of the install control page that counts injected touches: the Open
  * Runtime does not take an update agreed to with one (trusted_ui.rs). */
 enum { FG_USB_TOUCHES = 56 };
+/* Test images only: the word after it is the power key as held from the cable,
+ * and request 0x53 is what sets it (wIdx 0), or makes the game's next GPU draw
+ * fail (wIdx 1, gpu_fault.rs). Everybody else's runtime does not read it. */
+enum { FG_USB_KEY = 57, FG_USB_TEST_KEY = 0, FG_USB_TEST_GPU = 1 };
 
 enum fg_usb_answer { FG_USB_REFUSE, FG_USB_HEALTH, FG_USB_YES };
 
@@ -61,7 +65,11 @@ static inline enum fg_usb_answer fg_usb_may(unsigned bmReq, unsigned bReq, unsig
     case 0x5e: case 0x5f: ok = 1; break; /* restart: holding the keys does the same */
     case 0x49: case 0x4a: case 0x4b: ok = on || setup; break; /* installs: the Open Runtime asks again */
     case 0x4e: ok = on; break; /* the audio bench */
+    /* run from the battery for a while (charger.rs OnBattery): what pulling the
+     * cable does, so also while locked, which is how a phone at rest is */
+    case 0x5d: ok = (bits & FG_USB_ON) != 0; break;
     case 0x54: ok = glass; break; /* a touch */
+    case 0x53: ok = on && test; break; /* the power key, a failing draw */
     case 0x56: /* the fingerprint service; 2, 6 and 7 say whose finger opens the phone */
       ok = wVal == 2u || wVal == 6u || wVal == 7u ? on && test
          : on && (wVal == 1u || (wVal >= 3u && wVal <= 5u) || wVal == 8u || wVal == 9u);
@@ -135,7 +143,8 @@ static unsigned fg_usb_lines(unsigned char *dst, unsigned p, unsigned cap, unsig
   X("mark_attempts ", mark_attempts) X("mark_result ", mark_result) X("watchdog_on ", watchdog_on) \
   X("slot_trial ", slot_trial)
 #define FG_USB_HEALTH_BATTERY(X) \
-  X("battery_sample ", battery_sample) X("battery_temp ", battery_temp) X("battery_ma   ", battery_ma)
+  X("battery_sample ", battery_sample) X("battery_temp ", battery_temp) X("battery_ma   ", battery_ma) \
+  X("battery_mah  ", battery_mah) X("on_battery_s ", on_battery_s)
 #define FG_USB_HEALTH_HEAT(X) X("tsens_big_mc   ", tsens_big_mc) X("tsens_little_mc ", tsens_little_mc)
 #define FG_USB_HEALTH_NOW(X) \
   X("reboot_error ", reboot_error) X("wire_stage   ", wire_stage) X("tk_ready     ", tk_ready) \
@@ -147,6 +156,9 @@ static unsigned fg_usb_lines(unsigned char *dst, unsigned p, unsigned cap, unsig
 #define FG_USB_FIELD(key, name) unsigned long name;
 struct fg_usb_health {
   unsigned word, healthy;
+#ifdef FOGONA_GPU_RATE_DIAG
+  unsigned long tsens_gpu_valid, tsens_gpu_mc;
+#endif
   _Bool has_previous, has_previous_usb, has_battery, has_heat;
   /* All six words of the last fault and of the Open Runtime's: in a test image
    * only (else NULL), and told only while Display is silent. */
@@ -164,6 +176,10 @@ static unsigned fg_usb_health_text(unsigned char *dst, unsigned cap, const struc
   FG_USB_HEALTH_SLOT(FG_USB_LINE)
   if (h->has_battery) { FG_USB_HEALTH_BATTERY(FG_USB_LINE) }
   if (h->has_heat) { FG_USB_HEALTH_HEAT(FG_USB_LINE) }
+#ifdef FOGONA_GPU_RATE_DIAG
+  p=fg_append_kv(dst,p,cap,"tsens_gpu_valid ",h->tsens_gpu_valid);
+  if(h->tsens_gpu_valid) p=fg_append_kv(dst,p,cap,"tsens_gpu_mc    ",h->tsens_gpu_mc);
+#endif
   FG_USB_HEALTH_NOW(FG_USB_LINE)
 #undef FG_USB_LINE
   for (unsigned i = 1; i < 6 && fg_usb_silent(h->word) && h->last_fault && h->open_fault; i++) {

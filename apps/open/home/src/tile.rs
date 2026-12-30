@@ -32,10 +32,29 @@ pub struct Face<'a> {
     pub bare: bool,
 }
 
-/// The picture on a tile: 32 in a row, 48 on a tile, and on the full-width tile 48 or 64
+/// A tile half as high as the others (version 27), half as wide as the glass or all of it (version 28): its sign at the left, its name beside that, both on one middle line, and the rest of it air. (In the looks before Studio it is a row like
+/// those of a list; and where Home is a list, all of them are.)
+pub fn flat(dims: (usize, usize)) -> bool {
+    dims.1 == 1 && fp::look().settings.studio() && (dims.0 == 2 || !fp::look().is("home", "index"))
+}
+/// A row: its picture stands at its end, in the middle of its height.
+pub fn bar(dims: (usize, usize)) -> bool {
+    dims.1 == 1 && !flat(dims)
+}
+/// How large the sign of a flat tile is, and where its name begins (points): a sign is seen 28 to 34 high then, so it is as far from the head and the foot of its tile as from the left, and as signs and names are in every other tile (`pad`);
+/// and the names of two that stand over each other begin on one line, whatever their signs are.
+const FLAT_SIGN: f32 = 40.0;
+const FLAT_NAME: f32 = 72.0;
+/// So much stays free behind it.
+const FLAT_END: f32 = 14.0;
+
+/// The picture on a tile: 32 in a row, 40 on a flat tile, 48 on every other, and on the full-width tile 48 or 64
 /// by the setting `fullIcon`.
-pub fn picture_side(width: usize, height: usize) -> f32 {
-    if height == 1 {
+pub fn picture_side(dims: (usize, usize)) -> f32 {
+    let (width, _) = dims;
+    if flat(dims) {
+        FLAT_SIGN
+    } else if bar(dims) {
         size::ICON_LG
     } else if width == 4 && fp::look().is("fullIcon", "large") {
         space::S64
@@ -44,9 +63,56 @@ pub fn picture_side(width: usize, height: usize) -> f32 {
     }
 }
 
+/// The name on a flat tile `w` wide: in one line; in two of whole words, where it has no room in one; or as much of it as there is room for.
+pub fn short(fonts: &Typography, style: fp::Style, name: &str, w: f32) -> Vec<String> {
+    let room = w - FLAT_NAME - FLAT_END;
+    let fits = |s: &str| fonts.width(style, s) <= room;
+    let words: Vec<&str> = name.split_whitespace().collect();
+    if fits(name) || words.len() < 2 {
+        return vec![fonts.fit(style, name, room)];
+    }
+    // (the first line as long as it can be; what is too long for the second has an end there)
+    let n = (1..words.len()).rev().find(|n| fits(&words[..*n].join(" "))).unwrap_or(1);
+    [&words[..n], &words[n..]].map(|line| fonts.fit(style, &line.join(" "), room)).into()
+}
+/// Whether (x, y), points from the upper left corner of a tile `w` by `h` large, is on its name, with a little round it for a finger.
+#[allow(dead_code)] // (the Arcade's tiles have no other name)
+pub fn on_name(fonts: &Typography, name: &str, dims: (usize, usize), [w, h]: [f32; 2], [x, y]: [f32; 2]) -> bool {
+    const ROUND: f32 = 12.0;
+    let style = if dims.0 == 4 && !flat(dims) { fp::t().title } else { fp::t().heading };
+    if flat(dims) {
+        let lines = short(fonts, style.into(), name, w);
+        let wide = lines.iter().map(|l| fonts.width(style, l)).fold(0.0, f32::max);
+        // (between its sign and its name the sign has the finger)
+        return (FLAT_NAME - ROUND / 2.0..FLAT_NAME + wide + ROUND).contains(&x) && (y - h / 2.0).abs() < style.line * lines.len() as f32 / 2.0 + ROUND;
+    }
+    let (left, wide) = (pad(), fonts.width(style, name));
+    (left - ROUND..left + wide + ROUND).contains(&x) && (0.0..pad() + style.line + ROUND).contains(&y)
+}
+/// Where a tile's picture stands, `side` across, in its box, `h` high (points), moved so that what one sees of it stands there (`optical`): from its left and from its top.
+pub fn stands(name: &str, dims: (usize, usize), side: f32, h: f32) -> (f32, f32) {
+    let (dx, dy) = optical(name, side);
+    if flat(dims) {
+        // (what one sees of it stands in the middle of the height)
+        let [_, top, _, low] = if fp::is_drawn(name) { fp::kit::seen_of(name, side) } else { [0.0, 0.0, side, side] };
+        return (pad() + dx, fp::snap((h - top - low) / 2.0));
+    }
+    (pad() + dx, h - pad() - side + dy)
+}
+
 /// How far in a tile's name and picture stand: Studio sets them 24 in (`--fp-pad-lg: 24px`).
 pub fn pad() -> f32 {
     if fp::look().settings.studio() { 24.0 } else { layout::PAD_LG }
+}
+
+/// How far a drawn sign moves (right and down, points) so that what one sees of it begins where the name over it does, and ends where the padding does: its drawing leaves up to a quarter of its
+/// box free on that side. (27 December: a sign stood 6 to 12 further in than its name, each by another amount. A picture in dots is held there by its dots, `Hold`.)
+pub fn optical(name: &str, side: f32) -> (f32, f32) {
+    if !fp::look().settings.studio() || !fp::is_drawn(name) {
+        return (0.0, 0.0);
+    }
+    let [left, _, _, low] = fp::kit::seen_of(name, side);
+    (fp::snap(-left), fp::snap(side - low))
 }
 
 /// The fill and the print of a tile.
@@ -58,6 +124,13 @@ pub fn tones(lead: bool, pressed: bool) -> (Color, Color) {
         (false, false) => (boxes.key, boxes.ink_2),
         (false, true) => (boxes.key_pressed, boxes.ink_1),
     }
+}
+
+/// The ink of an application's picture on it. (8 Dec: Studio has it half way from the name's grey to the ink: faceplate os/looks.css, the
+/// owner: "slightly darker")
+pub fn picture_ink(lead: bool, pressed: bool) -> Color {
+    let ink = tones(lead, pressed).1;
+    if fp::look().settings.studio() && !lead { violet::canvas::mix(ink, fp::look().boxes.ink_1, 0.5) } else { ink }
 }
 
 /// Draw the tile whose box is `r`, laid out for `width` columns and `height` rows (a row of
@@ -122,12 +195,16 @@ pub fn rigid_label(canvas: &mut Canvas, fonts: &Typography, style: fp::Style, te
 fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): (usize, usize), face: &Face, visible: Rect, inset: bool, rigid: bool) {
     let boxes = &fp::look().boxes;
     let (fill, ink) = tones(face.lead, face.pressed);
+    // (its letter, if it has no other sign, is that of the name it has here)
+    fp::initial::called(face.picture, face.label);
     canvas.set_clip(visible);
     let frame = if inset { r.inset(fp::px(fp::tokens::press::TRAVEL)) } else { r };
+    // (Studio's accent is black: on its dark tiles "New" and the line round it were not to be seen)
+    let news = if fp::look().settings.studio() { boxes.ink_1 } else { boxes.accent };
     if face.new_install {
         let stroke = fp::px(1.0);
         let radius = fp::look().corner.tile * fp::SCALE;
-        fp::tile(canvas, frame, boxes.accent);
+        fp::tile(canvas, frame, news);
         canvas.round_rect(frame.inset(stroke), (radius - stroke as f32).max(0.0), fill);
     } else {
         fp::tile(canvas, frame, fill);
@@ -136,37 +213,54 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     let y = r.y0 as f32 / fp::SCALE;
     let w = r.width() as f32 / fp::SCALE;
     let h = r.height() as f32 / fp::SCALE;
-    let bar = height == 1;
+    let (bar, flat) = (bar((width, height)), flat((width, height)));
     let style = if face.index {
         fp::t().readout_sm
-    } else if !bar && width == 4 {
+    } else if !bar && !flat && width == 4 {
         fp::t().title
     } else {
         fp::t().heading
     };
-    let side = picture_side(width, height);
-    // (8 Dec) Studio sets a tile's name and picture 24 in (`--fp-pad-lg: 24px`), and its picture half
-    // way from the name's grey to the ink (faceplate os/looks.css, the owner: "slightly darker")
-    let studio = fp::look().settings.studio();
+    let side = picture_side((width, height));
+    // (8 Dec) Studio sets a tile's name and picture 24 in (`--fp-pad-lg: 24px`)
     let pad = pad();
-    let pic_ink = if studio && !face.lead { violet::canvas::mix(ink, boxes.ink_1, 0.5) } else { ink };
+    let pic_ink = picture_ink(face.lead, face.pressed);
     // optical alignment: on a tile the picture meets the left and the bottom edge of
     // the padding box by what is lit in it; in a row the right edge and the middle
     let middle = ((h - side) / 2.0).round();
     let (pic_x, pic_y, hold) = if bar {
         (x + w - pad - side, y + middle, (fp::Hold::End, fp::Hold::Centre))
     } else {
-        (x + pad, y + h - pad - side, (fp::Hold::Start, fp::Hold::End))
+        let (dx, dy) = stands(face.picture, (width, height), side, h);
+        (x + dx, y + dy, (fp::Hold::Start, if flat { fp::Hold::Centre } else { fp::Hold::End }))
     };
     let label_top = if bar { y + (h - style.line) / 2.0 } else { y + pad };
+    if flat {
+        // (what is new has its line round it, and that is all there is room for)
+        canvas.set_clip(visible.intersect(r));
+        let lines = short(fonts, style.into(), face.label, w);
+        let first = y + fp::snap((h - style.line * lines.len() as f32) / 2.0);
+        for (n, line) in lines.into_iter().enumerate() {
+            let (lx, top) = (x + FLAT_NAME, first + style.line * n as f32);
+            if rigid {
+                rigid_label(canvas, fonts, style.into(), &line, lx, top, r.y0, ink);
+            } else {
+                fonts.label(canvas, style, &line, lx, top, ink);
+            }
+        }
+        if !face.bare {
+            draw_picture(canvas, face.label, face.picture, face.frame, pic_x, pic_y, side, hold, pic_ink, face.live);
+        }
+        canvas.set_clip(visible);
+        return;
+    }
     let edge = if bar { pic_x - layout::SEAM } else { x + w - pad };
     let badge_style = fp::t().caption;
     let label_x = x + pad;
-    let label_edge = if face.new_install {
-        edge - fonts.width(badge_style, "New") - space::S8
-    } else {
-        edge
-    };
+    // ("New" stands after the name; where that has no room beside it, at the tile's foot, across from its picture: a name is never cut for it)
+    let beside = edge - fonts.width(badge_style, "New") - space::S8;
+    let below = face.new_install && !bar && label_x + fonts.width(style, face.label) > beside;
+    let label_edge = if face.new_install && !below { beside } else { edge };
     let fitted;
     let label = if face.new_install {
         fitted = fonts.fit(style, face.label, (label_edge - label_x).max(0.));
@@ -174,7 +268,7 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     } else {
         face.label
     };
-    let clip_edge = if face.new_install {
+    let clip_edge = if face.new_install && !below {
         fp::px(label_edge)
     } else if bar {
         fp::px(pic_x - layout::SEAM)
@@ -190,11 +284,11 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     canvas.set_clip(visible);
     if face.new_install {
         let badge_x = edge - fonts.width(badge_style, "New");
-        let badge_top = label_top + (style.line - badge_style.line) / 2.0;
+        let badge_top = if below { y + h - pad - badge_style.line } else { label_top + (style.line - badge_style.line) / 2.0 };
         if rigid {
-            rigid_label(canvas, fonts, badge_style.into(), "New", badge_x, badge_top, r.y0, boxes.accent);
+            rigid_label(canvas, fonts, badge_style.into(), "New", badge_x, badge_top, r.y0, news);
         } else {
-            fonts.label(canvas, badge_style, "New", badge_x, badge_top, boxes.accent);
+            fonts.label(canvas, badge_style, "New", badge_x, badge_top, news);
         }
     } else if face.running && !bar && !fp::look().settings.studio() { // (9 Dec, the owner: "remove the dot that's on Home next to the apps": no lamp on a tile in Studio)
         let lamp = size::LAMP_MD / 2.0;
@@ -212,9 +306,8 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     }
 }
 
-/// Draw an application's picture: Faceplate's built-in/user-drawn artwork when present,
-/// otherwise the Store's dot-matrix picture or a clean dot-matrix monogram so newly installed
-/// apps never appear blank or panic.
+/// Draw an application's picture: the sign it has everywhere (faceplate/initial.rs: its owner's drawing, ours, or its letter). In the looks before Studio, which are made of dots: Faceplate's
+/// artwork when present, otherwise the Store's dot-matrix picture, and else its letter all the same, so newly installed apps never appear blank or panic.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_picture(
     canvas: &mut Canvas,
@@ -228,12 +321,13 @@ pub fn draw_picture(
     color: Color,
     live: Option<&fp::Live>,
 ) {
-    if has_faceplate_art(name, frame, side) {
+    fp::initial::called(name, label);
+    let look = fp::look();
+    let settings = &look.settings;
+    if settings.studio() || has_faceplate_art(name, frame, side) {
         fp::picture(canvas, name, frame, x, y, side, hold, color, live);
         return;
     }
-    let look = fp::look();
-    let settings = &look.settings;
     let pixel = settings.is("iconTheme", "pixel");
     let join = match settings.get("join") {
         "chosen" => "",
@@ -257,26 +351,7 @@ pub fn draw_picture(
         }
         return;
     }
-    let ch = monogram_char(label, name);
-    let glyph = glyph_5x7(ch);
-    if side <= size::ICON_LG {
-        let mut rows = [0u32; 9];
-        for (dy, &bits) in glyph.iter().enumerate() {
-            rows[1 + dy] = (bits as u32) << 2;
-        }
-        fp::matrix(canvas, &rows, 9, x, y, side, color, how);
-    } else {
-        let mut rows = [0u32; 16];
-        rows[0] = 0x3ffe;
-        rows[14] = 0x3ffe;
-        for row in &mut rows[1..14] {
-            *row = 0x4001;
-        }
-        for (dy, &bits) in glyph.iter().enumerate() {
-            rows[4 + dy] |= (bits as u32) << 5;
-        }
-        fp::matrix(canvas, &rows, 16, x, y, side, color, how);
-    }
+    fp::marks::draw(canvas, &fp::initial::written(label, name), 0, x * fp::SCALE, y * fp::SCALE, side * fp::SCALE, color);
 }
 
 fn has_faceplate_art(name: &str, frame: usize, side: f32) -> bool {
@@ -382,64 +457,81 @@ fn rule_picture(name: &str) -> Option<[u16; 16]> {
     Some(rows)
 }
 
-fn monogram_char(label: &str, name: &str) -> char {
-    label
-        .chars()
-        .chain(name.chars())
-        .find(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_uppercase())
-        .unwrap_or('*')
-}
-
-#[rustfmt::skip]
-fn glyph_5x7(c: char) -> [u8; 7] {
-    match c {
-        '0' => [0x0e, 0x11, 0x19, 0x15, 0x13, 0x11, 0x0e],
-        '1' => [0x04, 0x06, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        '2' => [0x0e, 0x11, 0x10, 0x08, 0x04, 0x02, 0x1f],
-        '3' => [0x0e, 0x11, 0x10, 0x0c, 0x10, 0x11, 0x0e],
-        '4' => [0x08, 0x0c, 0x0a, 0x09, 0x1f, 0x08, 0x08],
-        '5' => [0x1f, 0x01, 0x0f, 0x10, 0x10, 0x11, 0x0e],
-        '6' => [0x0c, 0x02, 0x01, 0x0f, 0x11, 0x11, 0x0e],
-        '7' => [0x1f, 0x10, 0x08, 0x04, 0x02, 0x02, 0x02],
-        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-        '9' => [0x0e, 0x11, 0x11, 0x1e, 0x10, 0x08, 0x06],
-        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'B' => [0x0f, 0x11, 0x11, 0x0f, 0x11, 0x11, 0x0f],
-        'C' => [0x0e, 0x11, 0x01, 0x01, 0x01, 0x11, 0x0e],
-        'D' => [0x0f, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0f],
-        'E' => [0x1f, 0x01, 0x01, 0x0f, 0x01, 0x01, 0x1f],
-        'F' => [0x1f, 0x01, 0x01, 0x0f, 0x01, 0x01, 0x01],
-        'G' => [0x0e, 0x11, 0x01, 0x1d, 0x11, 0x11, 0x0e],
-        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        'J' => [0x1e, 0x10, 0x10, 0x10, 0x11, 0x11, 0x0e],
-        'K' => [0x11, 0x09, 0x05, 0x03, 0x05, 0x09, 0x11],
-        'L' => [0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x1f],
-        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x13, 0x15, 0x19, 0x11, 0x11, 0x11],
-        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'P' => [0x0f, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x01],
-        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x09, 0x16],
-        'R' => [0x0f, 0x11, 0x11, 0x0f, 0x05, 0x09, 0x11],
-        'S' => [0x0e, 0x11, 0x01, 0x0e, 0x10, 0x11, 0x0e],
-        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x0a, 0x0a, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
-        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1f, 0x10, 0x08, 0x04, 0x02, 0x01, 0x1f],
-        _ => [0x04, 0x04, 0x0e, 0x1f, 0x0e, 0x04, 0x04],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn face() -> Face<'static> {
         Face { label: "Calculator", picture: "calculator", frame: 0, live: None, pressed: false, lead: false, running: true, new_install: false, index: false, bare: false }
+    }
+
+    /// (25 December, seen on the emulator) "New" is to be read and its line to be seen on a light tile as on a dark one.
+    #[test]
+    fn a_new_app_says_so_on_a_dark_tile_too() {
+        let _look = violet::faceplate::look::hold_worn();
+        let fonts = Typography::load();
+        let luma = |p: u32| ((p >> 16 & 255) * 299 + (p >> 8 & 255) * 587 + (p & 255) * 114) as i32 / 1000;
+        for appearance in ["light", "dark"] {
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio"), ("theme", "studio"), ("appearance", appearance)]));
+            let mut c = Canvas::new(720, 800);
+            let r = Rect::new(24, 80, 24 + 330, 80 + 330);
+            c.fill(c.bounds(), fp::look().ground.chassis);
+            let all = c.bounds();
+            draw_moved(&mut c, &fonts, r, (2, 2), &Face { new_install: true, ..face() }, all, false);
+            let at = |x: i32, y: i32| luma(c.px[y as usize * 720 + x as usize]);
+            let tile = at(r.x0 + 165, r.y0 + 165);
+            let word = (r.x1 - 110..r.x1 - 44).flat_map(|x| (r.y0 + 44..r.y0 + 90).map(move |y| (x, y))).map(|(x, y)| (at(x, y) - tile).abs()).max().unwrap();
+            assert!(word > 150 && (at(r.x0 + 165, r.y0) - tile).abs() > 150, "{appearance}: {word}, the line {}", at(r.x0 + 165, r.y0) - tile);
+        }
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+    }
+
+    /// A name is as whole on a new app's tile as later; "New" stands across from its picture where the name has no room for it beside.
+    #[test]
+    fn new_never_cuts_a_name() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio"), ("theme", "studio")]));
+        let fonts = Typography::load();
+        let r = Rect::new(24, 80, 24 + 332, 80 + 332);
+        for (label, beside) in [("Tide", true), ("Mulholland Drive", false)] {
+            let draw = |new_install: bool| {
+                let mut c = Canvas::new(720, 800);
+                c.fill(c.bounds(), fp::look().ground.chassis);
+                let all = c.bounds();
+                draw_moved(&mut c, &fonts, r, (2, 2), &Face { new_install, label, ..face() }, all, false);
+                c
+            };
+            let (new, old) = (draw(true), draw(false));
+            let differs = |a: Rect| (a.y0..a.y1).any(|y| (a.x0..a.x1).any(|x| new.get(x, y) != old.get(x, y)));
+            let name = Rect::new(r.x0 + 40, r.y0 + 40, r.x1 - 40, r.y0 + 96);
+            let foot = Rect::new(r.x1 - 120, r.y1 - 100, r.x1 - 40, r.y1 - 40);
+            assert_eq!((differs(name), differs(foot)), (beside, !beside), "{label}");
+        }
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+    }
+
+    /// A sign begins where the name over it begins, and ends as far from the foot of its tile, whichever set of signs is on.
+    #[test]
+    fn a_sign_stands_under_its_name() {
+        let _look = violet::faceplate::look::hold_worn();
+        let fonts = Typography::load();
+        for icons in ["rough"].into_iter().chain(violet::faceplate::sets::NAMES) {
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio"), ("theme", "studio"), ("iconTheme", icons)]));
+            for picture in ["missions", "store", "osstore", "arcade", "settings", "music", "recorder", "compass", "calculator", "notes", "maps", "health"] {
+                let mut c = Canvas::new(720, 800);
+                let all = c.bounds();
+                let r = Rect::new(24, 80, 24 + 330, 80 + 330);
+                draw_moved(&mut c, &fonts, r, (2, 2), &Face { picture, ..face() }, all, false);
+                let (fill, half) = (c.get(r.x0 + 165, r.y0 + 20) & 255, 48);
+                let seen: Vec<(i32, i32)> = (r.y0 + 120..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).filter(|&(x, y)| {
+                    // (the corners of the tile are not of it)
+                    (r.x0 + 24..r.x1 - 24).contains(&x) && y < r.y1 - 24 && fill.abs_diff(c.get(x, y) & 255) > half
+                }).collect();
+                let (left, foot) = (seen.iter().map(|p| p.0).min().unwrap(), seen.iter().map(|p| p.1 + 1).max().unwrap());
+                assert!((left - r.x0 - 48).abs() <= 2 && (r.y1 - foot - 48).abs() <= 2, "{icons} {picture}: {} in, {} over the foot (px)", left - r.x0, r.y1 - foot);
+            }
+        }
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
     }
 
     /// A tile moved down by one device row is the same tile one row lower, its name too (it

@@ -24,6 +24,13 @@ $(MUSL64):
 # supervisor, services and apps, with verified boot, in build/sel4/qemu-aarch64.
 qemu-image: setup $(MUSL64)
 	$(PYTHON) tools/build_sel4.py qemu
+# The OS image the Mac app bundles for its Preview phone: the qemu image with the
+# Studio look, Scrawl icons and the musl interpreter for dynamically linked apps,
+# in build/sel4/mac-emulator. Tests keep build/sel4/qemu-aarch64 and its classic look.
+.PHONY: mac-emulator-image
+mac-emulator-image: setup $(MUSL64)
+	VIOLET_ARCH=aarch64 $(PYTHON) tools/build_python.py ensure
+	VIOLET_SYMBOL_DIR="$${VIOLET_SYMBOL_DIR:-$$HOME/.violet-symbols}" VIOLET_EMULATOR_STUDIO_DEFAULT=1 VIOLET_OPEN_LDSO=1 $(PYTHON) tools/build_sel4.py qemu --out build/sel4/mac-emulator
 # The 32-bit (AArch32) QEMU system, build/sel4/qemu.
 qemu32-image: setup
 	$(PYTHON) tools/build_sel4.py qemu32
@@ -186,7 +193,7 @@ test-unit:
 .PHONY: test-storage-long
 test-storage-long:
 	@mkdir -p build/tests/storage
-	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration services/storage/tests/host.rs -o build/tests/storage/host
+	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration --cfg host_aes services/storage/tests/host.rs -o build/tests/storage/host
 	STORAGE_CRASH_SEEDS=8 VIOLETFS_FUZZ_ITERS=400 build/tests/storage/host
 
 # Package signatures at boot (local, not in CI): staged catalogs with a
@@ -213,6 +220,9 @@ test-packages-floor: setup
 # docs/test-map.md.
 SYSTEM_TEST_APPS = $(abspath targets/qemu/abi-test-apps):$(abspath targets/qemu/wx-test-apps):$(abspath targets/qemu/policy-test-apps)
 SYSTEM_TEST_ENV = VIOLET_SYSTEM_VERSION=2 VIOLET_UPDATE_URL=https://updates.violet.test/latest.vota VIOLET_OPEN_LDSO=1 VIOLET_OPEN_EXTRA_APPS=$(SYSTEM_TEST_APPS)
+# Leave space in the 64 MiB test slot for the ABI, W^X and policy probes.
+# These four apps are not used by this scenario. Rebuild the full image afterwards.
+SYSTEM_TEST_ENV += VIOLET_OPEN_SKIP=ladybird,store,myviolet,missions,$(VIOLET_OPEN_SKIP)
 # The AArch64 system (the default; test_system.py): verified boot refusing a
 # changed kernel, a changed root task and an old version (four short boots),
 # then one boot through the kernel, supervisor, services, /data, the Open

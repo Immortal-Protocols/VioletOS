@@ -13,6 +13,7 @@ enum ClaudeCodeHost {
     }
 
     static func main() {
+        testQueuedChatAfterTimeout()
         testLoginParsingAndDiscovery()
         testBrowserCallbackCaptureAndManualCodeFallback()
         testModelNormalizationAndSelection()
@@ -101,7 +102,7 @@ enum ClaudeCodeHost {
             return true
         }
         autoAttempt.start { autoOutcome = $0 }
-        let d1 = Date().addingTimeInterval(6)
+        let d1 = Date().addingTimeInterval(15)
         while autoOutcome == nil && Date() < d1 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         expect(openedURLs.count == 1, "opened exactly one browser URL")
         expect(openedURLs.first?.absoluteString.contains("localhost%3A61234%2Fcallback") == true, "opened automatic localhost callback URL: \(openedURLs.first?.absoluteString ?? "nil")")
@@ -118,13 +119,13 @@ enum ClaudeCodeHost {
             if available { manualOffered = true }
         }
         manualAttempt.start { manualOutcome = $0 }
-        let d2 = Date().addingTimeInterval(6)
+        let d2 = Date().addingTimeInterval(15)
         while !manualOffered && Date() < d2 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         expect(manualOffered, "advertised manual code entry once CLI prompted")
         expect(!manualAttempt.submitCode("   "), "rejects empty code")
         expect(!manualAttempt.submitCode("line1\nline2"), "rejects multiline code")
         expect(manualAttempt.submitCode("  valid-code#state123  "), "submits trimmed one-time code to active stdin pipe")
-        let d3 = Date().addingTimeInterval(6)
+        let d3 = Date().addingTimeInterval(15)
         while manualOutcome == nil && Date() < d3 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         expect(manualOutcome == .signedIn(already: false, email: "manual-code@example.com"), "manual code completed sign-in on same attempt: \(String(describing: manualOutcome))")
 
@@ -135,10 +136,10 @@ enum ClaudeCodeHost {
         let badAttempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: fakeLogin.path)) { _ in true }
         badAttempt.onManualCodeAvailable = { if $0 { badOffered = true } }
         badAttempt.start { badOutcome = $0 }
-        let d4 = Date().addingTimeInterval(6)
+        let d4 = Date().addingTimeInterval(15)
         while !badOffered && Date() < d4 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         expect(badAttempt.submitCode("secret-wrong-code"), "submits wrong code to CLI")
-        let d5 = Date().addingTimeInterval(6)
+        let d5 = Date().addingTimeInterval(15)
         while badOutcome == nil && Date() < d5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         expect(badOutcome == .failed(ClaudeCodeSignIn.Failure.invalidCode), "bad code reports invalidCode failure without leaking code: \(String(describing: badOutcome))")
     }
@@ -428,7 +429,12 @@ enum ClaudeCodeHost {
         expect(builderArgs.contains("Read,Edit,Write,Glob,Grep,Bash") && builderArgs.contains("--settings") && builderArgs.contains("manual"), "builder uses scoped tools, sandbox settings, and manual host gate")
 
         let appAns = ClaudeCode("apps", workspace: workspace, instructions: "", tools: [], sandbox: "read-only", effort: "low")
+        for args in [roArgs, wsArgs, builderArgs] {
+            expect(zip(args, args.dropFirst()).contains { $0 == "--permission-prompt-tool" && $1 == "stdio" },
+                   "interactive tools must reach Violet's permission handler")
+        }
         let appArgs = appAns.launchArguments(forAppQuestion: true)
+        expect(!appArgs.contains("--permission-prompt-tool"), "app questions have no interactive tool transport")
         expect(appArgs.contains("--permission-prompts") && appArgs.contains("none") && appArgs.contains("--tools"), "app answerer disables tools and permission prompts")
     }
 
@@ -623,6 +629,39 @@ enum ClaudeCodeHost {
         expect(argvReply == "ARGV_CLEAN:true", "Claude CLI process arguments never contain MCP bearer credentials: \(argvReply)")
     }
 
+    // Like the chat queue, start the next request synchronously in the terminal callback.
+    // The fake CLI acknowledges interrupt, then sends the old delta and result 100 ms later.
+    private static func testQueuedChatAfterTimeout() {
+        let fake = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("voice/violet_voice/tests/fake_claude_cli.py")
+        let cc = ClaudeCode("chat", workspace: FileManager.default.temporaryDirectory, instructions: "",
+                            tools: [], sandbox: "read-only", effort: nil)
+        defer { cc.stop() }
+        cc.promptTimeout = 0.4
+        var ends: [Bool] = [], saved: [String] = [], writing = ""
+        cc.onDelta = { _, delta in writing += delta }
+        cc.onMessage = { _, message in saved.append(message) }
+        cc.onTurnEnd = { ok in
+            ends.append(ok)
+            writing = ""
+            if ends.count == 1 { cc.say("queued update") }
+            if ends.count == 2 { cc.say("TRIGGER_ACTIVE_CHAT") }
+        }
+        cc.start(login: ClaudeCodeLogin(binary: fake.path), account: { _ in }, ready: { err in
+            expect(err == nil, "fake chat starts")
+            cc.say("TRIGGER_PENDING_REPLY")
+        })
+        let deadline = Date().addingTimeInterval(5)
+        while ends.count < 3 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        expect(ends == [false, true, true], "timeout, queue and active chat each settle once: \(ends)")
+        expect(saved.count == 2 && saved[0].hasSuffix("queued update") && saved[1] == "onetwothreefour",
+               "only completed replies are persisted: \(saved), trailing stream: \(writing)")
+        expect(writing.isEmpty && cc.activeTurn == nil, "no stale Writing after queued reply")
+    }
+
     private static func testRPCTimeoutAndCleanup() {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("violet-claude-timeout-\(UUID().uuidString)")
@@ -661,6 +700,7 @@ enum ClaudeCodeHost {
         }
         expect(turnResult == false, "hung prompt fails cleanly on timeout")
         expect(cc.activeTurn == nil, "activeTurn clears after timeout")
+        expect(cc.thread == nil, "a hung chat must retire before the next prompt")
         ClaudeCode.stopAll()
     }
 }

@@ -18,6 +18,33 @@
 #include <time.h>
 #include <unistd.h>
 
+static int screenshot(libusb_device_handle *h, const char *path, int full) {
+    /* Do not create the output until every row has arrived at the requested size.
+     * An older phone ignores wIndex=1 and returns 1080 bytes: never upscale it. */
+    static unsigned char picture[1600u * 2160u];
+    const unsigned width = full ? 720u : 360u, height = full ? 1600u : 800u;
+    const unsigned row_bytes = width * 3u, step = full ? 1u : 2u;
+    for (unsigned row = 0; row < height; row++) {
+        int got = libusb_control_transfer(h, 0xc0, 0x55, row * step, full ? 1 : 0,
+                                         picture + row * row_bytes, row_bytes, 1000);
+        if (got != (int)row_bytes) {
+            if (got >= 0)
+                fprintf(stderr, "%s row %u: received %d bytes, expected %u%s\n",
+                        full ? "screenshot-full" : "screenshot", row * step, got, row_bytes,
+                        full && got == 1080 ? "; phone needs full-resolution screenshot support" : "");
+            return got < 0 ? got : LIBUSB_ERROR_IO;
+        }
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror(path); return LIBUSB_ERROR_IO; }
+    int failed = fprintf(f, "P6\n%u %u\n255\n", width, height) < 0;
+    if (fwrite(picture, 1, row_bytes * height, f) != row_bytes * height) failed = 1;
+    if (fclose(f)) failed = 1;
+    if (failed) { perror(path); return LIBUSB_ERROR_IO; }
+    fprintf(stderr, "Saved %ux%u screenshot to %s\n", width, height, path);
+    return 0;
+}
+
 static uint32_t device_location_id(libusb_device *dev, char *path_out, size_t path_cap) {
     uint8_t bus = libusb_get_bus_number(dev);
     uint8_t ports[7] = {0};
@@ -279,6 +306,13 @@ int main(int argc, char **argv) {
         ask = ASK_GLASS;
         rc = libusb_control_transfer(h, 0x40, 0x54, (uint16_t)((x & 0x7fff) | (down << 15)), y, NULL, 0, 1000);
         if (rc == 0) fprintf(stderr, "Injected touch (%u, %u, down=%u)\n", x, y, down);
+    } else if ((!strcmp(cmd, "power-key") && argi + 1 < argc) || (!strcmp(cmd, "gpu-fault") && argi + 2 < argc)) {
+        /* Test images only (usb_access.h): the key down or up; or how the next
+         * draw fails (gpu_fault.rs) and when, in tenths of a millisecond. */
+        int gpu = cmd[0] == 'g', first = atoi(argv[argi + 1]);
+        uint16_t value = (uint16_t)(gpu ? (first & 15) << 12 | (atoi(argv[argi + 2]) & 0xfff) : first != 0);
+        ask = ASK_BENCH;
+        rc = libusb_control_transfer(h, 0x40, 0x53, value, (uint16_t)gpu, NULL, 0, 1000);
     } else if (!strcmp(cmd, "route-speaker") || !strcmp(cmd, "route-auto")) {
         ask = ASK_BENCH;
         rc = libusb_control_transfer(h, 0x40, 0x4e, !strcmp(cmd, "route-speaker"), 0x0400, NULL, 0, 1000);
@@ -307,22 +341,37 @@ int main(int argc, char **argv) {
             rc = libusb_control_transfer(h, 0x40, 0x56, op, arg, NULL, 0, 1000);
             if (rc == 0) fprintf(stderr, "Sent fp cmd=%s (op=%u arg=%u)\n", sub, op, arg);
         }
-    } else if (strcmp(cmd, "screenshot") == 0 && argi + 1 < argc) {
-        /* The file is written once the whole picture is here. */
-        static unsigned char picture[800][1080];
+    } else if ((!strcmp(cmd, "screenshot") || !strcmp(cmd, "screenshot-full")) && argi + 1 < argc) {
         ask = ASK_GLASS;
-        for (uint16_t y = 0; y < 1600 && rc == 0; y += 2) {
-            int got = libusb_control_transfer(h, 0xc0, 0x55, y, 0, picture[y / 2], sizeof(picture[0]), 1000);
-            if (got != (int)sizeof(picture[0])) rc = got < 0 ? got : LIBUSB_ERROR_IO;
-        }
-        if (rc == 0) {
-            FILE *f = fopen(argv[argi + 1], "wb");
-            if (!f) { perror(argv[argi + 1]); rc = LIBUSB_ERROR_IO; }
+        rc = screenshot(h, argv[argi + 1], !strcmp(cmd, "screenshot-full"));
+    } else if (!strcmp(cmd, "bundle-digest") && argi + 1 < argc) {
+        const char *name = argv[argi + 1];
+        size_t n = strlen(name);
+        if (!n || n > 24 || strspn(name,"abcdefghijklmnopqrstuvwxyz0123456789-_") != n) {
+            fprintf(stderr,"Invalid bundle name\n"); rc = LIBUSB_ERROR_INVALID_PARAM;
+        } else {
+            unsigned char state[108] = {0}, commit[200] = {0};
+            int got = libusb_control_transfer(h,0xc0,0x48,0,0,state,12,3000);
+            if (got != 12) rc = got < 0 ? got : LIBUSB_ERROR_IO;
             else {
-                fprintf(f, "P6\n360 800\n255\n");
-                fwrite(picture, 1, sizeof(picture), f);
-                if (fclose(f)) { perror(argv[argi + 1]); rc = LIBUSB_ERROR_IO; }
-                else fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[argi + 1]);
+                uint32_t serial; memcpy(&serial,state,4); serial++;
+                int fl = snprintf((char *)commit+8,sizeof(commit)-8,"bundle-digest/%s",name);
+                got = libusb_control_transfer(h,0x40,0x49,0,0,commit,(uint16_t)(8+fl),3000);
+                if (got != 8+fl) rc=got<0?got:LIBUSB_ERROR_IO;
+                else for (unsigned tries=0;;tries++) {
+                    got=libusb_control_transfer(h,0xc0,0x48,1,0,state,sizeof(state),3000);
+                    if (got<0) {rc=got;break;}
+                    uint32_t done=0,result=0;memcpy(&done,state+4,4);memcpy(&result,state+8,4);
+                    if (got>=12 && done==serial) {
+                        if (result==2) rc=LIBUSB_ERROR_PIPE;
+                        else if (result || got!=108 || !memchr(state+12,0,96)) {
+                            fprintf(stderr,"Phone needs offline support identity query capability\n"); rc=LIBUSB_ERROR_IO;
+                        } else { puts((char *)state+12);rc=0; }
+                        break;
+                    }
+                    if (tries>5000) {rc=LIBUSB_ERROR_TIMEOUT;break;}
+                    usleep(1000);
+                }
             }
         }
     } else if (!strncmp(cmd, "bundle-push=", 12) || !strncmp(cmd, "data-push=", 10)) {
@@ -433,6 +482,10 @@ int main(int argc, char **argv) {
         else if (rc >= 0) printf("\nInstalled bundle /apps/%.*s (%zu bytes in %.1f s, %.2f MB/s).\n",
                             colon ? (int)(colon - spec) : (int)strlen(spec), spec, total, secs, secs > 0 ? total / secs / 1e6 : 0);
         if (bulk) libusb_release_interface(h, 0);
+    } else if (strcmp(cmd, "on-battery") == 0 && argi + 1 < argc) {
+        /* Seconds (0 ends it): the charger's input off, the cable's data on. */
+        ask = ASK_BENCH;
+        rc = libusb_control_transfer(h, 0x40, 0x5d, (uint16_t)atoi(argv[argi + 1]), 0, NULL, 0, 1000);
     } else if (strcmp(cmd, "reboot-bootloader") == 0) {
         rc = libusb_control_transfer(h, 0x40, 0x5e, 0, 0, NULL, 0, 500);
         if (rc == 0) fprintf(stderr, "Sent reboot-bootloader (0x5e)\n");
@@ -441,7 +494,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|bundle-digest NAME|touch X Y DOWN|power-key DOWN|gpu-fault MODE DELAY|fp ...|screenshot OUT|screenshot-full OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|on-battery SECONDS|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     /* Nothing refuses `status`: a stall there is a fault of the cable or the phone. */

@@ -236,6 +236,56 @@ static void short_waits_are_not_held(void) {
   EXPECT(scan(1501) == bit(APP));
 }
 
+// tk_rest: the idle loops named share their wake-ups; nothing else moves.
+static void idle_loops_share_a_grid_while_the_phone_rests(void) {
+  enum { GRID = 400 };
+  fresh();
+  k.hold_min = 3;
+  tk_rest(&k, bit(AUDIO) | bit(APP), GRID);
+  arm(AUDIO, 40);
+  arm(APP, 100);
+  arm(TOUCH, 50);
+  EXPECT(scan(1010) == 0 && next == 1060);
+  EXPECT(scan(1060) == bit(TOUCH) && next == 1200); // 1050 and 1110
+  EXPECT(scan(1200) == (bit(AUDIO) | bit(APP)));
+  // On the grid already: on time, not one step later.
+  arm(AUDIO, 400);
+  EXPECT(scan(1600) == 0 && next == 2000);
+  EXPECT(scan(2000) == bit(AUDIO));
+  // A device wait of a tick or two is kept.
+  arm(AUDIO, 2);
+  EXPECT(scan(2001) == 0 && next == 2003);
+  EXPECT(scan(2003) == bit(AUDIO));
+  // Awake again: as asked.
+  tk_rest(&k, bit(AUDIO) | bit(APP), 0);
+  arm(AUDIO, 40);
+  EXPECT(scan(2010) == 0 && next == 2050);
+}
+
+static void gpu_urgent_alias_does_not_delay_other_clients(void) {
+  enum { GPU_TIMER_CLIENT = 26 };
+  fresh();
+  k.hold_min = 3;
+  k.urgent_mask = bit(GPU_TIMER_CLIENT);
+  tk_page_command(&pages[POWER], TK_OP_SUSPEND, 0);
+  scan(1000);
+  arm(GPU_TIMER_CLIENT, 16);
+  arm(TOUCH, 2);
+  arm(APP, 50);
+  EXPECT(scan(1000) == 0 && next == 1002);
+  EXPECT(scan(1002) == bit(TOUCH) && next == 1016);
+  EXPECT(scan(1016) == bit(GPU_TIMER_CLIENT));
+  // Cancellation and immediate rearm never affect another client's deadline.
+  arm(GPU_TIMER_CLIENT, 1);
+  scan(1016);
+  arm(GPU_TIMER_CLIENT, 0);
+  EXPECT(scan(1017) == 0 && next == 1500);
+  arm(GPU_TIMER_CLIENT, 1);
+  EXPECT(scan(1017) == 0 && next == 1018);
+  EXPECT(scan(1018) == bit(GPU_TIMER_CLIENT));
+  EXPECT(scan(1500) == bit(APP));
+}
+
 static void timer_values(void) {
   EXPECT(tk_timer_value(10, 0) == 0);
   EXPECT(tk_timer_value(10, 10) == 1);
@@ -366,7 +416,11 @@ static void the_guard_reads_whole_deadlines_and_idles_only_when_alone(void) {
 static void the_sentinel_and_the_open_runtime_are_not_attached(void) {
   enum { OPEN_RT = 24, SENTINEL = 26, TOTAL = 27 };
   unsigned skip = 1u << OPEN_RT | 1u << SENTINEL, served = 0;
-  for (unsigned id = 0; id < 40; id++) served |= (unsigned)tk_serves(id, TOTAL, skip) << id;
+  for (unsigned id = 0; id < 40; id++) {
+    unsigned active = (unsigned)tk_serves(id, TOTAL, skip);
+    if (id < 32) served |= active << id;
+    else EXPECT(!active);
+  }
   EXPECT(served == (((1u << TOTAL) - 2) & ~skip));
   EXPECT(!(served & 1)); // 0 is the supervisor itself
   EXPECT(!tk_serves(27, 40, 0)); // past the clients' pages
@@ -385,9 +439,11 @@ int main(void) {
   a_wake_source_ends_the_freeze_and_others_cannot();
   a_hostile_page_cannot_hold_the_others();
   short_waits_are_not_held();
+  idle_loops_share_a_grid_while_the_phone_rests();
+  gpu_urgent_alias_does_not_delay_other_clients();
   timer_values();
   random_sleepers();
   if (failures) return 1;
-  puts("timekeeper: 14 tests passed");
+  puts("timekeeper: 16 tests passed");
   return 0;
 }

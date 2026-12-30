@@ -150,6 +150,8 @@ pub struct World {
     image: Image,
     installed: Vec<(Entry, Vec<u8>)>,
     root: Option<RootFrom>,
+    /// The app `uninstall_for_now` took away.
+    gone: Option<(Entry, Vec<u8>)>,
 }
 
 /// Seeds differ per World so two phones never share a layout by accident.
@@ -178,6 +180,7 @@ impl World {
     }
     fn boot_keyed(image: Image, kept: Persisted, boot_seed: u64, keyed: bool) -> World {
         kernel::reset();
+        open::gpu::host::clear();
         // procmgr.rs's frame ledger is per thread on the host and outlives a
         // World: a new boot starts with no page claimed by any address space,
         // as the phone's does (the old boot's spaces are gone with it).
@@ -228,6 +231,7 @@ impl World {
             pool,
             fs,
             store,
+            diary: Default::default(),
             apps: core::array::from_fn(|_| None),
             book,
             focused: true,
@@ -242,8 +246,16 @@ impl World {
             names: names::Names::new(),
             screen_access: open::snapshot::ScreenAccess::default(),
             pipes: open::loopback::Budget::new(),
+            places: Default::default(),
+            said: Default::default(),
+            told: Vec::new(),
+            app_shown: true,
+            motion: None,
+            gpu_parked: Vec::new(),
+            gpu_frozen: 0,
+            gpu_vsync_paced: 0,
         };
-        let mut w = World { rt, screen: Screen, touch: Touch::default(), image, installed: kept.installed, root: kept.root };
+        let mut w = World { rt, screen: Screen, touch: Touch::default(), image, installed: kept.installed, root: kept.root, gone: None };
         // guard.rs `shield_tick`'s first turn: the saved Mac link.
         w.rt.shield.link = shield::link_at_boot(w.rt.fs.contents(shield::LINK_FILE));
         // Home starts once /data is open (mod.rs `poll_runtime`).
@@ -318,7 +330,8 @@ impl World {
     /// manifest it was installed with (appstore.rs keeps it).
     pub fn install(&mut self, name: &str, manifest: &str) {
         let bytes = program(&format!("installed-{name}"));
-        self.rt.forget_consent(name);
+        self.rt.settle_app(name, false);
+        self.rt.diary_app(name, true);
         let f = self.rt.fs.writable(&format!("/apps/{name}"), true, true, 0).expect("/apps is there");
         f.extend_from_slice(&bytes);
         let entry = Entry { name: name.to_string(), package: false, bundle: false, manifest: manifest.to_string() };
@@ -326,6 +339,12 @@ impl World {
         self.rt.store.entries.push(entry.clone());
         self.installed.retain(|e| e.0.name != name);
         self.installed.push((entry, bytes));
+    }
+    /// Apply the shipped replacement decision after a commit succeeds.
+    pub fn committed_replacement(&mut self, name: &str, committed: bool) {
+        let slots = lifecycle::replaced_processes(committed, name,
+            self.rt.apps.iter().enumerate().filter_map(|(slot, app)| app.as_ref().map(|a| (slot, a.path.as_str()))));
+        for slot in slots { self.rt.end(slot, lifecycle::EXIT_CLOSED); }
     }
     /// What a bundle install does (appstore.rs `install_bundle_stream`): a
     /// read-only /apps/NAME/... with `entrypoint` and the bundle's manifest.
@@ -337,14 +356,58 @@ impl World {
         let prefix = format!("/apps/{name}/");
         self.rt.store.bundled.retain(|(p, _)| !p.starts_with(&prefix));
         self.rt.store.bundled.extend(files.iter().map(|(p, b)| (format!("{prefix}{p}"), b.clone())));
+        let enc_files: Vec<(&str, u32, &[u8])> = files.iter().map(|(p, b)| (*p, if *p == entrypoint { 0o755 } else { 0o644 }, b.as_slice())).collect();
+        if let Ok(raw) = crate::open::bundle::encode(entrypoint, manifest, &enc_files) {
+            self.rt.store.bundle_archives.retain(|(n, _)| n != name);
+            self.rt.store.bundle_archives.push((name.to_string(), raw));
+        }
         self.rt.store.entries.retain(|e| e.name != name);
         self.rt.store.entries.push(Entry { name: name.to_string(), package: false, bundle: true, manifest: manifest.to_string() });
+        self.committed_replacement(name, true);
     }
     pub fn uninstall(&mut self, name: &str) {
+        self.take_out(name);
+        self.rt.settle_app(name, true);
+        self.rt.diary_app(name, false);
+        self.rt.diary_forget(name);
+    }
+    /// The installed apps' directory without `name`.
+    fn take_out(&mut self, name: &str) {
         self.rt.store.entries.retain(|e| e.name != name);
+        self.gone = self.installed.iter().find(|e| e.0.name == name).cloned();
+        self.rt.store.bundle_archives.retain(|(n, _)| n != name);
         self.installed.retain(|e| e.0.name != name);
         let _ = self.rt.fs.unlink(&format!("/apps/{name}"), false);
-        self.rt.forget_app(name);
+    }
+    /// "uninstall NAME undo" (device.rs `remove_app`): whether it can be
+    /// taken back. `cut`: the power goes before the directory is written.
+    pub fn uninstall_for_now(&mut self, name: &str, cut: bool) -> bool {
+        if !self.rt.note_removed(name, clock::now_ns()) {
+            self.uninstall(name);
+            return false;
+        }
+        if !cut {
+            self.take_out(name);
+            self.rt.forget_consent(name);
+            self.rt.diary_app(name, false);
+        }
+        true
+    }
+    /// "uninstall undo NAME" (device.rs `take_back`): whether it is there
+    /// again. `cut`: the power goes right after the directory is written.
+    pub fn take_back(&mut self, name: &str, cut: bool) -> bool {
+        if !self.rt.comes_back(name, clock::now_ns()) {
+            return false;
+        }
+        let Some((entry, bytes)) = self.gone.take().filter(|g| g.0.name == name) else { return false };
+        self.rt.fs.writable(&format!("/apps/{name}"), true, true, 0).unwrap().extend_from_slice(&bytes);
+        self.rt.store.entries.push(entry.clone());
+        self.installed.push((entry, bytes));
+        if !cut {
+            self.rt.unnote_removed();
+            self.rt.diary.back(name);
+        }
+        true
     }
     /// Bring app `i` to the front (None: Home).
     pub fn front(&mut self, i: Option<usize>) {
@@ -562,6 +625,21 @@ impl AppHandle<'_> {
     }
     pub fn close(&mut self, fd: i32) -> Result<i32, i32> {
         result(self.syscall(6, [fd as u32, 0, 0, 0, 0, 0]))
+    }
+    pub fn ioctl(&mut self, fd: i32, cmd: u32, arg: u32) -> Result<i32, i32> {
+        result(self.syscall(54, [fd as u32, cmd, arg, 0, 0, 0]))
+    }
+    pub fn write_mem(&mut self, va: u32, data: &[u8]) {
+        let rt = &mut self.w.rt;
+        let app = rt.apps[self.i].as_mut().unwrap();
+        assert!(app.space.write(&mut rt.k, &mut rt.pool, va.into(), data), "write_mem at {va:#x} ({} B)", data.len());
+    }
+    pub fn read_mem(&mut self, va: u32, len: usize) -> Vec<u8> {
+        let rt = &mut self.w.rt;
+        let app = rt.apps[self.i].as_mut().unwrap();
+        let mut out = vec![0u8; len];
+        assert!(app.space.read(&mut rt.k, &mut rt.pool, va.into(), &mut out), "read_mem at {va:#x} ({len} B)");
+        out
     }
     pub fn stat(&mut self, path: &str) -> Result<i32, i32> {
         let p = self.string(0, path);

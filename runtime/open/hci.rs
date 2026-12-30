@@ -144,6 +144,14 @@ fn settle() -> bool {
 pub fn up() -> bool {
     get(0) == MAGIC && get(1) == ON
 }
+/// Asks Radio for the controller, or lets it go, while no multiplexer is
+/// open; an open one asks by itself. A board may keep the controller off
+/// until then, and nothing opens a multiplexer to one that is off.
+pub fn power(on: bool) {
+    if state().is_none() && get(3) != on as u32 {
+        set(3, on as u32);
+    }
+}
 /// The multiplexer's clients (the Bluetooth host's own place among them).
 pub fn clients() -> usize {
     state().as_ref().map_or(0, |b| b.0.clients())

@@ -14,7 +14,6 @@ import tempfile
 import json
 from pathlib import Path
 import subprocess
-import sys
 
 import fogona_recover as recover
 import fogona_repair as repair
@@ -219,6 +218,13 @@ def populate(serial, out, firmware, *, apply=False, approved=None, release_size=
 
 
 def release_image(path):
+    """Read an official .vota or its offline .vkit without loading model payloads."""
+    import agent_release
+    image, receipt, _ = agent_release.read_release(path, verifier=_release_vota)
+    return image, receipt
+
+
+def _release_vota(path):
     import ota_bundle
     import phone_image
     from ota_bundle import sign
@@ -236,6 +242,8 @@ def release_image(path):
     image = data[512:512 + length]
     if ota_bundle.TEST_MARK in image:
         raise repair.RepairError("This is a test image (VIOLET_TEST_USB_PROMPTS), not a release.")
+    if ota_bundle.DEVELOPER_MARK in image:
+        raise repair.RepairError("This is a developer image, not a release.")
     if ota_bundle.image_version(image) != version or phone_image.v4_payload_length(image) != len(image):
         raise repair.RepairError("Signed image version or Android v4 size differs from its bundle.")
     with tempfile.TemporaryDirectory(prefix="fogona-release-check-") as directory:

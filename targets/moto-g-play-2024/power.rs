@@ -318,11 +318,7 @@ pub fn key() -> Message {
         // PM6125 GPIO5 is active low (PPID 0xc4, APID 0x98).
         // RESIN is volume-down on PON Gen2, bit 1 of RT_STS.
         let up = observer_read(0x0900_0c00, RT_STS);
-        let sample = match (up, keys) {
-            (Some(gpio), Some(pon)) => 4 | u32::from(gpio & 1 == 0) | u32::from(pon & 2),
-            _ => 0,
-        };
-        unsafe { (0x0901_5004 as *mut u32).write_volatile(sample) };
+        unsafe { gauge::telemetry::keys(gauge::TELEMETRY_BASE as *mut u32, up.map(u32::from), keys.map(u32::from)) };
     }
     match (pon_read(SUBTYPE), keys) {
         (Some(4), Some(keys)) => Message::result(u32::from(keys & 1)),
@@ -436,7 +432,9 @@ pub fn battery_percent() -> i32 {
     gauge::sample().map_or(-1, |r| i32::from(r.soc))
 }
 pub fn read() -> Message {
-    gauge::sample().map_or_else(|| Message::error(OFFLINE), |r| Message::result(r.soc.into()).with_arg(r.mv.into()))
+    gauge::sample().map_or_else(|| Message::error(OFFLINE), |r| {
+        Message::result(r.soc.into()).with_arg(r.mv.into()).with_battery_current(r.ma)
+    })
 }
 pub fn radio_rails(_: bool) -> Message {
     Message::error(OFFLINE)
@@ -451,6 +449,7 @@ pub const ZONE: Zone = Zone {
 };
 pub struct Hardware {
     pub charger: Charger,
+    on_battery: charger::OnBattery,
     se1: Se1Bus,
     motor: Motor,
     dvdd: Dvdd,
@@ -461,11 +460,16 @@ const ACCEL_MAGIC: u32 = 0x4343_4156;
 #[cfg(daily_audio)]
 const ACCEL_PAGE: usize = 0x0901_a000;
 
-// No programmable operating points on this board yet. Keep the boot clocks.
+// No operating points for Power's governor on this board: the supervisor
+// holds the clusters' points itself (fogona_supervisor.h `fogona_thermal_guard`)
+// and takes them down while the phone rests (`publish`, cpu_rest.h).
 impl Hardware {
     pub fn start() -> Self {
+        // A Power that starts again starts awake.
+        unsafe { gauge::telemetry::rest(gauge::TELEMETRY_BASE as *mut u32, false) };
         Self {
             charger: Charger::new(),
+            on_battery: charger::OnBattery::new(),
             se1: Se1Bus::new(),
             motor: Motor::start(),
             dvdd: Dvdd { state: motor::STATE_UNKNOWN, survey: motor::Survey::default(), refusal: None },
@@ -488,6 +492,13 @@ impl Board for Hardware {
         // Bootstrap writes 1 to telemetry word 16 on USB SET_CONFIGURATION, 0 on disconnect/reset.
         let usb_host = unsafe { (gauge::TELEMETRY_BASE as *const u32).add(16).read_volatile() != 0 };
         self.charger.usb_host(usb_host);
+        let base = gauge::TELEMETRY_BASE as *mut u32;
+        let (ask, sample) = unsafe { (base.add(gauge::telemetry::ON_BATTERY).read_volatile(), base.read_volatile()) };
+        // No reading (u32::MAX) is no charge known: not on the battery then.
+        let percent = if sample == u32::MAX { -1 } else { (sample >> 16) as i32 };
+        let left = self.on_battery.left(ask, percent, now);
+        self.charger.on_battery(left != 0);
+        unsafe { base.add(gauge::telemetry::ON_BATTERY_LEFT).write_volatile(left) };
         let report = self.charger.tick(&mut self.se1, &FOGONA_CANDIDATES, battery_mc, now);
         self.se1.publish_diag();
         let words = report.words();
@@ -514,7 +525,13 @@ impl Board for Hardware {
         command(value).op == OK
     }
     fn screen_peripherals(&mut self, _: bool) {}
-    fn publish(&mut self, _: &Snapshot) {}
+    /// After every request and deadline: whether the phone rests (the screen
+    /// off, no wake lock), for the supervisor's hold on the CPU clusters.
+    fn publish(&mut self, s: &Snapshot) {
+        unsafe {
+            gauge::telemetry::rest(gauge::TELEMETRY_BASE as *mut u32, gauge::telemetry::rests(s.screen_on, s.locks));
+        }
+    }
     fn accel_sample(&mut self) -> Option<AccelSample> {
         #[cfg(daily_audio)]
         {

@@ -15,9 +15,16 @@ import sys
 
 # what the system's text can reach: Latin with its extensions (Vietnamese too), the
 # combining marks, punctuation, currency, letterlike symbols, arrows, maths, shapes
-KEEP = [(0x0000, 0x036F), (0x1E00, 0x1EFF), (0x2000, 0x206F), (0x20A0, 0x20CF), (0x2100, 0x214F),
-        (0x2190, 0x21FF), (0x2200, 0x22FF), (0x2300, 0x23FF), (0x25A0, 0x25FF), (0x2600, 0x26FF),
-        (0xFB00, 0xFB06), (0xFFFD, 0xFFFD)]
+KEEP_EN = [(0x0000, 0x036F), (0x1E00, 0x1EFF), (0x2000, 0x206F), (0x20A0, 0x20CF), (0x2100, 0x214F),
+           (0x2190, 0x21FF), (0x2200, 0x22FF), (0x2300, 0x23FF), (0x25A0, 0x25FF), (0x2600, 0x26FF),
+           (0xFB00, 0xFB06), (0xFFFD, 0xFFFD)]
+# Japanese text: punctuation and iteration marks, kana with combining voicing marks,
+# kanji and compatibility ideographs, fullwidth and halfwidth forms, circled digits
+KEEP_JA_EXTRA = [(0x2460, 0x24FF), (0x2500, 0x257F), (0x3000, 0x303F), (0x3040, 0x309F),
+                 (0x30A0, 0x30FF), (0x31F0, 0x31FF), (0x3200, 0x33FF), (0x3400, 0x4DBF),
+                 (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0xFF00, 0xFFEF)]
+KEEP = KEEP_EN
+PROFILES = {"en": KEEP_EN, "ja": KEEP_EN + KEEP_JA_EXTRA}
 
 
 def _tables(d):
@@ -34,7 +41,9 @@ def _cmap(d, t):
     n = struct.unpack(">H", d[off + 2:off + 4])[0]
     m = {}
     for i in range(n):
-        _pid, _eid, so = struct.unpack(">HHI", d[off + 4 + 8 * i:off + 12 + 8 * i])
+        pid, eid, so = struct.unpack(">HHI", d[off + 4 + 8 * i:off + 12 + 8 * i])
+        if not (pid == 0 or (pid == 3 and eid in (1, 10))):
+            continue  # Unicode subtables only; a legacy encoding would map other codepoints
         s = off + so
         fmt = struct.unpack(">H", d[s:s + 2])[0]
         if fmt == 4:
@@ -66,7 +75,7 @@ def _cmap(d, t):
     return m
 
 
-def trim(d):
+def trim(d, keep=None):
     """The font with the outlines of unreached glyphs emptied; the same bytes if it cannot be
     read as a glyf font."""
     t = _tables(d)
@@ -81,7 +90,8 @@ def trim(d):
         loca = [2 * v for v in struct.unpack(">%dH" % (count + 1), d[lo:lo + 2 * (count + 1)])]
     go, _ = t["glyf"]
     glyph = lambda g: d[go + loca[g]:go + loca[g + 1]]
-    keep = {0} | {g for c, g in _cmap(d, t).items() if any(a <= c <= b for a, b in KEEP) and g < count}
+    ranges = KEEP if keep is None else keep
+    keep = {0} | {g for c, g in _cmap(d, t).items() if any(a <= c <= b for a, b in ranges) and g < count}
     # the parts of composite glyphs are kept with them
     todo = list(keep)
     while todo:
@@ -145,7 +155,11 @@ def kept(d):
 
 
 if __name__ == "__main__":
-    src = open(sys.argv[1], "rb").read()
-    out = trim(src)
-    open(sys.argv[2], "wb").write(out)
-    print(f"{sys.argv[1]}: {len(src)} -> {len(out)} bytes, outlines {kept(src)} -> {kept(out)}")
+    args = sys.argv[1:]
+    profile = "en"
+    if len(args) >= 2 and args[0] == "--profile":
+        profile, args = args[1], args[2:]
+    src = open(args[0], "rb").read()
+    out = trim(src, PROFILES[profile])
+    open(args[1], "wb").write(out)
+    print(f"[{profile}] {args[0]}: {len(src)} -> {len(out)} bytes, outlines {kept(src)} -> {kept(out)}")

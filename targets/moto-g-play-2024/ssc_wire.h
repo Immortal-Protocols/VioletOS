@@ -13,6 +13,7 @@
 #define SSC_MSGID_SUID_EVENT          768u
 #define SSC_MSGID_SUID_DISCOVERY_DONE 769u
 #define SSC_MSGID_ATTR_REQ            1u
+#define SSC_MSGID_CLIENT_DISABLE      10u  /* sns_client.proto: this client's stream ends */
 #define SSC_MSGID_ATTR_EVENT          128u
 #define SSC_MSGID_STD_SENSOR_CONFIG   513u
 #define SSC_MSGID_STD_SENSOR_EVENT    1025u
@@ -61,6 +62,8 @@ struct ssc_accel_sample {
 
 int ssc_encode_suid_lookup_req(uint8_t *out, size_t cap, size_t *len,
                                const char *data_type, size_t data_type_len, int default_only);
+int ssc_encode_stream_off_req(uint8_t *out, size_t cap, size_t *len,
+                              const struct ssc_suid *suid);
 int ssc_encode_accel_stream_req(uint8_t *out, size_t cap, size_t *len,
                                 const struct ssc_suid *suid, uint32_t sample_rate_f32_bits);
 

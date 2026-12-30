@@ -1,4 +1,13 @@
-caps:
-tmp: .faceplate-ask .faceplate-open .faceplate-mine
+# What My Violet may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
+# phone-data: it reads what the phone was used for, how much room there is and how much an app keeps (runtime/open/diary.rs, `storage`). It has no
+# network, and the two together are refused: what somebody uses all day stays on the phone.
+# install-apps: it deletes an app and takes it back, and clears what one keeps (`install-app .remove`, `.undo`, `.clear`), and nothing else of that.
+caps: phone-data install-apps
+# /tmp/.faceplate-mine: whose page the App Store leads to; .faceplate-mine.known: what came out of one's own apps, from there.
+# /tmp/.home-tiles: the tiles on Home; .home-wants: what is switched here.
+# /tmp/.app-picture: what an app somebody made looked like last, for the phone on its page (`picture NAME`, runtime/open/device.rs): who may
+# read this may ask for it, so no other manifest names it.
+# /tmp/.clip: what was copied last, for the names that are typed here (../../lib/violet/src/select).
+tmp: .faceplate-ask .faceplate-open .faceplate-mine .home-tiles .home-wants .app-picture .clip
 # Why it asks, under the question of Studio's prompt (Faceplate os/shell.js PROMPTS).
-why: The apps it builds for you go on Home.
+why: So it can delete the apps you do not want any more, or what they saved.

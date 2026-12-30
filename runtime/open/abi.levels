@@ -1,0 +1,246 @@
+# What each API level added to the device ABI (runtime/open/abi.rs and the
+# /dev/violet devices). Written by tools/abi_snapshot.py --update and checked
+# by `make test-unit`. Lines are never edited or deleted: a level only adds,
+# except a breaking release, which also lists what it removed.
+
+level 1
+call accept = 202
+call accept4 = 242
+call bind = 200
+call brk = 214
+call chdir = 49
+call clock_getres = 114
+call clock_gettime = 113
+call clock_nanosleep = 115
+call clock_settime = 112
+call clone = 220
+call clone3 = 435
+call close = 57
+call close_range = 436
+call connect = 203
+call dup = 23
+call dup3 = 24
+call epoll_create1 = 20
+call epoll_ctl = 21
+call epoll_pwait = 22
+call eventfd2 = 19
+call execve = 221
+call execveat = 281
+call exit = 93
+call exit_group = 94
+call faccessat = 48
+call faccessat2 = 439
+call fadvise64 = 223
+call fallocate = 47
+call fchdir = 50
+call fchmod = 52
+call fchmodat = 53
+call fchown = 55
+call fchownat = 54
+call fcntl = 25
+call fdatasync = 83
+call flock = 32
+call fstat = 80
+call fstatfs = 44
+call fsync = 82
+call ftruncate = 46
+call futex = 98
+call get_robust_list = 100
+call getcwd = 17
+call getdents64 = 61
+call getegid = 177
+call geteuid = 175
+call getgid = 176
+call getitimer = 102
+call getpeername = 205
+call getpgid = 155
+call getpid = 172
+call getppid = 173
+call getpriority = 141
+call getrandom = 278
+call getrlimit = 163
+call getrusage = 165
+call getsockname = 204
+call getsockopt = 209
+call gettid = 178
+call gettimeofday = 169
+call getuid = 174
+call inotify_init1 = 26
+call ioctl = 29
+call kill = 129
+call landlock_add_rule = 445
+call landlock_create_ruleset = 444
+call landlock_restrict_self = 446
+call linkat = 37
+call listen = 201
+call lseek = 62
+call madvise = 233
+call membarrier = 283
+call memfd_create = 279
+call mkdirat = 34
+call mlock = 228
+call mmap = 222
+call mprotect = 226
+call mremap = 216
+call msync = 227
+call munlock = 229
+call munmap = 215
+call nanosleep = 101
+call newfstatat = 79
+call openat = 56
+call pipe2 = 59
+call ppoll = 73
+call prctl = 167
+call pread64 = 67
+call preadv = 69
+call prlimit64 = 261
+call pselect6 = 72
+call pwrite64 = 68
+call pwritev = 70
+call read = 63
+call readlinkat = 78
+call readv = 65
+call recvfrom = 207
+call recvmmsg = 243
+call recvmsg = 212
+call renameat = 38
+call renameat2 = 276
+call rt_sigaction = 134
+call rt_sigpending = 136
+call rt_sigprocmask = 135
+call rt_sigqueueinfo = 138
+call rt_sigreturn = 139
+call rt_sigsuspend = 133
+call rt_sigtimedwait = 137
+call rt_tgsigqueueinfo = 240
+call sched_getaffinity = 123
+call sched_setaffinity = 122
+call sched_yield = 124
+call seccomp = 277
+call sendfile = 71
+call sendmmsg = 269
+call sendmsg = 211
+call sendto = 206
+call set_robust_list = 99
+call set_tid_address = 96
+call setitimer = 103
+call setpgid = 154
+call setpriority = 140
+call setrlimit = 164
+call setsid = 157
+call setsockopt = 208
+call settimeofday = 170
+call shutdown = 210
+call sigaltstack = 132
+call socket = 198
+call socketpair = 199
+call statfs = 43
+call statx = 291
+call symlinkat = 36
+call sync = 81
+call sync_file_range = 84
+call sysinfo = 179
+call tgkill = 131
+call timer_create = 107
+call timer_delete = 111
+call timer_getoverrun = 109
+call timer_gettime = 108
+call timer_settime = 110
+call timerfd_create = 85
+call timerfd_gettime = 87
+call timerfd_settime = 86
+call times = 153
+call tkill = 130
+call truncate = 45
+call umask = 166
+call uname = 160
+call unlinkat = 35
+call utimensat = 88
+call wait4 = 260
+call waitid = 95
+call write = 64
+call writev = 66
+const AUDIO_FMT_F32LE: u32 = 2
+const AUDIO_FMT_S16LE: u32 = 1
+const AUDIO_IOC_CONFIG: u32 = 0x5610
+const AUDIO_IOC_DROP: u32 = 0x5612
+const AUDIO_IOC_MEDIA: u32 = 0x5611
+const CAMERA_FAILED: u32 = 3
+const CAMERA_MAGIC: u32 = 0x3146_4356
+const CAMERA_RAW10: u32 = 2
+const CAMERA_RAW8: u32 = 1
+const CAMERA_STREAMING: u32 = 2
+const CAMERA_TORN: u32 = 1 << 31
+const DEV_AUDIO: &str = "/dev/violet/audio"
+const DEV_BIO: &str = "/dev/violet/bio"
+const DEV_CAMERA: &str = "/dev/violet/camera"
+const DEV_EVENTS: &str = "/dev/violet/events"
+const DEV_MIC: &str = "/dev/violet/mic"
+const DEV_SCREEN: &str = "/dev/violet/screen"
+const DEV_SYS: &str = "/dev/violet/sys"
+const EVENT_APP_API: u16 = 13
+const EVENT_JACK: u16 = 6
+const EVENT_KEY_DOWN: u16 = 4
+const EVENT_KEY_UP: u16 = 5
+const EVENT_LIFECYCLE: u16 = 7
+const EVENT_MEDIA: u16 = 14
+const EVENT_POINTER: u16 = 9
+const EVENT_TEXT: u16 = 8
+const EVENT_TOP: u16 = 15
+const EVENT_TOUCH_DOWN: u16 = 1
+const EVENT_TOUCH_MOVE: u16 = 2
+const EVENT_TOUCH_SLOT_DOWN: u16 = 10
+const EVENT_TOUCH_SLOT_MOVE: u16 = 11
+const EVENT_TOUCH_SLOT_UP: u16 = 12
+const EVENT_TOUCH_UP: u16 = 3
+const FOCUS_LOOKS: u16 = 3
+const KEY_FINGER: u16 = 5
+const KEY_HOME: u16 = 3
+const KEY_POWER: u16 = 4
+const KEY_VOL_DOWN: u16 = 2
+const KEY_VOL_UP: u16 = 1
+const LIFECYCLE_APPS_CHANGED: i32 = 5
+const LIFECYCLE_CONFIG_CHANGED: i32 = 7
+const LIFECYCLE_FOCUS_GAINED: i32 = 1
+const LIFECYCLE_FOCUS_LOST: i32 = 2
+const LIFECYCLE_LOW_MEMORY: i32 = 4
+const LIFECYCLE_QUIT: i32 = 3
+const LIFECYCLE_SEARCH: i32 = 8
+const PIXEL_FORMAT_BGRA8888: u32 = 1
+const SCREEN_IOC_INFO: u32 = 0x5601
+const SCREEN_IOC_VSYNC_INFO: u32 = 0x5605
+const SCREEN_IOC_WAIT_VSYNC: u32 = 0x5604
+device /dev/violet/agent
+device /dev/violet/audio
+device /dev/violet/bio
+device /dev/violet/bluetooth
+device /dev/violet/camera
+device /dev/violet/events
+device /dev/violet/gpu
+device /dev/violet/hci
+device /dev/violet/mic
+device /dev/violet/screen
+device /dev/violet/sys
+device /dev/violet/usb-serial
+device /dev/violet/vpn
+struct AudioConfig { sample_rate: u32, channels: u32, format: u32, keep_in_bg: u32 }
+struct AudioRingHeader { magic: u32, capacity_bytes: u32, write_pos: u32, read_pos: u32, underruns: u32, sample_rate: u32 }
+struct CameraFrame { magic: u32, sequence: u32, width: u32, height: u32, stride: u32, format: u32, sensor: u32, state: u32 }
+struct InputEvent { timestamp_us: u64, kind: u16, code: u16, x: i32, y: i32, value: i32 }
+struct PresentRect { x: u32, y: u32, width: u32, height: u32, buffer_index: u32, flags: u32 }
+struct SurfaceInfo { width: u32, height: u32, stride_bytes: u32, format: u32, buffers: u32, buffer_bytes: u32 }
+struct VsyncInfo { seq: u32, period_us: u32, timestamp_us: u64 }
+sys api
+sys consent
+sys device
+sys get
+sys haptic
+sys home
+sys location
+sys log
+sys multitouch
+sys python-fault
+sys running
+sys set
+sys time
+sys top

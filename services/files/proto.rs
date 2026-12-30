@@ -139,9 +139,10 @@ pub const STATFS: u32 = 29;
 // ---- Storage itself, for what is still the Open Runtime's ----
 
 /// A request to Storage's filesystem server of `arg` bytes in the window
-/// (services/storage/vfsproto.rs), one of UNLOCK, DISK_INFO, APPS_SEAL and
-/// APPS_CHECK only, with no path: its answer (vfsproto `REPLY` onwards) in
-/// the window, words [status, epoch, value low, high, more, length].
+/// (services/storage/vfsproto.rs), one of UNLOCK, DISK_INFO, STATFS (the
+/// volume's own counts), APPS_SEAL and APPS_CHECK only, with no path: its
+/// answer (vfsproto `REPLY` onwards) in the window, words [status, epoch,
+/// value low, high, more, length].
 pub const RELAY: u32 = 30;
 /// Sectors of the installed apps' extent: Runtime's APPSTORE request words
 /// [op (GET or EXECUTE)], `value` (never with vfsproto's VFS bit nor the

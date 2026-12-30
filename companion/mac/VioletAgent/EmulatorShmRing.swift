@@ -66,6 +66,11 @@ struct ShmCmdResult {
     let data: Data
     let roundTripUs: Double
 
+    static let sessionChanged = ShmCmdResult(
+        ok: false, status: -125, arg0: 0, arg1: 0, guestTimestampNs: 0,
+        data: Data("{\"ok\":false,\"error\":\"emulator session changed\"}".utf8), roundTripUs: 0
+    )
+
     var text: String {
         String(data: data, encoding: .utf8) ?? ""
     }
@@ -84,6 +89,273 @@ struct ShmCmdResult {
         }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? nil : t
+    }
+}
+
+/// A successful launch command only means Runtime created the process. Keep
+/// startup confirmation separate so an import crash cannot be reported as open.
+struct PreviewAppLaunchConfirmation {
+    enum Decision: Equatable { case waiting, confirmed, failed(String) }
+    static let startupObservationSeconds: TimeInterval = 2
+    static let timeoutSeconds: TimeInterval = 5
+    let name: String
+    let expectedPID: UInt32
+    private var bootEpoch: UInt32?
+    private var observedPID: UInt32?
+    private var firstForegroundAt: TimeInterval?
+
+    init(name: String, pid: UInt32, bootEpoch: UInt32?) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = trimmed.hasPrefix("/apps/") ? String(trimmed.dropFirst(6)) : trimmed
+        self.expectedPID = pid
+        self.bootEpoch = bootEpoch
+    }
+
+    mutating func observe(_ result: ShmCmdResult, bootEpoch currentEpoch: UInt32?, elapsed: TimeInterval) -> Decision {
+        if let bootEpoch, let currentEpoch, bootEpoch != currentEpoch {
+            return .failed("Preview restarted before the app's launch could be confirmed.")
+        }
+        if bootEpoch == nil { bootEpoch = currentEpoch }
+        guard result.ok, let json = result.json, json["ok"] as? Bool == true,
+              let rows = json["apps"] as? [[String: Any]] else {
+            firstForegroundAt = nil
+            return elapsed >= Self.timeoutSeconds ? .failed("Preview could not verify whether \(name) stayed open.") : .waiting
+        }
+        guard let row = rows.first(where: { $0["name"] as? String == name }),
+              row["running"] as? Bool == true,
+              let pid = row["pid"] as? NSNumber, pid.uint32Value != 0 else {
+            return .failed("\(name) exited during startup. Check its runtime log for the error.")
+        }
+        if (expectedPID != 0 && pid.uint32Value != expectedPID) || (observedPID != nil && observedPID != pid.uint32Value) {
+            return .failed("\(name)'s process changed before its launch could be confirmed.")
+        }
+        observedPID = pid.uint32Value
+        guard row["fg"] as? Bool == true else {
+            return .failed("\(name) left the foreground before its launch could be confirmed.")
+        }
+        if firstForegroundAt == nil { firstForegroundAt = elapsed }
+        if elapsed - (firstForegroundAt ?? elapsed) >= Self.startupObservationSeconds { return .confirmed }
+        return elapsed >= Self.timeoutSeconds ? .failed("Preview could not verify whether \(name) stayed open.") : .waiting
+    }
+}
+
+/// Parsed snapshot of `runtime/open/appstore.rs::Store::list()` via VSHM `shellQuery("installed")`.
+struct PreviewAppStoreInventory: Equatable {
+    /// Matches `runtime/open/appstore.rs::ENTRIES` (31 directory slots including packages).
+    static let maxEntries = 31
+
+    struct Entry: Equatable {
+        let name: String
+        let bytes: UInt64
+        let title: String
+        let isPackage: Bool
+    }
+
+    struct Diagnosis: Equatable {
+        let message: String
+        let isConflict: Bool
+    }
+
+    let entries: [Entry]
+    let freeBytes: UInt64?
+
+    static func parse(shellInstalledOutput text: String) -> PreviewAppStoreInventory? {
+        var entries: [Entry] = []
+        var freeBytes: UInt64?
+        var sawAnyLine = false
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard !line.isEmpty else { continue }
+            sawAnyLine = true
+            let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let name = parts[0]
+            if name == ".free" {
+                freeBytes = UInt64(parts[1])
+                continue
+            }
+            let bytes = UInt64(parts[1]) ?? 0
+            let title = parts.count >= 3 ? parts[2] : name
+            let isPackage = parts.count >= 4 && parts[3] == "package"
+            entries.append(Entry(name: name, bytes: bytes, title: title, isPackage: isPackage))
+        }
+        guard sawAnyLine, freeBytes != nil || !entries.isEmpty else { return nil }
+        return PreviewAppStoreInventory(entries: entries, freeBytes: freeBytes)
+    }
+
+    /// Returns a specific, actionable conflict message if the guest app store cannot accept `name`
+    /// (slot cap reached for a new app, package name collision, or insufficient free space).
+    /// Returns `nil` when an existing non-package app is being updated and space is available.
+    func installConflictMessage(for name: String, payloadBytes: Int) -> String? {
+        if let existing = entries.first(where: { $0.name == name }) {
+            if existing.isPackage {
+                return "Cannot install '\(name)' in Preview because that name is reserved by a system package."
+            }
+            if let freeBytes, UInt64(max(0, payloadBytes)) > freeBytes {
+                return "Preview app storage is full — remove an app in Preview to free space before updating '\(name)'."
+            }
+            return nil
+        }
+        if entries.count >= Self.maxEntries {
+            return "Preview is full (\(entries.count)/\(Self.maxEntries) installed app slots used) — remove an app in Preview to install '\(name)'."
+        }
+        if let freeBytes, UInt64(max(0, payloadBytes)) > freeBytes {
+            return "Preview app storage is full — remove an app in Preview to free space before installing '\(name)'."
+        }
+        return nil
+    }
+
+    static func diagnoseInstallFailure(
+        name: String,
+        payloadBytes: Int,
+        result: ShmCmdResult,
+        installedInventory: PreviewAppStoreInventory?
+    ) -> Diagnosis {
+        // A new guest can report exact storage or staging conflicts before
+        // transfer. Older images still use the inventory fallback below.
+        if [-28, -16].contains(result.status), let reason = result.errorMessage, !reason.isEmpty {
+            return Diagnosis(message: "Preview could not install '\(name)' (\(reason)).", isConflict: true)
+        }
+        if let conflict = installedInventory?.installConflictMessage(for: name, payloadBytes: payloadBytes) {
+            return Diagnosis(message: conflict, isConflict: true)
+        }
+        if let guestErr = result.errorMessage, !guestErr.isEmpty {
+            return Diagnosis(message: "Preview could not install '\(name)' (\(guestErr)).", isConflict: false)
+        }
+        return Diagnosis(
+            message: "Shared-RAM VBDL1 bundle push for '\(name)' failed or timed out.",
+            isConflict: false
+        )
+    }
+}
+
+/// A local VBDL uses one validated descriptor for both identity and delivery.
+/// The guest still checks the digest, complete metadata and installed contents.
+enum PreviewInstallPayload: Sendable {
+    static let maxBundleBytes = 512 << 20
+    static let legacyBundleBytes = 128 << 20
+    static let chunkBytes = 64 << 10
+
+    case bytes(Data)
+    case bundle(FileHandle, length: Int, digest: Data)
+
+    var count: Int {
+        switch self {
+        case .bytes(let data): return data.count
+        case .bundle(_, let length, _): return length
+        }
+    }
+
+    var digest: Data {
+        switch self {
+        case .bytes(let data): return Data(SHA256.hash(data: data))
+        case .bundle(_, _, let digest): return digest
+        }
+    }
+
+    enum Failure: LocalizedError {
+        case invalid, changed
+        var errorDescription: String? {
+            switch self {
+            case .invalid: return "Invalid VBDL1 header or declared bundle size."
+            case .changed: return "The bundle changed during installation. Rebuild it and try again."
+            }
+        }
+    }
+
+    static func validatedBundle(_ file: FileHandle, count: Int) throws -> Self {
+        guard (64...maxBundleBytes).contains(count) else { throw Failure.invalid }
+        let header = try read(file, length: 64)
+        func word(_ offset: Int) -> Int {
+            (0..<4).reduce(0) { $0 | (Int(header[offset + $1]) << ($1 * 8)) }
+        }
+        guard header.starts(with: "VBDL1\0\0\0".utf8), word(8) == 1, word(12) <= 1,
+              (1...16_384).contains(word(16)), word(44) == count else { throw Failure.invalid }
+
+        // Pin the bytes before authorizing an install. Re-hash what is actually
+        // sent so that in-place writes cannot silently change an approved build.
+        var sha = SHA256()
+        sha.update(data: header)
+        var remaining = count - header.count
+        while remaining > 0 {
+            try Task.checkCancellation()
+            let chunk = try read(file, length: min(chunkBytes, remaining))
+            sha.update(data: chunk)
+            remaining -= chunk.count
+        }
+        guard try file.seekToEnd() == count else { throw Failure.changed }
+        try file.seek(toOffset: 0)
+        return .bundle(file, length: count, digest: Data(sha.finalize()))
+    }
+
+    private static func read(_ file: FileHandle, length: Int) throws -> Data {
+        // FileHandle may autorelease the backing NSData. Drain those temporary
+        // references per read, even on a worker without a run loop.
+        try autoreleasepool {
+            guard let data = try file.read(upToCount: length), data.count == length else { throw Failure.changed }
+            return data
+        }
+    }
+
+    func install(
+        name: String, title: String?, rawELF: Bool, replace: Bool,
+        cancelled: () -> Bool = { Task.isCancelled },
+        progress: (Int) -> Void = { _ in },
+        send: (UInt16, UInt16, UInt32, Data, Data?) -> ShmCmdResult
+    ) -> ShmCmdResult {
+        func failure(_ message: String, status: Int32 = -22) -> ShmCmdResult {
+            ShmCmdResult(ok: false, status: status, arg0: 0, arg1: 0, guestTimestampNs: 0,
+                         data: Data(message.utf8), roundTripUs: 0)
+        }
+        guard count > 0, let size = UInt32(exactly: count) else { return failure("invalid artifact size") }
+        guard !cancelled() else { return failure("install cancelled", status: -125) }
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let nameData = Data(name.utf8)
+        var beginPayload = nameData
+        beginPayload.append(0)
+        beginPayload.append(contentsOf: (title?.isEmpty == false ? title! : name).utf8)
+        let flags: UInt16 = (replace ? EmulatorShmRing.cmdFlagReplace : 0) | (rawELF ? EmulatorShmRing.cmdFlagRawELF : 0)
+        let begin = send(EmulatorShmRing.cmdInstallBegin, flags, size, beginPayload, nil)
+        guard begin.ok else { return begin }
+
+        // Never abort a rejected BEGIN (another upload may own the slot) or
+        // retry an uncertain COMMIT. All other early exits release our staging.
+        var committing = false
+        defer {
+            if !committing { _ = send(EmulatorShmRing.cmdInstallAbort, 0, 0, nameData, nil) }
+        }
+        var sha = SHA256()
+        var offset = 0
+        while offset < count {
+            guard !cancelled() else { return failure("install cancelled", status: -125) }
+            let length = min(Self.chunkBytes, count - offset)
+            let chunk: Data
+            switch self {
+            case .bytes(let data):
+                let start = data.startIndex + offset
+                chunk = data.subdata(in: start..<(start + length))
+            case .bundle(let file, _, _):
+                do { chunk = try Self.read(file, length: length) }
+                catch { return failure("Bundle read failed or the file was truncated.") }
+            }
+            sha.update(data: chunk)
+            let result = send(EmulatorShmRing.cmdInstallChunk, 0, UInt32(offset), nameData, chunk)
+            guard result.ok else { return result }
+            offset += length
+            progress(offset)
+        }
+        let digest = Data(sha.finalize())
+        if case .bundle(let file, _, let expected) = self {
+            guard digest == expected, (try? file.seekToEnd()) == UInt64(count) else {
+                return failure(Failure.changed.localizedDescription)
+            }
+        }
+        guard !cancelled() else { return failure("install cancelled", status: -125) }
+        committing = true
+        let commit = send(EmulatorShmRing.cmdInstallCommit, flags, size, digest, nil)
+        return ShmCmdResult(ok: commit.ok, status: commit.status, arg0: commit.arg0, arg1: commit.arg1,
+                            guestTimestampNs: commit.guestTimestampNs, data: commit.data,
+                            roundTripUs: Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1000.0)
     }
 }
 
@@ -184,6 +456,7 @@ final class EmulatorShmRing {
     private let stateLock = NSLock()
     private let touchLock = NSLock()
     private let cmdLock = NSLock()
+    private let installLock = NSLock()
     private let waitersLock = NSLock()
     private let logLock = NSLock()
 
@@ -382,7 +655,7 @@ final class EmulatorShmRing {
         touchLock.lock()
         cmdLock.lock()
         stateLock.lock()
-        failAllWaitersLocked(message: "emulator reset")
+        failAllWaiters(message: "emulator reset")
         if let ptr = basePtr {
             let sess = Self.nextNonZeroSessionId()
             Self.initShmMemory(base: ptr, sessionId: sess)
@@ -429,9 +702,11 @@ final class EmulatorShmRing {
             readerDoneSem.wait()
         }
 
-        waitersLock.lock()
-        failAllWaitersLocked(message: "emulator detached")
-        waitersLock.unlock()
+        // basePtr is nil. Let any writer finish using the old mapping before
+        // failing its waiter and unmapping the command and bulk rings.
+        cmdLock.lock()
+        failAllWaiters(message: "emulator detached")
+        cmdLock.unlock()
 
         if oldFD >= 0 {
             Darwin.close(oldFD)
@@ -445,7 +720,9 @@ final class EmulatorShmRing {
         stateLock.unlock()
     }
 
-    private func failAllWaitersLocked(message: String) {
+    private func failAllWaiters(message: String) {
+        waitersLock.lock()
+        defer { waitersLock.unlock() }
         let now = DispatchTime.now().uptimeNanoseconds
         let errData = Data("{\"ok\":false,\"error\":\"\(message)\"}".utf8)
         for (_, pair) in waiters {
@@ -474,17 +751,29 @@ final class EmulatorShmRing {
             && Self.loadU32(ptr, Self.offG2HDisplayAck + 0x08) == sessionIdSnapshot()
     }
 
-    var isGuestReady: Bool {
-        guard let ptr = currentBasePtr() else { return false }
+    var isGuestReady: Bool { readyGuestSession != nil }
+
+    var readyGuestSession: UInt32? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let ptr = basePtr else { return nil }
         OSMemoryBarrier()
-        return Self.loadU32(ptr, Self.offG2HHdr + 0x00) == Self.vshmMagic
-            && Self.loadU32(ptr, Self.offG2HHdr + 0x08) == sessionIdSnapshot()
+        guard Self.loadU32(ptr, Self.offG2HHdr) == Self.vshmMagic,
+              Self.loadU32(ptr, Self.offG2HHdr + 0x08) == sessionId else { return nil }
+        return sessionId
     }
 
     private func currentBasePtr() -> UnsafeMutableRawPointer? {
         stateLock.lock()
         defer { stateLock.unlock() }
         return basePtr
+    }
+
+    // Called under cmdLock, including while waiting for ring capacity.
+    private func canWriteCommand(to ptr: UnsafeMutableRawPointer, session: UInt32?) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return basePtr == ptr && (session == nil || session == sessionId)
     }
 
     private func sessionIdSnapshot() -> UInt32 {
@@ -584,7 +873,8 @@ final class EmulatorShmRing {
         arg1: UInt32 = 0,
         arg2: UInt64 = 0,
         payload: Data = Data(),
-        timeoutMs: Int = 3000
+        timeoutMs: Int = 3000,
+        expectedSession: UInt32? = nil
     ) -> ShmCmdResult {
         guard let ptr = currentBasePtr(), isGuestReady else {
             return ShmCmdResult(
@@ -608,6 +898,10 @@ final class EmulatorShmRing {
         // Backpressure check against guest cmd_tail
         let backDeadline = startNs &+ UInt64(max(100, timeoutMs)) * 1_000_000
         while true {
+            guard canWriteCommand(to: ptr, session: expectedSession) else {
+                cmdLock.unlock()
+                return .sessionChanged
+            }
             OSMemoryBarrier()
             let cmdTail = Self.loadU32(ptr, Self.offG2HHdr + 0x18)
             if cmdHead &- cmdTail < UInt32(Self.cmdRingCap - 1) {
@@ -770,67 +1064,55 @@ final class EmulatorShmRing {
         replace: Bool = true,
         timeoutMs: Int = 15000
     ) -> ShmCmdResult {
-        guard !data.isEmpty else {
+        installArtifact(name: name, title: title, source: .bytes(data), session: sessionIdSnapshot(),
+                        rawELF: rawELF, replace: replace, timeoutMs: timeoutMs)
+    }
+
+    func installArtifact(
+        name: String,
+        title: String? = nil,
+        source: PreviewInstallPayload,
+        session: UInt32,
+        rawELF: Bool = false,
+        replace: Bool = true,
+        timeoutMs: Int = 15000,
+        cancelled: () -> Bool = { Task.isCancelled },
+        progress: (Int) -> Void = { _ in }
+    ) -> ShmCmdResult {
+        // The guest has one staging slot. Phone Twin can also install between chunks.
+        guard installLock.try() else {
             return ShmCmdResult(
-                ok: false, status: -22, arg0: 0, arg1: 0, guestTimestampNs: 0,
-                data: Data("{\"ok\":false,\"error\":\"empty artifact\"}".utf8),
-                roundTripUs: 0
+                ok: false, status: -16, arg0: 0, arg1: 0, guestTimestampNs: 0,
+                data: Data("install already in progress".utf8), roundTripUs: 0
             )
         }
-        let startNs = DispatchTime.now().uptimeNanoseconds
-        let effectiveTitle = (title?.isEmpty == false ? title! : name)
-        var beginPayload = Data(name.utf8)
-        beginPayload.append(0)
-        beginPayload.append(Data(effectiveTitle.utf8))
-        let beginFlags: UInt16 = (replace ? Self.cmdFlagReplace : 0) | (rawELF ? Self.cmdFlagRawELF : 0)
+        defer { installLock.unlock() }
 
-        let beginRes = sendCommand(
-            op: Self.cmdInstallBegin,
-            flags: beginFlags,
-            arg0: UInt32(data.count),
-            payload: beginPayload,
-            timeoutMs: timeoutMs
-        )
-        guard beginRes.ok else { return beginRes }
-
-        let nameData = Data(name.utf8)
-        let chunkLimit = 64 * 1024
-        var offset = 0
-        while offset < data.count {
-            let chunkLen = min(chunkLimit, data.count - offset)
-            let chunk = data.subdata(in: offset..<(offset + chunkLen))
-            let chunkRes = writeBulkAndCmdSync(
-                op: Self.cmdInstallChunk,
-                flags: 0,
-                arg0: UInt32(offset),
-                payload: nameData,
-                bulkBytes: chunk,
-                timeoutMs: timeoutMs
-            )
-            if !chunkRes.ok {
-                _ = sendCommand(op: Self.cmdInstallAbort, payload: nameData, timeoutMs: 1000)
-                return chunkRes
+        // Keep every command, including a best-effort abort, on the original guest.
+        return source.install(name: name, title: title, rawELF: rawELF, replace: replace,
+                              cancelled: cancelled, progress: progress) { op, flags, arg, payload, bulk in
+            if let bulk {
+                return writeBulkAndCmdSync(op: op, flags: flags, arg0: arg, payload: payload, bulkBytes: bulk,
+                                           timeoutMs: timeoutMs, expectedSession: session)
             }
-            offset += chunkLen
+            return sendCommand(op: op, flags: flags, arg0: arg, payload: payload,
+                               timeoutMs: op == Self.cmdInstallAbort ? 1000 : timeoutMs, expectedSession: session)
         }
+    }
 
-        let sha = Data(SHA256.hash(data: data))
-        let commitRes = sendCommand(
-            op: Self.cmdInstallCommit,
-            flags: beginFlags,
-            arg0: UInt32(data.count),
-            payload: sha,
-            timeoutMs: timeoutMs
-        )
-        let totalUs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1000.0
-        return ShmCmdResult(
-            ok: commitRes.ok,
-            status: commitRes.status,
-            arg0: commitRes.arg0,
-            arg1: commitRes.arg1,
-            guestTimestampNs: commitRes.guestTimestampNs,
-            data: commitRes.data,
-            roundTripUs: totalUs
+    func diagnoseInstallFailure(name: String, payloadBytes: Int, result: ShmCmdResult) -> PreviewAppStoreInventory.Diagnosis {
+        let inventory: PreviewAppStoreInventory?
+        if result.status == -5 || result.errorMessage == "chunk install failed" || result.errorMessage == "install commit failed" {
+            let q = shellQuery("installed", timeoutMs: 2000)
+            inventory = q.ok ? PreviewAppStoreInventory.parse(shellInstalledOutput: q.text) : nil
+        } else {
+            inventory = nil
+        }
+        return PreviewAppStoreInventory.diagnoseInstallFailure(
+            name: name,
+            payloadBytes: payloadBytes,
+            result: result,
+            installedInventory: inventory
         )
     }
 
@@ -879,7 +1161,8 @@ final class EmulatorShmRing {
         arg0: UInt32,
         payload: Data,
         bulkBytes: Data,
-        timeoutMs: Int
+        timeoutMs: Int,
+        expectedSession: UInt32? = nil
     ) -> ShmCmdResult {
         guard let ptr = currentBasePtr(), isGuestReady else {
             return ShmCmdResult(
@@ -902,6 +1185,10 @@ final class EmulatorShmRing {
 
         cmdLock.lock()
         while true {
+            guard canWriteCommand(to: ptr, session: expectedSession) else {
+                cmdLock.unlock()
+                return .sessionChanged
+            }
             OSMemoryBarrier()
             let cmdTail = Self.loadU32(ptr, Self.offG2HHdr + 0x18)
             let bulkTail = Self.loadU64(ptr, Self.offG2HHdr + 0x20)

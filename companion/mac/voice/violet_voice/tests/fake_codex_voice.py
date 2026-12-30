@@ -57,7 +57,10 @@ class Server:
             data = [m for m in pages[n] if p.get("includeHidden") or not m.get("hidden") or now.get("leak_hidden")]
             return {"data": data, "nextCursor": str(n + 1) if n + 1 < len(pages) else None}
         if method == "config/read":
-            return {"config": now["config"]}
+            config = now["config"]
+            if any('"network" = {"enabled" = true}' in arg for arg in sys.argv):
+                config["permissions"]["violet_voice"]["network"]["enabled"] = True
+            return {"config": config}
         if method == "permissionProfile/list":
             return {"data": [{"id": "violet_voice", "allowed": True}]}
         if method == "mcpServerStatus/list":

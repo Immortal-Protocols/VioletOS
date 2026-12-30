@@ -76,6 +76,7 @@ def main():
     mcp_servers = []
     session_id = "fake-agy-session-1"
     perm_id = 9000
+    pending_prompt = None
 
     for line in sys.stdin:
         line = line.strip()
@@ -111,12 +112,25 @@ def main():
             current_model = params.get("modelId", current_model)
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
         elif method == "session/cancel":
+            if pending_prompt is not None:
+                __import__("time").sleep(0.1)
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "LATE_CANCELLED_REPLY"}}}})
+                send({"jsonrpc": "2.0", "id": pending_prompt, "result": {"stopReason": "cancelled"}})
+                pending_prompt = None
             continue
         elif method == "session/prompt":
             prompt_blocks = params.get("prompt") or []
             text = "".join(b.get("text", "") for b in prompt_blocks if b.get("type") == "text")
 
-            if text == "TRIGGER_TOOL" and mcp_servers:
+            if "TRIGGER_PENDING_REPLY" in text:
+                pending_prompt = mid
+                marker = os.environ.get("FAKE_AGY_PENDING_MARKER")
+                if marker:
+                    with open(marker, "w") as f:
+                        f.write(str(os.getpid()))
+                continue
+            if text in ("TRIGGER_TOOL", "TRIGGER_TOOL_EMPTY") and mcp_servers:
                 # Request permission for violet MCP tool (must be allowed)
                 perm_id += 1
                 send({
@@ -143,7 +157,20 @@ def main():
                     continue
                 mcp_res = call_mcp(mcp_servers[0], "tools/call", {"name": "find_apps", "arguments": {"query": "chess"}})
                 tool_text = mcp_res["result"]["content"][0]["text"]
-                reply = f"TOOL:{tool_text}"
+                reply = "" if text == "TRIGGER_TOOL_EMPTY" else f"TOOL:{tool_text}"
+            elif text == "TRIGGER_WHITESPACE":
+                reply = "   "
+            elif text.startswith("TRIGGER_PERMISSION:"):
+                # Exercise the host permission callback with a caller-supplied tool argument fixture.
+                tool_call = json.loads(text[len("TRIGGER_PERMISSION:"):])
+                perm_id += 1
+                send({"jsonrpc": "2.0", "id": perm_id, "method": "session/request_permission",
+                      "params": {"sessionId": session_id, "toolCall": tool_call,
+                                 "options": [{"optionId": "allow", "kind": "allow_once"},
+                                             {"optionId": "deny", "kind": "reject_once"}]}})
+                perm_reply = json.loads(sys.stdin.readline())
+                outcome = (perm_reply.get("result") or {}).get("outcome") or {}
+                reply = f"PERMISSION_OUTCOME:{outcome.get('optionId')}"
             elif text == "TRIGGER_SHELL":
                 # Request permission for host shell (must be rejected!)
                 perm_id += 1
@@ -180,7 +207,8 @@ def main():
             else:
                 reply = f"[{current_model}] echo: {text}"
 
-            for chunk in [reply[:len(reply) // 2], reply[len(reply) // 2:]]:
+            chunks = ["    ", text] if text == "TRIGGER_FORMATTED" else [reply[:len(reply) // 2], reply[len(reply) // 2:]]
+            for chunk in chunks:
                 if chunk:
                     send({
                         "jsonrpc": "2.0",

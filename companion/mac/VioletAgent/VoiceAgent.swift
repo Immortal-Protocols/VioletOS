@@ -18,7 +18,17 @@ private final class SpeechDaemon {
     }
     var isRunning: Bool { process?.isRunning == true }
 
-    func endpoint(repo: URL, python: URL) throws -> URL {
+    func shutdown() {
+        lifetime?.fileHandleForWriting.closeFile()
+        lifetime = nil
+        if let process, process.isRunning { process.terminate() }
+        process = nil
+        socket = nil
+    }
+
+    /// `log` takes the daemon's stderr, started afresh with each daemon: a model that runs out of memory
+    /// says so there, and nowhere the voice server can see.
+    func endpoint(repo: URL, python: URL, log: URL? = nil) throws -> URL {
         if process?.isRunning == true, let socket { return socket }
         // Darwin's sockaddr_un.sun_path is 104 bytes, shorter than many
         // Application Support and TMPDIR paths. Use a private directory.
@@ -34,9 +44,14 @@ private final class SpeechDaemon {
         var environment = ProcessInfo.processInfo.environment
         environment["HF_HUB_OFFLINE"] = "1"
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment.merge(AgentIsolation.speechCache(python.deletingLastPathComponent().deletingLastPathComponent())) { _, new in new }
         child.environment = environment
         child.standardInput = parentPipe
         child.standardOutput = FileHandle.nullDevice
+        if let log {
+            FileManager.default.createFile(atPath: log.path, contents: nil)
+            child.standardError = (try? FileHandle(forWritingTo: log)) ?? FileHandle.nullDevice
+        }
         child.terminationHandler = { [weak self] process in
             DispatchQueue.main.async {
                 if self?.process === process {
@@ -67,12 +82,30 @@ final class VoiceAgent: VoiceBackend {
     var onControl: ([String: Any]) -> Void = { _ in }
     var onPCM: (UInt32, Data) -> Void = { _, _ in }
     var onCall: (Int, String, [String: Any]) -> Void = { _, _, _ in }
+    var onPhoneBuild: ((Int, String, Int, String?) -> Void)?
     var onBuild: (Int, String) -> Void = { _, _ in }
     var onBuildUpdate: (Int, String) -> Void = { _, _ in }
     var onBuildCancel: (Int) -> Void = { _ in }
+    /// What the owner reads: one plain sentence. The cause goes to `onDiagnostic`.
     var onFailed: (String) -> Void = { _ in }
+    /// Technical detail (a status code, the system's error), for the log only.
+    var onDiagnostic: (String) -> Void = { _ in }
     var onStateChange: () -> Void = {}
 
+    static let ranOutOfMemory = "Speech ran out of memory."
+    static let stoppedUnexpectedly = "Speech stopped unexpectedly. Try starting it again."
+    static let couldNotStart = "Speech could not start. Try again."
+
+    static func stopSharedModels() { SpeechDaemon.shared.shutdown() }
+
+    /// Starts the process that holds the speech models, if it is not running, with no phone's voice server: the
+    /// Mac's own start. Returns its socket. It loads nothing until asked (`violet_voice.warm`, or a voice server).
+    static func startSharedModels(repo: URL, support: URL?) throws -> URL {
+        guard let env = environment(repo: repo, support: support) else { throw SharedModelsError.notInstalled }
+        return try SpeechDaemon.shared.endpoint(repo: repo, python: env.appendingPathComponent("bin/python"),
+                                                log: support?.appendingPathComponent("speech-models.log"))
+    }
+    enum SharedModelsError: Error { case notInstalled }
     static var speechDaemonPID: pid_t? { SpeechDaemon.shared.processID }
     static var speechDaemonRunning: Bool { SpeechDaemon.shared.isRunning }
     var isRunning: Bool { process?.isRunning == true }
@@ -83,6 +116,12 @@ final class VoiceAgent: VoiceBackend {
     private(set) var hearingSpeech = false
 
     private var process: Process?
+    /// the voice server's stderr, started afresh with each start
+    var voiceLog: URL?
+    /// the speech daemon's stderr, and how much of it was already there when this voice server started
+    var daemonLog: URL?
+    var daemonLogStart: UInt64 = 0
+    private var reportedSpeechMemoryFailure = false
     private var input: FileHandle?
     private var buffer = Data()
     private let queue = DispatchQueue(label: "violet-voice-in")
@@ -99,6 +138,9 @@ final class VoiceAgent: VoiceBackend {
         }
         if let support {
             candidates.append(support.appendingPathComponent("voice-env"))
+        }
+        if AgentIsolation.isIsolated {
+            return candidates.first { FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("bin/python").path) }
         }
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             candidates.append(appSupport.appendingPathComponent("Violet Agent/voice-env"))
@@ -128,12 +170,16 @@ final class VoiceAgent: VoiceBackend {
             onFailed("Download voice models to run Violet on this Mac.")
             return false
         }
+        voiceLog = log
+        reportedSpeechMemoryFailure = false
         let p = Process()
         p.executableURL = env.appendingPathComponent("bin/python")
         let socket: URL
-        do { socket = try SpeechDaemon.shared.endpoint(repo: repo, python: env.appendingPathComponent("bin/python")) }
+        let modelsLog = support?.appendingPathComponent("speech-models.log")
+        do { socket = try SpeechDaemon.shared.endpoint(repo: repo, python: env.appendingPathComponent("bin/python"), log: modelsLog) }
         catch {
-            onFailed("Could not start shared voice models: \(error.localizedDescription)")
+            onDiagnostic("could not start the shared speech models: \(error.localizedDescription)")
+            onFailed(Self.couldNotStart)
             return false
         }
         let assistantArg: String = {
@@ -145,6 +191,9 @@ final class VoiceAgent: VoiceBackend {
             }
         }()
         let isLocalOnly = assistant != .antigravity && assistant != .claude && login == nil
+        // Only what the daemon says from here on is evidence about this start.
+        daemonLog = modelsLog
+        daemonLogStart = modelsLog.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.uint64Value } ?? 0
         var args = [
             repo.appendingPathComponent("companion/mac/voice/violet_voice/host.py").path,
             "--profile", profile.path,
@@ -195,6 +244,7 @@ final class VoiceAgent: VoiceBackend {
         environment["HF_HUB_OFFLINE"] = "1"
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["VIOLET_WORKSPACE"] = workspace.path
+        environment.merge(AgentIsolation.speechCache(env)) { _, new in new }
         p.environment = environment
 
         let inPipe = Pipe(), outPipe = Pipe()
@@ -208,14 +258,13 @@ final class VoiceAgent: VoiceBackend {
         }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
-                self?.ready = false
-                self?.hearingSpeech = false
-                self?.onStateChange()
-                self?.onFailed("Voice server stopped (status \(proc.terminationStatus)); see voice.log")
+                guard let self, self.process === proc else { return }
+                self.ended(status: proc.terminationStatus)
             }
         }
         do { try p.run() } catch {
-            onFailed("Could not start voice server: \(error.localizedDescription)")
+            onDiagnostic("could not start the voice server: \(error.localizedDescription)")
+            onFailed(Self.couldNotStart)
             return false
         }
         process = p
@@ -234,6 +283,17 @@ final class VoiceAgent: VoiceBackend {
         head.append(Data(bytes: &n, count: 4))
         let h = input
         queue.async { try? h?.write(contentsOf: head + data) }
+    }
+
+    private var handsetReplies: [String: ([String: Any]) -> Void] = [:]
+
+    func chatAction(_ action: String, arguments: [String: Any], reply: @escaping ([String: Any]) -> Void) {
+        let id = UUID().uuidString
+        handsetReplies[id] = reply
+        command(["cmd": "handset", "id": id, "action": action, "args": arguments])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 65) { [weak self] in
+            self?.handsetReplies.removeValue(forKey: id)?(["ok": false, "reason": "No result yet. Do not repeat the action."])
+        }
     }
 
     private func command(_ c: [String: Any]) {
@@ -316,7 +376,34 @@ final class VoiceAgent: VoiceBackend {
         }
     }
 
-    private func event(_ e: [String: Any]) {
+    /// The voice server exited. Its log and the speech daemon's are read here, once, and nowhere else:
+    /// a line in a log says nothing about a later, unrelated error while the server is still running.
+    func ended(status: Int32) {
+        ready = false
+        hearingSpeech = false
+        onStateChange()
+        onDiagnostic("voice server stopped (status \(status))")
+        guard !reportedSpeechMemoryFailure else { return }  // it already said why
+        let evidence = [voiceLog.map { Self.tail(of: $0) }, daemonLog.map { Self.tail(of: $0, from: daemonLogStart) }].compactMap { $0 }
+        if evidence.contains(where: LocalModelFailure.speechMemoryEvidence) {
+            reportedSpeechMemoryFailure = true
+            onFailed(Self.ranOutOfMemory)
+        } else {
+            onFailed(Self.stoppedUnexpectedly)
+        }
+    }
+
+    /// The last 64 KB of a log, no earlier than `start`.
+    static func tail(of log: URL, from start: UInt64 = 0) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: log) else { return "" }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size > start else { return "" }
+        try? handle.seek(toOffset: max(start, size > 65536 ? size - 65536 : 0))
+        return String(decoding: (try? handle.readToEnd()) ?? Data(), as: UTF8.self)
+    }
+
+    /// One event from the voice server.
+    func event(_ e: [String: Any]) {
         switch e["ev"] as? String {
         case "bus":
             guard let m = e["msg"] as? [String: Any] else { return }
@@ -338,6 +425,20 @@ final class VoiceAgent: VoiceBackend {
                 if m["state"] as? String == "loading", let detail = m["detail"] as? String {
                     startupDetail = detail
                     onStateChange()
+                }
+            case "error":
+                // Judged by the event's own words only. While starting, a memory failure is reported once
+                // and the event goes no further, so no general "could not start" replaces it. Once ready,
+                // an error is an ordinary failed turn and nothing is torn down.
+                if !ready, LocalModelFailure.speechMemoryEvidence(m["message"] as? String ?? "") {
+                    onDiagnostic("speech models out of memory: \(m["message"] ?? "")")
+                    if !reportedSpeechMemoryFailure {
+                        reportedSpeechMemoryFailure = true
+                        hearingSpeech = false
+                        onStateChange()
+                        onFailed(Self.ranOutOfMemory)
+                    }
+                    return
                 }
             case "voice":
                 if let voice = m["voice"] as? String, !voice.isEmpty {
@@ -366,10 +467,17 @@ final class VoiceAgent: VoiceBackend {
             onBus(m)
         case "control":
             if let m = e["msg"] as? [String: Any] { onControl(m) }
+        case "handset":
+            if let id = e["id"] as? String {
+                handsetReplies.removeValue(forKey: id)?(e["result"] as? [String: Any] ?? ["ok": false])
+            }
         case "call":
             onCall(e["id"] as? Int ?? 0, e["name"] as? String ?? "", e["args"] as? [String: Any] ?? [:])
         case "build":
-            onBuild(e["task"] as? Int ?? 0, e["request"] as? String ?? "")
+            let task = e["task"] as? Int ?? 0, request = e["request"] as? String ?? ""
+            if let turn = e["phone_turn"] as? Int, let onPhoneBuild {
+                onPhoneBuild(task, request, turn, e["target_package"] as? String)
+            } else { onBuild(task, request) }
         case "build_update":
             onBuildUpdate(e["task"] as? Int ?? 0, e["instruction"] as? String ?? "")
         case "build_cancel":

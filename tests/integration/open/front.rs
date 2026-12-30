@@ -48,6 +48,26 @@ pub enum Touched {
     Ended(i32),
 }
 
+/// `syscall`'s answer when the calling thread waits for the GPU: its place
+/// is the last of `Runtime::gpu_parked`. (No system call result is this.)
+pub const PARKED: i32 = i32::MIN;
+/// A thread that waits in a GPU ioctl (mod.rs `Wait::GpuDraw`, `GpuTurn`, `Held`).
+#[derive(Clone)]
+pub struct GpuParked {
+    pub thread: u32,
+    pub app: usize,
+    pub client: alloc::rc::Rc<core::cell::RefCell<super::gpu::GpuClient>>,
+    /// The ioctl as made: command, argument.
+    pub call: (u32, u32),
+    pub wait: GpuWait,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpuWait {
+    Draw(u64),
+    Turn(u64),
+    Held(i32),
+}
+
 const MAP_FIXED: u32 = 0x10;
 const MAP_ANONYMOUS: u32 = 0x20;
 const USER_TOP: u32 = vma::USER_TOP as u32;
@@ -148,8 +168,10 @@ impl Runtime {
 
     /// An app ends (mod.rs `reap`, the part the tests see).
     pub fn end(&mut self, i: usize, status: i32) {
+        self.gpu_ended(i);
         let Some(app) = self.apps[i].as_mut() else { return };
         app.exit_code = Some(status);
+        self.gpu_parked.retain(|p| p.app != i); // its saved replies go with it
         crate::log!("{} (pid {}) exited with status {}", app.name, app.pid, status);
         let pid = app.pid;
         app.space.destroy(&mut self.k, &mut self.pool);
@@ -216,6 +238,9 @@ impl Runtime {
                 let (dirfd, ptr) = if matches!(n, 334 | 327) { (a[0] as i32, a[1]) } else { (AT_FDCWD, a[0]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
                 if let Err(e) = self.path_allowed(i, &p, false) { return e; }
+                if p == "/dev/violet/gpu" {
+                    return if super::gpu::present() { 0 } else { ENOENT };
+                }
                 if self.fs.stat(&p).is_some() { 0 } else { ENOENT }
             }
             12 => {
@@ -346,6 +371,8 @@ impl Runtime {
                 let app = self.apps[i].as_mut().unwrap();
                 if app.space.write(&mut self.k, &mut self.pool, a[0].into(), &b) { len as i32 } else { EFAULT }
             }
+            // ioctl (syscall.rs `ioctl`)
+            54 => self.ioctl(i, a[0] as i32, a[1], a[2]),
             // exit, exit_group
             1 | 248 => {
                 self.end(i, a[0] as i32);
@@ -434,6 +461,130 @@ impl Runtime {
         0
     }
 
+    /// syscall.rs `ioctl`.
+    fn ioctl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32) -> i32 {
+        let gpu_client = match self.apps[i].as_ref().unwrap().fds.get(fd as usize).and_then(|f| f.as_ref()) {
+            Some(File::Gpu(c)) => Some(c.clone()),
+            Some(_) => None,
+            None => return EBADF,
+        };
+        if let Some(client) = gpu_client {
+            let answer = client.borrow_mut().ioctl(self, i, cmd, u64::from(arg));
+            let wait = match answer {
+                super::gpu::Answer::Done(r) => return r,
+                super::gpu::Answer::Vsync { .. } => {
+                    self.gpu_vsync_paced += 1;
+                    return 0;
+                }
+                #[cfg(fogona_vulkan)]
+                super::gpu::Answer::Draw(token) => GpuWait::Draw(token),
+                #[cfg(fogona_vulkan)]
+                super::gpu::Answer::Turn(order) => GpuWait::Turn(order),
+            };
+            #[allow(unreachable_code)]
+            {
+                static THREAD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+                let thread = THREAD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                self.gpu_parked.push(GpuParked { thread, app: i, client, call: (cmd, arg), wait });
+                return PARKED;
+            }
+        }
+        ENOTTY
+    }
+
+    /// syscall.rs `execve` in place, its point of no return: the GPU lease
+    /// retires, and every thread of the old program goes with its saved reply.
+    /// Of its descriptors only `cloexec` close.
+    pub fn exec(&mut self, i: usize, cloexec: &[i32]) {
+        super::gpu::close_owner(i);
+        if !self.focused || !self.foreground.is_some_and(|f| self.root(f) == self.root(i)) {
+            super::gpu::suspend_owner(i);
+        }
+        self.gpu_parked.retain(|p| p.app != i);
+        for &fd in cloexec {
+            self.apps[i].as_mut().unwrap().fds[fd as usize] = None;
+        }
+    }
+
+    /// mod.rs `gpu_tick`: the thread whose draw ended, and its answer unless
+    /// its app is frozen (`wake`). None: no draw ended, or nobody waits for it.
+    #[cfg(fogona_vulkan)]
+    pub fn gpu_tick(&mut self, serving: bool) -> Option<(u32, i32)> {
+        let done = super::gpu::collect(clock::now_ns(), serving)?;
+        let mut woken = None;
+        if let Some(k) = self.gpu_parked.iter().position(|p| p.wait == GpuWait::Draw(done.token)) {
+            let p = self.gpu_parked[k].clone();
+            let result = match done.result {
+                Ok(answer) if self.wr(p.app, u64::from(p.call.1) + super::gpu::DRAW_ANSWER, &answer) => 0,
+                Ok(_) => EFAULT,
+                Err(e) => e,
+            };
+            if self.gpu_held(p.app) {
+                self.gpu_parked[k].wait = GpuWait::Held(result);
+            } else {
+                self.gpu_parked.remove(k);
+                woken = Some((p.thread, result));
+            }
+        }
+        super::gpu::retry_retirements();
+        woken
+    }
+    #[cfg(fogona_vulkan)]
+    fn gpu_held(&self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|a| lifecycle::held(false, &a.life))
+    }
+
+    /// The parked GPU ioctls' part of one pass, after motion: mod.rs
+    /// `check_waiters` for an app that thawed, then `gpu_turns`. Answers what
+    /// each call it made came to (PARKED: a draw, now on the GPU).
+    #[cfg(fogona_vulkan)]
+    pub fn gpu_pass(&mut self) -> Vec<(u32, i32)> {
+        let mut out = Vec::new();
+        let frozen = (0..self.apps.len()).fold(0, |m, i| m | u32::from(self.gpu_held(i)) << i);
+        if core::mem::replace(&mut self.gpu_frozen, frozen) != frozen {
+            super::gpu::hold();
+        }
+        for p in core::mem::take(&mut self.gpu_parked) {
+            match p.wait {
+                GpuWait::Held(r) if !self.gpu_held(p.app) => out.push((p.thread, r)),
+                _ => self.gpu_parked.push(p),
+            }
+        }
+        for _ in 0..8 {
+            if !super::gpu::turns() {
+                break;
+            }
+            let mut turns: Vec<(u64, usize)> = self.gpu_parked.iter().enumerate()
+                .filter(|(_, p)| !self.gpu_held(p.app))
+                .filter_map(|(k, p)| match p.wait { GpuWait::Turn(order) => Some((order, k)), _ => None })
+                .collect();
+            turns.sort();
+            let Some(&(_, k)) = turns.first() else { break };
+            let p = self.gpu_parked[k].clone();
+            let answer = p.client.borrow_mut().ioctl(self, p.app, p.call.0, u64::from(p.call.1));
+            out.push((p.thread, match answer {
+                super::gpu::Answer::Done(r) => {
+                    self.gpu_parked.remove(k);
+                    r
+                }
+                super::gpu::Answer::Vsync { .. } => {
+                    self.gpu_parked.remove(k);
+                    self.gpu_vsync_paced += 1;
+                    0
+                }
+                super::gpu::Answer::Draw(token) => {
+                    self.gpu_parked[k].wait = GpuWait::Draw(token);
+                    PARKED
+                }
+                super::gpu::Answer::Turn(_) => panic!("its turn, and it parked again"),
+            }));
+            if turns.len() > 1 {
+                super::gpu::hold();
+            }
+        }
+        out
+    }
+
     /// syscall.rs `open`.
     fn open(&mut self, i: usize, dirfd: i32, path_ptr: u32, flags: u32) -> i32 {
         let path = match self.at(i, dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
@@ -446,6 +597,16 @@ impl Runtime {
         if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
             let asking = super::policy::device_cap(&path).ok().flatten().is_some_and(|c| trusted_ui::pending(self.apps[i].as_ref().unwrap().pid, c));
             return if asking { EAGAIN } else { e };
+        }
+        if path == "/dev/violet/gpu" {
+            if !super::gpu::present() {
+                return ENOENT;
+            }
+            let client = match super::gpu::GpuClient::new(i, &self.apps[i].as_ref().unwrap().owner) {
+                Ok(client) => client,
+                Err(e) => return e,
+            };
+            return self.new_fd(i, File::Gpu(alloc::rc::Rc::new(core::cell::RefCell::new(client))));
         }
         if let Some(node) = path.strip_prefix("/dev/violet/") {
             if matches!(node, "mic" | "camera" | "hci" | "bluetooth" | "audio") {
@@ -491,7 +652,10 @@ impl Runtime {
                 *pos += part.len();
                 part
             }
-            File::Device { answer, .. } => core::mem::take(answer),
+            File::Device { answer, .. } => {
+                let n = answer.len().min(len as usize);
+                answer.drain(..n).collect()
+            }
             _ => return EINVAL,
         };
         let app = self.apps[i].as_mut().unwrap();
@@ -526,9 +690,9 @@ impl Runtime {
             }
             File::Device { node, .. } if node == "sys" => {
                 let line = String::from_utf8_lossy(&data).trim().to_string();
-                let answer = self.system(i, &line);
+                let answer = self.system_bytes(i, &line);
                 if let Some(Some(File::Device { answer: a, .. })) = self.apps.get_mut(i).and_then(|a| a.as_mut()).and_then(|a| a.fds.get_mut(fd as usize)) {
-                    *a = answer.into_bytes();
+                    *a = answer;
                 }
                 data.len() as i32
             }
@@ -571,8 +735,14 @@ impl Runtime {
         if flags & MAP_ANONYMOUS == 0 {
             let (path, fflags) = match app.fds.get(fd as usize).and_then(|f| f.as_ref()) {
                 Some(File::Regular { path, flags, .. }) => (path.clone(), *flags),
-                Some(_) => return ENODEV,
-                None => return EBADF,
+                Some(_) => {
+                    app.space.remove(&mut self.k, &mut self.pool, start, start + len);
+                    return ENODEV;
+                }
+                None => {
+                    app.space.remove(&mut self.k, &mut self.pool, start, start + len);
+                    return EBADF;
+                }
             };
             if !shield::fd_reads(fflags) {
                 return EACCES;
@@ -644,6 +814,62 @@ impl Runtime {
     }
 
     /// device.rs `system`: a command written to /dev/violet/sys.
+    fn host_twin_bundle(&self, name: &str) -> Option<&[u8]> {
+        if !super::twin::is_mirrorable_bundle_name(name) {
+            return None;
+        }
+        let e = self.store.entries.iter().find(|e| e.name == name)?;
+        if e.package || !e.bundle {
+            return None;
+        }
+        let raw = self.store.bundle_archives.iter().find(|(n, _)| n == name).map(|(_, b)| b.as_slice())?;
+        if raw.is_empty() || raw.len() > super::twin::MAX_TWIN_BUNDLE_BYTES as usize {
+            return None;
+        }
+        let path = super::appstore::app_path(name);
+        if !self.fs.stat(&path).is_some_and(|st| st.mode & super::fs::S_IFMT == super::fs::S_IFDIR) {
+            return None;
+        }
+        Some(raw)
+    }
+
+    /// Mirror of `device.rs::system_bytes`: serves binary `twin-apps read` frames
+    /// for built-in `/apps/agent` and delegates all text commands to `system`.
+    pub fn system_bytes(&mut self, i: usize, line: &str) -> Vec<u8> {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("twin-apps") && words.next() == Some("read") {
+            let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
+            });
+            if self.sys_refused(i, line).is_some() || !image_agent {
+                return b"ERR\n".to_vec();
+            }
+            let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
+                return b"ERR\n".to_vec();
+            };
+            let (Ok(offset), Ok(req_len)) = (off_s.parse::<usize>(), len_s.parse::<usize>()) else {
+                return b"ERR\n".to_vec();
+            };
+            if req_len > super::twin::MAX_TWIN_BUNDLE_READ_BYTES {
+                return b"ERR\n".to_vec();
+            }
+            let Some(raw) = self.host_twin_bundle(name) else {
+                return b"ERR\n".to_vec();
+            };
+            if offset > raw.len() {
+                return b"ERR\n".to_vec();
+            }
+            let end = (offset + req_len).min(raw.len());
+            let bytes = &raw[offset..end];
+            let mut out = Vec::with_capacity(8 + bytes.len());
+            out.extend_from_slice(b"OK\0\0");
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+            return out;
+        }
+        self.system(i, line).into_bytes()
+    }
+
     pub fn system(&mut self, i: usize, line: &str) -> String {
         // The capability each command needs (policy.rs `sys_cap`).
         if let Some(refused) = self.sys_refused(i, line) {
@@ -658,20 +884,106 @@ impl Runtime {
         match verb {
             "home" => {
                 if self.foreground == Some(i) {
-                    self.set_foreground(self.home.filter(|&h| h != i));
+                    // (device.rs: it wants something of Home, which has to be in front for it)
+                    let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
+                    if self.fs.stat("/tmp/.faceplate-open").is_some() {
+                        self.places.over(pid);
+                    }
+                    // moving.rs `hand_to_home`, `moved`: back onto the page it came out of, or home
+                    let page = if let super::places::Way::Page { of, .. } = self.way_of(i) { self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.pid == of)) } else { None };
+                    if page.is_some() {
+                        self.places.over(pid);
+                    }
+                    self.set_foreground(page.or(self.home.filter(|&h| h != i)));
                 }
                 String::from("ok\n")
             }
-            "open" | "launch" => match words.next() {
-                Some(path) => match self.launch(path, Some(i)) {
+            // device.rs `picture_of`: the same tests; what the application looks like is one colour here.
+            "picture" => {
+                let (Some(name), None) = (words.next(), words.next()) else { return String::from("error usage: picture NAME\n") };
+                let path = alloc::format!("/apps/{name}");
+                let runs = (0..super::MAX_APPS).find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == path));
+                // (`put_here`; no system brings an application of the image anew here)
+                let put_here = |n: usize| self.apps[n].as_ref().is_some_and(|a| self.fs.from_layer(&a.path));
+                if self.path_allowed(i, "/tmp/.app-picture", false).is_err() || runs.is_some_and(|n| !put_here(n)) {
+                    return String::from("error not allowed\n");
+                }
+                let _ = self.fs.unlink("/tmp/.app-picture", false);
+                match runs.map(|n| self.apps[n].as_ref().unwrap().frame_color) {
+                    None => String::from("error it does not run\n"),
+                    Some(None) => String::from("error it has drawn nothing\n"),
+                    Some(Some(color)) => {
+                        self.fs.replace("/tmp/.app-picture", &color.to_le_bytes().repeat(360 * 800), 0);
+                        String::from("ok 360 800\n")
+                    }
+                }
+            }
+            // device.rs `open-here`: the same tests, and then as Home opens it.
+            "open-here" => {
+                let (name, here) = (words.next().unwrap_or(""), super::places::Spot::read(&mut words));
+                let (Some(_), Some(here), None) = (self.home.filter(|&h| h != i), here, words.next()) else { return String::from("error usage: open-here NAME X Y W H CORNER EDGE\n") };
+                let listed = String::from_utf8_lossy(self.fs.contents("/apps/.home").unwrap_or(&[])).lines().any(|l| l.split_once('\t').is_some_and(|(n, _)| n == name));
+                if self.path_allowed(i, "/tmp/.faceplate-open", true).is_err() || !listed && name != "agent" {
+                    return String::from("error not allowed\n");
+                }
+                let (path, of) = (alloc::format!("/apps/{name}"), self.apps[i].as_ref().map_or(0, |a| a.pid));
+                let runs = (0..super::MAX_APPS).find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == path));
+                match runs.map_or_else(|| self.launch(&path, None), Ok) {
                     Ok(n) => {
+                        let owner = self.apps[n].as_ref().unwrap().pid;
+                        self.places.opens(owner, super::places::Asks { pid: of, front: true, here: Some(here), ..Default::default() }, clock::now_ns());
                         self.set_foreground(Some(n));
                         String::from("ok\n")
                     }
                     Err(e) => alloc::format!("error {}\n", e),
-                },
+                }
+            }
+            "open" | "launch" => match words.next() {
+                Some(path) => {
+                    // (device.rs: one that runs is only brought to the front)
+                    let runs = (0..super::MAX_APPS).find(|&n| verb == "open" && self.apps[n].as_ref().is_some_and(|a| a.path == path));
+                    let front = self.foreground == Some(i) && self.focused;
+                    let sign = if self.home == Some(i) && front { super::app_motion::Tile::read(&mut words) } else { None };
+                    let (pid, edge) = self.apps[i].as_ref().map_or((0, false), |a| (a.pid, a.path == "/apps/topedge"));
+                    // (what is opened runs as itself, whoever asks: only an execve does not, manifest.rs `exec_identity`)
+                    match runs.map_or_else(|| self.launch(path, None), Ok) {
+                        Ok(n) if self.foreground == Some(n) => String::from("ok\n"),
+                        Ok(n) => {
+                            // moving.rs `bring_moving`
+                            let owner = self.apps[n].as_ref().unwrap().pid;
+                            if verb == "open" {
+                                self.places.opens(owner, super::places::Asks { pid, front, edge, sign, here: None }, clock::now_ns());
+                            }
+                            self.set_foreground(Some(n));
+                            String::from("ok\n")
+                        }
+                        Err(e) => alloc::format!("error {}\n", e),
+                    }
+                }
                 None => String::from("error\n"),
             },
+            // topedge.rs `top_command`: what is said there, and what a person answers to it.
+            "top" if words.clone().next() == Some("copied") => {
+                let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
+                match self.said.copied(pid, &words.skip(1).collect::<Vec<_>>().join(" "), clock::now_ns()) {
+                    Ok(line) => {
+                        self.told.extend(line);
+                        String::from("ok\n")
+                    }
+                    Err(e) => String::from(e),
+                }
+            }
+            "top" if matches!(words.clone().next(), Some("say" | "tell")) => {
+                let (say, text) = (words.next() == Some("say"), words.collect::<Vec<_>>().join(" "));
+                let (pid, key) = (self.apps[i].as_ref().map_or(0, |a| a.pid), text.split(' ').next().unwrap_or(""));
+                if say {
+                    self.said.say(pid, key, &text);
+                    return String::from("ok\n");
+                }
+                let Some(who) = self.said.of(key) else { return String::from("error nobody\n") };
+                self.places.answered(who, text.split(' ').nth(1).unwrap_or(""), clock::now_ns());
+                String::from("ok\n")
+            }
             "get" => match words.next().filter(|k| setting_key(k)) {
                 Some(key) => alloc::format!("{}\n", self.setting(key).unwrap_or_default()),
                 None => String::from("error\n"),
@@ -702,6 +1014,9 @@ impl Runtime {
                     return String::from("error unavailable\n");
                 }
                 let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
+                if words.next() == Some("home-ready") {
+                    return String::from(if front == "home" && self.fs.with("/tmp/.home-tiles", |d| !d.is_empty()) == Some(true) { "ok ready\n" } else { "pending\n" });
+                }
                 alloc::format!("ok {}\n", front)
             }
             // device.rs `system` ("ui-tree") + `sys_ui_tree`.
@@ -717,7 +1032,7 @@ impl Runtime {
             "screen-access" => {
                 let app = self.apps[i].as_ref().unwrap();
                 let image = !app.new_hash && !self.fs.from_layer(&app.path);
-                self.screen_access_command(app.pid, image && app.path == super::SETTINGS_APP, image && app.path == super::INSTALLER, words)
+                self.screen_access_command(app.pid, [super::SETTINGS_APP, "/apps/myviolet", super::INSTALLER].map(|p| image && app.path == p), words)
             }
             "screen-share" => match words.next() {
                 Some("stop") => {
@@ -745,47 +1060,59 @@ impl Runtime {
                     return self.screenshot_display(requester, words);
                 }
                 let _ = self.fs.unlink("/tmp/.agent-screen", false);
-                if !self.focused || trusted_ui::locked() || trusted_ui::covers() || trusted_ui::with(|s| s.asleep) {
-                    return String::from("error the open apps are not on screen\n");
+                trusted_ui::screen_share_revoke();
+                String::from("error denied\n")
+            }
+            "twin-apps" => {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
+                });
+                if !image_agent {
+                    return String::from("error only the agent may list twin apps\n");
                 }
-                let one_shot = match words.next() {
-                    None | Some("app") => false,
-                    Some("once") => true,
-                    _ => return String::from("error usage: screenshot [app|once]\n"),
-                };
-                let Some(fg) = self.foreground else {
-                    return String::from("error no_foreground_app\n");
-                };
-                let Some((fg_pid, fg_owner, fg_name, frame_color)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone(), a.name.clone(), a.frame_color)) else {
-                    return String::from("error no_foreground_app\n");
-                };
-                let fg_image = self.profile(fg).origin == super::policy::Origin::Image;
-                let fg_priv = fg_image
-                    && (self.holds(fg, Cap::System)
-                        || self.holds(fg, Cap::WifiAdmin)
-                        || self.holds(fg, Cap::Hci)
-                        || self.holds(fg, Cap::Biometrics));
-                if !super::sysui::screen_share_target_allowed(&fg_owner, fg_image, fg_priv) {
-                    return String::from("error sensitive_ui\n");
+                if let Some(sub) = words.next() {
+                    if sub == "stat" {
+                        let (Some(name), None) = (words.next(), words.next()) else {
+                            return String::from("error usage: twin-apps stat NAME\n");
+                        };
+                        let Some(raw) = self.host_twin_bundle(name) else {
+                            return String::from("error not found\n");
+                        };
+                        return alloc::format!("ok {} 0\n", raw.len());
+                    }
+                    return String::from("error invalid twin-apps subcommand\n");
                 }
-                match trusted_ui::screen_share_consume(fg_pid, &fg_owner) {
-                    Ok(_) => {}
-                    Err("wrong_app") => return String::from("error wrong_app\n"),
-                    Err("revoked") => return String::from("error revoked\n"),
-                    Err(_) => {
-                        let reason = self.request_screen_share(fg, one_shot);
-                        return alloc::format!("error {}\n", reason);
+                let mut paths: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+                for e in &self.store.entries {
+                    if e.package {
+                        continue;
+                    }
+                    if e.bundle {
+                        if self.host_twin_bundle(&e.name).is_some() {
+                            paths.insert(super::appstore::app_path(&e.name));
+                        }
+                        continue;
+                    }
+                    let p = super::appstore::app_path(&e.name);
+                    if super::twin::is_mirrorable_app_path(&p) && self.fs.stat(&p).is_some() {
+                        paths.insert(p);
                     }
                 }
-                let Some(p) = frame_color else {
-                    return String::from("error no_frame\n");
-                };
-                let rgb = [(p >> 16) as u8, (p >> 8) as u8, p as u8].repeat(360 * 800);
-                if let Some(f) = self.fs.writable("/tmp/.agent-screen", true, true, 0) {
-                    *f = rgb;
+                for meta in [super::appstore::TITLES, super::manifest::MANIFESTS] {
+                    if super::twin::is_mirrorable_app_path(meta)
+                        && self.fs.stat(meta).is_some_and(|st| st.mode & super::fs::S_IFMT == super::fs::S_IFREG)
+                    {
+                        paths.insert(String::from(meta));
+                    }
                 }
-                alloc::format!("ok 360 800 720 1600 {}\n", fg_name)
+                let mut out = String::new();
+                for p in paths {
+                    out.push_str(&p);
+                    out.push('\n');
+                }
+                out
             }
+            "auto-internet" => self.auto_internet(i, words.next()),
             "passcode" | "usb" | "lock" | "consent" | "notify" | "notifications" => self.ui_sys(i, verb, line),
             // device.rs: "shield-agent" is off unless the Mac link is on;
             // guard.rs `shield_link_sys` (the Sentinel's link is not here).
@@ -813,11 +1140,13 @@ impl Runtime {
                 let replaced = self.fs.from_layer(&path);
                 super::update::command(&path, replaced, &mut self.fs, words)
             }
+            "diary" => self.diary_text(),
             "memory" => {
                 let mut out = self.lifecycle_report((!self.holds(i, Cap::System)).then_some(i));
                 out.push('\n');
                 out
             }
+            "api" => alloc::format!("level={}\n", super::abi::API_LEVEL),
             // A command the policy and the trusted UI let through and that
             // this stand-in does not carry out.
             _ => String::from("ok\n"),
@@ -918,7 +1247,7 @@ impl Runtime {
     fn settings_text(&self) -> String {
         self.fs.contents(super::manifest::SETTINGS).map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
-    fn setting(&self, key: &str) -> Option<String> {
+    pub(super) fn setting(&self, key: &str) -> Option<String> {
         self.settings_text().lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| String::from(v)))
     }
 }

@@ -7,8 +7,10 @@ use super::draw;
 use super::gather::{self, Gathering, Glide, Glides, Spot};
 use super::ground::{self, Ground, Taken, Tones};
 use super::sheets::{self, STYLES};
+use super::tiles::Cache;
 use super::world::*;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use violet::faceplate::tokens::{gesture, layout, size, space, spring as named};
 use violet::faceplate::{self as fp, parts, spring::{self as glides, project}, Typography};
@@ -183,7 +185,8 @@ pub struct Maps {
     origin: Option<Point>,
     you: (f64, f64),
     catalog: Vec<Atlas>,
-    ground: Ground,
+    ground: Arc<Ground>,
+    tiles: Option<Cache>,
     loaded: Option<(f64, f64, f64)>,
     pub sites: Vec<Site>,
     names: Vec<(Place, f64, f64)>,
@@ -211,6 +214,8 @@ pub struct Maps {
     query: String,
     typing: bool,
     keys: Keyboard,
+    /// What is looked for, its caret and what a finger does with it.
+    field: violet::select::Field,
     pub picked: Option<usize>,
     /// The film of the bar that hands an empty search to the agent.
     offer: parts::OfferClock,
@@ -231,9 +236,6 @@ pub struct Maps {
     frame: Option<Instant>,
     touch: Option<Touch>,
     last_tap: Option<Instant>,
-    cache: Canvas,
-    cached: Option<([u64; 5], u32)>,
-    stamp: u32,
 }
 
 fn inside(x: f32, y: f32, left: f32, top: f32, w: f32, h: f32) -> bool {
@@ -254,7 +256,8 @@ impl Maps {
             origin: None,
             you: (0.0, 0.0),
             catalog,
-            ground: Ground::default(),
+            ground: Arc::default(),
+            tiles: None,
             loaded: None,
             sites: Vec::new(),
             names: Vec::new(),
@@ -272,7 +275,8 @@ impl Maps {
             list_shown: 0.0,
             query: String::new(),
             typing: false,
-            keys: Keyboard::with_action("Search"),
+            keys: Keyboard::with_action("Search").leading(),
+            field: violet::select::Field::new(80),
             picked: None,
             offer: Default::default(),
             grown: Sprung::at(0.0, &named::SNAP, 0.002),
@@ -286,9 +290,6 @@ impl Maps {
             frame: None,
             touch: None,
             last_tap: None,
-            cache: Canvas::new(device::W, device::H),
-            cached: None,
-            stamp: 0,
         }
     }
 
@@ -327,7 +328,6 @@ impl Maps {
             self.vx.to(self.you.0 as f32, &named::MOVE);
             self.vy.to(self.you.1 as f32, &named::MOVE);
         }
-        self.stamp += 1;
     }
 
     /// Lay the places of the map set on the ground about an origin.
@@ -353,7 +353,8 @@ impl Maps {
     pub fn forget(&mut self) {
         self.fix = None;
         self.origin = None;
-        self.ground = Ground::default();
+        self.tiles = None;
+        self.ground = Arc::default();
         self.loaded = None;
         self.sites.clear();
         self.names.clear();
@@ -367,7 +368,6 @@ impl Maps {
         self.typing = false;
         self.tray.set(PEEK);
         self.grown.set(0.0);
-        self.stamp += 1;
     }
 
     pub fn poll(&mut self) -> bool {
@@ -401,15 +401,15 @@ impl Maps {
         }
         let reach = (need * 1.6).clamp(1200.0, 9000.0).max(need);
         let centre = moved(origin, cam.x, cam.y);
+        self.tiles = None;
         self.ground = self
             .catalog
             .iter()
             .filter_map(|db| db.around(centre, reach).ok())
             .find(|scene| !scene.shapes.is_empty())
-            .map(|scene| Ground::of(&scene, origin))
+            .map(|scene| Arc::new(Ground::of(&scene, origin)))
             .unwrap_or_default();
         self.loaded = Some((cam.x, cam.y, reach));
-        self.stamp += 1;
     }
 
     pub fn status(&self) -> &'static str {
@@ -437,7 +437,6 @@ impl Maps {
             })
             .collect();
         self.spots = self.shown.iter().map(|&i| Spot { id: self.sites[i].id.clone(), x: self.sites[i].x, y: self.sites[i].y }).collect();
-        self.stamp += 1;
     }
 
     fn away(&self, site: &Site) -> f64 {
@@ -535,7 +534,6 @@ impl Maps {
             }
             None => self.settle(PEEK, 0.0),
         }
-        self.stamp += 1;
     }
 
     /// A long way in one go: the ground turns first, the height follows.
@@ -576,7 +574,7 @@ impl Maps {
     pub fn advance(&mut self, now: Instant) -> bool {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
-        let mut moving = false;
+        let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now));
         for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown] {
             moving |= sprung.advance(now);
         }
@@ -632,9 +630,7 @@ impl Maps {
             }
             None => cam.z,
         };
-        if self.gathering.decide(decided_at, self.layer, chosen.as_deref(), &self.spots) {
-            self.stamp += 1;
-        }
+        self.gathering.decide(decided_at, self.layer, chosen.as_deref(), &self.spots);
         let ease = gather::ease(dt);
         for group in self.gathering.groups() {
             let (gx, gy) = cam.to_px(group.x, group.y);
@@ -660,7 +656,8 @@ impl Maps {
     }
 
     pub fn wake(&self) -> Option<Instant> {
-        self.keys.next_tick().filter(|_| self.typing)
+        let keys = self.keys.next_tick().filter(|_| self.typing);
+        keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(self.tiles.as_ref().and_then(Cache::wake)).min()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -672,6 +669,10 @@ impl Maps {
         for key in keys {
             redraw |= self.key(key);
         }
+        redraw |= self.field.step(&self.query, &self.keys) || !self.field.lives(&self.query).is_empty();
+        if self.field.took() {
+            self.touch = None;
+        }
         redraw
     }
 
@@ -681,16 +682,16 @@ impl Maps {
         let tones = Tones::drawn(STYLES[self.style].sheet.as_ref());
         let cam = self.camera();
         let map = fp::bounds(0.0, TOP, WIDTH, HEIGHT);
-        // the ground is laid aside first: the screen itself is only touched for a moment
-        if self.origin.is_some() {
-            self.lay_ground(&cam, &tones);
-        }
         cv.reset_clip();
         cv.fill(fp::bounds(0.0, 0.0, WIDTH, TOP), fp::g().chassis);
         cv.fill(fp::bounds(0.0, BOTTOM, WIDTH, parts::H - BOTTOM), fp::g().chassis);
         cv.set_clip(map);
         if self.origin.is_some() {
-            cv.copy_rows(&self.cache, map.y0, map.y1);
+            // The tray covers the rest, except at its two rounded corners.
+            let below = ((self.tray_top() + fp::look().corner.tile) * fp::SCALE).ceil() as i32 + 1;
+            cv.set_clip(Rect::new(map.x0, map.y0, map.x1, below.min(map.y1)));
+            self.lay_ground(cv, &cam, &tones);
+            cv.set_clip(map);
             self.draw_points(cv, &cam, &tones);
             self.draw_foot(cv, &cam, &tones);
         } else {
@@ -713,9 +714,18 @@ impl Maps {
                 self.fonts.label(cv, fp::t().body, status, layout::PAD_LG, 202.0, g.ink_2);
             }
         }
-        cv.set_clip(map);
-        self.draw_tray(cv, pressed);
-        cv.reset_clip();
+        if self.typing {
+            // (what stands over its words, the menu and the magnifier, lies over the map as well)
+            self.field.around(cv, &self.fonts, &self.query, |cv| {
+                cv.set_clip(map);
+                self.draw_tray(cv, pressed);
+                cv.reset_clip();
+            });
+        } else {
+            cv.set_clip(map);
+            self.draw_tray(cv, pressed);
+            cv.reset_clip();
+        }
         if self.styles_open || self.list_shown > 0.0 {
             let (scale, alpha) = (self.list_scale.value, self.list_shown);
             if scale >= 1.0 - 1e-4 && alpha >= 1.0 - 1e-3 {
@@ -843,19 +853,23 @@ impl Maps {
     pub fn draw_as(&mut self, style: usize) {
         let style = style.min(STYLES.len() - 1);
         if style != self.style {
+            self.tiles = None;
             self.style = style;
             sheets::keep(style);
-            self.stamp += 1;
         }
     }
 
-    /// The ground and its names, kept until the camera or what stands on it changes.
-    fn lay_ground(&mut self, cam: &Camera, tones: &Tones) {
-        let key = ([cam.x.to_bits(), cam.y.to_bits(), cam.z.to_bits(), self.you.0.to_bits(), self.you.1.to_bits()], self.stamp);
-        if self.cached == Some(key) {
-            return;
+    /// Lay the tiles straight into the app surface. An intermediate map would
+    /// copy another 720 × 1520 pixels for every movement on the handset.
+    fn lay_ground(&mut self, cv: &mut Canvas, cam: &Camera, tones: &Tones) {
+        if self.tiles.is_none() && !self.ground.is_empty() {
+            if let Some(region) = self.loaded {
+                self.tiles = Cache::new(&self.ground, tones, cam, region);
+            }
         }
-        ground::paint(&mut self.cache, &self.ground, cam, tones);
+        if !self.tiles.as_mut().is_some_and(|tiles| tiles.show(cv, cam, self.frame.unwrap_or_else(Instant::now))) {
+            ground::paint(cv, &self.ground, cam, tones);
+        }
         // what has its room already: you, and every marker and disc (each keeps 42 by 42 free)
         let mut taken: Taken = Vec::new();
         if self.fix.is_some() {
@@ -865,8 +879,7 @@ impl Maps {
         for seen in &self.seen {
             taken.push([seen.x, seen.y, 42.0, 42.0]);
         }
-        ground::names(&mut self.cache, &self.fonts, &self.ground, &self.names, cam, tones, &mut taken);
-        self.cached = Some(key);
+        ground::names(cv, &self.fonts, &self.ground, &self.names, cam, tones, &mut taken);
     }
 
     /// Discs, markers, the chosen one on its tail, and you.
@@ -1001,15 +1014,17 @@ impl Maps {
         let field = size::CONTROL_MD;
         fp::plate(cv, fp::bounds(left, y, parts::FULL, field), b.key_well);
         let line_top = y + (field - t.label.line) / 2.0;
+        let room = parts::FULL - space::S16 - field;
+        if self.typing {
+            violet::select::words(cv, f, t.label, &self.query, left + space::S16, line_top, room, b.ink_1);
+        }
         if self.query.is_empty() {
             f.label(cv, t.label, "Search the map", left + space::S16, line_top, b.ink_4);
         } else {
-            f.label(cv, t.label, &f.fit(t.label, &self.query, parts::FULL - space::S16 - field), left + space::S16, line_top, b.ink_1);
+            if !self.typing {
+                f.label(cv, t.label, &f.fit(t.label, &self.query, room), left + space::S16, line_top, b.ink_1);
+            }
             fp::icon(cv, "close", left + parts::FULL - space::S4 - size::CONTROL_SM + (size::CONTROL_SM - size::ICON_XS) / 2.0, y + (field - size::ICON_XS) / 2.0, size::ICON_XS, b.ink_2);
-        }
-        if self.typing {
-            let at = left + space::S16 + if self.query.is_empty() { 0.0 } else { f.width(t.label, &self.query).min(parts::FULL - space::S16 - field) };
-            cv.fill(fp::bounds(at, line_top - 1.0, size::STROKE_MARK / 2.0 + 0.5, t.label.line + 2.0), b.accent);
         }
         y += field + space::S8;
         // one of five: a thumb in a trough, in the tones of the box they stand in
@@ -1065,7 +1080,7 @@ impl Maps {
             self.typing = false;
             return true;
         }
-        let changed = self.keys.press(key, &mut self.query, 80);
+        let changed = self.field.press(&mut self.keys, key, &mut self.query, 80);
         if changed {
             self.scroll.set(0.0);
         }
@@ -1077,7 +1092,22 @@ impl Maps {
         self.typing && self.key(key)
     }
 
+    /// A finger on what is written, on its menu or on what is taken of it. True: it is that one's.
+    fn words_have(&mut self, kind: u16, x: f32, y: f32) -> bool {
+        let keys = self.touch.as_ref().is_some_and(|t| t.hold == Hold::Keys) || kind == device::TOUCH_DOWN && y * fp::SCALE >= keyboard::TOP as f32;
+        // (the cross at its end is a key of its own)
+        let cross = kind == device::TOUCH_DOWN && !self.query.is_empty() && parts::search_clear_hit(x, layout::MARGIN, parts::FULL);
+        let has = self.typing && !keys && !cross && self.field.touch(&mut self.query, kind, x, y).is_some();
+        if has {
+            self.touch = None;
+        }
+        has
+    }
+
     pub fn down(&mut self, x: f32, y: f32, now: Instant) {
+        if self.words_have(device::TOUCH_DOWN, x, y) {
+            return;
+        }
         let top = self.tray_top();
         let mut from = 0.0;
         let mut caught = false;
@@ -1091,7 +1121,7 @@ impl Maps {
         let hold = if let Some(row) = way {
             Hold::Ways(row)
         } else if self.typing && y * fp::SCALE >= keyboard::TOP as f32 {
-            let context = self.query.clone();
+            let context = self.field.before(&self.query).to_string();
             for key in self.keys.touch(device::TOUCH_DOWN, (x * fp::SCALE) as i32, (y * fp::SCALE) as i32, &context) {
                 self.key(key);
             }
@@ -1157,6 +1187,9 @@ impl Maps {
     }
 
     pub fn moved(&mut self, x: f32, y: f32, now: Instant) {
+        if self.words_have(device::TOUCH_MOVE, x, y) {
+            return;
+        }
         let Some(mut touch) = self.touch.take() else { return };
         let (dx, dy) = (x - touch.last.0, y - touch.last.1);
         touch.last = (x, y);
@@ -1196,7 +1229,7 @@ impl Maps {
                 }
             }
             Hold::Keys => {
-                let context = self.query.clone();
+                let context = self.field.before(&self.query).to_string();
                 for key in self.keys.touch(device::TOUCH_MOVE, (x * fp::SCALE) as i32, (y * fp::SCALE) as i32, &context) {
                     self.key(key);
                 }
@@ -1219,6 +1252,9 @@ impl Maps {
     }
 
     pub fn up(&mut self, x: f32, y: f32, now: Instant) {
+        if self.words_have(device::TOUCH_UP, x, y) {
+            return;
+        }
         let Some(touch) = self.touch.take() else { return };
         match touch.hold {
             Hold::Map => self.lift(&touch, x, y, now),
@@ -1263,7 +1299,12 @@ impl Maps {
             Hold::Search => {
                 if !self.query.is_empty() && parts::search_clear_hit(x, layout::MARGIN, parts::FULL) {
                     self.query.clear();
+                    self.field.clear();
                     self.scroll.set(0.0);
+                }
+                if !self.typing {
+                    self.field.at_end();
+                    self.keys.cancel();
                 }
                 self.typing = true;
                 self.settle(TRAY, 0.0);
@@ -1302,7 +1343,7 @@ impl Maps {
                 }
             }
             Hold::Keys => {
-                let context = self.query.clone();
+                let context = self.field.before(&self.query).to_string();
                 for key in self.keys.touch(device::TOUCH_UP, (x * fp::SCALE) as i32, (y * fp::SCALE) as i32, &context) {
                     self.key(key);
                 }
@@ -1375,8 +1416,8 @@ impl Maps {
     /// The application comes to the front: the look may have changed.
     pub fn arrive(&mut self) {
         fp::refresh();
+        self.tiles = None;
         self.style = sheets::chosen();
-        self.stamp += 1;
         self.frame = None;
     }
 }
@@ -1447,6 +1488,51 @@ mod tests {
 
     fn groups(maps: &Maps) -> Vec<Vec<String>> {
         maps.gathering.groups().iter().map(|g| g.members.iter().map(|&m| maps.sites[maps.shown[m]].id.clone()).collect()).collect()
+    }
+
+    #[test]
+    fn the_caret_of_what_is_looked_for_goes_and_comes() {
+        let (mut maps, old) = (town(), Fonts::load());
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let start = Instant::now();
+        maps.advance(start);
+        (maps.typing, maps.query) = (true, "water".into());
+        maps.settle(TRAY, 0.0);
+        (1..200u64).for_each(|n| { maps.advance(start + std::time::Duration::from_millis(16 * n)); });
+        maps.draw(&mut cv, &old);
+        violet::still::only_the_caret_moves(&mut cv, |cv| {
+            let draws = maps.tick();
+            if draws {
+                maps.draw(cv, &old);
+            }
+            draws
+        });
+        assert!(maps.wake().is_some_and(|at| at <= Instant::now() + std::time::Duration::from_millis(600)));
+    }
+
+    /// (28 December) What is looked for has a caret of its own: a held space bar leads it, and a letter is written where it stands.
+    #[test]
+    fn a_held_space_bar_leads_the_caret_of_what_is_looked_for() {
+        let (mut maps, old) = (town(), Fonts::load());
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let start = Instant::now();
+        maps.advance(start);
+        (maps.typing, maps.query) = (true, "water and bread".into());
+        maps.settle(TRAY, 0.0);
+        (1..200u64).for_each(|n| { maps.advance(start + std::time::Duration::from_millis(16 * n)); });
+        let mut goes = |maps: &mut Maps, ms: u64| { let end = Instant::now() + std::time::Duration::from_millis(ms); while Instant::now() < end { maps.tick(); maps.draw(&mut cv, &old); std::thread::sleep(std::time::Duration::from_millis(6)); } };
+        goes(&mut maps, 60);
+        let (x, y) = (180.0, keyboard::TOP as f32 / fp::SCALE + 211.0);
+        maps.down(x, y, Instant::now());
+        goes(&mut maps, 650);
+        maps.moved(x - 40.0, y, Instant::now());
+        goes(&mut maps, 60);
+        maps.up(x - 40.0, y, Instant::now());
+        goes(&mut maps, 250);
+        let at = maps.field.at(&maps.query);
+        assert!(at < 12 && maps.query == "water and bread" && maps.typing, "{at}");
+        maps.key(Key::Char('x'));
+        assert_eq!(maps.query.find('x'), Some(at));
     }
 
     #[test]
@@ -1737,7 +1823,13 @@ mod tests {
         assert_eq!((x, w, h), (PEN.0 - 166.0, 166.0, 220.0));
         assert_eq!(y, PEN.1 + PEN.2 + 6.0 + 4.0);
         assert_eq!(PEN.1, KEY.1 + KEY.2 + 2.0, "a tight seam under the first key");
-        let mut maps = town();
+        let _look = crate::worn();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap");
+        let mut maps = Maps::with(vec![Atlas::open(Path::new(path)).unwrap()]);
+        maps.stand(HOME);
+        let mut cv = Canvas::new(device::W, device::H);
+        maps.lay_ground(&mut cv, &maps.camera(), &Tones::now());
+        assert!(maps.tiles.is_some() && maps.wake().is_some());
         let at = Instant::now();
         let tap = |maps: &mut Maps, px: f32, py: f32| {
             maps.down(px, py, at);
@@ -1751,12 +1843,13 @@ mod tests {
         maps.up(pen.0, pen.1, at);
         assert!(maps.styles_open);
         // the fourth row: the sea chart; the list closes
-        let stamp = maps.stamp;
         tap(&mut maps, x + w / 2.0, y + 3.5 * 44.0);
         assert_eq!(fp::feel::take(), ["commit"], "a way of drawing chosen");
         fp::feel::record(false);
         assert_eq!((maps.style, maps.styles_open), (3, false));
-        assert!(maps.stamp > stamp, "the ground is drawn anew");
+        assert!(maps.tiles.is_none() && maps.wake().is_none(), "discard the old sheet and its pending tiles");
+        maps.lay_ground(&mut cv, &maps.camera(), &Tones::drawn(STYLES[maps.style].sheet.as_ref()));
+        assert!(maps.tiles.is_some());
         // a touch beside the list closes it and chooses nothing, and goes on to what it
         // touches (fp-menu's pointerdown outside): here the map, which follows the finger
         tap(&mut maps, pen.0, pen.1);
@@ -1780,6 +1873,10 @@ mod tests {
         assert_eq!((maps.style, maps.styles_open), (3, true));
         tap(&mut maps, x + 20.0, y + 10.0);
         assert_eq!((maps.style, maps.styles_open), (0, false), "System, the map as it was");
+        maps.lay_ground(&mut cv, &maps.camera(), &Tones::now());
+        assert!(maps.tiles.is_some());
+        maps.forget();
+        assert!(maps.tiles.is_none() && maps.wake().is_none());
     }
 
     #[test]

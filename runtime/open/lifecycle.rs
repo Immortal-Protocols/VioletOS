@@ -47,6 +47,18 @@ use alloc::vec::Vec;
 
 /// Full speed after leaving the front, to save state.
 pub const GRACE_NS: u64 = 5_000_000_000;
+/// Processes belonging to a committed app replacement, independent of the
+/// newly mounted bundle's entrypoint. Failed installs leave every process alone.
+pub fn replaced_processes<'a>(committed: bool, name: &str, paths: impl Iterator<Item = (usize, &'a str)>) -> Vec<usize> {
+    if !committed || name.is_empty() || name.contains('/') {
+        return Vec::new();
+    }
+    paths.filter_map(|(slot, path)| {
+        let relative = path.strip_prefix("/apps/")?;
+        (relative == name || relative.strip_prefix(name).is_some_and(|tail| tail.starts_with('/'))).then_some(slot)
+    }).collect()
+}
+
 /// Then cached, still running, this long before it is frozen.
 pub const CACHED_RUN_NS: u64 = 10_000_000_000;
 /// EVENT_LIFECYCLE value: memory is low, free what you can (caches, buffers).
@@ -146,6 +158,18 @@ pub enum Pressure {
     Normal,
     Low,
     Critical,
+}
+
+/// Whether the app at the front of the stack counts as in front
+/// (`Facts::front`): not while the screen is off. Nobody is looking at it
+/// then, so it is an app that left the screen at that moment (the caller
+/// stamps `left_ns` then): its grace period, then cached, then frozen like
+/// any other, unless it has a reason to run (audio, the agent, an upload) or
+/// holds a wake lock. Before, it ran for as long as the screen stayed off,
+/// its timers and redraws keeping the CPU awake all night. It is in front
+/// again, and thawed on the same pass, the moment the screen comes on.
+pub fn in_front(foreground: bool, asleep: bool) -> bool {
+    foreground && !asleep
 }
 
 pub fn next_state(f: &Facts, now: u64, p: Pressure) -> State {
@@ -639,4 +663,10 @@ mod tests {
         m.retire_top(10);
         assert!(!m.give(95) && !m.is_free(99) && m.is_free(89));
     }
+}
+
+/// Home startup is the one existing background Agent launch point. Trial
+/// text mode needs the same service without pairing or consulting auth state.
+pub fn start_agent(requested: bool, paired: bool, standalone_trial: bool, already_running: bool) -> bool {
+    requested && (paired || standalone_trial) && !already_running
 }

@@ -22,10 +22,8 @@ What it does, in order:
 
 The design folder is only read (git show / git archive); nothing in it is changed.
 """
-import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile

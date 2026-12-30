@@ -108,6 +108,14 @@ struct CapabilityExecutionContext: Sendable {
     let localRepo: URL?
     let activePhoneKey: String?
     let isEmulatorTarget: Bool
+    /// A caller that reads only its own folder (the typed chat): every screenshot it asks for is saved here.
+    let screenshotDirectory: URL?
+    /// The chat's own folders besides the source it works on: a file it names to a tool must lie in one of them,
+    /// in that source, or in a workspace where the app builds.
+    let ownFolders: [URL]
+    // Host-only constraints. Neither can be supplied by tool arguments.
+    var verifyProjectInstall = false
+    var expectedAppSHA256: String?
 
     init(
         caller: CapabilityAudience,
@@ -115,8 +123,12 @@ struct CapabilityExecutionContext: Sendable {
         activeWorkspace: URL? = nil,
         localRepo: URL? = nil,
         activePhoneKey: String? = nil,
-        isEmulatorTarget: Bool = true
+        isEmulatorTarget: Bool = true,
+        screenshotDirectory: URL? = nil,
+        ownFolders: [URL] = []
     ) {
+        self.ownFolders = ownFolders.map(\.standardizedFileURL)
+        self.screenshotDirectory = screenshotDirectory?.standardizedFileURL
         self.caller = caller
         self.supportDirectory = supportDirectory.standardizedFileURL
         self.activeWorkspace = activeWorkspace?.standardizedFileURL
@@ -129,8 +141,19 @@ struct CapabilityExecutionContext: Sendable {
         CapabilityPathValidator.Context(
             supportDirectory: supportDirectory,
             activeWorkspace: activeWorkspace,
-            activePhoneKey: activePhoneKey
+            activePhoneKey: activePhoneKey,
+            screenshotDirectory: screenshotDirectory,
+            readRoots: readRoots
         )
+    }
+
+    /// The chat (typed or spoken) names files to the tools by path, and the app reads them with its own rights:
+    /// only its own folders, the source it works on and the workspaces where the app builds for it are read.
+    /// The other callers are the app itself and the builder.
+    var readRoots: [URL]? {
+        guard caller == .macChat else { return nil }
+        let builds = supportDirectory.appendingPathComponent("mac-builds", isDirectory: true)
+        return [localRepo, activeWorkspace, builds].compactMap { $0 } + ownFolders + [screenshotDirectory].compactMap { $0 }
     }
 }
 
@@ -388,6 +411,44 @@ extension CapabilityControlBackend {
     }
 }
 
+extension AppInstallInput {
+    /// Only file-backed VBDL transfers get the guest's larger limit. Guests
+    /// without VSHM keep their existing bounded, in-memory fallback.
+    func openPreviewBundle(context: CapabilityPathValidator.Context, streaming: Bool) throws
+        -> (url: URL, payload: PreviewInstallPayload)? {
+        guard let path = bundlePath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+            if bundleSHA256 != nil { throw CapabilityError.invalidArgument("bundleSHA256 requires bundlePath.") }
+            return nil
+        }
+        guard (binaryPath ?? "").isEmpty, (dataBase64 ?? "").isEmpty else {
+            throw CapabilityError.invalidArgument("Provide a bundlePath or a binary, not both.")
+        }
+        let file = try CapabilityPathValidator.openValidatedFile(
+            at: path, maxBytes: PreviewInstallPayload.maxBundleBytes, context: context, label: "bundlePath")
+        let payload: PreviewInstallPayload
+        if streaming {
+            do {
+                payload = try PreviewInstallPayload.validatedBundle(file.handle, count: file.count)
+            } catch let error as PreviewInstallPayload.Failure {
+                throw CapabilityError.invalidArgument(error.localizedDescription)
+            }
+        } else {
+            guard file.count <= PreviewInstallPayload.legacyBundleBytes else {
+                throw CapabilityError.conflict("Bundles over 128 MiB require a running Preview with VSHM support.")
+            }
+            guard let data = try file.handle.read(upToCount: file.count), data.count == file.count,
+                  data.starts(with: "VBDL1\0\0\0".utf8) else {
+                throw CapabilityError.invalidArgument("Bundle file is not a valid VBDL1 archive.")
+            }
+            payload = .bytes(data)
+        }
+        if let bundleSHA256, payload.digest != bundleSHA256 {
+            throw CapabilityError.conflict("The bundle no longer matches the selected build.")
+        }
+        return (file.url, payload)
+    }
+}
+
 // MARK: - Capability Coordinator
 
 final class CapabilityCoordinator: @unchecked Sendable {
@@ -486,13 +547,8 @@ final class CapabilityCoordinator: @unchecked Sendable {
         }
         do {
             var normalizedArgs = arguments
-            if spec.id == .screenshot && normalizedArgs["format"] == nil {
-                normalizedArgs["format"] = "json"
-                if normalizedArgs["outputPath"] == nil {
-                    normalizedArgs["outputPath"] = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("violet-emu-shot-\(UUID().uuidString.prefix(8)).png")
-                        .path
-                }
+            if spec.id == .screenshot {
+                normalizedArgs = Self.screenshotArguments(arguments, saveIn: context.screenshotDirectory)
             }
             let argsData = normalizedArgs.isEmpty
                 ? Data()
@@ -523,6 +579,23 @@ final class CapabilityCoordinator: @unchecked Sendable {
         } catch {
             return CapabilityError.from(error).aiToolPayload()
         }
+    }
+
+    /// Where a screenshot asked for as a tool is saved. A caller with a folder of its own for them gets every
+    /// one there, whatever path it named: it can look nowhere else.
+    static func screenshotArguments(_ arguments: [String: Any], saveIn folder: URL?) -> [String: Any] {
+        var out = arguments
+        let name = "\(UUID().uuidString.prefix(8)).png"
+        if let folder {
+            out["format"] = "json"
+            out["outputPath"] = folder.appendingPathComponent(name).path
+        } else if out["format"] == nil {
+            out["format"] = "json"
+            if out["outputPath"] == nil {
+                out["outputPath"] = FileManager.default.temporaryDirectory.appendingPathComponent("violet-emu-shot-" + name).path
+            }
+        }
+        return out
     }
 
     // MARK: - Fast Read Handlers

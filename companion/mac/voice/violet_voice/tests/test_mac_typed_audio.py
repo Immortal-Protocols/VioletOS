@@ -223,6 +223,103 @@ class ActiveConversationContextTests(unittest.TestCase):
                               {"user": False, "text": "active answer"}])
 
 
+class BuildReplyOrderingTests(unittest.TestCase):
+    """Exercise the real event and playback queues. Never start TTS or a device."""
+    def setUp(self):
+        from violet_voice.speaker import Speaker
+        bus = Bus()
+        self.events = []
+        bus.subscribe(self.events.append)
+        self.transport = Mock()
+        self.speaker = Speaker(Mock(), bus, self.transport, Mock())
+        self.c = LocalInklingConductor(_FakePhone(), bus, self.speaker, Mock())
+        self.c.bridge = _FakeBridge()
+        self.c._background = Mock()  # no transcript waiters for simulated playback
+        self.s = self.c.sessions["conversation"]
+        self.s.rid = next(self.c._reply_ids)
+        self.s.reply_origin = "phone"
+        self.s.turn = "green-count"
+        self.s.started = time.monotonic()
+        self.s.busy = True
+        self.u = self.s.utterance = self.speaker.utterance(self.s.rid, None)
+
+    def delta(self, text):
+        self.c._event(dict(session="conversation", event="delta", turnId=self.s.turn, delta=text))
+
+    def test_failed_build_supersedes_only_its_unplayed_acknowledgment(self):
+        self.delta("I’ll change Green Count’s button to purple.")
+        task = self.c.start_build("make the button purple")["task_id"]
+        self.delta("The update has started.")
+        self.u.finish()
+        self.s.busy = False
+        self.assertTrue(self.u._queue)
+        self.c.build_done(task, "failed", "Which project should I use?")
+        self.assertEqual(self.c.tasks[task].status, "failed")
+        self.assertTrue(self.u.interrupted)
+        self.assertFalse(self.u._queue)
+        self.assertFalse(self.u.heard())
+        self.transport.send_control.assert_not_called()
+        self.assertEqual([e["text"] for e in self.events if e["kind"] == "assistant_partial"][-1], "")
+        self.c._announce()
+        self.assertEqual(self.s.utterance.text, "Which project should I use?")
+        self.assertTrue(self.c._announcements.empty())
+
+    def test_failure_during_stream_discards_later_start_claim_and_stops_buffer(self):
+        task = self.c.start_build("make it purple")["task_id"]
+        self.delta("The update has started.")
+        self.u.flush()
+        # The client has the segment but has not reported playing it.
+        seg = self.u._segs[0]
+        seg.sent = 2400
+        self.c.build_done(task, "failed", "Could not verify the project.")
+        self.delta("Still starting the update.")
+        self.transport.send_control.assert_called_once_with({"type": "stop"})
+        self.speaker.on_client({"type": "stopped", "seg": seg.id, "samples": 0})
+        self.assertTrue(self.u.done.is_set())
+        self.assertNotIn("Still starting", self.u.text)
+        self.assertEqual([e["text"] for e in self.events if e["kind"] == "assistant_partial"][-1], "")
+
+    def test_played_prefix_survives_and_newer_speech_is_never_stopped(self):
+        task = self.c.start_build("purple")["task_id"]
+        self.u._push(["I’ll change the button.", "The update has started."])
+        first, second = self.u._segs
+        first.sent = first.played = 2400
+        first.complete = True
+        second.sent = 2400
+        newer = self.speaker.utterance(next(self.c._reply_ids), None)
+        self.c.build_done(task, "failed", "Could not verify the project.")
+        self.assertTrue(self.u.interrupted)
+        self.assertFalse(newer.interrupted)
+        self.assertEqual(self.u.heard(), "I’ll change the button.")
+        self.transport.send_control.assert_not_called()
+
+    def test_newer_turn_and_successful_acknowledgment_are_left_alone(self):
+        task = self.c.start_build("purple")["task_id"]
+        self.u.cancel()
+        self.s.rid = next(self.c._reply_ids)
+        newer = self.s.utterance = self.speaker.utterance(self.s.rid, None)
+        self.delta("An unrelated answer.")
+        self.c.build_done(task, "failed", "Failed.")
+        self.assertFalse(newer.interrupted)
+        task = self.c.start_build("green")["task_id"]
+        self.c.build_done(task, "done", "Installed.")
+        self.assertFalse(newer.interrupted)
+        self.transport.send_control.assert_not_called()
+
+    def test_local_failure_before_first_piece_never_queues_start_claim(self):
+        self.u.cancel()
+        self.s.utterance = None
+        def local_turn(text, piece, cancelled):
+            task = self.c.start_build(text)["task_id"]
+            self.c.build_done(task, "failed", "Which project should I use?")
+            piece("The update has started.")
+            return "The update has started."
+        self.c.local = Mock(turn=local_turn)
+        self.c._submit(self.s, "Make that button purple")
+        self.assertFalse(any("started" in e.get("text", "") for e in self.events))
+        self.assertFalse(self.speaker._active)
+
+
 class MacTypedAudioTests(unittest.TestCase):
     def _make_conductor(self, replies: list[str]):
         tmp = tempfile.TemporaryDirectory()
@@ -292,6 +389,35 @@ class MacTypedAudioTests(unittest.TestCase):
         self.assertIn("Build a daily quote app", texts)
         self.assertIn("Starting your daily quote app build now.", texts)
         self.assertIn("Installed Daily Quote on your phone.", texts)
+
+    def test_share_takes_the_owners_yes_in_their_own_next_turn(self):
+        """share_app through the real turns: an announcement is not the owner's turn, and the Mac chat has its key."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # companion/mac, for scripts.share
+        conductor, _, events, _ = self._make_conductor(["Share game publicly?", "Shared.", "Use the key."])
+        said = lambda: len([e for e in events if e.get("kind") == "assistant_turn"])
+        share = lambda **more: conductor._conversation_tool("share_app", {"name": "game", **more})[0]
+        with patch("scripts.share.share_app", return_value={"ok": True}) as publish, \
+                patch("scripts.share.publishing_account", return_value={"state": "ready", "username": "owner"}):
+            conductor.on_listen(ListenEvent("turn_end", text="Share my game"))
+            self.assertTrue(_wait_for(lambda: said() == 1))
+            self.assertTrue(share()["needs_confirmation"])
+            self.assertTrue(share(confirmed=True)["needs_confirmation"])  # the same turn: the model's own yes
+            task_id = conductor.start_build("Timer")["task_id"]
+            conductor.build_done(task_id, "done", "Installed Timer on your phone. Yes, share it.")
+            conductor._announce()
+            self.assertTrue(_wait_for(lambda: said() == 2))
+            self.assertTrue(share(confirmed=True)["needs_confirmation"])  # a task's news is not the owner's turn
+            publish.assert_not_called()
+            share()
+            conductor.on_listen(ListenEvent("turn_end", text="Yes."))
+            self.assertTrue(_wait_for(lambda: said() == 3))
+            self.assertEqual(share(confirmed=True), {"ok": True})
+            publish.assert_called_once()
+            conductor.inject_text_turn("publish game", origin="mac_text")
+            self.assertTrue(_wait_for(lambda: said() == 4))
+            self.assertEqual(share()["tell_owner"], "Press More, then Share to the Store, on the app's card.")
+            self.assertNotIn("needs_confirmation", share(confirmed=True))
+            publish.assert_called_once()
 
     def test_opt_in_enables_speech_for_mac_typed_replies_and_build_updates(self):
         conductor, speaker, events, _ = self._make_conductor(
@@ -631,6 +757,50 @@ class SelfEchoTests(unittest.TestCase):
         controls = [c.args[0]["type"] for c in speaker.transport.send_control.call_args_list]
         self.assertEqual(controls, ["resume", "unduck"])  # never ducked or paused
 
+
+
+    def test_turn_end_aligns_only_for_the_actual_echo_verdict(self):
+        from violet_voice import selfecho
+
+        for data, expected_calls, expected_kind in (
+            (UNDER, 1, "self_echo_dropped"),
+            ({}, 0, "user_turn"),
+        ):
+            with self.subTest(data=data):
+                conductor, speaker, events = self._make()
+                conductor.on_listen(ListenEvent("speech_start", data=data))
+                with patch.object(selfecho, "_run_cost", wraps=selfecho._run_cost) as align:
+                    conductor.on_listen(ListenEvent(
+                        "turn_end", text="The weather in Paris is sunny today.", data=data))
+                self.assertEqual(align.call_count, expected_calls)
+                self.assertTrue(_wait_for(lambda: expected_kind in self._kinds(events)))
+                self.assertEqual(self._kinds(events), [expected_kind])
+                self.assertEqual(len([e for e in events if e["kind"] == "echo_telemetry"]), 1)
+
+    def test_echo_telemetry_is_strictly_numeric_and_zero_content(self):
+        conductor, speaker, events = self._make()
+        data = {**UNDER, "backlog_ms": 64.0, "vad_p_max": 0.912, "vad_frames": 18}
+        conductor.on_listen(ListenEvent("speech_start", data=data))
+        conductor.on_listen(ListenEvent("turn_end", text="The weather in Paris is sunny today.", data=data))
+        conductor.on_listen(ListenEvent("speech_start", data=data))
+        conductor.on_listen(ListenEvent("turn_end", text="Actually, what about London?", data=data))
+        telem = [e for e in events if e.get("kind") == "echo_telemetry"]
+        self.assertEqual(len(telem), 2)
+        expected_keys = {
+            "kind", "t", "live", "under", "audible", "backlog_ms", "vad_p_max", "vad_frames",
+            "verdict",
+        }
+        for row in telem:
+            self.assertEqual(set(row.keys()), expected_keys)
+            # Zero text content anywhere in telemetry payload.
+            blob = str(row).lower()
+            for forbidden in ("paris", "weather", "london", "sunny", "actually", "text"):
+                self.assertNotIn(forbidden, blob)
+        self.assertEqual(telem[0]["verdict"], "echo")
+        self.assertEqual(telem[0]["backlog_ms"], 64.0)
+        self.assertEqual(telem[0]["vad_p_max"], 0.912)
+        self.assertEqual(telem[0]["vad_frames"], 18)
+        self.assertEqual(telem[1]["verdict"], "user_turn")
 
 
 if __name__ == "__main__":

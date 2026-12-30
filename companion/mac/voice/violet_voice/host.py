@@ -118,14 +118,18 @@ def startup_failure(exc: Exception, *, local_only: bool, assistant: str) -> str:
 
     if isinstance(exc, NodeMissing):  # name the missing program, and leave the ChatGPT login out of it
         return "Violet Agent could not find Node.js on this Mac. Install the latest Violet Agent, then try again."
-    if local_only or isinstance(exc, FileNotFoundError):  # some other missing file is not the login's fault either
-        return f"Local Inkling voice startup failed: {type(exc).__name__}. See voice.log."
-    if assistant == "antigravity":
-        return f"startup failed: {type(exc).__name__}; check Google Antigravity sign-in (`agy login`)"
-    if assistant == "claude":
-        return f"startup failed: {type(exc).__name__}; check Claude Code sign-in (`claude auth login`)"
-    msg = f"startup failed: {type(exc).__name__}; check Codex ChatGPT login"
-    return msg + (" and Terra Fast availability" if assistant != "codex" else "")
+    # Plain words only: the exception's class and text are in voice.log, where _load prints the traceback.
+    if str(exc) == "chatgpt_login_required":  # the one failure that is the ChatGPT sign-in
+        return "Sign in to ChatGPT again on your Mac."
+    text = str(exc).lower()
+    if isinstance(exc, MemoryError) or "out of memory" in text or "insufficient memory" in text:
+        return "The voice models ran out of memory."  # the Mac app adds advice that is true for this Mac
+    if not local_only and not isinstance(exc, FileNotFoundError):
+        if assistant == "antigravity":
+            return "Google Antigravity voice could not start. Check its sign-in on your Mac."
+        if assistant == "claude":
+            return "Claude Code voice could not start. Check its sign-in on your Mac."
+    return "The voice models could not start. Try again."
 
 
 def journal_dir(profile: Path) -> Path:
@@ -326,14 +330,18 @@ class VoiceServer:
             def exec_tool(name, args):
                 if name == "look_at_screen":
                     try:
-                        png = self.phone.screenshot_png()
+                        png = self.phone.screenshot_png(mode="display")
                         if png:
                             return {"ok": True, "png_b64": base64.b64encode(png).decode("ascii")}
-                        return {
+                        out = {
                             "ok": False,
                             "status": getattr(self.phone, "look_status", "") or "unavailable",
                             "error": getattr(self.phone, "look_error", "") or "No screenshot available",
                         }
+                        error_code = getattr(self.phone, "look_info", {}).get("errorCode")
+                        if error_code:
+                            out["errorCode"] = error_code
+                        return out
                     except Exception as exc:
                         return {"ok": False, "error": str(exc)}
                 res, _ = conductor._conversation_tool(name, args)
@@ -368,21 +376,17 @@ class VoiceServer:
             seconds = round(time.monotonic() - t0, 1)
             print(f"[violet] voice server ready in {seconds} s", flush=True)
             self.bus.emit("ready", seconds=seconds, load_s=dict(self._load_s))
-        except InklingUnavailable:
+        except InklingUnavailable as exc:
             traceback.print_exc()
-            self.bus.emit("inkling_unavailable")
+            self.bus.emit("inkling_unavailable", code=exc.code)
         except Exception as exc:
             traceback.print_exc()
             msg = startup_failure(exc, local_only=self.local_only, assistant=self.assistant)
             from violet_voice.codex_conductor import TURN_FAILURES
 
             if str(exc) not in TURN_FAILURES:  # the conductor already gave the reason by its code: do not hide it
-                self.bus.emit("error", message=msg)
-            from violet_voice.codex_client import NodeMissing
-
-            missing = isinstance(exc, NodeMissing)
-            self.bus.emit("status", state="loading",
-                          detail=msg if missing else f"Startup failed ({type(exc).__name__}); see voice.log")
+                self.bus.emit("error", message=msg, code="startup_failed")
+            self.bus.emit("status", state="loading", detail=msg)
 
     def _start_conductor(self) -> None:
         if self._stopping.is_set():
@@ -532,6 +536,14 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
+    def handset(conductor, request):
+        # Do not block the frame reader. The same tools call back over this connection.
+        try:
+            result = conductor.handset_action(request["action"], request["args"], server.chat_route())
+        except Exception as exc:
+            result = {"ok": False, "reason": str(exc)}
+        frames.event(ev="handset", id=request["id"], result=result)
+
     def commands():
         for kind, body, c in iter(pending.get, None):
             if kind == frames.MIC:
@@ -568,6 +580,8 @@ def main() -> int:
                     server.bus.emit("instruction_settings", **conductor.instruction_settings())
                 except (OSError, ValueError) as exc:
                     server.bus.emit("instruction_error", message=str(exc))
+            elif cmd == "handset" and conductor is not None:
+                conductor._background(handset, conductor, c)
             elif cmd == "answer":
                 bridge.answer(c.get("id"), c.get("result") or {})
             elif cmd == "build_progress" and conductor is not None:

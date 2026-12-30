@@ -145,12 +145,6 @@ class Ext4Reader:
             pos += rec_len
         return entries
 
-    def read_path(self, path: str) -> bytes:
-        cur = 2
-        for part in [p for p in path.split("/") if p]:
-            cur = self.list_dir(cur)[part]
-        return self.read_inode_bytes(cur)
-
 
 def extract_ipa_files_from_raw(raw_fobj) -> dict[str, bytes]:
     """Read `image/ipa_fws.{mdt,b00..}` from an ext4 `radio.raw` file stream."""

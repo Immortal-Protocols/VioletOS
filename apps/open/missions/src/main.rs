@@ -12,6 +12,7 @@ mod model;
 mod pic;
 mod store;
 mod studio;
+mod who;
 
 use faceplate::{Action, AppState, Face};
 use github::FetchMsg;
@@ -26,24 +27,17 @@ use violet::{
 const AUTO_REFRESH_SECS: u64 = 60;
 const NOTICE_TTL: Duration = Duration::from_secs(3);
 
-fn initial_missions() -> Vec<model::Mission> {
-    // The built-in view only presents real issue records. An older preview
-    // could leave an offline cache with unpublished missions and blank URLs.
-    let mut cached = store::load_cache().unwrap_or_default();
-    cached.retain(|m| m.url == format!("https://github.com/{}/issues/{}", github::REPO, m.number));
-    let published = github::parse_issues_json(include_bytes!("../../../../docs/missions.json"))
+// Only the bundled catalog supplies mission descriptions, prompts and points.
+// Keep this resource in main.rs for the Mac's ModSource resource rewrite.
+fn bundled_missions() -> Vec<model::Mission> {
+    let mut missions = github::parse_issues_json(include_bytes!("../../../../docs/missions.json"))
         .unwrap_or_default();
-    for mission in published {
-        if let Some(old) = cached.iter_mut().find(|m| m.number == mission.number) {
-            if old.updated_at <= mission.updated_at || old.points.is_none() {
-                *old = mission;
-            }
-        } else {
-            cached.push(mission);
+    for mission in &mut missions {
+        if mission.closed {
+            mission.points = None;
         }
     }
-    model::sort_missions(&mut cached);
-    cached
+    missions
 }
 
 /// Studio is the form: Missions is drawn by studio.rs.
@@ -56,6 +50,7 @@ pub(crate) struct MissionsApp {
     face: Face,
     tx: Sender<FetchMsg>,
     rx: Receiver<FetchMsg>,
+    has_snapshot: bool,
     last_refresh: Option<Instant>,
     last_board_refresh: Option<Instant>,
     notice_at: Option<Instant>,
@@ -64,7 +59,9 @@ pub(crate) struct MissionsApp {
 impl MissionsApp {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let missions = initial_missions();
+        let cached = store::load_cache().and_then(|rows| github::cached_missions(rows, bundled_missions()));
+        let has_snapshot = cached.is_some();
+        let missions = cached.unwrap_or_else(bundled_missions);
         let contributors = store::load_leaderboard_cache().unwrap_or_default();
         let started = store::load_started();
         Self {
@@ -81,6 +78,7 @@ impl MissionsApp {
             face: Face::new(),
             tx,
             rx,
+            has_snapshot,
             last_refresh: None,
             last_board_refresh: None,
             notice_at: None,
@@ -93,7 +91,7 @@ impl MissionsApp {
         }
         self.state.loading = true;
         self.last_refresh = Some(Instant::now());
-        github::spawn_fetch(self.tx.clone());
+        github::spawn_fetch(self.tx.clone(), self.has_snapshot, &self.state.missions);
     }
 
     fn start_board_refresh(&mut self) {
@@ -135,7 +133,9 @@ impl MissionsApp {
                 FetchMsg::Loaded(Ok(missions)) => {
                     self.state.loading = false;
                     self.state.error = None;
+                    self.has_snapshot = true;
                     self.state.missions = missions;
+                    self.face.sync(&self.state);
                 }
                 FetchMsg::Loaded(Err(err)) => {
                     self.state.loading = false;
@@ -167,6 +167,9 @@ impl MissionsApp {
             Action::Refresh => self.start_refresh(),
             Action::RefreshBoard => self.start_board_refresh(),
             Action::SendToAgent { number, prompt } => {
+                if self.state.open_mission(number).is_none() {
+                    return;
+                }
                 self.state.started = store::mark_started(number);
                 if let Err(err) = fp::send_to_agent(&prompt) {
                     eprintln!("missions: send_to_agent failed: {err}");
@@ -229,6 +232,9 @@ fn apply_host_scene(_app: &mut MissionsApp) -> bool {
 }
 
 fn main() {
+    // (white in the light, in the tones of the look that is worn; in the dark every grey for the dark's)
+    violet::faceplate::look::dark_by_exchange();
+    violet::faceplate::look::by_day();
     let mut scr = Screen::open().expect("display");
     let events = violet::events().expect("input");
     let f = Typography::load();
@@ -260,36 +266,51 @@ fn board(scr: &mut Screen, events: &violet::Events, f: &Typography, old: &Fonts,
     let mut cv = scr.canvas();
     let mut active = true;
     let mut dirty = true;
+    // something moved in the last picture, so the next one is another
+    let mut moving = false;
+    // a picture was said to be due as the loop went to sleep (`due` says "now" once for each)
+    let mut said = false;
 
     loop {
         if app.poll_worker() {
+            app.face.forget();
             dirty = true;
         }
-        let moving = app.face.advance(&app.state);
         if app.face.tick() {
             dirty = true;
         }
-        if active && dirty {
+        // a picture is drawn when one is due, on the panel's grid, however many touches came since the last
+        let (wants, said_so) = (active && (dirty || moving), std::mem::take(&mut said));
+        let early = if wants && !said_so { violet::frame::due() } else { Duration::ZERO };
+        let mut more = false;
+        if wants && early.is_zero() {
+            moving = app.face.advance(&app.state, violet::frame::time());
             app.face.draw(&mut cv, f, old, &app.state);
             scr.show_all(&cv);
             dirty = false;
+        } else if active && !wants {
+            // (what is under the pane on top is drawn ahead, a part a turn, while nothing moves)
+            more = app.face.ahead(f, old, &app.state);
         }
 
-        let timeout = if active && moving {
-            Some(violet::frame::due())
-        } else if active {
-            app.wait()
-        } else {
+        let timeout = if !active {
             None
+        } else if !early.is_zero() {
+            Some(early)
+        } else if dirty || moving {
+            let due = violet::frame::due();
+            said = due.is_zero();
+            Some(due)
+        } else if more {
+            Some(Duration::ZERO)
+        } else {
+            app.wait()
         };
 
         let mut next = match timeout {
             Some(wait) => match events.recv_timeout(wait) {
                 Ok(e) => Some(e),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    dirty |= moving;
-                    None
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(_) => return false,
             },
             None => match events.recv() {
@@ -308,6 +329,7 @@ fn board(scr: &mut Screen, events: &violet::Events, f: &Typography, old: &Fonts,
                 if studio_on() {
                     return true;
                 }
+                app.face.forget();
                 dirty = true;
             } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
                 if active {
@@ -316,6 +338,7 @@ fn board(scr: &mut Screen, events: &violet::Events, f: &Typography, old: &Fonts,
                     dirty |= redraw;
                     if let Some(act) = action {
                         app.handle_action(act);
+                        app.face.forget();
                         dirty = true;
                     }
                 }

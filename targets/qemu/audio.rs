@@ -151,6 +151,8 @@ pub fn stop() {
     #[cfg(qemu_vaud)]
     vaud_mut().on_stop();
 }
+/// (A computer plays its own few milliseconds to the end; nothing here can reach them.)
+pub fn fade(_: fn(i16, i32) -> i16) {}
 /// Frames due now: real time since start plus the lead, less what was written.
 pub fn writable() -> usize {
     let tpms = u64::from(unsafe { ticks_per_ms }.max(1));
@@ -200,7 +202,11 @@ pub fn publish(level: u32, flags: u32, serial: u32, sound: u32) {
     set(8, serial);
     set(9, sound);
     #[cfg(qemu_vaud)]
-    vaud_mut().publish(level, flags & AUDIO_HEADPHONES != 0, serial, sound);
+    {
+        // VAUD represents only the local sink. Bluetooth feeds a separate ring.
+        let local = if flags & AUDIO_BLUETOOTH != 0 { 0 } else { sound };
+        vaud_mut().publish(level, flags & AUDIO_HEADPHONES != 0, serial, local);
+    }
     #[cfg(not(qemu_vaud))]
     let _ = (level, flags);
 }

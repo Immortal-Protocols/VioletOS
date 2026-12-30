@@ -5,7 +5,7 @@
 //! signed overlays) and an optional opaque non-secret prefs blob, identified by
 //! `base_commit`, monotonic `state_generation`, and SHA-256 content hashes.
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
 use ring::digest::{Context, SHA256};
@@ -16,8 +16,11 @@ use serde_json::{json, Value};
 pub const CHUNK_KIND: u8 = 0x41;
 /// Maximum payload bytes per `0x41` record (matches `0x40` ceiling and PhoneLink's 16 KiB bound).
 pub const CHUNK_BYTES: usize = 12 * 1024;
-/// Maximum single artifact size served over `twin_fetch` (16 MiB, matching `MAX_OVERLAY_BYTES`).
+/// Maximum single regular artifact size served over `twin_fetch` (16 MiB, matching `MAX_OVERLAY_BYTES`).
 pub const MAX_FETCH_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum single VBDL1 app bundle size served over `twin_fetch` (32 MiB; covers
+/// 17,104,896-byte v22 game bundles while staying below Mac `maxAppBytes` = 64 MiB).
+pub const MAX_BUNDLE_FETCH_BYTES: u64 = 32 * 1024 * 1024;
 /// Poll cadence for detecting out-of-band OS generation bumps (e.g. prefs or external installs).
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -28,22 +31,47 @@ pub trait TwinBackend {
     fn prefs_bytes(&self) -> Vec<u8>;
     fn app_size(&self, path: &str) -> io::Result<u64>;
     fn open_app(&self, path: &str) -> io::Result<Box<dyn Read>>;
+    /// Per-path upper bound: `MAX_FETCH_BYTES` for regular files/overlays,
+    /// `MAX_BUNDLE_FETCH_BYTES` for mounted VBDL1 bundles.
+    fn max_app_bytes(&self, _path: &str) -> u64 {
+        MAX_FETCH_BYTES
+    }
 }
 
 /// Maximum response read from `/dev/violet/sys` for Phone Twin commands (`twin-apps`, `twin-prefs`).
 const MAX_SYS_READ_BYTES: usize = 256 * 1024;
+/// Maximum raw VBDL1 chunk requested per `twin-apps read` IPC (matches runtime 64 KiB cap).
+const BUNDLE_READ_CHUNK: usize = 64 * 1024;
 
-fn sys_read_all(cmd: &str) -> String {
-    use std::io::Write;
-    let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/violet/sys") else {
-        return String::new();
-    };
-    if f.write_all(format!("{cmd}\n").as_bytes()).is_err() {
-        return String::new();
-    }
-    read_to_end_bounded(&mut f, MAX_SYS_READ_BYTES)
+fn open_sys() -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).open("/dev/violet/sys")
 }
 
+fn sys_read_bytes(cmd: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut f = open_sys()?;
+    f.write_all(format!("{cmd}\n").as_bytes())?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < max_bytes {
+        let room = (max_bytes - out.len()).min(buf.len());
+        match f.read(&mut buf[..room]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
+}
+
+fn sys_read_all(cmd: &str) -> String {
+    let Ok(bytes) = sys_read_bytes(cmd, MAX_SYS_READ_BYTES) else {
+        return String::new();
+    };
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+#[cfg(test)]
 fn read_to_end_bounded(r: &mut impl Read, max_bytes: usize) -> String {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
@@ -57,6 +85,84 @@ fn read_to_end_bounded(r: &mut impl Read, max_bytes: usize) -> String {
         }
     }
     String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn bundle_name_from_app_path(path: &str) -> Option<&str> {
+    if !validate_app_path(path) || matches!(path, "/apps/.home" | "/apps/.manifests") {
+        return None;
+    }
+    let name = path.strip_prefix("/apps/")?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
+fn parse_bundle_stat(raw: &str) -> io::Result<u64> {
+    let mut parts = raw.split_whitespace();
+    if parts.next() != Some("ok") {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "bundle stat refused"));
+    }
+    let size = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid bundle size"))?;
+    if size == 0 || size > MAX_BUNDLE_FETCH_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bundle size out of bounds"));
+    }
+    Ok(size)
+}
+
+fn decode_bundle_read_frame(frame: &[u8], max_expected: usize) -> io::Result<&[u8]> {
+    if frame.len() < 8 || &frame[..4] != b"OK\0\0" {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bundle read refused"));
+    }
+    let len = u32::from_le_bytes(frame[4..8].try_into().unwrap()) as usize;
+    if len > max_expected || frame.len() != 8 + len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated or oversized bundle frame"));
+    }
+    Ok(&frame[8..8 + len])
+}
+
+struct SysBundleReader<S> {
+    sys: S,
+    name: String,
+    total: u64,
+    offset: u64,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<S> SysBundleReader<S> {
+    fn new(sys: S, name: &str, total: u64) -> Self {
+        Self { sys, name: name.to_string(), total, offset: 0, buf: Vec::new(), pos: 0 }
+    }
+}
+
+impl<S: Read + Write> Read for SysBundleReader<S> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.buf.len() {
+            if self.offset >= self.total {
+                return Ok(0);
+            }
+            let want = ((self.total - self.offset).min(BUNDLE_READ_CHUNK as u64)) as usize;
+            // /dev/violet/sys queues a complete reply per write and drains its Vec
+            // from the front. Read the whole frame (including its 8-byte header)
+            // before reusing this descriptor. Small reads shift the tail each time.
+            let cmd = format!("twin-apps read {} {} {}\n", self.name, self.offset, want);
+            self.sys.write_all(cmd.as_bytes())?;
+            self.buf.resize(8 + want, 0);
+            self.pos = self.buf.len(); // never expose a failed or truncated frame
+            self.sys.read_exact(&mut self.buf)?;
+            let payload = decode_bundle_read_frame(&self.buf, want)?;
+            self.offset += payload.len() as u64;
+            self.pos = 8;
+        }
+        let take = (self.buf.len() - self.pos).min(out.len());
+        out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+        self.pos += take;
+        Ok(take)
+    }
 }
 
 /// Production backend backed by `/dev/violet/sys` (`twin-state`, `twin-apps`, `twin-prefs`)
@@ -118,11 +224,32 @@ impl TwinBackend for SysTwinBackend {
     }
 
     fn app_size(&self, path: &str) -> io::Result<u64> {
-        Ok(std::fs::metadata(path)?.len())
+        let md = std::fs::metadata(path)?;
+        if md.is_dir() {
+            let name = bundle_name_from_app_path(path)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "disallowed bundle path"))?;
+            return parse_bundle_stat(&sys_read_all(&format!("twin-apps stat {name}")));
+        }
+        Ok(md.len())
     }
 
     fn open_app(&self, path: &str) -> io::Result<Box<dyn Read>> {
+        let md = std::fs::metadata(path)?;
+        if md.is_dir() {
+            let name = bundle_name_from_app_path(path)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "disallowed bundle path"))?;
+            let size = parse_bundle_stat(&sys_read_all(&format!("twin-apps stat {name}")))?;
+            return Ok(Box::new(SysBundleReader::new(open_sys()?, name, size)));
+        }
         Ok(Box::new(std::fs::File::open(path)?))
+    }
+
+    fn max_app_bytes(&self, path: &str) -> u64 {
+        if std::fs::metadata(path).is_ok_and(|md| md.is_dir()) {
+            MAX_BUNDLE_FETCH_BYTES
+        } else {
+            MAX_FETCH_BYTES
+        }
     }
 }
 
@@ -198,15 +325,16 @@ impl TwinEngine {
 
         let mut apps = Vec::with_capacity(paths.len());
         for path in paths {
+            let limit = backend.max_app_bytes(&path);
             let Ok(size) = backend.app_size(&path) else { continue };
-            if size > MAX_FETCH_BYTES {
+            if size > limit {
                 continue;
             }
             let sha256 = if let Some(cached) = self.hash_cache.get(&(path.clone(), size, gen)) {
                 cached.clone()
             } else {
-                let Ok((actual_size, digest)) = hash_reader(backend, &path) else { continue };
-                if actual_size > MAX_FETCH_BYTES {
+                let Ok((actual_size, digest)) = hash_reader(backend, &path, limit) else { continue };
+                if actual_size > limit {
                     continue;
                 }
                 self.hash_cache.insert((path.clone(), actual_size, gen), digest.clone());
@@ -310,8 +438,9 @@ impl TwinEngine {
             return;
         }
 
+        let limit = backend.max_app_bytes(path);
         let size = match backend.app_size(path) {
-            Ok(s) if s <= MAX_FETCH_BYTES => s,
+            Ok(s) if s <= limit => s,
             Ok(_) => {
                 emit_json(json!({
                     "t": "twin_fetch_end",
@@ -340,7 +469,7 @@ impl TwinEngine {
         let expected_sha = if let Some(cached) = self.hash_cache.get(&(path.to_string(), size, gen)) {
             cached.clone()
         } else {
-            match hash_reader(backend, path) {
+            match hash_reader(backend, path, limit) {
                 Ok((actual_size, digest)) if actual_size == size => {
                     self.hash_cache.insert((path.to_string(), size, gen), digest.clone());
                     digest
@@ -398,7 +527,7 @@ impl TwinEngine {
             match reader.read(&mut record[8..]) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if offset + n as u64 > MAX_FETCH_BYTES || offset > u32::MAX as u64 {
+                    if offset + n as u64 > limit || offset > u32::MAX as u64 {
                         let end = json!({
                             "t": "twin_fetch_end",
                             "id": req_id,
@@ -475,6 +604,99 @@ impl TwinEngine {
     }
 }
 
+/// Hashing and bundle reads must never run on the Agent's voice/UI loop.
+/// Both queues are bounded; only that loop seals records for its current session.
+pub struct TwinWorker {
+    requests: std::sync::mpsc::SyncSender<(u32, Value)>,
+    records: std::sync::mpsc::Receiver<(u32, u8, Vec<u8>)>,
+}
+
+impl TwinWorker {
+    pub fn new(epoch: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Self {
+        Self::with_backend(SysTwinBackend, epoch)
+    }
+
+    fn with_backend(backend: impl TwinBackend + Send + 'static,
+                    epoch: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Self {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{sync_channel, TrySendError};
+        let (requests, jobs) = sync_channel::<(u32, Value)>(4);
+        let (output, records) = sync_channel(2);
+        std::thread::spawn(move || {
+            let mut engine = TwinEngine::new();
+            while let Ok((expected, request)) = jobs.recv() {
+                if epoch.load(Ordering::Relaxed) != expected { continue; }
+                let guarded = SessionBackend { inner: &backend, epoch: epoch.clone(), expected };
+                let emit = |kind, body: &[u8]| {
+                    let mut record = (expected, kind, body.to_vec());
+                    loop {
+                        if epoch.load(Ordering::Relaxed) != expected { return; }
+                        match output.try_send(record) {
+                            Ok(()) => return,
+                            Err(TrySendError::Disconnected(_)) => return,
+                            Err(TrySendError::Full(value)) => {
+                                record = value;
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                    }
+                };
+                match request["t"].as_str() {
+                    Some("twin_manifest") => emit(0x10, engine.build_manifest(&guarded, request.get("id")).to_string().as_bytes()),
+                    Some("twin_fetch") => engine.handle_fetch(&guarded, &request, emit),
+                    _ => {}
+                }
+            }
+        });
+        Self { requests, records }
+    }
+
+    /// Refuse overload without blocking voice behind an unbounded sync backlog.
+    pub fn submit(&self, epoch: u32, request: Value) -> bool {
+        self.requests.try_send((epoch, request)).is_ok()
+    }
+
+    pub fn record(&self) -> Option<(u32, u8, Vec<u8>)> {
+        self.records.try_recv().ok()
+    }
+}
+
+struct SessionBackend<'a, B> {
+    inner: &'a B,
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    expected: u32,
+}
+impl<B: TwinBackend> SessionBackend<'_, B> {
+    fn current(&self) -> bool { self.epoch.load(std::sync::atomic::Ordering::Relaxed) == self.expected }
+}
+impl<B: TwinBackend> TwinBackend for SessionBackend<'_, B> {
+    fn state(&self) -> (u64, String) { self.inner.state() }
+    fn app_paths(&self) -> Vec<String> { if self.current() { self.inner.app_paths() } else { Vec::new() } }
+    fn prefs_bytes(&self) -> Vec<u8> { if self.current() { self.inner.prefs_bytes() } else { Vec::new() } }
+    fn app_size(&self, path: &str) -> io::Result<u64> {
+        if !self.current() { return Err(io::Error::other("session ended")); }
+        self.inner.app_size(path)
+    }
+    fn max_app_bytes(&self, path: &str) -> u64 { self.inner.max_app_bytes(path) }
+    fn open_app(&self, path: &str) -> io::Result<Box<dyn Read>> {
+        if !self.current() { return Err(io::Error::other("session ended")); }
+        Ok(Box::new(SessionReader { inner: self.inner.open_app(path)?, epoch: self.epoch.clone(), expected: self.expected }))
+    }
+}
+struct SessionReader {
+    inner: Box<dyn Read>,
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    expected: u32,
+}
+impl Read for SessionReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.epoch.load(std::sync::atomic::Ordering::Relaxed) != self.expected {
+            return Err(io::Error::other("session ended"));
+        }
+        self.inner.read(out)
+    }
+}
+
 fn stream_slice(req_id: u32, bytes: &[u8], emit_chunk: &mut impl FnMut(u8, &[u8])) {
     let mut record = Vec::with_capacity(8 + CHUNK_BYTES.min(bytes.len()));
     let mut offset: usize = 0;
@@ -489,7 +711,7 @@ fn stream_slice(req_id: u32, bytes: &[u8], emit_chunk: &mut impl FnMut(u8, &[u8]
     }
 }
 
-fn hash_reader(backend: &dyn TwinBackend, path: &str) -> io::Result<(u64, String)> {
+fn hash_reader(backend: &dyn TwinBackend, path: &str, max_bytes: u64) -> io::Result<(u64, String)> {
     let mut reader = backend.open_app(path)?;
     let mut ctx = Context::new(&SHA256);
     let mut buf = [0u8; 16 * 1024];
@@ -499,7 +721,7 @@ fn hash_reader(backend: &dyn TwinBackend, path: &str) -> io::Result<(u64, String
             Ok(0) => break,
             Ok(n) => {
                 total += n as u64;
-                if total > MAX_FETCH_BYTES {
+                if total > max_bytes {
                     return Err(io::Error::other("too large"));
                 }
                 ctx.update(&buf[..n]);
@@ -933,5 +1155,355 @@ mod tests {
         assert_eq!(raw, large_prefs.as_bytes());
         assert_eq!(jsons[1]["t"], "twin_fetch_end");
         assert_eq!(jsons[1]["ok"], true);
+    }
+
+    #[test]
+    fn bundle_reader_drains_one_frame_per_request_and_rejects_bad_replies() {
+        // Mirror /dev/violet/sys: a write queues a reply, reads drain its front.
+        // Small consumers (including the manifest hasher) must not split IPC reads.
+        struct Sys {
+            replies: std::vec::IntoIter<Vec<u8>>,
+            pending: Vec<u8>,
+            requests: Vec<String>,
+            reads: usize,
+        }
+        impl Write for Sys {
+            fn write(&mut self, cmd: &[u8]) -> io::Result<usize> {
+                assert!(self.pending.is_empty());
+                self.requests.push(std::str::from_utf8(cmd).unwrap().to_owned());
+                self.pending = self.replies.next().unwrap();
+                Ok(cmd.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        impl Read for Sys {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                let n = out.len().min(self.pending.len());
+                out[..n].copy_from_slice(&self.pending[..n]);
+                self.pending.drain(..n);
+                Ok(n)
+            }
+        }
+        let data: Vec<u8> = (0..2 * BUNDLE_READ_CHUNK + 17).map(|i| (i % 251) as u8).collect();
+        let make_reader = |bad_tail: Option<Vec<u8>>| {
+            let mut replies: Vec<Vec<u8>> = data.chunks(BUNDLE_READ_CHUNK).map(|chunk| {
+                let mut reply = b"OK\0\0".to_vec();
+                reply.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                reply.extend_from_slice(chunk);
+                reply
+            }).collect();
+            if let Some(bad) = bad_tail { *replies.last_mut().unwrap() = bad; }
+            let sys = Sys { replies: replies.into_iter(), pending: vec![], requests: vec![], reads: 0 };
+            SysBundleReader::new(sys, "stack", data.len() as u64)
+        };
+        let mut reader = make_reader(None);
+        let mut got = Vec::new();
+        let mut buf = [0; 16 * 1024];
+        loop {
+            let n = reader.read(&mut buf).unwrap();
+            if n == 0 { break; }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(reader.sys.reads, 3);
+        assert_eq!(reader.sys.requests, [
+            "twin-apps read stack 0 65536\n",
+            "twin-apps read stack 65536 65536\n",
+            "twin-apps read stack 131072 17\n",
+        ]);
+        assert_eq!(sha256_hex(&got), sha256_hex(&data));
+        for bad in [b"ERR\n".to_vec(), b"OK\0\0\x11\0\0\0short".to_vec(), vec![0; 25]] {
+            let mut partial = Vec::new();
+            assert!(make_reader(Some(bad)).read_to_end(&mut partial).is_err());
+            assert_eq!(partial, &data[..2 * BUNDLE_READ_CHUNK]);
+        }
+    }
+
+    #[test]
+    fn vbdl1_bundle_streaming_covers_dead_west_size_without_raising_regular_cap() {
+        const DEAD_WEST_BYTES: u64 = 17_104_896; // actual shipped v22 dead-west.vbdl size
+
+        assert_eq!(bundle_name_from_app_path("/apps/dead-west"), Some("dead-west"));
+        assert_eq!(bundle_name_from_app_path("/apps/.home"), None);
+        assert_eq!(bundle_name_from_app_path("/apps/.manifests"), None);
+        assert_eq!(bundle_name_from_app_path("/apps/agent"), None);
+        assert_eq!(bundle_name_from_app_path("/apps/dead-west/bin/game"), None);
+        assert_eq!(bundle_name_from_app_path("/data/agent"), None);
+
+        assert_eq!(parse_bundle_stat(&format!("ok {DEAD_WEST_BYTES} 123\n")).unwrap(), DEAD_WEST_BYTES);
+        assert!(parse_bundle_stat("ok 0 123\n").is_err());
+        assert!(parse_bundle_stat(&format!("ok {} 0\n", MAX_BUNDLE_FETCH_BYTES + 1)).is_err());
+        assert!(parse_bundle_stat("error not found\n").is_err());
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"OK\0\0");
+        frame.extend_from_slice(&8u32.to_le_bytes());
+        frame.extend_from_slice(b"VBDL1\0\0\0");
+        assert_eq!(decode_bundle_read_frame(&frame, 64).unwrap(), b"VBDL1\0\0\0");
+        assert!(decode_bundle_read_frame(b"ERR\n", 64).is_err());
+        assert!(decode_bundle_read_frame(&frame[..10], 64).is_err());
+        assert!(decode_bundle_read_frame(&frame, 4).is_err());
+
+        // Synthetic streaming reader (zero 17 MiB RAM allocation) matching dead-west.vbdl size.
+        struct SynthVbdlReader {
+            total: u64,
+            pos: u64,
+        }
+        impl Read for SynthVbdlReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.total {
+                    return Ok(0);
+                }
+                let take = ((self.total - self.pos).min(out.len() as u64)) as usize;
+                for (i, b) in out[..take].iter_mut().enumerate() {
+                    let at = self.pos + i as u64;
+                    *b = if at < 8 { b"VBDL1\0\0\0"[at as usize] } else { ((at >> 12) as u8).wrapping_mul(31) ^ (at as u8) };
+                }
+                self.pos += take as u64;
+                Ok(take)
+            }
+        }
+        struct BundleCapBackend;
+        impl TwinBackend for BundleCapBackend {
+            fn state(&self) -> (u64, String) { (9, "2c5b9a52".into()) }
+            fn app_paths(&self) -> Vec<String> {
+                vec!["/apps/dead-west".into(), "/apps/huge-regular".into(), "/apps/too-big-bundle".into()]
+            }
+            fn prefs_bytes(&self) -> Vec<u8> { Vec::new() }
+            fn app_size(&self, path: &str) -> io::Result<u64> {
+                match path {
+                    "/apps/dead-west" => Ok(DEAD_WEST_BYTES),
+                    "/apps/huge-regular" => Ok(DEAD_WEST_BYTES),
+                    "/apps/too-big-bundle" => Ok(MAX_BUNDLE_FETCH_BYTES + 4096),
+                    _ => Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+                }
+            }
+            fn open_app(&self, path: &str) -> io::Result<Box<dyn Read>> {
+                let total = self.app_size(path)?;
+                Ok(Box::new(SynthVbdlReader { total, pos: 0 }))
+            }
+            fn max_app_bytes(&self, path: &str) -> u64 {
+                if matches!(path, "/apps/dead-west" | "/apps/too-big-bundle") {
+                    MAX_BUNDLE_FETCH_BYTES
+                } else {
+                    MAX_FETCH_BYTES
+                }
+            }
+        }
+
+        let b = BundleCapBackend;
+        let mut eng = TwinEngine::new();
+        let manifest = eng.build_manifest(&b, Some(&json!(1)));
+        let apps = manifest["apps"].as_array().unwrap();
+        // Only dead-west is listed: huge-regular stays blocked at 16 MiB, too-big-bundle blocked at 32 MiB.
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0]["path"], "/apps/dead-west");
+        assert_eq!(apps[0]["size"], DEAD_WEST_BYTES);
+        let expected_sha = apps[0]["sha256"].as_str().unwrap().to_string();
+
+        // Stream full 17,104,896-byte VBDL1 bundle in <= 12 KiB chunks and verify SHA-256 + magic.
+        let mut streamed_bytes = 0u64;
+        let mut magic = [0u8; 8];
+        let mut ctx = Context::new(&SHA256);
+        let mut end_ok = false;
+        eng.handle_fetch(&b, &json!({"t": "twin_fetch", "id": 12, "path": "/apps/dead-west"}), |kind, body| {
+            if kind == CHUNK_KIND {
+                let off = u32::from_le_bytes(body[4..8].try_into().unwrap()) as u64;
+                let data = &body[8..];
+                assert_eq!(off, streamed_bytes);
+                assert!(data.len() <= CHUNK_BYTES);
+                if off == 0 {
+                    magic.copy_from_slice(&data[..8]);
+                }
+                ctx.update(data);
+                streamed_bytes += data.len() as u64;
+            } else if kind == 0x10 {
+                let v: Value = serde_json::from_slice(body).unwrap();
+                if v["t"] == "twin_fetch_end" {
+                    end_ok = v["ok"] == true;
+                }
+            }
+        });
+        assert!(end_ok);
+        assert_eq!(streamed_bytes, DEAD_WEST_BYTES);
+        assert_eq!(&magic, b"VBDL1\0\0\0");
+        assert_eq!(crate::secure::hex(ctx.finish().as_ref()), expected_sha);
+
+        // Regular non-bundle file of the same 17.1 MiB size is still rejected at 16 MiB.
+        let mut reg_err = String::new();
+        eng.handle_fetch(&b, &json!({"t": "twin_fetch", "id": 13, "path": "/apps/huge-regular"}), |kind, body| {
+            if kind == 0x10 {
+                let v: Value = serde_json::from_slice(body).unwrap();
+                if v["t"] == "twin_fetch_end" && v["ok"] == false {
+                    reg_err = v["error"].as_str().unwrap_or("").to_string();
+                }
+            }
+        });
+        assert!(reg_err.contains("exceeds max"), "unexpected error: {reg_err}");
+    }
+}
+
+#[cfg(test)]
+mod responsiveness_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex, Condvar, atomic::{AtomicU32, AtomicU64, Ordering}, mpsc};
+
+    struct SlowBackend {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        entered: mpsc::Sender<()>,
+        clock: Arc<AtomicU64>,
+    }
+    struct SlowReader {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        entered: mpsc::Sender<()>,
+        clock: Arc<AtomicU64>,
+        data: io::Cursor<Vec<u8>>,
+        began: bool,
+    }
+    impl Read for SlowReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if !self.began {
+                self.began = true;
+                let _ = self.entered.send(());
+                let (lock, ready) = &*self.gate;
+                let mut open = lock.lock().unwrap();
+                while !*open { open = ready.wait(open).unwrap(); }
+                self.clock.fetch_add(16_000_000_000, Ordering::Relaxed);
+            }
+            self.data.read(out)
+        }
+    }
+    impl TwinBackend for SlowBackend {
+        fn state(&self) -> (u64, String) { (1, "fixture".into()) }
+        fn app_paths(&self) -> Vec<String> { vec!["/apps/game".into()] }
+        fn prefs_bytes(&self) -> Vec<u8> { vec![] }
+        fn app_size(&self, _: &str) -> io::Result<u64> { Ok(2 * CHUNK_BYTES as u64 + 1) }
+        fn open_app(&self, _: &str) -> io::Result<Box<dyn Read>> {
+            Ok(Box::new(SlowReader { gate:self.gate.clone(), entered:self.entered.clone(), clock:self.clock.clone(),
+                data:io::Cursor::new(vec![42; 2 * CHUNK_BYTES + 1]), began:false }))
+        }
+    }
+    fn backend(open: bool) -> (SlowBackend, mpsc::Receiver<()>) {
+        let (entered, rx) = mpsc::channel();
+        (SlowBackend { gate:Arc::new((Mutex::new(open),Condvar::new())), entered, clock:Arc::new(AtomicU64::new(0)) }, rx)
+    }
+    fn release(gate: &Arc<(Mutex<bool>,Condvar)>) { *gate.0.lock().unwrap() = true; gate.1.notify_all(); }
+
+    #[test]
+    fn synchronous_twin_read_loses_original_voice_command_after_connect_lease() {
+        let (backend, _) = backend(true);
+        let mut ui = crate::voice_header_test::VoiceUi::default();
+        assert!(ui.command("power1", "talk", 0));
+        TwinEngine::new().build_manifest(&backend, None);
+        let after_io = backend.clock.load(Ordering::Relaxed);
+        assert!(after_io > crate::voice_header_test::CONNECT_TIMEOUT_NS);
+        ui.expire(after_io, false);
+        assert!(!ui.active);
+        // trusted_ui's unchanged expiry path replaces agent.cmd with a new End token.
+        assert!(ui.command("expired1", "end", after_io));
+        assert!(!ui.report(true,false,0,0,Some("power1"),false,after_io));
+    }
+
+    #[test]
+    fn worker_keeps_actual_agent_talk_and_end_responsive_during_manifest_and_fetch() {
+        for kind in ["twin_manifest", "twin_fetch"] {
+            let (mut agent, rx, mut mac, _, _, _) = crate::tests::connected_agent();
+            let (backend, entered) = backend(false);
+            let gate = backend.gate.clone();
+            agent.twin_worker = Some(TwinWorker::with_backend(backend, agent.phone_epoch.clone()));
+            let request = json!({"t":kind,"id":7,"path":"/apps/game"});
+            let started = Instant::now();
+            agent.on_json(request);
+            assert!(started.elapsed() < Duration::from_millis(200));
+            entered.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(!agent.handle_agent_cmd("talk"));
+            assert!(agent.listening.load(Ordering::Relaxed));
+            assert!(crate::tests::drain_json(&rx, &mut mac).iter().any(|v| v["t"] == "mic" && v["listening"] == true));
+            let mut ui = crate::voice_header_test::VoiceUi::default();
+            ui.command("power1", "talk", 0);
+            // Virtual time: keep the unchanged real VoiceUi lease alive while I/O is paused.
+            for tick in 1..=170 {
+                let now = tick * 100_000_000;
+                assert!(ui.report(true,false,0,0,Some("power1"),false,now));
+                ui.expire(now,false);
+                assert!(ui.active);
+            }
+            assert!(agent.handle_agent_cmd("end"));
+            assert!(!agent.listening.load(Ordering::Relaxed));
+            assert!(crate::tests::drain_json(&rx, &mut mac).iter().any(|v| v["t"] == "mic" && v["end"] == true));
+            release(&gate);
+            let deadline = Instant::now()+Duration::from_secs(2);
+            loop {
+                agent.flush_twin_records();
+                let records = crate::tests::drain_json(&rx,&mut mac);
+                if records.iter().any(|v| v["id"] == 7 && v["t"] == if kind == "twin_manifest" {"twin_manifest"} else {"twin_fetch_end"}) { break; }
+                assert!(Instant::now()<deadline,"worker did not finish {kind}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    #[test]
+    fn worker_and_bundle_stream_keep_voice_responsive_and_abort_together_on_disconnect() {
+        let (mut agent, rx, mut mac, _, _, _) = crate::tests::connected_agent();
+        let (backend, entered) = backend(false);
+        let gate = backend.gate.clone();
+        agent.twin_worker = Some(TwinWorker::with_backend(backend, agent.phone_epoch.clone()));
+        agent.on_json(json!({"t":"twin_manifest", "id":77}));
+        entered.recv_timeout(Duration::from_secs(1)).unwrap();
+        agent.bundle_stage_path = std::env::temp_dir().join(format!("combined-bundle-{}.stage", std::process::id())).display().to_string();
+        agent.sys_hook = Box::new(|_| "ok\n".into());
+        let raw = crate::bundle_install::format::encode_with("bin/game", "", &[("bin/game",0o755,b"game")],true).unwrap();
+        let digest = crate::secure::hex(&crate::secure::sha256(&[&raw]));
+        agent.on_json(json!({"t":"install", "encoding":"vbdl1", "name":"game", "title":"Game", "request":"combined",
+            "size":raw.len(), "bytes":raw.len(), "sha256":digest}));
+        assert!(crate::tests::drain_json(&rx,&mut mac).iter().any(|v|v["t"]=="install_progress"&&v["offset"]==0));
+        let mut record = vec![0x30]; record.extend_from_slice(&0u32.to_le_bytes()); record.extend_from_slice(&raw[..14336]);
+        agent.on_record(&record);
+        assert!(crate::tests::drain_json(&rx,&mut mac).iter().any(|v|v["t"]=="install_progress"&&v["offset"]==14336));
+        let began = Instant::now(); agent.flush_twin_records();
+        assert!(!agent.handle_agent_cmd("talk"));
+        assert!(began.elapsed()<Duration::from_millis(200));
+        assert!(agent.listening.load(Ordering::Relaxed));
+        assert!(crate::tests::drain_json(&rx,&mut mac).iter().any(|v|v["t"]=="mic"&&v["listening"]==true));
+        agent.on_net(crate::link::Net::PeerDown);
+        assert!(agent.bundle_install.is_none());
+        assert!(!std::path::Path::new(&agent.bundle_stage_path).exists());
+        release(&gate);
+        for _ in 0..20 {
+            agent.flush_twin_records();
+            assert!(crate::tests::drain_json(&rx,&mut mac).is_empty(), "old worker output escaped after disconnect");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn worker_requests_are_bounded_and_old_session_output_is_never_sent() {
+        let (mut agent, rx, mut mac, _, _, _) = crate::tests::connected_agent();
+        let (backend, entered) = backend(false);
+        let gate = backend.gate.clone();
+        let epoch = agent.phone_epoch.clone();
+        agent.twin_worker=Some(TwinWorker::with_backend(backend,epoch.clone()));
+        let worker=agent.twin_worker.as_ref().unwrap();
+        assert!(worker.submit(0,json!({"t":"twin_manifest","id":1})));
+        entered.recv_timeout(Duration::from_secs(1)).unwrap();
+        for id in 2..=5 { assert!(worker.submit(0,json!({"t":"twin_manifest","id":id}))); }
+        assert!(!worker.submit(0,json!({"t":"twin_manifest","id":6})));
+        epoch.store(1,Ordering::Relaxed);
+        release(&gate);
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop {
+            agent.flush_twin_records();
+            assert!(crate::tests::drain_json(&rx,&mut mac).is_empty(),"old session result was sent");
+            if agent.twin_worker.as_ref().unwrap().submit(1,json!({"t":"twin_manifest","id":99})) { break; }
+            assert!(Instant::now()<deadline); std::thread::sleep(Duration::from_millis(2));
+        }
+        loop {
+            agent.flush_twin_records();
+            let records=crate::tests::drain_json(&rx,&mut mac);
+            if records.iter().any(|v|v["id"]==99) { break; }
+            assert!(records.is_empty(),"old session output escaped after new request");
+            assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }

@@ -19,6 +19,52 @@ use policy::{Board, DvfsStep, Manager, Opp, Reading, Snapshot, Zone};
 use protocol::*;
 use std::cell::RefCell;
 
+#[test]
+fn battery_sample_uses_the_power_services_curve_for_flagged_millivolts() {
+    let sample = |mv| powerctl::battery(&Message::result(mv).with_arg(POWER_MILLIVOLTS));
+    assert_eq!(sample(3850), (Some(50), Some(3850)));
+    assert_eq!(sample(3300), (Some(0), Some(3300)));
+    assert_eq!(sample(4350), (Some(100), Some(4350)));
+    for mv in [0, 1, 100, 2499, 4601, u32::MAX] {
+        assert_eq!(sample(mv), (None, None));
+    }
+}
+
+#[test]
+fn gauge_percent_and_voltage_are_distinct_from_qemu_sleep_flags() {
+    let sample = |pct, arg| powerctl::battery(&Message::result(pct).with_arg(arg));
+    assert_eq!(sample(70, 3955), (Some(70), Some(3955)));
+    assert_eq!(sample(0, 2500), (Some(0), Some(2500)));
+    assert_eq!(sample(100, 5000), (Some(100), Some(5000)));
+    for arg in [0, 1, 2499, 5001] {
+        assert_eq!(sample(82, arg), (Some(82), None));
+    }
+    assert_eq!(sample(101, 0), (None, None));
+    assert_eq!(powerctl::battery(&Message::error(OFFLINE)), (None, None));
+}
+
+#[test]
+fn gauge_current_preserves_sign_and_only_reports_a_measured_zero() {
+    let gauge = Message::result(74).with_arg(3910);
+    assert_eq!(gauge.battery_current(), None);
+    for ma in [-10_485, -542, 0, 375, 10_485] {
+        let sample = gauge.with_battery_current(Some(ma));
+        assert_eq!(powerctl::battery(&sample), (Some(74), Some(3910)));
+        assert_eq!(sample.battery_current(), Some(ma));
+        assert_eq!(sample.with_battery_current(None).battery_current(), None);
+    }
+    for sample in [
+        Message::result(74).with_arg(1),
+        Message::result(3910).with_arg(POWER_MILLIVOLTS),
+        Message::error(OFFLINE).with_arg(3910),
+        Message::result(101).with_arg(3910),
+    ] {
+        assert_eq!(sample.with_battery_current(Some(42)).battery_current(), None);
+    }
+    assert_eq!(gauge.with_battery_current(Some(i32::MIN)).battery_current(), None);
+    assert_eq!(gauge.with_battery_current(Some(i32::MAX)).battery_current(), None);
+}
+
 thread_local! {
     static LOG: RefCell<Vec<String>> = RefCell::new(Vec::new());
     static SERVICE: RefCell<(Manager, Quiet)> = RefCell::new((Manager::new(ZONE, 0), Quiet));
@@ -113,6 +159,9 @@ fn power(op: u32, key: u32, value: u32, arg: u32) -> Message {
             }
         });
     }
+    if (op, key, value) == (GET, POWER, POWER_INFO) {
+        return Message::result(0);
+    }
     if (op, key) != (EXECUTE, POWER) || value & !0xff != POWER_LOCK {
         return Message::error(DENIED);
     }
@@ -160,6 +209,45 @@ fn locks() -> u32 {
 }
 fn logged() -> Vec<String> {
     LOG.with(|l| core::mem::take(&mut *l.borrow_mut()))
+}
+
+/// How fast the charge goes ("power"'s drain= and drain_s=): from step to step, of the last ten, and only
+/// while no cable brings power. (One test: powerctl keeps it in a static.)
+#[test]
+fn how_fast_the_charge_goes_is_measured_from_step_to_step() {
+    const MIN: u64 = 60_000_000_000;
+    let told = || {
+        let line = powerctl::command(1, "/apps/settings", "power");
+        let n = |k: &str| line.split_whitespace().find_map(|w| w.strip_prefix(k)).unwrap().parse::<u64>().unwrap();
+        (n("drain="), n("drain_s="))
+    };
+    assert_eq!(told(), (0, 0));
+    // The cable goes out at 80.9: what is left of that percent says nothing yet, nor does its end alone.
+    powerctl::battery_seen(None, 0);
+    powerctl::battery_seen(Some(80), MIN);
+    powerctl::battery_seen(Some(80), 5 * MIN);
+    powerctl::battery_seen(Some(79), 6 * MIN);
+    assert_eq!(told(), (0, 0));
+    powerctl::battery_seen(Some(79), 15 * MIN);
+    powerctl::battery_seen(Some(78), 16 * MIN);
+    assert_eq!(told(), (1, 600));
+    // A night asleep: nobody looked, and it is six less.
+    powerctl::battery_seen(Some(72), 496 * MIN);
+    assert_eq!(told(), (7, 490 * 60));
+    // Then a day of ten minutes a percent: after ten of them the night no longer counts.
+    for k in 1..=10u32 {
+        powerctl::battery_seen(Some(72 - k), (496 + 10 * u64::from(k)) * MIN);
+    }
+    assert_eq!(told(), (10, 100 * 60));
+    // One that went up, or a cable: from there on.
+    powerctl::battery_seen(Some(63), 600 * MIN);
+    assert_eq!(told(), (0, 0));
+    for (percent, at) in [(62, 610), (61, 620)] {
+        powerctl::battery_seen(Some(percent), at * MIN);
+    }
+    assert_eq!(told(), (1, 600));
+    powerctl::battery_seen(None, 621 * MIN);
+    assert_eq!(told(), (0, 0));
 }
 
 // One test: powerctl keeps its holders in a static, as the single-threaded

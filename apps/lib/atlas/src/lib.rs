@@ -9,6 +9,7 @@ mod ground;
 mod interface;
 mod maps;
 mod sheets;
+mod tiles;
 mod world;
 pub use interface::run;
 

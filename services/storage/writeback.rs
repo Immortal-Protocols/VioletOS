@@ -48,7 +48,7 @@
 //!     pass that hears the commit (or a failure in scope) gives its answer
 //!     (`take_answer`), which `sync` would have given. Meanwhile the runtime
 //!     serves every other call. The runtime's own saves still `sync`.
-use alloc::collections::BTreeSet;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -136,7 +136,9 @@ pub trait Port {
 /// are the view's to refuse: runtime/open/fs.rs does not make them.
 pub trait View {
     /// Paths written, made, removed or renamed since they were last saved.
-    fn changed(&self) -> &BTreeSet<String>;
+    /// In order of path.
+    fn changed(&self) -> Box<dyn Iterator<Item = &String> + '_>;
+    fn is_changed(&self, path: &str) -> bool;
     fn set_changed(&mut self, path: &str, on: bool);
     fn contents(&self, path: &str) -> Option<&[u8]>;
     fn is_dir(&self, path: &str) -> bool;
@@ -170,6 +172,28 @@ pub fn key_call(port: &mut dyn Port, op: u32, data: &[u8]) -> Result<(KeyInfo, V
     let reply = port.data();
     let info = KeyInfo::decode(a.value, reply);
     Ok((info, reply.get(KEYINFO..).unwrap_or(&[]).to_vec()))
+}
+
+/// How large the volume is and how much of it is free, in bytes, as Storage
+/// counts its blocks (STATFS, for the client itself). A request names the
+/// mount it means: the first answer, refused, says which one there is. None:
+/// there is no volume, or it is closed.
+pub fn volume_room(port: &mut dyn Port) -> Option<(u64, u64)> {
+    /// VioletFS's block (violetfs/mod.rs `BLOCK`).
+    const BLOCK: u64 = 4096;
+    let mut epoch = 0;
+    for _ in 0..2 {
+        let a = port.call(&Req { op: STATFS, epoch, ..Req::default() }, b"", &[]);
+        if a.status == 0 {
+            let count = |k: usize| port.data().get(k..k + 4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])) * BLOCK);
+            return Some((count(0)?, count(4)?));
+        }
+        if a.status != ESTALE {
+            break;
+        }
+        epoch = a.epoch;
+    }
+    None
 }
 
 /// The name under /data, if the path is one the volume keeps. Pieces of a
@@ -304,7 +328,7 @@ impl Saver {
         if !self.ready {
             return Some((Err(Why::Io), 0));
         }
-        if let Some(why) = self.bad.iter().find(|b| within(&b.path, scope) && !v.changed().contains(b.path.as_str())).map(|b| b.why) {
+        if let Some(why) = self.bad.iter().find(|b| within(&b.path, scope) && !v.is_changed(&b.path)).map(|b| b.why) {
             return Some((Err(why), 0)); // not queued: nothing will try it again
         }
         for b in &mut self.bad {
@@ -607,7 +631,7 @@ impl Saver {
 
         // Between files, not in the middle of one: when nothing is left to
         // send, or `LINGER` passes after the first change not committed.
-        if self.dirty && self.ready && self.stage.is_none() && (self.age >= LINGER || v.changed().is_empty()) {
+        if self.dirty && self.ready && self.stage.is_none() && (self.age >= LINGER || v.changed().next().is_none()) {
             if self.sent(port, true, COMMIT, 0, 0, 0, DIR, &[], Then::Commit, &mut used) {
                 return used;
             }
@@ -771,7 +795,7 @@ impl Saver {
     }
 
     fn pending(&self, v: &dyn View, scope: Option<&str>) -> bool {
-        self.stage.as_ref().is_some_and(|st| within(&st.path, scope)) || v.changed().iter().any(|p| within(p, scope))
+        self.stage.as_ref().is_some_and(|st| within(&st.path, scope)) || v.changed().any(|p| within(p, scope))
     }
     fn run(&mut self, v: &mut dyn View, port: &mut dyn Port, budget: u32, scope: Option<&str>) -> u32 {
         self.run_sending(v, port, budget, scope, false)
@@ -815,7 +839,7 @@ impl Saver {
             };
             // Written to (or removed) since it was staged: it is queued
             // again, and what was sent of it shows nowhere.
-            let Some(data) = v.contents(&st.path).filter(|_| !v.changed().contains(st.path.as_str())) else { continue };
+            let Some(data) = v.contents(&st.path).filter(|_| !v.is_changed(&st.path)) else { continue };
             let end = (st.at + PIECE).min(data.len());
             let last = end == data.len();
             let flags = FORCE | if st.at == 0 { FIRST } else { 0 } | if last { LAST } else { 0 };

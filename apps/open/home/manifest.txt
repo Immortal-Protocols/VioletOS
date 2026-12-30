@@ -2,4 +2,8 @@
 caps: net system
 # /tmp/.home-under: the picture Home leaves for the agent's pairing card over it (violet::faceplate::under).
 # /tmp/.agent-offer.json: what the Mac offers, from the Agent (src/mac_offer.rs).
-tmp: .agent-offer.json .faceplate-ask .faceplate-open .faceplate-suggestion .home-tiles .home-under .ui-tree-home.json
+# /tmp/.home-wants: which tiles somebody put on Home or took off in My Violet (src/edit.rs `wanted`).
+# /tmp/.clip: what was copied last, for its fields (../../lib/violet/src/select).
+# Only Home and Notes exchange first-line titles and a one-use selection.
+data: violet-note-titles
+tmp: .notes-open .agent-offer.json .faceplate-ask .faceplate-open .clip .faceplate-suggestion .home-tiles .home-under .home-wants .ui-tree-home.json

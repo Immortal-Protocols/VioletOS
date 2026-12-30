@@ -18,7 +18,11 @@ use violet::keyboard::{Key, Keyboard};
 use violet::{mix, Canvas, Color, Fonts};
 
 use super::faceplate::{Dialog, Notice};
-use super::studio;
+use super::{before, stack::Stack, studio};
+
+/// What it looks like in Studio.
+mod page;
+pub use page::Sees;
 
 pub const DEVICE: &str = "/dev/violet/bio";
 const LABELS_PATH: &str = "/data/settings.fingers";
@@ -256,6 +260,8 @@ pub struct FingerprintApp<B: Bio, S: Sys> {
     switch_anim: Glide,
     rename_text: String,
     keyboard: Keyboard,
+    /// The caret of the name, and what is taken of it.
+    field: violet::select::Field,
     scroll: f32,
     scroll_down: Option<(f32, f32, bool)>,
     pressed: Option<Hit>,
@@ -266,6 +272,13 @@ pub struct FingerprintApp<B: Bio, S: Sys> {
     last_poll: Instant,
     behind: bool,
     identifying: bool,
+    /// Its pages in Studio, and whether the finger that is down came down on the keyboard.
+    pub pages: Stack,
+    typing: bool,
+    /// (Studio, page.rs) The finger whose page is open; what the menu knows of the cable, and what was asked for that is the menu's to do.
+    opened: Option<u32>,
+    pub sees: page::Sees,
+    pub wants: Option<super::faceplate::Action>,
 }
 
 impl Default for FingerprintApp<DeviceBio, DeviceSys> {
@@ -282,7 +295,7 @@ impl FingerprintApp<DeviceBio, DeviceSys> {
 
 impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     pub fn with_backends(bio: B, sys: S) -> Self {
-        let mut kb = Keyboard::with_action("Save");
+        let mut kb = Keyboard::with_action("Save").leading();
         kb.stand();
         let mut app = Self {
             bio,
@@ -306,6 +319,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             switch_anim: Glide::at(0.0),
             rename_text: String::new(),
             keyboard: kb,
+            field: Default::default(),
             scroll: 0.0,
             scroll_down: None,
             pressed: None,
@@ -316,13 +330,18 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             last_poll: Instant::now(),
             behind: false,
             identifying: false,
+            pages: Stack::new(),
+            typing: false,
+            opened: None,
+            sees: Default::default(),
+            wants: None,
         };
         app.labels = parse_labels(&app.sys.load_labels());
         app
     }
 
     pub fn at_top(&self) -> bool {
-        matches!(self.screen, Screen::Main) && self.dialog.is_none() && self.closing.is_none()
+        matches!(self.screen, Screen::Main) && self.dialog.is_none() && self.closing.is_none() && !self.pages.asks()
     }
 
     pub fn enter(&mut self, passcode_set: bool) {
@@ -330,6 +349,8 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         self.pending_passcode = None;
         self.behind = false;
         self.screen = Screen::Main;
+        self.pages = Stack::new();
+        self.opened = None;
         self.scroll = 0.0;
         self.pressed = None;
         self.scroll_down = None;
@@ -346,7 +367,8 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     }
 
     pub fn leave(&mut self) {
-        self.keyboard.cancel_emoji_touch();
+        self.keyboard.cancel();
+        self.field.cancel();
         if self.screen == Screen::Enroll && self.enroll_done.is_none() && self.enroll_error.is_none() {
             let _ = self.bio.cmd("enrol cancel");
         }
@@ -374,11 +396,15 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     }
 
     pub fn cancel_touch(&mut self) {
+        self.pages.cancel();
         self.pressed = None;
         self.scroll_down = None;
     }
 
     pub fn moving(&self) -> bool {
+        if studio::on() {
+            return self.pages.moving();
+        }
         self.presses.moving()
             || self.progress_anim.moving()
             || self.switch_anim.moving()
@@ -436,6 +462,15 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         self.last_poll = Instant::now();
     }
 
+    /// How far the picture of the finger is filled: on the glide, under Reduce motion at once.
+    fn fill_to(&mut self, share: f32) {
+        if studio::on() && crate::leaf::still() {
+            self.progress_anim.set(share);
+        } else {
+            self.progress_anim.to(share, true, 0.0, Instant::now());
+        }
+    }
+
     fn handle_enroll_progress(&mut self) {
         let st = &self.status;
         if st.svc_state == "enrolling" {
@@ -446,7 +481,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                 self.last_enrol_steps = st.enrol_steps;
                 violet::faceplate::feel::haptic("tick");
             }
-            self.progress_anim.to(frac, true, 0.0, Instant::now());
+            self.fill_to(frac);
         }
     }
 
@@ -460,7 +495,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                 }
                 match st.op_status.as_str() {
                     "done" if st.last_id != 0 => {
-                        self.progress_anim.to(1.0, true, 0.0, now);
+                        self.fill_to(1.0);
                         self.enroll_done = Some(st.last_id);
                         self.enroll_error = None;
                         self.reconcile_labels();
@@ -512,6 +547,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         }
         let want_identify = matches!(self.screen, Screen::Main | Screen::Detail(_))
             && self.dialog.is_none()
+            && !self.pages.asks()
             && !self.status.ids.is_empty();
         if want_identify {
             if self.status.svc_state != "identifying" && self.status.svc_state != "enrolling" {
@@ -586,10 +622,13 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             self.progress_anim.advance(now);
             dirty = true;
         }
-        dirty
+        dirty | (studio::on() && self.tick_studio())
     }
 
     fn tell(&mut self, heading: impl Into<String>, message: impl Into<String>) {
+        if studio::on() {
+            return self.pages.say(&heading.into(), &message.into());
+        }
         self.notice = Some(Notice::new(heading, message, self.notice.take()));
     }
 
@@ -690,8 +729,18 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             if key == Key::Go {
                 self.commit_rename(id);
             } else {
-                self.keyboard.press(key, &mut self.rename_text, MAX_NAME_LEN);
+                self.field.press(&mut self.keyboard, key, &mut self.rename_text, MAX_NAME_LEN);
             }
+        }
+    }
+
+    fn start_rename(&mut self) {
+        if let Screen::Detail(id) = self.screen {
+            self.rename_text = self.finger_name(id);
+            self.field.clear();
+            self.keyboard.stand();
+            self.screen = Screen::Rename(id);
+            self.sync_sensor_mode();
         }
     }
 
@@ -703,8 +752,13 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         }
         self.labels.insert(id, clean.clone());
         let _ = self.sys.save_labels(&format_labels(&self.labels));
-        self.screen = Screen::Detail(id);
         self.pressed = None;
+        if studio::on() {
+            // (it stands there with its new name)
+            self.screen = self.opened.map_or(Screen::Main, Screen::Detail);
+            return self.sync_sensor_mode();
+        }
+        self.screen = Screen::Detail(id);
         self.tell(format!("Renamed to {clean}"), "");
         self.sync_sensor_mode();
     }
@@ -749,11 +803,11 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     fn main_rects(&self) -> MainLayout {
         let f = &self.fonts;
         let off = self.scroll;
-        let x = if studio::on() { studio::X } else { layout::MARGIN };
-        let w = if studio::on() { studio::W } else { FULL };
-        let gap = if studio::on() { studio::seam() } else { layout::SEAM };
+        let x = layout::MARGIN;
+        let w = FULL;
+        let gap = layout::SEAM;
         let section_gap = layout::STACK_LG;
-        let mut y = (if studio::on() { studio::PAGE_TOP } else { parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD }) - off;
+        let mut y = (parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD) - off;
 
         let banner_h = if !self.status.ready || !self.passcode_set || !self.status.ids.is_empty() {
             86.0
@@ -771,8 +825,8 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             y += unlock_h + section_gap;
         }
 
-        let label_y = y + studio::label_top();
-        let label_h = if self.status.ready { studio::label_height() } else { 0.0 };
+        let label_y = y;
+        let label_h = if self.status.ready { before::LABEL_H } else { 0.0 };
         if self.status.ready {
             y += label_h;
         }
@@ -795,30 +849,30 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         }
         let note_h = if self.status.ready {
             let note = main_note_text(&self.status);
-            parts::wrap(f, parts::caption_style(), &note, w - 2.0 * studio::LABEL_IN).len() as f32 * parts::caption_style().line + 16.0
+            parts::wrap(f, parts::caption_style(), &note, w - 2.0 * before::LABEL_IN).len() as f32 * parts::caption_style().line + 16.0
         } else {
             0.0
         };
         let content_end = y + note_h + off;
-        let base_top = if studio::on() { studio::PAGE_TOP } else { parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD };
-        let view_h = (H - studio::PAGE_FOOT - base_top).max(1.0);
+        let base_top = parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD;
+        let view_h = (H - before::PAGE_FOOT - base_top).max(1.0);
         let max_scroll = (content_end - base_top - view_h).max(0.0);
         MainLayout { x, w, banner, unlock, label_y, finger_rects, add, note_y: y, max_scroll }
     }
 
     fn detail_rects(&self) -> (f32, f32, f32, f32, f32) {
-        let x = if studio::on() { studio::X } else { layout::MARGIN };
-        let w = if studio::on() { studio::W } else { FULL };
-        let top = if studio::on() { studio::PAGE_TOP } else { parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD };
+        let x = layout::MARGIN;
+        let w = FULL;
+        let top = parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD;
         let card_h = 86.0;
-        let gap = if studio::on() { studio::seam() } else { layout::SEAM };
+        let gap = layout::SEAM;
         let rename_y = top + card_h + layout::STACK_LG;
         let remove_y = rename_y + 64.0 + gap;
         (x, w, top, rename_y, remove_y)
     }
 
     fn hit_at(&self, lx: f32, ly: f32) -> Option<Hit> {
-        if studio::back_hit_any(lx, ly) {
+        if parts::back_hit(lx, ly) {
             return Some(Hit::Back);
         }
         match self.screen {
@@ -848,14 +902,14 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                 None
             }
             Screen::Enroll => {
-                let (x, w) = (if studio::on() { studio::X } else { layout::MARGIN }, if studio::on() { studio::W } else { FULL });
-                let foot_y = H - fpst::FOOT_BOTTOM - studio::KEY_H;
-                if (x..x + w).contains(&lx) && (foot_y..foot_y + studio::KEY_H).contains(&ly) {
+                let (x, w) = (layout::MARGIN, FULL);
+                let foot_y = H - fpst::FOOT_BOTTOM - before::KEY_H;
+                if (x..x + w).contains(&lx) && (foot_y..foot_y + before::KEY_H).contains(&ly) {
                     return Some(Hit::EnrollPrimary);
                 }
                 if self.enroll_done.is_some() && self.status.ids.len() < MAX_FINGERS {
-                    let sec_y = foot_y - studio::seam() - studio::KEY_H;
-                    if (x..x + w).contains(&lx) && (sec_y..sec_y + studio::KEY_H).contains(&ly) {
+                    let sec_y = foot_y - fpst::gap() - before::KEY_H;
+                    if (x..x + w).contains(&lx) && (sec_y..sec_y + before::KEY_H).contains(&ly) {
                         return Some(Hit::EnrollSecondary);
                     }
                 }
@@ -875,14 +929,14 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                 None
             }
             Screen::Rename(_) => {
-                let (x, w) = (if studio::on() { studio::X } else { layout::MARGIN }, if studio::on() { studio::W } else { FULL });
-                let fy = if studio::on() { studio::PAGE_TOP + 12.0 } else { parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD };
+                let (x, w) = (layout::MARGIN, FULL);
+                let fy = parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD;
                 let fh = 52.0;
                 if (x..x + w).contains(&lx) && (fy..fy + fh).contains(&ly) {
                     return Some(if !self.rename_text.is_empty() && lx >= x + w - 52.0 { Hit::RenameClear } else { Hit::RenameField });
                 }
                 let sy = fy + fh + layout::STACK_LG;
-                if (x..x + w).contains(&lx) && (sy..sy + studio::KEY_H).contains(&ly) {
+                if (x..x + w).contains(&lx) && (sy..sy + before::KEY_H).contains(&ly) {
                     return Some(Hit::RenameSave);
                 }
                 None
@@ -890,7 +944,11 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         }
     }
 
-    pub fn touch(&mut self, kind: u16, px: i32, py: i32) {
+    /// `t_us`: when the touch was sampled (`Event::t_us`).
+    pub fn touch(&mut self, kind: u16, px: i32, py: i32, t_us: u64) {
+        if studio::on() {
+            return self.touch_studio(kind, px, py, t_us);
+        }
         let (lx, ly) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
         if let Some((mut dialog, id)) = self.dialog.take() {
             if let Some(yes) = dialog.touch(&self.fonts, kind, lx, ly) {
@@ -922,7 +980,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.hit_at(lx, ly);
-                if self.screen == Screen::Main && ly >= if studio::on() { studio::PAGE_TOP } else { 140.0 } {
+                if self.screen == Screen::Main && ly >= 140.0 {
                     self.scroll_down = Some((ly, self.scroll, false));
                 }
             }
@@ -982,14 +1040,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                         self.pressed = None;
                         self.sync_sensor_mode();
                     }
-                    Hit::DetailRename => {
-                        if let Screen::Detail(id) = self.screen {
-                            self.rename_text = self.finger_name(id);
-                            self.keyboard.stand();
-                            self.screen = Screen::Rename(id);
-                            self.sync_sensor_mode();
-                        }
-                    }
+                    Hit::DetailRename => self.start_rename(),
                     Hit::DetailDelete => {
                         if let Screen::Detail(id) = self.screen {
                             let name = self.finger_name(id);
@@ -1027,6 +1078,9 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     }
 
     pub fn draw(&self, cv: &mut Canvas, fonts: &Fonts) {
+        if studio::on() {
+            return self.draw_studio(cv, fonts);
+        }
         let f = &self.fonts;
         parts::ground(cv);
         match self.screen {
@@ -1045,32 +1099,25 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     }
 
     fn draw_head(&self, cv: &mut Canvas, f: &Typography, title: &str) {
-        if studio::on() {
-            studio::back(cv, self.pressed == Some(Hit::Back), self.key_travel(Hit::Back));
-            let s = fp::t().title;
-            let fitted = f.fit(s, title, studio::W - 2.0 * 56.0);
-            let tw = f.width(s, &fitted);
-            f.label(cv, s, &fitted, ((W - tw) / 2.0).round(), 92.0, fp::g().ink_1);
-        } else {
-            parts::back_moving(cv, self.pressed == Some(Hit::Back), self.key_travel(Hit::Back));
-            parts::title(cv, f, &f.fit(fp::t().readout_md, title, FULL - layout::INSET), true);
-        }
+        parts::back_moving(cv, self.pressed == Some(Hit::Back), self.key_travel(Hit::Back));
+        parts::title(cv, f, &f.fit(fp::t().readout_md, title, FULL - layout::INSET), true);
     }
 
     fn tile_rect(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, fill: Color) {
-        let r = if studio::on() { fpst::ROW_RADIUS } else { fp::look().corner.tile };
+        let r = fp::look().corner.tile;
         cv.round_rect(fp::bounds(x, y, w, h), r * fp::SCALE, fill);
     }
 
     fn draw_main(&self, cv: &mut Canvas, f: &Typography) {
         let lay = self.main_rects();
-        let reach = if studio::on() { studio::PAGE_TOP - 8.0 } else { 132.0 };
+        // (in Studio the page goes whole, its name with it, under the back key and up to the glass)
+        let reach = 132.0;
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(0.0, reach, W, H - reach)));
 
         let bx = fp::b();
         let gx = fp::g();
-        let pad_x = if studio::on() { 26.0 } else { layout::PAD_LG };
+        let pad_x = layout::PAD_LG;
 
         // 1. Live sensor / requirement card
         if let Some((rx, ry, rw, rh)) = lay.banner {
@@ -1120,9 +1167,9 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
 
         // 3. Enrolled fingers list
         if self.status.ready {
-            f.label(cv, fp::t().caption, "Enrolled fingerprints", lay.x + studio::LABEL_IN, lay.label_y, gx.ink_2);
+            f.label(cv, fp::t().caption, "Enrolled fingerprints", lay.x + before::LABEL_IN, lay.label_y, gx.ink_2);
             if self.status.ids.is_empty() {
-                let top_empty = lay.label_y - studio::label_top() + studio::label_height();
+                let top_empty = lay.label_y + before::LABEL_H;
                 Self::tile_rect(cv, lay.x, top_empty, lay.w, 64.0, bx.key);
                 fp::parts::clip(cv, f, fp::t().label, "No fingerprints enrolled", lay.x + pad_x, top_empty + 22.0, lay.w - 2.0 * pad_x, bx.ink_3);
             } else {
@@ -1160,8 +1207,8 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
 
             let note = main_note_text(&self.status);
             let style = parts::caption_style();
-            for (i, line) in parts::wrap(f, style, &note, lay.w - 2.0 * studio::LABEL_IN).iter().enumerate() {
-                f.label(cv, style, line, lay.x + studio::LABEL_IN, lay.note_y + i as f32 * style.line, gx.ink_2);
+            for (i, line) in parts::wrap(f, style, &note, lay.w - 2.0 * before::LABEL_IN).iter().enumerate() {
+                f.label(cv, style, line, lay.x + before::LABEL_IN, lay.note_y + i as f32 * style.line, gx.ink_2);
             }
         }
 
@@ -1173,8 +1220,8 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         self.draw_head(cv, f, "Add a fingerprint");
         let bx = fp::b();
         let gx = fp::g();
-        let x = if studio::on() { studio::X } else { layout::MARGIN };
-        let w = if studio::on() { studio::W } else { FULL };
+        let x = layout::MARGIN;
+        let w = FULL;
 
         let (cx, cy) = (W / 2.0, 290.0);
         let frac = if self.enroll_done.is_some() { 1.0 } else { self.progress_anim.value.clamp(0.0, 1.0) };
@@ -1201,10 +1248,10 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             f.label(cv, fp::t().label, line, ((W - lw) / 2.0).round(), 426.0 + i as f32 * 20.0, gx.ink_2);
         }
 
-        let foot_y = H - fpst::FOOT_BOTTOM - studio::KEY_H;
+        let foot_y = H - fpst::FOOT_BOTTOM - before::KEY_H;
         if self.enroll_done.is_some() && self.status.ids.len() < MAX_FINGERS {
-            let sec_y = foot_y - studio::seam() - studio::KEY_H;
-            draw_pill_button(cv, f, x, sec_y, w, studio::KEY_H, "Add another", false, self.pressed == Some(Hit::EnrollSecondary), self.key_travel(Hit::EnrollSecondary));
+            let sec_y = foot_y - fpst::gap() - before::KEY_H;
+            draw_pill_button(cv, f, x, sec_y, w, before::KEY_H, "Add another", false, self.pressed == Some(Hit::EnrollSecondary), self.key_travel(Hit::EnrollSecondary));
         }
         let (btn_label, primary) = if self.enroll_error.is_some() {
             ("Try again", true)
@@ -1213,7 +1260,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         } else {
             ("Cancel", false)
         };
-        draw_pill_button(cv, f, x, foot_y, w, studio::KEY_H, btn_label, primary, self.pressed == Some(Hit::EnrollPrimary), self.key_travel(Hit::EnrollPrimary));
+        draw_pill_button(cv, f, x, foot_y, w, before::KEY_H, btn_label, primary, self.pressed == Some(Hit::EnrollPrimary), self.key_travel(Hit::EnrollPrimary));
     }
 
     fn draw_detail(&self, cv: &mut Canvas, f: &Typography, id: u32) {
@@ -1221,7 +1268,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         self.draw_head(cv, f, &name);
         let bx = fp::b();
         let (x, w, top, rename_y, remove_y) = self.detail_rects();
-        let pad_x = if studio::on() { 26.0 } else { layout::PAD_LG };
+        let pad_x = layout::PAD_LG;
         let is_matched = self.matched.is_some_and(|(m, _, _)| m == id);
         let slot = self.status.ids.iter().position(|&x| x == id).map_or(id, |p| p as u32 + 1);
         Self::tile_rect(cv, x, top, w, 86.0, bx.key);
@@ -1242,9 +1289,9 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     fn draw_rename(&self, cv: &mut Canvas, f: &Typography, _id: u32, old_fonts: &Fonts) {
         self.draw_head(cv, f, "Rename fingerprint");
         let bx = fp::b();
-        let x = if studio::on() { studio::X } else { layout::MARGIN };
-        let w = if studio::on() { studio::W } else { FULL };
-        let fy = if studio::on() { studio::PAGE_TOP + 12.0 } else { parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD };
+        let x = layout::MARGIN;
+        let w = FULL;
+        let fy = parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD;
         let fh = 52.0;
         let field_bg = if fp::look().dark { bx.key_field } else { 0xFFE8E8E8 };
         cv.round_rect(fp::bounds(x, fy, w, fh), fpst::KEY_RADIUS * fp::SCALE, field_bg);
@@ -1264,7 +1311,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             cv.line((cx - d) * fp::SCALE, (cy + d) * fp::SCALE, (cx + d) * fp::SCALE, (cy - d) * fp::SCALE, 1.5 * fp::SCALE, bx.key);
         }
         let sy = fy + fh + layout::STACK_LG;
-        draw_pill_button(cv, f, x, sy, w, studio::KEY_H, "Save", true, self.pressed == Some(Hit::RenameSave), self.key_travel(Hit::RenameSave));
+        draw_pill_button(cv, f, x, sy, w, before::KEY_H, "Save", true, self.pressed == Some(Hit::RenameSave), self.key_travel(Hit::RenameSave));
         if fp::look().dark {
             self.keyboard.draw_dark(cv, old_fonts);
         } else {
@@ -1414,14 +1461,14 @@ mod tests {
     use violet::faceplate::look;
 
     #[derive(Default)]
-    struct MockState {
-        status: BioStatus,
-        cmds: Vec<String>,
-        unlock: bool,
-        labels: String,
+    pub(super) struct MockState {
+        pub status: BioStatus,
+        pub cmds: Vec<String>,
+        pub unlock: bool,
+        pub labels: String,
     }
 
-    struct MockBio(Rc<RefCell<MockState>>);
+    pub(super) struct MockBio(pub Rc<RefCell<MockState>>);
     impl Bio for MockBio {
         fn status(&mut self) -> Option<BioStatus> {
             let s = self.0.borrow().status.clone();
@@ -1433,7 +1480,7 @@ mod tests {
         }
     }
 
-    struct MockSys(Rc<RefCell<MockState>>);
+    pub(super) struct MockSys(pub Rc<RefCell<MockState>>);
     impl Sys for MockSys {
         fn unlock_get(&self) -> bool {
             self.0.borrow().unlock
@@ -1451,7 +1498,7 @@ mod tests {
         }
     }
 
-    fn ready_status(ids: &[u32]) -> BioStatus {
+    pub(super) fn ready_status(ids: &[u32]) -> BioStatus {
         BioStatus {
             ready: true,
             hwid: 0x1520,
@@ -1469,8 +1516,8 @@ mod tests {
     fn tap<B: Bio, S: Sys>(app: &mut FingerprintApp<B, S>, lx: f32, ly: f32) {
         let px = fp::px(lx);
         let py = fp::px(ly);
-        app.touch(TOUCH_DOWN, px, py);
-        app.touch(TOUCH_UP, px, py);
+        app.touch(TOUCH_DOWN, px, py, 0);
+        app.touch(TOUCH_UP, px, py, 0);
     }
 
     #[test]
@@ -1491,7 +1538,7 @@ mod tests {
     #[test]
     fn enroll_adds_default_name_and_auto_enables_unlock() {
         let _held = look::hold_worn();
-        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
+        look::wear(look::Settings::default());
         let shared = Rc::new(RefCell::new(MockState {
             status: ready_status(&[]),
             ..MockState::default()
@@ -1540,7 +1587,7 @@ mod tests {
     #[test]
     fn toggle_rename_and_delete_individual_finger_work() {
         let _held = look::hold_worn();
-        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
+        look::wear(look::Settings::default());
         let shared = Rc::new(RefCell::new(MockState {
             status: ready_status(&[1, 2]),
             unlock: true,
@@ -1572,16 +1619,11 @@ mod tests {
     }
 
     #[test]
-    fn renders_cleanly_in_studio_light_and_dark() {
+    fn renders_cleanly_light_and_dark() {
         let _held = look::hold_worn();
         let fonts = Fonts::faceplate();
         for appearance in ["light", "dark"] {
-            look::wear(look::settings_from(&[
-                ("form", "studio"),
-                ("look", "Studio"),
-                ("theme", "studio"),
-                ("appearance", appearance),
-            ]));
+            look::wear(look::settings_from(&[("appearance", appearance)]));
             let shared = Rc::new(RefCell::new(MockState {
                 status: ready_status(&[1, 2]),
                 unlock: true,
@@ -1593,10 +1635,11 @@ mod tests {
             let mut cv = Canvas::new(violet::W, violet::H);
             app.draw(&mut cv, &fonts);
             let bg = cv.px[0];
-            let card = cv.px[fp::px(studio::PAGE_TOP + 20.0) as usize * violet::W + fp::px(40.0) as usize];
+            let (x, y, ..) = app.main_rects().banner.expect("the sensor's row");
+            let card = cv.px[fp::px(y + 4.0) as usize * violet::W + fp::px(x + 40.0) as usize];
             assert_ne!(bg, card, "{appearance}: card must contrast against ground");
             if appearance == "dark" {
-                assert_ne!(bg & 0x00ff_ffff, 0x00ff_ffff, "Studio Dark background must be dark");
+                assert_ne!(bg & 0x00ff_ffff, 0x00ff_ffff, "the dark ground is dark");
             }
             app.screen = Screen::Enroll;
             let mut cv_enroll = Canvas::new(violet::W, violet::H);
@@ -1609,7 +1652,7 @@ mod tests {
     #[test]
     fn requires_passcode_flow_and_rename_dialog_work() {
         let _held = look::hold_worn();
-        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
+        look::wear(look::Settings::default());
         let shared = Rc::new(RefCell::new(MockState {
             status: ready_status(&[1]),
             labels: "1\tFinger 1\n".into(),

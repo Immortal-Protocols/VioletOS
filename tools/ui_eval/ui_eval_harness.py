@@ -468,10 +468,6 @@ class EmulatorControlClient:
         meta = json.loads(control_json_path.read_text(encoding="utf-8"))
         return cls(meta["socketPath"], auth_token=meta.get("authToken"))
 
-    @classmethod
-    def from_support_dir(cls, support_dir: Path) -> "EmulatorControlClient":
-        return cls.from_control_json(support_dir / "emulator" / "control.json")
-
     def request(
         self,
         method: str,

@@ -166,15 +166,22 @@ fn main() {
         println!("from the child");
         std::process::exit(7);
     }
-    // Another process with 192 KiB for /data (within its quota, a quarter
-    // of the test volume): whether its fsync worked and how long it took, in µs.
+    // Another process with 64 KiB for /data, written and synced SYNCS times: whether every
+    // fsync worked, and when each began and ended (`now_us`). A write is
+    // with Storage as soon as it is made, so a commit of the background's
+    // own may leave an fsync nothing to do: hence more than one.
     if std::env::args().nth(1).as_deref() == Some("syncer") {
-        use std::io::Write;
+        use std::io::{Seek, Write};
         let mut f = std::fs::File::create("/data/abi64.sync").expect("create");
-        f.write_all(&vec![0x5a; 192 * 1024]).expect("write");
-        let start = Instant::now();
-        let synced = f.sync_all();
-        println!("{} {} {:?}", synced.is_ok(), start.elapsed().as_micros(), synced.err());
+        let (mut synced, mut times) = (true, String::new());
+        for k in 0..SYNCS {
+            f.rewind().expect("rewind");
+            f.write_all(&vec![0x5a ^ k; 64 * 1024]).expect("write");
+            let start = now_us();
+            synced &= f.sync_all().is_ok();
+            times += &format!(" {} {}", start, now_us());
+        }
+        println!("{synced}{times}");
         std::process::exit(0);
     }
     // The fault endpoint (runtime/open/sender.rs): this process's only
@@ -339,23 +346,41 @@ fn fork_while_writing() {
     println!("abi64: fork while another thread writes: {} of 5 children saw one instant", same);
 }
 
+/// CLOCK_MONOTONIC in microseconds: one clock for every process.
+fn now_us() -> u64 {
+    extern "C" {
+        fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
+    }
+    let mut t = [0i64; 2];
+    assert_eq!(unsafe { clock_gettime(1, &mut t) }, 0);
+    t[0] as u64 * 1_000_000 + t[1] as u64 / 1000
+}
+
+const SYNCS: u8 = 6;
+
 /// Another app's fsync is with Storage: this app's calls are answered
-/// meanwhile, not after it (data.rs `fsync`, Wait::Sync).
+/// meanwhile, not after it (data.rs `fsync`, Wait::Sync). Every fsync that
+/// took long enough to tell is judged, by the part of each call that fell
+/// inside it; the worst is printed. What the other app does around its
+/// fsyncs (making, writing and closing the file) is not fsync's to answer
+/// for, and is printed apart. The test's disk is slow (test_system.py
+/// DISK_WRITES), or no commit would take long enough.
 fn sync_beside() {
     let _ = std::fs::write("/tmp/abi64-probe", b"x");
     let child = Command::new("/apps/abi64").arg("syncer").stdout(Stdio::piped()).spawn();
     let start = Instant::now();
-    let mut slowest = Duration::ZERO;
-    // Calls one after the other from before its fsync until it has ended.
+    let mut calls: Vec<(u64, u64)> = Vec::new();
+    // Calls one after the other from before its first fsync until it has ended.
     let out = match child {
         Ok(mut c) => {
             loop {
-                // Both calls of a round are timed: either may be the one held.
-                let t = Instant::now();
+                // Each call alone: any may be the one held.
+                let a = now_us();
                 let ended = c.try_wait().ok().flatten().is_some();
+                let b = now_us();
                 let _ = std::fs::metadata("/tmp/abi64-probe");
-                slowest = slowest.max(t.elapsed());
-                if ended || start.elapsed() > Duration::from_secs(20) {
+                calls.extend([(a, b), (b, now_us())]);
+                if ended || start.elapsed() > Duration::from_secs(30) {
                     break;
                 }
             }
@@ -365,12 +390,28 @@ fn sync_beside() {
     };
     let mut words = out.split_whitespace();
     let synced = words.next() == Some("true");
-    let took_us: u128 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
-    let slowest_us = slowest.as_micros();
-    // Its fsync took long enough to tell, and no call of this app waited half of it.
-    let ok = synced && took_us >= 20_000 && slowest_us * 2 < took_us;
-    println!("abi64: another app's fsync took {} ms, this app's slowest call {} ms meanwhile: answered beside it {}", took_us / 1000, slowest_us / 1000, ok);
-    if !synced {
-        println!("abi64: the other app's fsync said {:?}", out);
+    let times: Vec<u64> = words.filter_map(|w| w.parse().ok()).collect();
+    let (mut judged, mut worst, mut all) = (0, (0, 0), synced && times.len() == 2 * SYNCS as usize);
+    for t in times.chunks_exact(2) {
+        let (from, to) = (t[0], t[1]);
+        let took = to - from;
+        if took < 20_000 {
+            continue;
+        }
+        judged += 1;
+        // The longest any call waited inside this fsync, and whether one was both made and answered in it.
+        let held = calls.iter().map(|c| c.1.min(to).saturating_sub(c.0.max(from))).max().unwrap_or(took);
+        let answered = calls.iter().any(|c| c.0 >= from && c.1 <= to);
+        all &= answered && held * 2 < took;
+        if judged == 1 || held * worst.0 > worst.1 * took {
+            worst = (took, held);
+        }
+    }
+    let ok = all && judged > 0;
+    println!("abi64: another app's fsync took {} ms, this app's slowest call {} ms meanwhile: answered beside it {}", worst.0 / 1000, worst.1 / 1000, ok);
+    println!("abi64: {} of {} fsyncs long enough to judge; slowest call at any time beside the other app {} ms", judged, SYNCS,
+        calls.iter().map(|c| c.1 - c.0).max().unwrap_or(0) / 1000);
+    if !ok {
+        println!("abi64: the other app's fsyncs said {:?}", out);
     }
 }

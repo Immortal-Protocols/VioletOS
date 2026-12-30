@@ -110,6 +110,15 @@ pub const RESOLVE: u32 = 24;
 pub const SURFACE: u32 = 25;
 /// Map surface page `value` (one of slot `key`'s) at words[0].
 pub const MAP: u32 = 26;
+/// Batch-map surface pages `[words[1], words[1] + words[2])` (slot `key`'s
+/// own screen surface) from `words[0]` on.
+pub const SURFACE_MAP: u32 = 42;
+/// Drain all prepared surfaces from `surface_pool` back to the pool
+/// (`runtime_hide` + `give_back`). Non-slot-bound (`key` ignored).
+pub const SURFACE_TRIM: u32 = 43;
+/// Pre-warm 1 prepared surface of `value` pages into `surface_pool` if empty
+/// and `pool.available() >= value + words[0]`. Non-slot-bound (`key` ignored).
+pub const SURFACE_PREWARM: u32 = 44;
 /// Slot `key`'s regions, break and layout into the window (`encode_regions`).
 pub const REGIONS: u32 = 27;
 /// Add a read+exec (never writable) code region for a verified immutable `.so`

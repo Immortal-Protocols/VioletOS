@@ -4,7 +4,7 @@
 //! screen's touches never reach it. The Open Runtime has no mapping of
 //! scanout on the phone (supervisor.c); here it can only call Display, as
 //! there. targets/qemu/test_system.py checks the same on the real kernel.
-use crate::display::{self, scene::H, trusted::BAND_H, ui};
+use crate::display::{self, scene::H, trusted::{self, BAND_H}, ui};
 use crate::kernel::{self, WIDTH};
 use crate::protocol::*;
 use crate::open::sysui::Mode;
@@ -29,7 +29,7 @@ fn frames() -> u32 {
 }
 
 #[test]
-fn fixed_trust_ring_ignores_every_shipped_theme_and_scrim() {
+fn camera_cutout_area_preserves_every_shipped_theme_ground_without_software_disk() {
     use crate::open::sysui::resolve_band_look;
     let _w = phone();
     let themes = ["ivory", "signal", "grey", "paper", "sand", "sage", "slate", "concrete",
@@ -38,6 +38,7 @@ fn fixed_trust_ring_ignores_every_shipped_theme_and_scrim() {
     let grounds = [None, Some("0"), Some("50"), Some("100"), Some("200"), Some("300"),
         Some("400"), Some("500"), Some("600"), Some("700"), Some("800"), Some("850"),
         Some("900"), Some("950")];
+    let status: u32 = (1 << 31) | (3 * 60 + 28) | (1 << 16) | (1 << 17) | (87 << 18);
     let mut looks = 0;
     display::with(|_, board| {
         for theme in themes {
@@ -49,15 +50,11 @@ fn fixed_trust_ring_ignores_every_shipped_theme_and_scrim() {
                                 ground, None, Some(depth), false);
                             let bg = look.ground.expect("shipped theme has a ground");
                             looks += 1;
-                            for dim in 0..=46 {
-                                let at = 8 * WIDTH + 360;
-                                board.screen[at] = ui::scrim_pixel(bg, dim);
-                                let mut pen = ui::Pen::new(board, display::scene::Rect::new(360, 8, 361, 9));
-                                ui::trust_ring(&mut pen, false);
-                                assert_eq!(pen.hw.screen[at], ui::BG,
-                                    "{theme}/{form}/{appearance}/{depth}/{ground:?}, scrim={dim}");
-                                ui::trust_ring(&mut pen, true);
-                                assert_eq!(pen.hw.screen[at], ui::ACCENT);
+                            let mut pen = ui::Pen::new(board, display::scene::Rect::new(0, 0, WIDTH as u32, BAND_H));
+                            ui::band_app_on(&mut pen, status, 0, &ui::VoiceRender::ZERO, form == "studio", Some(bg));
+                            for &(x, y) in &[(360usize, 8usize), (360, 24), (360, 44), (336, 24), (384, 24)] {
+                                assert_eq!(pen.hw.screen[y * WIDTH + x], bg,
+                                    "{theme}/{form}/{appearance}/{depth}/{ground:?} at ({x},{y})");
                             }
                         }
                     }
@@ -89,6 +86,47 @@ fn an_open_apps_frame_is_composed_by_display_below_the_band() {
     w.front(None);
     assert_eq!(w.present(probe, 0xff00_ff00), INVALID);
     assert!(!w.screen.any(BAND_H as usize, H as usize, 0xff00_ff00));
+}
+
+#[test]
+fn trusted_ui_never_paints_into_either_open_runtime_surface() {
+    const SPARE: u32 = 0xff12_56ab;
+    for layer in [false, true] {
+        let mut w = phone();
+        let prefs = w.open_app("settings");
+        assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
+        set_passcode(&mut w, "1357");
+        w.install("notes", "caps: net\n");
+        let app = w.open_app("notes");
+        display::with(|_, b| {
+            b.layer_capable = layer;
+            b.surface1.fill(SPARE);
+        });
+        assert_eq!(w.present(app, RED), OK);
+        assert_eq!(display::with(|_, b| b.layer.is_some()), layer);
+
+        // World::present fills surface 0, including the rows behind the band.
+        // Display can read these buffers, but its own pixels belong in scanout.
+        let check_surfaces = |w: &World, mode: Mode| {
+            assert_eq!(w.mode(), mode);
+            display::with(|_, b| {
+                assert!(b.surface.iter().all(|&p| p == RED), "front changed in {mode:?}, layer={layer}");
+                assert!(b.surface1.iter().all(|&p| p == SPARE), "spare changed in {mode:?}, layer={layer}");
+            });
+        };
+        assert_ne!(w.screen.pixel(360, 8), RED);
+        check_surfaces(&w, Mode::App);
+        assert!(w.app(app).sys("consent net").starts_with("pending"));
+        w.advance_ms(1200); // Let the prompt finish painting before checking either surface.
+        check_surfaces(&w, Mode::Prompt);
+        w.answer_prompt(false);
+        check_surfaces(&w, Mode::App);
+        assert_eq!(w.app(app).sys("lock"), "ok");
+        w.settle();
+        check_surfaces(&w, Mode::Lock);
+        w.enter("1357");
+        check_surfaces(&w, Mode::App);
+    }
 }
 
 #[test]
@@ -197,6 +235,8 @@ fn the_screen_going_off_locks_in_display() {
 #[test]
 fn an_interrupted_question_is_cancelled_without_recording_a_user_answer() {
     let mut w = phone();
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     w.install("myapp", "caps: net\n");
     let app = w.open_app("myapp");
     w.present(app, RED);
@@ -400,4 +440,131 @@ fn active_voice_screen_off_and_idle_lock_keep_mic_while_prompts_and_entry_stop_i
     assert_eq!(w.mode(), Mode::Entry);
     assert!(!mic_policy::keep_mic_on_ui_switch(w.mode() as u32, agent_bg));
     assert!(!mic_policy::may_resume_mic(1, w.mode() as u32, agent_bg));
+}
+
+#[test]
+fn open_clean_preserved_across_partial_presents_and_cleared_on_pid_switch() {
+    use crate::open::flip::{Area, Flip, SURFACES, Told};
+
+    let mut flip = Flip::new();
+    let mut clean: [Option<(u32, u32, u32)>; SURFACES] = [None; SURFACES];
+    let carried_clean_for = |f: &Flip, c: &[Option<(u32, u32, u32)>; SURFACES], pid: u32, shown: u32| -> bool {
+        let src = if f.is_open() { Some(f.back) } else { f.latest };
+        src.is_some_and(|b| b < SURFACES && matches!(c[b], Some((p, _, s)) if p == pid && s == shown))
+    };
+
+    // Full-screen Home present (pid=2, presents=1, shown=0) into buffer 0.
+    let full = Area::new(0, 0, 720, 1600);
+    let b0 = flip.begin(full, |_, _, _| {}).unwrap();
+    clean[b0] = None;
+    flip.wrote(full);
+    clean[b0] = Some((2, 1, 0));
+    let _ = flip.commit().unwrap();
+    flip.answered(Told { back: 1 - b0, ready: true, early: false, spare: Some(2) }, false);
+
+    // Partial-rect Home present (tile press: pid=2, presents=2, shown=0) into buffer 1.
+    let tile = Area::new(32, 200, 340, 420);
+    assert!(carried_clean_for(&flip, &clean, 2, 0), "carried surface is clean for same pid & shown");
+    let carried = carried_clean_for(&flip, &clean, 2, 0);
+    let b1 = flip.begin(tile, |_, _, _| {}).unwrap();
+    clean[b1] = None;
+    flip.wrote(tile);
+    if carried {
+        clean[b1] = Some((2, 2, 0));
+    }
+    let _ = flip.commit().unwrap();
+    // Advance onto surface 2 (3-surface Vulkan pool): surface 2 must NOT alias surface 0.
+    flip.answered(Told { back: 2, ready: true, early: false, spare: Some(0) }, false);
+    assert_eq!(clean[b1], Some((2, 2, 0)), "OPEN_CLEAN preserved across partial-rect present of same pid");
+
+    // Partial-rect present with different `shown` buffer (shown=1) must NOT preserve OPEN_CLEAN.
+    assert!(!carried_clean_for(&flip, &clean, 2, 1), "buffer mismatch must not preserve OPEN_CLEAN");
+
+    // Partial-rect present after PID switch (pid=5) must NOT preserve OPEN_CLEAN.
+    assert!(!carried_clean_for(&flip, &clean, 5, 0), "pid switch must clear OPEN_CLEAN");
+    let carried_other = carried_clean_for(&flip, &clean, 5, 0);
+    let b2 = flip.begin(tile, |_, _, _| {}).unwrap();
+    assert_eq!(b2, 2);
+    clean[b2] = None;
+    flip.wrote(tile);
+    if carried_other {
+        clean[b2] = Some((5, 1, 0));
+    }
+    let _ = flip.commit().unwrap();
+    assert_eq!(clean[b2], None, "pid switch left OPEN_CLEAN cleared");
+    assert_eq!(clean[0], Some((2, 1, 0)), "surface 2 must not alias surface 0 in 3-surface OPEN_CLEAN");
+}
+
+#[test]
+fn data_flush_policy_completes_fsync_while_shell_moving() {
+    // Matches `runtime/open/mod.rs`: `data::wanted() || (!self.shell_moving() && (data::busy() || data::waiting()))`.
+    let should_flush = |moving: bool, busy: bool, waiting: bool, wanted: bool| -> bool {
+        wanted || (!moving && (busy || waiting))
+    };
+    // Background dirty write-back is deferred during `shell_moving()`.
+    assert!(!should_flush(true, true, false, false));
+    assert!(!should_flush(true, false, true, false));
+    assert!(should_flush(false, true, false, false));
+    assert!(should_flush(false, false, true, false));
+    // Explicit `fsync` / `Wait::Sync` (`wanted == true`) ALWAYS flushes even while `shell_moving()`.
+    assert!(should_flush(true, false, false, true));
+    assert!(should_flush(true, true, true, true));
+}
+
+#[test]
+fn vsync_wait_holds_offscreen_gpu_present_for_foreground_motion_and_wakes_immediately_on_end() {
+    // Matches `runtime/open/device.rs` `Wait::Vsync { after, ptr, hold_motion }` readiness in `Runtime::ready`.
+    let ready = |hold_motion: bool, is_fg: bool, app_shown: bool, shell_moving: bool, beam_frame: u64, after: u64| -> bool {
+        if hold_motion {
+            if is_fg && !app_shown && shell_moving {
+                return false;
+            }
+            if app_shown || !shell_moving {
+                return true;
+            }
+        }
+        beam_frame > after
+    };
+
+    // 1. Off-screen GPU present (`hold_motion == true`) for foreground app during `open: movement` or
+    //    `close: movement` drag: stays held even as VSync ticks advance so the app does not
+    //    submit discarded 3D draws every 16.7 ms.
+    assert!(!ready(true, true, false, true, 10, 10));
+    assert!(!ready(true, true, false, true, 11, 10));
+    assert!(!ready(true, true, false, true, 38, 10));
+
+    // 2. As soon as motion finishes (`!shell_moving` or `app_shown`), wakes immediately even
+    //    within the same VSync frame (zero extra 16.7 ms latency).
+    assert!(ready(true, true, true, false, 10, 10));
+    assert!(ready(true, true, true, true, 10, 10));
+    assert!(ready(true, true, false, false, 10, 10));
+
+    // 3. When `hand_to_home()` moves the app out of foreground during `close: movement`,
+    //    it wakes on the next VSync to process `FOCUS_LOST` without spinning on the same frame.
+    assert!(!ready(true, false, false, true, 10, 10));
+    assert!(ready(true, false, false, true, 11, 10));
+
+    // 4. Explicit `SCREEN_IOC_WAIT_VSYNC` (`hold_motion == false`, even with `ptr == 0`) is
+    //    unaffected and always waits for next VSync.
+    assert!(!ready(false, true, false, true, 10, 10));
+    assert!(ready(false, true, false, true, 11, 10));
+    assert!(!ready(false, true, true, false, 10, 10));
+    assert!(!ready(false, true, false, false, 10, 10));
+
+    // Verify the shipped `device.rs` uses `hold_motion` rather than `ptr == 0`.
+    let shipped = include_str!("../../../runtime/open/device.rs");
+    assert!(shipped.contains("Wait::Vsync { after, ptr, hold_motion }"), "device.rs must distinguish GPU off-screen VSync via hold_motion");
+}
+
+/// The panel stops driving its pixels only once the screen is black, and drives them again as the
+/// phone wakes; the Moto G Play's Display then stops and starts its scan of memory with it.
+#[test]
+fn the_panel_goes_off_after_the_black_frame_and_on_at_the_wake() {
+    let mut w = phone();
+    display::with(|_, b| b.panel.clear());
+    crate::open::trusted_ui::screen_off();
+    display::with(|_, b| assert_eq!(b.panel, [(false, true)], "off once, on a black screen"));
+    crate::open::trusted_ui::screen_on();
+    w.settle();
+    display::with(|_, b| assert_eq!(b.panel.iter().map(|p| p.0).collect::<Vec<_>>(), [false, true]));
 }

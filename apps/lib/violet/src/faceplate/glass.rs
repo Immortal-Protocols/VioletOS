@@ -1,0 +1,356 @@
+//! What lies over words: the menu of a text, black or like smoke, and the lens over a finger (the canvas, version 23, 780 to 783).
+//!
+//! The owner, 27 December, late: "make 632 Black, as it is, refined, default and put 630 Smoke, one with the words, in the OS Store"; and of the way it came until then, as a drop on a neck out of the
+//! word: "this droplet when you select on the text is too much". So they stand over the words, and nothing joins the two.
+//!
+//! - **Black** (`body`) is one tone. On a dark page the fine line of our dark boxes runs along its edge.
+//! - **Smoke** (`Under::smoke`) is the phone's liquid, thin enough to let a little light through. On a white page it is dark; on a black one it cannot be black on black, so there it has a little
+//!   light of its own (`own`). A part of what is under it comes through (`keep`), out of focus and with a little more of its colour; near its rim it is bent, and a fine line of light lies on its
+//!   upper edge.
+//! - The magnifier over a finger is glass as well, and has a file of its own (loupe.rs): it looks at the page that is kept here.
+//!
+//! Smoke and the lens are worked out from the page's own pixels, so they are right over words and over pictures. They look round a pixel, further than the part of a page that is drawn again when only
+//! her ring in the menu moves: so the page under them is kept (`Under::keep`), and what lies beside such a part is what was there before anything lay on it. A part drawn alone is exactly what it is on
+//! the whole page.
+//!
+//! What it costs: the long sides are done by whole rows (a rim that is straight bends straight up or down, so a row of it is another row of what is under it); only the two round ends are worked out
+//! pixel by pixel. What is under smoke is made soft once for as long as it stays the same. (`how_long_glass_takes`, and `select::tests::how_long_a_picture_takes` for all of it.)
+use super::small::{mix, From, Small, Turn};
+use crate::{canvas::{blend_slice_w, mix_w}, Canvas, Color, Rect};
+
+const WHITE: Color = 0xFFFF_FFFF;
+
+/// What smoke is made of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Smoke {
+    /// The light it has of itself (0 to 255), and how much of what is under it comes through (256ths).
+    pub own: u32,
+    pub keep: u32,
+    /// The light on its upper edge, and what has gathered at its lower one (of white, 1 all of it).
+    pub line: f32,
+    pub foot: f32,
+}
+/// On a light page and on a dark one.
+pub const SMOKE: Smoke = Smoke { own: 5, keep: 44, line: 0.60, foot: 0.22 };
+pub const SMOKE_DARK: Smoke = Smoke { own: 40, keep: 51, line: 0.52, foot: 0.17 };
+/// What comes through has so much more colour than it had (256ths).
+const COLOUR: i32 = 410;
+
+/// How far in from its edge it is bent (device pixels), and by how much at the very edge.
+const RIM: f32 = 22.0;
+const BENDS: f32 = 18.0;
+/// So far round a pixel smoke looks: what it bends, and what is out of focus there.
+const LOOKS: i32 = 40;
+
+/// A place (device pixels).
+pub type P = (f32, f32);
+/// What has round ends, and how far it reaches: left, top, right, bottom (device pixels, not only whole ones).
+pub type At = [f32; 4];
+
+/// Where on the glass it is.
+pub fn covers([l, t, r, b]: At) -> Rect {
+    // (half a pixel beyond its edge there is still a little of it)
+    Rect::new((l - 0.5).floor() as i32, (t - 0.5).floor() as i32, (r + 0.5).ceil() as i32, (b + 0.5).ceil() as i32)
+}
+/// What of the page has to be kept for one of smoke.
+pub fn looks(at: At) -> Rect {
+    let r = covers(at);
+    Rect::new(r.x0 - LOOKS, r.y0 - LOOKS, r.x1 + LOOKS, r.y1 + LOOKS)
+}
+
+/// The page under smoke and under a lens, as the application drew it last.
+#[derive(Default)]
+pub struct Under {
+    at: Option<Rect>,
+    px: Vec<Color>,
+    spare: Vec<Color>,
+    small: Small,
+    other: Vec<u16>,
+    /// What the small picture was made for.
+    soft: Option<Smoke>,
+    turns: [Turn; 2],
+    edge: Edge,
+}
+
+/// Between four cells of the small picture: two beside each other in each of two rows, `fx` and `fy` (256ths) of the way to the second of either.
+#[inline(always)]
+fn four(a: &[u16], b: &[u16], fx: u32, fy: u32) -> Color {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        assert!(a.len() >= 8 && b.len() >= 8);
+        // SAFETY: both have the eight values that are read (asserted above).
+        unsafe {
+            let across = |v: uint16x8_t| vshrn_n_u32::<8>(vmlal_n_u16(vmull_n_u16(vget_low_u16(v), (256 - fx) as u16), vget_high_u16(v), fx as u16));
+            let (top, low) = (across(vld1q_u16(a.as_ptr())), across(vld1q_u16(b.as_ptr())));
+            let all = vshrn_n_u32::<16>(vmlal_n_u16(vmull_n_u16(top, (256 - fy) as u16), low, fy as u16));
+            0xFF00_0000 | vget_lane_u32::<0>(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(all, all))))
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    four_one_by_one(a, b, fx, fy)
+}
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+fn four_one_by_one(a: &[u16], b: &[u16], fx: u32, fy: u32) -> Color {
+    let one = |c: usize| {
+        let (top, low) = (a[c] as u32 * (256 - fx) + a[c + 4] as u32 * fx, b[c] as u32 * (256 - fx) + b[c + 4] as u32 * fx);
+        ((top >> 8) * (256 - fy) + (low >> 8) * fy) >> 16
+    };
+    0xFF00_0000 | one(2) << 16 | one(1) << 8 | one(0)
+}
+
+/// Between four pixels of the page: two beside each other in each of two rows, `fx` and `fy` (128ths) of the way to the second of either.
+#[inline(always)]
+pub(super) fn between(a: [Color; 2], b: [Color; 2], fx: u32, fy: u32) -> Color {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: two colours are eight bytes, and nothing is read from memory.
+        unsafe {
+            let (a, b) = (vcreate_u8(a[0] as u64 | (a[1] as u64) << 32), vcreate_u8(b[0] as u64 | (b[1] as u64) << 32));
+            let down = vmlal_u8(vmull_u8(a, vdup_n_u8((128 - fy) as u8)), b, vdup_n_u8(fy as u8));
+            let all = vrshrn_n_u32::<14>(vmlal_n_u16(vmull_n_u16(vget_low_u16(down), (128 - fx) as u16), vget_high_u16(down), fx as u16));
+            0xFF00_0000 | vget_lane_u32::<0>(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(all, all))))
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    between_one_by_one(a, b, fx, fy)
+}
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+fn between_one_by_one(a: [Color; 2], b: [Color; 2], fx: u32, fy: u32) -> Color {
+    let one = |s: u32| {
+        let down = |n: usize| (a[n] >> s & 255) * (128 - fy) + (b[n] >> s & 255) * fy;
+        (down(0) * (128 - fx) + down(1) * fx + 8192) >> 14
+    };
+    0xFF00_0000 | one(16) << 16 | one(8) << 8 | one(0)
+}
+
+/// The fine line on an edge, `d` from it (device pixels, inside less than nothing).
+fn line(d: f32) -> f32 {
+    let x = d + 1.1;
+    if x.abs() > 3.0 { 0.0 } else { (-x * x).exp() }
+}
+/// How far a place is from an edge, and the direction that grows in.
+type Far = (f32, f32, f32);
+/// Straight above and below, and round at both ends.
+#[derive(Clone, Copy)]
+struct Outline {
+    middle: P,
+    round: f32,
+    /// So far to either side of its middle its ends begin.
+    ends: f32,
+}
+impl Outline {
+    fn of([l, t, r, b]: At) -> Outline {
+        let round = ((b - t) / 2.0).max(0.5);
+        Outline { middle: ((l + r) / 2.0, (t + b) / 2.0), round, ends: ((r - l) / 2.0 - round).max(0.0) }
+    }
+    /// The columns between its two ends, where a row of it is all the same.
+    fn straight(&self) -> (i32, i32) {
+        let a = (self.middle.0 - self.ends).ceil() as i32;
+        (a, ((self.middle.0 + self.ends).floor() as i32).max(a))
+    }
+    #[inline(always)]
+    fn far(&self, p: P) -> Far {
+        let (x, y) = (p.0 - self.middle.0, p.1 - self.middle.1);
+        let beyond = (x.abs() - self.ends).max(0.0) * x.signum();
+        // (`hypot` guards against numbers no glass has, and is a call; this is one instruction)
+        let far = (beyond * beyond + y * y).sqrt().max(1e-4);
+        (far - self.round, beyond / far, y / far)
+    }
+}
+
+/// A body of one tone, `seen` of it, and along its edge a fine line of white, `line` of it (one device pixel; none on a light page).
+pub fn body(cv: &mut Canvas, at: At, tone: Color, line: f32, seen: f32) {
+    let (outline, all) = (Outline::of(at), covers(at).intersect(cv.clip()));
+    if all.is_empty() || seen <= 0.0 {
+        return;
+    }
+    // how much of a pixel it covers `d` beyond its edge, and in which tone
+    let of = |d: f32| {
+        let (all, within) = ((0.5 - d).clamp(0.0, 1.0), (-0.5 - d).clamp(0.0, 1.0));
+        let lit = if all > within { line * (all - within) / all } else { 0.0 };
+        (if lit > 0.0 { mix_w(tone, WHITE, (lit * 256.0).round() as u32) } else { tone }, (all * seen * 256.0).round() as u32)
+    };
+    let (a, b) = outline.straight();
+    let (a, b) = (a.clamp(all.x0, all.x1), b.clamp(all.x0, all.x1));
+    for y in all.y0..all.y1 {
+        let fy = y as f32 + 0.5;
+        let row = &mut cv.px[y as usize * cv.w..][..cv.w];
+        let (c, w) = of((fy - outline.middle.1).abs() - outline.round);
+        blend_slice_w(&mut row[a as usize..b as usize], c, w);
+        for x in (all.x0..a).chain(b..all.x1) {
+            let (c, w) = of(outline.far((x as f32 + 0.5, fy)).0);
+            if w > 0 {
+                row[x as usize] = mix_w(row[x as usize], c, w);
+            }
+        }
+    }
+}
+
+/// What depends only on how far a pixel is from the edge of smoke, for each sixteenth of a pixel from half a one outside it: how far it is bent there; the line of light and the glow behind it, where
+/// the edge faces up; and the line and what has gathered, where it faces down (256ths of white).
+#[derive(Default)]
+struct Edge {
+    of: Option<Smoke>,
+    at: Vec<[f32; 5]>,
+}
+const FINE: f32 = 16.0;
+impl Edge {
+    fn is(&mut self, smoke: &Smoke) {
+        if self.of.replace(*smoke) == Some(*smoke) {
+            return;
+        }
+        self.at.clear();
+        self.at.extend((0..=((RIM + 1.0) * FINE) as usize).map(|n| {
+            let d = 0.5 - n as f32 / FINE;
+            let (e, line) = ((1.0 + d / RIM).clamp(0.0, 1.0), line(d) * 256.0);
+            [BENDS * e * e, line * smoke.line, 25.6 * smoke.line * e * e * e, line * smoke.foot, 41.0 * smoke.foot * e * e]
+        }));
+    }
+    /// How far it is bent `d` from the edge, which faces (_, ny) there, and how much of white lies on it.
+    #[inline(always)]
+    fn at(&self, d: f32, ny: f32) -> (f32, f32) {
+        // (between two of them: it gets larger by less than a sixteenth, and its light does not go in steps)
+        let far = ((0.5 - d) * FINE).clamp(0.0, (self.at.len() - 2) as f32);
+        let (n, k) = (far as usize, far.fract());
+        let [by, line, glow, foot, gathered]: [f32; 5] = std::array::from_fn(|i| self.at[n][i] + (self.at[n + 1][i] - self.at[n][i]) * k);
+        let light = if ny < 0.0 { line * (0.14 + 0.86 * ny * ny) - glow * ny } else { line * 0.14 + foot * ny * ny + gathered * ny };
+        (by, light)
+    }
+}
+
+impl Under {
+    /// The page has been drawn, as far as the canvas is clipped to, and nothing lies on that part of it yet: `part` of it is kept. What was not drawn is as it was kept before.
+    pub fn keep(&mut self, cv: &Canvas, part: Rect) {
+        // (on whole cells of the small picture, or that would be another one for every part)
+        let part = Rect::new(part.x0.max(0) & !3, part.y0.max(0) & !3, (part.x1 + 3 & !3).min(cv.w as i32), (part.y1 + 3 & !3).min(cv.h as i32));
+        if part.is_empty() {
+            return self.gone();
+        }
+        let (wide, clip) = (part.width() as usize, cv.clip());
+        self.spare.clear();
+        self.spare.reserve(wide * part.height() as usize);
+        for y in part.y0..part.y1 {
+            let row = y as usize * cv.w;
+            self.spare.extend_from_slice(&cv.px[row + part.x0 as usize..row + part.x1 as usize]);
+        }
+        if let Some(had) = self.at.filter(|_| clip.intersect(part) != part) {
+            let both = had.intersect(part);
+            for y in both.y0..both.y1.max(both.y0) {
+                let drawn = if (clip.y0..clip.y1).contains(&y) { (clip.x0.clamp(both.x0, both.x1), clip.x1.clamp(both.x0, both.x1)) } else { (both.x1, both.x1) };
+                for (a, b) in [(both.x0, drawn.0), (drawn.1, both.x1)] {
+                    if a < b {
+                        let (from, to) = ((y - had.y0) as usize * had.width() as usize, (y - part.y0) as usize * wide);
+                        self.spare[to + (a - part.x0) as usize..to + (b - part.x0) as usize].copy_from_slice(&self.px[from + (a - had.x0) as usize..from + (b - had.x0) as usize]);
+                    }
+                }
+            }
+        }
+        // (nothing of it is another one, as when only her ring in the menu goes round: its soft picture is still right)
+        if self.at == Some(part) && self.px == self.spare {
+            return;
+        }
+        std::mem::swap(&mut self.px, &mut self.spare);
+        (self.at, self.soft) = (Some(part), None);
+    }
+    /// Neither lies on the page any more: the next time it is another one.
+    pub fn gone(&mut self) {
+        self.at = None;
+    }
+
+    /// The small picture of what is kept, out of focus, in the light and colour it has through `smoke`.
+    fn soften(&mut self, smoke: &Smoke) {
+        if self.soft.replace(*smoke) == Some(*smoke) {
+            return;
+        }
+        let at = self.at.unwrap_or(Rect::new(0, 0, 0, 0));
+        self.small.take_of(&self.px, [at.width() as usize, at.height() as usize], 2);
+        self.small.soft(&mut self.other);
+        self.small.soft(&mut self.other);
+        let (own, keep) = ((smoke.own << 8) as i32, smoke.keep as i32);
+        for cell in self.small.v.chunks_exact_mut(4) {
+            let [b, g, r] = [cell[0], cell[1], cell[2]].map(i32::from);
+            let grey = (29 * b + 150 * g + 77 * r) >> 8;
+            for (to, c) in cell.iter_mut().zip([b, g, r]) {
+                let c = (grey + ((c - grey) * COLOUR >> 8)).max(0);
+                *to = (own + (c * keep >> 8)).min(0xFFFF) as u16;
+            }
+            cell[3] = 0xFF00;
+        }
+    }
+    /// A place of it (from its own corner on, pixels).
+    #[inline(always)]
+    fn through(&self, x: f32, y: f32) -> Color {
+        let s = &self.small;
+        let (u, v) = (((x / 4.0 - 0.5 - s.x0 as f32) * 256.0) as i32, ((y / 4.0 - 0.5 - s.y0 as f32) * 256.0) as i32);
+        let (u, v) = (u.clamp(0, (s.w as i32 - 1) * 256 - 1), v.clamp(0, (s.h as i32 - 1) * 256 - 1));
+        let (i, j, fx, fy) = ((u >> 8) as usize, (v >> 8) as usize, (u & 255) as u32, (v & 255) as u32);
+        let (a, b) = ((j * s.w + i) * 4, ((j + 1) * s.w + i) * 4);
+        four(&s.v[a..a + 8], &s.v[b..b + 8], fx, fy)
+    }
+
+    /// A body of smoke over the page.
+    pub fn smoke(&mut self, cv: &mut Canvas, to: At, smoke: &Smoke) {
+        let (Some(at), all) = (self.at, covers(to).intersect(cv.clip())) else { return };
+        if all.is_empty() {
+            return;
+        }
+        self.soften(smoke);
+        self.edge.is(smoke);
+        let outline = Outline::of(to);
+        // the columns between the two round ends: there the edge is straight, and a row of it is a row of what is under it
+        let (a, b) = outline.straight();
+        let (a, b) = (a.clamp(all.x0, all.x1), b.clamp(all.x0, all.x1));
+        self.turns.iter_mut().for_each(|t| t.of = None);
+        let own = Rect::new(a - at.x0, 0, b - at.x0, 1);
+        for y in all.y0..all.y1 {
+            let fy = y as f32 + 0.5;
+            let d = (fy - outline.middle.1).abs() - outline.round;
+            let cover = (0.5 - d).clamp(0.0, 1.0);
+            let whole = (cover * 256.0).round() as u32;
+            if whole > 0 && a < b {
+                let ny = if fy < outline.middle.1 { -1.0 } else { 1.0 };
+                let (by, light) = self.edge.at(d, ny);
+                let from = (y - at.y0 - (ny * by).round() as i32).clamp(0, at.height() - 1);
+                let light = ((light * cover) as u32).min(whole);
+                let [(near, of), (next, _)] = self.small.rows_of(from);
+                for j in [near, next] {
+                    self.small.draw_out(&mut self.turns[j.rem_euclid(2) as usize], j, own);
+                }
+                let (first, wide) = ((own.x0 - self.small.left(own)) as usize, (b - a) as usize);
+                let share = ((whole - light) * of + 4) >> 3;
+                let mut rows = From::none();
+                rows.add(&self.turns[near.rem_euclid(2) as usize].px[first..first + wide], share);
+                rows.add(&self.turns[next.rem_euclid(2) as usize].px[first..first + wide], whole - light - share);
+                let to = y as usize * cv.w + a as usize;
+                mix(&mut cv.px[to..to + wide], 256 - whole, rows.all(), WHITE, light);
+            }
+            // the two round ends
+            for x in (all.x0..a).chain(b..all.x1) {
+                self.pixel(cv, at, (x, y), outline.far((x as f32 + 0.5, fy)));
+            }
+        }
+    }
+    /// One pixel of smoke, `d` from its edge.
+    #[inline(always)]
+    fn pixel(&self, cv: &mut Canvas, at: Rect, (x, y): (i32, i32), (d, nx, ny): Far) {
+        let cover = (0.5 - d).clamp(0.0, 1.0);
+        if cover <= 0.004 {
+            return;
+        }
+        let (by, light) = self.edge.at(d, ny);
+        let c = self.through((x - at.x0) as f32 + 0.5 - nx * by, (y - at.y0) as f32 + 0.5 - ny * by);
+        let c = if light >= 1.0 { mix_w(c, WHITE, light as u32) } else { c };
+        let to = &mut cv.px[y as usize * cv.w + x as usize];
+        *to = if cover >= 1.0 { c } else { mix_w(*to, c, (cover * 256.0) as u32) };
+    }
+
+    /// The page that is kept: which part of the glass, and its pixels row by row (loupe.rs).
+    pub(super) fn kept(&self) -> Option<(Rect, &[Color])> {
+        self.at.map(|at| (at, &self.px[..]))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -78,9 +78,6 @@ long k_tcb_configure(word tcb, word cnode, word bits, word fault, word vspace) {
 long k_tcb_write(word tcb, const word *context, word words) {
   return seL4_TCB_WriteRegisters(tcb, 0, 0, words, (seL4_UserContext *)context);
 }
-long k_tcb_read(word tcb, word *context, word words) {
-  return seL4_TCB_ReadRegisters(tcb, 0, 0, words, (seL4_UserContext *)context);
-}
 long k_tcb_resume(word tcb) { return seL4_TCB_Resume(tcb); }
 long k_tcb_suspend(word tcb) { return seL4_TCB_Suspend(tcb); }
 // Wait on `endpoint`: the fault label, with the badge and up to `words` message words stored.

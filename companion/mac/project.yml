@@ -17,7 +17,16 @@ targets:
     platform: macOS
     sources:
       - VioletAgent
+      - path: MacGames
+        type: folder
+        buildPhase: resources
       - ../ios/App/Socks5Server.swift
+      - path: ../../store/index.pub
+        buildPhase: resources
+      - path: ../../store/verdict.pub
+        buildPhase: resources
+      - path: ../../docs/missions.json
+        buildPhase: resources
       - path: scripts/publishing_account.py
         buildPhase: resources
       - path: ../../build/sparkle/LICENSE-Sparkle.txt
@@ -29,6 +38,11 @@ targets:
         script: |
           if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
           /usr/bin/python3 "$SRCROOT/scripts/sparkle_framework.py" stage "$SRCROOT/../../build/sparkle" --fetch
+      - name: Stage compiler tools for chat builds
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
+          /usr/bin/python3 "$SRCROOT/scripts/source_toolchain.py"
     postBuildScripts:
       - name: Bundle emulator supervisor
         basedOnDependencyAnalysis: false
@@ -36,6 +50,13 @@ targets:
           if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
           CODE_SIGNING_ALLOWED="${CODE_SIGNING_ALLOWED:-YES}" bash "$SRCROOT/EmulatorSupervisor/build.sh" \
             "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/emulator-supervisor"
+      - name: Bundle standalone Git for offline history
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
+          /usr/bin/python3 "$SRCROOT/scripts/bundle_git.py" \
+            --cache "${VIOLET_CLI_ARCHIVES:-$SRCROOT/../../build/cli-archives}" \
+            --contents "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH" --fetch
       - name: Bundle pinned GitHub and Codex CLIs and Node
         basedOnDependencyAnalysis: false
         script: |
@@ -93,8 +114,8 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: VioletAgent/FrameAtomics.h
         VIOLET_REPO_PATH: $(SRCROOT)/../..
         ENABLE_HARDENED_RUNTIME: YES
-        MARKETING_VERSION: "1.3.9"
-        CURRENT_PROJECT_VERSION: "18"
+        MARKETING_VERSION: "1.4.13"
+        CURRENT_PROJECT_VERSION: "32"
       configs:
         Debug:
           VIOLET_AGENT_PROFILE: Dev
@@ -103,6 +124,7 @@ targets:
           CODE_SIGN_IDENTITY: "-"
           DEVELOPMENT_TEAM: ""
         Release:
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           COPY_PHASE_STRIP: YES

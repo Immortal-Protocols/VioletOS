@@ -3,7 +3,8 @@
 //! its ink and kept as runs of 16 levels, kerned as the browser kerns it; and the rough marker
 //! pictures, at rest, of the apps that ask and of a pairing (9 Dec: as Chrome draws them from the
 //! design's own code, tools/render_marks.mjs, kept as 8-bit coverage in runs).
-use super::{Hardware, Pen, W};
+use super::things::{self, Things};
+use super::W;
 
 const ATLAS: &[u8] = include_bytes!("faceplate-prompt.alpha");
 const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'P' && ATLAS[2] == b'P' && ATLAS[3] == b'2', "faceplate-prompt.alpha: run tools/build_faceplate_prompt.py");
@@ -137,29 +138,28 @@ impl Face {
     }
 
     /// `s` with its pen starting at `x16` (sixteenths of a px) in the line box whose top is row
-    /// `top`, each glyph at the whole px nearest its place, in `ink` at `share` (of 256) over
-    /// what is there.
-    pub fn print<B: Hardware>(&self, p: &mut Pen<B>, x16: i32, top: u32, s: &[u8], ink: u32, share: u32) {
+    /// `top`, each glyph at the whole px nearest its place, in `ink`. `small`: so much smaller than it is kept, about a place.
+    pub fn print(&self, t: &mut Things, x16: i32, top: u32, s: &[u8], ink: u32, small: Option<(f32, (f32, f32))>) {
         let mut pen = x16;
         let base = (top + self.base) as i32;
         for i in 0..s.len() {
             if let Some(g) = self.glyph(s[i]) {
-                draw(p, &g, (pen + 8).div_euclid(16) + g.x, base + g.y, ink, share);
+                things::letter(t, g.at, (g.w, g.h), ((pen + 8).div_euclid(16) + g.x, base + g.y), ink, small);
             }
             pen += self.step(s[i], s.get(i + 1).copied());
         }
     }
 
     /// `s` centred on the screen (Studio's card and keys are), in the line box at `top`.
-    pub fn centre<B: Hardware>(&self, p: &mut Pen<B>, top: u32, s: &[u8], ink: u32, share: u32) {
-        self.print(p, (W * 16) as i32 / 2 - self.width(s) as i32 / 2, top, s, ink, share);
+    pub fn centre(&self, t: &mut Things, top: u32, s: &[u8], ink: u32) {
+        self.print(t, (W * 16) as i32 / 2 - self.width(s) as i32 / 2, top, s, ink, None);
     }
 
     /// `s` broken into lines no wider than `max` px at its spaces, as the browser breaks a
     /// paragraph (a word wider than the line stands alone on it): each line's bytes (start, end),
-    /// at most four.
-    pub fn wrap(&self, s: &[u8], max: u32) -> ([(usize, usize); 4], usize) {
-        let mut out = [(0, 0); 4];
+    /// at most eight for installer details.
+    pub fn wrap(&self, s: &[u8], max: u32) -> ([(usize, usize); 8], usize) {
+        let mut out = [(0, 0); 8];
         let (mut n, mut start) = (0, 0);
         while n < out.len() {
             while start < s.len() && s[start] == b' ' {
@@ -191,33 +191,90 @@ impl Face {
     }
 }
 
+impl Face {
+    /// The same, its lines about as long as each other: as narrow as they get without one more of them. (27 December: "Allow Compass to use where you / are?")
+    /// (A card is put together anew for each picture of its way, and this was a third of that: the last two are kept.)
+    pub fn balanced(&self, s: &[u8], max: u32) -> Lines {
+        let key = s.iter().fold((self.dir as u32).wrapping_mul(31) ^ max, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193));
+        let kept = kept();
+        if let Some(k) = kept.iter().find(|k| k.0 == (key, s.len())) {
+            return k.1;
+        }
+        let lines = self.balance(s, max);
+        (kept[1], kept[0]) = (kept[0], ((key, s.len()), lines));
+        lines
+    }
+    fn balance(&self, s: &[u8], max: u32) -> Lines {
+        let (mut best, n) = self.wrap(s, max);
+        let Some(end) = n.checked_sub(1).map(|last| best[last].1) else { return (best, n) };
+        let (mut lo, mut hi) = (max / 3, max);
+        while n > 1 && hi - lo > 4 {
+            let mid = (lo + hi) / 2;
+            let (lines, m) = self.wrap(s, mid);
+            // (a word that is wider stands on a line of its own, past that width)
+            if m == n && lines[m - 1].1 == end && lines[..m].iter().all(|&(a, b)| self.width(&s[a..b]) <= mid * 16) {
+                (best, hi) = (lines, mid);
+            } else {
+                lo = mid;
+            }
+        }
+        (best, n)
+    }
+}
+
+/// The lines a text is broken into, each from one byte to another, and how many.
+pub type Lines = ([(usize, usize); 8], usize);
+type Kept = [((u32, usize), Lines); 2];
+const NONE: Kept = [((0, usize::MAX), ([(0, 0); 8], 0)); 2];
+#[cfg(not(test))]
+fn kept() -> &'static mut Kept {
+    static mut KEPT: Kept = NONE;
+    unsafe { &mut *core::ptr::addr_of_mut!(KEPT) }
+}
+#[cfg(test)]
+fn kept() -> &'static mut Kept {
+    std::thread_local!(static KEPT: *mut Kept = Box::into_raw(Box::new(NONE)));
+    unsafe { &mut *KEPT.with(|k| *k) }
+}
+
 /// `under` with `ink` laid over it by `a` (0..255).
-fn blend(under: u32, ink: u32, a: u32) -> u32 {
+pub fn blend(under: u32, ink: u32, a: u32) -> u32 {
     let ch = |s: u32| ((((under >> s) & 255) * (255 - a) + ((ink >> s) & 255) * a + 127) / 255) << s;
     0xff00_0000 | ch(16) | ch(8) | ch(0)
 }
 
-/// A glyph's runs, its ink's top left corner at (x, y).
-fn draw<B: Hardware>(p: &mut Pen<B>, g: &Glyph, x: i32, y: i32, ink: u32, share: u32) {
-    // (none of its rows in the pen's clip: nothing to decode; Display draws a card coming in a
-    // strip of rows at a time)
-    if y >= p.clip.y1 as i32 || y + g.h <= p.clip.y0 as i32 {
-        return;
-    }
-    let (total, mut i, mut at) = (g.w * g.h, 0, g.at);
-    while i < total {
+/// The runs at `at`, `n` pixels of them: `each` hears from which one to which how much is covered (0 to 255), where that is anything.
+pub fn runs(mut at: usize, n: i32, each: &mut dyn FnMut(i32, i32, u32)) {
+    let mut i = 0;
+    while i < n {
         let b = ATLAS[at];
         at += 1;
-        let (n, level) = ((b >> 4) as i32 + 1, (b & 15) as u32);
+        let (run, level) = ((b >> 4) as i32 + 1, (b & 15) as u32);
         if level != 0 {
-            let a = level * 17 * share >> 8;
-            for k in i..i + n {
-                if let Some(px) = p.px(x + k % g.w, y + k / g.w) {
-                    *px = blend(*px, ink, a);
-                }
-            }
+            each(i, i + run, level * 17);
         }
-        i += n;
+        i += run;
+    }
+}
+/// The same for a picture's.
+fn picture_runs(mut at: usize, n: i32, each: &mut dyn FnMut(i32, i32, u32)) {
+    let mut i = 0;
+    while i < n {
+        let t = ATLAS[at] as i32;
+        at += 1;
+        if t & 0x80 != 0 {
+            let run = (t & 0x3f) + 1;
+            if t & 0x40 != 0 {
+                each(i, i + run, 255);
+            }
+            i += run;
+        } else {
+            for k in i..i + t + 1 {
+                each(k, k + 1, ATLAS[at] as u32);
+                at += 1;
+            }
+            i += t + 1;
+        }
     }
 }
 
@@ -249,41 +306,9 @@ pub fn picture(name: &[u8]) -> Option<usize> {
     None
 }
 
-/// The picture whose coverage is at `at`, its box `side` across at (x, y): the browser's pixels
-/// of it at rest (at the card's size, 128), the ink laid by them.
-pub fn draw_picture<B: Hardware>(p: &mut Pen<B>, at: usize, x: u32, y: u32, side: u32, ink: u32) {
-    let _ = side;
+/// The picture whose coverage is at `at`, its box (128 across) at (x, y): the browser's pixels of it at rest, in `ink`.
+pub fn put_picture(t: &mut Things, at: usize, x: u32, y: u32, ink: u32) {
     let (ox, oy) = (u16_at(at) as u16 as i16 as i32, u16_at(at + 2) as u16 as i16 as i32);
     let (w, h) = (u16_at(at + 4) as i32, u16_at(at + 6) as i32);
-    let (x0, y0) = (x as i32 + ox, y as i32 + oy);
-    if y0 >= p.clip.y1 as i32 || y0 + h <= p.clip.y0 as i32 {
-        return;
-    }
-    let (total, mut i, mut at) = (w * h, 0, at + 8);
-    let mut lay = |p: &mut Pen<B>, k: i32, a: u32| {
-        if a != 0 {
-            if let Some(px) = p.px(x0 + k % w, y0 + k / w) {
-                *px = blend(*px, ink, a);
-            }
-        }
-    };
-    while i < total {
-        let t = ATLAS[at] as i32;
-        at += 1;
-        if t & 0x80 != 0 {
-            let (n, a) = ((t & 0x3f) + 1, if t & 0x40 != 0 { 255 } else { 0 });
-            if a != 0 {
-                for k in i..i + n {
-                    lay(p, k, a);
-                }
-            }
-            i += n;
-        } else {
-            for k in i..i + t + 1 {
-                lay(p, k, ATLAS[at] as u32);
-                at += 1;
-            }
-            i += t + 1;
-        }
-    }
+    t.cut(at, (w, h), [(x as i32 + ox) as f32, (y as i32 + oy) as f32, w as f32, h as f32], ink, |each| picture_runs(at + 8, w * h, each));
 }

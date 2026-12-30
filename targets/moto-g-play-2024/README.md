@@ -46,6 +46,7 @@ curl -fL --retry 3 -C - -o "$factory_zip.part" \
 | Audio DSP firmware | `audio-dsp.tar` (generate below if missing) |
 | Speaker amplifier profile | `service-ref/vendor-files/firmware/aw882xx_acf.bin` |
 | Speaker calibration | `service-ref/vendor-files/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb` |
+| Bluetooth firmware | `bt-firmware.tar` ([generate it](#bluetooth) if missing) |
 
 After the shared build prerequisites below, run the extractors for any missing inputs. Touch, WLAN and audio use the primary checkout's shared cache. The builder requires the verified Chipone firmware and checks that the kernel contains it. The OTA signer checks the kernel again.
 
@@ -64,6 +65,12 @@ python3 "$board/extract_speaker.py" "$factory_zip"   # needs brew install erofs-
 The two speaker files come from the factory `vendor_a` partition. `extract_speaker.py` expands the ZIP's `super.img_sparsechunk.N` files, reads `vendor_a` from the dynamic-partition metadata and unpacks it with `fsck.erofs`, so Android's `simg2img` and `lpunpack` are not needed. It writes into `$fw_cache/service-ref/vendor-files`. The daily builder checks the digests of both files.
 
 ## Reproduce the image
+
+Use the shared board builder for every ordinary handset build, including linked checkouts. Old per-checkout shell recipes are for reference only.
+
+The default requires fingerprint unlock, Vulkan graphics and cellular IPA firmware. Under `build/moto-fogona` in this checkout or the primary checkout, supply `radio-assets/radio.raw` (or a prepared `fp-ta/fpctzapp.fpta` in the output directory), `ipa-firmware.tar`, `gpu-firmware/a630_sqe.fw` and `gpu-zap/a610_zap.{mdt,b02}`. The fingerprint extractor needs `dissect.extfs`. The four pinned Vulkan files live under `build/vulkan-template/neon.fixed`, `build/vulkan-multi/{prism-bounce,moon-lander-vk}/game.fixed` and `build/vulkan-sunset/sunset-prism/game.fixed`. The builder checks the local build directory before the primary checkout and verifies the file hashes.
+
+For a development test without these requirements, use `python3 targets/moto-g-play-2024/build.py --lightweight`. Releases reject this option.
 
 For the daily image, prepare the [factory firmware](#factory-zip-and-extracted-firmware) and run `python3 targets/moto-g-play-2024/build.py`. With no firmware arguments it builds the [daily Music and Wi-Fi image](#daily-music-playback-with-wi-fi), reading the Wi-Fi and audio DSP firmware and both speaker files from the shared cache, and stops with the extraction command for any that are missing. A Wi-Fi image cannot leave the audio DSP out: the microphone, speakers and headphones all run on it, and an image without it boots normally but sends Violet silence. The default timeout of zero keeps the system running.
 
@@ -99,6 +106,9 @@ build/sel4/fogona/fogona-host status
 `log`, and `status` in full, need [USB access](#usb-access) on the phone; so do the
 Wi-Fi counters below. When an image does not reach Home, where that is turned on,
 build it as a [test image](#usb-access) to read its log and faults.
+
+`fogona-host on-battery SECONDS` measures the phone's own draw with the cable in
+(0 ends it; [what it found](../../services/power/README.md#the-moto-g-play-2024-with-the-screen-off)).
 
 For Wi-Fi trials, use `fogona-host wifi-health`. It requests only the radio
 stage, last AP disconnect reason, modem state change count, packet counters, per-boot totals for each event type, and
@@ -486,6 +496,46 @@ The last 64 bytes of the reservation hold numeric timekeeper, USB, Radio
 and modem progress. When the record survives a warm reset, the next
 VioletOS boot includes it in the `prev_*` fields of USB status.
 
+### GPU clock
+
+The loader leaves the GPU at 320 MHz. A Vulkan development image built with `VIOLET_GPU_GOVERNOR=auto` raises it for a foreground game that needs it: [services/gpu/README.md](../../services/gpu/README.md), "The clock governor".
+
+## Bluetooth
+
+On December 28, 2026, in a RAM trial on one XT2413-2, the controller (SoC `40020150`, ROM `0201`) took its firmware, reported the phone's own address and found nearby devices with Wi-Fi joined. It powered off after its idle time and started again. Beats Studio Pro paired, reconnected with the saved key after a restart, and took about 240 packets a second from Music with no framing errors for 30 seconds. Long use, and playback during heavy Wi-Fi traffic, have not been tried.
+
+The controller is a Qualcomm WCN39xx, the Bluetooth half of the Wi-Fi chip, on TOP QUP serial engine 3 (`0x04a8c000`, GPIO 8-11: CTS, RTS, TX, RX). Radio drives it, because Radio votes the supplies it shares with Wi-Fi. Wi-Fi need not be joined.
+
+| Part | Where |
+| --- | --- |
+| Pins and clock, once, before seL4 | [loader.c](loader/loader.c) `fogona_bluetooth_uart` |
+| This phone's address, from the bootloader's `androidboot.btmacaddr` | [wlan/bt_address.h](wlan/bt_address.h) |
+| The I/O supply (L9, 1.8 V); L16, L17 and L23 are already on for Wi-Fi | [wlan/power.inc](wlan/power.inc) `fg_bt_supply` |
+| The UART, polled, in FIFO mode | [bt_uart.rs](bt_uart.rs) |
+| Power pulses, version, firmware download, H4 framing, restart after an error | [bt_qca.rs](bt_qca.rs) |
+| The HCI pages the [Bluetooth service](../../services/bluetooth/README.md) uses, power on request | [bt.rs](bt.rs) |
+
+Radio is given the UART's page, GPIO 87 (SW_CTRL) read-only, and no clock controller or other pin.
+
+**Firmware.** Extract it once from the factory ZIP. The builder takes it from the shared cache and says so when it is missing: that image has no Bluetooth, and a release refuses to build.
+
+```sh
+build/sel4/venv/bin/python targets/moto-g-play-2024/bt_firmware.py "$factory_zip"
+```
+
+The controller names itself when it starts, and [bt_firmware.py](bt_firmware.py) `CHIPS` maps that to a patch and an NVM file. The table is the stock Bluetooth HAL's. The driver changes three things in the NVM, as that HAL does with in-band sleep off: the address, the sleep bits and the rate (3.2 Mbaud).
+
+**Power.** With in-band sleep off the controller does not sleep, so Radio powers it off 15 s after the last use. A saved headset counts as a use, since the service keeps looking for it.
+
+**What a boot shows.** `fogona-host log` has the loader's four `bt:` lines. `fogona-host status` has these, with [USB access](#usb-access) on and Settings › Bluetooth open (all numbers are hexadecimal):
+
+| Field | Working | Otherwise |
+| --- | --- | --- |
+| `bt_uart_baud` | about `1be6e` (114,286); `1b622` to `1b649` on the handset | `0`: nothing has asked for Bluetooth, or the engine has no UART firmware. `1`: bytes did not come back in loopback. Any other: the clock is wrong. |
+| `bt_state` | `d02....` | The first byte is the step it is at (bt_qca.rs `Step`): `4` waits for the version, `7` and `9` download. The second is 1 starting, 2 on, 3 failed. |
+| `bt_error` | `0` | The step, then the reason (bt_qca.rs `error`): `10` supply, `11` UART, `12` no answer, `13` could not send (CTS), `14` a chip with no firmware here, `15` a damaged file, `1xx` refused by the chip. |
+| `bt_chip` | a SoC ID in `CHIPS`, then ROM and patch versions | With `bt_error` `..14`, the ID to look up. |
+
 ## Boot slots and handset acceptance
 
 On November 28, 2026, stock Android completed boot on slot A and the
@@ -524,7 +574,7 @@ keeps it in the sealed key block ([crypt](../../services/storage/README.md)),
 so after a restart it counts once `/data` is open. While it is on the status
 band shows a USB mark.
 
-| | Off, or not known yet | On | On, with a passcode pad or a system question up |
+| | Off, or not known yet | On | On, with a passcode pad or private sheet up |
 |---|---|---|---|
 | Finding the phone, restart, restart to bootloader (0x5e, 0x5f) | yes | yes | yes |
 | Status (0x51) | a short health text | all of it | all but touch, motion, microphone and the display's frame counters |
@@ -537,7 +587,7 @@ band shows a USB mark.
 With a passcode, a locked phone counts as off until it is unlocked; without one
 the phone never locks. The short status has `usb_access` (0 off or not known, 1
 on, 2 on and waiting for the phone to be unlocked), `usb_private` (1 while a
-system question is up), `healthy` (the supervisor's first health check passed)
+private screen is up), `healthy` (the supervisor's first health check passed)
 and `usb_test_image`.
 
 A phone nobody has set up (no passcode, no paired Mac, `/data` open) takes its
@@ -569,14 +619,11 @@ answers everything, as it did. After a restart `tools/moto.py` and
 they may not read the log, and say that Home was not checked. `tools/moto.py install`
 then writes the image only with `--seen-home`: you saw Home on the phone.
 
-Home and Settings also have keys of their own about the system: **Install** and
-**Try it first** on an offer, the official update, **Keep** and **Go back**. None is
-accepted within a minute of a touch from the cable, or of the cable letting go of
-a finger it held (`error touch the phone`); the app then asks for a tap by hand a
-minute later, on the card that was tapped or, in Settings, by the key’s name. **Go back now**, for a system that is only tried, says the same,
-though it is an ordinary restart, which a computer may ask for anyway. What
-Display asks afterwards, to install, try, keep or go back, the cable neither
-sees nor answers.
+After the owner enables USB access, a connected computer can see and answer
+permission and OS approval prompts while the phone is unlocked. There is no
+cooldown after USB input. Passcodes, enabling USB itself and the separate
+snapshot consent sheet stay on the handset. Turning access off takes effect
+on the next request.
 
 The USB worker makes one check for every vendor request
 ([usb_access.h](usb_access.h)), against a word Display writes in its status
@@ -587,8 +634,8 @@ and a supervisor that is stopping all mean off. The host tests are
 [usb_access.rs](../../tests/integration/scenarios/usb_access.rs).
 
 **Test images only.** `VIOLET_TEST_USB_PROMPTS=1` builds an image in which, with
-USB access on, a computer can also see and answer the phone's own questions and
-its passcode pad. The build says so, the status says `usb_test_image 0x1`, and
+USB access on, a computer can also see and interact with private screens including
+the passcode pad. The build says so, the status says `usb_test_image 0x1`, and
 the build refuses it with `VIOLET_RELEASE=1`. The image carries a mark: the
 release key does not sign it ([ota_bundle.py](../../tools/ota_bundle.py)), and
 `tools/publish_ota.py` puts it on no channel but `test`. `./violet-moto` builds one

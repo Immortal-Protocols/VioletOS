@@ -5,8 +5,16 @@
 //! meet through the Chariot relay from any network, switch to a direct UDP
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
+extern crate alloc;
+mod bundle_install;
+#[cfg(test)]
+mod bundle_install_agent_tests;
+#[cfg(test)]
+#[path = "../../../../runtime/open/voice_header.rs"]
+mod voice_header_test;
 mod code;
 mod builds;
+mod onboarding;
 mod chat;
 mod models;
 #[cfg(test)]
@@ -24,8 +32,10 @@ mod os_install;
 mod scan;
 mod publisher;
 mod secure;
+mod standalone;
 mod twin;
 mod voice;
+mod said;
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
@@ -186,6 +196,32 @@ enum Activity {
     Building,
 }
 
+/// These are the runtime's existing trusted-installer commands. Each staging file
+/// contains at most one Storage window, and is consumed/unlinked before progress.
+struct RuntimeBundle<'a> {
+    stage: &'a str,
+    sys: &'a mut dyn FnMut(&str) -> String,
+}
+impl bundle_install::Backend for RuntimeBundle<'_> {
+    fn push(&mut self, spec: &bundle_install::Spec, offset: u32, data: &[u8]) -> Result<(), String> {
+        std::fs::write(self.stage, data).map_err(|e| e.to_string())?;
+        let result = (self.sys)(&format!("install-app .bundle-chunk {} {} {}", spec.name, offset, spec.title));
+        let _ = std::fs::remove_file(self.stage);
+        bundle_runtime_result(result)
+    }
+    fn finish(&mut self, spec: &bundle_install::Spec) -> Result<(), String> {
+        bundle_runtime_result((self.sys)(&format!("install-app .bundle-end {} {} {}", spec.name, spec.size, spec.sha256)))
+    }
+    fn abort(&mut self, spec: &bundle_install::Spec) {
+        let _ = (self.sys)(&format!("install-app .bundle-abort {}", spec.name));
+        let _ = std::fs::remove_file(self.stage);
+    }
+}
+fn bundle_runtime_result(result: String) -> Result<(), String> {
+    if result.trim() == "ok" || result.starts_with("ok ") { Ok(()) }
+    else { Err(result.trim().strip_prefix("error ").unwrap_or(result.trim()).to_string()) }
+}
+
 struct Install {
     name: String,
     request: Option<String>,
@@ -219,6 +255,8 @@ struct OverlayInstall {
 }
 
 struct Agent {
+    phone: Option<Box<standalone::Phone>>,
+    change_route: bool,
     composer: faceplate::Composer,
     chat: chat::Chat,
     models: models::ModelPicker,
@@ -237,6 +275,8 @@ struct Agent {
     shield_checked: Option<Instant>,
     /// Settings › Agent › Speak replies to Mac messages (fp.agentSpeakMac): off by default.
     speak_mac_replies: bool,
+    /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`, on unless turned off).
+    auto_apps: bool,
     /// True while the Mac's current speaking turn originated as a typed Mac message.
     speech_origin_mac: bool,
     me: Identity,
@@ -298,16 +338,23 @@ struct Agent {
     os_files: os_install::Files,
     /// When this process started: the phone was just unlocked (runtime/open/device.rs `start_home`).
     started: Instant,
+    /// The live voice caption tracks speaker playback independently of chat.
+    said: said::Said,
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
+    bundle_install: Option<bundle_install::Transfer>,
+    bundle_stage_path: String,
     overlay_install: Option<OverlayInstall>,
     twin: twin::TwinEngine,
+    twin_worker: Option<twin::TwinWorker>,
     /// Active Trusted UI enrollment poll: `(started_at, last_polled_at)`.
     overlay_enroll_poll: Option<(Instant, Instant)>,
     /// Staging path for incoming signed overlay ELF (matches `runtime/open/overlay.rs:staging_path("/apps/agent")`).
     overlay_stage_path: String,
-    /// Injectable hook for the `overlay ...` and `update ...` runtime sys commands (defaults to `violet::sys`).
+    /// Staging path for incoming ordinary app install payloads (`/apps/.agent-install`).
+    install_stage_path: String,
+    /// Injectable hook for runtime sys commands (`overlay`, `update`, `usb`, `install`, etc.; defaults to `violet::sys`).
     sys_hook: Box<dyn FnMut(&str) -> String>,
     python_requested: Option<Instant>,
     locomo: locomo::Locomo,
@@ -319,6 +366,8 @@ struct Agent {
     muted: bool,
     /// User explicitly started a voice session (from Home, top ear, or Agent orb).
     home_session: bool,
+    mac_hold: violet::voice_hold::Receiver,
+    held_audio: Option<Vec<u8>>,
     /// User tapped Talk before `session` finished connecting; send `mic` as soon as `on_hello` completes.
     pending_mic_wake: bool,
     /// When `pending_mic_wake` started waiting for `session` to connect.
@@ -354,6 +403,7 @@ pub(crate) fn test_agent() -> Agent {
     let (speech, _) = mpsc::channel();
     let seed = [7; 32];
     Agent {
+        phone: None, change_route: false,
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
         models: models::ModelPicker::new(),
@@ -367,6 +417,7 @@ pub(crate) fn test_agent() -> Agent {
         shield_on: false,
         shield_checked: None,
         speak_mac_replies: false,
+        auto_apps: true,
         speech_origin_mac: false,
         me: Identity::from_seed(seed),
         saved: Saved { seed, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
@@ -408,13 +459,21 @@ pub(crate) fn test_agent() -> Agent {
         os_looked: None,
         os_files: os_install::Files::test(),
         started: Instant::now(),
+        said: Default::default(),
         partial: None,
         install: None,
+        bundle_install: None,
+        bundle_stage_path: std::env::temp_dir().join(format!("agent-bundle-test-{}.stage", std::process::id())).display().to_string(),
         overlay_install: None,
         twin: twin::TwinEngine::new(),
+        twin_worker: None,
         overlay_enroll_poll: None,
         overlay_stage_path: std::env::temp_dir()
             .join(format!("agent-overlay-test-{}.stage", std::process::id()))
+            .display()
+            .to_string(),
+        install_stage_path: std::env::temp_dir()
+            .join(format!("agent-install-test-{}.stage", std::process::id()))
             .display()
             .to_string(),
         sys_hook: Box::new(|_| String::from("enrolled=0 mac=none arch=aarch64 base=0000000000000000000000000000000000000000000000000000000000000000 probation=0 active=none rollbacks=0\n")),
@@ -426,6 +485,8 @@ pub(crate) fn test_agent() -> Agent {
         listening: Arc::new(AtomicBool::new(false)),
         muted: true,
         home_session: false,
+        mac_hold: Default::default(),
+        held_audio: None,
         pending_mic_wake: false,
         pending_mic_since: None,
         wakelock_held: false,
@@ -452,12 +513,14 @@ fn now_ms() -> u64 {
 }
 
 impl Agent {
+    fn shows_chat(&self) -> bool { self.phone.is_some() || self.paired() }
     fn paired(&self) -> bool {
         self.saved.peer.is_some()
     }
 
     /// (Re)connect to the room this phone belongs in.
     fn connect(&mut self) {
+        self.abort_bundle_install("connection changed", false);
         self.composer.dictation=None;
         self.locomo.set_available(false);
         self.generation += 1;
@@ -703,6 +766,7 @@ impl Agent {
                 self.offer = None;
                 self.stop_direct();
                 self.abort_overlay_install();
+                self.abort_bundle_install("connection lost", false);
                 self.overlay_enroll_poll = None;
                 if had_session && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
@@ -727,6 +791,7 @@ impl Agent {
                 self.offer = None;
                 self.stop_direct();
                 self.abort_overlay_install();
+                self.abort_bundle_install("connection lost", false);
                 self.overlay_enroll_poll = None;
                 if had_session && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
@@ -796,6 +861,7 @@ impl Agent {
             self.connect();
             return;
         }
+        self.abort_bundle_install("connection changed", false);
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         let _ = violet::sys("app-api disconnect");
         self.session = Some(session);
@@ -807,6 +873,7 @@ impl Agent {
         self.shield_polled = None;
         self.shield_on = shield_link_on();
         self.speak_mac_replies = speak_mac_replies_on();
+        self.auto_apps = self.read_auto_apps();
         self.speech_origin_mac = false;
         self.shield_checked = Some(Instant::now());
         self.status = self.connected();
@@ -838,6 +905,9 @@ impl Agent {
         let mut hello = json!({
             "t": "hello",
             "typed_status": true,
+            "app_bundle_stream": 1,
+            "chats": 1,
+            "single_timeline": 1,
             "conversation_id": self.chat.conversation,
             "message_ids": self.chat.known_ids(),
             "reset_pending": self.chat.reset_pending,
@@ -860,7 +930,8 @@ impl Agent {
             "state_generation": twin_gen,
             "speech_mulaw": true,
             "shield": self.shield_on,
-            "speak_mac_replies": self.speak_mac_replies
+            "speak_mac_replies": self.speak_mac_replies,
+            "auto_apps": self.auto_apps
         });
         self.owner_os_hello(&mut hello, slot_sectors);
         self.send_json(hello);
@@ -874,7 +945,7 @@ impl Agent {
         // pairing needs to be recorded by the installer.
         let python = installed_python_app(&violet::sys("installed"), |name| {
             let mut head = [0; b"#!/bin/python3\n".len()];
-            std::fs::File::open(format!("/apps/{name}")).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"#!/bin/python3\n"
+            std::fs::File::open(format!("/apps/{name}/bin/{name}")).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"#!/bin/python3\n"
         });
         if python {
             self.python_requested = Some(Instant::now());
@@ -893,6 +964,7 @@ impl Agent {
             0x21 if body.len() >= 4 => {
                 if self.allow_incoming_speech() {
                     let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
+                    if self.header_voice_active() { self.said.sound(seg, body[4..].len() / 2); }
                     let _ = self.speech.send(voice::Speech::Pcm(seg, body[4..].to_vec()));
                 }
             }
@@ -900,6 +972,7 @@ impl Agent {
             0x24 if body.len() >= 4 => {
                 if self.allow_incoming_speech() {
                     let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
+                    if self.header_voice_active() { self.said.sound(seg, body[4..].len()); }
                     let _ = self.speech.send(voice::Speech::Pcm(seg, voice::unmulaw(&body[4..])));
                 }
             }
@@ -917,6 +990,8 @@ impl Agent {
                 let offset = u32::from_le_bytes(body[..4].try_into().unwrap()) as u64;
                 if self.overlay_install.is_some() {
                     self.write_overlay_chunk(offset, &body[4..]);
+                } else if self.bundle_install.is_some() {
+                    self.write_bundle_chunk(offset, &body[4..]);
                 } else if let Some(i) = self.install.as_mut() {
                     let (at, part) = (offset as usize, &body[4..]);
                     if at + part.len() <= i.size {
@@ -930,6 +1005,20 @@ impl Agent {
 
     fn allow_incoming_speech(&self) -> bool {
         !self.speech_origin_mac || self.speak_mac_replies
+    }
+
+    fn read_auto_apps(&mut self) -> bool {
+        app_install_preference(&mut self.sys_hook)
+    }
+
+    /// Settings › Agent › Installing › Install apps when ready changed: tell the Mac live.
+    fn apply_install_prefs(&mut self, apps: bool) {
+        if apps == self.auto_apps {
+            return;
+        }
+        self.auto_apps = apps;
+        println!("agent: install apps when ready {}", if apps { "on" } else { "off" });
+        self.send_json(json!({"t": "install_prefs", "apps": apps}));
     }
 
     fn apply_speak_mac_replies(&mut self, on: bool) {
@@ -984,6 +1073,8 @@ impl Agent {
                 self.send_json(json!({"t": "shield", "on": on}));
             }
             self.apply_speak_mac_replies(speak_mac_replies_on());
+            let apps = self.read_auto_apps();
+            self.apply_install_prefs(apps);
         }
         if !self.should_poll_shield() {
             return;
@@ -1057,6 +1148,10 @@ impl Agent {
                     let _ = d.send(direct::Cmd::Punch(peers));
                 }
             }
+            "chat_list" => self.receive_timeline_list(&v),
+            "chat_part" => self.receive_timeline_part(&v),
+            "chat_said" => self.receive_timeline_receipt(&v),
+            "chat_live" => self.receive_timeline_live(&v),
             "chat_models" => self.receive_chat_models(&v),
             "typed_status" => self.receive_typed_status(&v),
             "conversation_status" => self.receive_conversation_status(&v),
@@ -1087,6 +1182,7 @@ impl Agent {
             "dictation" => self.dictation_reply(&v),
             // (what goes with each hello was lost with it)
             "hello_again" => {
+                self.auto_apps = self.read_auto_apps();
                 self.say_hello();
                 self.os_session();
             }
@@ -1106,6 +1202,11 @@ impl Agent {
             "offer_status" => self.receive_offer_status(&v),
             "clear_offer" | "staged_offer_clear" => {
                 if !self.os_restart_waits() {
+                    let cancels_bundle = self.bundle_install.as_ref().is_some_and(|transfer|
+                        self.staged_offer.as_ref().is_some_and(|offer|
+                            offer.matches_app_install(&transfer.spec.name, &transfer.spec.title, Some(&transfer.spec.request))
+                            && v["offer_id"].as_str().is_none_or(|id| id == offer.offer_id)));
+                    if cancels_bundle { self.abort_bundle_install("cancelled", true); }
                     self.cancel_os_install(false);
                     self.clear_staged_offer();
                 }
@@ -1113,8 +1214,21 @@ impl Agent {
             "os_install" => self.receive_os_install(&v),
             "os_cancel" => self.receive_os_cancel(&v),
             "os_ack" => self.receive_os_ack(&v),
+            "voice" => {
+                let (Some(turn), Some(seg)) = (v["turn"].as_u64(), v["seg"].as_u64()) else { return };
+                if self.header_voice_active() && !text("text").trim().is_empty() {
+                    let long: Vec<f32> = v["long"].as_array().map_or(Vec::new(), |a| a.iter().take(2000).filter_map(|n| n.as_f64()).map(|n| n as f32).collect());
+                    self.said.piece(turn, seg as u32, &text("text").chars().take(2000).collect::<String>(), &long);
+                }
+            }
             "transcript" => {
                 if !self.chat_packet_current(&v) { return }
+                if self.header_voice_active() {
+                    if v["who"] == "user" { self.said.clear(); }
+                    else { self.said.text(&text("text")); }
+                }
+                // Final voice turns also arrive through the authoritative timeline.
+                if self.chat.timeline.is_some() && v["final"].as_bool().unwrap_or(true) { return }
                 let user = v["who"] == "user";
                 let mut words = text("text");
                 if words.len() > 16384 {
@@ -1132,8 +1246,8 @@ impl Agent {
                         self.lines.push((user, words));
                     }
                     let n = self.lines.len();
-                    if n > 12 {
-                        self.lines.drain(..n - 12);
+                    if n > chat::CACHE_LINES {
+                        self.lines.drain(..n - chat::CACHE_LINES);
                     }
                     if !id.is_empty() { self.chat.remember_transcript(id, user); }
                     self.persist_chat();
@@ -1152,6 +1266,7 @@ impl Agent {
                 } else if !self.allow_incoming_speech() {
                     return;
                 }
+                if kind == "end" { self.said.end(v["ctl"]["seg"].as_u64().unwrap_or(0) as u32); }
                 let _ = self.speech.send(voice::Speech::Control(kind, gain));
             }
             "store_python_result" => {
@@ -1166,15 +1281,12 @@ impl Agent {
             "overlay_status" => self.send_overlay_status("ok"),
             "overlay_install" => self.begin_overlay_install(&v),
             "overlay_install_end" => self.finish_overlay_install(),
-            "twin_manifest" if self.session.is_some() => {
-                let id = v.get("id");
-                let msg = self.twin.build_manifest(&twin::SysTwinBackend, id);
-                self.send_json(msg);
-            }
-            "twin_fetch" if self.session.is_some() => {
-                let mut twin = std::mem::take(&mut self.twin);
-                twin.handle_fetch(&twin::SysTwinBackend, &v, |k, d| self.send(k, d));
-                self.twin = twin;
+            "twin_manifest" | "twin_fetch" if self.session.is_some() => {
+                let worker = self.twin_worker.get_or_insert_with(|| twin::TwinWorker::new(self.phone_epoch.clone()));
+                if !worker.submit(self.phone_epoch.load(Ordering::Relaxed), v.clone()) {
+                    self.send_json(json!({"t": if v["t"] == "twin_fetch" { "twin_fetch_end" } else { "twin_manifest" },
+                        "id": v["id"], "ok": false, "error": "Phone sync is busy. Retry shortly."}));
+                }
             }
             // The installed apps and the room left, for the Mac to list or free space.
             "apps" => {
@@ -1204,11 +1316,17 @@ impl Agent {
                     self.poll_twin(true);
                 }
             }
+            "install_end" if self.bundle_install.is_some() || v["encoding"] == "vbdl1" => self.finish_bundle_install(&v),
+            "install_cancel" if v["encoding"] == "vbdl1" => {
+                if self.bundle_install.as_ref().is_some_and(|i| i.spec.matches(v["name"].as_str().unwrap_or(""), v["request"].as_str().unwrap_or(""))) {
+                    self.abort_bundle_install("cancelled", true);
+                }
+            }
             "install_end" => self.finish_install(),
             "open" => {
                 let name = text("name");
                 if secure_name(&name) {
-                    self.open_app(&name);
+                    self.open_app(&name, v["explicit"] == true);
                 }
             }
             "unpair" => self.unpair(false),
@@ -1259,8 +1377,9 @@ impl Agent {
         }
     }
 
-    fn open_app(&mut self, name: &str) {
-        let result = violet::sys(&format!("open /apps/{name}"));
+    fn open_app(&mut self, name: &str, explicit: bool) {
+        let intent = if explicit { " explicit" } else { "" };
+        let result = violet::sys(&format!("open /apps/{name}{intent}"));
         let ok = result == "ok";
         let reason = result.strip_prefix("error ").unwrap_or(&result);
         if !ok {
@@ -1271,9 +1390,15 @@ impl Agent {
     }
 
     fn begin_install(&mut self, v: &Value) {
+        if v["encoding"] == "vbdl1" { return self.begin_bundle_install(v); }
         let name = v["name"].as_str().unwrap_or("").to_string();
         let size = v["size"].as_u64().unwrap_or(0) as usize;
         let request = v["request"].as_str().map(String::from);
+        // Only support packages use the old buffered transport.
+        if !matches!(name.as_str(), "python" | "violetfont") {
+            self.send_json(json!({"t":"installed", "name":name, "request":request, "ok":false, "error":"app bundle required"}));
+            return;
+        }
         if !secure_name(&name) || size == 0 || size > 8 << 20 {
             self.send_json(json!({"t": "installed", "name": name, "request": request, "ok": false, "error": "bad name or size"}));
             return;
@@ -1284,6 +1409,7 @@ impl Agent {
         let deflate = v["encoding"] == "deflate";
         let bytes = v["bytes"].as_u64().map_or(size, |b| b as usize);
         let sha256 = v["sha256"].as_str().unwrap_or("").to_string();
+        self.abort_bundle_install("replaced by another install", true);
         self.abort_overlay_install();
         if let Some(offer) = self.staged_offer.as_mut() {
             if offer.matches_app_install(&name, &title, request.as_deref()) {
@@ -1299,35 +1425,128 @@ impl Agent {
         self.install = Some(Install { name, request, title, size, bytes, sha256, deflate, data: vec![0; size], started: Instant::now() });
     }
 
+    fn begin_bundle_install(&mut self, v: &Value) {
+        let name = v["name"].as_str().unwrap_or("");
+        let title = v["title"].as_str().unwrap_or(name);
+        let request = v["request"].as_str().unwrap_or("");
+        let checked = bundle_install::Spec::checked(name, title, request, v["size"].as_u64().unwrap_or(0),
+            v["bytes"].as_u64().unwrap_or(0), v["sha256"].as_str().unwrap_or(""));
+        let spec = match checked {
+            Ok(spec) => spec,
+            Err(error) => { self.send_json(json!({"t":"installed", "name":name, "request":request, "ok":false, "error":error})); return; }
+        };
+        let approved = self.session.is_some() && (self.read_auto_apps() || self.staged_offer.as_ref().is_some_and(|offer|
+            offer.is_ordinary_app() && offer.accepted && offer.matches_app_install(name, title, Some(request))));
+        if !approved {
+            self.send_json(json!({"t":"installed", "name":name, "request":request, "ok":false, "error":"app install approval is required"}));
+            return;
+        }
+        self.abort_bundle_install("replaced by another install", true);
+        self.abort_overlay_install();
+        self.install = None;
+        self.status = format!("Installing {}…", spec.title);
+        self.activity = Activity::Building;
+        if let Some(offer) = self.staged_offer.as_mut().filter(|o| o.matches_app_install(&spec.name, &spec.title, Some(&spec.request))) {
+            offer.state = "installing".into(); offer.pct = 20; offer.persist(); self.offer_pub = Some(offer.compact_setting());
+        }
+        self.bundle_install = Some(bundle_install::Transfer::new(spec.clone(), Instant::now()));
+        self.send_json(json!({"t":"install_progress", "name":spec.name, "request":spec.request, "offset":0, "stream":true}));
+    }
+
+    fn write_bundle_chunk(&mut self, offset: u64, data: &[u8]) {
+        let Some(mut transfer) = self.bundle_install.take() else { return };
+        let mut backend = RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook };
+        let result = if let Ok(offset) = u32::try_from(offset) {
+            transfer.push(offset, data, Instant::now(), &mut backend)
+        } else { transfer.abort(&mut backend); Err("invalid bundle offset".into()) };
+        match result {
+            Ok(next) => {
+                self.send_json(json!({"t":"install_progress", "name":transfer.spec.name, "request":transfer.spec.request, "offset":next, "stream":true}));
+                self.bundle_install = Some(transfer);
+            }
+            Err(error) => self.bundle_install_result(transfer.spec, Err(error)),
+        }
+    }
+
+    fn finish_bundle_install(&mut self, v: &Value) {
+        if v["encoding"] != "vbdl1" { return; }
+        // A delayed/stale completion cannot finish another request or a legacy transfer.
+        if !self.bundle_install.as_ref().is_some_and(|i| i.spec.matches(v["name"].as_str().unwrap_or(""), v["request"].as_str().unwrap_or(""))) { return; }
+        let transfer = self.bundle_install.take().unwrap();
+        let mut backend = RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook };
+        match transfer.finish(Instant::now(), &mut backend) {
+            Ok(spec) => self.bundle_install_result(spec, Ok(())),
+            Err((spec, error)) => self.bundle_install_result(spec, Err(error)),
+        }
+    }
+
+    fn abort_bundle_install(&mut self, error: &str, notify: bool) {
+        if let Some(mut transfer) = self.bundle_install.take() {
+            self.activity = Activity::Listening;
+            transfer.abort(&mut RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook });
+            if notify { self.bundle_install_result(transfer.spec, Err(error.into())); }
+        }
+    }
+
+    fn poll_bundle_install(&mut self, now: Instant) {
+        if self.bundle_install.as_ref().is_some_and(|i| i.expired(now)) {
+            self.abort_bundle_install("bundle transfer timed out", true);
+        } else if let Some(transfer) = self.bundle_install.as_mut() {
+            if let Some(offset) = transfer.progress_retry(now) {
+                println!("agent: retry bundle progress {} at {offset}", transfer.spec.name);
+                let packet = json!({"t":"install_progress", "name":transfer.spec.name,
+                    "request":transfer.spec.request, "offset":offset, "stream":true, "retry":true});
+                // The direct path may still look open during a handoff. Use
+                // the existing dual-path control send for this bounded retry.
+                self.send_json_sure(packet);
+            }
+        }
+    }
+
+    fn bundle_install_result(&mut self, spec: bundle_install::Spec, result: Result<(), String>) {
+        let ok = result.is_ok();
+        let error = result.err().unwrap_or_default();
+        self.status = if ok { format!("{} is installed", spec.title) } else { format!("Could not install {}", spec.title) };
+        self.activity = Activity::Listening;
+        if ok {
+            violet::faceplate::feel::haptic("success");
+            self.built = Some((spec.name.clone(), spec.title.clone()));
+        }
+        self.send_json_sure(json!({"t":"installed", "name":spec.name, "request":spec.request, "ok":ok, "error":error,
+            "restart":false, "stream":true, "bytes":spec.size, "sha256":spec.sha256}));
+        if ok { self.poll_twin(true); }
+        if let Some(offer) = self.staged_offer.clone().filter(|o| o.matches_app_install(&spec.name, &spec.title, Some(&spec.request))) {
+            if ok {
+                self.send_json(json!({"t":"offer_status", "offer_id":offer.offer_id, "state":"installed", "pct":100}));
+                self.clear_staged_offer();
+            } else if let Some(current) = self.staged_offer.as_mut() {
+                current.state = "failed".into(); current.pct = 0; current.summary = error; current.persist();
+                self.offer_pub = Some(current.compact_setting());
+            }
+        }
+    }
+
     fn finish_install(&mut self) {
         let Some(i) = self.install.take() else { return };
-        let staged = "/apps/.agent-install";
+        let staged = self.install_stage_path.clone();
         println!("agent: install {}: {} bytes arrived in {} ms over the {}", i.name, i.size, i.started.elapsed().as_millis(), if self.direct_up.is_some() { "direct path" } else { "relay" });
         let data = if i.deflate {
-            miniz_oxide::inflate::decompress_to_vec_with_limit(&i.data, 8 << 20).unwrap_or_default()
+            // Bound decompression of support packages before checking their digest.
+            miniz_oxide::inflate::decompress_to_vec_with_limit(&i.data, 16 << 20).unwrap_or_default()
         } else {
-            i.data.clone()
+            i.data
         };
         let digest = secure::hex(&secure::sha256(&[&data]));
-        // Compressed programs are kept compressed ("VZ1", the length, the DEFLATE):
-        // the Open Runtime runs the program and stores half the bytes.
-        let package = data.starts_with(b"VGZ1");
-        let stored = if i.deflate && !package {
-            let mut v = b"VZ1\0".to_vec();
-            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            v.extend_from_slice(&i.data);
-            v
-        } else {
-            data.clone()
-        };
         let r = if data.len() != i.bytes || digest != i.sha256 {
             format!("error the program arrived damaged ({} of {} bytes)", data.len(), i.bytes)
-        } else if let Err(e) = std::fs::write(staged, &stored) {
-            let _ = std::fs::remove_file(staged);
+        } else if !data.starts_with(b"VGZ1") {
+            String::from("error expected a support package")
+        } else if let Err(e) = std::fs::write(&staged, &data) {
+            let _ = std::fs::remove_file(&staged);
             format!("error {e}")
         } else {
-            let result = violet::sys(&format!("install {} {}", i.name, i.title));
-            let _ = std::fs::remove_file(staged);
+            let result = (self.sys_hook)(&format!("install {} {}", i.name, i.title));
+            let _ = std::fs::remove_file(&staged);
             result
         };
         let ok = r.starts_with("ok");
@@ -1341,10 +1560,7 @@ impl Agent {
         let restart = ok && r.contains("after-restart");
         if restart {
             self.status = format!("{} is installed: restart the phone to use it", i.title);
-        } else if ok && package {
-            self.status = format!("{} is installed", i.title);
         } else if ok {
-            self.built = Some((i.name.clone(), i.title.clone()));
             self.status = format!("{} is installed", i.title);
         } else {
             self.status = format!("Could not install {}", i.title);
@@ -1429,7 +1645,7 @@ impl Agent {
     /// True while a live voice session needs CPU/network continuity (including while muted
     /// inside an active session or while awaiting initial handshake after tapping Talk).
     pub(crate) fn voice_session_active(&self) -> bool {
-        (self.home_session || !self.muted || self.speaking)
+        self.phone_voice_phase() != "idle" || (self.home_session || !self.muted || self.speaking)
             && (self.session.is_some() || self.pending_mic_since.is_some())
     }
 
@@ -1470,6 +1686,9 @@ impl Agent {
     /// End the active live voice session completely: clear state, stop speaker and mic capture,
     /// optionally notify the paired Mac, and release any wake lock immediately.
     pub(crate) fn end_voice_session(&mut self, tell_mac: bool) {
+        self.said.clear();
+        self.held_audio = None;
+        self.mac_hold.clear();
         self.home_session = false;
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
@@ -1512,9 +1731,40 @@ impl Agent {
         self.dirty = true;
     }
 
+    // Keep held audio local until release. Reuse the paired Mac's ordinary
+    // 16 kHz voice stream and silence frames so its selected model answers.
+    fn mac_hold_input(&mut self, value: &str) {
+        use violet::voice_hold::Action;
+        match self.mac_hold.read(value) {
+            Some(Action::Begin(_)) if self.session.is_some() && self.composer.dictation.is_none() => {
+                self.handle_agent_cmd(if self.speaking { "barge" } else { "talk" });
+                self.held_audio = Some(Vec::new());
+            }
+            Some(Action::Send) => {
+                let Some(audio) = self.held_audio.take() else { return };
+                if audio.len() < 3200 || self.session.is_none() {
+                    self.end_voice_session(true);
+                    return;
+                }
+                for packet in audio.chunks(8192) {
+                    self.send(0x22, packet);
+                }
+                self.send(0x23, &32000u32.to_le_bytes());
+                self.handle_agent_cmd("mute");
+                self.home_session = false;
+                self.sync_wakelock();
+            }
+            Some(Action::Cancel) if self.held_audio.is_some() => self.end_voice_session(true),
+            _ => {}
+        }
+    }
+
     /// Handle a Home / top-band / power-key voice IPC verb (`talk`, `mute`, `barge`, `end`).
     /// Returns true when queued mic chunks should be drained.
     pub(crate) fn handle_agent_cmd(&mut self, verb: &str) -> bool {
+        if matches!(verb, "talk" | "mute" | "barge" | "end") && self.held_audio.take().is_some() {
+            self.mac_hold.clear();
+        }
         match verb {
             "talk" => {
                 self.home_session = true;
@@ -1750,9 +2000,10 @@ impl Agent {
         if self.os_install.is_some() || self.os_restart_waits() {
             return;
         }
-        let Some(offer) = self.staged_offer.as_mut().filter(|o| !matches!(o.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back")) else {
+        let Some(offer) = self.staged_offer.as_mut() else { return };
+        if matches!(offer.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back") {
             return;
-        };
+        }
         // The owner chose already, and the Mac builds it: that choice stands. (Any app in front can
         // write `agent.cmd`, and would turn a try into an install.)
         if offer.raw_kind == "os_full" && offer.accepted && offer.state == "building" {
@@ -2011,6 +2262,7 @@ impl Agent {
         }
 
         self.install = None;
+        self.abort_bundle_install("replaced by an overlay install", true);
         self.abort_overlay_install();
         let stage_path = self.overlay_stage_path.clone();
         let file = match std::fs::OpenOptions::new()
@@ -2193,6 +2445,16 @@ impl Agent {
         self.poll_twin(true);
     }
 
+    fn flush_twin_records(&mut self) {
+        // Never seal a previous session's queued bytes into a new paired session.
+        for _ in 0..4 {
+            let Some((epoch, kind, bytes)) = self.twin_worker.as_ref().and_then(|worker| worker.record()) else { break };
+            if epoch == self.phone_epoch.load(Ordering::Relaxed) && self.session.is_some() {
+                self.send(kind, &bytes);
+            }
+        }
+    }
+
     pub(crate) fn poll_twin(&mut self, force: bool) {
         if self.session.is_none() {
             return;
@@ -2275,9 +2537,14 @@ impl Agent {
 
     fn tap(&mut self, x: i32, y: i32, f:&violet::faceplate::Typography) {
         if self.sheet.is_some() { self.sheet_tap(f, x, y); return; }
-        if self.paired() { self.compose_tap(x,y,f); return; }
+        if self.shows_chat() { self.compose_tap(x,y,f); return; }
         let (lx, ly) = (x as f32 / violet::faceplate::SCALE, y as f32 / violet::faceplate::SCALE);
         match faceplate::pair_hit(self, f, lx, ly) {
+            Some(faceplate::Press::Close) if option_env!("VIOLET_CHATGPT_TRIAL")==Some("1") => {
+                self.stop_scan();
+                self.invitation=None;
+                self.change_route=true;
+            }
             Some(faceplate::Press::Close) => violet::home(),
             Some(faceplate::Press::Local) if !self.local_pending => self.pair_local(),
             Some(faceplate::Press::Foot) if !self.local_pending => {
@@ -2382,6 +2649,15 @@ fn shield_link_on() -> bool {
 /// Defaults to off for new and existing installs when unset or any value other than "on".
 fn speak_mac_replies_on() -> bool {
     violet::sys("get fp.agentSpeakMac").trim() == "on"
+}
+
+/// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): on unless turned off.
+fn auto_apps_on() -> bool {
+    app_install_preference(violet::sys)
+}
+
+fn app_install_preference(mut sys: impl FnMut(&str) -> String) -> bool {
+    sys("get fp.agentAutoApps").trim() != "off"
 }
 
 /// The catalog survives reboot and includes packages and a final free-space row.
@@ -2528,10 +2804,62 @@ fn draw_lines(c: &mut Canvas, fonts: &Fonts, a: &Agent) {
     }
 }
 
+// Voice takes precedence. Build stages tell us when to animate, never how far to fill a ring.
+fn edge_status(phase: &str, activity: Activity, building: bool) -> Option<(&'static str, violet::top::With)> {
+    use violet::top::With::{Dots, Voice};
+    match phase {
+        "speaking" => Some(("Speaking", Voice)),
+        "connecting" => Some(("Connecting", Dots)),
+        "thinking" => Some(("Thinking", Dots)),
+        "listening" if activity == Activity::Thinking => Some(("Thinking", Dots)),
+        "listening" => Some(("Listening", Voice)),
+        "idle" | "muted" if building => Some(("Building", Dots)),
+        _ => None,
+    }
+}
+
+#[test]
+fn top_edge_prioritizes_live_voice_and_never_reports_a_build_percentage() {
+    use Activity::*;
+    use violet::top::With::{Dots, Voice};
+    for (phase, activity, building, expected) in [
+        ("connecting", Listening, false, Some(("Connecting", Dots))),
+        ("listening", Listening, false, Some(("Listening", Voice))),
+        ("listening", Thinking, true, Some(("Thinking", Dots))),
+        ("speaking", Speaking, true, Some(("Speaking", Voice))),
+        ("idle", Building, true, Some(("Building", Dots))),
+        ("idle", Building, false, None),
+        ("muted", Listening, false, None),
+        ("unpaired", Speaking, true, None),
+    ] {
+        assert_eq!(edge_status(phase, activity, building), expected);
+    }
+}
+
+// Existing paired phones keep Mac on their first upgrade. New, unpaired phones
+// can sign in and use Phone immediately; an explicit Phone selection persists.
+fn start_in_phone(paired: bool, saved: Option<&str>) -> bool {
+    !paired || saved == Some("phone")
+}
+
+#[test]
+fn startup_route_preserves_paired_macs_and_explicit_phone_choice() {
+    for saved in [None, Some("mac"), Some("phone"), Some("old-value")] {
+        assert!(start_in_phone(false, saved));
+        assert_eq!(start_in_phone(true, saved), saved == Some("phone"));
+    }
+}
+
 fn main() {
+    let model_owner = match llm::Owner::acquire() {
+        Ok(owner) => owner,
+        Err(e) => { println!("agent: private model listener unavailable: {e}"); return; }
+    };
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
     let fonts = Fonts::load();
+    let fresh = matches!(std::fs::metadata(SAVED), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+    let saved = Saved::load();
     let typography = violet::faceplate::Typography::load();
     let (tx, rx) = mpsc::channel::<Msg>();
     {
@@ -2552,10 +2880,13 @@ fn main() {
     let (speech_tx, speech_rx) = mpsc::channel();
     let (played_tx, played_rx) = mpsc::channel();
     let playing = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    #[cfg(feature = "speaker-aec")]
+    let mut cancel = voice::echo::Cancel::default();
     let play_log = Arc::new(voice::PlayLog::default());
     let mut route = voice::Route::parse(&violet::sys("status")).unwrap_or(voice::Route::Speaker(15));
     let mut route_read = Instant::now();
-    voice::speaker(speech_rx, played_tx, playing.clone(), play_log.clone());
+    let timeline = Arc::new(std::sync::Mutex::new(voice::Timeline::default()));
+    voice::speaker(speech_rx, played_tx, playing.clone(), play_log.clone(), timeline.clone());
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -2584,12 +2915,12 @@ fn main() {
         "off" => Vec::new(),
         s => vec![s.to_string()],
     };
-    let saved = Saved::load();
     let me = Identity::from_seed(saved.seed);
     println!("agent: key {} relay {relay}", &secure::hex(&me.public())[..16]);
     let status = violet::sys("status");
     let status = violet::fields(&status);
-    let mut a = Agent {
+    let create = |saved: Saved| Agent {
+        phone: None, change_route: false,
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
         models: models::ModelPicker::new(),
@@ -2603,11 +2934,12 @@ fn main() {
         shield_on: false,
         shield_checked: None,
         speak_mac_replies: speak_mac_replies_on(),
+        auto_apps: auto_apps_on(),
         speech_origin_mac: false,
-        me,
+        me: Identity::from_seed(saved.seed),
         saved,
         using: relay.clone(),
-        relay,
+        relay: relay.clone(),
         relay_set,
         invitation: None,
         scanning: None,
@@ -2620,7 +2952,7 @@ fn main() {
         direct_up: None,
         direct_next: None,
         direct_fails: 0,
-        stun,
+        stun: stun.clone(),
         generation: 0,
         link: None,
         room: [0; 16],
@@ -2644,22 +2976,29 @@ fn main() {
         os_looked: None,
         os_files: os_install::Files::phone(),
         started: Instant::now(),
+        said: Default::default(),
         partial: None,
         install: None,
+        bundle_install: None,
+        bundle_stage_path: "/data/agent.bundle-chunk".into(),
         overlay_install: None,
         twin: twin::TwinEngine::new(),
+        twin_worker: None,
         overlay_enroll_poll: None,
         overlay_stage_path: OVERLAY_STAGE_PATH.into(),
+        install_stage_path: "/apps/.agent-install".into(),
         sys_hook: Box::new(|cmd| violet::sys(cmd)),
         python_requested: None,
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
         glass: glass::Broker::default(),
         built: None,
-        listening,
+        listening: listening.clone(),
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
         muted: true,
         home_session: false,
+        mac_hold: Default::default(),
+        held_audio: None,
         pending_mic_wake: false,
         pending_mic_since: None,
         wakelock_held: false,
@@ -2668,9 +3007,9 @@ fn main() {
         pending_send: None,
         // Started behind Home at boot when paired, so not necessarily in front.
         focused: status.get("focused").map_or(true, |v| v == "1"),
-        speech: speech_tx,
+        speech: speech_tx.clone(),
         speaking: false,
-        tx,
+        tx: tx.clone(),
         shots: Default::default(),
         phone_epoch: Default::default(),
         dirty: true,
@@ -2680,6 +3019,21 @@ fn main() {
         silence: 0,
         since: Instant::now(),
     };
+    let mut a = create(saved.clone());
+    let enabled = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
+    let mut local = enabled.then(|| {
+        let mut view = Box::new(create(saved));
+        view.phone = Some(Box::new(standalone::Phone::new(view.paired())));
+        view.models.phone_menu();
+        view.refresh_phone();
+        view
+    });
+    if enabled { a.models.offer_phone(); }
+    // An old pairing is not a live connection. Prefer the owner's last route.
+    let saved_route = std::fs::read_to_string("/data/agent.route").ok();
+    let mut on_phone = enabled && start_in_phone(a.paired(), saved_route.as_deref());
+    let mut setup = onboarding::Setup::start(fresh,enabled,&a,local.as_deref());
+    if on_phone { a.focused=false; }
     if let Some(pairing) = a.saved.screenshot_pairing() {
         let (chat, lines) = chat::Chat::load(chat::PATH, &pairing);
         a.chat = chat;
@@ -2702,13 +3056,9 @@ fn main() {
     if a.paired() {
         a.builds = builds::Builds::resume(&violet::sys(&format!("get {}", violet::faceplate::building::KEY)));
     }
-    a.receive_handoff();
     let mut touch_start=None;
-    a.connect();
-    {
-        let (submit, cancel) = (a.tx.clone(), a.tx.clone());
-        llm::serve(move |r| submit.send(Msg::Llm(r)).is_ok(), move |id| { let _ = cancel.send(Msg::LlmCancel(id)); });
-    }
+    let mut server = None;
+    let mut active = None;
     {
         let (submit, cancel) = (a.tx.clone(), a.tx.clone());
         glass::serve(
@@ -2728,6 +3078,8 @@ fn main() {
     host_phase(&mut a);
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
+    #[cfg(feature="phone-live")]
+    let mut warmed = false;
     let mut last_home_ipc = Instant::now() - Duration::from_secs(1);
     let mut last_voice_pub = Instant::now() - Duration::from_secs(1);
     let mut last_voice_active = false;
@@ -2737,6 +3089,8 @@ fn main() {
     let mut last_voice_command_token = String::new();
     let mut last_voice_muted = true;
     let mut last_voice_connecting = false;
+    let mut last_edge = None;
+    let mut shown_words = 0;
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
     let mut last_home_build: Option<String> = None;
@@ -2748,6 +3102,31 @@ fn main() {
     let mut wait = Duration::from_millis(20);
     let mut touched = false;
     loop {
+        if active != Some(on_phone) {
+            touch_start = None;
+            drop(server.take());
+            if let Some(view)=local.as_deref_mut(){view.phone.as_mut().unwrap().close();}
+            let paired = a.paired();
+            let view = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+            view.change_route = false;
+            view.dirty = true;
+            view.models.open = false;
+            if enabled {
+                violet::sys(if on_phone { "set agent.mode text" } else { "set agent.mode mac" });
+                violet::sys(if on_phone { "set agent.voice text" } else { "set agent.voice live" });
+                violet::sys("set agent.hold -");
+            }
+            match standalone::Service::start(view, &model_owner) {
+                Ok(service) => server = Some(service),
+                Err(e) => { println!("agent: model service unavailable: {e}"); return; }
+            }
+            if on_phone { view.set_phone_paired(paired); view.phone_handoff(); }
+            else {
+                view.receive_handoff();
+                if view.link.is_none() && view.session.is_none() { view.connect(); }
+            }
+            active = Some(on_phone);
+        }
         let mut first = match rx.recv_timeout(wait) {
             Ok(m) => Some(m),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -2757,6 +3136,27 @@ fn main() {
         while let Some(msg) = first.take().or_else(|| if handled < 64 { rx.try_recv().ok() } else { None }) {
             handled += 1;
             match msg {
+                Msg::Ui(e) if setup.active() && e.kind != violet::device::LIFECYCLE => {
+                    let view = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+                    if view.focused { setup.event(view,&e); touched=true; }
+                }
+                Msg::Ui(e) if on_phone => {
+                    let view = local.as_deref_mut().unwrap();
+                    if e.focus_gained() {
+                        violet::faceplate::refresh();
+                        agent_focus_gained(view);
+                        view.phone_handoff();
+                    } else if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
+                        #[cfg(feature = "phone-voice")]
+                        view.phone_focus_lost();
+                        setup.blur(view);
+                        view.focused = false;
+                        view.let_go();
+                        touch_start = None;
+                    } else if view.focused && !view.phone_overlay_event(&e) {
+                        chat_input(view,&e,&typography,&mut touch_start,&mut touched);
+                    }
+                }
                 Msg::Ui(e) if e.focus_gained() => {
                     violet::faceplate::refresh();
                     // Home's compact voice surface and this full Agent screen share one
@@ -2772,24 +3172,11 @@ fn main() {
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                     touch_start=None;
+                    setup.blur(&mut a);
                     agent_focus_lost(&mut a);
                 }
-                Msg::Ui(e) if a.emoji_touch(&e) => { touched = true; touch_start = None; }
-                Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => { touched = true; touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, &typography); }
-                Msg::Ui(e) if e.kind == violet::device::TOUCH_MOVE => {
-                    touched = true;
-                    if touch_start.is_some_and(|(x,y): (i32,i32)|(x-e.x).abs().max((y-e.y).abs())>violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)){touch_start=None}
-                    a.touch_move(e.x, e.y, e.t_us);
-                }
-                Msg::Ui(e) if e.kind == violet::device::TOUCH_UP => {
-                    touched = true;
-                    // a touch the conversation took for a scroll presses nothing
-                    let taken = a.touch_up(e.t_us);
-                    if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)) && !taken {a.tap(e.x,e.y,&typography)}
-                }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
-                Msg::Ui(e) if a.paired() && a.composer.typing && violet::keyboard::from_event(&e).is_some() => a.typed_key(violet::keyboard::from_event(&e).unwrap()),
-                Msg::Ui(_) => {}
+                Msg::Ui(e) => chat_input(&mut a,&e,&typography,&mut touch_start,&mut touched),
                 Msg::Net(gen, e) if gen == a.generation => a.on_net(e),
                 Msg::Net(..) => {}
                 Msg::Direct(gen, e) if gen == a.direct_gen => a.on_direct(e),
@@ -2850,7 +3237,16 @@ fn main() {
         }
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
-                voice::Mic::Samples(pcm, peak, at) => {
+                voice::Mic::Samples(pcm, peak, at, paired) => {
+                    if let Some(audio) = a.held_audio.as_mut() {
+                        if audio.len() + pcm.len()/2 > 20 * 16000 {
+                            a.end_voice_session(true);
+                        } else {
+                            audio.extend(voice::mulaw(&pcm));
+                            mic_glow_level = (peak as f32 / 4800.).clamp(0., 1.);
+                        }
+                        continue;
+                    }
                     if let Some(d)=&a.composer.dictation {
                         if d.ready && a.focused && a.session.is_some(){
                             a.level=(peak as f32/4800.).clamp(0.,1.);a.dirty=true;
@@ -2859,7 +3255,28 @@ fn main() {
                         continue
                     }
                     if a.session.is_some() && a.listening.load(Ordering::Relaxed) {
-                        match a.gate.feed(pcm, peak, play_log.level_at(at), route, at) {
+                        #[cfg(not(feature = "speaker-aec"))]
+                        let gated = {
+                            let _ = paired;
+                            a.gate.feed(pcm, peak, play_log.level_at(at), route, at)
+                        };
+                        #[cfg(feature = "speaker-aec")]
+                        let (peak, gated) = {
+                            let mut pcm = pcm;
+                            let peak = if matches!(route, voice::Route::Speaker(_)) {
+                                cancel.process(&paired, at, &mut pcm)
+                            } else { peak };
+                            // During direct playback let Mac VAD hear quiet interruptions.
+                            // Account for buffered samples once so the clock stays continuous.
+                            let gated = if a.speaking && a.direct_up.is_some() {
+                                a.silence += a.gate.flush_buffers_samples();
+                                voice::Gated::Audio(vec![pcm])
+                            } else {
+                                a.gate.feed(pcm, peak, 0, voice::Route::Headphones, at)
+                            };
+                            (peak, gated)
+                        };
+                        match gated {
                             voice::Gated::Audio(chunks) => {
                                 mic_glow_level = (peak as f32 / 4800.0).clamp(0.0, 1.0);
                                 if a.silence > 0 {
@@ -2907,6 +3324,26 @@ fn main() {
             }
         }
         if a.composer.dictation.as_ref().is_some_and(|d|d.began.elapsed()>Duration::from_secs(95)){a.cancel_dictation();a.composer.message="Dictation timed out".into();a.dirty=true;}
+        if let Some(view) = local.as_deref_mut() {
+            if on_phone {
+                view.poll_phone();
+                view.sync_wakelock();
+                view.tick_keys(Instant::now());
+            }
+            if (on_phone && view.change_route) || (!on_phone && a.change_route) {
+                let (from,to) = if on_phone { (&mut *view,&mut a) } else { (&mut a,&mut *view) };
+                if from.held_audio.is_some() { from.end_voice_session(true); }
+                from.change_route = false;
+                from.let_go();
+                to.focused = from.focused;
+                from.focused = false;
+                // Each route already owns its composer, attachments and chat.
+                // Changing routes must not move or overwrite an unsent draft.
+                on_phone = !on_phone;
+                let _ = std::fs::write("/data/agent.route", if on_phone { "phone" } else { "mac" });
+                continue;
+            }
+        }
         a.poll_chat_models(Instant::now());
         a.flush_pending_send();
         a.check_pending_mic_timeout(Instant::now());
@@ -2914,6 +3351,7 @@ fn main() {
         a.sync_wakelock();
         a.poll_shield();
         a.poll_overlay_enroll();
+        a.poll_bundle_install(Instant::now());
         a.poll_os(Instant::now());
         a.poll_twin(false);
         if a.session.is_none() {
@@ -2933,7 +3371,14 @@ fn main() {
         }
         if last_home_ipc.elapsed() >= Duration::from_millis(100) {
             last_home_ipc = Instant::now();
-            a.receive_send();
+            #[cfg(feature="phone-live")]
+            if !warmed && enabled && violet::sys("front home-ready").trim()=="ok ready" {
+                if let Some(phone)=local.as_deref_mut().and_then(|view|view.phone.as_deref_mut()) {
+                    phone.warm_on_home();
+                    warmed=true;
+                }
+            }
+            if !on_phone { a.receive_send(); }
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();
             if !cmd_s.is_empty() && cmd_s != last_cmd && !cmd_s.starts_with("error") {
@@ -2942,12 +3387,34 @@ fn main() {
                     if matches!(verb, "talk" | "mute" | "barge" | "end") {
                         voice_command_token = token.to_string();
                     }
-                    if a.handle_agent_cmd(verb) {
+                    #[cfg(feature = "phone-voice")]
+                    if on_phone {
+                        #[cfg(feature="phone-live")]
+                        local.as_deref_mut().unwrap().phone_live_command(verb);
+                        #[cfg(not(feature="phone-live"))]
+                        if matches!(verb,"end"|"mute"|"barge"){local.as_deref_mut().unwrap().cancel_phone_mic();}
+                    }
+                    if !on_phone && a.handle_agent_cmd(verb) {
                         while mic_rx.try_recv().is_ok() {}
                     }
                 }
             }
-            let phase = if !a.paired() {
+            let hold = violet::sys("get agent.hold");
+            if !on_phone {
+                a.mac_hold_input(hold.trim());
+            } else {
+                #[cfg(feature = "phone-voice")]
+                local.as_deref_mut().unwrap().phone_hold_input(hold.trim());
+            }
+            let phone_phase = local.as_deref().map_or("idle", |v|v.phone_voice_phase());
+            let phone_ready = local.as_deref().is_some_and(|v|v.phone_voice_ready());
+            if on_phone && cfg!(feature="phone-voice") {
+                let voice_mode = if phone_ready { if cfg!(feature="phone-live"){"phone-live"}else{"ptt"} } else { "text" };
+                if violet::sys("get agent.voice").trim() != voice_mode {
+                    violet::sys(&format!("set agent.voice {voice_mode}"));
+                }
+            }
+            let phase = if on_phone { phone_phase } else if !a.paired() {
                 "unpaired"
             } else if !a.home_session && a.muted && !a.speaking {
                 "idle"
@@ -2960,6 +3427,40 @@ fn main() {
             } else {
                 "listening"
             };
+            let building = a.session.is_some() && (a.builds.building(Instant::now())
+                || (a.builds.unknown() && a.activity == Activity::Building));
+            let live = if on_phone { phone_phase != "idle" } else { a.header_voice_active() };
+            if live {
+                for (key, action) in violet::top::answers() {
+                    if key == "agent" && action == "end" {
+                        #[cfg(feature = "phone-voice")]
+                        if on_phone { local.as_deref_mut().unwrap().cancel_phone_mic(); }
+                        if !on_phone { a.handle_agent_cmd("end"); }
+                    }
+                }
+            }
+            let focused = if on_phone { local.as_deref().unwrap().focused } else { a.focused };
+            let caption = if on_phone && !focused && phase == "speaking" {
+                local.as_deref().unwrap().phone_caption()
+            } else if !on_phone && live && phase == "speaking" {
+                a.said.step(&timeline.lock().unwrap(), Instant::now());
+                a.said.told()
+            } else { (String::new(), 0) };
+            if caption.1 != shown_words {
+                shown_words = caption.1;
+                a.dirty = true;
+            }
+            let edge = edge_status(phase, a.activity, building).map(|(word, sign)| {
+                let say = violet::top::Say::word(word, sign).opens("/apps/agent").talks(live);
+                if !focused && caption.1 > 0 { say.says(&caption.0, caption.1) } else { say }
+            });
+            if edge != last_edge {
+                let ok = match &edge {
+                    Some(say) => violet::top::say("agent", say),
+                    None => violet::sys("top say agent") == "ok",
+                };
+                if ok { last_edge = edge; }
+            }
             let out_peak = playing.load(Ordering::Relaxed).min(32767) as f32;
             let out_norm = (out_peak / 7500.0).clamp(0.0, 1.0);
             let active_lvl = if phase == "speaking" {
@@ -2970,10 +3471,10 @@ fn main() {
                 0.0
             };
             let lvl = (((active_lvl * 100.0).clamp(0.0, 100.0)) as u32 / 10) * 10;
-            let ui_pub = format!("{}|{}|{}", if a.paired() { 1 } else { 0 }, phase, lvl);
+            let ui_pub = format!("{}|{}|{}", if if on_phone { phone_ready } else { a.paired() } { 1 } else { 0 }, phase, lvl);
             // the island in the band (round 22): its version, its tone and whether the agent
             // thinks; Display draws it from these (runtime/open/trusted_ui.rs `island_word`)
-            let isle = island_word(a.activity == Activity::Thinking, a.paired());
+            let isle = island_word(if on_phone { phase == "thinking" } else { a.activity == Activity::Thinking }, if on_phone { phone_ready } else { a.paired() });
             if isle != last_isle {
                 last_isle = isle.clone();
                 let _ = violet::sys(&format!("set agent.isle {isle}"));
@@ -2988,9 +3489,10 @@ fn main() {
                 last_ui_pub = ui_pub.clone();
                 let _ = violet::sys(&format!("set agent.ui {ui_pub}"));
             }
-            let raw_line = a.partial.as_deref()
-                .or_else(|| a.lines.last().map(|l| l.1.as_str()))
-                .unwrap_or(a.status.as_str());
+            let line_view = if on_phone { local.as_deref().unwrap() } else { &a };
+            let raw_line = line_view.partial.as_deref()
+                .or_else(|| line_view.lines.last().map(|l| l.1.as_str()))
+                .unwrap_or(line_view.status.as_str());
             let clean_line: String = raw_line
                 .replace(['\n', '\r'], " ")
                 .trim()
@@ -3015,23 +3517,27 @@ fn main() {
         // os/agent.js feeds its edge: at 80 ms the light running out along the edge went in
         // stair-steps of 26 px, display-agent-18; Display's 40 ms attack follows each).
         if !a.emulator || a.paired() {
-            let voice_active = a.header_voice_active();
+            let phone_phase=local.as_deref().map_or("idle", |v|v.phone_voice_phase());
+            let voice_active = if on_phone { phone_phase != "idle" } else { a.header_voice_active() };
+            let muted = !on_phone && a.muted;
             let interval = if voice_active { VOICE_LEVEL_EVERY } else { Duration::from_millis(500) };
-            let connecting = voice_active && a.session.is_none();
-            if voice_active != last_voice_active || a.muted != last_voice_muted
+            let connecting = !on_phone && voice_active && a.session.is_none();
+            if voice_active != last_voice_active || muted != last_voice_muted
                 || connecting != last_voice_connecting || voice_command_token != last_voice_command_token
                 || (voice_active && last_voice_pub.elapsed() >= interval) {
                 last_voice_active = voice_active;
-                last_voice_muted = a.muted;
+                last_voice_muted = muted;
                 last_voice_connecting = connecting;
                 last_voice_command_token = voice_command_token.clone();
                 last_voice_pub = Instant::now();
                 let out_peak = playing.load(Ordering::Relaxed).min(32767) as f32;
                 let out_u8 = if voice_active { ((out_peak / 7500.0).clamp(0.0, 1.0) * 255.0) as u8 } else { 0 };
-                let in_u8 = if voice_active && !a.muted { (mic_glow_level.clamp(0.0, 1.0) * 255.0) as u8 } else { 0 };
-                let _ = violet::sys(&format!("voice {} {} {} {} {} {}", voice_active as u8, a.muted as u8, out_u8, in_u8, voice_command_token, connecting as u8));
+                let in_u8 = if voice_active && !muted { (mic_glow_level.clamp(0.0, 1.0) * 255.0) as u8 } else { 0 };
+                let _ = violet::sys(&format!("voice {} {} {} {} {} {}", voice_active as u8, muted as u8, out_u8, in_u8, voice_command_token, connecting as u8));
             }
         }
+        // Voice IPC and its acknowledgement above run before bounded Twin output.
+        a.flush_twin_records();
         if a.session.is_none() {
             a.locomo.set_available(false);
         }
@@ -3065,15 +3571,17 @@ fn main() {
         // while the relay was being reached, "agent: movement 537 frames in 16289 ms, gap avg
         // 30.4"; now only the parts that move are drawn and presented, the rest once: there,
         // and for the ring where the answer will stand while the agent thinks)
+        let a = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+        setup.tick(a);
         a.step_sheet();
         let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
-        let motion = faceplate::motion(&a);
+        let motion = if setup.active() || a.phone_settings() {faceplate::Motion::Still} else {faceplate::motion(&a)};
         let moving = a.focused && (opening || motion != faceplate::Motion::Still);
         if a.focused && (opening || motion == faceplate::Motion::Whole) {
             a.dirty = true;
         }
         // the live grain of the orange key steps on eight times a second
-        if a.focused && a.paired() && a.composer.grain_due() {
+        if a.focused && !a.phone_settings() && a.shows_chat() && a.composer.grain_due() {
             a.dirty = true;
         }
         // a notice goes when its time is up and it is back in the island
@@ -3092,7 +3600,7 @@ fn main() {
                 last_draw = Instant::now();
                 // only the parts that move, over the last whole frame the surface still holds;
                 // the screen whole when there is news (or the parts cannot be drawn alone)
-                let parts = if draw == Draw::Parts { faceplate::parts(&a, &mut c, &typography, last_draw) } else { None };
+                let parts = if draw == Draw::Parts && !a.phone_overlay() { faceplate::parts(&a, &mut c, &typography, last_draw) } else { None };
                 match parts {
                     Some(rects) => {
                         for r in rects {
@@ -3101,8 +3609,12 @@ fn main() {
                     }
                     None => {
                         a.dirty = false;
-                        faceplate::frame(&a, &mut c, &typography, &fonts);
+                        if setup.active() {setup.draw(a,&mut c,&fonts);} else {
+                        if !a.phone_settings() { faceplate::frame(&a, &mut c, &typography, &fonts); }
+                        a.draw_phone_overlay(&mut c,&fonts);
+                        }
                         screen.show_all(&c);
+                        if a.phone.is_some() { standalone::timing::submitted(); }
                     }
                 }
                 // still moving: the next frame of the grid is asked for at once, not after the
@@ -3156,6 +3668,27 @@ fn frame_wanted(moving: bool, since: Duration) -> bool {
     moving || since >= NEWS_EVERY
 }
 
+fn chat_input(a:&mut Agent,e:&violet::Event,typography:&violet::faceplate::Typography,touch_start:&mut Option<(i32,i32)>,touched:&mut bool) {
+    match e {
+                _ if a.emoji_touch(e) => { *touched = true; *touch_start = None; }
+                _ if e.kind == violet::device::TOUCH_DOWN => { *touched = true; *touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, typography); }
+                _ if e.kind == violet::device::TOUCH_MOVE => {
+                    *touched = true;
+                    if touch_start.is_some_and(|(x,y): (i32,i32)|(x-e.x).abs().max((y-e.y).abs())>violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)){*touch_start=None}
+                    a.touch_move(e.x, e.y, e.t_us);
+                }
+                _ if e.kind == violet::device::TOUCH_UP => {
+                    *touched = true;
+                    // a touch the conversation took for a scroll presses nothing
+                    #[cfg(feature = "phone-voice")]
+                    a.release_phone_mic();
+                    let taken = a.touch_up(e.t_us);
+                    if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)) && !taken {a.tap(e.x,e.y,typography)}
+                }
+        _ if a.shows_chat() && a.composer.typing => if let Some(key)=violet::keyboard::from_event(e){a.typed_key(key)},
+        _ => {}
+    }
+}
 fn agent_focus_gained(a: &mut Agent) {
     a.focused = true;
     a.dirty = true;
@@ -3263,6 +3796,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stalled_bundle_progress_is_reannounced_for_the_exact_request() {
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        let now = Instant::now();
+        let spec = super::bundle_install::Spec::checked("game", "Game", "req-1", 64, 64, &"0".repeat(64)).unwrap();
+        a.bundle_install = Some(super::bundle_install::Transfer::new(spec, now));
+        a.poll_bundle_install(now);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+        a.poll_bundle_install(now + super::bundle_install::PROGRESS_RETRY);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![serde_json::json!({
+            "t":"install_progress", "name":"game", "request":"req-1", "offset":0, "stream":true, "retry":true
+        })]);
+        a.poll_bundle_install(now + super::bundle_install::PROGRESS_RETRY);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+    }
+
+    #[test]
     fn opening_agent_preserves_the_live_home_voice_session() {
         let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
         a.focused = false;
@@ -3290,6 +3839,24 @@ pub(crate) mod tests {
         assert!(a.wakelock_held);
         assert!(drain_json(&rx, &mut mac_s).is_empty(), "focus_gained must not send mic end or reconnect");
         assert_eq!(*locks.lock().unwrap(), vec![true]);
+    }
+
+    #[test]
+    fn side_hold_sends_once_on_release_and_discards_on_cancel() {
+        let (mut a, rx, mut mac, _, _, _) = connected_agent();
+        for (token, release) in [("power-1", "cancel"), ("power-2", "send")] {
+            a.mac_hold_input(&format!("{token}:down"));
+            assert!(a.listening.load(Ordering::Relaxed));
+            a.held_audio.as_mut().unwrap().resize(8000, 17);
+            a.mac_hold_input(&format!("{token}:down"));
+            assert_eq!(a.held_audio.as_ref().unwrap().len(), 8000);
+            let done = format!("{token}:{release}");
+            a.mac_hold_input(&done);
+            a.mac_hold_input(&done);
+            assert!(!a.listening.load(Ordering::Relaxed) && !a.home_session);
+            let packets: Vec<_> = rx.try_iter().filter_map(|m| mac.open(&m)).map(|m|m[0]).collect();
+            assert_eq!(packets.iter().filter(|&&kind| kind == 0x22).count(), usize::from(release == "send"));
+        }
     }
 
     #[test]
@@ -4025,6 +4592,131 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn offers_do_not_consult_the_last_usb_touch() {
+        use serde_json::json;
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        a.sys_hook = Box::new(|cmd| {
+            assert_ne!(cmd, "usb");
+            String::from("ok\n")
+        });
+        a.on_json(json!({"t": "staged_offer", "offer_id": "app-1", "kind": "app", "target_name": "timer", "title": "Timer"}));
+        let _ = drain_json(&rx, &mut mac_s);
+        assert!(a.staged_offer.as_ref().unwrap().is_ordinary_app());
+        assert_eq!(a.offer_pub.as_deref(), Some("app|ready|0|Timer"));
+        a.handle_agent_cmd("offer_accept");
+        assert!(a.staged_offer.as_ref().unwrap().accepted);
+        assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert!(msgs.iter().any(|m| m["t"] == "accept_offer" && m["offer_id"] == "app-1"));
+
+        a.on_json(json!({"t": "staged_offer", "offer_id": "ov-ok", "kind": "os_overlay", "target_name": "home", "title": "Overlay"}));
+        let _ = drain_json(&rx, &mut mac_s);
+        a.handle_agent_cmd("offer_accept");
+        assert!(a.staged_offer.as_ref().unwrap().accepted);
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert!(msgs.iter().any(|m| m["t"] == "accept_offer" && m["offer_id"] == "ov-ok"));
+    }
+
+    #[test]
+    fn phone_refuses_standalone_apps_and_preserves_approval_for_bundles() {
+        use serde_json::json;
+        let (mut a, rx, mut mac, _, _, _) = connected_agent();
+        a.on_json(json!({"t":"install", "name":"timer", "size":64, "request":"old"}));
+        assert!(a.install.is_none());
+        assert!(drain_json(&rx, &mut mac).iter().any(|m| m["t"] == "installed" && m["ok"] == false
+            && m["request"] == "old" && m["error"] == "app bundle required"));
+
+        // autoApps OFF: Mac sends staged_offer -> phone shows approval card and waits for offer_accept.
+        let (mut b, rx2, mut mac_s2, _, _, _) = connected_agent();
+        b.on_json(json!({
+            "t": "staged_offer",
+            "offer_id": "app-off-1",
+            "kind": "app",
+            "target_name": "timer",
+            "title": "Timer"
+        }));
+        let offer = b.staged_offer.as_ref().unwrap();
+        assert_eq!((offer.state.as_str(), offer.accepted), ("ready", false));
+        assert_eq!(b.offer_pub.as_deref(), Some("app|ready|0|Timer"));
+        let msgs2 = drain_json(&rx2, &mut mac_s2);
+        assert!(msgs2.iter().any(|m| m["t"] == "offer_status" && m["offer_id"] == "app-off-1" && m["state"] == "ready"));
+        assert!(!msgs2.iter().any(|m| m["t"] == "accept_offer"), "autoApps OFF must wait for approval");
+    }
+
+    #[test]
+    fn compressed_support_package_obeys_expansion_limit() {
+        use serde_json::json;
+        let (mut a, rx, mut mac, _, _, _) = connected_agent();
+        a.sys_hook = Box::new(|_| "ok".into());
+        for len in [16 << 20, (16 << 20) + 1] {
+            let mut raw = vec![42u8; len];
+            raw[..4].copy_from_slice(b"VGZ1");
+            let wire = miniz_oxide::deflate::compress_to_vec(&raw, 1);
+            a.on_json(json!({"t":"install", "name":"python", "title":"Python", "encoding":"deflate",
+                "size":wire.len(), "bytes":len, "sha256":secure::hex(&secure::sha256(&[&raw]))}));
+            a.install.as_mut().unwrap().data = wire;
+            a.on_json(json!({"t":"install_end"}));
+            let messages = drain_json(&rx, &mut mac);
+            assert!(messages.iter().any(|m| m["t"] == "installed" && m["ok"] == (len == 16 << 20)));
+        }
+    }
+
+    #[test]
+    fn hello_auto_apps_and_live_install_prefs_follow_real_setting_changes() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let pref = Arc::new(Mutex::new(String::new()));
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        {
+            let pref = pref.clone();
+            a.sys_hook = Box::new(move |cmd| {
+                if cmd == "get fp.agentAutoApps" {
+                    pref.lock().unwrap().clone()
+                } else {
+                    String::from("ok\n")
+                }
+            });
+        }
+
+        // Unset fp.agentAutoApps -> hello advertises auto_apps=true and never auto_system=true.
+        a.auto_apps = a.read_auto_apps();
+        a.say_hello();
+        let msgs = drain_json(&rx, &mut mac_s);
+        let hello = msgs.iter().find(|m| m["t"] == "hello").expect("hello packet");
+        assert_eq!(hello["auto_apps"], json!(true));
+        assert!(hello.get("auto_system").is_none(), "automatic OS installation must not be advertised");
+
+        // Flip fp.agentAutoApps -> "off" and run real poll_shield(): emits live install_prefs(apps=false).
+        *pref.lock().unwrap() = String::from("off\n");
+        a.shield_checked = None;
+        a.poll_shield();
+        assert!(!a.auto_apps);
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert_eq!(msgs, vec![json!({"t": "install_prefs", "apps": false})]);
+
+        // Unchanged poll emits nothing.
+        a.shield_checked = None;
+        a.poll_shield();
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+
+        // hello_again re-reads fp.agentAutoApps and advertises auto_apps=false.
+        a.on_json(json!({"t": "hello_again"}));
+        let msgs = drain_json(&rx, &mut mac_s);
+        let hello2 = msgs.iter().find(|m| m["t"] == "hello").expect("hello_again packet");
+        assert_eq!(hello2["auto_apps"], json!(false));
+        assert!(hello2.get("auto_system").is_none());
+
+        // Flip fp.agentAutoApps -> "on" and run real poll_shield(): emits live install_prefs(apps=true).
+        *pref.lock().unwrap() = String::from("on\n");
+        a.shield_checked = None;
+        a.poll_shield();
+        assert!(a.auto_apps);
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert_eq!(msgs, vec![json!({"t": "install_prefs", "apps": true})]);
+    }
+
+    #[test]
     fn shield_polling_yields_to_glass_and_backs_off_on_relay() {
         use serde_json::json;
         let (mut a, _rx, _, _, _, _) = connected_agent();
@@ -4177,10 +4869,10 @@ impl StagedOffer {
             return None;
         }
         // (`raw_kind`: our own file's, see `to_json`; the Mac has only "kind")
-        let raw_kind = v["raw_kind"].as_str().or(v["kind"].as_str()).unwrap_or("app").trim().to_string();
+        let raw_kind = v["raw_kind"].as_str().or(v["kind"].as_str()).unwrap_or("").trim().to_string();
         let kind = match raw_kind.as_str() {
-            "os" | "os_overlay" | "os_full" => "os".to_string(),
-            _ => "app".to_string(),
+            "app" => "app".to_string(),
+            _ => "os".to_string(),
         };
         let target_name = v["target_name"].as_str().unwrap_or("").trim().to_string();
         let title = v["title"]
@@ -4273,9 +4965,15 @@ impl StagedOffer {
                 })
     }
 
+    /// True only for an ordinary app install offer (never OS, mixed, unknown, or restart-requiring).
+    pub(crate) fn is_ordinary_app(&self) -> bool {
+        self.raw_kind == "app" && self.kind == "app" && !self.requires_restart
+    }
+
     /// Compact ephemeral setting value `KIND|STATE|PCT|TITLE` (whitespace-free).
     pub(crate) fn compact_setting(&self) -> String {
-        setting_value(&format!("{}|{}|{}|", self.kind, self.state, self.pct.min(100)), &self.title, "")
+        let kind = if self.is_ordinary_app() { "app" } else { "os" };
+        setting_value(&format!("{kind}|{}|{}|", self.state, self.pct.min(100)), &self.title, "")
     }
 
     pub(crate) fn load_persisted() -> Option<Self> {

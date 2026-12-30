@@ -39,10 +39,7 @@ ADDR_BAR = (260, 124)
 GLASS_PILL = (568, 124)
 TOP_RIGHT_BTN = (650, 124)  # Clear (X) while editing, Reload/Stop while browsing
 BACK_BTN = (90, 1516)
-FWD_BTN = (225, 1516)
 HOME_BTN = (360, 1516)
-TABS_BTN = (495, 1516)
-MENU_BTN = (630, 1516)
 
 # Calibrated QWERTY key centers on 720x1600 touch grid
 _ROW0_X = [42, 112, 182, 254, 324, 394, 466, 536, 606, 678]
@@ -336,10 +333,6 @@ class ParsedLogSummary:
     @property
     def http_504s(self) -> list[dict]:
         return [r for r in self.agent_glass if r["status"] == 504]
-
-    @property
-    def http_5xxs(self) -> list[dict]:
-        return [r for r in self.agent_glass if r["status"] >= 500]
 
     @property
     def last_mode(self) -> str:

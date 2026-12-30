@@ -4,8 +4,8 @@
 //! phone; the ring above the text"): a black page set as ChatGPT sets a conversation. Empty, the
 //! ring over "What should we make?" in the middle, suggestions in tiles that scroll sideways,
 //! the composer at the foot ("Ask Violet", +, the microphone, the white round key). Talking, your
-//! words in a tile at the right, its words as the page's text with the ring above the newest and
-//! three small keys under it (copy, hear, again); while it thinks, "Thinking" beside the ring.
+//! words in a tile at the right, its words as the page's text with the ring above the newest;
+//! while it thinks, "Thinking" beside the ring.
 //!
 //! Measured on handoff/screens/owner-agent.json, owner-agent-typing.json, studio-agent-talk,
 //! studio-agent-thinking and studio-agent-talking. Lengths are logical points (360 × 800). The
@@ -31,16 +31,15 @@ const DIM: u32 = 0xFF99_9999;
 
 /// The composer's round keys: 44 across, 8 above its foot; +, the microphone and the white key.
 pub(super) const KEY_SIDE: f32 = 44.;
-pub(super) const PLUS_X: f32 = 16.;
-pub(super) const MIC_X: f32 = 252.;
-pub(super) const SEND_X: f32 = 300.;
-/// The composer: 8 in from the screen's sides (`.ag-deck` padding 0 8), corner 28, 12 over the
-/// bottom edge or over the keyboard; its words 14 under its top, 12 + 8 in.
 const PLATE_X: f32 = 8.;
 const PLATE_W: f32 = 344.;
-const PLATE_R: f32 = 28.;
-pub(super) const FIELD_X: f32 = 28.;
-pub(super) const FIELD_W: f32 = 304.;
+const KEY_INSET: f32 = 10.;
+const PLATE_R: f32 = KEY_SIDE / 2. + KEY_INSET;
+pub(super) const PLUS_X: f32 = PLATE_X + KEY_INSET;
+pub(super) const SEND_X: f32 = PLATE_X + PLATE_W - KEY_INSET - KEY_SIDE;
+pub(super) const MIC_X: f32 = SEND_X - KEY_SIDE - 4.;
+pub(super) const FIELD_X: f32 = PLATE_X + 22.;
+pub(super) const FIELD_W: f32 = PLATE_W - 44.;
 /// Where what scrolls begins (the band's 36 and the log's window under it).
 const LOG_TOP: f32 = 48.;
 /// The ring over the first words (`.ag-first`: min(168, 46vw), 165.6 on 360), 4 over the
@@ -56,7 +55,7 @@ const TIPS_CUT: (f32, f32) = (4., 348.);
 /// The empty conversation's window ends 60 over the composer; a conversation's words end 47
 /// over it (the log's 20 under them).
 const HELLO_FOOT: f32 = 60.;
-const TALK_FOOT: f32 = 27.;
+const TALK_FOOT: f32 = 20.;
 const TALK_PAD: f32 = 20.;
 /// The ring with an answer: 32 across, 28 in (the words' 34 less 6), the words 10 under it;
 /// "Thinking" in the second column, 10 after the ring's.
@@ -71,9 +70,6 @@ const YOU_MAX: f32 = 0.82 * 336.;
 const YOU_PAD: (f32, f32) = (12., 18.);
 const YOU_R: f32 = 22.;
 /// The three keys under the newest answer: 36 across, 2 apart, from 24; their pictures 20.
-const ACT: f32 = 36.;
-const ACTS: [&str; 3] = ["copy", "volume", "refresh"];
-const ACTS_X: f32 = 24.;
 const GAP: f32 = 24.;
 
 /// The suggestions as Studio sets them (agent.js TIP2): what to do, then a soft second line.
@@ -110,12 +106,28 @@ fn wrap(f: &Typography, style: fp::Style, text: &str, width: f32) -> Vec<String>
         let mut line = String::new();
         for word in p.split_whitespace() {
             let next = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && f.width(style, &next) > width {
-                out.push(std::mem::take(&mut line));
-                line = word.into()
-            } else {
-                line = next
+            if f.width(style, &next) <= width {
+                line = next;
+                continue;
             }
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            if f.width(style, word) <= width {
+                line.push_str(word);
+                continue;
+            }
+            // Split long URLs at glyph boundaries without changing the message.
+            let mut start = 0;
+            f.steps(style, word, |end, _| {
+                let previous = line.len();
+                line.push_str(&word[start..end]);
+                if previous > 0 && f.width(style, &line) > width {
+                    let rest = line.split_off(previous);
+                    out.push(std::mem::replace(&mut line, rest));
+                }
+                start = end;
+            });
         }
         out.push(line)
     }
@@ -125,13 +137,13 @@ fn wrap(f: &Typography, style: fp::Style, text: &str, width: f32) -> Vec<String>
 /// The composer's row of keys stands 12 + 8 over `floor` (the bottom edge, or the keyboard's
 /// top while it is up).
 pub(super) fn tool_y(floor: f32) -> f32 {
-    floor - tokens::layout::MARGIN - tokens::space::S8 - KEY_SIDE
+    floor - tokens::layout::MARGIN - KEY_INSET - KEY_SIDE
 }
 pub(super) fn field_y(tool_y: f32, rows: usize) -> f32 {
-    tool_y - tokens::space::S8 - 24. * rows.max(1) as f32
+    tool_y - 14. - 24. * rows.max(1) as f32
 }
 pub(super) fn plate_y(field_y: f32, chips: bool) -> f32 {
-    field_y - 14. - if chips { 32. } else { 0. }
+    field_y - 16. - if chips { 32. } else { 0. }
 }
 
 /// The empty conversation: the ring's top, the question's, the suggestions', and where the window
@@ -221,10 +233,12 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     edit.first_drawn.set(None);
     let up = edit.keyboard_at(now);
     let rows = edit.field_rows(f);
-    let top = edit.plate_y(rows.len());
+    let top = if a.phone_overlay() { crate::standalone::TRAY_TOP as f32 / fp::SCALE } else { edit.plate_y(rows.len()) };
     let tools_y = edit.tool_y();
     let field_y = edit.field_y(rows.len());
-    if !has_talk(a) {
+    if live_caption(a, cv, f, now, top) {
+        // Keep the normal controls below the caption.
+    } else if !has_talk(a) {
         let h = hello(top);
         let window = (0., LOG_TOP, tokens::device::HANDSET.width, (h.foot - LOG_TOP).max(0.));
         cv.set_clip(fp::bounds(window.0, window.1, window.2, window.3));
@@ -258,10 +272,12 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
         cv.reset_clip();
     } else {
         edit.first_ring.borrow_mut().hide();
-        draw_log(a, cv, f, top, now);
+        draw_log(a, cv, f, if a.offline_switch() { top - 56. } else { top }, now);
     }
+    if a.phone_overlay() { return; }
+    a.draw_offline_switch(cv, f, top);
     // the composer
-    cv.round_rect(fp::studio::rect(PLATE_X, top, PLATE_W, tools_y + KEY_SIDE + tokens::space::S8 - top), PLATE_R * fp::SCALE, TILE);
+    cv.round_rect(fp::studio::rect(PLATE_X, top, PLATE_W, tools_y + KEY_SIDE + KEY_INSET - top), PLATE_R * fp::SCALE, TILE);
     for (index, x, w) in edit.chips(f) {
         cv.round_rect(fp::studio::rect(x, top + 10., w, 24.), 12. * fp::SCALE, KEY);
         f.label(cv, fp::t().caption, ATTACHMENTS[index].1, x + 8., top + 13., INK);
@@ -292,15 +308,19 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     cv.reset_clip();
     let (plus, mic, send) = (edit.press == Some(Press::Plus), edit.press == Some(Press::Mic), edit.press == Some(Press::Send));
     let grey = |on: bool| if on { KEY_PRESSED } else { KEY };
-    round_key(cv, PLUS_X, tools_y, grey(plus), "plus", WHITE, plus, 1.);
+    round_key(cv, PLUS_X, tools_y, if plus { KEY_PRESSED } else { TILE }, if edit.attachment_menu { "close" } else { "plus" }, WHITE, plus, 1.);
     if edit.dictation.is_some() {
         round_key(cv, MIC_X, tools_y, if mic { WHITE_PRESSED } else { WHITE }, "check", BLACK, mic, 1.);
     } else {
-        round_key(cv, MIC_X, tools_y, grey(mic), "mic", WHITE, mic, 1.);
+        if a.phone.is_none() || cfg!(feature = "phone-live") {round_key(cv, MIC_X, tools_y, grey(mic), "mic", WHITE, mic, 1.);}
     }
     // the white key: sends what is written, or speaks; while you talk here it stops
     let glyph = if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
         "arrow-up"
+    } else if a.phone.is_some() && cfg!(feature = "phone-live") {
+        if a.phone_voice_phase() == "idle" { "wave" } else { "stop" }
+    } else if a.phone.is_some() {
+        if cfg!(feature = "phone-voice") { "mic" } else { "arrow-up" }
     } else if talking(a) {
         "stop"
     } else {
@@ -313,9 +333,10 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     let pop = edit.key_pop.get().1.map_or(1., |at| motion::key_pop(now.saturating_duration_since(at).as_secs_f32()));
     round_key(cv, SEND_X, tools_y, if send { WHITE_PRESSED } else { WHITE }, glyph, BLACK, send, pop);
     edit.grain_drawn.set(fp::parts::grain_step());
-    if !edit.message.is_empty() {
+    if !edit.message.is_empty() && !a.offline_switch() {
         f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., DIM)
     }
+    a.draw_installed_shortcut(cv, f, INK, KEY);
     a.models.draw(cv,f,tools_y,true);
     // the system's keyboard in its own (Studio) dress; under the agent's screen nothing of the
     // agent's edge goes round it (the owner, 8 Dec)
@@ -334,8 +355,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     if let Some((scale, alpha)) = pop.frame(now) {
         let start = tools_y - ATTACH_MENU_ABOVE;
         let frame = fp::bounds(20., start, attach_menu_w(f), ATTACH_MENU_H);
-        let dress = &fp::look().opposite;
-        popped(edit, cv, &[(frame, fp::look().corner.key, dress.strong)], (20., start + ATTACH_MENU_H), scale, alpha, |cv| draw_attach_menu(cv, f, start));
+        popped(edit, cv, &[(frame, 24., TILE)], (20., start + ATTACH_MENU_H), scale, alpha, |cv| draw_attach_menu(cv, f, start));
     }
     edit.attach_pop.set(pop);
     edit.menu_pop.set(motion::Pop::default());
@@ -346,7 +366,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
 
 /// The conversation in Studio: your words in a tile at the right, its words as the page's text;
 /// the ring above the newest answer (alone where the answer will be while it thinks, with
-/// "Thinking" beside it), and the three keys under that answer once it is said. Short, it rests
+/// "Thinking" beside it). Short, it rests
 /// at its foot over the composer; long, it scrolls and stays at its end while words come.
 fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) {
     let body = body();
@@ -364,11 +384,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
         Some(i) => Some(i),
         None => newest,
     };
-    let acts = if thinking || speaking { None } else { newest };
     struct Item<'a> {
         you: bool,
         ring: bool,
-        acts: bool,
         rows: Vec<String>,
         /// A mission's brief, shown as its card (faceplate.rs `MissionCard`).
         card: Option<MissionCard<'a>>,
@@ -379,9 +397,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
         .map(|(i, &(you, text))| {
             let card = if you { MissionCard::from_brief(text) } else { None };
             let rows = if card.is_some() { Vec::new() } else { wrap(f, body, text, if you { YOU_MAX - 2. * YOU_PAD.1 } else { WORDS_W }) };
-            Item { you, ring: ringed == Some(i), acts: acts == Some(i), rows, card }
+            Item { you, ring: ringed == Some(i), rows, card }
         })
-        .chain(std::iter::once(Item { you: false, ring: true, acts: false, rows: Vec::new(), card: None }).filter(|_| ringed == Some(said.len())))
+        .chain(std::iter::once(Item { you: false, ring: true, rows: Vec::new(), card: None }).filter(|_| ringed == Some(said.len())))
         .collect();
     let high = |it: &Item| {
         if it.card.is_some() {
@@ -394,9 +412,6 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             let mut h = words;
             if it.ring {
                 h += RING + if it.rows.is_empty() { 0. } else { 10. };
-            }
-            if it.acts {
-                h += 10. + ACT;
             }
             h
         }
@@ -466,13 +481,12 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             } else {
                 let words = if it.ring { y + RING + 10. } else { y };
                 for (i, row) in it.rows.iter().enumerate() {
-                    f.label(cv, body, row, WORDS_X, words + body.line * i as f32, INK);
-                }
-                if it.acts {
-                    let ay = words + body.line * it.rows.len() as f32 + 10.;
-                    for (k, icon) in ACTS.iter().enumerate() {
-                        fp::icon(cv, icon, ACTS_X + k as f32 * (ACT + 2.) + 8., ay + 8., 20., DIM);
+                    let top = words + body.line * i as f32;
+                    if a.phone.is_some() && n + 1 == said.len() && !row.trim().is_empty()
+                        && top + body.line > LOG_TOP && top < foot {
+                        crate::standalone::timing::visible();
                     }
+                    f.label(cv, body, row, WORDS_X, words + body.line * i as f32, INK);
                 }
             }
         }
@@ -697,21 +711,39 @@ pub(super) fn pair_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32,
 mod tests {
     use super::*;
 
+    #[test]
+    fn long_links_fit_both_sides_of_chat_without_losing_text() {
+        let _look = crate::faceplate::classic();
+        let f = Typography::load();
+        let url = format!("https://example.com/{}?a=1&b=2", "café-東京-".repeat(20));
+        for width in [WORDS_W, YOU_MAX - 2. * YOU_PAD.1] {
+            let rows = wrap(&f, body(), &url, width);
+            assert!(rows.len() > 1);
+            assert_eq!(rows.concat(), url);
+            assert!(rows.iter().all(|r| !r.is_empty() && f.width(body(), r) <= width));
+            let message = format!("See this\n\n{url} later");
+            let rows = wrap(&f, body(), &message, width);
+            assert_eq!(&rows[..2], ["See this", ""]);
+            assert!(rows.iter().all(|r| f.width(body(), r) <= width));
+        }
+    }
+
     fn near(port: f32, design: f32, what: &str) {
         assert!((port - design).abs() < 0.6, "{what}: {port} against the design's {design}");
     }
 
     #[test]
-    fn the_composer_stands_where_owner_agent_has_it() {
-        // owner-agent.json: the composer 344 × 98 at (8, 690), its keys 44 at 736, its words at 704
-        let keys = tool_y(800.);
-        near(keys, 736., "keys");
-        near(field_y(keys, 1), 704., "words");
-        near(plate_y(field_y(keys, 1), false), 690., "composer");
-        // owner-agent-typing.json: over a keyboard of 224 the composer is at 466, its keys at 512
-        let keys = tool_y(800. - 224.);
-        near(keys, 512., "keys over the keyboard");
-        near(plate_y(field_y(keys, 1), false), 466., "composer over the keyboard");
+    fn the_composer_keeps_its_insets_with_and_without_the_keyboard() {
+        // 16 above one 24-point row and 68 for controls. Leave 12 below the plate.
+        for floor in [800., 576.] {
+            let keys = tool_y(floor);
+            let text = field_y(keys, 1);
+            near(keys, floor - 66., "keys");
+            near(text, floor - 104., "words");
+            near(plate_y(text, false), floor - 120., "composer");
+        }
+        near(PLUS_X - PLATE_X, 10., "left inset");
+        near(PLATE_X + PLATE_W - SEND_X - KEY_SIDE, 10., "right inset");
     }
 
     #[test]

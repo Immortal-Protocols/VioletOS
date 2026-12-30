@@ -50,6 +50,7 @@ async function handle(m) {
     };
     const c = new Provider(m.cwd, {
       publicResearch: research,
+      online: !m.purpose && (m.session === 'conversation' || /^app-\d+$/.test(m.session)),
       characterLife: character,
       model: m.model,
       modelPerTurn: m.modelPerTurn === true && !research && !character,

@@ -109,6 +109,7 @@ struct ScannerView: View {
             if !host.pairingConnecting && (host.pairingError != nil || error != nil) {
                 Button("Try again", action: retry).buttonStyle(Pill(kind: .dark))
                     .accessibilityIdentifier("pairing.camera_retry")
+                ReportProblemButton(area: .connection)
             }
             if let onCancel {
                 Button("Cancel", action: onCancel)

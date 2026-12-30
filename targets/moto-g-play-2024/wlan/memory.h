@@ -22,8 +22,23 @@
 #define FG_WLAN_EFS_BYTES      (2 * FG_WLAN_FS_BYTES + FG_WLAN_FSC_BYTES)
 #define FG_WLAN_FIRMWARE       0xc7000000u
 #define FG_WLAN_FW_BYTES       0x800000u
+/* The last 512 KiB of the firmware window hold the Bluetooth controller's
+ * files (bt_firmware.py, bt_qca.rs Pack); Wi-Fi's stay below them. */
+#define FG_BT_PACK_BYTES       0x80000u
+#define FG_WLAN_FW_FILES       (FG_WLAN_FW_BYTES - FG_BT_PACK_BYTES)
+#define FG_BT_PACK             (FG_WLAN_FIRMWARE + FG_WLAN_FW_FILES)
+/* Its last 16 bytes: "BTA1" and this phone's Bluetooth address (bt_address.h). */
+#define FG_BT_ADDRESS          (FG_BT_PACK + FG_BT_PACK_BYTES - 16u)
+/* Radio's Bluetooth pages (bt.rs): the UART's engine, and its SW_CTRL pin. */
+#define FG_RADIO_BT_UART_VA    0x0c010000u
+#define FG_RADIO_BT_SW_CTRL_VA 0x0c011000u
 #define FG_WLAN_PREPARED       0x50524550u
 #define FG_WLAN_READY          0x574c414eu
+/* Every service was started again, but the modem, the DSP and the power
+ * processor were not. Their queues stand where the earlier Radio left them, so
+ * this one sends them nothing: opening the power processor's link a second time
+ * stops the whole phone. They come back with a restart of the phone. */
+#define FG_WLAN_LEFT           0x5446454cu
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -52,6 +67,7 @@ struct FgWifiTotals {
     uint32_t assoc_fail, eapol_m1, eapol_ok, eapol_fail, peer_disconnect, kickout, key_install_fail;
     uint32_t keepalive_capability, keepalive_submissions, keepalive_interval;
     uint32_t link_sample;
+    uint32_t voice_ack; /* Previously padding. Low 20 bits of 16 kHz clock and 12 bits of frame count. */
     uint64_t last_scan_sample;
     uint32_t gtk_install_seen;
     uint32_t rx_wpa2_ccmp_confirmed, rx_wpa2_unclassified, rx_wpa2_rejected;
@@ -273,7 +289,26 @@ _Static_assert(FG_FW_INFO_HANDOFF_OFFSET + sizeof(struct FgFwInfoHandoff) <= FG_
 _Static_assert(FG_CRASH_DIAG_HANDOFF_OFFSET + sizeof(struct FgCrashDiagHandoff) <= FG_CELL_HANDOFF_OFFSET, "Crash diag handoff overlaps cellular handoff");
 _Static_assert(FG_IPA_HANDOFF_OFFSET + sizeof(struct FgIpaHandoff) <= FG_RFS_PRESEED_HANDOFF_OFFSET, "IPA handoff overlaps RFS preseed handoff");
 _Static_assert(FG_RFS_PRESEED_HANDOFF_OFFSET + sizeof(struct FgRfsPreseedHandoff) <= FG_CELL_DIAG_HANDOFF_OFFSET, "RFS preseed overlaps cellular diag handoff");
-_Static_assert(FG_CELL_DIAG_HANDOFF_OFFSET + sizeof(struct FgCellDiagHandoff) <= 4096, "Cellular diag handoff exceeds page");
+/* The page's last two words, which the loader does not clear: only 1 is rest. */
+#define FG_REST_HANDOFF_OFFSET 4088u
+struct FgRestHandoff {
+    uint32_t rest;       /* the supervisor's, twice a second: 1 while the phone rests (cpu_rest.h) */
+    uint32_t power_save; /* Radio's: Wi-Fi power save, 1 on, 2 off, 0 not asked for yet */
+};
+_Static_assert(FG_CELL_DIAG_HANDOFF_OFFSET + sizeof(struct FgCellDiagHandoff) <= FG_REST_HANDOFF_OFFSET, "Cellular diag overlaps the rest words");
+_Static_assert(FG_REST_HANDOFF_OFFSET + sizeof(struct FgRestHandoff) <= 4096, "Rest words exceed page");
+static inline volatile struct FgRestHandoff *fg_rest_handoff(volatile struct FgWlanHandoff *header)
+{
+    return (volatile struct FgRestHandoff *)((uintptr_t)header + FG_REST_HANDOFF_OFFSET);
+}
+/* What the Wi-Fi firmware is told of the station's power save (1 on, 2 off). Joined, it sleeps
+ * between beacons while the phone rests, and never makes anything wait with the screen on. Not
+ * started it is always on: the receiver of an idle station with it off runs all the time (Linux,
+ * ath10k_mac_vif_setup_ps, forces it for the same firmware). */
+static inline unsigned fg_wifi_save(unsigned started, unsigned joined, unsigned rests)
+{
+    return !started || (joined && rests) ? 1u : 2u;
+}
 static inline volatile struct FgWifiTotals *fg_wifi_totals(volatile struct FgWlanHandoff *header)
 {
     return (volatile struct FgWifiTotals *)((uintptr_t)header + FG_WIFI_TOTALS_OFFSET);
@@ -281,6 +316,8 @@ static inline volatile struct FgWifiTotals *fg_wifi_totals(volatile struct FgWla
 #ifdef FOGONA_RADIO
 void fg_wifi_event(unsigned code, unsigned detail);
 int fg_ipa_clock_vote(int enable);
+int fg_radio_rest(void);
+void fg_gpu_votes_tick(unsigned long now_ms);
 #endif
 static inline const uint8_t *fg_wlan_blob(unsigned id)
 {

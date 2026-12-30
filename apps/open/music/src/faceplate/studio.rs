@@ -594,6 +594,9 @@ impl Music {
             if Self::round_hit(x, y) {
                 return Some(Hit::Close);
             }
+            if s.output.is_some() && (92.0..268.0).contains(&x) && (36.0..96.0).contains(&y) {
+                return Some(Hit::Output);
+            }
             // (9 Dec) the heart at the top right keeps the title
             if x >= 360.0 - 12.0 - 44.0 - 12.0 && (36.0..96.0).contains(&y) && s.current.is_some() {
                 return Some(Hit::PlayerHeart);
@@ -1086,6 +1089,7 @@ impl Music {
             // (9 Dec, item 38) at once under the finger, fading back once let go
             let held = if here { self.tone(Hit::Item(n)) } else { 0.0 };
             match spot {
+                Spot::Field => {}, // drawn by the page header
                 Spot::Tape(t) => self.s_tape_row(cv, s, &all[t], x + ox, y, held),
                 Spot::Make => {
                     self.s_ring_key(cv, x + ox, y, w, "Make a mixtape", if here { self.tone(Hit::Generate) } else { 0.0 });
@@ -1151,10 +1155,11 @@ impl Music {
         cv.line((mx + 15.5 * k) * SCALE, (my + 15.5 * k) * SCALE, (mx + 20.0 * k) * SCALE, (my + 20.0 * k) * SCALE, 1.6 * k * SCALE, ink);
         let (words_, ink) = if text.is_empty() { (hint, soft(ground)) } else { (text, INK) };
         // (an input centres its line of `normal` height: half a point under a line of 20's)
-        words(f, cv, words_, x + 46.0, y + (st::FIELD_H - 20.0) / 2.0 + 0.5, w - 46.0 - if text.is_empty() { 20.0 } else { 48.0 }, ink);
         if typing {
-            let cx = x + 46.0 + if text.is_empty() { 0.0 } else { f.width(body(), text) };
-            cv.fill(st::rect(cx, y + 15.0, 1.5, 22.0), INK);
+            violet::select::words(cv, f, body(), text, x + 46., y + (st::FIELD_H - 20.) / 2. + 0.5, w - 94., INK);
+        }
+        if !typing || text.is_empty() {
+            words(f, cv, words_, x + 46.0, y + (st::FIELD_H - 20.0) / 2.0 + 0.5, w - 46.0 - if text.is_empty() { 20.0 } else { 48.0 }, ink);
         }
         if !text.is_empty() {
             let (cx, cy) = (x + w - CLEAR_IN - CLEAR / 2.0, y + CLEAR_IN + CLEAR / 2.0);
@@ -1361,8 +1366,19 @@ impl Music {
         let Some(t) = s.current else { return };
         let f = &self.k.f;
         let style = body();
-        f.label_mid(cv, style, "Playing from", 0.0, 360.0, 46.0, soft(st::GROUND));
-        f.label_mid(cv, style, &f.fit(style, &tapes::tape_of(t), 220.0), 0.0, 360.0, 66.0, INK);
+        if let Some(name) = s.output {
+            // The tape stays beneath the title. This key reports the sink
+            // acknowledged by Audio, independent of the Bluetooth bond.
+            let fill = st::pressed_fill(TILE, PRESSED, self.tone(Hit::Output));
+            cv.round_rect(st::rect(100.0, 44.0, 160.0, 44.0), 22.0 * SCALE, fill);
+            let glyph = if name == "Bluetooth" { "bluetooth" } else { "volume" };
+            fp::icon(cv, glyph, 112.0, 56.0, 20.0, INK);
+            f.label_mid(cv, style, name, 133.0, 230.0, 56.0, INK);
+            fp::icon(cv, "chevron-down", 232.0, 58.0, 16.0, soft(fill));
+        } else {
+            f.label_mid(cv, style, "Playing from", 0.0, 360.0, 46.0, soft(st::GROUND));
+            f.label_mid(cv, style, &f.fit(style, &tapes::tape_of(t), 220.0), 0.0, 360.0, 66.0, INK);
+        }
         // (9 Dec, faceplate 8157a77) the round heart key at the top right: an outline, filled once
         // the title is kept
         let held = self.pressed == Some(Hit::PlayerHeart);
@@ -1527,6 +1543,7 @@ mod tests {
             bands: [0.; BANDS],
             level: 0.,
             volume: 12,
+            output: Some("Speaker"),
             link: &OFFLINE,
             sync_msg: "",
             mac_status: "",
@@ -1603,6 +1620,9 @@ mod tests {
         let s = scene(&player, &tracks, &[0, 1, 2, 3], Some(&tracks[1]));
         assert_eq!(tap(&mut face, &s, 34., 66.), [Action::ClosePlayer]);
         assert_eq!(tap(&mut face, &s, 326., 66.), [Action::ToggleCurrentFavorite]);
+        assert_eq!(tap(&mut face, &s, 180., 66.), [Action::ChooseOutput]);
+        assert!(face.touch(TOUCH_DOWN, 360, 132, &s).is_empty());
+        assert!(face.touch(TOUCH_UP, 640, 132, &s).is_empty());
         assert_eq!(tap(&mut face, &s, 78., 670.), [Action::Step(-1)]);
         assert_eq!(tap(&mut face, &s, 180., 670.), [Action::Toggle]);
         assert_eq!(tap(&mut face, &s, 282., 670.), [Action::Step(1)]);
@@ -1669,6 +1689,26 @@ mod tests {
         // the clear key (315, 121; 44 to touch)
         assert!(tap(&mut face, &s, 326., 132.).is_empty());
         assert!(face.search.is_empty() && face.typing, "cleared, the caret in the field");
+        // (28 December) what is looked for has a caret of its own: a held space bar leads it, and a letter is written where it stands
+        face.search = "cool jazz".into();
+        face.field.at_end();
+        face.keys.stand();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let mut goes = |face: &mut Music, ms: u64| { let end = Instant::now() + Duration::from_millis(ms); while Instant::now() < end { face.tick(); face.draw(&mut cv, &s); std::thread::sleep(Duration::from_millis(6)); } };
+        goes(&mut face, 60);
+        let (x, y) = (360, keyboard::TOP + 422);
+        face.touch(TOUCH_DOWN, x, y, &s);
+        goes(&mut face, 650);
+        face.touch(TOUCH_MOVE, x - 60, y, &s);
+        goes(&mut face, 80);
+        face.touch(TOUCH_UP, x - 60, y, &s);
+        goes(&mut face, 300);
+        let at = face.field.at(&face.search);
+        assert!(at < 8 && face.search == "cool jazz", "{at} {}", face.search);
+        face.type_key(keyboard::Key::Char('x'));
+        assert_eq!(face.search.find('x'), Some(at));
+        face.search.clear();
+        face.field.clear();
         face.set_typing(false);
         // back on Genres its own words again
         assert!(tap(&mut face, &s, 96., 760.).is_empty());

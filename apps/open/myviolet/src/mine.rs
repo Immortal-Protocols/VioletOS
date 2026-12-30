@@ -1,12 +1,8 @@
-//! Your applications (faceplate os/mine.js, 8 Dec): what Violet has built for you, as draft
-//! content until the phone keeps a record of it. Each one: its id, its name as it was made, its
-//! picture (one of the marker drawings), when it was made, what it is for, whether its source is
-//! open (a repository on GitHub under your name) and how large it is.
+//! Examples of applications somebody made (faceplate os/mine.js, 8 Dec). The App Store shows them (`#[path]`, store/src/main.rs) until it
+//! has none of its own any more. My Violet does not: it shows what was really made here (facts.rs).
 //!
-//! What changes is kept in the shared settings, so My Violet and the Store say the same:
-//! `fp.names.<id>` (a new name: spaces as `+`, since a setting is one word; `-` is no new name),
-//! `fp.openSource` and `fp.closedSource` (ids, comma separated: opened, or made private, here)
-//! and `fp.mineHome` (the ids put on Home). The Store reads this file too (`#[path]`).
+//! What changes is kept in the shared settings: `fp.names.<id>` (a new name: spaces as `+`, since a setting is one word; `-` is no
+//! new name), `fp.openSource` and `fp.closedSource` (ids, comma separated: opened, or made private) and `fp.mineHome` (put on Home).
 
 pub struct Mine {
     pub id: &'static str,
