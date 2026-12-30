@@ -4385,7 +4385,7 @@ mod preview {
     }
 
     #[test]
-    fn setup_asks_for_wifi_then_pairing_and_hits_card() {
+    fn wifi_never_takes_over_home_and_pairing_still_works() {
         use ui::Setup;
         let off = violet::wifi::State { link: "down".into(), ..Default::default() };
         let joining = violet::wifi::State { link: "connecting".into(), busy: Some("joining".into()), ..Default::default() };
@@ -4394,9 +4394,19 @@ mod preview {
         let no_radio = violet::wifi::State::default();
         let unavailable = violet::wifi::State { link: "unavailable".into(), ..Default::default() };
 
-        assert_eq!(Setup::needed(&off, Some(false)), Setup::Wifi);
-        assert_eq!(Setup::needed(&off, Some(true)), Setup::Wifi);
-        assert_eq!(Setup::needed(&joining, None), Setup::Wifi);
+        let _look = violet::faceplate::look::hold_worn();
+        let mut offline = many();
+        let mut grid = super::bento::Home::new();
+        grid.arrange(&offline.apps);
+        let btn = super::bento::Home::setup_button_rect();
+        for wifi in [&off, &joining] {
+            for paired in [Some(false), Some(true), None] {
+                offline.setup = Setup::needed(wifi, paired);
+                assert_eq!(offline.setup, Setup::Ready);
+                assert_eq!(grid.max_scroll_for(&offline), grid.max_scroll());
+                assert_ne!(grid.hit_with(&offline, (btn.x0 + btn.x1) / 2, (btn.y0 + btn.y1) / 2), Some(ui::SETUP));
+            }
+        }
         assert_eq!(Setup::needed(&up, Some(false)), Setup::Pair);
         assert_eq!(Setup::needed(&up, Some(true)), Setup::Ready);
         assert_eq!(Setup::needed(&up, None), Setup::Ready);
@@ -4404,15 +4414,10 @@ mod preview {
         assert_eq!(Setup::needed(&unavailable, Some(false)), Setup::Pair);
         assert_eq!(Setup::needed(&hosting, Some(true)), Setup::Ready);
 
-        // QEMU/emulator mode suppresses physical-handset Wi-Fi and pairing onboarding cards
-        // while leaving real handset onboarding (`emulator == false`) intact.
-        assert_eq!(Setup::needed_for(&off, Some(false), true), Setup::Ready);
-        assert_eq!(Setup::needed_for(&joining, None, true), Setup::Ready);
+        // Preview still suppresses the handset pairing prompt.
         assert_eq!(Setup::needed_for(&up, Some(false), true), Setup::Ready);
-        assert_eq!(Setup::needed_for(&off, Some(false), false), Setup::Wifi);
         assert_eq!(Setup::needed_for(&up, Some(false), false), Setup::Pair);
 
-        let _look = violet::faceplate::look::hold_worn();
         let mut s = state(0);
         let mut home = super::bento::Home::new();
         home.arrange(&s.apps);

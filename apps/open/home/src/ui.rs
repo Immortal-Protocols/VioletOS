@@ -116,7 +116,7 @@ impl AgentUi {
     }
 }
 
-/// First-run step shown at the foot of Home until the phone is online and paired.
+/// Setup footer state. Wi-Fi setup belongs to onboarding and Settings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Setup {
     Wifi,
@@ -126,23 +126,21 @@ pub enum Setup {
 }
 
 impl Setup {
-    /// Decide what Home should ask for next. Wi-Fi comes first unless there is no
-    /// usable Wi-Fi radio or the phone is already online via Phone Internet; once
-    /// online, ask to pair until the runtime reports `paired=1`.
+    /// Keep the existing pairing prompt where it was already eligible.
     pub fn needed(w: &violet::wifi::State, paired: Option<bool>) -> Self {
         Self::needed_for(w, paired, false)
     }
 
-    /// Same as `needed`, except in QEMU/emulator mode (`emulator=1` from `@sys status`),
-    /// where `virtio-net` provides connectivity and Preview runs inside the Mac app, so
-    /// physical-handset Wi-Fi and Mac-pairing onboarding cards are suppressed.
+    /// Preview runs inside the Mac app and never needs the pairing footer.
     pub fn needed_for(w: &violet::wifi::State, paired: Option<bool>, emulator: bool) -> Self {
         if emulator {
             return Self::Ready;
         }
         let can_wifi = !w.link.is_empty() && w.link != "unavailable";
         if can_wifi && w.connected == 0 && !w.hosting {
-            return Self::Wifi;
+            // Off, disconnected and rejoining all keep the normal Home controls.
+            // Do not replace the old Wi-Fi prompt with a pairing prompt.
+            return Self::Ready;
         }
         if paired == Some(false) {
             return Self::Pair;
