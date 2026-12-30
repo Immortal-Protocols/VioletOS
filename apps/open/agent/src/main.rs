@@ -313,6 +313,14 @@ struct Agent {
     secret: Option<[u8; 32]>,
     offer: Option<Offer>,
     session: Option<Session>,
+    /// The Mac can go on with a session on a new connection to the relay.
+    resumes: bool,
+    /// The Mac is in the relay's room.
+    peer_up: bool,
+    /// Since when the session has no way to the Mac.
+    apart: Option<Instant>,
+    /// Both are back in the room: since when we wait for the Mac to say what it has.
+    resuming: Option<Instant>,
     relay_up: bool,
     status: String,
     activity: Activity,
@@ -447,6 +455,10 @@ pub(crate) fn test_agent() -> Agent {
         secret: Some([3; 32]),
         offer: None,
         session: None,
+        resumes: false,
+        peer_up: false,
+        apart: None,
+        resuming: None,
         relay_up: false,
         status: String::new(),
         activity: Activity::Listening,
@@ -520,6 +532,11 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// A session without a way to the Mac ends after this. Losing the relay's Redis takes about 15 s.
+const RESUME_WITHIN: Duration = Duration::from_secs(25);
+/// A Mac back in the room that still has the session answers sooner than this.
+const RESUME_ANSWER: Duration = Duration::from_secs(3);
+
 impl Agent {
     fn shows_chat(&self) -> bool { self.phone.is_some() || self.paired() }
     fn paired(&self) -> bool {
@@ -544,6 +561,8 @@ impl Agent {
         self.shield_polled = None;
         self.offer = None;
         self.relay_up = false;
+        self.met_again();
+        self.peer_up = false;
         self.stop_direct();
         self.using = self.relay.clone();
         match (self.saved.peer, &self.invitation) {
@@ -615,8 +634,19 @@ impl Agent {
     fn send_raw(&self, m: Vec<u8>) {
         if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
             let _ = d.send(direct::Cmd::Send(m));
-        } else if let Some(l) = &self.link {
-            let _ = l.send(m);
+        } else {
+            self.relay_record(m);
+        }
+    }
+
+    /// Not now: the session keeps what it seals, and it goes when the two meet again.
+    fn held(&self) -> bool {
+        self.session.is_some() && self.resumes && (!self.peer_up || self.resuming.is_some())
+    }
+
+    fn relay_record(&self, m: Vec<u8>) {
+        if !self.held() {
+            self.relay_send(m);
         }
     }
 
@@ -675,15 +705,18 @@ impl Agent {
                     println!("agent: direct path {}: {why}; using the relay", if was_up { "lost" } else { "not found" });
                     if self.session.is_some() {
                         self.send_json(json!({"t": "direct", "down": why}));
-                        self.status = format!("Connected to {} · relay", self.mac_name());
+                        if !self.held() { self.status = format!("Connected to {} · relay", self.mac_name()); }
                     }
                     // Try again later: 30 s, doubling to 10 minutes.
                     self.direct_fails += 1;
                     let wait = 30u64 << self.direct_fails.min(5).saturating_sub(1);
                     self.direct_next = Some(Instant::now() + Duration::from_secs(wait.min(600)));
                 }
+                if self.held() && self.resuming.is_none() {
+                    self.hold();
+                }
                 for m in unsent {
-                    self.relay_send(m);
+                    self.relay_record(m);
                 }
             }
         }
@@ -709,7 +742,7 @@ impl Agent {
         let m = s.seal(&plain);
         if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
             let _ = d.send(direct::Cmd::Send(m));
-        } else if let Some(l) = &self.link {
+        } else if let Some(l) = self.link.as_ref().filter(|_| !self.held()) {
             let _ = l.send_low(m);
         }
     }
@@ -732,7 +765,7 @@ impl Agent {
         if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
             let _ = d.send(direct::Cmd::Send(m.clone()));
         }
-        self.relay_send(m);
+        self.relay_record(m);
     }
 
     /// No session while the relay is up: offer again every 4 s (a message lost on the way). With one, and a newer
@@ -762,62 +795,131 @@ impl Agent {
                     self.status = format!("Waiting for {}…", self.mac_name());
                 }
             }
-            link::Net::PeerUp => self.offer_hello(),
-            link::Net::PeerDown => {
-                let had_session = self.session.is_some();
-                self.phone_epoch.fetch_add(1, Ordering::Relaxed);
-                let _ = violet::sys("app-api disconnect");
-                self.session = None;
-                self.invalidate_chat_models();
-        self.builds.lost(Instant::now());
-        self.twin.on_disconnected();
-                self.offer = None;
-                self.stop_direct();
-                self.abort_overlay_install();
-                self.abort_bundle_install("connection lost", false);
-                self.overlay_enroll_poll = None;
-                if had_session && (self.home_session || !self.muted || self.speaking) {
-                    self.end_voice_session(false);
+            link::Net::PeerUp => {
+                self.peer_up = true;
+                if self.session.is_some() && self.resumes {
+                    self.ask_to_resume();
                 } else {
-                    self.update_mic();
-                    self.sync_wakelock();
+                    self.offer_hello();
                 }
-                if self.paired() {
-                    self.status = format!("Waiting for {}…", self.mac_name());
-                }
+            }
+            link::Net::PeerDown => {
+                self.peer_up = false;
+                self.lost_the_relay();
             }
             link::Net::Lost(why) => {
                 println!("agent: relay: {why}");
-                let had_session = self.session.is_some();
                 self.relay_up = false;
-                self.phone_epoch.fetch_add(1, Ordering::Relaxed);
-                let _ = violet::sys("app-api disconnect");
-                self.session = None;
-                self.invalidate_chat_models();
-        self.builds.lost(Instant::now());
-        self.twin.on_disconnected();
-                self.offer = None;
-                self.stop_direct();
-                self.abort_overlay_install();
-                self.abort_bundle_install("connection lost", false);
-                self.overlay_enroll_poll = None;
-                if had_session && (self.home_session || !self.muted || self.speaking) {
-                    self.end_voice_session(false);
-                } else {
-                    self.update_mic();
-                    self.sync_wakelock();
-                }
-                self.status = "Reconnecting…".into();
+                self.peer_up = false;
+                self.lost_the_relay();
             }
             link::Net::Message(m) if m.first() == Some(&secure::HELLO) => self.on_hello(&m),
             link::Net::Message(m) => {
                 let plain = self.session.as_mut().and_then(|s| s.open(&m));
                 if let Some(p) = plain {
                     self.on_record(&p);
+                    if let Some(n) = self.session.as_mut().filter(|_| self.resumes).and_then(|s| s.tell()) {
+                        self.send_json(json!({"t": "got", "n": n}));
+                    }
                 }
             }
         }
         self.dirty = true;
+    }
+
+    /// The relay, or the Mac in its room, went away. A Mac that can resume keeps its half of the
+    /// session: this phone keeps the other, with the conversation and the direct path.
+    fn lost_the_relay(&mut self) {
+        self.offer = None;
+        self.resuming = None;
+        if self.session.is_some() && self.resumes {
+            if self.direct_up.is_none() {
+                self.hold();
+            }
+        } else {
+            self.end_session();
+        }
+    }
+
+    /// Nothing reaches the Mac now. `check_resume` ends the session if it stays so.
+    fn hold(&mut self) {
+        self.apart.get_or_insert_with(Instant::now);
+        self.status = "Reconnecting…".into();
+    }
+
+    fn met_again(&mut self) {
+        self.apart = None;
+        self.resuming = None;
+    }
+
+    fn end_session(&mut self) {
+        let had_session = self.session.is_some();
+        self.met_again();
+        self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        let _ = violet::sys("app-api disconnect");
+        self.session = None;
+        self.invalidate_chat_models();
+        self.builds.lost(Instant::now());
+        self.twin.on_disconnected();
+        self.offer = None;
+        self.stop_direct();
+        self.abort_overlay_install();
+        self.abort_bundle_install("connection lost", false);
+        self.overlay_enroll_poll = None;
+        if had_session && (self.home_session || !self.muted || self.speaking) {
+            self.end_voice_session(false);
+        } else {
+            self.update_mic();
+            self.sync_wakelock();
+        }
+        if !self.relay_up {
+            self.status = "Reconnecting…".into();
+        } else if self.paired() {
+            self.status = format!("Waiting for {}…", self.mac_name());
+        }
+        self.dirty = true;
+    }
+
+    /// Both are in the room again: tell the Mac what arrived, whatever else is held.
+    fn ask_to_resume(&mut self) {
+        self.resuming = Some(Instant::now());
+        let Some(s) = self.session.as_mut() else { return };
+        let m = s.seal(&[&[0x10], json!({"t": "resume", "got": s.got()}).to_string().as_bytes()].concat());
+        self.relay_send(m);
+    }
+
+    /// The Mac says what it has: the rest goes again, and the session goes on.
+    fn on_resume(&mut self, got: u64) {
+        // With the direct path open its own acknowledgements see to what is on the way.
+        if self.direct_up.is_none() {
+            let Some(missed) = self.session.as_mut().and_then(|s| s.missed(got)) else {
+                println!("agent: too much was lost to resume; a new session");
+                self.end_session();
+                self.offer_hello();
+                return;
+            };
+            if let Some(at) = self.apart {
+                println!("agent: resumed after {} ms; {} records go again", at.elapsed().as_millis(), missed.len());
+            }
+            missed.into_iter().for_each(|m| self.relay_send(m));
+        }
+        self.met_again();
+        self.status = self.connected();
+    }
+
+    /// The Mac did not come back in time, or is back without its half of the session.
+    fn check_resume(&mut self, now: Instant) {
+        let past = |at: Option<Instant>, limit| at.is_some_and(|at| now.saturating_duration_since(at) > limit);
+        if past(self.resuming, RESUME_ANSWER) {
+            if self.direct_up.is_some() {
+                self.ask_to_resume(); // until it answers, or the direct path goes too
+            } else {
+                self.end_session();
+                self.offer_hello();
+            }
+        } else if past(self.apart, RESUME_WITHIN) {
+            self.end_session();
+        }
     }
 
     fn on_hello(&mut self, m: &[u8]) {
@@ -873,6 +975,8 @@ impl Agent {
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         let _ = violet::sys("app-api disconnect");
         self.session = Some(session);
+        self.met_again();
+        self.resumes = false; // until its hello says so
         self.voice_ack = true;
         self.awaiting_voice = None;
         self.invalidate_chat_models();
@@ -941,7 +1045,8 @@ impl Agent {
             "speech_mulaw": true,
             "shield": self.shield_on,
             "speak_mac_replies": self.speak_mac_replies,
-            "auto_apps": self.auto_apps
+            "auto_apps": self.auto_apps,
+            "resume": true
         });
         self.owner_os_hello(&mut hello, slot_sectors);
         self.send_json(hello);
@@ -1056,7 +1161,8 @@ impl Agent {
             if self.glass.in_flight() > 0 || self.glass.recently_active(SHIELD_GLASS_QUIET) {
                 return false;
             }
-            if self.link.as_ref().is_some_and(|l| l.queued() >= 1) {
+            // What is held for a resume does not show in the queue.
+            if self.held() || self.link.as_ref().is_some_and(|l| l.queued() >= 1) {
                 return false;
             }
         }
@@ -1129,7 +1235,15 @@ impl Agent {
                     _ => {}
                 }
             }
+            "resume" => {
+                if let Some(got) = v["got"].as_u64() { self.on_resume(got); }
+            }
+            "got" => {
+                if let (Some(s), Some(n)) = (self.session.as_mut(), v["n"].as_u64()) { s.confirmed(n); }
+            }
             "hello" => {
+                self.resumes = v["resume"] == true;
+                if let (false, Some(s)) = (self.resumes, self.session.as_mut()) { s.keep_nothing(); }
                 self.voice_ack = v["voice_ack"] == true;
                 if !self.voice_ack && self.awaiting_voice.take().is_some() { self.update_mic(); }
                 if let Some(supported) = v["typed_status"].as_bool() { self.typed_status_supported = supported; }
@@ -3011,6 +3125,10 @@ fn main() {
         secret: None,
         offer: None,
         session: None,
+        resumes: false,
+        peer_up: false,
+        apart: None,
+        resuming: None,
         relay_up: false,
         status: String::new(),
         activity: Activity::Listening,
@@ -3238,7 +3356,7 @@ fn main() {
                 // An old path's leftovers still go through the relay.
                 Msg::Direct(_, direct::Event::Down(_, unsent)) => {
                     for m in unsent {
-                        a.relay_send(m);
+                        a.relay_record(m);
                     }
                 }
                 Msg::Direct(..) => {}
@@ -3603,6 +3721,7 @@ fn main() {
             a.direct_next = None;
             a.start_direct();
         }
+        a.check_resume(Instant::now());
         if a.should_offer_again(Instant::now()) {
             a.offer_hello();
         }
@@ -4164,6 +4283,99 @@ pub(crate) mod tests {
         let messages = drain_json(&rx, &mut mac_session);
         assert!(messages.iter().any(|m| m["t"] == "hello" && m["listening"] == false));
         assert!(!messages.iter().any(|m| m["t"] == "mic" && m["listening"] == true));
+    }
+
+    /// In a conversation with a Mac that can resume, through the relay.
+    fn talking() -> (Agent, Receiver<Vec<u8>>, secure::Session, secure::Identity, [u8; 16]) {
+        let (mut a, rx, mut mac_s, mac, room, _) = connected_agent();
+        a.peer_up = true;
+        let hello = mac_s.seal(&[&[0x10], json!({"t": "hello", "resume": true}).to_string().as_bytes()].concat());
+        a.on_net(link::Net::Message(hello));
+        assert!(a.resumes && !a.held());
+        a.home_session = true;
+        a.muted = false;
+        a.update_mic();
+        drain_json(&rx, &mut mac_s);
+        (a, rx, mac_s, mac, room)
+    }
+
+    #[test]
+    fn a_conversation_goes_on_after_the_relay_was_away() {
+        for down in [vec![link::Net::Lost("cut".into()), link::Net::Connected], vec![link::Net::PeerDown], vec![]] {
+            let (mut a, rx, mut mac_s, ..) = talking();
+            a.send_json(json!({"t": "lost on the way"}));
+            rx.try_recv().unwrap();
+            let gone = !down.is_empty();
+            for e in down { a.on_net(e); }
+            assert!(a.session.is_some() && a.home_session && !a.muted && a.listening.load(Ordering::Relaxed));
+            a.send_json(json!({"t": "said meanwhile"}));
+            if gone { assert!(rx.try_recv().is_err(), "the session holds it"); } else { rx.try_recv().unwrap(); }
+            a.check_resume(Instant::now() + Duration::from_secs(20));
+            a.on_net(link::Net::PeerUp);
+            let asked = drain_json(&rx, &mut mac_s);
+            assert_eq!(asked.len(), 1);
+            assert!(asked[0]["t"] == "resume" && asked[0]["got"] == 1, "{asked:?}");
+            a.send_json(json!({"t": "too early"}));
+            assert!(rx.try_recv().is_err());
+            let answer = mac_s.seal(&[&[0x10], json!({"t": "resume", "got": mac_s.got()}).to_string().as_bytes()].concat());
+            a.on_net(link::Net::Message(answer));
+            let got: Vec<_> = drain_json(&rx, &mut mac_s).iter().map(|v| v["t"].as_str().unwrap().to_string()).collect();
+            assert_eq!(got, ["lost on the way", "said meanwhile", "too early"], "once each, in order");
+            assert!(a.apart.is_none() && a.resuming.is_none() && a.offer.is_none());
+            a.send_json(json!({"t": "after"}));
+            assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "after");
+            a.check_resume(Instant::now() + Duration::from_secs(60));
+            assert!(a.session.is_some() && a.home_session);
+        }
+    }
+
+    #[test]
+    fn a_conversation_ends_when_the_mac_does_not_come_back() {
+        let (mut a, rx, ..) = talking();
+        a.shield_requested = true;
+        a.shield_on = true;
+        assert!(a.should_poll_shield());
+        a.on_net(link::Net::PeerDown);
+        assert!(!a.should_poll_shield(), "its telemetry would crowd out the conversation");
+        a.check_resume(Instant::now() + super::RESUME_WITHIN + Duration::from_secs(1));
+        assert!(a.session.is_none() && !a.home_session && a.muted && !a.listening.load(Ordering::Relaxed));
+        // and the Mac's return does not wake the microphone
+        a.on_net(link::Net::PeerUp);
+        assert_eq!(rx.try_recv().unwrap()[0], secure::HELLO);
+        assert!(a.muted && !a.pending_mic_wake);
+    }
+
+    #[test]
+    fn a_mac_that_started_again_gets_a_new_session() {
+        let (mut a, rx, mut mac_s, ..) = talking();
+        a.on_net(link::Net::PeerDown);
+        a.on_net(link::Net::PeerUp);
+        assert_eq!(drain_json(&rx, &mut mac_s).len(), 1);
+        a.check_resume(Instant::now() + super::RESUME_ANSWER + Duration::from_secs(1));
+        assert!(a.session.is_none() && a.muted);
+        assert_eq!(rx.try_recv().unwrap()[0], secure::HELLO);
+    }
+
+    #[test]
+    fn the_direct_path_stays_open_without_the_relay() {
+        let (mut a, rx, mut mac_s, ..) = talking();
+        let (tx, direct) = mpsc::channel();
+        a.direct = Some(tx);
+        a.direct_up = Some("10.0.0.2:9".parse().unwrap());
+        a.on_net(link::Net::Lost("cut".into()));
+        a.check_resume(Instant::now() + Duration::from_secs(600));
+        assert!(a.session.is_some() && a.home_session && a.apart.is_none());
+        a.send_json(json!({"t": "x"}));
+        let Ok(super::direct::Cmd::Send(m)) = direct.try_recv() else { panic!("not sent directly") };
+        // It goes too, with that record in it: now the session waits for the relay, which brings it.
+        a.on_direct(super::direct::Event::Down("lost".into(), vec![m]));
+        assert!(a.apart.is_some() && a.session.is_some() && rx.try_recv().is_err());
+        a.on_net(link::Net::Connected);
+        a.on_net(link::Net::PeerUp);
+        assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "resume");
+        let answer = mac_s.seal(&[&[0x10], json!({"t": "resume", "got": mac_s.got()}).to_string().as_bytes()].concat());
+        a.on_net(link::Net::Message(answer));
+        assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "x");
     }
 
     #[test]
