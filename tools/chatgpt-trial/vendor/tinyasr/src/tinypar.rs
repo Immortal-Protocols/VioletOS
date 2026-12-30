@@ -1,3 +1,4 @@
+// Violet modification: optional tests read the TinyPar fixture relative to the working directory.
 //! tinypar: ~790 KB int4-g64 all-languages paragraph & line-break model (0 = space, 1 = \n, 2 = \n\n).
 //! Pure Rust, zero dependencies, no_std + alloc compatible, zero unsafe.
 
