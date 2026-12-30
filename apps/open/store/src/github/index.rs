@@ -51,6 +51,7 @@ pub struct Preview {
     end: u64,
     installed: Option<selection::Installed>,
     pub developer: bool,
+    statistics: Option<std::sync::Arc<violet::store_index::Statistics>>,
     choices: Vec<(Release, &'static str)>,
 }
 
@@ -94,6 +95,12 @@ impl Preview {
             return Err("Release or review changed. Refresh Store.".into());
         }
         Ok(())
+    }
+
+    pub fn figures(&self) -> crate::made::Figures {
+        let sample = self.statistics.as_deref().filter(|s| s.sampled_at > 0 && s.sampled_at <= self.start);
+        let releases = self.choices.iter().map(|(r, _)| (r.tag.as_str(), r.published_at.as_str(), self.permits(&r.tag)));
+        crate::made::signed(sample, releases, self.offer().map(|r| (r.tag.as_str(), r.size)))
     }
 
     pub fn source(&self) -> String {
@@ -204,6 +211,7 @@ fn listings(doc: &Catalogue) -> Vec<RemoteRepo> {
                 repo: a.repo_id,
                 start: doc.generated_at,
                 end: doc.expires,
+                statistics: a.statistics.clone().map(std::sync::Arc::new),
                 choices,
                 installed: None,
                 developer: false,
@@ -447,6 +455,20 @@ mod tests {
         assert_eq!(first.uses, ["mic", "net"]);
         let preview = first.preview.as_ref().unwrap();
         let r = preview.release().unwrap();
+        assert_eq!(preview.figures().total(), None);
+        let mut sampled = preview.clone();
+        sampled.statistics = Some(std::sync::Arc::new(violet::store_index::Statistics {
+            sampled_at: sampled.start,
+            downloads: [(r.tag.clone(), 14), ("v0".into(), 3)].into(),
+            truncated: false,
+            history: Vec::new(),
+        }));
+        let figures = sampled.figures();
+        assert_eq!(figures.total(), Some(17));
+        assert!(figures.releases.iter().any(|row| row.fits && row.tag == r.tag));
+        assert!(!figures.releases.iter().any(|row| row.fits && row.tag == "v0"));
+        sampled.choices.iter_mut().for_each(|(_, status)| *status = "Revoked");
+        assert!(sampled.figures().releases.iter().all(|row| !row.fits));
         assert_eq!(first.status().unwrap(), format!("{} · Not reviewed · mic, net · Adds mic", r.tag));
         assert!(catalogue::narrowed(&entries, "bob/")[0]
             .status()

@@ -238,6 +238,7 @@ mod tests {
             repo: 34,
             start: super::super::now() - 10,
             end: super::super::now() + 600,
+            statistics: None,
             choices: vec![row(3, "Not reviewed"), row(2, "Reviewed")],
             installed: None,
             developer: false,
@@ -260,6 +261,19 @@ mod tests {
                 published: crate::made::seconds(&r.published_at),
             }),
         }
+    }
+
+    #[test]
+    fn daily_figures_never_treat_the_reviewed_size_as_a_newer_developer_build() {
+        let mut p = split();
+        assert_eq!(p.figures().size, 0);
+        p.developer = true;
+        assert_eq!(p.figures().size, 345);
+        p.developer = false;
+        let two = receipt(2, false);
+        p.bind(&two.digest, Some(&two));
+        let figures = p.figures();
+        assert!(!figures.releases[0].fits && figures.releases[1].fits);
     }
 
     #[test]

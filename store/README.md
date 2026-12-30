@@ -186,6 +186,15 @@ This never extends the eight-record selection window. Later discoveries
 reuse the sample only for the same numeric repository and owner. Readers
 must tolerate older catalogues without these additive fields.
 
+The phone Store and My Violet use the signed daily sample for indexed
+apps. The optional `history` array adds release dates and up to 384
+characters of notes per tag from that same response. Discovery can drop
+optional history to stay within the 2 MiB limit. Only current signed
+release choices can enable installs. A newer release can appear before
+its first count. A truncated list or missing count leaves the total
+unknown. Apps added directly by URL without a signed listing retain
+the live lookup.
+
 ## Local verification
 
 Run `VIOLET_TEST_DOCKER=1 python3 tools/test_store_build.py` with Docker available
