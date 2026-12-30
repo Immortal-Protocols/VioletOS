@@ -465,6 +465,35 @@ fn statfs_says_what_the_app_may_still_store() {
     assert_eq!([4, 56, 60].map(word), [4096, 255, 4096]);
 }
 
+/// An open file moved from /data to /tmp is still Storage's: its writes go
+/// there and use up the app's quota, so fstatfs() tells of that room, by the
+/// handle and not by the new name. statfs() of the new name, a copy in
+/// memory, does not.
+#[test]
+fn fstatfs_of_an_open_file_moved_to_tmp_tells_of_the_volume_it_is_on() {
+    let (mut rt, _b) = fb::phone(vec![notes()]);
+    let me = rt.who(0, "/data");
+    let (from, to) = ("/data/notes.part", "/tmp/notes.part");
+    let bits = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE;
+    let Ok(fb::data::Opened::Stored(h, _)) = fb::data::open(&me, from, bits, 1) else { panic!("open") };
+    assert_eq!(fb::data::hwrite(h, 0, false, &[7; 8192], 1).map(|w| w.end), Ok(8192));
+    let before = rt.fs.space_as(&me, Some(h), from).unwrap();
+    assert!(before.blocks > 0 && before.free > 0, "{before:?}");
+    assert_eq!(rt.fs.rename_as(&me, from, to), Ok(()));
+    let moved = rt.fs.space_as(&me, Some(h), to).unwrap();
+    assert_eq!((moved.blocks, moved.free), (before.blocks, before.free), "the open file still holds its blocks");
+    // Its writes go to Storage and not to the copy, and the figure follows.
+    assert_eq!(fb::data::hwrite(h, 8192, false, &[8; 4 * 4096], 2).map(|w| w.end), Ok(8192 + 4 * 4096));
+    assert_eq!(rt.fs.space_as(&me, Some(h), to).unwrap().free, before.free - 4);
+    assert_eq!(rt.fs.stat_as(&me, to).unwrap().size, 8192);
+    // By name: /tmp is in memory, /data the app's quota.
+    assert_eq!(rt.fs.space_as(&me, None, to), Ok(fb::fs::Space::default()));
+    assert_eq!(rt.fs.space_as(&me, None, "/data").unwrap().free, before.free - 4);
+    // The last close frees it, the two blocks held at `before` included.
+    fb::data::hclose(h);
+    assert_eq!(rt.fs.space_as(&me, None, "/data").unwrap().free, before.free + 2);
+}
+
 /// An app's files are on the volume and nowhere else: the bridge holds
 /// none of their bytes, at any size, before a commit or after it.
 #[test]

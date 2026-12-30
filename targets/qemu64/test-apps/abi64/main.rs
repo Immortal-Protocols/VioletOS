@@ -152,7 +152,12 @@ fn file_progress() -> std::io::Result<()> {
     source.read_exact(&mut unlinked)?;
     assert_eq!(&unlinked, b"new");
     assert_eq!(fs::read(path)?, b"again");
-    fs::remove_file(path)?;
+    // Moved to /tmp while open, the file itself stays on /data's volume.
+    let moved = File::open(path)?;
+    fs::rename(path, "/tmp/abi64.moved")?;
+    let (blocks, free) = room(c"", Some(moved.as_raw_fd()));
+    assert!(blocks == total && free > 0, "{free} of {blocks} blocks after a move to /tmp");
+    fs::remove_file("/tmp/abi64.moved")?;
     Ok(())
 }
 

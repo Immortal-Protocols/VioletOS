@@ -71,6 +71,11 @@ impl Fs {
     pub fn read_at_as(&self, _: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
         self.read_at(path, offset, len)
     }
+    /// /data is held in memory here: its room is not known.
+    #[inline]
+    pub fn space_as(&self, _: &Who, _stored: Option<u64>, _path: &str) -> Result<super::fs::Space, i32> {
+        Ok(super::fs::Space::default())
+    }
     #[inline]
     pub fn mark_twin_dirty(&mut self) {}
     #[inline]
@@ -94,7 +99,7 @@ pub use bridged::*;
 #[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
 mod bridged {
     use super::super::data;
-    use super::super::fs::{Fs, Stat, S_IFDIR, S_IFMT};
+    use super::super::fs::{Fs, Space, Stat, S_IFDIR, S_IFMT};
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -296,6 +301,14 @@ mod bridged {
                 self.note_mutation(to);
             }
             res
+        }
+        /// The room where a file is, for statfs() and fstatfs(): under /data
+        /// what the app may still store, elsewhere not known (in memory).
+        /// `stored` is an open file's handle in Storage. It says where the
+        /// file is whatever its path became: a rename to /tmp copies the
+        /// file, and the open one goes on in Storage.
+        pub fn space_as(&self, who: &Who, stored: Option<u64>, path: &str) -> Result<Space, i32> {
+            if stored.is_some() || bridged(path) { data::statfs(who) } else { Ok(Space::default()) }
         }
         pub fn create_as(&mut self, who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
             let ok = if bridged(path) { data::create(who, path, create, truncate, now) } else { self.local.create(path, create, truncate, now) };
