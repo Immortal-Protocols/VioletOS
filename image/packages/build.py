@@ -374,6 +374,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     if volatile_storage and (target != "fogona" or os.environ.get("VIOLET_RELEASE") != "0"):
         raise SystemExit("Volatile storage is only for development trials on the Play.")
     common_mapped = list(common) + c_remap + [f for f in symbols.c_flags() if f not in common]
+    # The C libraries (BearSSL, hostap, lwIP) and their glue are optimized as one
+    # program when a service is linked: 14 KB less in the Moto G Pure's Radio.
+    # The Moto G Play has the room, and keeps the code its handsets have run.
+    library = [*common_mapped, *(["-flto"] if arch == "aarch64" and target != "fogona" else [])]
 
     def run(args, env=None):
         subprocess.run([str(a) for a in args], check=True, cwd=out, env=env)
@@ -441,8 +445,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         if arch != "aarch64" or target != "moto":
             sys.exit("VIOLET_NO_BLUETOOTH=1 is for the 64-bit Moto G Pure image (make moto) only")
         manifest = [item for item in manifest if item["name"] != "bluetooth"]
-    # VIOLET_OPEN_OPT=z builds the Open Runtime for size where it is built for
-    # speed by default (the 64-bit Moto G Pure, below).
+    # The Open Runtime is built for size (z) everywhere: built for speed it is
+    # over its window on the Moto G Pure. VIOLET_OPEN_OPT=s is for comparing.
     open_opt = os.environ.get("VIOLET_OPEN_OPT", "")
     if open_opt not in ("", "s", "z"):
         sys.exit("VIOLET_OPEN_OPT is s (speed and size) or z (size)")
@@ -593,7 +597,6 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "fogona_gpu_rate_diag"] if rate_diag and name in ("gpu", "display") else []),
             f"-Copt-level={open_opt}" if name == "open" and open_opt else
             "-Copt-level=z" if play and name == "gpu" else
-            "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "moto" else
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
             # Preview draws the full handset overlay. Use the same size profile as
             # the Play display to keep the catalog inside the QEMU root window.
@@ -745,6 +748,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "fold_identical": target == "fogona" and arch == "aarch64",
             "flags": [_norm_tok(x) for x in rustc_cmd if not str(x).startswith("--emit=dep-info=")],
             "common": [_norm_tok(x) for x in common_mapped + incs],
+            "library": [_norm_tok(x) for x in library],
             "crate": crate_norm,
             "ld": link_script_text,
             "env": env_kv,
@@ -809,35 +813,35 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                     tls_objects.append(pixels)
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
-                bearssl = build_crypto(repo, out, common_mapped)[1]
+                bearssl = build_crypto(repo, out, library)[1]
                 crypto = dest / "sentinel-crypto.o"
                 crypto_d = dest / "sentinel-crypto.d"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-MMD", "-MF", crypto_d, "-c", repo / "services/sentinel/crypto.c", "-o", crypto], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(crypto_d))
                 bt_crypto = dest / "bluetooth-crypto.o"
                 bt_d = dest / "bluetooth-crypto.d"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-MMD", "-MF", bt_d, "-c", repo / "services/bluetooth/crypto.c", "-o", bt_crypto], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(bt_d))
                 tls_objects += [crypto, bt_crypto, bearssl]
             if play and name == "gpu":
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
-                bearssl = build_crypto(repo, out, common_mapped)[1]
+                bearssl = build_crypto(repo, out, library)[1]
                 crypto = dest / "shader-verify-crypto.o"
                 crypto_d = dest / "shader-verify-crypto.d"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-MMD", "-MF", crypto_d, "-c", repo / "system/package-manager/verify_crypto.c", "-o", crypto], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(crypto_d))
                 tls_objects += [crypto, bearssl]
             if name == "bluetooth":
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
-                bearssl = build_crypto(repo, out, common_mapped)[1]
+                bearssl = build_crypto(repo, out, library)[1]
                 bt_crypto = dest / "bluetooth-service-crypto.o"
                 bt_d = dest / "bluetooth-service-crypto.d"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-MMD", "-MF", bt_d, "-c", repo / "services/bluetooth/crypto.c", "-o", bt_crypto], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(bt_d))
                 tls_objects += [bt_crypto, bearssl]
@@ -850,7 +854,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             if name == "radio" and target == "qemu" and radio_backend is None:
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build
-                tls_objects = build(repo, out, common_mapped)
+                tls_objects = build(repo, out, library)
                 platform_tls = dest / "tls-platform.o"
                 pt_d = dest / "tls-platform.d"
                 run([*common_mapped, "-I", repo / "services/radio/freestanding", "-MMD", "-MF", pt_d, "-c",
@@ -863,11 +867,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 from build_ip import objects as ip_objects
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build
-                tls_objects.extend(supplicant_objects(repo, out, common_mapped))
-                tls_objects.extend(ip_objects(repo, out, [*common_mapped, "-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64" else common_mapped))
-                tls_objects.extend(build(repo, out, common_mapped))
+                tls_objects.extend(supplicant_objects(repo, out, library))
+                tls_objects.extend(ip_objects(repo, out, [*library, "-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64" else library))
+                tls_objects.extend(build(repo, out, library))
                 eap_tls = dest / "eap-tls.o"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-c", board / "eap_tls_bearssl.c", "-o", eap_tls], env=env_snapshot)
                 tls_objects.append(eap_tls)
             if name == "radio":
