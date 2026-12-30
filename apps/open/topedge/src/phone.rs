@@ -4,6 +4,27 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use violet::sys;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Radio {
+    On,
+    Off,
+    Pending,
+    #[default]
+    Unavailable,
+}
+
+impl Radio {
+    pub fn read(value: Option<&String>) -> Self {
+        match value.map(String::as_str) {
+            // Fogona's Bluetooth can sleep while enabled.
+            Some("1" | "joined" | "auto") => Self::On,
+            Some("0") => Self::Off,
+            Some("pending") => Self::Pending,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Facts {
     pub known: bool,
@@ -15,13 +36,8 @@ pub struct Facts {
     pub full_line: String,
     /// "About 50 minutes".
     pub left_line: String,
-    /// The network the phone is on; nothing: none.
-    pub wifi: String,
-    pub wifi_busy: bool,
-    /// There is one it knows.
-    pub wifi_saved: bool,
-    /// Its radio runs (it has no switch: it does whenever Wi-Fi's does).
-    pub bluetooth: bool,
+    pub wifi: Radio,
+    pub bluetooth: Radio,
     pub bright: i32,
     pub volume: (i32, i32),
     pub time: String,
@@ -119,8 +135,7 @@ pub fn look(drain: &mut Drain) -> Facts {
         (_, Some(h)) => about(h * 60.0),
         _ => String::new(),
     };
-    let w = violet::wifi::state();
-    let bt = violet::fields(&sys("bluetooth"));
+    let radios = violet::fields(&sys("radios"));
     let sound = violet::fields(&sys("audio"));
     Facts {
         known: true,
@@ -129,10 +144,8 @@ pub fn look(drain: &mut Drain) -> Facts {
         plugged,
         full_line,
         left_line: drain.line(battery),
-        wifi: if w.connected != 0 { String::from_utf8_lossy(&w.ssid).trim().to_string() + if w.ssid.is_empty() { "on" } else { "" } } else { String::new() },
-        wifi_busy: w.busy.as_deref() == Some("joining"),
-        wifi_saved: w.connected != 0 || sys("wifi saved") == "1",
-        bluetooth: bt.get("on").is_some_and(|v| v == "1"),
+        wifi: Radio::read(radios.get("wifi")),
+        bluetooth: Radio::read(radios.get("bluetooth")),
         bright: sys("brightness").trim().parse().unwrap_or(70),
         volume: (number(&sound, "volume").max(0), number(&sound, "max").max(1)),
         time: if time.is_empty() { "–:––".into() } else { time },
@@ -194,11 +207,12 @@ pub fn run(todo: Receiver<String>, told: impl Fn(Facts) + Send + 'static) {
             }
             if look_now {
                 let f = look(&mut drain);
+                let pending = f.wifi == Radio::Pending || f.bluetooth == Radio::Pending;
                 if f != was || woke {
                     was = f.clone();
                     told(f);
                 }
-                next = Instant::now() + Duration::from_secs(3);
+                next = Instant::now() + if pending { Duration::from_millis(250) } else { Duration::from_secs(3) };
             }
         }
     });
