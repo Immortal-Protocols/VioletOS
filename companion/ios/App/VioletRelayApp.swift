@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct VioletRelayApp: App {
@@ -18,11 +19,11 @@ struct VioletRelayApp: App {
 
 struct StatusView: View {
     @ObservedObject var model: RelayModel
-    @State private var code = RelayConfig.pairingCode ?? ""
+    @State private var code = RelayConfig.pairing?.grouped ?? ""
     @FocusState private var enteringCode: Bool
 
     private var joinLabel: String {
-        if let saved = RelayConfig.pairingCode, RelayConfig.normalizedCode(code) == saved {
+        if let saved = RelayConfig.pairing, RelayPairing.read(code) == .pairing(saved) {
             return "Reconnect"
         }
         return model.selectedNetwork == nil ? "Join by code" : "Connect relay"
@@ -31,6 +32,15 @@ struct StatusView: View {
     var body: some View {
         let s = model.status
         List {
+            if RelayConfig.pairAgain {
+                Section {
+                    Label("Pair with VioletOS again", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("pair-again")
+                } footer: {
+                    Text("Phone Internet is now encrypted. The code you had was for an open network and no longer works. Update VioletOS, turn on Phone Internet, then enter the new code.")
+                }
+            }
             Section {
                 Button("Find Violet networks", systemImage: "wifi") { model.findNetworks() }
                     .disabled(!model.canFindNetworks)
@@ -53,15 +63,22 @@ struct StatusView: View {
                 Button(joinLabel) {
                     if model.pair(code: code) { enteringCode = false }
                 }
-                    .disabled(model.isJoining || RelayConfig.normalizedCode(code) == nil)
+                    .disabled(model.isJoining || RelayPairing.read(code) == .invalid)
                     .accessibilityIdentifier("join")
-                row("Network", RelayConfig.pairingCode.map(RelayConfig.ssid(forCode:)) ?? "not paired", id: "network")
+                row("Network", RelayConfig.pairing?.ssid ?? "not paired", id: "network")
+                if let pairing = RelayConfig.pairing {
+                    Button("Copy Wi-Fi Password", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.setItems([[UTType.plainText.identifier: pairing.passphrase]],
+                                                      options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
+                    }
+                    .accessibilityIdentifier("copy-wifi-password")
+                }
                 row("Wi-Fi", s.hotspot ?? "—", id: "hotspot")
                 row("Background", s.background ?? "—", id: "background")
             } header: {
                 Text("VioletOS")
             } footer: {
-                Text("Turn on Phone Internet in VioletOS Settings › Phone Link and enter the code here. If the accessory connection drops when you lock your iPhone, join the Violet network in iPhone Wi-Fi Settings for a persistent connection.")
+                Text("Turn on Phone Internet in VioletOS Settings › Phone Link and enter the code here. The network is encrypted with a password made from the code. iOS saves it and rejoins by itself. If it does not, copy the password and join the network in iPhone Wi-Fi Settings.")
             }
             Section("SOCKS5 relay") {
                 row("Listener", "\(s.listenerState) :\(s.port)", id: "listener-state")
@@ -84,7 +101,7 @@ struct StatusView: View {
             }
         }
         .onChange(of: model.selectedNetwork) { _, network in
-            if let network, let saved = RelayConfig.normalizedCode(code), RelayConfig.ssid(forCode: saved) != network {
+            if let network, case .pairing(let typed) = RelayPairing.read(code), typed.ssid != network {
                 code = ""
             }
         }

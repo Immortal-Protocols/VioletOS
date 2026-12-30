@@ -19,6 +19,7 @@ use crate::{
 pub struct Sees {
     pub relay: String,
     pub relay_on: bool,
+    pub relay_again: bool,
     pub relay_failed: bool,
     pub code: String,
     pub vpn: String,
@@ -189,17 +190,21 @@ impl App {
     }
     fn relay_pieces(&self) -> Vec<P> {
         const HOW: &str = "Open Violet Relay on your iPhone and type this code there.";
+        const AGAIN: &str = "Pair your iPhone again: the connection is now encrypted and has a new code. Update Violet Relay on it first.";
         let (on, there) = (self.sees.relay_on, self.sees.relay == "online");
         let code: Vec<String> = self.sees.code.as_bytes().chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect();
         let mut out = vec![
             Piece::Row(Row::new("Go online through my iPhone").end(End::Switch(on)).act(Act::Relay(!on))),
-            Piece::Code { code: if code.len() == 3 { code.join(" ") } else { "\u{2013}".into() }, line: if on { self.relay_says().into() } else { HOW.into() }, going: on && !there && !self.sees.relay_failed },
+            Piece::Code { code: if code.len() == 5 { format!("{}\n{}", code[..3].join(" "), code[3..].join(" ")) } else { "\u{2013}".into() }, line: if on { self.relay_says().into() } else { HOW.into() }, going: on && !there && !self.sees.relay_failed },
         ];
+        if self.sees.relay_again {
+            out.insert(0, Piece::Fault(AGAIN.into()));
+        }
         if !on {
             // (the code is the radio's while it is on)
             out.push(Piece::Row(Row::new("New code").act(Act::NewCode)));
         } else if !there {
-            out.push(Piece::Note(HOW.into()));
+            out.push(Piece::Note(format!("{HOW} If it does not take the code, update Violet Relay.")));
         }
         out
     }

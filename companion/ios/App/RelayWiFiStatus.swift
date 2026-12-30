@@ -2,18 +2,15 @@ enum RelayWiFiStatus: Equatable {
     case connected
     case awaitingAddress
     case waitingForNetwork
+    /// A network with VioletOS's name but no password: someone else's.
+    case unencrypted
 
     static let violetLease = "192.168.77.2"
 
-    static func observed(targetSSID: String, currentSSID: String?, wifiIPv4: [String],
-                         requiresVioletLease: Bool) -> Self {
+    static func observed(targetSSID: String, currentSSID: String?, unencrypted: Bool = false, wifiIPv4: [String]) -> Self {
         if let currentSSID, currentSSID != targetSSID { return .waitingForNetwork }
-        if requiresVioletLease {
-            if wifiIPv4.contains(violetLease) { return .connected }
-            if currentSSID == targetSSID { return .awaitingAddress }
-        } else if currentSSID == targetSSID {
-            return .connected
-        }
-        return .waitingForNetwork
+        if unencrypted { return .unencrypted }
+        if wifiIPv4.contains(violetLease) { return .connected }
+        return currentSSID == targetSSID ? .awaitingAddress : .waitingForNetwork
     }
 }

@@ -227,7 +227,7 @@ fn handshake(axi: &mut Axi, ap: &AccessPoint, pmk: &[u8; 32], akm: u8, pmkid: Op
 
 extern "C" {
     fn station_net_host(mac: *const u8, wait_ms: u32) -> i32;
-    fn station_net_relay_password(p: *const u8, n: u32);
+    fn station_net_relay_root(root: *const u8);
     fn station_net_leased() -> i32;
 }
 pub fn leased() -> bool {
@@ -248,6 +248,23 @@ extern "C" {
 }
 pub fn handshake_report() -> u32 {
     unsafe { ap_wpa_report() }
+}
+// The keys a pairing code gives (ip/relay_link.c).
+mod relay_link {
+    extern "C" {
+        pub fn relay_root(code: *const u8, len: usize, root: *mut u8);
+        pub fn relay_wifi_key(root: *const u8, ssid: *const u8, len: usize, pmk: *mut u8);
+    }
+}
+pub fn relay_root(code: &[u8]) -> [u8; 32] {
+    let mut root = [0; 32];
+    unsafe { relay_link::relay_root(code.as_ptr(), code.len(), root.as_mut_ptr()) };
+    root
+}
+pub fn relay_wifi_key(root: &[u8; 32], ssid: &[u8]) -> [u8; 32] {
+    let mut pmk = [0; 32];
+    unsafe { relay_link::relay_wifi_key(root.as_ptr(), ssid.as_ptr(), ssid.len(), pmk.as_mut_ptr()) };
+    pmk
 }
 /// Drive the access point's 4-way handshake with the associated phone.
 /// A failed handshake waits for the phone to associate again.
@@ -282,11 +299,11 @@ pub fn profile_key(ssid: &[u8]) -> Option<[u8; 32]> {
     key
 }
 /// Serve the phone's network on the access point and wait for its DHCP lease.
-/// `password` is what the phone's SOCKS relay expects.
-pub unsafe fn host_ip(dev: *mut Axi, password: &[u8]) -> bool {
+/// `root` is what the pairing code gives.
+pub unsafe fn host_ip(dev: *mut Axi, root: &[u8; 32]) -> bool {
     DEVICE = dev;
     LINK_ERROR = false;
-    station_net_relay_password(password.as_ptr(), password.len() as u32);
+    station_net_relay_root(root.as_ptr());
     let mac = (*dev).ap.bssid;
     station_net_host(mac.as_ptr(), 0) != 0 && !LINK_ERROR
 }

@@ -1031,6 +1031,9 @@ fn link(st: &Status) -> Vec<Part> {
     if let (true, Some((word, lamp))) = (usable && on, state) {
         net.push((Row::new(word), Act::None, lamp));
     }
+    if usable && st.relay_again {
+        net.push((Row::new("Pair your iPhone again").caption("Phone internet is now encrypted, with a new code"), Act::None, Lamp::Fault));
+    }
     let mut out = vec![lit(Some("Violet Shield"), shield)];
     // (round 26: `shield-mode`) what the shield does, while it is on, and the line for the
     // one chosen
@@ -1046,7 +1049,7 @@ fn link(st: &Status) -> Vec<Part> {
     out.push(lit(Some("Phone internet"), net));
     if usable {
         out.push(Part::Code { label: "Pairing code", code: st.code.clone() });
-        out.push(Part::Note("Open Violet Relay on your iPhone, enter the code and tap Join to share its cellular internet."));
+        out.push(Part::Note("Open Violet Relay on your iPhone, enter the code and tap Join to share its cellular internet. If it does not take the code, update Violet Relay."));
         if !on {
             out.push(rows(None, vec![(Row::new("New code").icon("refresh"), Act::NewCode)]));
         }
@@ -1486,9 +1489,11 @@ fn fit_value(f: &Typography, row: Row) -> Row {
     row.value(cut)
 }
 
-/// The pairing code's key: the title line with the pad above and below (.hs-code4).
+/// The groups of four on one line of the pairing code: it has five.
+const CODE_ACROSS: usize = 3;
+/// The pairing code's key: its two lines with the pad above and below (.hs-code4).
 fn code_height() -> f32 {
-    2.0 * layout::PAD + fp::t().title.line
+    2.0 * layout::PAD + 2.0 * fp::t().title.line
 }
 
 fn chip_size() -> (f32, f32) {
@@ -2533,12 +2538,14 @@ impl Menu {
                     let bx = fp::b();
                     fp::plate(cv, fp::bounds(x, y, FULL, code_height()), bx.key);
                     let style = fp::t().title;
-                    let mut gx = x + layout::PAD_LG;
                     let groups: Vec<String> = code.as_bytes().chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect();
-                    let groups = if groups.len() == 3 { groups } else { vec!["\u{2014}".to_string()] };
-                    for group in groups {
-                        f.label(cv, style, &group, gx, y + layout::PAD, bx.ink_1);
-                        gx += f.width(style, &group) + space::S16;
+                    let groups = if groups.len() == 5 { groups } else { vec!["\u{2014}".to_string()] };
+                    for (n, line) in groups.chunks(CODE_ACROSS).enumerate() {
+                        let mut gx = x + layout::PAD_LG;
+                        for group in line {
+                            f.label(cv, style, group, gx, y + layout::PAD + n as f32 * style.line, bx.ink_1);
+                            gx += f.width(style, group) + space::S16;
+                        }
                     }
                 }
                 Part::Readout { big, value, muted, unit, caption, bar, tag } => {
@@ -4138,7 +4145,7 @@ mod tests {
     fn phone_link_has_switches_and_lamps() {
         let _held = look::hold_worn();
         look::wear(Settings::default());
-        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, relay: "online".into(), relay_on: true, code: "3FA94C0B17DE".into(), ..Status::default() };
+        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, relay: "online".into(), relay_on: true, code: "3FA94C0B17DEHJKMNPQR".into(), ..Status::default() };
         let parts = page(Page::Link, &st);
         let Part::Rows { rows, lamps, .. } = &parts[0] else { panic!() };
         assert_eq!(rows[0].1, Act::Shield(false));
@@ -4146,7 +4153,7 @@ mod tests {
         let Part::Rows { rows, lamps, .. } = &parts[1] else { panic!() };
         assert_eq!(rows[0].1, Act::Relay(false));
         assert_eq!((rows[1].0.label.as_str(), lamps[1]), ("Online through your phone", Lamp::On));
-        assert!(matches!(&parts[2], Part::Code { code, .. } if code == "3FA94C0B17DE"));
+        assert!(matches!(&parts[2], Part::Code { code, .. } if code == "3FA94C0B17DEHJKMNPQR"));
         assert!(!parts.iter().any(|p| matches!(p, Part::Rows { rows, .. } if rows.iter().any(|(_, a)| *a == Act::NewCode))), "no new code while it is on");
     }
 

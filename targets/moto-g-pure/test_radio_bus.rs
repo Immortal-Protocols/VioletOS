@@ -205,7 +205,7 @@ impl Model {
             }
         } else if bytes[5] == 0x90 {
             assert_eq!(&bytes[2..6], &[8, 0x84, 1, 0x90]);
-            assert_eq!(bytes[7], 2);
+            assert!(bytes[7] == 2 || bytes[7] == 2 | super::softap::OWN_MAC << 2);
         } else if bytes[36] == 7 {
             assert_eq!(bytes.len(), 128);
             assert_eq!(bytes[75], 4);
@@ -232,6 +232,8 @@ impl Model {
                 reply[36..42].copy_from_slice(&[2, 17, 34, 51, 68, 85]);
             }
             self.inject(1, &reply);
+        } else if bytes[36] == 0x11 && bytes[64] == super::softap::BSS {
+            // The access point's own network: its address is not the station's.
         } else if bytes[36] == 0x11 {
             let expected = match (self.invalid_mac, self.station_seed) {
                 (true, Some(seed)) => {

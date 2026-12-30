@@ -842,6 +842,9 @@ impl Wifi {
                     m.put_text(code.as_bytes());
                     self.queue.push_back((Step::Relay, m));
                     self.poll();
+                } else if old_relay_code(code.as_bytes()) {
+                    // Its network was open. Settings makes a new code and says so.
+                    log!("phone internet: the saved code is an old one, so it stays off until it is paired again");
                 }
             }
         }
@@ -1102,7 +1105,7 @@ impl Wifi {
     /// Relay joins a network this phone hosts and lends it cellular data.
     ///
     ///   relay              state=off|starting|waiting|joined|online|unavailable|busy failure=N
-    ///   relay on CODE      host the network for a 12-character pairing code
+    ///   relay on CODE      host the network (WPA2) for a 20-character pairing code
     ///   relay off          stop hosting
     ///
     /// Only an app with wifi-admin (`admin`; Settings) may turn it on or off;
@@ -1136,7 +1139,7 @@ impl Wifi {
             Some("on") if self.power_off_requested() => String::from("error Wi-Fi is off\n"),
             Some("on") => {
                 let Some(code) = words.next().filter(|c| valid_relay_code(c.as_bytes())) else {
-                    return String::from("error usage: relay on CODE (12 of 0-9 A-F)\n");
+                    return String::from("error usage: relay on CODE (20 of 0-9 A-Z without I L O U)\n");
                 };
                 if self.job.is_some() {
                     return String::from("error busy\n");

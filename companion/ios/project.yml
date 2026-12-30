@@ -21,6 +21,8 @@ targets:
       properties:
         UILaunchScreen: {}
         CFBundleDisplayName: Violet Relay
+        CFBundleShortVersionString: "2.0"
+        CFBundleVersion: "2"
         NSLocalNetworkUsageDescription: >-
           Violet Relay accepts SOCKS5 connections from your VioletOS phone over
           Wi-Fi and forwards them over this iPhone's cellular data.

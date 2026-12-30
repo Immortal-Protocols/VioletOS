@@ -26,17 +26,16 @@ pub struct Config {
     pub ssid_len: usize,
     pub bssid: [u8; 6],
     pub channel: u8,
-    pub wpa2: bool,
 }
 
 impl Config {
     pub const fn empty() -> Self {
-        Self { ssid: [0; 32], ssid_len: 0, bssid: [0; 6], channel: 0, wpa2: false }
+        Self { ssid: [0; 32], ssid_len: 0, bssid: [0; 6], channel: 0 }
     }
 
     pub fn capability(&self) -> u16 {
-        // ESS, short preamble, short slot time and privacy when WPA2 is enabled.
-        0x0001 | 0x0020 | 0x0400 | if self.wpa2 { 0x0010 } else { 0 }
+        // ESS, short preamble, short slot time and privacy: there is no open network.
+        0x0001 | 0x0020 | 0x0400 | 0x0010
     }
 
     fn ies(&self, out: &mut [u8], beacon: bool) -> usize {
@@ -57,10 +56,8 @@ impl Config {
         }
         ie(42, &[0]);
         ie(50, &EXTENDED_RATES);
-        if self.wpa2 {
-            out[pos..pos + RSN.len()].copy_from_slice(RSN);
-            pos += RSN.len();
-        }
+        out[pos..pos + RSN.len()].copy_from_slice(RSN);
+        pos += RSN.len();
         pos
     }
 
@@ -89,13 +86,8 @@ impl Config {
         b[48] = 0xff; // no STA record of an AP
         b[50..52].copy_from_slice(&0u16.to_le_bytes()); // 1 Mbit/s CCK
         b[52] = 1; // non-HT basic PHY: ERP
-        if self.wpa2 {
-            b[53] = 7; // AUTH_MODE_WPA2_PSK
-            b[54] = 6; // ENUM_ENCRYPTION3_ENABLED
-        } else {
-            b[53] = 0; // AUTH_MODE_OPEN
-            b[54] = 1; // ENUM_ENCRYPTION_DISABLED
-        }
+        b[53] = 7; // AUTH_MODE_WPA2_PSK
+        b[54] = 6; // ENUM_ENCRYPTION3_ENABLED
         b[55] = 3; // HR/DSSS and ERP
         b[57] = 1; // ucIsApMode
         b[58] = GROUP_WTBL;

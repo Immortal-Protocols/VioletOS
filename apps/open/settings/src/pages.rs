@@ -322,6 +322,8 @@ pub struct Status {
     pub relay_failure: u32,
     /// Phone internet is chosen on (kept in /data/relay), and the code Violet Relay is given.
     pub relay_on: bool,
+    /// The iPhone has a code of the time when the network was open: it is paired again.
+    pub relay_again: bool,
     pub code: String,
     pub battery: i32,
     pub readings: super::battery::Readings,

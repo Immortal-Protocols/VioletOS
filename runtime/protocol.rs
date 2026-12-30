@@ -460,26 +460,43 @@ pub const CELL_FLAG_SIM_KNOWN: u32 = 1 << 28;
 
 /// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
 /// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.
-/// EXECUTE 1 turns it on with the pairing code in the text (12 characters: the
-/// network tag, then the relay password); EXECUTE 0 turns it off; EXECUTE 2 returns
+/// EXECUTE 1 turns it on with the pairing code in the text (RELAY_CODE_LEN characters:
+/// the network's tag, then the secret); EXECUTE 0 turns it off; EXECUTE 2 returns
 /// a new random pairing code. The launcher and the Open Runtime (for Settings) may send it.
+/// The network is always WPA2 and its password comes from the code
+/// (targets/moto-g-pure/ip/relay_link.c).
 pub const RELAY: u32 = 29;
 pub const RELAY_OFF: u32 = 0;
 pub const RELAY_STARTING: u32 = 1;
 pub const RELAY_WAITING: u32 = 2;
 pub const RELAY_JOINED: u32 = 3;
 pub const RELAY_ONLINE: u32 = 4;
-pub const RELAY_CODE_LEN: usize = 12;
-/// Network name for a pairing code: "VioletRelayOpen-" + its first four characters.
+/// The alphabet has no I, L, O or U: 5 bits a character.
+pub const RELAY_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub const RELAY_CODE_LEN: usize = 20;
+/// The code's first characters name the network; the other 80 bits are secret.
+pub const RELAY_TAG_LEN: usize = 4;
+/// Codes of 12 characters came with an open network, which nothing hosts any more.
+pub const RELAY_OLD_CODE_LEN: usize = 12;
+/// Network name for a pairing code: "VioletRelay-" + its tag. (An older Violet Relay looks
+/// for "VioletRelayOpen-" and does not see it.)
 pub fn relay_ssid(code: &[u8], out: &mut [u8; 32]) -> usize {
-    let prefix = b"VioletRelayOpen-";
+    let prefix = b"VioletRelay-";
     out[..prefix.len()].copy_from_slice(prefix);
-    out[prefix.len()..prefix.len() + 4].copy_from_slice(&code[..4]);
-    prefix.len() + 4
+    out[prefix.len()..prefix.len() + RELAY_TAG_LEN].copy_from_slice(&code[..RELAY_TAG_LEN]);
+    prefix.len() + RELAY_TAG_LEN
 }
+/// A pairing code from random bytes, 5 bits of each.
+pub fn relay_code(random: &[u8; RELAY_CODE_LEN]) -> [u8; RELAY_CODE_LEN] {
+    random.map(|b| RELAY_ALPHABET[(b & 31) as usize])
+}
+/// `code` is the whole text: a longer or shorter one is not cut to fit.
 pub fn valid_relay_code(code: &[u8]) -> bool {
-    code.len() >= RELAY_CODE_LEN
-        && code[..RELAY_CODE_LEN].iter().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'))
+    code.len() == RELAY_CODE_LEN && code.iter().all(|c| RELAY_ALPHABET.contains(c))
+}
+/// A code of the open network's time: its owner has to pair again.
+pub fn old_relay_code(code: &[u8]) -> bool {
+    code.len() == RELAY_OLD_CODE_LEN && code.iter().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'))
 }
 
 pub const STORAGE_DIAGNOSTIC: u32 = 0x300;

@@ -696,14 +696,14 @@ impl Axi {
 
     /// Start beaconing as an access point. Mirrors gen4m p2pFuncStartGO:
     /// channel grant, activate the P2P-network BSS, BSS info, beacon, PM BSS created.
-    pub fn start_ap(&mut self, ssid: &[u8], channel: u8, wpa2: bool) -> Result<(), u32> {
+    pub fn start_ap(&mut self, ssid: &[u8], channel: u8) -> Result<(), u32> {
         if ssid.is_empty() || ssid.len() > 32 {
             return Err(56);
         }
         let mut bssid = self.station;
         bssid[0] = (bssid[0] | 2) & !1;
         bssid[5] ^= 1;
-        self.ap = softap::Config { ssid: [0; 32], ssid_len: ssid.len(), bssid, channel, wpa2 };
+        self.ap = softap::Config { ssid: [0; 32], ssid_len: ssid.len(), bssid, channel };
         self.ap.ssid[..ssid.len()].copy_from_slice(ssid);
         self.ap_mode = true;
         self.client_state = 0;
@@ -767,7 +767,7 @@ impl Axi {
                 self.ap_mgmt(&out[..n], softap::CLIENT_WTBL)?;
             }
             softap::Request::Assoc { from, reassoc, listen, rsn } => {
-                if from != self.peer || self.client_state == 0 || rsn != self.ap.wpa2 {
+                if from != self.peer || self.client_state == 0 || !rsn {
                     return Ok(());
                 }
                 let n = self.ap.assoc_response(&from, reassoc, 1, &mut out);
@@ -781,8 +781,8 @@ impl Axi {
                 self.client_state = 2;
                 self.new_client = true;
                 self.basic_rate = 0;
-                // Open networks carry data immediately; WPA2 waits for the 4-way handshake.
-                self.pairwise_ready = !self.ap.wpa2;
+                // No data until the 4-way handshake has installed the keys.
+                self.pairwise_ready = false;
             }
             softap::Request::Leave(from) => {
                 if from == self.peer {
@@ -814,7 +814,7 @@ impl Axi {
         if frame[..6] != self.peer {
             return Ok(());
         }
-        self.transmit_ethernet(&frame[..ethernet.len()], self.ap.wpa2, true)
+        self.transmit_ethernet(&frame[..ethernet.len()], true, true)
     }
     /// Service management frames and return the next data frame (Ethernet) or EAPOL body.
     pub fn ap_poll(&mut self, out: &mut [u8], eapol: &mut [u8]) -> Result<(usize, usize), u32> {
@@ -851,6 +851,10 @@ impl Axi {
                     let size = declared.min(body.len()).min(eapol.len());
                     eapol[..size].copy_from_slice(&body[..size]);
                     return Ok((0, size));
+                }
+                // Data the phone did not encrypt is not from the phone.
+                if !self.pairwise_ready || !super::station::decrypted(p) {
+                    continue;
                 }
                 return Ok((len, 0));
             }

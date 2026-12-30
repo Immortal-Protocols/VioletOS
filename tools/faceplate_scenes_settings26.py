@@ -5,14 +5,14 @@ The handset of these scenes answers what the reference's Settings shows (handset
 four applications built by the agent (Tide table 412 KB, Bread timer 96, Weather 688, Meld
 734), Weather allowed the network and where you are; Violet Shield off, waiting, linked, or
 linked with Maps and Chess frozen, its mode Enforce; Phone internet off, waiting, online or
-failed; the pairing code 3FA9 4C0B 17DE; a passcode set or not.
+failed; the pairing code 3FA9 4C0B 17DE HJKM NPQR; a passcode set or not.
 
 "consents NAME" is the verb Settings asks for an application's answers with; the runtime has
 no such verb yet (the port's needs), so here it is answered as the reference's sim has it.
 """
 from faceplate_scenes import CATALOG, app
 
-CODE = "3FA94C0B17DE"
+CODE = "3FA94C0B17DEHJKMNPQR"
 APPS = "".join(f"{n}\t{kb * 1024}\t{t}\n" for n, kb, t in [
     ("tide", 412, "Tide table"), ("bread", 96, "Bread timer"), ("weather", 688, "Weather"), ("meld", 734, "Meld")])
 USES = {"weather": "net=allow location=allow mic=ask camera=ask bluetooth=ask install-apps=ask",

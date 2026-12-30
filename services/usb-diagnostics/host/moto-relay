@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Start the VioletOS phone-relay access point and run the HTTPS test through it.
 
-Provisions a one-boot WPA2 profile named VioletRelay-XXXX (or VioletRelayOpen-XXXX
-with --open), writes the join details for the companion app, then asks Radio to host
-the network and fetch a UUID through the phone's SOCKS5 relay.
+Makes a pairing code, provisions a one-boot profile for its network VioletRelay-XXXX
+(WPA2), writes the code for the companion app, then asks Radio to host the network and
+fetch a UUID through the phone's relay.
 """
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -17,39 +18,35 @@ from pathlib import Path
 BUILD = Path(__file__).resolve().parents[3] / "build"
 
 
+# runtime/protocol.rs RELAY_ALPHABET and RELAY_CODE_LEN; the keys are targets/moto-g-pure/ip/relay_link.c's.
+ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def root_key(code):
+    """What Radio derives the Wi-Fi password and the link's key from."""
+    return hmac.digest(b"VioletOS Phone Internet 2", code.encode(), hashlib.sha256)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--open", action="store_true", help="host an open network")
     parser.add_argument("--details", type=Path, default=BUILD / "relay-pairing.json")
     parser.add_argument("--wait", type=int, default=200, help="seconds to wait for the result")
     parser.add_argument("--new", action="store_true",
                         help="make a new network instead of reusing the saved pairing")
     args = parser.parse_args()
     # Reusing the network the phone already saved lets it rejoin without the iOS "Join" prompt.
-    saved = json.loads(args.details.read_text()) if args.details.exists() and not args.new else None
-    if saved and saved["ssid"].startswith("VioletRelayOpen-") == args.open:
-        ssid = saved["ssid"].encode()
-        if saved.get("pmk"):
-            pmk = bytes.fromhex(saved["pmk"])
-        elif saved["passphrase"]:
-            pmk = hashlib.pbkdf2_hmac("sha1", saved["passphrase"].encode(), ssid, 4096, 32)
-        else:  # open network from an older pairing file: only the SOCKS half of the key matters
-            pmk = bytes.fromhex(saved["socks_password"]).ljust(32, b"\0")
-        details = {**saved, "pmk": pmk.hex()}
-    else:
-        tag = secrets.token_hex(2).upper()
-        ssid = (f"VioletRelayOpen-{tag}" if args.open else f"VioletRelay-{tag}").encode()
-        passphrase = secrets.token_urlsafe(12)
-        pmk = hashlib.pbkdf2_hmac("sha1", passphrase.encode(), ssid, 4096, 32)
-        details = {"ssid": ssid.decode(), "passphrase": "" if args.open else passphrase,
-                   "socks_user": "violet", "socks_password": pmk[:8].hex(), "pmk": pmk.hex()}
-    args.details.write_text(json.dumps(details, indent=2) + "\n")
+    saved = json.loads(args.details.read_text()) if args.details.exists() and not args.new else {}
+    # A file without a code is from the time of the open network.
+    code = saved.get("pairing_code") or "".join(secrets.choice(ALPHABET) for _ in range(20))
+    ssid = f"VioletRelay-{code[:4]}".encode()
+    args.details.touch(mode=0o600)
+    args.details.write_text(json.dumps({"ssid": ssid.decode(), "pairing_code": code}, indent=2) + "\n")
     nonce = (secrets.randbelow(0xFFFFFFFE) + 1).to_bytes(4, "little")
-    record = nonce + bytes([len(ssid)]) + ssid.ljust(32, b"\0") + pmk + int(time.time()).to_bytes(4, "little")
-    code = subprocess.run([BUILD / "moto-package", "provision-wpa2"], input=record).returncode
-    if code:
-        raise SystemExit(code)  # moto-package has said why
-    print(f"Hosting {ssid.decode()}; pairing details in {args.details}", flush=True)
+    record = nonce + bytes([len(ssid)]) + ssid.ljust(32, b"\0") + root_key(code) + int(time.time()).to_bytes(4, "little")
+    failed = subprocess.run([BUILD / "moto-package", "provision-wpa2"], input=record).returncode
+    if failed:
+        raise SystemExit(failed)  # moto-package has said why
+    print(f"Hosting {ssid.decode()}; pairing code in {args.details}", flush=True)
     result = subprocess.run([BUILD / "moto-package", "join-wifi"], env={**os.environ, "MOTO_WIFI_WAIT": str(args.wait)})
     raise SystemExit(result.returncode)
 

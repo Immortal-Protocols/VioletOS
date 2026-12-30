@@ -8,6 +8,7 @@
 #include "lwip/timeouts.h"
 #include "netif/ethernet.h"
 #include "cell_netif.h"
+#include "relay_link.h"
 #ifdef VIOLET_NATIVE_VPN
 #include "vpn_netif.h"
 #endif
@@ -224,11 +225,10 @@ void station_net_close(void) {
   }
   hosting = leased = 0;
 }
-void station_net_relay_password(const unsigned char *p, unsigned n) {
-  if (n > sizeof(relay_password))
-    n = sizeof(relay_password);
-  memcpy(relay_password, p, n);
-  relay_password_len = n;
+// The pairing's root key (relay_link.c), for the network about to be hosted.
+void station_net_relay_root(const unsigned char root[32]) {
+  relay_passphrase(root, (char *)relay_password);
+  relay_password_len = RELAY_PASSPHRASE - 1;
 }
 // Host the phone's network and wait up to wait_ms for it to take the lease.
 int station_net_host(const unsigned char *mac, unsigned wait_ms) {

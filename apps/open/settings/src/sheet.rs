@@ -289,6 +289,11 @@ const SCENE_GAP: f32 = 32.0;
 const TWO_LINES: f32 = 22.0 + 2.0 + 20.0;
 /// A box with a code in it, one that is as full as the battery, and a key of the figures.
 const CODE_BOX: f32 = 148.0;
+/// A further line of a code, and how much of its box they are.
+const CODE_LINE: f32 = 40.0;
+fn code_more(code: &str) -> f32 {
+    CODE_LINE * code.matches('\n').count() as f32
+}
 const LEVEL_BOX: f32 = 148.0;
 const DIGIT: f32 = s::ROW;
 /// The small arrow stands so far behind the name it belongs to.
@@ -427,7 +432,7 @@ impl<A> Piece<A> {
             Piece::Row(r) => r.high(),
             Piece::Tiles { across, high, all, .. } => tile_at(all.len().max(1) - 1, *across, *high)[1] + high,
             Piece::Slider(_) | Piece::Choice { .. } | Piece::Field { .. } => s::ROW,
-            Piece::Code { .. } => CODE_BOX,
+            Piece::Code { code, .. } => CODE_BOX + code_more(code),
             Piece::Level { .. } => LEVEL_BOX,
             Piece::Figure { .. } => s::FIGURE_H,
             Piece::Used { .. } => s::USED_H,
@@ -556,7 +561,7 @@ impl<A> Sheet<A> {
                         part(x + TILE_SIGN, y + dy + TILE_SIGN, signs::SIDE);
                     }
                 }
-                Piece::Code { going: true, .. } => part(180.0 - 12.0, y + 108.0, 24.0),
+                Piece::Code { code, going: true, .. } => part(180.0 - 12.0, y + 108.0 + code_more(code), 24.0),
                 Piece::Nothing { ring: true, .. } => part(180.0 - RING / 2.0, y, RING),
                 Piece::Scene { picture: Picture::Made(m), .. } => {
                     if m.borrow().moves() != fp::made::Moves::Still {
@@ -670,7 +675,10 @@ impl Pen<'_> {
             Piece::Fault(text) => s::note(cv, f, &s::note_lines(f, text), y, t.fault),
             Piece::Code { code, line, going: busy } => {
                 s::tile(cv, y, h, t.tile);
-                p::mid(cv, f, s::code_style(), code, 180.0, y + 28.0, t.ink);
+                for (i, part) in code.lines().enumerate() {
+                    p::mid(cv, f, s::code_style(), part, 180.0, y + 28.0 + CODE_LINE * i as f32, t.ink);
+                }
+                let y = y + code_more(code);
                 s::note_mid(cv, f, &s::mid_lines(f, line), y + 80.0, t.soft);
                 if *busy {
                     going(cv, 180.0, y + 120.0, self.at);

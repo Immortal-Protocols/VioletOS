@@ -947,6 +947,7 @@ def bearssl_wifitls_items(src: Path) -> list[tuple[Path, list[str]]]:
     items = [(f, bear_flags) for f in files]
     items.append((REPO / "targets/moto-g-pure/eap_tls_bearssl.c", adapter_flags))
     items.append((REPO / "tests/integration/radio/eap_server.c", adapter_flags))
+    items.append((REPO / "targets/moto-g-pure/ip/relay_link.c", adapter_flags))
     return items
 
 

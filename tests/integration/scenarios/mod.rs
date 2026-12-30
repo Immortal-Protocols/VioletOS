@@ -35,6 +35,7 @@ mod turn;
 mod ui_tree;
 mod usb_access;
 mod wifi;
+mod phone_internet;
 mod voice_header;
 mod usb_serial;
 mod gpu3d;

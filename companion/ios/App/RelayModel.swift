@@ -5,10 +5,8 @@ import NetworkExtension
 import UIKit
 
 /// App configuration. Read from launch arguments (`-key value` lands in UserDefaults' argument domain)
-/// and persisted so a later plain launch keeps the pairing secret.
+/// and persisted so a later plain launch keeps the pairing.
 enum RelayConfig {
-    static let username = "violet"
-    static let ssidPrefix = "VioletRelayOpen-"
     // Keep in sync with the Moto's relay clients in targets/moto-g-pure/ip.
     static let handsetPort: UInt16 = 1081
     static var port: UInt16 {
@@ -16,49 +14,40 @@ enum RelayConfig {
         return (1...65535).contains(v) ? UInt16(v) : handsetPort
     }
 
-    static var pairingSecret: String {
-        let d = UserDefaults.standard
-        if let fromArgs = d.volatileDomain(forName: UserDefaults.argumentDomain)["pairingSecret"] as? String,
-           !fromArgs.isEmpty {
-            d.set(fromArgs, forKey: "pairingSecret")
-            return fromArgs
+    /// The pairing with VioletOS, from `-pairingCode CODE` or what was saved. There is no fallback:
+    /// without a pairing the relay is off.
+    static var pairing: RelayPairing? {
+        get {
+            let d = UserDefaults.standard
+            if let given = d.volatileDomain(forName: UserDefaults.argumentDomain)["pairingCode"] as? String,
+               case .pairing(let pairing) = RelayPairing.read(given) {
+                save(pairing)
+                return pairing
+            }
+            guard let saved = d.string(forKey: "pairing2"), case .pairing(let pairing) = RelayPairing.read(saved) else { return nil }
+            return pairing
         }
-        if let env = ProcessInfo.processInfo.environment["VIOLET_PAIRING_SECRET"], !env.isEmpty { return env }
-        if let code = pairingCode { return String(code.suffix(8)) }
-        return d.string(forKey: "pairingSecret") ?? "violet-dev"
+        set { save(newValue) }
     }
 
-    /// The 12-character code shown on VioletOS's Phone Internet page: the first four
-    /// characters name the network, the last eight are the relay password.
-    static var pairingCode: String? {
-        get { UserDefaults.standard.string(forKey: "pairingCode") }
-        set {
-            UserDefaults.standard.set(newValue, forKey: "pairingCode")
-            // A code replaces any secret set by the Mac tools.
-            if newValue != nil { UserDefaults.standard.removeObject(forKey: "pairingSecret") }
-        }
+    private static func save(_ pairing: RelayPairing?) {
+        UserDefaults.standard.set(pairing?.code, forKey: "pairing2")
+        if pairing != nil { pairAgain = false }
     }
 
-    /// Uppercase hex only; spaces and dashes are ignored. Nil unless exactly 12 characters.
-    static func normalizedCode(_ text: String) -> String? {
-        let code = text.uppercased().filter { !" -".contains($0) }
-        guard code.count == 12, code.allSatisfy({ "0123456789ABCDEF".contains($0) }) else { return nil }
-        return code
+    /// The code saved here was for the open network of an older VioletOS. Kept until the iPhone is paired again.
+    static var pairAgain: Bool {
+        get { UserDefaults.standard.bool(forKey: "pairAgain") }
+        set { UserDefaults.standard.set(newValue, forKey: "pairAgain") }
     }
 
-    static func ssid(forCode code: String) -> String { ssidPrefix + code.prefix(4) }
-
-    static func isVioletNetwork(_ ssid: String) -> Bool {
-        guard ssid.hasPrefix(ssidPrefix) else { return false }
-        let suffix = ssid.dropFirst(ssidPrefix.count)
-        return suffix.count == 4 && suffix.allSatisfy { "0123456789ABCDEF".contains($0) }
-    }
-
-    /// `-joinSSID NAME [-joinPassphrase PASS]` from the launch arguments only (not persisted).
-    static var joinRequest: (ssid: String, passphrase: String)? {
-        let args = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-        guard let ssid = args["joinSSID"] as? String, !ssid.isEmpty else { return nil }
-        return (ssid, (args["joinPassphrase"] as? String) ?? "")
+    /// Violet Relay 1.0 kept a 12-character code for an open network and its proxy password.
+    /// Neither is used again.
+    static func dropOpenPairing(_ d: UserDefaults = .standard) {
+        let had = d.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "") ?? [:]
+        if had["pairingCode"] != nil || had["pairingSecret"] != nil { d.set(true, forKey: "pairAgain") }
+        d.removeObject(forKey: "pairingCode")
+        d.removeObject(forKey: "pairingSecret")
     }
 
     /// Simulator demos: `-hostMapB64 <base64 of {"drop.c2-exfil.test":"127.0.0.1:9999"}>` sends test names to local
@@ -123,10 +112,13 @@ final class RelayModel: ObservableObject {
     }
 
     private var started = false
+    private var serving = false
     private let clock = ContinuousClock()
-    private var targetSSID = RelayConfig.pairingCode.map(RelayConfig.ssid(forCode:))
+    private var targetSSID = RelayConfig.pairing?.ssid
     private var joinPhase: JoinPhase?
     private var currentSSID: String?
+    /// The network this iPhone is on has no password: not VioletOS's, whatever its name is.
+    private var unencrypted = false
     private var wifiIPv4: [String] = []
     private var wifiRevision = 0
     private var checkingSSID = false
@@ -151,8 +143,9 @@ final class RelayModel: ObservableObject {
     }
 
     init() {
-        server = RelayServer(port: RelayConfig.port, username: RelayConfig.username, password: RelayConfig.pairingSecret)
-        status = RelayStatus(updatedAt: Date(), launchedAt: launchedAt, listenerState: "starting", port: 0, requestedPort: RelayConfig.port,
+        RelayConfig.dropOpenPairing()
+        server = RelayServer(port: RelayConfig.port, username: "violet", password: RelayConfig.pairing?.passphrase ?? "")
+        status = RelayStatus(updatedAt: Date(), launchedAt: launchedAt, listenerState: "stopped", port: 0, requestedPort: RelayConfig.port,
                              wifiIPv4: [], allIPv4: [:], cellularAvailable: false, activeConnections: 0,
                              totalConnections: 0, failedConnections: 0, authFailures: 0, bytesUp: 0, bytesDown: 0)
     }
@@ -170,28 +163,40 @@ final class RelayModel: ObservableObject {
         }
         cellMonitor.start(queue: .main)
         StandIns.shared.start(kinds: Set(RelayConfig.hostMap.values.filter { $0.hasPrefix("standin:") }.map { String($0.dropFirst(8)) }))
-        server.start()
+        forgetNetworks(prefix: RelayPairing.openPrefix)
+        if let pairing = RelayConfig.pairing { serve(pairing) }
         if let ssid = RelayConfig.forgetSSID, !ssid.isEmpty {
             if ssid.hasSuffix("*") {
                 // "VioletRelay*" removes every configuration this app saved with that prefix.
-                let prefix = String(ssid.dropLast())
-                NEHotspotConfigurationManager.shared.getConfiguredSSIDs { [weak self] ssids in
-                    let matches = ssids.filter { $0.hasPrefix(prefix) }
-                    matches.forEach { NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: $0) }
-                    Task { @MainActor in
-                        self?.hotspotMessage = "removed \(matches.count) configurations matching \(ssid)"
-                    }
-                }
+                forgetNetworks(prefix: String(ssid.dropLast()))
             } else {
                 NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
                 hotspotMessage = "removed configuration for \(ssid)"
             }
         }
-        if let join = RelayConfig.joinRequest { joinNetwork(ssid: join.ssid, passphrase: join.passphrase) }
+        // `-join YES`: the Mac tools join the paired network without a tap.
+        if UserDefaults.standard.bool(forKey: "join"), let pairing = RelayConfig.pairing { join(pairing) }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
         refresh()
+    }
+
+    private func serve(_ pairing: RelayPairing) {
+        server.setPassword(pairing.passphrase)
+        guard !serving else { return }
+        serving = true
+        server.start()
+    }
+
+    /// Remove the Wi-Fi networks with this prefix that this app saved in iOS.
+    private func forgetNetworks(prefix: String) {
+        NEHotspotConfigurationManager.shared.getConfiguredSSIDs { ssids in
+            for ssid in ssids where ssid.hasPrefix(prefix) {
+                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+                relayLog.info("removed the saved network \(ssid, privacy: .public)")
+            }
+        }
     }
 
     private func handleAccessoryEvent(_ event: ASAccessoryEvent) {
@@ -218,7 +223,7 @@ final class RelayModel: ObservableObject {
     }
 
     private func refreshKnownNetworks() {
-        knownNetworks = Set(accessories.accessories.compactMap(\.ssid).filter(RelayConfig.isVioletNetwork)).sorted()
+        knownNetworks = Set(accessories.accessories.compactMap(\.ssid).filter(RelayPairing.isVioletNetwork)).sorted()
     }
 
     func findNetworks() {
@@ -226,7 +231,7 @@ final class RelayModel: ObservableObject {
         pickerOpen = true
         pendingNetwork = nil
         let descriptor = ASDiscoveryDescriptor()
-        descriptor.ssidPrefix = RelayConfig.ssidPrefix
+        descriptor.ssidPrefix = RelayPairing.ssidPrefix
         let item = ASPickerDisplayItem(name: "VioletOS Phone Internet", productImage: image, descriptor: descriptor)
         accessories.showPicker(for: [item]) { [weak self] error in
             guard let error else { return }
@@ -234,14 +239,14 @@ final class RelayModel: ObservableObject {
                 guard let self else { return }
                 self.pickerOpen = false
                 guard (error as? ASError)?.code != .userCancelled else { return }
-                self.hotspotMessage = "Couldn't find Violet networks. Check Phone Internet on VioletOS or join by code."
+                self.hotspotMessage = "Couldn't find Violet networks. Check that Phone Internet is on and VioletOS is up to date, or join by code."
                 self.refresh()
             }
         }
     }
 
     func selectNetwork(_ ssid: String) {
-        guard RelayConfig.isVioletNetwork(ssid) else { return }
+        guard RelayPairing.isVioletNetwork(ssid) else { return }
         selectedNetwork = ssid
         hotspotMessage = "Enter the pairing code shown on VioletOS"
         refresh()
@@ -251,20 +256,27 @@ final class RelayModel: ObservableObject {
     @discardableResult
     func pair(code text: String) -> Bool {
         guard !isJoining else { return false }
-        guard let code = RelayConfig.normalizedCode(text) else {
-            hotspotMessage = "That code isn't 12 letters and numbers (0-9, A-F)"
+        let pairing: RelayPairing
+        switch RelayPairing.read(text) {
+        case .pairing(let read):
+            pairing = read
+        case .outdated:
+            hotspotMessage = RelayPairing.outdated
+            refresh()
+            return false
+        case .invalid:
+            hotspotMessage = "That code isn't the \(RelayPairing.length) letters and numbers VioletOS shows"
             refresh()
             return false
         }
-        let ssid = RelayConfig.ssid(forCode: code)
-        if let selectedNetwork, selectedNetwork != ssid {
+        if let selectedNetwork, selectedNetwork != pairing.ssid {
             hotspotMessage = "That code is for a different Violet network"
             refresh()
             return false
         }
-        RelayConfig.pairingCode = code
-        server.setPassword(String(code.suffix(8)))
-        joinNetwork(ssid: ssid, passphrase: "")
+        RelayConfig.pairing = pairing
+        serve(pairing)
+        join(pairing)
         return true
     }
 
@@ -280,10 +292,11 @@ final class RelayModel: ObservableObject {
         checkingSSID = true
         let revision = wifiRevision
         Task {
-            let ssid = await NEHotspotNetwork.fetchCurrent()?.ssid
+            let network = await NEHotspotNetwork.fetchCurrent()
             checkingSSID = false
             if revision == wifiRevision {
-                currentSSID = ssid
+                currentSSID = network?.ssid
+                unencrypted = network?.securityType == .open
                 nextSSIDCheck = clock.now.advanced(by: .seconds(2))
                 refresh()
             }
@@ -293,10 +306,10 @@ final class RelayModel: ObservableObject {
     private var connectionMessage: String? {
         if let hotspotMessage { return hotspotMessage }
         guard let targetSSID else { return nil }
-        let violet = RelayConfig.isVioletNetwork(targetSSID)
-        let observed = RelayWiFiStatus.observed(targetSSID: targetSSID, currentSSID: currentSSID,
-                                               wifiIPv4: needsNewLease ? [] : wifiIPv4, requiresVioletLease: violet)
-        switch observed {
+        switch RelayWiFiStatus.observed(targetSSID: targetSSID, currentSSID: currentSSID, unencrypted: unencrypted,
+                                        wifiIPv4: needsNewLease ? [] : wifiIPv4) {
+        case .unencrypted:
+            return "\(targetSSID) is not encrypted, so it is not your VioletOS. Leave it in iPhone Wi-Fi Settings."
         case .connected:
             if !isJoining { joinPhase = nil }
             return "Connected to \(targetSSID)"
@@ -309,7 +322,7 @@ final class RelayModel: ObservableObject {
             case .waiting(let until) where clock.now < until:
                 return "Connecting to \(targetSSID)…"
             case .needsSettings:
-                return "iOS couldn’t join \(targetSSID). Try Reconnect or join it in iPhone Wi-Fi Settings."
+                return "iOS couldn’t join \(targetSSID). Try Reconnect, or tap Copy Wi-Fi Password and join it in iPhone Wi-Fi Settings."
             case .waiting, .failed:
                 return "Still waiting for \(targetSSID). Check Phone Internet on VioletOS, then try Reconnect."
             case nil:
@@ -318,10 +331,11 @@ final class RelayModel: ObservableObject {
         }
     }
 
-    /// Use the system accessory join for approved accessories. A code-only join
-    /// can use iOS's persistent configuration when the network permits it.
-    func joinNetwork(ssid: String, passphrase: String) {
+    /// Join with a configuration that iOS saves, so it rejoins by itself, also with the screen
+    /// locked. The accessory join is the second choice: iOS ends it when the screen locks.
+    private func join(_ pairing: RelayPairing) {
         guard !isJoining else { return }
+        let ssid = pairing.ssid
         let hasLease = Self.ipv4Addresses()["en0"]?.contains(RelayWiFiStatus.violetLease) == true
         if let targetSSID, targetSSID != ssid, hasLease { needsNewLease = true }
         targetSSID = ssid
@@ -333,21 +347,21 @@ final class RelayModel: ObservableObject {
             defer { refresh() }
             let currentSSID = await NEHotspotNetwork.fetchCurrent()?.ssid
             let hasLease = Self.ipv4Addresses()["en0"]?.contains(RelayWiFiStatus.violetLease) == true
-            if currentSSID == ssid || (currentSSID == nil && hasLease && !needsNewLease && RelayConfig.isVioletNetwork(ssid)) {
+            if currentSSID == ssid || (currentSSID == nil && hasLease && !needsNewLease) {
                 if currentSSID == ssid { needsNewLease = false }
                 joinPhase = .waiting(clock.now.advanced(by: .seconds(15)))
                 return
             }
             let manager = NEHotspotConfigurationManager.shared
             do {
-                if passphrase.isEmpty, let accessory = accessories.accessories.first(where: { $0.ssid == ssid }) {
-                    try await manager.joinAccessoryHotspotWithoutSecurity(accessory)
-                } else {
-                    let config = passphrase.isEmpty
-                        ? NEHotspotConfiguration(ssid: ssid)
-                        : NEHotspotConfiguration(ssid: ssid, passphrase: passphrase, isWEP: false)
-                    config.joinOnce = false
+                let config = NEHotspotConfiguration(ssid: ssid, passphrase: pairing.passphrase, isWEP: false)
+                config.joinOnce = false
+                do {
                     try await manager.apply(config)
+                } catch let error as NSError where error.domain == NEHotspotConfigurationErrorDomain
+                    && error.code == NEHotspotConfigurationError.systemDenied.rawValue {
+                    guard let accessory = accessories.accessories.first(where: { $0.ssid == ssid }) else { throw error }
+                    try await manager.joinAccessoryHotspot(accessory, passphrase: pairing.passphrase)
                 }
                 joinPhase = .waiting(clock.now.advanced(by: .seconds(15)))
             } catch {
@@ -385,6 +399,7 @@ final class RelayModel: ObservableObject {
             wifiIPv4 = addresses
             wifiRevision += 1
             currentSSID = nil
+            unencrypted = false
             nextSSIDCheck = nil
         }
         if !wifiIPv4.contains(RelayWiFiStatus.violetLease) || (targetSSID != nil && currentSSID == targetSSID) {

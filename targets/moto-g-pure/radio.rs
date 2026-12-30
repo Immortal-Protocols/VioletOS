@@ -206,23 +206,18 @@ pub fn run() -> ! {
             return join::secret(unsafe { &mut *core::ptr::addr_of_mut!(CREDENTIAL) }, &m);
         }
         if (m.op, m.key, m.value) == (EXECUTE, RELAY, 2) {
-            let mut bytes = [0u8; RELAY_CODE_LEN / 2];
+            let mut bytes = [0u8; RELAY_CODE_LEN];
             if unsafe { wpa::radio_random(bytes.as_mut_ptr(), bytes.len()) } != 0 {
                 return Message::error(OFFLINE);
             }
-            let mut code = [0u8; RELAY_CODE_LEN];
-            for (i, b) in bytes.iter().enumerate() {
-                code[2 * i] = b"0123456789ABCDEF"[(b >> 4) as usize];
-                code[2 * i + 1] = b"0123456789ABCDEF"[(b & 15) as usize];
-            }
             let mut r = Message::result(1);
-            r.put_text(&code);
+            r.put_text(&relay_code(&bytes));
             return r;
         }
         let relay_request = (m.op, m.key, m.value) == (EXECUTE, RELAY, 1);
         if relay_request {
-            let text = m.text();
-            if !valid_relay_code(&text) {
+            let (code, rest) = m.data.split_at(RELAY_CODE_LEN);
+            if !valid_relay_code(code) || rest.iter().any(|b| *b != 0) {
                 return Message::error(INVALID);
             }
             if connected != 0 {
@@ -231,7 +226,7 @@ pub fn run() -> ! {
                 r.arg = relay_failure.get();
                 return r;
             }
-            relay_job = Some(text[..RELAY_CODE_LEN].try_into().unwrap());
+            relay_job = Some(code.try_into().unwrap());
             if m.arg == 0 {
                 relay_failure.set(0);
                 probed = false;
@@ -495,27 +490,15 @@ pub fn run() -> ! {
                 }
                 let mut app_name = [0u8; 32];
                 let usb_name = &usb_job.data[..(usb_job.value as usize).min(32)];
-                // Home's pairing code wins over a USB join job; both host a relay network.
-                let pairing = relay_job.take().map(|code| {
-                    let n = relay_ssid(&code, &mut app_name);
-                    let mut password = [0u8; 16];
-                    password[..8].copy_from_slice(&code[4..]);
-                    (n, Some(code), password)
-                });
+                // Settings' pairing code wins over a USB join job; both host a relay network.
+                let pairing = relay_job.take().map(|code| (relay_ssid(&code, &mut app_name), wpa::relay_root(&code)));
                 let relay = pairing.is_some()
                     || (usb_job.arg != 0 && usb_name.starts_with(b"VioletRelay"));
                 if relay {
                     let result = wmt_enable(files[2], profile, stage).and_then(|()| match pairing {
-                        Some((n, _, password)) => relay_start(axi, &app_name[..n], files[3], None, &password[..8]),
-                        None => {
-                            let pmk = wpa::profile_key(usb_name).ok_or(50u32)?;
-                            let mut password = [0u8; 16];
-                            for (i, b) in pmk[..8].iter().enumerate() {
-                                password[2 * i] = b"0123456789abcdef"[(b >> 4) as usize];
-                                password[2 * i + 1] = b"0123456789abcdef"[(b & 15) as usize];
-                            }
-                            relay_start(axi, usb_name, files[3], Some(pmk), &password)
-                        }
+                        Some((n, root)) => relay_start(axi, &app_name[..n], files[3], root),
+                        // The Mac's moto-relay provisions the pairing code's root as the profile's key.
+                        None => relay_start(axi, usb_name, files[3], wpa::profile_key(usb_name).ok_or(50u32)?),
                     });
                     if pairing.is_some() {
                         relay_failure.set(result.err().unwrap_or(0));
@@ -941,10 +924,9 @@ unsafe fn relink(dev: *mut wlan_axi::Axi, ap: &passive_scan::AccessPoint) -> boo
 
 /// Relay access point that stays up between requests while the phone comes and goes.
 struct Relay {
+    /// What the pairing code gives (ip/relay_link.c): every key of this link comes from it.
+    root: [u8; 32],
     pmk: [u8; 32],
-    password: [u8; 16],
-    password_len: usize,
-    wpa2: bool,
     net_up: bool,
     /// The phone answered a time request through its relay, so internet works.
     online: bool,
@@ -953,34 +935,17 @@ struct Relay {
 }
 static mut RELAY_AP: Option<Relay> = None;
 
-/// Host `ssid` as an access point. Names starting with "VioletRelayOpen" are open
-/// networks; others use WPA2-PSK. The phone is served from Radio's event loop.
-/// `pmk` is the USB-provisioned key (WPA2 networks need it); `password` is what the
-/// phone's SOCKS relay expects.
-fn relay_start(
-    axi: &mut wlan_axi::Axi,
-    ssid: &[u8],
-    image: &[u8],
-    pmk: Option<[u8; 32]>,
-    password: &[u8],
-) -> Result<(), u32> {
-    let wpa2 = !ssid.starts_with(b"VioletRelayOpen");
-    if wpa2 && pmk.is_none() {
-        return Err(50);
-    }
+/// Host `ssid` as a WPA2 access point. The phone is served from Radio's event loop.
+fn relay_start(axi: &mut wlan_axi::Axi, ssid: &[u8], image: &[u8], root: [u8; 32]) -> Result<(), u32> {
+    let pmk = wpa::relay_wifi_key(&root, ssid);
     axi.boot(image, stage)?;
     stage(56);
-    axi.start_ap(ssid, 6, wpa2)?;
+    axi.start_ap(ssid, 6)?;
     stage(58);
-    let mut stored = [0u8; 16];
-    let password_len = password.len().min(16);
-    stored[..password_len].copy_from_slice(&password[..password_len]);
     unsafe {
         RELAY_AP = Some(Relay {
-            pmk: pmk.unwrap_or([0; 32]),
-            password: stored,
-            password_len,
-            wpa2,
+            root,
+            pmk,
             net_up: false,
             online: false,
             last_time_try: 0,
@@ -1004,7 +969,7 @@ fn relay_state() -> u32 {
 fn relay_step(dev: *mut wlan_axi::Axi) -> bool {
     let Some(relay) = (unsafe { (*core::ptr::addr_of_mut!(RELAY_AP)).as_mut() }) else { return false };
     let axi = unsafe { &mut *dev };
-    let ready = axi.client_state == 2 && !axi.new_client && (!relay.wpa2 || wpa::authenticated());
+    let ready = axi.client_state == 2 && !axi.new_client && wpa::authenticated();
     if relay.net_up && !ready {
         // The phone left or is associating again: drop IP state and wait for it.
         unsafe { wpa::close_net() };
@@ -1013,14 +978,11 @@ fn relay_step(dev: *mut wlan_axi::Axi) -> bool {
         stage(58);
     }
     if !relay.net_up {
-        if !relay.wpa2 {
-            axi.new_client = false; // open network: association alone admits the phone
-        }
         let mut frame = [0; 1518];
         let mut key = [0; 1536];
         for _ in 0..8 {
             let Ok((_, eapol)) = axi.ap_poll(&mut frame, &mut key) else { break };
-            if relay.wpa2 && axi.client_state == 2 {
+            if axi.client_state == 2 {
                 let _ = wpa::authenticator_step(axi, &relay.pmk, &key[..eapol]);
             }
             if eapol == 0 {
@@ -1029,13 +991,10 @@ fn relay_step(dev: *mut wlan_axi::Axi) -> bool {
         }
         record(12, axi.mgmt_frames | axi.rx_mgmt << 16);
         record(13, wpa::handshake_report());
-        if !relay.wpa2 {
-            axi.new_client = false;
-        }
-        let ready = axi.client_state == 2 && !axi.new_client && (!relay.wpa2 || wpa::authenticated());
+        let ready = axi.client_state == 2 && !axi.new_client && wpa::authenticated();
         if ready {
             stage(61);
-            relay.net_up = unsafe { wpa::host_ip(dev, &relay.password[..relay.password_len]) };
+            relay.net_up = unsafe { wpa::host_ip(dev, &relay.root) };
         }
         return false;
     }

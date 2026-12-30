@@ -51,13 +51,39 @@ use violet::{Canvas, Fonts, Screen, CITIES};
 /// restart (runtime/open/wifi.rs): "on CODE" or "off CODE".
 const RELAY_SAVED: &str = "/data/relay";
 
+/// The signs of a pairing code and how many it has (runtime/protocol.rs RELAY_ALPHABET, RELAY_CODE_LEN).
+const CODE_SIGNS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const CODE_LEN: usize = 20;
+/// A new pairing code: none without random numbers, for the phone's network is only as closed as its code is hard to guess.
 fn new_code() -> String {
-    let mut bytes = [0u8; 6];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut bytes);
+    use std::io::Read;
+    let mut bytes = [0u8; CODE_LEN];
+    match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {
+        Ok(()) => bytes.iter().map(|b| CODE_SIGNS[usize::from(b & 31)] as char).collect(),
+        Err(_) => String::new(),
     }
-    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// What /data/relay holds: "on CODE" or "off CODE", and " again" while the iPhone still has the code of before.
+#[derive(Debug, PartialEq)]
+struct Pairing {
+    on: bool,
+    /// None: there is none, or it is of the time when the network was open. A new one is made, and nothing is turned on with it: the iPhone does not know it.
+    code: Option<String>,
+    again: bool,
+}
+impl Pairing {
+    fn read(saved: &str) -> Pairing {
+        let mut words = saved.split_whitespace();
+        let on = words.next() == Some("on");
+        let saved = words.next();
+        let code = saved.filter(|c| c.len() == CODE_LEN && c.bytes().all(|b| CODE_SIGNS.contains(&b))).map(String::from);
+        let again = words.next() == Some("again") || (on && saved.is_some() && code.is_none());
+        Pairing { on: on && code.is_some(), code, again }
+    }
+    fn text(on: bool, code: &str, again: bool) -> String {
+        format!("{} {code}{}\n", if on { "on" } else { "off" }, if again { " again" } else { "" })
+    }
 }
 
 /// Where another app wants Settings to open.
@@ -141,6 +167,7 @@ fn status(mut history: battery::History) -> Status {
         relay: String::new(),
         relay_failure: 0,
         relay_on: false,
+        relay_again: false,
         code: String::new(),
         battery,
         readings: battery::Readings::parse(&st, &pw),
@@ -216,6 +243,8 @@ struct App {
     fp: fingerprint::App,
     code: String,
     relay_on: bool,
+    /// The code was replaced by one the iPhone does not have (`Pairing::again`).
+    relay_again: bool,
     /// The system's keypad was asked to set or remove the passcode: what it was before.
     passcode_asked: Option<(&'static str, bool)>,
     screen_access_asked: bool,
@@ -251,8 +280,7 @@ const PIN_TAKES: Duration = Duration::from_secs(5);
 impl App {
     /// Keep the choice and the code; false when /data could not take them.
     fn keep_relay(&self) -> bool {
-        let text = format!("{} {}\n", if self.relay_on { "on" } else { "off" }, self.code);
-        std::fs::write(RELAY_SAVED, text).is_ok()
+        std::fs::write(RELAY_SAVED, Pairing::text(self.relay_on, &self.code, self.relay_again)).is_ok()
     }
 
     fn save_relay(&mut self) {
@@ -316,6 +344,7 @@ impl App {
         self.usb_unsaved &= !self.status.usb_on;
         self.status.usb_unsaved = self.usb_unsaved;
         self.status.relay_on = self.relay_on;
+        self.status.relay_again = self.relay_again;
         self.status.code = self.code.clone();
         self.status.update_ready = self.updates.ready();
         self.status.net = self.test.outcome();
@@ -368,7 +397,7 @@ impl App {
     /// The pages that hold a device of their own are told what the menu knows that stands on them too. Whether that is another than before.
     fn see(&mut self) -> bool {
         let st = &self.status;
-        let wifi = wifi::Sees { relay: st.relay.clone(), relay_on: self.relay_on, relay_failed: st.relay_failure != 0, code: self.code.clone(), vpn: st.vpn.clone(), net: self.test.outcome() };
+        let wifi = wifi::Sees { relay: st.relay.clone(), relay_on: self.relay_on, relay_again: self.relay_again, relay_failed: st.relay_failure != 0, code: self.code.clone(), vpn: st.vpn.clone(), net: self.test.outcome() };
         let lock = fingerprint::Sees { usb_here: st.usb_here, usb_on: st.usb_on, usb_unsaved: self.usb_unsaved };
         self.fp.passcode_set = st.passcode;
         let same = self.wifi.sees == wifi && self.fp.sees == lock;
@@ -635,6 +664,7 @@ impl App {
                 let answer = if on { violet::sys(&format!("relay on {}", self.code)) } else { violet::sys("relay off") };
                 if answer == "ok" {
                     self.relay_on = on;
+                    self.relay_again &= !on;
                     self.save_relay();
                     println!("settings: phone internet {}", if on { "on" } else { "off" });
                 } else {
@@ -1208,9 +1238,9 @@ fn main() {
     let fonts = Fonts::faceplate();
     let mut c = screen.canvas();
     let saved = std::fs::read_to_string(RELAY_SAVED).unwrap_or_default();
-    let mut words = saved.split_whitespace();
-    let relay_on = words.next() == Some("on");
-    let code = words.next().filter(|c| c.len() == 12).map(String::from).unwrap_or_else(new_code);
+    let Pairing { on: relay_on, code: kept, again: relay_again } = Pairing::read(&saved);
+    let made = kept.is_none();
+    let code = kept.unwrap_or_else(new_code);
     let mut app = App {
         menu: faceplate::Menu::new(),
         section: Section::Menu,
@@ -1221,6 +1251,7 @@ fn main() {
         fp: fingerprint::App::new(),
         code,
         relay_on,
+        relay_again,
         passcode_asked: None,
         screen_access_asked: false,
             deleted: None,
@@ -1234,7 +1265,7 @@ fn main() {
         pin_given: None,
         model_asked: None,
     };
-    if saved.is_empty() {
+    if made {
         app.keep_relay();
     }
     app.refresh();
@@ -1521,8 +1552,9 @@ mod swipe_back {
             bt: bluetooth::App::new(),
             updates: updates::App::new(),
             fp: fingerprint::App::new(),
-            code: "3FA94C0B17DE".into(),
+            code: "3FA94C0B17DEHJKMNPQR".into(),
             relay_on: false,
+            relay_again: false,
             passcode_asked: None,
             screen_access_asked: false,
             deleted: None,
@@ -1536,6 +1568,26 @@ mod swipe_back {
             pin_given: None,
             model_asked: None,
         }
+    }
+
+    /// A code of the time when the network was open is never used again: a new one is made, Phone
+    /// internet stays off, and the page asks to pair again until it is turned on.
+    #[test]
+    fn an_old_pairing_code_is_replaced_and_asks_for_a_new_pairing() {
+        let new = "3FA94C0B17DEHJKMNPQR";
+        assert_eq!(Pairing::read("on 3FA94C0B17DE\n"), Pairing { on: false, code: None, again: true });
+        assert_eq!(Pairing::read("off 3FA94C0B17DE\n"), Pairing { on: false, code: None, again: false });
+        assert_eq!(Pairing::read(""), Pairing { on: false, code: None, again: false });
+        for bad in ["on 3FA94C0B17DEHJKMNPQ\n", "on 3FA94C0B17DEHJKMNPQRS\n", "on 3fa94c0b17dehjkmnpqr\n", "on 3FA94C0B17DEHJKMNPQU\n"] {
+            assert_eq!(Pairing::read(bad).code, None, "{bad}");
+            assert!(!Pairing::read(bad).on, "{bad}");
+        }
+        for (on, again) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(Pairing::read(&Pairing::text(on, new, again)), Pairing { on, code: Some(new.into()), again });
+        }
+        let made = new_code();
+        assert_eq!(Pairing::read(&Pairing::text(true, &made, false)).code.as_deref(), Some(&made[..]));
+        assert_ne!(made, new_code());
     }
 
     /// What the loop keeps, and the picture it shows.
@@ -2078,7 +2130,7 @@ mod preview {
         Status {
             shield_mode: Some(1), uses: None,
             wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3,
-            incident: None, repeats: 0, details: Vec::new(), usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, relay_on: false, code: "3FA94C0B17DE".into(), battery: 82, charge: "charging".into(), volume: 8, brightness: 100, city: 1,
+            incident: None, repeats: 0, details: Vec::new(), usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, relay_on: false, relay_again: false, code: "3FA94C0B17DEHJKMNPQR".into(), battery: 82, charge: "charging".into(), volume: 8, brightness: 100, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
             passcode: true,

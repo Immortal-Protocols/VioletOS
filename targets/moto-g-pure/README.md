@@ -411,7 +411,7 @@ The current build ships [USB Diagnostics](../../services/usb-diagnostics/README.
 
 Radio also serves open apps' TCP sockets from its event loop (see the [Open Runtime](../../runtime/open/README.md#how-it-works)). A USB join now tries every access point broadcasting the network name, 5 GHz first, and a join of an ordinary network while hosting the relay stops hosting first.
 
-Radio can host a Wi-Fi network for a phone running the [companion relay](../../companion/ios/README.md) and reach the internet over the phone's cellular data. Run `services/usb-diagnostics/host/moto-relay` from the Mac. It provisions a one-boot profile named `VioletRelay-XXXX` (WPA2-PSK) or, with `--open`, `VioletRelayOpen-XXXX`. It writes the SSID, passphrase and SOCKS password to `build/relay-pairing.json`, then asks Radio to host the network. A join request whose network name starts with `VioletRelay` hosts that network instead of joining one.
+Radio can host a Wi-Fi network for a phone running the [companion relay](../../companion/ios/README.md) and reach the internet over the phone's cellular data. Run `services/usb-diagnostics/host/moto-relay` from the Mac. It makes a pairing code, provisions a one-boot profile named `VioletRelay-XXXX` (WPA2-PSK) with the key [relay_link.c](ip/relay_link.c) derives from it, writes the code to `build/relay-pairing.json`, then asks Radio to host the network. Radio hosts no open network. A join request whose network name starts with `VioletRelay` hosts that network instead of joining one.
 
 - **Access point.** [softap.rs](softap.rs) holds the gen4m access-point commands, following Motorola's driver: activate BSS 1 as a P2P-network BSS with own-MAC slot 1, request the channel, set the BSS information in AP mode, send the beacon template, and report the BSS as created.
 - **Joining.** Radio answers probe, authentication and association frames itself, and admits one phone at a time.
@@ -425,7 +425,7 @@ Two supporting changes:
 - **Reboot.** The supervisor powers down the connectivity domain before a USB-requested reboot. Without that, a warm reset while hosting made slot B fail until the bootloader fell back to Android.
 
 On November 22, 2026, the XT2163DL on slot B hosted the network and an iPhone 18 Pro Max (iOS 27.2) joined it. The Mac drove both devices with no hands on either.
-- **Open network.** The phone joined `VioletRelayOpen-9034` and took the `192.168.77.2` lease. VioletOS fetched UUID `4b95ac2c-…` over verified HTTPS. The companion counted one connection, 4,044 bytes down and 454 up, leaving on its cellular interface `pdp_ip0`.
+- **Open network** (removed since). The phone joined `VioletRelayOpen-9034` and took the `192.168.77.2` lease. VioletOS fetched UUID `4b95ac2c-…` over verified HTTPS. The companion counted one connection, 4,044 bytes down and 454 up, leaving on its cellular interface `pdp_ip0`.
 - **WPA2.** The phone joined `VioletRelay-9FE8`, completed the 4-way handshake and took the lease. VioletOS fetched `415d7130-…`, and ten further requests over the same session all succeeded. Each fresh TCP, SOCKS5, TLS and HTTPS exchange took 0.8–2.7 s, typically 1.1 s, as timed from the Mac including USB polling.
 - **Not yet covered:** throughput through the relay, the phone locked or in the background, and a profile that persists across reboots.
 

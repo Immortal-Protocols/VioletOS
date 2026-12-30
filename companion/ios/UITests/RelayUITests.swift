@@ -3,9 +3,7 @@ import XCTest
 /// Hands-free driver: launches Violet Relay and taps through any system prompts
 /// (Local Network "Allow", Wi-Fi "Join"). Parameters come from the test runner environment;
 /// `TEST_RUNNER_<NAME>` set on the xcodebuild command line arrives here as `<NAME>`.
-///   RELAY_SECRET       pairing secret passed to the app (-pairingSecret)
-///   JOIN_SSID          network to join via NEHotspotConfiguration (-joinSSID)
-///   JOIN_PASSPHRASE    WPA2 passphrase, empty = open network (-joinPassphrase)
+///   PAIRING_CODE       pairing code from VioletOS: the app pairs and joins its network (-pairingCode, -join)
 ///   FORGET_SSID        remove a stored hotspot configuration (-forgetSSID)
 ///   RELAY_HOLD_SECONDS keep the app in the foreground this long before the test ends
 final class RelayUITests: XCTestCase {
@@ -19,8 +17,7 @@ final class RelayUITests: XCTestCase {
 
     private func launchArguments() -> [String] {
         var args: [String] = []
-        if let s = env["RELAY_SECRET"], !s.isEmpty { args += ["-pairingSecret", s] }
-        if let s = env["JOIN_SSID"], !s.isEmpty { args += ["-joinSSID", s, "-joinPassphrase", env["JOIN_PASSPHRASE"] ?? ""] }
+        if let s = env["PAIRING_CODE"], !s.isEmpty { args += ["-pairingCode", s, "-join", "YES"] }
         if let s = env["FORGET_SSID"], !s.isEmpty { args += ["-forgetSSID", s] }
         return args
     }
@@ -58,7 +55,7 @@ final class RelayUITests: XCTestCase {
 
         let listener = app.staticTexts["listener-state"]
         XCTAssertTrue(listener.waitForExistence(timeout: 15))
-        let joining = env["JOIN_SSID"].map { !$0.isEmpty } ?? false
+        let joining = env["PAIRING_CODE"].map { !$0.isEmpty } ?? false
         let deadline = Date().addingTimeInterval(joining ? 45 : 20)
         var handled: [String] = []
         while Date() < deadline {
