@@ -19,8 +19,10 @@ From the repository root, with deployment access to the `chariot-500921` project
 ```sh
 gcloud run deploy violet-relay --project=chariot-500921 --region=us-central1 \
   --source=tools/chariot-relay --port=8080 --min=1 --max=1 \
-  --no-cpu-throttling --concurrency=500 --timeout=3600 --no-invoker-iam-check
+  --no-cpu-throttling --concurrency=500 --timeout=600 --no-invoker-iam-check
 ```
+
+Keep the timeout short. When Cloud Run retires the instance, open WebSockets hold it until they reach the timeout, and `--max=1` appears to block a replacement until then, so every new connection gets 429 "Rate exceeded". With a 60-minute timeout this locked clients out for 43 minutes on December 9, 2026 and again on December 29. Do not raise `--max` instead: rooms are in memory, so a phone and its Mac could land on different instances. To recover sooner, deploy a new revision.
 
 Cloud Run serves `violet-relay` in `us-central1`. Its custom domain mapping is `relay.chariots.sh`. The mapping requires a CNAME named `relay` pointing to `ghs.googlehosted.com.` in the `chariots.sh` zone. To recreate or inspect the mapping:
 
