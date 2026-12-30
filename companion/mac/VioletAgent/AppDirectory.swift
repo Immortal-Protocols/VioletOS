@@ -27,6 +27,32 @@ struct StoreDownload: Equatable, Codable, Sendable {
     }
 }
 
+/// Private Runtime report. A cached phone name or the host CPU cannot tell us
+/// which image is currently running inside Preview or on the handset.
+struct StoreTarget: Equatable, Sendable {
+    let api: UInt32
+    let arch: String
+    let free: UInt64
+    let features: Set<String>
+
+    init?(_ text: String) {
+        let fields = text.split(whereSeparator: { $0.isWhitespace })
+        guard fields.count >= 3, let api = UInt32(fields[0]), let free = UInt64(fields[2]),
+              fields[1] == "aarch64" || fields[1] == "aarch32" else { return nil }
+        self.api = api
+        self.arch = String(fields[1])
+        self.free = free
+        features = Set(fields.dropFirst(3).map(String.init))
+    }
+}
+
+struct StoreRequirements: Codable, Equatable, Sendable {
+    let program: String
+    let min_api: UInt32
+    let requires: [String]
+    let staged_bytes: UInt64
+}
+
 struct DirectoryRelease: Equatable, Codable, Sendable {
     var name: String
     var url: URL
@@ -38,6 +64,31 @@ struct DirectoryRelease: Equatable, Codable, Sendable {
     var published: String? = nil
     var store: StoreDownload?
     var followDeveloper: Bool?
+    var compatibility: StoreRequirements?
+    var policyAPI: UInt32?
+    var updatePolicy: String?
+
+    func storageQuery(_ package: String) -> String? {
+        let fresh = updatePolicy == "fresh-install-only" ? " fresh-install-only" : ""
+        return compatibility.map { "store-fit " + package + " " + String($0.staged_bytes) + fresh }
+    }
+
+    func refusal(on device: StoreTarget?, installed: Bool) -> String? {
+        guard let info = compatibility else { return "Compatibility unknown. Refresh the catalog." }
+        guard let device else { return "Open or update Preview to check compatibility." }
+        guard info.staged_bytes > 0, info.staged_bytes <= 512 << 20 else { return "Invalid app size." }
+        let level = max(info.min_api, policyAPI ?? 0)
+        if level > device.api { return "Needs VioletOS API \(level). This device has \(device.api)." }
+        guard info.program == device.arch || info.program == "python" else { return "Needs a \(info.program) device." }
+        if updatePolicy == "credential-migration" { return "Use the phone Store for this protected release." }
+        if installed && updatePolicy == "fresh-install-only" { return "Fresh installs only. Existing app kept." }
+        if let missing = info.requires.first(where: { !device.features.contains($0) }) {
+            return "Requires \(missing) support."
+        }
+        // The companion can provision Python before the ordinary transfer.
+        if info.staged_bytes > device.free { return "Free up app storage and try again." }
+        return nil
+    }
 }
 
 /// One app in the directory: shared on GitHub, or one Violet comes with.
@@ -570,12 +621,22 @@ struct DirectoryRank {
             struct Release: Decodable {
                 let asset_id: Int64?
                 let tag, published_at: String?
+                let compatibility: StoreRequirements?
+                let policy_api: UInt32?
+                let update_policy: String?
                 let asset, url, sha256: String
                 let size: Int
             }
             let repo_id: Int64
             let owner_id: Int64?
             let releases: [Release]
+            let mac_releases: [Release]?
+
+            var galleryReleases: [Release] {
+                (releases + (mac_releases ?? [])).sorted {
+                    ($0.published_at ?? "") > ($1.published_at ?? "")
+                }
+            }
         }
         struct Verdicts: Decodable { let body, signature: String }
         let sequence: UInt64
@@ -631,7 +692,7 @@ struct DirectoryRank {
                 continue
             }
             indexed[app.repo_id] = []
-            for r in app.releases {
+            for r in app.galleryReleases {
                 guard let asset = r.asset_id, asset > 0 else { continue }
                 let hash = try Self.hex(r.sha256)
                 guard hash.count == 32, !revoked.contains(Data(count: 8) + hash) else { continue }
@@ -642,7 +703,9 @@ struct DirectoryRank {
                 guard let owner = app.owner_id, owner > 0, let tag = r.tag, let url = URL(string: r.url) else { continue }
                 let proof = StoreDownload(owner: owner, repo: app.repo_id, digest: r.sha256, tag: tag, reviewed: passed)
                 indexed[app.repo_id, default: []].append(DirectoryRelease(name: r.asset, url: url, size: r.size,
-                    architecture: "aarch64", assetID: asset, published: r.published_at, store: proof))
+                    architecture: r.asset.lowercased().hasSuffix(".py") ? "python" : "aarch64",
+                    assetID: asset, published: r.published_at, store: proof,
+                    compatibility: r.compatibility, policyAPI: r.policy_api, updatePolicy: r.update_policy))
             }
         }
     }
@@ -670,22 +733,46 @@ struct DirectoryRank {
         return install.tag + (reviewed.contains(repo + hash) ? " · Reviewed" : " · Not reviewed")
     }
 
-    func listing(_ base: DirectoryApp, now: Date = Date()) -> DirectoryApp {
-        guard let repo = base.repositoryID, let current = base.release, !base.builtIn else { return base }
+    // Check each distinct package and allocation size once per inventory.
+    func storageQueries(for apps: [DirectoryApp], target: StoreTarget, installed: Set<String>) -> Set<String> {
+        var queries = Set<String>()
+        for app in apps where !app.builtIn {
+            guard let repo = app.repositoryID, let rows = indexed[repo] else { continue }
+            for row in rows where AppDirectory.isCompatibleRelease(row, repo: app.repo, package: app.package) {
+                if row.refusal(on: target, installed: installed.contains(app.package)) == nil,
+                   let query = row.storageQuery(app.package) { queries.insert(query) }
+            }
+        }
+        return queries
+    }
+
+    func listing(_ base: DirectoryApp, target: StoreTarget?, installed: Bool = false,
+                 storage: [String: String], now: Date = Date()) -> DirectoryApp {
+        guard let current = base.release, !base.builtIn else { return base }
         var app = base
-        if blocked.contains(repo) { app.unavailable = "Revoked"; return app }
-        guard current.architecture != "python", let rows = indexed[repo] else { return base }
+        guard let repo = base.repositoryID, let rows = indexed[repo] else {
+            app.unavailable = base.repositoryID.map { blocked.contains($0) } == true ? "Revoked" : "Compatibility unknown. Refresh the catalog."
+            return app
+        }
         guard now >= start.addingTimeInterval(-300), now < end else {
             app.unavailable = "Catalog expired. Refresh to install."
             return app
         }
-        let candidates = rows.filter { AppDirectory.isCompatibleRelease($0, repo: base.repo, package: base.package) }
+        let formats = rows.filter { AppDirectory.isCompatibleRelease($0, repo: base.repo, package: base.package) }
+        func refusal(_ row: DirectoryRelease) -> String? {
+            if let why = row.refusal(on: target, installed: installed) { return why }
+            guard let query = row.storageQuery(app.package), let result = storage[query], !result.isEmpty else {
+                return "Checking Preview storage…"
+            }
+            return result == "ok" ? nil : result
+        }
+        let candidates = formats.filter { refusal($0) == nil }
         guard let latest = candidates.first else {
-            app.unavailable = "No eligible release"
+            app.unavailable = formats.first.flatMap(refusal) ?? "No eligible release"
             return app
         }
         // The same URL may have been reused for a replacement upload.
-        guard !candidates.contains(where: {
+        guard !formats.contains(where: {
             $0.url == current.url && ($0.assetID != current.assetID || $0.name != current.name || $0.size != current.size)
         }) else {
             app.unavailable = "Release changed. Refresh to install."
@@ -716,11 +803,23 @@ final class AppDirectoryStore: ObservableObject {
     private let fetchRank: (@Sendable () async throws -> DirectoryRank.Snapshot)?
     private let keys: DirectoryRank.Keys?
     private var rankCache: URL? { cache?.appendingPathExtension("rank") }
+    @Published private(set) var previewTarget: StoreTarget?
+    private var previewPackages = Set<String>()
+
+    private var previewStorage = [String: String]()
+
+    func previewInventory(_ packages: Set<String>?, target: StoreTarget?, storage: [String: String]) {
+        guard previewPackages != (packages ?? []) || previewTarget != target || previewStorage != storage else { return }
+        previewPackages = packages ?? []
+        previewStorage = storage
+        previewTarget = target
+    }
+
     var gallery: [DirectoryApp] {
         apps.map { app in
-            if let rank { return rank.listing(app) }
+            if let rank { return rank.listing(app, target: previewTarget, installed: previewPackages.contains(app.package), storage: previewStorage) }
             var unverified = app
-            if fetchRank != nil && app.release?.architecture == "aarch64" && app.repositoryID != nil {
+            if fetchRank != nil && app.release != nil {
                 unverified.unavailable = "Review status unavailable. Refresh to install."
             }
             return unverified
@@ -951,6 +1050,7 @@ struct CatalogReceipts {
     func offersUpdate(_ base: DirectoryApp) -> Bool {
         let app = candidate(base)
         guard app.unavailable == nil else { return false }
+        if installed[app.id]?.updatePolicy == "fresh-install-only" { return false }
         if let next = app.release?.store {
             guard let prior = installed[app.id], let old = prior.store, next.newer(than: old),
                   next.reviewed || developer(app) else { return false }

@@ -103,6 +103,23 @@ fn put(disk: &TestDisk, first: usize, bytes: &[u8]) {
 }
 
 #[test]
+fn store_preflight_keeps_the_installed_copy_and_rechecks_available_space() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let notes = program("notes v1");
+    install(&mut w, &mut store, "notes", &notes);
+    let before = store.target_info(&w.rt.fs);
+    assert!(store.store_query(&w.rt.fs, "notes 131072 1 2 replace".split_whitespace()).starts_with("error "));
+    assert!(store.preflight_bundle(&w.rt.fs, "notes", 131072).is_ok());
+    let size = store.room().1 as u32;
+    assert!(store.preflight_bundle(&w.rt.fs, "notes", size - 65536).is_ok());
+    assert_eq!(store.target_info(&w.rt.fs), before);
+    install(&mut w, &mut store, "other", &[7; 131072]);
+    assert!(store.preflight_bundle(&w.rt.fs, "notes", size - 65536).is_err());
+    assert_eq!(app(&w, "notes"), Some(notes));
+}
+
+#[test]
 fn an_installed_app_comes_back_checked_against_its_sealed_directory() {
     let mut w = phone();
     let mut store = Store::load(&mut w.rt.fs, &mut Io);

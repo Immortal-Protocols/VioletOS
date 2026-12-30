@@ -124,6 +124,14 @@ impl Entry {
         }
     }
 
+    pub fn unavailable(&self) -> Option<&str> {
+        if self.installed { return None; }
+        if self.from.is_some() && self.preview.is_none() && github::index::enabled() {
+            return Some("Compatibility unknown. Refresh Store.");
+        }
+        self.preview.as_ref()?.unavailable()
+    }
+
     pub fn reviewed(&self) -> bool {
         !self.revoked && self.preview.as_ref().is_some_and(|p| p.reviewed())
     }
@@ -133,12 +141,14 @@ impl Entry {
         if let Some(preview) = &self.preview {
             if preview.stale() { return Some("Catalogue out of date".into()); }
             if let Some(installed) = preview.installed_label() { return Some(installed); }
+            if let Some(why) = preview.unavailable() { return Some(why.into()); }
             let details = preview.summary(None, self.baseline.as_deref());
             return Some(match preview.offer() {
                 Some(r) => format!("{} · {details}", r.tag),
                 None => "No compatible release".into(),
             });
         }
+        if let Some(why) = self.unavailable() { return Some(why.into()); }
         self.from.as_ref().filter(|_| github::index::enabled()).map(|_| "Not reviewed · Permissions unavailable".into())
     }
 

@@ -113,7 +113,13 @@ fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     if github::index::enabled() {
         let report = violet::sys("store-status");
         let artifacts = violet::sys("store-artifacts");
-        for entry in &mut all { entry.installed_status(&report, &artifacts); }
+        let target = violet::sys("store-target");
+        for entry in &mut all {
+            if let Some(p) = &mut entry.preview {
+                p.assess(&entry.id, &target, violet::sys);
+            }
+            entry.installed_status(&report, &artifacts);
+        }
     }
     all
 }
@@ -1509,6 +1515,10 @@ impl Store {
             return;
         }
         fp::feel::haptic("press");
+        if let Some(why) = entry.unavailable() {
+            self.tell(why);
+            return;
+        }
         if self.no_release.contains(&entry.key) {
             self.fetching.insert(entry.key.clone(), Instant::now());
             self.ask_agent_for(entry);
@@ -1554,6 +1564,7 @@ impl Store {
             return;
         }
         let Some(repo) = self.page_repo(entry) else { return };
+        if entry.preview.as_ref().map_or_else(github::index::enabled, |p| p.update().is_none()) { return; }
         if self.page.as_ref().is_some_and(|p| p.protected_update) {
             self.tell("This release supports fresh installs only");
             return;
@@ -1621,7 +1632,7 @@ impl Store {
         }
         page.versions_loading = true;
         page.versions = None;
-        github::spawn_versions(self.worker_tx.clone(), entry.key.clone(), repo, entry.id.clone());
+        github::spawn_versions(self.worker_tx.clone(), entry.key.clone(), repo, entry.id.clone(), entry.preview.clone());
     }
 
     fn select_version(&mut self, entry: &Entry, at: usize) {
@@ -1632,7 +1643,7 @@ impl Store {
             return;
         }
         let Some(version) = page.versions.as_ref().and_then(|r| r.as_ref().ok()).and_then(|v| v.get(at)).cloned() else { return; };
-        if repo != version.repo || entry.preview.as_ref().is_some_and(|p| !p.permits(&version.tag)) { return; }
+        if repo != version.repo || entry.preview.as_ref().map_or_else(github::index::enabled, |p| !p.permits(&version.tag)) { return; }
         if page.confirm_version != Some(at) {
             page.confirm_version = Some(at);
             fp::feel::haptic("tick");
@@ -2501,6 +2512,7 @@ impl Store {
                 _ => 1.0,
             };
             let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
+            if entry.unavailable().is_some() { continue; }
             self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, state, drawn, self.pressed == Some(Target::RowKey(i)), spun);
         }
         cv.set_shift_y(shift);
@@ -2625,7 +2637,7 @@ impl Store {
             picture(cv, &entry.picture, 0, column + (studio::PIC_COL - studio::PIC) / 2.0, y + (h - studio::PIC) / 2.0, studio::PIC, ink);
             let state = self.state(entry);
             // (yours: Add puts it on Home, Open in black when it is there)
-            let (word, dark) = if entry.mine() { if entry.installed { ("Open", true) } else { ("Add", false) } } else { studio_word(state) };
+            let (word, dark) = if entry.unavailable().is_some() { ("Unavailable", false) } else if entry.mine() { if entry.installed { ("Open", true) } else { ("Add", false) } } else { studio_word(state) };
             let pill_y = y + (h - studio::PILL_H) / 2.0;
             let left = studio::pill(cv, f, x + w - studio::PILL_END, pill_y, word, dark, self.pressed == Some(Target::RowKey(i)));
             if state == KeyState::Busy {
@@ -2905,7 +2917,7 @@ impl Store {
             let removing = self.removing.contains(&entry.key);
             let armed = self.page.as_ref().is_some_and(|p| p.confirm_remove);
             if self.page_repo(entry).is_some() && !page.is_some_and(|p| p.protected_update)
-                && entry.preview.as_ref().is_none_or(|p| p.update().is_some()) {
+                && entry.preview.as_ref().map_or_else(|| !github::index::enabled(), |p| p.update().is_some()) {
                 let word = if busy && !removing { "Updating…" } else { "Update" };
                 action_targets.push(Target::PageUpdate);
                 action_rows.push(Row::new(word).icon("refresh"));
@@ -2942,7 +2954,7 @@ impl Store {
                     }
                     Some(Ok(versions)) => {
                         for (at, version) in versions.iter().enumerate() {
-                            let blocked = entry.preview.as_ref().is_some_and(|p| !p.permits(&version.tag));
+                            let blocked = entry.preview.as_ref().map_or_else(github::index::enabled, |p| !p.permits(&version.tag));
                             let locked = entry.installed && page.protected_update;
                             let action = if blocked { "Unavailable with current settings" } else if locked { "Fresh installs only" }
                                 else if page.confirm_version == Some(at) {
@@ -2997,6 +3009,8 @@ impl Store {
         } else {
             let (word, glyph) = if entry.installed {
                 ("Open", "arrow-up-right")
+            } else if entry.unavailable().is_some() {
+                ("Unavailable", "info")
             } else if self.no_release.contains(&entry.key) {
                 ("Ask the agent", "mic")
             } else {

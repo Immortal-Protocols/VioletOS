@@ -275,19 +275,48 @@ enum Phi {
     }
 
     // Stale Home icons can outlive an uninstall. Read actual packages outside
-    // the UI thread, once on entry and whenever the inventory changes.
+    // the UI thread. Preview can start, restart or change images with the
+    // same set of Home icons while either gallery remains open.
+    func followInventory() async {
+        while !Task.isCancelled {
+            await refreshInventory()
+            let ready = livePackages != nil && AppDirectoryStore.shared.rank != nil
+            do { try await Task.sleep(nanoseconds: ready ? 15_000_000_000 : 2_000_000_000) }
+            catch { return }
+        }
+    }
+
     func refreshInventory() async {
         revision += 1
         let stamp = revision
         let ring = Emulator.shared.ramInspector.shmRing
-        let current = await Task.detached(priority: .userInitiated) { () -> Set<String>? in
+        let current = await Task.detached(priority: .userInitiated) { () -> (Set<String>, StoreTarget?)? in
             guard ring.isGuestReady else { return nil }
             let result = ring.listApps()
             guard result.ok, let rows = result.json?["apps"] as? [[String: Any]] else { return nil }
-            return Set(rows.compactMap { $0["name"] as? String })
+            let facts = ring.shellQuery("store-target")
+            let target = facts.ok ? StoreTarget(facts.text) : nil
+            return (Set(rows.compactMap { $0["name"] as? String }), target?.features.contains("preview") == true ? target : nil)
         }.value
         guard stamp == revision, !Task.isCancelled else { return }
-        livePackages = current
+        let directory = AppDirectoryStore.shared
+        var storage = [String: String]()
+        if let (packages, device) = current, let target = device, let rank = directory.rank {
+            let queries = rank.storageQueries(for: directory.apps, target: target, installed: packages)
+            storage = await Task.detached(priority: .utility) {
+                var results = [String: String]()
+                for query in queries {
+                    guard ring.isGuestReady else { break }
+                    let fit = ring.shellQuery(query)
+                    guard fit.ok else { break }
+                    results[query] = fit.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return results
+            }.value
+        }
+        guard stamp == revision, !Task.isCancelled else { return }
+        if livePackages != current?.0 { livePackages = current?.0 }
+        directory.previewInventory(current?.0, target: current?.1, storage: storage)
     }
 
     func present(_ app: DirectoryApp, fallback: Set<String>) -> Bool {
@@ -312,6 +341,7 @@ enum Phi {
                 }
                 self?.revision += 1
                 self?.livePackages?.insert(app.package)
+                Task { await self?.refreshInventory() }
             }
             self?.active = nil
             self?.notice = message.isEmpty ? (ok ? "\(app.title) installed in Preview." : "Couldn’t install \(app.title).") : message
@@ -452,7 +482,7 @@ struct AppsPage: View {
         .scrollIndicators(.never)
         .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
-        .task(id: installed) { await install.refreshInventory() }
+        .task(id: installed) { await install.followInventory() }
         .task { await directory.refreshWhileVisible() }
         .task(id: builders.map(\.id).joined(separator: "|") + (publishingAccount.name ?? "") + String(describing: directory.status)) {
             if publishingAccount.name == nil { publishingAccount.refresh() }

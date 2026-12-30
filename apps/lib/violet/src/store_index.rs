@@ -49,7 +49,19 @@ pub struct App {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Compatibility {
+    pub program: String,
+    pub min_api: u32,
+    pub requires: Vec<String>,
+    pub staged_bytes: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Release {
+    pub compatibility: Option<Compatibility>,
+    pub policy_api: Option<u32>,
+    pub policy_sha256: Option<String>,
+    pub update_policy: Option<String>,
     pub tag: String,
     #[serde(default)]
     pub published_at: String,
@@ -285,6 +297,7 @@ mod tests {
         assert!(check(bad).is_err());
         assert!(Catalogue::verify(b"{}", &[0; 64], &key, &vkey).is_err());
         let release = Release {
+            compatibility: None, policy_api: None, policy_sha256: None, update_policy: None,
             tag: "v1".into(),
             published_at: String::new(),
             asset: "demo.elf".into(),

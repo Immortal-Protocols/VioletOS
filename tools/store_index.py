@@ -1,5 +1,6 @@
 """Build the public Store catalogue. Never execute or unpack publisher files."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -154,7 +155,7 @@ def reuse_missions(site):
 
 
 def read_range(url, start, length, size):
-    require(0 < length <= 2048 and 0 <= start < start + length <= size, "Bad range")
+    require(0 < length <= 4 << 20 and 0 <= start < start + length <= size, "Bad range")
     end = start + length - 1
     request = Request(url, headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"})
     with urlopen(request, timeout=20) as response:
@@ -166,38 +167,147 @@ def read_range(url, start, length, size):
         return data
 
 
-def manifest(asset, read):
+def program(get, offset, length, python=False):
+    """Inspect the actual entrypoint, including the program table and loader."""
+    head = get(offset, min(64, length))
+    if python and head.startswith(b"#!/bin/python3\n"):
+        return "python", []
+    require(len(head) >= 52 and head[:4] == b"\x7fELF" and head[5] == 1, "Unsupported program")
+    wide = head[4] == 2
+    kind, machine = struct.unpack_from("<HH", head, 16)
+    require(kind in (2, 3) and (head[4], machine) in ((2, 183), (1, 40)), "Unsupported ELF")
+    require(not wide or length >= 64, "Short ELF")
+    table = struct.unpack_from("<Q" if wide else "<I", head, 32 if wide else 28)[0]
+    step, count = struct.unpack_from("<HH", head, 54 if wide else 42)
+    require(step >= (56 if wide else 32) and count and table + step * count <= min(length, 65536),
+            "Invalid program headers")
+    headers = get(offset + table, step * count)
+    needs, loads = [], 0
+    for at in range(0, len(headers), step):
+        if wide:
+            typ, flags, start, _, _, size, mem = struct.unpack_from("<II5Q", headers, at)
+        else:
+            typ, start, _, _, size, mem, flags = struct.unpack_from("<7I", headers, at)
+        if typ == 1 and mem:
+            loads += 1
+            require(size <= mem and start + size <= length and flags & 3 != 3, "Invalid segment")
+        if typ == 3:
+            loader = b"/lib/ld-musl-" + (b"aarch64" if wide else b"armhf") + b".so.1\0"
+            require(not needs and start + size <= min(length, 65536) and size == len(loader)
+                    and get(offset + start, size) == loader, "Unsupported loader")
+            needs.append("musl")
+    require(0 < loads <= 16, "Invalid load segments")
+    return "aarch64" if wide else "aarch32", needs
+
+
+def inspect_asset(asset, read, package=""):
     size = asset["size"]
-    get = lambda pos, count: read(asset["url"], pos, count, size)
-    kind = asset["asset"].lower()
-    if kind.endswith((".elf", "-violet.py")):
-        maximum = (32 if kind.endswith(".elf") else 8) << 20
-        require(6 < size <= maximum, "Bad executable size")
+
+    def get(pos, count):
+        # Bound each request and never unpack or execute the payload.
+        require(0 < count <= 4 << 20 and 0 <= pos <= size - count, "Bad asset range")
+        return read(asset["url"], pos, count, size)
+
+    name = asset["asset"].lower()
+    bundle = name.endswith(".vbdl")
+    if not bundle:
+        # The Mac companion accepts larger native releases than the phone.
+        require(6 < size <= (8 if name.endswith(".py") else 32) << 20, "Bad standalone size")
         trailer = get(size - 6, 6)
-        if trailer[2:] != b"VMF1":
-            return [], ""
-        length = int.from_bytes(trailer[:2], "little")
-        start = size - 6 - length
+        length = int.from_bytes(trailer[:2], "little") if trailer[2:] == b"VMF1" else 0
+        start = size - 6 - length if trailer[2:] == b"VMF1" else size
         require(start > 0, "Bad VMF1 length")
+        arch, needs = program(get, 0, start, name.endswith(".py"))
+        require((arch == "python") == name.endswith(".py"), "Wrong file type")
+        # VMF1 is moved into a chunk-aligned prefix. The table stores
+        # 32 bytes per payload chunk. Package names are at most 12 bytes.
+        chunks = (start + 65535) // 65536
+        path = (len("bin/" + package) + 3) & ~3
+        prefix = 64 + path + ((length + 3) & ~3) + 16 + path + chunks * 32
+        staged = 65536 * (chunks + (prefix + 65535) // 65536)
     else:
         require(64 < size <= 512 << 20, "Bad VBDL size")
         head = get(0, 64)
         magic, version, flags, count, ix, ixlen, start, length, ep, eplen, total = struct.unpack("<8s10I", head[:48])
+        end = max(ix + ixlen, ep + eplen, start + length)
+        if flags == 1:
+            table, n, shift = struct.unpack_from("<III", head, 48)
+            end = max(end, table + n)
+            payload = (end + 65535) & ~65535
+            require(table >= 64 and shift == 16 and size == payload + (n // 32) * 65536
+                    and n % 32 == 0, "Bad chunk table")
         require(magic == b"VBDL1\0\0\0" and version == 1 and flags in (0, 1) and total == size
                 and 0 < count <= 16384 and ix >= 64 and ixlen and ep >= 64 and 0 < eplen <= 512
-                and max(ix + ixlen, ep + eplen, start + length) <= min(size, 4 << 20)
-                and (not length or start >= 64), "Bad VBDL header")
+                and end <= min(size, 4 << 20) and (not length or start >= 64), "Bad VBDL header")
+        entry, index = get(ep, eplen), get(ix, ixlen)
+        pos, executable = 0, None
+        for _ in range(count):
+            require(pos + 16 <= ixlen, "Short bundle index")
+            n, kind, mode, offset, span = struct.unpack_from("<HHIII", index, pos)
+            pos += 16
+            require(0 < n <= 512 and pos + n <= ixlen and b"\0" not in index[pos:pos+n], "Bad bundle path")
+            path = index[pos:pos+n]
+            require(all(part not in ("", ".", "..") for part in path.decode().split("/")), "Invalid path")
+            require(not span or (end <= offset <= size - span and (kind == 2 or offset % 4096 == 0)
+                                 and (not flags or offset % 65536 == 0)), "Bad bundle file")
+            if path == entry:
+                require(executable is None and kind == 1 and mode & 0o111 and span, "Invalid entrypoint")
+                executable = offset, span
+            pos += (n + 3) & ~3
+        require(executable and pos == ixlen, "Missing bundle entrypoint")
+        arch, needs = program(get, *executable, python=True)
+        staged = size
     require(length <= 2048, "Manifest exceeds Sentinel limit")
     text = get(start, length).decode("utf-8") if length else ""
-    caps, why = set(), ""
+    caps, why, minimum = set(), "", None
     for line in text.splitlines():
-        key, _, value = line.partition("#")[0].partition(":")
+        field = line.partition("#")[0].strip()
+        if not field:
+            continue
+        key, separator, value = field.partition(":")
+        require(separator and key.strip(), "Invalid manifest field")
         if key.strip() == "caps":
             caps.update(value.replace(",", " ").split())
         if key.strip() == "why" and not why:
             why = " ".join(value.split())[:96]
+        if key.strip() == "min-api":
+            require(minimum is None and re.fullmatch("[0-9]+", value.strip()) and int(value) < 2**32,
+                    "Invalid API level")
+            minimum = int(value)
+        if key.strip() == "requires":
+            needs.extend(value.replace(",", " ").split())
     require(caps <= CAPS, "Unknown capability")
-    return sorted(caps), why
+    require(set(needs) <= {"camera", "bluetooth", "gpu", "phone", "preview", "python", "musl"},
+            "Unknown requirement")
+    return dict(caps=sorted(caps), why=why, compatibility=dict(
+        program=arch, min_api=minimum or 0, requires=sorted(set(needs)), staged_bytes=staged))
+
+
+def release_policy(release, full, package, read):
+    assets = [a for a in release["assets"] if a.get("name") == "violet-install.json"]
+    if not assets:
+        return None
+    require(len(assets) == 1, "Ambiguous policy")
+    asset = assets[0]
+    size, url = asset["size"], asset["browser_download_url"]
+    require(0 < size <= 4096 and url.startswith(f"https://github.com/{full}/releases/download/"),
+            "Bad policy asset")
+    data = read(url, 0, size, size)
+    require(asset.get("digest") == "sha256:" + hashlib.sha256(data).hexdigest(), "Changed policy")
+    policy = json.loads(data)
+    require(isinstance(policy, dict) and type(policy.get("schema")) is int and policy.get("schema") == 1 and policy.get("package") == package
+            and policy.get("update_policy") in ("replace", "fresh-install-only", "credential-migration")
+            and type(policy.get("min_api", 0)) is int and 0 <= policy.get("min_api", 0) < 2**32,
+            "Invalid policy")
+    if policy["update_policy"] == "credential-migration":
+        slots = policy.get("credential_slots")
+        require(isinstance(slots, list) and 1 <= len(slots) <= 4
+                and all(isinstance(s, str) and re.fullmatch("[A-Za-z0-9_-]{1,32}", s) for s in slots)
+                and len(set(slots)) == len(slots), "Invalid protected slots")
+        parts = release["tag_name"].removeprefix("v").split(".")
+        require(len(parts) == 3 and all(re.fullmatch("0|[1-9][0-9]{0,9}", part)
+                and int(part) < 2**32 for part in parts), "Invalid protected version")
+    return policy, asset["digest"][7:]
 
 
 def reserve(names, repo_id, repo):
@@ -296,11 +406,19 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
         require(re.fullmatch(r"[\w.-]+/[\w.-]+", full, re.ASCII) and full == repo["full_name"], "Invalid repository")
         owner_id = identity(repo["owner"]["id"])
         releases, stats = release_window(api, rid, reviewed, now, prior_stats.get((rid, owner_id)))
+        assigned = reserve(names, rid, slug)
         rows, mac_rows = [], []
         for release in releases:
-            if release["draft"] or release["prerelease"]:
+            tag = release["tag_name"]
+            if (release["draft"] or release["prerelease"] or len(tag.encode()) > 128
+                    or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in tag)
+                    or any(part in ("", ".", "..") for part in tag.split("/"))):
                 continue
-            has_policy = any(a["name"] == "violet-install.json" for a in release["assets"])
+            try:
+                policy = release_policy(release, full, assigned, read)
+            except ValueError:
+                continue
+            has_policy = policy is not None
             for asset in release["assets"]:
                 name, url = asset["name"], asset["browser_download_url"]
                 digest = (asset.get("digest") or "").removeprefix("sha256:")
@@ -315,17 +433,29 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
                            url=url, size=asset["size"], sha256=digest)
                 hit = cached.get((digest, suffix, row["size"]))
                 try:
-                    if hit:
-                        caps, why = hit["caps"], hit["why"]
+                    if hit and "compatibility" in hit:
+                        facts = dict(caps=hit["caps"], why=hit["why"], compatibility=hit["compatibility"])
                     else:
-                        caps, why = manifest(row, read)
+                        facts = inspect_asset(row, read, assigned)
+                    # A descriptor belongs to this release, never the digest cache.
+                    if policy:
+                        rule, policy_hash = policy
+                        require(rule.get("artifact_sha256") == digest, "Policy mismatch")
+                        minimum = facts["compatibility"]["min_api"]
+                        require(not minimum or rule.get("min_api", minimum) == minimum, "Conflicting API")
+                        row.update(update_policy=rule["update_policy"], policy_sha256=policy_hash,
+                                   policy_api=rule.get("min_api", minimum))
+                        if rule["update_policy"] == "credential-migration":
+                            require(name.lower().endswith(".vbdl") and facts["compatibility"]["program"] != "python"
+                                    and "musl" not in facts["compatibility"]["requires"]
+                                    and read(url, 12, 4, row["size"]) == struct.pack("<I", 1),
+                                    "Protected releases need native bundles")
                 except ValueError:
                     continue  # malformed publisher metadata, never invent a preview
                 # Old phone readers must never consider Python or oversize ELF offers.
                 mac_only = suffix == ".py" or (suffix == ".elf" and row["size"] > 8 << 20)
                 target = mac_rows if mac_only else rows
-                target.append(dict(row, caps=caps, why=why))
-        assigned = reserve(names, rid, slug)
+                target.append(dict(row, **facts))
         apps.append(dict(repo_id=rid, owner_id=owner_id, owner=owner, repo=slug,
                          topics=repo.get("topics", []), language=repo.get("language") or "",
                          pushed_at=repo.get("pushed_at") or "", forks=repo.get("forks_count", 0),

@@ -1327,7 +1327,7 @@ pub fn format_install_error(raw: &str) -> String {
     let trimmed = raw.trim();
     let msg = trimmed.strip_prefix("error ").unwrap_or(trimmed).trim();
     if msg == "remove existing version first" {
-        "Remove existing version in Settings first".into()
+        "Already installed. Check the app’s source.".into()
     } else if msg.is_empty() {
         "Install failed".into()
     } else {
@@ -1644,6 +1644,9 @@ fn install_or_update_from_github(
         if version.repo != repo || version.asset.digest.is_none() {
             return failed("Version no longer matches this repository".into());
         }
+        if let Some(p) = preview {
+            if let Err(e) = p.check_asset(&pkg_id, &version.asset) { return failed(e); }
+        }
         match versions::resolve_ref(&repo, "tags", &version.tag) {
             Ok(commit) if commit == version.commit => match release_policy(&version.asset, Some(&commit)) {
                 Ok(policy) => (Some(version.asset.clone()), Some(commit), policy),
@@ -1848,13 +1851,13 @@ pub fn take_back(pkg_id: &str, receipt: Option<&versions::Receipt>) -> bool {
     true
 }
 
-pub fn spawn_versions(tx: Sender<WorkerMsg>, key: String, repo: String, pkg: String) {
+pub fn spawn_versions(tx: Sender<WorkerMsg>, key: String, repo: String, pkg: String, preview: Option<index::Preview>) {
     // (a test asks nobody: it says itself what came)
     if cfg!(test) {
         return;
     }
     std::thread::spawn(move || {
-        let result = versions::fetch_versions(&repo, &pkg);
+        let result = versions::fetch_versions(&repo, &pkg, preview.as_ref());
         let _ = tx.send(WorkerMsg::Versions { key, result });
     });
 }
@@ -2134,7 +2137,7 @@ mod tests {
     fn formats_install_errors_concisely() {
         assert_eq!(
             format_install_error("error remove existing version first\n"),
-            "Remove existing version in Settings first"
+            "Already installed. Check the app’s source."
         );
         assert_eq!(format_install_error("error bad download digest"), "bad download digest");
         assert_eq!(format_install_error(""), "Install failed");

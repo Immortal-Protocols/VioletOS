@@ -1,4 +1,5 @@
 """Synthetic release assets and ephemeral signing keys only. No network."""
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -37,7 +38,14 @@ class IndexTests(unittest.TestCase):
         self.repos = [repo(100, "alice"), repo(200, "bob")]
         self.reads = []
         manifest = b"caps: net, mic # camera\nwhy: Radio"
-        self.asset = b"\x7fELF" + bytes(123) + manifest + struct.pack("<H", len(manifest)) + b"VMF1"
+        elf = bytearray(128)
+        elf[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<HH", elf, 16, 2, 183)
+        struct.pack_into("<Q", elf, 32, 64)
+        struct.pack_into("<HH", elf, 54, 56, 1)
+        struct.pack_into("<II5Q", elf, 64, 1, 5, 0, 0, 0, 128, 128)
+        self.elf = bytes(elf)
+        self.asset = self.elf + manifest + struct.pack("<H", len(manifest)) + b"VMF1"
 
     def verdicts(self, sequence=1, revoked=False):
         body = idx.verdict_bytes(dict(sequence=sequence, reviewed=[], revoked=[
@@ -112,6 +120,8 @@ class IndexTests(unittest.TestCase):
 
     def test_mac_only_assets_are_signed_but_invisible_to_legacy_phone(self):
         self.repos = [dict(repo(100, "alice"), topics=["violetos", "game"], language="Python", forks_count=3)]
+        descriptor = json.dumps(dict(schema=1, package="pixelstudio", artifact_sha256="a"*64,
+                                     update_policy="replace", min_api=1)).encode()
         def api(url):
             page, more = self.api(url)
             if "/search/" not in url:
@@ -122,13 +132,21 @@ class IndexTests(unittest.TestCase):
                 page[0]["assets"] += [new("radio-violet.py", len(self.asset), 12),
                                      new("game-aarch64.elf", 9 << 20, 13),
                                      new("too-big.elf", 33 << 20, 14),
-                                     new("unrelated.py", 100, 15), new("violet-install.json", 64, 16)]
+                                     new("unrelated.py", 100, 15),
+                                     dict(new("violet-install.json", len(descriptor), 16),
+                                          digest="sha256:" + hashlib.sha256(descriptor).hexdigest())]
             return page, more
 
         def read(url, start, count, size):
+            if url.endswith("violet-install.json"):
+                return descriptor
+            if url.endswith(".py"):
+                self.reads.append((start, count))
+                script = b"#!/bin/python3\n".ljust(size)
+                return script[start:start + count]
             if size > 8 << 20:
-                self.assertEqual((start, count), (size-6, 6))
-                return bytes(6)
+                self.assertEqual(size, 9 << 20)
+                return self.elf[start:start + count].ljust(count, b"\0")
             return self.read(url, start, count, size)
 
         first = idx.generate(None, 120, self.verdicts(), directory=self.keys, api=api, read=read)
@@ -139,6 +157,7 @@ class IndexTests(unittest.TestCase):
         for row in app["releases"] + app["mac_releases"]:
             self.assertEqual(row["release_id"], 800)
             self.assertTrue(row["has_install_policy"])
+            self.assertEqual(row["compatibility"]["program"], "python" if row["asset_id"] == 12 else "aarch64")
         # A prior v1 index can lack the new keys. Existing assets must remain usable.
         prior = dict(first, apps=[{k: v for k, v in app.items() if k not in ("statistics", "mac_releases")}])
         self.reads.clear()
@@ -146,18 +165,69 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(len(self.reads), 2)  # Python must not reuse the ELF cache entry.
         self.assertEqual(second["apps"][0]["mac_releases"], app["mac_releases"])
         idx.generate(second, 122, self.verdicts(), directory=self.keys, api=api,
-                     read=lambda *args: self.fail("Unexpected range read for unchanged metadata"))
+                     read=lambda url, *_: descriptor if url.endswith("violet-install.json") else self.fail("Unexpected asset read"))
 
-    def test_only_bounded_vbdl_metadata(self):
-        m = b"caps: camera"
-        self.asset = struct.pack("<8s10I", b"VBDL1\0\0\0", 1, 0, 1, 128, 20, 64, len(m), 96, 4, 1024)
-        self.asset = self.asset.ljust(64, b"\0") + m
-        row = dict(asset="test.vbdl", size=1024, url="fixture")
-        self.assertEqual(idx.manifest(row, self.read), (["camera"], ""))
-        self.assertEqual(self.reads, [(0,64), (64,len(m))])
-        self.asset = self.asset.replace(b"camera", b"forged")
+    def test_entrypoint_and_required_features(self):
+        manifest = b"caps: camera\nmin-api: 2\nrequires: gpu, phone"
+        header = struct.pack("<8s10I", b"VBDL1\0\0\0", 1, 0, 1, 128, 20, 64, len(manifest), 116, 4, 4224)
+        record = struct.pack("<HHIII", 4, 1, 0o755, 4096, 128) + b"game"
+        self.asset = ((header.ljust(64, b"\0") + manifest).ljust(116, b"\0") + b"game").ljust(128, b"\0")
+        self.asset = (self.asset + record).ljust(4096, b"\0") + self.elf
+        row = dict(asset="test.vbdl", size=len(self.asset), url="fixture")
+        facts = idx.inspect_asset(row, self.read)
+        self.assertEqual(facts["caps"], ["camera"])
+        self.assertEqual(facts["compatibility"], dict(program="aarch64", requires=["gpu", "phone"],
+                                                       min_api=2, staged_bytes=4224))
+        self.assertTrue(all(n <= 64 for _, n in self.reads))
+        self.asset = self.asset.replace(b"\x7fELF", b"oops")
         with self.assertRaises(ValueError):
-            idx.manifest(row, self.read)
+            idx.inspect_asset(row, self.read)
+
+    def test_python_arm32_and_dynamic_programs(self):
+        def inspect(payload, name="app.elf"):
+            row = dict(asset=name, size=len(payload), url="fixture")
+            return idx.inspect_asset(row, lambda _, pos, n, size: payload[pos:pos+n])["compatibility"]
+        self.assertEqual(inspect(b"#!/bin/python3\nprint(1)", "app.py")["program"], "python")
+        with self.assertRaises(ValueError):
+            inspect(b"#!/bin/bash\ntrue", "app.py")
+        arm = bytearray(128)
+        arm[:6] = b"\x7fELF\x01\x01"
+        struct.pack_into("<HH", arm, 16, 2, 40)
+        struct.pack_into("<I", arm, 28, 52)
+        struct.pack_into("<HH", arm, 42, 32, 1)
+        struct.pack_into("<8I", arm, 52, 1, 0, 0, 0, 128, 128, 5, 4096)
+        self.assertEqual(inspect(arm)["program"], "aarch32")
+        loader = b"/lib/ld-musl-armhf.so.1\0"
+        struct.pack_into("<H", arm, 44, 2)
+        struct.pack_into("<8I", arm, 84, 3, 128, 0, 0, len(loader), len(loader), 4, 1)
+        self.assertEqual(inspect(arm + loader)["requires"], ["musl"])
+        with self.assertRaises(ValueError):
+            inspect(arm + loader.replace(b"musl", b"nope"))
+
+    def test_policy_is_rechecked_on_cache_hits(self):
+        self.repos = self.repos[:1]
+        old = self.generate()
+        descriptor = json.dumps(dict(schema=1, package="pixelstudio", artifact_sha256="a"*64,
+                                     update_policy="replace", min_api=4)).encode()
+        def api(url):
+            rows, more = self.api(url)
+            if "/releases?" in url:
+                rows[0]["assets"].append(dict(name="violet-install.json", size=len(descriptor),
+                    browser_download_url="https://github.com/alice/violetos-pixelstudio/releases/download/v1/policy",
+                    digest="sha256:" + hashlib.sha256(descriptor).hexdigest()))
+            return rows, more
+        def generate(payload):
+            return idx.generate(old, 150, self.verdicts(), directory=self.keys, api=api,
+                                read=lambda *_: payload)["apps"][0]["releases"]
+        self.assertEqual(generate(descriptor)[0]["policy_api"], 4)
+        self.assertFalse(generate(b"changed"))
+
+    def test_wrong_machine_and_malformed_api_excluded(self):
+        for m in (b"min-api: rubbish", b"min-api: 2\nmin-api: 1", b"requires: unknown"):
+            self.asset = self.elf + m + struct.pack("<H", len(m)) + b"VMF1"
+            self.assertFalse(self.generate()["apps"][0]["releases"])
+        self.asset = self.elf[:18] + b">" + self.elf[19:]
+        self.assertFalse(self.generate()["apps"][0]["releases"])
 
     def test_no_missing_or_replayed_verdict_and_no_revocation_removal(self):
         old = self.generate(verdicts=self.verdicts(2, True))

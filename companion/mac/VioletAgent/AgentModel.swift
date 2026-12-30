@@ -744,6 +744,7 @@ final class AgentModel: ObservableObject {
     private var phoneHello = false
     private var helloWatch = HelloWatch()
     @Published private(set) var phoneHelloDone = false
+    private(set) var storeTarget: StoreTarget?
     /// Whether the phone has Python (its hello says); nil until it says.
     private var phonePython: Bool?
     private var phonePythonHTTPS: Bool?
@@ -4132,6 +4133,7 @@ final class AgentModel: ObservableObject {
                 phoneSupportsAppBundleStream = false
                 phoneTakesBuilds = false
                 phoneHelloDone = false
+                storeTarget = nil
                 peer.autoApps = nil
             }
             online = up
@@ -4981,6 +4983,7 @@ final class AgentModel: ObservableObject {
                 ownerOSPhone = OwnerOSPhone(hello: o)
                 phoneHello = true
                 let firstHello = helloWatch.heard()
+                storeTarget = (o["store_target"] as? String).flatMap(StoreTarget.init)
                 phoneHelloDone = true
                 phoneTakesBuilds = o["build_snapshot"] != nil
                 tellPhoneBuilds()

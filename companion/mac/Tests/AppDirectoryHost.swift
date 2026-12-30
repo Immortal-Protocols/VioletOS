@@ -237,20 +237,25 @@ enum AppDirectoryHost {
             let decisions = header + repoID + hash + (block ?? Data())
             let sig = try offline.signature(for: decisions).derRepresentation
             var release: [String: Any] = ["url": url, "size": 1000, "asset": name, "sha256": hex(hash)]
+            let facts: [String: Any] = ["program": "aarch64", "min_api": 1, "requires": [], "staged_bytes": 131072]
+            release["compatibility"] = facts
             release["asset_id"] = asset
             release["tag"] = "v1"
             release["published_at"] = "2026-12-19T00:00:00Z"
-            var releases = [release]
+            var entry: [String: Any] = ["repo_id": 11, "owner_id": 21, "releases": [release]]
             if newer {
-                releases.insert(["asset_id": 44, "tag": "v2", "published_at": "2026-12-20T00:00:00Z",
-                                 "asset": name, "size": 1100, "sha256": hex(Data(repeating: 8, count: 32)),
-                                 "url": url.replacingOccurrences(of: "/v1/", with: "/v2/")], at: 0)
+                var macFacts = facts
+                macFacts["staged_bytes"] = (9 << 20) + 65536
+                let mac: [String: Any] = ["compatibility": macFacts, "asset_id": 44, "tag": "v2", "published_at": "2026-12-20T00:00:00Z",
+                                 "asset": name, "size": 9 << 20, "sha256": hex(Data(repeating: 8, count: 32)),
+                                 "url": url.replacingOccurrences(of: "/v1/", with: "/v2/")]
+                entry["mac_releases"] = [mac]
             }
             let time = Int(now.timeIntervalSince1970)
             let body = try JSONSerialization.data(withJSONObject: [
                 "schema_version": 1, "sequence": seq, "generated_at": time, "expires": time + 3600,
                 "verdicts": ["body": hex(decisions), "signature": hex(sig)],
-                "apps": [["repo_id": 11, "owner_id": 21, "releases": releases]]])
+                "apps": [entry]])
             return try DirectoryRank.Snapshot(body: body, signature: index.signature(for: body))
         }
         var item = repo("maker/radio")
@@ -274,11 +279,22 @@ enum AppDirectoryHost {
         precondition(!rank.includes(app, now: later) && !rank.accepts(after: nil, now: later))
         let split = try DirectoryRank(signed(2, 2, newer: true), keys: keys)
         var raw = app
-        raw.release = split.listing(app).alternative
-        let primary = split.listing(raw)
+        let target = StoreTarget("1 aarch64 12000000 preview")
+        let storage = ["store-fit radio 131072": "ok", "store-fit radio 9502720": "ok"]
+        let limited = split.listing(app, target: StoreTarget("1 aarch64 500000 preview"), storage: storage)
+        precondition(limited.release?.store?.tag == "v1" && limited.alternative == nil)
+        precondition(split.storageQueries(for: [app], target: target!, installed: []) == Set(storage.keys))
+        precondition(split.listing(app, target: target, storage: [:]).unavailable != nil)
+        precondition(split.listing(app, target: target, storage: storage.mapValues { _ in "App storage full" }).unavailable == "App storage full")
+        precondition(split.listing(app, target: nil, storage: storage).unavailable != nil)
+        precondition(split.listing(app, target: StoreTarget("0 aarch64 500000 preview"), storage: storage).unavailable != nil)
+        precondition(split.listing(app, target: StoreTarget("1 aarch32 500000 phone"), storage: storage).unavailable != nil)
+        precondition(split.listing(app, target: StoreTarget("1 aarch64 1000 preview"), storage: storage).unavailable != nil)
+        raw.release = split.listing(app, target: target, storage: storage).alternative
+        let primary = split.listing(raw, target: target, storage: storage)
         precondition(primary.release?.store?.tag == "v1" && split.includes(primary))
         precondition(primary.alternative?.store?.tag == "v2" && primary.alternative?.store?.reviewed == false)
-        precondition(split.listing(raw, now: later).unavailable != nil)
+        precondition(split.listing(raw, target: target, storage: storage, now: later).unavailable != nil)
         let dev = primary.choosing(primary.alternative!)
         precondition(!split.includes(dev))
         var choices = CatalogReceipts(directory: cache)

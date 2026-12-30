@@ -116,8 +116,11 @@ release response when available and fetches any other reviewed tag by name.
 Only matching reviewed digests can add offers outside the recent window.
 Signed rows include GitHub’s UTC publication date and are sorted newest
 first. It excludes drafts, prereleases, binaries without GitHub
-SHA-256 and malformed manifests. It reads only VMF1 or VBDL metadata and
-caches by digest. A live test of the Hypernova v0.1.0 ELF returned 206 for
+SHA-256 and malformed manifests. It reads bounded ranges of VMF1 and VBDL metadata,
+the entrypoint and its program headers. It caches compatibility by artifact
+digest and rechecks each release’s optional install policy separately.
+Refresh and publish the signed catalog before rolling out the clients.
+An older row without compatibility facts is visible with Get disabled. A live test of the Hypernova v0.1.0 ELF returned 206 for
 bytes 0–63 after redirects. Missing ranges, network errors, partial search
 (including the 1,000-result ceiling), bad signatures or a file above 2 MiB
 abort publication. Investigate failed runs and stale Pages before changing
@@ -138,7 +141,7 @@ Resolve source commits and check policies and ownership live as before.
 `releases` remains the existing phone-compatible input. `mac_releases`
 adds standalone `-violet.py` uploads up to 8 MiB and ELF uploads over
 8 MiB through 32 MiB, the Mac publisher limit. Both arrays use the same
-digest and bounded manifest checks. A future Mac reader must merge them
+digest and bounded manifest checks. The Mac gallery merges them
 by publication time before applying package, architecture and review
 selection. Runtime checks still apply to the downloaded bytes.
 
