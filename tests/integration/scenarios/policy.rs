@@ -180,6 +180,33 @@ fn the_systems_sys_commands_are_not_an_apps() {
     assert!(w.rt.fs.contents("/data/.settings").is_some_and(|d| d.windows(17).any(|l| l == b"probecolor=violet")));
 }
 
+/// The whole way of a command (Sentinel, trusted UI, handler), for an installed app that is in front.
+#[test]
+fn an_installed_app_steers_neither_the_agent_nor_the_look() {
+    let mut w = World::boot(Image::new());
+    w.install("skin", "caps:\n");
+    let app = w.open_app("skin");
+    let settings_before = w.rt.fs.contents("/data/.settings").map(|d| d.to_vec());
+    for line in ["set agent.cmd skin1:talk", "set agent.mode text", "set fp.theme navy", "set fp.agentAutoApps on", "set fp.lang de", "set ui.settings wifi"] {
+        assert_eq!(w.app(app).sys(line), "error not allowed", "{line}");
+    }
+    assert_eq!(w.rt.fs.contents("/data/.settings").map(|d| d.to_vec()), settings_before);
+    // What it reads, and its own settings, are as they were.
+    assert_eq!(w.app(app).sys("set skin.level 3"), "ok");
+    assert_eq!(w.app(app).sys("get skin.level"), "3");
+    assert!(!w.app(app).sys("get fp.theme").starts_with("error"));
+    // The system's state, and a word no table knows, need `system`; what only the image's apps read says no more than that.
+    for line in ["shield", "relay", "cellular", "bluetooth", "ui-tree", "camera flip", "no-such-command"] {
+        assert_eq!(w.app(app).sys(line), "error not allowed (needs system)", "{line}");
+    }
+    for line in ["power", "installed", "storage", "audio", "frames"] {
+        assert_eq!(w.app(app).sys(line), "error not allowed", "{line}");
+    }
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("set fp.theme navy"), "ok");
+    assert_eq!(w.app(settings).sys("set agent.mode text"), "error not allowed", "the agent's own to say");
+}
+
 #[test]
 fn image_apps_get_what_their_manifests_declare() {
     let (mut w, _) = phone();
@@ -741,7 +768,7 @@ fn automatic_internet_only_answers_undecided_declared_network_access() {
     assert_eq!(w.app(settings).sys("auto-internet"), "on");
     w.install("forecast", "caps: net\n");
     let app = w.open_app("forecast");
-    assert_eq!(w.app(app).sys("auto-internet off"), "error not allowed");
+    assert_eq!(w.app(app).sys("auto-internet off"), "error not allowed (needs system)");
     assert_eq!(w.app(app).sys("consent net"), "allow");
     assert!(w.app(app).socket(AF_INET, SOCK_STREAM).is_ok());
     assert_eq!(w.app(app).sys("consent mic"), "deny");

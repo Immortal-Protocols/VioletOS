@@ -460,14 +460,6 @@ pub mod camera {
     pub fn want(on: bool) {
         unsafe { PAGE.write_volatile(on as u32) }
     }
-    pub fn facing() -> u32 {
-        get(1)
-    }
-    pub fn flip() -> u32 {
-        let next = if get(1) == 0 { 1 } else { 0 };
-        unsafe { PAGE.add(1).write_volatile(next) };
-        next
-    }
     /// An app has the camera on (the band's CAM).
     pub fn wanted() -> bool {
         get(0) != 0
@@ -3390,21 +3382,6 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The passcode, locking, secure prompts and notifications (trusted_ui.rs).
-            Some("camera") => {
-                if self.foreground != Some(i) {
-                    String::from("error not in front\n")
-                } else {
-                    let val = match words.next() {
-                        Some("flip") => camera::flip(),
-                        Some("facing") => camera::facing(),
-                        _ => return String::from("error unknown\n"),
-                    };
-                    let mut s = String::new();
-                    super::appstore::push_u64(&mut s, u64::from(val));
-                    s.push('\n');
-                    s
-                }
-            }
             Some("top") => self.top_command(i, line),
             Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
             // the motor, for the app in front (apps/lib/violet/src/haptic.rs)

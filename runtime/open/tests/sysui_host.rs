@@ -8,6 +8,9 @@
 #![allow(dead_code)]
 extern crate alloc;
 
+#[allow(dead_code)]
+#[path = "../abi.rs"]
+mod abi;
 #[path = "../sysui.rs"]
 mod sysui;
 use sysui::*;
@@ -501,8 +504,8 @@ fn sys_command_table() {
     let system = Caller { system: true, ..app };
     let opener = Caller { system: true, opener: true, ..app };
     let usb = Caller { usb: true, ..app };
-    let settings = Caller { front: true, system: true, settings: true, ..app };
-    let home = Caller { front: true, system: true, opener: true, home: true, ..app };
+    let settings = Caller { front: true, system: true, settings: true, own: own("settings"), ..app };
+    let home = Caller { front: true, system: true, opener: true, home: true, own: own("home"), ..app };
     // Synthetic touches only from the developer's cable, never onto system UI.
     for c in [app, front, system, opener, settings, home] {
         assert!(may("bench", None, &c).is_err());
@@ -531,7 +534,7 @@ fn sys_command_table() {
     assert!(may("power", Some("off"), &front).is_ok());
     assert!(may("power", Some("off"), &app).is_err());
     assert!(may("power", Some("off"), &Caller { locked: true, ..front }).is_err());
-    assert!(may("power", None, &app).is_ok(), "plain power (the state) is anyone's");
+    assert!(may("power", None, &app).is_err() && may("power", None, &Caller { own: own("myviolet"), ..app }).is_ok(), "plain power (the state): the image's apps");
     assert!(may("open", None, &Caller { covered: true, ..opener }).is_err());
     // what an application of one's own looks like: for the page a person looks at, on an unlocked phone
     assert!(may("picture", None, &front).is_ok() && may("picture", None, &app).is_err() && may("picture", None, &system).is_err());
@@ -553,7 +556,7 @@ fn sys_command_table() {
     assert!(may("set", Some("relay"), &front).is_err());
     assert!(may("set", Some("relay"), &usb).is_ok() && may("set", Some("stun"), &system).is_ok());
     // Whose an app is: the App Store's to say behind Home too, and nobody else's; from there it says nothing else.
-    let store = Caller { store: true, ..app };
+    let store = Caller { store: true, own: own("store"), ..app };
     assert!(may("set", Some("fp.mine.tides"), &store).is_ok());
     assert!(may("set", Some("fp.mine.tides"), &app).is_err());
     assert!(["fp.mineApps", "fp.look", "fp.unlock", "relay", "time.city"].iter().all(|k| may("set", Some(k), &store).is_err()));
@@ -574,10 +577,108 @@ fn sys_command_table() {
     assert!(may("notifications", None, &front).is_err());
     assert!(may("notifications", None, &home).is_ok());
     assert!(may("notifications", None, &Caller { locked: true, ..home }).is_err());
-    // Everything else is as before.
-    for verb in ["status", "get", "notify", "consent", "log", "frames", "wifi", "install"] {
+    for verb in ["status", "get", "notify", "consent", "log", "wifi", "memory", "wakelock", "get-prefix", "app-api"] {
         assert!(may(verb, None, &app).is_ok(), "{verb}");
     }
+}
+
+/// The words device.rs `system` answers, from its source: the arms of its outer match.
+fn answered() -> Vec<&'static str> {
+    let device = include_str!("../device.rs");
+    let body = device.split("    pub fn system(&mut self, i: usize, line: &str) -> String {").nth(1).unwrap();
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let mut words = Vec::new();
+    for arm in body.lines().filter_map(|l| l.strip_prefix("            Some(")) {
+        let pattern = arm.split(" if ").next().unwrap().split("=>").next().unwrap();
+        words.extend(pattern.split('"').skip(1).step_by(2));
+    }
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// What an app that came from the Store may give, all of it. A command added to device.rs is refused until it is given a rule, and
+/// whoever opens one to every app changes this list.
+#[test]
+fn a_command_without_a_rule_is_refused() {
+    let words = answered();
+    assert!(words.len() > 60 && words.contains(&"home") && words.contains(&"gesture"), "{words:?}");
+    let front = Caller { front: true, ..Default::default() };
+    let behind = Caller::default();
+    let plain = |c: &Caller| words.iter().copied().filter(|w| may(w, None, c).is_ok()).collect::<Vec<_>>();
+    assert_eq!(plain(&behind), [
+        "api", "app-api", "consent", "device", "get", "get-prefix", "haptic", "log", "memory", "multitouch", "notify", "passcode", "python-fault", "running",
+        "shield-link", "status", "time", "usb", "wakelock", "wifi",
+    ]);
+    let more: Vec<_> = plain(&front).into_iter().filter(|w| !plain(&behind).contains(w)).collect();
+    // (`install-app`, `location`, `mic`, `sound`, `volume`, `open` and `launch` need a capability besides: decide.rs `sys_cap`)
+    assert_eq!(more, ["apps", "home", "install-app", "launch", "location", "lock", "mic", "open", "open-here", "picture", "set", "sound", "volume"]);
+    // Nobody at all gives a command that is in no table: not the cable, not Settings.
+    let everything = Caller { front: true, system: true, opener: true, settings: true, home: true, store: true, edge: true, usb: true, own: own("settings"), locked: false, covered: false };
+    for verb in ["camera", "sudo", "", "Set", "get ", "powers"] {
+        assert_eq!(may(verb, None, &everything), Err("error not allowed\n"), "{verb:?}");
+    }
+    // Each command device.rs answers can be given by somebody, or it has no caller left.
+    let callers = [front, everything, Caller { own: own("settings"), front: true, system: true, settings: true, ..behind }, Caller { usb: true, ..behind }, Caller { edge: true, system: true, own: own("topedge"), ..behind }];
+    for w in &words {
+        assert!(callers.iter().any(|c| [None, Some("off")].iter().any(|a| may(w, *a, c).is_ok())), "{w} has no rule");
+    }
+}
+
+#[test]
+fn the_public_commands_stay_open_to_every_app() {
+    let front = Caller { front: true, ..Default::default() };
+    assert_eq!(abi::SYS_COMMANDS.len(), 14);
+    for verb in abi::SYS_COMMANDS {
+        let arg = match *verb { "top" => Some("playing"), "set" => Some("time.city"), "get" => Some("fp.theme"), _ => None };
+        assert!(may(verb, arg, &front).is_ok(), "{verb}");
+    }
+}
+
+#[test]
+fn only_the_phones_own_apps_steer_it() {
+    let app = |name: &str| Caller { front: true, own: own(name), system: matches!(name, "home" | "settings" | "agent" | "topedge"), ..Default::default() };
+    let set = |key: &str, c: &Caller| may("set", Some(key), c).is_ok();
+    let installed = Caller { front: true, ..Default::default() };
+    let usb = Caller { usb: true, ..Default::default() };
+    for key in [
+        "agent.cmd", "agent.hold", "agent.voice", "agent.mode", "agent.ui", "agent.custom_os", "agent.anything", "fp.theme", "fp.rev", "fp.lang", "fp.agentAutoApps",
+        "fp.agentHold", "fp.names.notes", "fp.phoneName", "fp.mineApps", "fp.mine.tides", "fp.icon1", "fp.mapStyle", "fp.missionsGithub", "ui.settings", "ui.agent", "ui.store", "ui.update", "ui.new",
+    ] {
+        assert!(!set(key, &installed), "{key}");
+        assert!(may("get", Some(key), &installed).is_ok(), "{key} is read by any app");
+        assert!(set(key, &usb), "{key}");
+    }
+    // Its own preferences, and what every app shares, as before.
+    for key in ["chess.phone", "sound.meld", "time.city", "agents", "fpx", "uix"] {
+        assert!(set(key, &installed), "{key}");
+    }
+    // Each of the phone's apps what it has a control for (a grep for "set KEY" in apps/ finds them).
+    for (name, keys) in [
+        ("home", &["agent.cmd", "agent.hold", "fp.names.notes", "ui.settings", "ui.agent", "ui.store", "ui.update", "ui.whatsnew", "home.edit"][..]),
+        ("settings", &["agent.cmd", "agent.custom_os", "fp.theme", "fp.rev", "fp.agentAutoApps", "fp.forgot", "fp.preset1", "fp.langs", "ui.settings", "ui.agent", "ui.update"]),
+        ("agent", &["agent.voice", "agent.hold", "agent.mode", "agent.isle", "agent.line", "agent.ui", "agent.build", "agent.os_restart", "agent.custom_os", "ui.update", "ui.whatsnew", "ui.agent", "ui.settings"]),
+        ("topedge", &["agent.cmd", "agent.hold", "fp.controls", "fp.work", "fp.appearance", "fp.rev", "ui.settings", "ui.agent"]),
+        ("store", &["agent.cmd", "fp.mineApps", "fp.keyboard", "fp.rev", "ui.store", "home.restore"]),
+        ("myviolet", &["fp.names.notes", "fp.phoneName", "fp.mineHome", "fp.openSource", "fp.closedSource", "ui.settings", "ui.agent", "ui.store"]),
+        ("missions", &["fp.missionsGithub", "fp.missionsGithubOn"]),
+        ("pixels", &["fp.icon1", "fp.iconpic12", "fp.rev"]),
+        ("maps", &["fp.mapStyle", "fp.rev"]),
+        ("music", &["ui.settings", "fp.lang", "fp.rev", "sound.music"]),
+    ] {
+        for key in keys {
+            assert!(set(key, &app(name)), "{name} {key}");
+        }
+    }
+    // And no more than that.
+    for (name, key) in [
+        ("music", "fp.theme"), ("music", "agent.cmd"), ("notes", "ui.agent"), ("missions", "fp.names.notes"), ("maps", "fp.theme"), ("store", "agent.ui"),
+        ("home", "fp.agentAutoApps"), ("agent", "fp.agentAutoApps"), ("agent", "fp.theme"), ("topedge", "fp.agentAutoApps"), ("settings", "agent.ui"), ("home", "ui.new"),
+    ] {
+        assert!(!set(key, &app(name)), "{name} {key}");
+    }
+    // In front, except the four that work behind others too.
+    assert!(!set("ui.settings", &Caller { front: false, ..app("music") }) && set("agent.cmd", &Caller { front: false, ..app("topedge") }));
 }
 
 #[test]

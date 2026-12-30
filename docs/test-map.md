@@ -118,6 +118,7 @@ sysui.rs and Display's trusted.rs and server.rs (every rule: the passcode, its b
 | No lock screen without a passcode | Host `trusted_ui::the_band_stays_the_runtimes_over_a_full_screen_app` |
 | The band's rows stay the runtime's while an app presents red over its whole surface | Host, same test, for the rule (sysui.rs `app_rows`). Pixels: stand-in only (`ui_draw` is the harness's painter). **Dropped**: the real pixels (device.rs's present copy); `make test-open-apps` in CI still draws through it |
 | `bench`, `set relay`, `notifications`, `passcode off` refused to an app | Host `trusted_ui::an_app_may_not_give_the_systems_sys_commands` |
+| A command without a rule, and `set agent.*`/`fp.*`/`ui.*`, refused to an app | Host `policy::an_installed_app_steers_neither_the_agent_nor_the_look`; `sysui_host.rs` |
 | `consent mic`, `consent hci` and opening the camera are refused at once to an image app with no manifest, and no prompt comes up | Host `trusted_ui::consent_is_policys_answer_for_an_image_app_and_no_prompt_comes_up` |
 | Touches reach the app; none from the band | Host `trusted_ui::an_app_gets_its_own_touches_and_none_from_the_band`, `compositor::holding_the_band_goes_home_and_no_app_sees_the_press` (Display's routing, shipped). Not in QEMU now |
 | A passcode set in Settings on the runtime's keypad; the pad's touches are not the app's | **QEMU** boot 1 (Settings, the real pad); Host (stand-in) `trusted_ui::a_passcode_locks_the_next_boot_with_a_back_off` |
