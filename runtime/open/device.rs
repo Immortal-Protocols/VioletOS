@@ -539,8 +539,9 @@ pub mod fp {
         unsafe { STATE_PAGE.add(i).read_volatile() }
     }
 
+    /// The Moto G Pure has no sensor: a constant there, so none of this is in its image.
     pub fn present(mapped: bool) -> bool {
-        mapped && get(0) == MAGIC
+        !cfg!(moto_board) && mapped && get(0) == MAGIC
     }
 
     pub fn touch_seq() -> u32 {
@@ -645,6 +646,9 @@ pub mod fp {
     }
 
     pub fn command(line: &str) -> String {
+        if cfg!(moto_board) {
+            return String::new(); // (nobody can have it open: `present`)
+        }
         let mut w = line.split_whitespace();
         match (w.next(), w.next()) {
             (Some("status"), None) => status_line(),
