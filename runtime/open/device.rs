@@ -2866,7 +2866,13 @@ impl Runtime {
                 }
                 // (`front before`: what one came from, so that the agent can step aside to it when a person wants it
                 // looked at; the picture itself is the paired agent's look at the glass: `screenshot display paired`)
-                let front = if words.next() == Some("before") {
+                let mode = words.next();
+                // Home publishes its tiles after presenting the first frame.
+                if mode == Some("home-ready") {
+                    let home = self.foreground.and_then(|f| self.apps[f].as_ref()).is_some_and(|a| a.name == "home");
+                    return String::from(if home && self.fs.with(HOME_TILES, |d| !d.is_empty()) == Some(true) { "ok ready\n" } else { "pending\n" });
+                }
+                let front = if mode == Some("before") {
                     let was = self.shell.before.and_then(|(n, pid)| self.apps[n].as_ref().filter(|a| a.pid == pid && Some(n) != self.foreground));
                     match was {
                         Some(a) => a.name.as_str(),

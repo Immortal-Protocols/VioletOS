@@ -3078,6 +3078,8 @@ fn main() {
     host_phase(&mut a);
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
+    #[cfg(feature="phone-live")]
+    let mut warmed = false;
     let mut last_home_ipc = Instant::now() - Duration::from_secs(1);
     let mut last_voice_pub = Instant::now() - Duration::from_secs(1);
     let mut last_voice_active = false;
@@ -3369,6 +3371,13 @@ fn main() {
         }
         if last_home_ipc.elapsed() >= Duration::from_millis(100) {
             last_home_ipc = Instant::now();
+            #[cfg(feature="phone-live")]
+            if !warmed && enabled && violet::sys("front home-ready").trim()=="ok ready" {
+                if let Some(phone)=local.as_deref_mut().and_then(|view|view.phone.as_deref_mut()) {
+                    phone.warm_on_home();
+                    warmed=true;
+                }
+            }
             if !on_phone { a.receive_send(); }
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();

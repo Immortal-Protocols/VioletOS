@@ -38,36 +38,65 @@ fn model_files(root: &Path) -> Result<Models> {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
-    let mut vad = Vec::new();
-    File::open(root.join("agent.ptt-c2e03f26-vad"))
-        .map_err(|_| MISSING)?
-        .take(2_204_104)
-        .read_to_end(&mut vad)
-        .map_err(|_| MISSING)?;
-    if vad.len() != 2_204_103
-        || hash(&vad) != "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
-    {
-        return Err(MISSING);
-    }
-    let mut weights = Vec::with_capacity(TURN_BYTES);
-    for (i, c) in ('a'..='e').enumerate() {
-        let n = (TURN_BYTES - i * CHUNK).min(CHUNK);
-        let before = weights.len();
-        File::open(root.join(format!("agent.turn-v3-{c}")))
+    let load_vad = || {
+        let mut vad = Vec::new();
+        File::open(root.join("agent.ptt-c2e03f26-vad"))
             .map_err(|_| MISSING)?
-            .take(n as u64 + 1)
-            .read_to_end(&mut weights)
+            .take(2_204_104)
+            .read_to_end(&mut vad)
             .map_err(|_| MISSING)?;
-        if weights.len() - before != n {
+        if vad.len() != 2_204_103
+            || hash(&vad) != "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+        {
             return Err(MISSING);
         }
-    }
-    if hash(&weights) != MODEL_HASH {
-        return Err(MISSING);
-    }
-    Ok(Models {
-        vad: Arc::new(tinyasr::Vad::from_onnx(&vad).map_err(|_| MISSING)?),
-        turn: Arc::new(SmartTurn::from_bytes(CONFIG, &weights).map_err(|_| MISSING)?),
+        tinyasr::Vad::from_onnx(&vad)
+            .map(Arc::new)
+            .map_err(|_| MISSING)
+    };
+    let load_turn = || {
+        let mut weights = Vec::with_capacity(TURN_BYTES);
+        for (i, c) in ('a'..='e').enumerate() {
+            let n = (TURN_BYTES - i * CHUNK).min(CHUNK);
+            let before = weights.len();
+            File::open(root.join(format!("agent.turn-v3-{c}")))
+                .map_err(|_| MISSING)?
+                .take(n as u64 + 1)
+                .read_to_end(&mut weights)
+                .map_err(|_| MISSING)?;
+            if weights.len() - before != n {
+                return Err(MISSING);
+            }
+        }
+        if hash(&weights) != MODEL_HASH {
+            return Err(MISSING);
+        }
+        SmartTurn::from_bytes(CONFIG, &weights)
+            .map(Arc::new)
+            .map_err(|_| MISSING)
+    };
+    std::thread::scope(|scope| {
+        #[cfg(feature="phone-timing")]
+        let start = Instant::now();
+        let worker = std::thread::Builder::new()
+            .name("warm-vad".into())
+            .spawn_scoped(scope, move || {
+                pin(5);
+                let v = load_vad();
+                #[cfg(feature="phone-timing")]
+                println!(
+                    "agent: warm silero ok={} elapsed_ms={}",
+                    v.is_ok(),
+                    start.elapsed().as_millis()
+                );
+                v
+            });
+        let turn = load_turn()?;
+        let vad = match worker {
+            Ok(w) => w.join().map_err(|_| MISSING)??,
+            Err(_) => load_vad()?,
+        };
+        Ok(Models { vad, turn })
     })
 }
 fn models() -> Result<&'static Models> {
@@ -79,11 +108,16 @@ fn models() -> Result<&'static Models> {
     let _lock = LOAD.lock().map_err(|_| FAILED)?;
     if MODELS.get().is_none() {
         let t = Instant::now();
-        super::support::ensure("agent-zoey").map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
-        let root = if Path::new("/apps/agent-zoey/agent.turn-v3-a").exists() { "/apps/agent-zoey" } else { "/data" };
+        super::support::ensure("agent-zoey")
+            .map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
+        let root = if Path::new("/apps/agent-zoey/agent.turn-v3-a").exists() {
+            "/apps/agent-zoey"
+        } else {
+            "/data"
+        };
         let m = model_files(Path::new(root))?;
         let _ = MODELS.set(m);
-        #[cfg(feature="phone-timing")]
+        #[cfg(feature = "phone-timing")]
         println!(
             "agent: live voice models loaded in {} ms",
             t.elapsed().as_millis()
@@ -91,13 +125,16 @@ fn models() -> Result<&'static Models> {
     }
     MODELS.get().ok_or(FAILED)
 }
-fn pin(core: usize) {
+pub(super) fn warm() -> Result<()> {
+    models().map(|_| ())
+}
+pub(super) fn pin(core: usize) {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     {
         let mask = 1u64 << core;
         let rc =
             unsafe { libc::syscall(libc::SYS_sched_setaffinity, 0u64, 8u64, &mask as *const u64) };
-        #[cfg(feature="phone-timing")]
+        #[cfg(feature = "phone-timing")]
         println!("agent: live bind core={core} rc={rc}");
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
@@ -174,7 +211,7 @@ fn record(stop: &AtomicBool, tx: &mpsc::Sender<Result<Signal>>) -> Result<()> {
         move |audio| {
             let t = Instant::now();
             let result = turn.probability(audio).map_err(|e| e.to_string());
-            #[cfg(feature="phone-timing")]
+            #[cfg(feature = "phone-timing")]
             println!(
                 "agent: live turn {} ms probability {:?}",
                 t.elapsed().as_millis(),
@@ -223,10 +260,13 @@ fn record(stop: &AtomicBool, tx: &mpsc::Sender<Result<Signal>>) -> Result<()> {
             if used == FRAME {
                 used = 0;
                 let events = listener.ingest(&frame);
-                if cfg!(feature="phone-timing") && events.is_empty() && listener.quiet_frames() == 0 {
+                if cfg!(feature = "phone-timing")
+                    && events.is_empty()
+                    && listener.quiet_frames() == 0
+                {
                     last_voice = None;
                 }
-                if cfg!(feature="phone-timing") && listener.quiet_frames() == 1 {
+                if cfg!(feature = "phone-timing") && listener.quiet_frames() == 1 {
                     last_voice = Some(violet::device::monotonic_us().saturating_sub(32_000));
                 }
                 for event in events {

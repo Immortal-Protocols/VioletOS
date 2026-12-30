@@ -450,3 +450,16 @@ fn phone_agent_uses_the_same_grant_and_release_with_or_without_mac() {
     assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error denied");
     assert_eq!(w.app(agent).sys("screenshot display phone"), "error denied");
 }
+
+#[test]
+fn agent_waits_for_home_to_present_before_warming_voice() {
+    let (mut w, agent) = phone();
+    let home = w.open_app("home");
+    assert_eq!(w.app(agent).sys("front home-ready"), "pending");
+    w.present(home, BLUE);
+    assert_eq!(w.app(home).write_file("/tmp/.home-tiles", b"ground 0xff000000\n"), Ok(()));
+    assert_eq!(w.app(agent).sys("front home-ready"), "ok ready");
+    assert_eq!(w.app(agent).sys("front"), "ok home");
+    w.open_app("calc");
+    assert_eq!(w.app(agent).sys("front home-ready"), "pending");
+}

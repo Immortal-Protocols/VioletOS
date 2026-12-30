@@ -47,6 +47,15 @@ impl Phone {
             down: None,
         }
     }
+    #[cfg(feature="phone-live")]
+    pub(crate) fn warm_on_home(&self) {
+        let now=Instant::now();
+        #[cfg(feature="phone-timing")]
+        println!("agent: warm home {}",violet::device::monotonic_us());
+        super::warm_worker("live",5,now,live::warm);
+        super::warm_worker("asr",6,now,speech::warm);
+        self.playback.warm_on_home(now);
+    }
     pub(crate) fn idle(&self) -> bool {
         #[cfg(feature = "phone-voice")]
         if self.speech.is_some() { return false; }
