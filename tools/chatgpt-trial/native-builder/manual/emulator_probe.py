@@ -1,5 +1,5 @@
 #!/bin/python3
-import json,hashlib,os,subprocess,time,violet
+import json,hashlib,subprocess,violet
 s=violet.Screen();s.fill(violet.rgb(16,28,43));s.header('Native worker');s.text(25,260,'Testing C and Rust',size=40);s.show()
 def test(lang,source):
  r=subprocess.run(['/apps/native-tools/bin/native-build'],input=json.dumps({'language':lang,'source':source}).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=240)
