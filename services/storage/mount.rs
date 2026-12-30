@@ -219,6 +219,8 @@ pub struct Mount {
     key: Option<VolumeKey>,
     credential: credential_store::StorageVault,
     throttle: Throttle,
+    /// Storage's seed from the hardware random source, for the bytes keys are made from.
+    pub stir: crypt::Stir,
 }
 
 /// What a key request answers: the state, the lock screen's info, and for
@@ -294,7 +296,7 @@ fn apps_mac(fs: &super::violetfs::Fs<volume::Stack<Extent>>, generation: u32, di
 
 impl Mount {
     pub const fn new() -> Self {
-        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: volume::Later::Empty, root: Root::Missing, preserve_plain_volume: volume::Later::Empty, key: None, credential: credential_store::StorageVault::new(), throttle: Throttle::new() }
+        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: volume::Later::Empty, root: Root::Missing, preserve_plain_volume: volume::Later::Empty, key: None, credential: credential_store::StorageVault::new(), throttle: Throttle::new(), stir: crypt::Stir::none() }
     }
     #[cfg(test)]
     pub const fn with_plain_volume_policy(preserve: bool) -> Self {
@@ -432,6 +434,7 @@ impl Mount {
             let mut data = [0u8; proto::SETPIN_LEN];
             let n = (b - a).min(data.len());
             data[..n].copy_from_slice(&win[a..a + n]);
+            self.stir.mix(&mut data[..proto::ENTROPY]);
             let a = if r.op == proto::UNLOCK { self.unlock(d, &data[..n], now) } else { self.set_pin(d, &data[..n], now) };
             crypt::wipe(&mut data);
             a

@@ -14,6 +14,20 @@ On the AArch64 handset the supervisor also confines what the display engine read
 
 The [Sentinel](../sentinel/README.md) gets one endpoint that only the Open Runtime can call, a private heap and two shared windows (requests it can only read, replies only it can write), and nothing else. A catalog without a Sentinel does not start the Open Runtime, and the Sentinel cannot be removed while the Open Runtime is installed. A Sentinel fault rebuilds the system like any other.
 
+## Seeds from the hardware random source
+
+The Open Runtime, Storage and the Bluetooth service make keys, so each gets 32 random bytes from the phone's hardware source at its start ([hwseed.h](hwseed.h)). The supervisor reads the source at every start of the system into a pool that only it holds:
+
+| System | Source |
+|---|---|
+| Moto G Play 2024 | the bootloader's `/chosen/rng-seed` (64 bytes), which the loader leaves in Radio's handoff page |
+| Moto G Pure | the MediaTek generator, through the secure monitor (64 bytes) |
+| QEMU | virtio-rng (32 bytes), before Radio has it |
+
+Each seed is a SHA-256 over the pool, the service and a count, and the pool moves on after each, so no two services get the same and none can work out another's. It goes into a page only that service maps; the service takes it and wipes the page ([services/hwseed.rs](../../services/hwseed.rs)). On the Moto G Play, Radio gets a seed made in the same way in place of the bootloader's bytes. On the Moto G Pure and in QEMU it still asks the source itself.
+
+A seed is mixed with the timer jitter each service used before. If the source is missing or fails, the page stays zero and the phone starts as before, on jitter alone, which must then earn all 256 bits; the Open Runtime's `entropy:` log line says which it was.
+
 ## The timekeeper
 
 The supervisor also runs the system's one timer thread ([timekeeper_thread.h](timekeeper_thread.h); the decisions are in [platform/sel4/include/timekeeper.h](../../platform/sel4/include/timekeeper.h) and tested on the host by [tests/timekeeper_test.c](tests/timekeeper_test.c)). It owns the nonsecure physical timer, the only timer user mode can program on both boards, and wakes every process that sleeps, so a delay blocks in the kernel instead of spinning on yields and the CPU can idle. The supervisor's own loop blocks too: it waits on its lifecycle endpoint and is woken every 100 ms for the health checks.
