@@ -95,10 +95,6 @@ enum AppDirectory {
                             title: "Dead West 3D", blurb: "", kind: .games, updated: nil)
     }
 
-    static let search = URL(string: "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100")!
-
-
-
     // MARK: the phone Store's naming rules
 
     /// "owner/repo" from that or from its GitHub address; nil for anything else.
@@ -195,10 +191,10 @@ enum AppDirectory {
     }
 
     struct Malformed: LocalizedError {
-        var errorDescription: String? { "GitHub's answer could not be read." }
+        var errorDescription: String? { "The app catalog could not be read." }
     }
 
-    /// The apps in GitHub's answer to `search`, in its order. A repository whose names disagree, or that has no
+    /// Repository metadata from the bundled catalog or local preview. A repository whose names disagree, or that has no
     /// valid name on the phone, is left out, as the phone's Store leaves it out.
     static func parseSearch(_ data: Data) throws -> [DirectoryApp] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -216,17 +212,28 @@ enum AppDirectory {
             if let field = item["owner"] {
                 guard let login = (field as? [String: Any])?["login"] as? String, login.lowercased() == owner.lowercased() else { continue }
             }
-            guard let package = derivePackage(fullName: full, repoName: name) else { continue }
-            let blurb = (item["description"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let topics = (item["topics"] as? [Any] ?? []).compactMap { $0 as? String }
-            var app = DirectoryApp(repo: full, owner: owner, package: package,
-                                   title: deriveTitle(repoName: name, package: package), blurb: blurb,
-                                   kind: classify(repoName: name, package: package, blurb: blurb, topics: topics),
-                                   updated: (item["pushed_at"] as? String).flatMap { dates.date(from: $0) })
-            app.repositoryID = item["id"] as? Int64
+            guard let app = listing(owner: owner, name: name, id: item["id"] as? Int64,
+                                    description: item["description"] as? String,
+                                    topics: (item["topics"] as? [Any] ?? []).compactMap { $0 as? String },
+                                    pushed: item["pushed_at"] as? String, dates: dates) else { continue }
             if seen.insert(app.id).inserted { out.append(app) }
         }
         return out
+    }
+
+    static func listing(owner: String, name: String, id: Int64?, description: String?,
+                        topics: [String], pushed: String?, dates: ISO8601DateFormatter) -> DirectoryApp? {
+        let full = owner + "/" + name
+        guard normalizeRepo(full) == full, let package = derivePackage(fullName: full, repoName: name) else { return nil }
+        let blurb = (description ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return DirectoryApp(repo: full, owner: owner, package: package,
+                            title: deriveTitle(repoName: name, package: package), blurb: blurb,
+                            kind: classify(repoName: name, package: package, blurb: blurb, topics: topics),
+                            updated: pushed.flatMap { dates.date(from: $0) }, repositoryID: id)
+    }
+
+    static func packages(for base: DirectoryApp) -> [String] {
+        base.repo == "Leanderlorenzo/Violet-Apps" ? ["madmax", "roadkill"] : [base.package]
     }
 
     /// Published native AArch64 executables and standalone Violet Python programs are installable.
@@ -417,13 +424,6 @@ struct DirectorySelection: Codable {
                     result.kind = entry.kind
                     return result
                 }
-                if entry.package == "madmax" {
-                    let name = "madmax-aarch64.elf"
-                    let url = URL(string: "https://github.com/Leanderlorenzo/Violet-Apps/releases/download/madmax-native-preview.1/madmax-aarch64.elf")!
-                    return DirectoryApp(repo: repo, owner: "Leanderlorenzo", package: entry.package, title: entry.title,
-                        blurb: "Native driving preview with five-car pursuits. Audio and some game modes are still in development.",
-                        kind: .games, updated: nil, release: DirectoryRelease(name: name, url: url, size: 9642768, architecture: "aarch64"))
-                }
                 if entry.package == "roadkill" {
                     let game = DirectoryApp(repo: repo, owner: "Leanderlorenzo", package: entry.package, title: entry.title,
                         blurb: "Standalone Preview edition. Audio is still in development.", kind: .games, updated: nil)
@@ -459,9 +459,9 @@ struct DirectorySelection: Codable {
     }
 }
 
-/// Hosted public metadata. Assets are still downloaded and validated through DirectoryInstall.
+/// Legacy bundle reader and bounded, unauthenticated transport for Pages.
 enum HostedDirectory {
-    static let endpoint = URL(string: "https://tellviolet.com/catalog/v1.json")!
+    static let endpoint = URL(string: "https://immortal-protocols.github.io/VioletOS/store-index.json")!
     static let maximumBytes = 4 * 1024 * 1024
     struct Snapshot { let generatedAt: Date; let apps: [DirectoryApp] }
 
@@ -489,8 +489,7 @@ enum HostedDirectory {
             guard let base = try AppDirectory.parseSearch(repoData).first else { continue }
             let data = try JSONSerialization.data(withJSONObject: releases)
             // Shared collections publish a separate native asset for each package.
-            let packages = rawRepo == "Leanderlorenzo/Violet-Apps" ? ["madmax", "roadkill"] : [base.package]
-            for package in packages {
+            for package in AppDirectory.packages(for: base) {
                 var app = base
                 app.package = package
                 guard seen.insert(app.id).inserted else { continue }
@@ -507,37 +506,40 @@ enum HostedDirectory {
                         completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     }
 
-    static func request(_ endpoint: URL = HostedDirectory.endpoint, limit: Int = maximumBytes,
-                        session suppliedSession: URLSession? = nil) async throws -> Data {
-        let session = suppliedSession ?? URLSession(configuration: .ephemeral, delegate: Transport(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        // This endpoint is public. Never attach the owner's GitHub credentials.
+    static func request(_ url: URL, limit: Int, session: URLSession, etag: String? = nil) async throws -> (Data, String?)? {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              response.expectedContentLength <= limit else { throw AppDirectory.Malformed() }
+        guard let http = response as? HTTPURLResponse else { throw AppDirectory.Malformed() }
+        if http.statusCode == 304 && etag != nil { return nil }
+        guard http.statusCode == 200, response.expectedContentLength <= limit else { throw AppDirectory.Malformed() }
         var data = Data()
         for try await byte in bytes {
             guard data.count < limit else { throw AppDirectory.Malformed() }
             data.append(byte)
         }
-        return data
+        return (data, http.value(forHTTPHeaderField: "ETag"))
     }
 }
 
-/// Match compatible Mac downloads to the signed Store index,
-/// then require an independent offline verdict for its repository and SHA-256.
+/// The same signed bytes supply the gallery, download identity and offline review decisions.
 struct DirectoryRank {
     struct Snapshot: Codable, Sendable {
         let body: Data
         let signature: Data
+        var etag: String?
 
-        static func request() async throws -> Self {
-            let url = URL(string: "https://immortal-protocols.github.io/VioletOS/store-index.json")!
-            async let data = HostedDirectory.request(url, limit: 2 << 20)
-            async let sig = HostedDirectory.request(url.appendingPathExtension("sig"), limit: 64)
-            return try await Self(body: data, signature: sig)
+        static func request(previous: Self?, session suppliedSession: URLSession? = nil) async throws -> Self {
+            let url = HostedDirectory.endpoint
+            let session = suppliedSession ?? URLSession(configuration: .ephemeral, delegate: HostedDirectory.Transport(), delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            guard let (body, etag) = try await HostedDirectory.request(url, limit: 2 << 20, session: session, etag: previous?.etag) else {
+                guard let previous else { throw AppDirectory.Malformed() }
+                return previous
+            }
+            guard let (signature, _) = try await HostedDirectory.request(url.appendingPathExtension("sig"), limit: 64, session: session)
+            else { throw AppDirectory.Malformed() }
+            return Self(body: body, signature: signature, etag: etag)
         }
     }
 
@@ -569,13 +571,18 @@ struct DirectoryRank {
         struct App: Decodable {
             struct Release: Decodable {
                 let asset_id: Int64?
-                let tag, published_at: String?
+                let tag, published_at, updated_at: String?
                 let asset, url, sha256: String
                 let size: Int
             }
             let repo_id: Int64
             let owner_id: Int64?
+            let owner, repo: String
+            let name: String?
+            let description, pushed_at: String?
+            let topics: [String]?
             let releases: [Release]
+            let mac_releases: [Release]?
         }
         struct Verdicts: Decodable { let body, signature: String }
         let sequence: UInt64
@@ -597,6 +604,9 @@ struct DirectoryRank {
     private var indexed = [Int64: [DirectoryRelease]]()
     private var blocked = Set<Int64>()
     private var reviewed = Set<Data>()
+    private var packages = [Int64: String]()
+    private(set) var apps = [DirectoryApp]()
+    private(set) var mods = [DirectoryApp]()
 
     init(_ snapshot: Snapshot, keys: Keys) throws {
         guard snapshot.body.count <= 2 << 20, keys.index.isValidSignature(snapshot.signature, for: snapshot.body)
@@ -624,15 +634,26 @@ struct DirectoryRank {
         }
         reviewed = Set(rows.prefix(count))
         revoked = Set(rows.dropFirst(count))
-        for app in doc.apps where app.repo_id > 0 {
+        let dates = ISO8601DateFormatter()
+        var ids = Set<Int64>(), names = Set<String>()
+        for app in doc.apps {
+            let full = app.owner + "/" + app.repo
+            guard app.repo_id > 0, ids.insert(app.repo_id).inserted, names.insert(full.lowercased()).inserted,
+                  AppDirectory.normalizeRepo(full) == full else { throw AppDirectory.Malformed() }
+            guard let base = AppDirectory.listing(owner: app.owner, name: app.repo, id: app.repo_id,
+                                                  description: app.description, topics: app.topics ?? [],
+                                                  pushed: app.pushed_at, dates: dates) else { continue }
             let repo = withUnsafeBytes(of: app.repo_id.littleEndian) { Data($0) }
             if revoked.contains(repo + Data(count: 32)) {
                 blocked.insert(app.repo_id)
                 continue
             }
+            packages[app.repo_id] = app.name
             indexed[app.repo_id] = []
-            for r in app.releases {
-                guard let asset = r.asset_id, asset > 0 else { continue }
+            // Old signed caches lack mac_releases. Never infer ordering from which array held a release.
+            let releases = (app.releases + (app.mac_releases ?? [])).sorted { ($0.published_at ?? "") > ($1.published_at ?? "") }
+            for r in releases {
+                guard let asset = r.asset_id, asset > 0, r.size > 0, r.size <= (r.asset.hasSuffix(".vbdl") ? 512 : 32) << 20 else { continue }
                 let hash = try Self.hex(r.sha256)
                 guard hash.count == 32, !revoked.contains(Data(count: 8) + hash) else { continue }
                 let passed = reviewed.contains(repo + hash)
@@ -642,8 +663,35 @@ struct DirectoryRank {
                 guard let owner = app.owner_id, owner > 0, let tag = r.tag, let url = URL(string: r.url) else { continue }
                 let proof = StoreDownload(owner: owner, repo: app.repo_id, digest: r.sha256, tag: tag, reviewed: passed)
                 indexed[app.repo_id, default: []].append(DirectoryRelease(name: r.asset, url: url, size: r.size,
-                    architecture: "aarch64", assetID: asset, published: r.published_at, store: proof))
+                    architecture: r.asset.lowercased().hasSuffix(".py") ? "python" : "aarch64",
+                    assetID: asset, modified: r.updated_at, published: r.published_at, store: proof))
             }
+            for package in AppDirectory.packages(for: base) {
+                var entry = base
+                entry.package = package
+                let candidates = indexed[app.repo_id] ?? []
+                if let release = candidates.first(where: { AppDirectory.isCompatibleRelease($0, repo: full, package: package) }) {
+                    entry.release = release
+                    apps.append(entry)
+                } else if let bundle = candidates.first(where: {
+                    $0.url.pathExtension == "vbdl" && AppDirectory.isCompatibleRelease($0, repo: full, package: package, forInstalledMod: true)
+                }) {
+                    entry.release = bundle
+                    mods.append(entry)
+                }
+            }
+        }
+    }
+
+    func selected(using selection: DirectorySelection?) -> [DirectoryApp] {
+        let selected = selection?.apply(apps) ?? apps
+        // Curation already reserves its package names. If several other repositories would
+        // overwrite the same Preview package, only its signed namesake may occupy that slot.
+        let byPackage = Dictionary(grouping: selected, by: \.package)
+        return selected.filter { app in
+            guard let release = app.release else { return true }
+            guard let proof = release.store else { return false }
+            return byPackage[app.package]?.count == 1 || packages[proof.repo] == app.package
         }
     }
 
@@ -674,7 +722,7 @@ struct DirectoryRank {
         guard let repo = base.repositoryID, let current = base.release, !base.builtIn else { return base }
         var app = base
         if blocked.contains(repo) { app.unavailable = "Revoked"; return app }
-        guard current.architecture != "python", let rows = indexed[repo] else { return base }
+        guard let rows = indexed[repo] else { app.unavailable = "No eligible release"; return app }
         guard now >= start.addingTimeInterval(-300), now < end else {
             app.unavailable = "Catalog expired. Refresh to install."
             return app
@@ -713,14 +761,18 @@ final class AppDirectoryStore: ObservableObject {
     @Published private(set) var apps: [DirectoryApp] = []
     @Published private(set) var status: Status = .idle
     @Published private(set) var rank: DirectoryRank?
-    private let fetchRank: (@Sendable () async throws -> DirectoryRank.Snapshot)?
+    typealias Fetch = (DirectoryRank.Snapshot?) async throws -> DirectoryRank.Snapshot
+    private let fetch: Fetch?
     private let keys: DirectoryRank.Keys?
+    private var saved: DirectoryRank.Snapshot?
+    private var fetched: Date?
+    private let cache: URL?
     private var rankCache: URL? { cache?.appendingPathExtension("rank") }
     var gallery: [DirectoryApp] {
         apps.map { app in
             if let rank { return rank.listing(app) }
             var unverified = app
-            if fetchRank != nil && app.release?.architecture == "aarch64" && app.repositoryID != nil {
+            if fetch != nil && app.release != nil {
                 unverified.unavailable = "Review status unavailable. Refresh to install."
             }
             return unverified
@@ -734,66 +786,48 @@ final class AppDirectoryStore: ObservableObject {
         return current.alternative.map { current.choosing($0) == selection } ?? false
     }
 
-    private var fetched: Date?
-    private let cache: URL?
-    private let hosted: (() async throws -> Data)?
-    private let fetch: () async throws -> Data
-    private let fetchReleases: @Sendable (String) async throws -> Data
-    private struct Checked: Codable { var checkedAt: Date; var release: DirectoryRelease? }
-    private struct Cache: Codable { var version: Int; var apps: [DirectoryApp]; var checked: [String: Checked] }
-    private var checked: [String: Checked] = [:]
+    init(preview: Data) {
+        cache = nil
+        keys = nil
+        fetch = nil
+        apps = (try? AppDirectory.parseSearch(preview)) ?? []
+    }
 
-    init(cache: URL?, fetch: @escaping () async throws -> Data = AppDirectoryStore.github,
-         fetchReleases: @escaping @Sendable (String) async throws -> Data = { try await AppDirectoryStore.githubReleases($0) },
-         hosted: (() async throws -> Data)? = nil,
-         fetchRank: (@Sendable () async throws -> DirectoryRank.Snapshot)? = nil,
-         keys: DirectoryRank.Keys? = try? DirectoryRank.Keys.bundled(),
-         bundled: URL? = Bundle.main.url(forResource: "catalog-snapshot", withExtension: "json")) {
+    init(cache: URL?, keys: DirectoryRank.Keys? = try? DirectoryRank.Keys.bundled(),
+         bundled: URL? = Bundle.main.url(forResource: "catalog-snapshot", withExtension: "json"),
+         fetch: @escaping Fetch = { try await DirectoryRank.Snapshot.request(previous: $0) }) {
         self.cache = cache
-        self.hosted = hosted
         self.fetch = fetch
-        self.fetchReleases = fetchReleases
-        self.fetchRank = fetchRank
         self.keys = keys
+        // Re-verify the previous .rank cache even if expired, so its rollback floor survives relaunch.
         if let keys, let rankCache, let bytes = try? Data(contentsOf: rankCache),
-           let saved = try? JSONDecoder().decode(DirectoryRank.Snapshot.self, from: bytes) {
-            rank = try? DirectoryRank(saved, keys: keys)
-        }
-        var loadedCache = false
-        // Old topic-only caches never establish that an app has a downloadable release.
-        if let cache, let data = try? Data(contentsOf: cache),
-           let saved = try? JSONDecoder().decode(Cache.self, from: data), saved.version == 3 {
-            loadedCache = true
-            checked = saved.checked
-            let eligible = saved.apps.filter { app in
-                guard let release = app.release, AppDirectory.isCompatibleRelease(release, repo: app.repo, package: app.package) else { return false }
-                return saved.checked[app.id]?.release == release
-            }
-            apps = DirectorySelection.load(beside: cache)?.apply(eligible) ?? eligible
-        }
-        if !loadedCache, hosted != nil, let bundled, let data = try? Data(contentsOf: bundled),
-           let snapshot = try? HostedDirectory.parse(data, allowOld: true) {
+           let snapshot = try? JSONDecoder().decode(DirectoryRank.Snapshot.self, from: bytes),
+           let verified = try? DirectoryRank(snapshot, keys: keys) {
+            adopt(verified, snapshot)
+        } else if let bundled, let data = try? Data(contentsOf: bundled),
+                  let snapshot = try? HostedDirectory.parse(data, allowOld: true) {
+            // First launch offline. The shipped snapshot is for browsing only.
             apps = DirectorySelection.load(beside: cache)?.apply(snapshot.apps) ?? snapshot.apps
         }
+    }
+
+    private func adopt(_ candidate: DirectoryRank, _ snapshot: DirectoryRank.Snapshot) {
+        apps = candidate.selected(using: DirectorySelection.load(beside: cache))
+        rank = candidate
+        saved = snapshot
     }
 
     // Lookup only. Never promote an installed bundle to a downloadable Mac app.
     func installedModCandidates(package: String) -> [DirectoryApp] {
         let matches = apps.filter { !$0.builtIn && $0.package == package }
-        guard matches.isEmpty,
-              let url = Bundle.main.url(forResource: "catalog-snapshot", withExtension: "json"),
+        if !matches.isEmpty { return matches }
+        if let rank { return rank.mods.filter { $0.package == package } }
+        guard let url = Bundle.main.url(forResource: "catalog-snapshot", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let index = try? HostedDirectory.parse(data, allowOld: true, forInstalledMod: true)
-        else { return matches }
+        else { return [] }
         return index.apps.filter { $0.package == package && $0.release?.url.pathExtension == "vbdl" }
     }
-
-    private enum Lookup: Sendable {
-        case checked(String, DirectoryRelease?)
-        case unavailable
-        case throttled
-    }
-    struct Throttled: Error {}
 
     func refreshWhileVisible() async {
         repeat {
@@ -804,117 +838,33 @@ final class AppDirectoryStore: ObservableObject {
     }
 
     func refresh(force: Bool = false, now: Date = Date()) async {
-        if status == .loading { return }
-        if let hosted {
-            // Persist the last good catalog. Even explicit retries respect one minute between attempts.
-            if let fetched, now >= fetched, now.timeIntervalSince(fetched) < 60 { return }
-            fetched = now
-            status = .loading
-            var result = Status.idle
-            async let pendingRank = try? fetchRank?()
-            do {
-                let snapshot = try HostedDirectory.parse(await hosted(), now: now)
-                let eligible = snapshot.apps
-                let selected = DirectorySelection.load(beside: cache)?.apply(eligible) ?? eligible
-                let records = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, Checked(checkedAt: now, release: $0.release)) })
-                if let cache {
-                    let data = try JSONEncoder().encode(Cache(version: 3, apps: eligible, checked: records))
-                    try FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try data.write(to: cache, options: .atomic)
-                }
-                checked = records
-                apps = selected
-            } catch {
-                result = .failed(apps.isEmpty ? "The catalog could not be loaded. Try again shortly."
-                                             : "Showing the saved catalog. Updates are temporarily unavailable.")
-            }
-            // Rankings can refresh independently of the gallery. Neither feed gates the other.
-            if let keys, let snapshot = await pendingRank,
-               let candidate = try? DirectoryRank(snapshot, keys: keys), candidate.accepts(after: rank, now: now) {
-                rank = candidate
-                if let rankCache { try? JSONEncoder().encode(snapshot).write(to: rankCache, options: .atomic) }
-            }
-            status = result
-            return
-        }
-        if !force, let fetched, now.timeIntervalSince(fetched) < 600 { return }
+        guard status != .loading, let fetch else { return }
+        // Explicit retries share the one-minute budget with automatic refreshes.
+        if let fetched, now >= fetched, now.timeIntervalSince(fetched) < 60 { return }
+        fetched = now
         status = .loading
         do {
-            let discovered = Array(try AppDirectory.parseSearch(try await fetch()).prefix(100))
-            let selection = DirectorySelection.load(beside: cache)
-            let candidates = discovered.filter { app in
-                selection.map { selection in
-                    selection.entries.contains { $0.matches(app) }
-                } ?? true
+            guard let keys else { throw AppDirectory.Malformed() }
+            let snapshot = try await fetch(saved)
+            // A 304 or identical 200 can reuse the verified bytes, never extend their lifetime.
+            let unchanged = snapshot.body == saved?.body && snapshot.signature == saved?.signature
+            let candidate: DirectoryRank
+            if unchanged, let rank {
+                candidate = rank
+            } else {
+                candidate = try DirectoryRank(snapshot, keys: keys)
             }
-            let pending = candidates.filter { force || checked[$0.id].map { now.timeIntervalSince($0.checkedAt) >= 600 || now < $0.checkedAt } ?? true }
-            // Prioritize new repositories. A bad response from one owner must
-            // never discard other listings or count as evidence of no release.
-            let queue = pending.filter { checked[$0.id] == nil } + pending.filter { checked[$0.id] != nil }
-            var partial = false
-            var throttled = false
-            for start in stride(from: 0, to: queue.count, by: 4) {
-                if throttled || Task.isCancelled { partial = true; break }
-                let batch = queue[start..<min(start + 4, queue.count)]
-                let fetchReleases = self.fetchReleases
-                await withTaskGroup(of: Lookup.self) { group in
-                    for app in batch {
-                        group.addTask {
-                            do {
-                                let payload = try await fetchReleases(app.repo)
-                                return .checked(app.id, try AppDirectory.releaseAsset(payload, for: app))
-                            } catch is Throttled { return .throttled }
-                            catch { return .unavailable }
-                        }
-                    }
-                    for await result in group {
-                        switch result {
-                        case .checked(let id, let release): checked[id] = Checked(checkedAt: now, release: release)
-                        case .unavailable: partial = true
-                        case .throttled: partial = true; throttled = true
-                        }
-                    }
-                }
+            guard candidate.accepts(after: unchanged ? nil : rank, now: now) else { throw AppDirectory.Malformed() }
+            if let rankCache, !unchanged || saved?.etag != snapshot.etag {
+                try FileManager.default.createDirectory(at: rankCache.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(snapshot).write(to: rankCache, options: .atomic)
             }
-            let eligible = candidates.compactMap { candidate -> DirectoryApp? in
-                guard let release = checked[candidate.id]?.release,
-                      AppDirectory.isCompatibleRelease(release, repo: candidate.repo, package: candidate.package) else { return nil }
-                var app = candidate
-                app.release = release
-                return app
-            }
-            apps = DirectorySelection.load(beside: cache)?.apply(eligible) ?? eligible
-            let ids = Set(candidates.map(\.id))
-            checked = checked.filter { ids.contains($0.key) }
-            fetched = now
-            status = partial ? .failed(throttled ? "GitHub’s request limit was reached. Some releases may be missing." : "Some releases couldn’t be checked.") : .idle
-            if let cache, let data = try? JSONEncoder().encode(Cache(version: 3, apps: eligible, checked: checked)) {
-                try? FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: cache, options: .atomic)
-            }
+            adopt(candidate, snapshot)
+            status = .idle
         } catch {
-            status = .failed(apps.isEmpty ? "The directory could not be loaded. Check the network and try again."
-                                          : "Showing the last list. The directory could not be refreshed.")
+            status = .failed(apps.isEmpty ? "The catalog could not be loaded. Try again shortly."
+                                         : "Showing the saved catalog. Updates are temporarily unavailable.")
         }
-    }
-
-    nonisolated static func github() async throws -> Data {
-        try await request(AppDirectory.search)
-    }
-
-    nonisolated static func githubReleases(_ repo: String) async throws -> Data {
-        guard AppDirectory.normalizeRepo(repo) == repo else { throw AppDirectory.Malformed() }
-        return try await request(URL(string: "https://api.github.com/repos/" + repo + "/releases?per_page=10")!)
-    }
-
-    nonisolated private static func request(_ url: URL) async throws -> Data {
-        var request = URLRequest(url: url, timeoutInterval: 20)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, [403, 429].contains(http.statusCode) { throw Throttled() }
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw AppDirectory.Malformed() }
-        return data
     }
 }
 

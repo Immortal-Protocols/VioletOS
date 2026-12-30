@@ -138,9 +138,20 @@ Resolve source commits and check policies and ownership live as before.
 `releases` remains the existing phone-compatible input. `mac_releases`
 adds standalone `-violet.py` uploads up to 8 MiB and ELF uploads over
 8 MiB through 32 MiB, the Mac publisher limit. Both arrays use the same
-digest and bounded manifest checks. A future Mac reader must merge them
+digest and bounded manifest checks. The Mac client merges them
 by publication time before applying package, architecture and review
 selection. Runtime checks still apply to the downloaded bytes.
+
+Mac Apps and Games reads only the Pages index for discovery. It requests
+the detached signature after a 200 and reuses the verified pair on a
+conditional 304. Neither response extends the signed expiry. The previous
+`.rank` file provides offline browsing and the sequence and revocation
+floor across restarts. Without a verified index, the bundled snapshot is
+for browsing only. An empty signed result stays empty. Installed Mod
+lookups may use VBDL metadata, but Get never offers those bundles.
+When multiple uncurated repositories target the same Mac package, only
+the one with that signed package name is eligible. Older clients still
+use the separate hosted catalog during rollout.
 
 On the first discovery each UTC day, the existing releases request samples
 up to 100 records. `statistics` contains `sampled_at` (Unix seconds),
