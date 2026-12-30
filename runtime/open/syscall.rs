@@ -1044,12 +1044,19 @@ impl Runtime {
             }
             397 => Done(ENOSYS), // statx: C libraries fall back to fstatat64
             266 | 267 => {
-                // statfs64: report a small in-memory file system.
-                let mut b = [0u8; 84];
-                b[..4].copy_from_slice(&0x01021994u32.to_le_bytes());
-                b[4..8].copy_from_slice(&4096u32.to_le_bytes());
-                self.wr(i, v[2], &b);
-                Done(0)
+                // statfs64(path), fstatfs64(fd).
+                let (stored, p) = if n == 266 {
+                    let p = match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
+                    if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
+                    (None, p)
+                } else {
+                    let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
+                    let f = f.borrow();
+                    (f.handle(), match &f.kind { Kind::File { path } | Kind::Dir { path, .. } => path.clone(), _ => String::new() })
+                };
+                let who = self.who(i, super::data::DIR);
+                let room = match self.fs.space_as(&who, stored, &p) { Ok(s) => s, Err(e) => return Done(e) };
+                Done(if self.wr(i, v[2], &fs::statfs64(room)) { 0 } else { EFAULT })
             }
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
