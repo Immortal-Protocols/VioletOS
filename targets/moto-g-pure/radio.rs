@@ -57,8 +57,17 @@ impl join::Env for RadioEnv {
         unsafe { JOIN_TIME }.max(u64::from(wpa::unix_time()))
     }
     fn eap_slot(&mut self) -> &mut Option<eap::Eap> {
-        static mut EAP: Option<eap::Eap> = None;
-        unsafe { &mut *core::ptr::addr_of_mut!(EAP) }
+        // (as `= None` it is 4.5 KB of zeros and one byte that is not, all of it in the package)
+        static mut EAP: core::mem::MaybeUninit<Option<eap::Eap>> = core::mem::MaybeUninit::uninit();
+        static mut THERE: bool = false;
+        unsafe {
+            let slot = &mut *core::ptr::addr_of_mut!(EAP);
+            if !THERE {
+                slot.write(None);
+                THERE = true;
+            }
+            slot.assume_init_mut()
+        }
     }
     fn handshake(
         &mut self,
