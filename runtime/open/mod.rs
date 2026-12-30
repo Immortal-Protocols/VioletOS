@@ -2902,7 +2902,8 @@ impl Runtime {
             for (k, t) in app.threads.iter().enumerate().filter(|(_, t)| t.alive && (t.sc != 0 || !sys::mcs())) {
                 let tier = sys::tier_thread(new, k);
                 #[cfg(all(fogona_board, target_arch = "aarch64"))]
-                let tier = if front == Some(i) && app.path == "/apps/agent" {
+                // Focus changes adjust priority, but must not collapse speech workers onto one core.
+                let tier = if app.path == "/apps/agent" {
                     sys::Tier { core: t.voice_core.unwrap_or(tier.core), ..tier }
                 } else { tier };
                 let _ = sys::tcb_schedule(t.tcb, t.sc, 0, tier);
