@@ -16,6 +16,10 @@ const ROOT: &str = "/apps/agent-zoey";
 // Keep the original byte boundary for matching later deltas and slicing the
 // confirmed suffix. Only strip presentation markers at the voice model boundary.
 fn spoken(text: &str) -> String {
+    let plain = text.replace("**", "").replace("__", "").replace('`', "").trim().to_owned();
+    if !plain.contains("://") && !plain.to_ascii_lowercase().contains("www.") {
+        return plain;
+    }
     // Keep a Markdown label, omit the destination. Leave pronunciation to Phonon.
     static LINKS: OnceLock<regex::Regex> = OnceLock::new();
     static SPACE: OnceLock<regex::Regex> = OnceLock::new();
@@ -23,7 +27,6 @@ fn spoken(text: &str) -> String {
         r"(?i)\[([^\]]*)\]\(https?://(?:[^()\s]|\([^()]*\))*\)|<?\b(?:https?://|www\.)[^\s)>\]]*[^\s)>\].,!?;:]>?"
     ).unwrap());
     let space = SPACE.get_or_init(|| regex::Regex::new(r"\s+([.,!?;:])|\s{2,}").unwrap());
-    let plain = text.replace("**", "").replace("__", "").replace('`', "");
     let clean = links.replace_all(&plain, "$1");
     space.replace_all(clean.trim(), |m: &regex::Captures<'_>| {
         m.get(1).map_or_else(|| " ".to_owned(), |v| v.as_str().to_owned())
@@ -37,6 +40,14 @@ fn sentence(text: &str) -> Option<&str> {
         }
         let body = &text[..end];
         let tail = &text[end + 1..];
+        // A dot in a host or a question mark in a query is not a sentence.
+        let token = body.split_whitespace().next_back().unwrap_or("");
+        if token.contains("://") || token.eq_ignore_ascii_case("www")
+            || token.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("www."))
+        {
+            if tail.is_empty() { return None; }
+            if !tail.starts_with(char::is_whitespace) { continue; }
+        }
         if mark == "." && body.ends_with(|c: char| c.is_ascii_digit()) {
             // A delta ending in "59." might be the start of "59.5".
             if tail.is_empty() {
@@ -50,7 +61,7 @@ fn sentence(text: &str) -> Option<&str> {
             return None;
         }
         let word = body.split_whitespace().last()?.trim_matches(['*', '_']);
-        if mark == "." && word.len() < 4 && word.chars().all(char::is_alphabetic) {
+        if mark == "." && word.len() < 4 && word.starts_with(char::is_uppercase) && word.chars().all(char::is_alphabetic) {
             return None;
         }
         // Keep the same prefix even when closing markup arrives in a later delta.
@@ -624,6 +635,11 @@ mod tests {
         assert_eq!(spoken("A **bold** hello."), "A bold hello.");
         assert_eq!(spoken("See [Venice](https://example.org/Venice_(CA))."), "See Venice.");
         assert_eq!(spoken("Try www.example.com now."), "Try now.");
+        for first in ["Read [the forecast](https://weather.example/a?q=1) today.",
+                      "More at https://example.org.", "Try www.example.com now."] {
+            assert_eq!(sentence(&format!("{first} Another sentence.")), Some(first));
+        }
+        assert_eq!(sentence("More at https://weather."), None);
         let clean = spoken("“Hello” (again) at **59°F**. See [the forecast](https://weather.example).");
         let input = ptts::preprocess::normalize_text(&clean, Lang::En, ptts::preprocess::Rules::DEFAULT);
         assert!(input.contains("again") && input.contains("forecast"));
