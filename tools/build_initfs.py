@@ -452,8 +452,11 @@ def build_ladybird(folder, arch="aarch32", *, compact=False):
                    CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
     build = ["rustc", "--release", "--locked", "--target", TARGET, "--bin", "ladybird", "--", *map(str, pie_flags(rustc, seal=seal, arch=arch))] if pie() \
         else ["build", "--release", "--locked", "--target", TARGET]
-    if compact and pie():
+    if arch == "aarch64" and pie():
         build.extend(["-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}"])
+        # Its pointers' relocations, a bit each. Ladybird's Rust brings musl 1.2.5,
+        # whose start code reads them; that of the other apps' Rust (1.2.3) does not.
+        build.extend(["-C", "link-arg=--pack-dyn-relocs=relr"])
     subprocess.run([cargo, *build], cwd=folder, env=env, check=True)
     return ROOT / "build/ladybird-cargo" / TARGET / "release/ladybird"
 
