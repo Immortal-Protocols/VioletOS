@@ -347,6 +347,12 @@ def build_cargo(work, arch="aarch32", board=None, skip=(), *, compact=False):
         profile = [arg for name in PURE_SIZE for arg in ("--config", f'profile.release.package.{name}.opt-level="s"')]
     elif arch == "aarch64" and board != "pure":
         profile = [arg for name in QUICK for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
+    if not symbols.enabled():
+        # Cargo strips only the debug info of a package with settings of its own
+        # (rust-lang/cargo, `strip = true` in [profile.release]): each such app
+        # took its symbol table to the phone, up to a sixth of it. Say it for each.
+        profile += [arg for folder in members if folder.name not in skip and (folder / "src/main.rs").is_file()
+                    for arg in ("--config", f'profile.release.package.{cargo_package(folder)}.strip="symbols"')]
     subprocess.run([cargo, "build", *profile, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
     return ROOT / "build/open-cargo" / TARGET / "release"
 
