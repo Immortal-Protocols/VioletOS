@@ -13,6 +13,24 @@ import prepare
 
 
 class AuditTests(unittest.TestCase):
+    def setUp(self):
+        # Exercise the real staging and digest checks without a phone SDK build.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        fixture = Path(temp.name) / 'subprocess.py'
+        fixture.write_bytes(b'# test subprocess fixture\n')
+        self.fixture = fixture
+        for name, value in [('SUBPROCESS', fixture),
+                            ('SUBPROCESS_SHA', hashlib.sha256(fixture.read_bytes()).hexdigest())]:
+            override = patch.object(prepare, name, value)
+            override.start()
+            self.addCleanup(override.stop)
+
+    def test_changed_subprocess_rejected(self):
+        self.fixture.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'mismatched'):
+            prepare.prepare(self.fixture.parent / 'out')
+
     def test_original_audit_fields_and_no_mutation(self):
         with tempfile.TemporaryDirectory() as td:
             for name in ['qacnext','qarustnext']:
