@@ -69,7 +69,7 @@ fn acosf(x: f32) -> f32 {
 /// Sunset and sunrise there on the `day`-th day of the year (from 1), as minutes of the city's own day; `offset` its clock's minutes
 /// before UTC. None: the sun does not set, or does not rise. Good to about three minutes.
 pub fn sun(city: usize, day: u32, offset: i32) -> Option<(u32, u32)> {
-    let (.., north, east) = *super::tz::TOWNS.get(city)?;
+    let (north, east) = super::tz::place(city)?;
     let turn = 6.283_185_3 * (day as f32 - 81.0) / 365.0;
     let tilt = 23.45 * sinf(turn);
     // (how far the sun's noon is off the clock's)
