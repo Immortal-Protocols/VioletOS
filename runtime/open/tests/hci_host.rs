@@ -999,3 +999,24 @@ fn early_classic_cancel_before_command_status_is_accepted() {
     b.write(host, &create).unwrap();
     assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
 }
+
+#[test]
+fn timed_out_classic_create_clears_paging_for_retry() {
+    let mut b = Bench::new(8);
+    let host = open(&mut b, 0, true);
+    let create = cmd(0x0405, &[1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+
+    // Controller never answers the first BR_CREATE: poll times it out with 0x1f.
+    b.ctl.silent = true;
+    b.write(host, &create).unwrap();
+    b.now += 10_000;
+    b.run();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0x1f)]);
+
+    // Ordinary retry without BR_CANCEL must be accepted and complete once stale clears.
+    b.ctl.silent = false;
+    b.write(host, &create).unwrap();
+    b.now += 30_000;
+    b.run();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
+}

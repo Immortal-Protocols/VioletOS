@@ -768,7 +768,8 @@ impl Mux {
                 self.init_live = true;
             }
             if CLASSIC && op == BR_CREATE && self.paging.is_some_and(|p| p.0 == c) {
-                self.paging_live = true;
+                self.paging = None;
+                self.paging_live = false;
             }
             if CLASSIC && op == BR_CANCEL {
                 self.paging = None; // orphan any late completion
