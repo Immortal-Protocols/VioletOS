@@ -514,7 +514,7 @@ fn agent(st: &Status) -> Vec<P> {
     if st.phone_available {
         let voices = fp::look::PHONE_VOICES;
         let saved = fp::look().settings.get("agentVoice");
-        out.push(label("Voice on this phone"));
+        out.push(label("Voice"));
         out.push(Piece::Choice {
             key: "agentVoice",
             words: voices.iter().map(|v| {

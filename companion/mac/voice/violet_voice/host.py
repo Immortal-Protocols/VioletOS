@@ -180,6 +180,9 @@ class VoiceServer:
         self.identity = VoiceIdentity(IdentityStore(profile))
         self.voice = self.identity.startup_voice(voice)
         self.transcripts = Transcripts(profile / "transcripts")
+        self._selection_lock = threading.Lock()
+        self._selected_voice = None
+        self._speaker_loaded = False
         self.transport = PhoneTransport()
         self.phone = VioletPhone(
             lambda name, args: bridge.call(name, args, timeout=120 if name == "emulator_capability" else 25)
@@ -295,6 +298,11 @@ class VoiceServer:
             self.speaker.on_audible = self.listener.set_assistant_audible
             self._step("speaker", f"Loading voice ({self.voice})", self._load_voice)
             self.identity.loaded(getattr(self.speaker, "voice", None) or self.voice)
+
+            with self._selection_lock:
+                self._speaker_loaded = True
+                if self._selected_voice:
+                    self._apply_selection(self._selected_voice)
 
             life = None
             if not self.local_only:
@@ -445,6 +453,34 @@ class VoiceServer:
         if self.conductor is not None:
             self.conductor.on_phone(what, info or {})
 
+    def playback_report(self, msg: dict) -> None:
+        if msg.get("type") != "voice_selection":
+            self.transport.report(msg)
+            return
+        name = msg.get("voice")
+        if name not in ("bryony", "spencer", "easton", "zoey"):
+            return
+        # A paired phone can reconnect before the speech models finish loading.
+        with self._selection_lock:
+            self._selected_voice = name
+            if self._speaker_loaded:
+                self._apply_selection(name)
+
+    def _apply_selection(self, name: str) -> None:
+        before = self.speaker.voice
+        if before == name:
+            return
+        try:
+            self.speaker.set_voice(name)
+            if not self.identity.adopt(before, name):
+                self.speaker.set_voice(before)
+                raise RuntimeError("voice preference could not be saved")
+        except Exception:
+            self.bus.emit("warning", stage="voice", message="Could not switch the Mac voice.")
+            return
+        self.voice = name
+        self.bus.emit("voice", voice=name)
+
     def _on_client(self, msg: dict) -> None:
         if self.speaker is not None:
             self.speaker.on_client(msg)
@@ -555,7 +591,7 @@ def main() -> int:
             if cmd == "phone":
                 server.set_online(bool(c.get("online")))
             elif cmd == "client":
-                server.transport.report(c.get("msg") or {})
+                server.playback_report(c.get("msg") or {})
             elif cmd == "speak_mac_replies":
                 server.set_speak_mac_replies(bool(c.get("on", False)))
             elif cmd == "conversation":

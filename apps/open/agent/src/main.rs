@@ -2692,6 +2692,20 @@ fn host_relay_up() -> bool {
     false
 }
 
+fn paired_voice(saved: &str) -> &'static str {
+    let choices = violet::faceplate::look::PHONE_VOICES;
+    choices.iter().copied().find(|&name| name == saved.trim()).unwrap_or(choices[0])
+}
+
+#[test]
+fn paired_voice_follows_the_phone_picker() {
+    for &name in violet::faceplate::look::PHONE_VOICES {
+        assert_eq!(paired_voice(&format!("{name}\n")), name);
+    }
+    assert_eq!(paired_voice(""), "bryony");
+    assert_eq!(paired_voice("unknown"), "bryony");
+}
+
 /// Settings' choice for Violet Shield's link to the Mac (runtime "shield-link").
 fn shield_link_on() -> bool {
     violet::sys("shield-link").trim() == "on"
@@ -3162,6 +3176,9 @@ fn main() {
     let mut last_voice_command_token = String::new();
     let mut last_voice_muted = true;
     let mut last_voice_connecting = false;
+    let mut mac_voice = None;
+    let mut voice_checked = Instant::now();
+    let mut was_listening = false;
     let mut last_edge = None;
     let mut shown_words = 0;
     let mut last_ui_pub = String::new();
@@ -3491,6 +3508,22 @@ fn main() {
                     }
                 }
             }
+            // Use the paired audio channel for the handset's playback preference.
+            // Reannounce on a fresh session in case the Mac worker restarted.
+            let listening = a.listening.load(Ordering::Relaxed);
+            if on_phone || a.session.is_none() {
+                mac_voice = None;
+            } else if mac_voice.is_none() || (listening && !was_listening)
+                || voice_checked.elapsed() >= Duration::from_millis(500)
+            {
+                voice_checked = Instant::now();
+                let name = paired_voice(&violet::sys("get fp.agentVoice"));
+                if mac_voice != Some(name) || (listening && !was_listening) {
+                    a.send_json_sure(json!({"t":"audio_report","msg":{"type":"voice_selection","voice":name}}));
+                    mac_voice = Some(name);
+                }
+            }
+            was_listening = listening;
             if !on_phone { a.receive_send(); }
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();
