@@ -191,6 +191,10 @@ before the first VioletOS boot. A future Android OTA or factory restore may
 reclaim this space. Host integration tests exercise fragmented allocations,
 conflicting slot maps, missing backup metadata and damaged checksums.
 
+### The root key
+
+Each phone has its own root key, random and kept on its flash. Phones that ran an earlier image have data under a key every G Play shared; the first boot that opens `/data` moves it, and USB status (with USB access on) shows `root_key` 0x3 when it is done (0x1 or 0x2: not yet, tried again at the next boot). See [encryption at rest](../../docs/encryption-at-rest.md#the-moto-g-play-2024-from-a-shared-key-to-its-own).
+
 ### VioletOS-only first install on a 64 GB G Play
 
 Start with [guided setup](../../docs/fogona-factory-and-repair.md#new-dedicated-units)

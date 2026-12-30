@@ -10,6 +10,10 @@ use crate::testdisk::*;
 use crate::vfsproto::*;
 use std::collections::BTreeMap;
 
+// The Moto G Play's move to a root key of its own.
+#[path = "root_tests.rs"]
+mod root_tests;
+
 /// QEMU's disk of 16 MiB: the volume goes after the installed apps.
 const QEMU: usize = 32768;
 /// A handset's claimed userdata, in the stand-in's numbering.

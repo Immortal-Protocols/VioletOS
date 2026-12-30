@@ -296,7 +296,7 @@ static struct device_page fg_ram_devices[] = {
     {STORAGE, 0xc5008000u, 0x0a008000u, 0}, /* UFS transfer and command descriptors */
     {STORAGE, 0xc5009000u, 0x0a009000u, 0}, /* UFS 4 KiB native block */
     {TOUCH,   0xc5010000u, 0x09005000u, 0},
-    {STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},   /* Device root key blob (RO) */
+    {STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},   /* The root key every G Play shared (RO): only mount.rs `settle` uses it */
     {STORAGE, 0xc5100000u, 0x0a010000u, 0, 16},  /* UFS runs: 64 KiB, cached (ufs.rs RUN, `civac`) */
     {STORAGE, 0xc5200000u, 0x0b000000u, 0},
     {0,       0xc5203000u, 0x0b003000u, 0},
@@ -1682,6 +1682,10 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
        HS series, one 4 KiB and one 64 KiB read (10 us units). */
     p = fg_append_kv(dst, p, cap, "ufs_link     ", storage_ready[5]);
     p = fg_append_kv(dst, p, cap, "ufs_mode_lat ", storage_ready[6]);
+    /* mount.rs `root_state`: 0 /data is not open, 1 under the root key every
+       G Play shared, 2 under this phone's with something sealed left to
+       move, 3 all under this phone's. */
+    p = fg_append_kv(dst, p, cap, "root_key     ", storage_ready[8]);
   }
   if (glass && fg_mdss_root_mapped) {
     unsigned vig0 = *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x014u);
@@ -3186,13 +3190,6 @@ static void fogona_map_devices(void) {
                             seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
       check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_TOUCH_MBOX, seL4_AllRights, ram_attrs));
       fg_touch_mbox_mapped = 1;
-    }
-    if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {
-      seL4_CPtr copy = next_slot++;
-      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
-                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
-      check(seL4_ARM_Page_Map(copy, procs[SENTINEL].task.pd, SENTINEL_ROOT_KEY,
-                              seL4_CanRead, ram_attrs));
     }
   }
   fg_wire_stage = 5;

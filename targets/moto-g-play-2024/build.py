@@ -369,9 +369,15 @@ def pack_fptz(data):
 
 
 def make_vrk(path):
-    """Create a deterministic valid VRK1 64-byte device root key blob if missing."""
-    if path.exists() and len(path.read_bytes()) == 64:
-        return
+    """The root key every G Play shared until each made its own, as a VRK1 blob.
+
+    It is in this source and in every image, so it protects nothing. Storage
+    alone gets it, and only to open what an earlier image made under it and
+    move that to the phone's own key (services/storage/mount.rs `settle`).
+    Drop it, and the loader's copy, once no phone's USB status says
+    `root_key` 1 or 2: a phone that has not been through that boot can then
+    no longer be opened.
+    """
     head = b"VRK1\x01\x00\x00\x00" + hashlib.sha256(b"violetos-fogona-dev-root-key").digest()
     blob = head + hashlib.sha256(head).digest()[:24]
     path.write_bytes(blob)
