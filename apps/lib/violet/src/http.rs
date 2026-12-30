@@ -521,7 +521,7 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, out: &mut String, limit: usize)
     Ok(n)
 }
 
-fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<(Response, bool)> {
+fn exchange<S: Read + Write>(conn: &mut BufReader<S>, method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<(Response, bool)> {
     let req = request_head(method, host, path, headers, body.len());
     // One write: the runtime's writev on a full send ring is the slow path.
     let mut out = req.into_bytes();
@@ -600,12 +600,13 @@ fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, hea
         conn.read_exact(&mut body)?;
         reusable = !close;
     } else {
-        // Until the server closes the connection; TLS close_notify may be missing.
-        match conn.take(max_body as u64 + 1).read_to_end(&mut body) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !body.is_empty() => {}
-            Err(e) => return Err(e),
-        }
+        // Until the server closes the connection. Only TLS's own close
+        // (close_notify) says the body is whole: anyone on the way can end the
+        // TCP connection. Servers that skip it do state a length or use chunks.
+        conn.take(max_body as u64 + 1).read_to_end(&mut body).map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => io::Error::new(e.kind(), "the reply was cut off: the connection ended without a TLS close"),
+            _ => e,
+        })?;
         if body.len() > max_body {
             return Err(io::Error::other("response is too large"));
         }
@@ -930,6 +931,57 @@ mod tests {
         assert!(req.contains("User-Agent: Ladybird\r\n"));
         assert!(req.contains("Accept: text/html\r\n"));
         assert!(req.contains("Accept-Encoding: gzip\r\n"));
+    }
+
+    /// A connection that answers `reply`, then ends as rustls reports it: a
+    /// proper TLS close reads as the end, a bare TCP close as `UnexpectedEof`.
+    struct Server {
+        reply: io::Cursor<Vec<u8>>,
+        closes: bool,
+    }
+    impl Read for Server {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            match self.reply.read(out)? {
+                0 if !self.closes && !out.is_empty() => Err(io::ErrorKind::UnexpectedEof.into()),
+                n => Ok(n),
+            }
+        }
+    }
+    impl Write for Server {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    fn answer(reply: &[u8], closes: bool, limit: usize) -> io::Result<Vec<u8>> {
+        let mut conn = BufReader::new(Server { reply: io::Cursor::new(reply.to_vec()), closes });
+        exchange(&mut conn, "GET", "h", "/", &[], &[], limit).map(|(r, _)| r.body)
+    }
+
+    #[test]
+    fn a_reply_without_a_length_needs_a_proper_tls_close() {
+        let page = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>Pay 100";
+        assert_eq!(answer(page, true, 64).unwrap(), b"<p>Pay 100");
+        let cut = answer(page, false, 64).unwrap_err();
+        assert_eq!(cut.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(cut.to_string().contains("cut off"), "{cut}");
+        assert!(answer(page, true, 4).is_err(), "still held to the limit");
+        // Nor does the end of the headers alone pass for an empty page.
+        assert!(answer(b"HTTP/1.1 200 OK\r\n\r\n", false, 64).is_err());
+        assert_eq!(answer(b"HTTP/1.1 200 OK\r\n\r\n", true, 64).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_reply_that_says_where_it_ends_needs_no_tls_close() {
+        // Google, YouTube, Instagram, sqlite.org and others close this way.
+        for closes in [true, false] {
+            assert_eq!(answer(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", closes, 64).unwrap(), b"hello");
+            assert_eq!(answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", closes, 64).unwrap(), b"hello");
+            assert!(answer(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello", closes, 64).is_err());
+            assert!(answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", closes, 64).is_err());
+        }
     }
 
     #[test]
