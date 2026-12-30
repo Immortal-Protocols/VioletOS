@@ -1147,6 +1147,8 @@ fn github_binding_survives_reboot_and_only_the_exact_manifest_change_can_commit(
     let mut w = on(&image, &kept, 2);
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
     assert_eq!(store.entries[0].origin, Origin::Github { owner: 12, repo: 34 });
+    let digest: String = sha256(&next).iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(store.artifacts(), format!("demo\t{digest}\n"));
     for (owner, repo) in [(12,35), (15,34), (0,34)] {
         assert!(push(&mut w, &mut store, &next, owner, repo).is_err());
     }

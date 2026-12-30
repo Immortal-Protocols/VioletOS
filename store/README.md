@@ -24,17 +24,18 @@ Each new digest needs its own review. Reviewed is no guarantee of safety.
 
 ## Discovery order
 
-The phone Store and the Mac Apps and Games pages put **Reviewed** releases
-first within each list, including matching search results and featured picks.
-The usual order applies within each group. A reproducible build alone earns
-no priority. The offer must still match the signed repository and digest,
-and a revocation always takes precedence.
+The phone Store and Mac Apps and Games put listings with a compatible
+**Reviewed** primary offer first. Within each group the normal relevance,
+popularity and curated order apply. Where recency matters, use the primary
+release’s publication date. If a developer publishes unreviewed v3 after
+Reviewed v2, Get and the ranking date stay on v2. When v3 earns review,
+Get moves to v3. The badge always requires the signed repository and exact
+digest. Revocation takes precedence.
 
-The Mac matches its chosen download to a signed index row by numeric
-repository and GitHub asset IDs, filename, URL and size. Older indexes
-without `asset_id` remain readable. Missing matches and expired snapshots
-get the normal order. Ranking never selects an older version or changes
-installation permissions.
+The Mac uses the signed GitHub asset ID, filename, URL, size and digest.
+A changed upload or expired snapshot requires a refresh. Preview checks the
+download hash again before installing it. An update preference affects the
+installed copy’s update offers independently of discovery order.
 
 ## Release gates
 
@@ -89,7 +90,10 @@ set survives restart. Older, conflicting or incomplete sets cannot lift a
 known block. Offline devices cannot know about a new block until refresh.
 
 The builder paginates public topic search and examines the latest eight
-release records. It excludes drafts, prereleases, binaries without GitHub
+release records plus reviewed tags outside that window. It fetches each
+extra tag again and retains only assets matching the documented digests.
+Signed rows include GitHub’s UTC publication date and are sorted newest
+first. It excludes drafts, prereleases, binaries without GitHub
 SHA-256 and malformed manifests. It reads only VMF1 or VBDL metadata and
 caches by digest. A live test of the Hypernova v0.1.0 ELF returned 206 for
 bytes 0–63 after redirects. Missing ranges, network errors, partial search

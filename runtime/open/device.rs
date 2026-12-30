@@ -3088,6 +3088,7 @@ impl Runtime {
             // Refresh cannot install or launch anything. Require the immutable
             // Store, without asking for install permission just to browse.
             Some("store-status") if self.image_store(i) => self.store.status(),
+            Some("store-artifacts") if self.image_store(i) => self.store.artifacts(),
             Some("store-verdicts") if self.image_store(i) => match self.sys_store_verdicts(&mut words) {
                 Ok(()) => String::from("ok\n"),
                 Err(e) => err_line(e),

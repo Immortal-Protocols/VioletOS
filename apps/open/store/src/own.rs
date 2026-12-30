@@ -91,6 +91,9 @@ impl Front<'_> {
     /// Which version the phone has: its number, or "1.2+" for a build that came after that. None: it has none, or nobody knows which.
     pub(super) fn is(&self, app: &App) -> Option<String> {
         let figures = self.figures(app);
+        if app.here && app.indexed {
+            return self.entry(app)?.preview?.installed_tag().map(version);
+        }
         let known = self.copies.get(&app.id).filter(|_| app.here && !app.own).and_then(|c| made::which(c, figures, app.pushed));
         // (one alone, and nobody knows of another build: that is it)
         let alone = || figures.filter(|f| app.here && f.releases.len() == 1).map(|f| version(&f.releases[0].tag));
@@ -100,6 +103,9 @@ impl Front<'_> {
     pub(super) fn update(&self, app: &App) -> Option<String> {
         if !app.here || !app.removable || app.own || self.store.guarded.contains(&app.id) {
             return None;
+        }
+        if app.indexed {
+            return self.entry(app)?.preview?.update().map(|r| version(&r.tag));
         }
         let newest = self.figures(app)?.releases.first().filter(|r| r.fits)?;
         let (is, number) = (self.is(app)?, version(&newest.tag));
@@ -122,6 +128,7 @@ impl Front<'_> {
             Act::Back => Hit::Back,
             Act::Look => Hit::Full,
             Act::Key => does,
+            Act::ReleaseChoice => Hit::ReleaseChoice,
             Act::Star => Hit::Star,
             Act::Rest => Hit::Rest,
             Act::Versions(from) => Hit::Versions(from),
@@ -156,7 +163,8 @@ impl Front<'_> {
             false if listed => known.push(one(app.forks as u64, "fork", Some(Act::Forks))),
             _ => {}
         }
-        let line = match (&app.line, app.own) {
+        let selected = self.entry(app).filter(|e| e.preview.is_some()).and_then(|e| e.status());
+        let line = match (selected.as_ref().unwrap_or(&app.line), app.own) {
             (line, _) if !line.is_empty() => line.clone(),
             (_, true) => HERE_ALONE.into(),
             _ if app.by.is_empty() => String::new(),
@@ -186,15 +194,31 @@ impl Front<'_> {
         if let Some(size) = app.size.or(self.figures(app).map(|f| f.size)).filter(|s| *s > 0) {
             facts.push(Fact::new("Size", crate::format_size(size)));
         }
-        let uses: Vec<String> = app.uses.iter().map(|u| use_word(u)).filter(|u| !u.is_empty()).collect();
+        let entry = self.entry(app);
+        let caps = entry.as_ref().filter(|e| e.preview.is_some()).map_or(&app.uses, |e| &e.uses);
+        let uses: Vec<String> = caps.iter().map(|u| use_word(u)).filter(|u| !u.is_empty()).collect();
         if !uses.is_empty() {
             facts.push(Fact::new("Uses", uses.join(", ")));
         }
-        if let Some(entry) = self.entry(app) {
+        if let Some(entry) = entry {
             if entry.revoked { facts.push(Fact::new("Installed", "Revoked")); }
             if let Some(p) = &entry.preview {
-                facts.push(Fact::new("Release", p.summary(None, entry.baseline.as_deref())));
-                if let Some(r) = p.release().filter(|r| !r.why.is_empty()) {
+                if app.here {
+                    if !entry.revoked {
+                        facts.push(Fact::new("Installed", p.installed_label().unwrap_or_else(|| "Unknown".into())));
+                    }
+                    if let Some(mode) = p.preference() {
+                        facts.push(Fact::new("Updates", mode).leads(Act::ReleaseChoice));
+                    }
+                    if let Some(dev) = p.alternative().filter(|r| Some(r.tag.as_str()) != p.installed_tag()) {
+                        facts.push(Fact::new("Developer", format!("{} · Not reviewed", dev.tag)));
+                    }
+                } else if let Some(label) = p.other_label() {
+                    facts.push(Fact::new("Version", label).leads(Act::ReleaseChoice));
+                }
+                let tag = p.offer().map_or("", |r| r.tag.as_str());
+                facts.push(Fact::new("Release", format!("{tag} · {}", p.summary(None, entry.baseline.as_deref()))));
+                if let Some(r) = p.offer().filter(|r| !r.why.is_empty()) {
                     facts.push(Fact::new("Reason", r.why.clone()));
                 }
             } else if crate::github::index::enabled() && !app.repo.is_empty() {
@@ -203,12 +227,15 @@ impl Front<'_> {
             }
         }
         let releases = self.figures(app).map_or(&[][..], |f| &f.releases);
-        let is = match self.is(app) {
-            Some(is) => Some(is.strip_suffix('+').map_or(is.clone(), |n| format!("Newer than {n}"))),
-            // (which one it is that is here nobody knows: how many there are is true all the same)
-            None if app.here && !releases.is_empty() => Some(counted(releases.len() as u64, "version")),
-            None if app.repo.is_empty() && !app.removable => Some("Part of Violet".into()),
-            None => releases.first().map(|r| version(&r.tag)),
+        let is = if app.indexed {
+            past.map(|_| "All versions".to_owned())
+        } else {
+            match self.is(app) {
+                Some(is) => Some(is.strip_suffix('+').map_or(is.clone(), |n| format!("Newer than {n}"))),
+                None if app.here && !releases.is_empty() => Some(counted(releases.len() as u64, "version")),
+                None if app.repo.is_empty() && !app.removable => Some("Part of Violet".into()),
+                None => releases.first().map(|r| version(&r.tag)),
+            }
         };
         if let Some(is) = is {
             facts.push(Fact { act: past, ..Fact::new("Version", is) });
@@ -260,7 +287,7 @@ impl Front<'_> {
             let (key, news) = match self.entry(app).filter(|_| crate::github::index::enabled()) {
                 Some(e) => {
                     let summary = e.preview.as_ref().and_then(|p| p.for_tag(&r.tag, e.baseline.as_deref()));
-                    let key = if e.preview.is_some() && summary.is_none() { "" } else { key };
+                    let key = if e.preview.as_ref().is_some_and(|p| !p.permits(&r.tag)) { "" } else { key };
                     (key, format!("{}\n{}", summary.as_deref().unwrap_or("Not reviewed · Permissions unavailable"), r.news))
                 }
                 None => (key, r.news.clone()),

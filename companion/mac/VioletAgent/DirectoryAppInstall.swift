@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 extension HostModel {
     @MainActor func installDirectoryApp(_ app: DirectoryApp, onInstalling: @escaping () -> Void,
@@ -31,6 +32,12 @@ extension HostModel {
                 if local != nil { try ReleasedAppDownload.validate(bytes, expectedSize: bytes.count) }
                 _ = try AppBuildDeployPipeline.validateProgram(bytes, name: app.package, sourceDir: nil,
                                                                expectedArch: "aarch64", isEmulator: false)
+                if let expected = app.release?.store {
+                    let actual = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                    guard actual == expected.digest, AppDirectoryStore.shared.permits(app) else {
+                        throw ReleasedAppDownload.Failure("Release or review changed. Refresh the listing and try again.")
+                    }
+                }
                 onInstalling()
                 preview.installBuiltFile(name: app.package, title: app.title, fileURL: file) { [weak self] ok, message in
                     // installBuiltFile copies the program into the workspace and stages it normally.

@@ -51,6 +51,8 @@ pub struct App {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Release {
     pub tag: String,
+    #[serde(default)]
+    pub published_at: String,
     pub asset: String,
     pub url: String,
     pub size: u64,
@@ -284,6 +286,7 @@ mod tests {
         assert!(Catalogue::verify(b"{}", &[0; 64], &key, &vkey).is_err());
         let release = Release {
             tag: "v1".into(),
+            published_at: String::new(),
             asset: "demo.elf".into(),
             url: String::new(),
             size: 3,

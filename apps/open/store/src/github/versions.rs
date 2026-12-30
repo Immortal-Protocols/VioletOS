@@ -23,7 +23,15 @@ pub struct Version {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Updates {
+    pub source: String,
+    pub latest: bool,
+    pub published: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
+    pub updates: Option<Updates>,
     pub repo: String,
     pub version: String,
     pub commit: Option<String>,
@@ -263,6 +271,16 @@ fn check_release(release: &json::Val, asset: &ReleaseAsset) -> Result<u64, Strin
         .ok_or_else(|| "Missing release identity".into())
 }
 
+// Get resolves the exact signed tag, including a Reviewed offer outside
+// the recent releases window. verify_release checks the live asset again.
+pub(super) fn indexed_version(repo: &str, pkg: &str, tag: &str, id: u64) -> Result<Version, String> {
+    if !safe_tag(tag) { return Err("Invalid release tag".into()); }
+    let release = github_json(&format!("https://api.github.com/repositories/{id}/releases/tags/{}", escaped_ref(tag)))?;
+    let asset = candidate(&release, pkg, TargetArch::current())?.ok_or("Release no longer available")?;
+    check_release(&release, &asset)?;
+    Ok(Version { repo: repo.into(), tag: tag.into(), commit: resolve_ref(repo, "tags", tag)?, asset })
+}
+
 pub(super) fn verify_release(repo: &str, origin: Publisher, asset: &ReleaseAsset) -> Result<u64, String> {
     let tag = asset.tag.as_deref().filter(|s| safe_tag(s)).ok_or("Missing release tag")?;
     let release = github_json(&format!("https://api.github.com/repositories/{}/releases/tags/{}", origin.repo, escaped_ref(tag)))?;
@@ -475,6 +493,11 @@ fn encode_receipt(r: &Receipt) -> String {
         out.push(':');
         json::push_escaped(&mut out, value);
     }
+    if let Some(u) = &r.updates {
+        out.push_str(",\"source\":");
+        json::push_escaped(&mut out, &u.source);
+        out.push_str(&format!(",\"latest\":{},\"published\":{}", u.latest, u.published));
+    }
     out.push_str(&format!(
         ",\"bytes\":{},\"verified\":{},\"fresh_only\":{}}}",
         r.bytes, r.verified, r.fresh_only
@@ -502,7 +525,16 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
     {
         return None;
     }
+    let updates = match root.get("latest") {
+        Some(json::Val::Bool(latest)) => Some(Updates {
+            source: field("source")?.into(),
+            latest: *latest,
+            published: root.get("published")?.as_u64()?.try_into().ok()?,
+        }),
+        _ => None,
+    };
     Some(Receipt {
+        updates,
         repo: repo.into(),
         version: version.into(),
         digest: digest.into(),
@@ -630,6 +662,15 @@ fn commit_receipt(path: &Path, pending: &Path, receipt: &Receipt) -> bool {
     let _ = write_synced(path, b"receipt unavailable\n");
     let _ = fs::remove_file(pending);
     false
+}
+
+pub fn change_updates(pkg: &str, digest: &str, updates: Updates) -> Option<()> {
+    let _guard = INSTALL_LOCK.try_lock().ok()?;
+    let mut receipt = load_receipt(pkg).filter(|r| r.verified && r.digest == digest)?;
+    receipt.updates = Some(updates);
+    let encoded = encode_receipt(&receipt);
+    if encoded.len() > RECEIPT_MAX_BYTES { return None; }
+    replace_receipt_bytes(&receipt_path(pkg, 'p')?, &receipt_path(pkg, 'q')?, encoded.as_bytes()).ok()
 }
 
 pub(super) fn save_receipt(pkg: &str, receipt: &Receipt) -> bool {
@@ -777,6 +818,7 @@ mod tests {
         let pending = root.join(receipt_name("checklist", 'q').unwrap());
         let guard = root.join(receipt_name("checklist", 'r').unwrap());
         let mut receipt = Receipt {
+            updates: None,
             repo: "example/checklist".into(), version: "v1".into(), commit: Some("a".repeat(40)),
             digest: "b".repeat(64), bytes: 50, verified: true, fresh_only: true,
         };
@@ -803,6 +845,7 @@ mod tests {
     #[test]
     fn receipt_round_trip_and_tamper_rejection() {
         let receipt = Receipt {
+            updates: Some(Updates { source: "31/42".into(), latest: true, published: 123 }),
             repo: "example/checklist".into(),
             version: "v0.2".into(),
             commit: Some("a".repeat(40)),
