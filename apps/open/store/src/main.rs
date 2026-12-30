@@ -112,7 +112,8 @@ fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let mut all = catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote);
     if github::index::enabled() {
         let report = violet::sys("store-status");
-        for entry in &mut all { entry.installed_status(&report); }
+        let artifacts = violet::sys("store-artifacts");
+        for entry in &mut all { entry.installed_status(&report, &artifacts); }
     }
     all
 }
@@ -205,7 +206,7 @@ fn scrolls(target: Target) -> bool {
 }
 
 fn page_scrolls(target: Target) -> bool {
-    matches!(target, Target::PageBody | Target::PageUpdate | Target::PageRemove | Target::PageVersions | Target::PageVersion(_))
+    matches!(target, Target::PageBody | Target::PageUpdate | Target::ReleaseChoice | Target::PageRemove | Target::PageVersions | Target::PageVersion(_))
 }
 
 fn format_size(bytes: u64) -> String {
@@ -533,6 +534,7 @@ enum Target {
     PageAsk,
     PageMod,
     PageUpdate,
+    ReleaseChoice,
     PageRemove,
     PageVersions,
     PageVersion(usize),
@@ -1530,6 +1532,22 @@ impl Store {
         self.ask_agent_for(entry);
     }
 
+    fn release_choice(&mut self, entry: &Entry) {
+        if self.fetching.contains_key(&entry.key) { return; }
+        let Some(item) = self.entries.iter_mut().find(|e| e.key == entry.key) else { return };
+        let Some(p) = item.preview.as_mut() else { return };
+        if item.installed {
+            if p.toggle(&item.id).is_some() {
+                self.rebuild_catalog();
+            } else {
+                self.tell("Could not save update preference");
+            }
+        } else if p.alternative().is_some() {
+            p.developer = !p.developer;
+            item.uses = p.release().map(|r| r.caps.clone()).unwrap_or_default();
+        }
+    }
+
     /// Update an already installed non-built-in app from its GitHub repository without removing its `/data`.
     fn update_installed(&mut self, entry: &Entry) {
         if !entry.installed || !entry.removable || self.fetching.contains_key(&entry.key) {
@@ -1614,7 +1632,7 @@ impl Store {
             return;
         }
         let Some(version) = page.versions.as_ref().and_then(|r| r.as_ref().ok()).and_then(|v| v.get(at)).cloned() else { return; };
-        if repo != version.repo { return; }
+        if repo != version.repo || entry.preview.as_ref().is_some_and(|p| !p.permits(&version.tag)) { return; }
         if page.confirm_version != Some(at) {
             page.confirm_version = Some(at);
             fp::feel::haptic("tick");
@@ -1860,6 +1878,9 @@ impl Store {
                     }
                 }
             }
+            Target::ReleaseChoice => {
+                if let Some(entry) = self.page_entry().cloned() { self.release_choice(&entry); }
+            }
             Target::PageUpdate => {
                 if let Some(entry) = self.page_entry().cloned() {
                     self.update_installed(&entry);
@@ -1956,13 +1977,13 @@ impl Store {
                 }
                 let target = self.hit(x, y);
                 // (in Studio a row is pressed too: its tile a step deeper)
-                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk | Target::PageUpdate | Target::PageRemove | Target::PageVersions | Target::PageVersion(_))
+                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk | Target::PageUpdate | Target::ReleaseChoice | Target::PageRemove | Target::PageVersions | Target::PageVersion(_))
                     || (studio_on() && matches!(target, Target::Row(_) | Target::Yours)))
                 .then_some(target);
                 // only a key that does something answers a touch
                 let busy = match target {
                     Target::RowKey(i) => self.results().get(i).is_some_and(|e| self.state(e) == KeyState::Busy),
-                    Target::PageGet | Target::PageUpdate | Target::PageRemove | Target::PageVersions | Target::PageVersion(_) => {
+                    Target::PageGet | Target::PageUpdate | Target::ReleaseChoice | Target::PageRemove | Target::PageVersions | Target::PageVersion(_) => {
                         self.page_entry().is_some_and(|e| self.fetching.contains_key(&e.key) || self.state(e) == KeyState::Busy)
                     }
                     _ => false,
@@ -2812,9 +2833,12 @@ impl Store {
         if entry.revoked { rows.insert(0, Row::new("Installed version revoked")); }
         if let Some(p) = &entry.preview {
             if p.stale() { rows.push(Row::new("Catalogue out of date")); }
-            let label = p.release().map_or_else(|| "No compatible release".into(), |r| format!("Release {}", r.tag));
+            if let Some(installed) = p.installed_label().filter(|_| !entry.revoked) {
+                rows.push(Row::new("Installed").caption(installed));
+            }
+            let label = p.offer().map_or_else(|| "No compatible release".into(), |r| format!("Release {}", r.tag));
             rows.push(Row::new(label).caption(p.summary(None, entry.baseline.as_deref())));
-            if let Some(r) = p.release().filter(|r| !r.why.is_empty()) {
+            if let Some(r) = p.offer().filter(|r| !r.why.is_empty()) {
                 rows.push(Row::new("Publisher’s reason").caption(&r.why));
             }
         } else if entry.from.is_some() && github::index::enabled() {
@@ -2861,11 +2885,27 @@ impl Store {
         }
         let mut action_targets = Vec::new();
         let mut action_rows = Vec::new();
+        if let Some(p) = &entry.preview {
+            if entry.installed {
+                if let Some(mode) = p.preference() {
+                    action_targets.push(Target::ReleaseChoice);
+                    action_rows.push(Row::new("Updates").caption(mode));
+                }
+                if let Some(r) = p.alternative().filter(|r| Some(r.tag.as_str()) != p.installed_tag()) {
+                    action_targets.push(Target::PageBody);
+                    action_rows.push(Row::new(format!("Developer {} · Not reviewed", r.tag)));
+                }
+            } else if let Some(label) = p.other_label() {
+                action_targets.push(Target::ReleaseChoice);
+                action_rows.push(Row::new(label));
+            }
+        }
         if entry.installed && entry.removable {
             let busy = self.fetching.contains_key(&entry.key);
             let removing = self.removing.contains(&entry.key);
             let armed = self.page.as_ref().is_some_and(|p| p.confirm_remove);
-            if self.page_repo(entry).is_some() && !page.is_some_and(|p| p.protected_update) {
+            if self.page_repo(entry).is_some() && !page.is_some_and(|p| p.protected_update)
+                && entry.preview.as_ref().is_none_or(|p| p.update().is_some()) {
                 let word = if busy && !removing { "Updating…" } else { "Update" };
                 action_targets.push(Target::PageUpdate);
                 action_rows.push(Row::new(word).icon("refresh"));
@@ -2902,8 +2942,9 @@ impl Store {
                     }
                     Some(Ok(versions)) => {
                         for (at, version) in versions.iter().enumerate() {
+                            let blocked = entry.preview.as_ref().is_some_and(|p| !p.permits(&version.tag));
                             let locked = entry.installed && page.protected_update;
-                            let action = if locked { "Fresh installs only" }
+                            let action = if blocked { "Unavailable with current settings" } else if locked { "Fresh installs only" }
                                 else if page.confirm_version == Some(at) {
                                     if entry.installed { "Tap again to replace app" } else { "Tap again to install" }
                                 } else { "Install version" };
@@ -2913,7 +2954,7 @@ impl Store {
                                 None if github::index::enabled() => format!("Not reviewed · Permissions unavailable\n{caption}"),
                                 None => caption,
                             };
-                            action_targets.push(if locked { Target::PageBody } else { Target::PageVersion(at) });
+                            action_targets.push(if locked || blocked { Target::PageBody } else { Target::PageVersion(at) });
                             action_rows.push(Row::new(format!("Release {}", version.tag)).caption(caption));
                         }
                     }

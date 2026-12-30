@@ -3,6 +3,30 @@ import Combine
 import CryptoKit
 import Foundation
 
+/// Only populated from the signed index, never inferred from a tag or URL.
+struct StoreDownload: Equatable, Codable, Sendable {
+    let owner, repo: Int64
+    let digest, tag: String
+    let reviewed: Bool
+    var label: String { tag + (reviewed ? " · Reviewed" : " · Not reviewed") }
+
+    func newer(than old: Self) -> Bool {
+        func version(_ tag: String) -> [UInt64]? {
+            let parts = (tag.hasPrefix("v") ? tag.dropFirst() : tag[...]).split(separator: ".", omittingEmptySubsequences: false)
+            guard (1...3).contains(parts.count) else { return nil }
+            var numbers = [UInt64](repeating: 0, count: 3)
+            for (i, part) in parts.enumerated() {
+                guard !part.isEmpty, part.allSatisfy({ $0.isASCII && $0.isNumber }), let n = UInt64(part) else { return nil }
+                numbers[i] = n
+            }
+            return numbers
+        }
+        guard repo == old.repo, owner == old.owner, digest != old.digest,
+              let a = version(old.tag), let b = version(tag) else { return false }
+        return a.lexicographicallyPrecedes(b)
+    }
+}
+
 struct DirectoryRelease: Equatable, Codable, Sendable {
     var name: String
     var url: URL
@@ -12,6 +36,8 @@ struct DirectoryRelease: Equatable, Codable, Sendable {
     var assetID: Int64? = nil
     var modified: String? = nil
     var published: String? = nil
+    var store: StoreDownload?
+    var followDeveloper: Bool?
 }
 
 /// One app in the directory: shared on GitHub, or one Violet comes with.
@@ -35,6 +61,16 @@ struct DirectoryApp: Identifiable, Equatable, Codable, Sendable {
     var symbol: String?
     var release: DirectoryRelease? = nil
     var repositoryID: Int64? = nil
+    var alternative: DirectoryRelease?
+    var unavailable: String?
+    var releaseLabel: String? { unavailable ?? release?.store?.label }
+
+    func choosing(_ candidate: DirectoryRelease) -> DirectoryApp {
+        var choice = self
+        choice.release = candidate
+        choice.alternative = nil
+        return choice
+    }
 
     // Only signed bundle resources are eligible for local installation.
     var bundledGame: URL? {
@@ -490,7 +526,7 @@ enum HostedDirectory {
     }
 }
 
-/// Discovery only. Match the Mac's selected GitHub asset to the signed Store index,
+/// Match compatible Mac downloads to the signed Store index,
 /// then require an independent offline verdict for its repository and SHA-256.
 struct DirectoryRank {
     struct Snapshot: Codable, Sendable {
@@ -533,10 +569,12 @@ struct DirectoryRank {
         struct App: Decodable {
             struct Release: Decodable {
                 let asset_id: Int64?
+                let tag, published_at: String?
                 let asset, url, sha256: String
                 let size: Int
             }
             let repo_id: Int64
+            let owner_id: Int64?
             let releases: [Release]
         }
         struct Verdicts: Decodable { let body, signature: String }
@@ -556,6 +594,9 @@ struct DirectoryRank {
     private let decisions: Data
     private let revoked: Set<Data>
     private var offers = Set<Offer>()
+    private var indexed = [Int64: [DirectoryRelease]]()
+    private var blocked = Set<Int64>()
+    private var reviewed = Set<Data>()
 
     init(_ snapshot: Snapshot, keys: Keys) throws {
         guard snapshot.body.count <= 2 << 20, keys.index.isValidSignature(snapshot.signature, for: snapshot.body)
@@ -581,16 +622,27 @@ struct DirectoryRank {
             let hash = row.suffix(32) != Data(count: 32)
             guard i < count ? (repo && hash) : (repo != hash) else { throw AppDirectory.Malformed() }
         }
-        let reviewed = Set(rows.prefix(count))
+        reviewed = Set(rows.prefix(count))
         revoked = Set(rows.dropFirst(count))
         for app in doc.apps where app.repo_id > 0 {
             let repo = withUnsafeBytes(of: app.repo_id.littleEndian) { Data($0) }
-            guard !revoked.contains(repo + Data(count: 32)) else { continue }
+            if revoked.contains(repo + Data(count: 32)) {
+                blocked.insert(app.repo_id)
+                continue
+            }
+            indexed[app.repo_id] = []
             for r in app.releases {
                 guard let asset = r.asset_id, asset > 0 else { continue }
                 let hash = try Self.hex(r.sha256)
-                guard hash.count == 32, reviewed.contains(repo + hash), !revoked.contains(Data(count: 8) + hash) else { continue }
-                offers.insert(Offer(repo: app.repo_id, asset: asset, name: r.asset, url: r.url, size: r.size))
+                guard hash.count == 32, !revoked.contains(Data(count: 8) + hash) else { continue }
+                let passed = reviewed.contains(repo + hash)
+                if passed {
+                    offers.insert(Offer(repo: app.repo_id, asset: asset, name: r.asset, url: r.url, size: r.size))
+                }
+                guard let owner = app.owner_id, owner > 0, let tag = r.tag, let url = URL(string: r.url) else { continue }
+                let proof = StoreDownload(owner: owner, repo: app.repo_id, digest: r.sha256, tag: tag, reviewed: passed)
+                indexed[app.repo_id, default: []].append(DirectoryRelease(name: r.asset, url: url, size: r.size,
+                    architecture: "aarch64", assetID: asset, published: r.published_at, store: proof))
             }
         }
     }
@@ -603,9 +655,47 @@ struct DirectoryRank {
     }
 
     func includes(_ app: DirectoryApp, now: Date = Date()) -> Bool {
-        guard now >= start.addingTimeInterval(-300), now < end, !app.builtIn, let repo = app.repositoryID,
+        guard now >= start.addingTimeInterval(-300), now < end, !app.builtIn, app.unavailable == nil, let repo = app.repositoryID,
               let r = app.release, let asset = r.assetID else { return false }
         return offers.contains(Offer(repo: repo, asset: asset, name: r.name, url: r.url.absoluteString, size: r.size))
+    }
+
+    func installedLabel(_ install: StoreDownload, now: Date = Date()) -> String {
+        let repo = withUnsafeBytes(of: install.repo.littleEndian) { Data($0) }
+        guard let hash = try? Self.hex(install.digest) else { return "Review status unavailable" }
+        if revoked.contains(repo + Data(count: 32)) || revoked.contains(Data(count: 8) + hash) {
+            return install.tag + " · Revoked"
+        }
+        guard now >= start.addingTimeInterval(-300), now < end else { return install.tag + " · Review status unavailable" }
+        return install.tag + (reviewed.contains(repo + hash) ? " · Reviewed" : " · Not reviewed")
+    }
+
+    func listing(_ base: DirectoryApp, now: Date = Date()) -> DirectoryApp {
+        guard let repo = base.repositoryID, let current = base.release, !base.builtIn else { return base }
+        var app = base
+        if blocked.contains(repo) { app.unavailable = "Revoked"; return app }
+        guard current.architecture != "python", let rows = indexed[repo] else { return base }
+        guard now >= start.addingTimeInterval(-300), now < end else {
+            app.unavailable = "Catalog expired. Refresh to install."
+            return app
+        }
+        let candidates = rows.filter { AppDirectory.isCompatibleRelease($0, repo: base.repo, package: base.package) }
+        guard let latest = candidates.first else {
+            app.unavailable = "No eligible release"
+            return app
+        }
+        // The same URL may have been reused for a replacement upload.
+        guard !candidates.contains(where: {
+            $0.url == current.url && ($0.assetID != current.assetID || $0.name != current.name || $0.size != current.size)
+        }) else {
+            app.unavailable = "Release changed. Refresh to install."
+            return app
+        }
+        let primary = candidates.first { $0.store?.reviewed == true } ?? latest
+        app.release = primary
+        app.alternative = primary.store?.digest == latest.store?.digest ? nil : latest
+        app.updated = primary.published.flatMap { ISO8601DateFormatter().date(from: $0) }
+        return app
     }
 
     func ordered(_ apps: [DirectoryApp]) -> [DirectoryApp] {
@@ -626,6 +716,24 @@ final class AppDirectoryStore: ObservableObject {
     private let fetchRank: (@Sendable () async throws -> DirectoryRank.Snapshot)?
     private let keys: DirectoryRank.Keys?
     private var rankCache: URL? { cache?.appendingPathExtension("rank") }
+    var gallery: [DirectoryApp] {
+        apps.map { app in
+            if let rank { return rank.listing(app) }
+            var unverified = app
+            if fetchRank != nil && app.release?.architecture == "aarch64" && app.repositoryID != nil {
+                unverified.unavailable = "Review status unavailable. Refresh to install."
+            }
+            return unverified
+        }
+    }
+
+    func permits(_ selection: DirectoryApp) -> Bool {
+        guard let current = gallery.first(where: { $0.id == selection.id && $0.package == selection.package }),
+              current.unavailable == nil, selection.unavailable == nil else { return false }
+        if current == selection { return true }
+        return current.alternative.map { current.choosing($0) == selection } ?? false
+    }
+
     private var fetched: Date?
     private let cache: URL?
     private let hosted: (() async throws -> Data)?
@@ -820,7 +928,36 @@ struct CatalogReceipts {
         file = directory.appendingPathComponent("catalog-installs.json")
         installed = (try? JSONDecoder().decode([String: DirectoryRelease].self, from: Data(contentsOf: file))) ?? [:]
     }
-    func offersUpdate(_ app: DirectoryApp) -> Bool {
+    func previous(_ app: DirectoryApp) -> StoreDownload? { installed[app.id]?.store }
+
+    func developer(_ app: DirectoryApp) -> Bool {
+        guard let old = previous(app), let offer = app.release?.store,
+              old.owner == offer.owner, old.repo == offer.repo else { return false }
+        return installed[app.id]?.followDeveloper ?? false
+    }
+
+    func candidate(_ app: DirectoryApp) -> DirectoryApp {
+        guard developer(app), let alternate = app.alternative else { return app }
+        return app.choosing(alternate)
+    }
+
+    mutating func toggle(_ app: DirectoryApp) throws {
+        guard var old = installed[app.id], let source = old.store, let current = app.release?.store,
+              source.owner == current.owner, source.repo == current.repo else { throw AppDirectory.Malformed() }
+        old.followDeveloper = !developer(app)
+        try persist(old, for: app.id)
+    }
+
+    func offersUpdate(_ base: DirectoryApp) -> Bool {
+        let app = candidate(base)
+        guard app.unavailable == nil else { return false }
+        if let next = app.release?.store {
+            guard let prior = installed[app.id], let old = prior.store, next.newer(than: old),
+                  next.reviewed || developer(app) else { return false }
+            guard let before = prior.published, !before.isEmpty else { return true }
+            return (app.release?.published ?? "") > before
+        }
+        if installed[app.id]?.store != nil { return false }
         guard !app.builtIn, let next = app.release else { return false }
         guard let previous = installed[app.id] else {
             // The bundled game has the same main.rs as v0.1.0 (f2c3b362).
@@ -840,10 +977,18 @@ struct CatalogReceipts {
         if previous.url == next.url, let old = previous.modified, let new = next.modified, new < old { return false }
         return previous != next
     }
-    mutating func record(_ app: DirectoryApp) throws {
+    mutating func record(_ app: DirectoryApp, replacing: Bool = true) throws {
         guard !app.builtIn, let release = app.release else { return }
+        var selected = release
+        if let proof = release.store {
+            selected.followDeveloper = !proof.reviewed || (replacing && developer(app))
+        }
+        try persist(selected, for: app.id)
+    }
+
+    private mutating func persist(_ release: DirectoryRelease, for id: String) throws {
         var updated = installed
-        updated[app.id] = release
+        updated[id] = release
         try JSONEncoder().encode(updated).write(to: file, options: .atomic)
         installed = updated
     }

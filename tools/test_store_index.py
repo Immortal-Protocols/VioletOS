@@ -76,6 +76,18 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(second["names"], {**first["names"], "300": "pixelstudio3"})
         self.assertEqual(second["apps"][0]["name"], "pixelstudio2")
 
+    def test_reviewed_tag_survives_window_only_with_original_bytes(self):
+        records = [dict(repo_id=100, docker=dict(tag="v2"), sha256="a"*64)]
+        def feed(url):
+            if url.endswith("/tags/v2"):
+                return dict(tag_name="v2", published_at="2026-01-01T00:00:00Z",
+                            assets=[dict(digest="sha256:" + d*64) for d in "ab"]), False
+            return [dict(tag_name=f"v{n}", published_at=f"2026-02-{n:02}T00:00:00Z")
+                    for n in range(3, 11)], True
+        rows = idx.release_window(feed, 100, records)
+        self.assertEqual([r["tag_name"] for r in rows], [f"v{i}" for i in range(10, 1, -1)])
+        self.assertEqual(rows[-1]["assets"], [dict(digest="sha256:" + "a"*64)])
+
     def test_only_bounded_vbdl_metadata(self):
         m = b"caps: camera"
         self.asset = struct.pack("<8s10I", b"VBDL1\0\0\0", 1, 0, 1, 128, 20, 64, len(m), 96, 4, 1024)

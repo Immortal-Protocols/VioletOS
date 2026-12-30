@@ -1627,6 +1627,19 @@ fn install_or_update_from_github(
         }
         versions::install_policy(&pkg_id, asset)
     };
+    // Pin both Get and Update to the offer shown, even when a newer
+    // developer release has appeared since the catalogue was published.
+    if replace && preview.is_none() && versions::load_receipt(&pkg_id).is_some_and(|r| r.updates.is_some()) {
+        return failed("Refresh Store to check this app’s updates.".into());
+    }
+    let pinned;
+    let selected = if let (Some(p), None) = (preview, selected) {
+        pinned = match p.resolve(&repo, &pkg_id, replace) {
+            Ok(v) => v,
+            Err(e) => return failed(e),
+        };
+        Some(&pinned)
+    } else { selected };
     let (asset, mut commit, install_policy) = if let Some(version) = selected {
         if version.repo != repo || version.asset.digest.is_none() {
             return failed("Version no longer matches this repository".into());
@@ -1699,6 +1712,13 @@ fn install_or_update_from_github(
         return failed(e);
     }
 
+    let before_commit = || {
+        if let Some((p, selected)) = preview.zip(asset.as_ref()) {
+            p.recheck(selected)?;
+            if replace { p.check_baseline(&pkg_id)?; }
+        }
+        versions::begin_receipt(&pkg_id)
+    };
     let mut title = default_title;
     let outcome = match asset {
         Some(ref asset) if asset.kind == AssetKind::Vbdl => {
@@ -1716,7 +1736,7 @@ fn install_or_update_from_github(
                 Err(e) => return failed(format!("Network error: {e}")),
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
-            install_stream(&mut stream, content_len, Some(asset), origin, None, protected.as_deref(), &pkg_id, &title, replace, &progress)
+            install_stream(&mut stream, content_len, Some(asset), origin, None, protected.as_deref(), &pkg_id, &title, replace, &progress, &before_commit)
         }
         _ => {
             let payload = match asset {
@@ -1744,13 +1764,14 @@ fn install_or_update_from_github(
             };
             progress(InstallStage::Installing);
             if asset.is_none() && versions::publisher(&repo) != Ok(origin) { return failed("Source repository changed".into()); }
-            install_payload(origin, &pkg_id, &title, &payload, replace, fresh_only)
+            install_payload(origin, &pkg_id, &title, &payload, replace, fresh_only, &before_commit)
         }
     };
     match outcome {
         Ok((digest, bytes)) => {
             if !fresh_only && !existing && !replace { versions::clear_update_guard(&pkg_id); }
             let receipt_saved = versions::save_receipt(&pkg_id, &versions::Receipt {
+                updates: preview.and_then(|p| p.tracking(asset.as_ref()?)),
                 repo, version, commit, digest, bytes, verified, fresh_only,
             });
             InstallOutcome::Ok { key: key.to_string(), pkg_id, receipt_saved }
@@ -1762,13 +1783,13 @@ fn install_or_update_from_github(
 // Native bundles and wrapped downloads use the same staging and commit path.
 fn install_stream(reader: &mut impl Read, size: Option<u64>, asset: Option<&ReleaseAsset>,
                   origin: versions::Publisher, original: Option<&str>, protected: Option<&str>, pkg_id: &str, title: &str, replace: bool,
-                  progress: &impl Fn(InstallStage)) -> Result<(String, u64), String> {
+                  progress: &impl Fn(InstallStage), before_commit: &impl Fn() -> Result<(), String>) -> Result<(String, u64), String> {
     let result = stream_vbdl_with_ops(
         reader, size, asset, origin, original, protected, pkg_id, title, replace,
         &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
         &mut |cmd| violet::sys(cmd),
         &mut |stage| match stage {
-            ReceiptStage::BeforeCommit => versions::begin_receipt(pkg_id),
+            ReceiptStage::BeforeCommit => before_commit(),
             ReceiptStage::RestorePrevious => versions::restore_previous_receipt(pkg_id),
         },
         progress,
@@ -1777,12 +1798,12 @@ fn install_stream(reader: &mut impl Read, size: Option<u64>, asset: Option<&Rele
     result
 }
 
-fn install_payload(origin: versions::Publisher, pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool) -> Result<(String, u64), String> {
+fn install_payload(origin: versions::Publisher, pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool, before_commit: &impl Fn() -> Result<(), String>) -> Result<(String, u64), String> {
     ensure_install_consent()?;
     if fresh_only { versions::persist_update_guard(pkg_id)?; }
     let digest = sha256_hex(payload);
     let (mut bundle, size) = single_app::stream(pkg_id, payload)?;
-    let result = install_stream(&mut bundle, Some(size), None, origin, Some(&digest), None, pkg_id, title, replace, &|_| {});
+    let result = install_stream(&mut bundle, Some(size), None, origin, Some(&digest), None, pkg_id, title, replace, &|_| {}, before_commit);
     // The receipt identifies the original download, not its local container.
     result.map(|_| (digest, payload.len() as u64))
 }

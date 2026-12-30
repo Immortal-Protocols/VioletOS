@@ -232,17 +232,25 @@ enum AppDirectoryHost {
         let hash = Data(repeating: 7, count: 32)
         let repoID = Data([11,0,0,0,0,0,0,0])
         func hex(_ bytes: Data) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
-        func signed(_ seq: Int, _ version: UInt8, block: Data? = nil, asset: Int? = 42) throws -> DirectoryRank.Snapshot {
+        func signed(_ seq: Int, _ version: UInt8, block: Data? = nil, asset: Int? = 42, newer: Bool = false) throws -> DirectoryRank.Snapshot {
             let header = Data("VVT1".utf8) + Data([version,0,0,0,0,0,0,0,1,0,block == nil ? 0 : 1,0])
             let decisions = header + repoID + hash + (block ?? Data())
             let sig = try offline.signature(for: decisions).derRepresentation
             var release: [String: Any] = ["url": url, "size": 1000, "asset": name, "sha256": hex(hash)]
             release["asset_id"] = asset
+            release["tag"] = "v1"
+            release["published_at"] = "2026-12-19T00:00:00Z"
+            var releases = [release]
+            if newer {
+                releases.insert(["asset_id": 44, "tag": "v2", "published_at": "2026-12-20T00:00:00Z",
+                                 "asset": name, "size": 1100, "sha256": hex(Data(repeating: 8, count: 32)),
+                                 "url": url.replacingOccurrences(of: "/v1/", with: "/v2/")], at: 0)
+            }
             let time = Int(now.timeIntervalSince1970)
             let body = try JSONSerialization.data(withJSONObject: [
                 "schema_version": 1, "sequence": seq, "generated_at": time, "expires": time + 3600,
                 "verdicts": ["body": hex(decisions), "signature": hex(sig)],
-                "apps": [["repo_id": 11, "releases": [release]]]])
+                "apps": [["repo_id": 11, "owner_id": 21, "releases": releases]]])
             return try DirectoryRank.Snapshot(body: body, signature: index.signature(for: body))
         }
         var item = repo("maker/radio")
@@ -264,6 +272,33 @@ enum AppDirectoryHost {
         precondition(restored.rank?.includes(app) == true)
         let later = now.addingTimeInterval(3601)
         precondition(!rank.includes(app, now: later) && !rank.accepts(after: nil, now: later))
+        let split = try DirectoryRank(signed(2, 2, newer: true), keys: keys)
+        var raw = app
+        raw.release = split.listing(app).alternative
+        let primary = split.listing(raw)
+        precondition(primary.release?.store?.tag == "v1" && split.includes(primary))
+        precondition(primary.alternative?.store?.tag == "v2" && primary.alternative?.store?.reviewed == false)
+        precondition(split.listing(raw, now: later).unavailable != nil)
+        let dev = primary.choosing(primary.alternative!)
+        precondition(!split.includes(dev))
+        var choices = CatalogReceipts(directory: cache)
+        try choices.record(primary)
+        precondition(!choices.offersUpdate(primary))
+        try choices.toggle(primary)
+        choices = CatalogReceipts(directory: cache)
+        precondition(choices.offersUpdate(primary) && choices.candidate(primary) == dev)
+        try choices.record(dev)
+        try choices.toggle(primary)
+        precondition(!choices.offersUpdate(primary), "switching must not downgrade")
+        precondition(!choices.developer(primary))
+        try choices.toggle(primary)
+        var transferred = primary
+        transferred.release?.store = StoreDownload(owner: 99, repo: 11, digest: "changed", tag: "v9", reviewed: true)
+        precondition(!choices.developer(transferred) && !choices.offersUpdate(transferred))
+        try choices.record(primary, replacing: false)
+        precondition(!choices.developer(primary), "a new install must clear prior preferences")
+        let identical = StoreDownload(owner: 21, repo: 11, digest: hex(hash), tag: "v8", reviewed: false)
+        precondition(!identical.newer(than: primary.release!.store!))
         var other = app
         other.repositoryID = 12
         precondition(!rank.includes(other))

@@ -1,5 +1,6 @@
 //! A single signed source once the OS ships trust roots. URL adds do not
 //! acquire a review mark or permissions from a similarly named listing.
+mod selection;
 use super::{cache_path, classify_kind, versions, ReleaseAsset, RemoteRepo, TargetArch};
 use std::{
     fs,
@@ -34,6 +35,11 @@ pub fn enabled() -> bool {
     !pins.0.trim().is_empty() || !pins.1.trim().is_empty()
 }
 
+pub fn artifact<'a>(report: &'a str, package: &str) -> Option<&'a str> {
+    report.lines().filter_map(|l| l.split_once('\t')).find_map(|(id, digest)|
+        (id == package && digest.len() == 64).then_some(digest))
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -47,13 +53,16 @@ pub struct Preview {
     repo: u64,
     start: u64,
     end: u64,
+    installed: Option<selection::Installed>,
+    pub developer: bool,
     choices: Vec<(Release, &'static str)>,
 }
 
 impl Preview {
     fn choice(&self, version: Option<&ReleaseAsset>) -> Option<&(Release, &'static str)> {
         match version {
-            None => self.choices.first(),
+            None if self.developer => self.latest(),
+            None => self.primary().or_else(|| self.choices.first()),
             Some(asset) => self.choices.iter().find(|(r, _)| matches_asset(r, asset)),
         }
     }
@@ -64,15 +73,31 @@ impl Preview {
 
     /// Only the compatible release offered by default can promote a listing.
     pub fn reviewed(&self) -> bool {
-        self.choice(None).is_some_and(|(_, status)| *status == "Reviewed") && !self.stale()
+        self.primary().is_some_and(|(_, status)| *status == "Reviewed") && !self.stale()
     }
 
     pub fn contains(&self, asset: &ReleaseAsset) -> bool {
-        self.choice(Some(asset)).is_some()
+        self.choice(Some(asset)).is_some_and(|(_, status)| *status != "Revoked")
     }
 
     pub fn release(&self) -> Option<&Release> {
         self.choice(None).map(|p| &p.0)
+    }
+
+    // The worker holds a snapshot from when Get was tapped. Compare it to
+    // the last verified cache just before committing either bundle format.
+    pub(super) fn recheck(&self, asset: &ReleaseAsset) -> Result<(), String> {
+        let path = cache_path().with_extension("index");
+        let (doc, _) = Cache { path: &path, index: INDEX_KEY, verdict: VERDICT_KEY }.read()?;
+        let unchanged = self.choice(Some(asset)).is_some_and(|(selected, status)| {
+            *status != "Revoked" && doc.apps.iter().any(|app|
+                app.repo_id == self.repo && app.owner_id == self.owner &&
+                app.releases.iter().any(|r| r == selected && doc.status(self.repo, r) == *status))
+        });
+        if self.stale() || doc.stale(now()) || !unchanged {
+            return Err("Release or review changed. Refresh Store.".into());
+        }
+        Ok(())
     }
 
     pub fn source(&self) -> String {
@@ -80,11 +105,17 @@ impl Preview {
     }
 
     pub fn for_tag(&self, tag: &str, installed: Option<&[String]>) -> Option<String> {
-        self.choices.iter().find(|(r,_)| r.tag == tag).map(|(r,status)| Self::details(r,status,installed))
+        if self.stale() { return None; }
+        self.choices.iter().find(|(r,status)| r.tag == tag && *status != "Revoked").map(|(r,status)| Self::details(r,status,installed))
     }
 
     pub fn summary(&self, asset: Option<&ReleaseAsset>, installed: Option<&[String]>) -> String {
-        let Some((r, status)) = self.choice(asset) else {
+        if self.stale() { return "Review status unavailable · Refresh Store".into(); }
+        let chosen = match asset {
+            Some(a) => self.choice(Some(a)),
+            None => self.offer().and_then(|offer| self.choices.iter().find(|(r, _)| r == offer)),
+        };
+        let Some((r, status)) = chosen else {
             return "Not reviewed · Permissions unavailable".into();
         };
         Self::details(r, status, installed)
@@ -125,11 +156,14 @@ impl Preview {
             return Err("Catalogue out of date. Refresh Store.".into());
         }
         let selected = self.choice(if explicit { asset } else { None });
+        if selected.is_some_and(|(r, _)| !self.permits(&r.tag)) {
+            return Err("Choose an eligible release or change Updates.".into());
+        }
         if self.owner != origin.owner
             || self.repo != origin.repo
             || !selected
                 .zip(asset)
-                .is_some_and(|((r, _), a)| matches_asset(r, a))
+                .is_some_and(|((r, status), a)| *status != "Revoked" && matches_asset(r, a))
         {
             return Err("Release changed or unavailable. Refresh Store.".into());
         }
@@ -169,6 +203,16 @@ fn listings(doc: &Catalogue) -> Vec<RemoteRepo> {
                     choices.push((r.clone(), doc.status(a.repo_id, r)));
                 }
             }
+            let preview = Preview {
+                owner: a.owner_id,
+                repo: a.repo_id,
+                start: doc.generated_at,
+                end: doc.expires,
+                choices,
+                installed: None,
+                developer: false,
+            };
+            let date = preview.primary().map_or("", |(r, _)| r.published_at.as_str());
             RemoteRepo {
                 full_name: format!("{}/{}", a.owner, a.repo),
                 name: a.repo.clone(),
@@ -176,20 +220,14 @@ fn listings(doc: &Catalogue) -> Vec<RemoteRepo> {
                 description: a.description.clone(),
                 stars: a.stars,
                 forks: 0,
-                created: String::new(),
-                pushed: 0,
+                created: date.get(..10).unwrap_or("").into(),
+                pushed: crate::made::seconds(date),
                 topics: Vec::new(),
                 default_branch: String::new(),
                 pkg_id: a.name.clone(),
                 title: a.title.clone(),
                 kind: classify_kind(&a.repo, &a.name, &a.description, &[]),
-                preview: Some(Preview {
-                    owner: a.owner_id,
-                    repo: a.repo_id,
-                    start: doc.generated_at,
-                    end: doc.expires,
-                    choices,
-                }),
+                preview: Some(preview),
             }
         })
         .collect()
@@ -423,14 +461,26 @@ mod tests {
             p.choices[0].1 = "Not reviewed";
         }
         let p = remote[1].preview.as_mut().unwrap();
-        p.choices.push((p.choices[0].0.clone(), "Reviewed"));
-        assert!(!p.reviewed(), "an older review must not transfer");
-        p.choices[0].1 = "Reviewed";
+        let mut old = p.choices[0].0.clone();
+        old.tag = "v2".into();
+        old.sha256 = "f".repeat(64);
+        p.choices[0].0.tag = "v3".into();
+        p.choices.push((old, "Reviewed"));
+        assert!(p.reviewed());
+        assert_eq!(p.release().unwrap().tag, "v2");
+        assert_eq!(p.alternative().unwrap().tag, "v3");
+        assert!(p.for_tag("v3", None).unwrap().starts_with("Not reviewed"));
         let mut entries = catalogue::build_with_state("", "", "", &remote);
         entries.sort_by_key(|e| e.reviewed());
         entries[0].title = "Alpha".into();
         entries[0].fetched = 999;
         entries[1].title = "Zeta Alpha".into();
+        assert!(entries[1].status().unwrap().starts_with("v2 · Reviewed"));
+        let mut installed = entries[1].clone();
+        let p = installed.preview.as_mut().unwrap();
+        p.bind(&p.choices[0].0.sha256.clone(), None);
+        assert_eq!(installed.status().unwrap(), "v3 · Not reviewed");
+        assert!(installed.reviewed(), "the ranking still uses the public v2 offer");
         assert!(catalogue::shown(&entries, "", catalogue::TOP).0[0].reviewed());
         assert!(catalogue::narrowed(&entries, "Alpha")[0].reviewed());
         assert!(catalogue::by_fetched(entries.iter().collect())[0].reviewed());
@@ -475,22 +525,19 @@ mod tests {
         );
         assert_eq!(entries.len(), 2, "only signed listings are shown");
         for entry in &mut entries {
-            entry.installed_status("pixelstudio\t130/100\tfalse\tnet");
+            entry.installed_status("pixelstudio\t130/100\tfalse\tnet", "");
         }
         assert_eq!(catalogue::narrowed(&entries, "ALICE")[0].id, "pixelstudio");
         assert_eq!(catalogue::narrowed(&entries, "Tiny").len(), 2);
         let first = catalogue::narrowed(&entries, "alice/")[0];
         assert_eq!(first.uses, ["mic", "net"]);
-        assert_eq!(
-            first.status().unwrap(),
-            "Not reviewed · mic, net · Adds mic"
-        );
+        let preview = first.preview.as_ref().unwrap();
+        let r = preview.release().unwrap();
+        assert_eq!(first.status().unwrap(), format!("{} · Not reviewed · mic, net · Adds mic", r.tag));
         assert!(catalogue::narrowed(&entries, "bob/")[0]
             .status()
             .unwrap()
-            .starts_with("Revoked"));
-        let preview = first.preview.as_ref().unwrap();
-        let r = preview.release().unwrap();
+            .contains(" · Revoked"));
         let origin = versions::Publisher {
             owner: 130,
             repo: 100,
@@ -519,7 +566,7 @@ mod tests {
         assert!(preview.check(origin, Some(&asset), true).is_err());
         assert!(preview.check(origin, None, false).is_err());
         let mut local = first.clone();
-        local.installed_status("pixelstudio\tlocal\ttrue\t");
+        local.installed_status("pixelstudio\tlocal\ttrue\t", "");
         assert!(local.preview.is_none() && local.from.is_none());
         assert_eq!(local.status().unwrap(), "Installed version revoked");
 

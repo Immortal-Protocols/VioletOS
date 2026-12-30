@@ -92,6 +92,7 @@ pub enum Hit {
     Shop,
     /// The page's one key: get it, open it, or have it built; or have the newest version of it.
     Do,
+    ReleaseChoice,
     Update,
     /// The same at the end of its row in My apps.
     Start(u16),
@@ -778,6 +779,15 @@ impl<'a> Front<'a> {
     }
     /// Its line in that list, as wide as there is room between the sign and the word at the end.
     fn under_its_name(&self, f: &Typography, app: &App) -> String {
+        if app.indexed {
+            if let Some(e) = self.entry(app).filter(|e| !e.revoked) {
+                if let Some(p) = e.preview {
+                    if let Some(label) = p.installed_label() {
+                        return p::short(f, &label, TW - p::BY_SIGN - p::end_of(p::ROW_H) - 12.0 - p::pill_width(f, "Update"));
+                    }
+                }
+            }
+        }
         let line = if !app.line.is_empty() { app.line.clone() } else if self.mine(app) { "Made by me".into() } else if !app.by.is_empty() { format!("@{}", app.by) } else { "Added by Violet".into() };
         p::short(f, &line, TW - p::BY_SIGN - p::end_of(p::ROW_H) - 12.0 - p::pill_width(f, if self.update(app).is_some() { "Update" } else { "Open" }))
     }
@@ -853,6 +863,7 @@ impl<'a> Front<'a> {
             true if self.brought.as_ref() != Some(&app.key) && self.update(app).is_some() => key(Says::icon("Update", "get"), Hit::Update),
             true => key(Says::word("Open"), Hit::Do),
             false if s.no_release.contains(&app.key) => key(Says::violet("Build it with Violet"), Hit::Do),
+            false if app.indexed => key(Says::icon("Get", "get"), Hit::Do),
             false => key(Says::icon("Install", "get"), Hit::Do),
         }
     }
@@ -1463,6 +1474,7 @@ impl<'a> Front<'a> {
                 (self.wrong, self.bringing) = (None, None);
                 if app.here { self.store.open(&app.id) } else { self.store.fetch(&entry) }
             }
+            Hit::ReleaseChoice => self.store.release_choice(&entry?),
             Hit::Update => {
                 self.store.message.clear();
                 (self.wrong, self.bringing) = (None, None);

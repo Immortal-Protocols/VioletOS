@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from missions_index import read_api
@@ -199,7 +200,27 @@ def repositories(api):
         require(page <= 10, "Incomplete search pagination")
 
 
-def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_range):
+def release_window(api, rid, reviewed):
+    """Re-fetch reviewed tags outside the recent window, never carry stale URLs forward."""
+    releases, _ = api(f"{API}/repositories/{rid}/releases?per_page=8")
+    tags = {r["tag_name"] for r in releases}
+    retained = {r["docker"]["tag"] for r in reviewed if r["repo_id"] == rid} - tags
+    for tag in sorted(retained):
+        try:
+            release, _ = api(f"{API}/repositories/{rid}/releases/tags/{quote(tag, safe='')}")
+        except HTTPError as error:
+            if error.code == 404:
+                continue
+            raise
+        require(release["tag_name"] == tag, "Release tag changed")
+        # An upload replacing the reviewed bytes must not inherit a retained slot.
+        digests = {"sha256:" + r["sha256"] for r in reviewed
+                   if r["repo_id"] == rid and r["docker"]["tag"] == tag}
+        releases.append(dict(release, assets=[a for a in release["assets"] if a.get("digest") in digests]))
+    return sorted(releases, key=lambda r: r.get("published_at") or "", reverse=True)
+
+
+def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_range, reviewed=()):
     seq, body, blocks = check_verdicts(verdicts, directory)
     names = json.loads((directory / "names.json").read_text())
     cached = {}
@@ -216,7 +237,7 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
         rid, owner, slug = repo["id"], repo["owner"]["login"], repo["name"]
         full = f"{owner}/{slug}"
         require(re.fullmatch(r"[\w.-]+/[\w.-]+", full, re.ASCII) and full == repo["full_name"], "Invalid repository")
-        releases, _ = api(f"{API}/repositories/{rid}/releases?per_page=8")
+        releases = release_window(api, rid, reviewed)
         rows = []
         for release in releases:
             if release["draft"] or release["prerelease"]:
@@ -228,7 +249,7 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
                         and asset["digest"] == "sha256:" + digest and url.startswith(f"https://github.com/{full}/releases/download/")):
                     continue
                 # A replacement upload can retain its release URL, name and byte count.
-                row = dict(tag=release["tag_name"], asset=name, asset_id=identity(asset["id"]),
+                row = dict(tag=release["tag_name"], published_at=release.get("published_at") or "", asset=name, asset_id=identity(asset["id"]),
                            url=url, size=asset["size"], sha256=digest)
                 hit = cached.get(digest)
                 try:
@@ -249,9 +270,10 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
 
 def build(directory, bootstrap):
     require((directory / "missions.json").is_file(), "Missing Missions feed")
-    body = verdict_bytes(json.loads((STORE / "verdicts.json").read_text()))
+    decisions = json.loads((STORE / "verdicts.json").read_text())
+    body = verdict_bytes(decisions)
     verdicts = dict(body=body.hex(), signature=(STORE / "verdicts.sig").read_text().strip())
-    result = generate(previous(bootstrap), int(time.time()), verdicts)
+    result = generate(previous(bootstrap), int(time.time()), verdicts, reviewed=decisions["reviewed"])
     data = json.dumps(result, separators=(",", ":"), sort_keys=True).encode() + b"\n"
     require(len(data) <= LIMIT, "Catalogue too large")
     (directory / "store-index.json").write_bytes(data)
