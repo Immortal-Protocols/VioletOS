@@ -226,11 +226,11 @@ Three limits bound the 64-bit image. Service sizes below are from December 29, 2
 
 | Limit | With `VIOLET_OPEN_OPT=s` | Default build |
 | --- | --- | --- |
-| Open Runtime in memory: 786,432 bytes | 888,832: over, the build stops | 737,280: fits |
-| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,779,672: over | 1,625,664: over, single installs are refused |
+| Open Runtime in memory: 786,432 bytes | 888,832: over, the build stops | 741,376: fits |
+| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,779,672: over | 1,630,152: over, single installs are refused |
 | Compressed apps image, before the storage marker: 16 MiB | over with every app | the same |
 
-The Open Runtime is built for size by default. `VIOLET_OPEN_OPT=s` builds it for speed, for comparing; it no longer fits. The default serves the same load with about 2% more instructions (QEMU counting them, `-icount`, under the load of `tools/loop_bench.py`: 277 round trips a second against 282 on December 28). QEMU's ordinary timings make it look slower than that. Not measured on the phone. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
+The Open Runtime is built for size by default. `VIOLET_OPEN_OPT=s` builds it for speed, for comparing; it no longer fits. The default serves the same load with about 2% more instructions (QEMU counting them, `-icount`, under the load of `tools/loop_bench.py`: 277 round trips a second against 282 on December 28). QEMU's ordinary timings make it look slower than that. On a Moto G Pure (December 29, one run each) this branch at 9564b591 did 3,310 round trips a second against 2,600 for main at 2cd7c1f6, both built for size. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
 
 ```sh
 VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto
