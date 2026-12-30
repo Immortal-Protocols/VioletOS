@@ -1,6 +1,10 @@
+import sys
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from violet_voice.host import VoiceServer
 from violet_voice.voice_identity import VoiceIdentity
@@ -45,3 +49,7 @@ class PhoneVoiceTest(unittest.TestCase):
         self.choose("easton")
         self.assertEqual(s.speaker.voice, "zoey")
         self.assertEqual(s.bus.emit.call_args.args[0], "warning")
+
+
+if __name__ == "__main__":
+    unittest.main()
