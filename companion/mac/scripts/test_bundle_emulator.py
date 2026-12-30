@@ -26,7 +26,7 @@ class BundleEmulatorTests(unittest.TestCase):
             self.assertIsNone(mbu.inspect_macho(fake_class))
         sys_bin = Path("/usr/bin/true")
         if sys.platform == "darwin" and sys_bin.is_file():
-            import re, subprocess
+            import subprocess
             got = mbu.inspect_macho(sys_bin)
             self.assertIsNotNone(got)
             # macOS's own lipo and otool: another toolchain's earlier on PATH (an older cctools

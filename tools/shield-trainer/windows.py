@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from schema import MAX_EVENTS, MAX_SOCKS_ONLY, TelemetryWindow, TraceEvent
+from schema import MAX_SOCKS_ONLY, TelemetryWindow, TraceEvent
 
 # Only the kinds the student was trained on reach a window.
 WINDOW_KINDS = {"EXEC", "OPEN_R", "OPEN_W", "SOCK_CONN", "SOCK_TX", "MEM_WX"}

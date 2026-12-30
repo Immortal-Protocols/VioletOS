@@ -1,5 +1,5 @@
 from pathlib import Path
-import ctypes as C,os,struct,json
+import ctypes as C,os,json
 ROOT=Path(__file__).resolve().parents[4];out=Path(os.environ.get('AR_RENDERER_OUT',str(ROOT/'build/vulkan-arrakis-renderer')));lab=ROOT.parent/'VioletOS-vulkan-lab'
 os.environ['VIOLET_VULKAN_LIBRARY']=str(lab/'.tools/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib');os.environ['MVK_CONFIG_LOG_LEVEL']='1'
 class V(C.Structure):_fields_=[('v',C.c_float*8)]

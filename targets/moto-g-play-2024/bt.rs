@@ -281,3 +281,8 @@ impl State {
 pub fn service() -> bool {
     unsafe { (*addr_of_mut!(STATE)).service() }
 }
+/// Whether the controller runs or is wanted: its UART is then read every millisecond.
+pub fn on() -> bool {
+    let s = unsafe { &*addr_of_mut!(STATE) };
+    s.chip.on() || s.chip.starting() || get(3) != 0
+}

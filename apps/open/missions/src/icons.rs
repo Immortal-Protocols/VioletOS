@@ -225,31 +225,6 @@ pub fn draw_category(
     }
 }
 
-/// Draw the Featured Hero card's right-hand dot-matrix illustration:
-/// a subtle dot-matrix halo behind the bold 16x16 category emblem.
-#[allow(dead_code)]
-pub fn draw_featured_art(
-    cv: &mut Canvas,
-    category: Category,
-    x: f32,
-    y: f32,
-    side: f32,
-    primary: Color,
-    accent: Color,
-) {
-    // Subtle corner accent lamp in the upper-right of the artwork bay
-    let lamp = 3.0;
-    cv.circle(
-        (x + side - lamp - 2.0) * fp::SCALE,
-        (y + lamp + 2.0) * fp::SCALE,
-        lamp * fp::SCALE,
-        accent,
-    );
-    let pad = (side * 0.14).round();
-    let glyph = side - 2.0 * pad;
-    draw_category(cv, category, x + pad, y + pad, glyph, primary);
-}
-
 /// Draw the concentric mission target emblem (empty / offline / loading cards).
 pub fn draw_target(cv: &mut Canvas, x: f32, y: f32, side: f32, color: Color) {
     draw_grid(cv, &TARGET_16, 16, x, y, side, color, 1.0);

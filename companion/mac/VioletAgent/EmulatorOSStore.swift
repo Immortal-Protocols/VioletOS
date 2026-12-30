@@ -588,12 +588,6 @@ final class EmulatorOSStore {
         return status
     }
 
-    func clearHotSwapLKG() {
-        lock.lock()
-        defer { lock.unlock() }
-        try? FileManager.default.removeItem(at: hotswapLKGDirectory)
-    }
-
     func resetOS(bundled: BundledEmulatorSource? = nil) throws {
         lock.lock()
         defer { lock.unlock() }

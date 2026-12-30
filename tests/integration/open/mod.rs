@@ -81,6 +81,7 @@ shipped! {
     // Whether a message on the fault endpoint can be the kernel's (mod.rs `handle_fault`).
     sender = "../../../runtime/open/sender.rs";
     loopback = "../../../runtime/open/loopback.rs";
+    seqpacket = "../../../runtime/open/seqpacket.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
     slots = "../../../runtime/open/slots.rs";
     small = "../../../runtime/open/small.rs";

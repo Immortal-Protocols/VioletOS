@@ -122,6 +122,8 @@ pub trait Hardware {
     fn want_frame_done(&mut self, _on: bool) {}
     /// Set panel backlight brightness (0..=100 percent; 0 turns backlight off).
     fn set_brightness(&mut self, _percent: u8) {}
+    /// The screen goes off or comes on (not the slider at 0): a panel that can stop driving its pixels does.
+    fn set_panel(&mut self, _on: bool) {}
     /// The Open Runtime's surface `buf` (720 x 1600, the screen's coordinates) as Display may
     /// read it, on a board that maps it so (read-only, cached): the band and the liquid are then
     /// composed over its pixels in Display's own memory and each row written to scanout once,

@@ -3,6 +3,19 @@
 unsigned violet_fogona_usb_priority(unsigned timekeeper_ready, unsigned polling_priority) {
   return fg_usb_priority(timekeeper_ready, polling_priority);
 }
+int violet_fogona_usb_due(unsigned long long now, unsigned long long woken, unsigned long long event,
+                          unsigned long long hz, unsigned rest) {
+  return fg_usb_due(now, woken, event, hz, rest);
+}
+// The shipped hold on the CPU clusters' operating point (cpu_rest.h).
+#include "cpu_rest.h"
+unsigned violet_fogona_osm_target(unsigned lut_len, unsigned level, unsigned rest) {
+  return fg_osm_target(lut_len, level, rest);
+}
+int violet_fogona_cpu_guard_due(unsigned long long last, unsigned long long now, unsigned long long hz,
+                                unsigned rest_was, unsigned rest) {
+  return fg_cpu_guard_due(last, now, hz, rest_was, rest);
+}
 // The shipped watchdog decision (README "Going back by itself").
 #include "trial_watchdog.h"
 int violet_fogona_trial_watchdog(struct trial_watchdog *w, unsigned long long now, unsigned long long second,

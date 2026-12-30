@@ -1499,6 +1499,31 @@ static void test_qmi_fsm_end_to_end(void)
     assert(st.ipv6_prefix_len == 0u && st.pco_nat64_valid == 0u);
     assert(st.mtu == 1420u); /* 1440u WDS MTU clamped to T-Mobile LTE 1420 */
 
+    /* Wi-Fi's power save: a station that is not started always, a joined one at rest, and never
+     * one that is joining or in use. */
+    assert(fg_wifi_save(0, 0, 0) == 1u && fg_wifi_save(0, 0, 1) == 1u);
+    assert(fg_wifi_save(1, 1, 1) == 1u && fg_wifi_save(1, 1, 0) == 2u);
+    assert(fg_wifi_save(1, 0, 1) == 2u && fg_wifi_save(1, 0, 0) == 2u);
+
+    /* The screen off: ten minutes with few questions, and the answers wanted again at once after. */
+    pump_fsm(60u, 1000u);
+    unsigned awake = st.qmi_tx_count;
+    assert(fg_cell_qmi_status(&st));
+    awake = st.qmi_tx_count - awake;
+    assert(awake > 60u); /* more than one a second */
+    fg_cell_qmi_set_rest(1);
+    pump_fsm(60u, 1000u); /* what was already due */
+    assert(fg_cell_qmi_status(&st));
+    unsigned before = st.qmi_tx_count;
+    pump_fsm(600u, 1000u);
+    assert(fg_cell_qmi_status(&st));
+    assert(st.qmi_tx_count - before <= 6u * 21u); /* six kinds, each half a minute */
+    assert(st.wds_up == 1u && st.nas_registered == 1u);
+    before = st.qmi_tx_count;
+    fg_cell_qmi_set_rest(0);
+    pump_fsm(10u, 100u);
+    assert(fg_cell_qmi_status(&st) && st.qmi_tx_count - before >= 5u);
+
     /* Scenario E: QRTR_DEL_SERVER teardown */
     fg_cell_qmi_on_service(QMI_SVC_WDS, 1u, 0u, 0x2001u, 0);
     fg_cell_qmi_on_service(QMI_SVC_NAS, 1u, 0u, 0x2003u, 0);

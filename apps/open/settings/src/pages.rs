@@ -44,13 +44,14 @@ pub fn parse_installed(text: &str) -> Vec<Installed> {
 /// lists it (handset.js `MAY`, round 26): the runtime's word for the capability
 /// (system/sentinel/common.rs `CAPS`, each one the user is asked for: `CONSENT`), the row's
 /// label, its icon and the word of what that is.
-pub const MAY: [(&str, &str, &str, &str); 6] = [
+pub const MAY: [(&str, &str, &str, &str); 7] = [
     ("net", "The network", "wifi", "Reach other machines"),
     ("location", "Where you are", "locate", "Read the phone\u{2019}s position"),
     ("mic", "The microphone", "mic", "Hear"),
     ("camera", "The camera", "camera", "See"),
     ("bluetooth", "Bluetooth", "bluetooth", "Reach devices near you"),
     ("install-apps", "Install applications", "download", "Put other applications on the phone"),
+    ("llm", "Violet", "message", "Ask Violet"),
 ];
 
 /// The application whose page is open, and what it may use: one answer for each of `MAY`,
@@ -742,11 +743,17 @@ mod tests {
 
     #[test]
     fn what_an_application_may_use_is_read_from_the_answer() {
-        assert_eq!(parse_uses("net=allow location=deny mic=ask install-apps=allow\n"), Some([true, false, false, false, false, true]));
+        assert_eq!(parse_uses("net=allow location=deny mic=ask install-apps=allow llm=allow\n"), Some([true, false, false, false, false, true, true]));
         assert_eq!(parse_uses("error unknown command\n"), None);
         assert_eq!(parse_uses(""), None);
         assert_eq!(may_command("weather", "mic", true), "consent-set weather mic ask");
         assert_eq!(may_command("weather", "mic", false), "consent-set weather mic deny");
+        assert_eq!(MAY.len(), 7);
+        assert_eq!(parse_uses("llm=deny"), Some([false; MAY.len()]));
+        assert_eq!(parse_uses("llm=ask"), Some([false; MAY.len()]));
+        assert_eq!(may_command("qaorbit", "llm", false), "consent-set qaorbit llm deny");
+        assert_eq!(may_command("qaorbit", "llm", true), "consent-set qaorbit llm ask");
+        assert_eq!(PRIVACY.iter().find(|(cap,_)| *cap == "llm").unwrap().1, MAY[6].1);
     }
 
     /// Settings › Privacy reads every application's answers: allowed and taken back are kept,

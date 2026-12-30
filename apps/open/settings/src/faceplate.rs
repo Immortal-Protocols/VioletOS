@@ -469,7 +469,7 @@ fn the_app(st: &Status) -> Option<(usize, &pages::Installed)> {
 const JOIN: &[&str] = &["dots", "chosen", "slots", "strokes", "lines"];
 
 /// The keys of the switches of "It may use", for their glide (`seg_at`).
-const MAY_KEYS: [&str; pages::MAY.len()] = ["may:net", "may:location", "may:mic", "may:camera", "may:bluetooth", "may:install-apps"];
+const MAY_KEYS: [&str; pages::MAY.len()] = ["may:net", "may:location", "may:mic", "may:camera", "may:bluetooth", "may:install-apps", "may:llm"];
 
 /// The pages. Each is a function of the settings and the handset's state.
 fn vpn_rows(st: &Status) -> Vec<(Row, Act)> {
@@ -614,21 +614,22 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         // settings.js `agent` with handset.js's "Your Mac". The phone's agent always answers
         // the power key. Screen access is a separate permission for its paired Mac.
         Page::Agent => {
+            let trial = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
             let mac = if st.agent_paired {
                 vec![
-                    (Row::new("Your Mac").caption("Paired"), Act::OpenAgent, Lamp::On),
+                    (Row::new(if trial { "Open Violet Agent" } else { "Your Mac" }).caption("Paired"), Act::OpenAgent, Lamp::On),
                     (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None),
                     (Row::new("Unpair Mac").icon("close"), Act::AskUnpairAgent, Lamp::None),
                 ]
             } else {
                 vec![
-                    (Row::new("Pair with your Mac").icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None),
+                    (Row::new(if trial { "ChatGPT or your Mac" } else { "Pair with your Mac" }).icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None),
                     (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None),
                 ]
             };
             vec![
                 rows(None, vec![(Row::new("Agent").caption("Answers when the power key is held"), Act::None)]),
-                lit(Some("Your Mac"), mac),
+                lit(Some(if trial { "Chat" } else { "Your Mac" }), mac),
                 rows(Some("Screen sharing"), vec![(
                     Row::new("Allow screen access")
                         .caption(if !st.screen_pair_ready { "Pair with your Mac first" } else if st.screen_access {
@@ -3761,8 +3762,9 @@ mod tests {
         let parts = page(Page::Agent, &st);
         assert_eq!(row_labels(&parts[0]), ["Agent"]);
         let Part::Rows { label, rows, .. } = &parts[1] else { panic!() };
-        assert_eq!(*label, Some("Your Mac"));
-        assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Pair with your Mac", "Relay"]);
+        let trial = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
+        assert_eq!(*label, Some(if trial { "Chat" } else { "Your Mac" }));
+        assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), [if trial { "ChatGPT or your Mac" } else { "Pair with your Mac" }, "Relay"]);
         assert_eq!((&rows[0].1, rows[1].0.value.as_deref()), (&Act::OpenAgent, Some("relay.chariots.sh")));
         assert!(matches!(&parts[2], Part::Rows { label: Some("Screen sharing"), .. }));
         let Part::Rows { label: install_label, rows: install_rows, .. } = &parts[3] else { panic!() };
@@ -3780,7 +3782,7 @@ mod tests {
         assert!(matches!(&parts[6], Part::Rows { label: Some("Voice animation"), .. }));
         let paired = page(Page::Agent, &Status { agent_paired: true, ..st.clone() });
         let Part::Rows { rows, lamps, .. } = &paired[1] else { panic!() };
-        assert_eq!((rows[0].0.label.as_str(), lamps[0]), ("Your Mac", Lamp::On));
+        assert_eq!((rows[0].0.label.as_str(), lamps[0]), (if trial { "Open Violet Agent" } else { "Your Mac" }, Lamp::On));
         // Flipping the Installing switch updates the real faceplate setting OFF -> ON.
         let mut menu = Menu::new();
         menu.open("agent");
@@ -3980,7 +3982,12 @@ mod tests {
         let list = menu.parts(&st);
         let (tops, _) = menu.place(&list);
         let (top, _) = menu.window(&st);
-        let row = top + tops[3] + 10.0;
+        // The permission list can extend below the viewport; reach Delete by
+        // scrolling rather than assuming its row remains above the fold.
+        let offset = (tops[3] - 100.0).max(0.0);
+        menu.stack.last_mut().unwrap().1 = offset;
+        menu.list.set(offset);
+        let row = top + tops[3] + 10.0 - menu.scroll();
         let (_, _, act) = menu.hit(&st, 100.0, row).unwrap();
         assert_eq!(act, Act::AskDelete(0));
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, row), None);
@@ -4407,7 +4414,7 @@ mod tests {
         let _held = look::hold_worn();
         look::wear(Settings::default());
         let installed = super::pages::parse_installed("tide\t421888\tTide table\nweather\t704512\tWeather\n");
-        let may = super::pages::parse_uses("net=allow location=allow mic=deny camera=ask");
+        let may = super::pages::parse_uses("net=allow location=allow mic=deny camera=ask llm=allow");
         let st = Status { installed, uses: Some(super::pages::Uses { name: "weather".into(), may, all: Vec::new() }), ..Status::default() };
         assert_eq!(heading(Page::App, &st), "Weather");
         let parts = page(Page::App, &st);
@@ -4425,11 +4432,12 @@ mod tests {
                 ("The microphone", "Hear"),
                 ("The camera", "See"),
                 ("Bluetooth", "Reach devices near you"),
-                ("Install applications", "Put other applications on the phone")
+                ("Install applications", "Put other applications on the phone"),
+                ("Violet", "Ask Violet")
             ]
         );
         let acts: Vec<&Act> = rows.iter().map(|(_, a)| a).collect();
-        assert_eq!(acts, [&Act::May(0, false), &Act::May(1, false), &Act::May(2, true), &Act::May(3, true), &Act::May(4, true), &Act::May(5, true)]);
+        assert_eq!(acts, [&Act::May(0, false), &Act::May(1, false), &Act::May(2, true), &Act::May(3, true), &Act::May(4, true), &Act::May(5, true), &Act::May(6, false)]);
         assert!(matches!(&parts[2], Part::Note(t) if t.starts_with("An application asks the first time it needs one of these.")));
         assert_eq!(row_labels(&parts[3]), ["Delete Weather"]);
         // touched, the microphone's switch asks for "allow"
@@ -4443,6 +4451,27 @@ mod tests {
         let mic = top + tops[1] + fp::t().caption.line + LABEL_GAP + rows[0].0.height(&menu.fonts, FULL) + rows[1].0.height(&menu.fonts, FULL) + 10.0;
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, mic), None);
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 300.0, mic), Some(Action::May("weather".into(), "mic", true)));
+        // The seventh row is reachable by scrolling and takes back exactly
+        // this application's model consent; on only lets it ask again.
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[6].0.trail, Trail::Switch(1.0));
+        let model_offset = tops[1] + fp::t().caption.line + LABEL_GAP
+            + rows[..6].iter().map(|(r,_)| r.height(&menu.fonts, FULL)).sum::<f32>() + 10.0;
+        let offset = (model_offset - 100.0).max(0.0);
+        menu.stack.last_mut().unwrap().1 = offset;
+        menu.list.set(offset);
+        let model_y = top + model_offset - menu.scroll();
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, model_y), None);
+        let changed = touch_at(&mut menu, &st, TOUCH_UP, 300.0, model_y);
+        assert_eq!(changed, Some(Action::May("weather".into(), "llm", false)));
+        let Some(Action::May(name, cap, allow)) = changed else { panic!("model permission action") };
+        assert_eq!(pages::may_command(&name, cap, allow), "consent-set weather llm deny");
+        let mut asking = st.clone();
+        asking.uses.as_mut().unwrap().may = pages::parse_uses("llm=ask");
+        let Part::Rows { rows: ask_rows, .. } = &page(Page::App, &asking)[1] else { panic!() };
+        assert_eq!(ask_rows[6].0.trail, Trail::Switch(0.0));
+        assert_eq!(ask_rows[6].1, Act::May(6, true));
+        assert_eq!(pages::may_command("weather", "llm", true), "consent-set weather llm ask");
         // until the system tells, nothing can be turned: every switch off, every row disabled
         let unknown = Status { uses: Some(super::pages::Uses { name: "weather".into(), may: None, all: Vec::new() }), ..st.clone() };
         let Part::Rows { rows, .. } = &page(Page::App, &unknown)[1] else { panic!() };

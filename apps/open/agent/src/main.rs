@@ -31,6 +31,7 @@ mod os_install;
 mod scan;
 mod publisher;
 mod secure;
+mod standalone;
 mod twin;
 mod voice;
 
@@ -252,6 +253,8 @@ struct OverlayInstall {
 }
 
 struct Agent {
+    phone: Option<Box<standalone::Phone>>,
+    change_route: bool,
     composer: faceplate::Composer,
     chat: chat::Chat,
     models: models::ModelPicker,
@@ -394,6 +397,7 @@ pub(crate) fn test_agent() -> Agent {
     let (speech, _) = mpsc::channel();
     let seed = [7; 32];
     Agent {
+        phone: None, change_route: false,
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
         models: models::ModelPicker::new(),
@@ -500,6 +504,7 @@ fn now_ms() -> u64 {
 }
 
 impl Agent {
+    fn shows_chat(&self) -> bool { self.phone.is_some() || self.paired() }
     fn paired(&self) -> bool {
         self.saved.peer.is_some()
     }
@@ -992,7 +997,7 @@ impl Agent {
     }
 
     fn read_auto_apps(&mut self) -> bool {
-        (self.sys_hook)("get fp.agentAutoApps").trim() != "off"
+        app_install_preference(&mut self.sys_hook)
     }
 
     /// Settings › Agent › Installing › Install apps when ready changed: tell the Mac live.
@@ -2475,9 +2480,14 @@ impl Agent {
 
     fn tap(&mut self, x: i32, y: i32, f:&violet::faceplate::Typography) {
         if self.sheet.is_some() { self.sheet_tap(f, x, y); return; }
-        if self.paired() { self.compose_tap(x,y,f); return; }
+        if self.shows_chat() { self.compose_tap(x,y,f); return; }
         let (lx, ly) = (x as f32 / violet::faceplate::SCALE, y as f32 / violet::faceplate::SCALE);
         match faceplate::pair_hit(self, f, lx, ly) {
+            Some(faceplate::Press::Close) if option_env!("VIOLET_CHATGPT_TRIAL")==Some("1") => {
+                self.stop_scan();
+                self.invitation=None;
+                self.change_route=true;
+            }
             Some(faceplate::Press::Close) => violet::home(),
             Some(faceplate::Press::Local) if !self.local_pending => self.pair_local(),
             Some(faceplate::Press::Foot) if !self.local_pending => {
@@ -2586,7 +2596,11 @@ fn speak_mac_replies_on() -> bool {
 
 /// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): on unless turned off.
 fn auto_apps_on() -> bool {
-    violet::sys("get fp.agentAutoApps").trim() != "off"
+    app_install_preference(violet::sys)
+}
+
+fn app_install_preference(mut sys: impl FnMut(&str) -> String) -> bool {
+    sys("get fp.agentAutoApps").trim() != "off"
 }
 
 /// The catalog survives reboot and includes packages and a final free-space row.
@@ -2765,9 +2779,14 @@ fn top_edge_prioritizes_live_voice_and_never_reports_a_build_percentage() {
 }
 
 fn main() {
+    let model_owner = match llm::Owner::acquire() {
+        Ok(owner) => owner,
+        Err(e) => { println!("agent: private model listener unavailable: {e}"); return; }
+    };
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
     let fonts = Fonts::load();
+    let saved = Saved::load();
     let typography = violet::faceplate::Typography::load();
     let (tx, rx) = mpsc::channel::<Msg>();
     {
@@ -2822,12 +2841,12 @@ fn main() {
         "off" => Vec::new(),
         s => vec![s.to_string()],
     };
-    let saved = Saved::load();
     let me = Identity::from_seed(saved.seed);
     println!("agent: key {} relay {relay}", &secure::hex(&me.public())[..16]);
     let status = violet::sys("status");
     let status = violet::fields(&status);
-    let mut a = Agent {
+    let create = |saved: Saved| Agent {
+        phone: None, change_route: false,
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
         models: models::ModelPicker::new(),
@@ -2843,10 +2862,10 @@ fn main() {
         speak_mac_replies: speak_mac_replies_on(),
         auto_apps: auto_apps_on(),
         speech_origin_mac: false,
-        me,
+        me: Identity::from_seed(saved.seed),
         saved,
         using: relay.clone(),
-        relay,
+        relay: relay.clone(),
         relay_set,
         invitation: None,
         scanning: None,
@@ -2859,7 +2878,7 @@ fn main() {
         direct_up: None,
         direct_next: None,
         direct_fails: 0,
-        stun,
+        stun: stun.clone(),
         generation: 0,
         link: None,
         room: [0; 16],
@@ -2899,7 +2918,7 @@ fn main() {
         llm: llm::Broker::default(),
         glass: glass::Broker::default(),
         built: None,
-        listening,
+        listening: listening.clone(),
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
         muted: true,
         home_session: false,
@@ -2911,9 +2930,9 @@ fn main() {
         pending_send: None,
         // Started behind Home at boot when paired, so not necessarily in front.
         focused: status.get("focused").map_or(true, |v| v == "1"),
-        speech: speech_tx,
+        speech: speech_tx.clone(),
         speaking: false,
-        tx,
+        tx: tx.clone(),
         shots: Default::default(),
         phone_epoch: Default::default(),
         dirty: true,
@@ -2923,6 +2942,19 @@ fn main() {
         silence: 0,
         since: Instant::now(),
     };
+    let mut a = create(saved.clone());
+    let enabled = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
+    let mut local = enabled.then(|| {
+        let mut view = Box::new(create(saved));
+        view.phone = Some(Box::new(standalone::Phone::new(view.paired())));
+        view.models.phone_menu();
+        view.refresh_phone();
+        view
+    });
+    if enabled { a.models.offer_phone(); }
+    // An old pairing is not a live connection. Prefer the owner's last route.
+    let mut on_phone = enabled && (!a.paired() || std::fs::read_to_string("/data/agent.route").as_deref().ok()!=Some("mac"));
+    if on_phone { a.focused=false; }
     if let Some(pairing) = a.saved.screenshot_pairing() {
         let (chat, lines) = chat::Chat::load(chat::PATH, &pairing);
         a.chat = chat;
@@ -2945,13 +2977,9 @@ fn main() {
     if a.paired() {
         a.builds = builds::Builds::resume(&violet::sys(&format!("get {}", violet::faceplate::building::KEY)));
     }
-    a.receive_handoff();
     let mut touch_start=None;
-    a.connect();
-    {
-        let (submit, cancel) = (a.tx.clone(), a.tx.clone());
-        llm::serve(move |r| submit.send(Msg::Llm(r)).is_ok(), move |id| { let _ = cancel.send(Msg::LlmCancel(id)); });
-    }
+    let mut server = None;
+    let mut active = None;
     {
         let (submit, cancel) = (a.tx.clone(), a.tx.clone());
         glass::serve(
@@ -2992,6 +3020,27 @@ fn main() {
     let mut wait = Duration::from_millis(20);
     let mut touched = false;
     loop {
+        if active != Some(on_phone) {
+            touch_start = None;
+            drop(server.take());
+            if let Some(view)=local.as_deref_mut(){view.phone.as_mut().unwrap().close();}
+            let paired = a.paired();
+            let view = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+            view.change_route = false;
+            view.dirty = true;
+            view.models.open = false;
+            if enabled { violet::sys(if on_phone { "set agent.mode text" } else { "set agent.mode mac" }); }
+            match standalone::Service::start(view, &model_owner) {
+                Ok(service) => server = Some(service),
+                Err(e) => { println!("agent: model service unavailable: {e}"); return; }
+            }
+            if on_phone { view.set_phone_paired(paired); view.phone_handoff(); }
+            else {
+                view.receive_handoff();
+                if view.link.is_none() && view.session.is_none() { view.connect(); }
+            }
+            active = Some(on_phone);
+        }
         let mut first = match rx.recv_timeout(wait) {
             Ok(m) => Some(m),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -3001,6 +3050,22 @@ fn main() {
         while let Some(msg) = first.take().or_else(|| if handled < 64 { rx.try_recv().ok() } else { None }) {
             handled += 1;
             match msg {
+                Msg::Ui(e) if on_phone => {
+                    let view = local.as_deref_mut().unwrap();
+                    if e.focus_gained() {
+                        violet::faceplate::refresh();
+                        agent_focus_gained(view);
+                        view.phone_handoff();
+                    } else if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
+                        #[cfg(feature = "phone-voice")]
+                        view.cancel_phone_mic();
+                        view.focused = false;
+                        view.let_go();
+                        touch_start = None;
+                    } else if view.focused && !view.phone_overlay_event(&e) {
+                        chat_input(view,&e,&typography,&mut touch_start,&mut touched);
+                    }
+                }
                 Msg::Ui(e) if e.focus_gained() => {
                     violet::faceplate::refresh();
                     // Home's compact voice surface and this full Agent screen share one
@@ -3018,22 +3083,8 @@ fn main() {
                     touch_start=None;
                     agent_focus_lost(&mut a);
                 }
-                Msg::Ui(e) if a.emoji_touch(&e) => { touched = true; touch_start = None; }
-                Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => { touched = true; touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, &typography); }
-                Msg::Ui(e) if e.kind == violet::device::TOUCH_MOVE => {
-                    touched = true;
-                    if touch_start.is_some_and(|(x,y): (i32,i32)|(x-e.x).abs().max((y-e.y).abs())>violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)){touch_start=None}
-                    a.touch_move(e.x, e.y, e.t_us);
-                }
-                Msg::Ui(e) if e.kind == violet::device::TOUCH_UP => {
-                    touched = true;
-                    // a touch the conversation took for a scroll presses nothing
-                    let taken = a.touch_up(e.t_us);
-                    if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)) && !taken {a.tap(e.x,e.y,&typography)}
-                }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
-                Msg::Ui(e) if a.paired() && a.composer.typing && violet::keyboard::from_event(&e).is_some() => a.typed_key(violet::keyboard::from_event(&e).unwrap()),
-                Msg::Ui(_) => {}
+                Msg::Ui(e) => chat_input(&mut a,&e,&typography,&mut touch_start,&mut touched),
                 Msg::Net(gen, e) if gen == a.generation => a.on_net(e),
                 Msg::Net(..) => {}
                 Msg::Direct(gen, e) if gen == a.direct_gen => a.on_direct(e),
@@ -3172,6 +3223,24 @@ fn main() {
             }
         }
         if a.composer.dictation.as_ref().is_some_and(|d|d.began.elapsed()>Duration::from_secs(95)){a.cancel_dictation();a.composer.message="Dictation timed out".into();a.dirty=true;}
+        if let Some(view) = local.as_deref_mut() {
+            if on_phone {
+                view.poll_phone();
+                view.tick_keys(Instant::now());
+            }
+            if (on_phone && view.change_route) || (!on_phone && a.change_route) {
+                let (from,to) = if on_phone { (&mut *view,&mut a) } else { (&mut a,&mut *view) };
+                from.change_route = false;
+                from.let_go();
+                to.focused = from.focused;
+                from.focused = false;
+                // Each route already owns its composer, attachments and chat.
+                // Changing routes must not move or overwrite an unsent draft.
+                on_phone = !on_phone;
+                let _ = std::fs::write("/data/agent.route", if on_phone { "phone" } else { "mac" });
+                continue;
+            }
+        }
         a.poll_chat_models(Instant::now());
         a.flush_pending_send();
         a.check_pending_mic_timeout(Instant::now());
@@ -3199,7 +3268,7 @@ fn main() {
         }
         if last_home_ipc.elapsed() >= Duration::from_millis(100) {
             last_home_ipc = Instant::now();
-            a.receive_send();
+            if !on_phone { a.receive_send(); }
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();
             if !cmd_s.is_empty() && cmd_s != last_cmd && !cmd_s.starts_with("error") {
@@ -3208,7 +3277,7 @@ fn main() {
                     if matches!(verb, "talk" | "mute" | "barge" | "end") {
                         voice_command_token = token.to_string();
                     }
-                    if a.handle_agent_cmd(verb) {
+                    if !on_phone && a.handle_agent_cmd(verb) {
                         while mic_rx.try_recv().is_ok() {}
                     }
                 }
@@ -3343,15 +3412,16 @@ fn main() {
         // while the relay was being reached, "agent: movement 537 frames in 16289 ms, gap avg
         // 30.4"; now only the parts that move are drawn and presented, the rest once: there,
         // and for the ring where the answer will stand while the agent thinks)
+        let a = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
         a.step_sheet();
         let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
-        let motion = faceplate::motion(&a);
+        let motion = if a.phone_settings() {faceplate::Motion::Still} else {faceplate::motion(&a)};
         let moving = a.focused && (opening || motion != faceplate::Motion::Still);
         if a.focused && (opening || motion == faceplate::Motion::Whole) {
             a.dirty = true;
         }
         // the live grain of the orange key steps on eight times a second
-        if a.focused && a.paired() && a.composer.grain_due() {
+        if a.focused && !a.phone_settings() && a.shows_chat() && a.composer.grain_due() {
             a.dirty = true;
         }
         // a notice goes when its time is up and it is back in the island
@@ -3370,7 +3440,7 @@ fn main() {
                 last_draw = Instant::now();
                 // only the parts that move, over the last whole frame the surface still holds;
                 // the screen whole when there is news (or the parts cannot be drawn alone)
-                let parts = if draw == Draw::Parts { faceplate::parts(&a, &mut c, &typography, last_draw) } else { None };
+                let parts = if draw == Draw::Parts && !a.phone_overlay() { faceplate::parts(&a, &mut c, &typography, last_draw) } else { None };
                 match parts {
                     Some(rects) => {
                         for r in rects {
@@ -3379,8 +3449,10 @@ fn main() {
                     }
                     None => {
                         a.dirty = false;
-                        faceplate::frame(&a, &mut c, &typography, &fonts);
+                        if !a.phone_settings() { faceplate::frame(&a, &mut c, &typography, &fonts); }
+                        a.draw_phone_overlay(&mut c,&fonts);
                         screen.show_all(&c);
+                        if a.phone.is_some() { standalone::timing::submitted(); }
                     }
                 }
                 // still moving: the next frame of the grid is asked for at once, not after the
@@ -3434,6 +3506,27 @@ fn frame_wanted(moving: bool, since: Duration) -> bool {
     moving || since >= NEWS_EVERY
 }
 
+fn chat_input(a:&mut Agent,e:&violet::Event,typography:&violet::faceplate::Typography,touch_start:&mut Option<(i32,i32)>,touched:&mut bool) {
+    match e {
+                _ if a.emoji_touch(e) => { *touched = true; *touch_start = None; }
+                _ if e.kind == violet::device::TOUCH_DOWN => { *touched = true; *touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, typography); }
+                _ if e.kind == violet::device::TOUCH_MOVE => {
+                    *touched = true;
+                    if touch_start.is_some_and(|(x,y): (i32,i32)|(x-e.x).abs().max((y-e.y).abs())>violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)){*touch_start=None}
+                    a.touch_move(e.x, e.y, e.t_us);
+                }
+                _ if e.kind == violet::device::TOUCH_UP => {
+                    *touched = true;
+                    // a touch the conversation took for a scroll presses nothing
+                    #[cfg(feature = "phone-voice")]
+                    a.release_phone_mic();
+                    let taken = a.touch_up(e.t_us);
+                    if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)) && !taken {a.tap(e.x,e.y,typography)}
+                }
+        _ if a.shows_chat() && a.composer.typing => if let Some(key)=violet::keyboard::from_event(e){a.typed_key(key)},
+        _ => {}
+    }
+}
 fn agent_focus_gained(a: &mut Agent) {
     a.focused = true;
     a.dirty = true;

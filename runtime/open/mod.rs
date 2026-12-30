@@ -72,6 +72,7 @@ pub mod names;
 #[cfg_attr(target_arch = "aarch64", path = "netlink.rs")]
 pub mod net;
 pub mod loopback;
+pub mod seqpacket;
 pub mod sockaddr;
 pub mod slots;
 pub mod small;
@@ -227,7 +228,10 @@ pub enum Wait {
     Read { fd: i32, buf: vma::Va, len: u32 },
     /// recvfrom/recvmsg: a read whose source address goes to `name`
     /// (`name_len`: the address of its length).
-    RecvFrom { fd: i32, buf: vma::Va, len: u32, name: vma::Va, name_len: vma::Va },
+    RecvFrom { fd: i32, buf: vma::Va, len: u32, name: vma::Va, name_len: vma::Va, flags: u32 },
+    /// A record operation retries whole, never one vector at a time.
+    PacketVectors { fd: i32, carrier: alloc::rc::Weak<RefCell<device::OpenFile>>, vectors: vma::Va, count: u32, send: bool },
+    PacketMessage { fd: i32, carrier: alloc::rc::Weak<RefCell<device::OpenFile>>, msg: vma::Va, flags: u32, send: bool },
     /// recvmsg: run again whole when bytes come, so the descriptors queued
     /// with them and msg_controllen are answered too (sockets.rs `message_call`).
     RecvMsg { fd: i32, msg: vma::Va, flags: u32 },
@@ -335,6 +339,8 @@ pub struct TxStat {
 }
 
 pub struct Thread {
+    #[cfg(all(fogona_board, target_arch = "aarch64"))]
+    voice_core: Option<u32>,
     pub tid: u32,
     pub tcb: u32,
     pub reply: Option<u32>,
@@ -1398,6 +1404,8 @@ impl Runtime {
             let stub = app.space.stub(k, &mut self.pool, slot, target).and_then(|s| u32::try_from(s).ok()).ok_or(-12)?;
             (regs.pc, regs.cpsr) = (stub, 0x10);
             let t = &mut app.threads[s];
+            #[cfg(all(fogona_board, target_arch = "aarch64"))]
+            { t.voice_core = None; }
             (t.tid, t.wait, t.deadline, t.saved, t.clear_tid, t.alive) = (tid, None, None, [0; 9], 0, true);
             t.sig = signal::Thread::new(0);
             sys::tcb_write(tcb, true, &regs)?;
@@ -1424,6 +1432,8 @@ impl Runtime {
         regs.pc = stub;
         regs.cpsr = 0x10;
         app.threads.push(Thread {
+            #[cfg(all(fogona_board, target_arch = "aarch64"))]
+            voice_core: None,
             tid,
             tcb,
             reply: None,
@@ -1461,6 +1471,8 @@ impl Runtime {
                 sys::tcb_schedule(tcb, 0, 0, tier)?;
             }
             let t = &mut app.threads[s];
+            #[cfg(all(fogona_board, target_arch = "aarch64"))]
+            { t.voice_core = None; }
             (t.tid, t.wait, t.deadline, t.saved, t.clear_tid, t.alive) = (tid, None, None, [0; 9], 0, true);
             t.sig = signal::Thread::new(0);
             tcb
@@ -1471,6 +1483,8 @@ impl Runtime {
                 sys::tcb_schedule(tcb, 0, 0, tier)?;
             }
             app.threads.push(Thread {
+                #[cfg(all(fogona_board, target_arch = "aarch64"))]
+                voice_core: None,
                 tid,
                 tcb,
                 reply: None,
@@ -1989,7 +2003,7 @@ impl Runtime {
                 let result = match wait {
                     Wait::Futex { .. } => syscall::ETIMEDOUT,
                     Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,
-                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } | Wait::SendMsg { .. } => syscall::EAGAIN,
+                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::PacketVectors { .. } | Wait::PacketMessage { .. } | Wait::Audio { .. } | Wait::Send { .. } | Wait::SendMsg { .. } => syscall::EAGAIN,
                     Wait::Accept { .. } => syscall::EAGAIN,
                     Wait::Connect { .. } => -110,
                     Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
@@ -2038,7 +2052,7 @@ impl Runtime {
             Wait::Futex { .. } | Wait::Sleep | Wait::Signal | Wait::Frozen => true,
             #[cfg(fogona_vulkan)]
             Wait::GpuDraw { .. } | Wait::GpuTurn { .. } => true,
-            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
+            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::PacketVectors { fd: f, .. } | Wait::PacketMessage { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
             Wait::SendMsg { fd: f, carrier, .. } => match self.matching_carrier(index, *f, carrier) {
                 Some(file) => file_keys(&file, &mut out),
                 None => return None,
@@ -2741,7 +2755,7 @@ impl Runtime {
         // Network time (timesync.rs).
         // Each request draws its own 64 bits; none if the generator is unseeded.
         let entropy = &mut self.entropy;
-        timesync::tick(&mut self.net, t0, &mut || {
+        timesync::tick(&mut self.net, t0, self.wifi.linked(), &mut || {
             let mut b = [0u8; 8];
             entropy.fill(&mut b).then(|| u64::from_le_bytes(b))
         });
@@ -2779,8 +2793,11 @@ impl Runtime {
             let t2 = sys::now_ns();
             self.stats.step(1, t2.wrapping_sub(t1));
             // Runtime answers 0 while the phone sleeps: the screen is off, so lock.
+            // Once: Display is told again by `ui_tick` ten times a second.
             if focus.op == OK && focus.value == 0 {
-                trusted_ui::screen_off();
+                if !trusted_ui::asleep() {
+                    trusted_ui::screen_off();
+                }
             } else if focus.op == OK && !self.power.asleep {
                 trusted_ui::screen_on();
             }
@@ -2883,7 +2900,12 @@ impl Runtime {
             let (old, new) = (self.tier_with(before, i), self.tier_with(front, i));
             let Some(app) = self.apps[i].as_ref().filter(|_| old != new) else { continue };
             for (k, t) in app.threads.iter().enumerate().filter(|(_, t)| t.alive && (t.sc != 0 || !sys::mcs())) {
-                let _ = sys::tcb_schedule(t.tcb, t.sc, 0, sys::tier_thread(new, k));
+                let tier = sys::tier_thread(new, k);
+                #[cfg(all(fogona_board, target_arch = "aarch64"))]
+                let tier = if front == Some(i) && app.path == "/apps/agent" {
+                    sys::Tier { core: t.voice_core.unwrap_or(tier.core), ..tier }
+                } else { tier };
+                let _ = sys::tcb_schedule(t.tcb, t.sc, 0, tier);
             }
         }
         self.tiered = front;
@@ -2930,7 +2952,10 @@ impl Runtime {
         if btlink::streaming() {
             return 4_000_000;
         }
-        if !busy {
+        // The screen off: nobody touches it and Runtime's answer is known
+        // (0 until `screen_on`), so the idle rate; the power key keeps its
+        // own (`next_wake`).
+        if !busy || self.power.asleep {
             return 50_000_000;
         }
         if self.ring.live() {
@@ -3388,6 +3413,9 @@ impl Runtime {
         let busy = self.focused || self.apps.iter().any(|a| a.is_some());
         let mut wake = self.last_poll + self.poll_interval(busy);
         wake = wake.min(self.last_sentinel + 100_000_000);
+        if self.power.asleep {
+            wake = wake.min(self.key_wake(now)); // the press that turns the screen on
+        }
         if let Some(b) = self.frames.bench {
             wake = wake.min(b.next_ns);
         }
@@ -3440,8 +3468,9 @@ impl Runtime {
         }
         // Deadlines from the wait set, and the waits looked at every pass
         // (waitset.rs): never a walk over every thread.
+        let dozes = self.dozes(now);
         if let Some(d) = self.waits.next_deadline() {
-            wake = wake.min(d);
+            wake = wake.min(if dozes { waitset::doze(d) } else { d });
         }
         if self.waits.pending() {
             wake = now; // touches from this pass: look again before sleeping
@@ -3454,7 +3483,7 @@ impl Runtime {
                 Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
                 Wait::Yield => wake = now,
                 w if !polled(app, w) => {}
-                _ => wake = wake.min(now + 2_000_000),
+                _ => wake = wake.min(if dozes { waitset::doze(now + 1) } else { now + 2_000_000 }),
             }
         }
         if let Some(t) = self.signal_wake(now) {
@@ -3496,6 +3525,7 @@ fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
     match &b.kind {
         Pipe { buffer, .. } => out.push(Rc::as_ptr(buffer) as *const u8 as usize as u64),
         Tcp { slot: None, lo: Some(loopback::Lo::Conn(e)), .. } => out.push(e.key()),
+        Seqpacket(e) => out.push(e.key()),
         EventFd { .. } | Epoll { .. } | File { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
             out.push(Rc::as_ptr(f) as *const u8 as usize as u64)
         }
@@ -3557,7 +3587,8 @@ impl Runtime {
                 // A connection offered or bytes sent to it lately (sockets.rs), so a server's clients do not hang.
                 ref k => self.socket_wakes(k, now),
             });
-        lifecycle::Facts { front: self.foreground == Some(i), home: self.home == Some(i) || self.is_top(i), reason, shield: app.frozen.is_some(), left_ns }
+        let front = lifecycle::in_front(self.foreground == Some(i), self.power.asleep);
+        lifecycle::Facts { front, home: self.home == Some(i) || self.is_top(i), reason, shield: app.frozen.is_some(), left_ns }
     }
 
     /// Its own facts, or for a child process those it takes from the app
@@ -3725,7 +3756,8 @@ impl Runtime {
     /// is nearly gone.
     fn lifecycle_tick(&mut self, now: u64) {
         use lifecycle::{Pressure, State};
-        if let Some(f) = self.foreground {
+        // (Not while the screen is off: lifecycle.rs `in_front`.)
+        if let Some(f) = self.foreground.filter(|_| lifecycle::in_front(true, self.power.asleep)) {
             match self.apps[f].as_ref().map(|a| a.life.state) {
                 Some(State::Frozen) => self.unpark(f, State::Foreground),
                 Some(s) if s != State::Foreground => self.apps[f].as_mut().unwrap().life.state = State::Foreground,

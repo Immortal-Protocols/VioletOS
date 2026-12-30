@@ -26,6 +26,16 @@
 
 use alloc::vec::Vec;
 
+/// While the phone dozes (power.rs `dozes`) the loop looks after its apps' timeouts and
+/// sockets this often, all of them on one pass.
+const DOZE_NS: u64 = 20_000_000;
+
+/// When a dozing phone gets round to what is due at `due`: the next of the
+/// moments all of them share, at most `DOZE_NS` late and never early.
+pub fn doze(due: u64) -> u64 {
+    due.div_ceil(DOZE_NS).saturating_mul(DOZE_NS)
+}
+
 /// An object a wait depends on: an address that identifies it.
 pub type Key = u64;
 /// A thread: (app, slot).

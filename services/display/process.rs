@@ -338,6 +338,8 @@ struct Board {
     lit: u32,
     /// (9 Dec) What the last backlight command came to on the G Play (`fg_dcs_brightness`).
     lit_dsi: u32,
+    /// The panel's last display-on or display-off (`fg_dcs_panel`; bit 0: on).
+    lit_panel: u32,
     /// QEMU: the host armed the frame doorbell this boot (`bell_probe`).
     #[cfg(frame_doorbell)]
     bell: bool,
@@ -388,10 +390,51 @@ fn fg_dcs_brightness(percent: u32) -> u32 {
     // 0x39), then bit 7 the last packet and bit 6 a long one; the payload; 0xff to the word
     let w0 = 3 | (0x39 << 16) | (0xc0 << 24);
     let w1 = 0x51 | ((lvl >> 8) & 0xff) << 8 | (lvl & 0xff) << 16 | 0xff << 24;
+    lvl & 0xfff | fg_dcs_send(&[w0, w1])
+}
+/// DCS 0x29 (display on) or 0x28 (display off): the panel drives its pixels, or not. Never sleep-in
+/// (0x10): these panels' chip is the touch controller too, and its firmware, which the loader puts in its
+/// memory at the start (targets/moto-g-play-2024/touch.rs), is not known to outlive the chip's sleep.
+#[cfg(fogona_board)]
+fn fg_dcs_panel(on: bool) -> u32 {
+    // a DCS short write without a parameter (0x05): one word, with bit 7 of its last byte the last packet
+    fg_dcs_send(&[if on { 0x29 } else { 0x28 } | 0x05 << 16 | 0x80 << 24])
+}
+#[cfg(not(fogona_board))]
+fn fg_dcs_panel(_on: bool) -> u32 {
+    0
+}
+/// The DSI timing engine, and with it the reading of the screen from memory: on, or off at the end
+/// of the frame it is in. Off it keeps its set-up. Waits for the first or the last frame, 40 ms at
+/// most; whether the frame count then moves as asked.
+fn fg_scan(on: bool) -> bool {
+    let ticks = || unsafe { ticks() };
+    let limit = 40 * unsafe { ticks_per_ms }.max(1);
+    let frames = || mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
+    let (start, mut last) = (ticks(), frames());
+    mdss_w32(FG_INTF_1 + INTF_TIMING_EN, on as u32);
+    let mut moved = 0;
+    while ticks().wrapping_sub(start) < limit {
+        let now = frames();
+        if now != last {
+            last = now;
+            moved += 1;
+            if on && moved == 2 {
+                return true;
+            }
+        }
+        core::hint::spin_loop();
+    }
+    !on && moved <= 1
+}
+/// The words of a command packet, sent once: `fg_dcs_brightness`'s bits 12 on.
+#[cfg(fogona_board)]
+fn fg_dcs_send(words: &[u32]) -> u32 {
     let packet = SCANOUT + FG_DSI_PACKET_OFF;
     unsafe {
-        (packet as *mut u32).write_volatile(w0);
-        ((packet + 4) as *mut u32).write_volatile(w1);
+        for (i, w) in words.iter().enumerate() {
+            ((packet + 4 * i) as *mut u32).write_volatile(*w);
+        }
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!("dsb sy");
     }
@@ -408,7 +451,7 @@ fn fg_dcs_brightness(percent: u32) -> u32 {
     // from memory, at high speed
     mdss_w32(FG_DSI0 + FG_DSI_CMD_DMA_CTRL, (dma & !(1 << 26)) | (1 << 28));
     mdss_w32(FG_DSI0 + FG_DSI_DMA_BASE, FG_SCANOUT_PA[0] + FG_DSI_PACKET_OFF as u32);
-    mdss_w32(FG_DSI0 + FG_DSI_DMA_LEN, 8);
+    mdss_w32(FG_DSI0 + FG_DSI_DMA_LEN, 4 * words.len() as u32);
     mdss_w32(FG_DSI0 + FG_DSI_TRIG_DMA, 1);
     // done within two frames, or given up
     let mut done = false;
@@ -426,7 +469,7 @@ fn fg_dcs_brightness(percent: u32) -> u32 {
     mdss_w32(FG_DSI0 + FG_DSI_CMD_DMA_CTRL, dma);
     mdss_w32(FG_DSI0 + FG_DSI_TRIG_CTRL, trig);
     mdss_w32(FG_DSI0 + FG_DSI_CTRL, ctrl);
-    lvl & 0xfff | 1 << 12 | (done as u32) << 13 | (ack & 0xffff) << 16
+    1 << 12 | (done as u32) << 13 | (ack & 0xffff) << 16
 }
 #[cfg(not(fogona_board))]
 fn fg_dcs_brightness(_percent: u32) -> u32 {
@@ -822,6 +865,10 @@ impl Board {
         let ver = mdss_r32(FG_MDSS_HW);
         let active = mdss_r32(FG_CTL_0 + CTL_INTF_ACTIVE);
         let master = mdss_r32(FG_CTL_0 + CTL_INTF_MASTER);
+        // A Display that went down with the screen off left the engine stopped, set up as it was.
+        if ver != 0 && ver != 0xffff_ffff && active & master & CTL_INTF1_BIT != 0 && mdss_r32(FG_INTF_1 + INTF_TIMING_EN) & 1 == 0 {
+            fg_scan(true);
+        }
         let timing_en = mdss_r32(FG_INTF_1 + INTF_TIMING_EN);
         if ver == 0 || ver == 0xffff_ffff || (active & CTL_INTF1_BIT) == 0 || (master & CTL_INTF1_BIT) == 0 || (timing_en & 1) == 0 {
             return;
@@ -1036,6 +1083,8 @@ impl Board {
         put(443, self.lit);
         // Word 444: the G Play's last backlight command: its level, done, the panel's ack/error.
         put(444, self.lit_dsi);
+        // Word 450: the same of its last display-on (bit 0) or display-off.
+        put(450, self.lit_panel);
         // Words 445-447: what the beam did to writes (display.rs BEAM_NONE, BEAM_LATE, BEAM_FORCED)
         {
             use core::sync::atomic::Ordering::Relaxed;
@@ -1473,6 +1522,20 @@ impl Hardware for Board {
         // Delivered before and held masked by the kernel: the next one may come.
         if on && self.frame_masked && self.frame_strays < 16 {
             self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
+        }
+    }
+    fn set_panel(&mut self, on: bool) {
+        if cfg!(fogona_board) {
+            // The panel is told while the engine runs (its command goes between two frames), so
+            // the scan stops after it is off and starts before it is on.
+            let lit = if on {
+                let ran = mdss_r32(FG_INTF_1 + INTF_TIMING_EN) & 1 != 0 || fg_scan(true);
+                fg_dcs_panel(true) | (ran as u32) << 1
+            } else {
+                let sent = fg_dcs_panel(false);
+                sent | (fg_scan(false) as u32) << 1
+            };
+            self.lit_panel = lit | on as u32;
         }
     }
     fn set_brightness(&mut self, percent: u8) {
@@ -2125,6 +2188,7 @@ pub fn run() -> ! {
         fg_boot_layer0: (1 << 24) | (2 << 0),
         lit: 0,
         lit_dsi: 0,
+        lit_panel: 0,
         shm: shm_touch::ShmTouch::new(),
         #[cfg(frame_doorbell)]
         bell: false,
@@ -2132,6 +2196,8 @@ pub fn run() -> ! {
     #[cfg(frame_doorbell)]
     board.bell_probe();
     board.probe();
+    // A Display that starts again may find the panel as the one before left it: off.
+    display::Hardware::set_panel(&mut board, true);
     // Nothing over the cable until Display has said so itself.
     board.usb_access(0);
     let boot_now = board.now_ns();

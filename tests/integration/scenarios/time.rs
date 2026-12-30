@@ -160,3 +160,20 @@ fn an_unplugged_link_leaves_the_clock_alone_and_it_recovers() {
     run(&mut client, &mut link, 600, true);
     assert!(client.wall.synced && error_ns(&client) < 50_000_000);
 }
+
+#[test]
+fn joining_wifi_retries_an_unsynced_clock_after_lte_failures() {
+    crate::kernel::reset();
+    let mut client = Client::new(BUILD);
+    let mut dead = servers([None; 3]);
+    assert_eq!(run(&mut client, &mut dead, 145, true), 2);
+    assert!(!client.wall.synced);
+    let mut wifi = servers([Some(0); 3]);
+    client.wifi_joined(clock::now_ns());
+    assert_eq!(run(&mut client, &mut wifi, 25, true), 0);
+    assert!(wifi.sent.is_empty(), "joining must preserve the one-minute rate limit");
+    assert_eq!(run(&mut client, &mut wifi, 30, true), 1);
+    assert!(client.wall.synced);
+    client.wifi_joined(clock::now_ns());
+    assert_eq!(run(&mut client, &mut wifi, 120, true), 0);
+}

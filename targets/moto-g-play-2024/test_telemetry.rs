@@ -28,8 +28,30 @@ fn the_words_are_who_they_are_said_to_be() {
     unsafe { battery(p.as_mut_ptr(), [1, 2, 3, 4]); keys(p.as_mut_ptr(), Some(1), Some(0)); }
     for (i, v) in p.iter().enumerate() { assert_eq!(*v != 7, [0, 1, 2, 3, 4, SAMPLES].contains(&i), "word {i}"); }
     let c = include_str!("fogona_supervisor.h");
-    assert!(c.contains(&format!("#define FG_POWER_SAMPLES {SAMPLES}u")));
+    for (name, word) in [("SAMPLES", SAMPLES), ("MAH", MAH), ("ON_BATTERY", ON_BATTERY), ("ON_BATTERY_LEFT", ON_BATTERY_LEFT)] {
+        assert!(c.contains(&format!("#define FG_POWER_{name} {word}u\n")), "{name}");
+    }
     assert!(c.contains(".battery_seq = fg_power_sample ? fg_power_sample[FG_POWER_SAMPLES]"));
     for used in 5..=16 { assert!(used != SAMPLES); }
     assert!(!c.contains(&format!("fg_power_sample[{SAMPLES}]")));
+}
+/// The phone rests with the screen off and no wake lock, and the supervisor
+/// reads the word Power writes (cpu_rest.h).
+#[test]
+fn the_rest_word_follows_the_screen_and_the_locks() {
+    assert!(rests(false, 0));
+    assert!(!rests(true, 0), "the screen is on");
+    assert!(!rests(false, 1), "something plays or downloads behind a wake lock");
+    let mut p = [7u32; 64];
+    unsafe { rest(p.as_mut_ptr(), true) };
+    assert_eq!(p[REST], 1);
+    unsafe { battery(p.as_mut_ptr(), [1, 2, 3, 4]); keys(p.as_mut_ptr(), Some(1), Some(0)); }
+    assert_eq!(p[REST], 1, "the other writers leave it");
+    unsafe { rest(p.as_mut_ptr(), false) };
+    assert_eq!(p[REST], 0);
+    for (i, v) in p.iter().enumerate() { assert_eq!(*v != 7, [0, 1, 2, 3, 4, SAMPLES, REST].contains(&i), "word {i}"); }
+    assert!(include_str!("cpu_rest.h").contains(&format!("enum {{ FG_POWER_REST = {REST} }};")));
+    let c = include_str!("fogona_supervisor.h");
+    assert!(c.contains("fg_power_sample[FG_POWER_REST] == 1u"));
+    assert!(!c.contains(&format!("fg_power_sample[{REST}]")), "no other use of the word");
 }

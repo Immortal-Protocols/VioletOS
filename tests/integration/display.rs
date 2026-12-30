@@ -68,9 +68,14 @@ pub struct Board {
     window: Vec<u8>,
     /// What Display last told the USB worker (its status page's word 451).
     pub usb_word: u32,
+    /// The panel driven or not (`set_panel`), and whether the screen was black when it was told.
+    pub panel: Vec<(bool, bool)>,
 }
 
 impl Hardware for Board {
+    fn set_panel(&mut self, on: bool) {
+        self.panel.push((on, self.screen[..720 * 1600].iter().all(|&p| p & 0x00ff_ffff == 0)));
+    }
     fn classic_row(&mut self, _client: u32, _y: usize, out: &mut [u32; CLASSIC_W]) {
         out.fill(0);
     }
@@ -225,6 +230,7 @@ pub fn start() {
         ring_live: false,
         window: vec![0; 4096],
         usb_word: 0,
+        panel: Vec::new(),
     };
     DISPLAY.with(|d| *d.borrow_mut() = Some((server::Display::new(), board)));
     crate::kernel::ipc::serve(SLOT_DISPLAY, |m| with(|d, b| d.call(b, server::OPEN, m)));

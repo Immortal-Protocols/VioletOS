@@ -12,7 +12,13 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+#[path = "llm_owner.rs"]
+mod owner;
+pub(crate) use owner::{writer_guard, Owner, StartupRecovery, WriterGuard};
+#[cfg(test)]
+pub(crate) use owner::{test_owner, startup_fixture};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -171,7 +177,21 @@ pub fn chunks(id: u32, index: u8, data: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// Read one app's request from its connection (after the runtime's line).
+struct RequestReader<'a> { stream: &'a mut TcpStream, until: Instant }
+impl Read for RequestReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(io::Error::new(io::ErrorKind::TimedOut, "app request timed out")); }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(out)
+    }
+}
 fn read_request(s: &mut TcpStream) -> Result<(String, Value, Vec<Image>), Value> {
+    let until = Instant::now() + TIMEOUT;
+    let result = read_request_from(&mut RequestReader { stream: s, until });
+    if result.is_err() && Instant::now() >= until { Err(error("timeout", "The app request timed out.")) } else { result }
+}
+fn read_request_from(s: &mut impl Read) -> Result<(String, Value, Vec<Image>), Value> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while line.last() != Some(&b'\n') {
@@ -268,7 +288,7 @@ fn relay_answers(s: &mut TcpStream, answers: &Receiver<Value>, id: &Receiver<u32
                         cancel(id);
                     }
                     if gave_up {
-                        send(s, &error("timeout", "The Mac did not answer in time."));
+                        send(s, &error("timeout", "The model did not answer in time."));
                     }
                     return;
                 }
@@ -277,21 +297,79 @@ fn relay_answers(s: &mut TcpStream, answers: &Receiver<Value>, id: &Receiver<u32
     }
 }
 
-/// Listen for apps on PORT; each request goes to `submit`, each cancel to `cancel`.
-pub fn serve(submit: impl Fn(Request) -> bool + Send + Sync + Clone + 'static, cancel: impl Fn(u32) + Send + Sync + Clone + 'static) {
-    std::thread::spawn(move || {
-        let listener = match TcpListener::bind(("127.0.0.1", PORT)) {
-            Ok(l) => l,
-            Err(e) => {
-                println!("agent: apps cannot reach the model: port {PORT}: {e}");
-                return;
-            }
-        };
-        for s in listener.incoming().flatten() {
-            let (submit, cancel) = (submit.clone(), cancel.clone());
-            std::thread::spawn(move || connection(s, submit, cancel));
+/// One mode's accept loop. The Owner stays bound across UI modes; accepted
+/// workers retain its lease until they finish, and stopping wakes their reads.
+pub struct Server {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    clients: Arc<Mutex<HashMap<u64, TcpStream>>>,
+    owner: WriterGuard,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        if let Ok(mut clients) = self.clients.lock() {
+            for (_, stream) in clients.drain() { let _ = stream.shutdown(Shutdown::Both); }
         }
-    });
+        self.owner.lease.serving.store(false, Ordering::Release);
+    }
+}
+struct Client {
+    id: u64,
+    clients: Arc<Mutex<HashMap<u64, TcpStream>>>,
+    _owner: WriterGuard,
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Ok(mut clients) = self.clients.lock() { clients.remove(&self.id); }
+    }
+}
+/// Serve one mode using the already acquired process listener. A second mode
+/// cannot accept until the previous Server has stopped and joined its loop.
+pub fn serve(
+    owner: &Owner,
+    submit: impl Fn(Request) -> bool + Send + Sync + Clone + 'static,
+    cancel: impl Fn(u32) + Send + Sync + Clone + 'static,
+) -> io::Result<Server> {
+    if owner.lease.serving.swap(true, Ordering::AcqRel) {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, "The Agent model listener is already serving."));
+    }
+    let setup = (|| {
+        let listener = owner.lease.listener.try_clone()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let clients = Arc::new(Mutex::new(HashMap::new()));
+        let (stopped, active, worker) = (stop.clone(), clients.clone(), owner.worker());
+        let thread = std::thread::Builder::new().name("agent-model-listener".into()).spawn(move || {
+            let mut next = 0u64;
+            while !stopped.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stopped.load(Ordering::Acquire) { let _ = stream.shutdown(Shutdown::Both); break; }
+                        // Some hosts inherit the listener's nonblocking flag.
+                        // Request reads use their own lifetime and are woken on stop.
+                        if stream.set_nonblocking(false).is_err() || stream.set_write_timeout(Some(TIMEOUT)).is_err() { continue; }
+                        let Ok(held) = stream.try_clone() else { continue };
+                        next = next.wrapping_add(1);
+                        let id = next;
+                        if let Ok(mut clients) = active.lock() { clients.insert(id, held); } else { break; }
+                        let registered = Client { id, clients: active.clone(), _owner: worker.clone() };
+                        let (submit, cancel) = (submit.clone(), cancel.clone());
+                        let _ = std::thread::Builder::new().name("agent-model-request".into()).spawn(move || {
+                            let _registered = registered;
+                            connection(stream, submit, cancel);
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        })?;
+        Ok(Server { stop, thread: Some(thread), clients, owner: owner.worker() })
+    })();
+    if setup.is_err() { owner.lease.serving.store(false, Ordering::Release); }
+    setup
 }
 
 /// The main loop's side: requests in flight, by the id the Mac knows them by.
@@ -459,4 +537,31 @@ mod tests {
         b.fail_all("offline", "gone");
         assert!(!b.busy());
     }
+    #[test]
+    fn one_listener_is_retained_across_mode_servers_and_closes_waiting_reads() {
+        let owner = owner::local_test_owner();
+        let address = owner.lease.listener.local_addr().unwrap();
+        let server = serve(&owner, |_| false, |_| {}).unwrap();
+        assert!(serve(&owner, |_| false, |_| {}).is_err(), "two modes cannot accept concurrently");
+        let mut waiting = TcpStream::connect(address).unwrap();
+        waiting.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        while server.clients.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(server.clients.lock().unwrap().len(), 1);
+        drop(server);
+        assert_eq!(waiting.read(&mut [0; 1]).unwrap(), 0, "mode exit wakes a waiting connection");
+        assert!(std::net::TcpListener::bind(address).is_err(), "the owner remains bound between modes");
+        let next = serve(&owner, |_| false, |_| {}).unwrap();
+        drop(next);
+        drop(owner);
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            if std::net::TcpListener::bind(address).is_ok() { break; }
+            assert!(Instant::now() < until, "a stopped server retained its owner");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
 }

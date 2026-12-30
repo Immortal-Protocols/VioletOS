@@ -306,6 +306,10 @@ pub fn usb_access() -> bool {
 pub fn note_word(w: u32) {
     st().word = w;
 }
+/// Whether Display has been told the screen is off (`screen_off`).
+pub fn asleep() -> bool {
+    st().asleep
+}
 /// The screen went off: Display locks, if there is a passcode.
 pub fn screen_off() {
     let s = st();
@@ -969,7 +973,8 @@ impl Runtime {
         // back-off count, its taps' arming); and otherwise when anything the
         // band shows changed, or every 100 ms (the idle lock) / 33 ms (voice glow).
         let due = s.config_changed || s.word & (ST_CHECKING | ST_EVENTS) != 0
-            || covers()
+            // (not with the screen off: nothing of Display's shows, and no touch reaches it)
+            || (covers() && !s.asleep)
             || told != s.told
             || now.wrapping_sub(s.synced_ns) >= sync_period;
         if due {

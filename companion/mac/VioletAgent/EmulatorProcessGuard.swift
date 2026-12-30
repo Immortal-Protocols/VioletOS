@@ -81,12 +81,6 @@ final class EmulatorProcessGuard {
         releaseInstanceLock()
     }
 
-    var holdsInstanceLock: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return lockFD >= 0
-    }
-
     /// Acquire a non-blocking exclusive `flock` on `<support>/emulator/instance.lock` with `FD_CLOEXEC`.
     /// Returns `false` if another live Violet Agent owns this support directory.
     @discardableResult

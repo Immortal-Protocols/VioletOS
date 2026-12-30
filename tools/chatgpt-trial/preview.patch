@@ -1,0 +1,66 @@
+--- a/system/supervisor/supervisor.c
++++ b/system/supervisor/supervisor.c
+@@ -230,7 +230,7 @@
+ // 0xc2000000, targets/moto-g-play-2024/board.dts). OPEN_BITS, the Open
+ // Runtime's own: 2^14 (pages.rs RUNTIME_CNODE_BITS), no pool page in it.
+ #if defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA)
+-enum { PROCMGR_BITS = 18 };
++enum { PROCMGR_BITS = 19 };
+ #elif !VM_AARCH64
+ enum { PROCMGR_BITS = 17 };
+ #elif defined(VIOLET_MOTO)
+@@ -1970,6 +1970,7 @@
+                         seL4_CanRead));
+ #endif
+   give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
++  give_pm(PM_SLOT_POOL + 2, device_untyped(0x80000000, 29));
+ #endif
+ #else
+   // The loader leaves "OPEN" at 0x43ffffec after staging the image at
+--- a/runtime/open/pages.rs
++++ b/runtime/open/pages.rs
+@@ -24,13 +24,13 @@
+ /// found reserved on a unit arrives as an empty slot, and its pages are left
+ /// out. Fogona's are the 6 pieces of targets/moto-g-play-2024/fogona_supervisor.h
+ /// (`fg_pool`).
+-pub const BOARD_CNODE_BITS: [u32; 4] = [18, 17, 20, 20];
++pub const BOARD_CNODE_BITS: [u32; 4] = [19, 17, 20, 20];
+ pub const BOARD_POOL_BITS_MOTO64: &[u32] =
+     &[27, 27, 28, 28, 25, 28, 27, 26, 25, 24, 23, 24, 25, 26, 27, 27, 26, 25, 24, 23, 28];
+ pub const BOARD_POOL_BITS_FOGONA: &[u32] = &[28, 29, 27, 27, 29, 29];
+ /// A Vulkan image lends 160 MiB of them to the GPU service: 1888 MiB stay.
+ pub const BOARD_POOL_BITS_FOGONA_VULKAN: &[u32] = &[28, 29, 26, 25, 29, 29];
+-pub const BOARD_POOL_BITS: [&[u32]; 4] = [&[27, 28], &[28], BOARD_POOL_BITS_MOTO64, BOARD_POOL_BITS_FOGONA];
++pub const BOARD_POOL_BITS: [&[u32]; 4] = [&[27, 28, 29], &[28], BOARD_POOL_BITS_MOTO64, BOARD_POOL_BITS_FOGONA];
+ const BOARD: usize = if cfg!(fogona_board) {
+     3
+ } else if !cfg!(moto_board) {
+--- a/tools/run.py
++++ b/tools/run.py
+@@ -64,7 +64,7 @@
+                "-device", f"loader,addr={plan['entry']:#x},cpu-num=0"]
+     return [spec["binary"], "-machine", spec["machine"], "-cpu", board["cpu"]], devices
+
+-RAM_SIZE = 1024**3
++RAM_SIZE = 1536*1024**2
+ # The emulator's Wi-Fi: two open networks and a WPA2 one (password "violet-home").
+ DEFAULT_NETWORKS = ["VIOLET LAB", "GUEST WIFI", {"name": "VIOLET HOME", "password": "violet-home"}]
+
+@@ -140,7 +140,7 @@
+     # The cores the image's kernel is built for, exactly: its boot core waits
+     # for every one (qemu64.json "cores"; the 32-bit image has one unless VIOLET_CORES says).
+     cores = os.environ.get("VIOLET_CORES") or (str(json.loads((Path(image)/"qemu64.json").read_text()).get("cores", 1)) if arch == "aarch64" else "1")
+-    cmd = emulator + ["-accel", chosen_accel, "-m", "1G", "-smp", cores, "-display", "none",
++    cmd = emulator + ["-accel", chosen_accel, "-m", "1536M", "-smp", cores, "-display", "none",
+            "-monitor", "none", "-global","virtio-mmio.force-legacy=false",
+            "-netdev","user,id=wifi,restrict=on","-device",
+            f"virtio-net-device,netdev={network},bus=virtio-mmio-bus.8,mac=52:54:00:56:00:01", "-no-reboot"]
+@@ -268,7 +268,7 @@
+
+     with endpoint_peer() as peer:
+         cmd = machine(watchdog=watchdog, disk=disk, catalogs=catalogs, peer=peer, accel=accel) + [
+-            "-object", f"memory-backend-file,id=ram,size=1G,mem-path={ram},share=on",
++            "-object", f"memory-backend-file,id=ram,size=1536M,mem-path={ram},share=on",
+             "-machine", "memory-backend=ram", "-serial", "stdio",
+             "-qmp", f"unix:{monitor_path},server=on,wait=off",
+         ]

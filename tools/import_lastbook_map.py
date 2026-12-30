@@ -3,7 +3,6 @@ Reads the Lastbook data folder or its map.sqlite. Bounds are west south east nor
 The output is a read-only Lastbook-format database for Maps and Compass.
 """
 import argparse
-import json
 import os
 from pathlib import Path
 import sqlite3

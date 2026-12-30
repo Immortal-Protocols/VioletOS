@@ -12,6 +12,9 @@ mod bt {
     pub fn service() -> bool {
         false
     }
+    pub fn on() -> bool {
+        false
+    }
 }
 
 use crate::protocol::*;
@@ -42,6 +45,7 @@ extern "C" {
     fn fg_driver_leave_step() -> i32;
     fn fg_driver_mac(mac: *mut u8);
     fn fg_radio_stage(stage: u32);
+    fn fg_radio_rest() -> i32;
     fn fg_wifi_signal(channel: u32, rssi: i32);
     fn ipc_try_receive(slot: u32, message: *mut Message) -> u32;
     fn open_sockets_poll(base: *mut u8, online: u32);
@@ -936,6 +940,24 @@ impl ActiveBurstGate {
     }
 }
 
+/// How long the loop sleeps with nothing to move. No interrupt wakes it, so
+/// awake it looks every millisecond. While the phone rests (the supervisor's
+/// word) and nothing has moved for a moment, every ten: what comes in waits
+/// that long at most, and the first of it brings the short sleeps back.
+struct Pace {
+    moved: u32,
+}
+const REST_SLEEP_MS: u32 = 10;
+const REST_QUIET_MS: u32 = 50;
+impl Pace {
+    fn sleep_ms(&mut self, busy: bool, rests: bool, now: u32, one_ms: u32) -> u32 {
+        if busy || !rests {
+            self.moved = now;
+        }
+        if now.wrapping_sub(self.moved) >= one_ms.saturating_mul(REST_QUIET_MS) { REST_SLEEP_MS } else { 1 }
+    }
+}
+
 pub fn run() -> ! {
     let ready = unsafe { fg_platform_init() } != 0;
     unsafe {
@@ -962,6 +984,7 @@ pub fn run() -> ! {
     let burst_grace_ticks = one_ms_ticks.saturating_mul(3);
     let mut last_qmi_ticks = unsafe { ticks() };
     let mut burst_gate = ActiveBurstGate::new();
+    let mut pace = Pace { moved: last_qmi_ticks };
     loop {
         let now = unsafe { ticks() };
         let cell_online = unsafe {
@@ -1021,12 +1044,17 @@ pub fn run() -> ! {
                 || (cell_online && unsafe { fg_cell_ipa_tx_pending() != 0 });
             // Keep polling across short active-traffic bursts (TX completions, 1 ms LTE TTIs,
             // and immediate app follow-ups) without burning CPU when idle.
+            // A scan, a join or Bluetooth's UART (no flow control) needs every millisecond.
+            let working = busy_now || state.job.is_some() || state.waiting || bt::on();
+            let sleep = pace.sleep_ms(working, unsafe { fg_radio_rest() } != 0, unsafe { ticks() }, one_ms_ticks);
             if burst_gate.should_yield(busy_now, unsafe { ticks() }, burst_grace_ticks) {
                 unsafe { yield_cpu() };
             } else {
-                unsafe { delay_ms(1) };
+                unsafe { delay_ms(sleep) };
             }
         } else {
+            // (a question is not traffic: Runtime asks for the state twenty times a second, and work
+            // that a request starts is seen on the next pass)
             let response = state.dispatch(&request);
             for byte in &mut request.data {
                 unsafe { core::ptr::write_volatile(byte, 0) };

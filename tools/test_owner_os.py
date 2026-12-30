@@ -2,7 +2,6 @@
 """Tests for tools/owner_os.py, with a stand-in for the board's build.py in a checkout
 of its own: nothing here builds VioletOS or reads a real build directory."""
 import contextlib
-import gzip
 import hashlib
 import io
 import json
@@ -10,7 +9,6 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile

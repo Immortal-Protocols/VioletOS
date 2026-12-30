@@ -62,6 +62,14 @@ static void test_stream_req_and_accel_decode(void)
     size_t slen = 0;
     assert(ssc_encode_accel_stream_req(sreq, sizeof(sreq), &slen, &accel_suid, 0x41c80000u) == SSC_OK);
     assert(slen > 30);
+    /* Its end: the same client and sensor, message 10, nothing in it. */
+    uint8_t off[64];
+    size_t offlen = 0;
+    assert(ssc_encode_stream_off_req(off, sizeof(off), &offlen, &accel_suid) == SSC_OK);
+    assert(offlen == slen - 5u && !memcmp(off, sreq, 20)); /* less the rate; the sensor's id */
+    const uint8_t disable[] = {0x15, 10, 0, 0, 0, 0x1a, 4, 0x08, 1, 0x10, 0, 0x22, 2, 0x12, 0, 0x38, 1};
+    assert(offlen == 20 + sizeof(disable) && !memcmp(off + 20, disable, sizeof(disable)));
+    assert(ssc_encode_stream_off_req(off, 8, &offlen, &accel_suid) == SSC_E_SPACE);
 
     /* QMI indication wrapping one control event (768) + one accel event (1025).
      * data = [0.0f, -0.5f (0xbf000000), +9.80665f (0x411ce80a)], status = 3 */
