@@ -157,9 +157,10 @@ fn a_phone_shows_what_it_has() {
         assert!(names(name, &full()).iter().any(|n| n == name), "{name} is found where it is");
         assert!(!names(name, &bare()).iter().any(|n| n == name), "{name} is not found where it is not");
     }
-    // a phone whose system has no driver for its Bluetooth says so there, and leads to the page that says it
-    let st = Status { bt_missing: true, ..full() };
-    let row = groups(&st).into_iter().flat_map(|g| g.1).find(|r| r.name == "Bluetooth").unwrap();
+    // The phone's driver decides whether the panel opens, even without Bitchat.
+    let bluetooth = |st: &Status| groups(st).into_iter().flat_map(|g| g.1).find(|r| r.name == "Bluetooth").unwrap();
+    assert_eq!(bluetooth(&bare()).act, Some(Act::System(Section::Bluetooth)));
+    let row = bluetooth(&Status { bt_missing: true, ..full() });
     assert_eq!((row.line.as_str(), row.act), ("Not built yet", Some(Act::Open(Page::NoBluetooth))));
     look::wear(look::Settings::default());
 }
