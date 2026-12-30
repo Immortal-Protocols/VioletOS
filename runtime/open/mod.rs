@@ -3565,10 +3565,10 @@ impl Runtime {
             wake = wake.min(t); // signal timers (syscall.rs)
         }
         if memory::pagein::busy() {
-            wake = wake.min(now + 200_000); // a fill (or the bundle check) with Storage: its answer
+            wake = wake.min(cores::look_again(now, sys::now_ns(), 200_000)); // a fill (or the bundle check) with Storage: its answer
         }
         if data::files_busy() {
-            wake = wake.min(now + 100_000); // a thread waits for Storage's answer to its read or write
+            wake = wake.min(cores::look_again(now, sys::now_ns(), 100_000)); // a thread waits for Storage's answer to its read or write
         }
         if data::wanted() {
             wake = wake.min(now + 100_000); // a sync waits on the write-back's passes
