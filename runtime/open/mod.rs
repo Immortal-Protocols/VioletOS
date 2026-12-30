@@ -46,6 +46,7 @@ mod location;
 pub mod frames;
 pub mod fs;
 pub mod fileops;
+pub mod tmpquota;
 /// The files apps see by path (fs.rs here, /data in the file bridge on AArch64).
 pub mod vfs;
 pub use vfs::{Files, Who};
@@ -432,6 +433,8 @@ pub struct Runtime {
     untypeds: Vec<u32>,
     /// The capability policy: the image's manifests and the user's answers (manifest.rs).
     pub book: manifest::Book,
+    /// What each app keeps in /tmp.
+    pub tmp: tmpquota::Quota,
     /// Runtime has put this process in front.
     pub focused: bool,
     /// The app on screen while focused; None shows the app list.
@@ -802,6 +805,7 @@ impl Runtime {
             home_tried: false,
             untypeds,
             book,
+            tmp: tmpquota::Quota::new(),
             focused: false,
             foreground: None,
             shell: device::Shell::default(),

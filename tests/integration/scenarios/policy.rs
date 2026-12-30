@@ -125,6 +125,74 @@ fn tmp_is_shared_but_its_dot_names_are_not() {
     assert_eq!(w.app(settings).write_file("/tmp/.ota-chunk", b"piece"), Ok(()));
 }
 
+/// /tmp is memory of the Open Runtime's own, which serves every app.
+#[test]
+fn one_app_cannot_fill_tmp() {
+    const EDQUOT: i32 = -122;
+    let (mut w, hog) = phone();
+    let settings = w.open_app("settings");
+    // Sixteen files of 1 MiB fit, and what is left of its share. (The room a file holds is counted by its buffer.)
+    fn mib(p: &mut crate::world::AppHandle<'_>, path: &str) -> Result<(), i32> {
+        let fd = p.open(path, O_RDWR | O_CREAT)?;
+        let grown = p.ftruncate(fd, 1 << 20, false).map(|_| ());
+        p.close(fd).unwrap();
+        grown
+    }
+    let mut p = w.app(hog);
+    let mut kept = 0;
+    let refused = loop {
+        match mib(&mut p, &format!("/tmp/hog-{kept}")) {
+            Ok(()) => kept += 1,
+            Err(e) => break e,
+        }
+        assert!(kept < 40, "no limit");
+    };
+    assert_eq!(refused, EDQUOT);
+    assert!((16..=18).contains(&kept), "{kept} MiB");
+    // Every way to more room is the same limit: a longer file, a new one, a folder, a file moved in from /data.
+    let fd = p.open("/tmp/hog-0", O_RDWR).unwrap();
+    assert_eq!(p.ftruncate(fd, 9 << 20, false), Err(EDQUOT));
+    assert_eq!(p.truncate("/tmp/hog-0", 9 << 20), Err(EDQUOT));
+    assert_eq!(mib(&mut p, "/data/probe"), Ok(()));
+    assert_eq!(p.rename("/data/probe", "/tmp/hog-more"), Err(EDQUOT));
+    assert_eq!((p.stat("/data/probe"), p.stat("/tmp/hog-more")), (Ok(0), Err(ENOENT)), "still where it was");
+    // Within what it has it goes on writing, and a new name costs nothing.
+    assert_eq!(p.write(fd, b"again"), Ok(5));
+    assert_eq!(p.rename("/tmp/hog-1", "/tmp/hog-one"), Ok(0));
+    // Nobody else is short of room.
+    assert_eq!(mib(&mut w.app(settings), "/tmp/.ota-chunk"), Ok(()));
+    // Emptied or deleted, the room is there again; the new name is still the hog's to pay for.
+    let mut p = w.app(hog);
+    assert_eq!(p.unlink("/tmp/hog-one"), Ok(0));
+    assert_eq!(mib(&mut p, "/tmp/hog-new"), Ok(()));
+    assert_eq!(mib(&mut p, "/tmp/hog-last"), Err(EDQUOT));
+    assert_eq!(p.truncate("/tmp/hog-2", 0), Ok(0));
+    assert_eq!(mib(&mut p, "/tmp/hog-last"), Ok(()));
+}
+
+#[test]
+fn tmp_holds_only_so_many_names_of_one_app() {
+    let (mut w, hog) = phone();
+    let settings = w.open_app("settings");
+    let limit = crate::open::tmpquota::ENTRIES;
+    let mut p = w.app(hog);
+    assert_eq!(p.mkdir("/tmp/many"), Ok(0));
+    for k in 1..limit {
+        assert_eq!(p.write_file(&format!("/tmp/many/{k}"), b""), Ok(()), "{k}");
+    }
+    assert_eq!(p.write_file("/tmp/one-more", b""), Err(-122));
+    assert_eq!(p.mkdir("/tmp/more"), Err(-122));
+    assert_eq!(p.write_file("/tmp/many/7", b"it has this one"), Ok(()));
+    assert_eq!(w.app(settings).write_file("/tmp/.ota-chunk", b"piece"), Ok(()));
+    // Names come and go without end: a deleted one is not remembered.
+    let mut p = w.app(hog);
+    for k in 0..2000 {
+        assert_eq!(p.unlink("/tmp/many/1"), Ok(0), "{k}");
+        assert_eq!(p.stat("/tmp/many/1").err(), Some(ENOENT));
+        assert_eq!(p.write_file("/tmp/many/1", b""), Ok(()), "{k}");
+    }
+}
+
 #[test]
 fn the_images_trees_are_read_only() {
     let (mut w, probe) = phone();

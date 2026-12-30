@@ -58,6 +58,8 @@ shipped! {
     fs = "../../../runtime/open/fs.rs";
     // What the system calls do to a file by path (the file bridge runs it too).
     fileops = "../../../runtime/open/fileops.rs";
+    // What each app may keep in /tmp.
+    tmpquota = "../../../runtime/open/tmpquota.rs";
     shield = "../../../runtime/open/shield.rs";
     scorer_model = "../../../runtime/open/scorer_model.rs";
     scorer = "../../../runtime/open/scorer.rs";
@@ -289,6 +291,7 @@ pub struct Runtime {
     pub diary: diary::Diary,
     pub apps: [Option<App>; MAX_APPS],
     pub book: manifest::Book,
+    pub tmp: tmpquota::Quota,
     pub focused: bool,
     pub foreground: Option<usize>,
     pub home: Option<usize>,

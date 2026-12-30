@@ -234,6 +234,7 @@ impl World {
             diary: Default::default(),
             apps: core::array::from_fn(|_| None),
             book,
+            tmp: open::tmpquota::Quota::new(),
             focused: true,
             foreground: None,
             home: None,
