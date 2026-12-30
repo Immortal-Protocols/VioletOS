@@ -48,6 +48,9 @@ static SERVING_CALLER: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 pub fn run() -> ! {
     let warm = STARTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) > 0;
     let gpu = unsafe { &mut *core::ptr::addr_of_mut!(GPU) };
+    // The service before may have ended asleep, with the clock closed.
+    #[cfg(fogona_gpu_governor)]
+    gpu_backend::Gpu::wake();
     if warm {
         // Not by way of this thread's stack, which is smaller than two of it.
         static FRESH: gpu_backend::Gpu = gpu_backend::Gpu::uninit_const();
@@ -79,7 +82,11 @@ pub fn run() -> ! {
     }
     let mut turns = Turns::new();
     loop {
+        #[cfg(fogona_gpu_governor)]
+        gpu.rest();
         let (badge, req) = Message::receive(SLOT_SERVER);
+        #[cfg(fogona_gpu_governor)]
+        gpu_backend::Gpu::wake();
         let notification_only = badge & !(GPU_IRQ_BADGE | GPU_TIMER_BADGE) == 0
             && badge & (GPU_IRQ_BADGE | GPU_TIMER_BADGE) != 0;
         if !notification_only {

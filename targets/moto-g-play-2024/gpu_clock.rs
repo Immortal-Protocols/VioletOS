@@ -19,6 +19,9 @@ const PLL: usize = 0x90000 / 4;
 const CMD: usize = 0x9101c / 4;
 const CFG: usize = CMD + 1;
 const GMU: usize = 0x91124 / 4;
+/// The branches that carry the clock to the core, in the order the loader
+/// opens them (loader/gpu.c): the always-on side, then the core itself.
+const BRANCHES: [usize; 2] = [0x910a4 / 4, 0x91054 / 4];
 /// CFG: source and divider. The PLL, or GPLL0, both divided by one.
 const OWN: u32 = 0x101;
 const GPLL0: u32 = 0x501;
@@ -54,6 +57,20 @@ fn locked() -> bool {
 }
 fn tuned((l, alpha): (u32, u32)) -> bool {
     mmio_r32(PLL + 1) == l && mmio_r32(PLL + 2) == alpha && mmio_r32(PLL + 3) == 0x0100_0101 && locked()
+}
+/// Opens or closes the core's clock. While it is closed only this file's own
+/// registers may be touched: a read of the GPU would never be answered. What
+/// the GPU holds stays, and so do the PLL, the mux and the supplies.
+pub fn feed(on: bool) {
+    let mut moved = false;
+    for i in 0..BRANCHES.len() {
+        let r = BRANCHES[if on { i } else { BRANCHES.len() - 1 - i }];
+        let was = mmio_r32(r);
+        let next = if on { was | 1 } else { was & !1 };
+        if next != was { mmio_w32(r, next); moved = true; }
+    }
+    // As the loader does for these two, whose status bit says nothing.
+    if on && moved { delay(5); }
 }
 fn familiar() -> bool { mmio_r32(GMU) == 0x505 && mmio_r32(GMU - 1) & 1 == 0 }
 
