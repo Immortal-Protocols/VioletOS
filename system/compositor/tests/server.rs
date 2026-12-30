@@ -26,6 +26,7 @@ struct KeyBlock {
     requests: Vec<(u32, usize)>,
     /// USB access as the block keeps it; a disk that keeps no change of it.
     usb: bool,
+    screen: bool,
     usb_stuck: bool,
     fail_unlocks: u32,
 }
@@ -439,15 +440,20 @@ impl Board for Phone {
                 });
             }
         }
-        if r.op == vfsproto::USB_ACCESS && !k.usb_stuck {
-            k.usb = data[0] == 1;
+        if r.op == vfsproto::SET_ACCESS && !k.usb_stuck {
+            let on = data[0] & 1 == 1;
+            match data[0] & !1 {
+                vfsproto::GIVE_USB => k.usb = on,
+                vfsproto::GIVE_SCREEN => k.screen = on,
+                other => panic!("no approval {other}"),
+            }
         }
         self.window[..len].fill(0);
         let (pin_set, salt, iterations, alnum) = match k.pin {
             Some((_, salt, n, a)) => (true, salt, n, a),
             None => (false, [0; 16], 0, false),
         };
-        let info = vfsproto::KeyInfo { state, pin_set, alnum, formatted: false, seal: 0, failures: k.failures, iterations, wait: trusted::backoff_secs(k.failures) as u32, salt, usb: k.usb && state == vfsproto::OPEN };
+        let info = vfsproto::KeyInfo { state, pin_set, alnum, formatted: false, seal: 0, failures: k.failures, iterations, wait: trusted::backoff_secs(k.failures) as u32, salt, usb: k.usb && state == vfsproto::OPEN, screen: k.screen && state == vfsproto::OPEN };
         info.encode(&mut self.window[vfsproto::REPLY..vfsproto::REPLY + vfsproto::KEYINFO]);
         vfsproto::reply(&mut self.window, 0, 0, state, vfsproto::KEYINFO, false);
         OK
@@ -5788,6 +5794,7 @@ fn dual_pipe_vulkan_snapshot_captures_completed_front_while_overlay_flips_and_pr
 
     // 1. Standing granted snapshot succeeds while DMA0 flips and touch is held, capturing the
     //    complete latched front frame (warm desert sand, NOT the unlatched next frame).
+    d.ui.pass.screen = true;
     let mut granted = Message::new(EXECUTE, SCREEN_SNAPSHOT, SNAPSHOT_BEGIN_GRANTED);
     granted.data[..4].copy_from_slice(&7u32.to_le_bytes());
     let rep = call(&mut d, &mut p, granted);
@@ -5822,6 +5829,61 @@ fn dual_pipe_vulkan_snapshot_captures_completed_front_while_overlay_flips_and_pr
     assert_eq!(rep.op, OK);
     let rgb = read_rgb(&mut d, &mut p, rep.arg, 7);
     assert_eq!(&rgb[mid..mid + 3], &[0x22, 0x66, 0xaa]);
+}
+
+/// A granted capture's word for itself is nothing: only the yes on Display's own sheet counts.
+#[test]
+fn a_standing_capture_needs_the_approval_display_collected() {
+    let (mut d, mut p) = phone(None);
+    let mut front = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    front.put_text(b"Settings");
+    front.tail[..4].copy_from_slice(&5u32.to_le_bytes());
+    call(&mut d, &mut p, front);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let ask = |d: &mut Display, p: &mut Phone, what: u32, id: u32| {
+        let mut m = Message::new(EXECUTE, SCREEN_SNAPSHOT, what).with_arg(id);
+        m.data[..4].copy_from_slice(&5u32.to_le_bytes());
+        call(d, p, m)
+    };
+    let answer = |d: &mut Display, p: &mut Phone, button: u8| {
+        let r = ask(d, p, SNAPSHOT_ASK_GRANT, 0);
+        assert_eq!(r.op, OK);
+        // Not before it was answered, and the answer is not for the caller to give.
+        assert_eq!(ask(d, p, SNAPSHOT_TAKE_GRANT, r.arg).op, DENIED);
+        pass(d, p, 1000);
+        let [x, y, w, h] = trusted::snapshot_rect(button);
+        tap(d, p, (x + w / 2) as i32, (y + h / 2) as i32);
+        r.arg
+    };
+    let denied = |d: &mut Display, p: &mut Phone| {
+        let r = ask(d, p, SNAPSHOT_BEGIN_GRANTED, 0);
+        assert_eq!((r.op, r.value & ST_SCREEN_ALLOWED, d.ui.snapshot_prompt), (DENIED, 0, false));
+    };
+    denied(&mut d, &mut p);
+    let id = answer(&mut d, &mut p, trusted::DENY);
+    assert_eq!(ask(&mut d, &mut p, SNAPSHOT_TAKE_GRANT, id).op, DENIED);
+    denied(&mut d, &mut p);
+    // A yes that Storage does not keep is none.
+    ask(&mut d, &mut p, SNAPSHOT_CANCEL, 0);
+    p.keys.usb_stuck = true;
+    let id = answer(&mut d, &mut p, trusted::ALLOW);
+    assert_eq!(ask(&mut d, &mut p, SNAPSHOT_TAKE_GRANT, id).op, INVALID);
+    p.keys.usb_stuck = false;
+    denied(&mut d, &mut p);
+
+    let id = answer(&mut d, &mut p, trusted::ALLOW);
+    let r = ask(&mut d, &mut p, SNAPSHOT_TAKE_GRANT, id);
+    assert!(r.op == OK && r.value & ST_SCREEN_ALLOWED != 0 && p.keys.screen && !p.keys.usb);
+    pass(&mut d, &mut p, 1000);
+    let r = ask(&mut d, &mut p, SNAPSHOT_BEGIN_GRANTED, 0);
+    assert_eq!(r.op, OK);
+    // Kept over a restart; taken back it is gone at once, with the frame it had allowed.
+    let mut again = Display::new();
+    assert!(sync(&mut again, &mut p, SYNC_FOCUSED | SYNC_APP, "Settings").value & ST_SCREEN_ALLOWED != 0);
+    assert_eq!(ask(&mut d, &mut p, SNAPSHOT_REVOKE_GRANT, 0).op, OK);
+    assert_eq!(ask(&mut d, &mut p, SNAPSHOT_READ, r.arg).op, DENIED);
+    assert!(!p.keys.screen);
+    denied(&mut d, &mut p);
 }
 
 #[test]

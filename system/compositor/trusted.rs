@@ -347,8 +347,9 @@ pub struct Info {
     pub iterations: u32,
     pub wait: u64,
     pub salt: [u8; 16],
-    /// USB access is on (with `State::Open` only).
+    /// USB access is on, and Violet may see the screen (with `State::Open` only).
     pub usb: bool,
+    pub screen: bool,
 }
 
 /// A new passcode for the key block.
@@ -443,6 +444,9 @@ pub struct Pass {
     /// USB access is on: what Storage said when it opened the volume, and what Display's own
     /// switch did since (server.rs `settle_system`, `usb_off`). Until the volume is open: off.
     pub usb: bool,
+    /// Violet may see the screen: the yes given on Display's own sheet (server.rs
+    /// `snapshot_request`), kept as `usb` is. No caller's word for it counts.
+    pub screen: bool,
     /// No attempt is checked before this (monotonic ns).
     pub not_before: u64,
     pub step: Option<Step>,
@@ -471,6 +475,7 @@ impl Pass {
             locked: false,
             opened: false,
             usb: false,
+            screen: false,
             not_before: 0,
             step: None,
             digits: Entry::default(),
@@ -516,6 +521,7 @@ impl Pass {
                 self.learn(&i, now);
                 self.opened = i.state == State::Open;
                 self.usb = self.opened && i.usb;
+                self.screen = self.opened && i.screen;
                 // A delay that was running starts again in full (Storage's
                 // own throttle does the same).
                 self.not_before = now + backoff_secs(i.failures) * 1_000_000_000;
@@ -763,6 +769,7 @@ impl Pass {
                 if opened {
                     // (only then: turned off since, it stays off even if Storage could not keep that)
                     self.usb = info.usb;
+                    self.screen = info.screen;
                 }
                 self.opened = true;
                 UNLOCKED | REDRAW | if opened { OPENED } else { 0 }

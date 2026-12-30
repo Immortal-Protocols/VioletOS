@@ -305,6 +305,10 @@ pub fn forget_usb() {
 pub fn usb_access() -> bool {
     st().word & ST_USB != 0
 }
+/// Display holds the person's standing approval of screen captures (snapshot.rs).
+pub fn screen_allowed() -> bool {
+    st().word & ST_SCREEN_ALLOWED != 0
+}
 /// Keep the state word from a call made elsewhere (touches, presents).
 pub fn note_word(w: u32) {
     st().word = w;

@@ -421,7 +421,7 @@ fn usb_access_is_displays_to_change_and_only_over_an_open_volume() {
     let dev = TestDisk::new(QEMU);
     let (mut b, _) = Boot::new(&dev, None);
     let ask = |b: &mut Boot, data: &[u8], who: mount::Caller| -> Option<KeyInfo> {
-        let r = Req { op: USB_ACCESS, ..Req::default() };
+        let r = Req { op: SET_ACCESS, ..Req::default() };
         let n = encode(&mut b.win, &r, b"", b"", b"", data).unwrap();
         b.m.serve(&mut b.d, &mut b.win, n, 0, who).then(|| {
             let a = answer(&b.win);
@@ -436,13 +436,20 @@ fn usb_access_is_displays_to_change_and_only_over_an_open_volume() {
         assert_eq!(ask(&mut b, &[1], who), None, "{who:?}");
         assert_eq!(ask(&mut b, &[1u8; ENTROPY], who), None, "{who:?}");
     }
-    // Display, but nothing other than one byte of 0 or 1.
-    for bad in [&[][..], &[2], &[1, 0], &[1; 4]] {
+    // Display, but nothing other than one byte that names an approval.
+    for bad in [&[][..], &[2], &[6], &[255], &[1, 0], &[1; 4]] {
         assert_eq!(ask(&mut b, bad, mount::Caller::Display).unwrap().state, CLOSED);
     }
     assert_eq!(dev.image(), image, "nothing was written");
     let k = ask(&mut b, &[1], mount::Caller::Display).unwrap();
-    assert!(k.state == open && k.usb);
+    assert!(k.state == open && k.usb && !k.screen);
+    // Violet seeing the screen is another bit, on and off by itself.
+    for on in [1, 0] {
+        let k = ask(&mut b, &[GIVE_SCREEN | on], mount::Caller::Display).unwrap();
+        assert!(k.state == open && k.usb && k.screen == (on == 1));
+        assert_eq!(ask(&mut b, &[GIVE_SCREEN | 1], mount::Caller::Runtime), None);
+        assert_eq!(Boot::new(&dev, None).0.unlock(None).screen, on == 1);
+    }
     // The next start says it again, once the volume is open.
     let (mut c, _) = Boot::new(&dev, None);
     assert!(c.unlock(None).usb);

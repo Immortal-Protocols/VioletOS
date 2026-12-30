@@ -798,11 +798,17 @@ pub const SNAPSHOT_BEGIN: u32 = 0;
 pub const SNAPSHOT_STATUS: u32 = 1;
 pub const SNAPSHOT_READ: u32 = 2;
 pub const SNAPSHOT_CANCEL: u32 = 3;
-/// Open Runtime checked a persistent user grant for the authenticated pairing.
+/// A capture with no question of its own. Display takes it only while it holds the
+/// person's standing approval, which it collected itself (ST_SCREEN_ALLOWED); else DENIED.
+/// The Open Runtime asks only for the pairing that approval was given for.
 pub const SNAPSHOT_BEGIN_GRANTED: u32 = 4;
-/// Settings asks for trusted confirmation of a persistent grant, with no capture.
+/// Settings asks for trusted confirmation of a standing approval, with no capture. After the
+/// person's yes TAKE_GRANT puts it in force (INVALID: Storage could not keep it, so it is not).
 pub const SNAPSHOT_ASK_GRANT: u32 = 5;
 pub const SNAPSHOT_TAKE_GRANT: u32 = 6;
+/// The standing approval is off, now and from now on: never a question. INVALID: off, but
+/// Storage could not keep it, so a restart may find it on.
+pub const SNAPSHOT_REVOKE_GRANT: u32 = 7;
 /// STATUS response op when the user explicitly pressed Cancel.
 pub const SNAPSHOT_DECLINED: u32 = 0x100;
 /// BEGIN response op for a screen with credential entry or a pairing code.
@@ -868,6 +874,8 @@ pub const ST_MULTI: u32 = 1 << 17;
 pub const ST_SCREEN_SHARE: u32 = 1 << 18;
 /// Lock-screen fingerprint attempts exhausted until unlocked by passcode.
 pub const ST_FP_LOCKOUT: u32 = 1 << 19;
+/// Display holds the person's standing approval of screen captures (SNAPSHOT_BEGIN_GRANTED).
+pub const ST_SCREEN_ALLOWED: u32 = 1 << 20;
 /// USB access is on, /data is open and the phone is not locked.
 pub const ST_USB: u32 = 1 << 24;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).

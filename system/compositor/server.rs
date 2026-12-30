@@ -1210,12 +1210,17 @@ impl Display {
 
     #[inline(never)]
     fn snapshot_begin(&mut self, hw: &mut impl Board, now: u64, requester: u32, operation: u32) -> Message {
+        // The caller says that a standing approval covers this one. Whether there is one is
+        // Display's own to know: it was given on Display's sheet and is kept in the key block.
+        let approved = operation == SNAPSHOT_BEGIN_GRANTED;
+        if approved && !self.ui.pass.screen {
+            return Message::error(DENIED);
+        }
         if self.snapshot.state != SnapshotState::Idle || !self.focused || self.off || self.brightness == 0 {
             return Message::error(BUSY);
         }
         let mode = self.ui.underlying_mode();
         let grant_prompt = operation == SNAPSHOT_ASK_GRANT;
-        let approved = operation == SNAPSHOT_BEGIN_GRANTED;
         // A full-display share may freeze a settled question and put its own confirmation
         // over it. Never capture a question still coming in, or its outgoing sheet.
         if self.question_closing() || (mode == Mode::Prompt && !self.prompt_armed) {
@@ -1327,6 +1332,14 @@ impl Display {
         if matches!(m.value, SNAPSHOT_BEGIN | SNAPSHOT_BEGIN_GRANTED | SNAPSHOT_ASK_GRANT) {
             return self.snapshot_begin(hw, now, requester, m.value);
         }
+        if m.value == SNAPSHOT_REVOKE_GRANT {
+            self.ui.pass.screen = false;
+            self.clear_snapshot();
+            return match keep_access(hw, vfsproto::GIVE_SCREEN, false) {
+                Some(false) => Message::error(INVALID),
+                _ => Message::result(0),
+            };
+        }
         if m.value == SNAPSHOT_CANCEL && m.arg == 0 && requester == self.snapshot.requester {
             self.clear_snapshot();
             return Message::result(0);
@@ -1347,6 +1360,13 @@ impl Display {
             }
             (SNAPSHOT_TAKE_GRANT, SnapshotState::Approved) if self.snapshot.grant_prompt => {
                 self.clear_snapshot();
+                // (with no disk there is nowhere to keep it: until the phone restarts)
+                self.ui.pass.screen = keep_access(hw, vfsproto::GIVE_SCREEN, true) != Some(false);
+                if !self.ui.pass.screen {
+                    // (not kept for certain: not left for a restart to find, either)
+                    keep_access(hw, vfsproto::GIVE_SCREEN, false);
+                    return Message::error(INVALID);
+                }
                 Message::result(0)
             }
             (SNAPSHOT_READ, SnapshotState::Approved) if !self.snapshot.grant_prompt => {
@@ -1686,6 +1706,7 @@ impl Display {
             | (self.screen_share.is_some() as u32) * ST_SCREEN_SHARE
             | ((self.fp_failures >= FP_MAX_FAILURES) as u32) * ST_FP_LOCKOUT
             | (p.usb && p.opened && !p.locked) as u32 * ST_USB
+            | p.screen as u32 * ST_SCREEN_ALLOWED
     }
 
     /// A finger is down, as the Open Runtime may know it: only while nothing
@@ -2856,11 +2877,10 @@ impl Display {
         let s = *s;
         self.withdraw(s.pid);
         let allow = here && yes && if s.cap == trusted::CAP_USB {
-            let on = |hw: &mut _, on: u8| key_call(hw, vfsproto::USB_ACCESS, &[on]).is_some_and(|i| i.state == State::Open && i.usb);
-            self.ui.pass.usb = on(hw, 1);
+            self.ui.pass.usb = keep_access(hw, vfsproto::GIVE_USB, true) == Some(true);
             if !self.ui.pass.usb {
                 // (not kept for certain: not left for a restart to find, either)
-                on(hw, 0);
+                keep_access(hw, vfsproto::GIVE_USB, false);
             }
             self.ui.pass.usb
         } else {
@@ -2885,10 +2905,9 @@ impl Display {
         if let Some(s) = self.system.filter(|s| s.cap == trusted::CAP_USB) {
             self.withdraw(s.pid);
         }
-        match key_call(hw, vfsproto::USB_ACCESS, &[0]) {
-            None => Message::result(0),
-            Some(i) if i.state == State::Open && !i.usb => Message::result(0),
-            _ => Message::error(INVALID),
+        match keep_access(hw, vfsproto::GIVE_USB, false) {
+            Some(false) => Message::error(INVALID),
+            _ => Message::result(0),
         }
     }
 
@@ -4790,5 +4809,13 @@ pub fn key_call(hw: &mut impl Board, op: u32, data: &[u8]) -> Option<Info> {
         vfsproto::UNSURE => State::Unsure,
         _ => State::Closed,
     };
-    Some(Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, usb: k.usb })
+    Some(Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, usb: k.usb, screen: k.screen })
+}
+
+/// Have Storage keep what the person allowed or took back (`which`, vfsproto GIVE_*): whether it
+/// is certain to be so after a restart. None: Storage has no disk to keep it on.
+fn keep_access(hw: &mut impl Board, which: u8, on: bool) -> Option<bool> {
+    let i = key_call(hw, vfsproto::SET_ACCESS, &[which | on as u8])?;
+    let is = if which == vfsproto::GIVE_SCREEN { i.screen } else { i.usb };
+    Some(i.state == State::Open && is == on)
 }
