@@ -3028,6 +3028,18 @@ impl Runtime {
                 }
             }
             Some("installed") => self.store.list(),
+            Some("bundle-digest") => {
+                if !self.is_image_installer(i) { return String::from("error only the agent may query bundle identities"); }
+                let Some(name) = words.next() else { return String::from("error missing package"); };
+                if words.next().is_some() || !super::appstore::valid_name(name) { return String::from("error invalid package"); }
+                self.store.bundle_digest(name)
+            }
+            Some("support-package") => {
+                if !self.is_image_installer(i) { return String::from("error only the agent may query support packages"); }
+                let Some(name) = words.next() else { return String::from("error missing package"); };
+                if words.next().is_some() { return String::from("error extra arguments"); }
+                self.store.support_package(name)
+            }
             // My Violet, on the page of an app somebody put here: how much that keeps in its files. (For the same ones as the next, and for the same reason.)
             #[cfg(not(small_catalog))]
             Some("storage") if words.clone().count() == 1 => self.sys_keeps(i, words.next().unwrap_or("")),
@@ -3234,6 +3246,13 @@ impl Runtime {
                 }
             }
             Some("set") => {
+                let mut fields=words.clone();
+                let key=fields.next().unwrap_or("");
+                let value=fields.next().unwrap_or("");
+                let owner=self.apps[i].as_ref().map_or("", |app|app.path.as_str());
+                if !super::sysui::phone_voice_setting_allowed(owner, key, value, super::trusted_ui::covers()) {
+                    return String::from("error not allowed\n");
+                }
                 let looks = words.clone().next() == Some("fp.rev");
                 // A manual switch in Settings or Control Center ends Pause.
                 // Internal schedule changes use sys_set and leave it intact.
@@ -4019,12 +4038,15 @@ impl Runtime {
         if key == "agent.cmd" && !super::sysui::agent_command_setting_allowed(value) {
             return String::from("error use agent-unpair\n");
         }
+        if !super::sysui::phone_voice_value_allowed(key, value, super::trusted_ui::covers()) {
+            return String::from("error voice control unavailable\n");
+        }
         if is_ephemeral_setting(key) {
             self.ephemeral_settings.insert(String::from(key), String::from(value));
             if key == "agent.cmd" {
                 super::trusted_ui::on_voice_cmd(value, sys::now_ns());
             }
-            if key == "agent.ui" {
+            if key == "agent.ui" && self.setting("agent.voice").as_deref() != Some("ptt") {
                 super::trusted_ui::voice_agent_ui(value);
             }
             return String::from("ok\n");

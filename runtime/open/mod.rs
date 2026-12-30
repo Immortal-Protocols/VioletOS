@@ -2619,6 +2619,20 @@ impl Runtime {
             }
             return;
         }
+        // A bounded, read-only response on the existing owner-enabled mailbox.
+        if let Some(package) = name.strip_prefix("bundle-digest/") {
+            let answer = if offset == 0 && len == 0 && appstore::valid_name(package) {
+                self.store.bundle_digest(package)
+            } else { String::from("error invalid bundle query") };
+            unsafe {
+                for n in 0..96 { (control as *mut u8).add(24+n).write_volatile(answer.as_bytes().get(n).copied().unwrap_or(0)); }
+                control.add(3).write_volatile(0x56444947); // VDIG, response at byte 24
+                control.add(2).write_volatile(0);
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                control.add(1).write_volatile(commit);
+            }
+            return;
+        }
         // Developer USB push of a VBDL1 RO app bundle: streams 64 KiB blocks directly
         // into the app store extent on userdata, seals, commits and mounts at /apps/<name>/...
         if let Some(rest) = name.strip_prefix("bundle/") {
@@ -2902,7 +2916,8 @@ impl Runtime {
             for (k, t) in app.threads.iter().enumerate().filter(|(_, t)| t.alive && (t.sc != 0 || !sys::mcs())) {
                 let tier = sys::tier_thread(new, k);
                 #[cfg(all(fogona_board, target_arch = "aarch64"))]
-                let tier = if front == Some(i) && app.path == "/apps/agent" {
+                // Focus changes adjust priority, but must not collapse speech workers onto one core.
+                let tier = if app.path == "/apps/agent" {
                     sys::Tier { core: t.voice_core.unwrap_or(tier.core), ..tier }
                 } else { tier };
                 let _ = sys::tcb_schedule(t.tcb, t.sc, 0, tier);

@@ -395,12 +395,14 @@ class Format(unittest.TestCase):
                           package_format.catalog_limit("qemu", "aarch64")),
                          (package_format.HANDSET_LIMIT, package_format.QEMU_LIMIT, package_format.QEMU_LIMIT))
         self.assertLessEqual(2 * (512 + package_format.QEMU_LIMIT), 4 << 20)
-        # A 64-bit image's factory catalog is not in a bank and has one bound on every board;
-        # on QEMU it must also fit a bank, as the first install writes all of it to one.
+        # A 64-bit factory catalog lives in the independently bounded root image.
+        # Installed-bank limits remain smaller and still guard service updates.
         self.assertEqual([package_format.factory_limit(t, "aarch64") for t in ("qemu", "moto", "fogona")],
                          [package_format.FACTORY_LIMIT] * 3)
         self.assertEqual(package_format.factory_limit("moto", "aarch32"), package_format.HANDSET_LIMIT)
-        self.assertLessEqual(package_format.FACTORY_LIMIT, package_format.QEMU_LIMIT)
+        self.assertEqual(package_format.FACTORY_LIMIT, 0x200000)
+        self.assertEqual(package_format.QEMU_LIMIT, 0x1f0000)
+        self.assertLess(package_format.FACTORY_LIMIT, (3 << 20) - 8192)
         handset = pack(big + [self.keys.dev.sign(unsigned(3), 1)], limit=package_format.HANDSET_LIMIT)
         self.assertGreater(len(handset), package_format.LIMIT)
         self.assertEqual(sorted(unpack(handset, package_format.HANDSET_LIMIT)), [1, 3, 4, 5, 6, 7])

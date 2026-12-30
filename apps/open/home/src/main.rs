@@ -1236,6 +1236,7 @@ fn lives(mut screen: Screen, events: violet::Events) {
     let mut pending_open: Option<(search::Target, Instant)> = None;
     let mut glance: Option<Glance> = None;
     let mut cmd_seq: u32 = 0;
+    let mut phone_hold = violet::voice_hold::Hold::default();
     let (tx, glances) = mpsc::channel::<Result<Glance, String>>();
     let refresh = move || {
         let tx = tx.clone();
@@ -1944,6 +1945,7 @@ fn lives(mut screen: Screen, events: violet::Events) {
             }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                 focused = false;
+                phone_hold.finish(true);
                 violet::frame::end_movement();
                 catch_up.gone();
                 // (the tiles stand still, and what lies in the trash cannot be had back any more: app_remove.rs)
@@ -2172,6 +2174,14 @@ fn lives(mut screen: Screen, events: violet::Events) {
                 }
             }
             // the Rename sheet: its keyboard, Save and Cancel (nothing while it rises or falls)
+            Ok(e) if phone_hold.active() && matches!(e.kind, TOUCH_MOVE | TOUCH_UP) => {
+                if e.kind == TOUCH_UP {
+                    phone_hold.finish(e.code == 1);
+                    s.pressed = None;
+                    home.key_motion.lift(violet::frame::time());
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                }
+            }
             Ok(e) if renaming.is_some() && (matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) || violet::keyboard::from_event(&e).is_some()) => {
                 let Some(r) = renaming.as_mut() else { continue };
                 if r.moving() || r.closing {
@@ -2530,6 +2540,11 @@ fn lives(mut screen: Screen, events: violet::Events) {
                 s.pressed = home.hit_with(&s, e.x, e.y).filter(|&i| home.searching || !slid_under(i, slid, unsheeted, Instant::now()));
                 if let Some(app) = s.pressed.and_then(|i| s.apps.get(i)) {
                     home.touched = Some((app.name.clone(), boot_at.elapsed().as_secs_f64() * 1000.0));
+                }
+                if matches!(s.pressed, Some(ui::AGENT_MIC | ui::MIC)) && phone_hold.begin("home") {
+                    violet::haptic("press");
+                    drag = None;
+                    break 'down_arm;
                 }
                 // (9 Dec) the agent's key (or the bar's microphone) pressed: it grows as the
                 // island does under a finger and settles back when it is let go (key.rs `pulse_at`)

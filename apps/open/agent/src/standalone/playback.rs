@@ -13,28 +13,63 @@ use std::{
 };
 const FAILED: &str = "Couldn’t play the reply. It’s in the chat.";
 const ROOT: &str = "/apps/agent-zoey";
-// Deltas can be replaced by the final response or followed by a tool call.
-// Only speculate on a short, plain sentence. The exact same boundary must
-// survive confirmation; numerals, abbreviations and markup fall back.
+// Keep the original byte boundary for matching later deltas and slicing the
+// confirmed suffix. Only strip presentation markers at the voice model boundary.
+fn spoken(text: &str) -> String {
+    let plain = text.replace("**", "").replace("__", "").replace('`', "").trim().to_owned();
+    if !plain.contains("://") && !plain.to_ascii_lowercase().contains("www.") {
+        return plain;
+    }
+    // Keep a Markdown label, omit the destination. Leave pronunciation to Phonon.
+    static LINKS: OnceLock<regex::Regex> = OnceLock::new();
+    static SPACE: OnceLock<regex::Regex> = OnceLock::new();
+    let links = LINKS.get_or_init(|| regex::Regex::new(
+        r"(?i)\[([^\]]*)\]\(https?://(?:[^()\s]|\([^()]*\))*\)|<?\b(?:https?://|www\.)[^\s)>\]]*[^\s)>\].,!?;:]>?"
+    ).unwrap());
+    let space = SPACE.get_or_init(|| regex::Regex::new(r"\s+([.,!?;:])|\s{2,}").unwrap());
+    let clean = links.replace_all(&plain, "$1");
+    space.replace_all(clean.trim(), |m: &regex::Captures<'_>| {
+        m.get(1).map_or_else(|| " ".to_owned(), |v| v.as_str().to_owned())
+    }).into_owned()
+}
+
 fn sentence(text: &str) -> Option<&str> {
-    let end = text.find(['.', '?', '!'])?;
-    let body = &text[..end];
-    if !(8..=180).contains(&end)
-        || !body
-            .chars()
-            .all(|c| c.is_alphabetic() || " ,’'-".contains(c))
-        || body.split_whitespace().last()?.len() < 4
-    {
-        return None;
+    for (end, mark) in text.match_indices(['.', '?', '!']) {
+        if end > 180 {
+            return None;
+        }
+        let body = &text[..end];
+        let tail = &text[end + 1..];
+        // A dot in a host or a question mark in a query is not a sentence.
+        let token = body.split_whitespace().next_back().unwrap_or("");
+        if token.contains("://") || token.eq_ignore_ascii_case("www")
+            || token.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("www."))
+        {
+            if tail.is_empty() { return None; }
+            if !tail.starts_with(char::is_whitespace) { continue; }
+        }
+        if mark == "." && body.ends_with(|c: char| c.is_ascii_digit()) {
+            // A delta ending in "59." might be the start of "59.5".
+            if tail.is_empty() {
+                return None;
+            }
+            if tail.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+        }
+        if end < 8 {
+            return None;
+        }
+        let word = body.split_whitespace().last()?.trim_matches(['*', '_']);
+        if mark == "." && word.len() < 4 && word.starts_with(char::is_uppercase) && word.chars().all(char::is_alphabetic) {
+            return None;
+        }
+        // Keep the same prefix even when closing markup arrives in a later delta.
+        let rest = tail.trim_start_matches(['*', '_', '`']);
+        return (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            .then_some(&text[..end + 1]);
     }
-    let (line, tail) = text.split_at(end + 1);
-    if tail.is_empty()
-        || (tail.starts_with(' ') && tail.trim_start().starts_with(char::is_uppercase))
-    {
-        Some(line)
-    } else {
-        None
-    }
+    None
 }
 
 // Opening the first output and withdrawing permission race on different threads.
@@ -59,9 +94,65 @@ impl Pending {
     }
 }
 
+// One clock per spoken turn. The decoder can be seconds ahead of the
+// speaker. Only successful output writes advance the shared caption timeline.
+#[derive(Default)]
+struct Captions {
+    words: crate::said::Said,
+    timeline: crate::voice::Timeline,
+    first: usize,
+    written: usize,
+    until: Option<Instant>,
+    shown: usize,
+}
+type Track = Arc<std::sync::Mutex<Captions>>;
+
+impl Captions {
+    fn generated(&mut self, segment: u32, samples: usize) {
+        self.words.sound(segment, samples);
+        if segment == 1 { self.first += samples; }
+    }
+
+    fn output(&mut self, mut samples: usize, now: Instant) {
+        let mut at = self.until.unwrap_or(now).max(now);
+        while samples > 0 {
+            let (id, offset, n) = if self.written < self.first {
+                (1, self.written, samples.min(self.first - self.written))
+            } else {
+                (2, self.written - self.first, samples)
+            };
+            let end = at + std::time::Duration::from_secs_f64(n as f64 / 24_000.);
+            self.timeline.push(id, offset, n, at, end);
+            self.written += n;
+            samples -= n;
+            at = end;
+        }
+        self.until = Some(at);
+    }
+
+    fn caption(&mut self, now: Instant) -> (String, usize) {
+        self.words.step(&self.timeline, now);
+        let (text, count) = self.words.told();
+        self.shown = self.shown.max(count);
+        (text, self.shown)
+    }
+}
+
+struct CaptionOutput<W>(W, Track);
+impl<W: Write> Write for CaptionOutput<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(data)?;
+        // upsample emits two 16-bit output samples per 24 kHz input sample.
+        self.1.lock().unwrap().output(data.len() / 4, Instant::now());
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
+}
+
 fn speculate<W: Write>(
     synth: &Synth,
     candidate: String,
+    track: Track,
     confirmation: mpsc::Receiver<String>,
     gate: &AtomicU8,
     stopped: &AtomicBool,
@@ -72,15 +163,21 @@ fn speculate<W: Write>(
     }
     super::timing::mark("spec_start", candidate.len());
     super::timing::mark("synth_start", candidate.len());
-    let mut stream = synth.stream(&candidate).map_err(|_| FAILED)?;
+    let mut stream = synth.stream(&spoken(&candidate)).map_err(|_| FAILED)?;
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
+    let progress = track.clone();
+    progress.lock().unwrap().words.piece(1, 1, &spoken(&candidate), &[]);
     let mut waiting = true;
     let blocks = std::iter::from_fn(move || {
+        let segment = if waiting { 1 } else { 2 };
         if let Some(block) = stream.next() {
-            return Some(block.map_err(|_| FAILED));
+            return Some(block.map_err(|_| FAILED).inspect(|v| {
+                progress.lock().unwrap().generated(segment, v.len());
+            }));
         }
+        progress.lock().unwrap().words.end(segment);
         if !std::mem::take(&mut waiting) {
             return None;
         }
@@ -96,14 +193,17 @@ fn speculate<W: Write>(
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
             }
         };
-        if tail.is_empty() || stopped.load(Ordering::Acquire) {
+        if !tail.contains(char::is_alphanumeric) || stopped.load(Ordering::Acquire) {
             return None;
         }
+        progress.lock().unwrap().words.piece(1, 2, &tail, &[]);
         match synth.stream(&tail) {
             Ok(next) if next.sample_rate() == 24_000 => stream = next,
             _ => return Some(Err(FAILED)),
         }
-        Some(stream.next().and_then(|p| p.ok()).ok_or(FAILED))
+        Some(stream.next().and_then(|p| p.ok()).ok_or(FAILED).inspect(|v| {
+            progress.lock().unwrap().generated(2, v.len());
+        }))
     });
     pump(blocks, stopped, || {
         match gate.compare_exchange(READY, EARLY, Ordering::AcqRel, Ordering::Acquire) {
@@ -111,11 +211,12 @@ fn speculate<W: Write>(
             Err(CONFIRMED) => (),
             _ => return None,
         }
-        open()
+        open().map(|out| CaptionOutput(out, track))
     })
 }
 #[derive(Default)]
 pub(super) struct Playback {
+    captions: Track,
     pub(super) waiting: Option<Ticket>,
     cache: Arc<OnceLock<Result<Synth>>>,
     pending: Option<Pending>,
@@ -124,6 +225,11 @@ pub(super) struct Playback {
     active: Option<(Arc<AtomicBool>, mpsc::Receiver<Result<()>>)>,
 }
 impl Playback {
+    pub(super) fn caption(&self) -> (String, usize) {
+        if !self.active() { return (String::new(), 0); }
+        self.captions.lock().unwrap().caption(Instant::now())
+    }
+
     // Overlap the cold load with recording. The worker and the UI share only
     // the cache handle, so focus loss never waits for a disk read or inference.
     pub(super) fn warm(&mut self) {
@@ -144,7 +250,7 @@ impl Playback {
         self.cache = Arc::default();
     }
     pub(super) fn active(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || self.pending.as_ref().is_some_and(|p| matches!(p.gate.load(Ordering::Acquire), EARLY | CONFIRMED))
     }
     pub(super) fn stop(&mut self) {
         self.waiting = None;
@@ -191,9 +297,12 @@ impl Playback {
         let Some(line) = sentence(partial) else {
             return;
         };
+        if !spoken(line).contains(char::is_alphanumeric) { return; }
         let candidate = line.to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
+        self.captions = Track::default();
+        let track = self.captions.clone();
         let cache = self.cache.clone();
         let gate = Arc::new(AtomicU8::new(READY));
         let permit = gate.clone();
@@ -207,6 +316,7 @@ impl Playback {
                     speculate(
                         synth,
                         line,
+                        track,
                         confirmation,
                         &permit,
                         &stopped,
@@ -234,7 +344,7 @@ impl Playback {
             if is_text && sentence(&text) == Some(&p.candidate) {
                 super::timing::mark("spec_confirm", p.candidate.len());
                 p.gate.store(CONFIRMED, Ordering::Release);
-                let tail = text[p.candidate.len()..].trim_start().to_owned();
+                let tail = spoken(&text[p.candidate.len()..]).trim_start().to_owned();
                 let _ = p.confirm.send(tail);
                 self.active = Some((p.cancel, p.result));
                 return Ok(());
@@ -248,13 +358,15 @@ impl Playback {
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
         let cache = self.cache.clone();
+        self.captions = Track::default();
+        let track = self.captions.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("phonon".into())
             .spawn(move || {
                 let _ = tx.send(
                     cached(&cache)
-                        .and_then(|synth| speak(synth, &text, &stopped, crate::voice::open_audio)),
+                        .and_then(|synth| speak(synth, &text, track, &stopped, crate::voice::open_audio)),
                 );
             })
             .map_err(|_| FAILED)?;
@@ -278,11 +390,12 @@ impl Drop for Playback {
     }
 }
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-fn start_workers() {
+pub(super) fn start_workers() {
     fn pin(core: usize) {
         let mask = 1u64 << core;
         let rc =
             unsafe { libc::syscall(libc::SYS_sched_setaffinity, 0u64, 8u64, &mask as *const u64) };
+        #[cfg(feature="phone-timing")]
         println!("agent: phonon bind core={core} rc={rc}");
     }
     static START: std::sync::Once = std::sync::Once::new();
@@ -302,6 +415,7 @@ fn start_workers() {
                 });
             },
         );
+        #[cfg(feature="phone-timing")]
         println!("agent: phonon pool participants {size}");
     });
 }
@@ -338,8 +452,10 @@ fn cached(cache: &OnceLock<Result<Synth>>) -> Result<&Synth> {
     cache
         .get_or_init(|| {
             let start = Instant::now();
+            super::support::ensure("agent-zoey").map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
             let synth = load(Path::new(ROOT))?;
             prime(&synth)?;
+            #[cfg(feature="phone-timing")]
             println!("agent: phonon loaded in {} ms", start.elapsed().as_millis());
             Ok(synth)
         })
@@ -404,6 +520,7 @@ fn produce(
         super::timing::mark("lead_ms", usize::MAX);
     }
     super::timing::mark("synth_end", count);
+    #[cfg(feature="phone-timing")]
     println!(
         "agent: phonon generated {} ms in {} ms",
         count / 24,
@@ -471,6 +588,7 @@ fn consume<W: Write>(
         }
     }
     super::timing::mark("max_feed_wait_ms", max_gap as usize);
+    #[cfg(feature="phone-timing")]
     println!(
         "agent: phonon output written in {} ms",
         playing.elapsed().as_millis()
@@ -481,6 +599,7 @@ fn consume<W: Write>(
 fn speak<W: Write>(
     synth: &Synth,
     text: &str,
+    track: Track,
     stopped: &AtomicBool,
     open: impl FnOnce() -> Option<W>,
 ) -> Result<()> {
@@ -488,16 +607,70 @@ fn speak<W: Write>(
         return Ok(());
     }
     super::timing::mark("synth_start", text.len());
-    let stream = synth.stream(text).map_err(|_| FAILED)?;
+    let clean = spoken(text);
+    if !clean.contains(char::is_alphanumeric) { return Ok(()); }
+    let stream = synth.stream(&clean).map_err(|_| FAILED)?;
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
-    pump(stream.map(|part| part.map_err(|_| FAILED)), stopped, open)
+    track.lock().unwrap().words.piece(1, 1, &clean, &[]);
+    let progress = track.clone();
+    let mut stream = stream;
+    let blocks = std::iter::from_fn(move || {
+        let block = stream.next();
+        let mut state = progress.lock().unwrap();
+        match &block {
+            Some(Ok(v)) => state.generated(1, v.len()),
+            None => state.words.end(1),
+            _ => (),
+        }
+        block.map(|part| part.map_err(|_| FAILED))
+    });
+    pump(blocks, stopped, || open().map(|out| CaptionOutput(out, track)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn links_keep_labels_in_speech_and_captions() {
+        assert_eq!(spoken("Read [the forecast](https://weather.example/a?q=1) today."), "Read the forecast today.");
+        assert_eq!(spoken("Shared https://example.com. Next."), "Shared. Next.");
+        assert_eq!(spoken("See <https://example.com> and http://example.org now."), "See and now.");
+        assert_eq!(spoken("https://example.org/a"), "");
+        assert_eq!(spoken("A **bold** hello."), "A bold hello.");
+        assert_eq!(spoken("See [Venice](https://example.org/Venice_(CA))."), "See Venice.");
+        assert_eq!(spoken("Try www.example.com now."), "Try now.");
+        for first in ["Read [the forecast](https://weather.example/a?q=1) today.",
+                      "More at https://example.org.", "Try www.example.com now."] {
+            assert_eq!(sentence(&format!("{first} Another sentence.")), Some(first));
+        }
+        assert_eq!(sentence("More at https://weather."), None);
+        let clean = spoken("“Hello” (again) at **59°F**. See [the forecast](https://weather.example).");
+        let input = ptts::preprocess::normalize_text(&clean, Lang::En, ptts::preprocess::Rules::DEFAULT);
+        assert!(input.contains("again") && input.contains("forecast"));
+        assert!(!input.contains(['(', ')']) && !input.contains("https"));
+    }
+    #[test]
+    fn captions_follow_written_audio_across_the_streamed_sentence_boundary() {
+        let mut c = Captions::default();
+        let now = Instant::now();
+        c.words.piece(1, 1, "Hello there.", &[]);
+        c.generated(1, 24000);
+        c.words.end(1);
+        c.words.piece(1, 2, "More words.", &[]);
+        c.generated(2, 24000);
+        c.words.end(2);
+        assert_eq!(c.caption(now).1, 0);
+        c.output(12000, now);
+        assert_eq!(c.caption(now).1, 1);
+        let later = now + std::time::Duration::from_secs(2);
+        assert!(c.caption(later).1 <= 2);
+        c.output(36000, later);
+        assert_eq!(c.caption(later).1, 2);
+        assert_eq!(c.caption(later + std::time::Duration::from_secs(2)),
+                   ("Hello there. More words.".to_owned(), 4));
+    }
     #[test]
     fn reserve_precedes_output_and_preserves_signal_across_blocks() {
         let stop = AtomicBool::new(false);
@@ -559,7 +732,7 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn candidate_requires_a_plain_sentence_and_exact_boundary() {
+    fn candidate_requires_an_exact_boundary() {
         let line = "Hello from Violet.";
         assert_eq!(sentence(line), Some(line));
         assert_eq!(sentence("Hello from Violet. Second sentence."), Some(line));
@@ -568,12 +741,41 @@ mod tests {
             "Hello from Violet.com",
             "Hello from Violet...",
             "Hello from Dr. Smith.",
-            "Check 3.14.",
-            "Hello from `Violet`.",
+            "Temperature is 59.",
         ] {
             assert_eq!(sentence(s), None);
         }
     }
+    #[test]
+    fn weather_can_start_before_the_rest_of_the_reply() {
+        for line in [
+            "It’s **59°F (15°C) and mostly cloudy** in Venice, California.",
+            "It’s **56°F (13°C) and raining** in San Francisco.",
+            "It’s **59.5°F** outside.",
+            "Hello from `Violet`.",
+        ] {
+            for (end, _) in line.char_indices() {
+                assert_eq!(sentence(&line[..end]), None);
+            }
+            assert_eq!(sentence(line), Some(line));
+            assert_eq!(sentence(&format!("{line} More rain tomorrow.")), Some(line));
+        }
+        let prefix = "The temperature is **59.5 degrees.";
+        for suffix in ["", "*", "**", "** More rain.", " More rain.**"] {
+            assert_eq!(sentence(&format!("{prefix}{suffix}")), Some(prefix));
+        }
+        assert_eq!(sentence("Check 3.14. More."), Some("Check 3.14."));
+        assert_eq!(spoken("It’s **59°F**."), "It’s 59°F.");
+    }
+
+    #[test]
+    fn formatted_confirmation_keeps_original_byte_offsets() {
+        let (mut p, rx, _) = pending(EARLY);
+        p.pending.as_mut().unwrap().candidate = "It’s **59°F** outside.".into();
+        p.play("It’s **59°F** outside. More rain.".into(), true).unwrap();
+        assert_eq!(rx.recv().unwrap(), "More rain.");
+    }
+
     fn pending(gate: u8) -> (Playback, mpsc::Receiver<String>, Arc<AtomicBool>) {
         let (confirm, rx) = mpsc::channel();
         let (_, result) = mpsc::channel();
@@ -649,7 +851,7 @@ mod tests {
         let gate = AtomicU8::new(READY);
         let stop = AtomicBool::new(false);
         let mut audio = ConfirmOnWrite(Vec::new(), Some(tx));
-        speculate(&synth, draft.into(), rx, &gate, &stop, || Some(&mut audio)).unwrap();
+        speculate(&synth, draft.into(), Track::default(), rx, &gate, &stop, || Some(&mut audio)).unwrap();
         assert_eq!(gate.load(Ordering::Acquire), EARLY);
         let expected = [draft, next]
             .iter()
@@ -664,6 +866,7 @@ mod tests {
         assert!(speculate(
             &synth,
             draft.into(),
+            Track::default(),
             rx,
             &AtomicU8::new(READY),
             &stop,

@@ -105,7 +105,7 @@ impl AgentUi {
         };
         let phase = match phase_s {
             "connecting" => AgentPhase::Connecting,
-            "listening" => AgentPhase::Listening,
+            "listening" | "thinking" => AgentPhase::Listening,
             "muted" => AgentPhase::Muted,
             "speaking" => AgentPhase::Speaking,
             _ => AgentPhase::Idle,

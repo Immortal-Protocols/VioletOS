@@ -473,6 +473,8 @@ pub fn prepare(mut source: Source) -> Result<Plan, String> {
     let expected = old.as_ref().map(super::history::Snapshot::fingerprint);
     let head =
         super::history::head(&repo(&source.name).map_err(str::to_owned)?).map_err(str::to_owned)?;
+    super::support::ensure("native-tools")?;
+    super::support::ensure("violet-sdk")?;
     if !Path::new("/apps/native-tools/bin/native-build").exists() {
         return Err("Install the matching Native Tools package first.".into());
     }

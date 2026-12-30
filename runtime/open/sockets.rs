@@ -133,7 +133,7 @@ impl Runtime {
         let Some(app) = self.apps[i].as_ref() else { return 0 };
         let text = match self.profile(i).origin {
             Origin::Image => self.fs.image_contents(super::manifest::MANIFESTS).and_then(|d| core::str::from_utf8(d).ok()).and_then(|t| policy::image_manifest(t, &app.owner)),
-            Origin::Installed => self.store.entries.iter().find(|e| e.name == app.owner && !e.package).map(|e| e.manifest.as_str()),
+            Origin::Installed => self.store.entry_for_owner(&app.owner).map(|e| e.manifest.as_str()),
             Origin::Other => None,
         };
         text.map_or(0, loopback::serve_words)

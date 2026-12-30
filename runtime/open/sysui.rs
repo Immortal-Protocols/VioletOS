@@ -454,6 +454,30 @@ pub fn screen_share_target_allowed(owner: &str, image: bool, privileged_caps: bo
     !(image && privileged_caps)
 }
 
+/// Phone-voice controls are owned by the existing system surfaces. Generic
+/// foreground applications may share ordinary preferences but cannot start
+/// microphone turns or claim the voice backend. The authorized USB path
+/// calls write_setting directly after its existing access check.
+pub fn phone_voice_setting_allowed(owner: &str, key: &str, value: &str, covered: bool) -> bool {
+    if !matches!(key, "agent.hold" | "agent.voice") { return true; }
+    (if key == "agent.voice" { owner == "/apps/agent" } else { matches!(owner, "/apps/home" | "/apps/agent" | "/apps/topedge") })
+        && phone_voice_value_allowed(key, value, covered)
+}
+pub fn phone_voice_value_allowed(key: &str, value: &str, covered: bool) -> bool {
+    match key {
+        "agent.voice" => matches!(value, "ptt" | "phone-live" | "live" | "text"),
+        "agent.hold" if value == "-" => true,
+        "agent.hold" => value.split_once(':').is_some_and(|(owner, action)| {
+            !owner.is_empty() && match action {
+                "down" => !covered,
+                "send" | "cancel" => true,
+                _ => false,
+            }
+        }),
+        _ => true,
+    }
+}
+
 /// Unpair is authorized as a command from Settings, never a general setting.
 pub fn agent_command_setting_allowed(value: &str) -> bool {
     !value.split_once(':').is_some_and(|(_, verb)| verb == "unpair")

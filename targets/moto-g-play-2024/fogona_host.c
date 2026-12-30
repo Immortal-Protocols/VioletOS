@@ -344,6 +344,36 @@ int main(int argc, char **argv) {
     } else if ((!strcmp(cmd, "screenshot") || !strcmp(cmd, "screenshot-full")) && argi + 1 < argc) {
         ask = ASK_GLASS;
         rc = screenshot(h, argv[argi + 1], !strcmp(cmd, "screenshot-full"));
+    } else if (!strcmp(cmd, "bundle-digest") && argi + 1 < argc) {
+        const char *name = argv[argi + 1];
+        size_t n = strlen(name);
+        if (!n || n > 24 || strspn(name,"abcdefghijklmnopqrstuvwxyz0123456789-_") != n) {
+            fprintf(stderr,"Invalid bundle name\n"); rc = LIBUSB_ERROR_INVALID_PARAM;
+        } else {
+            unsigned char state[108] = {0}, commit[200] = {0};
+            int got = libusb_control_transfer(h,0xc0,0x48,0,0,state,12,3000);
+            if (got != 12) rc = got < 0 ? got : LIBUSB_ERROR_IO;
+            else {
+                uint32_t serial; memcpy(&serial,state,4); serial++;
+                int fl = snprintf((char *)commit+8,sizeof(commit)-8,"bundle-digest/%s",name);
+                got = libusb_control_transfer(h,0x40,0x49,0,0,commit,(uint16_t)(8+fl),3000);
+                if (got != 8+fl) rc=got<0?got:LIBUSB_ERROR_IO;
+                else for (unsigned tries=0;;tries++) {
+                    got=libusb_control_transfer(h,0xc0,0x48,1,0,state,sizeof(state),3000);
+                    if (got<0) {rc=got;break;}
+                    uint32_t done=0,result=0;memcpy(&done,state+4,4);memcpy(&result,state+8,4);
+                    if (got>=12 && done==serial) {
+                        if (result==2) rc=LIBUSB_ERROR_PIPE;
+                        else if (result || got!=108 || !memchr(state+12,0,96)) {
+                            fprintf(stderr,"Phone needs offline support identity query capability\n"); rc=LIBUSB_ERROR_IO;
+                        } else { puts((char *)state+12);rc=0; }
+                        break;
+                    }
+                    if (tries>5000) {rc=LIBUSB_ERROR_TIMEOUT;break;}
+                    usleep(1000);
+                }
+            }
+        }
     } else if (!strncmp(cmd, "bundle-push=", 12) || !strncmp(cmd, "data-push=", 10)) {
         /* bundle-push=NAME[:TITLE] < FILE.vbdl or data-push=RELPATH < FILE, as
          * moto-package's: each 64 KiB block as one bulk transfer on EP1 OUT
@@ -464,7 +494,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|power-key DOWN|gpu-fault MODE DELAY|fp ...|screenshot OUT|screenshot-full OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|on-battery SECONDS|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|bundle-digest NAME|touch X Y DOWN|power-key DOWN|gpu-fault MODE DELAY|fp ...|screenshot OUT|screenshot-full OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|on-battery SECONDS|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     /* Nothing refuses `status`: a stall there is a fault of the cable or the phone. */

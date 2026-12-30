@@ -1,4 +1,7 @@
-# Phone voice trial
+# Phone voice implementation
+
+Current standard setup is documented in [Phone and Mac voice](../../docs/phone-voice.md). The prototype notes below retain the model provenance and early performance measurements. Normal handset builds now enable live voice and push-to-talk automatically and provision the image-pinned support packages.
+
 
 Build only the Fogona developer image with the normal direct ChatGPT trial environment plus `VIOLET_PHONE_VOICE=1`. The feature needs `VIOLET_CHATGPT_TRIAL=1` and the existing Agent microphone and audio permissions. Builds without it retain the standard composer.
 

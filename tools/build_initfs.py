@@ -321,6 +321,8 @@ QUICK = ("agent", "settings", "store", "myviolet", "missions", "arcade", "music"
 
 
 def build_cargo(work, arch="aarch32", board=None, skip=()):
+    from agent_support import configure
+    configure(os.environ, arch, board, skip)
     cargo, env = cargo_build_env(arch)
     TARGET = ARCHES[arch]["target"]
     skip = set(skip) | {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
@@ -330,8 +332,9 @@ def build_cargo(work, arch="aarch32", board=None, skip=()):
     features = ["violet/image-fonts"]
     if speaker_aec_enabled(arch, board, skip):
         features.append("agent/speaker-aec")
-        if os.environ.get("VIOLET_CHATGPT_TRIAL") == "1" and os.environ.get("VIOLET_PHONE_VOICE") == "1":
-            features.append("agent/phone-voice")
+    from agent_support import enabled
+    if enabled(arch, board, skip):
+        features.append("agent/phone-live")
     quick = arch == "aarch64" and board != "pure"
     speed = [arg for name in QUICK if quick for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
     subprocess.run([cargo, "build", *speed, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
@@ -934,6 +937,14 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     folders = [ROOT / "apps/open"] + [Path(d) for d in os.environ.get("VIOLET_OPEN_EXTRA_APPS", "").split(":") if d]
     skip = set(skip) | {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
     apps = sorted((a for d in folders for a in d.iterdir()), key=lambda a: a.name)
+    from agent_support import configure
+    support = configure(os.environ, arch, board, skip)
+    if support:
+        support_bytes = json.dumps(support, sort_keys=True).encode()
+        files["etc/agent-support.json"] = (support_bytes, 0o100444)
+        (out.parent / "agent-support.json").write_bytes(support_bytes)
+
+
     fonts = ROOT / "apps/lib/violet/fonts"
     # each font with the outlines no system text reaches emptied (tools/font_trim.py): every
     # application parses the outlines of the fonts it draws with when it starts

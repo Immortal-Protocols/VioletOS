@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import secrets
 
+import agent_release
+
 import fogona_factory as factory
 import fogona_recover as recover
 import fogona_repair as repair
@@ -30,6 +32,7 @@ HELP = {
                     'Return to bootloader Fastboot before claiming userdata.',
     'trial': 'STOP for owner authorization. The separate v2 claim destroys Android user data. '
              'After the claim, stay out of Android and return to bootloader Fastboot for the signed RAM trial.',
+    'provision': 'Confirm the RAM trial reached Home. Enable USB access, supply --support-location, and preinstall the local Agent support kit.',
     'install-a': 'Confirm RAM trial passed. This replaces Android boot_a with the verified signed release.',
     'restart-a': 'Confirm the first stored A boot passed. Verify A and reboot normally.',
     'install-b': 'Confirm the second A boot passed. Install the same release into blank boot_b and select B once.',
@@ -57,11 +60,13 @@ def register(commands):
                                  description=__doc__, epilog='See ' + GUIDE + '. Populated phones require docs/fogona-recover.md.')
     parser.add_argument('--serial', required=True, help='exact bootloader serial')
     parser.add_argument('--firmware', required=True, type=Path, help='pinned RETUS -21 ZIP')
-    parser.add_argument('--release-bundle', required=True, type=Path, help='official signed Fogona .vota')
+    parser.add_argument('--release-bundle', required=True, type=Path, help='official signed Fogona .vota or offline .vkit')
+    parser.add_argument('--support-kit', type=Path, help='local support directory for a bare .vota or partial kit')
+    parser.add_argument('--support-location', help='exact USB location of the running trial for provisioning')
     parser.add_argument('--out', required=True, type=Path, help='private directory reused for this one phone')
     parser.add_argument('--avbtool', type=Path,
                         help='pinned AOSP avbtool.py, only for stock on U1TF34.100-35-14. Pass it on every call')
-    parser.add_argument('--step', choices=STEPS[:-1] + ('plan-b', 'fill-b'), help='default previews a new phone or shows the next step')
+    parser.add_argument('--step', choices=STEPS[:-1] + ('plan-b', 'fill-b', 'provision'), help='default previews a new phone or shows the next step')
     parser.add_argument('--apply', action='store_true', help='authorize the requested populate, fill or install step')
     parser.add_argument('--boot-passed', action='store_true',
                         help='person observed Home, physical touch and storage on the preceding boot')
@@ -280,13 +285,19 @@ def run(args):
 def advance(args):
     path = args.out / 'setup.json'
     image, receipt = factory.release_image(args.release_bundle)
+    embedded = agent_release.image_manifest(image)
     if int.from_bytes(image[12:16], 'little'):
         raise repair.RepairError('A separate boot ramdisk conflicts with stock init_boot. Stop before setup.')
     own = args.avbtool is not None
     if own and repair.digest_file(args.avbtool) != recover.AVBTOOL_SHA256:
         raise repair.RepairError('Unexpected avbtool.py. Use the pinned AOSP revision.')
     steps, texts = (OWN_STEPS, OWN_HELP) if own else (STEPS, HELP)
+    if embedded is not None:
+        index = steps.index('trial') + 1
+        steps = steps[:index] + ('provision',) + steps[index:]
     identity = dict(serial=args.serial, release=receipt, firmware=repair.FACTORY_SHA256, schema=SCHEMA)
+    if embedded is not None:
+        identity['support_manifest'] = hashlib.sha256(json.dumps(embedded, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     if path.exists():
         state = json.loads(path.read_text())
         if any(state.get(k) != v for k, v in identity.items()):
@@ -310,12 +321,12 @@ def advance(args):
               or own and args.step == 'install-b' and state['next'] == 'restart-b')
     if args.step not in steps or args.step != state['next'] and not repeat:
         raise repair.RepairError('Expected ' + state['next'] + '. ' + texts[state['next']])
-    if args.apply != (args.step in ('populate', 'install-a', 'fill-b', 'install-b')):
-        raise repair.RepairError('Use --apply only for populate, install-a, fill-b and install-b.')
+    if args.apply != (args.step in ('populate', 'install-a', 'fill-b', 'install-b', 'provision')):
+        raise repair.RepairError('Use --apply only for populate, install-a, fill-b, install-b and provision.')
     if args.accept_first_boot_risk != (own and args.step == 'install-b'):
         raise repair.RepairError('--accept-first-boot-risk is required for install-b with --avbtool, after the '
                                  'owner\'s decision, and is refused elsewhere.')
-    if args.boot_passed != (args.step in ('install-a', 'restart-a', 'plan-b', 'restart-b', 'check')
+    if args.boot_passed != (args.step in ('install-a', 'restart-a', 'plan-b', 'restart-b', 'check', 'provision')
                             or args.step == 'install-b' and not own):
         raise repair.RepairError('Use --boot-passed only after verifying the preceding boot on the glass.')
     out = args.out / (args.step + '-' + secrets.token_hex(5))
@@ -325,7 +336,23 @@ def advance(args):
             checkpoint(path, dict({k: v for k, v in state.items() if k not in ('writing', 'activating')}, next=stage))
         else:
             checkpoint(path, dict(state, **{stage: args.step}))
-    if own and args.step == 'plan':
+    if embedded is not None and args.step == 'install-a' and not state.get('support_provisioned'):
+        raise repair.RepairError('Complete offline support provisioning before installing the standard OS.')
+    if args.step == 'provision':
+        import agent_provision
+        if not getattr(args, 'support_location', None):
+            raise repair.RepairError('Provisioning requires the exact --support-location of the trial handset.')
+        _, host = repair.installer().publisher_tools(repair.ROOT)
+        backend = agent_provision.HostBackend(host, args.support_location, args.serial)
+        out.mkdir(mode=0o700)
+        result = agent_release.provision(args.release_bundle, backend, expected=embedded,
+                                        support_kit=getattr(args, 'support_kit', None), report=out / 'support-receipt.json')
+        if not result.get('complete'):
+            raise repair.RepairError('The standard Agent support set is incomplete.')
+        state['support_provisioned'] = True
+        state['support_receipt'] = out.name
+        print('Agent support provisioned:', out)
+    elif own and args.step == 'plan':
         state['stock'] = plan_stock(args, out, image)
         print(out / 'plan.json', 'A is authentic', repair.JUNE_BUILD, 'and B is blank.')
     elif args.step in ('plan', 'populate'):

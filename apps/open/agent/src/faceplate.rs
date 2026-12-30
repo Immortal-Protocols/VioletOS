@@ -2266,9 +2266,13 @@ impl Agent {
         });
         edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false, keys, send });
         #[cfg(feature = "phone-voice")]
-        if self.phone.is_some() && edit.press == Some(Press::Send) && !self.models.open
-            && edit.draft.trim().is_empty() && edit.attachments.is_empty() {
-            self.press_phone_mic();
+        if self.phone.is_some() && !self.models.open {
+            let hold = if in_studio && cfg!(feature = "phone-live") {
+                edit.press == Some(Press::Mic)
+            } else {
+                edit.press == Some(Press::Send) && edit.draft.trim().is_empty() && edit.attachments.is_empty()
+            };
+            if hold { self.press_phone_mic(); }
         }
         for key in typed {
             self.typed_key(key);
@@ -2327,6 +2331,9 @@ impl Agent {
         let t_us = fp::scroll::stamp(t_us, std::time::Instant::now());
         let mut log = edit.log.borrow_mut();
         if touch.moved {
+            // Stop following the newest reply as soon as the reader drags.
+            // Waiting for inertia to finish misses a tap that stops it early.
+            log.at_end = false;
             log.scroll.moved(ly, t_us);
             self.dirty = true;
         } else {
@@ -2936,13 +2943,19 @@ impl Agent {
                 } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
                     self.send_draft()
                 } else if key == Some(Press::Send) && edit.dictation.is_none() {
-                    if self.phone.is_some() { if !cfg!(feature = "phone-voice") { self.composer.typing=true; } self.dirty=true; return; }
+                    if self.phone.is_some() {
+                        #[cfg(feature = "phone-live")]
+                        self.phone_live_command(if self.phone_voice_phase() == "idle" { "talk" } else { "end" });
+                        if !cfg!(feature = "phone-voice") { self.composer.typing = true; }
+                        self.dirty = true;
+                        return;
+                    }
                     self.toggle_voice();
                     if self.home_session {
                         violet::home();
                     }
-                } else if key == Some(Press::Mic) && self.phone.is_none() {
-                    self.dictate()
+                } else if key == Some(Press::Mic) {
+                    if self.phone.is_none() { self.dictate(); }
                 } else if key == Some(Press::Plus) {
                     edit.attachment_menu = true
                 } else {
@@ -3697,6 +3710,32 @@ mod tests {
         a.let_go();
         assert!(a.composer.touch.is_none());
         assert!(!a.composer.log.borrow().scroll.tracking(), "not held when it comes back");
+    }
+
+    #[test]
+    fn catching_a_coasting_chat_keeps_the_visible_position() {
+        let _look = classic();
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut cv = screen();
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.lines = (0..60).map(|i| (i % 2 == 0, format!("line {i} of a long conversation"))).collect();
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        let bottom = a.composer.log.borrow().scroll.offset();
+        let (x, y) = (fp::px(180.), fp::px(300.));
+        a.touch_down(x, y, 1_000, &f);
+        for i in 1..6 {
+            a.touch_move(x, y + fp::px(12. * i as f32), 1_000 + 8_000 * i as u64);
+        }
+        a.touch_up(43_000);
+        assert!(a.composer.log.borrow().scroll.moving());
+        let stopped = a.composer.log.borrow().scroll.offset();
+        assert!(stopped < bottom);
+        a.touch_down(x, y, 52_000, &f);
+        a.touch_up(64_000);
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        assert_eq!(a.composer.log.borrow().scroll.offset(), stopped);
     }
 
     /// (#181, PR #353 review) Delete held in the composer goes through the shared keyboard:

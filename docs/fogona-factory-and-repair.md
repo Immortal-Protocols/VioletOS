@@ -100,6 +100,18 @@ Run a fresh audit and complete the real boot and update checks below before clea
 ## New dedicated units
 
 Use **`./violet-moto setup`** for a newly unlocked, unused 64 GB XT2413-2 RETUS.
+
+For a standard Phone + Mac image, supply the local factory `.vkit` as
+`--release-bundle`. It contains the signed OS and the pinned sign-in browser,
+voice models, Native Tools and SDK. After the RAM trial, setup adds a
+`provision` checkpoint. Enable USB access on that trial and use its exact
+`--support-location` with `--apply --boot-passed`. Setup installs missing support
+packages into the shared persistent app store before installing the first OS
+slot. The second slot uses that same copy. No phone asset download is involved.
+A bare `.vota` requires a matching local `--support-kit` directory for this step.
+See [local kit preparation](phone-voice.md#release-preparation). Ordinary updates
+with unchanged support remain OS-only; changed-model Settings delivery is deferred.
+
 The earlier manual route could stop after a single A flash. The old
 `flash --factory-initialize` command now stops and directs the operator here.
 `tools/moto.py`, `tools/violet_dev.py handset`, a development flash, Mac Preview

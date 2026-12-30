@@ -300,6 +300,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     import violet_arch
     violet_arch.require_components()
     arch = violet_arch.selected()
+    from agent_support import configure
+    support_manifest = configure(os.environ, arch, {"fogona": "play", "moto": "pure"}.get(target),
+              set(os.environ.get("VIOLET_OPEN_SKIP", "").split(",")))
+
 
     platform_include = repo / "platform/sel4/include"
     dest = out / "packages"
@@ -534,6 +538,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             )
         if name == "open":
             modules["companion_key"] = companion_key(repo, dest, env_snapshot)
+            if support_manifest:
+                from agent_support import rust_source
+                support_rs = dest / "agent_support.rs"
+                support_rs.write_text(rust_source(support_manifest))
+                modules["agent_support"] = support_rs
         if name == "sentinel" and target == "moto":
             modules["sentinel_key"] = sentinel_key(repo, dest)
         body = "process::run()"
@@ -605,8 +614,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
             "-Clto=fat",
-            # Share repeated instruction sequences in the Play's largest components.
-            *(["-Cllvm-args=--enable-machine-outliner=always", "-Cllvm-args=--machine-outliner-reruns=2", "-Cllvm-args=--enable-linkonceodr-outlining"] if target == "fogona" and arch == "aarch64" and name in ("open", "radio", "display", "bluetooth", "storage") else []),
+            # The shared runtime must fit its fixed package window on QEMU and
+            # both handsets. Use the handset's existing instruction outlining.
+            *(["-Cllvm-args=--enable-machine-outliner=always", "-Cllvm-args=--machine-outliner-reruns=2", "-Cllvm-args=--enable-linkonceodr-outlining"] if arch == "aarch64" and (name == "open" or target == "fogona" and name in ("radio", "display", "bluetooth", "storage")) else []),
             # A component is under 1 MiB (package_window), so one instruction reaches
             # any of its addresses instead of two. Not the handsets' Radio, whose
             # private RAM is linked at 0x02800000.
@@ -614,6 +624,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
             *(["--cfg", "files_bridge"] if name == "files" else []),
             *(["--cfg", "open_runtime"] if name == "open" else []),
+            *(["--cfg", "agent_support"] if name == "open" and support_manifest else []),
             # its loops over pixels are compiled by themselves, for speed (`pixels_cmd`)
             *(["--cfg", "pixels_apart"] if name == "open" and arch == "aarch64" else []),
             *(["--cfg", "no_bluetooth"] if name == "open" and no_bluetooth else []),

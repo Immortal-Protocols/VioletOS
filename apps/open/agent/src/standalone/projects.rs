@@ -455,6 +455,14 @@ pub(super) fn install_payload(
 }
 
 #[cfg(test)]
+pub(super) fn test_install() -> InstallPlan {
+    let project = Project {
+        name: "counter".into(), title: "Counter".into(), source: String::new(), capabilities: vec![],
+    };
+    InstallPlan { project, restored: None, expected: None, head: None }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn project(name: &str) -> Project {

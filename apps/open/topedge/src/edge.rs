@@ -929,6 +929,7 @@ impl Edge {
             return;
         }
         self.seen = on;
+        if !on { self.talk.phone.finish(true); }
         self.old.clear();
         if on {
             self.anew = true;
@@ -1596,6 +1597,16 @@ impl Edge {
 
     pub fn touch(&mut self, e: &Event, f: &Typography) {
         let (x, y) = (e.x as f32 / 2.0, e.y as f32 / 2.0);
+        if self.talk.phone.active() {
+            if e.kind == TOUCH_UP {
+                self.talk.phone.finish(e.code == 1);
+                self.finger = None;
+                self.touch.up();
+                self.thumb.goes_back(self.still);
+                self.close();
+            }
+            return;
+        }
         if self.power.is_some() {
             return self.powers(e, x, y);
         }
@@ -1653,6 +1664,11 @@ impl Edge {
             }
             _ => Did::Nothing,
         };
+        if self.thumb.selected() == Some(0) && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE)
+            && self.talk.phone.begin("edge") {
+            self.touch_signal("press");
+            return;
+        }
         match did {
             Did::Nothing => {}
             Did::Meant => self.touch_signal("tick"),
@@ -1758,6 +1774,12 @@ impl Edge {
                 }
                 self.until = self.until.map(|u| u.max(self.now + 1.0));
             }
+        }
+        if matches!(finger.hit, Some(Hit::Switch(n)) if matches!(ALL[n].does, Does::Violet("talk")))
+            && self.talk.phone.begin("edge") {
+            self.touch_signal("press");
+            self.finger = Some(finger);
+            return;
         }
         if let On::Slider(n) = finger.on {
             let (s, left) = self.slide(n);
