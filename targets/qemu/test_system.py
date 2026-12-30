@@ -171,6 +171,8 @@ if STAGE == "trial":
         struct.pack_into("<I", low, 0x2000 + 13 * 4, struct.unpack_from("<I", low, 0x2000 + 13 * 4)[0] | 1)
         time.sleep(0.65 if hold else 0.15)
         struct.pack_into("<I", low, 0x2000 + 17 * 4, 0)
+        if hold:
+            time.sleep(1.1)  # cover both asleep half-second polls so release is observed
     before = everything().count("screen off, locked")
     power(hold=True)
     until("the power key turns the screen off and locks", lambda: everything().count("screen off, locked") > before, 15)
@@ -760,6 +762,8 @@ def power(hold=False):
     struct.pack_into("<I", low, 0x2000 + 13 * 4, struct.unpack_from("<I", low, 0x2000 + 13 * 4)[0] | 1)
     time.sleep(0.65 if hold else 0.15)
     struct.pack_into("<I", low, 0x2000 + 17 * 4, 0)
+    if hold:
+        time.sleep(1.1)  # cover both asleep half-second polls so release is observed
 def key(k):
     # Display's keypad (system/compositor/trusted.rs pad_rect): 1-9, DEL 0 OK.
     n = {"0": 10, "OK": 11}[k] if k in ("0", "OK") else int(k) - 1
@@ -820,8 +824,9 @@ n = everything().count("screen off, locked")
 power(hold=True)
 until("the power key turns the screen off and locks", lambda: everything().count("screen off, locked") > n, 15)
 time.sleep(0.15)
+wake = everything().count("screen on")
 power()
-until("the screen comes back locked", lambda: "trusted ui: locked" in everything()[start:], 15)
+until("the screen comes back locked", lambda: everything().count("screen on") > wake and "trusted ui: locked" in everything()[start:], 15)
 time.sleep(0.50)  # exceed trusted.rs ARM_NS (400ms) on lock screen overlay
 if px(2, 2) != ACCENT or px(45, 805) != PANEL:
     fail(f"the lock screen is not on screen ({px(2, 2):#x} at the band, {px(45, 805):#x} on a key)")

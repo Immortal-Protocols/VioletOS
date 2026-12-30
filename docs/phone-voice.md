@@ -28,6 +28,22 @@ No model binaries or machine-specific artifact paths are committed. `image/phone
 
 `tools/prepare_phone_voice.py` prepares the complete pinned voice bundle from explicit local model inputs. `tools/agent_support.py stage` stages the browser, voice, qualified Native Tools and SDK bundles into local content-addressed files. Their manifest must match the signed OS. `tools/agent_release.py` packages those files with the signed OS for the factory installer. It authenticates against the OS's embedded manifest, without an external asset service.
 
+A release preparer can stage the four local `.vbdl` files with:
+
+```sh
+python3 tools/agent_support.py stage --browser browser.vbdl --voice voice.vbdl \
+  --tools native-tools.vbdl --sdk violet-sdk.vbdl --out local-support \
+  --expected image/agent-support.json
+python3 tools/agent_release.py --os signed.vota --kit local-support --out factory.vkit
+```
+
+Pass `factory.vkit` as the factory setup release bundle. Both commands operate on
+local files; the inner signed OS remains authoritative. `--include` without values
+creates an OS-only kit without reading model payloads, for an unchanged installed
+support set. The normal signed `.vota` also remains an OS-only update artifact.
+The current four support packages total about 950 MiB, stored once rather than in
+each boot slot. Factory transfer time still depends on USB throughput.
+
 The Missions trial proves the interaction on a preprovisioned Moto G Play 2024. Host tests additionally cover offline factory provisioning, installed-version reuse, interrupted transfers and selecting retained support across simulated slot changes. A new physical factory rehearsal and Moto G Pure live-voice qualification have not been performed in this task.
 
 ## Diagnostics
