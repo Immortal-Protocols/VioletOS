@@ -110,8 +110,6 @@ jobs:
         run: |
           rustup toolchain install 1.91.1 --profile minimal --target aarch64-unknown-none --target aarch64-unknown-linux-musl &
           rust=$!
-          # Its first start takes 5 seconds, and the next step asks for its version.
-          swiftc --version > /dev/null 2>&1 &
           brew install dtc ninja
           # The emulator takes 20 seconds and only the boot needs it: the last test step waits for it.
           nohup bash -c 'brew install qemu > "$RUNNER_TEMP/qemu.log" 2>&1; echo $? > "$RUNNER_TEMP/qemu.done"' > /dev/null 2>&1 < /dev/null &
@@ -171,24 +169,18 @@ jobs:
         with:
           path: build/sel4/downloads
           key: sel4-downloads-${{ hashFiles('kernel/sel4/build.py') }}
-      - name: Companion Swift host tests, while the AArch64 image builds
+      - name: Companion Swift host tests
         env:
-          PRESUBMIT: ${{ github.event_name != 'workflow_dispatch' && '1' || '0' }}
-        run: |
-          # A restored venv is current: checkout made its requirements look newer.
-          if [[ -f build/sel4/venv/.deps ]]; then touch build/sel4/venv/.deps; fi
-          VIOLET_PRESUBMIT="$PRESUBMIT" python3 tools/run_unit_tests.py --swift-only > "$RUNNER_TEMP/swift.log" 2>&1 &
-          swift=$!
-          image=0; VIOLET_DEV_KEY_SEED=ci make qemu-image || image=$?
-          tests=0; wait "$swift" || tests=$?
-          cat "$RUNNER_TEMP/swift.log"
-          echo "image build: exit $image, Swift host tests: exit $tests"
-          [[ "$image" == 0 && "$tests" == 0 ]]
+          VIOLET_PRESUBMIT: ${{ github.event_name != 'workflow_dispatch' && '1' || '0' }}
+        run: python3 tools/run_unit_tests.py --swift-only
       - name: QEMU tests on AArch64 (supervisor boot, open apps)
         env:
           VIOLET_BOOT_SMOKE: ${{ github.event_name != 'workflow_dispatch' && '1' || '0' }}
           VIOLET_DEV_KEY_SEED: ci
         run: |
+          # A restored venv is current: checkout made its requirements look newer.
+          if [[ -f build/sel4/venv/.deps ]]; then touch build/sel4/venv/.deps; fi
+          make qemu-image
           until [[ -f "$RUNNER_TEMP/qemu.done" ]]; do sleep 1; done
           cat "$RUNNER_TEMP/qemu.log"
           [[ "$(cat "$RUNNER_TEMP/qemu.done")" == 0 ]]
