@@ -16,7 +16,7 @@ const ROOT: &str = "/apps/agent-zoey";
 // Keep the original byte boundary for matching later deltas and slicing the
 // confirmed suffix. Only strip presentation markers at the voice model boundary.
 fn spoken(text: &str) -> String {
-    text.replace("**", "").replace("__", "")
+    text.replace("**", "").replace("__", "").replace('`', "")
 }
 
 fn sentence(text: &str) -> Option<&str> {
@@ -35,24 +35,17 @@ fn sentence(text: &str) -> Option<&str> {
                 continue;
             }
         }
-        if end < 8 || body.contains('`') {
+        if end < 8 {
             return None;
         }
         let word = body.split_whitespace().last()?.trim_matches(['*', '_']);
         if mark == "." && word.len() < 4 && word.chars().all(char::is_alphabetic) {
             return None;
         }
-        let mut boundary = end + 1;
-        for marker in ["**", "__"] {
-            if body.matches(marker).count() % 2 == 1 {
-                if !tail.starts_with(marker) {
-                    return None;
-                }
-                boundary += marker.len();
-            }
-        }
-        let (line, rest) = text.split_at_checked(boundary)?;
-        return (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(line);
+        // Keep the same prefix even when closing markup arrives in a later delta.
+        let rest = tail.trim_start_matches(['*', '_', '`']);
+        return (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            .then_some(&text[..end + 1]);
     }
     None
 }
@@ -119,7 +112,7 @@ fn speculate<W: Write>(
         if tail.is_empty() || stopped.load(Ordering::Acquire) {
             return None;
         }
-        match synth.stream(&spoken(&tail)) {
+        match synth.stream(&tail) {
             Ok(next) if next.sample_rate() == 24_000 => stream = next,
             _ => return Some(Err(FAILED)),
         }
@@ -254,7 +247,7 @@ impl Playback {
             if is_text && sentence(&text) == Some(&p.candidate) {
                 super::timing::mark("spec_confirm", p.candidate.len());
                 p.gate.store(CONFIRMED, Ordering::Release);
-                let tail = text[p.candidate.len()..].trim_start().to_owned();
+                let tail = spoken(&text[p.candidate.len()..]).trim_start().to_owned();
                 let _ = p.confirm.send(tail);
                 self.active = Some((p.cancel, p.result));
                 return Ok(());
@@ -589,7 +582,6 @@ mod tests {
             "Hello from Violet...",
             "Hello from Dr. Smith.",
             "Temperature is 59.",
-            "Hello from `Violet`.",
         ] {
             assert_eq!(sentence(s), None);
         }
@@ -600,13 +592,17 @@ mod tests {
             "It’s **59°F (15°C) and mostly cloudy** in Venice, California.",
             "It’s **56°F (13°C) and raining** in San Francisco.",
             "It’s **59.5°F** outside.",
-            "The temperature is **59.5 degrees.**",
+            "Hello from `Violet`.",
         ] {
             for (end, _) in line.char_indices() {
                 assert_eq!(sentence(&line[..end]), None);
             }
             assert_eq!(sentence(line), Some(line));
             assert_eq!(sentence(&format!("{line} More rain tomorrow.")), Some(line));
+        }
+        let prefix = "The temperature is **59.5 degrees.";
+        for suffix in ["", "*", "**", "** More rain.", " More rain.**"] {
+            assert_eq!(sentence(&format!("{prefix}{suffix}")), Some(prefix));
         }
         assert_eq!(sentence("Check 3.14. More."), Some("Check 3.14."));
         assert_eq!(spoken("It’s **59°F**."), "It’s 59°F.");
