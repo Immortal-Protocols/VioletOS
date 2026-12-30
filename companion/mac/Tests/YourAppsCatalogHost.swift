@@ -248,7 +248,8 @@ enum YourAppsCatalogHost {
                      "emulator_input_swipe": "Tried it by touch", "emulator_input_multitouch": "Tried it by touch", "emulator_input_tap": "Tried it by touch",
                      "emulator_apps_install": "Installed it", "install_app": "Installed it", "emulator_apps_launch": "Opened it",
                      "emulator_apps_build": "Built it", "emulator_logs": "Read the log", "emulator_apps_list": "Looked at the apps",
-                     "emulator_ui_tree": "Read the screen", "something_new": "Used a tool", "a tool": "calling a tool"]
+                     "emulator_ui_tree": "Read the screen", "app_api": "Used the app",
+                     "something_new": "Used a tool", "a tool": "calling a tool"]
         for (tool, said) in tools { precondition(StepFold.tidy("calling " + tool) == said, "\(tool): \(StepFold.tidy("calling " + tool))") }
         precondition(StepFold.tidy("Calling the owner back") == "Calling the owner back")
         // an install is reported by the builder and then by the Mac: one line, one install

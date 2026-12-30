@@ -222,6 +222,24 @@ VIOLET_LOCAL_TOOLS = [
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
     }},
     {"type": "function", "function": {
+        "name": "app_api",
+        "description": (
+            "Discover or invoke a foreground app's violet::app_api operation on the selected device. "
+            "Use action='discover', then action='call' with pid and method."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["discover", "call"]},
+                "pid": {"type": "integer", "minimum": 1},
+                "method": {"type": "string"},
+                "payloadText": {"type": "string"},
+                "payloadHex": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    }},
+    {"type": "function", "function": {
         "name": "share_app",
         "description": (
             "Publish a built app to GitHub when the owner asks to share it. The first call shares nothing and returns "

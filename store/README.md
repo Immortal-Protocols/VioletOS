@@ -116,8 +116,9 @@ release response when available and fetches any other reviewed tag by name.
 Only matching reviewed digests can add offers outside the recent window.
 Signed rows include GitHub’s UTC publication date and are sorted newest
 first. It excludes drafts, prereleases, binaries without GitHub
-SHA-256 and malformed manifests. It reads only VMF1 or VBDL metadata and
-caches by digest. A live test of the Hypernova v0.1.0 ELF returned 206 for
+SHA-256 and malformed manifests. It reads bounded ranges of VMF1 and VBDL metadata,
+the entrypoint and its program headers. It caches compatibility by artifact
+digest, extension and size, then checks each release’s install policy separately. A live test of the Hypernova v0.1.0 ELF returned 206 for
 bytes 0–63 after redirects. Missing ranges, network errors, partial search
 (including the 1,000-result ceiling), bad signatures or a file above 2 MiB
 abort publication. Investigate failed runs and stale Pages before changing
@@ -165,6 +166,17 @@ uses the Store reader with a separate file in its own sandbox. Each reader
 limits refresh attempts to once per minute. If a refresh fails, search may
 use an unexpired verified copy. An expired or missing catalog is reported
 as unavailable so an outage cannot masquerade as an empty search.
+
+Each inspected asset carries a signed `compatibility` object. Its
+`program` is `aarch64`, `aarch32` or `python`. The fields `min_api`,
+`requires` and `staged_bytes` describe the minimum system API, mandatory
+features and space needed for the packaged app. Permission declarations
+stay separate. Where a release includes an install policy, the signed row
+also carries `policy_api`, `policy_sha256` and `update_policy`.
+
+Run full discovery and verify the published pair before distributing clients
+that require these fields. An older signed row without compatibility facts
+stays visible with Get disabled on those clients.
 
 On the first discovery each UTC day, the existing releases request samples
 up to 100 records. `statistics` contains `sampled_at` (Unix seconds),
