@@ -64,6 +64,21 @@ remain independent of this compression change.
 
 ## Host checks
 
+One XT2163DL developer build with Rust 1.91.1 and Ladybird's Rust 1.98
+included 24 base executables and the bundled Python runtime. The 71 MiB
+newc archive compressed to 13.6 MiB. The complete v2 payload had about
+282 KiB spare. Check the current output since code, keys and compiler
+versions can change the compressed size.
+
+| Independent limit | Measured bytes | Available bytes |
+| --- | ---: | ---: |
+| Open Runtime, mapped | 753,664 | 786,432 |
+| Factory catalog, all 16 services | 1,645,144 | 2,097,152 |
+| Same catalog in an installed service bank | 1,645,144 | 1,507,328 |
+
+The factory image fits. Installing a single service still requires the
+whole catalog to fit in one bank, which it does not with all 16 services.
+
 From the repository root run
 
 ```sh
@@ -97,5 +112,7 @@ both the factory limit and the smaller installed bank limit. Verify the
 archive includes Settings, Hypernova, Python and the remaining base apps.
 Only the first build should include Bitchat. On a test handset check the
 unpack time and boot status, then open Settings and inspect the Bluetooth
-page with Wi-Fi on and off. The Bluetooth service and Settings UI are
-separate from the ramdisk codec.
+page with Wi-Fi on and off. An off controller should offer to turn Wi-Fi
+on. If the service is waiting for its bond store or has no free client
+slots, Settings should offer Retry. It should never report absent hardware
+for either of these conditions.
