@@ -469,6 +469,9 @@ pub extern "C" fn storage_task() {
     // XTS on the AES instructions once the CPU is known to have them.
     #[cfg(disk_reports_aes)]
     crypt::use_aes_instructions(disk.as_ref().is_some_and(|d| d.cpu_has_aes()));
+    // The AArch64 emulator's CPUs all have them (image/packages/build.py).
+    #[cfg(emulator_aes)]
+    crypt::use_aes_instructions(true);
     // Before anything that can take long or fail: the supervisor limits the
     // time a trial has to become healthy. The loader says so as well, unless
     // the image has no modem firmware to read from UFS.

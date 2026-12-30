@@ -1,7 +1,7 @@
 //! Modern virtio-mmio, queue zero, one outstanding request, eight slots.
 //! Bootstrap maps one dedicated uncached DMA page and the device into this task.
 //! Layout within the page: descriptors at 0, available at 128, used at 160,
-//! request header at 256, status at 272 and one sector at 512.
+//! request header at 256, status at 272 and up to RUN sectors at 512.
 use crate::journal::Sector;
 use core::ptr::{read_volatile, write_volatile};
 #[allow(dead_code)]
@@ -19,6 +19,8 @@ const DMA: usize = 0x0b000000;
 const PHYS: u32 = 0x49203000;
 #[cfg(not(package_volume))]
 const PHYS: u32 = 0x49200000;
+/// The sectors one request carries: what is left of the DMA page.
+const RUN: usize = (4096 - 512) / 512;
 fn reg(offset: usize) -> u32 {
     unsafe { read_volatile((MMIO + offset) as *const u32) }
 }
@@ -114,9 +116,12 @@ impl Disk {
             write_volatile(p.add(3), u32::from(flags) | (u32::from(next) << 16));
         }
     }
-    fn request(&mut self, kind: u32, sector: usize, data: &mut Sector) -> Result<(), ()> {
+    /// `data`: 1 to RUN whole sectors from `sector` on.
+    fn request(&mut self, kind: u32, sector: usize, data: &mut [u8]) -> Result<(), ()> {
+        let bytes = data.len();
         // Bound the queue to the app journals.
-        if self.retired || sector >= self.sectors {
+        if self.retired || bytes == 0 || bytes % 512 != 0 || bytes > RUN * 512
+            || sector >= self.sectors || bytes / 512 > self.sectors - sector {
             return Err(());
         }
         let flush = kind == 4;
@@ -128,11 +133,11 @@ impl Disk {
             write_volatile(header.add(3), 0);
             write_volatile((DMA + 272) as *mut u8, 0xff);
             if kind == 1 {
-                core::ptr::copy_nonoverlapping(data.as_ptr(), (DMA + 512) as *mut u8, 512);
+                core::ptr::copy_nonoverlapping(data.as_ptr(), (DMA + 512) as *mut u8, bytes);
             }
         }
         Self::descriptor(0, 256, 16, 1, if flush { 2 } else { 1 });
-        Self::descriptor(1, 512, 512, if kind == 0 { 3 } else { 1 }, 2);
+        Self::descriptor(1, 512, bytes as u32, if kind == 0 { 3 } else { 1 }, 2);
         Self::descriptor(2, 272, 1, 2, 0);
         let slot = usize::from(self.index % 8);
         unsafe {
@@ -160,7 +165,7 @@ impl Disk {
         }
         if kind == 0 {
             unsafe {
-                core::ptr::copy_nonoverlapping((DMA + 512) as *const u8, data.as_mut_ptr(), 512);
+                core::ptr::copy_nonoverlapping((DMA + 512) as *const u8, data.as_mut_ptr(), bytes);
             }
         }
         set(0x64, reg(0x60));
@@ -170,6 +175,18 @@ impl Disk {
         let mut bytes = [0; 512];
         self.request(0, index, &mut bytes)?;
         Ok(bytes)
+    }
+    /// Whole sectors from `first` on, RUN to a request, once all of them are
+    /// inside an extent of `count` sectors at `base`. (Writes stay a sector a
+    /// request, so a power cut tears no more than one.)
+    fn read_run(&mut self, base: usize, count: usize, first: usize, buf: &mut [u8]) -> Result<(), ()> {
+        if buf.len() % 512 != 0 || first.checked_add(buf.len() / 512).map_or(true, |end| end > count) {
+            return Err(());
+        }
+        for (k, run) in buf.chunks_mut(RUN * 512).enumerate() {
+            self.request(0, base + first + k * RUN, run)?;
+        }
+        Ok(())
     }
     pub fn write(&mut self, index: usize, bytes: &mut Sector) -> Result<(), ()> {
         self.request(1, index, bytes)
@@ -237,14 +254,11 @@ impl Disk {
             return Err(());
         }
         self.write(self.data.first as usize + index, bytes)
-    }    /// `buf.len() / 512` sectors of the data extent from `index`, a sector at a time (virtio here).
+    }
+    /// `buf.len() / 512` sectors of the data extent from `index`.
     #[allow(dead_code)]
     pub fn data_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
-        if buf.len() % 512 != 0 { return Err(()); }
-        for (k, s) in buf.chunks_exact_mut(512).enumerate() {
-            s.copy_from_slice(&self.data_read(index + k)?);
-        }
-        Ok(())
+        self.read_run(self.data.first as usize, self.data_sectors(), index, buf)
     }
     #[allow(dead_code)]
     pub fn data_write_run(&mut self, index: usize, buf: &[u8]) -> Result<(), ()> {
@@ -256,11 +270,7 @@ impl Disk {
     }
     #[allow(dead_code)]
     pub fn app_read_run(&mut self, index: usize, buf: &mut [u8]) -> Result<(), ()> {
-        if buf.len() % 512 != 0 { return Err(()); }
-        for (k, s) in buf.chunks_exact_mut(512).enumerate() {
-            s.copy_from_slice(&self.app_read(index + k)?);
-        }
-        Ok(())
+        self.read_run(extent::qemu_apps(self.sectors).0, self.app_sectors(), index, buf)
     }
     #[allow(dead_code)]
     pub fn app_write_run(&mut self, index: usize, buf: &[u8]) -> Result<(), ()> {
