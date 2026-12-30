@@ -243,7 +243,10 @@ impl Agent {
         }
         let result=p.live.capture.as_mut().and_then(live::Capture::poll);
         match result {
-            Some(Ok(live::Signal::Ready))=>self.dirty=true,
+            Some(Ok(live::Signal::Ready)) => {
+                p.live.resume_after = None;
+                self.dirty = true;
+            }
             Some(Ok(live::Signal::Audio(pcm)))=>{
                 p.live.pause();p.system_hold=true;p.voice_turn=true;
                 match speech::Turn::transcribe(pcm){Ok(turn)=>p.speech=Some(turn),Err(e)=>{p.live.stop();p.page.notice=e;self.composer.message=e.into();}}
@@ -265,7 +268,9 @@ impl Agent {
         #[cfg(feature="phone-live")]
         if let Some(p)=self.phone.as_ref().filter(|p|p.live.enabled){
             if p.page.busy!=Busy::Idle {return "thinking";}
-            return if p.live.capture.as_ref().is_some_and(|c|c.ready){"listening"}else{"connecting"};
+            // The speaker drain and mic reopen belong to the same live session.
+            if p.live.resume_after.is_some() { return "speaking"; }
+            return if p.live.capture.as_ref().is_some_and(|c| c.ready) { "listening" } else { "connecting" };
         }
         "idle"
     }
@@ -624,6 +629,13 @@ mod tests {
         a.poll_phone_live();
         assert!(a.phone.as_ref().unwrap().live.capture.is_none());
         assert!(a.phone.as_ref().unwrap().live.enabled);
+        assert_eq!(a.phone_voice_phase(), "speaking");
+        let p = a.phone.as_mut().unwrap();
+        p.live.resume_after = Some(Instant::now());
+        p.live.capture = Some(live::Capture::queued_for_test(live::Signal::Ready));
+        assert_eq!(a.phone_voice_phase(), "speaking");
+        a.poll_phone_live();
+        assert_eq!(a.phone_voice_phase(), "listening");
         a.cancel_phone_mic();
     }
     #[cfg(feature = "phone-live")]
