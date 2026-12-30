@@ -72,9 +72,65 @@ impl Pending {
     }
 }
 
+// One clock per spoken turn. The decoder can be seconds ahead of the
+// speaker. Only successful output writes advance the shared caption timeline.
+#[derive(Default)]
+struct Captions {
+    words: crate::said::Said,
+    timeline: crate::voice::Timeline,
+    first: usize,
+    written: usize,
+    until: Option<Instant>,
+    shown: usize,
+}
+type Track = Arc<std::sync::Mutex<Captions>>;
+
+impl Captions {
+    fn generated(&mut self, segment: u32, samples: usize) {
+        self.words.sound(segment, samples);
+        if segment == 1 { self.first += samples; }
+    }
+
+    fn output(&mut self, mut samples: usize, now: Instant) {
+        let mut at = self.until.unwrap_or(now).max(now);
+        while samples > 0 {
+            let (id, offset, n) = if self.written < self.first {
+                (1, self.written, samples.min(self.first - self.written))
+            } else {
+                (2, self.written - self.first, samples)
+            };
+            let end = at + std::time::Duration::from_secs_f64(n as f64 / 24_000.);
+            self.timeline.push(id, offset, n, at, end);
+            self.written += n;
+            samples -= n;
+            at = end;
+        }
+        self.until = Some(at);
+    }
+
+    fn caption(&mut self, now: Instant) -> (String, usize) {
+        self.words.step(&self.timeline, now);
+        let (text, count) = self.words.told();
+        self.shown = self.shown.max(count);
+        (text, self.shown)
+    }
+}
+
+struct CaptionOutput<W>(W, Track);
+impl<W: Write> Write for CaptionOutput<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(data)?;
+        // upsample emits two 16-bit output samples per 24 kHz input sample.
+        self.1.lock().unwrap().output(data.len() / 4, Instant::now());
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
+}
+
 fn speculate<W: Write>(
     synth: &Synth,
     candidate: String,
+    track: Track,
     confirmation: mpsc::Receiver<String>,
     gate: &AtomicU8,
     stopped: &AtomicBool,
@@ -89,11 +145,17 @@ fn speculate<W: Write>(
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
+    let progress = track.clone();
+    progress.lock().unwrap().words.piece(1, 1, &spoken(&candidate), &[]);
     let mut waiting = true;
     let blocks = std::iter::from_fn(move || {
+        let segment = if waiting { 1 } else { 2 };
         if let Some(block) = stream.next() {
-            return Some(block.map_err(|_| FAILED));
+            return Some(block.map_err(|_| FAILED).inspect(|v| {
+                progress.lock().unwrap().generated(segment, v.len());
+            }));
         }
+        progress.lock().unwrap().words.end(segment);
         if !std::mem::take(&mut waiting) {
             return None;
         }
@@ -112,11 +174,14 @@ fn speculate<W: Write>(
         if tail.is_empty() || stopped.load(Ordering::Acquire) {
             return None;
         }
+        progress.lock().unwrap().words.piece(1, 2, &tail, &[]);
         match synth.stream(&tail) {
             Ok(next) if next.sample_rate() == 24_000 => stream = next,
             _ => return Some(Err(FAILED)),
         }
-        Some(stream.next().and_then(|p| p.ok()).ok_or(FAILED))
+        Some(stream.next().and_then(|p| p.ok()).ok_or(FAILED).inspect(|v| {
+            progress.lock().unwrap().generated(2, v.len());
+        }))
     });
     pump(blocks, stopped, || {
         match gate.compare_exchange(READY, EARLY, Ordering::AcqRel, Ordering::Acquire) {
@@ -124,11 +189,12 @@ fn speculate<W: Write>(
             Err(CONFIRMED) => (),
             _ => return None,
         }
-        open()
+        open().map(|out| CaptionOutput(out, track))
     })
 }
 #[derive(Default)]
 pub(super) struct Playback {
+    captions: Track,
     pub(super) waiting: Option<Ticket>,
     cache: Arc<OnceLock<Result<Synth>>>,
     pending: Option<Pending>,
@@ -137,6 +203,11 @@ pub(super) struct Playback {
     active: Option<(Arc<AtomicBool>, mpsc::Receiver<Result<()>>)>,
 }
 impl Playback {
+    pub(super) fn caption(&self) -> (String, usize) {
+        if !self.active() { return (String::new(), 0); }
+        self.captions.lock().unwrap().caption(Instant::now())
+    }
+
     // Overlap the cold load with recording. The worker and the UI share only
     // the cache handle, so focus loss never waits for a disk read or inference.
     pub(super) fn warm(&mut self) {
@@ -207,6 +278,8 @@ impl Playback {
         let candidate = line.to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
+        self.captions = Track::default();
+        let track = self.captions.clone();
         let cache = self.cache.clone();
         let gate = Arc::new(AtomicU8::new(READY));
         let permit = gate.clone();
@@ -220,6 +293,7 @@ impl Playback {
                     speculate(
                         synth,
                         line,
+                        track,
                         confirmation,
                         &permit,
                         &stopped,
@@ -261,13 +335,15 @@ impl Playback {
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
         let cache = self.cache.clone();
+        self.captions = Track::default();
+        let track = self.captions.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("phonon".into())
             .spawn(move || {
                 let _ = tx.send(
                     cached(&cache)
-                        .and_then(|synth| speak(synth, &text, &stopped, crate::voice::open_audio)),
+                        .and_then(|synth| speak(synth, &text, track, &stopped, crate::voice::open_audio)),
                 );
             })
             .map_err(|_| FAILED)?;
@@ -494,6 +570,7 @@ fn consume<W: Write>(
 fn speak<W: Write>(
     synth: &Synth,
     text: &str,
+    track: Track,
     stopped: &AtomicBool,
     open: impl FnOnce() -> Option<W>,
 ) -> Result<()> {
@@ -505,12 +582,45 @@ fn speak<W: Write>(
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
-    pump(stream.map(|part| part.map_err(|_| FAILED)), stopped, open)
+    track.lock().unwrap().words.piece(1, 1, &spoken(text), &[]);
+    let progress = track.clone();
+    let mut stream = stream;
+    let blocks = std::iter::from_fn(move || {
+        let block = stream.next();
+        let mut state = progress.lock().unwrap();
+        match &block {
+            Some(Ok(v)) => state.generated(1, v.len()),
+            None => state.words.end(1),
+            _ => (),
+        }
+        block.map(|part| part.map_err(|_| FAILED))
+    });
+    pump(blocks, stopped, || open().map(|out| CaptionOutput(out, track)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn captions_follow_written_audio_across_the_streamed_sentence_boundary() {
+        let mut c = Captions::default();
+        let now = Instant::now();
+        c.words.piece(1, 1, "Hello there.", &[]);
+        c.generated(1, 24000);
+        c.words.end(1);
+        c.words.piece(1, 2, "More words.", &[]);
+        c.generated(2, 24000);
+        c.words.end(2);
+        assert_eq!(c.caption(now).1, 0);
+        c.output(12000, now);
+        assert_eq!(c.caption(now).1, 1);
+        let later = now + std::time::Duration::from_secs(2);
+        assert!(c.caption(later).1 <= 2);
+        c.output(36000, later);
+        assert_eq!(c.caption(later).1, 2);
+        assert_eq!(c.caption(later + std::time::Duration::from_secs(2)),
+                   ("Hello there. More words.".to_owned(), 4));
+    }
     #[test]
     fn reserve_precedes_output_and_preserves_signal_across_blocks() {
         let stop = AtomicBool::new(false);
@@ -691,7 +801,7 @@ mod tests {
         let gate = AtomicU8::new(READY);
         let stop = AtomicBool::new(false);
         let mut audio = ConfirmOnWrite(Vec::new(), Some(tx));
-        speculate(&synth, draft.into(), rx, &gate, &stop, || Some(&mut audio)).unwrap();
+        speculate(&synth, draft.into(), Track::default(), rx, &gate, &stop, || Some(&mut audio)).unwrap();
         assert_eq!(gate.load(Ordering::Acquire), EARLY);
         let expected = [draft, next]
             .iter()
@@ -706,6 +816,7 @@ mod tests {
         assert!(speculate(
             &synth,
             draft.into(),
+            Track::default(),
             rx,
             &AtomicU8::new(READY),
             &stop,

@@ -3355,7 +3355,10 @@ fn main() {
                     }
                 }
             }
-            let caption = if !on_phone && live && phase == "speaking" {
+            let focused = if on_phone { local.as_deref().unwrap().focused } else { a.focused };
+            let caption = if on_phone && !focused && phase == "speaking" {
+                local.as_deref().unwrap().phone_caption()
+            } else if !on_phone && live && phase == "speaking" {
                 a.said.step(&timeline.lock().unwrap(), Instant::now());
                 a.said.told()
             } else { (String::new(), 0) };
@@ -3365,7 +3368,7 @@ fn main() {
             }
             let edge = edge_status(phase, a.activity, building).map(|(word, sign)| {
                 let say = violet::top::Say::word(word, sign).opens("/apps/agent").talks(live);
-                if !a.focused && caption.1 > 0 { say.says(&caption.0, caption.1) } else { say }
+                if !focused && caption.1 > 0 { say.says(&caption.0, caption.1) } else { say }
             });
             if edge != last_edge {
                 let ok = match &edge {

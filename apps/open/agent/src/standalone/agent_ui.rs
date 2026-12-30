@@ -256,6 +256,13 @@ impl Agent {
             None=>(),
         }
     }
+    pub(crate) fn phone_caption(&self) -> (String, usize) {
+        #[cfg(feature = "phone-voice")]
+        if let Some(p) = &self.phone {
+            return p.playback.caption();
+        }
+        (String::new(), 0)
+    }
     pub(crate) fn phone_voice_phase(&self) -> &'static str {
         #[cfg(feature = "phone-voice")]
         if let Some(p)=self.phone.as_ref() {
