@@ -6,6 +6,7 @@ use super::camera::{self, Camera, Sprung, Trail, BOTTOM, HEIGHT, MIDDLE, PEEK, T
 use super::draw;
 use super::gather::{self, Gathering, Glide, Glides, Spot};
 use super::ground::{self, Ground, Taken, Tones};
+use super::online::Online;
 use super::sheets::{self, STYLES};
 use super::tiles::Cache;
 use super::world::*;
@@ -186,6 +187,7 @@ pub struct Maps {
     you: (f64, f64),
     catalog: Vec<Atlas>,
     ground: Arc<Ground>,
+    online: Option<Online>,
     tiles: Option<Cache>,
     loaded: Option<(f64, f64, f64)>,
     pub sites: Vec<Site>,
@@ -242,6 +244,32 @@ fn inside(x: f32, y: f32, left: f32, top: f32, w: f32, h: f32) -> bool {
     x >= left && x < left + w && y >= top && y < top + h
 }
 
+fn local_ground(origin: Point, cam: Camera, loaded: Option<(f64, f64, f64)>,
+                lookup: impl FnOnce(Point, f64) -> Option<Scene>) -> Option<(Arc<Ground>, f64)> {
+    let need = f64::from((WIDTH / 2.0 + 12.0).hypot(BOTTOM - MIDDLE.1 + 12.0)) / cam.z;
+    if loaded.is_some_and(|(x, y, reach)| (cam.x - x).hypot(cam.y - y) + need <= reach) {
+        return None;
+    }
+    let reach = (need * 1.6).clamp(1200.0, 9000.0).max(need);
+    let centre = moved(origin, cam.x, cam.y);
+    let ground = lookup(centre, reach).map(|s| Arc::new(Ground::of(&s, origin))).unwrap_or_default();
+    Some((ground, reach))
+}
+
+#[test]
+fn local_lookup_follows_camera_only_beyond_loaded_radius() {
+    let origin = Point { lat: 52.37308, lon: 4.89255 };
+    let db = Atlas::open(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap"))).unwrap();
+    let mut cam = Camera { x: 0., y: 0., z: camera::FIRST };
+    let (ground, reach) = local_ground(origin, cam, None, |p, r| Some(db.around(p, r).unwrap())).unwrap();
+    assert!(ground.is_empty());
+    let loaded = Some((0., 0., reach));
+    cam.x = 5.;
+    assert!(local_ground(origin, cam, loaded, |_, _| panic!()).is_none());
+    cam.x = reach;
+    assert!(local_ground(origin, cam, loaded, |p, _| { assert!(p.lon > origin.lon); None }).is_some());
+}
+
 impl Maps {
     pub fn new() -> Self {
         let catalog = ["/data/lastbook-map.vmap", "/etc/lastbook-map.vmap"].iter().filter_map(|p| Atlas::open(Path::new(p)).ok()).collect();
@@ -257,6 +285,7 @@ impl Maps {
             you: (0.0, 0.0),
             catalog,
             ground: Arc::default(),
+            online: None,
             tiles: None,
             loaded: None,
             sites: Vec::new(),
@@ -319,6 +348,7 @@ impl Maps {
             self.look_at(0.0, 0.0, camera::FIRST);
             self.panned = false;
             self.loaded = None;
+            self.online = None;
             self.load();
             return;
         };
@@ -355,6 +385,7 @@ impl Maps {
         self.origin = None;
         self.tiles = None;
         self.ground = Arc::default();
+        self.online = None;
         self.loaded = None;
         self.sites.clear();
         self.names.clear();
@@ -395,24 +426,23 @@ impl Maps {
     fn load(&mut self) {
         let Some(origin) = self.origin else { return };
         let cam = self.camera();
-        let need = f64::from((WIDTH / 2.0 + 12.0).hypot(BOTTOM - MIDDLE.1 + 12.0)) / cam.z;
-        if self.loaded.is_some_and(|(x, y, reach)| (cam.x - x).hypot(cam.y - y) + need <= reach) {
-            return;
+        let Some((ground, reach)) = local_ground(origin, cam, self.loaded, |centre, reach| {
+            self.catalog.iter().filter_map(|db| db.around(centre, reach).ok()).find(|scene| !scene.shapes.is_empty())
+        }) else { return };
+        if !ground.is_empty() {
+            self.online = None;
+            self.tiles = None;
+            self.ground = ground;
+        } else if self.online.is_none() {
+            self.tiles = None;
+            self.ground = Arc::default();
+            self.online = Some(Online::default());
         }
-        let reach = (need * 1.6).clamp(1200.0, 9000.0).max(need);
-        let centre = moved(origin, cam.x, cam.y);
-        self.tiles = None;
-        self.ground = self
-            .catalog
-            .iter()
-            .filter_map(|db| db.around(centre, reach).ok())
-            .find(|scene| !scene.shapes.is_empty())
-            .map(|scene| Arc::new(Ground::of(&scene, origin)))
-            .unwrap_or_default();
         self.loaded = Some((cam.x, cam.y, reach));
     }
 
     pub fn status(&self) -> &'static str {
+        if let Some(online) = &self.online { return online.status; }
         match self.location {
             Location::Denied => "Location access is off",
             Location::Unavailable => "Location unavailable",
@@ -611,6 +641,19 @@ impl Maps {
             self.load();
         }
         let cam = self.camera();
+        if self.touch.is_none() && self.glide.is_none()
+            && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
+        {
+            if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
+                let before = online.status;
+                if let Some(ground) = online.update(origin, cam, now) {
+                    self.ground = Arc::new(ground);
+                    self.tiles = None;
+                    moving = true;
+                }
+                moving |= online.status != before;
+            }
+        }
         self.seen.clear();
         // the bar's film plays while a search finds nothing
         let words = (self.picked.is_none() && !self.query.trim().is_empty() && self.results().is_empty()).then(|| self.query.trim().to_string());
@@ -657,7 +700,8 @@ impl Maps {
 
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
-        keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(self.tiles.as_ref().and_then(Cache::wake)).min()
+        keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(self.tiles.as_ref().and_then(Cache::wake))
+            .chain(self.online.as_ref().and_then(Online::wake)).min()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -708,7 +752,18 @@ impl Maps {
         square_key(cv, (PEN.0, PEN.1, PEN.2), "edit", if on { b.key_pressed } else { b.key }, b.ink_1, on);
         let status = self.status();
         if !status.is_empty() {
-            if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
+            if self.online.is_some() {
+                let x = layout::MARGIN;
+                let y = TOP + space::S8;
+                let loading = self.online.as_ref().is_some_and(|o| o.loading());
+                let h = if loading { 72. } else { 32. };
+                fp::plate(cv, fp::bounds(x, y, KEY.0 - x - space::S8, h), b.key);
+                self.fonts.label(cv, fp::t().label, status, x + space::S8, y + 6., b.ink_1);
+                if loading {
+                    self.fonts.label(cv, fp::t().label, "OpenFreeMap receives your IP address", x + space::S8, y + 26., b.ink_2);
+                    self.fonts.label(cv, fp::t().label, "and the map area you view.", x + space::S8, y + 46., b.ink_2);
+                }
+            } else if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
                 self.fonts.label(cv, fp::t().fine, status, layout::MARGIN, TOP + space::S8, g.ink_2);
             } else {
                 self.fonts.label(cv, fp::t().body, status, layout::PAD_LG, 202.0, g.ink_2);
@@ -969,6 +1024,12 @@ impl Maps {
             cv.fill(fp::bounds(layout::MARGIN, edge - 2.0, (len * cam.z) as f32, 2.0), tones.ink_1);
             let label = if len < 1000.0 { format!("{len:.0} m") } else { format!("{} km", len / 1000.0) };
             draw::print_from(cv, &self.fonts, fine, &label, layout::MARGIN, edge - 7.0, tones.ink_1, false);
+        }
+        if self.online.is_some() {
+            let credit = draw::stamp(&self.fonts, fine, "© OpenMapTiles · © OpenStreetMap (ODbL)");
+            credit.set(cv, WIDTH - layout::MARGIN - credit.width / 2., edge - credit.base,
+                       0., tones.ink_1, Some(tones.land), 1.);
+            return;
         }
         draw::print_from(cv, &self.fonts, fine, "© OpenStreetMap", WIDTH - layout::MARGIN, edge, tones.ink_3, true);
     }

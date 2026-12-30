@@ -199,6 +199,32 @@ fn image_apps_get_what_their_manifests_declare() {
 }
 
 #[test]
+fn maps_respects_network_consent_and_compass_stays_offline() {
+    // Exercise the prompt with automatic internet access turned off.
+    let mut w = World::boot(Image::new()
+        .file("/data/.auto-internet", b"off")
+        .app("maps", include_str!("../../../apps/open/maps/manifest.txt"))
+        .app("compass", include_str!("../../../apps/open/compass/manifest.txt")));
+    let maps = w.open_app("maps");
+    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
+    w.answer_prompt(false);
+    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    assert_eq!(w.rt.consent_set("maps", Cap::Net, "ask"), "ok\n");
+    assert_eq!(w.app(maps).sys("consent net"), "pending");
+    w.answer_prompt(true);
+    assert_eq!(w.app(maps).sys("consent net"), "allow");
+    let mut app = w.app(maps);
+    let fd = app.socket(AF_INET, SOCK_STREAM).unwrap();
+    app.close(fd).unwrap();
+    assert_eq!(w.rt.consent_set("maps", Cap::Net, "deny"), "ok\n");
+    assert_eq!(w.app(maps).sys("consent net"), "deny");
+    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    w.front(None);
+    let compass = w.open_app("compass");
+    assert_eq!(w.app(compass).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+}
+
+#[test]
 fn another_apps_program_started_by_an_app_is_not_that_app() {
     // policy.rs `exec_crosses`: Settings' program started by the probe runs
     // as the probe, with the minimal profile.

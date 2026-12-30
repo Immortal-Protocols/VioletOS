@@ -178,7 +178,7 @@ pub fn ask(profile: &Profile, grants: &Grants, owner: &str, cap: Cap) -> Decisio
         return Decision::Deny;
     }
     match profile.origin {
-        Origin::Image if !matches!(cap, Cap::Location | Cap::UsbSerial) => Decision::Allow,
+        Origin::Image if !image_consent(cap, profile.has(Cap::Location)) => Decision::Allow,
         Origin::Installed if bit & PRIVILEGED != 0 => Decision::Deny,
         Origin::Installed if bit & CONSENT == 0 => Decision::Allow,
         Origin::Image | Origin::Installed => match grants.answer(owner, cap) {
