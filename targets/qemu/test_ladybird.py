@@ -5,14 +5,20 @@ A small web server on the Mac stands in for two sites through the host relay
 typed.test. The test drives the app only through the touch screen and reads
 its output from the guest's screen and the Open Runtime's log:
 
-  1. Home opens Ladybird; the start page, parsed by Ladybird's HTML parser, draws.
+  1. A tile on Home opens Ladybird; the start page, parsed by Ladybird's HTML parser, draws.
   2. Tapping the start page's first link loads the "CERN" page over HTTP;
      its <style> sheet and table are applied (checked in the pixels).
   3. Tapping a relative link loads the second page from the right path.
   4. Back returns to the first page; dragging scrolls it.
   5. The address bar and on-screen keyboard load a typed URL.
-  6. With the Mac online, example.com loads over HTTPS with a verified certificate.
-  7. Home returns to the Home app.
+  6. A site without HTTPS, typed without http://, gets an error page and no
+     HTTP request until its Open Without Encryption key is tapped.
+  7. With the Mac online, example.com loads over HTTPS with a verified certificate.
+  8. Home returns to the Home app, and Violet Shield refused the browser nothing.
+
+Ladybird has no tile on Home (apps/open/home/src/edit.rs `on_home`), so the
+test's own copy of the image turns the Violet 3D tile into a starter: a
+program with the `system` capability that asks the runtime to open Ladybird.
 
 `--arch aarch64` runs it on the AArch64 build of the system
 (targets/qemu64/stack.py, `make qemu-image`).
@@ -111,11 +117,11 @@ def count(pattern):
 def loaded(url, title):
     return re.search(r"ladybird: loaded " + re.escape(url) + r" status=200 .*title=" + re.escape(json.dumps(title)), everything())
 
-# Address mode of the shared Faceplate keyboard (matching apps/lib/violet/src/keyboard.rs).
+# Address mode of the shared Faceplate keyboard (`OWN` and `keys_for` in apps/lib/violet/src/keyboard.rs).
 KB_W, KB_H, KB_SAFE_BOTTOM = 360.0, 800.0, 12.0
-KB_GAP, KB_SIDE, KB_KEY_H, KB_ROW_GAP, KB_PAD_TOP = 6.0, 8.0, 42.0, 12.0, 8.0
-KB_KEY_W = (KB_W - 2.0 * KB_SIDE - 9.0 * KB_GAP) / 10.0  # 29.0
-KB_TRAY_TOP = KB_H - (KB_PAD_TOP + 4.0 * KB_KEY_H + 3.0 * KB_ROW_GAP + 8.0 + KB_SAFE_BOTTOM)  # 568.0
+KB_GAP, KB_SIDE, KB_KEY_H, KB_ROW_GAP, KB_PAD_TOP, KB_UNDER, KB_SIDE_KEY = 5.35, 6.0, 38.5, 10.0, 46.5, 51.5, 43.4
+KB_KEY_W = (KB_W - 2.0 * KB_SIDE - 9.0 * KB_GAP) / 10.0
+KB_TRAY_TOP = KB_H - (KB_PAD_TOP + 4.0 * KB_KEY_H + 3.0 * KB_ROW_GAP + KB_UNDER + KB_SAFE_BOTTOM)
 
 def kb_layout(page):
     rows_map = {
@@ -133,11 +139,11 @@ def kb_layout(page):
         for ch in line:
             out[ch] = (round((x + KB_KEY_W / 2.0) * 2), round((row_y(r) + KB_KEY_H / 2.0) * 2))
             x += KB_KEY_W + KB_GAP
-    side = 1.5 * KB_KEY_W - 0.5 * KB_GAP
+    side = KB_SIDE_KEY
     out["shift" if page == "letters" else ("symbols" if page == "numbers" else "numbers")] = (
         round((KB_SIDE + side / 2.0) * 2), round((row_y(2) + KB_KEY_H / 2.0) * 2)
     )
-    x = KB_SIDE + side + 2.0 * KB_GAP
+    x = KB_SIDE + 1.5 * (KB_KEY_W + KB_GAP)
     for ch in rows[2]:
         out[ch] = (round((x + KB_KEY_W / 2.0) * 2), round((row_y(2) + KB_KEY_H / 2.0) * 2))
         x += KB_KEY_W + KB_GAP
@@ -194,10 +200,10 @@ def type_address(text):
             fail(f"{k!r} cannot be typed on the address keyboard")
     key("go", page)
 
-until("Open Runtime ready", lambda: "[open] ready" in everything(), 60)
+until("Open Runtime ready", lambda: "[open] ready" in everything(), 180)
 time.sleep(3)
-until("Home", lambda: "home: ready" in everything(), 60)
-open_icon("ladybird")
+until("Home", lambda: "home: ready" in everything(), 180)
+open_icon("violet3d")  # the starter (`with_starter`)
 
 # 1. The start page (Faceplate native about:home).
 until("start page parsed", lambda: re.search(r"ladybird: loaded about:home status=200 elements=\d+ rules=\d+ links=\d+", everything()), 60)
@@ -241,7 +247,21 @@ print(f"scroll: dragged to {scrolled}", file=sys.stderr)
 type_address("http://typed.test/form")
 until("typed address", lambda: loaded("http://typed.test/form", "Typed"), 60)
 
-# 6. HTTPS on the real web.
+# 6. A site that only speaks HTTP: Ladybird asks before it goes there.
+type_address("typed.test/plain")
+until("HTTPS error page", lambda: "ladybird: failed https://typed.test/plain" in everything(), 60)
+time.sleep(1.5)
+if loaded("http://typed.test/plain", "Plain"):
+    fail("Ladybird went to HTTP without asking")
+ground = pixel(8, 1300)
+bottom = next((y for y in range(1440, 200, -2) if pixel(60, y) != ground), None)
+if bottom is None:
+    fail("the error page has no keys")
+tap(360, bottom - 40)  # the lowest key: Open Without Encryption
+until("HTTP as asked", lambda: loaded("http://typed.test/plain", "Plain"), 30)
+print("http:", re.findall(r"ladybird: opening typed.test over HTTP.*", everything())[-1], file=sys.stderr)
+
+# 7. HTTPS on the real web.
 if ONLINE:
     type_address("example.com")
     until("example.com over HTTPS", lambda: loaded("https://example.com/", "Example Domain"), 90)
@@ -261,9 +281,48 @@ if ONLINE:
 else:
     print("https: skipped (the Mac is offline)", file=sys.stderr)
 
-# 7. Home.
-leave_to_home()
+# 8. Home: a swipe up from the bottom edge, queued whole as in test_open_apps.py.
+def swipe_home():
+    contact = lambda y: bytes([9, 360 >> 4, y >> 4, ((360 & 15) << 4) | (y & 15), 1, 1])
+    os.write(1, b"".join(contact(y) for y in range(1588, 599, -80)) + bytes(6))
+leave_to_home(swipe_home)
+pid = re.findall(r"started /apps/ladybird as pid (\d+)", everything())[-1]
+refused = re.findall(rf"shield \d+: (?:denied|froze|ended|quarantined).*\bpid {pid}\b.*", everything())
+if refused:
+    fail(f"the Shield refused the browser: {refused}")
 '''
+
+
+STARTER = b"""#!/bin/python3
+with open("/dev/violet/sys", "r+b", buffering=0) as sys:
+    sys.write(b"open /apps/ladybird")
+    print("starter:", sys.read(200).decode().strip(), flush=True)
+"""
+
+
+def with_starter(cpio):
+    """The app archive (cpio "newc") with STARTER in place of /apps/violet3d."""
+    out, at = [], 0
+    while True:
+        size, namesize = int(cpio[at + 54:at + 62], 16), int(cpio[at + 94:at + 102], 16)
+        name = cpio[at + 110:at + 110 + namesize - 1].decode()
+        start = (at + 110 + namesize + 3) & ~3
+        end = (start + size + 3) & ~3
+        if name == "TRAILER!!!":
+            return b"".join(out) + cpio[at:]
+        data = None
+        if name == "apps/violet3d":
+            data = STARTER
+        elif name == "apps/.manifests":
+            sections = cpio[start:start + size].decode().split("@")
+            sections = [s for s in sections if s.split("\n", 1)[0].strip() != "violet3d"]
+            data = ("@".join(sections).rstrip("\n") + "\n@violet3d\ncaps: system\n").encode()
+        if data is None:
+            out.append(cpio[at:end])
+        else:
+            head = cpio[at:at + 54] + b"%08x" % len(data) + cpio[at + 62:start]
+            out.append(head + data + bytes(-len(data) % 4))
+        at = end
 
 
 class Site(BaseHTTPRequestHandler):
@@ -272,6 +331,7 @@ class Site(BaseHTTPRequestHandler):
         "/hypertext/WWW/second.html?from=first": SECOND,
         "/hypertext/WWW/style.css": LINKED_CSS,
         "/form": TYPED,
+        "/plain": "<!doctype html><title>Plain</title><h1>No HTTPS here</h1>",
     }
     requests = []
 
@@ -321,13 +381,16 @@ with TemporaryDirectory() as tmp:
     image = Path(tmp) / "image"
     image.mkdir()
     for name in FILES[ARCH]:
-        (image / name).symlink_to(original / name)
+        if name != "initfs.cpio":
+            (image / name).symlink_to(original / name)
+    cpio = with_starter((original / "initfs.cpio").read_bytes())
+    (image / "initfs.cpio").write_bytes(cpio)
     os.environ["VIOLET_ARCH"] = ARCH
     if ARCH == "aarch32":
         run.IMAGE = image
     else:
         run.IMAGES[ARCH] = image
-    viewer.write_text(home_grid.viewer(SCRIPT, (original / "initfs.cpio").read_bytes()))
+    viewer.write_text(home_grid.viewer(SCRIPT, cpio))
     os.environ.update(
         OPEN_ONLINE="1" if online() else "0",
         VIOLET_NET_HOSTS=json.dumps({"info.cern.ch": f"127.0.0.1:{port}", "typed.test": f"127.0.0.1:{port}"}),
@@ -337,9 +400,9 @@ with TemporaryDirectory() as tmp:
     if status != 0:
         raise SystemExit(f"ladybird test failed (viewer status {status})")
     expected = {("info.cern.ch", "/hypertext/WWW/TheProject.html"), ("info.cern.ch", "/hypertext/WWW/style.css"), ("info.cern.ch", "/hypertext/WWW/second.html?from=first"),
-                ("typed.test", "/form")}
+                ("typed.test", "/form"), ("typed.test", "/plain")}
     missing = expected - set(Site.requests)
     if missing:
         raise SystemExit(f"the browser never requested {sorted(missing)}; it asked for {Site.requests}")
-    print(("AArch64: " if ARCH == "aarch64" else "") + "Ladybird verified: start page, HTTP links, a linked style sheet, a relative link, back, scrolling, typed address"
+    print(("AArch64: " if ARCH == "aarch64" else "") + "Ladybird verified: start page, HTTP links, a linked style sheet, a relative link, back, scrolling, typed address, HTTP only when asked"
           + (", HTTPS" if os.environ["OPEN_ONLINE"] == "1" else ""))
