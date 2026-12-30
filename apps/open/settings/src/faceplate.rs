@@ -628,7 +628,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 ]
             };
             vec![
-                rows(None, vec![(Row::new("Agent").caption("Answers when the power key is held"), Act::None)]),
+                rows(None, vec![(Row::new("Agent").caption("Tap for live voice or hold to talk"), Act::None)]),
                 lit(Some(if trial { "Chat" } else { "Your Mac" }), mac),
                 rows(Some("Screen sharing"), vec![(
                     Row::new("Allow screen access")
@@ -662,7 +662,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 Part::Rows {
                     lamps: Vec::new(),
                     label: Some("Summon"),
-                    rows: vec![info("Power key", "hold"), info("Send it away", "swipe up from the foot"), info("Power off", "press twice"), (Row::new("Try it now"), Act::TryAgent)],
+                    rows: vec![info("Live voice", "tap the side key"), info("Push to talk", "hold and release"), info("Sleep", "press twice"), (Row::new("Try it now"), Act::TryAgent)],
                 },
                 Part::Rows {
                     label: Some("Voice animation"),
@@ -791,7 +791,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             if st.battery >= 0 {
                 out.push(Part::Readout { big: Big::Xl, value: st.battery.to_string(), muted: false, unit: "%", caption, bar: Some(st.battery as f32 / 100.0), tag: None });
             }
-            out.push(Part::Note("Press the power key to sleep or wake the screen. Hold it on any screen to open the power sheet."));
+            out.push(Part::Note("With live voice enabled, press twice to sleep. Press once to wake the screen."));
             out.push(rows(None, vec![(Row::new("Power off").icon("power").trail(Trail::Chevron), Act::AskPowerOff)]));
             out
         }

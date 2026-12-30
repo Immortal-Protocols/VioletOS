@@ -25,10 +25,11 @@ const KEY_ANSWER_NS: u64 = 8_000_000;
 #[derive(Default)]
 pub struct Power {
     key: lock::Key,
+    taps: lock::Taps,
     polled_ns: u64,
     /// Power does not answer for the key (no Power service): ask rarely.
     quiet: bool,
-    phone_hold: Option<String>,
+    phone_hold: Option<(String, String)>,
     phone_blocked: bool,
     waking_press: bool,
     /// The screen is off.
@@ -44,7 +45,7 @@ impl Runtime {
         let blocked = trusted_ui::locked() || self.power.asleep;
         if blocked && !self.power.phone_blocked && matches!(self.setting("agent.voice").as_deref(),Some("ptt"|"phone-live")) {
             self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("lock{now}:end"));
-            if let Some(token)=self.power.phone_hold.take() {
+            if let Some((token,_))=self.power.phone_hold.take() {
                 self.ephemeral_settings.insert(String::from("agent.hold"), alloc::format!("{token}:cancel"));
             } else {
                 self.ephemeral_settings.insert(String::from("agent.hold"), String::from("-"));
@@ -67,9 +68,9 @@ impl Runtime {
             // now a tap would count as held for all of that pass (a stall of 450 ms opened the agent).
             let asked = self.power.polled_ns;
             let press = self.power.key.update(down, key.arg, asked, !self.power.asleep);
-            if let Some(token) = self.power.phone_hold.as_ref() {
+            if let Some((token,route)) = self.power.phone_hold.as_ref() {
                 let cancelled = trusted_ui::locked() || trusted_ui::covers() || self.power.asleep
-                    || self.setting("agent.voice").as_deref() != Some("ptt");
+                    || self.setting("agent.voice").as_deref() != Some(route.as_str());
                 if !down || cancelled {
                     let value = alloc::format!("{token}:{}", if cancelled { "cancel" } else { "send" });
                     if self.ephemeral_settings.get("agent.hold").and_then(|v|v.split_once(':')).is_some_and(|(owner,_)|owner == token) {
@@ -78,31 +79,34 @@ impl Runtime {
                     self.power.phone_hold = None;
                 }
             }
-            if let Some(press) = press {
+            if press.is_some() || self.power.taps.waiting() {
                 let context=lock::KeyContext {
                     awake: !self.power.asleep,
-                    covered: trusted_ui::covers(),
+                    covered: trusted_ui::covers() || trusted_ui::locked(),
                     shortcut: !self.setting("fp.agentHold").is_some_and(|v|v.trim() == "off"),
                     mac: lock::mac_controls(self.setting("agent.voice").as_deref(), self.setting("agent.mode").as_deref(), option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")),
                     voice_on: self.agent_on(),
                     waking: self.power.waking_press,
                 };
-                match lock::action(press, context) {
-                    lock::KeyAction::Wake => { self.power.waking_press=true; self.screen_on(); }
-                    lock::KeyAction::Sleep => self.screen_off(),
-                    lock::KeyAction::EndAndSleep => {
-                        self.toggle_agent_voice_call(now);
-                        self.screen_off();
-                    },
-                    lock::KeyAction::ToggleVoice => {
-                        if self.agent_behind() {
-                            self.shell.places.side.calls();
-                            let verb=self.toggle_agent_voice_call(now);
-                            log!("power key pressed: the agent goes ({verb})");
+                let enabled = context.awake && !context.covered && context.mac && context.shortcut;
+                if let Some(press) = self.power.taps.update(press, down, asked, enabled) {
+                    match lock::action(press, context) {
+                        lock::KeyAction::Wake => { self.power.waking_press=true; self.screen_on(); }
+                        lock::KeyAction::Sleep => self.screen_off(),
+                        lock::KeyAction::EndAndSleep => {
+                            self.toggle_agent_voice_call(now);
+                            self.screen_off();
+                        },
+                        lock::KeyAction::ToggleVoice => {
+                            if self.agent_behind() {
+                                self.shell.places.side.calls();
+                                let verb=self.toggle_agent_voice_call(now);
+                                log!("power key pressed: the agent goes ({verb})");
+                            }
                         }
+                        lock::KeyAction::Hold => self.power_hold(now),
+                        lock::KeyAction::Nothing => (),
                     }
-                    lock::KeyAction::Hold => self.power_hold(now),
-                    lock::KeyAction::Nothing => (),
                 }
             }
             if !down { self.power.waking_press=false; }
@@ -231,9 +235,7 @@ impl Runtime {
         request(EXECUTE, POWER, 0);
     }
 
-    /// The power key held (LONG_NS): the live Agent voice call starts at that moment, before
-    /// the key is let go; held again while it is on, nothing more (it is ended from its own
-    /// screen or by swiping it away).
+    /// Hold to record on the current route. Release sends only to that route.
     fn power_hold(&mut self, now: u64) {
         if self.power.asleep {
             self.screen_on();
@@ -241,11 +243,11 @@ impl Runtime {
         if trusted_ui::locked() {
             return;
         }
-        if self.setting("agent.voice").as_deref() == Some("ptt") {
+        if let Some(route @ ("ptt" | "phone-live" | "live")) = self.setting("agent.voice").as_deref() {
             if trusted_ui::covers() || !self.agent_behind() { return; }
             let token = alloc::format!("power-{now}");
             self.ephemeral_settings.insert(String::from("agent.hold"), alloc::format!("{token}:down"));
-            self.power.phone_hold = Some(token);
+            self.power.phone_hold = Some((token, String::from(route)));
             return;
         }
         let paired = self.agent_paired();

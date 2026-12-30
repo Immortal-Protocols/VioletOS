@@ -161,7 +161,7 @@ if STAGE == "trial":
     until("the supervisor marks the slot successful", lambda: control().slot(slot)["successful"], 90)
     print("update: slot B marked successful after a healthy boot", file=sys.stderr)
     # The power key (runtime/open/power.rs; was targets/qemu/test_lock.py): a
-    # hold turns the screen off and, with a passcode set, locks; the
+    # double tap turns the screen off and, with a passcode set, locks; the
     # next turns it on to the lock screen.
     low = mmap.mmap(ram.fileno(), 0x4000, offset=0x49000000 - 0x40000000)
     def power(hold=False):
@@ -174,7 +174,7 @@ if STAGE == "trial":
         if hold:
             time.sleep(1.1)  # cover both asleep half-second polls so release is observed
     before = everything().count("screen off, locked")
-    power(hold=True)
+    power(); time.sleep(0.10); power()
     until("the power key turns the screen off and locks", lambda: everything().count("screen off, locked") > before, 15)
     before = everything().count("screen on")
     time.sleep(0.5)
@@ -787,11 +787,11 @@ if px(2, 2) != BAND_BG or px(360, 700) != 0xfff3f2ed:
 per = max(after[1], 1)
 print(f"AArch64 layer: an open app's frames reach scanout only through Display ({after[2] - before[2]} compositions, "
       f"last {after[4] * 1000 // per} us, worst {after[5] * 1000 // per} us, {after[3]} over the 8 ms budget), the band is Display's: ok", file=sys.stderr)
-# Hold sleeps with the live shortcut enabled, and a tap wakes. With no passcode,
+# Double tap sleeps with the live shortcut enabled, and a tap wakes. With no passcode,
 # the app in front is shown whole again at once (mod.rs
 # refocus; 18 December, its whole frame was dropped and only what it redrew came back on black).
 n = everything().count("screen on")
-power(hold=True)
+power(); time.sleep(0.10); power()
 until("the power key turns the screen off", lambda: "screen off" in everything()[start:], 15)
 time.sleep(0.3)
 # From here on: as the screen goes off, a frame may be dropped. Runtime has taken the open apps
@@ -821,7 +821,7 @@ enter("1357")
 until("the passcode is saved", lambda: "trusted ui: passcode set" in everything()[start:], 60)
 time.sleep(0.15)
 n = everything().count("screen off, locked")
-power(hold=True)
+power(); time.sleep(0.10); power()
 until("the power key turns the screen off and locks", lambda: everything().count("screen off, locked") > n, 15)
 time.sleep(0.15)
 wake = everything().count("screen on")

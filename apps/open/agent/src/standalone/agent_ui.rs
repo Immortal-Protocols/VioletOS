@@ -200,6 +200,7 @@ impl Agent {
         match action {
             Some(Action::Begin(_)) => {
                 if let Some(p)=self.phone.as_mut() {
+                    #[cfg(feature="phone-live")] p.live.stop();
                     p.speech.take(); p.playback.stop(); p.voice_turn=false;
                 }
                 self.begin_phone_turn(true);

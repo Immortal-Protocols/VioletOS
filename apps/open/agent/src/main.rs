@@ -366,6 +366,8 @@ struct Agent {
     muted: bool,
     /// User explicitly started a voice session (from Home, top ear, or Agent orb).
     home_session: bool,
+    mac_hold: violet::voice_hold::Receiver,
+    held_audio: Option<Vec<u8>>,
     /// User tapped Talk before `session` finished connecting; send `mic` as soon as `on_hello` completes.
     pending_mic_wake: bool,
     /// When `pending_mic_wake` started waiting for `session` to connect.
@@ -483,6 +485,8 @@ pub(crate) fn test_agent() -> Agent {
         listening: Arc::new(AtomicBool::new(false)),
         muted: true,
         home_session: false,
+        mac_hold: Default::default(),
+        held_audio: None,
         pending_mic_wake: false,
         pending_mic_since: None,
         wakelock_held: false,
@@ -1683,6 +1687,8 @@ impl Agent {
     /// optionally notify the paired Mac, and release any wake lock immediately.
     pub(crate) fn end_voice_session(&mut self, tell_mac: bool) {
         self.said.clear();
+        self.held_audio = None;
+        self.mac_hold.clear();
         self.home_session = false;
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
@@ -1725,9 +1731,40 @@ impl Agent {
         self.dirty = true;
     }
 
+    // Keep held audio local until release. Reuse the paired Mac's ordinary
+    // 16 kHz voice stream and silence frames so its selected model answers.
+    fn mac_hold_input(&mut self, value: &str) {
+        use violet::voice_hold::Action;
+        match self.mac_hold.read(value) {
+            Some(Action::Begin(_)) if self.session.is_some() && self.composer.dictation.is_none() => {
+                self.handle_agent_cmd(if self.speaking { "barge" } else { "talk" });
+                self.held_audio = Some(Vec::new());
+            }
+            Some(Action::Send) => {
+                let Some(audio) = self.held_audio.take() else { return };
+                if audio.len() < 3200 || self.session.is_none() {
+                    self.end_voice_session(true);
+                    return;
+                }
+                for packet in audio.chunks(8192) {
+                    self.send(0x22, packet);
+                }
+                self.send(0x23, &32000u32.to_le_bytes());
+                self.handle_agent_cmd("mute");
+                self.home_session = false;
+                self.sync_wakelock();
+            }
+            Some(Action::Cancel) if self.held_audio.is_some() => self.end_voice_session(true),
+            _ => {}
+        }
+    }
+
     /// Handle a Home / top-band / power-key voice IPC verb (`talk`, `mute`, `barge`, `end`).
     /// Returns true when queued mic chunks should be drained.
     pub(crate) fn handle_agent_cmd(&mut self, verb: &str) -> bool {
+        if matches!(verb, "talk" | "mute" | "barge" | "end") && self.held_audio.take().is_some() {
+            self.mac_hold.clear();
+        }
         match verb {
             "talk" => {
                 self.home_session = true;
@@ -2960,6 +2997,8 @@ fn main() {
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
         muted: true,
         home_session: false,
+        mac_hold: Default::default(),
+        held_audio: None,
         pending_mic_wake: false,
         pending_mic_since: None,
         wakelock_held: false,
@@ -3197,6 +3236,15 @@ fn main() {
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
                 voice::Mic::Samples(pcm, peak, at, paired) => {
+                    if let Some(audio) = a.held_audio.as_mut() {
+                        if audio.len() + pcm.len()/2 > 20 * 16000 {
+                            a.end_voice_session(true);
+                        } else {
+                            audio.extend(voice::mulaw(&pcm));
+                            mic_glow_level = (peak as f32 / 4800.).clamp(0., 1.);
+                        }
+                        continue;
+                    }
                     if let Some(d)=&a.composer.dictation {
                         if d.ready && a.focused && a.session.is_some(){
                             a.level=(peak as f32/4800.).clamp(0.,1.);a.dirty=true;
@@ -3282,6 +3330,7 @@ fn main() {
             }
             if (on_phone && view.change_route) || (!on_phone && a.change_route) {
                 let (from,to) = if on_phone { (&mut *view,&mut a) } else { (&mut a,&mut *view) };
+                if from.held_audio.is_some() { from.end_voice_session(true); }
                 from.change_route = false;
                 from.let_go();
                 to.focused = from.focused;
@@ -3341,9 +3390,11 @@ fn main() {
                     }
                 }
             }
-            #[cfg(feature = "phone-voice")]
-            if on_phone {
-                let hold = violet::sys("get agent.hold");
+            let hold = violet::sys("get agent.hold");
+            if !on_phone {
+                a.mac_hold_input(hold.trim());
+            } else {
+                #[cfg(feature = "phone-voice")]
                 local.as_deref_mut().unwrap().phone_hold_input(hold.trim());
             }
             let phone_phase = local.as_deref().map_or("idle", |v|v.phone_voice_phase());
@@ -3779,6 +3830,24 @@ pub(crate) mod tests {
         assert!(a.wakelock_held);
         assert!(drain_json(&rx, &mut mac_s).is_empty(), "focus_gained must not send mic end or reconnect");
         assert_eq!(*locks.lock().unwrap(), vec![true]);
+    }
+
+    #[test]
+    fn side_hold_sends_once_on_release_and_discards_on_cancel() {
+        let (mut a, rx, mut mac, _, _, _) = connected_agent();
+        for (token, release) in [("power-1", "cancel"), ("power-2", "send")] {
+            a.mac_hold_input(&format!("{token}:down"));
+            assert!(a.listening.load(Ordering::Relaxed));
+            a.held_audio.as_mut().unwrap().resize(8000, 17);
+            a.mac_hold_input(&format!("{token}:down"));
+            assert_eq!(a.held_audio.as_ref().unwrap().len(), 8000);
+            let done = format!("{token}:{release}");
+            a.mac_hold_input(&done);
+            a.mac_hold_input(&done);
+            assert!(!a.listening.load(Ordering::Relaxed) && !a.home_session);
+            let packets: Vec<_> = rx.try_iter().filter_map(|m| mac.open(&m)).map(|m|m[0]).collect();
+            assert_eq!(packets.iter().filter(|&&kind| kind == 0x22).count(), usize::from(release == "send"));
+        }
     }
 
     #[test]
