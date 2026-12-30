@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import vsh1  # noqa: E402
-from schema import ACTIONS, TASK_PREFIX, THREAT_TAGS, VERDICTS  # noqa: E402
+from schema import ACTIONS, THREAT_TAGS, VERDICTS  # noqa: E402
 from windows import WINDOW_KINDS, AppTrack, Record, add_record, window_for  # noqa: E402
 
 

@@ -7,7 +7,6 @@ import io
 import json
 import os
 import plistlib
-import stat
 import struct
 import subprocess
 import sys

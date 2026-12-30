@@ -1057,8 +1057,3 @@ impl Server {
         Ok(())
     }
 }
-
-#[allow(dead_code)]
-fn _uses(_: Vma, _: Layout) -> usize {
-    page_va(0)
-}

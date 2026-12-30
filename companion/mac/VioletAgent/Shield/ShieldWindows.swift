@@ -169,10 +169,6 @@ struct TelemetryWindow {
     }
 }
 
-private extension Character {
-    var isASCIIDigit: Bool { isASCII && isNumber }
-}
-
 /// One app as the companion sees it through the Sentinel.
 final class AppTrack {
     let pid: UInt32
@@ -183,7 +179,6 @@ final class AppTrack {
     var exited = false
     var proxyScoredThrough: Int64 = -1
     var dirtySince: Date?
-    var lastScored: Date?
     var lastWarning = Date.distantPast
 
     init(pid: UInt32, name: String, sha8: String) {

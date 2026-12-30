@@ -13,7 +13,6 @@ Every model here is trained on synthetic data from one scenario generator; the p
 | `make test-unit` | Includes the Shield's host tests (`targets/qemu/test_shield_host.sh`, about a second, in CI): built-in rules, rate limits, quarantine, the on-device scorer against its Python reference on 120 fixture windows, and the replay of the recorded traces. |
 | `make shield-fp-report` | Replays benign traces (`TRACES=...`, default `targets/qemu/shield-traces/benign`) through the real policy and scorer and prints what was warned about, refused or contained, with a 95% interval. `REPLAY="--mode strict --added"` changes what is measured. |
 | `make shield-train-tiny` | Retrains the on-device scorer (standard library Python, about a minute on 12 cores) and regenerates `runtime/open/scorer_model.rs` and the fixtures. |
-| `make test-shield-enforce` | QEMU, local: the demo apps against an image that starts in strict mode; expects photosync quarantined and themes' write refused with no signed command. Written but not yet run. |
 | `make test-shield-unit` | The same host tests plus the Sentinel's `VSH1` verifier against 19 signed envelopes (good, replayed, wrong key, flipped bit, TTL bounds, owner tier, malformed, quarantine, a built-in id), measurement chain, framing. Uses the real BearSSL built for the Mac. |
 | `make shield-train` | Builds the dataset, embeds it with frozen EmbeddingGemma 2, trains and calibrates the head, evaluates, and exports the CoreML models to `build/shield/`. About 7 minutes on an M4 Max. |
 | `make test-shield` | End to end with `companion_sim.py`, which runs the same model in PyTorch, in a local test process. No Xcode needed. |
@@ -108,11 +107,11 @@ Real traces: four more processes (`qemu-enforce-*.log`) are the complete records
 
 Handset traces: 111 processes from 43 boots of one Moto G Pure, rebuilt from the windows its paired Mac scored and scrubbed ([Shield data](shield-data.md)). The scorer before warned on 16 of them, 14 the Agent streaming its microphone; now none warns, is reported, refused or contained in any mode, as recorded or as a user's app, and the Agent's traces under another app's name get nothing either. A read of another app's data followed by an upload, injected into a real Agent session, is still warned about and quarantined.
 
-`make shield-fp-report` prints the same for any trace files. A defensible false-positive rate needs complete traces from real use; there is no `make shield-capture` yet (`test_shield_enforce.py` saves the complete records of its run to `build/shield/qemu-traces/enforce-last.log`).
+`make shield-fp-report` prints the same for any trace files. A defensible false-positive rate needs complete traces from real use; there is no `make shield-capture` yet.
 
 ### Not done
 
-- None of the on-device code has run on a handset or in QEMU yet. The policy, scorer and replay are host-tested and the whole Open Runtime type-checks for ARM; the wiring in guard.rs and the hooks in syscall.rs, device.rs and mod.rs (descriptor access modes, the write re-check, the send cut in `Runtime::write`, who put an app in front, a program's owner) are unverified until an image is built. `make test-shield-enforce` has steps for the descriptor checks (themes' "side doors") and has not been run.
+- None of the on-device code has run on a handset or in QEMU yet. The policy, scorer and replay are host-tested and the whole Open Runtime type-checks for ARM; the wiring in guard.rs and the hooks in syscall.rs, device.rs and mod.rs (descriptor access modes, the write re-check, the send cut in `Runtime::write`, who put an app in front, a program's owner) are unverified until an image is built.
 - Settings has no control for the mode or for releasing a quarantine, and Home does not name quarantined apps (it shows frozen ones). A third-offence quarantine therefore lasts until the phone restarts or a companion releases it.
 - The saved mode is not authenticated and Storage reserves no slot for it; see "Modes" for what that costs (a saved `monitor` is ignored on an enforcing build).
 - Rules 1 to 3 protect programs and the Shield's state, not other apps' data: any app may still write, delete or rename files in `/data/OTHER`. Moving such a file out marks the app like a read does; it is not refused.

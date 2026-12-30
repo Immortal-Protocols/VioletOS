@@ -11,7 +11,6 @@ out, its address https://en.wikipedia.org/wiki/Seed_bank. Ladybird needs Ladybir
 build is `RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zcrate-attr=feature(maybe_uninit_write_slice)
 -Zcrate-attr=feature(maybe_uninit_slice)" cargo build --release --target-dir ../../../build/ladybird-host`
 in apps/open/ladybird."""
-import os
 import subprocess
 import sys
 from pathlib import Path

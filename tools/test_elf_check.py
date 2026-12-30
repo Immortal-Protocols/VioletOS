@@ -235,7 +235,6 @@ class ElfCheck(unittest.TestCase):
         # gate passes it, and refuses the same link without the seal.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import build_initfs
-        import os
         import subprocess
         import tempfile
         try:

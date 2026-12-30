@@ -89,11 +89,6 @@ class CapObject:
     tags: FrozenSet[str] = field(default_factory=frozenset)
     is_device: bool = False
 
-    def paddr_end(self) -> Optional[int]:
-        if self.paddr is None or self.size_bytes is None:
-            return None
-        return self.paddr + self.size_bytes
-
     def overlaps_pa(self, pa: int, size: int = 4096) -> bool:
         if self.paddr is None or self.size_bytes is None:
             return False
@@ -115,10 +110,6 @@ class CapEdge:
     executable: Optional[bool] = None
     source: str = ""
     note: str = ""
-
-    def effective_page_rights(self) -> Rights:
-        """On seL4 ARM frames, only Read and Write apply."""
-        return self.rights & Rights.READ_WRITE
 
 
 @dataclass(frozen=True)
@@ -190,36 +181,11 @@ class CapGraph:
     def add_edge(self, edge: CapEdge) -> None:
         self.edges.append(edge)
 
-    def remove_edges(
-        self,
-        *,
-        subject: Optional[str] = None,
-        obj_id: Optional[str] = None,
-        mechanism: Optional[str] = None,
-    ) -> int:
-        before = len(self.edges)
-        self.edges = [
-            e
-            for e in self.edges
-            if not (
-                (subject is None or e.subject == subject)
-                and (obj_id is None or e.obj_id == obj_id)
-                and (mechanism is None or e.mechanism == mechanism)
-            )
-        ]
-        return before - len(self.edges)
-
-    def edges_for_subject(self, subject: str) -> List[CapEdge]:
-        return [e for e in self.edges if e.subject == subject]
-
     def edges_for_object(self, obj_id: str) -> List[CapEdge]:
         return [e for e in self.edges if e.obj_id == obj_id]
 
     def objects_by_tag(self, tag: str) -> List[CapObject]:
         return [o for o in self.objects.values() if tag in o.tags]
-
-    def objects_overlapping_pa(self, pa: int, size: int = 4096) -> List[CapObject]:
-        return [o for o in self.objects.values() if o.overlaps_pa(pa, size)]
 
     def holders_of_object(self, obj_id: str) -> Dict[str, Rights]:
         out: Dict[str, Rights] = {}

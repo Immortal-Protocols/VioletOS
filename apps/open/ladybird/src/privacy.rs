@@ -164,12 +164,6 @@ pub fn blocked_count() -> u64 {
     BLOCKED_TOTAL.load(Ordering::Relaxed)
 }
 
-/// Reset the session blocked counter (e.g. when clearing browsing data or in tests).
-#[allow(dead_code)]
-pub fn reset_blocked_count() {
-    BLOCKED_TOTAL.store(0, Ordering::Relaxed);
-}
-
 /// Compute a privacy-preserving `Referer` header value:
 /// - Never sent cross-origin (returns `None`).
 /// - Same-origin only, stripped to origin (`scheme://authority/`) so query strings
