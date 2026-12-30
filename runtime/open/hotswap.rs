@@ -67,8 +67,6 @@ pub const HOME_APP: &str = "/apps/home";
 pub const FIRST_FRAME_TIMEOUT_NS: u64 = 3_500_000_000;
 pub const PROBATION_NS: u64 = 5_000_000_000;
 pub const MAX_BACKUP_BYTES: usize = 12 * 1024 * 1024;
-pub const IDLE_STEP_HOT_NS: u64 = 1_000_000;
-pub const IDLE_STEP_FOCUSED_NS: u64 = 2_000_000;
 
 /// Names belonging to `catalog.bin` / `root.bin` `ET_EXEC` seL4 components
 /// (or internal boot metadata files) that cannot be hot-swapped in `/apps`.
@@ -410,14 +408,6 @@ impl State {
         self.pending.is_some()
             || self.probation.values().any(|p| !p.promoted)
             || (self.last_activity_ns != 0 && now_ns.saturating_sub(self.last_activity_ns) < 2_000_000_000)
-    }
-
-    pub fn idle_step_ns(&self, now_ns: u64) -> u64 {
-        if self.is_hot(now_ns) {
-            IDLE_STEP_HOT_NS
-        } else {
-            IDLE_STEP_FOCUSED_NS
-        }
     }
 
     pub fn next_deadline(&self) -> Option<u64> {

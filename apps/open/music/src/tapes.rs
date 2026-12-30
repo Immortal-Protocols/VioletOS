@@ -27,24 +27,6 @@ impl Tape<'_> {
     pub fn holds(&self, t: &Track) -> bool {
         self.tracks.iter().any(|k| k.id == t.id)
     }
-    /// True if this tape contains at least one real Mac-synced Locomo track.
-    #[allow(dead_code)]
-    pub fn has_mac_tracks(&self) -> bool {
-        self.tracks.iter().any(|t| library::is_mac_track(t))
-    }
-    /// Number of real Mac-synced Locomo tracks on this tape.
-    #[allow(dead_code)]
-    pub fn mac_count(&self) -> usize {
-        self.tracks.iter().filter(|t| library::is_mac_track(t)).count()
-    }
-    /// Number of tracks on this tape that are playable offline (cached MP3 or built-in synth).
-    #[allow(dead_code)]
-    pub fn cached_count(&self, local_ids: &HashSet<String>) -> usize {
-        self.tracks
-            .iter()
-            .filter(|t| library::is_cached(&t.id, local_ids))
-            .count()
-    }
 }
 
 /// Summary of the Favorites collection, ordered with real Mac Locomo tracks
@@ -202,27 +184,6 @@ pub fn uncached_favorite_ids(tracks: &[Track], local_ids: &HashSet<String>) -> V
     favorites(tracks, local_ids).uncached_ids
 }
 
-/// Number of real Mac-synced Locomo tracks in `tracks`.
-#[allow(dead_code)]
-pub fn mac_track_count(tracks: &[Track]) -> usize {
-    tracks.iter().filter(|t| library::is_mac_track(t)).count()
-}
-
-/// Number of real Mac-synced Locomo tracks in `genre`.
-#[allow(dead_code)]
-pub fn genre_mac_count(tracks: &[Track], genre: &str) -> usize {
-    tracks
-        .iter()
-        .filter(|t| library::is_mac_track(t) && genre_of(t) == genre)
-        .count()
-}
-
-/// True if `tracks` contains at least one real Mac-synced Locomo track.
-#[allow(dead_code)]
-pub fn has_mac_tracks(tracks: &[Track]) -> bool {
-    tracks.iter().any(library::is_mac_track)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,21 +311,10 @@ mod tests {
         tracks.push(track("mac-2", "House", dec_02_noon));
         local.insert("mac-1".into());
 
-        assert!(has_mac_tracks(&tracks));
-        assert_eq!(mac_track_count(&tracks), 2);
-        assert_eq!(genre_mac_count(&tracks, "Cool Jazz"), 1);
-        assert_eq!(genre_mac_count(&tracks, "Techno"), 0);
-
         let jazz_tapes = of_genre(&tracks, "Cool Jazz");
-        assert!(jazz_tapes[0].has_mac_tracks());
-        assert_eq!(jazz_tapes[0].mac_count(), 1);
         assert_eq!(jazz_tapes[0].tracks[0].id, "mac-1");
-        assert_eq!(jazz_tapes[0].cached_count(&local), 1);
-        assert!(!jazz_tapes[1].has_mac_tracks());
 
         let house_tapes = of_genre(&tracks, "House");
-        assert!(house_tapes[0].has_mac_tracks());
         assert_eq!(house_tapes[0].tracks[0].id, "mac-2");
-        assert_eq!(house_tapes[0].cached_count(&local), 6); // 6 built-in synth tracks, mac-2 uncached
     }
 }

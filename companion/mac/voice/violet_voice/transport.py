@@ -14,7 +14,6 @@ from . import frames
 MIC_RATE = 16000
 MIC_FRAME = 512  # 32 ms at 16 kHz, the listener's frame
 FRAME = MIC_FRAME
-PLAY_RATE = 24000
 SLOW_STOP_S = 0.4  # a stop answered slower than this is answered locally from then on
 
 

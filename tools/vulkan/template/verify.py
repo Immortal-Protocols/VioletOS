@@ -1,7 +1,6 @@
 """Check the pinned template and reconstruct all three captured memory images."""
 import argparse
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import struct

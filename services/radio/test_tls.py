@@ -7,7 +7,6 @@ BearSSL's source (build/sel4/bearssl-0.6, there after an image build) and a
 trust anchor made here in place of ISRG Root X1, then fetches the UUID page
 from a local server. Local only (`make test-radio-tls`), not in CI.
 """
-import os
 import shutil
 import socket
 import ssl

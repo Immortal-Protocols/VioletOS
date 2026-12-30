@@ -1,6 +1,5 @@
 """Build a visible shader-only modification and record unsupported-feature tests."""
-from pathlib import Path
-import json,sys
+import json
 from author import ROOT,preview,validate
 OUT=ROOT/'build/vulkan-custom';OUT.mkdir(parents=True,exist_ok=True)
 # The shipped sunset preset is Prism Bounce's shader plus one line that recolors

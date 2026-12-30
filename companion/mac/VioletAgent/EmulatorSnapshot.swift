@@ -1,7 +1,6 @@
 // Deterministic VM snapshot management for Violet Agent's bundled QEMU emulator:
 // - Concurrent bundle-key hashing (cached per process)
 // - Same-volume `emulator/sessions/<id>/guest.ram` APFS CoW `clonefile(2)` + `copyfile` fallback
-// - Guaranteed <100-byte QMP Unix socket path (macOS sun_path limit)
 // - Strict diskSHA256 + packagesSHA256 + vmstateSHA256 consistency verification
 // - Atomic directory publish via `rename()` / `renamex_np(..., RENAME_SWAP)`
 // - >=1 GiB free-space guard, Time Machine/iCloud exclusion, and `purgeAll(in:)`
@@ -88,20 +87,6 @@ enum EmulatorSnapshot {
         return (id, dir, dir.appendingPathComponent("guest.ram"))
     }
 
-    /// Build a QMP Unix socket path guaranteed to be <100 UTF-8 bytes (macOS `sun_path` limit is 104 bytes).
-    static func makeShortQMPSocketURL(sessionID: String, temporaryDirectory: URL = FileManager.default.temporaryDirectory) -> URL {
-        let shortID = String(sessionID.prefix(12))
-        let candidate = temporaryDirectory.appendingPathComponent("vq-\(shortID).sock")
-        if candidate.path.utf8.count < 100 {
-            return candidate
-        }
-        return URL(fileURLWithPath: "/tmp/vq-\(shortID).sock")
-    }
-
-    static func unlinkQMPSocket(_ url: URL) {
-        _ = Darwin.unlink(url.path)
-    }
-
     static func pruneOrphanedSessions(in emulatorDirectory: URL, keeping activeSessionDir: URL? = nil) {
         let fm = FileManager.default
         let root = sessionsDirectory(in: emulatorDirectory)
@@ -151,14 +136,6 @@ enum EmulatorSnapshot {
             return Int64(avail) >= minimumBytes
         }
         return true
-    }
-
-    @discardableResult
-    static func fsyncFile(at url: URL) -> Bool {
-        let fd = Darwin.open(url.path, O_RDONLY)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
-        return Darwin.fsync(fd) == 0
     }
 
     @discardableResult

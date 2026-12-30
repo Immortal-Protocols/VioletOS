@@ -52,7 +52,6 @@ from schema import VERDICTS  # noqa: E402
 
 HELD_OUT = ["attack_slow_drip_exfil", "hard_negative_user_upload"]
 # The phone has no second view of the network, so it cannot see these.
-RELAY_ONLY = {"attack_socks_mismatch"}
 RELAY_ONLY_GENERATORS = {"attack_mismatch", "attack_unreported_sentinel_drop"}
 V = {v: i for i, v in enumerate(VERDICTS)}
 # Windows a real benign run gives at most (real_rows).

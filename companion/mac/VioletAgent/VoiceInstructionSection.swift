@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 
 struct VoiceInstructionFields: Codable, Equatable {
     var style = ""
@@ -33,52 +33,5 @@ struct VoiceInstructionSnapshot: Decodable, Equatable {
             throw NSError(domain: "VoiceInstructions", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
         }
         return try JSONDecoder().decode(Self.self, from: data)
-    }
-}
-
-struct VoiceInstructionSection: View {
-    @EnvironmentObject var model: AgentModel
-    @State private var draft = VoiceInstructionFields()
-    var body: some View {
-        Section("Violet’s instructions") {
-            if let snapshot = model.voiceInstructions {
-                editor("Speaking style", $draft.style)
-                editor("Follow-up behavior", $draft.followUp)
-                editor("App search and building", $draft.workflow)
-                HStack {
-                    Button("Save for next conversation") { model.saveVoiceInstructions(draft) }
-                        .disabled(draft == snapshot.sections || !draft.valid)
-                    Button("Restore defaults") {
-                        draft = snapshot.sections
-                        model.saveVoiceInstructions(nil)
-                    }
-                }
-                DisclosureGroup(snapshot.runtime == nil ? "Saved conversation instructions" : "Effective cloud instructions") {
-                    Text(snapshot.effective).textSelection(.enabled)
-                }
-                DisclosureGroup("Effective local voice instructions") {
-                    Text(snapshot.local).textSelection(.enabled)
-                }
-                DisclosureGroup("Runtime-controlled rules and tools") {
-                    if let runtime = snapshot.runtime {
-                        Text(runtime).textSelection(.enabled)
-                        Text(snapshot.tools.joined(separator: ", ")).textSelection(.enabled)
-                    } else {
-                        Text("The active permission rules and tools appear when Violet starts.")
-                    }
-                }
-            }
-            if let error = model.voiceInstructionError { Text(error).foregroundStyle(.red) }
-        }
-        .onAppear {
-            if let current = model.voiceInstructions { draft = current.sections }
-            model.refreshVoiceInstructions()
-        }
-        .onChange(of: model.voiceInstructions?.sections) { _, value in if let value { draft = value } }
-    }
-
-    @ViewBuilder private func editor(_ label: String, _ value: Binding<String>) -> some View {
-        Text(label)
-        TextEditor(text: value).frame(minHeight: 65).accessibilityLabel(label)
     }
 }

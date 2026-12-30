@@ -50,13 +50,6 @@ pub fn battery_mc(sample: u16) -> Option<i32> {
     None
 }
 
-/// The MT6357's own die (AUXADC channel 4, CHIP_TEMP) as millivolts: shown,
-/// not used. Converting it needs the PMIC's eFuse calibration, which nothing
-/// here reads.
-pub fn chip_temp_mv(sample: u16) -> u32 {
-    u32::from(sample & 0xfff) * PULL_UP_MV / 4096
-}
-
 /// The supervisor's load meter (system/supervisor/loadmeter.h): cumulative
 /// counts of its windows, their length and the time others took in them.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]

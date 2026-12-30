@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import random
 import shutil
 import sys
@@ -38,15 +37,13 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 from scenarios import Gen, Sample, soft_label  # noqa: E402
-from schema import ACTIONS, SEQ_LEN, TASK_PREFIX, THREAT_TAGS, VERDICTS, TelemetryWindow, TraceEvent  # noqa: E402
+from schema import ACTIONS, SEQ_LEN, TASK_PREFIX, THREAT_TAGS, VERDICTS  # noqa: E402
 
 OUT = ROOT / "build/shield"
 MODEL_ID = "google/embeddinggemma-2"
 NOVELTY_DIM = 256
 NO_HISTORY = 0.5  # novelty when an app has no benign history yet (ShieldChecker.swift agrees)
 HELD_OUT = ["attack_slow_drip_exfil", "hard_negative_user_upload"]
-SIDE_NAMES = ["min_cosine_dist", "is_bg", "is_new_hash", "dev_push", "log1p_user_idle", "cross_app_count",
-              "socks5_mismatch_count", "wx_count", "log1p_tx_bytes"]
 
 
 # ---------------------------------------------------------------- data

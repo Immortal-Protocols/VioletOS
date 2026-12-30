@@ -10,7 +10,6 @@ import concurrent.futures
 import json
 import os
 import struct
-import subprocess
 import sys
 import tempfile
 import unittest

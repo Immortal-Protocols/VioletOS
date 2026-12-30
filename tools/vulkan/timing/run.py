@@ -2,7 +2,7 @@
 Does not overwrite app, template, driver, shader or archive artifacts.
 """
 from pathlib import Path
-import subprocess as sp,sys,time,json,os,statistics,tempfile,shutil,hashlib
+import subprocess as sp,sys,time,json,os,statistics,tempfile
 ROOT=Path(__file__).resolve().parents[3];OUT=ROOT/'build/vulkan-timing';OUT.mkdir(exist_ok=True)
 LAB=ROOT.parent/'VioletOS-vulkan-lab'
 sys.path.insert(0,str(ROOT/'tools/vulkan'))
