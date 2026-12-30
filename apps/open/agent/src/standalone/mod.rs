@@ -1,6 +1,8 @@
 //! Phone ChatGPT backend. Agent owns the composer, keyboard, rendering and input loop.
 #[cfg(feature="phone-voice")]
 mod speech;
+#[cfg(feature="phone-live")]
+mod live;
 pub(crate) mod timing;
 #[cfg(feature="phone-voice")]
 mod playback;

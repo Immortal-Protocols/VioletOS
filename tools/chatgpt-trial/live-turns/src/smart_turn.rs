@@ -2,7 +2,29 @@
 //! The architecture and preprocessing mirror the Mac's mlx-audio implementation.
 //! xn is already used by the phone's Phonon engine and has native ARM kernels.
 use std::{collections::HashMap, path::Path};
-use xn::{nn::Linear, tensor::TypedTensor, CpuDevice, CpuTensor as T, Result, Tensor};
+use xn::{tensor::TypedTensor, CpuDevice, CpuTensor as T, Result, Tensor};
+// Avoid retaining five packed copies of this checkpoint alongside Phonon.
+// Raw tensor products leave Phonon's own packed-weight policy untouched.
+struct Linear {
+    w: T<f32>,
+    b: Option<T<f32>>,
+}
+impl Linear {
+    fn new(w: T<f32>) -> Self {
+        Self { w, b: None }
+    }
+    fn with_bias(mut self, b: T<f32>) -> Self {
+        self.b = Some(b);
+        self
+    }
+    fn forward(&self, x: &T<f32>) -> Result<T<f32>> {
+        let y = x.matmul_t(&self.w)?;
+        match &self.b {
+            Some(b) => y.broadcast_add(b),
+            None => Ok(y),
+        }
+    }
+}
 struct Weights(HashMap<String, TypedTensor<CpuDevice>>);
 impl Weights {
     fn take(&mut self, name: &str, shape: &[usize]) -> Result<T<f32>> {
@@ -18,13 +40,7 @@ impl Weights {
         }
         Ok(v)
     }
-    fn linear(
-        &mut self,
-        name: &str,
-        input: usize,
-        output: usize,
-        bias: bool,
-    ) -> Result<Linear<f32, CpuDevice>> {
+    fn linear(&mut self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
         let w = self.take(&format!("{name}.weight"), &[output, input])?;
         Ok(if bias {
             Linear::new(w).with_bias(self.take(&format!("{name}.bias"), &[output])?)
@@ -67,12 +83,12 @@ impl Conv {
 struct Layer {
     n1: Norm,
     n2: Norm,
-    q: Linear<f32, CpuDevice>,
-    k: Linear<f32, CpuDevice>,
-    v: Linear<f32, CpuDevice>,
-    out: Linear<f32, CpuDevice>,
-    fc1: Linear<f32, CpuDevice>,
-    fc2: Linear<f32, CpuDevice>,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    fc1: Linear,
+    fc2: Linear,
 }
 impl Layer {
     fn load(w: &mut Weights, i: usize) -> Result<Self> {
@@ -90,7 +106,7 @@ impl Layer {
     }
     fn run(&self, x: &T<f32>) -> Result<T<f32>> {
         let z = self.n1.run(x)?;
-        let heads = |l: &Linear<f32, CpuDevice>| -> Result<T<f32>> {
+        let heads = |l: &Linear| -> Result<T<f32>> {
             l.forward(&z)?
                 .reshape((1, 400, 6, 64))?
                 .transpose(1, 2)?
@@ -121,25 +137,30 @@ pub struct SmartTurn {
     positions: T<f32>,
     layers: Vec<Layer>,
     norm: Norm,
-    p1: Linear<f32, CpuDevice>,
-    p2: Linear<f32, CpuDevice>,
-    f1: Linear<f32, CpuDevice>,
+    p1: Linear,
+    p2: Linear,
+    f1: Linear,
     fnorm: Norm,
-    f2: Linear<f32, CpuDevice>,
-    f3: Linear<f32, CpuDevice>,
+    f2: Linear,
+    f3: Linear,
 }
 impl SmartTurn {
     pub fn load(root: &Path) -> Result<Self> {
+        Self::from_bytes(
+            &std::fs::read(root.join("config.json"))?,
+            &std::fs::read(root.join("model.safetensors"))?,
+        )
+    }
+    pub fn from_bytes(config: &[u8], weights: &[u8]) -> Result<Self> {
         let cfg: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("config.json"))?)
-                .map_err(|e| xn::Error::msg(e.to_string()))?;
+            serde_json::from_slice(config).map_err(|e| xn::Error::msg(e.to_string()))?;
         if cfg["model_type"] != "smart_turn"
             || cfg["sample_rate"] != 16000
             || cfg["max_audio_seconds"] != 8
         {
             return Err(xn::Error::msg("unsupported Smart Turn checkpoint"));
         }
-        let raw = xn::safetensors::load_from_file(root.join("model.safetensors"), &xn::CPU)?;
+        let raw = xn::safetensors::load_from_buffer(weights, &xn::CPU)?;
         let mut names = HashMap::new();
         for (name, tensor) in raw {
             if name.starts_with("val_") {
