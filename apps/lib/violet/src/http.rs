@@ -2,7 +2,7 @@
 //! and `post`/`request` with a body (a full-stack app's backend on Chariot).
 //! Connections are kept alive per host and reopened when they fail.
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -177,14 +177,20 @@ fn split_authority(authority: &str) -> io::Result<(&str, u16)> {
 pub trait RequestControl {
     fn remaining(&self) -> io::Result<Duration>;
     fn connected(&self, socket: &TcpStream) -> io::Result<()>;
+    /// Whether the server may be at this address. Asked before connecting to it.
+    fn allows(&self, _: IpAddr) -> bool { true }
 }
 struct Uncontrolled;
 impl RequestControl for Uncontrolled {
     fn remaining(&self) -> io::Result<Duration> { Ok(Duration::MAX) }
     fn connected(&self, _: &TcpStream) -> io::Result<()> { Ok(()) }
 }
-fn connect(authority: &str) -> io::Result<BufReader<Tls>> {
-    connect_controlled(authority, &Uncontrolled)
+/// Only servers at addresses the caller accepts (`request_vetted`).
+struct Vetted<'a>(&'a dyn Fn(IpAddr) -> bool);
+impl RequestControl for Vetted<'_> {
+    fn remaining(&self) -> io::Result<Duration> { Ok(Duration::MAX) }
+    fn connected(&self, _: &TcpStream) -> io::Result<()> { Ok(()) }
+    fn allows(&self, ip: IpAddr) -> bool { (self.0)(ip) }
 }
 fn connect_controlled(authority: &str, control: &dyn RequestControl) -> io::Result<BufReader<Tls>> {
     control.remaining()?;
@@ -193,6 +199,9 @@ fn connect_controlled(authority: &str, control: &dyn RequestControl) -> io::Resu
     let mut last_err = None;
     let mut sock = None;
     for addr in addrs.by_ref() {
+        if !control.allows(addr.ip()) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{host} is at {}, an address this request may not use", addr.ip())));
+        }
         match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(control.remaining()?)) {
             Ok(s) => {
                 sock = Some(s);
@@ -417,13 +426,21 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
 /// Any method with an optional body and a caller-specified response body byte limit
 /// (enforced on both compressed transfer and gzip-decompressed output).
 pub fn request_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
-    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"), None)
+    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"), None, None)
+}
+
+/// Same as `request_with_limit`, for a request that may only go to some addresses:
+/// `allow` is asked about each address `url`'s name leads to before anything connects
+/// to it, and about the far end of a kept connection before it is used again.
+/// A refusal is a `PermissionDenied` error.
+pub fn request_vetted(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow: &dyn Fn(IpAddr) -> bool) -> io::Result<Response> {
+    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"), None, Some(allow))
 }
 
 /// Same as `request_with_limit`, allowing keep-alive socket reuse & one retry for
 /// idempotent POST RPCs (e.g. VioletGlass `/v1/scroll-frame` over HTTPS Tailscale Funnel).
 pub fn request_idempotent_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
-    request_inner(method, url, headers, body, max_body, true, None)
+    request_inner(method, url, headers, body, max_body, true, None, None)
 }
 
 /// The reply `VIOLET_FAKE_HTTP` asks for ("ERR": no network). Only this crate's
@@ -442,10 +459,10 @@ fn fake_reply(fixture: String, max_body: usize) -> io::Result<Response> {
 
 pub fn get_cancellable(url: &str, headers: &[(&str, &str)], limit: usize, token: &Transfer) -> io::Result<Response> {
     token.check()?;
-    request_inner("GET", url, headers, &[], limit, true, Some(token))
+    request_inner("GET", url, headers, &[], limit, true, Some(token), None)
 }
 
-fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow_pool_reuse: bool, token: Option<&Transfer>) -> io::Result<Response> {
+fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow_pool_reuse: bool, token: Option<&Transfer>, allow: Option<&dyn Fn(IpAddr) -> bool>) -> io::Result<Response> {
     if has_ctrl(method) || has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
     }
@@ -458,14 +475,18 @@ fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8],
     for attempt in 0..2 {
         if let Some(t) = token { t.check()?; }
         let kept = if attempt == 0 && allow_pool_reuse {
-            take_pooled(host)
+            // One whose far end is refused or unknown is dropped: the fresh connection decides.
+            take_pooled(host).filter(|c| allow.is_none_or(|ok| c.get_ref().sock.0.peer_addr().is_ok_and(|a| ok(a.ip()))))
         } else {
             None
         };
         let fresh = kept.is_none();
         let mut conn = match kept {
             Some(c) => c,
-            None => connect(host)?,
+            None => match allow {
+                Some(ok) => connect_controlled(host, &Vetted(ok))?,
+                None => connect_controlled(host, &Uncontrolled)?,
+            },
         };
         if let Some(t) = token {
             t.check()?;
@@ -982,6 +1003,22 @@ mod tests {
             assert!(answer(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello", closes, 64).is_err());
             assert!(answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", closes, 64).is_err());
         }
+    }
+
+    #[test]
+    fn a_vetted_request_never_connects_to_a_refused_address() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("https://localhost:{}/", server.local_addr().unwrap().port());
+        let asked = std::cell::Cell::new(0);
+        let refuse = |ip: IpAddr| {
+            asked.set(asked.get() + 1);
+            !ip.is_loopback()
+        };
+        let err = request_vetted("GET", &url, &[], &[], 64, &refuse).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(asked.get(), 1);
+        assert_eq!(server.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock, "nothing connected");
     }
 
     #[test]

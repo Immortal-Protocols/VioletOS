@@ -17,6 +17,7 @@ A web browser for VioletOS, pre-installed as an open app (`/apps/ladybird`, list
 ## What it does
 
 - Loads `http://` and `https://` pages (certificates verified against the Mozilla roots), follows redirects and fetches up to six linked style sheets.
+- An address typed without a scheme opens over HTTPS. If that fails, an error page says so, and only its **Open Without Encryption** key loads the page over HTTP. A redirect from HTTPS to HTTP is refused, and so is a redirect from a public page to a private or local address, on HTTP and HTTPS alike. A development server opens over HTTP when its address is typed: `localhost:3000`, `192.168.1.20:8000`, `mymac.local:3000`, or any `http://` address.
 - Applies CSS with type, class, id and attribute selectors, descendant and child combinators, `@media` width queries for its 360 CSS px viewport, and the common text, color, spacing and `display` properties.
 - Lays out headings, paragraphs, lists, block quotes, preformatted text and tables, and draws images as placeholder boxes of their declared size.
 - Taps follow links (relative links resolve against the page), dragging scrolls, **‹** goes back, and the address bar opens an on-screen keyboard. Text without a dot or scheme is searched on DuckDuckGo Lite.

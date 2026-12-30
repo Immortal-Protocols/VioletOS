@@ -26,7 +26,6 @@ pub struct CachedResource {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
-    pub downgraded: bool,
 }
 
 struct Slot {
@@ -216,7 +215,6 @@ mod tests {
             status: 200,
             content_type: "text/html".into(),
             body: vec![b'a'; size],
-            downgraded: false,
         }
     }
 
