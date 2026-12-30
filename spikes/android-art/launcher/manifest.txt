@@ -1,0 +1,2 @@
+# No capabilities: its own /data, the screen and touch.
+caps:
