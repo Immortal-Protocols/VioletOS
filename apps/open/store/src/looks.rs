@@ -13,10 +13,10 @@ use violet::shop::{
 };
 
 macro_rules! looks {
-    ($($id:literal $file:literal)*) => { &[$(($id, include_bytes!(concat!("../looks/", $file, ".png")) as &[u8])),*] };
+    ($($id:literal $file:literal)*) => { &[$(($id, $file)),*] };
 }
 /// By the application's name on the phone, the file its picture is in.
-const OWN: &[(&str, &[u8])] = looks![
+const OWN: &[(&str, &str)] = looks![
     "agent" "agent"
     "arcade" "arcade"
     "arrakis" "arrakis"
@@ -113,7 +113,7 @@ pub fn own(id: &str) -> bool {
 
 /// The picture the image has of it.
 pub fn picture(id: &str) -> Option<Vec<u32>> {
-    OWN.iter().find(|(n, _)| *n == id).and_then(|(_, raw)| pics::png(raw))
+    OWN.iter().find(|(n, _)| *n == id).and_then(|(_, file)| pics::png(&pics::look(file)?))
 }
 
 /// Where the store keeps `what`: a file of its own beside its list. None on a Mac that has no place for it (every test).

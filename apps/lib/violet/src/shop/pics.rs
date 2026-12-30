@@ -17,6 +17,25 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+/// An application's picture in the store by its file (apps/open/store/looks, taken on the emulator). The image has them once, in /etc/looks,
+/// for the store and for My Violet, which both show them; a build for a computer carries its own.
+#[cfg(feature = "image-fonts")]
+pub fn look(file: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+    std::fs::read(format!("/etc/looks/{file}.png")).ok().map(Into::into)
+}
+#[cfg(not(feature = "image-fonts"))]
+pub fn look(file: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+    macro_rules! looks {
+        ($($name:literal)*) => { match file { $($name => &include_bytes!(concat!("../../../../open/store/looks/", $name, ".png"))[..],)* _ => return None } };
+    }
+    Some(looks![
+        "agent" "arcade" "arrakis" "bastion" "bitchat" "calculator" "chess" "community" "compass" "dead-air" "dead-west" "focus-timer" "health"
+        "hypernova" "ladybird" "locomo" "maps" "marble-run" "meld" "missions" "moonlander" "mulholland" "music" "myviolet" "night-shift" "notes"
+        "orbit" "osstore" "pdfreader" "pebbles" "pixels" "pixelstudio" "pluck" "recorder" "sandwake" "settings" "share-clock" "stack" "sunslip"
+        "typewriter" "violetcity" "wifispeed"
+    ].into())
+}
+
 pub const W: usize = 360;
 pub const H: usize = 800;
 const BODY: Color = 0xFF000000;

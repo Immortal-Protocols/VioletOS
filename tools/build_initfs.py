@@ -1115,6 +1115,10 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
         for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
             files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
+        # the apps' pictures, for the store and for My Violet (apps/lib/violet/src/shop/pics.rs `look`)
+        if any(a.name in ("store", "myviolet") for a in active_apps):
+            for asset in sorted((ROOT / "apps/open/store/looks").glob("*.png")):
+                files[f"etc/looks/{asset.name}"] = (asset.read_bytes(), 0o100444)
         files["etc/words/words.bin"] = ((ROOT / "apps/lib/violet/words/words.bin").read_bytes(), 0o100444)
 
         fixed_ok = set()
