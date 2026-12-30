@@ -236,6 +236,10 @@ impl Runtime {
     /// A /dev/violet/sys command app `i` may not give, answered.
     pub fn sys_refused(&mut self, i: usize, line: &str) -> Option<String> {
         let cap = policy::sys_cap(line)?;
+        // Whoever may join a network (Settings) may see which there are, without the location.
+        if cap == Cap::Location && line.split_whitespace().next() == Some("wifi") && self.holds(i, Cap::WifiAdmin) {
+            return None;
+        }
         (!self.may(i, cap)).then(|| alloc::format!("error not allowed (needs {})\n", cap.name()))
     }
 

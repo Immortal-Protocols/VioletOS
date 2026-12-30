@@ -248,6 +248,37 @@ fn the_systems_sys_commands_are_not_an_apps() {
     assert!(w.rt.fs.contents("/data/.settings").is_some_and(|d| d.windows(17).any(|l| l == b"probecolor=violet")));
 }
 
+/// The names and addresses of the networks in reach say where the phone is.
+#[test]
+fn listing_wifi_networks_needs_the_location() {
+    let mut w = World::boot(Image::new());
+    w.install("clock", "caps: net\n");
+    w.install("walks", "caps: location\n");
+    let clock = w.open_app("clock");
+    for line in ["wifi scan", "wifi list"] {
+        assert_eq!(w.app(clock).sys(line), "error not allowed (needs location)", "{line}");
+    }
+    assert!(!w.app(clock).sys("wifi").starts_with("error"), "whether there is Wi-Fi is any app's to know");
+    // One that declares it waits for the person's yes, once for both.
+    let walks = w.open_app("walks");
+    assert_eq!(w.app(walks).sys("consent location"), "pending");
+    assert!(w.app(walks).sys("wifi list").starts_with("error"));
+    w.answer_prompt(true);
+    assert_eq!(w.app(walks).sys("wifi scan"), "ok");
+    assert_eq!(w.app(walks).sys("wifi list"), "ok");
+    // In front only, like the location itself; and no longer than the yes stands.
+    let settings = w.open_app("settings");
+    assert!(w.app(walks).sys("wifi scan").starts_with("error"));
+    // Settings joins networks and has no `location`.
+    assert!(!w.app(settings).holds(Cap::Location));
+    for line in ["wifi scan", "wifi list"] {
+        assert_eq!(w.app(settings).sys(line), "ok", "{line}");
+    }
+    w.rt.record_consent("walks", Cap::Location, false);
+    let walks = w.open_app("walks");
+    assert!(w.app(walks).sys("wifi list").starts_with("error not allowed"));
+}
+
 /// The whole way of a command (Sentinel, trusted UI, handler), for an installed app that is in front.
 #[test]
 fn an_installed_app_steers_neither_the_agent_nor_the_look() {

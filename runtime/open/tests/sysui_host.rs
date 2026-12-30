@@ -626,6 +626,19 @@ fn a_command_without_a_rule_is_refused() {
 }
 
 #[test]
+fn the_networks_in_reach_are_for_the_app_a_person_looks_at() {
+    let front = Caller { front: true, ..Default::default() };
+    let settings = Caller { settings: true, system: true, own: own("settings"), ..Default::default() };
+    for arg in ["scan", "list"] {
+        assert!(may("wifi", Some(arg), &front).is_ok() && may("wifi", Some(arg), &settings).is_ok(), "{arg}");
+        for c in [Caller::default(), Caller { locked: true, ..front }, Caller { covered: true, ..front }] {
+            assert!(may("wifi", Some(arg), &c).is_err(), "{arg}");
+        }
+    }
+    assert!(may("wifi", Some("join"), &front).is_err() && may("wifi", Some("join"), &settings).is_ok());
+}
+
+#[test]
 fn the_public_commands_stay_open_to_every_app() {
     let front = Caller { front: true, ..Default::default() };
     assert_eq!(abi::SYS_COMMANDS.len(), 14);

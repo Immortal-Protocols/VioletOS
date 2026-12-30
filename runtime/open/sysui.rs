@@ -631,6 +631,8 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // An app says what it can do (any may); only the agent and system apps look and call.
         ("app-api", Some(what)) if among("discover call result cancel disconnect", what) => SYSTEM,
         ("wifi", None) => return Ok(()),
+        // Which networks are in reach is where the phone is: as `location`, for the app a person looks at. Settings, to join one.
+        ("wifi", Some(what)) if !c.settings && among("scan list", what) => FRONT | NOT_LOCKED | NOT_COVERED,
         _ if among(ANYONE, verb) => return Ok(()),
         _ => match row(RULES, &|w| w == verb) {
             Some(who) => who,
