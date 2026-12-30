@@ -16,9 +16,10 @@ pub mod privacy;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::pace::Pace;
 use crate::url::{self, Url};
 
 pub const MAX_HTML_BYTES: usize = 4 << 20; // 4 MiB
@@ -195,6 +196,26 @@ pub fn clear_cache() {
 
 pub fn cache_bytes() -> usize {
     cache::bytes()
+}
+
+static PACE: Mutex<Pace> = Mutex::new(Pace::new());
+static IN_FRONT: Condvar = Condvar::new();
+
+/// Another app is in front (or no longer is): `pace.rs`.
+pub fn set_behind(behind: bool) {
+    PACE.lock().unwrap_or_else(|e| e.into_inner()).set_behind(behind);
+    IN_FRONT.notify_all();
+}
+
+/// Before a connection that may be new: waits while Ladybird is behind
+/// another app and has opened its share.
+fn pace() {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(ms) = pace.take(start.elapsed().as_millis() as u64) {
+        pace = IN_FRONT.wait_timeout(pace, Duration::from_millis(ms)).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 fn is_cancelled(cancel: Option<&Arc<AtomicU64>>, generation: u64) -> bool {
@@ -1280,6 +1301,7 @@ fn https_send(
     max_body: usize,
     enforce_resolved_ip_ssrf: bool,
 ) -> io::Result<Reply> {
+    pace();
     let doc = url.document();
     let r = if enforce_resolved_ip_ssrf && !is_net_hosts_override(url.host()) {
         let refused = std::cell::Cell::new(None);
@@ -1419,6 +1441,7 @@ fn is_net_hosts_override(host: &str) -> bool {
 }
 
 fn http_connect(url: &Url, enforce_resolved_ip_ssrf: bool) -> io::Result<BufReader<TcpStream>> {
+    pace();
     let host = url.host();
     let port = url.port();
     let addrs = (host, port).to_socket_addrs()?;
@@ -2066,6 +2089,20 @@ mod tests {
         let (next_cern, _) =
             validate_redirect(&cern, "second.html?from=first", false, ResourceKind::Html).unwrap();
         assert_eq!(next_cern.document(), "http://info.cern.ch/hypertext/WWW/second.html?from=first");
+    }
+
+    #[test]
+    fn connections_wait_only_behind_another_app() {
+        use crate::pace::{BURST, PER_MIN};
+        let mut p = Pace::new();
+        assert!((0..500).all(|_| p.take(0).is_none()), "in front");
+        p.set_behind(true);
+        assert_eq!((0..100).filter(|_| p.take(1_000).is_none()).count() as u64, BURST);
+        let wait = p.take(1_000).expect("the rest waits");
+        assert_eq!(wait, 60_000 / PER_MIN);
+        assert!(p.take(1_000 + wait).is_none() && p.take(1_000 + wait).is_some());
+        p.set_behind(false);
+        assert!((0..500).all(|_| p.take(1_000).is_none()), "back in front at once");
     }
 
     #[test]

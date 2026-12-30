@@ -7,6 +7,7 @@ mod hydrate;
 mod image;
 mod layout;
 mod net;
+mod pace;
 mod player_ui;
 mod reader;
 mod reader_view;
@@ -4489,6 +4490,9 @@ fn main() {
                 MainMsg::Input(e) => {
                     if e.kind == LIFECYCLE {
                         b.let_go();
+                        if e.focus_gained() || e.focus_lost() {
+                            net::set_behind(e.focus_lost());
+                        }
                         if e.focus_gained() {
                             if fp::refresh() {
                                 b.serial += 1;

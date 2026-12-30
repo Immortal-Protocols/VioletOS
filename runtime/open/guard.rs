@@ -494,8 +494,8 @@ impl Runtime {
             crate::log!("shield {}: scorer says {} for pid {} (verdict {}, margin {}){}", shield::ID_SCORER,
                 ["", "warn", "quarantine", "freeze"][action as usize], pid, verdict, margin,
                 if action >= wire::SCORE_QUARANTINE && !enforced { ", reported only" } else { "" });
-            // Home's warning count: only for programs the phone may contain.
-            if self.shield.eligible(&who) {
+            // Home's warning count.
+            if self.shield.warns_home(&who, action >= wire::SCORE_QUARANTINE) {
                 self.sentinel.warnings = self.sentinel.warnings.saturating_add(1);
                 self.shell.dirty = true;
             }
