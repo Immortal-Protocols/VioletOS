@@ -383,6 +383,7 @@ Made by others with VioletOS, and not run by the VioletOS project. To add yours,
 - [Indigo](https://github.com/Sami-Gor/indigo): an end-to-end-encrypted Matrix client split across `indigo-core` (no `Cap::Net`) and `indigo-net` (`caps: net`) over IPC with a minimal `indigo-ui` framebuffer view (fixture-driven, emulator-verified). QEMU AArch64 verified; Stage 3 device execution, full 3C/3D handset checks, and the Fogona / Moto G Pure handset gates remain open.
 - [FlowerPod](https://github.com/JSuttHoops/FlowerPod) by [@JSuttHoops](https://github.com/JSuttHoops) — A native Rust podcast player for VioletOS with podcast discovery, RSS subscriptions, offline listening, customizable download quality, chapters and synchronized transcripts. Available through Violet Store. Tested in the ARM64 emulator, with handset verification pending.
 - [UltraViolet](https://github.com/JSuttHoops/UltraViolet) by [@JSuttHoops](https://github.com/JSuttHoops) — A retro-inspired camera with customizable film presets and a built-in photo library. Save a film version and an unprocessed JPEG from the same shot. Available through Violet Store. Tested in the ARM64 emulator. Handset testing and feedback welcome.
+- [VioletSky](https://github.com/JSuttHoops/VioletSky) by [@JSuttHoops](https://github.com/JSuttHoops) — A native Bluesky client for VioletOS. Read your feeds, write posts and watch videos inline with your existing account. Available through Violet Store. Tested in the ARM64 emulator. Handset feedback welcome.
 
 ## Design documents
 
