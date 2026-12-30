@@ -1039,6 +1039,32 @@ def run_cmd(cmd: list[str], cwd: Path = REPO, env: dict[str, str] | None = None)
     return run.returncode == 0, run.stdout
 
 
+def split_run(exe: str, groups: int, threads: int, cwd: Path = REPO, env: dict[str, str] | None = None) -> tuple[bool, str]:
+    """Run a libtest binary's cases in `groups` processes at once.
+
+    Tests that hold a process-wide lock, or that share the process's clock, take turns within one
+    process however many cores there are. Every case runs exactly once: each process must say it ran
+    all it was given, and a listing that does not add up runs the whole binary instead.
+    """
+    def one(cases: list[str]) -> tuple[bool, str]:
+        ok, out = run_cmd([exe, *(["--exact", *cases] if cases else [])], cwd=cwd, env={**(env or {}), "RUST_TEST_THREADS": str(threads)})
+        ran = re.search(r"^running (\d+) tests?$", out, re.M)
+        if ok and cases and (not ran or int(ran[1]) != len(cases)):
+            return False, f"{len(cases)} tests were asked for: {ran[0] if ran else 'none ran'}\n{out}"
+        return ok, out
+
+    ok, listing = run_cmd([exe, "--list"], cwd=cwd, env=env)
+    cases = [line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
+    if not ok or len(set(cases)) != len(cases) or f"{len(cases)} tests, 0 benchmarks" not in listing.splitlines():
+        cases = []
+    groups = min(groups, len(cases))
+    if groups < 2:
+        return one([])
+    with ThreadPoolExecutor(groups) as pool:
+        outcomes = list(pool.map(one, [cases[i::groups] for i in range(groups)]))
+    return all(ok for ok, _ in outcomes), "\n".join(out for ok, out in outcomes if not ok)
+
+
 class DAGRunner:
     """Priority-ordered parallel DAG executor."""
 
@@ -1452,8 +1478,9 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         )
         dag.add(
             f"run:{tag}",
-            lambda outp=bin_path, cn=cname: (False, "compile failed") if not dag.results[cn][0] else run_cmd(
-                [str(outp)], env={"OTA_FIXTURES": str(int_out / "fixtures"), "WIFI_PKI": str(int_out / "pki")}
+            # (gpu_async.rs and its neighbours take turns: the GPU service's state is the process's)
+            lambda outp=bin_path, cn=cname: (False, "compile failed") if not dag.results[cn][0] else split_run(
+                str(outp), 4, max(2, -(-jobs // 4)), env={"OTA_FIXTURES": str(int_out / "fixtures"), "WIFI_PKI": str(int_out / "pki")}
             ),
             deps=[cname, "prep:wifi_pki"],
             priority=1,
@@ -1540,36 +1567,21 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
                 apps_exes.append((name, exe))
         return bool(apps_exes) and ok, err
 
-    def _run_app_crate(item: tuple[str, str, list[str]]) -> tuple[str, bool, str]:
-        name, exe, args = item
-        # Keep `violet` single-threaded so tests using process-global frame::time() never race.
-        threads = "1" if name == "violet" else "4"
-        return name, *run_cmd([exe, *args], cwd=REPO / "apps", env={"RUST_TEST_THREADS": threads})
+    # `violet` is single-threaded so tests using process-global frame::time() never race.
+    # The others hold process-wide locks, `home` and `settings` mostly while they wait for real time.
+    # `topedge` and `violet` compute: more processes than cores would only slow them.
+    def _run_app_crate(item: tuple[str, str]) -> tuple[str, bool, str]:
+        name, exe = item
+        groups = {"home": 8, "settings": 8, "topedge": cores, "violet": cores}.get(name, 1)
+        return name, *split_run(exe, groups, 1 if name == "violet" else 4, cwd=REPO / "apps")
+
+    cores = max(2, min(jobs, 12))
 
     def cargo_apps_run_all() -> tuple[bool, str]:
         if not dag.results["cargo:apps:build"][0]:
             return False, "skipped due to cargo build failure"
-        # Home phone simulations and top-edge rendering each hold a process-wide
-        # lock. Split their cases across processes so independent tests can overlap.
-        runs = []
-        for name, exe in apps_exes:
-            if name not in ("home", "topedge"):
-                runs.append((name, exe, []))
-                continue
-            filters = ["phone::"] if name == "home" else []
-            ok, listing = run_cmd([exe, "--list", *filters], cwd=REPO / "apps")
-            cases = [line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
-            if not ok or not cases or f"{len(cases)} tests, 0 benchmarks" not in listing.splitlines():
-                # Fall back to the complete binary if libtest changes its format.
-                runs.append((name, exe, []))
-                continue
-            if filters:
-                runs.append((name, exe, ["--skip", *filters]))
-            groups = min(len(cases), 3 if filters else 4)
-            for i in range(groups):
-                runs.append((name, exe, ["--exact", *cases[i::groups]]))
-        with ThreadPoolExecutor(max(1, len(runs))) as pool:
-            outcomes = list(pool.map(_run_app_crate, runs))
+        with ThreadPoolExecutor(max(1, len(apps_exes))) as pool:
+            outcomes = list(pool.map(_run_app_crate, apps_exes))
         errs = [f"[{n}]\n{out}" for n, ok, out in outcomes if not ok]
         return not errs, "\n".join(errs)
 
@@ -1583,8 +1595,8 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     dag.add("cargo:apps:violet_nofeat_build", cargo_violet_nofeat_build, deps=["cargo:apps:build"], priority=2)
     dag.add(
         "cargo:apps:violet_nofeat_run",
-        lambda: (False, "build failed") if not dag.results["cargo:apps:violet_nofeat_build"][0] else run_cmd(
-            [violet_nofeat_exes[0][1]], cwd=REPO / "apps", env={"RUST_TEST_THREADS": "1"}
+        lambda: (False, "build failed") if not dag.results["cargo:apps:violet_nofeat_build"][0] else split_run(
+            violet_nofeat_exes[0][1], cores, 1, cwd=REPO / "apps"
         ),
         deps=["cargo:apps:violet_nofeat_build"], priority=2,
     )
