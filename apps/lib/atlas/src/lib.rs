@@ -2,6 +2,7 @@
 mod archive;
 mod camera;
 mod compass;
+mod consent;
 mod destination;
 mod draw;
 mod gather;

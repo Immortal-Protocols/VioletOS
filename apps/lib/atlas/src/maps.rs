@@ -3,6 +3,7 @@
 //! the list of what is near when pulled up, and the card of a place when one is chosen.
 //! Ported from os/apps/maps.js; the Earth beyond the town is not built (see camera.rs).
 use super::camera::{self, Camera, Sprung, Trail, BOTTOM, HEIGHT, MIDDLE, PEEK, TOP, WIDTH};
+use super::consent::{Action, Consent};
 use super::draw;
 use super::gather::{self, Gathering, Glide, Glides, Spot};
 use super::ground::{self, Ground, Taken, Tones};
@@ -142,13 +143,14 @@ struct Seen {
 /// What a part is felt as when the finger comes down on it: the square keys and the strong
 /// one press (fp-button's press); the rest give nothing until they act.
 fn key_feel(hold: Hold) -> Option<&'static str> {
-    matches!(hold, Hold::Locate | Hold::Pen | Hold::Close | Hold::Guide).then_some("press")
+    matches!(hold, Hold::Locate | Hold::Pen | Hold::Close | Hold::Guide | Hold::Consent(_)).then_some("press")
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hold {
     Map,
     Locate,
+    Consent(Action),
     /// The pen: the list of the ways the map is drawn.
     Pen,
     /// One of the rows of the list while it is open.
@@ -188,6 +190,7 @@ pub struct Maps {
     catalog: Vec<Atlas>,
     ground: Arc<Ground>,
     online: Option<Online>,
+    consent: Consent,
     tiles: Option<Cache>,
     loaded: Option<(f64, f64, f64)>,
     pub sites: Vec<Site>,
@@ -286,6 +289,7 @@ impl Maps {
             catalog,
             ground: Arc::default(),
             online: None,
+            consent: Consent::open("/data/maps.openfreemap".into()),
             tiles: None,
             loaded: None,
             sites: Vec::new(),
@@ -442,7 +446,10 @@ impl Maps {
     }
 
     pub fn status(&self) -> &'static str {
-        if let Some(online) = &self.online { return online.status; }
+        if let Some(online) = &self.online {
+            if !self.consent.allowed() && self.ground.is_empty() { return "No offline map here"; }
+            return online.status;
+        }
         match self.location {
             Location::Denied => "Location access is off",
             Location::Unavailable => "Location unavailable",
@@ -641,7 +648,7 @@ impl Maps {
             self.load();
         }
         let cam = self.camera();
-        if self.touch.is_none() && self.glide.is_none()
+        if self.consent.allowed() && self.touch.is_none() && self.glide.is_none()
             && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
         {
             if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
@@ -701,7 +708,7 @@ impl Maps {
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
         keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(self.tiles.as_ref().and_then(Cache::wake))
-            .chain(self.online.as_ref().and_then(Online::wake)).min()
+            .chain(self.online.as_ref().filter(|_| self.consent.allowed()).and_then(Online::wake)).min()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -751,20 +758,12 @@ impl Maps {
         let on = pressed == Some(Hold::Pen);
         square_key(cv, (PEN.0, PEN.1, PEN.2), "edit", if on { b.key_pressed } else { b.key }, b.ink_1, on);
         let status = self.status();
-        if !status.is_empty() {
-            if self.online.is_some() {
-                let x = layout::MARGIN;
-                let y = TOP + space::S8;
-                let loading = self.online.as_ref().is_some_and(|o| o.loading());
-                let h = if loading { 72. } else { 32. };
-                fp::plate(cv, fp::bounds(x, y, KEY.0 - x - space::S8, h), b.key);
-                self.fonts.label(cv, fp::t().label, status, x + space::S8, y + 6., b.ink_1);
-                if loading {
-                    self.fonts.label(cv, fp::t().label, "OpenFreeMap receives your IP address", x + space::S8, y + 26., b.ink_2);
-                    self.fonts.label(cv, fp::t().label, "and the map area you view.", x + space::S8, y + 46., b.ink_2);
-                }
-            } else if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
-                self.fonts.label(cv, fp::t().fine, status, layout::MARGIN, TOP + space::S8, g.ink_2);
+        let action = if let Some(Hold::Consent(action)) = pressed { Some(action) } else { None };
+        self.consent.draw(cv, &self.fonts, self.online.is_some(), status, action);
+        if self.online.is_none() && !status.is_empty() {
+            if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
+                let top = if self.consent.allowed() { KEY.1 + KEY.2 } else { KEY.1 };
+                self.fonts.label(cv, fp::t().fine, status, layout::MARGIN, top, g.ink_2);
             } else {
                 self.fonts.label(cv, fp::t().body, status, layout::PAD_LG, 202.0, g.ink_2);
             }
@@ -1187,6 +1186,8 @@ impl Maps {
                 self.key(key);
             }
             Hold::Keys
+        } else if let Some(action) = self.consent.hit(self.online.is_some(), x, y).filter(|_| y < top) {
+            Hold::Consent(action)
         } else if inside(x, y, KEY.0, KEY.1, KEY.2, KEY.2) {
             Hold::Locate
         } else if inside(x, y, PEN.0, PEN.1, PEN.2, PEN.2) {
@@ -1295,6 +1296,11 @@ impl Maps {
                     self.key(key);
                 }
             }
+            Hold::Consent(action) => {
+                if off > gesture::SLOP || self.consent.hit(self.online.is_some(), x, y) != Some(action) {
+                    touch.hold = Hold::Nothing;
+                }
+            }
             Hold::Ways(row) => {
                 // a row is let go once the finger has left it; the list stays
                 if Self::way_at(x, y) != Some(row) {
@@ -1319,6 +1325,17 @@ impl Maps {
         let Some(touch) = self.touch.take() else { return };
         match touch.hold {
             Hold::Map => self.lift(&touch, x, y, now),
+            Hold::Consent(action) => {
+                if (x - touch.start.0).hypot(y - touch.start.1) <= gesture::SLOP
+                    && y < self.tray_top() && self.consent.hit(self.online.is_some(), x, y) == Some(action)
+                {
+                    self.last_tap = None;
+                    if let (Action::Offline, Some(online)) = (action, &mut self.online) {
+                        online.pause();
+                    }
+                    self.consent.choose(action);
+                }
+            }
             Hold::Pen => {
                 self.show_list(true, now);
                 self.typing = false;
@@ -1533,6 +1550,51 @@ mod tests {
         assert!((last - (0.5f64 * 2.4).log2()).abs() < 1e-9);
     }
     use std::time::Duration;
+
+    #[test]
+    fn only_a_deliberate_choice_on_missing_coverage_can_start_network_consent() {
+        let _look = crate::worn();
+        let db = Atlas::open(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap"))).unwrap();
+        let mut maps = Maps::with(vec![db]);
+        let dir = std::env::temp_dir().join(format!("maps-choice-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("maps.openfreemap");
+        maps.consent = Consent::open(file.clone());
+        let at = Instant::now();
+        let tap = |maps: &mut Maps, x, y| {
+            maps.down(x, y, at);
+            maps.up(x, y, at);
+            maps.advance(at);
+        };
+
+        maps.stand(HOME);
+        maps.advance(at);
+        assert!(maps.online.is_none());
+        assert_eq!(maps.consent.hit(false, 220., 152.), None);
+        maps.stand(Point { lat: 52.37308, lon: 4.89255 });
+        maps.advance(at);
+        assert_eq!(maps.online.as_ref().unwrap().status, "");
+        assert_eq!(maps.consent.hit(true, 220., 152.), Some(Action::Allow));
+        maps.down(220., 152., at);
+        maps.moved(80., 152., at);
+        maps.up(220., 152., at);
+        assert!(!file.exists(), "dragging across the buttons cannot grant access");
+        tap(&mut maps, 80., 152.);
+        maps.consent = Consent::open(file.clone());
+        assert_eq!(maps.consent.hit(true, 60., 64.), Some(Action::Review));
+        tap(&mut maps, 60., 64.);
+        assert!(!maps.consent.allowed(), "review is not consent");
+        assert_eq!(maps.online.as_ref().unwrap().status, "");
+        tap(&mut maps, 220., 152.);
+        assert!(Consent::open(file.clone()).allowed());
+        assert_eq!(maps.status(), "Network access is off", "the host has no OS grant");
+        maps.stand(HOME);
+        maps.advance(at);
+        assert!(maps.online.is_none(), "local coverage still wins");
+        tap(&mut maps, 60., 64.);
+        assert!(!maps.consent.allowed() && !Consent::open(file).allowed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Where the reference's "you" stands: the middle of Lastbook's Berlin set (os/earth.js, round 23).
     const HOME: Point = Point { lat: 52.52, lon: 13.405 };

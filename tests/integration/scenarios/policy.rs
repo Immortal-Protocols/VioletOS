@@ -206,6 +206,9 @@ fn maps_respects_network_consent_and_compass_stays_offline() {
         .app("maps", include_str!("../../../apps/open/maps/manifest.txt"))
         .app("compass", include_str!("../../../apps/open/compass/manifest.txt")));
     let maps = w.open_app("maps");
+    let choice = "/data/maps.openfreemap";
+    w.app(maps).write_file(choice, b"online").unwrap();
+    assert_eq!(w.app(maps).read_file(choice).unwrap(), b"online");
     assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
     w.answer_prompt(false);
     assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
@@ -221,6 +224,8 @@ fn maps_respects_network_consent_and_compass_stays_offline() {
     assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
     w.front(None);
     let compass = w.open_app("compass");
+    assert_eq!(w.app(compass).read_file(choice), Err(ENOENT));
+    assert!(HIDDEN.contains(&w.app(compass).write_file(choice, b"online").unwrap_err()));
     assert_eq!(w.app(compass).socket(AF_INET, SOCK_STREAM), Err(EACCES));
 }
 

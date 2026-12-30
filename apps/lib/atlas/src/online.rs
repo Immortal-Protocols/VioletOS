@@ -56,12 +56,13 @@ impl Source {
         &mut self,
         origin: Point,
         tiles: &[Tile],
+        active: impl Fn() -> bool,
         mut get: impl FnMut(&str, usize) -> Option<Vec<u8>>,
     ) -> Option<Ground> {
         let used = &mut self.used;
         let mut read = |url: &str, max: usize| {
             let limit = max.min(SESSION.saturating_sub(*used));
-            if limit == 0 {
+            if limit == 0 || !active() {
                 return None;
             }
             let bytes = get(url, limit);
@@ -106,8 +107,15 @@ pub struct Online {
 }
 
 impl Online {
-    pub fn loading(&self) -> bool {
-        self.pending.is_some()
+    /// Retire the worker without blocking on its current GET. Reuse its
+    /// byte count and geometry if the user later opts back in.
+    pub fn pause(&mut self) {
+        if let Some(job) = &mut self.pending {
+            job.active = None;
+        }
+        self.view.clear();
+        self.retry = None;
+        self.status = "";
     }
 
     pub fn wake(&self) -> Option<Instant> {
@@ -181,6 +189,17 @@ impl Online {
                 return None;
             }
         }
+        self.start(origin, tiles, now, fetch);
+        None
+    }
+
+    fn start(
+        &mut self,
+        origin: Point,
+        tiles: Vec<Tile>,
+        now: Instant,
+        get: impl FnMut(&str, usize) -> Option<Vec<u8>> + Send + 'static,
+    ) {
         let (send, reply) = mpsc::channel();
         let active = Arc::new(());
         let client = Arc::downgrade(&active);
@@ -189,10 +208,7 @@ impl Online {
         if std::thread::Builder::new()
             .name("online maps".into())
             .spawn(move || {
-                let data = source.load(origin, &tiles, |url, limit| {
-                    client.upgrade()?;
-                    fetch(url, limit)
-                });
+                let data = source.load(origin, &tiles, || client.strong_count() > 0, get);
                 let _ = send.send((source, data));
             })
             .is_ok()
@@ -207,7 +223,6 @@ impl Online {
             self.view.clear();
             self.retry = Some(now + Duration::from_secs(30));
         }
-        None
     }
 }
 
@@ -231,6 +246,34 @@ mod tests {
     }
 
     #[test]
+    fn going_offline_during_metadata_prevents_the_next_get() {
+        let mut online = Online::default();
+        let (began, started) = mpsc::channel();
+        let (finish, ready) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        online.start(
+            DAM,
+            vec![Tile(14, 8414, 5384)],
+            Instant::now(),
+            move |url, _| {
+                assert_eq!(url, BASE);
+                began.send(()).unwrap();
+                ready.recv_timeout(timeout).unwrap();
+                Some(META.to_vec())
+            },
+        );
+        started.recv_timeout(timeout).unwrap();
+        online.pause();
+        finish.send(()).unwrap();
+        let job = online.pending.take().unwrap();
+        assert!(job.active.is_none());
+        let (source, data) = job.reply.recv_timeout(timeout).unwrap();
+        assert!(data.is_none());
+        assert_eq!(source.used, META.len(), "a cancelled GET costs no data");
+        assert!(online.view.is_empty() && online.wake().is_none());
+    }
+
+    #[test]
     fn reuse_overlap_and_stop_at_the_session_limit() {
         let mut source = Source::default();
         let tile = Tile(14, 8414, 5384);
@@ -239,15 +282,15 @@ mod tests {
             requests.push(url.to_string());
             Some(if url == BASE { META.to_vec() } else { vec![] })
         };
-        source.load(DAM, &[tile], &mut get).unwrap();
+        source.load(DAM, &[tile], || true, &mut get).unwrap();
         source
-            .load(DAM, &[tile, Tile(14, 8415, 5384)], &mut get)
+            .load(DAM, &[tile, Tile(14, 8415, 5384)], || true, &mut get)
             .unwrap();
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[1], format!("{BASE}/edition_1/14/8414/5384.pbf"));
         source.used = SESSION;
         assert!(source
-            .load(DAM, &[Tile(14, 8415, 5385)], |_, _| panic!())
+            .load(DAM, &[Tile(14, 8415, 5385)], || true, |_, _| panic!())
             .is_none());
     }
 
@@ -260,12 +303,17 @@ mod tests {
             .flat_map(|x| (5383..=5385).map(move |y| Tile(14, x, y)))
             .collect();
         let ground = source
-            .load(DAM, &tiles, |url, _| {
-                if url == BASE {
-                    return Some(META.to_vec());
-                }
-                std::fs::read(root.join(url.split("/14/").nth(1)?.replace('/', "-"))).ok()
-            })
+            .load(
+                DAM,
+                &tiles,
+                || true,
+                |url, _| {
+                    if url == BASE {
+                        return Some(META.to_vec());
+                    }
+                    std::fs::read(root.join(url.split("/14/").nth(1)?.replace('/', "-"))).ok()
+                },
+            )
             .unwrap();
         assert_eq!(ground.parts.len(), 6);
         assert!(ground.parts.iter().all(|(_, part)| !part.roads.is_empty()));
