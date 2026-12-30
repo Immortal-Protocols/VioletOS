@@ -558,6 +558,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
         "-fno-pic", "-ffunction-sections", "-fdata-sections",
     ]
+    # C linked into a service, not into the supervisor (runtime/stack_guard.h).
+    service = violet_arch.service_c(common)
     platform_include = REPO / "platform/sel4/include"
     loader_dir = REPO / "platform/sel4/loader"
     defines = [
@@ -602,7 +604,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if fp_service:
         defines.append("-DFOGONA_FP_SERVICE")
         fp_smc_obj = out / "component-fp_smc.c.o"
-        run(common + incs + defines + [
+        run(service + incs + defines + [
             "-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-I", HERE,
             "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-c", HERE / "fp_smc.c", "-o", fp_smc_obj,
         ])
@@ -620,17 +622,17 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c", "qmi_cellular.c", "qmap.c", "ipa_gsi.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
             src_path = HERE / source[3:] if source.startswith("../") else wlan / source
             obj = out / (src_path.name + ".o")
-            run(common + (["-DFOGONA_GPU_GOVERNOR"] if governor else []) + (["-DFG_GPU_VOTE_RELEASE=1"] if vote_release else []) + (["-DFOGONA_METER"] if meter_enabled else [])
+            run(service + (["-DFOGONA_GPU_GOVERNOR"] if governor else []) + (["-DFG_GPU_VOTE_RELEASE=1"] if vote_release else []) + (["-DFOGONA_METER"] if meter_enabled else [])
                 + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
                           "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
                           "-I", wlan, "-I", HERE, "-c", src_path, "-o", obj])
             radio_objects.append(obj)
-        radio_objects.extend(supplicant_objects(REPO, out, common))
+        radio_objects.extend(supplicant_objects(REPO, out, service))
         # Wide socket rings (runtime/open/net.rs `fogona_wide_sockets`, fogona_supervisor.h).
-        radio_objects.extend(ip_objects(REPO, out, [*common, "-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS"]))
+        radio_objects.extend(ip_objects(REPO, out, [*service, "-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS"]))
         sys.path.insert(0, str(REPO / "services/radio"))
         from build_tls import build as radio_tls
-        radio_objects.extend(radio_tls(REPO, out, common))
+        radio_objects.extend(radio_tls(REPO, out, service))
 
     shims = []
     for source in [
@@ -641,7 +643,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         loader_dir / "strings.c",
     ]:
         obj = out / ("component-" + source.name + ".o")
-        run(common + incs + defines + [
+        run(service + incs + defines + [
             "-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-I", HERE,
             "-std=gnu11", "-c", source, "-o", obj,
         ])

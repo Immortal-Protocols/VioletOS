@@ -163,7 +163,7 @@ class PresubmitRules(unittest.TestCase):
             dag = runner.DAGRunner(1)
             core = ({f"run:swift:{name}Host" for name in runner.MAC_CORE} if swift else
                     {f"run:{name}" for name in runner.HOST_CORE} | {f"py:test_{name}" for name in runner.PACKAGE_CORE})
-            self.assertEqual(len(core), 9 if swift else 20)
+            self.assertEqual(len(core), 9 if swift else 22)
             for name in core:
                 dag.add(name, lambda: None)
             dag.add("prepare", lambda: None)

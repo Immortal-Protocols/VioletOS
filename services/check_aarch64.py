@@ -269,10 +269,11 @@ def c_flags(cc):
 
     -mstrict-align is AArch64's -mno-unaligned-access: services touch device
     memory, where an unaligned access faults."""
-    return [cc, *violet_arch.clang_flags({"VIOLET_ARCH": "aarch64"}), "-mstrict-align", "-Oz", "-ffreestanding",
-            "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables", "-fno-pic", "-ffunction-sections",
-            "-fdata-sections", "-Werror=incompatible-pointer-types", "-Werror=asm-operand-widths",
-            "-Werror=implicit-function-declaration", "-Werror=int-conversion"]
+    return violet_arch.service_c([
+        cc, *violet_arch.clang_flags({"VIOLET_ARCH": "aarch64"}), "-mstrict-align", "-Oz", "-ffreestanding",
+        "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables", "-fno-pic", "-ffunction-sections",
+        "-fdata-sections", "-Werror=incompatible-pointer-types", "-Werror=asm-operand-widths",
+        "-Werror=implicit-function-declaration", "-Werror=int-conversion"])
 
 
 def compile_c(cas, common, incs, out, with_open):
