@@ -12,6 +12,7 @@ SDK version, normalized flags, relevant env vars, and transitive dep-info /
 from __future__ import annotations
 
 import argparse
+import contextlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import glob
@@ -1039,15 +1040,16 @@ def run_cmd(cmd: list[str], cwd: Path = REPO, env: dict[str, str] | None = None)
     return run.returncode == 0, run.stdout
 
 
-def split_run(exe: str, groups: int, threads: int, cwd: Path = REPO, env: dict[str, str] | None = None) -> tuple[bool, str]:
-    """Run a libtest binary's cases in `groups` processes at once.
+def split_run(exe: str, groups: int, threads: int, cwd: Path = REPO, env: dict[str, str] | None = None, turns=None) -> tuple[bool, str]:
+    """Run a libtest binary's cases in `groups` processes at once, or as `turns` (a semaphore) lets them.
 
     Tests that hold a process-wide lock, or that share the process's clock, take turns within one
     process however many cores there are. Every case runs exactly once: each process must say it ran
     all it was given, and a listing that does not add up runs the whole binary instead.
     """
     def one(cases: list[str]) -> tuple[bool, str]:
-        ok, out = run_cmd([exe, *(["--exact", *cases] if cases else [])], cwd=cwd, env={**(env or {}), "RUST_TEST_THREADS": str(threads)})
+        with turns or contextlib.nullcontext():
+            ok, out = run_cmd([exe, *(["--exact", *cases] if cases else [])], cwd=cwd, env={**(env or {}), "RUST_TEST_THREADS": str(threads)})
         ran = re.search(r"^running (\d+) tests?$", out, re.M)
         if ok and cases and (not ran or int(ran[1]) != len(cases)):
             return False, f"{len(cases)} tests were asked for: {ran[0] if ran else 'none ran'}\n{out}"
@@ -1480,7 +1482,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
             f"run:{tag}",
             # (gpu_async.rs and its neighbours take turns: the GPU service's state is the process's)
             lambda outp=bin_path, cn=cname: (False, "compile failed") if not dag.results[cn][0] else split_run(
-                str(outp), 4, max(2, -(-jobs // 4)), env={"OTA_FIXTURES": str(int_out / "fixtures"), "WIFI_PKI": str(int_out / "pki")}
+                str(outp), 4, max(1, jobs // 4), env={"OTA_FIXTURES": str(int_out / "fixtures"), "WIFI_PKI": str(int_out / "pki")}
             ),
             deps=[cname, "prep:wifi_pki"],
             priority=1,
@@ -1568,14 +1570,19 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         return bool(apps_exes) and ok, err
 
     # `violet` is single-threaded so tests using process-global frame::time() never race.
-    # The others hold process-wide locks, `home` and `settings` mostly while they wait for real time.
-    # `topedge` and `violet` compute: more processes than cores would only slow them.
+    # `home` and `settings` hold process-wide locks, mostly while they wait for real time.
+    # `topedge` and `violet` draw, and take turns on the cores: `home` measures its own loop in
+    # real time (phone.rs), which more busy processes than cores would make late.
+    cores = max(2, min(jobs, 12))
+    drawing = threading.BoundedSemaphore(cores)
+
     def _run_app_crate(item: tuple[str, str]) -> tuple[str, bool, str]:
         name, exe = item
-        groups = {"home": 8, "settings": 8, "topedge": cores, "violet": cores}.get(name, 1)
-        return name, *split_run(exe, groups, 1 if name == "violet" else 4, cwd=REPO / "apps")
-
-    cores = max(2, min(jobs, 12))
+        groups, threads, turns = {
+            "home": (4, 4, None), "settings": (8, 4, None),
+            "topedge": (2 * cores, 1, drawing), "violet": (2 * cores, 1, drawing),
+        }.get(name, (1, 4, None))
+        return name, *split_run(exe, groups, threads, cwd=REPO / "apps", turns=turns)
 
     def cargo_apps_run_all() -> tuple[bool, str]:
         if not dag.results["cargo:apps:build"][0]:
@@ -1596,7 +1603,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     dag.add(
         "cargo:apps:violet_nofeat_run",
         lambda: (False, "build failed") if not dag.results["cargo:apps:violet_nofeat_build"][0] else split_run(
-            violet_nofeat_exes[0][1], cores, 1, cwd=REPO / "apps"
+            violet_nofeat_exes[0][1], 2 * cores, 1, cwd=REPO / "apps", turns=drawing
         ),
         deps=["cargo:apps:violet_nofeat_build"], priority=2,
     )
