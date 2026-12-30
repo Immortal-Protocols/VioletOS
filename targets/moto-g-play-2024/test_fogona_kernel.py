@@ -64,6 +64,24 @@ class Kernel(unittest.TestCase):
         self.assertIsNone(function(self.listing, "uart_drv_putchar"))
         self.assertIsNotNone(function(self.listing, "handleDoubleFault"))
 
+    def test_a_double_fault_resets_the_phone_and_cannot_hang(self):
+        fault = function(self.listing, "handleDoubleFault")
+        self.assertIn("<fogonaReset>", fault)
+        for name in ("handleDoubleFault", "fogonaReset"):
+            for hang in ("<halt>", "<idle_thread>", "\twfi", "\twfe"):
+                self.assertNotIn(hang, function(self.listing, name))
+        # PSCI SYSTEM_RESET, again if it ever comes back, with no way out.
+        reset = function(self.listing, "fogonaReset")
+        self.assertRegex(reset, r"mov\s+w0, #0x9\b.*\n.*movk\s+w0, #0x8400, lsl #16")
+        self.assertIn("\tsmc\t", reset)
+        self.assertNotIn("\tret", reset)
+        self.assertRegex(reset.strip().splitlines()[-1], r"\tb\t.*<fogonaReset")
+        # Nothing the board's patch adds calls halt(), and halt() resets too.
+        patch = (HERE / "fogona-reset.patch").read_text()
+        self.assertFalse([l for l in patch.splitlines() if re.match(r"\+\s*halt\(\)", l)])
+        self.assertIn("<fogonaReset>", function(self.listing, "halt"))
+
+
 
 class Console(unittest.TestCase):
     def test_no_character_is_a_command(self):

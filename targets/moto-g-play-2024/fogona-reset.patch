@@ -1,12 +1,29 @@
 --- a/src/arch/arm/64/idle.c
 +++ b/src/arch/arm/64/idle.c
-@@ -11,15 +11,12 @@
- /** DONT_TRANSLATE */
- void NORETURN NO_INLINE VISIBLE halt(void)
+@@ -8,18 +8,25 @@
+ #include <mode/machine.h>
+ #include <api/debug.h>
+ 
+-/** DONT_TRANSLATE */
+-void NORETURN NO_INLINE VISIBLE halt(void)
++/* VioletOS fogona: PSCI SYSTEM_RESET, asked for until it happens. It never
++ * falls back to the idle thread: with interrupts masked that is a hang. */
++void fogonaReset(void) NORETURN;
++void NORETURN NO_INLINE VISIBLE fogonaReset(void)
  {
 -    /* halt is actually, idle thread without the interrupts */
      MSR("daif", (DAIF_DEBUG | DAIF_SERROR | DAIF_IRQ | DAIF_FIRQ));
--
++    for (;;) {
++        register unsigned long x0 __asm__("x0") = 0x84000009ul;
++        __asm__ volatile("dsb sy; smc #0" : "+r"(x0) :
++                         : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
++                           "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++    }
++}
+ 
++/** DONT_TRANSLATE */
++void NORETURN NO_INLINE VISIBLE halt(void)
++{
  #ifdef CONFIG_PRINTING
 -    printf("halting...");
 -#ifdef CONFIG_DEBUG_BUILD
@@ -14,19 +31,20 @@
 +    printf("halting -> PSCI reset...\n");
  #endif
 -#endif
-+    register unsigned long x0 __asm__("x0") = 0x84000009ul;
-+    __asm__ volatile("dsb sy; smc #0" :: "r"(x0) : "memory");
-     idle_thread();
-     UNREACHABLE();
+-    idle_thread();
+-    UNREACHABLE();
++    fogonaReset();
  }
 --- a/src/kernel/faulthandler.c
 +++ b/src/kernel/faulthandler.c
-@@ -170,4 +170,6 @@
+@@ -170,4 +170,8 @@
  #endif
 
      setThreadState(tptr, ThreadState_Inactive);
-+    /* VioletOS fogona: auto-reset on unhandled double fault so bring-up stays hands-free. */
-+    halt();
++    /* VioletOS fogona: a thread with nobody to take its fault is one of the
++     * supervisor's own. Stopping it alone would leave the phone hung. */
++    extern void fogonaReset(void);
++    fogonaReset();
  }
 --- a/src/drivers/serial/config.cmake
 +++ b/src/drivers/serial/config.cmake
@@ -87,7 +105,7 @@
 +#ifdef CONFIG_PLAT_FOGONA
 +#include <fogona_timeout.h>
 +#if VIOLET_FOGONA_EL1_TIMEOUT_TICKS > 0
-+    extern void halt(void);
++    extern void fogonaReset(void);
 +    static unsigned long fg_el1_ticks = 0;
 +#ifdef ENABLE_SMP_SUPPORT
 +    if (getCurrentCPUIndex() == 0)
@@ -95,7 +113,7 @@
 +    {
 +        fg_el1_ticks++;
 +        if (fg_el1_ticks >= (unsigned long)VIOLET_FOGONA_EL1_TIMEOUT_TICKS)
-+            halt();
++            fogonaReset();
 +    }
 +#endif
 +#endif
