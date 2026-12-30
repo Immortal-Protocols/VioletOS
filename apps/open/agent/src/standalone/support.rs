@@ -25,6 +25,7 @@ struct Package {
     bytes: u64,
     sha256: String,
     metadata_sha256: String,
+    compatible_metadata_sha256: Vec<String>,
     url: String,
 }
 impl Package {
@@ -53,10 +54,26 @@ fn parse(bytes: &[u8]) -> Result<Vec<Package>> {
     let mut packages: Vec<Package> = Vec::with_capacity(rows.len());
     for row in rows {
         let field = |key: &str| row[key].as_str().map(str::to_owned).ok_or("Invalid system support package.");
+        let compatible_metadata_sha256 = match row.get("compatible_metadata_sha256") {
+            None => Vec::new(),
+            Some(value) => {
+                let aliases = value.as_array().ok_or("Invalid system support compatibility pins.")?;
+                let mut pins = Vec::with_capacity(aliases.len());
+                for alias in aliases {
+                    let pin = alias.as_str().ok_or("Invalid system support compatibility pin.")?;
+                    if !digest(pin) || pins.iter().any(|previous| previous == pin) {
+                        return Err("Invalid system support compatibility pin.".into());
+                    }
+                    pins.push(pin.to_owned());
+                }
+                pins
+            }
+        };
         let package = Package {
             name: field("name")?, title: field("title")?,
             bytes: row["bytes"].as_u64().ok_or("Invalid system support package length.")?,
-            sha256: field("sha256")?, metadata_sha256: field("metadata_sha256")?, url: field("url")?,
+            sha256: field("sha256")?, metadata_sha256: field("metadata_sha256")?,
+            compatible_metadata_sha256, url: field("url")?,
         };
         if !ROLES.contains(&package.name.as_str()) || packages.iter().any(|p| p.name == package.name)
             || !digest(&package.metadata_sha256) || !https(&package.url)
@@ -79,8 +96,10 @@ fn manifest() -> Result<Option<Vec<Package>>> {
 }
 fn installed(package: &Package, query: &str) -> bool {
     let mut fields = query.split_whitespace();
-    fields.next() == Some("ok") && fields.next() == Some(package.metadata_sha256.as_str())
-        && fields.next().is_none()
+    if fields.next() != Some("ok") { return false }
+    let Some(pin) = fields.next() else { return false };
+    fields.next().is_none() && (pin == package.metadata_sha256
+        || package.compatible_metadata_sha256.iter().any(|compatible| compatible == pin))
 }
 
 /// This helper is also the host-test entry point. It uses the real Transfer.
@@ -210,6 +229,7 @@ mod tests {
         let prefix = bundle_install::format::parse_header(&data).unwrap().metadata_end().unwrap() as usize;
         (Package { name: "agent-zoey".into(), title: "Violet Voice".into(), bytes: data.len() as u64,
             sha256: secure::hex(&secure::sha256(&[&data])), metadata_sha256: secure::hex(&secure::sha256(&[&data[..prefix]])),
+            compatible_metadata_sha256: Vec::new(),
             url: "https://downloads.tellviolet.com/support/voice.vbdl".into() }, data)
     }
     fn json(package: &Package) -> Value {
@@ -234,6 +254,35 @@ mod tests {
         let (package, _) = fixture(); let state = Rc::new(RefCell::new(State::default()));
         ensure_with(&package, || format!("ok {}", package.metadata_sha256), |_| panic!("unexpected fetch"), &mut Backend(state.clone())).unwrap();
         assert!(state.borrow().committed.is_empty()); assert_eq!(state.borrow().aborts, 0);
+    }
+    #[test]
+    fn only_explicit_compatible_metadata_skips_a_canonical_download() {
+        let (package, data) = fixture();
+        let alias = "a".repeat(64);
+        let mut value = json(&package);
+        value["packages"][0]["compatible_metadata_sha256"] = serde_json::json!([alias]);
+        let package = parse(&serde_json::to_vec(&value).unwrap()).unwrap().remove(0);
+        let state = Rc::new(RefCell::new(State { pin: alias, ..State::default() }));
+        ensure_with(&package, || format!("ok {}", state.borrow().pin),
+            |_| panic!("compatible package should stay installed"), &mut Backend(state.clone())).unwrap();
+        assert!(state.borrow().committed.is_empty());
+        state.borrow_mut().pin = "b".repeat(64);
+        ensure_with(&package, || format!("ok {}", state.borrow().pin),
+            |_| Ok((200, Some(data.len() as u64), Box::new(Cursor::new(data.clone())))), &mut Backend(state.clone())).unwrap();
+        assert_eq!(state.borrow().committed, data);
+        assert_eq!(state.borrow().pin, package.metadata_sha256);
+    }
+    #[test]
+    fn compatibility_pins_are_optional_and_strict_sha256_values() {
+        let (package, _) = fixture();
+        assert!(parse(&serde_json::to_vec(&json(&package)).unwrap()).unwrap()[0].compatible_metadata_sha256.is_empty());
+        for invalid in [serde_json::json!(null), serde_json::json!("*"), serde_json::json!([null]),
+            serde_json::json!(["*"]), serde_json::json!(["a".repeat(63)]), serde_json::json!(["A".repeat(64)]),
+            serde_json::json!(["a".repeat(64), "a".repeat(64)])] {
+            let mut value = json(&package);
+            value["packages"][0]["compatible_metadata_sha256"] = invalid;
+            assert!(parse(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
     }
     #[test]
     fn same_name_with_a_different_identity_is_updated_with_bounded_chunks() {
