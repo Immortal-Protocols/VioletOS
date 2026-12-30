@@ -80,7 +80,9 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
                 break
             case .failure(let e):
                 // A proxy that answers the upgrade with an HTTP error: poll instead.
+                // Not for a temporary answer: polling lasts as long as this link does.
                 if let r = t.response as? HTTPURLResponse, r.statusCode != 101, !self.polling {
+                    if RelayLink.temporary(r.statusCode) { return self.fail("relay busy (\(r.statusCode))") }
                     NSLog("Violet Agent: the relay refused WebSockets (\(r.statusCode)); polling over HTTP")
                     self.polling = true
                     self.task = nil
@@ -241,6 +243,13 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
     }
 
     static let maxPost = 512 * 1024
+
+    /// Whether an answer to the upgrade says "not now" rather than "no WebSockets here":
+    /// Cloud Run's 429 while it has no instance to give, or a front end's 5xx.
+    /// Matches `temporary` in the phone's link.rs.
+    static func temporary(_ code: Int) -> Bool {
+        code == 429 || ((500..<600).contains(code) && code != 501)
+    }
 
     func send(_ d: Data) {
         if polling {
