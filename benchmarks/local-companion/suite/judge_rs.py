@@ -57,7 +57,8 @@ def judge_rust(spec: AppSpec, work: Path) -> tuple[bool, str]:
                CARGO_TARGET_DIR=str(work / "target-host"),
                CARGO_HOME=str(work / ".cargo-home"),
                RUSTC=str(rustc))
-    r = subprocess.run([str(cargo), "build", "--offline", "-p", spec.name],
+    r = subprocess.run([str(cargo), "build", "--offline", "-p", spec.name,
+                        "--features", "violet/fake-http"],  # VIOLET_FAKE_HTTP below
                        cwd=work, env=env, capture_output=True, text=True)
     if r.returncode != 0:
         return False, f"Host test compile failed:\n{r.stderr[-1200:]}"

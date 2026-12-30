@@ -6,6 +6,11 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+// The fake replies would let whoever sets an app's environment answer for the
+// servers it trusts, so no program for the phone (musl) can be built with them.
+#[cfg(all(feature = "fake-http", target_env = "musl"))]
+compile_error!("the `fake-http` feature is for tests on the host, never for the phone");
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// One transfer only. Dropping an unfinished exchange closes its socket.
@@ -421,6 +426,20 @@ pub fn request_idempotent_with_limit(method: &str, url: &str, headers: &[(&str, 
     request_inner(method, url, headers, body, max_body, true, None)
 }
 
+/// The reply `VIOLET_FAKE_HTTP` asks for ("ERR": no network). Only this crate's
+/// own tests and host builds with the `fake-http` feature hold it.
+#[cfg(any(test, feature = "fake-http"))]
+fn fake_reply(fixture: String, max_body: usize) -> io::Result<Response> {
+    if fixture == "ERR" {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "offline"));
+    }
+    let body = fixture.into_bytes();
+    if body.len() > max_body {
+        return Err(io::Error::other("response is too large"));
+    }
+    Ok(Response { status: 200, headers: Vec::new(), body })
+}
+
 pub fn get_cancellable(url: &str, headers: &[(&str, &str)], limit: usize, token: &Transfer) -> io::Result<Response> {
     token.check()?;
     request_inner("GET", url, headers, &[], limit, true, Some(token))
@@ -430,15 +449,9 @@ fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8],
     if has_ctrl(method) || has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
     }
+    #[cfg(any(test, feature = "fake-http"))]
     if let Ok(fixture) = std::env::var("VIOLET_FAKE_HTTP") {
-        if fixture == "ERR" {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "offline"));
-        }
-        let bytes = fixture.into_bytes();
-        if bytes.len() > max_body {
-            return Err(io::Error::other("response is too large"));
-        }
-        return Ok(Response { status: 200, headers: Vec::new(), body: bytes });
+        return fake_reply(fixture, max_body);
     }
     let (host, path) = split(url)?;
     // A kept connection may have been closed by the server: retry once fresh.
@@ -785,6 +798,14 @@ mod tests {
         token.cancel();
         while peer.read(&mut buf).unwrap() > 0 {}
         assert_eq!(task.join().unwrap().err().unwrap().to_string(), "transfer cancelled");
+    }
+
+    #[test]
+    fn fake_replies_answer_tests_within_the_limit() {
+        let r = fake_reply("{\"ok\":true}".into(), 64).unwrap();
+        assert_eq!((r.status, r.text().as_str()), (200, "{\"ok\":true}"));
+        assert_eq!(fake_reply("ERR".into(), 64).err().unwrap().kind(), io::ErrorKind::NotConnected);
+        assert!(fake_reply("too long".into(), 4).is_err());
     }
 
     #[test]
