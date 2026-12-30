@@ -1,5 +1,9 @@
 # Local record socketpairs for native process spawning
 
+The standalone trial enables record pairs with `VIOLET_CHATGPT_TRIAL=1`.
+Standard images continue to return EOPNOTSUPP for this socket type.
+Host tests exercise the trial implementation.
+
 Cargo configures a jobserver hook before spawning compilation commands. With the
 shipped Rust standard library, an otherwise empty `Command::pre_exec` hook uses
 an AF_UNIX SOCK_SEQPACKET pair for the fork/exec error channel. Violet previously

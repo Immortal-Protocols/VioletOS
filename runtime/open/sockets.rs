@@ -26,6 +26,12 @@ use Outcome::*;
 const SOCK_STREAM: u32 = 1;
 const SOCK_DGRAM: u32 = 2;
 const SOCK_SEQPACKET: u32 = 5;
+
+// Cargo's spawn error channel belongs to the standalone build trial. Keep
+// the record transport out of the fixed-size standard runtime package.
+fn record_pairs_enabled() -> bool {
+    cfg!(test) || option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")
+}
 const SOCK_NONBLOCK: u32 = 0o4000;
 const O_NONBLOCK: u32 = 0o4000;
 const MSG_DONTWAIT: u32 = 0x40;
@@ -353,7 +359,7 @@ impl Runtime {
 
     /// socketpair(2): AF_UNIX stream sockets, as a loopback connection with SCM_RIGHTS queues.
     fn socketpair(&mut self, i: usize, domain: u32, kind: u32, protocol: u32, sv: Va) -> i32 {
-        if domain == AF_UNIX && kind & 0xf == SOCK_SEQPACKET {
+        if record_pairs_enabled() && domain == AF_UNIX && kind & 0xf == SOCK_SEQPACKET {
             if protocol != 0 { return EPROTONOSUPPORT; }
             return self.packet_socketpair(i, kind, sv);
         }
@@ -1348,7 +1354,7 @@ impl Runtime {
 // Record socketpairs deliberately bypass the stream byte/SCM_RIGHTS queues.
 impl Runtime {
     pub(super) fn is_packet(&self, i: usize, fd: i32) -> bool {
-        self.file(i, fd)
+        record_pairs_enabled() && self.file(i, fd)
             .is_some_and(|f| matches!(f.borrow().kind, Kind::Seqpacket(_)))
     }
     fn packet_socketpair(&mut self, i: usize, kind: u32, sv: Va) -> i32 {
@@ -1507,6 +1513,7 @@ impl Runtime {
         send: bool,
         retry: bool,
     ) -> Outcome {
+        if !record_pairs_enabled() { return Done(EOPNOTSUPP); }
         if count == 0 {
             return Done(0);
         }
