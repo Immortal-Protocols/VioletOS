@@ -13,6 +13,9 @@ cp -R "../../build/mac-agent/Build/Products/Release/Violet Agent.app" ~/Applicat
 ```
 
 An app built directly in Xcode uses this checkout for its local tools. Keep the checkout and its `build/toolchain/staged` directory after copying the app. On the first build, Xcode downloads a pinned Violet Agent disk image (764 MiB), checks its SHA-256 and the app signature, and extracts only the compiler toolchain. Later builds verify and reuse it. To supply your own tools or build without this download, run `/usr/bin/python3 scripts/bundle_toolchain.py stage` from `companion/mac` first. Release packaging stages its own tools separately.
+
+Checkout Preview uses a sparse 1 GiB `stopwatch.disk` beside the QEMU image, with 512 MiB for installed apps. On first use it upgrades a standard 16 MiB disk, keeping the existing encrypted filesystem at its original size. The original disk and its sidecars stay in a private `stopwatch.disk.backup-*` directory alongside it. Keep that directory private because it contains the device key. To roll back, stop Preview and restore the disk and both sidecars together. Changes since the backup will be absent from the restored phone. A new standalone `make emulator` disk still defaults to 16 MiB.
+
 Install Python 3.12 on the Mac before installing Speech from the app.
 See [the release guide](UPDATER.md) to assemble a distributable app with its own interpreter.
 
@@ -120,6 +123,12 @@ A choice is never replaced by another model. When the account no longer offers i
 The list is fetched after sign-in, when the menu opens on a list older than ten minutes, after a refusal, and by **Refresh models**. [ModelSelection.swift](VioletAgent/ModelSelection.swift) holds the rules, checked by [Tests/ModelSelectionHost.swift](Tests/ModelSelectionHost.swift), [Tests/MacChatHost.swift](Tests/MacChatHost.swift) (the chat typed on the Mac, against a fake Codex), [Tests/BroTaskModelHost.swift](Tests/BroTaskModelHost.swift) (with the code of the Bro patch) and [Tests/VoiceModelContractHost.swift](Tests/VoiceModelContractHost.swift) (through the real voice server to a fake Codex). Choosing a model for Bro’s tasks needs a Pixel Voice server that answers `GET /violet/task-models` and takes `violet.task_route` for the connection. [bro-task-models.patch](voice/bro-task-models.patch) holds the modules that do this and their tests; joining them to the server’s own dispatch is done in that server, which is not in this repository. With a server that does not offer it, Bro keeps its own setting.
 
 Set up the local voice environment (Silero VAD, Smart-Turn, Nemotron/Parakeet ASR, Phonon TTS) with `companion/mac/voice/setup.sh`. It creates `build/voice-env`. Set `VOICE_ENV` to use a different environment. macOS asks for camera access if you scan a pairing code with the Mac.
+
+### Recovering phone voice
+
+The companion installs speech in the profile’s `voice-env` folder under Application Support. Changing the source checkout keeps that installation. Explicit `VOICE_ENV` and `ROSE_ENV` overrides take precedence. A development checkout’s previous installation remains a fallback. If setup included Voice with ChatGPT, the companion resumes missing speech dependencies on launch using the existing model cache. Paused downloads and removed models stay paused.
+
+If speech does not start within a minute or the phone worker exits unexpectedly, the companion retries once while the phone is online. A memory failure requires manual intervention. In **Settings → Models**, **Retry** checks the installed models and starts speech again. **Repair Voice** runs the installer and verifies the dependencies before restarting voice. It may need internet access for missing packages or models. Tap the mic again to start a new call.
 
 ## Voice Server (`companion/mac/voice`)
 

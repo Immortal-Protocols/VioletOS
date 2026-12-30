@@ -5,19 +5,126 @@
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Press {
-    /// Turn the screen off (and lock), or back on.
+    /// One tap, or the initial wake press.
     Short,
-    /// Held LONG_NS: start the live Agent voice call, at that moment.
+    Double,
     Long,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyAction { Wake, Sleep, EndAndSleep, ToggleVoice, Hold, Nothing }
+#[derive(Clone, Copy)]
+pub struct KeyContext {
+    pub awake: bool,
+    pub covered: bool,
+    pub shortcut: bool,
+    pub mac: bool,
+    pub voice_on: bool,
+    /// This physical press already woke the screen. It cannot sleep it again.
+    pub waking: bool,
+}
+pub fn mac_controls(voice: Option<&str>, mode: Option<&str>, standalone: bool) -> bool {
+    match voice {
+        Some("live" | "phone-live") => true,
+        Some("ptt" | "text") => false,
+        _ => !standalone || mode == Some("mac"),
+    }
+}
+pub fn action(press: Press, c: KeyContext) -> KeyAction {
+    use KeyAction::*;
+    let action = match press {
+        Press::Short if !c.awake => Wake,
+        Press::Short if !c.covered && (c.voice_on || c.mac && c.shortcut) => ToggleVoice,
+        Press::Short => Sleep,
+        Press::Long if !c.shortcut => if c.awake { Sleep } else { Wake },
+        Press::Double => Sleep,
+        Press::Long if c.waking => Nothing,
+        Press::Long if c.covered => Nothing,
+        Press::Long => Hold,
+    };
+    if action == Sleep && c.mac && c.voice_on { EndAndSleep } else { action }
+}
+
+/// Three single presses in one four-second window, starting from idle.
+/// One start/stop pair alone can be an intentional short conversation.
+/// Count a retry even if voice failed to connect. A real double press teaches
+/// us the owner already knows the gesture. Keep that knowledge for this boot.
+#[derive(Default)]
+pub struct LockTip {
+    attempt: Option<Attempt>,
+    until: u64,
+    suppressed: bool,
+}
+
+enum Attempt {
+    First(u64),
+    Retried(u64),
+}
+
+impl LockTip {
+    pub fn observe(&mut self, press: Press, shortcut: bool, voice_on: bool, now: u64) {
+        self.suppressed |= press == Press::Double;
+        if !shortcut || press != Press::Short {
+            self.clear();
+            return;
+        }
+        if self.suppressed {
+            return;
+        }
+        let recent = |start| now.saturating_sub(start) <= 4_000_000_000;
+        self.attempt = match self.attempt.take() {
+            Some(Attempt::First(start)) if recent(start) => Some(Attempt::Retried(start)),
+            Some(Attempt::Retried(start)) if recent(start) => {
+                self.until = now + 4_000_000_000;
+                self.suppressed = true;
+                None
+            }
+            _ if !voice_on => Some(Attempt::First(now)),
+            _ => None,
+        };
+    }
+
+    pub fn visible(&self, now: u64) -> bool {
+        now < self.until
+    }
+
+    pub fn clear(&mut self) {
+        self.attempt = None;
+        self.until = 0;
+    }
 }
 
 /// os/interactions.js powerKey: `hold` 0.42 s.
 pub const LONG_NS: u64 = 420_000_000;
 
-/// The power key, from polled samples. With the screen off a press acts as the key goes down, so the screen wakes at
-/// once; with it on, as the key comes up, since holding it starts the Agent call. (25 Dec, the owner: "I don't want that
-/// when I double tap the power button it activates the hold to power off thing … just remove that". Two presses are two
-/// presses, so nothing has to wait for a second one: the screen goes off at once.)
+/// Wait only when a tap could start voice. A second down inside the
+/// window reserves the gesture until its release or hold threshold.
+#[derive(Default)]
+pub struct Taps { pending: Option<u64>, second: bool }
+impl Taps {
+    pub fn update(&mut self, raw: Option<Press>, down: bool, now: u64, enabled: bool) -> Option<Press> {
+        if !enabled || matches!(raw,Some(Press::Long | Press::Double)) {
+            *self = Self::default();
+            return raw;
+        }
+        if let Some(start) = self.pending {
+            if !self.second && now.saturating_sub(start) >= 280_000_000 {
+                self.pending = raw.map(|_| now);
+                return Some(Press::Short);
+            }
+            self.second |= down;
+            if raw == Some(Press::Short) {
+                *self = Self::default();
+                return Some(Press::Double);
+            }
+        } else if raw == Some(Press::Short) {
+            self.pending = Some(now);
+        }
+        None
+    }
+    pub fn waiting(&self) -> bool { self.pending.is_some() }
+}
+
 #[derive(Default)]
 pub struct Key {
     seen: bool,
@@ -41,6 +148,12 @@ impl Key {
         if first || self.stale {
             self.stale = down;
             return None;
+        }
+        // A busy frame can hide the release between two taps. Boards with
+        // a press counter still tell us when the second physical press began.
+        if screen_on && (delta == 2 && self.down.is_none() || delta == 1 && matches!(self.down, Some((_,false)))) {
+            self.down = down.then_some((u64::MAX, true));
+            return Some(Press::Double);
         }
         match (down, self.down) {
             (true, None) => {
@@ -67,6 +180,57 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    #[test]
+    fn lock_tip_requires_two_retries_and_only_shows_once() {
+        let mut tip = LockTip::default();
+        tip.observe(Press::Short, true, false, 0);
+        assert!(!tip.visible(500 * MS));
+        tip.observe(Press::Short, true, true, 1200 * MS);
+        assert!(!tip.visible(1200 * MS), "a short call is not enough");
+        tip.observe(Press::Short, true, false, 4000 * MS);
+        assert!(tip.visible(4000 * MS));
+        tip.observe(Press::Short, true, true, 5000 * MS);
+        assert!(tip.visible(5000 * MS), "ending voice keeps the tip readable");
+        assert!(!tip.visible(8000 * MS));
+        for at in [9000, 10000, 11000] {
+            tip.observe(Press::Short, true, false, at * MS);
+        }
+        assert!(!tip.visible(11000 * MS));
+    }
+
+    #[test]
+    fn lock_tip_window_starts_at_the_first_press() {
+        let mut tip = LockTip::default();
+        for at in [0, 2500, 4001] {
+            tip.observe(Press::Short, true, false, at * MS);
+        }
+        assert!(!tip.visible(4001 * MS));
+        tip.observe(Press::Short, true, false, 5000 * MS);
+        assert!(!tip.visible(5000 * MS));
+        tip.observe(Press::Short, true, false, 6000 * MS);
+        assert!(tip.visible(6000 * MS), "count retries even if voice failed to connect");
+    }
+
+    #[test]
+    fn lock_tip_skips_normal_calls_and_known_gestures() {
+        for (press, enabled) in [(Press::Long, true), (Press::Short, false), (Press::Double, true)] {
+            let mut tip = LockTip::default();
+            tip.observe(Press::Short, true, true, 0);
+            tip.observe(Press::Short, true, false, 1000 * MS);
+            tip.observe(Press::Short, true, true, 2000 * MS);
+            assert!(!tip.visible(2000 * MS));
+            tip.observe(press, enabled, false, 2500 * MS);
+            for at in [3000, 4000] {
+                tip.observe(Press::Short, true, false, at * MS);
+                assert!(!tip.visible(at * MS));
+            }
+            tip.observe(Press::Short, true, false, 5000 * MS);
+            assert_eq!(tip.visible(5000 * MS), press != Press::Double);
+            tip.clear();
+            assert!(!tip.visible(5000 * MS));
+        }
+    }
 
     #[test]
     fn a_tap_is_a_tap_however_late_its_answers_are_read() {
@@ -134,9 +298,18 @@ mod tests {
         assert_eq!(k.update(false, 5, 40 * MS, true), None);
         assert_eq!(k.update(false, 6, 80 * MS, true), Some(Press::Short));
         assert_eq!(k.update(false, 7, 600 * MS, false), Some(Press::Short));
-        // off and on again between two samples: as it was; three of them: one
-        assert_eq!(k.update(false, 9, 1500 * MS, true), None);
+        // Two presses between samples still count as a double tap.
+        assert_eq!(k.update(false, 9, 1500 * MS, true), Some(Press::Double));
         assert_eq!(k.update(false, 12, 1540 * MS, true), Some(Press::Short));
+    }
+
+    #[test]
+    fn counter_recovers_a_missed_release() {
+        let mut k = Key::default();
+        k.update(false, 0, 0, true);
+        assert_eq!(k.update(true, 1, 40 * MS, true), None);
+        assert_eq!(k.update(true, 2, 200 * MS, true), Some(Press::Double));
+        assert_eq!(k.update(false, 2, 300 * MS, false), None);
     }
 
     #[test]
@@ -147,5 +320,69 @@ mod tests {
         assert_eq!(k.update(false, 0, 2100 * MS, true), None);
         assert_eq!(k.update(true, 0, 3000 * MS, true), None);
         assert_eq!(k.update(false, 0, 3100 * MS, true), Some(Press::Short));
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    fn mac() -> KeyContext { KeyContext {awake:true,covered:false,shortcut:true,mac:true,voice_on:false,waking:false} }
+    #[test] fn the_selected_backend_decides_the_controls_in_standalone_builds() {
+        assert!(mac_controls(Some("live"),Some("mac"),true));
+        assert!(mac_controls(Some("phone-live"),Some("text"),true));
+        assert!(!mac_controls(Some("ptt"),Some("text"),true));
+        assert!(!mac_controls(Some("ptt"),Some("mac"),true));
+        assert!(!mac_controls(Some("text"),Some("text"),true));
+        assert!(mac_controls(None,Some("mac"),true));
+        assert!(!mac_controls(None,None,true));
+        assert!(mac_controls(None,None,false));
+    }
+    #[test] fn live_tap_toggles_hold_records_double_sleeps() {
+        assert_eq!(action(Press::Short,mac()),KeyAction::ToggleVoice);
+        assert_eq!(action(Press::Short,KeyContext {voice_on:true,..mac()}),KeyAction::ToggleVoice);
+        assert_eq!(action(Press::Long,mac()),KeyAction::Hold);
+        assert_eq!(action(Press::Double,mac()),KeyAction::Sleep);
+        assert_eq!(action(Press::Double,KeyContext {voice_on:true,..mac()}),KeyAction::EndAndSleep);
+    }
+    #[test] fn wake_lock_and_disabled_shortcut_do_not_start_voice() {
+        assert_eq!(action(Press::Short,KeyContext {awake:false,..mac()}),KeyAction::Wake);
+        assert_eq!(action(Press::Long,KeyContext {waking:true,..mac()}),KeyAction::Nothing);
+        assert_eq!(action(Press::Short,KeyContext {covered:true,..mac()}),KeyAction::Sleep);
+        assert_eq!(action(Press::Short,KeyContext {shortcut:false,..mac()}),KeyAction::Sleep);
+        assert_eq!(action(Press::Long,KeyContext {shortcut:false,..mac()}),KeyAction::Sleep);
+    }
+    #[test] fn phone_retains_hold_to_talk_and_short_screen_or_stop() {
+        let phone=KeyContext {mac:false,..mac()};
+        assert_eq!(action(Press::Long,phone),KeyAction::Hold);
+        assert_eq!(action(Press::Short,phone),KeyAction::Sleep);
+        assert_eq!(action(Press::Short,KeyContext {voice_on:true,..phone}),KeyAction::ToggleVoice);
+    }
+    #[test] fn releasing_a_mac_long_press_has_no_second_action() {
+        let mut k=Key::default();k.update(false,0,0,true);
+        assert_eq!(k.update(true,0,1,true),None);
+        let press=k.update(true,0,LONG_NS+1,true).unwrap();
+        assert_eq!(action(press,mac()),KeyAction::Hold);
+        assert_eq!(k.update(false,0,LONG_NS+50_000_000,false),None);
+    }
+
+    #[test] fn taps_wait_only_for_live_and_never_leak_a_toggle() {
+        use Press::*;
+        const MS:u64=1_000_000;
+        let mut t=Taps::default();
+        assert_eq!(t.update(Some(Short),false,0,true),None);
+        assert!(t.waiting());
+        assert_eq!(t.update(None,false,280*MS,true),Some(Short));
+        assert_eq!(t.update(Some(Short),false,400*MS,true),None);
+        assert_eq!(t.update(None,true,600*MS,true),None);
+        assert_eq!(t.update(Some(Short),false,730*MS,true),Some(Double));
+        assert_eq!(t.update(None,false,1100*MS,true),None);
+        assert_eq!(t.update(Some(Short),false,1200*MS,true),None);
+        assert_eq!(t.update(None,true,1300*MS,true),None);
+        assert_eq!(t.update(Some(Long),true,1750*MS,true),Some(Long));
+        assert_eq!(t.update(None,false,1800*MS,true),None);
+        assert_eq!(t.update(Some(Short),false,1900*MS,true),None);
+        assert_eq!(t.update(None,false,1950*MS,false),None);
+        assert_eq!(t.update(None,false,2300*MS,true),None);
+        assert_eq!(t.update(Some(Short),true,2400*MS,false),Some(Short));
     }
 }

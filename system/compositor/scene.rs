@@ -232,6 +232,8 @@ pub struct Scene {
     /// droplet).
     claim: Rect,
     covered: bool,
+    /// Covered, but the client's surface stays on its plane under Display's own (`set_through`).
+    through: bool,
     /// The client is seen, but a finger that lands is not its own: something of the system's is on its way over all of it.
     deaf: bool,
     on: bool,
@@ -249,6 +251,7 @@ impl Scene {
             under: false,
             claim: Rect::new(0, 0, 0, 0),
             covered: false,
+            through: false,
             deaf: false,
             on: true,
             grab: Grab::None,
@@ -362,6 +365,15 @@ impl Scene {
         } else {
             None
         }
+    }
+
+    /// What covers the client lies on a plane over it, which the display engine blends: its surface stays where it is, untouched, and is seen beside that.
+    /// (Nothing else changes by it: no finger reaches the client and nothing it hands over is shown. Whether something of it may be seen at all is server.rs `plane_allowed`.)
+    pub fn set_through(&mut self, on: bool) {
+        self.through = on;
+    }
+    pub fn through(&self) -> bool {
+        self.through
     }
 
     /// Fingers that land are not the client's from here on, though it is seen (true), or they are again. Its gesture in progress is cancelled

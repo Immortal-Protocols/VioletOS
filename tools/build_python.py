@@ -46,20 +46,24 @@ FLAGS = "--target=armv7-linux-musleabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-
 class Target:
     """What one architecture means for the apps' C library and Python."""
 
-    def __init__(self, arch, flags, triple, builtins, work):
+    def __init__(self, arch, flags, triple, builtins, work, *, compact=False):
         self.arch, self.flags, self.triple, self.work = arch, flags, triple, work
         self.builtins_arch = builtins
         self.builtins = f"libclang_rt.builtins-{builtins}.a"   # the NDK's compiler runtime
         self.sysroot = work / "sysroot"
-        self.pyroot = work / "python-root"
-        self.python_build = work / "python-build"
-        self.wrapper = work / "bin" / f"{triple}-cc"
+        # Share the pinned sources and sysroot but never reuse the Pure
+        # interpreter for Play, QEMU or the downloadable Python package.
+        self.compact = compact
+        suffix = "-pure" if compact else ""
+        self.pyroot = work / ("python-root" + suffix)
+        self.python_build = work / ("python-build" + suffix)
+        self.wrapper = work / "bin" / f"{triple}-cc{suffix}"
 
     def plain(self):
         """This target with its folders reached through a path without spaces
         (tools/plain_path.py), for the Makefiles and configure scripts that split them."""
         self.work.mkdir(parents=True, exist_ok=True)
-        return Target(self.arch, self.flags, self.triple, self.builtins_arch, plain(self.work))
+        return Target(self.arch, self.flags, self.triple, self.builtins_arch, plain(self.work), compact=self.compact)
 
 
 TARGETS = {
@@ -69,13 +73,16 @@ TARGETS = {
 }
 
 
-def target(arch=None):
+def target(arch=None, *, compact=False):
     """The Target for `arch`, or for VIOLET_ARCH (aarch64 unless set)."""
     if arch is None:
         sys.path.insert(0, str(ROOT / "image/packages"))
         import violet_arch
         arch = violet_arch.selected()
-    return TARGETS[arch]
+    t = TARGETS[arch]
+    if compact and arch == "aarch64":
+        return Target(t.arch, t.flags, t.triple, t.builtins_arch, t.work, compact=True)
+    return t
 
 
 def builtins_for(t, b=None):
@@ -242,6 +249,11 @@ def compiler_wrapper(t=None):
     # CPython uses __FILE__ in diagnostics even in a stripped release.
     import violet_build_cas as cas
     compile_flags = " ".join([compile_flags, *cas.c_remap_flags(plain(ROOT), t.work)])
+    # All extension modules are linked statically. Override CPython's
+    # -export-dynamic after its arguments so lld may drop unused functions.
+    compact_link = ""
+    if t.compact:
+        compact_link = f" -Wl,--gc-sections,--no-export-dynamic -Wl,-T{plain(ROOT / 'tools/no-unwind.ld')}"
     what = "ARMv7" if t.arch == "aarch32" else "AArch64"
     text = f"""#!/bin/sh
 # Compile for {what} Linux (musl); link statically with musl's start files.
@@ -249,7 +261,7 @@ cc="{clang} {t.flags} {compile_flags} --sysroot={t.sysroot} -isystem {t.sysroot 
 for a in "$@"; do
   case "$a" in -c|-E|-S|-M|-MM) exec $cc "$@";; esac
 done
-exec $cc {link_flags} -fuse-ld=lld -nostdlib {lib / start} {lib / 'crti.o'} "$@" -L{lib} -lc {builtins} {lib / 'crtn.o'}
+exec $cc {link_flags} -fuse-ld=lld -nostdlib {lib / start} {lib / 'crti.o'} "$@"{compact_link} -L{lib} -lc {builtins} {lib / 'crtn.o'}
 """
     wrapper.write_text(text)
     wrapper.chmod(0o755)
@@ -335,6 +347,8 @@ def runtime_stamp(t):
     if not configs:
         return None
     digest = hashlib.sha256(Path(__file__).read_bytes())
+    if t.compact:
+        digest.update((ROOT / "tools/no-unwind.ld").read_bytes())
     for file in (*NATIVE_INPUTS, t.pyroot / "bin/python3", *sorted(configs)):
         if not file.is_file():
             return None
@@ -422,6 +436,8 @@ def build_python(t=None):
                # configure's abs_builddir is `pwd`: the shell keeps a PWD that names
                # the current folder, so it stays the path without spaces.
                PWD=str(build))
+    if t.compact:
+        env["CFLAGS"] = "-Oz -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables"
     if not (build / "Makefile").exists():
         subprocess.run([source / "configure", f"--host={t.triple}", "--build=aarch64-apple-darwin",
                         "--prefix=/", f"--with-build-python={plain(host_python())}", "--disable-shared",

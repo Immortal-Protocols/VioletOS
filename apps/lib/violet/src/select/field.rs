@@ -224,7 +224,7 @@ struct Inner {
     all: bool,
     /// It has scrolled off the glass: what is taken of it stays, and nobody sees or touches it.
     away: bool,
-    fonts: Option<Typography>,
+    fonts: Option<std::rc::Rc<Typography>>,
     /// The latest moment a picture was made for, and when the text ran on last.
     last: Option<Instant>,
     ran: Option<Instant>,
@@ -380,6 +380,12 @@ impl Field {
         out
     }
 
+    /// The same for a page that keeps its fonts with all the rest and cannot lend them: the field has its own.
+    pub fn around_page<R>(&self, cv: &mut Canvas, text: &str, page: impl FnOnce(&mut Canvas) -> R) -> R {
+        let f = self.0.borrow_mut().fonts.get_or_insert_with(|| std::rc::Rc::new(Typography::load())).clone();
+        self.around(cv, &f, text, page)
+    }
+
     /// Draw the page for a picture of it that is moved: its words stand where they stand, without a caret and with nothing over them.
     pub fn bare<R>(&self, text: &str, page: impl FnOnce() -> R) -> R {
         self.begins(text);
@@ -476,7 +482,7 @@ impl Field {
         let led = i.with(text, |take, f, texts| take.lead(f, texts, ID, by, now)).is_some();
         // under a finger at an end of a long text the next letters come in sight
         let words = i.words(text);
-        if let Some(h) = i.here.filter(|_| i.lines.is_empty() && i.take.has_finger() && i.ran.is_none_or(|at| now.saturating_duration_since(at) >= LETTER)) {
+        if let Some(h) = i.here.filter(|_| i.lines.is_empty() && (i.take.has_finger() || i.take.leads()) && i.ran.is_none_or(|at| now.saturating_duration_since(at) >= LETTER)) {
             let x = i.take.finger().0;
             let to = if x > h.x + h.w - 8.0 && i.to < words.len() {
                 Some(letters::next(&words, i.from))
@@ -526,7 +532,7 @@ impl Field {
         if i.take.moving() {
             return Some(crate::frame::due());
         }
-        i.take.due(i.now(Instant::now())).or_else(|| i.take.has_finger().then_some(LETTER))
+        i.take.due(i.now(Instant::now())).or_else(|| (i.take.has_finger() || i.take.leads()).then_some(LETTER))
     }
     pub fn moving(&self) -> bool {
         self.0.borrow().take.moving()
@@ -592,7 +598,7 @@ impl Inner {
         if self.kind == Kind::Secret { "•".repeat(seen(self.kind, text, text.len()) / 3).into() } else { text.into() }
     }
     fn with<R>(&mut self, text: &str, act: impl FnOnce(&mut Take, &Typography, &[Text]) -> R) -> R {
-        let fonts = self.fonts.get_or_insert_with(Typography::load);
+        let fonts = &*self.fonts.get_or_insert_with(|| std::rc::Rc::new(Typography::load())).clone();
         let Some(h) = self.here else { return act(&mut self.take, fonts, &[]) };
         if let Some(last) = self.lines.last() {
             let (top, foot) = self.between.unwrap_or((0.0, 800.0));

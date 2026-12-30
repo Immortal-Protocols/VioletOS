@@ -102,7 +102,7 @@ fn everything_is_found_by_the_words_it_had_before() {
         ("dark appearance", "Dark"), ("theme", "Dark"), ("touch signals", "Vibration"), ("sound and touch", "Sound"),
         ("gap between tiles everywhere", "Spacing in apps"), ("layout", "Tiles or a list"), ("search bar", "Search field"),
         ("privacy", MAY_USE), ("app permissions", MAY_USE), ("position", MAY_USE), ("violet shield", WATCHES), ("strict", BREAKS), ("agent", "Violet"),
-        ("screen access", "See the screen"), ("summon", "Hold the side key"), ("power key", "Hold the side key"), ("agent's button", "Violet\u{2019}s key"), ("model", "Model"), ("who answers", "Model"), ("how long she thinks", THINKING),
+        ("screen access", "See the screen"), ("summon", "Use the side key"), ("power key", "Use the side key"), ("agent's button", "Violet\u{2019}s key"), ("model", "Model"), ("who answers", "Model"), ("how long she thinks", THINKING),
         ("update", "Software update"), ("power", "Power off"), ("reboot", "Restart"), ("device", "System"), ("about", "System"), ("version", "Software update"),
         ("round trip", "Test the connection"), ("meter", "Stop at 100 MB a day"), ("carrier", "Mobile data"), ("ip version", "IP version"), ("access point", "Access point"),
         ("usb access", "A computer may use this phone"), ("time zone", "Date and time"), ("turn off", "Passcode"), ("fingerprint", "Fingers"), ("kernel", "For developers"), ("temperature", "For developers"),
@@ -157,9 +157,10 @@ fn a_phone_shows_what_it_has() {
         assert!(names(name, &full()).iter().any(|n| n == name), "{name} is found where it is");
         assert!(!names(name, &bare()).iter().any(|n| n == name), "{name} is not found where it is not");
     }
-    // a phone whose system has no driver for its Bluetooth says so there, and leads to the page that says it
-    let st = Status { bt_missing: true, ..full() };
-    let row = groups(&st).into_iter().flat_map(|g| g.1).find(|r| r.name == "Bluetooth").unwrap();
+    // The phone's driver decides whether the panel opens, even without Bitchat.
+    let bluetooth = |st: &Status| groups(st).into_iter().flat_map(|g| g.1).find(|r| r.name == "Bluetooth").unwrap();
+    assert_eq!(bluetooth(&bare()).act, Some(Act::System(Section::Bluetooth)));
+    let row = bluetooth(&Status { bt_missing: true, ..full() });
     assert_eq!((row.line.as_str(), row.act), ("Not built yet", Some(Act::Open(Page::NoBluetooth))));
     look::wear(look::Settings::default());
 }
@@ -276,7 +277,7 @@ fn a_page_is_rows() {
     studio(false);
     let st = full();
     let on = |p: Page| words(&page(p, &st, &Seen::default()));
-    assert_eq!(on(Page::Agent), ["Your Mac: Paired", "[She may]", "See the screen", "Listen through the microphone", "Look through the camera", "Install apps when they are ready", "Speak replies to Mac messages", "[Call her]", "Hold the side key", "Swipe in from the right edge", "Model: GPT-6.2 Sol"]);
+    assert_eq!(on(Page::Agent), ["Your Mac: Paired", "[She may]", "See the screen", "Listen through the microphone", "Look through the camera", "Install apps when they are ready", "Speak replies to Mac messages", "[Call her]", "Use the side key", "Swipe in from the right edge", "Model: GPT-6.2 Sol"]);
     assert_eq!((heading(Page::Mac, &st, &Seen::default()).as_str(), on(Page::Mac)), ("Your Mac", vec!["Pair another Mac".to_string(), "Unpair this Mac".into()]));
     assert_eq!(on(Page::Model), ["Violet", "GPT-6.2 Sol", "GPT-6.1 Terra", "Thinking"]);
     assert_eq!(on(Page::Cellular), ["Mobile data", "[Connected]", "Violet Mobile", "Test the connection", CALLS]);

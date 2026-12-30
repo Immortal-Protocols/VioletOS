@@ -25,7 +25,8 @@
 //!
 //! The parts are the same in all of them: the sign at the left, words, the end at the right, keys, and more below.
 use crate::{
-    draw::{cap, cap_width, carry, clock_of, figure, figure_width, large, left_of, made, ring_mode, sign, two, words, Hit, Tones, ALL_ROWS, BLACK, IN_ASK, IN_BAR, T14, T15, T17, THIN34, WHITE},
+    carried::HEAD,
+    draw::{cap, cap_width, carry, clock_of, figure, figure_width, large, left_of, made, ring_mode, sign, two, words, Hit, Tones, BLACK, IN_ASK, IN_BAR, T14, T15, T17, THIN34, WHITE},
     edge::{Card, Stands},
     her,
     isle,
@@ -43,7 +44,7 @@ use violet::{
 /// of its own half. Beside a word that is 63 wide a ring that is 18 wide had 34 to its end, and the word 18 to its.)
 const CAMERA: f32 = 12.0;
 const AIR_IN: f32 = 16.0;
-const AIR_OUT: f32 = 16.0;
+pub const AIR_OUT: f32 = 16.0;
 const SIGN: f32 = 22.0;
 /// From the bead to the drop of what else goes on.
 const BESIDE: f32 = 15.0;
@@ -296,6 +297,30 @@ pub fn shape(stands: &Stands, f: &Typography) -> Shape {
         },
     }
 }
+/// From which row to which something is written on a card, `open` its shape: what is over it and under that is free (carried.rs).
+pub fn written(stands: &Stands, open: &Shape) -> (f32, f32) {
+    match stands {
+        Stands::Volume => (SOUND_Y - 12.0, SOUND_Y + 12.0),
+        Stands::Said(Say { what: What::Ask { .. } | What::Try { .. }, .. }) => (CARD_TOP, open.h - KEYS_IN),
+        Stands::Said(Say { what: What::Note { steps, .. }, .. }) if !steps.is_empty() => (ROW, open.h - 16.0),
+        _ => (ROW, ROW + KEY),
+    }
+}
+/// Two messages of which one becomes the other in its place, in four parts (device pixels): the sign, the name, the line under it, and what stands at their end. What of these is the same in both stays as it is, and only what is another changes. None: they
+/// are not of one kind, or not as large as each other.
+pub fn parts(a: &Stands, b: &Stands, f: &Typography) -> Option<[Rect; 4]> {
+    let of = |s: &Stands| match s {
+        Stands::Said(say @ Say { what: What::Note { steps, share, .. }, .. }) if steps.is_empty() => {
+            let figure = share.map_or(RIGHT, |p| RIGHT - IN - 4.0 - figure_width(f, T14, &format!("{p}%")));
+            Some((words_x(signed(say)), keys(s, f).first().map_or(figure, |k| k.0.min(figure)) - KEY_FREE / 2.0))
+        }
+        _ => None,
+    };
+    let ((xa, enda), (xb, endb)) = (of(a)?, of(b)?);
+    let end = enda.min(endb);
+    let (top, middle, foot) = (HEAD, ROW + 20.0, BAR.h);
+    (xa == xb && end > xa).then(|| [(LEFT, top, xa - 4.0, foot), (xa - 4.0, top, end, middle), (xa - 4.0, middle, end, foot), (end, top, RIGHT, foot)].map(|(x0, y0, x1, y1)| fp::bounds(x0, y0, x1 - x0, y1 - y0)))
+}
 /// Something stands before its words. (What plays always has a sign: an application's own, or that of music.)
 fn signed(s: &Say) -> bool {
     !s.sign.is_empty() || matches!(s.what, What::Music { .. })
@@ -339,14 +364,6 @@ pub fn is_bead(stands: &Stands) -> bool {
 fn two_keys(y: f32) -> Vec<(f32, f32, f32, f32)> {
     let w = (RIGHT - LEFT - 2.0 * KEYS_IN - APART) / 2.0;
     vec![(LEFT + KEYS_IN, y, w, KEYS), (LEFT + KEYS_IN + w + APART, y, w, KEYS)]
-}
-
-/// From which row of its picture on (device pixels) the two answers of a question are, and how much of them there is (of 256) as long as the black is only `deep`: they come once there is black round them, and go before
-/// that closes. (A white key was cut by the edge that came down over it.)
-pub fn answers_yet(stands: &Stands, f: &Typography, deep: f32) -> (i32, u32) {
-    let Stands::Said(s @ Say { what: What::Ask { .. } | What::Try { .. }, .. }) = stands else { return ALL_ROWS };
-    let top = asked(f, s).keys;
-    (((top - 9.0) * SCALE) as i32, (256.0 * fp::spring::smoothstep(top + KEYS - 6.0, top + KEYS + KEYS_IN - 1.0, deep)) as u32)
 }
 
 /// Each key and where it stands, from the left (points).

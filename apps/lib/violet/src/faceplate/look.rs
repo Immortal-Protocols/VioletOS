@@ -123,14 +123,16 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("sliders", &["weight", "firm"]),
     // (28 Dec, morning) what stands in the battery at the top: its figure (a bolt over the middle while it charges); nothing; or its figure always, and a small bolt beside it (system/compositor/status_band.rs)
     ("battery", &["figure", "plain", "both"]),
-    // (28 Dec, morning) what the page does as Violet begins to listen or looks at it: it goes out of focus for a breath, or gets a shade darker (apps/open/topedge/src/see.rs)
-    ("sees", &["focus", "shade"]),
+    // (28 Dec, version 28) the page behind what comes over it: a shade lies on it (afar.rs), or it goes out of focus under a grey veil (apps/open/topedge/src/see.rs). It is another word than before (`sees`, whose first was the blur), so that
+    // nobody has the blur who had only put the phone's own back
+    ("behind", &["shade", "focus"]),
     // (28 Dec, morning) her word at the top: before the camera with her ring behind it, or her ring first (apps/open/topedge/src/card.rs)
     ("herword", &["word", "ring"]),
     // (28 Dec, morning) what stands over a finger that moves an end of what is taken: a glass, or the letter (select/letter.rs)
     ("lens", &["glass", "letter"]),
-    // (28 Dec, morning) what is said while one talks to her: from the left, so that nothing moves, or each line in the middle (words.rs `middle`)
-    ("talk", &["left", "middle"]),
+    // (28 Dec, version 28) what is said while one talks to her: up to three lines in the middle and then the next (words/block.rs), or from the column on that her words have everywhere, so that nothing moves. (That was `left`, and the phone's own,
+    // until version 27: a phone that has it stored gets what is the phone's own now)
+    ("talk", &["middle", "column"]),
     // (28 Dec, later) the OS Store's own front page: all of it two across; three across, only names under them; or the owner's phone first and the rest by what it changes (apps/open/osstore/src/wall.rs)
     ("osfront", &["all", "wall", "parts"]),
     ("storebar", &["grey", "ink", "bare"]),
@@ -344,6 +346,7 @@ impl Settings {
         let field = (!self.dark_appearance()).then(|| FIELD.iter().find(|(name, _, _)| *name == THEMES[self.theme].name)).flatten();
         (self.ground.or_else(|| field.and_then(|f| step(f.1))), self.boxes.or_else(|| field.and_then(|f| step(f.2))))
     }
+
 
     /// Is the system dressed in a ground or boxes of the ramp (`data-colours` in os/shell.js):
     /// steps the owner chose, or a field's. Ask this, not `ground`/`boxes` alone, where a part

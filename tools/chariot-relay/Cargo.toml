@@ -1,0 +1,26 @@
+[package]
+name = "chariot-relay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pairs a phone and a Mac in a room and forwards their messages; rooms live in Redis, so any number of instances can serve them"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.3"
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
+tokio = { version = "1", features = ["io-util", "process"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+
+[workspace]

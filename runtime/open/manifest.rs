@@ -123,7 +123,7 @@ impl Runtime {
         // own /apps/NAME/libexec): the bundle is one app with one manifest.
         // Anything else under that name (a file written over a bundle path,
         // another app's copy) keeps the minimal profile.
-        match self.store.entries.iter().find(|e| e.name == app.owner && !e.package) {
+        match self.store.entry_for_owner(&app.owner) {
             Some(e) if app.path == own || (e.bundle && self.fs.bundle_file(&app.path).is_some()) => Profile::parse(&e.manifest, Origin::Installed),
             _ => Profile::minimal(Origin::Other),
         }
@@ -136,7 +136,7 @@ impl Runtime {
     /// installed with the app, else the image's.
     pub fn fits_api_level(&self, path: &str) -> Result<(), String> {
         let Some(name) = path.strip_prefix("/apps/").and_then(|rest| rest.split('/').next()) else { return Ok(()) };
-        let text = match self.store.entries.iter().find(|e| e.name == name && !e.package) {
+        let text = match self.store.entry_for_owner(name) {
             Some(e) => e.manifest.as_str(),
             None => policy::image_manifest(self.book.table, name).unwrap_or(""),
         };
@@ -262,7 +262,7 @@ impl Runtime {
     /// The manifest app `name` runs under when it is started as /apps/NAME: the installed
     /// one's, else the image's.
     fn named_profile(&self, name: &str) -> Option<Profile> {
-        if let Some(e) = self.store.entries.iter().find(|e| e.name == name && !e.package) {
+        if let Some(e) = self.store.entry_for_owner(name) {
             return Some(Profile::parse(&e.manifest, Origin::Installed));
         }
         policy::image_manifest(self.book.table, name).map(|m| Profile::parse(m, Origin::Image))
@@ -270,7 +270,7 @@ impl Runtime {
 
     /// The powers of app `name` that only the person grants (the system's prompt asks for
     /// each: trusted.rs `cap_words`), each with the answer that stands: an installed app's
-    /// every consent power its manifest declares, a built-in app's position.
+    /// every consent power its manifest declares, a built-in app's sensitive capabilities.
     fn answers(&self, name: &str) -> Vec<(Cap, Decision)> {
         let Some(p) = self.named_profile(name) else { return Vec::new() };
         policy::CAPS
@@ -279,7 +279,7 @@ impl Runtime {
             .filter(|c| c.bit() & policy::CONSENT != 0 && declares(p.text(), *c))
             .filter(|c| match p.origin {
                 Origin::Installed => true,
-                Origin::Image => matches!(*c, Cap::Location | Cap::UsbSerial),
+                Origin::Image => policy::wire::image_consent(*c, declares(p.text(), Cap::Location)),
                 Origin::Other => false,
             })
             .map(|c| (c, policy::ask(&p, &self.book.grants, name, c)))

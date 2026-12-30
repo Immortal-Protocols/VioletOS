@@ -2,22 +2,20 @@
 //! happens. (Before, water ran down the page, a light went round the glass, and a drop fell from the top onto the key. 25 December, the
 //! owner: "I hate that, super bad animation ... it should not move this pill to the button at the bottom".)
 //!
-//! **She looks.** All of the page goes softly out of focus and back, in one breath, and gets a little lighter with it (428: "428 is good", the
-//! owner on 26 December, of three ways to compare on the phone; the other two let a blur run over the page, from the top or from below). The
-//! pages are the system's: here is only said how far out of focus it is (`Fog`), runtime/open/fog.rs lays it.
+//! **She looks.** All of the page gets darker and is as light as before, in one breath, by the shade that lies behind everything that comes over a page (violet::faceplate::afar). Nothing gets out of focus.
 //!
 //! **She is there.** The same breath as she begins to listen over somebody's page ("whenever you start the agent I really love this 428").
 //!
 //! **Once each, and not again in that talk** (27 December, the owner: "this soft 'the agent can see your screen' thing should only happen when the agent is starting to listen or see the screen, not all the time again"): once as she
 //! begins to listen, once as she looks for the first time. Not with every look, not where one leaves her page while she goes on, not because the page under her is another one. She has to have stopped first (`Talk`).
 //!
-//! **A shade** (whoever has it from the OS Store, `fp.sees` = `shade`; 406 of the canvas, which was liked, with "a bit more soft blur", before there was 428): at the same moments the page gets a little darker, once, and is as light as before; nothing
-//! gets out of focus. That is quicker, and the system has less to do for it.
+//! **Out of focus** (whoever has it from the OS Store, `fp.behind` = `focus`): the breath is the one of 428 ("428 is good", the owner on 26 December), softly out of focus and back and a little lighter with it; and the page behind the control
+//! center goes out of focus under a grey veil, as an iPhone's does (`veil`). The pages are the system's: here is only said how far out of focus one is (`Fog`), runtime/open/fog.rs lays it.
 //!
 //! **She touches something.** A soft round mark lies where she touches, as one would lie there under a finger, and fades. As soon as it is
 //! there whoever sent it hears "landed", and does what it shows: the key gives in as it does under everybody's finger.
 use violet::{
-    faceplate::{spring::{bezier, smoothstep}, SCALE},
+    faceplate::{afar, spring::{bezier, smoothstep}, SCALE},
     Color, Rect,
 };
 
@@ -30,9 +28,11 @@ const PAUSE: f64 = 0.6;
 const BREATH: [f64; 3] = [0.42, 0.14, 0.90];
 const BREATH_DEEP: f32 = 0.80;
 const BREATH_MILK: f32 = 36.0;
-/// The shade: in, held, and out; and what of its light a light page loses, and a dark one, of 256.
-const SHADE: [f64; 3] = [0.13, 0.06, 0.62];
-const DARKER: [f32; 2] = [28.0, 77.0];
+/// The veil behind the control center (measured on an iPhone, iOS 27: docs/design/os-store/v28.md): at its end white is 101 and black 62, so all of the page is a sixth as strong, on grey. The runtime mixes white into what is out of focus and
+/// then takes light from all of it: so much of the one and of the other together are that. It is there by this part of the way, and the page is so far out of focus then (7 points, one standard deviation).
+const VEIL: (f32, f32) = (0.847, 0.243);
+const VEIL_IN: f32 = 0.80;
+const VEIL_DEEP: f32 = 0.85;
 /// As far out of focus as it gets.
 pub const DEEP: u32 = 1024;
 /// The mark: half its width (points), its grey and how much of it there is; it comes, lies and goes.
@@ -64,6 +64,14 @@ impl Fog {
     }
 }
 
+/// The page behind the control center, `much` of the way down (0 to 1), for whoever has it out of focus: what it keeps of its light (of 256), and how far out of focus it is, with the white in it. White is 236 on the way, 200, 110, and 101 in the
+/// end; everything is a grey veil before it is dark.
+pub fn veil(much: f32) -> (i32, Fog) {
+    let s = smoothstep(0.0, VEIL_IN, much);
+    let keep = 1.0 - (VEIL.0 - VEIL.1) * s;
+    ((256.0 * keep).round() as i32, Fog { at: ALL, deep: ((VEIL_DEEP * DEEP as f32 * s).round() as u32).max(1), milk: (256.0 * VEIL.1 * s / keep).round() as u32 })
+}
+
 struct Tap {
     key: String,
     at: (f32, f32),
@@ -84,8 +92,8 @@ pub struct See {
     talk: Talk,
     /// When the breath begins.
     runs: Option<f64>,
-    /// It is a shade.
-    pub shade: bool,
+    /// It is out of focus, and no shade (`fp.behind` = `focus`).
+    pub blurs: bool,
     tap: Option<Tap>,
 }
 
@@ -132,7 +140,7 @@ impl See {
     }
     /// One step. The key of a touch that is there now.
     pub fn step(&mut self, now: f64) -> Option<String> {
-        let long = if self.shade { SHADE } else { BREATH }.iter().sum::<f64>();
+        let long = BREATH.iter().sum::<f64>();
         self.runs.take_if(|from| now > *from + long);
         let tap = self.tap.as_mut()?;
         let t = now - tap.began;
@@ -154,24 +162,21 @@ impl See {
         self.runs
     }
 
+    /// How much of the breath there is now, 0 to 1.
+    fn breath(&self, now: f64) -> Option<f32> {
+        let t = (now - self.runs?).max(0.0) as f32;
+        let [comes, stays, goes] = BREATH.map(|s| s as f32);
+        Some(bezier([0.4, 0.0, 0.5, 1.0], (t / comes).min(1.0)) * (1.0 - bezier([0.35, 0.0, 0.15, 1.0], ((t - comes - stays) / goes).clamp(0.0, 1.0))))
+    }
     /// The blur as it is now. It is said from the first moment on, hardly there still: the system has the page read and made soft by the time it
     /// is seen. `night`: the page is dark.
     pub fn fog(&self, now: f64, night: bool) -> Option<Fog> {
-        if self.shade {
-            return None;
-        }
-        let t = (now - self.runs?).max(0.0) as f32;
-        let [comes, stays, goes] = BREATH.map(|s| s as f32);
-        let k = bezier([0.4, 0.0, 0.5, 1.0], (t / comes).min(1.0)) * (1.0 - bezier([0.35, 0.0, 0.15, 1.0], ((t - comes - stays) / goes).clamp(0.0, 1.0)));
+        let k = self.breath(now).filter(|_| self.blurs)?;
         Some(Fog { at: ALL, deep: ((k * BREATH_DEEP * DEEP as f32).round() as u32).max(1), milk: if night { 0 } else { (k * BREATH_MILK).round() as u32 } })
     }
     /// What of its light the page keeps, of 256.
     pub fn keeps(&self, now: f64, night: bool) -> i32 {
-        let Some(from) = self.runs.filter(|_| self.shade) else { return 256 };
-        let t = (now - from).max(0.0) as f32;
-        let [comes, stays, goes] = SHADE.map(|s| s as f32);
-        let k = bezier([0.0, 0.0, 0.58, 1.0], (t / comes).min(1.0)) * (1.0 - bezier([0.3, 0.0, 0.2, 1.0], ((t - comes - stays) / goes).clamp(0.0, 1.0)));
-        256 - (k * DARKER[usize::from(night)]).round() as i32
+        afar::keeps(self.breath(now).filter(|_| !self.blurs).unwrap_or(0.0), night)
     }
     /// The mark: its middle, half its width, how much of it there is.
     fn mark(&self, now: f64) -> Option<(f32, f32, f32, f32)> {
@@ -206,79 +211,4 @@ impl See {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_touch_is_seen_where_it_is_and_nowhere_else() {
-        let mut s = See::default();
-        s.taps("send", 320.0, 760.0, 0.0);
-        let (mut landed, mut most) = (Vec::new(), 0.0f32);
-        for i in 0..60 {
-            let now = i as f64 / 60.0;
-            if s.step(now).is_some() {
-                landed.push(i);
-            }
-            let Some((x, y, h, seen)) = s.mark(now) else { continue };
-            assert_eq!((x, y), (320.0, 760.0), "it moves nowhere");
-            assert!((19.0..31.0).contains(&h));
-            most = most.max(seen);
-            let t = s.takes(now);
-            assert!(t.x0 >= 577 && t.y0 >= 1457, "{t:?}");
-        }
-        assert_eq!(landed, [7], "told once, when it is there");
-        assert!((most - MUCH).abs() < 0.01 && !s.alive());
-    }
-
-    /// The same as a shade: darker once, and as light as it was; never out of focus. And the next talk is as the look says by then.
-    #[test]
-    fn or_it_gets_a_shade_darker_once() {
-        for night in [false, true] {
-            let mut s = See { shade: true, ..See::default() };
-            assert_eq!(s.keeps(10.0, night), 256);
-            s.goes_on(10.0);
-            s.looks(10.0);
-            let all: Vec<i32> = (0..=50).map(|i| {
-                let now = 10.0 + AFTER + i as f64 / 60.0;
-                assert!(s.fog(now, night).is_none());
-                s.step(now);
-                s.keeps(now, night)
-            }).collect();
-            let top = all.iter().position(|k| k == all.iter().min().unwrap()).unwrap();
-            assert_eq!((all[0], all[top], all[50]), (256, 256 - DARKER[usize::from(night)] as i32, 256), "{all:?}");
-            assert!(all[..=top].windows(2).all(|w| w[1] <= w[0]) && all[top..].windows(2).all(|w| w[1] >= w[0]), "once: {all:?}");
-            s.looks(11.4);
-            assert!(!s.alive(), "and no second time in that talk");
-            (s.shade, s.talk) = (false, Talk::default());
-            s.looks(20.0);
-            assert!(s.fog(20.5, night).is_some() && s.keeps(20.5, night) == 256);
-        }
-    }
-
-    /// She looks: the page goes out of focus once and back, all of it alike; and however often she looks in that talk there is no second time.
-    #[test]
-    fn the_page_goes_out_of_focus_in_one_breath() {
-        let mut s = See::default();
-        s.goes_on(10.0);
-        s.looks(10.0);
-        assert_eq!(s.fog(10.0, false), Some(Fog { at: ALL, deep: 1, milk: 0 }), "it is said before anything of it is seen");
-        assert!(s.moving(10.0) && s.alive());
-        let deep: Vec<u32> = (0..88).map(|i| s.fog(10.0 + AFTER + i as f64 / 60.0, false).unwrap().deep).collect();
-        let top = deep.iter().position(|d| d == deep.iter().max().unwrap()).unwrap();
-        assert!(deep[0] == 1 && deep[87] < 8 && (deep[top] as f32 - BREATH_DEEP * DEEP as f32).abs() < 2.0, "{deep:?}");
-        assert!(deep[..=top].windows(2).all(|w| w[1] >= w[0]) && deep[top..].windows(2).all(|w| w[1] <= w[0]), "once out and once back: {deep:?}");
-        assert_eq!(s.fog(10.9, true).unwrap().milk, 0, "a dark page has no milk");
-        // (it is one breath, whatever else begins meanwhile)
-        s.hears(true, 10.4);
-        s.looks(10.5);
-        s.step(10.0 + AFTER + BREATH.iter().sum::<f64>() + 0.02);
-        assert!(!s.alive() && s.fog(12.2, false).is_none(), "she looks on: no second one");
-        // a pause between two words is no end of it; once she has stopped it is another talk
-        for (stops, again, breathes) in [(20.0, 20.4, false), (30.0, 30.9, true)] {
-            s.stops(stops);
-            s.goes_on(again);
-            s.looks(again);
-            assert_eq!(s.alive(), breathes, "{stops}");
-        }
-    }
-}
+mod tests;

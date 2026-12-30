@@ -112,7 +112,15 @@ What is done when the screen goes off:
 | The first five fixes (frozen app, slower loops, `cpu_rest`) | 356 mA | 336 mA | 4,270 |
 | All of the above | 310 mA | 294 mA | 930 |
 
-These are runs of minutes, with cellular on a weak signal, whose bursts move a run by 30 mA or more. Two hour-long runs were lost to the screen coming on, the second because somebody was using the phone, so the drop over an hour off the cable is not measured.
+These are runs of minutes, with cellular on a weak signal, whose bursts move a run by 30 mA or more. 
+On a second phone the same day, over longer runs (cable in, drawing from the battery, screen off, never woken):
+
+| Image | length | mean | median | battery used |
+| --- | --- | --- | --- | --- |
+| main before those fixes | 30 min | 371 mA | 371 mA | 180 mAh, or 360 an hour |
+| All of the above | 60 min | 211 mA | 205 mA | 160 mAh |
+| With the storage link and GPU clock below | 20 min | 115 mA | 110 mA | 38 mAh, or 114 an hour |
+
 
 What each part costs was found by leaving it out. These pairs differ in one thing, and without the radio the gauge is steady to 2 mA:
 
@@ -123,14 +131,27 @@ What each part costs was found by leaving it out. These pairs differ in one thin
 | Wi-Fi on but not joined, no cellular: idle power save | 284 mA | 239 mA |
 | Wi-Fi joined, no cellular: the same | 266 mA | 246 mA |
 
+What the storage link and the GPU's clock cost was measured on that second phone, one minute or more a figure, medians:
+
+| | before | after |
+| --- | --- | --- |
+| Storage link asleep after 150 ms without a request (`hibernate` in [ufs.rs](../../targets/moto-g-play-2024/ufs.rs)): two boots, one setting apart | 208 mA | 122 mA |
+| GPU core clock closed while its service has nothing to do (`rest` in [gpu_governor.rs](../../targets/moto-g-play-2024/gpu_governor.rs)): alternating within one run | 120 mA | 111 mA |
+| The same with the GPU's PLL stopped too | 111 mA | 111 mA |
+| Seven of eight cores powered off, or a whole cluster, instead of WFI: alternating within one run | 119 mA | 117-118 mA |
+| The GPU's DDR and bus votes given back after a game: alternating within one run | 116 mA | 116 mA |
+
+The first read after the link has slept takes 1.2 ms at most instead of 0.2. Forty rounds of reading the same megabyte after a sleep each gave the same bytes.
+
 Wake-ups are down from 4,200 a second to about 900, which by itself changed the draw by less than the gauge can show.
 
 ### What still draws
 
 - **The modem on a weak signal**, the largest and the least steady: 60 mA on average where this was measured (-106 to -120 dBm), in bursts of 100 to 150 mA that follow the network, not anything the phone asks. Cellular off in Settings ends it.
 - **The modem's and the DSP's firmware being loaded at all**: about 70 mA over an image without the radio, with Wi-Fi, cellular, the sensor and the audio graph all quiet. Why they do not sleep is not known.
-- **The rest of the phone, about 170 mA** with no radio: eight cores in WFI and never off (four fewer cores: about 30 mA less, at the middle point), the DDR and bus at the boot loader's votes, the USB PHY. Turning cores off needs the kernel to save and restore them (PSCI CPU_SUSPEND).
-- The GPU keeps its supplies and its 320 MHz clock, and once a game has asked for them the DDR and bus votes stay at the GPU's top level for the boot. An image that never starts the GPU drew about 20 mA less, near the noise. The release of the votes exists and is off (`VIOLET_GPU_VOTE_RELEASE`): it would send Radio's own votes, which can be lower than the boot loader's.
+- **The rest of the phone.** The storage link was most of what earlier versions of this list put down to cores, DDR and USB. What is left has not been split up: the display controller and its DSI link are still clocked while the screen is off, and the USB PHY is on in every figure here.
+- **Not the cores.** A build that powered them off with PSCI CPU_SUSPEND worked, and saved 1 or 2 mA, so it was not kept: it needs its own save and restore in the kernel.
+- **Not the GPU's supply votes.** They stay at its top level for the boot once a game has asked, which costs nothing that shows here. Do not turn on `VIOLET_GPU_VOTE_RELEASE` for this: it sends Radio's own last votes, which are zero for the two chip rails if Radio never made any. The one boot tried with it, asking and giving back every minute, reset the phone before it was up.
 - The IPA's clock and bus votes are held while cellular data is on; leaving the bus votes out changed nothing measurable.
 - A saved Bluetooth headset keeps the controller on, and Radio at 1 ms.
 

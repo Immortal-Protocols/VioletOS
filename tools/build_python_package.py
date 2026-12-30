@@ -101,7 +101,7 @@ def default_out(arch):
     return ROOT / f"build/python-package-gpu-v1-{arch}.vgz"
 
 
-def stdlib_zip(python_root, *, preview=False):
+def stdlib_zip(python_root, *, preview=False, store_modules=False):
     """The standard library as sourceless .pyc files in a zip (zipimport reads them)."""
     lib = python_root / "lib/python3.12"
     # Bytecode is independent of ARM word size, but must match the target
@@ -161,7 +161,8 @@ def stdlib_zip(python_root, *, preview=False):
                   f"    py_compile.compile(src, out, shown, doraise=True, optimize={optimization},\n"
                   "        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)\n")
         subprocess.run([HOST_PYTHON, "-c", script, str(listing)], check=True)
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        method = zipfile.ZIP_STORED if store_modules else zipfile.ZIP_DEFLATED
+        with zipfile.ZipFile(buf, "w") as z:
             for p in sources:
                 pyc = Path(tmp) / f"{p.relative_to(lib)}c"
                 if not pyc.is_file() or pyc.read_bytes()[:4] != expected_magic:
@@ -169,7 +170,7 @@ def stdlib_zip(python_root, *, preview=False):
                 # Without the time of this build: same sources, same image.
                 info = zipfile.ZipInfo(f"{p.relative_to(lib)}c")
                 info.external_attr = 0o100644 << 16
-                z.writestr(info, pyc.read_bytes(), zipfile.ZIP_DEFLATED, 9)
+                z.writestr(info, pyc.read_bytes(), method, 9)
             for p in resources:
                 info = zipfile.ZipInfo(str(p.relative_to(lib)))
                 info.external_attr = 0o100644 << 16
@@ -177,11 +178,12 @@ def stdlib_zip(python_root, *, preview=False):
     return buf.getvalue()
 
 
-def runtime_files(arch):
-    python_root = build_python.TARGETS[arch].pyroot
+def runtime_files(arch, *, compact=False):
+    target = build_python.target(arch, compact=compact)
+    python_root = target.pyroot
     binary = python_root / "bin/python3"
     if not binary.exists():
-        build_python.build_python(build_python.TARGETS[arch])
+        build_python.build_python(target)
     # Use the same ELF checks for the bundled runtime and the downloadable package.
     import elf_check
     try:
@@ -189,9 +191,9 @@ def runtime_files(arch):
     except SystemExit as e:
         raise SystemExit(f"{e}\nrelink it with VIOLET_ARCH={arch} python3 tools/build_python.py python")
     # Reject unsafe binaries before deciding whether a cached runtime needs refreshing.
-    if not build_python.runtime_current(build_python.TARGETS[arch]) or not build_python.has_https(binary):
-        build_python.build_python(build_python.TARGETS[arch])
-    stdlib = stdlib_zip(python_root)
+    if not build_python.runtime_current(target) or not build_python.has_https(binary):
+        build_python.build_python(target)
+    stdlib = stdlib_zip(python_root, store_modules=compact)
     return {
         "bin/python3": (binary.read_bytes(), 0o100755),
         "lib/python3.12/violet-https-v1": (b"1\n", 0o100644),

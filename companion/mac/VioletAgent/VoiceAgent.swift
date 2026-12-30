@@ -131,23 +131,8 @@ final class VoiceAgent: VoiceBackend {
     /// Python environment for the voice server (MLX, VAD/ASR/TTS models):
     /// VOICE_ENV, Application Support/Violet Agent/voice-env, build/voice-env, or legacy build/rose-env.
     static func environment(repo: URL, support: URL? = nil) -> URL? {
-        var candidates: [URL] = []
-        let env = ProcessInfo.processInfo.environment
-        if let custom = env["VOICE_ENV"] ?? env["ROSE_ENV"] {
-            candidates.append(URL(fileURLWithPath: custom))
-        }
-        if let support {
-            candidates.append(support.appendingPathComponent("voice-env"))
-        }
-        if AgentIsolation.isIsolated {
-            return candidates.first { FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("bin/python").path) }
-        }
-        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            candidates.append(appSupport.appendingPathComponent("Violet Agent/voice-env"))
-        }
-        candidates.append(repo.appendingPathComponent("build/voice-env"))
-        candidates.append(repo.appendingPathComponent("build/rose-env"))
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("bin/python").path) }
+        AgentIsolation.voiceEnvironment(repo: repo, support: support, isolated: AgentIsolation.isIsolated,
+                                        env: ProcessInfo.processInfo.environment)
     }
 
     func start(

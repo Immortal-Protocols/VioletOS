@@ -7,12 +7,12 @@ protection (802.11w: the IGTK in message 3), and the key managements join.rs
 hands a PMK to: SAE (00-0F-AC:8, with the PMKID message 1 names, its RSN
 Extension element for hash-to-element, and Transition Disable) and 802.1X
 (:1 and :5, with the PMKID the authenticator derives from the MSK's PMK). It also recomputes the two
-protected-frame vectors that pmf.rs's host tests embed, with hostap's own
-AES-CMAC and AES-CCM, and runs test_pmf.rs on hostap's AES (the handset's
-cipher) instead of the test-only one.
+protected-frame vectors that pmf.rs's host tests embed, with hostap's
+AES-CMAC and AES-CCM, and runs test_pmf.rs on the handset's cipher instead of
+the test-only one.
 
-The hashes under all of it are the handset's: BearSSL's through hashes.c, also
-checked here against hashlib. (build/sel4/bearssl-0.6, from `make setup`.)
+The hashes and AES under all of it are the handset's: BearSSL's through
+crypto.c, also checked here against hashlib and openssl. (build/sel4/bearssl-0.6, from `make setup`.)
 
 Needs hostap's sources: build/sel4/wpa_supplicant-2.11 (fetched by `make moto`
 or `make test-wpa`), or VIOLET_HOSTAP_SRC pointing at its src directory.
@@ -305,7 +305,7 @@ SA_QUERY = "c9d7367a93b7955b0c12e982"
 
 
 def hashes(lib):
-    """hashes.c against hashlib: lengths around a block, in one piece and in three."""
+    """crypto.c against hashlib: lengths around a block, in one piece and in three."""
     message = bytes(i * 7 & 255 for i in range(300))
     for name, make, size in [("md5", hashlib.md5, 16), ("sha1", hashlib.sha1, 20), ("sha256", hashlib.sha256, 32)]:
         for n in [0, 1, 55, 56, 63, 64, 65, 119, 128, 300]:
@@ -321,8 +321,29 @@ def hashes(lib):
                 assert got == 0 and out.raw == make(message[:n]).digest(), (name, n, cuts)
 
 
+def blocks(lib):
+    """crypto.c's AES against openssl: every key length, both ways, in place and not."""
+    for way in "encrypt", "decrypt":
+        getattr(lib, f"aes_{way}_init").restype = c.c_void_p
+    for size in 16, 24, 32:
+        key = bytes(range(size))
+        for n in range(4):
+            plain = hashlib.md5(bytes([size, n])).digest()
+            sealed = subprocess.run(["openssl", "enc", f"-aes-{size * 8}-ecb", "-nopad", "-K", key.hex()],
+                                    input=plain, capture_output=True, check=True).stdout
+            for way, given, want in ("encrypt", plain, sealed), ("decrypt", sealed, plain):
+                ctx = c.c_void_p(getattr(lib, f"aes_{way}_init")(key, c.c_size_t(size)))
+                out, same = c.create_string_buffer(16), c.create_string_buffer(given, 16)
+                getattr(lib, "aes_" + way)(ctx, given, out)
+                getattr(lib, "aes_" + way)(ctx, same, same)
+                getattr(lib, f"aes_{way}_deinit")(ctx)
+                assert out.raw == same.raw == want, (way, size, n)
+    assert not lib.aes_encrypt_init(bytes(20), c.c_size_t(20))
+
+
 def test(lib):
     hashes(lib)
+    blocks(lib)
     lib.station_wpa_open.argtypes = [c.c_void_p, c.c_char_p, c.c_char_p, c.c_char_p, c.c_size_t,
                                      c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t, c.c_char_p,
                                      c.c_int, c.c_int, c.c_char_p, c.c_int,
@@ -353,19 +374,28 @@ def test(lib):
     protected_frame_vectors(lib)
 
 
+def bearssl():
+    """What crypto.c needs of BearSSL."""
+    return [*(BEARSSL / "src/hash" / (n + ".c") for n in ("md5", "sha1", "sha2small")),
+            *(BEARSSL / "src/codec" / (n + ".c") for n in ("dec32be", "dec32le", "enc32be", "enc32le")),
+            *(BEARSSL / "src/symcipher" / f"aes_{n}.c" for n in (
+                "ct64", "ct64_enc", "ct64_dec", "ct64_cbcenc", "ct64_cbcdec"))]
+
+
 def pmf_on_hostap_aes(tmp):
     """Run test_pmf.rs (pmf.rs's vectors and Radio's driver against the register
-    model) on the cipher the handset uses: hostap's AES and AES-CMAC through the
-    same functions, instead of the test-only ones that `make test-unit` uses."""
+    model) on the cipher the handset uses: hostap's AES-CMAC on crypto.c's AES
+    through the same functions, instead of the test-only ones that `make test-unit` uses."""
     rustc = os.environ.get("HOST_RUSTC") or shutil.which("rustc")
     if not rustc:
-        raise SystemExit("no rustc for the protected-frame tests on hostap's AES: set HOST_RUSTC")
+        raise SystemExit("no rustc for the protected-frame tests on the handset's AES: set HOST_RUSTC")
     objects = []
-    for name in ["crypto/aes-internal", "crypto/aes-internal-enc", "crypto/aes-omac1"]:
-        objects.append(tmp / (Path(name).name + ".o"))
+    for source in [HERE / "crypto.c", SRC / "crypto/aes-omac1.c", SRC / "utils/common.c", SRC / "utils/os_unix.c", *bearssl()]:
+        objects.append(tmp / (source.stem + ".o"))
         subprocess.run([os.environ.get("CC", "cc"), "-O1", "-I", SRC, "-I", SRC / "utils",
+                        "-I", BEARSSL / "inc", "-I", BEARSSL / "src",
                         "-DCONFIG_CRYPTO_INTERNAL", "-DCONFIG_INTERNAL_AES", "-DCONFIG_NO_STDOUT_DEBUG",
-                        "-c", SRC / (name + ".c"), "-o", objects[-1]], check=True)
+                        "-c", source, "-o", objects[-1]], check=True)
     subprocess.run(["ar", "rcs", tmp / "libhostap_aes.a", *objects], check=True)
     subprocess.run([rustc, "--edition=2021", "--test", "-O", "--cfg", "violet_hostap_aes",
                     "-L", tmp, "-l", "static=hostap_aes", HERE / "test_pmf.rs", "-o", tmp / "pmf"], check=True)
@@ -381,8 +411,7 @@ if __name__ == "__main__":
         so = Path(tmp) / "station.so"
         # aes-ccm is only the reference for the protected-frame vectors; Radio does not link it.
         sources = [SRC / (name + ".c") for name in FILES + ["crypto/aes-ccm", "utils/os_unix", "utils/eloop", "utils/wpa_debug"]]
-        sources += [HERE / "hashes.c", *(BEARSSL / "src/hash" / (n + ".c") for n in ("md5", "sha1", "sha2small")),
-                    *(BEARSSL / "src/codec" / (n + ".c") for n in ("dec32be", "dec32le", "enc32be", "enc32le"))]
+        sources += [HERE / "crypto.c", *bearssl()]
         subprocess.run([os.environ.get("CC", "cc"), "-shared", "-fPIC", "-O1", "-I", SRC,
                         "-I", SRC / "utils", "-I", BEARSSL / "inc", "-I", BEARSSL / "src",
                         "-DCONFIG_NO_STDOUT_DEBUG", "-DCONFIG_NO_RANDOM_POOL",

@@ -818,7 +818,15 @@ enum LocalWait {
     /// Whether a launch takes the local download up again by itself: chosen at setup, not all here, not paused by
     /// the user, nothing arriving already, and this Mac able to run them.
     static func resumes(record: OnboardingRecord, snapshot: ModelInstallSnapshot, support: LocalSupport, fixture: Bool) -> Bool {
-        guard !fixture, record.done, record.path?.wantsLocal == true, !record.localPaused else { return false }
+        guard !fixture, record.done, !record.localPaused else { return false }
+        // ChatGPT can use local speech even on Macs too small for Inkling.
+        if record.path == .chatGPT {
+            guard record.voice == true else { return false }
+            if case .needsAppleSilicon = support { return false }
+            return !resumeUnits(record: record, snapshot: snapshot).isEmpty
+                && snapshot.activeUnit == nil && snapshot.queuedUnits.isEmpty
+        }
+        guard record.path?.wantsLocal == true else { return false }
         switch support {
         case .needsAppleSilicon, .needsMemory: return false
         // the room asked for is for a first install: what is partly here already took its share, and the installer
@@ -831,7 +839,9 @@ enum LocalWait {
 
     /// What a resume carries on with: only what setup asked for (Voice unticked: Inkling alone), and not here yet.
     static func resumeUnits(record: OnboardingRecord, snapshot: ModelInstallSnapshot) -> Set<ModelInstallUnit> {
-        let wanted: Set<ModelInstallUnit> = record.voice == false ? [.inkling] : Set(ModelInstallUnit.allCases)
+        let wanted: Set<ModelInstallUnit>
+        if record.path == .chatGPT { wanted = record.voice == true ? [.speechStack] : [] }
+        else { wanted = record.voice == false ? [.inkling] : Set(ModelInstallUnit.allCases) }
         return wanted.filter { unit in !unit.modelIDs.allSatisfy { snapshot.byModelID[$0]?.phase.isTerminalReady == true } }
     }
 }

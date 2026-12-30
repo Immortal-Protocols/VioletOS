@@ -1,5 +1,6 @@
 //! Home: installed applications, search, and the voice agent on the Faceplate tile grid.
 mod app_remove;
+mod beside;
 mod bento;
 mod bins;
 mod black;
@@ -18,6 +19,8 @@ mod land;
 mod mac_offer;
 #[path = "../../notes/src/note_search.rs"]
 mod note_search;
+#[cfg(test)]
+mod alone;
 #[cfg(test)]
 mod phone;
 mod piece;
@@ -40,7 +43,7 @@ use std::time::{Duration, Instant};
 use clock::Glance;
 use violet::shop::meter;
 use violet::{
-    device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
+    device::{MT_DOWN, MT_MOVE, MT_UP, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
     Canvas, Fonts, Rect, Screen,
 };
 
@@ -642,6 +645,10 @@ fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>
             changed |= home.field.press(&mut home.keyboard, key, &mut home.query, 256);
         }
     }
+    // (a finger that only rests on a key changes nothing one could see. Home hears one thing a turn: with a picture for each it was still busy with them long after the finger had gone, and the key stayed)
+    if !changed && home.keyboard.keys_are_drawn() {
+        return false;
+    }
     // what was typed changes the field and what is found; a held key only the keyboard and
     // the letter that stands above the finger
     // (a menu of the keyboard stands over the page)
@@ -1229,6 +1236,7 @@ fn lives(mut screen: Screen, events: violet::Events) {
     let mut pending_open: Option<(search::Target, Instant)> = None;
     let mut glance: Option<Glance> = None;
     let mut cmd_seq: u32 = 0;
+    let mut phone_hold = violet::voice_hold::Hold::default();
     let (tx, glances) = mpsc::channel::<Result<Glance, String>>();
     let refresh = move || {
         let tx = tx.clone();
@@ -1433,6 +1441,8 @@ fn lives(mut screen: Screen, events: violet::Events) {
     board.done_here = !done_at_the_edge();
     let mut throws = app_remove::Throws::default();
     let mut says_done = false;
+    // the phone says of every finger where it is
+    let mut several = false;
     // what the phone says of its apps, asked as a finger stays on a tile (hold.rs)
     let mut knows: Option<std::sync::mpsc::Receiver<hold::Knows>> = None;
     // the canvases something is drawn apart in, made ahead while Home is at rest (not after memory ran low, until Home
@@ -1489,6 +1499,7 @@ fn lives(mut screen: Screen, events: violet::Events) {
             meter::turn("home", woke);
         }
         let mut showed_frame = false;
+        let gives_back = board.gives_back();
         // (search has the glass to its foot)
         if (home.searching || pull.is_some()) && home.bins.shown() {
             throws.left();
@@ -1526,11 +1537,11 @@ fn lives(mut screen: Screen, events: violet::Events) {
         // Done stands at the phone's top edge as long as the tiles can be moved (a name that is written has Save and Cancel of its own)
         let wants_done = home.editing && !board.ending() && renaming.is_none() && done_at_the_edge();
         if std::mem::replace(&mut says_done, wants_done) != wants_done {
-            if wants_done {
+            beside::says(move || if wants_done {
                 violet::top::say("edit", &violet::top::Say::word("Done", violet::top::With::Nothing).sign("check"));
             } else {
                 violet::top::hush("edit");
-            }
+            });
         }
         // (and Violet, for whom that is wanted, goes from there as long as something else has it)
         sits.says(!home.searching && !home.editing && !home.bins.shown() && s.offer_sheet.is_none() && renaming.is_none() && whats_new_screen.is_none() && pull.is_none() && !s.setup_shown() && key::form().is_none());
@@ -1586,6 +1597,8 @@ fn lives(mut screen: Screen, events: violet::Events) {
                 let film = if missed.any() && pictures_active { Some(DISPLAY_PERIOD) } else { film };
                 // (while a window goes home over it Home asks nothing: what is due then waits, and Home sleeps. It looked again at once, a thousand times a second for all of that way)
                 let polls = Some(agent_poll.min(status_poll)).filter(|_| !catch_up.flies(now));
+                #[cfg(test)]
+                phone::nothing_comes(film.is_none() && sound.is_none() && open.is_none() && !catch_up.flies(now));
                 [film, sound, polls, open, Some(Duration::from_secs(1))].into_iter().flatten().min().unwrap_or(DISPLAY_PERIOD)
             } else {
                 Duration::from_secs(1)
@@ -1612,7 +1625,7 @@ fn lives(mut screen: Screen, events: violet::Events) {
             pull_needs_draw = true;
             continue;
         }
-        let timeout = if search_wanted.is_some() { timeout.min(DISPLAY_PERIOD) } else { timeout };
+        let timeout = if search_wanted.is_some() || gives_back { timeout.min(DISPLAY_PERIOD) } else { timeout };
         // (what came while something went into the trash, or before moving has begun, is looked at after that)
         let goes = wants_edit || (home.editing && board.ending());
         if deferred_event.is_none() && !goes {
@@ -1620,7 +1633,11 @@ fn lives(mut screen: Screen, events: violet::Events) {
         }
         // Paint the latest finger position. Keep the release, next press or
         // lifecycle event in order, even when several moves arrive during a draw.
+        #[cfg(test)]
+        phone::waits_for(!need_paced && timeout > DISPLAY_PERIOD && catch_up.due_in(at_rest, Instant::now()).is_none() && search_wanted.is_none());
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
+        #[cfg(test)]
+        phone::waits_for(false);
         turn = Some(Instant::now());
         let timed_out = matches!(event, Err(mpsc::RecvTimeoutError::Timeout));
         // what changed while Home was behind: asked for, heard, and, if something did, taken over as
@@ -1928,6 +1945,7 @@ fn lives(mut screen: Screen, events: violet::Events) {
             }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                 focused = false;
+                phone_hold.finish(true);
                 violet::frame::end_movement();
                 catch_up.gone();
                 // (the tiles stand still, and what lies in the trash cannot be had back any more: app_remove.rs)
@@ -1998,6 +2016,7 @@ fn lives(mut screen: Screen, events: violet::Events) {
                 home.clear_tile_cache();
                 if !home.editing {
                     board.forget();
+                    while board.gives_back() {}
                     stage = stage::Stage::default();
                     ahead = false;
                 }
@@ -2155,6 +2174,14 @@ fn lives(mut screen: Screen, events: violet::Events) {
                 }
             }
             // the Rename sheet: its keyboard, Save and Cancel (nothing while it rises or falls)
+            Ok(e) if phone_hold.active() && matches!(e.kind, TOUCH_MOVE | TOUCH_UP) => {
+                if e.kind == TOUCH_UP {
+                    phone_hold.finish(e.code == 1);
+                    s.pressed = None;
+                    home.key_motion.lift(violet::frame::time());
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                }
+            }
             Ok(e) if renaming.is_some() && (matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) || violet::keyboard::from_event(&e).is_some()) => {
                 let Some(r) = renaming.as_mut() else { continue };
                 if r.moving() || r.closing {
@@ -2178,7 +2205,9 @@ fn lives(mut screen: Screen, events: violet::Events) {
                     }
                     TOUCH_MOVE | TOUCH_UP if rename_keys => {
                         keys = r.keyboard.touch(e.kind, e.x, e.y, &r.field.before(&r.text).to_string());
-                        area = r.keyboard_area();
+                        if !keys.is_empty() || !r.keyboard.keys_are_drawn() {
+                            area = r.keyboard_area();
+                        }
                         rename_keys = e.kind != TOUCH_UP;
                     }
                     TOUCH_MOVE => {
@@ -2377,7 +2406,9 @@ fn lives(mut screen: Screen, events: violet::Events) {
                 }
             }
             // the tiles can be moved, or something lies in the trash and is touched (board.rs)
-            Ok(e) if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP)
+            // (each of several fingers: only while the tiles are moved, for two of them move Home then)
+            Ok(e) if matches!(e.kind, MT_DOWN | MT_MOVE | MT_UP) && (!home.editing || renaming.is_some() || whats_new_screen.is_some() || s.offer_sheet.is_some()) => {}
+            Ok(e) if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP | MT_DOWN | MT_MOVE | MT_UP)
                 && (home.editing || (e.kind == TOUCH_DOWN && pull.is_none() && home.bins.has && home.bins.touched(e.x as f32 / violet::faceplate::SCALE, e.y as f32 / violet::faceplate::SCALE).is_some())) =>
             {
                 let now = Instant::now();
@@ -2392,7 +2423,8 @@ fn lives(mut screen: Screen, events: violet::Events) {
                     owed.push_back(e);
                     continue;
                 }
-                let Some(out) = board.touch(e.kind, (e.x, e.y), stamp(&e), &mut home, &mut s, now) else { continue };
+                let did = if matches!(e.kind, MT_DOWN | MT_MOVE | MT_UP) { board.fingers(&e, stamp(&e), &mut home, &s, now) } else { board.touch(e.kind, (e.x, e.y), stamp(&e), &mut home, &mut s, now) };
+                let Some(out) = did else { continue };
                 match &out {
                     board::Out::Source(name) => hold::to_the_store(name),
                     board::Out::Mod(name) => {
@@ -2508,6 +2540,11 @@ fn lives(mut screen: Screen, events: violet::Events) {
                 s.pressed = home.hit_with(&s, e.x, e.y).filter(|&i| home.searching || !slid_under(i, slid, unsheeted, Instant::now()));
                 if let Some(app) = s.pressed.and_then(|i| s.apps.get(i)) {
                     home.touched = Some((app.name.clone(), boot_at.elapsed().as_secs_f64() * 1000.0));
+                }
+                if matches!(s.pressed, Some(ui::AGENT_MIC | ui::MIC)) && phone_hold.begin("home") {
+                    violet::haptic("press");
+                    drag = None;
+                    break 'down_arm;
                 }
                 // (9 Dec) the agent's key (or the bar's microphone) pressed: it grows as the
                 // island does under a finger and settles back when it is let go (key.rs `pulse_at`)
@@ -3298,39 +3335,43 @@ fn lives(mut screen: Screen, events: violet::Events) {
             s.pressed = None;
             home.editing = true;
             home.arrange_for(&s.apps, &s);
-            board.begins(&mut home, &s, false);
+            meter::part("begins", || board.begins(&mut home, &s, false));
             if let (Some(i), Some(d)) = (lifts, drag.take()) {
                 println!("home: {} is held", s.apps[i].name);
                 let size = press_was.filter(|p| p.0 == s.apps[i].name).map_or((1.0, 0.0), |p| p.1);
                 let at = d.trail.last();
-                board.lifts(i, size, at, d.trail, &mut home, &s, now);
+                meter::part("lifts", || board.lifts(i, size, at, d.trail, &mut home, &s, now));
             }
             knows.get_or_insert_with(hold::Knows::asks);
             println!("home: edit mode began in {:.1} ms", now.elapsed().as_secs_f64() * 1000.0);
+        }
+        if several != home.editing {
+            several = home.editing;
+            beside::says(move || _ = violet::sys(if several { "multitouch 1" } else { "multitouch 0" }));
         }
         // (the foot comes up once it is known what can be done there)
         if home.editing {
             let known = knows.as_ref().map(|hears| hears.try_recv());
             if known.as_ref().is_some_and(|k| !matches!(k, Err(mpsc::TryRecvError::Empty))) {
                 knows = None;
-                board.learns(known.and_then(Result::ok).unwrap_or_default(), &mut home, &s, Instant::now());
+                meter::part("learns", || board.learns(known.and_then(Result::ok).unwrap_or_default(), &mut home, &s, Instant::now()));
             }
         }
         // the tiles can be moved: each of them where it is now, and the foot over them
         if home.editing && renaming.is_none() && frame_due && !board.rests(&home) {
             let (now, drawing) = (frame_now, Instant::now());
             home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
-            board.frame(&mut c, &mut home, &mut s, &fonts, now);
+            meter::part("tiles", || board.frame(&mut c, &mut home, &mut s, &fonts, now));
             grid.set(home.scroll);
             if board.over() {
-                leaves_edit(&mut c, &mut home, &s, &fonts, &mut board);
+                meter::part("leaves", || leaves_edit(&mut c, &mut home, &s, &fonts, &mut board));
                 if !throws.keeps() {
                     board.forget();
                 }
                 println!("home: edit mode ended in {:.1} ms", drawing.elapsed().as_secs_f64() * 1000.0);
             }
             let all = c.bounds();
-            show(&mut c, &mut screen, all, &home, &s);
+            meter::part("shown", || show(&mut c, &mut screen, all, &home, &s));
             showed_frame = true;
             if edit_meter.0 == 0 {
                 edit_meter.2 = drawing;
@@ -4655,7 +4696,7 @@ mod preview {
         let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["missions", "store", "arcade", "settings"]);
         assert_eq!(ui::display_label(&apps[1]), "App Store", "(24 Dec, the owner: beside the OS Store)");
-        let cells = super::bento::pack(&apps, &std::collections::HashMap::new(), false);
+        let cells = super::bento::rows::pack(&apps, &std::collections::HashMap::new(), false, None);
         assert_eq!(cells[0], super::bento::Cell { column: 0, row: 0, width: 2, height: 2 });
         assert_eq!(cells[1], super::bento::Cell { column: 2, row: 0, width: 2, height: 2 });
         assert_eq!(cells[2], super::bento::Cell { column: 0, row: 2, width: 2, height: 2 });

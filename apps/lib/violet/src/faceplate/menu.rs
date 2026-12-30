@@ -4,9 +4,11 @@
 //! Its measures are the rules for a container in a container (docs/design/os-store/v27.md, measured on the iPhone): a row is a capsule, `ROW` high, no gap between two; the card stands `ROUND` round them on every side, so its corner is the
 //! capsule's and that, about one centre; a word begins twice as far from its row's end; two groups are `ROUND` further apart. One grey, and what is chosen lies in it in white.
 //!
-//! It opens out of the key level: all four sides set off together and arrive together, in a quarter of a second; it goes back faster. Rows do not slide: the one a finger is on is another one at once, with a tick.
-use crate::faceplate::{self as fp, spring::{smoothstep, spring, Motion}, tokens::{device, Spring}, Style, Typography, SCALE};
+//! It comes out of its key as a drop that gets large, with its rows on it, and goes back into that (pours.rs). Rows do not slide: the one a finger is on is another one at once, with a tick; and the one that was chosen is seen for four pictures
+//! before the card goes.
+use crate::faceplate::{self as fp, branch::smooth, pours::{Pour, Shape}, tokens::device, Style, Typography, SCALE};
 use crate::{device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP}, Canvas, Color};
+use std::hash::{Hash, Hasher};
 
 pub const ROW: f32 = 48.0;
 /// Between the card and what lies in it.
@@ -19,13 +21,17 @@ const SIGN: f32 = 18.0;
 /// Between a word and the sign behind it.
 const APART: f32 = 14.0;
 const LEAST: f32 = 196.0;
-/// How far from the side of the glass it stands.
-const BESIDE: f32 = 10.0;
+/// How far from the side of the glass it stands: as far as the keys do, so that its edge is theirs. (It stood four points further in, and beside it one saw a little of the keys it covers.)
+const BESIDE: f32 = fp::interactions::keyboard::SIDE;
+/// About as wide as a key with a letter: of something it covers at least so much is seen beside it, or nothing.
+const LOOKS_OUT: f32 = 30.0;
+/// How far under the glass's upper edge at least.
+const UNDER_TOP: f32 = 10.0;
 /// So far over its lowest row, or beside it, a finger still is on that one: a thumb is not a point.
 const NEAR: f32 = 6.0;
 const WORD: Style = Style { mono: false, size: 16.0, line: 24.0, weight: 400, tracking_em: 0.0, uppercase: false };
-const OPENS: Spring = spring(0.25, 1.0);
-const CLOSES: Spring = spring(0.17, 1.0);
+/// So long the chosen row is seen (seconds).
+const SEEN: f32 = 0.067;
 
 /// What a row says.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,9 +50,10 @@ impl Row {
         Row { apart: true, ..self }
     }
 }
-/// Its tones: the card, the row a finger is on (or that is chosen), and the words.
+/// Its tones: what the key's sign stands on, the card, the row a finger is on (or that is chosen), and the words.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tones {
+    pub key: Color,
     pub card: Color,
     pub row: Color,
     pub ink: Color,
@@ -66,19 +73,20 @@ pub struct Menu {
     rows: Vec<Row>,
     /// The upper edge of each row, from the card's.
     tops: Vec<f32>,
-    /// The key it came out of, and the card: left, top, width, height (points of the glass).
+    /// The place of the key it came out of, where a finger still is on that (left, top, width, height: points of the glass).
     from: [f32; 4],
-    card: [f32; 4],
-    open: Motion,
+    pour: Pour,
     at: Option<usize>,
+    /// It was chosen, and is seen for so long yet.
+    chose: Option<f32>,
     /// The finger that opened it is still down, and has not left its key.
     first: bool,
     /// A finger came down beside it: until that lifts nothing is anybody's.
     beside: bool,
 }
 impl Menu {
-    /// It opens out of the key at `from` (left, top, width, height), and stands over that, its lower edge at `foot`: at the side of the glass the key is nearer to.
-    pub fn open(f: &Typography, rows: Vec<Row>, from: [f32; 4], foot: f32, still: bool) -> Menu {
+    /// It opens out of `key`, which a finger has anywhere in `from` (left, top, width, height), and stands over that, its lower edge at `foot`: at the side of the glass the key is nearer to.
+    pub fn open(f: &Typography, rows: Vec<Row>, key: Shape, from: [f32; 4], foot: f32) -> Menu {
         let (mut tops, mut y) = (Vec::new(), ROUND);
         for (n, row) in rows.iter().enumerate() {
             y += if row.apart && n > 0 { ROUND } else { 0.0 };
@@ -92,56 +100,82 @@ impl Menu {
         let wide = (words + sign + 2.0 * (IN + ROUND)).ceil().clamp(LEAST, glass - 2.0 * BESIDE);
         let high = y + ROUND;
         let left = if from[0] + from[2] / 2.0 > glass / 2.0 { glass - BESIDE - wide } else { BESIDE };
-        let mut open = Motion::at(if still { 1.0 } else { 0.0 });
-        open.target = 1.0;
-        Menu { rows, tops, from, card: [left, (foot - high).max(BESIDE), wide, high], open, at: None, first: true, beside: false }
+        let mut pour = Pour::new(key, Shape { at: [left, (foot - high).max(UNDER_TOP), wide, high], corner: CORNER, tone: key.tone });
+        pour.opens();
+        Menu { rows, tops, from, pour, at: None, chose: None, first: true, beside: false }
+    }
+    /// Its rows say something else (another one is in use): they are as many, and where they were.
+    pub fn says(&mut self, rows: Vec<Row>) {
+        if rows.len() == self.rows.len() {
+            self.rows = rows;
+        }
     }
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
-    /// It is on its way back.
+    /// It is on its way back, or about to be: no touch is its own any more.
     pub fn goes(&self) -> bool {
-        self.open.target < 0.5
+        self.pour.goes() || self.chose.is_some()
     }
     pub fn gone(&self) -> bool {
-        self.goes() && self.open.value <= 0.001
+        self.pour.gone()
     }
     pub fn moving(&self) -> bool {
-        self.open.value != self.open.target
+        self.pour.moving() || self.chose.is_some()
     }
     /// How far it is open, 0 to 1.
     pub fn far(&self) -> f32 {
-        self.open.value.clamp(0.0, 1.0)
+        self.pour.far()
     }
-    /// The row a finger is on.
+    /// The row a finger is on, or that was chosen.
     pub fn at(&self) -> Option<usize> {
         self.at
     }
-    pub fn closes(&mut self, still: bool) {
-        self.open.target = 0.0;
-        self.at = None;
-        if still {
-            self.open.set(0.0);
-        }
+    pub fn closes(&mut self) {
+        (self.at, self.chose) = (None, None);
+        self.pour.closes();
+    }
+    /// It is not there any more, at once.
+    pub fn leaves(&mut self) {
+        self.closes();
+        self.pour.at_once();
     }
     pub fn step(&mut self, dt: f32) {
-        self.open.step(dt, if self.goes() { &CLOSES } else { &OPENS }, 0.002);
+        if let Some(left) = &mut self.chose {
+            *left -= dt;
+            if *left <= 0.0 {
+                self.chose = None;
+                self.pour.closes();
+            }
+        }
+        self.pour.step(dt);
+    }
+    /// The card and the key as one body, as far as they are now.
+    pub fn pour(&self) -> &Pour {
+        &self.pour
+    }
+    /// How much there is to be seen now of something that lies at `place` (left, top, width, height) under it: 1, all of it. What counts is how much of it would look out where the card stands: where that is less than `LOOKS_OUT` it goes, as
+    /// fast as the card gets over it, and is back as that leaves; or slivers of it would stand beside the card and in its round corners. Where more of it is seen (the space bar) it stays as it is: that is only covered.
+    pub fn spares(&self, [x, y, w, h]: [f32; 4]) -> f32 {
+        let ([left, top, wide, high], all) = (self.card(), self.pour.card.covers([x, y, w, h]));
+        let out = (left - x).max(x + w - left - wide).max(top - y).max(y + h - top - high);
+        if all <= 0.0 || out >= LOOKS_OUT { 1.0 } else { 1.0 - smooth(0.30, 0.90, self.pour.body().covers([x, y, w, h]) / all) }
     }
     /// Where it stands open: left, top, width, height.
     pub fn card(&self) -> [f32; 4] {
-        self.card
+        self.pour.card.at
     }
     /// The middle of a row.
     pub fn middle(&self, n: usize) -> (f32, f32) {
-        (self.card[0] + self.card[2] / 2.0, self.card[1] + self.tops[n] + ROW / 2.0)
+        (self.card()[0] + self.card()[2] / 2.0, self.card()[1] + self.tops[n] + ROW / 2.0)
     }
     fn on(&self, x: f32, y: f32) -> Option<usize> {
-        let [left, top, wide, _] = self.card;
+        let [left, top, wide, _] = self.card();
         // (a gap between two groups is nobody's; at the outer sides one is a little more generous)
         (left - NEAR..left + wide + NEAR).contains(&x).then(|| self.tops.iter().position(|t| (top + t..top + t + ROW).contains(&y))).flatten()
     }
     fn inside(&self, x: f32, y: f32) -> bool {
-        let [left, top, wide, high] = self.card;
+        let [left, top, wide, high] = self.card();
         (left - NEAR..left + wide + NEAR).contains(&x) && (top - NEAR..top + high + NEAR).contains(&y)
     }
     /// A touch, wherever it is: all of them are the menu's while it stands.
@@ -174,8 +208,11 @@ impl Menu {
             }
             TOUCH_UP if !self.beside => {
                 // (the finger that opened it lifts where it came down: that was a tap, and it stays)
-                return match self.at.take() {
-                    Some(n) => Did::Chose(n),
+                return match self.at {
+                    Some(n) => {
+                        self.chose = Some(SEEN);
+                        Did::Chose(n)
+                    }
                     None if std::mem::take(&mut self.first) || self.inside(x, y) => Did::Nothing,
                     None => Did::Left,
                 };
@@ -185,40 +222,26 @@ impl Menu {
         Did::Nothing
     }
 
-    /// It, everything `down` lower.
-    pub fn draw(&self, c: &mut Canvas, f: &Typography, down: f32, t: &Tones) {
-        let k = self.far();
-        if k <= 0.0 {
-            return;
-        }
-        let side = |n: usize| self.from[n] + (self.card[n] - self.from[n]) * k;
-        let [x, y, w, h] = [0, 1, 2, 3].map(side);
-        let round = |v: f32| (v * SCALE).round() as i32;
-        let room = crate::Rect::new(round(x), round(y + down), round(x + w), round(y + down + h));
-        let corner = CORNER.min(room.width().min(room.height()) as f32 / 2.0 / SCALE);
-        c.soft_rect(room, corner * SCALE, t.card);
-        // (what is in it goes with its lower edge and its left side, so no word is ever cut by that, and is there once it has room)
-        let seen = smoothstep(0.45, 0.95, k);
-        if seen <= 0.0 {
-            return;
-        }
-        let clip = c.clip();
-        let shift = c.shift_y();
-        c.set_clip(crate::Rect::new(room.x0, room.y0 + shift, room.x1, room.y1 + shift).intersect(clip));
-        let by = (fp::snap(x), fp::snap(y + h - self.card[3] + down));
-        let ink = crate::mix(t.card, t.ink, seen) | 0xFF00_0000;
-        for (n, (row, top)) in self.rows.iter().zip(&self.tops).enumerate() {
-            let (left, top, wide) = (by.0 + ROUND, by.1 + top, w - 2.0 * ROUND);
-            if self.at == Some(n) {
-                c.soft_rect_in(fp::bounds(left, top, wide, ROW), ROW / 2.0 * SCALE, crate::corner::KEY_CURVE, crate::mix(t.card, t.row, seen) | 0xFF00_0000);
+    /// It with its key, everything `down` lower (whole device pixels). The key's sign belongs on top of that.
+    pub fn draw(&self, c: &mut Canvas, f: &Typography, down: i32, t: &Tones) {
+        // (which writing it is)
+        let mut what = std::hash::DefaultHasher::new();
+        (self.at, [t.card, t.row, t.ink], self.rows.iter().map(|r| r.on).collect::<Vec<_>>()).hash(&mut what);
+        self.pour.toned(t.key, t.card).draw(c, [0, down], what.finish(), |c, dx, dy| c.shifted(dy, |c| {
+            let [left, top, wide, _] = self.card();
+            let (dx, dy) = (dx as f32 / SCALE, dy as f32 / SCALE);
+            for (n, (row, at)) in self.rows.iter().zip(&self.tops).enumerate() {
+                let (left, top, wide) = (left + ROUND + dx, top + at + dy, wide - 2.0 * ROUND);
+                if self.at == Some(n) {
+                    c.soft_rect_in(fp::bounds(left, top, wide, ROW), ROW / 2.0 * SCALE, crate::corner::KEY_CURVE, t.row);
+                }
+                let room = wide - 2.0 * IN - if row.on { SIGN + APART } else { 0.0 };
+                f.label(c, WORD, &f.fit(WORD, &row.word, room), left + IN, top + (ROW - WORD.line) / 2.0, t.ink);
+                if row.on {
+                    check(c, left + wide - IN - SIGN, top + (ROW - SIGN) / 2.0, t.ink);
+                }
             }
-            let room = self.card[2] - 2.0 * (ROUND + IN) - if row.on { SIGN + APART } else { 0.0 };
-            f.label(c, WORD, &f.fit(WORD, &row.word, room), left + IN, top + (ROW - WORD.line) / 2.0, ink);
-            if row.on {
-                check(c, left + wide - IN - SIGN, top + (ROW - SIGN) / 2.0, ink);
-            }
-        }
-        c.set_clip(clip);
+        }));
     }
 }
 

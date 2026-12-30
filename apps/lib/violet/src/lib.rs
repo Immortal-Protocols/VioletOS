@@ -35,6 +35,7 @@ pub mod time;
 pub mod top;
 pub mod ui;
 pub mod wifi;
+pub mod voice_hold;
 
 pub use canvas::{mix, rgb, Canvas, Color, Rect};
 pub use compositor::Compositor;

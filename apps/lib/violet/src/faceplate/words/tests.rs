@@ -1,81 +1,31 @@
 use super::*;
 
-/// In the middle: every line that rests stands in the middle of the page, however many of its words are there; a word that comes moves nothing against anything else in its line, the line glides, by a few pixels a picture, and never back; and at rest
-/// it is what a label draws there. From the left nothing of all that is another than it was.
-#[test]
-fn in_the_middle_a_line_glides_and_stands() {
-    let f = Typography::load();
-    let mut w = Words::new(thin(), 312.0).window(9);
-    w.set_middle(true);
-    let all: Vec<&str> = TEXT.split(' ').collect();
-    let (begin, mut ms) = (Instant::now(), 0u64);
-    let place = |w: &Words, n: usize| w.rows[n].x.value;
-    for n in 1..=all.len() {
-        w.say(&f, &all[..n].join(" "), begin + Duration::from_millis(ms));
-        let (row, was) = (w.rows.len() - 1, w.rows.last().map(|r| (r.placed, r.x.value)).unwrap());
-        let mut last = was.1;
-        for i in 0..90 {
-            ms += 16;
-            let moves = w.step(begin + Duration::from_millis(ms));
-            let is = place(&w, row);
-            if was.0 {
-                assert!(is <= last + 1e-3 && last - is < 6.0, "word {n}, picture {i}: from {last} to {is}");
-            }
-            last = is;
-            if !moves {
-                break;
-            }
-            assert!(i < 88, "word {n} never rests");
-        }
-        for r in &w.rows {
-            let (l, wide) = (r.x.value, f.width(thin(), &r.text));
-            assert!((l + wide / 2.0 - 156.0).abs() < 0.3 && (l * SCALE).fract() == 0.0, "word {n}: {l} for {wide}");
-        }
-    }
-    assert!(w.rows.len() >= 3 && w.stirs().is_none());
-    let picture = |draw: &dyn Fn(&mut Canvas)| {
-        let mut cv = Canvas::new(720, 400);
-        cv.fill(cv.bounds(), 0xFF00_0000);
-        draw(&mut cv);
-        cv.px.to_vec()
-    };
-    let labels = |cv: &mut Canvas| w.rows.iter().enumerate().for_each(|(n, r)| f.label(cv, thin(), &r.text, 24.0 + r.x.value, 10.0 + 34.0 * n as f32, 0xFFFF_FFFF));
-    assert!(picture(&|cv| w.draw(cv, &f, 24.0, 10.0, 0xFFFF_FFFF, 1.0)) == picture(&labels));
-    // a word that turns out to be another one goes from where it stood, and the others stay in their line
-    w.say(&f, &TEXT.replace("today", "yesterday"), begin + Duration::from_millis(ms));
-    assert!(w.gone.iter().all(|g| g.off == snap(w.rows[g.row].x.value)) && !w.gone.is_empty());
-    w.set_middle(false);
-    ms += 2000;
-    w.step(begin + Duration::from_millis(ms));
-    assert!(w.rows.iter().all(|r| r.x.value == 0.0 && !r.x.moving()));
-}
-
 fn thin() -> Style {
     Style { mono: false, size: 28.0, line: 34.0, weight: 300, tracking_em: -0.02, uppercase: false }
 }
 const TEXT: &str = "I found three pictures of the beach. Two of them are from last summer, and one is from today.";
 
-struct Run {
-    f: Typography,
-    w: Words,
+pub(super) struct Run {
+    pub f: Typography,
+    pub w: Words,
     begin: Instant,
-    ms: u64,
+    pub ms: u64,
 }
 impl Run {
-    fn new(w: Words) -> Run {
+    pub fn new(w: Words) -> Run {
         Run { f: Typography::load(), w, begin: crate::frame::time(), ms: 0 }
     }
-    fn now(&self) -> Instant {
+    pub fn now(&self) -> Instant {
         self.begin + Duration::from_millis(self.ms)
     }
-    fn go(&mut self, ms: u64) -> bool {
+    pub fn go(&mut self, ms: u64) -> bool {
         self.ms += ms;
         self.w.step(self.now())
     }
-    fn say(&mut self, text: &str) {
+    pub fn say(&mut self, text: &str) {
         self.w.say(&self.f, text, self.now())
     }
-    fn hear(&mut self, sure: &str, unsure: &str) {
+    pub fn hear(&mut self, sure: &str, unsure: &str) {
         self.w.hear(&self.f, sure, unsure, self.now())
     }
     fn page(&self) -> Canvas {

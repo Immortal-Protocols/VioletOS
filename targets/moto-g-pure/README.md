@@ -220,24 +220,36 @@ Every image flashed, all to `boot_b` with `moto-flash` (sparse, saved data kept)
 
 The boot history now tells which loader got how far: the AArch64 loader records 21, 22 and 23 for the 32-bit loader's 1-3 (the supervisor and Storage add 4-6 in both), and a handoff it refuses as 40 + the check that failed (60 + it when the device tree was not in x0), so a 32-bit boot after a failed 64-bit one reports it as `previous_boot_stage`. USB request 0x59 (`moto-debug`: `word_bits`, `entry_el`, `last_fault`, `boot_disk`) says which architecture answered. `make moto64` builds with `targets/moto-g-pure/build64.py --probe-stage N` for the fast-boot-flag probes (1 C entered, 2 handoff checked, 3 history opened, 4 before the kernel). `python3 targets/moto-g-pure/test_boot.py --arch aarch64` (after `make moto` and `make qemu-image`, about 10 s) boots the same loader and supervisor on QEMU's AArch64 kernel with as many cores as the handset image is built for (one by default; QEMU's own image has four, so the script builds a QEMU kernel for the handset's count once, in `build/sel4/qemu-aarch64-1core`), entered at EL2 away from its link address, and checks the entry level, the four supervisor stages, Home on the scanout and Radio's memory IPC through the kernel extension.
 
-### Building an image that fits (December 22, 2026)
+### Building an image that fits
 
-Three limits bound the 64-bit image. Service sizes below are from December 27, 2026 (Rust 1.91.1):
+Run `make moto` with the [stock inputs](../../README.md#handset). The
+64-bit Pure uses a [VLZ1 ramdisk](ramdisk.md) so the base apps, including
+Python, Ladybird, Hypernova and Bitchat, fit below the 16 MiB storage marker.
+The marker applies to the entire Android v2 payload, including the compressed
+kernel, device tree and padding. Keep the ramdisk and Open Runtime together.
 
-| Limit | Default build | With `VIOLET_OPEN_OPT=z` |
+`make moto VIOLET_OPEN_SKIP=bitchat` drops just that app. Bluetooth remains
+in the service catalog and Settings checks for the controller. The independent
+limit on a catalog bank still prevents single-service installs with all 16
+services. See [measurements and verification](ramdisk.md#host-checks).
+
+#### Earlier VGZ1 builds (December 22–29, 2026)
+
+Three limits bounded those images. Service sizes below are from December 29, 2026 (Rust 1.91.1).
+
+| Limit | With `VIOLET_OPEN_OPT=s` | Default build |
 | --- | --- | --- |
-| Open Runtime in memory: 786,432 bytes | 778,240: fits | 638,976: fits |
-| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,634,612: over, single installs are refused | 1,496,684: fits |
+| Open Runtime in memory: 786,432 bytes | 888,832: over, the build stops | 741,376: fits |
+| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,779,672: over | 1,630,152: over, single installs are refused |
 | Compressed apps image, before the storage marker: 16 MiB | over with every app | the same |
 
-`VIOLET_OPEN_OPT=z` serves the same load more slowly: about a quarter fewer round trips in QEMU (`tools/loop_bench.py`), not measured on the phone. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
+The Open Runtime is built for size by default. `VIOLET_OPEN_OPT=s` builds it for speed, for comparing; it no longer fits. The default serves the same load with about 2% more instructions (QEMU counting them, `-icount`, under the load of `tools/loop_bench.py`: 277 round trips a second against 282 on December 28). QEMU's ordinary timings make it look slower than that. On a Moto G Pure (December 29, one run each) this branch at 9564b591 did 3,310 round trips a second against 2,600 for main at 2cd7c1f6, both built for size. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
 
 ```sh
-VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_OPT=z VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto
+VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto
 ```
 
 - `VIOLET_NO_BLUETOOTH=1` leaves the Bluetooth service out of the catalog. The Supervisor accepts the catalog without it, nobody maps Radio's HCI pages, and the Open Runtime answers its apps that Bluetooth is off. It is refused with `VIOLET_RELEASE=1`.
-- `VIOLET_OPEN_OPT=z` builds the Open Runtime for size instead of speed.
 - `VIOLET_OPEN_NO_PYTHON=1` and `VIOLET_OPEN_SKIP` leave the bundled Python and the named apps out of the apps image ([tools/build_initfs.py](../../tools/build_initfs.py)).
 
 Sizes of that build on December 22, 2026: catalog 1,486,276 bytes of 1,507,328; apps image 14,458,427 bytes compressed; `boot.img` 20,844,032 bytes. It was installed and started on an XT2163DL on December 22, 2026.

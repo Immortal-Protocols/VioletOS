@@ -91,6 +91,21 @@ fn present_queued_in_a_previous_focus_interval_is_dropped() {
 }
 
 #[test]
+fn power_switches_require_open_runtime_in_front() {
+    for (key, value) in [(RADIO, 0), (BLUETOOTH_POWER, 0), (BLUETOOTH_POWER, 1)] {
+        let (mut rt, mut w) = start();
+        send(&mut rt, &mut w, OPEN_APPS, EXECUTE, key, value);
+        assert_eq!(w.cell(RADIO_LANE, OPEN_APPS).state, 0);
+        let ticket = rt.clients[OPEN_APPS as usize].jobs[job_slot(key)].ticket;
+        send(&mut rt, &mut w, OPEN_APPS, POLL, 0, ticket);
+        assert_eq!(w.reply_op, DENIED);
+        send(&mut rt, &mut w, LAUNCHER, EXECUTE, OPEN, OPEN_APPS);
+        send(&mut rt, &mut w, OPEN_APPS, EXECUTE, key, value);
+        assert_eq!(w.cell(RADIO_LANE, OPEN_APPS).state, 1);
+    }
+}
+
+#[test]
 fn radio_reply_returns_only_to_its_requester() {
     let (mut rt, mut w) = start();
     send(&mut rt, &mut w, OPEN_APPS, GET, PROFILE, 0);

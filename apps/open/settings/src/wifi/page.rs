@@ -322,7 +322,7 @@ impl App {
         self.pages.lively(&self.sheet(false)).into_iter().chain(self.written().map(|w| self.field.lives(w.0)).unwrap_or_default()).collect()
     }
     /// What is typed on the page in view, and whether it is a secret.
-    fn written(&self) -> Option<(&str, Kind)> {
+    pub(super) fn written(&self) -> Option<(&str, Kind)> {
         match &self.page {
             _ if self.joining.is_some() => None,
             Page::Password { text, show, .. } => Some((text, if *show { Kind::Shown } else { Kind::Secret })),
@@ -375,14 +375,19 @@ impl App {
         if looks {
             self.scan();
         }
-        let written = self.written().is_some_and(|w| self.field.step(w.0, &self.keyboard));
+        // (the keyboard's own time: a key that is held, its menus)
+        let (keys, again) = if self.types() { self.keyboard.tick() } else { Default::default() };
+        let typed = again || !keys.is_empty();
+        self.keyed(keys);
+        let written = self.written().is_some_and(|w| self.field.step(w.0, &self.keyboard)) | typed;
         if self.field.took() {
             self.pages.cancel();
         }
         self.pages.tick(&self.sheet(false)) | written | looks
     }
     pub fn wait(&self) -> Option<Duration> {
-        self.pages.wait().into_iter().chain(self.written().and_then(|_| self.field.due())).min()
+        let keys = self.keyboard.next_tick().filter(|_| self.types()).map(|at| at.saturating_duration_since(Instant::now()));
+        self.pages.wait().into_iter().chain(self.written().and_then(|_| self.field.due())).chain(keys).min()
     }
 
     // ------------------------------------------------------------ a finger

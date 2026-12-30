@@ -268,14 +268,13 @@ pub fn prompt_rect(button: u8) -> [u32; 4] {
 pub fn prompt_hit(x: i32, y: i32) -> Option<u8> {
     [DENY, ALLOW].into_iter().find(|&b| inside(prompt_rect(b), x, y))
 }
-/// Studio's keys (Faceplate os/system.js `allow` and `pairPrompt`): one under the other at the
-/// foot of the card, 4 apart, the one that allows first, 328 x 63 (device px: scale 2). (9 Dec) A
-/// pairing's are the Allow card's own (owner-pair): Pair where Allow is, Cancel where Don't allow.
-/// (24 Dec, the owner: "it has not uniform paddings ... look at Apple") The card stands 8 in from the glass on three sides, as
-/// every window does, and its keys 8 in from the card.
-pub fn studio_rect(button: u8) -> [u32; 4] {
-    let (x, y, h) = (32, 1308, 126);
-    [x, if button == ALLOW { y } else { y + h + 8 }, WIDTH - 2 * x, h]
+/// The keys of the card a question is in on the phone (ask_card.rs): two beside each other at its foot, the one that allows at the right, 136 by 52,
+/// 12 in from its sides and its foot and 8 apart (device px: scale 2). `y`: their first row, which is another one for every question, since the card
+/// is as deep as what stands on it (`Ui::studio_y`). They are drawn at, and judged by, this and nothing else.
+pub const STUDIO_KEY: u32 = 104;
+pub const STUDIO_IN: u32 = 24;
+pub fn studio_rect(button: u8, y: u32) -> [u32; 4] {
+    [if button == ALLOW { 368 } else { 80 }, y, 272, STUDIO_KEY]
 }
 
 // The screenshot confirmation is above the outlying keypad keys and uses
@@ -284,9 +283,9 @@ pub fn snapshot_rect(button: u8) -> [u32; 4] {
     [if button == ALLOW { 80 } else { 380 }, PROMPT_Y + 160, 260, 75]
 }
 
-/// `studio`: the confirmation is Studio's card, its keys where an Allow prompt's are.
-pub fn snapshot_hit(x: i32, y: i32, studio: bool) -> Option<u8> {
-    [DENY, ALLOW].into_iter().find(|&b| inside(if studio { studio_rect(b) } else { snapshot_rect(b) }, x, y))
+/// `studio`: the confirmation is a card as every question's, its keys from that row on.
+pub fn snapshot_hit(x: i32, y: i32, studio: Option<u32>) -> Option<u8> {
+    [DENY, ALLOW].into_iter().find(|&b| inside(studio.map_or(snapshot_rect(b), |top| studio_rect(b, top)), x, y))
 }
 
 // ---- the passcode ----
@@ -955,6 +954,8 @@ pub struct Ui {
     armed: Mode,
     /// Prompts in Studio (the Open Runtime's SYNC: the look's `form`).
     pub studio: bool,
+    /// Where the keys of the card that is up begin (server.rs sets it from what is drawn, before a touch is judged; nothing is up: past the glass).
+    pub studio_y: u32,
 }
 
 /// What the band shows, to redraw it when any of it changes: the overlay,
@@ -967,7 +968,7 @@ pub fn band_key(mode: Mode, pid: u32, path: &[u8], indicators: u32) -> [u32; 4] 
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { pass: Pass::new(), prompt: None, snapshot_prompt: false, answer: None, answer_by: 0, answer_cap: 0, taps: Taps::default(), armed: Mode::App, studio: false }
+        Ui { pass: Pass::new(), prompt: None, snapshot_prompt: false, answer: None, answer_by: 0, answer_cap: 0, taps: Taps::default(), armed: Mode::App, studio: false, studio_y: HEIGHT }
     }
     /// The overlay now up has just been drawn: its buttons arm from `now`.
     /// `held`: a finger is on the glass.
@@ -1037,7 +1038,7 @@ impl Ui {
             Mode::Lock | Mode::Entry if self.pass.keyboard => kb_hit(x, y, mode == Mode::Entry),
             Mode::Lock | Mode::Entry => pad_hit(x, y, mode == Mode::Entry),
             Mode::Prompt => match self.prompt {
-                Some(_) if self.studio => [DENY, ALLOW].into_iter().find(|&b| inside(studio_rect(b), x, y)),
+                Some(_) if self.studio => [DENY, ALLOW].into_iter().find(|&b| inside(studio_rect(b, self.studio_y), x, y)),
                 _ => prompt_hit(x, y),
             },
             Mode::App => return 0,

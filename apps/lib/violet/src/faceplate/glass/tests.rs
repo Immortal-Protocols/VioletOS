@@ -1,5 +1,5 @@
 use super::*;
-use crate::faceplate::dark;
+use crate::faceplate::{dark, loupe::Loupe};
 
 /// A page nobody could draw: every pixel is another colour, the same ones each time.
 fn noise(w: usize, h: usize) -> Canvas {
@@ -17,7 +17,7 @@ fn paper(page: Color) -> Canvas {
     cv
 }
 const AT: At = [37.5, 120.0, 600.0, 208.0];
-const LENS: Lens = Lens { at: [200.0, 60.0, 448.0, 164.0], of: (330.0, 270.0), times: 1.25 };
+const LENS: Loupe = Loupe { at: [200.0, 40.0, 420.0, 188.0], on: (310.0, 114.0), of: (330.0, 270.0), times: 1.27 };
 
 /// The page, and what lies on it, as far as the canvas is clipped to.
 fn lay(under: &mut Under, cv: &mut Canvas, page: &Canvas, black: bool) {
@@ -25,7 +25,7 @@ fn lay(under: &mut Under, cv: &mut Canvas, page: &Canvas, black: bool) {
     cv.copy_rows(page, clip.y0, clip.y1);
     under.keep(cv, looks(AT).union(LENS.looks()));
     if black { body(cv, AT, dark::KEY, dark::EDGE, 1.0) } else { under.smoke(cv, AT, &SMOKE) }
-    under.lens(cv, &LENS, true);
+    LENS.draw(cv, under, true);
 }
 
 /// Any part of a page drawn alone is what it is on the page drawn whole, though something lay all round it already; and nothing round it is touched.
@@ -119,65 +119,6 @@ fn four_cells_at_once_are_the_same_as_one_by_one() {
     assert_eq!((between([0xFF10_2030, 0xFF40_5060], [0xFF70_8090, 0xFFA0_B0C0], 0, 128), between([0xFF10_2030, 0xFF40_5060], [0xFF70_8090, 0xFFA0_B0C0], 128, 0)), (0xFF70_8090, 0xFF40_5060));
 }
 
-/// In its middle a lens shows the place it is meant to, larger by what it says.
-#[test]
-fn a_lens_shows_what_it_stands_for_larger() {
-    let mut page = paper(0xFFFF_FFFF);
-    // two lines on either side of the place, 40 apart
-    page.fill(Rect::new(309, 200, 311, 340), 0xFF00_0000);
-    page.fill(Rect::new(349, 200, 351, 340), 0xFF00_0000);
-    let (mut under, mut cv) = (Under::default(), Canvas::new(720, 400));
-    cv.px.copy_from_slice(&page.px);
-    under.keep(&cv, LENS.looks());
-    under.lens(&mut cv, &LENS, false);
-    let dark: Vec<i32> = (240..410).filter(|x| cv.get(*x, 112) & 255 < 128).collect();
-    let (a, b) = (dark[0], dark[dark.len() - 1]);
-    assert!((a + b + 1 - 648).abs() <= 1 && (b - a - 52).abs() <= 1, "{dark:?}");
-    assert_eq!(cv.get(324, 112) & 255, 255, "between them it is the page");
-}
-
-/// For the eye: GLASS_SHEET=DIR writes five panes over the same words, on a white page and on a black one, as large as they are and enlarged; the first is the one that is used.
-#[test]
-fn five_panes_beside_each_other() {
-    let Ok(dir) = std::env::var("GLASS_SHEET") else { return };
-    let _look = crate::faceplate::look::hold_worn();
-    let f = crate::faceplate::Typography::load();
-    let style = crate::faceplate::Style { mono: false, size: 16.0, line: 24.0, weight: 400, tracking_em: -0.008, uppercase: false };
-    let panes = [
-        PANE,
-        Pane { rim: 14.0, bends: 12.0, veil: 0.0, light: 0.85, shade: 0.07, round: 0.0 },
-        Pane { rim: 16.0, bends: 17.0, veil: 0.40, light: 0.85, shade: 0.10, round: 0.0 },
-        Pane { rim: 12.0, bends: 9.0, veil: 0.0, light: 0.60, shade: 0.05, round: 0.03 },
-        Pane { rim: 14.0, bends: 13.0, veil: 0.30, light: 0.85, shade: 0.10, round: 0.045 },
-    ];
-    let (w, h) = (360, 330);
-    for (name, ground, ink, night) in [("light", 0xFFFF_FFFF, 0xFF00_0000, false), ("dark", 0xFF00_0000, 0xFFFF_FFFF, true)] {
-        let mut sheet = Canvas::new(w * panes.len(), h);
-        for (n, pane) in panes.iter().enumerate() {
-            let mut cv = Canvas::new(720, h);
-            cv.fill(cv.bounds(), ground);
-            for (k, text) in ["Maps was open for two hours", "tenth of your battery. It does", "be open now: the way home", "well-known to you. Until eight"].into_iter().enumerate() {
-                f.label(&mut cv, style, text, 24.0, 40.0 + 24.0 * k as f32, ink);
-            }
-            let film = Rect::new(48, 2 * 88, 2 * 90, 2 * 112);
-            for y in film.y0..film.y1 {
-                blend_slice_w(&mut cv.px[y as usize * 720..][film.x0 as usize..film.x1 as usize], ink, if night { 58 } else { 39 });
-            }
-            let (tall, wide) = (96.0, 256.0);
-            let lens = Lens { at: [180.0 - wide / 2.0, 146.0 - tall, 180.0 + wide / 2.0, 146.0], of: (180.0, 200.0), times: 1.25 };
-            let mut under = Under::default();
-            under.keep(&cv, lens.looks());
-            under.pane(&mut cv, &lens, night, pane);
-            for y in 0..h {
-                sheet.px[y * w * panes.len() + n * w..][..w].copy_from_slice(&cv.px[y * 720..][..w]);
-            }
-        }
-        let mut out = format!("P6 {} {} 255\n", sheet.w, sheet.h).into_bytes();
-        out.extend(sheet.px.iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
-        std::fs::write(format!("{dir}/panes-{name}.ppm"), out).unwrap();
-    }
-}
-
 /// `cargo test --release -p violet how_long_glass_takes -- --ignored --nocapture`. A phone takes 10 to 15 times as long.
 #[test]
 #[ignore = "a measurement, not a check"]
@@ -196,8 +137,8 @@ fn how_long_glass_takes() {
         under.keep(cv, looks(menu));
         under.smoke(cv, menu, &SMOKE);
     });
-    clock("a lens", &mut |under, cv| {
+    clock("the magnifier", &mut |under, cv| {
         under.keep(cv, LENS.looks());
-        under.lens(cv, &LENS, true);
+        LENS.draw(cv, under, true);
     });
 }

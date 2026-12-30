@@ -40,8 +40,15 @@ mod memory {
 mod wire;
 
 mod policy {
-    pub use super::wire::{declared_caps, CAPS, PRIVILEGED, MANIFEST_MAX, envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
+    pub use super::wire::{AccessMode, Action, AppId,declared_caps, CAPS, PRIVILEGED, MANIFEST_MAX, envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
 }
+
+#[path = "../../../system/sentinel/engine.rs"]
+mod capability_engine;
+#[path = "../shield.rs"]
+mod shield;
+#[path = "../loopback.rs"]
+mod loopback;
 
 #[path = "../sort.rs"]
 mod sort;
@@ -928,5 +935,211 @@ fn lazy_program_id_uses_only_verified_file_chunks_and_the_length() {
         assert!(bundle::sealed::program_id(first, f.offset, u32::MAX).is_none());
         bundle::sealed::forget("sample");
         assert!(bundle::sealed::program_id(first, f.offset, f.len).is_none());
+    }
+}
+
+#[test]
+fn support_versions_are_shared_by_slots_and_rollback_selects_the_old_bytes_offline() {
+    let mut medium=HostMedium::new(8192);
+    let image=leaked_cpio(&[("apps",&[],0o040755),("apps/.home",b"",0o100644)]);
+    let mut fs=fs::Fs::new(image);
+    let mut store=appstore::Store::load(&mut fs,&mut medium);
+    let mut pins=Vec::new();
+    for (name,model) in [("vvo111111111",b"first model".as_slice()),("vvo222222222",b"second model".as_slice())] {
+        let raw=bundle::encode_with("run","caps:\n",&[("run",0o755,b"#!/bin/python3\n"),("model",0o644,model)],true).unwrap();
+        let end=bundle::parse_header(&raw).unwrap().metadata_end().unwrap() as usize;
+        pins.push(sha256(&raw[..end]));
+        assert_eq!(store.push_bundle_chunk(&mut fs,&mut medium,name,"Voice",0,&raw,1),Ok(false));
+        store.push_bundle_finish_verified(&mut fs,&mut medium,name,raw.len() as u32,sha256(&raw),1).unwrap();
+    }
+    for (name,pin,wanted) in [("vvo111111111",pins[0],b"first model".as_slice()),("vvo222222222",pins[1],b"second model".as_slice()),("vvo111111111",pins[0],b"first model".as_slice())] {
+        let mut fs=fs::Fs::new(image);
+        let store=appstore::Store::load(&mut fs,&mut medium);
+        store.mount_support(&mut fs,&mut medium,&[("agent-zoey",name,pin,&[])]);
+        let file=fs.bundle_file("/apps/agent-zoey/model").unwrap().clone();
+        assert_eq!(appstore::read_bundle_slice(&mut medium,&file,0,file.len as usize).unwrap(),wanted);
+        assert!(store.bundle_digest("vvo111111111").starts_with("ok "));
+        assert!(store.bundle_digest("vvo222222222").starts_with("ok "));
+    }
+}
+
+
+#[test]
+fn signed_support_aliases_keep_browser_permissions_and_worker_identity() {
+    use capability_engine::decide::{self, Cap, Decision, Grants, Origin, Profile};
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"", 0o100644)]);
+    let mut fs = fs::Fs::new(image);
+    let mut medium = HostMedium::new(8192);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    let mut pins = Vec::new();
+    for (role, package, manifest, entrypoint) in [
+        ("violet-auth", "vau111111111", "caps: net\nserve: apps\nmin-api: 3\n", "bin/ladybird"),
+        ("native-tools", "vnt222222222", "caps:\nmin-api: 2\n", "bin/native-build"),
+    ] {
+        let raw = bundle::encode_with(entrypoint, manifest, &[(entrypoint, 0o755, b"#!/bin/python3\n")], true).unwrap();
+        let end = bundle::parse_header(&raw).unwrap().metadata_end().unwrap() as usize;
+        let pin = sha256(&raw[..end]);
+        pins.push((role, package, pin, &[][..]));
+        store.push_bundle_chunk(&mut fs, &mut medium, package, role, 0, &raw, 1).unwrap();
+        store.push_bundle_finish_verified(&mut fs, &mut medium, package, raw.len() as u32, sha256(&raw), 1).unwrap();
+    }
+    store.mount_support(&mut fs, &mut medium, &pins);
+    for (role, package, _, _) in &pins {
+        let selected = store.entry_for_owner_with(role, &pins).expect("canonical alias must find its selected manifest");
+        assert_eq!(selected.name, *package);
+        let profile = Profile::parse(&selected.manifest, Origin::Installed);
+        let program = if *role == "violet-auth" { "bin/ladybird" } else { "bin/native-build" };
+        let path = format!("/apps/{role}/{program}");
+        assert!(fs.bundle_file(&path).is_some());
+        let owner = shield::owner_of(&path, None, [0; 4]);
+        assert_eq!(owner, *role, "versioned storage must preserve canonical process/data ownership");
+        if *role == "violet-auth" {
+            assert_eq!(decide::ask(&profile, &Grants::default(), &owner, Cap::Net), Decision::Ask);
+            assert!(profile.has(Cap::Net));
+            assert_eq!(loopback::serve_words(&selected.manifest), loopback::SERVE_APPS);
+            assert!(selected.manifest.contains("min-api: 3"));
+            assert!(loopback::auth_browser(&owner, true));
+            assert!(!loopback::auth_browser(package, true));
+        } else {
+            assert_eq!(profile.caps, 0);
+            assert_eq!(decide::ask(&profile, &Grants::default(), &owner, Cap::Net), Decision::Deny);
+            assert_eq!(shield::owner_of("/apps/native-tools/bin/rustc", Some(&owner), [0; 4]), owner);
+            assert!(decide::path_rule(&owner, &profile, "/data/native-tools/build/main.rs", true).is_ok());
+            assert!(decide::path_rule(&owner, &profile, "/data/agent.projects/private", false).is_err());
+        }
+    }
+    assert!(store.entry_for_owner_with("violet-auth", &[]).is_none(), "unpinned alias cannot claim a versioned package's powers");
+    assert!(store.entry_for_owner_with("violet-auth-extra", &pins).is_none());
+    assert!(store.entry_for_owner_with("native", &pins).is_none());
+    let wrong = [("violet-auth", "vau111111111", [0xab; 32], &[][..])];
+    assert!(store.entry_for_owner_with("violet-auth", &wrong).is_none(), "wrong sealed digest must not resolve");
+    assert!(store.entry_for_owner_with("notes", &pins).is_none());
+}
+
+#[test]
+fn support_bundles_survive_restart_without_home_tiles() {
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"notes\tNotes\n", 0o100644)]);
+    let mut fs = fs::Fs::new(image);
+    let mut medium = HostMedium::new(8192);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    let raw = bundle::encode_with("bin/ladybird", "caps: net\n", &[("bin/ladybird", 0o755, b"#!/bin/python3\n")], true).unwrap();
+    for name in ["violet-auth", "vau1234abcde", "vvo1234abcde", "vnt1234abcde", "vsk1234abcde", "vault"] {
+        store.push_bundle_chunk(&mut fs, &mut medium, name, "Browser", 0, &raw, 1).unwrap();
+        store.push_bundle_finish_verified(&mut fs, &mut medium, name, raw.len() as u32, sha256(&raw), 1).unwrap();
+    }
+    let store = appstore::Store::load(&mut fs, &mut medium);
+    let home = titles(&fs);
+    assert!(home.contains("notes") && home.contains("vault"));
+    for name in ["violet-auth", "vau1234abcde", "vvo1234abcde", "vnt1234abcde", "vsk1234abcde"] {
+        assert!(store.has(name) && !home.contains(name));
+    }
+}
+
+#[test]
+fn chunked_bundle_retry_returns_false_for_add_and_update() {
+    let mut medium = HostMedium::new(2048);
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("tmp", &[], 0o040777)]);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+
+    let raw = bundle::encode_with(
+        "bin/app",
+        "data: count\n",
+        &[("bin/app", 0o755, b"#!/bin/python3\nprint(1)\n".as_slice())],
+        true,
+    )
+    .expect("chunked bundle");
+    let digest: String = sha256(&raw).iter().map(|b| format!("{b:02x}")).collect();
+    let stage = format!("/tmp/get-{digest}");
+
+    *fs.writable(&stage, true, true, 1).unwrap() = raw.clone();
+    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 1), Ok(true));
+    let first_sector = store.twin_bundle("counter", &fs).unwrap().first_sector;
+    let first_gen = medium.sealed_gen;
+
+    *fs.writable(&stage, true, true, 2).unwrap() = raw.clone();
+    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 2), Ok(false));
+    assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 3), Ok(false));
+    assert_eq!(store.twin_bundle("counter", &fs).unwrap().first_sector, first_sector);
+    assert_eq!(medium.sealed_gen, first_gen);
+
+    let updated = bundle::encode_with(
+        "bin/app",
+        "data: count\n",
+        &[("bin/app", 0o755, b"#!/bin/python3\nprint(2)\n".as_slice())],
+        true,
+    )
+    .expect("updated chunked bundle");
+    let updated_digest: String = sha256(&updated).iter().map(|b| format!("{b:02x}")).collect();
+    let updated_stage = format!("/tmp/get-{updated_digest}");
+    *fs.writable(&updated_stage, true, true, 4).unwrap() = updated;
+    assert_eq!(
+        store.add_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, 4),
+        Err("remove existing version first")
+    );
+    assert_eq!(
+        store.update_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, 5),
+        Ok(true)
+    );
+}
+
+#[test]
+fn chunked_bundle_update_repairs_corrupted_payload_and_preserves_app_data() {
+    let big_asset = vec![0x5cu8; 80_000];
+    let raw = bundle::encode_with(
+        "bin/app",
+        "data: counter\n",
+        &[("bin/app", 0o755, b"#!/bin/python3\nprint(1)\n".as_slice()), ("assets/blob.bin", 0o644, big_asset.as_slice())],
+        true,
+    )
+    .expect("chunked bundle");
+    let raw_hash = sha256(&raw);
+    let digest: String = raw_hash.iter().map(|b| format!("{b:02x}")).collect();
+    let stage = format!("/tmp/get-{digest}");
+    let payload_start = bundle::parse_header(&raw).unwrap().payload_start().unwrap();
+
+    for streamed in [false, true] {
+        let mut medium = HostMedium::new(8192);
+        let image = leaked_cpio(&[("apps", &[], 0o040755), ("data", &[], 0o040755), ("tmp", &[], 0o040777)]);
+        let mut fs = fs::Fs::new(image);
+        let mut store = appstore::Store::load(&mut fs, &mut medium);
+        *fs.writable("/data/counter", true, true, 1).unwrap() = b"saved-state".to_vec();
+
+        if streamed {
+            for (off, part) in raw.chunks(65536).enumerate() {
+                assert_eq!(store.push_bundle_chunk(&mut fs, &mut medium, "counter", "Counter", (off * 65536) as u32, part, 1), Ok(false));
+            }
+            assert_eq!(store.push_bundle_finish_verified(&mut fs, &mut medium, "counter", raw.len() as u32, raw_hash, 1), Ok(()));
+        } else {
+            *fs.writable(&stage, true, true, 1).unwrap() = raw.clone();
+            assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 1), Ok(true));
+        }
+
+        let gen_before = medium.sealed_gen;
+        *fs.writable(&stage, true, true, 2).unwrap() = raw.clone();
+        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 2), Ok(false));
+        assert_eq!(medium.sealed_gen, gen_before);
+
+        let backing = store.twin_bundle("counter", &fs).unwrap();
+        let payload_sector = backing.first_sector as usize + (payload_start as usize / 512);
+        medium.sectors[payload_sector + 128][0] ^= 0xff;
+        assert!(appstore::Store::read_bundle_archive_slice(&mut medium, backing.first_sector, backing.len, u64::from(payload_start) + 65536, 4096).is_none());
+
+        *fs.writable(&stage, true, true, 3).unwrap() = raw.clone();
+        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 3), Ok(true));
+        assert_ne!(medium.sealed_gen, gen_before);
+        assert_eq!(fs.contents("/data/counter"), Some(b"saved-state".as_slice()));
+
+        let mut fs2 = fs::Fs::new(image);
+        let store2 = appstore::Store::load(&mut fs2, &mut medium);
+        let b2 = store2.twin_bundle("counter", &fs2).unwrap();
+        let mut restored = Vec::with_capacity(raw.len());
+        let mut pos = 0u64;
+        while (pos as usize) < raw.len() {
+            let piece = appstore::Store::read_bundle_archive_slice(&mut medium, b2.first_sector, b2.len, pos, 64 * 1024).unwrap();
+            restored.extend_from_slice(&piece);
+            pos += piece.len() as u64;
+        }
+        assert_eq!(restored, raw);
     }
 }

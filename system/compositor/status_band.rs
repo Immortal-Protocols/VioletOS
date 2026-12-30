@@ -492,21 +492,10 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
     let adapt = |ink| warmed(if studio && ink == colors::INK_1 { STUDIO_INK } else { ink });
     let ink = adapt(palette.right);
     let (minute, timed) = ((status & MINUTE).min(1439), status & (1 << 31) != 0 && !voice.active);
-    let share_time = share_is_the_time(status, voice.active) && indicators & 4 != 0;
     if voice.active {
         voice_corners::paint(p, voice, ink, palette.left, palette.accent);
     } else if timed {
-        if share_time {
-            let (x0, x1) = share_lamp(status, false);
-            let (y, h) = ((MIDDLE - 15) as f32, 30.0);
-            for py in LINE_ROWS.0..LINE_ROWS.1 {
-                for px in x0..x1 {
-                    let c = round_cover(x0 as f32, y, (x1 - x0) as f32, h, h / 2.0, h / 2.0, px as f32 + 0.5, py as f32 + 0.5);
-                    over(p, px as i32, py as i32, SCREEN_SHARE_PILL, c);
-                }
-            }
-        }
-        time(p, minute, if share_time { 0xffff_ffff } else { adapt(palette.left) });
+        time(p, minute, adapt(palette.left));
         let at = signs(status);
         if let Some(x) = at.wifi {
             glyph_over(p, WIFI_AT, WIFI_W, WIFI_H, x, MIDDLE - 12, ink, 256);
@@ -528,25 +517,29 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
     // Agent's own mic lamp, and only while that edge is actually drawn.
     let mic_glow = voice.active && voice.style == VoiceStyle::Glow
         && voice.agent_mic_only && !voice.muted && !voice.connecting;
-    // (on the phone right behind the time: the top edge says something in the middle)
-    let first = if cfg!(band_over_app) && timed { if share_time { share_lamp(status, false).1 + 8 } else { time_end(minute) + 10 } } else { 184 };
-    let next = if first == 184 { 20 } else { 18 };
-    for (bit, x) in [(1, first), (2, first + next)] {
-        if indicators & bit != 0 && !(bit == 1 && mic_glow) {
-            // The agent's glow can be the same orange as a privacy lamp.
-            // Leave a contrasting rim even at full output on a dark app.
-            if voice.active && voice.style == VoiceStyle::Glow {
-                let rim = if luma(palette.accent) > 100 { colors::INK_1 } else { LIGHT_INK };
-                disc(p, x as f32 + 6., 32. + LOWER as f32, 9., rim, 1.);
-            }
-            for dy in 0..12u32 {
-                let inset = [4, 2, 1, 1, 0, 0, 0, 0, 1, 1, 2, 4][dy as usize];
-                p.rect(x + inset, 26 + LOWER + dy, 12 - 2 * inset, 1, palette.accent);
-            }
-        }
+    // The agent's glow can be the same orange as a privacy lamp.
+    // Leave a contrasting rim even at full output on a dark app.
+    let rim = (voice.active && voice.style == VoiceStyle::Glow).then(|| if luma(palette.accent) > 100 { colors::INK_1 } else { LIGHT_INK });
+    lamp_dots(p, if mic_glow { indicators & !1 } else { indicators }, palette.accent, rim);
+    screen_share_lamp(p, indicators);
+}
+
+/// The lamps of the microphone and the camera, left of the middle. Not on the phone: there one white point says it for them and for the screen (ask_card.rs `point`), and nothing at the top is orange or red.
+fn lamp_dots(p: &mut Pen<impl Hardware>, indicators: u32, accent: u32, rim: Option<u32>) {
+    if cfg!(band_over_app) {
+        return;
     }
-    if !share_time {
-        screen_share_lamp(p, indicators);
+    for (bit, x) in [(1, 184), (2, 204)] {
+        if indicators & bit == 0 {
+            continue;
+        }
+        if let Some(rim) = rim {
+            disc(p, x as f32 + 6., 32. + LOWER as f32, 9., rim, 1.);
+        }
+        for dy in 0..12u32 {
+            let inset = [4, 2, 1, 1, 0, 0, 0, 0, 1, 1, 2, 4][dy as usize];
+            p.rect(x + inset, 26 + LOWER + dy, 12 - 2 * inset, 1, accent);
+        }
     }
 }
 
@@ -584,43 +577,35 @@ fn signs(status: u32) -> Signs {
     at
 }
 
-/// From where to where the band prints, left (the time and the lamps behind it) and right (the signal, Wi-Fi, the charge);
+/// From where to where the band prints, left (the time) and right (the signal, Wi-Fi, the charge);
 /// nothing where it ends before it begins.
-pub fn stands(status: u32, indicators: u32) -> [(u32, u32); 2] {
+pub fn stands(status: u32) -> [(u32, u32); 2] {
     if status & (1 << 31) == 0 {
         return [(0, 0); 2];
     }
-    let shared = indicators & 4 != 0;
-    let (x0, x1) = if shared { share_lamp(status, false) } else { (INSET, time_end((status & MINUTE).min(1439))) };
-    let lamps = match indicators & 3 {
-        0 => 0,
-        1 => 12,
-        _ => 30,
-    };
+    let (x0, x1) = (INSET, time_end((status & MINUTE).min(1439)));
     let from = signs(status).from;
-    [(x0, x1 + if lamps > 0 { lamps + if shared { 8 } else { 10 } } else { 0 }), (from, if from < W { W - INSET + 2 } else { 0 })]
+    [(x0, x1), (from, if from < W { W - INSET + 2 } else { 0 })]
 }
 
-/// While somebody sees the screen the time stands on a red pill (on the phone, and there is a time): one touch on it ends
-/// that. Beside the camera there is no room for a lamp of its own, the phone's top edge says something there.
-fn share_is_the_time(status: u32, voice: bool) -> bool {
-    cfg!(band_over_app) && status & (1 << 31) != 0 && !voice
-}
-/// From where to where that lamp is.
-pub fn share_lamp(status: u32, voice: bool) -> (u32, u32) {
-    if share_is_the_time(status, voice) { (INSET - 14, time_end((status & MINUTE).min(1439)) + 14) } else { (SCREEN_SHARE_X0, SCREEN_SHARE_X1) }
+/// Where a touch ends that somebody sees the screen, from which column to which: on the phone at the small white point beside the camera, which says that they do
+/// (ask_card.rs `point`: the server lays it over all that is drawn there); elsewhere on the lamp. Nothing at the top is red (28 December).
+pub fn share_lamp() -> (u32, u32) {
+    #[cfg(band_over_app)]
+    return (super::POINT.0 - 18, super::POINT.0 + 18);
+    #[cfg(not(band_over_app))]
+    (SCREEN_SHARE_X0, SCREEN_SHARE_X1)
 }
 
-/// Trusted screen-share pill in the top band (bit 2 of indicators, set by Display alone).
+/// Trusted screen-share lamp in the top band (bit 2 of indicators, set by Display alone), where there is no such point.
 /// Positioned in the left ear (`x = 224..284`, clear of the centered camera cutout)
 /// so the user always sees when an app screen share is active and can tap it to revoke.
 pub const SCREEN_SHARE_X0: u32 = 220;
 pub const SCREEN_SHARE_X1: u32 = 288;
-/// (on the phone the time stands on it in white)
-pub const SCREEN_SHARE_PILL: u32 = if cfg!(band_over_app) { 0xffe0_3a3f } else { 0xffff_5a5f };
+pub const SCREEN_SHARE_PILL: u32 = 0xffff_ffff;
 
 pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
-    if indicators & 4 == 0 {
+    if indicators & 4 == 0 || cfg!(band_over_app) {
         return;
     }
     for dy in 0..24u32 {
@@ -752,7 +737,7 @@ fn round_box(p: &mut Pen<impl Hardware>, x: f32, y: f32, w: f32, h: f32, r: f32,
     }
 }
 
-fn disc(p: &mut Pen<impl Hardware>, cx: f32, cy: f32, r: f32, color: u32, alpha: f32) {
+pub(super) fn disc(p: &mut Pen<impl Hardware>, cx: f32, cy: f32, r: f32, color: u32, alpha: f32) {
     for py in (cy - r - 1.0) as i32..=(cy + r + 1.0) as i32 {
         for px in (cx - r - 1.0) as i32..=(cx + r + 1.0) as i32 {
             let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
@@ -1432,6 +1417,11 @@ pub fn dots_box(d: &droplet::Droplet) -> Option<(u32, u32, u32, u32)> {
     if !d.visible() || d.alpha() <= 0.0 {
         return None;
     }
+    // The guide is ink inside the drop too. Repaint its interior even
+    // when only the dots or the voice action change.
+    if d.guide != 0 {
+        return Some(d.bounds());
+    }
     let mut b = (W, super::H, 0, 0);
     d.dots(|cx, cy, r| {
         b = (
@@ -1456,6 +1446,59 @@ mod night_light {
         assert_eq!(super::in_light(0xff80_8080, warm), 0xff80_5023);
         for ink in [0xffff_ffff, 0xff17_1717, 0x8012_3456] {
             assert_eq!(super::in_light(ink, 0x00ff_ffff), ink);
+        }
+    }
+}
+
+const TIP_TEXT: &[u8] = include_bytes!("lock-tip.alpha");
+
+pub fn tip_moving(ns: u64, reduced: bool) -> bool {
+    !reduced && (ns < 360_000_000 || (3_700_000_000..4_000_000_000).contains(&ns))
+}
+
+/// Low byte opens the drop. Bit 8 selects the action of the next single press.
+pub fn tip_frame(ns: u64, reduced: bool, active: bool) -> u16 {
+    if ns >= 4_000_000_000 { return 0; }
+    let ms = ns as f32 / 1_000_000.;
+    let t = if reduced { 1. } else { (ms / 360.).min((4000. - ms) / 300.).min(1.) };
+    let open = (255. * t * t * (3. - 2. * t)) as u16;
+    if open == 0 { 0 } else { open | ((active as u16) << 8) }
+}
+
+/// Print both actions in the agent's liquid. Without an overlay the same
+/// words use the separate system band, leaving privacy lamps priority.
+pub fn lock_tip(p: &mut Pen<impl Hardware>, frame: u16, top: Option<bool>) {
+    let open = frame as u8 as u32;
+    if open == 0 { return; }
+    if top.is_none() {
+        p.rect(0, 0, W, BAND_H, 0xff000000);
+    }
+    let alpha = if top.is_some() { open.saturating_sub(230) * 255 / 25 } else { open };
+    if alpha == 0 { return; }
+    let y0 = match top {
+        Some(true) => 92,
+        Some(false) => (droplet::KEY_Y * 2.) as u32 - 36,
+        None => 0,
+    };
+    let mut at = 0;
+    for i in 0..3 {
+        let w = u16::from_le_bytes([TIP_TEXT[at], TIP_TEXT[at + 1]]) as u32;
+        at += 2;
+        let mask = &TIP_TEXT[at..at + (w * 18) as usize];
+        at += mask.len();
+        if i != 2 && i != frame >> 8 { continue; }
+        let x0 = if top == Some(false) { W - 352 } else { (W - w) / 2 };
+        let y = y0 + if i == 2 { 36 } else { 0 };
+        let ink = if i == 2 { 0xffffffff } else { 0xffbdbdbd };
+        for row in y.max(p.clip.y0)..(y + 36).min(p.clip.y1) {
+            let Some((start, pixels)) = p.span(row, x0, x0 + w) else { continue };
+            let first = ((row - y) * w + start - x0) as usize;
+            for (k, px) in pixels.iter_mut().enumerate() {
+                let n = first + k;
+                let byte = mask[n / 2];
+                let a = if n % 2 == 0 { byte >> 4 } else { byte & 15 };
+                *px = source_over(*px, ink, a as u32 * alpha / 15);
+            }
         }
     }
 }

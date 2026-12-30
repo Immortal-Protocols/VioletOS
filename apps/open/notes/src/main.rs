@@ -349,7 +349,7 @@ struct Down {
 /// Where a pane is going.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Way {
-    /// A note was opened: it arrives, and then the keyboard comes.
+    /// A note was opened: it arrives.
     In,
     /// It was drawn back a little and let go: it returns to its place.
     Back,
@@ -1173,7 +1173,7 @@ impl Notes {
 
     // ------------------------------------------------------------ moving between the two
 
-    /// Open a note: it arrives from the right; the keyboard comes once it is there.
+    /// Open a note: it arrives from the right. One that is there to be written in has its keyboard with it, standing on the page as it does when that goes again. (It rose once the page was there, ten pictures later: the audit of 28 December.)
     fn open(&mut self, i: usize) {
         let (made, n) = (self.book.notes[i].0, self.book.notes.len());
         self.takes_leave();
@@ -1185,14 +1185,25 @@ impl Notes {
         self.text_scroll = 0.0;
         self.body.clear();
         self.keys = keyboard("return");
+        if self.writes(i) {
+            (self.typing, self.kb_on) = (true, true);
+            self.keys.stand();
+            // (with the words over it that a beginning has: the first turn wakes them, the next one says them)
+            self.keys.sees("", None);
+            (0..2).for_each(|_| _ = self.keys.tick());
+        }
         self.relay();
         let mut shot = self.spare.take().unwrap_or_else(|| Canvas::new(violet::W, violet::H));
-        self.shot_into(&mut shot, i, false);
+        self.shot_into(&mut shot, i, self.typing);
         let mut at = Glide::at(W);
         at.to(0.0, true, 0.0, violet::frame::time());
         self.pane = Some(Pane { shot, at, way: Way::In });
     }
 
+    /// Whether note `i` is opened to be written in: a new one. (In the looks before Studio every one is.)
+    fn writes(&self, i: usize) -> bool {
+        self.book.notes[i].2.is_empty() || !studio_on()
+    }
     fn write_new(&mut self) {
         let now = violet::time::now_utc();
         self.book.notes.push((now, now, String::new()));
@@ -1289,9 +1300,10 @@ impl Notes {
             if let Some(pane) = self.pane.take() {
                 self.spare = Some(pane.shot);
             }
-            // (a new one is there to be written in: the keyboard comes up)
-            if way == Way::In && matches!(self.page, Page::Edit(i) if self.book.notes[i].2.is_empty() || !studio_on()) {
-                self.typing = true;
+            // (its keyboard has come with it: now it is the glass's)
+            if way == Way::In && self.typing {
+                self.find.awake(false);
+                self.body.awake(true);
                 self.follow();
             }
             if let (Way::Out, Some(made)) = (way, self.binned.take()) {
@@ -1791,7 +1803,7 @@ fn main() {
                         notes.scroll = notes.scroll.min(notes.most_scroll());
                         notes.text_scroll = notes.text_scroll.min(notes.most_text_scroll());
                         if let (Some(_), Page::Edit(i)) = (notes.pane.as_ref(), notes.page) {
-                            let shot = notes.shot(i, false);
+                            let shot = notes.shot(i, notes.typing);
                             if let Some(pane) = notes.pane.as_mut() {
                                 pane.shot = shot;
                             }
@@ -1858,6 +1870,7 @@ mod live_appearance;
 
 #[cfg(test)]
 mod tests {
+    mod comes;
     use super::*;
     use std::sync::{Mutex, MutexGuard};
     use violet::faceplate::look::{settings_from, wear};
@@ -1954,7 +1967,12 @@ mod tests {
 
     #[test]
     fn home_opens_the_requested_note_once_on_launch_and_again_while_warm() {
-        let _look = dressed(&[]);
+        for studio in [false, true] {
+            let _look = if studio { dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]) } else { dressed(&[]) };
+            home_opens_the_requested_note();
+        }
+    }
+    fn home_opens_the_requested_note() {
         let mut notes = fresh("selection");
         notes.book.notes.push((1, 1, "Radio\nanother body".into()));
         notes.save();
@@ -1963,9 +1981,9 @@ mod tests {
         fs::write(&request, b"[1,3]").unwrap();
         cold.open_requested(&request);
         assert_eq!(cold.page, Page::Edit(3));
-        // (where one writes in it is at its end; here a note opens to be read, and the keyboard comes with a touch)
+        // (where one writes in it is at its end; in Studio a note opens to be read, and the keyboard comes with a touch)
         assert_eq!(cold.body.before(&cold.book.notes[3].2), "Radio\nanother body");
-        assert!(!cold.typing);
+        assert_eq!(cold.typing, !studio_on());
         assert!(!request.exists());
         cold.write_new();
         cold.open_requested(&request);
@@ -2343,7 +2361,7 @@ mod tests {
     #[test]
     fn what_the_os_store_shows_of_the_keyboard() {
         let Ok(dir) = std::env::var("NOTES_STORE") else { return };
-        for keys in ["own", "round", "close", "open", "black"] {
+        for keys in ["own", "round", "open", "black"] {
             let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("keyboard", keys)]);
             let mut notes = fresh(keys);
             let mut cv = Canvas::new(violet::W, violet::H);
@@ -2431,6 +2449,52 @@ mod tests {
         notes.touch(device::TOUCH_UP, fp::px(330.0), fp::px(300.0 + keyboard::BELOW));
         alone(&mut notes, &mut cv, 600);
         assert!(!notes.keys.reaches_over() && notes.book.notes[0].2 == text, "and it goes, and nothing was written");
+    }
+
+    /// (Seen on the phone, 28 December: the letters go, and the caret does not move however far the finger goes.) The loop, with a finger that comes in between: it stays on the space bar, goes to the left and lifts. In every picture the caret has gone as far as the
+    /// finger had, a magnifier stands over it, nothing is typed, and it is drawn without anybody else waking the loop.
+    #[test]
+    fn a_held_space_bar_leads_the_caret_in_the_loop() {
+        let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]);
+        let mut notes = fresh("leads");
+        let mut cv = Canvas::new(violet::W, violet::H);
+        notes.book.notes[0].2 = "The pump behind the school works again.".into();
+        notes.open(0);
+        goes(&mut notes, &mut cv, 1300);
+        notes.body.at_end();
+        notes.typing = true;
+        goes(&mut notes, &mut cv, 900);
+        // one pass of the loop; how many pictures it made
+        let mut pass = |notes: &mut Fresh, touch: Option<(u16, f32, f32)>| {
+            let mut dirty = false;
+            match touch {
+                Some((kind, x, y)) => { notes.stamp += 16_000; dirty |= notes.touch(kind, fp::px(x), fp::px(y)) }
+                None => { std::thread::sleep(notes.wait().unwrap_or(Duration::from_millis(16)).min(Duration::from_millis(16))); dirty |= notes.keys_turn() }
+            }
+            if !dirty && notes.wait() != Some(Duration::ZERO) {
+                return 0;
+            }
+            std::thread::sleep(violet::frame::due());
+            if notes.step() | dirty { notes.draw(&mut cv); return 1 }
+            0
+        };
+        let (space, text) = ((180.0, keyboard::TOP as f32 / fp::SCALE + 46.5 + 3.0 * 48.5 + 19.0), notes.book.notes[0].2.clone());
+        pass(&mut notes, Some((device::TOUCH_DOWN, space.0, space.1)));
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(600) { pass(&mut notes, None); }
+        let at = |notes: &Fresh| notes.body.at(&notes.book.notes[0].2);
+        assert_eq!(at(&notes), text.len());
+        let mut pictures = 0;
+        for n in 1..=20 {
+            pictures += pass(&mut notes, Some((device::TOUCH_MOVE, space.0 - 3.0 * n as f32, space.1)));
+        }
+        assert!(pictures >= 18, "every step of the finger is seen: {pictures}");
+        assert!(at(&notes) + 5 <= text.len(), "and the caret went: {} of {}", at(&notes), text.len());
+        let there = at(&notes);
+        pass(&mut notes, Some((device::TOUCH_UP, space.0 - 60.0, space.1)));
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(500) { pass(&mut notes, None); }
+        assert_eq!((at(&notes), &notes.book.notes[0].2), (there, &text), "it stays there, and nothing was written");
     }
 
     /// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). What is written makes room for the keyboard on its movement: in every picture of

@@ -454,6 +454,30 @@ pub fn screen_share_target_allowed(owner: &str, image: bool, privileged_caps: bo
     !(image && privileged_caps)
 }
 
+/// Phone-voice controls are owned by the existing system surfaces. Generic
+/// foreground applications may share ordinary preferences but cannot start
+/// microphone turns or claim the voice backend. The authorized USB path
+/// calls write_setting directly after its existing access check.
+pub fn phone_voice_setting_allowed(owner: &str, key: &str, value: &str, covered: bool) -> bool {
+    if !matches!(key, "agent.hold" | "agent.voice") { return true; }
+    (if key == "agent.voice" { owner == "/apps/agent" } else { matches!(owner, "/apps/home" | "/apps/agent" | "/apps/topedge") })
+        && phone_voice_value_allowed(key, value, covered)
+}
+pub fn phone_voice_value_allowed(key: &str, value: &str, covered: bool) -> bool {
+    match key {
+        "agent.voice" => matches!(value, "ptt" | "phone-live" | "live" | "text"),
+        "agent.hold" if value == "-" => true,
+        "agent.hold" => value.split_once(':').is_some_and(|(owner, action)| {
+            !owner.is_empty() && match action {
+                "down" => !covered,
+                "send" | "cancel" => true,
+                _ => false,
+            }
+        }),
+        _ => true,
+    }
+}
+
 /// Unpair is authorized as a command from Settings, never a general setting.
 pub fn agent_command_setting_allowed(value: &str) -> bool {
     !value.split_once(':').is_some_and(|(_, verb)| verb == "unpair")
@@ -501,8 +525,9 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // The top edge: only it says how it stands and hears what happens; only the phone's own
         // applications say something there themselves (any other notifies).
         // (the search in what is pulled down there is Home's own: over whatever is in front)
+        ("radios", _) => return if c.edge && !c.usb && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
         ("home", Some("search")) if c.edge => SYSTEM | NOT_LOCKED | NOT_COVERED,
-        ("top", Some("take" | "tell" | "ground" | "gives")) => return if c.edge { Ok(()) } else { Err("error not allowed\n") },
+        ("top", Some("take" | "tell" | "ground" | "gives" | "calls")) => return if c.edge { Ok(()) } else { Err("error not allowed\n") },
         // What an application plays, under its own name and sign, and what was answered to it: anyone's to say of itself.
         ("top", Some("playing" | "live" | "answers")) => return Ok(()),
         // That something was copied: one word of the phone's own, from whichever application is on screen (topedge.rs; no text comes along).

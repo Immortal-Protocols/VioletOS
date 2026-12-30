@@ -137,6 +137,9 @@ pub const RADIO_PENDING: u32 = 0x40e0;
 /// Private continuation cancellation and worker-only provenance on a join request.
 pub const RADIO_CANCEL: u32 = 0x40e1;
 pub const RADIO_AUTO_JOIN: u32 = 0x40e2;
+/// Disable Bluetooth (0) or allow it (1). A demand-powered controller can
+/// still sleep while allowed.
+pub const BLUETOOTH_POWER: u32 = 0x40e3;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
 
@@ -343,6 +346,10 @@ pub const PROFILE_SWITCH: u32 = 1 << 8;
 /// it is in: the Open Runtime gives them to Settings alone
 /// (runtime/open/wifi.rs).
 pub const PROFILE_LINK: u32 = 1 << 9;
+/// A demand-powered controller reports exactly one policy bit even when
+/// Wi-Fi is off. HCI reports whether the controller is currently awake.
+pub const PROFILE_BT_AUTO: u32 = 1 << 10;
+pub const PROFILE_BT_OFF: u32 = 1 << 11;
 /// `Link::mode[0]` for a link without 802.11n: 802.11a in the 5 GHz band, 802.11b/g in 2.4 GHz.
 pub const LINK_LEGACY: u8 = 1;
 /// PROFILE_LINK's fields.
@@ -590,6 +597,10 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// Edge (0), Bars, Wave, Gauge, Lamp, Glow. Bit 6 reduces motion, bit 7 indicates connecting.
 /// data[31] bit 7 selects the three-row Edge ramp.
 pub const SCREEN_SYNC: u32 = 0x5c01;
+/// From this byte of its answer on: how the last movement of a question, the lock or the pad went (0 pictures: none ended since the last SYNC): pictures and how many
+/// came over 20 ms after the one before, a byte each; then all of it in ms, and in tenths of a ms the average and the longest time between two, and how long Display
+/// was at work for one, on average and at the most: two bytes each.
+pub const SYNC_MOVED: usize = 20;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
 /// Runtime's two; the Moto G Play 2024 has a third, 2), of which rows changed: value x0 | y0 << 16, arg x1 | y1
 /// << 16. Reply arg: what the composition took, in microseconds. DENIED:
@@ -903,3 +914,5 @@ pub const AGENT_OWN_WAY: u8 = 8;
 pub const AGENT_AT_SIDE: u8 = 16;
 /// (the same byte) A finger that comes in from the right edge is the app's (Settings, Agent: "Swipe from the right edge" is off).
 pub const SIDE_APPS: u8 = 32;
+/// SCREEN_SYNC tail[4]: show the double-press tip while the app is visible.
+pub const LOCK_TIP: u8 = 64;

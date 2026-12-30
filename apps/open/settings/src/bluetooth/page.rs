@@ -18,6 +18,7 @@ pub(super) enum Act {
     Output,
     AskForget(String, bool),
     WifiOn,
+    Retry,
 }
 
 /// Between two looks around (each is 12 seconds long).
@@ -45,7 +46,11 @@ impl App {
             return match (m.down, self.dev.is_some()) {
                 (true, _) => vec![Piece::Row(Row::new("Wi-Fi is off").end(End::Pill("Turn on")).act(Act::WifiOn)), note("Bluetooth is on while Wi-Fi is on.")],
                 (_, true) => vec![Piece::Row(Row::new("Bluetooth starts").end(End::Going))],
-                _ => vec![note("This phone has no Bluetooth yet.")],
+                // The host returns EBUSY until it can read the bond store,
+                // or if all its client slots are occupied. Retry only on tap.
+                _ if m.open_error == Some(io::ErrorKind::ResourceBusy) =>
+                    vec![Piece::Row(Row::new("Bluetooth is busy").end(End::Pill("Retry")).act(Act::Retry))],
+                _ => vec![note("Bluetooth is not available.")],
             };
         }
         let mut out = Vec::new();
@@ -171,6 +176,7 @@ impl App {
             Did::Act(Act::Disconnect) => self.say("audio disconnect"),
             Did::Act(Act::Output) => self.show_output(),
             Did::Act(Act::WifiOn) => self.wants = Some(Action::Online),
+            Did::Act(Act::Retry) => self.enter(),
             Did::Act(Act::Pair(..)) | Did::Slid(..) | Did::Rests(..) | Did::Hours(..) => {}
         }
     }
@@ -211,6 +217,17 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(12));
         }
+    }
+
+    #[test]
+    fn a_busy_host_can_be_retried_without_claiming_the_driver_is_missing() {
+        let mut app = App::new();
+        app.enter_with(Err(io::ErrorKind::ResourceBusy.into()));
+        assert!(matches!(app.pieces().as_slice(), [Piece::Row(row)]
+            if row.name == "Bluetooth is busy" && row.act == Some(Act::Retry)));
+        app.enter_with(Err(io::ErrorKind::PermissionDenied.into()));
+        assert!(matches!(app.pieces().as_slice(), [Piece::Note(message)]
+            if message == "Bluetooth is not available."));
     }
 
     #[test]

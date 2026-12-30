@@ -125,8 +125,9 @@ impl Her {
         }
         self.seen.step(dt, if self.seen.target > 0.0 { &COMES } else { &LEAVES }, 0.004);
     }
-    /// All of it, on black, its middle in the middle of the picture and as far from that as `[right, down]` says (a part of a device pixel). `there`: how much of all of it there is.
-    pub fn draw(&self, cv: &mut Canvas, [right, down]: [f32; 2], there: f32, now: f64) {
+    /// All of it, on black, its middle in the middle of the picture and as far from that as `[right, down]` says (a part of a device pixel). `there`: how much of all of it there is, and `size`: how large it is by now (it goes with the black: carried.rs).
+    pub fn draw(&self, cv: &mut Canvas, [right, down]: [f32; 2], (there, size): (f32, f32), now: f64) {
+        let [ring, made_box, flower] = [RING, MADE, FLOWER].map(|v| v * size);
         let room: Rect = cv.bounds();
         cv.fill(room, BLACK);
         let there = there * self.seen.value.clamp(0.0, 1.0);
@@ -137,13 +138,13 @@ impl Her {
         if made < 0.995 {
             // (towards a flower its dots fall into the seed, at the foot of that; from one it is there as that gets pale)
             if towards && self.blooms() {
-                self.ring.draw_falling(cv, (cx, cy), RING, WHITE, there, made::flower_begins(FLOWER), smoothstep(0.0, 0.72, made));
+                self.ring.draw_falling(cv, (cx, cy), ring, WHITE, there, made::flower_begins(flower), smoothstep(0.0, 0.72, made));
             } else {
-                self.ring.draw_faint(cv, cx, cy, RING, WHITE, there * (1.0 - smoothstep(0.0, 0.72, made)));
+                self.ring.draw_faint(cv, cx, cy, ring, WHITE, there * (1.0 - smoothstep(0.0, 0.72, made)));
             }
         }
         if made > 0.005 {
-            let (side, k) = if self.blooms() { (FLOWER, if towards { smoothstep(0.35, 0.5, made) } else { smoothstep(0.28, 0.95, made) }) } else { (MADE, smoothstep(0.28, 0.95, made)) };
+            let (side, k) = if self.blooms() { (flower, if towards { smoothstep(0.35, 0.5, made) } else { smoothstep(0.28, 0.95, made) }) } else { (made_box, smoothstep(0.28, 0.95, made)) };
             if self.blooms() {
                 self.flower.draw(cv, (cx, cy), side, WHITE, there * k);
             } else if ink(k) != BLACK {
@@ -160,7 +161,7 @@ mod tests {
     fn picture(h: &mut Her, grown: f32) -> Vec<u32> {
         h.grown = grown;
         let mut cv = Canvas::new((ROOM * SCALE) as usize, (ROOM * SCALE) as usize);
-        h.draw(&mut cv, [0.0; 2], 1.0, 3.0);
+        h.draw(&mut cv, [0.0; 2], (1.0, 1.0), 3.0);
         cv.px.iter().map(|c| c & 255).collect()
     }
     /// From one state into every other, the flower too: there is never nothing there, and from one picture to the next hardly anything is another. It never comes anew.

@@ -1,5 +1,5 @@
 diff --git a/chrome/src/main.rs b/chrome/src/main.rs
-index 50c17de..8e74377 100644
+index 50c17de..67b0f31 100644
 --- a/chrome/src/main.rs
 +++ b/chrome/src/main.rs
 @@ -29,7 +29,7 @@ use feedback::{Button, Mark, Progress, FRAME_MS};
@@ -44,6 +44,24 @@ index 50c17de..8e74377 100644
      // The shim's profile, caches and sockets (else $HOME/.violet-ladybird, a
      // /data dot name no app may use).
      std::env::set_var("VIOLET_LADYBIRD_DATA_DIR", data.join("profile"));
+@@ -256,7 +252,7 @@ struct Chrome {
+ /// Where each toolbar button is.
+ fn button_box(b: Button) -> Rect {
+     match b {
+-        Button::Home => violet::HOME_BOX,
++        Button::Home => Rect::new(10, 66, 102, 152),
+         Button::Back => BACK_BOX,
+         Button::Reload => RELOAD_BOX,
+         Button::Keys => KEYS_BOX,
+@@ -264,7 +260,7 @@ fn button_box(b: Button) -> Rect {
+ }
+
+ fn button_at(x: i32, y: i32) -> Option<Button> {
+-    [Button::Home, Button::Back, Button::Reload, Button::Keys].into_iter().find(|&b| button_box(b).contains(x, y))
++    button_box(Button::Home).contains(x, y).then_some(Button::Home)
+ }
+
+ /// The progress bar: its strip at the toolbar's foot.
 @@ -273,7 +269,8 @@ const BAR: Rect = Rect::new(0, TOP_BAR_H - 6, W as i32, TOP_BAR_H);
  /// The host of a URL, for the placeholder ("www.example.com").
  fn host_of(url: &str) -> &str {
@@ -54,26 +72,69 @@ index 50c17de..8e74377 100644
  }
 
  /// Where the page's placeholder spinner is, and its box.
-@@ -388,7 +385,7 @@ impl Chrome {
+@@ -386,52 +383,15 @@ impl Chrome {
+
+     /// The toolbar, its address and the progress bar.
      fn draw_toolbar(&mut self, c: &mut Canvas, st: &Page, now: u64) {
-         c.fill(Rect::new(0, 0, W as i32, TOP_BAR_H), colors::BACKGROUND);
-         let label = self.fonts.medium(24.0);
+-        c.fill(Rect::new(0, 0, W as i32, TOP_BAR_H), colors::BACKGROUND);
+-        let label = self.fonts.medium(24.0);
 -        button(c, &label, violet::HOME_BOX, "‹ Home", self.button_bg(Button::Home, colors::PANEL), colors::INK);
-+        button(c, &label, violet::HOME_BOX, "Cancel", self.button_bg(Button::Home, colors::PANEL), colors::INK);
-         button(c, &label, BACK_BOX, "‹", self.button_bg(Button::Back, colors::PANEL), colors::INK);
-         // Reload, Stop and the keyboard are drawn: the fonts have no ↻ or ⌨.
-         button(c, &label, RELOAD_BOX, "", self.button_bg(Button::Reload, colors::PANEL), colors::INK);
-@@ -423,8 +420,7 @@ impl Chrome {
-                 tail.into_iter().collect::<String>() + "|"
-             }
-             _ => {
+-        button(c, &label, BACK_BOX, "‹", self.button_bg(Button::Back, colors::PANEL), colors::INK);
+-        // Reload, Stop and the keyboard are drawn: the fonts have no ↻ or ⌨.
+-        button(c, &label, RELOAD_BOX, "", self.button_bg(Button::Reload, colors::PANEL), colors::INK);
+-        if self.loading(st) {
+-            stop_icon(c, RELOAD_BOX, colors::INK);
+-        } else {
+-            reload_icon(c, RELOAD_BOX, colors::INK);
+-        }
+-        let keys_bg = self.button_bg(Button::Keys, if self.typing == Typing::Page { colors::ACCENT } else { colors::PANEL });
+-        button(c, &label, KEYS_BOX, "", keys_bg, colors::INK);
+-        keyboard_icon(c, KEYS_BOX, if self.typing == Typing::Page { colors::BACKGROUND } else { colors::INK }, keys_bg);
+-
+-        paper::slab(c, ADDRESS_BOX, 18.0, if self.typing == Typing::Address { paper::PAPER_PRESSED } else { colors::PANEL });
+-        let face = self.fonts.regular(22.0);
+-        let room = ADDRESS_BOX.width() - 28;
+-        let shown = match self.typing {
+-            Typing::Address if self.selected => {
+-                // All of it selected: its start, highlighted.
+-                let s = face.fit(&self.draft, room);
+-                let x0 = ADDRESS_BOX.x0 + 12;
+-                let h = face.ascent() - face.descent() + 8;
+-                let y0 = ADDRESS_BOX.y0 + (ADDRESS_BOX.height() - h) / 2;
+-                c.fill(Rect::new(x0, y0, (x0 + face.width(&s) + 4).min(ADDRESS_BOX.x1 - 10), y0 + h), colors::ACCENT);
+-                s
+-            }
+-            Typing::Address => {
+-                // The end of the draft, where the caret is.
+-                let mut tail: Vec<char> = self.draft.chars().collect();
+-                while tail.len() > 1 && face.width(&tail.iter().collect::<String>()) > room - 12 {
+-                    tail.remove(0);
+-                }
+-                tail.into_iter().collect::<String>() + "|"
+-            }
+-            _ => {
 -                let s = if st.url.is_empty() { st.title.as_str() } else { st.url.as_str() };
 -                let s = s.strip_prefix("https://").unwrap_or(s);
-+                let s = if st.url.starts_with("https://") { host_of(&st.url) } else { "Violet sign-in" };
-                 face.fit(s, room)
-             }
-         };
-@@ -463,7 +459,7 @@ impl Chrome {
+-                face.fit(s, room)
+-            }
+-        };
+-        let base = ADDRESS_BOX.y0 + (ADDRESS_BOX.height() + face.ascent() - face.descent()) / 2;
+-        // A loading address is a shade dimmer: what is shown is not there yet.
+-        let ink = if self.typing == Typing::Off && self.loading(st) { colors::MUTED } else { colors::INK };
+-        face.draw(c, &shown, ADDRESS_BOX.x0 + 14, base, ink);
++        c.fill(Rect::new(0, 0, W as i32, TOP_BAR_H), rgb(255,255,255));
++        if self.pressed == Some(Button::Home) { c.circle(56.,109.,37.,rgb(238,238,238)); }
++        let ink = rgb(28,28,28);
++        c.line(44.,97.,68.,121.,3.5,ink);
++        c.line(44.,121.,68.,97.,3.5,ink);
++        let face = self.fonts.medium(24.);
++        let host = if st.url.starts_with("https://") { host_of(&st.url) } else { "Violet sign-in" };
++        face.centered(c, &face.fit(host,W as i32-224),0,W as i32,117,rgb(83,83,83));
++        c.fill(Rect::new(0,TOP_BAR_H-1,W as i32,TOP_BAR_H),rgb(232,232,232));
+         let bar = self.progress.bar(now);
+         progress_bar(c, bar);
+     }
+@@ -463,7 +423,7 @@ impl Chrome {
              // Before the first frame: where it is going, and that it is on its way.
              c.fill(Rect::new(0, TOP_BAR_H, W as i32, bottom), PLACEHOLDER);
              let host = host_of(&st.url);
@@ -82,7 +143,7 @@ index 50c17de..8e74377 100644
              let face = self.fonts.medium(30.0);
              face.centered(c, &face.fit(host, W as i32 - 80), 0, W as i32, TOP_BAR_H + 200, rgb(60, 50, 80));
              spinner(c, PLACEHOLDER, now);
-@@ -494,15 +490,6 @@ impl Chrome {
+@@ -494,15 +454,6 @@ impl Chrome {
      }
  }
 
@@ -98,7 +159,7 @@ index 50c17de..8e74377 100644
  /// Ladybird's network process (libexec/ladybird-net) is never in front, so
  /// VioletOS cannot ask the user for it. The net grant is the app's (every
  /// program of the bundle shares it), so the browser asks once here: a socket
-@@ -523,10 +510,7 @@ fn main() {
+@@ -523,10 +474,7 @@ fn main() {
      let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("ladybird-web").to_string();
      data_dirs(&name);
      log(&format!("violet-ladybird: bundle {} starting LibWebView", root.display()));
@@ -110,7 +171,7 @@ index 50c17de..8e74377 100644
 
      // The screen first: the toolbar, the address and a spinner are up while
      // Ladybird starts (seconds here), instead of nothing at all.
-@@ -556,6 +540,7 @@ fn main() {
+@@ -556,6 +504,7 @@ fn main() {
          pressed: None,
          mark: None,
      };
@@ -118,7 +179,7 @@ index 50c17de..8e74377 100644
      chrome.progress.requested(now());
      let booting = Page {
          wants_keyboard: None,
-@@ -664,6 +649,11 @@ fn main() {
+@@ -664,6 +613,11 @@ fn main() {
              if std::mem::take(&mut st.painted) {
                  chrome.progress.painted(t);
              }
@@ -130,7 +191,7 @@ index 50c17de..8e74377 100644
              if std::mem::take(&mut st.finished) {
                  chrome.progress.finished(t);
              }
-@@ -723,18 +713,6 @@ fn main() {
+@@ -723,18 +677,6 @@ fn main() {
                          // Pressed now; it acts when the finger lifts over it.
                          chrome.pressed = Some(b);
                          redraw = true;
@@ -149,7 +210,7 @@ index 50c17de..8e74377 100644
                      } else if y >= TOP_BAR_H && y < chrome.page_bottom() {
                          if chrome.typing == Typing::Address {
                              chrome.typing = Typing::Off;
-@@ -771,6 +749,14 @@ fn main() {
+@@ -771,6 +713,14 @@ fn main() {
                          if button_box(b).contains(x, y) {
                              // No borrow of the page across the call: Ladybird may report from inside it.
                              let loading = chrome.loading(&page.borrow());
@@ -164,7 +225,7 @@ index 50c17de..8e74377 100644
                              act(&mut chrome, view, loading, b, t);
                              // Stopped: Ladybird reports no finish for a stopped load,
                              // so the toolbar stops showing one itself.
-@@ -835,7 +821,7 @@ fn resize(view: *mut ffi::VioletWebView, chrome: &Chrome) {
+@@ -835,7 +785,7 @@ fn resize(view: *mut ffi::VioletWebView, chrome: &Chrome) {
  /// A toolbar button released over itself.
  fn act(chrome: &mut Chrome, view: *mut ffi::VioletWebView, loading: bool, b: Button, now: u64) {
      match b {
@@ -174,10 +235,21 @@ index 50c17de..8e74377 100644
              chrome.progress.requested(now);
              unsafe { ffi::violet_webview_back(view) };
 diff --git a/shim/violet_webview.cpp b/shim/violet_webview.cpp
-index a7debfa..ad46b53 100644
+index a7debfa..de5aa9d 100644
 --- a/shim/violet_webview.cpp
 +++ b/shim/violet_webview.cpp
-@@ -438,7 +438,7 @@ ErrorOr<void> write_fontconfig_file(ResolvedConfig const& config)
+@@ -304,7 +304,9 @@ private:
+                 send_string(m_callbacks.on_load_finish, url.serialize().bytes_as_string_view());
+         };
+         on_input_method_state_change = [this]() {
+-            auto enabled = input_method_state().is_enabled;
++            // Email inputs have a caret but no selectionStart in HTML.
++            auto const& state = input_method_state();
++            auto enabled = state.is_enabled || state.caret_rect.has_value();
+             if (m_text_input_enabled == enabled)
+                 return;
+             m_text_input_enabled = enabled;
+@@ -438,7 +440,7 @@ ErrorOr<void> write_fontconfig_file(ResolvedConfig const& config)
  ErrorOr<ResolvedConfig> resolve_config(VioletWebViewConfig const& config)
  {
      ResolvedConfig resolved;

@@ -300,9 +300,10 @@ impl World {
                         assert!(who == OPEN_APPS, "launcher changed relay while locked");
                     }
                 }
-                if m.op == EXECUTE && m.key == RADIO {
+                if m.op == EXECUTE && matches!(m.key, RADIO | BLUETOOTH_POWER) {
+                    let user_switch = who == OPEN_APPS && self.focus == who && !self.asleep && !self.locked && m.value <= 1;
                     assert!(
-                        who == LAUNCHER || (who == OPEN_APPS && m.value == 1),
+                        user_switch || (m.key == RADIO && (who == LAUNCHER || (who == OPEN_APPS && m.value == 1))),
                         "radio switched by unauthorized caller"
                     );
                 }

@@ -193,6 +193,15 @@ pub fn run() -> ! {
     // so the Open Runtime's auto-connector scans and joins afresh (wifi.rs).
     let gave_up = core::cell::Cell::new(false);
     let mut dispatch = |m: Message| {
+        if (m.op, m.key) == (EXECUTE, BLUETOOTH_POWER) {
+            // Bluetooth uses this board's shared powered domain. Serialize with
+            // Radio's own WMT traffic, at the same priority as the initial start.
+            if !active.get() || reconnecting.get() || m.value > 1 { return Message::error(OFFLINE); }
+            unsafe { crate::protocol::hold_cpu(1) };
+            let applied = bt::switch(m.value != 0);
+            unsafe { crate::protocol::hold_cpu(0) };
+            return if applied { Message::result(m.value) } else { Message::error(OFFLINE) };
+        }
         if (m.op, m.key) == (EXECUTE, WIFI_SECRET) {
             return join::secret(unsafe { &mut *core::ptr::addr_of_mut!(CREDENTIAL) }, &m);
         }
@@ -356,6 +365,14 @@ pub fn run() -> ! {
                 (GET, SCAN) => scan_entry(scan, m.value),
                 _ => Message::error(BUSY),
             };
+        }
+        if (m.op, m.key, m.value) == (EXECUTE, RADIO, 0) {
+            // With no active link a completed scan already powered down the chip.
+            // Drop its ready-to-join state too, so GET PROFILE reports Wi-Fi off.
+            if probe_status == 44 { return Message::error(OFFLINE); }
+            probed = false;
+            probe_status = 0;
+            return Message::result(0);
         }
         let joining = m.op == EXECUTE && m.key == PROFILE && m.value != 0;
         if joining && m.arg == 0 {

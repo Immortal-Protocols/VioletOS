@@ -71,6 +71,8 @@ mod gpu_backend {
     /// What the hardware will show at the next look.
     static CALL: Mutex<Option<(bool, u32)>> = Mutex::new(None);
     pub static DONE: Mutex<Vec<(bool, u32, bool)>> = Mutex::new(vec![]);
+    static FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn fed() { if cfg!(fogona_gpu_governor) { assert!(FED.load(std::sync::atomic::Ordering::SeqCst), "the GPU is touched with its clock closed") } }
     pub static ENDS: Mutex<Option<bool>> = Mutex::new(None);
     type R<T> = Result<T, u32>;
     impl Gpu {
@@ -83,6 +85,7 @@ mod gpu_backend {
         pub fn serving(&mut self, _client: u32) {}
         pub fn take_blamed(&mut self) -> u32 { 0 }
         pub fn flight_step(&mut self, badge: u32) {
+            fed();
             log("step");
             if !self.flight { return }
             match ENDS.lock().unwrap().take() {
@@ -92,7 +95,10 @@ mod gpu_backend {
             }
         }
         // gpu_governor.rs's calls, in the order the loop makes them.
-        pub fn governor_start(&mut self) { assert!(!self.ready, "before the GPU is used"); log("start") }
+        /// Closed until the first `wake`, as a service that died asleep leaves it.
+        pub fn rest(&mut self) { FED.store(false, std::sync::atomic::Ordering::SeqCst); }
+        pub fn wake() { FED.store(true, std::sync::atomic::Ordering::SeqCst); }
+        pub fn governor_start(&mut self) { fed(); assert!(!self.ready, "before the GPU is used"); log("start") }
         pub fn govern(&mut self) { log(if self.flight { "govern skipped" } else { "govern" }) }
         pub fn governor_call(&mut self, open: bool, op: u32, _: u32) { *CALL.lock().unwrap() = Some((open, op)); }
         pub fn governor_done(&mut self, open: bool, op: u32, _: u32, ok: bool) { assert_eq!(CALL.lock().unwrap().take(), Some((open, op))); DONE.lock().unwrap().push((open, op, ok)); }
@@ -423,6 +429,7 @@ mod gpu_backend {
     fn dsb_sy() {}
     pub fn window() -> &'static mut [u8] { panic!("no payload") }
 
+    static FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     pub struct Gpu { pub ready: bool, pub dirty: bool, pub refused_blits: u32 }
     type R<T> = Result<T, u32>;
     impl Gpu {
@@ -450,7 +457,9 @@ mod gpu_backend {
         pub fn serving(&mut self, _: u32) {}
         pub fn take_blamed(&mut self) -> u32 { 0 }
         pub fn flight_step(&mut self, _: u32) {}
-        pub fn governor_start(&mut self) { log("governor_start"); }
+        pub fn rest(&mut self) { FED.store(false, Ordering::SeqCst); }
+        pub fn wake() { FED.store(true, Ordering::SeqCst); }
+        pub fn governor_start(&mut self) { assert!(FED.load(Ordering::SeqCst), "the clock is open first"); log("governor_start"); }
         pub fn govern(&mut self) {}
         pub fn governor_call(&mut self, _: bool, _: u32, _: u32) {}
         pub fn governor_done(&mut self, _: bool, _: u32, _: u32, _: bool) {}

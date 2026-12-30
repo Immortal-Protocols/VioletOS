@@ -1200,6 +1200,7 @@ enum EmulatorProvisioner {
         data: Data,
         firstTimeoutSeconds: TimeInterval = 30,
         blockTimeoutSeconds: TimeInterval = 10,
+        onSpaceError: (String) -> Void = { _ in },
         cancelled: () -> Bool = { false }
     ) -> Bool {
         pushLock.lock()
@@ -1277,7 +1278,13 @@ enum EmulatorProvisioner {
                 if cancelled() { return false }
                 let done = UInt32(littleEndian: ctrl[1])
                 if done == nextSerial {
+                    OSMemoryBarrier()
                     let result = UInt32(littleEndian: ctrl[2])
+                    if result == 0x56535043 && idx == 0 && name.hasPrefix("bundle/") {
+                        // VSPC replaces the request name with the guest's bounded space report.
+                        let bytes = UnsafeRawBufferPointer(start: mapped.advanced(by: 24), count: 192)
+                        onSpaceError(String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self))
+                    }
                     accepted = (result == 0)
                     break
                 }

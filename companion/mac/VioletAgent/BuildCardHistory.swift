@@ -461,6 +461,41 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
     /// A package can be reused outside this Mac. Require the live installed
     /// artifact, an exact local build receipt and confirmation for this device.
     /// Only an absent catalog entry may fall through to external Mod resolution.
+    /// Delivery can legitimately lag one or more builds. Match the handset to its
+    /// recorded install, then independently verify the bytes at the current head.
+    func retryReceipt(package: String, phone: String, installedDigest: String, bytes: Data) throws -> Receipt {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        let file = privateRoot.appendingPathComponent("catalog.json")
+        try requirePrivate(file)
+        let projects = try ProjectCatalog(file: file, workspaceRoot: workspace).projects.filter { $0.packageName == package }
+        guard projects.count == 1, let project = projects.first, !phone.isEmpty,
+              let installed = project.installedRevisions[phone], let head = project.currentCheckpoint,
+              project.successfulCheckpoints.contains(installed), project.successfulCheckpoints.contains(head),
+              installedDigest.count == 64, !bytes.isEmpty else { throw Failure.staleBuild }
+        let folder = privateRoot.appendingPathComponent("builds")
+        try requirePrivate(folder)
+        let hash = Self.hash(bytes)
+        var current: Receipt?
+        var knownInstall = false
+        for url in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) where url.pathExtension == "json" {
+            try requirePrivate(url)
+            let r = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: url))
+            guard r.projectID == project.id, r.package == package, receiptURL(r.buildID).lastPathComponent == url.lastPathComponent else { continue }
+            if (r.checkpoint == installed || r.checkpoint == head) &&
+                [r.twinProgramSHA256 ?? r.artifactSHA256, r.phoneBundleSHA256].contains(installedDigest) {
+                knownInstall = true
+            }
+            if r.checkpoint == head, r.artifactSHA256 == hash, !r.preservedPendingSource {
+                guard current == nil else { throw Failure.staleBuild }
+                current = r
+            }
+        }
+        guard knownInstall, let current, verifiedReceipt(id: current.buildID, package: package) != nil else {
+            throw Failure.staleBuild
+        }
+        return current
+    }
+
     func installedVoiceProject(package: String, phone: String, digest: String,
                                confirmedPromotion: Bool) throws -> ProjectCatalog.Project? {
         Self.lock.lock(); defer { Self.lock.unlock() }
@@ -1175,7 +1210,7 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
                 if package.range(of: "^mod[0-9a-f]{9}$", options: .regularExpression) != nil { throw Failure.unregisteredWorkspace }
                 return nil
             }
-            guard fresh.folder.path == folder.path, fresh.package == package, !catalog.isReserved(package),
+            guard fresh.folder.standardizedFileURL.path == folder.path, fresh.package == package, !catalog.isReserved(package),
                   BuildCardSource.existing(package, in: folder) == fresh.language,
                   let language = ProjectCatalog.Language(rawValue: fresh.language.rawValue) else { throw Failure.unregisteredWorkspace }
             let canonical = try canonicalToolRoot(folder, package: package)

@@ -19,6 +19,10 @@
 //! up to 1 KiB of startup replies at 0x09200a00. Never mirror the host's
 //! HCI traffic: a Link Key Notification contains the entire bonding key.
 use super::wmt;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Keep an explicit off choice across later Wi-Fi scans and joins in this boot.
+static DISABLED: AtomicBool = AtomicBool::new(false);
 
 const BASE: usize = 0x0b04_0000;
 const TX: usize = BASE + 2048;
@@ -206,9 +210,25 @@ fn start() -> Result<(), u32> {
     }
     Ok(())
 }
+/// Switch only the Bluetooth function. The caller owns the active WMT transport.
+pub fn switch(on: bool) -> bool {
+    if on {
+        DISABLED.store(false, Ordering::Relaxed);
+        if get(1) != ON { power_on(); }
+        get(1) == ON
+    } else {
+        // A refused WMT command must leave the HCI state and its sink intact.
+        if get(1) != OFF && wmt::bluetooth(false).is_err() { return false; }
+        DISABLED.store(true, Ordering::Relaxed);
+        power_off();
+        true
+    }
+}
+
 /// Turns the Bluetooth core on once WMT has the chip running, resets the
 /// controller and opens the rings to the multiplexer.
 pub fn power_on() {
+    if DISABLED.load(Ordering::Relaxed) { return; }
     for i in 0..16 {
         set(i, 0);
     }

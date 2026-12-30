@@ -8,11 +8,12 @@
 //! same width as the other pop ups"; "curve doesn't look nice at the bottom"; and of her ring: "why is it off balance". So there is no hill, and she stands there once: her ring at the end of the first row, as far from the card's side as
 //! the word at its beginning. Touched it leads to her page.)
 //!
-//! The word and her ring go to the two ends of their row as it gets wider. What else stands in it goes along with its left edge, and gets its light on the way.
+//! The word and her ring go to the two ends of their row as it gets wider. What else stands in it is carried by the black, about the middle of the room under that row and as large as that is by now (carried.rs), and gets its light on the way.
 use crate::{
     card::CARD,
     card::ring_first,
-    draw::{carry_part, Tones, BLACK, T14, WHITE},
+    carried::Carried,
+    draw::{Tones, BLACK, T14, WHITE},
     her,
     liquid::{Shape, CAMERA_Y, HALF_W, PACE},
 };
@@ -22,11 +23,13 @@ use violet::{
     Canvas, Rect,
 };
 
+pub mod speech;
+use speech::Speech;
+
 /// So much of its width comes softly, the rest in step with its depth.
 const SOFTLY: f32 = 0.35;
-/// From where to where of the way what stands in it gets its light; that comes down with it by so much.
+/// From where to where of the way what stands in it gets its light.
 const LIGHTS: (f32, f32) = (0.25, 0.9);
-const DOWN: f32 = 10.0;
 /// Where the first step stands; a line of one; what is between two of them; and what is under the last one.
 const FIRST: f32 = 56.0;
 const LINE: f32 = 20.0;
@@ -86,12 +89,14 @@ pub struct Isle {
     /// So far down it reaches when it is open.
     full: Motion,
     steps: Vec<Row>,
+    /// It is what she says in a talk that stands in it: it opens by itself, takes no more of the glass than it is, and the page stays as light as it is.
+    speech: Option<Speech>,
     /// Half the width of the word's own black, and how deep that is.
     word: (f32, f32),
 }
 impl Default for Isle {
     fn default() -> Self {
-        Isle { k: Motion::at(0.0), open: false, held: false, all: Motion::at(0.0), full: Motion::at(foot_of(FIRST + LINE)), steps: Vec::new(), word: (100.0, 44.0) }
+        Isle { k: Motion::at(0.0), open: false, held: false, all: Motion::at(0.0), full: Motion::at(foot_of(FIRST + LINE)), steps: Vec::new(), speech: None, word: (100.0, 44.0) }
     }
 }
 
@@ -128,7 +133,7 @@ impl Isle {
         self.k.value > 0.0 || self.open || self.held
     }
     pub fn moving(&self) -> bool {
-        self.k.moving() || self.all.moving() || self.full.moving() || self.held || self.steps.iter().any(|s| s.done.moving())
+        self.k.moving() || self.all.moving() || self.full.moving() || self.held || self.steps.iter().any(|s| s.done.moving()) || self.speech.as_ref().is_some_and(Speech::moving)
     }
     pub fn open(&self) -> bool {
         self.open
@@ -150,6 +155,38 @@ impl Isle {
         }).collect();
         let full = foot_of(self.rows().last().map_or(FIRST + LINE, |(y, row)| y + row.high()));
         if !there { self.full.set(full) } else if self.full.target != full { self.full.aim(full) }
+    }
+    /// The same of a talk: what she says at this moment.
+    pub fn speaks(&mut self, s: &violet::top::Says, word: (f32, f32), f: &Typography, now: std::time::Instant) {
+        self.word = word;
+        let there = self.k.value > 0.3;
+        let speech = self.speech.get_or_insert_with(Speech::default);
+        speech.says(s, f, now);
+        let full = foot_of(speech.low());
+        if !there { self.full.set(full) } else if self.full.target != full { self.full.aim(full) }
+    }
+    /// It is open for that.
+    pub fn is_speech(&self) -> bool {
+        self.speech.is_some()
+    }
+    /// All of the glass is its own while it is there: a touch beside it closes it.
+    pub fn takes_all(&self) -> bool {
+        self.is() && self.speech.is_none()
+    }
+    /// Where a finger is its own (device pixels), as long as that is not all of the glass.
+    pub fn grip(&self) -> [i32; 4] {
+        [(HALF_W - CARD.w) * SCALE, 0.0, (HALF_W + CARD.w) * SCALE, (self.full.value + 8.0) * SCALE].map(|v| v as i32)
+    }
+    pub fn speech_goes_on(&mut self, now: std::time::Instant, still: bool) {
+        if self.k.value <= 0.0 && !self.open && !self.held {
+            self.speech = None;
+        } else if let Some(speech) = &mut self.speech {
+            speech.step(now, still);
+        }
+    }
+    /// The first row (device pixels) in which what stands in it is another one.
+    pub fn first_row(&self) -> i32 {
+        if self.speech.is_some() { speech::first_row() } else { (2.0 * CAMERA_Y * SCALE) as i32 }
     }
     /// Every step, and where it stands.
     fn rows(&self) -> impl Iterator<Item = (f32, &Row)> {
@@ -218,6 +255,9 @@ impl Isle {
     }
     /// All that its picture is made of, but for the light.
     pub fn made_of(&self) -> String {
+        if let Some(speech) = &self.speech {
+            return format!("says {} {:.2}", speech.picture(), self.full.value);
+        }
         format!("{:?} {:.2}", self.steps.iter().map(|s| (&s.word, s.step, (s.done.value * 100.0) as i32)).collect::<Vec<_>>(), self.full.value)
     }
     /// How much of the way to both sides it has gone.
@@ -231,7 +271,8 @@ impl Isle {
     }
     /// What of its light the page behind it keeps, of 256.
     pub fn keeps(&self, night: bool) -> i32 {
-        256 - (256.0 * if night { afar::UNDER.1 } else { afar::UNDER.0 } * self.k.value.clamp(0.0, 1.0)).round() as i32
+        // (under what she says it is as light as it was, until all of the glass becomes hers)
+        afar::keeps(if self.speech.is_some() { smooth((0.0, 0.5), self.all.value) } else { self.k.value }, night)
     }
     /// The shape of the word's black, as far as it is on its way from there.
     pub fn shape(&self, s: Shape) -> Shape {
@@ -242,10 +283,14 @@ impl Isle {
         let (on, foot) = (k.min(1.0), mix(mix(s.h, self.full.value, k), DEEPEST, all));
         Shape { x: mix(s.x, HALF_W, wide), w: mix(mix(s.w, CARD.w, wide), BEYOND, smooth((0.0, 0.5), all)), h: foot, r: mix(s.r, CARD.r, on), k: mix(s.k, CARD.k, on) }
     }
-    /// How far what stands in it is from its place: it goes along with the left edge, and comes down a little with the foot.
-    pub fn off(&self, s: Shape) -> [f32; 2] {
-        let k = self.k.value.clamp(0.0, 1.0);
-        [mix(s.x - s.w - (HALF_W - CARD.w), 0.0, self.wide()), -DOWN * (1.0 - k)]
+    /// Where the black (`now`) has what stands in it, as long as it is on its way: it goes with that, under the word (carried.rs). The steps, and what she says.
+    pub fn by(&self, now: &Shape) -> Option<Carried> {
+        let first = if self.speech.is_some() { speech::TOP } else { FIRST };
+        Carried::by(now, &Shape { h: self.full.value, ..CARD }, 2.0 * CAMERA_Y, (first, self.full.value - UNDER))
+    }
+    /// So many rows of its picture are its own.
+    pub fn rows_of_it(&self) -> usize {
+        ((self.full.value.max(self.full.target) * SCALE) as usize).min(ROWS)
     }
     /// A touch there is on her ring, in the black, or beside it.
     pub fn hit(&self, x: f32, y: f32) -> Hit {
@@ -256,6 +301,9 @@ impl Isle {
     pub fn draw(&self, cv: &mut Canvas, f: &Typography, t: &Tones, clock: f64) {
         let rows = (((self.full.value.max(self.full.target)) * SCALE) as i32).min(cv.h as i32);
         cv.fill(Rect::new(0, 0, cv.w as i32, rows), BLACK);
+        if let Some(speech) = &self.speech {
+            return speech.draw(cv, f, self.full.value - UNDER);
+        }
         for (y, row) in self.rows() {
             // (one that comes while it is open gets its light as there is room for it)
             let there = smooth((4.0, UNDER - 2.0), self.full.value - y - row.high());
@@ -277,14 +325,6 @@ impl Isle {
                 before += f.width(T14, line);
             }
         }
-    }
-    /// The same picture while it is on its way, `off` its place: the steps go along with the edge. It is carried, between two dots.
-    pub fn carried(&self, cv: &mut Canvas, from: &Canvas, [x, y]: [f32; 2]) {
-        let rows = (((self.full.value.max(self.full.target)) * SCALE) as i32).min(cv.h as i32);
-        cv.fill(Rect::new(0, 0, cv.w as i32, rows), BLACK);
-        let (x0, x1) = (((IN - 1.0) * SCALE) as i32, ((WORDS + ROOM + 2.0) * SCALE) as i32);
-        let part = Rect::new(x0, ((FIRST - 1.0) * SCALE) as i32, x1, rows).intersect(from.bounds());
-        carry_part(cv, from, part, [part.x0 as f32 + x * SCALE, part.y0 as f32 + y * SCALE], 256);
     }
 }
 /// What a touch meets.

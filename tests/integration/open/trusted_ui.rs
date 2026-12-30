@@ -19,7 +19,7 @@ use std::cell::RefCell;
 
 pub const LOCK_FILE: &str = "/data/.lock";
 /// The colours Display draws in (system/compositor/ui.rs).
-pub use crate::display::ui::{ACCENT, BAND_BG, BG, HOME_BAND_BG, INK, PANEL, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
+pub use crate::display::ui::{ACCENT, BAND_BG, BG, HOME_BAND_BG, INK, PANEL, share_lamp, SCREEN_SHARE_PILL};
 
 pub struct State {
     pub consent: sysui::Consent,
