@@ -177,7 +177,7 @@ def _cpio_field(archive: bytes, name: bytes) -> str | None:
             start = at + len(name)
             start += -(start - head) % 4
             text = archive[start:start + size].strip()
-            if name in (_RELEASE_FILE, b"etc/agent-support.json\0"):
+            if name == _RELEASE_FILE:
                 return text.decode("ascii", errors="replace")
             if re.fullmatch(rb"[0-9a-f]{40}", text):
                 return text.decode()
@@ -545,8 +545,6 @@ def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
     p.add_argument("--version", type=int, required=True, help="VIOLET_SYSTEM_VERSION built into the image")
     p.add_argument("--out-dir", type=Path, help="Output directory for .vota and feed.json (default: <build>/ota-<channel>)")
     p.add_argument("--bucket", default=DEFAULT_BUCKET)
-    p.add_argument("--support-dir", type=Path,
-                   help="Staged immutable Agent support objects. Uploads these before the OS feed")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL)
     p.add_argument("--backend", default="auto", choices=("auto", "s3", "cf"),
                    help="Upload backend: 's3' uses R2 S3 API with atomic If-None-Match: *, 'cf' uses cf CLI, 'auto' picks s3 when endpoint is set")
@@ -685,17 +683,6 @@ def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
         print("Dry-run verified locally. Pass --publish to upload to R2.", file=sys.stderr)
         return 0
 
-    # The manifest comes from the signed image, not a separate operator input.
-    support_json = _image_field(bundle_bytes[ota_bundle.SECTOR:ota_bundle.SECTOR + image_len], b"etc/agent-support.json\0")
-    support = None
-    if support_json:
-        import agent_support
-        support = agent_support.validate(json.loads(support_json))
-        if backend != "s3" and args.support_dir:
-            raise SystemExit("Agent support uploads use the atomic S3 backend")
-        if not args.support_dir:
-            agent_support.verify_remote(support)
-
     # 4. Protected atomic publish: protect versioned .vota bundle against overwrite, then update feed.json
     if backend == "s3":
         if not args.endpoint_url or not args.access_key or not args.secret_key:
@@ -709,9 +696,6 @@ def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
             secret_key=args.secret_key,
             session_token=args.session_token or None,
         )
-        if support and args.support_dir:
-            agent_support.publish_objects(client, args.bucket, args.support_dir, support)
-            agent_support.verify_remote(support)
         bundle_action = _publish_s3(
             client,
             args.bucket,

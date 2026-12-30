@@ -2987,7 +2987,7 @@ fn main() {
         view.refresh_phone();
         view
     });
-    if enabled { a.models.offer_phone(); standalone::prepare_support(); }
+    if enabled { a.models.offer_phone(); }
     // An old pairing is not a live connection. Prefer the owner's last route.
     let saved_route = std::fs::read_to_string("/data/agent.route").ok();
     let mut on_phone = enabled && start_in_phone(a.paired(), saved_route.as_deref());

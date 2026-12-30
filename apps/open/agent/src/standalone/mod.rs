@@ -5,7 +5,6 @@ mod speech;
 mod live;
 pub(crate) mod timing;
 mod support;
-pub(crate) fn prepare_support() { support::prepare(); }
 #[cfg(feature="phone-voice")]
 mod playback;
 #[cfg(all(feature="phone-voice",target_arch="aarch64",target_os="linux"))]

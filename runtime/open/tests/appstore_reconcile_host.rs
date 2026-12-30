@@ -930,3 +930,28 @@ fn lazy_program_id_uses_only_verified_file_chunks_and_the_length() {
         assert!(bundle::sealed::program_id(first, f.offset, f.len).is_none());
     }
 }
+
+#[test]
+fn support_versions_are_shared_by_slots_and_rollback_selects_the_old_bytes_offline() {
+    let mut medium=HostMedium::new(8192);
+    let image=leaked_cpio(&[("apps",&[],0o040755),("apps/.home",b"",0o100644)]);
+    let mut fs=fs::Fs::new(image);
+    let mut store=appstore::Store::load(&mut fs,&mut medium);
+    let mut pins=Vec::new();
+    for (name,model) in [("vvo111111111",b"first model".as_slice()),("vvo222222222",b"second model".as_slice())] {
+        let raw=bundle::encode_with("run","caps:\n",&[("run",0o755,b"#!/bin/python3\n"),("model",0o644,model)],true).unwrap();
+        let end=bundle::parse_header(&raw).unwrap().metadata_end().unwrap() as usize;
+        pins.push(sha256(&raw[..end]));
+        assert_eq!(store.push_bundle_chunk(&mut fs,&mut medium,name,"Voice",0,&raw,1),Ok(false));
+        store.push_bundle_finish_verified(&mut fs,&mut medium,name,raw.len() as u32,sha256(&raw),1).unwrap();
+    }
+    for (name,pin,wanted) in [("vvo111111111",pins[0],b"first model".as_slice()),("vvo222222222",pins[1],b"second model".as_slice()),("vvo111111111",pins[0],b"first model".as_slice())] {
+        let mut fs=fs::Fs::new(image);
+        let store=appstore::Store::load(&mut fs,&mut medium);
+        store.mount_support(&mut fs,&mut medium,&[("agent-zoey",name,pin,&[])]);
+        let file=fs.bundle_file("/apps/agent-zoey/model").unwrap().clone();
+        assert_eq!(appstore::read_bundle_slice(&mut medium,&file,0,file.len as usize).unwrap(),wanted);
+        assert!(store.bundle_digest("vvo111111111").starts_with("ok "));
+        assert!(store.bundle_digest("vvo222222222").starts_with("ok "));
+    }
+}

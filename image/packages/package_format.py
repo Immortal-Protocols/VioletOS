@@ -1,5 +1,5 @@
 """Wire formats shared with the supervisor. The factory catalog in a 64-bit
-boot image holds up to 1.9375 MiB (FACTORY_LIMIT); an installed one what its
+boot image holds up to 2 MiB (FACTORY_LIMIT); an installed one what its
 board's banks hold (catalog_limit).
 
 A package is a VPK2 record: header[24] | image[size] | signature trailer[80]
@@ -39,7 +39,9 @@ QEMU_LIMIT = 0x1F0000
 # image, not of a bank, so only the root task's window bounds it (ROOT_BYTES in
 # targets/qemu64/stack.py and both handsets' builds), which leaves the
 # supervisor's own code, data and stack more than a MiB beside it.
-FACTORY_LIMIT = 0x1F0000
+# Keep 64 KiB of growth room beyond the prior 0x1f0000 factory ceiling.
+# Installed banks and the final root-image/stack checks remain independent.
+FACTORY_LIMIT = 0x200000
 
 
 def catalog_limit(target, arch=None):

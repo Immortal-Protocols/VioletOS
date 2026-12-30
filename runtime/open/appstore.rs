@@ -511,25 +511,62 @@ fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, s
     true
 }
 
+pub type SupportRow = (&'static str, &'static str, [u8;32], &'static [[u8;32]]);
+fn image_support() -> &'static [SupportRow] {
+    #[cfg(agent_support)] { crate::agent_support::ROWS }
+    #[cfg(not(agent_support))] { &[] }
+}
+
 impl Store {
-    /// The chunked bundle digest covers metadata, including the per-chunk hashes.
+    /// The signed OS selects one immutable version while older slots retain theirs.
+    #[inline(never)]
+    fn selected_support<'a>(&'a self, row: &SupportRow) -> Option<&'a Entry> {
+        self.entries.iter().find(|e| e.bundle && e.name == row.1 && e.hash == row.2 && !self.revoked(e))
+            .or_else(|| self.entries.iter().find(|e| e.bundle && e.name == row.0
+                && (e.hash == row.2 || row.3.contains(&e.hash)) && !self.revoked(e)))
+    }
     pub fn trusted_auth_browser(&self) -> bool {
         let Some(pin) = option_env!("VIOLET_AUTH_BROWSER_SHA256").and_then(parse_hex32) else { return false };
-        self.entries.iter().any(|e| e.bundle && e.name == "violet-auth" && e.hash == pin)
+        let entry = image_support().iter().find(|r| r.0 == "violet-auth")
+            .and_then(|r| self.selected_support(r))
+            .or_else(|| self.entries.iter().find(|e| e.bundle && e.name == "violet-auth"));
+        entry.is_some_and(|e| e.hash == pin && !self.revoked(e))
     }
-
-    /// Sealed bundle metadata identity, including all payload chunk hashes.
-    pub fn support_package(&self, name: &str) -> String {
-        if !matches!(name, "violet-auth" | "agent-zoey" | "native-tools" | "os-inputs" | "violet-sdk") {
-            return String::from("error unknown support package");
-        }
-        let Some(entry) = self.entries.iter().find(|e| e.bundle && e.name == name) else {
-            return String::from("error missing");
-        };
+    #[inline(never)]
+    fn digest_reply(entry: Option<&Entry>) -> String {
+        let Some(entry) = entry else { return String::from("error bundle not installed") };
         let mut out = String::from("ok ");
         const HEX: &[u8] = b"0123456789abcdef";
         for b in entry.hash { out.push(HEX[(b >> 4) as usize] as char); out.push(HEX[(b & 15) as usize] as char); }
         out
+    }
+    pub fn bundle_digest(&self, name: &str) -> String {
+        Self::digest_reply(self.entries.iter().find(|e| e.bundle && e.name == name && !self.revoked(e)))
+    }
+    pub fn support_package(&self, name: &str) -> String {
+        if let Some(row) = image_support().iter().find(|r| r.0 == name) {
+            Self::digest_reply(self.selected_support(row))
+        } else if matches!(name,"violet-auth"|"agent-zoey"|"native-tools"|"os-inputs"|"violet-sdk") {
+            self.bundle_digest(name)
+        } else { String::from("error unknown support package") }
+    }
+    /// Mount aliases from the image's pins, never from a mutable user setting.
+    #[inline(never)]
+    pub fn mount_support(&self, fs: &mut Fs, m: &mut dyn Medium, rows: &[SupportRow]) {
+        for row in rows {
+            let Some(entry) = self.selected_support(row) else { unmount_bundle(fs,row.0); continue };
+            if entry.name == row.0 { continue; }
+            let alias_entry=alloc::format!("/apps/{}/{}",row.0,entry.entrypoint);
+            if fs.bundle_file(&alias_entry).is_some_and(|b|b.first_sector==entry.first) { continue; }
+            let mut head=Vec::new();
+            if !m.read(entry.first,1,&mut head) { continue; }
+            let Ok(header)=super::bundle::parse_header(&head) else { continue };
+            if !header.chunked() || header.total_size != entry.len { continue; }
+            let Some(end)=header.metadata_end() else { continue };
+            if let Ok((bytes,meta))=read_bundle_meta(m,entry.first,end,Some(&entry.hash)) {
+                mount_bundle(fs,row.0,entry.first,&meta,&bytes);
+            }
+        }
     }
 
     /// Verify before advancing. A failed write retains the stricter decision
@@ -828,6 +865,7 @@ impl Store {
             }
             store.entries = loaded;
         }
+        store.mount_support(fs,m,image_support());
         store.titles(fs, None);
         if tagged && !reclaimed {
             log!("installed apps: directory generation {} checked", generation);
@@ -1057,6 +1095,7 @@ impl Store {
         if let Some((meta, bytes)) = back {
             mount_bundle(fs, name, entry.first, &meta, &bytes);
         }
+        self.mount_support(fs,m,image_support());
         self.titles(fs, None);
         Ok(())
     }
@@ -1247,6 +1286,7 @@ impl Store {
         } else if replacing_bundle {
             unmount_bundle(fs, name);
         }
+        self.mount_support(fs,m,image_support());
         self.titles(fs, None);
         Ok((bytes, after_restart))
     }
@@ -1638,6 +1678,7 @@ impl Store {
                 e.manifest = meta.manifest.clone();
                 mount_bundle(fs, &e.name, e.first, &meta, &[]);
                 log!("installed apps: bundle {} ({} files, entry {}) checked and mounted", e.name, meta.files.len(), meta.entrypoint);
+                self.mount_support(fs,m,image_support());
                 self.titles(fs, None);
             }
             Err(why) => {
@@ -1684,12 +1725,14 @@ impl Store {
         }
         if restored_builtin {
             fs.unshadow(&path);
+            self.mount_support(fs,m,image_support());
             self.titles(fs, None);
         } else {
             if !was_bundle {
                 // A removed package's files stay until the next restart.
                 let _ = fs.unlink(&path, false);
             }
+            self.mount_support(fs,m,image_support());
             self.titles(fs, Some(name));
         }
         Ok(())
@@ -1763,6 +1806,7 @@ impl Store {
         self.drop_pending(name);
         let _ = fs.unlink(&app_path(name), false);
         mount_bundle(fs, name, first, &meta, meta_prefix);
+        self.mount_support(fs,m,image_support());
         self.titles(fs, None);
         Ok(())
     }
@@ -2126,7 +2170,7 @@ mod tests {
             ], ..Store::default()
         };
         assert_eq!(store.support_package("agent-zoey"), alloc::format!("ok {}", "ab".repeat(32)));
-        assert_eq!(store.support_package("violet-auth"), "error missing");
+        assert_eq!(store.support_package("violet-auth"), "error bundle not installed");
         assert_eq!(store.support_package("notes"), "error unknown support package");
     }
     #[test]

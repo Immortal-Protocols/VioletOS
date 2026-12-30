@@ -1998,8 +1998,13 @@ static void fg_handle_setup(void) {
      * file offset, length and name (9..200 bytes) and bumps the serial. */
     if (bmReq == 0xc0 && bReq == 0x48 && fg_install_mapped) {
       volatile unsigned *ctl = (volatile unsigned *)FG_VA_INSTALL;
-      unsigned len = wLen < 12u ? wLen : 12u;
-      for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = (unsigned char)(ctl[i / 4u] >> (8u * (i % 4u)));
+      bool digest = wVal == 1u && ctl[3] == 0x56444947u && ctl[0] == ctl[1];
+      unsigned cap = digest ? 108u : 12u;
+      unsigned len = wLen < cap ? wLen : cap;
+      for (unsigned i = 0; i < len; i++) {
+        unsigned at = i < 12u ? i : 24u + i - 12u;
+        fg_ep0_data_buf[i] = (unsigned char)(ctl[at / 4u] >> (8u * (at % 4u)));
+      }
       fg_ep0_tx_len = len; fg_ep0_state = 1;
       fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
       return;
@@ -2246,6 +2251,7 @@ static void fg_install_out_done(void) {
   }
   fg_dcache_flush(FG_VA_DMA_EP0 + 256u, FG_VA_DMA_EP0 + 512u);
   volatile unsigned char *ctl = (volatile unsigned char *)FG_VA_INSTALL;
+  ((volatile unsigned *)FG_VA_INSTALL)[3] = 0;
   for (unsigned i = 0; i < 200u; i++) ctl[16 + i] = i < fg_out_len ? fg_ep0_data_buf[i] : 0;
   /* A bulk block the controller has not yet reported landed holds the
    * commit back until it has (fg_dwc3_poll). */

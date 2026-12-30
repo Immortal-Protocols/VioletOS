@@ -301,7 +301,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     violet_arch.require_components()
     arch = violet_arch.selected()
     from agent_support import configure
-    configure(os.environ, arch, {"fogona": "play", "moto": "pure"}.get(target),
+    support_manifest = configure(os.environ, arch, {"fogona": "play", "moto": "pure"}.get(target),
               set(os.environ.get("VIOLET_OPEN_SKIP", "").split(",")))
 
 
@@ -538,6 +538,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             )
         if name == "open":
             modules["companion_key"] = companion_key(repo, dest, env_snapshot)
+            if support_manifest:
+                from agent_support import rust_source
+                support_rs = dest / "agent_support.rs"
+                support_rs.write_text(rust_source(support_manifest))
+                modules["agent_support"] = support_rs
         if name == "sentinel" and target == "moto":
             modules["sentinel_key"] = sentinel_key(repo, dest)
         body = "process::run()"
@@ -619,6 +624,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
             *(["--cfg", "files_bridge"] if name == "files" else []),
             *(["--cfg", "open_runtime"] if name == "open" else []),
+            *(["--cfg", "agent_support"] if name == "open" and support_manifest else []),
             # its loops over pixels are compiled by themselves, for speed (`pixels_cmd`)
             *(["--cfg", "pixels_apart"] if name == "open" and arch == "aarch64" else []),
             *(["--cfg", "no_bluetooth"] if name == "open" and no_bluetooth else []),

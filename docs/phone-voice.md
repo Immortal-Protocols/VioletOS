@@ -10,24 +10,26 @@ Normal handset builds select these features without the historical `VIOLET_CHATG
 
 ## Support assets
 
-`image/agent-support.json` is embedded in the signed initfs. It pins each support bundle's URL, length, full SHA-256 and sealed metadata SHA-256. The sign-in browser's existing runtime trust pin is derived from that same manifest. A normal build must include the manifest.
+The factory installer preinstalls the sign-in browser, voice pack, Native Tools and SDK into the sealed persistent app store. Both Violet slots share this one installed copy. The phone never fetches these packages at startup, sign-in or first use.
 
-Agent prepares missing or outdated support in the background after startup. Sign-in, speech and native builds also ensure their required package before using it. Exact installed sealed identities, including explicitly reviewed compatibility pins, skip downloads. Installation uses the existing bounded bundle installer, retaining the prior version if a transfer fails. Chunks are at most 64 KiB, and all identities are verified before commit. Support download does not carry account, chat or Mac credentials. Wi-Fi failures can be retried from the affected action.
+`image/agent-support.json` is embedded in the signed OS. It pins each role to a package ID, exact length, full hash and sealed metadata hash. The browser trust pin is derived from that same manifest. The Runtime mounts the selected versions under the existing stable role paths, such as `/apps/agent-zoey` and `/apps/violet-auth`.
 
-Browser, voice, Native Tools and SDK are separate installed bundles because they exceed the boot image's expanded filesystem window. The voice bundle contains all recognition, VAD, turn and speech assets. It is mounted read-only at `/apps/agent-zoey`. Existing developer phones can still load legacy recognition/turn files from `/data` when no new pack is present.
+Immutable versioned IDs let a prior OS select its existing support bytes during rollback. An ordinary OS update with unchanged support reuses the installed packages and carries no model payload. Changed-model delivery through Settings is deferred. The installer can stage different versions locally without deleting the prior ones, but this does not claim a shipped changed-model OTA flow.
 
-The same startup path applies to fresh phones and existing phones after an OS update. Fresh phones require network access to retrieve the support objects. Moto G Pure requires the normal expanded userdata-backed app store, since its old boot-slot-only app extent cannot hold these bundles. An existing Mac pairing remains intact.
+The voice pack contains Silero, Smart Turn, TinyASR and Phonon/Zoey. Its read-only model files do not occupy the boot image. Explicit compatibility pins preserve the tested developer voice pack and its legacy `/data` recognition/turn files on existing phones. New factory setup installs the complete canonical voice pack. It requires no later model transfer.
+
+Factory preparation uses the local kit's files through the existing sealed USB installer. It checks actual installed metadata, installs missing versions only, and retains earlier IDs. An interrupted transfer can resume without repeating completed packages. No account, pairing, chat or app-save data belongs in the kit.
+
+Moto G Pure requires the normal expanded userdata-backed app store, since its old boot-slot-only app extent cannot hold these assets. Its source enables the same Phone/Mac features, but the latest physical live-voice trial was on Moto G Play 2024.
 
 ## Release preparation
 
-No model binaries or machine-specific artifact paths are committed. The model inputs and their exact sizes/hashes are recorded in `image/phone-voice-files.json`. `image/phone-voice-notices.txt` and `image/phone-voice-licenses/` supply the redistribution notices.
+No model binaries or machine-specific artifact paths are committed. `image/phone-voice-files.json` records model lengths and hashes. `image/phone-voice-notices.txt` and `image/phone-voice-licenses/` carry the redistribution notices.
 
-Prepare the voice bundle from explicit local inputs with `tools/prepare_phone_voice.py`. It accepts the pinned Phonon/voice files, the legacy TinyASR parts, and the pinned Smart Turn directory. It rejects a model mismatch. Use `tools/agent_support.py stage` to stage the browser, voice, qualified Native Tools and SDK bundles into immutable content-addressed objects. The resulting manifest must exactly match `image/agent-support.json` when preparing the reviewed release.
+`tools/prepare_phone_voice.py` prepares the complete pinned voice bundle from explicit local model inputs. `tools/agent_support.py stage` stages the browser, voice, qualified Native Tools and SDK bundles into local content-addressed files. Their manifest must match the signed OS. `tools/agent_release.py` packages those files with the signed OS for the factory installer. It authenticates against the OS's embedded manifest, without an external asset service.
 
-The OS publisher reads its support manifest from the actual signed image. With `--support-dir`, the atomic S3 backend publishes the matching immutable support objects before the OS feed. Without that option the objects must already be publicly downloadable. The publisher verifies the full objects before updating the feed. Publishing an OS without its exact available support assets fails.
-
-At this integration stage the support objects are staged locally. Publication and a fresh-device rehearsal remain required before a release. The Missions trial proves the interaction on a preprovisioned Moto G Play 2024, not a fresh online asset download or Moto G Pure hardware qualification.
+The Missions trial proves the interaction on a preprovisioned Moto G Play 2024. Host tests additionally cover offline factory provisioning, installed-version reuse, interrupted transfers and selecting retained support across simulated slot changes. A new physical factory rehearsal and Moto G Pure live-voice qualification have not been performed in this task.
 
 ## Diagnostics
 
-Normal builds omit the temporary per-turn timing output. `agent/phone-timing` enables the content-free timing events for targeted comparisons. It records source surface and stage times without recording speech or response text.
+Normal builds omit the temporary per-turn timing output. `agent/phone-timing` enables content-free timing events for targeted comparisons. It records source surface and stage times without recording speech or response text.

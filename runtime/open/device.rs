@@ -3028,6 +3028,12 @@ impl Runtime {
                 }
             }
             Some("installed") => self.store.list(),
+            Some("bundle-digest") => {
+                if !self.is_image_installer(i) { return String::from("error only the agent may query bundle identities"); }
+                let Some(name) = words.next() else { return String::from("error missing package"); };
+                if words.next().is_some() || !super::appstore::valid_name(name) { return String::from("error invalid package"); }
+                self.store.bundle_digest(name)
+            }
             Some("support-package") => {
                 if !self.is_image_installer(i) { return String::from("error only the agent may query support packages"); }
                 let Some(name) = words.next() else { return String::from("error missing package"); };
