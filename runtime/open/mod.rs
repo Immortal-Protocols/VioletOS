@@ -806,7 +806,7 @@ impl Runtime {
             hotswap: hotswap::State::new(),
             overlay: overlay::State::new(base_os_digest),
             twin: twin::TwinState::new(),
-            wifi: wifi::Wifi::default(),
+            wifi: wifi::Wifi::boot(),
             location: location::Location::default(),
             night: night::Night::default(),
             frames: frames::Frames::default(),
@@ -2753,6 +2753,9 @@ impl Runtime {
         let t0 = sys::now_ns();
         if flushed {
             self.stats.step(3, t0.wrapping_sub(w));
+        }
+        if trusted_ui::opened() {
+            self.wifi.sync_power(&mut self.fs, t0);
         }
         self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
         #[cfg(fogona_board)]

@@ -137,6 +137,9 @@ pub const RADIO_PENDING: u32 = 0x40e0;
 /// Private continuation cancellation and worker-only provenance on a join request.
 pub const RADIO_CANCEL: u32 = 0x40e1;
 pub const RADIO_AUTO_JOIN: u32 = 0x40e2;
+/// Disable Bluetooth (0) or allow it (1). A demand-powered controller can
+/// still sleep while allowed.
+pub const BLUETOOTH_POWER: u32 = 0x40e3;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
 
@@ -343,6 +346,10 @@ pub const PROFILE_SWITCH: u32 = 1 << 8;
 /// it is in: the Open Runtime gives them to Settings alone
 /// (runtime/open/wifi.rs).
 pub const PROFILE_LINK: u32 = 1 << 9;
+/// A demand-powered controller reports exactly one policy bit even when
+/// Wi-Fi is off. HCI reports whether the controller is currently awake.
+pub const PROFILE_BT_AUTO: u32 = 1 << 10;
+pub const PROFILE_BT_OFF: u32 = 1 << 11;
 /// `Link::mode[0]` for a link without 802.11n: 802.11a in the 5 GHz band, 802.11b/g in 2.4 GHz.
 pub const LINK_LEGACY: u8 = 1;
 /// PROFILE_LINK's fields.

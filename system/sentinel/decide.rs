@@ -215,6 +215,7 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
     match (w.next()?, w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update" | "consents" | "consent-set" | "twin-state" | "twin-apps" | "twin-prefs", _) => Some(Cap::System),
+        ("radios", _) => Some(Cap::System),
         ("wifi", Some("join" | "leave" | "resume" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
         ("vpn", _) | ("app-api", Some("discover" | "call" | "result" | "cancel" | "disconnect")) => Some(Cap::System),
         ("diary", _) => Some(Cap::PhoneData),

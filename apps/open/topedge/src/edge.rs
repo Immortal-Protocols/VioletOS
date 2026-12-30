@@ -18,7 +18,7 @@ use crate::{
     isle,
     liquid::{self, Liquid, Shape},
     panel::{self, Panel, Plan},
-    phone::Facts,
+    phone::{Facts, Radio},
     see::See,
     thumb::{self, Did, Thumb},
 };
@@ -2188,7 +2188,15 @@ impl Edge {
         match f.on {
             On::Slider(n) => {
                 let (s, left) = self.slide(n);
-                let felt = s.pull(x - left);
+                let before = s.level();
+                let mut felt = s.pull(x - left);
+                // Brightness stays continuous. The slider already feels its endpoints.
+                if n == 0 && felt.is_none() {
+                    let after = s.level();
+                    if [0.25, 0.5, 0.75].into_iter().any(|v| before < v && after >= v || before > v && after <= v) {
+                        felt = Some("tick");
+                    }
+                }
                 self.send(n);
                 if let Some(kind) = felt {
                     self.touch_signal(kind);
@@ -2840,21 +2848,26 @@ impl Edge {
         self.switch(n);
     }
     fn switch(&mut self, n: usize) {
+        if matches!((ALL[n].does, self.facts.wifi, self.facts.bluetooth),
+            (Does::Wifi, Radio::Pending, _) | (Does::Bluetooth, _, Radio::Pending)) {
+            return;
+        }
         self.touch_signal("commit");
         match ALL[n].does {
-            Does::Wifi if self.facts.wifi.is_empty() && !self.facts.wifi_saved => {
-                self.sys("set ui.settings wifi");
-                self.leads("/apps/settings");
-            }
-            Does::Wifi => {
-                let on = !self.facts.wifi.is_empty() || self.facts.wifi_busy;
-                self.sys(if on { "wifi leave" } else { "wifi resume" });
-                (self.facts.wifi_busy, self.facts.wifi) = (!on, String::new());
-            }
-            // (its radio has no switch of its own yet: this leads to what is connected)
-            Does::Bluetooth => {
-                self.sys("set ui.settings bluetooth");
-                self.leads("/apps/settings");
+            Does::Wifi | Does::Bluetooth => {
+                let (name, state) = match ALL[n].does {
+                    Does::Wifi => ("wifi", self.facts.wifi),
+                    _ => ("bluetooth", self.facts.bluetooth),
+                };
+                match state {
+                    Radio::On => self.sys(format!("radios {name} off")),
+                    Radio::Off => self.sys(format!("radios {name} on")),
+                    Radio::Pending => {}
+                    Radio::Unavailable => {
+                        self.sys(format!("set ui.settings {name}"));
+                        self.leads("/apps/settings");
+                    }
+                }
             }
             Does::Night => self.night(!self.facts.night),
             Does::Dark => {

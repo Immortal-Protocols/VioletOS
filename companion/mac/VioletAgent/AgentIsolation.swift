@@ -23,6 +23,34 @@ enum AgentIsolation {
         return ["HF_HOME": home.path, "HF_HUB_CACHE": hub.path]
     }
 
+    // An installation belongs to the profile, never to a particular source checkout.
+    static func voiceDirectory(_ support: URL) -> URL {
+        support.appendingPathComponent("voice-env", isDirectory: true)
+    }
+
+    static let speechMarker = ".violet-voice-models-ready"
+
+    static func voiceEnvironment(repo: URL, support: URL?, isolated: Bool, env: [String: String]) -> URL? {
+        let fm = FileManager.default
+        func runnable(_ folder: URL) -> Bool {
+            fm.isExecutableFile(atPath: folder.appendingPathComponent("bin/python").path)
+        }
+        if let path = env["VOICE_ENV"] ?? env["ROSE_ENV"], !path.isEmpty {
+            let explicit = URL(fileURLWithPath: path)
+            if runnable(explicit) { return explicit }
+        }
+        var candidates = support.map { [voiceDirectory($0)] } ?? []
+        if !isolated {
+            if let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                candidates.append(voiceDirectory(base.appendingPathComponent("Violet Agent")))
+            }
+            candidates += ["build/voice-env", "build/rose-env"].map { repo.appendingPathComponent($0) }
+        }
+        // An interrupted setup or an Inkling-only install must not hide working speech.
+        let usable = candidates.filter(runnable)
+        return usable.first { fm.fileExists(atPath: $0.appendingPathComponent(speechMarker).path) } ?? usable.first
+    }
+
     static func commandLineValue(_ flag: String, arguments: [String] = CommandLine.arguments) -> String? {
         if let idx = arguments.firstIndex(of: flag), idx + 1 < arguments.count {
             let value = arguments[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)

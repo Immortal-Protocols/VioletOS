@@ -114,6 +114,12 @@ final class HostLocalModels {
             return failSpeech(.other, why: "the loader did not run: \(error.localizedDescription)")
         }
         warm = process
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak process] in
+            guard let self, let process, self.warm === process else { return }
+            self.warm = nil
+            if process.isRunning { process.terminate() }
+            self.failSpeech(.other, why: "Speech startup timed out. Retry in Settings → Models.")
+        }
         speech = .starting
         onChange()
     }

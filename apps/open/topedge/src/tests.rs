@@ -45,7 +45,7 @@ impl Phone {
     fn new() -> Self {
         let f = std::rc::Rc::new(Typography::load());
         let mut e = Edge::new(f.clone());
-        let mut facts = phone::Facts { known: true, battery: 64, bright: 72, volume: (7, 15), time: "14:02".into(), day: "Thursday 24 December".into(), wifi: "Home".into(), wifi_saved: true, bluetooth: true, ..Default::default() };
+        let mut facts = phone::Facts { known: true, battery: 64, bright: 72, volume: (7, 15), time: "14:02".into(), day: "Thursday 24 December".into(), wifi: phone::Radio::On, bluetooth: phone::Radio::On, ..Default::default() };
         facts.full_line = "Full around 16:40".into();
         e.told(facts);
         let mut p = Phone { e, p: Pictures::new(), f, t: 0.0, beat: 0.0, out: vec![0; 720 * 1600], said: String::new(), did: Vec::new(), frames: 0, whole: None, finger: None };
@@ -354,7 +354,7 @@ fn pull_finds_it_drawn(blurs: bool) {
     let t = a.t;
     (0..100).take_while(|_| a.p.owes(&a.e).then(|| a.p.ahead(&mut a.e, &f, t)).is_some()).count();
     assert!(!a.p.owes(&a.e));
-    let gone = phone::Facts { wifi: String::new(), ..a.e.facts.clone() };
+    let gone = phone::Facts { wifi: phone::Radio::Off, ..a.e.facts.clone() };
     for p in [&mut a, &mut b] {
         p.e.wakes(p.t);
         p.e.told(gone.clone());
@@ -7157,4 +7157,51 @@ fn what_arranging_costs() {
             }
         }
     }
+}
+
+#[test]
+fn radio_tiles_request_power_and_wait_for_the_phone() {
+    let _look = worn();
+    for slim in [false, true] {
+        let mut p = pulled_down(&[], slim);
+        let x = |i| panel::plan(slim).column(i) + 28.0;
+        p.tap(x(0), KEYS);
+        p.tap(x(1), KEYS);
+        let did = p.did();
+        assert!(did.contains("radios wifi off") && did.contains("radios bluetooth off"), "{did}");
+        assert!(p.e.open && !did.contains("settings"));
+        assert_eq!(p.e.facts.wifi, phone::Radio::On);
+        p.e.told(phone::Facts { wifi: phone::Radio::Off, bluetooth: phone::Radio::Pending, ..p.e.facts.clone() });
+        p.tap(x(0), KEYS);
+        assert!(p.did().contains("radios wifi on"));
+        p.tap(x(1), KEYS);
+        let did = p.did();
+        assert!(!did.contains("commit") && !did.contains("bluetooth"), "{did}");
+        assert!(panel::switched(&p.e)[1], "a pending off is still lit");
+        p.e.told(phone::Facts { bluetooth: phone::Radio::On, ..p.e.facts.clone() });
+        assert!(panel::switched(&p.e)[1], "the switch was refused");
+        p.e.told(phone::Facts { bluetooth: phone::Radio::Off, ..p.e.facts.clone() });
+        p.tap(x(1), KEYS);
+        assert!(p.did().contains("radios bluetooth on"));
+        p.e.told(phone::Facts { bluetooth: phone::Radio::Unavailable, ..p.e.facts.clone() });
+        p.tap(x(1), KEYS);
+        let did = p.did();
+        assert!(did.contains("set ui.settings bluetooth") && did.contains("open /apps/settings")
+            && !did.contains("radios bluetooth"), "{did}");
+    }
+}
+
+#[test]
+fn brightness_drag_feels_the_quarters_without_snapping() {
+    let _look = worn();
+    let mut p = pulled_down(&[], false);
+    let (left, width) = p.e.plan().line();
+    // Start at 72%, cross 50% and 25%, then move a little within a quarter.
+    p.drag((left + 0.8 * width, LIGHT), (left + 0.24 * width, LIGHT), 1.0, false);
+    let did = p.did();
+    assert_eq!(did.matches("haptic tick").count(), 2, "{did}");
+    assert!((0.1..0.24).contains(&p.e.bright.level()));
+    p.event(TOUCH_MOVE, left + 0.26 * width, LIGHT, 0);
+    p.frame();
+    assert!(!p.did().contains("haptic"));
 }
