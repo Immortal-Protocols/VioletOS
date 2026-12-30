@@ -74,7 +74,8 @@ impl Book {
             let (name, generation) = core::str::from_utf8(d).ok()?.trim_end().split_once(' ')?;
             Some(Removed { name: String::from(name), generation: generation.parse().ok()?, until: 0 })
         });
-        let ask_internet = fs.with(INTERNET_PREF, |bytes| bytes != b"on").unwrap_or(false);
+        // (nothing chosen in Settings yet, or a file that says neither: ask)
+        let ask_internet = fs.with(INTERNET_PREF, |bytes| bytes != b"on").unwrap_or(true);
         Book { table, grants, ask_internet, told: Vec::new(), removed: removed.flatten() }
     }
     /// A built-in app shares /data that an app of this name would own.

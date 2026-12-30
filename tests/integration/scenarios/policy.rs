@@ -765,8 +765,18 @@ fn revoking_mic_consent_immediately_stops_capture_and_drops_background_reason() 
 fn automatic_internet_only_answers_undecided_declared_network_access() {
     let mut w = World::boot(Image::new());
     let settings = w.open_app("settings");
-    assert_eq!(w.app(settings).sys("auto-internet"), "on");
+    // Nothing chosen: an app that declares the Internet waits for a yes.
+    assert_eq!(w.app(settings).sys("auto-internet"), "off");
     w.install("forecast", "caps: net\n");
+    let app = w.open_app("forecast");
+    assert_eq!(w.app(app).sys("consent net"), "pending");
+    assert!(w.app(app).socket(AF_INET, SOCK_STREAM).is_err(), "no socket while the question stands");
+    // Turned on in Settings, before this version or now: kept across a restart.
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("auto-internet on"), "ok");
+    let mut w = w.reboot();
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("auto-internet"), "on");
     let app = w.open_app("forecast");
     assert_eq!(w.app(app).sys("auto-internet off"), "error not allowed (needs system)");
     assert_eq!(w.app(app).sys("consent net"), "allow");
