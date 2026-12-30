@@ -16,7 +16,18 @@ const ROOT: &str = "/apps/agent-zoey";
 // Keep the original byte boundary for matching later deltas and slicing the
 // confirmed suffix. Only strip presentation markers at the voice model boundary.
 fn spoken(text: &str) -> String {
-    text.replace("**", "").replace("__", "").replace('`', "")
+    // Keep a Markdown label, omit the destination. Leave pronunciation to Phonon.
+    static LINKS: OnceLock<regex::Regex> = OnceLock::new();
+    static SPACE: OnceLock<regex::Regex> = OnceLock::new();
+    let links = LINKS.get_or_init(|| regex::Regex::new(
+        r"(?i)\[([^\]]*)\]\(https?://(?:[^()\s]|\([^()]*\))*\)|<?\b(?:https?://|www\.)[^\s)>\]]*[^\s)>\].,!?;:]>?"
+    ).unwrap());
+    let space = SPACE.get_or_init(|| regex::Regex::new(r"\s+([.,!?;:])|\s{2,}").unwrap());
+    let plain = text.replace("**", "").replace("__", "").replace('`', "");
+    let clean = links.replace_all(&plain, "$1");
+    space.replace_all(clean.trim(), |m: &regex::Captures<'_>| {
+        m.get(1).map_or_else(|| " ".to_owned(), |v| v.as_str().to_owned())
+    }).into_owned()
 }
 
 fn sentence(text: &str) -> Option<&str> {
@@ -171,7 +182,7 @@ fn speculate<W: Write>(
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
             }
         };
-        if tail.is_empty() || stopped.load(Ordering::Acquire) {
+        if !tail.contains(char::is_alphanumeric) || stopped.load(Ordering::Acquire) {
             return None;
         }
         progress.lock().unwrap().words.piece(1, 2, &tail, &[]);
@@ -275,6 +286,7 @@ impl Playback {
         let Some(line) = sentence(partial) else {
             return;
         };
+        if !spoken(line).contains(char::is_alphanumeric) { return; }
         let candidate = line.to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
@@ -578,11 +590,13 @@ fn speak<W: Write>(
         return Ok(());
     }
     super::timing::mark("synth_start", text.len());
-    let stream = synth.stream(&spoken(text)).map_err(|_| FAILED)?;
+    let clean = spoken(text);
+    if !clean.contains(char::is_alphanumeric) { return Ok(()); }
+    let stream = synth.stream(&clean).map_err(|_| FAILED)?;
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
-    track.lock().unwrap().words.piece(1, 1, &spoken(text), &[]);
+    track.lock().unwrap().words.piece(1, 1, &clean, &[]);
     let progress = track.clone();
     let mut stream = stream;
     let blocks = std::iter::from_fn(move || {
@@ -601,6 +615,20 @@ fn speak<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn links_keep_labels_in_speech_and_captions() {
+        assert_eq!(spoken("Read [the forecast](https://weather.example/a?q=1) today."), "Read the forecast today.");
+        assert_eq!(spoken("Shared https://example.com. Next."), "Shared. Next.");
+        assert_eq!(spoken("See <https://example.com> and http://example.org now."), "See and now.");
+        assert_eq!(spoken("https://example.org/a"), "");
+        assert_eq!(spoken("A **bold** hello."), "A bold hello.");
+        assert_eq!(spoken("See [Venice](https://example.org/Venice_(CA))."), "See Venice.");
+        assert_eq!(spoken("Try www.example.com now."), "Try now.");
+        let clean = spoken("“Hello” (again) at **59°F**. See [the forecast](https://weather.example).");
+        let input = ptts::preprocess::normalize_text(&clean, Lang::En, ptts::preprocess::Rules::DEFAULT);
+        assert!(input.contains("again") && input.contains("forecast"));
+        assert!(!input.contains(['(', ')']) && !input.contains("https"));
+    }
     #[test]
     fn captions_follow_written_audio_across_the_streamed_sentence_boundary() {
         let mut c = Captions::default();
