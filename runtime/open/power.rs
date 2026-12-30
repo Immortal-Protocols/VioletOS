@@ -12,7 +12,7 @@
 use alloc::string::String;
 
 use super::abi::*;
-use super::lock::{self, Press};
+use super::lock;
 use super::{data, request, sys, trusted_ui, Runtime, HOME_APP};
 use crate::log;
 use crate::protocol::*;
@@ -30,6 +30,7 @@ pub struct Power {
     quiet: bool,
     phone_hold: Option<String>,
     phone_blocked: bool,
+    waking_press: bool,
     /// The screen is off.
     pub asleep: bool,
 }
@@ -77,25 +78,34 @@ impl Runtime {
                     self.power.phone_hold = None;
                 }
             }
-            match press {
-                Some(Press::Short) if self.power.asleep => self.screen_on(),
-                // (9 Dec, the owner: "to close the agent you should just need to press the button again
-                // once: while the agent is on you can't put the phone out until you close the agent
-                // first and then tap again") a press while the agent is on sends it away
-                Some(Press::Short) if self.agent_on() => {
-                    let verb = self.toggle_agent_voice_call(now);
-                    log!("power key pressed: the agent goes ({verb})");
+            if let Some(press) = press {
+                let context=lock::KeyContext {
+                    awake: !self.power.asleep,
+                    covered: trusted_ui::covers(),
+                    shortcut: !self.setting("fp.agentHold").is_some_and(|v|v.trim() == "off"),
+                    mac: lock::mac_controls(self.setting("agent.voice").as_deref(), self.setting("agent.mode").as_deref(), option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")),
+                    voice_on: self.agent_on(),
+                    waking: self.power.waking_press,
+                };
+                match lock::action(press, context) {
+                    lock::KeyAction::Wake => { self.power.waking_press=true; self.screen_on(); }
+                    lock::KeyAction::Sleep => self.screen_off(),
+                    lock::KeyAction::EndAndSleep => {
+                        self.toggle_agent_voice_call(now);
+                        self.screen_off();
+                    },
+                    lock::KeyAction::ToggleVoice => {
+                        if self.agent_behind() {
+                            self.shell.places.side.calls();
+                            let verb=self.toggle_agent_voice_call(now);
+                            log!("power key pressed: the agent goes ({verb})");
+                        }
+                    }
+                    lock::KeyAction::Hold => self.power_hold(now),
+                    lock::KeyAction::Nothing => (),
                 }
-                Some(Press::Short) => self.screen_off(),
-                // (9 Dec, the owner: a press turns the screen on or off, a hold brings the agent at once;
-                // 25 Dec: and two presses bring nothing. Power off is in Settings, which asks first)
-                // (Settings, Agent: with "Hold the power key" off a hold is a press like any other)
-                Some(Press::Long) if self.setting("fp.agentHold").is_some_and(|v| v.trim() == "off") => {
-                    if self.power.asleep { self.screen_on() } else { self.screen_off() }
-                }
-                Some(Press::Long) => self.power_hold(now),
-                None => {}
             }
+            if !down { self.power.waking_press=false; }
             return;
         }
         if super::key_pending() || now.wrapping_sub(self.power.polled_ns) < if self.power.quiet { 2_000_000_000 } else { KEY_POLL_NS } {
