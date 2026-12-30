@@ -877,7 +877,7 @@ impl Mux {
                 let h = le16(e, 1);
                 if e[0] == 0 && (h > 0x0eff || self.owner(h).is_some()) { return; }
                 let addr: [u8; 6] = e[3..9].try_into().unwrap();
-                let owner = if self.paging.is_some_and(|(_, a)| a == addr) && (e[0] != 0 || e[9] == 1) {
+                let owner = if self.paging_live && self.paging.is_some_and(|(_, a)| a == addr) && (e[0] != 0 || e[9] == 1) {
                     self.paging_live = false;
                     self.paging.take().unwrap().0
                 } else {

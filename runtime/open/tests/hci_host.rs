@@ -1053,3 +1053,34 @@ fn reconnect_during_prior_classic_cancel_completion_succeeds() {
     assert!(evs.iter().any(|p| p[1] == 0x03 && p[3] == 0), "retry completion must reach host");
     assert_ne!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0406), "retry link must not be disconnected");
 }
+
+#[test]
+fn stale_classic_completion_does_not_claim_queued_reconnect() {
+    let mut b = Bench::new(8);
+    let host = open(&mut b, 0, true);
+    let addr = [1, 2, 3, 4, 5, 6];
+    let create = cmd(0x0405, &[1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+    let cancel = cmd(0x0408, &addr);
+
+    // First attempt is live and cancelled; Command Complete for BR_CANCEL clears paging.
+    b.write(host, &create).unwrap();
+    b.write(host, &cancel).unwrap();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0), (0x0408, 0)]);
+
+    // Rapid reconnect is queued (in flight before Command Status, so paging_live is false).
+    b.ctl.silent = true;
+    b.write(host, &create).unwrap();
+
+    // Old attempt's late Connection Complete (error 0x02) arrives before retry's Command Status.
+    b.from_controller(&ev(0x03, &[0x02, 0, 0, 1, 2, 3, 4, 5, 6, 1, 0]));
+    assert!(b.read(host).is_empty(), "stale completion must not claim queued retry");
+
+    // Controller acknowledges retry BR_CREATE, then completes it.
+    b.ctl.silent = false;
+    b.from_controller(&ev(0x0f, &[0, 1, 0x05, 0x04]));
+    assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
+    b.from_controller(&ev(0x03, &[0, 12, 0, 1, 2, 3, 4, 5, 6, 1, 0]));
+    let evs = b.read(host);
+    assert!(evs.iter().any(|p| p[1] == 0x03 && p[3] == 0), "retry completion must reach host");
+    assert_ne!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0406), "retry link must not be disconnected");
+}
