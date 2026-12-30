@@ -76,6 +76,27 @@ VIOLET_TOOLS = [
     _named("remove_app", "Remove an installed app from the VioletOS phone. Only after the owner agreed to remove that app."),
     {
         "type": "function",
+        "name": "app_api",
+        "description": (
+            "Discover or invoke an app-owned violet::app_api operation on the foreground app of the "
+            "selected device. Use action='discover' to read the foreground app's live pid and advertised "
+            "methods, then action='call' with that pid and method to run an operation and receive its result."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["discover", "call"]},
+                "pid": {"type": "integer", "minimum": 1},
+                "method": {"type": "string"},
+                "payloadText": {"type": "string"},
+                "payloadHex": {"type": "string"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
         "name": "share_app",
         "description": (
             "Publish an app built for the phone as a public GitHub repository under the owner's account, "
@@ -564,6 +585,8 @@ class VioletConductor(CodexConductor):
             return self.bridge.call(name, {"name": a["name"]}, timeout=120), None
         if name in ("open_app", "remove_app"):
             return self.bridge.call(name, a, timeout=20), None
+        if name == "app_api":
+            return self.bridge.call("app_api", a, timeout=15), None
         if name == "update_task" and self._build(a.get("task_id")):
             return self.update_build(int(a["task_id"]), str(a.get("instruction", ""))), None
         if name == "cancel_task" and self._build(a.get("task_id")):

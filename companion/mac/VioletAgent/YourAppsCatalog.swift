@@ -431,6 +431,7 @@ enum StepFold {
         if t.hasSuffix("apps_list") { return "Looked at the apps" }
         if t.hasSuffix("_logs") { return "Read the log" }
         if t.hasSuffix("ui_tree") { return "Read the screen" }
+        if t == "app_api" { return "Used the app" }
         if t.hasSuffix("_status") || t.hasSuffix("_stats") { return "Checked Preview" }
         return "Used a tool"
     }

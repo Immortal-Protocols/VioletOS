@@ -423,5 +423,37 @@ class VioletPhoneTest(unittest.TestCase):
         self.assertIn("off", tool_body["error"].lower())
 
 
+class AppAPIToolTest(unittest.TestCase):
+    def test_conductor_exposes_single_target_agnostic_app_api_tool(self):
+        from violet_voice.conductor import VIOLET_TOOLS, VioletConductor
+        from violet_voice.local_inkling import VIOLET_LOCAL_TOOLS
+
+        api_tools = [t for t in VIOLET_TOOLS if "app_api" in t["name"]]
+        self.assertEqual([t["name"] for t in api_tools], ["app_api"])
+        props = api_tools[0]["inputSchema"]["properties"]
+        self.assertEqual(props["action"]["enum"], ["discover", "call"])
+        self.assertNotIn("id", props)
+        self.assertNotIn("waitMs", props)
+
+        local_api_tools = [t["function"] for t in VIOLET_LOCAL_TOOLS if "app_api" in t["function"]["name"]]
+        self.assertEqual([t["name"] for t in local_api_tools], ["app_api"])
+        self.assertEqual(local_api_tools[0]["parameters"]["properties"]["action"]["enum"], ["discover", "call"])
+
+        calls = []
+
+        class FakeBridge:
+            def call(self, name, args, timeout=20):
+                calls.append((name, args, timeout))
+                return {"ok": True, "status": "ok", "pid": 7, "app": "calculator", "methods": ["value", "clear"]}
+
+        conductor = VioletConductor.__new__(VioletConductor)
+        conductor.bridge = FakeBridge()
+        res, img = conductor._conversation_tool("app_api", {"action": "discover"})
+        self.assertIsNone(img)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["app"], "calculator")
+        self.assertEqual(calls, [("app_api", {"action": "discover"}, 15)])
+
+
 if __name__ == "__main__":
     unittest.main()
