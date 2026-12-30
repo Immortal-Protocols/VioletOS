@@ -68,6 +68,9 @@ pub struct Board {
     window: Vec<u8>,
     /// What Display last told the USB worker (its status page's word 451).
     pub usb_word: u32,
+    /// The Fingerprint service's page, where there is one, and what Display ordered of it.
+    pub fp: Option<server::FpState>,
+    pub fp_orders: Vec<(u32, u32)>,
     /// The panel driven or not (`set_panel`), and whether the screen was black when it was told.
     pub panel: Vec<(bool, bool)>,
 }
@@ -180,6 +183,12 @@ impl server::Board for Board {
     fn usb_access(&mut self, word: u32) {
         self.usb_word = word;
     }
+    fn fp_state(&mut self) -> Option<server::FpState> {
+        self.fp
+    }
+    fn fp_order(&mut self, op: u32, id: u32) {
+        self.fp_orders.push((op, id));
+    }
     fn kdf_iterations(&mut self) -> u32 {
         // The phone times kdf::PROBE iterations on its clock; this clock
         // stands still, so the key block's least count.
@@ -230,6 +239,8 @@ pub fn start() {
         ring_live: false,
         window: vec![0; 4096],
         usb_word: 0,
+        fp: None,
+        fp_orders: Vec::new(),
         panel: Vec::new(),
     };
     DISPLAY.with(|d| *d.borrow_mut() = Some((server::Display::new(), board)));

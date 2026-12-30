@@ -132,7 +132,9 @@ struct State {
     battery_form: Option<u32>,
     /// The night light's settings have to be read (again).
     night_stale: bool,
-    pub(super) fp_unlock: Option<bool>,
+    /// What became of the last question to Display about the fingers (`finger`).
+    finger_ask: Decision,
+    finger_asked: bool,
     battery_checked: Option<u64>,
     battery_present: bool,
     /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
@@ -192,7 +194,8 @@ fn st() -> &'static mut State {
             time_24h: None,
             battery_form: None,
             night_stale: true,
-            fp_unlock: None,
+            finger_ask: Decision::Ask,
+            finger_asked: false,
             battery_checked: None,
             battery_present: false,
             battery_percent: 0,
@@ -277,20 +280,41 @@ pub fn shown_over() -> bool {
 pub fn locked() -> bool {
     st().word & ST_LOCKED != 0
 }
-/// Notify Display whether fingerprint lock-screen unlock is enabled.
-pub fn fp_unlock_set(on: bool) -> bool {
-    let r = call(Message::new(EXECUTE, SCREEN_FP, on as u32));
-    if r.op == OK {
-        st().fp_unlock = Some(r.arg == 1);
-        true
-    } else {
-        false
+/// Ask Display to change what opens the phone with a finger, or which fingers do (protocol.rs
+/// FINGER_*). It asks for the passcode and gives the order itself; here is only heard how it went.
+pub fn finger(op: u32, id: u32) -> &'static str {
+    if st().consent.prompt.is_some() {
+        return "error not now\n";
     }
+    let r = call(Message::new(EXECUTE, SCREEN_FP, op).with_arg(id));
+    match (r.op, r.arg) {
+        (OK, 0) => "ok\n",
+        (OK, _) => {
+            (st().finger_asked, st().finger_ask) = (true, Decision::Ask);
+            note("fingerprint passcode");
+            "ok pending\n"
+        }
+        (INVALID, _) => "error needs a passcode\n",
+        _ => "error not now\n",
+    }
+}
+/// How the last `finger` that said "ok pending" went.
+pub fn finger_answer() -> &'static str {
+    match st().finger_ask {
+        _ if !st().finger_asked => "none",
+        Decision::Ask => "pending",
+        Decision::Allow => "allowed",
+        Decision::Deny => "denied",
+    }
+}
+/// A finger opens the phone, as Display and Storage have it.
+pub fn finger_opens() -> bool {
+    st().word & ST_FINGER != 0
 }
 /// True when lock-screen fingerprint unlock should actively arm identification.
 pub fn fp_armed() -> bool {
     let w = st().word;
-    locked() && (w & ST_OPENED != 0) && (w & ST_FP_LOCKOUT == 0) && st().fp_unlock == Some(true)
+    locked() && (w & ST_OPENED != 0) && (w & ST_FP_LOCKOUT == 0) && finger_opens()
 }
 /// Display's state word as it last answered.
 pub fn word() -> u32 {
@@ -943,10 +967,6 @@ impl Runtime {
         if st().battery_form.is_none() {
             battery_set(&self.setting("fp.battery").unwrap_or_default());
         }
-        if st().fp_unlock.is_none() && opened() {
-            let on = self.setting("fp.unlock").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"));
-            fp_unlock_set(on);
-        }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
         let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 } | st().battery_form.unwrap_or(0);
@@ -1107,9 +1127,6 @@ impl Runtime {
         if events & EV_CHANGED != 0 {
             let set = st().word & ST_PIN_SET != 0;
             note(if set { "passcode set" } else { "passcode off" });
-            if !set {
-                fp_unlock_set(false);
-            }
         }
         let migration_answer = events & (EV_ANSWER | EV_CREDENTIAL_MIGRATION)
             == (EV_ANSWER | EV_CREDENTIAL_MIGRATION);
@@ -1154,6 +1171,10 @@ impl Runtime {
         } else if events & EV_ANSWER != 0 && answered == sysui::USB_PROMPT_PID {
             st().usb_asking = false;
             note(if events & EV_ALLOW != 0 { "usb access on" } else { "usb access not turned on" });
+        } else if events & EV_ANSWER != 0 && answered == FINGER_PID {
+            let allow = events & EV_ALLOW != 0;
+            st().finger_ask = if allow { Decision::Allow } else { Decision::Deny };
+            note(if allow { "fingerprint change allowed" } else { "fingerprint change refused" });
         } else if events & EV_ANSWER != 0 && st().enroll_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
             let (_, pubkey, mac_name) = st().enroll_prompt.take().unwrap();
             let allow = events & EV_ALLOW != 0;

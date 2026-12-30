@@ -57,6 +57,9 @@ const DIRTY: usize = 32;
 pub const OWNERS: usize = 120;
 const REC: usize = 32;
 const SYS: &[u8] = b".vfs";
+/// The fingerprint templates and their next copy (services/fingerprint/process.rs): there for
+/// that service alone (`Vfs::fingers`), so nobody else takes a finger away or puts one back.
+const FINGERS: [&[u8]; 2] = [b".fp.db", b".fp.db.tmp"];
 /// Names the runtime keeps for Settings (wifi.rs; shared to it by its
 /// manifest), not an app's own: the system's, like the dot names, so that
 /// the reserve keeps saving them on a full volume.
@@ -177,6 +180,8 @@ pub struct Vfs<D: BlockDev> {
     /// mounted again before the next request, which is then answered ESTALE.
     broken: bool,
     pub epoch: u32,
+    /// The request being served is the Fingerprint service's (mount.rs `serve`).
+    pub fingers: bool,
     /// Why /data is not available (`diag`). Kept by value so that the whole
     /// server starts as zeros.
     why: [u8; 24],
@@ -230,6 +235,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
             ready: false,
             broken: false,
             epoch: 0,
+            fingers: false,
             why: [0; 24],
             why_len: 0,
             fault: [0; FAULT],
@@ -792,7 +798,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
         if p.is_empty() {
             return Ok((0, ROOT, p));
         }
-        if top(p) == SYS {
+        if top(p) == SYS || (!self.fingers && FINGERS.contains(&top(p))) {
             return Err(ENOENT);
         }
         let mut dir = ROOT;

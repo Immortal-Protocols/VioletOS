@@ -715,13 +715,15 @@ fn usb_access_is_off_until_turned_on_and_both_copies_say_so() {
 
 #[test]
 fn each_approval_is_a_bit_of_its_own() {
-    let has = |d: &TestDisk| crypt::params(&mut d.clone(), &root()).map(|p| (p.usb, p.screen)).unwrap();
+    let has = |d: &TestDisk| crypt::params(&mut d.clone(), &root()).map(|p| (p.usb, p.screen, p.finger)).unwrap();
     let (mut disk, _) = with_pin(4);
     for (which, on, want) in [
-        (crypt::ACCESS_SCREEN, true, (false, true)),
-        (crypt::ACCESS_USB, true, (true, true)),
-        (crypt::ACCESS_SCREEN, false, (true, false)),
-        (crypt::ACCESS_USB, false, (false, false)),
+        (crypt::ACCESS_SCREEN, true, (false, true, false)),
+        (crypt::ACCESS_USB, true, (true, true, false)),
+        (crypt::ACCESS_FINGER, true, (true, true, true)),
+        (crypt::ACCESS_SCREEN, false, (true, false, true)),
+        (crypt::ACCESS_FINGER, false, (true, false, false)),
+        (crypt::ACCESS_USB, false, (false, false, false)),
     ] {
         crypt::set_access(&mut disk, &root(), which, on).unwrap();
         assert_eq!(has(&disk), want);

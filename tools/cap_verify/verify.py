@@ -675,8 +675,15 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
             for o in graph.objects_by_tag("fp_shared")
             if "STORAGE" in graph.holders_of_object(o.obj_id)
         ]
+        # Orders to enrol or delete a finger: Display gives them, after the passcode.
+        fp_orders = [
+            o
+            for o in graph.objects_by_tag("fp_shared")
+            if closure.has("DISPLAY", AUTH_WRITE, o.obj_id)
+        ]
         sensitive_categories.extend(
             [
+                ("Display->Fingerprint orders", fp_orders, {"DISPLAY", "FINGERPRINT"}),
                 ("Fingerprint MMIO GPIOs", graph.objects_by_tag("fp_mmio"), {"FINGERPRINT"}),
                 ("Fingerprint TA (FG_PA_FP_TA)", graph.objects_by_tag("fp_ta"), {"FINGERPRINT"}),
                 ("Fingerprint SHMBridge (FG_PA_FP_SHM)", graph.objects_by_tag("fp_shm"), {"FINGERPRINT"}),

@@ -59,6 +59,9 @@ const CHECKING_MS: u32 = 8;
 
 const FP_MAGIC: u32 = 0x3130_5046;
 const FP_CMD_IDENTIFY: u32 = 4;
+/// What the service's page calls an enrolment, and one that ended well.
+const FP_KIND_ENROL: u32 = 1;
+const FP_OS_DONE: u32 = 3;
 const FP_OS_MATCH: u32 = 4;
 const FP_OS_NOMATCH: u32 = 5;
 const FP_OS_BAD_QUALITY: u32 = 6;
@@ -247,6 +250,8 @@ pub trait Board: Hardware {
     /// the USB worker before anything Display draws after this returns.
     fn usb_access(&mut self, _word: u32) {}
     /// Latest read-only snapshot from the Fingerprint service (None if not mapped).
+    /// An order for the Fingerprint service (protocol.rs FINGER_*), on the page only Display writes.
+    fn fp_order(&mut self, _op: u32, _id: u32) {}
     fn fp_state(&mut self) -> Option<FpState> {
         None
     }
@@ -789,13 +794,14 @@ enum SystemStage {
     Refused,
 }
 
-/// That prompt (`Display::ask_system`).
+/// That prompt (`Display::ask_system`), or the pad alone (`Display::finger`).
 #[derive(Clone, Copy)]
 struct SystemAsk {
     pid: u32,
     /// Which of trusted.rs `is_system_cap`'s.
     cap: u32,
     /// The SHA-256 of the manifest the prompt was worded from, for the two worded from one.
+    /// With no `cap`: what is to be done about the fingers (SCREEN_FP's value and arg).
     manifest: [u8; 32],
     stage: SystemStage,
 }
@@ -1023,7 +1029,7 @@ pub struct Display {
     brightness: u8,
     /// Ephemeral user-authorized screen share grant bound to a foreground pid.
     screen_share: Option<ScreenShare>,
-    /// The person is being asked about a whole system or USB access (trusted.rs `is_system_cap`).
+    /// The person is being asked about a whole system or USB access (trusted.rs `is_system_cap`), or for the passcode to a change of the fingers.
     system: Option<SystemAsk>,
     /// What `Board::usb_access` was told last (None: nothing yet); whether the pad or a question
     /// was up then, and until when what it left is still kept from the cable.
@@ -1033,8 +1039,8 @@ pub struct Display {
     /// Storage has a disk: something can be kept.
     disk: bool,
     snapshot: Snapshot,
-    /// Biometric unlock state (user toggle persisted in Settings, enabled when unlocked).
-    fp_unlock: bool,
+    /// An enrolment was ordered, and not heard to have ended well (`check_fp`).
+    fp_enrol: bool,
     fp_available: bool,
     fp_was_locked: bool,
     fp_seen_seq: u32,
@@ -1171,7 +1177,7 @@ impl Display {
             usb_hold: 0,
             disk: false,
             snapshot: Snapshot { id: 0, until: 0, state: SnapshotState::Idle, offset: 0, armed: false, mode: Mode::App, front: 0, requester: 0, grant_prompt: false },
-            fp_unlock: false,
+            fp_enrol: false,
             fp_available: false,
             fp_was_locked: false,
             fp_seen_seq: 0,
@@ -1603,14 +1609,9 @@ impl Display {
                 } else { Message::error(DENIED) }
             }
             SCREEN_FP => {
-                if self.ui.pass.locked || self.ui.pass.step.is_some() {
-                    Message::error(DENIED)
-                } else {
-                    self.fp_unlock = m.value != 0;
-                    self.fp_failures = 0;
-                    self.fp_note = "";
-                    self.dirty |= self.ui.mode() == Mode::Lock;
-                    Message::result(0).with_arg(self.fp_unlock as u32)
+                match self.finger(hw, m.value, m.arg) {
+                    Ok(pad) => Message::result(0).with_arg(pad as u32),
+                    Err(e) => Message::error(e),
                 }
             }
             SCREEN_LIP => self.lip(&m, now),
@@ -1707,6 +1708,7 @@ impl Display {
             | ((self.fp_failures >= FP_MAX_FAILURES) as u32) * ST_FP_LOCKOUT
             | (p.usb && p.opened && !p.locked) as u32 * ST_USB
             | p.screen as u32 * ST_SCREEN_ALLOWED
+            | p.finger as u32 * ST_FINGER
     }
 
     /// A finger is down, as the Open Runtime may know it: only while nothing
@@ -2697,7 +2699,7 @@ impl Display {
             && self.ui.pass.opened
             && self.ui.pass.step == Some(trusted::Step::Unlock)
             && !self.off
-            && self.fp_unlock
+            && self.ui.pass.finger
             && self.fp_available
             && self.fp_failures < FP_MAX_FAILURES
             && self.ui.pass.not_before <= now
@@ -2725,9 +2727,20 @@ impl Display {
             return;
         }
         self.fp_available = fp.enrolled_cnt > 0;
-        if !locked || self.off || !self.fp_unlock || !self.ui.pass.opened || !self.fp_available || self.ui.pass.busy() || self.ui.pass.not_before > now || self.fp_failures >= FP_MAX_FAILURES {
+        if self.fp_enrol {
+            if self.ui.pass.locked || self.off {
+                // The passcode was for a finger now, not for whoever holds the phone next.
+                self.fp_enrol = false;
+                hw.fp_order(FINGER_CANCEL, 0);
+            } else if fp.event_seq != self.fp_seen_seq && (fp.op_kind, fp.op_status) == (FP_KIND_ENROL, FP_OS_DONE) {
+                // It was added to open the phone: by the same passcode, it does.
+                self.fp_enrol = false;
+                self.finger_opens(hw, true);
+            }
+        }
+        if !locked || self.off || !self.ui.pass.finger || !self.ui.pass.opened || !self.fp_available || self.ui.pass.busy() || self.ui.pass.not_before > now || self.fp_failures >= FP_MAX_FAILURES {
             self.fp_seen_seq = fp.event_seq;
-            let want = if locked && !self.ui.pass.opened && self.fp_unlock && self.fp_available {
+            let want = if locked && !self.ui.pass.opened && self.ui.pass.finger && self.fp_available {
                 "PASSCODE REQUIRED"
             } else if locked && self.fp_failures >= FP_MAX_FAILURES {
                 "USE PASSCODE"
@@ -2862,11 +2875,11 @@ impl Display {
             return;
         }
         let keep = s.cap == trusted::CAP_OS_KEEP;
-        if here && s.stage == SystemStage::Allowed && !keep && self.ui.pass.approve() {
+        if here && s.stage == SystemStage::Allowed && !keep && self.ui.pass.approve(trusted::What::Allowed) {
             s.stage = SystemStage::Passcode;
             return;
         }
-        if here && s.stage == SystemStage::Passcode && step == Some(trusted::Step::Approve) {
+        if here && s.stage == SystemStage::Passcode && matches!(step, Some(trusted::Step::Approve(_))) {
             return;
         }
         let yes = match s.stage {
@@ -2876,7 +2889,10 @@ impl Display {
         };
         let s = *s;
         self.withdraw(s.pid);
-        let allow = here && yes && if s.cap == trusted::CAP_USB {
+        let allow = here && yes && if s.cap == 0 {
+            let word = |k: usize| u32::from_le_bytes([s.manifest[k], s.manifest[k + 1], s.manifest[k + 2], s.manifest[k + 3]]);
+            self.finger_now(hw, word(0), word(4))
+        } else if s.cap == trusted::CAP_USB {
             self.ui.pass.usb = keep_access(hw, vfsproto::GIVE_USB, true) == Some(true);
             if !self.ui.pass.usb {
                 // (not kept for certain: not left for a restart to find, either)
@@ -2896,6 +2912,71 @@ impl Display {
         };
         self.events = self.events & !(EV_ALLOW | EV_CREDENTIAL_MIGRATION) | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
         self.answered = s.pid;
+    }
+
+    /// SCREEN_FP: what the Open Runtime asks about the fingers that open the phone. True: the
+    /// pad is up, for the passcode that says it is the owner (`settle_system` goes on from
+    /// there). Whose fingers they are is worth as much as the passcode, so its word is not
+    /// enough; only what makes the phone harder to open goes without.
+    fn finger(&mut self, hw: &mut impl Board, op: u32, id: u32) -> Result<bool, u32> {
+        let what = match (op, id) {
+            (FINGER_OFF | FINGER_ON, _) => trusted::What::FingerOpens,
+            (FINGER_ENROL, _) => trusted::What::AddFinger,
+            (FINGER_REMOVE, 1..) => trusted::What::RemoveFinger,
+            (FINGER_CLEAR, _) => trusted::What::RemoveFingers,
+            _ => return Err(INVALID),
+        };
+        if hw.fp_state().is_none() {
+            return Err(INVALID);
+        }
+        if op == FINGER_OFF && !self.ui.pass.locked && self.ui.pass.step.is_none() {
+            return if self.finger_now(hw, op, id) { Ok(false) } else { Err(INVALID) };
+        }
+        if !self.focused || self.off || self.system.is_some() || !self.ui.pass.opened
+            || self.ui.mode() != Mode::App || self.question_closing() || self.prompt_response_pending()
+        {
+            return Err(DENIED);
+        }
+        if !self.ui.pass.is_set() {
+            // (with no passcode there is nothing for a finger to stand in for)
+            let done = matches!(op, FINGER_REMOVE | FINGER_CLEAR) && self.finger_now(hw, op, id);
+            return if done { Ok(false) } else { Err(INVALID) };
+        }
+        if !self.ui.pass.approve(what) {
+            return Err(DENIED);
+        }
+        let mut what = [0; 32];
+        what[..4].copy_from_slice(&op.to_le_bytes());
+        what[4..8].copy_from_slice(&id.to_le_bytes());
+        self.system = Some(SystemAsk { pid: FINGER_PID, cap: 0, manifest: what, stage: SystemStage::Passcode });
+        Ok(true)
+    }
+
+    fn finger_now(&mut self, hw: &mut impl Board, op: u32, id: u32) -> bool {
+        match op {
+            FINGER_OFF | FINGER_ON => self.finger_opens(hw, op == FINGER_ON),
+            _ => {
+                if op == FINGER_ENROL {
+                    self.fp_enrol = true;
+                    self.fp_seen_seq = hw.fp_state().map_or(0, |s| s.event_seq);
+                }
+                hw.fp_order(op, id);
+                true
+            }
+        }
+    }
+
+    /// Whether a finger opens the phone, from now on and after a restart.
+    fn finger_opens(&mut self, hw: &mut impl Board, on: bool) -> bool {
+        self.fp_failures = 0;
+        self.fp_note = "";
+        let kept = keep_access(hw, vfsproto::GIVE_FINGER, on) == Some(true);
+        if on && !kept {
+            // (not kept for certain: not left for a restart to find, either)
+            keep_access(hw, vfsproto::GIVE_FINGER, false);
+        }
+        self.ui.pass.finger = on && kept;
+        kept
     }
 
     /// USB access off: the cable is told first, then Storage.
@@ -4803,13 +4884,17 @@ pub fn key_call(hw: &mut impl Board, op: u32, data: &[u8]) -> Option<Info> {
         vfsproto::UNSURE => State::Unsure,
         _ => State::Closed,
     };
-    Some(Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, usb: k.usb, screen: k.screen })
+    Some(Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, usb: k.usb, screen: k.screen, finger: k.finger })
 }
 
 /// Have Storage keep what the person allowed or took back (`which`, vfsproto GIVE_*): whether it
 /// is certain to be so after a restart. None: Storage has no disk to keep it on.
 fn keep_access(hw: &mut impl Board, which: u8, on: bool) -> Option<bool> {
     let i = key_call(hw, vfsproto::SET_ACCESS, &[which | on as u8])?;
-    let is = if which == vfsproto::GIVE_SCREEN { i.screen } else { i.usb };
+    let is = match which {
+        vfsproto::GIVE_SCREEN => i.screen,
+        vfsproto::GIVE_FINGER => i.finger,
+        _ => i.usb,
+    };
     Some(i.state == State::Open && is == on)
 }

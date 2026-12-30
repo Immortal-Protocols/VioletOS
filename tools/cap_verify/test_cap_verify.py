@@ -250,6 +250,7 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
             ("1a", "sup", "seL4_CapRights_new(!server, 0, server, !server)", "seL4_CapRights_new(!server, 1, server, !server)", None, "replace"),
             ("1b", "sup", "grant(&procs[OPEN_RT].task, OPEN_SLOT_SENTINEL, procs[SENTINEL].ep, OPEN_RUNTIME_BADGE, false);", "give_open(OPEN_SLOT_SENTINEL, procs[SENTINEL].ep);", None, "replace"),
             ("5", "sup", None, "map_shared(window, d, 0x09810000, seL4_AllRights);\n      map_shared(window, &procs[OPEN_RT].task, 0x09810000, seL4_CanRead);", "map_shared(window, d, 0x09810000, seL4_AllRights);", "anchor"),
+            ("11", "sup", None, "map_shared(order_frame, &procs[FINGERPRINT].task, FP_ORDER_VA, seL4_CanRead);\n    map_shared(order_frame, &procs[OPEN_RT].task, 0x091c1000, seL4_AllRights);", "map_shared(order_frame, &procs[FINGERPRINT].task, FP_ORDER_VA, seL4_CanRead);", "anchor"),
             ("7", "sup",
              "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, rights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
              "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, seL4_AllRights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
@@ -402,6 +403,14 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
         self.assertFalse(report.theorem("C").passed)
         self.assertTrue(
             any("passcode page" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_11_fingerprint_orders_from_open_rt_caught(self) -> None:
+        """Only Display orders a finger enrolled or deleted: its page mapped into OPEN_RT must fail Theorem C."""
+        report = self._report("11")
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("Display->Fingerprint orders" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
         )
 
     def test_mutation_6_pool_overlap_with_root_key_caught(self) -> None:

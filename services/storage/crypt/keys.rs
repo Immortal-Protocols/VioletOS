@@ -29,7 +29,8 @@
 //!        so the lock screen opens on the keyboard)
 //!    24  PBKDF2 iterations
 //!    28  what the person allowed on Display (`set_access`; the rest zero): bit 0 USB
-//!        access, bit 2 the paired agent sees the screen. Bit 1 is kept for finger unlock.
+//!        access, bit 1 a finger opens the phone (gone with the passcode), bit 2 the paired
+//!        agent sees the screen.
 //!    32  PBKDF2 salt[16]   48 kek salt[16]
 //!    64  wrapped volume key[32]
 //!    96  wrap tag[32]: HMAC under the wrap tag key of bytes 0..8, 20..28 and
@@ -141,6 +142,9 @@ pub struct Params {
     /// Violet may see the screen (Settings > Agent): approved on Display's own
     /// sheet. Reported as `usb` is.
     pub screen: bool,
+    /// A finger opens the phone: turned on with the passcode, on Display's own
+    /// pad, and off with it. Reported as `usb` is.
+    pub finger: bool,
 }
 
 /// A new passcode: its PBKDF2 value and the parameters that produced it.
@@ -194,8 +198,9 @@ const FLAG_ALNUM: u32 = 2;
 /// What `set_access` keeps. An earlier build drops the bits it does not know, so going back to
 /// one and forward again leaves them off.
 pub const ACCESS_USB: u32 = 1;
+pub const ACCESS_FINGER: u32 = 2;
 pub const ACCESS_SCREEN: u32 = 4;
-const ACCESS: u32 = ACCESS_USB | ACCESS_SCREEN;
+const ACCESS: u32 = ACCESS_USB | ACCESS_FINGER | ACCESS_SCREEN;
 const SEALED: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -281,7 +286,7 @@ impl Block {
         })
     }
     fn params(&self) -> Params {
-        Params { pin_set: self.flags & FLAG_PIN != 0, alnum: self.flags & FLAG_ALNUM != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations, usb: self.access & ACCESS_USB != 0, screen: self.access & ACCESS_SCREEN != 0 }
+        Params { pin_set: self.flags & FLAG_PIN != 0, alnum: self.flags & FLAG_ALNUM != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations, usb: self.access & ACCESS_USB != 0, screen: self.access & ACCESS_SCREEN != 0, finger: self.access & ACCESS_FINGER != 0 }
     }
     /// Wrap `key` under the root key and, if given, a passcode.
     fn wrap(&mut self, root: &RootKey, key: &VolumeKey, pin: Option<&NewPin>, kek_salt: &[u8; 16]) {
@@ -497,6 +502,10 @@ pub fn set_pin<B: BlockDev>(dev: &mut B, root: &RootKey, old: Option<&PinSecret>
     let (key, mut block, mut at) = attempt(dev, root, old, throttle, now)?;
     let seal = seal_key(root);
     block.wrap(root, &key, new, kek_salt);
+    if new.is_none() {
+        // It stands in for the passcode: the next one starts without it.
+        block.access &= !ACCESS_FINGER;
+    }
     store(dev, &seal, &mut block, &mut at)?;
     // In effect from here on; see above for a second copy that fails.
     let _ = store(dev, &seal, &mut block, &mut at);

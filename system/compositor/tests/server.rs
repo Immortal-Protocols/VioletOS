@@ -27,6 +27,7 @@ struct KeyBlock {
     /// USB access as the block keeps it; a disk that keeps no change of it.
     usb: bool,
     screen: bool,
+    finger: bool,
     usb_stuck: bool,
     fail_unlocks: u32,
 }
@@ -117,6 +118,8 @@ struct Phone {
     clean: Vec<(u32, u32, u32)>,
     shown_to_usb: Vec<(u32, u32, u64)>,
     fp: Option<FpState>,
+    /// What the Fingerprint service was ordered to do.
+    fp_orders: Vec<(u32, u32)>,
 }
 
 /// A panel that scans scanout top to bottom LINES lines a frame (the last 40 blanking), and
@@ -189,6 +192,7 @@ impl Phone {
             gen: 0,
             row_gen: vec![0; H as usize],
             fp: None,
+            fp_orders: Vec::new(),
         }
     }
     /// A panel scanning from now, writes costing `px_ns` a pixel.
@@ -435,6 +439,7 @@ impl Board for Phone {
                 }
             }
             if state == vfsproto::OPEN {
+                k.finger &= flags & vfsproto::KEY_NEW != 0;
                 k.pin = (flags & vfsproto::KEY_NEW != 0).then(|| {
                     (rest[56..88].try_into().unwrap(), rest[8..24].try_into().unwrap(), vfsproto::le32(rest, 4), flags & vfsproto::KEY_ALNUM != 0)
                 });
@@ -445,6 +450,7 @@ impl Board for Phone {
             match data[0] & !1 {
                 vfsproto::GIVE_USB => k.usb = on,
                 vfsproto::GIVE_SCREEN => k.screen = on,
+                vfsproto::GIVE_FINGER => k.finger = on,
                 other => panic!("no approval {other}"),
             }
         }
@@ -453,7 +459,7 @@ impl Board for Phone {
             Some((_, salt, n, a)) => (true, salt, n, a),
             None => (false, [0; 16], 0, false),
         };
-        let info = vfsproto::KeyInfo { state, pin_set, alnum, formatted: false, seal: 0, failures: k.failures, iterations, wait: trusted::backoff_secs(k.failures) as u32, salt, usb: k.usb && state == vfsproto::OPEN, screen: k.screen && state == vfsproto::OPEN };
+        let info = vfsproto::KeyInfo { state, pin_set, alnum, formatted: false, seal: 0, failures: k.failures, iterations, wait: trusted::backoff_secs(k.failures) as u32, salt, usb: k.usb && state == vfsproto::OPEN, screen: k.screen && state == vfsproto::OPEN, finger: k.finger && state == vfsproto::OPEN };
         info.encode(&mut self.window[vfsproto::REPLY..vfsproto::REPLY + vfsproto::KEYINFO]);
         vfsproto::reply(&mut self.window, 0, 0, state, vfsproto::KEYINFO, false);
         OK
@@ -494,6 +500,9 @@ impl Board for Phone {
     }
     fn fp_state(&mut self) -> Option<FpState> {
         self.fp
+    }
+    fn fp_order(&mut self, op: u32, id: u32) {
+        self.fp_orders.push((op, id));
     }
 }
 
@@ -1115,7 +1124,7 @@ fn a_system_is_approved_only_with_the_passcode_where_there_is_one() {
         begin(&mut d, &mut p);
         how(&mut d, &mut p);
         assert_eq!((heard(&mut d, &mut p), p.systems.approved), (answer, None));
-        assert!(d.ui.prompt.is_none() && d.ui.pass.step != Some(trusted::Step::Approve));
+        assert!(d.ui.prompt.is_none() && !matches!(d.ui.pass.step, Some(trusted::Step::Approve(_))));
     };
     off(&|d, p| key(d, p, 12), EV_ANSWER);
     off(&|d, p| assert_eq!(d.call(p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK), EV_ANSWER);
@@ -4914,8 +4923,8 @@ fn fingerprint_unlock_respects_cold_boot_lockout_and_enable_toggle() {
     p.ring_live = true;
     // 1. Cold boot with passcode set (volume still unopened): match MUST NOT unlock, SCREEN_FP is DENIED.
     assert_eq!(mode(&mut d, &mut p), Mode::Lock);
-    assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_FP, 1)).op, DENIED);
     p.fp = Some(FpState { magic: FP_MAGIC, enrolled_cnt: 1, op_kind: FP_IDENTIFY, op_status: FP_MATCH, last_id: 1, event_seq: 1 });
+    assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_FP, 1)).op, DENIED);
     p.now += 50_000_000;
     d.tick(&mut p);
     assert_eq!(mode(&mut d, &mut p), Mode::Lock, "cold boot requires passcode first");
@@ -4936,8 +4945,19 @@ fn fingerprint_unlock_respects_cold_boot_lockout_and_enable_toggle() {
 
     // 3. While unlocked, Settings enables fingerprint unlock (`SCREEN_FP(1)`).
     let r = call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_FP, 1));
-    assert_eq!(r.op, OK);
-    assert_eq!(r.arg, 1);
+    assert_eq!((r.op, r.arg, d.ui.pass.finger), (OK, 1, false), "the passcode first");
+    for c in "2468".bytes() {
+        ring_key(&mut d, &mut p, (c - b'1') as usize);
+    }
+    ring_key(&mut d, &mut p, 11);
+    for _ in 0..100 {
+        if d.state(&mut p) & ST_CHECKING == 0 {
+            break;
+        }
+        p.now += 8_000_000;
+        d.tick(&mut p);
+    }
+    assert_eq!((mode(&mut d, &mut p), d.ui.pass.finger), (Mode::App, true));
 
     // Pre-lock match (same event_seq=1) is already consumed before lock; locking via SCREEN_LOCK ignores it!
     let l = call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
@@ -4993,6 +5013,119 @@ fn fingerprint_unlock_respects_cold_boot_lockout_and_enable_toggle() {
     p.now += 50_000_000;
     d.tick(&mut p);
     assert_eq!(mode(&mut d, &mut p), Mode::Lock, "disabled fingerprint unlock refuses match");
+}
+
+/// Who opens the phone with a finger is the owner's to say, and the passcode on Display's own pad is how it knows them.
+#[test]
+fn fingers_are_added_removed_and_open_the_phone_only_by_the_passcode() {
+    let state = |kind, status, seq| Some(FpState { magic: 0x3130_5046, enrolled_cnt: 1, op_kind: kind, op_status: status, last_id: 1, event_seq: seq });
+    let ask = |d: &mut Display, p: &mut Phone, op, id| {
+        let r = call(d, p, Message::new(EXECUTE, SCREEN_FP, op).with_arg(id));
+        (r.op, r.arg)
+    };
+    // (`heard` wants an owner's system's pid)
+    let answer = |d: &mut Display, p: &mut Phone| {
+        let r = sync(d, p, SYNC_FOCUSED, "");
+        let by = u32::from_le_bytes(r.data[..4].try_into().unwrap());
+        (r.arg & EV_ANSWER != 0).then(|| (by, r.arg & EV_ALLOW != 0))
+    };
+    let (mut d, mut p) = phone(Some("4826"));
+    assert_eq!(ask(&mut d, &mut p, FINGER_ON, 0).0, INVALID, "no sensor here");
+    p.fp = state(0, 0, 1);
+    let all = [(FINGER_ON, 0), (FINGER_REMOVE, 3), (FINGER_CLEAR, 0), (FINGER_ENROL, 0)];
+    for (op, id) in all {
+        assert_eq!(ask(&mut d, &mut p, op, id).0, DENIED, "locked");
+    }
+    enter(&mut d, &mut p, "4826");
+    // nothing that has no name here, and not the cancel, which is Display's own
+    for (op, id) in [(FINGER_CANCEL, 0), (4, 0), (5, 0), (8, 0), (FINGER_REMOVE, 0), (u32::MAX, 0)] {
+        assert_eq!(ask(&mut d, &mut p, op, id).0, INVALID);
+    }
+
+    for (op, id) in all {
+        // The pad's CANCEL, a wrong passcode, a lock, the screen going off: nothing happens.
+        for how in 0..4 {
+            assert_eq!(ask(&mut d, &mut p, op, id), (OK, 1));
+            assert_eq!(mode(&mut d, &mut p), Mode::Entry);
+            assert_eq!((p.usb_word & USB_CLEAR, ask(&mut d, &mut p, op, id).0), (0, DENIED));
+            match how {
+                0 => key(&mut d, &mut p, 12),
+                1 => {
+                    assert_eq!(enter(&mut d, &mut p, "1111") & (EV_WRONG | EV_ANSWER), EV_WRONG);
+                    assert_eq!(mode(&mut d, &mut p), Mode::Entry);
+                    key(&mut d, &mut p, 12);
+                }
+                2 => assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0)).op, OK),
+                _ => assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK),
+            }
+            assert_eq!(answer(&mut d, &mut p), Some((FINGER_PID, false)), "{op} {how}");
+            assert!(!d.ui.pass.finger && !p.keys.finger && p.fp_orders.is_empty(), "{op} {how}");
+            if d.ui.pass.locked {
+                enter(&mut d, &mut p, "4826");
+            }
+        }
+        // The passcode: this one thing, once.
+        assert_eq!(ask(&mut d, &mut p, op, id), (OK, 1));
+        assert!(!d.ui.pass.title().is_empty() && d.ui.pass.title().len() <= 24);
+        assert_eq!(enter(&mut d, &mut p, "4826") & YES, YES);
+        let on = op == FINGER_ON;
+        assert_eq!((d.ui.pass.finger, p.keys.finger, std::mem::take(&mut p.fp_orders)), (on, on, if on { vec![] } else { vec![(op, id)] }));
+        assert_eq!(d.state(&mut p) & ST_FINGER != 0, on);
+        // (off goes without)
+        assert_eq!(ask(&mut d, &mut p, FINGER_OFF, 0), (OK, 0));
+        assert!(!d.ui.pass.finger && !p.keys.finger);
+    }
+
+    // A finger that was added opens the phone, by the same passcode; one that was not does not.
+    let enrol = |d: &mut Display, p: &mut Phone| {
+        sync(d, p, SYNC_FOCUSED, "");
+        p.fp_orders.clear();
+        assert_eq!(ask(d, p, FINGER_ENROL, 0), (OK, 1));
+        assert_eq!(enter(d, p, "4826") & YES, YES);
+        assert_eq!(p.fp_orders, [(FINGER_ENROL, 0)]);
+    };
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0)); // (the last one of those ends)
+    enter(&mut d, &mut p, "4826");
+    p.fp = state(1, 3, 5); // (the end of an earlier one)
+    enrol(&mut d, &mut p);
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    assert!(!d.ui.pass.finger);
+    for (seq, status) in [(6, 1), (7, 8), (8, 7)] {
+        p.fp = state(1, status, seq);
+        sync(&mut d, &mut p, SYNC_FOCUSED, "");
+        assert!(!d.ui.pass.finger);
+    }
+    p.fp = state(1, 3, 9);
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    assert!(d.ui.pass.finger && p.keys.finger);
+
+    // Locked or switched off on the way: the sensor stops, for whoever has the phone then.
+    for off in [false, true] {
+        enrol(&mut d, &mut p);
+        if off {
+            sync(&mut d, &mut p, SYNC_ASLEEP, "");
+        } else {
+            call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
+        }
+        assert_eq!(p.fp_orders, [(FINGER_ENROL, 0), (FINGER_CANCEL, 0)]);
+        sync(&mut d, &mut p, SYNC_FOCUSED, "");
+        assert_eq!(p.fp_orders.len(), 2, "once");
+        enter(&mut d, &mut p, "4826");
+    }
+
+    // It is as it was after a restart, once /data is open.
+    let mut again = Display::new();
+    sync(&mut again, &mut p, SYNC_FOCUSED, "");
+    assert_eq!(again.state(&mut p) & ST_FINGER, 0);
+    enter(&mut again, &mut p, "4826");
+    assert_ne!(again.state(&mut p) & ST_FINGER, 0);
+
+    // With no passcode there is none to ask for: a finger can only go.
+    let (mut d, mut p) = phone(None);
+    p.fp = state(0, 0, 1);
+    assert_eq!((ask(&mut d, &mut p, FINGER_ON, 0).0, ask(&mut d, &mut p, FINGER_ENROL, 0).0), (INVALID, INVALID));
+    assert_eq!((ask(&mut d, &mut p, FINGER_REMOVE, 2), ask(&mut d, &mut p, FINGER_CLEAR, 0)), ((OK, 0), (OK, 0)));
+    assert_eq!((p.fp_orders, d.ui.pass.finger), (vec![(FINGER_REMOVE, 2), (FINGER_CLEAR, 0)], false));
 }
 
 #[test]

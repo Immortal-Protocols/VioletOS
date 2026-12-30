@@ -251,8 +251,10 @@ fn the_moto_g_pure_keeps_to_the_same_switch() {
 fn a_test_image_lifts_only_the_screens_own_questions() {
     let test = |bm, b, value, word| unsafe { violet_fogona_usb_may(bm, b, value, word, true) };
     let on = USB_TAG | USB_ON;
-    // locked, and a question up: with the switch on it may look, tap and enrol
-    assert!([(0xc0, 0x55, 0), (0x40, 0x54, 0), (0x40, 0x56, 2), (0x40, 0x49, 0), (0x40, 0x53, 1)].iter().all(|&(bm, b, v)| test(bm, b, v, on) == YES));
+    // locked, and a question up: with the switch on it may look and tap
+    assert!([(0xc0, 0x55, 0), (0x40, 0x54, 0), (0x40, 0x56, 4), (0x40, 0x49, 0), (0x40, 0x53, 1)].iter().all(|&(bm, b, v)| test(bm, b, v, on) == YES));
+    // whose finger opens the phone is not the cable's there either
+    assert!([2, 6, 7].iter().all(|&op| test(0x40, 0x56, op, u32::MAX & 0xff | USB_TAG) == REFUSE));
     // off is off there too
     for w in [0, USB_TAG, USB_TAG | USB_UNLOCKED | USB_CLEAR] {
         for b in 0..256 {

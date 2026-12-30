@@ -1,13 +1,36 @@
 # Biometrics
 
-VioletOS has no fingerprint or face unlock. The only way to unlock the phone is the passcode. This page says what exists, what biometric unlock would need on the Moto G Pure, and why this project cannot build or test it.
+The passcode is what opens a VioletOS phone. On the Moto G Play 2024 a finger on the side key can stand in for it once it has been typed after a start; the first section says who may change that. The Moto G Pure has no fingerprint unlock, and no phone has face unlock: the rest of this page says what that would need on the Pure, and why this project cannot build or test it.
 
-## What exists
+## The Moto G Play 2024
+
+The Fingerprint service ([services/fingerprint](../services/fingerprint/process.rs), a process of its own) alone has the sensor, an FPC1520 in the side key. Images are taken and compared inside TrustZone by the supplier's signed program; the templates, at most five, are kept as a file only that program can read, which Storage serves to this service alone. What the others see is a page of counters and finger numbers.
+
+**Changing whose finger opens the phone takes the passcode**, typed on Display's own pad:
+
+| Change | With a passcode set | With none |
+|---|---|---|
+| Adding a finger | the passcode | refused: set one first |
+| Removing one, or all | the passcode | done at once |
+| Letting a finger open the phone | the passcode | refused |
+| Not letting it any more | done at once | done at once |
+
+- **Display decides.** The Open Runtime (Settings, or an app with the `biometrics` permission, and only the one in front) can ask (`SCREEN_FP`, [protocol.rs](../runtime/protocol.rs)). Display puts up its pad, whose title says what it is for ("ADD A FINGERPRINT"), checks the passcode with Storage as for the lock screen, with the same wait after wrong ones, and allows that one change ([server.rs](../system/compositor/server.rs) `finger`). CANCEL, a lock, or the screen going off is a no.
+- **The service takes these orders from Display alone.** They are on a page that Display writes, the service reads and no other process has. On the page the Open Runtime and the cable write, the service ignores them ([orders.rs](../services/fingerprint/orders.rs)); the rest (listening for a finger, ending an enrolment) is still theirs. `tools/cap_verify` checks from the supervisor's source that the page reaches nobody else.
+- **An enrolment ends with the phone locked.** Locking or switching the screen off stops it, so that whoever picks the phone up next cannot finish it with their own finger.
+- **The switch is in the sealed key block**, beside USB access ([keys.rs](../services/storage/crypt/keys.rs) `ACCESS_FINGER`), not in a settings file. It is known once `/data` is open. A finger that was added turns it on, by the passcode it was added with. Removing the passcode turns it off. Phones that had it on before it was kept there start with it off; the enrolled fingers stay.
+- **The cable has no part in it.** With USB access on, a computer can neither see the pad nor type on it, and requests to enrol or delete are refused, also by a test image.
+
+At the lock screen a finger counts only after the passcode has been typed once since the start, and not after five that did not match, until it is typed again.
+
+What this does not cover: the key service in TrustZone that signs an enrolment does so for the Fingerprint service without a passcode of its own, so a compromised Fingerprint service could still enrol. Tying the two together is M3 of the security RFC.
+
+## What exists on the Moto G Pure
 
 - **The passcode.** Set in Settings and entered on the trusted system keypad, which no app can draw over or read. It is stretched with PBKDF2-HMAC-SHA-256 (about a second per guess on the device) and a random salt into the secret that opens the encrypted volume's key block ([encryption at rest](encryption-at-rest.md)). Storage saves the attempt counter before an attempt is checked, and after five failures the wait doubles from 30 seconds up to an hour. See [Open Runtime](../runtime/open/README.md), Trusted system UI.
 - **The rear camera** (Hi-1336, 1280 × 720) through the Camera service. No app ships for it.
 
-## What does not exist
+## What does not exist on the Moto G Pure
 
 | Capability | State |
 |---|---|
@@ -17,9 +40,9 @@ VioletOS has no fingerprint or face unlock. The only way to unlock the phone is 
 | Face matcher | None. |
 | Protected template storage | None. |
 | Liveness or spoof detection | None. |
-| A second credential type in the lock | None. The lock takes a passcode only. |
+| A second credential type in the lock | None. The Pure's lock takes a passcode only. |
 
-## The fingerprint sensor on this phone
+## The fingerprint sensor on the Moto G Pure
 
 The XT2163DL has a fingerprint sensor on its back. Which part it is cannot be told from the files this repository has, only narrowed down. Read from the stock firmware for this build (its `boot.img` device tree, kernel configuration and ramdisk); nothing was read from the phone's sensor:
 
@@ -82,9 +105,9 @@ The rules a future biometric would have to follow, so it can be added behind the
 - Templates never leave protected storage, and no app sees a raw capture.
 - Enrolment happens on the trusted system UI.
 
-None of this is implemented. The lock takes only a passcode today.
+None of this is implemented on the Moto G Pure. Its lock takes only a passcode today.
 
-## What must stay true in the product
+## What must stay true in the product on the Moto G Pure
 
 - Settings offers no fingerprint or face option.
 - Nothing describes the device as having biometric unlock.

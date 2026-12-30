@@ -146,6 +146,8 @@ pub const DISK_INFO: u32 = 24;
 pub const SET_ACCESS: u32 = 32;
 /// Settings > USB access (`KeyInfo.usb`).
 pub const GIVE_USB: u8 = 0;
+/// Settings > Fingerprint, a finger opens the phone (`KeyInfo.finger`).
+pub const GIVE_FINGER: u8 = 2;
 /// Settings > Agent > screen access (`KeyInfo.screen`).
 pub const GIVE_SCREEN: u8 = 4;
 
@@ -181,6 +183,8 @@ pub struct KeyInfo {
     pub usb: bool,
     /// Violet may see the screen. Said with OPEN only, as `usb` is.
     pub screen: bool,
+    /// A finger opens the phone. Said with OPEN only, as `usb` is.
+    pub finger: bool,
     pub failures: u32,
     pub iterations: u32,
     pub wait: u32,
@@ -188,7 +192,7 @@ pub struct KeyInfo {
 }
 impl KeyInfo {
     pub fn encode(&self, out: &mut [u8]) {
-        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3 | (self.usb as u32) << 12 | (self.screen as u32) << 14;
+        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3 | (self.usb as u32) << 12 | (self.finger as u32) << 13 | (self.screen as u32) << 14;
         put32(out, 0, flags);
         put32(out, 4, self.failures);
         put32(out, 8, self.iterations);
@@ -208,6 +212,7 @@ impl KeyInfo {
             seal: (flags >> 3 & 3) as u8,
             usb: state == OPEN && flags & 1 << 12 != 0,
             screen: state == OPEN && flags & 1 << 14 != 0,
+            finger: state == OPEN && flags & 1 << 13 != 0,
             failures: le32(b, 4),
             iterations: le32(b, 8),
             wait: le32(b, 12),

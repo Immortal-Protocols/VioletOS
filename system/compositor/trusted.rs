@@ -347,9 +347,10 @@ pub struct Info {
     pub iterations: u32,
     pub wait: u64,
     pub salt: [u8; 16],
-    /// USB access is on, and Violet may see the screen (with `State::Open` only).
+    /// USB access is on, Violet may see the screen, a finger opens the phone (with `State::Open` only).
     pub usb: bool,
     pub screen: bool,
+    pub finger: bool,
 }
 
 /// A new passcode for the key block.
@@ -393,8 +394,17 @@ pub enum Step {
     Current(bool),
     New,
     Confirm,
-    /// The current passcode, for a system the person has just allowed.
-    Approve,
+    /// The current passcode, for what the person has just allowed or asked for.
+    Approve(What),
+}
+/// What `Step::Approve` is for, as the pad's title says it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum What {
+    Allowed,
+    FingerOpens,
+    AddFinger,
+    RemoveFinger,
+    RemoveFingers,
 }
 
 /// What has been typed, wiped when cleared.
@@ -447,6 +457,9 @@ pub struct Pass {
     /// Violet may see the screen: the yes given on Display's own sheet (server.rs
     /// `snapshot_request`), kept as `usb` is. No caller's word for it counts.
     pub screen: bool,
+    /// A finger opens the phone: turned on with the passcode (server.rs `finger`), kept as
+    /// `usb` is, and gone with the passcode.
+    pub finger: bool,
     /// No attempt is checked before this (monotonic ns).
     pub not_before: u64,
     pub step: Option<Step>,
@@ -476,6 +489,7 @@ impl Pass {
             opened: false,
             usb: false,
             screen: false,
+            finger: false,
             not_before: 0,
             step: None,
             digits: Entry::default(),
@@ -522,6 +536,7 @@ impl Pass {
                 self.opened = i.state == State::Open;
                 self.usb = self.opened && i.usb;
                 self.screen = self.opened && i.screen;
+                self.finger = self.opened && i.finger;
                 // A delay that was running starts again in full (Storage's
                 // own throttle does the same).
                 self.not_before = now + backoff_secs(i.failures) * 1_000_000_000;
@@ -598,18 +613,18 @@ impl Pass {
 
     /// Ask for the passcode once, for what the person has just allowed
     /// (`APPROVED` when it was right). False without a passcode, or not now.
-    pub fn approve(&mut self) -> bool {
+    pub fn approve(&mut self, what: What) -> bool {
         if self.locked || self.step.is_some() || !matches!(self.stored, Stored::Set { .. }) {
             return false;
         }
-        self.step = Some(Step::Approve);
+        self.step = Some(Step::Approve(what));
         self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
         true
     }
 
     /// What `approve` asked for is off: its pad goes.
     pub fn approve_off(&mut self) {
-        if self.step == Some(Step::Approve) {
+        if matches!(self.step, Some(Step::Approve(_))) {
             self.end();
         }
     }
@@ -644,7 +659,7 @@ impl Pass {
 
     fn submit(&mut self, step: Step, now: u64) -> u8 {
         match step {
-            Step::Unlock | Step::Current(_) | Step::Approve => {
+            Step::Unlock | Step::Current(_) | Step::Approve(_) => {
                 if now < self.not_before {
                     self.digits.clear();
                     self.note = "WAIT";
@@ -752,13 +767,14 @@ impl Pass {
                 self.learn(&off, now);
                 self.end();
                 if off.state == State::Open {
+                    self.finger = false;
                     CHANGED | DONE | REDRAW
                 } else {
                     self.note = "CANNOT SAVE - TRY AGAIN";
                     DONE | REDRAW
                 }
             }
-            Some(Step::Approve) => {
+            Some(Step::Approve(_)) => {
                 self.end();
                 APPROVED | DONE | REDRAW
             }
@@ -770,6 +786,7 @@ impl Pass {
                     // (only then: turned off since, it stays off even if Storage could not keep that)
                     self.usb = info.usb;
                     self.screen = info.screen;
+                    self.finger = info.finger;
                 }
                 self.opened = true;
                 UNLOCKED | REDRAW | if opened { OPENED } else { 0 }
@@ -783,7 +800,14 @@ impl Pass {
             Some(Step::Current(_)) => "CURRENT PASSCODE",
             Some(Step::New) => "NEW PASSCODE",
             Some(Step::Confirm) => "CONFIRM PASSCODE",
-            Some(Step::Approve) => "PASSCODE TO ALLOW",
+            // (at most 24 letters: the simple pad's width)
+            Some(Step::Approve(what)) => match what {
+                What::Allowed => "PASSCODE TO ALLOW",
+                What::FingerOpens => "TURN ON FINGER UNLOCK",
+                What::AddFinger => "ADD A FINGERPRINT",
+                What::RemoveFinger => "REMOVE A FINGERPRINT",
+                What::RemoveFingers => "REMOVE ALL FINGERPRINTS",
+            },
             None => "",
         }
     }

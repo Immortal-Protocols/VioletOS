@@ -246,6 +246,7 @@ fn answer(state: u64, p: Option<crypt::Params>, text: &[u8]) -> Answer {
         info.salt = p.pin_salt;
         info.usb = p.usb && state == proto::OPEN;
         info.screen = p.screen && state == proto::OPEN;
+        info.finger = p.finger && state == proto::OPEN;
     }
     Answer { info, why, why_len }
 }
@@ -365,6 +366,7 @@ impl Mount {
     /// A file request is decoded again by vfs.rs, which serves no key request
     /// (one rewritten into one in between is refused there, EINVAL).
     pub fn serve(&mut self, d: &mut Disk, win: &mut [u8], len: usize, now: u64, who: Caller) -> bool {
+        self.vfs.fingers = who == Caller::Fingerprint;
         let Some((r, parts)) = proto::decode(win, len) else {
             if who != Caller::Runtime {
                 return false;
@@ -425,6 +427,7 @@ impl Mount {
             let byte = if b - a == 1 { win[a] } else { u8::MAX };
             match byte & !1 {
                 proto::GIVE_USB => self.set_access(d, crypt::ACCESS_USB, byte & 1 == 1),
+                proto::GIVE_FINGER => self.set_access(d, crypt::ACCESS_FINGER, byte & 1 == 1),
                 proto::GIVE_SCREEN => self.set_access(d, crypt::ACCESS_SCREEN, byte & 1 == 1),
                 _ => closed(b"DATA BAD REQUEST"),
             }

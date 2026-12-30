@@ -72,10 +72,9 @@ static inline enum fg_usb_answer fg_usb_may(unsigned bmReq, unsigned bReq, unsig
     case 0x5d: ok = on; break; /* run from the battery for a while (charger.rs OnBattery) */
     case 0x54: ok = glass; break; /* a touch */
     case 0x53: ok = on && test; break; /* the power key, a failing draw */
-    case 0x56: /* the fingerprint service; 2, 6 and 7 say whose finger opens the phone */
-      ok = wVal == 2u || wVal == 6u || wVal == 7u ? on && test
-         : on && (wVal == 1u || (wVal >= 3u && wVal <= 5u) || wVal == 8u || wVal == 9u);
-      break;
+    /* The fingerprint service. Not 2, 6 and 7, which say whose finger opens the phone: those
+     * it takes from Display alone, after the passcode (services/fingerprint/orders.rs). */
+    case 0x56: ok = on && (wVal == 1u || (wVal >= 3u && wVal <= 5u) || wVal == 8u || wVal == 9u); break;
   }
   return ok ? FG_USB_YES : FG_USB_REFUSE;
 }

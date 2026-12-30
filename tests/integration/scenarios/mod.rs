@@ -34,6 +34,7 @@ mod topedge;
 mod turn;
 mod ui_tree;
 mod usb_access;
+mod fingers;
 mod wifi;
 mod voice_header;
 mod usb_serial;
