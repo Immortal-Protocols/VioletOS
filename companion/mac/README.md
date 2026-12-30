@@ -124,6 +124,12 @@ The list is fetched after sign-in, when the menu opens on a list older than ten 
 
 Set up the local voice environment (Silero VAD, Smart-Turn, Nemotron/Parakeet ASR, Phonon TTS) with `companion/mac/voice/setup.sh`. It creates `build/voice-env`. Set `VOICE_ENV` to use a different environment. macOS asks for camera access if you scan a pairing code with the Mac.
 
+### Recovering phone voice
+
+The companion installs speech in the profile’s `voice-env` folder under Application Support. Changing the source checkout keeps that installation. Explicit `VOICE_ENV` and `ROSE_ENV` overrides take precedence. A development checkout’s previous installation remains a fallback. If setup included Voice with ChatGPT, the companion resumes missing speech dependencies on launch using the existing model cache. Paused downloads and removed models stay paused.
+
+If speech does not start within a minute or the phone worker exits unexpectedly, the companion retries once while the phone is online. A memory failure requires manual intervention. In **Settings → Models**, **Retry** checks the installed models and starts speech again. **Repair Voice** runs the installer and verifies the dependencies before restarting voice. It may need internet access for missing packages or models. Tap the mic again to start a new call.
+
 ## Voice Server (`companion/mac/voice`)
 
 Each online phone has a worker for microphone gating, conversation, transcripts and device calls. Workers share the speech daemon over private Unix sockets. It schedules recognition ahead of synthesis and keeps streaming recognition and playback state separate for each connection. A quiet phone sends no inference requests. Local Inkling uses one nanoattention server and receives the calling phone’s bounded conversation history. Nanoattention manages its own language-model cache and GPU scheduling.

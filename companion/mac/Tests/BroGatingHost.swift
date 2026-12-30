@@ -19,6 +19,23 @@ enum BroGatingHost {
     }
 
     static func main() throws {
+        var recovery = VoiceRecovery()
+        recovery.starting(0)
+        assertEqual(recovery.poll(59), nil, "still warming")
+        assertEqual(recovery.poll(60), .timeout, "stalled worker")
+        recovery.failed(60, canRetry: true)
+        assertEqual(recovery.poll(62), .retry, "one automatic retry")
+        recovery.starting(62)
+        recovery.ready(65)
+        recovery.failed(66, canRetry: true)
+        assertEqual(recovery.poll(130), nil, "no crash loop or stale timeout")
+        recovery.starting(131)
+        recovery.ready(132)
+        recovery.failed(195, canRetry: true)
+        assertEqual(recovery.poll(197), .retry, "a stable worker gets another retry")
+        recovery.starting(198)
+        recovery.failed(199, canRetry: false)
+        assertEqual(recovery.poll(300), nil, "no retry on memory pressure")
         guard BroAgent.enabled else {
             try testDisabledBro()
             testTalkingBeforeTheModelCanBeUsed()

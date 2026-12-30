@@ -56,6 +56,8 @@ private func assert(_ condition: @autoclosure () -> Bool, _ message: String = "A
 @main
 enum ModelInstallerHost {
     static func main() throws {
+        testRepairSpeech()
+        try testVoiceAcrossCheckouts()
         testSuccessPathAndMeasuredProgress()
         testIndeterminateProgressHonesty()
         testNeverReadyBeforeVerificationMet()
@@ -68,7 +70,54 @@ enum ModelInstallerHost {
         testErrorClassifierPlainLanguage()
         try testSpeechPythonDiscovery()
         try testSpeechExecutorPassesBundledPython()
-        print("ModelInstallerHost: all 12 scenarios passed")
+        print("ModelInstallerHost: all 14 scenarios passed")
+    }
+
+    private static func testRepairSpeech() {
+        let executor = ControlledExecutor()
+        let coordinator = makeCoordinator(executor)
+        coordinator.reconcileRuntime(ModelInstallRuntimeState(speechInstalled: true, speechReady: true))
+        coordinator.repairSpeech()
+        assert(executor.runs.isEmpty, "never replace a working environment")
+        coordinator.reconcileRuntime(ModelInstallRuntimeState(speechInstalled: true))
+        coordinator.install(modelID: "voice-vad")
+        assert(executor.runs.isEmpty, "normal install respects an existing marker")
+        coordinator.repairSpeech()
+        coordinator.repairSpeech()
+        assert(executor.startedUnits == [.speechStack], "repair bypasses a stale marker only once")
+        executor.latestRun!.onFinish(.failed(message: "Missing dependencies", resumable: true))
+        coordinator.reconcileRuntime(ModelInstallRuntimeState(speechInstalled: true))
+        assert(coordinator.snapshot.state(for: "voice-vad")?.canRetry == true,
+               "a stale marker cannot hide repair failure")
+        coordinator.retry(modelID: "voice-vad")
+        assert(executor.startedUnits == [.speechStack, .speechStack])
+        var resumed = 0
+        coordinator.onUnitInstalled = { unit in if unit == .speechStack { resumed += 1 } }
+        executor.installed.insert(.speechStack)
+        executor.latestRun!.onFinish(.completed)
+        assert(resumed == 1 && coordinator.snapshot.state(for: "voice-vad")?.phase == .readyToStart,
+               "verified repair resumes the existing worker startup path")
+    }
+
+    private static func testVoiceAcrossCheckouts() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let profile = root.appendingPathComponent("profile")
+        let shared = AgentIsolation.voiceDirectory(profile)
+        let python = shared.appendingPathComponent("bin/python")
+        try fm.createDirectory(at: python.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: python)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
+        try Data().write(to: shared.appendingPathComponent(ModelAssetRemover.speechMarker))
+        for checkout in ["old", "new"] {
+            let repo = root.appendingPathComponent(checkout)
+            assert(AgentIsolation.voiceEnvironment(repo: repo, support: profile, isolated: true, env: [:]) == shared)
+            assert(AgentIsolation.voiceEnvironment(repo: repo, support: root, isolated: true, env: [:]) == nil)
+        }
+        try fm.removeItem(at: python)
+        assert(AgentIsolation.voiceEnvironment(repo: root, support: profile, isolated: true, env: [:]) == nil,
+               "a stale ready marker cannot make a missing interpreter runnable")
     }
 
     private static func makeCoordinator(_ executor: ControlledExecutor) -> ModelInstallCoordinator {

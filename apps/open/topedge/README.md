@@ -89,6 +89,9 @@ What stands on it is lighter by the one scale of the whole system (`faceplate::d
 
 ## The control center
 
+The Wi-Fi and Bluetooth keys show the last confirmed state while Radio handles a tap. Turning Wi-Fi off preserves saved networks and blocks scans and automatic joins, including after the next unlock following a restart. Turn it back on here or in Settings.
+On Moto G Play 2024 the Bluetooth key stays lit while the controller sleeps between requests. On Moto G Pure the controller needs the shared Wi-Fi link. When a switch is unavailable its key opens Settings. Brightness moves continuously, with a tick as a drag crosses each quarter.
+
 A search, four keys (Wi-Fi, Bluetooth, night light, dark pages), light and sound, as the phone comes, and under them what goes on and what was said, five at the most. The room in all of it goes by the sheet for the whole system
 (docs/design/os-store/v22.md, "Containers"): 26 to its sides; the search and the keys 20 apart, the signs of light and sound 21, and 32 between those groups; whatever can be touched has 52 by 52 for a finger.
 In its upper corners, where the time and the charge stand while it is up, stand a plus and a power sign, as light as those, with no key round them; a finger has the whole corner. The power sign is held ([power.rs](src/power.rs)):

@@ -299,6 +299,7 @@ fn radio(aps: &[AccessPoint]) -> Radio {
     Radio {
         available: true,
         enabled: true,
+        bluetooth_enabled: true,
         connected: 0,
         key: None,
         recovery: None,
@@ -326,6 +327,21 @@ fn complete(r: &mut Radio, t: u32) {
     });
     for dt in 0..3 {
         advance(r, t + dt);
+    }
+}
+
+#[test]
+fn bluetooth_policy_is_independent_of_wlan_availability() {
+    let _lock = SERIAL.lock().unwrap();
+    let mut r = radio(&[]);
+    r.available = false;
+    r.enabled = false;
+    let profile = Message::new(GET, PROFILE, 0);
+    assert_eq!(r.dispatch(&profile).arg, PROFILE_SWITCH | PROFILE_BT_AUTO);
+    for (value, policy) in [(0, PROFILE_BT_OFF), (1, PROFILE_BT_AUTO)] {
+        assert_eq!(r.dispatch(&Message::new(EXECUTE, BLUETOOTH_POWER, value)).op, OK);
+        assert_ne!(r.dispatch(&Message::new(EXECUTE, BLUETOOTH_POWER, 2)).op, OK);
+        assert_eq!(r.dispatch(&profile).arg, PROFILE_SWITCH | policy);
     }
 }
 

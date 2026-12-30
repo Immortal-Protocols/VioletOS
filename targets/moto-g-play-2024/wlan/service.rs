@@ -9,7 +9,7 @@ mod station;
 mod bt;
 #[cfg(test)]
 mod bt {
-    pub fn service() -> bool {
+    pub fn service(_enabled: bool) -> bool {
         false
     }
     pub fn on() -> bool {
@@ -366,6 +366,7 @@ struct Job { op: Operation, since: u32 }
 struct Radio {
     available: bool,
     enabled: bool,
+    bluetooth_enabled: bool,
     connected: u32,
     key: Option<ActiveKey>,
     recovery: Option<(Profile, usize, u32)>,
@@ -860,7 +861,8 @@ impl Radio {
                 r
             }
             (GET, PROFILE) => {
-                let mut r = Message::result(self.connected).with_arg(self.enabled as u32 | PROFILE_SWITCH);
+                let bt = if self.bluetooth_enabled { PROFILE_BT_AUTO } else { PROFILE_BT_OFF };
+                let mut r = Message::result(self.connected).with_arg(self.enabled as u32 | PROFILE_SWITCH | bt);
                 let (channel, rssi) = self.publish_signal();
                 r.data[0] = channel;
                 r.data[1] = rssi as u8;
@@ -880,6 +882,10 @@ impl Radio {
             }
             (GET, NETWORK) => {
                 Message::result((self.connected != 0) as u32).with_arg(self.enabled as u32)
+            }
+            (EXECUTE, BLUETOOTH_POWER) if m.value <= 1 => {
+                self.bluetooth_enabled = m.value != 0;
+                Message::result(m.value)
             }
             (EXECUTE, RADIO | PROFILE) if m.value == 0 => {
                 self.preempt_recovery();
@@ -975,6 +981,7 @@ pub fn run() -> ! {
     let mut state = Radio {
         available,
         enabled: available,
+        bluetooth_enabled: true,
         connected: 0,
         key: None,
         recovery: None, draining: false, job: None, token: 0, waiting: false, result: None,
@@ -1027,7 +1034,7 @@ pub fn run() -> ! {
             cell_up
         };
         // Whether or not Wi-Fi is there: the controller has a UART of its own.
-        let bt_busy = bt::service();
+        let bt_busy = bt::service(state.bluetooth_enabled);
         let mut request = Message::default();
         if unsafe { ipc_try_receive(SERVER, &mut request) } == 0 {
             let cell_rx = if cell_online { unsafe { cell_netif_rx_frames() } } else { 0 };

@@ -210,7 +210,7 @@ impl State {
             unsafe { (DIAG as *mut u32).add(i).write_volatile(w) };
         }
     }
-    fn service(&mut self) -> bool {
+    fn service(&mut self, enabled: bool) -> bool {
         if !self.open {
             for i in [1, 2, 8, 9, 10, 11, 12, 13, 14, 15] {
                 set(i, 0);
@@ -220,7 +220,13 @@ impl State {
             self.open = true;
         }
         let now = clock(1000) as u32;
-        if get(3) != 0 {
+        // Word 3 belongs to the Bluetooth service. An explicit off overrides
+        // its request without consuming it or waiting for the idle timeout.
+        if !enabled {
+            self.asked = None;
+            self.idle = None;
+            self.chip.power_off(&mut self.uart);
+        } else if get(3) != 0 {
             self.idle = None;
             let since = *self.asked.get_or_insert(now);
             // A factory Bluetooth address is available before the shared
@@ -278,8 +284,8 @@ impl State {
 
 /// Radio's loop calls this on every pass. True when it should come back
 /// without resting: something moved, or is still going out.
-pub fn service() -> bool {
-    unsafe { (*addr_of_mut!(STATE)).service() }
+pub fn service(enabled: bool) -> bool {
+    unsafe { (*addr_of_mut!(STATE)).service(enabled) }
 }
 /// Whether the controller runs or is wanted: its UART is then read every millisecond.
 pub fn on() -> bool {
