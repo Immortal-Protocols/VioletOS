@@ -30,6 +30,11 @@ impl Drop for Turn {
     }
 }
 impl Turn {
+    #[cfg(test)]
+    pub(super) fn held_for_test() -> Self {
+        let (_,rx)=mpsc::channel();
+        Self {state: Arc::new(AtomicU8::new(HELD)), rx}
+    }
     pub(super) fn start() -> Result<Self> {
         let state = Arc::new(AtomicU8::new(HELD));
         let capture = state.clone();
@@ -49,6 +54,7 @@ impl Turn {
             .map_err(|_| "Could not start voice input.")?;
         Ok(Self { state, rx })
     }
+    pub(super) fn recording(&self) -> bool { self.state.load(Ordering::Acquire) == HELD }
     pub(super) fn release(&self) -> bool {
         self.state
             .compare_exchange(HELD, RELEASED, Ordering::AcqRel, Ordering::Relaxed)

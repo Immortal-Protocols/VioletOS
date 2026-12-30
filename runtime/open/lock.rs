@@ -11,6 +11,39 @@ pub enum Press {
     Long,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyAction { Wake, Sleep, EndAndSleep, ToggleVoice, Hold, Nothing }
+#[derive(Clone, Copy)]
+pub struct KeyContext {
+    pub awake: bool,
+    pub covered: bool,
+    pub shortcut: bool,
+    pub mac: bool,
+    pub voice_on: bool,
+    /// This physical press already woke the screen. It cannot sleep it again.
+    pub waking: bool,
+}
+pub fn mac_controls(voice: Option<&str>, mode: Option<&str>, standalone: bool) -> bool {
+    match voice {
+        Some("live") => true,
+        Some("ptt" | "text") => false,
+        _ => !standalone || mode == Some("mac"),
+    }
+}
+pub fn action(press: Press, c: KeyContext) -> KeyAction {
+    use KeyAction::*;
+    let action = match press {
+        Press::Short if !c.awake => Wake,
+        Press::Short if !c.covered && (c.voice_on || c.mac && c.shortcut) => ToggleVoice,
+        Press::Short => Sleep,
+        Press::Long if !c.shortcut => if c.awake { Sleep } else { Wake },
+        Press::Long if c.mac && c.waking => Nothing,
+        Press::Long if c.mac => if c.awake { Sleep } else { Wake },
+        Press::Long => Hold,
+    };
+    if action == Sleep && c.mac && c.voice_on { EndAndSleep } else { action }
+}
+
 /// os/interactions.js powerKey: `hold` 0.42 s.
 pub const LONG_NS: u64 = 420_000_000;
 
@@ -147,5 +180,46 @@ mod tests {
         assert_eq!(k.update(false, 0, 2100 * MS, true), None);
         assert_eq!(k.update(true, 0, 3000 * MS, true), None);
         assert_eq!(k.update(false, 0, 3100 * MS, true), Some(Press::Short));
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    fn mac() -> KeyContext { KeyContext {awake:true,covered:false,shortcut:true,mac:true,voice_on:false,waking:false} }
+    #[test] fn the_selected_backend_decides_the_controls_in_standalone_builds() {
+        assert!(mac_controls(Some("live"),Some("mac"),true));
+        assert!(!mac_controls(Some("ptt"),Some("text"),true));
+        assert!(!mac_controls(Some("ptt"),Some("mac"),true));
+        assert!(!mac_controls(Some("text"),Some("text"),true));
+        assert!(mac_controls(None,Some("mac"),true));
+        assert!(!mac_controls(None,None,true));
+        assert!(mac_controls(None,None,false));
+    }
+    #[test] fn mac_tap_starts_or_ends_and_hold_sleeps() {
+        assert_eq!(action(Press::Short,mac()),KeyAction::ToggleVoice);
+        assert_eq!(action(Press::Short,KeyContext {voice_on:true,..mac()}),KeyAction::ToggleVoice);
+        assert_eq!(action(Press::Long,mac()),KeyAction::Sleep);
+        assert_eq!(action(Press::Long,KeyContext {voice_on:true,..mac()}),KeyAction::EndAndSleep);
+    }
+    #[test] fn wake_lock_and_disabled_shortcut_do_not_start_voice() {
+        assert_eq!(action(Press::Short,KeyContext {awake:false,..mac()}),KeyAction::Wake);
+        assert_eq!(action(Press::Long,KeyContext {waking:true,..mac()}),KeyAction::Nothing);
+        assert_eq!(action(Press::Short,KeyContext {covered:true,..mac()}),KeyAction::Sleep);
+        assert_eq!(action(Press::Short,KeyContext {shortcut:false,..mac()}),KeyAction::Sleep);
+        assert_eq!(action(Press::Long,KeyContext {shortcut:false,..mac()}),KeyAction::Sleep);
+    }
+    #[test] fn phone_retains_hold_to_talk_and_short_screen_or_stop() {
+        let phone=KeyContext {mac:false,..mac()};
+        assert_eq!(action(Press::Long,phone),KeyAction::Hold);
+        assert_eq!(action(Press::Short,phone),KeyAction::Sleep);
+        assert_eq!(action(Press::Short,KeyContext {voice_on:true,..phone}),KeyAction::ToggleVoice);
+    }
+    #[test] fn releasing_a_mac_long_press_has_no_second_action() {
+        let mut k=Key::default();k.update(false,0,0,true);
+        assert_eq!(k.update(true,0,1,true),None);
+        let press=k.update(true,0,LONG_NS+1,true).unwrap();
+        assert_eq!(action(press,mac()),KeyAction::Sleep);
+        assert_eq!(k.update(false,0,LONG_NS+50_000_000,false),None);
     }
 }
