@@ -1618,6 +1618,18 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         priority=4,
     )
 
+    # The relay service, two instances on one Redis (tools/chariot-relay/README.md).
+    def chariot_relay() -> tuple[bool, str]:
+        built = REPO / "build/redis/src/src/redis-server"
+        if not (os.environ.get("REDIS_SERVER") or built.exists() or shutil.which("redis-server")):
+            print("chariot-relay: no redis-server, so its tests across instances are skipped", flush=True)
+        return run_cmd([
+            str(cargo_bin), "test", "--locked", "--manifest-path", "tools/chariot-relay/Cargo.toml",
+            "--target-dir", "build/tests/relay",
+        ], env=cargo_env)
+
+    dag.add("cargo:chariot_relay", chariot_relay, priority=4)
+
     # AArch64 service cross-compilation & size checks.
     dag.add(
         "py:check_aarch64",
