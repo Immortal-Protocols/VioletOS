@@ -200,9 +200,7 @@ final class HostModel: ObservableObject {
         localCompanionDirectory = isolatedCompanion
             ? support.appendingPathComponent("local-companion", isDirectory: true)
             : repo.appendingPathComponent("build/local-companion", isDirectory: true)
-        voiceEnvironmentTarget = (hasLocalCheckout && !AgentIsolation.isIsolated)
-            ? repo.appendingPathComponent("build/voice-env", isDirectory: true)
-            : support.appendingPathComponent("voice-env", isDirectory: true)
+        voiceEnvironmentTarget = AgentIsolation.voiceDirectory(support)
         let stored = Store.initial
         let initial = stored ?? Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
         promotionService = PromotionService(supportDirectory: support)
@@ -2509,7 +2507,8 @@ final class HostModel: ObservableObject {
 
     /// The voice environment Settings owns. A developer checkout's environment is not: it is left alone.
     private var ownsVoiceEnvironment: Bool {
-        voiceEnvironmentTarget.standardizedFileURL == support.appendingPathComponent("voice-env").standardizedFileURL
+        guard let active = VoiceAgent.environment(repo: repo, support: support) else { return true }
+        return active.standardizedFileURL == voiceEnvironmentTarget.standardizedFileURL
     }
 
     private var modelRemover: ModelAssetRemover {
@@ -2697,6 +2696,41 @@ final class HostModel: ObservableObject {
             setup?.requestedLocal([unit])
         }
         modelInstaller.install(modelID: id)
+    }
+
+    var voiceNeedsAttention: Bool {
+        guard localRunEnabled, !madeUpRun, !hostDownloadingVoiceModels else { return false }
+        return macModels.speechFailed || tenants.values.contains {
+            $0.online && $0.backendKind != .bro && !$0.voiceReady && !$0.voiceStarting &&
+                ($0.voiceStartupError != nil || (!$0.voiceModelsDownloaded && setup?.record.voice == true))
+        }
+    }
+
+    func retryVoice() {
+        refreshLocalModels(forceProbe: true)
+        guard localInstalled.speech else { return repairVoice() }
+        macModels.startSpeech()
+        for tenant in tenants.values { tenant.retryPhoneVoice() }
+    }
+
+    func repairVoice() {
+        guard !importingInkling, !modelInstaller.isBusy else {
+            modelActionMessage = "Wait for the current installation to finish, then retry."
+            return
+        }
+        guard !refusedInstall([.speechStack]) else { return }
+        guard !macModels.speechLoaded, macModels.speech != .starting,
+              !tenants.values.contains(where: { $0.voiceReady || $0.voiceStarting }) else {
+            modelActionMessage = "Speech is in use. Retry the phone connection first."
+            return
+        }
+        setup?.requestedLocal([.speechStack])
+        modelActionMessage = nil
+        // A failed warmup is sticky until an explicit start. Allow the installer
+        // completion to warm the repaired daemon even with no phone connected.
+        macModels.stop(.speechStack)
+        VoiceAgent.stopSharedModels()
+        modelInstaller.repairSpeech()
     }
 
     func installAllLocalVoice() {
@@ -2914,7 +2948,7 @@ final class HostModel: ObservableObject {
         // local models chosen at setup and not all here (the app quit mid-download): carry on, unless the user stopped it
         // never in a made-up or scripted run
         let madeUp = madeUpRun
-        if LocalWait.resumes(record: onboarding.record, snapshot: modelInstallSnapshot, support: onboarding.support,
+        if localRunEnabled, LocalWait.resumes(record: onboarding.record, snapshot: modelInstallSnapshot, support: onboarding.support,
                              fixture: madeUp) {
             switch SetupPlan.installRequest(LocalWait.resumeUnits(record: onboarding.record, snapshot: modelInstallSnapshot)) {
             case .both: modelInstaller.installAllLocalVoice()
@@ -2939,7 +2973,7 @@ final class HostModel: ObservableObject {
         ownerOS.appEnds()
         // a download the next launch takes up again ends with the app (its partial files stay); any other is left
         // to finish by itself, as before
-        if onboarding.record.path?.wantsLocal == true, !onboarding.record.localPaused {
+        if onboarding.record.path?.wantsLocal == true || onboarding.record.voice == true, !onboarding.record.localPaused {
             modelInstaller.cancel(modelID: nil)
         }
         endPairing()
