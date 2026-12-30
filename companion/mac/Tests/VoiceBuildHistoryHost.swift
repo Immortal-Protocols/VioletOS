@@ -157,7 +157,8 @@ import Foundation
         let artifact = seed.appendingPathComponent("target/program")
         try fm.createDirectory(at: artifact.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("old artifact".utf8).write(to: artifact)
-        _ = try history.record(buildID: original, title: "Mint", snapshot: BuildCardHistory.capture(source, in: seed), artifact: artifact, toolchain: "fixture")
+        let oldReceipt = try history.record(buildID: original, title: "Mint", snapshot: BuildCardHistory.capture(source, in: seed), artifact: artifact, toolchain: "fixture")
+        try history.recordInstalled(buildID: original, device: "lagging")
         var transferCalls = 0
         func installIfVerified(_ proof: PreviewToolBuild?, package: String, bytes: Data) throws {
             try VoiceBuildHistory.requireTrackedInstall(proof, package: package, bytes: bytes, support: root, history: history)
@@ -186,6 +187,15 @@ import Foundation
         try fm.createDirectory(at: outputFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         let bytes = Data("new compiled artifact fixture".utf8); try bytes.write(to: outputFile)
         let receipt = try history.completeToolBuild(ticket, artifact: outputFile, toolchain: "fixture")
+        let priorDigest = oldReceipt.twinProgramSHA256 ?? oldReceipt.artifactSHA256
+        try check(try history.retryReceipt(package: receipt.package, phone: "lagging", installedDigest: priorDigest, bytes: bytes).buildID == receipt.buildID, "retry the newer exact build for an older installed version")
+        for (peer, digest, payload) in [("other", priorDigest, bytes), ("lagging", String(repeating: "0", count: 64), bytes), ("lagging", priorDigest, Data("wrong".utf8))] {
+            do {
+                _ = try history.retryReceipt(package: receipt.package, phone: peer, installedDigest: digest, bytes: payload)
+                throw NSError(domain: "accepted mismatched retry", code: 1)
+            } catch BuildCardHistory.Failure.staleBuild {}
+        }
+        try check(try history.projectForBuild(buildID: original).installedRevisions["lagging"] == oldReceipt.checkpoint, "lookup does not claim success")
         let after = try history.projectForBuild(buildID: receipt.buildID)
         try check(after.id == project.id && after.successfulCheckpoints.count == 2, "voice edit adds exactly one checkpoint on existing project")
         do { _ = try history.completeToolBuild(ticket, artifact: outputFile, toolchain: "fixture"); throw NSError(domain: "duplicate completion accepted", code: 1) }
