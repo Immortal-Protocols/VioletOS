@@ -30,7 +30,7 @@ ART = ["libart", "libartbase", "libartpalette", "libbacktrace", "libbase", "libc
 NATIVES = ["libjavacore", "libnativehelper", "libopenjdk", "libopenjdkjvm"]
 PLAIN = ["libatomic.so.1", "libbsd.so.0", "libmd.so.0", "libexpat.so.1", "libgcc_s.so.1", "libicudata.so.78",
          "libicui18n.so.78", "libicuuc.so.78", "liblz4.so.1", "libstdc++.so.6", "libz.so.1"]
-# The file each needs, by its path in the packages, and where it goes in the image.
+# The file each needs, by its path in the packages, and where it goes in the bundle.
 WANTED = {f"usr/lib/art/{n}.so": f"lib/{n}.so" for n in ART}
 WANTED |= {f"usr/lib/java/dex/art/natives/{n}.so": f"lib/{n}.so" for n in NATIVES}
 WANTED |= {f"usr/lib/{n}": f"lib/{n}" for n in PLAIN}

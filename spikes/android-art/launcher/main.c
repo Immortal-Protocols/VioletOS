@@ -81,8 +81,9 @@ int main(int argc, char **argv) {
         {"-Xnoimage-dex2oat", 0},       /* no compiler process: interpret */
         {"-Xms4m", 0},
         {"-Xmx48m", 0},
+        {"-Ximage:" HOME "/boot/boot.art", 0}, /* libraries compiled ahead of time, if the bundle has them */
     };
-    JavaVMInitArgs args = {JNI_VERSION_1_6, sizeof options / sizeof *options, options, JNI_FALSE};
+    JavaVMInitArgs args = {JNI_VERSION_1_6, sizeof options / sizeof *options - !!access(HOME "/boot", F_OK), options, JNI_FALSE};
     JavaVM *vm;
     JNIEnv *env;
     start = ms();

@@ -78,8 +78,7 @@ finish(0)
 def main():
     import home_grid
     import run
-    os.environ.update(VIOLET_ARCH="aarch64", DEX_WORK=str(WORK), DEX_NAME=NAME, DEX_ICON=json.dumps(home_grid.icon(0, [NAME]))  # a new app is Home's first tile
-                     ,
+    os.environ.update(VIOLET_ARCH="aarch64", DEX_WORK=str(WORK), DEX_NAME=NAME, DEX_ICON=json.dumps(home_grid.icon(0, [NAME])),  # a new app is Home's first tile
                       DEX_TIMEOUT=os.environ.get("DEX_TIMEOUT", "60"), VIOLET_EMULATOR_BUNDLE=f"{NAME}:Hello dex={WORK / (NAME + '.vbdl')}")
     run.IMAGES["aarch64"] = IMAGE
     (WORK / "log.txt").unlink(missing_ok=True)
