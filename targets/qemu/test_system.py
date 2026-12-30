@@ -169,12 +169,12 @@ if STAGE == "trial":
         struct.pack_into("<I", low, 0x2000 + 17 * 4, 1)
         struct.pack_into("<I", low, 0x2000 + 18 * 4, struct.unpack_from("<I", low, 0x2000 + 18 * 4)[0] + 1)
         struct.pack_into("<I", low, 0x2000 + 13 * 4, struct.unpack_from("<I", low, 0x2000 + 13 * 4)[0] | 1)
-        time.sleep(0.65 if hold else 0.15)
+        time.sleep(0.65 if hold else 0.09)
         struct.pack_into("<I", low, 0x2000 + 17 * 4, 0)
         if hold:
             time.sleep(1.1)  # cover both asleep half-second polls so release is observed
     before = everything().count("screen off, locked")
-    power(); time.sleep(0.10); power()
+    power(); time.sleep(0.10); power(); time.sleep(1.1)  # observe release across asleep polls
     until("the power key turns the screen off and locks", lambda: everything().count("screen off, locked") > before, 15)
     before = everything().count("screen on")
     time.sleep(0.5)
@@ -760,7 +760,7 @@ def power(hold=False):
     struct.pack_into("<I", low, 0x2000 + 17 * 4, 1)
     struct.pack_into("<I", low, 0x2000 + 18 * 4, struct.unpack_from("<I", low, 0x2000 + 18 * 4)[0] + 1)
     struct.pack_into("<I", low, 0x2000 + 13 * 4, struct.unpack_from("<I", low, 0x2000 + 13 * 4)[0] | 1)
-    time.sleep(0.65 if hold else 0.15)
+    time.sleep(0.65 if hold else 0.09)
     struct.pack_into("<I", low, 0x2000 + 17 * 4, 0)
     if hold:
         time.sleep(1.1)  # cover both asleep half-second polls so release is observed
@@ -791,7 +791,7 @@ print(f"AArch64 layer: an open app's frames reach scanout only through Display (
 # the app in front is shown whole again at once (mod.rs
 # refocus; 18 December, its whole frame was dropped and only what it redrew came back on black).
 n = everything().count("screen on")
-power(); time.sleep(0.10); power()
+power(); time.sleep(0.10); power(); time.sleep(1.1)  # observe release across asleep polls
 until("the power key turns the screen off", lambda: "screen off" in everything()[start:], 15)
 time.sleep(0.3)
 # From here on: as the screen goes off, a frame may be dropped. Runtime has taken the open apps
@@ -821,7 +821,7 @@ enter("1357")
 until("the passcode is saved", lambda: "trusted ui: passcode set" in everything()[start:], 60)
 time.sleep(0.15)
 n = everything().count("screen off, locked")
-power(); time.sleep(0.10); power()
+power(); time.sleep(0.10); power(); time.sleep(1.1)  # observe release across asleep polls
 until("the power key turns the screen off and locks", lambda: everything().count("screen off, locked") > n, 15)
 time.sleep(0.15)
 wake = everything().count("screen on")

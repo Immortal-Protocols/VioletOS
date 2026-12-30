@@ -741,6 +741,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             + f'\nASSERT(SIZEOF(.bss) <= {(0x100000 if fogona_radio else 0x30000):#x}, "Radio private RAM exceeded")\n'
         ) if moto_radio else ld_text
         pub_hex = package_signer.keys[package_signer.key_id].hex()
+        fold_identical = arch == "aarch64" and (target == "fogona" or (target == "qemu" and name == "open"))
         comp_digest = hashlib.sha256(json.dumps({
             "v": 5,
             "name": name,
@@ -756,7 +757,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "rustc_ver": rustc_ver,
             "cc_ver": cc_ver,
             "ld_ver": ld_ver,
-            "fold_identical": target == "fogona" and arch == "aarch64",
+            "fold_identical": fold_identical,
             "flags": [_norm_tok(x) for x in rustc_cmd if not str(x).startswith("--emit=dep-info=")],
             "common": [_norm_tok(x) for x in common_mapped + incs],
             "library": [_norm_tok(x) for x in library],
@@ -897,7 +898,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             run([
                 ld_path,
                 "--gc-sections",
-                *(["--icf=all"] if target == "fogona" and arch == "aarch64" else []),
+                *(["--icf=all"] if fold_identical else []),
                 *link_flags(arch),
                 "-T",
                 link_script,

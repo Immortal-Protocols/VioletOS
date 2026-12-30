@@ -54,7 +54,7 @@ pub const LONG_NS: u64 = 420_000_000;
 pub struct Taps { pending: Option<u64>, second: bool }
 impl Taps {
     pub fn update(&mut self, raw: Option<Press>, down: bool, now: u64, enabled: bool) -> Option<Press> {
-        if !enabled || raw == Some(Press::Long) {
+        if !enabled || matches!(raw,Some(Press::Long | Press::Double)) {
             *self = Self::default();
             return raw;
         }
@@ -99,6 +99,12 @@ impl Key {
         if first || self.stale {
             self.stale = down;
             return None;
+        }
+        // A busy frame can hide the release between two taps. Boards with
+        // a press counter still tell us when the second physical press began.
+        if screen_on && (delta == 2 && self.down.is_none() || delta == 1 && matches!(self.down, Some((_,false)))) {
+            self.down = down.then_some((u64::MAX, true));
+            return Some(Press::Double);
         }
         match (down, self.down) {
             (true, None) => {
@@ -192,9 +198,18 @@ mod tests {
         assert_eq!(k.update(false, 5, 40 * MS, true), None);
         assert_eq!(k.update(false, 6, 80 * MS, true), Some(Press::Short));
         assert_eq!(k.update(false, 7, 600 * MS, false), Some(Press::Short));
-        // off and on again between two samples: as it was; three of them: one
-        assert_eq!(k.update(false, 9, 1500 * MS, true), None);
+        // Two presses between samples still count as a double tap.
+        assert_eq!(k.update(false, 9, 1500 * MS, true), Some(Press::Double));
         assert_eq!(k.update(false, 12, 1540 * MS, true), Some(Press::Short));
+    }
+
+    #[test]
+    fn counter_recovers_a_missed_release() {
+        let mut k = Key::default();
+        k.update(false, 0, 0, true);
+        assert_eq!(k.update(true, 1, 40 * MS, true), None);
+        assert_eq!(k.update(true, 2, 200 * MS, true), Some(Press::Double));
+        assert_eq!(k.update(false, 2, 300 * MS, false), None);
     }
 
     #[test]

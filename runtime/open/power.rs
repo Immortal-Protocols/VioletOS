@@ -1,9 +1,9 @@
 //! The power key and power off.
 //!
-//! A short press of the power key turns the screen off; the next turns it on.
+//! With live voice, double-tap to sleep. A press while asleep only wakes.
 //! Turning the screen off locks the phone if a passcode is set: the trusted
 //! UI (trusted_ui.rs) then owns the screen and every touch until the right
-//! passcode is typed on its own keypad. Holding the key brings the agent.
+//! passcode is typed on its own keypad. Hold to record a voice message.
 //! Powering off is in Settings. The key's rules are in lock.rs.
 //!
 //! In /dev/violet/sys:
@@ -29,7 +29,7 @@ pub struct Power {
     polled_ns: u64,
     /// Power does not answer for the key (no Power service): ask rarely.
     quiet: bool,
-    phone_hold: Option<(String, String)>,
+    phone_hold: Option<(String, bool)>,
     phone_blocked: bool,
     waking_press: bool,
     /// The screen is off.
@@ -41,15 +41,12 @@ impl Runtime {
     /// The question goes out on Power's lane and its answer is picked up on
     /// a later pass (`super::key_answer`), so the loop serves apps while
     /// Power, behind the other services on its core, gets to it.
+    #[inline(never)]
     pub fn power_tick(&mut self, now: u64) {
         let blocked = trusted_ui::locked() || self.power.asleep;
-        if blocked && !self.power.phone_blocked && matches!(self.setting("agent.voice").as_deref(),Some("ptt"|"phone-live")) {
+        if blocked && !self.power.phone_blocked && matches!(self.voice_route(),Some("ptt"|"phone-live")) {
             self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("lock{now}:end"));
-            if let Some((token,_))=self.power.phone_hold.take() {
-                self.ephemeral_settings.insert(String::from("agent.hold"), alloc::format!("{token}:cancel"));
-            } else {
-                self.ephemeral_settings.insert(String::from("agent.hold"), String::from("-"));
-            }
+            self.finish_hold(true);
         }
         self.power.phone_blocked=blocked;
         if let Some(key) = super::key_answer() {
@@ -68,23 +65,16 @@ impl Runtime {
             // now a tap would count as held for all of that pass (a stall of 450 ms opened the agent).
             let asked = self.power.polled_ns;
             let press = self.power.key.update(down, key.arg, asked, !self.power.asleep);
-            if let Some((token,route)) = self.power.phone_hold.as_ref() {
-                let cancelled = trusted_ui::locked() || trusted_ui::covers() || self.power.asleep
-                    || self.setting("agent.voice").as_deref() != Some(route.as_str());
-                if !down || cancelled {
-                    let value = alloc::format!("{token}:{}", if cancelled { "cancel" } else { "send" });
-                    if self.ephemeral_settings.get("agent.hold").and_then(|v|v.split_once(':')).is_some_and(|(owner,_)|owner == token) {
-                        self.ephemeral_settings.insert(String::from("agent.hold"), value);
-                    }
-                    self.power.phone_hold = None;
-                }
+            if let Some((_, mac)) = self.power.phone_hold {
+                let cancel = blocked || trusted_ui::covers() || self.hold_route() != Some(mac);
+                if !down || cancel { self.finish_hold(cancel); }
             }
             if press.is_some() || self.power.taps.waiting() {
                 let context=lock::KeyContext {
                     awake: !self.power.asleep,
                     covered: trusted_ui::covers() || trusted_ui::locked(),
                     shortcut: !self.setting("fp.agentHold").is_some_and(|v|v.trim() == "off"),
-                    mac: lock::mac_controls(self.setting("agent.voice").as_deref(), self.setting("agent.mode").as_deref(), option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")),
+                    mac: lock::mac_controls(self.voice_route(), self.ephemeral_settings.get("agent.mode").map(String::as_str), option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")),
                     voice_on: self.agent_on(),
                     waking: self.power.waking_press,
                 };
@@ -189,7 +179,7 @@ impl Runtime {
     }
 
     pub(super) fn screen_off(&mut self) {
-        if matches!(self.setting("agent.voice").as_deref(),Some("ptt"|"phone-live")) {
+        if matches!(self.voice_route(),Some("ptt"|"phone-live")) {
             self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("sleep{}:end", sys::now_ns()));
         }
         // With a passcode set, the trusted UI's lock screen is what comes back.
@@ -235,6 +225,28 @@ impl Runtime {
         request(EXECUTE, POWER, 0);
     }
 
+    fn voice_route(&self) -> Option<&str> {
+        self.ephemeral_settings.get("agent.voice").map(String::as_str)
+    }
+
+    fn hold_route(&self) -> Option<bool> {
+        match self.voice_route() {
+            Some("live") => Some(true),
+            Some("ptt" | "phone-live") => Some(false),
+            _ => None,
+        }
+    }
+
+    fn finish_hold(&mut self, cancel: bool) {
+        let Some((token, _)) = self.power.phone_hold.take() else { return };
+        if let Some(value) = self.ephemeral_settings.get_mut("agent.hold") {
+            if value.split_once(':').is_some_and(|(owner,_)| owner == token) {
+                value.truncate(token.len());
+                value.push_str(if cancel { ":cancel" } else { ":send" });
+            }
+        }
+    }
+
     /// Hold to record on the current route. Release sends only to that route.
     fn power_hold(&mut self, now: u64) {
         if self.power.asleep {
@@ -243,11 +255,11 @@ impl Runtime {
         if trusted_ui::locked() {
             return;
         }
-        if let Some(route @ ("ptt" | "phone-live" | "live")) = self.setting("agent.voice").as_deref() {
+        if let Some(mac) = self.hold_route() {
             if trusted_ui::covers() || !self.agent_behind() { return; }
             let token = alloc::format!("power-{now}");
             self.ephemeral_settings.insert(String::from("agent.hold"), alloc::format!("{token}:down"));
-            self.power.phone_hold = Some((token, String::from(route)));
+            self.power.phone_hold = Some((token, mac));
             return;
         }
         let paired = self.agent_paired();
@@ -260,7 +272,7 @@ impl Runtime {
         }
         // A text-only session has no voice overlay. Open its keyboard directly.
         let typing = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")
-            && self.setting("agent.mode").as_deref() != Some("mac");
+            && self.ephemeral_settings.get("agent.mode").map(String::as_str) != Some("mac");
         if typing || (!paired && !cfg!(band_over_app)) {
             log!("power key held: opening agent");
             if let Some(n) = (0..super::MAX_APPS)
