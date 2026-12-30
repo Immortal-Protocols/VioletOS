@@ -1065,7 +1065,7 @@ impl Runtime {
                 if p == "/dev/violet/gpu" {
                     return Done(if super::gpu::present() { 0 } else { ENOENT });
                 }
-                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { 0 } else { ENOENT })
+                Done(self.fs.look(&self.who(i, &p), &p).err().unwrap_or(0))
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
@@ -1086,13 +1086,13 @@ impl Runtime {
                     match &f.kind { Kind::Dir { path, .. } => path.clone(), _ => return Done(ENOTDIR) }
                 };
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                match self.fs.stat_as(&self.who(i, &p), &p) {
-                    Some(s) if s.mode & S_IFMT == S_IFDIR => {
+                match self.fs.look(&self.who(i, &p), &p) {
+                    Ok(s) if s.mode & S_IFMT == S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
                         Done(0)
                     }
-                    Some(_) => Done(ENOTDIR),
-                    None => Done(ENOENT),
+                    Ok(_) => Done(ENOTDIR),
+                    Err(e) => Done(e),
                 }
             }
             39 | 323 => {
@@ -1164,7 +1164,7 @@ impl Runtime {
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
                 }
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { EINVAL } else { ENOENT })
+                Done(self.fs.look(&self.who(i, &p), &p).err().unwrap_or(EINVAL))
             }
             92 | 93 | 193 | 194 => {
                 let len = match n {
@@ -1727,7 +1727,12 @@ impl Runtime {
             }
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
-                match self.fs.stat_as(&self.who(i, &path), &path) {
+                let existing = match self.fs.look(&self.who(i, &path), &path) {
+                    Ok(s) => Some(s),
+                    Err(ENOENT) => None,
+                    Err(e) => return Done(e), // it may well be there
+                };
+                match existing {
                     Some(s) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => {
                         let _ = s;
                         return Done(EEXIST);
@@ -1737,7 +1742,8 @@ impl Runtime {
                             return Done(EISDIR);
                         }
                         let who = self.who(i, &path);
-                        Kind::Dir { entries: self.visible(i, &path, self.fs.list_as(&who, &path)), path, pos: 0 }
+                        let names = match self.fs.names(&who, &path) { Ok(n) => n, Err(e) => return Done(e) };
+                        Kind::Dir { entries: self.visible(i, &path, names), path, pos: 0 }
                     }
                     Some(_) if flags & O_DIRECTORY != 0 => return Done(ENOTDIR),
                     Some(s) if s.mode & S_IFMT == S_IFCHR => Kind::Null,
@@ -2627,9 +2633,9 @@ impl Runtime {
                 ENOENT
             };
         }
-        match self.fs.stat_as(&self.who(i, path), path) {
-            Some(st) => self.put_stat(i, st, buf),
-            None => ENOENT,
+        match self.fs.look(&self.who(i, path), path) {
+            Ok(st) => self.put_stat(i, st, buf),
+            Err(e) => e,
         }
     }
     fn fstat(&mut self, i: usize, fd: i32, buf: Va) -> i32 {
@@ -2637,7 +2643,7 @@ impl Runtime {
         let st = match &f.borrow().kind {
             #[cfg(target_arch = "aarch64")]
             Kind::File { .. } if f.borrow().handle().is_some() => super::data::hstat(f.borrow().handle().unwrap_or(0)),
-            Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
+            Kind::File { path } | Kind::Dir { path, .. } => match self.fs.look(&self.who(i, path), path) { Ok(st) => Some(st), Err(e) => return e },
             Kind::Detached { shm, stat } => Some(fs::Stat { size: shm.size(), ..*stat }),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
