@@ -44,6 +44,8 @@ use violet::{
     Rect,
 };
 
+mod talk;
+
 /// How long a message stays, that it charges, the volume, a timer that was just started, and what is told of a copy.
 const STAYS: f64 = 4.8;
 const CHARGE_STAYS: f64 = 2.4;
@@ -170,6 +172,10 @@ impl Stands {
             _ => None,
         }
     }
+    /// It says that Violet hears.
+    pub fn talk(&self) -> bool {
+        matches!(self, Stands::Said(s) | Stands::Small(s) if s.talk)
+    }
     fn stays(&self) -> Option<f64> {
         match self {
             Stands::Volume => Some(VOLUME_STAYS),
@@ -223,6 +229,13 @@ pub struct Card {
 }
 
 impl Card {
+    /// The sign before its words, and what that may be drawn of.
+    pub fn sign(&self) -> Option<(&str, &str)> {
+        match &self.stands {
+            Stands::Said(Say { sign, what: What::Note { title, .. }, .. }) if !sign.is_empty() => Some((sign, title)),
+            _ => None,
+        }
+    }
     /// One that stands there, of no news.
     pub fn still(stands: Stands) -> Self {
         let grown = Growing::at(stands.share().unwrap_or(1.0));
@@ -375,6 +388,8 @@ pub struct Edge {
     pub from_below: bool,
     foot: bool,
     chose: f64,
+    /// Talk was touched, or ended (talk.rs).
+    talk: talk::Talk,
     waiting: VecDeque<(String, Stands)>,
     /// What is tried is yet to show itself, or to ask; and when it does (None: something is in its way, or Home is not there).
     shows: Option<(Shows, Option<f64>)>,
@@ -479,6 +494,7 @@ impl Edge {
             from_below: false,
             foot: false,
             chose: 0.0,
+            talk: Default::default(),
             waiting: VecDeque::new(),
             shows: None,
             open: false,
@@ -614,7 +630,8 @@ impl Edge {
             "front" => {
                 if rest != VIOLET {
                     self.thumb.goes(self.still);
-                    if self.liquid.isle.is() && self.to_her.is_none() {
+                    // (what she says goes on over whatever is opened)
+                    if self.liquid.isle.is() && self.to_her.is_none() && !self.liquid.isle.is_speech() {
                         self.liquid.isle.goes(false, 0.0, self.still);
                     }
                 }
@@ -643,6 +660,7 @@ impl Edge {
         if key == "copied" && s.sign.is_empty() {
             s.sign = "copy".into();
         }
+        self.talk_said(&s);
         let lasts = match &s.what {
             What::Note { share, .. } => share.is_some(),
             _ => true,
@@ -681,7 +699,8 @@ impl Edge {
             self.see.goes_on(self.now);
             match with {
                 With::Eye => self.see.looks(self.now),
-                With::Voice => self.see.hears(self.front != VIOLET, self.now),
+                // (begun at her button the page has just been darker under the four: that is said)
+                With::Voice => self.see.hears(self.front != VIOLET && !self.talk.here, self.now),
                 _ => {}
             }
         }
@@ -1199,6 +1218,8 @@ impl Edge {
             return;
         }
         if let Some((key, stands)) = self.waiting.pop_front() {
+            // (nothing goes back into the black any more: a message that came as a word of hers was taken back stood there for a tenth of a second, and was gone)
+            self.rests_at = None;
             return self.show(&key, stands);
         }
         // a question, then the message of something that has just begun, then the word of what goes on: the newest
@@ -1240,6 +1261,10 @@ impl Edge {
     fn over(&mut self, pushed: bool) {
         let Some(c) = &self.card else { return };
         let (key, stands) = (c.key.clone(), c.stands.clone());
+        // (she does not hear on without a sign)
+        if pushed && stands.talk() {
+            return self.ends_talk();
+        }
         if matches!(&stands, Stands::Said(s) | Stands::Small(s) if done(s).is_some()) {
             self.lasting.retain(|l| l.key != key);
         } else if let Some(l) = self.lasting.iter_mut().find(|l| l.key == key) {
@@ -1634,6 +1659,10 @@ impl Edge {
             Did::Comes => self.touch_signal("commit"),
             Did::Touched(x, y) => self.sys(format!("top gives {} {}", (2.0 * x) as i32, (2.0 * y) as i32)),
             Did::Goes => self.touch_signal("tick"),
+            Did::Chose(i) if thumb::HOLDS[i].2 == "talk" && self.talk() => {
+                self.touch_signal("commit");
+                self.thumb.goes_back(self.still);
+            }
             Did::Chose(i) => {
                 self.touch_signal("commit");
                 // (without a Mac it is the page that finds one)
@@ -1720,6 +1749,11 @@ impl Edge {
                     }
                     if finger.hit == Some(Hit::Slide(1)) {
                         finger.on = On::Slider(1);
+                    }
+                    // (it is answered at once, by its tone, as every key is: a finger could rest there and nothing said that it was felt)
+                    if finger.hit.is_none() && c.stands.small() {
+                        self.touch.down(Hit::Word);
+                        self.pressing = true;
                     }
                 }
                 self.until = self.until.map(|u| u.max(self.now + 1.0));
@@ -2217,6 +2251,9 @@ impl Edge {
             if self.to_her.is_some() {
                 return;
             }
+            if self.liquid.isle.is_speech() {
+                return self.speech_let_go(f.moved, dy, vy, lost);
+            }
             if f.moved && !lost && self.liquid.isle.at() <= 0.0 && dy + vy * 0.12 < -26.0 {
                 // (pushed up into the glass it is put away, as every word)
                 self.liquid.isle.goes(false, 0.0, true);
@@ -2651,6 +2688,7 @@ impl Edge {
                 }
             }
             _ if c.kept.is_some() => {}
+            _ if stands.talk() && self.front != VIOLET => self.ends_talk(),
             _ if stands.small() => {
                 // small: a touch makes it large, or leads to what it speaks of
                 let say = match stands {
@@ -2775,6 +2813,10 @@ impl Edge {
         self.sys(format!("open {path}"));
         self.close();
     }
+    #[cfg(test)]
+    pub fn switches(&mut self, n: usize) {
+        self.switch(n);
+    }
     fn switch(&mut self, n: usize) {
         self.touch_signal("commit");
         match ALL[n].does {
@@ -2808,6 +2850,7 @@ impl Edge {
                 self.volume.set(to);
                 self.send(1);
             }
+            Does::Violet("talk") if self.talk() => self.close(),
             // (without a Mac it is the page that finds one)
             Does::Violet(what) => {
                 self.sys(format!("set ui.agent {}", if self.facts.mac.is_some() { what } else { "pair" }));
@@ -2827,6 +2870,13 @@ impl Edge {
     }
 
     // ---------------------------------------------------------------- time
+
+    /// What somebody has of her at the foot of Home: that she stands there, what her button is, or that a finger pulls her up from below. (Where her button stands it is that which a finger from below finds.)
+    pub fn wears(&mut self, look: &violet::faceplate::look::Look) {
+        self.at_thumb = look.settings.is("violet", "thumb");
+        self.from_below = look.settings.is("violet", "below");
+        self.thumb.lights(crate::lit::of(look.settings.get("button")), look.settings.dark_appearance());
+    }
 
     pub fn step(&mut self, now: f64, dt: f32) {
         self.wakes(now);
@@ -2883,6 +2933,7 @@ impl Edge {
         self.her.stands(sign, now + self.panel.ahead, if first { 0.09 } else { 0.0 }, self.still);
         self.her.step(dt, now + self.panel.ahead, self.level);
         self.shows_itself();
+        self.talk_step();
         if self.thumb.covers() {
             // (from here on it is as if all of it had been pulled down: her page comes out of the black)
             self.leave();
@@ -3104,7 +3155,7 @@ impl Edge {
         };
         // (what the edge keeps sinks)
         let kept = self.under.iter().filter(|_| self.open).filter_map(Taken::due).min().map(|t| t.saturating_duration_since(self.begun).as_secs_f64());
-        [self.until, self.beside.until, self.gathers, self.rests_at, self.finds.due(), self.power.as_ref().map(Power::due), self.arrange.due(), timer, self.ground_at.filter(|_| !self.resting()), self.hold, self.warm_until, self.her_page_in(), self.late.as_ref().map(|l| l.0), self.shows.and_then(|s| s.1), self.see.due(), self.tiles.iter().filter_map(|t| t.kept).map(|t| t + STAYS_NOW).reduce(f64::min), kept].into_iter().flatten().reduce(f64::min)
+        [self.until, self.beside.until, self.gathers, self.rests_at, self.finds.due(), self.power.as_ref().map(Power::due), self.arrange.due(), timer, self.ground_at.filter(|_| !self.resting()), self.hold, self.warm_until, self.her_page_in(), self.late.as_ref().map(|l| l.0), self.shows.and_then(|s| s.1), self.see.due(), self.talk_due(), self.tiles.iter().filter_map(|t| t.kept).map(|t| t + STAYS_NOW).reduce(f64::min), kept].into_iter().flatten().reduce(f64::min)
     }
 
     /// A timer and work that goes on, for the first drawing of everything (main.rs `warm`).
@@ -3136,6 +3187,10 @@ impl Edge {
     pub fn depth(&self) -> f32 {
         self.liquid.cloth.depth() * self.finds.soft()
     }
+    /// A finger is on the edge, or has pulled something out of it: it may go over the page.
+    pub fn pulls(&self) -> bool {
+        self.liquid.cloth.on() || self.finger.as_ref().is_some_and(|f| f.on == On::Edge)
+    }
     /// How much there is of what stands in it, and as clear is that (cloth.rs `clear`).
     pub fn stands(&self) -> f32 {
         self.liquid.cloth.clear() * self.all.value.clamp(0.0, 1.0) * self.finds.gives()
@@ -3153,8 +3208,10 @@ impl Edge {
         if self.thumb.on() {
             return [0, 0, 720, 1600];
         }
-        if self.liquid.isle.is() {
+        if self.liquid.isle.takes_all() {
             return [0, 0, 720, 1600];
+        } else if self.liquid.isle.is() {
+            return self.liquid.isle.grip();
         }
         // (for as long as it is there, and that is short)
         if self.beside.there() {

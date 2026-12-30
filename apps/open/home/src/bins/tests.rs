@@ -30,9 +30,9 @@ fn light(c: &Canvas, r: Rect) -> [f64; 3] {
     [x / all.max(1.0), y / all.max(1.0), all]
 }
 
-/// It comes up out of the glass in one piece and what stands in it gets clear in its place; it goes down again and nothing is left.
+/// It comes up out of the glass in one piece, and what stands in it goes with it, as far as it does: no picture has a sign over its edge. It goes down again and nothing is left.
 #[test]
-fn it_comes_up_and_nothing_in_it_moves() {
+fn it_comes_up_and_carries_what_stands_in_it() {
     let _held = fp::look::hold_worn();
     let f = Typography::load();
     for with in [&BOTH[..1], &BOTH[..], &[BOTH[0], (Which::Done, Says::Done), BOTH[1]]] {
@@ -48,15 +48,20 @@ fn it_comes_up_and_nothing_in_it_moves() {
             b.lay(&mut c);
             assert!(b.over().y0 <= top, "it only comes up");
             top = b.over().y0;
-            // (as it is before the edge of the liquid cuts it)
-            for (way, h) in ways.iter_mut().zip(&b.heads).filter(|_| b.liquid().is_some()) {
-                way.push(light(b.inside.borrow().as_ref().unwrap(), black::room(h.x, Y, (43.0, 24.0)).offset(0, -TOP)));
+            // (as it is before the edge of the liquid cuts it; and as soon as all of it is over the foot of the glass)
+            let (low, l) = (UNDER * (1.0 - b.up.value), b.liquid());
+            for (way, h) in ways.iter_mut().zip(&b.heads).filter(|_| l.is_some() && low < 9.0) {
+                let [x, y, all] = light(b.inside.borrow().as_ref().unwrap(), black::room(h.x, Y + low, (43.0, 24.0)).offset(0, -TOP));
+                way.push([x, y - f64::from(low * SCALE), all]);
+            }
+            if b.up.value > 0.6 {
+                assert!(b.heads.iter().all(|h| [-11.0, 0.0, 11.0].iter().all(|x| l.as_ref().unwrap().at(h.x + x, Y + low - 20.0) < 0.0)), "{k}: a sign over its edge");
             }
         }
         for way in &ways {
             let end = *way.last().unwrap();
             assert!(end[2] > 1000.0);
-            assert!(way.iter().filter(|p| p[2] > end[2] * 0.25).all(|p| (p[0] - end[0]).abs() < 0.1 && (p[1] - end[1]).abs() < 0.1), "{way:?}");
+            assert!(way.len() > 20 && way.iter().all(|p| (p[0] - end[0]).abs() < 0.2 && (p[1] - end[1]).abs() < 0.2), "{way:?}");
         }
         // (all of what is said is in the black, with 12 of it over the sign and 8 beside the word: the hills are as small as they can be)
         let l = b.liquid().unwrap();
@@ -143,7 +148,7 @@ fn what_it_says_changes_in_its_place() {
     let f = Typography::load();
     let t0 = Instant::now();
     let mut b = stands(&f, &BOTH, t0);
-    let r = black::room(114.0, Y, (43.0, 24.0));
+    let r = black::room(121.0, Y, (43.0, 24.0));
     let shows = |b: &Bins| {
         // (what stands in it, as it is before the liquid's edge cuts it)
         b.lay(&mut page());
@@ -163,7 +168,7 @@ fn what_it_says_changes_in_its_place() {
     (100..130).for_each(|k| b.step(at(t0, k)));
     let source = |b: &Bins| {
         b.lay(&mut page());
-        light(b.inside.borrow().as_ref().unwrap(), black::room(246.0, Y, (43.0, 24.0)).offset(0, -TOP))[2]
+        light(b.inside.borrow().as_ref().unwrap(), black::room(239.0, Y, (43.0, 24.0)).offset(0, -TOP))[2]
     };
     assert!((source(&b) / source(&stands(&f, &BOTH, t0)) - f64::from(DIM)).abs() < 0.05);
 }
@@ -208,7 +213,7 @@ fn a_finger_finds_them() {
     let _held = fp::look::hold_worn();
     let f = Typography::load();
     let mut b = stands(&f, &BOTH, Instant::now());
-    for (x, y, on) in [(108.0, 762.0, Some(Ok(Which::Trash))), (70.0, 790.0, Some(Ok(Which::Trash))), (252.0, 735.0, Some(Ok(Which::Source))), (180.0, 770.0, Some(Err(()))), (180.0, 600.0, None)] {
+    for (x, y, on) in [(108.0, 762.0, Some(Ok(Which::Trash))), (80.0, 790.0, Some(Ok(Which::Trash))), (252.0, 735.0, Some(Ok(Which::Source))), (180.0, 770.0, Some(Err(()))), (180.0, 600.0, None)] {
         assert_eq!(b.touched(x, y), on, "{x} {y}");
     }
     b.falls(Instant::now());

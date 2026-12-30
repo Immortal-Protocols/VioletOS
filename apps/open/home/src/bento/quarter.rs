@@ -1,7 +1,8 @@
-//! The quarter: half as wide as the glass and half as high as a half (version 27), how it is packed and what stands on it.
+//! The two that are half as high as the others: a quarter, half as wide as the glass (version 27), and flat, as wide as all of it (version 28): how they are packed and what stands on them.
+use super::rows::pack;
 use super::*;
 use crate::tile::{self, Face};
-use TileSize::{Full as F, Half as H, Quarter as Q};
+use TileSize::{Flat as L, Full as F, Half as H, Quarter as Q};
 
 fn list(n: usize) -> Vec<App> {
     (0..n).map(|i| App { name: format!("app{i}"), title: format!("App {i}") }).collect()
@@ -11,54 +12,61 @@ fn sizes(all: &[TileSize]) -> HashMap<String, TileSize> {
 }
 /// Column, row, width and height of each.
 fn packed(all: &[TileSize]) -> Vec<(usize, usize, usize, usize)> {
-    pack(&list(all.len()), &sizes(all), false).into_iter().map(|c| (c.column, c.row, c.width, c.height)).collect()
+    pack(&list(all.len()), &sizes(all), false, None).into_iter().map(|c| (c.column, c.row, c.width, c.height)).collect()
 }
 /// The order `n` stands for, of `len` tiles.
 fn order(mut n: usize, len: usize) -> Vec<TileSize> {
-    (0..len).map(|_| { let s = [F, H, Q][n % 3]; n /= 3; s }).collect()
+    (0..len).map(|_| { let s = [F, H, Q, L][n % 4]; n /= 4; s }).collect()
 }
 
 #[test]
-fn two_quarters_stand_over_each_other_in_the_place_of_a_half() {
+fn two_quarters_stand_over_each_other_and_a_flat_one_by_itself() {
     let _look = fp::look::hold_worn();
-    assert_eq!([Q, H, F].map(TileSize::large), [[166.0, 81.0], [166.0, 166.0], [336.0, 166.0]]);
-    assert_eq!(pack(&list(5), &HashMap::new(), false).iter().map(|c| (c.column, c.row, c.width, c.height)).collect::<Vec<_>>(), packed(&[H; 5]), "a tile nobody has touched is a half");
+    assert_eq!([Q, H, L, F].map(TileSize::large), [[166.0, 81.0], [166.0, 166.0], [336.0, 81.0], [336.0, 166.0]]);
+    assert_eq!(pack(&list(5), &HashMap::new(), false, None).iter().map(|c| (c.column, c.row, c.width, c.height)).collect::<Vec<_>>(), packed(&[H; 5]), "a tile nobody has touched is a half");
     assert_eq!(packed(&[Q; 5]), [(0, 0, 2, 1), (0, 1, 2, 1), (2, 0, 2, 1), (2, 1, 2, 1), (0, 2, 2, 1)]);
     // the room under one that is alone stays free for the next quarter, however late that comes, and nothing larger begins there
     assert_eq!(packed(&[Q, H, H, Q]), [(0, 0, 2, 1), (2, 0, 2, 2), (0, 2, 2, 2), (0, 1, 2, 1)]);
     assert_eq!(packed(&[H, F, Q, H, Q]), [(0, 0, 2, 2), (0, 2, 4, 2), (2, 0, 2, 1), (0, 4, 2, 2), (2, 1, 2, 1)]);
+    // under a flat one the next begins at once, both beside each other on one line; and two of them are as high as a whole one
+    assert_eq!(packed(&[H, H, L, H, H]), [(0, 0, 2, 2), (2, 0, 2, 2), (0, 2, 4, 1), (0, 3, 2, 2), (2, 3, 2, 2)]);
+    assert_eq!(packed(&[L, L, F]), [(0, 0, 4, 1), (0, 1, 4, 1), (0, 2, 4, 2)]);
+    // (what is free before it is still for what fits there)
+    assert_eq!(packed(&[Q, L, Q, H, Q]), [(0, 0, 2, 1), (0, 2, 4, 1), (0, 1, 2, 1), (2, 0, 2, 2), (0, 3, 2, 1)]);
 }
 
-/// Every order of up to eight tiles of the three sizes: none lies over another, none stands outside, what is two rows high begins with a pair of rows, and no room is free that one after it would have had room in. Kept in the order in
-/// which one reads them, all of them stand where they stood (board.rs lays them out from that once a finger has moved one).
+/// Every order of up to seven tiles of the four sizes: none lies over another, none stands outside, what is two rows high beside something begins on one line with it, no row is empty, and no room is free that one after it would have had room in.
+/// Kept in the order in which one reads them, all of them stand where they stood (board.rs lays them out from that once a finger has moved one).
 #[test]
 fn every_order_of_them_closes_its_rows() {
     let _look = fp::look::hold_worn();
-    for len in 1..=8 {
-        for n in 0..3usize.pow(len as u32) {
+    for len in 1..=7 {
+        for n in 0..4usize.pow(len as u32) {
             let all = order(n, len);
-            let cells = pack(&list(len), &sizes(&all), false);
+            let cells = pack(&list(len), &sizes(&all), false, None);
             let mut used = std::collections::HashSet::new();
-            for (i, c) in cells.iter().enumerate() {
-                assert!(c.column + c.width <= 4 && c.column % 2 == 0 && (c.height == 1 || c.row % 2 == 0), "{all:?}");
-                // (every place it could have had before the one it has was taken when it came)
-                let first = (0..=c.row / 2).flat_map(|pair| (0..=4 - c.width).step_by(2).flat_map(move |column| (0..=2 - c.height).map(move |low| (column, 2 * pair + low))));
-                for (column, row) in first.take_while(|at| *at != (c.column, c.row)) {
-                    assert!((row..row + c.height).any(|r| (column..column + c.width).any(|x| used.contains(&(x, r)))), "{all:?}: {i} has room at {column}, {row}");
-                }
-                assert!((c.row..c.row + c.height).all(|r| (c.column..c.column + c.width).all(|x| used.insert((x, r)))), "{all:?}: {i} over another");
+            for c in &cells {
+                assert!(c.column + c.width <= 4 && c.column % 2 == 0, "{all:?}");
+                assert!((c.row..c.row + c.height).all(|r| (c.column..c.column + c.width).all(|x| used.insert((x, r)))), "{all:?}: {c:?} over another");
+                assert!(c.height == 1 || cells.iter().filter(|o| o.height == 2).all(|o| o.row == c.row || o.row.abs_diff(c.row) >= 2), "{all:?}: {c:?} begins on no line");
             }
-            // of all the rooms of a half that are open at the end over the last row none could take one that stands further down
+            // (the row under a quarter that has nothing beside it may be empty, at the end)
             let last = cells.iter().map(|c| c.row + c.height).max().unwrap();
-            for c in cells.iter().filter(|c| c.height == 1) {
-                let other = c.row ^ 1;
-                let alone = other < last && !used.contains(&(c.column, other));
-                assert!(!alone || !cells.iter().any(|o| o.height == 1 && o.read() > c.read()), "{all:?}: a quarter stands after the free room beside {c:?}");
+            let empty = (0..last).filter(|r| !(0..4).any(|x| used.contains(&(x, *r)))).count();
+            assert!(empty <= usize::from(cells.iter().any(|c| c.dims() == (2, 1))), "{all:?}: {empty} rows are empty");
+            // (a flat one leaves no room by itself, and none of a half is free before one that has another place)
+            let free = |x: usize, r: usize| !used.contains(&(x, r));
+            for c in cells.iter().filter(|c| c.dims() == (2, 2)) {
+                let before = (0..c.row).filter(|r| rows::top(&cells, *r) == *r && !cells.iter().any(|f| f.dims() == (4, 1) && f.row == *r));
+                assert!(before.flat_map(|r| [(0, r), (2, r)]).all(|(x, r)| !(free(x, r) && free(x, r + 1)) ), "{all:?}: {c:?} had room before");
             }
-            let mut seen: Vec<usize> = (0..len).collect();
-            seen.sort_by_key(|&i| cells[i].read());
-            let apps = list(len);
-            let again = pack(&seen.iter().map(|&i| apps[i].clone()).collect::<Vec<_>>(), &sizes(&all), false);
+            for c in cells.iter().filter(|c| c.dims() == (2, 1)) {
+                let top = rows::top(&cells, c.row);
+                let other = if c.row == top { top + 1 } else { top };
+                assert!(!free(c.column, other) || !cells.iter().any(|o| o.dims() == (2, 1) && rows::top(&cells, o.row) > top), "{all:?}: a quarter stands after the free room beside {c:?}");
+            }
+            let (seen, apps) = (rows::read(&cells), list(len));
+            let again = pack(&seen.iter().map(|&i| apps[i].clone()).collect::<Vec<_>>(), &sizes(&all), false, None);
             assert!(seen.iter().zip(&again).all(|(&i, c)| cells[i] == *c), "{all:?}: read in order they stand another way");
         }
     }

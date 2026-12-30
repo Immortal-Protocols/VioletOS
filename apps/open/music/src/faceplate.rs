@@ -559,6 +559,8 @@ pub struct Music {
     search: String,
     typing: bool,
     keys: Keyboard,
+    /// What stands in it, its caret and what a finger does with it (28 December: until then the caret stood behind the words, whatever one did).
+    field: violet::select::Field,
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
     /// How far the keyboard is up, 0 to 1: the deck rides on it and its key gives way.
@@ -584,7 +586,7 @@ pub struct Music {
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: (0., 0.), carry: Glide::at(0.), carry_right: false, presses: Default::default(), notches: Default::default(), st: Default::default() }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), field: violet::select::Field::new(64), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: (0., 0.), carry: Glide::at(0.), carry_right: false, presses: Default::default(), notches: Default::default(), st: Default::default() }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
@@ -633,7 +635,9 @@ impl Music {
     /// as it went is at rest when it is seen again (not springing up then, nor pressing
     /// itself on a later lift).
     pub fn leave(&mut self) {
-        self.keys.cancel_emoji_touch();
+        self.keys.cancel();
+        self.field.cancel();
+        self.on_keys = false;
         self.pressed = None;
         self.presses.clear();
     }
@@ -656,6 +660,12 @@ impl Music {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (hit, "tone").hash(&mut h);
         self.presses.tone(h.finish(), self.pressed == Some(hit))
+    }
+
+    /// The words of the search have the finger that is down: nothing else is held by it.
+    fn lets_go(&mut self) {
+        (self.down, self.pressed) = (None, None);
+        self.presses.let_go();
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
@@ -687,7 +697,8 @@ impl Music {
 
     fn set_typing(&mut self, on: bool) {
         if on && !self.typing {
-            self.keys = Keyboard::with_action("search");
+            self.keys = Keyboard::with_action("search").leading().travels(violet::keyboard::FOOT_WAY);
+            self.field.at_end();
         }
         // the keyboard rises and falls by itself; the deck's key rides on it (round 18)
         if on { self.keys.show() } else if self.typing { self.keys.hide() }
@@ -701,7 +712,7 @@ impl Music {
         if key == Key::Go {
             self.set_typing(false)
         } else {
-            self.keys.press(key, &mut self.search, 64);
+            self.field.press(&mut self.keys, key, &mut self.search, 64);
             self.scroll.set(0.);
         }
     }
@@ -727,7 +738,8 @@ impl Music {
     pub fn wait(&self) -> Option<Duration> {
         let keys = self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(Instant::now()));
         // the offer's film, when it steps (perf-8); in Studio the drawings' boil and the ring
-        [keys, self.offer.next_change(), self.s_wait().filter(|_| Self::studio())].into_iter().flatten().min()
+        let caret = self.typing.then(|| if Self::studio() { self.field.wait() } else { violet::select::behind_turns().0 });
+        [keys, caret, self.offer.next_change(), self.s_wait().filter(|_| Self::studio())].into_iter().flatten().min()
     }
 
     /// What the first screen or a genre's screen shows, and where. The first screen: the
@@ -784,6 +796,10 @@ impl Music {
             self.stale |= redraw || !keys.is_empty();
             for key in keys {
                 self.type_key(key);
+            }
+            self.stale |= self.field.step(&self.search, &self.keys) || !self.field.lives(&self.search).is_empty();
+            if self.field.took() {
+                self.lets_go();
             }
         }
         let mut asked = Vec::new();
@@ -848,7 +864,7 @@ impl Music {
     /// is, and the room under it closes to one small step (round 18).
     fn deck_row(&self) -> f32 {
         let up = self.up();
-        H - keyboard::foot(up) - keyboard::HEIGHT * up - keyboard::key_height(Size::Key.height(), up)
+        H - (keyboard::foot(0.) * (1. - up) + 8. * up) - keyboard::HEIGHT * up - keyboard::key_height(Size::Key.height(), up)
     }
 
     /// The key across that row: its top and its height. While the keyboard is up the key is
@@ -1090,12 +1106,20 @@ impl Music {
         // a touch that begins on the keyboard is the keyboard's until it lifts
         if self.typing && (self.on_keys || (kind == TOUCH_DOWN && y >= keyboard::TOP)) {
             self.on_keys = kind != TOUCH_UP;
-            for key in self.keys.touch(kind, x, y, &self.search.clone()) {
+            let before = self.field.before(&self.search).to_string();
+            for key in self.keys.touch(kind, x, y, &before) {
                 self.type_key(key);
             }
             return Vec::new();
         }
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        // (a finger on what is written, on its menu or on what is taken of it)
+        // (the cross at its end is a key of its own)
+        let cross = kind == TOUCH_DOWN && !self.search.is_empty() && fp::kit::clears(fp::studio::EDGE, fp::kit::W, x);
+        if self.typing && Self::studio() && *s.view == View::Stations && !cross && self.field.touch(&mut self.search, kind, x, y).is_some() {
+            self.lets_go();
+            return Vec::new();
+        }
         let mut asked = Vec::new();
         let now = Instant::now();
         match kind {
@@ -1416,6 +1440,7 @@ impl Music {
                     }
                     Hit::Clear => {
                         self.search.clear();
+                        self.field.clear();
                         self.scroll.set(0.);
                         self.set_typing(true);
                         return asked;
@@ -1563,7 +1588,13 @@ impl Music {
     /// The screen in view as it stands (its keys as their springs have them).
     fn paint(&mut self, cv: &mut Canvas, s: &Scene) {
         if Self::studio() && *s.view != View::Generate {
-            return self.s_paint(cv, s);
+            if !self.typing || *s.view != View::Stations {
+                return self.s_paint(cv, s);
+            }
+            let (field, words) = (std::mem::take(&mut self.field), self.search.clone());
+            field.around_page(cv, &words, |cv| self.s_paint(cv, s));
+            self.field = field;
+            return;
         }
         parts::ground(cv);
         match s.view {

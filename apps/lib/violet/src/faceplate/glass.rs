@@ -7,9 +7,7 @@
 //! - **Smoke** (`Under::smoke`) is the phone's liquid, thin enough to let a little light through. On a white page it is dark; on a black one it cannot be black on black, so there it has a little
 //!   light of its own (`own`). A part of what is under it comes through (`keep`), out of focus and with a little more of its colour; near its rim it is bent, and a fine line of light lies on its
 //!   upper edge.
-//! - A **lens** (`Under::lens`) has nothing of its own: what is under it is in focus there, a quarter larger. Its rim is narrow and round, as the edge of a drop: over the last seven points one looks further and further out, so what is
-//!   there bends strongly and is gone. A fine line of light lies on its upper rim and runs out towards the sides, a breath of shade inside the lower one. Nothing lies round it. (28 December, the owner: "the glass doesn't really
-//!   look that realistic and good yet"; and of the next one, half as large again and with a shadow: "it looks weird with the drop shadow". `five_panes_beside_each_other` shows what was tried.)
+//! - The magnifier over a finger is glass as well, and has a file of its own (loupe.rs): it looks at the page that is kept here.
 //!
 //! Smoke and the lens are worked out from the page's own pixels, so they are right over words and over pictures. They look round a pixel, further than the part of a page that is drawn again when only
 //! her ring in the menu moves: so the page under them is kept (`Under::keep`), and what lies beside such a part is what was there before anything lay on it. A part drawn alone is exactly what it is on
@@ -41,26 +39,6 @@ const COLOUR: i32 = 410;
 /// How far in from its edge it is bent (device pixels), and by how much at the very edge.
 const RIM: f32 = 22.0;
 const BENDS: f32 = 18.0;
-/// What a lens is made of.
-#[derive(Clone, Copy, Debug)]
-pub struct Pane {
-    /// Its rim: so wide (device pixels), and so much further out one looks at the very edge (pixels of the page).
-    rim: f32,
-    bends: f32,
-    /// What one sees in the rim is as much paler at the edge.
-    veil: f32,
-    /// The line of light on the upper rim, and the shade inside the lower one.
-    light: f32,
-    shade: f32,
-    /// The same shade all along the edge, for a page on which there is nothing else to be seen of it.
-    round: f32,
-}
-pub const PANE: Pane = Pane { rim: 16.0, bends: 14.0, veil: 0.56, light: 1.0, shade: 0.16, round: 0.08 };
-/// How far one looks further out at most, whatever it is made of: what of the page has to be there.
-const LENS_BENDS: f32 = 18.0;
-/// The line of light has all of its brightness on top, and none any more so far towards the sides (how the edge faces up there); and the shade reaches so far in from the edge.
-const LIGHT_ENDS: f32 = 0.35;
-const SHADE_IN: f32 = 7.0;
 /// So far round a pixel smoke looks: what it bends, and what is out of focus there.
 const LOOKS: i32 = 40;
 
@@ -78,22 +56,6 @@ pub fn covers([l, t, r, b]: At) -> Rect {
 pub fn looks(at: At) -> Rect {
     let r = covers(at);
     Rect::new(r.x0 - LOOKS, r.y0 - LOOKS, r.x1 + LOOKS, r.y1 + LOOKS)
-}
-
-/// A lens: where it is, which place of the page its middle shows, and how many times as large.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Lens {
-    pub at: At,
-    pub of: P,
-    pub times: f32,
-}
-impl Lens {
-    /// What of the page has to be kept for it.
-    pub fn looks(&self) -> Rect {
-        let ([l, t, r, b], (x, y)) = (self.at, self.of);
-        let (w, h) = ((r - l) / 2.0 / self.times + LENS_BENDS + 2.0, (b - t) / 2.0 / self.times + LENS_BENDS + 2.0);
-        Rect::new((x - w).floor() as i32, (y - h).floor() as i32, (x + w).ceil() as i32, (y + h).ceil() as i32)
-    }
 }
 
 /// The page under smoke and under a lens, as the application drew it last.
@@ -139,7 +101,7 @@ fn four_one_by_one(a: &[u16], b: &[u16], fx: u32, fy: u32) -> Color {
 
 /// Between four pixels of the page: two beside each other in each of two rows, `fx` and `fy` (128ths) of the way to the second of either.
 #[inline(always)]
-fn between(a: [Color; 2], b: [Color; 2], fx: u32, fy: u32) -> Color {
+pub(super) fn between(a: [Color; 2], b: [Color; 2], fx: u32, fy: u32) -> Color {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         use std::arch::aarch64::*;
@@ -384,67 +346,9 @@ impl Under {
         *to = if cover >= 1.0 { c } else { mix_w(*to, c, (cover * 256.0) as u32) };
     }
 
-    /// A lens over the page. `dark`: the page is; then the lens is a hair lighter than it.
-    pub fn lens(&mut self, cv: &mut Canvas, lens: &Lens, dark: bool) {
-        self.pane(cv, lens, dark, &PANE);
-    }
-    fn pane(&mut self, cv: &mut Canvas, lens: &Lens, dark: bool, pane: &Pane) {
-        let (Some(at), all) = (self.at, covers(lens.at).intersect(cv.clip())) else { return };
-        if all.is_empty() || at.width() < 2 || at.height() < 2 {
-            return;
-        }
-        let (veil, own) = if dark { (0xFF12_1212, 14) } else { (WHITE, 10) };
-        let outline = Outline::of(lens.at);
-        let (mx, my) = outline.middle;
-        let (wide, high) = (at.width(), at.height());
-        let (ox, oy) = (lens.of.0 - at.x0 as f32, lens.of.1 - at.y0 as f32);
-        // what depends only on how far a pixel is from the edge, for each quarter of a pixel: how much further out one looks, how pale that is, the line of light, the shade (256ths)
-        const STEPS: usize = 32 * 4 + 3;
-        let steps: [[f32; 4]; STEPS] = std::array::from_fn(|n| {
-            let d = 0.5 - n as f32 / 4.0;
-            let e = (1.0 + d / pane.rim).clamp(0.0, 1.0);
-            // (as a round edge bends: hardly at first, and ever more)
-            [pane.bends * (1.0 - (1.0 - e * e * 0.985).sqrt()), pane.veil * e * e * 256.0, line(d) * pane.light * 256.0, (1.0 + d / SHADE_IN).clamp(0.0, 1.0).powi(2) * 256.0]
-        });
-        // (between the two round ends a row is the same all along but for what it shows)
-        for y in all.y0..all.y1 {
-            let fy = y as f32 + 0.5;
-            let row = y as usize * cv.w;
-            for x in all.x0..all.x1 {
-                let fx = x as f32 + 0.5;
-                let (d, nx, ny) = outline.far((fx, fy));
-                let cover = (0.5 - d).clamp(0.0, 1.0);
-                if cover <= 0.004 {
-                    continue;
-                }
-                let [by, pale, light, shade] = steps[(((0.5 - d) * 4.0) as usize).min(STEPS - 1)];
-                let (sx, sy) = (ox + (fx - mx) / lens.times + nx * by - 0.5, oy + (fy - my) / lens.times + ny * by - 0.5);
-                let mut c = mix_w(self.sharp(sx, sy, wide, high), WHITE, own);
-                if pale >= 1.0 {
-                    c = mix_w(c, veil, pale as u32);
-                }
-                let dim = shade * (pane.shade * ny.max(0.0) + pane.round);
-                if dim >= 1.0 {
-                    c = mix_w(c, if dark { WHITE } else { 0xFF00_0000 }, dim as u32);
-                }
-                if light >= 1.0 && -ny > LIGHT_ENDS {
-                    let up = (-ny - LIGHT_ENDS) / (1.0 - LIGHT_ENDS);
-                    c = mix_w(c, WHITE, (light * up * up * (3.0 - 2.0 * up)) as u32);
-                }
-                let to = &mut cv.px[row + x as usize];
-                *to = if cover >= 1.0 { c } else { mix_w(*to, c, (cover * 256.0) as u32) };
-            }
-        }
-    }
-    /// A place of the page itself (from its own corner on, pixels), between four of its own.
-    #[inline(always)]
-    fn sharp(&self, x: f32, y: f32, wide: i32, high: i32) -> Color {
-        let (u, v) = ((x.clamp(0.0, (wide - 1) as f32) * 128.0) as i32, (y.clamp(0.0, (high - 1) as f32) * 128.0) as i32);
-        // (at its last column and row there is none beyond: it stands twice)
-        let (i, j) = (((u >> 7) as usize).min(wide as usize - 2), ((v >> 7) as usize).min(high as usize - 2));
-        let (fx, fy) = ((u - (i as i32) * 128) as u32, (v - (j as i32) * 128) as u32);
-        let rows = &self.px[j * wide as usize + i..][..wide as usize + 2];
-        between([rows[0], rows[1]], [rows[wide as usize], rows[wide as usize + 1]], fx, fy)
+    /// The page that is kept: which part of the glass, and its pixels row by row (loupe.rs).
+    pub(super) fn kept(&self) -> Option<(Rect, &[Color])> {
+        self.at.map(|at| (at, &self.px[..]))
     }
 }
 

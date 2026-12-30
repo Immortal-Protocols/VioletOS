@@ -125,6 +125,49 @@ pub fn gives_way(covered: f32) -> f32 {
     push::UNDER * c * c * (2.0 - c)
 }
 
+/// The same of a page that comes from below (a recording, the player), its upper edge at `split` (device px): a card with the glass's own corners, one soft shadow over it, and the page under it gets darker by as much as is covered. That one stays where it is.
+/// (Until 28 December its edge was a straight line without either: nothing said that the one lies over the other.)
+pub fn lay_from_below(out: &mut [u32], page: &[u32], under: &[u32], split: f32) {
+    let (w, h) = (crate::W, crate::H);
+    let split = (split.round().max(0.0) as usize).min(h);
+    if split == 0 {
+        let all = out.len().min(w * h);
+        return out[..all].copy_from_slice(&page[..all]);
+    }
+    let covered = 1.0 - split as f32 / h as f32;
+    let dim = 1.0 - sb::DIM * covered;
+    // how much of its light the page under it keeps so far from the card's edge
+    let keeps = |away: usize| {
+        let k = (1.0 - (away as f32 + 0.5) / SOFT as f32).max(0.0);
+        (256.0 * dim * (1.0 - DARKEST * covered * k * k)).round() as u32
+    };
+    let cut = corner::Cut::new(Rect::new(0, 0, w as i32, h as i32), GLASS * SCALE, corner::CURVE);
+    let night = |c: &[u32], y: usize| (0..16).map(|i| c[y.min(h - 1) * w + w * (2 * i + 1) / 32] >> 8 & 0xff).sum::<u32>() / 16 < NIGHT;
+    let line = if night(page, 2) && night(under, split.saturating_sub(3)) { (256.0 * dark::EDGE * (split as f32 / LINE_IN).min(1.0)) as u32 } else { 0 };
+    for y in 0..split {
+        let k = keeps(split - 1 - y);
+        if k >= 256 {
+            out[y * w..(y + 1) * w].copy_from_slice(&under[y * w..(y + 1) * w]);
+        } else {
+            out[y * w..(y + 1) * w].iter_mut().zip(&under[y * w..(y + 1) * w]).for_each(|(to, p)| *to = mul(*p, k));
+        }
+    }
+    let near = keeps(0);
+    for y in split..h {
+        let (row, own) = (y * w, y - split);
+        let (from, to) = cut.whole(own as i32);
+        let (from, to) = (from.clamp(0, w as i32) as usize, to.clamp(0, w as i32) as usize);
+        out[row + from..row + to].copy_from_slice(&page[own * w + from..own * w + to]);
+        for x in (0..from).chain(to..w) {
+            let a = u32::from(cut.at(x as i32, own as i32));
+            out[row + x] = mix(mul(under[row + x], near), mix(page[own * w + x], 0xffff_ffff, line), a + (a >> 7));
+        }
+        if line > 0 && own == 0 {
+            out[row + from..row + to].iter_mut().for_each(|p| *p = mix(*p, 0xffff_ffff, line));
+        }
+    }
+}
+
 /// Two pages that fill the glass, `page` with its left edge at `split` (device px) over the one under it, which gives way (`gives_way`).
 ///
 /// `page` is a card: its corners are the glass's own, so at its place nothing of them is seen, and on its way they are. The one under it is a little darker the
@@ -452,6 +495,27 @@ mod tests {
 
     /// A page goes as even as the pictures come: from one to the next it goes on by nearly the same, though the touches do not run in step with them. (Where the last
     /// touch was, a page dragged at 500 points a second went on by four points once and by twelve the next time.)
+    /// A page from below is a card as well: its two upper corners are the glass's, the page over it is darker by what is covered and darkest at its edge, and neither is seen where nothing is on its way.
+    #[test]
+    fn a_page_from_below_is_a_card() {
+        let (w, h) = (crate::W, crate::H);
+        let (page, under) = (vec![0xffff_ffffu32; w * h], vec![0xffc8_c8c8u32; w * h]);
+        let mut out = vec![0u32; w * h];
+        lay_from_below(&mut out, &page, &under, 0.0);
+        assert!(out == page);
+        lay_from_below(&mut out, &page, &under, h as f32);
+        assert!(out == under);
+        let at = |out: &[u32], x: usize, y: usize| out[y * w + x] & 255;
+        let split = 700;
+        lay_from_below(&mut out, &page, &under, split as f32);
+        // the card: whole in its middle, round at both corners, and as it is further down
+        assert_eq!((at(&out, w / 2, split), at(&out, 0, split + 200), at(&out, w - 1, split + 200)), (255, 255, 255));
+        assert!(at(&out, 1, split + 1) < 200 && at(&out, w - 2, split + 1) < 200, "its corners are round");
+        // over it: darker the nearer, and evenly so
+        let column: Vec<u32> = (0..split).map(|y| at(&out, w / 2, y)).collect();
+        assert!(column.windows(2).all(|p| p[1] <= p[0] && p[0] - p[1] <= 2) && column[0] < 200 && column[split - 1] < column[0] - 8, "{} to {}", column[0], column[split - 1]);
+    }
+
     #[test]
     fn a_page_goes_with_the_finger_as_even_as_the_pictures_come() {
         for (every, name) in [(8_333.0, "120 a second"), (7_100.0, "141"), (11_000.0, "91"), (14_000.0, "71")] {

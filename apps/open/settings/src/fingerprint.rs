@@ -295,7 +295,7 @@ impl FingerprintApp<DeviceBio, DeviceSys> {
 
 impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     pub fn with_backends(bio: B, sys: S) -> Self {
-        let mut kb = Keyboard::with_action("Save");
+        let mut kb = Keyboard::with_action("Save").leading();
         kb.stand();
         let mut app = Self {
             bio,
@@ -367,7 +367,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     }
 
     pub fn leave(&mut self) {
-        self.keyboard.cancel_emoji_touch();
+        self.keyboard.cancel();
         self.field.cancel();
         if self.screen == Screen::Enroll && self.enroll_done.is_none() && self.enroll_error.is_none() {
             let _ = self.bio.cmd("enrol cancel");

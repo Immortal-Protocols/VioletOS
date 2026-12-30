@@ -602,6 +602,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
             "-Clto=fat",
+            # Share repeated instruction sequences in the Play's largest components.
+            *(["-Cllvm-args=--enable-machine-outliner=always", "-Cllvm-args=--machine-outliner-reruns=2", "-Cllvm-args=--enable-linkonceodr-outlining"] if target == "fogona" and arch == "aarch64" and name in ("open", "radio", "display", "bluetooth", "storage") else []),
             # A component is under 1 MiB (package_window), so one instruction reaches
             # any of its addresses instead of two. Not the handsets' Radio, whose
             # private RAM is linked at 0x02800000.
@@ -740,6 +742,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "rustc_ver": rustc_ver,
             "cc_ver": cc_ver,
             "ld_ver": ld_ver,
+            "fold_identical": target == "fogona" and arch == "aarch64",
             "flags": [_norm_tok(x) for x in rustc_cmd if not str(x).startswith("--emit=dep-info=")],
             "common": [_norm_tok(x) for x in common_mapped + incs],
             "crate": crate_norm,
@@ -879,6 +882,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             run([
                 ld_path,
                 "--gc-sections",
+                *(["--icf=all"] if target == "fogona" and arch == "aarch64" else []),
                 *link_flags(arch),
                 "-T",
                 link_script,

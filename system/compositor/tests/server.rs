@@ -10,6 +10,9 @@ use crate::scene::{Rect, H, W};
 use crate::server::{self, vfsproto, Board, Display, FpState, OPEN, RUNTIME_BADGE};
 use crate::trusted::{self, kdf, Mode, BAND_H};
 use crate::ui;
+#[cfg(band_over_app)]
+use crate::only_the_black_or_the_page;
+use crate::{studio_key, ISLAND};
 use std::collections::VecDeque;
 
 const N: u32 = 1000;
@@ -825,12 +828,11 @@ fn a_prompt_owns_the_screen_and_only_the_users_answer_comes_back_on(layer: bool)
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(3)).op, DENIED);
 }
 
-/// (9 Dec) A prompt in Studio (Faceplate handoff/screens/owner-ask-location): the band as it stands
-/// (no "System" strip since the owner's word of 9 Dec), not the old purple band; the app's picture and
-/// why it asks (SCREEN_PROMPT_WHY, sent just before the prompt) in the card.
+/// A prompt on the phone: a card out of the island, over the band, with nothing of the old purple band; the app's picture and
+/// why it asks (SCREEN_PROMPT_WHY, sent just before the prompt) on it, and the page beside it a fifth darker.
 #[cfg(band_over_app)] // (Studio's prompts are only in the phone's Display)
     #[test]
-fn in_studio_a_prompt_has_the_band_in_ink_and_says_why_it_asks() {
+fn on_the_phone_a_prompt_is_a_card_out_of_the_island_and_says_why_it_asks() {
     for layer in [false, true] {
         let (mut d, mut p) = phone_with(None, layer);
         // A light app: the header's ink goes by what is under it.
@@ -859,37 +861,44 @@ fn in_studio_a_prompt_has_the_band_in_ink_and_says_why_it_asks() {
         m.put_text(b"Compass");
         assert_eq!(call(&mut d, &mut p, m).op, OK);
         assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
-        // it comes in on its one movement (`ask_frame`): at its place within 0.505 s
-        for _ in 0..34 {
+        // it comes in on its one movement (`ask_frame`)
+        for _ in 0..48 {
             p.now += 16_700_000;
             d.tick(&mut p);
         }
         let ask = d.ui.prompt.expect("the prompt");
         assert_eq!(ask.why(), &why[..]);
         assert_eq!(ask.picture(), Some(&b"compass"[..]));
-        // (9 Dec, the owner: "this black bar at the top that says System: delete that") no strip:
-        // the band as it stands, the time and the battery in its own ink over the app under the scrim
-        assert_eq!((0..W).filter(|&x| p.pixel(x, 30) == 0xff17_1717).count(), 0, "no strip, layer {layer}");
-        let dark = |x0: u32, x1: u32, y0: u32, y1: u32| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) & 0xff < 0x30 && (p.pixel(x, y) >> 16) & 0xff < 0x30).count();
-        assert!(dark(48, 110, 16 + L, 48 + L) > 120, "the time in ink, layer {layer}: {}", dark(48, 110, 16 + L, 48 + L));
-        assert!(dark(560, 672, 20 + L, 44 + L) > 500, "the charge in ink");
-        assert!((0..trusted::BAND_H).all(|y| p.pixel(2, y) != ui::ACCENT));
-        assert_eq!(p.pixel(360, 8), ui::scrim_pixel(0xffe8_e8e8, 46), "camera cutout area restores dimmed app scrim");
-        // the picture (#3a3a3a, 64 square 20 over the question) and why, grey, under the question
-        assert!((892..1020).any(|y| (296..424).any(|x| p.pixel(x, y) == 0xff3a_3a3a)), "the picture");
-        let grey = (1164..1244).flat_map(|y| (60..660).map(move |x| (x, y))).filter(|&(x, y)| matches!(p.pixel(x, y) & 0xff, 0x60..=0x80)).count();
+        // the time and the signs are gone with the black over them, and none of it is the band's old accent: the black, and nothing on it (no disk of another black and no ring round the camera)
+        for y in 0..BAND_H {
+            for x in 60..660 {
+                assert_eq!(p.pixel(x, y), ISLAND, "({x}, {y}), layer {layer}");
+            }
+        }
+        // the picture and why, on black
+        assert!((100..232).any(|y| (296..424).any(|x| p.pixel(x, y) == 0xffff_ffff)), "the picture");
+        let grey = (330..d.ui.studio_y).flat_map(|y| (60..660).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) == 0xff9a_9a9a).count();
         assert!(grey > 300, "why it asks: {grey}");
+        // beside it and under it the page, darker by the phone's one shade
+        for (x, y) in [(20, 300), (700, 300), (360, 1000)] {
+            let page = p.surface[(y * W + x) as usize];
+            for by in [0, 8, 16] {
+                let (is, was) = (p.pixel(x, y) >> by & 255, page >> by & 255);
+                assert!(is.abs_diff(was * 4 / 5 + (255 - was) * 7 / 256) <= 3, "({x}, {y}): {:x} of {page:x}", p.pixel(x, y));
+            }
+        }
         // the next prompt starts without them
         assert_eq!(d.words, trusted::Words::NONE);
     }
 }
 
-/// The time and the charge stay readable while the system asks, whatever a
-/// full-screen game has in the rows under them.
+/// The time and the charge are readable as a question comes and as it has gone, whatever a
+/// full-screen game has in the rows under them: as much of them as there still is is in the ink that
+/// reads on that. (Where it stands, its black is over them.)
 #[cfg(band_over_app)]
 #[test]
 fn a_questions_header_reads_on_the_picture_under_it() {
-    for (art, light) in [(0xff20_2020u32, true), (0xfff0_f0f0, false)] {
+    for art in [0xff20_2020u32, 0xfff0_f0f0] {
         let (mut d, mut p) = phone_with(None, true);
         p.cached = true;
         p.surface.fill(art);
@@ -902,18 +911,39 @@ fn a_questions_header_reads_on_the_picture_under_it() {
         let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(321);
         m.put_text(b"Compass");
         assert_eq!(call(&mut d, &mut p, m).op, OK);
+        // The time's and the battery's ink against the picture as dark as it is by then, and any of the other ink.
+        let inks = |p: &Phone, (x0, x1): (u32, u32)| {
+            // (what is under them: on a board with a layer of its own the band has a ground of its own once the question has gone)
+            let (page, mut reads, mut other) = (p.pixel(8, 30 + L) >> 8 & 0xff, 0, 0);
+            for (x, y) in (20 + L..44 + L).flat_map(|y| (x0..x1).map(move |x| (x, y))) {
+                let g = p.pixel(x, y) >> 8 & 0xff;
+                (reads, other) = if page < 0x80 { (reads + (g > page + 0x60) as u32, other + (g + 8 < page) as u32) } else { (reads + (g + 0x60 < page) as u32, other + (g > page + 8) as u32) };
+            }
+            (reads, other)
+        };
+        const ENDS: [(u32, u32); 2] = [(48, 110), (618, 668)];
+        let mut pictures = 0;
         for _ in 0..34 {
             p.now += 16_700_000;
             d.tick(&mut p);
+            // (as long as its black is not there yet)
+            if p.pixel(150, 30 + L) == p.pixel(8, 700) {
+                pictures += 1;
+                assert_eq!(inks(&p, ENDS[0]).1, 0, "{art:#x}, picture {pictures}");
+            }
         }
+        assert!(pictures > 1, "{pictures}");
         assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
-        assert_eq!(p.pixel(360, 8), ui::scrim_pixel(art, 46), "camera cutout area restores dimmed app scrim");
-        // The time's and the battery's ink against the dimmed picture.
-        for (x0, x1) in [(48, 110), (618, 668)] {
-            let ink = (20 + L..44 + L).flat_map(|y| (x0..x1).map(move |x| (x, y)))
-                .filter(|&(x, y)| { let g = p.pixel(x, y) >> 8 & 0xff; if light { g > 0xc0 } else { g < 0x40 } }).count();
-            assert!(ink > 120, "{art:#x} at {x0}: {ink}");
-        }
+        assert_camera_area_matches(&p, ISLAND);
+        assert!(ENDS.iter().all(|&(x0, x1)| (x0.max(60)..x1.min(660)).all(|x| p.pixel(x, 30 + L) == ISLAND)), "they are under it");
+        pass(&mut d, &mut p, 1000);
+        let [x, y, w, h] = trusted::studio_rect(trusted::DENY, d.ui.studio_y);
+        let _ = tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+        pass(&mut d, &mut p, 1000);
+        assert_eq!(mode(&mut d, &mut p), Mode::App);
+        // (the charge has its figures in the other ink on it)
+        let [time, charge] = ENDS.map(|e| inks(&p, e));
+        assert!(time.0 > 120 && time.1 == 0 && charge.0 > 120, "{art:#x}: {time:?}, {charge:?}");
     }
 }
 
@@ -1727,6 +1757,8 @@ fn header_is_of_one_ink_and_reserves_contrast_on_orange() {
     assert!(ui::luma(beside.left) < 60);
 }
 
+// (On the phone no lamp is orange and no glow stands for one: `whatever_listens_or_looks_there_is_one_white_point`.)
+#[cfg(not(band_over_app))]
 #[test]
 fn the_blue_glow_replaces_only_the_live_agents_own_mic_dot() {
     let (mut d, mut p) = phone(None);
@@ -1789,8 +1821,7 @@ fn studio_voice_follows_both_channels_and_clears_the_edges() {
         assert!(side(&p, true) == quiet_r, "microphone is independent and still, style {style}");
         for _ in 0..16 { send(&mut d, &mut p, VOICE_ACTIVE, opt, 255, 255); }
         assert!(side(&p, true) != quiet_r, "microphone responds, style {style}");
-        assert_ne!(p.pixel(190, 32 + L), black, "mic lamp");
-        assert_ne!(p.pixel(210, 32 + L), black, "camera lamp");
+        assert_eq!(p.pixel(400, 44), 0xffff_ffff, "both run, and the point says it");
         let tails = |p: &Phone| side(p, false)[72 * 180..].iter().any(|&px| px != black);
         assert_eq!(tails(&p), style == 0, "only Edge extends below the band");
         send(&mut d, &mut p, VOICE_ACTIVE, 8, 255, 255);
@@ -2098,12 +2129,73 @@ fn a_sign_behind_the_time_leaves_nothing_on_the_black() {
     assert_eq!((&with[8], &with[7]), (&with[0], &with[2]), "and back again the same way");
 }
 
-/// On the phone the band's line is the camera's: the time, the charge and the lamps have its middle. The lamps stand right
-/// behind the time, clear of what the top edge says beside the camera; while somebody sees the screen the time stands on red,
-/// and a touch on it ends that, wherever the edge is.
+/// **Whatever listens or looks, one white point says so**, and nothing at the top is orange or red: the microphone, the camera, somebody who sees the screen, or two of them at once; on every page, whatever the application draws there; while the
+/// island says "Listening", has all of the band or nothing at all; in a call with Violet, muted or not, whoever reads the microphone; as long as it runs, and not a moment longer than the black needs to close. It is as clear everywhere as white on
+/// black is, since that black is Display's own.
 #[cfg(band_over_app)]
 #[test]
-fn the_line_of_the_band_is_the_camera_s_and_a_shared_screen_reddens_the_time() {
+fn whatever_listens_or_looks_there_is_one_white_point() {
+    // how light a colour is to the eye, and how much two are apart
+    let light = |c: u32| [16, 8, 0].iter().zip([0.2126f64, 0.7152, 0.0722]).map(|(s, k)| { let v = f64::from(c >> s & 255) / 255.0; k * if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } }).sum::<f64>();
+    let disc = |r0: f32, r1: f32| (30u32..60).flat_map(move |y| (380u32..420).map(move |x| (x, y))).filter(move |&(x, y)| { let r = (x as f32 + 0.5 - 400.0).hypot(y as f32 + 0.5 - 44.0); r >= r0 && r < r1 });
+    let seen = |p: &Phone| {
+        let (white, black) = (disc(0.0, 3.2).map(|(x, y)| light(p.pixel(x, y))).fold(1.0, f64::min), disc(5.2, 9.0).map(|(x, y)| light(p.pixel(x, y))).fold(0.0, f64::max));
+        (white + 0.05) / (black + 0.05)
+    };
+    let reddish = |p: &Phone| p.panel()[..(BAND_H * W) as usize].iter().filter(|c| (**c >> 16 & 255) as i32 - (**c & 255) as i32 > 60).count();
+    let mut shapes = Vec::new();
+    for page in [0xffff_ffffu32, 0xff00_0000, 0xff80_8080, 0xfff3_f2ed] {
+        // what the island does: nothing; a word beside the camera ("Listening"); all of the band
+        for (says, gone) in [(3u8, 0u8), (1, 0), (2, 15)] {
+            for (sensors, voice) in [(SYNC_MIC, 0), (SYNC_CAM, 0), (SYNC_MIC | SYNC_CAM, 0), (SYNC_MIC, VOICE_ACTIVE | VOICE_AGENT_MIC_ONLY), (SYNC_MIC, VOICE_ACTIVE | VOICE_AGENT_MIC_ONLY | VOICE_MUTED), (SYNC_MIC | SYNC_CAM, VOICE_ACTIVE)] {
+                let what = format!("page {page:x}, the island {says}, sensors {sensors:x}, voice {voice:x}");
+                let (mut d, mut p) = phone(None);
+                p.surface.fill(page);
+                let ticks = |d: &mut Display, p: &mut Phone, sensors: u32, n: usize| for _ in 0..n {
+                    p.now += 16_700_000;
+                    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | sensors | sync_ground_bits(page));
+                    m.put_text(b"Notes");
+                    m.data[24..28].copy_from_slice(&((1u32 << 31) | (12 * 60 + 58) | 1 << 17 | 91 << 18).to_le_bytes());
+                    (m.tail[4], m.tail[5], m.tail[7]) = (if sensors == 0 { 0 } else { voice }, 120, 2 | 5 << 3);
+                    call(d, p, m);
+                };
+                let hands = |d: &mut Display, p: &mut Phone| {
+                    let back = d.comp.back();
+                    p.surfaces[back.buf] = p.surface.clone();
+                    let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0);
+                    // (how much of the time and the signs has stepped aside, too)
+                    (m.arg, m.data[0], m.data[2], m.data[4]) = (W | H << 16, back.buf as u8, says | 8 | gone << 4, gone << 4 | gone);
+                    assert_eq!(call(d, p, m).op, OK);
+                };
+                ticks(&mut d, &mut p, 0, 2);
+                hands(&mut d, &mut p);
+                ticks(&mut d, &mut p, 0, 20);
+                assert!(seen(&p) < 3.0, "{what}: nothing runs, and nothing says so");
+                // (an application that draws over it, black or white. Where nothing runs that place is the page's, and one could draw a point there: it can say too much, never too little)
+                for (x, y) in disc(0.0, 14.0) { p.surface[(y * W + x) as usize] = if (x + y) % 2 == 0 { 0xff00_0000 } else { 0xffff_ffff }; }
+                ticks(&mut d, &mut p, sensors, 18);
+                for n in 0..12 {
+                    if n % 3 == 0 { hands(&mut d, &mut p); }
+                    ticks(&mut d, &mut p, sensors, 1);
+                    assert!(seen(&p) > 15.0, "{what}, {n}: {:.1} to one", seen(&p));
+                    assert_eq!(reddish(&p), 0, "{what}: something is red");
+                }
+                shapes.push(disc(0.0, 9.0).map(|(x, y)| p.pixel(x, y)).collect::<Vec<_>>());
+                p.surface.fill(page);
+                hands(&mut d, &mut p);
+                ticks(&mut d, &mut p, 0, 24);
+                assert!(seen(&p) < 3.0, "{what}: it has stopped, and nothing says that it runs");
+            }
+        }
+    }
+    assert!(shapes.windows(2).all(|w| w[0] == w[1]), "one form for all of them, everywhere");
+}
+
+/// On the phone the band's line is the camera's: the time and the charge have its middle. While somebody sees the screen a small white point stands beside the camera, on
+/// black, whatever the edge says there; nothing at the top is red, the time is as ever, and a touch on the point ends it.
+#[cfg(band_over_app)]
+#[test]
+fn the_line_of_the_band_is_the_camera_s_and_a_shared_screen_is_a_point_beside_it() {
     let (mut d, mut p) = phone(None);
     p.surface.fill(0xffff_ffff);
     let sync = |d: &mut Display, p: &mut Phone, sensors: u32| {
@@ -2133,17 +2225,17 @@ fn the_line_of_the_band_is_the_camera_s_and_a_shared_screen_reddens_the_time() {
     };
     // (twice the row of the camera's middle)
     let middle = if cfg!(band_over_app) { 88 } else { 48 };
-    // (12:58 ends at 117, the lamps begin 10 after it; the charge begins at 618)
-    for (what, (a, b)) in [("the time", rows(&p, 48, 118)), ("the charge", rows(&p, 610, 674)), ("the lamps", rows(&p, 122, 164))] {
+    // (12:58 ends at 117; the charge begins at 618)
+    for (what, (a, b)) in [("the time", rows(&p, 48, 118)), ("the charge", rows(&p, 610, 674))] {
         assert!((a as i32 + b as i32 - middle).abs() <= 2, "{what}: {a}..{b}");
     }
-    let lit = |p: &Phone, x0: u32, x1: u32| (x0..x1).filter(|&x| p.pixel(x, 44) == 0xffff_5a14).count();
-    assert!(lit(&p, 122, 164) == 24 && lit(&p, 164, 300) == 0, "both lamps between the time and the word");
+    sync(&mut d, &mut p, 0);
+    pass(&mut d, &mut p, 500);
     // somebody may see the screen
     let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_SCREEN_APP).with_arg(42);
     ask.put_text(b"Notes");
     assert_eq!(call(&mut d, &mut p, ask).op, OK);
-    let [x, y, w, h] = trusted::studio_rect(trusted::ALLOW);
+    let [x, y, w, h] = trusted::studio_rect(trusted::ALLOW, d.ui.studio_y);
     let [cx, cy, cw, ch] = trusted::prompt_rect(trusted::ALLOW);
     p.now += 2_000_000_000;
     sync(&mut d, &mut p, 0);
@@ -2153,18 +2245,368 @@ fn the_line_of_the_band_is_the_camera_s_and_a_shared_screen_reddens_the_time() {
     pass(&mut d, &mut p, 1000);
     word(&mut d, &mut p);
     sync(&mut d, &mut p, 0);
-    let red = |p: &Phone, x0: u32, x1: u32| (0..BAND_H).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) == ui::SCREEN_SHARE_PILL).count();
-    assert!(red(&p, 30, 130) > 1200 && red(&p, 140, W) == 0, "the time's own pill, no other: {} {}", red(&p, 30, 130), red(&p, 140, W));
-    assert!((48..100).any(|x| p.pixel(x, 44) == 0xffff_ffff), "the time in white on it");
-    // a touch on the word is the edge's, one on the time ends it
+    pass(&mut d, &mut p, 400);
+    let all = |p: &Phone| (0..BAND_H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| ((x, y), p.pixel(x, y))).collect::<Vec<_>>();
+    let point = |p: &Phone| (40..49).flat_map(|y| (396..405).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) == 0xffff_ffff).count();
+    assert!(all(&p).iter().all(|(_, c)| (c >> 16 & 255).abs_diff(c & 255) < 40), "nothing at the top is red");
+    assert!(point(&p) >= 28 && [(400, 36), (391, 44), (409, 44), (400, 53)].iter().all(|&(x, y)| p.pixel(x, y) == 0xff00_0000), "a point on black: {}", point(&p));
+    assert!((48..118).any(|x| p.pixel(x, 44) == 0xff00_0000 || p.pixel(x, 44) & 0xff < 0x30), "the time in its own ink");
+    // the camera's other side is as wide, and empty
+    assert_eq!((p.pixel(320, 44), p.pixel(312, 44)), (0xff00_0000, 0xff00_0000));
+    // it is as still as the glass
+    let was = all(&p);
+    for _ in 0..30 {
+        sync(&mut d, &mut p, 0);
+        assert!(all(&p) == was);
+    }
+    // a touch on the word is the edge's, one on the time is nobody's, and one on the point ends it
     assert_eq!((d.panel(250, 44, true, 1), d.panel(250, 44, false, 2)), (Some((250, 44, true)), Some((250, 44, false))));
-    assert_ne!(sync(&mut d, &mut p, 0).value & ST_SCREEN_SHARE, 0);
     p.now += 500_000_000;
     tap(&mut d, &mut p, 72, 40);
+    assert_ne!(sync(&mut d, &mut p, 0).value & ST_SCREEN_SHARE, 0);
+    p.now += 500_000_000;
+    tap(&mut d, &mut p, 402, 40);
     let r = sync(&mut d, &mut p, 0);
     assert!(r.value & ST_SCREEN_SHARE == 0 && r.arg & EV_SCREEN_REVOKED != 0);
-    pass(&mut d, &mut p, 100);
-    assert_eq!(red(&p, 0, W), 0);
+    pass(&mut d, &mut p, 500);
+    assert_eq!([(391, 44), (409, 44), (310, 44)].map(|(x, y)| p.pixel(x, y)), [0xffff_ffff; 3], "and its room is closed: the page is there");
+}
+
+/// The phone whose look is Studio's, in front of an application that is one colour all over, with a passcode or none; `tick`: so many pictures of the glass, each looked at.
+#[cfg(band_over_app)]
+struct Dressed(Display, Phone);
+#[cfg(band_over_app)]
+impl Dressed {
+    const APP: u32 = 0xffe0_1020;
+    fn new(pin: Option<&str>, layer: bool) -> Dressed {
+        let (d, p) = phone_with(pin, layer);
+        let mut it = Dressed(d, p);
+        it.1.surfaces = [vec![Self::APP; PIXELS], vec![Self::APP; PIXELS]];
+        it.1.surface.fill(Self::APP);
+        it.says(SYNC_FOCUSED | SYNC_APP);
+        let back = it.0.comp.back();
+        let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0);
+        (m.arg, m.data[0], m.data[2]) = (W | H << 16, back.buf as u8, 1);
+        call(&mut it.0, &mut it.1, m);
+        it
+    }
+    fn says(&mut self, flags: u32) -> Message {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
+        m.put_text(b"Notes");
+        m.data[24..28].copy_from_slice(&((1u32 << 31) | (12 * 60 + 58) | 1 << 17 | 91 << 18).to_le_bytes());
+        m.tail[7] = 2;
+        call(&mut self.0, &mut self.1, m)
+    }
+    fn tick(&mut self, n: usize, mut each: impl FnMut(&Phone, usize)) {
+        for i in 0..n {
+            self.1.now += 16_700_000;
+            self.0.tick(&mut self.1);
+            self.says(SYNC_FOCUSED | SYNC_APP);
+            each(&self.1, i);
+        }
+    }
+    /// How much of the application is seen, shaded or not. (Its red is there, whatever the shade.)
+    fn seen(p: &Phone) -> usize {
+        Self::seen_from(p, 0)
+    }
+    fn seen_from(p: &Phone, row: u32) -> usize {
+        p.panel()[(row * W) as usize..PIXELS].iter().filter(|c| (**c >> 16 & 255) > 90 && (**c >> 8 & 255) < 40).count()
+    }
+    /// A touch of the key `k` of the pad, as long as a finger's; what of it the Open Runtime heard.
+    fn key(&mut self, k: u8) -> usize {
+        let [x, y, w, h] = trusted::pad_rect((0..14).find(|n| trusted::pad_key(*n) == k).unwrap());
+        let (x, y) = ((x + w / 2) as i32, (y + h / 2) as i32);
+        let mut heard = finger(&mut self.0, &mut self.1, x, y, true).len();
+        self.tick(4, |_, _| {});
+        heard += finger(&mut self.0, &mut self.1, x, y, false).len();
+        self.tick(4, |_, _| {});
+        heard
+    }
+}
+
+/// **Nothing of an application is seen under the lock**: not as the phone starts, nor as its screen comes on again, nor while a wrong passcode shakes; not one picture, and not one touch reaches it. With the right one the black goes up into the
+/// island on one movement, and the application is seen from then on, and gets its touches once all of it is there.
+#[cfg(band_over_app)]
+#[test]
+fn nothing_is_seen_under_the_phones_lock() {
+    for layer in [false, true] {
+        let mut it = Dressed::new(Some("1357"), layer);
+        for again in [false, true] {
+            assert_eq!(mode(&mut it.0, &mut it.1), Mode::Lock);
+            it.tick(60, |p, i| assert_eq!(Dressed::seen(p), 0, "layer {layer}, again {again}, picture {i}"));
+            // (in the phone's own letters: nothing of the plain look, and round the camera nothing but its black)
+            assert!(!it.1.panel().contains(&ui::PANEL));
+            assert_camera_area_matches(&it.1, ISLAND);
+            for k in [2, 4, 6, 8, trusted::OK] {
+                assert_eq!(it.key(k), 0);
+            }
+            it.tick(60, |p, i| assert_eq!(Dressed::seen(p), 0, "layer {layer}, again {again}, wrong, picture {i}"));
+            assert!(it.0.ui.pass.locked && it.1.keys.failures > 0);
+            for k in [1, 3, 5, 7, trusted::OK] {
+                assert_eq!(it.key(k), 0);
+            }
+            // it opens: the black only gets less, evenly
+            let mut seen = Vec::new();
+            for _ in 0..80 {
+                // (under the band: on a board with a layer of its own that is none of the application's)
+                it.tick(1, |p, _| seen.push(Dressed::seen_from(p, BAND_H)));
+                if *seen.last().unwrap() > 0 && *seen.last().unwrap() < 700_000 {
+                    assert_ne!(mode(&mut it.0, &mut it.1), Mode::App, "it still covers");
+                    assert_eq!(finger(&mut it.0, &mut it.1, 360, 1200, true).len() + finger(&mut it.0, &mut it.1, 360, 1200, false).len(), 0, "and the application hears of no finger yet");
+                }
+            }
+            let from = seen.iter().position(|n| *n > 0).expect("it opens");
+            assert!(seen[from..].windows(2).all(|w| w[1] >= w[0]) && seen[from..].iter().filter(|n| **n < 1_100_000).count() >= 5, "layer {layer}: {seen:?}");
+            assert_eq!(mode(&mut it.0, &mut it.1), Mode::App);
+            assert_eq!(tap(&mut it.0, &mut it.1, 360, 1200).len(), 2, "now it is the application's");
+            // the screen goes off and on again
+            assert_eq!(it.0.call(&mut it.1, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
+            it.says(SYNC_ASLEEP);
+            it.1.now += 3_000_000_000;
+            it.says(SYNC_FOCUSED | SYNC_APP);
+            assert_eq!(Dressed::seen(&it.1), 0, "the first picture there is after the dark");
+        }
+    }
+}
+
+/// The pad that Settings asks for comes over the application as a question does, and its keys count only once it is at its place and has been there for as long as ever (`ARM_NS`): a finger that was there before, or comes while it is on its way, types nothing.
+#[cfg(band_over_app)]
+#[test]
+fn a_key_of_the_phones_pad_counts_only_once_it_is_there() {
+    let mut it = Dressed::new(None, false);
+    it.tick(20, |_, _| {});
+    let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, 1);
+    m.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 * 7 + 1));
+    assert_eq!(call(&mut it.0, &mut it.1, m).op, OK);
+    let begun = it.1.now;
+    let mut seen = Vec::new();
+    while it.0.ui.pass.digits.len == 0 {
+        assert_eq!(it.key(5), 0);
+        seen.push(Dressed::seen(&it.1));
+        assert!(it.1.now - begun < 3_000_000_000, "it never counts");
+    }
+    let after = (it.1.now - begun) / 1_000_000;
+    // (0.35 s on its way, and 400 ms; and the touch itself)
+    assert!((850..1300).contains(&after), "a key counted after {after} ms");
+    assert!(seen.windows(2).all(|w| w[1] <= w[0]) && seen[0] > 200_000 && *seen.last().unwrap() == 0, "{seen:?}");
+    assert_eq!(it.0.ui.pass.digits.len, 1);
+    // cancelled it goes, and nothing is left of what was typed
+    it.key(trusted::CANCEL);
+    it.tick(60, |_, _| {});
+    assert_eq!((mode(&mut it.0, &mut it.1), it.0.ui.pass.digits.len), (Mode::App, 0));
+    assert_eq!(it.1.pixel(360, 800), Dressed::APP);
+}
+
+/// A page that goes on drawing under a question, the lock or the pad never waits for Display: the surface it is not reading is free after every frame, on the way as at rest. (It waited 100 ms for each while the pad came: the glass had always another picture
+/// to come, and what the page would have to give back once uncovered counted as one of its own that is not copied yet.) And no picture of the way is another for it.
+#[cfg(band_over_app)]
+#[test]
+fn a_page_under_the_pad_never_waits() {
+    for layer in [false, true] {
+        let mut it = Dressed::new(None, layer);
+        it.1.double_buffered = true;
+        it.tick(20, |_, _| {});
+        let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, 1);
+        m.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 * 7 + 1));
+        assert_eq!(call(&mut it.0, &mut it.1, m).op, OK);
+        let (mut drew, mut waited) = (0, 0);
+        for i in 0..90 {
+            it.1.now += 16_700_000;
+            // (the panel's frame ends; Display draws the next one; and the page hands over one of its own)
+            it.1.flip_pending = false;
+            it.0.comp.frame_done(&mut it.1, false);
+            let frames = it.0.comp.budget.frames;
+            it.0.tick(&mut it.1);
+            it.1.flip_pending = it.0.comp.budget.frames != frames;
+            drew += it.1.flip_pending as u32;
+            let back = it.0.comp.back();
+            let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0);
+            (m.arg, m.data[0], m.data[2]) = (W | H << 16, back.buf as u8, 1);
+            let r = call(&mut it.0, &mut it.1, m);
+            assert_eq!(r.op, BUSY, "it is covered");
+            waited += (r.data[1] == 0) as u32;
+            assert!(r.data[0] as usize != it.0.comp.shown_buf().unwrap(), "{i}: never the one that Display reads");
+        }
+        assert!(drew > 20 && waited == 0, "layer {layer}: of 90 frames {waited} waited, while Display drew {drew}");
+    }
+}
+
+/// Each movement of a question, the lock and the pad is said once, as it ends, with how many pictures it had and how far apart they were; one that is late counts. While it rests nothing is said, whatever is typed.
+#[cfg(band_over_app)]
+#[test]
+fn a_movement_of_displays_own_is_said_once() {
+    let mut it = Dressed::new(None, false);
+    it.tick(20, |_, _| {});
+    let mut said = Vec::new();
+    let mut go = |it: &mut Dressed, n: usize, late: Option<usize>| -> Vec<[u8; 12]> {
+        said.clear();
+        for i in 0..n {
+            it.1.now += if late == Some(i) { 50_000_000 } else { 16_700_000 };
+            it.0.tick(&mut it.1);
+            let r = it.says(SYNC_FOCUSED | SYNC_APP);
+            if r.data[SYNC_MOVED] != 0 {
+                said.push(r.data[SYNC_MOVED..SYNC_MOVED + 12].try_into().unwrap());
+            }
+        }
+        said.clone()
+    };
+    assert!(go(&mut it, 60, None).is_empty(), "nothing of Display's own has moved");
+    let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, 1);
+    m.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 * 7 + 1));
+    assert_eq!(call(&mut it.0, &mut it.1, m).op, OK);
+    let word = |s: &[u8; 12], i: usize| s[i] as u32 | (s[i + 1] as u32) << 8;
+    let came = go(&mut it, 120, Some(9));
+    assert_eq!(came.len(), 1, "{came:?}");
+    let s = came[0];
+    assert!((20..60).contains(&s[0]) && s[1] == 1 && word(&s, 6) == 500 && (167..185).contains(&word(&s, 4)), "{s:?}");
+    assert!(word(&s, 2).abs_diff((s[0] as u32 - 2) * 167 / 10 + 50) <= 2, "{s:?}");
+    it.key(5);
+    it.key(7);
+    assert!(go(&mut it, 60, None).is_empty(), "it rests");
+    it.key(trusted::CANCEL);
+    let went = go(&mut it, 60, None);
+    assert_eq!((went.len(), went[0][1]), (1, 0), "{went:?}");
+}
+
+/// A film of the phone's lock and its pad: DISPLAY_SCENE=lock (a wrong passcode, and then the right one) or pad (Settings asks for a new one, and it is cancelled), and the rest as `films_of_the_question`.
+#[cfg(band_over_app)]
+#[test]
+fn films_of_the_lock() {
+    use std::io::Write;
+    let Some(to) = std::env::var("DISPLAY_FILM").ok().and_then(|v| v.strip_prefix('|').map(str::to_string)) else { return };
+    let scene = std::env::var("DISPLAY_SCENE").unwrap_or_default();
+    if scene != "lock" && scene != "pad" {
+        return;
+    }
+    let night = std::env::var_os("DISPLAY_NIGHT").is_some();
+    let (mut d, mut p) = phone((scene == "lock").then_some("1357"));
+    match std::env::var("DISPLAY_PAGE").ok().and_then(|f| std::fs::read(f).ok()) {
+        Some(raw) => p.surface[..PIXELS].iter_mut().zip(raw.chunks_exact(4)).for_each(|(p, c)| *p = u32::from_le_bytes([c[0], c[1], c[2], 255])),
+        None => p.surface.fill(if night { 0xff00_0000 } else { 0xffff_ffff }),
+    }
+    let says = |d: &mut Display, p: &mut Phone| {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | sync_ground_bits(if night { 0xff00_0000 } else { 0xffff_ffff }));
+        m.put_text(b"Notes");
+        m.data[24..28].copy_from_slice(&((1u32 << 31) | (14 * 60 + 2) | 1 << 16 | 4 << 25 | 1 << 17 | 62 << 18).to_le_bytes());
+        m.tail[7] = 2;
+        call(d, p, m)
+    };
+    says(&mut d, &mut p);
+    let back = d.comp.back();
+    p.surfaces = [p.surface.clone(), p.surface.clone()];
+    let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0);
+    (m.arg, m.data[0], m.data[2]) = (W | H << 16, back.buf as u8, 1);
+    call(&mut d, &mut p, m);
+    let mut child = std::process::Command::new("sh").arg("-c").arg(&to).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    let mut out = child.stdin.take().unwrap();
+    let key = |k: u8| trusted::pad_rect((0..14).find(|n| trusted::pad_key(*n) == k).unwrap());
+    // (which key, and when it is touched)
+    let keys: Vec<(usize, u8)> = if scene == "lock" {
+        [2, 4, 6, 8].iter().enumerate().map(|(i, k)| (40 + 12 * i, *k)).chain([(96, trusted::OK)]).chain([1, 3, 5, 7].iter().enumerate().map(|(i, k)| (170 + 12 * i, *k))).chain([(224, trusted::OK)]).collect()
+    } else {
+        vec![(80, 4), (92, 7), (130, trusted::CANCEL)]
+    };
+    for i in 0..300 {
+        p.now += 16_666_667;
+        if scene == "pad" && i == 3 {
+            let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, 1);
+            m.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 * 7 + 1));
+            assert_eq!(call(&mut d, &mut p, m).op, OK);
+        }
+        for (at, k) in &keys {
+            let [x, y, w, h] = key(*k);
+            if i == *at || i == at + 5 {
+                finger(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32, i == *at);
+            }
+        }
+        d.tick(&mut p);
+        says(&mut d, &mut p);
+        let mut b = format!("P6 {W} {H} 255\n").into_bytes();
+        b.extend(p.panel()[..PIXELS].iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+        out.write_all(&b).unwrap();
+    }
+    drop(out);
+    child.wait().unwrap();
+}
+
+/// Films of the question, for whoever looks at them picture by picture and for the canvas: DISPLAY_FILM="|command" (P6 pictures on its input), DISPLAY_SCENE=allow, deny, gone (withdrawn half way), pair or long, DISPLAY_PAGE=a page
+/// (720 by 1600, BGRA), DISPLAY_NIGHT=1.
+#[cfg(band_over_app)]
+#[test]
+fn films_of_the_question() {
+    use std::io::Write;
+    let Some(to) = std::env::var("DISPLAY_FILM").ok().and_then(|v| v.strip_prefix('|').map(str::to_string)) else { return };
+    let scene = std::env::var("DISPLAY_SCENE").unwrap_or("allow".into());
+    if scene == "lock" || scene == "pad" {
+        return;
+    }
+    let night = std::env::var_os("DISPLAY_NIGHT").is_some();
+    let (mut d, mut p) = phone(None);
+    match std::env::var("DISPLAY_PAGE").ok().and_then(|f| std::fs::read(f).ok()) {
+        Some(raw) => p.surface[..PIXELS].iter_mut().zip(raw.chunks_exact(4)).for_each(|(p, c)| *p = u32::from_le_bytes([c[0], c[1], c[2], 255])),
+        None => p.surface.fill(if night { 0xff00_0000 } else { 0xffff_ffff }),
+    }
+    let says = |d: &mut Display, p: &mut Phone| {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | sync_ground_bits(if night { 0xff00_0000 } else { 0xffff_ffff }));
+        m.put_text(b"Notes");
+        m.tail[..4].copy_from_slice(&42u32.to_le_bytes());
+        m.data[24..28].copy_from_slice(&((1u32 << 31) | (14 * 60 + 2) | 1 << 16 | 4 << 25 | 1 << 17 | 62 << 18).to_le_bytes());
+        m.tail[7] = 2;
+        call(d, p, m)
+    };
+    says(&mut d, &mut p);
+    // (the top edge runs, and says nothing)
+    let back = d.comp.back();
+    p.surfaces[back.buf] = p.surface.clone();
+    let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0);
+    (m.arg, m.data[0], m.data[2]) = (W | H << 16, back.buf as u8, 1);
+    call(&mut d, &mut p, m);
+    pass(&mut d, &mut p, 200);
+    let mut child = std::process::Command::new("sh").arg("-c").arg(&to).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    let mut out = child.stdin.take().unwrap();
+    let mut films = |p: &Phone| {
+        let mut b = format!("P6 {W} {H} 255\n").into_bytes();
+        b.extend(p.panel()[..PIXELS].iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+        out.write_all(&b).unwrap();
+    };
+    let ask = match scene.as_str() {
+        "pair" => trusted::CAP_LOCATION,
+        "long" => trusted::CAP_USB,
+        _ => trusted::CAP_SCREEN_APP,
+    };
+    let mut lifts = None;
+    for i in 0..160 {
+        p.now += 16_666_667;
+        match i {
+            3 => {
+                if scene == "pair" {
+                    let mut w = Message::new(EXECUTE, SCREEN_PROMPT_WHY, 0).with_arg(42);
+                    w.put_text(b"compass");
+                    call(&mut d, &mut p, w);
+                    let mut w = Message::new(EXECUTE, SCREEN_PROMPT_WHY, 1).with_arg(42);
+                    w.put_text(b"It shows the way to water.");
+                    call(&mut d, &mut p, w);
+                }
+                let mut m = Message::new(EXECUTE, SCREEN_PROMPT, ask).with_arg(42);
+                m.put_text(if scene == "pair" { b"Compass" } else { b"Notes" });
+                assert_eq!(call(&mut d, &mut p, m).op, OK);
+            }
+            9 if scene == "gone" => assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(42)).op, OK),
+            100 if scene != "gone" => {
+                let [x, y, w, h] = trusted::studio_rect(if scene == "deny" { trusted::DENY } else { trusted::ALLOW }, d.ui.studio_y);
+                lifts = Some(((x + w / 2) as i32, (y + h / 2) as i32));
+                finger(&mut d, &mut p, lifts.unwrap().0, lifts.unwrap().1, true);
+            }
+            104 => if let Some((x, y)) = lifts { finger(&mut d, &mut p, x, y, false); },
+            _ => {}
+        }
+        d.tick(&mut p);
+        says(&mut d, &mut p);
+        films(&p);
+    }
+    drop(films);
+    drop(out);
+    child.wait().unwrap();
 }
 
 /// The agent is called with the power key: the edge at the top says that it listens, and the droplet comes out beside that
@@ -4036,8 +4478,15 @@ fn display_enforces_screen_share_consent_indicator_and_revocation() {
     assert_ne!(r.arg & EV_ALLOW, 0);
 
     // Trusted SCR indicator is drawn by Display in the top band.
-    let has_scr = (ui::SCREEN_SHARE_X0..ui::SCREEN_SHARE_X1).any(|bx| (20 + L..44 + L).any(|by| p.pixel(bx, by) == ui::SCREEN_SHARE_PILL));
-    assert!(has_scr, "Display must draw the SCR pill while screen share is active");
+    pass(&mut d, &mut p, 400);
+    let (x0, x1) = ui::share_lamp();
+    let shown = |p: &Phone| (x0..x1).flat_map(|x| (0..BAND_H).map(move |y| (x, y))).filter(|&(x, y)| p.pixel(x, y) == ui::SCREEN_SHARE_PILL).count() > 20;
+    assert!(shown(&p), "Display must say so while screen share is active");
+    // No application hides it, whatever it draws there.
+    p.surface.fill(0xff12_3456);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    pass(&mut d, &mut p, 100);
+    assert!(shown(&p));
 
     // Authorized pid succeeds; a different foreground pid is refused by Display.
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, OK);
@@ -4048,13 +4497,15 @@ fn display_enforces_screen_share_consent_indicator_and_revocation() {
 
     // Tapping the SCR pill in Display's trusted band revokes immediately.
     sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
-    let tap_x = ((ui::SCREEN_SHARE_X0 + ui::SCREEN_SHARE_X1) / 2) as i32;
+    let tap_x = ((x0 + x1) / 2) as i32;
     p.now += 500_000_000;
     tap(&mut d, &mut p, tap_x, (BAND_H / 2) as i32);
     let r = sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
     assert_eq!(r.value & ST_SCREEN_SHARE, 0);
     assert_ne!(r.arg & EV_SCREEN_REVOKED, 0);
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
+    pass(&mut d, &mut p, 400);
+    assert!(!shown(&p), "and it says so no more");
 
     // One-shot mode allows exactly one consume and then clears itself in Display.
     let mut once = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_SCREEN_ONCE).with_arg(42);
@@ -4198,17 +4649,13 @@ fn the_brightness_asked_for_reaches_the_board() {
     assert_eq!(p.lit.len(), asked, "a question or a value past 100 asks the board nothing");
 }
 
-/// (9 Dec, the owner: "when the allowance comes down I still get this weird grey screen that
-/// doesn't appear smoothly but appears all janky, wiping or glitching on ... with a nice ease
-/// out") Studio's question over the app comes in on ONE movement (Faceplate interactions.systemAsk):
-/// every panel frame the whole screen is composed again from the app's own surface, the scrim a
-/// little deeper and the card a little higher, never laid over what scanout already shows; the
-/// card rises from wholly under the foot to its place and the scrim deepens to 18 % on the same
-/// critically damped glide, both without a step back, and the last frame is the question at rest.
+/// The question comes out of the island and goes back into it on one movement, every picture of it put together from the app's own surface: the shade is
+/// never laid over what scanout already shows, so the page only gets darker as it comes and only lighter as it goes, both evenly; the black
+/// only gets deeper, passes its place once by a little, and is the black round the camera again in the end. Turned round half way (the app that asked is gone) it goes back from where it is.
 #[cfg(band_over_app)]
 #[test]
-fn in_studio_the_question_comes_in_on_one_movement() {
-    for layer in [false, true] {
+fn on_the_phone_the_question_comes_out_of_the_island_and_goes_back() {
+    for (layer, turned) in [(false, None), (true, None), (false, Some(5)), (true, Some(8))] {
         let (mut d, mut p) = phone_with(None, layer);
         p.surface.fill(0xfff3_f2ed);
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
@@ -4219,38 +4666,51 @@ fn in_studio_the_question_comes_in_on_one_movement() {
         let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_LOCATION).with_arg(321);
         m.put_text(b"Compass");
         assert_eq!(call(&mut d, &mut p, m).op, OK);
-        // the card's top (the first row of white at x = 360 under the band) and the scrim's tone
-        // (the app's ivory, darkened) at a place the card never covers
-        let top = |p: &Phone| (72..H).find(|&y| p.pixel(360, y) == 0xffff_ffff).unwrap_or(H);
-        let ground = |p: &Phone| p.pixel(360, 300) & 0xff;
-        let (mut tops, mut grounds) = (vec![top(&p)], vec![ground(&p)]);
-        for _ in 0..40 {
-            p.now += 16_700_000;
-            d.tick(&mut p);
-            tops.push(top(&p));
-            grounds.push(ground(&p));
-            // the app's surface is never laid over twice: the scrim is never deeper than 18 %
-            assert!(ground(&p) >= (0xed * 210) / 256, "the scrim too deep: {:x}", p.pixel(360, 300));
+        // how deep the black is beside the camera, and the page's tone where the card never is
+        let deep = |p: &Phone| (0..1200).rev().find(|&y| p.pixel(360, y) & 0xff < 0x60).map_or(0, |y| y as usize + 1);
+        let ground = |p: &Phone| p.pixel(360, 1300) & 0xff;
+        // (a fifth less, and that hair lighter by which black is told from black)
+        let least = ((0xed * (256 - 51)) >> 8) + 1;
+        let (mut deeps, mut grounds) = (vec![], vec![]);
+        let mut goes = |d: &mut Display, p: &mut Phone, n: usize| -> (Vec<usize>, Vec<u32>) {
+            (deeps, grounds) = (vec![deep(p)], vec![ground(p)]);
+            for _ in 0..n {
+                p.now += 16_700_000;
+                d.tick(p);
+                deeps.push(deep(p));
+                grounds.push(ground(p));
+                assert!(ground(p) >= least, "the shade is laid twice: {:x}", ground(p));
+            }
+            (deeps.clone(), grounds.clone())
+        };
+        let (down, darker) = goes(&mut d, &mut p, turned.unwrap_or(48));
+        assert!(darker[0] >= 0xeb && down[0] < 90, "it starts in the island: {down:?} {darker:?}");
+        assert!(darker.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] <= 9), "only darker, and evenly: {darker:?}");
+        if turned.is_none() {
+            let most = *down.iter().max().unwrap();
+            let rest = *down.last().unwrap();
+            assert!(most > rest && most - rest <= 14 && down[26..].iter().all(|v| *v == rest), "once past its place, and at rest in half a second: {down:?}");
+            assert_eq!((rest as u32, *darker.last().unwrap()), (d.ui.studio_y + trusted::STUDIO_KEY + trusted::STUDIO_IN, least));
+            assert!(down.windows(2).all(|w| w[1].abs_diff(w[0]) <= rest / 6), "no step too large: {down:?}");
+            // standing still, Display is not called back once a frame for it
+            assert!(d.next_tick_ms(p.now, true).is_none_or(|ms| ms > 100), "{:?}", d.next_tick_ms(p.now, true));
+            // and its keys are where a tap finds them
+            let [x, y, w, h] = trusted::studio_rect(trusted::ALLOW, d.ui.studio_y);
+            assert_eq!((p.pixel(x + w / 2, y + 6), p.pixel(x - 8, y + h / 2)), (0xffff_ffff, 0xff00_0000), "Allow, white, at its place");
+            pass(&mut d, &mut p, 1000);
+            let _ = tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+        } else {
+            // (whoever asked is gone)
+            let r = call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(321));
+            assert_eq!(r.op, OK);
         }
-        assert!(tops[0] > 1400, "it starts under the foot, not at its place: {tops:?}");
-        assert!(grounds[0] > 0xe0, "the scrim starts light: {grounds:?}");
-        assert!(tops.windows(2).all(|w| w[1] <= w[0]), "the card only rises: {tops:?}");
-        assert!(grounds.windows(2).all(|w| w[1] <= w[0]), "the scrim only deepens: {grounds:?}");
-        // a glide, not a jump: several frames on the way, none of them more than a fifth of it
-        let way = tops[0] - tops[40];
-        assert!(tops.windows(2).filter(|w| w[0] != w[1]).count() >= 8, "{tops:?}");
-        assert!(tops.windows(2).all(|w| w[0] - w[1] <= way / 4), "a step too large: {tops:?}");
-        // at rest: as the question stands drawn at once (the card at its place, the scrim 18 %)
-        let rest = tops[40];
-        assert!(tops[32..].iter().all(|&t| t == rest), "at rest by 0.53 s: {tops:?}");
-        assert_eq!(ground(&p), (0xed * (256 - 46)) >> 8, "black at 18 % over the app");
-        assert!((892..1020).any(|y| (296..424).any(|x| p.pixel(x, y) == 0xff3a_3a3a)) || rest < 1108, "its picture or its place: {rest}");
-        // standing still, Display is not called back once a frame for it
-        assert!(d.next_tick_ms(p.now, true).is_none_or(|ms| ms > 100), "{:?}", d.next_tick_ms(p.now, true));
-        // and the keys are where a tap finds them
-        let [x, y, w, h] = trusted::studio_rect(trusted::ALLOW);
-        assert_eq!(p.pixel(x + w / 2, y + 6), 0xff00_0000, "Allow, black, at its place");
-        let _ = h;
+        let (up, lighter) = goes(&mut d, &mut p, 45);
+        // (it was on its way, and stops no sooner than anything that moves)
+        let from = up.iter().position(|v| v == up.iter().max().unwrap()).unwrap();
+        assert!(from <= if turned.is_some() { 4 } else { 1 } && up[from..].windows(2).all(|w| w[1] <= w[0]) && up[45] < 80, "back into the island: {up:?}");
+        let from = lighter.iter().position(|v| v == lighter.iter().min().unwrap()).unwrap();
+        assert!(from <= 4 && lighter[from..].windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] <= 9) && lighter[45] == 0xed, "and as light as it was: {lighter:?}");
+        assert_eq!(mode(&mut d, &mut p), Mode::App);
     }
 }
 
@@ -4673,24 +5133,9 @@ fn camera_cutout_area_restores_contrasting_backgrounds_with_no_software_disk() {
     }
 }
 
-#[test]
-fn two_tone_trust_cue_provides_contrast_on_light_and_dark_surfaces() {
-    fn luminance(color: u32) -> f64 {
-        let linear = |shift: u32| {
-            let s = ((color >> shift) & 255) as f64 / 255.0;
-            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
-    }
-    // With two luminances separated by at least 9:1, any uniform adjacent
-    // luminance has at least 3:1 contrast to one of the two marker colors.
-    let separation = (luminance(ui::ACCENT) + 0.05) / (luminance(ui::BG) + 0.05);
-    assert!(separation >= 9.0, "contrast separation {separation}");
-}
-
 #[cfg(band_over_app)]
 #[test]
-fn in_studio_dark_a_prompt_keeps_light_band_ink() {
+fn over_a_dark_page_the_card_is_as_black_and_can_be_told_from_it() {
     let status: u32 = (1 << 31) | (3 * 60 + 28) | (1 << 17) | (87 << 18);
     let (mut d, mut p) = phone(None);
     p.surface.fill(0xff0f_0f0f);
@@ -4703,19 +5148,18 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_LOCATION).with_arg(321);
     ask.put_text(b"Compass");
     assert_eq!(call(&mut d, &mut p, ask).op, OK);
-    assert_ne!(p.pixel(360, 8), ui::ACCENT, "the cue stays idle as the prompt enters");
-    for _ in 0..34 {
+    only_the_black_or_the_page(|x, y| p.pixel(x, y), "as it sets off");
+    for _ in 0..48 {
         p.now += 16_700_000;
         d.tick(&mut p);
     }
-    let bright: usize = (16 + L..48 + L).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
-    assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
-    // the card is one of the dark's boxes, the key that allows is white, the other a step lighter than the card
-    let [x, y, w, _] = trusted::studio_rect(trusted::ALLOW);
-    let deny = trusted::studio_rect(trusted::DENY);
-    assert_eq!((p.pixel(x + 60, y + 6), p.pixel(deny[0] + 60, deny[1] + 6), p.pixel(x + w + 6, y + 60)), (0xffff_ffff, 0xff23_2323, 0xff17_1717));
+    // the page is half as dark again under it, and never so black as the card
+    let [x, y, w, h] = trusted::studio_rect(trusted::ALLOW, d.ui.studio_y);
+    let deny = trusted::studio_rect(trusted::DENY, d.ui.studio_y);
+    assert_eq!((p.pixel(x + 60, y + 6), p.pixel(deny[0] + 60, deny[1] + 6), p.pixel(x + w + 6, y + 60)), (0xffff_ffff, 0xff23_2323, 0xff00_0000));
+    assert_eq!((p.pixel(x, y + h + 23), p.pixel(20, 300), p.pixel(360, 1000)), (0xff00_0000, 0xff0e_0e0e, 0xff0e_0e0e));
     pass(&mut d, &mut p, 1000);
-    assert_eq!(p.pixel(360, 8), ui::scrim_pixel(0xff0f_0f0f, 46), "the settled prompt restores dimmed app scrim");
+    assert_camera_area_matches(&p, ISLAND);
 }
 
 #[cfg(band_over_app)]
@@ -4736,21 +5180,26 @@ fn camera_cutout_area_has_no_outline_across_prompt_transitions() {
         let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_LOCATION).with_arg(321);
         ask.put_text(b"Notes");
         assert_eq!(call(&mut d, &mut p, ask).op, OK);
-        for _ in 0..100 {
+        // (it comes and goes, and round the camera there is its black, or the page as dark as it is by then: nothing else in any picture)
+        let mut still = 0;
+        for i in 0..100 {
+            let was = p.panel();
             p.now += 16_700_000;
             d.tick(&mut p);
-            assert_camera_area_uniform(&p);
+            only_the_black_or_the_page(|x, y| p.pixel(x, y), &format!("{surface:08x}, it comes, picture {i}"));
+            still = if p.panel() == was { still + 1 } else { 0 };
         }
+        assert!(still > 50, "and once it rests nothing changes any more: {still}");
         assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
-        assert_camera_area_matches(&p, ui::scrim_pixel(surface, 46));
-        let [x, y, w, h] = trusted::studio_rect(trusted::DENY);
+        assert_camera_area_matches(&p, ISLAND);
+        let [x, y, w, h] = trusted::studio_rect(trusted::DENY, d.ui.studio_y);
         let _ = tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
         let answer = call(&mut d, &mut p, sync);
         assert_eq!(answer.arg & (EV_ANSWER | EV_ALLOW), EV_ANSWER);
-        for _ in 0..60 {
+        for i in 0..60 {
             p.now += 16_700_000;
             d.tick(&mut p);
-            assert_camera_area_uniform(&p);
+            only_the_black_or_the_page(|x, y| p.pixel(x, y), &format!("{surface:08x}, it goes, picture {i}"));
         }
         assert_camera_area_matches(&p, surface);
     }
@@ -4781,9 +5230,9 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
             assert_eq!(call(&mut d, &mut p, ask).op, OK);
             pass(&mut d, &mut p, 1000);
             assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
-            let expected_prompt_top = if studio && cfg!(band_over_app) { ui::scrim_pixel(ui::ACCENT, 46) } else { ui::ACCENT };
+            let expected_prompt_top = if studio && cfg!(band_over_app) { ISLAND } else { ui::ACCENT };
             assert_camera_area_matches(&p, expected_prompt_top);
-            let btn = |b| if studio { trusted::studio_rect(b) } else { trusted::prompt_rect(b) };
+            let btn = |b| if studio { trusted::studio_rect(b, d.ui.studio_y) } else { trusted::prompt_rect(b) };
             let [x, y, w, h] = btn(trusted::ALLOW);
             let panel = p.panel();
             let control = Rect::new(x + 16, y + 16, x + w - 16, y + h - 16);
@@ -4832,11 +5281,11 @@ fn unreadable_surface_on_prompt_close_restores_client_and_input() {
     let ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(78);
     assert_eq!(call(&mut d, &mut p, ask).op, OK);
     pass(&mut d, &mut p, 2000);
-    assert_eq!(p.pixel(360, 8), ui::scrim_pixel(0xff125645, 46));
+    assert_camera_area_matches(&p, ISLAND);
     // The incoming sheet had a readable app surface. It disappears just
     // before the outgoing sheet starts, so the closing copy is the fallback.
     p.cached = false;
-    let [x, y, w, h] = trusted::studio_rect(trusted::ALLOW);
+    let [x, y, w, h] = trusted::studio_rect(trusted::ALLOW, d.ui.studio_y);
     let _ = tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
     assert_eq!(mode(&mut d, &mut p), Mode::App);
     assert!(!d.comp.scene.covered());
@@ -4865,7 +5314,7 @@ fn question_coverage_and_usb_wait_for_the_final_flip() {
         let ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(78);
         assert_eq!(call(&mut d, &mut p, ask).op, OK);
         pass(&mut d, &mut p, 2000);
-        let [x, y, w, h] = if studio { trusted::studio_rect(trusted::ALLOW) } else { trusted::prompt_rect(trusted::ALLOW) };
+        let [x, y, w, h] = if studio { trusted::studio_rect(trusted::ALLOW, d.ui.studio_y) } else { trusted::prompt_rect(trusted::ALLOW) };
         let (x, y) = ((x + w / 2) as i32, (y + h / 2) as i32);
         assert!(finger(&mut d, &mut p, x, y, true).is_empty());
         if !studio {
@@ -5212,7 +5661,7 @@ fn permission_prompt_removes_camera_disk_and_ring_while_preserving_safeguards() 
             p.flip_pending = true;
             assert_eq!(call(&mut d, &mut p, ask).op, OK);
             assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
-            let [x, y, w, h] = if studio { trusted::studio_rect(trusted::ALLOW) } else { trusted::prompt_rect(trusted::ALLOW) };
+            let [x, y, w, h] = if studio { studio_key(trusted::CAP_CAMERA, b"Notes") } else { trusted::prompt_rect(trusted::ALLOW) };
             let (tx, ty) = ((x + w / 2) as i32, (y + h / 2) as i32);
             p.now += 2_000_000_000;
             d.tick(&mut p);
@@ -5224,7 +5673,7 @@ fn permission_prompt_removes_camera_disk_and_ring_while_preserving_safeguards() 
             d.tick(&mut p);
             pass(&mut d, &mut p, 1000);
             assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
-            let prompt_bg = if studio && cfg!(band_over_app) { ui::scrim_pixel(0xffff_ffff, 46) } else { ui::ACCENT };
+            let prompt_bg = if studio && cfg!(band_over_app) { ISLAND } else { ui::ACCENT };
             assert_camera_area_matches(&p, prompt_bg);
             assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, BUSY, "app presents stay blocked while covered");
 

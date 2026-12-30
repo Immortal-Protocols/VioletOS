@@ -11,6 +11,8 @@ use violet::faceplate::{
 };
 use violet::{Canvas, Rect};
 
+pub mod rows;
+
 pub const FIELD_Y: f32 = device::HANDSET.safe_top + layout::SEAM;
 const RESULTS_Y: f32 = FIELD_Y + size::CONTROL_MD + layout::SEAM;
 
@@ -35,7 +37,7 @@ pub fn grid_y() -> f32 {
 }
 const WIDTH: f32 = device::HANDSET.width;
 const DECK: f32 = WIDTH - 2.0 * layout::MARGIN;
-const STEP: f32 = (DECK + layout::SEAM) / layout::COLS_COMPACT;
+pub const STEP: f32 = (DECK + layout::SEAM) / layout::COLS_COMPACT;
 /// (9 Dec, the owner: "redesign the top bar to search stuff with the suggested apps, cleaner and in our
 /// style"; faceplate 735a42b os/looks.css `.os-sgroup`, `.os-sugg`, `.os-srow`, `.os-saskkey`) search in
 /// Studio: 20 under the 52 field the group's line (14/20, 44 % ink), 12 under it (its margin 8 and the
@@ -67,6 +69,8 @@ pub enum TileSize {
     Full,
     Half,
     Quarter,
+    /// (edit.rs keeps it apart from the others: a version from before it knows no such name)
+    Flat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,20 +82,21 @@ pub struct Cell {
 }
 
 impl TileSize {
-    /// The next one, by a tap on a tile that is held (board.rs): whole, half, a quarter, and whole again.
+    /// The next one, by a tap on a tile that is held (board.rs): a quarter, half, flat, whole, and a quarter again.
     pub fn next(self) -> TileSize {
-        match self {
-            TileSize::Full => TileSize::Half,
-            TileSize::Half => TileSize::Quarter,
-            TileSize::Quarter => TileSize::Full,
-        }
+        TileSize::ALL[(self.of_all() + 1) % TileSize::ALL.len()]
     }
-    /// The three, from the smallest on: what the corner of a tile is pulled through (board.rs).
-    pub const ALL: [TileSize; 3] = [TileSize::Quarter, TileSize::Half, TileSize::Full];
+    /// The four, from the smallest on: what the corner of a tile is pulled through (board.rs); and which of them it is.
+    pub const ALL: [TileSize; 4] = [TileSize::Quarter, TileSize::Half, TileSize::Flat, TileSize::Full];
+    pub fn of_all(self) -> usize {
+        TileSize::ALL.iter().position(|s| *s == self).unwrap_or(1)
+    }
     /// Columns of four and rows of one module: half the glass wide and as high as that, twice as wide, or half as high. (The owner, 28 December: "for the quarter apps, they are not quarter in width but half in height and half in width,
-    /// remember". For a day a quarter was a strip as high as the others.)
+    /// remember". For a day a quarter was a strip as high as the others. And that night: "I want widgets to be either like half width, full height, or full width, full height, or full width, half height, or half height, half width. The
+    /// only one we are missing right now is full width, half height": `Flat`.)
     pub fn modules(self) -> (usize, usize) {
         match self {
+            TileSize::Flat => (4, 1),
             TileSize::Full => (4, 2),
             TileSize::Half => (2, 2),
             TileSize::Quarter => (2, 1),
@@ -112,10 +117,6 @@ impl Cell {
     /// Its inner side, at whose lower corner a finger can pull it (board.rs): the right one (1), and of one that stands at the glass's right edge the left one (-1), for only there is room for it to get wider.
     pub fn inner(self) -> f32 {
         if self.column >= 2 { -1.0 } else { 1.0 }
-    }
-    /// Which comes before which for somebody who reads Home: row after row, and of two that stand over each other in the place of one the upper one first.
-    pub fn read(self) -> (usize, usize, usize) {
-        (self.row / 2, self.column, self.row)
     }
     /// Where the tile stands with Home scrolled by `scroll`: its place at rest moved up by the
     /// whole device pixels of the scroll. (Rounded together, `round(2y − 2s)`, a tie rounded
@@ -148,84 +149,6 @@ pub fn snap_within(scroll: f32, max: f32) -> f32 {
     let max = max.max(0.0);
     let s = snap(scroll.clamp(0.0, max));
     if s > max { (max * fp::SCALE).floor() / fp::SCALE } else { s }
-}
-
-fn free(used: &[[Option<usize>; 4]], tile: Cell) -> bool {
-    (tile.row..tile.row + tile.height).all(|r| {
-        used.get(r).is_none_or(|row| {
-            row[tile.column..tile.column + tile.width]
-                .iter()
-                .all(Option::is_none)
-        })
-    })
-}
-
-fn take(used: &mut Vec<[Option<usize>; 4]>, tile: Cell, i: usize) {
-    used.resize(used.len().max(tile.row + tile.height), [None; 4]);
-    for row in &mut used[tile.row..tile.row + tile.height] {
-        row[tile.column..tile.column + tile.width].fill(Some(i));
-    }
-}
-
-/// The first place for a tile of so many columns and rows, from this pair of rows on, in one of these columns.
-fn place(used: &[[Option<usize>; 4]], (width, height): (usize, usize), from: usize, columns: &[usize]) -> Cell {
-    let mut all = (from..).flat_map(|pair| columns.iter().flat_map(move |&column| (0..=2 - height).map(move |low| Cell { row: 2 * pair + low, column, width, height })));
-    all.find(|&t| free(used, t)).unwrap()
-}
-/// The order of the tiles, which stand in `cells`, once tile `i` stands in `own` (None: nowhere any more): all others keep their column and go up or down in it as far as they have to, so nobody passes another one. (What is free at the end of
-/// a column is closed by whoever fits there first, as everywhere: `pack`.)
-pub fn around(cells: &[Cell], i: usize, own: Option<Cell>) -> Vec<usize> {
-    let mut used = Vec::new();
-    let mut stand: Vec<(Cell, usize)> = own.map(|c| (c, i)).into_iter().collect();
-    if let Some(own) = own {
-        take(&mut used, own, i);
-    }
-    let mut read: Vec<usize> = (0..cells.len()).filter(|&k| k != i).collect();
-    read.sort_by_key(|&k| cells[k].read());
-    for k in read {
-        let at = place(&used, cells[k].dims(), 0, &[cells[k].column]);
-        take(&mut used, at, k);
-        stand.push((at, k));
-    }
-    stand.sort_by_key(|s| s.0.read());
-    stand.into_iter().map(|s| s.1).collect()
-}
-
-/// The phone's own Home at first (the owner, 3 December): five tiles the full width, spread
-/// down the page, and of the others seven in ten half the width and two rows high, the rest a
-/// quarter (in pairs, so the rows close). The design's (one full, a few halves) stays on the
-/// Mac, where its scenes are drawn. A tile the owner has sized keeps its size.
-pub fn size_of(app: &App, sizes: &HashMap<String, TileSize>) -> TileSize {
-    sizes.get(&app.name).copied().unwrap_or(TileSize::Half)
-}
-
-/// Pack tiles into the 4-column bento grid (or `4×1` index rows when `index == true`).
-/// A tile is half the glass wide (`2×2`) unless its owner has made it another size, and takes the first place that is large enough: so what is small closes the rows. What is two rows high begins with a pair of rows, so names stand on one
-/// line across all of it; two quarters stand over each other in the place of one half, and one alone leaves the room under it free only until there is another.
-pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec<Cell> {
-    pack_from(apps, sizes, index, None)
-}
-/// The same, but the one of that name is in no row before that one.
-fn pack_from(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool, stays: Option<&(String, usize)>) -> Vec<Cell> {
-    let mut used = Vec::new();
-    let mut cells = Vec::with_capacity(apps.len());
-    for (i, app) in apps.iter().enumerate() {
-        if index {
-            cells.push(Cell {
-                column: 0,
-                row: i,
-                width: 4,
-                height: 1,
-            });
-            continue;
-        }
-        let (width, height) = size_of(app, sizes).modules();
-        let first = stays.filter(|s| s.0 == app.name).map_or(0, |s| s.1 / 2);
-        let tile = place(&used, (width, height), first, if width == 4 { &[0] } else { &[0, 2] });
-        take(&mut used, tile, i);
-        cells.push(tile);
-    }
-    cells
 }
 
 pub fn field() -> Rect {
@@ -438,6 +361,10 @@ impl Home {
     pub fn cell(&self, i: usize) -> Option<Cell> {
         self.cells.get(i).copied()
     }
+    /// A point of Home's page (device px) in columns and rows, from where the first tile begins.
+    pub fn on_grid(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [(x / fp::SCALE - layout::MARGIN) / STEP, (y / fp::SCALE - grid_y()) / STEP]
+    }
 
     #[allow(dead_code)]
     pub fn arrange(&mut self, apps: &[App]) {
@@ -450,18 +377,32 @@ impl Home {
         self.scroll = snap_within(self.scroll, self.max_scroll_for(state));
     }
 
+    /// The places of tiles of these columns and rows in this order, beside the one that is being made (`pack`); `first`: the first of them is Missions.
+    pub fn places(&self, dims: impl Iterator<Item = (usize, usize)>, first: bool) -> Vec<Cell> {
+        let mut dims: Vec<(usize, usize)> = dims.collect();
+        let made = self.making.map(|c| (usize::from(first), c.dims()));
+        if let Some((at, large)) = made {
+            dims.insert(at, large);
+        }
+        let mut cells = rows::packed(dims, None);
+        if let Some((at, _)) = made {
+            cells.remove(at);
+        }
+        cells
+    }
+
     /// The tiles' places; the app that is being made has one among them, behind Missions, where a new app comes in: it lands
     /// in its own place.
     fn pack(&mut self, apps: &[App]) {
         if !crate::build::among() {
             self.making = None;
-            self.cells = pack_from(apps, &self.layout.sizes, self.index, self.stays.as_ref());
+            self.cells = rows::pack(apps, &self.layout.sizes, self.index, self.stays.as_ref());
             return;
         }
         let at = usize::from(apps.first().is_some_and(|a| a.name == "missions"));
         let mut all = apps.to_vec();
         all.insert(at, App { name: String::from(".making"), title: String::new() });
-        self.cells = pack_from(&all, &self.layout.sizes, self.index, self.stays.as_ref());
+        self.cells = rows::pack(&all, &self.layout.sizes, self.index, self.stays.as_ref());
         self.making = Some(self.cells.remove(at));
     }
 
@@ -2202,13 +2143,13 @@ mod resize_tests {
         home.arrange(&list);
         let at = list.iter().position(|a| a.name == "notes").unwrap();
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             seen.push(home.tile_rect(at).map(|r| (r.width(), r.height())).unwrap());
             home.sized("notes", home.size("notes").next());
             home.arrange(&list);
             assert_eq!((home.cells.len(), home.layout.order.len()), (list.len(), 0));
         }
-        assert_eq!(seen, [(332, 332), (332, 162), (672, 332), (332, 332)], "a half, a quarter, the whole of it: 4 between two, as between all of them");
+        assert_eq!(seen, [(332, 332), (672, 162), (672, 332), (332, 162), (332, 332)], "a half, flat, the whole of it, a quarter: 4 between two, as between all of them");
     }
 }
 

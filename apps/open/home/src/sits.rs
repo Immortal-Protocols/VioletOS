@@ -20,7 +20,7 @@ impl Sits {
     /// Once for every change. (Also as long as nobody has her: whoever installs her sees her as soon as they are Home.)
     pub fn says(&mut self, free: bool) {
         if self.0.replace(free) != Some(free) {
-            violet::sys(if free { "top foot 1" } else { "top foot 0" });
+            crate::beside::says(move || _ = violet::sys(if free { "top foot 1" } else { "top foot 0" }));
         }
     }
 }

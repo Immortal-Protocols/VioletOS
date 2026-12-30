@@ -1,11 +1,11 @@
-//! A tile between its three sizes: it is what it is at each of them, and goes from one to the other without a step.
+//! A tile between its four sizes: it is what it is at each of them, and goes from one to the other without a step.
 use super::*;
 use crate::bento::{Home, TileSize};
 use crate::tile::{self, Face};
 use violet::faceplate::{self as fp, Typography};
 
-/// The three pictures of a tile, as Home draws them.
-fn looks(fonts: &Typography, label: &str, picture: &str, new_install: bool) -> [Look; 3] {
+/// The pictures of a tile, as Home draws them.
+fn looks(fonts: &Typography, label: &str, picture: &str, new_install: bool) -> [Look; 4] {
     TileSize::ALL.map(|size| {
         let ([w, h], ground) = (size.large().map(fp::px), fp::g().chassis);
         let mut cv = Canvas::new(w as usize, h as usize);
@@ -23,10 +23,10 @@ fn page() -> Canvas {
     c.fill(c.bounds(), fp::g().chassis);
     c
 }
-fn grown(looks: &[Look; 3], large: [f32; 2], size: f32, bulge: f32, side: f32) -> Canvas {
+fn grown(looks: &[Look; 4], large: [f32; 2], size: f32, bulge: f32, side: f32) -> Canvas {
     let mut c = page();
     let all = c.bounds();
-    Grown { looks: [&looks[0], &looks[1], &looks[2]], at: [24.0, 40.0], large, size, bulge: [bulge; 2], side }.lay(&mut c, Tone::OWN, all);
+    Grown { looks: looks.each_ref(), at: [24.0, 40.0], large, size, bulge: [bulge; 2], side }.lay(&mut c, Tone::OWN, all);
     c
 }
 fn far(a: &Canvas, b: &Canvas) -> u32 {
@@ -68,7 +68,7 @@ fn it_goes_from_one_size_to_the_other_without_a_step() {
         let looks = looks(&fonts, label, picture, false);
         let one_line = !label.contains("Siege");
         let whole = TileSize::ALL.map(|s| ink(&grown(&looks, s.large().map(|v| v * fp::SCALE), 1.0, 0.0, 1.0)));
-        for (from, to) in [(1, 0), (1, 2), (0, 2)] {
+        for (from, to) in [(1, 0), (1, 3), (0, 3), (0, 2), (2, 3), (1, 2)] {
             let [a, b] = [from, to].map(|n: usize| TileSize::ALL[n].large().map(|v| v * fp::SCALE));
             let n = 60;
             let mut was: Option<Canvas> = None;

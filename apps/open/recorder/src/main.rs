@@ -227,6 +227,12 @@ struct Recorder {
     keyboard_gen: u64,
     /// Where the caret is another one than in the picture before.
     caret: Option<Rect>,
+    /// What is written, in the search or in a name: its caret, and what a finger does with it.
+    field: violet::select::Field,
+    /// (Studio) The menu of a recording comes out of its key as a drop, and goes back into that (violet::faceplate::pours); how wide it is, once that was measured.
+    pour: Option<fp::pours::Pour>,
+    poured: Option<Instant>,
+    menu_wide: std::cell::Cell<f32>,
     /// The instant of the frame being drawn (`frame::time`, set by `tick`).
     at: Instant,
 }
@@ -469,6 +475,10 @@ impl Recorder {
             deleted_kept: RefCell::new(None),
             keyboard_gen: 0,
             caret: None,
+            field: violet::select::Field::new(80),
+            pour: None,
+            poured: None,
+            menu_wide: Default::default(),
             at: Instant::now(),
         }
     }
@@ -548,7 +558,9 @@ impl Recorder {
 
     fn set_typing(&mut self, on: bool) {
         if on && !self.typing {
-            self.keyboard = Keyboard::with_action("search").travels(violet::keyboard::FOOT_WAY);
+            self.keyboard = Keyboard::with_action("search").leading().travels(violet::keyboard::FOOT_WAY);
+            self.field.clear();
+            self.field.at_end();
         }
         // the keyboard rises and falls by itself; the deck's key rides on it (round 18)
         if on { self.keyboard.show() } else if self.typing { self.keyboard.hide() }
@@ -825,7 +837,18 @@ impl Recorder {
                 self.type_key(key);
             }
             // (and the caret goes and comes: only that is drawn for it)
-            self.caret = violet::select::behind_turns().1;
+            self.caret = if studio::on() {
+                if self.field.step(self.written(), &self.keyboard) {
+                    self.keyboard_gen += 1;
+                    changed = true;
+                }
+                if self.field.took() {
+                    (self.down, self.pressed) = (None, None);
+                }
+                self.field.lives(self.written()).into_iter().reduce(|a, b| a.union(b))
+            } else {
+                violet::select::behind_turns().1
+            };
             changed |= self.caret.is_some();
         }
         // the bar's film plays while a search finds nothing: a frame when it steps (12 a
@@ -934,7 +957,7 @@ impl Recorder {
             _ => false,
         };
         // (at once: when the next picture is due the loop asks, once)
-        if sounding || self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() || self.rise.moving() || self.pop.moving() || self.carry.moving() || self.back.wants() || self.presses.moving() || self.speed.moving() || self.switches.iter().any(|m| m.moving()) || (self.ask.is_some() && self.asks) {
+        if sounding || self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() || self.rise.moving() || self.pop.moving() || self.pour.as_ref().is_some_and(|p| p.moving()) || self.carry.moving() || self.back.wants() || self.presses.moving() || self.speed.moving() || self.switches.iter().any(|m| m.moving()) || (self.ask.is_some() && self.asks) {
             return Some(Duration::ZERO);
         }
         // the microphone's reports while it records behind a page that does not show them, and
@@ -954,7 +977,7 @@ impl Recorder {
         }
         if self.sheet == Sheet::Rename || self.typing {
             // (and the caret goes and comes)
-            sooner(violet::select::behind_turns().0);
+            sooner(if studio::on() { self.field.wait() } else { violet::select::behind_turns().0 });
             if let Some(at) = self.keyboard.next_tick() {
                 sooner(at.saturating_duration_since(Instant::now()))
             }
@@ -1163,7 +1186,12 @@ impl Recorder {
     fn settle(&mut self, now: Instant) -> bool {
         let is_sheet = |s: Sheet| !matches!(s, Sheet::None | Sheet::More);
         let before = self.drawn;
-        self.pop.turn(self.sheet == Sheet::More, now);
+        let poured = if studio::on() {
+            self.s_pours(now)
+        } else {
+            self.pop.turn(self.sheet == Sheet::More, now);
+            false
+        };
         self.pop.advance(now);
         if is_sheet(self.sheet) {
             if self.drawn != self.sheet && is_sheet(self.drawn) && self.rise.opening() {
@@ -1191,7 +1219,7 @@ impl Recorder {
         if is_sheet(self.drawn) && self.rise.gone() {
             self.drawn = Sheet::None;
         }
-        self.drawn != before || self.rise.moving() || self.pop.moving()
+        self.drawn != before || self.rise.moving() || self.pop.moving() || poured
     }
 
     /// The menu as it stands in its movement: at rest drawn as it is; scaling, drawn at rest
@@ -1202,7 +1230,7 @@ impl Recorder {
             _ => None,
         };
         let frame = self.menu_frame(k);
-        let menu = |cv: &mut Canvas| if studio::on() { self.s_draw_menu(cv, k, pressed) } else { kit::menu(cv, &k.f, &Self::menu_items(), frame, pressed) };
+        let menu = |cv: &mut Canvas| kit::menu(cv, &k.f, &Self::menu_items(), frame, pressed);
         if scale >= 0.999 && alpha >= 0.999 {
             return menu(cv);
         }
@@ -1234,7 +1262,9 @@ impl Recorder {
     /// The application went behind another, or came back: nothing is held, a bar swiped
     /// away is gone, and a key held as it went is at rest when it is seen again.
     fn let_go(&mut self) {
-        self.keyboard.cancel_emoji_touch();
+        self.keyboard.cancel();
+        self.field.cancel();
+        self.on_keys = false;
         self.down = None;
         if self.back.has() {
             // (a page that was under the finger is in its place)
@@ -1258,8 +1288,15 @@ impl Recorder {
 
     /// The page in view as it stands (the keys as their springs have them).
     fn paint(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts) {
-        self.paint_page(cv, k);
-        self.paint_over(cv, k, fonts, true);
+        let all = |cv: &mut Canvas| {
+            self.paint_page(cv, k);
+            self.paint_over(cv, k, fonts, true);
+        };
+        if studio::on() && self.typing && self.sheet != Sheet::Rename { self.field.around(cv, &k.f, &self.search, all) } else { all(cv) }
+    }
+    /// What one writes in now.
+    fn written(&self) -> &str {
+        if self.sheet == Sheet::Rename { &self.name } else { &self.search }
     }
 
     /// The page alone: the ground and what the page in view shows.
@@ -1280,8 +1317,18 @@ impl Recorder {
     /// when the page was put on the screen with it already, `kit::scrim_over`), the keyboard or
     /// the home indicator, a notice.
     fn paint_over(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts, scrim: bool) {
+        // (a name is written in a box that lies over the page)
+        if studio::on() && self.sheet == Sheet::Rename && self.drawn == Sheet::Rename {
+            self.field.around(cv, &k.f, &self.name, |cv| self.lay_over(cv, k, fonts, scrim))
+        } else {
+            self.lay_over(cv, k, fonts, scrim)
+        }
+    }
+    fn lay_over(&self, cv: &mut Canvas, k: &Kit, fonts: &Fonts, scrim: bool) {
         // the menu and the sheet where their movement has them (round 27)
-        if let Some((scale, alpha)) = self.pop.frame(self.at) {
+        if studio::on() {
+            self.s_draw_menu(cv, k);
+        } else if let Some((scale, alpha)) = self.pop.frame(self.at) {
             self.draw_menu(cv, k, scale, alpha);
         }
         if let Some(share) = self.sheet_share() {
@@ -2035,6 +2082,7 @@ impl Recorder {
             Hit::Search => self.set_typing(true),
             Hit::Clear => {
                 self.search.clear();
+                self.field.clear();
                 self.scroll.set(0.);
                 self.set_typing(true)
             }
@@ -2089,7 +2137,9 @@ impl Recorder {
                         self.sheet = Sheet::Rename;
                         self.set_typing(false);
                         self.name = self.book.clips[i].title.clone();
-                        self.keyboard = Keyboard::with_action("save").travels(violet::keyboard::FOOT_WAY);
+                        self.keyboard = Keyboard::with_action("save").leading().travels(violet::keyboard::FOOT_WAY);
+                        self.field.clear();
+                        self.field.at_end();
                         if studio::on() {
                             // (it rises with the box over it)
                             self.keyboard.show();
@@ -2236,13 +2286,13 @@ impl Recorder {
             if key == Key::Go {
                 self.set_typing(false)
             } else {
-                self.keyboard.press(key, &mut self.search, 64);
+                self.field.press(&mut self.keyboard, key, &mut self.search, 64);
                 self.scroll.set(0.);
             }
         } else if key == Key::Go {
             self.rename()
         } else {
-            self.keyboard.press(key, &mut self.name, 80);
+            self.field.press(&mut self.keyboard, key, &mut self.name, 80);
         }
     }
 }
@@ -2354,6 +2404,12 @@ impl Recorder {
 
     /// The rows the menu takes where its movement has it now.
     fn menu_rows(&self, k: &Kit) -> Option<Rect> {
+        if studio::on() {
+            let p = self.pour.as_ref()?;
+            let ([_, a, _, h], [_, top, _, high]) = (p.key.at, p.card.at);
+            // (it is a little too large once, and so is the key as it goes back into that)
+            return Some(rows(fp::px(a.min(top) - 6.0), fp::px((a + h).max(top + high) + 8.0)));
+        }
         let (scale, _) = self.pop.frame(self.at)?;
         let (x, y, w, h) = self.menu_frame(k);
         let plate = fp::bounds(x, y, w, h);
@@ -2369,7 +2425,7 @@ impl Recorder {
     fn frame(&self, cv: &mut Canvas, page: &mut Canvas, k: &Kit, fonts: &Fonts, held: &mut Held) -> Option<Rect> {
         let whole = Rect::new(0, 0, cv.w as i32, cv.h as i32);
         let print = self.scene_print();
-        let pop = self.pop.frame(self.at);
+        let pop = if studio::on() { self.pour.as_ref().map(|p| (p.body().at[2] + p.key_size(), p.clear().0)) } else { self.pop.frame(self.at) };
         let menu = self.menu_rows(k);
         let scroll = fp::snap(self.scroll.offset());
         let swiping = self.swipe.engaged();
@@ -2476,7 +2532,7 @@ impl Recorder {
             let touch = matches!(event.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP);
             if touch && (self.on_keys || (event.kind == device::TOUCH_DOWN && event.y >= violet::keyboard::TOP)) {
                 self.on_keys = event.kind != device::TOUCH_UP;
-                let written = if self.sheet == Sheet::Rename { self.name.clone() } else { self.search.clone() };
+                let written = self.field.before(self.written()).to_string();
                 for key in self.keyboard.touch(event.kind, event.x, event.y, &written) {
                     self.type_key(key);
                 }
@@ -2485,6 +2541,23 @@ impl Recorder {
             }
             if let Some(key) = violet::keyboard::from_event(event) {
                 self.type_key(key);
+                self.keyboard_gen += 1;
+                return true;
+            }
+            // (a finger on what is written, on its menu or on what is taken of it)
+            let (x, y) = (event.x as f32 / fp::SCALE, event.y as f32 / fp::SCALE);
+            // (the cross at its end is a key of its own)
+            let (left, wide) = if self.sheet == Sheet::Rename { studio::NAME_AT } else { (fp::studio::EDGE, fp::kit::W) };
+            let cross = event.kind == device::TOUCH_DOWN && !self.written().is_empty() && fp::kit::clears(left, wide, x);
+            if cross && studio::on() && self.sheet == Sheet::Rename && fp::snap(self.s_sheet_top(Sheet::Rename)) + studio::NAME_FIELD <= y {
+                self.name.clear();
+                self.field.clear();
+                self.keyboard_gen += 1;
+                return true;
+            }
+            let text = if self.sheet == Sheet::Rename { &mut self.name } else { &mut self.search };
+            if touch && studio::on() && !cross && self.field.touch(text, event.kind, x, y).is_some() {
+                (self.down, self.pressed) = (None, None);
                 self.keyboard_gen += 1;
                 return true;
             }
@@ -2742,6 +2815,7 @@ mod tests {
     /// comes back up with the hand when let go short, and goes when thrown past half its way.
     #[test]
     fn a_sheet_follows_the_finger_down_and_is_thrown_away() {
+        kit::alone();
         let (k, mut app) = (Kit::load(), Recorder::new(Library::examples(1_796_000_000), None));
         app.page = Page::Detail;
         app.sheet = Sheet::Options;
@@ -3330,6 +3404,7 @@ mod tests {
         cv: Canvas,
         now: Instant,
         n: u64,
+        film: Option<Vec<u8>>,
     }
     impl Hand {
         fn new(change: impl FnOnce(&mut Library)) -> Hand {
@@ -3339,7 +3414,7 @@ mod tests {
             change(&mut book);
             let app = Recorder::new(book, None);
             let turns = Turns::new(&app);
-            Hand { app, k: Kit::load(), fonts: Fonts::load(), turns, cv: Canvas::new(violet::W, violet::H), now: Instant::now(), n: 0 }
+            Hand { app, k: Kit::load(), fonts: Fonts::load(), turns, cv: Canvas::new(violet::W, violet::H), now: Instant::now(), n: 0, film: None }
         }
         fn frames(&mut self, many: usize) {
             for _ in 0..many {
@@ -3350,6 +3425,10 @@ mod tests {
                 self.app.step_taken(&self.k, self.now);
                 self.turns.picture(&mut self.app, &mut self.cv, &self.k, &self.fonts, self.now);
                 violet::frame::stands_at(None);
+                // (every second pixel of every second row)
+                if let Some(film) = &mut self.film {
+                    film.extend((0..800).flat_map(|y| (0..360).map(move |x| (x, y))).flat_map(|(x, y)| { let p = self.cv.px[2 * y * violet::W + 2 * x]; [(p >> 16) as u8, (p >> 8) as u8, p as u8] }));
+                }
             }
         }
         fn finger(&mut self, kind: u16, x: f32, y: f32) {
@@ -3384,6 +3463,34 @@ mod tests {
         }
     }
 
+    /// For the eye: RECORDER_FILM=DIR writes a recording's menu as it comes, goes and is turned round, and the page of a new recording from below: 60 a second, red, green, blue, 360 by 800; DARK=1 in the dark.
+    #[test]
+    fn films_of_the_menu_and_of_a_page_from_below() {
+        let Ok(dir) = std::env::var("RECORDER_FILM") else { return };
+        let mut h = Hand::new(|_| {});
+        let dark = std::env::var_os("DARK").is_some();
+        fp::look::exchange(dark);
+        h.frames(2);
+        let y = h.row(1);
+        h.tap(180., y);
+        h.waits();
+        let mut takes = |h: &mut Hand, name: &str, act: &mut dyn FnMut(&mut Hand)| {
+            h.film = Some(Vec::new());
+            act(h);
+            std::fs::write(format!("{dir}/rec-{name}-{}.raw", if dark { "dark" } else { "light" }), h.film.take().unwrap()).unwrap();
+            h.waits();
+        };
+        let press = |h: &mut Hand, x: f32, y: f32| { h.finger(device::TOUCH_DOWN, x, y); h.finger(device::TOUCH_UP, x, y); };
+        takes(&mut h, "comes", &mut |h| { press(h, Hand::MORE.0, Hand::MORE.1); h.frames(40); });
+        takes(&mut h, "goes", &mut |h| { press(h, 40., 700.); h.frames(40); });
+        takes(&mut h, "turned", &mut |h| { press(h, Hand::MORE.0, Hand::MORE.1); h.frames(5); press(h, 40., 700.); h.frames(34); });
+        h.tap(34., 66.);
+        // (as if there were a microphone)
+        h.app.simulated = Some(None);
+        takes(&mut h, "below", &mut |h| { press(h, 180., 756.); h.frames(50); });
+        fp::look::exchange(false);
+    }
+
     /// Every key of every page and box in the phone's look does what it says.
     #[test]
     fn in_the_phone_s_look_every_key_does_what_it_says() {
@@ -3413,6 +3520,22 @@ mod tests {
         // a new name, typed in the box over the keyboard
         h.item(0);
         assert!(h.app.sheet == Sheet::Rename && h.app.keyboard.up() > 0.99);
+        // (28 December) a name has a caret of its own: a held space bar leads it, and what is typed stands there
+        let was = h.app.name.clone();
+        let (x, y) = (180., violet::keyboard::TOP as f32 / fp::SCALE + 211.);
+        h.finger(device::TOUCH_DOWN, x, y);
+        for _ in 0..42 { h.frames(1); std::thread::sleep(Duration::from_millis(16)); }
+        h.finger(device::TOUCH_MOVE, x - 24., y);
+        h.frames(4);
+        h.finger(device::TOUCH_UP, x - 24., y);
+        h.frames(40);
+        let at = h.app.field.at(&h.app.name);
+        assert!(at < was.len() && h.app.name == was, "{at} in {was}");
+        h.app.type_key(Key::Typed('x'));
+        assert_eq!(h.app.name.find('x'), Some(at));
+        h.app.name = was;
+        h.app.field.at_end();
+        h.frames(2);
         h.app.type_key(Key::Typed('!'));
         h.app.type_key(Key::Go);
         h.frames(80);
