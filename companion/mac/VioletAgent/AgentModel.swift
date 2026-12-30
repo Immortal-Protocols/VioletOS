@@ -5250,6 +5250,42 @@ final class AgentModel: ObservableObject {
         worker.chatAction(action, arguments: arguments, reply: reply)
     }
 
+    @MainActor private func reinstallSavedApp(_ package: String, answer: @escaping ([String: Any]) -> Void) async {
+        guard let key = phone?.key, key == host.physicalPhone?.key, online,
+              let draft = host.promotionService.activePromotion(kind: .app, targetName: package),
+              draft.state == .failed, draft.targetPhoneKey == key, let path = draft.artifactPath else {
+            return answer(["ok": false, "reason": "No failed saved update for this app and phone."])
+        }
+        do {
+            let manifest = try await host.phoneTwinSync.voiceManifest(phoneKey: key)
+            let entries = manifest.apps.filter { $0.safeAppName == package }
+            guard entries.count == 1, let entry = entries.first, online, phone?.key == key,
+                  host.physicalPhone?.key == key, phoneApps.contains(where: { $0.name == package && !$0.builtIn }),
+                  building == nil, host.promotionService.activePromotion(kind: .app, targetName: package)?.id == draft.id,
+                  host.promotionService.promotion(id: draft.id)?.state == .failed else { throw BuildCardHistory.Failure.staleBuild }
+            let file = URL(fileURLWithPath: path)
+            let history = BuildCardHistory(support: host.support, workspace: AgentIsolation.macBuildsDirectory(support: host.support),
+                                           gitExecutable: BuildCardHistory.bundledGit())
+            let data = try Data(contentsOf: file)
+            let receipt = try history.retryReceipt(package: package, phone: key, installedDigest: entry.sha256, bytes: data)
+            let source = PreviewToolBuild(buildID: receipt.buildID, projectID: receipt.projectID, package: package,
+                checkpoint: receipt.checkpoint, artifactSHA256: receipt.artifactSHA256, workspace: workspace, artifact: file)
+            if BuildPlace.decide(host.buildPlaceFacts(.handset(key))).delivery == .card {
+                host.promoteDraftToPhysicalPhone(id: draft.id, forceApprovalCard: true) { ok, text in
+                    answer(["ok": ok, "installed": false, "reason": ok ? BuildPlace.approvalWords : text])
+                }
+                return
+            }
+            log("retrying saved install of \(package), revision \(draft.revision)")
+            installArtifact(.init(name: package, title: draft.title), data: data, args: [:], fromBuilder: false,
+                            origin: nil, sourceBuild: source) { ok, detail in
+                answer(["ok": ok, "installed": ok, "name": package, "reason": detail])
+            }
+        } catch {
+            answer(["ok": false, "reason": "Could not verify the installed app and saved update. " + error.localizedDescription])
+        }
+    }
+
     private func call(_ id: Int, _ name: String, _ args: [String: Any]) {
         let worker = agent
         let answer: ([String: Any]) -> Void = { [weak self, weak worker] result in
@@ -5372,6 +5408,9 @@ final class AgentModel: ObservableObject {
                 }, "free_kilobytes": (self.phoneAppsFreeBytes ?? 0) / 1024,
                    "python_installed": self.phoneAppsPythonInstalled ?? false])
             }
+        case "reinstall_app":
+            let package = args["name"] as? String ?? ""
+            Task { @MainActor in await self.reinstallSavedApp(package, answer: answer) }
         case "remove_app":
             let app = args["name"] as? String ?? ""
             removals[app] = { o in

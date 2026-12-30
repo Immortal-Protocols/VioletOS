@@ -182,6 +182,11 @@ class TurnRouteTests(ConductorCase):
                              ("build_app", "sample"), ("emulator_capability", "store")]:
             self.assertFalse(c.handset_action(action, {"name": name}, SOL)["ok"])
         c.bridge.call.assert_not_called()
+        for send in (lambda: c.handset_action("reinstall_app", {"name": "sample"}, SOL),
+                     lambda: c._conversation_tool("reinstall_app", {"name": "sample"})[0]):
+            c.bridge.call.reset_mock()
+            self.assertTrue(send()["ok"])
+            c.bridge.call.assert_called_once_with("reinstall_app", {"name": "sample"}, timeout=120)
         for action, name in [("open_app", "store"), ("remove_app", "sample")]:
             c.handset_action(action, {"name": name}, SOL)
             c.bridge.call.assert_called_with(action, {"name": name}, timeout=20)
