@@ -4,7 +4,7 @@
 #[derive(Default)]
 pub struct Hold { token: Option<String> }
 
-pub fn enabled() -> bool { crate::sys("get agent.voice").trim() == "ptt" }
+pub fn enabled() -> bool { matches!(crate::sys("get agent.voice").trim(),"ptt"|"phone-live") }
 impl Hold {
     pub fn active(&self) -> bool { self.token.is_some() }
     pub fn begin(&mut self, source: &str) -> bool {

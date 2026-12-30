@@ -25,7 +25,7 @@ pub struct KeyContext {
 }
 pub fn mac_controls(voice: Option<&str>, mode: Option<&str>, standalone: bool) -> bool {
     match voice {
-        Some("live") => true,
+        Some("live" | "phone-live") => true,
         Some("ptt" | "text") => false,
         _ => !standalone || mode == Some("mac"),
     }
@@ -189,6 +189,7 @@ mod routing_tests {
     fn mac() -> KeyContext { KeyContext {awake:true,covered:false,shortcut:true,mac:true,voice_on:false,waking:false} }
     #[test] fn the_selected_backend_decides_the_controls_in_standalone_builds() {
         assert!(mac_controls(Some("live"),Some("mac"),true));
+        assert!(mac_controls(Some("phone-live"),Some("text"),true));
         assert!(!mac_controls(Some("ptt"),Some("text"),true));
         assert!(!mac_controls(Some("ptt"),Some("mac"),true));
         assert!(!mac_controls(Some("text"),Some("text"),true));

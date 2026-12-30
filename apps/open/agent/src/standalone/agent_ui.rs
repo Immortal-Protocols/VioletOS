@@ -1,8 +1,12 @@
 use super::*;
 use crate::{llm, Activity, Agent, Msg};
+#[cfg(feature="phone-live")]
+use std::time::{Duration,Instant};
 
 pub(crate) struct Phone {
     page: Page,
+    #[cfg(feature="phone-live")]
+    live:live::Session,
     #[cfg(feature = "phone-voice")]
     speech: Option<speech::Turn>,
     #[cfg(feature = "phone-voice")]
@@ -23,6 +27,8 @@ impl Phone {
     pub(crate) fn new(paired: bool) -> Self {
         let (tx, rx) = mpsc::sync_channel(32);
         Self {
+            #[cfg(feature="phone-live")]
+            live:Default::default(),
             #[cfg(feature = "phone-voice")]
             speech: None,
             #[cfg(feature = "phone-voice")]
@@ -47,6 +53,7 @@ impl Phone {
         self.page.busy == Busy::Idle && self.page.action.is_none()
     }
     pub(crate) fn close(&mut self) {
+        #[cfg(feature="phone-live")] self.live.stop();
         #[cfg(feature = "phone-voice")]
         { self.speech.take(); self.playback.close(); self.voice_turn=false; self.system_hold=false; self.hold_input.clear(); }
         self.service.take();
@@ -120,6 +127,7 @@ impl Agent {
             || phone.page.retry || self.models.open || self.change_route {
             self.composer.message = "Finish the current action first.".into();
         } else {
+            #[cfg(feature="phone-live")] phone.live.pause();
             phone.playback.stop();
             match speech::Turn::start() {
                 Ok(turn) => {
@@ -149,6 +157,8 @@ impl Agent {
         let Some(p) = self.phone.as_mut() else { return };
         if p.playback.active() { self.composer.message = p.page.notice.into(); }
         p.playback.stop();
+        #[cfg(feature="phone-live")]
+        { if p.live.enabled {self.dirty=true;} p.live.stop(); }
         p.voice_turn=false;
         p.system_hold=false;
         p.hold_input.clear();
@@ -207,6 +217,42 @@ impl Agent {
             self.cancel_phone_mic();
         }
     }
+    #[cfg(feature="phone-live")]
+    pub(crate) fn phone_live_command(&mut self,verb:&str){
+        if !matches!(verb,"talk"|"barge"|"mute"|"end"){return;}
+        if matches!(verb,"end"|"mute") {self.cancel_phone_mic();return;}
+        let Some(p)=self.phone.as_mut() else{return;};
+        if p.page.account.is_none() || p.page.settings || self.change_route {
+            self.composer.message="Sign in to use Phone voice.".into();self.dirty=true;return;
+        }
+        if matches!(verb,"talk"|"barge") {
+            if verb=="barge" {p.playback.stop();p.speech.take();p.live.pause();p.live.resume_after=Some(Instant::now()+Duration::from_millis(500));}
+            p.live.enabled=true;p.playback.warm();self.dirty=true;
+        }
+    }
+    #[cfg(feature="phone-live")]
+    fn poll_phone_live(&mut self){
+        let Some(p)=self.phone.as_mut()else{return;};
+        if p.page.account.is_none() || p.page.settings || self.change_route {p.live.stop();return;}
+        let can_listen=p.live.enabled && p.idle() && !p.playback.active() && p.playback.waiting.is_none()
+            && !p.page.retry && !self.models.open && p.live.resume_after.is_none_or(|t|Instant::now()>=t);
+        if !can_listen {p.live.pause();return;}
+        if p.live.capture.is_none(){
+            match live::Capture::start(){Ok(c)=>p.live.capture=Some(c),Err(e)=>{p.live.stop();p.page.notice=e;self.composer.message=e.into();}}
+            self.dirty=true;
+        }
+        let result=p.live.capture.as_mut().and_then(live::Capture::poll);
+        match result {
+            Some(Ok(live::Signal::Ready))=>self.dirty=true,
+            Some(Ok(live::Signal::Audio(pcm)))=>{
+                p.live.pause();p.system_hold=true;p.voice_turn=true;
+                match speech::Turn::transcribe(pcm){Ok(turn)=>p.speech=Some(turn),Err(e)=>{p.live.stop();p.page.notice=e;self.composer.message=e.into();}}
+                self.dirty=true;
+            }
+            Some(Err(e))=>{p.live.stop();p.page.notice=e;self.composer.message=e.into();self.dirty=true;}
+            None=>(),
+        }
+    }
     pub(crate) fn phone_voice_phase(&self) -> &'static str {
         #[cfg(feature = "phone-voice")]
         if let Some(p)=self.phone.as_ref() {
@@ -216,18 +262,28 @@ impl Agent {
                 if p.playback.waiting.is_some() || p.page.busy != Busy::Idle { return "thinking"; }
             }
         }
+        #[cfg(feature="phone-live")]
+        if let Some(p)=self.phone.as_ref().filter(|p|p.live.enabled){
+            if p.page.busy!=Busy::Idle {return "thinking";}
+            return if p.live.capture.as_ref().is_some_and(|c|c.ready){"listening"}else{"connecting"};
+        }
         "idle"
     }
     pub(crate) fn phone_voice_ready(&self) -> bool {
         self.phone.as_ref().is_some_and(|p|p.page.account.is_some())
     }
     pub(crate) fn poll_phone(&mut self) {
+        #[cfg(feature="phone-live")] self.poll_phone_live();
         #[cfg(feature = "phone-voice")]
         self.poll_phone_mic();
         let phone = self.phone.as_mut().unwrap();
         let mut changed = false;
         #[cfg(feature = "phone-voice")]
         if let Some(result) = phone.playback.poll() {
+            // Audio's hardware queue holds up to a third of a second. Keep
+            // the mic closed until that queue and the room tail have drained.
+            #[cfg(feature="phone-live")]
+            {phone.live.resume_after=Some(Instant::now()+Duration::from_millis(500));}
             if let Err(e) = result { phone.page.notice = e; }
             changed = true;
         }
@@ -372,6 +428,8 @@ impl Agent {
         if let Some(p) = self.phone.as_mut() {
             if p.playback.active() { self.composer.message = p.page.notice.into(); }
             p.playback.stop();
+            #[cfg(feature="phone-live")]
+            if matches!(id,"phone"|"mac"|"account"){p.live.stop();}
         }
         match id {
             "phone" | "mac" => self.change_route = true,
@@ -522,6 +580,67 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "phone-live")]
+    fn live_agent() -> Agent {
+        let mut a = crate::test_agent();
+        let mut p = Phone::new(false);
+        p.page.account = Some("Test account".into());
+        p.page.settings = false;
+        p.live.enabled = true;
+        p.live.capture = Some(live::Capture::queued_for_test(live::Signal::Ready));
+        a.phone = Some(Box::new(p));
+        a
+    }
+    #[cfg(feature = "phone-live")]
+    #[test]
+    fn live_capture_survives_background_but_end_discards_queued_audio_and_preserves_draft() {
+        let mut a = live_agent();
+        a.composer.draft = "unfinished typed request".into();
+        a.focused = false;
+        a.phone_focus_lost();
+        a.poll_phone_live();
+        assert_eq!(a.phone_voice_phase(), "listening");
+        assert!(a.voice_session_active());
+        a.phone.as_mut().unwrap().live.capture = Some(live::Capture::queued_for_test(live::Signal::Audio(vec![0.; 512])));
+        a.phone_live_command("end");
+        a.poll_phone_live();
+        let p = a.phone.as_ref().unwrap();
+        assert!(!p.live.enabled && p.live.capture.is_none() && p.speech.is_none());
+        assert_eq!(a.phone_voice_phase(), "idle");
+        assert_eq!(a.composer.draft, "unfinished typed request");
+    }
+    #[cfg(feature = "phone-live")]
+    #[test]
+    fn live_listening_pauses_for_a_turn_and_speaker_drain_without_losing_session() {
+        let mut a = live_agent();
+        a.phone.as_mut().unwrap().speech = Some(speech::Turn::held_for_test());
+        a.poll_phone_live();
+        let p = a.phone.as_ref().unwrap();
+        assert!(p.live.enabled && p.live.capture.is_none());
+        let p = a.phone.as_mut().unwrap();
+        p.speech.take();
+        p.live.capture = Some(live::Capture::queued_for_test(live::Signal::Ready));
+        p.live.resume_after = Some(Instant::now() + Duration::from_secs(1));
+        a.poll_phone_live();
+        assert!(a.phone.as_ref().unwrap().live.capture.is_none());
+        assert!(a.phone.as_ref().unwrap().live.enabled);
+        a.cancel_phone_mic();
+    }
+    #[cfg(feature = "phone-live")]
+    #[test]
+    fn live_route_settings_and_signout_revoke_listening() {
+        for condition in 0..3 {
+            let mut a = live_agent();
+            match condition {
+                0 => a.change_route = true,
+                1 => a.phone.as_mut().unwrap().page.settings = true,
+                _ => a.phone.as_mut().unwrap().page.account = None,
+            }
+            a.poll_phone_live();
+            let p = a.phone.as_ref().unwrap();
+            assert!(!p.live.enabled && p.live.capture.is_none());
+        }
+    }
     #[cfg(feature = "phone-voice")]
     #[test]
     fn system_holds_survive_focus_loss_and_only_the_owner_can_send() {

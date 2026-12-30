@@ -278,7 +278,7 @@ impl Drop for Playback {
     }
 }
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-fn start_workers() {
+pub(super) fn start_workers() {
     fn pin(core: usize) {
         let mask = 1u64 << core;
         let rc =

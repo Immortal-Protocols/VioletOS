@@ -3306,8 +3306,11 @@ fn main() {
                         voice_command_token = token.to_string();
                     }
                     #[cfg(feature = "phone-voice")]
-                    if on_phone && matches!(verb, "end" | "mute" | "barge") {
-                        local.as_deref_mut().unwrap().cancel_phone_mic();
+                    if on_phone {
+                        #[cfg(feature="phone-live")]
+                        local.as_deref_mut().unwrap().phone_live_command(verb);
+                        #[cfg(not(feature="phone-live"))]
+                        if matches!(verb,"end"|"mute"|"barge"){local.as_deref_mut().unwrap().cancel_phone_mic();}
                     }
                     if !on_phone && a.handle_agent_cmd(verb) {
                         while mic_rx.try_recv().is_ok() {}
@@ -3322,7 +3325,7 @@ fn main() {
             let phone_phase = local.as_deref().map_or("idle", |v|v.phone_voice_phase());
             let phone_ready = local.as_deref().is_some_and(|v|v.phone_voice_ready());
             if on_phone && cfg!(feature="phone-voice") {
-                let voice_mode = if phone_ready { "ptt" } else { "text" };
+                let voice_mode = if phone_ready { if cfg!(feature="phone-live"){"phone-live"}else{"ptt"} } else { "text" };
                 if violet::sys("get agent.voice").trim() != voice_mode {
                     violet::sys(&format!("set agent.voice {voice_mode}"));
                 }

@@ -465,7 +465,7 @@ pub fn phone_voice_setting_allowed(owner: &str, key: &str, value: &str, covered:
 }
 pub fn phone_voice_value_allowed(key: &str, value: &str, covered: bool) -> bool {
     match key {
-        "agent.voice" => matches!(value, "ptt" | "live" | "text"),
+        "agent.voice" => matches!(value, "ptt" | "phone-live" | "live" | "text"),
         "agent.hold" if value == "-" => true,
         "agent.hold" => value.split_once(':').is_some_and(|(owner, action)| {
             !owner.is_empty() && match action {

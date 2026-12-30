@@ -54,6 +54,18 @@ impl Turn {
             .map_err(|_| "Could not start voice input.")?;
         Ok(Self { state, rx })
     }
+    #[cfg(feature="phone-live")]
+    pub(super) fn transcribe(pcm:Vec<f32>)->Result<Self>{
+        let state=Arc::new(AtomicU8::new(RELEASED));let cancel=state.clone();let(tx,rx)=mpsc::channel();
+        std::thread::Builder::new().name("phone-asr".into()).spawn(move||{
+            let result=models().and_then(|m|{
+                if cancel.load(Ordering::Acquire)!=RELEASED {return Err("Cancelled");}
+                recognize(m,&pcm)
+            });
+            let _=tx.send(result);
+        }).map_err(|_|"Could not start transcription.")?;
+        Ok(Self{state,rx})
+    }
     pub(super) fn recording(&self) -> bool { self.state.load(Ordering::Acquire) == HELD }
     pub(super) fn release(&self) -> bool {
         self.state

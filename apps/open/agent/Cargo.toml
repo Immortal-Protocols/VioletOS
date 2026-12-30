@@ -7,6 +7,7 @@ edition = "2021"
 default = []
 speaker-aec = []
 phone-voice = ["dep:tinyasr", "dep:ptts", "dep:xn"]
+phone-live = ["phone-voice", "dep:violet-live-turns"]
 
 [dependencies]
 violet.workspace = true
@@ -20,6 +21,7 @@ libc = "0.2"
 miniz_oxide = "0.8"
 rqrr = { version = "0.11", default-features = false }
 
+violet-live-turns = { path = "../../../tools/chatgpt-trial/live-turns", optional = true }
 violet-native-build = { path = "../../../tools/chatgpt-trial/native-builder" }
 tinyasr = { path = "../../../tools/chatgpt-trial/vendor/tinyasr", optional = true }
 xn = { version = "=0.2.16", optional = true }

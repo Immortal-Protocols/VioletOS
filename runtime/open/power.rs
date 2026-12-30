@@ -42,7 +42,7 @@ impl Runtime {
     /// Power, behind the other services on its core, gets to it.
     pub fn power_tick(&mut self, now: u64) {
         let blocked = trusted_ui::locked() || self.power.asleep;
-        if blocked && !self.power.phone_blocked && self.setting("agent.voice").as_deref() == Some("ptt") {
+        if blocked && !self.power.phone_blocked && matches!(self.setting("agent.voice").as_deref(),Some("ptt"|"phone-live")) {
             self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("lock{now}:end"));
             if let Some(token)=self.power.phone_hold.take() {
                 self.ephemeral_settings.insert(String::from("agent.hold"), alloc::format!("{token}:cancel"));
@@ -185,7 +185,7 @@ impl Runtime {
     }
 
     pub(super) fn screen_off(&mut self) {
-        if self.setting("agent.voice").as_deref() == Some("ptt") {
+        if matches!(self.setting("agent.voice").as_deref(),Some("ptt"|"phone-live")) {
             self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("sleep{}:end", sys::now_ns()));
         }
         // With a passcode set, the trusted UI's lock screen is what comes back.

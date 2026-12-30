@@ -1020,6 +1020,7 @@ fn night_light_controls() {
 fn phone_voice_settings_belong_to_system_controls_and_cancellation_survives_covering() {
     for owner in ["/apps/home", "/apps/agent", "/apps/topedge"] {
         assert_eq!(phone_voice_setting_allowed(owner,"agent.voice","ptt",false),owner == "/apps/agent");
+        assert_eq!(phone_voice_setting_allowed(owner,"agent.voice","phone-live",false),owner == "/apps/agent");
         assert!(phone_voice_setting_allowed(owner,"agent.hold","home-1:down",false));
         assert!(!phone_voice_setting_allowed(owner,"agent.hold","home-1:down",true));
         assert!(phone_voice_setting_allowed(owner,"agent.hold","home-1:cancel",true));
@@ -1032,5 +1033,6 @@ fn phone_voice_settings_belong_to_system_controls_and_cancellation_survives_cove
     }
     assert!(phone_voice_value_allowed("agent.hold","-",true));
     assert!(!phone_voice_value_allowed("agent.hold",":down",false));
+    assert!(phone_voice_value_allowed("agent.voice","phone-live",false));
     assert!(!phone_voice_value_allowed("agent.voice","whatever",false));
 }
