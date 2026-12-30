@@ -2266,9 +2266,13 @@ impl Agent {
         });
         edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false, keys, send });
         #[cfg(feature = "phone-voice")]
-        if self.phone.is_some() && edit.press == Some(Press::Send) && !self.models.open
-            && edit.draft.trim().is_empty() && edit.attachments.is_empty() {
-            self.press_phone_mic();
+        if self.phone.is_some() && !self.models.open {
+            let hold = if in_studio && cfg!(feature = "phone-live") {
+                edit.press == Some(Press::Mic)
+            } else {
+                edit.press == Some(Press::Send) && edit.draft.trim().is_empty() && edit.attachments.is_empty()
+            };
+            if hold { self.press_phone_mic(); }
         }
         for key in typed {
             self.typed_key(key);
@@ -2939,13 +2943,19 @@ impl Agent {
                 } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
                     self.send_draft()
                 } else if key == Some(Press::Send) && edit.dictation.is_none() {
-                    if self.phone.is_some() { if !cfg!(feature = "phone-voice") { self.composer.typing=true; } self.dirty=true; return; }
+                    if self.phone.is_some() {
+                        #[cfg(feature = "phone-live")]
+                        self.phone_live_command(if self.phone_voice_phase() == "idle" { "talk" } else { "end" });
+                        if !cfg!(feature = "phone-voice") { self.composer.typing = true; }
+                        self.dirty = true;
+                        return;
+                    }
                     self.toggle_voice();
                     if self.home_session {
                         violet::home();
                     }
-                } else if key == Some(Press::Mic) && self.phone.is_none() {
-                    self.dictate()
+                } else if key == Some(Press::Mic) {
+                    if self.phone.is_none() { self.dictate(); }
                 } else if key == Some(Press::Plus) {
                     edit.attachment_menu = true
                 } else {
