@@ -13,6 +13,9 @@ cp -R "../../build/mac-agent/Build/Products/Release/Violet Agent.app" ~/Applicat
 ```
 
 An app built directly in Xcode uses this checkout for its local tools. Keep the checkout and its `build/toolchain/staged` directory after copying the app. On the first build, Xcode downloads a pinned Violet Agent disk image (764 MiB), checks its SHA-256 and the app signature, and extracts only the compiler toolchain. Later builds verify and reuse it. To supply your own tools or build without this download, run `/usr/bin/python3 scripts/bundle_toolchain.py stage` from `companion/mac` first. Release packaging stages its own tools separately.
+
+Checkout Preview uses a sparse 1 GiB `stopwatch.disk` beside the QEMU image, with 512 MiB for installed apps. On first use it upgrades a standard 16 MiB disk, keeping the existing encrypted filesystem at its original size. The original disk and its sidecars stay in a private `stopwatch.disk.backup-*` directory alongside it. Keep that directory private because it contains the device key. To roll back, stop Preview and restore the disk and both sidecars together. Changes since the backup will be absent from the restored phone. A new standalone `make emulator` disk still defaults to 16 MiB.
+
 Install Python 3.12 on the Mac before installing Speech from the app.
 See [the release guide](UPDATER.md) to assemble a distributable app with its own interpreter.
 

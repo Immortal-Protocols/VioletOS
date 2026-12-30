@@ -379,22 +379,8 @@ def main(viewer, watchdog=False):
 
     with tempfile.TemporaryDirectory(prefix="violet-qemu-") as tmp:
         ram = Path(tmp) / "guest.ram"
-        disk = IMAGE / "stopwatch.disk"
-        # VIOLET_EMULATOR_DISK: another disk, of a gibibyte, for large bundles
-        # (services/storage/extent.rs `qemu_apps`); the usual one is untouched.
-        large = os.environ.get("VIOLET_EMULATOR_DISK")
-        if large:
-            disk = Path(large)
-        try:
-            with disk.open("xb") as stream:
-                stream.truncate(1024**2)
-        except FileExistsError:
-            pass
-        # Sectors 4096 onward hold installed apps (runtime/open/appstore.rs).
-        size = 1024**3 if large else 16 * 1024**2
-        if disk.stat().st_size < size:
-            with disk.open("r+b") as stream:
-                stream.truncate(size)
+        from preview_disk import prepare_disk
+        disk = prepare_disk(IMAGE, os.environ)
         state_dir = IMAGE / "installed"
         catalogs = launch_catalogs(state_dir)
 
