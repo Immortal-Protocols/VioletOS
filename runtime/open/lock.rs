@@ -45,30 +45,43 @@ pub fn action(press: Press, c: KeyContext) -> KeyAction {
     if action == Sleep && c.mac && c.voice_on { EndAndSleep } else { action }
 }
 
-/// Two separate attempts to use the voice shortcut, the first from idle.
+/// Three single presses in one four-second window, starting from idle.
+/// One start/stop pair alone can be an intentional short conversation.
 /// Count a retry even if voice failed to connect. A real double press teaches
 /// us the owner already knows the gesture. Keep that knowledge for this boot.
 #[derive(Default)]
 pub struct LockTip {
-    started: Option<u64>,
+    attempt: Option<Attempt>,
     until: u64,
     suppressed: bool,
+}
+
+enum Attempt {
+    First(u64),
+    Retried(u64),
 }
 
 impl LockTip {
     pub fn observe(&mut self, press: Press, shortcut: bool, voice_on: bool, now: u64) {
         self.suppressed |= press == Press::Double;
-        let previous = self.started.take();
-        if !shortcut || press != Press::Short || self.suppressed {
-            self.until = 0;
+        if !shortcut || press != Press::Short {
+            self.clear();
             return;
         }
-        if previous.is_some_and(|at| now.saturating_sub(at) <= 4_000_000_000) {
-            self.until = now + 4_000_000_000;
-            self.suppressed = true;
-        } else if !voice_on {
-            self.started = Some(now);
+        if self.suppressed {
+            return;
         }
+        let recent = |start| now.saturating_sub(start) <= 4_000_000_000;
+        self.attempt = match self.attempt.take() {
+            Some(Attempt::First(start)) if recent(start) => Some(Attempt::Retried(start)),
+            Some(Attempt::Retried(start)) if recent(start) => {
+                self.until = now + 4_000_000_000;
+                self.suppressed = true;
+                None
+            }
+            _ if !voice_on => Some(Attempt::First(now)),
+            _ => None,
+        };
     }
 
     pub fn visible(&self, now: u64) -> bool {
@@ -76,7 +89,7 @@ impl LockTip {
     }
 
     pub fn clear(&mut self) {
-        self.started = None;
+        self.attempt = None;
         self.until = 0;
     }
 }
@@ -169,33 +182,53 @@ mod tests {
     const MS: u64 = 1_000_000;
 
     #[test]
-    fn lock_tip_requires_a_retry_and_only_shows_once() {
+    fn lock_tip_requires_two_retries_and_only_shows_once() {
         let mut tip = LockTip::default();
         tip.observe(Press::Short, true, false, 0);
         assert!(!tip.visible(500 * MS));
         tip.observe(Press::Short, true, true, 1200 * MS);
-        assert!(tip.visible(1200 * MS));
-        assert!(!tip.visible(5200 * MS));
+        assert!(!tip.visible(1200 * MS), "a short call is not enough");
+        tip.observe(Press::Short, true, false, 4000 * MS);
+        assert!(tip.visible(4000 * MS));
+        tip.observe(Press::Short, true, true, 5000 * MS);
+        assert!(tip.visible(5000 * MS), "ending voice keeps the tip readable");
+        assert!(!tip.visible(8000 * MS));
+        for at in [9000, 10000, 11000] {
+            tip.observe(Press::Short, true, false, at * MS);
+        }
+        assert!(!tip.visible(11000 * MS));
+    }
+
+    #[test]
+    fn lock_tip_window_starts_at_the_first_press() {
+        let mut tip = LockTip::default();
+        for at in [0, 2500, 4001] {
+            tip.observe(Press::Short, true, false, at * MS);
+        }
+        assert!(!tip.visible(4001 * MS));
+        tip.observe(Press::Short, true, false, 5000 * MS);
+        assert!(!tip.visible(5000 * MS));
         tip.observe(Press::Short, true, false, 6000 * MS);
-        tip.observe(Press::Short, true, true, 7000 * MS);
-        assert!(!tip.visible(7000 * MS));
+        assert!(tip.visible(6000 * MS), "count retries even if voice failed to connect");
     }
 
     #[test]
     fn lock_tip_skips_normal_calls_and_known_gestures() {
         for (press, enabled) in [(Press::Long, true), (Press::Short, false), (Press::Double, true)] {
             let mut tip = LockTip::default();
-            tip.observe(Press::Short, true, false, 0);
-            tip.observe(Press::Short, true, true, 5000 * MS);
-            assert!(!tip.visible(5000 * MS));
-            tip.observe(Press::Short, true, false, 6000 * MS);
-            tip.observe(press, enabled, true, 7000 * MS);
-            assert!(!tip.visible(7000 * MS));
-            tip.observe(Press::Short, true, false, 8000 * MS);
-            tip.observe(Press::Short, true, false, 9000 * MS);
-            assert_eq!(tip.visible(9000 * MS), press != Press::Double);
+            tip.observe(Press::Short, true, true, 0);
+            tip.observe(Press::Short, true, false, 1000 * MS);
+            tip.observe(Press::Short, true, true, 2000 * MS);
+            assert!(!tip.visible(2000 * MS));
+            tip.observe(press, enabled, false, 2500 * MS);
+            for at in [3000, 4000] {
+                tip.observe(Press::Short, true, false, at * MS);
+                assert!(!tip.visible(at * MS));
+            }
+            tip.observe(Press::Short, true, false, 5000 * MS);
+            assert_eq!(tip.visible(5000 * MS), press != Press::Double);
             tip.clear();
-            assert!(!tip.visible(9000 * MS));
+            assert!(!tip.visible(5000 * MS));
         }
     }
 
