@@ -1015,3 +1015,22 @@ fn signed_support_aliases_keep_browser_permissions_and_worker_identity() {
     assert!(store.entry_for_owner_with("violet-auth", &wrong).is_none(), "wrong sealed digest must not resolve");
     assert!(store.entry_for_owner_with("notes", &pins).is_none());
 }
+
+#[test]
+fn support_bundles_survive_restart_without_home_tiles() {
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"notes\tNotes\n", 0o100644)]);
+    let mut fs = fs::Fs::new(image);
+    let mut medium = HostMedium::new(8192);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    let raw = bundle::encode_with("bin/ladybird", "caps: net\n", &[("bin/ladybird", 0o755, b"#!/bin/python3\n")], true).unwrap();
+    for name in ["violet-auth", "vau1234abcde", "vvo1234abcde", "vnt1234abcde", "vsk1234abcde", "vault"] {
+        store.push_bundle_chunk(&mut fs, &mut medium, name, "Browser", 0, &raw, 1).unwrap();
+        store.push_bundle_finish_verified(&mut fs, &mut medium, name, raw.len() as u32, sha256(&raw), 1).unwrap();
+    }
+    let store = appstore::Store::load(&mut fs, &mut medium);
+    let home = titles(&fs);
+    assert!(home.contains("notes") && home.contains("vault"));
+    for name in ["violet-auth", "vau1234abcde", "vvo1234abcde", "vnt1234abcde", "vsk1234abcde"] {
+        assert!(store.has(name) && !home.contains(name));
+    }
+}

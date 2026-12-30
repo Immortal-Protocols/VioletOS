@@ -14,6 +14,7 @@ mod bundle_install_agent_tests;
 mod voice_header_test;
 mod code;
 mod builds;
+mod onboarding;
 mod chat;
 mod models;
 #[cfg(test)]
@@ -2820,6 +2821,7 @@ fn main() {
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
     let fonts = Fonts::load();
+    let fresh = matches!(std::fs::metadata(SAVED), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
     let saved = Saved::load();
     let typography = violet::faceplate::Typography::load();
     let (tx, rx) = mpsc::channel::<Msg>();
@@ -2991,6 +2993,7 @@ fn main() {
     // An old pairing is not a live connection. Prefer the owner's last route.
     let saved_route = std::fs::read_to_string("/data/agent.route").ok();
     let mut on_phone = enabled && start_in_phone(a.paired(), saved_route.as_deref());
+    let mut setup = onboarding::Setup::start(fresh,enabled,&a,local.as_deref());
     if on_phone { a.focused=false; }
     if let Some(pairing) = a.saved.screenshot_pairing() {
         let (chat, lines) = chat::Chat::load(chat::PATH, &pairing);
@@ -3092,6 +3095,10 @@ fn main() {
         while let Some(msg) = first.take().or_else(|| if handled < 64 { rx.try_recv().ok() } else { None }) {
             handled += 1;
             match msg {
+                Msg::Ui(e) if setup.active() && e.kind != violet::device::LIFECYCLE => {
+                    let view = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+                    if view.focused { setup.event(view,&e); touched=true; }
+                }
                 Msg::Ui(e) if on_phone => {
                     let view = local.as_deref_mut().unwrap();
                     if e.focus_gained() {
@@ -3101,6 +3108,7 @@ fn main() {
                     } else if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
                         #[cfg(feature = "phone-voice")]
                         view.phone_focus_lost();
+                        setup.blur(view);
                         view.focused = false;
                         view.let_go();
                         touch_start = None;
@@ -3123,6 +3131,7 @@ fn main() {
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                     touch_start=None;
+                    setup.blur(&mut a);
                     agent_focus_lost(&mut a);
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
@@ -3503,9 +3512,10 @@ fn main() {
         // 30.4"; now only the parts that move are drawn and presented, the rest once: there,
         // and for the ring where the answer will stand while the agent thinks)
         let a = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+        setup.tick(a);
         a.step_sheet();
         let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
-        let motion = if a.phone_settings() {faceplate::Motion::Still} else {faceplate::motion(&a)};
+        let motion = if setup.active() || a.phone_settings() {faceplate::Motion::Still} else {faceplate::motion(&a)};
         let moving = a.focused && (opening || motion != faceplate::Motion::Still);
         if a.focused && (opening || motion == faceplate::Motion::Whole) {
             a.dirty = true;
@@ -3539,8 +3549,10 @@ fn main() {
                     }
                     None => {
                         a.dirty = false;
+                        if setup.active() {setup.draw(a,&mut c,&fonts);} else {
                         if !a.phone_settings() { faceplate::frame(&a, &mut c, &typography, &fonts); }
                         a.draw_phone_overlay(&mut c,&fonts);
+                        }
                         screen.show_all(&c);
                         if a.phone.is_some() { standalone::timing::submitted(); }
                     }

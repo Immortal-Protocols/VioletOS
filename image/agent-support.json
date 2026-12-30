@@ -4,11 +4,11 @@
     {
       "name": "violet-auth",
       "title": "Violet Sign In",
-      "bytes": 263192576,
-      "sha256": "85b0b6fa43ccb5386477f4abac0ab0d2d57acbd48eb5982be17a68d750d9349a",
-      "metadata_sha256": "f84e25bcdea9042d58cb5c422904c1288df4f77a838393219b111b8257c18150",
-      "package": "vau85b0b6fa4",
-      "file": "objects/85b0b6fa43ccb5386477f4abac0ab0d2d57acbd48eb5982be17a68d750d9349a/violet-auth.vbdl"
+      "bytes": 264437760,
+      "sha256": "6fbd555d691e4f2546bee61e42070b9a9b1a60cc54ee235b61d8ff2afa30ba57",
+      "metadata_sha256": "e2e3ead497060ab13c4a0a0bb17c684796e3db23898ea455af95e964cfd24e88",
+      "package": "vau6fbd555d6",
+      "file": "objects/6fbd555d691e4f2546bee61e42070b9a9b1a60cc54ee235b61d8ff2afa30ba57/violet-auth.vbdl"
     },
     {
       "name": "agent-zoey",

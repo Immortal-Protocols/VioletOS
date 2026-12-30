@@ -945,7 +945,16 @@ impl Runtime {
         let standalone = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
         let running = (0..MAX_APPS).any(|n| self.started_from(n, super::appstore::INSTALLER));
         if super::lifecycle::start_agent(agent, paired, standalone, running) {
-            self.agent_behind();
+            // Only the first handset boot or an unfinished setup goes straight to Agent.
+            let setup = standalone && cfg!(any(moto_board, fogona_board)) && !paired
+                && self.fs.stat("/data/agent.openai-session").is_none()
+                && (self.fs.stat("/data/agent").is_none()
+                    || self.fs.with("/data/agent.setup", |d| d == b"pending").unwrap_or(false));
+            if self.agent_behind() && setup {
+                if let Some(i) = (0..MAX_APPS).find(|&n| self.started_from(n, super::appstore::INSTALLER)) {
+                    self.set_foreground(Some(i));
+                }
+            }
         }
     }
     /// The agent runs, behind whatever is in front: it is started if it did not. False: it cannot be.

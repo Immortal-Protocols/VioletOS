@@ -497,6 +497,28 @@ impl Agent {
         }
         true
     }
+    pub(crate) fn setup_login_state(&self) -> (bool, &'static str) {
+        let page = &self.phone.as_ref().unwrap().page;
+        (page.busy == Busy::Login, page.notice)
+    }
+    pub(crate) fn cancel_setup_login(&mut self) {
+        self.phone.as_ref().unwrap().cancel.store(true, Ordering::Release);
+    }
+    pub(crate) fn start_setup_login(&mut self) -> bool {
+        let Some(phone) = self.phone.as_mut() else { return false };
+        if !phone.idle() || phone.page.account.is_some() { return false; }
+        let page = &mut phone.page;
+        let cancel = &mut phone.cancel;
+        let tx = phone.tx.clone();
+        *cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        page.notice = "";
+        page.busy = Busy::Login;
+        std::thread::spawn(move || {
+            let _ = tx.send(Update::Login(auth::login(&stop)));
+        });
+        true
+    }
     fn phone_action(&mut self, x: i32, y: i32) {
         let phone = self.phone.as_mut().unwrap();
         let tx = phone.tx.clone();
@@ -525,14 +547,7 @@ impl Agent {
                     page.notice = "";
                     return;
                 }
-                *cancel = Arc::new(AtomicBool::new(false));
-                let stop = cancel.clone();
-                page.notice = "";
-                page.busy = Busy::Login;
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(Update::Login(auth::login(&stop)));
-                });
+                self.start_setup_login();
             } else if hit(DISCONNECT) && page.account.is_some() {
                 if let Some(models) = &phone.service {
                     models.available(false);

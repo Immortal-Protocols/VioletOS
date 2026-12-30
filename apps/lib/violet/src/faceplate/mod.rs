@@ -63,7 +63,7 @@ pub mod made;
 /// A menu that comes out of a key.
 pub mod menu;
 /// The hand-drawn flower one sees while Violet makes an app, for whoever has it from the OS Store. Nobody draws it but `made`, which knows whether.
-mod flower;
+pub mod flower;
 /// An application leads to Violet, who comes out of what was touched.
 pub mod leads;
 /// Wi-Fi and the bolt, as they stand in the line at the top and everywhere else.
