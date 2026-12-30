@@ -2619,18 +2619,23 @@ impl Runtime {
             }
             return;
         }
+        // The response replaces the consumed name. Publish the status
+        // and bounded text before acknowledging this request.
+        let reply = |text: &str, limit: usize, status: u32| unsafe {
+            for n in 0..limit {
+                (control as *mut u8).add(24 + n).write_volatile(text.as_bytes().get(n).copied().unwrap_or(0));
+            }
+            control.add(2).write_volatile(status);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            control.add(1).write_volatile(commit);
+        };
         // A bounded, read-only response on the existing owner-enabled mailbox.
         if let Some(package) = name.strip_prefix("bundle-digest/") {
             let answer = if offset == 0 && len == 0 && appstore::valid_name(package) {
                 self.store.bundle_digest(package)
             } else { String::from("error invalid bundle query") };
-            unsafe {
-                for n in 0..96 { (control as *mut u8).add(24+n).write_volatile(answer.as_bytes().get(n).copied().unwrap_or(0)); }
-                control.add(3).write_volatile(0x56444947); // VDIG, response at byte 24
-                control.add(2).write_volatile(0);
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                control.add(1).write_volatile(commit);
-            }
+            unsafe { control.add(3).write_volatile(0x56444947); } // VDIG
+            reply(&answer, 96, 0);
             return;
         }
         // Developer USB push of a VBDL1 RO app bundle: streams 64 KiB blocks directly
@@ -2651,17 +2656,7 @@ impl Runtime {
                     if let Err(e @ appstore::InstallError::Space { .. }) =
                         self.store.preflight_bundle(self.fs.local(), app_name, header.total_size)
                     {
-                        let message = e.message();
-                        log!("usb bundle-push {} failed: {}", app_name, message);
-                        // VSPC: reuse the consumed 192-byte name for the response.
-                        unsafe {
-                            for n in 0..192 {
-                                (control as *mut u8).add(24 + n).write_volatile(message.as_bytes().get(n).copied().unwrap_or(0));
-                            }
-                            control.add(2).write_volatile(0x56535043);
-                            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                            control.add(1).write_volatile(commit);
-                        }
+                        reply(&e.message(), 192, 0x56535043); // VSPC
                         return;
                     }
                 }
