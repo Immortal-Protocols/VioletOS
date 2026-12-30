@@ -19,6 +19,10 @@
 //! randomness from the caller, nothing is stored here. NOT yet called by the
 //! Sentinel (see the specification's "What is not built").
 
+#[path = "../storage/crypt/wipe.rs"]
+mod wiping;
+use wiping::wipe;
+
 pub const VERSION: u16 = 1;
 pub const KIND_SOFTWARE: u8 = 1;
 /// A hardware-held key with an attestation. Refused: nothing can verify one yet.
@@ -88,8 +92,8 @@ fn hmac(c: &dyn Crypto, key: &[u8; 16], parts: &[&[u8]]) -> [u8; 32] {
     }
     outer[64..].copy_from_slice(&c.sha256(&inner[..at]));
     let mac = c.sha256(&outer);
-    inner.fill(0);
-    outer.fill(0);
+    wipe(&mut inner);
+    wipe(&mut outer);
     mac
 }
 

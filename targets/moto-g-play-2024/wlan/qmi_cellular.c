@@ -3,6 +3,7 @@
 #include <string.h>
 #include "memory.h"
 #include "qmi_cellular.h"
+#include "../../../services/wipe.h"
 #ifdef FOGONA_RADIO
 #include "ipa_gsi.h"
 extern int fg_ipa_clock_vote(int enable);
@@ -1844,7 +1845,7 @@ void fg_cell_set_apn(const char *apn, int ip_family)
 void fg_cell_set_pin(const char *pin)
 {
     if (!cell.send_fn) fg_cell_qmi_reset();
-    memset(cell.pin, 0, sizeof(cell.pin));
+    violet_wipe(cell.pin, sizeof(cell.pin));
     if (pin) {
         unsigned i = 0;
         for (; i + 1 < sizeof(cell.pin) && pin[i]; ++i) cell.pin[i] = pin[i];

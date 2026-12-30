@@ -449,7 +449,7 @@ impl Mount {
             }
         }
         // The request's secrets are gone from the window too.
-        win[..len].fill(0);
+        crypt::wipe(&mut win[..len]);
         a.info.encode(&mut win[proto::REPLY..proto::REPLY + proto::KEYINFO]);
         let why = a.why();
         win[proto::REPLY + proto::KEYINFO..][..why.len()].copy_from_slice(why);

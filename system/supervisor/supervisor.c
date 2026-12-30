@@ -5,6 +5,7 @@
 #include "mcs.h"
 #include "service_core.h"
 #include "incident.h"
+#include "../../services/wipe.h"
 #include <stddef.h>
 
 #if VM_AARCH64 && defined(VIOLET_MOTO)
@@ -4106,7 +4107,7 @@ void root_main(seL4_BootInfo *bi) {
           unsigned words[9];
           for (unsigned i = 0; i < 9; ++i) words[i] = seL4_GetMR(4+i);
           if (key == 0x6a && val && n && n <= 32) {
-            memset(profile_key, 0, sizeof(profile_key));
+            violet_wipe(profile_key, sizeof(profile_key));
             memcpy(profile_name, words, n);
             profile_length = n;
             profile_transaction = val;

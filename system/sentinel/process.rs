@@ -39,6 +39,11 @@ mod heap;
 
 use crate::protocol::*;
 use alloc::vec::Vec;
+#[cfg(device_root_key)]
+#[path = "../../services/storage/crypt/wipe.rs"]
+mod wiping;
+#[cfg(device_root_key)]
+use wiping::wipe;
 use engine::common::{reply_words, REQ_MAGIC, V_BAD, WINDOW};
 
 /// The Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
@@ -66,7 +71,7 @@ fn keyed_engine() -> engine::Engine {
             *b = unsafe { core::ptr::read_volatile((ROOT_KEY + i) as *const u8) };
         }
         let key = engine::seal::root_key(&blob);
-        blob.fill(0);
+        wipe(&mut blob);
         match key {
             Some(root) => engine::Engine::new(engine::seal::master(&root)),
             None => engine::Engine::unkeyed(),
