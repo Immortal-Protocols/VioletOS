@@ -170,7 +170,7 @@ pub struct KeyInfo {
     pub formatted: bool,
     /// What the metadata check found when this request opened the volume
     /// (violetfs `SealEvent`): 0 nothing, 1 checked, 2 a first integrity
-    /// record made, 3 made again after a build without integrity wrote /data.
+    /// record made. (A mismatch is CLOSED, with why.)
     pub seal: u8,
     /// USB access is on. Said with OPEN only: until then it is off.
     pub usb: bool,

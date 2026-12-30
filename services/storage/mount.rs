@@ -599,7 +599,6 @@ impl Mount {
             SealEvent::Off => 0,
             SealEvent::Checked => 1,
             SealEvent::First => 2,
-            SealEvent::Reanchored => 3,
         };
         a
     }

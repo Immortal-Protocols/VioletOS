@@ -193,10 +193,9 @@ fn an_app_store_put_back_from_an_older_state_is_refused() {
 }
 
 #[test]
-fn the_app_store_and_the_data_record_put_back_together_are_not_noticed() {
-    // The limit docs/encryption-at-rest.md states: the record is on the same
-    // eMMC. Put back with the app store, the older app store opens (the
-    // newer /data is taken as written by a build without integrity, seal.rs).
+fn the_app_store_and_the_data_record_put_back_together_keep_the_phone_locked() {
+    // An older record would let the older app store in, but /data's journal
+    // is newer than that record: refused, not sealed again (seal.rs).
     let mut w = phone();
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
     install(&mut w, &mut store, "notes", &program("notes 1.0"));
@@ -208,10 +207,13 @@ fn the_app_store_and_the_data_record_put_back_together_are_not_noticed() {
     let (image, kept, disk) = off(w);
     put(&disk, APPS, &apps);
     put(&disk, RECORD, &record);
+    let before = disk.image();
     let mut w = on(&image, &kept, 8);
     Store::load(&mut w.rt.fs, &mut Io);
-    assert_eq!(crate::storage::seal_event(), Some(SealEvent::Reanchored));
-    assert_eq!(app(&w, "notes"), Some(program("notes 1.0")));
+    assert_eq!(crate::storage::diag(), "DATA NEWER THAN RECORD");
+    assert_eq!(w.logged("/data: volume closed (DATA NEWER THAN RECORD)"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), None);
+    assert!(crate::storage::disk().unwrap().image() == before, "nothing was written");
 }
 
 /// A directory as the builds before integrity wrote it (no table, no tag).
