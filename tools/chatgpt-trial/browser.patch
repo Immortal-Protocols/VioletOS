@@ -235,10 +235,21 @@ index 50c17de..67b0f31 100644
              chrome.progress.requested(now);
              unsafe { ffi::violet_webview_back(view) };
 diff --git a/shim/violet_webview.cpp b/shim/violet_webview.cpp
-index a7debfa..ad46b53 100644
+index a7debfa..de5aa9d 100644
 --- a/shim/violet_webview.cpp
 +++ b/shim/violet_webview.cpp
-@@ -438,7 +438,7 @@ ErrorOr<void> write_fontconfig_file(ResolvedConfig const& config)
+@@ -304,7 +304,9 @@ private:
+                 send_string(m_callbacks.on_load_finish, url.serialize().bytes_as_string_view());
+         };
+         on_input_method_state_change = [this]() {
+-            auto enabled = input_method_state().is_enabled;
++            // Email inputs have a caret but no selectionStart in HTML.
++            auto const& state = input_method_state();
++            auto enabled = state.is_enabled || state.caret_rect.has_value();
+             if (m_text_input_enabled == enabled)
+                 return;
+             m_text_input_enabled = enabled;
+@@ -438,7 +440,7 @@ ErrorOr<void> write_fontconfig_file(ResolvedConfig const& config)
  ErrorOr<ResolvedConfig> resolve_config(VioletWebViewConfig const& config)
  {
      ResolvedConfig resolved;
